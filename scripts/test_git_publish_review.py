@@ -7,6 +7,9 @@ are never echoed to stdout.
 """
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import io
 import json
 import os
 import shutil
@@ -26,6 +29,7 @@ OLD_TOOL = ROOT / "var" / "gitopt-20261101" / "backup" / "git_publish_review.py"
 GOOD_TARGET = "github.com/UnlimitedAbandonWare/AbandonWareAi"
 GOOD_URL = "https://github.com/UnlimitedAbandonWare/AbandonWareAi.git"
 FAKE_AWS_KEY = "AKIA" + "IOSFODNN7EXAMPLE"  # doc-shaped fixture; split so the literal is not itself a matchable secret
+FAKE_AWS_KEY_2 = "AKIA" + "IOSFODNN7EXAMPLF"  # second doc-shaped fixture value
 
 
 def git(repo: Path, *args: str) -> subprocess.CompletedProcess:
@@ -278,6 +282,190 @@ class PublishReviewTests(unittest.TestCase):
                                  new["data"][scope][key],
                                  f"{scope}.{key} diverged from old path")
         self.assertNotIn(FAKE_AWS_KEY, new["stdout"] + new["stderr"])
+
+    def _disjoint_findings_fixture(self):
+        """Two disjoint secret findings: one only in outgoing history
+        (removed before tip), one only in the candidate tree."""
+        hist_path, tree_path = "fixtures/history_note.txt", "fixtures/tree_note.txt"
+        self.commit_file(tree_path, f"{FAKE_AWS_KEY_2}\n", "add inherited fixture")
+        self.base = head(self.repo)
+        self.commit_file(hist_path, f"{FAKE_AWS_KEY}\n", "add history fixture")
+        hist_commit = head(self.repo)
+        self.assertEqual(git(self.repo, "rm", "--", hist_path).returncode, 0)
+        self.assertEqual(git(self.repo, "commit", "-m", "drop history fixture").returncode, 0)
+        return {"hist": hist_path, "tree": tree_path,
+                "hist_oid": git(self.repo, "rev-parse",
+                                f"{hist_commit}:{hist_path}").stdout.strip(),
+                "tree_oid": git(self.repo, "rev-parse",
+                                f"HEAD:{tree_path}").stdout.strip()}
+
+    @staticmethod
+    def _path_hit(rows, path):
+        wanted = hashlib.sha256(path.encode()).hexdigest()
+        return any(row["pathHash"] == wanted for row in rows)
+
+    def _allow_doc_for(self, data, fix):
+        """Entries whose 'rule' strings come from an observed CLI run, never a
+        fixture guess."""
+        entries = []
+        for scope, path, oid in (("treeScan", fix["tree"], fix["tree_oid"]),
+                                 ("historyScan", fix["hist"], fix["hist_oid"])):
+            rule = next((f["rule"] for f in data[scope]["findings"]
+                         if f["pathHash"] ==
+                         hashlib.sha256(path.encode()).hexdigest()), None)
+            assert rule, f"probe run lacks {scope} finding for {path}"
+            entries.append({"path": path, "rule": rule, "oid": oid,
+                            "reason": "fixture approval"})
+        return {"entries": entries}
+
+    def test_allowlist_exact_pin_covers_both_scopes(self):
+        fix = self._disjoint_findings_fixture()
+        probe = run_review(self.repo, "--base", self.base)
+        self.assertEqual(probe["code"], 1)  # unapproved CLI still blocks both
+        allow_file = self.tmp / "approved-allowlist.json"
+        allow_file.write_text(
+            json.dumps(self._allow_doc_for(probe["data"], fix)),
+            encoding="utf-8")
+        sha = hashlib.sha256(allow_file.read_bytes()).hexdigest()
+        res = run_review(self.repo, "--base", self.base,
+                         "--allowlist-file", str(allow_file),
+                         "--allowlist-sha256", sha)
+        self.assertEqual(res["code"], 0, res["stderr"])
+        self.assertEqual(res["data"]["verdict"], "CLEAN")
+        self.assertTrue(self._path_hit(res["data"]["treeScan"]["allowed"],
+                                       fix["tree"]))
+        self.assertTrue(self._path_hit(res["data"]["historyScan"]["allowed"],
+                                       fix["hist"]))
+        self.assertIn(sha, res["stdout"])
+        self.assertNotIn(FAKE_AWS_KEY, res["stdout"] + res["stderr"])
+        self.assertNotIn(FAKE_AWS_KEY_2, res["stdout"] + res["stderr"])
+
+    def test_allowlist_invalid_pin_or_file_is_unknown(self):
+        fix = self._disjoint_findings_fixture()
+        probe = run_review(self.repo, "--base", self.base)
+        allow_file = self.tmp / "approved-allowlist.json"
+        allow_file.write_text(
+            json.dumps(self._allow_doc_for(probe["data"], fix)),
+            encoding="utf-8")
+        malformed = self.tmp / "malformed-allow.json"
+        malformed.write_text("{not json", encoding="utf-8")
+        cases = {"sha-mismatch": (str(allow_file), "0" * 64),
+                 "malformed-json": (str(malformed), hashlib.sha256(
+                     malformed.read_bytes()).hexdigest()),
+                 "missing-file": (str(self.tmp / "no-such-allow.json"),
+                                  "0" * 64)}
+        for name, (path, sha) in cases.items():
+            with self.subTest(case=name):
+                res = run_review(self.repo, "--base", self.base,
+                                 "--allowlist-file", path,
+                                 "--allowlist-sha256", sha)
+                self.assertEqual(res["code"], 3, res["stderr"])
+                self.assertEqual(res["data"].get("verdict"), "UNKNOWN",
+                                 res["stdout"])
+
+    def test_allowlist_flags_are_an_all_or_nothing_pair(self):
+        allow_file = self.tmp / "approved-allowlist.json"
+        allow_file.write_text('{"entries": []}', encoding="utf-8")
+        sha = hashlib.sha256(allow_file.read_bytes()).hexdigest()
+        for extra in (("--allowlist-file", str(allow_file)),
+                      ("--allowlist-sha256", sha), ("--allowlist-sha256", "")):
+            with self.subTest(flags=extra[0]):
+                res = run_review(self.repo, "--base", self.base, *extra)
+                self.assertNotEqual(res["code"], 0)
+                self.assertNotEqual(res["data"].get("verdict"), "CLEAN")
+
+    def test_hook_rejects_explicit_allowlist(self):
+        res = run_review(self.repo, "--hook-stdin", "--allowlist-file", "",
+                         "--allowlist-sha256", "")
+        self.assertEqual(res["data"]["verdict"], "UNKNOWN")
+        self.assertIn("allowlist-override-in-hook-mode", res["data"]["reasons"])
+
+    def test_chat_upload_blocks_in_tree_and_after_deletion(self):
+        path = "uploads/chat/synthetic-conversation.md"
+        body = "harmless synthetic conversation\n"
+        self.commit_file(path, body, "add synthetic upload")
+        before = run_review(self.repo, "--base", self.base)
+        self.assertEqual(before["code"], 1)
+        rule = {"pathHash": hashlib.sha256(path.encode()).hexdigest(),
+                "rule": "private-chat-upload-path"}
+        self.assertIn(rule, before["data"]["treeScan"]["findings"])
+        self.assertEqual(git(self.repo, "rm", "--", path).returncode, 0)
+        self.assertEqual(git(self.repo, "commit", "-m", "remove upload").returncode, 0)
+        after = run_review(self.repo, "--base", self.base)
+        self.assertEqual(after["code"], 1)
+        self.assertTrue(after["data"]["treeScan"]["ok"])
+        self.assertIn(rule, after["data"]["historyScan"]["findings"])
+        self.assertEqual(after["data"]["historyScan"]["scannedBlobCount"], 0)
+        self.assertNotIn(path, after["stdout"] + after["stderr"])
+        self.assertNotIn(body.strip(), after["stdout"] + after["stderr"])
+
+    def test_private_chat_gitlink_blocks_as_inherited_and_outgoing_path(self):
+        paths = ("uploads/chat", "src/uploads/chat/module")
+        for path in paths:
+            self.assertEqual(git(self.repo, "update-index", "--add", "--cacheinfo",
+                                 f"160000,{self.base},{path}").returncode, 0)
+        self.assertEqual(git(self.repo, "commit", "-m", "add gitlink").returncode, 0)
+        inherited_base = head(self.repo)
+        self.commit_file("public.txt", "public\n", "add public file")
+        inherited = run_review(self.repo, "--base", inherited_base)
+        self.assertEqual(inherited["code"], 1)
+        rules = [{"pathHash": hashlib.sha256(path.encode()).hexdigest(),
+                  "rule": "private-chat-upload-path"} for path in paths]
+        self.assertCountEqual(rules, inherited["data"]["treeScan"]["findings"])
+        self.assertTrue(inherited["data"]["historyScan"]["ok"])
+
+        self.assertEqual(git(self.repo, "update-index", "--force-remove", "--",
+                             *paths).returncode, 0)
+        self.assertEqual(git(self.repo, "commit", "-m", "remove gitlink").returncode, 0)
+        outgoing = run_review(self.repo, "--base", self.base)
+        self.assertEqual(outgoing["code"], 1)
+        self.assertTrue(outgoing["data"]["treeScan"]["ok"])
+        self.assertCountEqual(rules, outgoing["data"]["historyScan"]["findings"])
+
+    def test_mid_run_policy_swap_cannot_clear_both_scopes(self):
+        """Regression: the default allowlist policy is loaded once per review.
+        Policy v1 clears only the tree finding; v2 clears only the history
+        finding. If the file changes between what used to be two separate
+        loads, one CLI review must not be able to grant both scopes. The swap
+        fires after the tree scan, so under the old two-load code both
+        findings are suppressed (CLEAN); under a single snapshot one of the
+        disjoint findings always survives."""
+        fix = self._disjoint_findings_fixture()
+        probe = run_review(self.repo, "--base", self.base)
+        self.assertEqual(probe["code"], 1)
+        doc = self._allow_doc_for(probe["data"], fix)
+        tree_entry = next(e for e in doc["entries"] if e["path"] == fix["tree"])
+        hist_entry = next(e for e in doc["entries"] if e["path"] == fix["hist"])
+        allow = self.repo / "configs" / "git-guard-allow.json"
+        allow.parent.mkdir(parents=True, exist_ok=True)
+        allow.write_text(json.dumps({"entries": [tree_entry]}),
+                         encoding="utf-8")
+        v2 = json.dumps({"entries": [hist_entry]})
+        real_scan_tree = gpr.scan_tree
+
+        def swap_after_tree_scan(*a, **kw):
+            out = real_scan_tree(*a, **kw)
+            allow.write_text(v2, encoding="utf-8")  # policy changes mid-review
+            return out
+
+        argv = ["git_publish_review.py", "--root", str(self.repo),
+                "--base", self.base, "--json"]
+        buf = io.StringIO()
+        with mock.patch.object(sys, "argv", argv), \
+             mock.patch.object(gpr, "scan_tree", swap_after_tree_scan), \
+             contextlib.redirect_stdout(buf):
+            code = gpr.main()
+        data = json.loads(buf.getvalue())
+        self.assertEqual(
+            code, 1,
+            f"two policies in one review granted both findings: {data}")
+        self.assertEqual(data["verdict"], "BLOCKED")
+        self.assertTrue(
+            self._path_hit(data["treeScan"]["findings"], fix["tree"]) or
+            self._path_hit(data["historyScan"]["findings"], fix["hist"]),
+            "a single policy snapshot cannot suppress both disjoint findings")
+        self.assertNotIn(FAKE_AWS_KEY, buf.getvalue())
+        self.assertNotIn(FAKE_AWS_KEY_2, buf.getvalue())
 
 
 if __name__ == "__main__":

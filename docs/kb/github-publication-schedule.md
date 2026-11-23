@@ -23,6 +23,10 @@ python -B scripts/git_publish_review.py --root . --candidate <candidate-sha> --b
 
 위 명령은 기준과 후보 객체가 있는 검토 저장소에서 실행한다. 격리 저장소에서 선택된 파일만 검사했으면 검사 결과는 그 파일 집합에만 적용된다.
 
+격리 검토에서 승인된 기존 허용 목록을 별도로 제공할 때는 위 명령에 `--allowlist-file <허용-목록>`과 `--allowlist-sha256 <승인한-파일의-SHA256>`을 함께 지정한다. 검사는 SHA-256이 일치하는 바이트를 한 번 읽어 후보 트리와 추가 이력에 공통으로 적용한다. 검사 결과에 사용한 SHA-256을 남기고, 파일을 읽을 수 없거나 내용 또는 해시가 유효하지 않으면 `UNKNOWN`으로 종료한다. 이 옵션은 수동 검토에서 사용한다.
+
+게시 전에 `uploads/chat/`와 `src/uploads/chat/` 경로를 후보 트리와 추가 이력에서 모두 검사한다. 추가 이력의 중간 커밋에 이 경로가 들어 있으면 뒤의 삭제 커밋으로 파일이 최종 트리에서 사라져도 `BLOCKED`다.
+
 ## 실행 확인과 복구
 
 Codex 앱의 예약 작업에서 설정과 실행 결과를 확인한다. 로컬 예약 작업이 시작되려면 컴퓨터와 앱이 실행 중이어야 한다. 자동 게시의 증거는 실행의 결과와 GitHub에서 다시 읽은 게시 SHA다. [OpenAI 예약 작업 문서](https://learn.chatgpt.com/docs/automations?surface=app)

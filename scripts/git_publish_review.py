@@ -135,6 +135,9 @@ class CatFileBatch:
             self.proc.wait(timeout=GIT_TIMEOUT)
         except (OSError, subprocess.TimeoutExpired):
             self.proc.kill()
+        finally:
+            if self.proc.stdout:
+                self.proc.stdout.close()
 
     def __enter__(self):
         return self
@@ -158,6 +161,10 @@ def parse_target(url: str) -> dict:
             "hasCredentials": bool(parsed.username or parsed.password)}
 
 
+def is_private_chat_path(path: str) -> bool:
+    return (path.lower() + "/").startswith(("uploads/chat/", "src/uploads/chat/"))
+
+
 def scan_blob(reader: CatFileBatch, oid: str, path: str, findings: list,
               scanned: set, allowed=None, allow_entries=None) -> int:
     identity = (path, oid)  # Allowances and path restrictions are path-specific.
@@ -172,6 +179,8 @@ def scan_blob(reader: CatFileBatch, oid: str, path: str, findings: list,
         else:
             findings.append(finding)
     rule = path_rule(path)
+    if rule is None and is_private_chat_path(path):
+        rule = "private-chat-upload-path"
     if rule:
         # Existing private/path gates retain precedence and never read values.
         findings.append({"pathHash": hashlib.sha256(path.encode()).hexdigest(), "rule": rule})
@@ -189,11 +198,50 @@ def scan_blob(reader: CatFileBatch, oid: str, path: str, findings: list,
     return 1
 
 
-def scan_tree(root: Path, candidate: str) -> dict:
+def load_allowlist(root: Path, allowlist_file: str | None,
+                   allowlist_sha256: str | None) -> tuple[list, dict]:
+    """One allowlist snapshot for the whole review.
+
+    Default: configs/git-guard-allow.json under root (same contract as
+    load_allow). A manual override requires BOTH --allowlist-file and
+    --allowlist-sha256: the raw file bytes are SHA256-verified against the
+    supplied hex (case-insensitive) and only those verified bytes are
+    parsed -- never a re-read. Incomplete, unreadable, mismatched, or
+    malformed explicit input raises ReviewError with a fixed redacted
+    reason; the path, digest values, and file content are never echoed.
+    """
+    if (allowlist_file is None) != (allowlist_sha256 is None):
+        raise ReviewError("allowlist-explicit-incomplete")
+    if allowlist_file is None:
+        return load_allow(root), {"source": "repo-config"}
+    expected_digest = allowlist_sha256.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
+        raise ReviewError("allowlist-sha256-invalid")
+    try:
+        raw = Path(allowlist_file).read_bytes()
+    except OSError:
+        raise ReviewError("allowlist-file-unreadable") from None
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest != expected_digest:
+        raise ReviewError("allowlist-sha256-mismatch") from None
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise ReviewError("allowlist-malformed") from None
+    entries = doc.get("entries") if isinstance(doc, dict) else None
+    if not isinstance(entries, list) or not all(
+            isinstance(entry, dict) for entry in entries):
+        raise ReviewError("allowlist-malformed") from None
+    return entries, {"source": "explicit-file", "sha256": digest}
+
+
+def scan_tree(root: Path, candidate: str,
+              allow_entries: list | None = None) -> dict:
     raw = git(root, "ls-tree", "-r", "-z", "--full-tree", candidate)
     findings: list = []
     allowed: list = []
-    allow_entries = load_allow(root)
+    if allow_entries is None:
+        allow_entries = load_allow(root)
     scanned: set = set()
     files = blobs = 0
     with CatFileBatch(root) as reader:
@@ -202,9 +250,11 @@ def scan_tree(root: Path, candidate: str) -> dict:
                 continue
             header, _, path_b = row.partition(b"\t")
             fields = header.decode("ascii").split()
-            if len(fields) != 3 or fields[1] != "blob":
+            if len(fields) != 3:
                 continue
             path = path_b.decode("utf-8", errors="surrogateescape")
+            if fields[1] != "blob" and not is_private_chat_path(path):
+                continue
             files += 1
             blobs += scan_blob(reader, fields[2], path, findings, scanned,
                                allowed, allow_entries)
@@ -213,7 +263,8 @@ def scan_tree(root: Path, candidate: str) -> dict:
             "findings": findings, "allowed": allowed, "ok": not findings}
 
 
-def scan_history(root: Path, base: str, candidate: str) -> dict:
+def scan_history(root: Path, base: str, candidate: str,
+                 allow_entries: list | None = None) -> dict:
     """Scan each outgoing commit's added and changed file versions."""
     commits = git(root, "rev-list", f"--max-count={HISTORY_COMMIT_LIMIT + 1}",
                   f"{base}..{candidate}").decode().splitlines()
@@ -221,7 +272,8 @@ def scan_history(root: Path, base: str, candidate: str) -> dict:
     commits = commits[:HISTORY_COMMIT_LIMIT]
     findings: list = []
     allowed: list = []
-    allow_entries = load_allow(root)
+    if allow_entries is None:
+        allow_entries = load_allow(root)
     scanned: set = set()
     blobs = 0
     with CatFileBatch(root) as reader:
@@ -248,7 +300,7 @@ def scan_history(root: Path, base: str, candidate: str) -> dict:
                     idx += 1
                 else:
                     path = ""
-                if fields[1] == "160000":
+                if fields[1] == "160000" and not is_private_chat_path(path):
                     raise ReviewError("history-submodule-unverified")
                 blobs += scan_blob(reader, new_oid, path, findings, scanned,
                                    allowed, allow_entries)
@@ -344,6 +396,13 @@ def main() -> int:
     parser.add_argument("--hook-stdin", action="store_true",
                         help="read pre-push stdin ref lines and evaluate them")
     parser.add_argument("--approval-env", default="AWX_PUBLISH_APPROVED")
+    parser.add_argument("--allowlist-file", default=None,
+                        help="manual-only explicit allowlist JSON; requires "
+                             "--allowlist-sha256 and is rejected with "
+                             "--hook-stdin")
+    parser.add_argument("--allowlist-sha256", default=None,
+                        help="expected SHA256 hex of the --allowlist-file "
+                             "bytes (case-insensitive)")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     root = Path(args.root).resolve()
@@ -354,6 +413,12 @@ def main() -> int:
                     "reasons": []}
     incomplete = False
     try:
+        if args.hook_stdin and (args.allowlist_file is not None
+                                or args.allowlist_sha256 is not None):
+            raise ReviewError("allowlist-override-in-hook-mode")
+        allow_entries, allow_source = load_allowlist(
+            root, args.allowlist_file, args.allowlist_sha256)
+        result["allowlist"] = allow_source
         stdin_lines: list[str] = []
         if args.hook_stdin:
             stdin_lines = [ln for ln in sys.stdin.read().splitlines() if ln.strip()]
@@ -367,7 +432,7 @@ def main() -> int:
         candidate_oid = git(root, "rev-parse", "--verify",
                             f"{args.candidate}^{{commit}}").decode().strip()
         result["candidateOid"] = candidate_oid
-        result["treeScan"] = scan_tree(root, candidate_oid)
+        result["treeScan"] = scan_tree(root, candidate_oid, allow_entries)
         if not result["treeScan"]["ok"]:
             result["reasons"].append("tree-secret-or-path-finding")
         if args.base:
@@ -378,7 +443,9 @@ def main() -> int:
                 result["reasons"].append("history-not-verifiable")
                 incomplete = True
             else:
-                result["historyScan"] = scan_history(root, args.base, candidate_oid)
+                result["historyScan"] = scan_history(root, args.base,
+                                                     candidate_oid,
+                                                     allow_entries)
                 if not result["historyScan"]["ok"]:
                     result["reasons"].append("history-secret-or-truncated")
         else:
