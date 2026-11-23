@@ -340,3 +340,7 @@ bin/
 !/__patch_drop__/applied/
 /__patch_drop__/applied/*
 !/__patch_drop__/applied/README.md
+
+# Local chat uploads and pytest cache
+/uploads/chat/
+/.pytest_cache/
