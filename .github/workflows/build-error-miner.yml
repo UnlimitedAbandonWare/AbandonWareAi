@@ -1,25 +1,52 @@
 name: Build Error Miner
 on:
   workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/build-error-miner.yml'
+      - 'scripts/git_guard_fast.py'
+      - 'scripts/git_staged_guard.py'
+      - 'scripts/git_publish_review.py'
+      - 'scripts/test_git_guard_fast.py'
+      - 'scripts/test_git_publish_review.py'
   push:
     paths:
       - 'tools/build_error_miner.py'
+      - 'tools/build_error_secret_mask.py'
       - '.github/workflows/build-error-miner.yml'
       - '**/*.gradle*'
+      - 'scripts/git_guard_fast.py'
+      - 'scripts/git_staged_guard.py'
+      - 'scripts/git_publish_review.py'
+      - 'scripts/test_git_guard_fast.py'
+      - 'scripts/test_git_publish_review.py'
+permissions:
+  contents: read
 jobs:
   scan:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Run miner (if logs uploaded as artifact)
+      - name: Run Git guard regression tests
+        run: |
+          python -B scripts/test_git_guard_fast.py
+          python -B scripts/test_git_publish_review.py
+      - name: Run miner when inputs are present
+        id: mine
+        if: >-
+          ${{ hashFiles('tools/build_error_miner.py') != '' &&
+              hashFiles('tools/build_error_secret_mask.py') != '' &&
+              hashFiles('build-logs/**') != '' }}
         run: |
           mkdir -p analysis
           python tools/build_error_miner.py scan --in "${{ github.workspace }}/build-logs" --out analysis/ci_build_error_report
       - name: Upload report
-        if: always()
+        if: steps.mine.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: build-error-report
