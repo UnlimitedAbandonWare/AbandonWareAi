@@ -88,6 +88,19 @@ test("responseRelayHeaders preserves upstream redirect location", () => {
   assert.equal(headers.get("location"), "/login");
 });
 
+test("responseRelayHeaders preserves upstream set-cookie headers for owner continuity", () => {
+  const upstreamHeaders = new Headers({ "content-type": "application/json" });
+  upstreamHeaders.append("set-cookie", "awx_owner=mobile-owner; Path=/; HttpOnly; SameSite=Lax");
+  const upstream = new Response("{}", { headers: upstreamHeaders });
+
+  const headers = responseRelayHeaders(upstream, new Headers());
+
+  const relayedCookies = typeof headers.getSetCookie === "function"
+    ? headers.getSetCookie()
+    : [headers.get("set-cookie")].filter(Boolean);
+  assert.deepEqual(relayedCookies, ["awx_owner=mobile-owner; Path=/; HttpOnly; SameSite=Lax"]);
+});
+
 test("relayToBackend returns redacted JSON when the backend is unavailable", async () => {
   const request = new Request("http://127.0.0.1:3000/api/rag/query", {
     method: "POST",
@@ -202,6 +215,80 @@ test("user abort while awaiting headers differs from the internal connection tim
   assert.deepEqual(await response.json(), {error: "user_abort", backendPath: "/api/chat/sync", retryable: false});
 });
 
+for (const [reason, expectedStatus] of [["transport_timeout", 504], ["user_abort", 499]]) {
+  test(`relayToBackend ends a stalled request body on ${reason}`, async () => {
+    const stop = new AbortController();
+    let incoming;
+    let inboundCancelled = false;
+    let fetchCalls = 0;
+    let watchdog;
+    const body = new ReadableStream({
+      start(stream) {
+        incoming = stream;
+      },
+      cancel() {
+        inboundCancelled = true;
+      }
+    });
+    const request = new Request("http://127.0.0.1:3000/api/chat/stream", {
+      method: "POST",
+      body,
+      duplex: "half",
+      signal: stop.signal
+    });
+    const pending = relayToBackend(request, "/api/chat/stream", {
+      timeoutMs: reason === "transport_timeout" ? 5 : 1_000,
+      fetchImpl: async () => {
+        fetchCalls++;
+        return Response.json({fixture: true});
+      }
+    });
+    try {
+      if (reason === "user_abort") stop.abort();
+      const response = await Promise.race([
+        pending,
+        new Promise(resolve => { watchdog = setTimeout(resolve, 500); })
+      ]);
+      assert.equal(response?.status, expectedStatus);
+      assert.match(await response.text(), new RegExp(reason));
+      assert.equal(inboundCancelled, true);
+      assert.equal(fetchCalls, 0);
+    } finally {
+      clearTimeout(watchdog);
+      if (!inboundCancelled) incoming.close();
+      await pending;
+    }
+  });
+}
+
+test("relayToBackend does not forward an already partially read request body", async () => {
+  const encoder = new TextEncoder();
+  const request = new Request("http://127.0.0.1:3000/api/chat/stream", {
+    method: "POST",
+    duplex: "half",
+    body: new ReadableStream({
+      start(stream) {
+        stream.enqueue(encoder.encode("prefix"));
+        stream.enqueue(encoder.encode("suffix"));
+        stream.close();
+      }
+    })
+  });
+  const reader = request.body.getReader();
+  await reader.read();
+  reader.releaseLock();
+  let fetchCalls = 0;
+  const response = await relayToBackend(request, "/api/chat/stream", {
+    fetchImpl: async () => {
+      fetchCalls++;
+      return Response.json({fixture: true});
+    }
+  });
+  assert.equal(response.status, 503);
+  assert.match(await response.text(), /backend_unavailable/);
+  assert.equal(fetchCalls, 0);
+});
+
 test("header deadline does not terminate a progressing SSE body", async () => {
   const request = new Request("http://127.0.0.1:3000/api/chat/stream", {headers: {accept: "text/event-stream"}});
   let signal;
@@ -218,6 +305,112 @@ test("header deadline does not terminate a progressing SSE body", async () => {
   });
   assert.match(await response.text(), /event:final/);
   assert.equal(signal.aborted, false);
+});
+
+test("caller abort after SSE headers closes the upstream body", async () => {
+  const stop = new AbortController();
+  const request = new Request("http://127.0.0.1:3000/api/chat/stream", {
+    method: "POST",
+    headers: {accept: "text/event-stream"},
+    body: "{}",
+    signal: stop.signal
+  });
+  let upstreamSignal;
+  let cancelReason;
+  const response = await relayToBackend(request, "/api/chat/stream", {
+    fetchImpl: async (_url, init) => {
+      upstreamSignal = init.signal;
+      return new Response(new ReadableStream({
+        start(out) {
+          out.enqueue(new TextEncoder().encode(": heartbeat\n\n"));
+        },
+        cancel(reason) {
+          cancelReason = reason;
+        }
+      }), {headers: {"content-type": "text/event-stream"}});
+    }
+  });
+  const reader = response.body.getReader();
+  try {
+    assert.equal(response.status, 200);
+    assert.equal(new TextDecoder().decode((await reader.read()).value), ": heartbeat\n\n");
+    stop.abort();
+    assert.equal(upstreamSignal.aborted, true);
+    await assert.rejects(reader.read(), {name: "AbortError"});
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  assert.equal(cancelReason?.name, "AbortError");
+});
+
+test("downstream SSE cancellation releases the upstream body and caller listener", async () => {
+  const stop = new AbortController();
+  const request = new Request("http://127.0.0.1:3000/api/chat/stream", {
+    headers: {accept: "text/event-stream"},
+    signal: stop.signal
+  });
+  let upstreamSignal;
+  let cancelReason;
+  const response = await relayToBackend(request, "/api/chat/stream", {
+    fetchImpl: async (_url, init) => {
+      upstreamSignal = init.signal;
+      return new Response(new ReadableStream({
+        cancel(reason) {
+          cancelReason = reason;
+        }
+      }), {headers: {"content-type": "text/event-stream"}});
+    }
+  });
+  await response.body.cancel("downstream closed");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(cancelReason, "downstream closed");
+  stop.abort();
+  assert.equal(upstreamSignal.aborted, false);
+});
+
+test("caller abort discards a buffered SSE chunk before the downstream starts reading", async () => {
+  const stop = new AbortController();
+  const request = new Request("http://127.0.0.1:3000/api/chat/stream", {signal: stop.signal});
+  let cancelReason;
+  const upstream = new ReadableStream({
+    start(out) {
+      out.enqueue(new TextEncoder().encode(": heartbeat\n\n"));
+    },
+    cancel(reason) {
+      cancelReason = reason;
+    }
+  });
+  const response = await relayToBackend(request, "/api/chat/stream", {
+    fetchImpl: async () => new Response(upstream, {headers: {"content-type": "text/event-stream"}})
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  stop.abort();
+  const reader = response.body.getReader();
+  try {
+    await assert.rejects(reader.read(), {name: "AbortError"});
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(upstream.locked, false);
+  assert.equal(cancelReason?.name, "AbortError");
+});
+
+test("relayToBackend rejects an upstream body that already has a reader", async () => {
+  const request = new Request("http://127.0.0.1:3000/api/chat/stream");
+  const upstream = new Response(new ReadableStream());
+  const reader = upstream.body.getReader();
+  try {
+    const response = await relayToBackend(request, "/api/chat/stream", {
+      fetchImpl: async () => upstream
+    });
+    assert.equal(response.status, 503);
+    assert.match(await response.text(), /backend_unavailable/);
+  } finally {
+    reader.releaseLock();
+  }
 });
 
 test("relayToBackend returns an SSE error frame for unavailable stream backend", async () => {
