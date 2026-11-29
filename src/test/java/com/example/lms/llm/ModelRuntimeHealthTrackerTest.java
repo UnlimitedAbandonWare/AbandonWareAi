@@ -191,10 +191,10 @@ class ModelRuntimeHealthTrackerTest {
 
     @Test
     void routeSnapshotsRetainOnlyHashAndBoundedLabels() {
-        String rawProviderSecret = "openai-sk-"" + ""modelHealthSecretabcdefghijklmnopqrstuvwxyz";
+        String rawProviderSecret = "openai-sk-" + "modelHealthSecretabcdefghijklmnopqrstuvwxyz";
         String rawModelSecret = "model-sb_secret_modelhealth123456";
         String rawEndpoint = "https://user:private-password@private.example.test:8443/v1/responses"
-                + "?api_key=sk-"" + ""endpointSecretabcdefghijklmnopqrstuvwxyz#private-fragment";
+                + "?api_key=sk-" + "endpointSecretabcdefghijklmnopqrstuvwxyz#private-fragment";
         String rawContext = "RAW_PRIVATE_CONTEXT_81 owner-token=private-token";
         ModelRuntimeHealthTracker tracker = new ModelRuntimeHealthTracker();
         SelectedRoute selected = selectedRoute(

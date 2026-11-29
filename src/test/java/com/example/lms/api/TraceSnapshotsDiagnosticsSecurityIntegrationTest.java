@@ -68,7 +68,7 @@ class TraceSnapshotsDiagnosticsSecurityIntegrationTest {
     private static final String RAW_REQUEST_ID = "raw-parent-request-id-must-not-leak";
     private static final String RAW_TRACE_ID = "raw-parent-trace-id-must-not-leak";
     private static final String RAW_QUERY = "raw-query-must-not-leak";
-    private static final String RAW_AUTHORIZATION = "raw-authorization-must-not-leak";
+    private static final String RAW_AUTHORIZATION = "dummy-auth-fixture";
     private static final List<String> APPROVED_NODE_HASH_KEYS = List.of(
             "ensemble.node.support.requestHash",
             "ensemble.node.support.traceHash",
@@ -399,7 +399,7 @@ class TraceSnapshotsDiagnosticsSecurityIntegrationTest {
                 "hash:abcdef123456 ",
                 "hash:abcdef123456\nsuffix",
                 "prefix-hash:abcdef123456",
-                "sk-"" + ""live-secret-shaped-hash-value",
+                "sk-" + "live-secret-shaped-hash-value",
                 123,
                 Map.of("raw", "map-hash-value-must-not-leak"),
                 null
@@ -414,7 +414,7 @@ class TraceSnapshotsDiagnosticsSecurityIntegrationTest {
             for (String key : APPROVED_NODE_HASH_KEYS) {
                 result.andExpect(jsonPath("$['trace']['" + key + "']").value("(redacted)"));
             }
-            result.andExpect(content().string(not(containsString("sk-"" + ""live-secret-shaped-hash-value"))))
+            result.andExpect(content().string(not(containsString("sk-" + "live-secret-shaped-hash-value"))))
                     .andExpect(content().string(not(containsString("map-hash-value-must-not-leak"))));
         }
     }

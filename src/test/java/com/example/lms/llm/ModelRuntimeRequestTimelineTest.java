@@ -52,7 +52,7 @@ class ModelRuntimeRequestTimelineTest {
     void routeSelectionKeepsAttemptSuccessSeparateFromFinalSemanticPromotion() {
         String rawRouteKey = "ROUTE_PRIVATE_81 owner-token=private-route-token";
         String rawEndpoint = "https://user:private-password@127.0.0.1:11434/v1/chat/completions"
-                + "?api_key=sk-"" + ""privateEndpointabcdefghijklmnopqrstuvwxyz#private-fragment";
+                + "?api_key=sk-" + "privateEndpointabcdefghijklmnopqrstuvwxyz#private-fragment";
         ModelRuntimeHealthTracker tracker = new ModelRuntimeHealthTracker();
         String timelineId = tracker.beginRequestTimeline(
                 "semantic-request-private", "semantic-session-private");

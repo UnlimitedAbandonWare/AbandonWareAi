@@ -57,13 +57,13 @@ class SettingsControllerSecretMaskAspectTest {
 
     @Test
     void getAllSettingsMasksAwsAccessKeySettings() throws Throwable {
-        assertMasked("aws_access_key_id", "AKIA"" + ""0000000000000000");
+        assertMasked("aws_access_key_id", "AKIA" + "0000000000000000");
     }
 
     @Test
     void getAllSettingsMasksPemPrivateKeyMaterial() throws Throwable {
         assertMasked("displayPem",
-                "-----BEGIN "" + ""PRIVATE KEY-----\nsynthetic-test-material\n-----END "" + ""PRIVATE KEY-----");
+                "-----BEGIN " + "PRIVATE KEY-----\nsynthetic-test-material\n-----END " + "PRIVATE KEY-----");
     }
 
     @Test
