@@ -2,6 +2,7 @@
 
 Reads a routed awx.orchestra-signal.v1 signal and writes
   var/orchestra/outbox/PASTE_<AGENT>_<topic>_<yyyymmdd>.txt
+  or PASTE_AGY_<signal-id>_<topic>_<yyyymmdd>.txt for manual Antigravity handoff,
 plus a `말로:` one-liner the user can type into that agent's chat.
 
 This tool NEVER sends anything anywhere — it only writes the local file and
@@ -14,6 +15,10 @@ import re
 import sys
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
+
+from night_learning_recall import recall
+from orchestra_route import decide, next_agent
+from orchestra_signal import GIT_MEMORY_RESTORE_REQUIRED, git_memory_only, secret_free, validate_signal
 
 SCHEMA = "awx.orchestra-paste.v1"
 
@@ -44,10 +49,22 @@ def load_json(path):
     return json.loads(Path(path).read_text(encoding="utf-8-sig"))
 
 
-def find_signal(root, store, ref):
-    path = Path(ref)
-    if path.is_file():
-        return load_json(path)
+def write_continuation(path, body):
+    try:
+        with path.open("x", encoding="utf-8") as stream:
+            stream.write(body)
+    except FileExistsError:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 128 * 1024:
+            raise ValueError("continuation-output-conflict") from None
+        if path.read_text(encoding="utf-8", errors="replace") != body:
+            raise ValueError("continuation-output-conflict") from None
+
+
+def find_signal(root, store, ref, *, stored_only=False):
+    if not stored_only:
+        path = Path(ref)
+        if path.is_file():
+            return load_json(path)
     base = Path(root) / store
     for part in ("inbox", "outbox"):
         hits = sorted((base / part).glob("*/" + ref + ".json"))
@@ -94,9 +111,66 @@ def common_tail(agent):
     )
 
 
-def render(agent, sig):
+def render_continuation(agent, sig, parent=None, *, signal_store=DEFAULT_STORE, root=None):
+    """Render a manual development handoff using an existing Orchestra signal."""
+    if agent not in ("agy", "codex"):
+        raise ValueError("continuation-requires-agy-or-codex")
+    errors = validate_signal(sig)
+    if errors:
+        raise ValueError("invalid-continuation-signal:" + ",".join(errors))
+    if sig.get("continuation") is not True or sig["status"] == "dropped":
+        raise ValueError("continuation-requires-active-development-signal")
+    sender = "codex" if agent == "agy" else "agy"
+    if sig["from"] != sender or sig["kind"] not in ("codex-brief", "patch-report", "verify-finding"):
+        raise ValueError("continuation-requires-development-signal-from-previous-client")
+    if "methodPolicy" in sig:
+        raise ValueError("continuation-requires-normal-method-policy-route")
+    if sig["parentId"] and (validate_signal(parent) or parent["id"] != sig["parentId"]
+                            or parent["fromTask"] != sig["fromTask"]):
+        raise ValueError("continuation-parent-task-mismatch")
+
+    context = "\n".join(
+        f"- {field}: {json.dumps(sig[field], ensure_ascii=False)}"
+        for field in ("fromTask", "toTask", "lastCheckpoint", "ownedChanges", "openItems", "findings")
+        if sig[field]
+    )
+    practice = recall(root, context=f"{sig.get('summary') or ''}\n{sig['notes']}") if root is not None else None
+    body = (
+        "[개발 작업 수동 인계]\n" + signal_block(sig)
+        + f"\n## 작업 연결\n- 이전 환경 {sender} / 받을 환경 {agent}\n{context}\n"
+        + f"- signalStore: {json.dumps(signal_store, ensure_ascii=False)}\n"
+        + "\n## 재개 기록\n" + sig["notes"].strip() + "\n"
+        + (f"\n## 최근 개발 학습\n- {practice}\n" if practice else "")
+        + "\n## 재개 확인\n"
+        + "- 사용자가 공식 클라이언트에서 지시서를 연다. 수신자는 "
+        + "`demo1-swe21-sol-orchestrator`의 개발 인계 절차를 따른다.\n"
+        + "- 정본 루트·브랜치·HEAD·대상 파일 해시와 lease를 대조한 뒤 다음 검사 한 개를 실행한다.\n"
+        + "- 겹치는 범위나 유효성을 재확인할 수 없는 증거는 보류한다. 쓰기 권한은 기존 작업 범위를 따른다.\n"
+        + f"- `verify-finding` 또는 `patch-report`를 `--parent {sig['id']}`로 연결한다. "
+        + "같은 저장소에서 부모를 확인하고 반환 신호를 연결한다. "
+        + "같은 작업 ID, 실행한 검사와 결과, 남은 수락 조건을 기록한다.\n"
+    )
+    secret_free(body, "continuation")
+    return body
+
+
+def render(agent, sig, decision=None):
     head = signal_block(sig)
     notes = (sig.get("notes") or "").strip()
+    if "methodPolicy" in sig and agent in ("codex", "devin"):
+        if not decision or not decision.get("routable"):
+            raise ValueError("method-policy-handoff-held")
+        method = decision["methodPolicy"]
+        if method["action"] == "MEASURE":
+            minutes = method["nextStep"]["maxMinutes"]
+            return (
+                "[측정 작업]\n" + head
+                + f"\n- 작업 ID {sig['taskId']} / 범위 ID {sig['scopeId']}\n"
+                + f"\n## 읽기 전용\n최대 {minutes}분 동안 기존 근거와 범위 안에서 접근 방법을 평가합니다.\n"
+                + "소스·설정·저장소 상태를 변경하지 않습니다. 외부 호출과 재시작은 0회입니다.\n"
+                + "원래 신호 ID와 함께 측정 결과, 실행한 검사, 미확인 항목을 반환합니다.\n"
+                + common_tail(agent)
+            )
     if agent == "codex":
         return (
             "[ANTI-STOP]\n읽고 설계만 하지 말고 끝까지 구현·검증·보고합니다.\n\n"
@@ -109,6 +183,22 @@ def render(agent, sig):
             + "\n[ANTI-STOP] 설계만 쓰고 멈추지 마세요.\n"
         )
     if agent == "devin":
+        kind = sig.get("kind")
+        if sig.get("lane") == "DEVIN" and kind in ("research-question", "idea"):
+            if kind == "research-question":
+                assignment = (
+                    "공개 1차 자료를 확인하고 출처, 확인 날짜, 근거가 부족한 항목을 "
+                    "web-evidence 신호 형식으로 반환합니다.\n"
+                )
+            else:
+                assignment = "실행 전에 가능한 접근, 반례, 확인이 필요한 항목을 정리해 반환합니다.\n"
+            return (
+                "[데빈 작업]\n" + head
+                + "\n## 읽기 전용\n소스·설정·저장소 상태를 변경하지 않습니다.\n"
+                + assignment
+                + common_tail(agent)
+                + (f"\n## 참고 메모\n{notes}\n" if notes else "")
+            )
         return (
             "[데빈 작업]\n" + head
             + "\n## 허용\n새 파일만: scripts/orchestra_*·test_*·fixtures·docs·.agents 스킬/규칙.\n"
@@ -126,12 +216,13 @@ def render(agent, sig):
             + "4. 받을 사람: codex (지시서), grokbot (PC 소스 대조·필터)\n"
             + "\n## 입력\n- ZIP: Pack-GPTPro.bat 프로필 product-source (사용자가 실행)\n"
             + "- web-evidence 신호: "
-            + (", ".join(sig.get("evidenceIds") or []) or "(없음 — agy 조사 먼저 권장)") + "\n"
+            + (", ".join(sig.get("evidenceIds") or []) or "(없음 — Devin 조사 먼저 권장)") + "\n"
             + common_tail(agent)
         )
     if agent == "agy":
         return (
-            "[agy 조사 요청]\n" + head
+            "[Antigravity 수동 인계]\n" + head
+            + "\n사용자가 공식 IDE 또는 CLI 독립 세션에서 이 지시서를 열어 진행합니다.\n"
             + "\n## 할 일\n"
             + "1. 위 요약을 조사 질문으로 웹서치(결과·출처 수집).\n"
             + "2. 합치기: `python -B scripts/agy_web_fuse.py`(Weighted-RRF·신선도·중복).\n"
@@ -139,8 +230,9 @@ def render(agent, sig):
             + "3. 결과를 web-evidence 신호로 회수:\n"
             + "   `python -B scripts/orchestra_signal.py new --from agy --kind web-evidence "
             + "--summary \"<한 줄 결론>\" --parent " + str(sig.get("id")) + "`\n"
-            + "Grok Bot 서브 역할이면 demo1-agy-grokbot-mode의 팩 형식으로 답변.\n"
+            + "결과에는 원래 신호 ID, 확인한 소스·출처, 실행한 검증과 남은 불확실성을 적습니다.\n"
             + common_tail(agent)
+            + (f"\n## 검토 조건과 참고 메모\n{notes}\n" if notes else "")
         )
     if agent == "grokbot":
         return (
@@ -161,27 +253,73 @@ def main():
     parser.add_argument("--id", dest="signal", required=True)
     parser.add_argument("--agent", required=True,
                         choices=("codex", "devin", "gptpro", "agy", "grokbot", "clean", "user"))
+    parser.add_argument("--continuation", action="store_true",
+                        help="render a manual development handoff between Codex and Antigravity")
     parser.add_argument("--outdir", default=DEFAULT_OUTDIR)
     args = parser.parse_args()
 
     try:
-        sig = find_signal(args.root, args.store, args.signal)
-        body = render(args.agent, sig)
+        signal_is_id = bool(re.fullmatch(r"[0-9a-f]{12}", args.signal))
+        sig = find_signal(args.root, args.store, args.signal,
+                          stored_only=args.continuation and signal_is_id)
+        if git_memory_only(sig):
+            raise ValueError(GIT_MEMORY_RESTORE_REQUIRED)
+        agent_label = args.agent.upper()
+        if args.continuation:
+            if not isinstance(sig, dict):
+                raise ValueError("invalid-continuation-signal:signal-not-object")
+            signal_id = sig.get("id")
+            if signal_is_id and args.signal != signal_id:
+                raise ValueError("continuation-signal-id-mismatch")
+            if not signal_is_id:
+                if not isinstance(signal_id, str) or not re.fullmatch(r"[0-9a-f]{12}", signal_id):
+                    raise ValueError("invalid-continuation-signal-id")
+                registered = find_signal(args.root, args.store, signal_id, stored_only=True)
+                if registered != sig:
+                    raise ValueError("continuation-signal-file-store-mismatch")
+            parent_id = sig.get("parentId")
+            parent = None
+            if isinstance(parent_id, str) and re.fullmatch(r"[0-9a-f]{12}", parent_id):
+                parent = find_signal(args.root, args.store, parent_id, stored_only=True)
+            signal_store = Path(args.store).as_posix()
+            body = render_continuation(args.agent, sig, parent, signal_store=signal_store, root=args.root)
+            agent_label = f"{agent_label}_{sig['id']}_CONTINUATION"
+        elif args.agent == "agy":
+            signal_id = sig.get("id")
+            if not isinstance(signal_id, str) or not re.fullmatch(r"[0-9a-f]{12}", signal_id):
+                raise ValueError("invalid-agy-signal-id")
+            agent_label = f"AGY_{signal_id}"
+        decision = None
+        if not args.continuation and "methodPolicy" in sig and args.agent in ("codex", "devin"):
+            rules = load_json(Path(args.root) / args.rules)
+            decision = decide(args.root, args.store, sig, rules)
+            if decision.get("routable") and next_agent(decision["lane"], sig, rules) != args.agent:
+                raise ValueError("method-policy-handoff-agent-mismatch")
+            if decision.get("routable"):
+                sig = dict(sig, lane=decision["lane"])
+        if not args.continuation:
+            body = render(args.agent, sig, decision)
         day = datetime.now(timezone(timedelta(hours=9))).strftime("%Y%m%d")
-        name = f"PASTE_{args.agent.upper()}_{slug(sig.get('summary'))}_{day}.txt"
+        name = f"PASTE_{agent_label}_{slug(sig.get('summary'))}_{day}.txt"
         out_dir = Path(args.root) / args.outdir
         out_dir.mkdir(parents=True, exist_ok=True)
         out_path = out_dir / name
-        out_path.write_text(body, encoding="utf-8")
+        if args.continuation:
+            write_continuation(out_path, body)
+        else:
+            out_path.write_text(body, encoding="utf-8")
         mallow = f"말로: 「{out_path.as_posix()} 내용을 그대로 붙여넣어 진행해줘」"
-        print(json.dumps({
+        receipt = {
             "schemaVersion": SCHEMA,
             "signalId": sig.get("id"),
             "agent": args.agent,
             "pasteFile": str(out_path),
             "mallowLine": mallow,
             "autoSent": False,
-        }, ensure_ascii=False, indent=2))
+        }
+        if args.continuation:
+            receipt["signalStore"] = signal_store
+        print(json.dumps(receipt, ensure_ascii=False, indent=2))
         return 0
     except (OSError, ValueError) as exc:
         print(json.dumps({"schemaVersion": SCHEMA, "status": "error",

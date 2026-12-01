@@ -43,6 +43,8 @@ from pathlib import Path
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+# nmb1110: best-effort — console encoding setup only; old streams/pipes
+# still work when reconfigure is unavailable
 except (AttributeError, OSError):
     pass
 
@@ -60,12 +62,19 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _nmb_warn(func: str, exc: BaseException) -> None:
+    """Surface a swallowed failure on stderr; return contract unchanged."""
+    detail = ("%s: %s" % (type(exc).__name__, exc))[:80]
+    print("[NMB] %s: %s" % (func, detail), file=sys.stderr)
+
+
 def _parse_ts(value: str):
     if not value:
         return None
     try:
         return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except ValueError:
+    except ValueError as exc:
+        _nmb_warn("_parse_ts", exc)
         return None
 
 
@@ -94,8 +103,10 @@ def _pid_alive(pid: int):
             if err == 5:  # ACCESS_DENIED: exists but protected
                 return True
             return None
+        # nmb1110: best-effort — None=unknown is the documented tri-state
         except (AttributeError, OSError):
             return None
+    # nmb1110: best-effort — tri-state contract: alive/absent/unknown
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -132,6 +143,8 @@ def _scan_locks(root: Path) -> dict:
                "reason": "", "ownerId": None, "expiresAtUtc": None,
                "ownerProcessId": None, "targetPaths": []}
         lease_file = lock_dir / "lease.json"
+        # nmb1110: best-effort — unreadable lease is surfaced as
+        # lifecycle=orphan / reason=lease-json-unreadable, not hidden
         try:
             lease = json.loads(lease_file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -146,6 +159,7 @@ def _scan_locks(root: Path) -> dict:
         row["targetPaths"] = lease.get("targetPaths") or []
         expires = _parse_ts(row["expiresAtUtc"])
         pid = lease.get("ownerProcessId") or 0
+        # nmb1110: best-effort — non-integer pid degrades to 0=unknown
         try:
             pid = int(pid)
         except (TypeError, ValueError):
@@ -182,7 +196,8 @@ def _scan_journals(root: Path, stale_hours: float) -> dict:
         for jf in sorted(base.glob("*/journal.json")):
             try:
                 j = json.loads(jf.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+            except (OSError, ValueError) as exc:
+                _nmb_warn("_scan_journals", exc)
                 continue
             if str(j.get("status")) != "in_progress":
                 continue
@@ -226,7 +241,8 @@ def _devin_session_locks(devin_home: Path, stale_hours: float) -> dict:
         try:
             if p.stat().st_mtime < cutoff:
                 stale += 1
-        except OSError:
+        except OSError as exc:
+            _nmb_warn("_devin_session_locks", exc)
             continue
     out.update({"count": count, "staleCount": stale,
                 "pileupWarn": count > 20})
@@ -340,11 +356,13 @@ def _signal_check(store: Path, sid: str) -> dict:
         body = path.read_text(encoding="utf-8")
         time.sleep(0.05)
         second = path.stat()
-    except OSError:
+    except OSError as exc:
+        _nmb_warn("_signal_check", exc)
         return out
     out["found"] = True
     out["path"] = str(path)
     out["bytes"] = first.st_size
+    # nmb1110: best-effort — invalid JSON is surfaced via jsonValid=False
     try:
         sig = json.loads(body)
         out["jsonValid"] = True
@@ -361,7 +379,9 @@ def _signal_check(store: Path, sid: str) -> dict:
             errs = orchestra_signal.validate_signal(sig)
             out["schemaValid"] = not errs
             out["schemaErrors"] = errs[:5]
-        except Exception as exc:  # validation is advisory, never gates
+        # nmb1110: best-effort — surfaced via schemaErrors
+        # validator-unavailable; validation is advisory, never gates
+        except Exception as exc:
             out["schemaValid"] = None
             out["schemaErrors"] = ["validator-unavailable:%s"
                                    % type(exc).__name__]
@@ -379,6 +399,8 @@ def _port_check(port: int, timeout_sec: float) -> dict:
             with socket.create_connection(("127.0.0.1", port), timeout=0.5):
                 opened = True
                 break
+        # nmb1110: best-effort — bounded probe retry; open=False is the
+        # reported verdict, not a hidden success
         except OSError:
             if time.monotonic() >= deadline:
                 break
@@ -441,6 +463,7 @@ def main(argv=None) -> int:
             code, result = cmd_pre_flight(args)
         else:
             code, result = cmd_post_barrier(args)
+    # nmb1110: best-effort — surfaced as status=error JSON + exit 1
     except (OSError, ValueError) as exc:
         print(json.dumps({"schemaVersion": SCHEMA, "action": args.action,
                           "status": "error", "reason": str(exc)},

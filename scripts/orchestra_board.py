@@ -122,14 +122,21 @@ def build(root, store, hours):
     overlaps = []
     live = [s for s in signals
             if s.get("status") in ("new", "routed", "in-progress")]
-    for lease in active_leases:
-        leased = {t.replace("\\", "/").casefold() for t in lease["targets"]}
-        for sig in live:
-            hits = sorted(leased & {f.replace("\\", "/").casefold()
-                                    for f in (sig.get("files") or [])})
-            if hits:
-                overlaps.append({"lease": lease["topic"], "signal": sig.get("id"),
-                                 "files": hits})
+    if active_leases:
+        signal_files = (
+            (sig.get("id"), {f.replace("\\", "/").casefold() for f in (sig.get("files") or [])})
+            for sig in live
+        )
+        # Reuse normalized paths across leases and avoid caching them for a single lease.
+        if len(active_leases) > 1:
+            signal_files = tuple(signal_files)
+        for lease in active_leases:
+            leased = {t.replace("\\", "/").casefold() for t in lease["targets"]}
+            for signal_id, files in signal_files:
+                hits = leased & files
+                if hits:
+                    overlaps.append({"lease": lease["topic"], "signal": signal_id,
+                                     "files": sorted(hits)})
 
     # Budget use per live signal.
     budget_rows = []

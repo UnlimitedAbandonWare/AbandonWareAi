@@ -9,6 +9,9 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
+
+from orchestra_signal import iter_signals, write_signal
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -37,6 +40,46 @@ def check(name, cond, detail=""):
     else:
         FAILS.append(name)
         print(f"  FAIL {name} {detail}")
+
+
+def check_atomic_publication(store):
+    previous = {"id": "000000000001", "summary": "previous"}
+    replacement = dict(previous, summary="new \uac80\uc99d")
+    path = write_signal(store, "inbox", "codex", previous)
+    original_bytes = path.read_bytes()
+    replace = Path.replace
+    staged_paths = []
+
+    def observe_replace(staged, destination):
+        staged_paths.append(staged)
+        check("poll sees only the previous signal before replacement",
+              list(iter_signals(store)) == [(previous, path)])
+        check("complete JSON staged in the destination directory",
+              staged.parent == path.parent
+              and json.loads(staged.read_text(encoding="utf-8")) == replacement)
+        if len(staged_paths) == 1:
+            raise PermissionError("injected signal replacement failure")
+        return replace(staged, destination)
+
+    with patch.object(Path, "replace", observe_replace):
+        try:
+            write_signal(store, "inbox", "codex", replacement)
+        except PermissionError:
+            check("failed replacement preserves the old receipt",
+                  path.read_bytes() == original_bytes)
+        else:
+            check("replacement failure propagates", False)
+        guard = path.with_name(path.name + ".lock.guard")
+        check("failed replacement leaves only the signal and stable guard",
+              set(path.parent.iterdir()) == {path, guard})
+        check("successful replacement preserves the signal path",
+              write_signal(store, "inbox", "codex", replacement) == path)
+
+    check("each publication uses its own temp file",
+          len(staged_paths) == 2 and staged_paths[0] != staged_paths[1])
+    check("poll sees only the complete replacement",
+          list(iter_signals(store)) == [(replacement, path)]
+          and set(path.parent.iterdir()) == {path, guard})
 
 
 def main():
@@ -109,6 +152,8 @@ def main():
         check("list count", li["count"] == 3)
         li2 = run(["list", "--status", "done"])
         check("list filter", li2["count"] == 1 and li2["signals"][0]["id"] == sid)
+
+        check_atomic_publication(STORE / "atomic")
 
         print(f"\n{len(FAILS)} failures")
         return 1 if FAILS else 0

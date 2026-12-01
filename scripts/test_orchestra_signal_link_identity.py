@@ -3,14 +3,23 @@
 Run: python -B scripts/test_orchestra_signal_link_identity.py
 Synthetic handoff maps below are fixtures, not dispatcher integration evidence.
 """
+import errno
 import hashlib
 import json
+import os
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier, BrokenBarrierError
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import orchestra_signal as sut
+import owned_file_lock as lock_module
 
 METRICS = {"links": [], "referenceChecks": 0, "orphanReferences": 0,
            "mappingAttempts": 0, "duplicateSideEffects": 0}
@@ -62,6 +71,133 @@ class LinkIdentityTest(unittest.TestCase):
         self.assertEqual("0be3ead409c5", root["id"])
         self.assertEqual("ab8c68366af1", child["id"])
         self.assert_valid()
+
+    def test_aged_legacy_signal_lock_is_preserved(self):
+        signal_path = self.store / "signal"
+        marker = signal_path.with_suffix(".lock")
+        original = json.dumps({"pid": os.getpid()}).encode()
+        marker.write_bytes(original)
+        old = time.time() - 7200
+        os.utime(marker, (old, old))
+        with patch.object(sut, "LOCK_TIMEOUT_SECONDS", 0):
+            with self.assertRaisesRegex(sut.SignalError, "signal-lock-timeout"):
+                with sut.signal_lock(signal_path):
+                    self.fail("entered a live owner's critical section")
+        self.assertEqual(marker.read_bytes(), original)
+
+    def test_real_holder_exit_releases_guard_and_allows_safe_reclaim(self):
+        signal_path = self.store / "signal"
+        marker = signal_path.with_suffix(".lock")
+        ready = self.store / "ready"
+        code = (
+            "from pathlib import Path; import os,sys; "
+            "from contextlib import ExitStack; from orchestra_signal import signal_lock; "
+            "stack=ExitStack(); stack.enter_context(signal_lock(Path(sys.argv[1]))); "
+            "Path(sys.argv[2]).write_text(str(os.getpid())); sys.stdin.read(); os._exit(0)"
+        )
+        with subprocess.Popen([sys.executable, "-B", "-c", code, str(signal_path), str(ready)],
+                              cwd=Path(sut.__file__).parent, stdin=subprocess.PIPE) as holder:
+            try:
+                deadline = time.monotonic() + 10
+                while not ready.exists() and holder.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(ready.is_file())
+                original = marker.read_bytes()
+                self.assertEqual(json.loads(original)["pid"], int(ready.read_text()))
+                old = time.time() - 7200
+                os.utime(marker, (old, old))
+                with patch.object(sut, "LOCK_TIMEOUT_SECONDS", 0):
+                    with self.assertRaisesRegex(sut.SignalError, "signal-lock-timeout"):
+                        with sut.signal_lock(signal_path):
+                            self.fail("entered a live owner's critical section")
+                self.assertEqual(marker.read_bytes(), original)
+            finally:
+                holder.stdin.close()
+                holder.wait(timeout=5)
+        self.assertEqual(holder.returncode, 0)
+        self.assertEqual(marker.read_bytes(), original)
+        with sut.signal_lock(signal_path):
+            self.assertNotEqual(marker.read_bytes(), original)
+            self.assertEqual(json.loads(marker.read_bytes())["pid"], os.getpid())
+        self.assertFalse(marker.exists())
+
+    def test_unlock_retains_a_different_generation(self):
+        signal_path = self.store / "signal"
+        marker = signal_path.with_suffix(".lock")
+        with sut.signal_lock(signal_path):
+            successor = b'{"pid":1234,"generation":"successor"}'
+            marker.write_bytes(successor)
+        self.assertEqual(marker.read_bytes(), successor)
+
+    def test_partial_owner_write_leaves_no_authoritative_marker(self):
+        signal_path = self.store / "signal"
+        marker = signal_path.with_suffix(".lock")
+        real_temp = tempfile.NamedTemporaryFile
+
+        def fail_after_partial_write(**options):
+            stream = real_temp(**options)
+            write = stream.write
+
+            def write_partial(value):
+                write(value[:11])
+                raise OSError(errno.ENOSPC, "synthetic marker write failure")
+
+            stream.write = write_partial
+            return stream
+
+        with patch.object(lock_module.tempfile, "NamedTemporaryFile", side_effect=fail_after_partial_write):
+            with self.assertRaises(OSError) as raised:
+                with sut.signal_lock(signal_path):
+                    self.fail("partial owner marker entered the critical section")
+        self.assertEqual(raised.exception.errno, errno.ENOSPC)
+        self.assertFalse(marker.exists())
+        self.assertFalse(list(self.store.glob("*.owner-pending")))
+        with sut.signal_lock(signal_path):
+            self.assertTrue(marker.is_file())
+
+    def test_concurrent_create_has_one_winner_across_inboxes(self):
+        write = sut.write_signal
+        barrier = Barrier(2)
+
+        def create(to):
+            barrier.wait(timeout=4)
+            return self.new("concurrent signal", to=to)
+
+        def delayed_write(*args, **kwargs):
+            # On the old code both creates reach this seam before either writes.
+            try:
+                writes.wait(timeout=0.3)
+            except BrokenBarrierError:
+                pass
+            return write(*args, **kwargs)
+
+        writes = Barrier(2)
+        with patch.object(sut, "write_signal", side_effect=delayed_write):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                rows = list(pool.map(create, ("codex", "gptpro")))
+        self.assertEqual([False, True], sorted(row["stored"] for row in rows))
+        self.assertEqual(1, len(self.snapshot()))
+
+    def test_link_refuses_state_changed_after_snapshot(self):
+        parent = self.new("snapshot parent")["id"]
+        child = self.new("snapshot child")["id"]
+        path = sut.find_signal(self.store, child)
+        fingerprint = sut.fingerprint
+        changed = False
+
+        def change_before_fingerprint(target):
+            nonlocal changed
+            if target == path and not changed:
+                changed = True
+                sig = json.loads(path.read_bytes())
+                sig["status"] = "in-progress"
+                sut._atomic_write(path, sig)
+            return fingerprint(target)
+
+        with patch.object(sut, "fingerprint", side_effect=change_before_fingerprint):
+            with self.assertRaisesRegex(sut.SignalError, "lost-update-conflict"):
+                self.link(parent, child)
+        self.assertEqual("in-progress", self.read(child)["status"])
 
     def test_parent_at_create_then_link(self):
         p = self.new("parent")["id"]
@@ -171,6 +307,33 @@ class LinkIdentityTest(unittest.TestCase):
         self.check_refs([c])
         self.assertEqual(c, self.new("child", parent=b)["id"])
         self.assert_valid()
+
+    def test_continuation_refuses_missing_or_wrong_task_parent_without_writes(self):
+        foreign = self.new("other task", from_task="another-task")["id"]
+        before = self.snapshot()
+        for parent in ("0123456789ab", foreign):
+            with self.subTest(parent=parent):
+                with self.assertRaisesRegex(sut.SignalError, "continuation-parent-task-mismatch"):
+                    self.new("return", parent=parent, sender="agy", kind="verify-finding",
+                             continuation=True, notes="Focused test completed.")
+                self.assertEqual(before, self.snapshot())
+
+    def test_continuation_reparent_rejects_different_task_and_keeps_roundtrip(self):
+        from orchestra_paste import render_continuation
+
+        parent = self.new("handoff", sender="codex", kind="codex-brief",
+                          continuation=True, notes="Resume the focused test.")["id"]
+        foreign = self.new("other task", from_task="another-task")["id"]
+        child = self.new("return", parent=parent, sender="agy", kind="verify-finding",
+                         continuation=True, notes="Focused test completed.")["id"]
+        self.link(parent, child)
+        before = self.snapshot()
+        with self.assertRaisesRegex(sut.SignalError, "continuation-parent-task-mismatch"):
+            self.link(foreign, child)
+        self.assertEqual(before, self.snapshot())
+        self.assertEqual(1, self.read(child)["roundtrips"])
+        self.assertIn("Focused test completed.",
+                      render_continuation("codex", self.read(child), self.read(parent)))
 
     def test_link_rejects_duplicate_target_context_without_writes(self):
         a, b = self.new("a")["id"], self.new("b")["id"]

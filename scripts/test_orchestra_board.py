@@ -53,6 +53,10 @@ def main():
         (store / "inbox" / "codex" / "abcd1234ef01.json").write_text(
             json.dumps(sig), encoding="utf-8")
 
+        rel_store = store.relative_to(tmp).as_posix()
+        zero = board.build(str(tmp), rel_store, 24)
+        check("zero leases omit overlaps", zero["activeLeases"] == [] and zero["overlaps"] == [])
+
         # fabricate an active lease overlapping the signal file
         lock = tmp / "__patch_drop__" / "source-edit-locks" / "foreign-task.lock"
         lock.mkdir(parents=True)
@@ -63,8 +67,6 @@ def main():
             "targetPaths": ["scripts/shared.py", "scripts/other.py"]}),
             encoding="utf-8")
 
-        # point board at tmp root: patch store arg as relative path
-        rel_store = store.relative_to(tmp).as_posix()
         data = board.build(str(tmp), rel_store, 24)
         check("signal counted", data["signalCount"] == 1, data["signalCount"])
         check("lease overlap shown",
@@ -82,6 +84,28 @@ def main():
         check("md has overlap", any("foreign-task" in l for l in md))
         check("md has cost order", any("codex-credit" in l for l in md))
         check("md has paste line", any("next paste" in l for l in md))
+
+        # Reverse topic order relative to lock-path order, with mixed path spellings.
+        second_signal = fake_signal("abcd1234ef02", "devin",
+                                    ["scripts\\OTHER.PY", "SCRIPTS\\SHARED.PY", "scripts/shared.py"])
+        (store / "inbox" / "codex" / "abcd1234ef02.json").write_text(
+            json.dumps(second_signal), encoding="utf-8")
+        earlier_lock = lock.with_name("earlier.lock")
+        earlier_lock.mkdir()
+        (earlier_lock / "lease.json").write_text(json.dumps({
+            "topic": "later-topic", "status": "active", "mutationAllowed": True,
+            "targetPaths": ["SCRIPTS\\SHARED.PY"]}), encoding="utf-8")
+
+        expected = [
+            {"lease": "later-topic", "signal": "abcd1234ef01", "files": ["scripts/shared.py"]},
+            {"lease": "later-topic", "signal": "abcd1234ef02", "files": ["scripts/shared.py"]},
+            {"lease": "foreign-task", "signal": "abcd1234ef01", "files": ["scripts/shared.py"]},
+            {"lease": "foreign-task", "signal": "abcd1234ef02",
+             "files": ["scripts/other.py", "scripts/shared.py"]},
+        ]
+        first = board.build(str(tmp), rel_store, 24)["overlaps"]
+        second = board.build(str(tmp), rel_store, 24)["overlaps"]
+        check("multi-lease overlap order and normalized files", first == second == expected, first)
 
         print(f"\n{len(FAILS)} failures")
         return 1 if FAILS else 0

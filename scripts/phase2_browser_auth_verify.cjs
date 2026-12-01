@@ -2,7 +2,16 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { chromium } = require('playwright');
+// Reuse the browser runtime already installed for the repository's visual checks.
+// Resolve first so a broken installed Playwright package is not silently replaced.
+let playwrightEntry;
+try { playwrightEntry = require.resolve('playwright'); }
+catch (error) {
+  if (error.code !== 'MODULE_NOT_FOUND' || error.path
+      || fs.existsSync(path.join(__dirname, '..', 'node_modules', 'playwright'))) throw error;
+  playwrightEntry = require.resolve(path.join(__dirname, '..', 'var', 'input-verify', 'node_modules', 'playwright-core'));
+}
+const { chromium } = require(playwrightEntry);
 const hash = value => value ? crypto.createHash('sha256').update(value).digest('hex').slice(0, 12) : null;
 const failures = [];
 function requireValue(value, reason) { if (!value) failures.push(reason); }

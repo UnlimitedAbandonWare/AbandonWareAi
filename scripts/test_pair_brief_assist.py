@@ -1,9 +1,12 @@
 """Fixture tests for pair_brief_assist. No product source and no Gradle."""
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -133,6 +136,49 @@ class PairBriefAssistTests(unittest.TestCase):
         loaded = self.mod.load_spec(spec)
         self.assertIn("DEMO1-MULTIUSER-RESILIENCE-20261005", loaded["contracts"])
         self.assertIn("DEMO1-SESSION-DATA-CONSENT-20261005", loaded["contracts"])
+
+
+class StartupCostTests(unittest.TestCase):
+    """pytk-D07 guards: heavy imports stay lazy, ``--json`` prints a parseable report."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_module()
+
+    def test_module_import_stays_light(self):
+        probe = (
+            "import importlib.util,sys;"
+            "s=importlib.util.spec_from_file_location('pba_probe',r'%s');"
+            "m=importlib.util.module_from_spec(s);s.loader.exec_module(m);"
+            "print(','.join(n for n in ('argparse','hashlib','_hashlib','gettext','json')"
+            " if n in sys.modules))"
+        ) % MODULE_PATH
+        out = subprocess.run(
+            [sys.executable, "-B", "-c", probe],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(0, out.returncode, out.stderr)
+        self.assertEqual("", out.stdout.strip())
+
+    def test_json_flag_emits_parseable_report(self):
+        with tempfile.TemporaryDirectory(prefix="awx-pair-brief-") as temp:
+            root = Path(temp)
+            (root / "Guard.java").write_text("chat_admission_exceeded\n", encoding="utf-8")
+            spec = write_spec(root, {
+                "schemaVersion": self.mod.SCHEMA,
+                "contracts": {"DEMO": {"sources": [{
+                    "path": "Guard.java",
+                    "needles": [{"id": "reason", "regex": "chat_admission_exceeded"}],
+                }], "coverage": []}},
+            })
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = self.mod.main(
+                    ["pin", "--root", str(root), "--spec", str(spec), "--json"])
+            report = json.loads(buf.getvalue())
+            self.assertEqual(0, code)
+            self.assertEqual("pin", report["command"])
+            self.assertEqual("FRESH", report["status"])
 
 
 if __name__ == "__main__":

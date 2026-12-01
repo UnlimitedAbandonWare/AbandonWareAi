@@ -10,18 +10,25 @@ scripts/fixtures/orchestra/route-rules.json (user-tunable, not hardcoded).
 Guards wired in here (O7):
 - 401/403/429 in signal text -> derived kind=question signal, never a retry.
 - >roundtripLimit agent hops along the parentId stem -> ASK_USER.
-- files overlapping an active lease or another in-progress signal -> warning
-  + "같은 줄기로 묶거나 순서 정하기" suggestion; foreign leases untouched.
+- overlapping active writes hold competing write routes before apply;
+  read-only research still gets its route, and foreign leases stay untouched.
 
 Network/paid calls: none. All evidence calls are local subprocesses.
 """
 import argparse
+import hashlib
 import json
 import re
+import stat
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+from orchestra_signal import (
+    GIT_MEMORY_RESTORE_REQUIRED, _assert_unchanged, _atomic_write,
+    git_memory_only, read_signal_snapshot, signal_lock,
+)
 
 SCHEMA = "awx.orchestra-route.v1"
 
@@ -50,7 +57,7 @@ def load_json(path):
     return json.loads(Path(path).read_text(encoding="utf-8-sig"))
 
 
-def load_signal(root, store, ref):
+def load_signal(root, store, ref, snapshot=False):
     path = Path(ref)
     if not path.is_file():
         base = Path(root) / store
@@ -65,7 +72,7 @@ def load_signal(root, store, ref):
                 path = hit
     if not path.is_file():
         raise FileNotFoundError("signal-not-found:" + ref)
-    return load_json(path), path
+    return read_signal_snapshot(path) if snapshot else (load_json(path), path)
 
 
 def stem_signals(root, store, sig):
@@ -252,6 +259,7 @@ def overlap_warnings(root, store, sig):
                 warnings.append({"type": "signal-overlap",
                                  "otherId": other.get("id"),
                                  "otherFrom": other.get("from"),
+                                 "otherStatus": other.get("status"),
                                  "files": hits,
                                  "suggestion": "같은 줄기로 묶거나 순서 정하기"})
     return warnings
@@ -272,7 +280,9 @@ def next_agent(lane, sig, rules):
     return lane_info.get("nextAgent", "user")
 
 
-def required_inputs(lane, sig, chain, rules):
+def required_inputs(lane, sig, chain, rules, *, devin_read_only=False, method_policy=None):
+    if method_policy and method_policy["action"] == "MEASURE":
+        return {"access": "read-only", "measurement": method_policy["nextStep"]}
     if lane == "GPTPRO_THEN_CODEX":
         evidence_ids = [s.get("id") for s in chain
                         if s.get("kind") == "web-evidence"]
@@ -291,13 +301,89 @@ def required_inputs(lane, sig, chain, rules):
         return {"gates": ["demo1-source-edit-three-way-preflight", "lease",
                           "codex_work_checkpoint"]}
     if lane == "DEVIN":
+        if devin_read_only:
+            inputs = {"access": "read-only"}
+            if sig.get("kind") == "research-question":
+                inputs.update(allowed="public sources and source-safe evidence only",
+                              returnAs="web-evidence signal via orchestra_signal.py new")
+            return inputs
         return {"allowed": "new tooling/docs only", "forbidden": "product source"}
     if lane == "ASK_USER":
         return {"question": sig.get("summary", "")[:200]}
     return {}
 
 
+def method_request_sha256(sig):
+    """Bind adaptive evidence to this task's request, never another signal's prose."""
+    request = {key: sig.get(key) for key in
+               ("taskId", "scopeId", "summary", "notes", "files", "methodSourceHashes")}
+    return hashlib.sha256(json.dumps(request, ensure_ascii=False, sort_keys=True,
+                                    separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def method_sources_current(root, sig):
+    """Verify declared preimages without following protected or reparse paths."""
+    files, hashes = sig.get("files", []), sig.get("methodSourceHashes", {})
+    if not isinstance(files, list) or len(files) > 12 or not isinstance(hashes, dict):
+        return False
+    if any(not isinstance(f, str) for f in files) or set(files) != set(hashes):
+        return False
+    base = Path(root).resolve()
+    for name in files:
+        parts = name.replace("\\", "/").split("/")
+        if any(not p or p in (".", "..") or p.rstrip(" .") != p or ":" in p or
+               re.search(r"(?i)^(?:\.git|\.env.*|\.secrets|auth\.json)$|secret|token|credential", p)
+               for p in parts):
+            return False
+        target = base
+        try:
+            for part in parts:
+                target = target / part
+                attrs = target.lstat()
+                if target.is_symlink() or getattr(attrs, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    return False
+            if not target.is_file() or target.stat().st_size > 4 * 1024 * 1024:
+                return False
+            if not isinstance(hashes[name], str) or not re.fullmatch(r"[0-9a-f]{64}", hashes[name]):
+                return False
+            if hashlib.sha256(target.read_bytes()).hexdigest() != hashes[name]:
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def method_policy_route(root, store, sig):
+    """Opt-in policy seam. A malformed or blocked packet never falls through."""
+    held = {"action": "HOLD", "lane": None, "selectedMethod": None,
+            "reasonCodes": ["invalid_method_packet"], "evidenceKind": "not_observed"}
+    packet = sig.get("methodPolicy")
+    if isinstance(packet, dict) and all(
+            isinstance(sig.get(key), str) and sig[key] and packet.get(key) == sig[key]
+            for key in ("taskId", "scopeId")):
+        try:
+            if not method_sources_current(root, sig):
+                raise ValueError("source preimage changed or unverified")
+            from agent_method_policy import evaluate
+            held = evaluate(packet, request_sha256=method_request_sha256(sig))
+        except (ImportError, TypeError, ValueError, KeyError):
+            held["reasonCodes"] = ["method_policy_unavailable_or_invalid"]
+    if overlap_warnings(root, store, sig):
+        held = dict(held, action="HOLD", lane=None,
+                    reasonCodes=["live_target_overlap"])
+    action = held.get("action")
+    lane = {"codex": "CODEX_DIRECT", "devin": "DEVIN"}.get(held.get("lane"))
+    routable = action in ("KEEP", "CONTINUE", "SWITCH", "MEASURE") and lane is not None
+    # Product-source ownership remains with Codex, independent of a value score.
+    if routable and product_files(sig):
+        lane = "CODEX_DIRECT"
+    return {"lane": lane if routable else "ASK_USER", "routable": routable,
+            "reasons": held.get("reasonCodes", [])[:3], "methodPolicy": held}
+
+
 def decide(root, store, sig, rules, grokbot_absent=False):
+    if git_memory_only(sig):
+        return {"lane": "ASK_USER", "routable": False, "reasons": [GIT_MEMORY_RESTORE_REQUIRED]}
     chain = stem_signals(root, store, sig)
     text = " ".join(str(sig.get(k) or "") for k in ("summary", "notes"))
     reasons = []
@@ -331,21 +417,26 @@ def decide(root, store, sig, rules, grokbot_absent=False):
         return {"lane": "ASK_USER", "reasons": reasons,
                 "roundtrips": hops, "chain": [s.get("id") for s in chain]}
 
+    if "methodPolicy" in sig:
+        decision = method_policy_route(root, store, sig)
+        decision.update(roundtrips=hops, chain=[s.get("id") for s in chain])
+        return decision
+
     kind = sig.get("kind")
     # 4. Research first.
     if kind == "research-question":
         reasons.append("kind=research-question → 조사 먼저")
         reasons.append("결과는 web-evidence 신호로 회수")
-        return {"lane": "AGY_RESEARCH", "reasons": reasons,
+        return {"lane": "DEVIN", "devinReadOnly": True, "reasons": reasons,
                 "roundtrips": hops, "chain": [s.get("id") for s in chain]}
 
     # 5. Vague idea -> amplify.
     vague = marker_hits(sig, rules.get("vagueIdeaMarkers", []))
     if kind == "idea" and (vague or len(text.strip()) < 60 or not sig.get("files")):
-        lane = "AGY_AS_GROKBOT" if grokbot_absent else "GROKBOT_AMPLIFY"
+        lane = "DEVIN" if grokbot_absent else "GROKBOT_AMPLIFY"
         reasons.append("kind=idea 이고 아직 흐릿함(표지·짧은 요약·files 없음)")
         reasons.append("Grok Bot 부재" if grokbot_absent else "Grok Bot 연타로 키움")
-        return {"lane": lane, "reasons": reasons,
+        return {"lane": lane, "devinReadOnly": grokbot_absent, "reasons": reasons,
                 "roundtrips": hops, "chain": [s.get("id") for s in chain]}
 
     # 6. High bar -> GPT Pro then Codex.
@@ -374,8 +465,9 @@ def decide(root, store, sig, rules, grokbot_absent=False):
 
     # 9. Default: still-fuzzy non-idea goes back to amplify; else Devin.
     if kind == "idea":
-        lane = "AGY_AS_GROKBOT" if grokbot_absent else "GROKBOT_AMPLIFY"
-        return {"lane": lane, "reasons": ["기본값: 아이디어 → 키우기 먼저"],
+        lane = "DEVIN" if grokbot_absent else "GROKBOT_AMPLIFY"
+        return {"lane": lane, "devinReadOnly": grokbot_absent,
+                "reasons": ["기본값: 아이디어 → 키우기 먼저"],
                 "roundtrips": hops, "chain": [s.get("id") for s in chain]}
     return {"lane": "DEVIN", "reasons": ["기본값: 실행/정리 성격 → Devin"],
             "roundtrips": hops, "chain": [s.get("id") for s in chain]}
@@ -393,20 +485,40 @@ def main():
                         help="write lane+status=routed back into the stored signal")
     parser.add_argument("--no-classifiers", action="store_true",
                         help="skip the 3 subprocess evidence calls (tests)")
+    parser.add_argument("--agy-state", type=Path,
+                        help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     try:
         rules = load_json(Path(args.root) / args.rules)
-        sig, path = load_signal(args.root, args.store, args.signal)
+        sig, path, source_fp = load_signal(args.root, args.store, args.signal, snapshot=True)
         decision = decide(args.root, args.store, sig, rules,
                           grokbot_absent=args.grokbot_absent)
         warnings = overlap_warnings(args.root, args.store, sig)
-        evidence = {} if args.no_classifiers else classifier_evidence(args.root, sig)
-        if args.apply and path.is_file() and str(path).startswith(str(Path(args.root) / args.store)):
+        routable = decision.get("routable", True)
+        method_policy = decision.get("methodPolicy")
+        measuring = method_policy and method_policy["action"] == "MEASURE"
+        may_write = (decision["lane"] in ("CODEX_DIRECT", "DEVIN", "GPTPRO_THEN_CODEX")
+                     and not measuring
+                     and not decision.get("devinReadOnly") and not decision.get("detectedError"))
+        active_overlap = any(w["type"] == "lease-overlap" or
+                             w.get("otherStatus") == "in-progress" for w in warnings)
+        if routable and may_write and active_overlap:
+            routable = False
+            decision["reasons"] = ["live_target_overlap", *decision.get("reasons", [])]
+        applied = False
+        inside_store = path.resolve().is_relative_to((Path(args.root) / args.store).resolve())
+        if args.apply and sig.get("status") in ("in-progress", "done", "dropped"):
+            routable = False
+            decision["reasons"] = ["signal-already-consumed", *decision.get("reasons", [])]
+        evidence = {} if args.no_classifiers or not routable else classifier_evidence(args.root, sig)
+        if args.apply and routable and inside_store:
             sig["lane"] = decision["lane"]
             sig["status"] = "routed"
-            path.write_text(json.dumps(sig, ensure_ascii=False, indent=2) + "\n",
-                            encoding="utf-8")
+            with signal_lock(path):
+                _assert_unchanged({path: source_fp})
+                _atomic_write(path, sig)
+            applied = True
         result = {
             "schemaVersion": SCHEMA,
             "signalId": sig.get("id"),
@@ -414,16 +526,19 @@ def main():
             "lane": decision["lane"],
             "tower": tower_agent(decision["lane"], rules),
             "reasons": decision.get("reasons", [])[:3],
-            "nextAgent": next_agent(decision["lane"], sig, rules),
+            "nextAgent": next_agent(decision["lane"], sig, rules) if routable else None,
             "requiredInputs": required_inputs(decision["lane"], sig,
                                               stem_signals(args.root, args.store, sig),
-                                              rules),
+                                              rules, devin_read_only=decision.get("devinReadOnly", False),
+                                              method_policy=method_policy) if routable else {},
             "highBar": decision.get("highBar", []),
             "roundtrips": decision.get("roundtrips", 0),
             "derivedSignal": decision.get("derivedSignal"),
             "detectedError": decision.get("detectedError"),
             "overlapWarnings": warnings,
-            "applied": bool(args.apply),
+            "applied": applied,
+            "methodPolicy": decision.get("methodPolicy"),
+            "dispatchAllowed": routable,
             "evidence": evidence,
         }
     except (OSError, ValueError, KeyError) as exc:

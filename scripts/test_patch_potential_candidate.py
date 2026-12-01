@@ -509,5 +509,45 @@ class StoredPacketPathTests(unittest.TestCase):
                 self.assertEqual("secret-leak-risk", result["failureClass"])
 
 
+class CandidateReleaseScoreTests(unittest.TestCase):
+    def test_candidate_passed_public_mismatch_is_candidate_only(self):
+        receipt = {"candidatePassed": True, "publicMatch": False}
+        self.assertEqual("CANDIDATE_ONLY", grader.candidate_release_score(receipt))
+
+    def test_both_fields_true_is_ready(self):
+        self.assertEqual("READY", grader.candidate_release_score(
+            {"candidatePassed": True, "publicMatch": True}))
+
+    def test_missing_public_field_is_not_observed(self):
+        self.assertEqual("NOT_OBSERVED", grader.candidate_release_score(
+            {"candidatePassed": True}))
+        self.assertEqual("NOT_OBSERVED", grader.candidate_release_score({}))
+        self.assertEqual("NOT_OBSERVED", grader.candidate_release_score(
+            {"cycleId": "c1"}))
+
+    def test_candidate_not_passed_is_not_observed(self):
+        self.assertEqual("NOT_OBSERVED", grader.candidate_release_score(
+            {"publicMatch": True}))
+        self.assertEqual("NOT_OBSERVED", grader.candidate_release_score(
+            {"publicMatch": False}))
+        self.assertEqual("NOT_OBSERVED", grader.candidate_release_score(
+            {"candidatePassed": False, "publicMatch": True}))
+        self.assertEqual("NOT_OBSERVED", grader.candidate_release_score(
+            {"candidatePassed": False, "publicMatch": False}))
+
+    def test_non_dict_and_non_bool_values_are_not_observed(self):
+        for bad in (None, [], "receipt", 5):
+            self.assertEqual("NOT_OBSERVED", grader.candidate_release_score(bad))
+        self.assertEqual("NOT_OBSERVED", grader.candidate_release_score(
+            {"candidatePassed": "true", "publicMatch": False}))
+        self.assertEqual("NOT_OBSERVED", grader.candidate_release_score(
+            {"candidatePassed": True, "publicMatch": "false"}))
+
+    def test_receipt_input_is_not_mutated(self):
+        receipt = {"candidatePassed": True, "publicMatch": False, "extra": 1}
+        grader.candidate_release_score(receipt)
+        self.assertEqual({"candidatePassed": True, "publicMatch": False, "extra": 1}, receipt)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
