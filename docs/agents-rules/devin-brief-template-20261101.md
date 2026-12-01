@@ -2,7 +2,7 @@
 
 - 용도: PASTE_DEVIN_* 지시서 본문을 이 포맷으로 작성하면 `data/agent-handoff/devin-briefopt-lint-261101/lint_brief.ps1` 검사를 통과한다.
 - 근거: Downloads\PASTE_DEVIN_*_20261101*.txt 비교(예: briefopt-lint-template, briefopt-analysis, loopopt-*) — git 금지·시크릿 열람 금지·25분 제한 등 공통 규칙이 brief마다 다른 문구로 장황하게 반복 → 아래 1블록으로 통합한다.
-- 디스패치 헤더(devin-run-to-completion.md)는 그대로 두고, 그 아래 본문만 이 포맷을 쓴다.
+- 디스패치 헤더(`C:\Users\nninn\grokbot-tools\devin-dispatch\devin_dispatch.ps1` 생성 블록)는 그대로 두고, 그 아래 본문만 이 포맷을 쓴다.
 
 ## 본문 포맷 (고정 순서)
 

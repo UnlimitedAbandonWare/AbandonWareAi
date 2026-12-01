@@ -20,4 +20,25 @@
   표기. 이 부재를 이유로 한 무단 BLOCKED 루프 금지.
 - 요청 분류는 `$demo1-core-request-router`의 Tri-System Disambiguation Matrix를
   따르고, 다중 seam은 `$demo1-devin-source-orchestrator`로 순차 분할한다.
+
+## 요청 출처와 서버 역할
+
+- Meta Nova Focus가 부여한 `META_FOCUS` 범위에서만 초점 답변 길이, 사진 지침,
+  전용 검색 지침을 적용한다. Even G2의 코드 경로는 첫 답변부터 `G2` 범위와
+  전용 출력 지침을 전달한다.
+- 네이티브 동기 요청은 기존 소유자 검증을 거쳐 전용 파이프라인으로 진입한다.
+  전용 파이프라인이 불가능하면 실패 상태를 반환한다. 다바크는 현재 질문만 보내고
+  검증된 자격증명 내에서 Even G2와 별도의 서버 대화 이력을 사용한다.
+- G2 가상 렌즈의 두 모드는 `g2-preview` 세션 범위를 요청한다. 서버는 기존
+  브라우저 소유자로부터 별도 세션 소유자를 만들고, 가상 렌즈에 메인 채팅
+  사용자 설정·세션·RAG를 섞지 않는다. 호출 제한은 원래 사용자 기준을 유지한다.
+- 분리 구성에서 `llm-serving` 프로필은 `/chat`과 그 내부 검색을 제공한다.
+  독립 RAG HTTP API는 별도 작업 디렉터리의 `local,standalone-rag` 프로세스에서 제공한다.
+  이 프로세스의 기본 앱 주소는 `127.0.0.1:18193`이며 `/api/rag/query`,
+  `/api/rag/probe` 및 헬스 경로를 허용한다. 분리 전환은 게이트웨이 라우트,
+  프로세스별 데이터 저장소 및 기존 관리자 인증의 검증을 거친다. 메인 관리
+  런처의 활성 프로필도 확인한다.
+- 프롬프트와 HTTP 경계는 `chatUiTest`의 `SurfacePromptIsolationFocusedTest`,
+  `NativeSurfaceIsolationFocusedTest`, `G2BrowserPreviewScopeTest`,
+  `RagRuntimeIsolationFocusedTest`에서 확인한다.
 <!-- END DEMO1-TRI-SYSTEM-SEAM-ISOLATION -->

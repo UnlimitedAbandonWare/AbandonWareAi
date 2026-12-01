@@ -116,6 +116,7 @@ docs:
   - {pattern: "docs/agents-rules/*", tier: T1, device: any, facets: all, protect: append-only, why: "현재 규칙"}
   - {pattern: ".windsurf/rules/*", tier: T1, device: mrbd, facets: all, protect: append-only, why: "always-on MRBD 런타임 규칙"}
   - {pattern: "docs/research/TALK-CUE-LANE-RESEARCH-*", tier: T3, device: even-g2, facets: [behavior], protect: free, why: "Even Conversate 참고 조사 (복제 대상 아님). geometry/hardware 는 MRBD 적용 금지"}
+  - {pattern: "docs/kb/even-*", tier: T3, device: even-g1, facets: all, protect: free, why: "Even Realities G1/G2 외부 연동 가이드 및 메커니즘 문서 (T3 다른 기기 조사)"}
   - {pattern: "docs/superpowers/specs/2026-09-13-g2-conversate-output-design.md", tier: T3, device: even-g2, facets: all, protect: free, why: "채택 안 된 G2 출력 제안 기록 (576x288 은 G2 SDK 값)"}
   - {pattern: "docs/wiki/even-r1-input-protocol.md", tier: T2, device: even-r1, facets: [input], protect: free, why: "R1 링 입력 프로토콜 — MRBD 조작 입력으로 현재 유효"}
   - {pattern: "configs/input-devices.yaml", tier: T2, device: any, facets: [input], protect: edit-with-evidence, why: "입력 기기 역할 SSOT (rayban_display input=false, R1 링 입력)"}
