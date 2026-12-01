@@ -19,6 +19,8 @@ try {
     $preview = & $shell -NoProfile -ExecutionPolicy Bypass -File $installer -DryRun | ConvertFrom-Json
     Assert-True ($LASTEXITCODE -eq 0 -and $preview.state -eq 'Plan') 'installer preview failed'
     Assert-True ($preview.dailyLocalTime -eq '04:30' -and -not $preview.pushEnabled) 'unsafe task settings'
+    $pushPreview = & $shell -NoProfile -ExecutionPolicy Bypass -File $installer -DryRun -AutoCommitEligible -PushApprovedBranch -AllowCleanProjection -VerifyRemoteApi | ConvertFrom-Json
+    Assert-True ($LASTEXITCODE -eq 0 -and $pushPreview.pushEnabled -and $pushPreview.allowCleanProjection -and $pushPreview.verifyRemoteApi -and $pushPreview.autoCommitEligible -and $pushPreview.publishApprovedEnv) 'approved push installer preview failed'
     [IO.Directory]::CreateDirectory($fixture) | Out-Null
     & git -C $fixture init -q -b $branch
     Assert-True ($LASTEXITCODE -eq 0) 'fixture init failed'
@@ -64,7 +66,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $fixture 'scripts/sample.py'), "VALUE = 2`n", $utf8)
     $changed = & $shell @call | ConvertFrom-Json
     Assert-True ($LASTEXITCODE -eq 0 -and $changed.units[0].deferred -eq 'unit-postimage-changed') 'runner accepted changed postimages'
-    @{ passed = $checks; total = 12 } | ConvertTo-Json -Compress
+    @{ passed = $checks; total = 13 } | ConvertTo-Json -Compress
 } finally {
     $absolute = [IO.Path]::GetFullPath($fixture)
     $parent = [IO.Path]::GetDirectoryName($absolute)

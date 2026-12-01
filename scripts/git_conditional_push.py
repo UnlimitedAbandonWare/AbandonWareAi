@@ -132,14 +132,86 @@ def _save_state(repo: Path, branch: str, entry: dict) -> None:
 
 
 def _create_or_reuse_projection(repo: Path, branch: str, base: str, head: str,
-                                 head_tree: str, state: dict) -> str:
+                                 head_tree: str, state: dict, receipt: dict | None = None) -> str:
     existing = state.get("pendingCandidateOid")
     if (isinstance(existing, str) and OID.fullmatch(existing)
             and state.get("pendingBaseOid") == base
             and state.get("pendingTreeOid") == head_tree
+            and state.get("pendingSourceHead") == head
             and git_text(repo, "rev-parse", "--verify", f"{existing}^{{tree}}") == head_tree
-            and git_text(repo, "rev-parse", "--verify", f"{existing}^") == base):
+            and (git_text(repo, "rev-parse", "--verify", f"{existing}^") == base
+                 or git(repo, "merge-base", "--is-ancestor", base, existing).returncode == 0)):
+        if receipt is not None:
+            receipt["projectionMode"] = state.get("pendingProjectionMode", "reused-projection")
+            if state.get("pendingCommitCount") is not None:
+                receipt["projectedCommitCount"] = state["pendingCommitCount"]
         return existing
+
+    src_head = state.get("sourceHead")
+    if (state.get("publishedOid") == base and isinstance(src_head, str) and OID.fullmatch(src_head)
+            and git(repo, "merge-base", "--is-ancestor", src_head, head).returncode == 0):
+        commits = [c for c in git_text(repo, "rev-list", "--reverse", "--first-parent",
+                                       f"{src_head}..{head}").splitlines() if OID.fullmatch(c)]
+        if 1 <= len(commits) <= 250:
+            try:
+                from git_guard_fast import load_allow
+                from git_publish_review import scan_history, scan_tree
+                allow_entries = load_allow(repo)
+                hist_ok = scan_history(repo, src_head, head, allow_entries).get("ok") is True
+                tree_ok = scan_tree(repo, head, allow_entries).get("ok") is True
+            except Exception:
+                hist_ok = tree_ok = False
+            if hist_ok and tree_ok:
+                parent = base
+                base_env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+                base_env["PYTHONIOENCODING"] = "utf-8"
+                base_env["GIT_TERMINAL_PROMPT"] = "0"
+                chain_ok = True
+                for c_oid in commits:
+                    meta_proc = git(repo, "show", "-s", "--format=%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI%x00%T%x00%B", c_oid)
+                    parts = meta_proc.stdout.decode("utf-8", errors="replace").split("\0", 7) if meta_proc.returncode == 0 else []
+                    if len(parts) != 8 or not OID.fullmatch(parts[6]):
+                        chain_ok = False
+                        break
+                    an, ae, ad, cn, ce, cd, c_tree, body = parts
+                    msg = body.rstrip() + ("" if f"Source-Commit: {c_oid}" in body else f"\n\nSource-Commit: {c_oid}\n")
+                    c_env = {
+                        **base_env,
+                        "GIT_AUTHOR_NAME": an or "codex",
+                        "GIT_AUTHOR_EMAIL": ae or "codex@local.invalid",
+                        "GIT_AUTHOR_DATE": ad,
+                        "GIT_COMMITTER_NAME": cn or an or "codex",
+                        "GIT_COMMITTER_EMAIL": ce or ae or "codex@local.invalid",
+                        "GIT_COMMITTER_DATE": cd,
+                    }
+                    import subprocess
+                    ct_proc = subprocess.run(
+                        [gate.git_exe(), "--no-optional-locks", "commit-tree", c_tree, "-p", parent, "-F", "-"],
+                        cwd=repo, env=c_env, input=msg.encode("utf-8"), capture_output=True, timeout=60, check=False,
+                    )
+                    new_oid = ct_proc.stdout.decode("utf-8", errors="replace").strip() if ct_proc.returncode == 0 else ""
+                    if not OID.fullmatch(new_oid):
+                        chain_ok = False
+                        break
+                    parent = new_oid
+                if chain_ok and git_text(repo, "rev-parse", "--verify", f"{parent}^{{tree}}") == head_tree:
+                    updated = dict(state)
+                    updated.update({
+                        "pendingCandidateOid": parent,
+                        "pendingBaseOid": base,
+                        "pendingTreeOid": head_tree,
+                        "pendingSourceHead": head,
+                        "pendingProjectionMode": "commit-chain-1to1",
+                        "pendingCommitCount": len(commits),
+                        "updatedAtUtc": datetime.now(timezone.utc).isoformat(),
+                    })
+                    _save_state(repo, branch, updated)
+                    state.update(updated)
+                    if receipt is not None:
+                        receipt["projectionMode"] = "commit-chain-1to1"
+                        receipt["projectedCommitCount"] = len(commits)
+                    return parent
+
     message = (
         f"Publish verified canonical snapshot from {head[:12]}\n\n"
         f"Reason: Publish verified canonical tree onto approved branch without rewriting local history\n"
@@ -160,10 +232,15 @@ def _create_or_reuse_projection(repo: Path, branch: str, base: str, head: str,
         "pendingBaseOid": base,
         "pendingTreeOid": head_tree,
         "pendingSourceHead": head,
+        "pendingProjectionMode": "snapshot-fallback",
+        "pendingCommitCount": 1,
         "updatedAtUtc": datetime.now(timezone.utc).isoformat(),
     })
     _save_state(repo, branch, updated)
     state.update(updated)
+    if receipt is not None:
+        receipt["projectionMode"] = "snapshot-fallback"
+        receipt["projectedCommitCount"] = 1
     return candidate
 
 
@@ -172,7 +249,8 @@ def _github_get_json(url: str) -> dict:
         url,
         headers={
             "Accept": "application/vnd.github+json",
-            "User-Agent": "awx-git-conditional-push/1.0",
+            "Cache-Control": "no-cache",
+            "User-Agent": "awx-git-conditional-push/1.1",
         },
     )
     with urllib.request.urlopen(req, timeout=GITHUB_API_TIMEOUT_S) as resp:
@@ -186,6 +264,10 @@ def verify_github_api(repo: Path, target: str, branch: str, candidate_oid: str,
         return {"ok": False, "reason": "non-github-target"}
     owner, repo_name = parts[1], parts[2]
     local_tree = git_text(repo, "rev-parse", "--verify", f"{candidate_oid}^{{tree}}")
+    paths_to_check = list(verify_paths)
+    if not paths_to_check:
+        sampled = git_text(repo, "diff-tree", "--no-commit-id", "--name-only", "--diff-filter=AM", "-r", candidate_oid)
+        paths_to_check = [ln.strip() for ln in sampled.splitlines() if ln.strip()][:5]
     summary: dict = {"owner": owner, "repo": repo_name, "branch": branch,
                      "commitOid": candidate_oid, "pathChecks": [], "ok": False}
     try:
@@ -193,10 +275,22 @@ def verify_github_api(repo: Path, target: str, branch: str, candidate_oid: str,
             f"https://api.github.com/repos/{owner}/{repo_name}/commits/{candidate_oid}"
         )
         remote_tree = ((commit_doc.get("commit") or {}).get("tree") or {}).get("sha")
-        branch_doc = _github_get_json(
-            f"https://api.github.com/repos/{owner}/{repo_name}/branches/{urllib.parse.quote(branch, safe='')}"
-        )
-        branch_sha = (branch_doc.get("commit") or {}).get("sha")
+        branch_sha = None
+        for attempt in range(4):
+            try:
+                ref_doc = _github_get_json(
+                    f"https://api.github.com/repos/{owner}/{repo_name}/git/ref/heads/{urllib.parse.quote(branch, safe='/')}"
+                )
+                branch_sha = ((ref_doc.get("object") or {}).get("sha")) if isinstance(ref_doc, dict) else None
+            except urllib.error.URLError:
+                branch_doc = _github_get_json(
+                    f"https://api.github.com/repos/{owner}/{repo_name}/branches/{urllib.parse.quote(branch, safe='')}"
+                )
+                branch_sha = ((branch_doc.get("commit") or {}).get("sha")) if isinstance(branch_doc, dict) else None
+            if branch_sha == candidate_oid:
+                break
+            if attempt < 3:
+                time.sleep(2.0)
         summary["remoteCommitSha"] = commit_doc.get("sha")
         summary["remoteTreeSha"] = remote_tree
         summary["remoteBranchSha"] = branch_sha
@@ -205,7 +299,7 @@ def verify_github_api(repo: Path, target: str, branch: str, candidate_oid: str,
                 or (OID.fullmatch(local_tree) and remote_tree != local_tree)):
             summary["reason"] = "remote-commit-or-tree-mismatch"
             return summary
-        for rel in verify_paths:
+        for rel in paths_to_check:
             local_blob = git_text(repo, "rev-parse", "--verify", f"{candidate_oid}:{rel}")
             encoded = urllib.parse.quote(rel, safe="/")
             content_doc = _github_get_json(
@@ -255,6 +349,13 @@ def push(repo, args, receipt):
         receipt["outcome"] = "noop"
         receipt["statusClass"] = "noop"
         receipt["publishedOid"] = base
+        if args.apply and (verify_api or verify_paths):
+            api_result = verify_github_api(repo, target, branch, base, verify_paths)
+            receipt["githubVerify"] = api_result
+            if not api_result.get("ok"):
+                receipt["outcome"] = "pushed_verify_incomplete"
+                receipt["statusClass"] = "pushed_verify_incomplete"
+                raise CycleError("remote-verify-incomplete")
         return
     if (allow_projection and has_real_tree
             and state.get("publishedOid") == base
@@ -264,6 +365,13 @@ def push(repo, args, receipt):
         receipt["statusClass"] = "noop"
         receipt["publishedOid"] = base
         receipt["projectedFromHead"] = head
+        if args.apply and (verify_api or verify_paths):
+            api_result = verify_github_api(repo, target, branch, base, verify_paths)
+            receipt["githubVerify"] = api_result
+            if not api_result.get("ok"):
+                receipt["outcome"] = "pushed_verify_incomplete"
+                receipt["statusClass"] = "pushed_verify_incomplete"
+                raise CycleError("remote-verify-incomplete")
         return
 
     if not OID.fullmatch(head):
@@ -299,7 +407,7 @@ def push(repo, args, receipt):
         )
     )
     if need_projection:
-        candidate_oid = _create_or_reuse_projection(repo, branch, base, head, head_tree, state)
+        candidate_oid = _create_or_reuse_projection(repo, branch, base, head, head_tree, state, receipt)
         code, review = tool_json(repo, "git_publish_review.py", ["--root", str(repo),
                                  "--candidate", candidate_oid, "--base", base, "--remote", "origin",
                                  "--allow-target", target, "--allow-ref", allowed_ref, "--json"], 180)

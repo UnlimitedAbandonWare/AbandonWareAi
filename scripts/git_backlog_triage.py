@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from datetime import datetime, timezone
+from hashlib import sha256
 import os
 from pathlib import Path, PurePosixPath
 
 import central_exec_coordinator as coordinator
+from agent_scope_lease import claim_ref, load_claim, ScopeError
 from git_auto_commit_policy import (
     CycleError, DOC_EXTENSIONS, MAX_DELETIONS, SOURCE_EXTENSIONS, area, classify_path,
-    chunk_commit_units, emit, exact_root, gate, git, infer_verify_commands, run, selectable,
-    safe_regular, tool_json, valid_path,
+    chunk_commit_units, emit, exact_root, gate, git, git_text, infer_verify_commands, run, selectable,
+    safe_regular, tool_json, valid_path, write_json,
 )
 
 SCAN_ROOTS = ("scripts", "docs", ".agents/skills")
@@ -26,15 +29,42 @@ def overlap(left, right):
     return left == right or left.startswith(right + "/") or right.startswith(left + "/")
 
 
+def owned_live_topics(repo, leases, task_id, agent):
+    if not task_id or not agent:
+        return set()
+    topics = {row["topic"] for row in leases["claims"]
+              if row.get("taskId") == task_id and row.get("agent") == agent
+              and not row.get("released") and row.get("leaseLifecycle") == "live"}
+    if not valid_path(task_id) or "/" in task_id:
+        return topics
+    task_hash = sha256(task_id.encode("utf-8")).hexdigest()
+    for row in leases["leases"]:
+        topic = row.get("topic")
+        if (not topic or topic in topics or row.get("lifecycle") != "live"
+                or row.get("taskIdHash") != task_hash
+                or not safe_regular(repo, claim_ref(task_id, topic))):
+            continue
+        # Even the full view can exhaust the bounded global journal walk.
+        try:
+            claim = load_claim(repo, task_id, topic)
+        except (ScopeError, TypeError, AttributeError):
+            continue
+        owner = claim.get("ownerId")
+        if (isinstance(owner, str) and claim.get("agent") == agent and not claim.get("released")
+                and claim.get("topic") == topic and claim.get("leaseId") == row.get("leaseId")
+                and row.get("ownerHash") == sha256(owner.encode("utf-8")).hexdigest()):
+            topics.add(topic)
+    return topics
+
+
 def ownership(repo, task_id=None, agent=None, live=False):
+    # The matching claim may be beyond the compact view's first 32 rows.
     code, leases = tool_json(repo, "agent_scope_lease.py",
                              ["--root", str(repo), "who", "--json", "--all", "--no-cache"])
     if code or any(not isinstance(leases.get(k), list) or leases.get(k + "Omitted") != 0
                    for k in ("claims", "leases")):
         raise CycleError("lease-status-unavailable")
-    owned_topics = {row["topic"] for row in leases["claims"]
-                    if task_id and row.get("taskId") == task_id and row.get("agent") == agent
-                    and not row.get("released") and row.get("leaseLifecycle") == "live"}
+    owned_topics = owned_live_topics(repo, leases, task_id, agent)
     blocked = set()
     for row in leases["leases"]:
         if row.get("lifecycle") in {"stale", "archived"} or row.get("topic") in owned_topics:
@@ -162,10 +192,64 @@ def untracked_entries(repo):
     return [{"path": p, "status": "??", "deleted": False} for p in visible[:MAX_UNTRACKED]], stats
 
 
+def _crlf_only_paths(repo, tracked):
+    if not any(row["status"] == " M" for row in tracked):
+        return set()
+    all_diff = git(repo, "diff", "--name-only", "-z")
+    real_diff = git(repo, "diff", "--ignore-cr-at-eol", "--name-only", "-z")
+    if all_diff.returncode or real_diff.returncode:
+        return set()
+    all_set = {p.decode("utf-8", errors="surrogateescape") for p in all_diff.stdout.split(b"\0") if p}
+    real_set = {p.decode("utf-8", errors="surrogateescape") for p in real_diff.stdout.split(b"\0") if p}
+    return all_set - real_set
+
+
+def write_resume_state(repo, report):
+    rel = "var/git-autocommit/backlog-resume.json"
+    if not safe_regular(repo, rel, missing=True):
+        return None
+    head = git_text(repo, "rev-parse", "--verify", "HEAD")
+    pub_file = repo / "var/git-autocommit/publish-state.json"
+    published_oid = None
+    source_head = None
+    if pub_file.is_file():
+        try:
+            import json
+            pdoc = json.loads(pub_file.read_text(encoding="utf-8"))
+            bdoc = (pdoc.get("branches") or {}).get(report.get("branch", ""), {})
+            if isinstance(bdoc, dict):
+                published_oid = bdoc.get("publishedOid")
+                source_head = bdoc.get("sourceHead")
+        except (OSError, ValueError):
+            pass
+    units = report.get("safeUnits") or []
+    payload = {
+        "schemaVersion": "awx.git-backlog-resume.v1",
+        "updatedAtUtc": datetime.now(timezone.utc).isoformat(),
+        "branch": report.get("branch"),
+        "head": head,
+        "publishedOid": published_oid,
+        "sourceHead": source_head,
+        "unpublishedCommitsPending": bool(head and source_head and head != source_head),
+        "safeUnitCount": len(units),
+        "dailyEligibleCount": sum(1 for u in units if u.get("dailyEligible")),
+        "deferredCrlfOnly": report.get("deferredCrlfOnly", 0),
+        "deferredBulkDelete": report.get("deferredBulkDelete", 0),
+        "deferredForeignLease": report.get("deferredForeignLease", 0),
+        "excludedTempJunk": report.get("excludedTempJunk", 0),
+        "excludedProtected": report.get("excludedProtected", 0),
+        "deferredStagedOrUnmerged": report.get("deferredStagedOrUnmerged", 0),
+        "nextSafeUnitPaths": units[0].get("paths", [])[:15] if units else [],
+    }
+    write_json(repo / rel, payload)
+    return rel
+
+
 def triage(repo):
     if not exact_root(repo):
         raise CycleError("not-repo-root")
     tracked = tracked_entries(repo)
+    crlf_only = _crlf_only_paths(repo, tracked)
     blocked, lease_counts, claims = ownership(repo)
     unseen, scan = untracked_entries(repo)
     bulk = bulk_areas(tracked)
@@ -173,7 +257,9 @@ def triage(repo):
     safe = []
     for row in [*tracked, *unseen]:
         path, status = row["path"], row["status"]
-        if row["deleted"] and area(path) in bulk:
+        if status == " M" and path in crlf_only:
+            buckets["deferredCrlfOnly"] += 1
+        elif row["deleted"] and area(path) in bulk:
             buckets["deferredBulkDelete"] += 1
         elif any(overlap(path, owned) for owned in blocked):
             buckets["deferredForeignLease"] += 1
@@ -195,17 +281,24 @@ def triage(repo):
     return {"outcome": "triaged", "branch": branch, "trackedCount": len(tracked), "untrackedCount": len(unseen),
             "safeUnits": units, "bulkByArea": bulk, "scan": scan, "leaseCounts": lease_counts,
             "coordinatorClaimCount": claims, **{key: buckets[key] for key in (
-                "deferredBulkDelete", "deferredForeignLease", "excludedTempJunk",
+                "deferredCrlfOnly", "deferredBulkDelete", "deferredForeignLease", "excludedTempJunk",
                 "excludedProtected", "deferredStagedOrUnmerged")}}
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", default=".", type=Path)
+    parser.add_argument("--write-resume-state", action="store_true")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     try:
-        return emit(triage(args.repo.resolve()), 0)
+        repo = args.repo.resolve()
+        report = triage(repo)
+        if args.write_resume_state:
+            rel = write_resume_state(repo, report)
+            if rel:
+                report["resumeStatePath"] = rel
+        return emit(report, 0)
     except CycleError as exc:
         return emit({"outcome": "deferred", "deferred": str(exc), "safeUnits": []}, 2)
 

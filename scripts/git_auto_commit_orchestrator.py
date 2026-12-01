@@ -66,7 +66,7 @@ def hooks_active(repo, name):
             and (os.name == "nt" or os.access(repo / ".githooks" / name, os.X_OK)))
 
 
-def selected_diff(repo, paths, images):
+def selected_diff(repo, paths, images, allow_verified_deletions=False):
     tracked = tracked_entries(repo, paths)
     if any(row["status"][0] != " " for row in tracked):
         raise CycleError("selected-staging-conflict")
@@ -81,7 +81,7 @@ def selected_diff(repo, paths, images):
     deletions = [path for path in selected if images[path] is None]
     if len(deletions) > MAX_DELETIONS:
         raise CycleError("blast-radius-deletions")
-    if deletions:
+    if deletions and not allow_verified_deletions:
         areas = bulk_areas(tracked_entries(repo))
         if any(area(path) in areas for path in deletions):
             raise CycleError("bulk-deletion-area")
@@ -230,7 +230,9 @@ def run_unit(repo, args, receipt):
     images = postimages(repo, paths, scan=True)
     if "postimages" in plan and plan["postimages"] != images:
         raise CycleError("unit-postimage-changed")
-    selected = selected_diff(repo, paths, images)
+    allow_del = bool(getattr(args, "allow_verified_deletions", False)
+                     and args.path and args.verify_cmd and not args.queue_daily)
+    selected = selected_diff(repo, paths, images, allow_verified_deletions=allow_del)
     receipt["paths"] = selected
     unchanged = [p for p in paths if p not in selected]
     if unchanged:
@@ -285,7 +287,7 @@ def run_unit(repo, args, receipt):
     guard_commit(repo, args, selected, receipt)
     if (postimages(repo, paths, scan=True) != images
             or postimages(repo, sorted(scripts), scan=True) != verification_images
-            or selected_diff(repo, paths, images) != selected
+            or selected_diff(repo, paths, images, allow_verified_deletions=allow_del) != selected
             or git_text(repo, "rev-parse", "--verify", "HEAD") != head
             or git_text(repo, "branch", "--show-current") != branch):
         raise CycleError("candidate-changed-after-verification")
@@ -310,6 +312,7 @@ def main(argv=None):
     parser.add_argument("--push-approved-branch", action="store_true")
     parser.add_argument("--allow-clean-projection", action="store_true")
     parser.add_argument("--verify-remote-api", action="store_true")
+    parser.add_argument("--allow-verified-deletions", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--queue-daily", action="store_true",
                         help="Queue the reviewed postimages for the daily task during an auto-verify dry run")

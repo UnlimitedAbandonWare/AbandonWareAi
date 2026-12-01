@@ -35,8 +35,13 @@ CACHE_TRIM_LINES = 100_000
 # Rules whose allow-list entries are honored only under test/fixture paths.
 KEY_RULES = ("provider-key", "github-token", "slack-token", "aws-access-key",
              "private-key")
-ALLOW_PATH_GLOBS = ("scripts/test_*", "scripts/*_tests.ps1", "*/fixtures/*", "fixtures/*",
-                    "src/test/**", "src/test/*")
+ALLOW_PATH_GLOBS = (
+    "scripts/test_*", "scripts/*_tests.ps1", "scripts/tests/test_*",
+    "scripts/*/test_*", "scripts/*/tests/test_*", "scripts/*/*/test_*",
+    "tests/test_*", "*/tests/test_*", "*/*/tests/test_*", "*/*/*/tests/test_*",
+    "*/test/*.test.js", "*/test/*.test.cjs", "*/fixtures/*", "fixtures/*",
+    "src/test/**", "src/test/*",
+)
 
 _GIT_PROCS = [0]
 _orig_gsg_git = gsg.git

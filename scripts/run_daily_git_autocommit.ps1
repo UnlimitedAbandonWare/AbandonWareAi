@@ -2,6 +2,7 @@
 param(
     [switch]$DryRun,
     [ValidateRange(0, 20)][int]$MaxUnits = 3,
+    [switch]$AutoCommitEligible,
     [switch]$PushApprovedBranch,
     [switch]$AllowCleanProjection,
     [switch]$VerifyRemoteApi,
@@ -125,28 +126,62 @@ try {
     } catch [IO.IOException] {
         throw 'daily-lock-unavailable'
     }
-    $triage = Invoke-JsonPython @('-B', (Join-Path $PSScriptRoot 'git_backlog_triage.py'), '--repo', $Repo, '--json')
+    $triageArgs = @('-B', (Join-Path $PSScriptRoot 'git_backlog_triage.py'), '--repo', $Repo, '--json')
+    if (-not $DryRun) { $triageArgs += '--write-resume-state' }
+    $triage = Invoke-JsonPython $triageArgs
     if ($triage.ExitCode -ne 0) { throw ('triage-' + $triage.Result.deferred) }
     if ($triage.Result.branch -cne $ExpectedBranch) { throw 'branch-mismatch' }
     $summary['triage'] = [ordered]@{
         safeUnitCount = @($triage.Result.safeUnits).Count
+        deferredCrlfOnly = $triage.Result.deferredCrlfOnly
         deferredBulkDelete = $triage.Result.deferredBulkDelete
         deferredForeignLease = $triage.Result.deferredForeignLease
         excludedTempJunk = $triage.Result.excludedTempJunk
         scan = $triage.Result.scan
     }
-    $summary['eligibleCount'] = @($triage.Result.safeUnits | Where-Object { $_.dailyEligible }).Count
+    $eligibleSafeUnits = @($triage.Result.safeUnits | Where-Object { $_.dailyEligible })
+    $summary['eligibleCount'] = $eligibleSafeUnits.Count
     $eligible = @(Get-QueuedUnits $triage.Result.safeUnits)
     $summary['queuedEligibleCount'] = $eligible.Count
+    $processedPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
     for ($index = 0; $index -lt [Math]::Min($MaxUnits, $eligible.Count); $index++) {
-        $unit = Invoke-DailyUnit $eligible[$index]
+        $planFile = $eligible[$index]
+        $unit = Invoke-DailyUnit $planFile
+        foreach ($p in @($unit.Result.paths)) { [void]$processedPaths.Add([string]$p) }
         $summary.units += [ordered]@{
             outcome = $unit.Result.outcome; deferred = $unit.Result.deferred; exit = $unit.ExitCode
-            committed = $unit.Result.committed; receipt = $unit.Result.receipt
+            committed = $unit.Result.committed; receipt = $unit.Result.receipt; source = 'daily-queue'
         }
         if ($unit.Result.outcome -eq 'committed') { $summary.committedCount++ }
         if ($unit.ExitCode -ne 0) { $summary.deferredCount++ }
         if ($unit.Result.committed -and $unit.Result.outcome -ne 'committed') { break }
+    }
+    if ($AutoCommitEligible -and ($summary.committedCount + $summary.deferredCount) -lt $MaxUnits) {
+        $autoTaskPrefix = 'daily-auto-' + $runId.Substring(0, 12)
+        $autoOrdinal = 0
+        foreach ($safeUnit in $eligibleSafeUnits) {
+            if (($summary.units.Count) -ge $MaxUnits) { break }
+            $unitPaths = @($safeUnit.paths)
+            if ($unitPaths.Count -eq 0 -or $unitPaths.Count -gt 40) { continue }
+            $already = $false
+            foreach ($p in $unitPaths) { if ($processedPaths.Contains([string]$p)) { $already = $true; break } }
+            if ($already) { continue }
+            $autoOrdinal++
+            $cmd = @('-B', (Join-Path $PSScriptRoot 'git_auto_commit_orchestrator.py'), '--repo', $Repo,
+                '--task-id', ($autoTaskPrefix + '-' + $autoOrdinal), '--agent', 'daily-git-autocommit',
+                '--purpose', ([string]$safeUnit.purpose), '--auto-verify', '--json')
+            foreach ($p in $unitPaths) { $cmd += '--path'; $cmd += [string]$p }
+            if ($DryRun) { $cmd += '--dry-run' }
+            $unit = Invoke-JsonPython $cmd
+            foreach ($p in $unitPaths) { [void]$processedPaths.Add([string]$p) }
+            $summary.units += [ordered]@{
+                outcome = $unit.Result.outcome; deferred = $unit.Result.deferred; exit = $unit.ExitCode
+                committed = $unit.Result.committed; receipt = $unit.Result.receipt; source = 'daily-eligible'
+            }
+            if ($unit.Result.outcome -eq 'committed') { $summary.committedCount++ }
+            if ($unit.ExitCode -ne 0) { $summary.deferredCount++ }
+            if ($unit.Result.committed -and $unit.Result.outcome -ne 'committed') { break }
+        }
     }
     if ($DryRun) {
         $summary.outcome = 'dry-run'

@@ -16,6 +16,12 @@
     {
       "path": "main/java/ai/abandonware/nova/orch/llm/OpenAiResponsesChatModel.java",
       "rule": "sensitive-assignment",
+      "oid": "d8afd47ca643fdec69b63a77a395a5b338373337",
+      "reason": "FALSE_POSITIVE_JAVA_GUARD_HELPER: ConfigValueGuards.isMissing(apiKey) call verified non-secret"
+    },
+    {
+      "path": "main/java/ai/abandonware/nova/orch/llm/OpenAiResponsesChatModel.java",
+      "rule": "sensitive-assignment",
       "oid": "e57ea88121bc642203c6a6bb07b3cb00baaefdc6",
       "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: verified non-secret by publish-blocker-audit on 6b2708d2"
     },
@@ -30,6 +36,12 @@
       "rule": "sensitive-assignment",
       "oid": "524af84976ddaeb4ca553aff41a77d446ea48551",
       "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: verified non-secret by publish-blocker-audit on 6b2708d2"
+    },
+    {
+      "path": "main/java/com/example/lms/service/ModelFetchService.java",
+      "rule": "sensitive-assignment",
+      "oid": "b9e233c233817bcdc9518a90c443847a7250b2da",
+      "reason": "FALSE_POSITIVE_JAVA_GUARD_HELPER: ConfigValueGuards.isMissing(openaiApiKey) call verified non-secret"
     },
     {
       "path": "main/java/com/example/lms/service/ModelFetchService.java",
@@ -50,10 +62,70 @@
       "reason": "TRACKED_BINARY_OR_CACHE: verified non-secret by publish-blocker-audit on 6b2708d2"
     },
     {
+      "path": "proc-toolkit/pex/redact/tests/test_redact.py",
+      "rule": "aws-access-key,github-token,slack-token,private-key",
+      "oid": "6e397701a23af89df1c4747b412bbb875f5b285a",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: synthetic redaction unit test fixtures verified non-secret"
+    },
+    {
+      "path": "rule-breaker/test/outbound-gate.test.js",
+      "rule": "provider-key",
+      "oid": "5cdabafe2c9fafab7415b64b83710734d7fde540",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: synthetic fixture key verified non-secret"
+    },
+    {
+      "path": "rule-breaker/test/policy.test.js",
+      "rule": "provider-key,sensitive-assignment",
+      "oid": "597b171451300b1e0312b12c8c938227223e28f5",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: synthetic fixture key verified non-secret"
+    },
+    {
+      "path": "rule-breaker/test/tasks.test.js",
+      "rule": "provider-key",
+      "oid": "2cff96812e500ec2c48928c93df45b148ad7e5b8",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: synthetic fixture key verified non-secret"
+    },
+    {
+      "path": "scripts/domain_public_https_preflight_tests.ps1",
+      "rule": "sensitive-assignment",
+      "oid": "950e60bdeac53df4fe37e2ad1d02f6ecd3e23ad4",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: env var name map keyStorePassword verified non-secret"
+    },
+    {
       "path": "scripts/fixtures/goal_block/rollout_secret.jsonl",
       "rule": "provider-key",
       "oid": "fdaa382ee280a6ac1b1b910f250f24e5e0af57eb",
       "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: verified non-secret by publish-blocker-audit on 6b2708d2"
+    },
+    {
+      "path": "scripts/orch/dyn/test_capability_telemetry.py",
+      "rule": "provider-key",
+      "oid": "fea079b8a7693d69aeebf84080fd27d1ba94bd0e",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: synthetic fixture key verified non-secret"
+    },
+    {
+      "path": "scripts/orch/dyn/test_jev_wire.py",
+      "rule": "provider-key",
+      "oid": "4b283f1e8a9884b5fe54ac02aa62a2eb19c81205",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: synthetic fixture key verified non-secret"
+    },
+    {
+      "path": "scripts/rationale_hub/tests/test_commit_trailer_lint.py",
+      "rule": "aws-access-key",
+      "oid": "1289c2383a7e885798f67e41ec37199674c571c6",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: synthetic fixture key verified non-secret"
+    },
+    {
+      "path": "scripts/rationale_hub/tests/test_publish_dry_run.py",
+      "rule": "private-key",
+      "oid": "210c0d451b2db3d78ee49cab53ba46d717ec2e01",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: synthetic fixture private key header verified non-secret"
+    },
+    {
+      "path": "scripts/rationale_hub/tests/test_rat_core_sol.py",
+      "rule": "private-key",
+      "oid": "f9fd9b88ca128ea35f7e87ec7895df51ff1af05a",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: synthetic fixture private key header verified non-secret"
     },
     {
       "path": "scripts/read_rag_debug_trail_tests.ps1",
@@ -62,16 +134,52 @@
       "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: verified non-secret by publish-blocker-audit on 6b2708d2"
     },
     {
+      "path": "scripts/read_rag_debug_trail_tests.ps1",
+      "rule": "sensitive-assignment",
+      "oid": "c6c8158bcd4a12343db04fd394eaeca0cade8e69",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: env var name string array verified non-secret"
+    },
+    {
+      "path": "scripts/test_agy_to_grok_bridge.py",
+      "rule": "provider-key",
+      "oid": "b26eb438bb615d7a3639852e4d1892c8d4f7212e",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: synthetic fixture key verified non-secret"
+    },
+    {
+      "path": "scripts/test_checkpoint_java_redaction_labels.py",
+      "rule": "provider-key,private-key,sensitive-assignment",
+      "oid": "93dbb94de6d99b9dbe8082cd48c9d25834330b54",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: sk-SYNTH synthetic fixture verified non-secret"
+    },
+    {
       "path": "scripts/test_codex_assist.py",
       "rule": "slack-token",
       "oid": "1cce1375d117ab3533d272fb8f47ecb85c3eeeeb",
       "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: verified non-secret by publish-blocker-audit on 6b2708d2"
     },
     {
+      "path": "scripts/test_codex_assist.py",
+      "rule": "slack-token",
+      "oid": "9bd00c79322033fefca441a6ad58d8599cad8820",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: synthetic slack token fixture verified non-secret"
+    },
+    {
       "path": "scripts/test_f01b_admission_key_demo.py",
       "rule": "provider-key",
       "oid": "35929f18b69ed63656f386858d708243f871a397",
       "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: verified non-secret by publish-blocker-audit on 6b2708d2"
+    },
+    {
+      "path": "scripts/test_grok_agy_intake.py",
+      "rule": "provider-key",
+      "oid": "a7f01e6882982ae4a3cec91e7420680e963ba1ba",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: synthetic fixture key verified non-secret"
+    },
+    {
+      "path": "scripts/test_jev_payload_guard.py",
+      "rule": "provider-key",
+      "oid": "14c0aa53e5b4d6d9405279c2074275b54d0e493b",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: synthetic provider key fixture verified non-secret"
     },
     {
       "path": "scripts/test_jev_payload_guard.py",
@@ -86,10 +194,46 @@
       "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: verified non-secret by publish-blocker-audit on 6b2708d2"
     },
     {
+      "path": "scripts/test_secret_pattern_filter.py",
+      "rule": "provider-key",
+      "oid": "822b128f97eb138fa52d370eddc6ca67e9f81de4",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: synthetic fixture key verified non-secret"
+    },
+    {
       "path": "scripts/test_settings_routing_guard.py",
       "rule": "provider-key",
       "oid": "17a004688dcce9205430edbe5f6d322f4f14002e",
       "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: verified non-secret by publish-blocker-audit on 6b2708d2"
+    },
+    {
+      "path": "scripts/test_sol62_fallback_executor.py",
+      "rule": "provider-key",
+      "oid": "627ce3b69b8fc4a5bb27a152ab00f7a5d76f6137",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: synthetic fixture key verified non-secret"
+    },
+    {
+      "path": "scripts/test_verifier_fixes_regression.py",
+      "rule": "provider-key",
+      "oid": "492d2557d5cc3fe1c8a910449e5c5d70f41a7b41",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: synthetic fixture key verified non-secret"
+    },
+    {
+      "path": "scripts/tests/test_debug_failure_ledger.py",
+      "rule": "provider-key",
+      "oid": "6d36d2edf9eab8f72ba19d2e4bad344f3068ccf9",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: sk-synth fixture verified non-secret"
+    },
+    {
+      "path": "scripts/tests/test_memsync_self_reflection.py",
+      "rule": "provider-key,sensitive-assignment",
+      "oid": "1131823c17a35c14a12387065fe3eba98e31dfad",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: synthetic fixture key verified non-secret"
+    },
+    {
+      "path": "scripts/use_project_keys_tests.ps1",
+      "rule": "sensitive-assignment",
+      "oid": "a2031618a96a3a656401415775fe1a7c517dc42a",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: env var dummy assignment in test verified non-secret"
     },
     {
       "path": "src/test/java/ai/abandonware/nova/autoconfig/NovaDebugPortAutoConfigurationTest.java",
@@ -228,6 +372,18 @@
       "rule": "sensitive-assignment",
       "oid": "203629317837790903147b792b4c822bc9005111",
       "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: verified non-secret by publish-blocker-audit on 6b2708d2"
+    },
+    {
+      "path": "tests/test_tool_efficiency_antipatterns.py",
+      "rule": "github-token,provider-key",
+      "oid": "d26ddca5e23e536763f7687a32c4bb8e39834d00",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: ghp_fixture / sk-fixture verified non-secret"
+    },
+    {
+      "path": "tests/test_vibe_db_tool.py",
+      "rule": "provider-key",
+      "oid": "1650848885cce96d51e253db1e2f17a46ec68c58",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: synthetic fixture key verified non-secret"
     }
   ]
 }

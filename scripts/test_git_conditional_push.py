@@ -116,6 +116,25 @@ class PushTest(unittest.TestCase):
                 self.assertEqual(receipt["statusClass"], "pushed_verify_incomplete")
                 self.assertEqual(receipt["publishedOid"], HEAD)
 
+    def test_verify_github_api_handles_ref_cdn_lag_and_retries(self):
+        tree_sha = "c" * 40
+        blob_sha = "d" * 40
+        responses = [
+            {"sha": HEAD, "commit": {"tree": {"sha": tree_sha}}},
+            {"object": {"sha": BASE}},
+            {"object": {"sha": HEAD}},
+            {"sha": blob_sha},
+        ]
+        with patch.object(publication, "_github_get_json", side_effect=responses) as get_mock, \
+                patch.object(publication.time, "sleep") as sleeper, \
+                patch.object(publication, "git_text", side_effect=[tree_sha, blob_sha]):
+            res = publication.verify_github_api(
+                Path("."), TARGET, "codex/sample", HEAD, ["scripts/sample.py"])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["remoteBranchSha"], HEAD)
+        self.assertEqual(sleeper.call_count, 1)
+        self.assertEqual(get_mock.call_count, 4)
+
 
 if __name__ == "__main__":
     unittest.main()

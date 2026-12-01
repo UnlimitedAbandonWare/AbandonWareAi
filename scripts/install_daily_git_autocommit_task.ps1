@@ -4,6 +4,7 @@ param(
     [Parameter(ParameterSetName = 'Status')][switch]$Status,
     [Parameter(Mandatory, ParameterSetName = 'DryRun')][switch]$DryRun,
     [Parameter(Mandatory, ParameterSetName = 'Uninstall')][switch]$Uninstall,
+    [switch]$AutoCommitEligible,
     [switch]$PushApprovedBranch,
     [switch]$AllowCleanProjection,
     [switch]$VerifyRemoteApi
@@ -22,23 +23,43 @@ function Get-DailyTaskStatus {
     if ($null -eq $task) { return @{ taskName = $taskName; state = 'Missing' } }
     $trigger = $task.Triggers | Select-Object -First 1
     $action = $task.Actions | Select-Object -First 1
+    $args = [string]$action.Arguments
     return @{ taskName = $taskName; state = [string]$task.State;
-        startBoundary = $trigger.StartBoundary; actionMatches = (
-            $action.WorkingDirectory -eq $repo -and $action.Arguments.Contains($runner) -and
-            $action.Arguments.Contains($expectedBranch)); triggerCount = @($task.Triggers).Count }
+        startBoundary = $trigger.StartBoundary;
+        pushEnabled = $args.Contains('-PushApprovedBranch');
+        allowCleanProjection = $args.Contains('-AllowCleanProjection');
+        verifyRemoteApi = $args.Contains('-VerifyRemoteApi');
+        autoCommitEligible = $args.Contains('-AutoCommitEligible');
+        publishApprovedEnv = $args.Contains("AWX_PUBLISH_APPROVED='1'");
+        actionMatches = (
+            $action.WorkingDirectory -eq $repo -and $args.Contains($runner) -and
+            $args.Contains($expectedBranch)); triggerCount = @($task.Triggers).Count }
 }
 
 try {
     if ($Install -or $DryRun) {
-        $python = (Get-Command python -CommandType Application | Select-Object -First 1).Source
+        $hermesPy = 'C:\Users\nninn\AppData\Local\hermes\hermes-agent\venv\Scripts\python.exe'
+        $python = if (Test-Path -LiteralPath $hermesPy -PathType Leaf) { $hermesPy } else { (Get-Command python -CommandType Application | Select-Object -First 1).Source }
         if (-not (Test-Path -LiteralPath $runner -PathType Leaf)) { throw 'runner-missing' }
-        $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -ExpectedBranch "{1}" -PythonPath "{2}"' -f $runner, $expectedBranch, $python
-        if ($PushApprovedBranch) { $arguments += ' -PushApprovedBranch' }
-        if ($AllowCleanProjection) { $arguments += ' -AllowCleanProjection' }
-        if ($VerifyRemoteApi) { $arguments += ' -VerifyRemoteApi' }
+        if ($PushApprovedBranch) {
+            $flagList = @('-ExpectedBranch', ("'{0}'" -f $expectedBranch), '-PythonPath', ("'{0}'" -f $python))
+            if ($AutoCommitEligible) { $flagList += '-AutoCommitEligible' }
+            $flagList += '-PushApprovedBranch'
+            if ($AllowCleanProjection) { $flagList += '-AllowCleanProjection' }
+            if ($VerifyRemoteApi) { $flagList += '-VerifyRemoteApi' }
+            $cmdBody = "`$env:AWX_PUBLISH_APPROVED='1'; & '{0}' {1}; exit `$LASTEXITCODE" -f $runner, ($flagList -join ' ')
+            $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "{0}"' -f $cmdBody
+        } else {
+            $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -ExpectedBranch "{1}" -PythonPath "{2}"' -f $runner, $expectedBranch, $python
+            if ($AutoCommitEligible) { $arguments += ' -AutoCommitEligible' }
+            if ($AllowCleanProjection) { $arguments += ' -AllowCleanProjection' }
+            if ($VerifyRemoteApi) { $arguments += ' -VerifyRemoteApi' }
+        }
         if ($DryRun) {
             @{ taskName = $taskName; state = 'Plan'; dailyLocalTime = '04:30';
-               expectedBranch = $expectedBranch; pushEnabled = [bool]$PushApprovedBranch } | ConvertTo-Json -Compress
+               expectedBranch = $expectedBranch; pushEnabled = [bool]$PushApprovedBranch;
+               allowCleanProjection = [bool]$AllowCleanProjection; verifyRemoteApi = [bool]$VerifyRemoteApi;
+               autoCommitEligible = [bool]$AutoCommitEligible; publishApprovedEnv = [bool]$PushApprovedBranch } | ConvertTo-Json -Compress
             exit 0
         }
         $action = New-ScheduledTaskAction -Execute $shell -Argument $arguments -WorkingDirectory $repo

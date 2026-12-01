@@ -332,6 +332,7 @@ def scan_records(repo: Path, records: list[dict]) -> dict:
     blocked: list[str] = []
     oversized: list[str] = []
     missing: list[str] = []
+    allow_entries = None
     for row in records:
         if row["forbidden"] or row["code"] == "U":
             blocked.append(row["path"])
@@ -349,8 +350,23 @@ def scan_records(repo: Path, records: list[dict]) -> dict:
         if len(blob.stdout) > MAX_BLOB:
             oversized.append(row["path"])
             continue
-        for name, pattern in SECRET_PATTERNS:
-            counts[name] += len(pattern.findall(blob.stdout))
+        hits = [(name, len(pattern.findall(blob.stdout))) for name, pattern in SECRET_PATTERNS]
+        matched_names = [name for name, cnt in hits if cnt > 0]
+        if matched_names and not row["forbidden"]:
+            if allow_entries is None:
+                try:
+                    import git_guard_fast as guard_fast
+                    allow_entries = guard_fast.load_allow(repo)
+                except ImportError:
+                    allow_entries = []
+            else:
+                import git_guard_fast as guard_fast
+            rule_key = ",".join(matched_names)
+            if allow_entries and guard_fast.is_allowed(
+                    {"path": row["path"], "rule": rule_key, "oid": row["sha"]}, allow_entries):
+                continue
+        for name, cnt in hits:
+            counts[name] += cnt
     return {
         "secretCounts": counts,
         "secretTotal": sum(counts.values()),

@@ -392,3 +392,7 @@ docs/reports/agent-reviews/**/binary/
 !/run/g2-runtime/
 /run/g2-runtime/*
 !/run/g2-runtime/README.md
+
+# Codex desktop media attachments and split Gradle var build artifacts
+/.codex-attachments/
+/app/var/

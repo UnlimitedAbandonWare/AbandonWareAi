@@ -188,6 +188,18 @@ class OrchestratorTest(unittest.TestCase):
         self.assertEqual(payload["paths"], [dirty_path])
         self.assertEqual(payload["unchangedSkippedPaths"], [clean_path])
 
+    def test_allow_verified_deletions_bypasses_bulk_area_quarantine_for_explicit_unit(self):
+        del_paths = [f"scripts/obsolete_{i}.py" for i in range(16)]
+        for p in del_paths:
+            write(self.repo, p, "old = True\n")
+        seed(self.repo, del_paths)
+        for p in del_paths:
+            (self.repo / p).unlink()
+        code, payload = invoke(self.repo, del_paths[0])
+        self.assertEqual((code, payload["deferred"]), (2, "bulk-deletion-area"))
+        code2, payload2 = invoke(self.repo, del_paths[0], more=("--allow-verified-deletions",))
+        self.assertEqual((code2, payload2["outcome"]), (0, "committed"), payload2)
+
 
 if __name__ == "__main__":
     unittest.main()

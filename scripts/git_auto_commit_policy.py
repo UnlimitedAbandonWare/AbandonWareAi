@@ -47,6 +47,8 @@ def classify_path(path: str) -> str:
                                     or p.startswith(".env") for p in parts)
             or leaf.endswith((".mv.db", ".trace.db"))):
         return "forbidden"
+    if name == "run/g2-runtime/readme.md":
+        return "docs_skill"
     if (any(p in TEMP_DIRS or p.startswith(("usersnninnappdatalocaltemp", ".bak"))
             or ".bak." in p or p.endswith((".bak", ".pyc")) for p in parts)
             or name.startswith(("tests/_tmp_offline/", "proc-toolkit/re-got/confirm/confirm-live-"))):
