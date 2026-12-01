@@ -428,18 +428,18 @@
                         <img class="rag-intro__visual" src="/assets/chat/rag-orchestration.svg?v=rag-cube-20261201" width="560" height="420" alt="" aria-hidden="true" decoding="async">
                     </div>
                     <ul class="rag-intro__flow" aria-label="핵심 처리 흐름">
-                        <li class="rag-intro__step"><strong>1. 질문·계획</strong><span>동적 라우팅 및 Self-Ask 계획 선택</span></li>
-                        <li class="rag-intro__step"><strong>2. 자료 탐색</strong><span>웹 · 벡터 · 그래프 선택적 탐색</span></li>
-                        <li class="rag-intro__step"><strong>3. 근거 정리</strong><span>가중 RRF 융합과 문맥 압축</span></li>
+                        <li class="rag-intro__step"><strong>1. 질문·계획</strong><span>질문에 따라 계획 선택 및 Self-Ask 적용 가능</span></li>
+                        <li class="rag-intro__step"><strong>2. 자료 탐색</strong><span>필요 시 웹 · 벡터 · 그래프 중 선택 경로 탐색</span></li>
+                        <li class="rag-intro__step"><strong>3. 근거 정리</strong><span>조건부 가중 RRF 융합과 문맥 압축 가능</span></li>
                         <li class="rag-intro__step"><strong>4. 답변 구성</strong><span>OAuth/선택 모델 스트리밍 작성</span></li>
                         <li class="rag-intro__step"><strong>5. 출처 확인</strong><span>공개 근거와 본문 인용 연결</span></li>
                     </ul>
                     <details class="rag-intro__details">
                         <summary>구조 자세히 보기</summary>
                         <div class="rag-intro__details-grid">
-                            <article class="rag-intro__card"><h3>질문 분해와 계획 (Self-Ask)</h3><p>질문 유형에 따라 배경(BQ)·관계(ER)·반례(RC) 보조 질의와 계획 선택(구 Rann DSL 표기)이 활성화될 수 있습니다.</p></article>
-                            <article class="rag-intro__card"><h3>다중 경로 검색과 융합</h3><p>웹(Web/Codex), 저장 벡터(DynamicContextCompressor), 그래프(KG) 결과를 가중 RRF·다양성(DPP) 기준으로 결합합니다.</p></article>
-                            <article class="rag-intro__card"><h3>게이트와 복구 경계</h3><p>FinalSigmoidGate는 내부 신호 게이트이며 정확도 백분율이 아닙니다. 시간·중단·복구(ARE) 상태와 출처 연결은 답변별로 별도 표기됩니다.</p></article>
+                            <article class="rag-intro__card"><h3>질문 분해와 계획 선택 (Self-Ask)</h3><p>질문 유형에 따라 배경(BQ)·관계(ER)·반례(RC) 보조 질의와 계획 선택이 조건부로 활성화될 수 있습니다.</p></article>
+                            <article class="rag-intro__card"><h3>다중 경로 검색과 조건부 융합·압축</h3><p>웹(Web/Codex), 저장 벡터 검색, 그래프(KG)는 필요 시 선택 실행되며, 동적 문맥 압축(DynamicContextCompressor)과 가중 RRF·다양성(DPP) 결합이 조건부로 동작할 수 있습니다.</p></article>
+                            <article class="rag-intro__card"><h3>게이트와 복구 경계</h3><p>FinalSigmoidGate는 내부 신호 게이트이며 정확도 백분율이 아닙니다. 시간·중단·복구(ARE) 상태와 출처 연결은 각 답변에서 별도 확인합니다.</p></article>
                         </div>
                     </details>
                 </section>

@@ -387,10 +387,12 @@
       + (row.earlyStopped === true ? ' · 조기 종료' : '');
   }
 
-  function computeBodyCitations(assistant) {
-    const gv = window.ChatEvidenceGraph?.view?.(assistant);
-    return gv?.status === 'ready' && Array.isArray(gv.sources)
-      ? gv.sources.filter(s => s?.cited === true).length : null;
+  function computeBodyCitations(assistant, summary) {
+    const finalCount = summary?.['finalAnswer.publicEvidenceCount'] ?? summary?.executionTrace?.facts?.['finalAnswer.publicEvidenceCount'];
+    if (finalCount === 0 || finalCount === '0') return 0;
+    if (window.ChatEvidenceGraph?.view?.(assistant)?.status !== 'ready') return null;
+    const body = assistant?.matches?.('.chat-answer-body') ? assistant : assistant?.querySelector?.('.chat-answer-body');
+    return body ? body.querySelectorAll('.answer-citation').length : null;
   }
 
   function updateTraceSections(view, summary) {
@@ -401,7 +403,7 @@
     if (!view.legacyUnobserved && window.AwxChatMechanismProjection?.buildMechanismProjection) {
       summary.mechanismProjection = window.AwxChatMechanismProjection.buildMechanismProjection(
         summary.mechanismProjection, summary, summary,
-        { restored: Boolean(view.restored), bodyCitations: computeBodyCitations(view.assistant) }
+        { restored: Boolean(view.restored), bodyCitations: computeBodyCitations(view.assistant, summary) }
       );
     }
     updateTimeline(view, summary);
@@ -931,11 +933,11 @@
     stageSections.set(assistant, stageView);
     heading.addEventListener('click', () => { stageView.disclosureSet = true; });
     panel.append(heading, timeline);
-    updateTraceSections(stageView, summary);
     const sibling = assistant.nextElementSibling;
     const provenance = sibling?.matches('.awx-trace-slot') ? sibling.nextElementSibling : sibling;
     if (provenance?.matches('.answer-provenance')) provenance.after(panel);
     else assistant.after(panel);
+    updateTraceSections(stageView, summary);
     completed.add(assistant);
     if (!restored) {
       queueMicrotask(() => {

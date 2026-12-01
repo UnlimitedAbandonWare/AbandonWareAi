@@ -8,13 +8,13 @@
 
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const NODES = Object.freeze([
-    { id: 'plan', name: '계획·질문', layer: 'outer', ref: 'Self-Ask (배경 BQ · 관계 ER · 반례 RC)와 계획 선택(구 Rann DSL 표기)으로 질문을 분해할 수 있는 단계입니다.' },
-    { id: 'web', name: '웹 탐색', layer: 'outer', ref: '웹 검색(구 Wob 오타 아님: Web/Codex) 경로입니다. 인덱스/캐시 모드와 실시간 검색 관측은 별개로 표기됩니다.' },
-    { id: 'vector', name: '벡터 탐색', layer: 'outer', ref: '저장 문서 벡터 검색과 동적 문맥 압축(DynamicContextCompressor, 구형 AnchorNarrower 표기 구분) 계층입니다.' },
-    { id: 'graph', name: '그래프 탐색', layer: 'outer', ref: 'Knowledge Graph 탐색 경로입니다. 단순 출처 연결(source-only)은 지식 그래프 추론과 다릅니다.' },
-    { id: 'fusion', name: '근거 융합', layer: 'mid', ref: '가중 RRF·재순위·다양성(DPP)과 DBVM-X-RAG Tesseract(별도 에이전트 패키지) 연동 구조입니다.' },
+    { id: 'plan', name: '계획·질문', layer: 'outer', ref: '질문 유형에 따라 Self-Ask(배경 BQ · 관계 ER · 반례 RC)와 계획 선택이 조건부로 동작할 수 있는 단계입니다.' },
+    { id: 'web', name: '웹 탐색', layer: 'outer', ref: '웹 검색(Web/Codex) 경로입니다. 인덱스/캐시 모드와 실시간 검색 관측은 별개로 표기됩니다.' },
+    { id: 'vector', name: '벡터 탐색', layer: 'outer', ref: '저장 문서 벡터 검색과 조건부 동적 문맥 압축(DynamicContextCompressor) 계층입니다.' },
+    { id: 'graph', name: '그래프 탐색', layer: 'outer', ref: '조건부 Knowledge Graph 탐색 경로입니다. 단순 출처 연결(source-only)은 지식 그래프 추론과 다릅니다.' },
+    { id: 'fusion', name: '근거 융합', layer: 'mid', ref: '다중 근거가 모일 때 가중 RRF·재순위·다양성(DPP)이 조건부 적용될 수 있으며, DBVM-X-RAG Tesseract는 별도 에이전트 패키지입니다.' },
     { id: 'answer', name: '답변 구성', layer: 'core', ref: 'FinalSigmoidGate는 내부 신호 게이트이며 답변 정확도 백분율이 아닙니다. 시간·중단·복구(ARE) 경계가 포함됩니다.' },
-    { id: 'sources', name: '출처 연결', layer: 'core', ref: '프롬프트 인용 가능 근거와 최종 공개 출처, 본문 인용 수를 구분하며 추정 합계 여부를 함께 표기합니다.' }
+    { id: 'sources', name: '출처 연결', layer: 'core', ref: '프롬프트 인용 가능 근거와 최종 공개 출처, 본문 인용 칩 수를 구분하며 추정 합계 여부를 함께 표기합니다.' }
   ]);
   const mapRecords = new WeakMap();
   const pendingFrames = new WeakMap();
@@ -169,11 +169,11 @@
   function findVisibleProvenance(assistant) {
     const win = assistant?.ownerDocument?.defaultView;
     const gv = win?.ChatEvidenceGraph?.view?.(assistant);
-    if (!gv || gv.status !== 'ready') return null;
+    if (!gv || gv.status !== 'ready' || !Array.isArray(gv.sources) || gv.sources.length === 0) return null;
     let sib = assistant.nextElementSibling;
     if (sib?.matches?.('.awx-trace-slot')) sib = sib.nextElementSibling;
     if (!sib?.matches?.('.answer-provenance') || sib.isConnected === false) return null;
-    if (sib.hidden || sib.getAttribute('aria-hidden') === 'true') return null;
+    if (sib.hidden || sib.getAttribute('aria-hidden') === 'true' || sib.dataset?.emptyProvenance === 'true') return null;
     if (typeof win?.getComputedStyle === 'function') {
       const st = win.getComputedStyle(sib);
       if (st?.display === 'none' || st?.visibility === 'hidden') return null;
