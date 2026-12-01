@@ -1,0 +1,22 @@
+{
+  "model": "gpt-6.2-sol",
+  "lanes": [
+    {
+      "name": "sol_policy",
+      "marker": "hebi-policy-patch-20261126",
+      "verdict": "PASS",
+      "sourceScopeOnly": true,
+      "explicitPolicyPreserved": true,
+      "liveRequired": true
+    },
+    {
+      "name": "sol_delivery",
+      "marker": "hebi-acceptance-design-20261126",
+      "verdict": "REVISE_PROBE_THEN_ACCEPT",
+      "linkedMarkerHrefMustMatch": true,
+      "captureAndGroundingSeparate": true,
+      "requestProjectionFixed": true,
+      "verifiedBy": "node --check and source inspection"
+    }
+  ]
+}

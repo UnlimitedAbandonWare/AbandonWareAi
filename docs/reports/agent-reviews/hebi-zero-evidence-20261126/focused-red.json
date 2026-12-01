@@ -1,0 +1,18 @@
+{
+  "expectedFailureObserved": true,
+  "exitCode": 1,
+  "tests": 14,
+  "failures": [
+    {
+      "name": "turnTwoFollowUpResolvesPriorTurnTopic()",
+      "type": "org.opentest4j.AssertionFailedError",
+      "expectedTrue": false
+    },
+    {
+      "name": "[2] searchMode=FORCE_LIGHT",
+      "type": "org.opentest4j.AssertionFailedError",
+      "expectedTrue": true
+    }
+  ],
+  "xmlSha256": "890024ef928e382ea252e1a2a483009e8ac881cf3198b5162833903256f976f5"
+}

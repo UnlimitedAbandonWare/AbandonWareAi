@@ -1,0 +1,63 @@
+{
+  "status": "PASS",
+  "cycleId": "hebi-light-identity-20261126",
+  "tests": 205,
+  "suites": [
+    {
+      "suite": "com.example.lms.api.ChatApiControllerMultiTurnPrefetchTest",
+      "counts": {
+        "tests": 2,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0
+      },
+      "xmlSha256": "e9edc81ef55415cc8bfd0bb20d96a2d74102317e0693f7dcd065cb69e318c2d7",
+      "cases": [
+        "[1] searchMode=AUTO",
+        "[2] searchMode=FORCE_LIGHT"
+      ]
+    },
+    {
+      "suite": "com.example.lms.service.ChatVectorRetrievalStepTest",
+      "counts": {
+        "tests": 3,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0
+      },
+      "xmlSha256": "da53a3f2322b84b4346f113c080b4234fda09d79fb351216857129241f8631ac"
+    },
+    {
+      "suite": "com.example.lms.service.ChatWebRetrievalStepTest",
+      "counts": {
+        "tests": 4,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0
+      },
+      "xmlSha256": "e93b7769f2fbf3b11e542b6f8c13d54fb8624e3460cb6493fca20da03b4bc1bd"
+    },
+    {
+      "suite": "com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest",
+      "counts": {
+        "tests": 170,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0
+      },
+      "xmlSha256": "db5167f78b340c93ae455546eee91f90af3d784bb0d45d2e003374fe4eddfdb0"
+    },
+    {
+      "suite": "com.example.lms.service.FinalVerifierRuntimeContractTest",
+      "counts": {
+        "tests": 26,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0
+      },
+      "xmlSha256": "dbd9dfd8658b02abd897fef924739dcf92a3fc4605fb5614ff7244bdecd9efa1"
+    }
+  ],
+  "jarSha256": "9a27b60ec4a3e1c17c84ff485cf5d0d7514fd434f4d776da89733dc87cf1ac45",
+  "sourceSha256": "a4a553825b371951e7014c1e6bc9e3e66979abbf26a6bce4472f764508f66ffe"
+}

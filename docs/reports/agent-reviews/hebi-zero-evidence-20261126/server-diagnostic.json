@@ -1,0 +1,197 @@
+{
+  "requestIdHash": "hash:612be3903975",
+  "rows": [
+    {
+      "where": null,
+      "probe": "WEB_SEARCH",
+      "values": {
+        "status": 200
+      }
+    },
+    {
+      "where": "WebFailSoftSearchAspect.applyStages",
+      "probe": "WEB_SEARCH",
+      "values": {
+        "officialOnly": true,
+        "starvationFallbackUsed": true,
+        "starvationFallbackAdded": 2,
+        "forcedInserted": false,
+        "needRescueExtraSearch": true,
+        "outCount": 2
+      }
+    },
+    {
+      "where": "ChatApiController.stream.preLlm",
+      "probe": "FAULT_MASK",
+      "values": {
+        "stage": "trace_suppressed",
+        "failureClass": "IllegalArgumentException"
+      }
+    },
+    {
+      "where": "ChatApiController.stream.preLlm",
+      "probe": "FAULT_MASK",
+      "values": {
+        "stage": "trace_suppressed",
+        "failureClass": "JedisConnectionException"
+      }
+    },
+    {
+      "where": "ChatWorkflow.promptContextComposer",
+      "probe": "PROMPT",
+      "values": {
+        "reason": "empty_input",
+        "inputWebCount": 0,
+        "inputRagCount": 0,
+        "outputWebCount": 0,
+        "outputRagCount": 0
+      }
+    },
+    {
+      "where": null,
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "attachment_parsing",
+        "stageExecution": "not_requested"
+      }
+    },
+    {
+      "where": "RagEvidenceAttributionService.promoteForPrompt",
+      "probe": "ORCHESTRATION",
+      "values": {
+        "candidateCount": 0,
+        "citableLocatorCount": 0,
+        "promotedCount": 0,
+        "evidenceGatePassed": true,
+        "citationGateMinPassed": false,
+        "disabledReason": "no_citable_locator"
+      }
+    },
+    {
+      "where": "ChatWorkflow.promptBuild",
+      "probe": "PROMPT",
+      "values": {
+        "citableEvidenceCount": 0
+      }
+    },
+    {
+      "where": null,
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "preparation",
+        "stageExecution": "executed"
+      }
+    },
+    {
+      "where": null,
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "generation",
+        "stageExecution": "executed"
+      }
+    },
+    {
+      "where": null,
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "post_generation",
+        "stageExecution": "executed"
+      }
+    },
+    {
+      "where": null,
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "verification",
+        "stageExecution": "not_requested"
+      }
+    },
+    {
+      "where": null,
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "finalization",
+        "stageExecution": "executed"
+      }
+    },
+    {
+      "where": "rag-control-compose",
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "REQUEST",
+        "status": "OBSERVED",
+        "failureClass": "NONE",
+        "reasonCode": "rag_requested"
+      }
+    },
+    {
+      "where": "rag-control-compose",
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "ORCHESTRATION",
+        "status": "OBSERVED",
+        "failureClass": "NONE",
+        "reasonCode": "workflow_final_boundary_reached"
+      }
+    },
+    {
+      "where": "rag-control-compose",
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "RETRIEVAL",
+        "status": "OBSERVED",
+        "failureClass": "AFTER_FILTER_STARVATION",
+        "reasonCode": "after_filter_starvation"
+      }
+    },
+    {
+      "where": "rag-control-compose",
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "PROMPT_EVIDENCE",
+        "status": "OBSERVED",
+        "failureClass": "CITATION_MISS",
+        "reasonCode": "citation_miss"
+      }
+    },
+    {
+      "where": "rag-control-compose",
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "LLM",
+        "status": "OBSERVED",
+        "failureClass": "OBSERVABILITY_GAP",
+        "reasonCode": "runtime_lineage_missing"
+      }
+    },
+    {
+      "where": "rag-control-compose",
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "VERIFICATION",
+        "status": "OBSERVED",
+        "failureClass": "NONE",
+        "reasonCode": "verification_not_required"
+      }
+    },
+    {
+      "where": "rag-control-compose",
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "FINAL",
+        "status": "OBSERVED",
+        "failureClass": "NONE",
+        "reasonCode": "final_answer_observed"
+      }
+    },
+    {
+      "where": "ChatApiController.stream.final",
+      "probe": "WEB_SEARCH",
+      "values": {
+        "stage": "stage_boundary",
+        "failureClass": "timeout",
+        "reasonCode": "timeout_or_budget"
+      }
+    }
+  ]
+}

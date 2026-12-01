@@ -1,0 +1,311 @@
+{
+  "startedAt": "2026-11-26T03:05:54.038Z",
+  "requestedModel": "chatgpt-oauth:gpt-5.6-sol",
+  "expectedBuild": "37de9511-dirty-20261126-103519",
+  "sent": 1,
+  "requestIdHash": "hash:9316e5b6269f",
+  "stages": [
+    {
+      "kind": "status",
+      "status": "started",
+      "counts": {},
+      "execution": {},
+      "search": {},
+      "promotion": {},
+      "verification": {},
+      "trace": null,
+      "request": null
+    },
+    {
+      "kind": "transformer",
+      "status": null,
+      "counts": {},
+      "execution": {},
+      "search": {},
+      "promotion": {},
+      "verification": {},
+      "trace": null,
+      "request": null
+    },
+    {
+      "kind": "session",
+      "status": null,
+      "counts": {},
+      "execution": {},
+      "search": {},
+      "promotion": {},
+      "verification": {},
+      "trace": "hash:9316e5b6269f",
+      "request": "hash:9316e5b6269f"
+    },
+    {
+      "kind": "selection_entropy",
+      "status": null,
+      "counts": {},
+      "execution": {},
+      "search": {},
+      "promotion": {},
+      "verification": {},
+      "trace": null,
+      "request": null
+    },
+    {
+      "kind": "status",
+      "status": "search_strategy_started",
+      "counts": {},
+      "execution": {},
+      "search": {},
+      "promotion": {},
+      "verification": {},
+      "trace": null,
+      "request": null
+    },
+    {
+      "kind": "status",
+      "status": "web_search_running",
+      "counts": {},
+      "execution": {},
+      "search": {},
+      "promotion": {},
+      "verification": {},
+      "trace": null,
+      "request": null
+    },
+    {
+      "kind": "status",
+      "status": "waiting_for_default_model",
+      "counts": {},
+      "execution": {},
+      "search": {},
+      "promotion": {},
+      "verification": {},
+      "trace": null,
+      "request": null
+    },
+    {
+      "kind": "thought",
+      "status": null,
+      "counts": {},
+      "execution": {},
+      "search": {},
+      "promotion": {},
+      "verification": {},
+      "trace": null,
+      "request": null
+    },
+    {
+      "kind": "transformer",
+      "status": null,
+      "counts": {},
+      "execution": {},
+      "search": {},
+      "promotion": {},
+      "verification": {},
+      "trace": null,
+      "request": null
+    },
+    {
+      "kind": "debug_fx",
+      "status": null,
+      "counts": {},
+      "execution": {},
+      "search": {},
+      "promotion": {},
+      "verification": {},
+      "trace": null,
+      "request": null
+    },
+    {
+      "kind": "transformer",
+      "status": null,
+      "counts": {},
+      "execution": {},
+      "search": {},
+      "promotion": {},
+      "verification": {},
+      "trace": null,
+      "request": null
+    },
+    {
+      "kind": "status",
+      "status": "source_search_started",
+      "counts": {},
+      "execution": {},
+      "search": {},
+      "promotion": {},
+      "verification": {},
+      "trace": null,
+      "request": null
+    },
+    {
+      "kind": "status",
+      "status": "vector_skipped",
+      "counts": {},
+      "execution": {},
+      "search": {},
+      "promotion": {},
+      "verification": {},
+      "trace": null,
+      "request": null
+    },
+    {
+      "kind": "status",
+      "status": "prompt_complete",
+      "counts": {},
+      "execution": {},
+      "search": {},
+      "promotion": {},
+      "verification": {},
+      "trace": null,
+      "request": null
+    },
+    {
+      "kind": "status",
+      "status": "answer_preparation_ready",
+      "counts": {},
+      "execution": {},
+      "search": {},
+      "promotion": {},
+      "verification": {},
+      "trace": null,
+      "request": null
+    },
+    {
+      "kind": "status",
+      "status": "answer_generation_started",
+      "counts": {},
+      "execution": {},
+      "search": {},
+      "promotion": {},
+      "verification": {},
+      "trace": null,
+      "request": null
+    },
+    {
+      "kind": "debug_fx",
+      "status": null,
+      "counts": {},
+      "execution": {},
+      "search": {},
+      "promotion": {},
+      "verification": {},
+      "trace": null,
+      "request": null
+    },
+    {
+      "kind": "transformer",
+      "status": null,
+      "counts": {},
+      "execution": {},
+      "search": {},
+      "promotion": {},
+      "verification": {},
+      "trace": null,
+      "request": null
+    },
+    {
+      "kind": "trace",
+      "status": null,
+      "counts": {
+        "webCount": 0,
+        "vectorCount": 0,
+        "finalContextCount": 0
+      },
+      "execution": {
+        "queryCount": 1,
+        "httpAttempts": 2
+      },
+      "search": {},
+      "promotion": {},
+      "verification": {},
+      "trace": "hash:9316e5b6269f",
+      "request": "hash:9316e5b6269f"
+    },
+    {
+      "kind": "status",
+      "status": "finalizing",
+      "counts": {},
+      "execution": {},
+      "search": {},
+      "promotion": {},
+      "verification": {},
+      "trace": null,
+      "request": null
+    },
+    {
+      "kind": "transformer",
+      "status": null,
+      "counts": {},
+      "execution": {},
+      "search": {},
+      "promotion": {},
+      "verification": {},
+      "trace": null,
+      "request": null
+    },
+    {
+      "kind": "selection_entropy",
+      "status": null,
+      "counts": {},
+      "execution": {},
+      "search": {},
+      "promotion": {},
+      "verification": {},
+      "trace": null,
+      "request": null
+    },
+    {
+      "kind": "final",
+      "status": null,
+      "counts": {
+        "webCount": 0,
+        "vectorCount": 0,
+        "finalContextCount": 0
+      },
+      "execution": {
+        "queryCount": 1,
+        "httpAttempts": 2
+      },
+      "search": {},
+      "promotion": {},
+      "verification": {},
+      "trace": null,
+      "request": null
+    }
+  ],
+  "finalFrames": 1,
+  "pageHttp": 200,
+  "beforeBuild": "37de9511-dirty-20261126-103519",
+  "request": {
+    "exact": true,
+    "model": "chatgpt-oauth:gpt-5.6-sol",
+    "web": true,
+    "rag": true,
+    "searchMode": "FORCE_LIGHT",
+    "modelSelectionMode": "strict",
+    "hasInitialSession": false
+  },
+  "sentAt": "2026-11-26T03:05:55.350Z",
+  "http": 200,
+  "responseRequestIdHash": "hash:9316e5b6269f",
+  "final": {
+    "observedModel": "gpt-5.6-sol",
+    "reportedModel": "gpt-5.6-sol",
+    "observedProvider": "chatgpt_oauth",
+    "sessionHash": "hash:03b0bd366e81",
+    "signalRequestHash": null,
+    "signalTraceHash": null,
+    "signalSessionHash": null,
+    "answerChars": 683,
+    "evidenceCount": 0,
+    "bodyCitations": 0
+  },
+  "dom": {
+    "assistantVisible": true,
+    "answerChars": 676,
+    "citationButtons": 0
+  },
+  "afterBuild": "37de9511-dirty-20261126-103519",
+  "complete": true,
+  "finishedAt": "2026-11-26T03:06:16.344Z"
+}

@@ -1,0 +1,270 @@
+{
+  "requestIdHash": "hash:9316e5b6269f",
+  "rows": [
+    {
+      "time": "2026-11-26T03:05:56.616Z",
+      "probe": "WEB_SEARCH",
+      "where": null,
+      "values": {
+        "durationMs": 243,
+        "status": 200
+      }
+    },
+    {
+      "time": "2026-11-26T03:05:56.623Z",
+      "probe": "WEB_SEARCH",
+      "where": "WebFailSoftSearchAspect.applyStages",
+      "values": {
+        "starvationFallbackUsed": true,
+        "starvationFallbackAdded": 2,
+        "forcedInserted": false,
+        "outCount": 2
+      }
+    },
+    {
+      "time": "2026-11-26T03:05:56.662Z",
+      "probe": "FAULT_MASK",
+      "where": "ChatApiController.stream.preLlm",
+      "values": {
+        "stage": "trace_suppressed",
+        "suppressedStage": "html.decode",
+        "failureClass": "IllegalArgumentException"
+      }
+    },
+    {
+      "time": "2026-11-26T03:05:56.663Z",
+      "probe": "FAULT_MASK",
+      "where": "ChatApiController.stream.preLlm",
+      "values": {
+        "stage": "trace_suppressed",
+        "suppressedStage": "cooldown.lock",
+        "failureClass": "JedisConnectionException"
+      }
+    },
+    {
+      "time": "2026-11-26T03:05:58.815Z",
+      "probe": "PROMPT",
+      "where": "ChatWorkflow.promptContextComposer",
+      "values": {
+        "reason": "empty_input",
+        "inputWebCount": 0,
+        "inputRagCount": 0,
+        "outputWebCount": 0,
+        "outputRagCount": 0,
+        "kind": "prompt"
+      }
+    },
+    {
+      "time": "2026-11-26T03:05:58.820Z",
+      "probe": "ORCHESTRATION",
+      "where": null,
+      "values": {
+        "durationMs": 0,
+        "stage": "attachment_parsing",
+        "stageExecution": "not_requested",
+        "kind": "orchestration"
+      }
+    },
+    {
+      "time": "2026-11-26T03:05:58.854Z",
+      "probe": "ORCHESTRATION",
+      "where": "RagEvidenceAttributionService.promoteForPrompt",
+      "values": {
+        "candidateCount": 0,
+        "citableLocatorCount": 0,
+        "promotedCount": 0,
+        "evidenceGatePassed": true,
+        "citationGateMinPassed": false,
+        "disabledReason": "no_citable_locator",
+        "kind": "orchestration"
+      }
+    },
+    {
+      "time": "2026-11-26T03:05:58.857Z",
+      "probe": "PROMPT",
+      "where": "ChatWorkflow.promptBuild",
+      "values": {
+        "webCount": 0,
+        "ragCount": 0,
+        "citableEvidenceCount": 0,
+        "kind": "prompt"
+      }
+    },
+    {
+      "time": "2026-11-26T03:05:58.868Z",
+      "probe": "ORCHESTRATION",
+      "where": null,
+      "values": {
+        "durationMs": 2195,
+        "stage": "preparation",
+        "stageExecution": "executed",
+        "kind": "orchestration"
+      }
+    },
+    {
+      "time": "2026-11-26T03:06:15.761Z",
+      "probe": "ORCHESTRATION",
+      "where": null,
+      "values": {
+        "durationMs": 16892,
+        "stage": "generation",
+        "stageExecution": "executed",
+        "kind": "orchestration"
+      }
+    },
+    {
+      "time": "2026-11-26T03:06:15.765Z",
+      "probe": "ORCHESTRATION",
+      "where": null,
+      "values": {
+        "durationMs": 4,
+        "stage": "post_generation",
+        "stageExecution": "executed",
+        "kind": "orchestration"
+      }
+    },
+    {
+      "time": "2026-11-26T03:06:15.765Z",
+      "probe": "ORCHESTRATION",
+      "where": null,
+      "values": {
+        "durationMs": 0,
+        "stage": "verification",
+        "stageExecution": "not_requested",
+        "kind": "orchestration"
+      }
+    },
+    {
+      "time": "2026-11-26T03:06:15.768Z",
+      "probe": "ORCHESTRATION",
+      "where": null,
+      "values": {
+        "durationMs": 2,
+        "stage": "finalization",
+        "stageExecution": "executed",
+        "kind": "orchestration"
+      }
+    },
+    {
+      "time": "2026-11-26T03:06:15.769Z",
+      "probe": "ORCHESTRATION",
+      "where": "DecisionTraceAspect.auditTraceContext",
+      "values": {
+        "kind": "orchestration"
+      }
+    },
+    {
+      "time": "2026-11-26T03:06:15.773Z",
+      "probe": "ORCHESTRATION",
+      "where": "rag-control-compose",
+      "values": {
+        "stage": "REQUEST",
+        "status": "OBSERVED",
+        "evidenceStatus": "OBSERVED",
+        "failureClass": "NONE",
+        "reasonCode": "rag_requested",
+        "kind": "orchestration"
+      }
+    },
+    {
+      "time": "2026-11-26T03:06:15.773Z",
+      "probe": "ORCHESTRATION",
+      "where": "rag-control-compose",
+      "values": {
+        "stage": "ORCHESTRATION",
+        "status": "OBSERVED",
+        "evidenceStatus": "OBSERVED",
+        "failureClass": "NONE",
+        "reasonCode": "workflow_final_boundary_reached",
+        "kind": "orchestration"
+      }
+    },
+    {
+      "time": "2026-11-26T03:06:15.774Z",
+      "probe": "ORCHESTRATION",
+      "where": "rag-control-compose",
+      "values": {
+        "stage": "RETRIEVAL",
+        "status": "OBSERVED",
+        "evidenceStatus": "OBSERVED",
+        "failureClass": "AFTER_FILTER_STARVATION",
+        "reasonCode": "after_filter_starvation",
+        "kind": "orchestration"
+      }
+    },
+    {
+      "time": "2026-11-26T03:06:15.774Z",
+      "probe": "ORCHESTRATION",
+      "where": "rag-control-compose",
+      "values": {
+        "stage": "PROMPT_EVIDENCE",
+        "status": "OBSERVED",
+        "evidenceStatus": "OBSERVED",
+        "failureClass": "CITATION_MISS",
+        "reasonCode": "citation_miss",
+        "kind": "orchestration"
+      }
+    },
+    {
+      "time": "2026-11-26T03:06:15.775Z",
+      "probe": "ORCHESTRATION",
+      "where": "rag-control-compose",
+      "values": {
+        "stage": "LLM",
+        "status": "OBSERVED",
+        "evidenceStatus": "EVIDENCE_NEEDED",
+        "failureClass": "OBSERVABILITY_GAP",
+        "reasonCode": "runtime_lineage_missing",
+        "kind": "orchestration"
+      }
+    },
+    {
+      "time": "2026-11-26T03:06:15.776Z",
+      "probe": "ORCHESTRATION",
+      "where": "rag-control-compose",
+      "values": {
+        "stage": "VERIFICATION",
+        "status": "OBSERVED",
+        "evidenceStatus": "OBSERVED",
+        "failureClass": "NONE",
+        "reasonCode": "verification_not_required",
+        "kind": "orchestration"
+      }
+    },
+    {
+      "time": "2026-11-26T03:06:15.776Z",
+      "probe": "ORCHESTRATION",
+      "where": "rag-control-compose",
+      "values": {
+        "stage": "FINAL",
+        "status": "OBSERVED",
+        "evidenceStatus": "OBSERVED",
+        "failureClass": "NONE",
+        "reasonCode": "final_answer_observed",
+        "kind": "orchestration"
+      }
+    },
+    {
+      "time": "2026-11-26T03:06:15.832Z",
+      "probe": "WEB_SEARCH",
+      "where": "ChatApiController.stream.final",
+      "values": {
+        "phaseStage": "final",
+        "stage": "stage_boundary",
+        "boundaryStage": "search",
+        "failureClass": "timeout",
+        "reasonCode": "timeout_or_budget",
+        "returnedCount": 0,
+        "afterFilterCount": 0
+      }
+    },
+    {
+      "time": "2026-11-26T03:06:15.849Z",
+      "probe": "ORCHESTRATION",
+      "where": "DecisionTraceAspect.auditTraceContext",
+      "values": {
+        "kind": "orchestration"
+      }
+    }
+  ]
+}

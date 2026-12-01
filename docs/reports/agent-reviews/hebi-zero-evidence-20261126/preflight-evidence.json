@@ -1,0 +1,36 @@
+[
+  {
+    "id": "request-bound-policy-and-prompt",
+    "values": {
+      "requestIdHash": "hash:612be3903975",
+      "build": "37de9511-dirty-20261126-103519",
+      "activePlan": "safe.v1",
+      "fallbackCount": 2,
+      "officialOnlyEffective": true,
+      "vectorSkipReason": "web_evidence_ready",
+      "webPromptCount": 0,
+      "releaseReason": "evidence_unverified_release",
+      "promoted": 0,
+      "finalEvidence": 0,
+      "visibleCitations": 0
+    }
+  },
+  {
+    "id": "current-canonical-source",
+    "path": "main/java/com/example/lms/api/ChatApiController.java:422",
+    "preimageSha256": "a37260c2372f739d363f17cf70b14707a55ff46ff03e0061e99600f271f4b4da"
+  },
+  {
+    "id": "existing-plan-and-hard-controls",
+    "paths": [
+      "main/java/com/example/lms/orchestration/WorkflowOrchestrator.java:78",
+      "main/resources/plans/safe.v1.yaml:11",
+      "main/resources/plans/safe_autorun.v1.yaml:9"
+    ]
+  },
+  {
+    "id": "targeted-red",
+    "path": "docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\focused-red.json",
+    "confirmed": true
+  }
+]

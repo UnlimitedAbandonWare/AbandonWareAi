@@ -1,0 +1,12 @@
+{
+  "targets": [
+    {
+      "path": "main/java/com/example/lms/api/ChatApiController.java",
+      "sha256": "a37260c2372f739d363f17cf70b14707a55ff46ff03e0061e99600f271f4b4da"
+    },
+    {
+      "path": "src/test/java/com/example/lms/api/ChatApiControllerMultiTurnPrefetchTest.java",
+      "sha256": "52fb0d6a9ef17cfa8e6dea2b33aaa2db75e358cb7a0fb27f0f3423135706b853"
+    }
+  ]
+}
