@@ -1,25 +1,26 @@
 {
-  "description": "demo-1 work guard: block missing-file reads, doubled src\\main joins, and same-file retry loops. Ledger in var/agent-work-guard. Fail-open on guard errors.",
+  "description": "demo-1 work guard for terminal path and retry checks. Scoped Grok automation also requires a named foreground action and denies when its pre-tool guard is unavailable.",
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "^(run_terminal_command|Bash)$",
+        "matcher": "^(run_terminal_command|run_terminal_cmd|Bash|bash)$",
         "hooks": [
           {
             "type": "command",
-            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/agent_work_guard.ps1",
-            "timeout": 12
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/agent_work_guard.ps1 -Grok -PreTool",
+            "timeout": 15,
+            "failClosed": true
           }
         ]
       }
     ],
     "PostToolUse": [
       {
-        "matcher": "^(run_terminal_command|Bash)$",
+        "matcher": "^(run_terminal_command|run_terminal_cmd|Bash|bash)$",
         "hooks": [
           {
             "type": "command",
-            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/agent_work_guard.ps1",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/agent_work_guard.ps1 -Grok",
             "timeout": 12
           }
         ]
@@ -27,11 +28,11 @@
     ],
     "PostToolUseFailure": [
       {
-        "matcher": "^(run_terminal_command|Bash)$",
+        "matcher": "^(run_terminal_command|run_terminal_cmd|Bash|bash)$",
         "hooks": [
           {
             "type": "command",
-            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/agent_work_guard.ps1",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/agent_work_guard.ps1 -Grok",
             "timeout": 12
           }
         ]
