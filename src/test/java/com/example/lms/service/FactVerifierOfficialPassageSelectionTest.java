@@ -1,0 +1,107 @@
+package com.example.lms.service;
+
+import com.abandonware.ai.addons.budget.TimeBudget;
+import com.abandonware.ai.addons.budget.TimeBudgetContext;
+import com.example.lms.prompt.PromptBuilder;
+import com.example.lms.search.TraceStore;
+import com.example.lms.service.rag.auth.DomainProfileLoader;
+import com.example.lms.service.rag.extract.PageContentScraper;
+import com.example.lms.service.rag.guard.EvidenceGate;
+import com.example.lms.service.verification.ClaimVerifierService;
+import com.example.lms.service.verification.ClaimVerifierService.WebPassage;
+import com.example.lms.service.verification.FactStatusClassifier;
+import com.example.lms.service.verification.SourceAnalyzerService;
+import dev.langchain4j.model.chat.ChatModel;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
+
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.mockito.Mockito.when;
+
+class FactVerifierOfficialPassageSelectionTest {
+    private static final String URL = "https://authority.example/spec#pressure";
+    private static final String QUESTION = "What is the maximum chamber pressure?";
+    private static final String INTRO = "This section lists unrelated installation notes. ".repeat(45);
+    private static final String MATCH = "The maximum chamber pressure is 40 kilopascals.";
+
+    private final PageContentScraper scraper = mock(PageContentScraper.class);
+    private final FactVerifierService verifier = new FactVerifierService(mock(ChatModel.class),
+            mock(FactStatusClassifier.class), mock(SourceAnalyzerService.class),
+            mock(ClaimVerifierService.class), mock(EvidenceGate.class), mock(PromptBuilder.class));
+
+    @BeforeEach
+    void setUp() {
+        var profiles = mock(DomainProfileLoader.class);
+        when(profiles.isAllowedByProfile(anyString(), eq("official"))).thenReturn(true);
+        ReflectionTestUtils.setField(verifier, "sourcePageScraper", scraper);
+        ReflectionTestUtils.setField(verifier, "sourceDomainProfiles", profiles);
+        TimeBudgetContext.set(new TimeBudget(10_000));
+    }
+
+    @AfterEach
+    void clear() {
+        TimeBudgetContext.clear();
+        TraceStore.clear();
+    }
+
+    @Test
+    void choosesWholeLatePassageAndFetchesEquivalentDocumentOnce() {
+        String duplicate = "https://authority.example/spec/#other";
+        String passage = MATCH + " This limit applies during operation.";
+        when(scraper.fetchEvidencePage(URL, 1_000, false)).thenReturn(
+                new PageContentScraper.EvidencePage(INTRO + "\n\n" + passage + "\n\nOther notes.", false));
+
+        Map<String, WebPassage> result = fetch(Map.of(
+                "W1", new WebPassage(URL, "summary"), "W2", new WebPassage(duplicate, "same document")));
+
+        assertEquals(Map.of("W1", new WebPassage(URL, passage)), result);
+        verify(scraper).fetchEvidencePage(URL, 1_000, false);
+        verifyNoMoreInteractions(scraper);
+    }
+
+    @Test
+    void preservesMatchingHeadingAndFollowingAnswerBody() {
+        String heading = "Return policy";
+        String answer = "30 days from delivery.";
+        String document = INTRO + "\n\n" + heading + "\n\n" + answer;
+        when(scraper.fetchEvidencePage(URL, 1_000, false)).thenReturn(
+                new PageContentScraper.EvidencePage(document, false));
+
+        Map<String, WebPassage> result = ReflectionTestUtils.invokeMethod(verifier, "fetchOfficialRepairSources",
+                Map.of("W1", new WebPassage(URL, "summary")), "What is the return policy?");
+
+        assertEquals(new WebPassage(URL, heading + "\n\n" + answer), result.get("W1"));
+    }
+
+    @Test
+    void choosesWholeSentenceFromFlattenedBody() {
+        when(scraper.fetchEvidencePage(URL, 1_000, false)).thenReturn(
+                new PageContentScraper.EvidencePage(INTRO + MATCH + " Further details are in the appendix.", false));
+
+        assertEquals(Map.of("W1", new WebPassage(URL, MATCH)),
+                fetch(Map.of("W1", new WebPassage(URL, "summary"))));
+    }
+
+    @Test
+    void preservesBoundedLeadingExcerptWhenThereIsNoMatch() {
+        String unrelated = "🧪".repeat(1_601);
+        when(scraper.fetchEvidencePage(URL, 1_000, false)).thenReturn(
+                new PageContentScraper.EvidencePage(unrelated, false));
+
+        assertEquals(new WebPassage(URL, "🧪".repeat(1_600)),
+                fetch(Map.of("W1", new WebPassage(URL, "summary"))).get("W1"));
+    }
+
+    private Map<String, WebPassage> fetch(Map<String, WebPassage> sources) {
+        return ReflectionTestUtils.invokeMethod(verifier, "fetchOfficialRepairSources", sources, QUESTION);
+    }
+}

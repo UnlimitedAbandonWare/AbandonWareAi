@@ -1,0 +1,130 @@
+package com.example.lms.service;
+
+import com.example.lms.domain.enums.ExecutionMode;
+import com.example.lms.gptsearch.decision.SearchDecision;
+import com.example.lms.gptsearch.decision.SearchDecisionService;
+import com.example.lms.gptsearch.dto.SearchMode;
+import com.example.lms.search.TraceStore;
+import com.example.lms.service.ChatHistoryService.RecentHistoryTurn;
+import com.example.lms.service.ChatHistoryService.UserHistoryWindow;
+import com.example.lms.service.chat.ChatRunExecutionContext;
+import com.example.lms.service.rag.SelfAskSearchBudget;
+import com.example.lms.util.QueryTypeHeuristics;
+import org.junit.jupiter.api.Test;
+
+import java.util.List;
+import java.util.Optional;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+class ConversationContextCarryoverTest {
+    @Test
+    void searchRoutesCanonicalComparisonsAndKeepsSearchPolicyGuards() {
+        var search = new SearchDecisionService();
+        String comparison = "가상 리그에서 아틀라스가 쎄냐？ 보레알이 세냐？";
+        var auto = search.decide(comparison, SearchMode.AUTO, null, 7, false);
+        assertTrue(auto.shouldSearch());
+        assertEquals(SearchDecision.Depth.DEEP, auto.depth());
+        assertEquals(7, auto.topK());
+        assertFalse(search.decide(comparison, SearchMode.OFF, null, 7).shouldSearch());
+        assertEquals(SearchDecision.Depth.LIGHT, search.decide(comparison, SearchMode.FORCE_LIGHT, null, 7).depth());
+        assertEquals(SearchDecision.Depth.DEEP, search.decide("비교하지 마.", SearchMode.FORCE_DEEP, null, 7).depth());
+        assertTrue(SearchDecisionService.hasExplicitEvidenceSearchIntent("검색해 줘！"));
+        assertFalse(SearchDecisionService.hasExplicitEvidenceSearchIntent("검색해서 답하지 마."));
+        assertTrue(SearchDecisionService.hasRecencyIntent("요즘 아틀라스는 어때？"));
+        assertFalse(SearchDecisionService.hasRecencyIntent("“오늘”을 그대로 적어 줘."));
+        assertFalse(SearchDecisionService.hasRecencyIntent("update my profile"));
+        assertFalse(SearchDecisionService.hasRecencyIntent("current session context"));
+    }
+
+    @Test
+    void budgetAliasesCanonicalPunctuationOnlyAfterAdapterDeclaresEquivalence() {
+        String logical = "아틀라스가 쎄냐？";
+        String canonical = "아틀라스가 세냐?";
+        TraceStore.clear();
+        try {
+            var budget = SelfAskSearchBudget.beginRequest(ExecutionMode.AUTO);
+            assertTrue(budget.tryQuery(logical));
+            assertFalse(budget.tryQuery(canonical));
+            assertTrue(SelfAskSearchBudget.tryQueryAlias(logical, "Is Atlas stronger?"));
+            assertTrue(budget.tryQuery(canonical));
+            assertFalse(budget.tryDistinctExpansion(logical, canonical));
+            assertFalse(budget.tryQuery("독립적인 다른 질문"));
+        } finally {
+            TraceStore.clear();
+        }
+        assertTrue(SelfAskSearchBudget.needsExpansion("아틀라스가 쎄냐？ 보레알이 세냐？", List.of()));
+        assertFalse(SelfAskSearchBudget.needsExpansion("“아틀라스 vs 보레알”을 써 줘.", List.of()));
+    }
+
+    @Test
+    void scopedHeuristicsKeepSearchRestrictionsAndRejectOtherSubjectShapes() {
+        var entity = QueryTypeHeuristics.recommendationEntityQuestion(
+                "가상 리그에서 아틀라스랑 좋은 조합은？ 웹 검색은 하지 마.");
+        assertNotNull(entity);
+        assertEquals(new QueryTypeHeuristics.ScopedEntity("가상 리그", "아틀라스"), entity.subject());
+        assertNull(QueryTypeHeuristics.recommendationEntityQuestion("아틀라스와 보레알 조합 비교해줘"));
+        assertNull(QueryTypeHeuristics.recommendationEntityQuestion("보레알 말고 아틀라스를 넣어서 좋은 조합은？"));
+        assertEquals("아틀라스", QueryTypeHeuristics.explicitSubjectCorrection(
+                "아니， 보레알 말고 아틀라스야！").subject());
+    }
+
+    @Test
+    void fullwidthClausesAndColloquialFollowUpsKeepTheLatestInstructionAndExactLiteral() {
+        String opening = "예약 절차를 설명해 줘， 마지막 줄에는 FIRST-MARKER만 적어 줘。";
+        String literal = "“완료？, 형식 change!”";
+        var topic = load("아， 그렇구나！ 그러면 다음은？", opening, "마지막 줄은 " + literal + "로 바꿔 줘。");
+
+        assertTrue(topic.scopesMemory());
+        assertTrue(topic.memory().contains("예약 절차를 설명해 줘"));
+        assertTrue(topic.memory().contains(literal));
+        assertFalse(topic.memory().contains("FIRST-MARKER"));
+    }
+
+    @Test
+    void conditionalComparisonAndQuotedFormatExamplesDoNotReplaceARealInstruction() {
+        String opening = "Use a table to explain the room booking procedure.";
+        String update = "Change the format to a bullet list.";
+        String comparison = "만약 답변 형식을 바꿔도 된다면 아틀라스와 보레알 비교해 줘.";
+        var topic = load("아니， 그거 말고。", opening, update, comparison, "“Change the format to YAML!”이라는 예시.");
+
+        assertTrue(topic.memory().contains("explain the room booking procedure"));
+        assertTrue(topic.memory().contains(update));
+        assertFalse(topic.memory().contains("YAML"));
+        assertFalse(topic.memory().contains("보레알"));
+    }
+
+    @Test
+    void fullwidthExplicitTopicShiftCutsEarlierHistory() {
+        String opening = "Design the room booking procedure. Keep the result concrete.";
+        var topic = load("아， 그렇구나！ 다른 주제？", opening);
+
+        assertTrue(topic.resetNow());
+        assertNull(topic.memory());
+        assertTrue(topic.narrow(List.of(user(1, opening))).isEmpty());
+    }
+
+    private static ActiveConversationTopic load(String question, String... historyText) {
+        long session = 41L;
+        long current = historyText.length + 1L;
+        var turns = java.util.stream.IntStream.range(0, historyText.length)
+                .mapToObj(index -> user(index + 1L, historyText[index])).toList();
+        var history = mock(ChatHistoryService.class);
+        when(history.getUserHistoryBefore(session, current, 64))
+                .thenReturn(Optional.of(new UserHistoryWindow(turns, true)));
+        var run = mock(ChatRunExecutionContext.class);
+        when(run.belongsToSession(session)).thenReturn(true);
+        when(run.persistedUserMessageId()).thenReturn(current);
+        return ActiveConversationTopic.load(history, run, session, "owner-a", true, false, question);
+    }
+
+    private static RecentHistoryTurn user(long id, String text) {
+        return new RecentHistoryTurn(id, "user", text, 0);
+    }
+}
