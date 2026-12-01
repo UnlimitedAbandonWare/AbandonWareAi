@@ -1,7 +1,9 @@
 package com.example.lms.service.rag;
 
 import com.example.lms.search.TraceStore;
+import dev.langchain4j.rag.content.Content;
 import java.net.URI;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -139,6 +141,40 @@ final class HybridRetrieverSupport {
                     "toIntegerOrNull", "invalid_number");
             return null;
         }
+    }
+
+    /**
+     * Build the fusion source lists for reciprocal-rank fusion by appending
+     * the dense (embedding) lane after the sparse/web buckets. Appending —
+     * rather than prepending — keeps existing bucket indices stable so a
+     * weighted fuser's per-source weight lookup is not shifted.
+     *
+     * <p>Fusion is positional only: raw lane scores (BM25 vs cosine
+     * similarity) are never read, compared, or blended, so the two score
+     * scales stay separated and no scale distortion is introduced. Items are
+     * never dropped for carrying a zero or missing score — only {@code null}
+     * entries are stripped — so zero-score documents keep their rank votes.</p>
+     */
+    static List<List<Content>> rankFusionSources(List<List<Content>> buckets, List<Content> denseLane) {
+        List<List<Content>> sources = new ArrayList<>();
+        if (buckets != null) {
+            sources.addAll(buckets);
+        }
+        sources.add(sanitizeRankLane(denseLane));
+        return sources;
+    }
+
+    private static List<Content> sanitizeRankLane(List<Content> lane) {
+        if (lane == null || lane.isEmpty()) {
+            return List.of();
+        }
+        List<Content> out = new ArrayList<>(lane.size());
+        for (Content c : lane) {
+            if (c != null) {
+                out.add(c);
+            }
+        }
+        return out;
     }
 
     private static void traceInvalidNumber() {

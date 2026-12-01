@@ -21,14 +21,14 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
 
 /** Optional decorator. Request proof and observations stay local; only narrowing hints enter a query copy. */
-public final class JevRetrievalGateHandler implements RetrievalHandler {
+public class JevRetrievalGateHandler implements RetrievalHandler {
     private static final ThreadLocal<State> CURRENT = new ThreadLocal<>();
     private final RetrievalHandler delegate;
     private final boolean dynamic;
     private final Environment env;
     private final JevChoiceAdvisor advisor;
     private final SearchDecisionService decisions;
-    private JevRetrievalGateHandler(RetrievalHandler delegate, boolean dynamic, Environment env,
+    JevRetrievalGateHandler(RetrievalHandler delegate, boolean dynamic, Environment env,
             JevChoiceAdvisor advisor, SearchDecisionService decisions) {
         this.delegate=delegate; this.dynamic=dynamic; this.env=env; this.advisor=advisor; this.decisions=decisions;
     }
@@ -46,7 +46,8 @@ public final class JevRetrievalGateHandler implements RetrievalHandler {
     }
     @Override public void handle(Query query, List<Content> accumulator) {
         // A parent focus/cue request owns its reservation and revision. Never mint main authority for it.
-        if (!enabled(env) || CURRENT.get()!=null || JevDecisionScope.capture()!=null) {
+        if (!enabled(env) || CURRENT.get()!=null || JevDecisionScope.capture()!=null
+                || Boolean.TRUE.equals(TraceStore.get("chat.jev.main.searchNeedOwned"))) {
             delegate.handle(query,accumulator); return;
         }
         var run=ChatRunExecutionContext.current();

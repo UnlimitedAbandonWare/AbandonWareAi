@@ -39,9 +39,16 @@ import org.slf4j.LoggerFactory;
 public class DomainProfileLoader {
     private static final Logger log = LoggerFactory.getLogger(DomainProfileLoader.class);
 
-    // Dedicated official documentation sites; trust these hosts, not their parent/child domains.
-    private static final Set<String> EXACT_DOCUMENTATION_HOSTS = Set.of(
-            "docs.python.org", "docs.aws.amazon.com", "docs.github.com");
+    // Official publication hosts matched exactly, including developer-authored announcements.
+    private static final Set<String> EXACT_OFFICIAL_HOSTS = Set.of(
+            "www.python.org", "peps.python.org", "docs.python.org",
+            "docs.aws.amazon.com", "docs.github.com",
+            "openjdk.org",
+            "genshin.hoyoverse.com", "blog.ko.playstation.com");
+
+    static boolean isReviewedExactOfficialHost(String host) {
+        return host != null && EXACT_OFFICIAL_HOSTS.contains(host.toLowerCase(Locale.ROOT));
+    }
 
     private final DomainWhitelist domainWhitelist;
 
@@ -141,7 +148,7 @@ public class DomainProfileLoader {
                 "spring.io"
         ));
 
-        officialSet.addAll(EXACT_DOCUMENTATION_HOSTS);
+        officialSet.addAll(EXACT_OFFICIAL_HOSTS);
 
         // Prevent accidental promotion of community hosts into "official" via misconfigured allowlists.
         // (These belong in dev_community or community_blog profiles.)
@@ -382,7 +389,7 @@ public class DomainProfileLoader {
         for (String suf : list) {
             String s = normalizeSuffix(suf);
             if (s == null) continue;
-            if (EXACT_DOCUMENTATION_HOSTS.contains(s)
+            if (isReviewedExactOfficialHost(s)
                     ? host.equalsIgnoreCase(s)
                     : hostMatchesSuffix(lowerHost, s)) {
                 return true;

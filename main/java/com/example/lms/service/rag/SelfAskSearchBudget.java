@@ -1,6 +1,9 @@
 package com.example.lms.service.rag;
 
+import ai.abandonware.nova.orch.ecosystem.EcosystemBufferPool;
 import com.example.lms.domain.enums.ExecutionMode;
+import com.example.lms.nlp.KoreanQueryNormalizer;
+import com.example.lms.nlp.QueryIntentSignals;
 import com.example.lms.search.TraceStore;
 import com.example.lms.search.probe.EvidenceSignals;
 import com.example.lms.trace.SafeRedactor;
@@ -18,6 +21,7 @@ public final class SelfAskSearchBudget {
     private int httpAttempts;
     private boolean expansionAllowed;
     private String reason = "base-retrieval";
+    private EcosystemBufferPool recirculationBuffer;
 
     SelfAskSearchBudget(int max) { left = new AtomicInteger(Math.max(0, max)); requested = null; }
     private SelfAskSearchBudget(ExecutionMode mode) { left = new AtomicInteger(0); requested = mode; }
@@ -41,6 +45,11 @@ public final class SelfAskSearchBudget {
     public ExecutionMode requested() { return requested; }
     public synchronized boolean expansionAllowed() { return expansionAllowed; }
 
+    public synchronized EcosystemBufferPool recirculationBuffer(EcosystemBufferPool policy) {
+        if (recirculationBuffer == null) recirculationBuffer = policy.newRequestBuffer();
+        return recirculationBuffer;
+    }
+
     public synchronized boolean allowExpansion(String cause) {
         if (requested == ExecutionMode.STRIKE) { reason = "user-strike"; return false; }
         if (!expansionAllowed) {
@@ -59,6 +68,35 @@ public final class SelfAskSearchBudget {
         publish(TraceStore.context());
     }
     public boolean tryQuery(String query) { return admitQuery(query, TraceStore.context()); }
+
+    public synchronized boolean hasDistinctExpansionRoom() {
+        return requested != null && requested != ExecutionMode.STRIKE && httpAttempts < 6 && queryHashes.size() < 3;
+    }
+
+    /** Reserve a new logical task without inventing a provider HTTP attempt. */
+    public synchronized boolean tryDistinctExpansion(String original, String query) {
+        if (!hasDistinctExpansionRoom() || original == null || query == null || query.isBlank()) return false;
+        String hash = queryAliases.getOrDefault(queryHash(query), queryHash(query));
+        if (hash.equals(queryHash(original)) || queryHashes.contains(hash)) return false;
+        return allowExpansion("evidence-gap") && admitQuery(query, TraceStore.context());
+    }
+
+    /** Admit two new, independent directions together within the current question's envelope. */
+    public synchronized boolean tryRelationPair(String support, String refute) {
+        if (requested == null || requested == ExecutionMode.STRIKE || httpAttempts > 4 || queryHashes.size() > 1
+                || support == null || support.isBlank() || refute == null || refute.isBlank()) {
+            return false;
+        }
+        String first = queryAliases.getOrDefault(queryHash(support), queryHash(support));
+        String second = queryAliases.getOrDefault(queryHash(refute), queryHash(refute));
+        if (first.equals(second) || queryHashes.contains(first) || queryHashes.contains(second)) return false;
+        expansionAllowed = true;
+        if (!"user-self-ask".equals(reason)) reason = "evidence-gap";
+        queryHashes.add(first);
+        queryHashes.add(second);
+        publish(TraceStore.context());
+        return true;
+    }
     private synchronized boolean admitQuery(String query, Map<String, Object> context) {
         if (query == null || query.isBlank()) return false;
         String hash = queryAliases.getOrDefault(queryHash(query), queryHash(query));
@@ -81,6 +119,10 @@ public final class SelfAskSearchBudget {
                     || !budget.admitQuery(logical, TraceStore.context())) return false;
             String logicalHash = budget.queryAliases.getOrDefault(queryHash(logical), queryHash(logical));
             budget.queryAliases.putIfAbsent(queryHash(normalized), logicalHash);
+            budget.queryAliases.putIfAbsent(
+                    queryHash(KoreanQueryNormalizer.normalize(logical).normalized()), logicalHash);
+            budget.queryAliases.putIfAbsent(
+                    queryHash(KoreanQueryNormalizer.normalize(normalized).normalized()), logicalHash);
             return true;
         }
     }
@@ -110,9 +152,12 @@ public final class SelfAskSearchBudget {
 
     /** Relation intent and existing citation/conflict signals, never input length alone. */
     public static boolean needsExpansion(String query, List<Content> evidence) {
-        String text = query == null ? "" : query.toLowerCase(Locale.ROOT);
-        boolean relation = text.matches("(?s).*(비교|차이|관계|역할|구분|compare|difference|relationship|\\bvs\\b).*");
-        boolean factual = relation || text.matches("(?s).*(근거|출처|공식|최신|누가|누구|언제|왜|evidence|source|official|latest|\\bwho\\b|\\bwhen\\b|\\bwhy\\b).*");
+        var intent = QueryIntentSignals.analyze(query);
+        String text = intent.normalizedQuery().toLowerCase(Locale.ROOT);
+        boolean relation = intent.comparisonCue()
+                || text.matches("(?s).*(관계|역할|구분|relationship).*");
+        boolean factual = relation || intent.hasRecencyCue()
+                || text.matches("(?s).*(근거|출처|공식|누가|누구|언제|왜|evidence|source|official|\\bwho\\b|\\bwhen\\b|\\bwhy\\b).*");
         if (!factual) return false;
         var signals = EvidenceSignals.computeLane("direct", evidence, null, null, 0);
         boolean supported = signals.distinctCitationCount() >= (relation ? 2 : 1)

@@ -135,7 +135,7 @@ public class SelfAskWebSearchRetriever implements ContentRetriever {
     @Value("${rag.anchor.max-anchors:3}") private int ragAnchorMaxAnchors;
     @Value("${rag.anchor.max-drift-score:0.65}") private double ragAnchorMaxDriftScore;
     @Value("${selfask.api-first.enabled:true}") private boolean apiFirstEnabled;
-    @Value("${selfask.api-first.route:api3}") private String apiFirstRoute;
+    @Value("${selfask.api-first.route:chatgpt-oauth:auto}") private String apiFirstRoute;
     @Value("${selfask.api-first.timeout-ms:2500}") private int apiFirstTimeoutMs;
     @Value("${selfask.api-first.max-tokens:256}") private int apiFirstMaxTokens;
 
@@ -675,6 +675,7 @@ private record SearchAttemptMeta(String lane, String query, double weight, int r
         }
 
         // 3-B) 결과 부족 시 Tavily로 보강
+        List<TextSegment> tavilySegments = List.of();
         if (snippets.size() < overallTopK && tavily != null) {
             try {
                 int need = Math.max(0, overallTopK - snippets.size());
@@ -686,23 +687,19 @@ private record SearchAttemptMeta(String lane, String query, double weight, int r
                 // __PRIVATE__ internally.  Avoid the deprecated Query.from API.
                 // [HARDENING] use builder API to propagate metadata and avoid deprecated Query.from
                 Query fallbackQuery = QueryUtils.rebuild(query, qText);
-                final String parentQText = qText;
-                tavily.retrieve(fallbackQuery).stream()
-                        .map(Content::toString)
-                        .filter(StringUtils::hasText)
+                tavilySegments = tavily.retrieve(fallbackQuery).stream()
+                        .filter(Objects::nonNull)
+                        .map(Content::textSegment)
+                        .filter(segment -> segment != null && StringUtils.hasText(segment.text()))
                         .limit(need)
-                        .forEach(s -> {
-                            if (snippets.add(s)) {
-                                snippetLane.put(s, "tavily");
-                                snippetQuery.put(s, parentQText);
-                            }
-                        });
+                        .distinct()
+                        .toList();
             } catch (Exception e) {
                 log.debug("[SelfAsk] Tavily fallback skipped errorHash={} errorLength={}", SafeRedactor.hashValue(String.valueOf(e)), String.valueOf(e).length());
             }
         }
 // 4) Content 변환(비어있을 경우 안전 폴백)
-        if (snippets.isEmpty()) {
+        if (snippets.isEmpty() && tavilySegments.isEmpty()) {
             if (!firstSnippets.isEmpty()) {
                 return toSelfAskContents(firstSnippets, qText, "direct", qText,
                         Math.max(1, Math.min(overallTopK, reqWebTopK)));
@@ -710,8 +707,10 @@ private record SearchAttemptMeta(String lane, String query, double weight, int r
             // No snippets found at all. Return an empty list instead of a placeholder to avoid polluting the vector store.
             return java.util.List.of();
         }
-        java.util.List<Content> out = toSelfAskContents(snippets, snippetLane, snippetQuery, qText,
-                Math.max(1, finalTopK > 0 ? finalTopK : overallTopK));
+        int limit = Math.max(1, finalTopK > 0 ? finalTopK : overallTopK);
+        List<Content> out = snippets.isEmpty() ? new ArrayList<>()
+                : toSelfAskContents(snippets, snippetLane, snippetQuery, qText, limit);
+        appendTavilyContents(out, tavilySegments, qText, limit);
         TraceStore.put("rag.selfask.count", out.size());
         return out;
     }
@@ -1859,6 +1858,21 @@ private record SearchAttemptMeta(String lane, String query, double weight, int r
     }
 
     private Content toSelfAskContent(String snippet, String branch, String parentQuery, String retrievalQuery, int rank) {
+        return toSelfAskContent(snippet, branch, parentQuery, retrievalQuery, rank, null);
+    }
+
+    private void appendTavilyContents(List<Content> out, List<TextSegment> segments, String query, int limit) {
+        for (TextSegment segment : segments) {
+            if (out.size() >= limit) return;
+            String snippet = pruneSelfAskSnippet(query, segment.text());
+            if (StringUtils.hasText(snippet)) {
+                out.add(toSelfAskContent(snippet, "tavily", query, query, out.size() + 1, segment.metadata()));
+            }
+        }
+    }
+
+    private Content toSelfAskContent(String snippet, String branch, String parentQuery, String retrievalQuery, int rank,
+                                    Metadata tavilyMetadata) {
         java.util.Map<String, Object> md = new java.util.LinkedHashMap<>();
         String lane = StringUtils.hasText(branch) ? branch : "unknown";
         boolean threeWayLane = "BQ".equals(lane) || "ER".equals(lane) || "RC".equals(lane);
@@ -1874,15 +1888,19 @@ private record SearchAttemptMeta(String lane, String query, double weight, int r
         md.put("parent_query_hash12", SafeRedactor.hash12(parentQuery));
         md.put("rank", rank);
         md.put("source", "web:selfask");
-        md.put("provider", webSearchProvider != null ? webSearchProvider.getName() : "web");
+        md.put("provider", tavilyMetadata != null ? "tavily"
+                : webSearchProvider != null ? webSearchProvider.getName() : "web");
         md.put("verified", "false");
         putTraceMetadata(md, "selfask.rewrite.honestyStatus");
         putTraceMetadata(md, "selfask.rewrite.overreachType");
         putTraceMetadata(md, "selfask.rewrite.overreachScore");
         putTraceMetadata(md, "selfask.rewrite.sourceHash");
-        String url = extractUrl(snippet);
-        if (StringUtils.hasText(url)) {
+        String url = tavilyMetadata == null ? extractUrl(snippet) : tavilyMetadata.getString("url");
+        if (StringUtils.hasText(url) && URL_PATTERN.matcher(url).matches()) {
             md.put("url", url);
+        }
+        if (tavilyMetadata != null && StringUtils.hasText(tavilyMetadata.getString("title"))) {
+            md.put("title", tavilyMetadata.getString("title"));
         }
         return Content.from(TextSegment.from(snippet, Metadata.from(md)));
     }

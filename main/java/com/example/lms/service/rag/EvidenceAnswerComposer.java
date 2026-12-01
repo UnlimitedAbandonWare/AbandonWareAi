@@ -1,6 +1,8 @@
 package com.example.lms.service.rag;
 
 import com.example.lms.search.TraceStore;
+import com.example.lms.nlp.KoreanQueryNormalizer;
+import com.example.lms.nlp.QueryIntentSignals;
 import com.example.lms.service.guard.EvidenceAwareGuard;
 import com.example.lms.trace.SafeRedactor;
 import com.example.lms.util.FutureTechDetector;
@@ -96,6 +98,8 @@ public class EvidenceAnswerComposer {
         boolean conditionalHoldRequested = requestedConditionalHold(userQuestion);
         List<EvidenceAwareGuard.EvidenceDoc> usableEvidence = usableEvidenceDocs(evidence);
         usableEvidence = prioritizeEvidenceDocs(usableEvidence, evidenceIntent);
+        Set<String> seenSnippets = new HashSet<>();
+        usableEvidence.removeIf(doc -> !seenSnippets.add(normalizeForDedupe(sanitizeSnippet(doc.snippet()))));
         int priorityEvidenceCount = countPriorityEvidence(usableEvidence, evidenceIntent);
         TraceStore.put("evidenceAnswerComposer.officialOrChangelogIntent", evidenceIntent.officialOrChangelog());
         TraceStore.put("evidenceAnswerComposer.conditionalHoldRequested", conditionalHoldRequested);
@@ -148,17 +152,21 @@ public class EvidenceAnswerComposer {
 
         // 1.5) Provide a short explanation BEFORE listing raw evidence.
         // This remains deterministic (no LLM calls).
-        String explanation = buildExtractiveExplanation(userQuestion, usableEvidence);
+        Set<String> coveredSentences = new HashSet<>();
+        String explanation = buildExtractiveExplanation(userQuestion, usableEvidence, coveredSentences);
         boolean explanationIncluded = !explanation.isBlank();
         if (explanationIncluded) {
             sb.append("### 핵심 설명\n");
             sb.append(explanation).append("\n\n");
         }
 
-        // 2) Evidence bullets (top N).
+        // 2) Evidence bullets (top N). A leading sentence already rendered by
+        // the explanation section is stripped so the same text is not injected
+        // twice inside one answer (context-bloat diet).
         sb.append("### 근거(검색 결과)\n");
         int limit = Math.min(5, usableEvidence.size());
         int usedEvidenceCount = 0;
+        int dedupedBulletBodies = 0;
         for (int i = 0; i < limit; i++) {
             EvidenceAwareGuard.EvidenceDoc doc = usableEvidence.get(i);
             if (doc == null) {
@@ -166,17 +174,26 @@ public class EvidenceAnswerComposer {
             }
             String title = displayTitle(doc.title());
             String snippet = sanitizeSnippet(safe(doc.snippet(), ""));
+            String dedupedSnippet = stripCoveredLeadSentence(snippet, coveredSentences);
+            if (!dedupedSnippet.equals(snippet)) {
+                dedupedBulletBodies++;
+            }
+            snippet = dedupedSnippet;
             if (snippet.length() > 180) {
                 snippet = snippet.substring(0, 177) + "...";
             }
             String id = safe(doc.id(), "");
-            sb.append("- **").append(title).append("**: ").append(snippet);
+            sb.append("- **").append(title).append("**");
+            if (!snippet.isBlank()) {
+                sb.append(": ").append(snippet);
+            }
             if (!id.isBlank()) {
                 sb.append(" (출처: ").append(id).append(")");
             }
             sb.append("\n");
             usedEvidenceCount++;
         }
+        TraceStore.put("evidenceAnswerComposer.dedupedBulletBodies", dedupedBulletBodies);
 
         // 3) Disclaimer.
         if (futureTech) {
@@ -446,6 +463,12 @@ public class EvidenceAnswerComposer {
      */
     private static String buildExtractiveExplanation(String userQuestion,
                                                      List<EvidenceAwareGuard.EvidenceDoc> evidence) {
+        return buildExtractiveExplanation(userQuestion, evidence, null);
+    }
+
+    private static String buildExtractiveExplanation(String userQuestion,
+                                                     List<EvidenceAwareGuard.EvidenceDoc> evidence,
+                                                     Set<String> coveredSentences) {
         if (evidence == null || evidence.isEmpty()) {
             return "";
         }
@@ -502,6 +525,9 @@ public class EvidenceAnswerComposer {
                 continue;
             }
 
+            if (coveredSentences != null) {
+                coveredSentences.add(best);
+            }
             best = truncate(best, 220);
             String ref = safe(doc.id(), "");
             if (!ref.isBlank()) {
@@ -514,6 +540,26 @@ public class EvidenceAnswerComposer {
             return "";
         }
         return String.join("\n", bullets);
+    }
+
+    /**
+     * Drop a leading sentence already rendered by the extractive-explanation
+     * section so the same text is not quoted twice inside one composed
+     * answer. Covered sentences come from the same sanitized snippet source,
+     * so an exact prefix match is guaranteed when identical.
+     */
+    private static String stripCoveredLeadSentence(String snippet, Set<String> coveredSentences) {
+        if (snippet == null || snippet.isBlank() || coveredSentences == null || coveredSentences.isEmpty()) {
+            return snippet;
+        }
+        for (String covered : coveredSentences) {
+            if (covered == null || covered.length() < 18 || !snippet.startsWith(covered)) {
+                continue;
+            }
+            String rest = snippet.substring(covered.length()).strip();
+            return rest.isEmpty() ? "" : "… " + rest;
+        }
+        return snippet;
     }
 
     private static boolean metadataOnlySnippet(EvidenceAwareGuard.EvidenceDoc doc, String snippet) {
@@ -771,9 +817,6 @@ public class EvidenceAnswerComposer {
     private static final Pattern ALTERNATIVE_DESCRIPTION_QUERY = Pattern.compile(DESCRIPTION_DOMAIN
             + DESCRIPTION_ENTITY + "인가\\s*" + DESCRIPTION_ENTITY
             + "인가\\s*(?:그게\\s*)?(?:뭐냐|뭐야|무엇인가요)[?.!]?$");
-    private static final Pattern COMPARISON_DESCRIPTION_QUERY = Pattern.compile(DESCRIPTION_DOMAIN
-            + DESCRIPTION_ENTITY + "(?:이|가|은|는)?\\s*(?:쎄냐|세냐)\\??\\s*"
-            + DESCRIPTION_ENTITY + "(?:이|가|은|는)?\\s*(?:쎄냐|세냐)[?.!]?$");
     private static final Pattern DESCRIPTION_LINE = Pattern.compile(
             "^([\\p{L}\\p{N}·]{2,24})(?:\\(별칭[ :]+([\\p{L}\\p{N}·]{2,24})\\))?"
                     + "(?:은|는|이|가)\\s+(.{8,380}[.!?])$");
@@ -785,25 +828,36 @@ public class EvidenceAnswerComposer {
         if (query == null || query.length() > 160 || com.example.lms.search.SearchQueryConstraints.hasConstraints(query)
                 || rawWeb == null || rawWeb.isEmpty() || rawWeb.size() > 20
                 || promoted == null || promoted.isEmpty() || promoted.size() > 40) return java.util.Optional.empty();
+        String rawQuery = query.strip();
+        KoreanQueryNormalizer.NormalizedQuery normalized = KoreanQueryNormalizer.normalize(rawQuery);
+        QueryIntentSignals.IntentSignalResult intent = QueryIntentSignals.analyze(rawQuery);
+        String analysisQuery = normalized.normalized();
         Set<String> markers = new HashSet<>();
         for (var item : promoted) {
             if (item != null && "WEB".equals(item.kind()) && item.marker() != null
                     && !markers.add(item.marker())) return java.util.Optional.empty();
         }
-        var request = DESCRIPTION_QUERY.matcher(query.strip());
+        var request = DESCRIPTION_QUERY.matcher(analysisQuery);
         boolean comparison = false, alternatives = false;
+        String domain;
+        List<String> entities;
         if (!request.matches()) {
-            request = COMPARISON_DESCRIPTION_QUERY.matcher(query.strip());
-            comparison = request.matches();
+            comparison = canonicalComparisonExcerptQuery(normalized, intent);
             if (!comparison) {
-                request = ALTERNATIVE_DESCRIPTION_QUERY.matcher(query.strip());
+                request = ALTERNATIVE_DESCRIPTION_QUERY.matcher(analysisQuery);
                 alternatives = request.matches();
                 if (!alternatives) return java.util.Optional.empty();
             }
         }
-        String domain = request.group(1);
-        List<String> entities = comparison || alternatives
-                ? List.of(request.group(2), request.group(3)) : List.of(request.group(2));
+        if (comparison) {
+            domain = intent.domain();
+            entities = intent.comparisonOperands();
+        } else {
+            domain = request.group(1);
+            entities = alternatives
+                    ? List.of(request.group(2), request.group(3))
+                    : List.of(request.group(2));
+        }
         Pattern domainAnchor = Pattern.compile("(?<![\\p{L}\\p{N}])" + Pattern.quote(domain)
                 + "(?=에서|에|의|은|는|[\\s·,:.!?]|$)");
         Pattern domainRelationship = Pattern.compile("^" + Pattern.quote(domain)
@@ -860,6 +914,21 @@ public class EvidenceAnswerComposer {
                 sourceContext.toString()));
     }
 
+    private static boolean canonicalComparisonExcerptQuery(
+            KoreanQueryNormalizer.NormalizedQuery normalized,
+            QueryIntentSignals.IntentSignalResult intent) {
+        return intent.comparisonDetected()
+                && intent.comparisonOnly()
+                && intent.domain() != null && !intent.domain().isBlank()
+                && intent.comparisonOperands().size() == 2
+                && intent.conditionQualifier().isBlank()
+                && !intent.hasNegationOrException()
+                && !intent.hypotheticalOrQuoted()
+                && !intent.hasCoreference()
+                && !intent.hasRecencyCue()
+                && !intent.hasSpecialInput();
+    }
+
     private static com.example.lms.dto.RagEvidenceMetadata descriptionLocator(
             dev.langchain4j.rag.content.Content doc, List<com.example.lms.dto.RagEvidenceMetadata> promoted) {
         try {
@@ -886,6 +955,43 @@ public class EvidenceAnswerComposer {
             }
             return selected;
         } catch (RuntimeException invalidMetadata) { return null; }
+    }
+
+    /** Source quotations for an ordinary description of an already resolved subject. */
+    public static java.util.Optional<SupportedExcerpt> supportedTopicExcerpt(
+            String topic, List<dev.langchain4j.rag.content.Content> rawWeb,
+            List<com.example.lms.dto.RagEvidenceMetadata> promoted) {
+        if (topic == null || !topic.matches("[\\p{L}\\p{N}][\\p{L}\\p{N} .·-]{1,63}")
+                || rawWeb == null || promoted == null || promoted.isEmpty()) return java.util.Optional.empty();
+        Pattern definition = Pattern.compile("(?iu)^" + Pattern.quote(topic)
+                + "(?:\\s+(?:is|are|was|were|refers to|means)\\s+|(?:은|는|이|가)\\s+)");
+        SupportedExcerpt candidate = null;
+        String matchedSource = null;
+        for (var doc : rawWeb) {
+            if (doc == null || doc.textSegment() == null) continue;
+            var locator = descriptionLocator(doc, promoted);
+            if (locator == null) continue;
+            String body = doc.textSegment().text();
+            if (body == null || body.length() > 16_000 || body.matches("(?s).*[<>].*")
+                    || AMBIGUOUS_EXCERPT_BODY.matcher(body).find()) continue;
+            List<String> passages = java.util.Arrays.stream(body.split("\\R"))
+                    .map(String::strip).filter(line -> line.length() >= 30 && line.length() <= 220)
+                    .filter(line -> definition.matcher(line).find())
+                    .filter(line -> !line.matches(".*[\\[\\]*_`].*") && !line.contains("://"))
+                    .distinct().limit(2).toList();
+            if (passages.isEmpty()) continue;
+            if (candidate != null) {
+                if (!locator.source().equals(matchedSource)) return java.util.Optional.empty();
+                continue;
+            }
+            matchedSource = locator.source();
+            String citation = "[" + locator.marker() + "](" + locator.source() + ")";
+            String quote = String.join("\n\n> ", passages);
+            candidate = new SupportedExcerpt("자료에서 확인할 수 있는 설명을 인용합니다.\n\n> "
+                    + quote + "\n\n" + citation + "\n\n추가 세부 사항은 이 자료만으로 확인하기 어렵습니다.",
+                    List.of(locator));
+        }
+        return java.util.Optional.ofNullable(candidate);
     }
 
     private static String normalizeIdentityInstitution(String institution) {

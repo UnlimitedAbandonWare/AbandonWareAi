@@ -33,7 +33,7 @@ public class SelfAskPlanner {
 
     private static final String MODEL_BQ = "llmrouter.gemma";
     private static final String MODEL_ER = "llmrouter.light";
-    private static final String MODEL_RC = "llmrouter.api3";
+    private static final String MODEL_RC = "chatgpt-oauth:auto";
     private static final String HONEST_REWRITE_CONTRACT = """
             Preserve source boundaries. Separate quote, fact, inference, and recommendation.
             Keep speaker attribution and negations such as "not intended", "misunderstanding", or "different case".
@@ -622,8 +622,8 @@ public class SelfAskPlanner {
             return "unknown";
         }
         String m = modelId.toLowerCase(Locale.ROOT);
-        if (m.contains("api3")) {
-            return "api3";
+        if (m.startsWith("chatgpt-oauth:")) {
+            return "chatgpt-oauth";
         }
         if (m.contains("gemma") || m.contains("light") || m.contains("qwen")) {
             return "local";

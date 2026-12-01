@@ -19,6 +19,9 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.*;
 
 /**
@@ -130,6 +133,12 @@ public class ContextOrchestrator {
                     SafeRedactor.hash12(query), query == null ? 0 : query.length());
         }
 
+        // Forward upstream domain/intent signals carried on evidence metadata
+        // (e.g. VectorMetaKeys "domain"/"kb_domain", query-meta "intent.domain"
+        // or "intent") instead of hardcoding GENERAL; blank/absent -> GENERAL.
+        String upstreamDomain = upstreamSignal(merged, "domain", "intent.domain", "kb_domain");
+        String upstreamIntent = upstreamSignal(merged, "intent");
+
         // 2) 메모리 단독 모드: 검색 결과가 없어도 메모리만으로 프롬프트 생성
         if (merged.isEmpty() && hasMemory) {
             traceContextResult(0, "memory_only_no_candidates");
@@ -139,8 +148,8 @@ public class ContextOrchestrator {
                     .rag(List.of())
                     .web(List.of())
                     .memory(promptMemoryCtx)
-                    .domain("GENERAL")
-                    .intent("GENERAL")
+                    .domain(orGeneral(upstreamDomain))
+                    .intent(orGeneral(upstreamIntent))
                     .interactionRules(interactionRules == null ? Map.of() : interactionRules)
                     .verbosityHint(profile == null ? null : profile.hint())
                     .minWordCount(profile == null ? null : profile.minWordCount())
@@ -163,8 +172,8 @@ public class ContextOrchestrator {
                     .rag(List.of())
                     .web(List.of())
                     .memory(promptMemoryCtx)
-                    .domain("GENERAL")
-                    .intent("GENERAL")
+                    .domain(orGeneral(upstreamDomain))
+                    .intent(orGeneral(upstreamIntent))
                     .interactionRules(interactionRules == null ? Map.of() : interactionRules)
                     .verbosityHint(profile == null ? null : profile.hint())
                     .minWordCount(profile == null ? null : profile.minWordCount())
@@ -248,8 +257,8 @@ public class ContextOrchestrator {
                 // 웹/벡터 분리는 retrieval 단계에서 결정해야 하므로 여기서는 빈 리스트 유지
                 .web(finalWeb)
                 .memory(promptMemoryCtx)
-                .domain("GENERAL")
-                .intent("GENERAL")
+                .domain(orGeneral(upstreamDomain))
+                .intent(orGeneral(upstreamIntent))
                 .interactionRules(interactionRules == null ? Map.of() : interactionRules)
                 .verbosityHint(profile == null ? null : profile.hint())
                 .minWordCount(profile == null ? null : profile.minWordCount())
@@ -521,7 +530,60 @@ public class ContextOrchestrator {
     }
 
     private static String hashOf(String s) {
-        return Integer.toHexString(Objects.requireNonNullElse(s, "").hashCode());
+        String safe = Objects.requireNonNullElse(s, "");
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(safe.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException ex) {
+            // SHA-256 is mandated by the JCA spec; keep a defensive fallback.
+            return Integer.toHexString(safe.hashCode());
+        }
+    }
+
+    /**
+     * First non-blank upstream signal found on candidate metadata. Keys are
+     * checked key-major (canonical keys before aliases) across the merged
+     * candidates in rank order; null when no upstream signal is present.
+     */
+    private static String upstreamSignal(List<Content> docs, String... keys) {
+        if (docs == null || docs.isEmpty() || keys == null) {
+            return null;
+        }
+        for (String key : keys) {
+            if (key == null || key.isBlank()) {
+                continue;
+            }
+            for (Content c : docs) {
+                String v = metadataValue(c, key);
+                if (v != null) {
+                    return v;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String metadataValue(Content content, String key) {
+        try {
+            if (content == null || content.textSegment() == null
+                    || content.textSegment().metadata() == null) {
+                return null;
+            }
+            Object v = content.textSegment().metadata().toMap().get(key);
+            if (v == null) {
+                return null;
+            }
+            String s = String.valueOf(v).trim();
+            return s.isEmpty() ? null : s;
+        } catch (RuntimeException ex) {
+            log.debug("[ContextOrchestrator] fail-soft stage={}", "upstreamSignal");
+            return null;
+        }
+    }
+
+    private static String orGeneral(String upstream) {
+        return (upstream == null || upstream.isBlank()) ? "GENERAL" : upstream.trim();
     }
 
     private static boolean isWebContent(Content c) {

@@ -1,7 +1,9 @@
 package com.example.lms.service.rag.handler;
 
 import ai.abandonware.nova.orch.failpattern.FailurePatternOrchestrator;
+import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import com.example.lms.guard.FinalSigmoidGate;
+import com.example.lms.infra.exec.ContextPropagation;
 import com.example.lms.search.TraceStore;
 import com.example.lms.search.probe.BranchQualityProbe;
 import com.example.lms.search.probe.EvidenceSignals;
@@ -10,6 +12,7 @@ import com.example.lms.service.rag.consensus.ThreeLaneRiskConsensus;
 import com.example.lms.service.rag.energy.ContradictionScorer;
 import com.example.lms.service.rag.learn.CfvmKAllocationTuner;
 import com.example.lms.service.rag.rerank.DppDiversityReranker;
+import com.example.lms.service.chat.ChatRunExecutionContext;
 import com.example.lms.trace.SafeRedactor;
 import org.springframework.beans.factory.annotation.Autowired;
 import com.example.lms.config.alias.NineTileAliasCorrector;
@@ -36,6 +39,18 @@ import com.example.lms.service.rag.fusion.WeightedReciprocalRankFuser;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
 import java.util.List;
+import java.util.EnumMap;
+import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import org.slf4j.LoggerFactory;
 import org.slf4j.Logger;
 import com.example.lms.guard.rulebreak.RuleBreakContext;
@@ -88,6 +103,13 @@ public class DynamicRetrievalHandlerChain implements RetrievalHandler {
     // private Object sse; // removed duplicate
 
     private static final Logger log = LoggerFactory.getLogger(DynamicRetrievalHandlerChain.class);
+    private static final long MAX_PARALLEL_SOURCE_WAIT_MS = 3_000L;
+    private static final ThreadPoolExecutor PARALLEL_SOURCE_EXECUTOR =
+            new ThreadPoolExecutor(4, 4, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(16), task -> {
+                Thread worker = new Thread(task, "rag-vector-kg");
+                worker.setDaemon(true);
+                return worker;
+            });
 
     public enum MemoryMode {
         JAMMINI_MEMORY, // stable, memory-enabled
@@ -198,6 +220,236 @@ public class DynamicRetrievalHandlerChain implements RetrievalHandler {
 
     {
         TraceStore.put("rag.recovery.executor.source", "cancel_shield");
+    }
+
+    private record SourceResult(List<Content> documents, List<String> auxiliaryFailures,
+                                Exception failure, long elapsedMillis,
+                                Map<String, Object> traceWrites) {}
+
+    private record SourceTask(CompletableFuture<SourceResult> result, FutureTask<Void> worker) {
+        void cancelPending() {
+            if (!result.isDone()) {
+                result.cancel(false);
+                worker.cancel(true);
+                PARALLEL_SOURCE_EXECUTOR.remove(worker);
+            }
+        }
+    }
+
+    private SourceTask submitSource(Source source, Query query, String queryText, String route,
+                                    Set<Source> handlerStarts, long deadlineNanos) {
+        CompletableFuture<SourceResult> result = new CompletableFuture<>();
+        var retrieve = ContextPropagation.wrapCallable(() -> {
+            ChatRunExecutionContext.throwIfCancelled();
+            if (System.nanoTime() >= deadlineNanos) {
+                throw new TimeoutException("parallel retrieval source deadline");
+            }
+            return retrieveSource(source, query, queryText, route, handlerStarts);
+        });
+        // Keep the worker handle because cancelling a CompletableFuture does not interrupt its producer.
+        FutureTask<Void> worker = new FutureTask<>(() -> {
+            try {
+                result.complete(retrieve.call());
+            } catch (Throwable failure) {
+                result.completeExceptionally(failure);
+            }
+            return null;
+        });
+        try {
+            PARALLEL_SOURCE_EXECUTOR.execute(worker);
+        } catch (RejectedExecutionException saturated) {
+            result.completeExceptionally(saturated);
+        }
+        return new SourceTask(result, worker);
+    }
+
+    private SourceResult awaitSource(Source source, SourceTask task, long deadlineNanos, Set<Source> handlerStarts) {
+        try {
+            ChatRunExecutionContext.throwIfCancelled();
+            SourceResult result = task.result().get(Math.max(0L, deadlineNanos - System.nanoTime()),
+                    TimeUnit.NANOSECONDS);
+            ChatRunExecutionContext.throwIfCancelled();
+            return result;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new CancellationException("parallel retrieval interrupted");
+        } catch (TimeoutException timeout) {
+            task.cancelPending();
+            recordRetrievalStage(source.name(), handlerStarts.contains(source), 0, timeout, true,
+                    0, "parallel_deadline", List.of());
+        } catch (ExecutionException failed) {
+            Throwable cause = failed.getCause();
+            if (cause instanceof Error error) throw error;
+            recordRetrievalStage(source.name(), handlerStarts.contains(source), 0, cause, true,
+                    0, "parallel_source_failed", List.of());
+        }
+        ChatRunExecutionContext.throwIfCancelled();
+        return null;
+    }
+
+    private SourceResult retrieveSource(Source src, Query effectiveQuery, String qText, String route,
+                                        Set<Source> handlerStarts) {
+        List<Content> documents = new java.util.ArrayList<>();
+        long startedNanos = System.nanoTime();
+        Exception failure = null;
+        List<String> auxiliaryFailures = src == Source.VECTOR ? new java.util.ArrayList<>(2) : List.of();
+        Map<String, Object> traceWrites = new java.util.LinkedHashMap<>();
+        try {
+            ChatRunExecutionContext.throwIfCancelled();
+            switch (src) {
+                case WEB -> {
+                    if (web != null) handlerStarts.add(src);
+                    var r = web.retrieve(effectiveQuery);
+                    if (r != null)
+                        documents.addAll(r);
+                }
+                case VECTOR -> {
+                    // UAW Thumbnail recall: treat previously generated thumbnails (stored in KB)
+                    // as a high-priority vector source.
+                    //
+                    // Motivation: when users ask something that we have recently thumbnailed,
+                    // this gives a fast, stable, high-signal context chunk before broader
+                    // vector/web.
+                    java.util.List<Content> thumbRes = java.util.Collections.emptyList();
+                    try {
+                        if (uawThumbnailProperties != null && uawThumbnailProperties.isRecallEnabled()
+                                && uawThumbnailProperties.getRecallTopK() > 0) {
+                            thumbRes = rag.retrieveGlobalKbDomain(
+                                    effectiveQuery,
+                                    uawThumbnailProperties.getKnowledgeDomain(),
+                                    uawThumbnailProperties.getRecallTopK(),
+                                    uawThumbnailProperties.getRecallMinScore(),
+                                    uawThumbnailProperties.getRecallPoolK());
+                        }
+                    } catch (CancellationException cancelled) {
+                        throw cancelled;
+                    } catch (Exception e) {
+                        auxiliaryFailures.add("thumbnail");
+                        log.debug("[UAW_THUMB] recall fail-soft errorHash={} errorLength={}",
+                                SafeRedactor.hashValue(String.valueOf(e)), String.valueOf(e).length());
+                        traceSuppressed("thumbnail.recall", e);
+                        mask("[UAW_THUMB recall]", e, qText);
+                    }
+
+                    // Trace / diagnostics (collected for caller-thread merge)
+                    try {
+                        traceWrites.put("uaw.thumb.recall.enabled",
+                                uawThumbnailProperties != null && uawThumbnailProperties.isRecallEnabled());
+                        String recallDomain = uawThumbnailProperties != null
+                                ? uawThumbnailProperties.getKnowledgeDomain()
+                                : "";
+                        traceWrites.put("uaw.thumb.recall.domainHash", SafeRedactor.hashValue(recallDomain));
+                        traceWrites.put("uaw.thumb.recall.domainLength", recallDomain == null ? 0 : recallDomain.length());
+                        traceWrites.put("uaw.thumb.recall.hits", thumbRes == null ? 0 : thumbRes.size());
+                        if (thumbRes != null && !thumbRes.isEmpty()) {
+                            java.util.List<String> ents = new java.util.ArrayList<>();
+                            for (Content c : thumbRes) {
+                                try {
+                                    String e = c.textSegment().metadata().getString("kb_entity");
+                                    if (e != null && !e.isBlank()) {
+                                        ents.add(e);
+                                    }
+                                } catch (Exception e) {
+                                    traceSuppressed("thumbnail.entities.metadata", e);
+                                }
+                            }
+                            if (!ents.isEmpty()) {
+                                traceWrites.put("uaw.thumb.recall.entities", ents);
+                            }
+                        }
+                    } catch (Exception e) {
+                        traceSuppressed("thumbnail.entities.trace", e);
+                    }
+
+                    java.util.Set<String> seen = new java.util.HashSet<>();
+                    if (thumbRes != null) {
+                        for (Content c : thumbRes) {
+                            try {
+                                seen.add(c.textSegment().text());
+                            } catch (Exception e) {
+                                traceSuppressed("thumbnail.seenText", e);
+                            }
+                        }
+                        documents.addAll(thumbRes);
+                    }
+
+                    // OCR axis: optionally add OCR-derived context before vector retrieval.
+                    if (ocrEnabled && ocrRetriever != null) {
+                        try {
+                            var ocr = ocrRetriever.retrieve(effectiveQuery);
+                            if (ocr != null) {
+                                for (Content c : ocr) {
+                                    try {
+                                        String t = c.textSegment().text();
+                                        if (t == null || t.isBlank() || !seen.add(t)) {
+                                            continue;
+                                        }
+                                    } catch (Exception e) {
+                                        traceSuppressed("ocr.seenText", e);
+                                    }
+                                    documents.add(c);
+                                }
+                            }
+                        } catch (Exception e) {
+                            auxiliaryFailures.add("ocr");
+                            log.debug("[OCR] fail-soft errorHash={} errorLength={}",
+                                    SafeRedactor.hashValue(String.valueOf(e)), String.valueOf(e).length());
+                            traceSuppressed("ocr.retrieve", e);
+                            mask("[OCR]", e, qText);
+                        }
+                    }
+
+                    ContentRetriever vector = rag.asContentRetriever(pineconeIndexName);
+                    ChatRunExecutionContext.throwIfCancelled();
+                    if (vector != null) handlerStarts.add(src);
+                    var r = vector.retrieve(effectiveQuery);
+                    if (r != null) {
+                        for (Content c : r) {
+                            try {
+                                String t = c.textSegment().text();
+                                if (t == null || t.isBlank() || !seen.add(t)) {
+                                    continue;
+                                }
+                            } catch (Exception e) {
+                                traceSuppressed("vector.seenText", e);
+                            }
+                            documents.add(c);
+                        }
+                    }
+                }
+                case KG -> {
+                    traceWrites.put("rag.dynamic.kgActivated", true);
+                    traceWrites.put("rag.dynamic.kgReason", route.isEmpty() ? "legacy_default" : "enabled_by_request");
+                    handlerStarts.add(src);
+                    var r = kg.retrieve(effectiveQuery);
+                    if (r != null)
+                        documents.addAll(r);
+                }
+            }
+            ChatRunExecutionContext.throwIfCancelled();
+        } catch (CancellationException cancelled) {
+            throw cancelled;
+        } catch (Exception e) {
+            failure = e;
+        }
+        return new SourceResult(documents, auxiliaryFailures, failure,
+                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos), traceWrites);
+    }
+
+    private void recordSourceResult(Source source, SourceResult result, String queryText) {
+        if (result.traceWrites() != null && !result.traceWrites().isEmpty()) {
+            result.traceWrites().forEach(TraceStore::put);
+        }
+        Exception failure = result.failure();
+        recordRetrievalStage(source.name(), true, result.documents().size(), failure, failure != null,
+                result.elapsedMillis(), null, result.auxiliaryFailures());
+        if (failure != null) {
+            String description = String.valueOf(failure);
+            log.warn("[{}] fail-soft errorHash={} errorLength={}", source,
+                    SafeRedactor.hashValue(description), description.length());
+            traceSuppressed("source.retrieve", failure);
+            mask("[" + source + "]", failure, queryText);
+        }
     }
 
     @Override
@@ -506,9 +758,15 @@ boolean forceNoMemory = gctx != null && (gctx.isSensitiveTopic() || gctx.planBoo
             }
         }
         // 6. Dynamic order execution: Web / Vector / KG as decided by orderService
+        Map<String, Object> routeMetadata = QueryUtils.metadata(effectiveQuery);
+        String route = RetrievalOrderService.dynamicRoute(routeMetadata);
+        boolean graphEnabled = RetrievalOrderService.graphEnabled(routeMetadata);
+        boolean earlyStop = metaBool(routeMetadata, "retrieval.earlyStop.enabled", false)
+                && (route.isEmpty() || "LITE_RAG".equals(route) || "LIGHT".equals(route));
         java.util.List<Source> plan;
+        String planOrigin = "order_service";
         try {
-            plan = orderService.decideOrder(qText);
+            plan = route.isEmpty() ? orderService.decideOrder(qText) : orderService.decideOrder(qText, routeMetadata);
         } catch (Exception e) {
             // fallback to default order
             log.warn("[OrderService] decide failed; using default. errorHash={} errorLength={}",
@@ -516,6 +774,7 @@ boolean forceNoMemory = gctx != null && (gctx.isSensitiveTopic() || gctx.planBoo
             traceSuppressed("order.decide", e);
             mask("[OrderService]", e, qText);
             plan = List.of(Source.WEB, Source.VECTOR, Source.KG);
+            planOrigin = "default_fallback";
         }
         // plan override: metaHints["retrieval.order"] = ["kg","vector","web"] 등
         try {
@@ -523,6 +782,7 @@ boolean forceNoMemory = gctx != null && (gctx.isSensitiveTopic() || gctx.planBoo
             java.util.List<Source> override = parseOrderOverride(md);
             if (override != null && !override.isEmpty()) {
                 plan = override;
+                planOrigin = "explicit_override";
                 TraceStore.put("retrieval.order.override", override.toString());
             }
         } catch (Exception e) {
@@ -547,159 +807,89 @@ boolean forceNoMemory = gctx != null && (gctx.isSensitiveTopic() || gctx.planBoo
             traceSuppressed("retrieval.allowSwitches", e);
         }
 
+        if (!graphEnabled) {
+            plan = plan.stream().filter(s -> s != Source.KG).toList();
+        }
+        plan = List.copyOf(new java.util.LinkedHashSet<>(plan));
+        TraceStore.put("rag.dynamic.kgActivated", false);
+        TraceStore.put("rag.dynamic.kgReason", !graphEnabled ? "disabled_by_request"
+                : !plan.contains(Source.KG) ? "excluded_by_plan"
+                : kg == null ? "retriever_unavailable" : "pending");
+        TraceStore.put("rag.dynamic.earlyStopped", false);
         TraceStore.put("chain.steps.planned", ExecutionPlan.DEFAULT_STAGES.size());
 
         // SSE event for order decision
         try {
             _sse("ORDER_DECISION", new SseEventPublisher.Payload()
                     .kv("steps", plan)
-                    .kv("reason", "heuristic")
+                    .kv("reason", planOrigin)
                     .build());
         } catch (Exception e) {
             log.debug("SSE emit skipped. errorHash={} errorLength={}",
                     SafeRedactor.hashValue(String.valueOf(e)), String.valueOf(e).length());
             traceSuppressed("order.sse", e);
         }
-        log.debug("[ORDER_DECISION] plan={} reason={}", plan, "heuristic");
+        log.debug("[ORDER_DECISION] plan={} reason={}", plan, planOrigin);
 
         // Collect per-source results for fusion
         java.util.List<Content> webRes = new java.util.ArrayList<>();
         java.util.List<Content> vecRes = new java.util.ArrayList<>();
         java.util.List<Content> kgRes = new java.util.ArrayList<>();
+        Set<Source> handlerStarts = ConcurrentHashMap.newKeySet();
+        boolean parallel = !earlyStop && kg != null && plan.contains(Source.VECTOR) && plan.contains(Source.KG);
+        Map<Source, SourceTask> tasks = new EnumMap<>(Source.class);
+        long deadlineNanos = 0L;
+        long vectorGraphStartedNs = 0L;
+        boolean stoppedEarly = false;
 
-        for (Source src : plan) {
-            // Early-cut removed: do not break when accumulator reaches topK; continue
-            // through all sources
-            try {
-                switch (src) {
-                    case WEB -> {
-                        var r = web.retrieve(effectiveQuery);
-                        if (r != null)
-                            webRes.addAll(r);
-                    }
-                    case VECTOR -> {
-                        // UAW Thumbnail recall: treat previously generated thumbnails (stored in KB)
-                        // as a high-priority vector source.
-                        //
-                        // Motivation: when users ask something that we have recently thumbnailed,
-                        // this gives a fast, stable, high-signal context chunk before broader
-                        // vector/web.
-                        java.util.List<Content> thumbRes = java.util.Collections.emptyList();
-                        try {
-                            if (uawThumbnailProperties != null && uawThumbnailProperties.isRecallEnabled()
-                                    && uawThumbnailProperties.getRecallTopK() > 0) {
-                                thumbRes = rag.retrieveGlobalKbDomain(
-                                        effectiveQuery,
-                                        uawThumbnailProperties.getKnowledgeDomain(),
-                                        uawThumbnailProperties.getRecallTopK(),
-                                        uawThumbnailProperties.getRecallMinScore(),
-                                        uawThumbnailProperties.getRecallPoolK());
-                            }
-                        } catch (Exception e) {
-                            log.debug("[UAW_THUMB] recall fail-soft errorHash={} errorLength={}",
-                                    SafeRedactor.hashValue(String.valueOf(e)), String.valueOf(e).length());
-                            traceSuppressed("thumbnail.recall", e);
-                            mask("[UAW_THUMB recall]", e, qText);
-                        }
-
-                        // Trace / diagnostics
-                        try {
-                            TraceStore.put("uaw.thumb.recall.enabled",
-                                    uawThumbnailProperties != null && uawThumbnailProperties.isRecallEnabled());
-                            String recallDomain = uawThumbnailProperties != null
-                                    ? uawThumbnailProperties.getKnowledgeDomain()
-                                    : "";
-                            TraceStore.put("uaw.thumb.recall.domainHash", SafeRedactor.hashValue(recallDomain));
-                            TraceStore.put("uaw.thumb.recall.domainLength", recallDomain == null ? 0 : recallDomain.length());
-                            TraceStore.put("uaw.thumb.recall.hits", thumbRes == null ? 0 : thumbRes.size());
-                            if (thumbRes != null && !thumbRes.isEmpty()) {
-                                java.util.List<String> ents = new java.util.ArrayList<>();
-                                for (Content c : thumbRes) {
-                                    try {
-                                        String e = c.textSegment().metadata().getString("kb_entity");
-                                        if (e != null && !e.isBlank()) {
-                                            ents.add(e);
-                                        }
-                                    } catch (Exception e) {
-                                        traceSuppressed("thumbnail.entities.metadata", e);
-                                    }
-                                }
-                                if (!ents.isEmpty()) {
-                                    TraceStore.put("uaw.thumb.recall.entities", ents);
-                                }
-                            }
-                        } catch (Exception e) {
-                            traceSuppressed("thumbnail.entities.trace", e);
-                        }
-
-                        java.util.Set<String> seen = new java.util.HashSet<>();
-                        if (thumbRes != null) {
-                            for (Content c : thumbRes) {
-                                try {
-                                    seen.add(c.textSegment().text());
-                                } catch (Exception e) {
-                                    traceSuppressed("thumbnail.seenText", e);
-                                }
-                            }
-                            vecRes.addAll(thumbRes);
-                        }
-
-                        // OCR axis: optionally add OCR-derived context before vector retrieval.
-                        if (ocrEnabled && ocrRetriever != null) {
-                            try {
-                                var ocr = ocrRetriever.retrieve(effectiveQuery);
-                                if (ocr != null) {
-                                    for (Content c : ocr) {
-                                        try {
-                                            String t = c.textSegment().text();
-                                            if (t == null || t.isBlank() || !seen.add(t)) {
-                                                continue;
-                                            }
-                                        } catch (Exception e) {
-                                            traceSuppressed("ocr.seenText", e);
-                                        }
-                                        vecRes.add(c);
-                                    }
-                                }
-                            } catch (Exception e) {
-                                log.debug("[OCR] fail-soft errorHash={} errorLength={}",
-                                        SafeRedactor.hashValue(String.valueOf(e)), String.valueOf(e).length());
-                                traceSuppressed("ocr.retrieve", e);
-                                mask("[OCR]", e, qText);
-                            }
-                        }
-
-                        ContentRetriever vector = rag.asContentRetriever(pineconeIndexName);
-                        var r = vector.retrieve(effectiveQuery);
-                        if (r != null) {
-                            for (Content c : r) {
-                                try {
-                                    String t = c.textSegment().text();
-                                    if (t == null || t.isBlank() || !seen.add(t)) {
-                                        continue;
-                                    }
-                                } catch (Exception e) {
-                                    traceSuppressed("vector.seenText", e);
-                                }
-                                vecRes.add(c);
-                            }
-                        }
-                    }
-                    case KG -> {
-                        if (kg != null) {
-                            var r = kg.retrieve(effectiveQuery);
-                            if (r != null)
-                                kgRes.addAll(r);
-                        }
-                    }
+        try {
+            for (int step = 0; step < plan.size(); step++) {
+                Source src = plan.get(step);
+                if (src == Source.KG && kg == null) {
+                    recordRetrievalStage(src.name(), false, 0, null, false, 0, "retriever_unavailable", List.of());
+                    continue;
                 }
-            } catch (Exception e) {
-                log.warn("[{}] fail-soft errorHash={} errorLength={}", src,
-                        SafeRedactor.hashValue(String.valueOf(e)), String.valueOf(e).length());
-                recordRetrievalStage(String.valueOf(src), true, 0, e, true);
-                traceSuppressed("source.retrieve", e);
-                mask("[" + src + "]", e, qText);
+                if (src != Source.WEB && vectorGraphStartedNs == 0L) {
+                    vectorGraphStartedNs = System.nanoTime();
+                }
+                if (parallel && src != Source.WEB && tasks.isEmpty()) {
+                    long waitMs = TimeBudgetContext.capOptionalWaitMillis(MAX_PARALLEL_SOURCE_WAIT_MS, 0L);
+                    deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs);
+                    tasks.put(src, submitSource(src, effectiveQuery, qText, route, handlerStarts, deadlineNanos));
+                    Source peer = src == Source.VECTOR ? Source.KG : Source.VECTOR;
+                    tasks.put(peer, submitSource(peer, effectiveQuery, qText, route, handlerStarts, deadlineNanos));
+                }
+
+                List<Content> sourceDocs = switch (src) {
+                    case WEB -> webRes;
+                    case VECTOR -> vecRes;
+                    case KG -> kgRes;
+                };
+                SourceResult result = tasks.containsKey(src)
+                        ? awaitSource(src, tasks.get(src), deadlineNanos, handlerStarts)
+                        : retrieveSource(src, effectiveQuery, qText, route, handlerStarts);
+                if (result != null) {
+                    sourceDocs.addAll(result.documents());
+                    recordSourceResult(src, result, qText);
+                }
+                if (earlyStop && step + 1 < plan.size() && sufficientLiteEvidence(qText, sourceDocs)) {
+                    stoppedEarly = true;
+                    TraceStore.put("rag.dynamic.earlyStopped", true);
+                    if (plan.subList(step + 1, plan.size()).contains(Source.KG)) {
+                        TraceStore.put("rag.dynamic.kgReason", "early_stop");
+                    }
+                    break;
+                }
             }
+        } finally {
+            tasks.values().forEach(SourceTask::cancelPending);
+            if (vectorGraphStartedNs != 0L) {
+                TraceStore.put("rag.pipeline.preparation.vector_graph.latencyMs",
+                        Math.max(0L, (System.nanoTime() - vectorGraphStartedNs) / 1_000_000L));
+            }
+            // The public receipt encodes observed starts in plan order, even for concurrent handlers.
+            RetrievalOrderExecutionTrace.record(planOrigin, plan, plan.stream().filter(handlerStarts::contains).toList(),
+                    stoppedEarly);
         }
         // Weight keys are positional: an empty leg must retain its source slot.
         java.util.List<java.util.List<Content>> sources = java.util.List.of(webRes, vecRes, kgRes);
@@ -1213,18 +1403,20 @@ boolean forceNoMemory = gctx != null && (gctx.isSensitiveTopic() || gctx.planBoo
     }
 
     private void recordRetrievalStage(String stageName, boolean attempted, int outCount,
-                                      Throwable error, boolean fallbackUsed) {
+                                      Throwable error, boolean fallbackUsed, long elapsedMs, String skipReason,
+                                      List<String> auxiliaryFailures) {
         String stage = normalizeStageName(stageName);
         String exceptionType = error == null ? "" : SafeRedactor.traceLabelOrFallback(error.getClass().getSimpleName(), "unknown");
         String failureClass = error == null ? (fallbackUsed ? "fallback" : "") : classifyFailure(error);
         try {
             if (attempted) {
                 TraceStore.inc("drhc.execute.stagesAttempted");
-                TraceStore.inc("chain.steps.executed");
             }
-            if (error == null) {
+            if (attempted && error == null) {
                 TraceStore.inc("drhc.execute.stagesSucceeded");
-            } else {
+            } else if (error != null) {
+                // CFVM consumes these legacy counters as part of its recovery score.
+                TraceStore.inc("chain.steps.executed");
                 TraceStore.inc("chain.steps.failed");
             }
             TraceStore.put("retrieval.stage." + stage + ".attempted", attempted);
@@ -1243,6 +1435,12 @@ boolean forceNoMemory = gctx != null && (gctx.isSensitiveTopic() || gctx.planBoo
             event.put("exceptionType", exceptionType);
             event.put("failureClass", failureClass);
             event.put("fallbackUsed", fallbackUsed);
+            String status = attempted ? (outCount > 0 ? "completed" : "empty") : "skipped";
+            if (error != null) status = "cancelled".equals(failureClass) ? "cancelled" : "failed";
+            event.put("status", status);
+            event.put("elapsedMs", elapsedMs);
+            if (skipReason != null) event.put("skipReason", skipReason);
+            if (!auxiliaryFailures.isEmpty()) event.put("auxiliaryFailures", List.copyOf(auxiliaryFailures));
             TraceStore.append("retrieval.stage.events", event);
         } catch (Exception ex) {
             traceSuppressed("stage.trace", ex);
@@ -1320,6 +1518,16 @@ boolean forceNoMemory = gctx != null && (gctx.isSensitiveTopic() || gctx.planBoo
                 || k.equals("rawquery")
                 || k.equals("queryraw")
                 || SafeRedactor.isRestrictedKey(key);
+    }
+
+    private static boolean sufficientLiteEvidence(String query, List<Content> documents) {
+        var sample = documents.stream().filter(java.util.Objects::nonNull).limit(8).toList();
+        long distinctPassages = sample.stream().map(Content::textSegment).filter(java.util.Objects::nonNull)
+                .map(segment -> segment.text().strip().replaceAll("\\s+", " "))
+                .filter(text -> text.length() >= 40).distinct().count();
+        return distinctPassages >= 2
+                && com.example.lms.search.probe.EvidenceSignals.strongCitationKeys(sample).size() >= 2
+                && !com.example.lms.service.rag.SelfAskSearchBudget.needsExpansion(query, sample);
     }
 
     private static boolean metaBool(java.util.Map<String, Object> meta, String key, boolean def) {

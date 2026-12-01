@@ -68,8 +68,7 @@ public final class QueryRiskClassifier {
                 "게임", "원신", "genshin", "롤", "리그 오브 레전드", "lol",
                 "발로란트", "valorant", "디아블로", "와우", "오버워치",
                 "가챠", "리세마라", "뽑기", "메타", "티어", "덱", "빌드", "공략",
-                "애니", "애니메이션", "아이돌", "아이돌마스터", "러브라이브",
-                "웹툰", "망가", "라노벨", "서브컬쳐"
+                "아이돌", "러브라이브", "서브컬쳐"
         };
         if (containsAny(q, lowKeywords)) {
             return RiskBand.LOW;

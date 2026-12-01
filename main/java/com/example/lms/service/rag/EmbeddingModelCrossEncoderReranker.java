@@ -1,6 +1,7 @@
 // src/main/java/com/example/lms/service/rag/EmbeddingModelCrossEncoderReranker.java
 package com.example.lms.service.rag;
 
+import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import com.example.lms.domain.enums.RerankSourceCredibility;
 import com.example.lms.search.TraceStore;
 import com.example.lms.service.config.HyperparameterService;
@@ -28,6 +29,8 @@ import org.slf4j.Logger;
 import java.util.Map;       // ✅
 import java.util.Objects;  // ✅
 import java.util.Set;      // ✅
+import java.util.function.Function;
+import java.util.function.ToDoubleFunction;
 
 /**
  * 임베딩 기반 Cross-Encoder 스타일 리랭커(관계 규칙 지원).
@@ -37,6 +40,7 @@ import java.util.Set;      // ✅
 @RequiredArgsConstructor
 public class EmbeddingModelCrossEncoderReranker implements CrossEncoderReranker {
     private static final Logger log = LoggerFactory.getLogger(EmbeddingModelCrossEncoderReranker.class);
+    private static final long MIN_BUDGET_MS = 30L;
 
     private final EmbeddingModel embeddingModel;
     private final com.example.lms.service.knowledge.KnowledgeBaseService knowledgeBase;
@@ -54,13 +58,28 @@ public class EmbeddingModelCrossEncoderReranker implements CrossEncoderReranker 
         }
 
         try {
-            // 쿼리 임베딩
-            final float[] qv = embeddingModel.embed(TextSegment.from(query)).content().vector();
             final int n = candidates.size();
             final int k = Math.max(1, Math.min(topN, n));
 
             // Content → TextSegment 스냅샷
             final List<Content> snapshot = new ArrayList<>(candidates);
+
+            // 요청 시간 예산 방어: 임베딩 호출 전에 소진 예산이면 원본 순서로 조기 반환
+            var budget = TimeBudgetContext.get();
+            if (budget != null && budget.remainingMillis() < MIN_BUDGET_MS) {
+                TraceStore.put("rerank.ce.skipReason", budget.expired() ? "budget_exhausted" : "budget_low");
+                TraceStore.append("rerank.skip", "ce:budget");
+                return new ArrayList<>(snapshot.subList(0, k));
+            }
+
+            // 쿼리 임베딩
+            final float[] qv = embeddingModel.embed(TextSegment.from(query)).content().vector();
+            if (budget != null && budget.remainingMillis() < MIN_BUDGET_MS) {
+                TraceStore.put("rerank.ce.skipReason", "budget_low_after_query_embed");
+                TraceStore.append("rerank.skip", "ce:budget_post_query");
+                return new ArrayList<>(snapshot.subList(0, k));
+            }
+
             final List<TextSegment> segments = snapshot.stream()
                     .map(c -> Optional.ofNullable(c.textSegment())
                             .orElseGet(() -> TextSegment.from(String.valueOf(c))))
@@ -142,10 +161,8 @@ public class EmbeddingModelCrossEncoderReranker implements CrossEncoderReranker 
                         n, tEmbedMs, tSortMs, k, n);
             }
 
-            return scored.stream()
-                    .limit(k)
-                    .map(ScoredContent::content)
-                    .collect(Collectors.toList());
+            // 스코어 컷오프: 임계값 미달 저품질 청크는 LLM 컨텍스트에 주입하지 않는다.
+            return applyScoreCutoff(scored, k, ScoredContent::score, ScoredContent::content);
 
         } catch (Exception e) {
             traceSuppressed("rerank", e);
@@ -166,12 +183,26 @@ public class EmbeddingModelCrossEncoderReranker implements CrossEncoderReranker 
             return rerank(query, candidates, topN);
         }
         try {
-            final float[] qv = embeddingModel.embed(TextSegment.from(query)).content().vector();
             final int n = (candidates == null ? 0 : candidates.size());
             if (n == 0) return List.of();
             final int k = Math.max(1, Math.min(topN, n));
 
             final List<Content> snapshot = new ArrayList<>(candidates);
+
+            var budget = TimeBudgetContext.get();
+            if (budget != null && budget.remainingMillis() < MIN_BUDGET_MS) {
+                TraceStore.put("rerank.ce.skipReason", budget.expired() ? "budget_exhausted" : "budget_low");
+                TraceStore.append("rerank.skip", "ce:budget_rules");
+                return new ArrayList<>(snapshot.subList(0, k));
+            }
+
+            final float[] qv = embeddingModel.embed(TextSegment.from(query)).content().vector();
+            if (budget != null && budget.remainingMillis() < MIN_BUDGET_MS) {
+                TraceStore.put("rerank.ce.skipReason", "budget_low_after_query_embed");
+                TraceStore.append("rerank.skip", "ce:budget_post_query_rules");
+                return new ArrayList<>(snapshot.subList(0, k));
+            }
+
             final List<TextSegment> segments = snapshot.stream()
                     .map(c -> Optional.ofNullable(c.textSegment()).orElseGet(() -> TextSegment.from(String.valueOf(c))))
                     .collect(Collectors.toList());
@@ -230,12 +261,54 @@ public class EmbeddingModelCrossEncoderReranker implements CrossEncoderReranker 
                 scored.add(new SC(c, score));
             }
             scored.sort(Comparator.comparingDouble(SC::s).reversed());
-            return scored.stream().limit(k).map(SC::c).toList();
+            return applyScoreCutoff(scored, k, SC::s, SC::c);
         } catch (Exception e) {
             traceSuppressed("rules.rerank", e);
             int k = Math.max(1, Math.min(topN, candidates.size()));
             return new ArrayList<>(candidates.subList(0, k));
         }
+    }
+
+    /**
+     * 정렬된 스코어 목록에 임계값(cutoff)을 적용해 상위 k개를 추린다.
+     * 임계값 미달(NaN 포함)은 제거하되, 전부 탈락 시 최상위 1개는 유지한다
+     * (빈 리스트 반환 시 상위 단계가 미필터 후보를 복원하는 것을 방지).
+     */
+    private <T> List<Content> applyScoreCutoff(List<T> scored, int k,
+                                             ToDoubleFunction<T> scoreFn,
+                                             Function<T, Content> contentFn) {
+        double cutoff = resolveScoreCutoff();
+        List<Content> kept = new ArrayList<>(Math.min(k, scored.size()));
+        int dropped = 0;
+        for (T row : scored) {
+            if (kept.size() >= k) break;
+            if (!(scoreFn.applyAsDouble(row) >= cutoff)) { dropped++; continue; }
+            kept.add(contentFn.apply(row));
+        }
+        if (kept.isEmpty() && !scored.isEmpty()) {
+            kept.add(contentFn.apply(scored.get(0)));
+            TraceStore.put("rerank.cutoff.floorKept", true);
+        }
+        TraceStore.put("rerank.cutoff.value", cutoff);
+        TraceStore.put("rerank.cutoff.dropped", dropped);
+        return kept;
+    }
+
+    /**
+     * 복합 스코어 임계값. DB 하이퍼파라미터 {@code rerank.score-cutoff.ce}로
+     * 런타임 튜닝 가능하며, 미설정/비정상 값은 0.0(음수 스코어 제거)으로 폴백한다.
+     */
+    private double resolveScoreCutoff() {
+        double v = 0.0;
+        try {
+            if (hyperparameters != null) {
+                double db = hyperparameters.getDouble("rerank.score-cutoff.ce", Double.NaN);
+                if (Double.isFinite(db)) v = db;
+            }
+        } catch (RuntimeException resolveFailure) {
+            traceSuppressed("cutoff.resolve", resolveFailure);
+        }
+        return Math.max(-1.0, Math.min(2.0, v));
     }
 
     private static void traceSuppressed(String stage, Exception ex) {

@@ -135,6 +135,10 @@ public class AuthorityScorer {
             return mapWeightToCredibility(configured);
         }
 
+        if (DomainProfileLoader.isReviewedExactOfficialHost(host)) {
+            return RerankSourceCredibility.OFFICIAL;
+        }
+
         // 2) 내장 휴리스틱
 
         // 정부/교육

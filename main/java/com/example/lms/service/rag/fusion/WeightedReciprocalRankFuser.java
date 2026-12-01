@@ -113,9 +113,15 @@ public class WeightedReciprocalRankFuser {
      *                    hyperparameter service.
      * @param topK        the maximum number of results to return.  Negative or
      *                    zero values default to 1.
-     * @return a list of fused content ordered by decreasing weighted score.
+     * @return fused content ordered by weighted score or by the fusion service
+     *         when it returns a valid reranking.
      */
     public List<Content> fuse(@Nullable List<List<Content>> sourceLists, @Nullable List<Double> weights, int topK) {
+        return fuse(sourceLists, weights, topK, null);
+    }
+
+    public List<Content> fuse(@Nullable List<List<Content>> sourceLists, @Nullable List<Double> weights, int topK,
+                              java.util.function.Consumer<RrfScoreBreakdown> onScoreBreakdown) {
         int inputCount = countInputContents(sourceLists);
         if (sourceLists == null || sourceLists.isEmpty()) {
             traceRrf(inputCount, 0, "empty_input");
@@ -138,6 +144,9 @@ public class WeightedReciprocalRankFuser {
         Map<String, List<Double>> sourceContributions = new LinkedHashMap<>();
         Map<String, Integer> firstRank = new HashMap<>();
         Map<String, String> sourceLabels = new HashMap<>();
+        RrfScoreBreakdown.Capture<String> capture =
+                onScoreBreakdown != null && sourceLists.size() <= RrfScoreBreakdown.MAX_INPUT_LISTS
+                        ? new RrfScoreBreakdown.Capture<>() : null;
         String queryLang = safeQueryLang();
         for (int i = 0; i < sourceLists.size(); i++) {
             List<Content> list = sourceLists.get(i);
@@ -156,6 +165,7 @@ public class WeightedReciprocalRankFuser {
                 double term = (weight / ((double) k + rank)) * (1.0d + langAlignBonus(safeSourceLang(content), queryLang));
                 scores.merge(key, term, Double::sum);
                 sourceContributions.computeIfAbsent(key, ignored -> new ArrayList<>()).add(term);
+                if (capture != null) capture.add(key, i + 1, rank, term);
             }
         }
         if (scores.isEmpty()) {
@@ -171,6 +181,7 @@ public class WeightedReciprocalRankFuser {
                 .map(e -> firstAppearance.get(e.getKey()))
                 .collect(Collectors.toList());
         traceRrf(inputCount, fused.size(), fused.isEmpty() ? "empty_output" : "");
+        if (capture != null) onScoreBreakdown.accept(capture.finish(scores, ranked));
         return fused;
     }
 
@@ -237,27 +248,24 @@ public class WeightedReciprocalRankFuser {
                 request.add(sr);
             }
             List<NovaNextFusionService.ScoredResult> fused = novaNextFusionService.fuse(request);
-            if (fused == null || fused.isEmpty()) {
+            if (fused == null || fused.size() != ranked.size()) {
                 return ranked;
             }
-            Map<String, NovaNextFusionService.ScoredResult> byId = new HashMap<>();
+            Set<String> remainingIds = new HashSet<>();
+            for (Map.Entry<String, Double> entry : ranked) {
+                remainingIds.add(entry.getKey());
+            }
             for (NovaNextFusionService.ScoredResult sr : fused) {
-                if (sr != null && sr.getId() != null) {
-                    byId.put(sr.getId(), sr);
+                if (sr == null || !Double.isFinite(sr.getAdjustedScore()) || !remainingIds.remove(sr.getId())) {
+                    return ranked;
                 }
             }
             List<Map.Entry<String, Double>> out = new ArrayList<>(ranked.size());
-            for (Map.Entry<String, Double> entry : ranked) {
-                NovaNextFusionService.ScoredResult sr = byId.get(entry.getKey());
-                if (sr == null) {
-                    out.add(entry);
-                    continue;
-                }
-                Content original = firstAppearance.get(entry.getKey());
-                firstAppearance.put(entry.getKey(), markGrandas(original, sr));
-                out.add(new AbstractMap.SimpleImmutableEntry<>(entry.getKey(), sr.getAdjustedScore()));
+            for (NovaNextFusionService.ScoredResult sr : fused) {
+                String id = sr.getId();
+                firstAppearance.put(id, markGrandas(firstAppearance.get(id), sr));
+                out.add(new AbstractMap.SimpleImmutableEntry<>(id, sr.getAdjustedScore()));
             }
-            out.sort(Map.Entry.comparingByValue(Comparator.reverseOrder()));
             return out;
         } catch (Exception e) {
             traceGrandasSkipped(e);
@@ -349,6 +357,14 @@ public class WeightedReciprocalRankFuser {
             TextSegment segment = content.textSegment();
             if (segment != null && segment.metadata() != null) {
                 java.util.Map<String, Object> md = segment.metadata().toMap();
+                if ("attachment".equals(md.get("source"))
+                        && md.get("sourceId") instanceof String sourceId && !sourceId.isBlank()
+                        && md.get("sourceRevision") instanceof Number revision && revision.longValue() > 0
+                        && md.get("locator") instanceof String locator && !locator.isBlank()) {
+                    // The category is shared by all attachments; preserve exact unit boundaries.
+                    return "attachment_unit:" + sha256(sourceId.length() + ":" + sourceId + ":"
+                            + revision.longValue() + ":" + locator.length() + ":" + locator);
+                }
                 // Authority rehydrates graph/vector hits to source-level evidence;
                 // its shared source label is a category, not a document/chunk ID.
                 if ("general_graph_evidence".equals(md.get("source"))) {

@@ -1,9 +1,12 @@
 package com.example.lms.service.rag;
 
+import com.abandonware.ai.addons.budget.TimeBudget;
+import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import com.example.lms.config.ConfigValueGuards;
 import com.example.lms.guard.ProviderCredentialResolver;
 import com.example.lms.search.TraceStore;
 import com.example.lms.search.WebProviderTraceReasons;
+import com.example.lms.service.chat.ChatRunExecutionContext;
 import com.example.lms.trace.SafeRedactor;
 import dev.langchain4j.data.document.Metadata;
 import dev.langchain4j.data.segment.TextSegment;
@@ -86,10 +89,16 @@ public class TavilyWebSearchRetriever implements ContentRetriever {
         }
 
         TavilyAttemptObservation attempt = new TavilyAttemptObservation(q);
+        long providerTimeoutMs = Math.max(1000, timeoutMs);
+        long waitMs = attempt.deadline == null ? providerTimeoutMs : attempt.deadline.capWaitMillis(providerTimeoutMs);
+        if (waitMs <= 0 || attempt.cancelledOrExpired()) {
+            traceSkipped(q, requested, "deadline-or-cancel");
+            return List.of();
+        }
         try {
             WebClient client = http.clone().baseUrl(baseUrl)
                     .filters(filters -> filters.add(0, (request, next) ->
-                            reactor.core.publisher.Mono.defer(() -> attempt.exchange(request, next))))
+                            reactor.core.publisher.Mono.defer(() -> attempt.exchange(request, next, q))))
                     .build();
             Map<String, Object> req = Map.of(
                     "api_key", effectiveApiKey,
@@ -97,19 +106,23 @@ public class TavilyWebSearchRetriever implements ContentRetriever {
                     "max_results", requested
             );
 
-            @SuppressWarnings("unchecked")
-            Map<String, Object> resp = client.post()
+            var response = client.post()
                     .contentType(MediaType.APPLICATION_JSON)
                     .bodyValue(req)
                     .retrieve()
                     .bodyToMono(Map.class)
-                    .timeout(Duration.ofMillis(Math.max(1000, timeoutMs)))
+                    .timeout(Duration.ofMillis(providerTimeoutMs))
                     // Execute the HTTP call on an elastic scheduler to avoid
                     // blocking reactive event loop threads.  The downstream
                     // block() remains synchronous, but the network I/O
                     // happens off the event loop.
-                    .subscribeOn(Schedulers.boundedElastic())
-                    .block();
+                    .subscribeOn(Schedulers.boundedElastic());
+            if (attempt.deadline != null) {
+                // The request deadline also covers time spent waiting for the scheduler.
+                response = response.timeout(Duration.ofMillis(waitMs));
+            }
+            @SuppressWarnings("unchecked")
+            Map<String, Object> resp = response.block();
 
             if (resp == null) {
                 attempt.completed(0, 0, "provider-empty");
@@ -148,6 +161,9 @@ public class TavilyWebSearchRetriever implements ContentRetriever {
                     : out.isEmpty() ? "after-filter-starvation" : "none");
             traceCounts(q, requested, rawCount, out.size(), null, rawCount == 0);
             return out;
+        } catch (TavilyAdmissionSkipped skipped) {
+            traceSkipped(q, requested, skipped.getMessage());
+            return List.of();
         } catch (Exception e) {
             attempt.failed(e);
             traceException(q, requested, e, (System.nanoTime() - startedNs) / 1_000_000L);
@@ -163,9 +179,18 @@ public class TavilyWebSearchRetriever implements ContentRetriever {
     }
 
 
-    /** Carries immutable IDs into the client exchange without retaining ThreadLocal state across signals. */
+    private static final class TavilyAdmissionSkipped extends RuntimeException {
+        private TavilyAdmissionSkipped(String reason) {
+            super(reason);
+        }
+    }
+
+    /** Carries the calling request into the exchange without retaining ThreadLocal state across signals. */
     private static final class TavilyAttemptObservation {
         private final Map<String, Object> parent = TraceStore.context();
+        private final TimeBudget deadline = TimeBudgetContext.get();
+        private final ChatRunExecutionContext chatRun = ChatRunExecutionContext.current();
+        private final Thread caller = Thread.currentThread();
         private final String queryHash;
         private volatile Map<String, Object> attemptContext;
         private volatile Integer httpStatus;
@@ -178,9 +203,21 @@ public class TavilyWebSearchRetriever implements ContentRetriever {
 
         private TavilyAttemptObservation(String query) { queryHash = SafeRedactor.hashValue(query); }
 
+        private boolean cancelledOrExpired() {
+            return caller.isInterrupted()
+                    || (deadline != null && deadline.expired())
+                    || (chatRun != null && chatRun.isCancellationRequested());
+        }
+
         private reactor.core.publisher.Mono<org.springframework.web.reactive.function.client.ClientResponse> exchange(
                 org.springframework.web.reactive.function.client.ClientRequest request,
-                org.springframework.web.reactive.function.client.ExchangeFunction next) {
+                org.springframework.web.reactive.function.client.ExchangeFunction next, String query) {
+            if (cancelledOrExpired()) {
+                return reactor.core.publisher.Mono.error(new TavilyAdmissionSkipped("deadline-or-cancel"));
+            }
+            if (!SelfAskSearchBudget.tryReserveHttp(parent, query)) {
+                return reactor.core.publisher.Mono.error(new TavilyAdmissionSkipped("search-budget"));
+            }
             Map<String, Object> previous = TraceStore.context();
             try {
                 startedNs = System.nanoTime();
@@ -265,6 +302,8 @@ public class TavilyWebSearchRetriever implements ContentRetriever {
         boolean zeroResults = afterFilter <= 0;
         boolean afterFilterStarved = returned > 0 && afterFilter <= 0;
         TraceStore.put("web.tavily.providerDisabled", false);
+        TraceStore.put("web.tavily.skipped", false);
+        TraceStore.put("web.tavily.skipped.reason", null);
         TraceStore.put("web.tavily.zeroResults", zeroResults);
         TraceStore.put("web.tavily.providerEmpty", providerEmpty);
         TraceStore.put("web.tavily.afterFilterStarved", afterFilterStarved);
@@ -288,12 +327,20 @@ public class TavilyWebSearchRetriever implements ContentRetriever {
         traceCommonWebProviderCounts(query, returned, afterFilter, false, null, effectiveFailureReason);
     }
 
+    private void traceSkipped(String query, int requested, String reason) {
+        traceCounts(query, requested, 0, 0, reason, false);
+        TraceStore.put("web.tavily.skipped", true);
+        TraceStore.put("web.tavily.skipped.reason", reason);
+    }
+
     private void traceException(String query, int requested, Exception error, long tookMs) {
         traceBase(query, requested, 0, 0);
         String reason = tavilyFailureReason(error);
         String finalFailureReason = SafeRedactor.traceLabelOrFallback(reason, "unknown");
         boolean cancelled = "cancelled".equals(reason);
         TraceStore.put("web.tavily.providerDisabled", false);
+        TraceStore.put("web.tavily.skipped", false);
+        TraceStore.put("web.tavily.skipped.reason", null);
         TraceStore.put("web.tavily.zeroResults", true);
         TraceStore.put("web.tavily.providerEmpty", false);
         TraceStore.put("web.tavily.afterFilterStarved", false);

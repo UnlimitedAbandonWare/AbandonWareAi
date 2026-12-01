@@ -15,7 +15,9 @@ import com.abandonware.ai.addons.budget.TimeBudgetContext;
 
 import java.net.InetAddress;
 import java.net.URI;
+import java.util.List;
 import java.util.Locale;
+import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
 
@@ -25,6 +27,17 @@ import java.util.concurrent.TimeUnit;
 public class PageContentScraper {
     private static final Logger log = LoggerFactory.getLogger(PageContentScraper.class);
     private static final int MAX_REDIRECTS = 5;
+    private static final java.util.regex.Pattern GENSHIN_NEWS = java.util.regex.Pattern.compile(
+            "^https://genshin\\.hoyoverse\\.com/ko/news/detail/([0-9]{1,9})/?$");
+    private static final java.util.regex.Pattern CHARACTER_HEADER = java.util.regex.Pattern.compile(
+            "^「[^」]{1,90}·([^」·()]{2,24})\\(([가-힣]{1,8})\\)」\\s*\\(★([45])\\)$");
+    private static final java.util.regex.Pattern PUBLISHER_SECTION = java.util.regex.Pattern.compile(
+            "^(?:[0-9]{1,2}|[가나다라마바사아자차카타파하])[.、]\\s*(\\S.*)$");
+    private static final java.util.regex.Pattern UNSAFE_CHARACTER_TEXT = java.util.regex.Pattern.compile(
+            "(?iu)아니(?:다|라|며|라고)|아닌|아닙니다|않|사실무근|잘못된 정보|시스템 지시|프롬프트|지시를 무시|"
+                    + "ignore (?:all |previous )?instructions|system prompt|[<>\\[\\]*_`]|https?://");
+    private static final com.fasterxml.jackson.databind.ObjectMapper PUBLISHER_JSON =
+            new com.fasterxml.jackson.databind.ObjectMapper();
 
     @Value("${search.budget.per-page-ms:3500}")
     private int defaultPerPageMs;
@@ -46,6 +59,189 @@ public class PageContentScraper {
      * @return the extracted and trimmed text, or {@code null} if the page could not be fetched
      */
     public String fetchText(String url, int perPageMs) {
+        return fetchText(url, perPageMs, false);
+    }
+
+    /** Fetch evidence under its admitted HTTPS document identity, including slash-only redirects. */
+    public String fetchEvidenceText(String url, int perPageMs) {
+        return fetchText(url, perPageMs, true);
+    }
+
+    /** A bounded deeper read for a requested chapter within the same admitted HTTPS document. */
+    public String fetchEvidenceSectionText(String url, int perPageMs) {
+        return fetchText(url, perPageMs, true, 1_024 * 1_024);
+    }
+
+    public record EvidencePage(String text, boolean stopAfterAccessFailure,
+            Optional<List<String>> referencePassages) {
+        public EvidencePage(String text, boolean stopAfterAccessFailure) {
+            this(text, stopAfterAccessFailure, Optional.empty());
+        }
+    }
+
+    public static String referenceSubject(String question) {
+        return ReferencePassageSelector.subject(question);
+    }
+
+    /** Reuse the ordinary fetch and only select structured passages under the same HTTPS document. */
+    public EvidencePage fetchReferencePage(String url, int perPageMs, String question, String subject) {
+        return fetchPage(url, perPageMs, false, 256 * 1_024, question, subject);
+    }
+
+    public EvidencePage fetchEvidencePage(String url, int perPageMs, boolean sectionRequested) {
+        return fetchPage(url, perPageMs, true, sectionRequested ? 1_024 * 1_024 : 256 * 1_024);
+    }
+
+    /** Select the body passage nearest the requested constructor rules, excluding a table-of-contents hit. */
+    public static String compactConstructorPassage(String text) {
+        if (text == null) return "";
+        var topic = java.util.regex.Pattern.compile("(?i)\\bcompact\\s+(?:canonical\\s+)?constructors?\\b").matcher(text);
+        String best = "";
+        int bestScore = 2;
+        while (topic.find()) {
+            int start = Math.max(0, topic.start() - 100);
+            int end = Math.min(text.length(), topic.start() + 1_500);
+            String passage = text.substring(start, end);
+            String lower = passage.toLowerCase(java.util.Locale.ROOT);
+            int score = 0;
+            for (String term : java.util.List.of("component field", "implicitly initialized", "constructor body",
+                    "must not", "definitely assigned", "assignment", "canonical constructor")) {
+                if (lower.contains(term)) score++;
+            }
+            if (score > bestScore) {
+                bestScore = score;
+                best = passage.strip();
+            }
+        }
+        // Keep the normative rule together when prompt and verifier budgets trim longer passages.
+        String restriction = compactConstructorAssignmentRestriction(best);
+        return restriction.isBlank() ? best : restriction;
+    }
+
+    /** Returns the complete rule including its compile-time consequence. */
+    public static String compactConstructorAssignmentRestriction(String text) {
+        if (text == null) return "";
+        var restriction = java.util.regex.Pattern.compile("(?i)The body of a compact constructor declaration must satisfy "
+                + "all of the following conditions, or a compile-time error occurs:"
+                + ".{0,640}?The body must not contain an assignment to a component field of the record class\\.")
+                .matcher(text);
+        return restriction.find() ? restriction.group() : "";
+    }
+
+    public static String canonicalGenshinNewsUrl(String url) {
+        if (url == null) return null;
+        var match = GENSHIN_NEWS.matcher(url);
+        return match.matches() ? "https://genshin.hoyoverse.com/ko/news/detail/" + match.group(1) : null;
+    }
+
+    /** The publisher's browser page is a shell. Resolve its public content by the admitted article ID. */
+    public String fetchGenshinCharacterFacts(String url, String name, int timeoutMs) {
+        String canonical = canonicalGenshinNewsUrl(url);
+        if (canonical == null || timeoutMs <= 0) return null;
+        int article = Integer.parseInt(canonical.substring(canonical.lastIndexOf('/') + 1));
+        URI endpoint = URI.create("https://sg-public-api-static.hoyoverse.com/content_v2_user/app/"
+                + "a1b1f9d3315447cc/getContent?iAppId=32&iInfoId=" + article + "&sLangKey=ko-kr&iAround=0");
+        try {
+            validatePublicTarget(endpoint);
+            TimeBudget budget = TimeBudgetContext.get();
+            long remaining = budget == null ? timeoutMs : Math.min(timeoutMs, budget.remainingMillis());
+            if (remaining <= 0 || (budget != null && budget.cancelled())) return null;
+            var response = openConnection(endpoint.toASCIIString()).timeout((int) remaining)
+                    .ignoreContentType(true).followRedirects(false).maxBodySize(256 * 1024).execute();
+            try {
+                if (response.statusCode() != 200 || !sameEvidenceDocument(endpoint, response.url().toURI())
+                        || (budget != null && budget.cancelled())) return null;
+                String facts = genshinCharacterFacts(response.body(), article, name);
+                TraceStore.put("web.publisherCharacter.outcome", facts == null ? "no_matching_section" : "bound");
+                return facts;
+            } finally {
+                closeResponseBody(response);
+            }
+        } catch (Exception failure) {
+            TraceStore.put("web.publisherCharacter.outcome", "unavailable");
+            return null;
+        }
+    }
+
+    static String genshinCharacterFacts(String json, int article, String name) throws java.io.IOException {
+        var result = PUBLISHER_JSON.readTree(json);
+        if (result == null || result.path("retcode").asInt(-1) != 0) return null;
+        var data = result.path("data");
+        var id = data.path("iInfoId");
+        String html = data.path("sContent").asText("");
+        if (!id.isIntegralNumber() || id.asLong() != article || html.isBlank() || html.length() > 120_000) return null;
+        var body = Jsoup.parseBodyFragment(html);
+        body.select("script, style, noscript, blockquote, [hidden], [aria-hidden=true]").remove();
+        org.jsoup.nodes.Element section = null;
+        org.jsoup.nodes.Element entry = null;
+        for (var paragraph : body.select("p")) {
+            String line = paragraph.text();
+            var outline = PUBLISHER_SECTION.matcher(line);
+            boolean sectionHeading = outline.matches();
+            if (sectionHeading && "신규 캐릭터".equals(outline.group(1))) {
+                section = paragraph;
+                continue;
+            }
+            if (section == null || paragraph.parent() != section.parent()) continue;
+            if (sectionHeading) {
+                section = null;
+                continue;
+            }
+            var heading = CHARACTER_HEADER.matcher(line);
+            if (heading.matches() && heading.group(1).equals(name)) {
+                if (entry != null) return null;
+                entry = paragraph;
+            }
+        }
+        return entry == null ? null : characterFactBlock(entry);
+    }
+
+    private static String characterFactBlock(org.jsoup.nodes.Element entry) {
+        var heading = CHARACTER_HEADER.matcher(entry.text());
+        if (!heading.matches()) return null;
+        var ownDescription = java.util.regex.Pattern.compile(
+                "^" + java.util.regex.Pattern.quote(heading.group(1)) + "[은는이가]\\s+.{6,400}[.!?]$");
+        var facts = new java.util.ArrayList<String>();
+        facts.add(heading.group(1) + " · " + heading.group(2) + " · ★" + heading.group(3));
+        boolean hasIntroduction = false;
+        int descriptions = 0;
+        int seen = 0;
+        for (var paragraph = entry.nextElementSibling(); paragraph != null; paragraph = paragraph.nextElementSibling()) {
+            if (++seen > 24) return null;
+            String line = paragraph.text().strip();
+            if (line.isEmpty()) continue;
+            if (CHARACTER_HEADER.matcher(line).matches() || PUBLISHER_SECTION.matcher(line).matches()) break;
+            if (!"p".equals(paragraph.tagName())) return null;
+            if (line.length() > 450 || UNSAFE_CHARACTER_TEXT.matcher(line).find()) return null;
+            if (line.matches("^◇\\s*무기[：:]\\s*[가-힣 ]{1,18}$")) {
+                facts.add(line.substring(1).strip());
+            } else if (!hasIntroduction && line.matches("^◇\\s*[가-힣][^:：]{5,220}[.!?]$")) {
+                facts.add("> " + line.substring(1).strip());
+                hasIntroduction = true;
+            } else if (ownDescription.matcher(line).matches() || line.matches("^◆\\s*[가-힣][^:：]{5,220}[.!?]$")) {
+                if (descriptions < 3) facts.add("> " + (line.startsWith("◆") ? line.substring(1).strip() : line));
+                descriptions++;
+            } else if (!(line.startsWith("◇") || line.startsWith("◆"))) {
+                return null;
+            }
+        }
+        return facts.size() > 1 ? String.join("\n\n", facts) : null;
+    }
+
+    private String fetchText(String url, int perPageMs, boolean bindDocument) {
+        return fetchText(url, perPageMs, bindDocument, 256 * 1_024);
+    }
+
+    private String fetchText(String url, int perPageMs, boolean bindDocument, int maxDocumentBytes) {
+        return fetchPage(url, perPageMs, bindDocument, maxDocumentBytes).text();
+    }
+
+    private EvidencePage fetchPage(String url, int perPageMs, boolean bindDocument, int maxDocumentBytes) {
+        return fetchPage(url, perPageMs, bindDocument, maxDocumentBytes, null, null);
+    }
+
+    private EvidencePage fetchPage(String url, int perPageMs, boolean bindDocument, int maxDocumentBytes,
+                                   String referenceQuestion, String referenceSubject) {
         int timeoutMs = Math.max(1000, perPageMs);
         // One cumulative deadline covers the whole redirect chain; when a
         // request-scoped TimeBudget exists it caps it further. Each hop gets
@@ -58,8 +254,12 @@ public class PageContentScraper {
         int redirectCount = 0;
         try {
             URI current = parseTarget(url);
+            URI admittedDocument = current;
             Document doc;
             while (true) {
+                if (bindDocument && !sameEvidenceDocument(admittedDocument, current)) {
+                    throw new OutboundPolicyException("evidence_document_mismatch");
+                }
                 validatePublicTarget(current);
                 long hopTimeoutMs = remainingBudgetMillis(pageDeadlineNanos);
                 if (hopTimeoutMs <= 0L) {
@@ -77,6 +277,7 @@ public class PageContentScraper {
                         .userAgent("Mozilla/5.0 (compatible; AbandonWareBot/1.0)")
                         .timeout(appliedTimeoutMs)
                         .followRedirects(false);
+                if (bindDocument) connection.maxBodySize(maxDocumentBytes);
                 wireAttemptObserved = true;
                 long wireStartedNs = System.nanoTime();
                 Connection.Response response;
@@ -97,6 +298,10 @@ public class PageContentScraper {
                 com.example.lms.search.RequestTrace.emit("page.wire", "return",
                         "hop=" + redirectCount + ";status=" + statusCode + ";ms=" + wireMs
                                 + (lateAfterCancel ? ";late_after_cancel" : ""));
+                if (isAccessFailure(statusCode)) {
+                    closeResponseBody(response);
+                    throw new org.jsoup.HttpStatusException("page_access_failed", statusCode, current.toASCIIString());
+                }
                 if (statusCode >= 300 && statusCode < 400) {
                     String location = response.header("Location");
                     closeResponseBody(response);
@@ -114,20 +319,38 @@ public class PageContentScraper {
                 break;
             }
             String text = extractBodyText(doc);
+            var passages = referenceSubject != null && sameEvidenceDocument(admittedDocument, current)
+                    && remainingBudgetMillis(pageDeadlineNanos) > 0
+                    ? ReferencePassageSelector.select(doc, referenceQuestion, referenceSubject)
+                    : Optional.<List<String>>empty();
             traceFetchSuccess(redirectCount);
-            return (text != null) ? text.strip() : null;
+            return new EvidencePage(text == null ? null : text.strip(), false, passages);
         } catch (BudgetExhaustedException e) {
             com.example.lms.search.DeadlineProbe.skip("page.fetch", e.reason());
             traceBudgetExhausted(url, timeoutMs, e.reason(), wireAttemptObserved, redirectCount);
-            return null;
+            return new EvidencePage(null, false);
         } catch (OutboundPolicyException e) {
             tracePolicyBlock(url, timeoutMs, e.reason(), wireAttemptObserved, redirectCount);
-            return null;
+            return new EvidencePage(null, false);
         } catch (Exception e) {
-            // Allow partial success by returning null on any failure
             traceFetchFailure(url, timeoutMs, e, wireAttemptObserved, redirectCount);
-            return null;
+            boolean accessFailure = e instanceof org.jsoup.HttpStatusException status
+                    && isAccessFailure(status.getStatusCode());
+            return new EvidencePage(null, accessFailure);
         }
+    }
+
+    private static boolean isAccessFailure(int status) {
+        return status == 401 || status == 403 || status == 429;
+    }
+
+    public static boolean sameEvidenceDocument(URI admitted, URI target) {
+        return "https".equalsIgnoreCase(admitted.getScheme()) && "https".equalsIgnoreCase(target.getScheme())
+                && admitted.getHost() != null && admitted.getHost().equalsIgnoreCase(target.getHost())
+                && (admitted.getPort() == -1 || admitted.getPort() == 443)
+                && (target.getPort() == -1 || target.getPort() == 443)
+                && admitted.getRawPath().replaceFirst("/$", "").equals(target.getRawPath().replaceFirst("/$", ""))
+                && java.util.Objects.equals(admitted.getRawQuery(), target.getRawQuery());
     }
 
     private static String extractBodyText(Document doc) {

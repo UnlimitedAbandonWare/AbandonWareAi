@@ -230,6 +230,10 @@ public class LangChainRAGService {
         final java.util.concurrent.atomic.AtomicInteger errors = new java.util.concurrent.atomic.AtomicInteger();
         volatile boolean unconfirmed;
         void finish(int raw, int kept, String failureClass) {
+            finish(raw, kept, failureClass, null);
+        }
+
+        void finish(int raw, int kept, String failureClass, String skipReason) {
             int attempted = attempts.get(), received = responses.get();
             String outcome = attempted == 0 ? "NOT_RUN"
                     : errors.get() > 0 && received == 0 ? "ERROR"
@@ -240,6 +244,7 @@ public class LangChainRAGService {
             row.put("outcome", outcome);
             row.put("storeAttempts", attempted);
             row.put("storeResponses", received);
+            if ("NOT_RUN".equals(outcome) && skipReason != null) row.put("skipReason", skipReason);
             if (java.util.Set.of("OK", "ZERO", "FILTER_ZERO").contains(outcome)) {
                 row.put("rawMatchCount", Math.max(0, raw));
                 row.put("keptCount", Math.max(0, kept));
@@ -253,6 +258,11 @@ public class LangChainRAGService {
                 return List.copyOf(rows);
             });
         }
+    }
+
+    /** Records the workflow's decision before a vector retriever was acquired. */
+    public static void observeVectorSkip(String reason) {
+        new VectorRetrievalObservation().finish(0, 0, "none", reason);
     }
 
     private EmbeddingSearchResult<TextSegment> observedVectorSearch(
@@ -439,7 +449,7 @@ public class LangChainRAGService {
 
                 Map<String, Object> meta = toMetaMap(q);
                 int k = resolveTopK(meta, 5);
-                double minScore = resolveMinScore(meta, 0.6);
+                double minScore = resolveMinScore(meta, DEFAULT_VECTOR_MIN_SCORE);
                 String sid = Objects.toString(meta.get(META_SID), "").trim();
                 int poolK = (vectorPoisonGuard != null) ? Math.min(30, Math.max(k, k * 4)) : k;
                 traceVectorRetrievalStart(k, poolK, minScore);
@@ -610,7 +620,8 @@ public class LangChainRAGService {
         // Keep the pool bounded to avoid big remote fetches in worst-case.
         maxResults = Math.min(maxResults, 64);
 
-        double requestMinScore = (minScore > 0 && minScore <= 1.0) ? minScore : DEFAULT_VECTOR_MIN_SCORE;
+        double domainMinScore = (minScore > 0 && minScore <= 1.0) ? minScore : DEFAULT_VECTOR_MIN_SCORE;
+        double requestMinScore = Math.max(domainMinScore, resolveMinScore(toMetaMap(query), domainMinScore));
 
         try {
             Embedding queryEmbedding = embeddingModel.embed(query.text()).content();
@@ -1297,7 +1308,7 @@ public class LangChainRAGService {
             EmbeddingSearchRequest request = EmbeddingSearchRequest.builder()
                     .queryEmbedding(emb)
                     .maxResults(poolK)
-                    .minScore(0.6) // 유사도 임계값
+                    .minScore(DEFAULT_VECTOR_MIN_SCORE)
                     .filter(filter)
                     .build();
 
@@ -1318,7 +1329,7 @@ public class LangChainRAGService {
                 EmbeddingSearchRequest relaxedRequest = EmbeddingSearchRequest.builder()
                         .queryEmbedding(emb)
                         .maxResults(poolK)
-                        .minScore(0.6)
+                        .minScore(DEFAULT_VECTOR_MIN_SCORE)
                         .filter(relaxed)
                         .build();
                 EmbeddingSearchResult<TextSegment> relaxedResult = embeddingStore.search(relaxedRequest);

@@ -61,6 +61,9 @@ public class BiEncoderReranker implements CrossEncoderReranker {
     @Value("${rerank.api.endpoint:https://api.cohere.com/v2/rerank}")
     private String apiEndpoint = "https://api.cohere.com/v2/rerank";
     @Value("${rerank.api.timeout-ms:1200}") private long apiTimeoutMs = 1200;
+    @Value("${rerank.score-cutoff.local:0.0}") private double localScoreCutoff = 0.0;
+    @Value("${rerank.score-cutoff.api:0.1}") private double apiScoreCutoff = 0.1;
+    @Value("${rerank.local.min-budget-ms:30}") private long localMinBudgetMs = 30;
     @Autowired(required = false) private LegacyLexicalReranker lexicalReranker;
     private final AtomicInteger apiCalls = new AtomicInteger();
     private final AtomicInteger terminalApiStatus = new AtomicInteger();
@@ -104,11 +107,22 @@ public class BiEncoderReranker implements CrossEncoderReranker {
             return apiResult;
         }
         try {
+            // Snapshot candidates up-front so budget fallbacks can reuse it.
+            List<Content> snapshot = new ArrayList<>(candidates);
+            var budget = TimeBudgetContext.get();
+            if (budget != null && budget.remainingMillis() < Math.max(1, localMinBudgetMs)) {
+                TraceStore.put("rerank.local.skipReason", budget.expired() ? "budget_exhausted" : "budget_low");
+                TraceStore.append("rerank.skip", "local:budget");
+                return heuristic(query, snapshot, k);
+            }
             // Compute query embedding
             float[] qv = embeddingModel.embed(TextSegment.from(query)).content().vector();
+            if (budget != null && budget.remainingMillis() < Math.max(1, localMinBudgetMs)) {
+                TraceStore.put("rerank.local.skipReason", "budget_low_after_query_embed");
+                TraceStore.append("rerank.skip", "local:budget_post_query");
+                return heuristic(query, snapshot, k);
+            }
             int n = candidates.size();
-            // Snapshot and embed documents
-            List<Content> snapshot = new ArrayList<>(candidates);
             List<TextSegment> segments = new ArrayList<>(n);
             for (Content c : snapshot) {
                 if (c.textSegment() != null) {
@@ -130,10 +144,20 @@ public class BiEncoderReranker implements CrossEncoderReranker {
                 scored.add(new Scored(i, sim));
             }
             scored.sort(Comparator.comparingDouble((Scored s) -> s.score).reversed());
+            double cutoff = resolveCutoff("rerank.score-cutoff.local", localScoreCutoff, -1.0, 1.0);
             List<Content> result = new ArrayList<>(k);
-            for (int i = 0; i < k; i++) {
-                result.add(snapshot.get(scored.get(i).idx));
+            int dropped = 0;
+            for (Scored s : scored) {
+                if (result.size() >= k) break;
+                if (!(s.score >= cutoff)) { dropped++; continue; }
+                result.add(snapshot.get(s.idx));
             }
+            if (result.isEmpty() && !scored.isEmpty()) {
+                result.add(snapshot.get(scored.get(0).idx));
+                TraceStore.put("rerank.cutoff.floorKept", true);
+            }
+            TraceStore.put("rerank.cutoff.value", cutoff);
+            TraceStore.put("rerank.cutoff.dropped", dropped);
             TraceStore.put("rerank.chain.backend", "local");
             return result;
         } catch (CancellationException cancelled) {
@@ -189,8 +213,11 @@ public class BiEncoderReranker implements CrossEncoderReranker {
             if (status != 200) return apiUnavailable("http_failure");
             var results = JSON.readTree(response.body()).path("results");
             if (!results.isArray() || results.size() != k) return apiUnavailable("invalid_response");
+            double cutoff = resolveCutoff("rerank.score-cutoff.api", apiScoreCutoff, 0.0, 1.0);
             List<Content> ranked = new ArrayList<>(k);
             HashSet<Integer> seen = new HashSet<>();
+            int dropped = 0;
+            int floorIdx = -1;
             for (var row : results) {
                 var index = row.path("index");
                 var relevance = row.path("relevance_score");
@@ -199,8 +226,16 @@ public class BiEncoderReranker implements CrossEncoderReranker {
                 if (!index.isIntegralNumber() || !index.canConvertToInt() || idx < 0 || idx >= candidates.size()
                         || !seen.add(idx) || !relevance.isNumber() || !Double.isFinite(score) || score < 0 || score > 1)
                     return apiUnavailable("invalid_response");
+                if (floorIdx < 0) floorIdx = idx;
+                if (score < cutoff) { dropped++; continue; }
                 ranked.add(candidates.get(idx));
             }
+            if (ranked.isEmpty() && floorIdx >= 0) {
+                ranked.add(candidates.get(floorIdx));
+                TraceStore.put("rerank.cutoff.floorKept", true);
+            }
+            TraceStore.put("rerank.cutoff.value", cutoff);
+            TraceStore.put("rerank.cutoff.dropped", dropped);
             TraceStore.put("rerank.api.disabledReason", "none");
             return ranked;
         } catch (InterruptedException interrupted) {
@@ -218,10 +253,30 @@ public class BiEncoderReranker implements CrossEncoderReranker {
         return null;
     }
 
+    /**
+     * Resolves an effective score cutoff. A DB-tunable hyperparameter value
+     * overrides the configured property default; non-finite or missing values
+     * fall back to the default, clamped to [lo, hi]. The lowest admissible
+     * value disables filtering for that backend's score range.
+     */
+    private double resolveCutoff(String hyperKey, double configuredDefault, double lo, double hi) {
+        double v = configuredDefault;
+        try {
+            if (hyperparameters != null) {
+                double db = hyperparameters.getDouble(hyperKey, Double.NaN);
+                if (Double.isFinite(db)) v = db;
+            }
+        } catch (RuntimeException resolveFailure) {
+            traceSuppressed("cutoff.resolve", resolveFailure);
+        }
+        if (!Double.isFinite(v)) v = lo;
+        return Math.max(lo, Math.min(hi, v));
+    }
+
     private List<Content> heuristic(String query, List<Content> candidates, int k) {
         if (lexicalReranker != null) {
             try {
-                List<Content> ranked = lexicalReranker.rerank(query, candidates, k);
+                List<Content> ranked = lexicalReranker.rerankFallback(candidates, k);
                 if (ranked != null && ranked.size() == k) {
                     TraceStore.put("rerank.chain.backend", "heuristic");
                     return ranked;

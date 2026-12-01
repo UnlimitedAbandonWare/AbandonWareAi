@@ -7,9 +7,12 @@ import org.slf4j.LoggerFactory;
 import java.text.Normalizer;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import com.example.lms.rag.model.QueryDomain;
 import java.util.Locale;
 import java.util.stream.Collectors;
+import java.util.regex.Pattern;
 import org.springframework.beans.factory.annotation.Autowired;
 import com.example.lms.guard.GuardProfile;
 import com.example.lms.guard.GuardProfileProps;
@@ -90,6 +93,17 @@ public boolean hasSufficientCoverage(String question,
                                      List<String> memoryLines,
                                      List<String> kbLines,
                                      boolean isFollowUp) {
+    return hasSufficientCoverage(question, ragLines, memoryLines, kbLines, isFollowUp, Map.of());
+}
+
+/** Used by promotion after the caller has constrained the corpus to one explicit WEB source. */
+public boolean hasSufficientExplicitWebCoverage(String anchors, List<String> passageLines,
+                                                Map<String, Pattern> alternates) {
+    return hasSufficientCoverage(anchors, List.of(), List.of(), passageLines, false, alternates);
+}
+
+private boolean hasSufficientCoverage(String question, List<String> ragLines, List<String> memoryLines,
+                                      List<String> kbLines, boolean isFollowUp, Map<String, Pattern> webAlternates) {
     if (question == null || question.isBlank()) {
         return false;
     }
@@ -97,9 +111,13 @@ public boolean hasSufficientCoverage(String question,
     if (questionTokens.length == 0) {
         return false;
     }
-    double ragCoverage = calculateCoverage(questionTokens, ragLines);
-    double memoryCoverage = calculateCoverage(questionTokens, normalizeMemoryLines(memoryLines)) * memoryWeight;
-    double kbCoverage = calculateCoverage(questionTokens, kbLines) * kbWeight;
+    if (!webAlternates.isEmpty() && Arrays.stream(questionTokens)
+            .anyMatch(token -> webAlternates.values().stream().anyMatch(alias -> alias.matcher(token).matches()))) {
+        return false;
+    }
+    double ragCoverage = calculateCoverage(questionTokens, ragLines, Map.of());
+    double memoryCoverage = calculateCoverage(questionTokens, normalizeMemoryLines(memoryLines), Map.of()) * memoryWeight;
+    double kbCoverage = calculateCoverage(questionTokens, kbLines, webAlternates) * kbWeight;
     // Do not treat repeated or split fragments across channels as independent support.
     double combinedCoverage = Math.max(ragCoverage, Math.max(memoryCoverage, kbCoverage));
     int ragCount = safeSize(ragLines);
@@ -121,7 +139,7 @@ public boolean hasSufficientCoverage(String question,
         return false;
     }
     // 2) PROFILE_FREE(무메모리 Pro 잼미니) → 증거 1개만 있어도 무조건 통과
-    if (profile == GuardProfile.PROFILE_FREE) {
+    if (profile == GuardProfile.PROFILE_FREE && webAlternates.isEmpty()) {
         if (combinedCoverage == 0.0) {
             log.info("[EVIDENCE_GATE] FREE profile: coverage=0 but evidence exists → soft allow.");
         }
@@ -174,11 +192,21 @@ public boolean hasSufficientCoverage(String question,
         if (cleanedText.isEmpty()) {
             return new String[0];
         }
-        return Arrays.stream(cleanedText.split("\\s+"))
+        String[] raw = Arrays.stream(cleanedText.split("\\s+"))
                 .filter(word -> word.length() >= 2)
                 .distinct()
                 .toArray(String[]::new);
+        String[] substantive = Arrays.stream(raw)
+                .filter(word -> !QUESTION_STOPWORDS.contains(stripKoreanParticles(word)))
+                .toArray(String[]::new);
+        return substantive.length > 0 ? substantive : raw;
     }
+
+    private static final java.util.Set<String> QUESTION_STOPWORDS = java.util.Set.of(
+            "누구", "누구냐", "누구야", "누구인가", "누구인가요", "누가", "무엇", "뭐야", "뭐냐",
+            "어디", "언제", "어떻게", "어떤", "얼마", "얼마나", "알려줘", "설명해줘",
+            "추천해줘", "비교해줘", "말해줘", "알려", "설명", "추천", "비교", "좋은", "괜찮은"
+    );
 
     /**
      * 질문 토큰이 증거 라인들에서 얼마나 커버되는지 비율(0.0 ~ 1.0)을 계산합니다.
@@ -225,10 +253,94 @@ public boolean hasSufficientCoverage(String question,
 
         // 3. 비한글 (영어/숫자) - 기존 로직 유지
         if (qToken.length() >= 2 && docToken.length() >= 2) {
-            return qToken.contains(docToken) || docToken.contains(qToken);
+            if (qToken.contains(docToken) || docToken.contains(qToken)) {
+                return true;
+            }
+            return matchesHangulLatinTransliteration(qToken, docToken);
         }
 
-        return false;
+        return matchesHangulLatinTransliteration(qToken, docToken);
+    }
+
+    /**
+     * Phonetic Hangul-to-Latin whole-token transliteration match for loanwords and
+     * entities (e.g., 카프카/kafka, 리액트/react, 코덱스/codex, 스텔라이브/stellive, 헤비/hebi).
+     */
+    public static boolean matchesHangulLatinTransliteration(String left, String right) {
+        if (left == null || right == null) {
+            return false;
+        }
+        String a = normalizeText(left).toLowerCase(Locale.ROOT);
+        String b = normalizeText(right).toLowerCase(Locale.ROOT);
+        String hangul;
+        String latin;
+        if (isHangulOnly(stripKoreanParticles(a)) && b.matches("[a-z][a-z0-9-]{2,24}")) {
+            hangul = stripKoreanParticles(a);
+            latin = b.replace("-", "");
+        } else if (isHangulOnly(stripKoreanParticles(b)) && a.matches("[a-z][a-z0-9-]{2,24}")) {
+            hangul = stripKoreanParticles(b);
+            latin = a.replace("-", "");
+        } else {
+            return false;
+        }
+        if (hangul.length() < 2 || hangul.length() > 8) {
+            return false;
+        }
+        String regex = buildHangulLatinRegex(hangul);
+        return regex != null && latin.matches(regex);
+    }
+
+    private static boolean isHangulOnly(String token) {
+        if (token == null || token.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < token.length(); i++) {
+            char c = token.charAt(i);
+            if (c < 0xAC00 || c > 0xD7A3) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static final String[] HANGUL_ONSET_LATIN = {
+        "(?:g|k|c)", "(?:kk|k|c)", "n", "(?:d|t)", "(?:tt|t)", "(?:r|l)", "m", "(?:b|p|v)", "(?:pp|p)",
+        "(?:s|sh|th|c)", "(?:ss|s)", "", "(?:j|z|g)", "(?:jj|j)", "(?:ch|j)", "(?:k|c|q|kh)",
+        "(?:t|th)", "(?:p|f|ph)", "h"
+    };
+    private static final String[] HANGUL_VOWEL_LATIN = {
+        "a", "(?:e|ae|a)", "(?:ya|ia)", "(?:ye|yae)", "(?:eo|o|u|a)", "(?:e|ea|ei|a)", "(?:yeo|eo|yo)", "(?:ye)",
+        "o", "(?:wa|oa)", "(?:wae|oe)", "(?:oe|we|oi)", "yo", "(?:u|oo|ou)", "(?:wo|uo)", "(?:we|ue)",
+        "(?:wi|ui|we|vi)", "(?:yu|u|iu)", "(?:eu|u|e|i)?", "(?:ui|eui|i|e)", "(?:i|y|ee|ea|e)"
+    };
+    private static final String[] HANGUL_CODA_LATIN = {
+        "", "(?:k|g|c|ck|x)?", "(?:k|kk)", "(?:k|ks|x)", "n", "(?:nj|n)", "(?:nh|n)", "(?:d|t)",
+        "(?:l|r|ll)?", "(?:lk|lg)", "(?:lm)", "(?:lb|lp)", "(?:ls)", "(?:lt)", "(?:lp)", "(?:lh)",
+        "(?:m|mb)", "(?:b|p|f)", "(?:bs|ps)", "(?:s|t|ss|sh)?", "(?:ss|s)", "ng", "(?:j|t)", "(?:ch|t)",
+        "(?:k|c)", "(?:t|th)", "(?:p|f)", ""
+    };
+
+    private static String buildHangulLatinRegex(String hangul) {
+        StringBuilder sb = new StringBuilder("^");
+        int prevCoda = -1;
+        for (int i = 0; i < hangul.length(); i++) {
+            int code = hangul.charAt(i) - 0xAC00;
+            int onset = code / (21 * 28);
+            int vowel = (code % (21 * 28)) / 28;
+            int coda = code % 28;
+            String onsetPattern = HANGUL_ONSET_LATIN[onset];
+            // After a ㄱ/ㅋ coda (e.g. 코덱스 -> codex), a trailing ㅅ/ㅆ onset can merge into 'x'.
+            if ((prevCoda == 1 || prevCoda == 2 || prevCoda == 24) && (onset == 9 || onset == 10)) {
+                onsetPattern = "(?:" + onsetPattern + ")?";
+            }
+            sb.append(onsetPattern);
+            sb.append(HANGUL_VOWEL_LATIN[vowel]);
+            sb.append(HANGUL_CODA_LATIN[coda]);
+            prevCoda = coda;
+        }
+        // Optional silent English trailing 'e' or consonant doubling at end (e.g. stellive, react).
+        sb.append("e?$");
+        return sb.toString();
     }
 
 private static boolean isKorean(String s) {
@@ -282,7 +394,7 @@ private static String stripKoreanParticles(String token) {
     return token;
 }
 
-private double calculateCoverage(String[] questionTokens, List<String> evidenceLines) {
+private double calculateCoverage(String[] questionTokens, List<String> evidenceLines, Map<String, Pattern> alternates) {
     if (evidenceLines == null || evidenceLines.isEmpty() || questionTokens.length == 0) {
         return 0.0;
     }
@@ -290,6 +402,7 @@ private double calculateCoverage(String[] questionTokens, List<String> evidenceL
     // A line is the smallest source span available in this List<String> contract.
     // Require question anchors to co-occur there instead of pooling unrelated lines.
     int requiredHits = Math.min(2, questionTokens.length);
+    Set<String> groupAnchors = alternates.isEmpty() ? Set.of() : Set.of(questionTokens);
     int bestHits = 0;
     for (String line : evidenceLines) {
         if (line == null || line.isBlank()) {
@@ -301,6 +414,16 @@ private double calculateCoverage(String[] questionTokens, List<String> evidenceL
         String[] docTokens = tokenize(content);
         int hits = 0;
         for (String qToken : questionTokens) {
+            if (!groupAnchors.isEmpty()) {
+                Pattern alternate = alternates.get(qToken);
+                if ((alternate != null && alternate.matcher(content).find())
+                        || Arrays.stream(docTokens).anyMatch(token -> qToken.equals(token)
+                                || (isKorean(qToken) && !groupAnchors.contains(token)
+                                        && qToken.equals(stripKoreanParticles(token))))) {
+                    hits++;
+                }
+                continue;
+            }
             boolean matched = lowerLine.contains(qToken);
             if (!matched) {
                 for (String docToken : docTokens) {
