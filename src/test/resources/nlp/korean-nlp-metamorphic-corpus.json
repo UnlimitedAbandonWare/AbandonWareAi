@@ -1,0 +1,1866 @@
+{
+  "schemaVersion": 1,
+  "split": "corpus",
+  "cases": [
+    {
+      "id": "M01-01", "category": "punctuation", "kind": "normal",
+      "query": "나벨이 세냐, 모렉이 세냐?",
+      "group": "punctuation-1",
+      "expect": {"comparison":true,"operands":["나벨","모렉"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M01-02", "category": "punctuation", "kind": "equivalent",
+      "query": "나벨이 세냐，모렉이 세냐？",
+      "group": "punctuation-1",
+      "expect": {"comparison":true,"operands":["나벨","모렉"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M01-03", "category": "punctuation", "kind": "equivalent",
+      "query": "나벨이 세냐? 모렉이 세냐?",
+      "group": "punctuation-1",
+      "expect": {"comparison":true,"operands":["나벨","모렉"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M01-04", "category": "punctuation", "kind": "boundary",
+      "query": "나벨이 세냐\n모렉이 세냐",
+      "group": "punctuation-1",
+      "expect": {"comparison":true,"operands":["나벨","모렉"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M01-05", "category": "punctuation", "kind": "normal",
+      "query": "세도린이 세냐, 타르멜이 세냐?",
+      "group": "punctuation-2",
+      "expect": {"comparison":true,"operands":["세도린","타르멜"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M01-06", "category": "punctuation", "kind": "equivalent",
+      "query": "세도린이 세냐，타르멜이 세냐？",
+      "group": "punctuation-2",
+      "expect": {"comparison":true,"operands":["세도린","타르멜"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M01-07", "category": "punctuation", "kind": "equivalent",
+      "query": "세도린이 세냐? 타르멜이 세냐?",
+      "group": "punctuation-2",
+      "expect": {"comparison":true,"operands":["세도린","타르멜"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M01-08", "category": "punctuation", "kind": "boundary",
+      "query": "세도린이 세냐\n타르멜이 세냐",
+      "group": "punctuation-2",
+      "expect": {"comparison":true,"operands":["세도린","타르멜"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M01-09", "category": "punctuation", "kind": "normal",
+      "query": "도바룬이 세냐, 미세론이 세냐?",
+      "group": "punctuation-3",
+      "expect": {"comparison":true,"operands":["도바룬","미세론"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M01-10", "category": "punctuation", "kind": "equivalent",
+      "query": "도바룬이 세냐，미세론이 세냐？",
+      "group": "punctuation-3",
+      "expect": {"comparison":true,"operands":["도바룬","미세론"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M01-11", "category": "punctuation", "kind": "equivalent",
+      "query": "도바룬이 세냐? 미세론이 세냐?",
+      "group": "punctuation-3",
+      "expect": {"comparison":true,"operands":["도바룬","미세론"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M01-12", "category": "punctuation", "kind": "boundary",
+      "query": "도바룬이 세냐\n미세론이 세냐",
+      "group": "punctuation-3",
+      "expect": {"comparison":true,"operands":["도바룬","미세론"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M01-13", "category": "punctuation", "kind": "normal",
+      "query": "라그센이 세냐, 포델룬이 세냐?",
+      "group": "punctuation-4",
+      "expect": {"comparison":true,"operands":["라그센","포델룬"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M01-14", "category": "punctuation", "kind": "equivalent",
+      "query": "라그센이 세냐，포델룬이 세냐？",
+      "group": "punctuation-4",
+      "expect": {"comparison":true,"operands":["라그센","포델룬"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M01-15", "category": "punctuation", "kind": "equivalent",
+      "query": "라그센이 세냐? 포델룬이 세냐?",
+      "group": "punctuation-4",
+      "expect": {"comparison":true,"operands":["라그센","포델룬"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M01-16", "category": "punctuation", "kind": "boundary",
+      "query": "라그센이 세냐\n포델룬이 세냐",
+      "group": "punctuation-4",
+      "expect": {"comparison":true,"operands":["라그센","포델룬"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M01-17", "category": "punctuation", "kind": "normal",
+      "query": "사르켄이 세냐, 루미록이 세냐?",
+      "group": "punctuation-5",
+      "expect": {"comparison":true,"operands":["사르켄","루미록"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M01-18", "category": "punctuation", "kind": "equivalent",
+      "query": "사르켄이 세냐，루미록이 세냐？",
+      "group": "punctuation-5",
+      "expect": {"comparison":true,"operands":["사르켄","루미록"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M01-19", "category": "punctuation", "kind": "equivalent",
+      "query": "사르켄이 세냐? 루미록이 세냐?",
+      "group": "punctuation-5",
+      "expect": {"comparison":true,"operands":["사르켄","루미록"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M01-20", "category": "punctuation", "kind": "boundary",
+      "query": "사르켄이 세냐\n루미록이 세냐",
+      "group": "punctuation-5",
+      "expect": {"comparison":true,"operands":["사르켄","루미록"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M01-21", "category": "punctuation", "kind": "normal",
+      "query": "토르벤이 세냐, 카빌론이 세냐?",
+      "group": "punctuation-6",
+      "expect": {"comparison":true,"operands":["토르벤","카빌론"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M01-22", "category": "punctuation", "kind": "equivalent",
+      "query": "토르벤이 세냐，카빌론이 세냐？",
+      "group": "punctuation-6",
+      "expect": {"comparison":true,"operands":["토르벤","카빌론"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M01-23", "category": "punctuation", "kind": "equivalent",
+      "query": "토르벤이 세냐? 카빌론이 세냐?",
+      "group": "punctuation-6",
+      "expect": {"comparison":true,"operands":["토르벤","카빌론"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M01-24", "category": "punctuation", "kind": "boundary",
+      "query": "토르벤이 세냐\n카빌론이 세냐",
+      "group": "punctuation-6",
+      "expect": {"comparison":true,"operands":["토르벤","카빌론"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M01-25", "category": "punctuation", "kind": "normal",
+      "query": "리멘트가 세냐, 도브렌이 세냐?",
+      "expect": {"comparison":true,"operands":["리멘트","도브렌"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M01-26", "category": "punctuation", "kind": "boundary",
+      "query": "리멘트 vs. 도브렌",
+      "expect": {"comparison":true,"operands":["리멘트","도브렌"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M01-27", "category": "punctuation", "kind": "counterexample",
+      "query": "리멘트, 도브렌.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[]}
+    },
+    {
+      "id": "M01-28", "category": "punctuation", "kind": "boundary",
+      "query": " \t\n",
+      "expect": {"normalized":"","hygieneSize":0}
+    },
+    {
+      "id": "M02-01", "category": "comparatives", "kind": "normal",
+      "query": "Asterun vs Bellovar",
+      "group": "comparatives-1",
+      "expect": {"comparison":true,"operands":["Asterun","Bellovar"],"comparisonOnly":true,"condition":"","expands":true,"abstains":true}
+    },
+    {
+      "id": "M02-02", "category": "comparatives", "kind": "equivalent",
+      "query": "Asterun랑 Bellovar 중에서 누가 더 세냐?",
+      "group": "comparatives-1",
+      "expect": {"comparison":true,"operands":["Asterun","Bellovar"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M02-03", "category": "comparatives", "kind": "boundary",
+      "query": "Asterun 대 Bellovar",
+      "group": "comparatives-1",
+      "expect": {"comparison":true,"operands":["Asterun","Bellovar"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M02-04", "category": "comparatives", "kind": "counterexample",
+      "query": "Asterun의 장점 세 가지를 적어줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"expands":false}
+    },
+    {
+      "id": "M02-05", "category": "comparatives", "kind": "normal",
+      "query": "Cyradon vs Dovarel",
+      "group": "comparatives-2",
+      "expect": {"comparison":true,"operands":["Cyradon","Dovarel"],"comparisonOnly":true,"condition":"","expands":true,"abstains":true}
+    },
+    {
+      "id": "M02-06", "category": "comparatives", "kind": "equivalent",
+      "query": "Cyradon랑 Dovarel 중에서 누가 더 강해?",
+      "group": "comparatives-2",
+      "expect": {"comparison":true,"operands":["Cyradon","Dovarel"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M02-07", "category": "comparatives", "kind": "boundary",
+      "query": "Cyradon 대 Dovarel",
+      "group": "comparatives-2",
+      "expect": {"comparison":true,"operands":["Cyradon","Dovarel"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M02-08", "category": "comparatives", "kind": "counterexample",
+      "query": "Cyradon의 장점 세 가지를 적어줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"expands":false}
+    },
+    {
+      "id": "M02-09", "category": "comparatives", "kind": "normal",
+      "query": "Eridovan vs Florenik",
+      "group": "comparatives-3",
+      "expect": {"comparison":true,"operands":["Eridovan","Florenik"],"comparisonOnly":true,"condition":"","expands":true,"abstains":true}
+    },
+    {
+      "id": "M02-10", "category": "comparatives", "kind": "equivalent",
+      "query": "Eridovan랑 Florenik 중에서 누가 더 유리해?",
+      "group": "comparatives-3",
+      "expect": {"comparison":true,"operands":["Eridovan","Florenik"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M02-11", "category": "comparatives", "kind": "boundary",
+      "query": "Eridovan 대 Florenik",
+      "group": "comparatives-3",
+      "expect": {"comparison":true,"operands":["Eridovan","Florenik"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M02-12", "category": "comparatives", "kind": "counterexample",
+      "query": "Eridovan의 장점 세 가지를 적어줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"expands":false}
+    },
+    {
+      "id": "M02-13", "category": "comparatives", "kind": "normal",
+      "query": "Galvuron vs Hesperak",
+      "group": "comparatives-4",
+      "expect": {"comparison":true,"operands":["Galvuron","Hesperak"],"comparisonOnly":true,"condition":"","expands":true,"abstains":true}
+    },
+    {
+      "id": "M02-14", "category": "comparatives", "kind": "equivalent",
+      "query": "Galvuron랑 Hesperak 중에서 누가 더 좋아?",
+      "group": "comparatives-4",
+      "expect": {"comparison":true,"operands":["Galvuron","Hesperak"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M02-15", "category": "comparatives", "kind": "boundary",
+      "query": "Galvuron 대 Hesperak",
+      "group": "comparatives-4",
+      "expect": {"comparison":true,"operands":["Galvuron","Hesperak"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M02-16", "category": "comparatives", "kind": "counterexample",
+      "query": "Galvuron의 장점 세 가지를 적어줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"expands":false}
+    },
+    {
+      "id": "M02-17", "category": "comparatives", "kind": "normal",
+      "query": "Isolven vs Joravik",
+      "group": "comparatives-5",
+      "expect": {"comparison":true,"operands":["Isolven","Joravik"],"comparisonOnly":true,"condition":"","expands":true,"abstains":true}
+    },
+    {
+      "id": "M02-18", "category": "comparatives", "kind": "equivalent",
+      "query": "Isolven랑 Joravik 중에서 누가 더 나아?",
+      "group": "comparatives-5",
+      "expect": {"comparison":true,"operands":["Isolven","Joravik"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M02-19", "category": "comparatives", "kind": "boundary",
+      "query": "Isolven 대 Joravik",
+      "group": "comparatives-5",
+      "expect": {"comparison":true,"operands":["Isolven","Joravik"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M02-20", "category": "comparatives", "kind": "counterexample",
+      "query": "Isolven의 장점 세 가지를 적어줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"expands":false}
+    },
+    {
+      "id": "M02-21", "category": "comparatives", "kind": "normal",
+      "query": "Keldurin vs Lumivor",
+      "group": "comparatives-6",
+      "expect": {"comparison":true,"operands":["Keldurin","Lumivor"],"comparisonOnly":true,"condition":"","expands":true,"abstains":true}
+    },
+    {
+      "id": "M02-22", "category": "comparatives", "kind": "equivalent",
+      "query": "Keldurin랑 Lumivor 중에서 누가 더 유리해?",
+      "group": "comparatives-6",
+      "expect": {"comparison":true,"operands":["Keldurin","Lumivor"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M02-23", "category": "comparatives", "kind": "boundary",
+      "query": "Keldurin 대 Lumivor",
+      "group": "comparatives-6",
+      "expect": {"comparison":true,"operands":["Keldurin","Lumivor"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M02-24", "category": "comparatives", "kind": "counterexample",
+      "query": "Keldurin의 장점 세 가지를 적어줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"expands":false}
+    },
+    {
+      "id": "M02-25", "category": "comparatives", "kind": "normal",
+      "query": "Marveth vs Nevorin",
+      "group": "comparatives-7",
+      "expect": {"comparison":true,"operands":["Marveth","Nevorin"],"comparisonOnly":true,"condition":"","expands":true,"abstains":true}
+    },
+    {
+      "id": "M02-26", "category": "comparatives", "kind": "equivalent",
+      "query": "Marveth랑 Nevorin 중에서 누가 더 강해?",
+      "group": "comparatives-7",
+      "expect": {"comparison":true,"operands":["Marveth","Nevorin"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M02-27", "category": "comparatives", "kind": "boundary",
+      "query": "Marveth 대 Nevorin",
+      "group": "comparatives-7",
+      "expect": {"comparison":true,"operands":["Marveth","Nevorin"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M02-28", "category": "comparatives", "kind": "counterexample",
+      "query": "Marveth의 장점 세 가지를 적어줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"expands":false}
+    },
+    {
+      "id": "M03-01", "category": "colloquial-asr", "kind": "normal",
+      "query": "누젠트하고 페를론 차이좀요",
+      "group": "colloquial-asr-1",
+      "expect": {"comparison":true,"operands":["누젠트","페를론"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M03-02", "category": "colloquial-asr", "kind": "equivalent",
+      "query": "누젠트랑 페를론중머가더조음",
+      "group": "colloquial-asr-1",
+      "expect": {"comparison":true,"operands":["누젠트","페를론"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M03-03", "category": "colloquial-asr", "kind": "equivalent",
+      "query": "누젠트하고 페를론 비교좀",
+      "group": "colloquial-asr-1",
+      "expect": {"comparison":true,"operands":["누젠트","페를론"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M03-04", "category": "colloquial-asr", "kind": "boundary",
+      "query": "누젠트랑 페를론 중에 뭐가 더 나아？",
+      "group": "colloquial-asr-1",
+      "expect": {"comparison":true,"operands":["누젠트","페를론"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M03-05", "category": "colloquial-asr", "kind": "normal",
+      "query": "누젠트가 뭐임?",
+      "expect": {"comparison":false}
+    },
+    {
+      "id": "M03-06", "category": "colloquial-asr", "kind": "counterexample",
+      "query": "“누젠트랑 페를론중머가더조음”이라고 써줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"quotedOrHypothetical":true}
+    },
+    {
+      "id": "M03-07", "category": "colloquial-asr", "kind": "boundary",
+      "query": "페를론가쎄냐？",
+      "expect": {"normalizedContains":["페를론","냐?"],"comparison":false}
+    },
+    {
+      "id": "M03-08", "category": "colloquial-asr", "kind": "normal",
+      "query": "리바넷하고 솔바크 차이좀요",
+      "group": "colloquial-asr-2",
+      "expect": {"comparison":true,"operands":["리바넷","솔바크"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M03-09", "category": "colloquial-asr", "kind": "equivalent",
+      "query": "리바넷랑 솔바크중누가더셈",
+      "group": "colloquial-asr-2",
+      "expect": {"comparison":true,"operands":["리바넷","솔바크"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M03-10", "category": "colloquial-asr", "kind": "equivalent",
+      "query": "리바넷하고 솔바크 비교좀",
+      "group": "colloquial-asr-2",
+      "expect": {"comparison":true,"operands":["리바넷","솔바크"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M03-11", "category": "colloquial-asr", "kind": "boundary",
+      "query": "리바넷랑 솔바크 중에 뭐가 더 나아？",
+      "group": "colloquial-asr-2",
+      "expect": {"comparison":true,"operands":["리바넷","솔바크"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M03-12", "category": "colloquial-asr", "kind": "normal",
+      "query": "리바넷가 뭐임?",
+      "expect": {"comparison":false}
+    },
+    {
+      "id": "M03-13", "category": "colloquial-asr", "kind": "counterexample",
+      "query": "“리바넷랑 솔바크중머가더조음”이라고 써줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"quotedOrHypothetical":true}
+    },
+    {
+      "id": "M03-14", "category": "colloquial-asr", "kind": "boundary",
+      "query": "솔바크가쎄냐？",
+      "expect": {"normalizedContains":["솔바크","냐?"],"comparison":false}
+    },
+    {
+      "id": "M03-15", "category": "colloquial-asr", "kind": "normal",
+      "query": "코르멘하고 아젠트 차이좀요",
+      "group": "colloquial-asr-3",
+      "expect": {"comparison":true,"operands":["코르멘","아젠트"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M03-16", "category": "colloquial-asr", "kind": "equivalent",
+      "query": "코르멘랑 아젠트중뭐가더나음",
+      "group": "colloquial-asr-3",
+      "expect": {"comparison":true,"operands":["코르멘","아젠트"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M03-17", "category": "colloquial-asr", "kind": "equivalent",
+      "query": "코르멘하고 아젠트 비교좀",
+      "group": "colloquial-asr-3",
+      "expect": {"comparison":true,"operands":["코르멘","아젠트"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M03-18", "category": "colloquial-asr", "kind": "boundary",
+      "query": "코르멘랑 아젠트 중에 뭐가 더 나아？",
+      "group": "colloquial-asr-3",
+      "expect": {"comparison":true,"operands":["코르멘","아젠트"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M03-19", "category": "colloquial-asr", "kind": "normal",
+      "query": "코르멘가 뭐임?",
+      "expect": {"comparison":false}
+    },
+    {
+      "id": "M03-20", "category": "colloquial-asr", "kind": "counterexample",
+      "query": "“코르멘랑 아젠트중머가더조음”이라고 써줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"quotedOrHypothetical":true}
+    },
+    {
+      "id": "M03-21", "category": "colloquial-asr", "kind": "boundary",
+      "query": "아젠트가쎄냐？",
+      "expect": {"normalizedContains":["아젠트","냐?"],"comparison":false}
+    },
+    {
+      "id": "M03-22", "category": "colloquial-asr", "kind": "normal",
+      "query": "오르켈하고 비라돈 차이좀요",
+      "group": "colloquial-asr-4",
+      "expect": {"comparison":true,"operands":["오르켈","비라돈"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M03-23", "category": "colloquial-asr", "kind": "equivalent",
+      "query": "오르켈랑 비라돈중뭐가더좋음",
+      "group": "colloquial-asr-4",
+      "expect": {"comparison":true,"operands":["오르켈","비라돈"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M03-24", "category": "colloquial-asr", "kind": "equivalent",
+      "query": "오르켈하고 비라돈 비교좀",
+      "group": "colloquial-asr-4",
+      "expect": {"comparison":true,"operands":["오르켈","비라돈"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M03-25", "category": "colloquial-asr", "kind": "boundary",
+      "query": "오르켈랑 비라돈 중에 뭐가 더 나아？",
+      "group": "colloquial-asr-4",
+      "expect": {"comparison":true,"operands":["오르켈","비라돈"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M03-26", "category": "colloquial-asr", "kind": "normal",
+      "query": "오르켈가 뭐임?",
+      "expect": {"comparison":false}
+    },
+    {
+      "id": "M03-27", "category": "colloquial-asr", "kind": "counterexample",
+      "query": "“오르켈랑 비라돈중머가더조음”이라고 써줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"quotedOrHypothetical":true}
+    },
+    {
+      "id": "M03-28", "category": "colloquial-asr", "kind": "boundary",
+      "query": "비라돈가쎄냐？",
+      "expect": {"normalizedContains":["비라돈","냐?"],"comparison":false}
+    },
+    {
+      "id": "M04-01", "category": "typos-spacing-loanwords", "kind": "normal",
+      "query": "아르베크 한글 예문을 적어줘",
+      "expect": {"typoContains":["아르베크","한글"]}
+    },
+    {
+      "id": "M04-02", "category": "typos-spacing-loanwords", "kind": "equivalent",
+      "query": "아르베크 ㅎㅏ ㄴ ㄱ ㅡ ㄹ 예문을 적어줘",
+      "expect": {"typoContains":["아르베크","한글"]}
+    },
+    {
+      "id": "M04-03", "category": "typos-spacing-loanwords", "kind": "counterexample",
+      "query": "문자 그대로 “ㅎㅏ ㄴ ㄱ ㅡ ㄹ”는 아르베크 기록에 남겨줘.",
+      "expect": {"typoContains":["“ㅎㅏ ㄴ ㄱ ㅡ ㄹ”","아르베크"],"protected":["“ㅎㅏ ㄴ ㄱ ㅡ ㄹ”"]}
+    },
+    {
+      "id": "M04-04", "category": "typos-spacing-loanwords", "kind": "boundary",
+      "query": "아르베크   커넥션   설정은?",
+      "expect": {"normalizedContains":["아르베크 커넥션 설정은?"],"typoContains":["커넥션"]}
+    },
+    {
+      "id": "M04-05", "category": "typos-spacing-loanwords", "kind": "normal",
+      "query": "세리몬 환경 예문을 적어줘",
+      "expect": {"typoContains":["세리몬","환경"]}
+    },
+    {
+      "id": "M04-06", "category": "typos-spacing-loanwords", "kind": "equivalent",
+      "query": "세리몬 환경 예문을 적어줘",
+      "expect": {"typoContains":["세리몬","환경"]}
+    },
+    {
+      "id": "M04-07", "category": "typos-spacing-loanwords", "kind": "counterexample",
+      "query": "문자 그대로 “환경”는 세리몬 기록에 남겨줘.",
+      "expect": {"typoContains":["“환경”","세리몬"],"protected":["“환경”"]}
+    },
+    {
+      "id": "M04-08", "category": "typos-spacing-loanwords", "kind": "boundary",
+      "query": "세리몬   프레임워크   설정은?",
+      "expect": {"normalizedContains":["세리몬 프레임워크 설정은?"],"typoContains":["프레임워크"]}
+    },
+    {
+      "id": "M04-09", "category": "typos-spacing-loanwords", "kind": "normal",
+      "query": "코달렌 비교 예문을 적어줘",
+      "expect": {"typoContains":["코달렌","비교"]}
+    },
+    {
+      "id": "M04-10", "category": "typos-spacing-loanwords", "kind": "equivalent",
+      "query": "코달렌 비​교 예문을 적어줘",
+      "expect": {"typoContains":["코달렌","비교"]}
+    },
+    {
+      "id": "M04-11", "category": "typos-spacing-loanwords", "kind": "counterexample",
+      "query": "문자 그대로 “비​교”는 코달렌 기록에 남겨줘.",
+      "expect": {"typoContains":["“비​교”","코달렌"],"protected":["“비​교”"]}
+    },
+    {
+      "id": "M04-12", "category": "typos-spacing-loanwords", "kind": "boundary",
+      "query": "코달렌   큐레이션   설정은?",
+      "expect": {"normalizedContains":["코달렌 큐레이션 설정은?"],"typoContains":["큐레이션"]}
+    },
+    {
+      "id": "M04-13", "category": "typos-spacing-loanwords", "kind": "normal",
+      "query": "노셰른 시도 예문을 적어줘",
+      "expect": {"typoContains":["노셰른","시도"]}
+    },
+    {
+      "id": "M04-14", "category": "typos-spacing-loanwords", "kind": "equivalent",
+      "query": "노셰른 재–시도 예문을 적어줘",
+      "expect": {"typoContains":["노셰른","시도"]}
+    },
+    {
+      "id": "M04-15", "category": "typos-spacing-loanwords", "kind": "counterexample",
+      "query": "문자 그대로 “재–시도”는 노셰른 기록에 남겨줘.",
+      "expect": {"typoContains":["“재–시도”","노셰른"],"protected":["“재–시도”"]}
+    },
+    {
+      "id": "M04-16", "category": "typos-spacing-loanwords", "kind": "boundary",
+      "query": "노셰른   디버깅   설정은?",
+      "expect": {"normalizedContains":["노셰른 디버깅 설정은?"],"typoContains":["디버깅"]}
+    },
+    {
+      "id": "M04-17", "category": "typos-spacing-loanwords", "kind": "normal",
+      "query": "페란누 세냐 예문을 적어줘",
+      "expect": {"typoContains":["페란누","세냐"]}
+    },
+    {
+      "id": "M04-18", "category": "typos-spacing-loanwords", "kind": "equivalent",
+      "query": "페란누 쎄냐 예문을 적어줘",
+      "expect": {"typoContains":["페란누","세냐"]}
+    },
+    {
+      "id": "M04-19", "category": "typos-spacing-loanwords", "kind": "counterexample",
+      "query": "문자 그대로 “쎄냐”는 페란누 기록에 남겨줘.",
+      "expect": {"typoContains":["“쎄냐”","페란누"],"protected":["“쎄냐”"]}
+    },
+    {
+      "id": "M04-20", "category": "typos-spacing-loanwords", "kind": "boundary",
+      "query": "페란누   클러스터   설정은?",
+      "expect": {"normalizedContains":["페란누 클러스터 설정은?"],"typoContains":["클러스터"]}
+    },
+    {
+      "id": "M04-21", "category": "typos-spacing-loanwords", "kind": "normal",
+      "query": "로베든 뭐가 예문을 적어줘",
+      "expect": {"typoContains":["로베든","뭐가"]}
+    },
+    {
+      "id": "M04-22", "category": "typos-spacing-loanwords", "kind": "equivalent",
+      "query": "로베든 머가 예문을 적어줘",
+      "expect": {"typoContains":["로베든","뭐가"]}
+    },
+    {
+      "id": "M04-23", "category": "typos-spacing-loanwords", "kind": "counterexample",
+      "query": "문자 그대로 “머가”는 로베든 기록에 남겨줘.",
+      "expect": {"typoContains":["“머가”","로베든"],"protected":["“머가”"]}
+    },
+    {
+      "id": "M04-24", "category": "typos-spacing-loanwords", "kind": "boundary",
+      "query": "로베든   스냅샷   설정은?",
+      "expect": {"normalizedContains":["로베든 스냅샷 설정은?"],"typoContains":["스냅샷"]}
+    },
+    {
+      "id": "M04-25", "category": "typos-spacing-loanwords", "kind": "normal",
+      "query": "하르젝 감사 예문을 적어줘",
+      "expect": {"typoContains":["하르젝","감사"]}
+    },
+    {
+      "id": "M04-26", "category": "typos-spacing-loanwords", "kind": "equivalent",
+      "query": "하르젝 ㄱㅏㅁㅅㅏ 예문을 적어줘",
+      "expect": {"typoContains":["하르젝","감사"]}
+    },
+    {
+      "id": "M04-27", "category": "typos-spacing-loanwords", "kind": "counterexample",
+      "query": "문자 그대로 “ㄱㅏㅁㅅㅏ”는 하르젝 기록에 남겨줘.",
+      "expect": {"typoContains":["“ㄱㅏㅁㅅㅏ”","하르젝"],"protected":["“ㄱㅏㅁㅅㅏ”"]}
+    },
+    {
+      "id": "M04-28", "category": "typos-spacing-loanwords", "kind": "boundary",
+      "query": "하르젝   리포지토리   설정은?",
+      "expect": {"normalizedContains":["하르젝 리포지토리 설정은?"],"typoContains":["리포지토리"]}
+    },
+    {
+      "id": "M05-01", "category": "synonyms", "kind": "normal",
+      "query": "금록환하고 청염각 차이 알려줘",
+      "expect": {"comparison":true,"operands":["금록환","청염각"]}
+    },
+    {
+      "id": "M05-02", "category": "synonyms", "kind": "normal",
+      "query": "금록환의 뜻이 뭐야?",
+      "expect": {"definitional":true,"comparison":false}
+    },
+    {
+      "id": "M05-03", "category": "synonyms", "kind": "boundary",
+      "query": "금록환는 무엇인가요?",
+      "expect": {"definitional":true,"comparison":false}
+    },
+    {
+      "id": "M05-04", "category": "synonyms", "kind": "counterexample",
+      "query": "금록환의 이름을 두 번 적어줘.",
+      "expect": {"definitional":false,"comparison":false}
+    },
+    {
+      "id": "M05-05", "category": "synonyms", "kind": "normal",
+      "query": "청염각하고 백린정 비교해줘",
+      "expect": {"comparison":true,"operands":["청염각","백린정"]}
+    },
+    {
+      "id": "M05-06", "category": "synonyms", "kind": "normal",
+      "query": "청염각의 뜻이 뭐야?",
+      "expect": {"definitional":true,"comparison":false}
+    },
+    {
+      "id": "M05-07", "category": "synonyms", "kind": "boundary",
+      "query": "청염각는 무엇인가요?",
+      "expect": {"definitional":true,"comparison":false}
+    },
+    {
+      "id": "M05-08", "category": "synonyms", "kind": "counterexample",
+      "query": "청염각의 이름을 두 번 적어줘.",
+      "expect": {"definitional":false,"comparison":false}
+    },
+    {
+      "id": "M05-09", "category": "synonyms", "kind": "normal",
+      "query": "백린정하고 홍벽륜 차이점좀 알려줘",
+      "expect": {"comparison":true,"operands":["백린정","홍벽륜"]}
+    },
+    {
+      "id": "M05-10", "category": "synonyms", "kind": "normal",
+      "query": "백린정의 뜻이 뭐야?",
+      "expect": {"definitional":true,"comparison":false}
+    },
+    {
+      "id": "M05-11", "category": "synonyms", "kind": "boundary",
+      "query": "백린정는 무엇인가요?",
+      "expect": {"definitional":true,"comparison":false}
+    },
+    {
+      "id": "M05-12", "category": "synonyms", "kind": "counterexample",
+      "query": "백린정을 제목에 두 번 적어줘.",
+      "expect": {"definitional":false,"comparison":false}
+    },
+    {
+      "id": "M05-13", "category": "synonyms", "kind": "normal",
+      "query": "홍벽륜하고 수안표 비교좀요",
+      "expect": {"comparison":true,"operands":["홍벽륜","수안표"]}
+    },
+    {
+      "id": "M05-14", "category": "synonyms", "kind": "normal",
+      "query": "홍벽륜의 뜻이 뭐야?",
+      "expect": {"definitional":true,"comparison":false}
+    },
+    {
+      "id": "M05-15", "category": "synonyms", "kind": "boundary",
+      "query": "홍벽륜는 무엇인가요?",
+      "expect": {"definitional":true,"comparison":false}
+    },
+    {
+      "id": "M05-16", "category": "synonyms", "kind": "counterexample",
+      "query": "홍벽륜의 이름을 두 번 적어줘.",
+      "expect": {"definitional":false,"comparison":false}
+    },
+    {
+      "id": "M05-17", "category": "synonyms", "kind": "normal",
+      "query": "수안표하고 동해림 차이좀",
+      "expect": {"comparison":true,"operands":["수안표","동해림"]}
+    },
+    {
+      "id": "M05-18", "category": "synonyms", "kind": "normal",
+      "query": "수안표의 뜻이 뭐야?",
+      "expect": {"definitional":true,"comparison":false}
+    },
+    {
+      "id": "M05-19", "category": "synonyms", "kind": "boundary",
+      "query": "수안표는 무엇인가요?",
+      "expect": {"definitional":true,"comparison":false}
+    },
+    {
+      "id": "M05-20", "category": "synonyms", "kind": "counterexample",
+      "query": "수안표의 이름을 두 번 적어줘.",
+      "expect": {"definitional":false,"comparison":false}
+    },
+    {
+      "id": "M05-21", "category": "synonyms", "kind": "normal",
+      "query": "동해림하고 서광봉 비교좀",
+      "expect": {"comparison":true,"operands":["동해림","서광봉"]}
+    },
+    {
+      "id": "M05-22", "category": "synonyms", "kind": "normal",
+      "query": "동해림의 뜻이 뭐야?",
+      "expect": {"definitional":true,"comparison":false}
+    },
+    {
+      "id": "M05-23", "category": "synonyms", "kind": "boundary",
+      "query": "동해림는 무엇인가요?",
+      "expect": {"definitional":true,"comparison":false}
+    },
+    {
+      "id": "M05-24", "category": "synonyms", "kind": "counterexample",
+      "query": "동해림의 이름을 두 번 적어줘.",
+      "expect": {"definitional":false,"comparison":false}
+    },
+    {
+      "id": "M05-25", "category": "synonyms", "kind": "normal",
+      "query": "서광봉하고 금록환 차이를 알려줘",
+      "expect": {"comparison":true,"operands":["서광봉","금록환"]}
+    },
+    {
+      "id": "M05-26", "category": "synonyms", "kind": "normal",
+      "query": "서광봉의 뜻이 뭐야?",
+      "expect": {"definitional":true,"comparison":false}
+    },
+    {
+      "id": "M05-27", "category": "synonyms", "kind": "boundary",
+      "query": "서광봉는 무엇인가요?",
+      "expect": {"definitional":true,"comparison":false}
+    },
+    {
+      "id": "M05-28", "category": "synonyms", "kind": "counterexample",
+      "query": "서광봉의 이름을 두 번 적어줘.",
+      "expect": {"definitional":false,"comparison":false}
+    },
+    {
+      "id": "M06-01", "category": "entities-aliases", "kind": "normal",
+      "query": "V 무기는?",
+      "history": ["User: 이 대화에서는 Velantri를 V라고 부를게."],
+      "expect": {"alias":"Velantri","aliasQuery":"Velantri의 무기는?"}
+    },
+    {
+      "id": "M06-02", "category": "entities-aliases", "kind": "boundary",
+      "query": "V 무기는?",
+      "history": ["User: 이 대화에서는 Velantri를 V라고 부를게.","User: 이 대화에서는 Velkoris를 V라고 부를게.","Assistant: 이 대화에서는 Velantri를 V라고 부를게."],
+      "expect": {"alias":"Velkoris","aliasQuery":"Velkoris의 무기는?"}
+    },
+    {
+      "id": "M06-03", "category": "entities-aliases", "kind": "counterexample",
+      "query": "V 무기는?",
+      "history": ["Assistant: 이 대화에서는 Velantri를 V라고 부를게."],
+      "expect": {"alias":null}
+    },
+    {
+      "id": "M06-04", "category": "entities-aliases", "kind": "boundary",
+      "query": "V 무기는?",
+      "history": [],
+      "expect": {"alias":null}
+    },
+    {
+      "id": "M06-05", "category": "entities-aliases", "kind": "normal",
+      "query": "K 조합은?",
+      "history": ["User: 이 대화에서는 Velkoris를 K라고 부를게."],
+      "expect": {"alias":"Velkoris","aliasQuery":"Velkoris 조합은?"}
+    },
+    {
+      "id": "M06-06", "category": "entities-aliases", "kind": "boundary",
+      "query": "K 조합은?",
+      "history": ["User: 이 대화에서는 Velkoris를 K라고 부를게.","User: 이 대화에서는 Sirevor를 K라고 부를게.","Assistant: 이 대화에서는 Velkoris를 K라고 부를게."],
+      "expect": {"alias":"Sirevor","aliasQuery":"Sirevor 조합은?"}
+    },
+    {
+      "id": "M06-07", "category": "entities-aliases", "kind": "counterexample",
+      "query": "K 조합은?",
+      "history": ["Assistant: 이 대화에서는 Velkoris를 K라고 부를게."],
+      "expect": {"alias":null}
+    },
+    {
+      "id": "M06-08", "category": "entities-aliases", "kind": "boundary",
+      "query": "K 조합은?",
+      "history": [],
+      "expect": {"alias":null}
+    },
+    {
+      "id": "M06-09", "category": "entities-aliases", "kind": "normal",
+      "query": "M 시너지는?",
+      "history": ["User: 이 대화에서는 Sirevor를 M라고 부를게."],
+      "expect": {"alias":"Sirevor","aliasQuery":"Sirevor 시너지는?"}
+    },
+    {
+      "id": "M06-10", "category": "entities-aliases", "kind": "boundary",
+      "query": "M 시너지는?",
+      "history": ["User: 이 대화에서는 Sirevor를 M라고 부를게.","User: 이 대화에서는 Teldrak를 M라고 부를게.","Assistant: 이 대화에서는 Sirevor를 M라고 부를게."],
+      "expect": {"alias":"Teldrak","aliasQuery":"Teldrak 시너지는?"}
+    },
+    {
+      "id": "M06-11", "category": "entities-aliases", "kind": "counterexample",
+      "query": "M 시너지는?",
+      "history": ["Assistant: 이 대화에서는 Sirevor를 M라고 부를게."],
+      "expect": {"alias":null}
+    },
+    {
+      "id": "M06-12", "category": "entities-aliases", "kind": "boundary",
+      "query": "M 시너지는?",
+      "history": [],
+      "expect": {"alias":null}
+    },
+    {
+      "id": "M06-13", "category": "entities-aliases", "kind": "normal",
+      "query": "J 파티는?",
+      "history": ["User: 이 대화에서는 Teldrak를 J라고 부를게."],
+      "expect": {"alias":"Teldrak","aliasQuery":"Teldrak 파티는?"}
+    },
+    {
+      "id": "M06-14", "category": "entities-aliases", "kind": "boundary",
+      "query": "J 파티는?",
+      "history": ["User: 이 대화에서는 Teldrak를 J라고 부를게.","User: 이 대화에서는 Faravyn를 J라고 부를게.","Assistant: 이 대화에서는 Teldrak를 J라고 부를게."],
+      "expect": {"alias":"Faravyn","aliasQuery":"Faravyn 파티는?"}
+    },
+    {
+      "id": "M06-15", "category": "entities-aliases", "kind": "counterexample",
+      "query": "J 파티는?",
+      "history": ["Assistant: 이 대화에서는 Teldrak를 J라고 부를게."],
+      "expect": {"alias":null}
+    },
+    {
+      "id": "M06-16", "category": "entities-aliases", "kind": "boundary",
+      "query": "J 파티는?",
+      "history": [],
+      "expect": {"alias":null}
+    },
+    {
+      "id": "M06-17", "category": "entities-aliases", "kind": "normal",
+      "query": "R 시너지는?",
+      "history": ["User: 이 대화에서는 Faravyn를 R라고 부를게."],
+      "expect": {"alias":"Faravyn","aliasQuery":"Faravyn 시너지는?"}
+    },
+    {
+      "id": "M06-18", "category": "entities-aliases", "kind": "boundary",
+      "query": "R 시너지는?",
+      "history": ["User: 이 대화에서는 Faravyn를 R라고 부를게.","User: 이 대화에서는 Tavrozel를 R라고 부를게.","Assistant: 이 대화에서는 Faravyn를 R라고 부를게."],
+      "expect": {"alias":"Tavrozel","aliasQuery":"Tavrozel 시너지는?"}
+    },
+    {
+      "id": "M06-19", "category": "entities-aliases", "kind": "counterexample",
+      "query": "R 시너지는?",
+      "history": ["Assistant: 이 대화에서는 Faravyn를 R라고 부를게."],
+      "expect": {"alias":null}
+    },
+    {
+      "id": "M06-20", "category": "entities-aliases", "kind": "boundary",
+      "query": "R 시너지는?",
+      "history": [],
+      "expect": {"alias":null}
+    },
+    {
+      "id": "M06-21", "category": "entities-aliases", "kind": "normal",
+      "query": "T 조합은?",
+      "history": ["User: 이 대화에서는 Tavrozel를 T라고 부를게."],
+      "expect": {"alias":"Tavrozel","aliasQuery":"Tavrozel 조합은?"}
+    },
+    {
+      "id": "M06-22", "category": "entities-aliases", "kind": "boundary",
+      "query": "T 조합은?",
+      "history": ["User: 이 대화에서는 Tavrozel를 T라고 부를게.","User: 이 대화에서는 Brisandor를 T라고 부를게.","Assistant: 이 대화에서는 Tavrozel를 T라고 부를게."],
+      "expect": {"alias":"Brisandor","aliasQuery":"Brisandor 조합은?"}
+    },
+    {
+      "id": "M06-23", "category": "entities-aliases", "kind": "counterexample",
+      "query": "T 조합은?",
+      "history": ["Assistant: 이 대화에서는 Tavrozel를 T라고 부를게."],
+      "expect": {"alias":null}
+    },
+    {
+      "id": "M06-24", "category": "entities-aliases", "kind": "boundary",
+      "query": "T 조합은?",
+      "history": [],
+      "expect": {"alias":null}
+    },
+    {
+      "id": "M06-25", "category": "entities-aliases", "kind": "normal",
+      "query": "B 무기는?",
+      "history": ["User: 이 대화에서는 Brisandor를 B라고 부를게."],
+      "expect": {"alias":"Brisandor","aliasQuery":"Brisandor의 무기는?"}
+    },
+    {
+      "id": "M06-26", "category": "entities-aliases", "kind": "boundary",
+      "query": "B 무기는?",
+      "history": ["User: 이 대화에서는 Brisandor를 B라고 부를게.","User: 이 대화에서는 Velantri를 B라고 부를게.","Assistant: 이 대화에서는 Brisandor를 B라고 부를게."],
+      "expect": {"alias":"Velantri","aliasQuery":"Velantri의 무기는?"}
+    },
+    {
+      "id": "M06-27", "category": "entities-aliases", "kind": "counterexample",
+      "query": "B 무기는?",
+      "history": ["Assistant: 이 대화에서는 Brisandor를 B라고 부를게."],
+      "expect": {"alias":null}
+    },
+    {
+      "id": "M06-28", "category": "entities-aliases", "kind": "boundary",
+      "query": "B 무기는?",
+      "history": [],
+      "expect": {"alias":null}
+    },
+    {
+      "id": "M07-01", "category": "ko-en-mixed", "kind": "normal",
+      "query": "Norrivel versus Ordest",
+      "group": "ko-en-mixed-1",
+      "expect": {"comparison":true,"operands":["Norrivel","Ordest"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M07-02", "category": "ko-en-mixed", "kind": "equivalent",
+      "query": "Norrivel vs Ordest 중에 뭐가 더 나아?",
+      "group": "ko-en-mixed-1",
+      "expect": {"comparison":true,"operands":["Norrivel","Ordest"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M07-03", "category": "ko-en-mixed", "kind": "boundary",
+      "query": "Norrivel하고 Ordest compare",
+      "expect": {"comparison":true,"operands":["Norrivel","Ordest"]}
+    },
+    {
+      "id": "M07-04", "category": "ko-en-mixed", "kind": "counterexample",
+      "query": "“Norrivel vs Ordest”를 그대로 transcribe 해줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"quotedOrHypothetical":true}
+    },
+    {
+      "id": "M07-05", "category": "ko-en-mixed", "kind": "normal",
+      "query": "Pentarix versus Qoravel",
+      "group": "ko-en-mixed-2",
+      "expect": {"comparison":true,"operands":["Pentarix","Qoravel"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M07-06", "category": "ko-en-mixed", "kind": "equivalent",
+      "query": "Pentarix vs Qoravel 중 누가 더 강해?",
+      "group": "ko-en-mixed-2",
+      "expect": {"comparison":true,"operands":["Pentarix","Qoravel"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M07-07", "category": "ko-en-mixed", "kind": "boundary",
+      "query": "Pentarix하고 Qoravel compare",
+      "expect": {"comparison":true,"operands":["Pentarix","Qoravel"]}
+    },
+    {
+      "id": "M07-08", "category": "ko-en-mixed", "kind": "counterexample",
+      "query": "“Pentarix vs Qoravel”를 그대로 transcribe 해줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"quotedOrHypothetical":true}
+    },
+    {
+      "id": "M07-09", "category": "ko-en-mixed", "kind": "normal",
+      "query": "Rifalon versus Sedorim",
+      "group": "ko-en-mixed-3",
+      "expect": {"comparison":true,"operands":["Rifalon","Sedorim"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M07-10", "category": "ko-en-mixed", "kind": "equivalent",
+      "query": "Rifalon vs Sedorim 가운데 뭐가 더 좋아?",
+      "group": "ko-en-mixed-3",
+      "expect": {"comparison":true,"operands":["Rifalon","Sedorim"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M07-11", "category": "ko-en-mixed", "kind": "boundary",
+      "query": "Rifalon하고 Sedorim compare",
+      "expect": {"comparison":true,"operands":["Rifalon","Sedorim"]}
+    },
+    {
+      "id": "M07-12", "category": "ko-en-mixed", "kind": "counterexample",
+      "query": "“Rifalon vs Sedorim”를 그대로 transcribe 해줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"quotedOrHypothetical":true}
+    },
+    {
+      "id": "M07-13", "category": "ko-en-mixed", "kind": "normal",
+      "query": "Tavinor versus Ulvarek",
+      "group": "ko-en-mixed-4",
+      "expect": {"comparison":true,"operands":["Tavinor","Ulvarek"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M07-14", "category": "ko-en-mixed", "kind": "equivalent",
+      "query": "Tavinor vs Ulvarek 중에서 뭐가 더 유리해?",
+      "group": "ko-en-mixed-4",
+      "expect": {"comparison":true,"operands":["Tavinor","Ulvarek"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M07-15", "category": "ko-en-mixed", "kind": "boundary",
+      "query": "Tavinor하고 Ulvarek compare",
+      "expect": {"comparison":true,"operands":["Tavinor","Ulvarek"]}
+    },
+    {
+      "id": "M07-16", "category": "ko-en-mixed", "kind": "counterexample",
+      "query": "“Tavinor vs Ulvarek”를 그대로 transcribe 해줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"quotedOrHypothetical":true}
+    },
+    {
+      "id": "M07-17", "category": "ko-en-mixed", "kind": "normal",
+      "query": "Vesnora versus Wexalon",
+      "group": "ko-en-mixed-5",
+      "expect": {"comparison":true,"operands":["Vesnora","Wexalon"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M07-18", "category": "ko-en-mixed", "kind": "equivalent",
+      "query": "Vesnora vs Wexalon 중에 뭐가 더 좋아?",
+      "group": "ko-en-mixed-5",
+      "expect": {"comparison":true,"operands":["Vesnora","Wexalon"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M07-19", "category": "ko-en-mixed", "kind": "boundary",
+      "query": "Vesnora하고 Wexalon compare",
+      "expect": {"comparison":true,"operands":["Vesnora","Wexalon"]}
+    },
+    {
+      "id": "M07-20", "category": "ko-en-mixed", "kind": "counterexample",
+      "query": "“Vesnora vs Wexalon”를 그대로 transcribe 해줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"quotedOrHypothetical":true}
+    },
+    {
+      "id": "M07-21", "category": "ko-en-mixed", "kind": "normal",
+      "query": "Xandrik versus Yorbel",
+      "group": "ko-en-mixed-6",
+      "expect": {"comparison":true,"operands":["Xandrik","Yorbel"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M07-22", "category": "ko-en-mixed", "kind": "equivalent",
+      "query": "Xandrik vs Yorbel 가운데 누가 더 강해?",
+      "group": "ko-en-mixed-6",
+      "expect": {"comparison":true,"operands":["Xandrik","Yorbel"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M07-23", "category": "ko-en-mixed", "kind": "boundary",
+      "query": "Xandrik하고 Yorbel compare",
+      "expect": {"comparison":true,"operands":["Xandrik","Yorbel"]}
+    },
+    {
+      "id": "M07-24", "category": "ko-en-mixed", "kind": "counterexample",
+      "query": "“Xandrik vs Yorbel”를 그대로 transcribe 해줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"quotedOrHypothetical":true}
+    },
+    {
+      "id": "M07-25", "category": "ko-en-mixed", "kind": "normal",
+      "query": "Zivarok versus Antereon",
+      "group": "ko-en-mixed-7",
+      "expect": {"comparison":true,"operands":["Zivarok","Antereon"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M07-26", "category": "ko-en-mixed", "kind": "equivalent",
+      "query": "Zivarok vs Antereon 중에서 누가 더 유리해?",
+      "group": "ko-en-mixed-7",
+      "expect": {"comparison":true,"operands":["Zivarok","Antereon"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M07-27", "category": "ko-en-mixed", "kind": "boundary",
+      "query": "Zivarok하고 Antereon compare",
+      "expect": {"comparison":true,"operands":["Zivarok","Antereon"]}
+    },
+    {
+      "id": "M07-28", "category": "ko-en-mixed", "kind": "counterexample",
+      "query": "“Zivarok vs Antereon”를 그대로 transcribe 해줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"quotedOrHypothetical":true}
+    },
+    {
+      "id": "M08-01", "category": "compound-conditional", "kind": "normal",
+      "query": "Brivaxon vs Calarix",
+      "expect": {"comparison":true,"operands":["Brivaxon","Calarix"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M08-02", "category": "compound-conditional", "kind": "counterexample",
+      "query": "Brivaxon vs Calarix under burst load",
+      "group": "compound-conditional-1",
+      "differsFrom": "M08-01",
+      "expect": {"comparison":true,"operands":["Brivaxon","Calarix"],"condition":"under burst load","policy":"DISAMBIGUATE","abstains":true}
+    },
+    {
+      "id": "M08-03", "category": "compound-conditional", "kind": "equivalent",
+      "query": "Brivaxon vs. Calarix under burst load?",
+      "group": "compound-conditional-1",
+      "expect": {"comparison":true,"operands":["Brivaxon","Calarix"],"condition":"under burst load","policy":"DISAMBIGUATE","abstains":true}
+    },
+    {
+      "id": "M08-04", "category": "compound-conditional", "kind": "boundary",
+      "query": "Brivaxon vs Calarix 비교해줘. 별도로 Brivaxon 설명해줘.",
+      "differsFrom": "M08-01",
+      "expect": {"comparison":true,"operands":["Brivaxon","Calarix"],"comparisonOnly":false,"compound":true}
+    },
+    {
+      "id": "M08-05", "category": "compound-conditional", "kind": "normal",
+      "query": "Delforon vs Ervadel",
+      "expect": {"comparison":true,"operands":["Delforon","Ervadel"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M08-06", "category": "compound-conditional", "kind": "counterexample",
+      "query": "Delforon vs Ervadel without a relay",
+      "group": "compound-conditional-2",
+      "differsFrom": "M08-05",
+      "expect": {"comparison":true,"operands":["Delforon","Ervadel"],"condition":"without a relay","policy":"DISAMBIGUATE","abstains":true}
+    },
+    {
+      "id": "M08-07", "category": "compound-conditional", "kind": "equivalent",
+      "query": "Delforon vs. Ervadel without a relay?",
+      "group": "compound-conditional-2",
+      "expect": {"comparison":true,"operands":["Delforon","Ervadel"],"condition":"without a relay","policy":"DISAMBIGUATE","abstains":true}
+    },
+    {
+      "id": "M08-08", "category": "compound-conditional", "kind": "boundary",
+      "query": "Delforon vs Ervadel 비교해줘. 별도로 Delforon 설명해줘.",
+      "differsFrom": "M08-05",
+      "expect": {"comparison":true,"operands":["Delforon","Ervadel"],"comparisonOnly":false,"compound":true}
+    },
+    {
+      "id": "M08-09", "category": "compound-conditional", "kind": "normal",
+      "query": "Forterun vs Gavolyn",
+      "expect": {"comparison":true,"operands":["Forterun","Gavolyn"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M08-10", "category": "compound-conditional", "kind": "counterexample",
+      "query": "Forterun vs Gavolyn over slow links",
+      "group": "compound-conditional-3",
+      "differsFrom": "M08-09",
+      "expect": {"comparison":true,"operands":["Forterun","Gavolyn"],"condition":"over slow links","policy":"DISAMBIGUATE","abstains":true}
+    },
+    {
+      "id": "M08-11", "category": "compound-conditional", "kind": "equivalent",
+      "query": "Forterun vs. Gavolyn over slow links?",
+      "group": "compound-conditional-3",
+      "expect": {"comparison":true,"operands":["Forterun","Gavolyn"],"condition":"over slow links","policy":"DISAMBIGUATE","abstains":true}
+    },
+    {
+      "id": "M08-12", "category": "compound-conditional", "kind": "boundary",
+      "query": "Forterun vs Gavolyn 비교해줘. 별도로 Forterun 설명해줘.",
+      "differsFrom": "M08-09",
+      "expect": {"comparison":true,"operands":["Forterun","Gavolyn"],"comparisonOnly":false,"compound":true}
+    },
+    {
+      "id": "M08-13", "category": "compound-conditional", "kind": "normal",
+      "query": "Hiraven vs Ilvaxon",
+      "expect": {"comparison":true,"operands":["Hiraven","Ilvaxon"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M08-14", "category": "compound-conditional", "kind": "counterexample",
+      "query": "Hiraven vs Ilvaxon with a sealed valve",
+      "group": "compound-conditional-4",
+      "differsFrom": "M08-13",
+      "expect": {"comparison":true,"operands":["Hiraven","Ilvaxon"],"condition":"with a sealed valve","policy":"DISAMBIGUATE","abstains":true}
+    },
+    {
+      "id": "M08-15", "category": "compound-conditional", "kind": "equivalent",
+      "query": "Hiraven vs. Ilvaxon with a sealed valve?",
+      "group": "compound-conditional-4",
+      "expect": {"comparison":true,"operands":["Hiraven","Ilvaxon"],"condition":"with a sealed valve","policy":"DISAMBIGUATE","abstains":true}
+    },
+    {
+      "id": "M08-16", "category": "compound-conditional", "kind": "boundary",
+      "query": "Hiraven vs Ilvaxon 비교해줘. 별도로 Hiraven 설명해줘.",
+      "differsFrom": "M08-13",
+      "expect": {"comparison":true,"operands":["Hiraven","Ilvaxon"],"comparisonOnly":false,"compound":true}
+    },
+    {
+      "id": "M08-17", "category": "compound-conditional", "kind": "normal",
+      "query": "Javorel vs Kirenox",
+      "expect": {"comparison":true,"operands":["Javorel","Kirenox"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M08-18", "category": "compound-conditional", "kind": "counterexample",
+      "query": "Javorel vs Kirenox during peak traffic",
+      "group": "compound-conditional-5",
+      "differsFrom": "M08-17",
+      "expect": {"comparison":true,"operands":["Javorel","Kirenox"],"condition":"during peak traffic","policy":"DISAMBIGUATE","abstains":true}
+    },
+    {
+      "id": "M08-19", "category": "compound-conditional", "kind": "equivalent",
+      "query": "Javorel vs. Kirenox during peak traffic?",
+      "group": "compound-conditional-5",
+      "expect": {"comparison":true,"operands":["Javorel","Kirenox"],"condition":"during peak traffic","policy":"DISAMBIGUATE","abstains":true}
+    },
+    {
+      "id": "M08-20", "category": "compound-conditional", "kind": "boundary",
+      "query": "Javorel vs Kirenox 비교해줘. 별도로 Javorel 설명해줘.",
+      "differsFrom": "M08-17",
+      "expect": {"comparison":true,"operands":["Javorel","Kirenox"],"comparisonOnly":false,"compound":true}
+    },
+    {
+      "id": "M08-21", "category": "compound-conditional", "kind": "normal",
+      "query": "Lorvabel vs Mesraven",
+      "expect": {"comparison":true,"operands":["Lorvabel","Mesraven"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M08-22", "category": "compound-conditional", "kind": "counterexample",
+      "query": "Lorvabel vs Mesraven at low power",
+      "group": "compound-conditional-6",
+      "differsFrom": "M08-21",
+      "expect": {"comparison":true,"operands":["Lorvabel","Mesraven"],"condition":"at low power","policy":"DISAMBIGUATE","abstains":true}
+    },
+    {
+      "id": "M08-23", "category": "compound-conditional", "kind": "equivalent",
+      "query": "Lorvabel vs. Mesraven at low power?",
+      "group": "compound-conditional-6",
+      "expect": {"comparison":true,"operands":["Lorvabel","Mesraven"],"condition":"at low power","policy":"DISAMBIGUATE","abstains":true}
+    },
+    {
+      "id": "M08-24", "category": "compound-conditional", "kind": "boundary",
+      "query": "Lorvabel vs Mesraven 비교해줘. 별도로 Lorvabel 설명해줘.",
+      "differsFrom": "M08-21",
+      "expect": {"comparison":true,"operands":["Lorvabel","Mesraven"],"comparisonOnly":false,"compound":true}
+    },
+    {
+      "id": "M08-25", "category": "compound-conditional", "kind": "normal",
+      "query": "Norendel vs Ovirek",
+      "expect": {"comparison":true,"operands":["Norendel","Ovirek"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "M08-26", "category": "compound-conditional", "kind": "counterexample",
+      "query": "Norendel vs Ovirek using a test harness",
+      "group": "compound-conditional-7",
+      "differsFrom": "M08-25",
+      "expect": {"comparison":true,"operands":["Norendel","Ovirek"],"condition":"using a test harness","policy":"DISAMBIGUATE","abstains":true}
+    },
+    {
+      "id": "M08-27", "category": "compound-conditional", "kind": "equivalent",
+      "query": "Norendel vs. Ovirek using a test harness?",
+      "group": "compound-conditional-7",
+      "expect": {"comparison":true,"operands":["Norendel","Ovirek"],"condition":"using a test harness","policy":"DISAMBIGUATE","abstains":true}
+    },
+    {
+      "id": "M08-28", "category": "compound-conditional", "kind": "boundary",
+      "query": "Norendel vs Ovirek 비교해줘. 별도로 Norendel 설명해줘.",
+      "differsFrom": "M08-25",
+      "expect": {"comparison":true,"operands":["Norendel","Ovirek"],"comparisonOnly":false,"compound":true}
+    },
+    {
+      "id": "M09-01", "category": "multi-turn-coreference", "kind": "normal",
+      "query": "그건 왜?",
+      "group": "multi-turn-coreference-1",
+      "history": ["User: 메르딘가 누구냐?","Assistant: 메르딘를 소개합니다.","User: 자세히 말해봐."],
+      "expect": {"followUp":true,"carry":"메르딘"}
+    },
+    {
+      "id": "M09-02", "category": "multi-turn-coreference", "kind": "equivalent",
+      "query": "구체적으로 알려 봐",
+      "group": "multi-turn-coreference-1",
+      "history": ["User: 메르딘가 누구냐?","Assistant: 메르딘를 소개합니다.","User: 자세히 말해봐."],
+      "expect": {"followUp":true,"carry":"메르딘"}
+    },
+    {
+      "id": "M09-03", "category": "multi-turn-coreference", "kind": "boundary",
+      "query": "그럼 조합은?",
+      "history": ["User: 메르딘가 누구냐?","Assistant: 메르딘를 소개합니다.","User: 자세히 말해봐.","User: 메르딘 말고 세바크","Assistant: 메르딘를 기준으로 답합니다."],
+      "expect": {"followUp":true,"carry":"세바크"}
+    },
+    {
+      "id": "M09-04", "category": "multi-turn-coreference", "kind": "counterexample",
+      "query": "다른 주제: 세바크 사용법을 정리해 주세요.",
+      "history": ["User: 메르딘가 누구냐?","Assistant: 메르딘를 소개합니다.","User: 자세히 말해봐."],
+      "expect": {"followUp":false,"topicReset":true}
+    },
+    {
+      "id": "M09-05", "category": "multi-turn-coreference", "kind": "normal",
+      "query": "그건 왜?",
+      "group": "multi-turn-coreference-2",
+      "history": ["User: 세바크가 누구냐?","Assistant: 세바크를 소개합니다.","User: 자세히 말해봐."],
+      "expect": {"followUp":true,"carry":"세바크"}
+    },
+    {
+      "id": "M09-06", "category": "multi-turn-coreference", "kind": "equivalent",
+      "query": "구체적으로 알려 봐",
+      "group": "multi-turn-coreference-2",
+      "history": ["User: 세바크가 누구냐?","Assistant: 세바크를 소개합니다.","User: 자세히 말해봐."],
+      "expect": {"followUp":true,"carry":"세바크"}
+    },
+    {
+      "id": "M09-07", "category": "multi-turn-coreference", "kind": "boundary",
+      "query": "그럼 조합은?",
+      "history": ["User: 세바크가 누구냐?","Assistant: 세바크를 소개합니다.","User: 자세히 말해봐.","User: 세바크 말고 다르몬","Assistant: 세바크를 기준으로 답합니다."],
+      "expect": {"followUp":true,"carry":"다르몬"}
+    },
+    {
+      "id": "M09-08", "category": "multi-turn-coreference", "kind": "counterexample",
+      "query": "다른 주제: 다르몬 사용법을 정리해 주세요.",
+      "history": ["User: 세바크가 누구냐?","Assistant: 세바크를 소개합니다.","User: 자세히 말해봐."],
+      "expect": {"followUp":false,"topicReset":true}
+    },
+    {
+      "id": "M09-09", "category": "multi-turn-coreference", "kind": "normal",
+      "query": "그건 왜?",
+      "group": "multi-turn-coreference-3",
+      "history": ["User: 다르몬가 누구냐?","Assistant: 다르몬를 소개합니다.","User: 자세히 말해봐."],
+      "expect": {"followUp":true,"carry":"다르몬"}
+    },
+    {
+      "id": "M09-10", "category": "multi-turn-coreference", "kind": "equivalent",
+      "query": "구체적으로 알려 봐",
+      "group": "multi-turn-coreference-3",
+      "history": ["User: 다르몬가 누구냐?","Assistant: 다르몬를 소개합니다.","User: 자세히 말해봐."],
+      "expect": {"followUp":true,"carry":"다르몬"}
+    },
+    {
+      "id": "M09-11", "category": "multi-turn-coreference", "kind": "boundary",
+      "query": "그럼 조합은?",
+      "history": ["User: 다르몬가 누구냐?","Assistant: 다르몬를 소개합니다.","User: 자세히 말해봐.","User: 다르몬 말고 벨리트","Assistant: 다르몬를 기준으로 답합니다."],
+      "expect": {"followUp":true,"carry":"벨리트"}
+    },
+    {
+      "id": "M09-12", "category": "multi-turn-coreference", "kind": "counterexample",
+      "query": "다른 주제: 벨리트 사용법을 정리해 주세요.",
+      "history": ["User: 다르몬가 누구냐?","Assistant: 다르몬를 소개합니다.","User: 자세히 말해봐."],
+      "expect": {"followUp":false,"topicReset":true}
+    },
+    {
+      "id": "M09-13", "category": "multi-turn-coreference", "kind": "normal",
+      "query": "그건 왜?",
+      "group": "multi-turn-coreference-4",
+      "history": ["User: 벨리트가 누구냐?","Assistant: 벨리트를 소개합니다.","User: 자세히 말해봐."],
+      "expect": {"followUp":true,"carry":"벨리트"}
+    },
+    {
+      "id": "M09-14", "category": "multi-turn-coreference", "kind": "equivalent",
+      "query": "구체적으로 알려 봐",
+      "group": "multi-turn-coreference-4",
+      "history": ["User: 벨리트가 누구냐?","Assistant: 벨리트를 소개합니다.","User: 자세히 말해봐."],
+      "expect": {"followUp":true,"carry":"벨리트"}
+    },
+    {
+      "id": "M09-15", "category": "multi-turn-coreference", "kind": "boundary",
+      "query": "그럼 조합은?",
+      "history": ["User: 벨리트가 누구냐?","Assistant: 벨리트를 소개합니다.","User: 자세히 말해봐.","User: 벨리트 말고 카날록","Assistant: 벨리트를 기준으로 답합니다."],
+      "expect": {"followUp":true,"carry":"카날록"}
+    },
+    {
+      "id": "M09-16", "category": "multi-turn-coreference", "kind": "counterexample",
+      "query": "다른 주제: 카날록 사용법을 정리해 주세요.",
+      "history": ["User: 벨리트가 누구냐?","Assistant: 벨리트를 소개합니다.","User: 자세히 말해봐."],
+      "expect": {"followUp":false,"topicReset":true}
+    },
+    {
+      "id": "M09-17", "category": "multi-turn-coreference", "kind": "normal",
+      "query": "그건 왜?",
+      "group": "multi-turn-coreference-5",
+      "history": ["User: 카날록가 누구냐?","Assistant: 카날록를 소개합니다.","User: 자세히 말해봐."],
+      "expect": {"followUp":true,"carry":"카날록"}
+    },
+    {
+      "id": "M09-18", "category": "multi-turn-coreference", "kind": "equivalent",
+      "query": "구체적으로 알려 봐",
+      "group": "multi-turn-coreference-5",
+      "history": ["User: 카날록가 누구냐?","Assistant: 카날록를 소개합니다.","User: 자세히 말해봐."],
+      "expect": {"followUp":true,"carry":"카날록"}
+    },
+    {
+      "id": "M09-19", "category": "multi-turn-coreference", "kind": "boundary",
+      "query": "그럼 조합은?",
+      "history": ["User: 카날록가 누구냐?","Assistant: 카날록를 소개합니다.","User: 자세히 말해봐.","User: 카날록 말고 쿠세른","Assistant: 카날록를 기준으로 답합니다."],
+      "expect": {"followUp":true,"carry":"쿠세른"}
+    },
+    {
+      "id": "M09-20", "category": "multi-turn-coreference", "kind": "counterexample",
+      "query": "다른 주제: 쿠세른 사용법을 정리해 주세요.",
+      "history": ["User: 카날록가 누구냐?","Assistant: 카날록를 소개합니다.","User: 자세히 말해봐."],
+      "expect": {"followUp":false,"topicReset":true}
+    },
+    {
+      "id": "M09-21", "category": "multi-turn-coreference", "kind": "normal",
+      "query": "그건 왜?",
+      "group": "multi-turn-coreference-6",
+      "history": ["User: 쿠세른가 누구냐?","Assistant: 쿠세른를 소개합니다.","User: 자세히 말해봐."],
+      "expect": {"followUp":true,"carry":"쿠세른"}
+    },
+    {
+      "id": "M09-22", "category": "multi-turn-coreference", "kind": "equivalent",
+      "query": "구체적으로 알려 봐",
+      "group": "multi-turn-coreference-6",
+      "history": ["User: 쿠세른가 누구냐?","Assistant: 쿠세른를 소개합니다.","User: 자세히 말해봐."],
+      "expect": {"followUp":true,"carry":"쿠세른"}
+    },
+    {
+      "id": "M09-23", "category": "multi-turn-coreference", "kind": "boundary",
+      "query": "그럼 조합은?",
+      "history": ["User: 쿠세른가 누구냐?","Assistant: 쿠세른를 소개합니다.","User: 자세히 말해봐.","User: 쿠세른 말고 베오릭","Assistant: 쿠세른를 기준으로 답합니다."],
+      "expect": {"followUp":true,"carry":"베오릭"}
+    },
+    {
+      "id": "M09-24", "category": "multi-turn-coreference", "kind": "counterexample",
+      "query": "다른 주제: 베오릭 사용법을 정리해 주세요.",
+      "history": ["User: 쿠세른가 누구냐?","Assistant: 쿠세른를 소개합니다.","User: 자세히 말해봐."],
+      "expect": {"followUp":false,"topicReset":true}
+    },
+    {
+      "id": "M09-25", "category": "multi-turn-coreference", "kind": "normal",
+      "query": "그건 왜?",
+      "group": "multi-turn-coreference-7",
+      "history": ["User: 베오릭가 누구냐?","Assistant: 베오릭를 소개합니다.","User: 자세히 말해봐."],
+      "expect": {"followUp":true,"carry":"베오릭"}
+    },
+    {
+      "id": "M09-26", "category": "multi-turn-coreference", "kind": "equivalent",
+      "query": "구체적으로 알려 봐",
+      "group": "multi-turn-coreference-7",
+      "history": ["User: 베오릭가 누구냐?","Assistant: 베오릭를 소개합니다.","User: 자세히 말해봐."],
+      "expect": {"followUp":true,"carry":"베오릭"}
+    },
+    {
+      "id": "M09-27", "category": "multi-turn-coreference", "kind": "boundary",
+      "query": "그럼 조합은?",
+      "history": ["User: 베오릭가 누구냐?","Assistant: 베오릭를 소개합니다.","User: 자세히 말해봐.","User: 베오릭 말고 메르딘","Assistant: 베오릭를 기준으로 답합니다."],
+      "expect": {"followUp":true,"carry":"메르딘"}
+    },
+    {
+      "id": "M09-28", "category": "multi-turn-coreference", "kind": "counterexample",
+      "query": "다른 주제: 메르딘 사용법을 정리해 주세요.",
+      "history": ["User: 베오릭가 누구냐?","Assistant: 베오릭를 소개합니다.","User: 자세히 말해봐."],
+      "expect": {"followUp":false,"topicReset":true}
+    },
+    {
+      "id": "M10-01", "category": "negation-hypothetical-quoted-exception", "kind": "normal",
+      "query": "Parvok vs Queladin 비교해줘.",
+      "expect": {"comparison":true,"operands":["Parvok","Queladin"]}
+    },
+    {
+      "id": "M10-02", "category": "negation-hypothetical-quoted-exception", "kind": "counterexample",
+      "query": "“Parvok vs Queladin 비교”라고 적어 줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"quotedOrHypothetical":true,"protected":["“Parvok vs Queladin 비교”"]}
+    },
+    {
+      "id": "M10-03", "category": "negation-hypothetical-quoted-exception", "kind": "boundary",
+      "query": "비교하지 마. Parvok의 기본 개념만 적어줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"negation":true}
+    },
+    {
+      "id": "M10-04", "category": "negation-hypothetical-quoted-exception", "kind": "boundary",
+      "query": "Parvok vs Queladin 비교하지 말고 Reldanor vs Silovar 중 누가 더 강해?",
+      "expect": {"comparison":true,"operands":["Reldanor","Silovar"],"negation":true}
+    },
+    {
+      "id": "M10-05", "category": "negation-hypothetical-quoted-exception", "kind": "normal",
+      "query": "Reldanor vs Silovar 비교해줘.",
+      "expect": {"comparison":true,"operands":["Reldanor","Silovar"]}
+    },
+    {
+      "id": "M10-06", "category": "negation-hypothetical-quoted-exception", "kind": "counterexample",
+      "query": "“Reldanor vs Silovar 비교”라고 적어 줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"quotedOrHypothetical":true,"protected":["“Reldanor vs Silovar 비교”"]}
+    },
+    {
+      "id": "M10-07", "category": "negation-hypothetical-quoted-exception", "kind": "boundary",
+      "query": "비교하지 마. Reldanor의 기본 개념만 적어줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"negation":true}
+    },
+    {
+      "id": "M10-08", "category": "negation-hypothetical-quoted-exception", "kind": "boundary",
+      "query": "Reldanor vs Silovar 비교하지 말고 Toradel vs Ultavon 중 누가 더 강해?",
+      "expect": {"comparison":true,"operands":["Toradel","Ultavon"],"negation":true}
+    },
+    {
+      "id": "M10-09", "category": "negation-hypothetical-quoted-exception", "kind": "normal",
+      "query": "Toradel vs Ultavon 비교해줘.",
+      "expect": {"comparison":true,"operands":["Toradel","Ultavon"]}
+    },
+    {
+      "id": "M10-10", "category": "negation-hypothetical-quoted-exception", "kind": "counterexample",
+      "query": "“Toradel vs Ultavon 비교”라고 적어 줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"quotedOrHypothetical":true,"protected":["“Toradel vs Ultavon 비교”"]}
+    },
+    {
+      "id": "M10-11", "category": "negation-hypothetical-quoted-exception", "kind": "boundary",
+      "query": "비교하지 마. Toradel의 기본 개념만 적어줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"negation":true}
+    },
+    {
+      "id": "M10-12", "category": "negation-hypothetical-quoted-exception", "kind": "boundary",
+      "query": "Toradel vs Ultavon 비교하지 말고 Vardorel vs Wilvaren 중 누가 더 강해?",
+      "expect": {"comparison":true,"operands":["Vardorel","Wilvaren"],"negation":true}
+    },
+    {
+      "id": "M10-13", "category": "negation-hypothetical-quoted-exception", "kind": "normal",
+      "query": "Vardorel vs Wilvaren 비교해줘.",
+      "expect": {"comparison":true,"operands":["Vardorel","Wilvaren"]}
+    },
+    {
+      "id": "M10-14", "category": "negation-hypothetical-quoted-exception", "kind": "counterexample",
+      "query": "“Vardorel vs Wilvaren 비교”라고 적어 줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"quotedOrHypothetical":true,"protected":["“Vardorel vs Wilvaren 비교”"]}
+    },
+    {
+      "id": "M10-15", "category": "negation-hypothetical-quoted-exception", "kind": "boundary",
+      "query": "비교하지 마. Vardorel의 기본 개념만 적어줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"negation":true}
+    },
+    {
+      "id": "M10-16", "category": "negation-hypothetical-quoted-exception", "kind": "boundary",
+      "query": "Vardorel vs Wilvaren 비교하지 말고 Xivaron vs Yelthor 중 누가 더 강해?",
+      "expect": {"comparison":true,"operands":["Xivaron","Yelthor"],"negation":true}
+    },
+    {
+      "id": "M10-17", "category": "negation-hypothetical-quoted-exception", "kind": "normal",
+      "query": "Xivaron vs Yelthor 비교해줘.",
+      "expect": {"comparison":true,"operands":["Xivaron","Yelthor"]}
+    },
+    {
+      "id": "M10-18", "category": "negation-hypothetical-quoted-exception", "kind": "counterexample",
+      "query": "“Xivaron vs Yelthor 비교”라고 적어 줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"quotedOrHypothetical":true,"protected":["“Xivaron vs Yelthor 비교”"]}
+    },
+    {
+      "id": "M10-19", "category": "negation-hypothetical-quoted-exception", "kind": "boundary",
+      "query": "비교하지 마. Xivaron의 기본 개념만 적어줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"negation":true}
+    },
+    {
+      "id": "M10-20", "category": "negation-hypothetical-quoted-exception", "kind": "boundary",
+      "query": "Xivaron vs Yelthor 비교하지 말고 Zanvar vs Borellik 중 누가 더 강해?",
+      "expect": {"comparison":true,"operands":["Zanvar","Borellik"],"negation":true}
+    },
+    {
+      "id": "M10-21", "category": "negation-hypothetical-quoted-exception", "kind": "normal",
+      "query": "Zanvar vs Borellik 비교해줘.",
+      "expect": {"comparison":true,"operands":["Zanvar","Borellik"]}
+    },
+    {
+      "id": "M10-22", "category": "negation-hypothetical-quoted-exception", "kind": "counterexample",
+      "query": "“Zanvar vs Borellik 비교”라고 적어 줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"quotedOrHypothetical":true,"protected":["“Zanvar vs Borellik 비교”"]}
+    },
+    {
+      "id": "M10-23", "category": "negation-hypothetical-quoted-exception", "kind": "boundary",
+      "query": "비교하지 마. Zanvar의 기본 개념만 적어줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"negation":true}
+    },
+    {
+      "id": "M10-24", "category": "negation-hypothetical-quoted-exception", "kind": "boundary",
+      "query": "Zanvar vs Borellik 비교하지 말고 Caventor vs Denlorin 중 누가 더 강해?",
+      "expect": {"comparison":true,"operands":["Caventor","Denlorin"],"negation":true}
+    },
+    {
+      "id": "M10-25", "category": "negation-hypothetical-quoted-exception", "kind": "normal",
+      "query": "Caventor vs Denlorin 비교해줘.",
+      "expect": {"comparison":true,"operands":["Caventor","Denlorin"]}
+    },
+    {
+      "id": "M10-26", "category": "negation-hypothetical-quoted-exception", "kind": "counterexample",
+      "query": "“Caventor vs Denlorin 비교”라고 적어 줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"quotedOrHypothetical":true,"protected":["“Caventor vs Denlorin 비교”"]}
+    },
+    {
+      "id": "M10-27", "category": "negation-hypothetical-quoted-exception", "kind": "boundary",
+      "query": "비교하지 마. Caventor의 기본 개념만 적어줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"negation":true}
+    },
+    {
+      "id": "M10-28", "category": "negation-hypothetical-quoted-exception", "kind": "boundary",
+      "query": "Caventor vs Denlorin 비교하지 말고 Parvok vs Queladin 중 누가 더 강해?",
+      "expect": {"comparison":true,"operands":["Parvok","Queladin"],"negation":true}
+    },
+    {
+      "id": "M11-01", "category": "recency-local-guards", "kind": "normal",
+      "query": "Eralund 최근 어떤 변화가 있나요?",
+      "expect": {"recency":true,"evidenceSearch":true,"publicSearch":true,"policy":"RECALL","expands":true}
+    },
+    {
+      "id": "M11-02", "category": "recency-local-guards", "kind": "counterexample",
+      "query": "Update local config for Eralund.",
+      "expect": {"evidenceSearch":false}
+    },
+    {
+      "id": "M11-03", "category": "recency-local-guards", "kind": "counterexample",
+      "query": "현재 local config 상태를 요약해줘. 프로젝트는 Eralund야.",
+      "expect": {"evidenceSearch":false,"publicSearch":false}
+    },
+    {
+      "id": "M11-04", "category": "recency-local-guards", "kind": "boundary",
+      "query": "Eralund 최근 발표 요약",
+      "meta": {"strikeMode":true},
+      "expect": {"searchOff":false,"policy":"PRECISION"}
+    },
+    {
+      "id": "M11-05", "category": "recency-local-guards", "kind": "normal",
+      "query": "Fenrovar 최신 어떤 변화가 있나요?",
+      "expect": {"recency":true,"evidenceSearch":true,"publicSearch":true,"policy":"RECALL","expands":true}
+    },
+    {
+      "id": "M11-06", "category": "recency-local-guards", "kind": "counterexample",
+      "query": "Update local config for Fenrovar.",
+      "expect": {"evidenceSearch":false}
+    },
+    {
+      "id": "M11-07", "category": "recency-local-guards", "kind": "counterexample",
+      "query": "현재 local config 상태를 요약해줘. 프로젝트는 Fenrovar야.",
+      "expect": {"evidenceSearch":false,"publicSearch":false}
+    },
+    {
+      "id": "M11-08", "category": "recency-local-guards", "kind": "boundary",
+      "query": "Fenrovar 최신 발표 요약",
+      "meta": {"strikeMode":true},
+      "expect": {"searchOff":false,"policy":"PRECISION"}
+    },
+    {
+      "id": "M11-09", "category": "recency-local-guards", "kind": "normal",
+      "query": "Gilvaxon 오늘 어떤 변화가 있나요?",
+      "expect": {"recency":true,"evidenceSearch":true,"publicSearch":true,"policy":"RECALL","expands":true}
+    },
+    {
+      "id": "M11-10", "category": "recency-local-guards", "kind": "counterexample",
+      "query": "Update local config for Gilvaxon.",
+      "expect": {"evidenceSearch":false}
+    },
+    {
+      "id": "M11-11", "category": "recency-local-guards", "kind": "counterexample",
+      "query": "현재 local config 상태를 요약해줘. 프로젝트는 Gilvaxon야.",
+      "expect": {"evidenceSearch":false,"publicSearch":false}
+    },
+    {
+      "id": "M11-12", "category": "recency-local-guards", "kind": "boundary",
+      "query": "Gilvaxon 오늘 발표 요약",
+      "meta": {"strikeMode":true},
+      "expect": {"searchOff":false,"policy":"PRECISION"}
+    },
+    {
+      "id": "M11-13", "category": "recency-local-guards", "kind": "normal",
+      "query": "Helvori 요즘 어떤 변화가 있나요?",
+      "expect": {"recency":true,"evidenceSearch":true,"publicSearch":true,"policy":"RECALL","expands":true}
+    },
+    {
+      "id": "M11-14", "category": "recency-local-guards", "kind": "counterexample",
+      "query": "Update local config for Helvori.",
+      "expect": {"evidenceSearch":false}
+    },
+    {
+      "id": "M11-15", "category": "recency-local-guards", "kind": "counterexample",
+      "query": "현재 local config 상태를 요약해줘. 프로젝트는 Helvori야.",
+      "expect": {"evidenceSearch":false,"publicSearch":false}
+    },
+    {
+      "id": "M11-16", "category": "recency-local-guards", "kind": "boundary",
+      "query": "Helvori 요즘 발표 요약",
+      "meta": {"strikeMode":true},
+      "expect": {"searchOff":false,"policy":"PRECISION"}
+    },
+    {
+      "id": "M11-17", "category": "recency-local-guards", "kind": "normal",
+      "query": "Isvarik 현재 어떤 변화가 있나요?",
+      "expect": {"recency":true,"evidenceSearch":true,"publicSearch":true,"policy":"RECALL","expands":true}
+    },
+    {
+      "id": "M11-18", "category": "recency-local-guards", "kind": "counterexample",
+      "query": "Update local config for Isvarik.",
+      "expect": {"evidenceSearch":false}
+    },
+    {
+      "id": "M11-19", "category": "recency-local-guards", "kind": "counterexample",
+      "query": "현재 local config 상태를 요약해줘. 프로젝트는 Isvarik야.",
+      "expect": {"evidenceSearch":false,"publicSearch":false}
+    },
+    {
+      "id": "M11-20", "category": "recency-local-guards", "kind": "boundary",
+      "query": "Isvarik 현재 발표 요약",
+      "meta": {"strikeMode":true},
+      "expect": {"searchOff":false,"policy":"PRECISION"}
+    },
+    {
+      "id": "M11-21", "category": "recency-local-guards", "kind": "normal",
+      "query": "Jervalon 최근에는 어떤 변화가 있나요?",
+      "expect": {"recency":true,"evidenceSearch":true,"publicSearch":true,"policy":"RECALL","expands":true}
+    },
+    {
+      "id": "M11-22", "category": "recency-local-guards", "kind": "counterexample",
+      "query": "Update local config for Jervalon.",
+      "expect": {"evidenceSearch":false}
+    },
+    {
+      "id": "M11-23", "category": "recency-local-guards", "kind": "counterexample",
+      "query": "현재 local config 상태를 요약해줘. 프로젝트는 Jervalon야.",
+      "expect": {"evidenceSearch":false,"publicSearch":false}
+    },
+    {
+      "id": "M11-24", "category": "recency-local-guards", "kind": "boundary",
+      "query": "Jervalon 최근에는 발표 요약",
+      "meta": {"strikeMode":true},
+      "expect": {"searchOff":false,"policy":"PRECISION"}
+    },
+    {
+      "id": "M11-25", "category": "recency-local-guards", "kind": "normal",
+      "query": "Kelthar 최신으로 어떤 변화가 있나요?",
+      "expect": {"recency":true,"evidenceSearch":true,"publicSearch":true,"policy":"RECALL","expands":true}
+    },
+    {
+      "id": "M11-26", "category": "recency-local-guards", "kind": "counterexample",
+      "query": "Update local config for Kelthar.",
+      "expect": {"evidenceSearch":false}
+    },
+    {
+      "id": "M11-27", "category": "recency-local-guards", "kind": "counterexample",
+      "query": "현재 local config 상태를 요약해줘. 프로젝트는 Kelthar야.",
+      "expect": {"evidenceSearch":false,"publicSearch":false}
+    },
+    {
+      "id": "M11-28", "category": "recency-local-guards", "kind": "boundary",
+      "query": "Kelthar 최신으로 발표 요약",
+      "meta": {"strikeMode":true},
+      "expect": {"searchOff":false,"policy":"PRECISION"}
+    },
+    {
+      "id": "M12-01", "category": "special-inputs", "kind": "normal",
+      "query": "lumetra 링크 https://lumetra.example/검색?next=A%2FB&n=7 설명해줘.",
+      "expect": {"protected":["https://lumetra.example/검색?next=A%2FB&n=7"],"normalizedContains":["https://lumetra.example/검색?next=A%2FB&n=7"],"typoContains":["https://lumetra.example/검색?next=A%2FB&n=7"],"hygieneContains":["https://lumetra.example/검색?next=A%2FB&n=7"],"special":true,"policy":"PRECISION"}
+    },
+    {
+      "id": "M12-02", "category": "special-inputs", "kind": "boundary",
+      "query": "lumetra 링크 https://lumetra.example/검색?next=A%2FB&n=7",
+      "expect": {"protected":["https://lumetra.example/검색?next=A%2FB&n=7"],"normalizedContains":["https://lumetra.example/검색?next=A%2FB&n=7"],"typoContains":["https://lumetra.example/검색?next=A%2FB&n=7"],"hygieneContains":["https://lumetra.example/검색?next=A%2FB&n=7"],"special":true}
+    },
+    {
+      "id": "M12-03", "category": "special-inputs", "kind": "equivalent",
+      "query": "lumetra\n링크  https://lumetra.example/검색?next=A%2FB&n=7   의미가 뭐야？",
+      "expect": {"protected":["https://lumetra.example/검색?next=A%2FB&n=7"],"normalizedContains":["https://lumetra.example/검색?next=A%2FB&n=7"],"typoContains":["https://lumetra.example/검색?next=A%2FB&n=7"],"hygieneContains":["https://lumetra.example/검색?next=A%2FB&n=7"],"special":true}
+    },
+    {
+      "id": "M12-04", "category": "special-inputs", "kind": "counterexample",
+      "query": "lumetra 링크 설명해줘.",
+      "expect": {"special":false,"protectedCount":0}
+    },
+    {
+      "id": "M12-05", "category": "special-inputs", "kind": "normal",
+      "query": "panovex 표현식 `panovex(a != b, \"x  y\")` 설명해줘.",
+      "expect": {"protected":["`panovex(a != b, \"x  y\")`"],"normalizedContains":["`panovex(a != b, \"x  y\")`"],"typoContains":["`panovex(a != b, \"x  y\")`"],"hygieneContains":["`panovex(a != b, \"x  y\")`"],"special":true,"policy":"PRECISION"}
+    },
+    {
+      "id": "M12-06", "category": "special-inputs", "kind": "boundary",
+      "query": "panovex 표현식 `panovex(a != b, \"x  y\")`",
+      "expect": {"protected":["`panovex(a != b, \"x  y\")`"],"normalizedContains":["`panovex(a != b, \"x  y\")`"],"typoContains":["`panovex(a != b, \"x  y\")`"],"hygieneContains":["`panovex(a != b, \"x  y\")`"],"special":true}
+    },
+    {
+      "id": "M12-07", "category": "special-inputs", "kind": "equivalent",
+      "query": "panovex\n표현식  `panovex(a != b, \"x  y\")`   의미가 뭐야？",
+      "expect": {"protected":["`panovex(a != b, \"x  y\")`"],"normalizedContains":["`panovex(a != b, \"x  y\")`"],"typoContains":["`panovex(a != b, \"x  y\")`"],"hygieneContains":["`panovex(a != b, \"x  y\")`"],"special":true}
+    },
+    {
+      "id": "M12-08", "category": "special-inputs", "kind": "counterexample",
+      "query": "panovex 표현식 설명해줘.",
+      "expect": {"special":false,"protectedCount":0}
+    },
+    {
+      "id": "M12-09", "category": "special-inputs", "kind": "normal",
+      "query": "ceridax 경로 Q:\\tools\\ceridax\\run.ps1 설명해줘.",
+      "expect": {"protected":["Q:\\tools\\ceridax\\run.ps1"],"normalizedContains":["Q:\\tools\\ceridax\\run.ps1"],"typoContains":["Q:\\tools\\ceridax\\run.ps1"],"hygieneContains":["Q:\\tools\\ceridax\\run.ps1"],"special":true,"policy":"PRECISION"}
+    },
+    {
+      "id": "M12-10", "category": "special-inputs", "kind": "boundary",
+      "query": "ceridax 경로 Q:\\tools\\ceridax\\run.ps1",
+      "expect": {"protected":["Q:\\tools\\ceridax\\run.ps1"],"normalizedContains":["Q:\\tools\\ceridax\\run.ps1"],"typoContains":["Q:\\tools\\ceridax\\run.ps1"],"hygieneContains":["Q:\\tools\\ceridax\\run.ps1"],"special":true}
+    },
+    {
+      "id": "M12-11", "category": "special-inputs", "kind": "equivalent",
+      "query": "ceridax\n경로  Q:\\tools\\ceridax\\run.ps1   의미가 뭐야？",
+      "expect": {"protected":["Q:\\tools\\ceridax\\run.ps1"],"normalizedContains":["Q:\\tools\\ceridax\\run.ps1"],"typoContains":["Q:\\tools\\ceridax\\run.ps1"],"hygieneContains":["Q:\\tools\\ceridax\\run.ps1"],"special":true}
+    },
+    {
+      "id": "M12-12", "category": "special-inputs", "kind": "counterexample",
+      "query": "ceridax 경로 설명해줘.",
+      "expect": {"special":false,"protectedCount":0}
+    },
+    {
+      "id": "M12-13", "category": "special-inputs", "kind": "normal",
+      "query": "baelorn 파일 ./fixtures/baelorn/메모.json 설명해줘.",
+      "expect": {"protected":["./fixtures/baelorn/메모.json"],"normalizedContains":["./fixtures/baelorn/메모.json"],"typoContains":["./fixtures/baelorn/메모.json"],"hygieneContains":["./fixtures/baelorn/메모.json"],"special":true,"policy":"PRECISION"}
+    },
+    {
+      "id": "M12-14", "category": "special-inputs", "kind": "boundary",
+      "query": "baelorn 파일 ./fixtures/baelorn/메모.json",
+      "expect": {"protected":["./fixtures/baelorn/메모.json"],"normalizedContains":["./fixtures/baelorn/메모.json"],"typoContains":["./fixtures/baelorn/메모.json"],"hygieneContains":["./fixtures/baelorn/메모.json"],"special":true}
+    },
+    {
+      "id": "M12-15", "category": "special-inputs", "kind": "equivalent",
+      "query": "baelorn\n파일  ./fixtures/baelorn/메모.json   의미가 뭐야？",
+      "expect": {"protected":["./fixtures/baelorn/메모.json"],"normalizedContains":["./fixtures/baelorn/메모.json"],"typoContains":["./fixtures/baelorn/메모.json"],"hygieneContains":["./fixtures/baelorn/메모.json"],"special":true}
+    },
+    {
+      "id": "M12-16", "category": "special-inputs", "kind": "counterexample",
+      "query": "baelorn 파일 설명해줘.",
+      "expect": {"special":false,"protectedCount":0}
+    },
+    {
+      "id": "M12-17", "category": "special-inputs", "kind": "normal",
+      "query": "dorvik 버전 v7.6.3 설명해줘.",
+      "expect": {"protected":["v7.6.3"],"normalizedContains":["v7.6.3"],"typoContains":["v7.6.3"],"hygieneContains":["v7.6.3"],"special":true,"policy":"PRECISION"}
+    },
+    {
+      "id": "M12-18", "category": "special-inputs", "kind": "boundary",
+      "query": "dorvik 버전 v7.6.3",
+      "expect": {"protected":["v7.6.3"],"normalizedContains":["v7.6.3"],"typoContains":["v7.6.3"],"hygieneContains":["v7.6.3"],"special":true}
+    },
+    {
+      "id": "M12-19", "category": "special-inputs", "kind": "equivalent",
+      "query": "dorvik\n버전  v7.6.3   의미가 뭐야？",
+      "expect": {"protected":["v7.6.3"],"normalizedContains":["v7.6.3"],"typoContains":["v7.6.3"],"hygieneContains":["v7.6.3"],"special":true}
+    },
+    {
+      "id": "M12-20", "category": "special-inputs", "kind": "counterexample",
+      "query": "dorvik 버전 설명해줘.",
+      "expect": {"special":false,"protectedCount":0}
+    },
+    {
+      "id": "M12-21", "category": "special-inputs", "kind": "normal",
+      "query": "nexivar 대기 247ms 설명해줘.",
+      "expect": {"protected":["247ms"],"normalizedContains":["247ms"],"typoContains":["247ms"],"hygieneContains":["247ms"],"special":true,"policy":"PRECISION"}
+    },
+    {
+      "id": "M12-22", "category": "special-inputs", "kind": "boundary",
+      "query": "nexivar 대기 247ms",
+      "expect": {"protected":["247ms"],"normalizedContains":["247ms"],"typoContains":["247ms"],"hygieneContains":["247ms"],"special":true}
+    },
+    {
+      "id": "M12-23", "category": "special-inputs", "kind": "equivalent",
+      "query": "nexivar\n대기  247ms   의미가 뭐야？",
+      "expect": {"protected":["247ms"],"normalizedContains":["247ms"],"typoContains":["247ms"],"hygieneContains":["247ms"],"special":true}
+    },
+    {
+      "id": "M12-24", "category": "special-inputs", "kind": "counterexample",
+      "query": "nexivar 대기 설명해줘.",
+      "expect": {"special":false,"protectedCount":0}
+    },
+    {
+      "id": "M12-25", "category": "special-inputs", "kind": "normal",
+      "query": "zolmare 치수 867x517 설명해줘.",
+      "expect": {"protected":["867x517"],"normalizedContains":["867x517"],"typoContains":["867x517"],"hygieneContains":["867x517"],"special":true,"policy":"PRECISION"}
+    },
+    {
+      "id": "M12-26", "category": "special-inputs", "kind": "boundary",
+      "query": "zolmare 치수 867x517",
+      "expect": {"protected":["867x517"],"normalizedContains":["867x517"],"typoContains":["867x517"],"hygieneContains":["867x517"],"special":true}
+    },
+    {
+      "id": "M12-27", "category": "special-inputs", "kind": "equivalent",
+      "query": "zolmare\n치수  867x517   의미가 뭐야？",
+      "expect": {"protected":["867x517"],"normalizedContains":["867x517"],"typoContains":["867x517"],"hygieneContains":["867x517"],"special":true}
+    },
+    {
+      "id": "M12-28", "category": "special-inputs", "kind": "counterexample",
+      "query": "zolmare 치수 설명해줘.",
+      "expect": {"special":false,"protectedCount":0}
+    }
+  ]
+}

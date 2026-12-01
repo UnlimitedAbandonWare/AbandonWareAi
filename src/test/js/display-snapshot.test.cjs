@@ -473,3 +473,77 @@ test('unpresented video still samples a usable next frame when its frame callbac
  const f=startupFixture({hold:true,poll:true});const r=await f.snapshotter.captureOnce({timeoutMs:500});
  assert.equal(r.ok,true,'off-DOM video must not depend solely on compositor callbacks');assert.equal(r.base64,'QUJD');assert.equal(f.frames,1);assert.equal(f.opens,1);assert.equal(f.encoded,1);assert.equal(f.stopped,true);assert.equal(f.cancelledFrames,1);
 });
+
+// ── fold6 rear-strict 기본 고정 (2026-11-26 브리프) ─────────────────────
+// 워치(single-any)는 명시 선택일 때만. 폴드 계열 별칭·미지 값·읽기 실패는
+// 모두 폴드6 후면(rear-strict)으로 수렴하고 자동 감지는 프로필을 바꾸지 않는다.
+const fs=require('node:fs'),path=require('node:path');
+const DISPLAY_DIR=path.join(__dirname,'..','..','..','main','resources','static','assets','display');
+const SNAP_SRC=fs.readFileSync(path.join(DISPLAY_DIR,'display-snapshot.js'),'utf8');
+const FOCUS_SRC=fs.readFileSync(path.join(DISPLAY_DIR,'display-focus-controls.js'),'utf8');
+const INDEX_SRC=fs.readFileSync(path.join(DISPLAY_DIR,'index.html'),'utf8');
+
+for(const key of ['watch-cam','watchcam'])
+  test(`fold6-default: ?cam=${key} still means explicit watch`,()=>{
+    assert.equal(resolveCameraProfile({search:`?cam=${key}`}),'single-any');
+  });
+for(const key of ['fold','fold6','fold-rear','fold6-rear','fold-rear-strict','phone-rear','galaxy-fold','zfold','zfold6'])
+  test(`fold6-default: ?cam=${key} normalizes to rear-strict`,()=>{
+    assert.equal(resolveCameraProfile({search:`?cam=${key}`}),'rear-strict');
+  });
+test('fold6-default: an explicit fold URL wins over stored watch',()=>{
+  for(const key of ['fold6','fold','phone','rear-strict'])
+    assert.equal(resolveCameraProfile({search:`?cam=${key}`,read:()=>'watch'}),'rear-strict');
+});
+test('fold6-default: stored watch aliases still select single-any',()=>{
+  for(const v of ['watch','single-any','watch-cam','watchcam','WATCH'])
+    assert.equal(resolveCameraProfile({read:()=>v}),'single-any');
+});
+test('fold6-default: unknown/empty/auto stored values stay rear-strict',()=>{
+  for(const v of ['fold6','phone','auto','','junk',null,undefined,7])
+    assert.equal(resolveCameraProfile({read:()=>v}),'rear-strict');
+});
+test('fold6-default: a throwing storage read can never yield watch',()=>{
+  assert.equal(resolveCameraProfile({read:()=>{throw Error('denied');}}),'rear-strict');
+});
+test('fold6-default: a watch-looking device does not self-promote without an explicit setting',async()=>{
+  const nav={mediaDevices:{enumerateDevices:async()=>[{kind:'videoinput'}]}};
+  assert.equal(await watchCameraLikely({nav,shortEdge:360}),true,'watch-like hints are allowed');
+  assert.equal(resolveCameraProfile({search:'',read:()=>null}),'rear-strict','profile stays fold6 rear');
+});
+
+// 정적 계약 — UI 기본 선택과 프로필 결정의 SSOT.
+test('fold6-default: index.html nf-snapshot-source first option is selected 폴드6 후면 (기본)',()=>{
+  const m=INDEX_SRC.match(/<select id="nf-snapshot-source"[^>]*>\s*<option value="FOLD_REAR"([^>]*)>([^<]*)</);
+  assert.ok(m,'FOLD_REAR must be the first option');
+  assert.match(m[1],/selected/);
+  assert.match(m[2],/폴드6 후면 카메라 \(기본\)/);
+});
+test('fold6-default: only one snapshot-source option is pre-selected',()=>{
+  const sel=INDEX_SRC.match(/<select id="nf-snapshot-source"[\s\S]*?<\/select>/);
+  assert.ok(sel);assert.equal((sel[0].match(/selected/g)||[]).length,1);
+});
+test('fold6-default: index.html nf-watch-camera ships unchecked',()=>{
+  const m=INDEX_SRC.match(/<input id="nf-watch-camera"[^>]*>/);
+  assert.ok(m);assert.ok(!/checked/.test(m[0]));
+});
+test('fold6-default: controls claim source maps the non-watch profile to phone',()=>{
+  assert.match(FOCUS_SRC,/cameraProfile==='single-any'\?'watch':'phone'/);
+});
+test('fold6-default: the watch profile stays device-local under awx.display.camProfile',()=>{
+  assert.match(FOCUS_SRC,/camProfileKey='awx\.display\.camProfile'/);
+});
+test('fold6-default: the watch toggle mirrors the explicit profile only',()=>{
+  assert.match(FOCUS_SRC,/watchToggle\.checked=watchMode/);
+});
+test('fold6-default: snapshot source normalizes to FOLD_REAR on paint and save',()=>{
+  assert.match(FOCUS_SRC,/normSnapSource/);
+  assert.match(FOCUS_SRC,/'FOLD_REAR','DUAL','META_GLASSES'/);
+});
+test('fold6-default: the resolver cannot auto-detect (no enumerateDevices inside)',()=>{
+  const i=SNAP_SRC.indexOf('function resolveCameraProfile'),j=SNAP_SRC.indexOf('function watchCameraLikely');
+  assert.ok(i>=0&&j>i);assert.ok(!SNAP_SRC.slice(i,j).includes('enumerateDevices'));
+});
+test('fold6-default: fold aliases are explicit literals next to the rear-strict default',()=>{
+  assert.match(SNAP_SRC,/'fold6'/);assert.match(SNAP_SRC,/'zfold6'/);assert.match(SNAP_SRC,/return 'rear-strict'/);
+});

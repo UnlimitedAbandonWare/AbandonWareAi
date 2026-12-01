@@ -21,16 +21,24 @@ function setup({type='text/event-stream', wire='', wires=null, run=null, abort=f
   stall=false, fetchStall=false, controlledReads=false, deadline=null}={}) {
   const observed={calls:0,readers:0,cancelled:0,acks:0,rendered:[],heartbeatCleared:0,
     fetchCalls:[],stateCalls:[],cancelRequests:0,dockEvents:[],pendingReads:[],clock:0};
-  const assistant={dataset:{},replaceChildren(){}};
+  const attributes = new Map();
+  const assistant = {
+    dataset: {},
+    replaceChildren() {},
+    getAttribute: name => attributes.get(name) ?? null,
+    setAttribute: (name,value) => attributes.set(name,value),
+    removeAttribute: name => attributes.delete(name)
+  };
   let responseIndex=0;
   let activeRun=run;
   const context=vm.createContext({
-    TextEncoder,TextDecoder,AbortController,MAX_SSE_EVENT_UTF8_BYTES:100000,
+    TextEncoder,TextDecoder,AbortController,setTimeout,clearTimeout,MAX_SSE_EVENT_UTF8_BYTES:100000,
     document:{getElementById(){return assistant;},dispatchEvent(event){observed.dockEvents.push(event);}},
     CustomEvent:class {constructor(type,options){this.type=type;this.detail=options.detail;}},
     activeStreamAssistant:null,streamController:null,activeStreamHeartbeatTimer:null,
     streamCancelRequested:false,streamRenderSuppressed:false,
-    nowMs:()=>observed.clock,window:{setInterval:callback=>{observed.tick=callback;return 1;}},
+    nowMs:()=>observed.clock,
+    window:{setTimeout,clearTimeout,setInterval:callback=>{observed.tick=callback;return 1;}},
     invalidatePendingSessionSelectionForTranscriptOwnership(){},syncSessionSelectionCapability(){},
     clearActiveStreamHeartbeat(){observed.heartbeatCleared++;},streamClientDeadlineMs:()=>deadline,
     streamServerBudgetMs:()=>deadline==null?600000:deadline,
@@ -75,7 +83,7 @@ function setup({type='text/event-stream', wire='', wires=null, run=null, abort=f
   });
   loadFunctions(context,'chatTraceRequestUrl');
   loadFunctions(context,'filterAssistantReasoningChunk');
-  loadFunctions(context,'sseFieldValue','createSseEventParser','decodeSseEvent');
+  loadFunctions(context,'sseFieldValue','createSseEventParser','isTerminalSseEventType','decodeSseEvent');
   loadFunctions(context,'readBoundedFailureBody','normalizeSessionIdValue','streamChat');
   return {context,observed,assistant,send:()=>context.streamChat({model:'synthetic'},'assistant')};
 }
@@ -88,8 +96,8 @@ function assertTransportDetached(s,expectedRun=timeoutRun) {
   assert.equal(s.observed.acks,0,'a detached transport cannot acknowledge a final answer');
   assert.equal(s.observed.calls,1,'timeout must not start another generation');
 }
-function setupExactRecovery({sessionId=711,runToken='synthetic-run',replaceDuringState=false,traceSignal=null}={}) {
-  const s=setup({wires:[
+function setupExactRecovery({sessionId=711,runToken='synthetic-run',replaceDuringState=false,traceSignal=null,wires=null}={}) {
+  const s=setup({wires:wires || [
     event('session',{sessionId,data:runToken,traceSignal}),
     event('final',{answer:'synthetic-final'})
   ]});
@@ -102,6 +110,7 @@ function setupExactRecovery({sessionId=711,runToken='synthetic-run',replaceDurin
   };
   context.window.crypto={randomUUID:()=> 'synthetic-request-id'};
   context.state={currentSessionId:null};
+  context.requestedAnswerUnderstanding=new WeakSet();
   context.withCsrfHeaders=(headers)=>headers;
   context.clearAssistantPendingPlaceholder=()=>{};
   context.setCoreStatus=()=>{};
@@ -126,11 +135,12 @@ function setupExactRecovery({sessionId=711,runToken='synthetic-run',replaceDurin
     'clearActiveRunIdentityIfMatch','rememberCurrentSessionId');
   loadFunctions(context,'sessionIdFromPayload');
   loadFunctions(context,'copyHeaders','hasHeader','makeRequestId','withChatCorrelationHeaders');
+  const fixtureRender=context.renderChatEvent;
   loadFunctions(context,'renderChatEvent');
   const productionRender=vm.runInContext('renderChatEvent',context);
   context.__renderTransportEvent=(payload,bubble,type)=>{
     if(type==='session')return productionRender(payload,bubble,type);
-    observed.rendered.push({event:type,payload});
+    return fixtureRender(payload,bubble,type);
   };
   vm.runInContext('renderChatEvent=__renderTransportEvent',context);
   loadFunctions(context,'recoverExactRunAfterTransportLoss');
@@ -200,6 +210,77 @@ test('known session EOF checks exact state then attaches the same run without ne
   assert.equal(attach.headers['x-chat-run-token'],'run-711-eof');
   assert.equal(JSON.parse(attach.body).attach,true);
   assert.equal(JSON.parse(attach.body).runToken,'run-711-eof');
+});
+test('full exact replay restarts the reasoning filter at the matching session event', async()=>{
+  const session=event('session',{sessionId:711,data:'synthetic-run'});
+  const answer='Visible before detach';
+  const tail=' and after attach.';
+  const s=setupExactRecovery({wires:[
+    session+event('token',{data:answer+'<thi'}),
+    session+event('token',{data:answer})+event('token',{data:'<think>hidden</think>'})
+      +event('token',{data:tail})+event('final',{answer:answer+tail})
+  ]});
+  await assert.rejects(s.send(),{message:'exact_run_transport_eof'});
+  assert.equal(s.assistant.dataset.ariaText,answer);
+  const run=vm.runInContext('activeRunIdentitySnapshot()',s.context);
+  assert.equal(await s.context.recoverExactRunAfterTransportLoss(run,'assistant'),true);
+  assert.equal(s.assistant.dataset.ariaText,answer+tail);
+});
+test('suffix-only exact replay retains an open reasoning filter', async()=>{
+  const session=event('session',{sessionId:711,data:'synthetic-run'});
+  const s=setupExactRecovery({wires:[
+    session+event('token',{data:'Visible prefix<think>hidden'}),
+    event('token',{data:'hidden continuation</think>Visible tail.'})+event('final',{answer:'Visible tail.'})
+  ]});
+  await assert.rejects(s.send(),{message:'exact_run_transport_eof'});
+  assert.equal(s.assistant.dataset.ariaText,'Visible prefix');
+  const run=vm.runInContext('activeRunIdentitySnapshot()',s.context);
+  assert.equal(await s.context.recoverExactRunAfterTransportLoss(run,'assistant'),true);
+  assert.equal(s.assistant.dataset.ariaText,'Visible tail.');
+});
+test('failed exact replay keeps the visible prefix unless replay extends it',async()=>{
+  const original = '이미 표시된 답변입니다.';
+  const retainedSuffix = '보관된 뒷부분만 다시 도착했습니다. 앞부분보다 길어도 바꾸면 안 됩니다.';
+  const extended = original + ' 이어지는 문장입니다.';
+  const cases = [
+    { replay: retainedSuffix, expected: original },
+    { replay: extended, expected: extended },
+    { replay: retainedSuffix, expected: original, stopped: true }
+  ];
+  for (const {replay,expected,stopped = false} of cases) {
+    const s = setupExactRecovery();
+    await assert.rejects(s.send(), error => error.message === 'exact_run_transport_eof');
+    const run = vm.runInContext('activeRunIdentitySnapshot()',s.context);
+    const acksBeforeReplay = s.observed.acks;
+    const assistant = s.assistant;
+    assistant.setAttribute('aria-label','Assistant: ' + original);
+    assistant.childNodes = [{textContent:original}];
+    assistant.dataset.ariaText = original;
+    assistant.replaceChildren = (...nodes) => { assistant.childNodes = nodes; };
+    Object.defineProperty(assistant,'textContent',{
+      get: () => assistant.childNodes.map(node => node.textContent).join('')
+    });
+    s.context.clearSelectionEntropyTrace = () => {};
+    loadFunctions(s.context,'isAssistantStreamStopped','markAssistantStreamStopped',
+      'messageAriaLabel','safeDebugCockpitDetail');
+    s.context.streamChat = async payload => {
+      assert.equal(payload.attach,true);
+      assert.equal(payload.runToken,run.runToken);
+      assistant.replaceChildren({textContent:replay});
+      assistant.dataset.ariaText = replay;
+      assistant.setAttribute('aria-label','Assistant: ' + replay);
+      if (stopped) s.context.markAssistantStreamStopped(assistant);
+      const interruption = new Error('synthetic replay interruption');
+      if (stopped) interruption.name = 'AbortError';
+      throw interruption;
+    };
+    await assert.rejects(s.context.recoverExactRunAfterTransportLoss(run,'assistant'),/synthetic replay interruption/);
+    assert.equal(assistant.textContent,expected);
+    assert.equal(assistant.dataset.ariaText,expected);
+    assert.equal(assistant.getAttribute('aria-label'),'Assistant: ' + expected + (stopped ? ' (stopped)' : ''));
+    assert.equal(s.context.isAssistantStreamStopped(assistant),stopped);
+    assert.equal(s.observed.acks,acksBeforeReplay);
+  }
 });
 test('a replaced run cannot attach after an older state response',async()=>{
   const s=setupExactRecovery({sessionId:712,runToken:'run-712-old',replaceDuringState:true});
@@ -419,7 +500,7 @@ test('submission retains its settings and context while previous cancellation is
   const completedModes=[];
   for(const mode of ['strict','preferred','auto']) {
     const scenario=`
-      for(const id of ['modelSelectionMode','executionModeSelect','googleSearchRescueToggle',
+      for(const id of ['modelSelectionMode','executionModeSelect',
         'attachmentGraphConsent','contextPreparationRequested','contextUsageText',
         'memoryCompressionText','contextPercent','contextEvidenceText']) elements.set(id,fakeElement(id));
       const gauge=fakeElement('contextGauge'); gauge.style.setProperty=()=>{};
@@ -432,13 +513,13 @@ test('submission retains its settings and context while previous cancellation is
         "waitForPendingStreamCancel=()=>pending; let sent; streamChat=async payload=>{sent=JSON.parse(JSON.stringify(payload));}; "+
         "state.currentSessionId=712; pendingAttachments.push({id:41}); "+
         "dom.modelSelect.value='synthetic-model-A'; dom.modelSelectionMode.value=__submittedMode; "+
-        "dom.executionMode.value='AUTO'; dom.searchModeSelect.value='OFF'; dom.useRag.checked=false; "+
-        "$('googleSearchRescueToggle').checked=false; $('googleSearchRescueToggle').dataset.rescueExplicit='true'; $('attachmentGraphConsent').checked=true; "+
+        "dom.executionMode.value='AUTO'; dom.useRag.checked=false; "+
+        "$('attachmentGraphConsent').checked=true; "+
         "$('contextPreparationRequested').checked=true; "+
         "const sending=sendMessageUnlocked('synthetic submitted question'); "+
         "dom.modelSelect.value='synthetic-model-B'; dom.modelSelectionMode.value='preferred'; "+
-        "dom.executionMode.value='STRIKE'; dom.searchModeSelect.value='FORCE_DEEP'; dom.useRag.checked=true; "+
-        "$('googleSearchRescueToggle').checked=true; $('attachmentGraphConsent').checked=false; "+
+        "dom.executionMode.value='STRIKE'; dom.useRag.checked=true; "+
+        "$('attachmentGraphConsent').checked=false; "+
         "$('contextPreparationRequested').checked=false; state.currentSessionId=713; "+
         "pendingAttachments[0].id=42; releaseCancel(); await sending; return sent;})()",context);
     `;
@@ -452,8 +533,7 @@ test('submission retains its settings and context while previous cancellation is
       message:'synthetic submitted question',question:'synthetic submitted question',
       model:mode==='auto'?'llmrouter.auto':'synthetic-model-A',
       modelSelectionMode:mode,
-      strictModelSelection:mode==='strict',useRag:false,useWebSearch:false,
-      googleSearchRescueEnabled:false,searchMode:'OFF',executionMode:'AUTO',
+      strictModelSelection:mode==='strict',useRag:false,understandingEnabled:false,executionMode:'AUTO',
       sessionId:712,attachmentIds:[41],attachmentGraphConsent:true,contextPreparationRequested:true
     },`submitted ${mode} settings changed during cancellation`);
     assert.equal(sent.modelSelectionMode,mode,`submitted ${mode} must retain its explicit selection mode`);
@@ -506,6 +586,33 @@ test('WP-U final provenance belongs to its answer and never borrows global evide
     assert(nodeText(panelA).includes('OWN_SOURCE_A'),'answer A own source missing');
     assert(!nodeText(panelA).includes('POISON_GLOBAL_SOURCE'),'answer A borrowed global evidence');
     assert(context.window.ChatEvidenceGraph.view(assistantA).status==='ready','own evidence was not accepted');
+    const appendixOnly=fakeElement('synthetic-appendix-only');
+    appendixOnly.dataset.sessionId='711';
+    appendixOnly.dataset.turnId='891704';
+    elements.get('chatWindow').appendChild(appendixOnly);
+    const sources=[{marker:'W1',title:'SEARCH_CANDIDATE',source:'https://a.example.test/'},
+      {marker:'W2',title:'BODY_SOURCE',source:'https://b.example.test/'}];
+    const mixed=fakeElement('synthetic-body-and-appendix');
+    mixed.dataset.sessionId='711';
+    mixed.dataset.turnId='891705';
+    elements.get('chatWindow').appendChild(mixed);
+    const appendix='\\n\\n---\\n### Sources\\n- [W1] Search candidate\\n';
+    const candidate=context.window.ChatEvidenceGraph.restore(appendixOnly,{
+      sessionId:711,turnId:891704,answerText:'An uncited answer'+appendix,evidence:sources});
+    assert(candidate.sources.find(source=>source.marker==='W1').cited===false,
+      'a source appendix entry alone is only a search candidate');
+    const cited=context.window.ChatEvidenceGraph.restore(mixed,{
+      sessionId:711,turnId:891705,answerText:'A supported answer. [W2] A separate statement.'+appendix,evidence:sources});
+    const mention=cited.sources.find(source=>source.marker==='W2');
+    assert(mention.cited===true,'body citation preserved');
+    assert(mention.use==='BODY_MARKER','marker occurrence must be distinguished from evidence verification');
+    assert(mention.verifiedSupport===null,'marker alone cannot verify that a source supports an answer');
+    assert(mention.citationLocations[0]==='A supported answer.','keep the sentence attached to the cited marker');
+    assert(!mention.citationLocations.some(line=>line.includes('separate statement')),'exclude neighboring claims');
+    assert(!nodeText(panelA).includes('검증된 근거'),'a citation marker alone must not be advertised as verified');
+    const listedOnly=cited.sources.find(source=>source.marker==='W1');
+    assert(listedOnly.cited===false && listedOnly.use==='UNKNOWN','appendix marker excluded');
+    assert(listedOnly.citationLocations.length===0,'appendix did not create a citation location');
     vm.runInContext('clearActiveRunIdentity()',context);
     assert(context.window.ChatEvidenceGraph.view(assistantA).status==='ready','ACK cleanup erased final evidence');
     const wrapperB=fakeElement('synthetic-message-B');
@@ -520,10 +627,18 @@ test('WP-U final provenance belongs to its answer and never borrows global evide
     assert(assistantB.dataset.ariaText.includes('only answer text'),'answer B body missing');
     const panelB=wrapperB.querySelector('[data-answer-provenance]');
     assert(panelB,'answer B empty provenance state missing');
+    assert(context.window.ChatEvidenceGraph.view(assistantB).status==='ready','explicitly empty evidence was lost');
     assert(!nodeText(panelB).includes('POISON_GLOBAL_SOURCE'),'answer text was promoted to evidence');
     assert(!nodeText(panelB).includes('OWN_SOURCE_A'),'answer B borrowed answer A evidence');
     assert(nodeText(panelA).includes('OWN_SOURCE_A'),'answer B replaced answer A snapshot');
     assert(!nodeText(panelA).includes('synthetic-run-A'),'raw run identity leaked to provenance DOM');
+    const missingEvidence=fakeElement('synthetic-answer-without-evidence');
+    elements.get('chatWindow').appendChild(missingEvidence);
+    context.__missingEvidence=missingEvidence;
+    vm.runInContext("rememberActiveRunIdentity(711,'synthetic-run-missing'); " +
+      "renderChatEvent({type:'final',sessionId:711,traceTurnId:891706,data:'Answer without an evidence receipt'}," +
+      "globalThis.__missingEvidence,'final',activeRunIdentitySnapshot())",context);
+    assert(context.window.ChatEvidenceGraph.view(missingEvidence).status==='unavailable','missing evidence looked like zero sources');
     const wrapperC=fakeElement('synthetic-message-C');
     const assistantC=fakeElement('synthetic-answer-C');
     wrapperC.appendChild(assistantC);
@@ -556,14 +671,14 @@ test('terminal observation never promotes requested model and retains legacy mod
   assert(fixtureEnd>=0,'repository DOM fixture boundary missing');
   const cases=[
     {name:'missing',payload:{modelUsed:'synthetic-requested',observedModel:null,
-      observedReason:'response_model_missing'},rail:'응답 UNKNOWN',mode:'chat'},
+      observedReason:'response_model_missing'},rail:'선택 synthetic-requested · 응답 모델 미관측',mode:'chat'},
     {name:'actual-alias',payload:{modelUsed:'synthetic-requested',observedModel:'actual/alias:v2'},
       rail:'응답 actual/alias:v2',mode:'chat'},
     {name:'snake-alias',payload:{modelUsed:'synthetic-requested',observed_model:'actual/snake:v2'},
       rail:'응답 actual/snake:v2',mode:'chat'},
     {name:'legacy',payload:{modelUsed:'synthetic-legacy'},rail:'응답 synthetic-legacy',mode:'chat'},
     {name:'missing-history',payload:{modelUsed:'history:fallback:recent',observedModel:null,
-      observedReason:'response_model_missing'},rail:'응답 UNKNOWN',mode:'HISTORY_RECENT'},
+      observedReason:'response_model_missing'},rail:'선택 synthetic-requested · 응답 모델 미관측',mode:'HISTORY_RECENT'},
     {name:'legacy-history',payload:{modelUsed:'history:fallback:recent'},
       rail:'응답 recent history',mode:'HISTORY_RECENT'}
   ];

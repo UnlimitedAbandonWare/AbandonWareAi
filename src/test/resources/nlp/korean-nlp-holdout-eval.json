@@ -1,0 +1,427 @@
+{
+  "schemaVersion": 1,
+  "split": "holdout",
+  "novelEntities": [
+    "졸라빅",
+    "키르온",
+    "Zevranik",
+    "Qorbelith",
+    "자르빅",
+    "베샤룬",
+    "뤼베닉",
+    "시알록",
+    "하르민트",
+    "쥬바렌",
+    "Plenovar",
+    "Coxilune",
+    "Kiravess",
+    "Uldromek",
+    "오즐랙",
+    "라샤븐",
+    "트레니크",
+    "Orlathin",
+    "Nexullab",
+    "Byvrax",
+    "Rolvatek",
+    "Freyzarn",
+    "Vylume",
+    "Garvokel",
+    "Sarnivox",
+    "도즐메트",
+    "카브넬",
+    "노르지크"
+  ],
+  "cases": [
+    {
+      "id": "H01-01", "category": "punctuation", "kind": "normal",
+      "query": "졸라빅이 세냐,\n키르온이 세냐？",
+      "group": "punctuation-91",
+      "expect": {"comparison":true,"operands":["졸라빅","키르온"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "H01-02", "category": "punctuation", "kind": "equivalent",
+      "query": "졸라빅이 세냐. 키르온이 세냐?",
+      "group": "punctuation-91",
+      "expect": {"comparison":true,"operands":["졸라빅","키르온"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "H01-03", "category": "punctuation", "kind": "equivalent",
+      "query": "졸라빅 vs 키르온？",
+      "group": "punctuation-91",
+      "expect": {"comparison":true,"operands":["졸라빅","키르온"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "H01-04", "category": "punctuation", "kind": "counterexample",
+      "query": "졸라빅， 키르온 목록만 적어.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[]}
+    },
+    {
+      "id": "H01-05", "category": "punctuation", "kind": "boundary",
+      "query": "졸라빅  키르온  !",
+      "expect": {"normalizedContains":["졸라빅 키르온!"]}
+    },
+    {
+      "id": "H01-06", "category": "punctuation", "kind": "boundary",
+      "query": "졸라빅：키르온",
+      "expect": {"comparison":false}
+    },
+    {
+      "id": "H02-01", "category": "comparatives", "kind": "normal",
+      "query": "Zevranik랑 Qorbelith 중에서 누가 더 유리해?",
+      "group": "comparatives-91",
+      "expect": {"comparison":true,"operands":["Zevranik","Qorbelith"],"comparisonOnly":true,"condition":"","policy":"DISAMBIGUATE"}
+    },
+    {
+      "id": "H02-02", "category": "comparatives", "kind": "equivalent",
+      "query": "Zevranik 대비 Qorbelith",
+      "group": "comparatives-91",
+      "expect": {"comparison":true,"operands":["Zevranik","Qorbelith"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "H02-03", "category": "comparatives", "kind": "equivalent",
+      "query": "Zevranik vs Qorbelith 중 누가 더 세냐?",
+      "group": "comparatives-91",
+      "expect": {"comparison":true,"operands":["Zevranik","Qorbelith"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "H02-04", "category": "comparatives", "kind": "boundary",
+      "query": "Zevranik 비교 가능해?",
+      "expect": {"comparison":false}
+    },
+    {
+      "id": "H02-05", "category": "comparatives", "kind": "counterexample",
+      "query": "Qorbelith의 설정값을 그대로 읽어 줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"expands":false}
+    },
+    {
+      "id": "H02-06", "category": "comparatives", "kind": "boundary",
+      "query": "Zevranik vs Qorbelith? 공식 출처를 알려줘.",
+      "expect": {"comparison":true,"operands":["Zevranik","Qorbelith"],"expands":true}
+    },
+    {
+      "id": "H03-01", "category": "colloquial-asr", "kind": "normal",
+      "query": "자르빅랑 베샤룬 가운데 누가 더 강해？",
+      "group": "colloquial-asr-91",
+      "expect": {"comparison":true,"operands":["자르빅","베샤룬"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "H03-02", "category": "colloquial-asr", "kind": "equivalent",
+      "query": "자르빅랑 베샤룬중뭐가더나음",
+      "group": "colloquial-asr-91",
+      "expect": {"comparison":true,"operands":["자르빅","베샤룬"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "H03-03", "category": "colloquial-asr", "kind": "equivalent",
+      "query": "자르빅하고 베샤룬 차이좀요",
+      "group": "colloquial-asr-91",
+      "expect": {"comparison":true,"operands":["자르빅","베샤룬"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "H03-04", "category": "colloquial-asr", "kind": "boundary",
+      "query": "자르빅가쌤？",
+      "expect": {"comparison":false,"normalizedContains":["자르빅","?"]}
+    },
+    {
+      "id": "H03-05", "category": "colloquial-asr", "kind": "counterexample",
+      "query": "“베샤룬쌤이 말했어”는 그대로 받아써.",
+      "expect": {"comparison":false,"protected":["“베샤룬쌤이 말했어”"]}
+    },
+    {
+      "id": "H03-06", "category": "colloquial-asr", "kind": "boundary",
+      "query": "베샤룬 뭐죠？",
+      "expect": {"comparison":false,"normalizedContains":["베샤룬","?"]}
+    },
+    {
+      "id": "H04-01", "category": "typos-spacing-loanwords", "kind": "normal",
+      "query": "뤼베닉의 ㅈㅓ ㅇ ㅂ ㅗ를 남겨줘.",
+      "expect": {"typoContains":["뤼베닉","정보"]}
+    },
+    {
+      "id": "H04-02", "category": "typos-spacing-loanwords", "kind": "boundary",
+      "query": "시알록 조합을 적어줘.",
+      "expect": {"typoContains":["시알록","조합"]}
+    },
+    {
+      "id": "H04-03", "category": "typos-spacing-loanwords", "kind": "counterexample",
+      "query": "“ㅈㅓ ㅇ ㅂ ㅗ”는 뤼베닉 파일의 표현 그대로야.",
+      "expect": {"typoContains":["“ㅈㅓ ㅇ ㅂ ㅗ”"],"protected":["“ㅈㅓ ㅇ ㅂ ㅗ”"]}
+    },
+    {
+      "id": "H04-04", "category": "typos-spacing-loanwords", "kind": "boundary",
+      "query": "뤼베닉   로드밸런서   흐름을 읽어줘.",
+      "expect": {"normalizedContains":["뤼베닉 로드밸런서 흐름을"],"typoContains":["로드밸런서"]}
+    },
+    {
+      "id": "H04-05", "category": "typos-spacing-loanwords", "kind": "normal",
+      "query": "시알록 텔레메트리​ 값을 검토해줘.",
+      "expect": {"typoContains":["텔레메트리 값을"]}
+    },
+    {
+      "id": "H04-06", "category": "typos-spacing-loanwords", "kind": "counterexample",
+      "query": "시알록 문서에는 “핫–스왑”이라고 써 있어.",
+      "expect": {"protected":["“핫–스왑”"],"typoContains":["“핫–스왑”"]}
+    },
+    {
+      "id": "H05-01", "category": "synonyms", "kind": "normal",
+      "query": "하르민트의 의미가 뭐야?",
+      "expect": {"definitional":true,"comparison":false}
+    },
+    {
+      "id": "H05-02", "category": "synonyms", "kind": "boundary",
+      "query": "쥬바렌는 무엇인가요？",
+      "expect": {"definitional":true,"comparison":false}
+    },
+    {
+      "id": "H05-03", "category": "synonyms", "kind": "normal",
+      "query": "하르민트와 쥬바렌 차이좀요",
+      "expect": {"comparison":true,"operands":["하르민트","쥬바렌"]}
+    },
+    {
+      "id": "H05-04", "category": "synonyms", "kind": "normal",
+      "query": "하르민트하고 쥬바렌 차이점좀 알려줘",
+      "expect": {"comparison":true,"operands":["하르민트","쥬바렌"]}
+    },
+    {
+      "id": "H05-05", "category": "synonyms", "kind": "counterexample",
+      "query": "하르민트의 표시 순서만 바꿔줘.",
+      "expect": {"definitional":false,"comparison":false}
+    },
+    {
+      "id": "H05-06", "category": "synonyms", "kind": "boundary",
+      "query": "“쥬바렌 표기”를 제목으로 써.",
+      "expect": {"definitional":false,"comparison":false}
+    },
+    {
+      "id": "H06-01", "category": "entities-aliases", "kind": "normal",
+      "query": "X 무기는?",
+      "history": ["User: 이 대화에서는 Plenovar를 X라고 부를게."],
+      "expect": {"alias":"Plenovar","aliasQuery":"Plenovar의 무기는?"}
+    },
+    {
+      "id": "H06-02", "category": "entities-aliases", "kind": "boundary",
+      "query": "G 조합은?",
+      "history": ["User: 이 대화에서는 Plenovar를 G라고 부를게","User: 이 대화에서는 Coxilune를 G라고 부를게"],
+      "expect": {"alias":"Coxilune","aliasQuery":"Coxilune 조합은?"}
+    },
+    {
+      "id": "H06-03", "category": "entities-aliases", "kind": "counterexample",
+      "query": "X 파티는?",
+      "history": ["Assistant: 이 대화에서는 Plenovar를 X라고 부를게."],
+      "expect": {"alias":null}
+    },
+    {
+      "id": "H06-04", "category": "entities-aliases", "kind": "boundary",
+      "query": "다른 대상 G 조합은?",
+      "history": ["User: 이 대화에서는 Coxilune를 G라고 부를게"],
+      "expect": {"alias":null}
+    },
+    {
+      "id": "H06-05", "category": "entities-aliases", "kind": "counterexample",
+      "query": "X 무기는?",
+      "history": [],
+      "expect": {"alias":null}
+    },
+    {
+      "id": "H06-06", "category": "entities-aliases", "kind": "normal",
+      "query": "Plenovar vs Coxilune 차이 알려줘",
+      "expect": {"comparison":true,"operands":["Plenovar","Coxilune"]}
+    },
+    {
+      "id": "H07-01", "category": "ko-en-mixed", "kind": "normal",
+      "query": "Kiravess vs Uldromek 중에 누가 더 나아？",
+      "group": "ko-en-mixed-91",
+      "expect": {"comparison":true,"operands":["Kiravess","Uldromek"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "H07-02", "category": "ko-en-mixed", "kind": "equivalent",
+      "query": "Kiravess versus Uldromek 차이좀",
+      "group": "ko-en-mixed-91",
+      "expect": {"comparison":true,"operands":["Kiravess","Uldromek"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "H07-03", "category": "ko-en-mixed", "kind": "boundary",
+      "query": "Kiravess compared with Uldromek",
+      "expect": {"comparison":true,"operands":["Kiravess","Uldromek"]}
+    },
+    {
+      "id": "H07-04", "category": "ko-en-mixed", "kind": "counterexample",
+      "query": "“Kiravess versus Uldromek”라고 log에 남겨.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"quotedOrHypothetical":true}
+    },
+    {
+      "id": "H07-05", "category": "ko-en-mixed", "kind": "normal",
+      "query": "Kiravess랑 Uldromek 중에 뭐가 더 좋아?",
+      "group": "ko-en-mixed-91",
+      "expect": {"comparison":true,"operands":["Kiravess","Uldromek"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "H07-06", "category": "ko-en-mixed", "kind": "boundary",
+      "query": "Uldromek의 latest release 근거 있어?",
+      "expect": {"recency":true,"evidenceSearch":true}
+    },
+    {
+      "id": "H08-01", "category": "compound-conditional", "kind": "normal",
+      "query": "오즐랙 vs 라샤븐",
+      "expect": {"comparison":true,"operands":["오즐랙","라샤븐"],"comparisonOnly":true,"condition":""}
+    },
+    {
+      "id": "H08-02", "category": "compound-conditional", "kind": "counterexample",
+      "query": "오즐랙 vs 라샤븐 without a warm cache",
+      "differsFrom": "H08-01",
+      "group": "compound-conditional-91",
+      "expect": {"comparison":true,"operands":["오즐랙","라샤븐"],"condition":"without a warm cache","abstains":true}
+    },
+    {
+      "id": "H08-03", "category": "compound-conditional", "kind": "equivalent",
+      "query": "오즐랙 vs. 라샤븐 without a warm cache?",
+      "group": "compound-conditional-91",
+      "expect": {"comparison":true,"operands":["오즐랙","라샤븐"],"condition":"without a warm cache"}
+    },
+    {
+      "id": "H08-04", "category": "compound-conditional", "kind": "boundary",
+      "query": "오즐랙 vs 라샤븐 비교해줘. 별도로 트레니크의 구조도 알려줘.",
+      "differsFrom": "H08-01",
+      "expect": {"comparison":true,"operands":["오즐랙","라샤븐"],"compound":true,"comparisonOnly":false}
+    },
+    {
+      "id": "H08-05", "category": "compound-conditional", "kind": "normal",
+      "query": "트레니크 vs Orlathin over a noisy link",
+      "expect": {"comparison":true,"operands":["트레니크","Orlathin"],"condition":"over a noisy link"}
+    },
+    {
+      "id": "H08-06", "category": "compound-conditional", "kind": "boundary",
+      "query": "트레니크 vs 노르지크 at low voltage",
+      "expect": {"comparison":true,"operands":["트레니크","노르지크"],"condition":"at low voltage"}
+    },
+    {
+      "id": "H09-01", "category": "multi-turn-coreference", "kind": "normal",
+      "query": "그러면 다음은?",
+      "history": ["User: 도즐메트가 누구냐?","Assistant: 도즐메트를 소개합니다."],
+      "group": "multi-turn-coreference-91",
+      "expect": {"followUp":true,"carry":"도즐메트"}
+    },
+    {
+      "id": "H09-02", "category": "multi-turn-coreference", "kind": "equivalent",
+      "query": "그게 뭐야?",
+      "history": ["User: 도즐메트가 누구냐?","Assistant: 도즐메트를 소개합니다."],
+      "group": "multi-turn-coreference-91",
+      "expect": {"followUp":true,"carry":"도즐메트"}
+    },
+    {
+      "id": "H09-03", "category": "multi-turn-coreference", "kind": "boundary",
+      "query": "자세히 말해 봐.",
+      "history": ["User: 도즐메트가 누구냐?","Assistant: 도즐메트를 소개합니다."],
+      "group": "multi-turn-coreference-91",
+      "expect": {"followUp":true,"carry":"도즐메트"}
+    },
+    {
+      "id": "H09-04", "category": "multi-turn-coreference", "kind": "counterexample",
+      "query": "별개로 카브넬 사용법을 정리해 주세요.",
+      "history": ["User: 도즐메트가 누구냐?","Assistant: 도즐메트를 소개합니다."],
+      "expect": {"followUp":false}
+    },
+    {
+      "id": "H09-05", "category": "multi-turn-coreference", "kind": "counterexample",
+      "query": "화제 전환. 카브넬은 무엇인가요?",
+      "history": ["User: 도즐메트가 누구냐?","Assistant: 도즐메트를 소개합니다."],
+      "expect": {"topicReset":true,"followUp":false}
+    },
+    {
+      "id": "H09-06", "category": "multi-turn-coreference", "kind": "boundary",
+      "query": "그럼 무기는?",
+      "history": ["User: 도즐메트가 누구냐?","Assistant: 도즐메트를 소개합니다.","User: 도즐메트 말고 카브넬"],
+      "expect": {"followUp":true,"carry":"카브넬"}
+    },
+    {
+      "id": "H10-01", "category": "negation-hypothetical-quoted-exception", "kind": "normal",
+      "query": "Nexullab vs Byvrax 비교해줘.",
+      "expect": {"comparison":true,"operands":["Nexullab","Byvrax"]}
+    },
+    {
+      "id": "H10-02", "category": "negation-hypothetical-quoted-exception", "kind": "counterexample",
+      "query": "「Nexullab vs Byvrax 비교」라는 문장만 인용해.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"quotedOrHypothetical":true,"protected":["「Nexullab vs Byvrax 비교」"]}
+    },
+    {
+      "id": "H10-03", "category": "negation-hypothetical-quoted-exception", "kind": "boundary",
+      "query": "Nexullab와 Byvrax 비교하지 않아도 돼. 대신 Rolvatek vs Freyzarn",
+      "expect": {"comparison":true,"operands":["Rolvatek","Freyzarn"],"negation":true}
+    },
+    {
+      "id": "H10-04", "category": "negation-hypothetical-quoted-exception", "kind": "boundary",
+      "query": "만약 Rolvatek와 Freyzarn가 같다면 무슨 일이 생겨?",
+      "expect": {"quotedOrHypothetical":true}
+    },
+    {
+      "id": "H10-05", "category": "negation-hypothetical-quoted-exception", "kind": "counterexample",
+      "query": "비교하지 마. Nexullab 하나만 적어줘.",
+      "expect": {"comparison":false,"comparisonOnly":false,"operands":[],"negation":true}
+    },
+    {
+      "id": "H10-06", "category": "negation-hypothetical-quoted-exception", "kind": "normal",
+      "query": "Rolvatek vs Freyzarn 비교해줘.",
+      "expect": {"comparison":true,"operands":["Rolvatek","Freyzarn"]}
+    },
+    {
+      "id": "H11-01", "category": "recency-local-guards", "kind": "normal",
+      "query": "Vylume 최신으로 어떤 변화가 있나요?",
+      "expect": {"recency":true,"evidenceSearch":true,"publicSearch":true,"expands":true,"policy":"RECALL"}
+    },
+    {
+      "id": "H11-02", "category": "recency-local-guards", "kind": "normal",
+      "query": "Garvokel latest release notes 요약해줘.",
+      "expect": {"recency":true,"publicSearch":true}
+    },
+    {
+      "id": "H11-03", "category": "recency-local-guards", "kind": "counterexample",
+      "query": "Read the current local state for Vylume and 요약해줘.",
+      "expect": {"evidenceSearch":false,"publicSearch":false}
+    },
+    {
+      "id": "H11-04", "category": "recency-local-guards", "kind": "counterexample",
+      "query": "Garvokel에 대해 update my settings 요청을 처리해줘.",
+      "expect": {"evidenceSearch":false}
+    },
+    {
+      "id": "H11-05", "category": "recency-local-guards", "kind": "boundary",
+      "query": "“오늘 Vylume가 발표됐다”라는 문장만 적어줘.",
+      "expect": {"recency":false}
+    },
+    {
+      "id": "H11-06", "category": "recency-local-guards", "kind": "boundary",
+      "query": "Garvokel 뉴스가 궁금해.",
+      "meta": {"bypassMode":true},
+      "expect": {"searchOff":false,"policy":"PRECISION"}
+    },
+    {
+      "id": "H12-01", "category": "special-inputs", "kind": "boundary",
+      "query": "Sarnivox 링크 https://sarnivox.example/x?q=가%20나 의 쿼리를 읽어줘.",
+      "expect": {"protected":["https://sarnivox.example/x?q=가%20나"],"normalizedContains":["https://sarnivox.example/x?q=가%20나"],"hygieneContains":["https://sarnivox.example/x?q=가%20나"],"typoContains":["https://sarnivox.example/x?q=가%20나"],"special":true}
+    },
+    {
+      "id": "H12-02", "category": "special-inputs", "kind": "boundary",
+      "query": "`Sarnivox({a: 7, b: '가  나'})` 에서 입력값만 설명해줘.",
+      "expect": {"protected":["`Sarnivox({a: 7, b: '가  나'})`"],"normalizedContains":["`Sarnivox({a: 7, b: '가  나'})`"],"hygieneContains":["`Sarnivox({a: 7, b: '가  나'})`"],"typoContains":["`Sarnivox({a: 7, b: '가  나'})`"],"special":true}
+    },
+    {
+      "id": "H12-03", "category": "special-inputs", "kind": "boundary",
+      "query": "R:\\Zevranik\\Sarnivox\\내역.yaml 의 위치만 확인해줘.",
+      "expect": {"protected":["R:\\Zevranik\\Sarnivox\\내역.yaml"],"normalizedContains":["R:\\Zevranik\\Sarnivox\\내역.yaml"],"hygieneContains":["R:\\Zevranik\\Sarnivox\\내역.yaml"],"typoContains":["R:\\Zevranik\\Sarnivox\\내역.yaml"],"special":true}
+    },
+    {
+      "id": "H12-04", "category": "special-inputs", "kind": "boundary",
+      "query": "Sarnivox v18.6.29 버전을 그대로 적어줘.",
+      "expect": {"protected":["v18.6.29"],"normalizedContains":["v18.6.29"],"hygieneContains":["v18.6.29"],"typoContains":["v18.6.29"],"special":true}
+    },
+    {
+      "id": "H12-05", "category": "special-inputs", "kind": "boundary",
+      "query": "Sarnivox 전체 무게가 6.75kg 이라고 기록해줘.",
+      "expect": {"protected":["6.75kg"],"normalizedContains":["6.75kg"],"hygieneContains":["6.75kg"],"typoContains":["6.75kg"],"special":true}
+    },
+    {
+      "id": "H12-06", "category": "special-inputs", "kind": "counterexample",
+      "query": "Sarnivox 시제품의 출시 경위를 적어줘.",
+      "expect": {"special":false,"protectedCount":0}
+    }
+  ]
+}
