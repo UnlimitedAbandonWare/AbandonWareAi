@@ -1,0 +1,17 @@
+{
+ "lane": "guard",
+ "status": "DONE",
+ "tests_run": 14,
+ "tests_failed": 0,
+ "public_api": ["own_add", "own_list", "can_kill", "kill"],
+ "notes": [
+  "kill() is dry-run by default; execute=True re-validates uid before each signal, deepest first",
+  "tree=True: every descendant independently passes can_kill; unowned listed refused, never signalled",
+  "ledger JSON: <ledger>.lock O_EXCL mutex + os.replace atomic write; env PEX_LEDGER override",
+  "audit NDJSON guard/audit.ndjson (env PEX_AUDIT override)",
+  "protected = system smss csrss wininit winlogon services lsass svchost explorer code cursor + devin*/codex* prefixes",
+  "owner-mismatch only when both ledger by and caller PEX_AGENT_ID are set and differ",
+  "tests only signal a child python process the test itself spawned; uv python shim chains handled as late-appearing descendants",
+  "rulecheck NOT_RUN: scripts/rulecheck/run.py absent"
+ ]
+}

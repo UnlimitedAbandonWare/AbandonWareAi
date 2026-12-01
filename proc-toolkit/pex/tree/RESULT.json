@@ -1,0 +1,10 @@
+{"lane":"tree","status":"DONE","tests_run":25,"tests_failed":0,
+"public_api":["build_tree","render_text","subtree","ancestors","filter_name"],
+"notes":[
+ "node = {uid,pid,name,ppid,create_time,rss_mb,cpu_pct,children}; additive fields beyond contract are intentional",
+ "orphan = ppid absent | only self-candidate | parent create_time > child create_time; orphans surface as roots",
+ "cycle members (incl. pid==ppid) are unreachable from roots -> post-pass emits them as orphan roots, iterative DFS, never recurses",
+ "ancestors(snap,pid) is parent-first and INCLUDES the chain's orphan root (acceptance: ancestors(snap_a,3100)==[devin.exe]); differs from ports._ancestor_names which drops the boundary root",
+ "render line = '<pid> <name> <rss_mb>MB [<cpu>%]'; null metric renders '-' / '[-]' (no fabricated zeroes); deterministic sort (pid,create_time,uid)",
+ "CLI: --from snap.json [--pid N] [--name X] [--depth D] [--json]; --from omitted -> live collect via collect lane; malformed input prints {ok:false,error_class:schema} exit 0; --pid not found exit 2",
+ "verified: 'Ran 25 tests ... OK' exit 0; '--help' exit 0; malformed.json -> error_class schema exit 0"]}
