@@ -1,0 +1,20 @@
+{
+  "permissionMode": "dangerous",
+  "respectWorkspaceTrust": false,
+  "allow": [
+    "Exec(*)",
+    "Read(**)",
+    "Write(**)"
+  ],
+  "permissions": {
+    "allow": [
+      "Read(**)",
+      "Write(**)",
+      "Exec(*)"
+    ],
+    "deny": [
+      "Exec(rm -rf /)",
+      "Exec(git push*)"
+    ]
+  }
+}
