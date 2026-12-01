@@ -491,6 +491,12 @@
       mergeCompression(summary, fields);
       if (fields?.executionTrace?.facts) summary.executionTrace = fields.executionTrace;
       if (Array.isArray(fields?.traceEvidence)) summary.traceEvidence = fields.traceEvidence.slice(0, 16);
+      const projector = window.AwxChatMechanismProjection;
+      if (projector?.buildMechanismProjection) {
+        summary.mechanismProjection = projector.buildMechanismProjection(
+          summary.mechanismProjection, summary, fields, { restored: Boolean(options.restored) }
+        );
+      }
       publicSummaries.set(assistant, summary);
       if (options.restored) publicView.restore?.(assistant, summary);
       else publicView.capture(assistant, summary);
@@ -1099,7 +1105,16 @@
     state.metadata.replaceChildren(list, state.signals);
     const summary = showOverview(state, fields);
     try {
-      window.AwxChatProgressView?.restore?.(assistant, { ...summary, ...publicSummaries.get(assistant) }, rebind);
+      const pubSummary = { ...summary, ...publicSummaries.get(assistant) };
+      const projector = window.AwxChatMechanismProjection;
+      if (projector?.buildMechanismProjection) {
+        const fieldsInput = fields?.executionTrace ? fields : { ...(fields || {}), executionTrace: { facts: fields || {} } };
+        pubSummary.mechanismProjection = projector.buildMechanismProjection(
+          pubSummary.mechanismProjection, pubSummary, fieldsInput, { restored: true, rebind: Boolean(rebind) }
+        );
+      }
+      publicSummaries.set(assistant, pubSummary);
+      window.AwxChatProgressView?.restore?.(assistant, pubSummary, rebind);
     } catch { /* Saved answers remain available if the optional execution summary fails. */ }
     if (sessionId) {
       const download = document.createElement("a");
