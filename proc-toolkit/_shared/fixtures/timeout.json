@@ -1,0 +1,38 @@
+{
+  "case": "timeout",
+  "processes": [
+    {
+      "pid": 300,
+      "ppid": 4,
+      "name": "slow.exe",
+      "priority": 8,
+      "thread_count": 1,
+      "uid": "S-1-5-21-300",
+      "alive": true
+    }
+  ],
+  "connections": [
+    {
+      "proto": "tcp",
+      "local_addr": "127.0.0.1",
+      "local_port": 9090,
+      "remote_addr": "0.0.0.0",
+      "remote_port": 0,
+      "state": "Listen",
+      "pid": 300
+    }
+  ],
+  "hang_ms": 30000,
+  "raw_errors": [
+    {
+      "text": "operation exceeded deadline querying pid 300",
+      "pid": 300
+    }
+  ],
+  "access_denied_pids": [],
+  "expected": {
+    "must_error_classes": [
+      "timeout"
+    ]
+  }
+}

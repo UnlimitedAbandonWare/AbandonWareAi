@@ -1,0 +1,22 @@
+{
+ "pid": 2100,
+ "uid": "2100@1762680600",
+ "exe": "C:\\bin\\java.exe",
+ "cwd": "C:\\app",
+ "num_handles": 900,
+ "num_threads": 80,
+ "open_files": [
+  "C:\\app\\logs\\app.log"
+ ],
+ "modules": [
+  "C:\\Windows\\System32\\ntdll.dll",
+  "C:\\jdk\\bin\\server\\jvm.dll"
+ ],
+ "env": {
+  "PATH": "C:\\bin",
+  "OPENAI_API_KEY": "sk-should-never-appear",
+  "JAVA_HOME": "C:\\jdk"
+ },
+ "children": [],
+ "errors": []
+}

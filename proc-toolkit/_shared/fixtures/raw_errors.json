@@ -1,0 +1,33 @@
+{
+  "crash": [
+    {
+      "text": "Unhandled exception while reading process record with null pid",
+      "pid": null
+    }
+  ],
+  "zombie": [
+    {
+      "text": "port 8080 still bound by pid 9999 which is not running (zombie/orphan)",
+      "pid": 9999,
+      "port": 8080
+    }
+  ],
+  "timeout": [
+    {
+      "text": "operation exceeded deadline querying pid 300",
+      "pid": 300
+    }
+  ],
+  "permission": [
+    {
+      "text": "Access is denied when opening process 4 (WinError 5)",
+      "pid": 4,
+      "code": 5
+    }
+  ],
+  "schema": [
+    {
+      "unexpected": true
+    }
+  ]
+}

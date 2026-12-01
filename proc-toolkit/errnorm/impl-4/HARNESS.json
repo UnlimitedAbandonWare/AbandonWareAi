@@ -1,0 +1,270 @@
+{
+  "tool": "errnorm",
+  "impl": "impl-4",
+  "passed": 5,
+  "total": 5,
+  "elapsed_ms": 748,
+  "peak_mb": 13.344,
+  "cases": [
+    {
+      "tool": "errnorm",
+      "impl": "impl-4",
+      "case": "crash",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 146,
+      "peak_mb": 13.074,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "errnorm",
+        "impl": "impl-4",
+        "case": "crash",
+        "ok": true,
+        "error_class": "crash",
+        "message": "process record unusable: null pid, missing keys ['name']; naive indexing raises",
+        "pid": null,
+        "port": null,
+        "uid": "S-1-5-21-101",
+        "findings": [],
+        "errors": [
+          {
+            "error_class": "crash",
+            "message": "process record unusable: null pid, missing keys ['name']; naive indexing raises",
+            "pid": null,
+            "port": null,
+            "uid": "S-1-5-21-101"
+          },
+          {
+            "error_class": "crash",
+            "message": "connection record has null pid",
+            "pid": null,
+            "port": 7001,
+            "uid": null
+          },
+          {
+            "error_class": "crash",
+            "message": "Unhandled exception while reading process record with null pid",
+            "pid": null,
+            "port": null,
+            "uid": null
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 0,
+          "strategy": "pipeline+structural-scans; unmatched->schema"
+        }
+      },
+      "schema_errors": []
+    },
+    {
+      "tool": "errnorm",
+      "impl": "impl-4",
+      "case": "zombie",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 160,
+      "peak_mb": 8.469,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "errnorm",
+        "impl": "impl-4",
+        "case": "zombie",
+        "ok": true,
+        "error_class": "zombie",
+        "message": "port 8080 held by dead/orphan pid 9999",
+        "pid": 9999,
+        "port": 8080,
+        "uid": null,
+        "findings": [],
+        "errors": [
+          {
+            "error_class": "zombie",
+            "message": "port 8080 held by dead/orphan pid 9999",
+            "pid": 9999,
+            "port": 8080,
+            "uid": null
+          },
+          {
+            "error_class": "zombie",
+            "message": "orphan process dead-holder.exe pid 9999 alive=False",
+            "pid": 9999,
+            "port": null,
+            "uid": "S-1-5-21-9999"
+          },
+          {
+            "error_class": "zombie",
+            "message": "port 8080 still bound by pid 9999 which is not running (zombie/orphan)",
+            "pid": 9999,
+            "port": 8080,
+            "uid": null
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 0,
+          "strategy": "pipeline+structural-scans; unmatched->schema"
+        }
+      },
+      "schema_errors": []
+    },
+    {
+      "tool": "errnorm",
+      "impl": "impl-4",
+      "case": "timeout",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 158,
+      "peak_mb": 8.141,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "errnorm",
+        "impl": "impl-4",
+        "case": "timeout",
+        "ok": true,
+        "error_class": "timeout",
+        "message": "hang_ms 30000 exceeds --timeout-ms 800; timeout emitted without waiting",
+        "pid": null,
+        "port": null,
+        "uid": null,
+        "findings": [],
+        "errors": [
+          {
+            "error_class": "timeout",
+            "message": "hang_ms 30000 exceeds --timeout-ms 800; timeout emitted without waiting",
+            "pid": null,
+            "port": null,
+            "uid": null
+          },
+          {
+            "error_class": "timeout",
+            "message": "operation exceeded deadline querying pid 300",
+            "pid": 300,
+            "port": null,
+            "uid": null
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 0,
+          "strategy": "pipeline+structural-scans; unmatched->schema"
+        }
+      },
+      "schema_errors": []
+    },
+    {
+      "tool": "errnorm",
+      "impl": "impl-4",
+      "case": "permission",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 139,
+      "peak_mb": 13.344,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "errnorm",
+        "impl": "impl-4",
+        "case": "permission",
+        "ok": true,
+        "error_class": "permission",
+        "message": "access denied opening pid 4",
+        "pid": 4,
+        "port": null,
+        "uid": null,
+        "findings": [],
+        "errors": [
+          {
+            "error_class": "permission",
+            "message": "access denied opening pid 4",
+            "pid": 4,
+            "port": null,
+            "uid": null
+          },
+          {
+            "error_class": "permission",
+            "message": "Access is denied when opening process 4 (WinError 5)",
+            "pid": 4,
+            "port": null,
+            "uid": null
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 0,
+          "strategy": "pipeline+structural-scans; unmatched->schema"
+        }
+      },
+      "schema_errors": []
+    },
+    {
+      "tool": "errnorm",
+      "impl": "impl-4",
+      "case": "schema",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 145,
+      "peak_mb": 12.672,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "errnorm",
+        "impl": "impl-4",
+        "case": "schema",
+        "ok": true,
+        "error_class": "schema",
+        "message": "process record is not an object: str",
+        "pid": null,
+        "port": null,
+        "uid": null,
+        "findings": [],
+        "errors": [
+          {
+            "error_class": "schema",
+            "message": "process record is not an object: str",
+            "pid": null,
+            "port": null,
+            "uid": null
+          },
+          {
+            "error_class": "schema",
+            "message": "process pid has wrong type: 'abc'",
+            "pid": null,
+            "port": null,
+            "uid": null
+          },
+          {
+            "error_class": "schema",
+            "message": "connection local_port has wrong type: 'oops'",
+            "pid": null,
+            "port": null,
+            "uid": null
+          },
+          {
+            "error_class": "schema",
+            "message": "connection pid has wrong type: 'nope'",
+            "pid": null,
+            "port": null,
+            "uid": null
+          },
+          {
+            "error_class": "schema",
+            "message": "raw error record unclassifiable -> schema (dict)",
+            "pid": null,
+            "port": null,
+            "uid": null
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 0,
+          "strategy": "pipeline+structural-scans; unmatched->schema"
+        }
+      },
+      "schema_errors": []
+    }
+  ]
+}

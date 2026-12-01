@@ -1,0 +1,5 @@
+pid	ppid	name	port	uid	status	leftover
+200	4	alive.exe	8081	S-1-5-21-200	Established	0
+500	200	new.exe	18000	S-1-5-21-500	Listen	0
+10	11	loop-a.exe		S-1-5-21-10	Running	0
+11	10	loop-b.exe		S-1-5-21-11	Running	0
