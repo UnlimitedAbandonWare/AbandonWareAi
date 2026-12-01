@@ -444,6 +444,48 @@
       "rule": "provider-key",
       "oid": "6bd05d0eea9f996abe8722ffec4609f6af3debee",
       "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: LF-normalized git index blob OID for audited synthetic fixture"
+    },
+    {
+      "path": "proc-toolkit/pex/redact/tests/test_redact.py",
+      "rule": "private-key",
+      "oid": "c34392f80e709347b2b5b96e521e8e8d2e0bd921",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: single-rule match for pre-push guard on synthetic redaction test"
+    },
+    {
+      "path": "rule-breaker/test/policy.test.js",
+      "rule": "provider-key",
+      "oid": "597b171451300b1e0312b12c8c938227223e28f5",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: single-rule match for pre-push guard on audited synthetic fixture"
+    },
+    {
+      "path": "scripts/rulecheck/tests/e2e/cases.json",
+      "rule": "sensitive-assignment",
+      "oid": "03521cf9dd71ec4740009b22cc702153e4c28e44",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: rulecheck-SYNTHETIC-token-not-a-credential synthetic e2e fixture"
+    },
+    {
+      "path": "scripts/test_checkpoint_java_redaction_labels.py",
+      "rule": "provider-key",
+      "oid": "93dbb94de6d99b9dbe8082cd48c9d25834330b54",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: single-rule match for pre-push guard on audited synthetic fixture"
+    },
+    {
+      "path": "scripts/test_checkpoint_java_redaction_labels.py",
+      "rule": "private-key",
+      "oid": "93dbb94de6d99b9dbe8082cd48c9d25834330b54",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: single-rule match for pre-push guard on audited synthetic fixture"
+    },
+    {
+      "path": "scripts/tests/test_memsync_self_reflection.py",
+      "rule": "provider-key",
+      "oid": "c6a76fffdb0a039aeb615fb50d2317ccb20d9531",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: single-rule match for pre-push guard on audited synthetic fixture"
+    },
+    {
+      "path": "tests/test_tool_efficiency_antipatterns.py",
+      "rule": "provider-key",
+      "oid": "d26ddca5e23e536763f7687a32c4bb8e39834d00",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: single-rule match for pre-push guard on audited synthetic fixture"
     }
   ]
 }
