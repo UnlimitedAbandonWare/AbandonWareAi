@@ -30,7 +30,10 @@ param(
     [switch]$SkipRecords,
     [switch]$SkipProcesses,
     [switch]$Quiet,
-    [switch]$Tick
+    [switch]$Tick,
+    [switch]$ReapTracked,
+    [int]$TrackChildPid = 0,
+    [switch]$TrackSessionHelper
 )
 
 $ErrorActionPreference = 'Stop'
@@ -211,8 +214,13 @@ function Get-ProtectedSet {
     )
     $maps = Build-ProcMaps $Procs
     $byId = $maps.byId; $byParent = $maps.byParent
-    $set = @{}; $why = @{}
-    $mark = { param($procId, $reason) $procId = [int]$procId; if (-not $set.ContainsKey($procId)) { $set[$procId] = $true; $why[$procId] = $reason } }
+    $set = @{}; $why = @{}; $structural = @{}
+    $mark = {
+        param($procId, $reason)
+        $procId = [int]$procId
+        if ($reason -notmatch '^(name/path/cmd|cmd):') { $structural[$procId] = $true }
+        if (-not $set.ContainsKey($procId)) { $set[$procId] = $true; $why[$procId] = $reason }
+    }
     $markSub = { param($procId, $reason) & $mark $procId $reason; foreach ($d in (Get-SubtreePidList $procId $byParent)) { & $mark $d $reason } }
     $markAnc = { param($procId, $reason) $pp = $byId[[int]$procId]; if ($pp) { foreach ($a in (Get-AncestorPidList $pp $byId)) { & $mark $a $reason } } }
 
@@ -234,7 +242,7 @@ function Get-ProtectedSet {
     foreach ($ap in @($LiveTestPids)) { & $markSub $ap 'live-test-active.json' }
     & $mark $SelfPid 'self'; & $markAnc $SelfPid 'self-ancestor'
     foreach ($sp in @($ExtraSelfPids)) { & $mark $sp 'self-extra' }
-    return @{ set = $set; why = $why; byId = $byId; byParent = $byParent }
+    return @{ set = $set; why = $why; structural = $structural; byId = $byId; byParent = $byParent }
 }
 
 # ---------- 후보 선정 ----------
@@ -417,40 +425,412 @@ function Write-Utf8Json($obj, [string]$path) {
 }
 
 # ---------- 종료 단계 ----------
+function Invoke-IdentityBoundReap {
+    param([int]$ProcessId, [long]$CreationUtc, [int]$GraceSec, $Tracked, [long]$ExpectedCpu)
+    if ($ProcessId -le 0 -or $ProcessId -eq $PID -or $CreationUtc -le 0) { return 'skip-identity-missing' }
+    $gp = $null
+    try {
+        $gp = Get-Process -Id $ProcessId -ErrorAction Stop
+        # Pin the process object before reading its identity. CIM has microsecond precision.
+        $handle = $gp.Handle
+        if ($gp.HasExited) { return 'vanished' }
+        $actual = $gp.StartTime.ToUniversalTime().Ticks
+        if ([math]::Abs($actual - $CreationUtc) -ge 10) { return 'skip-pid-reuse' }
+        if (-not ('Demo1.ReaperProcessHandle' -as [type])) {
+            Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace Demo1 {
+    public static class ReaperProcessHandle {
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool TerminateProcess(IntPtr handle, uint exitCode);
+    }
+}
+'@
+        }
+        $owners = Get-OwnerMap -Pids @($ProcessId)
+        if ($owners[$ProcessId] -ne [Security.Principal.WindowsIdentity]::GetCurrent().Name) { return 'skip-owner-unverified' }
+        $conns = Get-ConnPidMap
+        if (-not $conns.complete) { return 'skip-network-unknown' }
+        if ($conns.listen.ContainsKey($ProcessId) -or $conns.estab.ContainsKey($ProcessId)) { return 'skip-network-active' }
+        if ($Tracked) {
+            $gate = Test-ReaperHelperAtStop $Tracked $ExpectedCpu
+            if ($gate) { return $gate }
+            $conns = Get-ConnPidMap
+            if (-not $conns.complete) { return 'skip-network-unknown' }
+            if ($conns.listen.ContainsKey($ProcessId) -or $conns.estab.ContainsKey($ProcessId)) { return 'skip-network-active' }
+        }
+        if ($gp.HasExited) { return 'vanished' }
+        if ($gp.MainWindowHandle -ne [IntPtr]::Zero) { return 'skip-gui-active' }
+        # Never re-resolve the numeric PID or ask Windows to expand a live process tree.
+        if (-not [Demo1.ReaperProcessHandle]::TerminateProcess($handle, 1)) {
+            if ($gp.HasExited) { return 'vanished' }
+            return 'termination-failed'
+        }
+        if ($gp.WaitForExit(([math]::Min(5, [math]::Max(1, $GraceSec)) * 1000))) { return 'killed-force' }
+        return 'exit-unconfirmed'
+    } catch {
+        return 'skip-process-unverified'
+    } finally {
+        if ($gp) { $gp.Dispose() }
+    }
+}
+
+function Test-ReaperHelperAtStop($Receipt, [long]$ExpectedCpu) {
+    $id = [int]$Receipt.pid
+    $target = Get-CimInstance Win32_Process -Filter "ProcessId=$id" -ErrorAction Stop
+    if (-not $target) { return 'vanished' }
+    if ($target.Name -ine 'powershell.exe' -or -not $target.CommandLine -or -not $target.CreationDate -or
+        $target.CreationDate.ToUniversalTime().Ticks -ne [long]$Receipt.creationUtc -or
+        $target.ParentProcessId -ne [int]$Receipt.launcherPid) { return 'skip-helper-identity' }
+    if ($null -eq $target.KernelModeTime -or $null -eq $target.UserModeTime -or
+        ([long]$target.KernelModeTime + [long]$target.UserModeTime) -ne $ExpectedCpu) { return 'skip-helper-busy' }
+    foreach ($guard in $Receipt.guards) {
+        $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + [int]$guard.pid) -ErrorAction Stop
+        if ($p -and (-not $p.CreationDate -or $p.CreationDate.ToUniversalTime().Ticks -eq [long]$guard.creationUtc)) {
+            return 'skip-helper-guard-active'
+        }
+    }
+    $consoleExe = Join-Path $env:SystemRoot 'System32\conhost.exe'
+    foreach ($child in (Get-CimInstance Win32_Process -Filter "ParentProcessId=$id" -ErrorAction Stop)) {
+        if ($child.ExecutablePath -ine $consoleExe -or
+            (Get-CimInstance Win32_Process -Filter ('ParentProcessId=' + [int]$child.ProcessId) -ErrorAction Stop)) {
+            return 'skip-helper-dependent'
+        }
+    }
+    if (@(Get-NetUDPEndpoint -ErrorAction Stop | Where-Object OwningProcess -eq $id).Count) { return 'skip-network-active' }
+    if (Get-CimInstance Win32_Service -Filter "ProcessId=$id" -ErrorAction Stop) { return 'skip-service-owned' }
+    return ''
+}
+
+function Get-TrackedReaperDirectory([string]$StateDir) {
+    $path = Join-Path $StateDir 'tracked'
+    for ($part = [IO.DirectoryInfo]::new([IO.Path]::GetFullPath($path)); $part; $part = $part.Parent) {
+        $item = Get-Item -LiteralPath $part.FullName -ErrorAction SilentlyContinue
+        if ($item -and (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+            throw 'invalid-tracked-directory'
+        }
+    }
+    return $path
+}
+
+function Remove-ExpiredReaperReceipts([string]$StateDir, [datetime]$CutoffUtc, [int]$Limit) {
+    $stats = @{ removed = 0; bytes = 0L; skipped = 0 }
+    $dir = Get-TrackedReaperDirectory $StateDir
+    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return $stats }
+    $terminal = '^(?<id>[1-9][0-9]{0,9})-(?<birth>[1-9][0-9]{0,18})\.(vanished|skip-pid-reuse|killed-force|stopped-test-server|released-exited-test-server|skip-server-replaced)\.json$'
+    $examined = 0
+    foreach ($file in ([IO.DirectoryInfo]::new($dir).EnumerateFiles('*.json'))) {
+        if ($examined -ge $Limit) { break }
+        if ($file.Name -cnotmatch $terminal -or $file.LastWriteTimeUtc -ge $CutoffUtc -or
+            $file.Length -gt 2048 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+        $expectedId = $Matches['id']; $expectedBirth = $Matches['birth']
+        $examined++
+        try {
+            $size = $file.Length; $mtime = $file.LastWriteTimeUtc
+            $stream = [IO.File]::Open($file.FullName, 'Open', 'Read', 'None')
+            try {
+                if ($stream.Length -ne $size) { throw 'receipt-size-changed' }
+                $reader = [IO.StreamReader]::new($stream)
+                try { $receipt = $reader.ReadToEnd() | ConvertFrom-Json -ErrorAction Stop }
+                finally { $reader.Dispose() }
+            } finally { $stream.Dispose() }
+            if ($receipt.schema -notin @('demo1.reaper-child.v1','demo1.reaper-child.v2') -or
+                [string]$receipt.pid -cne $expectedId -or [string]$receipt.creationUtc -cne $expectedBirth) {
+                throw 'receipt-identity-mismatch'
+            }
+            $file.Refresh()
+            if (-not $file.Exists -or $file.Length -ne $size -or $file.LastWriteTimeUtc -ne $mtime -or
+                ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'receipt-changed' }
+            $file.Delete()
+            $stats.removed++
+            $stats.bytes += $size
+        } catch { $stats.skipped++ }
+    }
+    return $stats
+}
+
+function Get-ReaperSessionGuards($Launcher) {
+    [int]$ownerPid = 0; [long]$ownerStart = 0
+    if (-not [int]::TryParse($env:AWX_REAPER_SESSION_PID, [ref]$ownerPid) -or $ownerPid -le 0 -or
+        -not [long]::TryParse($env:AWX_REAPER_SESSION_START, [ref]$ownerStart) -or $ownerStart -le 0) {
+        throw 'invalid-session-owner'
+    }
+    $chain = @()
+    $current = $Launcher
+    for ($i = 0; $i -lt 16; $i++) {
+        $id = [int]$current.ProcessId
+        $start = $current.CreationDate.ToUniversalTime().Ticks
+        $chain += @{ pid = $id; creationUtc = $start }
+        if ($id -eq $ownerPid) {
+            $owners = Get-OwnerMap -Pids @($ownerPid)
+            if ([math]::Abs($start - $ownerStart) -ge 10 -or
+                $owners[$id] -ne [Security.Principal.WindowsIdentity]::GetCurrent().Name) { break }
+            return $chain
+        }
+        $parent = Get-CimInstance Win32_Process -Filter ('ProcessId=' + [int]$current.ParentProcessId) -ErrorAction Stop
+        if (-not $parent -or -not $parent.CreationDate -or $parent.CreationDate -gt $current.CreationDate -or
+            $parent.SessionId -ne $Launcher.SessionId) { break }
+        $current = $parent
+    }
+    throw 'session-owner-not-in-launch-chain'
+}
+
+function Find-ReaperTestServer($Child, [string]$Session) {
+    $root = Split-Path -Parent $PSScriptRoot
+    $dir = Join-Path $root 'var\agent-test-server'
+    foreach ($folder in (Get-ChildItem -LiteralPath $dir -Directory -ErrorAction Stop)) {
+        if ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+        $file = Get-Item -LiteralPath (Join-Path $folder.FullName 'server.json') -ErrorAction SilentlyContinue
+        if (-not $file -or $file.Length -gt 16384 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+        try { $server = [IO.File]::ReadAllText($file.FullName) | ConvertFrom-Json } catch { continue }
+        if ($server.schema -eq 'awx.agent-test-server.v1' -and $server.session -ceq $Session -and
+            $server.controlRoot -eq $root -and $server.agent -ceq $folder.Name -and
+            [int]$server.pid -eq [int]$Child.ProcessId -and
+            [math]::Abs([long]$server.processStartTicks - $Child.CreationDate.ToUniversalTime().Ticks) -lt 10) {
+            return $server
+        }
+    }
+    throw 'test-server-receipt-not-bound'
+}
+
+function Register-ReaperChild([int]$ChildPid, [string]$StateDir, [switch]$SessionHelper) {
+    # A launcher opts in only a direct child it created, from its own PowerShell process.
+    if ($ChildPid -le 0 -or $ChildPid -eq $PID) { throw 'not-direct-child' }
+    $child = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $ChildPid) -ErrorAction Stop
+    $me = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $PID) -ErrorAction Stop
+    if (-not $me -or -not $child -or -not $child.CreationDate -or -not $child.CommandLine -or
+        $child.ParentProcessId -ne $PID -or $child.SessionId -le 0 -or $child.SessionId -ne $me.SessionId -or
+        $child.CreationDate -lt $me.CreationDate) { throw 'not-direct-owned-child' }
+    $owners = Get-OwnerMap -Pids @($ChildPid)
+    if (-not $owners.ContainsKey($ChildPid)) { $owners = Get-OwnerMap -Pids @($ChildPid) }
+    if ($owners[$ChildPid] -ne [Security.Principal.WindowsIdentity]::GetCurrent().Name) { throw 'child-owner-unverified' }
+    $dir = Get-TrackedReaperDirectory $StateDir
+    [void][IO.Directory]::CreateDirectory($dir)
+    $creation = $child.CreationDate.ToUniversalTime().Ticks
+    $path = Join-Path $dir ("{0}-{1}.pending.json" -f $ChildPid, $creation)
+    $receipt = @{ schema = 'demo1.reaper-child.v1'; pid = $ChildPid; creationUtc = $creation; launcherPid = $PID }
+    # ATS passes its JVM options through the staged Java argument file.
+    $testServer = $env:AWX_REAPER_SESSION_PID -and $child.Name -ieq 'java.exe' -and
+        $child.CommandLine -match '\s@"?[^"\r\n]+[\\/]agent-test-server[\\/](ats-[a-f0-9]{32})[\\/]java\.args"?\s*$'
+    if ($testServer -or $SessionHelper) {
+        if ($testServer) {
+            $server = Find-ReaperTestServer $child $Matches[1]
+            $receipt.kind = 'test-server'
+            $receipt.agent = $server.agent; $receipt.session = $server.session
+            $receipt.processStartTicks = [long]$server.processStartTicks
+        } else {
+            if ($env:AWX_REAPER_SESSION_PID -ne [string]$PID -or $child.Name -ine 'powershell.exe') {
+                throw 'invalid-session-helper'
+            }
+            $receipt.kind = 'helper'
+        }
+        $receipt.guards = @(Get-ReaperSessionGuards $me)
+        $receipt.schema = 'demo1.reaper-child.v2'
+    }
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($receipt | ConvertTo-Json -Compress))
+    $stream = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+    return $receipt
+}
+
+function Stop-ReaperTestServer($Tracked, [switch]$TargetWasObserved) {
+    $root = Split-Path -Parent $PSScriptRoot
+    $agentId = [string]$Tracked.agent
+    if ($agentId -cnotmatch '^[a-z0-9][a-z0-9_-]{0,47}$' -or $Tracked.session -cnotmatch '^ats-[a-f0-9]{32}$') {
+        return 'skip-server-binding'
+    }
+    try {
+        . (Join-Path $root 'scripts\agent_test_server.ps1') -Action stop -Agent $agentId
+        $context = New-AtsContext $agentId '' $root
+        $lock = Enter-AtsLock $context
+        try {
+            $server = Read-AtsReceipt $context
+            if (-not $server -or $server.session -cne $Tracked.session -or [int]$server.pid -ne [int]$Tracked.pid -or
+                [long]$server.processStartTicks -ne [long]$Tracked.processStartTicks) { return 'skip-server-replaced' }
+            if (-not $server.PSObject.Properties['reaper'] -or -not $server.reaper -or
+                $server.reaper.schema -ne 'demo1.reaper-child.v2' -or
+                [int]$server.reaper.launcherPid -ne [int]$Tracked.launcherPid -or
+                [long]$server.reaper.creationUtc -ne [long]$Tracked.creationUtc) { return 'skip-server-binding' }
+            $publishedGuards = @($server.reaper.guards | ForEach-Object { '{0}:{1}' -f $_.pid, $_.creationUtc })
+            $trackedGuards = @($Tracked.guards | ForEach-Object { '{0}:{1}' -f $_.pid, $_.creationUtc })
+            if (($publishedGuards -join ',') -cne ($trackedGuards -join ',')) { return 'skip-server-binding' }
+            foreach ($g in $Tracked.guards) {
+                $currentGuard = Get-CimInstance Win32_Process -Filter ('ProcessId=' + [int]$g.pid) -ErrorAction Stop
+                if ($currentGuard -and (-not $currentGuard.CreationDate -or
+                    $currentGuard.CreationDate.ToUniversalTime().Ticks -eq [long]$g.creationUtc)) { return 'skip-server-guard-active' }
+            }
+            # ATS exposes a health check but has no cooperative stop endpoint. Only release an exited instance.
+            if ($TargetWasObserved -or (Get-CimInstance Win32_Process -Filter ('ProcessId=' + [int]$server.pid) -ErrorAction Stop)) {
+                return 'keep-live-test-server-owner-stop-required'
+            }
+            $connections = @(Get-NetTCPConnection -ErrorAction Stop | Where-Object OwningProcess -eq $server.pid)
+            if (@($connections | Where-Object State -in @('Established','SynSent','SynReceived','CloseWait')).Count) { return 'skip-server-network-active' }
+            $listeners = @($connections | Where-Object State -eq 'Listen')
+            if (@($listeners | Where-Object { $_.LocalPort -notin @($server.port, $server.managementPort) -or
+                $_.LocalAddress -notin @('127.0.0.1','::1') }).Count -gt 0) { return 'skip-server-foreign-listener' }
+            $result = Stop-AtsServer $context $server -ExitedOnly
+            if ($result.ok -and $result.leaseReleased) { return 'released-exited-test-server' }
+            return 'server-stop-unconfirmed'
+        } finally { $lock.Dispose() }
+    } catch {
+        if ($_.Exception.Message -in @('lease-release-lease-heartbeat-live-or-unverified','lease-heartbeat-live-or-unverified','process-still-live')) {
+            return 'keep-server-owner-or-lease-active'
+        }
+        return 'server-stop-unconfirmed'
+    }
+}
+
+function Get-ReaperHelperObservation($Process, [string]$ReceiptHash, $Observation, [switch]$Preview) {
+    if (-not $Observation -or $Process.Name -ine 'powershell.exe' -or
+        $null -eq $Process.KernelModeTime -or $null -eq $Process.UserModeTime) { return $null }
+    $cpu = [long]$Process.KernelModeTime + [long]$Process.UserModeTime
+    $now = ([datetime]$Observation.now).ToUniversalTime().Ticks
+    $prior = $Observation.previous[$ReceiptHash]
+    $first = $now
+    if ($prior -and ($prior.cpu -is [long] -or $prior.cpu -is [int]) -and [long]$prior.cpu -eq $cpu -and
+        $prior.first -is [long] -and $prior.last -is [long] -and
+        [long]$prior.first -gt 0 -and [long]$prior.first -le [long]$prior.last -and
+        $now -ge [long]$prior.last -and ($now - [long]$prior.last) -le [TimeSpan]::FromMinutes(45).Ticks) {
+        $first = [long]$prior.first
+    }
+    if (-not $Preview) { $Observation.next[$ReceiptHash] = @{ first = $first; last = $now; cpu = $cpu } }
+    return @{ ready = ($now - $first -ge [TimeSpan]::FromMinutes(20).Ticks); cpu = $cpu }
+}
+
+function Invoke-TrackedReaper($Prot, [string]$StateDir, [int]$Limit, [int]$GraceSec, [switch]$Preview, $Observation) {
+    $dir = Get-TrackedReaperDirectory $StateDir
+    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return }
+    $attempts = 0
+    foreach ($file in (Get-ChildItem -LiteralPath $dir -Filter '*.pending.json' -File | Sort-Object Name)) {
+        if ($file.Length -gt 2048 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+        try {
+            $raw = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 -ErrorAction Stop
+            $r = $raw | ConvertFrom-Json
+            if ($r.schema -notin @('demo1.reaper-child.v1','demo1.reaper-child.v2') -or [int]$r.pid -le 0 -or [long]$r.creationUtc -le 0 -or
+                [int]$r.launcherPid -le 0 -or $r.launcherPid -eq $r.pid -or
+                $file.Name -cne ("{0}-{1}.pending.json" -f [int]$r.pid, [long]$r.creationUtc)) { continue }
+            $scoped = $r.schema -eq 'demo1.reaper-child.v2'
+            if ($scoped) {
+                if ($r.kind -notin @('helper','test-server') -or @($r.guards).Count -lt 1 -or
+                    [int]$r.guards[0].pid -ne [int]$r.launcherPid -or
+                    @($r.guards | Where-Object { [int]$_.pid -le 0 -or [long]$_.creationUtc -le 0 }).Count) { continue }
+                $liveGuards = @($r.guards | Where-Object {
+                    $guard = $Prot.byId[[int]$_.pid]
+                    $guard -and (-not $guard.CreationDate -or $guard.CreationDate.ToUniversalTime().Ticks -eq [long]$_.creationUtc)
+                })
+                if ($liveGuards.Count) {
+                    [pscustomobject]@{ pid = [int]$r.pid; creationUtc = [long]$r.creationUtc; result = 'keep-live-guard' }
+                    continue
+                }
+            }
+        } catch { continue }
+        $id = [int]$r.pid
+        $p = $Prot.byId[$id]
+        $matchesIdentity = $p -and $p.CreationDate -and $p.CreationDate.ToUniversalTime().Ticks -eq [long]$r.creationUtc
+        if ($p -and (-not $p.CreationDate -or $p.ParentProcessId -ne [int]$r.launcherPid -or
+            $Prot.byId.ContainsKey([int]$p.ParentProcessId))) {
+            [pscustomobject]@{ pid = $id; creationUtc = [long]$r.creationUtc; result = 'keep-parent-or-identity-unverified' }
+            continue
+        }
+        if (-not $scoped -and $p -and $Prot.set.ContainsKey($id)) {
+            [pscustomobject]@{ pid = $id; creationUtc = [long]$r.creationUtc; result = 'keep-protected' }
+            continue
+        }
+        if ($scoped -and $p) {
+            # A test server's own registered listen/lease protection is validated under the ATS lock.
+            if (($r.kind -eq 'helper' -and $Prot.structural.ContainsKey($id)) -or
+                ($r.kind -eq 'test-server' -and $Prot.trackedActivity -and $Prot.trackedActivity.ContainsKey($id))) {
+                [pscustomobject]@{ pid = $id; creationUtc = [long]$r.creationUtc; result = 'keep-protected' }
+                continue
+            }
+        }
+        if ($scoped -and $r.kind -eq 'helper' -and $p) {
+            # Windows can attach a console host even to a hidden PowerShell helper.
+            # A system console leaf exits with the client; every other child defers cleanup.
+            $consoleExe = Join-Path $env:SystemRoot 'System32\conhost.exe'
+            $otherChildren = @($Prot.byParent[$id] | Where-Object { $_ -and
+                ($_.ExecutablePath -ine $consoleExe -or $Prot.byParent.ContainsKey([int]$_.ProcessId)) })
+            if ($otherChildren.Count) {
+                [pscustomobject]@{ pid = $id; creationUtc = [long]$r.creationUtc; result = 'keep-dependent-child' }
+                continue
+            }
+        }
+        if ($matchesIdentity) {
+            if (-not $scoped -or $r.kind -ne 'helper') {
+                $reason = if ($scoped) { 'keep-live-test-server-owner-stop-required' } else { 'keep-legacy-no-session-proof' }
+                [pscustomobject]@{ pid = $id; creationUtc = [long]$r.creationUtc; result = $reason }
+                continue
+            }
+            if ($Prot.trackedNetwork -and ($Prot.trackedNetwork.listen.ContainsKey($id) -or $Prot.trackedNetwork.estab.ContainsKey($id))) {
+                [pscustomobject]@{ pid = $id; creationUtc = [long]$r.creationUtc; result = 'keep-network-active' }
+                continue
+            }
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { $receiptHash = [Convert]::ToBase64String($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($raw))) }
+            finally { $sha.Dispose() }
+            $sample = Get-ReaperHelperObservation $p $receiptHash $Observation -Preview:$Preview
+            if (-not $sample -or -not $sample.ready) {
+                [pscustomobject]@{ pid = $id; creationUtc = [long]$r.creationUtc; result = 'watch-idle' }
+                continue
+            }
+        }
+        if ($Preview) {
+            $outcome = if (-not $p) { 'record-only-process-not-observed' }
+                elseif ($p.CreationDate.ToUniversalTime().Ticks -ne [long]$r.creationUtc) { 'record-only-identity-mismatch' }
+                else { 'candidate-live-recheck-required' }
+            [pscustomobject]@{ pid = $id; creationUtc = [long]$r.creationUtc; result = $outcome }
+            continue
+        }
+        if ($scoped -and $r.kind -eq 'test-server') {
+            if ($p -and $p.CreationDate.ToUniversalTime().Ticks -ne [long]$r.creationUtc) { continue }
+            $retryKey = 'server:' + $file.Name
+            $retryAt = if ($Observation) { [long]$Observation.previous[$retryKey].retryAt } else { 0L }
+            $observedAt = if ($Observation) { ([datetime]$Observation.now).ToUniversalTime().Ticks } else { 0L }
+            if ($retryAt -gt $observedAt) {
+                $Observation.next[$retryKey] = @{ retryAt = $retryAt }
+                continue
+            }
+            if ($attempts -ge $Limit) { continue }
+            $attempts++
+            $outcome = Stop-ReaperTestServer $r -TargetWasObserved:([bool]$p)
+            if ($Observation -and $outcome -notin @('released-exited-test-server','skip-server-replaced')) {
+                $Observation.next[$retryKey] = @{ retryAt = $observedAt + [TimeSpan]::FromHours(1).Ticks }
+            }
+        }
+        elseif (-not $p) { $outcome = 'vanished' }
+        elseif ($p.CreationDate.ToUniversalTime().Ticks -ne [long]$r.creationUtc) { $outcome = 'skip-pid-reuse' }
+        else {
+            if ($attempts -ge $Limit) { continue }
+            if ([IO.File]::ReadAllText($file.FullName) -cne $raw) { continue }
+            $attempts++
+            $outcome = Invoke-IdentityBoundReap -ProcessId $id -CreationUtc $r.creationUtc -GraceSec $GraceSec -Tracked $r -ExpectedCpu $sample.cpu
+            if ($outcome -notin @('killed-force','vanished','skip-pid-reuse')) { $Observation.next.Remove($receiptHash) }
+        }
+        $recorded = $false
+        if ($outcome -in 'killed-force','vanished','skip-pid-reuse','released-exited-test-server','skip-server-replaced') {
+            $terminal = Join-Path $dir ($file.Name -replace '\.pending\.json$', ".$outcome.json")
+            try {
+                [IO.File]::Move($file.FullName, $terminal)
+                [IO.File]::SetLastWriteTimeUtc($terminal, [datetime]::UtcNow)
+                $recorded = $true
+            } catch { Write-Warning 'tracked-terminal-record-unconfirmed' }
+        }
+        [pscustomobject]@{ pid = $id; creationUtc = [long]$r.creationUtc; result = $outcome; terminalRecorded = $recorded }
+    }
+}
+
 function Invoke-CandidateKill {
     param($Candidates, $ProtectedInfo, [int]$GracefulWait, [bool]$DoApply)
-    # 네이티브 stderr → ErrorRecord 가 호출자의 EA Stop 아래 던져지는 것을 차단
-    $ErrorActionPreference = 'Continue'
-    $byParent = $ProtectedInfo.byParent
-    $killSet = @{}; foreach ($c in $Candidates) { $killSet[[int]$c.pid] = $true }
-    foreach ($c in $Candidates) { $c.result = $(if ($DoApply) { 'pending' } else { 'candidate' }) }
-    if (-not $DoApply -or $Candidates.Count -eq 0) { return }
-
     foreach ($c in $Candidates) {
+        $c.result = 'candidate'
+        if (-not $DoApply) { continue }
         $procId = [int]$c.pid
-        try {
-            $gp = Get-Process -Id $procId -ErrorAction Stop
-            $closed = $false
-            try { $closed = $gp.CloseMainWindow() } catch {}
-            if (-not $closed) { & taskkill.exe /PID $procId 2>&1 | Out-Null }
-            $c.result = 'graceful-sent'
-        } catch { $c.result = 'vanished' }
-    }
-    if ($GracefulWait -gt 0) { Start-Sleep -Seconds $GracefulWait }
-    foreach ($c in $Candidates) {
-        if ($c.result -eq 'vanished') { continue }
-        $procId = [int]$c.pid
-        $alive = $null -ne (Get-Process -Id $procId -ErrorAction SilentlyContinue)
-        if (-not $alive) { $c.result = 'killed-graceful'; continue }
-        $allSubInSet = $true
-        foreach ($d in (Get-SubtreePidList $procId $byParent)) { if (-not $killSet.ContainsKey([int]$d)) { $allSubInSet = $false; break } }
-        try {
-            if ($allSubInSet) { & taskkill.exe /PID $procId /T /F 2>&1 | Out-Null; $mode = 'force-tree' }
-            else { & taskkill.exe /PID $procId /F 2>&1 | Out-Null; $mode = 'force' }
-            Start-Sleep -Milliseconds 300
-            $still = $null -ne (Get-Process -Id $procId -ErrorAction SilentlyContinue)
-            $c.result = $(if ($still) { 'survived-force' } else { "killed-$mode" })
-        } catch { $c.result = "error:$($_.Exception.Message)" }
+        $snapshot = $ProtectedInfo.byId[$procId]
+        if (-not $snapshot -or -not $snapshot.CreationDate -or $ProtectedInfo.set.ContainsKey($procId)) {
+            $c.result = 'skip-identity-missing-or-protected'; continue
+        }
+        $c.result = Invoke-IdentityBoundReap -ProcessId $procId -CreationUtc $snapshot.CreationDate.ToUniversalTime().Ticks -GraceSec $GracefulWait
     }
 }
 
@@ -599,15 +979,23 @@ function Get-TickCfg($Cfg) {
 }
 
 function Read-TickState([string]$path) {
-    $st = @{ tickCount = 0; lastTickAt = ''; lastArchiveAt = ''; lastChanSig = ''; prevListen = -1; entries = @{} }
+    $st = @{ tickCount = 0; lastTickAt = ''; lastArchiveAt = ''; lastReceiptRetentionAt = ''; lastChanSig = ''; prevListen = -1; entries = @{}; tracked = @{} }
     if (Test-Path -LiteralPath $path) {
         try { $j = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return $st }
-        foreach ($k in 'tickCount','lastTickAt','lastArchiveAt','lastChanSig','prevListen') {
+        foreach ($k in 'tickCount','lastTickAt','lastArchiveAt','lastReceiptRetentionAt','lastChanSig','prevListen') {
             if ($null -ne $j.$k) { $st[$k] = $j.$k }
         }
         if ($j.entries) { foreach ($pr in $j.entries.PSObject.Properties) { $st.entries[$pr.Name] = $pr.Value } }
+        if ($j.tracked) { foreach ($pr in $j.tracked.PSObject.Properties) { $st.tracked[$pr.Name] = $pr.Value } }
     }
     return $st
+}
+
+function Test-TickReceiptRetentionDue($State, [datetime]$Now) {
+    $last = [datetimeoffset]::MinValue
+    if (-not [datetimeoffset]::TryParse([string]$State.lastReceiptRetentionAt, [ref]$last)) { return $true }
+    $elapsed = $Now.ToUniversalTime() - $last.UtcDateTime
+    return ($elapsed.TotalMinutes -ge 30 -or $elapsed.TotalSeconds -lt 0)
 }
 
 function Get-TickKey($p) {
@@ -620,20 +1008,23 @@ function Get-TickKey($p) {
 
 function Get-ConnPidMap {
     # 반환 @{estab=@{pid=@(port)}, listen=@{pid=@(port)}} — Get-NetTCPConnection 우선, netstat 폴백
-    $estab = @{}; $listen = @{}
+    $estab = @{}; $listen = @{}; $complete = $true
     $addL = { param($m, $pid0, $port) if (-not $m[[int]$pid0]) { $m[[int]$pid0] = @() }; $m[[int]$pid0] += [int]$port }
     try {
         foreach ($c in (Get-NetTCPConnection -ErrorAction Stop)) {
             if ('' + $c.State -eq 'Listen') { & $addL $listen $c.OwningProcess $c.LocalPort }
-            elseif ('' + $c.State -eq 'Established') { & $addL $estab $c.OwningProcess $c.LocalPort }
+            elseif (('' + $c.State) -in @('Established','SynSent','SynReceived','CloseWait')) { & $addL $estab $c.OwningProcess $c.LocalPort }
         }
     } catch {
-        foreach ($line in (netstat -ano -p tcp 2>$null)) {
+        $rows = @(netstat.exe -ano -p tcp 2>$null)
+        # Diagnostic fallback is useful for reporting; it cannot authorize a stop.
+        $complete = $false
+        foreach ($line in $rows) {
             if ($line -match '^\s*TCP\s+\S+:(\d+)\s+\S+\s+LISTENING\s+(\d+)\s*$') { & $addL $listen $Matches[2] $Matches[1] }
             elseif ($line -match '^\s*TCP\s+\S+:(\d+)\s+\S+\s+ESTABLISHED\s+(\d+)\s*$') { & $addL $estab $Matches[2] $Matches[1] }
         }
     }
-    return @{ estab = $estab; listen = $listen }
+    return @{ estab = $estab; listen = $listen; complete = $complete }
 }
 
 function Get-ExternProtectedPids([string]$RootPath) {
@@ -647,7 +1038,8 @@ function Get-ExternProtectedPids([string]$RootPath) {
     )
     $runRoot = Join-Path $env:USERPROFILE 'grokbot-tools\devin-dispatch\runs'
     if (Test-Path -LiteralPath $runRoot) {
-        foreach ($rd in (Get-ChildItem -LiteralPath $runRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -gt (Get-Date).AddDays(-1) })) { $dirs += $rd.FullName }
+        # Dispatch retention moves only exited, unlocked runs to _archive. Their numeric PIDs can be reused.
+        foreach ($rd in (Get-ChildItem -LiteralPath $runRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne '_archive' -and $_.LastWriteTime -gt (Get-Date).AddDays(-1) })) { $dirs += $rd.FullName }
     }
     $skipRx = '"(status|state|result)"\s*:\s*"(done|released|closed|expired|stopped|aborted|finished|complete)"'
     foreach ($d in $dirs) {
@@ -685,18 +1077,39 @@ function Get-TickProtectedSet {
     )
     $prot = Get-ProtectedSet -Procs $Procs -Cfg $Cfg -SelfPid $SelfPid -ListenerPidMap $ListenerPidMap -LeasePids $LeasePids -LiveTestPids $LiveTestPids
     $set = $prot.set; $why = $prot.why; $byId = $prot.byId; $byParent = $prot.byParent
-    $mark = { param($id, $r) $id = [int]$id; if (-not $set.ContainsKey($id)) { $set[$id] = $true; $why[$id] = $r } }
-    $markSub = { param($id, $r) & $mark $id $r; foreach ($d in (Get-SubtreePidList $id $byParent)) { & $mark $d $r } }
+    $structural = $prot.structural
+    $activity = @{}
+    $prot.trackedActivity = $activity
+    $mark = {
+        param($id, $r, [bool]$IsStructural = $true)
+        $id = [int]$id
+        if ($IsStructural) { $structural[$id] = $true }
+        if (-not $set.ContainsKey($id)) { $set[$id] = $true; $why[$id] = $r }
+    }
+    $markSub = {
+        param($id, $r)
+        foreach ($target in @([int]$id) + @(Get-SubtreePidList $id $byParent)) {
+            & $mark $target $r
+            $activity[[int]$target] = $true
+        }
+    }
     foreach ($p in $Procs) {
         $cl = $p.CommandLine
         if ($null -eq $cl -or ('' + $cl).Trim() -eq '') { & $markSub ([int]$p.ProcessId) 'cmd-unreadable' }
     }
     foreach ($g in @($GuiPids)) { & $markSub $g 'gui-window' }
     foreach ($e in @($ExternPids)) { & $markSub $e 'extern-pid' }
+    foreach ($e in @($LiveTestPids)) { & $markSub $e 'live-test-active.json' }
     # 보호된 자손이 하나라도 있으면 조상 전부 보호 (마지막 패스 — 사유 ancestor-of-protected)
     foreach ($sp in @($set.Keys)) {
         $node = $byId[[int]$sp]
-        if ($node) { foreach ($a in (Get-AncestorPidList $node $byId)) { & $mark $a 'ancestor-of-protected' } }
+        if ($node) {
+            $structuralSource = $structural.ContainsKey([int]$sp)
+            foreach ($a in (Get-AncestorPidList $node $byId)) {
+                & $mark $a 'ancestor-of-protected' $structuralSource
+                if ($activity.ContainsKey([int]$sp)) { $activity[[int]$a] = $true }
+            }
+        }
     }
     return $prot
 }
@@ -762,10 +1175,15 @@ function Invoke-TickJudge {
         }
         if ($null -eq $p.CreationDate) { continue }
         if ($ageH -lt $minAge) { continue }
+        if ($null -eq $p.KernelModeTime -or $null -eq $p.UserModeTime) {
+            $row.decision = 'skip'; $row.reason = 'cpu-unreadable'
+            $rows.Add((New-Object PSObject -Property $row)); continue
+        }
         if ($true) {
             $parent = $byId[[int]$p.ParentProcessId]
             $parentAlive = ($null -ne $parent -and $parent.CreationDate -le $p.CreationDate)
             if ($parentAlive) { $row.reason = 'parent-alive' }
+            elseif ($listenN -gt 0) { $row.reason = 'listening' }
             elseif ($estabN -gt 0) { $row.reason = 'established' }
             elseif ($null -eq $prev -and $seenPid.ContainsKey($procId)) { $row.reason = 'pid-reuse' }
             else {
@@ -789,39 +1207,16 @@ function Invoke-TickJudge {
     return @{ entries = $entries; rows = $rows; protectedCounts = $protCounts }
 }
 
-function Protect-Secret([string]$s) {
-    return [regex]::Replace('' + $s, '(?i)(token|key|secret|password|bearer)\s*[=:]\s*\S+', '$1=***')
-}
-
 function Invoke-TickAction {
     param($Rows, $Prot, [string]$LogDir, [datetime]$Now, [int]$GraceSec)
-    $ErrorActionPreference = 'Continue'
-    $byParent = $Prot.byParent
     $qpath = Join-Path $LogDir ("quarantine-{0}.jsonl" -f $Now.ToString('yyyyMMdd'))
     $enc = New-Object System.Text.UTF8Encoding($false)
-    $actSet = @{}; foreach ($a in $Rows) { $actSet[[int]$a.pid] = $true }
     foreach ($a in $Rows) {
         $procId = [int]$a.pid
-        $wp = $null
-        try { $wp = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $procId) -ErrorAction Stop } catch {}
-        if (-not $wp) { $a.result = 'vanished'; continue }
-        if ($wp.CreationDate.ToUniversalTime().Ticks -ne [long]$a.creationUtc) { $a.result = 'skip-pid-reuse'; continue }  # TOCTOU 재확인
-        $q = [ordered]@{ ts = $Now.ToString('o'); pid = $procId; name = '' + $wp.Name; exe = '' + $wp.ExecutablePath
-            cmd = (Protect-Secret ('' + $wp.CommandLine)); ppid = [int]$wp.ParentProcessId
-            started = $wp.CreationDate.ToString('yyyy-MM-dd HH:mm:ss'); restartHint = (Protect-Secret ('' + $wp.CommandLine)) }
+        if ($Prot.set.ContainsKey($procId)) { $a.result = 'skip-protected'; continue }
+        $q = [ordered]@{ ts = $Now.ToString('o'); pid = $procId; name = $a.name; creationUtc = $a.creationUtc; event = 'attempt' }
         [IO.File]::AppendAllText($qpath, (($q | ConvertTo-Json -Compress) + "`r`n"), $enc)
-        try {
-            $gp = Get-Process -Id $procId -ErrorAction Stop
-            $closed = $false; try { $closed = $gp.CloseMainWindow() } catch {}
-            if (-not $closed) { & taskkill.exe /PID $procId 2>&1 | Out-Null }
-            if ($GraceSec -gt 0) { Start-Sleep -Seconds $GraceSec }
-            if ($null -eq (Get-Process -Id $procId -ErrorAction SilentlyContinue)) { $a.result = 'killed-graceful'; continue }
-            $allSub = $true
-            foreach ($d in (Get-SubtreePidList $procId $byParent)) { if (-not $actSet.ContainsKey([int]$d)) { $allSub = $false; break } }
-            if ($allSub) { & taskkill.exe /PID $procId /T /F 2>&1 | Out-Null; $a.result = 'killed-force-tree' }
-            else { Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue; $a.result = 'killed-force' }
-            if ($null -ne (Get-Process -Id $procId -ErrorAction SilentlyContinue)) { $a.result = 'survived-force' }
-        } catch { $a.result = "error:$($_.Exception.Message)" }
+        $a.result = Invoke-IdentityBoundReap -ProcessId $procId -CreationUtc $a.creationUtc -GraceSec $GraceSec
     }
 }
 
@@ -852,7 +1247,7 @@ function Write-TickReport {
     [void]$sb.AppendLine("- LISTEN sockets $($Ctx.listenSockets) · 고유 포트 $($Ctx.ports) · 소유 PID $($Ctx.ownerPids) ($ds vs prev)")
     $top = (@($Ctx.topOwners) | ForEach-Object { "$($_.n)x$($_.c)" }) -join ', '
     [void]$sb.AppendLine("- LISTEN 상위: $top")
-    if (@($Ctx.leaseRange).Count -gt 0) { [void]$sb.AppendLine("- 18190-18199 LISTEN: $(@($Ctx.leaseRange) -join ',') — agent_port_lease.py reap 권장") }
+    if (@($Ctx.leaseRange).Count -gt 0) { [void]$sb.AppendLine("- 18190-18199 LISTEN: $(@($Ctx.leaseRange) -join ',') — lease owner and heartbeat review") }
     foreach ($grp in @(@('strike1', $Ctx.strike1), @('strike2', $Ctx.strike2))) {
         $rows = @($grp[1] | ForEach-Object { "pid $($_.pid) $($_.name) $($_.ageH)h estab=$($_.estab) $($_.reason)" })
         [void]$sb.AppendLine("- $($grp[0]) ($($rows.Count)): $(($rows | Select-Object -First 12) -join '; ')")
@@ -879,14 +1274,26 @@ function Invoke-ReaperTick {
     $has = { param($k) $BoundParams.ContainsKey($k) -and $null -ne $BoundParams[$k] }
     $now = $BoundParams.Now; if ($now -eq [datetime]::MinValue) { $now = Get-Date }
     $stateDir = if ($(& $has 'TickStateDir')) { '' + $BoundParams.TickStateDir } elseif (($(& $has 'LogDir')) -and ('' + $BoundParams.LogDir)) { '' + $BoundParams.LogDir } else { Join-Path $rootPath $cfg.log_dir }
-    if (-not (Test-Path -LiteralPath $stateDir)) { New-Item -ItemType Directory -Path $stateDir -Force | Out-Null }
-    $statePath = Join-Path $stateDir $tk.state_file
-    $st = Read-TickState $statePath
-    $degraded = Test-Path -LiteralPath (Join-Path $stateDir $cfg.degraded_flag_name)
-    $applySw = ([bool]$BoundParams.Apply -and -not [bool]$BoundParams.DryRun)
-    $mode = Resolve-TickMode -ApplySwitch $applySw -State $st -FlagDir $stateDir -TCfg $tk -Degraded $degraded
+    $previewOnly = $BoundParams.ReapTracked -and $BoundParams.DryRun
+    $tickLock = $null
     $err = ''
     try {
+        if (-not $previewOnly) {
+            [void][IO.Directory]::CreateDirectory($stateDir)
+            # The scheduled task and the Python collector share this state and receipt directory.
+            try { $tickLock = [IO.File]::Open((Join-Path $stateDir 'tick.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
+            catch [IO.IOException] {
+                if (($_.Exception.HResult -band 0xffff) -notin @(32, 33)) { throw }
+                if (-not $BoundParams.Quiet) { Write-Output 'mode=busy reason=tick-lock-busy' }
+                $script:ReaperExitCode = 14
+                return
+            }
+        }
+        $statePath = Join-Path $stateDir $tk.state_file
+        $st = Read-TickState $statePath
+        $degraded = Test-Path -LiteralPath (Join-Path $stateDir $cfg.degraded_flag_name)
+        $applySw = ([bool]$BoundParams.Apply -and -not [bool]$BoundParams.DryRun)
+        $mode = Resolve-TickMode -ApplySwitch $applySw -State $st -FlagDir $stateDir -TCfg $tk -Degraded $degraded
         $procs = if (& $has 'TickProcs') { @($BoundParams.TickProcs) } else { @(Get-ProcTable) }
         $conns = if (& $has 'TickConns') { $BoundParams.TickConns } else { Get-ConnPidMap }
         $extern = if (& $has 'TickExternPids') { [int[]]@($BoundParams.TickExternPids) } else { Get-ExternProtectedPids $rootPath }
@@ -901,6 +1308,21 @@ function Invoke-ReaperTick {
         foreach ($port in $listenAll) { foreach ($pp in $conns.listen.GetEnumerator()) { if ($pp.Value -contains [int]$port -and -not $listenerMap.ContainsKey([int]$port)) { $listenerMap[[int]$port] = [int]$pp.Key } } }
         $liveTestPids = Get-ActiveJsonPids (Join-Path $rootPath $cfg.live_test_flag)
         $prot = Get-TickProtectedSet -Procs $procs -Cfg $cfg -SelfPid $PID -ListenerPidMap $listenerMap -LeasePids ([int[]]@($leaseInfo.pids)) -LiveTestPids $liveTestPids -ExternPids $extern -GuiPids $gui
+        $prot.trackedNetwork = $conns
+        $observation = @{ previous = $st.tracked; next = @{}; now = $now }
+        if ($previewOnly) {
+            # Preview never advances the normal tick's strikes, archive, rotation or channel.
+            $healthUrl = if (($(& $has 'HealthUrl')) -and ('' + $BoundParams.HealthUrl)) { '' + $BoundParams.HealthUrl } else { '' + $cfg.health_url }
+            $health = if ($healthUrl) { Get-HealthStatus $healthUrl ([int]$cfg.health_timeout_sec) }
+            $enabled = -not $BoundParams.SkipProcesses -and $mode -eq 'dryrun' -and $health -and $health.ok -and $conns.complete
+            $rows = if ($enabled) { @(Invoke-TrackedReaper -Prot $prot -StateDir $stateDir -Limit 1 -GraceSec $cfg.graceful_wait_sec -Observation $observation -Preview) }
+            if (-not $BoundParams.Quiet) {
+                [pscustomobject]@{ mode='tracked-preview'; actionEnabled=[bool]$enabled; tickMode=$mode
+                    networkComplete=[bool]$conns.complete; health=if ($health) { $health.code }; rows=@($rows | Where-Object { $_ }) } |
+                    ConvertTo-Json -Depth 4 -Compress
+            }
+            return
+        }
         $ownerMap = if (& $has 'TickOwnerMap') { $BoundParams.TickOwnerMap } else {
             $nameSet0 = @{}; foreach ($n in @($cfg.candidate_names)) { $nameSet0[('' + $n).ToLowerInvariant()] = $true }
             $pre = @($procs | Where-Object { $nameSet0.ContainsKey((('' + $_.Name) -replace '\.exe$', '').ToLowerInvariant()) -and ($now - $_.CreationDate).TotalHours -ge $tk.min_age_h } | ForEach-Object { [int]$_.ProcessId })
@@ -916,12 +1338,21 @@ function Invoke-ReaperTick {
         if (-not [bool]$BoundParams.TickSkipHealth -and $healthUrl0) {
             $healthPre = Get-HealthStatus $healthUrl0 ([int]$cfg.health_timeout_sec)
         }
-        if ($doAct) {
+        $tracked = @()
+        if ($BoundParams.ReapTracked -and -not $BoundParams.DryRun -and -not $BoundParams.SkipProcesses -and
+            $mode -eq 'dryrun' -and $healthPre -and $healthPre.ok -and $conns.complete) {
+            $tracked = @(Invoke-TrackedReaper -Prot $prot -StateDir $stateDir -Limit 1 -GraceSec $cfg.graceful_wait_sec -Observation $observation)
+            $actions += @($tracked | Where-Object result -in @('killed-force','released-exited-test-server')).Count
+        }
+        if ($doAct -and $healthPre -and $healthPre.ok -and $conns.complete) {
             $graceSec = if ($BoundParams.GracefulWaitSec -ge 0) { [int]$BoundParams.GracefulWaitSec } else { [int]$cfg.graceful_wait_sec }
             $actRows = @($judge.rows | Where-Object { $_.decision -eq 'action' })
             foreach ($ar in $actRows) { $ar | Add-Member -NotePropertyName result -NotePropertyValue 'pending' -Force }
             Invoke-TickAction -Rows $actRows -Prot $prot -LogDir $stateDir -Now $now -GraceSec $graceSec
             $actions = @($actRows | Where-Object { $_.result -like 'killed-*' }).Count
+        }
+        if (($doAct -and $healthPre -and $healthPre.ok -and $conns.complete) -or
+            @($tracked | Where-Object result -in @('killed-force','released-exited-test-server','exit-unconfirmed','termination-failed','server-stop-unconfirmed')).Count) {
             $healthPost = Get-HealthStatus $healthUrl0 ([int]$cfg.health_timeout_sec)
             if (-not $healthPost.ok) {
                 $enc0 = New-Object System.Text.UTF8Encoding($false)
@@ -932,8 +1363,25 @@ function Invoke-ReaperTick {
         # 감사 로그: 판정된 행마다 1줄
         $audPath = Join-Path $stateDir ("audit-{0}.jsonl" -f $now.ToString('yyyyMMdd'))
         $encA = New-Object System.Text.UTF8Encoding($false)
+        if ($BoundParams.ReapTracked -and -not $BoundParams.DryRun) {
+            $retention = if ($mode -eq 'dryrun' -and -not $BoundParams.SkipRecords -and (Test-TickReceiptRetentionDue $st $now)) {
+                $stats = Remove-ExpiredReaperReceipts -StateDir $stateDir -CutoffUtc $now.ToUniversalTime().AddDays(-[int]$cfg.log_retention_days) -Limit 2000
+                $st.lastReceiptRetentionAt = $now.ToUniversalTime().ToString('o')
+                $stats
+            }
+            $line = @{ ts = $now.ToString('o'); mode = 'tracked'; event = 'tracked-tick'; healthPre = $healthPre.code;
+                healthPost = $healthPost.code; networkComplete = [bool]$conns.complete; decisionCount = $tracked.Count;
+                actions = $actions; receiptsRemoved = $retention.removed; receiptBytesFreed = $retention.bytes;
+                receiptsSkipped = $retention.skipped; tickMode = $mode }
+            [IO.File]::AppendAllText($audPath, (($line | ConvertTo-Json -Compress) + "`r`n"), $encA)
+        }
+        foreach ($r in $tracked) {
+            $line = (@{ ts = $now.ToString('o'); mode = 'tracked'; pid = $r.pid; creationUtc = $r.creationUtc; result = $r.result;
+                terminalRecorded = $r.terminalRecorded; healthPre = $healthPre.code; healthPost = $healthPost.code } | ConvertTo-Json -Compress)
+            [IO.File]::AppendAllText($audPath, $line + "`r`n", $encA)
+        }
         foreach ($r in $judge.rows) {
-            $line = (@{ ts = $now.ToString('o'); mode = $mode; pid = $r.pid; name = $r.name; ageH = $r.ageH; strike = $r.strike; decision = $r.decision; reason = $r.reason; estab = $r.estab } | ConvertTo-Json -Compress)
+            $line = (@{ ts = $now.ToString('o'); mode = $mode; pid = $r.pid; name = $r.name; ageH = $r.ageH; strike = $r.strike; decision = $r.decision; reason = $r.reason; estab = $r.estab; result = $r.result } | ConvertTo-Json -Compress)
             [IO.File]::AppendAllText($audPath, $line + "`r`n", $encA)
         }
         if ($judge.rows.Count -eq 0) {
@@ -977,6 +1425,7 @@ function Invoke-ReaperTick {
             }
         }
         $st.entries = $judge.entries
+        if ($BoundParams.ReapTracked -and -not $BoundParams.DryRun) { $st.tracked = $observation.next }
         $st.tickCount = [int]$st.tickCount + 1
         $st.lastTickAt = $now.ToString('o')
         $st.prevListen = $lsk
@@ -989,10 +1438,22 @@ function Invoke-ReaperTick {
             Write-Output ("mode={0} s1={1} s2={2} act={3} listen={4}({5}) report={6}" -f $mode, $strike1.Count, $strike2.Count, $actions, $lsk, $(if ($dListen -ge 0) { "+$dListen" } else { "$dListen" }), $repPath)
         }
     } catch { $err = $_.Exception.Message; Write-Warning "tick error: $err"; $script:ReaperExitCode = 13; return }
+    finally { if ($tickLock) { $tickLock.Dispose() } }
     if ($mode -eq 'degraded') { $script:ReaperExitCode = 12 }
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
+    if ($TrackChildPid -ne 0) {
+        if ($Apply -or $DryRun -or $Tick -or $ReapTracked) { Write-Warning 'tracking-mode-conflict'; exit 2 }
+        try {
+            if (-not $Root) { $Root = Split-Path -Parent $PSScriptRoot }
+            if (-not $ConfigPath) { $ConfigPath = Join-Path $Root 'configs\stale-proc-reaper.yaml' }
+            if (-not $LogDir) { $LogDir = Join-Path $Root (Read-ReaperConfig $ConfigPath).log_dir }
+            Register-ReaperChild -ChildPid $TrackChildPid -StateDir $LogDir -SessionHelper:$TrackSessionHelper | ConvertTo-Json -Compress
+            exit 0
+        } catch { Write-Warning 'tracking-rejected'; exit 2 }
+    }
+    if ($ReapTracked -and (-not $Tick -or $Apply)) { Write-Warning 'tracking-mode-conflict'; exit 2 }
     # $PSBoundParameters 는 명시 인자만 담으므로 기본값까지 포함하는 매핑을 직접 만든다
     $bp = @{
         Apply = $Apply; DryRun = $DryRun; Root = $Root; ConfigPath = $ConfigPath
@@ -1000,7 +1461,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         IdleSampleIntervalSec = $IdleSampleIntervalSec; GracefulWaitSec = $GracefulWaitSec
         HealthUrl = $HealthUrl; LogDir = $LogDir; RecordRoots = $RecordRoots
         ArchiveDir = $ArchiveDir; SkipRecords = $SkipRecords; SkipProcesses = $SkipProcesses
-        Quiet = $Quiet
+        Quiet = $Quiet; ReapTracked = $ReapTracked
     }
     if ($Tick) { Invoke-ReaperTick -BoundParams $bp } else { Invoke-Reaper -BoundParams $bp }
     exit $script:ReaperExitCode

@@ -5,6 +5,7 @@ param(
     [ValidateRange(0,65535)][int]$OllamaPort = 0,
     [ValidateRange(10,1800)][int]$TimeoutSeconds = 600,
     [switch]$MetaDisplay,
+    [switch]$ManagedMain,
     [switch]$Wear,
     [switch]$CheckOnly,
     [switch]$OpenBrowser,
@@ -12,7 +13,9 @@ param(
     [switch]$DevWatch,
     [switch]$Preload,
     [switch]$NoGpu,
-    [switch]$UserRequestedRestart
+    [switch]$UserRequestedRestart,
+    [switch]$NoReapConflicts,
+    [switch]$Headless
 )
 
 $ErrorActionPreference = 'Stop'
@@ -27,6 +30,43 @@ $script:RagRestartPreparation = $null
 $script:RagFixedPorts = @(18180, 18181, 18182)
 if ($env:AWX_RAG_FIXED_PORTS -match '^\d{1,5}(,\d{1,5}){0,2}$') {
     $script:RagFixedPorts = @($env:AWX_RAG_FIXED_PORTS -split ',' | ForEach-Object { [int]$_ })
+}
+
+$script:RagTraceLog = Join-Path $script:RagRoot 'var\rag-launcher\launcher-trace.jsonl'
+
+function Test-RagHeadlessLaunch {
+    # W16: any agent/non-interactive marker or -Headless means no console windows.
+    if ($Headless) { return $true }
+    foreach ($name in @('AWX_RAG_NO_PAUSE','AWX_NONINTERACTIVE','AWX_HEADLESS','CODEX_THREAD_ID','DEVIN','ANTIGRAVITY')) {
+        if (-not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name,'Process'))) { return $true }
+    }
+    return $false
+}
+$script:RagHeadless = Test-RagHeadlessLaunch
+
+function Write-RagLaunchTrace {
+    # W16: append one JSONL launch record; fail-soft so tracing never blocks a launch.
+    param([string]$ChildScript, [int]$ChildPid = 0, [bool]$Reused = $false,
+          $ExitCode = $null, [long]$DurationMs = 0, [string]$ErrorMessage = '', [string]$LogPath = '')
+    try {
+        $dir = Split-Path -Parent $script:RagTraceLog
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+        $record = [ordered]@{ traceId=[guid]::NewGuid().ToString('N'); at=(Get-Date).ToUniversalTime().ToString('o');
+            script=$ChildScript; pid=$ChildPid; reused=$Reused; exitCode=$ExitCode;
+            durationMs=$DurationMs; errorMessage=$ErrorMessage; logPath=$LogPath }
+        Add-Content -LiteralPath $script:RagTraceLog -Value ($record | ConvertTo-Json -Compress) -Encoding UTF8
+    } catch { }
+}
+
+function Send-RagFailureAlert {
+    # W16: detached visible alert on failure only, and only while headless; AWX_SUPPRESS_UI_ALERTS=1 silences it.
+    param([string]$Reason, [string]$LogPath)
+    if (-not $script:RagHeadless -or $env:AWX_SUPPRESS_UI_ALERTS -eq '1') { return }
+    try {
+        $env:AWX_LAUNCH_ALERT_BODY = Protect-RagLogLine ("start_rag_stack.ps1 failed: " + $Reason + " | Logs: " + $LogPath)
+        $alertCmd = '-NoProfile -WindowStyle Hidden -Command "Add-Type -AssemblyName PresentationFramework; [void][System.Windows.MessageBox]::Show($env:AWX_LAUNCH_ALERT_BODY,''AWX RAG launch failed'',''OK'',''Error'')"'
+        Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -ArgumentList $alertCmd -WorkingDirectory $script:RagRoot -WindowStyle Hidden -ErrorAction Stop | Out-Null
+    } catch { } finally { Remove-Item Env:AWX_LAUNCH_ALERT_BODY -ErrorAction SilentlyContinue }
 }
 
 function Write-RagStage {
@@ -70,7 +110,14 @@ function Get-RagHttp {
 
 function Get-RagPortOwner {
     param([int]$Port)
-    $rows = @(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue)
+    $rows = [Collections.Generic.List[object]]::new()
+    try {
+        Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction Stop | ForEach-Object { [void]$rows.Add($_) }
+    } catch {
+        if ($rows.Count -eq 0 -and $_.CategoryInfo.Category -eq [Management.Automation.ErrorCategory]::ObjectNotFound -and
+            $_.FullyQualifiedErrorId -match '^CmdletizationQuery_NotFound(?:_(?:LocalPort|State))?,Get-NetTCPConnection$') { return $null }
+        throw 'port-owner-query-unavailable'
+    }
     $owners = @($rows | Select-Object -ExpandProperty OwningProcess -Unique)
     if ($owners.Count -eq 0) { return $null }
     if ($owners.Count -ne 1) { throw 'multiple-port-owners' }
@@ -348,6 +395,7 @@ function Start-RagOllama {
     $file = if ($executable) { $executable.Source } else { Join-Path $env:LOCALAPPDATA 'Programs\Ollama\ollama.exe' }
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw 'ollama-executable-missing' }
     $oldHost = $env:OLLAMA_HOST
+    $launchAt = Get-Date
     try {
         $env:OLLAMA_HOST = "127.0.0.1:$Port"
         $child = Start-Process -FilePath $file -ArgumentList 'serve' -WorkingDirectory $script:RagRoot -WindowStyle Hidden -PassThru `
@@ -363,6 +411,7 @@ function Start-RagOllama {
                 $owner = Get-RagPortOwner -Port $Port
                 if ($owner.processId -ne $child.Id) { throw 'ollama-owner-changed' }
                 Write-RagStage 'OLLAMA' 'STARTED' "port=$Port pid=$($child.Id)"
+                Write-RagLaunchTrace -ChildScript 'ollama.exe serve' -ChildPid ([int]$child.Id) -DurationMs ([long]((Get-Date) - $launchAt).TotalMilliseconds) -LogPath (Join-Path $RunDirectory 'ollama.out.log')
                 return
             }
             Start-Sleep -Milliseconds 500
@@ -370,6 +419,7 @@ function Start-RagOllama {
         throw 'ollama-readiness-timeout'
     } catch {
         if ($null -ne $identity) { Stop-AwxStartedProcessTree -LauncherIdentity $identity -TimeoutSeconds 5 | Out-Null }
+        Write-RagLaunchTrace -ChildScript 'ollama.exe serve' -ChildPid ([int]$child.Id) -ExitCode $(if ($child.HasExited) { $child.ExitCode } else { $null }) -DurationMs ([long]((Get-Date) - $launchAt).TotalMilliseconds) -ErrorMessage $_.Exception.Message -LogPath (Join-Path $RunDirectory 'ollama.err.log')
         throw
     }
 }
@@ -377,6 +427,7 @@ function Start-RagOllama {
 function ConvertTo-RagNoGpuWatcherWarn {
     param($Caught)
     if ($Caught.Exception.Message -eq 'no-gpu-watchers-unproven' -and
+        $Caught.Exception.Data['RagNoGpuWatcherReason'] -eq 'scan-unavailable' -and
         -not (Test-Path -LiteralPath (Join-Path $script:RagRoot 'var\meta-display.local.properties') -PathType Leaf)) {
         Write-RagStage 'ASR' 'WARN' 'gpu watcher scan unproven and local ASR config absent; continuing (a proven dev_reload_watch.ps1 still refuses NoGpu)'
         return $true
@@ -385,7 +436,7 @@ function ConvertTo-RagNoGpuWatcherWarn {
 }
 
 function Start-RagSpring {
-    param([int]$Port, [string]$RunDirectory, [int]$TimeoutSeconds, [switch]$MetaDisplay, [switch]$Wear, [switch]$NoGpu)
+    param([int]$Port, [string]$RunDirectory, [int]$TimeoutSeconds, [switch]$MetaDisplay, [switch]$Wear, [switch]$NoGpu, [switch]$NoReapConflicts)
     $watchTargets = @()
     if ($NoGpu) {
         try { $watchTargets = @(Get-StopWatchTargets -RequireEvidence) }
@@ -393,9 +444,10 @@ function Start-RagSpring {
     }
     if ($NoGpu -and $watchTargets.Count -gt 0) { throw 'no-gpu-existing-devwatch' }
     # Recheck immediately before delegating. Never feed another task's state into the restart helper.
-    $decision = Resolve-RagSpring -RequestedPort $Port -MetaDisplay:$MetaDisplay -Wear:$Wear
+    $decision = Resolve-RagSpring -RequestedPort $Port -MetaDisplay:$MetaDisplay -Wear:$Wear -NoReap:$NoReapConflicts
     if ($decision.reuse) {
         if ($NoGpu) { throw 'no-gpu-requires-fresh-runtime' }
+        Write-RagLaunchTrace -ChildScript 'spring-runtime' -ChildPid ([int]$decision.processId) -Reused $true -LogPath $RunDirectory
         return $decision
     }
     $shell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -422,6 +474,7 @@ function Start-RagSpring {
     # GPU discovery can otherwise select another managed port and launch a second
     # Ollama. Delegate process startup to exactly one owner for this child only.
     $priorAutostart = $env:LOCAL_LLM_AUTOSTART
+    $launchAt = Get-Date
     try {
         $env:LOCAL_LLM_AUTOSTART = 'false'
         $child = Start-Process -FilePath $shell -ArgumentList $arguments -WorkingDirectory $script:RagRoot -WindowStyle Hidden -PassThru `
@@ -457,10 +510,12 @@ function Start-RagSpring {
         $manifest = Read-AwxRuntimeManifest -Path $state
         $proof = Test-AwxOwnedRuntimeIdentity -Manifest $manifest -Root $script:RagRoot
         if (-not $proof.ok) { throw 'spring-identity-not-proven' }
+        Write-RagLaunchTrace -ChildScript 'chat_ui_vibe_listener.ps1' -ChildPid ([int]$child.Id) -ExitCode $child.ExitCode -DurationMs ([long]((Get-Date) - $launchAt).TotalMilliseconds) -LogPath (Join-Path $RunDirectory 'spring-helper.out.log')
         return @{port=$Port;processId=[int]$proof.listenerPid;reuse=$false}
     } catch {
         # On timeout this is our helper and descendants only; prior services are untouched.
         if (-not $child.HasExited -and $null -ne $identity) { Stop-AwxStartedProcessTree -LauncherIdentity $identity -TimeoutSeconds 10 | Out-Null }
+        Write-RagLaunchTrace -ChildScript 'chat_ui_vibe_listener.ps1' -ChildPid ([int]$child.Id) -ExitCode $(if ($child.HasExited) { $child.ExitCode } else { $null }) -DurationMs ([long]((Get-Date) - $launchAt).TotalMilliseconds) -ErrorMessage $_.Exception.Message -LogPath (Join-Path $RunDirectory 'spring-helper.err.log')
         throw
     }
 }
@@ -586,7 +641,7 @@ function Invoke-RagRestartPreparation {
 }
 
 function Invoke-RagServices {
-    param([int]$RequestedPort, [int]$OllamaPort, [string]$RunDirectory, [int]$TimeoutSeconds, [switch]$CheckOnly, [switch]$MetaDisplay, [switch]$ForceRestart, [switch]$Wear, [switch]$Preload, [switch]$NoGpu)
+    param([int]$RequestedPort, [int]$OllamaPort, [string]$RunDirectory, [int]$TimeoutSeconds, [switch]$CheckOnly, [switch]$MetaDisplay, [switch]$ForceRestart, [switch]$Wear, [switch]$Preload, [switch]$NoGpu, [switch]$NoReapConflicts)
     $script:RagPhaseTimings = [Collections.Generic.List[object]]::new()
     $script:RagReadiness = $null
     $script:RagRestartPreparation = $null
@@ -632,7 +687,7 @@ function Invoke-RagServices {
                 endedAtUtc=(Get-Date).ToUniversalTime().ToString('o');elapsedMs=$stopClock.Elapsed.TotalMilliseconds})
         }
     }
-    $spring = Resolve-RagSpring -RequestedPort $RequestedPort -MetaDisplay:$MetaDisplay -Wear:$Wear -NoReap:$CheckOnly
+    $spring = Resolve-RagSpring -RequestedPort $RequestedPort -MetaDisplay:$MetaDisplay -Wear:$Wear -NoReap:($CheckOnly -or $NoReapConflicts)
     if ($NoGpu -and $spring.reuse) { throw 'no-gpu-requires-fresh-runtime' }
     if (-not $NoGpu -and ($spring.port -eq $OllamaPort -or ($MetaDisplay -and $OllamaPort -in @(18181,18182)))) { throw 'service-ports-overlap' }
     if ($NoGpu) {
@@ -641,6 +696,8 @@ function Invoke-RagServices {
         Write-RagStage 'OLLAMA' 'CHECK' "http://127.0.0.1:$OllamaPort"
         if (Test-RagOllama -Port $OllamaPort) {
             Write-RagStage 'OLLAMA' 'REUSED' "port=$OllamaPort"
+            $ollamaOwner = Get-RagPortOwner -Port $OllamaPort
+            Write-RagLaunchTrace -ChildScript 'ollama.exe' -ChildPid $(if ($null -ne $ollamaOwner) { [int]$ollamaOwner.processId } else { 0 }) -Reused $true -LogPath ''
         } else {
             if ($CheckOnly) { throw 'ollama-not-ready' }
             Start-RagOllama -Port $OllamaPort -RunDirectory $RunDirectory -TimeoutSeconds $TimeoutSeconds
@@ -658,6 +715,7 @@ function Invoke-RagServices {
                 -RedirectStandardOutput (Join-Path $RunDirectory 'ollama-preload.out.log') `
                 -RedirectStandardError (Join-Path $RunDirectory 'ollama-preload.err.log')
             Write-RagStage 'PRELOAD' 'STARTED' "port=$OllamaPort pid=$($preChild.Id) keepAlive=60m"
+            Write-RagLaunchTrace -ChildScript 'ollama-light-preload.ps1' -ChildPid ([int]$preChild.Id) -LogPath (Join-Path $RunDirectory 'ollama-preload.out.log')
         } else {
             Write-RagStage 'PRELOAD' 'SKIP' 'ollama-light-preload.ps1 missing'
         }
@@ -665,9 +723,10 @@ function Invoke-RagServices {
     Write-RagStage 'SPRING' 'CHECK' "port=$($spring.port)"
     if ($spring.reuse) {
         Write-RagStage 'SPRING' 'REUSED' "port=$($spring.port) pid=$($spring.processId)"
+        Write-RagLaunchTrace -ChildScript 'spring-runtime' -ChildPid ([int]$spring.processId) -Reused $true -LogPath $RunDirectory
     } else {
         if ($CheckOnly) { throw 'spring-not-running' }
-        $spring = Start-RagSpring -Port $spring.port -RunDirectory $RunDirectory -TimeoutSeconds $TimeoutSeconds -MetaDisplay:$MetaDisplay -Wear:$Wear -NoGpu:$NoGpu
+        $spring = Start-RagSpring -Port $spring.port -RunDirectory $RunDirectory -TimeoutSeconds $TimeoutSeconds -MetaDisplay:$MetaDisplay -Wear:$Wear -NoGpu:$NoGpu -NoReapConflicts:$NoReapConflicts
     }
     Write-RagStage 'RAG' 'CHECK' 'Checking UI and input-validation API; no model-generation request.'
     $httpClock = [Diagnostics.Stopwatch]::StartNew()
@@ -723,6 +782,7 @@ function Invoke-RagHttpsStart {
     $priorModulePath = $env:PSModulePath
     try {
         $env:PSModulePath = ''
+        $startAt = Get-Date
         $start = Start-Process -FilePath $shell -WindowStyle Hidden -PassThru `
             -ArgumentList @('-NoProfile','-NonInteractive','-File',$helper,
                 '-Mode','start','-EnableHttps','-Domain',$PublicUrl.Host,'-HttpsPort',[string]$PublicUrl.Port,
@@ -731,10 +791,16 @@ function Invoke-RagHttpsStart {
             -RedirectStandardError (Join-Path $RunDirectory 'https-start.err.log')
         if (-not $start.WaitForExit(30000)) {
             try { Stop-Process -Id $start.Id -Force -ErrorAction Stop } catch { }
+            Write-RagLaunchTrace -ChildScript 'domain_optional_https.ps1 start' -ChildPid $start.Id -DurationMs ([long]((Get-Date) - $startAt).TotalMilliseconds) -ErrorMessage 'optional-https-start-timeout' -LogPath (Join-Path $RunDirectory 'https-start.err.log')
             throw 'optional-https-start-timeout'
         }
-        if ($start.ExitCode -ne 0) { throw 'optional-https-start-failed' }
+        if ($start.ExitCode -ne 0) {
+            Write-RagLaunchTrace -ChildScript 'domain_optional_https.ps1 start' -ChildPid $start.Id -ExitCode $start.ExitCode -DurationMs ([long]((Get-Date) - $startAt).TotalMilliseconds) -ErrorMessage 'optional-https-start-failed' -LogPath (Join-Path $RunDirectory 'https-start.err.log')
+            throw 'optional-https-start-failed'
+        }
+        Write-RagLaunchTrace -ChildScript 'domain_optional_https.ps1 start' -ChildPid $start.Id -ExitCode 0 -DurationMs ([long]((Get-Date) - $startAt).TotalMilliseconds) -LogPath (Join-Path $RunDirectory 'https-start.out.log')
         # A single certificate observation per opted-in boot; no issuance here.
+        $statusAt = Get-Date
         $status = Start-Process -FilePath $shell -WindowStyle Hidden -PassThru `
             -ArgumentList @('-NoProfile','-NonInteractive','-File',$helper,
                 '-Mode','status','-RecordTlsObservation','-Domain',$PublicUrl.Host,'-HttpsPort',[string]$PublicUrl.Port) `
@@ -742,8 +808,10 @@ function Invoke-RagHttpsStart {
             -RedirectStandardError (Join-Path $RunDirectory 'https-status.err.log')
         if (-not $status.WaitForExit(30000)) {
             try { Stop-Process -Id $status.Id -Force -ErrorAction Stop } catch { }
+            Write-RagLaunchTrace -ChildScript 'domain_optional_https.ps1 status' -ChildPid $status.Id -DurationMs ([long]((Get-Date) - $statusAt).TotalMilliseconds) -ErrorMessage 'optional-https-status-timeout' -LogPath (Join-Path $RunDirectory 'https-status.err.log')
             throw 'optional-https-status-timeout'
         }
+        Write-RagLaunchTrace -ChildScript 'domain_optional_https.ps1 status' -ChildPid $status.Id -ExitCode $status.ExitCode -DurationMs ([long]((Get-Date) - $statusAt).TotalMilliseconds) -LogPath (Join-Path $RunDirectory 'https-status.out.log')
     } finally { $env:PSModulePath = $priorModulePath }
 }
 
@@ -863,6 +931,7 @@ function Start-RagDevWatch {
         -ArgumentList $argList.ToArray() -WorkingDirectory $script:RagRoot -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput $out -RedirectStandardError $err
     Write-RagStage 'DEV-RELOAD' 'STARTED' "pid=$($child.Id) port=$Port meta=$([bool]$MetaDisplay) log=$logDir\dev-reload.log"
+    Write-RagLaunchTrace -ChildScript 'dev_reload_watch.ps1' -ChildPid ([int]$child.Id) -LogPath $out
 }
 
 function Get-RagListenerResult {
@@ -1149,7 +1218,67 @@ function Clear-StaleRagLauncher {
     return $stopped
 }
 
+function Invoke-RagManagedMain {
+    param([switch]$CheckOnly, [switch]$OpenBrowser)
+
+    if (-not $CheckOnly -and -not $UserRequestedRestart -and (Test-RagLiveTestWindow)) {
+        Write-RagStage 'MANAGED_MAIN' 'WAIT' 'reason=live-test-window-active'
+        return 2
+    }
+    $action = if ($CheckOnly) { 'status' } else { 'ensure' }
+    try {
+        $manager = Join-Path $script:RagRoot 'run\g2-runtime\manage.py'
+        $output = & python -B $manager $action 2>$null
+        $managerExit = $LASTEXITCODE
+        $receipt = $output | Out-String | ConvertFrom-Json
+        if ($managerExit -ne 0) {
+            $reason = if ($receipt.reason -match '^[a-z0-9-]{1,80}$') { $receipt.reason } else { 'manager-failed' }
+            Write-RagStage 'MANAGED_MAIN' 'FAIL' "reason=$reason"
+            return $managerExit
+        }
+        if ($CheckOnly) {
+            $main = $receipt.main
+            if (-not $main.alive -or -not $main.ready -or $main.port -ne 18180 -or $main.pid -le 0) {
+                throw 'managed-main-not-ready'
+            }
+            $mainPid = $main.pid
+        } else {
+            if ($receipt.waitingForShutdown) {
+                Write-RagStage 'MANAGED_MAIN' 'WAIT' 'reason=graceful-shutdown-still-draining'
+                return 2
+            }
+            if (-not ($receipt.running -or $receipt.recovered) -or $receipt.pid -le 0) {
+                throw 'managed-main-invalid-receipt'
+            }
+            $mainPid = $receipt.pid
+        }
+        foreach ($mainPort in @(18180, 18181, 18182)) {
+            if ((Get-RagPortOwner -Port $mainPort).processId -ne $mainPid) { throw 'managed-main-listener-mismatch' }
+        }
+        $health = Get-RagHttp 'http://127.0.0.1:18181/actuator/health'
+        if ($health.status -ne 200 -or ($health.content | ConvertFrom-Json).status -ne 'UP') {
+            throw 'managed-main-unhealthy'
+        }
+        Write-RagStage 'MANAGED_MAIN' 'READY' "pid=$mainPid"
+    } catch {
+        $reason = if ($_.Exception.Message -match '^[a-z0-9-]{1,80}$') { $_.Exception.Message } else { 'manager-status-unavailable' }
+        Write-RagStage 'MANAGED_MAIN' 'FAIL' "reason=$reason"
+        return 2
+    }
+    if (-not $CheckOnly -and $OpenBrowser -and -not $script:RagHeadless) {
+        try { Start-Process 'http://127.0.0.1:18180/chat' } catch { Write-RagStage 'MANAGED_MAIN' 'WARN' 'reason=browser-open-failed' }
+    }
+    return 0
+}
+
 function Invoke-RagLauncher {
+    if ($ManagedMain -and -not $Wear) {
+        if ($Port -notin @(0, 18180) -or $OllamaPort -ne 0 -or $DevWatch -or $Preload -or $ForceRestart) {
+            Write-RagStage 'MANAGED_MAIN' 'FAIL' 'For source deployment use python -B scripts/chat_patch_verify_cycle.py --target main'
+            return 2
+        }
+        return (Invoke-RagManagedMain -CheckOnly:$CheckOnly -OpenBrowser:$OpenBrowser)
+    }
     $runDirectory = Join-Path $script:RagRoot ('var\rag-launcher\' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0,8))
     New-Item -ItemType Directory -Path $runDirectory -Force | Out-Null
     $script:RagLog = Join-Path $runDirectory 'launcher.log'
@@ -1165,6 +1294,8 @@ function Invoke-RagLauncher {
     # Defaults so the catch block can record ports even when preflight fails early.
     $chosenPort = $Port
     $chosenOllamaPort = $OllamaPort
+    $spring = $null
+    $launcherClock = [Diagnostics.Stopwatch]::StartNew()
     try {
         try { $acquired = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $acquired = $true }
         if (-not $acquired) {
@@ -1174,6 +1305,7 @@ function Invoke-RagLauncher {
         }
         if (-not $acquired) { throw 'launcher-already-running' }
         Write-RagStage 'PREFLIGHT' 'START' "Logs: $runDirectory"
+        Write-RagStage 'PREFLIGHT' 'MODE' ("headless=" + $script:RagHeadless + " alertSuppressed=" + ($env:AWX_SUPPRESS_UI_ALERTS -eq '1'))
         try {
             $selfProc = Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction SilentlyContinue
             Write-AwxJsonAtomic -Path (Join-Path $script:RagRoot 'var\rag-launcher\mutex-owner.json') -Data ([ordered]@{
@@ -1219,9 +1351,7 @@ function Invoke-RagLauncher {
         if ($chosenOllamaPort -lt 1 -or $chosenOllamaPort -gt 65535 -or $chosenPort -lt 0 -or $chosenPort -gt 65535) { throw 'invalid-service-port' }
         # Inherit model, GPU, secret, DB and provider settings. Set process-local startup defaults only.
         $defaults = @{LOCAL_LLM_ENABLED='true';LOCAL_LLM_AUTOSTART='true';OLLAMA_HOST="127.0.0.1:$chosenOllamaPort";
-            LOCAL_LLM_HEALTH_CHECK_URL="http://127.0.0.1:$chosenOllamaPort/api/version";LOCAL_LLM_FAIL_FAST='true';
-            APP_AI_UI_DEFAULT_MODEL='chatgpt-oauth:gpt-5.5';APP_AI_DEFAULT_MODEL='chatgpt-oauth:gpt-5.5';
-            OPENAI_API_MODEL_DEFAULT='chatgpt-oauth:gpt-5.5'}
+            LOCAL_LLM_HEALTH_CHECK_URL="http://127.0.0.1:$chosenOllamaPort/api/version";LOCAL_LLM_FAIL_FAST='true'}
         if ($MetaDisplay) {
             $asrDefaults = Read-RagMetaAsrDefaults
             foreach ($key in $asrDefaults.Keys) { $defaults[$key] = $asrDefaults[$key] }
@@ -1244,7 +1374,21 @@ function Invoke-RagLauncher {
                 [Environment]::SetEnvironmentVariable($key,$defaults[$key],'Process')
             }
         }
-        $spring = Invoke-RagServices -RequestedPort $chosenPort -OllamaPort $chosenOllamaPort -RunDirectory $runDirectory -TimeoutSeconds $TimeoutSeconds -CheckOnly:$CheckOnly -MetaDisplay:$MetaDisplay -ForceRestart:$ForceRestart -Wear:$Wear -Preload:$Preload -NoGpu:$NoGpu
+        # [fixloop-2105] 18180 app-JVM heap: host has ~63.9 GiB RAM. The app JVM is a
+        # bootRun-forked process (scripts\chat_ui_vibe_listener.ps1) that ignores
+        # org.gradle.jvmargs, so -Xmx rides in via JAVA_TOOL_OPTIONS on the
+        # inherited environment (restored in finally below). An operator-supplied
+        # -Xmx in JAVA_TOOL_OPTIONS/JDK_JAVA_OPTIONS wins; -Xms is never invented.
+        $jtoPrior = [Environment]::GetEnvironmentVariable('JAVA_TOOL_OPTIONS','Process')
+        $jdkPrior = [Environment]::GetEnvironmentVariable('JDK_JAVA_OPTIONS','Process')
+        if (($jtoPrior -notmatch '(?:^|\s)-Xmx') -and ($jdkPrior -notmatch '(?:^|\s)-Xmx')) {
+            $saved['JAVA_TOOL_OPTIONS'] = $jtoPrior
+            [Environment]::SetEnvironmentVariable('JAVA_TOOL_OPTIONS', ('-Xmx12g ' + [string]$jtoPrior).Trim(), 'Process')
+            Write-RagStage 'PREFLIGHT' 'HEAP' 'JAVA_TOOL_OPTIONS += -Xmx12g for the bootRun-forked app JVM (no existing -Xmx; -Xms untouched)'
+        } else {
+            Write-RagStage 'PREFLIGHT' 'HEAP' 'operator -Xmx already present in JAVA_TOOL_OPTIONS/JDK_JAVA_OPTIONS; heap left unchanged'
+        }
+        $spring = Invoke-RagServices -RequestedPort $chosenPort -OllamaPort $chosenOllamaPort -RunDirectory $runDirectory -TimeoutSeconds $TimeoutSeconds -CheckOnly:$CheckOnly -MetaDisplay:$MetaDisplay -ForceRestart:$ForceRestart -Wear:$Wear -Preload:$Preload -NoGpu:$NoGpu -NoReapConflicts:$NoReapConflicts
         $base = "http://127.0.0.1:$($spring.port)"
         $managementUrl = ''
         $springProcess = Get-CimInstance Win32_Process -Filter "ProcessId=$($spring.processId)" -ErrorAction SilentlyContinue
@@ -1312,9 +1456,13 @@ function Invoke-RagLauncher {
             Start-RagDevWatch -MetaDisplay:$MetaDisplay -Port ([int]$spring.port)
         }
         if ($OpenBrowser -and -not $CheckOnly) {
-            if ($MetaDisplay) { $browserUrl = Get-RagDisplayBrowserUrl -Base $base }
-            try { Start-Process $browserUrl | Out-Null } catch { Write-RagStage 'READY' 'INFO' 'Open the printed web URL in your browser.' }
+            if ($script:RagHeadless) { Write-RagStage 'READY' 'INFO' 'OpenBrowser suppressed: headless launch.' }
+            else {
+                if ($MetaDisplay) { $browserUrl = Get-RagDisplayBrowserUrl -Base $base }
+                try { Start-Process $browserUrl | Out-Null } catch { Write-RagStage 'READY' 'INFO' 'Open the printed web URL in your browser.' }
+            }
         }
+        Write-RagLaunchTrace -ChildScript 'start_rag_stack.ps1' -ChildPid $PID -Reused ([bool](Get-AwxObjectProperty $spring 'reuse')) -ExitCode 0 -DurationMs $launcherClock.ElapsedMilliseconds -LogPath $script:RagLog
         return 0
     } catch {
         $reason = $_.Exception.Message
@@ -1344,6 +1492,8 @@ function Invoke-RagLauncher {
             ports=(Get-RagSummaryPorts -Listener $listener -ServerPort ([int]$chosenPort) -MetaDisplay:([bool]$MetaDisplay));
             runtimeRole=$(if ($Wear) { 'wear' } else { 'dev' });ollamaPort=[int]$chosenOllamaPort;
             logDirectory=$runDirectory})
+        Write-RagLaunchTrace -ChildScript 'start_rag_stack.ps1' -ChildPid $PID -Reused ($null -ne $spring -and [bool](Get-AwxObjectProperty $spring 'reuse')) -ExitCode 1 -DurationMs $launcherClock.ElapsedMilliseconds -ErrorMessage $reason -LogPath $script:RagLog
+        Send-RagFailureAlert -Reason $reason -LogPath $runDirectory
         return 1
     } finally {
         foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key,$saved[$key],'Process') }

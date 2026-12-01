@@ -48,7 +48,8 @@ param(
     [string]$TaskName = '',
     [string]$Reason = '',
     [switch]$PlanOnly,
-    [switch]$SelfTest
+    [switch]$SelfTest,
+    [switch]$Headless
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -68,6 +69,35 @@ $runDir = Join-Path $rootAbs ("var\nonelevated-launch\" + $stamp)
 $logPath = Join-Path $runDir 'stack.out.log'
 $cmdPath = Join-Path $runDir 'run-stack.cmd'
 $snapPath = Join-Path $runDir 'watch-snapshot.json'
+
+# W16 headless mode: -Headless or any agent/non-interactive marker -> child
+# powershell runs -WindowStyle Hidden, JSONL trace records land in
+# var\rag-launcher\launcher-trace.jsonl, and a detached alert window pops ONLY
+# on a nonzero verdict (AWX_SUPPRESS_UI_ALERTS=1 silences it).
+$headlessMode = [bool]($Headless -or (@('AWX_RAG_NO_PAUSE','AWX_NONINTERACTIVE','AWX_HEADLESS','CODEX_THREAD_ID','DEVIN','ANTIGRAVITY') |
+    Where-Object { -not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_,'Process')) } | Select-Object -First 1))
+$traceLog = Join-Path $rootAbs 'var\rag-launcher\launcher-trace.jsonl'
+$launchClock = [Diagnostics.Stopwatch]::StartNew()
+function Write-LimitedLaunchTrace {
+    param([int]$ChildPid = 0, [bool]$Reused = $false, $ExitCode = $null, [long]$DurationMs = 0, [string]$ErrorMessage = '', [string]$LogPath = '')
+    try {
+        $dir = Split-Path -Parent $traceLog
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+        $record = [ordered]@{ traceId=[guid]::NewGuid().ToString('N'); at=(Get-Date).ToUniversalTime().ToString('o');
+            script='Start-RagStack-Limited.ps1'; pid=$ChildPid; reused=$Reused; exitCode=$ExitCode;
+            durationMs=$DurationMs; errorMessage=$ErrorMessage; logPath=$LogPath }
+        Add-Content -LiteralPath $traceLog -Value ($record | ConvertTo-Json -Compress) -Encoding UTF8
+    } catch { }
+}
+function Send-LimitedFailureAlert {
+    param([string]$Reason)
+    if (-not $headlessMode -or $env:AWX_SUPPRESS_UI_ALERTS -eq '1') { return }
+    try {
+        $env:AWX_LAUNCH_ALERT_BODY = [string]$Reason
+        $alertCmd = '-NoProfile -WindowStyle Hidden -Command "Add-Type -AssemblyName PresentationFramework; [void][System.Windows.MessageBox]::Show($env:AWX_LAUNCH_ALERT_BODY,''AWX RAG limited launch failed'',''OK'',''Error'')"'
+        Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -ArgumentList $alertCmd -WorkingDirectory $rootAbs -WindowStyle Hidden -ErrorAction Stop | Out-Null
+    } catch { } finally { Remove-Item Env:AWX_LAUNCH_ALERT_BODY -ErrorAction SilentlyContinue }
+}
 
 function Get-PortOwner {
     param([int]$P)
@@ -144,8 +174,12 @@ function Get-LauncherReadinessReceipt {
 $stackArgs = '-MetaDisplay -Preload'
 if ($DevWatch) { $stackArgs += ' -DevWatch' }
 if (-not $Gpu) { $stackArgs += ' -NoGpu' }
+# W16: a headless caller keeps the scheduled child hidden too and tags the
+# inner stack launch so its own headless branch (trace + failure alert) fires.
+$innerWindow = if ($headlessMode) { ' -WindowStyle Hidden' } else { '' }
+if ($headlessMode) { $stackArgs += ' -Headless' }
 $cmdBody = "@echo off`r`ncd /d `"$rootAbs`"`r`nset `"AWX_RAG_NO_PAUSE=1`"`r`nset `"AWX_WATCH_SNAPSHOT=$snapPath`"`r`n" +
-    "`"$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe`" -NoLogo -NoProfile -ExecutionPolicy Bypass -File `"$rootAbs\scripts\start_rag_stack.ps1`" $stackArgs >> `"$logPath`" 2>&1`r`n" +
+    "`"$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe`" -NoLogo -NoProfile$innerWindow -ExecutionPolicy Bypass -File `"$rootAbs\scripts\start_rag_stack.ps1`" $stackArgs >> `"$logPath`" 2>&1`r`n" +
     "exit /b %ERRORLEVEL%`r`n"
 # The ONCE trigger exists only because schtasks /Create requires one; the
 # real start is the manual /Run below. v3 put it +2min out, INSIDE the
@@ -197,6 +231,7 @@ if ($PlanOnly) {
     Write-Output "PLAN port $Port owner: $ownerDesc"
     Write-Output "PLAN restart=$([bool]$Restart) stop=in-caller-token (LIMITED task cannot kill an elevated JVM)"
     Write-Output "PLAN taskCmd: $($cmdBody -replace "`r`n", ' | ')"
+    Write-Output "PLAN headless=$headlessMode (child -WindowStyle Hidden + -Headless; JSONL trace -> $traceLog; alert only on nonzero verdict, AWX_SUPPRESS_UI_ALERTS=1 suppresses)"
     Write-Output "PLAN schtasks $($createArgs -join ' ')"
     Write-Output "PLAN schtasks $($runArgs -join ' ')"
     Write-Output "PLAN poll GET http://127.0.0.1:$Port/chat-ui <= ${HealthTimeoutSec}s (task LastResult/Status = diagnostics only, never a liveness verdict)"
@@ -220,6 +255,8 @@ function Save-Result { New-Item -ItemType Directory -Force -Path $runDir | Out-N
     [IO.File]::WriteAllText((Join-Path $runDir 'result.json'), ($result | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding($false))) }
 function Finish([string]$V, [int]$Code, [string]$Why) {
     $result.verdict = $V; $result.exitCode = $Code; $result.why = $Why; Save-Result
+    Write-LimitedLaunchTrace -ChildPid ([int]$result.newPid) -ExitCode $Code -DurationMs $launchClock.ElapsedMilliseconds -ErrorMessage $(if ($Code -ne 0) { $Why } else { '' }) -LogPath $logPath
+    if ($Code -ne 0) { Send-LimitedFailureAlert -Reason ("verdict=$V exit=$Code " + $Why) }
     Write-Output ("readinessScope=server_startup_only serverReady={0} modelCatalogReady={1} catalogStage={2} catalogSyncAttempted={3}" -f $result.readiness.serverReady, $result.readiness.modelCatalogReady, $result.readiness.catalogStage, $result.readiness.catalogSyncAttempted)
     Write-Output ("verdict={0} exit={1} why={2} result={3}" -f $V, $Code, $Why, (Join-Path $runDir 'result.json')); exit $Code
 }

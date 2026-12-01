@@ -1,0 +1,719 @@
+"""Bind the existing continuity contract to one Codex or Antigravity execution."""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from contextlib import nullcontext
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+
+import checkpoint_doctor as doctor
+from central_exec_coordinator import CoordError, Store
+from demo1_vibe_skill_router import local_environment_intake
+
+ROOT = Path(__file__).resolve().parents[1]
+TASKS = Path("data/agent-handoff/codex-autonomy")
+BINDINGS = Path("var/task-completion-gate")
+IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}")
+MAX_CONTINUATIONS = 16
+WORK_STATES = {"PENDING", "RUNNING", "PARTIAL", "BLOCKED", "VERIFYING", "COMPLETED"}
+RECOVERY_KINDS = {"source-check", "focused-test", "isolated-repro", "independent-review"}
+RECOVERY_ROOTS = {"scripts", "docs", "src", "main", "tools", "tests", ".agents"}
+RECOVERY_SUFFIXES = {".py", ".ps1", ".java", ".md", ".js", ".ts", ".cjs", ".tsv", ".txt"}
+STOP_STATES = {"blocked", "blocked_auth", "blocked_rate_limit", "hold", "paused", "stopped",
+               "cancelled", "canceled", "interrupted", "paused-by-user", "stopped-by-user"}
+STOP_RESULT = re.compile(
+    r"^[ \t]*(?:RESULT|LOOP_STATE):[ \t]*(?:BLOCKED(?:_AUTH|_RATE_LIMIT)?|HOLD|PAUSED|STOPPED|CANCELLED|CANCELED)\b",
+    re.I | re.M)
+RESUME_MARKER = "AWX_RESUME"
+RESUME_REQUEST = re.compile(r"AWX_RESUME ([A-Za-z0-9][A-Za-z0-9_.-]{0,119}) (user:[^\s]{1,256}) ([1-9][0-9]{0,9}) ([0-9a-f]{64})")
+STOP_PROVIDER_CODES = {"401", "403", "429"}
+STOP_API_FAILURE = re.compile(r"^\[API 실패: [^\]\r\n]+\][^\r\n]*\(status: (?:401|403|429)\)[ \t]*\r?$", re.M)
+PROTECTED_NAMES = {".auth", ".codex", ".git", ".secrets", "auth.json", "credentials.json", "secrets.json"}
+# The installed Antigravity CLI emits NO_TOOL_CALL for a normal text response.
+AGY_NORMAL_STOPS = {"model_stop", "NO_TOOL_CALL"}
+AGY_RECOVERABLE = re.compile(
+    r"resource.?exhausted|quota|rate.?limit|\b429\b|context.{0,16}(limit|length|window|exhaust)"
+    r"|max.steps|deadline.exceeded|timed?.?out", re.I)
+AGY_NO_HANDOFF = re.compile(r"cancel|interrupt(ed|ion)|\b401\b|\b403\b|unauthorized|forbidden", re.I)
+
+
+def safe_path(root, relative):
+    path = root / relative
+    if path.resolve() != path:
+        raise ValueError("completion-path-redirected")
+    return path
+
+
+def task_path(root, task):
+    return safe_path(root, TASKS / task / "state.md")
+
+
+def binding_store(root, platform, session, execution):
+    if platform not in {"codex", "agy"} or not all(
+            isinstance(value, str) and IDENTITY.fullmatch(value) for value in (session, execution)):
+        raise ValueError("completion-execution-invalid")
+    key = hashlib.sha256(f"{platform}:{session}:{execution}".encode()).hexdigest()
+    return Store(safe_path(root, BINDINGS / key))
+
+
+def get_binding(store):
+    path = store.state_path
+    if not path.is_file():
+        return None
+    if path.is_symlink() or path.stat().st_size > doctor.MAX_STATE_BYTES:
+        raise ValueError("completion-binding-invalid")
+    binding = json.loads(path.read_bytes())
+    if (not isinstance(binding, dict) or not isinstance(binding.get("task"), str)
+            or not IDENTITY.fullmatch(binding["task"]) or not isinstance(binding.get("seen"), list)
+            or not isinstance(binding.get("sources", []), list)
+            or not binding.get("instruction") or not binding.get("environment")):
+        raise ValueError("completion-binding-invalid")
+    return binding
+
+
+def save_binding(store, binding):
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=store.dir, delete=False) as stream:
+            staged = Path(stream.name)
+            stream.write(json.dumps(binding, ensure_ascii=True).encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(staged, store.state_path)
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
+
+
+def source_path(root, relative):
+    path = Path(relative)
+    if (not path.parts or path.is_absolute() or path.drive or ".." in path.parts
+            or any(part in PROTECTED_NAMES or part.startswith(".env") for part in map(str.lower, path.parts))):
+        raise ValueError("completion-source-path-invalid")
+    return safe_path(root, path)
+
+
+def intent_digest(doc):
+    return hashlib.sha256(json.dumps([doc["goal"], doc["nonGoals"]],
+                                     sort_keys=True).encode()).hexdigest()
+
+
+def required_deliveries(doc):
+    return sorted({
+        hashlib.sha256(json.dumps([artifact["id"], delivery["method"], delivery["destination"],
+                                   delivery["environment"]]).encode()).hexdigest()
+        for artifact in doc["deliverables"] for delivery in artifact["deliveries"]
+        if delivery["required"] and delivery["status"] not in {"CANCELLED", "SUPERSEDED"}
+    })
+
+
+def matches_contract(binding, doc):
+    return ((doc["taskId"], doc["instructionRef"]) == (binding["task"], binding["instruction"])
+            and binding.get("intentSha256", intent_digest(doc)) == intent_digest(doc)
+            and set(binding.get("requiredDeliveries", [])) <= set(required_deliveries(doc)))
+
+
+def saved_progress(root, session, anchor):
+    if anchor["seen"]:
+        return anchor
+    execution = anchor.get("execution")
+    if not isinstance(execution, str) or not IDENTITY.fullmatch(execution) or execution == "session-anchor":
+        return anchor
+    # Legacy writers persisted seen/pivoted on the active turn under the same anchor lock.
+    turn = get_binding(binding_store(root, "codex", session, execution))
+    fields = ("task", "instruction", "environment", "intentSha256", "sources", "fleetManifest")
+    if turn and all(turn.get(field) == anchor.get(field) for field in fields):
+        return turn
+    return anchor
+
+
+def arm(root, platform, session, execution, task, instruction, environment, sources=(), fleet_manifest=None):
+    if not IDENTITY.fullmatch(task) or not IDENTITY.fullmatch(environment):
+        raise ValueError("completion-task-or-environment-invalid")
+    store = binding_store(root, platform, session, execution)
+    doc = doctor.read_contract(task_path(root, task))
+    if (doc["taskId"], doc["instructionRef"], doc["taskStatus"]) != (task, instruction, "active"):
+        raise ValueError("completion-arm-state-mismatch")
+    obligations = required_deliveries(doc)
+    if not obligations:
+        raise ValueError("completion-required-deliverables-missing")
+    paths = sorted({source_path(root, relative).relative_to(root).as_posix() for relative in sources})
+    if len(paths) > 20:
+        raise ValueError("completion-sources-too-many")
+    binding = {"task": task, "instruction": instruction, "environment": environment, "execution": execution,
+               "sources": paths, "seen": [], "intentSha256": intent_digest(doc),
+               "requiredDeliveries": obligations}
+    if fleet_manifest:
+        from devin_fleet_progress import handoff_plan
+        manifest = source_path(root, fleet_manifest)
+        if platform != "codex" or manifest.parent != task_path(root, task).parent:
+            raise ValueError("completion-fleet-task-mismatch")
+        handoff_plan(root, manifest)
+        binding["fleetManifest"] = manifest.relative_to(root).as_posix()
+    anchor = (binding_store(root, platform, session, "session-anchor")
+              if platform == "codex" and execution != "session-anchor" else None)
+    with anchor.mutex(blocking=False) if anchor else nullcontext():
+        anchored = get_binding(anchor) if anchor else None
+        if anchored and anchored["task"] == task and anchored["instruction"] == instruction:
+            if (not matches_contract(anchored, doc) or anchored["environment"] != environment
+                    or (paths and not set(anchored.get("sources", [])) <= set(paths))
+                    or (fleet_manifest and anchored.get("fleetManifest")
+                        and anchored["fleetManifest"] != binding["fleetManifest"])):
+                raise ValueError("completion-resume-contract-changed")
+            if not paths:
+                binding["sources"] = anchored.get("sources", [])
+            if anchored.get("fleetManifest"):
+                binding.setdefault("fleetManifest", anchored["fleetManifest"])
+            progress = saved_progress(root, session, anchored)
+            binding.update(seen=progress["seen"], pivoted=progress.get("pivoted", False),
+                           legacySeen=progress.get("legacySeen"),
+                           usedProbes=sorted(set(anchored.get("usedProbes", []))
+                                             | set(progress.get("usedProbes", []))))
+        with store.mutex(blocking=False):
+            previous = get_binding(store)
+            if previous is not None and not (platform == "agy" and previous.get("closed") is True):
+                same_target = all(previous.get(key) == binding.get(key)
+                                  for key in ("environment", "sources", "fleetManifest"))
+                if same_target and matches_contract(previous, doc):
+                    if not binding["seen"]:
+                        binding.update(seen=previous["seen"], pivoted=previous.get("pivoted", False),
+                                       legacySeen=previous.get("legacySeen"))
+                    binding["usedProbes"] = sorted(set(binding.get("usedProbes", []))
+                                                   | set(previous.get("usedProbes", [])))
+                elif (previous["task"] != task or previous["environment"] != environment
+                      or previous["instruction"] == instruction or doc["supersedes"] != previous["instruction"]):
+                    raise ValueError("completion-execution-already-bound")
+            save_binding(store, binding)
+        if anchor:
+            save_binding(anchor, binding)
+
+
+def _cwd_in_root(root, cwd):
+    if not isinstance(cwd, str) or not cwd.strip():
+        return False
+    try:
+        return Path(cwd).resolve().is_relative_to(Path(root).resolve())
+    except (OSError, ValueError):
+        return False
+
+
+def execution_key(root, platform, event):
+    if platform == "codex":
+        cwd = event.get("cwd")
+        if event.get("hook_event_name") != "Stop" or not _cwd_in_root(root, cwd):
+            return None
+        return event.get("session_id"), event.get("turn_id")
+    reason = event.get("terminationReason")
+    if not isinstance(reason, str) or not reason or event.get("fullyIdle") is not True:
+        return None
+    return agy_key(root, event)
+
+
+def agy_intake_event(root, event):
+    paths, session, prompt = (event.get(field) for field in ("workspacePaths", "conversationId", "lastUserInput"))
+    if (not isinstance(session, str) or not IDENTITY.fullmatch(session)
+            or not isinstance(prompt, str) or not prompt.strip() or not isinstance(paths, list)
+            or not any(_cwd_in_root(root, p) for p in paths)):
+        return None
+    return session, prompt
+
+
+def agy_key(root, event):
+    valid = agy_intake_event(root, event)
+    if valid is None:
+        return None
+    session, prompt = valid
+    if local_environment_intake(prompt):
+        return None
+    return session, hashlib.sha256((session + "\0" + prompt).encode()).hexdigest()
+
+
+def announce_agy(root, event):
+    key = agy_key(root, event) if event.get("invocationNum") == 0 else None
+    if key is None:
+        return {}
+    session, execution = key
+    return {"injectSteps": [{"systemMessage": {"systemMessage":
+        f"Managed completion identity, if needed: --platform agy --session {session} --execution {execution}"}}]}
+
+
+def task_resume_context(root, prompt):
+    """Resolve an explicitly selected task without discovering a recent task or granting authority."""
+    line = prompt.split("\n", 1)[0].rstrip("\r") if isinstance(prompt, str) else ""
+    if not line.startswith(RESUME_MARKER + " ") and line != RESUME_MARKER:
+        return None
+    match = RESUME_REQUEST.fullmatch(line)
+    if not match:
+        raise ValueError("resume-request-invalid")
+    task, instruction, revision, expected = match.groups()
+    if not doctor.check_launch_state(root, task, instruction, int(revision), expected)["allowed"]:
+        raise ValueError("resume-checkpoint-stale-or-inactive")
+    path = (TASKS / task / "state.md").as_posix()
+    return (f"Read the bound checkpoint {path} at revision {revision}, SHA-256 {expected}. "
+            "Confirm the fingerprint before resuming. Reuse existing run IDs, observed results "
+            "and failed approaches. Continue the recorded next check within the current user scope.")
+
+
+def resume_codex_prompt(root, event):
+    if event.get("hook_event_name") != "UserPromptSubmit" or not _cwd_in_root(root, event.get("cwd")):
+        return {}
+    try:
+        context = task_resume_context(root, event.get("prompt"))
+    except ValueError:
+        return {}
+    if not context:
+        return {}
+    return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": context}}
+
+
+def resume_codex(root, event):
+    cwd = event.get("cwd")
+    if (event.get("hook_event_name") != "SessionStart" or event.get("source") not in {"resume", "compact"}
+            or not _cwd_in_root(root, cwd)):
+        return {}
+    anchor = binding_store(root, "codex", event.get("session_id"), "session-anchor")
+    binding = get_binding(anchor)
+    if binding is None:
+        return {}
+    status = assess(root, binding)["status"]
+    if status not in {"CONTINUE", "VERIFYING", "BLOCKED"}:
+        return {}
+    if status == "CONTINUE" and binding.get("fleetManifest"):
+        resume_fleet(root, source_path(root, binding["fleetManifest"]))
+    relative = (TASKS / binding["task"] / "state.md").as_posix()
+    return {"hookSpecificOutput": {
+        "hookEventName": "SessionStart",
+        "additionalContext": f"Resume the bound task from {relative}. Reconcile run IDs and arm the current turn. "
+                             "Recheck the recorded base, scope and current source. Carry observations and failed "
+                             "approaches forward as evidence. Independently test hypotheses before reusing them.",
+    }}
+
+
+def resume_fleet(root, manifest):
+    if not manifest.is_file():
+        return False
+    from devin_fleet_progress import start_handoff
+    try:
+        start_handoff(root, manifest)
+    except (OSError, ValueError, CoordError):
+        return False
+    return True
+
+
+def record_codex_compaction(root, event):
+    """Record the exact task checkpoint before and after native compaction."""
+    phase = {"PreCompact": "before", "PostCompact": "after"}.get(event.get("hook_event_name"))
+    trigger = event.get("trigger")
+    if phase is None or trigger not in {"manual", "auto"} or not _cwd_in_root(root, event.get("cwd")):
+        return {}
+    session, turn = event.get("session_id"), event.get("turn_id")
+    source = binding_store(root, "codex", session, turn)
+    binding = get_binding(source)
+    if binding is None:
+        return {}
+    checkpoint = task_path(root, binding["task"])
+    digest = doctor.file_digest(checkpoint)
+    doc = doctor.read_contract(checkpoint)
+    if (doc["taskStatus"] != "active" or not matches_contract(binding, doc)
+            or doctor.file_digest(checkpoint) != digest):
+        return {}
+    record = {"phase": phase, "trigger": trigger, "taskId": doc["taskId"],
+              "revision": doc["revision"], "observedAt": datetime.now(timezone.utc).isoformat(),
+              "statePath": checkpoint.relative_to(root).as_posix(), "sha256": digest,
+              "remainingCount": len(doc["remaining"])}
+    store = Store(safe_path(root, source.dir.relative_to(root) / "compaction"))
+    with store.mutex(blocking=False):
+        evidence = {"generation": 0, "pending": None, "lastCompleted": None}
+        if store.state_path.is_file():
+            evidence = json.loads(store.state_path.read_bytes())
+        if phase == "before":
+            evidence["generation"] += 1
+            evidence["pending"] = {**record, "generation": evidence["generation"]}
+        else:
+            pending = evidence["pending"]
+            if pending is None or (pending["taskId"], pending["trigger"]) != (record["taskId"], trigger):
+                return {}
+            evidence["lastCompleted"] = {"generation": pending["generation"], "before": pending, "after": record}
+            evidence["pending"] = None
+        save_binding(store, evidence)
+    return {}
+
+
+def work_status(item):
+    value = item.get("status") if isinstance(item, dict) else None
+    return value if isinstance(value, str) and value in WORK_STATES else "PARTIAL"
+
+
+def has_external_evidence(item):
+    return (work_status(item) == "BLOCKED" and item.get("fallbacksExhausted") is True
+            and all(isinstance(item.get(key), str) and item[key].strip()
+                    for key in ("evidence", "resumeWhen")))
+
+
+def check_source_attestation(root, doc, sources):
+    attestations = {}
+    for artifact in doc["deliverables"]:
+        for delivery in artifact["deliveries"]:
+            if delivery["required"] and delivery["status"] in {"VERIFIED", "FOUND_VERIFIED"}:
+                postimages = delivery["evidence"].get("sourcePostimages", {})
+                if isinstance(postimages, dict):
+                    for path in sources:
+                        if isinstance(postimages.get(path), str):
+                            attestations.setdefault(path, set()).add(postimages[path])
+    for path in sources:
+        try:
+            current = doctor.file_digest(source_path(root, path))
+        except (OSError, ValueError):
+            return ["source-postimage-unavailable"]
+        if attestations.get(path) != {current}:
+            return ["source-postimage-unverified"]
+    return []
+
+
+def assess(root, binding):
+    state = task_path(root, binding["task"])
+    try:
+        doc = doctor.read_contract(state)
+    except (OSError, ValueError):
+        return {"status": "VERIFYING", "task": binding["task"], "errors": ["checkpoint-unreadable"]}
+    result = {"task": binding["task"], "revision": doc["revision"]}
+    if not matches_contract(binding, doc):
+        return {**result, "status": "STALE"}
+    if doc["taskStatus"] in {"paused", "cancelled"}:
+        return {**result, "status": doc["taskStatus"].upper()}
+    if doc["remaining"] or doc["blockers"]:
+        remaining = doc["remaining"] + doc["blockers"]
+        counts = dict(Counter(work_status(item) for item in remaining))
+        status = "BLOCKED" if all(has_external_evidence(item) for item in remaining) else "CONTINUE"
+        return {**result, "status": status, "remaining": counts}
+    acceptance = doctor.check_continuity(
+        state, expected_task=binding["task"], latest_ref=binding["instruction"],
+        expected_revision=doc["revision"], complete=True, environment=binding["environment"],
+    )
+    errors = acceptance["errors"]
+    if acceptance["allowed"]:
+        errors = check_source_attestation(root, doc, binding.get("sources", []))
+    return {**result, "status": "VERIFYING" if errors else "COMPLETED", "errors": errors}
+
+
+def inspect(root, platform, event):
+    key = execution_key(root, platform, event)
+    if key is None:
+        return None
+    binding = get_binding(binding_store(root, platform, *key))
+    return assess(root, binding) if binding is not None else None
+
+
+def local_progress_receipt(root, artifact, delivery):
+    if (not delivery["required"] or delivery["method"] != "file"
+            or delivery["status"] not in {"VERIFIED", "FOUND_VERIFIED"}
+            or delivery["evidence"].get("sha256") != artifact["sha256"]):
+        return False
+    try:
+        path = source_path(root, Path(artifact["source"]).relative_to(root))
+        destination = source_path(root, Path(delivery["destination"]).relative_to(root))
+        return all(candidate.stat().st_size <= doctor.MAX_STATE_BYTES
+                   and doctor.file_digest(candidate) == artifact["sha256"]
+                   for candidate in {path, destination})
+    except (OSError, ValueError):
+        return False
+
+
+def progress_snapshot(root, binding, result, doc=None):
+    snapshot = {key: value for key, value in result.items() if key != "revision"}
+    if doc is None:
+        try:
+            doc = doctor.read_contract(task_path(root, binding["task"]))
+        except (OSError, ValueError):
+            pass
+    if doc is not None:
+        snapshot["work"] = sorted({
+            (str(item.get("id") or ""), work_status(item))
+            for item in doc["remaining"] + doc["blockers"] if isinstance(item, dict)
+        })
+        snapshot["receipts"] = sorted({
+            (artifact["id"], delivery["method"], delivery["destination"])
+            for artifact in doc["deliverables"] for delivery in artifact["deliveries"]
+            if local_progress_receipt(root, artifact, delivery)
+        })
+    return snapshot
+
+
+def progress_token_from_snapshot(snapshot, sources=None):
+    # Preserve existing unbound tokens. Source hashes still gate completion and recovery probes.
+    return hashlib.sha256(json.dumps({**snapshot, "sources": sources or {}}, sort_keys=True).encode()).hexdigest()
+
+
+def progress_token(root, binding, result, doc=None):
+    return progress_token_from_snapshot(progress_snapshot(root, binding, result, doc))
+
+
+def reconcile_legacy_progress(root, binding, progress, snapshot, token):
+    """Translate only retained tokens that match the exact old snapshot."""
+    seen = progress["seen"]
+    saved = progress.get("legacySeen")
+    legacy_seen = set(seen if saved is None and binding.get("sources") else (saved or []))
+    if token in seen:
+        legacy_seen.discard(token)
+    elif legacy_seen:
+        digests = {}
+        for relative in binding.get("sources", []):
+            try:
+                digests[relative] = doctor.file_digest(source_path(root, relative))
+            except (OSError, ValueError):
+                digests[relative] = None
+        legacy = progress_token_from_snapshot(snapshot, digests)
+        if legacy in legacy_seen and legacy in seen:
+            seen[seen.index(legacy)] = token
+            legacy_seen.remove(legacy)
+    progress["legacySeen"] = sorted(legacy_seen)
+    return progress["legacySeen"] != saved
+
+
+def next_recovery_probe(root, binding, used):
+    """Select an unused local check. A proposal never changes task evidence or permissions."""
+    try:
+        doc = doctor.read_contract(task_path(root, binding["task"]))
+    except (OSError, ValueError):
+        return None
+    if doc["taskStatus"] != "active" or not matches_contract(binding, doc):
+        return None
+    for item in doc["remaining"]:
+        if not isinstance(item, dict) or work_status(item) in {"BLOCKED", "COMPLETED"}:
+            continue
+        probe = item.get("nextProbe")
+        if not isinstance(probe, dict):
+            continue
+        kind, relative, expected, selector = (probe.get(key) for key in ("kind", "path", "sha256", "selector"))
+        if (not all(isinstance(value, str) for value in (kind, relative, expected, selector))
+                or kind not in RECOVERY_KINDS or not IDENTITY.fullmatch(selector)
+                or not re.fullmatch(r"[0-9a-f]{64}", expected)
+                or not re.fullmatch(r"[A-Za-z0-9_./-]{1,240}", relative)):
+            continue
+        parts = relative.split("/")
+        if parts[0] not in RECOVERY_ROOTS or any(part in {"", ".", ".."} for part in parts):
+            continue
+        key = f"{relative.casefold()}:{selector}"
+        if key in used or Path(relative).suffix.lower() not in RECOVERY_SUFFIXES:
+            continue
+        try:
+            source = source_path(root, relative)
+            stat = source.stat()
+            if not source.is_file() or stat.st_nlink != 1 or stat.st_size > 256 * 1024:
+                continue
+            with source.open("rb") as stream:
+                current = stream.read(256 * 1024 + 1)
+            if len(current) > 256 * 1024 or hashlib.sha256(current).hexdigest() != expected:
+                continue
+            if not re.search(r"(?<![\w.-])" + re.escape(selector) + r"(?![\w.-])",
+                             current.decode("utf-8")):
+                continue
+        except (OSError, ValueError):
+            continue
+        return {"key": key, "label": f"{kind} {relative} ({selector})"}
+    return None
+
+
+def codex_stop_requested(event, include_message=False):
+    signals = [str(event.get(key) or "") for key in ("stop_reason", "error", "reason", "status")]
+    error = event.get("error")
+    if isinstance(error, dict):
+        signals.extend(str(error.get(key) or "") for key in ("status", "status_code", "statusCode", "code"))
+    message = str(event.get("last_assistant_message") or "")
+    tail = message[-4000:]
+    if (any(value.strip().lower() in STOP_STATES | STOP_PROVIDER_CODES for value in signals)
+            or STOP_RESULT.search(tail) or STOP_API_FAILURE.search(tail)):
+        return True
+    if include_message:
+        signals.append(message)
+    text = " ".join(signals).lower()
+    compact = re.sub(r"\s+", "", text)
+    return bool(re.search(
+        r"(?:\bhttp(?:/[0-9.]+)?\s*(?:status|code)?\s*[:=]?\s*(?:401|403|429)\b"
+        r"|(?:error|status[_ ]?code|rate[-_ ]?limit|too many requests|unauthorized|forbidden)\s*[:=]?\s*(?:http(?:/[0-9.]+)?\s*)?(?:401|403|429)\b"
+        r"|\b(?:401|403|429)\b\s*(?:unauthorized|forbidden|too many|rate[-_ ]?limit|error)"
+        r"|\bcircuit[-_ ]breaker\b)", text)
+        or any(token in text for token in ("result: blocked", "paused-by-user", "rate_limit",
+                                          "ratelimit", "quota_exhausted"))
+        or any(token in compact for token in ('"status":"blocked"', '"status":"hold"', '"verdict":"blocked"')))
+
+
+def hook(root, platform, event):
+    key = execution_key(root, platform, event)
+    if key is None:
+        return {}
+    if platform == "agy" and os.environ.get("AWX_AGY_WORKER_ORIGIN") != "devin":
+        signal = event["terminationReason"] + " " + str(event.get("error") or "")[:1280]
+        manifest = root / "data/agent-handoff/devin-fleet" / f"agy-{key[1][:24]}.fleet-progress.json"
+        if (not AGY_NO_HANDOFF.search(signal)
+                and (event["terminationReason"] in AGY_NORMAL_STOPS or AGY_RECOVERABLE.search(signal))
+                and resume_fleet(root, manifest)):
+            return {}
+    exec_key = ("auto-fleet" if (platform == "codex" and key[1] is None) else key[1])
+    store = binding_store(root, platform, key[0], exec_key)
+    armed = store.state_path.is_file()
+    if platform == "codex" and codex_stop_requested(event, include_message=not armed):
+        return {}
+    if not armed:
+        if platform != "codex" or str((event or {}).get("hook_event_name") or "Stop") != "Stop":
+            return {}
+        if os.environ.get("AWX_DISABLE_AUTO_FLEET_GATE") == "1":
+            return {}
+        if str(Path(__file__).resolve().parent) not in sys.path:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import devin_fleet_supervisor_helper as sup_helper
+        fleets = sup_helper.find_active_workspace_fleets(root)
+        if not fleets:
+            return {}
+        sig_rows = {}
+        for f in fleets:
+            c = f.get("counts") or {}
+            sol_st = (f.get("solReview") or {}).get("stage") if isinstance(f.get("solReview"), dict) else None
+            job_rows = {str(r.get("id") or i): r for i, r in enumerate(f.get("jobs") or []) if isinstance(r, dict)}
+            per_job_sig = sup_helper.state_signature(job_rows, f.get("status", ""))
+            sig_rows[f["manifest"]] = {
+                "stage": f.get("status"),
+                "state": f"{c.get('running', 0)}/{c.get('pending', 0)}/{c.get('ready', 0)}/{c.get('dispatching', 0)}",
+                "run_id": f"{per_job_sig}:{c.get('registered', 0)}/{c.get('accepted', 0)}/{c.get('terminal', 0)}",
+                "verdict": f"{c.get('failedVerdict', 0)}/{sol_st or ''}",
+            }
+        sig = sup_helper.state_signature(sig_rows, "AUTO_CONTINUE")
+        auto_store = binding_store(root, platform, key[0], "auto-fleet")
+        auto_file = auto_store.state_path.with_name(auto_store.state_path.name + ".auto-fleet.json")
+        with auto_store.mutex(blocking=False):
+            try:
+                doc = json.loads(auto_file.read_text(encoding="utf-8")) if auto_file.is_file() else {}
+            except (OSError, ValueError):
+                doc = {}
+            if not isinstance(doc, dict):
+                doc = {}
+            seen = doc.setdefault("seen", [])
+            if not isinstance(seen, list):
+                seen = []
+                doc["seen"] = seen
+            if doc.get("closed") or sig in seen or len(seen) >= MAX_CONTINUATIONS:
+                return {}
+            seen.append(sig)
+            auto_file.parent.mkdir(parents=True, exist_ok=True)
+            auto_file.write_text(json.dumps(doc, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
+        return {"decision": "block", "reason": sup_helper.format_active_fleet_block_reason(fleets)}
+    anchor = (binding_store(root, platform, key[0], "session-anchor")
+              if platform == "codex" and key[1] != "session-anchor" else None)
+    with anchor.mutex(blocking=False) if anchor else nullcontext(), store.mutex(blocking=False):
+        binding = get_binding(store)
+        if binding is None or binding.get("closed") is True:
+            return {}
+        anchored = get_binding(anchor) if anchor else None
+        if anchored and (anchored.get("execution", key[1]) != key[1]
+                         or any(anchored.get(field) != binding.get(field)
+                                for field in ("task", "instruction", "environment", "intentSha256"))):
+            return {}
+        if platform == "agy" and event["terminationReason"] not in AGY_NORMAL_STOPS:
+            binding["closed"] = True
+            save_binding(store, binding)
+            return {}
+        result = assess(root, binding)
+        # The session anchor owns progress for the same task across turns. Old
+        # bindings may still have the latest history only in the active turn.
+        progress = anchored if anchored is not None and anchored["seen"] else binding
+        seen = progress["seen"]
+        token, migrated = None, False
+        if result["status"] in {"CONTINUE", "VERIFYING"}:
+            snapshot = progress_snapshot(root, binding, result)
+            token = progress_token_from_snapshot(snapshot)
+            migrated = reconcile_legacy_progress(root, binding, progress, snapshot, token)
+        progress_store = anchor if anchored is not None else store
+        can_pivot = token in seen and platform == "codex" and event.get("stop_hook_active") is True
+        pivot = can_pivot and not progress.get("pivoted")
+        recovery = None
+        if can_pivot and not pivot:
+            used = set(binding.get("usedProbes", [])) | set((anchored or {}).get("usedProbes", []))
+            recovery = next_recovery_probe(root, binding, used)
+        if token is None or (token in seen and not (pivot or recovery)):
+            if platform == "agy":
+                binding["closed"] = True
+                save_binding(store, binding)
+            elif migrated:
+                save_binding(progress_store, progress)
+            return {}
+        if token not in seen:
+            seen.append(token)
+        progress["pivoted"] = bool(pivot or recovery)
+        if recovery:
+            progress["usedProbes"] = sorted(used | {recovery["key"]})
+        save_binding(progress_store, progress)
+    relative = (TASKS / result["task"] / "state.md").as_posix()
+    if pivot:
+        return {"decision": "block", "reason": f"No new evidence. Resume from {relative} with a different approach. "
+                "Run one discriminating reproduction or independent check. Record any blocker and resume condition."}
+    if recovery:
+        return {"decision": "block", "reason": f"Try this distinct local check for {relative}: {recovery['label']}. "
+                "Use the current scope and permissions. Record the result or the exact resume condition."}
+    return {
+        "decision": "block" if platform == "codex" else "continue",
+        "reason": f"Completion gate {result['status']}. Resume from {relative}. "
+                  "Reconcile existing run IDs, then run the next authorized acceptance check. "
+                  "Preserve blocked work and its exact resume condition.",
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=ROOT)
+    sub = parser.add_subparsers(dest="command", required=True)
+    bind = sub.add_parser("arm")
+    bind.add_argument("--platform", choices=("codex", "agy"), default="codex")
+    bind.add_argument("--session")
+    bind.add_argument("--execution")
+    bind.add_argument("--task", required=True)
+    bind.add_argument("--instruction", required=True)
+    bind.add_argument("--environment", default="desktop")
+    bind.add_argument("--source", action="append", default=[])
+    bind.add_argument("--fleet-manifest")
+    stop = sub.add_parser("hook")
+    stop.add_argument("platform", choices=("codex", "agy"))
+    sub.add_parser("agy-intake")
+    sub.add_parser("codex-resume")
+    sub.add_parser("codex-resume-prompt")
+    sub.add_parser("codex-compaction")
+    args = parser.parse_args(argv)
+    root = args.root.resolve()
+    try:
+        if args.command == "arm":
+            session, execution = args.session, args.execution
+            if args.platform == "codex" and session is None and execution is None:
+                from vibe_chat_refresh import current_turn
+                session, execution = current_turn()
+            arm(root, args.platform, session, execution, args.task, args.instruction, args.environment,
+                args.source, args.fleet_manifest)
+            print('{"status":"ARMED"}')
+        else:
+            event = json.loads(sys.stdin.buffer.read(1024 * 1024))
+            if not isinstance(event, dict):
+                raise ValueError("completion-hook-event-invalid")
+            if args.command == "agy-intake":
+                output = announce_agy(root, event)
+            elif args.command == "codex-resume":
+                output = resume_codex(root, event)
+            elif args.command == "codex-resume-prompt":
+                output = resume_codex_prompt(root, event)
+            elif args.command == "codex-compaction":
+                output = record_codex_compaction(root, event)
+            else:
+                output = hook(root, args.platform, event)
+            print(json.dumps(output))
+    except (ValueError, OSError, RuntimeError, CoordError):
+        print('{"status":"ERROR","reason":"completion-binding-unavailable"}' if args.command == "arm" else '{}')
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

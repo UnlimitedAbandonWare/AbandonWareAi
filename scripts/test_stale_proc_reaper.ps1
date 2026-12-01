@@ -10,7 +10,7 @@
   exit 0 = 전부 PASS.
 #>
 [CmdletBinding()]
-param([switch]$UnitOnly)
+param([switch]$UnitOnly, [switch]$IdentityOnly, [switch]$TrackedOnly, [switch]$UseScheduledTask, [switch]$WaitForScheduledReap)
 $ErrorActionPreference = 'Stop'
 $script:pass = 0; $script:fail = 0; $script:failedNames = @()
 function T([string]$name, [bool]$cond, [string]$note = '') {
@@ -27,6 +27,183 @@ $cfgPath = Join-Path $troot 'configs\stale-proc-reaper.yaml'
 Write-Host "DBG root=$troot pss=$PSScriptRoot cfg=$cfgPath"
 $cfg = Read-ReaperConfig $cfgPath
 } catch { Write-Host ("DBGERR " + $_.Exception.GetType().Name + " param=" + $_.Exception.ParameterName + " at=" + $_.InvocationInfo.ScriptLineNumber + " line=" + $_.InvocationInfo.Line.Trim()); throw }
+
+if ($IdentityOnly) {
+    # Keep live verification scoped to one explicitly created process and its independently observed child.
+    $fixture = Join-Path ([IO.Path]::GetTempPath()) ("demo1-reap-" + [guid]::NewGuid().ToString('N'))
+    $rootProcess = $null; $childProcess = $null
+    $realConnMap = ${function:Get-ConnPidMap}
+    try {
+        [void][IO.Directory]::CreateDirectory($fixture)
+        $childFile = Join-Path $fixture 'child.pid'
+        $worker = @'
+param($ChildFile)
+$kid = Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 120'
+[IO.File]::WriteAllText($ChildFile, [string]$kid.Id)
+Start-Sleep -Seconds 120
+'@
+        $workerPath = Join-Path $fixture 'worker.ps1'
+        [IO.File]::WriteAllText($workerPath, $worker)
+        $rootProcess = Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList @(
+            '-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',('"' + $workerPath + '"'),('"' + $childFile + '"'))
+        $deadline = [DateTime]::UtcNow.AddSeconds(15)
+        while (-not (Test-Path -LiteralPath $childFile) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 100 }
+        $childProcess = Get-Process -Id ([int]([IO.File]::ReadAllText($childFile))) -ErrorAction Stop
+        [void]$childProcess.Handle
+        $cim = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $rootProcess.Id) -ErrorAction Stop
+        $birth = $cim.CreationDate.ToUniversalTime().Ticks
+
+        $mismatch = Invoke-IdentityBoundReap -ProcessId $rootProcess.Id -CreationUtc ($birth - 10000000) -GraceSec 2
+        T 'stale-generation-spares-target' ($mismatch -eq 'skip-pid-reuse' -and -not $rootProcess.HasExited) $mismatch
+
+        function Get-ConnPidMap { @{ complete = $false; listen = @{}; estab = @{} } }
+        $unknown = Invoke-IdentityBoundReap -ProcessId $rootProcess.Id -CreationUtc $birth -GraceSec 2
+        T 'connection-inventory-failure-spares-target' ($unknown -eq 'skip-network-unknown' -and -not $rootProcess.HasExited) $unknown
+
+        function Get-ConnPidMap { $byPid = @{}; $byPid[$rootProcess.Id] = @(19181); @{ complete = $true; listen = @{}; estab = $byPid } }
+        $connected = Invoke-IdentityBoundReap -ProcessId $rootProcess.Id -CreationUtc $birth -GraceSec 2
+        T 'new-connection-spares-target' ($connected -eq 'skip-network-active' -and -not $rootProcess.HasExited) $connected
+
+        Set-Item Function:\Get-ConnPidMap -Value $realConnMap
+        $done = Invoke-IdentityBoundReap -ProcessId $rootProcess.Id -CreationUtc $birth -GraceSec 2
+        T 'exact-process-exit-confirmed' ($done -eq 'killed-force' -and $rootProcess.HasExited) $done
+        T 'unselected-descendant-spared' (-not $childProcess.HasExited)
+    } finally {
+        Set-Item Function:\Get-ConnPidMap -Value $realConnMap
+        foreach ($p in @($rootProcess, $childProcess)) {
+            if ($p) {
+                try { if (-not $p.HasExited) { $p.Kill(); [void]$p.WaitForExit(5000) } } finally { $p.Dispose() }
+            }
+        }
+        if (Test-Path -LiteralPath $childFile -PathType Leaf) { Remove-Item -LiteralPath $childFile }
+        if ($workerPath -and (Test-Path -LiteralPath $workerPath -PathType Leaf)) { Remove-Item -LiteralPath $workerPath }
+        if (Test-Path -LiteralPath $fixture -PathType Container) { [IO.Directory]::Delete($fixture) }
+    }
+    Write-Host "== RESULT: pass=$script:pass fail=$script:fail =="
+    if ($script:fail) { exit 1 }
+    exit 0
+}
+
+if ($TrackedOnly) {
+    $fixture = Join-Path ([IO.Path]::GetTempPath()) ("demo1-tracked-" + [guid]::NewGuid().ToString('N'))
+    $workerPath = Join-Path $fixture 'launch.ps1'
+    $stopFile = Join-Path $fixture 'release'
+    $pidsFile = Join-Path $fixture 'children.json'
+    $testLogDir = if ($UseScheduledTask) { Join-Path $troot $cfg.log_dir } else { $fixture }
+    $launcher = $null; $trackedChild = $null; $untrackedChild = $null
+    $receiptFiles = @()
+    try {
+        [void][IO.Directory]::CreateDirectory($fixture)
+        $launcherText = @'
+param($Reaper, $ReceiptDir, $PidsFile, $StopFile, [int]$ChildLifetimeSec)
+$ErrorActionPreference = 'Stop'
+$args0 = @('-NoProfile','-NonInteractive','-Command',"[System.Threading.Thread]::Sleep($($ChildLifetimeSec * 1000))")
+$psi = [Diagnostics.ProcessStartInfo]::new('powershell.exe', ($args0 -join ' '))
+$psi.UseShellExecute = $false
+$psi.CreateNoWindow = $true
+$one = [Diagnostics.Process]::Start($psi)
+$two = Start-Process powershell.exe -ArgumentList $args0 -PassThru -WindowStyle Hidden
+[IO.File]::WriteAllText($PidsFile, (@{ tracked = $one.Id; untracked = $two.Id } | ConvertTo-Json -Compress))
+$env:AWX_REAPER_SESSION_PID = [string]$PID
+$env:AWX_REAPER_SESSION_START = [string]((Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks)
+& $Reaper -TrackChildPid $one.Id -TrackSessionHelper -LogDir $ReceiptDir
+if ($LASTEXITCODE -ne 0) { exit 2 }
+$until = [DateTime]::UtcNow.AddSeconds(30)
+while (-not (Test-Path -LiteralPath $StopFile) -and [DateTime]::UtcNow -lt $until) { Start-Sleep -Milliseconds 100 }
+'@
+        [IO.File]::WriteAllText($workerPath, $launcherText)
+        $reaperFile = Join-Path $PSScriptRoot 'stale_proc_reaper.ps1'
+        $childLifetimeSec = if ($WaitForScheduledReap) { 3000 } else { 150 }
+        $args0 = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File') +
+            @($workerPath, $reaperFile, $testLogDir, $pidsFile, $stopFile | ForEach-Object { '"' + $_ + '"' }) + $childLifetimeSec
+        $launcher = Start-Process powershell.exe -ArgumentList $args0 -PassThru -WindowStyle Hidden
+        $until = [DateTime]::UtcNow.AddSeconds(12)
+        while (-not (Test-Path -LiteralPath $pidsFile) -and [DateTime]::UtcNow -lt $until) { Start-Sleep -Milliseconds 100 }
+        $children = Get-Content -LiteralPath $pidsFile -Raw | ConvertFrom-Json
+        $trackedChild = Get-Process -Id $children.tracked -ErrorAction Stop
+        $untrackedChild = Get-Process -Id $children.untracked -ErrorAction Stop
+        [void]$trackedChild.Handle; [void]$untrackedChild.Handle
+        $wmi = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $trackedChild.Id) -ErrorAction Stop
+        $stem = "{0}-{1}" -f $trackedChild.Id, $wmi.CreationDate.ToUniversalTime().Ticks
+        $trackDir = Join-Path $testLogDir 'tracked'
+        $pending = Join-Path $trackDir "$stem.pending.json"
+        $done = Join-Path $trackDir "$stem.killed-force.json"
+        $receiptFiles = @($pending, $done, (Join-Path $trackDir "$stem.vanished.json"), (Join-Path $trackDir "$stem.skip-pid-reuse.json"))
+        while (-not (Test-Path -LiteralPath $pending) -and [DateTime]::UtcNow -lt $until) { Start-Sleep -Milliseconds 100 }
+        T 'launcher-registered-exact-child' (Test-Path -LiteralPath $pending)
+        $fakeRegistration = $false
+        try { $null = Register-ReaperChild -ChildPid $untrackedChild.Id -StateDir $testLogDir } catch { $fakeRegistration = $true }
+        T 'registration-rejects-child-owned-by-another-launcher' $fakeRegistration
+        $snapshot = @{ Procs = @(Get-ProcTable); Cfg = $cfg; SelfPid = $PID; ListenerPidMap = @{} }
+        $protection = Get-TickProtectedSet @snapshot
+        if (-not $UseScheduledTask) {
+            $aliveOwner = @(Invoke-TrackedReaper -Prot $protection -StateDir $testLogDir -Limit 1 -GraceSec 2 |
+                Where-Object pid -eq $trackedChild.Id)
+            T 'live-launcher-spares-child' ($aliveOwner.result -eq 'keep-live-guard' -and -not $trackedChild.HasExited)
+            $previewOwner = @(Invoke-TrackedReaper -Prot $protection -StateDir $testLogDir -Limit 1 -GraceSec 2 -Preview)
+            T 'preview-reports-live-owner-without-action' ($previewOwner.result -eq 'keep-live-guard' -and -not $trackedChild.HasExited -and (Test-Path -LiteralPath $pending))
+        }
+        [IO.File]::WriteAllText($stopFile, 'complete')
+        T 'launcher-exit-confirmed' ($launcher.WaitForExit(6000) -and $launcher.ExitCode -eq 0)
+        if ($UseScheduledTask) {
+            $auditPath = Join-Path $testLogDir ('audit-' + (Get-Date -Format yyyyMMdd) + '.jsonl')
+            Start-ScheduledTask -TaskName 'Demo1-StaleProcReaper' -ErrorAction Stop
+            $until = [DateTime]::UtcNow.AddSeconds(100)
+            $firstScheduled = $false
+            while (-not $firstScheduled -and [DateTime]::UtcNow -lt $until) {
+                Start-Sleep -Milliseconds 750
+                if (-not (Test-Path -LiteralPath $auditPath)) { continue }
+                $firstScheduled = [bool]@(Get-Content -LiteralPath $auditPath -Tail 2200 |
+                    Where-Object { $_ -match '"result":"watch-idle"' -and $_ -match ('"pid":' + $trackedChild.Id + '[,}]') } |
+                    Where-Object { $_ -match ('"creationUtc":' + $wmi.CreationDate.ToUniversalTime().Ticks + '[,}]') }).Count
+            }
+            T 'scheduled-first-idle-sample-preserves-owned-child' ($firstScheduled -and
+                -not $trackedChild.HasExited -and (Test-Path -LiteralPath $pending))
+            if ($firstScheduled -and $WaitForScheduledReap) {
+                # Subsequent runs are issued by Task Scheduler at the installed cadence.
+                $exited = $trackedChild.WaitForExit(42 * 60 * 1000)
+                $recordUntil = [DateTime]::UtcNow.AddSeconds(10)
+                while ($exited -and -not (Test-Path -LiteralPath $done) -and [DateTime]::UtcNow -lt $recordUntil) {
+                    Start-Sleep -Milliseconds 200
+                }
+                T 'scheduled-reap-confirms-owned-exit-and-receipt' ($exited -and (Test-Path -LiteralPath $done))
+            }
+        } else {
+            $snapshot.Procs = @(Get-ProcTable)
+            $external = Get-TickProtectedSet @snapshot -ExternPids @($trackedChild.Id)
+            $previewExternal = @(Invoke-TrackedReaper -Prot $external -StateDir $testLogDir -Limit 1 -GraceSec 2 -Preview)
+            $null = Invoke-TrackedReaper -Prot $external -StateDir $testLogDir -Limit 1 -GraceSec 2
+            T 'orphan-with-active-external-record-is-spared' ($previewExternal.result -eq 'keep-protected' -and -not $trackedChild.HasExited -and (Test-Path -LiteralPath $pending))
+            $protection = Get-TickProtectedSet @snapshot
+            $observed = @{ previous = @{}; next = @{}; now = [datetime]::UtcNow }
+            $first = @(Invoke-TrackedReaper -Prot $protection -StateDir $testLogDir -Limit 1 -GraceSec 2 -Observation $observed)
+            T 'first-ownerless-sample-waits-for-cooperative-exit' ($first.result -eq 'watch-idle' -and -not $trackedChild.HasExited)
+            $second = @{ previous = $observed.next; next = @{}; now = $observed.now.AddMinutes(30) }
+            $previewEligible = @(Invoke-TrackedReaper -Prot $protection -StateDir $testLogDir -Limit 1 -GraceSec 2 -Observation $second -Preview)
+            T 'preview-eligible-orphan-is-spared' ($previewEligible.result -eq 'candidate-live-recheck-required' -and -not $trackedChild.HasExited -and (Test-Path -LiteralPath $pending))
+            $null = Invoke-TrackedReaper -Prot $protection -StateDir $testLogDir -Limit 1 -GraceSec 2 -Observation $second
+            T 'tracked-orphan-exited-with-terminal-receipt' ((Test-Path -LiteralPath $done) -and $trackedChild.HasExited)
+        }
+        T 'unregistered-sibling-spared' (-not $untrackedChild.HasExited)
+    } finally {
+        foreach ($p in @($launcher, $trackedChild, $untrackedChild)) {
+            if ($p) {
+                try { if (-not $p.HasExited) { $p.Kill(); [void]$p.WaitForExit(5000) } } finally { $p.Dispose() }
+            }
+        }
+        foreach ($path in @($workerPath, $stopFile, $pidsFile) + $receiptFiles) {
+            if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path }
+        }
+        if (-not $UseScheduledTask -and (Test-Path -LiteralPath (Join-Path $fixture 'tracked') -PathType Container)) {
+            [IO.Directory]::Delete((Join-Path $fixture 'tracked'))
+        }
+        if (Test-Path -LiteralPath $fixture -PathType Container) { [IO.Directory]::Delete($fixture) }
+    }
+    Write-Host "== RESULT: pass=$script:pass fail=$script:fail =="
+    if ($script:fail) { exit 1 }
+    exit 0
+}
+
 $sandbox = Join-Path $troot 'var\stale-proc-reaper-test'
 $testPids = @()
 
@@ -138,6 +315,66 @@ try {
     T 't11-codex-exe-path-protected' ($tprot.set.ContainsKey(3600)) "why=$($tprot.why[3600])"
     T 't12-lease-range-listen-protected' ($tprot.set.ContainsKey(3700)) ''
     T 't10-gui-handle-protected' ($tprot.set.ContainsKey(3900)) ''
+    T 'tracked-helper-extern-and-descendant-protected' ($tprot.structural.ContainsKey(3400) -and $tprot.structural.ContainsKey(3401))
+    T 'tracked-helper-unreadable-branch-protected' ($tprot.structural.ContainsKey(3200) -and $tprot.structural.ContainsKey(3199))
+    T 'tracked-helper-gui-protected' ($tprot.structural.ContainsKey(3900))
+    T 'tracked-helper-pattern-only-not-structural' (-not $tprot.structural.ContainsKey(3500))
+    T 'tracked-server-keeps-external-and-live-test-protection' ($tprot.trackedActivity.ContainsKey(3401) -and
+        (Get-TickProtectedSet -Procs $tprocs -Cfg $cfg -SelfPid 1 -ListenerPidMap @{} -LiveTestPids @(3300)).trackedActivity.ContainsKey(3300))
+    T 'tracked-server-own-listener-keeps-canonical-stop-path' (-not $tprot.trackedActivity.ContainsKey(3700))
+    $sampleTime = [datetime]::UtcNow
+    $sampleProc = @{ Name='powershell.exe'; KernelModeTime=0L; UserModeTime=0L }
+    $brokenHistory = @{ now=$sampleTime; previous=@{ sample=@{ last=$sampleTime.AddMinutes(-30).Ticks; cpu=0L } }; next=@{} }
+    $sample = Get-ReaperHelperObservation $sampleProc 'sample' $brokenHistory
+    T 'missing-first-tracked-sample-cannot-authorize-force' ($sample -and -not $sample.ready)
+    $brokenHistory.previous.sample.first = 'invalid'
+    $sample = Get-ReaperHelperObservation $sampleProc 'sample' $brokenHistory
+    T 'malformed-first-tracked-sample-cannot-authorize-force' ($sample -and -not $sample.ready)
+    $brokenHistory.previous.sample = @{ first=$sampleTime.AddMinutes(-30).Ticks; last=$sampleTime.AddMinutes(-30).Ticks; cpu=0L }
+    $sampleProc.UserModeTime = 10L
+    $sample = Get-ReaperHelperObservation $sampleProc 'sample' $brokenHistory
+    T 'new-tracked-cpu-activity-restarts-the-idle-clock' ($sample -and -not $sample.ready)
+
+    $retentionDir = Join-Path $sandbox 'retention'
+    $trackedDir = Join-Path $retentionDir 'tracked'
+    [void][IO.Directory]::CreateDirectory($trackedDir)
+    $oldTerminal = Join-Path $trackedDir '8000-100.vanished.json'
+    $newTerminal = Join-Path $trackedDir '8000-101.vanished.json'
+    $oldPending = Join-Path $trackedDir '8000-102.pending.json'
+    $wrongIdentity = Join-Path $trackedDir '8000-103.vanished.json'
+    foreach ($entry in @(@($oldTerminal,100),@($newTerminal,101),@($oldPending,102),@($wrongIdentity,104))) {
+        [IO.File]::WriteAllText($entry[0], (@{ schema='demo1.reaper-child.v1'; pid=8000; creationUtc=$entry[1] } | ConvertTo-Json))
+    }
+    foreach ($path in @($oldTerminal,$oldPending,$wrongIdentity)) { [IO.File]::SetLastWriteTimeUtc($path, $sampleTime.AddDays(-8)) }
+    $trimmed = Remove-ExpiredReaperReceipts $retentionDir $sampleTime.AddDays(-7) 10
+    T 'retention-only-removes-expired-matching-terminal-receipt' ($trimmed.removed -eq 1 -and $trimmed.skipped -eq 1 -and
+        $trimmed.bytes -gt 0 -and -not (Test-Path -LiteralPath $oldTerminal) -and
+        (Test-Path -LiteralPath $newTerminal) -and (Test-Path -LiteralPath $oldPending) -and (Test-Path -LiteralPath $wrongIdentity))
+    & {
+        . (Join-Path $PSScriptRoot 'agent_test_server.ps1') -Action stop -Agent fixture
+        $context = @{ Agent='fixture' }
+        $receipt = @{ pid=7777; leaseId='fixture-lease'; managementLeaseId=''; port=18199; managementPort=0; state='running'; session='fixture' }
+        $lease = @{ leaseId='fixture-lease'; port=18199; pid=$null; state='reserved'; expiresAt=[datetimeoffset]::UtcNow.AddMinutes(5).ToString('o') }
+        function Assert-AtsLeaseOwner { $lease }
+        function Get-AtsIdentity { $null }
+        function Stop-AtsJvm { throw 'unexpected-force-stop' }
+        function Test-AtsPortFree { $true }
+        function Invoke-AtsLease { $null }
+        function Write-AtsReceipt {}
+        $protectedLease = try { $null = Stop-AtsServer $context $receipt -ExitedOnly; $false }
+            catch { $_.Exception.Message -eq 'lease-heartbeat-live-or-unverified' }
+        T 'recent-port-lease-heartbeat-defers-exited-server-cleanup' $protectedLease
+        $lease.expiresAt = [datetimeoffset]::UtcNow.AddMinutes(-5).ToString('o')
+        $released = Stop-AtsServer $context $receipt -ExitedOnly
+        T 'expired-owned-ports-release-after-natural-exit-without-force' ($released.ok -and $released.leaseReleased -and $receipt.state -eq 'stopped')
+    }
+    $preview = (& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'install_stale_proc_reaper_task.ps1') -WhatIf | Out-String)
+    T 'default-reinstall-keeps-safe-tracked-cadence' ($LASTEXITCODE -eq 0 -and $preview -match 'profile=tracked5' -and $preview -match 'PT5M\+AtLogOn' -and $preview -match '-Tick -ReapTracked' -and $preview -notmatch '(?i)\s-Apply\b')
+    $retentionAt = [datetimeoffset]'2026-11-29T00:00:00Z'
+    $retentionState = @{ lastReceiptRetentionAt = $retentionAt.ToString('o') }
+    T 'fast-tick-defers-receipt-retention' (-not (Test-TickReceiptRetentionDue $retentionState $retentionAt.AddMinutes(5).UtcDateTime))
+    T 'receipt-retention-runs-again-after-30m' (Test-TickReceiptRetentionDue $retentionState $retentionAt.AddMinutes(30).UtcDateTime)
+    T 'receipt-retention-runs-with-legacy-state' (Test-TickReceiptRetentionDue @{} $retentionAt.UtcDateTime)
 
     # --- 판정: 두 tick 주입, strike 누적/리셋 ---
     $jArgs = @{ Procs = $tprocs; Conns = $tconns; Prot = $tprot; Cfg = $cfg; TCfg = $tk; OwnerMap = @{}; CurrentUsers = @('ME\me') }
@@ -159,6 +396,10 @@ try {
     $e5 = (Invoke-TickJudge -Procs @($p5) -Conns @{estab=@{};listen=@{}} -Prot $r5prot -Cfg $cfg -TCfg $tk -PrevEntries @{} -Now $tn -OwnerMap @{} -CurrentUsers @('ME\me')).entries
     $r5a = Invoke-TickJudge -Procs @($p5b) -Conns @{estab=@{};listen=@{}} -Prot $r5prot -Cfg $cfg -TCfg $tk -PrevEntries $e5 -Now $tn.AddMinutes(30) -OwnerMap @{} -CurrentUsers @('ME\me')
     T 't5a-cpu-increased-reset' ((& $row $r5a 4100).strike -eq 0 -and (& $row $r5a 4100).reason -eq 'cpu-increased') "r=$((& $row $r5a 4100).reason)"
+    $pUnknownCpu = New-TickProc 4100 9001 'python.exe' 'python busy.py' $old8
+    $pUnknownCpu.KernelModeTime = $null; $pUnknownCpu.UserModeTime = $null
+    $jUnknownCpu = Invoke-TickJudge -Procs @($pUnknownCpu) -Conns @{estab=@{};listen=@{}} -Prot $r5prot -Cfg $cfg -TCfg $tk -PrevEntries $e5 -Now $tn.AddMinutes(30) -OwnerMap @{} -CurrentUsers @('ME\me')
+    T 'missing-cpu-cannot-authorize-a-strike' ((& $row $jUnknownCpu 4100).reason -eq 'cpu-unreadable' -and -not $jUnknownCpu.entries.ContainsKey((Get-TickKey $pUnknownCpu)))
     $r5b = Invoke-TickJudge -Procs @($p5) -Conns @{estab=@{4100=@(5001)};listen=@{}} -Prot $r5prot -Cfg $cfg -TCfg $tk -PrevEntries $e5 -Now $tn.AddMinutes(30) -OwnerMap @{} -CurrentUsers @('ME\me')
     T 't5b-established-reset' ((& $row $r5b 4100).strike -eq 0 -and (& $row $r5b 4100).reason -eq 'established') "r=$((& $row $r5b 4100).reason)"
     $r5c = Invoke-TickJudge -Procs @($p5c) -Conns @{estab=@{};listen=@{}} -Prot $r5prot -Cfg $cfg -TCfg $tk -PrevEntries $e5 -Now $tn.AddMinutes(30) -OwnerMap @{} -CurrentUsers @('ME\me')
@@ -196,6 +437,47 @@ try {
         TickReportDir = $eLog; TickChannelPath = $chan; TickSkipHealth = $true
         Quiet = $true; SkipRecords = $true
     }
+    $sharedLock = [IO.File]::Open((Join-Path $eLog 'tick.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+    try {
+        $contendingTick = $bpT.Clone()
+        $contendingTick.ReapTracked = $true
+        $contendingTick.SkipProcesses = $true
+        $script:ReaperExitCode = 0
+        Invoke-ReaperTick -BoundParams $contendingTick
+        T 'tracked-tick-reports-shared-lock-busy' ($script:ReaperExitCode -eq 14) "code=$script:ReaperExitCode"
+        T 'contending-tick-does-not-write-state' (-not (Test-Path (Join-Path $eLog $tk.state_file)))
+
+        $contendingTick.DryRun = $true
+        $contendingTick.Quiet = $false
+        $contendingTick.HealthUrl = 'http://127.0.0.1:1/'
+        $script:ReaperExitCode = 0
+        $trackedPreview = Invoke-ReaperTick -BoundParams $contendingTick | ConvertFrom-Json
+        T 'tracked-preview-works-during-tick-lock' ($script:ReaperExitCode -eq 0 -and $trackedPreview.mode -eq 'tracked-preview')
+        T 'tracked-preview-does-not-write-state' (-not (Test-Path (Join-Path $eLog $tk.state_file)))
+    } finally { $sharedLock.Dispose() }
+    & {
+        $healthTick = $bpT.Clone()
+        $healthTick.TickStateDir = Join-Path $sandbox 'tracked-health'
+        $healthTick.TickReportDir = $healthTick.TickStateDir
+        $healthTick.TickChannelPath = Join-Path $healthTick.TickStateDir 'channel.md'
+        $healthTick.ReapTracked = $true
+        $healthTick.TickSkipHealth = $false
+        $healthTick.TickConns = @{ complete = $true; listen = @{}; estab = @{} }
+        $script:trackedHealthCalls = 0
+        function Get-HealthStatus {
+            $script:trackedHealthCalls++
+            if ($script:trackedHealthCalls -eq 1) { return @{ ok = $true; code = 200 } }
+            return @{ ok = $false; code = 503 }
+        }
+        function Invoke-TrackedReaper { [pscustomobject]@{ pid = 8080; creationUtc = 1L; result = 'killed-force' } }
+        Invoke-ReaperTick -BoundParams $healthTick
+        T 'tracked-action-checks-health-and-fences-on-post-failure' ($script:trackedHealthCalls -eq 2 -and
+            $script:ReaperExitCode -eq 12 -and (Test-Path -LiteralPath (Join-Path $healthTick.TickStateDir 'DEGRADED')))
+    }
+    # Isolate the baseline test state from the contention fixture.
+    $eLog = Join-Path $sandbox 'tick-baseline'
+    $bpT.TickStateDir = $eLog
+    $bpT.TickReportDir = $eLog
     $script:ReaperExitCode = 0
     Invoke-ReaperTick -BoundParams $bpT
     T 't-e2e-tick-exit0' ($script:ReaperExitCode -eq 0) "code=$script:ReaperExitCode"

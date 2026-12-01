@@ -76,6 +76,12 @@ if(-not $IsolatedMemory -and $u -and $u -match 'jdbc:h2:file:([^;]+)'){ $src=$Ma
   $leaf=Split-Path $src -Leaf; $srcDir=Split-Path $src -Parent; if(-not [IO.Path]::IsPathRooted($srcDir)){ $srcDir=Join-Path $root $srcDir }
   Get-ChildItem $srcDir -Filter "$leaf.*" -ErrorAction SilentlyContinue | ? { $_.Extension -ne '.lock' -and $_.Name -notlike '*.lock.db' } | % { Copy-Item $_.FullName (Join-Path $snap $_.Name) -Force }
   $dst=(Join-Path $snap $leaf) -replace '\\','/'; [Environment]::SetEnvironmentVariable('LMS_DB_URL',($u -replace [regex]::Escape($src),$dst)); "db=snapshot $snap" }
+# [fixloop-2105] keep second instances on the same heap policy as the 18180 main:
+# the cloned command line carries no env, so re-assert JAVA_TOOL_OPTIONS -Xmx12g
+# unless an operator -Xmx already exists (never invent -Xms).
+$jtoPrior=[Environment]::GetEnvironmentVariable('JAVA_TOOL_OPTIONS','Process')
+$jdkPrior=[Environment]::GetEnvironmentVariable('JDK_JAVA_OPTIONS','Process')
+if(($jtoPrior -notmatch '(?:^|\s)-Xmx') -and ($jdkPrior -notmatch '(?:^|\s)-Xmx')){ [Environment]::SetEnvironmentVariable('JAVA_TOOL_OPTIONS',('-Xmx12g '+[string]$jtoPrior).Trim(),'Process'); "heap=JAVA_TOOL_OPTIONS -Xmx12g applied" } else { "heap=operator -Xmx preserved" }
 $log=Join-Path $dir "$Port.log"
 $p=Start-Process -FilePath $exe -ArgumentList $args2 -WorkingDirectory $root -RedirectStandardOutput $log -RedirectStandardError "$log.err" -WindowStyle Hidden -PassThru
 $process=Get-CimInstance Win32_Process -Filter "ProcessId=$($p.Id)"

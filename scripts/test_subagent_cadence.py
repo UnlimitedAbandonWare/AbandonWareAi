@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -314,6 +315,79 @@ class DispatchTest(unittest.TestCase):
                              "--parent-session-file",
                              str(self.root / "gone.jsonl")])
         self.assertEqual(lines[0], "@source-inspection")
+
+    def test_clean_parent_does_not_fall_back_to_foreign_patterns(self):
+        session = make_codex_jsonl(self.root, soft_fails=0)
+        make_diag_report(self.root, ["P15"])
+        result = dispatcher.dispatch(self.root, session_file=str(session),
+                                     target_files=["main/java/com/x/Foo.java"])
+        self.assertEqual(result["matchedRule"], "target:java")
+        self.assertEqual(result["patterns"], [])
+        self.assertEqual(result["observationState"], "observed-empty")
+        self.assertEqual(result["evidenceOrigin"], "parent-session")
+
+    def _old_error_and_new_clean(self):
+        old = make_diag_report(self.root, ["P15"])
+        os.utime(old, (100, 100))
+        clean = old.with_name("latest-clean.json")
+        clean.write_text(json.dumps({"sessions": [{"findings": []}]}), encoding="utf-8")
+        os.utime(clean, (200, 200))
+        return old, clean
+
+    def test_latest_clean_diag_does_not_revive_older_patterns(self):
+        old, clean = self._old_error_and_new_clean()
+        result = dispatcher.dispatch(self.root, target_files=["main/java/com/x/Foo.java"])
+        self.assertEqual(result["matchedRule"], "target:java")
+        self.assertEqual(result["patterns"], [])
+        self.assertIn("diag-report:%s" % clean, result["evidenceSource"])
+        self.assertNotIn("diag-report:%s" % old, result["evidenceSource"])
+        self.assertEqual(result["observationState"], "observed-empty")
+
+    def test_invalid_newest_diag_uses_latest_valid_empty_report(self):
+        _, clean = self._old_error_and_new_clean()
+        bad = clean.with_name("invalid.json")
+        for body in ("not-json", "[]", '{"sessions":[null]}',
+                     '{"sessions":[{"findings":null}]}'):
+            with self.subTest(body=body):
+                bad.write_text(body, encoding="utf-8")
+                os.utime(bad, (300, 300))
+                result = dispatcher.dispatch(self.root, target_files=["main/java/com/x/Foo.java"])
+                self.assertEqual(result["matchedRule"], "target:java")
+                self.assertIn("diag-report:%s" % clean, result["evidenceSource"])
+
+    def test_scan_failure_is_unknown_and_external_fallback_is_labelled(self):
+        session = make_codex_jsonl(self.root, soft_fails=0)
+        make_diag_report(self.root, ["P15"])
+        for stdout, code, error in (("not-json", 0, None),
+                                    ('{"sessions":[]}', 1, None),
+                                    ("", 0, subprocess.TimeoutExpired("scan", 90)),
+                                    ('{"sessions":[{"findings":[{"pattern":"E0"}]}]}', 3, None)):
+            with self.subTest(code=code, error=type(error).__name__):
+                proc = subprocess.CompletedProcess([], code, stdout, "")
+                with patch.object(dispatcher.subprocess, "run", return_value=proc, side_effect=error):
+                    result = dispatcher.dispatch(self.root, session_file=str(session))
+                self.assertEqual(result["parentObservationState"], "unobserved")
+                self.assertEqual(result["evidenceOrigin"], "diagnostic-fallback")
+                self.assertEqual(result["matchedRule"], "pattern:P15")
+                self.assertTrue(any(n.startswith("watch-scan-") for n in result["evidenceSource"]))
+
+    def test_no_valid_observation_is_not_reported_as_clean(self):
+        result = dispatcher.dispatch(self.root, target_files=["main/java/com/x/Foo.java"])
+        self.assertEqual(result["matchedRule"], "target:java")
+        self.assertEqual(result["observationState"], "unobserved")
+
+    def test_zero_file_diag_is_unobserved_and_does_not_revive_history(self):
+        old, latest = self._old_error_and_new_clean()
+        for sessions in ([], [{"findings": []}]):
+            with self.subTest(sessions=sessions):
+                latest.write_text(json.dumps({"filesScanned": 0, "sessions": sessions}), encoding="utf-8")
+                result = dispatcher.dispatch(self.root, session_file=str(self.root / "missing.jsonl"),
+                                             target_files=["main/java/com/x/Foo.java"])
+                self.assertEqual(result["observationState"], "unobserved")
+                self.assertEqual(result["matchedRule"], "target:java")
+                self.assertEqual(result["patterns"], [])
+                self.assertEqual(result["parentObservationState"], "missing")
+                self.assertNotIn("diag-report:%s" % old, result["evidenceSource"])
 
 
 class PostBarrierTest(unittest.TestCase):

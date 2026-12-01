@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.request
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -44,7 +45,7 @@ def entry(mid, provider, status, selectable, model_id=None, reason=""):
     }
 
 
-def catalog(*, astra_ok=True, oauth_ok=True, api3_ok=True, local_ok=True):
+def catalog(*, astra_ok=True, sol_ok=True, oauth_ok=True, api3_ok=True, local_ok=True):
     rows = []
     if local_ok:
         rows += [
@@ -55,9 +56,9 @@ def catalog(*, astra_ok=True, oauth_ok=True, api3_ok=True, local_ok=True):
                       "configured" if api3_ok else "unavailable",
                       api3_ok, model_id="openai/gpt-oss-120b",
                       reason="" if api3_ok else "remote_selection_disabled"))
-    for mid in ("gpt-6-astra", "gpt-reserve", "gpt-5.6-sol", "gpt-5.6-terra",
+    for mid in ("gpt-6-astra", "gpt-reserve", "gpt-6.2-sol", "gpt-5.6-sol", "gpt-5.6-terra",
                 "gpt-5.6-luna", "gpt-5.5", "codex-auto-review"):
-        ok = oauth_ok and (mid != "gpt-6-astra" or astra_ok)
+        ok = oauth_ok and (mid != "gpt-6-astra" or astra_ok) and (mid != "gpt-6.2-sol" or sol_ok)
         rows.append(entry(f"chatgpt-oauth:{mid}", "chatgpt_oauth",
                           "configured" if ok else "unavailable", ok,
                           model_id=mid, reason="" if ok else "provider_error"))
@@ -91,6 +92,40 @@ class Cli:
         return out.returncode, payload, out
 
 
+class StartupTest(unittest.TestCase):
+    def test_import_defers_network_and_cli_modules(self):
+        code = (
+            "import importlib.util, sys\n"
+            "before = set(sys.modules)\n"
+            f"spec = importlib.util.spec_from_file_location('startup_policy', {str(TOOL)!r})\n"
+            "module = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(module)\n"
+            "eager = (set(sys.modules) - before) & {'urllib.request', 'socket', 'argparse'}\n"
+            "assert not eager, sorted(eager)\n"
+        )
+        proc = subprocess.run([sys.executable, "-B", "-c", code],
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_fixture_resolve_never_loads_network_client(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = Cli(Path(tmp))
+            cli.write_catalog(catalog())
+            argv = ["resolve", "--purpose", "quality", "--catalog",
+                    str(cli.catalog_path), "--usage-log", str(cli.usage),
+                    "--now", PRE]
+            code = (
+                "import runpy, sys\n"
+                f"sys.argv = [{str(TOOL)!r}]\n"
+                f"module = runpy.run_path({str(TOOL)!r})\n"
+                f"assert module['main']({argv!r}) == 0\n"
+                "assert 'urllib.request' not in sys.modules\n"
+            )
+            proc = subprocess.run([sys.executable, "-B", "-c", code],
+                                  capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
 class ResolveTest(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
@@ -106,14 +141,14 @@ class ResolveTest(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertEqual(out["verdict"], "RESOLVED")
         self.assertEqual(out["mode"], "api_first")
-        self.assertEqual(out["selected"], "chatgpt-oauth:gpt-6-astra")
+        self.assertEqual(out["selected"], "chatgpt-oauth:gpt-6.2-sol")
 
     # 2. first rank not selectable -> next rank
-    def test_02_astra_unavailable_falls_to_sol(self):
-        self.cli.write_catalog(catalog(astra_ok=False))
+    def test_02_primary_sol_unavailable_falls_to_astra(self):
+        self.cli.write_catalog(catalog(sol_ok=False))
         rc, out, _ = self.cli.run("resolve", "--purpose", "quality")
         self.assertEqual(rc, 0, out)
-        self.assertEqual(out["selected"], "chatgpt-oauth:gpt-5.6-sol")
+        self.assertEqual(out["selected"], "chatgpt-oauth:gpt-6-astra")
 
     # 3. no API candidate before cutoff -> BLOCKED_API, never a local pick
     def test_03_all_api_down_blocked_not_local(self):
@@ -147,6 +182,22 @@ class ResolveTest(unittest.TestCase):
         rc, out, _ = self.cli.run("resolve", "--purpose", "local_fallback")
         self.assertEqual(rc, 0, out)
         self.assertEqual(out["selected"], "gemma4:26b")
+
+
+class RetiredProviderTest(unittest.TestCase):
+    def test_stale_routes_cannot_be_selected_even_if_catalog_marks_them_ready(self):
+        spec = importlib.util.spec_from_file_location("retired_route_policy", TOOL)
+        policy_tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(policy_tool)
+        config = policy_tool.load_policy()
+        config["purposes"]["quality"]["prefer"][:0] = ["llmrouter.api3", "llmrouter.stale-relay"]
+        rows = catalog() + [entry("llmrouter.stale-relay", "groq", "configured", True)]
+        with tempfile.TemporaryDirectory() as tmp:
+            result = policy_tool.resolve("quality", catalog=rows, policy=config,
+                                         now=policy_tool.parse_now(PRE), usage_log=Path(tmp) / "usage.jsonl")
+        self.assertEqual(result["selected"], "chatgpt-oauth:gpt-6.2-sol")
+        self.assertEqual([row["excluded"] for row in result["candidates"][:2]], ["provider_retired"] * 2)
+        self.assertFalse(any(row["available"] for row in result["candidates"][:2]))
 
 
 class CheckTest(unittest.TestCase):
@@ -225,14 +276,15 @@ class UsageAndBudgetTest(unittest.TestCase):
     # 8. a recorded 429 excludes that model on the next resolve (same purpose)
     def test_08_429_record_excludes_next_resolve(self):
         rc, _, _ = self.cli.run("record", "--agent", "devin", "--purpose", "quality",
-                                "--model", "chatgpt-oauth:gpt-6-astra", "--code", "429",
+                                "--model", "chatgpt-oauth:gpt-6.2-sol", "--code", "429",
                                 "--run", "t1")
         self.assertEqual(rc, 0)
         rc, out, _ = self.cli.run("resolve", "--purpose", "quality")
         self.assertEqual(rc, 0, out)
-        self.assertEqual(out["selected"], "chatgpt-oauth:gpt-5.6-sol")
+        self.assertEqual(out["selected"], "chatgpt-oauth:gpt-6-astra")
         rc, out, _ = self.cli.run("resolve", "--purpose", "smoke")
-        self.assertEqual(out["selected"], "chatgpt-oauth:gpt-5.6-luna")
+        self.assertEqual(out["selected"], "chatgpt-oauth:gpt-6.2-sol")
+        self.assertNotIn("chatgpt-oauth:gpt-5.6-luna", out["alternates"])
 
     # 9. record schema carries no prompt/answer/question text fields
     def test_09_record_schema_minimal(self):
@@ -358,14 +410,14 @@ class PracticePolicyTest(unittest.TestCase):
         p.write_text(text, encoding="utf-8")
         return p
 
-    # 13. short greeting -> practice_chat -> luna
+    # 13. short greeting -> practice_chat -> active SOL route
     def test_13_greeting_practice_chat(self):
         f = self._write("hi.txt", "안녕! 잘 지내?")
         rc, out, _ = self.cli.run("resolve", "--purpose", "auto",
                                   "--prompt-file", str(f))
         self.assertEqual(rc, 0, out)
         self.assertEqual(out["classifiedPurpose"], "practice_chat")
-        self.assertEqual(out["selected"], "chatgpt-oauth:gpt-5.6-luna")
+        self.assertEqual(out["selected"], "chatgpt-oauth:gpt-6.2-sol")
         self.assertTrue(out["autoReason"].startswith("auto→practice_chat"))
 
     # 14. code block + long question -> practice_reasoning -> sol
@@ -376,7 +428,7 @@ class PracticePolicyTest(unittest.TestCase):
                                   "--prompt-file", str(f))
         self.assertEqual(rc, 0, out)
         self.assertEqual(out["classifiedPurpose"], "practice_reasoning")
-        self.assertEqual(out["selected"], "chatgpt-oauth:gpt-5.6-sol")
+        self.assertEqual(out["selected"], "chatgpt-oauth:gpt-6.2-sol")
 
     # 15. evidence keywords + attachment -> quality
     def test_15_evidence_attachment_quality(self):
@@ -385,7 +437,7 @@ class PracticePolicyTest(unittest.TestCase):
                                   "--prompt-file", str(f), "--has-attachment")
         self.assertEqual(rc, 0, out)
         self.assertEqual(out["classifiedPurpose"], "quality")
-        self.assertEqual(out["selected"], "chatgpt-oauth:gpt-6-astra")
+        self.assertEqual(out["selected"], "chatgpt-oauth:gpt-6.2-sol")
 
     # 16. per-question re-pick; model change -> newConversation flag
     def test_16_plan_per_question_models(self):
@@ -404,10 +456,18 @@ class PracticePolicyTest(unittest.TestCase):
         self.assertEqual(purposes, ["practice_chat", "practice_chat",
                                     "practice_reasoning", "quality"])
         models = [i["selected"] for i in out["items"]]
-        self.assertEqual(models, ["chatgpt-oauth:gpt-5.6-luna"] * 2 +
-                         ["chatgpt-oauth:gpt-5.6-sol", "chatgpt-oauth:gpt-6-astra"])
+        self.assertEqual(models, ["chatgpt-oauth:gpt-6.2-sol"] * 2 +
+                         ["chatgpt-oauth:gpt-6.2-sol", "chatgpt-oauth:gpt-6.2-sol"])
         flags = [i["newConversation"] for i in out["items"]]
-        self.assertEqual(flags, [True, False, True, True])
+        self.assertEqual(flags, [True, False, False, False])
+
+        self.cli.run("record", "--agent", "devin", "--purpose", "quality",
+                     "--model", "chatgpt-oauth:gpt-6.2-sol", "--code", "429",
+                     "--run", "same-model-test")
+        rc, changed, _ = self.cli.run("plan", "--prompts-file", str(f))
+        self.assertEqual(rc, 0, changed)
+        self.assertEqual(changed["items"][-1]["selected"], "chatgpt-oauth:gpt-6-astra")
+        self.assertEqual([item["newConversation"] for item in changed["items"]], [True, False, False, True])
 
     # 17. after cutoff + practice prompt -> dynamic mode, local candidates allowed
     def test_17_practice_dynamic_after_cutoff(self):
@@ -566,7 +626,9 @@ class WireObservationTest(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
         self.cli = Cli(Path(self._td.name))
-        self.cli.write_catalog(catalog())
+        self.cli.write_catalog(catalog() + [
+            entry("llmrouter.gemini-cue", "gemini", "configured", True, model_id="gemini-flash")
+        ])
         spec = importlib.util.spec_from_file_location("tmp_tool", TOOL)
         self.tool = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.tool)
@@ -579,8 +641,7 @@ class WireObservationTest(unittest.TestCase):
         self.tool.urllib.request.urlopen = \
             lambda req, timeout=None: self._Resp(payload, headers)
         try:
-            # cross_provider selects llmrouter.api3 (modelId
-            # openai/gpt-oss-120b) so a groq-observed answer checks OK.
+            # The explicit cross-provider fixture selects the Gemini route.
             return self.tool.model_policy_step(
                 "local", "http://127.0.0.1:9", "cross_provider",
                 catalog_path=str(self.cli.catalog_path),
@@ -592,11 +653,11 @@ class WireObservationTest(unittest.TestCase):
     # 22. new-server wire fields win; sources reported as wire
     def test_22_wire_fields_preferred(self):
         out = self._step({"type": "final", "data": "OK",
-                          "modelUsed": "openai/gpt-oss-120b",
-                          "providerUsed": "groq"})
+                          "modelUsed": "gemini-flash",
+                          "providerUsed": "gemini"})
         self.assertEqual(out["send"], "sent")
-        self.assertEqual(out["observedModel"], "openai/gpt-oss-120b")
-        self.assertEqual(out["observedProvider"], "groq")
+        self.assertEqual(out["observedModel"], "gemini-flash")
+        self.assertEqual(out["observedProvider"], "gemini")
         self.assertEqual(out["modelSource"], "wire")
         self.assertEqual(out["providerSource"], "wire")
         self.assertEqual(out["checkVerdict"], "OK")
@@ -605,23 +666,23 @@ class WireObservationTest(unittest.TestCase):
     #     still count as wire
     def test_23_observed_alias_and_header_still_wire(self):
         out = self._step({"type": "final", "data": "OK",
-                          "modelUsed": "openai/gpt-oss-120b",
-                          "observedProvider": "groq"})
-        self.assertEqual(out["observedProvider"], "groq")
+                          "modelUsed": "gemini-flash",
+                          "observedProvider": "gemini"})
+        self.assertEqual(out["observedProvider"], "gemini")
         self.assertEqual(out["providerSource"], "wire")
         self.assertEqual(out["checkVerdict"], "OK")
         out = self._step({"type": "final", "data": "OK",
-                          "modelUsed": "openai/gpt-oss-120b"},
-                         headers={"x-provider-used": "groq"})
-        self.assertEqual(out["observedProvider"], "groq")
+                          "modelUsed": "gemini-flash"},
+                         headers={"x-provider-used": "gemini"})
+        self.assertEqual(out["observedProvider"], "gemini")
         self.assertEqual(out["providerSource"], "wire")
 
     # 24. wire silent -> operator flag fallback, reported as flag
     def test_24_operator_flag_fallback(self):
         out = self._step({"type": "final", "data": "OK"},
-                         observed="openai/gpt-oss-120b", provider="groq")
-        self.assertEqual(out["observedModel"], "openai/gpt-oss-120b")
-        self.assertEqual(out["observedProvider"], "groq")
+                         observed="gemini-flash", provider="gemini")
+        self.assertEqual(out["observedModel"], "gemini-flash")
+        self.assertEqual(out["observedProvider"], "gemini")
         self.assertEqual(out["modelSource"], "flag")
         self.assertEqual(out["providerSource"], "flag")
         self.assertEqual(out["checkVerdict"], "OK")
@@ -629,10 +690,10 @@ class WireObservationTest(unittest.TestCase):
     # 25. wire beats an operator flag that disagrees
     def test_25_wire_beats_flag(self):
         out = self._step({"type": "final", "data": "OK",
-                          "modelUsed": "openai/gpt-oss-120b",
-                          "providerUsed": "groq"},
+                          "modelUsed": "gemini-flash",
+                          "providerUsed": "gemini"},
                          provider="Ollama")
-        self.assertEqual(out["observedProvider"], "groq")
+        self.assertEqual(out["observedProvider"], "gemini")
         self.assertEqual(out["providerSource"], "wire")
         self.assertEqual(out["checkVerdict"], "OK")
 
