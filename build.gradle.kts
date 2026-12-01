@@ -1,9 +1,15 @@
 import groovy.json.JsonOutput
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
+import java.nio.file.Files
 import java.security.MessageDigest
+import java.time.LocalDateTime
+import java.time.OffsetDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 plugins {
     java
@@ -54,6 +60,60 @@ if (awxSplitBuildOutputs) {
     layout.buildDirectory.set(awxProjectBuildDir(project))
 }
 
+// 상시 기동 서버의 파일 잠금으로 build/ 아래 누적되는 stale 격리 산출물 정리 (락은 건너뛰고 계속)
+val awxStaleBuildMinutes = providers.gradleProperty("awx.staleBuildMinutes")
+    .orElse(providers.environmentVariable("AWX_STALE_BUILD_MINUTES"))
+    .map { it.trim().toLongOrNull() ?: 120L }
+    .getOrElse(120L)
+
+val awxStaleBuildPrefixes = listOf("devin-", "dispatch-", "restart-verify-", "attached-", "smoke-")
+
+fun awxNewestMtime(root: File): Long {
+    var newest = root.lastModified()
+    try {
+        root.walkTopDown().forEach { f ->
+            val m = f.lastModified()
+            if (m > newest) newest = m
+        }
+    } catch (_: Exception) {
+    }
+    return newest
+}
+
+val cleanStaleBuildOutputs = tasks.register("cleanStaleBuildOutputs") {
+    description = "Prunes stale awx split-build output dirs under build/ older than awx.staleBuildMinutes (default 120); locked/live dirs are retained."
+    group = "build"
+    doLast {
+        val cutoff = System.currentTimeMillis() - awxStaleBuildMinutes * 60_000L
+        val selfBuildDir = layout.buildDirectory.get().asFile.canonicalFile
+        val parents = linkedSetOf<File>()
+        parents.add(file("build").canonicalFile)
+        rootProject.subprojects.forEach { p -> parents.add(File(p.projectDir, "build").canonicalFile) }
+        if (!awxBuildRootDir.isNullOrBlank()) parents.add(file(awxBuildRootDir).canonicalFile)
+        var deleted = 0; var locked = 0; var fresh = 0; var nonMatching = 0; var freedBytes = 0L
+        for (parent in parents) {
+            val children = parent.listFiles() ?: continue
+            for (child in children) {
+                if (child == null || !child.isDirectory ||
+                    Files.isSymbolicLink(child.toPath())) { continue }
+                if (!awxStaleBuildPrefixes.any { child.name.startsWith(it) }) { nonMatching++; continue }
+                if (child.canonicalFile == selfBuildDir) { nonMatching++; continue }
+                if (awxNewestMtime(child) > cutoff) { fresh++; continue }
+                val sizeBefore = child.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+                try {
+                    project.delete(child)
+                    deleted++; freedBytes += sizeBefore
+                } catch (e: Exception) {
+                    locked++
+                    logger.lifecycle("[AWX][stale-build] locked-retained: ${child.absolutePath} (${e.javaClass.simpleName})")
+                }
+            }
+        }
+        logger.lifecycle("[AWX][stale-build] threshold=${awxStaleBuildMinutes}m deleted=$deleted freed=${freedBytes}B locked-retained=$locked fresh-skipped=$fresh non-matching=$nonMatching")
+    }
+}
+tasks.named("clean") { dependsOn(cleanStaleBuildOutputs) }
+
 java {
     sourceCompatibility = JavaVersion.VERSION_17
 }
@@ -69,12 +129,17 @@ tasks.withType<JavaCompile> {
 }
 
 
-// Dependency locking (optional but recommended for reproducible/offline builds)
+// Lock root and app dependency graphs and enforce the selected versions during check.
 allprojects {
     dependencyLocking {
         lockAllConfigurations()
     }
 }
+
+configure(listOf(rootProject, project(":app"))) {
+    apply(from = rootProject.file("gradle/spring-reliability.gradle.kts"))
+}
+tasks.named("check") { dependsOn(":app:checkSpringDependencyLocks") }
 
 subprojects {
     if (awxSplitBuildOutputs) {
@@ -124,6 +189,7 @@ dependencies {
     implementation("org.apache.pdfbox:pdfbox:3.0.3")
     implementation("commons-io:commons-io:2.16.1")
     implementation("io.github.resilience4j:resilience4j-reactor:2.2.0")
+    implementation("com.bucket4j:bucket4j_jdk17-core:8.14.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.squareup.retrofit2:retrofit:2.11.0")
     implementation("com.squareup.retrofit2:converter-jackson:2.11.0")
@@ -136,9 +202,12 @@ dependencies {
     implementation("com.fasterxml.jackson.dataformat:jackson-dataformat-yaml:2.17.2")
     implementation("com.fasterxml.jackson.dataformat:jackson-dataformat-xml")
 
-    // LangChain4j (Version purity gate: keep a single non-beta line)
+    // LangChain4j (Version purity gate: keep a single non-beta line; the
+    // langchain4j-embeddings-* in-process model jars ship as <core>-betaN,
+    // so the gate also accepts the 1.0.1-* line for that family only)
     implementation("dev.langchain4j:langchain4j:1.0.1")
     implementation("dev.langchain4j:langchain4j-open-ai:1.0.1")
+    implementation("dev.langchain4j:langchain4j-embeddings-all-minilm-l6-v2-q:1.0.1-beta6")
     implementation("org.bsc.langgraph4j:langgraph4j-core:1.8.16")
     implementation("org.bsc.langgraph4j:langgraph4j-postgres-saver:1.8.16")
 
@@ -149,6 +218,7 @@ dependencies {
 
     testImplementation("org.springframework.boot:spring-boot-starter-test")
     testImplementation("com.tngtech.archunit:archunit:1.4.1")
+    testCompileOnly("com.github.spotbugs:spotbugs-annotations:4.8.3")
     testCompileOnly("org.projectlombok:lombok:1.18.32")
     testAnnotationProcessor("org.projectlombok:lombok:1.18.32")
 }
@@ -171,7 +241,8 @@ val toolbeltSources = sourceSets.create("toolbeltTest") {
         "com/example/lms/service/rag/BiEncoderRerankerApiFirstTest.java",
         "com/example/lms/assist/FocusMemoryApiFallbackTest.java",
         "com/example/lms/assist/NovaFocusHistoryTest.java",
-        "com/example/lms/assist/FocusMemoryContractTest.java")
+        "com/example/lms/assist/FocusMemoryContractTest.java",
+        "com/example/lms/util/TokenClipperTest.java")
     compileClasspath += sourceSets["main"].output + configurations["testCompileClasspath"]
     runtimeClasspath += output + compileClasspath + configurations["testRuntimeClasspath"]
 }
@@ -207,6 +278,7 @@ tasks.register("checkLangchain4jVersionPurity") {
         val bad = configurations.flatMap { it.dependencies }
             .filter { (it.group ?: "") == "dev.langchain4j" }
             .filter { (it.version ?: "") != "1.0.1" }
+            .filterNot { (it.name ?: "").startsWith("langchain4j-embeddings") && (it.version ?: "").startsWith("1.0.1-") }
             .map { "${'$'}{it.group}:${'$'}{it.name}:${'$'}{it.version}" }
         if (bad.isNotEmpty()) {
             throw GradleException("LangChain4j version purity violated: " + bad.joinToString(", "))
@@ -215,7 +287,11 @@ tasks.register("checkLangchain4jVersionPurity") {
 }
 tasks.named("check") { dependsOn("checkLangchain4jVersionPurity") }
 
-tasks.register("checkSourceSetHygiene") {
+val sourceSetHygieneManifest = layout.buildDirectory.file("reports/source-set-hygiene-retained.json")
+val checkSourceSetHygiene = tasks.register("checkSourceSetHygiene") {
+    dependsOn(":app:compileJava")
+    outputs.file(sourceSetHygieneManifest)
+    outputs.upToDateWhen { false }
     doLast {
         val required = listOf("main/java", "main/resources", "app/src/main/java_clean", "app/src/main/resources")
         val missing = required.filterNot { file(it).isDirectory }
@@ -247,7 +323,7 @@ tasks.register("checkSourceSetHygiene") {
             retainedSources[ownerName] = owner.tasks.named<JavaCompile>("compileJava").get().source.files
                 .map { relativePath(it).replace('\\', '/') }.sorted()
         }
-        val manifest = layout.buildDirectory.file("reports/source-set-hygiene-retained.json").get().asFile
+        val manifest = sourceSetHygieneManifest.get().asFile
         manifest.parentFile.mkdirs()
         manifest.writeText(groovy.json.JsonOutput.toJson(retainedSources), Charsets.UTF_8)
         project.exec {
@@ -609,11 +685,12 @@ tasks.register<Exec>("dynamicRagQuantAudit") {
     group = "verification"
     dependsOn(
         captureStructuralAuditGitState,
+        checkSourceSetHygiene,
         "harmonyPressureReport",
         "testTreeContaminationReport",
     )
     inputs.dir(layout.projectDirectory.dir("main/java"))
-    inputs.dir(layout.projectDirectory.dir("app/src/main/java_clean"))
+    inputs.file(sourceSetHygieneManifest)
     inputs.file(layout.projectDirectory.file("scripts/dynamic_rag_quant_audit.py"))
     inputs.files(
         structuralAuditGitHead,
@@ -661,6 +738,8 @@ tasks.register<Exec>("dynamicRagQuantAudit") {
         "main/java",
         "--active-java-root",
         "app/src/main/java_clean",
+        "--retained-java-manifest",
+        sourceSetHygieneManifest.get().asFile.absolutePath,
         "--git-head-input",
         structuralAuditGitHead.get().asFile.absolutePath,
         "--git-branch-input",
@@ -821,7 +900,8 @@ tasks.register<Exec>("sourceHealthValidationLoop") {
 
 configurations.all {
     resolutionStrategy.eachDependency {
-        if (requested.group == "dev.langchain4j" && requested.version != "1.0.1") {
+        if (requested.group == "dev.langchain4j" && requested.version != "1.0.1"
+                && !(requested.name.startsWith("langchain4j-embeddings") && (requested.version ?: "").startsWith("1.0.1-"))) {
             useVersion("1.0.1")
         }
     }
@@ -846,6 +926,30 @@ sourceSets {
             // dir, so setSrcDirs prevents a duplicate copy stream entry.
             setSrcDirs(listOf("src/test/resources"))
         }
+    }
+}
+
+// Load HTTP soak probes only for explicit local harness launches.
+val soakProbe by sourceSets.creating {
+    java.srcDir("src/test/java")
+    java.include(
+        "ai/abandonware/nova/orch/probe/WebSoakKpiProbeController.java",
+        "ai/abandonware/nova/orch/probe/WebSoakKpiProbeService.java",
+        "com/example/lms/api/internal/SoakApiController.java",
+        "com/example/lms/config/WebSoakProbeConfiguration.java",
+        "com/example/lms/probe/SoakProbeController.java"
+    )
+    compileClasspath = sourceSets["main"].output + configurations["compileClasspath"]
+}
+
+tasks.named<JavaCompile>(soakProbe.compileJavaTaskName) {
+    options.annotationProcessorPath = configurations["annotationProcessor"]
+}
+
+if (providers.gradleProperty("includeSoakProbes").orNull == "true") {
+    tasks.named<org.springframework.boot.gradle.tasks.run.BootRun>("bootRun") {
+        dependsOn(soakProbe.classesTaskName)
+        classpath(soakProbe.output)
     }
 }
 
@@ -968,12 +1072,12 @@ tasks.processResources {
         "*.jks",
         "**/*.p12",
         "**/*.jks",
+        "**/*.bak-*",
+        "**/*.bak-*/**",
         "app/resources/application-local.yml",
-        "application.disabled.yml",
         "application-example.yml",
         "application-features-example.yml",
         "application-merge16.yml",
-        "application-patch.yml",
         "application-recency30.yml",
     )
 }
@@ -1028,6 +1132,7 @@ val glmAgentMcpJar by tasks.registering(Jar::class) {
     description = "Builds the read-only Codex GLM agent STDIO MCP executable."
     group = "build"
     archiveFileName.set("glm-agent-mcp.jar")
+    isZip64 = true
     destinationDirectory.set(layout.buildDirectory.dir("glm-agent-mcp"))
     dependsOn(glmAgentMcp.classesTaskName, sourceSets["main"].classesTaskName, ":app:jar")
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
@@ -1061,5 +1166,114 @@ tasks.named("check") {
 
 tasks.withType(JavaCompile::class.java) {
     options.encoding = "UTF-8"
+}
+
+// [AWX][dbgiso-A] Build-id generation for multi-agent debug isolation (offline-safe; no new plugin).
+// Task writes git.properties (Spring standard keys + awx.* keys) into generated/awx-buildinfo so both
+// classes-dir launches and bootJar carry the identity; springBoot.buildInfo ships the same awx.* keys.
+
+fun awxRunGitForBuildId(cwd: File, vararg args: String): Pair<Int, String> {
+    return try {
+        val proc = ProcessBuilder(listOf("git") + args.toList())
+            .directory(cwd)
+            // [grok-gitdirty 2026-11-12] discard stderr (CRLF/permission warnings on a very dirty tree filled the
+            // merged pipe and deadlocked until the 20s timeout -> git.dirty=unknown); drain stdout before waitFor.
+            .redirectError(ProcessBuilder.Redirect.DISCARD)
+            .start()
+        val out = proc.inputStream.readBytes().toString(Charsets.UTF_8).trim()
+        if (!proc.waitFor(20, TimeUnit.SECONDS)) {
+            proc.destroyForcibly()
+            -1 to ""
+        } else {
+            proc.exitValue() to out
+        }
+    } catch (e: Exception) {
+        -1 to ""
+    }
+}
+
+fun awxComputeBuildIdProps(cwd: File, hostId: String, worktree: String, agent: String): LinkedHashMap<String, String> {
+    fun gitOut(vararg args: String): String =
+        awxRunGitForBuildId(cwd, *args).let { (code, out) -> if (code == 0 && out.isNotBlank()) out else "unknown" }
+    val abbrev = gitOut("rev-parse", "--short", "HEAD")
+    val dirtyExit = awxRunGitForBuildId(cwd, "diff-index", "--quiet", "HEAD", "--").first
+    val dirty = if (dirtyExit < 0) "unknown" else (dirtyExit != 0).toString()
+    val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
+    return linkedMapOf(
+        "git.commit.id" to gitOut("rev-parse", "HEAD"),
+        "git.commit.id.abbrev" to abbrev,
+        "git.branch" to gitOut("rev-parse", "--abbrev-ref", "HEAD"),
+        "git.dirty" to dirty,
+        "git.commit.time" to gitOut("show", "-s", "--format=%cI", "HEAD"),
+        "git.build.time" to OffsetDateTime.now().format(DateTimeFormatter.ISO_OFFSET_DATE_TIME),
+        "awx.build.id" to "${abbrev}${if (dirty == "true") "-dirty" else ""}-${stamp}",
+        "awx.worktree" to worktree,
+        "awx.agent" to agent,
+        "awx.build.host" to hostId,
+    )
+}
+
+val awxBuildInfoDir = layout.buildDirectory.dir("generated/awx-buildinfo")
+val awxBuildWorktree = providers.environmentVariable("AWX_WORKTREE").orElse(rootDir.name).get()
+val awxBuildAgent = providers.environmentVariable("AWX_AGENT").orElse("main").get()
+
+val awxBuildIdProperties = tasks.register("awxBuildIdProperties") {
+    description = "Generates git.properties (Spring standard + awx.* build-id keys) for debug isolation."
+    group = "build"
+    outputs.dir(awxBuildInfoDir)
+    // [grok-uptodate 2026-11-12] outputs-only task was treated UP-TO-DATE, so the build id/time stayed stale across rebuilds.
+    outputs.upToDateWhen { false }
+    val projDir = layout.projectDirectory.asFile
+    val hostId = awxBuildHostId
+    doLast {
+        val outDir = awxBuildInfoDir.get().asFile
+        outDir.mkdirs()
+        val props = awxComputeBuildIdProps(projDir, hostId, awxBuildWorktree, awxBuildAgent)
+        File(outDir, "git.properties").writeText(
+            props.entries.joinToString("\n") { "${it.key}=${it.value}" } + "\n",
+            Charsets.UTF_8
+        )
+        logger.lifecycle("[AWX][dbgiso-A] awx.build.id=${props["awx.build.id"]} worktree=$awxBuildWorktree agent=$awxBuildAgent host=$hostId")
+    }
+}
+
+tasks.processResources {
+    dependsOn(awxBuildIdProperties)
+    from(awxBuildInfoDir)
+}
+
+springBoot {
+    buildInfo {
+        properties {
+            additional.set(providers.provider {
+                awxComputeBuildIdProps(layout.projectDirectory.asFile, awxBuildHostId, awxBuildWorktree, awxBuildAgent)
+                    .filterKeys { it.startsWith("awx.") }
+            })
+        }
+    }
+}
+
+// Focused source set/task so the new unit test does not compile the broad src/test/java drift.
+val awxBuildInfoTest by sourceSets.creating {
+    java {
+        srcDir("src/test/java")
+        include("com/example/lms/debug/buildinfo/AwxBuildTagTest.java")
+    }
+    compileClasspath += sourceSets["main"].output + configurations["testCompileClasspath"]
+    runtimeClasspath += output + compileClasspath + configurations["testRuntimeClasspath"]
+}
+configurations.named(awxBuildInfoTest.implementationConfigurationName) {
+    extendsFrom(configurations["testImplementation"])
+}
+configurations.named(awxBuildInfoTest.runtimeOnlyConfigurationName) {
+    extendsFrom(configurations["testRuntimeOnly"])
+}
+tasks.register<Test>("awxBuildInfoTest") {
+    description = "dbgiso-A: runs only the build-id unit test."
+    group = "verification"
+    testClassesDirs = awxBuildInfoTest.output.classesDirs
+    classpath = awxBuildInfoTest.runtimeClasspath
+    useJUnitPlatform()
+    shouldRunAfter(tasks.named("test"))
 }
 
