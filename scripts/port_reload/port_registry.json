@@ -1,0 +1,118 @@
+{
+  "schema": "awx.port-registry.v1",
+  "generated": "2026-11-10",
+  "source": "docs/agents-rules/PORT-AWARE-RELOAD-CONTRACT.md section 1",
+  "services": [
+    {
+      "id": "meta-display-spring",
+      "ports": { "server": 18180, "management": 18181, "netty": 18182 },
+      "ownerScript": "Start-RAG.bat / ForceRestart-RAG.bat -> scripts\\start_rag_stack.ps1 -MetaDisplay -ForceRestart -DevWatch; elevated-18180 -> grokbot-tools\\reload\\Request-Reload.ps1 (Demo1-ElevatedReload)",
+      "restartCmd": "ForceRestart-RAG.bat",
+      "stopCmd": "scripts\\stop_rag_stack.ps1",
+      "health": [
+        { "url": "http://127.0.0.1:18180/chat-ui", "expect": 200 },
+        { "url": "http://127.0.0.1:18181/actuator/health", "expect": 200 }
+      ],
+      "restartPolicy": "RESTART_ALLOWED",
+      "pathGlobs": [ "main\\java\\**", "main\\resources\\**.yml", "main\\resources\\**.yaml", "main\\resources\\**.properties" ],
+      "verified": "VERIFIED",
+      "evidence": "PORT-AWARE-RELOAD-CONTRACT.md:10; netstat 2026-11-10 LISTEN 18180,18181 (18182 NOT_LISTENING); scripts/start_rag_stack.ps1:28,1012-1013,1213,1277"
+    },
+    {
+      "id": "ollama-llm",
+      "ports": { "server": 11434 },
+      "ownerScript": "ollama.exe serve (external process, not a restart target)",
+      "restartCmd": "",
+      "stopCmd": "",
+      "health": [ { "url": "http://127.0.0.1:11434/api/tags", "expect": 200 } ],
+      "restartPolicy": "NEVER_KILL_FOREIGN",
+      "pathGlobs": [],
+      "verified": "VERIFIED",
+      "evidence": "PORT-AWARE-RELOAD-CONTRACT.md:11; netstat 2026-11-10 LISTEN 11434 ollama; scripts/start_rag_stack.ps1:1227"
+    },
+    {
+      "id": "ollama-embed",
+      "ports": { "server": 11435 },
+      "ownerScript": "UNKNOWN",
+      "restartCmd": "",
+      "stopCmd": "",
+      "health": [],
+      "restartPolicy": "UNKNOWN",
+      "pathGlobs": [],
+      "verified": "UNKNOWN",
+      "evidence": "PORT-AWARE-RELOAD-CONTRACT.md:12; UAW.txt:548,561; scripts/start_rag_stack.ps1:1227 (non-MetaDisplay); not observed LISTEN"
+    },
+    {
+      "id": "caddy-https",
+      "ports": { "https": 443, "http": 80 },
+      "ownerScript": "caddy.exe (Caddyfile reverse_proxy 127.0.0.1:18180)",
+      "restartCmd": "",
+      "stopCmd": "",
+      "health": [ { "url": "https://abandonwareai.kro.kr/", "expect": 200 } ],
+      "restartPolicy": "NEVER_RESTART",
+      "pathGlobs": [],
+      "verified": "VERIFIED",
+      "evidence": "PORT-AWARE-RELOAD-CONTRACT.md:13; netstat 2026-11-10 LISTEN 443,80 caddy.exe"
+    },
+    {
+      "id": "memhub",
+      "ports": { "server": 18790 },
+      "ownerScript": "grokbot memhub node (var/memhub)",
+      "restartCmd": "",
+      "stopCmd": "",
+      "health": [ { "url": "http://127.0.0.1:18790/health", "expect": 200 } ],
+      "restartPolicy": "NEVER_KILL_FOREIGN",
+      "pathGlobs": [],
+      "verified": "VERIFIED",
+      "evidence": "PORT-AWARE-RELOAD-CONTRACT.md:14; netstat 2026-11-10 LISTEN 18790 node; /health name=memhub"
+    },
+    {
+      "id": "g2-preview-18790",
+      "ports": { "server": 18790 },
+      "ownerScript": "Start-G2-Display.bat -> scripts\\g2\\Start-G2Display-18790.ps1 (exit 3 when port busy)",
+      "restartCmd": "",
+      "stopCmd": "",
+      "health": [],
+      "restartPolicy": "CONFLICT",
+      "pathGlobs": [],
+      "verified": "CONFLICT",
+      "evidence": "PORT-AWARE-RELOAD-CONTRACT.md:15; 18790 owned by memhub -> report BLOCKED_PORT_CONFLICT; no ad-hoc port pick"
+    },
+    {
+      "id": "g2-display-static",
+      "ports": {},
+      "ownerScript": "served by meta-display-spring on 18180 (main/resources/static/assets/g2-display)",
+      "restartCmd": "",
+      "stopCmd": "",
+      "health": [],
+      "restartPolicy": "STATIC_ONLY",
+      "pathGlobs": [ "main\\resources\\static\\assets\\g2-display\\**" ],
+      "verified": "VERIFIED",
+      "evidence": "PORT-AWARE-RELOAD-CONTRACT.md:16; served-asset sha compare (dev_reload_watch.ps1 static lane)"
+    },
+    {
+      "id": "rationale-hub",
+      "ports": { "server": 18310 },
+      "ownerScript": "python hub_server.py",
+      "restartCmd": "",
+      "stopCmd": "",
+      "health": [ { "url": "http://127.0.0.1:18310/", "expect": 200 } ],
+      "restartPolicy": "UNKNOWN",
+      "pathGlobs": [],
+      "verified": "UNKNOWN",
+      "evidence": "PORT-AWARE-RELOAD-CONTRACT.md:17; OUT_OF_SCOPE per contract"
+    },
+    {
+      "id": "node-dist-main",
+      "ports": { "server": 18290 },
+      "ownerScript": "UNKNOWN (node dist/main.js)",
+      "restartCmd": "",
+      "stopCmd": "",
+      "health": [ { "url": "http://127.0.0.1:18290/", "expect": 404 } ],
+      "restartPolicy": "UNKNOWN",
+      "pathGlobs": [],
+      "verified": "UNKNOWN",
+      "evidence": "PORT-AWARE-RELOAD-CONTRACT.md:18; OUT_OF_SCOPE per contract"
+    }
+  ]
+}

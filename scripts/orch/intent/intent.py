@@ -224,11 +224,24 @@ def board(directory, rows):
     def cell(value):
         return str(value).replace('|', '\\|').replace('\n', ' ').replace('\r', ' ')
     rows = sorted(rows, key=lambda row: (-sum(f['kind'] == 'CONFLICT' for f in findings_for(row, rows)), row['started_at'], row['session_id']))
-    lines = ['# Session Intent Board', '', 'Generated; plans only. Existing source leases remain authoritative.', '', '| Session | Agent | Status | Risk | Goal | Write paths | Outputs |', '|---|---|---|---|---|---|---|']
-    for row in rows:
+    open_rows = [r for r in rows if r['status'] in OPEN and not r['stale']]
+    closed_rows = [r for r in rows if r not in open_rows]
+    # Keep open rows plus at most the newest 15 closed/stale rows on BOARD.md to prevent context bloat;
+    # full historical closed/stale entries remain archived in BOARD_ARCHIVE.md.
+    closed_sorted = sorted(closed_rows, key=lambda r: (r.get('heartbeat_at') or r['started_at'], r['session_id']))
+    recent_closed = closed_sorted[-15:]
+    archived_rows = closed_sorted[:-15]
+    visible_rows = [r for r in rows if r in open_rows or r in recent_closed]
+    header = ['# Session Intent Board', '', 'Generated; plans only. Existing source leases remain authoritative.', '', '| Session | Agent | Status | Risk | Goal | Write paths | Outputs |', '|---|---|---|---|---|---|---|']
+    def render_row(row):
         kinds = sorted({f['kind'] for f in findings_for(row, rows)}) if row['status'] in OPEN and not row['stale'] else []
         values = [row['session_id'], row['agent'], 'STALE' if row['stale'] else row['status'], ','.join(kinds) or '-', row['goal'], ', '.join(row['files_write']), ', '.join(row['outputs'])]
-        lines.append('| ' + ' | '.join(cell(v) for v in values) + ' |')
+        return '| ' + ' | '.join(cell(v) for v in values) + ' |'
+    lines = header + [render_row(r) for r in visible_rows]
+    if archived_rows:
+        lines += ['', f"> Archived historical closed/stale rows: {len(archived_rows)} (see data/agent-intents/BOARD_ARCHIVE.md)."]
+        arch_lines = ['# Session Intent Board Archive', '', f"> Closed/stale historical intents ({len(archived_rows)} rows)", '', '| Session | Agent | Status | Risk | Goal | Write paths | Outputs |', '|---|---|---|---|---|---|---|'] + [render_row(r) for r in archived_rows]
+        atomic_write(directory / 'BOARD_ARCHIVE.md', '\n'.join(arch_lines) + '\n')
     atomic_write(directory / 'BOARD.md', '\n'.join(lines) + '\n')
 
 

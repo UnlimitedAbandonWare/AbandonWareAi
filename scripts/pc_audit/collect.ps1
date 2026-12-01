@@ -12,7 +12,8 @@
 param(
     [string]$Root = '.',
     [string]$Out = '',
-    [int]$RecentWriteMinutes = 40
+    [int]$RecentWriteMinutes = 40,
+    [switch]$SkipWatchcamBackupInventory
 )
 $ErrorActionPreference = 'Continue'
 $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -31,10 +32,134 @@ function Mask-Cmd([string]$s) {
     return $m
 }
 
+function Get-ReaperTaskStatus {
+    $status = [ordered]@{
+        status = 'unavailable'; state = $null; logonType = $null; runLevel = $null
+        logonTrigger = $null; repetitionIntervals = @(); lastTaskResult = $null
+    }
+    try {
+        $task = Get-ScheduledTask -TaskPath '\' -TaskName 'Demo1-StaleProcReaper' -ErrorAction Stop
+    } catch {
+        if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { $status.status = 'missing' }
+        return $status
+    }
+    if (-not $task) { $status.status = 'missing'; return $status }
+
+    $status.status = 'available'
+    if ($task.State -in 'Unknown','Disabled','Queued','Ready','Running') { $status.state = [string]$task.State }
+    if ($task.Principal.LogonType -in 'None','Password','S4U','Interactive','Group','ServiceAccount','InteractiveOrPassword') {
+        $status.logonType = [string]$task.Principal.LogonType
+    }
+    if ($task.Principal.RunLevel -in 'Limited','Highest') { $status.runLevel = [string]$task.Principal.RunLevel }
+    $status.logonTrigger = @($task.Triggers | Where-Object {
+        $_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' -and $_.Enabled
+    }).Count -gt 0
+    $status.repetitionIntervals = @($task.Triggers | Where-Object Enabled |
+        ForEach-Object { $_.Repetition.Interval } | Where-Object {
+            $_ -match '^PT(?=\d)(?:\d{1,4}H)?(?:\d{1,4}M)?(?:\d{1,4}S)?$'
+        } | Sort-Object -Unique)
+    try { $status.lastTaskResult = ($task | Get-ScheduledTaskInfo -ErrorAction Stop).LastTaskResult } catch {}
+    return $status
+}
+
+function Get-StaleReaperSummary([string]$ProjectRoot, [datetimeoffset]$Now) {
+    $summary = [ordered]@{
+        freshness = 'unknown'; lastTickAt = $null; lastTickAgeMinutes = $null
+        outcomesStatus = 'unavailable'; lastOutcomes = $null
+    }
+    $dir = Join-Path $ProjectRoot 'var\stale-proc-reaper'
+    try {
+        $state = Get-Content -LiteralPath (Join-Path $dir 'strikes.json') -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    } catch { return $summary }
+
+    $tick = [datetimeoffset]::MinValue
+    if (-not [datetimeoffset]::TryParseExact([string]$state.lastTickAt, 'o',
+        [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$tick)) {
+        return $summary
+    }
+    $summary.lastTickAt = $tick.ToUniversalTime().ToString('o')
+    $age = ($Now - $tick).TotalMinutes
+    if ($age -lt 0) { return $summary }
+    $summary.lastTickAgeMinutes = [long][math]::Floor($age)
+    # Allow one missed tick at the normal 30-minute cadence.
+    $summary.freshness = if ($age -le 60) { 'fresh' } else { 'stale' }
+
+    $auditPath = Join-Path $dir ('audit-{0:yyyyMMdd}.jsonl' -f $tick)
+    $tailLimit = 2049
+    try { $lines = @(Get-Content -LiteralPath $auditPath -Tail $tailLimit -Encoding UTF8 -ErrorAction Stop) } catch { return $summary }
+    $outcomes = [ordered]@{
+        killed = 0; stoppedTestServer = 0; terminationFailed = 0
+        skipped = 0; kept = 0; vanished = 0; candidate = 0; other = 0
+    }
+    $matched = $false
+    $firstLineMatches = $false
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if (-not $lines[$i].Contains([string]$state.lastTickAt)) { continue }
+        try { $row = ConvertFrom-Json -InputObject $lines[$i] -ErrorAction Stop } catch { continue }
+        if ($row.ts -cne $state.lastTickAt) { continue }
+        $matched = $true
+        if ($i -eq 0) { $firstLineMatches = $true }
+        if ($row.tickSummary -eq 'no-judged-rows' -or -not $row.result) { continue }
+        switch -Wildcard ([string]$row.result) {
+            'killed-*'            { $outcomes.killed++ }
+            'stopped-test-server' { $outcomes.stoppedTestServer++ }
+            'termination-failed'  { $outcomes.terminationFailed++ }
+            'skip-*'              { $outcomes.skipped++ }
+            'keep-*'              { $outcomes.kept++ }
+            'vanished'            { $outcomes.vanished++ }
+            'candidate'           { $outcomes.candidate++ }
+            default               { $outcomes.other++ }
+        }
+    }
+    if ($matched) {
+        $summary.lastOutcomes = $outcomes
+        $summary.outcomesStatus = if ($firstLineMatches -and $lines.Count -eq $tailLimit) { 'partial' } else { 'available' }
+    }
+    return $summary
+}
+
+function Get-ProcessLifecycle([string]$ProjectRoot, [array]$Snapshot, [bool]$InventoryAvailable, [datetimeoffset]$Now) {
+    $counts = [ordered]@{}
+    foreach ($name in 'conhost','python','pythonw','node','node_repl','cmd','powershell','pwsh','codex','devin') {
+        $counts[$name] = [ordered]@{ count = $null; ageKnownCount = $null; oldestAgeMinutes = $null }
+        if ($InventoryAvailable) {
+            $counts[$name].count = 0
+            $counts[$name].ageKnownCount = 0
+        }
+    }
+    if ($InventoryAvailable) {
+        foreach ($process in $Snapshot) {
+            $name = ([string]$process.Name -replace '\.exe$', '').ToLowerInvariant()
+            if (-not $counts.Contains($name)) { continue }
+            $entry = $counts[$name]
+            $entry.count++
+            if ($process.CreationDate -isnot [datetime]) { continue }
+            $age = ($Now - [datetimeoffset]::new($process.CreationDate.ToUniversalTime())).TotalMinutes
+            if ($age -lt 0) { continue }
+            $entry.ageKnownCount++
+            $minutes = [long][math]::Floor($age)
+            if ($null -eq $entry.oldestAgeMinutes -or $minutes -gt $entry.oldestAgeMinutes) {
+                $entry.oldestAgeMinutes = $minutes
+            }
+        }
+    }
+    return [ordered]@{
+        inventoryStatus = $(if ($InventoryAvailable) { 'available' } else { 'unavailable' })
+        executables = $counts
+        orphanAssessment = 'not-evaluated'
+        staleReaper = Get-StaleReaperSummary $ProjectRoot $Now
+        scheduledTask = Get-ReaperTaskStatus
+    }
+}
+
+
 # 1) interesting processes (name/start/masked cmdline)
 $wantNames = @('java', 'javaw', 'caddy', 'ollama', 'python', 'pythonw', 'node', 'codex', 'grok', 'grok bot', 'cloudflared')
+$processReadErrors = @()
+$snapshot = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue -ErrorVariable processReadErrors)
+$snapshotAt = [datetimeoffset]::Now
 $o.processes = @(
-    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+    $snapshot |
     Where-Object { $wantNames -contains ($_.Name -replace '\.exe$', '').ToLower() } |
     ForEach-Object {
         [pscustomobject]@{
@@ -45,6 +170,8 @@ $o.processes = @(
         }
     }
 )
+
+$o.processLifecycle = Get-ProcessLifecycle $rootPath $snapshot ($processReadErrors.Count -eq 0) $snapshotAt
 
 # 2) LISTEN ports
 $watchPorts = @(18180, 18181, 18182) + @(18190..18199) + @(11434, 11435)
@@ -211,10 +338,15 @@ if (Test-Path $autoDir) {
 
 # 10) watchcam backups + Downloads briefs (auto_watch parity)
 #     -Filter (no -Include) keeps the single walk cheap even over large trees
-$o.watchcamBaks = @(Get-ChildItem $rootPath -Recurse -Filter '*.bak-watchcam-*' -ErrorAction SilentlyContinue |
-    Sort-Object LastWriteTime -Descending | Select-Object -First 5 | ForEach-Object {
-        [pscustomobject]@{ path = $_.FullName.Substring($rootPath.Length + 1); mtime = $_.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss') }
-    })
+if ($SkipWatchcamBackupInventory) {
+    $o.watchcamBaks = @()
+    $o.watchcamBackupInventoryStatus = 'skipped'
+} else {
+    $o.watchcamBaks = @(Get-ChildItem $rootPath -Recurse -Filter '*.bak-watchcam-*' -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 5 | ForEach-Object {
+            [pscustomobject]@{ path = $_.FullName.Substring($rootPath.Length + 1); mtime = $_.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss') }
+        })
+}
 $dl = 'C:\Users\nninn\Downloads'
 $o.downloadsBriefs = @()
 foreach ($pat in @('*watch-camera*', '*nova-guest*', 'PASTE_*watch*')) {

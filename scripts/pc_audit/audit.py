@@ -252,8 +252,9 @@ def run_collect(root, out_dir, timeout=70):
     """collect.ps1 실행 → 스냅샷 dict. 실패 시 collectError만 담긴 스냅샷."""
     collect = os.path.join(root, "scripts", "pc_audit", "collect.ps1")
     out_json = os.path.join(out_dir, "collect-last.json")
+    # The periodic snapshot leaves the repository-wide camera backup search to manual runs.
     cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-           "-File", collect, "-Root", root, "-Out", out_json]
+           "-File", collect, "-Root", root, "-Out", out_json, "-SkipWatchcamBackupInventory"]
     try:
         subprocess.run(cmd, timeout=timeout, capture_output=True, text=True)
     except (subprocess.TimeoutExpired, OSError) as e:
