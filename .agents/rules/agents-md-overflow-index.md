@@ -6,6 +6,6 @@ trigger: always_on
 # AGENTS.md overflow index (agy sees only the first 24000 bytes)
 
 agy rule loader truncates AGENTS.md past 24000 bytes. These `## ` sections
-live past the cut (0dae40993746); read the linked doc or the section in AGENTS.md.
+live past the cut (a1a954b9c6d4); read the linked doc or the section in AGENTS.md.
 
 
