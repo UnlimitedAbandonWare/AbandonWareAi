@@ -48,6 +48,8 @@ final class ChatUiCoreHeartbeatProbe {
     private static final String LATEST_TRACE_MEMORY_ROUTE = "/api/diagnostics/trace/snapshots/latest-trace-memory/html";
     private static final String LATEST_TRACE_MEMORY_CHECKPOINTS_ROUTE =
             DebugAiMetricsService.TRACE_MEMORY_CHECKPOINTS_ROUTE;
+    private static final int TRACE_SNAPSHOT_SUMMARY_LIMIT = 20;
+    private static final int TRACE_EVIDENCE_SUMMARY_LIMIT = 200;
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
     private ChatUiCoreHeartbeatProbe() {
@@ -92,7 +94,10 @@ final class ChatUiCoreHeartbeatProbe {
         boolean debugEvents = debugEventStore != null;
         TraceSnapshotStore traceSnapshotStore = traceSnapshotStore(traceSnapshotStoreProvider);
         boolean traceSnapshots = traceSnapshotStore != null;
-        List<Map<String, Object>> traceSnapshotSummaries = traceSnapshotSummaries(traceSnapshotStore, 20);
+        List<Map<String, Object>> traceSnapshotSummaries =
+                traceSnapshotSummaries(traceSnapshotStore, TRACE_SNAPSHOT_SUMMARY_LIMIT);
+        List<Map<String, Object>> traceEvidenceSummaries =
+                traceSnapshotSummaries(traceSnapshotStore, TRACE_EVIDENCE_SUMMARY_LIMIT);
         boolean webFailSoftAspect = beanTypePresent(applicationContextProvider, "ai.abandonware.nova.orch.aop.WebFailSoftSearchAspect");
         boolean emptyFallbackAspect = beanTypePresent(applicationContextProvider, "ai.abandonware.nova.orch.aop.HybridWebSearchEmptyFallbackAspect");
         boolean cancelShieldPostProcessor = beanTypePresent(applicationContextProvider, "ai.abandonware.nova.boot.exec.CancelShieldExecutorServicePostProcessor");
@@ -108,7 +113,8 @@ final class ChatUiCoreHeartbeatProbe {
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("capturedAt", LocalDateTime.now().toString());
-        out.put("status", desktopOnlyReady ? "OK" : "WARN");
+        String heartbeatStatus = desktopOnlyReady ? "OK" : "WARN";
+        out.put("status", heartbeatStatus);
         out.put("reason", heartbeatReason);
         out.put("nextAction", heartbeatRollupNextAction(heartbeatReason));
         out.put("decision", desktopOnlyReady ? "desktop_only_ready" : "evidence_needed");
@@ -132,7 +138,7 @@ final class ChatUiCoreHeartbeatProbe {
                 "stale", 0,
                 "total", 0));
         out.put("debugOverview", List.of(
-                overview("heartbeat", "WARN", heartbeatReason, "direct_core_heartbeat"),
+                overview("heartbeat", heartbeatStatus, heartbeatReason, "direct_core_heartbeat"),
                 overview("coreRuntime", coreStatus, coreReason,
                         "promptBuilder=" + present(promptBuilder)
                                 + " queryTransformer=" + present(queryTransformer)
@@ -171,8 +177,8 @@ final class ChatUiCoreHeartbeatProbe {
         out.put("debugAiMetrics", debugAiMetrics(debugAiMetricsServiceProvider, debugEvents));
         out.put("modelRuntime", modelRuntime(localLlmSmokeHistoryDiagnosticsService, debugEventStore));
         out.put("traceSnapshotHealth", traceSnapshotHealth(traceSnapshots, traceSnapshotSummaries));
-        out.put("chatHarmony", chatHarmony(traceSnapshotStore, traceSnapshotSummaries));
-        out.put("traceMemory", traceMemory(traceSnapshotStore, traceSnapshotSummaries));
+        out.put("chatHarmony", chatHarmony(traceSnapshotStore, traceEvidenceSummaries));
+        out.put("traceMemory", traceMemory(traceSnapshotStore, traceEvidenceSummaries));
         out.put("queryRewrite", queryRewrite(traceSnapshotStore, traceSnapshotSummaries));
         out.put("webProviders", List.of(
                 Map.of(
@@ -379,7 +385,8 @@ final class ChatUiCoreHeartbeatProbe {
         if (!"OK".equals(coreStatus)) {
             return "core_beans_missing";
         }
-        if ("agent_db_context_disabled".equals(fallbackReason)) {
+        if ("agent_db_context_disabled".equals(fallbackReason)
+                || "agent_db_context_probe_unavailable".equals(fallbackReason)) {
             return "supporting_external_evidence_missing";
         }
         return SafeRedactor.traceLabelOrFallback(fallbackReason, "pipeline_health_unavailable");

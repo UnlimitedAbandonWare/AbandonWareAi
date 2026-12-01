@@ -113,6 +113,9 @@ public class PageController {
 	        if ("babbage-002".equals(m) || "davinci-002".equals(m)) {
 	            return false;
 	        }
+	        if (isGlobalOAuthModel(modelId) || isGlobalOAuthModel(m)) {
+	            return true;
+	        }
 	        if (isRemoteLookingModelId(m)) {
 	            return effectiveAllowRemoteModelSelection();
 	        }
@@ -120,6 +123,26 @@ public class PageController {
 	            return true;
 	        }
 	        return isLocalModelPromotable(m);
+	    }
+
+	    private boolean isGlobalOAuthModel(String modelId) {
+	        if (modelId == null || modelSettingsService == null) {
+	            return false;
+	        }
+	        String normalized = modelId.trim().toLowerCase(java.util.Locale.ROOT);
+	        if (normalized.isBlank()) {
+	            return false;
+	        }
+	        List<String> oauthModels = modelSettingsService.globalOAuthModels();
+	        if (oauthModels == null || oauthModels.isEmpty()) {
+	            return false;
+	        }
+	        for (String candidate : oauthModels) {
+	            if (candidate != null && normalized.equals(candidate.trim().toLowerCase(java.util.Locale.ROOT))) {
+	                return true;
+	            }
+	        }
+	        return false;
 	    }
 
 	    private boolean isLocalModelPromotable(String modelId) {
@@ -236,6 +259,17 @@ public class PageController {
 	                        com.example.lms.trace.SafeRedactor.hashValue(currentModelId), currentModelId.length(), llmProvider);
 	            }
 	            currentModelId = pickInitialModel(allModels);
+	        } else if (isGlobalOAuthModel(currentModelId)) {
+	            String oauthId = currentModelId;
+	            boolean exists = allModels.stream()
+	                    .anyMatch(m -> m != null && oauthId.equalsIgnoreCase(m.getModelId()));
+	            if (!exists) {
+	                ModelEntity syntheticOAuth = new ModelEntity();
+	                syntheticOAuth.setModelId(oauthId);
+	                syntheticOAuth.setOwner("chatgpt-oauth");
+	                allModels.add(syntheticOAuth);
+	                allModels.sort(Comparator.comparing(ModelEntity::getModelId, String.CASE_INSENSITIVE_ORDER));
+	            }
 	        }
 
 	        // 5) ???ｈ굢???⑥щ턄???怨뺣뼺?
@@ -361,6 +395,8 @@ public class PageController {
     @GetMapping("/model-settings")
     public String showModelSettings(Model model) {
         prepareModelData(model);
+        List<String> oauthModels = modelSettingsService.globalOAuthModels();
+        model.addAttribute("oauthModels", oauthModels);
         return "model-settings";
     }
 

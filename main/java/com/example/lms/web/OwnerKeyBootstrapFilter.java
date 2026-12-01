@@ -6,6 +6,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.http.HttpHeaders;
@@ -27,6 +28,20 @@ public class OwnerKeyBootstrapFilter implements Filter {
     static final String OWNER_KEY_REQUEST_ATTRIBUTE =
             OwnerKeyBootstrapFilter.class.getName() + ".ownerKey";
     private static final int OWNER_TTL_SECONDS = 60 * 60 * 24 * 180; // 180 days
+    private static final TrustedProxyPolicy LOCAL_ADMISSION_PROXY = new TrustedProxyPolicy("127.0.0.1,::1");
+
+    private final TrustedProxyPolicy trustedProxyPolicy;
+
+    public OwnerKeyBootstrapFilter() {
+        this(new TrustedProxyPolicy(""));
+    }
+
+    @Autowired
+    public OwnerKeyBootstrapFilter(TrustedProxyPolicy trustedProxyPolicy) {
+        this.trustedProxyPolicy = trustedProxyPolicy == null
+                ? new TrustedProxyPolicy("")
+                : trustedProxyPolicy;
+    }
 
     @Override
     public void doFilter(ServletRequest request, ServletResponse response, FilterChain chain)
@@ -60,7 +75,7 @@ public class OwnerKeyBootstrapFilter implements Filter {
         chain.doFilter(request, response);
     }
 
-    private static void writeOwnerCookie(HttpServletResponse res, HttpServletRequest req, String value) {
+    private void writeOwnerCookie(HttpServletResponse res, HttpServletRequest req, String value) {
         ResponseCookie cookie = ResponseCookie.from(OWNER_KEY, value)
                 .httpOnly(true)
                 .secure(isHttpsRequest(req))
@@ -71,8 +86,53 @@ public class OwnerKeyBootstrapFilter implements Filter {
         res.addHeader(HttpHeaders.SET_COOKIE, cookie.toString());
     }
 
-    private static boolean isHttpsRequest(HttpServletRequest request) {
-        return request != null && request.isSecure();
+    private boolean isHttpsRequest(HttpServletRequest request) {
+        if (request == null) {
+            return false;
+        }
+        if (request.isSecure()) {
+            return true;
+        }
+        // This filter runs before Spring's ForwardedHeaderFilter, so behind a
+        // TLS-terminating reverse proxy isSecure() still reports the plain
+        // connector scheme. Honor the forwarded proto only when the immediate
+        // peer is the same-host Caddy listener or a configured trusted proxy,
+        // matching the forwarded-IP admission model in ClientOwnerKeyResolver.
+        return trustedImmediatePeer(request.getRemoteAddr())
+                && "https".equalsIgnoreCase(forwardedProto(request));
+    }
+
+    private boolean trustedImmediatePeer(String remoteAddr) {
+        return LOCAL_ADMISSION_PROXY.trusts(remoteAddr) || trustedProxyPolicy.trusts(remoteAddr);
+    }
+
+    private static String forwardedProto(HttpServletRequest request) {
+        String proto = trimToNull(request.getHeader("X-Forwarded-Proto"));
+        if (proto != null) {
+            int comma = proto.indexOf(',');
+            return comma >= 0 ? proto.substring(0, comma).trim() : proto;
+        }
+        String forwarded = request.getHeader("Forwarded");
+        if (forwarded == null) {
+            return null;
+        }
+        int comma = forwarded.indexOf(',');
+        String firstElement = comma >= 0 ? forwarded.substring(0, comma) : forwarded;
+        for (String pair : firstElement.split(";", -1)) {
+            int equals = pair.indexOf('=');
+            if (equals > 0 && "proto".equalsIgnoreCase(pair.substring(0, equals).trim())) {
+                return pair.substring(equals + 1).trim().replace("\"", "");
+            }
+        }
+        return null;
+    }
+
+    private static String trimToNull(String value) {
+        if (value == null) {
+            return null;
+        }
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
     }
 
     public static String usableOwnerKey(String value) {
