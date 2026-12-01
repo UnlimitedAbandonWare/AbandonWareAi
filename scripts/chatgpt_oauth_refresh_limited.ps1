@@ -35,14 +35,12 @@ if (-not $TaskName) {
 if ($TimeoutSeconds -gt 60) { $TimeoutSeconds = 60 }
 if ($TimeoutSeconds -lt 1) { $TimeoutSeconds = 1 }
 $varDir = Join-Path $rootAbs 'var'
-New-Item -ItemType Directory -Force -Path $varDir | Out-Null
 if (-not $LogPath) { $LogPath = Join-Path $varDir 'chatgpt-oauth-refresh-limited.log' }
 if (-not $VerdictPath) { $VerdictPath = Join-Path $varDir 'chatgpt-oauth-refresh-limited.verdict.json' }
 $cmdPath = Join-Path $varDir 'awx-oauth-refresh-limited-task.cmd'
 $cmdBody = "@echo off`r`ncd /d `"$rootAbs`"`r`n" +
     "python -B scripts\chatgpt_oauth_flow.py --root . refresh >> `"$LogPath`" 2>&1`r`n" +
     "exit /b %ERRORLEVEL%`r`n"
-[IO.File]::WriteAllText($cmdPath, $cmdBody, (New-Object Text.UTF8Encoding($false)))
 $startAt = (Get-Date).AddMinutes(2).ToString('HH:mm')
 
 $createArgs = @('/Create', '/TN', $TaskName, '/TR', "`"$cmdPath`"",
@@ -61,6 +59,10 @@ if ($PlanOnly) {
     Write-Output ("schtasks " + ($deleteArgs -join ' '))
     exit 0
 }
+
+# PlanOnly must leave both absent directories and existing task files intact.
+New-Item -ItemType Directory -Force -Path $varDir | Out-Null
+[IO.File]::WriteAllText($cmdPath, $cmdBody, (New-Object Text.UTF8Encoding($false)))
 
 # A bare task Last Result of 0 is not proof the refresh succeeded: the
 # verdict comes from the log delta appended during THIS run (the refresh

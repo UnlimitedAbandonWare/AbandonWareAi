@@ -6,7 +6,14 @@ function Get-StopWatchTargets {
     $watchFilter = if ($RequireEvidence) { "Name='powershell.exe' OR Name='pwsh.exe'" } else { "Name='powershell.exe'" }
     $watchErrorAction = if ($RequireEvidence) { 'Stop' } else { 'SilentlyContinue' }
     try { $watchProcesses = @(Get-CimInstance Win32_Process -Filter $watchFilter -ErrorAction $watchErrorAction) }
-    catch { if ($RequireEvidence) { throw 'no-gpu-watchers-unproven' }; throw }
+    catch {
+        if ($RequireEvidence) {
+            $watchScanError = [System.Management.Automation.RuntimeException]::new('no-gpu-watchers-unproven')
+            $watchScanError.Data['RagNoGpuWatcherReason'] = 'scan-unavailable'
+            throw $watchScanError
+        }
+        throw
+    }
     foreach ($process in $watchProcesses) {
         $command = [string]$process.CommandLine
         if ([string]::IsNullOrWhiteSpace($command)) {
@@ -71,7 +78,35 @@ function Get-StopWatchTargets {
                     continue
                 }
                 if ($snapVerdict -eq 'foreign') { continue }
-                if ($RequireEvidence) { throw 'no-gpu-watchers-unproven' }
+                # [AWX-WATCH-DISJOINT] t351u add-only: Medium-IL blind rows that
+                # cannot be the armed singleton are FOREIGN_DISJOINT and must
+                # not abort Limited restarts. Unknown/overlap still fail-closed.
+                if ($RequireEvidence) {
+                    $disjoint = $false
+                    try {
+                        $statePath = Join-Path $Root 'var\dev-reload\watch.state.json'
+                        if (-not (Test-Path -LiteralPath $statePath -PathType Leaf)) {
+                            $disjoint = $true  # no armed singleton registered
+                        } else {
+                            $st = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+                            $stStatus = [string](Get-AwxObjectProperty -Object $st -Name 'status')
+                            $stPid = 0; try { $stPid = [int](Get-AwxObjectProperty -Object $st -Name 'pid') } catch { $stPid = 0 }
+                            if ($stStatus -eq 'stopped' -or $stPid -le 0) {
+                                # Dead/absent armed watcher: blind foreign shells are not ours.
+                                # HOLD if this blind pid equals a still-live recorded pid (reuse race).
+                                if ($stPid -gt 0 -and [int]$process.ProcessId -eq $stPid) { $disjoint = $false }
+                                else { $disjoint = $true }
+                            } elseif ($stPid -gt 0 -and [int]$process.ProcessId -eq $stPid) {
+                                $disjoint = $false  # could be owned watcher with unreadable cmdline
+                            } else {
+                                # Different pid while a live arm exists: not the singleton.
+                                $disjoint = $true
+                            }
+                        }
+                    } catch { $disjoint = $false }
+                    if ($disjoint) { continue }
+                    throw 'no-gpu-watchers-unproven'
+                }
                 continue
             }
         }
@@ -122,8 +157,29 @@ function Get-AwxListenerSnapshot {
     } else {
         @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue)
     }
+    $processById = @{}
+    $ownerIds = @($rows | Select-Object -ExpandProperty OwningProcess -Unique)
+    if ($ownerIds.Count -gt 0) {
+        $batchFilter = ($ownerIds | ForEach-Object { "ProcessId=$([int]$_)" }) -join " OR "
+        $batchRows = @()
+        try {
+            $batchRows = @(Get-CimInstance Win32_Process -Filter $batchFilter -ErrorAction Stop)
+        } catch {
+            $batchRows = @()
+        }
+        if ($batchRows.Count -eq 0) {
+            foreach ($ownerId in $ownerIds) {
+                $process = Get-CimInstance Win32_Process -Filter "ProcessId=$([int]$ownerId)" -ErrorAction SilentlyContinue
+                if ($process) { $processById[[int]$ownerId] = $process }
+            }
+        } else {
+            foreach ($process in $batchRows) {
+                $processById[[int]$process.ProcessId] = $process
+            }
+        }
+    }
     foreach ($row in $rows) {
-        $process = Get-CimInstance Win32_Process -Filter "ProcessId=$($row.OwningProcess)" -ErrorAction SilentlyContinue
+        $process = if ($processById.ContainsKey([int]$row.OwningProcess)) { $processById[[int]$row.OwningProcess] } else { $null }
         [pscustomobject]@{
             port = [int]$row.LocalPort
             processId = [int]$row.OwningProcess
@@ -967,19 +1023,25 @@ function Invoke-AwxGradleVerification {
         $ProjectCacheDir
     )
     try {
-        $process = Start-Process -FilePath $GradlePath `
-            -ArgumentList $arguments `
-            -WorkingDirectory $Root `
-            -PassThru `
-            -RedirectStandardOutput $OutLog `
-            -RedirectStandardError $ErrLog `
-            -WindowStyle Hidden
+        # [AWX-VERIFY-EXIT] t354u: Start-Process+Redirect can leave ExitCode null
+        # on Windows PowerShell 5.1 when the short-lived batch handle is not
+        # retained before process exit. Capture it immediately, then require a
+        # real Int32 exit code; still fail closed without weakening task gates.
+        $quotedArguments = @()
+        foreach ($argument in $arguments) {
+            $a = [string]$argument
+            if ($a -match '[\s"]') { $quotedArguments += ('"' + ($a -replace '"','""') + '"') } else { $quotedArguments += $a }
+        }
+        $argLine = $quotedArguments -join ' '
+        $process = Start-Process -FilePath $GradlePath -ArgumentList $argLine -WorkingDirectory $Root -PassThru -WindowStyle Hidden -RedirectStandardOutput $OutLog -RedirectStandardError $ErrLog
+        try { $null = $process.Handle } catch {}
         $process.WaitForExit()
         $process.Refresh()
-        $exitCode = [int]$process.ExitCode
+        $exitCode = $process.ExitCode
+        if ($null -eq $exitCode -or $exitCode -isnot [int]) { throw 'verification-exit-unavailable' }
         return [pscustomobject][ordered]@{
-            exitCode = $exitCode
-            status = if ($exitCode -eq 0) { "verification-passed" } else { "verification-failed" }
+            exitCode = [int]$exitCode
+            status = if ([int]$exitCode -eq 0) { "verification-passed" } else { "verification-failed" }
             taskCount = $taskList.Count
             outLog = ConvertTo-AwxRelativePath -Root $Root -Path $OutLog
             errLog = ConvertTo-AwxRelativePath -Root $Root -Path $ErrLog

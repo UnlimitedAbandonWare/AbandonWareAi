@@ -46,7 +46,7 @@ Object.assign(context, {
 });
 context.document.createTextNode = text => ({textContent: text});
 context.document.createElement = () => ({});
-vm.runInContext(functionSource('appendTextWithBreaks'), context);
+vm.runInContext(functionSource('markAssistantAnswerReady') + '\n' + functionSource('appendTextWithBreaks'), context);
 const bubble = {dataset: {state: 'pending', waitMs: '80000'},
   title: 'Response still pending (client-wait:80000ms). Use Stop to cancel.',
   appendChild() {}, setAttribute() {}};

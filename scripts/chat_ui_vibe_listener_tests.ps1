@@ -18,6 +18,7 @@ $scriptPath = Join-Path $PSScriptRoot "chat_ui_vibe_listener.ps1"
 $source = Get-Content -Raw $scriptPath
 $testStatePath = Join-Path ([IO.Path]::GetTempPath()) ('chat-ui-vibe-unused-state-' + [guid]::NewGuid().ToString('N') + '.json')
 
+
 Assert-Contains "listener has explicit close switch" $source "[switch]`$CloseConflictingListener"
 Assert-Contains "listener has plan-only switch" $source "[switch]`$PlanOnly"
 Assert-Contains "listener loads lifecycle library" $source "chat_ui_vibe_lifecycle.ps1"
@@ -46,6 +47,10 @@ if ([string]$json.status -ne "ready-to-restart") {
 $durableOut = Join-Path ([System.IO.Path]::GetTempPath()) ("chat-ui-vibe-listener-test-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $durableOut | Out-Null
 try {
+    $mainPlan = & powershell -NoProfile -ExecutionPolicy Bypass -File $scriptPath -Port 18180 -StatePath $testStatePath -PlanOnly -OutDir $durableOut 2>$null | ConvertFrom-Json
+    if ($mainPlan.status -ne 'protected-port-conflict' -or $mainPlan.mutationAllowed -ne $false) {
+        throw "[FAIL] legacy bootRun must refuse the managed main port"
+    }
     $durablePlan = & powershell -NoProfile -ExecutionPolicy Bypass -File $scriptPath -Port 18166 -StatePath $testStatePath -PlanOnly -OutDir $durableOut 2>$null
     $durableJson = $durablePlan | ConvertFrom-Json
     $durableResultPath = Join-Path $durableOut "chat-ui-vibe-listener-$([int]$durableJson.selectedPorts.server).result.json"

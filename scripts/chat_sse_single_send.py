@@ -36,6 +36,9 @@ BODY_KEYS = ("data", "delta", "text", "content", "answer", "body", "chunk",
              "html", "message")
 PROVIDER_KEYS = ("observedProvider", "actualProvider", "provider")
 ERROR_CODE_RE = __import__("re").compile(r"^[a-zA-Z_][a-zA-Z0-9_.\-]{1,60}$")
+PLAN_PHRASES = ("자세히 말해봐", "자세히 말해줘봐")
+PLAN_TRACE_FIELDS = ("topicCarry", "priorEvidenceReused",
+                     "verificationStatus", "releaseStatus")
 
 
 def sha12(text: str) -> str:
@@ -169,6 +172,8 @@ def extract_stream(text: str, sent_model=None) -> dict:
         # [WHY 2026-10-25] Re-parsed saved text has no client receipt clock, so
         # offline extraction honestly reports null instead of a fake timing.
         "firstBodyMs": None,  # Saved SSE text has no client receipt clock.
+        "firstTokenMs": None,
+        "firstBodyEvent": None,
     }
     return out
 
@@ -181,6 +186,20 @@ def _collect(payload):
             items.append((k, v))
     _walk(payload, fn)
     return items
+
+
+def build_plan_only() -> dict:
+    """--plan-only: 소켓 없이 두 후속 문구의 추적 필드 점검 계획 JSON."""
+    return {
+        "schema": "awx.chat-sse-plan-only.v1",
+        "toolId": "chat_sse_single_send",
+        "requestCount": 0,
+        "socketOpened": False,
+        "phrases": [
+            {"phrase": p, "traceFields": list(PLAN_TRACE_FIELDS)}
+            for p in PLAN_PHRASES
+        ],
+    }
 
 
 def send_once(base: str, message: str, model: str, mode: str, max_tokens: int,
@@ -208,9 +227,16 @@ def send_once(base: str, message: str, model: str, mode: str, max_tokens: int,
     # [WHY 2026-10-25] firstBodyMs (first useful publish) is stamped from the
     # live receipt clock: read1 returns available bytes immediately and the
     # incremental parser catches the first token/final without buffer-fill waits.
+    # [WHY 2026-11-23] firstTokenMs is stamped on the first NONBLANK token only,
+    # so a final-first stream (no token events) reports firstBodyMs with
+    # firstBodyEvent="final" and firstTokenMs=null -- the two receipts are
+    # independent. Plain data: lines keep the same rule: only an event whose
+    # type resolves to token/final (event: line or payload "type") counts.
     parser = obs.SseParser()
     if timing is not None:
         timing["firstBodyMs"] = None
+        timing["firstTokenMs"] = None
+        timing["firstBodyEvent"] = None
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             status = resp.status
@@ -222,7 +248,8 @@ def send_once(base: str, message: str, model: str, mode: str, max_tokens: int,
                     break
                 chunks.append(chunk)
                 arrived_ms = (time.monotonic() - started) * 1000.0
-                if timing is not None and timing["firstBodyMs"] is None:
+                if timing is not None and (timing["firstBodyMs"] is None
+                                           or timing["firstTokenMs"] is None):
                     for event in parser.feed(chunk):
                         try:
                             payload = json.loads(event["data"])
@@ -231,9 +258,14 @@ def send_once(base: str, message: str, model: str, mode: str, max_tokens: int,
                         etype = payload.get("type") or event["event"] \
                             if isinstance(payload, dict) else event["event"]
                         body = _event_text(payload)
-                        if etype in ("token", "final") and body and body.strip():
+                        if not (body and body.strip()):
+                            continue
+                        if etype == "token" and timing["firstTokenMs"] is None:
+                            timing["firstTokenMs"] = round(arrived_ms, 1)
+                        if etype in ("token", "final") \
+                                and timing["firstBodyMs"] is None:
                             timing["firstBodyMs"] = round(arrived_ms, 1)
-                            break
+                            timing["firstBodyEvent"] = etype
     except urllib.error.HTTPError as e:
         status = e.code
         try:
@@ -248,7 +280,9 @@ def send_once(base: str, message: str, model: str, mode: str, max_tokens: int,
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="single chat SSE send+capture (no retry)")
     ap.add_argument("--base", default="http://127.0.0.1:18180")
-    ap.add_argument("--message", required=True)
+    ap.add_argument("--message", default="")
+    ap.add_argument("--plan-only", action="store_true",
+                    help="소켓 없이 추적 필드 점검 계획 JSON만 출력")
     ap.add_argument("--model", default="llmrouter.gemini-pro")
     ap.add_argument("--mode", default="strict",
                     choices=["strict", "preferred", "auto"])
@@ -260,13 +294,18 @@ def main(argv=None) -> int:
                     help="네트워크 없이 저장된 SSE 텍스트만 분석")
     args = ap.parse_args(argv)
 
-    if args.input:
+    if args.plan_only:
+        out = build_plan_only()
+        out["surface"] = args.surface
+    elif args.input:
         with open(args.input, encoding="utf-8", errors="replace") as f:
             text = f.read()
         out = extract_stream(text, sent_model=args.model)
         out["surface"] = args.surface
         out["requestCount"] = 0
     else:
+        if not args.message:
+            ap.error("--message is required unless --plan-only or --input")
         # [WHY 2026-10-25] Live timing merges into the same result schema as
         # offline extraction, so one document records both firstBodyMs and
         # terminal stream completion cleanly.

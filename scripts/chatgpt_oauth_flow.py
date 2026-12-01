@@ -42,6 +42,7 @@ import json
 import math
 import os
 import secrets
+import socket
 import sys
 import threading
 import time
@@ -55,9 +56,12 @@ from pathlib import Path
 UA = {"User-Agent": "demo1-chatgpt-oauth/1.0"}
 TIMEOUT = 20
 LOGIN_WAIT_SECONDS = 300
+LOGIN_PENDING_TTL_SECONDS = 600
 
 AUTHORIZE_URL = "https://auth.openai.com/api/accounts/authorize"
 TOKEN_ENDPOINT = "https://auth.openai.com/api/accounts/oauth/token"
+OPENAI_ISSUER = "https://auth.openai.com"
+OPENAI_JWKS = OPENAI_ISSUER + "/.well-known/jwks.json"
 API_BASE = "https://api.openai.com/v1"
 SCOPE = ("openid profile email offline_access resource.invoke "
          "chatgpt.tokens.use.direct")
@@ -89,7 +93,7 @@ class FlowError(Exception):
         self.http_status = http_status if type(http_status) is int else None
         self.reason_code = reason_code if reason_code in {
             "invalid_grant", "invalid_client", "unauthorized", "forbidden",
-            "rate_limited", "provider_error", "storage_blocked", "refresh_busy"
+            "rate_limited", "provider_error", "storage_blocked", "refresh_busy", "login_timeout"
         } else "unknown"
         self.retryable = bool(retryable)
 
@@ -449,7 +453,14 @@ def _storage_stat(path):
     return found
 
 
-def _windows_file_security(path):
+def _storage_identity(info):
+    if info is None:
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+            info.st_ctime_ns, info.st_mode, info.st_nlink)
+
+
+def _windows_file_security(path, information=7):
     """Read OWNER/GROUP/DACL only; never modify ACLs or request SACL access."""
     import ctypes
     from ctypes import wintypes
@@ -458,13 +469,36 @@ def _windows_file_security(path):
                     wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
     get.restype = wintypes.BOOL
     needed = wintypes.DWORD()
-    get(str(path), 7, None, 0, ctypes.byref(needed))
+    get(str(path), information, None, 0, ctypes.byref(needed))
     if not needed.value:
         raise ctypes.WinError(ctypes.get_last_error())
     buffer = ctypes.create_string_buffer(needed.value)
-    if not get(str(path), 7, buffer, len(buffer), ctypes.byref(needed)):
+    if not get(str(path), information, buffer, len(buffer), ctypes.byref(needed)):
         raise ctypes.WinError(ctypes.get_last_error())
     return buffer.raw[:needed.value]
+
+
+def _windows_pending_from_elevated_owner(path, store):
+    """Recognize inherited protection with an elevated original file owner."""
+    import ctypes
+    from ctypes import wintypes
+    if _storage_stat(store) is None or _save_gate_would_refuse(store):
+        return False
+    if _windows_file_security(path, 4) != _windows_file_security(store, 4):
+        return False
+    security = ctypes.WinDLL("advapi32", use_last_error=True)
+    get_owner = security.GetSecurityDescriptorOwner
+    get_owner.argtypes = [wintypes.LPVOID, ctypes.POINTER(wintypes.LPVOID), ctypes.POINTER(wintypes.BOOL)]
+    get_owner.restype = wintypes.BOOL
+    is_well_known = security.IsWellKnownSid
+    is_well_known.argtypes = [wintypes.LPVOID, ctypes.c_int]
+    is_well_known.restype = wintypes.BOOL
+    descriptor = ctypes.create_string_buffer(_windows_file_security(path, 1))
+    owner, defaulted = wintypes.LPVOID(), wintypes.BOOL()
+    if not get_owner(descriptor, ctypes.byref(owner), ctypes.byref(defaulted)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    win_builtin_administrators_sid = 26
+    return bool(owner and is_well_known(owner, win_builtin_administrators_sid))
 
 
 def _atomic_write_json(path, doc, private=False):
@@ -507,10 +541,7 @@ def _atomic_write_json(path, doc, private=False):
             stream.flush()
             os.fsync(stream.fileno())
         current = _storage_stat(path)
-        identity = lambda value: None if value is None else (
-            value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns,
-            value.st_ctime_ns, value.st_mode, value.st_nlink)
-        if identity(current) != identity(previous):
+        if _storage_identity(current) != _storage_identity(previous):
             raise PermissionError("OAuth storage changed before publication")
         _storage_stat(staged)
         if protection is not None and (protection != _windows_file_security(path)
@@ -549,8 +580,7 @@ def load_credentials(root):
 def save_pending(root, doc):
     path = pending_file(root)
     secrets_dir(root).mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
-    _restrict(path)
+    _atomic_write_json(path, doc, private=True)
     return path
 
 
@@ -668,20 +698,21 @@ def build_authorize_url(root, port, client_id=None, state=None, verifier=None):
         hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
     state = state or secrets.token_urlsafe(16)
     redirect_uri = f"http://127.0.0.1:{port}{CALLBACK_PATH}"
+    nonce = secrets.token_urlsafe(16)
     params = {"response_type": "code",
               "client_id": client_id or DYNAMIC_CLIENT_ID,
               "redirect_uri": redirect_uri,
               "scope": SCOPE,
               "state": state,
-              "nonce": secrets.token_urlsafe(16),
+              "nonce": nonce,
               "code_challenge": challenge,
               "code_challenge_method": "S256",
               "resource": RESOURCE}
+    params["ext_agent_host_id"] = host_id(root)
     if not client_id:
         params["agent_name_hint"] = AGENT_NAME_HINT
-        params["ext_agent_host_id"] = host_id(root)
     return {"url": AUTHORIZE_URL + "?" + urllib.parse.urlencode(params),
-            "verifier": verifier, "state": state, "redirect_uri": redirect_uri}
+            "verifier": verifier, "state": state, "nonce": nonce, "redirect_uri": redirect_uri}
 
 
 def _exchange(http_fn, form):
@@ -814,6 +845,9 @@ def _refresh(root, creds, http_fn, now):
         merged = _creds_from_token(body, creds.get("client_id") or DYNAMIC_CLIENT_ID, now)
         if not merged.get("refresh_token"):
             merged["refresh_token"] = rt  # non-rotating servers omit it
+        merged["id_token"] = creds.get("id_token") or merged.get("id_token")
+        if creds.get("verified_subject"):
+            merged["verified_subject"] = creds["verified_subject"]
         save_credentials(root, merged)
         return merged
 
@@ -828,118 +862,308 @@ def valid_token(root, http_fn, now, buffer_seconds=REFRESH_BUFFER_SECONDS):
 
 # ---------- subcommands (all injectable for offline tests) ----------
 
-def _login_report(out, creds, client_id, path, prefix="login OK"):
-    out(f"{prefix}: credentials stored")
-    out(f"  file: {path}")
-    out(f"  client_id: {client_id}")
-    out(f"  access_token: {mask(creds['access_token'])}")
-    out(f"  refresh_token: {'present' if creds.get('refresh_token') else 'absent'}")
-    out(f"  scope: {creds.get('scope')}")
-    out(f"  expires_at: {kst(creds['expires_at'])}")
+def _require_login_validation():
+    try:
+        import jwt
+        if not hasattr(jwt, "PyJWKSet") or not jwt.algorithms.has_crypto:
+            raise ImportError
+        return jwt
+    except ImportError:
+        raise FlowError("OAuth identity verification is unavailable", code=7) from None
+
+
+def _login_prior(root):
+    if _storage_stat(cred_file(root)) is None:
+        return None
+    prior = load_credentials(root)
+    if not isinstance(prior, dict) or not _issued_client(prior.get("client_id")):
+        raise FlowError("existing OAuth identity cannot be verified", code=5)
+    if not prior.get("verified_subject") and not prior.get("id_token"):
+        raise FlowError("existing OAuth identity cannot be verified", code=5)
+    return prior
+
+
+def _issued_client(value):
+    return (isinstance(value, str) and 0 < len(value) <= 256 and value != DYNAMIC_CLIENT_ID
+            and all(ch.isascii() and (ch.isalnum() or ch in "-._") for ch in value))
+
+
+def _callback_fields(url, pending, *, absolute=False):
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.fragment or parsed.path != CALLBACK_PATH:
+        raise ValueError("callback path")
+    if absolute:
+        if parsed._replace(query="").geturl() != pending["redirect_uri"]:
+            raise ValueError("callback origin")
+    elif parsed.scheme or parsed.netloc:
+        raise ValueError("callback origin")
+    query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True, max_num_fields=20)
+    fields = {}
+    for key in ("code", "state", "error", "client_id"):
+        values = query.get(key, [])
+        if len(values) > 1 or (values and not values[0]):
+            raise ValueError("callback field")
+        fields[key] = values[0] if values else None
+    if (not fields["state"] or not secrets.compare_digest(fields["state"].encode(), pending["state"].encode())
+            or bool(fields["code"]) == bool(fields["error"])):
+        raise ValueError("callback binding")
+    return fields
+
+
+def _verified_subject(jwt, keys, encoded, client_id, nonce=None):
+    header = jwt.get_unverified_header(encoded)
+    matches = [key for key in keys if key.key_id and key.key_id == header.get("kid")]
+    if len(matches) != 1 or matches[0].algorithm_name != "RS256":
+        raise ValueError("ID token signing key")
+    claims = jwt.decode(encoded, matches[0].key, algorithms=["RS256"], audience=client_id,
+                        issuer=OPENAI_ISSUER,
+                        options={"require": ["iss", "aud", "sub", "exp"], "verify_exp": nonce is not None})
+    if not isinstance(claims["sub"], str) or not claims["sub"] or (nonce is not None and claims.get("nonce") != nonce):
+        raise ValueError("ID token binding")
+    if isinstance(claims["aud"], list) and len(claims["aud"]) > 1 and claims.get("azp") != client_id:
+        raise ValueError("ID token authorized party")
+    return claims["sub"]
+
+
+def _validate_login_token(jwt, tok, client_id, nonce, prior, http_fn):
+    scopes = tok.get("scope")
+    if (not isinstance(scopes, str) or not {"resource.invoke", "chatgpt.tokens.use.direct"} <= set(scopes.split())
+            or str(tok.get("token_type", "")).lower() != "bearer"):
+        raise FlowError("required ChatGPT plan permission or renewal grant is missing", code=5)
+    expires = tok.get("expires_in")
+    if type(expires) is not int or not 0 < expires <= 86400 or any(
+            not isinstance(tok.get(key), str) or not tok[key].strip() or len(tok[key]) > 32768
+            for key in ("access_token", "refresh_token", "id_token")):
+        raise FlowError("required ChatGPT plan permission or renewal grant is missing", code=5)
+    status, _, payload = http_fn("GET", OPENAI_JWKS)
+    if status != 200 or not isinstance(payload, dict):
+        raise FlowError("OAuth identity verification keys are unavailable", code=5)
+    try:
+        keys = jwt.PyJWKSet.from_dict(payload).keys
+        subject = _verified_subject(jwt, keys, tok.get("id_token"), client_id, nonce)
+        if prior is not None:
+            # An earlier validated login has already bound this private record.
+            prior_subject = prior.get("verified_subject") or _verified_subject(jwt, keys, prior["id_token"], client_id)
+            if subject != prior_subject:
+                raise ValueError("existing account mismatch")
+        return subject
+    except (jwt.PyJWTError, KeyError, ValueError, TypeError, AttributeError):
+        raise FlowError("OAuth account identity verification failed", code=5) from None
+
+
+def _complete_login(root, args, pending, callback, prior, jwt, http_fn, out, now):
+    expected = pending["client_id"]
+    client_id = callback["client_id"] if expected == DYNAMIC_CLIENT_ID else expected
+    if not callback["error"] and (not _issued_client(client_id) or callback["client_id"] not in (None, client_id)):
+        raise FlowError("OAuth client registration did not match", code=5)
+    if not callback["error"] and prior is not None and prior["client_id"] != client_id:
+        raise FlowError("existing client registration did not match", code=5)
+    if not isinstance(pending.get("nonce"), str) or not pending["nonce"]:
+        raise FlowError("OAuth transaction cannot be validated", code=5)
+    with contextlib.nullcontext() if getattr(args, "managed", False) else _refresh_lock(root):
+        if not getattr(args, "managed", False):
+            if load_pending(root) != pending:
+                raise FlowError("pending OAuth transaction changed", code=5)
+            pending_file(root).unlink()
+        if callback["error"]:
+            raise FlowError("ChatGPT authorization did not complete", code=5)
+        if _login_prior(root) != prior:
+            raise FlowError("OAuth credentials changed during sign-in", code=5)
+        if _save_gate_would_refuse(cred_file(root)):
+            raise FlowError("OAuth credentials could not be saved securely", code=5)
+        tok = _exchange(http_fn, {"grant_type": "authorization_code", "code": callback["code"],
+                                  "redirect_uri": pending["redirect_uri"], "client_id": client_id,
+                                  "code_verifier": pending["code_verifier"]})
+        subject = _validate_login_token(jwt, tok, client_id, pending["nonce"], prior, http_fn)
+        creds = _creds_from_token(tok, client_id, now)
+        creds["verified_subject"] = subject
+        save_credentials(root, creds)
+        if getattr(args, "sync_models", False):
+            try:
+                _sync_model_catalog(root, creds, http_fn, out)
+            except (FlowError, OSError):
+                out("model catalog sync unavailable")
+    out("login OK: credentials stored")
     return 0
 
 
 def _manual_exchange(args, http_fn, out, now):
-    """--manual-url safety net: the user pastes the browser address-bar callback
-    URL (code+state) after the loopback listener already exited. The exchange
-    uses the pending authorize request's PKCE verifier; the state check binds
-    the paste to THIS run's authorize URL, so a foreign callback is rejected."""
     root = Path(args.root)
     pending = load_pending(root)
     url = str(args.manual_url).strip().strip('"').strip("'")
-    q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
-    if not q and "?" in url:
-        q = urllib.parse.parse_qs(url.split("?", 1)[1])
-    for k in ("code", "state", "error", "client_id"):
-        q.setdefault(k, [None])
-    if q["error"][0]:
-        raise FlowError(f"authorize error={q['error'][0]}", code=5)
-    code = q["code"][0]
-    if not code:
-        raise FlowError("callback URL has no code= parameter", code=5)
-    if q["state"][0] != pending.get("state"):
-        raise FlowError(
-            "state mismatch vs pending login "
-            "(re-run 'login' and paste THIS run's callback URL)", code=5)
-    client_id = (q["client_id"][0] or pending.get("client_id")
-                 or getattr(args, "client_id", None) or DYNAMIC_CLIENT_ID)
-    tok = _exchange(http_fn, {"grant_type": "authorization_code",
-                              "code": code,
-                              "redirect_uri": pending.get("redirect_uri"),
-                              "client_id": client_id,
-                              "code_verifier": pending.get("code_verifier")})
-    creds = _creds_from_token(tok, client_id, now)
-    path = save_credentials(root, creds)
-    clear_pending(root)  # single-use: the code is consumed/dead after success
-    return _login_report(out, creds, client_id, path,
-                         prefix="manual-url exchange OK")
+    try:
+        callback = _callback_fields(url, pending, absolute=True)
+    except (ValueError, KeyError, AttributeError):
+        raise FlowError("callback did not match the pending OAuth transaction", code=5) from None
+    issued_at = pending.get("issued_at")
+    if type(issued_at) not in (int, float) or not 0 <= now - issued_at <= LOGIN_PENDING_TTL_SECONDS:
+        raise FlowError("pending OAuth transaction has expired", code=5)
+    return _complete_login(root, args, pending, callback, _login_prior(root),
+                           _require_login_validation(), http_fn, out, now)
+
+
+def _receive_login_callback(srv, args, authz, browser_fn, out, callback):
+    if args.no_browser:
+        out(f"open this URL manually:\n{authz['url']}")
+    else:
+        try:
+            opened = browser_fn(authz["url"])
+        except (OSError, webbrowser.Error):
+            opened = False
+        if not opened:
+            raise FlowError("ChatGPT authorization browser could not open", code=6)
+        out("browser opened for ChatGPT login")
+    deadline = time.monotonic() + args.wait
+    while not callback and time.monotonic() < deadline:
+        srv.handle_request()
+    if not callback:
+        code = 9 if getattr(args, "managed", False) else 5
+        raise FlowError("ChatGPT authorization wait timed out", code=code, reason_code="login_timeout")
+
+
+def _discard_expired_pending(root, out, now, *, quarantine=False):
+    with _refresh_lock(root):
+        if _storage_stat(pending_file(root)) is None:
+            raise FlowError("no OAuth transaction to discard", code=5)
+        pending = load_pending(root)
+        issued = pending.get("issued_at")
+        verifier = pending.get("code_verifier")
+        state = pending.get("state")
+        if (pending.get("schemaVersion") != "awx.chatgpt-oauth-pending.v1"
+                or type(issued) not in (int, float)
+                or not LOGIN_PENDING_TTL_SECONDS < now - issued < float("inf")
+                or not isinstance(verifier, str) or not 43 <= len(verifier) <= 128
+                or not isinstance(state, str) or not state
+                or not (_issued_client(pending.get("client_id")) or pending.get("client_id") == DYNAMIC_CLIENT_ID)):
+            raise FlowError("expiry of the owned OAuth transaction is unverified", code=5)
+        try:
+            redirect = urllib.parse.urlsplit(pending["redirect_uri"])
+            if (redirect.scheme != "http" or not redirect.port or redirect.netloc != f"127.0.0.1:{redirect.port}"
+                    or redirect.path != CALLBACK_PATH or redirect.query or redirect.fragment):
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            raise FlowError("pending OAuth transaction has an unrecognized callback", code=5) from None
+        path = pending_file(root)
+        original = _storage_stat(path)
+        elevated = quarantine and os.name == "nt" and _windows_pending_from_elevated_owner(path, cred_file(root))
+        if _save_gate_would_refuse(path) and not elevated:
+            raise FlowError("ownership of the pending OAuth transaction is unverified", code=5)
+        # Both legacy and current listeners bind before publishing this file.
+        # Keep the exclusive bind until the recognized expired record is removed.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as callback_port:
+            try:
+                if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                    callback_port.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                callback_port.bind(("127.0.0.1", redirect.port))
+            except OSError:
+                raise FlowError("pending OAuth callback listener may still be active", code=5) from None
+            if quarantine:
+                import uuid
+                if os.name != "nt" or _storage_stat(path) != original:
+                    raise FlowError("pending OAuth transaction cannot be quarantined safely", code=5)
+                protection = _windows_file_security(path)
+                destination = path.with_name(f"{path.stem}.expired-{uuid.uuid4().hex}{path.suffix}")
+                path.rename(destination)  # On Windows rename fails if the destination exists.
+                moved = _storage_stat(destination)
+                if (moved is None or not os.path.samestat(original, moved)
+                        or protection != _windows_file_security(destination)):
+                    raise FlowError("pending OAuth transaction quarantine could not be verified", code=5)
+            else:
+                path.unlink()
+    out("expired OAuth transaction quarantined" if quarantine else "expired OAuth transaction discarded")
+    return 0
 
 
 def cmd_login(args, http_fn=http, browser_fn=webbrowser.open, out=print, now=None):
-    now = time.time() if now is None else now
     root = Path(args.root)
+    managed = getattr(args, "managed", False)
+    quarantine = getattr(args, "quarantine_expired_pending", False)
+    if getattr(args, "discard_expired_pending", False) or quarantine:
+        if managed or getattr(args, "manual_url", None):
+            raise FlowError("unsupported pending-discard argument", code=5)
+        return _discard_expired_pending(root, out, time.time() if now is None else now, quarantine=quarantine)
+    # The writer must acquire the lock itself even when invoked outside Spring.
+    if managed:
+        with _refresh_lock(root):
+            return _run_login(root, args, http_fn, browser_fn, out, now)
+    return _run_login(root, args, http_fn, browser_fn, out, now)
+
+
+def _run_login(root, args, http_fn, browser_fn, out, now):
+    managed = getattr(args, "managed", False)
+    started_at = time.time() if now is None else now
     if getattr(args, "manual_url", None):
-        return _manual_exchange(args, http_fn, out, now)
-    got = {}
+        if managed:
+            raise FlowError("unsupported managed login argument", code=5)
+        return _manual_exchange(args, http_fn, out, started_at)
+    if managed and args.no_browser:
+        raise FlowError("unsupported managed login argument", code=5)
+    if not 0 < args.wait <= LOGIN_PENDING_TTL_SECONDS:
+        raise FlowError("OAuth listener wait is out of range", code=5)
+    if _storage_stat(pending_file(root)) is not None:
+        raise FlowError("an existing OAuth transaction needs operator attention", code=5)
+    jwt = _require_login_validation()
+    prior = _login_prior(root)
+    client_id = prior["client_id"] if prior is not None else args.client_id
+    if ((client_id is not None and not _issued_client(client_id))
+            or (prior is not None and args.client_id not in (None, client_id))):
+        raise FlowError("existing client registration did not match", code=5)
+    callback = {}
 
-    class H(httpd.BaseHTTPRequestHandler):
+    class Handler(httpd.BaseHTTPRequestHandler):
         def do_GET(self):
-            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            for k in ("code", "state", "error", "client_id"):
-                got[k] = q.get(k, [None])[0]
+            try:
+                callback.update(_callback_fields(self.path, pending))
+            except ValueError:
+                self.send_response(400)
+                self.end_headers()
+                return
             self.send_response(200)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
-            self.wfile.write(b"You can close this tab.")
+            self.wfile.write(b"Authorization response received. Return to the application to check the result.")
 
-        def log_message(self, *a):
+        def log_message(self, *args):
             pass
 
-    srv = httpd.HTTPServer(("127.0.0.1", args.port), H)
-    srv.timeout = 0.5
-    port = srv.server_address[1]
     try:
-        authz = build_authorize_url(root, port, client_id=args.client_id)
-        # Persist before the browser opens: if this listener times out or the
-        # port is unreachable, `login --manual-url <address-bar URL>` can still
-        # complete the same authorize request.
-        save_pending(root, {"schemaVersion": "awx.chatgpt-oauth-pending.v1",
-                            "state": authz["state"],
-                            "code_verifier": authz["verifier"],
-                            "redirect_uri": authz["redirect_uri"],
-                            "client_id": args.client_id or DYNAMIC_CLIENT_ID,
-                            "issued_at": now})
-        out(f"loopback listener: http://127.0.0.1:{port}{CALLBACK_PATH}")
-        if not args.no_browser:
-            browser_fn(authz["url"])
-            out("browser opened for ChatGPT login (one-time interactive step)")
-        else:
-            out(f"open this URL manually:\n{authz['url']}")
-        deadline = time.time() + args.wait
-        while "code" not in got and "error" not in got and time.time() < deadline:
-            srv.handle_request()
+        srv = httpd.HTTPServer(("127.0.0.1", args.port), Handler)
+    except OSError:
+        raise FlowError("OAuth loopback listener could not start", code=8) from None
+    srv.timeout = 0.5
+    saved_pending = False
+    keep_pending = False
+    try:
+        with srv:
+            authz = build_authorize_url(root, srv.server_address[1], client_id=client_id)
+            pending = {"schemaVersion": "awx.chatgpt-oauth-pending.v1", "state": authz["state"],
+                       "code_verifier": authz["verifier"], "nonce": authz["nonce"],
+                       "redirect_uri": authz["redirect_uri"], "client_id": client_id or DYNAMIC_CLIENT_ID,
+                       "issued_at": started_at}
+            # Managed login owns a live child and keeps the transaction in memory.
+            # An interrupted child cannot leave a file blocking subsequent requests.
+            if not managed:
+                with _refresh_lock(root):
+                    if _storage_stat(pending_file(root)) is not None:
+                        raise FlowError("an existing OAuth transaction needs operator attention", code=5)
+                    save_pending(root, pending)
+                    saved_pending = True
+            try:
+                _receive_login_callback(srv, args, authz, browser_fn, out, callback)
+            except FlowError as failure:
+                keep_pending = failure.reason_code == "login_timeout"
+                raise
+        return _complete_login(root, args, pending, callback, prior, jwt, http_fn, out, time.time() if now is None else now)
     finally:
-        srv.server_close()
-    if got.get("error"):
-        clear_pending(root)  # denied/error responses kill the pending request
-        raise FlowError(f"authorize error={got.get('error')}", code=5)
-    if not got.get("code"):
-        # Keep pending: the browser may still finish after the listener closes;
-        # --manual-url is the documented recovery path.
-        raise FlowError(f"no code within {args.wait}s "
-                        f"(paste the browser address-bar URL via "
-                        f"'login --manual-url' to finish this login)", code=5)
-    if got.get("state") != authz["state"]:
-        raise FlowError("state mismatch on callback", code=5)
-    client_id = got.get("client_id") or args.client_id or DYNAMIC_CLIENT_ID
-    tok = _exchange(http_fn, {"grant_type": "authorization_code",
-                              "code": got["code"],
-                              "redirect_uri": authz["redirect_uri"],
-                              "client_id": client_id,
-                              "code_verifier": authz["verifier"]})
-    creds = _creds_from_token(tok, client_id, now)
-    path = save_credentials(root, creds)
-    clear_pending(root)
-    return _login_report(out, creds, client_id, path)
+        if saved_pending and not keep_pending:
+            with _refresh_lock(root):
+                try:
+                    owned = load_pending(root) == pending
+                except FlowError:
+                    owned = False
+                if owned:
+                    clear_pending(root)
 
 
 def _connection_status_from_files(root, now, buffer_seconds):
@@ -995,11 +1219,32 @@ def _connection_status_from_files(root, now, buffer_seconds):
     return build_connection_status(observation), 0
 
 
+def cmd_store_stamp(args, out=print):
+    """Private launcher IPC. Observe metadata without opening credential contents."""
+    try:
+        info = _storage_stat(cred_file(Path(args.root)))
+    except OSError:
+        return 1
+    if info is None:
+        out("missing")
+        return 0
+    if info.st_ino <= 0:
+        return 1
+    encoded = json.dumps(_storage_identity(info), separators=(",", ":")).encode("ascii")
+    out("v1:" + hashlib.sha256(encoded).hexdigest())
+    return 0
+
+
 def cmd_status(args, out=print, now=None):
     now = time.time() if now is None else now
     root = Path(args.root)
     if getattr(args, "json_output", False):
         snapshot, code = _connection_status_from_files(root, now, getattr(args, "buffer", REFRESH_BUFFER_SECONDS))
+        try:
+            _require_login_validation()
+            snapshot["loginValidationAvailable"] = True
+        except FlowError:
+            snapshot["loginValidationAvailable"] = False
         out(json.dumps(snapshot, ensure_ascii=False, sort_keys=True))
         return code
     path = cred_file(root)
@@ -1105,6 +1350,10 @@ def cmd_sync_models(args, http_fn=http, out=print, now=None):
     now = time.time() if now is None else now
     root = Path(args.root)
     creds = valid_token(root, http_fn, now, args.buffer)
+    return _sync_model_catalog(root, creds, http_fn, out)
+
+
+def _sync_model_catalog(root, creds, http_fn, out):
     st, _, body = http_fn("GET", f"{API_BASE}/models",
                           headers={"Authorization": f"Bearer {creds['access_token']}"})
     if st != 200 or not isinstance(body, dict):
@@ -1112,6 +1361,8 @@ def cmd_sync_models(args, http_fn=http, out=print, now=None):
                         f"{scrub(body, secret_values=[creds.get(k) for k in SECRET_KEYS])}", code=5)
     # OAuth path returns models[] (not data[] like the API-key shape).
     rows = body.get("models", body.get("data", []))
+    if not isinstance(rows, list):
+        raise FlowError("unexpected model catalog shape", code=5)
     slugs = [m.get("slug") or m.get("id") for m in rows if isinstance(m, dict)]
     fetched = datetime.now(timezone.utc).isoformat()
     doc = {"schemaVersion": "awx.chatgpt-oauth-models.v1",
@@ -1193,6 +1444,14 @@ def build_parser():
     lp.add_argument("--client-id", default=None,
                     help="re-use an issued client_id (skips dynamic registration)")
     lp.add_argument("--no-browser", action="store_true")
+    lp.add_argument("--managed", action="store_true", help=argparse.SUPPRESS)
+    pending_action = lp.add_mutually_exclusive_group()
+    pending_action.add_argument("--discard-expired-pending", action="store_true",
+                    help="discard a recognized expired pending login; preserves saved credentials")
+    pending_action.add_argument("--quarantine-expired-pending", action="store_true",
+                    help="quarantine a recognized expired Windows pending login without changing its ACL")
+    lp.add_argument("--sync-models", action="store_true",
+                    help="sync the signed-in account's model catalog after browser login")
     lp.add_argument("--manual-url", default=None,
                     help="skip the listener: paste the browser address-bar "
                          "callback URL (code+state) to finish a pending login")
@@ -1201,6 +1460,7 @@ def build_parser():
     sp.add_argument("--json", action="store_true", dest="json_output",
                     help="allowlisted metadata only; owner/admission remain unknown")
     sp.set_defaults(fn=cmd_status)
+    sub.add_parser("store-stamp").set_defaults(fn=cmd_store_stamp)
     sub.add_parser("refresh").set_defaults(fn=cmd_refresh)
     sub.add_parser("get-token").set_defaults(fn=cmd_get_token)
     wp = sub.add_parser("watch-token")

@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const source = fs.readFileSync('main/resources/static/js/chat.js', 'utf8');
 let now = Date.parse('Wed, 23 Sep 2026 12:00:00 GMT');
 let sent = 0, inspected = 0, health = 0, focused = '', reloaded = 0;
+let openedDrawer;
 const timers = [];
 function element() {
   return { dataset: {}, children: [], textContent: '', disabled: false, isConnected: true,
@@ -15,8 +16,9 @@ function element() {
 const input = Object.assign(element(), { id: 'input', value: 'preserved question' });
 const model = Object.assign(element(), { id: 'model' });
 const search = Object.assign(element(), { id: 'search' });
+const historyPanel = Object.assign(element(), { id: 'historyPanel' });
 const context = vm.createContext({
-  document: { getElementById: () => null, createElement: element },
+  document: { getElementById: id => id === 'historyPanel' ? historyPanel : null, createElement: element },
   Date: class extends Date { static now() { return now; } },
   window: { setTimeout(fn) { timers.push(fn); }, clearTimeout() {}, location: { reload() { reloaded++; } } },
   CHAT_UI_HEARTBEAT_API: '/api/chat/ui-heartbeat', AbortController,
@@ -26,6 +28,7 @@ const context = vm.createContext({
   sessionStorage: { setItem() {} }, setMessageContent() {},
   strictBackendSessionId: value => Number.isSafeInteger(value) && value > 0 ? value : null,
   async sendMessage() { sent++; }, async selectSessionCandidate(id) { inspected = id; },
+  openChatDrawer(drawer) { openedDrawer = drawer; },
   async refreshSessionList() { inspected = -1; }, async refreshDebugHeartbeat() { health++; }
 });
 vm.runInContext('const pendingAttachments = [];', context);
@@ -129,10 +132,41 @@ function notice(meta, recovery = { draftText: 'preserved question', sessionId: 5
   assert.match(context.assistant.children.at(-1).children.at(-1).textContent, /서버 연결 응답/);
   check('saturation checks service without generation', () => { assert.equal(health, 1); assert.equal(sent, 1); });
   await notice(classify('idempotency_duplicate', 409)).click();
-  check('duplicate checks existing session without generation', () => { assert.equal(inspected, 5); assert.equal(sent, 1); });
+  check('duplicate checks existing session without generation', () => {
+    assert.equal(openedDrawer, historyPanel); assert.equal(inspected, 5); assert.equal(sent, 1);
+  });
   const ambiguous = notice(classify('rate_limited'));
   await ambiguous.click();
   check('uncertain execution cannot regenerate', () => assert.equal(sent, 1));
+
+  const gateway = classify('', 502, {
+    contentType: 'text/html',
+    boundedText: '<p>private fixture gateway body</p>',
+    retryAfter: '5'
+  });
+  check('HTTP 502 reports uncertain submission', () => {
+    assert.equal(gateway.failureKind, 'gateway_unavailable');
+    assert.equal(gateway.status, 502);
+    assert.equal(gateway.serverCode, null);
+    assert.equal(gateway.retryable, false);
+    assert.equal(gateway.nextAction, 'check_run');
+    assert.equal(gateway.retryAt, undefined);
+    context.gateway = gateway;
+    const message = vm.runInContext('chatFailureMessage(gateway)', context);
+    assert.match(message, /접수 여부를 확인할 수 없습니다/);
+    assert(!message.includes('private fixture gateway body'));
+  });
+  const gatewayAction = notice(gateway);
+  assert.equal(gatewayAction.textContent, '기존 실행 확인');
+  openedDrawer = null;
+  inspected = 0;
+  await gatewayAction.click();
+  check('HTTP 502 checks history without resubmitting', () => {
+    assert.equal(openedDrawer, historyPanel);
+    assert.equal(inspected, 5);
+    assert.equal(sent, 1);
+    assert.equal(input.value, 'preserved question');
+  });
   await notice(classify('csrf_invalid', 403)).click();
   check('CSRF recovery refreshes session', () => assert.equal(reloaded, 1));
   console.log('chat admission recovery: ' + checks + ' checks passed');

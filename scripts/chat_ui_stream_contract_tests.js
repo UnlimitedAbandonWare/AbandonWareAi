@@ -52,6 +52,9 @@ function fakeElement(id) {
     id,
     dataset: {},
     __textContentAggregates: true,
+    get childNodes() {
+      return ownText ? [{ nodeType: 3, nodeValue: ownText }, ...this.children] : this.children;
+    },
     get textContent() {
       return ownText + this.children.map((child) => String(child?.textContent ?? '')).join('');
     },
@@ -640,7 +643,8 @@ const context = {
       return fakeElement(tag);
     },
     createTextNode(text) {
-      return { nodeType: 3, textContent: String(text ?? '') };
+      const value = String(text ?? '');
+      return { nodeType: 3, nodeValue: value, textContent: value };
     },
     dispatchEvent(event) {
       dispatchedEvents.push(event);
@@ -1178,7 +1182,7 @@ context.window.fetch = async (url, options = {}) => {
                 if (readCount === 1) {
                   return {
                     done: false,
-                    value: new TextEncoder().encode('event: final\ndata: {"type":"final","answerMode":"header_final","evidence":[]}\n\n')
+                    value: new TextEncoder().encode('event: final\ndata: {"type":"final","data":"header-only session answer","answerMode":"header_final","evidence":[]}\n\n')
                   };
                 }
                 return { done: true };
@@ -1568,20 +1572,22 @@ const compactDiagnosticsSummaryRule = compactDecisionStylesStart >= 0
   ? cssRuleAfter(stylesheet, compactDecisionStylesStart, '#diagnosticsSummary {')
   : '';
 const chatRegionIndex = template.indexOf('<section class="chat-area-wrapper"');
-const historyRegionIndex = template.indexOf('<details class="conversation-sidebar"');
+const historyRegionIndex = template.indexOf('<dialog id="historyPanel"');
 assert(
-  historyRegionIndex >= 0 && chatRegionIndex > historyRegionIndex,
-  `collapsible history must precede the chat workspace: history=${historyRegionIndex} chat=${chatRegionIndex}`
+  historyRegionIndex >= 0 && chatRegionIndex > historyRegionIndex &&
+    /<button id="historyTrigger"[^>]*aria-haspopup="dialog"[^>]*aria-controls="historyPanel"/.test(template) &&
+    /<dialog id="historyPanel"[^>]*aria-labelledby="chatHistoryTitle"/.test(template),
+  `accessible history dialog must precede the chat workspace: history=${historyRegionIndex} chat=${chatRegionIndex}`
 );
 assert(
-  template.includes('<details class="admin-tools"') &&
-    template.includes('<summary>고급 도구 (선택)</summary>') &&
-    template.includes('<details class="response-settings"') &&
+  /<details class="admin-tools workspace-menu"/.test(template) &&
+    /<summary[^>]+aria-label="더보기"/.test(template) &&
+    /<section class="model-strategy"[^>]+data-testid="chat-response-settings"/.test(template) &&
     template.includes('id="responseSettingsSummary"') &&
     template.includes('<details class="diagnostics-disclosure"') &&
     template.includes('id="diagnosticsSummary"') &&
     template.includes('id="chatEmptyState"'),
-  'chat console must use named native disclosures and a chat-local empty state'
+  'chat console must provide a named menu, response controls, Diagnostics and a local empty state'
 );
 assert(
   /<summary id="diagnosticsSummaryControl" aria-label="Diagnostics: Checking signals"><span>Diagnostics<\/span><span id="diagnosticsSummary"/.test(template),
@@ -1958,7 +1964,7 @@ const citedQuality = JSON.parse(vm.runInContext(
   context
 ));
 assert(citedQuality.code === 'citation-backed', 'cited evidence must be visibly classified');
-assert(citedQuality.visibleLabel === '인용 확인됨', 'cited evidence must use the approved visible label');
+assert(citedQuality.visibleLabel === '본문 인용 연결', 'matched markers describe linkage only');
 
 const partialQuality = JSON.parse(vm.runInContext(
   "JSON.stringify(presentEvidenceQuality({ citationState: 'partially-cited', evidenceCount: 2 }))",
@@ -2866,7 +2872,7 @@ assert(
       elements.get('sendBtn').textContent === '↑' &&
       elements.get('sendBtn').disabled === true &&
       elements.get('stopBtn').getAttribute('aria-label') === '답변 중지' &&
-      elements.get('stopBtn').textContent === '중지' &&
+      elements.get('stopBtn').textContent === '■' &&
       elements.get('stopBtn').hidden === true &&
       elements.get('stopBtn').style.display === 'none',
   `initial composer state should hide inactive stop control without enabling blank sends: busy=${elements.get('chatWindow').getAttribute('aria-busy')} send=${elements.get('sendBtn').getAttribute('aria-label')}/${elements.get('sendBtn').textContent}/${elements.get('sendBtn').disabled} stop=${elements.get('stopBtn').getAttribute('aria-label')}/${elements.get('stopBtn').textContent}/${elements.get('stopBtn').hidden}/${elements.get('stopBtn').style.display}`
@@ -3071,7 +3077,7 @@ elements.get('searchModeSelect').value = 'AUTO';
 elements.get('useRagToggle').checked = false;
 vm.runInContext('syncControlStatus({ persist: false });', context);
 assert(
-  elements.get('responseSettingsSummary').textContent === '요청 모델 local | 선택 방식 strict | 전략 자동 | 검색 AUTO | RAG OFF',
+  elements.get('responseSettingsSummary').textContent === '이번 요청 우선 · 역할/Focus 설정 별도 | 요청 모델 local | 선택 방식 strict | 전략 자동 | 검색 AUTO | RAG OFF',
   `response settings summary should reflect the fixture controls: ${elements.get('responseSettingsSummary').textContent}`
 );
 elements.get('modelSelect').value = 'qwen3:30b';
@@ -4312,10 +4318,11 @@ vm.runInContext(`
   }, globalThis.__assistantBubble);
 `, context);
 assert(
-  chatWindow.children.length === evidenceChildrenBefore + 1,
-  'stream evidence event did not append an evidence rail'
+  chatWindow.children.length === evidenceChildrenBefore &&
+    assistantBubble.children.filter((child) => child.dataset?.role === 'evidence').length === 1,
+  'the stream must attach exactly one evidence rail to its owning answer'
 );
-const evidenceRail = chatWindow.children[chatWindow.children.length - 1];
+const evidenceRail = assistantBubble.children.find((child) => child.dataset?.role === 'evidence');
 assert(
   evidenceRail.dataset.role === 'evidence' &&
     evidenceRail.dataset.count === '2' &&
@@ -4323,8 +4330,8 @@ assert(
   `stream evidence rail should expose count and aria metadata: ${JSON.stringify(evidenceRail.dataset)} / ${evidenceRail.getAttribute('aria-label')}`
 );
 assert(
-  chatWindow.scrollTop === assistantBubble.offsetTop - 8,
-  `stream evidence rail should keep latest rendered answer visible with padding: scrollTop=${chatWindow.scrollTop} assistantOffset=${assistantBubble.offsetTop}`
+  chatWindow.scrollTop === chatWindow.scrollHeight,
+  `a pinned viewport should follow the stream evidence to the latest content: scrollTop=${chatWindow.scrollTop}`
 );
 const evidenceList = evidenceRail.children.find((child) => child.className === 'evidence-list');
 assert(
@@ -4339,7 +4346,6 @@ assert(
 const metadataOnlyAssistantBubble = fakeElement('assistant-metadata-only-evidence');
 metadataOnlyAssistantBubble.parentElement = chatWindow;
 context.__metadataOnlyAssistantBubble = metadataOnlyAssistantBubble;
-const metadataOnlyChildrenBefore = chatWindow.children.length;
 vm.runInContext(`
   renderChatEvent({
     type: 'evidence',
@@ -4349,13 +4355,12 @@ vm.runInContext(`
     ]
   }, globalThis.__metadataOnlyAssistantBubble);
 `, context);
-const metadataOnlyRail = chatWindow.children
-  .slice(metadataOnlyChildrenBefore)
+const metadataOnlyRail = metadataOnlyAssistantBubble.children
   .find((child) => child.dataset?.role === 'evidence');
 const metadataOnlyRailText = nodeText(metadataOnlyRail);
 assert(
   metadataOnlyRail?.dataset?.count === '0' &&
-    metadataOnlyRailText.includes('No external evidence') &&
+    metadataOnlyRailText.includes('외부 검색 근거 없음') &&
     !metadataOnlyRailText.includes('metadata only') &&
     !metadataOnlyRailText.includes('[url]') &&
     !metadataOnlyRailText.includes('source:[url]'),
@@ -4365,7 +4370,6 @@ assert(
 const markerUrlEvidenceAssistantBubble = fakeElement('assistant-marker-url-evidence');
 markerUrlEvidenceAssistantBubble.parentElement = chatWindow;
 context.__markerUrlEvidenceAssistantBubble = markerUrlEvidenceAssistantBubble;
-const markerUrlEvidenceChildrenBefore = chatWindow.children.length;
 vm.runInContext(`
   renderChatEvent({
     type: 'evidence',
@@ -4379,8 +4383,7 @@ vm.runInContext(`
     ]
   }, globalThis.__markerUrlEvidenceAssistantBubble);
 `, context);
-const markerUrlEvidenceRail = chatWindow.children
-  .slice(markerUrlEvidenceChildrenBefore)
+const markerUrlEvidenceRail = markerUrlEvidenceAssistantBubble.children
   .find((child) => child.dataset?.role === 'evidence');
 const markerUrlEvidenceText = nodeText(markerUrlEvidenceRail);
 const markerUrlEvidenceChip = markerUrlEvidenceRail?.children
@@ -4397,8 +4400,8 @@ assert(
     ) &&
     markerUrlEvidenceChip?.title.includes('W1') &&
     !markerUrlEvidenceRail?.dataset?.context &&
-    !markerUrlEvidenceRail?.getAttribute('aria-label')?.includes('no external evidence') &&
-    !markerUrlEvidenceText.includes('No external evidence'),
+    !markerUrlEvidenceRail?.getAttribute('aria-label')?.includes('외부 검색 근거 없음') &&
+    !markerUrlEvidenceText.includes('외부 검색 근거 없음'),
   `marker + source URL evidence should render as citable external evidence, not collapse to zero or a no-evidence context: count=${markerUrlEvidenceRail?.dataset?.count} context=${markerUrlEvidenceRail?.dataset?.context} aria=${markerUrlEvidenceRail?.getAttribute('aria-label')} text=${markerUrlEvidenceText} title=${markerUrlEvidenceChip?.title}`
 );
 
@@ -4406,10 +4409,10 @@ const citedMarkerEvidenceAssistantBubble = fakeElement('assistant-cited-marker-e
 citedMarkerEvidenceAssistantBubble.textContent = 'tool type: web_search [W5]';
 citedMarkerEvidenceAssistantBubble.parentElement = chatWindow;
 context.__citedMarkerEvidenceAssistantBubble = citedMarkerEvidenceAssistantBubble;
-const citedMarkerEvidenceChildrenBefore = chatWindow.children.length;
 vm.runInContext(`
   renderChatEvent({
     type: 'final',
+    data: globalThis.__citedMarkerEvidenceAssistantBubble.textContent,
     modelUsed: 'qwen3:8b',
     answerMode: 'rag',
     evidence: [
@@ -4421,8 +4424,7 @@ vm.runInContext(`
     ]
   }, globalThis.__citedMarkerEvidenceAssistantBubble);
 `, context);
-const citedMarkerEvidenceRail = chatWindow.children
-  .slice(citedMarkerEvidenceChildrenBefore)
+const citedMarkerEvidenceRail = citedMarkerEvidenceAssistantBubble.children
   .find((child) => child.dataset?.role === 'evidence');
 const citedMarkerEvidenceChip = citedMarkerEvidenceRail?.children
   ?.find((child) => child.className === 'evidence-list')
@@ -4437,7 +4439,6 @@ assert(
 const finalUnavailableAssistantBubble = fakeElement('assistant-final-external-unavailable');
 finalUnavailableAssistantBubble.parentElement = chatWindow;
 context.__finalUnavailableAssistantBubble = finalUnavailableAssistantBubble;
-const finalUnavailableChildrenBefore = chatWindow.children.length;
 vm.runInContext(`
   renderChatEvent({
     type: 'final',
@@ -4448,8 +4449,7 @@ vm.runInContext(`
     evidence: []
   }, globalThis.__finalUnavailableAssistantBubble);
 `, context);
-const finalUnavailableRail = chatWindow.children
-  .slice(finalUnavailableChildrenBefore)
+const finalUnavailableRail = finalUnavailableAssistantBubble.children
   .find((child) => child.dataset?.role === 'evidence');
 const finalUnavailableBadge = finalUnavailableRail?.children
   ?.find((child) => child.dataset?.role === 'evidence-quality');
@@ -4478,7 +4478,6 @@ assert(
 const evidenceEventAuthorityAssistantBubble = fakeElement('assistant-evidence-event-authority');
 evidenceEventAuthorityAssistantBubble.parentElement = chatWindow;
 context.__evidenceEventAuthorityAssistantBubble = evidenceEventAuthorityAssistantBubble;
-const evidenceEventAuthorityChildrenBefore = chatWindow.children.length;
 vm.runInContext(`
   renderChatEvent({
     type: 'evidence',
@@ -4486,8 +4485,7 @@ vm.runInContext(`
     evidence: [{ title: 'Unmarked local memo', source: 'local' }]
   }, globalThis.__evidenceEventAuthorityAssistantBubble);
 `, context);
-const evidenceEventAuthorityRail = chatWindow.children
-  .slice(evidenceEventAuthorityChildrenBefore)
+const evidenceEventAuthorityRail = evidenceEventAuthorityAssistantBubble.children
   .find((child) => child.dataset?.role === 'evidence');
 assert(
   evidenceEventAuthorityRail?.dataset?.evidenceQuality === 'not-observed' &&
@@ -4497,7 +4495,7 @@ assert(
 
 const lateEmptyEvidenceTarget = fakeElement('late-empty-evidence-target');
 context.__lateEmptyEvidenceTarget = lateEmptyEvidenceTarget;
-const lateEmptyPreserved = vm.runInContext(`
+const lateEmptyReplaced = vm.runInContext(`
   (() => {
     const populated = renderEvidenceRail(
       [{ title: 'Persisted evidence', source: 'local' }],
@@ -4506,14 +4504,15 @@ const lateEmptyPreserved = vm.runInContext(`
     );
     populated.matches = (selector) => selector === '.evidence-rail[data-role="evidence"]';
     const afterEmpty = renderEvidenceRail([], globalThis.__lateEmptyEvidenceTarget, {});
-    return populated === afterEmpty;
+    return populated !== afterEmpty;
   })()
 `, context);
 assert(
-  lateEmptyPreserved &&
+  lateEmptyReplaced &&
     lateEmptyEvidenceTarget.children.filter((child) => child.dataset?.role === 'evidence').length === 1 &&
-    lateEmptyEvidenceTarget.children[0]?.dataset?.count === '1',
-  `late empty evidence must preserve the populated mounted rail: preserved=${lateEmptyPreserved} rails=${lateEmptyEvidenceTarget.children.map((child) => JSON.stringify(child.dataset)).join('|')}`
+    lateEmptyEvidenceTarget.children[0]?.dataset?.count === '0' &&
+    lateEmptyEvidenceTarget.children[0]?.dataset?.explicitEmpty === 'true',
+  `explicit empty evidence must revoke the owning rail: replaced=${lateEmptyReplaced} rails=${lateEmptyEvidenceTarget.children.map((child) => JSON.stringify(child.dataset)).join('|')}`
 );
 
 const officialChangelogAnswerOrderAssistantBubble = fakeElement('assistant-official-changelog-answer-order');
@@ -4525,10 +4524,10 @@ officialChangelogAnswerOrderAssistantBubble.textContent = [
 ].join(' ');
 officialChangelogAnswerOrderAssistantBubble.parentElement = chatWindow;
 context.__officialChangelogAnswerOrderAssistantBubble = officialChangelogAnswerOrderAssistantBubble;
-const officialChangelogAnswerOrderChildrenBefore = chatWindow.children.length;
 vm.runInContext(`
   renderChatEvent({
     type: 'final',
+    data: globalThis.__officialChangelogAnswerOrderAssistantBubble.textContent,
     modelUsed: 'qwen3:8b',
     answerMode: 'rag',
     evidence: [
@@ -4540,8 +4539,7 @@ vm.runInContext(`
     ]
   }, globalThis.__officialChangelogAnswerOrderAssistantBubble);
 `, context);
-const officialChangelogAnswerOrderRail = chatWindow.children
-  .slice(officialChangelogAnswerOrderChildrenBefore)
+const officialChangelogAnswerOrderRail = officialChangelogAnswerOrderAssistantBubble.children
   .find((child) => child.dataset?.role === 'evidence');
 const officialChangelogAnswerOrderTitles = officialChangelogAnswerOrderRail?.children
   ?.find((child) => child.className === 'evidence-list')
@@ -4564,7 +4562,6 @@ streamedOfficialChangelogOrderAssistantBubble.textContent = [
 ].join(' ');
 streamedOfficialChangelogOrderAssistantBubble.parentElement = chatWindow;
 context.__streamedOfficialChangelogOrderAssistantBubble = streamedOfficialChangelogOrderAssistantBubble;
-const streamedOfficialChangelogOrderChildrenBefore = chatWindow.children.length;
 vm.runInContext(`
   renderChatEvent({
     type: 'evidence',
@@ -4580,11 +4577,10 @@ vm.runInContext(`
     type: 'final',
     modelUsed: 'qwen3:8b',
     answerMode: 'rag',
-    evidence: []
+    data: globalThis.__streamedOfficialChangelogOrderAssistantBubble.textContent
   }, globalThis.__streamedOfficialChangelogOrderAssistantBubble);
 `, context);
-const streamedOfficialChangelogOrderRail = chatWindow.children
-  .slice(streamedOfficialChangelogOrderChildrenBefore)
+const streamedOfficialChangelogOrderRail = streamedOfficialChangelogOrderAssistantBubble.children
   .filter((child) => child.dataset?.role === 'evidence')
   .at(-1);
 const streamedOfficialChangelogOrderTitles = streamedOfficialChangelogOrderRail?.children
@@ -4596,13 +4592,12 @@ assert(
     streamedOfficialChangelogOrderTitles[1]?.includes('help.openai.com') &&
     streamedOfficialChangelogOrderTitles[2]?.includes('developers.openai.com') &&
     !streamedOfficialChangelogOrderTitles.slice(0, 3).some((title) => title.includes('github.com')),
-  `streamed evidence rail should be reordered from final answer text even when final evidence payload is empty: titles=${streamedOfficialChangelogOrderTitles.join('|')}`
+  `omitted final evidence should preserve and reorder the owning answer evidence: titles=${streamedOfficialChangelogOrderTitles.join('|')}`
 );
 
 const tokenStreamOfficialChangelogOrderAssistantBubble = fakeElement('assistant-token-stream-official-changelog-order');
 tokenStreamOfficialChangelogOrderAssistantBubble.parentElement = chatWindow;
 context.__tokenStreamOfficialChangelogOrderAssistantBubble = tokenStreamOfficialChangelogOrderAssistantBubble;
-const tokenStreamOfficialChangelogOrderChildrenBefore = chatWindow.children.length;
 vm.runInContext(`
   renderChatEvent({
     type: 'evidence',
@@ -4619,8 +4614,7 @@ vm.runInContext(`
     data: 'official changelog evidence summary https://platform.openai.com/docs/changelog https://help.openai.com/en/articles/6825453-chatgpt-release-notes https://developers.openai.com/codex/changelog'
   }, globalThis.__tokenStreamOfficialChangelogOrderAssistantBubble);
 `, context);
-const tokenStreamOfficialChangelogOrderRail = chatWindow.children
-  .slice(tokenStreamOfficialChangelogOrderChildrenBefore)
+const tokenStreamOfficialChangelogOrderRail = tokenStreamOfficialChangelogOrderAssistantBubble.children
   .filter((child) => child.dataset?.role === 'evidence')
   .at(-1);
 const tokenStreamOfficialChangelogOrderTitles = tokenStreamOfficialChangelogOrderRail?.children
@@ -4638,7 +4632,6 @@ assert(
 const evidenceAfterTokenOfficialChangelogOrderAssistantBubble = fakeElement('assistant-evidence-after-token-official-changelog-order');
 evidenceAfterTokenOfficialChangelogOrderAssistantBubble.parentElement = chatWindow;
 context.__evidenceAfterTokenOfficialChangelogOrderAssistantBubble = evidenceAfterTokenOfficialChangelogOrderAssistantBubble;
-const evidenceAfterTokenOfficialChangelogOrderChildrenBefore = chatWindow.children.length;
 vm.runInContext(`
   renderChatEvent({
     type: 'token',
@@ -4655,8 +4648,7 @@ vm.runInContext(`
     ]
   }, globalThis.__evidenceAfterTokenOfficialChangelogOrderAssistantBubble);
 `, context);
-const evidenceAfterTokenOfficialChangelogOrderRail = chatWindow.children
-  .slice(evidenceAfterTokenOfficialChangelogOrderChildrenBefore)
+const evidenceAfterTokenOfficialChangelogOrderRail = evidenceAfterTokenOfficialChangelogOrderAssistantBubble.children
   .filter((child) => child.dataset?.role === 'evidence')
   .at(-1);
 const evidenceAfterTokenOfficialChangelogOrderTitles = evidenceAfterTokenOfficialChangelogOrderRail?.children
@@ -4675,10 +4667,10 @@ const uncitedSearchEvidenceAssistantBubble = fakeElement('assistant-uncited-sear
 uncitedSearchEvidenceAssistantBubble.textContent = '프로젝트-local 근거가 없어 evidence_needed로 분류합니다.';
 uncitedSearchEvidenceAssistantBubble.parentElement = chatWindow;
 context.__uncitedSearchEvidenceAssistantBubble = uncitedSearchEvidenceAssistantBubble;
-const uncitedSearchEvidenceChildrenBefore = chatWindow.children.length;
 vm.runInContext(`
   renderChatEvent({
     type: 'final',
+    data: globalThis.__uncitedSearchEvidenceAssistantBubble.textContent,
     modelUsed: 'qwen3:8b',
     answerMode: 'rag',
     evidence: [
@@ -4687,8 +4679,7 @@ vm.runInContext(`
     ]
   }, globalThis.__uncitedSearchEvidenceAssistantBubble);
 `, context);
-const uncitedSearchEvidenceRail = chatWindow.children
-  .slice(uncitedSearchEvidenceChildrenBefore)
+const uncitedSearchEvidenceRail = uncitedSearchEvidenceAssistantBubble.children
   .find((child) => child.dataset?.role === 'evidence');
 const uncitedSearchEvidenceText = nodeText(uncitedSearchEvidenceRail);
 assert(
@@ -4698,35 +4689,52 @@ assert(
   `uncited searched evidence should be explicitly labeled so rejected web results are not mistaken for answer support: dataset=${JSON.stringify(uncitedSearchEvidenceRail?.dataset)} aria=${uncitedSearchEvidenceRail?.getAttribute('aria-label')} text=${uncitedSearchEvidenceText}`
 );
 
+const lateCitationAssistant = fakeElement('assistant-late-citation');
+lateCitationAssistant.parentElement = chatWindow;
+context.__lateCitationAssistant = lateCitationAssistant;
+vm.runInContext(`
+  renderChatEvent({
+    type: 'final',
+    data: 'A supported comparison with details. '.repeat(8) + 'The reference confirms the final point [W1].',
+    modelUsed: 'qwen3:8b',
+    answerMode: 'rag',
+    evidence: [{ marker: 'W1', source: 'https://docs.example.test/comparison', rank: 1 }]
+  }, globalThis.__lateCitationAssistant);
+`, context);
+const lateCitationRail = lateCitationAssistant.children.find(child => child.dataset?.role === 'evidence');
+assert(
+  lateCitationAssistant.dataset.ariaText.length === 240 && lateCitationRail?.dataset?.citationState === 'cited',
+  'a citation past the accessibility preview must still be marked as cited in the final evidence rail'
+);
+
 const localFallbackAssistantBubble = fakeElement('assistant-local-fallback');
 localFallbackAssistantBubble.textContent = 'local fallback answer';
 localFallbackAssistantBubble.parentElement = chatWindow;
 context.__localFallbackAssistantBubble = localFallbackAssistantBubble;
-const localFallbackChildrenBefore = chatWindow.children.length;
 vm.runInContext(`
   renderChatEvent({
     type: 'final',
+    data: globalThis.__localFallbackAssistantBubble.textContent,
     sessionId: 124,
     modelUsed: 'qwen3:8b:fallback:local-lite',
     answerMode: 'FALLBACK_LOCAL',
     evidence: []
   }, globalThis.__localFallbackAssistantBubble);
 `, context);
-const localFallbackRail = chatWindow.children
-  .slice(localFallbackChildrenBefore)
+const localFallbackRail = localFallbackAssistantBubble.children
   .find((child) => child.dataset?.role === 'evidence' && child.dataset?.count === '0');
 assert(
   localFallbackRail,
   `local fallback final should still expose a count-only evidence rail: ${chatWindow.children
-    .slice(localFallbackChildrenBefore)
+    .filter((child) => child === localFallbackAssistantBubble)
     .map((child) => JSON.stringify(child.dataset))
     .join('|')}`
 );
 const localFallbackRailText = nodeText(localFallbackRail);
 assert(
-  localFallbackRailText.includes('Local fallback - no external evidence') &&
+  localFallbackRailText.includes('로컬 안전 응답 · 외부 검색 근거 없음') &&
     !localFallbackRailText.includes('No evidence metadata') &&
-    localFallbackRail.getAttribute('aria-label')?.includes('local fallback'),
+    localFallbackRail.getAttribute('aria-label')?.includes('로컬 안전 응답'),
   `local fallback empty evidence rail should not look like missing evidence metadata: ${localFallbackRailText} / ${localFallbackRail.getAttribute('aria-label')}`
 );
 
@@ -4734,31 +4742,30 @@ const historyFallbackAssistantBubble = fakeElement('assistant-history-fallback')
 historyFallbackAssistantBubble.textContent = 'recent history answer';
 historyFallbackAssistantBubble.parentElement = chatWindow;
 context.__historyFallbackAssistantBubble = historyFallbackAssistantBubble;
-const historyFallbackChildrenBefore = chatWindow.children.length;
 vm.runInContext(`
   renderChatEvent({
     type: 'final',
+    data: globalThis.__historyFallbackAssistantBubble.textContent,
     sessionId: 125,
     modelUsed: 'history:fallback:recent',
     answerMode: 'FALLBACK',
     evidence: []
   }, globalThis.__historyFallbackAssistantBubble);
 `, context);
-const historyFallbackRail = chatWindow.children
-  .slice(historyFallbackChildrenBefore)
+const historyFallbackRail = historyFallbackAssistantBubble.children
   .find((child) => child.dataset?.role === 'evidence' && child.dataset?.count === '0');
 assert(
   historyFallbackRail,
   `history fallback final should still expose a count-only evidence rail: ${chatWindow.children
-    .slice(historyFallbackChildrenBefore)
+    .filter((child) => child === historyFallbackAssistantBubble)
     .map((child) => JSON.stringify(child.dataset))
     .join('|')}`
 );
 const historyFallbackRailText = nodeText(historyFallbackRail);
 assert(
-  historyFallbackRailText.includes('Recent history - no external evidence') &&
+  historyFallbackRailText.includes('최근 대화 기록 기반 · 외부 검색 근거 없음') &&
     !historyFallbackRailText.includes('No evidence metadata') &&
-    historyFallbackRail.getAttribute('aria-label')?.includes('recent history'),
+    historyFallbackRail.getAttribute('aria-label')?.includes('최근 대화 기록'),
   `history fallback empty evidence rail should not look like missing evidence metadata: ${historyFallbackRailText} / ${historyFallbackRail.getAttribute('aria-label')}`
 );
 
@@ -4766,49 +4773,51 @@ const genericEmptyEvidenceAssistantBubble = fakeElement('assistant-generic-empty
 genericEmptyEvidenceAssistantBubble.textContent = 'model answer without external evidence';
 genericEmptyEvidenceAssistantBubble.parentElement = chatWindow;
 context.__genericEmptyEvidenceAssistantBubble = genericEmptyEvidenceAssistantBubble;
-const genericEmptyEvidenceChildrenBefore = chatWindow.children.length;
 vm.runInContext(`
   renderChatEvent({
     type: 'final',
+    data: globalThis.__genericEmptyEvidenceAssistantBubble.textContent,
     sessionId: 126,
     modelUsed: 'stream-model',
     answerMode: 'chat',
     evidence: []
   }, globalThis.__genericEmptyEvidenceAssistantBubble);
 `, context);
-const genericEmptyEvidenceRail = chatWindow.children
-  .slice(genericEmptyEvidenceChildrenBefore)
+const genericEmptyEvidenceRail = genericEmptyEvidenceAssistantBubble.children
   .find((child) => child.dataset?.role === 'evidence' && child.dataset?.count === '0');
 assert(
   genericEmptyEvidenceRail,
   `generic empty final should still expose a count-only evidence rail: ${chatWindow.children
-    .slice(genericEmptyEvidenceChildrenBefore)
+    .filter((child) => child === genericEmptyEvidenceAssistantBubble)
     .map((child) => JSON.stringify(child.dataset))
     .join('|')}`
 );
 const genericEmptyEvidenceRailText = nodeText(genericEmptyEvidenceRail);
   assert(
-    genericEmptyEvidenceRailText.includes('No external evidence') &&
-      !genericEmptyEvidenceRailText.includes('Evidence 0No external evidence') &&
+    genericEmptyEvidenceRailText.includes('외부 검색 근거 없음') &&
+      !genericEmptyEvidenceRailText.includes('근거 0외부 검색 근거 없음') &&
       !genericEmptyEvidenceRailText.includes('No evidence metadata') &&
       genericEmptyEvidenceRail.dataset.context === 'no-external-evidence' &&
-      genericEmptyEvidenceRail.getAttribute('aria-label')?.includes('no external evidence'),
+      genericEmptyEvidenceRail.getAttribute('aria-label')?.includes('외부 검색 근거 없음'),
     `generic empty evidence rail should describe the user-facing evidence state: ${genericEmptyEvidenceRailText} / ${genericEmptyEvidenceRail.getAttribute('aria-label')}`
   );
 
   const unknownEventAssistantBubble = fakeElement('assistant-unknown-event');
   unknownEventAssistantBubble.textContent = 'normal answer before diagnostic';
-  unknownEventAssistantBubble.parentElement = chatWindow;
+  unknownEventAssistantBubble.dataset.messageRole = 'assistant';
+  chatWindow.appendChild(unknownEventAssistantBubble);
   const unknownEventChildrenBefore = chatWindow.children.length;
   context.__unknownEventAssistantBubble = unknownEventAssistantBubble;
-  vm.runInContext(
-    "renderChatEvent({ type: 'unmapped_lane', data: ['Authorization', ':'].join('') + ' Bearer ' + 'private-token' }, globalThis.__unknownEventAssistantBubble);",
-    context
-  );
-  const unknownDiagnostic = chatWindow.children[chatWindow.children.length - 1];
+  const unknownEventCall = "renderChatEvent({ type: 'unmapped_lane', data: ['Authorization', ':'].join('') + ' Bearer ' + 'private-token' }, globalThis.__unknownEventAssistantBubble);";
+  vm.runInContext(unknownEventCall, context);
+  assert(chatWindow.children.length === unknownEventChildrenBefore &&
+    !chatWindow.querySelector('[data-role="stream-diagnostic"]'), 'default transcript must exclude unknown developer events');
+  traceFixtureToggle.checked = true;
+  vm.runInContext(unknownEventCall, context);
+  const unknownDiagnostic = chatWindow.querySelector('[data-role="stream-diagnostic"]');
   assert(
     chatWindow.children.length === unknownEventChildrenBefore + 1 &&
-      unknownDiagnostic.dataset.role === 'stream-diagnostic' &&
+      unknownDiagnostic?.parentElement?.parentElement?.parentElement?.dataset.role === 'trace' &&
       unknownDiagnostic.textContent.includes('unmapped_lane') &&
       !unknownDiagnostic.textContent.includes('Authorization') &&
       !unknownDiagnostic.textContent.includes('private-token'),
@@ -4902,13 +4911,16 @@ assert(
   `canonical traceSignal payload should render its request hash: ${canonicalTraceSignalDetailText}`
 );
 
-traceFixtureToggle.checked = false;
+const runtimeAssistant = fakeElement('assistant-runtime-diagnostics');
+runtimeAssistant.dataset.messageRole = 'assistant';
+chatWindow.appendChild(runtimeAssistant);
+context.__runtimeAssistant = runtimeAssistant;
 const planModeChildrenBefore = chatWindow.children.length;
 vm.runInContext(
-  "renderPlanModeCard({ route: 'transformer' }, document.getElementById('chatWindow'));",
+  "renderPlanModeCard({ route: 'transformer' }, globalThis.__runtimeAssistant);",
   context
 );
-const planModeCard = chatWindow.children[chatWindow.children.length - 1];
+const planModeCard = chatWindow.querySelector('[data-role="plan-mode"]');
 assert(
   chatWindow.children.length === planModeChildrenBefore + 1 &&
     planModeCard.dataset?.role === 'plan-mode' &&
@@ -4918,10 +4930,8 @@ assert(
   `plan-mode diagnostics should not expose raw route words as standalone chat nodes: class=${planModeCard?.className} text=${planModeCard?.textContent}`
 );
 
-const answerModeBadgeTarget = fakeElement('answer-mode-badge-target');
-context.__answerModeBadgeTarget = answerModeBadgeTarget;
-vm.runInContext("upsertAnswerModeBadge(globalThis.__answerModeBadgeTarget, 'FALLBACK_EVIDENCE');", context);
-const answerModeBadge = answerModeBadgeTarget.children[0];
+vm.runInContext("upsertAnswerModeBadge(globalThis.__runtimeAssistant, 'FALLBACK_EVIDENCE');", context);
+const answerModeBadge = chatWindow.querySelector('[data-answer-mode-badge]');
 assert(
   answerModeBadge?.dataset?.answerModeBadge === 'true' &&
     String(answerModeBadge.className || '').includes('message-debug-fx') &&
@@ -4936,7 +4946,8 @@ assert(
 
 const debugFxAssistantBubble = fakeElement('assistant-debug-fx');
 debugFxAssistantBubble.textContent = 'normal answer remains';
-debugFxAssistantBubble.parentElement = chatWindow;
+debugFxAssistantBubble.dataset.messageRole = 'assistant';
+chatWindow.appendChild(debugFxAssistantBubble);
 const debugFxChildrenBefore = chatWindow.children.length;
 context.__debugFxAssistantBubble = debugFxAssistantBubble;
 vm.runInContext(`
@@ -4977,7 +4988,7 @@ vm.runInContext(`
     }
   }, globalThis.__debugFxAssistantBubble);
 `, context);
-const debugFxTrace = chatWindow.children[chatWindow.children.length - 1];
+const debugFxTrace = chatWindow.querySelector('[data-role="debug-fx"]');
 assert(
   debugFxAssistantBubble.textContent === 'normal answer remains',
   `debug_fx should not overwrite normal answer text: ${debugFxAssistantBubble.textContent}`
@@ -4999,8 +5010,8 @@ assert(
     debugFxTrace.textContent.includes('Next inspect_ollama_runtime_capacity') &&
     !debugFxTrace.textContent.includes('private-token') &&
     !debugFxTrace.textContent.includes('Authorization') &&
-    debugFxTrace.getAttribute('aria-hidden') === 'true' &&
-    debugFxTrace.getAttribute('role') === 'presentation' &&
+    debugFxTrace.getAttribute('aria-hidden') === null &&
+    debugFxTrace.parentElement?.parentElement?.parentElement?.getAttribute('aria-live') === 'off' &&
     debugFxTrace.getAttribute('aria-label')?.includes('Debug FX: Harmony degraded:true fallback_evidence') &&
     debugFxTrace.getAttribute('aria-label')?.includes('Verification fail_soft catch judge_call_failed'),
   `debug_fx should append a redacted agent-visible operator trace: text=${debugFxTrace.textContent} aria=${debugFxTrace.getAttribute('aria-label')}`
@@ -5020,7 +5031,7 @@ vm.runInContext(`
     }
   }, globalThis.__debugFxAssistantBubble);
 `, context);
-const mlaPhaseRows = chatWindow.children.slice(debugFxChildrenBefore).filter(
+const mlaPhaseRows = chatWindow.querySelectorAll('[data-role="debug-fx"]').filter(
   (node) => node.dataset?.role === 'debug-fx' &&
     (node.dataset?.debugFxPhase === 'pre_llm' || node.dataset?.debugFxPhase === 'final')
 );
@@ -5030,6 +5041,7 @@ assert(
     mlaPhaseRows.some((node) => node.textContent.includes('MLA PRE llm timeout model_timeout')),
   `debug_fx should expose exactly one PRE and FINAL MLA row: ${mlaPhaseRows.map((node) => `${node.dataset.debugFxPhase}:${node.textContent}`).join(' | ')}`
 );
+traceFixtureToggle.checked = false;
 
 vm.runInContext(`
   renderChatEvent({
@@ -5291,6 +5303,7 @@ context.__compactProofBubble = compactProofBubble;
 vm.runInContext(`
   renderChatEvent({
     type: 'final',
+    data: globalThis.__compactProofBubble.textContent,
     modelUsed: 'agent-debug:fallback:evidence',
     pipelineSnapshot: { answerMode: 'FALLBACK_EVIDENCE' },
     evidence: []
@@ -6142,6 +6155,47 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     `terminal replay should clear the active-run capability: ${context.window.sessionStorage.getItem('chat.activeRun')}`
   );
 
+  for (const visibleFinal of ['missing', 'hydrated', 'live', 'old-run']) {
+    fetchCalls.length = 0;
+    chatWindow.children = [];
+    chatWindow.textContent = '';
+    context.__sessionHydrationDetail = {
+      id: 321,
+      messages: [
+        { id: 20, role: 'user', content: 'synthetic upload turn' },
+        { id: 21, role: 'assistant', content: 'synthetic committed answer' }
+      ]
+    };
+    context.__runStateResponse = { persisted: true, currentRun: true, lastAssistant: 'synthetic committed answer' };
+    vm.runInContext(`{
+      state.currentSessionId = 321;
+      rememberActiveRunIdentity(321, 'run-persisted-321');
+      appendMessage('user', 'synthetic upload turn').dataset.turnId = '20';
+      const visibleFinal = '${visibleFinal}';
+      if (visibleFinal === 'hydrated') {
+        appendMessage('assistant', 'synthetic committed answer').dataset.turnId = '21';
+      } else if (visibleFinal === 'live' || visibleFinal === 'old-run') {
+        const node = appendMessage('assistant', '');
+        if (visibleFinal === 'old-run') rememberActiveRunIdentity(321, 'older-run-321');
+        renderChatEvent({ type: 'final', sessionId: 321, data: 'synthetic committed answer' },
+          node, 'final', activeRunIdentitySnapshot());
+        if (visibleFinal === 'old-run') rememberActiveRunIdentity(321, 'run-persisted-321');
+      }
+    }`, context);
+    assert(await vm.runInContext('resumeStoredRunIfNeeded(321)', context));
+    assert(chatWindow.children.filter(node => node.dataset.turnId === '21').length === 1,
+      'the durable answer must render exactly once when an exact run is already persisted');
+    assert(chatWindow.children.filter(node => node.dataset.speaker === 'assistant').length
+      === (visibleFinal === 'old-run' ? 2 : 1),
+      'an exact live final must be reconciled, and an older run with the same text must stay separate');
+    const detailIndex = fetchCalls.findIndex(call => call.url.includes('/api/chat/sessions/321'));
+    const ackIndex = fetchCalls.findIndex(call => call.url === '/api/chat/ack');
+    assert(detailIndex >= 0 && ackIndex > detailIndex, 'recovery ACK follows authorized transcript read-back');
+  }
+  delete context.__sessionHydrationDetail;
+  chatWindow.children = [];
+  chatWindow.textContent = '';
+
   fetchCalls.length = 0;
   context.__deferRunStateResponse = true;
   vm.runInContext(`
@@ -6772,10 +6826,10 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   );
   assert(
     chatWindow.getAttribute('aria-busy') === 'true' &&
-      elements.get('sendBtn').getAttribute('aria-label') === '질문 전송 중' &&
-      elements.get('sendBtn').textContent === '…' &&
+      elements.get('sendBtn').getAttribute('aria-label') === '후속 질문 대기열에 추가' &&
+      elements.get('sendBtn').textContent === '↑' &&
       elements.get('stopBtn').getAttribute('aria-label') === '답변 생성 중지' &&
-      elements.get('stopBtn').textContent === '중지' &&
+      elements.get('stopBtn').textContent === '■' &&
       elements.get('stopBtn').hidden === false &&
       elements.get('stopBtn').style.display === '',
     `send start should expose composer busy state: busy=${chatWindow.getAttribute('aria-busy')} send=${elements.get('sendBtn').getAttribute('aria-label')}/${elements.get('sendBtn').textContent} stop=${elements.get('stopBtn').getAttribute('aria-label')}/${elements.get('stopBtn').textContent}/${elements.get('stopBtn').hidden}/${elements.get('stopBtn').style.display}`
@@ -6799,7 +6853,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       elements.get('sendBtn').getAttribute('aria-label') === '질문 전송' &&
       elements.get('sendBtn').textContent === '↑' &&
       elements.get('stopBtn').getAttribute('aria-label') === '답변 중지' &&
-      elements.get('stopBtn').textContent === '중지' &&
+      elements.get('stopBtn').textContent === '■' &&
       elements.get('stopBtn').hidden === true &&
       elements.get('stopBtn').style.display === 'none',
     `send completion should clear composer busy state: busy=${chatWindow.getAttribute('aria-busy')} send=${elements.get('sendBtn').getAttribute('aria-label')}/${elements.get('sendBtn').textContent} stop=${elements.get('stopBtn').getAttribute('aria-label')}/${elements.get('stopBtn').textContent}/${elements.get('stopBtn').hidden}/${elements.get('stopBtn').style.display}`
@@ -7019,21 +7073,16 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   }
   vm.runInContext('activeStreamAssistant = null; streamController = null; clearActiveRunIdentity();', context);
 
-  const originalChatWindowQuerySelector = chatWindow.querySelector;
-  chatWindow.querySelector = (selector) => {
-    if (selector === '[data-role="transformer-core-rail"]') {
-      return chatWindow.children.find((child) => child?.dataset?.role === 'transformer-core-rail') || null;
-    }
-    return originalChatWindowQuerySelector.call(chatWindow, selector);
-  };
+  traceFixtureToggle.checked = true;
   const priorTransformerRail = vm.runInContext(
-    "renderTransformerCoreRail(document.getElementById('chatWindow'), [{ label: 'Intake', status: 'done' }, { label: 'Stream', status: 'done' }], { status: 'done' })",
+    "renderTransformerCoreRail(appendMessage('assistant', 'previous answer'), [{ label: 'Intake', status: 'done' }, { label: 'Stream', status: 'done' }], { status: 'done' })",
     context
   );
   const priorTransformerRailText = nodeText(priorTransformerRail);
+  traceFixtureToggle.checked = false;
   assert(
-    priorTransformerRail.getAttribute('aria-hidden') === 'true' &&
-      priorTransformerRail.getAttribute('role') === 'presentation',
+    priorTransformerRail.getAttribute('aria-hidden') === null &&
+      priorTransformerRail.parentElement?.parentElement?.parentElement?.getAttribute('aria-live') === 'off',
     `transformer rail should be hidden from live-region announcements: hidden=${priorTransformerRail.getAttribute('aria-hidden')} role=${priorTransformerRail.getAttribute('role')}`
   );
 
@@ -7043,9 +7092,10 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   elements.get('messageInput').value = 'stop state question';
   const stoppedSend = vm.runInContext("sendMessage({ preventDefault() {} })", context);
   await new Promise((resolve) => setImmediate(resolve));
-  const stoppedAssistant = chatWindow.children.at(-1);
+  const stoppedAssistant = chatWindow.children.findLast((child) => child?.dataset?.speaker === 'assistant');
   elements.get('traceStatus').textContent = 'transformer';
   vm.runInContext("activeSessionId = 42; activeRunToken = 'run-42-stop'; state.currentSessionId = 42;", context);
+  traceFixtureToggle.checked = true;
   elements.get('stopBtn').click();
   context.__rejectPendingStream();
   await stoppedSend;
@@ -7069,11 +7119,11 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     elements.get('traceStatus').textContent === 'cancelled',
     `stop should clear active transformer trace rail: trace=${elements.get('traceStatus').textContent}`
   );
-  const stoppedRail = chatWindow.children.filter((child) => child?.dataset?.role === 'transformer-core-rail').at(-1);
+  const stoppedRail = stoppedAssistant?.__transformerCoreRail;
   const stoppedRailText = nodeText(stoppedRail);
-  const stoppedRails = chatWindow.children.filter((child) => child?.dataset?.role === 'transformer-core-rail');
+  const stoppedRails = chatWindow.querySelectorAll('[data-role="transformer-core-rail"]');
   const stoppedAssistantIndex = chatWindow.children.indexOf(stoppedAssistant);
-  const stoppedRailIndex = chatWindow.children.indexOf(stoppedRail);
+  const stoppedRailIndex = chatWindow.children.indexOf(stoppedRail?.parentElement?.parentElement?.parentElement?.parentElement);
   assert(
     stoppedRails.length >= 2 &&
       priorTransformerRail !== stoppedRail &&
@@ -7089,7 +7139,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       !stoppedRailText.includes('Intakestopped'),
     `stopped transformer rail should keep readable label/value separators: ${stoppedRailText}`
   );
-  chatWindow.querySelector = originalChatWindowQuerySelector;
+  traceFixtureToggle.checked = false;
   context.__deferCancelResponse = false;
 
   fetchCalls.length = 0;
@@ -7261,16 +7311,9 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       failedAssistants[0]?.dataset?.ariaText === EXPECTED_SERVICE_FAILURE,
     `ambiguous stream failure must issue one stream request, no answer/sync, and one failed assistant: answers=${failedAnswerEventsBefore}->${failedAnswerEventsAfter} stream=${failedStreamRequestsBefore}->${failedStreamRequestsAfter} sync=${failedSyncRequestsBefore}->${failedSyncRequestsAfter} assistants=${failedAssistants.length} children=${failedChildren.map((child) => child.textContent).join('|')}`
   );
-  const failedRail = failedChildren
-    .find((child) => child?.dataset?.role === 'transformer-core-rail');
-  const failedRailText = nodeText(failedRail);
   assert(
-    failedRailText.includes('Message failed') &&
-      failedRailText.includes('Stream') &&
-      failedRailText.includes('Sync not_attempted') &&
-      failedRailText.includes('Next retry') &&
-      !/Authorization|Bearer|sk-[A-Za-z0-9_-]{12,}/.test(failedRailText),
-    `failed send should render redacted diagnostic rail: ${failedRailText}`
+    !failedAssistants[0]?.__transformerCoreRail,
+    'the ordinary failed turn should keep its recovery controls without mounting the operator rail'
   );
   assert(
     elements.get('coreStatusRail').dataset.coreStatus === 'error',
@@ -7293,8 +7336,8 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   const messageEventStreamRequestsAfter = fetchCalls.filter((call) => call.url === '/api/chat/stream').length;
   const messageEventSyncRequestsAfter = fetchCalls.filter((call) => call.url === '/api/chat').length;
   const messageEventLiteral = 'message fallback chunk';
-  const messageEventAssistantText = nodeText(messageEventAssistants[0]);
-  const messageEventLiteralCount = messageEventAssistantText.split(messageEventLiteral).length - 1;
+  const messageEventAssistantText = messageEventAssistants[0]?.dataset?.ariaText || '';
+  const messageEventLiteralCount = nodeText(messageEventAssistants[0]).split(messageEventLiteral).length - 1;
 
   assert(
     messageEventStreamRequestsAfter === messageEventStreamRequestsBefore + 1 &&
@@ -7540,12 +7583,14 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       error: (...args) => context.__w1Console.push(args.map(String).join(' '))
     };
     elements.get('messageInput').value = 'unknown event continuation probe';
+    traceFixtureToggle.checked = true;
     try {
       await vm.runInContext('sendMessage()', context);
     } finally {
+      traceFixtureToggle.checked = false;
       context.console = originalConsole;
     }
-    const diagnostic = chatWindow.children.find((node) => node?.dataset?.role === 'stream-diagnostic');
+    const diagnostic = chatWindow.querySelector('[data-role="stream-diagnostic"]');
     const answerEvents = dispatchedEvents.filter((event) => event.type === 'brain-state:answer');
     const allStatusSurface = [...elements.values()].map(w1NodeSurface).join('|');
     return {
@@ -7824,7 +7869,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     const assistants = chatWindow.children.filter((node) => node?.dataset?.speaker === 'assistant');
     return {
       assistants,
-      assistantText: assistants.map(nodeText).join('|'),
+      assistantText: assistants.map((assistant) => assistant.dataset.ariaText).join('|'),
       surface: `${w1NodeSurface(chatWindow)}|${[...elements.values()].map(w1NodeSurface).join('|')}|${context.__w1Console.join('|')}`,
       answerEventCount: dispatchedEvents.filter((event) => event.type === 'brain-state:answer').length,
       syncRequestCount: fetchCalls.filter((call) => call.url === '/api/chat').length,
@@ -7853,19 +7898,37 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   );
 
   const effectiveFinalProbe = await runW1TerminalStreamProbe([
-    'event: token\n' +
+    'event: message\n' +
       'data: {"type":"final","data":"EFFECTIVE_FINAL","answerMode":"streamed","evidence":[]}\n\n' +
       'event: token\ndata: {"type":"token","data":"LATE_AFTER_EFFECTIVE_FINAL"}\n\n'
   ]);
   assert(
     effectiveFinalProbe.assistants.length === 1 &&
       effectiveFinalProbe.assistantText === 'EFFECTIVE_FINAL' &&
+      nodeText(effectiveFinalProbe.assistants[0]).split('EFFECTIVE_FINAL').length === 2 &&
       effectiveFinalProbe.coreStatus === 'done' &&
       effectiveFinalProbe.answerEventCount === 1 &&
       effectiveFinalProbe.syncRequestCount === 0 &&
       effectiveFinalProbe.readCount === 1 &&
       !effectiveFinalProbe.surface.includes('LATE_AFTER_EFFECTIVE_FINAL'),
     'sse-payload-effective-type-terminal-ownership'
+  );
+
+  const conflictingFinalProbe = await runW1TerminalStreamProbe([
+    'event: token\n' +
+      'data: {"type":"final","data":"CONFLICTING_FINAL","answerMode":"streamed","evidence":[]}\n\n' +
+      'event: token\ndata: {"type":"token","data":"LATE_AFTER_CONFLICTING_FINAL"}\n\n'
+  ]);
+  assert(
+    conflictingFinalProbe.assistants.length === 1 &&
+      conflictingFinalProbe.assistants[0]?.dataset?.state === 'error' &&
+      conflictingFinalProbe.assistantText === EXPECTED_STREAM_FAILURE &&
+      conflictingFinalProbe.coreStatus === 'error' &&
+      conflictingFinalProbe.answerEventCount === 0 &&
+      conflictingFinalProbe.syncRequestCount === 0 &&
+      conflictingFinalProbe.readCount === 1 &&
+      !conflictingFinalProbe.surface.includes('CONFLICTING_FINAL'),
+    'sse-conflicting-named-terminal-fails-closed'
   );
 
   const lateOversizedSentinel = 'LATE_OVERFLOW_PAYLOAD';
@@ -7878,6 +7941,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   assert(
     finalBeforeOverflowProbe.assistants.length === 1 &&
       finalBeforeOverflowProbe.assistantText === 'FINAL_BEFORE_OVERFLOW' &&
+      nodeText(finalBeforeOverflowProbe.assistants[0]).split('FINAL_BEFORE_OVERFLOW').length === 2 &&
       finalBeforeOverflowProbe.assistants[0]?.dataset?.state !== 'error' &&
       finalBeforeOverflowProbe.coreStatus === 'done' &&
       finalBeforeOverflowProbe.answerEventCount === 1 &&
@@ -8281,7 +8345,8 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   });
   assert(
     readerTypeErrorRecoveryProbe.assistants.length === 1 &&
-      readerTypeErrorRecoveryProbe.assistantText === 'W2 recovered after reader TypeError' &&
+      readerTypeErrorRecoveryProbe.assistant?.dataset?.ariaText === 'W2 recovered after reader TypeError' &&
+      readerTypeErrorRecoveryProbe.assistantText.split('W2 recovered after reader TypeError').length === 2 &&
       !readerTypeErrorRecoveryProbe.assistant?.dataset?.failureKind &&
       !readerTypeErrorRecoveryProbe.assistant?.dataset?.failureRetryable &&
       !readerTypeErrorRecoveryProbe.assistant?.dataset?.failureStatus &&
@@ -8301,7 +8366,18 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       readerTypeErrorRecoveryProbe.answerEventCount === 1 &&
       !readerTypeErrorRecoveryProbe.surface.includes('message_failed') &&
       !readerTypeErrorRecoveryProbe.surface.includes(readerRecoverySentinel),
-    'typed-network-exact-run-recovery-precedence-missing'
+    `typed-network-exact-run-recovery-precedence-missing ${JSON.stringify({
+      status: readerTypeErrorRecoveryProbe.coreStatus,
+      state: readerTypeErrorRecoveryProbe.assistant?.dataset?.state,
+      failure: readerTypeErrorRecoveryProbe.assistant?.dataset?.failureKind,
+      assistantText: readerTypeErrorRecoveryProbe.assistant?.dataset?.ariaText,
+      streamCount: readerTypeErrorRecoveryProbe.streamRequestCount,
+      stateCount: readerTypeErrorRecoveryProbe.stateRequestCount,
+      attachCount: readerTypeErrorRecoveryProbe.attachRequestCount,
+      initialReads: readerTypeErrorRecoveryProbe.initialReadCount,
+      attachReads: readerTypeErrorRecoveryProbe.attachReadCount,
+      answerEvents: readerTypeErrorRecoveryProbe.answerEventCount
+    })}`
   );
 
   const malformedFailureSentinel = 'PRIVATE_W2_MALFORMED_JSON_SENTINEL';
@@ -9266,6 +9342,125 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     activeW3QualityFailures.length === 0,
     activeW3QualityFailures.map((row) => row.reason).join('\n')
   );
+  elements.get('modelSelect').value = 'chatgpt-oauth:gpt-6.2-sol';
+  elements.get('modelSelect').listeners.change();
+  vm.runInContext(`
+    renderChatEvent({type:'final', data:'synthetic prior answer',
+      modelUsed:'chatgpt-oauth:gpt-5.6-sol', answerMode:'streamed'},
+      appendMessage('assistant', ''));
+  `, context);
+  assert(currentModelBadge.textContent === 'GPT-6.2 Sol · OAuth'
+      && currentModelBadge.dataset.modelId === 'chatgpt-oauth:gpt-6.2-sol'
+      && vm.runInContext('modelSelectionPayload().model', context) === 'chatgpt-oauth:gpt-6.2-sol'
+      && elements.get('modelStatus').textContent.includes('gpt-5.6-sol'),
+    'a delayed final must preserve the next request model and show its own actual response model');
+
+  // Contract: defensive prose cleanup outside fenced/inline code blocks
+  const proseDirty = [
+    '이 값은 `` 입니다 [V2: 벡터 미검증].',
+    '첫째 `` 둘째 `` 셋째 `   ` 끝.',
+    '정상 인용 [V2]와 링크 [V2: 공식](https://example.com) 및 `code` 및 `` `nested` `` 유지.',
+    '```java',
+    'String note = "[V2: keep inside fence] ``";',
+    '```'
+  ].join('\n');
+  context.__proseDirty = proseDirty;
+  const proseCleaned = vm.runInContext('cleanAssistantProseArtifacts(globalThis.__proseDirty)', context);
+  delete context.__proseDirty;
+  assert(
+    proseCleaned.includes('이 값은 입니다.') &&
+      proseCleaned.includes('첫째 둘째 셋째 끝.') &&
+      proseCleaned.includes('정상 인용 [V2]와 링크 [V2: 공식](https://example.com) 및 `code` 및 `` `nested` `` 유지.') &&
+      proseCleaned.includes('String note = "[V2: keep inside fence] ``";') &&
+      !proseCleaned.includes('[V2: 벡터 미검증]'),
+    `cleanAssistantProseArtifacts must strip empty backticks and leaked [V2: ...] only outside code: ${proseCleaned}`
+  );
+
+  // Contract: #chatJumpLatest stays hidden when reading the bottom of the latest answer and shows when latest answer is below fold
+  const jumpShortcut = fakeElement('chatJumpLatest');
+  elements.set('chatJumpLatest', jumpShortcut);
+  const jumpAnswer = fakeElement('assistant-jump-latest');
+  jumpAnswer.className = 'message assistant';
+  jumpAnswer.dataset.speaker = 'assistant';
+  let jumpAnswerRect = { top: -220, bottom: 480, height: 700 };
+  jumpAnswer.getBoundingClientRect = () => jumpAnswerRect;
+  const originalMatches = chatWindow.querySelectorAll;
+  chatWindow.querySelectorAll = (selector) => {
+    if (selector === '.message.assistant') return [jumpAnswer];
+    return originalMatches.call(chatWindow, selector);
+  };
+  chatWindow.getBoundingClientRect = () => ({ top: 0, bottom: 440, height: 440 });
+  chatWindow.scrollTop = 200;
+  chatWindow.scrollHeight = 800;
+  chatWindow.clientHeight = 440; // distance to bottom = 160 (> 96), yet bottom of answer (480) <= 440 + 96 (536)
+  vm.runInContext('syncLatestAnswerShortcut()', context);
+  assert(
+    jumpShortcut.hidden === true,
+    'jump-to-latest shortcut must stay hidden when the bottom of the latest answer is within the comfortable reading threshold'
+  );
+  jumpAnswerRect = { top: 520, bottom: 900, height: 380 };
+  vm.runInContext('syncLatestAnswerShortcut()', context);
+  assert(
+    jumpShortcut.hidden === false,
+    'jump-to-latest shortcut must appear when the latest answer lies below the viewport'
+  );
+  chatWindow.querySelectorAll = originalMatches;
+
+  // Contract: incremental token streaming avoids replacing an unchanged evidence rail
+  const streamNoThrashBubble = fakeElement('assistant-stream-no-thrash');
+  streamNoThrashBubble.parentElement = chatWindow;
+  context.__streamNoThrashBubble = streamNoThrashBubble;
+  vm.runInContext(`
+    renderChatEvent({
+      type: 'evidence',
+      evidence: [{ marker: 'W1', source: 'https://docs.example.test/stream', rank: 1 }]
+    }, globalThis.__streamNoThrashBubble);
+  `, context);
+  const firstStreamRail = streamNoThrashBubble.children.find((child) => child.dataset?.role === 'evidence');
+  firstStreamRail.matches = (selector) => selector === '.evidence-rail[data-role="evidence"]';
+  vm.runInContext(`
+    renderChatEvent({ type: 'token', data: 'see https://docs.example.test/stream ' }, globalThis.__streamNoThrashBubble);
+    renderChatEvent({ type: 'token', data: 'more text' }, globalThis.__streamNoThrashBubble);
+    renderChatEvent({ type: 'token', data: ' and even more' }, globalThis.__streamNoThrashBubble);
+  `, context);
+  const afterTokenRails = streamNoThrashBubble.children.filter((child) => child.dataset?.role === 'evidence');
+  assert(
+    afterTokenRails.length === 1 && afterTokenRails[0] === firstStreamRail,
+    'incremental tokens must not replace an unchanged evidence rail node'
+  );
+  delete context.__streamNoThrashBubble;
+
+  // Contract: zero-evidence ChatEvidenceGraph panel hides duplicate empty box when evidenceCount === 0
+  const graphModule = require('./../main/resources/static/js/chat-evidence-graph.js');
+  const graphHost = fakeElement('graph-zero-host');
+  const graphAnswer = fakeElement('graph-zero-answer');
+  graphAnswer.dataset.sessionId = '501';
+  graphAnswer.dataset.turnId = '1';
+  graphHost.appendChild(graphAnswer);
+  graphHost.insertBefore = (node, ref) => {
+    node.parentElement = graphHost;
+    const idx = graphHost.children.indexOf(ref);
+    if (idx >= 0) graphHost.children.splice(idx, 0, node);
+    else graphHost.children.push(node);
+  };
+  graphAnswer.parentElement = graphHost;
+  Object.defineProperty(graphAnswer, 'isConnected', { value: true });
+  const graphApi = graphModule.create({
+    document: {
+      createElement: (tag) => {
+        const el = fakeElement(tag);
+        el.tagName = tag.toUpperCase();
+        return el;
+      }
+    }
+  });
+  graphApi.restore(graphAnswer, { sessionId: 501, turnId: 1, evidence: [], answerText: '일반 대화 답변입니다.' });
+  const zeroProvenancePanel = graphHost.children.find((child) => child.dataset?.answerProvenance !== undefined);
+  assert(
+    zeroProvenancePanel && zeroProvenancePanel.hidden === true && zeroProvenancePanel.dataset.emptyProvenance === 'true',
+    `zero-evidence provenance panel must be hidden to avoid duplicate empty boxes: hidden=${zeroProvenancePanel?.hidden} dataset=${JSON.stringify(zeroProvenancePanel?.dataset)}`
+  );
+
   console.log('[AWX][chat-ui] stream heartbeat contract OK');
 })().catch((error) => {
   console.error(error && error.stack ? error.stack : error);

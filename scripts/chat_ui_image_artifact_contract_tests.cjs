@@ -5,7 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const sourcePath = process.env.AWX_IMAGE_CARD_SOURCE || path.resolve('main/resources/static/js/image-jobs-ui.js');
 const source = fs.readFileSync(sourcePath, 'utf8');
-function harness() {
+function harness({ fetch, setTimeout = globalThis.setTimeout, clearTimeout = globalThis.clearTimeout } = {}) {
   function element(tag = 'div') {
     const node = { tag, dataset: {}, children: [], attributes: {}, style: {}, textContent: '', isConnected: true,
       append(...children) { this.children.push(...children); },
@@ -22,11 +22,16 @@ function harness() {
       }
     }; return node;
   }
-  const context = vm.createContext({ URL, window: { location: { origin: 'https://fixture.invalid' } },
+  const context = vm.createContext({ URL, AbortController, fetch,
+    window: { location: { origin: 'https://fixture.invalid' }, setTimeout, clearTimeout },
     document: { createElement: element, createTextNode: text => ({ textContent: text }) } });
   vm.runInContext(source.replace(/^export /gm, ''), context);
   const card = context.renderImageJobCard(element(), { id: 'fixture-job', status: 'PENDING' });
-  return { card, update: job => context.updateImageJobCard(card, { id: 'fixture-job', ...job }) };
+  return {
+    card,
+    update: job => context.updateImageJobCard(card, { id: 'fixture-job', ...job }),
+    loadConfig: () => context.attachImageJobConfigDebug(card)
+  };
 }
 function artifact(card) { return card.querySelector("[data-role='image-job-artifact']"); }
 function manifest(card) { return card.querySelector("[data-role='image-job-manifest']"); }
@@ -77,4 +82,46 @@ test('rerender removes stale image and manifest nodes', () => {
   assert.ok(artifact(h.card)); assert.ok(manifest(h.card));
   h.update({ status: 'PENDING' });
   assert.equal(artifact(h.card), null); assert.equal(manifest(h.card), null); assert.equal(h.card.querySelector('img'), null);
+});
+
+test('configuration transport failure does not interrupt the image job', async () => {
+  const h = harness({ fetch: async () => { throw new TypeError('fixture network failure'); } });
+  assert.equal(await h.loadConfig(), null);
+  assert.equal(h.card.querySelector("[data-role='image-job-config']"), null);
+});
+
+test('admin-only configuration is neither shown as checked nor requested twice', async () => {
+  let requests = 0;
+  const h = harness({ fetch: async () => {
+    requests += 1;
+    return { ok: false, status: 403, json: () => assert.fail('diagnostics body read') };
+  } });
+  assert.equal(await h.loadConfig(), null);
+  assert.equal(await h.loadConfig(), null);
+  assert.equal(requests, 1);
+  assert.equal(h.card.querySelector("[data-role='image-job-config']"), null);
+});
+
+test('configuration timeout aborts the request and releases its timer', async () => {
+  let cleared;
+  const h = harness({
+    fetch: (_, { signal }) => new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    }),
+    setTimeout: (abort, ms) => {
+      assert.equal(ms, 2000);
+      queueMicrotask(abort);
+      return 42;
+    },
+    clearTimeout: id => { cleared = id; }
+  });
+  assert.equal(await h.loadConfig(), null);
+  assert.equal(cleared, 42);
+});
+
+test('authoritative disabled configuration still reports its reason', async () => {
+  const config = { 'openai.image.enabled': false, disabledReason: 'image plugin disabled' };
+  const h = harness({ fetch: async () => ({ ok: true, json: async () => config }) });
+  assert.equal(await h.loadConfig(), config);
+  assert.equal(h.card.querySelector("[data-role='image-job-config']")?.textContent, config.disabledReason);
 });

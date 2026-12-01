@@ -38,6 +38,7 @@ except Exception:
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent / "apikit"))
 import chatgpt_oauth_flow as flow  # noqa: E402
+import model_successor as successor  # noqa: E402
 
 try:
     import common as apikit_common  # noqa: E402
@@ -123,7 +124,7 @@ def probe_one(slug, token, prompt, timeout):
     evs = list(flow.sse_events(chunks))
     ms = int((time.monotonic() - t0) * 1000)
     types = [e for e, _ in evs]
-    usage, terminal_error = {}, None
+    usage, terminal_error, observed_model, completed_envelopes = {}, None, None, 0
     text_chars = 0
     for e, d in evs:
         if e == "response.output_text.delta":
@@ -137,19 +138,28 @@ def probe_one(slug, token, prompt, timeout):
             except Exception:
                 resp = {}
             usage = resp.get("usage") or usage
-            if e != "response.completed":
+            if e == "response.completed":
+                completed_envelopes += 1
+                model = resp.get("model")
+                if resp.get("status") == "completed" and successor.slug(model):
+                    observed_model = model
+            else:
                 err = resp.get("error") or {}
                 inc = resp.get("incomplete_details") or {}
                 terminal_error = err.get("code") or inc.get("reason") or e
-    completed = "response.completed" in types
-    if completed:
+    completed = completed_envelopes == 1 and types[-1] == "response.completed" and not terminal_error
+    identity_verified = completed and observed_model == slug
+    if identity_verified:
         cls = "OK"
+    elif completed:
+        cls = "MODEL_MISMATCH" if observed_model else "MODEL_UNOBSERVED"
     elif terminal_error:
         cls = "TERMINAL_FAIL"
     else:
         cls = "NO_TERMINAL"
     return {"ran": True, "httpStatus": st, "latencyMs": ms,
             "completed": completed, "classification": cls,
+            "observedModel": observed_model if completed else None, "exactModelVerified": identity_verified,
             "terminalType": types[-1] if types else None,
             "eventCount": len(evs), "terminalError": terminal_error,
             "usage": usage, "outputChars": text_chars}
@@ -207,6 +217,37 @@ def markdown(models, probes, ran_at):
     return "\n".join(lines)
 
 
+def active_successor(root, binding):
+    if root.resolve() != successor.ROOT or not successor.hex_value(binding, 12):
+        return {}
+    contract = successor.contract_hash(root, "oauth")
+    if contract is None:
+        return {}
+    state = successor.read_object(successor.state_file(root))
+    return successor.role_state(state, "oauth", binding, contract)
+
+
+def record_successor_health(root, binding, entry, probes, now):
+    """Record only an exact active OAuth generation and an observed model-specific failure."""
+    if entry != active_successor(root, binding):
+        return False
+    model, generation = entry.get("active"), entry.get("generation")
+    if not successor.hex_value(generation, 64) or model not in probes:
+        return False
+    observation = probes[model]
+    if observation.get("classification") == "MODEL_MISMATCH":
+        failure = "model_mismatch"
+    elif observation.get("officialCode") == "model_not_found" and observation.get("httpStatus") in (400, 404):
+        failure = "model_not_found"
+    else:
+        return False
+    receipt = {"schemaVersion": successor.SCHEMA, "role": "oauth", "generation": generation,
+               "accountBinding": binding, "contractSha256": entry["contractSha256"], "requestedModel": model,
+               "observedAtUtc": now.isoformat(), "failure": failure}
+    successor.write_state(root / "var/model-successor-oauth-health.json", receipt)
+    return True
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="check_codex_credit_models.py",
                                 description=__doc__)
@@ -220,15 +261,26 @@ def main(argv=None):
                         "(default selection: " + ",".join(DEFAULT_PROBE) + ")")
     p.add_argument("--probe-all", action="store_true",
                    help="probe every catalog slug (explicit opt-in)")
+    p.add_argument("--record-successor-health", action="store_true",
+                   help="record a model-specific failure for one explicitly requested active OAuth model")
     p.add_argument("--prompt", default="Reply with the word OK only.")
     p.add_argument("--timeout", type=int, default=120, help="per-probe seconds")
     p.add_argument("--catalog-timeout", type=int, default=flow.TIMEOUT)
     p.add_argument("--out", default=None, help="write full JSON result to path")
     p.add_argument("--md", default=None, help="write markdown table to path")
     args = p.parse_args(argv)
+    if args.record_successor_health and (not args.probe or args.probe_all
+                                         or not successor.slug(args.models)):
+        p.error("--record-successor-health requires --probe --models with exactly one model")
 
     root = Path(args.root)
     creds = flow.valid_token(root, flow.http, time.time(), args.buffer)
+    if args.record_successor_health:
+        binding = flow.account_fingerprint(creds)
+        bound_successor = active_successor(root, binding)
+        if (bound_successor.get("active") != args.models
+                or not successor.hex_value(bound_successor.get("generation"), 64)):
+            p.error("requested model is not the currently bound verified successor")
     st, rows = fetch_catalog(creds["access_token"], args.catalog_timeout)
     if args.models:
         wanted = {s.strip() for s in args.models.split(",") if s.strip()}
@@ -243,7 +295,7 @@ def main(argv=None):
         else:
             have = {m.get("slug") or m.get("id") for m in rows}
             selected = [s for s in DEFAULT_PROBE if s in have]
-        for slug in selected:
+        for slug in dict.fromkeys(selected):
             if not slug:
                 continue
             try:
@@ -256,6 +308,12 @@ def main(argv=None):
                                 "usage": {}}
             print(f"probe {slug}: {probe_cell(probes[slug])} "
                   f"{usage_cell(probes[slug])}", file=sys.stderr)
+            if probes[slug].get("httpStatus") in (401, 403, 429):
+                break
+
+    if args.record_successor_health:
+        recorded = record_successor_health(root, binding, bound_successor, probes, datetime.now(timezone.utc))
+        print(f"successorHealthRecorded={str(recorded).lower()}", file=sys.stderr)
 
     ran_at = datetime.now(timezone.utc).isoformat()
     doc = {"schemaVersion": "awx.codex-credit-model-inspect.v1",

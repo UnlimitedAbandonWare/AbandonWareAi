@@ -45,11 +45,17 @@ $currentRoot = (Resolve-Path -LiteralPath (Get-Location).Path).Path
 if (-not $currentRoot.Equals($root, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "canonical-root-mismatch"
 }
+# Public main is started by the runtime manager. Preserve the explicit wear
+# launcher while preventing development bootRun from taking over these ports.
+if ($RuntimeRole -ne 'wear') {
+    $ProtectedPorts += @(18180, 18181, 18182)
+}
 $listenerWatchTargets = @()
 if ($script:ListenerNoGpu) {
     try { $listenerWatchTargets = @(Get-StopWatchTargets -RequireEvidence -Root $root) }
     catch {
         if ($_.Exception.Message -eq 'no-gpu-watchers-unproven' -and
+            $_.Exception.Data['RagNoGpuWatcherReason'] -eq 'scan-unavailable' -and
             -not (Test-Path -LiteralPath (Join-Path $root 'var\meta-display.local.properties') -PathType Leaf)) {
             Write-Warning 'gpu watcher scan unproven and local ASR config absent; continuing (a proven dev_reload_watch.ps1 still refuses NoGpu)'
         } else { throw }
@@ -129,6 +135,7 @@ function Start-ChatUiListener {
         try { $listenerWatchTargets = @(Get-StopWatchTargets -RequireEvidence -Root $root) }
         catch {
             if ($_.Exception.Message -eq 'no-gpu-watchers-unproven' -and
+                $_.Exception.Data['RagNoGpuWatcherReason'] -eq 'scan-unavailable' -and
                 -not (Test-Path -LiteralPath (Join-Path $root 'var\meta-display.local.properties') -PathType Leaf)) {
                 Write-Warning 'gpu watcher scan unproven and local ASR config absent; continuing (a proven dev_reload_watch.ps1 still refuses NoGpu)'
             } else { throw }
@@ -276,6 +283,9 @@ $reusable = if ($null -ne $ownedIdentity -and $ownedIdentity.ok) {
     ) | Where-Object { $_ -gt 0 }
 } else {
     @()
+}
+if ($RuntimeRole -ne 'wear' -and ($reusable | Where-Object { $_ -in @(18180, 18181, 18182) })) {
+    throw 'managed-main-runtime-requires-owner-handoff'
 }
 $portPlan = Resolve-AwxRuntimePorts `
     -ServerPort $Port `

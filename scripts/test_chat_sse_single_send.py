@@ -183,6 +183,8 @@ class ReceiptTimingTest(unittest.TestCase):
         ]
         result, timing = self.send_chunks(chunks, [10, 10.01, 10.05, 10.2, 10.8, 10.9])
         self.assertAlmostEqual(timing["firstBodyMs"], 200.0)
+        self.assertAlmostEqual(timing["firstTokenMs"], 200.0)
+        self.assertEqual(timing["firstBodyEvent"], "token")
         self.assertAlmostEqual(result[3], 900.0)
         self.assertLess(timing["firstBodyMs"], result[3])
         self.assertEqual(s.extract_stream(result[1])["bodyChars"], 5)
@@ -192,6 +194,9 @@ class ReceiptTimingTest(unittest.TestCase):
         cut = data.index("가".encode("utf-8")) + 1
         _, timing = self.send_chunks([data[:cut], data[cut:]], [10, 10.1, 10.4, 10.5])
         self.assertAlmostEqual(timing["firstBodyMs"], 400.0)
+        # final-only stream: first useful body is a final, never a token
+        self.assertIsNone(timing["firstTokenMs"])
+        self.assertEqual(timing["firstBodyEvent"], "final")
 
     def test_control_blank_and_error_do_not_invent_first_body(self):
         chunks = [
@@ -201,6 +206,48 @@ class ReceiptTimingTest(unittest.TestCase):
         ]
         _, timing = self.send_chunks(chunks, [10, 10.1, 10.2, 10.3, 10.4])
         self.assertIsNone(timing["firstBodyMs"])
+        self.assertIsNone(timing["firstTokenMs"])
+        self.assertIsNone(timing["firstBodyEvent"])
+
+    def test_token_after_final_stamps_token_ms_independently(self):
+        # final arrives first (firstBodyMs/firstBodyEvent), a later token still
+        # stamps firstTokenMs -- the two receipts are independent.
+        chunks = [
+            b'event: final\ndata: {"type":"final","data":"done"}\n\n',
+            b'event: token\ndata: {"type":"token","data":"late"}\n\n',
+        ]
+        _, timing = self.send_chunks(chunks, [10, 10.1, 10.4, 10.9])
+        self.assertAlmostEqual(timing["firstBodyMs"], 100.0)
+        self.assertEqual(timing["firstBodyEvent"], "final")
+        self.assertAlmostEqual(timing["firstTokenMs"], 400.0)
+
+    def test_plain_untyped_data_is_not_measured_anywhere(self):
+        # data: line with no event:/payload type resolves to etype "message"
+        # (settings_defaults_sse_observe._parse_block), so neither receipt
+        # stamps and offline extraction counts no body -- consistent.
+        chunks = [b'data: plain hello\n\n']
+        result, timing = self.send_chunks(chunks, [10, 10.2, 10.5])
+        self.assertIsNone(timing["firstBodyMs"])
+        self.assertIsNone(timing["firstTokenMs"])
+        self.assertIsNone(timing["firstBodyEvent"])
+        out = s.extract_stream(result[1])
+        self.assertEqual(out["diagnostics"]["eventTypes"], {"message": 1})
+        self.assertEqual(out["bodyChars"], 0)
+        self.assertEqual(out["tokenBodyChars"], 0)
+
+    def test_plain_data_under_typed_event_is_measured_consistently(self):
+        # Non-JSON data under an explicit event: line IS measured the same in
+        # the live receipt path and the offline re-parse (etype comes from the
+        # event: line, body from the raw data string).
+        raw = b'event: token\ndata: plain text body\n\n'
+        _, timing = self.send_chunks([raw], [10, 10.2, 10.5])
+        self.assertAlmostEqual(timing["firstBodyMs"], 200.0)
+        self.assertAlmostEqual(timing["firstTokenMs"], 200.0)
+        self.assertEqual(timing["firstBodyEvent"], "token")
+        out = s.extract_stream(raw.decode("utf-8"))
+        self.assertEqual(out["diagnostics"]["jsonParseFailed"], 1)
+        self.assertEqual(out["tokenBodyChars"], len("plain text body"))
+        self.assertEqual(out["bodyChars"], len("plain text body"))
 
     def test_cli_exports_receipt_timing_while_offline_remains_unknown(self):
         chunks = [b'event: token\ndata: {"type":"token","data":"hello"}\n\n']
@@ -209,8 +256,14 @@ class ReceiptTimingTest(unittest.TestCase):
                 patch.object(s.time, "monotonic", side_effect=[10, 10.2, 10.5]), \
                 redirect_stdout(stdout):
             self.assertEqual(s.main(["--message", "synthetic", "--base", "http://fixture.invalid"]), 0)
-        self.assertAlmostEqual(json.loads(stdout.getvalue())["firstBodyMs"], 200.0)
-        self.assertIsNone(s.extract_stream(FIXTURE_OK)["firstBodyMs"])
+        doc = json.loads(stdout.getvalue())
+        self.assertAlmostEqual(doc["firstBodyMs"], 200.0)
+        self.assertAlmostEqual(doc["firstTokenMs"], 200.0)
+        self.assertEqual(doc["firstBodyEvent"], "token")
+        offline = s.extract_stream(FIXTURE_OK)
+        self.assertIsNone(offline["firstBodyMs"])
+        self.assertIsNone(offline["firstTokenMs"])
+        self.assertIsNone(offline["firstBodyEvent"])
 
 
 if __name__ == "__main__":

@@ -47,8 +47,7 @@ def run_ps(args, env=None, timeout=120):
     e = dict(os.environ)
     e.update(env or {})
     return subprocess.run(
-        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-         "-File", str(PS1)] + args,
+        ["powershell", "-NoProfile", "-File", str(PS1)] + args,
         capture_output=True, text=True, timeout=timeout, env=e,
         cwd=str(REPO))
 
@@ -56,11 +55,41 @@ def run_ps(args, env=None, timeout=120):
 class RefreshLimitedPlanTest(unittest.TestCase):
     def setUp(self):
         self.assertTrue(PS1.exists(), "chatgpt_oauth_refresh_limited.ps1 missing")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.stub = self.root / "stub_schtasks.cmd"
+        self.stub.write_text(STUB_CMD, encoding="ascii")
+        self.stub_log = self.root / "calls.log"
+
+    def _plan(self):
+        return run_ps(["-PlanOnly", "-Root", str(self.root),
+                       "-RunAsUser", "TESTDOM\\nninn",
+                       "-TaskName", "awx-test-shape",
+                       "-SchtasksExe", str(self.stub)],
+                      env={"STUB_LOG": str(self.stub_log)})
+
+    def test_plan_only_preserves_root(self):
+        def snapshot():
+            return {str(p.relative_to(self.root)):
+                    p.read_bytes() if p.is_file() else None
+                    for p in self.root.rglob("*")}
+
+        for sentinel in (False, True):
+            with self.subTest(sentinel=sentinel):
+                if sentinel:
+                    target = self.root / "var" / "awx-oauth-refresh-limited-task.cmd"
+                    target.parent.mkdir(exist_ok=True)
+                    target.write_bytes(b"@echo task-owned sentinel\r\n")
+                before = snapshot()
+                result = self._plan()
+                self.assertEqual(result.returncode, 0,
+                                 result.stdout + result.stderr)
+                self.assertEqual(snapshot(), before)
+                self.assertFalse(self.stub_log.exists())
 
     def test_plan_only_task_shape(self):
-        r = run_ps(["-PlanOnly", "-Root", str(REPO),
-                    "-RunAsUser", "TESTDOM\\nninn",
-                    "-TaskName", "awx-test-shape"])
+        r = self._plan()
         out = r.stdout + r.stderr
         self.assertEqual(r.returncode, 0, out)
         create = [line for line in out.splitlines() if "/Create" in line]
@@ -100,7 +129,7 @@ class RefreshLimitedFlowTest(unittest.TestCase):
         return env
 
     def args(self):
-        return ["-Root", str(REPO), "-RunAsUser", "TESTDOM\\nninn",
+        return ["-Root", self.tmp.name, "-RunAsUser", "TESTDOM\\nninn",
                 "-TaskName", "awx-test-flow", "-SchtasksExe", str(self.stub),
                 "-LogPath", str(self.app_log), "-VerdictPath", str(self.verdict)]
 

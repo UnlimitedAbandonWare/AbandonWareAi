@@ -74,10 +74,10 @@ def fake_jwt(sub):
 
 def write_pending(root, state=FAKE_STATE, verifier=FAKE_VERIFIER,
                   redirect="http://127.0.0.1:1455/auth/callback",
-                  client=ISSUED_CLIENT, issued_at=0):
+                  client=ISSUED_CLIENT, issued_at=1759200000.0):
     doc = {"schemaVersion": "awx.chatgpt-oauth-pending.v1", "state": state,
            "code_verifier": verifier, "redirect_uri": redirect,
-           "client_id": client, "issued_at": issued_at}
+           "client_id": client, "issued_at": issued_at, "nonce": "synthetic-login-nonce"}
     (root / ".secrets").mkdir(parents=True, exist_ok=True)
     (root / ".secrets" / "chatgpt_oauth_pending.json").write_text(
         json.dumps(doc), encoding="utf-8")
@@ -102,6 +102,33 @@ def token_http(tok=None, status=200):
     return fn
 
 
+def login_http(nonce, *, sub="subject-fixture", token_scope=None, expiry=3600, refresh=FAKE_REFRESH):
+    import jwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public = jwt.algorithms.RSAAlgorithm.to_jwk(private.public_key(), as_dict=True)
+    public.update(kid="fixture", alg="RS256")
+
+    def sign(subject, value):
+        return jwt.encode({"iss": F.OPENAI_ISSUER, "aud": ISSUED_CLIENT, "sub": subject,
+                           "nonce": value, "exp": int(time.time()) + 600},
+                          private, algorithm="RS256", headers={"kid": "fixture"})
+
+    calls = []
+    def fn(method, url, **kwargs):
+        calls.append({"method": method, "url": url, "form": kwargs.get("form")})
+        if url == F.OPENAI_JWKS:
+            return 200, {}, {"keys": [public]}
+        if url == F.TOKEN_ENDPOINT:
+            return 200, {}, {"access_token": FAKE_ACCESS,  "refresh_token": refresh,
+                             "id_token": sign(sub, nonce()), "expires_in": expiry,
+                             "scope": F.SCOPE if token_scope is None else token_scope, "token_type": "Bearer"}
+        return token_http()(method, url, **kwargs)
+    fn.calls = calls
+    fn.sign = sign
+    return fn
+
+
 def smoke_stream(events):
     chunks = []
     for ev, payload in events:
@@ -122,6 +149,26 @@ class FlowContractTest(unittest.TestCase):
         with contextlib.redirect_stdout(buf):
             rc = fn(*a, out=buf.write, **k)
         return rc, buf.getvalue()
+
+    def test_store_stamp_compares_metadata_without_opening_credentials(self):
+        import os
+        path = F.cred_file(self.root)
+        args = ns(root=str(self.root))
+        self.assertEqual(self.capture(F.cmd_store_stamp, args), (0, "missing"))
+        path.write_text("fixture-one", encoding="ascii")
+        with mock.patch.object(Path, "open", side_effect=AssertionError("credential contents opened")):
+            code, before = self.capture(F.cmd_store_stamp, args)
+            self.assertEqual(code, 0)
+            self.assertRegex(before, r"\Av1:[0-9a-f]{64}\Z")
+            self.assertEqual(self.capture(F.cmd_store_stamp, args), (0, before))
+        original = path.stat()
+        replacement = path.with_name("replacement.json")
+        replacement.write_text("fixture-two", encoding="ascii")
+        os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+        replacement.replace(path)
+        code, after = self.capture(F.cmd_store_stamp, args)
+        self.assertEqual(code, 0)
+        self.assertNotEqual(after, before)
 
     def test_pkce_s256(self):
         verifier, challenge = F.pkce_pair()
@@ -161,16 +208,18 @@ class FlowContractTest(unittest.TestCase):
             q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
             state = q["state"][0]
             redirect = q["redirect_uri"][0]
+            seen["nonce"] = q["nonce"][0]
 
             def hit():
                 time.sleep(0.2)
                 cb = redirect + f"?code={FAKE_CODE}&state={state}&client_id={ISSUED_CLIENT}"
                 urllib.request.urlopen(cb, timeout=5).read()
             threading.Thread(target=hit, daemon=True).start()
+            return True
 
-        http_fn = token_http()
+        http_fn = login_http(lambda: seen["nonce"])
         args = ns(root=str(self.root), port=0, wait=15, client_id=None,
-                  no_browser=False)
+                  no_browser=False, sync_models=True)
         rc, out = self.capture(F.cmd_login, args,
                                http_fn=http_fn, browser_fn=browser,
                                now=self.now)
@@ -184,6 +233,10 @@ class FlowContractTest(unittest.TestCase):
             .read_text())
         self.assertEqual(creds["access_token"], FAKE_ACCESS)
         self.assertEqual(creds["client_id"], ISSUED_CLIENT)
+        catalog = json.loads(F.models_file(self.root).read_text())
+        self.assertEqual(catalog["models"], ["gpt-5", "gpt-5-mini"])
+        self.assertEqual(catalog["catalog_account_fingerprint"], F.account_fingerprint(creds))
+        self.assertEqual([call["method"] for call in http_fn.calls], ["POST", "GET", "GET"])
         for s in SECRET_STRINGS:
             self.assertNotIn(s, out)
 
@@ -229,19 +282,22 @@ class FlowContractTest(unittest.TestCase):
 
     def test_login_offline_clears_pending(self):
         """A listener-mode login that completes consumes its pending state."""
+        seen = {}
         def browser(url):
             q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
             state, redirect = q["state"][0], q["redirect_uri"][0]
+            seen["nonce"] = q["nonce"][0]
 
             def hit():
                 time.sleep(0.2)
-                cb = redirect + f"?code={FAKE_CODE}&state={state}"
+                cb = redirect + f"?code={FAKE_CODE}&state={state}&client_id={ISSUED_CLIENT}"
                 urllib.request.urlopen(cb, timeout=5).read()
             threading.Thread(target=hit, daemon=True).start()
+            return True
 
         args = ns(root=str(self.root), port=0, wait=15, client_id=None,
                   no_browser=False, manual_url=None)
-        rc, _ = self.capture(F.cmd_login, args, http_fn=token_http(),
+        rc, _ = self.capture(F.cmd_login, args, http_fn=login_http(lambda: seen["nonce"]),
                              browser_fn=browser, now=self.now)
         self.assertEqual(rc, 0)
         self.assertFalse(
@@ -263,8 +319,8 @@ class FlowContractTest(unittest.TestCase):
         self.assertTrue(pending["state"])
 
     def test_login_manual_url_offline(self):
-        write_pending(self.root)
-        http_fn = token_http()
+        pending = write_pending(self.root)
+        http_fn = login_http(lambda: pending["nonce"])
         url = ("http://127.0.0.1:1455/auth/callback"
                f"?code={FAKE_CODE}&state={FAKE_STATE}&client_id={ISSUED_CLIENT}")
         args = ns(root=str(self.root), port=0, wait=15, client_id=None,
@@ -323,6 +379,76 @@ class FlowContractTest(unittest.TestCase):
                         browser_fn=lambda u: None,
                         out=lambda *a: None, now=self.now)
         self.assertEqual(cm.exception.code, 5)
+
+    def test_managed_browser_open_failure_preserves_existing_credentials(self):
+        previous = fake_creds(self.now)
+        write_creds(self.root, previous)
+        path = F.cred_file(self.root)
+        original = path.read_bytes()
+        http_fn = token_http()
+        args = ns(root=str(self.root), port=0, wait=1, client_id=None, no_browser=False, managed=True)
+        with self.assertRaises(F.FlowError) as failure:
+            F.cmd_login(args, http_fn=http_fn, browser_fn=lambda _: False, out=lambda _: None, now=self.now)
+        self.assertEqual(failure.exception.code, 6)
+        self.assertEqual(http_fn.calls, [])
+        self.assertEqual(path.read_bytes(), original)
+        self.assertFalse(F.pending_file(self.root).exists())
+
+    def test_reauthentication_validates_identity_before_replacing_credentials(self):
+        for outcome in ("same", "different", "wrong_nonce", "missing_scope", "bad_expiry", "bad_refresh"):
+            with self.subTest(outcome=outcome):
+                seen = {}
+                http_fn = login_http(lambda: seen["nonce"] if outcome != "wrong_nonce" else "wrong",
+                                     sub="other-fixture" if outcome == "different" else "subject-fixture",
+                                     token_scope="openid" if outcome == "missing_scope" else None,
+                                     expiry=0 if outcome == "bad_expiry" else 3600,
+                                     refresh={"invalid": True} if outcome == "bad_refresh" else FAKE_REFRESH)
+                write_creds(self.root, dict(fake_creds(self.now), access_token=FAKE_ACCESS_2,
+                                           id_token=http_fn.sign("subject-fixture", "prior")))
+                before = F.cred_file(self.root).read_bytes()
+                def open_browser(url):
+                    query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+                    seen["nonce"] = query["nonce"][0]
+                    self.assertEqual(query["client_id"], [ISSUED_CLIENT])
+                    redirect = query["redirect_uri"][0]
+                    def finish():
+                        with urllib.request.urlopen(redirect + f"?code={FAKE_CODE}&state={query['state'][0]}", timeout=5) as response:
+                            response.read()
+                    threading.Thread(target=finish, daemon=True).start()
+                    return True
+
+                args = ns(root=str(self.root), port=0, wait=2, client_id=None, no_browser=False, managed=True)
+                if outcome == "same":
+                    self.assertEqual(F.cmd_login(args, http_fn=http_fn, browser_fn=open_browser, out=lambda _: None), 0)
+                    self.assertEqual(F.load_credentials(self.root)["access_token"], FAKE_ACCESS)
+                else:
+                    with self.assertRaises(F.FlowError):
+                        F.cmd_login(args, http_fn=http_fn, browser_fn=open_browser, out=lambda _: None)
+                    self.assertEqual(F.cred_file(self.root).read_bytes(), before)
+                self.assertFalse(F.pending_file(self.root).exists())
+
+    def test_discard_only_recognized_expired_pending(self):
+        write_creds(self.root, fake_creds(self.now))
+        original = F.cred_file(self.root).read_bytes()
+        write_pending(self.root, issued_at=self.now - 10)
+        args = ns(root=str(self.root), discard_expired_pending=True)
+        with self.assertRaises(F.FlowError):
+            F.cmd_login(args, out=lambda _: None, now=self.now)
+        self.assertTrue(F.pending_file(self.root).exists())
+        import socket
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            redirect = f"http://127.0.0.1:{listener.getsockname()[1]}/auth/callback"
+            legacy = write_pending(self.root, issued_at=self.now - 601, redirect=redirect)
+            legacy.pop("nonce")
+            F.pending_file(self.root).write_text(json.dumps(legacy), encoding="utf-8")
+            with self.assertRaises(F.FlowError):
+                F.cmd_login(args, out=lambda _: None, now=self.now)
+            self.assertTrue(F.pending_file(self.root).exists())
+        self.assertEqual(F.cmd_login(args, out=lambda _: None, now=self.now), 0)
+        self.assertFalse(F.pending_file(self.root).exists())
+        self.assertEqual(F.cred_file(self.root).read_bytes(), original)
 
     def test_watch_token_once_refresh(self):
         write_creds(self.root, fake_creds(self.now, expires_in=100))

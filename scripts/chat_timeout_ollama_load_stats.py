@@ -18,11 +18,23 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import re
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+if sys.stdout and hasattr(sys.stdout, "buffer"):
+    try:
+        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+if sys.stderr and hasattr(sys.stderr, "buffer"):
+    try:
+        sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 KST = timezone(timedelta(hours=9))
 

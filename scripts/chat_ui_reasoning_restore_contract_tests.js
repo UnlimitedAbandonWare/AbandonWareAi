@@ -136,17 +136,19 @@ function hydrationHarness() {
     apiCall: async () => { calls++; return context.response(); },
     response: async () => ({ json: async () => ({ found: true, turnTraces: [], messages: [{ role: 'assistant', content: 'restored', turnId: 7 }] }) }),
     validateSessionDetail: (sid, detail) => detail.valid === false ? null : detail,
+    resetCurrentTurnPresentation() {},
     rememberCurrentSessionId() {}, clearSelectionEntropyTrace() {},
     appendMessage: (role, content) => { const node = { role, content, dataset: {} }; messages.push(node); return node; },
     applyRestoredTerminalStoppedState() {}, applyRestoredSessionSettings() {}, restoreSessionModeBadge() {},
-    resumeStoredRunIfNeeded() {}, focusRestoredComposerIfDocumentOwned() {},
+    resumeStoredRunIfNeeded() {}, focusRestoredComposerIfDocumentOwned() {}, restoreChatScrollAnchor: () => false,
     clearSessionModeDiagnostics() {}, clearActiveRunIdentity() {}, setStatusRailValue() {},
     forgetCurrentSessionId() { context.state.currentSessionId = null; },
     clearOrphanedSessionlessTranscript() { messages.length = 0; },
     isHttp403: error => error?.status === 403,
   });
   vm.runInContext('let restoredSessionHydrated = false; let restoredSessionHydrationGeneration = 0;\n' +
-    activeFunction('restoredMessageRenderState') + '\n' + activeFunction('hydrateRestoredSessionTranscript'), context);
+    ['restoredMessageRenderState', 'appendRestoredTranscriptMessage', 'hydrateRestoredSessionTranscript']
+      .map(activeFunction).join('\n'), context);
   return { context, messages, calls: () => calls, hydrate: () => context.hydrateRestoredSessionTranscript(),
     run: text => vm.runInContext(text, context) };
 }

@@ -33,6 +33,8 @@ function harness() {
   const context = vm.createContext({
     window: {}, document: { createElement: node, createTextNode: text => ({ textContent: text }) },
     state: {}, dom: { streamStatus: node() }, assistantReasoningStates: new WeakMap(),
+    visibleFinalRuns: new WeakMap(), finalizedAnswerUnderstanding: new WeakSet(),
+    answerUnderstanding: new WeakMap(), requestedAnswerUnderstanding: new WeakSet(),
     isAssistantStreamStopped: bubble => bubble?.dataset?.streamCancelState === 'stopped',
     clearAssistantPendingPlaceholder(bubble) { delete bubble.dataset.pendingPlaceholder; },
     recordChatTransitionDebug() {}, scrollChatToBottom() {}, reflectAssistantModelFallback() {},
@@ -62,7 +64,7 @@ function harness() {
   const functions = ['filterAssistantReasoningChunk', 'stripAssistantReasoningBlocks',
     'appendTextWithBreaks', 'renderAssistantAnswer', 'markAssistantAnswerReady',
     'renderAssistantFinalAnswer', 'chatFailureMessage', 'renderChatFailureNotice',
-    'applyChatFailureState', 'setCoreStatus', 'renderChatEvent'];
+    'applyChatFailureState', 'setCoreStatus', 'normalizeMessageTurnId', 'renderAnswerUnderstanding', 'renderChatEvent'];
   vm.runInContext(functions.map(activeFunction).join('\n'), context);
   context.dom.coreStatusRail = node();
   return { assistant, signals, statuses, context,

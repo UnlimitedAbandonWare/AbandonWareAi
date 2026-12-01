@@ -15,31 +15,59 @@ function section(start, end) {
 }
 
 async function probe({ type = 'final', close = false, readError = false,
-  cancelOutcome = 'resolve', renderError = false, stale = false } = {}) {
+  cancelOutcome = 'resolve', renderError = false, stale = false,
+  frames = null, coalesce = false, delayMs = 0, productionRenderer = false,
+  readErrorAfterFrames = false, trackRun = false } = {}) {
   let cancelCount = 0;
   let renderCount = 0;
+  let ackCount = 0;
+  let activeRun = trackRun ? { sessionId: 1, runToken: 'fixture-run' } : null;
   let heartbeatStops = 0;
+  const rendered = [];
+  const timers = [];
+  const coreStatuses = [];
+  let fixtureController;
   const body = new ReadableStream({
     start(controller) {
+      fixtureController = controller;
       if (readError) return controller.error(new TypeError('fixture transport read failed'));
-      if (type) controller.enqueue(new TextEncoder().encode(
-        `event: ${type}\ndata: ${JSON.stringify({ type, data: 'answer', code: 'cancelled' })}\n\n`));
-      if (close) controller.close();
+      let chunks = (frames || (type ? [{ event: type,
+        payload: { type, data: 'answer', code: 'cancelled' } }] : []))
+        .map(frame => `event: ${frame.event}\ndata: ${JSON.stringify(frame.payload)}\n\n`);
+      if (coalesce && chunks.length) chunks = [chunks.join('')];
+      chunks.forEach((chunk, index) => {
+        const emit = () => {
+          controller.enqueue(new TextEncoder().encode(chunk));
+          if (close && index === chunks.length - 1) controller.close();
+        };
+        if (index && delayMs) timers.push(setTimeout(emit, index * delayMs));
+        else emit();
+      });
+      if (close && !chunks.length) controller.close();
+    },
+    pull(controller) {
+      if (readErrorAfterFrames) controller.error(new TypeError('fixture transport read failed'));
     },
     cancel() {
       cancelCount++;
+      timers.forEach(clearTimeout);
       if (cancelOutcome === 'reject') return Promise.reject(new Error('fixture cancel failed'));
       if (cancelOutcome === 'pending') return new Promise(() => {});
     }
-  });
+  }, { highWaterMark: readErrorAfterFrames ? 0 : 1 });
   const assistant = { dataset: {} };
+  const progressWrites = [];
+  const progress = {
+    get textContent() { return progressWrites.at(-1) || ''; },
+    set textContent(value) { progressWrites.push(value); }
+  };
   const noop = () => {};
   const context = vm.createContext({
     ReadableStream, AbortController, TextEncoder, TextDecoder, Uint8Array,
-    Promise, Date, console,
+    Promise, Date, console, setTimeout, clearTimeout,
     MAX_SSE_EVENT_UTF8_BYTES: 131072, STREAM_STALE_WAIT_MS: 15000,
-    document: { getElementById: () => assistant },
-    window: { setInterval: () => 1 },
+    document: { getElementById: id => id === 'chatRagProgress' ? progress : assistant },
+    window: { setInterval: () => 1, setTimeout, clearTimeout },
     activeStreamAssistant: null, streamController: null, activeStreamHeartbeatTimer: null,
     streamCancelRequested: false, streamRenderSuppressed: false,
     nowMs: () => Date.now(),
@@ -53,19 +81,21 @@ async function probe({ type = 'final', close = false, readError = false,
     isAssistantStreamStopped: () => false,
     isActiveStreamRenderTarget: () => !stale,
     recordChatTransitionDebug: noop,
-    activeRunIdentitySnapshot: () => null,
-    clearActiveRunIdentity: noop, applyChatResponseHeaders: noop,
+    activeRunIdentitySnapshot: () => activeRun,
+    clearActiveRunIdentity: () => { activeRun = null; },
+    acknowledgeExactRun: async () => { ackCount++; return false; },
+    applyChatResponseHeaders: noop,
     classifyChatFailure: meta => meta,
-    sseFailureCode: payload => payload.code,
     chatFailureError: meta => Object.assign(new Error('chat_failure'), { chatFailure: meta }),
     streamProtocolError: code => Object.assign(new Error(code), { streamFailureCode: code }),
     streamAbortError: () => Object.assign(new Error('abort'), { name: 'AbortError' }),
     responseHeader: (_response, name) => name.toLowerCase() === 'content-type' ? 'text/event-stream' : null,
     async fetch() { return { ok: true, status: 200, body }; },
-    renderChatEvent() {
+    renderChatEvent(payload, _assistant, eventType) {
       renderCount++;
       if (renderError) throw new Error('fixture render failed');
-      assistant.dataset.ariaText = 'answer';
+      rendered.push({ payload, eventType });
+      assistant.dataset.ariaText = payload.data || '';
     },
     // Use the production parser and decoder. This fixture mocks only the DOM,
     // HTTP response and lifecycle collaborators, not the reader being tested.
@@ -74,7 +104,33 @@ async function probe({ type = 'final', close = false, readError = false,
       return value.startsWith(' ') ? value.slice(1) : value;
     }
   });
+  vm.runInContext(section('const CHAT_FAILURE_BODY_CODES =', 'let chatAccessState ='), context);
+  vm.runInContext(section('function sseFailureCode(', 'function chatRetryAt('), context);
   vm.runInContext(section('function createSseEventParser(', 'function streamClientDeadlineError('), context);
+  if (productionRenderer) {
+    Object.assign(context, {
+      state: { currentSessionId: null }, dom: { modelSelect: { value: 'fixture' } },
+      assistantReasoningStates: new WeakMap(), currentTurnHealthOverlay: null,
+      clearAssistantPendingPlaceholder: noop, stripAssistantReasoningBlocks: value => value,
+      sessionIdFromPayload: () => null, finalAnswerMode: () => null,
+      normalizedAnswerMode: () => null, scrollChatToBottom: noop,
+      renderAssistantFinalAnswer(bubble, text) {
+        renderCount++;
+        bubble.dataset.ariaText = text;
+      },
+      setStatusRailValue: noop, modelStatusRailValue: value => value,
+      renderExecutionModeReceipt: noop, suppressDirectLiteralDiagnostics: () => true,
+      suppressCompactExternalProofDiagnostics: () => true, suppressLocalUiModeDiagnostics: () => true,
+      resetCurrentTurnHealthOverlay: noop, renderPrimaryDiagnostic: noop,
+      selectPrimaryDiagnostic: () => ({}), persistAnswerModeBadge: noop,
+      upsertSessionModeBadgeInList: noop, renderGoogleSearchRescue: noop,
+      renderChatFailureNotice: noop, applyChatFailureState: noop,
+      setCoreStatus: status => coreStatuses.push(status), strictBackendSessionId: () => null
+    });
+    assistant.replaceChildren = () => { assistant.dataset.ariaText = ''; };
+    vm.runInContext(section('function normalizeMessageTurnId(', '\nfunction ') + '\n' +
+      section('function renderChatEvent(', '\nfunction '), context);
+  }
   vm.runInContext(section('async function streamChat(', 'function dispatchBrainStateSignal('), context);
   let error = null;
   let timeout;
@@ -82,17 +138,37 @@ async function probe({ type = 'final', close = false, readError = false,
     await Promise.race([
       context.streamChat({ sessionId: 1 }, 'assistant-fixture'),
       new Promise((_, reject) => {
-        timeout = setTimeout(() => reject(new Error('cleanup blocked terminal completion')), 1000);
+        timeout = setTimeout(() => {
+          const failure = new Error('cleanup blocked terminal completion');
+          fixtureController.error(failure);
+          reject(failure);
+        }, 2000);
       })
     ]);
   } catch (failure) {
     error = failure;
   } finally {
     clearTimeout(timeout);
+    timers.forEach(clearTimeout);
   }
   await Promise.resolve();
-  return { body, cancelCount, renderCount, heartbeatStops, error };
+  return { body, cancelCount, renderCount, heartbeatStops, error, rendered, assistant, coreStatuses, ackCount, activeRun, progressWrites };
 }
+
+test('streaming writes the same progress stage only once', async () => {
+  const tokenCount = 128;
+  const frames = Array.from({ length: tokenCount }, () => ({
+    event: 'token', payload: { type: 'token', data: 'x' }
+  }));
+  frames.push({ event: 'final', payload: { type: 'final', data: 'complete' } });
+
+  const result = await probe({ frames, coalesce: true });
+  assert.equal(result.error, null);
+  assert.equal(result.renderCount, tokenCount + 1);
+  assert.equal(result.progressWrites.length, 3);
+  assert.deepEqual(result.progressWrites.map(text => text.split(' / ').at(-1)),
+    ['응답 · 대기', '응답 · 스트리밍', '응답 · 최종 수신']);
+});
 
 test('final event cancels an open response and releases its reader lock', async () => {
   const result = await probe();
@@ -157,4 +233,165 @@ test('a naturally closed final releases its reader without invoking source cance
   assert.equal(result.error, null);
   assert.equal(result.cancelCount, 0);
   assert.equal(result.body.locked, false);
+});
+
+const oauthCode = 'chatgpt_oauth_response_incomplete';
+const oauthError = { event: 'error', payload: { type: 'error', data: oauthCode } };
+const partialFinal = { event: 'final', payload: {
+  type: 'final', data: 'synthetic partial answer',
+  generationTermination: { status: 'incomplete', reason: oauthCode, partial: true, hasText: true }
+} };
+
+for (const transport of [
+  { label: 'same chunk', coalesce: true },
+  { label: 'separate chunks', delayMs: 10 }
+]) {
+  test(`OAuth error preserves its matching incomplete final in ${transport.label}`, async () => {
+    const result = await probe({ frames: [oauthError, partialFinal], productionRenderer: true, ...transport });
+    assert.equal(result.assistant.dataset.ariaText, partialFinal.payload.data,
+      'the consumer must deliver the partial answer to the existing incomplete-final renderer');
+    assert.equal(result.renderCount, 1);
+    assert.equal(result.assistant.dataset.state, 'error', 'the actual renderer must keep generation incomplete');
+    assert.equal(result.coreStatuses.includes('done'), false, 'no completed-answer signal is allowed');
+    assert.equal(result.error, null,
+      'a handled incomplete final must not trigger caller rollback or another failure notice');
+    assert.equal(result.cancelCount, 1);
+    assert.equal(result.body.locked, false);
+  });
+}
+
+test('ordinary errors still block late tokens and final answers', async () => {
+  const result = await probe({ coalesce: true, frames: [
+    { event: 'error', payload: { type: 'error', data: 'auth_required' } },
+    { event: 'token', payload: { type: 'token', data: 'late token' } }, partialFinal
+  ] });
+  assert.equal(result.renderCount, 0);
+  assert.equal(result.error?.chatFailure?.streamCode, 'auth_required');
+  assert.equal(result.body.locked, false);
+});
+
+for (const next of [
+  { event: 'token', payload: { type: 'token', data: 'late token' } },
+  { event: 'final', payload: { type: 'final', data: 'late complete answer' } },
+  { event: 'final', payload: { ...partialFinal.payload,
+    generationTermination: { ...partialFinal.payload.generationTermination, reason: 'unrelated' } } }
+]) {
+  test(`OAuth failure rejects an unrelated ${next.event} receipt`, async () => {
+    const result = await probe({ frames: [oauthError, next] });
+    assert.equal(result.renderCount, 0);
+    assert.equal(result.error?.chatFailure?.streamCode, null);
+    assert.equal(result.body.locked, false);
+  });
+}
+
+test('OAuth error without its final preserves failure on EOF', async () => {
+  const result = await probe({ frames: [oauthError], close: true });
+  assert.equal(result.error?.chatFailure?.streamCode, null);
+  assert.equal(result.renderCount, 0);
+  assert.equal(result.body.locked, false);
+});
+
+test('OAuth terminal failure survives a rejected read before the partial final', async () => {
+  const result = await probe({ frames: [oauthError], readErrorAfterFrames: true, trackRun: true });
+  assert.equal(result.error?.chatFailure?.streamCode, null);
+  assert.equal(result.activeRun, null);
+  assert.equal(result.renderCount, 0);
+  assert.equal(result.body.locked, false);
+});
+
+test('OAuth partial final renders without a persisted-delivery acknowledgment', async () => {
+  const result = await probe({ frames: [oauthError, partialFinal], trackRun: true });
+  assert.equal(result.error, null);
+  assert.equal(result.renderCount, 1);
+  assert.equal(result.ackCount, 0);
+  assert.equal(result.activeRun, null);
+  const complete = await probe({ trackRun: true });
+  assert.equal(complete.ackCount, 1);
+});
+
+test('OAuth error without its final cannot keep an open reader waiting indefinitely', async () => {
+  const result = await probe({ frames: [oauthError] });
+  assert.equal(result.error?.chatFailure?.streamCode, null);
+  assert.equal(result.cancelCount, 1);
+  assert.equal(result.body.locked, false);
+});
+
+for (const [event, payloadType] of [['final', 'token'], ['error', 'token'], ['token', 'final']]) {
+  test(`conflicting ${event}/${payloadType} terminal types fail closed without waiting for EOF`, async () => {
+    const result = await probe({ frames: [{ event,
+      payload: { type: payloadType, data: 'synthetic conflicting receipt' } }] });
+    assert.equal(result.error?.chatFailure?.protocolCode, 'malformed_terminal_event');
+    assert.equal(result.renderCount, 0);
+    assert.equal(result.cancelCount, 1);
+    assert.equal(result.body.locked, false);
+  });
+}
+
+test('default message envelopes still accept a payload final', async () => {
+  const result = await probe({ frames: [{ event: 'message', payload: { type: 'final', data: 'answer' } }] });
+  assert.equal(result.error, null);
+  assert.equal(result.renderCount, 1);
+  assert.equal(result.body.locked, false);
+});
+
+function recoveryFixture(apiCall) {
+  const timers = new Map();
+  const expectedRun = { sessionId: 1, runToken: 'synthetic' };
+  const context = vm.createContext({
+    AbortController,
+    apiCall,
+    chatTraceRequestUrl: url => url,
+    withChatCorrelationHeaders: headers => headers,
+    sameActiveRunIdentity: run => run === expectedRun,
+    clearActiveRunIdentityIfMatch() {},
+    window: {
+      setTimeout(callback, delay) {
+        assert.equal(delay, 5000);
+        const handle = Symbol('recovery timer');
+        timers.set(handle, callback);
+        return handle;
+      },
+      clearTimeout: handle => timers.delete(handle)
+    }
+  });
+  vm.runInContext(section('async function recoverExactRunAfterTransportLoss(',
+    'function reconcileRestoredSessionTranscript('), context);
+  return { recover: () => context.recoverExactRunAfterTransportLoss(expectedRun, 'synthetic'), timers };
+}
+
+for (const stage of ['headers', 'body']) {
+  test('exact-run recovery bounds stalled ' + stage + ' before touching the partial answer', async () => {
+    const stalled = new Promise(() => {});
+    let signal;
+    let jsonRead = false;
+    const fixture = recoveryFixture(async (_url, options) => {
+      signal = options.signal;
+      return stage === 'headers' ? stalled : { json() {
+        jsonRead = true;
+        return stalled;
+      } };
+    });
+    const recovery = fixture.recover();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(jsonRead, stage === 'body');
+    assert.equal(fixture.timers.size, 1);
+    assert.equal(signal?.aborted, false);
+    fixture.timers.values().next().value();
+
+    assert.equal(await recovery, false);
+    assert.equal(signal.aborted, true);
+    assert.equal(fixture.timers.size, 0);
+  });
+}
+
+test('exact-run recovery clears its timer on an ordinary state response', async () => {
+  let signal;
+  const fixture = recoveryFixture(async (_url, options) => {
+    signal = options.signal;
+    return { json: async () => ({ attachable: false }) };
+  });
+
+  assert.equal(await fixture.recover(), false);
+  assert.equal(signal?.aborted, false);
+  assert.equal(fixture.timers.size, 0);
 });
