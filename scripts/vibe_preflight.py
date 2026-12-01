@@ -1,0 +1,659 @@
+"""vibe_preflight - one-call session-startup cockpit (stdlib only, read-only).
+
+Collapses the 4-8 shell calls agents make at session start into a single
+<500ms probe. Checks (all observations, never guesses, never mutations):
+
+  contextPack   data/agent-handoff/toolopt1101-context-pack/CONTEXT_PACK.md
+  memsync       shared-memory heartbeat/state + SHARED_MEMORY/OUTBOX mtimes
+  leases        __patch_drop__/source-edit-locks/*.lock (active/expired)
+  journals      data/agent-handoff/codex-autonomy/*/journal.json in_progress
+  liveState     data/agent-handoff/LIVE_STATE.md freshness
+  codexSession  newest ~/.codex/sessions rollout token_count (tail read)
+  activePack    optional --active-pack: in-process CONTEXT_PACK staleness
+                digest (same verdict as build_codex_context_pack --check)
+  toolPick      optional --with-tool-pick "<ask>": in-process dot_tool_pick
+                digest (same pick as dot_tool_pick.py "<ask>", no subprocess)
+  live18180     optional --check-live HTTP probe of the primary surface
+
+Usage: python -B scripts/vibe_preflight.py [--json] [--root DIR]
+       [--codex-home DIR] [--check-live] [--live-url URL]
+       [--active-pack] [--with-tool-pick "<ask>"]
+Exit 0 always; degraded surfaces are fields, not exit codes.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import time
+from datetime import datetime, timezone, timedelta
+
+KST = timezone(timedelta(hours=9))
+TAIL_BYTES = 262144
+JOURNAL_HEAD = 768
+CAP_TEXT = 160
+
+
+def _now():
+    return datetime.now(timezone.utc)
+
+
+def _age_min(mtime):
+    return round((time.time() - mtime) / 60.0, 1)
+
+
+def _read_json(path, cap=524288):
+    try:
+        if os.stat(path).st_size > cap:
+            return None
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def _file_row(path):
+    row = {"present": path.is_file()}
+    if not row["present"]:
+        return row
+    try:
+        stat = path.stat()
+        row["bytes"] = stat.st_size
+        row["ageMin"] = _age_min(stat.st_mtime)
+    except OSError as exc:
+        row["error"] = type(exc).__name__
+    return row
+
+
+def _sha12(path):
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+    except OSError:
+        return None
+
+
+def check_context_pack(root):
+    path = root / "data/agent-handoff/toolopt1101-context-pack/CONTEXT_PACK.md"
+    row = _file_row(path)
+    row["status"] = "ok" if row.get("present") else "warn"
+    if row["present"]:
+        row["sha256"] = _sha12(path)
+        if row.get("ageMin", 0) > 60:
+            row["status"] = "warn"
+            row["reason"] = "stale>60m"
+    return row
+
+
+def check_memsync(root):
+    h = root / "data/agent-handoff"
+    hb_raw = _read_json(h / "shared-memory/heartbeat.json")
+    st_raw = _read_json(h / "shared-memory/state.json")
+    hb = hb_raw if isinstance(hb_raw, dict) else {}
+    state = st_raw if isinstance(st_raw, dict) else {}
+    row = {
+        "status": "ok",
+        "heartbeatTs": hb.get("ts"),
+        "heartbeatPid": hb.get("pid"),
+        "version": hb.get("version"),
+        "stateEntries": (state.get("stats") or {}).get("entries")
+        if isinstance(state.get("stats"), dict) else None,
+        "grokSessionChanged": (h / "GROK_SESSION_CHANGED.flag").is_file(),
+        "sharedMemory": _file_row(h / "SHARED_MEMORY.md"),
+        "memoryForDot": _file_row(h / "MEMORY_FOR_DOT.md"),
+        "dotOutbox": _file_row(h / "DOT_OUTBOX.md"),
+    }
+    if (hb_raw is not None and not isinstance(hb_raw, dict)) or (
+            st_raw is not None and not isinstance(st_raw, dict)):
+        row["status"] = "warn"
+        row["reason"] = "memsync-malformed-json"
+    elif not hb and not state:
+        row["status"] = "warn"
+        row["reason"] = "memsync-state-absent"
+    return row
+
+
+def _lease_state(path, now):
+    try:
+        import risk_tier_oracle
+    except ImportError:
+        from scripts import risk_tier_oracle  # type: ignore
+    state, _doc = risk_tier_oracle.lease_state_for_lock(path, now=now)
+    return state
+
+
+def check_leases(root):
+    row = {"status": "ok", "lockDir": "__patch_drop__/source-edit-locks",
+           "active": 0, "expired": 0, "unreadable": 0, "total": 0,
+           "sampleTopics": []}
+    lock_root = root / row["lockDir"]
+    try:
+        locks = sorted(p for p in lock_root.iterdir() if p.suffix == ".lock")
+    except OSError:
+        row["status"] = "ok"
+        row["note"] = "lock-dir-absent"
+        return row
+    now = _now()
+    for lock in locks:
+        row["total"] += 1
+        state = _lease_state(lock, now)
+        row[state] = row.get(state, 0) + 1
+        if len(row["sampleTopics"]) < 5 and state != "expired":
+            row["sampleTopics"].append(lock.name[:60])
+    return row
+
+
+def _top_level_fields(head):
+    """Extract depth-1 status/agent/endedAtUtc without matching nested dicts."""
+    found = {}
+    i, n, depth = 0, len(head), 0
+    while i < n and len(found) < 3:
+        ch = head[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth <= 0:
+                break
+        elif ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+        elif ch == '"' and depth == 1:
+            j = head.find('"', i + 1)
+            while j != -1 and head[j - 1] == "\\":
+                j = head.find('"', j + 1)
+            if j == -1:
+                break
+            key = head[i + 1:j]
+            k = j + 1
+            while k < n and head[k] in " \t\r\n":
+                k += 1
+            if k < n and head[k] == ":":
+                k += 1
+                while k < n and head[k] in " \t\r\n":
+                    k += 1
+                if key == "events":
+                    break
+                if key in ("status", "agent", "endedAtUtc") and k < n:
+                    if head[k] == '"':
+                        v_end = head.find('"', k + 1)
+                        while v_end != -1 and head[v_end - 1] == "\\":
+                            v_end = head.find('"', v_end + 1)
+                        if v_end != -1:
+                            found[key] = head[k + 1:v_end]
+                            i = v_end
+                            i += 1
+                            continue
+                    elif head[k:k + 4] == "null":
+                        found[key] = None
+                        i = k + 3
+            i = j
+        elif ch == '"':
+            j = head.find('"', i + 1)
+            while j != -1 and head[j - 1] == "\\":
+                j = head.find('"', j + 1)
+            if j == -1:
+                break
+            i = j
+        i += 1
+    return found
+
+
+def _journal_status(path):
+    """Fast raw head-read skipping closed journals before parsing fields."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    except OSError:
+        return None, None, False
+    try:
+        raw = os.read(fd, JOURNAL_HEAD)
+    except OSError:
+        return None, None, False
+    finally:
+        os.close(fd)
+    if b'"in_progress"' not in raw and (
+        b'"status"' in raw or len(raw) < JOURNAL_HEAD
+    ):
+        return None, None, False
+    fields = _top_level_fields(raw.decode("utf-8", "replace"))
+    if "status" in fields:
+        return (fields.get("status"), fields.get("agent"),
+                bool(fields.get("endedAtUtc")))
+    doc = _read_json(path)
+    if not isinstance(doc, dict):
+        return None, None, False
+    return (doc.get("status"), doc.get("agent"), bool(doc.get("endedAtUtc")))
+
+
+def check_journals(root):
+    row = {"status": "ok", "inProgress": 0, "agents": [], "sample": []}
+    base = root / "data/agent-handoff/codex-autonomy"
+    try:
+        entries = [(e.name, os.path.join(e.path, "journal.json"))
+                   for e in os.scandir(base) if e.is_dir()]
+    except OSError:
+        row["note"] = "journal-dir-absent"
+        return row
+    jpaths = [p for _, p in entries]
+    if len(jpaths) > 200:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=32) as pool:
+            statuses = list(pool.map(_journal_status, jpaths, chunksize=128))
+    else:
+        statuses = [_journal_status(p) for p in jpaths]
+    hits = []
+    for (name, _), (status, agent, ended) in zip(entries, statuses):
+        if status == "in_progress" and not ended:
+            row["inProgress"] += 1
+            hits.append((name, agent))
+    for name, agent in sorted(hits):
+        if agent and agent not in row["agents"]:
+            row["agents"].append(agent)
+        if len(row["sample"]) < 5:
+            row["sample"].append(name[:60])
+    row["agents"] = row["agents"][:8]
+    return row
+
+
+def check_live_state(root):
+    row = _file_row(root / "data/agent-handoff/LIVE_STATE.md")
+    row["status"] = "ok" if row.get("present") else "warn"
+    return row
+
+
+def _newest_rollout(sessions):
+    try:
+        years = sorted((p for p in sessions.iterdir() if p.is_dir()),
+                       key=lambda p: p.name, reverse=True)
+    except OSError:
+        return None
+    for year in years[:2]:
+        try:
+            months = sorted((p for p in year.iterdir() if p.is_dir()),
+                            key=lambda p: p.name, reverse=True)
+        except OSError:
+            continue
+        for month in months[:2]:
+            try:
+                days = sorted((p for p in month.iterdir() if p.is_dir()),
+                              key=lambda p: p.name, reverse=True)
+            except OSError:
+                continue
+            for day in days[:3]:
+                try:
+                    files = sorted(day.glob("rollout-*.jsonl"),
+                                   key=lambda p: p.stat().st_mtime,
+                                   reverse=True)
+                except OSError:
+                    continue
+                if files:
+                    return files[0]
+    return None
+
+
+def _tail_tokens(path):
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as fh:
+            fh.seek(max(0, size - TAIL_BYTES))
+            tail = fh.read().decode("utf-8", "replace")
+    except OSError as exc:
+        return {"status": "locked", "error": type(exc).__name__}
+    info = None
+    for line in reversed(tail.splitlines()):
+        if '"token_count"' not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        payload = obj.get("payload")
+        if isinstance(payload, dict) and payload.get("type") == "token_count":
+            info = payload
+            break
+    if not isinstance(info, dict) or not isinstance(info.get("info"), dict):
+        return {"status": "no-token-events"}
+    body = info["info"]
+    last_u = body.get("last_token_usage")
+    total_u = body.get("total_token_usage")
+    rate_limits = info.get("rate_limits")
+    rate = rate_limits.get("primary") if isinstance(rate_limits, dict) else None
+    last = last_u.get("total_tokens") if isinstance(last_u, dict) else None
+    total = total_u.get("total_tokens") if isinstance(total_u, dict) else None
+    window = body.get("model_context_window")
+    row = {"status": "ok", "lastTokens": last, "totalTokens": total,
+           "contextWindow": window,
+           "rateUsedPercent": (rate.get("used_percent")
+                               if isinstance(rate, dict) else None)}
+    if (isinstance(last, (int, float)) and not isinstance(last, bool)
+            and isinstance(window, (int, float))
+            and not isinstance(window, bool) and window > 0):
+        row["contextUsedPercent"] = round(100.0 * last / window, 1)
+    return row
+
+
+def check_codex_session(codex_home):
+    sessions = codex_home / "sessions"
+    row = {"status": "ok", "sessionsDir": str(sessions)}
+    if not sessions.is_dir():
+        row.update(status="warn", reason="sessions-dir-absent")
+        return row
+    rollout = _newest_rollout(sessions)
+    if rollout is None:
+        row.update(status="warn", reason="no-rollout-files")
+        return row
+    row["file"] = rollout.name
+    row.update(_tail_tokens(rollout))
+    return row
+
+
+def _is_local_http_url(url, urlparse_mod):
+    parsed = urlparse_mod.urlsplit(str(url))
+    host = (parsed.hostname or "").lower()
+    return (parsed.scheme in ("http", "https")
+            and host in ("127.0.0.1", "localhost", "::1"))
+
+
+def check_live(url, timeout):
+    from urllib import parse as urlparse
+    from urllib import request as urlrequest
+    from urllib.error import HTTPError, URLError
+    if not _is_local_http_url(url, urlparse):
+        return {"status": "warn", "up": False,
+                "error": "non-local-url-blocked", "ms": 0}
+
+    class _LocalOnlyRedirect(urlrequest.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            target = urlparse.urljoin(req.full_url, str(newurl))
+            if not _is_local_http_url(target, urlparse):
+                raise HTTPError(target, code, "non-local-redirect-blocked",
+                                headers, fp)
+            return super().redirect_request(
+                req, fp, code, msg, headers, target)
+
+    start = time.monotonic()
+    try:
+        if getattr(urlrequest.urlopen, "__module__", "") == "urllib.request":
+            resp_ctx = urlrequest.build_opener(
+                _LocalOnlyRedirect()).open(url, timeout=timeout)
+        else:
+            resp_ctx = urlrequest.urlopen(url, timeout=timeout)
+        with resp_ctx as resp:
+            final_url = resp.geturl() if hasattr(resp, "geturl") else url
+            if final_url and not _is_local_http_url(final_url, urlparse):
+                return {"status": "warn", "up": False,
+                        "error": "non-local-redirect-blocked",
+                        "ms": round((time.monotonic() - start) * 1000)}
+            code = resp.getcode()
+        return {"status": "ok", "up": True, "code": code,
+                "ms": round((time.monotonic() - start) * 1000)}
+    except HTTPError as exc:
+        ms = round((time.monotonic() - start) * 1000)
+        if exc.msg == "non-local-redirect-blocked":
+            return {"status": "warn", "up": False, "code": exc.code,
+                    "error": "non-local-redirect-blocked", "ms": ms}
+        return {"status": "ok", "up": True, "code": exc.code, "ms": ms}
+    except (URLError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        return {"status": "warn", "up": False,
+                "error": str(reason)[:CAP_TEXT],
+                "ms": round((time.monotonic() - start) * 1000)}
+
+
+def check_tool_pick(root, ask, for_agent=None, uaw_cached_only=True):
+    """In-process dot_tool_pick digest — same pick as the CLI, no subprocess."""
+    try:
+        try:
+            from dot_tool_pick import pick as _pick
+        except ModuleNotFoundError:
+            from scripts.dot_tool_pick import pick as _pick
+    except ModuleNotFoundError:
+        return {"status": "skip", "reason": "dot-tool-pick-module-absent"}
+    try:
+        doc = _pick(Path(root), str(ask or ""), for_agent=for_agent,
+                    uaw_cached_only=uaw_cached_only)
+    except TypeError:
+        try:
+            doc = _pick(Path(root), str(ask or ""), for_agent=for_agent)
+        except Exception as exc:
+            return {"status": "warn", "reason": type(exc).__name__}
+    except Exception as exc:
+        return {"status": "warn", "reason": type(exc).__name__}
+    if not isinstance(doc, dict):
+        return {"status": "warn", "reason": "pick-returned-non-dict"}
+    skill = doc.get("skill")
+    row = {"status": "ok",
+           "intent": doc.get("intent"),
+           "triggerId": doc.get("triggerId"),
+           "skill": skill.get("name") if isinstance(skill, dict) else None,
+           "primaryCommand": str(doc.get("primaryCommand") or "")[:160],
+           "routeMode": doc.get("routeMode"),
+           "verifiedExisting": bool(doc.get("verifiedExisting")),
+           "executionStatus": doc.get("executionStatus") or "NOT_RUN"}
+    missing = doc.get("missingPaths")
+    if missing:
+        row["missingPaths"] = missing[:4]
+    return row
+
+
+def check_active_pack(root, codex_home):
+    """In-process CONTEXT_PACK staleness digest (cache=False -> zero writes)."""
+    try:
+        try:
+            from build_codex_context_pack import pack_digest
+        except ModuleNotFoundError:
+            from scripts.build_codex_context_pack import pack_digest
+    except ModuleNotFoundError:
+        return {"status": "skip", "reason": "pack-builder-module-absent"}
+    pack = root / "data/agent-handoff/toolopt1101-context-pack/CONTEXT_PACK.md"
+    try:
+        digest = pack_digest(root, Path(codex_home) / "skills", pack,
+                             cache=False)
+    except Exception as exc:
+        return {"status": "warn", "reason": type(exc).__name__}
+    row = {"status": "ok", "check": digest["check"],
+           "sources": digest["sources"]}
+    if digest["stale"]:
+        row["staleTop"] = digest["staleTop"]
+    if digest["check"] != "FRESH":
+        row["status"] = "warn"
+    return row
+
+
+def collect(root, codex_home, live_url=None, live_timeout=1.5,
+            tool_pick=None, active_pack=False, for_agent=None,
+            uaw_cached_only=True, risk_tier=None):
+    skipped = []
+    checks = {
+        "contextPack": check_context_pack(root),
+        "memsync": check_memsync(root),
+        "leases": check_leases(root),
+        "journals": check_journals(root),
+        "liveState": check_live_state(root),
+        "codexSession": check_codex_session(codex_home),
+    }
+    checks["toolPick"] = (
+        check_tool_pick(root, tool_pick, for_agent,
+                        uaw_cached_only=uaw_cached_only)
+        if tool_pick is not None
+        else {"status": "skip",
+              "reason": "pass --with-tool-pick <ask>"})
+    checks["activePack"] = (check_active_pack(root, codex_home) if active_pack
+                            else {"status": "skip",
+                                  "reason": "pass --active-pack"})
+    if live_url and risk_tier != "LOW":
+        checks["live18180"] = check_live(live_url, live_timeout)
+    elif risk_tier == "LOW":
+        skipped.append("live18180")
+        checks["live18180"] = {"status": "skip",
+                               "reason": "risk-tier LOW fast path"}
+    else:
+        checks["live18180"] = {"status": "skip",
+                               "reason": "pass --check-live to probe"}
+    warn = any(c.get("status") in ("warn", "error", "locked", "no-token-events")
+               for c in checks.values())
+    result = {"schemaVersion": "awx.vibe-preflight.v1",
+              "generatedAt": _now().isoformat(),
+              "root": str(root), "verdict": "WARN" if warn else "OK",
+              "checks": checks}
+    if risk_tier is not None:
+        result["riskTier"] = risk_tier
+        result["skippedChecks"] = skipped
+    return result
+
+
+def _mark(check):
+    return {"ok": "OK  ", "warn": "WARN", "skip": "SKIP",
+            "locked": "WARN", "no-token-events": "WARN"}.get(
+        check.get("status"), "????")
+
+
+def _line_context_pack(c):
+    if not c.get("present"):
+        return "context-pack  WARN missing"
+    extra = " sha256:" + str(c.get("sha256"))
+    return "context-pack  %s age=%sm%s" % (_mark(c), c.get("ageMin"), extra)
+
+
+def _line_memsync(c):
+    flag = "flag" if c.get("grokSessionChanged") else "no-flag"
+    return "memsync      %s hb=%s pid=%s v%s %s" % (
+        _mark(c), c.get("heartbeatTs"), c.get("heartbeatPid"),
+        c.get("version"), flag)
+
+
+def _line_leases(c):
+    return "leases       %s total=%s active=%s expired=%s unreadable=%s" % (
+        _mark(c), c.get("total"), c.get("active"),
+        c.get("expired"), c.get("unreadable"))
+
+
+def _line_journals(c):
+    return "journals     %s in_progress=%s agents=%s" % (
+        _mark(c), c.get("inProgress"), ",".join(c.get("agents") or ["-"]))
+
+
+def _line_live_state(c):
+    return "live-state   %s age=%sm" % (_mark(c), c.get("ageMin"))
+
+
+def _line_session(c):
+    if c.get("status") != "ok":
+        return "codex-sess   %s %s (%s)" % (
+            _mark(c), c.get("reason") or c.get("error"), c.get("file") or "-")
+    pct = c.get("contextUsedPercent")
+    return ("codex-sess   OK   ctx=%s/%s (%s%%) rate=%s%% %s"
+            % (c.get("lastTokens"), c.get("contextWindow"), pct,
+               c.get("rateUsedPercent"), c.get("file")))
+
+
+def _line_tool_pick(c):
+    if c.get("status") != "ok":
+        return "tool-pick    WARN %s" % (c.get("reason") or "?")
+    return "tool-pick    OK   intent=%s skill=%s | %s" % (
+        c.get("intent") or "-", c.get("skill") or "-",
+        (c.get("primaryCommand") or "-")[:140])
+
+
+def _line_active_pack(c):
+    top = (" staleTop=" + ",".join(c["staleTop"])) if c.get("staleTop") else ""
+    return "active-pack  %s %s sources=%s%s" % (
+        _mark(c), c.get("check"), c.get("sources"), top)
+
+
+def _line_live(c):
+    if c.get("status") == "skip":
+        return "live18180    SKIP --check-live to probe"
+    if c.get("up"):
+        return "live18180    OK   http %s in %sms" % (c.get("code"), c.get("ms"))
+    return "live18180    WARN down: %s" % c.get("error")
+
+
+def format_text(report):
+    c = report["checks"]
+    lines = [
+        "vibe-preflight %s verdict=%s" % (
+            datetime.now(KST).strftime("%Y-%m-%d %H:%M KST"),
+            report["verdict"]),
+        _line_context_pack(c["contextPack"]),
+        _line_memsync(c["memsync"]),
+        _line_leases(c["leases"]),
+        _line_journals(c["journals"]),
+        _line_live_state(c["liveState"]),
+        _line_session(c["codexSession"]),
+    ]
+    if c["activePack"].get("status") != "skip":
+        lines.append(_line_active_pack(c["activePack"]))
+    if c["toolPick"].get("status") != "skip":
+        lines.append(_line_tool_pick(c["toolPick"]))
+    lines += [_line_live(c["live18180"]),
+              "elapsed=%sms" % report.get("elapsedMs")]
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--root", default=os.environ.get("VIBE_PREFLIGHT_ROOT"))
+    parser.add_argument("--codex-home",
+                        default=os.environ.get("VIBE_PREFLIGHT_CODEX_HOME"))
+    parser.add_argument("--check-live", action="store_true")
+    parser.add_argument("--live-url", default="http://127.0.0.1:18180/chat")
+    parser.add_argument("--live-timeout", type=float, default=1.5)
+    parser.add_argument("--with-tool-pick", metavar="ASK",
+                        help="in-process dot_tool_pick digest for ASK")
+    parser.add_argument("--for", dest="for_agent", default=None,
+                        choices=["grok", "devin", "codex", "agy"],
+                        help="에이전트별 tool-pick 명령 변형")
+    parser.add_argument("--active-pack", action="store_true",
+                        help="in-process CONTEXT_PACK staleness digest")
+    parser.add_argument("--uaw-refresh", dest="uaw_cached_only",
+                        action="store_false", default=True,
+                        help="tool-pick UAW weight를 라이브 세션 스캔으로 갱신")
+    parser.add_argument("--no-uaw-refresh", dest="uaw_cached_only",
+                        action="store_true",
+                        help="tool-pick UAW weight는 신선 캐시만 읽는다 "
+                             "(기본 동작 — fast path)")
+    parser.add_argument("--risk-tier", choices=("LOW", "MEDIUM", "HIGH"),
+                        default=None,
+                        help="동적 위험 등급 (LOW는 라이브 네트워크 프로브 생략)")
+    args = parser.parse_args(argv)
+
+    start = time.monotonic()
+    root = Path(args.root).resolve() if args.root else Path(
+        __file__).resolve().parents[1]
+    codex_home = (Path(args.codex_home) if args.codex_home
+                  else Path.home() / ".codex")
+    report = collect(root, codex_home,
+                     live_url=args.live_url if args.check_live else None,
+                     live_timeout=args.live_timeout,
+                     tool_pick=args.with_tool_pick,
+                     active_pack=args.active_pack,
+                     for_agent=args.for_agent,
+                     uaw_cached_only=args.uaw_cached_only,
+                     risk_tier=args.risk_tier)
+    report["elapsedMs"] = round((time.monotonic() - start) * 1000, 1)
+    out = (json.dumps(report, ensure_ascii=False, indent=1)
+           if args.json else format_text(report))
+    reconf = getattr(sys.stdout, "reconfigure", None)
+    if callable(reconf):
+        try:
+            reconf(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            pass
+    try:
+        sys.stdout.write(out + "\n")
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        sys.stdout.write(
+            out.encode(enc, "replace").decode(enc, "replace") + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

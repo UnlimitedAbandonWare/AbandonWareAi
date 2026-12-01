@@ -70,6 +70,138 @@ def parse_stdout(out: bytes):
 
 
 class VibeBoilerplateHookTest(unittest.TestCase):
+    def test_natural_provider_intent_and_private_input(self):
+        from demo1_vibe_skill_router import credential_intake
+
+        fixture = "synthetic-provider-value-0123456789"
+        cases = (
+            ("Use the registered Exa API key for chat search.", "provider-key-use:EXA_API_KEY"),
+            ("등록된 Exa 키로 채팅 검색 연동해줘.", "provider-key-use:EXA_API_KEY"),
+            (f"Exa 키는 {fixture}. 검색에 써 줘.", "provider-key-use:EXA_API_KEY"),
+            (f"Replace the Exa API key with {fixture}.", "provider-key-rotate:EXA_API_KEY"),
+            (f"Unknown key: {fixture}. Use it for search.", "private-input"),
+            (f"Exa 키 {fixture}. Do not use it.", "private-input"),
+            (f"Exa or Tavily key: {fixture}. Use it for search.", "private-input"),
+            (f"EXA_API_KEY {fixture}", "private-input"),
+            (f"Exa: {fixture}. Use it for web search.", "provider-key-use:EXA_API_KEY"),
+            (f"\ufeffExa: {fixture}. Use it for web search.", "provider-key-use:EXA_API_KEY"),
+            ("How do I connect an Exa API key?", ""),
+            ("Review the Exa API key integration architecture and tests.", ""),
+            ("Implement tests that verify Exa API key masking.", ""),
+            ("Do not test the Exa API key.", ""),
+            ("Use the Exa API key only if you do not need to call it.", ""),
+            ("Register EXA_API_KEY in the Windows user environment.", "local-env-quick"),
+        )
+        for prompt, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertEqual(expected, credential_intake(prompt))
+
+    def test_provider_intake_in_codex_and_antigravity(self):
+        from agy_fleet_hook import managed_pre
+        from task_completion_gate import announce_agy
+
+        fixture = "synthetic-provider-value-0123456789"
+        prompt = f"Exa 키는 {fixture}. 검색에 써 줘."
+        code, out, _ = run_hook({"hook_event_name": "UserPromptSubmit", "prompt": prompt})
+        self.assertEqual(0, code)
+        kind, payload = parse_stdout(out)
+        self.assertEqual("object", kind)
+        codex = payload["hookSpecificOutput"]["additionalContext"]
+        event = {"workspacePaths": [str(ROOT)], "conversationId": "fixture-intake",
+                 "invocationNum": 0, "lastUserInput": prompt}
+        agy = managed_pre(ROOT, event)["injectSteps"][0]["ephemeralMessage"]
+        for message in (codex, agy):
+            self.assertIn("PROVIDER_KEY_USE", message)
+            self.assertIn("EXA_API_KEY", message)
+            self.assertNotIn(fixture, message)
+            self.assertNotIn("AUTO_ROUTE", message)
+        self.assertEqual({}, announce_agy(ROOT, event))
+
+        for alias, expected in ((f"Exa: {fixture}. Use it for web search.", "PROVIDER_KEY_USE"),
+                                (f"\ufeffExa: {fixture}. Use it for web search.", "PROVIDER_KEY_USE"),
+                                (f"EXA_API_KEY {fixture}", "PRIVATE_INPUT")):
+            code, out, err = run_hook({"hook_event_name": "UserPromptSubmit", "prompt": alias})
+            self.assertEqual(0, code)
+            self.assertIn(expected.encode(), out)
+            self.assertNotIn(fixture.encode(), out + err)
+            self.assertNotIn(b"AUTO_ROUTE", out)
+
+    def test_runtime_loader_check_name_returns_status_without_injection(self):
+        loader = ROOT / "scripts/use_project_keys.ps1"
+        name = "AWX_FIXTURE_API_KEY"
+        value = "synthetic-runtime-value-0123456789"
+        with tempfile.TemporaryDirectory() as temp:
+            fixture = Path(temp)
+            catalog = fixture / "config/project-resources.json"
+            store = fixture / ".secrets/providers.json"
+            catalog.parent.mkdir()
+            store.parent.mkdir()
+            catalog.write_text(json.dumps({"schemaVersion": "awx.project-resources.v1",
+                                           "providers": {"fixture": [name]}}), encoding="utf-8")
+            def check(registered):
+                store.write_text(json.dumps({"version": 1, "values": registered}), encoding="utf-8")
+                proc = subprocess.run(
+                    [PWSH, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                     f"& '{loader}' -Root '{fixture}' -Runtime -CheckName {name} | ConvertTo-Json -Compress; "
+                     f"if (Test-Path Env:{name}) {{ exit 10 }}"],
+                    capture_output=True, timeout=TIMEOUT,
+                )
+                self.assertEqual(0, proc.returncode)
+                self.assertNotIn(value.encode(), proc.stdout + proc.stderr)
+                return json.loads(proc.stdout)
+
+            self.assertEqual({"status": "present", "name": name, "present": True}, check({name: {"value": value}}))
+            self.assertEqual({"status": "present", "name": name, "present": True},
+                             check({name: {"value": value}, "STALE_FIXTURE_SETTING": {}}))
+            for placeholder in ("dummy-key", "placeholder", "<insert-key>", "sk-local-test"):
+                self.assertEqual({"status": "absent", "name": name, "present": False},
+                                 check({name: {"value": placeholder}}))
+            self.assertEqual({"status": "absent", "name": name, "present": False}, check({}))
+
+    def test_local_environment_intake_bypasses_automatic_routing(self):
+        cases = (
+            ("OPENAI_API_KEY를 Windows 사용자 환경 변수에 추가해 줘", "LOCAL_ENV_QUICK"),
+            ("Register SAMPLE_API_KEY in the Windows user environment", "LOCAL_ENV_QUICK"),
+            ("Add DEMO_FLAG as a Windows user environment variable", "LOCAL_ENV_QUICK"),
+            ("Set Windows user env var DEMOFLAG.", "LOCAL_ENV_QUICK"),
+            ("Set Windows user env var demo_flag.", "LOCAL_ENV_QUICK"),
+            ("Set EXAMPLE_API_KEY=fixture-value and implement the client", "PRIVATE_INPUT"),
+            ('"EXAMPLE_API_KEY" "fixture-value"; implement the client', "PRIVATE_INPUT"),
+            ("My API key is fixture-value. Fix login.", "PRIVATE_INPUT"),
+            ("The API key is fixture-value. Fix login.", "PRIVATE_INPUT"),
+            ("Set Windows user env var EXAMPLE_API_KEY to fixture-value and deploy", "PRIVATE_INPUT"),
+        )
+        for prompt, expected in cases:
+            with self.subTest(expected=expected):
+                code, out, _ = run_hook({"hook_event_name": "UserPromptSubmit", "prompt": prompt})
+                self.assertEqual(0, code)
+                kind, payload = parse_stdout(out)
+                self.assertEqual("object", kind)
+                context = payload["hookSpecificOutput"]["additionalContext"]
+                self.assertIn(expected, context)
+                self.assertNotIn("AUTO_ROUTE", context)
+                self.assertNotIn("fixture-value", context)
+
+    def test_local_environment_scope_excludes_implementation_and_machine_scope(self):
+        from demo1_vibe_skill_router import local_environment_intake
+
+        cases = (
+            "Register EXAMPLE_API_KEY and implement the API client",
+            "Add Windows user env var DEMO_FLAG and fix the login bug.",
+            "Add Windows user env var DEMO_FLAG. Fix login.",
+            "Add Windows user env vars DEMO_FLAG and DEMOFLAG.",
+            "윈도우 사용자 환경 변수 DEMO_FLAG와 DEMOFLAG를 등록해줘.",
+            "Add EXAMPLE_API_KEY in the config.",
+            "Set DEMO_FLAG as a machine environment variable",
+            "How to add EXAMPLE_API_KEY to the user environment?",
+            "Do not set EXAMPLE_API_KEY in the user environment.",
+            "Implement bearer token validation.",
+            "The API key is required. Fix login.",
+        )
+        for prompt in cases:
+            with self.subTest(prompt=prompt):
+                self.assertEqual("", local_environment_intake(prompt))
+
 
     def test_boilerplate_prompt_injects_vibe_line(self):
         event = {"hook_event_name": "UserPromptSubmit",
