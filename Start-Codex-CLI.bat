@@ -35,11 +35,11 @@ set "PROJECT_ROOT=%~dp0"
 set "PROJECT_ROOT=%PROJECT_ROOT:~0,-1%"
 cd /d "%PROJECT_ROOT%"
 
-REM  Shared toolchain env (same block as Start-Agy-CLI.bat / Start-Grok-CLI.bat):
-REM  JDK17 + Git + Node/npm + agy bin on PATH so agent-spawned subprocesses see
+REM  Shared toolchain env (same block as Start-Grok-CLI.bat):
+REM  JDK17 + Git + Node/npm on PATH so agent-spawned subprocesses see
 REM  the same tools regardless of the launching shell.
 set "JAVA_HOME=C:\jdk\jdk-17.0.13"
-set "PATH=C:\jdk\jdk-17.0.13\bin;F:\git\cmd;C:\Program Files\nodejs;%APPDATA%\npm;%LOCALAPPDATA%\agy\bin;%PATH%"
+set "PATH=C:\jdk\jdk-17.0.13\bin;F:\git\cmd;C:\Program Files\nodejs;%APPDATA%\npm;%PATH%"
 
 REM  Split Gradle outputs per host so parallel agents don't fight over one
 REM  build cache dir (see .gradle-<host>-* dirs already present at root).

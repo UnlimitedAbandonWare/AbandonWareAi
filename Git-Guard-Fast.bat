@@ -9,11 +9,17 @@ REM  Read-only on the repo index/tree. No write flags are defaulted here.
 REM ============================================================
 setlocal
 chcp 65001 >nul
+set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
 set "PROJECT_ROOT=%~dp0"
 set "PROJECT_ROOT=%PROJECT_ROOT:~0,-1%"
 cd /d "%PROJECT_ROOT%"
+set "PY=python"
+where python >nul 2>&1
+if %ERRORLEVEL%==0 goto python_ready
 where py >nul 2>&1
-if %ERRORLEVEL%==0 (set "PY=py -3") else (set "PY=python")
+if %ERRORLEVEL%==0 set "PY=py -3"
+:python_ready
 set "SUB=%~1"
 shift
 set "ARGS="

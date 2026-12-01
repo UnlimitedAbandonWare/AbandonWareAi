@@ -15,24 +15,24 @@ if /i "%~1"=="--no-pause" set "AWX_TASK_ARG=%~2"
 if /i "%~1"=="-NoPause" set "AWX_TASK_ARG=%~2"
 chcp 65001 >nul
 set "PYTHONIOENCODING=utf-8"
+set "PYTHONUTF8=1"
 cd /d "%~dp0"
 title AbandonWare Lease Reclaim
-set "AWX_SCOPE_PY=python"
-where %AWX_SCOPE_PY% >nul 2>nul
+where python >nul 2>nul
 if errorlevel 1 (
   echo [RESULT] python not found on PATH; run scripts\lease_conflict_autoflow.py with a Python 3 interpreter.
   exit /b 1
 )
 echo [INFO] Reclaiming stale/orphan source-edit leases (live leases are never touched)...
-%AWX_SCOPE_PY% -B "%~dp0scripts\lease_conflict_autoflow.py" --root "%~dp0." reclaim
+python -B "%~dp0scripts\lease_conflict_autoflow.py" --root "%~dp0." reclaim
 set "AWX_RECLAIM_EXIT=%ERRORLEVEL%"
 if not "%AWX_RECLAIM_EXIT%"=="0" echo [RESULT] lease_conflict_autoflow reclaim exit code: %AWX_RECLAIM_EXIT%
 echo.
 if "%AWX_TASK_ARG%"=="" (
-  %AWX_SCOPE_PY% -B "%~dp0scripts\agent_scope_lease.py" --root "%~dp0." who
+  python -B "%~dp0scripts\agent_scope_lease.py" --root "%~dp0." who
 ) else (
   echo [INFO] Releasing claims for task "%AWX_TASK_ARG%"...
-  %AWX_SCOPE_PY% -B "%~dp0scripts\agent_scope_lease.py" --root "%~dp0." done --task "%AWX_TASK_ARG%"
+  python -B "%~dp0scripts\agent_scope_lease.py" --root "%~dp0." done --task "%AWX_TASK_ARG%"
 )
 set "AWX_SCOPE_EXIT=%ERRORLEVEL%"
 echo.

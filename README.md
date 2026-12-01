@@ -15,6 +15,7 @@ The older pack notes below are retained as historical design context.
   `UPSTASH_REDIS_URL`, `UPSTASH_REDIS_TOKEN`, `NAVER_CLIENT_ID`, `NAVER_CLIENT_SECRET`,
   `BRAVE_API_KEY_FREE`, `BRAVE_API_KEY`, `NAVER_KEYS`, `PINECONE_API_KEY`, `PINECONE_ENV`,
   `PROBE_ADMIN_TOKEN`, `DEEPGRAM_API_KEY`, `DEEPGRAM_API_KEY_SECONDARY`.
+- Brave Search API 설정: [Brave Search API 환경 변수](docs/kb/BRAVE_SEARCH_API_ENV.md).
 - Provider/model routing SSOT: `configs/api-routing.yaml` + `docs/API_ROUTING_SPEC.md`.
 - Device-local secret material stays under `.secrets/` (gitignored). A local `apikey.txt`
   may be created when needed — it is gitignored; never commit a real key file.

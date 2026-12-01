@@ -461,3 +461,266 @@ META=선언만 있고 실행기 없음.
   data/agent-handoff/codex-autonomy/exact-model-selection-9e8c3beb/
   ChatApiController.preimage-foreign-broken.java (sha256 AF3C06ED...) 에 보존.
 ================================================================================
+
+2026-11-30 검색 개선 검증 보조 지침
+
+- 공개 /chat의 웹 요청, 검색 예약, 공급자 실행 영수증, 프롬프트 근거,
+  검증 결과, 최종 인용은 동일한 요청으로 대조한다. 본문 URL이나 인용 가능
+  후보 개수만으로 검색 수행이나 주장에 연결된 출처를 확정하지 않는다.
+- 질의 재작성은 대상·버전·날짜·요청 항목과 제공 자료의 범위를 보존한다.
+  기존 예산 안에서 충족되지 않은 항목을 확인한 뒤 추가 조회를 비교한다.
+  Exa 로컬 예산 차단과 공급자 HTTP 402는 별도 결과로 기록한다.
+- 같은 문항·실제 모델·예산·대화 조건으로 짝지어 필수 사실과 인용을 먼저
+  채점한다. 검증 보류도 분모에 포함한다. 품질 저하가 있는 빠른 후보는 보류한다.
+- 공식 원문 검증은 조회 조건, 실제 조회, 본문 수신, 초안의 주장별 인용 연결을
+  같은 답변에서 확인한다. 진단값이 없으면 0건으로 계산하지 않는다.
+  401·403·429 접근 중단이 관측된 문서 요청은 재시도하지 않는다.
+- 평가 문항과 명령은 data/eval/search-bench/README.md를 참고한다.
+  운영 기준선과 검토 기록은 data/agent-handoff/search-strategy-audit-20261130에 있다.
+================================================================================
+
+================================================================================
+2026-12-01 Antigravity 계정 보호 및 작업 인계
+
+- UAW.txt의 [uaw:principles] 1·3·4를 적용한다. 인증과 호출 자격은 Fixed Core다.
+  Fluid Adaptive는 자격을 갖춘 Devin·Codex/SOL에 가용량·병렬 실행·컨텍스트
+  응축·재배정을 적용한다. Experimental Sandbox는 같은 합성 신호를 짝지어
+  비교한다. 이전 계정 호출을 기준선으로 재실행하지 않는다.
+- Orchestra는 과거 AGY 신호를 읽는다. 신규 자동 배정은 계정 가용량으로
+  Antigravity를 실행하지 않는다. 독립 검토가 필요하면 orchestra_paste.py
+  --id <signal-id> --agent agy로 지시서를 만들고 사용자가 공식 세션에 인계한다.
+  신호 ID, Git diff·소스 지문, 확인 조건, 검증 보고서를 교환한다.
+- agy_deep.ps1, agy_headless.py, devin_agy.py의 과거 실행 명령 및 Agy-Auth는
+  호환 진입점에서 종료한다. 401·403·429, 새 quota, 유휴 상태, 폴백, 복구,
+  MCP로 이 경로를 되살리지 않는다. 사용자가 공식 IDE·CLI를 직접 쓰거나
+  공식 스크립팅·CI를 할 때는 Google 문서와 해당 인증 유형을 따른다.
+- 데스크톱 브리지의 `inject`도 비활성이다. 외부 세션에서 창 자동 입력이나
+  붙여넣기를 하지 않고 Orchestra 지시서를 공식 세션의 사용자에게 인계한다.
+- 격리 검사는 라우팅, 모델 실행, 독립 인수를 각각 기록한다. 처리 시간,
+  시도·완료·인수 건수, 사용량과 비용은 관측한 범위만 보고한다.
+- 기존 xAI Grok CLI는 코드 탐색과 지시서 정제를 맡긴다. Grok에서 분해한 독립
+  작업은 grok_devin_fleet.py로 기존 Devin 큐 및 SOL에 인계한다. SOL 첫 세션은
+  범위·통합, 둘째 세션은 실행 영수증과 결과의 독립 인수를 맡는다.
+  Orchestra MEASURE는 현재 소스와 신호의 결정을 다시 확인하고 읽기 전용
+  지시서에 원래 작업·범위 ID와 평가 시간 상한을 보존한다.
+- Devin Free가 대기 중이면 활성 슬롯과 일반 큐 입장 조건을 확인한다.
+  승인받은 SOL 6.2 대체 작업은 기존 작업과 겹치지 않게 배정하고 별도 집계한다.
+  원래 Devin ID는 관리 티커가 선발한다. 네이티브 실행·결과 지문·독립 판정이
+  모두 연결되면 해당 ID를 인수한다. 실제 비용과 처리 시간은 영수증으로 집계한다.
+- G2 격리 빌드는 임시 출력·프로젝트 캐시 경로에서 수행한다. 제한된 JAR 교체는
+  이전 배포본 대비 변경 엔트리, 새 빌드와의 클래스 지문, 실행 중인 JVM의 JAR·빌드 ID를
+  대조한다. 복구는 Antigravity 실행을 차단하는 기존 관리 실행기를 사용한다.
+- 공식 자료는 https://antigravity.google/docs/faq,
+  https://antigravity.google/docs/cli/headless/, https://antigravity.google/docs/install.
+================================================================================
+
+================================================================================
+2026-12-01 Devin CLI 웹 검색 격리 운영 및 검증
+
+- UAW의 Fixed Core에 따라 공개 /chat은 Cognition의 서비스 이용 범위를 먼저
+  확인한다. 플랫폼 약관 §2.1–2.3은 내부 업무와 승인된 사용자 범위이며,
+  공개 방문자의 요청을 개인 또는 팀 CLI 세션으로 중계하는 근거는 확인되지
+  않았다. 계정에 적용되는 별도 서면 권한이 확인될 때까지 공개 라우팅과 폴백에
+  Devin CLI를 연결하지 않는다. 제품 소스와 기본 검색 프로퍼티를 보존한다.
+- 공식 로그인·실행은 설치된 Devin CLI가 맡는다. devin auth status는 로그인
+  상태만 확인하고 기능 자격과 비용은 따로 확인한다. 내부 실험에는 다시 쓴
+  공개 질문을 쓰고, 계정의 Free 모델을 고정한 뒤 빈 작업 폴더와 normal 모드,
+  파일·명령·MCP 차단, 제한된 Fetch 도메인, 유한한 실행 시간을 사용한다.
+  --print와 --export로 받는 ATIF에서 web_search와 webfetch의 도구 관측을
+  구분한다. Enterprise Web Search는 관리자가 설정하며 기본값은 OFF다.
+- 제품의 기존 경로는 ChatApiController의 요청별 검색 정책 및 Codex 권한,
+  HybridWebSearchProvider의 Brave/Naver/Exa 기준선과 조건부 Codex 검토,
+  WebSearchRetriever의 원문 회수, RagEvidenceAttributionService의 근거 승격,
+  StandardPromptBuilder와 답변의 본문 출처 표지로 이어진다. Grok CLI 경로는
+  현재 공개 검색에 사용할 수 있는 어댑터가 없다. 개발 큐의 RESEARCH_CARD는
+  원문 검토 전 후보에 머무른다.
+- 격리 검증은 IsolatedDevinWebSearchTest를 사용한다. 기본 테스트는 합성
+  ATIF, 다른 실행·질문에서 재사용 차단, 원문 회수 계약, 근거 승격, 관계 그래프,
+  프롬프트, 본문 표지와 출처의 연결을 검사한다. 실제 CLI 내보내기 재생에는
+  AWX_ISOLATED_DEVIN_WEB_EXPORT, AWX_ISOLATED_DEVIN_WEB_SHA256,
+  AWX_ISOLATED_DEVIN_WEB_SESSION_SHA256에 실행 시 확보한 경로와 영수증의
+  지문을 지정한다. 이 코드는 테스트 소스에만 포함한다. 원문이나 토큰을
+  제품 트레이스·큐·보고서에 복사하지 않는다.
+- 기존 검색으로 충분한 요청은 그 결과를 사용한다. 내부 연구에서만 공식 문서
+  누락, 복합 비교, 상충되는 주장 등 추가 출처가 필요한 경우에만 Devin을
+  보조로 비교한다. 공급자 401·403·429와 로컬 대기·실행 타임아웃을 구분하고,
+  한도·인증 거부는 재전송 없이 기록한다. 기존 승인 공급자 결과는 계속 쓴다.
+- Python subprocess 문항 1개에서 네이티브 Devin은 16.672초, Codex는
+  12.594초였다. 두 경로에서 공식 출처와 정답 근거를 관측했다. Devin은 검색
+  관측 1회와 원문 도구 관측 1회, Codex는 검색 및 페이지 내 찾기 관측을
+  반환했다. 호출 내 도구 활동과 재시도는 구분한다. 토큰 집계 정의가 달라
+  공급자 비용이나 처리량 개선을 추정하지 않는다. 공개 Edge 응답은 20.380초,
+  실제 답변 모델 gpt-6.2-sol, 요청 해시 d2a68373c3a2를 관측했다. 이는 기존
+  공개 응답의 증거이며 Devin이나 공개 Codex 검색 도구 실행을 입증하지 않는다.
+- 동일 조건의 비교는 data/eval/search-bench/README.md의 고정 문항·예산을
+  따른다. 실제 모델, 검색 결과, 원문 회수 및 채택, 관계 근거, 프롬프트,
+  답변 본문 인용을 같은 요청 ID로 추적한다. 정확도와 공식 출처율은 문항별로
+  채점하고, 지연·실패·재시도·사용량·비용에는 관측한 값만 기록한다.
+
+- 실측한 Python 문항에서 기본 회수 경로는 공식 원문을 읽은 뒤 검색 스니펫을
+  유지했다. 격리 테스트에서 주장에 해당하는 원문 구절을 확인하고 같은 URL의
+  검색 메타데이터와 묶어 근거 승격, 프롬프트, 합성 초안의 인용을 검사했다.
+  실제 Devin 결과의 자동 본문 채택과 공개 Edge 전체 연동은 미검증 상태다.
+
+공식 근거
+https://cognition.com/legal/platform-terms-of-service
+https://docs.devin.ai/cli/reference/commands
+https://docs.devin.ai/cli/enterprise/team-settings#enable-web-search
+https://docs.devin.ai/cli/changelog/stable#web-search
+================================================================================
+
+
+================================================================================
+2026-12-01 Devin 및 Codex OAuth 후속 실측과 인수
+
+- 같은 공개 질문 네 개, 문항별 75초 상한 및 공식 Python 출처 기준으로
+  비교했다. 후속 문항은 양쪽 모두 기초 문항의 실제 세션을 재개했다.
+  모델은 Free 자격을 확인한 로컬 Devin swe-2-1-max와 공식 ChatGPT 로그인
+  방식으로 선택한 Codex gpt-6.2-sol이다. CLI 생성·도구 실행 시간을 재었고,
+  애플리케이션 응답 지연은 별도 항목이다. Codex 완료 이벤트에서 응답 모델
+  이름 필드는 관측되지 않았다.
+
+  문항                 Devin 경과·정확도          Codex 경과·정확도
+  공식 기술 문서       48.328초 · 2/2              11.187초 · 2/2
+  동일 세션 후속       49.078초 · 3/3              11.485초 · 3/3
+  시점 고정 최신 정보  75.015초 · 0/2 시간 초과    15.891초 · 2/2
+  복합 기술 질문       75.031초 · 0/3 시간 초과    22.296초 · 3/3
+
+- 양쪽 모두 공식 검색 결과를 네 문항에서 관측했다. Devin은 네 문항의
+  내보내기에서 원문 내용 회수를 보였다. 시간 초과 두 건의 공식 원문 관측은
+  중간 도구 결과로 남았다. Codex는 네 문항에서 검색을 완료했고, 최신·복합
+  문항에서 공식 페이지 내 찾기를 완료했다. 전체 원문을 회수했다는 공통
+  지표는 양쪽 도구의 관측 형식이 달라 확인되지 않았다.
+- 출처와 직접 대조한 필수 사실은 Devin 5/10, Codex 10/10이다. 답변 본문에
+  공식 링크가 표시된 문항은 Devin 2/4, Codex 4/4다. 엄격한 주장별 링크
+  판정은 Devin 4/10 충족과 1건 부분 충족, Codex 10/10 충족이다. Devin
+  공식 문서 답의 두 번째 링크도 해당 예외를 설명하지만 자식 종료 뒤라는
+  순서는 같은 답의 첫 번째 링크가 직접 뒷받침한다. 이 채점은 출판사 근거와
+  답변을 대조한 CLI 표본이며 제품 ClaimVerifier가 수행한 판정과 구분한다.
+- 실행 요청 재전송은 양쪽 0건이다. Devin 두 미완료는 로컬 프로세스 상한에
+  걸렸고, 도구 내부 활동은 재전송 수에 넣지 않았다. 공급자 사용량 제한은
+  해당 네 번의 완료·타임아웃 경로에서 관측되지 않았다. 성공 경로의 토큰은
+  ATIF 누적과 Codex 턴 이벤트의 원래 필드로 비교 영수증에 남겼다. Free
+  자격·프로모션 기간은 확인했고 실행별 실제 청구와 내부 캐시 사용량의
+  동등한 환산값은 미관측이다. 신규 유료 경로를 사용하지 않았다.
+- 이 표본에서는 승인된 내부 Devin에 공식 문서 확인과 교차 검증을 배정할
+  근거가 생겼다. 75초 안에 사용자 답변까지 마치는 실험에서는 Codex가
+  네 문항을 완료했다. Python의 네 문항은 일반적인 공급자 순위 변경을
+  뒷받침하기에 범위가 좁다. 공개 검색의 공급자 순서와 설정을 유지한다.
+
+- 기본 원문 채택은 HOLD다. 실제 Devin 내보내기를 재생하고 기존
+  WebSearchRetriever와 실제 PageContentScraper를 썼다. 공식 원문 51,678자에
+  주장 문장이 있었고 검색 스니펫에는 없었다. 검색 스니펫이 유지돼 이 원문이
+  자동으로 근거 승격에 도달한다는 단언이 실패했다. 후속 진단에서 기존
+  휴리스틱은 454자 후보를 골랐고, 그 후보는 원문 주장 문장을 포함하지
+  않았다. preservesQuerySupport=false에서 기존 스니펫 경로로 갔다.
+  같은 입력에 검증기 원문 발췌 함수만 적용해도 해당 문장을 얻지 못했다.
+  정확한 문서와 요청의
+  경계를 유지한 상태에서 원문 구절의 자동 선택과 전달을 재검증해야 한다.
+- 범위를 한정한 별도 구성요소 검사는 PASS다. 동일한 네이티브 내보내기와
+  공식 원문을 한 Java 테스트 실행에 연결했다. 검증한 원문 구절을 명시적으로
+  승격 입력에 전달했고 관계 노드 2개와 간선 1개가 준비됐다. 기존 PromptBuilder
+  출력으로 실제 ChatGPT 로그인 Codex 초안을 얻었으며 별도 CLI 판단을 받은
+  ClaimVerifierService가 완전한 출처 연결, 지지 주장 1/1 및 동일 본문 링크를
+  반환했다. 이 실행에는 서버 /chat 전송과 자동 원문 채택 과정이 없다.
+- 전체 Edge 인수는 HOLD다. 승인된 운영자만 쓰는 루프백 H2에서 기존 제품
+  화면을 띄웠다. 첫 기동은 기본 임베딩의 키 요구로 중단됐다. 두 번째 기동에
+  격리 설정 embedding.provider=none을 적용해 Edge 158.0.4370.45에서 로그인
+  302와 /chat HTTP 200, 채팅 입력, 모델 카탈로그 HTTP 200을 확인했다.
+  선택 가능한 OAuth 경로는 0개, 생성 POST는 0개였고 네이티브 어댑터도
+  운영 JAR에 포함되지 않았다. 후속 인수에는 격리 계정의 공식 등록과 승인,
+  해당 사용자·문항·한 실행에 묶인 테스트 공급자, 원문 자동 전달, 그리고
+  실제 모델·주장 검증·화면 인용을 연결하는 그 요청의 트레이스가 필요하다.
+  공개 활성화에는 별도 이용 권한도 필요하다.
+
+- 관리 Devin 기존 등록 10건은 아래 ID를 복구해 수동 개입 없이 상태를
+  대조했다. 확인 시점 전부 PENDING, 작업별 시작·시도·결과·인수 0건이다.
+  상위 P1 작업에 공유 Free 동시성 cap=1의 free_capacity_wait가 기록됐다.
+  이 10건 자체의 401·403·429 또는 컨텍스트 오염은 관측되지 않았다.
+  기존 ticker로 출격한 실행의 수락 영수증을 대조한다. 결과가 있는 실패나
+  컨텍스트 오염이 확인된 실행만 유효한 근거와 확인 조건을 압축해 이어받는다.
+
+  20261201-045202-trace-codex-cli-search-920b6d
+  20261201-045209-trace-public-search-routing-524230
+  20261201-045212-review-devin-cli-authentication-347f46
+  20261201-045220-review-devin-web-tools-a66136
+  20261201-045228-review-isolated-search-adapter-7410d5
+  20261201-045235-review-dual-provider-selection-841669
+  20261201-045244-trace-source-evidence-promotion-57ba3d
+  20261201-045248-trace-prompt-and-citations-da1435
+  20261201-045256-review-bounded-quota-behavior-12dcff
+  20261201-045307-map-edge-acceptance-checks-26ac47
+
+- 재검증은 기존 Gradle 집중 스위트 134/134, 추가 실제 모델 구성요소 1/1,
+  검색 비교 도구 Python 33/33, 개발 검색 Python 8/8로 기록했다. 기존 검색
+  경로, 테스트 전용 Devin 어댑터, Java 17·LangChain4j 1.0.1을 유지했다.
+- 운영자 로컬 영수증은 다음과 같다. 원문과 네이티브 내보내기는 작업
+  폴더에 별도로 보관한다. 문서에는 경로·집계·지문만 인계한다.
+  %TEMP%\awx-search-paired-86wv05_n\receipt.json
+  SHA-256 234906806a04f7a6c60cec2e70bd260a05434ce01fa8b1071dbf1a542011480f
+  %TEMP%\awx-native-publisher-check-qwofu6jo\TEST-com.example.lms.search.provider.NativePublisherAdoptionProbe.xml
+  SHA-256 b0b36cf1cb2f9a031a088515ba85e39b2cb3937961c405c536a5ef5dc2063a9b
+  %TEMP%\awx-devin-to-oauth-component-ggam38s5\TEST-com.example.lms.search.provider.NativeRagOAuthComponentProbe.xml
+  SHA-256 c0d6b6136d031a78519d032fbd92ff8cd56b5afa10a8f2b3ca72c9c47545cdb2
+  %TEMP%\awx-native-publisher-check-ylul2uon\TEST-com.example.lms.search.provider.NativePublisherAdoptionProbe.xml
+  %TEMP%\awx-isolated-edge-gate-0q_jm3rw\receipt.json
+  SHA-256 386c3de9dfa4a12304a2515e123c4a1c927a219df459239451891adc8e2c53cc
+
+공식 근거
+https://cognition.com/legal/platform-terms-of-service
+https://docs.devin.ai/desktop/models
+https://docs.devin.ai/cli/enterprise/team-settings#enable-web-search
+https://docs.python.org/3/library/subprocess.html
+https://docs.python.org/3/library/asyncio-subprocess.html
+https://www.python.org/downloads/release/python-31410/
+================================================================================
+
+================================================================================
+2026-12-01 자동 원문 채택 후속 인수
+
+- 원인은 일반 본문 후보를 질의 일치 점수와 길이로 정렬한 뒤 한 후보만
+  preservesQuerySupport로 검사한 데 있었다. Python 공식 원문의 정확한
+  정의에는 필요한 두 문장이 있었으나 기존 454자 후보에는 없었다.
+- 같은 HTTPS 문서에서 질문의 점 표기 심볼 하나에 해당하는 정의·코드
+  제목을 찾아 문맥이 이어지는 문장 후보를 선별한다. 제목과 심볼을 보존하고
+  질의 단서가 본문에 있는 후보를 기존 preservesQuerySupport와 결합 본문
+  480자 한도에 대조한다. 일치 근거가 없는 구조화 문서는 스니펫을 유지한다.
+  일반 문서 경로, 기존 FactVerifier와 ClaimVerifierService 판정은 보존했다.
+- 관련 없는 함수의 제목·중첩된 정의·이웃 절과 중간 문맥이 끊긴 반례를
+  검사했다. 일반 용어집은 기존 경로를 탄다. 페이지 바인딩 6/6과 기존
+  공식 원문 선택 검증 4/4도 다시 통과했다.
+- 자동 채택 PASS. 기존 승인 내부 Devin 네이티브 내보내기에서 공식 검색과
+  지정 원문 회수 각 1건을 확인했다. 해당 출처 한 건을 기존 검색 공급자
+  인터페이스로 인계하고, 실제 게시자 HTML을 다시 회수했다. 같은 로컬
+  채팅 실행에서 자동 선택한 구절의 승격, 질문 전제와 출처를 잇는 RELATED,
+  관계 노드 2개·간선 1개, 프롬프트 전달을 확인했다. 공식 ChatGPT 로그인
+  Codex CLI에서 gpt-6.2-sol을 요청한 초안과 별도 주장 판정이 완료됐다.
+  ClaimVerifierService에서 출처 연결과 지지 1/1을 확인했고 본문 인용 링크가
+  최종 문자열에 남았다. CLI의 공급자 보고 모델·실청구 단가는 관측하지 못했다.
+  이 표본은 한 공식 출처의 자동 채택에 관한 검증이다.
+- Microsoft Edge 전체 인수 HOLD. 직전 격리 검사에서 /chat에 접근했고
+  선택 가능한 OAuth 모델은 0개였다. 현재 같은 소유자의 공식 OAuth 등록,
+  동의 및 이용 가능한 모델 경로가 확인되지 않아 생성 POST와 그 요청의
+  모델·SSE·화면 인용 실행은 보류했다. 승인된 격리 프로필에서 등록을 마치면
+  검색부터 실제 화면까지 동일 요청 ID와 교차 요청 격리를 검사한다.
+- 관리 Devin의 위 기존 10개 ID는 모두 PENDING, 시작·인수·신규 제출 0건이다.
+  이 배치의 공급자 거부는 관측되지 않았다. 공유 관리 큐에는 Free 복구 대기와
+  로컬 CPU 대기가 각각 보인다. 출격과 인수는 기존 ID를 기준으로 대조한다.
+- 기존 9개 PASS를 보존했고 자동 원문 채택이 추가됐다. 집계는 10/11이다.
+  집중 Gradle은 기존 134건을 포함해 150/150이고 독립 SOL 6.2가 소스와
+  실행 영수증을 대조했다. 공개 Devin 중계는 비활성 상태다. 공개 검색
+  순서, Java 17·LangChain4j 1.0.1 및 기존 설정을 유지했다.
+  수정은 로컬 작업트리에 있으며 운영 배포와 main 병합은 없었다.
+
+격리 실행 영수증
+%TEMP%\awx-reference-passage-suite-lm_fq794\receipt.json
+SHA-256 571df7db9efbb300d5624e6e72fce3e801df08718ce616aa1064dde6cf0e99fa
+%TEMP%\awx-reference-passage-suite-lm_fq794\TEST-com.example.lms.search.provider.NativeReferenceOAuthProbe.xml
+SHA-256 b4e30e758c03ab1dc1efe21a4b7af834102bc1d69441c4d8d80429f03ff2a4fe
+
+공식 근거
+https://docs.python.org/3/library/subprocess.html#subprocess.run
+https://developers.openai.com/siwc/token-sharing-open-source/sign-in
+https://openai.com/policies/sign-in-with-chatgpt-terms/
+https://cognition.com/legal/platform-terms-of-service
+================================================================================

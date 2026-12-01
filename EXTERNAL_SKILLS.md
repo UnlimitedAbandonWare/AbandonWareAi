@@ -21,10 +21,10 @@ Desktop, Notebook, Mac mini와 외부 Codex의 현재 연결 상태를 확인해
 
 | 하려는 일 | 바로 가기 | 결과 |
 | --- | --- | --- |
-| 도구·외부 스킬 고르기 | [외부 스킬 사용 안내](.agents/skills/demo1-mcp-control-tower/references/external-skills.md) | 역할, 호출 예시, 원본 위치, 사용 조건 |
-| 장비별 작업 전달하기 | [장비별 실행 절차](.agents/skills/demo1-mcp-control-tower/references/node-playbook.md) | 연결 확인 → 전달 → 수신 → 검증 |
-| Codex가 읽을 진입점 확인하기 | [제어 스킬](.agents/skills/demo1-mcp-control-tower/SKILL.md) | 현재 요청에 맞는 절차 선택 |
-| 기존 명령·JSON 형식 확인하기 | [제어 도구 명령집](.agents/skills/demo1-mcp-control-tower/references/control-tower-reference.md) | 저장소 toolbox와 PatchDrop 사용법 |
+| 도구·외부 스킬 고르기 | [외부 스킬 사용 안내](data/agent-archive/skills/demo1-mcp-control-tower/references/external-skills.md) | 역할, 호출 예시, 원본 위치, 사용 조건 |
+| 장비별 작업 전달하기 | [장비별 실행 절차](data/agent-archive/skills/demo1-mcp-control-tower/references/node-playbook.md) | 연결 확인 → 전달 → 수신 → 검증 |
+| Codex가 읽을 진입점 확인하기 | [제어 스킬](data/agent-archive/skills/demo1-mcp-control-tower/SKILL.md) | 현재 요청에 맞는 절차 선택 |
+| 기존 명령·JSON 형식 확인하기 | [제어 도구 명령집](data/agent-archive/skills/demo1-mcp-control-tower/references/control-tower-reference.md) | 저장소 toolbox와 PatchDrop 사용법 |
 
 ## 장비별 역할
 
@@ -108,9 +108,10 @@ Mac mini의 확인된 독립 작업본에 전달할 패치 작업 지시를 준�
 
 ## 원본·검증·유지 관리
 
-- 외부 스킬 원본 위치와 확인일은 [외부 스킬 안내](.agents/skills/demo1-mcp-control-tower/references/external-skills.md)에 있습니다.
+- 외부 스킬 원본 위치와 확인일은 [외부 스킬 안내](data/agent-archive/skills/demo1-mcp-control-tower/references/external-skills.md)에 있습니다.
+- `$demo1-mcp-control-tower` 스킬은 현재 `data/agent-archive/skills/demo1-mcp-control-tower/`에 보관되어 있습니다(INDEX.md status: archived).
 - 저장소의 권한과 작업 규칙은 [AGENTS.md](AGENTS.md)가 기준입니다.
-- 문서를 수정한 뒤에는 [스킬 후처리 검증](.agents/skills/demo1-skill-family-postprocessor/SKILL.md)을 사용합니다.
+- 문서를 수정한 뒤에는 스킬 후처리 검증(`demo1-skill-family-postprocessor`)을 사용합니다 — 현재 이 저장소에는 해당 SKILL.md가 없습니다(설치 위치 확인 필요).
 - 호스트가 바뀌거나 플러그인이 갱신되면 현재 스킬 목록에서 원본 위치를 다시 찾습니다.
 
 공식 문서: [스킬 만들기](https://learn.chatgpt.com/docs/build-skills) ·

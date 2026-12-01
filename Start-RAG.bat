@@ -4,6 +4,8 @@ rem Default to the existing noGPU path; do not duplicate an explicit switch.
 set "RAG_NOGPU_ARG=-NoGpu"
 set "RAG_OPEN_BROWSER_ARG=-OpenBrowser"
 set "RAG_UNSUPPORTED_BROWSER_BOOLEAN="
+set "RAG_MODE=-ManagedMain -MetaDisplay"
+set "RAG_CHECK_ONLY="
 for %%G in (%*) do (
   if /i "%%~G"=="-NoGpu" set "RAG_NOGPU_ARG="
   if /i "%%~G"=="-NoGpu:$true" set "RAG_NOGPU_ARG="
@@ -11,6 +13,8 @@ for %%G in (%*) do (
   if /i "%%~G"=="-OpenBrowser" set "RAG_OPEN_BROWSER_ARG="
   if /i "%%~G"=="-OpenBrowser:$true" set "RAG_UNSUPPORTED_BROWSER_BOOLEAN=1"
   if /i "%%~G"=="-OpenBrowser:$false" set "RAG_UNSUPPORTED_BROWSER_BOOLEAN=1"
+  if /i "%%~G"=="-Wear" set "RAG_MODE=-MetaDisplay -Preload"
+  if /i "%%~G"=="-CheckOnly" set "RAG_CHECK_ONLY=1"
 )
 rem Detect agent/CI sessions to prevent an indefinite pause.
 if defined DEVIN set "AWX_RAG_NO_PAUSE=1"
@@ -26,7 +30,9 @@ if defined AGY_SESSION set "AWX_RAG_NO_PAUSE=1"
 if defined NONINTERACTIVE set "AWX_RAG_NO_PAUSE=1"
 cd /d "%~dp0"
 rem [models-sync] run sync-models when chatgpt-oauth models.json is missing or <64B; non-blocking (boot continues on failure)
-if not exist "%~dp0data\agent-handoff\chatgpt-oauth\models.json" (python -B "%~dp0scripts\chatgpt_oauth_flow.py" sync-models >nul 2>nul) else (for %%F in ("%~dp0data\agent-handoff\chatgpt-oauth\models.json") do if %%~zF lss 64 python -B "%~dp0scripts\chatgpt_oauth_flow.py" sync-models >nul 2>nul)
+if not defined RAG_CHECK_ONLY (
+  if not exist "%~dp0data\agent-handoff\chatgpt-oauth\models.json" (python -B "%~dp0scripts\chatgpt_oauth_flow.py" sync-models >nul 2>nul) else (for %%F in ("%~dp0data\agent-handoff\chatgpt-oauth\models.json") do if %%~zF lss 64 python -B "%~dp0scripts\chatgpt_oauth_flow.py" sync-models >nul 2>nul)
+)
 if exist "%~dp0scripts\bat_run_hook.cmd" call "%~dp0scripts\bat_run_hook.cmd" begin "%~nx0" %*
 title AbandonWare Meta Display RAG Launcher
 call "%~dp0scripts\bat_policy_preflight.cmd" pre "%~nx0"
@@ -37,15 +43,15 @@ if defined RAG_UNSUPPORTED_BROWSER_BOOLEAN (
   goto rag_finish
 )
 if defined AWX_RAG_NO_PAUSE (
-  "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\start_rag_stack.ps1" -MetaDisplay -ForceRestart -DevWatch -Preload %RAG_NOGPU_ARG% %*
+  "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\start_rag_stack.ps1" %RAG_MODE% %RAG_NOGPU_ARG% %*
 ) else (
-  "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\start_rag_stack.ps1" -MetaDisplay -ForceRestart -DevWatch %RAG_OPEN_BROWSER_ARG% -Preload %RAG_NOGPU_ARG% %*
+  "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\start_rag_stack.ps1" %RAG_MODE% %RAG_OPEN_BROWSER_ARG% %RAG_NOGPU_ARG% %*
 )
 set "RAG_EXIT=%ERRORLEVEL%"
 :rag_finish
 echo.
 if not "%RAG_EXIT%"=="0" echo [FAILED] Launcher exit code: %RAG_EXIT%. See the stage and log path above.
-echo You may close this window. Running services remain available. DevWatch reloads when enabled; NoGpu uses explicit restarts.
+echo You may close this window. Source deployment uses the central chat verification cycle.
 if exist "%~dp0scripts\bat_run_hook.cmd" call "%~dp0scripts\bat_run_hook.cmd" end "%~nx0" %RAG_EXIT%
 call "%~dp0scripts\bat_policy_preflight.cmd" post "%~nx0" %RAG_EXIT%
 if not defined AWX_RAG_NO_PAUSE pause
