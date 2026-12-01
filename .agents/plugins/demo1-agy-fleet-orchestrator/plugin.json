@@ -1,0 +1,7 @@
+{
+  "name": "demo1-agy-fleet-orchestrator",
+  "displayName": "Demo-1 AGY Fleet Orchestrator",
+  "version": "1.1.0",
+  "description": "Low-token Antigravity fleet orchestrator for Sol 6.2 & Devin swe-2-1-max workers with ATIF triage and central verification.",
+  "disabled": false
+}

@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "agy_fleet": {
+      "command": "C:\\Users\\nninn\\AppData\\Local\\hermes\\hermes-agent\\venv\\Scripts\\python.exe",
+      "args": [
+        "-B",
+        "C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\agy_fleet_mcp.py"
+      ]
+    }
+  }
+}

@@ -35,11 +35,11 @@ Use this skill when orchestrating parallel Devin workers (`standingTargetDevin=2
    - Codex handles continuation and replacement from the pinned progress manifest. For an existing legacy fleet, `agy_fleet_rebalance(manifest_path, apply=False)` provides triage:
      - `VERIFY_UNCONFIRMED_DONE`: `DONE` missing verifier receipt -> batch-verify without respawning.
      - `WAIT_IN_FLIGHT` (including `PENDING` + `free_capacity_wait`): queue slot pending -> NEVER duplicate.
-     - `STOP_NO_RETRY` (`401/403/429` / `usage_limit`): NEVER retry automatically -> report blocker.
-     - `RECOMMEND_COMPACT_REPLACE` (live PID active + hot-loop / stall `>300s` / step-bloat + cache collapse) -> wait for PID exit or escalate before re-delegation.
+     - `STOP_NO_RETRY` (`401/403/429` / `usage_limit` / `rate_limit_no_replay`): NEVER retry automatically -> report exact blocker counts separately from executed/accepted counts.
+     - `RECOMMEND_COMPACT_REPLACE` (live PID active + hot-loop / stall `>300s` / step-bloat + cache collapse) -> retain clean sessions when compaction suffices; wait for PID exit or escalate before re-delegation.
      - `COMPACT_AND_RESPAWN` (dead/exited or failed with pollution/drift): releases old coordinator claim, synthesizes `<1200`-char compressed continuation context with current file `sha256` + `replaces=<old_run_id>` + remaining checks ONLY, and spawns a fresh `swe-2-1-max` session via `delegate_to_devin` MCP / `devin_sub.delegate` (`apply=True`).
 
-5. **Evidence Review & Centralized Finalize**
-   - Pull `<2.4KB` `awx.sol-packet.v1` packets and ATIF/billing traces (`requestedModel`, `modelArg`, `modelSeen`, `reasoningEffort`, `agentId`, `sessionId`, `usage`, `billing`) via `agy_fleet_evidence(run_id)` instead of dumping full logs.
+5. **Evidence Review, Honest Telemetry & Dual SOL 6.2 Finalize**
+   - Pull `<2.4KB` `awx.sol-packet.v1` packets and ATIF/billing traces (`requestedModel`, `modelArg`, `modelSeen`, `observedModel`, `reasoningEffort`, `agentId`, `sessionId`, `usage`, `billing`) via `agy_fleet_evidence(run_id)` instead of dumping full logs. Never copy `requestedModel` into `observedModel`/`actual_model` when no observed model is emitted.
    - Use `agy_fleet_evidence_batch(run_ids)` or `agy_fleet_sol_packet(run_ids)` for up to 20 exact IDs. Send the resume hash and omitted count to the verifying Sol. The result uses a shared UTF-8 output budget of up to 12,000 bytes.
-   - Codex collects the rollup and owns central verification when runtime paths changed. Use exact run IDs and verifier/acceptance receipts to decide what to integrate.
+   - Run **independent dual SOL 6.2 cross-verification** on separate threads (`sol-architect` for architecture/routing/license coherence + `sol-verifier` for regression/evidence-lineage/UI proof) before final acceptance, separating `planned`, `registered`, `started`, `returned`, and `accepted` counts honestly.

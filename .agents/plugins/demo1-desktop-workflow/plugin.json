@@ -1,0 +1,8 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "demo1-desktop-workflow",
+  "displayName": "Demo-1 Desktop Workflow",
+  "version": "1.0.0",
+  "description": "Automatically chooses project tools and tracks managed Devin work when a demo-1 Desktop conversation starts.",
+  "disabled": false
+}
