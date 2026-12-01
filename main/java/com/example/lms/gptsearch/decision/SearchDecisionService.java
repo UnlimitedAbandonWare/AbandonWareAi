@@ -1,24 +1,52 @@
 package com.example.lms.gptsearch.decision;
 
 import com.example.lms.gptsearch.dto.SearchMode;
+import com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DefinitionIntent;
+import com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute;
+import com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.Freshness;
+import com.example.lms.nlp.QueryIntentSignals;
 import com.example.lms.gptsearch.web.ProviderId;
 import com.example.lms.search.TraceStore;
 import com.example.lms.trace.SafeRedactor;
+import com.example.lms.util.QueryTypeHeuristics;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 
 
-/**
- * Simple decision engine for determining if and how to execute a web search.
- * A more sophisticated implementation would incorporate cognitive state
- * analysis, LLM self-reflection and risk estimation.  For the purposes
- * of this upgrade, we implement a deterministic policy based on the
- * requested mode and basic heuristics on the query string.
- */
+/** Resolves request mode and provider selection before applying the AUTO intent policy. */
 public class SearchDecisionService {
+
+    private static final Set<String> FOUNDATIONAL_DIRECT_CONCEPTS = Set.of(
+            "재귀", "재귀함수", "정렬", "버블정렬", "병합정렬", "퀵정렬", "이진탐색",
+            "해시", "해시테이블", "스택", "큐", "연결리스트", "동적계획법", "시간복잡도", "공간복잡도",
+            "다형성", "캡슐화", "상속", "추상화", "인터페이스", "트랜잭션", "데드락", "세마포어", "뮤텍스",
+            "미분", "적분", "행렬", "고유값", "확률", "귀납법", "삼투압", "광합성", "엔트로피", "관성",
+            "중력", "산화", "환원", "함수", "변수", "배열", "포인터", "클래스", "객체", "알고리즘",
+            "사과", "바나나", "사전", "책",
+            "recursion", "polymorphism", "encapsulation", "inheritance", "abstraction", "transaction",
+            "deadlock", "derivative", "integral", "osmosis", "photosynthesis", "entropy", "gravity", "algorithm");
+    private static final Pattern KOREAN_DEFINITION_NAME = Pattern.compile("[가-힣]{2,16}");
+    private static final Pattern PRODUCT_DEFINITION_NAME = Pattern.compile(
+            "[A-Z][A-Za-z0-9.+-]{1,23}|[A-Za-z][A-Za-z0-9]*[A-Z0-9][A-Za-z0-9.+-]*"
+                    + "|[A-Z][a-z][A-Za-z0-9-]{2,}|[0-9]+[A-Za-z][A-Za-z0-9.+-]{0,22}");
+    private static final Pattern EXTENDED_DEFINITION = Pattern.compile(
+            "^(\\p{L}[\\p{L}\\p{N}·.+#_-]{0,31}?(?:\\h+[\\p{L}\\p{N}·.+#_-]{1,32}?){0,7})"
+                    + "(?:이|가|은|는)?\\h+(?:뭐냐|뭐야|뭐지|뭐예요|뭐에요|뭔가요|뭐죠|누구냐|누구야|누구예요|누구인가요|누군가요)"
+                    + "[?.!？！。]*$");
+    private static final Pattern LOCAL_DEFINITION_PREFIX = Pattern.compile(
+            "^(?:이|그|저|내|우리|저희|아까|방금|이전|앞서|해당|사내|내부|비공개|어떤|무슨)\\h+");
+    private static final Pattern GENERAL_CONCEPT_REQUEST = Pattern.compile(
+            "^([^.!?\\n]+(?:일반적인|일반)\\s*개념으로\\s*(?:[1-5]|한|두|세|네|다섯)\\s*"
+                    + "문장(?:만|\\s*정도)?\\s*설명해(?:줘|주세요))\\s*[.!?]?\\s*"
+                    + "(?:최신\\s*정보나\\s*)?외부\\s*검색이\\s*(?:꼭\\s*)?필요한\\s*"
+                    + "(?:주제|질문)(?:는|은)\\s*아니(?:야|에요)\\s*[.!?]?$");
+    private static final Pattern GENERAL_CONCEPT_EVIDENCE_CUE = Pattern.compile(
+            "(?iu)(?:최신|오늘|현재|출처|공식|원문|인용|https?://|교수|소속|프로필|"
+                    + "진료|처방|진단|의료|복용|병용|약물|투자|법률|찾아|알아내|확인해|검증해|알려줘|CEO)");
 
     private static final Pattern SELF_CONTAINED_ARITHMETIC = Pattern.compile(
             "^[+-]?\\d{1,12}(?:\\.\\d{1,12})?\\s*(?:더하기|빼기|곱하기|나누기|[+*/x×÷−-])\\s*"
@@ -33,9 +61,9 @@ public class SearchDecisionService {
     private static final Pattern KOREAN_SEARCH_PROHIBITION = Pattern.compile(
             "(?:^|\\s)검색(?:해서|하여)[^.!?\\n]*하지\\s*(?:마|말)");
 
-    private static final Pattern ENGLISH_RECENCY_INTENT = Pattern.compile(
+    private static final Pattern ENGLISH_UPDATE_RELEASE_NEWS_INTENT = Pattern.compile(
             "(?<![\\p{L}\\p{N}\\p{M}\\p{Pc}])"
-                    + "(?:latest|recent|update|release|news|current|today)"
+                    + "(?:recent|update|release|news)"
                     + "(?![\\p{L}\\p{N}\\p{M}\\p{Pc}])");
 
     private static final Pattern LOCAL_UPDATE_COMMAND = Pattern.compile(
@@ -68,19 +96,29 @@ public class SearchDecisionService {
                     + "(?:near me|best|recommend\\w*|price|review|opening hours)"
                     + "(?![\\p{L}\\p{N}\\p{M}\\p{Pc}])");
 
+    private static final Pattern VOLATILE_ATTRIBUTE = Pattern.compile(
+            "(?iu)영업\\s*시간|운영\\s*시간|개장\\s*시간|폐점\\s*시간|휴무(?:일)?|"
+                    + "가격|요금|수수료|정책|약관|처리\\s*방침|(?:현재|실시간|운영)\\s*상태|"
+                    + "영업\\s*(?:중|하나|해요)|뉴스|출시|발매|"
+                    + "\\b(?:opening|business|operating|store|office|holiday|service)\\h+hours\\b|"
+                    + "\\b(?:open|closed)\\h+(?:now|today|currently)\\b|"
+                    + "\\bwhat\\h+time\\b.{0,50}\\b(?:open|close)s?\\b|"
+                    + "\\b(?:prices?|pricing|fees?|polic(?:y|ies)|terms(?:\\h+of\\h+(?:service|use))?"
+                    + "|(?:current|live|operational|service|system)\\h+status|how\\h+much\\b.{0,45}\\bcosts?"
+                    + "|(?:subscription|shipping|admission|ticket)\\h+(?:costs?|rates?)"
+                    + "|news|headlines?|releases?)\\b");
+    private static final Pattern STABLE_ATTRIBUTE_DEFINITION = Pattern.compile(
+            "(?iu)^(?:(?:what\\h+(?:is|are)|define|explain)\\h+(?:an?\\h+|the\\h+)?"
+                    + "(?:price elasticity|dynamic pricing|pricing strategies|public policy|privacy policy|terms of service)"
+                    + "|(?:가격\\s*탄력성|동적\\s*가격\\s*책정|공공\\s*정책|이용\\s*약관|개인정보\\s*처리\\s*방침)"
+                    + "(?:이|가|은|는)?\\s*(?:의\\s*(?:개념|뜻|의미)|뭐야|뭐예요|무엇인가요|설명해\\s*(?:줘|주세요)))"
+                    + "[\\s?!.？！。]*$");
+    private static final Pattern SELF_CONTAINED_GREETING = Pattern.compile(
+            "(?iu)^(?:hi|hello|hey|greetings|how\\h+are\\h+you|good\\h+(?:morning|afternoon|evening|night)"
+                    + "|(?:hi|hello|hey)\\h+(?:there|everyone)|안녕(?:하세요|하십니까)?|반갑습니다)[\\s?!.？！。]*$");
+
     /**
-     * Determine whether a web search should be executed.  When the mode is
-     * OFF, searching is skipped entirely.  FORCE_LIGHT and FORCE_DEEP
-     * unconditionally return a decision to search with the corresponding
-     * depth.  In AUTO mode, a naive heuristic is used: questions ending
-     * with a question mark or containing Korean question particles
-     * (“무엇”, “어떻게”, etc.) trigger a LIGHT search; comparative or
-     * factual keywords ("vs", "비교", "뭐가 더") trigger a DEEP search.
-     * Explicit web lookup requests trigger LIGHT, or DEEP when they also ask
-     * for fact checking or cross-validation. All other queries default to no
-     * search. This heuristic is intentionally
-     * conservative; real deployments should integrate a proper cognitive
-     * state analyser and LLM tool call inspection.
+     * Resolves an explicit mode or infers the retrieval route for an AUTO request.
      *
      * @param query The user’s natural language request (may be null)
      * @param mode The requested search mode
@@ -92,14 +130,92 @@ public class SearchDecisionService {
         return decide(query, mode, providerIds, topK, true);
     }
 
+    private static final Pattern SELF_CONTAINED_CHAT_TASK = Pattern.compile(
+            "(?iu)^\\s*((?:translate|rewrite|proofread|summari[sz]e)\\b[^:\\r\\n]{0,100}"
+                    + "|(?:다음|아래)\\s*(?:문장|문단|텍스트|글)(?:을|를)?\\s*"
+                    + "(?:(?:[\\p{L}]{1,14}(?:어|말|문|글)(?:으)?로\\s+)?번역|교정|요약|고쳐\\s*쓰기)"
+                    + "[^:\\r\\n]{0,70})[:\\n]\\s*\\S");
+    private static final Pattern PUBLIC_EVIDENCE_INTENT = Pattern.compile(
+            "(?iu)(?:공식\\s*(?:문서|자료|출처|사양|기록|발표|웹사이트)|"
+                    + "신규\\s*(?:인물|캐릭터)|공개된\\s*(?:자료|연구)|"
+                    + "(?:근거|출처)\\s*(?:도\\s*(?:찾|알려)|를\\s*(?:제시|표시|인용)|와\\s*함께)|"
+                    + "\\b(?:cite|show|include)\\h+(?:the\\h+)?sources?\\b|"
+                    + "(?:누구(?:야|냐|니|예요|에요|인가요|인지|입니까)|누군가요)|(?:캐릭터|버튜버|버추얼\\s*(?:아티스트|유튜버|가수|스트리머)|스트리머|유튜버|아티스트|가수|인물).{0,24}(?:소개|알려|설명|등장)|"
+                    + "\\b(?:official (?:docs?|documentation|sources?|release notes)|peer.reviewed|who is)\\b)");
+    private static final String BARE_ENTITY_WORD = "[A-Z][a-z]{1,23}(?:[A-Z][a-z]{1,23})?";
+    private static final Pattern BARE_ENGLISH_ENTITY = Pattern.compile(BARE_ENTITY_WORD
+            + "(?:[ \\t]+" + BARE_ENTITY_WORD + "){1,3}[ \\t]+(?:" + BARE_ENTITY_WORD + "|[A-Z]{2,8})");
+    private static final Pattern BARE_ENTITY_NON_LOOKUP_CUE = Pattern.compile(
+            "(?i)\\b(?:my|your|our|previous|earlier|last|session|chat|conversation|message|please|translate|rewrite|"
+                    + "summarize|proofread|show|tell|explain|define|create|write|help|calculate|compare|save|remember|continue)\\b");
+    private static final Pattern BARE_ENTITY_SOCIAL_CUE = Pattern.compile(
+            "(?i)^(?:(?:hi|hello|hey|hiya|howdy|greetings|good\\h+(?:morning|afternoon|evening|night))"
+                    + "\\h+(?:(?:there|to|dear)\\h+)?"
+                    + "(?:all|anyone|everyone|everybody|folks|friends|guys|team|there|you(?:\\h+all)?)$"
+                    + "|see\\h+you\\h+(?:later|soon|tomorrow|tonight|around|guys|all|everyone"
+                    + "|next\\h+(?:time|week|weekend|month|year|monday|tuesday|wednesday|thursday|friday|saturday|sunday))"
+                    + "(?:\\h+(?:all|everyone|folks|friends|guys|team))?$"
+                    + "|(?:good\\h+night\\h+(?:sleep\\h+tight|sweet\\h+dreams)|happy\\h+(?:birthday|new\\h+year)"
+                    + "|thank\\h+you|thanks\\h+(?:a\\h+lot|so\\h+much)|nice\\h+to\\h+meet\\h+you"
+                    + "|how\\h+are\\h+you|have\\h+a\\h+(?:good|great|nice)|congratulations\\h+(?:on|to)|well\\h+done)\\b)");
+
+    public static boolean isSelfContainedPublicTask(String query) {
+        if (query == null) return false;
+        String trimmed = query.strip();
+        return SELF_CONTAINED_ARITHMETIC.matcher(trimmed).matches()
+                || SELF_CONTAINED_GREETING.matcher(trimmed).matches()
+                || SearchVolatilityClassifier.isSocialGreetingOrWellWish(trimmed)
+                || SearchVolatilityClassifier.isSelfContainedInlineTask(trimmed)
+                || isSelfContainedTextTransform(query);
+    }
+
+    private static boolean isSelfContainedTextTransform(String query) {
+        var transform = SELF_CONTAINED_CHAT_TASK.matcher(query);
+        if (!transform.find()) return false;
+        String instruction = transform.group(1).toLowerCase(Locale.ROOT);
+        String payload = query.substring(transform.end(1) + 1).strip();
+        return !payload.startsWith("https://") && !payload.startsWith("http://")
+                && !hasExplicitWebLookupIntent(instruction) && !hasFactVerificationIntent(instruction)
+                && !hasRecencyIntent(QueryIntentSignals.analyze(instruction));
+    }
+
+    public static boolean hasExplicitEvidenceSearchIntent(String query) {
+        var intent = QueryIntentSignals.analyze(query);
+        String text = intent.normalizedQuery().toLowerCase(Locale.ROOT);
+        if (isSelfContainedPublicTask(query) || STABLE_ATTRIBUTE_DEFINITION.matcher(text).matches()) return false;
+        return hasExplicitWebLookupIntent(text) || hasFactVerificationIntent(text)
+                || hasVolatileFactIntent(intent, text) || PUBLIC_EVIDENCE_INTENT.matcher(text).find();
+    }
+
+    public SearchDecision decideForPublicChat(String query, Integer topK) {
+        return decide(query, SearchMode.AUTO, null, topK, true, false);
+    }
+
     /** Short public hints can require evidence intent instead of treating every question as a lookup. */
     public SearchDecision decide(String query, SearchMode mode, List<String> providerIds, Integer topK,
                                  boolean inferSearchFromGeneralQuestion) {
+        return decide(query, mode, providerIds, topK, inferSearchFromGeneralQuestion, true);
+    }
+
+    private SearchDecision decide(String query, SearchMode mode, List<String> providerIds, Integer topK,
+                                  boolean inferSearchFromGeneralQuestion, boolean admitBareEntity) {
         if (mode == null) mode = SearchMode.AUTO;
+        QueryIntentSignals.IntentSignalResult intent = QueryIntentSignals.analyze(query);
+        String q = intent.normalizedQuery().toLowerCase(Locale.ROOT);
+        boolean selfContained = isSelfContainedPublicTask(query);
+        boolean stableConcept = STABLE_ATTRIBUTE_DEFINITION.matcher(q).matches()
+                || isExplicitGeneralConceptOnly(query);
+        boolean volatileFact = !selfContained && !stableConcept
+                && hasVolatileFactIntent(intent, q);
+        SearchVolatilityClassifier.VolatilityClass volatility =
+                SearchVolatilityClassifier.classify(query, selfContained, stableConcept, volatileFact);
+        TraceStore.put("search.freshness.volatile", volatileFact ? true : null);
+        TraceStore.put("chat.search.volatilityClass", volatility.name());
         int k = (topK == null || topK <= 0) ? 5 : topK;
         // Resolve providers
         List<ProviderId> providers = new ArrayList<>();
-        if (providerIds != null && !providerIds.isEmpty()) {
+        boolean hasProviderSelection = providerIds != null && !providerIds.isEmpty();
+        if (hasProviderSelection) {
             for (String id : providerIds) {
                 try {
                     providers.add(ProviderId.valueOf(id.trim().toUpperCase(Locale.ROOT)));
@@ -109,75 +225,111 @@ public class SearchDecisionService {
                 }
             }
         }
-        if (providers.isEmpty()) {
+        if (!hasProviderSelection) {
             // Default provider order when none specified
             boolean english = looksEnglish(query);
             if (english) {
-                // [Patch] 영어질의: GoogleCSE → Tavily → Naver (Bing 비활성화)
-                providers.add(ProviderId.GOOGLECSE);
                 providers.add(ProviderId.TAVILY);
                 providers.add(ProviderId.NAVER);
             } else {
-                // [Patch] 한글/기타: NAVER → Tavily (Bing 비활성화)
                 providers.add(ProviderId.NAVER);
                 providers.add(ProviderId.TAVILY);
             }
         }
+        if (mode != SearchMode.OFF && providers.isEmpty()) {
+            return new SearchDecision(false, SearchDecision.Depth.LIGHT, providers, k,
+                    "No recognized provider in explicit selection");
+        }
         switch (mode) {
             case OFF:
+                TraceStore.putIfAbsent("chat.subsystem.legacyWebState", "SKIPPED_BY_POLICY");
+                TraceStore.putIfAbsent("chat.subsystem.codexWebState", "SKIPPED_BY_POLICY");
+                TraceStore.putIfAbsent("chat.search.freshnessState", "NOT_APPLICABLE");
                 return new SearchDecision(false, SearchDecision.Depth.LIGHT, providers, k, "Search disabled by user");
             case FORCE_LIGHT:
                 return new SearchDecision(true, SearchDecision.Depth.LIGHT, providers, k, "Forced light search");
             case FORCE_DEEP:
-                return new SearchDecision(true, SearchDecision.Depth.DEEP, providers, k, "Forced deep search");
+                return new SearchDecision(true, SearchDecision.Depth.DEEP, providers, k, "Forced deep search",
+                        DynamicRagRoute.HYBRID_AGENTIC_RAG);
             case AUTO:
             default:
-                String q = (query == null) ? "" : query.toLowerCase(Locale.ROOT);
-                // Simple heuristics for demonstration
-                boolean endsWithQuestion = q.trim().endsWith("?");
-                boolean containsComparative = q.contains(" vs ") || q.contains("비교") || q.contains("뭐가 더");
-                boolean explicitWebLookup = hasExplicitWebLookupIntent(q);
-                boolean factVerification = hasFactVerificationIntent(q);
-                boolean recencyIntent = hasRecencyIntent(q);
-                if (explicitWebLookup && factVerification) {
-                    return new SearchDecision(true, SearchDecision.Depth.DEEP, providers, k,
-                            "Explicit web fact-check intent triggers deep search");
-                } else if (containsComparative) {
-                    return new SearchDecision(true, SearchDecision.Depth.DEEP, providers, k, "Comparative query triggers deep search");
-                } else if (explicitWebLookup) {
-                    return new SearchDecision(true, SearchDecision.Depth.LIGHT, providers, k,
-                            "Explicit web lookup intent triggers light search");
-                } else if (recencyIntent) {
-                    return new SearchDecision(true, SearchDecision.Depth.LIGHT, providers, k,
-                            "Explicit recency intent triggers light search");
-                } else if (SELF_CONTAINED_ARITHMETIC.matcher(q.strip()).matches()) {
-                    return new SearchDecision(false, SearchDecision.Depth.LIGHT, providers, k,
-                            "Self-contained arithmetic does not require web evidence");
-                } else if (hasLocalOrRecommendationIntent(q)) {
-                    // 로컬·추천·가격·영업시간 의도는 웹 근거가 필요하다. 단 세션 맥락
-                    // 후속 질문("방금 추천한 거")은 일반 질문 분기와 같은 억제를 적용한다.
-                    if (looksLikeSessionContextQuestion(q)) {
-                        TraceStore.put("search.decision.sessionContextSuppressed", true);
-                        return new SearchDecision(false, SearchDecision.Depth.LIGHT, providers, k,
-                                "Session-context follow-up does not need web evidence");
-                    }
-                    return new SearchDecision(true, SearchDecision.Depth.LIGHT, providers, k,
-                            "Local/recommendation intent triggers light search");
-                } else if (inferSearchFromGeneralQuestion
-                        && (endsWithQuestion || q.contains("무엇") || q.contains("어떻게") || q.contains("왜"))) {
-                    // 세션/대화 자체에 대한 후속 질문은 웹 근거가 아니라 대화 맥락으로
-                    // 답해야 하므로 일반 질문 추론의 검색 발동만 억제한다.
-                    // 명시적 웹검색/최신성 의도는 위 분기에서 먼저 처리되므로 영향 없다.
-                    if (looksLikeSessionContextQuestion(q)) {
-                        TraceStore.put("search.decision.sessionContextSuppressed", true);
-                        return new SearchDecision(false, SearchDecision.Depth.LIGHT, providers, k,
-                                "Session-context follow-up does not need web evidence");
-                    }
-                    return new SearchDecision(true, SearchDecision.Depth.LIGHT, providers, k, "Question detected triggers light search");
-                } else {
-                    return new SearchDecision(false, SearchDecision.Depth.LIGHT, providers, k, "No search needed (heuristic)");
+                boolean priorAttribute = intent.hasPriorEntityAttributeCue();
+                boolean sessionContext = looksLikeSessionContextQuestion(q)
+                        && !priorAttribute && !intent.hasStalenessRecheckCue();
+                DefinitionIntent definition = selfContained || volatileFact ? DefinitionIntent.NONE
+                        : classifyDefinition(query, intent.normalizedQuery(), inferSearchFromGeneralQuestion);
+                Freshness freshness = volatileFact ? Freshness.VOLATILE_FACT
+                        : selfContained || definition == DefinitionIntent.GENERAL_CONCEPT
+                                ? Freshness.STABLE_KNOWLEDGE : Freshness.UNSPECIFIED;
+                boolean namedSubject = QueryTypeHeuristics.recommendationEntityQuestion(query) != null
+                        || QueryTypeHeuristics.scopedEntityQuestion(query) != null
+                        || (admitBareEntity && isBareEnglishEntity(query));
+                boolean publicEvidence = PUBLIC_EVIDENCE_INTENT.matcher(q).find();
+                var selection = DynamicRagRoutePolicy.select(intent, freshness, definition,
+                        hasExplicitWebLookupIntent(q), hasFactVerificationIntent(q) || publicEvidence,
+                        namedSubject, hasLocalOrRecommendationIntent(q), sessionContext,
+                        inferSearchFromGeneralQuestion);
+                boolean shouldSearch = selection.route() != DynamicRagRoute.DIRECT_ANSWER;
+                if (!shouldSearch) {
+                    TraceStore.putIfAbsent("chat.subsystem.legacyWebState", "SKIPPED_BY_POLICY");
+                    TraceStore.putIfAbsent("chat.subsystem.codexWebState", "SKIPPED_BY_POLICY");
+                    TraceStore.putIfAbsent("chat.search.freshnessState", "NOT_APPLICABLE");
                 }
+                if (sessionContext && !shouldSearch) TraceStore.put("search.decision.sessionContextSuppressed", true);
+                return new SearchDecision(shouldSearch, selection.depth(), providers,
+                        shouldSearch ? selection.route().limitTopK(k) : k, selection.reason(), selection.route());
         }
+    }
+
+    private static DefinitionIntent classifyDefinition(String query, String normalizedQuery, boolean inferFacts) {
+        if (isExplicitGeneralConceptOnly(query) || STABLE_ATTRIBUTE_DEFINITION.matcher(normalizedQuery).matches()) {
+            return DefinitionIntent.GENERAL_CONCEPT;
+        }
+        String sharedName = QueryTypeHeuristics.unqualifiedDefinitionName(query);
+        String name = sharedName == null ? extendedDefinitionName(query, normalizedQuery) : sharedName;
+        if (name == null || name.isBlank()) return DefinitionIntent.NONE;
+
+        String norm = name.strip().replaceAll("\\s+", "").toLowerCase(Locale.ROOT);
+        if (FOUNDATIONAL_DIRECT_CONCEPTS.contains(norm)
+                || (sharedName != null && !QueryTypeHeuristics.isAmbiguousOrNamedEntityDefinition(query))) {
+            return DefinitionIntent.GENERAL_CONCEPT;
+        }
+        return inferFacts && !looksLikeSessionContextQuestion(norm) && isNamedDefinition(name)
+                ? DefinitionIntent.NAMED_SUBJECT : DefinitionIntent.NONE;
+    }
+
+    private static boolean isNamedDefinition(String name) {
+        return name.contains(" ") || KOREAN_DEFINITION_NAME.matcher(name).matches()
+                || PRODUCT_DEFINITION_NAME.matcher(name).matches();
+    }
+
+    private static String extendedDefinitionName(String query, String normalizedQuery) {
+        // Extend the shared extractor only for spaced names and punctuated product tokens.
+        var match = EXTENDED_DEFINITION.matcher(normalizedQuery.strip());
+        if (!match.matches()) return null;
+        String candidate = match.group(1).replaceAll("\\h+", " ");
+        boolean extended = candidate.contains(" ") || candidate.contains(".") || candidate.contains("+")
+                || candidate.contains("#") || candidate.contains("_");
+        return extended && !LOCAL_DEFINITION_PREFIX.matcher(candidate).find()
+                && !BARE_ENTITY_NON_LOOKUP_CUE.matcher(candidate).find()
+                && !com.example.lms.service.guard.PIISanitizer.containsPrivateData(query) ? candidate : null;
+    }
+
+    private static boolean isExplicitGeneralConceptOnly(String query) {
+        if (query == null) return false;
+        // The fallback's package-private classifier is outside this routing package.
+        var request = GENERAL_CONCEPT_REQUEST.matcher(query.strip());
+        return request.matches() && QueryTypeHeuristics.isDefinitional(request.group(1))
+                && !GENERAL_CONCEPT_EVIDENCE_CUE.matcher(request.group(1)).find();
+    }
+
+    private static boolean isBareEnglishEntity(String query) {
+        if (query == null) return false;
+        String candidate = query.strip();
+        return BARE_ENGLISH_ENTITY.matcher(candidate).matches()
+                && !BARE_ENTITY_NON_LOOKUP_CUE.matcher(candidate).find()
+                && !BARE_ENTITY_SOCIAL_CUE.matcher(candidate).find()
+                && !com.example.lms.service.guard.PIISanitizer.containsPrivateData(query);
     }
 
     private static boolean hasExplicitWebLookupIntent(String query) {
@@ -199,8 +351,21 @@ public class SearchDecisionService {
                 "verify the facts", "verify facts");
     }
 
-    private static boolean hasRecencyIntent(String query) {
-        String q = query == null ? "" : query;
+    public static boolean hasRecencyIntent(String query) {
+        // Provider callers may receive a rewritten query whose original intent is carried by the request.
+        return Boolean.TRUE.equals(TraceStore.get("search.freshness.volatile"))
+                || hasRecencyIntent(QueryIntentSignals.analyze(query));
+    }
+
+    private static boolean hasVolatileFactIntent(QueryIntentSignals.IntentSignalResult intent, String text) {
+        return VOLATILE_ATTRIBUTE.matcher(text).find() || intent.hasStalenessRecheckCue()
+                || (intent.hasTimeSensitiveFactCue() && !intent.hasPriorEntityAttributeCue())
+                || (hasRecencyIntent(intent)
+                        && (!intent.hasPriorEntityAttributeCue() || intent.hasRecencyCue() || text.contains("지금")));
+    }
+
+    private static boolean hasRecencyIntent(QueryIntentSignals.IntentSignalResult intent) {
+        String q = intent.normalizedQuery().toLowerCase(Locale.ROOT);
         boolean localUpdateContext = LOCAL_UPDATE_COMMAND.matcher(q).find()
                 || POSSESSIVE_UPDATE_CONTEXT.matcher(q).find()
                 || NOUN_UPDATE_COMMAND.matcher(q).find();
@@ -212,9 +377,9 @@ public class SearchDecisionService {
                 && !containsAny(q, "latest", "recent", "release", "news", "today")) {
             return false;
         }
-        return containsAny(q,
-                "최신", "최근", "업데이트", "패치", "출시", "발표", "뉴스", "근황", "현재", "지금", "오늘")
-                || ENGLISH_RECENCY_INTENT.matcher(q).find();
+        return intent.hasRecencyCue()
+                || containsAny(q, "업데이트", "패치", "출시", "발표", "뉴스", "근황", "지금")
+                || ENGLISH_UPDATE_RELEASE_NEWS_INTENT.matcher(q).find();
     }
 
     private static boolean hasLocalOrRecommendationIntent(String query) {

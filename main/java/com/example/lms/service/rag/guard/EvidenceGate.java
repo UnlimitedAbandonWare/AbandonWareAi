@@ -334,7 +334,17 @@ private boolean hasSufficientCoverage(String question, List<String> ragLines, Li
                 onsetPattern = "(?:" + onsetPattern + ")?";
             }
             sb.append(onsetPattern);
-            sb.append(HANGUL_VOWEL_LATIN[vowel]);
+            String vowelPattern = HANGUL_VOWEL_LATIN[vowel];
+            // Loanword ㅏ + 이 represents the English diphthong /aɪ/ often spelled 'i' or 'y' (e.g. 스텔라이브 -> stellive).
+            if (vowel == 0 && coda == 0 && i + 1 < hangul.length()) {
+                int nextCode = hangul.charAt(i + 1) - 0xAC00;
+                int nextOnset = nextCode / (21 * 28);
+                int nextVowel = (nextCode % (21 * 28)) / 28;
+                if (nextOnset == 11 && nextVowel == 20) {
+                    vowelPattern = "a?";
+                }
+            }
+            sb.append(vowelPattern);
             sb.append(HANGUL_CODA_LATIN[coda]);
             prevCoda = coda;
         }

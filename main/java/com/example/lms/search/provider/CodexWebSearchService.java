@@ -320,7 +320,7 @@ public final class CodexWebSearchService {
     }
 
     private ResearchPlan planResearch(String question, List<String> baseline, boolean fresh, long deadline) {
-        if ("only".equals(codexControl()) || (fresh && (baseline == null || baseline.isEmpty()))) {
+        if ("only".equals(codexControl())) {
             return ResearchPlan.direct(question);
         }
         long planningMs = Math.min(PLANNING_WINDOW_MS, remaining(deadline) - MINIMUM_EXEC_MS);
@@ -455,7 +455,7 @@ public final class CodexWebSearchService {
         return com.fasterxml.jackson.databind.node.MissingNode.getInstance();
     }
 
-    static List<String> command(Path executable, Path workspace, Mode mode) {
+    public static List<String> command(Path executable, Path workspace, Mode mode) {
         var command = new ArrayList<>(List.of(executable.toString(), "-a", "never", "exec",
                 "--json", "--color", "never", "--ephemeral", "--ignore-user-config", "--ignore-rules",
                 "--skip-git-repo-check", "-s", "read-only", "-C", workspace.toString(),
