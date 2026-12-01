@@ -1,0 +1,55 @@
+name: Shared project context
+
+on:
+  push:
+    branches:
+      - codex/owned-runtime-browser-restart
+      - codex/git-shared-context-20261130
+  workflow_dispatch:
+  schedule:
+    - cron: '17 */8 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: >-
+      ${{ github.repository == 'UnlimitedAbandonWare/AbandonWareAi' &&
+      !github.event.deleted &&
+      (github.event_name == 'schedule' ||
+      github.ref == 'refs/heads/codex/owned-runtime-browser-restart' ||
+      github.ref == 'refs/heads/codex/git-shared-context-20261130') }}
+    concurrency:
+      group: shared-context-${{ github.ref_name == 'codex/git-shared-context-20261130' && github.ref_name || 'codex/owned-runtime-browser-restart' }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          lfs: false
+          sparse-checkout: |
+            /.githooks/pre-push
+            /configs/git-guard-allow.json
+            /scripts/git_shared_context.py
+            /scripts/git_branch_context.py
+            /scripts/git_guard_fast.py
+            /scripts/git_publish_review.py
+            /scripts/git_secret_guard.ps1
+            /scripts/git_staged_guard.py
+            /scripts/gptpro_pack_context.py
+            /scripts/test_git_shared_context.py
+          sparse-checkout-cone-mode: false
+      - name: Reconcile current branch and publish context
+        shell: bash
+        env:
+          CONTEXT_SOURCE_BRANCH: ${{ github.ref_name == 'codex/git-shared-context-20261130' && github.ref_name || 'codex/owned-runtime-browser-restart' }}
+          AWX_PUBLISH_APPROVED: ${{ secrets.AWX_PUBLISH_APPROVED }}
+        run: |
+          chmod u+x .githooks/pre-push
+          python3 -B scripts/git_shared_context.py reconcile --branch "$CONTEXT_SOURCE_BRANCH" >> "$GITHUB_STEP_SUMMARY"
