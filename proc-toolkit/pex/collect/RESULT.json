@@ -1,0 +1,14 @@
+{
+ "lane": "collect",
+ "status": "DONE",
+ "tests_run": 15,
+ "tests_failed": 0,
+ "public_api": ["collect", "load", "validate"],
+ "notes": [
+  "psutil process_iter drives enumeration; bulk Get-CimInstance hydrates fields (per-proc as_dict ~50-150ms/proc exceeds 10s on ~950-proc host); meta.collector=psutil when psutil used, cim when not",
+  "dev scope = DEV_NAMES + descendants + ancestors (matches fixtures); conns filtered to kept pids",
+  "AccessDenied -> one aggregated errors[] permission entry deduped by pid; NoSuchProcess skipped; timeout_ms -> partial snapshot + timeout error, exit 3",
+  "live dev run: 665 procs / 203 conns / 0 errors / 2953ms / exit 0; live all: 955 procs / 462 conns / 0 errors / 4140ms / exit 0",
+  "unittest discover: Ran 15 tests OK exit 0; --help exit 0; README 29 lines"
+ ]
+}

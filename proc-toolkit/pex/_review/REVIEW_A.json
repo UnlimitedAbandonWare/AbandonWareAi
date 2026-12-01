@@ -1,0 +1,1596 @@
+{
+  "verdict": "NO-GO",
+  "verdict_scope": "Do not promote executable kill-own-only or Git-state integration until blockers are resolved. This is a completed contract review, not a request to stop independent isolated builder work.",
+  "review_date": "2026-11-09",
+  "owner": "grokbot-pex / codex-A",
+  "scope": {
+    "write_only": [
+      "proc-toolkit/pex/_review/REVIEW_A.md",
+      "proc-toolkit/pex/_review/REVIEW_A.json",
+      "proc-toolkit/pex/_review/CONTRACT.suggested.md"
+    ],
+    "inputs": "Frozen text read into memory; no running builder/queue state inferred from QUEUED labels.",
+    "canonical_contract_edited": false,
+    "builder_briefs_edited": false,
+    "git_mutation": "NOT_RUN",
+    "process_signals": "NOT_RUN",
+    "builder_implementation_tests": "NOT_RUN",
+    "live_process_probe": "NOT_RUN",
+    "official_public_source_reads": "19 successful HTTP reads, no general web-search tool used"
+  },
+  "findings": [
+    {
+      "id": "A01",
+      "sev": "BLOCKER",
+      "where": "proc-toolkit/pex/_contract/CONTRACT.md:64; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-guard_20261109.txt:23",
+      "issue": "The guard brief authorizes unledgered descendants solely because create_time >= root.create_time. A descendant relation and a later timestamp do not prove ownership; a protected or newly reused descendant can be signalled.",
+      "fix": "Apply can_kill independently to every planned target, including descendants, and reject an unowned or protected target. Revalidate identities just before each signal; execute only individually approved targets, deepest first. This enforces the existing canonical ownership predicate.",
+      "breaking": false
+    },
+    {
+      "id": "A02",
+      "sev": "BLOCKER",
+      "where": "proc-toolkit/pex/_contract/CONTRACT.md:59; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-gitstate_20261109.txt:23",
+      "issue": "Explicit git -C does not isolate inherited GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE/GIT_COMMON_DIR or prove an existing store belongs to the caller repository. Git can address the caller's index or another repository despite a store path.",
+      "fix": "Use a controlled child Git environment with routing/config-injection overrides removed without logging values; verify canonical common-dir, distinct worktree git-dir/index, exact worktree root and branch before mutation. Reject the main worktree, unrelated stores, ambiguous or reparse-resolved identities. Test dirty and staged caller state with injected overrides.",
+      "breaking": false
+    },
+    {
+      "id": "A03",
+      "sev": "BLOCKER",
+      "where": "proc-toolkit/pex/_contract/CONTRACT.md:14; proc-toolkit/pex/_contract/CONTRACT.md:61; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-collect_20261109.txt:23; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-modules_20261109.txt:23",
+      "issue": "Collector's optional minimal redactor misses the canonical patterns, and modules.environ() would read the entire environment, including any secret values, before dropping them. Imported snapshots, error detail, names, exe/cwd/open_files/modules, notes, subjects and renderers can bypass cmdline-only masking into Git. Dropping a secret after git add is too late because an object may already exist.",
+      "fix": "Fail closed on persistence without a complete canonical-equivalent redactor, sanitize an explicit output allowlist before any write/stage, and never echo raw exception or command text. Reconcile environment collection with the no-secret-read policy: omit live environ() or obtain explicit scoped authority; retain fixture key extraction. Add synthetic canaries covering every output and Git object candidate.",
+      "breaking": true
+    },
+    {
+      "id": "A04",
+      "sev": "BLOCKER",
+      "where": "proc-toolkit/pex/_contract/fixtures/snap_a.json:102; proc-toolkit/pex/_contract/fixtures/snap_b.json:79; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-diff_20261109.txt:28; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-diff_20261109.txt:30",
+      "issue": "Both snapshots already have node 2200 rss_mb=700. All five checked fields are identical for each shared UID, so the asserted 300->700 change and summary ~1 are false.",
+      "fix": "Integration owner must choose one coordinated version: retain frozen fixtures and change the brief to changed=[] / '+3 -2 ~0 ports +3 -2', or deliberately version the fixture preimage to RSS 300 and rerun all consumers. Do not manufacture a changed row or silently edit queued briefs.",
+      "breaking": true
+    },
+    {
+      "id": "A05",
+      "sev": "HIGH",
+      "where": "proc-toolkit/pex/_contract/CONTRACT.md:64; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-guard_20261109.txt:23",
+      "issue": "own_add accepts an arbitrary live PID, so ledger membership is a self-assertion rather than proof that this task spawned or controls it. The shared ledger's by field is recorded but not checked by can_kill; another agent can borrow a record.",
+      "fix": "Bind registrations and kill authorization to a verified task/root/launcher capability or spawn record; verify registrar provenance and ledger ACL/path ownership, reject other-session entries, and keep arbitrary PID claims non-executable until authorized. A new provenance contract needs integration ownership.",
+      "breaking": true
+    },
+    {
+      "id": "A06",
+      "sev": "HIGH",
+      "where": "proc-toolkit/pex/_contract/CONTRACT.md:28; proc-toolkit/pex/_contract/CONTRACT.md:35; proc-toolkit/pex/_contract/CONTRACT.md:65",
+      "issue": "uid truncates create_time to an integer, so the same PID recreated within one second collides; create_time=null has no specified UID representation. Across hosts/boots the same UID can also collide, and a cached/fixture snapshot cannot prove live kill identity.",
+      "fix": "Do not change the frozen UID wire format here. Integration must version identity/unknown-time and host/boot rules. Guard can already fail closed on unavailable identity and compare the ledger's full precision create_time against the live process immediately before signalling.",
+      "breaking": true
+    },
+    {
+      "id": "A07",
+      "sev": "HIGH",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-gitstate_20261109.txt:23; proc-toolkit/pex/_contract/CONTRACT.md:91",
+      "issue": "The detached-add/checkout--orphan recipe materializes the source tree; checkout --orphan retains its starting tree and cached-only rm leaves files. Unspecified 'clean files' is dangerous with existing paths, junctions, or a repository nested inside store. Inherited hooks/filters can execute code or transform staged data.",
+      "fix": "Validate both containment directions using resolved paths and component-safe comparisons; refuse nonempty/unowned stores and reparse traversals. Prefer a feature-detected empty orphan worktree, otherwise a no-checkout bootstrap with an owned cleanup inventory. Disable hooks and untrusted filters per child invocation and allowlist staged state paths; never delete a computed tree blindly.",
+      "breaking": false
+    },
+    {
+      "id": "A08",
+      "sev": "HIGH",
+      "where": "proc-toolkit/pex/_contract/CONTRACT.md:58; proc-toolkit/pex/_contract/CONTRACT.md:94; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-gitstate_20261109.txt:28; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-gitstate_20261109.txt:29",
+      "issue": "A README bootstrap commit plus two snapshot commits is 3 total, not 2; duplicate snapshot calls still total 2 if no-op works. Appending history before no-op detection forces an extra commit even for identical snapshots. Current taken_at also makes fresh captures change even when process state is stable.",
+      "fix": "Integration must define whether acceptance counts snapshot commits or total commits, compare normalized payload before history append, and append history only for an actual snapshot commit. Preserve the original timestamp unless a separately agreed state-equivalence policy excludes it.",
+      "breaking": true
+    },
+    {
+      "id": "A09",
+      "sev": "HIGH",
+      "where": "proc-toolkit/pex/_contract/CONTRACT.md:58; proc-toolkit/pex/_contract/CONTRACT.md:96; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-gitstate_20261109.txt:23; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-guard_20261109.txt:23",
+      "issue": "Two agents can interleave snapshot/history writes and stage each other's content in one worktree; Git index locking only protects individual commands. os.replace is atomic replacement, not a ledger read-modify-write lock. Worktree lock does not serialize commits.",
+      "fix": "Use one bounded cross-process store transaction mutex from identity/HEAD read through payload/history write, stage and commit, plus a separate ledger transaction mutex. Re-read HEAD and inputs after lock acquisition, reject unrelated dirt/staged paths, and recover only task-owned stale locks with evidence. Never force-unlock a foreign owner.",
+      "breaking": false
+    },
+    {
+      "id": "A10",
+      "sev": "HIGH",
+      "where": "proc-toolkit/pex/_contract/CONTRACT.md:52; proc-toolkit/pex/_contract/CONTRACT.md:80; proc-toolkit/pex/_contract/CONTRACT.md:94; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-cli_20261109.txt:23; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-loops_20261109.txt:23",
+      "issue": "history.ndjson stores summaries, but load_series expects full snapshots; loops --state has no public API to enumerate/replay host snapshots. CLI requests loop results in history, yet commit_state has no loop-results argument. show/log host and repo/store resolution are also unspecified.",
+      "fix": "Integration should resolve commits for one host and replay gitstate.show, or version a full-snapshot history format; define how loop findings enter commits, last-N ordering/defaults and repo/store/host propagation for state-show/log/diff/loops. Keep summary NDJSON out of full-snapshot parsing.",
+      "breaking": true
+    },
+    {
+      "id": "A11",
+      "sev": "HIGH",
+      "where": "proc-toolkit/pex/_contract/fixtures/series/s1.json:3; proc-toolkit/pex/_contract/fixtures/series/s1.json:77; proc-toolkit/pex/_contract/CONTRACT.md:50; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-loops_20261109.txt:23",
+      "issue": "Worker create_time values are 2025 while taken_at values are 2026. Observation-window grouping yields five instances, but filtering creation times against the latest taken_at yields zero. restarts means instance count (5) in the API, while the description's restart transitions are 4. first/last types, boost and malformed/zombie result shapes are unspecified.",
+      "fix": "Preserve the current fixture and restarts=distinct-UID meaning; integration must choose and document an observation or creation clock, interval boundaries, deduplication, first/last encoding, deterministic clamped score boost and heterogeneous finding/error return shape. Do not silently shift epoch values.",
+      "breaking": true
+    },
+    {
+      "id": "A12",
+      "sev": "HIGH",
+      "where": "proc-toolkit/pex/_contract/CONTRACT.md:44; proc-toolkit/pex/_contract/CONTRACT.md:45; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-tree_20261109.txt:23",
+      "issue": "build_tree nodes omit rss_mb and cpu_pct, while render_text(tree) must print them and receives no snapshot. Different lanes will invent incompatible node payloads or lose the metrics.",
+      "fix": "Integration must agree on optional node metrics or a renderer input extension, with fixture output tests. Do not add a required field or signature in the suggested contract.",
+      "breaking": true
+    },
+    {
+      "id": "A13",
+      "sev": "HIGH",
+      "where": "proc-toolkit/pex/_contract/fixtures/snap_a.json:25; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-ports_20261109.txt:27; proc-toolkit/pex/_contract/CONTRACT.md:46",
+      "issue": "The full ancestor chain for java 2100 is pwsh.exe -> explorer.exe -> System, not the brief's exact two names. Literal orphan rules also mark System PID 4 orphan because PPID 0 is absent; no sentinel-root exception or ancestor stopping rule is stated.",
+      "fix": "Integration must explicitly choose complete ancestors versus user-process ancestors and PPID 0/null root semantics; align exact array assertions across tree/ports. Keep 3000 as an orphan and 3100's one ancestor unchanged.",
+      "breaking": true
+    },
+    {
+      "id": "A14",
+      "sev": "HIGH",
+      "where": "proc-toolkit/pex/_contract/CONTRACT.md:18; proc-toolkit/pex/_contract/CONTRACT.md:41; proc-toolkit/pex/_contract/CONTRACT.md:50; proc-toolkit/pex/_contract/CONTRACT.md:86; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-cli_20261109.txt:30; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-tree_20261109.txt:31; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-modules_20261109.txt:29",
+      "issue": "Lane returns mix dictionaries, lists, tuples and errors[] without one status envelope; CLI cannot generally propagate exits 2/3/4. Schema exit is absent; tree and modules explicitly return CLI 0 for malformed/nonexistent input, while main CLI says internal 1, timeout 3 and permission 4. Missing-lane stubs do not exercise real imports.",
+      "fix": "Integration must define per-verb result-to-exit mapping including schema, partial permission+timeout precedence, no-owner/conflict/loop findings and validation exceptions. Add real cross-lane smoke beyond stub dispatch; preserve lane API shapes until that decision.",
+      "breaking": true
+    },
+    {
+      "id": "A15",
+      "sev": "HIGH",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-collect_20261109.txt:23; proc-toolkit/pex/_contract/CONTRACT.md:17; proc-toolkit/pex/_contract/CONTRACT.md:41",
+      "issue": "psutil process_iter(attrs=..., ad_value=None) catches AccessDenied/ZombieProcess inside as_dict and can replace fields with None before the outer per-process except sees them. Required permission evidence can vanish; sampling must reuse primed Process instances and a single global wait rather than wait per PID.",
+      "fix": "Prefer explicit per-attribute reads so AccessDenied, ZombieProcess and NoSuchProcess remain distinguishable; map denied fields to null and one sanitized aggregate permission error. A distinguishable ad_value sentinel can detect unavailable fields but cannot alone distinguish permission from zombie. Prime and sample the same live Process identities, document one-core CPU percent (may exceed 100), and check a monotonic overall deadline across enumeration/CIM/netstat/maps; never retry a denied operation.",
+      "breaking": false
+    },
+    {
+      "id": "A16",
+      "sev": "MED",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-collect_20261109.txt:23; proc-toolkit/pex/_contract/CONTRACT.md:41; proc-toolkit/pex/_contract/CONTRACT.md:75",
+      "issue": "shlex(posix=False) does not implement Windows CommandLineToArgvW quoting. CIM may yield DMTF, /Date(ms)/ or ISO dates and singleton/null JSON; netstat has IPv6 [addr]:port, UDP wildcards and missing PID/state. cp949 stdout and long Unicode arguments can crash or corrupt JSON/hash.",
+      "fix": "Use Windows argv parsing through stdlib ctypes when available; explicitly parse supported timestamp forms into UTC epoch seconds and singleton arrays, and preserve unknowns as null with sanitized errors. Parse endpoints by address family, output UTF-8 files/LF and ASCII-escaped JSON stdout, redact before truncation and bound diagnostic/argv size without splitting secret/value pairs.",
+      "breaking": false
+    },
+    {
+      "id": "A17",
+      "sev": "MED",
+      "where": "proc-toolkit/pex/_contract/CONTRACT.md:57; proc-toolkit/pex/_contract/CONTRACT.md:34; proc-toolkit/pex/_contract/CONTRACT.md:42; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-gitstate_20261109.txt:29; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-gitstate_20261109.txt:30",
+      "issue": "Sorting (lport,pid) fails for tied null and integer PIDs. 'round cpu_pct to 5, rss_mb to 10' is ambiguous between step size and decimal digits; dropping meta.elapsed_ms conflicts with validating a required snapshot field. show returns persisted normalized data, not necessarily original input.",
+      "fix": "Specify quantization and tie behavior at integration, normalize copies without mutating input, tolerate nullable metrics/PIDs, and separately define validation of persisted snapshots. Clarify show compares to normalize(input); enforce UTF-8/LF via store attributes without importing caller source attributes.",
+      "breaking": true
+    },
+    {
+      "id": "A18",
+      "sev": "MED",
+      "where": "proc-toolkit/pex/_contract/CONTRACT.md:54; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-diff_20261109.txt:23; proc-toolkit/pex/_contract/CONTRACT.md:49; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-ports_20261109.txt:23",
+      "issue": "~K is undefined for multiple changed fields on one process; threshold inclusive/strict and +/-50% from zero are unspecified. Port key (pid,proto,lport) loses bind address/family and PID-reuse identity; --all-conns is requested in a brief but absent from public API. conflicts is a same-port heuristic, including different addresses/protocols, rather than proof of an OS bind failure.",
+      "fix": "Integration must define K, thresholds, zero baselines, stable socket identity and optional all-connections behavior. Keep conflicts' existing numeric-port heuristic for compatibility, deduplicate distinct known PIDs and label its limits; never use it as kill authority.",
+      "breaking": true
+    },
+    {
+      "id": "A19",
+      "sev": "MED",
+      "where": "proc-toolkit/pex/_contract/CONTRACT.md:36; proc-toolkit/pex/_contract/fixtures/snap_a.json:214; proc-toolkit/pex/_contract/CONTRACT.md:65",
+      "issue": "dev includes generic shells and all descendants, while fixtures also retain non-dev System/explorer ancestors (8 total versus 6 direct dev processes in snap_a). Whether context ancestors are included is unstated, and dev scope does not prove task ownership.",
+      "fix": "Integration should specify ancestor-context inclusion, count/connections filtering, UID/creation-aware descendant traversal and cycle handling. Keep filtering separate from the guard ledger and never grant kill permission based on a DEV_NAMES match.",
+      "breaking": true
+    },
+    {
+      "id": "A20",
+      "sev": "MED",
+      "where": "proc-toolkit/pex/_contract/CONTRACT.md:62; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-redact_20261109.txt:23; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-collect_20261109.txt:23",
+      "issue": "The contract's generic -p<pw> masking conflicts with the redaction brief's mysql-only short flag rule; URL credential replacement is also underspecified. A normal 32-hex argument matches the mandatory blob rule, making zero false positives impossible without a scoped definition.",
+      "fix": "Integration must define short-flag scope, URL username/password policy and the exact negative corpus; keep canonical hash over the final redacted argv and test idempotence/collision tradeoffs. Never weaken secret masks merely to satisfy unprovided negative examples.",
+      "breaking": true
+    },
+    {
+      "id": "A21",
+      "sev": "MED",
+      "where": "proc-toolkit/pex/_contract/CONTRACT.md:68; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-modules_20261109.txt:28; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-modules_20261109.txt:29",
+      "issue": "Windows open_files/memory_maps and system-wide connections are permission-sensitive and not guaranteed complete; 200/300 caps limit output after retrieval rather than necessarily bounding a blocking native call. PID 999999 is not proven nonexistent on a live machine, and the fixture lacks conns.",
+      "fix": "Default absent fixture conns to [], keep independent attribute errors and explicit best-effort semantics; test caps with generated fixtures and denied/missing processes with mocks. Treat timeout as overall work budget, avoid claiming exhaustive handles/DLLs, and make self-inspection assertions conditional on permission/capability.",
+      "breaking": false
+    },
+    {
+      "id": "A22",
+      "sev": "MED",
+      "where": "proc-toolkit/pex/_contract/CONTRACT.md:93; proc-toolkit/pex/_contract/CONTRACT.md:95; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-gitstate_20261109.txt:23",
+      "issue": "Snapshot host can traverse hosts/<host>, and arbitrary rev/message can trigger option parsing or leak private text. Existing dirty stores and global/info attributes can stage unrelated content despite the intended layout.",
+      "fix": "Validate host as a single safe path component, resolve revision input to a verified commit OID using end-of-options handling, sanitize subjects, reject dirty/unowned state and stage an explicit per-host file allowlist with --. Verify resulting tree paths and LF bytes before accepting a commit.",
+      "breaking": false
+    },
+    {
+      "id": "A23",
+      "sev": "MED",
+      "where": "proc-toolkit/pex/_contract/CONTRACT.md:15; proc-toolkit/pex/_contract/CONTRACT.md:19; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-guard_20261109.txt:24; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-guard_20261109.txt:30; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-collect_20261109.txt:31; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-modules_20261109.txt:28",
+      "issue": "Canonical tests are fixtures-only/no signalling, but guard acceptance demands a real child terminate and collector/modules demand live probes. Another instruction permits killing test children. The queued packets therefore have inconsistent test authority, even though this review itself has an explicit no-kill/no-Git-write scope.",
+      "fix": "Integration owner must designate separate opt-in live smoke authority and task-owned subprocess cleanup, or convert default unit acceptance to mocks. Keep all live/kill/Git mutation checks NOT_RUN in this review; never claim they passed from reference calculations.",
+      "breaking": true
+    },
+    {
+      "id": "A24",
+      "sev": "MED",
+      "where": "proc-toolkit/_shared/schema.py:9; proc-toolkit/_shared/INTERFACE.md:44; proc-toolkit/re-got/_contract/CONTRACT.md:40; proc-toolkit/pex/_contract/CONTRACT.md:18",
+      "issue": "Reusable error-class names agree, but _shared's tool/impl/case result envelope and UID/SID examples, re-got's handled-exit-0 probes, and pex's process-instance UID/snapshot/status contracts are different. Copying a validator or UID join directly would reject valid pex data or misidentify ownership.",
+      "fix": "Reuse only compatible class constants and pure helper logic through explicit adapters; validate pex.snapshot/1 with its own owner. Never equate a user SID, re-got suspect UID or legacy handled exit with pex instance identity or CLI status.",
+      "breaking": false
+    }
+  ],
+  "prior_art": [
+    {
+      "name": "psutil",
+      "idea": "Borrow oneshot/process_iter and PID+full creation-time checks; one shared CPU sampling interval.",
+      "fits_stdlib_psutil": "YES: installed dependency 7.2.2 metadata verified; partial permissions must remain visible.",
+      "limits": "Full Windows handle enumeration is not implied.",
+      "url": "https://psutil.io/",
+      "source_status": 200,
+      "checked_at": "2026-11-09T09:56:09.147914+00:00",
+      "version_basis": "Installed package 7.2.2; release-7.2.2 source fetched"
+    },
+    {
+      "name": "gopsutil",
+      "idea": "Borrow explicit capability/OS support reporting rather than treating unavailable metrics as zero.",
+      "fits_stdlib_psutil": "YES: implement the capability table with stdlib/psutil; do not add Go.",
+      "limits": "No gopsutil runtime dependency.",
+      "url": "https://raw.githubusercontent.com/shirou/gopsutil/master/README.md",
+      "source_status": 200,
+      "checked_at": "2026-11-09T09:56:08.983236+00:00",
+      "version_basis": "Official project page or moving README branch, checked 2026-11-09; no release-version claim"
+    },
+    {
+      "name": "procs",
+      "idea": "Borrow tree columns and per-process TCP/UDP ports with stable sorting/filtering.",
+      "fits_stdlib_psutil": "YES: tree and socket joins fit psutil and deterministic text.",
+      "limits": "Avoid adding a TUI or Rust dependency.",
+      "url": "https://raw.githubusercontent.com/dalance/procs/master/README.md",
+      "source_status": 200,
+      "checked_at": "2026-11-09T09:56:08.982236+00:00",
+      "version_basis": "Official project page or moving README branch, checked 2026-11-09; no release-version claim"
+    },
+    {
+      "name": "bottom",
+      "idea": "Borrow CPU/RAM time-window context so one spike differs from sustained growth.",
+      "fits_stdlib_psutil": "YES: fixture/snapshot history can feed headless deltas.",
+      "limits": "Interactive graphs are optional future UX.",
+      "url": "https://raw.githubusercontent.com/ClementTsang/bottom/master/README.md",
+      "source_status": 200,
+      "checked_at": "2026-11-09T09:56:09.036248+00:00",
+      "version_basis": "Official project page or moving README branch, checked 2026-11-09; no release-version claim"
+    },
+    {
+      "name": "btop",
+      "idea": "Borrow filter/sort and a detailed selected-process view.",
+      "fits_stdlib_psutil": "YES: CLI filters and inspect need only stdlib/psutil.",
+      "limits": "Do not infer Windows capability from old README roadmap text.",
+      "url": "https://raw.githubusercontent.com/aristocratos/btop/main/README.md",
+      "source_status": 200,
+      "checked_at": "2026-11-09T09:56:09.019244+00:00",
+      "version_basis": "Official project page or moving README branch, checked 2026-11-09; no release-version claim"
+    },
+    {
+      "name": "systeminformer",
+      "idea": "Borrow process resource/network drill-down and visible partial-data status.",
+      "fits_stdlib_psutil": "PARTIAL: user-mode metrics fit; kernel stacks, service control and driver-only access do not.",
+      "limits": "Keep privileged/driver features out of this toolkit.",
+      "url": "https://raw.githubusercontent.com/winsiderss/systeminformer/master/README.md",
+      "source_status": 200,
+      "checked_at": "2026-11-09T09:56:09.271499+00:00",
+      "version_basis": "Official project page or moving README branch, checked 2026-11-09; no release-version claim"
+    },
+    {
+      "name": "procexp",
+      "idea": "Borrow process tree plus a separate on-demand DLL/open-file pane.",
+      "fits_stdlib_psutil": "PARTIAL: psutil maps/files/counts fit; full handle/object-type enumeration does not.",
+      "limits": "A Windows open-files result is best effort.",
+      "url": "https://learn.microsoft.com/en-us/sysinternals/downloads/process-explorer",
+      "source_status": 200,
+      "checked_at": "2026-11-09T09:56:09.340514+00:00",
+      "version_basis": "Official project page or moving README branch, checked 2026-11-09; no release-version claim"
+    },
+    {
+      "name": "handle",
+      "idea": "Borrow reverse file-owner lookup and read-only display of matching PIDs.",
+      "fits_stdlib_psutil": "PARTIAL: scan permitted psutil.open_files results; complete kernel handles do not fit.",
+      "limits": "Never borrow handle-close; official docs warn of instability.",
+      "url": "https://learn.microsoft.com/en-us/sysinternals/downloads/handle",
+      "source_status": 200,
+      "checked_at": "2026-11-09T09:56:09.320510+00:00",
+      "version_basis": "Official project page or moving README branch, checked 2026-11-09; no release-version claim"
+    },
+    {
+      "name": "listdlls",
+      "idea": "Borrow deduplicated per-PID loaded module paths and suffix search.",
+      "fits_stdlib_psutil": "PARTIAL: paths fit memory_maps; signature/version verification is not supplied by psutil.",
+      "limits": "Signed/unsigned verdicts need separately scoped APIs.",
+      "url": "https://learn.microsoft.com/en-us/sysinternals/downloads/listdlls",
+      "source_status": 200,
+      "checked_at": "2026-11-09T09:56:09.481282+00:00",
+      "version_basis": "Official project page or moving README branch, checked 2026-11-09; no release-version claim"
+    },
+    {
+      "name": "tcpview",
+      "idea": "Borrow PID/name + protocol + local/remote address + state rows.",
+      "fits_stdlib_psutil": "YES: psutil/netstat plus stdlib joins fit.",
+      "limits": "Retain IPv6/UDP and unknown ownership; no elevation requirement.",
+      "url": "https://learn.microsoft.com/en-us/sysinternals/downloads/tcpview",
+      "source_status": 200,
+      "checked_at": "2026-11-09T09:56:09.516302+00:00",
+      "version_basis": "Official project page or moving README branch, checked 2026-11-09; no release-version claim"
+    },
+    {
+      "name": "glances",
+      "idea": "Borrow one JSON object per refresh and visible alert thresholds.",
+      "fits_stdlib_psutil": "YES: JSON snapshots, null metrics and existing CPU/RSS deltas fit.",
+      "limits": "Avoid its optional server/exporter dependencies.",
+      "url": "https://raw.githubusercontent.com/nicolargo/glances/develop/README.rst",
+      "source_status": 200,
+      "checked_at": "2026-11-09T09:56:09.512289+00:00",
+      "version_basis": "Official project page or moving README branch, checked 2026-11-09; no release-version claim"
+    }
+  ],
+  "fixture_expected_values": [
+    {
+      "id": "E01",
+      "status": "OK",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-diff_20261109.txt:27",
+      "expected": "started {2101,2400,2500}; exited {2100,2300}",
+      "computation": "UID set B\\A = {2101@1762681860,2400@1762681890,2500@1762681900}; A\\B = {2100@1762680600,2300@1762681200}; counts 3 and 2. Brief uses PID shorthand for UIDs."
+    },
+    {
+      "id": "E02",
+      "status": "WRONG",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-diff_20261109.txt:28; proc-toolkit/pex/_contract/fixtures/snap_a.json:102; proc-toolkit/pex/_contract/fixtures/snap_b.json:79",
+      "expected": "node 2200 rss_mb 300 -> 700",
+      "computation": "a.rss_mb=700; b.rss_mb=700; delta=0 <= 200. Shared-UID CPU/status/thread/handle fields are also identical; changed=[]."
+    },
+    {
+      "id": "E03",
+      "status": "OK",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-diff_20261109.txt:29",
+      "expected": "3 opened listeners; 2 closed listeners",
+      "computation": "LISTEN keys B\\A={(2101,tcp,18180),(2400,tcp,8080),(2500,tcp,18180)}; A\\B={(2100,tcp,18180),(2300,tcp,8000)}."
+    },
+    {
+      "id": "E04",
+      "status": "WRONG",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-diff_20261109.txt:30",
+      "expected": "+3 -2 ~1 ports +3 -2",
+      "computation": "3 started, 2 exited, 0 shared-UID field changes, 3 opened, 2 closed => '+3 -2 ~0 ports +3 -2'."
+    },
+    {
+      "id": "E05",
+      "status": "OK",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-diff_20261109.txt:31",
+      "expected": "+0 -0 ~0 ports +0 -0",
+      "computation": "A\\A=empty and each compared value equals itself; process and listener set differences are all 0."
+    },
+    {
+      "id": "E06",
+      "status": "OK",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-tree_20261109.txt:27; proc-toolkit/pex/_contract/fixtures/snap_a.json:130",
+      "expected": "devin 3000 orphan; java 2100 child of pwsh 2000 child of explorer 1000",
+      "computation": "3000.ppid=9999, absent from all 8 PIDs. 2100.ppid=2000; 2000.ppid=1000; parent create_time is earlier at both edges."
+    },
+    {
+      "id": "E07",
+      "status": "OK",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-tree_20261109.txt:28",
+      "expected": "ancestors(snap_a,3100)==[devin.exe]",
+      "computation": "3100 -> 3000(devin.exe) -> 9999(absent), so exactly one available ancestor."
+    },
+    {
+      "id": "E08",
+      "status": "OK",
+      "where": "proc-toolkit/pex/_contract/CONTRACT.md:46; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-tree_20261109.txt:29",
+      "expected": "a synthetic pid==ppid cycle must terminate",
+      "computation": "Supplied fixtures contain 0 self-parent or multi-PID cycles, so the test must synthesize one. A one-node {pid:7,ppid:7} graph has exactly 1 cycle; a visited-set walk visits PID 7 once then stops. Actual tree recursion behavior NOT_RUN. Literal current orphan rules separately return [4,3000] for snap_a; PPID 0 policy is unresolved."
+    },
+    {
+      "id": "E09",
+      "status": "WRONG",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-ports_20261109.txt:27",
+      "expected": "owner 2100 java.exe, ancestors exactly [pwsh.exe,explorer.exe]",
+      "computation": "Owner PID/name are OK. Ancestor walk 2100->2000->1000->4->0 yields [pwsh.exe,explorer.exe,System]. Omitting System requires an unstated stop policy."
+    },
+    {
+      "id": "E10",
+      "status": "OK",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-ports_20261109.txt:28",
+      "expected": "conflicts(snap_b)==[18180]",
+      "computation": "LISTEN distinct PIDs: 5173->{2200}, 8080->{2400}, 18180->{2101,2500}; only the last set has size>1."
+    },
+    {
+      "id": "E11",
+      "status": "OK",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-ports_20261109.txt:29",
+      "expected": "listen_only removes ESTABLISHED",
+      "computation": "snap_a has 4 conns: 3 LISTEN + 1 ESTABLISHED at 5173. LISTEN filter returns 3, excludes that established row."
+    },
+    {
+      "id": "E12",
+      "status": "OK",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-ports_20261109.txt:30",
+      "expected": "who_owns(snap_a,9) owners=[]; finding exit 2",
+      "computation": "0 conns have lport 9, so owner set is empty. Main CLI contract declares no-owner exit 2; actual CLI execution NOT_RUN."
+    },
+    {
+      "id": "E13",
+      "status": "OK",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-ports_20261109.txt:31",
+      "expected": "sorted by lport then pid",
+      "computation": "snap_a port/PID order is (5173,2200) twice, (8000,2300), (18180,2100); listening-only is (5173,2200),(8000,2300),(18180,2100). Equal-key row order is unspecified."
+    },
+    {
+      "id": "E14",
+      "status": "OK",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-loops_20261109.txt:27",
+      "expected": "one worker loop; restarts 5; key python.exe|<worker argv hash>; error_class crash",
+      "computation": "SHA1 UTF-8('python\\0worker.py\\0--queue\\0jobs')[:12]=0e2874cd3940. One worker key has 5 distinct UIDs 5000..5004, >=3. Contract counts instances as restarts=5; actual transitions=5-1=4. This matches only after the clock/window policy is defined."
+    },
+    {
+      "id": "E15",
+      "status": "OK",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-loops_20261109.txt:28",
+      "expected": "s5 node 6000 yields one zombie finding",
+      "computation": "Across s1..s5, exactly one record has status zombie/defunct: s5 pid6000. Total default findings should be 1 crash + 1 zombie, not one total result."
+    },
+    {
+      "id": "E16",
+      "status": "OK",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-loops_20261109.txt:29",
+      "expected": "window_s=100 counts <5 worker instances",
+      "computation": "Observation offsets [0,60,120,180,240]; in latest inclusive 100s window [140,240], offsets 180 and 240 remain: count=2<5 and <3, so no worker crash-loop result. Zombie 6000 still yields one finding. Creation-clock policy is unresolved."
+    },
+    {
+      "id": "E17",
+      "status": "WRONG",
+      "where": "proc-toolkit/pex/_contract/CONTRACT.md:50; proc-toolkit/pex/_contract/fixtures/series/s1.json:77",
+      "expected": "creation and observation clocks support the same recent-window assertion",
+      "computation": "worker create_time[0]=1762681801 -> 2025-11-09T09:50:01Z; s1 taken_at=2026-11-09T09:50:30Z. Lag=31,536,029s. All 5 creations lie outside a 600s window anchored on latest taken_at, giving 0, versus 5 by observations."
+    },
+    {
+      "id": "E18",
+      "status": "OK",
+      "where": "proc-toolkit/pex/_contract/CONTRACT.md:100; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-loops_20261109.txt:23",
+      "expected": "worker restarts 4x within 300s; period 60s",
+      "computation": "Distinct creation times [1762681801,1762681861,1762681921,1762681981,1762682041]; 4 transitions, 4 gaps of 60s; span=240<=300; mean period=(60*4)/4=60s. Observation span also 240s."
+    },
+    {
+      "id": "E19",
+      "status": "WRONG",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-loops_20261109.txt:23",
+      "expected": "score formula base and period<120 boost",
+      "computation": "Base=min(1,5/(3*2))=5/6=0.8333333333333334 and period=60<120 are OK. A required final score is underdetermined because the boost amount and final clamp are absent; WRONG as a complete cross-lane numeric contract, not a disproven implementation result."
+    },
+    {
+      "id": "E20",
+      "status": "OK",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-collect_20261109.txt:27",
+      "expected": "snap_a structurally valid; malformed input invalid",
+      "computation": "7 snapshot fixtures contain required top-level keys; 38 process rows have unique per-snapshot UIDs, correct pid@int(create_time), correct lowercase-name|hash and SHA1[:12]; counts [4,4,4,4,5,8,9] agree. malformed.json ends after a comma, so JSON parsing fails; its pid='x' would also be a schema violation. Actual collector.validate NOT_RUN."
+    },
+    {
+      "id": "E21",
+      "status": "WRONG",
+      "where": "proc-toolkit/pex/_contract/CONTRACT.md:36; proc-toolkit/pex/_contract/fixtures/snap_a.json:215",
+      "expected": "fixture dev scope is a pure DEV_NAMES-plus-descendants subset",
+      "computation": "Direct dev PIDs in snap_a={2000,2100,2200,2300,3000,3100}, count=6. System4 and explorer1000 are ancestors, not descendants, yet metadata count=8/scope=dev. Ancestor-context retention is an integration choice, not a hash/count error."
+    },
+    {
+      "id": "E22",
+      "status": "OK",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-modules_20261109.txt:27",
+      "expected": "environment key names preserved, environment values absent",
+      "computation": "Fixture has 3 keys {PATH,OPENAI_API_KEY,JAVA_HOME}; a projection to env_keys and omission of the entire env mapping contains 0 fixture environment values. This reference projection is not a modules implementation test; actual output NOT_RUN."
+    },
+    {
+      "id": "E23",
+      "status": "OK",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-modules_20261109.txt:30; proc-toolkit/pex/_contract/fixtures/inspect_pid.json:6",
+      "expected": "caps <=200 open files / <=300 modules; fixture metric counts",
+      "computation": "min(1,200)=1 open-file path; min(2 unique module paths,300)=2; num_threads=80>=1, num_handles=900, children=0, errors=0. Fixture has no conns key; canonical output needs a defined [] default. Over-cap and live tests NOT_RUN."
+    },
+    {
+      "id": "E24",
+      "status": "WRONG",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-gitstate_20261109.txt:28",
+      "expected": "two different snapshots -> 2 total proc-state commits",
+      "computation": "Brief's README initial commit (1) + first snapshot (1) + second distinct snapshot (1) = 3 total; it is 2 only when explicitly counting snapshot commits after bootstrap."
+    },
+    {
+      "id": "E25",
+      "status": "WRONG",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-gitstate_20261109.txt:28",
+      "expected": "same snapshot twice -> 1 total proc-state commit",
+      "computation": "README bootstrap (1) + first snapshot (1) + identical-call no-op (0) = 2 total, not 1. Append-before-compare would instead add another commit, producing 3."
+    },
+    {
+      "id": "E26",
+      "status": "OK",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-gitstate_20261109.txt:29",
+      "expected": "normalization deterministic for identical snap_a payload",
+      "computation": "All snap_a CPU values are multiples of 5 and RSS values multiples of 10; step-quantization leaves values unchanged, sorting yields a stable order and dropping meta.elapsed_ms removes 12. N(a)==N(a) by value. Actual commit idempotence remains NOT_RUN because history/no-op order must be fixed."
+    },
+    {
+      "id": "E27",
+      "status": "OK",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-gitstate_20261109.txt:30",
+      "expected": "show round-trips the persisted normalized snapshot",
+      "computation": "show(rev)==normalize(a) is the consistent contract comparison. normalize(a) omits a.meta.elapsed_ms=12, so it cannot equal raw a as an entire object. This is a non-breaking wording clarification; actual show execution NOT_RUN."
+    },
+    {
+      "id": "E28",
+      "status": "OK",
+      "where": "proc-toolkit/pex/_contract/CONTRACT.md:29; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-redact_20261109.txt:29",
+      "expected": "hash stable across changes confined to masked secret values",
+      "computation": "H=SHA1(UTF-8(NUL.join(redacted_argv)))[:12]; equal masked argv implies equal 12-hex hashes. All 38 provided process-row hashes recompute correctly; masking behavior across synthetic secret changes itself is NOT_RUN."
+    },
+    {
+      "id": "E29",
+      "status": "OK",
+      "where": "proc-toolkit/pex/_contract/CONTRACT.md:75; C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-cli_20261109.txt:27",
+      "expected": "CLI help lists every contract verb",
+      "computation": "13 top-level verbs: snapshot,tree,ports,who-owns,diff,loops,inspect,commit-state,state-log,state-show,own,kill,doctor. own add/list give 14 leaf actions. Actual argparse help/dispatch/exit execution NOT_RUN."
+    }
+  ],
+  "acceptance_audit": [
+    {
+      "lane": "cli",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-cli_20261109.txt:27",
+      "expected": "- `python -B cli/pex.py --help` lists all verbs",
+      "expected_value_status": "OK",
+      "computation": "13 top-level verbs: snapshot,tree,ports,who-owns,diff,loops,inspect,commit-state,state-log,state-show,own,kill,doctor. own add/list give 14 leaf actions. Actual argparse help/dispatch/exit execution NOT_RUN.",
+      "fixture_audit_refs": [
+        "E29"
+      ],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "cli",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-cli_20261109.txt:28",
+      "expected": "- with stub lanes in a temp dir (tests create fake lane files), each verb dispatches and prints valid JSON",
+      "expected_value_status": "NOT_RUN",
+      "computation": "This is an implementation/test behavior criterion with no fixture-derived numeric observation or executed surface; NOT_RUN.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "cli",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-cli_20261109.txt:29",
+      "expected": "- missing lane -> crash JSON exit 1, not traceback",
+      "expected_value_status": "NOT_RUN",
+      "computation": "This is an implementation/test behavior criterion with no fixture-derived numeric observation or executed surface; NOT_RUN.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "cli",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-cli_20261109.txt:30",
+      "expected": "- exit codes 2/3/4 propagate from lane results",
+      "expected_value_status": "NOT_RUN",
+      "computation": "This is an implementation/test behavior criterion with no fixture-derived numeric observation or executed surface; NOT_RUN.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "cli",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-cli_20261109.txt:31",
+      "expected": "- `python -B cli/pex.py tree --from _contract/fixtures/snap_a.json` works once tree lane exists (else documented skip)",
+      "expected_value_status": "NOT_RUN",
+      "computation": "This is an implementation/test behavior criterion with no fixture-derived numeric observation or executed surface; NOT_RUN.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "cli",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-cli_20261109.txt:32",
+      "expected": "- `python -B -m unittest discover -s cli/tests -t .` exit 0 (paste the \"Ran N tests ... OK\" line in RESULT.md)",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Unit-test totals N are not specified and no builder suite was executed; expected exit=0 is a criterion, not an observation.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "cli",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-cli_20261109.txt:33",
+      "expected": "- `python -B cli/pex.py --help` exit 0",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Expected --help exit=0 is specified; no builder module was executed.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "cli",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-cli_20261109.txt:34",
+      "expected": "- cli/README.md <= 40 lines; cli/RESULT.json = {\"lane\":\"cli\",\"status\":\"DONE|PARTIAL|BLOCKED\",\"tests_run\":N,\"tests_failed\":N,\"public_api\":[...],\"notes\":[...]}",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Required README line_count<=40, lane result identifier, status enum and integer test counters are specified; artifacts were not inspected or generated in this review.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "collect",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-collect_20261109.txt:27",
+      "expected": "- validate(snap_a)==[] and validate(malformed) -> schema errors (no traceback)",
+      "expected_value_status": "OK",
+      "computation": "7 snapshot fixtures contain required top-level keys; 38 process rows have unique per-snapshot UIDs, correct pid@int(create_time), correct lowercase-name|hash and SHA1[:12]; counts [4,4,4,4,5,8,9] agree. malformed.json ends after a comma, so JSON parsing fails; its pid='x' would also be a schema violation. Actual collector.validate NOT_RUN.",
+      "fixture_audit_refs": [
+        "E20"
+      ],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "collect",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-collect_20261109.txt:28",
+      "expected": "- collect() with a FAKE psutil module injected (unittest.mock) produces schema-valid snapshot incl. uid/key/cmd_hash",
+      "expected_value_status": "NOT_RUN",
+      "computation": "This is an implementation/test behavior criterion with no fixture-derived numeric observation or executed surface; NOT_RUN.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "collect",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-collect_20261109.txt:29",
+      "expected": "- dev scope keeps descendants of a DEV_NAMES process and drops unrelated",
+      "expected_value_status": "WRONG",
+      "computation": "Direct dev PIDs in snap_a={2000,2100,2200,2300,3000,3100}, count=6. System4 and explorer1000 are ancestors, not descendants, yet metadata count=8/scope=dev. Ancestor-context retention is an integration choice, not a hash/count error.",
+      "fixture_audit_refs": [
+        "E21"
+      ],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "collect",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-collect_20261109.txt:30",
+      "expected": "- AccessDenied on one proc -> one permission error, snapshot still valid",
+      "expected_value_status": "NOT_RUN",
+      "computation": "This is an implementation/test behavior criterion with no fixture-derived numeric observation or executed surface; NOT_RUN.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "collect",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-collect_20261109.txt:31",
+      "expected": "- python -B collect/collector.py --scope dev --out <tmp>/live.json runs on this PC in <10s, exit 0, validate()==[] (paste count + elapsed in RESULT.md)",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Declared collector timeout is 5000ms and acceptance ceiling <10000ms; actual count/elapsed/exit/validation are NOT_RUN.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "collect",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-collect_20261109.txt:32",
+      "expected": "- `python -B -m unittest discover -s collect/tests -t .` exit 0 (paste the \"Ran N tests ... OK\" line in RESULT.md)",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Unit-test totals N are not specified and no builder suite was executed; expected exit=0 is a criterion, not an observation.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "collect",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-collect_20261109.txt:33",
+      "expected": "- `python -B collect/collector.py --help` exit 0",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Expected --help exit=0 is specified; no builder module was executed.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "collect",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-collect_20261109.txt:34",
+      "expected": "- collect/README.md <= 40 lines; collect/RESULT.json = {\"lane\":\"collect\",\"status\":\"DONE|PARTIAL|BLOCKED\",\"tests_run\":N,\"tests_failed\":N,\"public_api\":[...],\"notes\":[...]}",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Required README line_count<=40, lane result identifier, status enum and integer test counters are specified; artifacts were not inspected or generated in this review.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "diff",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-diff_20261109.txt:27",
+      "expected": "- diff(snap_a,snap_b): started uids {2101,2400,2500}, exited {2100,2300}",
+      "expected_value_status": "OK",
+      "computation": "UID set B\\A = {2101@1762681860,2400@1762681890,2500@1762681900}; A\\B = {2100@1762680600,2300@1762681200}; counts 3 and 2. Brief uses PID shorthand for UIDs.",
+      "fixture_audit_refs": [
+        "E01"
+      ],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "diff",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-diff_20261109.txt:28",
+      "expected": "- changed contains node 2200 rss_mb 300->700",
+      "expected_value_status": "WRONG",
+      "computation": "a.rss_mb=700; b.rss_mb=700; delta=0 <= 200. Shared-UID CPU/status/thread/handle fields are also identical; changed=[].",
+      "fixture_audit_refs": [
+        "E02"
+      ],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "diff",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-diff_20261109.txt:29",
+      "expected": "- ports_opened includes 8080 (2400) and 18180 (2101 and 2500); ports_closed includes 8000 and 18180 by 2100",
+      "expected_value_status": "OK",
+      "computation": "LISTEN keys B\\A={(2101,tcp,18180),(2400,tcp,8080),(2500,tcp,18180)}; A\\B={(2100,tcp,18180),(2300,tcp,8000)}.",
+      "fixture_audit_refs": [
+        "E03"
+      ],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "diff",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-diff_20261109.txt:30",
+      "expected": "- summary == '+3 -2 ~1 ports +3 -2'",
+      "expected_value_status": "WRONG",
+      "computation": "3 started, 2 exited, 0 shared-UID field changes, 3 opened, 2 closed => '+3 -2 ~0 ports +3 -2'.",
+      "fixture_audit_refs": [
+        "E04"
+      ],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "diff",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-diff_20261109.txt:31",
+      "expected": "- diff(a,a) empty and summary '+0 -0 ~0 ports +0 -0'",
+      "expected_value_status": "OK",
+      "computation": "A\\A=empty and each compared value equals itself; process and listener set differences are all 0.",
+      "fixture_audit_refs": [
+        "E05"
+      ],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "diff",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-diff_20261109.txt:32",
+      "expected": "- `python -B -m unittest discover -s diff/tests -t .` exit 0 (paste the \"Ran N tests ... OK\" line in RESULT.md)",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Unit-test totals N are not specified and no builder suite was executed; expected exit=0 is a criterion, not an observation.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "diff",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-diff_20261109.txt:33",
+      "expected": "- `python -B diff/diff.py --help` exit 0",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Expected --help exit=0 is specified; no builder module was executed.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "diff",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-diff_20261109.txt:34",
+      "expected": "- diff/README.md <= 40 lines; diff/RESULT.json = {\"lane\":\"diff\",\"status\":\"DONE|PARTIAL|BLOCKED\",\"tests_run\":N,\"tests_failed\":N,\"public_api\":[...],\"notes\":[...]}",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Required README line_count<=40, lane result identifier, status enum and integer test counters are specified; artifacts were not inspected or generated in this review.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "gitstate",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-gitstate_20261109.txt:27",
+      "expected": "- tests create a temp git repo under gitstate/tmp_<rand>/ (git init, one commit on 'work' branch) and assert: after commit_state the work branch HEAD/index/status unchanged",
+      "expected_value_status": "NOT_RUN",
+      "computation": "This is an implementation/test behavior criterion with no fixture-derived numeric observation or executed surface; NOT_RUN.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "gitstate",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-gitstate_20261109.txt:28",
+      "expected": "- proc-state branch has 2 commits after two different snapshots, 1 when same snapshot twice (unchanged)",
+      "expected_value_status": "WRONG",
+      "computation": "Brief's README initial commit (1) + first snapshot (1) + second distinct snapshot (1) = 3 total; it is 2 only when explicitly counting snapshot commits after bootstrap. README bootstrap (1) + first snapshot (1) + identical-call no-op (0) = 2 total, not 1. Append-before-compare would instead add another commit, producing 3.",
+      "fixture_audit_refs": [
+        "E24",
+        "E25"
+      ],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "gitstate",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-gitstate_20261109.txt:29",
+      "expected": "- normalize is deterministic: commit of snap_a twice -> second unchanged",
+      "expected_value_status": "OK",
+      "computation": "All snap_a CPU values are multiples of 5 and RSS values multiples of 10; step-quantization leaves values unchanged, sorting yields a stable order and dropping meta.elapsed_ms removes 12. N(a)==N(a) by value. Actual commit idempotence remains NOT_RUN because history/no-op order must be fixed.",
+      "fixture_audit_refs": [
+        "E26"
+      ],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "gitstate",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-gitstate_20261109.txt:30",
+      "expected": "- show(rev) round-trips snapshot",
+      "expected_value_status": "OK",
+      "computation": "show(rev)==normalize(a) is the consistent contract comparison. normalize(a) omits a.meta.elapsed_ms=12, so it cannot equal raw a as an entire object. This is a non-breaking wording clarification; actual show execution NOT_RUN.",
+      "fixture_audit_refs": [
+        "E27"
+      ],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "gitstate",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-gitstate_20261109.txt:31",
+      "expected": "- store inside repo tree -> refused; temp dirs removed in tearDown",
+      "expected_value_status": "NOT_RUN",
+      "computation": "This is an implementation/test behavior criterion with no fixture-derived numeric observation or executed surface; NOT_RUN.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "gitstate",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-gitstate_20261109.txt:32",
+      "expected": "- `python -B -m unittest discover -s gitstate/tests -t .` exit 0 (paste the \"Ran N tests ... OK\" line in RESULT.md)",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Unit-test totals N are not specified and no builder suite was executed; expected exit=0 is a criterion, not an observation.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "gitstate",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-gitstate_20261109.txt:33",
+      "expected": "- `python -B gitstate/gitstate.py --help` exit 0",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Expected --help exit=0 is specified; no builder module was executed.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "gitstate",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-gitstate_20261109.txt:34",
+      "expected": "- gitstate/README.md <= 40 lines; gitstate/RESULT.json = {\"lane\":\"gitstate\",\"status\":\"DONE|PARTIAL|BLOCKED\",\"tests_run\":N,\"tests_failed\":N,\"public_api\":[...],\"notes\":[...]}",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Required README line_count<=40, lane result identifier, status enum and integer test counters are specified; artifacts were not inspected or generated in this review.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "guard",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-guard_20261109.txt:27",
+      "expected": "- unowned pid -> refused, exit 2",
+      "expected_value_status": "NOT_RUN",
+      "computation": "This is an implementation/test behavior criterion with no fixture-derived numeric observation or executed surface; NOT_RUN.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "guard",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-guard_20261109.txt:28",
+      "expected": "- owned pid with changed create_time -> refused uid mismatch",
+      "expected_value_status": "NOT_RUN",
+      "computation": "This is an implementation/test behavior criterion with no fixture-derived numeric observation or executed surface; NOT_RUN.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "guard",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-guard_20261109.txt:29",
+      "expected": "- protected name (svchost.exe) -> refused even if owned",
+      "expected_value_status": "NOT_RUN",
+      "computation": "This is an implementation/test behavior criterion with no fixture-derived numeric observation or executed surface; NOT_RUN.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "guard",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-guard_20261109.txt:30",
+      "expected": "- test spawns its own `python -c sleep 60`, own_add, kill(execute=True) -> process gone; dry-run leaves it alive",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Expected child lifetime 60s, terminate wait 5s, dry-run alive and execute gone require explicitly authorized live subprocess tests; canonical no-signal/fixture-only rule conflicts; NOT_RUN.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "guard",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-guard_20261109.txt:31",
+      "expected": "- ledger path from env PEX_LEDGER in tests (temp)",
+      "expected_value_status": "NOT_RUN",
+      "computation": "This is an implementation/test behavior criterion with no fixture-derived numeric observation or executed surface; NOT_RUN.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "guard",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-guard_20261109.txt:32",
+      "expected": "- `python -B -m unittest discover -s guard/tests -t .` exit 0 (paste the \"Ran N tests ... OK\" line in RESULT.md)",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Unit-test totals N are not specified and no builder suite was executed; expected exit=0 is a criterion, not an observation.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "guard",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-guard_20261109.txt:33",
+      "expected": "- `python -B guard/guard.py --help` exit 0",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Expected --help exit=0 is specified; no builder module was executed.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "guard",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-guard_20261109.txt:34",
+      "expected": "- guard/README.md <= 40 lines; guard/RESULT.json = {\"lane\":\"guard\",\"status\":\"DONE|PARTIAL|BLOCKED\",\"tests_run\":N,\"tests_failed\":N,\"public_api\":[...],\"notes\":[...]}",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Required README line_count<=40, lane result identifier, status enum and integer test counters are specified; artifacts were not inspected or generated in this review.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "loops",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-loops_20261109.txt:27",
+      "expected": "- series s1..s5 -> exactly one loop: key python.exe|<hash of worker.py argv>, restarts 5, error_class crash",
+      "expected_value_status": "OK",
+      "computation": "SHA1 UTF-8('python\\0worker.py\\0--queue\\0jobs')[:12]=0e2874cd3940. One worker key has 5 distinct UIDs 5000..5004, >=3. Contract counts instances as restarts=5; actual transitions=5-1=4. This matches only after the clock/window policy is defined.",
+      "fixture_audit_refs": [
+        "E14"
+      ],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "loops",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-loops_20261109.txt:28",
+      "expected": "- s5 node 6000 zombie -> one zombie finding",
+      "expected_value_status": "OK",
+      "computation": "Across s1..s5, exactly one record has status zombie/defunct: s5 pid6000. Total default findings should be 1 crash + 1 zombie, not one total result.",
+      "fixture_audit_refs": [
+        "E15"
+      ],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "loops",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-loops_20261109.txt:29",
+      "expected": "- window_s=100 -> python restarts counted within window only (<5)",
+      "expected_value_status": "OK",
+      "computation": "Observation offsets [0,60,120,180,240]; in latest inclusive 100s window [140,240], offsets 180 and 240 remain: count=2<5 and <3, so no worker crash-loop result. Zombie 6000 still yields one finding. Creation-clock policy is unresolved.",
+      "fixture_audit_refs": [
+        "E16"
+      ],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "loops",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-loops_20261109.txt:30",
+      "expected": "- malformed file in dir -> schema finding, no traceback",
+      "expected_value_status": "NOT_RUN",
+      "computation": "This is an implementation/test behavior criterion with no fixture-derived numeric observation or executed surface; NOT_RUN.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "loops",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-loops_20261109.txt:31",
+      "expected": "- CLI exit 2 on fixtures series dir",
+      "expected_value_status": "NOT_RUN",
+      "computation": "This is an implementation/test behavior criterion with no fixture-derived numeric observation or executed surface; NOT_RUN.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "loops",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-loops_20261109.txt:32",
+      "expected": "- `python -B -m unittest discover -s loops/tests -t .` exit 0 (paste the \"Ran N tests ... OK\" line in RESULT.md)",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Unit-test totals N are not specified and no builder suite was executed; expected exit=0 is a criterion, not an observation.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "loops",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-loops_20261109.txt:33",
+      "expected": "- `python -B loops/loops.py --help` exit 0",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Expected --help exit=0 is specified; no builder module was executed.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "loops",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-loops_20261109.txt:34",
+      "expected": "- loops/README.md <= 40 lines; loops/RESULT.json = {\"lane\":\"loops\",\"status\":\"DONE|PARTIAL|BLOCKED\",\"tests_run\":N,\"tests_failed\":N,\"public_api\":[...],\"notes\":[...]}",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Required README line_count<=40, lane result identifier, status enum and integer test counters are specified; artifacts were not inspected or generated in this review.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "modules",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-modules_20261109.txt:27",
+      "expected": "- inspect_fixture(inspect_pid.json): env_keys contains OPENAI_API_KEY but serialized output has no '<synthetic-fixture-marker>'",
+      "expected_value_status": "OK",
+      "computation": "Fixture has 3 keys {PATH,OPENAI_API_KEY,JAVA_HOME}; a projection to env_keys and omission of the entire env mapping contains 0 fixture environment values. This reference projection is not a modules implementation test; actual output NOT_RUN.",
+      "fixture_audit_refs": [
+        "E22"
+      ],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "modules",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-modules_20261109.txt:28",
+      "expected": "- inspect(os.getpid()) live: exe set, modules non-empty and contains python3*.dll or python.exe path, num_threads>=1",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Expected live self-inspect num_threads>=1, exe and Python modules require current process/permission evidence; NOT_RUN.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "modules",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-modules_20261109.txt:29",
+      "expected": "- inspect(nonexistent pid 999999) -> crash error, exit 0 from CLI with errors",
+      "expected_value_status": "NOT_RUN",
+      "computation": "The supplied PID literal 999999 is not evidence of nonexistence; mock NoSuchProcess to test expected crash error/standalone exit0; NOT_RUN.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "modules",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-modules_20261109.txt:30",
+      "expected": "- caps enforced",
+      "expected_value_status": "OK",
+      "computation": "min(1,200)=1 open-file path; min(2 unique module paths,300)=2; num_threads=80>=1, num_handles=900, children=0, errors=0. Fixture has no conns key; canonical output needs a defined [] default. Over-cap and live tests NOT_RUN.",
+      "fixture_audit_refs": [
+        "E23"
+      ],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "modules",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-modules_20261109.txt:31",
+      "expected": "- no environ values anywhere in output (scan json string)",
+      "expected_value_status": "NOT_RUN",
+      "computation": "This is an implementation/test behavior criterion with no fixture-derived numeric observation or executed surface; NOT_RUN.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "modules",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-modules_20261109.txt:32",
+      "expected": "- `python -B -m unittest discover -s modules/tests -t .` exit 0 (paste the \"Ran N tests ... OK\" line in RESULT.md)",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Unit-test totals N are not specified and no builder suite was executed; expected exit=0 is a criterion, not an observation.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "modules",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-modules_20261109.txt:33",
+      "expected": "- `python -B modules/modules.py --help` exit 0",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Expected --help exit=0 is specified; no builder module was executed.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "modules",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-modules_20261109.txt:34",
+      "expected": "- modules/README.md <= 40 lines; modules/RESULT.json = {\"lane\":\"modules\",\"status\":\"DONE|PARTIAL|BLOCKED\",\"tests_run\":N,\"tests_failed\":N,\"public_api\":[...],\"notes\":[...]}",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Required README line_count<=40, lane result identifier, status enum and integer test counters are specified; artifacts were not inspected or generated in this review.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "ports",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-ports_20261109.txt:27",
+      "expected": "- who_owns(snap_a,18180) -> java.exe pid 2100 with ancestors [pwsh.exe, explorer.exe]",
+      "expected_value_status": "WRONG",
+      "computation": "Owner PID/name are OK. Ancestor walk 2100->2000->1000->4->0 yields [pwsh.exe,explorer.exe,System]. Omitting System requires an unstated stop policy.",
+      "fixture_audit_refs": [
+        "E09"
+      ],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "ports",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-ports_20261109.txt:28",
+      "expected": "- conflicts(snap_b) == [18180] (pids 2101 and 2500)",
+      "expected_value_status": "OK",
+      "computation": "LISTEN distinct PIDs: 5173->{2200}, 8080->{2400}, 18180->{2101,2500}; only the last set has size>1.",
+      "fixture_audit_refs": [
+        "E10"
+      ],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "ports",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-ports_20261109.txt:29",
+      "expected": "- listen_only filters ESTABLISHED",
+      "expected_value_status": "OK",
+      "computation": "snap_a has 4 conns: 3 LISTEN + 1 ESTABLISHED at 5173. LISTEN filter returns 3, excludes that established row.",
+      "fixture_audit_refs": [
+        "E11"
+      ],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "ports",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-ports_20261109.txt:30",
+      "expected": "- who_owns(snap_a, 9) -> owners [] and CLI exit 2",
+      "expected_value_status": "OK",
+      "computation": "0 conns have lport 9, so owner set is empty. Main CLI contract declares no-owner exit 2; actual CLI execution NOT_RUN.",
+      "fixture_audit_refs": [
+        "E12"
+      ],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "ports",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-ports_20261109.txt:31",
+      "expected": "- sorted by lport then pid",
+      "expected_value_status": "OK",
+      "computation": "snap_a port/PID order is (5173,2200) twice, (8000,2300), (18180,2100); listening-only is (5173,2200),(8000,2300),(18180,2100). Equal-key row order is unspecified.",
+      "fixture_audit_refs": [
+        "E13"
+      ],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "ports",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-ports_20261109.txt:32",
+      "expected": "- `python -B -m unittest discover -s ports/tests -t .` exit 0 (paste the \"Ran N tests ... OK\" line in RESULT.md)",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Unit-test totals N are not specified and no builder suite was executed; expected exit=0 is a criterion, not an observation.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "ports",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-ports_20261109.txt:33",
+      "expected": "- `python -B ports/ports.py --help` exit 0",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Expected --help exit=0 is specified; no builder module was executed.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "ports",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-ports_20261109.txt:34",
+      "expected": "- ports/README.md <= 40 lines; ports/RESULT.json = {\"lane\":\"ports\",\"status\":\"DONE|PARTIAL|BLOCKED\",\"tests_run\":N,\"tests_failed\":N,\"public_api\":[...],\"notes\":[...]}",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Required README line_count<=40, lane result identifier, status enum and integer test counters are specified; artifacts were not inspected or generated in this review.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "redact",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-redact_20261109.txt:27",
+      "expected": "- >=25 positive cases masked, >=15 negative cases untouched",
+      "expected_value_status": "NOT_RUN",
+      "computation": "25 positive + 15 negative cases gives a minimum 40 examples; no such corpus/results are supplied, so achieved coverage is NOT_RUN.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "redact",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-redact_20261109.txt:28",
+      "expected": "- redact is idempotent",
+      "expected_value_status": "NOT_RUN",
+      "computation": "This is an implementation/test behavior criterion with no fixture-derived numeric observation or executed surface; NOT_RUN.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "redact",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-redact_20261109.txt:29",
+      "expected": "- cmd_hash stable across secret value changes (same masked argv)",
+      "expected_value_status": "OK",
+      "computation": "H=SHA1(UTF-8(NUL.join(redacted_argv)))[:12]; equal masked argv implies equal 12-hex hashes. All 38 provided process-row hashes recompute correctly; masking behavior across synthetic secret changes itself is NOT_RUN.",
+      "fixture_audit_refs": [
+        "E28"
+      ],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "redact",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-redact_20261109.txt:30",
+      "expected": "- no input causes exception (fuzz 500 random strings)",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Required fuzz count=500; no seed/corpus or execution is supplied, so successful fuzz count is NOT_RUN.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "redact",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-redact_20261109.txt:31",
+      "expected": "- redact_text masks Bearer and sk- in free text",
+      "expected_value_status": "NOT_RUN",
+      "computation": "This is an implementation/test behavior criterion with no fixture-derived numeric observation or executed surface; NOT_RUN.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "redact",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-redact_20261109.txt:32",
+      "expected": "- `python -B -m unittest discover -s redact/tests -t .` exit 0 (paste the \"Ran N tests ... OK\" line in RESULT.md)",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Unit-test totals N are not specified and no builder suite was executed; expected exit=0 is a criterion, not an observation.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "redact",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-redact_20261109.txt:33",
+      "expected": "- `python -B redact/redact.py --help` exit 0",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Expected --help exit=0 is specified; no builder module was executed.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "redact",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-redact_20261109.txt:34",
+      "expected": "- redact/README.md <= 40 lines; redact/RESULT.json = {\"lane\":\"redact\",\"status\":\"DONE|PARTIAL|BLOCKED\",\"tests_run\":N,\"tests_failed\":N,\"public_api\":[...],\"notes\":[...]}",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Required README line_count<=40, lane result identifier, status enum and integer test counters are specified; artifacts were not inspected or generated in this review.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "tree",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-tree_20261109.txt:27",
+      "expected": "- snap_a: devin.exe 3000 (ppid 9999 missing) is an orphan; java 2100 is child of pwsh 2000 which is child of explorer 1000",
+      "expected_value_status": "OK",
+      "computation": "3000.ppid=9999, absent from all 8 PIDs. 2100.ppid=2000; 2000.ppid=1000; parent create_time is earlier at both edges.",
+      "fixture_audit_refs": [
+        "E06"
+      ],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "tree",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-tree_20261109.txt:28",
+      "expected": "- ancestors(snap_a,3100) == [devin.exe]",
+      "expected_value_status": "OK",
+      "computation": "3100 -> 3000(devin.exe) -> 9999(absent), so exactly one available ancestor.",
+      "fixture_audit_refs": [
+        "E07"
+      ],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "tree",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-tree_20261109.txt:29",
+      "expected": "- cycle fixture (pid==ppid) does not recurse forever",
+      "expected_value_status": "OK",
+      "computation": "Supplied fixtures contain 0 self-parent or multi-PID cycles, so the test must synthesize one. A one-node {pid:7,ppid:7} graph has exactly 1 cycle; a visited-set walk visits PID 7 once then stops. Actual tree recursion behavior NOT_RUN. Literal current orphan rules separately return [4,3000] for snap_a; PPID 0 policy is unresolved.",
+      "fixture_audit_refs": [
+        "E08"
+      ],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "tree",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-tree_20261109.txt:30",
+      "expected": "- render_text deterministic (same output twice), max_depth honored",
+      "expected_value_status": "NOT_RUN",
+      "computation": "This is an implementation/test behavior criterion with no fixture-derived numeric observation or executed surface; NOT_RUN.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "tree",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-tree_20261109.txt:31",
+      "expected": "- malformed -> schema error JSON, exit 0 from CLI with error_class schema",
+      "expected_value_status": "NOT_RUN",
+      "computation": "This is an implementation/test behavior criterion with no fixture-derived numeric observation or executed surface; NOT_RUN.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "tree",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-tree_20261109.txt:32",
+      "expected": "- `python -B -m unittest discover -s tree/tests -t .` exit 0 (paste the \"Ran N tests ... OK\" line in RESULT.md)",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Unit-test totals N are not specified and no builder suite was executed; expected exit=0 is a criterion, not an observation.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "tree",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-tree_20261109.txt:33",
+      "expected": "- `python -B tree/tree.py --help` exit 0",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Expected --help exit=0 is specified; no builder module was executed.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    },
+    {
+      "lane": "tree",
+      "where": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_pex-tree_20261109.txt:34",
+      "expected": "- tree/README.md <= 40 lines; tree/RESULT.json = {\"lane\":\"tree\",\"status\":\"DONE|PARTIAL|BLOCKED\",\"tests_run\":N,\"tests_failed\":N,\"public_api\":[...],\"notes\":[...]}",
+      "expected_value_status": "NOT_RUN",
+      "computation": "Required README line_count<=40, lane result identifier, status enum and integer test counters are specified; artifacts were not inspected or generated in this review.",
+      "fixture_audit_refs": [],
+      "execution_status": "NOT_RUN"
+    }
+  ],
+  "acceptance_audit_note": "All 10 briefs, 8 Acceptance bullet lines each (27-34), are inventoried. OK/WRONG on fixture-derived values is a reference calculation, never a builder PASS. Assertions requiring future tests/results are explicitly NOT_RUN. Some prose is underspecified and the issue is labelled rather than assigned a fabricated number.",
+  "non_breaking_clarifications": [
+    "A01",
+    "A02",
+    "A07",
+    "A09",
+    "A15",
+    "A16",
+    "A21",
+    "A22",
+    "A24"
+  ],
+  "breaking_defer_to_integration": [
+    "A03",
+    "A04",
+    "A05",
+    "A06",
+    "A08",
+    "A10",
+    "A11",
+    "A12",
+    "A13",
+    "A14",
+    "A17",
+    "A18",
+    "A19",
+    "A20",
+    "A23"
+  ],
+  "integration_lane_checks": [
+    "I01 Freeze/version the diff decision: current fixtures must yield started=3, exited=2, changed=0, listeners +3/-2; update assertions together only under integration ownership.",
+    "I02 Run real cross-lane imports from pex and repository cwd: tree metrics reach render_text, ports share the chosen ancestor rule, CLI returns one document and missing lane returns crash/1.",
+    "I03 Mock AccessDenied inside process_iter attrs, disappearing/reused PIDs, zombie ordering and mixed partial timeout/permission; verify errors survive and one global CPU wait/deadline is used.",
+    "I04 Exercise fractional/null creation times, cross-host/boot snapshots, CIM DMTF/ISO/Date(ms)/singleton, Windows quoted/backslash argv, IPv6/UDP/null PID, cp949, Unicode and long arguments.",
+    "I05 With mocks, reject arbitrary/cross-session claims, newer unowned descendants, protected names with .EXE/case variations, self/ancestors, forged/stale ledgers and PID reuse immediately before each signal; concurrency must not lose ledger entries.",
+    "I06 Resolve fixture-only/no-signal versus live-child acceptance authority before live smoke; an optional authorized child must survive dry-run and be the only signalled process. This review's kill/live smoke stays NOT_RUN.",
+    "I07 In builder-authorized temp repos only, hash caller HEAD, index and tracked/untracked state before/after; inject Git routing overrides, unrelated same-named-branch stores, dirty stores, inside/equal/inverse paths and junctions. Caller state must be identical.",
+    "I08 Confirm orphan root has no source parent/tree files, unrelated staged paths, inherited hooks/filters or caller attributes; reject unsafe host/rev/message input. Store JSON/NDJSON/text must retain UTF-8/LF across core.autocrlf settings.",
+    "I09 Assert total versus snapshot-only commit counts, no-op before history append, show==normalize(input), optional persisted elapsed_ms policy and exact staged file list. Identical inputs must not add a history row/commit.",
+    "I10 Run two concurrent state writers against the same controlled store and two ledger writers; require serialized commits, consistent snapshot/tree/ports/history, no lost rows and safe bounded lock failure without foreign unlock.",
+    "I11 Before git add, scan synthetic canaries in argv flags/forms, URLs, paths/cwd/open_files/modules, names, error detail, notes, subjects, imported snapshots and renderer output; missing/weak redactor must prevent persistence.",
+    "I12 Replay per-host historical snapshots through the agreed Git/history API; assert default 5-instance crash + 1 zombie, observation-window100 excludes worker (<3), malformed input, boundary inclusion, duplicates, first/last types and clamped deterministic score.",
+    "I13 Ratify exit policy for malformed schema, partial permission/timeout, missing PID, loops/conflicts/no-owner and refused kill; verify all 13 top-level verbs/14 leaf actions with real lanes, beyond stubs.",
+    "I14 Execute each builder's focused unittest and --help checks, audit README<=40 and result counters, generated 200/300 cap cases, redaction >=25 positive/>=15 negative plus 500-case fuzz; retain observed exit/count/time evidence."
+  ],
+  "verification": {
+    "reference": {
+      "status": "PASS",
+      "reference_checks": 14,
+      "checks": [
+        "started/exited uid sets",
+        "shared fields unchanged",
+        "listener set differences",
+        "conflict port",
+        "no owner port9",
+        "hash/uid/key/meta counts",
+        "worker instances period span",
+        "100sec observation window",
+        "old creation clock window",
+        "one zombie",
+        "orphan and chain",
+        "malformed invalid json",
+        "synthetic self-cycle bound",
+        "bootstrap arithmetic"
+      ],
+      "builder_execution": "NOT_RUN"
+    },
+    "artifact_checks": "Performed after writing; see final assistant result. Builder/runtime/Git mutation checks remain NOT_RUN."
+  },
+  "source_references": [
+    {
+      "name": "psutil",
+      "url": "https://psutil.io/",
+      "http_status": 200,
+      "checked_at": "2026-11-09T09:56:09.147914+00:00"
+    },
+    {
+      "name": "gopsutil",
+      "url": "https://raw.githubusercontent.com/shirou/gopsutil/master/README.md",
+      "http_status": 200,
+      "checked_at": "2026-11-09T09:56:08.983236+00:00"
+    },
+    {
+      "name": "procs",
+      "url": "https://raw.githubusercontent.com/dalance/procs/master/README.md",
+      "http_status": 200,
+      "checked_at": "2026-11-09T09:56:08.982236+00:00"
+    },
+    {
+      "name": "bottom",
+      "url": "https://raw.githubusercontent.com/ClementTsang/bottom/master/README.md",
+      "http_status": 200,
+      "checked_at": "2026-11-09T09:56:09.036248+00:00"
+    },
+    {
+      "name": "btop",
+      "url": "https://raw.githubusercontent.com/aristocratos/btop/main/README.md",
+      "http_status": 200,
+      "checked_at": "2026-11-09T09:56:09.019244+00:00"
+    },
+    {
+      "name": "systeminformer",
+      "url": "https://raw.githubusercontent.com/winsiderss/systeminformer/master/README.md",
+      "http_status": 200,
+      "checked_at": "2026-11-09T09:56:09.271499+00:00"
+    },
+    {
+      "name": "procexp",
+      "url": "https://learn.microsoft.com/en-us/sysinternals/downloads/process-explorer",
+      "http_status": 200,
+      "checked_at": "2026-11-09T09:56:09.340514+00:00"
+    },
+    {
+      "name": "handle",
+      "url": "https://learn.microsoft.com/en-us/sysinternals/downloads/handle",
+      "http_status": 200,
+      "checked_at": "2026-11-09T09:56:09.320510+00:00"
+    },
+    {
+      "name": "listdlls",
+      "url": "https://learn.microsoft.com/en-us/sysinternals/downloads/listdlls",
+      "http_status": 200,
+      "checked_at": "2026-11-09T09:56:09.481282+00:00"
+    },
+    {
+      "name": "tcpview",
+      "url": "https://learn.microsoft.com/en-us/sysinternals/downloads/tcpview",
+      "http_status": 200,
+      "checked_at": "2026-11-09T09:56:09.516302+00:00"
+    },
+    {
+      "name": "glances",
+      "url": "https://raw.githubusercontent.com/nicolargo/glances/develop/README.rst",
+      "http_status": 200,
+      "checked_at": "2026-11-09T09:56:09.512289+00:00"
+    },
+    {
+      "name": "git-worktree",
+      "url": "https://git-scm.com/docs/git-worktree",
+      "http_status": 200,
+      "checked_at": "2026-11-09T09:56:09.523055+00:00"
+    },
+    {
+      "name": "git-checkout",
+      "url": "https://git-scm.com/docs/git-checkout",
+      "http_status": 200,
+      "checked_at": "2026-11-09T09:56:09.515289+00:00"
+    },
+    {
+      "name": "git-attributes",
+      "url": "https://git-scm.com/docs/gitattributes",
+      "http_status": 200,
+      "checked_at": "2026-11-09T09:56:09.660249+00:00"
+    },
+    {
+      "name": "psutil-7.2.2",
+      "url": "https://raw.githubusercontent.com/giampaolo/psutil/release-7.2.2/psutil/__init__.py",
+      "http_status": 200,
+      "checked_date": "2026-11-09",
+      "evidence": {
+        "PID + creation": {
+          "line": 636,
+          "excerpt": "            # Checking if PID is alive is not enough as the PID might\n            # have been reused by another process. Process identity /\n            # uniqueness over time is guaranteed by (PID + creation\n            # time) and that is verified in __eq__.\n            self._pid_reused = self != Process(self.pid)\n            if self._pid_reused:\n                _pids_reused.add(self.pid)\n                raise NoSuchProcess(self.pid)\n            return True\n        except ZombieProcess:\n            # We should never get here as it's already handled in"
+        },
+        "def __hash__": {
+          "line": 453,
+          "excerpt": "        return not self == other\n\n    def __hash__(self):\n        if self._hash is None:\n            self._hash = hash(self._ident)\n        return self._hash\n\n    def _raise_if_pid_reused(self):\n        \"\"\"Raises NoSuchProcess in case process PID has been reused.\"\"\"\n        if self._pid_reused or (not self.is_running() and self._pid_reused):\n            # We may directly raise NSP in here already if PID is just"
+        },
+        "def process_iter": {
+          "line": 1511,
+          "excerpt": "\n\ndef process_iter(attrs=None, ad_value=None):\n    \"\"\"Return a generator yielding a Process instance for all\n    running processes.\n\n    Every new Process instance is only created once and then cached\n    into an internal table which is updated every time this is used.\n    Cache can optionally be cleared via `process_iter.cache_clear()`.\n\n    The sorting order in which processes are yielded is based on"
+        },
+        "ad_value": {
+          "line": 544,
+          "excerpt": "                    self._proc.oneshot_exit()\n\n    def as_dict(self, attrs=None, ad_value=None):\n        \"\"\"Utility method returning process information as a\n        hashable dictionary.\n        If *attrs* is specified it must be a list of strings\n        reflecting available Process class' attribute names\n        (e.g. ['cpu_times', 'name']) else all public (read\n        only) attributes are assumed.\n        *ad_value* is the value which gets assigned in case\n        AccessDenied or ZombieProcess exception is raised when"
+        },
+        "def cpu_percent": {
+          "line": 1024,
+          "excerpt": "        return ret\n\n    def cpu_percent(self, interval=None):\n        \"\"\"Return a float representing the current process CPU\n        utilization as a percentage.\n\n        When *interval* is 0.0 or None (default) compares process times\n        to system CPU times elapsed since last call, returning\n        immediately (non-blocking). That means that the first time\n        this is called it will return a meaningful 0.0 value.\n"
+        },
+        "def environ": {
+          "line": 916,
+          "excerpt": "    if hasattr(_psplatform.Process, \"environ\"):\n\n        def environ(self):\n            \"\"\"The environment variables of the process as a dict.  Note: this\n            might not reflect changes made after the process started.\n            \"\"\"\n            return self._proc.environ()\n\n    if WINDOWS:\n\n        def num_handles(self):"
+        },
+        "def open_files": {
+          "line": 1218,
+          "excerpt": "                return [_ntp.pmmap_ext(*x) for x in it]\n\n    def open_files(self):\n        \"\"\"Return files opened by process as a list of\n        (path, fd) namedtuples including the absolute file name\n        and file descriptor number.\n        \"\"\"\n        return self._proc.open_files()\n\n    def net_connections(self, kind='inet'):\n        \"\"\"Return socket connections opened by process as a list of"
+        }
+      }
+    },
+    {
+      "name": "git-worktree-details",
+      "url": "https://raw.githubusercontent.com/git/git/master/Documentation/git-worktree.adoc",
+      "http_status": 200,
+      "checked_date": "2026-11-09",
+      "evidence": {
+        "With --orphan": "TERM_NOT_FOUND",
+        "--orphan": {
+          "line": 13,
+          "excerpt": "[synopsis]\ngit worktree add [-f] [--detach] [--checkout] [--lock [--reason <string>]]\n\t\t [--orphan] [(-b | -B) <new-branch>] <path> [<commit-ish>]\ngit worktree list [-v | --porcelain [-z]]\ngit worktree lock [--reason <string>] <worktree>\ngit worktree move <worktree> <new-path>\ngit worktree prune [-n] [-v] [--expire <expire>]\ngit worktree remove [-f] <worktree>\ngit worktree repair [<path>...]\ngit worktree unlock <worktree>\n"
+        },
+        "per-worktree": {
+          "line": 69,
+          "excerpt": "\nCreate a worktree at _<path>_ and checkout _<commit-ish>_ into it. The new worktree\nis linked to the current repository, sharing everything except per-worktree\nfiles such as `HEAD`, `index`, etc. As a convenience, _<commit-ish>_ may\nbe a bare \"`-`\", which is synonymous with `@{-1}`.\n+\nIf _<commit-ish>_ is a branch name (call it _<branch>_) and is not found,\nand neither `-b` nor `-B` nor `--detach` are used, but there does\nexist a tracking branch in exactly one remote (call it _<remote>_)\nwith a matching name, treat as equivalent to:\n+"
+        },
+        "index": {
+          "line": 70,
+          "excerpt": "Create a worktree at _<path>_ and checkout _<commit-ish>_ into it. The new worktree\nis linked to the current repository, sharing everything except per-worktree\nfiles such as `HEAD`, `index`, etc. As a convenience, _<commit-ish>_ may\nbe a bare \"`-`\", which is synonymous with `@{-1}`.\n+\nIf _<commit-ish>_ is a branch name (call it _<branch>_) and is not found,\nand neither `-b` nor `-B` nor `--detach` are used, but there does\nexist a tracking branch in exactly one remote (call it _<remote>_)\nwith a matching name, treat as equivalent to:\n+\n------------"
+        },
+        "already checked": {
+          "line": 181,
+          "excerpt": "`--force`::\n\tBy default, `add` refuses to create a new worktree when\n\t_<commit-ish>_ is a branch name and is already checked out by\n\tanother worktree, or if _<path>_ is already assigned to some\n\tworktree but is missing (for instance, if _<path>_ was deleted\n\tmanually). This option overrides these safeguards. To add a missing but\n\tlocked worktree path, specify `--force` twice.\n+\n`move` refuses to move a locked worktree unless `--force` is specified\ntwice. If the destination is already assigned to some other worktree but is\nmissing (for instance, if _<new-path>_ was deleted manually), then `--force`"
+        }
+      }
+    },
+    {
+      "name": "git-checkout-details",
+      "url": "https://raw.githubusercontent.com/git/git/master/Documentation/git-checkout.adoc",
+      "http_status": 200,
+      "checked_date": "2026-11-09",
+      "evidence": {
+        "The index and the working tree are adjusted": {
+          "line": 224,
+          "excerpt": "\tcommits.\n+\nThe index and the working tree are adjusted as if you had previously run\n`git checkout <start-point>`.  This allows you to start a new history\nthat records a set of paths similar to _<start-point>_ by easily running\n`git commit -a` to make the root commit.\n+\nThis can be useful when you want to publish the tree from a commit\nwithout exposing its full history. You might want to do this to publish\nan open source branch of a project whose current tree is \"clean\", but\nwhose full history contains proprietary or otherwise encumbered bits of"
+        },
+        "git rm -rf .": {
+          "line": 238,
+          "excerpt": "that is totally different from the one of _<start-point>_, then you should\nclear the index and the working tree right after creating the orphan\nbranch by running `git rm -rf .` from the top level of the working tree.\nAfterwards you will be ready to prepare your new files, repopulating the\nworking tree, by copying them from elsewhere, extracting a tarball, etc.\n\n`--ignore-skip-worktree-bits`::\n\tIn sparse checkout mode, `git checkout -- <path>...` would\n\tupdate only entries matched by _<paths>_ and sparse patterns\n\tin `$GIT_DIR/info/sparse-checkout`. This option ignores\n\tthe sparse patterns and adds back any files in `<path>...`."
+        },
+        "--orphan": {
+          "line": 14,
+          "excerpt": "git checkout [-q] [-f] [-m] --detach [<branch>]\ngit checkout [-q] [-f] [-m] [--detach] <commit>\ngit checkout [-q] [-f] [-m] [[-b|-B|--orphan] <new-branch>] [<start-point>]\ngit checkout <tree-ish> [--] <pathspec>...\ngit checkout <tree-ish> --pathspec-from-file=<file> [--pathspec-file-nul]\ngit checkout [-f|--ours|--theirs|-m|--conflict=<style>] [--] <pathspec>...\ngit checkout [-f|--ours|--theirs|-m|--conflict=<style>] --pathspec-from-file=<file> [--pathspec-file-nul]\ngit checkout (-p|--patch) [<tree-ish>] [--] [<pathspec>...]\n\nDESCRIPTION\n-----------"
+        }
+      }
+    },
+    {
+      "name": "git-env",
+      "url": "https://raw.githubusercontent.com/git/git/master/Documentation/git.adoc",
+      "http_status": 200,
+      "checked_date": "2026-11-09",
+      "evidence": {
+        "GIT_DIR": {
+          "line": 143,
+          "excerpt": "--git-dir=<path>::\n\tSet the path to the repository (\".git\" directory). This can also be\n\tcontrolled by setting the `GIT_DIR` environment variable. It can be\n\tan absolute path or relative path to current working directory.\n+\nSpecifying the location of the \".git\" directory using this\noption (or `GIT_DIR` environment variable) turns off the\nrepository discovery that tries to find a directory with\n\".git\" subdirectory (which is how the repository and the\ntop-level of the working tree are discovered), and tells Git\nthat you are at the top level of the working tree.  If you"
+        },
+        "GIT_WORK_TREE": {
+          "line": 154,
+          "excerpt": "are not at the top-level directory of the working tree, you\nshould tell Git where the top-level of the working tree is,\nwith the `--work-tree=<path>` option (or `GIT_WORK_TREE`\nenvironment variable)\n+\nIf you just want to run git as if it was started in `<path>` then use\n`git -C <path>`.\n\n--work-tree=<path>::\n\tSet the path to the working tree. It can be an absolute path\n\tor a path relative to the current working directory."
+        },
+        "GIT_INDEX_FILE": {
+          "line": 438,
+          "excerpt": "<file>::\n\tIndicates a filename - almost always relative to the\n\troot of the tree structure `GIT_INDEX_FILE` describes.\n\nSymbolic Identifiers\n--------------------\nAny Git command accepting any <object> can also use the following\nsymbolic notation:\n\nHEAD::\n\tindicates the head of the current branch."
+        },
+        "GIT_COMMON_DIR": {
+          "line": 580,
+          "excerpt": "\tcommand line.\n\n`GIT_COMMON_DIR`::\n\tIf this variable is set to a path, non-worktree files that are\n\tnormally in $GIT_DIR will be taken from this path\n\tinstead. Worktree-specific files such as HEAD or index are\n\ttaken from $GIT_DIR. See linkgit:gitrepository-layout[5] and\n\tlinkgit:git-worktree[1] for\n\tdetails. This variable has lower precedence than other path\n\tvariables such as GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY...\n"
+        }
+      }
+    },
+    {
+      "name": "psutil-windows",
+      "url": "https://raw.githubusercontent.com/giampaolo/psutil/release-7.2.2/psutil/_pswindows.py",
+      "http_status": 200,
+      "checked_date": "2026-11-09",
+      "evidence": {
+        "def open_files": {
+          "line": 970,
+          "excerpt": "\n    @wrap_exceptions\n    def open_files(self):\n        if self.pid in {0, 4}:\n            return []\n        ret = set()\n        # Filenames come in in native format like:\n        # \"\\Device\\HarddiskVolume1\\Windows\\systemew\\file.txt\"\n        # Convert the first part in the corresponding drive letter\n        # (e.g. \"C:\\\") by using Windows's QueryDosDevice()\n        raw_file_names = cext.proc_open_files(self.pid)"
+        },
+        "def environ": {
+          "line": 779,
+          "excerpt": "    @wrap_exceptions\n    @retry_error_partial_copy\n    def environ(self):\n        s = cext.proc_environ(self.pid)\n        return parse_environ_block(s)\n\n    def ppid(self):\n        try:\n            return ppid_map()[self.pid]\n        except KeyError:\n            raise NoSuchProcess(self.pid, self._name) from None"
+        },
+        "def net_connections": {
+          "line": 339,
+          "excerpt": "\n\ndef net_connections(kind, _pid=-1):\n    \"\"\"Return socket connections.  If pid == -1 return system-wide\n    connections (as opposed to connections opened by one process only).\n    \"\"\"\n    families, types = conn_tmap[kind]\n    rawlist = cext.net_connections(_pid, families, types)\n    ret = set()\n    for item in rawlist:\n        fd, fam, type, laddr, raddr, status, pid = item"
+        },
+        "def create_time": {
+          "line": 910,
+          "excerpt": "\n    @wrap_exceptions\n    def create_time(self, fast_only=False):\n        # Note: proc_times() not put under oneshot() 'cause create_time()\n        # is already cached by the main Process class.\n        try:\n            _user, _system, created = cext.proc_times(self.pid)\n            return created\n        except OSError as err:\n            if is_permission_err(err):\n                if fast_only:"
+        }
+      }
+    }
+  ],
+  "installed_psutil_metadata": "7.2.2",
+  "limits": [
+    "No canonical adoption performed; suggested contract is an advisory full copy plus non-breaking clarification appendix.",
+    "UID precision/unknown identity, environment authority, fixture/expected-value changes, history/API shapes and provenance require integration decisions.",
+    "Official moving README/doc pages were checked on the review date; no latest-version permanence is asserted.",
+    "No real credentials or private environment values were intentionally queried; fixture review uses synthetic data and the review does not reproduce its synthetic secret marker."
+  ]
+}

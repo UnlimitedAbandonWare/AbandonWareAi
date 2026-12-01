@@ -1,0 +1,40 @@
+# PASTE_CODEX_pex-B-integrate_20261109
+EFFORT: ultra
+owner: grokbot-pex | model: gpt-6.1-sol (ultra) | lane: codex-B (integration)
+Project Root: C:\AbandonWare\demo-1\demo-1\src
+Write scope: proc-toolkit/pex/** EXCEPT proc-toolkit/pex/_contract/** (read-only). Also proc-toolkit/pex/_integration/** (yours).
+Rules: no secrets (.env*, auth.json, tokens, env VALUES) — never read/print; NO git writes in the repo's main worktree
+(C:\AbandonWare\demo-1\demo-1\src is on another agent's branch with 600+ dirty files — never add/commit/checkout/stash/reset there);
+never kill/suspend processes you did not spawn; no package installs (stdlib + installed psutil 7.2.2 only); 401/403/429 -> no retry.
+[AWX][api-spend] codex-B pex integration: 1 session, SOL ultra.
+
+## Context
+pex = Process Explorer for coding agents + process state in git. Contract: proc-toolkit/pex/_contract/CONTRACT.md (authoritative),
+review: proc-toolkit/pex/_review/REVIEW_A.md (if present). 10 Devin lanes built proc-toolkit/pex/<lane>/ (collect, tree, ports,
+loops, diff, gitstate, redact, guard, modules, cli), each with RESULT.json/RESULT.md. Some lanes may be PARTIAL or MISSING.
+
+## Task
+1. Inventory: for each lane read RESULT.json, run `python -B -m unittest discover -s <lane>/tests -t .` from proc-toolkit/pex,
+   record pass/fail. Write proc-toolkit/pex/_integration/INVENTORY.md.
+2. Integrate into ONE working CLI `proc-toolkit/pex/cli/pex.py` (+ `pex.cmd`) per the CONTRACT CLI section. Fix interface mismatches
+   between lanes with the smallest edits (prefer adapters in cli/ over rewriting a lane). If a lane is MISSING or broken beyond a
+   small fix, implement it yourself in that lane's folder per the contract (note it in INVENTORY.md as "codex-filled").
+   Apply REVIEW_A BLOCKER/HIGH fixes that are in code (not contract).
+3. Real run on this PC (read-only): from C:\AbandonWare\demo-1\demo-1\src run and save outputs under proc-toolkit/pex/_integration/live/:
+   `pex doctor`, `pex snapshot --scope dev --out live/snap1.json`, `pex tree --from live/snap1.json --format text`,
+   `pex ports --listen --from live/snap1.json`, `pex who-owns 18180`, wait 30s, `pex snapshot --scope dev --out live/snap2.json`,
+   `pex diff live/snap1.json live/snap2.json`, `pex loops --dir live`, `pex inspect <pid of your own python process>`,
+   `pex own list`, `pex kill <some unowned pid e.g. explorer> ` (must REFUSE, dry-run). Do NOT run commit-state (lane C does git).
+   Each with exit code. Scan every output file for secret patterns (sk-, ghp_, Bearer, api-key values) -> must be zero.
+4. Add proc-toolkit/pex/README.md (<=80 lines: what, why git state, verbs, exit codes, safety, layout, credits/prior art)
+   and proc-toolkit/pex/run_tests.py (runs all lane test folders, each in its own process, prints a table, exit 0 iff all pass).
+
+## Acceptance
+- `python -B proc-toolkit/pex/run_tests.py` exit 0 (paste table into _integration/RESULT_B.md)
+- all step-3 commands produce valid JSON (or text when --format text) with expected exit codes; outputs saved
+- _integration/RESULT_B.md (<=80 lines) + RESULT_B.json {"status","lanes":{lane:{"tests","status","codex_filled":bool}},"live":{cmd:exit}}
+- Print final line: STATUS: DONE|PARTIAL|BLOCKED
+
+## Extra (Grok Bot 19:25 KST, from live smoke + REVIEW_A)
+- Live smoke: collect = 633 procs/195 conns in 1.8s; who-owns 18180 -> java.exe LmsApplication but its -cp arg is ~15KB. Agent output must stay small: default CLI output truncates each cmdline item to 160 chars with '...(+N)' and the whole cmdline to 20 items; --full disables. Snapshots on disk keep full redacted cmdline.
+- Resolve REVIEW_A breaking items in code: per-verb exit mapping (schema->2 finding? no: schema->1? choose: schema=2 with error_class schema), tree node metrics (include rss_mb/cpu_pct in nodes), ancestors exclude PID 0/4 sentinel roots, loops --state replays gitstate.show over the last N proc-state commits. Document each decision in _integration/DECISIONS.md.
