@@ -59,6 +59,23 @@ class ChatSettingsEntryOrderTest {
         }
     }
 
+    @Test void newSessionPersistsOnlyExplicitSettings() {
+        try (Fixture f = new Fixture()) {
+            var session = new ChatSession("fixture", "00000000-0000-0000-0000-000000000001", "ANON");
+            session.setId(42L);
+            when(f.history.startNewSession(any(), any(), any(), any(), any())).thenReturn(Optional.of(session));
+            when(f.chat.continueChat(any(ChatRequestDto.class), any()))
+                    .thenReturn(ChatResult.of("synthetic answer", "fixture-model", false));
+            var request = ChatRequestDto.builder().message("synthetic new conversation")
+                    .useWebSearch(false).googleSearchRescueEnabled(false).build();
+            assertEquals(HttpStatus.OK, f.controller.chatSync(request, null, new MockHttpServletRequest()).getStatusCode());
+            verify(f.history).updateSessionMeta(eq(42L), argThat(meta ->
+                    Boolean.FALSE.equals(meta.get("useWebSearch"))
+                            && Boolean.FALSE.equals(meta.get("googleSearchRescueEnabled"))
+                            && !meta.containsKey("maxTokens") && !meta.containsKey("model")));
+        }
+    }
+
     @Test void exactAttachDoesNotReadPersonalSettingsOrStartGeneration() {
         try (Fixture f = new Fixture()) {
             f.controller.chatStream(f.request(), true, false, null, new MockHttpServletRequest())

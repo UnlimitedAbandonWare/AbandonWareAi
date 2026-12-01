@@ -15,11 +15,13 @@ class ChatApiControllerLocalLlmTraceContractTest {
         String source = Files.readString(
                 Path.of("main/java/com/example/lms/api/ChatApiController.java"),
                 StandardCharsets.UTF_8);
-        int syncStart = source.lastIndexOf("ChatResult result = chatService.continueChat(dtoForCall, __webSupplier);");
-        int finalMeta = source.indexOf("StageBoundaryBreadcrumbs.recordFromCurrentTrace(\"final\");", syncStart);
-        assertTrue(syncStart >= 0 && finalMeta > syncStart, "sync final trace block not found");
-        String between = source.substring(syncStart, finalMeta);
-        assertTrue(between.contains("debugCopilotService.maybeEnrichTrace()"),
-                "sync final trace must refresh local LLM operator action before snapshot meta");
+        int syncStart = source.indexOf("var syncDelivery = chatService.acceptedSyncDelivery(");
+        int generation = source.indexOf("ChatResult result = chatService.continueChat(dtoForCall,", syncStart);
+        int operatorRefresh = source.indexOf("debugCopilotService.maybeEnrichTrace()", generation);
+        int finalBreadcrumb = source.indexOf("StageBoundaryBreadcrumbs.recordFromCurrentTrace(\"final\");", generation);
+        int snapshot = source.indexOf("extraMeta = new java.util.LinkedHashMap<>(TraceStore.getAll());", generation);
+        assertTrue(syncStart >= 0 && generation > syncStart, "accepted sync generation block not found");
+        assertTrue(generation < operatorRefresh && operatorRefresh < finalBreadcrumb && finalBreadcrumb < snapshot,
+                "sync final trace must refresh local LLM operator action before the breadcrumb and snapshot");
     }
 }

@@ -1,5 +1,6 @@
 package com.example.lms.api;
 
+import com.example.lms.config.ChatDefaultsProperties;
 import com.example.lms.dto.ChatRequestDto;
 import com.example.lms.domain.ChatSession;
 import com.example.lms.service.SettingsService;
@@ -11,6 +12,76 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class ChatSettingsOmissionRegressionTest {
     private final ObjectMapper mapper = new ObjectMapper();
+
+    @Test void retiredPreferredOAuthModelUsesOwnersRegisteredSolDefault() {
+        var profile = Map.<String, Object>of("model", "chatgpt-oauth:gpt-5.6-luna",
+                "modelSelectionMode", "preferred");
+        var resolved = resolveModel(ChatRequestDto.builder().build(), profile);
+        assertEquals("chatgpt-oauth:gpt-6.1-sol", resolved.effective().get("model"));
+        assertEquals("preferred", resolved.effective().get("modelSelectionMode"));
+        assertEquals("USER", resolved.sources().get("model"));
+        assertEquals("chatgpt-oauth:gpt-5.6-luna", profile.get("model"));
+    }
+
+    @Test void registeredSolDefaultDoesNotReplaceExplicitStrictModel() {
+        var request = ChatRequestDto.builder().model("chatgpt-oauth:gpt-6.2-sol")
+                .modelSelectionMode("strict").build();
+        var resolved = resolveModel(request, Map.of());
+        assertEquals("chatgpt-oauth:gpt-6.2-sol", resolved.effective().get("model"));
+        assertEquals("strict", resolved.effective().get("modelSelectionMode"));
+        assertEquals("REQUEST", resolved.sources().get("model"));
+    }
+
+    @Test void retiredExplicitOAuthRouteIsNotSubstitutedInPinnedModes() {
+        for (String mode : java.util.List.of("strict", "oauth_api")) {
+            var request = ChatRequestDto.builder().model("chatgpt-oauth:gpt-5.6-luna")
+                    .modelSelectionMode(mode).build();
+            var resolved = resolveModel(request, Map.of());
+            assertEquals("chatgpt-oauth:gpt-5.6-luna", resolved.effective().get("model"));
+            assertEquals(mode, resolved.effective().get("modelSelectionMode"));
+        }
+    }
+
+    @Test void persistedDualSearchOptOutReachesTheEffectiveRequest() {
+        var profile = Map.<String, Object>of("alwaysSearchNaverBrave", false);
+        var inherited = resolveModel(ChatRequestDto.builder().build(), profile);
+        assertEquals(false, inherited.request().getAlwaysSearchNaverBrave());
+        assertEquals("USER", inherited.sources().get("alwaysSearchNaverBrave"));
+
+        var explicit = resolveModel(ChatRequestDto.builder().alwaysSearchNaverBrave(true).build(), profile);
+        assertEquals(true, explicit.request().getAlwaysSearchNaverBrave());
+        assertEquals("REQUEST", explicit.sources().get("alwaysSearchNaverBrave"));
+    }
+
+    @Test void continuedConversationRestoresPinnedOAuthMode() {
+        var session = ChatSession.builder().id(1L).sessionMeta(
+                "{\"model\":\"chatgpt-oauth:gpt-6.2-sol\",\"modelSelectionMode\":\"oauth_api\"}").build();
+        var request = ChatRequestDto.builder().build();
+        ChatSessionMetaMerger.merge(mapper, session, request, LoggerFactory.getLogger(getClass()));
+        assertEquals("chatgpt-oauth:gpt-6.2-sol", request.getModel());
+        assertEquals("oauth_api", request.getModelSelectionMode());
+        assertTrue(request.isStrictModelSelection());
+    }
+
+    private ResolvedChatSettings resolveModel(ChatRequestDto request, Map<String, Object> profile) {
+        var factory = new ChatDefaultsProperties();
+        factory.setModel("fixture-fallback");
+        factory.setModelSelectionMode("preferred");
+        factory.setTemperature(0.2);
+        factory.setTopP(1.0);
+        factory.setFrequencyPenalty(0.0);
+        factory.setPresencePenalty(0.0);
+        factory.setMaxTokens(2048);
+        factory.setUseRag(true);
+        factory.setUseWebSearch(true);
+        factory.setSearchMode("AUTO");
+        factory.setRagAnswerPolicy("adaptive");
+        var ownerDefaults = new java.util.LinkedHashMap<>(factory.values());
+        ownerDefaults.put("model", "chatgpt-oauth:gpt-6.1-sol");
+        request.bindChatSettingsSnapshot(new ChatRequestDto.ChatSettingsSnapshot(
+                profile, Map.of(), ChatRequestSettingsMerger.requestValues(request), ownerDefaults));
+        return ChatRequestSettingsMerger.resolve(request, profile, Map.of(), factory, LoggerFactory.getLogger(getClass()));
+    }
 
     @Test void omittedJsonSamplingInheritsServerValues() throws Exception {
         assertSampling(mapper.readValue("{\"message\":\"synthetic\"}", ChatRequestDto.class));

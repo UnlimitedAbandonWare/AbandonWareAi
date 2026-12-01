@@ -12,6 +12,49 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 class ChatHarmonyTracePostprocessorFocusedTest {
 
     @Test
+    void removesStructuredDiagnosticsAndKeepsVisibleAnswer() {
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("guard.degrade.reason", "weak_draft_high_evidence");
+        String answer = """
+                An acquired resource closes at scope exit.
+
+                ### Orchestration Auto Report
+                - Plan: synthetic-plan
+                - WebFailSoft: synthetic-cause
+                - rid: synthetic-request
+                guard.degrade.reason=weak_draft_high_evidence
+                [SRC:WEB]
+
+                The close still runs when the body throws.
+                """;
+
+        String visible = ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(
+                meta, "Explain this Java construct.", answer);
+
+        assertEquals("An acquired resource closes at scope exit.\n\n\nThe close still runs when the body throws.", visible);
+        assertEquals("weak_draft_high_evidence", meta.get("guard.degrade.reason"));
+    }
+
+    @Test
+    void preservesExplicitDiagnosticCodeExample() {
+        String answer = "A sample diagnostic property.\n\n```properties\n"
+                + "guard.degrade.reason=weak_draft_high_evidence\n```";
+
+        assertEquals(answer, ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(
+                new LinkedHashMap<>(), "Show an example property value.", answer));
+    }
+
+    @Test
+    void keepsNestedFencesAndCodeAfterDiagnostics() {
+        String example = "````markdown\n```\nsessionId: intended-example\n```\n````";
+        String code = "```java\nString plan = \"visible\";\n```";
+        String answer = example + "\n\n### \uC9C4\uB2E8\n- Plan: internal\n- WebFailSoft: synthetic\n\n" + code;
+        String visible = ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(
+                new LinkedHashMap<>(), "Explain with code.", answer);
+        assertEquals(example + "\n\n\n" + code, visible);
+    }
+
+    @Test
     void enrichRestoresExternalAgentEvidenceFromTraceStoreForSnapshotMeta() {
         TraceStore.clear();
         try {

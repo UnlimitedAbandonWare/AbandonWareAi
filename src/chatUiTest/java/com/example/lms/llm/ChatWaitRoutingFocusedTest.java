@@ -46,6 +46,7 @@ class ChatWaitRoutingFocusedTest {
 
             var route = new LlmRouterProperties.ModelConfig();
             route.setName(model);
+            route.setProvider("local");
             route.setBaseUrl(coderUrl);
             route.setStage("coder");
             route.setDeviceRole("coder");
@@ -126,7 +127,8 @@ class ChatWaitRoutingFocusedTest {
         var calls = new AtomicInteger();
         ChatModel local = new ChatModel() {
             @Override public ChatResponse doChat(ChatRequest request) {
-                throw new LlmGatewayException("synthetic timeout", LlmFailureClass.TIMEOUT_SOFT, "test");
+                throw new LlmGatewayException("synthetic model rejected before generation",
+                        LlmFailureClass.MODEL_MISSING, "model_missing");
             }
         };
         ChatModel cloud = new ChatModel() {
@@ -145,7 +147,7 @@ class ChatWaitRoutingFocusedTest {
         } finally { TraceStore.clear(); }
     }
 
-    @Test void expiredGroqAccountProofIsBlockedBeforeRouteSelection(
+    @Test void retiredGroqIsBlockedBeforeRouteSelectionRegardlessOfLegacyProof(
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path temp) throws Exception {
         var evidence = temp.resolve("plan.json");
         java.nio.file.Files.writeString(evidence,
@@ -155,21 +157,25 @@ class ChatWaitRoutingFocusedTest {
                 .withProperty("groq.free-tier.ledger", temp.resolve("unused-ledger.jsonl").toString());
         var gateway = new HybridLlmGatewayProbeService(new LlmGatewayProperties(),
                 new ModelRuntimeHealthTracker(), null, new LlmRouteScorer(), env);
-        var guard = new com.example.lms.agent.GroqFreeTierGuard(env);
-        ReflectionTestUtils.setField(gateway, "groqFreeTierGuard", guard);
         var route = new ai.abandonware.nova.config.LlmRouterProperties.ModelConfig();
         route.setEnabled(true); route.setProvider("groq"); route.setName("openai/gpt-oss-120b");
         route.setBaseUrl("https://api.groq.com/openai/v1");
         var result = gateway.evaluate("api3", route, "chat");
         assertFalse(result.eligible());
-        assertEquals(LlmFailureClass.AUTH_MISSING, result.primaryFailure());
-        assertEquals("groq_free_account_evidence_needed", result.safeMeta().get("disabledReason"));
+        assertEquals(LlmFailureClass.DISABLED, result.primaryFailure());
+        assertEquals("provider_retired", result.safeMeta().get("disabledReason"));
         assertFalse(result.asBreadcrumb().toString().contains("synthetic-fixture-credential"));
         assertFalse(java.nio.file.Files.exists(temp.resolve("unused-ledger.jsonl")),
                 "eligibility must not reserve quota");
-        ReflectionTestUtils.setField(gateway, "groqFreeTierGuard", null);
-        assertEquals("groq_free_guard_unavailable", gateway.evaluate("api3", route, "chat")
-                .safeMeta().get("disabledReason"));
+        long now = System.currentTimeMillis();
+        java.nio.file.Files.writeString(evidence, "{\"plan\":\"free\",\"verifiedAtMs\":" + now
+                + ",\"expiresAtMs\":" + (now + 60_000) + "}");
+        var withCurrentProof = gateway.evaluate("api3", route, "chat");
+        assertFalse(withCurrentProof.eligible());
+        assertEquals(LlmFailureClass.DISABLED, withCurrentProof.primaryFailure());
+        assertEquals("provider_retired", withCurrentProof.safeMeta().get("disabledReason"));
+        assertFalse(withCurrentProof.asBreadcrumb().toString().contains("synthetic-fixture-credential"));
+        assertFalse(java.nio.file.Files.exists(temp.resolve("unused-ledger.jsonl")));
     }
 
     @Test void missingResponseIdentityDoesNotReusePreviousAttempt() throws Exception {

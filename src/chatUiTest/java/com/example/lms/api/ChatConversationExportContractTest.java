@@ -35,9 +35,9 @@ class ChatConversationExportContractTest {
         var model=new com.example.lms.entity.ModelEntity();model.setModelId("qwen3:30b");model.setOwner("test");
         var response=new org.springframework.mock.web.MockHttpServletResponse();
         view.render(Map.of("models",List.of(model),"currentModel","qwen3:30b"),new org.springframework.mock.web.MockHttpServletRequest("GET","/chat"),response);
-        var element=org.jsoup.Jsoup.parse(response.getContentAsString()).selectFirst("[data-current-model]");
+        var element=org.jsoup.Jsoup.parse(response.getContentAsString())
+                .selectFirst("#modelBrowserTrigger #chatRequestedModel[data-current-model]");
         assertNotNull(element);assertEquals("qwen3:30b",element.text());
-        assertTrue(response.getContentAsString().contains("<strong data-current-model>qwen3:30b</strong>"),element.outerHtml());
     }
     final ObjectMapper mapper = new ObjectMapper();
     DriverManagerDataSource ds;

@@ -9,6 +9,29 @@ import org.slf4j.LoggerFactory;
 import java.util.Map;
 import static org.junit.jupiter.api.Assertions.*;
 class ChatDefaultsPrecedenceTest {
+    @Test void firstSessionOAuthDefaultIsPinnedAndExplicitRequestCanChangeIt() throws Exception {
+        var mapper = new ObjectMapper();
+        var logger = LoggerFactory.getLogger(getClass());
+        String candidate = "chatgpt-oauth:role-fixture-next";
+        var modelDefaults = new java.util.LinkedHashMap<>(factory().values());
+        modelDefaults.put("model", candidate);
+        modelDefaults.put("modelSelectionMode", "strict");
+        var first = ChatRequestDto.builder().build();
+        first.bindChatSettingsSnapshot(new ChatRequestDto.ChatSettingsSnapshot(
+                Map.of(), Map.of(), Map.of(), modelDefaults));
+        var meta = ChatSessionMetaMerger.merge(mapper, ChatSession.builder().id(1L).build(), first, logger);
+        assertEquals(candidate, meta.get("model"));
+        assertEquals("strict", meta.get("modelSelectionMode"));
+        var stored = ChatSession.builder().id(1L).sessionMeta(mapper.writeValueAsString(meta)).build();
+        var later = ChatRequestDto.builder().sessionId(1L).build();
+        ChatSessionMetaMerger.merge(mapper, stored, later, logger);
+        assertEquals(candidate, resolve(later, Map.of(), Map.of()).request().getModel());
+        assertTrue(later.isStrictModelSelection());
+        var explicit = ChatRequestDto.builder().sessionId(1L).model("fixture-user-choice").build();
+        ChatSessionMetaMerger.merge(mapper, stored, explicit, logger);
+        assertEquals("fixture-user-choice", resolve(explicit, Map.of(), Map.of()).request().getModel());
+    }
+
     @Test void strictRegisteredRoutePreservesConcretePickerId() {
         for (String model : java.util.List.of("llmrouter.gemini-pro", "llmrouter.api3")) {
             var r = resolve(ChatRequestDto.builder().model(model).strictModelSelection(true)
@@ -73,5 +96,27 @@ class ChatDefaultsPrecedenceTest {
         assertNull(new ObjectMapper().readValue("{}", ChatRequestDto.class).getStrictModelSelection());
         assertNull(ChatRequestDto.builder().build().getStrictModelSelection());
         assertFalse(new ObjectMapper().readValue("{\"strictModelSelection\":false}", ChatRequestDto.class).getStrictModelSelection());
+    }
+
+    @Test void legacyLunaUpgradesAtEachTierAndKeepsSelectionIntent() {
+        String legacy = "chatgpt-oauth:gpt-5.6-luna";
+        String sol = "chatgpt-oauth:gpt-6.2-sol";
+        var inherited = ChatRequestDto.builder().build();
+        assertEquals(sol, resolve(inherited, Map.of(), Map.of("model", legacy)).request().getModel());
+        var personal = resolve(inherited, Map.of("model", legacy, "modelSelectionMode", "oauth_api"), Map.of());
+        assertEquals(sol, personal.request().getModel());
+        assertEquals("USER", personal.sources().get("model"));
+        assertEquals("oauth_api", personal.request().getModelSelectionMode());
+
+        var restored = ChatRequestDto.builder().build();
+        restored.bindChatSettingsSnapshot(new ChatRequestDto.ChatSettingsSnapshot(Map.of(), Map.of(), Map.of()));
+        ChatSessionMetaMerger.merge(new ObjectMapper(), ChatSession.builder()
+                .sessionMeta("{\"model\":\"" + legacy + "\"}").build(), restored, LoggerFactory.getLogger(getClass()));
+        var session = resolve(restored, Map.of(), Map.of());
+        assertEquals(sol, session.request().getModel());
+        assertEquals("SESSION", session.sources().get("model"));
+        assertEquals(sol, resolve(ChatRequestDto.builder().model(legacy).build(), Map.of(), Map.of()).request().getModel());
+        assertEquals("chatgpt-oauth:gpt-6-luna", resolve(ChatRequestDto.builder().model("chatgpt-oauth:gpt-6-luna").build(),
+                Map.of(), Map.of()).request().getModel());
     }
 }

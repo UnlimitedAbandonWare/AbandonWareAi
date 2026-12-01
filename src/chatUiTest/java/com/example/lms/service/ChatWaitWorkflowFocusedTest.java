@@ -3,6 +3,8 @@ package com.example.lms.service;
 import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import com.example.lms.dto.ChatRequestDto;
 import com.example.lms.llm.TimedChatModelCaller;
+import com.example.lms.llm.gateway.LlmFailureClass;
+import com.example.lms.llm.gateway.LlmGatewayException;
 import com.example.lms.search.TraceStore;
 import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.ChatMessage;
@@ -23,6 +25,17 @@ import static org.mockito.Mockito.*;
 import static org.mockito.Answers.CALLS_REAL_METHODS;
 
 class ChatWaitWorkflowFocusedTest {
+    @Test void assistantCapabilityQuestionDoesNotMatchAnAdditionalActionOrFact() {
+        assertTrue(Boolean.TRUE.equals(ReflectionTestUtils.invokeMethod(NoEvidenceChatFallback.class,
+                "isAssistantCapabilityQuestion", "안녕, 너 뭐 할 수 있어?")));
+        assertTrue(Boolean.TRUE.equals(ReflectionTestUtils.invokeMethod(NoEvidenceChatFallback.class,
+                "isAssistantCapabilityQuestion", "Hello, what can you help with?")));
+        assertFalse(Boolean.TRUE.equals(ReflectionTestUtils.invokeMethod(NoEvidenceChatFallback.class,
+                "isAssistantCapabilityQuestion", "안녕, 너 뭐 할 수 있어? 오늘 발표된 예산도 찾아줘.")));
+        assertFalse(Boolean.TRUE.equals(ReflectionTestUtils.invokeMethod(NoEvidenceChatFallback.class,
+                "isAssistantCapabilityQuestion", "What can you do with this attachment?")));
+    }
+
     @Test void cancelledTransportAdmissionCannotClaimMemoryInclusion() {
         var registry = new com.example.lms.service.chat.ChatRunRegistry();
         ReflectionTestUtils.setField(registry, "replayCapacity", 16);
@@ -105,7 +118,8 @@ class ChatWaitWorkflowFocusedTest {
         ChatModel local = new ChatModel() {
             @Override public ChatResponse chat(List<ChatMessage> messages) {
                 localCalls.incrementAndGet();
-                throw new RuntimeException(new java.net.SocketTimeoutException("synthetic local timeout"));
+                throw new LlmGatewayException("synthetic model rejected before generation",
+                        LlmFailureClass.MODEL_MISSING, "model_missing");
             }
         };
         ChatModel cloud = new ChatModel() {
