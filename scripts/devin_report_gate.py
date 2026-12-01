@@ -17,6 +17,18 @@ from pathlib import Path
 SCHEMA = "devin-report-gate.v1"
 READ_CAP = 200_000
 
+_NO_RETRY_RES = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        r"usage[ _-]?limits?\b",
+        r"rate[ _-]?limits?\b",
+        r"too many requests",
+        r"\b(?:https?|status|code|err(?:or)?|exit|response)\b[^a-z]{0,10}\b(?:401|403|429)\b",
+        r"\b(?:401|403|429)\b[^a-z]{0,15}\b(?:unauthorized|forbidden|too many|limit)\b",
+        r"\b(?:unauthorized|forbidden|limited)\b[^a-z]{0,15}\b(?:401|403|429)\b",
+    )
+)
+
 
 def _parse_stamp(value: str):
     if not value:
@@ -96,6 +108,14 @@ def _judge(text: str) -> dict:
     else:
         nudge = ""
     ok = bool(text) and first_ok and acceptance and marks and not contradiction
+    if any(rx.search(text) for rx in _NO_RETRY_RES):
+        cls, retry = "BLOCKED_NO_RETRY", False
+    elif re.search(r"\bFAIL\b", text):
+        cls, retry = "FAIL", True
+    elif ok:
+        cls, retry = "OK", True
+    else:
+        cls, retry = "INCOMPLETE", True
     return {
         "hasReport": bool(text),
         "firstLineOk": first_ok,
@@ -103,6 +123,8 @@ def _judge(text: str) -> dict:
         "marks": marks,
         "contradiction": contradiction,
         "ok": ok,
+        "cls": cls,
+        "retry": retry,
         "nudge": nudge,
     }
 
@@ -144,6 +166,8 @@ def scan(root: Path, hours: float = 2.0, now: datetime | None = None) -> dict:
                 "marks": None,
                 "contradiction": None,
                 "ok": None,
+                "cls": None,
+                "retry": None,
                 "nudge": "",
             })
             continue
@@ -161,6 +185,7 @@ def scan(root: Path, hours: float = 2.0, now: datetime | None = None) -> dict:
         "checked": len(checked),
         "ok": sum(1 for row in checked if row["ok"]),
         "problems": sum(1 for row in checked if not row["ok"]),
+        "blockedNoRetry": sum(1 for row in checked if row["cls"] == "BLOCKED_NO_RETRY"),
         "rows": rows,
     }
 
@@ -174,12 +199,13 @@ def render_markdown(result: dict) -> str:
         "- checked: %s" % result["checked"],
         "- ok: %s" % result["ok"],
         "- problems: %s" % result["problems"],
+        "- blockedNoRetry: %s" % result["blockedNoRetry"],
         "",
-        "| set | ledger | skip | report | first | acceptance | marks | contradiction | nudge |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "| set | ledger | skip | report | first | acceptance | marks | contradiction | class | retry | nudge |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for row in result["rows"]:
-        lines.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+        lines.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
             row["set"],
             row["ledger"],
             row["skipReason"] if row["skip"] else "",
@@ -188,6 +214,8 @@ def render_markdown(result: dict) -> str:
             row["acceptance"],
             row["marks"],
             row["contradiction"],
+            row["cls"],
+            row["retry"],
             row["nudge"],
         ))
     lines.append("")
@@ -202,8 +230,9 @@ def main(argv=None) -> int:
     parser.add_argument("--md", dest="md_path", default="")
     args = parser.parse_args(argv)
     result = scan(Path(args.root), args.hours)
-    print("scanned=%s skipped=%s checked=%s ok=%s problems=%s" % (
-        result["scanned"], result["skipped"], result["checked"], result["ok"], result["problems"]))
+    print("scanned=%s skipped=%s checked=%s ok=%s problems=%s blockedNoRetry=%s" % (
+        result["scanned"], result["skipped"], result["checked"], result["ok"],
+        result["problems"], result["blockedNoRetry"]))
     shown = 0
     for row in result["rows"]:
         if row["skip"] and "devin-path-registry" in row["ledger"]:

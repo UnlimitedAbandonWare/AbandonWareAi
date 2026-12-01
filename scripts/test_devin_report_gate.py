@@ -6,7 +6,6 @@ import json
 import os
 import sys
 import tempfile
-import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,8 +19,8 @@ class ReportGateTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.handoff = self.root / "data" / "agent-handoff"
-        self.old = time.time() - 5 * 3600
         self.now = datetime(2026, 10, 3, 6, 0, tzinfo=timezone.utc)
+        self.old = self.now.timestamp() - 5 * 3600
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -45,8 +44,9 @@ class ReportGateTests(unittest.TestCase):
         self._write("devin-missing", None)
         self._write("devin-bad", "외부 API: 0회\n완료\n\n## Acceptance\n\n| A1 | NOT_RUN |\n")
         live = self._write("devin-live", "외부 API: 0회\n")
-        os.utime(live, None)
-        os.utime(live / "report.md", None)
+        active_stamp = self.now.timestamp()
+        os.utime(live, (active_stamp, active_stamp))
+        os.utime(live / "report.md", (active_stamp, active_stamp))
         leased = self._write("devin-leased", "본문만 있음\n")
         lock = self.root / "__patch_drop__" / "source-edit-locks" / "devin-leased.lock"
         lock.mkdir(parents=True)

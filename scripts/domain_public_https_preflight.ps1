@@ -37,10 +37,13 @@ function Env-Present {
 }
 
 function Env-Value {
-    param([string]$Name)
+    param([string]$Name, [switch]$PreserveWhitespace)
     $value = [Environment]::GetEnvironmentVariable($Name)
     if ($null -eq $value) {
         return ""
+    }
+    if ($PreserveWhitespace) {
+        return $value
     }
     return $value.Trim()
 }
@@ -357,8 +360,8 @@ if ($embeddedSslRequired) {
     Add-Check "env.SERVER_SSL_KEY_ALIAS.optional" $true "ssl-risk" @{ present = (Env-Present "SERVER_SSL_KEY_ALIAS") }
 
     $keyStore = Env-Value "SERVER_SSL_KEY_STORE"
-    $keyStorePassword = Env-Value "SERVER_SSL_KEY_STORE_PASSWORD"
-    $keyPassword = Env-Value "SERVER_SSL_KEY_PASSWORD"
+    $keyStorePassword = Env-Value "SERVER_SSL_KEY_STORE_PASSWORD" -PreserveWhitespace
+    $keyPassword = Env-Value "SERVER_SSL_KEY_PASSWORD" -PreserveWhitespace
     if ([string]::IsNullOrWhiteSpace($keyStore)) {
         Add-Check "ssl.keystore.file" $false "ssl-risk" @{ present = $false }
     } elseif (-not (Test-Path -LiteralPath $keyStore -PathType Leaf)) {

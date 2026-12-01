@@ -7,7 +7,10 @@ Read-only: never edits files. Exit 1 when any ERROR, else 0.
 
 Usage: python -B scripts/doc_tier_check.py [--root .] [--json out.json] [--max 40]
 """
-import argparse, fnmatch, glob, json, os, re, sys
+import argparse, fnmatch, glob, json, os, re, subprocess, sys
+from pathlib import Path, PurePosixPath
+
+from rule_revision_review import evaluate_revisions, read_json, anchor_check
 
 try:
     import yaml  # PyYAML
@@ -50,7 +53,23 @@ def read_lines(p):
         with open(p, encoding="utf-8", errors="replace") as f:
             return f.read().splitlines()
     except OSError:
-        return None
+        pass
+    # Fallback per docs/kb/SESSION-CLI-QUICKSTART.md: check git HEAD if working tree file is missing
+    try:
+        relpath = os.path.relpath(p, ".").replace("\\", "/")
+        if not relpath.startswith("../"):
+            res = subprocess.run(
+                ["git", "show", f"HEAD:{relpath}"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace"
+            )
+            if res.returncode == 0:
+                return res.stdout.splitlines()
+    except Exception:
+        pass
+    return None
 
 
 def iter_files(root, extra=()):
@@ -236,6 +255,27 @@ def _yml_default(node, dotted):
     return None, False
 
 
+def _deep_merge_yml(dst, src):
+    if not isinstance(src, dict):
+        return dst
+    out = dict(dst) if isinstance(dst, dict) else {}
+    for k, v in src.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge_yml(out[k], v)
+        elif k not in out:
+            out[k] = v
+    return out
+
+
+def _load_yml_docs(fh):
+    """Parse single- or multi-document Spring YAML files into a merged dict."""
+    merged = {}
+    for doc in yaml.safe_load_all(fh):
+        if isinstance(doc, dict):
+            merged = _deep_merge_yml(merged, doc)
+    return merged or None
+
+
 def check_yaml_mirror(root, reg, rep):
     # R1: volatile-knobs `current` cell vs the literal/${ENV:default} default in its yml ssot_path.
     ck = reg.get("code_knobs") or {}
@@ -283,7 +323,7 @@ def check_yaml_mirror(root, reg, rep):
                 if f not in ycache:
                     try:
                         with open(f, encoding="utf-8") as fh:
-                            ycache[f] = yaml.safe_load(fh)
+                            ycache[f] = _load_yml_docs(fh)
                     except (OSError, yaml.YAMLError):
                         ycache[f] = None
                 if isinstance(ycache.get(f), dict):
@@ -314,7 +354,7 @@ def check_yaml_mirror(root, reg, rep):
         if full not in ycache:
             try:
                 with open(os.path.join(root, full), encoding="utf-8") as f:
-                    ycache[full] = yaml.safe_load(f)
+                    ycache[full] = _load_yml_docs(f)
             except (OSError, yaml.YAMLError):
                 ycache[full] = None
         doc = ycache[full]
@@ -718,6 +758,155 @@ def check_css_defaults(root, reg, rep, extra=()):
                         break
 
 
+def reanchor_rule_refs(root, data):
+    """Re-anchor line-drifted revision pins by exact sha256 content match.
+
+    A pin {source, line, sha256} proves the rule text is unchanged; the line is
+    only a locator. When the locator drifts (doc edited above the pinned line),
+    find the unique line carrying the registered digest and return a corrected
+    copy of the registry plus the drift list. No match or a multi-match leaves
+    the original pin (and its HOLD verdict) untouched.
+    """
+    import hashlib
+    rules = data.get("rules") if isinstance(data, dict) else None
+    if not isinstance(rules, list):
+        return data, []
+    drifts = []
+    corrected = dict(data)
+    corrected["rules"] = [dict(row) for row in rules]
+    for index, row in enumerate(corrected["rules"]):
+        ref = row.get("ref")
+        try:
+            anchored = anchor_check(root, ref)
+        except (ValueError, TypeError):
+            continue
+        if anchored:
+            continue
+        source = ref.get("source") if isinstance(ref, dict) else None
+        digest = ref.get("sha256") if isinstance(ref, dict) else None
+        if not isinstance(source, str) or not isinstance(digest, str):
+            continue
+        base = PurePosixPath(source)
+        document = (base.parent == PurePosixPath("docs/agents-rules") and base.suffix == ".md"
+                    and not base.name.startswith("."))
+        allowed = {"AGENTS.md", "docs/PROJECT_STATUS.md", "data/agent-handoff/LIVE_STATE.md",
+                   "data/agent-handoff/DOT_MEMORY_PACK.md", "data/agent-handoff/LIVE_STATE_CONFLICTS.md"}
+        if source != base.as_posix() or "\\" in source or not (source in allowed or document):
+            continue
+        path = root.joinpath(*base.parts)
+        try:
+            if path.resolve(strict=True) != path:
+                continue
+            raw = path.read_bytes()
+        except (OSError, RuntimeError):
+            continue
+        if len(raw) > 262_144:
+            continue
+        lines = raw.removeprefix(b"\xef\xbb\xbf").splitlines()
+        hits = [i + 1 for i, line in enumerate(lines)
+                if hashlib.sha256(line).hexdigest() == digest]
+        if len(hits) != 1:
+            continue
+        corrected["rules"][index]["ref"] = {**ref, "line": hits[0]}
+        drifts.append({"id": row.get("id"), "source": source, "from": ref["line"], "to": hits[0]})
+    return corrected, drifts
+
+
+def check_rule_revisions(root, rep):
+    root = Path(root).resolve()
+    name = "docs/agents-rules/rule-revisions.json"
+    registry = root / name
+    if not registry.exists() and not registry.is_symlink():
+        return
+    try:
+        if registry.resolve(strict=True) != registry or not registry.is_file():
+            raise ValueError("untrusted-registry-path")
+        data, drifts = reanchor_rule_refs(root, read_json(registry))
+        for d in drifts:
+            rep.add("WARN", "RULE_REVISION_ANCHOR_DRIFT", f"{d['source']}:{d['to']}",
+                    f"{d['id']} pin line {d['from']} -> {d['to']}; sha256 verified at new line; re-anchor rule-revisions.json")
+        report = evaluate_revisions(root, data)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        rep.add("ERROR", "RULE_REVISION_INPUT", name, "Invalid or unavailable revision inventory")
+        return
+    reported_holds = set()
+    for row in report["rules"]:
+        ref = row["ref"]
+        location = f"{ref['source']}:{ref['line']}"
+        if row["status"] == "HOLD":
+            reported_holds.add(row["id"])
+            rep.add("ERROR", "RULE_REVISION_HOLD", location, row["id"])
+        elif row["status"] == "REVIEW_REQUIRED":
+            rep.add("WARN", "RULE_REVISION_REVIEW", location, row["id"])
+    for edge in report["edges"]:
+        if edge["status"] == "HOLD" and edge["to"] not in reported_holds:
+            rep.add("ERROR", "RULE_REVISION_LINK_HOLD", name, f"{edge['from']} -> {edge['to']}")
+
+
+DOC_LINK_FILES = ("AGENTS.md", "GEMINI.md", "docs/agents-rules/AGENTS-INDEX.md")
+MD_LINK = re.compile(r"\]\(([^)\s]+)")
+BACKTICK = re.compile(r"`([^`\n]+)`")
+PATH_TOKEN = re.compile(r"(?:\.agents|\.windsurf|\.codex|\.devin|agent-prompts|app|backups|configs|data|docs|main|scratch|scripts|tools|var)/[^\s`'\"]+")
+INDEX_ID = re.compile(r"^\s*-\s+([A-Za-z0-9][A-Za-z0-9_.:-]+):")
+SKIP_LINK = re.compile(r"[<>*$%{}]")
+NO_DOC_MARK = re.compile(r"제거됨|만료됨|문서 없음|미작성|no longer exists", re.I)
+
+
+def _link_target_ok(root, base_dir, target):
+    target = target.split("#", 1)[0].rstrip(".,;:)/")
+    if not target:
+        return True  # anchor-only fragment
+    return (root / target).exists() or (base_dir / target).exists()
+
+
+def check_doc_links(root, rep):
+    """Flag broken doc links in the entry docs (WARN only — evidence, never a gate)."""
+    root = Path(root)
+    for name in DOC_LINK_FILES:
+        path = root / name
+        lines = read_lines(str(path))
+        if not lines:
+            continue
+        base_dir = path.parent
+        for i, line in enumerate(lines, 1):
+            for m in MD_LINK.finditer(line):
+                t = m.group(1).split()[0]
+                if re.match(r"[a-z]+:", t) or t.startswith("#") or SKIP_LINK.search(t):
+                    continue
+                if not _link_target_ok(root, base_dir, t):
+                    rep.add("WARN", "DOC_LINK_DEAD", f"{name}:{i}", f"markdown link target missing: {t[:120]}")
+            seen = set()
+            for m in BACKTICK.finditer(line):
+                for t in PATH_TOKEN.findall(m.group(1)):
+                    t = t.rstrip(".,;:)")
+                    if t in seen or SKIP_LINK.search(t):
+                        continue
+                    seen.add(t)
+                    if not _link_target_ok(root, base_dir, t):
+                        rep.add("WARN", "DOC_LINK_DEAD", f"{name}:{i}", f"backticked path missing: {t[:120]}")
+            if name.endswith("AGENTS-INDEX.md"):
+                if re.match(r"^\s*-\s*\[", line) and not NO_DOC_MARK.search(line):
+                    for t in PATH_TOKEN.findall(line):
+                        t = t.rstrip(".,;:)")
+                        if t in seen or SKIP_LINK.search(t):
+                            continue
+                        seen.add(t)
+                        if not _link_target_ok(root, base_dir, t):
+                            rep.add("WARN", "DOC_LINK_DEAD", f"{name}:{i}",
+                                    f"index path missing: {t[:120]}")
+                im = INDEX_ID.match(line)
+                if im and not NO_DOC_MARK.search(line):
+                    doc = root / "docs/agents-rules" / (im.group(1) + ".md")
+                    if not doc.is_file():
+                        alt = next((t.rstrip(".,;:)") for t in PATH_TOKEN.findall(line)
+                                    if _link_target_ok(root, base_dir, t.rstrip(".,;:)"))), None)
+                        rule = "DOC_LINK_REDIRECT" if alt else "DOC_LINK_DEAD"
+                        msg = f"index id {im.group(1)} has no docs/agents-rules/{im.group(1)}.md"
+                        if alt:
+                            msg += f"; points to {alt}"
+                        rep.add("WARN", rule, f"{name}:{i}", msg)
+
+
 def main(argv=None):
     here = os.path.dirname(os.path.abspath(__file__))
     ap = argparse.ArgumentParser()
@@ -730,6 +919,7 @@ def main(argv=None):
     root = os.path.abspath(a.root)
     reg = load_registry(root, a.registry or os.path.join(root, "docs/agents-rules/doc-tier-registry.yaml"))
     rep = Report()
+    check_rule_revisions(root, rep)
     check_anchors(root, reg, rep)
     check_geometry(root, reg, rep, [os.path.abspath(x) for x in a.paths])
     check_knobs(root, reg, rep)
@@ -740,6 +930,7 @@ def main(argv=None):
     check_range_claims(root, reg, rep, [os.path.abspath(x) for x in a.paths])
     check_page_floor(root, reg, rep, [os.path.abspath(x) for x in a.paths])
     check_no_scroll_absolute(root, reg, rep, [os.path.abspath(x) for x in a.paths])
+    check_doc_links(root, rep)
     c = rep.counts()
     err = sum(v for k, v in c.items() if k.startswith("ERROR"))
     warn = sum(v for k, v in c.items() if k.startswith("WARN"))

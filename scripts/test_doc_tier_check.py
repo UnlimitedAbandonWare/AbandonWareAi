@@ -1,5 +1,5 @@
 """Tests for doc_tier_check.py (fixture tree, no repo writes)."""
-import os, shutil, sys, tempfile, unittest
+import hashlib, json, os, shutil, sys, tempfile, unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import doc_tier_check as dtc
 
@@ -152,6 +152,25 @@ class T(unittest.TestCase):
 
     def test_clean_tree_has_no_errors(self):
         self.assertEqual(self.rules(), [])
+
+    def test_rule_revision_proposal_warns_and_competing_currents_hold(self):
+        self.w("AGENTS.md", "active\nproposal\n")
+        def revision(identifier, line, state, supersedes):
+            return dict(id=identifier, key="worker.model", scope="desktop", value=identifier,
+                        state=state, ref=dict(source="AGENTS.md", line=line,
+                                               sha256=hashlib.sha256(identifier.encode()).hexdigest()),
+                        supersedes=supersedes)
+
+        rules = [revision("active", 1, "current", []), revision("proposal", 2, "proposal", ["active"])]
+        self.w("docs/agents-rules/rule-revisions.json", json.dumps({"schemaVersion": 1, "rules": rules}))
+        report = dtc.Report()
+        dtc.check_rule_revisions(self.root, report)
+        self.assertEqual(report.counts(), {"WARN:RULE_REVISION_REVIEW": 1})
+        rules[1].update(state="current", supersedes=[])
+        self.w("docs/agents-rules/rule-revisions.json", json.dumps({"schemaVersion": 1, "rules": rules}))
+        report = dtc.Report()
+        dtc.check_rule_revisions(self.root, report)
+        self.assertEqual(report.counts(), {"ERROR:RULE_REVISION_HOLD": 2})
 
     def test_g2_size_leaking_into_mrbd_doc_is_error(self):
         self.w("docs/meta-display-notes.md", "# notes\n\uB80C\uC988 \uD654\uBA74\uC740 600x300 \uC774\uB2E4\n")
