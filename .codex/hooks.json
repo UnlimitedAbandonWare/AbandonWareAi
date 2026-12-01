@@ -1,13 +1,90 @@
 {
   "description": "Bound explicit demo-1 source edits to the repo-local three-way preflight.",
   "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "^compact$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B .codex/hooks/tool_recovery.py",
+            "commandWindows": "python -B C:\\AbandonWare\\demo-1\\demo-1\\src\\.codex\\hooks\\tool_recovery.py",
+            "timeout": 5,
+            "statusMessage": "Recalling tool recovery options",
+            "additionalContextLimit": 128
+          }
+        ]
+      },
+      {
+        "matcher": "^(resume|compact)$",
+        "hooks": [
+          {
+            "type": "command",
+            "commandWindows": "python -B C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\task_completion_gate.py codex-resume",
+            "command": "python3 -B scripts/task_completion_gate.py codex-resume",
+            "timeout": 10,
+            "statusMessage": "Recovering the active task checkpoint",
+            "additionalContextLimit": 128
+          }
+        ]
+      },
+      {
+        "matcher": "^(startup|resume|compact)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B scripts/codex_turn_start_cli.py --hook session-start",
+            "commandWindows": "python -B C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\codex_turn_start_cli.py --hook session-start",
+            "timeout": 10,
+            "statusMessage": "Injecting fixed core and session cockpit",
+            "additionalContextLimit": 1200
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B scripts/task_completion_gate.py codex-compaction",
+            "commandWindows": "python -B C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\task_completion_gate.py codex-compaction",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B scripts/task_completion_gate.py codex-compaction",
+            "commandWindows": "python -B C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\task_completion_gate.py codex-compaction",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "UserPromptSubmit": [
       {
         "hooks": [
           {
             "type": "command",
+            "command": "python3 -B scripts/night_learning_recall.py",
+            "commandWindows": "python -B C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\night_learning_recall.py",
+            "timeout": 5,
+            "statusMessage": "Recalling a reviewed development practice",
+            "additionalContextLimit": 240
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
             "command": "sh -c 'd=\"$PWD\"; while [ \"$d\" != / ]; do if [ -f \"$d/config/project-resources.json\" ] && [ -f \"$d/scripts/awx_device_bus.py\" ]; then exec python3 -B \"$d/scripts/awx_device_bus.py\" hook --root \"$d\"; fi; d=$(dirname \"$d\"); done; exit 0'",
-            "commandWindows": "powershell -NoProfile -ExecutionPolicy Bypass -File .codex\\hooks\\project_capabilities_hook.ps1",
+            "commandWindows": "powershell -WindowStyle Hidden -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\\AbandonWare\\demo-1\\demo-1\\src\\.codex\\hooks\\project_capabilities_hook.ps1",
             "timeout": 40,
             "statusMessage": "Checking project resource capabilities",
             "additionalContextLimit": 512
@@ -19,22 +96,42 @@
           {
             "type": "command",
             "command": "sh -c 'd=\"$PWD\"; n=0; i=0; found=\"\"; while [ \"$i\" -lt 32 ]; do if [ -e \"$d/.git\" ] && [ -f \"$d/AGENTS.md\" ] && [ -f \"$d/settings.gradle.kts\" ] && [ -f \"$d/build.gradle.kts\" ] && [ -f \"$d/.codex/hooks/source_edit_triage.sh\" ]; then n=$((n+1)); found=\"$d/.codex/hooks/source_edit_triage.sh\"; fi; [ \"$d\" = \"/\" ] && break; d=$(dirname \"$d\"); i=$((i+1)); done; if [ \"$n\" -eq 1 ]; then exec sh \"$found\"; fi; if [ \"$n\" -gt 1 ]; then echo source-edit-preflight-root-ambiguous >&2; else echo source-edit-preflight-root-unresolved >&2; fi; exit 2' ",
-            "commandWindows": "powershell -NoProfile -ExecutionPolicy Bypass -File .codex\\hooks\\source_edit_root_hook.ps1",
+            "commandWindows": "powershell -WindowStyle Hidden -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\\AbandonWare\\demo-1\\demo-1\\src\\.codex\\hooks\\source_edit_root_hook.ps1",
             "timeout": 10,
             "statusMessage": "Checking source-edit preflight",
             "additionalContextLimit": 512
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "true",
+            "commandWindows": "python -B C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\vibe_chat_refresh.py begin",
+            "timeout": 5,
+            "statusMessage": "Binding local chat build to this turn",
+            "additionalContextLimit": 400
+          },
+          {
+            "type": "command",
+            "command": "python3 -B scripts/task_completion_gate.py codex-resume-prompt",
+            "commandWindows": "python -B C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\task_completion_gate.py codex-resume-prompt",
+            "timeout": 5,
+            "statusMessage": "Checking the selected task checkpoint",
+            "additionalContextLimit": 384
           }
         ]
       }
     ],
     "PreToolUse": [
       {
-        "matcher": "^(apply_patch|write|edit|notebook_edit)$",
+        "matcher": "^(apply_patch|Edit|Write|edit|write|notebook_edit|NotebookEdit|MultiEdit)$",
         "hooks": [
           {
             "type": "command",
-            "commandWindows": "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\devin_pre_edit_guard.ps1",
-            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\devin_pre_edit_guard.ps1",
+            "commandWindows": "python -B C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\devin_pre_edit_guard.py",
+            "command": "python -B C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\devin_pre_edit_guard.py",
             "timeout": 15,
             "statusMessage": "Checking source-edit lease conflicts"
           }
@@ -45,8 +142,8 @@
         "hooks": [
           {
             "type": "command",
-            "commandWindows": "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\agent_work_guard.ps1",
-            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\agent_work_guard.ps1",
+            "commandWindows": "python -B C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\agent_work_guard.py hook --root C:\\AbandonWare\\demo-1\\demo-1\\src",
+            "command": "python -B C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\agent_work_guard.py hook --root C:\\AbandonWare\\demo-1\\demo-1\\src",
             "timeout": 12,
             "statusMessage": "Checking path/retry work guard"
           }
@@ -59,8 +156,8 @@
         "hooks": [
           {
             "type": "command",
-            "commandWindows": "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\agent_work_guard.ps1",
-            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\agent_work_guard.ps1",
+            "commandWindows": "python -B C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\agent_work_guard.py hook --root C:\\AbandonWare\\demo-1\\demo-1\\src",
+            "command": "python -B C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\agent_work_guard.py hook --root C:\\AbandonWare\\demo-1\\demo-1\\src",
             "timeout": 12,
             "statusMessage": "Recording path/retry work guard"
           }
@@ -72,7 +169,7 @@
         "hooks": [
           {
             "type": "command",
-            "commandWindows": "python -B scripts/selfimprove/run.py end-hook --hook-stop",
+            "commandWindows": "python -B C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\selfimprove\\run.py end-hook --hook-stop",
             "command": "python -B scripts/selfimprove/run.py end-hook --hook-stop",
             "timeout": 10,
             "statusMessage": "Collecting redacted session failure evidence"
@@ -83,10 +180,32 @@
         "hooks": [
           {
             "type": "command",
-            "commandWindows": "python -B scripts/deliver_to_downloads.py --hook-stop --quiet",
+            "commandWindows": "python -B C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\deliver_to_downloads.py --hook-stop --quiet",
             "command": "python -B scripts/deliver_to_downloads.py --hook-stop --quiet",
             "timeout": 30,
             "statusMessage": "Checking dot-session brief delivery"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "true",
+            "commandWindows": "python -B C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\vibe_chat_refresh.py stop",
+            "timeout": 10,
+            "statusMessage": "Starting verified local chat refresh"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "commandWindows": "python -B C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\task_completion_gate.py hook codex",
+            "command": "python3 -B scripts/task_completion_gate.py hook codex",
+            "timeout": 10,
+            "statusMessage": "Checking task acceptance before stopping"
           }
         ]
       }
