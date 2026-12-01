@@ -540,20 +540,20 @@ class ChatSixWayOrchestrationComparisonTest {
                         TraceStore.searchCorrelation(TraceStore.context())));
         assertThat(correlated).containsEntry("requestId", currentReq);
 
-        Map<String, Object> boundCodexRow = Map.of(
-                "provider", "codex_auth",
-                "nativeMode", "live",
-                "outcome", "ok",
-                "nativeSearchCompleted", true,
-                "requestCount", 1,
-                "retrievalExecutionId", retrievalId,
-                "searchExecutionId", "hash:565656565656",
-                "providerAttemptId", "hash:787878787878",
-                "startedAtEpochMs", 1_000L,
-                "finishedAtEpochMs", 1_050L,
-                "resultCount", 2,
-                "afterFilterCount", 2,
-                "contributionCount", 2
+        Map<String, Object> boundCodexRow = Map.ofEntries(
+                Map.entry("provider", "codex_auth"),
+                Map.entry("nativeMode", "live"),
+                Map.entry("outcome", "ok"),
+                Map.entry("nativeSearchCompleted", true),
+                Map.entry("requestCount", 1),
+                Map.entry("retrievalExecutionId", retrievalId),
+                Map.entry("searchExecutionId", "hash:565656565656"),
+                Map.entry("providerAttemptId", "hash:787878787878"),
+                Map.entry("startedAtEpochMs", 1_000L),
+                Map.entry("finishedAtEpochMs", 1_050L),
+                Map.entry("resultCount", 2),
+                Map.entry("afterFilterCount", 2),
+                Map.entry("contributionCount", 2)
         );
         Map<String, Object> unboundLegacyRow = Map.of(
                 "provider", "brave",
@@ -603,5 +603,26 @@ class ChatSixWayOrchestrationComparisonTest {
                 false, false, true);
         assertThat(TraceStore.get("chat.subsystem.codexWebState")).isEqualTo("BUDGET_EXHAUSTED");
         assertThat(TraceStore.get("chat.evidence.deliveryState")).isEqualTo("NO_RAW_RESULTS");
+    }
+
+    @Test
+    void complementaryProviderRankingPrioritizesAuthoritativeSourcesOverLowTrustWikiAndGeneralizesLoanwords() {
+        String wiki = "헤비 정보\nURL: https://namu.wiki/w/%ED%97%A4%EB%B9%84";
+        String community = "헤비 잡담\nURL: https://gall.dcinside.com/board/lists?id=hebi";
+        String dictionary = "heavy definition\nURL: https://dictionary.cambridge.org/dictionary/english/heavy";
+        String official = "Hebi Official\nURL: https://hebi.co.kr/about";
+        List<String> ranked = HybridWebSearchProvider.mergeAndRankComplementarySnippets(
+                "헤비가 뭐야?", List.of(wiki, community), List.of(dictionary, official));
+        assertThat(ranked).containsExactly(dictionary, official, wiki, community);
+
+        String equalA = "Atlas Telescope overview\nURL: https://example.org/overview";
+        String equalB = "Atlas Telescope specs\nURL: https://example.net/specs";
+        assertThat(HybridWebSearchProvider.mergeAndRankComplementarySnippets(
+                "Atlas Telescope", List.of(equalA), List.of(equalB))).containsExactly(equalA, equalB);
+
+        assertThat(HybridWebSearchProvider.romanizedSubjectVariants("카프카")).contains("kafka");
+        assertThat(HybridWebSearchProvider.romanizedSubjectVariants("코덱스")).contains("codex");
+        assertThat(HybridWebSearchProvider.romanizedSubjectVariants("스텔라이브")).contains("stellive");
+        assertThat(HybridWebSearchProvider.romanizedSubjectVariants("헤비")).contains("hebi", "heavy");
     }
 }
