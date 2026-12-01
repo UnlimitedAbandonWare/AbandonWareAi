@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import time
 import urllib.error
 import urllib.parse
@@ -131,6 +133,24 @@ def _save_state(repo: Path, branch: str, entry: dict) -> None:
     write_json(path, doc)
 
 
+def _remote_ff_absorbed(repo: Path, prev_pub: str, base: str, head: str) -> bool:
+    if prev_pub == base:
+        return True
+    if not (OID.fullmatch(prev_pub) and OID.fullmatch(base)
+            and git_text(repo, "cat-file", "-t", prev_pub) == "commit"
+            and git_text(repo, "cat-file", "-t", base) == "commit"
+            and git(repo, "merge-base", "--is-ancestor", prev_pub, base).returncode == 0):
+        return False
+    diff_proc = git(repo, "diff-tree", "-r", "--no-commit-id", "--name-only", "-z", prev_pub, base)
+    if diff_proc.returncode:
+        return False
+    changed = [raw.decode("utf-8", errors="surrogateescape") for raw in diff_proc.stdout.split(b"\0") if raw]
+    for path in changed:
+        if git_text(repo, "rev-parse", "--verify", f"{head}:{path}") != git_text(repo, "rev-parse", "--verify", f"{base}:{path}"):
+            return False
+    return True
+
+
 def _create_or_reuse_projection(repo: Path, branch: str, base: str, head: str,
                                  head_tree: str, state: dict, receipt: dict | None = None) -> str:
     existing = state.get("pendingCandidateOid")
@@ -147,8 +167,10 @@ def _create_or_reuse_projection(repo: Path, branch: str, base: str, head: str,
                 receipt["projectedCommitCount"] = state["pendingCommitCount"]
         return existing
 
+    prev_pub = str(state.get("publishedOid", ""))
     src_head = state.get("sourceHead")
-    if (state.get("publishedOid") == base and isinstance(src_head, str) and OID.fullmatch(src_head)
+    if (_remote_ff_absorbed(repo, prev_pub, base, head)
+            and isinstance(src_head, str) and OID.fullmatch(src_head)
             and git(repo, "merge-base", "--is-ancestor", src_head, head).returncode == 0):
         commits = [c for c in git_text(repo, "rev-list", "--reverse", "--first-parent",
                                        f"{src_head}..{head}").splitlines() if OID.fullmatch(c)]
@@ -163,10 +185,12 @@ def _create_or_reuse_projection(repo: Path, branch: str, base: str, head: str,
                 hist_ok = tree_ok = False
             if hist_ok and tree_ok:
                 parent = base
+                parent_tree = git_text(repo, "rev-parse", "--verify", f"{parent}^{{tree}}")
                 base_env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
                 base_env["PYTHONIOENCODING"] = "utf-8"
                 base_env["GIT_TERMINAL_PROMPT"] = "0"
                 chain_ok = True
+                projected_count = 0
                 for c_oid in commits:
                     meta_proc = git(repo, "show", "-s", "--format=%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI%x00%T%x00%B", c_oid)
                     parts = meta_proc.stdout.decode("utf-8", errors="replace").split("\0", 7) if meta_proc.returncode == 0 else []
@@ -174,6 +198,15 @@ def _create_or_reuse_projection(repo: Path, branch: str, base: str, head: str,
                         chain_ok = False
                         break
                     an, ae, ad, cn, ce, cd, c_tree, body = parts
+                    if prev_pub != base:
+                        mt = git(repo, "merge-tree", "--write-tree", f"--merge-base={prev_pub}", base, c_oid)
+                        mt_tree = mt.stdout.decode("utf-8", errors="replace").splitlines()[0].strip() if mt.returncode == 0 and mt.stdout else ""
+                        if not OID.fullmatch(mt_tree):
+                            chain_ok = False
+                            break
+                        c_tree = mt_tree
+                    if c_tree == parent_tree:
+                        continue
                     msg = body.rstrip() + ("" if f"Source-Commit: {c_oid}" in body else f"\n\nSource-Commit: {c_oid}\n")
                     c_env = {
                         **base_env,
@@ -184,7 +217,6 @@ def _create_or_reuse_projection(repo: Path, branch: str, base: str, head: str,
                         "GIT_COMMITTER_EMAIL": ce or ae or "codex@local.invalid",
                         "GIT_COMMITTER_DATE": cd,
                     }
-                    import subprocess
                     ct_proc = subprocess.run(
                         [gate.git_exe(), "--no-optional-locks", "commit-tree", c_tree, "-p", parent, "-F", "-"],
                         cwd=repo, env=c_env, input=msg.encode("utf-8"), capture_output=True, timeout=60, check=False,
@@ -194,7 +226,9 @@ def _create_or_reuse_projection(repo: Path, branch: str, base: str, head: str,
                         chain_ok = False
                         break
                     parent = new_oid
-                if chain_ok and git_text(repo, "rev-parse", "--verify", f"{parent}^{{tree}}") == head_tree:
+                    parent_tree = c_tree
+                    projected_count += 1
+                if chain_ok and projected_count > 0 and git_text(repo, "rev-parse", "--verify", f"{parent}^{{tree}}") == head_tree:
                     updated = dict(state)
                     updated.update({
                         "pendingCandidateOid": parent,
@@ -202,14 +236,14 @@ def _create_or_reuse_projection(repo: Path, branch: str, base: str, head: str,
                         "pendingTreeOid": head_tree,
                         "pendingSourceHead": head,
                         "pendingProjectionMode": "commit-chain-1to1",
-                        "pendingCommitCount": len(commits),
+                        "pendingCommitCount": projected_count,
                         "updatedAtUtc": datetime.now(timezone.utc).isoformat(),
                     })
                     _save_state(repo, branch, updated)
                     state.update(updated)
                     if receipt is not None:
                         receipt["projectionMode"] = "commit-chain-1to1"
-                        receipt["projectedCommitCount"] = len(commits)
+                        receipt["projectedCommitCount"] = projected_count
                     return parent
 
     message = (
@@ -257,6 +291,50 @@ def _github_get_json(url: str) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _github_get_bytes(url: str) -> bytes:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Cache-Control": "no-cache",
+            "User-Agent": "awx-git-conditional-push/1.1",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=GITHUB_API_TIMEOUT_S) as resp:
+        return resp.read()
+
+
+def _verify_github_rate_limit_fallback(repo: Path, owner: str, repo_name: str, branch: str,
+                                      candidate_oid: str, paths_to_check: list[str], summary: dict) -> dict:
+    branch_sha = remote_oid(repo, branch, False)
+    summary["remoteBranchSha"] = branch_sha
+    if branch_sha != candidate_oid:
+        summary["reason"] = "remote-branch-mismatch"
+        return summary
+    patch_head = _github_get_bytes(
+        f"https://github.com/{owner}/{repo_name}/commit/{candidate_oid}.patch"
+    )[:120].decode("utf-8", errors="replace")
+    if not patch_head.startswith(f"From {candidate_oid} "):
+        summary["reason"] = "remote-commit-or-tree-mismatch"
+        return summary
+    summary["remoteCommitSha"] = candidate_oid
+    for rel in paths_to_check:
+        local_blob = git_text(repo, "rev-parse", "--verify", f"{candidate_oid}:{rel}")
+        encoded = urllib.parse.quote(rel, safe="/")
+        raw_bytes = _github_get_bytes(
+            f"https://raw.githubusercontent.com/{owner}/{repo_name}/{candidate_oid}/{encoded}"
+        )
+        remote_blob = hashlib.sha1(f"blob {len(raw_bytes)}\0".encode("ascii") + raw_bytes).hexdigest()
+        matched = bool(OID.fullmatch(local_blob) and remote_blob == local_blob)
+        summary["pathChecks"].append({"path": rel, "localBlob": local_blob,
+                                      "remoteBlob": remote_blob, "ok": matched})
+        if not matched:
+            summary["reason"] = "remote-blob-mismatch"
+            return summary
+    summary["verificationMethod"] = "github-raw-and-ls-remote-rate-limit-fallback"
+    summary["ok"] = True
+    return summary
+
+
 def verify_github_api(repo: Path, target: str, branch: str, candidate_oid: str,
                       verify_paths: list[str]) -> dict:
     parts = target.split("/")
@@ -282,6 +360,13 @@ def verify_github_api(repo: Path, target: str, branch: str, candidate_oid: str,
                     f"https://api.github.com/repos/{owner}/{repo_name}/git/ref/heads/{urllib.parse.quote(branch, safe='/')}"
                 )
                 branch_sha = ((ref_doc.get("object") or {}).get("sha")) if isinstance(ref_doc, dict) else None
+            except urllib.error.HTTPError as exc:
+                if exc.code in (401, 403, 429):
+                    raise
+                branch_doc = _github_get_json(
+                    f"https://api.github.com/repos/{owner}/{repo_name}/branches/{urllib.parse.quote(branch, safe='')}"
+                )
+                branch_sha = ((branch_doc.get("commit") or {}).get("sha")) if isinstance(branch_doc, dict) else None
             except urllib.error.URLError:
                 branch_doc = _github_get_json(
                     f"https://api.github.com/repos/{owner}/{repo_name}/branches/{urllib.parse.quote(branch, safe='')}"
@@ -313,6 +398,20 @@ def verify_github_api(repo: Path, target: str, branch: str, candidate_oid: str,
                 summary["reason"] = "remote-blob-mismatch"
                 return summary
         summary["ok"] = True
+        return summary
+    except urllib.error.HTTPError as exc:
+        rem = exc.headers.get("X-RateLimit-Remaining") if exc.headers else None
+        if exc.code in (403, 429) and rem == "0":
+            try:
+                return _verify_github_rate_limit_fallback(
+                    repo, owner, repo_name, branch, candidate_oid, paths_to_check, summary
+                )
+            except (CycleError, urllib.error.URLError, TimeoutError, ValueError, OSError) as fb_exc:
+                summary["reason"] = "github-api-rate-limited-fallback-failed"
+                summary["errorType"] = type(fb_exc).__name__
+                return summary
+        summary["reason"] = f"github-api-http-{exc.code}"
+        summary["errorType"] = type(exc).__name__
         return summary
     except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
         summary["reason"] = "github-api-unavailable"
@@ -379,7 +478,7 @@ def push(repo, args, receipt):
     direct_ff = git(repo, "merge-base", "--is-ancestor", base, head).returncode == 0
     projected_ff = (
         not direct_ff and allow_projection and has_real_tree
-        and state.get("publishedOid") == base
+        and _remote_ff_absorbed(repo, str(state.get("publishedOid", "")), base, head)
         and OID.fullmatch(str(state.get("sourceHead", "")))
         and git(repo, "merge-base", "--is-ancestor", state["sourceHead"], head).returncode == 0
         and git_text(repo, "cat-file", "-t", base) == "commit"

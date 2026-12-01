@@ -135,6 +135,90 @@ class PushTest(unittest.TestCase):
         self.assertEqual(sleeper.call_count, 1)
         self.assertEqual(get_mock.call_count, 4)
 
+    def test_absorbed_remote_ff_projects_1to1_without_losing_remote_commit(self):
+        import subprocess
+        import tempfile
+
+        def rgit(repo, *args):
+            return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            remote = root / "remote.git"
+            subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+            work = root / "work"
+            work.mkdir()
+            rgit(work, "init", "-b", "codex/sample")
+            rgit(work, "config", "user.name", "Test")
+            rgit(work, "config", "user.email", "test@example.com")
+            (work / "a.txt").write_text("v1\n", encoding="utf-8")
+            (work / "r.txt").write_text("base\n", encoding="utf-8")
+            rgit(work, "add", "a.txt", "r.txt")
+            rgit(work, "commit", "-m", "init")
+            src_head = rgit(work, "rev-parse", "HEAD")
+
+            # Remote advances one fast-forward commit r1 touching only r.txt
+            pub = root / "pub"
+            subprocess.run(["git", "clone", str(work), str(pub)], check=True, capture_output=True)
+            rgit(pub, "config", "user.name", "RemoteBot")
+            rgit(pub, "config", "user.email", "bot@example.com")
+            prev_pub = rgit(pub, "rev-parse", "HEAD")
+            (pub / "r.txt").write_text("remote-v2\n", encoding="utf-8")
+            rgit(pub, "add", "r.txt")
+            rgit(pub, "commit", "-m", "remote advance")
+            rgit(pub, "push", str(remote), "HEAD:refs/heads/codex/sample")
+            new_base = rgit(pub, "rev-parse", "HEAD")
+            rgit(work, "fetch", str(remote), new_base)
+
+            # Local makes two commits: one touching a.txt, one syncing r.txt
+            (work / "a.txt").write_text("v2\n", encoding="utf-8")
+            rgit(work, "add", "a.txt")
+            rgit(work, "commit", "-m", "local code change")
+            (work / "r.txt").write_text("remote-v2\n", encoding="utf-8")
+            rgit(work, "add", "r.txt")
+            rgit(work, "commit", "-m", "sync r.txt")
+            local_head = rgit(work, "rev-parse", "HEAD")
+            local_tree = rgit(work, "rev-parse", "HEAD^{tree}")
+
+            self.assertTrue(publication._remote_ff_absorbed(work, prev_pub, new_base, local_head))
+            state = {"publishedOid": prev_pub, "sourceHead": src_head}
+            receipt = {}
+            with patch.object(publication, "_save_state"):
+                cand = publication._create_or_reuse_projection(
+                    work, "codex/sample", new_base, local_head, local_tree, state, receipt
+                )
+            self.assertEqual(receipt["projectionMode"], "commit-chain-1to1")
+            self.assertEqual(receipt["projectedCommitCount"], 1)
+            self.assertEqual(rgit(work, "rev-parse", f"{cand}^{{tree}}"), local_tree)
+            self.assertEqual(rgit(work, "rev-parse", f"{cand}^"), new_base)
+
+    def test_verify_github_api_403_ratelimit_falls_back_without_retry(self):
+        import hashlib
+        import io
+        import urllib.error
+
+        tree_sha = "c" * 40
+        sample_bytes = b"print('ok')\n"
+        blob_sha = hashlib.sha1(f"blob {len(sample_bytes)}\0".encode() + sample_bytes).hexdigest()
+        err = urllib.error.HTTPError(
+            "https://api.github.com/...", 403, "rate limit exceeded",
+            hdrs={"X-RateLimit-Remaining": "0"}, fp=io.BytesIO(b"rate limit exceeded"),
+        )
+        with patch.object(publication, "_github_get_json", side_effect=err) as get_json, \
+                patch.object(publication.time, "sleep") as sleeper, \
+                patch.object(publication, "remote_oid", return_value=HEAD), \
+                patch.object(publication, "_github_get_bytes", side_effect=[
+                    f"From {HEAD} Mon Sep 17 00:00:00 2001\n".encode(),
+                    sample_bytes,
+                ]), \
+                patch.object(publication, "git_text", side_effect=[tree_sha, blob_sha]):
+            res = publication.verify_github_api(
+                Path("."), TARGET, "codex/sample", HEAD, ["scripts/sample.py"])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["verificationMethod"], "github-raw-and-ls-remote-rate-limit-fallback")
+        self.assertEqual(get_json.call_count, 1)
+        sleeper.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
