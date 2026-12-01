@@ -339,17 +339,26 @@ TRIGGERS = [
     {
         "id": "devin-dispatch",
         "match": ["devin dispatch", "devin_dispatch", "devin offload",
-                  "paste_devin", "devin brief", "devin queue", "데빈"],
+                  "paste_devin", "devin brief", "devin queue", "데빈 지시",
+                  "devin에게", "코덱스 데빈 지휘"],
         "calls": [
-            ("powershell -NoProfile -ExecutionPolicy Bypass -File "
-             "C:\\Users\\nninn\\grokbot-tools\\devin-dispatch\\"
-             "devin_dispatch.ps1 -Brief <path>", "ps1",
-             "Devin 지시서 큐 등록 (동시 최대 4)"),
-            ("$demo1-devin-directive-loop", "skill",
-             "Devin 보고 회신 루프"),
+            ("python -B scripts/devin_runner.py dispatch <brief-path>", "script",
+             "관리형 큐에 지시서를 등록하고 정확한 Sub ID를 받는다."),
+            ("python -B scripts/devin_runner.py result <sub-run-id>", "script",
+             "같은 실행의 접수, 시작, 종료, 인수 상태를 읽는다."),
         ],
         "routerBeat": [],
-        "why": "Devin offload/queue ask는 devin_dispatch.ps1이 정답",
+        "why": "Codex가 Devin Sub를 통해 작업과 결과를 같은 실행 ID로 추적한다.",
+    },
+    {
+        "id": "devin-result",
+        "match": ["devin result", "devin completion result", "데빈 완료 결과", "데빈 실행 결과"],
+        "calls": [
+            ("python -B scripts/devin_runner.py result <sub-run-id>", "script",
+             "이미 등록된 실행 ID의 상태와 결과를 읽는다."),
+        ],
+        "routerBeat": [],
+        "why": "완료 확인은 접수 단계와 분리해 같은 실행 ID를 조회한다.",
     },
     {
         "id": "meta-display-restart",

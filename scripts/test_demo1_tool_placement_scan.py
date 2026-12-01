@@ -99,6 +99,25 @@ class ToolPlacementScanTest(unittest.TestCase):
         self.assertTrue(any("agent_git_vibe_commit" in c
                             for c in calls(out)))
 
+    def test_devin_offload_points_to_the_managed_dispatch_and_exact_result(self):
+        code, out = scan("devin dispatch PASTE_DEVIN brief", "--skip-state", root=ROOT)
+        self.assertEqual(code, 0, out)
+        devin = [row for row in placements(out) if row["id"] == "devin-dispatch"]
+        self.assertEqual([row["call"] for row in devin], [
+            "python -B scripts/devin_runner.py dispatch <brief-path>",
+            "python -B scripts/devin_runner.py result <sub-run-id>",
+        ])
+        self.assertTrue(all(row["existing"] for row in devin))
+
+    def test_devin_result_requests_never_suggest_a_submission(self):
+        for ask in ("devin result brief-aaaaaaaaaaaaaaaaaaaaaaaa", "데빈 완료 결과 확인"):
+            with self.subTest(ask=ask):
+                code, out = scan(ask, "--skip-state", root=ROOT)
+                self.assertEqual(code, 0, out)
+                self.assertEqual(ids(out)[0], "devin-result")
+                self.assertEqual(calls(out)[0], "python -B scripts/devin_runner.py result <sub-run-id>")
+                self.assertFalse(any("devin_runner.py dispatch" in call for call in calls(out)))
+
     def test_zombie_journal_not_safe_cleanup(self):
         code, out = scan("zombie journal cleanup", "--skip-state",
                          root=ROOT)
@@ -154,13 +173,20 @@ class ToolPlacementScanTest(unittest.TestCase):
                         root=ROOT)
         self.assertEqual(code, 0, out)
         router = out.get("router") or {}
-        if router.get("status") == "ok":
+        if not (ROOT / ".agents/skills-intent-index.yaml").is_file():
+            self.assertEqual(router["status"], "error")
+            self.assertIn("skills-intent-index.yaml", router["reason"])
+        elif not (ROOT / ".agents/skills/demo1-meta-display-simple-caption/SKILL.md").is_file():
+            self.assertEqual(router["status"], "error")
+            self.assertEqual(router["reason"], "skill-folder-missing")
+            self.assertEqual(router["resolve"]["primary"], "demo1-meta-display-simple-caption")
+            self.assertIn(router["resolve"]["primary"], router["resolve"]["missing"])
+        else:
+            self.assertEqual(router["status"], "ok")
             self.assertIn("primary", router["resolve"])
             for row in out.get("misroutes") or []:
                 self.assertIn("useInstead", row)
                 self.assertIn("routerPrimary", row)
-        else:
-            self.assertEqual(router.get("status"), "unavailable")
 
     def test_list_triggers(self):
         code, out = run("list-triggers")
@@ -178,12 +204,21 @@ class ToolPlacementScanTest(unittest.TestCase):
         self.assertTrue(out["advisoryOnly"])
 
     def test_never_mutates(self):
-        # scan은 읽기 전용 — 출력에 변경/실행 액션이 없고 호출 문자열만 있다
-        code, out = scan("commit dirty", "--skip-state", root=ROOT)
-        self.assertEqual(code, 0, out)
-        self.assertTrue(all(p["existing"] for p in placements(out)))
-        self.assertIsNone(out.get("applied"))
-        self.assertIsNone(out.get("executed"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            command = root / "scripts/conditional_local_git.py"
+            command.parent.mkdir()
+            marker = root / "command-executed"
+            command.write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()\n",
+                               encoding="utf-8")
+            code, out = scan("commit dirty", "--skip-state", root=root)
+            self.assertEqual(code, 0, out)
+            flags = [p["existing"] for p in placements(out) if p["id"] == "conditional-git"]
+            self.assertIn(True, flags, out)
+            self.assertIn(False, flags, out)
+            self.assertFalse(marker.exists())
+            self.assertIsNone(out.get("applied"))
+            self.assertIsNone(out.get("executed"))
 
 
 if __name__ == "__main__":

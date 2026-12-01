@@ -32,16 +32,37 @@ function Write-DevReload([string]$Message) {
 function Save-DevReloadState([hashtable]$Data) {
     $Data['updatedAt'] = (Get-Date).ToString('o')
     $Data['pid'] = $PID
+    $Data['restartEpisodeId'] = $script:RestartEpisodeId
+    $Data['restartFailures'] = $script:RestartFailures
+    $Data['restartExhausted'] = $script:RestartExhausted
     [IO.File]::WriteAllText($script:StateFile, ($Data | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding $false))
 }
 
 $script:Pending = New-Object 'System.Collections.Generic.HashSet[string]'
 $script:LastRestartUtc = [datetime]::MinValue
 $script:FailStreak = 0
+$script:RestartEpisodeId = 'watch-' + [guid]::NewGuid().ToString('N')
+$script:RestartFailures = 0
+$script:RestartExhausted = $false
 $script:LastEventUtc = [datetime]::MinValue
 # Launcher refusal reasons that mean another runtime owns the lifecycle. These
 # defer the restart instead of burning the fail streak on a doomed retry loop.
 $script:DeferredRestartReasons = @('meta-display-wear-runtime-protected', 'launcher-already-running', 'live-test-window-active')
+
+# Only an explicit request or a verified new cause can replenish the budget.
+# A repeated file event never calls this function or changes the episode ID.
+function Reset-DevRestartEpisode {
+    param(
+        [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z0-9_.:-]{1,80}$')][string]$EpisodeId,
+        [Parameter(Mandatory)][ValidateSet('explicit-request', 'verified-new-cause')][string]$Reason
+    )
+    if ($EpisodeId -ceq $script:RestartEpisodeId) { return $false }
+    $script:RestartEpisodeId = $EpisodeId
+    $script:RestartFailures = 0
+    $script:RestartExhausted = $false
+    Write-DevReload ("restart episode opened ({0}) reason={1}" -f $EpisodeId, $Reason)
+    return $true
+}
 
 function Test-IgnoredPath([string]$Path) {
     if ([string]::IsNullOrWhiteSpace($Path)) { return $true }
@@ -158,6 +179,7 @@ function Test-DevWearRuntime {
 }
 
 function Get-DevLatestLauncherReason {
+    param([string]$Caller = '', [datetime]$StartedAtUtc = [datetime]::MinValue)
     # The launcher writes var/rag-launcher/<run>/result.json with stage/reason on
     # every attempt. Attach the freshest reason (a restart just ran) so a refused
     # exit code carries its real cause instead of an opaque exit number.
@@ -165,10 +187,15 @@ function Get-DevLatestLauncherReason {
         $base = Join-Path $script:RagRoot 'var\rag-launcher'
         if (-not (Test-Path -LiteralPath $base -PathType Container)) { return $null }
         $latest = @(Get-ChildItem -LiteralPath $base -Filter 'result.json' -Recurse -ErrorAction SilentlyContinue |
-            Where-Object { $_.LastWriteTime -gt (Get-Date).AddMinutes(-2) } |
-            Sort-Object LastWriteTime -Descending | Select-Object -First 1)
-        if ($latest.Count -eq 0) { return $null }
-        return (Get-Content -LiteralPath $latest[0].FullName -Raw -Encoding UTF8 | ConvertFrom-Json)
+            Where-Object { $_.LastWriteTime -gt (Get-Date).AddMinutes(-2) -and $_.LastWriteTimeUtc -ge $StartedAtUtc } |
+            Sort-Object LastWriteTime -Descending)
+        foreach ($file in $latest) {
+            try { $info = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 | ConvertFrom-Json }
+            catch { continue }
+            if ($Caller -and [string](Get-AwxObjectProperty $info 'caller') -cne $Caller) { continue }
+            return $info
+        }
+        return $null
     } catch { return $null }
 }
 
@@ -176,19 +203,36 @@ function Invoke-DevSpringRestart {
     Write-DevReload 'Spring restart → start_rag_stack -MetaDisplay -ForceRestart'
     $env:AWX_RAG_NO_PAUSE = '1'
     $stack = Join-Path $PSScriptRoot 'start_rag_stack.ps1'
-    $p = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
+    $restartCaller = 'devwatch-' + [guid]::NewGuid().ToString('N')
+    $restartStartedAtUtc = [datetime]::UtcNow
+    $priorCaller = $env:AWX_CALLER
+    try {
+        $env:AWX_CALLER = $restartCaller
+        $p = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
         -ArgumentList @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',$stack,'-MetaDisplay','-ForceRestart') `
         -WorkingDirectory $script:RagRoot -PassThru -NoNewWindow `
         -RedirectStandardOutput (Join-Path $script:LogDir 'last-restart.out.log') `
         -RedirectStandardError (Join-Path $script:LogDir 'last-restart.err.log')
+    } finally { $env:AWX_CALLER = $priorCaller }
     if ($p -is [System.Diagnostics.Process]) { $p | Wait-Process }
     if ($p.ExitCode -ne 0) {
-        $info = Get-DevLatestLauncherReason
+        $info = Get-DevLatestLauncherReason -Caller $restartCaller -StartedAtUtc $restartStartedAtUtc
         $detail = ''
         if ($null -ne $info -and -not [string]::IsNullOrWhiteSpace([string](Get-AwxObjectProperty $info 'reason'))) {
             $detail = " reason=$($info.reason) stage=$($info.stage)"
         }
-        throw "spring-restart-failed exit=$($p.ExitCode)$detail"
+        $fault = [InvalidOperationException]::new("spring-restart-failed exit=$($p.ExitCode)$detail")
+        # Count only this invocation's receipt after the owned stop boundary.
+        # A build, refusal, missing receipt or another caller is not a restart.
+        $stopObserved = $false
+        if ($null -ne $info -and [string](Get-AwxObjectProperty $info 'caller') -ceq $restartCaller) {
+            $stopObserved = @((Get-AwxObjectProperty $info 'phaseTimings') | Where-Object {
+                (Get-AwxObjectProperty $_ 'phase') -eq 'owned-runtime-stop' -and
+                (Get-AwxObjectProperty $_ 'status') -eq 'PASS'
+            }).Count -gt 0
+        }
+        $fault.Data['restartAttempted'] = $stopObserved
+        throw $fault
     }
 }
 
@@ -213,14 +257,22 @@ function Invoke-DevReloadCycle([string[]]$Paths) {
         Save-DevReloadState @{ lastTier = 'STATIC'; status = 'static-only'; sample = $sample }
         return
     }
+    if ($script:RestartExhausted) {
+        Write-DevReload ("RESTART_EXHAUSTED episode={0}; awaiting explicit request or verified new cause" -f $script:RestartEpisodeId)
+        Save-DevReloadState @{ lastTier = 'SPRING'; status = 'restart-exhausted'; reason = 'RESTART_EXHAUSTED'; sample = $sample }
+        return
+    }
     $since = ([datetime]::UtcNow - $script:LastRestartUtc).TotalSeconds
     if ($script:LastRestartUtc -ne [datetime]::MinValue -and $since -lt $RestartCooldownSeconds) {
-        Write-DevReload ("cooldown skip ({0:N0}s < {1}s) :: {2}" -f $since, $RestartCooldownSeconds, $sample)
-        Save-DevReloadState @{ lastTier = 'SPRING'; status = 'cooldown-skip'; sample = $sample }
+        foreach ($path in $Paths) { [void]$script:Pending.Add($path) }
+        if ($script:LastEventUtc -eq [datetime]::MinValue) { $script:LastEventUtc = [datetime]::UtcNow }
+        Write-DevReload ("cooldown deferred ({0:N0}s < {1}s) :: {2}" -f $since, $RestartCooldownSeconds, $sample)
+        Save-DevReloadState @{ lastTier = 'SPRING'; status = 'cooldown-deferred'; sample = $sample }
         return
     }
     Write-DevReload "source changed → rebuild → Spring restart :: $sample"
     Save-DevReloadState @{ lastTier = 'SPRING'; status = 'running'; sample = $sample }
+    $restartCompleted = $false
     try {
         if (Test-RagLiveTestWindow) {
             Write-DevReload 'live test window active → rebuild+restart deferred (live-test-window-active)'
@@ -236,6 +288,7 @@ function Invoke-DevReloadCycle([string[]]$Paths) {
         # the verification output above; the launcher owns stop/build/start.
         Invoke-DevCompile
         Invoke-DevSpringRestart
+        $restartCompleted = $true
         $ready = $false
         for ($i = 0; $i -lt 90; $i++) {
             Start-Sleep -Seconds 2
@@ -244,6 +297,7 @@ function Invoke-DevReloadCycle([string[]]$Paths) {
         if (-not $ready) { throw 'socket-not-ready-after-restart' }
         $script:LastRestartUtc = [datetime]::UtcNow
         $script:FailStreak = 0
+        $script:RestartFailures = 0
         Write-DevReload 'socket ready → client reconnected (display-conversate auto RECONNECTING)'
         Save-DevReloadState @{ lastTier = 'SPRING'; status = 'ready'; sample = $sample }
     } catch {
@@ -258,12 +312,16 @@ function Invoke-DevReloadCycle([string[]]$Paths) {
             return
         }
         $script:FailStreak++
+        if ($restartCompleted -or $_.Exception.Data['restartAttempted'] -eq $true) {
+            $script:RestartFailures++
+            if ($script:RestartFailures -ge 3) { $script:RestartExhausted = $true }
+        }
         Write-DevReload ("FAILED: {0} (failStreak={1})" -f $message, $script:FailStreak)
-        Save-DevReloadState @{ lastTier = 'SPRING'; status = 'failed'; error = $message }
-        if ($script:FailStreak -ge 3) {
-            Write-DevReload 'fail streak >= 3 — pause 5 minutes'
-            Start-Sleep -Seconds 300
-            $script:FailStreak = 0
+        if ($script:RestartExhausted) {
+            Write-DevReload ("RESTART_EXHAUSTED episode={0} restartFailures={1}" -f $script:RestartEpisodeId, $script:RestartFailures)
+            Save-DevReloadState @{ lastTier = 'SPRING'; status = 'restart-exhausted'; reason = 'RESTART_EXHAUSTED'; error = $message }
+        } else {
+            Save-DevReloadState @{ lastTier = 'SPRING'; status = 'failed'; error = $message }
         }
     }
 }
@@ -327,7 +385,12 @@ function Invoke-DevReloadWatch {
             }
             if ($script:Pending.Count -gt 0 -and $script:LastEventUtc -ne [datetime]::MinValue) {
                 $idleMs = ([datetime]::UtcNow - $script:LastEventUtc).TotalMilliseconds
-                if ($idleMs -ge $DebounceMs) {
+                # Leave Spring changes queued until both debounce and cooldown
+                # expire; the last edit must not depend on a future file event.
+                $coolingDown = $script:LastRestartUtc -ne [datetime]::MinValue -and
+                    ([datetime]::UtcNow - $script:LastRestartUtc).TotalSeconds -lt $RestartCooldownSeconds
+                if ($idleMs -ge $DebounceMs -and
+                    (-not $coolingDown -or (Get-ReloadTier @($script:Pending)) -ne 'SPRING')) {
                     $batch = @($script:Pending)
                     $script:Pending.Clear()
                     $script:LastEventUtc = [datetime]::MinValue

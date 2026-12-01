@@ -268,7 +268,7 @@ function Get-FeedbackRecordId {
     $file = if ($Record.file) { [string]$Record.file } else { '' }
     $note = if ($Record.note) { [string]$Record.note } else { '' }
     $action = if ($Record.action) { [string]$Record.action } else { '' }
-    return ('fallback::{0}' -f (Get-AwxSha256Prefix -Text (('{0}|{1}|{2}|{3}|{4}' -f $source, $owner, $file, $note, $action)))
+    return ('fallback::{0}' -f (Get-AwxSha256Prefix -Text (('{0}|{1}|{2}|{3}|{4}' -f $source, $owner, $file, $note, $action))))
 }
 
 function Get-FeedbackDateValue {
@@ -659,7 +659,6 @@ $routes = @(
     @{ Group = 'trace'; Name = 'trace_memory_self_probe_dropped_breadcrumb'; Route = '/api/diagnostics/trace/memory/self-probe?scenario=synthetic_dropped_breadcrumb' }
     @{ Group = 'runtime'; Name = 'runtime'; Route = '/api/diagnostics/runtime' }
     @{ Group = 'runtime'; Name = 'debug'; Route = '/api/diagnostics/debug' }
-    @{ Group = 'runtime'; Name = 'debug_classpath'; Route = '/api/diagnostics/debug/classpath' }
     @{ Group = 'runtime'; Name = 'debug_events'; Route = '/api/diagnostics/debug/events?limit=40' }
     @{ Group = 'runtime'; Name = 'debug_fingerprints'; Route = '/api/diagnostics/debug/fingerprints?limit=40' }
     @{ Group = 'runtime'; Name = 'ablation'; Route = '/api/debug/ablation' }
@@ -1335,7 +1334,7 @@ $nextActions = @(
     ("generated: {0}" -f (Get-Date -Format o)),
     '',
     ('1) route_failure_count={0}' -f $failProbeCount),
-    ('2) server_offline_like={0}' -f ($(if ($failProbeCount -eq $probeResults.Count) { 'yes' } else { 'no' })),
+    ('2) server_offline_like={0}' -f ($(if ($failProbeCount -eq $probeResults.Count) { 'yes' } else { 'no' }))),
     ('3) required_run = rerun_after-start' )
 )
 if ($emptyFileNames.Count -gt 0) {

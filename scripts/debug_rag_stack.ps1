@@ -99,6 +99,102 @@ function Add-DebugNote {
     $script:Report.notes += $Note
 }
 
+# --- LIFO compensating-transaction rollback ---------------------------------
+# Mutating scopes push compensating actions onto $script:DebugTxStack and pass
+# their start depth to Close-DebugTx, which unwinds strictly newest-first.
+# Each entry runs at most once: 'done' is set before invocation, so a faulting
+# step is logged and skipped rather than re-run, and the unwind always
+# completes. Mode: 'always' runs on commit AND rollback (env restore, stream
+# dispose); 'onFailure' runs only when the scope is rolled back (partial temp
+# files, state preimage restore, bound listeners). Rollback never kills a
+# runtime or touches a port this script does not own; port coverage is the
+# caller's own listener/socket handles.
+$script:DebugTxStack = New-Object 'System.Collections.Generic.List[object]'
+
+function Get-DebugTxDepth {
+    return $script:DebugTxStack.Count
+}
+
+function Push-DebugTxCompensation {
+    param([string]$Label, [scriptblock]$Action, [ValidateSet('onFailure','always')][string]$Mode = 'onFailure')
+    $entry = [pscustomobject]@{ label = [string]$Label; action = $Action; mode = [string]$Mode; done = $false }
+    $script:DebugTxStack.Add($entry)
+    return $entry
+}
+
+function Invoke-DebugTxStep {
+    param([object]$Entry, [string]$Reason)
+    if ($null -eq $Entry -or [bool]$Entry.done) { return $false }
+    $Entry.done = $true
+    try {
+        & $Entry.action
+        Write-DebugStage 'TX' 'STEP' ("mode={0} label={1} reason={2}" -f $Entry.mode, $Entry.label, $Reason)
+    } catch {
+        Write-DebugStage 'TX' 'STEP-WARN' ("mode={0} label={1} reason={2} error={3}" -f $Entry.mode, $Entry.label, $Reason, $_.Exception.Message)
+    }
+    return $true
+}
+
+function Close-DebugTx {
+    # Unwind entries above $Mark, newest first (LIFO). On success only 'always'
+    # steps run ('onFailure' steps are dropped); on failure every remaining
+    # step runs. Popped/done entries never re-run, so repeat calls are no-ops.
+    param([int]$Mark, [bool]$Success, [string]$Reason = 'scope-close')
+    while ($script:DebugTxStack.Count -gt $Mark) {
+        $i = $script:DebugTxStack.Count - 1
+        $entry = $script:DebugTxStack[$i]
+        $script:DebugTxStack.RemoveAt($i)
+        if ($Success -and $entry.mode -ne 'always') { continue }
+        [void](Invoke-DebugTxStep -Entry $entry -Reason $Reason)
+    }
+}
+
+function Open-DebugSharedRead {
+    # Read handle tolerant of a live writer: FileShare.ReadWrite both accepts
+    # the writer's granted share and grants write-share back, so a runtime or
+    # watch process holding the file open for append never faults the read.
+    param([string]$Path)
+    return [IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+}
+
+function Read-DebugSharedText {
+    param([string]$Path)
+    $fs = $null; $reader = $null
+    try {
+        $fs = Open-DebugSharedRead -Path $Path
+        $reader = [IO.StreamReader]::new($fs, [Text.Encoding]::UTF8, $true)
+        return $reader.ReadToEnd()
+    } finally {
+        if ($null -ne $reader) { $reader.Dispose() }
+        if ($null -ne $fs) { $fs.Dispose() }
+    }
+}
+
+function Get-DebugSharedTailLines {
+    # Last $Count raw lines of a possibly writer-held file; no timestamp filter.
+    param([string]$Path, [int]$Count)
+    $lines = New-Object 'System.Collections.Generic.List[string]'
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return @() }
+    $fs = $null; $reader = $null
+    try {
+        $fs = Open-DebugSharedRead -Path $Path
+        $start = [Math]::Max([int64]0, $fs.Length - [int64]$script:DebugLogWindowMaxBytes)
+        if ($start -gt 0) { [void]$fs.Seek($start, [IO.SeekOrigin]::Begin) }
+        $reader = [IO.StreamReader]::new($fs, [Text.Encoding]::UTF8, $true, 4096, $true)
+        if ($start -gt 0) { [void]$reader.ReadLine() }
+        while (($line = $reader.ReadLine()) -ne $null) {
+            $lines.Add($line)
+            if ($lines.Count -gt $Count) { $lines.RemoveAt(0) }
+        }
+    } catch {
+        return @()
+    } finally {
+        if ($null -ne $reader) { $reader.Dispose() }
+        if ($null -ne $fs) { $fs.Dispose() }
+    }
+    return @($lines)
+}
+
 function Get-DebugProcessFlags {
     # Safe fields only from the live command line; the raw cmdline is never printed.
     param([int]$ProcessId)
@@ -204,9 +300,22 @@ function Get-DebugWatchStateAssessment {
             try {
                 $statePath = Join-Path $script:RagRoot 'var\dev-reload\watch.state.json'
                 if (Test-Path -LiteralPath $statePath -PathType Leaf) {
-                    $raw = [IO.File]::ReadAllText($statePath)
+                    $raw = Read-DebugSharedText -Path $statePath
                     $fixed = [regex]::Replace($raw, '"status"\s*:\s*"running"', '"status":"stopped"', 1)
-                    if ($fixed -ne $raw) { [IO.File]::WriteAllText($statePath, $fixed, [Text.UTF8Encoding]::new($false)) }
+                    if ($fixed -ne $raw) {
+                        $wTxMark = Get-DebugTxDepth
+                        $statePath2 = $statePath; $raw2 = $raw
+                        [void](Push-DebugTxCompensation -Label 'watch-state-preimage' -Mode 'onFailure' -Action {
+                            [IO.File]::WriteAllText($statePath2, $raw2, [Text.UTF8Encoding]::new($false))
+                        }.GetNewClosure())
+                        $wOk = $false
+                        try {
+                            [IO.File]::WriteAllText($statePath, $fixed, [Text.UTF8Encoding]::new($false))
+                            $wOk = $true
+                        } finally {
+                            Close-DebugTx -Mark $wTxMark -Success $wOk -Reason 'watch-state-fix'
+                        }
+                    }
                 }
                 $State.status = 'stopped'
             } catch { }
@@ -231,7 +340,7 @@ function Get-DebugWatcherRows {
         watchers = @($rows)
         state = $state
         watchState = (Get-DebugWatchStateAssessment -State $state)
-        logTail = @(Get-Content -LiteralPath (Join-Path $script:RagRoot 'var\dev-reload\dev-reload.log') -Tail 6 -ErrorAction SilentlyContinue)
+        logTail = @(Get-DebugSharedTailLines -Path (Join-Path $script:RagRoot 'var\dev-reload\dev-reload.log') -Count 6)
     }
 }
 
@@ -540,12 +649,17 @@ function Invoke-DebugChildScript {
     param([string]$ScriptPath, [string[]]$ArgList, [hashtable]$EnvSet = @{})
     $base = Join-Path $script:DebugDir ("{0}-{1}-child-{2}" -f $script:DbgRole, $script:RunStamp, [IO.Path]::GetFileNameWithoutExtension($ScriptPath))
     $outFile = "$base.out.log"; $errFile = "$base.err.log"
-    $saved = @{}
-    foreach ($k in $EnvSet.Keys) {
-        $saved[$k] = [Environment]::GetEnvironmentVariable($k)
-        [Environment]::SetEnvironmentVariable($k, [string]$EnvSet[$k])
-    }
+    $envTxMark = Get-DebugTxDepth
+    $envTxOk = $false
     try {
+        foreach ($k in $EnvSet.Keys) {
+            $k2 = [string]$k
+            $v2 = [Environment]::GetEnvironmentVariable($k2)
+            [Environment]::SetEnvironmentVariable($k2, [string]$EnvSet[$k2])
+            [void](Push-DebugTxCompensation -Label ('env-restore:' + $k2) -Mode 'always' -Action {
+                [Environment]::SetEnvironmentVariable($k2, $v2)
+            }.GetNewClosure())
+        }
         $argsLine = '-NoLogo -NoProfile -File "{0}" {1}' -f $ScriptPath, ($ArgList -join ' ')
         $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argsLine -NoNewWindow -PassThru `
             -RedirectStandardOutput $outFile -RedirectStandardError $errFile
@@ -553,8 +667,9 @@ function Invoke-DebugChildScript {
         $p.WaitForExit()
         $p.Refresh()
         $code = [int]$p.ExitCode
+        $envTxOk = $true
     } finally {
-        foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }
+        Close-DebugTx -Mark $envTxMark -Success $envTxOk -Reason 'child-script-env'
     }
     foreach ($f in @($outFile, $errFile)) {
         if (Test-Path -LiteralPath $f -PathType Leaf) {
@@ -643,7 +758,7 @@ function Invoke-DebugStart {
     if ($runtimes.Count -gt 0 -and $applied.Count -eq 0) { $applied = @($runtimes[0].loggingLevels) }
     $logInfo = if ($runtimes.Count -gt 0) { Get-DebugLogPath -RuntimeRow $runtimes[0] } else { $null }
     if ($null -ne $logInfo -and (Test-Path -LiteralPath $logInfo.path -PathType Leaf)) {
-        $debugObserved = @(Select-String -LiteralPath $logInfo.path -Pattern ' DEBUG ' -ErrorAction SilentlyContinue | Select-Object -First 1).Count
+        $debugObserved = @(@(Get-DebugLogWindow -LogPath $logInfo.path) | Where-Object { $_ -match ' DEBUG ' } | Select-Object -First 1).Count
         Write-DebugStage 'START' 'LOG' "out-log=$($logInfo.path) source=$($logInfo.source)"
     }
     $script:Report.runtimes = @($runtimes)
@@ -945,10 +1060,18 @@ function Invoke-DebugVerifyCompile {
     }
     $base = Join-Path $script:DebugDir ("{0}-{1}-verify-compile" -f $script:DbgRole, $script:RunStamp)
     $outLog = "$base.out.log"; $errLog = "$base.err.log"
-    Write-DebugStage 'VERIFY' 'RUN' 'compile: cmd /c gradlew.bat compileJava processResources -x test --console=plain'
-    $proc = Start-Process -FilePath 'cmd.exe' -ArgumentList '/d', '/c', 'gradlew.bat compileJava processResources -x test --console=plain' `
+    # Diagnostic builds use their own project cache and never write to a runtime's classpath.
+    $buildDir = Join-Path $script:DebugDir ('verify-compile\' + $script:DbgRole)
+    $projectCache = Join-Path $buildDir 'project-cache'
+    $outputRoot = Join-Path $buildDir 'outputs'
+    $buildHost = 'desktop-debug-verify-' + $script:DbgRole
+    $command = 'gradlew.bat compileJava processResources -x test --console=plain --project-cache-dir "{0}" -Pawx.splitBuildOutputs=true -Pawx.buildHostId={1} "-Pawx.buildRootDir={2}"' -f $projectCache, $buildHost, $outputRoot
+    Write-DebugStage 'VERIFY' 'RUN' "compile: cmd /c $command"
+    $proc = Start-Process -FilePath 'cmd.exe' -ArgumentList '/d', '/c', $command `
         -WorkingDirectory $script:RagRoot -NoNewWindow -PassThru `
         -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+    # Keep the handle so Windows PowerShell can read the exit code of a fast child.
+    $null = $proc.Handle
     $finished = $proc.WaitForExit(300000)
     if (-not $finished) {
         try { & taskkill /PID $proc.Id /T /F | Out-Null } catch { }
@@ -965,7 +1088,7 @@ function Invoke-DebugVerifyCompile {
     Set-DebugCheckVerdict $row 'fail'; $row.status = 'failed'
     $text = ''
     foreach ($f in @($outLog, $errLog)) {
-        if (Test-Path -LiteralPath $f -PathType Leaf) { $text += "`n" + (Get-Content -LiteralPath $f -Raw -Encoding UTF8 -ErrorAction SilentlyContinue) }
+        if (Test-Path -LiteralPath $f -PathType Leaf) { try { $text += "`n" + (Read-DebugSharedText -Path $f) } catch { } }
     }
     $firstError = ''
     foreach ($pat in @('Execution failed for task[^\r\n]*', 'error: cannot find symbol', 'package [\w.]+ does not exist', 'error: incompatible types', 'error: illegal start', 'duplicate class', 'Could not resolve', 'symbol:\s+\S+', '\d+\s+errors?')) {
@@ -1247,6 +1370,11 @@ function Invoke-DebugTail {
     $histN = if ($script:DbgStageContext -gt 0) { [int]$script:DbgStageContext } else { [Math]::Max(0, [int]$script:DbgHistoryLines) }
     Write-DebugStage 'TAIL' 'INFO' "log=$log source=$($logInfo.source) seconds=$($script:DbgTailSeconds) maxLines=$($script:DbgMaxTailLines) history=$histN pattern='$($script:DbgPattern)'"
     $tailFile = Join-Path $script:DebugDir ("{0}-{1}-tail.log" -f $script:DbgRole, $script:RunStamp)
+    $tailTxMark = Get-DebugTxDepth
+    $tailFile2 = $tailFile
+    [void](Push-DebugTxCompensation -Label 'tail-partial-file' -Mode 'onFailure' -Action {
+        if (Test-Path -LiteralPath $tailFile2 -PathType Leaf) { Remove-Item -LiteralPath $tailFile2 -Force -ErrorAction SilentlyContinue }
+    }.GetNewClosure())
     $historyHits = @()
     if ($histN -gt 0) {
         $window = @(Get-DebugLogWindow -LogPath $log)
@@ -1286,6 +1414,7 @@ function Invoke-DebugTail {
     }
     $script:Report.status = 'tail-complete'; $script:Report.ok = $true
     $script:Report.tail = [ordered]@{ history = $histCount; captured = $captured }
+    Close-DebugTx -Mark $tailTxMark -Success $true -Reason 'tail-committed'
     return 0
 }
 
@@ -1304,9 +1433,15 @@ function Invoke-DebugThreads {
     }
     $procId = [int]$runtimes[0].processId
     $out = Join-Path $script:DebugDir ("threads-{0}-{1}.txt" -f $script:DbgRole, $script:RunStamp)
+    $threadsTxMark = Get-DebugTxDepth
+    $out2 = $out
+    [void](Push-DebugTxCompensation -Label 'threads-partial-file' -Mode 'onFailure' -Action {
+        if (Test-Path -LiteralPath $out2 -PathType Leaf) { Remove-Item -LiteralPath $out2 -Force -ErrorAction SilentlyContinue }
+    }.GetNewClosure())
     Write-DebugStage 'THREADS' 'RUN' "jcmd $procId Thread.print -> $out"
     & $jcmd.Source $procId 'Thread.print' 2>&1 | Out-File -LiteralPath $out -Encoding UTF8
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $out -PathType Leaf)) {
+        Close-DebugTx -Mark $threadsTxMark -Success $false -Reason 'jcmd-failed'
         Write-DebugStage 'THREADS' 'FAILED' "jcmd exit=$LASTEXITCODE"
         $script:Report.status = 'jcmd-failed'
         return 1
@@ -1318,6 +1453,7 @@ function Invoke-DebugThreads {
     Write-DebugStage 'THREADS' 'OK' "captured pid=$procId bytes=$size blocked=$blocked deadlock=$deadlock file=$out"
     $script:Report.status = 'threads-captured'; $script:Report.ok = $true
     $script:Report.threads = [ordered]@{ blocked = $blocked; deadlock = $deadlock; file = $out }
+    Close-DebugTx -Mark $threadsTxMark -Success $true -Reason 'threads-committed'
     return 0
 }
 
@@ -1500,9 +1636,13 @@ function Invoke-DebugEntry {
             [Console]::Out.Write([Environment]::NewLine)
         }
         Invoke-DebugRetention
+        Close-DebugTx -Mark 0 -Success $true -Reason 'entry-complete'
         Write-DebugStage 'RESULT' 'EXIT' "code=$code"
         return $code
     } catch {
+        # Safety net: a fatal mid-action unwind runs every compensating step a
+        # scope left behind (partial files, state preimages, env restores).
+        try { Close-DebugTx -Mark 0 -Success $false -Reason 'entry-fatal' } catch { }
         $reason = $_.Exception.Message
         $where = ($_.ScriptStackTrace -split "`n" | Select-Object -First 1)
         Write-DebugStage 'FATAL' 'FAILED' "reason=$reason at=$where"

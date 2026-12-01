@@ -2,6 +2,7 @@
 """Synthetic fixtures for devin_brief_lint. Stdlib only."""
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import unittest
@@ -159,6 +160,9 @@ class BriefLintTests(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         docs = (root / "docs/security/VIBE_OPEN.md",
                 root / ".agents/skills/demo1-codex-plugin-roles/SKILL.md")
+        for doc in docs:
+            if not doc.is_file():
+                self.skipTest("%s absent in this worktree" % doc)
         blocks = []
         for doc in docs:
             text = doc.read_text(encoding="utf-8")
@@ -227,6 +231,132 @@ class GrokBriefBranchTests(unittest.TestCase):
         text = GROK_GOOD + "\nHOLD\n- grok_takeover를 true로 바꾸는 일은 금지.\n"
         result = lint.lint_text(text, brief_name="PASTE_GROK_hold_20261012.txt")
         self.assertNotIn("GROK_TAKEOVER_FLAG_FLIP", result.get("warnings") or [])
+
+
+# --- add-only: devin20-w10 acceptance-contract warnings ---
+# 근거: data/agent-handoff/devin20-opt-20261125/w10/audit.json (최근 200런 중
+# BLOCKED 100, NEEDS_CONFIRM 38, DONE 전부 acc=UNKNOWN, verifies 8건뿐).
+PINNED_GOOD = GOOD.replace(
+    "수정 허용\n- scripts\\devin_brief_lint.py\n- scripts\\test_devin_brief_lint.py",
+    "수정 허용: scripts\\devin_brief_lint.py, scripts\\test_devin_brief_lint.py")
+VERBATIM_LINE = ("\n출력 계약: result.json의 acceptance[].check 문자열은 위 "
+                 "Acceptance 항목을 VERBATIM(그대로) 복사한다.\n")
+RUNNABLE_LINE = "\n검증: python -B -m unittest scripts/test_devin_brief_lint.py exits 0\n"
+
+
+class AcceptanceContractWarningTests(unittest.TestCase):
+    def _locks(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return Path(tmp.name)
+
+    def _add_lease(self, root, name, targets=None, expires="2999-01-01T00:00:00+00:00",
+                   write_json=True):
+        lock = Path(root) / (name + ".lock")
+        lock.mkdir(parents=True, exist_ok=True)
+        if write_json:
+            doc = {"leaseId": "a" * 32, "expiresAtUtc": expires,
+                   "targetPaths": list(targets or [])}
+            (lock / "lease.json").write_text(json.dumps(doc), encoding="utf-8")
+        return lock
+
+    def test_verbatim_guidance_missing_warns(self):
+        result = lint.lint_text(GOOD, lease_dir=self._locks())
+        self.assertIn("RESULT_JSON_VERBATIM_MISSING", result["warnings"])
+        self.assertEqual("GOOD", result["fit"])  # 경고는 차단이 아니다
+
+    def test_verbatim_guidance_present_no_warn(self):
+        result = lint.lint_text(GOOD + VERBATIM_LINE, lease_dir=self._locks())
+        self.assertNotIn("RESULT_JSON_VERBATIM_MISSING",
+                         result.get("warnings") or [])
+
+    def test_verbatim_no_acceptance_no_warn(self):
+        result = lint.lint_text(HANDOFF, lease_dir=self._locks())
+        self.assertNotIn("RESULT_JSON_VERBATIM_MISSING",
+                         result.get("warnings") or [])
+
+    def test_no_runnable_verify_command_warns(self):
+        result = lint.lint_text(GOOD, lease_dir=self._locks())
+        self.assertIn("NO_RUNNABLE_VERIFY_COMMAND", result["warnings"])
+
+    def test_runnable_verify_command_no_warn(self):
+        result = lint.lint_text(GOOD + RUNNABLE_LINE, lease_dir=self._locks())
+        self.assertNotIn("NO_RUNNABLE_VERIFY_COMMAND",
+                         result.get("warnings") or [])
+
+    def test_no_acceptance_items_no_runnable_warn(self):
+        result = lint.lint_text(HANDOFF, lease_dir=self._locks())
+        self.assertNotIn("NO_RUNNABLE_VERIFY_COMMAND",
+                         result.get("warnings") or [])
+
+    def test_active_lease_overlap_warns(self):
+        locks = self._locks()
+        self._add_lease(locks, "peer-lane",
+                        targets=["scripts/devin_brief_lint.py"])
+        result = lint.lint_text(PINNED_GOOD, lease_dir=locks)
+        self.assertIn("LEASE_SCOPE_OVERLAP", result["warnings"])
+        self.assertTrue(any("peer-lane" in s for s in result["suggestions"]))
+
+    def test_expired_lease_overlap_still_warns(self):
+        locks = self._locks()
+        self._add_lease(locks, "stale-lane",
+                        targets=["scripts/devin_brief_lint.py"],
+                        expires="2020-01-01T00:00:00+00:00")
+        result = lint.lint_text(PINNED_GOOD, lease_dir=locks)
+        # 디스패처는 만료 리스의 targetPaths도 충돌로 BLOCK한다 (devin_dispatch.ps1:643-648).
+        self.assertIn("LEASE_SCOPE_OVERLAP", result["warnings"])
+
+    def test_lease_parent_dir_overlap_warns(self):
+        locks = self._locks()
+        self._add_lease(locks, "tree-lane", targets=["scripts"])
+        result = lint.lint_text(PINNED_GOOD, lease_dir=locks)
+        self.assertIn("LEASE_SCOPE_OVERLAP", result["warnings"])
+
+    def test_disjoint_lease_no_overlap_warn(self):
+        locks = self._locks()
+        self._add_lease(locks, "other-lane", targets=["docs/readme.md"])
+        result = lint.lint_text(PINNED_GOOD, lease_dir=locks)
+        self.assertNotIn("LEASE_SCOPE_OVERLAP", result.get("warnings") or [])
+        self.assertNotIn("LEASE_SCOPE_UNPROVEN", result.get("warnings") or [])
+
+    def test_corrupt_lease_row_warns(self):
+        locks = self._locks()
+        self._add_lease(locks, "broken-lane", write_json=False)
+        result = lint.lint_text(PINNED_GOOD, lease_dir=locks)
+        self.assertIn("LEASE_SCOPE_UNPROVEN", result["warnings"])
+
+    def test_empty_locks_dir_no_lease_warn(self):
+        result = lint.lint_text(PINNED_GOOD, lease_dir=self._locks())
+        self.assertNotIn("LEASE_SCOPE_OVERLAP", result.get("warnings") or [])
+        self.assertNotIn("LEASE_SCOPE_UNPROVEN", result.get("warnings") or [])
+
+    def test_missing_locks_dir_no_lease_warn(self):
+        locks = Path(self._locks()) / "absent"
+        result = lint.lint_text(PINNED_GOOD, lease_dir=locks)
+        self.assertNotIn("LEASE_SCOPE_OVERLAP", result.get("warnings") or [])
+
+    def test_no_pinned_paths_skips_lease_scan(self):
+        locks = self._locks()
+        self._add_lease(locks, "broken-lane", write_json=False)
+        self._add_lease(locks, "peer-lane", targets=["scripts"])
+        result = lint.lint_text(HANDOFF, lease_dir=locks)
+        self.assertNotIn("LEASE_SCOPE_OVERLAP", result.get("warnings") or [])
+        self.assertNotIn("LEASE_SCOPE_UNPROVEN", result.get("warnings") or [])
+
+    def test_canonical_target_mirrors_contract(self):
+        canon = lint._canonical_target
+        self.assertEqual("scripts/devin_brief_lint.py",
+                         canon("scripts\\devin_brief_lint.py"))
+        self.assertEqual("a/b/c.py", canon("./A/B/C.py"))
+        self.assertEqual("", canon("../x.py"))
+        self.assertEqual("", canon("a/.git/x.py"))
+
+    def test_paths_overlap_mirrors_contract(self):
+        self.assertTrue(lint._paths_overlap("a/b.py", "a/b.py"))
+        self.assertTrue(lint._paths_overlap("a/b/c.py", "a/b"))
+        self.assertTrue(lint._paths_overlap("a/b", "a/b/c.py"))
+        self.assertFalse(lint._paths_overlap("a/bx.py", "a/b"))
+        self.assertFalse(lint._paths_overlap("ab/c.py", "a/b"))
 
 
 if __name__ == "__main__":

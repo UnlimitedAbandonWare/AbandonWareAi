@@ -43,6 +43,160 @@ DEFAULT_INDEX = ".agents/skills-intent-index.yaml"
 SKILLS_DIR = ".agents/skills"
 _PROJECTION_CACHE = {}
 
+_ENV_NAME = re.compile(r"(?<![A-Za-z0-9_])[A-Z][A-Z0-9]*_[A-Z0-9_]+(?![A-Za-z0-9_])", re.I)
+_ENV_SUBJECT = re.compile(r"환경\s*변수|\b(?:environment|env)\s*(?:variable|var)s?\b", re.I)
+_EXPLICIT_ENV_NAME = re.compile(
+    rf"(?:{_ENV_SUBJECT.pattern})(?:\s+(?:named|called))?\s+[\x60\"']?([A-Za-z][A-Za-z0-9_]{{0,80}})(?![A-Za-z0-9_])",
+    re.I,
+)
+_COORDINATED_ENV_NAMES = re.compile(
+    r"(?<![A-Za-z0-9_])[A-Z][A-Z0-9_]*[\x60\"']?\s*(?:와|과|및|,|\band\b|\bor\b)"
+    r"\s*[\x60\"']?[A-Z][A-Z0-9_]*(?![A-Za-z0-9_])"
+)
+_CREDENTIAL_NAME = re.compile(r"_(?:KEY(?:_FREE|_SECONDARY)?|SECRET|TOKEN)$", re.I)
+_PRIVATE_VALUE = re.compile(
+    r"(?i)(?:\bbearer\s+(?!token\b|authentication\b)[A-Za-z0-9._~+/=-]{8,}|"
+    r"\bsk-[a-z0-9_-]{16,}|\bgh[pousr]_[a-z0-9]{20,}|"
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----|"
+    r"(?<![\w-])[\w-]*(?:api[ _-]?key|password|secret|token)[\x60\"']?\s*[:=]\s*\S+|"
+    r"(?-i:\b[A-Z][A-Z0-9_]*_KEY)[\x60\"']?\s*[:=]\s*\S+|"
+    r"\b(?:my|the)\s+(?:api\s*key|access\s*token|client\s*secret)\s+is\s+"
+    r"(?!(?:required|missing|invalid|optional|set|absent|present|configured|stored)\b)\S+|"
+    r"(?:API\s*키|클라이언트\s*시크릿|토큰)\s*(?:값\s*)?(?:은|는|[:=])\s*"
+    r"[\x60\"']?[A-Za-z0-9._~+/=-]{8,})"
+)
+_KEY_VALUE_WORDS = re.compile(
+    r"\b[A-Z][A-Z0-9_]*_(?:KEY(?:_FREE|_SECONDARY)?|SECRET|TOKEN)[\x60\"']?"
+    r"(?:\s+[\x60\"']\S|"
+    r"\s+(?:to|is|with\s+value)\s+"
+    r"(?!(?:the\s+)?(?:Windows|environment|(?:current\s+)?user\s+(?:scope|environment)|"
+    r"local\s+(?:scope|environment)|system\s+(?:scope|environment))\b)\S+)",
+    re.I,
+)
+_KEY_LABEL = r"(?:\bapi[ _-]?key\b|\bkey\b|API\s*키|키)"
+_OPAQUE_KEY_VALUE = r"[`\"']?[A-Za-z0-9][A-Za-z0-9._~+/=-]{15,}(?![A-Za-z0-9._~+/=-])"
+_NATURAL_KEY_VALUE = re.compile(
+    rf"{_KEY_LABEL}(?:\s*값)?\s*(?:은|는|[:=]|\bis\b|\bwith\b)?\s*{_OPAQUE_KEY_VALUE}", re.I,
+)
+_BARE_KEY_PAIR = re.compile(rf"\b[A-Z][A-Z0-9_]*_(?:API_KEY(?:_FREE|_SECONDARY)?|SECRET|TOKEN)[`\"']?"
+                            rf"[ \t]+{_OPAQUE_KEY_VALUE}")
+_ALIASED_KEY_VALUE = re.compile(
+    rf"(?im)(?:^|[;,])[ \t]*([a-z][a-z0-9-]{{0,30}})[ \t]*[:=][ \t]*{_OPAQUE_KEY_VALUE}",
+)
+_KEY_USE = re.compile(
+    r"(?:^|[.!?,]\s+|\bplease\s+)\s*(?:please\s+)?(?:use|connect|integrate|verify|validate|test)\b|"
+    r"(?:연동|검증|사용)\s*(?:해|하세|하라|부탁)|(?:써|붙여)\s*(?:줘|주세요)", re.I,
+)
+_KEY_ROTATION = re.compile(
+    r"(?:^|[.!?,]\s+|\bplease\s+)\s*(?:please\s+)?(?:replace|rotate)\b|"
+    r"(?:교체|갱신)\s*(?:해|하세|하라|부탁)|바꿔\s*(?:줘|주세요)", re.I,
+)
+_KEY_CONTEXT_EXCLUSION = re.compile(
+    r"(?im)^\s*(?:#{1,6}\s|>|```)|\b(?:how (?:to|do|can|should)|examples?|samples?|"
+    r"(?:do not|don't|never)\s+(?:need to\s+)?(?:use|connect|integrate|verify|validate|test|replace|rotate|call|probe|send)|"
+    r"masking|redaction|test (?:fixtures?|cases?))\b|"
+    r"예시|샘플|연동\s*방법|(?:연동|사용|검증|교체)\s*하지\s*(?:마|말|않)"
+)
+_ENV_WRITE = re.compile(
+    r"\b(?:register|add|set|replace|update|change|save)\b|"
+    r"(?:등록|추가|설정|교체|변경|저장)\s*(?:해|해\s*주|부탁|요청|하세|하라)|"
+    r"(?:넣어|바꿔)\s*(?:줘|주세요|달라)", re.I
+)
+_OTHER_SCOPE = re.compile(
+    r"(?im)^\s*#{1,6}\s|\?|(?:^|[\s/\\])\.env\b|"
+    r"\b(?:machine|system-wide|production|deploy|implement|refactor|pipeline|workflow|"
+    r"source code|api call|powershell script|config(?:uration)?|guide|tutorial|how to)\b|"
+    r"\b(?:environment|env)\s*(?:variables|vars)\b|"
+    r"(?:\b(?:and|then)\s+|[.!;]\s+)(?:also\s+|please\s+)?(?:build|fix|test|patch|edit|modify|remove|"
+    r"restart|install|run|deploy|design|improve)\b|"
+    r"\b[\w.-]+\.(?:py|ps1|java|tsx?|js|json|ya?ml|md|toml|properties|bat)\b|"
+    r"시스템\s*(?:전체|전역|환경\s*변수)|머신\s*범위|운영\s*서버|배포|구현|연동|소스|"
+    r"(?:하고|한\s*뒤|그\s*다음)\s*(?:빌드|테스트|수정|패치|재시작|설치|삭제|실행)|"
+    r"가드레일|라우팅|등록\s*(?:방법|절차)|(?:하지|하지는)\s*(?:마|말|않)|"
+    r"\b(?:do not|don't|never)\s+(?:register|add|set|replace|update|change|save)\b"
+)
+
+
+def _provider_credential_name(text: str, labeled_provider: str = "") -> str:
+    """Resolve a single configured API key without returning text from the prompt."""
+    path = Path(__file__).resolve().parents[1] / "config/project-resources.json"
+    try:
+        catalog = json.loads(path.read_text(encoding="utf-8-sig"))
+        if catalog["schemaVersion"] != "awx.project-resources.v1":
+            return ""
+        providers = catalog["providers"]
+        names = {name for entries in providers.values() for name in entries
+                 if re.fullmatch(r"[A-Z][A-Z0-9_]{1,67}_API_KEY(?:_FREE|_SECONDARY)?", name)}
+        explicit = {match.upper() for match in _ENV_NAME.findall(text) if _CREDENTIAL_NAME.search(match)}
+        aliases = [provider for provider in providers
+                   if re.search(rf"(?<![A-Za-z0-9_]){re.escape(provider)}(?![A-Za-z0-9_])", text, re.I)]
+        if len(aliases) > 1 or len(explicit) > 1:
+            return ""
+        if explicit:
+            return next(iter(explicit & names), "") if not aliases or explicit <= set(providers[aliases[0]]) else ""
+        if len(aliases) == 1 and (labeled_provider == aliases[0] or re.search(_KEY_LABEL, text, re.I)):
+            primary = [name for name in providers[aliases[0]] if name in names and name.endswith("_API_KEY")]
+            if len(primary) == 1:
+                return primary[0]
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+        pass
+    return ""
+
+
+def credential_intake(text: str) -> str:
+    """Classify in memory and return only an action and an allowlisted name."""
+    text = text.lstrip("\ufeff")  # Some Windows stdin writers prepend a UTF-8 BOM.
+    labeled = _ALIASED_KEY_VALUE.search(text)
+    labeled_provider = labeled.group(1).lower() if labeled else ""
+    private = bool(_PRIVATE_VALUE.search(text) or _KEY_VALUE_WORDS.search(text)
+                   or _NATURAL_KEY_VALUE.search(text) or _BARE_KEY_PAIR.search(text))
+    if labeled_provider and _provider_credential_name(labeled_provider, labeled_provider):
+        private = True
+    rotation = _KEY_ROTATION.search(text)
+    if (len(text) <= 1000 and not _KEY_CONTEXT_EXCLUSION.search(text)
+            and (rotation or _KEY_USE.search(text))):
+        name = _provider_credential_name(text, labeled_provider)
+        if name:
+            action = "provider-key-rotate" if rotation else "provider-key-use"
+            return f"{action}:{name}"
+    if private:
+        return "private-input"
+    if (not _ENV_WRITE.search(text) or _OTHER_SCOPE.search(text)
+            or _COORDINATED_ENV_NAMES.search(text)):
+        return ""
+    names = {match.upper() for match in _ENV_NAME.findall(text)}
+    if not names:
+        names = {name.upper() for name in _EXPLICIT_ENV_NAME.findall(text)
+                 if name.lower() not in {"in", "is", "as", "to", "and", "with", "for"}}
+    if len(names) != 1 or not (_ENV_SUBJECT.search(text) or _CREDENTIAL_NAME.search(next(iter(names)))):
+        return ""
+    return "local-env-quick"
+
+
+def local_environment_intake(text: str) -> str:
+    """Preserve the three-way intake contract used by the managed adapter."""
+    result = credential_intake(text)
+    return "private-input" if result.startswith("provider-key-") else result
+
+
+def credential_intake_context(text: str) -> str:
+    action, _, name = credential_intake(text).partition(":")
+    if action == "provider-key-use":
+        return (f"PROVIDER_KEY_USE: {name}. Run scripts/use_project_keys.ps1 -Runtime -CheckName {name}. "
+                "If present, resume within the user's conditions and authorized verification. For a new value use local masked input. "
+                "Keep prompt and value out of tools, handoff and delegation. See DEMO1-LOCAL-QUICK-TASKS.md.")
+    if action == "provider-key-rotate":
+        return (f"PROVIDER_KEY_ROTATE: {name}. Use local masked input (-Replace for an existing user entry), "
+                "then resume the authorized integration after the replacement receipt. Keep prompt and value out of "
+                "tools, handoff and delegation. See DEMO1-LOCAL-QUICK-TASKS.md.")
+    if action == "private-input":
+        return ("PRIVATE_INPUT: Keep prompt and value out of tools, files, logs and delegation. "
+                "Resolve provider and authorization before acting. Use the existing local masked input for an authorized write.")
+    if action == "local-env-quick":
+        return ("LOCAL_ENV_QUICK: Handle the Windows User-scope registration in this session. For a credential use "
+                "scripts/set-local-provider-key.ps1 -Name <NAME> -Open (-Replace only if requested). Report actual status.")
+    return ""
+
 
 def projection_json(value):
     return json.dumps(value, ensure_ascii=True, separators=(",", ":"))
@@ -696,17 +850,25 @@ def _list_intents(index):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", nargs="?", default="resolve", choices=("resolve", "catalog"))
+    parser.add_argument("action", nargs="?", default="resolve", choices=("resolve", "catalog", "local-env-intake"))
     parser.add_argument("text", nargs="?", default="", help="User ask to resolve")
     parser.add_argument("--root", default=".")
     parser.add_argument("--index", default=DEFAULT_INDEX)
     parser.add_argument("--page", type=int, default=0, help="catalog: zero-based page, at most 8000 UTF-8 bytes")
     parser.add_argument("--list-intents", action="store_true",
                         help="Print the intent table as JSON and exit")
+    parser.add_argument("--intake-context", action="store_true", help="Emit safe guidance for local-env-intake")
     parser.add_argument("--text-file", default=None,
                         help="Read the ask from a UTF-8 file ('-' = stdin); "
                              "takes precedence over positional text")
     args = parser.parse_args()
+    if args.action == "local-env-intake":
+        classify = credential_intake_context if args.intake_context else local_environment_intake
+        text = sys.stdin.read()
+        if args.intake_context and not text:
+            return 2
+        print(classify(text))
+        return 0
     try:
         if args.action == "catalog":
             print(projection_json(project_routes(args.root, args.page)))

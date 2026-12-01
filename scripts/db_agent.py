@@ -14,6 +14,9 @@ Commands (run from the Project Root):
     apply --file F (--dry-run|--i-mean-it) [--allow-tables a,b]
     upsert-admin --username N [--role ROLE_ADMIN] [--name N]
                 [--via auto|file|live-http] [--verify-only|--dry-run]
+    notepad export|diff|apply|status  vibe flat-file mirror (MD/TXT) of the
+                                      store via scripts/vibe_notepad_engine.py;
+                                      extra args pass through after `notepad`
     --quick-health | --summary [--json]
                                       one compact DB-health line, no subcommand
 
@@ -37,7 +40,8 @@ query results mask password|secret|token|credential|api_key|rrn columns to a
 Lock contract: a running Spring JVM holds lmsdb.mv.db exclusively. The probe is
 a REAL JDBC open (org.h2.tools.RunScript), never an OS file-open guess. Locked
 => exit 3 + {"reason": "locked"} for writes; reads try live HTTP first when a
-token/base URL resolves. Never kill the server to unlock.
+token/base URL resolves. Never kill the server to unlock. Transient locks get
+a light exponential backoff (env AWX_DB_LOCK_RETRIES, default 1 retry).
 
 Exit codes: 0 ok | 2 bad args/prereq (file/url missing) | 3 locked/busy
 | 4 toolchain missing (java/h2 jar/ps1) | 5 sql rejected/verify/row missing.
@@ -80,6 +84,13 @@ LOCK_RE = re.compile(
 MAX_ROWS_DEFAULT = 100
 MAX_ROWS_HARD = 5000
 JAVA_TIMEOUT = 180
+# 프로브 전용 타임아웃: `SELECT 1` 오픈 프로브는 쓰기 예산(180s)이 필요 없다.
+# hung JVM 의 최악 지연을 45s 로 묶어 health/상태 경로가 빨리 실패하도록 한다.
+PROBE_TIMEOUT = 45
+# 경량 지수 백오프(locked 판정에만 적용): 기본 1회 재시도(0.4s), env 로 0..4 회
+# 조정. 서버 상시 점유 락은 live 폴백으로 빨리 넘겨야 하므로 총 지연을 작게 묶는다.
+LOCK_RETRY_ENV = "AWX_DB_LOCK_RETRIES"
+LOCK_RETRY_BASE_S = 0.4
 
 # Write lane gate. First keyword decides the class; the deny list is absolute.
 APPLY_ALLOW_FIRST = {"insert", "update", "delete", "merge", "create",
@@ -262,9 +273,22 @@ def run_runscript(jar: str, url: str, sql_text: str,
         shutil.rmtree(work, ignore_errors=True)
 
 
-def jdbc_probe(info: dict, jar: str) -> dict:
-    """REAL lock probe: open the store via JDBC. Never an OS file-open guess."""
-    exit_code, out, err = run_runscript(jar, info["url"], "SELECT 1 FROM DUAL;\n")
+def _lock_retry_delays(retries: int | None = None) -> tuple:
+    """locked 재시도의 지연 목록(초). retries=None 이면 env 기본 1, 최대 4 회.
+    일시 락(체크포인트·경쟁 JVM 종료 직후)은 1s 미만에 풀리므로 백오프도 짧게."""
+    if retries is None:
+        try:
+            retries = int((os.environ.get(LOCK_RETRY_ENV) or "1").strip())
+        except ValueError:
+            retries = 1
+    retries = max(0, min(int(retries), 4))
+    return tuple(LOCK_RETRY_BASE_S * (2 ** i) for i in range(retries))
+
+
+def _jdbc_probe_once(info: dict, jar: str) -> dict:
+    """단발 프로브 본체 - 프로브 전용 타임아웃(PROBE_TIMEOUT)으로 묶는다."""
+    exit_code, out, err = run_runscript(
+        jar, info["url"], "SELECT 1 FROM DUAL;\n", timeout=PROBE_TIMEOUT)
     if exit_code == 0:
         return {"probe": "jdbc-open", "locked": False, "jdbcExit": 0}
     tail = " ".join((err or out).split())[:300]
@@ -273,8 +297,29 @@ def jdbc_probe(info: dict, jar: str) -> dict:
             "detail": tail or f"runscript-exit:{exit_code}"}
 
 
-def query_via_csvwrite(info: dict, jar: str, sql: str) -> tuple[dict | None, dict | None]:
-    """Run `CALL CSVWRITE(...)` for a single read query. -> (result, error)."""
+def jdbc_probe(info: dict, jar: str, retries: int | None = None) -> dict:
+    """REAL lock probe: open the store via JDBC. Never an OS file-open guess.
+
+    locked 판정에만 경량 지수 백오프 재시도(기본 1회, env AWX_DB_LOCK_RETRIES).
+    서버가 점유한 상시 락은 한정 지연 뒤 같은 verdict 를 돌려주고, 나머지 실패
+    (타임아웃·스폰·비락 오류)는 즉시 반환해 재시도 비용을 쓰지 않는다."""
+    delays = _lock_retry_delays(retries)
+    probe = {}
+    attempts = 0
+    for delay in (0.0,) + delays:
+        if delay:
+            time.sleep(delay)
+        attempts += 1
+        probe = _jdbc_probe_once(info, jar)
+        if not probe["locked"]:
+            break
+    if attempts > 1:
+        probe["attempts"] = attempts
+    return probe
+
+
+def _csvwrite_once(info: dict, jar: str, sql: str) -> tuple[dict | None, dict | None]:
+    """CSVWRITE 단발 실행 본체 - 임시 디렉터리는 시도마다 새로 만든다."""
     work = Path(tempfile.mkdtemp(prefix="awx-dbagent-q-"))
     try:
         csv_out = (work / "out.csv").resolve().as_posix()
@@ -296,20 +341,45 @@ def query_via_csvwrite(info: dict, jar: str, sql: str) -> tuple[dict | None, dic
         shutil.rmtree(work, ignore_errors=True)
 
 
+def query_via_csvwrite(info: dict, jar: str, sql: str,
+                       retries: int | None = None) -> tuple[dict | None, dict | None]:
+    """Run `CALL CSVWRITE(...)` for a single read query. -> (result, error).
+    게이트 프로브와 질의 사이의 일시 락 충돌은 프로브와 같은 경량 백오프로 흡수."""
+    delays = _lock_retry_delays(retries)
+    res, err = None, None
+    attempts = 0
+    for delay in (0.0,) + delays:
+        if delay:
+            time.sleep(delay)
+        attempts += 1
+        res, err = _csvwrite_once(info, jar, sql)
+        if err is None or not err.get("locked"):
+            break
+    if err is not None and attempts > 1:
+        err["attempts"] = attempts
+    return res, err
+
+
 def lock_gate(info: dict, jar: str, cmd: str) -> dict | None:
-    """-> error payload when the store cannot be opened, else None."""
+    """-> error payload when the store cannot be opened, else None.
+
+    성공 프로브(jdbcExit==0·unlocked)만 게이트를 연다. 타임아웃·스폰·비락
+    오류는 여기서 한 번에 분류해 돌려준다 - 예전에는 게이트를 통과해 같은
+    JVM 실패를 질의 단계에서 두 번 겪었다."""
     probe = jdbc_probe(info, jar)
-    if probe["locked"] is False:
+    if not probe["locked"] and probe["jdbcExit"] == 0:
         return None
     err = {"cmd": cmd, "dbFile": info["mvDb"], "jdbc": probe}
     if probe["locked"]:
         err["reason"] = "locked"
-        err["hint"] = ("Start-RAG JVM holds lmsdb.mv.db. Reads while live: "
-                       "python scripts/meta_display_db_export.py live "
-                       "status|tables|query ... ; writes: Close-RAG.bat first.")
+        err["hint"] = ("server holds the file lock - reads auto-fall back to "
+                       "the live lane (--via live); writes need Close-RAG.bat")
         err["_exit"] = 3
     elif probe["jdbcExit"] < 0:
-        err["reason"] = probe["detail"]
+        # 분류된 사유 코드로 내려준다 - 원문은 jdbc.detail 에 유지.
+        err["reason"] = {-1: "java-missing",
+                         -2: "probe-timeout"}.get(
+                             probe["jdbcExit"], "java-spawn-failed")
         err["_exit"] = 4 if "java" in probe["detail"] else 5
     else:
         err["reason"] = "db-open-failed"
@@ -638,9 +708,9 @@ def cmd_status(args) -> int:
                                            "DOMAIN_ALLOWLIST_ADMIN_TOKEN/"
                                            "LLM_OWNER_TOKEN or "
                                            "var/dev-admin-token.txt")
-        payload["hint"] = ("server holds the file - reads auto-fallback to "
-                           "the live HTTP lane (or --via live); writes need "
-                           "Close-RAG.bat first. Never kill a foreign runtime.")
+        payload["hint"] = ("server holds the file lock - reads fall back to "
+                           "the live lane (--via live); writes need "
+                           "Close-RAG.bat. Never kill a foreign runtime.")
         return emit(payload, 3, args.pretty)
     if probe["jdbcExit"] != 0:
         payload["reason"] = "db-open-failed"
@@ -1109,7 +1179,8 @@ def _quick_health(args) -> tuple[dict, int]:
         h.update(reachable=False, mode="unprobed",
                  reason="toolchain-missing")
         return h, 4
-    probe = jdbc_probe(info, jar)
+    # 헬스 스냅샷은 속도 우선: 프로브 재시도 없이 1회만, 타임아웃도 PROBE_TIMEOUT.
+    probe = jdbc_probe(info, jar, retries=0)
     h["jdbc"] = {"locked": probe["locked"], "exit": probe["jdbcExit"]}
     if not probe["locked"] and probe["jdbcExit"] == 0:
         h.update(reachable=True, mode="file-jdbc")
@@ -1450,17 +1521,44 @@ def cmd_apply(args) -> int:
                          "reason": "vibe-backup-failed", "detail": berr},
                         5, args.pretty)
         base["vibeBackup"] = backup_dir
-    code, out, serr = run_runscript(jar, info["url"], sql_text)
-    if code != 0:
+    # 쓰기 실행도 같은 경량 백오프로 일시 락 충돌을 흡수한다 - file H2 의 락은
+    # 연결 오픈 시점에만 걸리므로 실패 재시도는 부분 적용 위험이 없다.
+    delays = _lock_retry_delays()
+    attempts = 0
+    code, out, serr, tail, locked = -1, "", "", "", False
+    for delay in (0.0,) + delays:
+        if delay:
+            time.sleep(delay)
+        attempts += 1
+        code, out, serr = run_runscript(jar, info["url"], sql_text)
         tail = " ".join((serr or out).split())[:400]
-        locked = bool(LOCK_RE.search(tail))
-        return emit({**base, "applied": False, "jdbcExit": code,
-                     "reason": "locked" if locked else "runscript-failed",
-                     "detail": tail}, 3 if locked else 5, args.pretty)
+        locked = code != 0 and bool(LOCK_RE.search(tail))
+        if not locked:
+            break
+    if code != 0:
+        payload = {**base, "applied": False, "jdbcExit": code,
+                   "reason": "locked" if locked else "runscript-failed",
+                   "detail": tail}
+        if attempts > 1:
+            payload["attempts"] = attempts
+        return emit(payload, 3 if locked else 5, args.pretty)
     return emit({**base, "applied": True, "jdbcExit": 0}, 0, args.pretty)
 
 
 # ---------------------------------------------------------------- main
+
+def cmd_notepad(args) -> int:
+    """`notepad` -> scripts/vibe_notepad_engine.py 위임.
+
+    메모장(MD/TXT) 플랫파일 미러의 export/diff/apply/status 를 이 CLI 에서도
+    한 입구로 쓰게 한다. 엔진이 자체 한 줄 JSON 계약을 출력하므로 여기선
+    argv 만 넘기고 종료코드를 그대로 돌려준다."""
+    import vibe_notepad_engine
+    argv = list(getattr(args, "notepad_args", None) or [])
+    if not argv:
+        argv = ["status"]
+    return vibe_notepad_engine.main(argv)
+
 
 def main() -> int:
     common = argparse.ArgumentParser(add_help=False)
@@ -1567,6 +1665,13 @@ def main() -> int:
                     help="read-back only (runs verify-admin on the same lane)")
     ux.add_argument("--dry-run", action="store_true",
                     help="report the plan + env readiness, no mutation")
+    np_ = sub.add_parser("notepad", parents=[common],
+                         help="vibe notepad flat files (MD/TXT): export | "
+                              "diff | apply | status - delegates to "
+                              "vibe_notepad_engine.py")
+    np_.add_argument("notepad_args", nargs=argparse.REMAINDER,
+                     help="engine args, e.g.: notepad export --store "
+                          "var/vibe-notepad")
 
     args = p.parse_args()
     if args.cmd is None:
@@ -1578,6 +1683,7 @@ def main() -> int:
         "get-user": cmd_get_user, "verify-admin": cmd_verify_admin,
         "query": cmd_query, "preset": cmd_preset,
         "apply": cmd_apply, "upsert-admin": cmd_upsert_admin,
+        "notepad": cmd_notepad,
     }
     return handlers[args.cmd](args)
 

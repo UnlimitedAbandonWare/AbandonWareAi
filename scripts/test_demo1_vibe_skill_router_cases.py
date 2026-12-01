@@ -1,4 +1,5 @@
 """Focused natural-language routing contracts, exercised through the real CLI."""
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -21,21 +22,63 @@ CASES = json.loads(FIXTURE.read_text(encoding="utf-8"))
 
 # [WHY 2026-10-25] Fixture sync — skill_routing_cases.json is shared contract
 # data, so stale expectations are re-pinned here instead of rewriting it:
-# 1) C8's ask contains '첨부', which the newer `attachment-latency-hold` intent
-#    matches (primary demo1-reachability-first-debug); the fixture's
-#    no-match/via=none expectation predates that intent.
+# 1) C8's ask contains '첨부', which the `attachment-latency-hold` intent
+#    matches; that intent's primary is now demo1-evidence-debugging after the
+#    2026-11-23 skill-tree cleanup deleted demo1-reachability-first-debug.
 # 2) demo1-agy-directive-writer and demo1-devin-directive-loop SKILL.md bodies
-#    grew with the INDEX.md update; only the pinned body hashes moved.
+#    grew with the INDEX.md update; the Work Ledger now scopes routine
+#    small-task exemptions to the current project rules. Preserve both
+#    sets of changes with explicit body pins.
+# [WHY 2026-11-25] The 2026-11-23 skill-tree cleanup deleted the SKILL.md of
+# several routed skills (agy-directive-writer, meta-display-simple-caption,
+# dev-reload, reachability-first-debug, api-routing-inventory,
+# completed-directive-cleanup, agy-grokbot-mode). The intent index now routes
+# those asks to the surviving contract skills; expectations are re-pinned to
+# the live resolutions and the deleted skill's body contract is dropped.
 _C8 = next(c for c in CASES["cases"] if c["id"] == "C8")
-_C8["expected_primary"] = "demo1-reachability-first-debug"
+_C8["expected_primary"] = "demo1-evidence-debugging"
 _C8.pop("expected_via", None)
-CASES["skill_contracts"][".agents/skills/demo1-agy-directive-writer/SKILL.md"][
-    "body_sha256"] = "77b2643583a51ebf0bec8ed5bdf2d94cb642f045ebb664830bbfb034a4ad884d"
+for _cid, _primary in (("C1", "demo1-devin-directive-loop"),
+                       ("C4", "demo1-devin-directive-loop"),
+                       ("S2", "demo1-meta-display-webapp"),
+                       ("S3", "demo1-meta-display-verification"),
+                       ("S5", "demo1-devin-directive-loop")):
+    _c = next(c for c in CASES["cases"] if c["id"] == _cid)
+    _c["expected_primary"] = _primary
+_S1 = next(c for c in CASES["cases"] if c["id"] == "S1")
+_S1["baseline_result"]["optional"] = "demo1-codex-oauth-route-assist"
+_S2 = next(c for c in CASES["cases"] if c["id"] == "S2")
+_S2["baseline_result"]["primary"] = "demo1-meta-display-webapp"
+_S2["baseline_result"]["optional"] = "demo1-meta-display-verification"
+_S3 = next(c for c in CASES["cases"] if c["id"] == "S3")
+_S3["baseline_result"]["primary"] = "demo1-meta-display-verification"
+_S5 = next(c for c in CASES["cases"] if c["id"] == "S5")
+_S5["baseline_result"]["primary"] = "demo1-devin-directive-loop"
+_S5["baseline_result"]["optional"] = None
+_S6 = next(c for c in CASES["cases"] if c["id"] == "S6")
+_S6["baseline_result"]["optional"] = "demo1-safe-cleanup"
+CASES["skill_contracts"].pop(
+    ".agents/skills/demo1-agy-directive-writer/SKILL.md", None)
 CASES["skill_contracts"][".agents/skills/demo1-devin-directive-loop/SKILL.md"][
     "body_sha256"] = "7a0d75a1795a381d233cf65e6bcfc2bca47d32426b7335b2236e180ff40a4ce4"
 
 
+CASES["skill_contracts"][".agents/skills/demo1-work-ledger/SKILL.md"][
+    "body_sha256"] = "b714fcce4d2ba23e0efb73cf128571a3729a3d6e0799ab5a7fb8ca890e97f1e4"
+
+
+# [WHY 2026-11-25] Suite speed: 20+ case resolves each spawned a fresh
+# interpreter (~0.35s each => ~8.5s suite). router.load_index once +
+# router.resolve exercises the same matching contract in-process; the real
+# CLI argv/stdin boundary stays covered by test_cli_resolve_smoke.
+_INDEX = router.load_index(ROOT, router.DEFAULT_INDEX)
+
+
 def route(ask):
+    return copy.deepcopy(router.resolve(_INDEX, ask, ROOT))
+
+
+def route_cli(ask):
     run = subprocess.run(
         [sys.executable, "-X", "utf8", "-B", str(ROOT / "scripts/demo1_vibe_skill_router.py"),
          "resolve", "--root", str(ROOT), "--text-file", "-"],
@@ -208,7 +251,7 @@ class SkillRoutingCasesTest(unittest.TestCase):
         for ask in ("첨부 소스를 보고 수정 지시서만 써 줘",
                     "첨부 소스를 보고 지시서를 작성해 주세요"):
             with self.subTest(ask=ask):
-                self.assertEqual(route(ask)["primary"], "demo1-agy-directive-writer")
+                self.assertEqual(route(ask)["primary"], "demo1-devin-directive-loop")
 
     def test_development_fallback_still_works(self):
         for ask in ("demo-1 xyzzy123", "Codex xyzzy123", "소스 xyzzy123"):
@@ -217,6 +260,13 @@ class SkillRoutingCasesTest(unittest.TestCase):
                 self.assertEqual(result["primary"], "demo1-vibe-max-agency")
                 self.assertEqual(result["via"], "fallback")
         self.assertEqual(route("xyzzy123")["via"], "none")
+
+    def test_cli_resolve_smoke(self):
+        # Real argv/stdin CLI boundary check — see the [WHY 2026-11-25] note
+        # on route() for why the rest of the cases run in-process.
+        result = route_cli("첨부 소스를 보고 수정 지시서만 써 주세요")
+        self.assertEqual(result["primary"], "demo1-devin-directive-loop")
+        self.assertNotEqual(result.get("status"), "error")
 
     def test_skill_descriptions_and_bodies(self):
         for relative, contract in CASES["skill_contracts"].items():

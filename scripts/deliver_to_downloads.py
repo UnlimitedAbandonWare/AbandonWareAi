@@ -24,6 +24,7 @@ Never deletes/moves sources. Writes only inside Downloads plus the log file.
 import argparse
 import glob
 import hashlib
+import io
 import json
 import os
 import re
@@ -31,6 +32,17 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+if sys.stdout and hasattr(sys.stdout, "buffer"):
+    try:
+        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+if sys.stderr and hasattr(sys.stderr, "buffer"):
+    try:
+        sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 ROOT = Path(__file__).resolve().parent.parent
 MAX_SIZE = 1024 * 1024

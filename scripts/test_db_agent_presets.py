@@ -37,6 +37,7 @@ import db_agent as db
 
 CLEAN_ENV = {"AWX_DB_VIBE": "", "AWX_DB_VIA": "", "LMS_DB_URL": "",
              "LMS_DB_USER": "", "LMS_DB_PASSWORD": "",
+             "AWX_DB_LOCK_RETRIES": "",
              "META_DISPLAY_BASE_URL": "", "DOMAIN_ALLOWLIST_ADMIN_TOKEN": "",
              "AWX_ADMIN_TOKEN": "", "LLM_OWNER_TOKEN": ""}
 
@@ -486,6 +487,118 @@ class QuickHealthSummaryTest(unittest.TestCase):
         res = json.loads(buf.getvalue().strip().splitlines()[-1])
         self.assertEqual("quick-health", res.get("cmd"))
         self.assertTrue(res.get("reachable"))
+
+
+# [WHY 2026-11-10] setUp 이 db._lock_retry_delays 를 패치하므로, env 파싱
+# 테스트는 임포트 시점에 잡아둔 진짜 함수를 쓴다.
+_REAL_LOCK_DELAYS = db._lock_retry_delays
+
+
+class LockBackoffTest(unittest.TestCase):
+    """db-agent-resilience-opt 계약: locked 판정에만 경량 지수 백오프
+    (AWX_DB_LOCK_RETRIES, 기본 1·최대 4회), 프로브 전용 PROBE_TIMEOUT,
+    lock_gate 분류 사유, quick-health 프로브는 retries=0."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        base = Path(self._tmp.name) / "lmsdb"
+        (Path(self._tmp.name) / "lmsdb.mv.db").write_bytes(b"fake-h2")
+        self.db_base = str(base)
+        patcher = patch.object(db, "RUNS_DIR",
+                               Path(self._tmp.name) / "runs")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = patch.object(db, "_lock_retry_delays",
+                               return_value=(0.0,))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_h1_probe_retries_until_unlocked(self):
+        seq = [(1, "", "The file is locked: lmsdb.mv.db"), (0, "ok", "")]
+        with patch.object(db, "run_runscript", side_effect=seq) as run:
+            probe = db.jdbc_probe({"url": "jdbc:h2:file:x"}, "jar")
+        self.assertFalse(probe["locked"])
+        self.assertEqual(2, probe.get("attempts"))
+        self.assertEqual(2, run.call_count)
+        self.assertEqual(db.PROBE_TIMEOUT,
+                         run.call_args.kwargs.get("timeout"))
+
+    def test_h2_persistent_lock_bounded_attempts(self):
+        with patch.object(db, "_lock_retry_delays",
+                          return_value=(0.0, 0.0)), \
+                patch.object(db, "run_runscript",
+                             return_value=(1, "", "already in use")) as run:
+            probe = db.jdbc_probe({"url": "u"}, "jar")
+        self.assertTrue(probe["locked"])
+        self.assertEqual(3, probe.get("attempts"))
+        self.assertEqual(3, run.call_count)
+
+    def test_h3_non_lock_failure_never_retries(self):
+        with patch.object(db, "run_runscript",
+                          return_value=(-2, "", "runscript-timeout>45s")) as run:
+            probe = db.jdbc_probe({"url": "u"}, "jar")
+        self.assertFalse(probe["locked"])
+        self.assertEqual(-2, probe["jdbcExit"])
+        self.assertEqual(1, run.call_count)
+        self.assertNotIn("attempts", probe)
+        self.assertEqual(db.PROBE_TIMEOUT,
+                         run.call_args.kwargs.get("timeout"))
+
+    def test_h4_retry_env_default_cap_invalid(self):
+        with patch.dict(os.environ, CLEAN_ENV):
+            os.environ.pop("AWX_DB_LOCK_RETRIES", None)
+            self.assertEqual((db.LOCK_RETRY_BASE_S,), _REAL_LOCK_DELAYS())
+            os.environ["AWX_DB_LOCK_RETRIES"] = "3"
+            self.assertEqual(3, len(_REAL_LOCK_DELAYS()))
+            self.assertAlmostEqual(1.6, _REAL_LOCK_DELAYS()[2])
+            os.environ["AWX_DB_LOCK_RETRIES"] = "9"
+            self.assertEqual(4, len(_REAL_LOCK_DELAYS()))
+            os.environ["AWX_DB_LOCK_RETRIES"] = "bogus"
+            self.assertEqual((db.LOCK_RETRY_BASE_S,), _REAL_LOCK_DELAYS())
+            os.environ["AWX_DB_LOCK_RETRIES"] = "0"
+            self.assertEqual((), _REAL_LOCK_DELAYS())
+
+    def test_h5_gate_classifies_probe_timeout(self):
+        probe = {"probe": "jdbc-open", "locked": False,
+                 "jdbcExit": -2, "detail": "runscript-timeout>45s"}
+        with patch.object(db, "jdbc_probe", return_value=probe):
+            err = db.lock_gate({"mvDb": "x.mv.db"}, "jar", "tables")
+        self.assertEqual("probe-timeout", err.get("reason"))
+        self.assertEqual(5, err.get("_exit"))
+
+    def test_h6_gate_blocks_failed_open_probe(self):
+        probe = {"probe": "jdbc-open", "locked": False,
+                 "jdbcExit": 1, "detail": "IO error reading file"}
+        with patch.object(db, "jdbc_probe", return_value=probe):
+            err = db.lock_gate({"mvDb": "x"}, "jar", "query")
+        self.assertEqual("db-open-failed", err.get("reason"))
+        self.assertEqual(5, err.get("_exit"))
+
+    def test_h7_quick_health_probe_runs_without_retries(self):
+        locked = {"probe": "jdbc-open", "locked": True, "jdbcExit": 1,
+                  "detail": "file is locked"}
+        with patch.dict(os.environ, CLEAN_ENV), \
+                patch.object(db, "live_call",
+                             return_value=(None, {"error": "x"}, None)), \
+                patch.object(db, "find_h2_jar", return_value="j"), \
+                patch.object(db.shutil, "which", return_value="java"), \
+                patch.object(db, "jdbc_probe", return_value=locked) as probe:
+            code, text = capture_raw(db.cmd_quick_health, make_args(
+                db_path=self.db_base, via="auto", no_save=True))
+        self.assertEqual(3, code)
+        self.assertIn("mode=locked", text)
+        self.assertEqual(0, probe.call_args.kwargs.get("retries"))
+
+    def test_h8_csvwrite_retries_transient_lock_once(self):
+        seq = [(None, {"reason": "locked", "locked": True, "jdbcExit": 1,
+                       "detail": "x"}),
+               ({"columns": ["c"], "rows": []}, None)]
+        with patch.object(db, "_csvwrite_once", side_effect=seq) as run:
+            res, err = db.query_via_csvwrite({"url": "u"}, "jar", "SELECT 1")
+        self.assertIsNone(err)
+        self.assertEqual(["c"], res["columns"])
+        self.assertEqual(2, run.call_count)
 
 
 if __name__ == "__main__":

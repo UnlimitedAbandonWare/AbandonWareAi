@@ -3,7 +3,12 @@
 
 목표가 로테이트/재라우팅될 때 한 곳에서 처리한다:
 
-  check            소유 in_progress journal + 소유 lease 요약, switch 필요 여부 JSON
+  check            소유 in_progress journal + 소유 lease 요약, switch 필요 여부 JSON.
+                   소유 stale(>=STALE_HOURS) + 비보호 + 잔여 claim/lease 없는
+                   journal은 check 시점에 auto-reap(abandoned close)으로 자동
+                   회복하고 staleTasks/autoReap으로 보고한다 (--no-auto-reap 시
+                   감지만). 잔여 claim/lease가 붙은 stale task는 deferred-residue
+                   로 보고하며 switch 경로가 해제한다.
   check-goal       Codex 목표 등록 전 안전 판정 (advisory, 항상 exit 0) —
                    활성 목표/P7 흔적이 감지되면 action=UPDATE_EXISTING, 호출자가
                    활성 목표 없음을 보고할 때만 CREATE_NEW + get_goal 회복 스니펫
@@ -333,17 +338,84 @@ def collect(root: Path, agent: str, skip_lease_scan: bool, protect_minutes: int)
     }
 
 
+def reap_stale_rows(root: Path, state: dict, agent: str, keep: set,
+                    auto_reap: bool):
+    """check 시점 stale 소유 journal 처리표 + 안전한 자동 회복(auto-reap).
+
+    stale(>=STALE_HOURS) & 비보호 & 미해제 claim/ownerId-연결 lease가 없는
+    journal만 abandoned로 닫는다 — 잔여 claim/lease가 붙은 stale task는
+    switch의 claim-release/lease-end 경로가 필요하므로 deferred-residue로
+    보고하고 차단 상태를 유지한다. reap 직전 journal을 다시 읽어 idle을
+    재확인한다 — collect 이후 갱신된(살아난) 형제 journal은 닫지 않는다."""
+    rows, reaped, failures = [], [], []
+    claim_tasks = {str(c.get("taskId") or "") for c in state["rawClaims"]
+                   if not c.get("released")}
+    lease_tasks = {str(l.get("ownerId") or "")
+                   for l in state["rawLeases"].values()}
+    for row in state["journals"]:
+        if not row.get("stale"):
+            continue
+        task_id = row["taskId"]
+        entry = {"taskId": task_id, "idleMinutes": row.get("idleMinutes")}
+        if task_id in keep:
+            entry["disposition"] = "kept"
+        elif row.get("protected"):
+            entry["disposition"] = "protected"
+            entry["detail"] = row.get("protectReason")
+        elif not auto_reap:
+            entry["disposition"] = "reported"
+        elif task_id in claim_tasks or task_id in lease_tasks:
+            entry["disposition"] = "deferred-residue"
+            entry["detail"] = ("switch --old-task " + str(task_id) +
+                               " (claim/lease residue; not auto-reaped)")
+        else:
+            doc = _read_json(root / BASE / task_id / "journal.json")
+            idle = idle_minutes((doc or {}).get("updatedAtUtc"), state["now"])
+            if not isinstance(doc, dict):
+                entry["disposition"] = "unreadable"
+            elif doc.get("status") != "in_progress":
+                entry["disposition"] = "already-closed"
+            elif idle is None or idle < STALE_HOURS * 60:
+                entry["disposition"] = "freshened"
+            else:
+                ok, code = run_journal_close(
+                    root, task_id, "abandoned",
+                    "goal-switch barrier: auto-reap stale (idle {}m >= {}h) "
+                    "at check by {}".format(idle, STALE_HOURS, agent),
+                    no_status_doc=True)
+                if ok:
+                    entry["disposition"] = "reaped"
+                    reaped.append(task_id)
+                else:
+                    entry["disposition"] = "reap-failed"
+                    entry["exitCode"] = code
+                    failures.append({"taskId": task_id, "exitCode": code})
+        rows.append(entry)
+    return rows, reaped, failures
+
+
 def cmd_check(root: Path, args) -> int:
     keep = set(args.keep_task or [])
     state = collect(root, args.agent, args.skip_lease_scan, args.protect_minutes)
+    stale_rows, reaped, reap_failures = reap_stale_rows(
+        root, state, args.agent, keep, not args.no_auto_reap)
+    reaped_ids = set(reaped)
     blockers = [j for j in state["journals"]
-                if not j["protected"] and j["taskId"] not in keep]
+                if not j["protected"] and j["taskId"] not in keep
+                and j["taskId"] not in reaped_ids]
     residue = bool(state["claims"]) or any(
         l.get("status") == "expired" for l in state["leases"])
     switch_required = bool(blockers) or residue
     out = {
         "schemaVersion": SCHEMA, "action": "check", "agent": args.agent,
         "root": str(root),
+        "staleTasks": stale_rows,
+        "autoReap": {"enabled": not args.no_auto_reap,
+                     "staleHours": STALE_HOURS,
+                     "reaped": reaped,
+                     "deferredResidue": [e["taskId"] for e in stale_rows
+                                         if e["disposition"] == "deferred-residue"],
+                     "failures": reap_failures},
         "ownedInProgress": state["journals"],
         "ownedInProgressCount": len(state["journals"]),
         "foreignInProgressCount": state["foreignInProgress"],
@@ -379,9 +451,14 @@ def end_lease(root: Path, topic: str, owner_id: str):
     return code == 0, code
 
 
-def run_journal_close(root: Path, task_id: str, result: str, summary: str):
+def run_journal_close(root: Path, task_id: str, result: str, summary: str,
+                      no_status_doc: bool = False):
     cmd = [sys.executable, "-B", str(JOURNAL_PY), "close", "--root", str(root),
            "--task", task_id, "--result", result, "--summary", summary[:MAX_PURPOSE]]
+    if no_status_doc:
+        # check-시점 자동 회복은 운영 정리이므로 상태문서 행을 남기지 않는다 —
+        # switch(명시적 운영자 전환)만 기존처럼 status-doc에 기록한다.
+        cmd.append("--no-status-doc")
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True,
                               encoding="utf-8", errors="replace", timeout=40)
@@ -652,6 +729,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("check", help="소유 in_progress/lease 요약 + switch 필요 여부")
     common(p)
+    p.add_argument("--no-auto-reap", action="store_true",
+                   help="소유 stale journal을 감지/보고만 — 자동 abandoned close 생략")
     p.set_defaults(func=lambda r, a: cmd_check(r, a))
 
     p = sub.add_parser("switch", help="소유 목표 superseded/abandoned + lease 해제")
