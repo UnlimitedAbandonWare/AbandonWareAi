@@ -33,8 +33,6 @@ public class HybridLlmGatewayProbeService {
     private final LlmRouteScorer scorer;
     private final Environment environment;
     @Autowired(required = false)
-    private com.example.lms.agent.GroqFreeTierGuard groqFreeTierGuard;
-    @Autowired(required = false)
     private org.springframework.beans.factory.ObjectProvider<com.example.lms.learning.gemini.GeminiGateway> geminiGateway;
     // All model names on one Ollama service share capacity. Held by the actual
     // dispatch worker, so a caller timeout cannot prematurely free the slot.
@@ -73,6 +71,12 @@ public class HybridLlmGatewayProbeService {
         meta.put("enforcement", properties == null ? "observe" : properties.getEnforcement().name().toLowerCase(Locale.ROOT));
         meta.put("probeEnabled", properties == null || properties.getProbe().isEnabled());
         meta.put("endpointHost", endpointHost(cfg == null ? null : cfg.getBaseUrl()));
+        if (com.example.lms.llm.OpenAiCompatBaseUrl.isRetiredGroq(
+                routeKey, provider, cfg == null ? null : cfg.getBaseUrl())) {
+            meta.put("disabledReason", "provider_retired");
+            return RoutingEligibility.blocked(routeKey, provider, model, stage, 0,
+                    cfg != null && cfg.isFallbackOnly(), List.of(LlmFailureClass.DISABLED), meta);
+        }
 
         // These are the builder's mandatory admission gates, including in OBSERVE
         // and disabled-probe modes. Discovery never creates a client or calls HTTP.
@@ -114,7 +118,7 @@ public class HybridLlmGatewayProbeService {
                 meta.put("credentialEnv", safeCredentialEnv);
             }
             boolean providerAliases = switch (provider) {
-                case "groq", "cerebras", "openrouter", "opencode" -> true;
+                case "cerebras", "openrouter", "opencode" -> true;
                 default -> false;
             };
             String credential = null;
@@ -139,15 +143,6 @@ public class HybridLlmGatewayProbeService {
                 meta.put("disabledReason", credentialReason != null ? credentialReason
                         : isEnvName(credentialEnv) ? "missing " + credentialEnv.trim()
                         : "missing_provider_api_key");
-            } else if ("groq".equals(provider)) {
-                // Match the mandatory wire-admission proof before advertising
-                // a cloud route. This read-only check never reserves quota.
-                String reason = groqFreeTierGuard == null ? "groq_free_guard_unavailable"
-                        : groqFreeTierGuard.disabledReason(model, credential);
-                if (StringUtils.hasText(reason)) {
-                    failures.add(LlmFailureClass.AUTH_MISSING);
-                    meta.put("disabledReason", SafeRedactor.traceLabelOrFallback(reason, "groq_admission_unavailable"));
-                }
             }
         }
         if (cfg.isManagedFileSearch() && isLocalProvider(provider)) {
@@ -563,7 +558,6 @@ public class HybridLlmGatewayProbeService {
         if (environment == null) return null;
         KeyResolver resolver = new KeyResolver(environment);
         return switch (provider) {
-            case "groq" -> resolver.resolveGroqApiKeyStrict();
             case "cerebras" -> resolver.resolveCerebrasApiKeyStrict();
             case "openrouter" -> resolver.resolveOpenRouterApiKeyStrict();
             case "opencode" -> resolver.resolveOpenCodeApiKeyStrict();
@@ -584,7 +578,6 @@ public class HybridLlmGatewayProbeService {
         }
         return switch (provider == null ? "" : provider.toLowerCase(Locale.ROOT)) {
             case "openai" -> "OPENAI_API_KEY";
-            case "groq" -> "GROQ_API_KEY";
             case "gemini" -> "GEMINI_API_KEY";
             case "mistral" -> "MISTRAL_API_KEY";
             case "anthropic" -> "ANTHROPIC_API_KEY";

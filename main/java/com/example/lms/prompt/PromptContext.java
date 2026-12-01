@@ -4,6 +4,8 @@ import dev.langchain4j.rag.content.Content;
 import com.example.lms.ensemble.SampledCandidate;
 import dev.langchain4j.data.document.Document;
 import com.example.lms.dto.RagEvidenceMetadata;
+import com.example.lms.service.ChatConversationContext.Scope;
+import com.example.lms.service.ChatHistoryService.RecentHistoryTurn;
 import com.example.lms.service.rag.pre.CognitiveState;
 import com.example.lms.rag.model.QueryDomain;
 import com.example.lms.guard.GuardProfile;
@@ -47,6 +49,7 @@ public class PromptContext {
     private final String fileContext;
     private final Boolean ragEnabled;
     private final String memory;
+    private final boolean topicMemoryScoped;
     private final String intent;
     private final String domain;
     private final Map<String, Set<String>> interactionRules;
@@ -60,14 +63,17 @@ public class PromptContext {
     private final QueryDomain queryDomain;
     private final GuardProfile guardProfile;
     private final VisionMode visionMode;
+    private final boolean generalBackgroundAllowed;
     private final AnswerMode answerMode;
     private final MemoryMode memoryMode;
 
     // Newly added: history/systemInstruction/verbosityHint/unsupportedClaims
     private final String history;
+    private final List<RecentHistoryTurn> recentHistoryTurns;
     private final String systemInstruction;
     private final Map<String, String> responsePreferences;
     private final Integer focusAnswerLengthChars;
+    private final Scope conversationScope;
     private final String focusAnswerInstruction;
     private final boolean focusNativeGoogleSearch;
     private final String verbosityHint;
@@ -95,6 +101,9 @@ public class PromptContext {
     private final Map<String, Double> contextRefinementSignals;
     private final List<String> sourceUrls;
     private final List<String> officialSources;
+    private final com.example.lms.service.rag.graph.reasoning.ChatRelationReasoning relationReasoning;
+    private final boolean unresolvedEntityIdentity;
+    private final String unresolvedEntityName;
 
 
     private PromptContext(Builder b) {
@@ -111,6 +120,7 @@ public class PromptContext {
         this.fileContext = b.fileContext;
         this.ragEnabled = b.ragEnabled;
         this.memory = b.memory;
+        this.topicMemoryScoped = b.topicMemoryScoped;
         this.intent = b.intent;
         this.domain = b.domain;
         if (b.interactionRules == null) {
@@ -136,12 +146,15 @@ public class PromptContext {
         this.queryDomain = b.queryDomain;
         this.guardProfile = b.guardProfile;
         this.visionMode = b.visionMode;
+        this.generalBackgroundAllowed = b.generalBackgroundAllowed;
         this.answerMode = b.answerMode;
         this.memoryMode = b.memoryMode;
         this.history = b.history;
+        this.recentHistoryTurns = b.recentHistoryTurns == null ? List.of() : List.copyOf(b.recentHistoryTurns);
         this.systemInstruction = b.systemInstruction;
         this.responsePreferences = b.responsePreferences == null ? Map.of() : Map.copyOf(b.responsePreferences);
         this.focusAnswerLengthChars = b.focusAnswerLengthChars;
+        this.conversationScope = b.conversationScope;
         this.focusAnswerInstruction = b.focusAnswerInstruction;
         this.focusNativeGoogleSearch = b.focusNativeGoogleSearch;
         this.verbosityHint = b.verbosityHint;
@@ -170,6 +183,9 @@ public class PromptContext {
                 : java.util.Collections.emptyMap();
         this.sourceUrls = b.sourceUrls != null ? snapshotList(b.sourceUrls) : java.util.Collections.emptyList();
         this.officialSources = b.officialSources != null ? snapshotList(b.officialSources) : java.util.Collections.emptyList();
+        this.relationReasoning = b.relationReasoning;
+        this.unresolvedEntityIdentity = b.unresolvedEntityIdentity;
+        this.unresolvedEntityName = b.unresolvedEntityName;
 
     }
 
@@ -187,11 +203,13 @@ public class PromptContext {
     public String fileContext() { return fileContext; }
     public Boolean ragEnabled() { return ragEnabled; }
     public String memory() { return memory; }
+    public boolean topicMemoryScoped() { return topicMemoryScoped; }
     public String intent() { return intent; }
     public String domain() { return domain; }
     public QueryDomain queryDomain() { return queryDomain; }
     public GuardProfile guardProfile() { return guardProfile; }
     public VisionMode visionMode() { return visionMode; }
+    public boolean generalBackgroundAllowed() { return generalBackgroundAllowed; }
     public AnswerMode answerMode() { return answerMode; }
     public MemoryMode memoryMode() { return memoryMode; }
     public Map<String, Set<String>> interactionRules() { return interactionRules; }
@@ -204,9 +222,11 @@ public class PromptContext {
     public List<RagEvidenceMetadata> evidence() { return evidence; }
     // Newly added getters
     public String history() { return history; }
+    public List<RecentHistoryTurn> recentHistoryTurns() { return recentHistoryTurns; }
     public String systemInstruction() { return systemInstruction; }
     public Map<String, String> responsePreferences() { return responsePreferences; }
     public Integer focusAnswerLengthChars() { return focusAnswerLengthChars; }
+    public Scope conversationScope() { return conversationScope; }
     public String focusAnswerInstruction() { return focusAnswerInstruction; }
     public boolean focusNativeGoogleSearch() { return focusNativeGoogleSearch; }
     public String verbosityHint() { return verbosityHint; }
@@ -237,6 +257,11 @@ public class PromptContext {
     public List<String> getSourceUrls() { return sourceUrls; }
     public List<String> officialSources() { return officialSources; }
     public List<String> getOfficialSources() { return officialSources; }
+    public com.example.lms.service.rag.graph.reasoning.ChatRelationReasoning relationReasoning() {
+        return relationReasoning;
+    }
+    public boolean unresolvedEntityIdentity() { return unresolvedEntityIdentity; }
+    public String unresolvedEntityName() { return unresolvedEntityName; }
 
     public Builder toBuilder() {
         return builder()
@@ -252,11 +277,13 @@ public class PromptContext {
                 .fileContext(fileContext)
                 .ragEnabled(ragEnabled)
                 .memory(memory)
+                .topicMemoryScoped(topicMemoryScoped)
                 .intent(intent)
                 .domain(domain)
                 .queryDomain(queryDomain)
                 .guardProfile(guardProfile)
                 .visionMode(visionMode)
+                .generalBackgroundAllowed(generalBackgroundAllowed)
                 .answerMode(answerMode)
                 .memoryMode(memoryMode)
                 .interactionRules(interactionRules)
@@ -268,9 +295,11 @@ public class PromptContext {
                 .localDocs(localDocs)
                 .evidence(evidence)
                 .history(history)
+                .recentHistoryTurns(recentHistoryTurns)
                 .systemInstruction(systemInstruction)
                 .responsePreferences(responsePreferences)
                 .focusAnswerLengthChars(focusAnswerLengthChars)
+                .conversationScope(conversationScope)
                 .focusAnswerInstruction(focusAnswerInstruction)
                 .focusNativeGoogleSearch(focusNativeGoogleSearch)
                 .verbosityHint(verbosityHint)
@@ -296,7 +325,10 @@ public class PromptContext {
                 .resolvedLoadout(resolvedLoadout)
                 .contextRefinementSignals(contextRefinementSignals)
                 .sourceUrls(sourceUrls)
-                .officialSources(officialSources);
+                .officialSources(officialSources)
+                .relationReasoning(relationReasoning)
+                .unresolvedEntityIdentity(unresolvedEntityIdentity)
+                .unresolvedEntityName(unresolvedEntityName);
     }
 
     // --- Builder ---
@@ -322,6 +354,9 @@ public class PromptContext {
         private Map<String, Double> contextRefinementSignals;
         private List<String> sourceUrls;
         private List<String> officialSources;
+        private com.example.lms.service.rag.graph.reasoning.ChatRelationReasoning relationReasoning;
+        private boolean unresolvedEntityIdentity;
+        private String unresolvedEntityName;
 
         private String id;
         private String title;
@@ -336,11 +371,13 @@ public class PromptContext {
         private String fileContext;
         private Boolean ragEnabled;
         private String memory;
+        private boolean topicMemoryScoped;
         private String intent;
         private String domain;
         private QueryDomain queryDomain;
         private GuardProfile guardProfile;
         private VisionMode visionMode;
+        private boolean generalBackgroundAllowed;
         private AnswerMode answerMode = AnswerMode.BALANCED;
         private MemoryMode memoryMode = MemoryMode.HYBRID;
         private Map<String, Set<String>> interactionRules;
@@ -354,9 +391,11 @@ public class PromptContext {
 
         // Newly added builder fields
         private String history;
+        private List<RecentHistoryTurn> recentHistoryTurns;
         private String systemInstruction;
         private Map<String, String> responsePreferences;
         private Integer focusAnswerLengthChars;
+        private Scope conversationScope = Scope.DEFAULT;
         private String focusAnswerInstruction;
         private boolean focusNativeGoogleSearch;
         private String verbosityHint;
@@ -377,11 +416,13 @@ public class PromptContext {
         public Builder fileContext(String s) { this.fileContext = s; return this; }
         public Builder ragEnabled(Boolean v) { this.ragEnabled = v; return this; }
         public Builder memory(String s) { this.memory = s; return this; }
+        public Builder topicMemoryScoped(boolean value) { this.topicMemoryScoped = value; return this; }
         public Builder intent(String s) { this.intent = s; return this; }
         public Builder domain(String s) { this.domain = s; return this; }
         public Builder queryDomain(QueryDomain d) { this.queryDomain = d; return this; }
         public Builder guardProfile(GuardProfile p) { this.guardProfile = p; return this; }
         public Builder visionMode(VisionMode v) { this.visionMode = v; return this; }
+        public Builder generalBackgroundAllowed(boolean allowed) { this.generalBackgroundAllowed = allowed; return this; }
         public Builder answerMode(AnswerMode m) { this.answerMode = m; return this; }
         public Builder memoryMode(MemoryMode m) { this.memoryMode = m; return this; }
         public Builder interactionRules(Map<String, Set<String>> m) { this.interactionRules = m; return this; }
@@ -400,12 +441,20 @@ public class PromptContext {
 
         // Newly added builder methods to satisfy legacy callers
         public Builder history(String s) { this.history = s; return this; }
+        public Builder recentHistoryTurns(List<RecentHistoryTurn> turns) {
+            this.recentHistoryTurns = turns;
+            return this;
+        }
         public Builder systemInstruction(String s) { this.systemInstruction = s; return this; }
         public Builder responsePreferences(Map<String, String> values) {
             this.responsePreferences = values == null ? Map.of() : Map.copyOf(values); return this;
         }
         public Builder verbosityHint(String s) { this.verbosityHint = s; return this; }
         public Builder focusNativeGoogleSearch(boolean value) { this.focusNativeGoogleSearch = value; return this; }
+        public Builder conversationScope(Scope scope) {
+            this.conversationScope = java.util.Objects.requireNonNull(scope);
+            return this;
+        }
         public Builder focusAnswerLengthChars(Integer value) { if(value!=null&&(value<80||value>800))throw new IllegalArgumentException("invalid_focus_answer_length");this.focusAnswerLengthChars=value;return this; }
         public Builder focusAnswerInstruction(String value) { if(value!=null&&(value.codePointCount(0,value.length())>com.example.lms.assist.NovaFocusSettings.ANSWER_INSTRUCTION_MAX_CHARS||value.codePoints().anyMatch(c->Character.isISOControl(c)&&c!='\n'&&c!='\t')))throw new IllegalArgumentException("invalid_focus_answer_instruction");this.focusAnswerInstruction=value;return this; }
         public Builder unsupportedClaims(List<String> list) { this.unsupportedClaims = list; return this; }
@@ -439,6 +488,18 @@ public class PromptContext {
         public Builder contextRefinementSignals(Map<String, Double> signals) { this.contextRefinementSignals = signals; return this; }
         public Builder sourceUrls(List<String> urls) { this.sourceUrls = urls; return this; }
         public Builder officialSources(List<String> urls) { this.officialSources = urls; return this; }
+        public Builder relationReasoning(com.example.lms.service.rag.graph.reasoning.ChatRelationReasoning reasoning) {
+            this.relationReasoning = reasoning;
+            return this;
+        }
+        public Builder unresolvedEntityIdentity(boolean value) {
+            this.unresolvedEntityIdentity = value;
+            return this;
+        }
+        public Builder unresolvedEntityName(String value) {
+            this.unresolvedEntityName = value;
+            return this;
+        }
 
 
         public PromptContext build() { return new PromptContext(this); }

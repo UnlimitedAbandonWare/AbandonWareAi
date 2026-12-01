@@ -10,13 +10,20 @@ public final class RequestedModelSelection {
         begin(model, null);
     }
     public static void begin(String model, String ownerHash) {
+        begin(model, ownerHash, null);
+    }
+    public static void begin(String model, String ownerHash, String preferredMainModel) {
         TraceStore.putInternal(KEY, model == null || model.isBlank() ? null : model.trim());
+        TraceStore.putInternal(KEY + ".mainPreference", preferredMainModel);
         TraceStore.putInternal(KEY + ".oauthApiOnly", null);
         TraceStore.putInternal(KEY + ".outputLimit", null);
         TraceStore.putInternal(KEY + ".mainDecision", null);
         TraceStore.putInternal(KEY + ".mainRole", null);
         TraceStore.putInternal(KEY + ".mainConstruction", null);
         TraceStore.putInternal(KEY + ".owner", ownerHash);
+    }
+    public static boolean prefersMainModel(String model) {
+        return model != null && model.equals(TraceStore.get(KEY + ".mainPreference"));
     }
     /** Separate, explicit billing policy; ordinary strict selections never enable it. */
     public static void allowOAuthApiFallback(boolean allowed) {
@@ -25,10 +32,13 @@ public final class RequestedModelSelection {
                 && ChatGptOAuthRegistration.isRoute(id) ? Boolean.TRUE : null);
     }
     public static boolean oauthApiOnly(String model) {
-        return matches(model) && ChatGptOAuthRegistration.isRoute(model)
+        return !com.example.lms.service.chat.ChatRunExecutionContext.requiresChatOAuth()
+                && matches(model) && ChatGptOAuthRegistration.isRoute(model)
                 && Boolean.TRUE.equals(TraceStore.get(KEY + ".oauthApiOnly"));
     }
     public static String ownerHash() {
+        if (com.example.lms.service.chat.ChatRunExecutionContext.requiresChatOAuth())
+            return com.example.lms.service.chat.ChatRunExecutionContext.chatOAuthOwnerHash();
         Object value=TraceStore.get(KEY + ".owner");
         return value instanceof String hash && hash.matches("[0-9a-f]{64}") ? hash : null;
     }

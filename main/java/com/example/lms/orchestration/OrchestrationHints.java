@@ -13,6 +13,7 @@ public class OrchestrationHints {
     private String plateId;
     private Integer webTopK;
     private Integer vecTopK;
+    private Double vecMinScore;
     private Long webBudgetMs;
     private Long vecBudgetMs;
     private Long auxLlmBudgetMs;

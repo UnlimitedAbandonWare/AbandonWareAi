@@ -57,22 +57,37 @@ public class WorkflowOrchestrator {
     public String ensurePlanSelected(GuardContext ctx, AnswerMode answerMode,
                                     QueryDomain domain, String userQuery,
                                     boolean hasAttachments) {
+        return ensurePlanSelected(ctx, answerMode, domain, userQuery, hasAttachments, false);
+    }
+
+    public String ensurePlanSelected(GuardContext ctx, AnswerMode answerMode,
+                                    QueryDomain domain, String userQuery,
+                                    boolean hasAttachments, boolean automaticIdentityDiscovery) {
         if (ctx == null) return null;
         // HTTP prefetch and budget projection pass GENERAL before ChatWorkflow classifies
         // the query. Resolve only the existing community route at this early boundary.
         QueryDomain routedDomain = domain;
+        boolean lowRiskIdentityDomain = domain != null && domain.isLowRisk();
         if (domain == QueryDomain.GENERAL) {
             QueryDomain classified = queryDomainClassifier.classify(userQuery);
+            lowRiskIdentityDomain = classified.isLowRisk();
             if (classified == QueryDomain.GAME || classified == QueryDomain.SUBCULTURE) {
                 routedDomain = classified;
             }
         }
-        boolean communityDefault = enabled
-                && (routedDomain == QueryDomain.GAME || routedDomain == QueryDomain.SUBCULTURE)
-                && "safe".equals(ctx.getPlanId()) && "safe".equals(ctx.getMode())
+        boolean implicitSafe = "safe".equals(ctx.getPlanId()) && "safe".equals(ctx.getMode())
                 && "S1".equals(ctx.getHeaderMode()) && !ctx.isOfficialOnly()
                 && !ctx.isSensitiveTopic()
                 && (ctx.getDomainProfile() == null || ctx.getDomainProfile().isBlank());
+        boolean communityDefault = enabled && implicitSafe
+                && (routedDomain == QueryDomain.GAME || routedDomain == QueryDomain.SUBCULTURE);
+        if (enabled && implicitSafe && automaticIdentityDiscovery && lowRiskIdentityDomain
+                && !ctx.isHighRiskQuery() && !hasAttachments && !communityDefault) {
+            // Apply the existing automatic plan and its evidence gate to the implicit identity lookup.
+            ctx.setPlanId("safe_autorun.v1");
+            TraceStore.put("plan.auto", ctx.getPlanId());
+            return ctx.getPlanId();
+        }
         if (ctx.getPlanId() != null && !ctx.getPlanId().isBlank() && !communityDefault) {
             return ctx.getPlanId();
         }

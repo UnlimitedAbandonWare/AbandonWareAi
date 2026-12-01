@@ -124,7 +124,7 @@ public class LlmGatewayProperties {
 
     public static class Cloud {
         private boolean enabled = false;
-        private String routeKey = "api3";
+        private String routeKey;
 
         public boolean isEnabled() {
             return enabled;

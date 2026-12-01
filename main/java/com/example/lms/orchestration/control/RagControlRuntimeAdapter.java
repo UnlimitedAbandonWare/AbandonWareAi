@@ -22,7 +22,7 @@ public final class RagControlRuntimeAdapter {
             "not_run", "draft_presence", "entity_validation", "context_presence", "claim_verification",
             "source_credibility", "meta_check", "fact_classification", "evidence_coverage", "correction");
     private static final Set<String> VERIFIER_TERMINAL_REASONS = Set.of(
-            "pass", "corrected", "insufficient", "rejected", "unknown");
+            "pass", "corrected", "partial", "insufficient", "rejected", "unknown");
 
     public static void capturePresentationInput(RuntimeInput input) {
         TraceStore.putInternal(PRESENTATION_INPUT_TRACE_KEY, input);
@@ -31,6 +31,10 @@ public final class RagControlRuntimeAdapter {
     public static RuntimeInput currentPresentationInput() {
         Object value = TraceStore.get(PRESENTATION_INPUT_TRACE_KEY);
         return value instanceof RuntimeInput input ? input : null;
+    }
+
+    static boolean finalBodyMissing(RuntimeInput input) {
+        return input != null && input.hardGuardHeld() && Boolean.TRUE.equals(TraceStore.get("finalAnswer.bodyMissing"));
     }
 
     public List<RagControlFinding> collect(
@@ -144,9 +148,10 @@ public final class RagControlRuntimeAdapter {
                     && !SafeRedactor.hashValue(timelineId).equals(row.get("requestExecutionHash"))) return false;
             int logical = positiveInt(row.get("logicalCallOrdinal"));
             int attempt = positiveInt(row.get("attemptOrdinal"));
+            int dropped = nonNegativeInt(row.get("attemptDropped"));
             if (logical <= 0 || attempt <= 0
-                    || positiveInt(row.get("attemptTotal")) != safeAttempts.size()
-                    || nonNegativeInt(row.get("attemptDropped")) != 0
+                    || dropped < 0
+                    || positiveInt(row.get("attemptTotal")) != safeAttempts.size() + dropped
                     || !ordinalPairs.add(logical + ":" + attempt)) return false;
             boolean receipt = Boolean.TRUE.equals(row.get("providerReceiptObserved"));
             boolean provider = Boolean.TRUE.equals(row.get("providerAttemptObserved"));
@@ -228,7 +233,8 @@ public final class RagControlRuntimeAdapter {
         Object reason = TraceStore.get("finalAnswer.releaseReason");
         if (reason instanceof String value && java.util.Set.of(
                 "verification_insufficient", "verification_rejected",
-                "verification_state_inconsistent", "verification_outcome_unknown").contains(value)) {
+                "verification_state_inconsistent", "verification_outcome_unknown",
+                "claim_source_binding_unresolved", "verification_partial_withheld", "final_answer_blank").contains(value)) {
             return Map.of("releaseGuardHeld", true, "releaseReason", value);
         }
         return Map.of("releaseGuardHeld", true);
@@ -365,14 +371,15 @@ public final class RagControlRuntimeAdapter {
     }
 
     private RagControlFinding finalFinding(RuntimeInput input, LineageProof proof) {
-        if (input.answerBlank()) {
+        boolean bodyMissing = finalBodyMissing(input);
+        if (input.answerBlank() || bodyMissing) {
             return finding(
                     RagControlFinding.Stage.FINAL,
                     RagControlFinding.FailureClass.SILENT_FAILURE,
                     RagControlFinding.EvidenceStatus.VERIFIED,
                     RagControlFinding.Authority.VERIFICATION,
                     RagActionPlan.Action.HOLD,
-                    "silent_failure",
+                    bodyMissing ? "final_answer_blank" : "silent_failure",
                     proof,
                     Map.of("selectedCount", 0));
         }
@@ -611,11 +618,27 @@ public final class RagControlRuntimeAdapter {
         SUPPORTED_EXCERPT("verification_unavailable_excerpt"),
         VERIFICATION_GUIDANCE("verification_unavailable_guidance"),
         INSUFFICIENT_EXCERPT("verification_insufficient_excerpt"),
-        INSUFFICIENT_GUIDANCE("verification_insufficient_guidance");
+        INSUFFICIENT_GUIDANCE("verification_insufficient_guidance"),
+        PUBLISHED_CHARACTER_EXCERPT("published_character_excerpt"),
+        VERIFIED_SUBSET("verification_supported_subset"),
+        CITED_VERIFIED_SUBSET("verification_cited_supported_subset"),
+        ATTRIBUTED_VERIFIED_SUBSET("verification_attributed_supported_subset"),
+        PROVISIONAL_ANSWER("verification_provisional_answer"),
+        SUBJECT_MISMATCH_GUIDANCE("answer_subject_mismatch"),
+        SUBJECT_EVIDENCE_GUIDANCE("answer_subject_evidence_missing");
 
         private final String reasonCode;
         NonModelRelease(String reasonCode) { this.reasonCode = reasonCode; }
         public String reasonCode() { return reasonCode; }
+
+        static NonModelRelease fromReason(String reason) {
+            for (NonModelRelease release : values()) {
+                if (release != NONE && release.reasonCode.equals(reason)) {
+                    return release;
+                }
+            }
+            return NONE;
+        }
     }
 
     private static String boundBodyHash(String body) {
@@ -664,15 +687,13 @@ public final class RagControlRuntimeAdapter {
         }
 
         public RuntimeInput withNonModelRelease(String reason, String finalBody) {
-            NonModelRelease kind = "verification_unavailable_excerpt".equals(reason)
-                    ? NonModelRelease.SUPPORTED_EXCERPT
-                    : "verification_unavailable_guidance".equals(reason)
-                    ? NonModelRelease.VERIFICATION_GUIDANCE
-                    : "verification_insufficient_excerpt".equals(reason)
-                    ? NonModelRelease.INSUFFICIENT_EXCERPT
-                    : "verification_insufficient_guidance".equals(reason)
-                    ? NonModelRelease.INSUFFICIENT_GUIDANCE : NonModelRelease.NONE;
-            if (kind == NonModelRelease.NONE) {
+            NonModelRelease kind = NonModelRelease.fromReason(reason);
+            boolean subsetWithMarkdownLink = kind == NonModelRelease.VERIFIED_SUBSET
+                    && finalBody != null && finalBody.contains("](");
+            boolean attributedSubsetWithoutLink = (kind == NonModelRelease.ATTRIBUTED_VERIFIED_SUBSET
+                    || kind == NonModelRelease.CITED_VERIFIED_SUBSET)
+                    && (finalBody == null || !finalBody.contains("](https://"));
+            if (kind == NonModelRelease.NONE || subsetWithMarkdownLink || attributedSubsetWithoutLink) {
                 return new RuntimeInput(ragRequested, retrievedCount, citableCount, answerBlank,
                         verificationKnown, verificationAccepted, hardGuardHeld,
                         finalBoundaryReached, verificationRequired);
@@ -695,15 +716,47 @@ public final class RagControlRuntimeAdapter {
         boolean hasNonModelRelease() { return nonModelRelease != NonModelRelease.NONE; }
 
         boolean nonModelReleaseEligible() {
-            boolean insufficient = nonModelRelease == NonModelRelease.INSUFFICIENT_EXCERPT
-                    || nonModelRelease == NonModelRelease.INSUFFICIENT_GUIDANCE;
-            boolean verdictEligible = insufficient
-                    ? verificationKnown && "insufficient".equals(TraceStore.get("finalAnswer.verificationStatus"))
-                    : ragRequested && !verificationKnown;
-            return verificationRequired && verdictEligible && !verificationAccepted
+            Object status = TraceStore.get("finalAnswer.verificationStatus");
+            boolean verdictEligible = switch (nonModelRelease) {
+                case VERIFIED_SUBSET -> verificationKnown && "partial".equals(status) && citableCount == 0;
+                case ATTRIBUTED_VERIFIED_SUBSET, CITED_VERIFIED_SUBSET ->
+                        verificationKnown && "partial".equals(status) && citableCount > 0
+                        && Boolean.TRUE.equals(TraceStore.get("factVerifier.attributedRepair.accepted"));
+                case INSUFFICIENT_EXCERPT, INSUFFICIENT_GUIDANCE ->
+                        verificationKnown && "insufficient".equals(status);
+                case PROVISIONAL_ANSWER -> provisionalReleaseAuthorized(status);
+                default -> ragRequested && !verificationKnown;
+            };
+            boolean releaseEligible = nonModelRelease == NonModelRelease.PUBLISHED_CHARACTER_EXCERPT
+                    ? ragRequested && citableCount == 1
+                    : verificationRequired && verdictEligible && !verificationAccepted;
+            if (nonModelRelease == NonModelRelease.SUBJECT_MISMATCH_GUIDANCE
+                    || nonModelRelease == NonModelRelease.SUBJECT_EVIDENCE_GUIDANCE) {
+                releaseEligible = ragRequested && citableCount == 0
+                        && "UNVERIFIED".equals(TraceStore.get("finalAnswer.releaseStatus"))
+                        && nonModelRelease.reasonCode().equals(TraceStore.get("finalAnswer.releaseReason"))
+                        && Boolean.FALSE.equals(TraceStore.get("finalAnswer.memorySaveAllowed"));
+            }
+            return releaseEligible
                     && !hardGuardHeld && finalBoundaryReached && !answerBlank
                     && nonModelBodyHash != null && nonModelTimelineId != null
                     && !nonModelTimelineId.isBlank();
+        }
+
+        private boolean provisionalReleaseAuthorized(Object verificationStatus) {
+            Object originalReason = TraceStore.get("finalAnswer.originalReleaseReason");
+            boolean unresolved = switch (String.valueOf(verificationStatus)) {
+                case "unknown", "fail_soft", "insufficient", "partial" -> true;
+                case "not_run" -> !verificationKnown && citableCount == 0
+                        && ("verification_not_required".equals(originalReason)
+                                || "general_background_without_verified_evidence".equals(originalReason));
+                default -> false;
+            };
+            return unresolved
+                    && "UNVERIFIED".equals(TraceStore.get("finalAnswer.releaseStatus"))
+                    && Boolean.TRUE.equals(TraceStore.get("finalAnswer.releaseAllowed"))
+                    && NonModelRelease.PROVISIONAL_ANSWER.reasonCode().equals(TraceStore.get("finalAnswer.releaseReason"))
+                    && Boolean.FALSE.equals(TraceStore.get("finalAnswer.memorySaveAllowed"));
         }
 
         boolean matchesNonModelBody(String body) {

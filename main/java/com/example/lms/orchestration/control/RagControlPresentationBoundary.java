@@ -20,6 +20,9 @@ public final class RagControlPresentationBoundary {
             "응답 처리 상태를 확인할 수 없어 답변 표시를 일시 중단했습니다. 잠시 후 다시 시도해 주세요.";
     static final String MODEL_FAILURE_NOTICE =
             "모델 응답을 생성하지 못했습니다. 잠시 후 다시 시도해 주세요.";
+    private static final String CLAIM_SOURCE_HOLD_NOTICE = "ragControl.claimSourceHoldNotice.internal";
+    private static final java.util.regex.Pattern HOLD_SUBJECT =
+            java.util.regex.Pattern.compile("[\\p{L}\\p{N}][\\p{L}\\p{M}\\p{N} .·_+#-]{0,63}");
 
     private final RagControlCoordinator coordinator;
     private final RagControlRuntimeAdapter runtimeAdapter;
@@ -56,22 +59,36 @@ public final class RagControlPresentationBoundary {
         return projectResult(semanticAnswer, ragRequested).visibleAnswer();
     }
 
+    public static String claimSourceHoldNotice(String subject) {
+        if (subject == null || !HOLD_SUBJECT.matcher(subject).matches()) return null;
+        return "‘" + subject + "’에 대한 추천은 원문 근거로 확인하지 못했어요.";
+    }
+
+    public static boolean isClaimSourceHoldNotice(String text) {
+        if (text == null || !text.startsWith("‘")) return false;
+        int subjectEnd = text.indexOf('’', 1);
+        return subjectEnd > 1 && text.equals(claimSourceHoldNotice(text.substring(1, subjectEnd)));
+    }
+
+    public static void captureClaimSourceHoldNotice(String subject) {
+        TraceStore.putInternal(CLAIM_SOURCE_HOLD_NOTICE, claimSourceHoldNotice(subject));
+    }
+
     public Projection projectResult(String semanticAnswer, boolean ragRequested) {
         com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
-        if (!ragRequested) {
+        RagControlRuntimeAdapter.RuntimeInput input = RagControlRuntimeAdapter.currentPresentationInput();
+        if (!ragRequested || (input != null && !input.ragRequested())) {
+            if (RagControlRuntimeAdapter.finalBodyMissing(input)) {
+                String notice = com.example.lms.service.postprocess.OutputSanitizer.MISSING_BODY_NOTICE;
+                return new Projection(notice, notice, true, null);
+            }
             return Projection.passThrough(semanticAnswer);
         }
         long startedNanos = System.nanoTime();
-        RagControlRuntimeAdapter.RuntimeInput input =
-                RagControlRuntimeAdapter.currentPresentationInput();
         try {
             if (input == null) {
                 // 워크플로 입력 미수집은 제어-계층 갭 — 근거 부족 상태로 위장하지 않는다.
                 input = RagControlRuntimeAdapter.RuntimeInput.controlGap();
-            } else if (!input.ragRequested()) {
-                // 워크플로가 RAG 경로를 타지 않은 응답(인사 스킵, 명시적 OFF)은
-                // UI 요청 토글만으로 다시 RAG 미완료로 판정하지 않는다.
-                return Projection.passThrough(semanticAnswer);
             }
             if (input.hasNonModelRelease() && !input.matchesNonModelBody(semanticAnswer)) {
                 input = input.withHardGuardHeld();
@@ -91,6 +108,13 @@ public final class RagControlPresentationBoundary {
                 if (hardGuardInversion || disclosureLeak) {
                     return Projection.failClosed(plan);
                 }
+                if (plan.shouldStop() && plan.hardGuardLocked()
+                        && "existing_release_guard_hold".equals(plan.reasonCode())
+                        && "claim_source_binding_unresolved".equals(TraceStore.get("finalAnswer.releaseReason"))
+                        && TraceStore.get(CLAIM_SOURCE_HOLD_NOTICE) instanceof String notice
+                        && notice.equals(semanticAnswer)) {
+                    return new Projection(notice, notice, true, plan);
+                }
                 return Projection.from(semanticAnswer, plan);
             });
         } catch (RuntimeException failure) {
@@ -99,7 +123,7 @@ public final class RagControlPresentationBoundary {
                     failure.getClass().getSimpleName(), "runtime_exception"));
             RagActionPlan failSafe = coordinator.failSafePlan(input != null && input.hardGuardHeld());
             coordinator.observeFailure(failSafe, System.nanoTime() - startedNanos, false, false);
-            return Projection.failClosed(failSafe);
+            return new Projection(CONTROL_FAILURE_NOTICE, CONTROL_FAILURE_NOTICE, true, failSafe);
         }
     }
 

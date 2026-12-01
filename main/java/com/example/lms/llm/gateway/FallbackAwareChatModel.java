@@ -545,6 +545,7 @@ public final class FallbackAwareChatModel implements com.example.lms.llm.NamedCh
                 // 2026-11-03 user-ratified no-resend-after-dispatch rule:
                 // docs/agents-rules/DEMO1-NO-RESEND-AFTER-DISPATCH-20261103.md
                 if (nextFallbackResolver == null || !(fallbackAllowed(fallbackFailure, fbClass)
+                        || oauthApiOnlyPolicy && paidRejectionBeforeOutput(fallbackFailure, fbClass)
                         || localOriginDeviceReplay && localOriginDefiniteContinuation(fallbackFailure, fbClass)))
                     throw terminalFailure(fallbackFailure, true);
                 ex = fallbackFailure;
@@ -664,6 +665,16 @@ public final class FallbackAwareChatModel implements com.example.lms.llm.NamedCh
         return exhausted;
     }
 
+    private static boolean paidRejectionBeforeOutput(Throwable failure, LlmFailureClass failureClass) {
+        int status = ChatFallbackPolicy.httpStatusOf(failure);
+        if (failureClass == LlmFailureClass.RATE_LIMIT_COOLDOWN) {
+            return status == 429 || hasGatewayReason(failure, "responses_http_429")
+                    || hasGatewayReason(failure, "retry_after_cooldown");
+        }
+        return status < 0 && (hasGatewayReason(failure, "responses_connect_rejected")
+                || LlmGatewayFailureClassifier.isProvenConnectFailure(failure));
+    }
+
     private boolean fallbackAllowed(Throwable failure, LlmFailureClass failureClass) {
         if (oauthApiOnlyPolicy) {
             if (LlmGatewayFailureClassifier.isCancellation(failure)) return false;
@@ -698,9 +709,10 @@ public final class FallbackAwareChatModel implements com.example.lms.llm.NamedCh
                     && Set.of("chatgpt_oauth_http_401", "chatgpt_oauth_http_403", "chatgpt_oauth_http_404",
                             "chatgpt_oauth_http_429", "chatgpt_oauth_credential_unavailable",
                             "chatgpt_oauth_refresh_failed", "chatgpt_oauth_not_configured",
-                            "chatgpt_oauth_not_registered", "chatgpt_oauth_usage_recheck_required")
+                            "chatgpt_oauth_not_registered", "chatgpt_oauth_usage_recheck_required",
+                            "chatgpt_oauth_connect_rejected")
                             .contains(terminal.reasonCode())
-                    && Set.of(LlmFailureClass.AUTH_MISSING, LlmFailureClass.RATE_LIMIT_COOLDOWN,
+                    && Set.of(LlmFailureClass.AUTH_MISSING, LlmFailureClass.RATE_LIMIT_COOLDOWN, LlmFailureClass.HEALTH_DOWN,
                             LlmFailureClass.MODEL_MISSING).contains(failureClass);
         }
         if (apiFirstPolicy) {

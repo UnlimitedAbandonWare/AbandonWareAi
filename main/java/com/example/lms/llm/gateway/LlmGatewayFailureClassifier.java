@@ -8,7 +8,9 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
+import org.apache.catalina.connector.ClientAbortException;
 import org.springframework.stereotype.Component;
+import org.springframework.web.context.request.async.AsyncRequestNotUsableException;
 import org.springframework.web.reactive.function.client.WebClientResponseException;
 
 import java.net.ConnectException;
@@ -214,11 +216,36 @@ public class LlmGatewayFailureClassifier {
         return LlmFailureClass.UNKNOWN;
     }
 
+    public static boolean isProvenConnectFailure(Throwable failure) {
+        for (int depth = 0; failure != null && depth < MAX_CAUSE_DEPTH; depth++, failure = failure.getCause()) {
+            if (failure instanceof java.net.ConnectException || failure instanceof java.net.UnknownHostException
+                    || failure instanceof java.net.http.HttpConnectTimeoutException) return true;
+        }
+        return false;
+    }
+
     public static boolean isCancellation(Throwable failure) {
         Throwable current = failure;
         int depth = 0;
         while (current != null && depth++ < MAX_CAUSE_DEPTH) {
-            if (current instanceof CancellationException || current instanceof InterruptedException) {
+            if (current instanceof CancellationException || current instanceof InterruptedException
+                    || isClientDisconnectSignal(current)) {
+                return true;
+            }
+            Throwable next = current.getCause();
+            if (next == current) {
+                break;
+            }
+            current = next;
+        }
+        return false;
+    }
+
+    public static boolean isClientDisconnect(Throwable failure) {
+        Throwable current = failure;
+        int depth = 0;
+        while (current != null && depth++ < MAX_CAUSE_DEPTH) {
+            if (isClientDisconnectSignal(current)) {
                 return true;
             }
             Throwable next = current.getCause();
@@ -244,6 +271,9 @@ public class LlmGatewayFailureClassifier {
         }
         if (t instanceof InterruptedException) {
             Thread.currentThread().interrupt();
+            return LlmFailureClass.CANCELLED_NEUTRAL;
+        }
+        if (isClientDisconnectSignal(t)) {
             return LlmFailureClass.CANCELLED_NEUTRAL;
         }
         if (t instanceof TimeoutException || t instanceof SocketTimeoutException) {
@@ -317,6 +347,9 @@ public class LlmGatewayFailureClassifier {
                         || m.contains("input/output error")))) {
             return LlmFailureClass.MODEL_STORE_UNAVAILABLE;
         }
+        if (isDownstreamDisconnectMessage(m)) {
+            return LlmFailureClass.CANCELLED_NEUTRAL;
+        }
         if (m.contains("cancel")) {
             return LlmFailureClass.CANCELLED_NEUTRAL;
         }
@@ -375,6 +408,50 @@ public class LlmGatewayFailureClassifier {
             return LlmFailureClass.RESPONSE_MODEL_UNVERIFIED;
         }
         return LlmFailureClass.UNKNOWN;
+    }
+
+    private static boolean isClientDisconnectSignal(Throwable t) {
+        if (t == null) {
+            return false;
+        }
+        if (t instanceof AsyncRequestNotUsableException || t instanceof ClientAbortException) {
+            return true;
+        }
+        String className = t.getClass().getName().toLowerCase(Locale.ROOT);
+        if (className.endsWith("clientabortexception")) {
+            return true;
+        }
+        return isDownstreamDisconnectMessage(t.getMessage());
+    }
+
+    private static boolean isDownstreamDisconnectMessage(String message) {
+        if (message == null || message.isBlank()) {
+            return false;
+        }
+        String m = message.substring(0, Math.min(message.length(), 2_048)).toLowerCase(Locale.ROOT);
+        if (m.contains("broken pipe")
+                || m.contains("connection reset")
+                || m.contains("forcibly closed")
+                || m.contains("closed by peer")
+                || m.contains("existing connection was aborted")
+                || m.contains("connection aborted")
+                || m.contains("client disconnected")
+                || m.contains("client abort")
+                || m.contains("asynccontext after an error")
+                || m.contains("async request not usable")) {
+            return true;
+        }
+        if (m.equals("stream closed") || m.endsWith(": stream closed")) {
+            return true;
+        }
+        boolean downstreamSurface = m.contains("client") || m.contains("servlet") || m.contains("response")
+                || m.contains("sse") || m.contains("async");
+        return downstreamSurface && (m.contains("output stream is closed")
+                || m.contains("output stream closed")
+                || m.contains("response stream closed")
+                || m.contains("stream already closed")
+                || m.contains("stream is closed")
+                || m.contains("post-response stream closed"));
     }
 
     /** langchain4j null-guard for provider response fields (AiMessage.from(null) -> "text cannot be null"). */

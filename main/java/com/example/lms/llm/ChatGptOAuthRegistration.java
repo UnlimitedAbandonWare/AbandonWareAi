@@ -29,6 +29,7 @@ public class ChatGptOAuthRegistration {
     private static final ObjectMapper JSON = new ObjectMapper()
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+    private static final String RUNTIME_CONTRACT = runtimeContract();
     private final boolean enabled;
     private final Path credentials, catalog;
     private final long refreshBufferSeconds;
@@ -46,6 +47,8 @@ public class ChatGptOAuthRegistration {
     private String operationalCutoff = "";
     private final java.util.Set<String> usageBlockedAccounts = new java.util.HashSet<>();
     private boolean warnedUnboundBenefit;
+    public static final String DEFAULT_MAIN_MODEL = "gpt-6.2-sol";
+    public static final String SECONDARY_SOL_MODEL = "gpt-6.1-sol";
     @Value("${chatgpt.oauth.main-model:}")
     private String mainModel = "";
     @Value("${chatgpt.oauth.main-routing-enabled:true}")
@@ -58,6 +61,11 @@ public class ChatGptOAuthRegistration {
     /** Explicit failover ownership; independent of the general catalogue visibility policy. */
     public boolean isRegisteredOwner(String ownerHash) {
         return ownerHash != null && ownerHash.matches("[0-9a-f]{64}") && ownerHash.equals(registeredOwnerHash);
+    }
+
+    /** True when ChatGPT OAuth is enabled and admitted for this /chat actor with at least one model. */
+    public boolean isChatOAuthSearchAdmitted(String ownerHash) {
+        return enabled && ownerAllowed(ownerHash) && !models(ownerHash).isEmpty();
     }
 
     /** Pure configured-layout check; reads no credential content and grants no management permission. */
@@ -105,8 +113,71 @@ public class ChatGptOAuthRegistration {
         if (models.isEmpty()) return null;
         // Missing benefit observations never disable a normally configured subscription route.
         if (benefitKey() != null && !benefitSnapshot().active()) return null;
-        String slug = mainModel == null || mainModel.isBlank() ? models.get(0) : mainModel;
-        return models.contains(slug) ? route(slug) : null;
+        String slug = mainModel == null || mainModel.isBlank() ? preferredSolModel(models) : mainModel;
+        return slug != null && models.contains(slug) ? route(slug) : null;
+    }
+
+    /** Chooses a default from the admitted account list before any provider call. */
+    public static String preferredSolModel(List<String> availableModels) {
+        if (availableModels.contains(DEFAULT_MAIN_MODEL)) return DEFAULT_MAIN_MODEL;
+        return availableModels.contains(SECONDARY_SOL_MODEL) ? SECONDARY_SOL_MODEL : null;
+    }
+
+    /** A promoted role default is a proposal for new conversations only. */
+    public String verifiedSuccessorModel(String ownerHash, List<String> availableModels) {
+        return verifiedSuccessorModel(ownerHash, availableModels, Path.of("var/model-successor.json"));
+    }
+
+    String verifiedSuccessorModel(String ownerHash, List<String> availableModels, Path stateFile) {
+        if (!enabled || !mainRoutingEnabled || !ownerAllowed(ownerHash)
+                || (mainModel != null && !mainModel.isBlank()) || availableModels.isEmpty()) return null;
+        JsonNode state = read(stateFile);
+        JsonNode successor = state.path("oauth");
+        String model = successor.path("active").asText("");
+        if (!"awx.model-successor.v1".equals(state.path("schemaVersion").asText())
+                || !successor.path("generation").asText("").matches("[0-9a-f]{64}")
+                || !successor.path("contractSha256").asText("").matches("[0-9a-f]{64}")
+                || RUNTIME_CONTRACT == null || !RUNTIME_CONTRACT.equals(successor.path("runtimeSha256").asText(""))
+                || DEFAULT_MAIN_MODEL.equals(model) || !validSlug(model)
+                || !availableModels.contains(model)) return null;
+        if (!recentlyObserved(successor.path("verifiedAtUtc").asText(""))) return null;
+        JsonNode credentialDoc = read(credentials);
+        String fingerprint = accountFingerprint(credentialDoc);
+        JsonNode catalogue = read(catalog);
+        return usableSession(credentialDoc) && recentlyObserved(catalogue.path("catalog_fetched_at").asText(""))
+                && fingerprint != null
+                && fingerprint.equals(successor.path("accountBinding").asText(""))
+                && fingerprint.equals(catalogue.path("catalog_account_fingerprint").asText(""))
+                && models(ownerHash).contains(model) ? model : null;
+    }
+
+    private boolean recentlyObserved(String stamp) {
+        try {
+            var observed = java.time.Instant.parse(stamp);
+            var now = clock.instant();
+            return !observed.isBefore(now.minus(java.time.Duration.ofDays(7)))
+                    && !observed.isAfter(now.plusSeconds(300));
+        } catch (java.time.format.DateTimeParseException invalid) {
+            return false;
+        }
+    }
+
+    static String runtimeContract() {
+        try {
+            var digest = java.security.MessageDigest.getInstance("SHA-256");
+            var hex = java.util.HexFormat.of();
+            var hashes = new StringBuilder();
+            for (Class<?> adapter : List.of(ChatGptOAuthRegistration.class, OpenAiEndpointCompatibility.class,
+                    OpenAiResponsesChatModel.class)) {
+                try (var bytes = adapter.getResourceAsStream(adapter.getSimpleName() + ".class")) {
+                    if (bytes == null) return null;
+                    hashes.append(hex.formatHex(digest.digest(bytes.readAllBytes())));
+                }
+            }
+            return hex.formatHex(digest.digest(hashes.toString().getBytes(java.nio.charset.StandardCharsets.US_ASCII)));
+        } catch (java.io.IOException | java.security.NoSuchAlgorithmException unavailable) {
+            return null;
+        }
     }
 
     /** User report, observations and estimates have distinct units; unknown values stay null. */
@@ -236,7 +307,29 @@ public class ChatGptOAuthRegistration {
         return isRoute(route) && models().contains(model(route));
     }
 
+    /** Selects only from the existing admitted OAuth catalogue for the bound chat actor. */
+    public String requiredChatRoute(String requested) {
+        if (!ownerAllowed(RequestedModelSelection.ownerHash())) throw unavailable("chatgpt_oauth_owner_mismatch");
+        if (available(requested)) return requested;
+        String automatic = automaticMainRoute();
+        if (automatic != null) return automatic;
+        String slug = preferredSolModel(models());
+        if (slug != null) return route(slug);
+        throw unavailable("chatgpt_oauth_not_configured");
+    }
+
+    public String chatText(String requested, String prompt, long timeoutMs, String stage) throws Exception {
+        String route = requiredChatRoute(requested);
+        return TimedChatModelCaller.chat(modelFor(route, timeoutMs),
+                List.of(dev.langchain4j.data.message.UserMessage.from(prompt)),
+                java.time.Duration.ofMillis(timeoutMs), stage, route).text();
+    }
+
     public synchronized ChatModel modelFor(String route, long timeoutMs) {
+        return modelFor(route, timeoutMs, null);
+    }
+
+    public synchronized ChatModel modelFor(String route, long timeoutMs, String responseLength) {
         String ownerHash=RequestedModelSelection.ownerHash();
         if (!ownerAllowed(ownerHash)) throw unavailable("chatgpt_oauth_owner_mismatch");
         checkDispatchBudget(timeoutMs);
@@ -247,7 +340,7 @@ public class ChatGptOAuthRegistration {
         String admittedAccount=benefitKey();
         return new OpenAiResponsesChatModel("https://api.openai.com/v1", slug, timeoutMs,
                 () -> accessTokenFor(route, timeoutMs, ownerHash, admittedAccount),
-                failure -> observeTerminalFor(admittedAccount, failure));
+                failure -> observeTerminalFor(admittedAccount, failure), responseLength);
     }
 
     private synchronized String accessTokenFor(String route, long timeoutMs, String ownerHash, String admittedAccount) {

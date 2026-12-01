@@ -10,7 +10,7 @@ import java.util.Set;
 
 /**
  * P1 chat provider-failover policy for the {@code chat_fallback} block in
- * configs/api-routing.yaml (order openai -> gemini -> groq -> ollama_3090).
+ * configs/api-routing.yaml (order openai -> gemini -> ollama_3090).
  * Pure decisions only: the executor stays {@link FallbackAwareChatModel}.
  */
 public final class ChatFallbackPolicy {
@@ -75,6 +75,7 @@ public final class ChatFallbackPolicy {
 
     /** A transition is allowed only strictly forward along the configured order. */
     public static boolean transitionAllowed(String fromProvider, String toProvider, List<String> order) {
+        if (com.example.lms.llm.OpenAiCompatBaseUrl.isRetiredGroq(null, toProvider, null)) return false;
         if (order == null || order.isEmpty()) {
             return true;
         }
@@ -108,6 +109,9 @@ public final class ChatFallbackPolicy {
         Throwable current = failure;
         int depth = 0;
         while (current != null && depth++ < MAX_CAUSE_DEPTH) {
+            if (current instanceof LlmGatewayException gateway && gateway.retryAfterMs() >= 0) {
+                return Math.min(gateway.retryAfterMs(), cap);
+            }
             if (current instanceof WebClientResponseException web && web.getHeaders() != null) {
                 String header = web.getHeaders().getFirst("Retry-After");
                 var parsed = RetryAfterParser.parse(header);

@@ -58,6 +58,7 @@ public final class RagControlFailureSignalProjector {
             "verification_rejected",
             "verification_accepted",
             "silent_failure",
+            "final_answer_blank",
             "final_answer_observed",
             "provider_disabled",
             "provider_timeout",

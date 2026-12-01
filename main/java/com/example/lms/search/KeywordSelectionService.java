@@ -88,7 +88,7 @@ public class KeywordSelectionService {
     @org.springframework.beans.factory.annotation.Value("${keyword-selection.api-first.enabled:true}")
     private boolean apiFirstEnabled;
 
-    @org.springframework.beans.factory.annotation.Value("${keyword-selection.api-first.route:api3}")
+    @org.springframework.beans.factory.annotation.Value("${keyword-selection.api-first.route:chatgpt-oauth:auto}")
     private String apiFirstRoute;
 
     @org.springframework.beans.factory.annotation.Value("${keyword-selection.api-first.timeout-ms:2500}")
@@ -96,6 +96,17 @@ public class KeywordSelectionService {
 
     @org.springframework.beans.factory.annotation.Value("${keyword-selection.api-first.max-tokens:512}")
     private int apiFirstMaxTokens;
+
+    // Field initializer keeps plain-constructor unit tests on the legacy path;
+    // Spring overrides this with local-llm.enabled (YAML default true).
+    @org.springframework.beans.factory.annotation.Value("${local-llm.enabled:true}")
+    private boolean localLlmEnabled = true;
+
+    @org.springframework.beans.factory.annotation.Value("${llm.fast.base-url:${llm.base-url:}}")
+    private String auxLocalFastBaseUrl = "";
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.example.lms.config.LocalLlmProcessManager localLlmProcessManager;
 
     /**
      * Strip enclosing triple backtick code fences from a JSON string. LLMs
@@ -238,10 +249,41 @@ public class KeywordSelectionService {
                 }
             }
         }
+        if (!localAuxLaneUsable()) {
+            try {
+                TraceStore.put("keywordSelection.localLane.skipped", true);
+                TraceStore.put("keywordSelection.localLane.skipReason",
+                        localLlmEnabled ? "local_unavailable" : "local_disabled");
+            } catch (RuntimeException traceFailure) {
+                traceSuppressed("localLane.skipTrace", traceFailure);
+            }
+            return "";
+        }
         return chatModel
                 .chat(java.util.List.of(UserMessage.from(prompt)))
                 .aiMessage()
                 .text();
+    }
+
+    /**
+     * Local fast-lane gate: when the managed local LLM is disabled or not READY,
+     * auxiliary calls fail fast to the existing heuristic fallback (blank result)
+     * instead of blocking on the fastChatModel connect/read timeout (0 local calls).
+     */
+    private boolean localAuxLaneUsable() {
+        if (!localLlmEnabled) {
+            return false;
+        }
+        com.example.lms.config.LocalLlmProcessManager manager = localLlmProcessManager;
+        if (manager == null) {
+            return true;
+        }
+        try {
+            return manager.isAvailable(auxLocalFastBaseUrl);
+        } catch (RuntimeException probeFailure) {
+            traceSuppressed("localLane.availability", probeFailure);
+            return true;
+        }
     }
 
     private ChatModel apiLaneOrNull() {

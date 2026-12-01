@@ -3,6 +3,7 @@ package com.example.lms.nlp;
 import com.example.lms.rag.model.QueryDomain;
 import org.springframework.stereotype.Component;
 
+import java.util.List;
 import java.util.Locale;
 
 /**
@@ -22,7 +23,8 @@ public class QueryDomainClassifier {
         if (query == null || query.isBlank()) {
             return QueryDomain.safeDefault();
         }
-        String q = query.toLowerCase(Locale.ROOT);
+        QueryIntentSignals.IntentSignalResult intentSignals = analyzeIntentSignals(query);
+        String q = analysisText(query, intentSignals).toLowerCase(Locale.ROOT);
 
         // 1. Sensitive first (정책상 최우선)
         if (containsAny(q,
@@ -55,26 +57,25 @@ public class QueryDomainClassifier {
 
         // 3. Game keywords
         if (containsAny(q,
-                "원신", "젠신", "genshin",
+                "원신", "젠신", "genshin", "genshin impact",
                 "스커크", "skirk", "마비카", "mavuika",
-                "스타레일", "붕괴", "블루 아카이브", "블루아카",
-                "리그 오브 레전드", "롤", "lol",
+                "스타레일", "붕괴", "honkai star rail", "star rail", "hsr",
+                "블루 아카이브", "블루아카", "blue archive",
+                "리그 오브 레전드", "league of legends", "롤", "lol",
                 "발로란트", "valorant",
                 "로스트아크", "lost ark",
-                "던전앤파이터", "메이플스토리",
+                "던전앤파이터", "dungeon fighter", "dnf", "메이플스토리", "maplestory",
                 "나선 비경", "딜사이클", "딜 사이클",
                 "리세마라", "가챠", "뽑기", "천장", "픽업", "메타", "티어표")) {
             return QueryDomain.GAME;
         }
 
-        // 4. Subculture: 애니/웹툰/아이돌/V튜버/2차창작 등
+        // 4. Fan communities, performers and commissions
         if (containsAny(q,
-                "애니", "만화", "웹툰", "라노벨",
                 "오타쿠", "서브컬처", "서브컬쳐",
                 "아이돌", "덕질", "굿즈",
                 "v튜버", "브이튜버", "버추얼 유튜버",
-                "동인지", "커미션", "커미션 가격",
-                "bl", "gl", "팬픽", "커플링", "커플링명")) {
+                "커미션")) {
             return QueryDomain.SUBCULTURE;
         }
 
@@ -84,8 +85,112 @@ public class QueryDomainClassifier {
 
     private boolean containsAny(String s, String... patterns) {
         for (String p : patterns) {
-            if (s.contains(p)) return true;
+            if (containsDomainTerm(s, p.toLowerCase(Locale.ROOT))) return true;
         }
         return false;
+    }
+
+    private static QueryIntentSignals.IntentSignalResult analyzeIntentSignals(String query) {
+        try {
+            return QueryIntentSignals.analyze(query);
+        } catch (RuntimeException failure) {
+            return null;
+        }
+    }
+
+    private static String analysisText(String query, QueryIntentSignals.IntentSignalResult signals) {
+        String normalized;
+        if (signals != null && signals.normalizedQuery() != null && !signals.normalizedQuery().isBlank()) {
+            normalized = signals.normalizedQuery();
+        } else {
+            try {
+                normalized = KoreanQueryNormalizer.normalize(query).normalized();
+            } catch (RuntimeException failure) {
+                normalized = query;
+            }
+        }
+        if (normalized == null || normalized.isBlank()) {
+            normalized = query;
+        }
+        StringBuilder text = new StringBuilder(normalized);
+        if (signals != null) {
+            appendSignal(text, signals.domain());
+            appendSignals(text, signals.entities());
+            appendSignals(text, signals.comparisonAxes());
+        }
+        return text.toString();
+    }
+
+    private static void appendSignals(StringBuilder text, List<String> values) {
+        if (values == null) {
+            return;
+        }
+        for (String value : values) {
+            appendSignal(text, value);
+        }
+    }
+
+    private static void appendSignal(StringBuilder text, String value) {
+        if (value != null && !value.isBlank()) {
+            text.append('\n').append(value);
+        }
+    }
+
+    private static boolean containsDomainTerm(String haystack, String needle) {
+        if (haystack == null || needle == null || needle.isBlank()) {
+            return false;
+        }
+        if (!isAsciiWordPhrase(needle)) {
+            return haystack.contains(needle);
+        }
+        int from = 0;
+        while (from <= haystack.length() - needle.length()) {
+            int index = haystack.indexOf(needle, from);
+            if (index < 0) {
+                return false;
+            }
+            int end = index + needle.length();
+            if (hasAsciiLeftBoundary(haystack, index) && hasAsciiRightBoundary(haystack, end)) {
+                return true;
+            }
+            from = index + 1;
+        }
+        return false;
+    }
+
+    private static boolean isAsciiWordPhrase(String needle) {
+        boolean hasAsciiWordChar = false;
+        for (int i = 0; i < needle.length(); i++) {
+            char ch = needle.charAt(i);
+            if (isAsciiWordChar(ch)) {
+                hasAsciiWordChar = true;
+            } else if (ch != ' ' && ch != '-' && ch != '_') {
+                return false;
+            }
+        }
+        return hasAsciiWordChar;
+    }
+
+    private static boolean hasAsciiLeftBoundary(String haystack, int index) {
+        if (index == 0) {
+            return true;
+        }
+        char before = haystack.charAt(index - 1);
+        return !isAsciiWordChar(before) && !Character.isLetterOrDigit(before) && before != '_';
+    }
+
+    private static boolean hasAsciiRightBoundary(String haystack, int end) {
+        if (end >= haystack.length()) {
+            return true;
+        }
+        char after = haystack.charAt(end);
+        if (after >= '가' && after <= '힣') {
+            return true;
+        }
+        return !isAsciiWordChar(after) && after != '_';
+    }
+
+    private static boolean isAsciiWordChar(char ch) {
+        return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9');
     }
 }

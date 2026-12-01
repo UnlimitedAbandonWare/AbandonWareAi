@@ -121,21 +121,15 @@ public final class RagGuardProbeComposer {
     }
 
     private boolean isBoundNonModelFinding(RagControlFinding finding) {
-        String kind = switch (finding.reasonCode()) {
-            case "verification_unavailable_excerpt" -> "SUPPORTED_EXCERPT";
-            case "verification_unavailable_guidance" -> "VERIFICATION_GUIDANCE";
-            case "verification_insufficient_excerpt" -> "INSUFFICIENT_EXCERPT";
-            case "verification_insufficient_guidance" -> "INSUFFICIENT_GUIDANCE";
-            default -> "";
-        };
-        return !kind.isEmpty()
+        var kind = RagControlRuntimeAdapter.NonModelRelease.fromReason(finding.reasonCode());
+        return kind != RagControlRuntimeAdapter.NonModelRelease.NONE
                 && "chat-workflow-runtime".equals(finding.sourceId())
                 && finding.authority() == RagControlFinding.Authority.VERIFICATION
                 && finding.evidenceStatus() == RagControlFinding.EvidenceStatus.OBSERVED
                 && finding.failureClass() == RagControlFinding.FailureClass.OBSERVABILITY_GAP
                 && finding.proposedAction() == RagActionPlan.Action.DEGRADE
                 && finding.lineageStatus() == RagControlFinding.LineageStatus.MISSING
-                && kind.equals(finding.evidence().get("nonModelReleaseKind"))
+                && kind.name().equals(finding.evidence().get("nonModelReleaseKind"))
                 && Boolean.TRUE.equals(finding.evidence().get("nonModelReleaseBound"))
                 && String.valueOf(finding.evidence().get("nonModelReleaseBodyHash"))
                         .matches("hash:[a-f0-9]{12}")

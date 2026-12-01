@@ -295,7 +295,6 @@ public class DynamicChatModelFactory {
         return switch (provider.toLowerCase(Locale.ROOT)) {
             case "openai" -> resolveOpenAiApiKey();
             case "gemini" -> keyResolver.resolveGeminiApiKeyStrict();
-            case "groq" -> keyResolver.resolveGroqApiKeyStrict();
             case "cerebras" -> keyResolver.resolveCerebrasApiKeyStrict();
             case "openrouter" -> keyResolver.resolveOpenRouterApiKeyStrict();
             case "opencode" -> keyResolver.resolveOpenCodeApiKeyStrict();
@@ -381,6 +380,8 @@ public class DynamicChatModelFactory {
         if (route == null) route = registeredRoute(model);
         String provider = registeredProvider(modelName);
         if (provider == null) provider = registeredProvider(model);
+        if (OpenAiCompatBaseUrl.isRetiredGroq(modelName, provider, route == null ? null : route.getBaseUrl()))
+            return false;
         if (route != null && !route.isEnabled()) return false;
         boolean local;
         try { local = isLocalModel(modelName); }
@@ -398,6 +399,16 @@ public class DynamicChatModelFactory {
 
     public String automaticMainRoute() {
         return chatGptOAuth == null ? null : chatGptOAuth.automaticMainRoute();
+    }
+
+    public String requiredChatOAuthRoute(String requestedModel) {
+        if (chatGptOAuth == null) throw ChatGptOAuthRegistration.unavailable("chatgpt_oauth_not_configured");
+        String route = chatGptOAuth.requiredChatRoute(requestedModel);
+        if (ChatGptOAuthRegistration.isRoute(requestedModel) && RequestedModelSelection.matches(requestedModel)
+                && !requestedModel.equals(route)) {
+            throw new ModelSelectionException("model_unavailable");
+        }
+        return route;
     }
 
     public boolean canServeQuietly(String modelName) {
@@ -442,6 +453,14 @@ public class DynamicChatModelFactory {
                 timeoutSeconds,maxRetriesOverride,observedContext,null);
     }
 
+    public ChatModel oauthForChat(String modelName, long timeoutMs, String responseLength) {
+        if (chatGptOAuth == null) throw ChatGptOAuthRegistration.unavailable("chatgpt_oauth_not_configured");
+        ChatModel selected = responseLength == null ? chatGptOAuth.modelFor(modelName, timeoutMs)
+                : chatGptOAuth.modelFor(modelName, timeoutMs, responseLength);
+        CONFIGURED_MODEL_IDS.put(selected, new ConfiguredModelIdentity(modelName, null, null, null, null));
+        return selected;
+    }
+
     public ChatModel lcWithTimeout(String modelName, Double temperature, Double topP,
             Double frequencyPenalty, Double presencePenalty, Integer maxTokens,
             int timeoutSeconds, Integer maxRetriesOverride,
@@ -476,6 +495,13 @@ public class DynamicChatModelFactory {
             com.example.lms.llm.spec.ModelSpecSnapshot observedContext,
             com.example.lms.routing.RoutingInvocation routingInvocation,boolean focusGoogleSearchAllowed,boolean requireNativeGoogleSearch) {
         // Registered native Gemini construction belongs to the existing router Aspect.
+        if (com.example.lms.service.chat.ChatRunExecutionContext.requiresChatOAuth()) {
+            String requested = ChatGptOAuthRegistration.isRoute(modelName) ? modelName
+                    : com.example.lms.service.chat.ChatRunExecutionContext.chatOAuthRequestedRoute();
+            long timeoutMs = com.example.lms.service.chat.ChatRunExecutionContext.capRequestWait(
+                    java.util.concurrent.TimeUnit.SECONDS.toMillis(Math.max(1, timeoutSeconds)));
+            return oauthForChat(requiredChatOAuthRoute(requested), timeoutMs, null);
+        }
         if(requireNativeGoogleSearch)throw new ModelSelectionException("protocol_unsupported");
         if (routingInvocation != null && routingInvocation.candidate(modelName).isEmpty())
             throw new IllegalArgumentException("routing_candidate_forbidden");
@@ -483,13 +509,10 @@ public class DynamicChatModelFactory {
             throw new IllegalArgumentException("routing_personal_oauth_forbidden");
 
         if (ChatGptOAuthRegistration.isRoute(modelName)) {
-            if (chatGptOAuth == null) throw ChatGptOAuthRegistration.unavailable("chatgpt_oauth_not_configured");
             long timeoutMs = java.util.concurrent.TimeUnit.SECONDS.toMillis(Math.max(0, timeoutSeconds));
             var budget = com.abandonware.ai.addons.budget.TimeBudgetContext.get();
             if (budget != null) timeoutMs = Math.min(timeoutMs, budget.remainingMillis());
-            ChatModel selected = chatGptOAuth.modelFor(modelName, timeoutMs);
-            CONFIGURED_MODEL_IDS.put(selected, new ConfiguredModelIdentity(modelName, null, null, null, null));
-            return selected;
+            return oauthForChat(modelName, timeoutMs, null);
         }
 
         boolean creativeSamplingClaimed = claimCreativeProviderSampling();
@@ -520,6 +543,9 @@ public class DynamicChatModelFactory {
         // - OpenAI 모델이면 openAiBaseUrl + OpenAI key(없으면 IllegalStateException)
         var registered = registeredRoute(rawModel);
         if (registered == null) registered = registeredRoute(canonicalModel);
+        if (OpenAiCompatBaseUrl.isRetiredGroq(rawModel, registered == null ? null : registered.getProvider(),
+                registered == null ? null : registered.getBaseUrl()))
+            throw new IllegalArgumentException("provider_retired");
         final String effectiveModel = !exactSelection && registered != null && trimToNull(registered.getName()) != null
                 ? registered.getName().trim() : canonicalModel;
         boolean local = isLocalModel(registered == null ? effectiveModel : rawModel);
@@ -533,17 +559,17 @@ public class DynamicChatModelFactory {
         }
         // Agent-mode soft spend gate: 로컬 모델·비-agent 트래픽은 그대로 통과하고,
         // agent 모드의 stale paid 자동 모델만 자격 증명 해석 전에 why_code로 차단한다.
+        String provider = registeredProvider(registered == null ? effectiveModel : rawModel);
         if (!local && ApiSpendAttribution.agentModeActive(env)) {
             AgentApiSpendGuard.Decision spend = AgentApiSpendGuard.beforeCall(
                     new com.example.lms.routing.ApiRoutingPolicySnapshot(env),
-                    "llm_factory_build", "openai", effectiveModel,
+                    "llm_factory_build", (provider != null && !provider.isBlank()) ? provider : "openai", effectiveModel,
                     "DynamicChatModelFactory", rawModel, false);
             if (!spend.allow()) {
                 throw new IllegalStateException("agent spend guard blocked: "
                         + SafeRedactor.traceLabelOrFallback(spend.why(), "blocked"));
             }
         }
-        String provider = registeredProvider(registered == null ? effectiveModel : rawModel);
         if (routingInvocation != null && (!routingInvocation.matches(modelName,effectiveModel,local?"local":provider)
                 || !routingInvocation.matchesEndpoint(modelName,ModelRuntimeHealthTracker.endpointIdentityHash(baseUrl))))
             throw new IllegalStateException("routing_candidate_identity_changed");

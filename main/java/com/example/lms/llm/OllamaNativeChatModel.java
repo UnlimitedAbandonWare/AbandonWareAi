@@ -303,6 +303,7 @@ public final class OllamaNativeChatModel implements NamedChatModel {
 
     @Override
     public ChatResponse doChat(ChatRequest request) {
+        com.example.lms.service.chat.ChatRunExecutionContext.rejectNonOAuthInference();
         return chatStructured(request.messages(), schemaFromResponseFormat(request.responseFormat()), request);
     }
 

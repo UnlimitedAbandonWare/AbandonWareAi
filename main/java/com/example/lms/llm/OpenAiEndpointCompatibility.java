@@ -309,6 +309,29 @@ public final class OpenAiEndpointCompatibility {
         return payload;
     }
 
+    /** Only documented, model-specific controls enter the direct OAuth request. */
+    public static Map<String, Object> chatGptResponsesPayload(String model, java.util.List<Map<String, Object>> input,
+            String responseLength) {
+        var payload = chatGptResponsesPayload(model, input);
+        if (!("gpt-6.2-sol".equals(model) && responseLength != null)) return payload;
+        switch (responseLength) {
+            case "brief" -> {
+                payload.put("reasoning", Map.of("effort", "low"));
+                payload.put("text", Map.of("verbosity", "low"));
+            }
+            case "standard" -> {
+                payload.put("reasoning", Map.of("effort", "low"));
+                payload.put("text", Map.of("verbosity", "medium"));
+            }
+            case "deep" -> {
+                payload.put("reasoning", Map.of("effort", "medium"));
+                payload.put("text", Map.of("verbosity", "high"));
+            }
+            default -> { }
+        }
+        return payload;
+    }
+
     private static String safeText(String t) {
         return t == null ? "" : t.trim();
     }

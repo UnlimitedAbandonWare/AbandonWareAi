@@ -42,11 +42,17 @@ public class LearningWriteInterceptor {
     public com.example.lms.dto.learning.KnowledgeDelta prepareFinalized(
             com.example.lms.service.understanding.DeferredUnderstandingTask.LearningApproval approval,
             String sessionId, String question, String answer) {
+        return prepareFinalized(approval, sessionId, question, answer, null);
+    }
+    public com.example.lms.dto.learning.KnowledgeDelta prepareFinalized(
+            com.example.lms.service.understanding.DeferredUnderstandingTask.LearningApproval approval,
+            String sessionId, String question, String answer, String verifiedChatOwner) {
         if (!finalizedEligible(approval)) return new com.example.lms.dto.learning.KnowledgeDelta(
                 java.util.List.of(), java.util.List.of(), java.util.List.of(), java.util.List.of(), java.util.List.of());
         LearningEvent event = new LearningEvent(sessionId, question, answer,
                 java.util.List.of(), java.util.List.of(), 0.0, 0.0);
-        return curationService.prepareFinalized(event, approval.curation());
+        return verifiedChatOwner == null ? curationService.prepareFinalized(event, approval.curation())
+                : curationService.prepareFinalized(event, approval.curation(), verifiedChatOwner);
     }
     /** No fail-soft SQL catch here: effect, receipt and job completion share the caller transaction. */
     public void projectFinalized(com.example.lms.service.understanding.DeferredUnderstandingTask.FinalizedMemoryTask task,

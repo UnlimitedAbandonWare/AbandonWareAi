@@ -15,6 +15,8 @@ import java.util.Optional;
 public interface ChatMessageRepository extends JpaRepository<ChatMessage, Long> {
     List<ChatMessage> findBySession_IdAndIdLessThanEqualOrderByIdDesc(
             Long sessionId, Long id, Pageable pageable);
+    List<ChatMessage> findBySession_IdAndRoleAndIdLessThanOrderByIdDesc(
+            Long sessionId, String role, Long id, Pageable pageable);
     List<ChatMessage> findBySessionId(Long sessionId);
 
     /** createdAt ASC 로 정렬해서 반환 (대화 순서 보존) */

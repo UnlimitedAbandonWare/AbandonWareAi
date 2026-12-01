@@ -395,6 +395,45 @@ public final class TimedChatModelCaller {
         }
     }
 
+    private static ChatResponse invokeModelChat(ChatModel model, List<ChatMessage> messages) {
+        var obs = com.example.lms.service.chat.ChatRunExecutionContext.providerStreamObservation();
+        var consumer = obs == null ? com.example.lms.service.chat.ChatRunExecutionContext.providerTextConsumer() : null;
+        if ((obs != null || consumer != null) && model instanceof dev.langchain4j.model.chat.StreamingChatModel streamingModel) {
+            var future = new java.util.concurrent.CompletableFuture<ChatResponse>();
+            streamingModel.chat(messages, new dev.langchain4j.model.chat.response.StreamingChatResponseHandler() {
+                @Override
+                public void onPartialResponse(String partialResponse) {
+                    if (partialResponse == null || partialResponse.isEmpty()) return;
+                    if (obs != null) obs.accept(partialResponse);
+                    else consumer.accept(partialResponse);
+                }
+
+                @Override
+                public void onCompleteResponse(ChatResponse completeResponse) {
+                    if (obs != null) obs.completeEventReceived();
+                    future.complete(completeResponse);
+                }
+
+                @Override
+                public void onError(Throwable error) {
+                    future.completeExceptionally(error);
+                }
+            });
+            try {
+                return future.get();
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw new CancellationException("streaming_model_interrupted");
+            } catch (ExecutionException ee) {
+                Throwable cause = ee.getCause();
+                if (cause instanceof RuntimeException re) throw re;
+                if (cause instanceof Error err) throw err;
+                throw new RuntimeException(cause);
+            }
+        }
+        return model.chat(messages);
+    }
+
     private static ChatResponse answerWithContinuation(ChatModel model, List<ChatMessage> messages,
             String stage, String modelId, JudgeCallObservation observation) throws Exception {
         var run = com.example.lms.service.chat.ChatRunExecutionContext.current();
@@ -408,14 +447,14 @@ public final class TimedChatModelCaller {
             ChatResponse response;
             try (var providerAttempt = FocusAttemptBudget.providerScope(false)) {
                 requireModelEntry(run, root, budget);
-                response = model.chat(messages);
+                response = invokeModelChat(model, messages);
             }
             return textualAnswer ? requireCompletedAnswer(response) : response;
         }
         ChatResponse first;
         try (var providerAttempt=FocusAttemptBudget.providerScope(false)) {
             requireModelEntry(run, root, budget);
-            first = model.chat(messages);
+            first = invokeModelChat(model, messages);
         } catch (com.example.lms.llm.gateway.LlmResponseTerminalException terminal) {
             if (!isOutputLimit(terminal)) throw terminal;
             first = ChatResponse.builder().aiMessage(AiMessage.from(terminal.partialText() == null ? "" : terminal.partialText()))
@@ -449,7 +488,8 @@ public final class TimedChatModelCaller {
         var continuationRequest = dev.langchain4j.model.chat.request.ChatRequest.builder()
                 .messages(continuation).parameters(parameters.overrideWith(override)).build();
         ChatResponse second;
-        try (var providerAttempt=FocusAttemptBudget.providerScope(true)) {
+        try (var noPublicLive = run == null ? null : run.permitPublicStreaming(false);
+             var providerAttempt=FocusAttemptBudget.providerScope(true)) {
             requireModelEntry(run, root, budget);
             TraceStore.put("llm.output.continuationCount", 1);
             second = model.chat(continuationRequest);

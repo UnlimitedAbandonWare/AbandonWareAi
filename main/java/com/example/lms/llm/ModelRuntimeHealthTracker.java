@@ -40,86 +40,20 @@ import java.util.concurrent.atomic.AtomicLong;
 
 @Component
 public class ModelRuntimeHealthTracker {
-    @org.springframework.beans.factory.annotation.Autowired(required = false)
-    private com.example.lms.agent.GroqFreeTierGuard groqFreeTierGuard;
-
-    private com.example.lms.agent.GroqFreeTierGuard.Reservation reserveGroq(dev.langchain4j.http.client.HttpRequest request) {
-        if(!com.example.lms.agent.GroqFreeTierGuard.isGroq(request.url()))return null;
-        long bodyBytes = request.body() == null ? 0 : request.body().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
-        long output = 0;
-        if(groqFreeTierGuard==null)throw groqAdmissionFailure("groq_free_guard_unavailable", bodyBytes, output);
-        try {
-            var body=REQUEST_ATTEMPT_MESSAGE_MAPPER.readTree(request.body());
-            if(body==null || !body.isObject())throw new java.io.IOException("groq_request_dimensions_invalid");
-            String key=request.headers().entrySet().stream().filter(e->"authorization".equalsIgnoreCase(e.getKey()))
-                    .flatMap(e->e.getValue().stream()).findFirst().orElse("");
-            if(key.startsWith("Bearer "))key=key.substring(7);
-            output=body.path("max_completion_tokens").asLong(body.path("max_tokens").asLong(0));
-            if(output<=0)throw groqAdmissionFailure("groq_output_bound_required", bodyBytes, output);
-            return groqFreeTierGuard.reserve(body.path("model").asText(),key,
-                    Math.addExact(estimateGroqTextInput(body),output),0);
-        }catch(java.io.IOException denied){throw groqAdmissionFailure(denied.getMessage(), bodyBytes, output);}
-        catch(ArithmeticException invalid){throw groqAdmissionFailure("groq_request_dimensions_invalid", bodyBytes, output);}
-        catch(IllegalArgumentException invalid){throw groqAdmissionFailure("groq_request_dimensions_invalid", bodyBytes, output);}
-    }
-
-    private static long estimateGroqTextInput(com.fasterxml.jackson.databind.JsonNode body) throws java.io.IOException {
-        var messages=body.path("messages");
-        if(!messages.isArray() || body.path("tools").size()>0 || body.path("functions").size()>0
-                || body.path("response_format").has("json_schema"))
-            throw new java.io.IOException("groq_request_dimensions_invalid");
-        List<ChatMessage> textMessages=new ArrayList<>();
-        for(var message:messages) {
-            if(!message.isObject() || message.hasNonNull("name") || message.hasNonNull("function_call")
-                    || message.path("tool_calls").size()>0)
-                throw new java.io.IOException("groq_request_dimensions_invalid");
-            var content=message.path("content");
-            String text;
-            if(content.isTextual())text=content.textValue();
-            else if(content.isArray()) {
-                StringBuilder parts=new StringBuilder();
-                for(var part:content) {
-                    if(!"text".equals(part.path("type").asText()) || !part.path("text").isTextual())
-                        throw new java.io.IOException("groq_request_dimensions_invalid");
-                    if(!parts.isEmpty())parts.append('\n');
-                    parts.append(part.path("text").textValue());
-                }
-                text=parts.toString();
-            }else throw new java.io.IOException("groq_request_dimensions_invalid");
-            switch(message.path("role").asText()) {
-                case "system", "developer" -> textMessages.add(SystemMessage.from(text));
-                case "user" -> textMessages.add(UserMessage.from(text));
-                case "assistant" -> textMessages.add(AiMessage.from(text));
-                default -> throw new java.io.IOException("groq_request_dimensions_invalid");
-            }
+    private static void requirePermittedTransport(String url) {
+        if (OpenAiCompatBaseUrl.isRetiredGroq(null, null, url)) {
+            throw new com.example.lms.llm.gateway.LlmGatewayException(
+                    "provider_retired", LlmFailureClass.DISABLED, "provider_retired");
         }
-        // Reuse the existing approximate text-token budget; bytes remain diagnostic only.
-        return com.example.lms.util.TokenCounter.estimateTextChatInput(textMessages);
+        if (!com.example.lms.service.chat.ChatRunExecutionContext.requiresChatOAuth()) return;
+        String endpoint = java.util.Objects.toString(url, "").toLowerCase(java.util.Locale.ROOT);
+        if (endpoint.contains("/chat/completions")
+                || endpoint.contains("/responses") || endpoint.contains("/api/chat") || endpoint.contains("/api/generate")
+                || endpoint.contains("generatecontent") || endpoint.contains("/messages")) {
+            com.example.lms.service.chat.ChatRunExecutionContext.rejectNonOAuthInference();
+        }
     }
 
-    private static com.example.lms.llm.gateway.LlmGatewayException groqAdmissionFailure(
-            String rawReason, long bodyBytes, long output) {
-        Set<String> reasons = Set.of("groq_free_guard_unavailable", "groq_output_bound_required",
-                "groq_rpm_exhausted", "groq_rpd_exhausted", "groq_tpm_exhausted", "groq_tpd_exhausted",
-                "groq_header_requests_exhausted", "groq_header_tokens_exhausted", "groq_retry_after",
-                "groq_auth_latched", "groq_free_account_evidence_needed", "groq_account_limits_unverified",
-                "groq_model_or_key_unverified", "groq_request_dimensions_invalid", "groq_margin_invalid",
-                "groq_ledger_busy", "groq_ledger_full", "groq_ledger_invalid", "groq_ledger_torn",
-                "groq_ledger_observation_failed", "groq_ledger_organization_mismatch",
-                "groq_clock_rollback", "groq_unsafe_path");
-        String reason = rawReason != null && reasons.contains(rawReason) ? rawReason : "groq_free_admission_denied";
-        LlmFailureClass category = reason.endsWith("_exhausted") || "groq_retry_after".equals(reason)
-                ? LlmFailureClass.RATE_LIMIT_COOLDOWN
-                : "groq_auth_latched".equals(reason) ? LlmFailureClass.AUTH_MISSING
-                : Set.of("groq_output_bound_required", "groq_request_dimensions_invalid").contains(reason)
-                ? LlmFailureClass.BAD_REQUEST : LlmFailureClass.DISABLED;
-        org.slf4j.LoggerFactory.getLogger(ModelRuntimeHealthTracker.class).warn(
-                "[GROQ_ADMISSION] reason={} requestBodyBytes={} outputLimit={}", reason, bodyBytes, output);
-        com.example.lms.search.TraceStore.put("llm.groq.admission.reason", reason);
-        com.example.lms.search.TraceStore.put("llm.groq.admission.requestBodyBytes", bodyBytes);
-        com.example.lms.search.TraceStore.put("llm.groq.admission.outputLimit", output);
-        return new com.example.lms.llm.gateway.LlmGatewayException(reason, category, reason);
-    }
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.example.lms.debug.ApiFailureRecorder apiFailureRecorder;
 
@@ -231,6 +165,8 @@ public class ModelRuntimeHealthTracker {
             ModelRuntimeHealthTracker.class.getName() + ".requestProof");
 
     private final ConcurrentHashMap<Key, Snapshot> snapshots = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Key, CooldownSnapshot> providerCooldowns = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Key, Integer> auxConsecutiveTimeouts = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<RouteHealthKey, RouteSnapshot> routeSnapshots = new ConcurrentHashMap<>();
     private final Object endpointQuarantineLock = new Object();
     private final LinkedHashMap<EndpointKey, EndpointQuarantine> endpointQuarantines =
@@ -422,7 +358,9 @@ public class ModelRuntimeHealthTracker {
                 var client = delegate.build();
                 return new dev.langchain4j.http.client.HttpClient() {
                     public dev.langchain4j.http.client.SuccessfulHttpResponse execute(dev.langchain4j.http.client.HttpRequest request) {
-                        var groq=reserveGroq(request);
+                        requirePermittedTransport(request.url());
+                        String requestProvider = com.example.lms.debug.ApiFailureRecorder.provider(request.url());
+                        String requestModel = com.example.lms.debug.ApiFailureRecorder.requestModel(request.body());
                         try (ClientAttempt attempt = beginClientAttempt(role);
                              var cancellation = com.example.lms.service.chat.ChatRunExecutionContext.interruptibleCall("jdk_http")) {
                             try {
@@ -433,14 +371,31 @@ public class ModelRuntimeHealthTracker {
                                 var judge = JudgeCallObservation.current();
                                 if (judge != null) judge.wireStarted();
                                 var response = client.execute(resolved);
-                                if (judge != null) judge.wireStatus(response.statusCode());
-                                if(groq!=null)groqFreeTierGuard.observe(groq,response.statusCode(),response.headers());
-                                if(receipt!=null)receipt.received(response.statusCode(),response.headers());
+                                int status = response.statusCode();
+                                if (judge != null) judge.wireStatus(status);
+                                if (status == 429) {
+                                    recordProviderCooldown(requestProvider, requestModel,
+                                            LlmFailureClass.RATE_LIMIT_COOLDOWN, "http_429",
+                                            parseRetryAfterMs(response.headers(), 30_000L));
+                                } else if (status == 401 || status == 403) {
+                                    recordProviderCooldown(requestProvider, "*",
+                                            LlmFailureClass.AUTH_MISSING, "http_" + status, 600_000L);
+                                } else if (status >= 200 && status < 300) {
+                                    clearProviderCooldown(requestProvider, requestModel);
+                                }
+                                if(receipt!=null)receipt.received(status,response.headers());
                                 attempt.finished(null);
                                 return response;
                             } catch (RuntimeException failure) {
-                                if(groq!=null)groqFreeTierGuard.observe(groq,failure instanceof dev.langchain4j.exception.HttpException h?h.statusCode():0,Map.of());
-                                recordApiFailure(request.url(), com.example.lms.debug.ApiFailureRecorder.requestModel(request.body()), failure);
+                                int status = failure instanceof dev.langchain4j.exception.HttpException h ? h.statusCode() : 0;
+                                if (status == 429) {
+                                    recordProviderCooldown(requestProvider, requestModel,
+                                            LlmFailureClass.RATE_LIMIT_COOLDOWN, "http_429", 30_000L);
+                                } else if (status == 401 || status == 403) {
+                                    recordProviderCooldown(requestProvider, "*",
+                                            LlmFailureClass.AUTH_MISSING, "http_" + status, 600_000L);
+                                }
+                                recordApiFailure(request.url(), requestModel, failure);
                                 var receipt = directReceipt.get();
                                 if(receipt!=null)receipt.failed(failure);
                                 var judge = JudgeCallObservation.current();
@@ -452,8 +407,7 @@ public class ModelRuntimeHealthTracker {
                     public void execute(dev.langchain4j.http.client.HttpRequest request,
                                         dev.langchain4j.http.client.sse.ServerSentEventParser parser,
                                         dev.langchain4j.http.client.sse.ServerSentEventListener listener) {
-                        // Streaming Groq has no bounded token/header receipt in this adapter yet.
-                        if(com.example.lms.agent.GroqFreeTierGuard.isGroq(request.url()))throw new IllegalStateException("groq_streaming_not_admitted");
+                        requirePermittedTransport(request.url());
                         com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
                         com.example.lms.search.TraceStore.put("llm.request.asyncClientStartCoverage", "not_observed");
                         var recorded = new java.util.concurrent.atomic.AtomicBoolean();
@@ -3525,6 +3479,166 @@ public class ModelRuntimeHealthTracker {
             return Long.MAX_VALUE;
         }
         return left + right;
+    }
+
+    public void recordProviderCooldown(
+            String provider,
+            String modelId,
+            LlmFailureClass failureClass,
+            String reason,
+            long cooldownMs) {
+        String safeProvider = canonicalProvider(provider);
+        if (safeProvider == null || "unknown".equals(safeProvider) || cooldownMs <= 0L) {
+            return;
+        }
+        String safeModel = (modelId == null || modelId.isBlank() || "*".equals(modelId.trim())
+                || "unconfirmed".equalsIgnoreCase(modelId.trim()))
+                ? "*"
+                : canonical(modelId);
+        if (safeModel == null) {
+            safeModel = "*";
+        }
+        LlmFailureClass safeFailureClass = failureClass == null ? LlmFailureClass.RATE_LIMIT_COOLDOWN : failureClass;
+        String safeReason = sanitizeReason(reason);
+        long now = System.currentTimeMillis();
+        long boundedMs = Math.min(86_400_000L, Math.max(1_000L, cooldownMs));
+        long until = saturatedAdd(now, boundedMs);
+        if (providerCooldowns.size() >= 256) {
+            providerCooldowns.entrySet().removeIf(e -> e.getValue().untilEpochMs() <= now);
+        }
+        Key key = new Key(safeProvider, safeModel);
+        final String modelLabel = safeModel;
+        providerCooldowns.compute(key, (ignored, old) -> {
+            long mergedUntil = old == null ? until : Math.max(old.untilEpochMs(), until);
+            return new CooldownSnapshot(safeProvider, modelLabel, safeFailureClass, safeReason, mergedUntil);
+        });
+    }
+
+    public Optional<CooldownSnapshot> activeProviderCooldown(String provider, String modelId) {
+        String safeProvider = canonicalProvider(provider);
+        if (safeProvider == null || "unknown".equals(safeProvider)) {
+            return Optional.empty();
+        }
+        long now = System.currentTimeMillis();
+        String safeModel = (modelId == null || modelId.isBlank() || "unconfirmed".equalsIgnoreCase(modelId.trim()))
+                ? null
+                : canonical(modelId);
+        if (safeModel != null) {
+            CooldownSnapshot specific = activeCooldownEntry(new Key(safeProvider, safeModel), now);
+            if (specific != null) {
+                return Optional.of(specific);
+            }
+        }
+        CooldownSnapshot wildcard = activeCooldownEntry(new Key(safeProvider, "*"), now);
+        return Optional.ofNullable(wildcard);
+    }
+
+    public boolean isProviderCoolingDown(String provider, String modelId) {
+        return activeProviderCooldown(provider, modelId).isPresent();
+    }
+
+    public void clearProviderCooldown(String provider, String modelId) {
+        String safeProvider = canonicalProvider(provider);
+        if (safeProvider == null || "unknown".equals(safeProvider)) {
+            return;
+        }
+        String safeModel = (modelId == null || modelId.isBlank() || "unconfirmed".equalsIgnoreCase(modelId.trim()))
+                ? null
+                : canonical(modelId);
+        if (safeModel != null) {
+            providerCooldowns.remove(new Key(safeProvider, safeModel));
+        }
+        providerCooldowns.remove(new Key(safeProvider, "*"));
+    }
+
+    public void recordAuxBeanOutcome(
+            String beanName,
+            String provider,
+            String modelId,
+            boolean success,
+            LlmFailureClass failureClass) {
+        String auxScope = auxCooldownScope(beanName, provider);
+        String auxModel = auxCooldownModel(modelId);
+        Key key = new Key(auxScope, auxModel);
+        if (success) {
+            auxConsecutiveTimeouts.remove(key);
+            providerCooldowns.remove(key);
+            return;
+        }
+        if (failureClass == null || failureClass == LlmFailureClass.CANCELLED_NEUTRAL) {
+            return;
+        }
+        if (failureClass == LlmFailureClass.TIMEOUT_SOFT) {
+            int streak = auxConsecutiveTimeouts.merge(key, 1, Integer::sum);
+            if (streak >= 2) {
+                recordProviderCooldown(auxScope, auxModel, LlmFailureClass.TIMEOUT_SOFT, "local_aux_timeout", 30_000L);
+            }
+            return;
+        }
+        auxConsecutiveTimeouts.remove(key);
+        switch (failureClass) {
+            case HEALTH_DOWN -> recordProviderCooldown(auxScope, auxModel, failureClass, "local_aux_health_down", 30_000L);
+            case GPU_DEVICE_LOST, VRAM_OOM, MODEL_MISSING, MODEL_STORE_UNAVAILABLE, RATE_LIMIT_COOLDOWN ->
+                    recordProviderCooldown(auxScope, auxModel, failureClass,
+                            "local_aux_" + failureClass.name().toLowerCase(Locale.ROOT), 60_000L);
+            case AUTH_MISSING ->
+                    recordProviderCooldown(auxScope, auxModel, failureClass, "local_aux_auth_missing", 600_000L);
+            default -> { }
+        }
+    }
+
+    public Optional<CooldownSnapshot> activeAuxBeanCooldown(String beanName, String provider, String modelId) {
+        return activeProviderCooldown(auxCooldownScope(beanName, provider), auxCooldownModel(modelId));
+    }
+
+    private CooldownSnapshot activeCooldownEntry(Key key, long now) {
+        CooldownSnapshot snapshot = providerCooldowns.get(key);
+        if (snapshot == null) {
+            return null;
+        }
+        if (snapshot.untilEpochMs() <= now) {
+            providerCooldowns.remove(key, snapshot);
+            return null;
+        }
+        return snapshot;
+    }
+
+    private static String auxCooldownScope(String beanName, String provider) {
+        String safeBean = (beanName == null || beanName.isBlank()) ? "aux" : beanName.trim().toLowerCase(Locale.ROOT);
+        String safeProvider = canonicalProvider(provider);
+        return "aux_bean:" + safeBean + ":" + (safeProvider == null ? "local" : safeProvider);
+    }
+
+    private static String auxCooldownModel(String modelId) {
+        String m = canonical(modelId);
+        return m == null ? "*" : m;
+    }
+
+    private static long parseRetryAfterMs(Map<String, List<String>> headers, long fallbackMs) {
+        if (headers != null) {
+            for (Map.Entry<String, List<String>> entry : headers.entrySet()) {
+                if ("retry-after".equalsIgnoreCase(entry.getKey())
+                        && entry.getValue() != null && !entry.getValue().isEmpty()) {
+                    var parsed = com.example.lms.llm.gateway.RetryAfterParser.parse(entry.getValue().get(0));
+                    if (parsed.isPresent()) {
+                        long ms = parsed.get().toMillis();
+                        return Math.max(5_000L, Math.min(600_000L, ms));
+                    }
+                }
+            }
+        }
+        return fallbackMs;
+    }
+
+    public record CooldownSnapshot(
+            String provider,
+            String model,
+            LlmFailureClass failureClass,
+            String reason,
+            long untilEpochMs) {
+        public long remainingMs(long nowEpochMs) {
+            return Math.max(0L, untilEpochMs - nowEpochMs);
+        }
     }
 
     public record Snapshot(
