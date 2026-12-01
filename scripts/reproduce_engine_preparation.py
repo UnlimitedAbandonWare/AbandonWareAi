@@ -34,7 +34,7 @@ def main(argv=None):
     request = {"tool": "oauth-check", "provider": "chatgpt_oauth",
                "account": "a" * 64, "session": "b" * 64,
                "generation": hashlib.sha256(sources[names[0]] + sources[names[1]]).hexdigest(),
-               "scopes": ["resource.invoke"], "model": "gpt-6.1-sol", "mode": "chat"}
+               "scopes": ["resource.invoke"], "model": "gpt-6.2-sol", "mode": "chat"}
     now = 1800000000
     item = {"request": request, "evidence": {
         "binding": copy.deepcopy(request), "status": "valid",

@@ -1,8 +1,10 @@
 import importlib.util
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -16,6 +18,19 @@ spec.loader.exec_module(runner)
 
 
 class VerifiedCommandTest(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "managed Devin launch uses a Windows Job")
+    def test_managed_worker_does_not_inherit_provider_api_keys(self):
+        fixture = {"EXA_API_KEY": "synthetic-value", "BRAVE_API_KEY_FREE": "synthetic-value",
+                   "AWX_TEST_WORKER_FLAG": "kept"}
+        code = ("import os; raise SystemExit(35 if 'EXA_API_KEY' in os.environ "
+                "or 'BRAVE_API_KEY_FREE' in os.environ or os.getenv('AWX_TEST_WORKER_FLAG') != 'kept' else 0)")
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, fixture):
+            root = Path(directory)
+            result = runner.run([sys.executable, "-c", code], root, root / "evidence",
+                                scope="devin-dispatch", timeout=10)
+            self.assertEqual(0, result["exitCode"])
+            self.assertEqual("synthetic-value", os.environ["EXA_API_KEY"])
+
     def execute(self, code, *, initial=None, timeout=10):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -75,6 +90,37 @@ class VerifiedCommandTest(unittest.TestCase):
         self.assertEqual(set(r["servedReceipt"]["artifactSha256"]),
                          {"command.log", "TEST-example.Suite.xml"})
 
+
+
+class AbsoluteDeadlineTest(unittest.TestCase):
+    def test_expired_deadline_never_launches(self):
+        with tempfile.TemporaryDirectory() as directory, patch('subprocess.Popen') as launch:
+            result = runner.run([sys.executable, '-c', 'pass'], directory,
+                Path(directory) / 'evidence', deadline_utc=time.time() - 1)
+            launch.assert_not_called()
+            self.assertEqual(result['launchObservation']['reason'], 'absolute_deadline_expired')
+            self.assertTrue(result['launchObservation']['confirmed'])
+
+    def test_initialization_crossing_deadline_never_launches(self):
+        with tempfile.TemporaryDirectory() as directory, patch('subprocess.Popen') as launch:
+            clock = {'now': 198}
+            def initialize(_):
+                clock['now'] = 200
+                return []
+            with patch.object(runner.time, 'time', side_effect=lambda: clock['now']), \
+                    patch.object(runner, 'source_identity', side_effect=initialize):
+                result = runner.run([sys.executable, '-c', 'pass'], directory,
+                    Path(directory) / 'evidence', deadline_utc=199)
+            launch.assert_not_called()
+            self.assertEqual(result['status'], 'launch_failed')
+
+    def test_absolute_deadline_limits_wait_after_launch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = runner.run([sys.executable, '-c', 'import time; time.sleep(2)'], directory,
+                Path(directory) / 'evidence', timeout=30, deadline_utc=time.time() + .35)
+            self.assertEqual(result['status'], 'interrupted')
+            self.assertEqual(result['interruptionReason'], 'timeout')
+            self.assertTrue(result['processExit']['confirmed'])
 
 
 class CompilerOutcomeTest(unittest.TestCase):
@@ -629,6 +675,95 @@ class RetryExitGateTest(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "nt", "Windows owned-child stop diagnostics")
 class OwnedInterruptionReceiptTest(unittest.TestCase):
+    def test_foreign_port_rebind_retains_unconfirmed_cleanup(self):
+        # Load by path like `runner` above: this file runs as __main__, so
+        # `from scripts import ...` only resolves when the project root happens
+        # to be on sys.path — a fragility, not a real assertion.
+        spec = importlib.util.spec_from_file_location("owned_windows_process",
+            Path(__file__).with_name("owned_windows_process.py"))
+        owned_windows_process = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(owned_windows_process)
+
+        with socket.socket() as foreign:
+            foreign.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            foreign.bind(("127.0.0.1", 0))
+            foreign.listen()
+            endpoint = (socket.AF_INET, socket.SOCK_STREAM, foreign.getsockname())
+            wildcard = (socket.AF_INET6, socket.SOCK_STREAM, ("::", foreign.getsockname()[1], 0, 0))
+            job = owned_windows_process.Job()
+            try:
+                # Inject the earlier ownership snapshot. The live binder has
+                # taken over the endpoint before this run's final probe.
+                for previous in (endpoint, wildcard):
+                    with self.subTest(previous=previous[0]), \
+                         patch.object(owned_windows_process, "owned_endpoints", return_value={previous}):
+                        proof = job.stop()
+                        self.assertTrue(proof["descendantsConfirmed"])
+                        self.assertFalse(proof["portsConfirmed"])
+                        self.assertEqual(proof["reason"], "owned_endpoint_busy")
+                with socket.create_connection(foreign.getsockname(), timeout=2):
+                    pass
+            finally:
+                job.close()
+
+    def test_managed_timeout_and_external_cancel_release_grandchild_ports(self):
+        grandchild = (
+            "import json, os, socket, time; from pathlib import Path; "
+            "tcp = socket.socket(); udp = socket.socket(type=socket.SOCK_DGRAM); "
+            "bound = socket.socket(socket.AF_INET6); bound.bind(('::1', 0)); "
+            "tcp.bind(('127.0.0.1', 0)); tcp.listen(); udp.bind(('127.0.0.1', 0)); "
+            "Path('ready.tmp').write_text(json.dumps([os.getpid(), tcp.getsockname()[1], "
+            "udp.getsockname()[1], bound.getsockname()[1]])); "
+            "Path('ready.tmp').replace('ready'); time.sleep(20)")
+        for mode in ("timeout", "cancel"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                entry = Path(runner.__file__)
+                child = [sys.executable, "-c", grandchild]
+                parent = ("import subprocess, time; "
+                          f"subprocess.Popen({child!r}); time.sleep(20)")
+                output = root / "run"
+                command = [sys.executable, str(entry), "--cwd", str(root), "--output", str(output),
+                           "--scope", "devin-dispatch", "--timeout", "5", "--",
+                           sys.executable, "-c", parent]
+                with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as launch:
+                    try:
+                        deadline = time.monotonic() + 4
+                        while not (root / "ready").is_file() and launch.poll() is None:
+                            self.assertLess(time.monotonic(), deadline, "grandchild did not bind")
+                            time.sleep(0.04)
+                        pid, tcp_port, udp_port, bound_port = json.loads((root / "ready").read_text())
+                        if mode == "cancel":
+                            run_id = runner.load_run(output)["runId"]
+                            self.assertEqual(runner.run_stop(output, "different-run")["observation"],
+                                             "run_record_changed")
+                            request = runner.run_stop(output, run_id)
+                            self.assertEqual(request["observation"], "cancel_requested")
+                            self.assertEqual(runner.run_stop(output, run_id)["cancelRequest"],
+                                             request["cancelRequest"])
+                        launch.communicate(timeout=12)
+                        report = runner.load_run(output)
+                        self.assertEqual(report["interruptionReason"], mode)
+                        self.assertFalse(runner.pid_alive(pid))
+                        self.assertTrue(report["processExit"]["confirmed"])
+                        proof = report["ownedCleanup"]
+                        self.assertEqual(proof["runId"], report["runId"])
+                        self.assertEqual(proof["remainingProcesses"], 0)
+                        self.assertEqual(proof["endpointCount"], 3)
+                        self.assertTrue(proof["descendantsConfirmed"])
+                        self.assertTrue(proof["portsConfirmed"])
+                        for kind, port in ((socket.SOCK_STREAM, tcp_port), (socket.SOCK_DGRAM, udp_port)):
+                            with socket.socket(type=kind) as probe:
+                                probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                                probe.bind(("127.0.0.1", port))
+                        with socket.socket(socket.AF_INET6) as probe:
+                            probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                            probe.bind(("::1", bound_port))
+                    finally:
+                        if launch.poll() is None:
+                            launch.kill()
+                            launch.communicate(timeout=5)
+
     def test_stop_failure_timeout_and_denial_are_bounded_without_second_kill(self):
         from unittest.mock import Mock
         for outcome in (subprocess.CompletedProcess([], 1),
@@ -648,6 +783,7 @@ class OwnedInterruptionReceiptTest(unittest.TestCase):
                 self.assertEqual(command.call_count, 1)
                 self.assertEqual(command.call_args.kwargs["timeout"], 5)
                 process.kill.assert_not_called()
+                process.wait.assert_not_called()
 
     def test_timeout_and_cancel_persist_unconfirmed_exit_without_success(self):
         from unittest.mock import Mock
@@ -992,7 +1128,9 @@ class BoundReceiptTest(unittest.TestCase):
             api={"applicable": False, "reason": "Local synthetic test", "knowledgeRef": "known"},
             errors=[], steps=["Run a focused fixture", "Verify the recorded outcome"])
         self.contract_path.write_text(json.dumps(self.contract))
-        report, output = self.execute()
+        # Keep the doctor's CLI stream wrappers away from pytest's capture buffers.
+        with patch("sys.stdout", new_callable=io.StringIO), patch("sys.stderr", new_callable=io.StringIO):
+            report, output = self.execute()
         self.assertEqual(report["verificationPhaseOutcome"], "GREEN")
         self.assertTrue(runner.validate_bound_receipt(output, expected_phase="GREEN")["ok"])
 
@@ -1148,6 +1286,19 @@ class CliFailureDiagnosticsTest(unittest.TestCase):
             self.assertTrue(row["hint"])
             self.assertTrue(json.loads(proc.stdout)["runId"])
 
+    def test_timeout_emits_reason_and_preserves_interrupted_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "ev"
+            proc = self.cli("--output", str(out), "--timeout", "0.2", "--",
+                            sys.executable, "-c", "import time; time.sleep(5)")
+            summary = json.loads(proc.stdout)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(summary["status"], "interrupted")
+            receipt = json.loads((out / "run.json").read_text(encoding="utf-8"))
+            self.assertEqual(receipt["interruptionReason"], "timeout")
+            self.assertEqual(summary["verificationExitCode"], receipt["verificationExitCode"])
+            self.assertEqual(self.stderr_row(proc)["reason"], "timeout")
+
     def test_evidence_incomplete_is_verification_failed(self):
         with tempfile.TemporaryDirectory() as tmp:
             proc = self.cli("--output", str(Path(tmp) / "ev"),
@@ -1245,14 +1396,97 @@ class CliFailureDiagnosticsTest(unittest.TestCase):
             "[WinError 2] The system cannot find the file specified": "missing-path",
             "Command 'x' timed out after 1 seconds": "timeout",
             "PermissionError [WinError 5] Access is denied": "permission",
+            "[WinError 32] The process cannot access the file because it is being used by another process": "permission",
+            "status-doc-lock-busy": "permission",
+            "[WinError 183] Cannot create a file when that file already exists": "output-exists",
             "some-unrelated-error": "tool-error",
         }
         for text, expected in cases.items():
             self.assertEqual(runner.classify_failure_reason(text), expected, text)
         self.assertEqual(runner.EXIT_REASON_CODES["missing-path"], 4)
         self.assertEqual(runner.EXIT_REASON_CODES["contract-error"], 5)
+        self.assertEqual(runner.EXIT_REASON_CODES["permission"], 9)
+        self.assertEqual(runner.EXIT_REASON_CODES["output-exists"], 10)
         # 분류 불가는 기존 2 유지
         self.assertNotIn("tool-error", runner.EXIT_REASON_CODES)
+
+
+class StartupCostTest(unittest.TestCase):
+    """pytk-D06: heavy imports load lazily; --json flag keeps JSON stdout."""
+
+    def test_import_leaves_heavy_modules_unloaded(self):
+        code = ("import importlib.util,sys,json\n"
+                "spec=importlib.util.spec_from_file_location('rvc_probe',%r)\n"
+                "m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)\n"
+                "print(json.dumps(sorted(n for n in sys.modules if n in "
+                "{'signal','tempfile','random','shutil','xml.etree.ElementTree','bz2','lzma'})))"
+                ) % str(Path(runner.__file__))
+        proc = subprocess.run([sys.executable, "-B", "-c", code],
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        loaded = json.loads(proc.stdout)
+        self.assertNotIn("tempfile", loaded)
+        self.assertNotIn("xml.etree.ElementTree", loaded)
+        self.assertNotIn("signal", loaded)
+
+    def test_status_json_flag_stdout_is_json(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            (output / "run.json").write_text(json.dumps({
+                "runId": "synthetic-json-flag", "status": "passed",
+                "exitCode": 0, "log": "command.log"}))
+            proc = subprocess.run([sys.executable, "-B", str(Path(runner.__file__)),
+                                   "status", "--output", str(output), "--json"],
+                                  capture_output=True, text=True, encoding="utf-8", timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            observed = json.loads(proc.stdout)
+            self.assertEqual(observed["runId"], "synthetic-json-flag")
+            self.assertEqual(observed["observation"], "finalized")
+
+
+class FrictionHardeningTest(unittest.TestCase):
+    """Permission/IO/encoding hardening driven by the session friction report."""
+
+    def test_launched_child_never_inherits_interactive_stdin(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            process = Mock(pid=424244, returncode=0)
+            process.wait.return_value = 0
+            with patch.object(runner.subprocess, "Popen", return_value=process) as launch:
+                report = runner.run([sys.executable, "-c", "pass"], root, root / "run")
+            self.assertIs(launch.call_args.kwargs["stdin"], subprocess.DEVNULL)
+            self.assertEqual(report["status"], "passed")
+
+    def test_bom_prefixed_and_corrupt_run_records(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            (output / "run.json").write_bytes(b"\xef\xbb\xbf" + b'{"runId": "bom-run"}')
+            self.assertEqual(runner.load_run(output)["runId"], "bom-run")
+            (output / "run.json").write_bytes(b"{not json")
+            with self.assertRaisesRegex(ValueError, "invalid-run-record"):
+                runner.load_run(output)
+
+    def test_run_record_replace_retries_transient_denial(self):
+        with tempfile.TemporaryDirectory() as directory:
+            record = Path(directory) / "run.json"
+            real_replace, calls = Path.replace, []
+            def flaky(path, target):
+                calls.append(1)
+                if len(calls) < 3:
+                    raise PermissionError("synthetic sharing violation")
+                return real_replace(path, target)
+            with patch.object(Path, "replace", flaky):
+                runner.write_run_record(record, {"runId": "x"})
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(json.loads(record.read_text())["runId"], "x")
+
+    def test_run_record_replace_persistent_denial_still_surfaces(self):
+        with tempfile.TemporaryDirectory() as directory:
+            record = Path(directory) / "run.json"
+            with patch.object(Path, "replace", side_effect=PermissionError("synthetic denial")):
+                with self.assertRaises(PermissionError):
+                    runner.write_run_record(record, {"runId": "x"})
 
 
 if __name__ == "__main__":

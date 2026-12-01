@@ -2,7 +2,8 @@
 
 Use only non-secret commands. Logs are command output, not a redaction boundary.
 No shell pipeline is used. Existing XML is never deleted or counted as a new result.
-Only the launched process is awaited. command.log is a finalized snapshot;
+By default only the launched process is awaited. Devin dispatch owns a Windows
+Job and verifies its cleanup after interruption. command.log is a finalized snapshot;
 command.live.log may still receive inherited output from descendants.
 Use --retry-of <previous-output> for a retry: observed exit or a finalized,
 confirmed Popen no-start receipt and one locked successor claim are required.
@@ -14,9 +15,10 @@ Actions:
   status          inspect a run directory: distinguishes still_running /
                   orphaned_unconfirmed (recorder died, child may be gone) from
                   finalized results -- never treats an unconfirmed run as passed
-  stop            terminate only the recorded run's own process tree
+  stop            request cancellation from the Devin recorder, or stop a legacy run
 """
 import argparse
+from contextlib import nullcontext
 import hashlib
 import importlib.util
 from itertools import islice
@@ -24,34 +26,96 @@ import json
 import os
 from pathlib import Path
 import re
-import signal
-import subprocess
 import sys
 import time
-import uuid
-import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
 # [WHY 2026-10-25] run.json gained a second writer (run_stop); sharing this
 # [WHY 2026-10-25] bounded lock lets stop observe a finalized record instead
 # [WHY 2026-10-25] of racing it — no new lock primitive was introduced.
 # Reuse the existing bounded, cross-process file lock for both record writers.
-_record_lock_spec = importlib.util.spec_from_file_location(
-    "verified_record_lock", Path(__file__).with_name("status_doc.py"))
-_record_lock_module = importlib.util.module_from_spec(_record_lock_spec)
-_record_lock_spec.loader.exec_module(_record_lock_module)
-record_lock = _record_lock_module._document_lock
+# Loaded on first call: status_doc pulls in tempfile/shutil/random, which
+# --help and status callers never need.
+_record_lock_delegate = None
 
-if hasattr(sys.stdout, "reconfigure"):
+
+def record_lock(path):
+    global _record_lock_delegate
+    if _record_lock_delegate is None:
+        spec = importlib.util.spec_from_file_location(
+            "verified_record_lock", Path(__file__).with_name("status_doc.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _record_lock_delegate = module._document_lock
+    return _record_lock_delegate(path)
+
+
+def campaign_state_path(root, binding):
+    if not isinstance(binding, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}:[a-f0-9]{64}", binding):
+        raise ValueError("campaign_binding_invalid")
+    task, _ = binding.split(":")
+    root = Path(root).resolve()
+    path = root / "data/agent-handoff/codex-autonomy" / task / "cadence/state.json"
+    if path.resolve() != path:
+        raise ValueError("campaign_binding_invalid")
+    return path
+
+
+def campaign_wait_reason(root, binding, *, native_launch=False):
+    """Return an admission decision for an exact, zero-paid campaign."""
     try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
-if hasattr(sys.stderr, "reconfigure"):
-    try:
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
+        path = campaign_state_path(root, binding)
+        state = json.loads(path.read_bytes())
+        task, digest = binding.split(":")
+        if (state["schema"] != "grok-fleet-cadence/v1" or state["taskId"] != task
+                or state["planSha256"] != digest or type(state["creditLimit"]) is not int
+                or state["creditLimit"] != 0 or state["paidApiAllowed"] is not False
+                or type(state["until"]) not in (float, int) or not 0 < state["until"] < 10 ** 11):
+            return "campaign_binding_unconfirmed"
+        if state["mode"] == "stopped":
+            return "campaign_stopped"
+        if state["mode"] == "expired" or time.time() >= state["until"]:
+            return "campaign_expired"
+        if state["mode"] != "running":
+            return "campaign_paused" if state["mode"] == "paused" else "campaign_inactive"
+        plan = path.parent.parent / "fleet.plan.json"
+        if plan.resolve() != plan or hashlib.sha256(plan.read_bytes()).hexdigest() != digest:
+            return "campaign_binding_unconfirmed"
+    except (OSError, ValueError, KeyError, TypeError):
+        return "campaign_binding_unconfirmed"
+    if native_launch:
+        # The current -p path inherits Devin's project/tool grants. A pinned
+        # campaign does not prove that those grants enforce the worker scope.
+        return "campaign_worker_permission_unconfirmed"
+    return None
+
+
+_LAZY_MODULES = ("hashlib", "subprocess", "uuid")
+_MANAGED_PROVIDER_KEY = re.compile(r"(?:^|_)API_KEY(?:_FREE|_SECONDARY)?$", re.IGNORECASE)
+
+
+def __getattr__(name):
+    # Heavy stdlib modules load on first attribute use so --help/status stay
+    # cheap. Internal users import them locally; this keeps `runner.subprocess`
+    # style external access (e.g. patch.object in tests) working.
+    if name in _LAZY_MODULES:
+        module = __import__(name)
+        globals()[name] = module
+        return module
+    raise AttributeError("module %r has no attribute %r" % (__name__, name))
+
+
+# Shared cp949/long-path helpers stay a soft dependency: importing this module
+# must never mutate sys.stdout/sys.stderr — reconfiguring pytest capture
+# streams crashes teardown (ValueError: I/O operation on closed file).
+# UTF-8 setup runs inside main() only.
+try:
+    _scripts_dir = str(Path(__file__).resolve().parent)
+    if _scripts_dir not in sys.path:
+        sys.path.append(_scripts_dir)
+    import cp949_encoding_guard as _cp949_guard
+except Exception:
+    _cp949_guard = None
 
 
 def node_test_counts(command, log):
@@ -202,16 +266,50 @@ def compiler_outcome(log, report):
     return 'clean'
 
 
+# The captured output itself declaring there was no selectable OAuth path is a
+# policy/environment stop (NOT_RUN), never a product failure. A configured but
+# dead or failing OAuth path (api_blocked:all_candidates_failed, the
+# chatgpt_oauth_* reason codes) does not appear here and stays a failure.
+OAUTH_PATH_ABSENT_SIGNALS = (
+    "oauth_path_absent",
+    "no_selectable_api_model",
+    "no selectable oauth",
+    "none_selectable",
+    "catalog_absent",
+    "blocked_api",
+)
+
+
+def oauth_absent_verdict(report, log):
+    """Reclassify a failed run whose own output declares no selectable OAuth path.
+
+    Pure classifier over the finalized report fields and the frozen
+    command.log snapshot; it never launches, retries or awaits anything. Only
+    a real non-zero child exit (status "failed") can reclassify: passed,
+    interrupted and unconfirmed runs keep their outcome. Every other non-zero
+    exit stays a failure.
+    """
+    if (report.get("status") != "failed" or type(report.get("exitCode")) is not int
+            or report["exitCode"] <= 0):
+        return None
+    text = re.sub(r"\x1b\[[0-9;]*m", "", log or "").casefold()
+    if not any(signal in text for signal in OAUTH_PATH_ABSENT_SIGNALS):
+        return None
+    return {"status": "not_run", "verdict": "NOT_RUN", "reason": "OAUTH_PATH_ABSENT"}
+
+
 def stamp():
     return datetime.now(timezone.utc).isoformat()
 
 
 def fingerprint(path):
+    import hashlib
     stat = path.stat()
     return (stat.st_mtime_ns, stat.st_size, hashlib.sha256(path.read_bytes()).hexdigest())
 
 
 def canonical_hash(value):
+    import hashlib
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
         ensure_ascii=False, allow_nan=False).encode("utf-8")).hexdigest()
 
@@ -244,6 +342,7 @@ def exact_file(root, name):
 
 
 def bound_identity(root, names):
+    import hashlib
     rows = []
     for name in names:
         path = exact_file(root, name)
@@ -263,6 +362,7 @@ def bound_stability(root, names):
 
 
 def bind_contract(root, contract, stage, phase, sources, command, command_id=None, suites=()):
+    import hashlib
     if phase not in ("RED", "GREEN") or not stage:
         raise ValueError("contract-stage-phase-required")
     path = exact_file(root, contract)
@@ -323,6 +423,9 @@ def validate_bound_receipt(output, binding=None, expected_phase=None, expected_r
     GREEN needs current source and test identities. RED may precede a source patch,
     but its tests must still match; both phases must have been stable during execution.
     """
+    import xml.etree.ElementTree as ET
+    import hashlib
+    import uuid
     diagnostics, report = [], None
     try:
         output = Path(output).resolve()
@@ -491,6 +594,7 @@ def source_identity(paths, limit=200):
     (relpath, sha256) pairs, bounded."""
     if type(limit) is not int or limit <= 0:
         raise ValueError("source-identity-limit-must-be-positive")
+    import hashlib
     out = []
     for text in paths or []:
         path = Path(text).resolve()
@@ -502,13 +606,20 @@ def source_identity(paths, limit=200):
             elif path.is_dir():
                 # Bound traversal itself; directories consume the entry budget.
                 # One extra entry proves omission without counting the whole tree.
-                entries = list(islice(path.rglob("*"), limit + 1))
+                # scandir+extended paths survive >260-char trees (WinError 3).
+                if _cp949_guard is not None:
+                    walker = _cp949_guard.safe_walk(path)
+                else:
+                    walker = path.rglob("*")
+                entries = list(islice(walker, limit + 1))
                 truncated = len(entries) > limit
                 members = []
                 for member in sorted(entries[:limit]):
-                    if member.is_file():
+                    probe = (Path(_cp949_guard.long_path(member))
+                             if _cp949_guard is not None else member)
+                    if probe.is_file():
                         members.append((str(member.relative_to(path)),
-                                        hashlib.sha256(member.read_bytes()).hexdigest()))
+                                        hashlib.sha256(probe.read_bytes()).hexdigest()))
                 entry.update(kind="dir", fileCount=len(members), bounded=truncated,
                               entryLimit=limit, entriesScanned=len(entries), truncated=truncated,
                               complete=not truncated, omittedEntryCount=None if truncated else 0,
@@ -524,7 +635,12 @@ def source_identity(paths, limit=200):
 
 
 def load_run(output):
-    report = json.loads((Path(output) / "run.json").read_text(encoding="utf-8"))
+    try:
+        # utf-8-sig matches the other record readers: a BOM left by an external
+        # tool must not make a readable record look corrupt.
+        report = json.loads((Path(output) / "run.json").read_text(encoding="utf-8-sig"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise ValueError("invalid-run-record") from None
     if not isinstance(report, dict) or not report.get("runId"):
         raise ValueError("invalid-run-record")
     return report
@@ -538,7 +654,8 @@ def run_status(output):
     # Keep saved evidence and the last command result together for journal users.
     for key in ("verificationExitCode", "commandSha256", "sourceIdentity", "sourceIdentityEnd",
                 "expectedSuites", "testCountsBySource", "executionPhase", "compilerOutcome",
-                "verificationPhaseOutcome", "servedReceipt", "retryOf", "retryClaim"):
+                "verificationPhaseOutcome", "servedReceipt", "retryOf", "retryClaim",
+                "cancelRequest", "ownedCleanup", "verdict", "reason"):
         if key in report:
             observed[key] = report[key]
     if "stopAttempt" in report:
@@ -563,8 +680,50 @@ def run_status(output):
     return observed
 
 
-def run_stop(output):
+def write_run_record(record, report):
+    # Windows indexers/AV or a transient share can deny the atomic replace for
+    # a few hundred ms. Bound the retry so a finalized record is not lost to a
+    # momentary denial; a persistent denial still surfaces as PermissionError.
+    temporary = record.with_name("run.json.tmp")
+    payload = json.dumps(report, indent=2) + "\n"
+    deadline = time.monotonic() + 2
+    while True:
+        try:
+            temporary.write_text(payload, encoding="utf-8")
+            temporary.replace(record)
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
+def request_managed_cancel(output, run_id):
+    record = Path(output) / "run.json"
+    with record_lock(record):
+        report = load_run(output)
+        result = {"runId": run_id}
+        if report["runId"] != run_id:
+            return dict(result, observation="run_record_changed")
+        if report["status"] != "running":
+            return dict(result, observation="finalized", status=report["status"])
+        if report.get("cancelWindowClosed") is True:
+            return dict(result, observation="cancellation_closed", status=report["status"])
+        if report.get("cleanupPolicy") != "windows_job.v1":
+            return dict(result, observation="managed_recorder_unavailable")
+        if "cancelRequest" not in report:
+            report["cancelRequest"] = {"runId": run_id, "requestedAt": stamp()}
+            write_run_record(record, report)
+        return dict(result, observation="cancel_requested", cancelRequest=report["cancelRequest"])
+
+
+def run_stop(output, expected_run_id=None):
+    import subprocess
     report = load_run(output)
+    if expected_run_id is not None and report["runId"] != expected_run_id:
+        return {"runId": expected_run_id, "observation": "run_record_changed"}
+    if report.get("scope") in {"devin-dispatch", "nightly-sol"}:
+        return request_managed_cancel(output, report["runId"])
     if report["status"] != "running":
         return {"runId": report["runId"], "observation": "finalized",
                 "status": report["status"]}
@@ -586,6 +745,7 @@ def run_stop(output):
             if result.returncode:
                 attempt["reason"] = "stop_command_failed"
         else:
+            import signal
             try:
                 os.killpg(pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
@@ -626,15 +786,14 @@ def run_stop(output):
             current["processExit"] = {"confirmed": True, "observedAt": stamp(),
                                       "scope": "launched_process", "pid": pid}
             current.setdefault("failures", []).append("stopped_by_request")
-        temporary = record.with_name("run.json.tmp")
-        temporary.write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
-        temporary.replace(record)
+        write_run_record(record, current)
     return {"runId": report["runId"], "observation": "stop_unconfirmed" if alive is not False else "stopped",
             "pid": pid, "aliveAfterStop": alive, "stopAttempt": attempt}
 
 
 def stop_owned(process):
     """One bounded stop request; a failed request never licenses another kill."""
+    import subprocess
     started = time.monotonic()
     attempt = {"attemptedAt": stamp(), "commandExitCode": None,
                "reason": "process_exit_observed"}
@@ -650,15 +809,17 @@ def stop_owned(process):
                     if result.returncode:
                         attempt["reason"] = "stop_command_failed"
                 else:
+                    import signal
                     os.killpg(process.pid, signal.SIGKILL)
             except subprocess.TimeoutExpired:
                 attempt["reason"] = "stop_command_timeout"
             except OSError as failure:
                 attempt["reason"] = "stop_command_error:" + type(failure).__name__
-            try:
-                process.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                pass
+            if attempt["reason"] == "process_still_alive":
+                try:
+                    process.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    pass
         alive = process.poll() is None
     except OSError as failure:
         attempt["reason"] = "process_query_error:" + type(failure).__name__
@@ -669,6 +830,21 @@ def stop_owned(process):
     return attempt
 
 
+def wait_managed(process, timeout, cancelled):
+    import subprocess
+    deadline = None if timeout is None else time.monotonic() + timeout
+    while True:
+        if cancelled():
+            raise KeyboardInterrupt
+        remaining = 0.25 if deadline is None else deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(process.args, timeout)
+        try:
+            return process.wait(timeout=min(remaining, 0.25))
+        except subprocess.TimeoutExpired:
+            continue
+
+
 def claim_retry(previous, command, cwd, output, run_id):
     """Serialize linked retries using the existing run-record lock, not a new registry.
 
@@ -676,6 +852,7 @@ def claim_retry(previous, command, cwd, output, run_id):
     receipt may be the next predecessor; unknown launch/execution stays fenced.
     A dead PID is a current observation, not proof of tree exit or exactly-once effects.
     """
+    import hashlib
     previous = Path(previous).resolve()
     record = previous / "run.json"
     with record_lock(record):
@@ -712,9 +889,7 @@ def claim_retry(previous, command, cwd, output, run_id):
         prior["retryClaim"] = {"runId": run_id, "output": str(output), "claimedAt": stamp(),
                                "exitObservation": observation, "pid": pid,
                                "scope": "launched_process"}
-        temporary = record.with_name("run.json.tmp")
-        temporary.write_text(json.dumps(prior, indent=2) + "\n", encoding="utf-8")
-        temporary.replace(record)
+        write_run_record(record, prior)
         return {"runId": prior["runId"], "output": str(previous),
                 "commandSha256": prior["commandSha256"], "cwd": prior["cwd"],
                 "previousStatus": prior.get("status"), "previousExitCode": prior.get("exitCode"),
@@ -728,6 +903,7 @@ def evidence_context(root, name, command=None):
     the actual recorder/interpreter identity. No environment dump is read.
     Legacy receipts without this opt-in context remain non-reusable.
     """
+    import hashlib
     root = Path(root).resolve()
     path = exact_file(root, name)
     if path.stat().st_size > 128 * 1024:
@@ -883,6 +1059,9 @@ def evidence_executed_tests(report):
 
 def reference_report(root, output, context, receipt_sha256):
     """Reference an unchanged, same-stage finalized receipt; do not execute or write anything."""
+    import xml.etree.ElementTree as ET
+    import hashlib
+    import uuid
     result = {"status": "NOT_REUSABLE", "reusableReference": False, "newExecutions": 0,
               "newPasses": 0, "additionalTests": 0, "otherStages": "NOT_RUN", "diagnostics": []}
     try:
@@ -953,6 +1132,8 @@ def receipt_report_cli(argv):
     parser.add_argument("--output")
     parser.add_argument("--evidence-context")
     parser.add_argument("--receipt-sha256")
+    parser.add_argument("--json", action="store_true",
+                        help="Stdout is always JSON; flag accepted for CLI consistency")
     args = parser.parse_args(argv)
     if args.action == "prepare":
         if not args.manifest or args.output or args.evidence_context or args.receipt_sha256:
@@ -970,7 +1151,16 @@ def receipt_report_cli(argv):
 
 def run(command, cwd, output, *, suites=(), xml_dir=None, timeout=1800, scope="verification",
         sources=(), contract=None, stage=None, phase=None, command_id=None, expected_node_tests=None,
-        execution_phase=None, xml_names=None, retry_of=None, evidence_context_path=None):
+        execution_phase=None, xml_names=None, retry_of=None, evidence_context_path=None,
+        deadline_utc=None, campaign_binding=None):
+    import xml.etree.ElementTree as ET
+    import hashlib
+    import subprocess
+    import uuid
+    import math
+    if deadline_utc is not None and (not isinstance(deadline_utc, (int, float)) or
+                                    not math.isfinite(deadline_utc)):
+        raise ValueError("absolute-deadline-must-be-finite-utc-seconds")
     cwd, output = Path(cwd).resolve(), Path(output).resolve()
     if not command or not all(isinstance(arg, str) and arg for arg in command):
         raise ValueError("command must be a nonempty argument list")
@@ -1021,6 +1211,8 @@ def run(command, cwd, output, *, suites=(), xml_dir=None, timeout=1800, scope="v
                   resultFiles=[], failures=[], log="command.live.log", waitScope="launched_process")
     report["processExit"] = {"confirmed": False, "scope": "launched_process"}
     report["launchObservation"] = {"state": "unconfirmed", "confirmed": False}
+    if deadline_utc is not None:
+        report["absoluteDeadlineUtc"] = deadline_utc
     if observed_context is not None:
         report["evidenceContext"] = observed_context
     if retry_of is not None:
@@ -1046,23 +1238,72 @@ def run(command, cwd, output, *, suites=(), xml_dir=None, timeout=1800, scope="v
                      "expectedArtifacts": ["run.json", "command.log"] +
                          sorted(path.name for path in expected.values())}}
 
-    def persist():
-        with record_lock(output / "run.json"):
-            temporary = output / "run.json.tmp"
-            temporary.write_text(json.dumps(report, indent=2)+"\n", encoding="utf-8")
-            temporary.replace(output / "run.json")
+    managed = scope in {"devin-dispatch", "nightly-sol"}
+    if managed:
+        report["cleanupPolicy"] = "windows_job.v1"
+    run_record_path = output / "run.json"
+
+    def cancel_requested(current):
+        request = current.get("cancelRequest")
+        return isinstance(request, dict) and request.get("runId") == report["runId"]
+
+    def poll_cancel():
+        with record_lock(run_record_path):
+            return cancel_requested(load_run(output))
+
+    def persist(*, close_cancellation=False):
+        with record_lock(run_record_path):
+            if managed and run_record_path.is_file():
+                current = load_run(output)
+                if cancel_requested(current):
+                    report["cancelRequest"] = current["cancelRequest"]
+            if close_cancellation:
+                report["cancelWindowClosed"] = True
+            write_run_record(run_record_path, report)
+            return cancel_requested(report)
 
     persist()
     started_ns = time.time_ns()
     if binding:
         report["commandStartedNs"] = started_ns
     process = None
+    job = None
     try:
         with (output / report["log"]).open("wb") as log:
+            if managed:
+                if os.name != "nt":
+                    raise OSError("owned_cleanup_platform_unsupported")
+                # The PowerShell bridge loads this module by path, outside sys.path.
+                spec = importlib.util.spec_from_file_location(
+                    "verified_owned_windows_process", Path(__file__).with_name("owned_windows_process.py"))
+                owned = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(owned)
+                job = owned.Job()
             try:
-                process = subprocess.Popen(command, cwd=cwd, stdout=log, stderr=subprocess.STDOUT,
-                    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
-                    start_new_session=os.name != "nt")
+                # Check after initialization, at the actual process boundary.
+                if deadline_utc is not None and time.time() >= deadline_utc:
+                    report["launchObservation"] = {"state": "not_started", "confirmed": True,
+                        "reason": "absolute_deadline_expired", "observedAt": stamp()}
+                    raise OSError("absolute_deadline_expired")
+                worker_env = {name: os.environ[name] for name in os.environ
+                              if not _MANAGED_PROVIDER_KEY.search(name)} if job is not None else None
+                launch_lock = record_lock(campaign_state_path(cwd, campaign_binding)) if campaign_binding else nullcontext()
+                with launch_lock:
+                    reason = (campaign_wait_reason(cwd, campaign_binding, native_launch=True)
+                              if campaign_binding else None)
+                    if reason:
+                        report["launchObservation"] = {"state": "not_started", "confirmed": True,
+                            "reason": reason, "observedAt": stamp()}
+                        raise OSError(reason)
+                    if job is not None:
+                        process = job.launch(command, cwd=cwd, stdout=log, stderr=subprocess.STDOUT,
+                                             stdin=subprocess.DEVNULL, env=worker_env)
+                    else:
+                        # Do not keep an inherited console open for child input.
+                        process = subprocess.Popen(command, cwd=cwd, stdout=log, stderr=subprocess.STDOUT,
+                            stdin=subprocess.DEVNULL,
+                            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+                            start_new_session=os.name != "nt")
             except FileNotFoundError:
                 # Only this bounded Popen exception proves the command never
                 # started. Later record/wait errors must not reuse this proof.
@@ -1073,15 +1314,43 @@ def run(command, cwd, output, *, suites=(), xml_dir=None, timeout=1800, scope="v
                                            "pid": process.pid, "observedAt": stamp()}
             report["pid"] = process.pid
             persist()
-            report["exitCode"] = process.wait(timeout=timeout)
+            if deadline_utc is not None:
+                remaining = deadline_utc - time.time()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, 0)
+                timeout = min(timeout, remaining) if timeout is not None else remaining
+            if job is not None:
+                report["exitCode"] = wait_managed(process, timeout, poll_cancel)
+                if persist(close_cancellation=True):
+                    raise KeyboardInterrupt
+                # Normal completion keeps the existing detached-service behavior.
+                job.kill_on_close(False)
+            else:
+                report["exitCode"] = process.wait(timeout=timeout)
             report["processExit"] = {"confirmed": True, "observedAt": stamp(),
                                       "scope": "launched_process", "pid": process.pid}
     except (subprocess.TimeoutExpired, KeyboardInterrupt) as failure:
+        if managed:
+            persist(close_cancellation=True)
         report["status"] = "interrupted"
         report["failures"].append("command_interrupted")
         report["interruptionReason"] = "timeout" if isinstance(failure, subprocess.TimeoutExpired) else "cancel"
         if process is not None:
-            report["stopAttempt"] = stop_owned(process)
+            if job is not None:
+                cleanup = job.stop()
+                report["ownedCleanup"] = dict(cleanup, policy=report["cleanupPolicy"],
+                    runId=report["runId"], launchedPid=process.pid, observedAt=stamp())
+                try:
+                    process.wait(timeout=1)
+                except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                    pass
+                alive = process.poll() is None
+                report["stopAttempt"] = {"exitConfirmed": not alive, "aliveAfterStop": alive,
+                                         "reason": cleanup["reason"]}
+                if cleanup["reason"] != "owned_cleanup_confirmed":
+                    report["failures"].append("owned_cleanup_unconfirmed:" + cleanup["reason"])
+            else:
+                report["stopAttempt"] = stop_owned(process)
             confirmed = report["stopAttempt"]["exitConfirmed"]
             report["processExit"] = {"confirmed": confirmed, "observedAt": stamp(),
                                       "scope": "launched_process", "pid": process.pid}
@@ -1091,7 +1360,11 @@ def run(command, cwd, output, *, suites=(), xml_dir=None, timeout=1800, scope="v
     except OSError as failure:
         report["status"] = "launch_failed" if process is None else "execution_unconfirmed"
         report["failures"].append(type(failure).__name__)
+        if managed and report["launchObservation"]["state"] != "not_started":
+            report["failures"].append("managed_launcher_unconfirmed")
     finally:
+        if job is not None:
+            job.close()
         ended_ns = time.time_ns()
         report["endedAt"] = stamp()
         # A descendant may retain stdout after the launched process exits.
@@ -1217,6 +1490,14 @@ def run(command, cwd, output, *, suites=(), xml_dir=None, timeout=1800, scope="v
                 report["failures"].append("evidence-test-count-mismatch")
         if report["status"] == "passed" and report["failures"]:
             report["status"] = "evidence_incomplete"
+        # A failed child whose own output declares no selectable OAuth path is
+        # NOT_RUN (route absent), not a product failure; the raw exitCode and
+        # failures stay recorded and every other non-zero exit stays failed.
+        oauth_absent = oauth_absent_verdict(report, snapshot.decode("utf-8", errors="replace"))
+        if oauth_absent:
+            report.update(oauth_absent)
+            if report.get("verificationPhaseOutcome") in ("RED", "GREEN"):
+                report["verificationPhaseOutcome"] = "UNCONFIRMED"
         report["verificationExitCode"] = (0 if report["status"] == "passed" else
             report["exitCode"] if report["exitCode"] and report["exitCode"] > 0 else 3)
         # Served receipt: the finalized artifact set this owner-run produced,
@@ -1246,11 +1527,13 @@ FAILURE_HINTS = {
     "xml-error": "JUnit XML 산출(--xml-dir/--suite) 경로와 생성 시각을 확인한다",
     "timeout": "--timeout 상한을 늘리거나 멈춘 하위 명령을 확인한다",
     "permission": "파일·디렉터리 쓰기 권한과 점유 프로세스를 확인한다",
+    "output-exists": "지정한 --output 디렉터리가 이미 존재한다 — 비어 있는 새 경로를 지정한다",
+    "not-run": "run.json의 verdict/reason을 확인한다 — 제품 실패가 아닌 미실행(NOT_RUN)",
     "tool-error": "--output 보고서와 입력 인자를 확인한다",
 }
 # 래퍼 오류 원인별 종료 코드: 기존 2는 분류 불가 기본값으로 유지(하위 호환).
 EXIT_REASON_CODES = {"missing-path": 4, "contract-error": 5, "timeout": 6,
-                     "xml-error": 8, "permission": 9}
+                     "xml-error": 8, "permission": 9, "output-exists": 10}
 
 
 def classify_failure_reason(text):
@@ -1259,8 +1542,11 @@ def classify_failure_reason(text):
     if "timeout" in t or "timed out" in t:
         return "timeout"
     if ("permission" in t or "access" in t and "denied" in t
-            or "winerror 5" in t):
+            or "winerror 5" in t or "winerror 32" in t
+            or "being used by another process" in t or "lock-busy" in t):
         return "permission"
+    if "already exists" in t or "winerror 183" in t or "file exists" in t:
+        return "output-exists"
     if "nonregular-evidence-file" in t:
         return "missing-path"
     if ("contract" in t or "binding" in t or "stage" in t or "phase" in t
@@ -1281,15 +1567,20 @@ def emit_failure(reason, detail=""):
             "hint": FAILURE_HINTS.get(reason, FAILURE_HINTS["tool-error"])}
     if detail:
         line["detail"] = str(detail)[:200]
-    print(json.dumps(line, ensure_ascii=True), file=sys.stderr)
+    try:
+        print(json.dumps(line, ensure_ascii=True), file=sys.stderr)
+    except OSError:
+        pass  # A closed/broken stderr must not mask the real exit code.
 
 
-if __name__ == "__main__":
+def main(argv=None) -> int:
     # `command` is a greedy REMAINDER positional, so the action cannot be a
     # argparse positional — peel a leading run/status/stop token off argv first.
-    argv = sys.argv[1:]
+    if _cp949_guard is not None:
+        _cp949_guard.ensure_utf8_streams()
+    argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] in ("prepare", "reference"):
-        raise SystemExit(receipt_report_cli(argv))
+        return receipt_report_cli(argv)
     action = "run"
     if argv and argv[0] in ("run", "status", "stop"):
         action = argv.pop(0)
@@ -1309,33 +1600,42 @@ if __name__ == "__main__":
     parser.add_argument("--execution-phase", choices=("compile",),
                         help="Opt in to compiler diagnostics; raw child exit is preserved")
     parser.add_argument("--timeout", type=float, default=1800)
+    parser.add_argument("--deadline-utc", type=float,
+                        help="Absolute UTC epoch deadline for launch and owned execution")
+    parser.add_argument("--run-id", help="Require this run ID when requesting stop")
     parser.add_argument("--retry-of", help="Previous output; retry requires observed exit or confirmed no-start, and one successor claim")
     parser.add_argument("--scope", default="verification")
     parser.add_argument("--evidence-context", help="Explicit local same-stage verification context; never an approval")
+    parser.add_argument("--json", action="store_true",
+                        help="Stdout is always JSON; flag accepted for CLI consistency")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     try:
         if action == "status":
             print(json.dumps(run_status(args.output)))
-            raise SystemExit(0)
+            return 0
         if action == "stop":
-            result = run_stop(args.output)
+            result = run_stop(args.output, args.run_id)
             print(json.dumps(result))
             # [WHY 2026-10-25] "stopped" must mean verified dead; any other observation
             # [WHY 2026-10-25] (unknown/orphaned/unconfirmed) exits 2 so callers never
             # [WHY 2026-10-25] treat an unproven kill as success.
             unconfirmed = result.get("observation") not in ("finalized", "stopped")
-            if unconfirmed:
-                emit_failure("tool-error", "aliveAfterStop")
-            raise SystemExit(2 if unconfirmed else 0)
+            if unconfirmed and result.get("observation") != "cancel_requested":
+                emit_failure("tool-error", result.get("observation", "aliveAfterStop"))
+            return 2 if unconfirmed else 0
         command = args.command[1:] if args.command[:1] == ["--"] else args.command
         result = run(command, args.cwd, args.output, suites=args.suite, xml_dir=args.xml_dir,
                      timeout=args.timeout, scope=args.scope, sources=args.source,
                      contract=args.contract, stage=args.stage, phase=args.phase, command_id=args.command_id,
                      expected_node_tests=args.expect_node_tests, execution_phase=args.execution_phase,
-                     retry_of=args.retry_of, evidence_context_path=args.evidence_context)
+                     retry_of=args.retry_of, evidence_context_path=args.evidence_context,
+                     deadline_utc=args.deadline_utc)
         summary = {key: result[key] for key in
                    ("runId", "status", "exitCode", "verificationExitCode", "totals", "failures")}
+        if "verdict" in result:
+            summary["verdict"] = result["verdict"]
+            summary["reason"] = result["reason"]
         if (result["testCountsBySource"]["python_test"]["status"] in ("observed", "invalid") or
                 "python_test_counts_unknown" in result["failures"] or args.retry_of is not None):
             summary["testCountsBySource"] = result["testCountsBySource"]
@@ -1350,14 +1650,22 @@ if __name__ == "__main__":
             summary["receiptSha256"] = fingerprint(Path(args.output) / "run.json")[2]
         print(json.dumps(summary))
         if result["verificationExitCode"] != 0:
-            reason = ("command-failed" if result["status"] == "failed"
-                      else "verification-failed")
+            if result.get("interruptionReason") == "timeout":
+                reason = "timeout"
+            elif result["status"] == "not_run":
+                reason = "not-run"
+            else:
+                reason = "command-failed" if result["status"] == "failed" else "verification-failed"
             detail = ";".join(str(f) for f in (result.get("failures") or [])) \
                      or "exit=%s" % result.get("exitCode")
             emit_failure(reason, detail)
-        raise SystemExit(result["verificationExitCode"])
+        return result["verificationExitCode"]
     except (ValueError, OSError, KeyError) as failure:
         reason = classify_failure_reason(failure)
         emit_failure(reason, str(failure))
         print(json.dumps({"status": "error", "reason": str(failure)}))
-        raise SystemExit(EXIT_REASON_CODES.get(reason, 2))
+        return EXIT_REASON_CODES.get(reason, 2)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

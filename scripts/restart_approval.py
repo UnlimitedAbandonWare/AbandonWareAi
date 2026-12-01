@@ -14,10 +14,17 @@ Commands:
   status  [--json]               list all tokens (read-only)
 
 task ids match [A-Za-z0-9][A-Za-z0-9_.-]* — the id is a file name, no slashes.
+
+Every grant/check/consume appends one NDJSON record to <dir>/trace.jsonl
+(pure file I/O — CREATE_NO_WINDOW-safe by construction). `check`/`consume`
+accept `--notify-window`: on a NO_TOKEN or EXHAUSTED verdict it opens a
+non-blocking visible signal window (Windows only) so the HOLD reaches the
+user without a question card; skipped when AWX_SUPPRESS_UI_ALERTS=1.
 """
 import json
 import os
 import re
+import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -26,6 +33,10 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DIR = ROOT / "var" / "restart-approval"
 TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$")
 SCHEMA = "awx.restart-approval.v1"
+TRACE_NAME = "trace.jsonl"
+TRACE_SCHEMA = "awx.restart-approval.trace.v1"
+NOTIFY_VERDICTS = ("NO_TOKEN", "EXHAUSTED")
+_IS_WINDOWS = os.name == "nt"
 
 
 def utcnow():
@@ -86,6 +97,67 @@ def event(doc, action, by):
     doc.setdefault("events", []).append({"at": iso(utcnow()), "action": action, "by": by or "agent"})
 
 
+def ui_alerts_suppressed():
+    return os.environ.get("AWX_SUPPRESS_UI_ALERTS", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def append_trace(directory, entry):
+    """Append one NDJSON record to <dir>/trace.jsonl. Pure file I/O (no
+    subprocess), so it is CREATE_NO_WINDOW-safe by construction. Never raises."""
+    try:
+        d = Path(directory)
+        d.mkdir(parents=True, exist_ok=True)
+        rec = {"schemaVersion": TRACE_SCHEMA, "ts": iso(utcnow())}
+        rec.update(entry)
+        with open(d / TRACE_NAME, "a", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def _sanitize_alert_text(text, limit=180):
+    safe = re.sub(r"[^A-Za-z0-9 ._\-\[\]:/=()]", " ", text)
+    return re.sub(r"\s+", " ", safe).strip()[:limit]
+
+
+def spawn_notify_window(title, message):
+    """Open a non-blocking visible signal window (Windows only).
+    Never raises, never waits — the caller's turn keeps moving."""
+    if not _IS_WINDOWS:
+        return False
+    try:
+        msg = _sanitize_alert_text(message)
+        subprocess.Popen(
+            ["cmd.exe", "/c", "start", _sanitize_alert_text(title, 60),
+             "cmd.exe", "/c", "echo %s & echo. & timeout /t 20 >nul" % msg],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, close_fds=True)
+        return True
+    except Exception:
+        return False
+
+
+def _trace_and_notify(args, task, verdict, code, detail):
+    """Record the structured trace line, then optionally raise the visible
+    signal window for NO_TOKEN/EXHAUSTED (skipped under AWX_SUPPRESS_UI_ALERTS=1)."""
+    requested = bool(getattr(args, "notify_window", False))
+    if not requested:
+        state = "not-requested"
+    elif verdict not in NOTIFY_VERDICTS:
+        state = "verdict-clear"
+    elif ui_alerts_suppressed():
+        state = "suppressed"
+    else:
+        spawned = spawn_notify_window(
+            "AWX-RESTART-APPROVAL",
+            "[AWX] restart-approval %s task=%s :: %s" % (verdict, task, detail))
+        state = "spawned" if spawned else "spawn-failed"
+    append_trace(args.dir, {"action": args.cmd, "task": task, "verdict": verdict,
+                            "exitCode": code, "detail": (detail or "")[:300],
+                            "notifyWindow": state})
+    return state
+
+
 def cmd_grant(args):
     now = utcnow()
     ttl = timedelta(hours=args.ttl_hours)
@@ -103,6 +175,7 @@ def cmd_grant(args):
     }
     event(doc, "grant", args.by)
     write_token(args.dir, doc)
+    _trace_and_notify(args, args.task, "GRANTED", 0, "granted ttl=%sh uses=%d" % (args.ttl_hours, args.uses))
     out = {"action": "grant", "task": args.task, "expiresAtUtc": doc["expiresAtUtc"],
            "usesRemaining": doc["usesRemaining"], "file": str(token_path(args.dir, args.task))}
     print(json.dumps(out, ensure_ascii=False) if args.json
@@ -115,6 +188,7 @@ def cmd_check(args):
     code, word, detail = evaluate(doc, utcnow())
     if load_err == "corrupt":
         code, word, detail = 4, "CORRUPT", "token file unreadable; treat as no token"
+    _trace_and_notify(args, args.task, word, code, detail)
     out = {"action": "check", "task": args.task, "verdict": word, "exitCode": code,
            "detail": detail}
     if doc:
@@ -131,12 +205,15 @@ def cmd_consume(args):
     if load_err == "corrupt":
         code, word, detail = 4, "CORRUPT", "token file unreadable"
     if code != 0:
+        _trace_and_notify(args, args.task, word, code, detail)
         out = {"action": "consume", "task": args.task, "verdict": word, "exitCode": code, "detail": detail}
         print(json.dumps(out, ensure_ascii=False) if args.json else "%s :: %s" % (word, detail))
         return code
     doc["usesRemaining"] = int(doc["usesRemaining"]) - 1
     event(doc, "consume", args.by)
     write_token(args.dir, doc)
+    _trace_and_notify(args, args.task, "CONSUMED", 0,
+                      "token consumed; usesRemaining=%d" % doc["usesRemaining"])
     out = {"action": "consume", "task": args.task, "verdict": "CONSUMED",
            "usesRemaining": doc["usesRemaining"]}
     print(json.dumps(out, ensure_ascii=False) if args.json
@@ -184,6 +261,10 @@ def main(argv=None):
         sp = sub.add_parser(name)
         sp.add_argument("--task", required=True)
         sp.add_argument("--by", default="")
+        if name in ("check", "consume"):
+            sp.add_argument("--notify-window", dest="notify_window", action="store_true",
+                            help="on NO_TOKEN/EXHAUSTED open a non-blocking visible signal "
+                                 "window (skipped under AWX_SUPPRESS_UI_ALERTS=1)")
         if name == "grant":
             sp.add_argument("--ttl-hours", type=float, default=6.0)
             sp.add_argument("--uses", type=int, default=1)

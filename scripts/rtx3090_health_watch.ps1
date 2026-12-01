@@ -39,7 +39,9 @@ param(
   [int]$EventLookbackHours = 24,
   [int]$RecentEventMinutes = 15,      # first run: only events this fresh can alert
   [int]$AlertCooldownMinutes = 60,    # same anomaly signature -> suppress new alert file
-  [string]$TargetGpuMatch = '3090'
+  [string]$TargetGpuMatch = '3090',
+  [switch]$HistoryOnly,              # no alerts, incident flag, or service calls
+  [ValidateRange(1,300)][int]$MaxSamples = 30
 )
 
 $ErrorActionPreference = 'Continue'
@@ -96,6 +98,29 @@ function Read-PrevLatest {
 
 function Invoke-NvidiaSmi([string[]]$QueryFields) {
   $queryArg = '--query-gpu=' + ($QueryFields -join ',')
+  if ($HistoryOnly) {
+    $p = New-Object Diagnostics.Process
+    try {
+      $p.StartInfo.FileName = (Get-Command nvidia-smi -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+      $p.StartInfo.Arguments = "$queryArg --format=csv,noheader,nounits"
+      $p.StartInfo.UseShellExecute = $false
+      $p.StartInfo.CreateNoWindow = $true
+      $p.StartInfo.RedirectStandardOutput = $true
+      $p.StartInfo.RedirectStandardError = $true
+      [void]$p.Start()
+      $stdout = $p.StandardOutput.ReadToEndAsync()
+      $stderr = $p.StandardError.ReadToEndAsync()
+      if (-not $p.WaitForExit(3000)) {
+        try { $p.Kill(); [void]$p.WaitForExit(1000) } catch {}
+        return @{ ok = $false; text = ''; exitCode = 124 }
+      }
+      if (-not $stdout.IsCompleted -or -not $stderr.IsCompleted) {
+        return @{ ok = $false; text = ''; exitCode = 125 }
+      }
+      return @{ ok = ($p.ExitCode -eq 0); text = $stdout.GetAwaiter().GetResult(); exitCode = $p.ExitCode }
+    } catch { return @{ ok = $false; text = ''; exitCode = 1 } }
+    finally { $p.Dispose() }
+  }
   $out = & nvidia-smi $queryArg '--format=csv,noheader,nounits' 2>&1
   $code = $LASTEXITCODE
   return @{ ok = ($code -eq 0); text = ($out | Out-String); exitCode = $code }
@@ -117,6 +142,7 @@ function Get-GpuSection {
     'index','name','driver_version','temperature.gpu','power.draw','power.limit',
     'pstate','clocks.sm','clocks.mem','utilization.gpu','memory.used','memory.total','fan.speed'
   )
+  if ($HistoryOnly) { $full += 'pci.bus_id'; $basic += 'pci.bus_id' }
 
   $smiPresent = [bool](Get-Command nvidia-smi -ErrorAction SilentlyContinue)
   if (-not $smiPresent) {
@@ -125,14 +151,15 @@ function Get-GpuSection {
   }
   $r = Invoke-NvidiaSmi $full
   $fieldSet = 'full'
-  if (-not $r.ok) { $r = Invoke-NvidiaSmi $basic; $fieldSet = 'basic' }
+  if (-not $r.ok -and $r.exitCode -ne 124) { $r = Invoke-NvidiaSmi $basic; $fieldSet = 'basic' }
   if (-not $r.ok) {
     return @{ smiPresent = $smiPresent; smiOk = $false; fieldSet = $fieldSet
-              error = (Cut (($r.text -replace '\s+', ' ').Trim()) 200); gpus = @(); stderrText = $r.text }
+              error = (Cut (($r.text -replace '\s+', ' ').Trim()) 200); gpus = @(); stderrText = $r.text
+              timedOut = ($r.exitCode -eq 124) }
   }
 
   # ECC query is optional (GeForce reports N/A); kept separate so a reject never kills the main query.
-  $ecc = Invoke-NvidiaSmi @('index','ecc.errors.uncorrected.aggregate')
+  $ecc = if (-not $HistoryOnly) { Invoke-NvidiaSmi @('index','ecc.errors.uncorrected.aggregate') }
   $eccMap = @{}
   if ($ecc.ok) {
     foreach ($line in ($ecc.text -split "`r?`n")) {
@@ -283,6 +310,138 @@ function Write-HandoffLatest($report) {
   Write-Utf8Text -Path $HandoffMd -Text ($lines -join "`r`n")
 }
 
+function Get-HistoryNumber($Value) {
+  $n = [double]0
+  if ($Value -match '^-?[0-9]+(?:\.[0-9]+)?$' -and
+      [double]::TryParse([string]$Value, [Globalization.NumberStyles]::Float,
+        [Globalization.CultureInfo]::InvariantCulture, [ref]$n)) { return $n }
+  return $null
+}
+
+function Get-WatchHistorySample($Gpu, $HostBootUtc, $CpuPercent, $Processes, $Events) {
+  $targets = @($Gpu.gpus | Where-Object { $_ -and $_['name'] -match $TargetGpuMatch })
+  $target = if ($targets.Count -eq 1) { $targets[0] }
+  $readings = $null
+  if ($target) {
+    $reasons = [ordered]@{}
+    foreach ($reason in @('hw_thermal_slowdown','sw_thermal_slowdown','hw_power_brake_slowdown','sw_power_cap')) {
+      $flag = $target["clocks_event_reasons.$reason"]
+      $reasons[$reason] = if ($flag -eq 'Active') { $true } elseif ($flag -eq 'Not Active') { $false } else { $null }
+    }
+    $readings = [ordered]@{
+      pciBusId = $(if ($target['pci.bus_id'] -match '^[0-9a-f]{4,8}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$') { $target['pci.bus_id'] })
+      tempC = Get-HistoryNumber $target['temperature.gpu']
+      memoryTempC = Get-HistoryNumber $target['temperature.memory']
+      powerW = Get-HistoryNumber $target['power.draw']
+      powerLimitW = Get-HistoryNumber $target['power.limit']
+      utilizationPct = Get-HistoryNumber $target['utilization.gpu']
+      memoryMiB = Get-HistoryNumber $target['memory.used']
+      fanPct = Get-HistoryNumber $target['fan.speed']
+      reasons = $reasons
+    }
+  }
+  $status = if (-not $Gpu.smiPresent) { 'smi-missing' } elseif ($Gpu.timedOut) { 'smi-timeout' }
+    elseif (-not $Gpu.smiOk) { 'smi-error' } elseif (-not $target) { 'target-unobserved' } else { 'observed' }
+  [ordered]@{
+    schemaVersion = 'awx.rtx3090-history.v1'; atUtc = (Iso (UtcNow)); bootUtc = $HostBootUtc
+    cpuPct = $CpuPercent; processImageCounts = $Processes; gpuStatus = $status
+    gpu = $readings; systemEvents = $Events
+  }
+}
+
+function Write-WatchHistory($Sample) {
+  $path = Join-Path $WatchDir 'history.jsonl'
+  $previous = Join-Path $WatchDir 'history.previous.jsonl'
+  $lock = Join-Path $WatchDir 'history-write.lock'
+  foreach ($p in @($WatchDir, $path, $previous, $lock)) {
+    if ((Test-Path -LiteralPath $p) -and
+        ((Get-Item -LiteralPath $p -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+      throw 'history-reparse-point'
+    }
+  }
+  $bytes = [Text.Encoding]::UTF8.GetBytes(($Sample | ConvertTo-Json -Depth 7 -Compress) + "`n")
+  if ($bytes.Length -gt 16KB) { throw 'history-record-too-large' }
+  $writer = [IO.File]::Open($lock, 'OpenOrCreate', 'Write', 'None')
+  try {
+    $stream = [IO.File]::Open($path, 'OpenOrCreate', 'ReadWrite', 'Read')
+    try {
+      if ($stream.Length) {
+        [void]$stream.Seek(-1, 'End')
+        if ($stream.ReadByte() -ne 10) {
+          # A power cut can leave a partial final append. Keep completed rows.
+          $count = [int][Math]::Min($stream.Length, 16KB)
+          $start = $stream.Length - $count
+          $tail = New-Object byte[] $count
+          $stream.Position = $start
+          if ($stream.Read($tail, 0, $count) -ne $count) { throw 'history-tail-unreadable' }
+          $last = [Array]::LastIndexOf($tail, [byte]10)
+          if ($last -lt 0 -and $start -gt 0) { throw 'history-tail-too-large' }
+          $end = $start + $last + 1
+          $stream.SetLength($end)
+          $stream.Position = $end
+        }
+      }
+      if ($stream.Length + $bytes.Length -gt 4MB) {
+        $stream.Flush($true)
+        $stream.Dispose()
+        $stream = $null
+        Move-Item -LiteralPath $path -Destination $previous -Force -ErrorAction Stop
+        $stream = [IO.File]::Open($path, 'CreateNew', 'ReadWrite', 'Read')
+      }
+      $stream.Write($bytes, 0, $bytes.Length)
+      $stream.Flush($true)
+    } finally { if ($stream) { $stream.Dispose() } }
+  } finally { $writer.Dispose() }
+}
+
+function Get-HistorySystemEvents {
+  $since = (Get-Date).AddHours(-24)
+  $providers = [ordered]@{
+    'Microsoft-Windows-Kernel-Power' = 41; 'Display' = 4101
+    'nvlddmkm' = $null; 'Microsoft-Windows-WHEA-Logger' = $null
+  }
+  $coverage = [ordered]@{}
+  $events = @(foreach ($provider in $providers.Keys) {
+    $filter = @{ LogName='System'; StartTime=$since; ProviderName=$provider }
+    if ($null -ne $providers[$provider]) { $filter.Id = $providers[$provider] }
+    try {
+      $records = @(Get-WinEvent -FilterHashtable $filter -MaxEvents 12 -ErrorAction Stop)
+      $coverage[$provider] = 'observed'
+      foreach ($record in $records) {
+        @{ provider=$provider; id=$record.Id; atUtc=(Iso $record.TimeCreated) }
+      }
+    } catch {
+      $coverage[$provider] = if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { 'observed' } else { 'unavailable' }
+    }
+  })
+  return @{ coverage=$coverage; events=@($events | Sort-Object { $_.atUtc } -Descending | Select-Object -First 12) }
+}
+
+function Invoke-WatchHistory {
+  $boot = $null
+  try { $boot = Iso (Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 3 -ErrorAction Stop).LastBootUpTime } catch {}
+  for ($i = 0; $i -lt $MaxSamples; $i++) {
+    $cpu = $null; $processes = $null
+    try {
+      $cpu = (Get-CimInstance Win32_Processor -OperationTimeoutSec 3 -ErrorAction Stop |
+        Measure-Object -Property LoadPercentage -Average).Average
+    } catch {}
+    try {
+      $names = @('codex','devin','python','pythonw','node','powershell','pwsh','ollama')
+      $snapshot = @(Get-Process -ErrorAction Stop | Where-Object ProcessName -in $names)
+      $processes = [ordered]@{}
+      foreach ($name in $names) { $processes[$name] = @($snapshot | Where-Object ProcessName -eq $name).Count }
+    } catch {}
+    $system = Get-HistorySystemEvents
+    $sample = Get-WatchHistorySample (Get-GpuSection) $boot $cpu $processes $system.events
+    $sample['systemEventCoverage'] = $system.coverage
+    Write-WatchHistory $sample
+    Write-Host "[rtx3090-history] $($sample.atUtc) gpu=$($sample.gpuStatus) sample=$($i+1)"
+    if ($IntervalSeconds -le 0 -or $i -eq $MaxSamples - 1) { break }
+    Start-Sleep -Seconds $IntervalSeconds
+  }
+}
+
 function Invoke-WatchPass {
   $now = UtcNow
   $prev = Read-PrevLatest
@@ -313,7 +472,7 @@ function Invoke-WatchPass {
   if ($target) {
     foreach ($r in @('hw_slowdown','hw_power_brake_slowdown','sw_power_cap','hw_thermal_slowdown','sw_thermal_slowdown')) {
       $key = "clocks_event_reasons.$r"
-      if ($target.Contains($key) -and $target[$key] -match '(?i)active') {
+      if ($target.Contains($key) -and $target[$key] -eq 'Active') {
         $anoms += @{ id = "$($r)_active"; detail = "$key=$($target[$key])" }
       }
     }
@@ -389,6 +548,11 @@ function Invoke-WatchPass {
 # ---- main ----
 try {
   [void][IO.Directory]::CreateDirectory($WatchDir)
+  if ($HistoryOnly) {
+    if ($IntervalSeconds -gt 0 -and $IntervalSeconds -lt 30) { exit 2 }
+    Invoke-WatchHistory
+    exit 0
+  }
   [void][IO.Directory]::CreateDirectory($HandoffDir)
   do {
     $rep = Invoke-WatchPass
