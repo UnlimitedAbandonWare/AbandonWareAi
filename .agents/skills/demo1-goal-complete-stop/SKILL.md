@@ -35,7 +35,8 @@ description: "Use when a demo-1 Codex goal, objective, or acceptance check is do
    New/updated tasks use the existing state.md continuity contract. Delivery
    failure also returns exit 5 even when the prose says tests passed. Read the
    latest user instruction independently; do not derive current bindings solely
-   from old state. Legacy prose-only calls remain compatible, not delivery proof.
+   from old state. For a managed task, bind the same state to the current
+   execution using the [supervisor contract](../../../docs/agents-rules/DEMO1-CODEX-SUPERVISOR-ORCHESTRATOR.md#3-결과-회수부터-부모-종료까지-2026-11-19-사용자-결정).
 5. Before the final, close this session's leases: `agent_scope_lease.py done --task <id>` (or `-Action end` with owner+fingerprint) for any claim/begin this session still holds — release on complete, defer, or abort alike; a leftover becomes the next session's stale cleanup.
 6. Give a short final bound to the current request bundle: what changed, how
    verified, what remains. Keep sourceApplied and runtime separate; an other bundle

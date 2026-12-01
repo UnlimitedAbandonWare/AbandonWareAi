@@ -22,9 +22,18 @@ and exact SHA. For a deferred result with a SHA, reconcile the recorded commit
 before attempting another unit. Review each backlog unit's complete diff and
 ownership before selecting it for an interactive commit.
 
+For an already verified work journal, run
+`python -B scripts/work_journal.py close --task <task-id> --result verified --summary "<evidence>" --auto-commit`.
+Add `--commit-dry-run` to preview or `--queue-daily` to preview and queue.
+Both the journal close and orchestrator accept `--reuse-verify-receipt <json>`
+for a passing receipt from the same checkout within 1,800 seconds. Reuse
+requires matching path hashes, HEAD, branch, and verification context.
+
 The commit helper uses `.githooks` and preserves foreign staged entries. The
-daily task runs at 04:30 local time. Add `--queue-daily` to the scoped preview
+daily safety net, `AWX-DailyGitAutoCommit`, runs at 04:30 local time.
+Add `--queue-daily` to the scoped preview
 to authorize that exact unit and its current postimages for a daily tick.
-Use the offline publication check to inspect
-readiness. Live branch publication requires its own explicit authorization.
+Use `git_safe_publish_candidate.py` to prepare a local candidate from approved
+blobs, and the offline publication check to inspect readiness. Live branch
+publication requires its own explicit authorization.
 See [the cycle rules](../../../docs/agents-rules/DEMO1-AUTO-COMMIT-CYCLE.md).

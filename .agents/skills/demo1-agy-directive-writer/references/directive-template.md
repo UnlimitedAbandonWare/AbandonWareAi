@@ -7,8 +7,7 @@ everything you assert must come from a live re-read (SKILL.md §2).
 ---
 
 ```
-<!-- Devin 지시서일 때 첫 줄 필수 스킬 프리셋 (누락 금지): -->
-@objective-executor @demo1-devin-source-orchestrator @demo1-vibe-max-agency @demo1-core-request-router @meta-rayban-display @demo1-meta-display-simple-caption @demo1-meta-display-resume @frontend-display-debug @demo1-conversate-hint-context @demo1-evidence-debugging @demo1-repairing-from-live-evidence @rag-search-diagnosis @search-zero-result-recovery @safe-source-edit @compile-verify-smoke @start-rag-reload @positive-negative-neutral-judge @SKILL.md
+<라우터가 고른 주 스킬 1개. 별도 근거가 있는 가드 1개까지. 스킬이 필요 없으면 해당 없음.>
 
 [ANTI-STOP] 이 지시서는 읽고 끝내는 것이 아니라, 아래 명시된 작업을 실제로 수행하고 검증하는 실행 지시서입니다.
 [<TARGET> 지시서] <주제 한 줄> — <YYYY-MM-DD HH:mm KST>
