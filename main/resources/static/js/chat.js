@@ -2033,13 +2033,15 @@ function appendRestoredTranscriptMessage(message, sid, traces) {
     } catch { /* Optional answer view. */ }
   }
   const trace = traces.get(message.turnId);
-  if (trace) renderRestoredTurnTrace(node, trace);
+  const restoredTracePanel = trace ? renderRestoredTurnTrace(node, trace) : null;
   if (message.role === "assistant") {
     const traceUi = window.AwxChatTraceUi;
     const executionMode = executionModeReceipts.get(node);
     if (executionMode || message.planStages?.length || message.executionTrace) {
       traceUi?.upsertSummary?.(node, { planStages: message.planStages, executionMode,
         executionTrace: message.executionTrace, traceEvidence: message.evidence }, { restored: true });
+    } else if (!restoredTracePanel) {
+      try { window.AwxChatProgressView?.restore?.(node, { legacyUnobserved: true }); } catch {}
     }
     if (message.legacyTrace && !trace) traceUi?.upsertLegacySummary?.(node, true);
   }

@@ -98,11 +98,12 @@
     row.querySelector('[data-wait-label]').after(status);
     row.append(title, stop, list, preview, details);
     row.dataset.chatProgressView = '';
-    const view = { status, items, order: -1, phase: '', step: '',
+    const view = { row, status, items, order: -1, phase: '', step: '',
       observed: new Set(), attached: false, bubble, preview, history, stop, composerStop,
       display: {} };
     views.set(row, view);
     turns.set(bubble, view);
+    window.AwxChatMechanismMap?.syncWaitCube?.(row, view);
     return view;
   }
 
@@ -147,6 +148,7 @@
     const retrievalWasPrimary = view.step === 'search' || view.phase === 'retrieving';
     const status = outcome && !searching ? (retrievalWasPrimary ? outcome[1] : `${label} · ${outcome[1]}`) : label;
     if (view.status.textContent !== status) view.status.textContent = status;
+    window.AwxChatMechanismMap?.syncWaitCube?.(view.row, view);
   }
 
   function syncStop(view) {
@@ -228,7 +230,12 @@
   function capture(assistant, summary) {
     if (!assistant?.matches?.('.message.assistant') || !transcript.contains(assistant)) return;
     if (completed.has(assistant)) {
-      updateTraceSections(stageSections.get(assistant), summary);
+      if (summary?.legacyUnobserved) return;
+      const existing = stageSections.get(assistant);
+      if (existing) {
+        existing.legacyUnobserved = false;
+        updateTraceSections(existing, summary);
+      }
       return;
     }
     const view = turns.get(assistant);
@@ -380,11 +387,28 @@
       + (row.earlyStopped === true ? ' · 조기 종료' : '');
   }
 
+  function computeBodyCitations(assistant) {
+    const gv = window.ChatEvidenceGraph?.view?.(assistant);
+    return gv?.status === 'ready' && Array.isArray(gv.sources)
+      ? gv.sources.filter(s => s?.cited === true).length : null;
+  }
+
   function updateTraceSections(view, summary) {
     updatePlanStages(view, summary.planStages);
     if (!view) return;
+    summary = summary || {};
+    view.lastSummary = summary;
+    if (!view.legacyUnobserved && window.AwxChatMechanismProjection?.buildMechanismProjection) {
+      summary.mechanismProjection = window.AwxChatMechanismProjection.buildMechanismProjection(
+        summary.mechanismProjection, summary, summary,
+        { restored: Boolean(view.restored), bodyCitations: computeBodyCitations(view.assistant) }
+      );
+    }
     updateTimeline(view, summary);
     updateSummaryBadges(view, summary);
+    window.AwxChatMechanismMap?.syncAnswerMap?.(view.assistant, view, summary, {
+      restored: Boolean(view.restored), legacyUnobserved: Boolean(view.legacyUnobserved)
+    });
     const count = summary['prompt.citableEvidenceCount'];
     const label = count == null ? '' : '프롬프트 인용 가능 근거 ' + Number(count).toLocaleString('ko-KR') + '건';
     view.reflectedCitable.textContent = label || '인용 가능한 근거 미관측';
@@ -556,6 +580,7 @@
 
   function restore(assistant, summary, rebind = false) {
     if (rebind) {
+      window.AwxChatMechanismMap?.cleanupAnswerMap?.(assistant);
       stageSections.get(assistant)?.panel.remove();
       stageSections.delete(assistant);
       completed.delete(assistant);
@@ -864,7 +889,12 @@
     if (!assistant?.matches?.('.message.assistant') || !transcript.contains(assistant) ||
         assistant.dataset.state !== 'ready') return;
     if (completed.has(assistant)) {
-      updateTraceSections(stageSections.get(assistant), summary);
+      if (summary?.legacyUnobserved) return;
+      const existing = stageSections.get(assistant);
+      if (existing) {
+        existing.legacyUnobserved = false;
+        updateTraceSections(existing, summary);
+      }
       return;
     }
 
@@ -895,8 +925,9 @@
     stageSection.dataset.chatPlanStages = '';
     const execution = document.createElement('dl');
     execution.dataset.chatExecutionTrace = '';
-    const stageView = { panel, section: stageSection, execution, badge: document.createElement('span'),
-      modelBadge, citableBadge, badges, timeline, observed, elapsed, firstAnswer, evidence, restored, display };
+    const stageView = { assistant, panel, section: stageSection, execution, badge: document.createElement('span'),
+      modelBadge, citableBadge, badges, timeline, observed, elapsed, firstAnswer, evidence, restored, display,
+      legacyUnobserved: summary?.legacyUnobserved === true };
     stageSections.set(assistant, stageView);
     heading.addEventListener('click', () => { stageView.disclosureSet = true; });
     panel.append(heading, timeline);
@@ -906,6 +937,13 @@
     if (provenance?.matches('.answer-provenance')) provenance.after(panel);
     else assistant.after(panel);
     completed.add(assistant);
+    if (!restored) {
+      queueMicrotask(() => {
+        if (stageView.panel.isConnected && window.ChatEvidenceGraph?.view?.(assistant)?.status === 'ready') {
+          updateTraceSections(stageView, stageView.lastSummary || summary);
+        }
+      });
+    }
   }
 
   function open(assistant) {
