@@ -42,6 +42,20 @@ class BuildErrorSecretMaskTest(unittest.TestCase):
                 with self.subTest(tool=name, scenario=label):
                     self.assertEqual(expected, tool.SECRET_FRAGMENT_RE.sub("<secret>", source))
 
+    def test_folded_credentials_are_redacted(self):
+        # Assemble synthetic values at runtime; no credential is stored here.
+        examples = (
+            ("Authorization", ":", "Basic " + "A" * 24),
+            ("Cookie", ":", "session=" + "B" * 24),
+            ("Bearer", "", "C" * 24),
+        )
+        for name in TOOLS:
+            tool = load_tool(name)
+            for label, separator, value in examples:
+                with self.subTest(tool=name, header=label):
+                    source = label + separator + "\r\n  " + value
+                    self.assertEqual("<secret>", tool.SECRET_FRAGMENT_RE.sub("<secret>", source))
+
     def test_patterns_and_flags_match(self):
         miner, scanner = (load_tool(name) for name in TOOLS)
         self.assertEqual(miner.SECRET_FRAGMENT_RE.pattern, scanner.SECRET_FRAGMENT_RE.pattern)

@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "_note": "skill_absorb structured-file-guard 정책. mode: off|warn|deny. applies: read|write|shell_read|shell_write. allow_re 가 명령/경로에 있으면 통과(빌더 경유).",
+  "policies": [
+    {
+      "id": "secrets-read",
+      "mode": "deny",
+      "applies": [
+        "read",
+        "shell_read"
+      ],
+      "path_re": "(?<![\\w.-])(\\.env(\\.[\\w-]+)*|\\.secrets([/\\\\][^\\s'\"`]*)?|auth\\.json|[\\w.-]+\\.(pem|pfx|key))(?![\\w.-])",
+      "exclude_re": "\\.(example|sample|template|dist)$|node_modules|\\.keystore",
+      "message": "비밀 파일(.env*/.secrets/auth.json/키)은 내용 읽기·복사 금지(AGENTS 하드 스톱). 환경변수 '이름'만 사용하고 값은 출력하지 마라."
+    },
+    {
+      "id": "channel-append-only",
+      "mode": "deny",
+      "applies": [
+        "write",
+        "shell_write"
+      ],
+      "path_re": "GROK_DOT_CHANNEL\\.md",
+      "message": "GROK_DOT_CHANNEL.md 는 append-only. 직접 편집 말고 python grokbot-tools\\channel\\chan.py append (한 줄 ≤300자) 를 써라.",
+      "allow_re": "chan\\.py"
+    },
+    {
+      "id": "structured-config-use-builder",
+      "mode": "deny",
+      "applies": [
+        "write",
+        "shell_write"
+      ],
+      "path_re": "(\\.codex[/\\\\](config\\.toml|hooks\\.json|[\\w.-]+\\.config\\.toml)|dispatch\\.config\\.json|shared-runtime\\.json|skill_absorb[/\\\\]hooks[/\\\\]policies\\.json)(?![\\w.-])",
+      "exclude_re": "\\.bak",
+      "message": "구조화 설정 파일(JSON/TOML)은 raw 편집 금지 → 빌더 CLI: python -B C:\\AbandonWare\\demo-1\\demo-1\\src\\tools\\skill_absorb\\safe_edit.py set-json|set-toml|validate <file> ... (자동 .bak-<tag>-<ts> 백업 + 쓰기 전/후 파싱 검증 + 실패 시 롤백).",
+      "allow_re": "safe_edit\\.py|\\.bak"
+    }
+  ]
+}

@@ -146,9 +146,34 @@ def extract_lease(text: str):
     return agent, list(paths)[:6], str(exp)[:19]
 
 
+def _build_contract_card(task, status_selection, state_sha256):
+    """Render the caller-validated checkpoint without loading auxiliary sources."""
+    if not status_selection or len(status_selection) != 4:
+        raise ValueError("bound-card-contract-required")
+    _, _, _, doc = status_selection
+    if (not doc or doc["taskId"] != task or doc["taskStatus"] != "active" or
+            not re.fullmatch(r"[a-f0-9]{64}", state_sha256 or "")):
+        raise ValueError("bound-card-contract-invalid")
+    lines = [
+        f"# RESUME - {task}",
+        f"- checkpoint SHA-256: {state_sha256}",
+        f"- instruction: {doc['instructionRef']} (revision {doc['revision']})",
+        f"- status: {doc['taskStatus']}",
+        f"- goal: {doc['goal']}",
+    ]
+    for field, label in (("nonGoals", "non-goal"), ("remaining", "remaining"), ("blockers", "blocker")):
+        for item in doc[field]:
+            value = item if isinstance(item, str) else json.dumps(item, ensure_ascii=False)
+            lines.append(f"- {label}: {value}")
+    lines.append(f"- next action: {doc['nextAction']}")
+    return "\n".join(lines) + "\n"
+
+
 def build_card(task: str, root: Path, status_p=None, intent_p=None,
                lease_p=None, journal_p=None, extra=None, status_selection=None,
-               environment=None):
+               environment=None, *, contract_only=False, source_state_sha256=None):
+    if contract_only:
+        return _build_contract_card(task, status_selection, source_state_sha256)
     root = Path(os.path.abspath(root))
     sel = status_selection or current_task_status(task, root)
     st, st_next, status_source = sel[0], sel[1], sel[2]
