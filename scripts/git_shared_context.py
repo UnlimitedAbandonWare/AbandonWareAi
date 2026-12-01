@@ -51,6 +51,7 @@ MASK_NON_CODE = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|"""[\s\S]*?"""|"(?:\\.|[^"\
 SPRING = re.compile(r"^\s*@(?:Get|Post|Put|Delete|Patch|Request)Mapping\b", re.MULTILINE)
 IMPORT = re.compile(r"^\s*import\s+(static\s+)?([\w.]+(?:\*)?)\s*;", re.MULTILINE)
 MAX_SOURCE_BYTES = 384 * 1024
+NO_LAZY_FETCH = {"GIT_NO_LAZY_FETCH": "1"}
 
 
 class ContextError(Exception):
@@ -190,12 +191,30 @@ def symbols(extension, source):
     }
 
 
-def parse_blobs(root, changed):
+def fetch_missing_source_blobs(root, remote, changed):
+    # Git's normal object lookup uses one fetch per missing blob in a partial clone.
+    promisor = git(root, "config", "--bool", "--get", f"remote.{remote}.promisor", check=False)
+    if promisor.stdout.strip() != b"true":
+        return
+    identifiers = sorted({oid for _, oid in changed})
+    if not identifiers:
+        return
+    batch = ("\n".join(identifiers) + "\n").encode("ascii")
+    objects = git(root, "cat-file", "--batch-check", data=batch, env=NO_LAZY_FETCH)
+    missing = [line.split()[0] for line in objects.splitlines() if line.endswith(b" missing")]
+    if missing:
+        git(root, "-c", "fetch.negotiationAlgorithm=noop", "fetch", "--no-tags",
+            "--no-write-fetch-head", "--no-recurse-submodules", "--filter=blob:none",
+            "--stdin", remote, data=b"\n".join(missing) + b"\n")
+
+
+def parse_blobs(root, changed, *, env=None):
     parsed = {}
     for offset in range(0, len(changed), 64):
         chunk = changed[offset:offset + 64]
         batch = "\n".join(oid for _, oid in chunk).encode("ascii") + b"\n"
-        checks = git(root, "cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)", data=batch)
+        checks = git(root, "cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)",
+                     data=batch, env=env)
         ready = []
         for (path, oid), line in zip(chunk, checks.decode("ascii").splitlines(), strict=True):
             fields = line.split()
@@ -208,7 +227,7 @@ def parse_blobs(root, changed):
         if not ready:
             continue
         query = "\n".join(oid for _, oid, _ in ready).encode("ascii") + b"\n"
-        output = git(root, "cat-file", "--batch", data=query)
+        output = git(root, "cat-file", "--batch", data=query, env=env)
         start = 0
         for path, oid, size in ready:
             header = f"{oid} blob {size}\n".encode("ascii")
@@ -326,7 +345,7 @@ def dependency_hints(changes, index, previous):
     return candidates, counts
 
 
-def build(root, branch, sha, state, meta, previous, test, started, validator=None, parent=None):
+def build(root, branch, sha, state, meta, previous, test, started, validator=None, parent=None, remote=None):
     last = meta.get("sourceSha")
     files, omitted = inventory(root, sha)
     baseline_symbols = previous
@@ -345,7 +364,9 @@ def build(root, branch, sha, state, meta, previous, test, started, validator=Non
     changes = difference(baseline, files)
     pending = [(path, oid) for path, oid in files.items()
                if PurePosixPath(path).suffix in SOURCE and previous.get(path, {}).get("blob") != oid]
-    parsed = parse_blobs(root, pending)
+    if remote is not None:
+        fetch_missing_source_blobs(root, remote, pending)
+    parsed = parse_blobs(root, pending, env=NO_LAZY_FETCH if remote is not None else None)
     index = {}
     for path, oid in files.items():
         prior = previous.get(path, {})
@@ -620,7 +641,7 @@ def publish(root, branch, remote, started, *, reconcile=False, fixture=False,
     ensure_object(root, remote, sha, fetch=reconcile)
     verify_checkout(root)
     files, checkpoint = build(root, branch, sha, "published", meta, index, "PASS", started,
-                              validator=validator, parent=parent)
+                              validator=validator, parent=parent, remote=remote if reconcile else None)
     validate_publication_files(files)
     entries = []
     for name, content in sorted(files.items()):

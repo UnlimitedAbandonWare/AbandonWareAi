@@ -336,6 +336,39 @@ public class Sample {
         self.assertEqual(delta[self.file]["importerCandidates"], [importer])
         self.assertEqual(delta[self.file]["importerCandidateCount"], 1)
 
+    def test_reconcile_batches_sparse_source_blob_fetch(self):
+        self.write("scripts/second.py", "def second():\n    pass\n")
+        self.write("unrelated.txt", "fixture\n")
+        sha = self.commit("sparse inputs")
+        self.git("push", "origin", self.branch)
+        context.git(self.remote, "config", "uploadpack.allowFilter", "true")
+        context.git(self.remote, "config", "uploadpack.allowAnySHA1InWant", "true")
+        clone = self.root.parent / "sparse"
+        self.git("clone", "--no-checkout", "--filter=blob:none", "--branch", self.branch,
+                 self.remote.as_uri(), str(clone))
+        missing = {"GIT_NO_LAZY_FETCH": "1"}
+        unrelated = self.git("rev-parse", f"{sha}:unrelated.txt").encode()
+        lookup = lambda: context.git(clone, "cat-file", "--batch-check",
+                                     data=unrelated + b"\n", env=missing)
+        self.assertIn(b" missing", lookup())
+
+        with patch.object(context, "git", wraps=context.git) as observed:
+            _, checkpoint = context.build(clone, self.branch, sha, "published", {}, {}, "PASS",
+                                          time.monotonic(), remote="origin")
+        fetches = [call for call in observed.call_args_list if "fetch" in call.args]
+        self.assertEqual(len(fetches), 1)
+        self.assertIn("--stdin", fetches[0].args)
+        self.assertEqual(len(fetches[0].kwargs["data"].splitlines()), 2)
+        self.assertEqual(checkpoint["sourceFilesRead"], 2)
+        self.assertIn(b" missing", lookup())
+
+        previous_path = self.root.parent / "legacy-partial"
+        self.git("clone", "--no-checkout", "--filter=blob:none", "--branch", self.branch,
+                 self.remote.as_uri(), str(previous_path))
+        _, prepared = context.build(previous_path, self.branch, sha, "prepared", {}, {}, "NOT_RUN",
+                                    time.monotonic())
+        self.assertEqual(prepared["sourceMapSha256"], checkpoint["sourceMapSha256"])
+
     def test_partitioned_map_validates_hashes_before_reuse(self):
         mapping = {f"scripts/example-{number}.py": {"blob": "a" * 40} for number in range(30)}
         with patch.object(context, "MAX_BYTES", 1024):
