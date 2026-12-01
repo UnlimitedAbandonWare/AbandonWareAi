@@ -9,6 +9,14 @@ body.chat-app.chat-workspace {
 }
 
 /* 1. Empty-state RAG Intro */
+body.chat-app.chat-workspace .chat-area-wrapper:has(#chatEmptyState [data-rag-intro]):has(#chatEmptyState:not([hidden])):not(:has(#chatWindow .message)) {
+    justify-content: flex-start;
+    padding-bottom: 12px;
+}
+body.chat-app.chat-workspace .chat-area-wrapper:has(#chatEmptyState [data-rag-intro]):has(#chatEmptyState:not([hidden])):not(:has(#chatWindow .message)) > .chat-transcript-region {
+    flex: 1 1 0;
+    grid-template-rows: minmax(0, 1fr);
+}
 body.chat-app.chat-workspace .rag-intro {
     display: grid;
     grid-template-columns: minmax(0, 1.05fr) minmax(0, .95fr);
