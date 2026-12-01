@@ -42,6 +42,7 @@ public class ChatUiViewConfig {
             CHAT_UI = new ClasspathHtmlView("templates/chat-ui.html", guestDemoEnabled);
         }
         private static final View SETTINGS = new ClasspathHtmlView("templates/settings.html");
+        private static final View MODEL_SETTINGS = new ClasspathHtmlView("templates/model-settings.html");
         private static final View LOGIN = new ClasspathHtmlView("templates/login.html");
         private static final View INDEX = new ClasspathHtmlView("templates/index.html");
         private static final View DASHBOARD = new ClasspathHtmlView("templates/dashboard.html");
@@ -55,6 +56,7 @@ public class ChatUiViewConfig {
             return switch (viewName) {
                 case "chat-ui" -> CHAT_UI;
                 case "settings" -> SETTINGS;
+                case "model-settings" -> MODEL_SETTINGS;
                 case "login" -> LOGIN;
                 case "index" -> INDEX;
                 case "dashboard" -> DASHBOARD;
@@ -107,6 +109,8 @@ public class ChatUiViewConfig {
                 html = renderChatUiHtml(html, model, request, guestDemoEnabled);
             } else if ("templates/login.html".equals(path)) {
                 html = renderLoginHtml(html, model, request);
+            } else if ("templates/model-settings.html".equals(path)) {
+                html = renderModelSettingsHtml(html, model, request);
             } else if ("templates/index.html".equals(path) || "templates/dashboard.html".equals(path)) {
                 html = html.replace("        <!-- CSRF_INPUT -->", csrfHiddenInput(model, request));
             } else if ("templates/debug-events.html".equals(path) || "templates/settings.html".equals(path)) {
@@ -143,7 +147,10 @@ public class ChatUiViewConfig {
             }
             if ("compact".equals(surface)) document.select(".conversation-sidebar").remove();
             String selected = currentModel(model);
-            document.select("[data-current-model], #modelStatus").forEach(element -> element.text(selected));
+            String selectedLabel = "chatgpt-oauth:gpt-6.2-sol".equals(selected)
+                    ? "GPT-6.2 Sol · OAuth" : selected;
+            document.select("[data-current-model], #modelStatus")
+                    .forEach(element -> element.attr("data-model-id", selected).text(selectedLabel));
             renderModelSelect(document, model, selected);
             // No inert template expressions may survive the explicit projection.
             for (Element element : document.getAllElements()) {
@@ -167,6 +174,33 @@ public class ChatUiViewConfig {
                     if (id.equals(selected)) option.attr("selected", "");
                 }
             }
+        }
+
+        private static String renderModelSettingsHtml(String html, Map<String, ?> model, HttpServletRequest request) {
+            Document document = Jsoup.parse(html);
+            document.outputSettings().prettyPrint(false);
+            String selected = stringValue(model.get("currentModel"));
+            var choices = new LinkedHashSet<>(modelIds(model.get("oauthModels")));
+            choices.addAll(modelIds(model.get("models")));
+            Element select = document.getElementById("defaultModel");
+            if (choices.isEmpty()) {
+                select.appendElement("option").attr("disabled", "").text("No models available");
+                document.select("button[type=submit]").attr("disabled", "");
+            }
+            for (String id : choices) {
+                Element option = select.appendElement("option").attr("value", id).text(id);
+                if (id.equals(selected)) option.attr("selected", "");
+            }
+            document.selectFirst("[data-active-model-text]").text(selected);
+            document.selectFirst("[data-default-model-text]").text(stringValue(model.get("defaultModel")));
+            document.selectFirst("[data-llm-provider-text]").text(stringValue(model.get("llmProvider")));
+            document.selectFirst("[data-remote-model-selection-text]").text(
+                    Boolean.TRUE.equals(model.get("allowRemoteModelSelection")) ? "enabled" : "disabled");
+            String success = stringValue(model.get("successMessage"));
+            String error = stringValue(model.get("errorMessage"));
+            if (!success.isEmpty()) document.selectFirst(".alert-success").removeAttr("hidden").text(success);
+            if (!error.isEmpty()) document.selectFirst(".alert-danger").removeAttr("hidden").text(error);
+            return document.outerHtml().replace("<!-- CSRF_INPUT -->", csrfHiddenInput(model, request));
         }
 
         private static String renderLoginHtml(String html,

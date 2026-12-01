@@ -56,6 +56,20 @@ public class JevDecisionAdvisor implements AutoCloseable {
     public String mode(){return runtime.mode();}
     public Map<String,Object> status(){return runtime.status();}
     public Advice advise(String surface,String question,String baseline){return runtime.advise(surface,question,baseline);}
+    /**
+     * Focus-vs-expansion gate: when the caller's baseline already anchors the immediate
+     * task, latent-expansion verdicts (WEB/HYBRID) soften to SCOPED_RAG so the answer
+     * path stays on local/immediate context. Deferred/unusable advice passes through.
+     */
+    public Advice focusBalance(Advice advice,String baseline){
+        if(advice==null||!advice.usable())return advice;
+        String base=baseline==null?"":baseline.trim().toUpperCase(Locale.ROOT);
+        if(!Set.of("FOCUS","RECENT_ONLY","NONE","CUE","RAG_CUE").contains(base))return advice;
+        return switch(advice.verdict()){
+            case WEB,HYBRID->new Advice(Verdict.SCOPED_RAG,"focus_balance",advice.mode(),advice.latencyMs());
+            default->advice;
+        };
+    }
     private JevEvaluationRuntime.DailyCalls reserveDailyCall(){return runtime.reserveDailyCall();}
     private void refundDailyCall(JevEvaluationRuntime.DailyCalls reservation){runtime.refundDailyCall(reservation);}
 }

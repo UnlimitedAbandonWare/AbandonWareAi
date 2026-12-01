@@ -8,6 +8,7 @@ import com.example.lms.strategy.RetrievalOrderService;
 import com.example.lms.trace.SafeRedactor;
 import org.springframework.beans.BeansException;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.LinkedHashMap;
@@ -25,15 +26,27 @@ public class CfvmFailureRecoveryHandler {
     private final ObjectProvider<CfvmJbCbCalculator> jbCbCalculatorProvider;
     private final ObjectProvider<RetrievalOrderService> retrievalOrderServiceProvider;
     private final ObjectProvider<DebugEventStore> debugEventStoreProvider;
+    private final ObjectProvider<CfvmRawTileBuilder> rawTileBuilderProvider;
 
     public CfvmFailureRecoveryHandler(ObjectProvider<RawMatrixBuffer> rawMatrixBufferProvider,
                                       ObjectProvider<CfvmJbCbCalculator> jbCbCalculatorProvider,
                                       ObjectProvider<RetrievalOrderService> retrievalOrderServiceProvider,
                                       ObjectProvider<DebugEventStore> debugEventStoreProvider) {
+        this(rawMatrixBufferProvider, jbCbCalculatorProvider, retrievalOrderServiceProvider,
+                debugEventStoreProvider, null);
+    }
+
+    @Autowired
+    public CfvmFailureRecoveryHandler(ObjectProvider<RawMatrixBuffer> rawMatrixBufferProvider,
+                                      ObjectProvider<CfvmJbCbCalculator> jbCbCalculatorProvider,
+                                      ObjectProvider<RetrievalOrderService> retrievalOrderServiceProvider,
+                                      ObjectProvider<DebugEventStore> debugEventStoreProvider,
+                                      ObjectProvider<CfvmRawTileBuilder> rawTileBuilderProvider) {
         this.rawMatrixBufferProvider = rawMatrixBufferProvider;
         this.jbCbCalculatorProvider = jbCbCalculatorProvider;
         this.retrievalOrderServiceProvider = retrievalOrderServiceProvider;
         this.debugEventStoreProvider = debugEventStoreProvider;
+        this.rawTileBuilderProvider = rawTileBuilderProvider;
     }
 
     public RecoveryDecision observeCancelShieldDowngrade(String owner,
@@ -86,6 +99,7 @@ public class CfvmFailureRecoveryHandler {
         double[] weights = buffer.getWeights();
         double boltzmannWeight = activeTile >= 0 && activeTile < weights.length ? weights[activeTile] : 0.0d;
         boolean retrievalAdjusted = adjustRetrievalOrder(activeTile, weights);
+        recordRawTileManifest(patternId, buffer);
 
         traceRecovery(owner, activeTile, valueScore, failureWeight, boltzmannWeight,
                 source, signatureHash, signatureLength, retrievalAdjusted);
@@ -258,6 +272,38 @@ public class CfvmFailureRecoveryHandler {
         TraceStore.put("cfvm.failureRecovery.triggered", false);
         TraceStore.put("cfvm.failureRecovery.preprocessed", false);
         TraceStore.put("cfvm.failureRecovery.skipReason", safeReason);
+    }
+
+    private void recordRawTileManifest(long patternId, RawMatrixBuffer buffer) {
+        CfvmRawTileBuilder builder = rawTileBuilder();
+        if (builder == null) {
+            TraceStore.put("cfvm.rawTile.manifest.saved", false);
+            TraceStore.put("cfvm.rawTile.manifest.skipReason", "raw_tile_builder_unavailable");
+            return;
+        }
+        try {
+            Map<String, Object> manifest = builder.build(Long.toHexString(patternId), buffer);
+            TraceStore.put("cfvm.rawTile.manifest.saved", true);
+            TraceStore.put("cfvm.rawTile.manifest.enabled",
+                    Boolean.TRUE.equals(manifest.get("enabled")));
+        } catch (RuntimeException ex) {
+            TraceStore.put("cfvm.rawTile.manifest.saved", false);
+            TraceStore.put("cfvm.rawTile.manifest.errorType", errorType(ex));
+        }
+    }
+
+    private CfvmRawTileBuilder rawTileBuilder() {
+        if (rawTileBuilderProvider == null) {
+            return null;
+        }
+        try {
+            return rawTileBuilderProvider.getIfAvailable();
+        } catch (BeansException | IllegalStateException ex) {
+            TraceStore.put("cfvm.failureRecovery.provider.suppressed", true);
+            TraceStore.put("cfvm.failureRecovery.provider.suppressed.stage", "rawTileBuilder");
+            TraceStore.put("cfvm.failureRecovery.provider.suppressed.errorType", errorType(ex));
+            return null;
+        }
     }
 
     private RawMatrixBuffer rawMatrixBuffer() {

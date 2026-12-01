@@ -122,7 +122,10 @@ public final class JevCandidateSignal {
         return SafeRedactor.hashValue(identity.toString());
     }
     private static List<Content> observed(List<Content> candidates,String reason) {
-        TraceStore.put("rag.jev.candidate.reasonCode",SafeRedactor.traceLabelOrFallback(reason,"invalid_response"));
+        String reasonCode=SafeRedactor.traceLabelOrFallback(reason,"invalid_response");
+        TraceStore.put("rag.jev.candidate.reasonCode",reasonCode);
+        TraceStore.put("cfvm.jev.reasonCode",reasonCode);
+        TraceStore.put("cfvm.jev.choiceCount",candidates==null?0:candidates.size());
         return candidates==null?List.of():candidates;
     }
 }

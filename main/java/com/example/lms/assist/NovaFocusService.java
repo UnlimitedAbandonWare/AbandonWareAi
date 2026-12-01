@@ -1,5 +1,6 @@
 package com.example.lms.assist;
 
+import com.abandonware.ai.addons.budget.TimeBudget;
 import com.example.lms.api.PublicChatAdmissionGuard;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
@@ -17,6 +18,14 @@ import java.util.concurrent.*;
 @Service
 @ConditionalOnProperty(name="conversate.enabled",havingValue="true")
 public class NovaFocusService implements AutoCloseable {
+    private static final long MIN_ANSWER_TIMEOUT_MS = 3_000L;
+    private static final long MAX_ANSWER_TIMEOUT_MS = 30_000L;
+
+    static TimeBudget answerDeadline(TimeBudget inherited, long configuredTimeoutMs) {
+        return inherited != null ? inherited
+                : new TimeBudget(Math.min(MAX_ANSWER_TIMEOUT_MS, Math.max(MIN_ANSWER_TIMEOUT_MS, configuredTimeoutMs)));
+    }
+
     private final String server=UUID.randomUUID().toString();
     private final NovaFocusHistoryService history;
     private final ObjectProvider<NovaFocusAnswer> answers;
@@ -25,6 +34,7 @@ public class NovaFocusService implements AutoCloseable {
     @org.springframework.beans.factory.annotation.Value("${conversate.focus.timeout-ms:8000}") private long focusTimeoutMs=8000;
     @Autowired(required=false) private FocusMemoryService memories;
     @Autowired(required=false) private com.example.lms.service.correction.TranscriptCorrectionService transcriptCorrection;
+    @Autowired(required=false) private com.example.lms.service.correction.AsrEntityCorrectionService asrEntity;
     @Autowired(required=false) private JevDecisionAdvisor jevAdvisor;
     @Autowired(required=false) private com.example.lms.debug.DebugEventStore debugEvents;
     private final SecureRandom random=new SecureRandom();
@@ -452,7 +462,7 @@ public class NovaFocusService implements AutoCloseable {
                     ||expectedCorrectionEpoch>=0&&expectedCorrectionEpoch!=s.correctionEpoch
                     ||activeOnly&&(!s.state.active()||expectedActivation!=null&&!expectedActivation.equals(s.state.activation())))return false;
             long now=clock.millis();s.lastSeen=now;
-            if(!corrected){if(!s.state.providerInput(utterance))return s.state.active();rememberInputOrder(s,s.state.sourceId(utterance));}
+            if(!corrected){if(!s.state.providerInput(utterance))return s.state.active();rememberInputOrder(s,s.state.sourceId(utterance));rememberFinal(s,utterance,now);}
             if(!corrected&&maybeCorrect(s,owner,assistId,epoch,utterance,s.state.active()?s.state.activation():null))return true;
             boolean wasActive=s.state.active(),wasInFlight=s.state.inFlight();
             boolean consumed=s.state.input(utterance,now);
@@ -499,7 +509,12 @@ public class NovaFocusService implements AutoCloseable {
         var words=commandWords(s.state.settings);
         boolean bound=s.state.active();
         if(!bound&&u.text()!=null)for(String w:words)if(NovaWakeMatcher.find(u.text(),w).isPresent()){bound=true;break;}
-        var req=new com.example.lms.service.correction.TranscriptCorrectionService.Request(u.isFinal(),bound,words);
+        pruneTranscript(s,clock.millis());
+        var recent=s.finalized.values().stream().filter(t->!t.sourceId().equals(s.state.sourceId(u)))
+            .map(com.example.lms.service.ChatConversationContext.Transcript::text).toList();
+        // Raw provider word confidence (Deepgram); missing stays missing and is never synthesized.
+        List<Double> wordConfidence=u.words()==null?List.of():u.words().stream().map(w->w==null?null:w.confidence()).filter(Objects::nonNull).toList();
+        var req=new com.example.lms.service.correction.TranscriptCorrectionService.Request(u.isFinal(),bound,words,recent,wordConfidence);
         String key=NovaFocusHistoryService.scope(s.owner,s.channel);
         var early=svc.evaluate(key,u.text(),cfg,req);
         if(early!=null){s.lastCorrection=early.trace();return false;}
@@ -540,6 +555,44 @@ public class NovaFocusService implements AutoCloseable {
         row.put("ownerHash",hash(s.owner));row.put("sessionHash",hash(s.assistId));row.put("serverInstanceHash",hash(server));
         r.trace().forEach((k,v)->{if(v!=null)row.put("correction."+k,v);});
         return Collections.unmodifiableMap(row);
+    }
+    /** Called only from the existing Conversate worker; raw captions/context remain unchanged. */
+    String correctConversate(String owner,String assistId,long epoch,String original,List<String> context){
+        var s=sessions.get(assistId);var svc=transcriptCorrection;var entity=asrEntity;
+        if(s==null||(svc==null&&entity==null))return original;
+        NovaFocusSettings.TranscriptCorrection cfg;List<String> words;
+        synchronized(s){if(sessions.get(assistId)!=s||!s.owner.equals(owner)||s.epoch!=epoch)return original;
+            cfg=s.state.settings.transcriptCorrectionOrDefault();words=commandWords(s.state.settings);}
+        // 사전 엔티티 게이트가 제공자 호출(TCS/Gemini)보다 먼저: 해소된 고유명에는 외부 호출을 붙이지 않는다.
+        long entityBegan=System.nanoTime();int entityDecisions=0;long entityApplied=0;String gated=original;
+        if(entity!=null&&!"off".equals(entity.mode()))try{
+            var er=entity.evaluate(original,context,List.of());
+            if(er!=null){entityDecisions=er.decisions()==null?0:er.decisions().size();
+                if("on".equals(entity.mode())&&er.changed()){gated=er.text();entityApplied=er.applied();}}
+        }catch(RuntimeException failure){gated=original;}
+        long entityMs=(System.nanoTime()-entityBegan)/1_000_000L;
+        if(entityApplied>0){correctionGateLog("entity_applied",entityDecisions,entityApplied,entityMs,0,original);return gated;}
+        if(svc==null||!cfg.enabled()){correctionGateLog(svc==null?"tcs_absent":"tcs_disabled",entityDecisions,0,entityMs,0,original);return gated;}
+        try{
+            var req=new com.example.lms.service.correction.TranscriptCorrectionService.Request(true,true,words,context,List.of());
+            var result=svc.correct(NovaFocusHistoryService.scope(owner,s.channel),gated,cfg,req);
+            correctionGateLog("tcs_called",entityDecisions,0,entityMs,result==null?0:result.latencyMs(),original);
+            return result==null||result.text()==null?gated:result.text();
+        }catch(RuntimeException failure){return gated;}
+    }
+    /** 해시·ms·개수만 — 전사 텍스트는 로그에 싣지 않는다. */
+    private void correctionGateLog(String outcome,int decisions,long applied,long entityMs,long tcsMs,String original){
+        var log=System.getLogger("awx.asr-entity");
+        if(!log.isLoggable(System.Logger.Level.INFO))return;
+        log.log(System.Logger.Level.INFO,String.format(java.util.Locale.ROOT,
+            "[AWX][asr-entity] surface=meta_voice stage=focus_gate outcome=%s decisions=%d applied=%d entityMs=%d tcsMs=%d orig=%s",
+            outcome,decisions,applied,entityMs,tcsMs,hash(original)));
+    }
+    /** Search-safety lane for the Conversate worker: keeps the raw ASR question visible next to a corrected one when enabled. */
+    List<String> answerContext(List<String> context,String original,String corrected){
+        var svc=transcriptCorrection;
+        if(svc==null)return context;
+        try{return svc.answerContext(context,original,corrected);}catch(RuntimeException failure){return context;}
     }
     private static List<String> commandWords(NovaFocusSettings st){
         var words=new ArrayList<String>();
@@ -685,7 +738,7 @@ public class NovaFocusService implements AutoCloseable {
                 if(request!=null){
                     s.busy=true;context=s.preparedContext;
                     // Freeze once before queue delay; all nested attempts retain this reference.
-                    deadline=new com.abandonware.ai.addons.budget.TimeBudget(Math.min(10000L,Math.max(3000L,focusTimeoutMs)));
+                    deadline=answerDeadline(null,focusTimeoutMs);
                     s.deadlineRequest=request;s.requestDeadline=deadline;
                     // [WHY 2026-10-25] 디스패치 시점 epoch을 함께 캡처 — 비행 중 설정 변경·취소된 stale 턴이 완료 뒤 컨텍스트를 오염시키지 않도록 판정 근거를 넘긴다.
                     followupEpoch=s.state.settings.followupContextEnabledOrDefault()?s.followupContextEpoch:-1;

@@ -51,6 +51,11 @@ public class OpenAiClient {
      * GET /v1/models 호출하여 모델 목록을 가져옵니다.
      */
     public List<OpenAiModelDto> listModels() {
+        if (com.example.lms.llm.OpenAiCompatBaseUrl.isRetiredGroq(null, null, baseUrl)) {
+            TraceStore.put("openai.models.providerDisabled", true);
+            TraceStore.put("openai.models.disabledReason", "provider_retired");
+            return Collections.emptyList();
+        }
         if (ConfigValueGuards.isMissing(apiKey)) {
             TraceStore.put("openai.models.providerDisabled", true);
             TraceStore.put("openai.models.disabledReason", "missing_openai_api_key");

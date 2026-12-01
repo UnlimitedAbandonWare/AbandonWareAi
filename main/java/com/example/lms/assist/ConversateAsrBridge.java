@@ -85,7 +85,7 @@ public class ConversateAsrBridge {
         var usage=new LinkedHashMap<String,Object>();usage.put("scope","server_process");usage.put("currency","USD");
         usage.put("costEvidence","configured_rate_estimate_not_invoice");usage.put("billedCostUsd","not_observed");
         var rows=new LinkedHashMap<String,Object>();
-        if(cloud.diagnostics().get("providers") instanceof Map<?,?> providers)for(String name:List.of("soniox","deepgram","groq","gemini")){
+        if(cloud.diagnostics().get("providers") instanceof Map<?,?> providers)for(String name:List.of("soniox","deepgram","gemini")){
             if(providers.get(name) instanceof Map<?,?> row){var safe=new LinkedHashMap<String,Object>();
                 for(String key:List.of("attempts","handshakes","successes","failures","cancelled","acceptedAudioMs","connectedWallMs"))if(row.get(key) instanceof Number value)safe.put(key,value);
                 if(row.get("estimatedMicros") instanceof Number value)safe.put("estimatedCostUsd",value.doubleValue()/1_000_000d);
@@ -262,7 +262,7 @@ public class ConversateAsrBridge {
                         cloudStatus=diagnostics();var cloudInfo=cloud.diagnostics();
                         String observedProvider=Objects.toString(cloudInfo.get("selectedProvider"),"");
                         String observedModel=Objects.toString(cloudInfo.get("model"),"");
-                        if(Set.of("deepgram","soniox","groq","gemini").contains(observedProvider))runtime.put("provider",observedProvider);
+                        if(Set.of("deepgram","soniox","gemini").contains(observedProvider))runtime.put("provider",observedProvider);
                         if(Set.of("nova-3","stt-rt-v4","stt-rt-v5","whisper-large-v3-turbo","gemini-3.5-flash-lite").contains(observedModel))runtime.put("model",observedModel);
                         runtime.put("reason","local_failed_cloud_recovered");var result=json.createObjectNode().put("text",text).put("utteranceId",utterance).put("revision",revision).put("final",true).put("asrMs",TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-began));
                         if(event.has("groupId")){result.set("groupId",event.path("groupId"));result.set("utteranceEnd",event.path("utteranceEnd"));}transcript(result,true);}

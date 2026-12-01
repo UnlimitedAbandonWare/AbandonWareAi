@@ -12,9 +12,7 @@ import java.time.Duration;
 
 /**
  * Configure the default {@link ChatModel} used by the application.  This
- * implementation selects between OpenAI and Groq based on the
- * {@code llm.provider} property.  Both providers expose an OpenAI-compatible
- * API, so the LangChain4j {@link OpenAiChatModel} can be used for either.
+ * The legacy configuration supports the default OpenAI route and a configured local endpoint.
  *
  * The configuration reads the appropriate base URL, API key and model name
  * from the {@code llm.<provider>.*} namespace.  These values are defined in
@@ -27,10 +25,7 @@ public class ModelConfig {
 
   /**
    * Construct a {@link ChatModel} using the provider specified by
-   * {@code llm.provider}.  When the property is set to {@code groq} the
-   * Groq endpoint and credentials are used; otherwise the OpenAI
-   * configuration is applied.  Additional providers can be added with
-   * further {@code else if} branches.
+   * {@code llm.provider}.
    *
    * @param env Spring environment for property lookup
    * @return a configured {@link ChatModel}
@@ -42,12 +37,11 @@ public class ModelConfig {
     String baseUrl = env.getProperty("llm.base-url");
     String apiKey  = env.getProperty("llm.api-key");
     String model   = env.getProperty("llm.chat-model");
-    boolean groqProvider = provider != null && provider.equalsIgnoreCase("groq");
+    if (com.example.lms.llm.OpenAiCompatBaseUrl.isRetiredGroq(null, provider, baseUrl))
+      throw new IllegalArgumentException("provider_retired");
     boolean localProvider = provider != null && provider.equalsIgnoreCase("local");
-    if (groqProvider || localProvider) {
-      // When Groq is selected use the provided base URL, API key and model.  Groq
-      // exposes an OpenAI-compatible API; the base URL must include the /openai/v1 path.
-      String selectedApiKey = localProvider ? usableLocalKeyOrDefault(apiKey) : usableExternalKey(apiKey);
+    if (localProvider) {
+      String selectedApiKey = usableLocalKeyOrDefault(apiKey);
       return OpenAiChatModel.builder()
           .baseUrl(baseUrl)
           .apiKey(selectedApiKey)
@@ -60,6 +54,8 @@ public class ModelConfig {
     String openBaseUrl = (baseUrl != null && !baseUrl.isBlank())
             ? baseUrl
             : env.getProperty("openai.api.url", "${llm.base-url}");
+    if (com.example.lms.llm.OpenAiCompatBaseUrl.isRetiredGroq(null, provider, openBaseUrl))
+      throw new IllegalArgumentException("provider_retired");
     String openApiKey  = usableExternalKey(apiKey);
     if (openApiKey == null) {
       openApiKey = usableExternalKey(env.getProperty("openai.api.key"));

@@ -92,7 +92,7 @@ public class ChatComposerSupportController {
                 .body(Map.of("transcript", transcript == null ? "" : transcript));
     }
 
-    /** 고정 reason 문자열만 노출한다(stt_*, ASR_*, groq_speech_http_*). */
+    /** 고정 reason 문자열만 노출한다(stt_*, ASR_*). */
     private static String reason(Throwable failure) {
         String message = Exceptions.unwrap(failure).getMessage();
         if (message == null || !message.matches("[A-Za-z0-9_.-]{1,64}")) {

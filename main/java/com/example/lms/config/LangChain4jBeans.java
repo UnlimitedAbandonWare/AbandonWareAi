@@ -1,5 +1,6 @@
 package com.example.lms.config;
 
+import com.example.lms.llm.ModelRuntimeHealthTracker;
 import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.openai.OpenAiChatModel;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -11,11 +12,6 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 
 
 
-/**
- * LangChain4j 1.0.1 ?袁⑹뒠 ChatModel ???닌딄쉐.
- * - defaultChatModel: @Primary, ??곗뺘 雅뚯눘?????? * - highModel: @Qualifier("highModel"), ?⑥쥒??野꺜筌?野껋럥以?? *
- * baseUrl??Groq嚥?獄쏅떽?筌?Groq OpenAI-compatible ?遺얜굡????紐껋쨮 ??덉삂??몃빍??
- */
 /**
  * Legacy LangChain4j bean definitions.
  *
@@ -29,17 +25,23 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 @Configuration
 @ConditionalOnProperty(name = "legacy.langchain4j-beans.enabled", havingValue = "true")
 public class LangChain4jBeans {
+    private final ModelRuntimeHealthTracker runtime;
+
+    public LangChain4jBeans(ModelRuntimeHealthTracker runtime) {
+        this.runtime = runtime;
+    }
 
     @Bean
     @Primary
 public ChatModel defaultChatModel(
             @Value("${llm.base-url:http://localhost:11434/v1}") String baseUrl,
-            @Value("${llm.api-key:${LLM_API_KEY:${OPENAI_API_KEY:${GROQ_API_KEY:ollama}}}}") String apiKey,
+            @Value("${llm.api-key:${LLM_API_KEY:${OPENAI_API_KEY:ollama}}}") String apiKey,
             @Value("${llm.chat-model:${llm.model:gemma4:26b}}") String model,
             @Value("${llm.chat.temperature:0.2}") double temperature
     ) {
         return OpenAiChatModel.builder()
                 .baseUrl(baseUrl)
+                .httpClientBuilder(runtime.observedHttpClientBuilder("legacy"))
                 .apiKey(apiKey)
                 .modelName(model)
                 .temperature(temperature)
@@ -50,13 +52,14 @@ public ChatModel defaultChatModel(
     @Qualifier("highModel")
     public ChatModel highModel(
             @Value("${llm.base-url:http://localhost:11434/v1}") String baseUrl,
-            @Value("${llm.api-key:${LLM_API_KEY:${OPENAI_API_KEY:${GROQ_API_KEY:ollama}}}}") String apiKey,
+            @Value("${llm.api-key:${LLM_API_KEY:${OPENAI_API_KEY:ollama}}}") String apiKey,
             // Use high model override when configured; otherwise follow local chat default.
             @Value("${llm.high.model:${llm.chat-model:${openai.api.model:gemma4:26b}}}") String model,
             @Value("${llm.high.temperature:${llm.chat.temperature:0.2}}") double temperature
     ) {
         return OpenAiChatModel.builder()
                 .baseUrl(baseUrl)
+                .httpClientBuilder(runtime.observedHttpClientBuilder("legacy"))
                 .apiKey(apiKey)
                 .modelName(model)
                 .temperature(temperature)
@@ -68,11 +71,12 @@ public ChatModel defaultChatModel(
 @Qualifier("localChatModel")
     public dev.langchain4j.model.chat.ChatModel localChatModel(
         @Value("${llm.base-url:http://localhost:11434/v1}") String baseUrl,
-        @Value("${llm.api-key:${LLM_API_KEY:${OPENAI_API_KEY:${GROQ_API_KEY:ollama}}}}") String apiKey,
+        @Value("${llm.api-key:${LLM_API_KEY:${OPENAI_API_KEY:ollama}}}") String apiKey,
         @Value("${llm.chat-model:${llm.model:gemma4:26b}}") String model
 ) {
     return dev.langchain4j.model.openai.OpenAiChatModel.builder()
             .baseUrl(baseUrl)
+                .httpClientBuilder(runtime.observedHttpClientBuilder("legacy"))
             .apiKey(apiKey)
             .modelName(model)
             .build();

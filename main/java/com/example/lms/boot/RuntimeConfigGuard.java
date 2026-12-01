@@ -102,7 +102,6 @@ public class RuntimeConfigGuard implements EnvironmentPostProcessor, Ordered {
                 "abandonware.reranker.onnx.runtime-enabled",
                 "llm.gateway.probe.enabled",
                 "llm.gateway.local-device-failover.enabled",
-                "llmrouter.models.api3.enabled",
                 "llmrouter.models.openai-premium.enabled",
                 "llmrouter.models.openai-balanced.enabled",
                 "llmrouter.models.gemini-pro.enabled",

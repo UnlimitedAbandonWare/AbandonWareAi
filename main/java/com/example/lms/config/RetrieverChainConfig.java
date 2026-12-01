@@ -11,6 +11,7 @@ import com.example.lms.service.rag.WebSearchRetriever;
 import com.example.lms.service.rag.handler.AdaptiveWebStageHandler;
 import com.example.lms.service.rag.handler.AnalyzeHandler;
 import com.example.lms.service.rag.handler.DynamicRetrievalHandlerChain;
+import com.example.lms.service.rag.handler.RetrievalOrderExecutionTrace;
 import com.example.lms.service.rag.handler.EvidenceRepairHandler;
 import com.example.lms.service.rag.handler.KnowledgeGraphHandler;
 import com.example.lms.service.rag.handler.KnowledgeGraphRetrievalHandler;
@@ -93,7 +94,8 @@ public class RetrieverChainConfig {
                 .linkWith(hKg)
                 .linkWith(h4)
                 .linkWith(evidenceRepairHandler);
-        return com.example.lms.service.rag.handler.JevRetrievalGateHandler.wrapIfEnabled(h1, false,
+        return com.example.lms.service.rag.handler.JevRetrievalGateHandler.wrapIfEnabled(
+                RetrievalOrderExecutionTrace.observeFixed(h1), false,
                 environment, jevChoiceAdvisor, searchDecisionService);
     }
 

@@ -139,7 +139,9 @@ public record NovaFocusSettings(boolean enabled,String wakeWord,int utteranceQui
             allowedFallbackIds=allowedFallbackIds==null?List.of():List.copyOf(allowedFallbackIds);
             if(allowedFallbackIds.size()>3||allowedFallbackIds.stream().anyMatch(id->!validModelId(id)))
                 throw new IllegalArgumentException("invalid_nova_settings");
-            allowedFallbackIds=List.copyOf(new LinkedHashSet<>(allowedFallbackIds));
+            allowedFallbackIds=allowedFallbackIds.stream()
+                .filter(id->!com.example.lms.llm.OpenAiCompatBaseUrl.isRetiredGroq(id,null,null))
+                .distinct().toList();
         }
     }
     /** Opt-in Focus memory/graph policy. A null mode keeps the legacy recall/remember switches;

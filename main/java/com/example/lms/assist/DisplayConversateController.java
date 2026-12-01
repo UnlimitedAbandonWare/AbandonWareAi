@@ -880,7 +880,7 @@ public class DisplayConversateController {
     private static final class ConflictWindow{long windowStart,firstAt,lastAt,lastEmitAt;int count;}
     private static String publicReason(String reason){
         return switch(reason){
-            case "API_CUE","RAG_ANSWER","MATCH","MATCH_REFINED" -> "CONTENT_READY";
+            case "API_CUE","RAG_ANSWER","MATCH","MATCH_REFINED","DISPLAY_TEST" -> "CONTENT_READY";
             case "started","resumed" -> "READY";
             case "output_lost" -> "OUTPUT_PAUSED";
             case "READY","RUNNING","DUPLICATE","NO_CUE","OPENAI_DIRECT_OK","OPENAI_DIRECT_ERROR","CONTEXT_RESET" -> reason;

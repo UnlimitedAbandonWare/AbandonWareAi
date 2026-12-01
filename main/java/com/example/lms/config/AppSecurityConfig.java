@@ -4,6 +4,8 @@ import com.example.lms.repository.AdministratorRepository;
 import com.example.lms.security.AdminTokenGuardFilter;
 import com.example.lms.security.AdminTokenGuardInterceptor;
 import com.example.lms.service.AdminDetailsServiceImpl;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -23,15 +25,20 @@ import org.springframework.security.config.Customizer;
 import org.springframework.security.config.annotation.authentication.configuration.AuthenticationConfiguration;
 import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.config.annotation.web.configurers.RememberMeConfigurer;
 import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.core.Authentication;
 import org.springframework.security.core.userdetails.UserDetailsService;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
+import org.springframework.security.web.authentication.rememberme.TokenBasedRememberMeServices;
 import org.springframework.security.web.csrf.CookieCsrfTokenRepository;
 import org.springframework.security.web.csrf.CsrfTokenRequestAttributeHandler;
 import org.springframework.security.web.util.matcher.AntPathRequestMatcher;
+import org.springframework.security.web.util.matcher.AnyRequestMatcher;
+import org.springframework.security.web.util.matcher.RequestMatcher;
 
 import java.util.UUID;
 
@@ -40,6 +47,7 @@ import java.util.UUID;
 @EnableMethodSecurity
 public class AppSecurityConfig {
     private static final Logger log = LoggerFactory.getLogger(AppSecurityConfig.class);
+    private static final int REMEMBER_ME_SECONDS = 365 * 24 * 60 * 60;
 
     @SuppressWarnings("unused")
     private final AdministratorRepository adminRepo;
@@ -99,6 +107,25 @@ public class AppSecurityConfig {
 
     private String effectiveRememberMeKey() {
         return ConfigValueGuards.isMissing(rememberMeKey) ? runtimeRememberMeKey : rememberMeKey.trim();
+    }
+
+    public void configureFormRememberMe(RememberMeConfigurer<HttpSecurity> configurer,
+                                        AdminDetailsServiceImpl adminDetailsService, RequestMatcher restoreOn) {
+        var services = new TokenBasedRememberMeServices(effectiveRememberMeKey(), adminDetailsService::loadUserByUsername) {
+            @Override
+            public Authentication autoLogin(HttpServletRequest request, HttpServletResponse response) {
+                return request.isSecure() && restoreOn.matches(request) ? super.autoLogin(request, response) : null;
+            }
+
+            @Override
+            public void onLoginSuccess(HttpServletRequest request, HttpServletResponse response, Authentication authentication) {
+                if (request.isSecure()) super.onLoginSuccess(request, response, authentication);
+            }
+        };
+        services.setUseSecureCookie(true);
+        services.setAlwaysRemember(true);
+        services.setTokenValiditySeconds(REMEMBER_ME_SECONDS);
+        configurer.rememberMeServices(services);
     }
 
     @Bean
@@ -241,11 +268,7 @@ public class AppSecurityConfig {
                         .defaultSuccessUrl("/index", true)
                         .failureUrl("/login?error")
                         .permitAll())
-                .rememberMe(rem -> rem
-                        .key(effectiveRememberMeKey())
-                        .userDetailsService(adminDetailsService::loadUserByUsername)
-                        .tokenValiditySeconds(24 * 60 * 60)
-                        .alwaysRemember(true))
+                .rememberMe(rem -> configureFormRememberMe(rem, adminDetailsService, AnyRequestMatcher.INSTANCE))
                 .logout(logout -> logout
                         .logoutUrl("/logout")
                         .logoutSuccessUrl("/login?logout")

@@ -46,10 +46,7 @@ public final class ConversateCloudStt {
     @Autowired(required=false) private ConversateSttAccounts accounts;
     @Autowired(required=false) private SonioxSidecarManager sidecar;
     @Autowired(required=false) private com.example.lms.debug.ApiFailureRecorder apiFailureRecorder;
-    @Autowired(required=false) private com.example.lms.agent.GroqFreeTierGuard groqGuard;
     @Autowired(required=false) private com.example.lms.learning.gemini.GeminiGateway gemini;
-    @Autowired(required=false) private org.springframework.core.env.Environment environment;
-    @Autowired(required=false) private org.springframework.web.reactive.function.client.WebClient.Builder webClientBuilder;
     @org.springframework.beans.factory.annotation.Value("${conversate.asr.cloud.utterance-provider:legacy}") private String utteranceProvider="legacy";
     @org.springframework.beans.factory.annotation.Value("${soniox.stt.region:${SONIOX_STT_REGION:us}}") private String sonioxRegion="us";
     private volatile String selectedProvider;
@@ -81,21 +78,18 @@ public final class ConversateCloudStt {
         return ("auto".equals(policy.engine())?(providerConfigured("soniox")||providerConfigured("deepgram")):providerConfigured(policy.engine()))
             ||policy.fallbackAllowed()&&policy.allowedFallbacks().stream().anyMatch(this::providerConfigured);
     }
-    private String groqKey(){return environment==null?"":environment.getProperty("GROQ_API_KEY","");}
-    private boolean economyConfigured(){return groqGuard!=null&&groqGuard.speechVerified(groqKey())||gemini!=null&&gemini.speechConfigured()&&budget.configured();}
+    private boolean economyConfigured(){return gemini!=null&&gemini.speechConfigured()&&budget.configured();}
     private boolean validRates(){return deepgramRate>0&&deepgramRate<=8000&&sonioxRate>0&&sonioxRate<=8000;}
-    private Map<String,Long> rates(){return Map.of("deepgram",deepgramRate,"soniox",sonioxRate,"groq",0L,"gemini",8000L);}
-    private String model(String name){return switch(name){case "groq"->"whisper-large-v3-turbo";case "gemini"->com.example.lms.learning.gemini.GeminiGateway.SPEECH_MODEL;case "soniox"->soniox==null?"not_observed":Objects.toString(soniox.model(),"not_observed");default->"nova-3";};}
+    private Map<String,Long> rates(){return Map.of("deepgram",deepgramRate,"soniox",sonioxRate,"gemini",8000L);}
+    private String model(String name){return switch(name){case "gemini"->com.example.lms.learning.gemini.GeminiGateway.SPEECH_MODEL;case "soniox"->soniox==null?"not_observed":Objects.toString(soniox.model(),"not_observed");default->"nova-3";};}
     public synchronized Map<String,Object> diagnostics(){
         var view=new LinkedHashMap<String,Object>();String selected=selectedProvider;
         view.put("provider",provider);view.put("selectedProvider",selected);view.put("routing",auto()?"auto":"fixed");
-        view.put("model",model(selected));view.put("language",Set.of("groq","gemini").contains(selected)?"original_audio":selected.equals("soniox")?"ko,en":"ko");
+        view.put("model",model(selected));view.put("language","gemini".equals(selected)?"original_audio":selected.equals("soniox")?"ko,en":"ko");
         view.put("configured",configured());view.put("state",busy?"IN_FLIGHT":routing.circuit(selected));view.put("errors",routing.errors(selected));view.put("reason",routing.reason(selected));
         view.put("health","not_proven_by_configuration");view.put("disabledReason",configured()?"":"configuration_or_budget");
         var providers=new LinkedHashMap<String,Object>();
         routing.view(rates()).forEach((p,value)->{var row=new LinkedHashMap<String,Object>((Map<String,Object>)value);row.put("model",model(p));row.put("region",p.equals("soniox")&&Set.of("us","eu","jp","in").contains(sonioxRegion)?sonioxRegion:"not_observed");providers.put(p,Map.copyOf(row));});
-        view.put("groqFreeOnly",true);view.put("groqQuotaScope","shared_app_reservations_not_organization_balance");
-        view.put("groqDisabledReason",groqGuard==null?"groq_free_guard_unavailable":groqGuard.disabledReason("whisper-large-v3-turbo",groqKey()));
         view.put("providers",Map.copyOf(providers));view.put("accounts",accounts==null?Map.of("enabled",false):accounts.diagnostics());
         return Map.copyOf(view);
     }
@@ -256,57 +250,29 @@ public final class ConversateCloudStt {
             return first;
         },Ticket::close,true);
     }
-    /** Complete segments only. Admission fallback happens before the first wire request; no audio retry ladder. */
+    /** Complete segments only. Reserve the existing budget before the Gemini call. */
     private Mono<String> transcribeEconomy(byte[] pcm) {
         if(pcm==null||pcm.length<640||pcm.length>512000||pcm.length%640!=0)return Mono.error(new IOException("stt_audio_limit"));
         if(digitalSilence(pcm))return Mono.just("");
         return Mono.defer(()->{
             synchronized(this){if(busy)return Mono.error(new IOException("stt_cloud_busy"));busy=true;}
-            String name="gemini";com.example.lms.agent.GroqFreeTierGuard.Reservation reservation=null;
-            if(groqGuard!=null&&groqGuard.speechVerified(groqKey())&&webClientBuilder!=null){
-                try{reservation=groqGuard.reserve("whisper-large-v3-turbo",groqKey(),0,(pcm.length+31999)/32000);name="groq";}
-                catch(IOException unavailable){/* No wire attempt occurred; select the existing paid fallback once. */System.getLogger(ConversateCloudStt.class.getName()).log(System.Logger.Level.DEBUG,"groq reservation unavailable; paid fallback once",unavailable);}
-            }
             try{
-                if(name.equals("gemini")){
-                    if(gemini==null||!gemini.speechConfigured())throw new IOException("stt_economy_unavailable");
-                    // Existing budget units are conservative reservation-seconds, not billed audio.
-                    // 30 units reserve $0.004: covers <=16s audio + prompt + 1024 output tokens
-                    // at official 2026-09-17 Flash-Lite $0.30/$2.50 per million token prices.
-                    budget.reserve(30);
-                }
-                selectedProvider=name;byte[] wav=wav(pcm);String selected=name;
-                var attempt=routing.begin(name,name.equals("groq")?0:8000,"complete_utterance");attempt.audio(pcm.length);
-                Mono<String> wire=name.equals("groq")?groqSpeech(wav,reservation):gemini.transcribeAudio(wav);
+                if(gemini==null||!gemini.speechConfigured())throw new IOException("stt_economy_unavailable");
+                // The existing conservative budget is in reservation-seconds.
+                budget.reserve(30);
+                selectedProvider="gemini";
+                byte[] wav=wav(pcm);
+                var attempt=routing.begin("gemini",8000,"complete_utterance");
+                attempt.audio(pcm.length);
+                Mono<String> wire=Mono.defer(()->gemini.transcribeAudio(wav));
                 return wire.doOnSuccess(text->{attempt.connected();attempt.success();
                         if(apiFailureRecorder!=null)try{
-                            apiFailureRecorder.recordSuccess(selected,
-                                    selected.equals("groq")?"whisper-large-v3-turbo":com.example.lms.learning.gemini.GeminiGateway.SPEECH_MODEL);
+                            apiFailureRecorder.recordSuccess("gemini",model("gemini"));
                         }catch(RuntimeException ignored){System.getLogger(ConversateCloudStt.class.getName()).log(System.Logger.Level.DEBUG,"conversate stt success record failed",ignored);}})
-                    .doOnError(error->{attempt.failure("speech_failed");if(apiFailureRecorder!=null)apiFailureRecorder.recordSignal(selected,
-                        selected.equals("groq")?"whisper-large-v3-turbo":com.example.lms.learning.gemini.GeminiGateway.SPEECH_MODEL,"speech_failed");})
+                    .doOnError(error->{attempt.failure("speech_failed");if(apiFailureRecorder!=null)apiFailureRecorder.recordSignal("gemini",model("gemini"),"speech_failed");})
                     .doFinally(signal->{Arrays.fill(wav,(byte)0);attempt.close();synchronized(this){busy=false;}});
             }catch(Exception denied){synchronized(this){busy=false;}return Mono.error(denied);}
         });
-    }
-    private Mono<String> groqSpeech(byte[] wav,com.example.lms.agent.GroqFreeTierGuard.Reservation reservation){
-        var parts=new org.springframework.http.client.MultipartBodyBuilder();
-        parts.part("file",new org.springframework.core.io.ByteArrayResource(wav){@Override public String getFilename(){return "segment.wav";}}).contentType(org.springframework.http.MediaType.parseMediaType("audio/wav"));
-        parts.part("model","whisper-large-v3-turbo");parts.part("response_format","verbose_json");parts.part("temperature","0");
-        var observed=new AtomicBoolean();
-        return webClientBuilder.clone().baseUrl("https://api.groq.com").build().post().uri("/openai/v1/audio/transcriptions")
-            .headers(headers->headers.setBearerAuth(groqKey())).header("User-Agent","AWX-Synthetic-STT/1.0")
-            .contentType(org.springframework.http.MediaType.MULTIPART_FORM_DATA).bodyValue(parts.build())
-            .exchangeToMono(response->{
-                int code=response.statusCode().value();groqGuard.observe(reservation,code,response.headers().asHttpHeaders());observed.set(true);
-                if(code!=200)return response.releaseBody().then(Mono.error(new IOException("groq_speech_http_"+code)));
-                return response.bodyToMono(JsonNode.class).flatMap(payload->{
-                    String text=payload.path("text").asText("").strip();
-                    if(text.length()>2048||!payload.path("text").isTextual())return Mono.error(new IOException("groq_speech_invalid_response"));
-                    return Mono.just(text);
-                }).switchIfEmpty(Mono.error(new IOException("groq_speech_empty_response")));
-            }).timeout(Duration.ofSeconds(4)).onErrorMap(error->error instanceof IOException?error:new IOException("groq_speech_transport_error"))
-            .doFinally(signal->{if(!observed.get())groqGuard.observe(reservation,0,Map.of());});
     }
     static boolean digitalSilence(byte[] pcm){
         // Only suppress an effectively zero PCM signal; this is not a claim of general noise recognition.

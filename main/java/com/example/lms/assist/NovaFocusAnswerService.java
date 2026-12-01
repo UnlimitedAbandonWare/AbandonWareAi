@@ -149,7 +149,7 @@ public class NovaFocusAnswerService implements NovaFocusAnswer {
         var sharedAttempts=com.example.lms.llm.FocusAttemptBudget.current();
         if(foldCandidate)run.installFoldTextConsumer(text->{requireCurrent(current);foldPartial.accept(text);if(text!=null&&!text.isEmpty())sharedAttempts.markPublished();});
         var previousBudget=com.abandonware.ai.addons.budget.TimeBudgetContext.get();
-        var requestDeadline=previousBudget==null?new com.abandonware.ai.addons.budget.TimeBudget(Math.min(10000L,Math.max(3000L,focusTimeoutMs))):previousBudget;
+        var requestDeadline=NovaFocusService.answerDeadline(previousBudget,focusTimeoutMs);
         long appliedBudgetMs=requestDeadline.remainingMillis();
         long observedStartNano=System.nanoTime();
         String timeline=null,terminal="error",terminalModel=request.getModel();
@@ -197,7 +197,7 @@ public class NovaFocusAnswerService implements NovaFocusAnswer {
             var context=new ChatConversationContext(memory.recent().stream().map(NovaFocusAnswerService::pair).toList(),
                 memory.summary(),memory.relevant().stream().map(NovaFocusAnswerService::pair).toList(),true,retrieval.evidence(),memory.transcript(),memory.answerLengthChars())
                 .withFocusGoogleSearch(searchAllowed&&(exclusive||web||Boolean.TRUE.equals(memory.webSearchEnabled())),exclusive)
-                .withFocusAnswerInstruction(memory.answerInstruction());
+                .asMetaFocus(memory.answerInstruction());
             var transcriptIds=memory.transcript().stream().map(t->t.sourceId()+":"+t.revision()+":"+t.contextEpoch()).toList();
             // Project bounded extra input into the existing public admission guard; the actual DTO remains unchanged.
             var projected=request.toBuilder().message(question+"\n"+context.memoryText()+"\n"+String.join("\n",context.interpretationHistory())).build();
@@ -734,6 +734,35 @@ public class NovaFocusAnswerService implements NovaFocusAnswer {
         if(!complete&&visible!=null&&!visible.isBlank()&&!visible.matches("(?s).*[.!?。！？][*_`]*$"))visible+="\n";
         return complete&&(visible==null||visible.isBlank()||visible.equals("링크와 출처는 휴대폰에서 확인하세요."))?"답변 내용을 확인할 수 없습니다. 다시 질문해 주세요.":visible;
     }
+    static final int LENS_HEADLINE_LIMIT = 280;
+    private static final java.util.regex.Pattern LENS_ADDRESS = java.util.regex.Pattern.compile(
+            "(?iu)(?:[a-z][a-z0-9+.-]*://|(?<![:/])//|(?:www\\.|mailto:|tel:|data:|javascript:|urn:))[^\\s<>]+"
+            + "|(?<![\\p{L}\\p{N}_-])(?:[\\p{L}\\p{N}](?:[\\p{L}\\p{N}-]*[\\p{L}\\p{N}])?[.。．｡])+"
+            + "(?:xn--[a-z0-9-]+|[\\p{L}]{2,63})(?![\\p{L}\\p{N}_-])"
+            + "(?::[0-9]{1,5})?(?:[/#?][^\\s<>]+)?"
+            + "|(?<![\\p{L}\\p{N}_.])(?:[0-9]{1,3}\\.){3}[0-9]{1,3}(?![\\p{L}\\p{N}_]|[.。．｡][\\p{L}\\p{N}])"
+            + "(?::[0-9]{1,5})?(?:[/#?][^\\s<>]+)?");
+    private static final java.util.regex.Pattern DISPLAY_GRAPHEME = java.util.regex.Pattern.compile("\\X");
+
+    /** Bound the sanitized model summary before it enters the lens wire payload. */
+    static String lensHeadline(String text, boolean complete) {
+        if (text == null) return null;
+        String headline = LENS_ADDRESS.matcher(text).replaceAll(" ").strip();
+        if (headline.isBlank()) return complete ? "표시할 핵심 답변이 없습니다." : "";
+        int length = headline.codePointCount(0, headline.length());
+        if (complete && length <= LENS_HEADLINE_LIMIT) return headline;
+        if (!complete && length < LENS_HEADLINE_LIMIT) return headline + "\n";
+        var clusters = DISPLAY_GRAPHEME.matcher(headline);
+        int points = 0;
+        int end = 0;
+        while (clusters.find()) {
+            points += headline.codePointCount(clusters.start(), clusters.end());
+            if (points >= LENS_HEADLINE_LIMIT) break;
+            end = clusters.end();
+        }
+        return headline.substring(0, end).stripTrailing() + (complete ? "\u2026" : "\n");
+    }
+
     /** Plain lens projection; known evidence fallbacks also use this before Fold publication. */
     static String lensText(String text,boolean complete){
         if(text==null||text.isBlank())return text;

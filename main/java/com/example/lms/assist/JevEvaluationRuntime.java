@@ -447,6 +447,15 @@ public final class JevEvaluationRuntime implements AutoCloseable {
     }
     private OptionalDouble threshold(String surface,String id,String choice) {
         if("factMeta".equals(id))return factMetaThreshold(choice);
+        if("asrProperNoun".equals(id)) {
+            // Thresholds must come from labeled data; none configured means never accepted.
+            try {
+                String raw=choice==null?null:env.getProperty("demo.jev.asr-gate.probability-threshold."+choice.toLowerCase(Locale.ROOT));
+                if(raw==null)return OptionalDouble.empty();
+                double value=Double.parseDouble(raw.trim());
+                return Double.isFinite(value)&&value>=0&&value<=1?OptionalDouble.of(value):OptionalDouble.empty();
+            }catch(RuntimeException malformed){return OptionalDouble.empty();}
+        }
         String suffix="routeDecision".equals(id)&&"focus".equals(surface)?"focus":"default";
         if("webNeed".equals(id))suffix=switch(choice){case "NONE"->"web-disable";case "LIGHT"->"web-light";case "DEEP"->"web-deep";default->"default";};
         if("complexity".equals(id)&&"SIMPLE".equals(choice))suffix="complexity-simple";

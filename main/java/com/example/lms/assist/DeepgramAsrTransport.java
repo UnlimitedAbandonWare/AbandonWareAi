@@ -1,5 +1,6 @@
 package com.example.lms.assist;
 
+import com.example.lms.service.correction.AsrEntityCorrector;
 import com.example.lms.service.stt.DeepgramSttService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -28,12 +29,33 @@ final class DeepgramAsrTransport implements ConversateAsrBridge.Transport {
     private boolean finishing;
     private final LinkedHashMap<String,String> segments=new LinkedHashMap<>();
     private final LinkedHashMap<String,List<DeepgramSttService.Word>> segmentWords=new LinkedHashMap<>();
-    private double confirmedThrough=-1,confirmedWordThrough=-1;
+    private double confirmedThrough=-1,confirmedWordThrough=-1,utteranceEndThrough=-1,openSegmentStart=-1;
     private final long byteLimit;
     private volatile boolean ready;
     private long acceptedBytes,pendingBytes,utterance,revision;
     private double closedThrough=-1;
     private String lastUntimedFinal="";
+    private List<DeepgramSttService.Alternative> lastAlternatives=List.of();
+
+    /** N-best relay for the session corrector. ConversateAsrBridge/Utterance stay untouched (other lanes), so the
+     * emitted final event's (utteranceId,text) key carries the hypotheses. Bounded; same id+text collisions are benign
+     * because equal text receives equivalent supporting evidence. */
+    private static final int NBEST_LIMIT=256;
+    private static final Map<String,List<AsrEntityCorrector.Hypothesis>> NBEST=new LinkedHashMap<>();
+    private static void recordNbest(String utteranceId,String text,List<DeepgramSttService.Alternative> alternatives){
+        if(utteranceId==null||alternatives==null||alternatives.isEmpty())return;
+        var hyps=new ArrayList<AsrEntityCorrector.Hypothesis>();
+        for(var a:alternatives){if(hyps.size()>=10)break;
+            if(a!=null&&a.transcript()!=null&&!a.transcript().isBlank())
+                hyps.add(new AsrEntityCorrector.Hypothesis(a.transcript(),a.confidence()==null?0:a.confidence()));}
+        if(hyps.isEmpty())return;
+        synchronized(NBEST){NBEST.put(utteranceId+"\n"+Objects.toString(text,""),List.copyOf(hyps));
+            while(NBEST.size()>NBEST_LIMIT)NBEST.remove(NBEST.keySet().iterator().next());}
+    }
+    static List<AsrEntityCorrector.Hypothesis> nbest(String utteranceId,String text){
+        if(utteranceId==null||text==null)return List.of();
+        synchronized(NBEST){var hit=NBEST.get(utteranceId+"\n"+text);return hit==null?List.of():hit;}
+    }
 
     DeepgramAsrTransport(ObjectMapper json,DeepgramSttService service,Consumer<JsonNode> events,Consumer<String> failure)throws IOException {
         this(json,service,events,failure,Duration.ofSeconds(600),MAX_AUDIO_BYTES);
@@ -95,12 +117,14 @@ final class DeepgramAsrTransport implements ConversateAsrBridge.Transport {
     /** Provider results remain in their serialized stream order; only state mutation is locked. */
     private JsonNode transcriptEvent(DeepgramSttService.Transcript result) {
         if(closed.get())return null;
+        if("Results".equals(result.eventType())&&!result.alternatives().isEmpty())lastAlternatives=result.alternatives();
         if("SpeechStarted".equals(result.eventType()))return null;
         if("UtteranceEnd".equals(result.eventType())){
-            if(!segments.isEmpty()&&result.start()>=confirmedWordThrough&&confirmedThrough>closedThrough){
+            boolean fresh=result.start()>utteranceEndThrough;if(fresh)utteranceEndThrough=result.start();
+            if(fresh&&!segments.isEmpty()&&result.start()>=openSegmentStart&&result.start()>=confirmedWordThrough&&confirmedThrough>closedThrough){
                 var words=segmentWords.values().stream().flatMap(List::stream).toList();
-                var event=transcriptNode(String.join(" ",segments.values()),true,null,words);utterance++;
-                closedThrough=Math.max(closedThrough,confirmedThrough);segments.clear();segmentWords.clear();return event;
+                var event=transcriptNode(String.join(" ",segments.values()),true,null,words,lastAlternatives);utterance++;
+                closedThrough=Math.max(closedThrough,confirmedThrough);segments.clear();segmentWords.clear();openSegmentStart=-1;lastAlternatives=List.of();return event;
             }
             return null;
         }
@@ -113,7 +137,7 @@ final class DeepgramAsrTransport implements ConversateAsrBridge.Transport {
         String identity=timed?result.start()+":"+result.duration():"untimed:"+text;
         if(confirmed&&!text.isBlank()){
             segments.putIfAbsent(identity,text);segmentWords.putIfAbsent(identity,result.words());
-            if(timed){confirmedThrough=Math.max(confirmedThrough,end);confirmedWordThrough=Math.max(confirmedWordThrough,result.words().stream().mapToDouble(DeepgramSttService.Word::end).max().orElse(end));}
+            if(timed){openSegmentStart=Math.max(openSegmentStart,result.start());confirmedThrough=Math.max(confirmedThrough,end);result.words().stream().mapToDouble(DeepgramSttService.Word::end).max().ifPresent(w->confirmedWordThrough=Math.max(confirmedWordThrough,w));}
         }
         if(segments.size()>128)throw new IllegalArgumentException("asr_transcript_limit");
         String assembled=String.join(" ",segments.values());
@@ -125,14 +149,19 @@ final class DeepgramAsrTransport implements ConversateAsrBridge.Transport {
         Double confidence=assembled.equals(text)?result.confidence():null;
         JsonNode event=null;
         if(result.speechFinal()){
-            if(!assembled.isBlank()&&(timed||!assembled.equals(lastUntimedFinal))){event=transcriptNode(assembled,true,confidence,words);utterance++;lastUntimedFinal=assembled;}
-            segments.clear();segmentWords.clear();if(timed)closedThrough=Math.max(closedThrough,end);
+            if(!assembled.isBlank()&&(timed||!assembled.equals(lastUntimedFinal))){event=transcriptNode(assembled,true,confidence,words,lastAlternatives);utterance++;lastUntimedFinal=assembled;}
+            segments.clear();segmentWords.clear();openSegmentStart=-1;lastAlternatives=List.of();if(timed)closedThrough=Math.max(closedThrough,end);
         }else if(!assembled.isBlank()){if(!confirmed)lastUntimedFinal="";event=transcriptNode(assembled,false,confidence,words);}
         return event;
     }
     private JsonNode transcriptNode(String text,boolean complete,Double confidence,List<DeepgramSttService.Word> words){
-        var event=json.createObjectNode().put("type","transcript").put("utteranceId","dg-"+utterance).put("revision",++revision).put("final",complete).put("text",text);
+        return transcriptNode(text,complete,confidence,words,List.of());
+    }
+    private JsonNode transcriptNode(String text,boolean complete,Double confidence,List<DeepgramSttService.Word> words,List<DeepgramSttService.Alternative> alternatives){
+        String utteranceId="dg-"+utterance;
+        var event=json.createObjectNode().put("type","transcript").put("utteranceId",utteranceId).put("revision",++revision).put("final",complete).put("text",text);
         if(confidence!=null)event.put("confidence",confidence);
+        if(complete&&alternatives!=null&&!alternatives.isEmpty()){event.set("alternatives",json.valueToTree(alternatives));recordNbest(utteranceId,text,alternatives);}
         event.set("words",json.valueToTree(words));return event;
     }
     @Override public CompletableFuture<Void> finish(){
@@ -151,7 +180,7 @@ final class DeepgramAsrTransport implements ConversateAsrBridge.Transport {
             unexpected=!finishing;
             if(!unexpected){
                 // A drained final segment need not carry speech_final. Never promote an interim.
-                if(!segments.isEmpty()){event=transcriptNode(String.join(" ",segments.values()),true,null,segmentWords.values().stream().flatMap(List::stream).toList());utterance++;}
+                if(!segments.isEmpty()){event=transcriptNode(String.join(" ",segments.values()),true,null,segmentWords.values().stream().flatMap(List::stream).toList(),lastAlternatives);utterance++;}
                 if(!closed.compareAndSet(false,true))return;
             }
         }

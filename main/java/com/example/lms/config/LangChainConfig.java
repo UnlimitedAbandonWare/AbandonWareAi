@@ -45,6 +45,9 @@ import com.example.lms.service.vector.UpstashVectorStoreAdapter;
 import com.example.lms.service.vector.VectorIngestProtectionService;
 import com.example.lms.service.soak.metrics.SoakMetricRegistry;
 import com.example.lms.search.TraceStore;
+import com.example.lms.vector.EffectiveEmbeddingFingerprint;
+import com.example.lms.vector.EmbeddingFingerprint;
+import com.example.lms.vector.FingerprintedEmbedding;
 import org.springframework.web.reactive.function.client.WebClient;
 import dev.langchain4j.data.embedding.Embedding;
 import dev.langchain4j.store.embedding.EmbeddingSearchResult;
@@ -62,6 +65,9 @@ import dev.langchain4j.store.embedding.inmemory.InMemoryEmbeddingStore; // fallb
 @Configuration
 @EnableConfigurationProperties(PineconeProps.class)
 public class LangChainConfig {
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.example.lms.vector.InMemoryVectorSnapshots inMemoryVectorSnapshots;
+
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private ModelRuntimeHealthTracker apiFailureHealthTracker;
 
@@ -412,7 +418,12 @@ public class LangChainConfig {
     @Bean
     @ConditionalOnMissingBean(EmbeddingStore.class)
     public EmbeddingStore<TextSegment> inMemoryEmbeddingStore() {
-        return new InMemoryEmbeddingStore<>();
+        return restoreLocalWriter("standalone", new InMemoryEmbeddingStore<>());
+    }
+
+    private InMemoryEmbeddingStore<TextSegment> restoreLocalWriter(
+            String scope, InMemoryEmbeddingStore<TextSegment> fallback) {
+        return inMemoryVectorSnapshots == null ? fallback : inMemoryVectorSnapshots.open(scope, fallback);
     }
 
     /*
@@ -447,15 +458,22 @@ public class LangChainConfig {
             com.example.lms.vector.EmbeddingFingerprint embeddingFingerprint,
             SoakMetricRegistry metricRegistry,
             @Value("${vector.store:memory}") String vectorStoreChoice) {
-        final com.example.lms.vector.EmbeddingFingerprint effectiveFingerprint =
+        final EffectiveEmbeddingFingerprint effectiveFingerprint =
                 embeddingFingerprint == null ? null
-                        : new com.example.lms.vector.EffectiveEmbeddingFingerprint(
+                        : new EffectiveEmbeddingFingerprint(
                                 embeddingFingerprint, () -> effectiveEmbeddingFingerprint(embeddingFingerprint));
         class RoutedEmbeddingStore implements EmbeddingStore<TextSegment>, com.example.lms.vector.FederatedEmbeddingStore.ReceiptWriter {
-            private final EmbeddingStore<TextSegment> pineconeOrMemory = pineconeProvider
-                    .getIfAvailable(() -> new InMemoryEmbeddingStore<>());
+            private final EmbeddingStore<TextSegment> writer = selectWriter();
 
-            private final EmbeddingStore<TextSegment> writer = chooseWriter(pineconeOrMemory);
+            private EmbeddingStore<TextSegment> selectWriter() {
+                EmbeddingStore<TextSegment> pinecone = pineconeProvider.getIfAvailable();
+                if (pinecone != null) {
+                    return chooseWriter(pinecone);
+                }
+                var fallback = new InMemoryEmbeddingStore<TextSegment>();
+                var selected = chooseWriter(fallback);
+                return selected == fallback ? restoreLocalWriter("routed", fallback) : selected;
+            }
 
             private final EmbeddingStore<TextSegment> guardedWriter = new com.example.lms.vector.FingerprintAwareEmbeddingStore(
                     writer, effectiveFingerprint);
@@ -515,23 +533,23 @@ public class LangChainConfig {
                 return candidate;
             }
 
-            private TextSegment stampForWriter(TextSegment embedded) {
+            private TextSegment stampForWriter(Embedding embedding, TextSegment embedded) {
                 if (embedded == null)
                     return null;
-                if (effectiveFingerprint == null)
-                    return embedded;
                 try {
+                    EmbeddingFingerprint fingerprint = FingerprintedEmbedding.producerOf(embedding);
+                    if (fingerprint == null) {
+                        if (effectiveFingerprint == null) return embedded;
+                        fingerprint = effectiveFingerprint.snapshot();
+                    }
                     java.util.Map<String, Object> base = new java.util.LinkedHashMap<>();
                     if (embedded.metadata() != null)
                         base.putAll(embedded.metadata().toMap());
-                    base.put(com.example.lms.vector.EmbeddingFingerprint.META_EMB_FP,
-                            effectiveFingerprint.fingerprint());
-                    base.put(com.example.lms.vector.EmbeddingFingerprint.META_EMB_ID, effectiveFingerprint.embId());
-                    base.put(com.example.lms.vector.EmbeddingFingerprint.META_EMB_PROVIDER,
-                            effectiveFingerprint.provider());
-                    base.put(com.example.lms.vector.EmbeddingFingerprint.META_EMB_MODEL, effectiveFingerprint.model());
-                    base.put(com.example.lms.vector.EmbeddingFingerprint.META_EMB_DIM,
-                            effectiveFingerprint.dimensions());
+                    base.put(EmbeddingFingerprint.META_EMB_FP, fingerprint.fingerprint());
+                    base.put(EmbeddingFingerprint.META_EMB_ID, fingerprint.embId());
+                    base.put(EmbeddingFingerprint.META_EMB_PROVIDER, fingerprint.provider());
+                    base.put(EmbeddingFingerprint.META_EMB_MODEL, fingerprint.model());
+                    base.put(EmbeddingFingerprint.META_EMB_DIM, fingerprint.dimensions());
                     return TextSegment.from(embedded.text(), dev.langchain4j.data.document.Metadata.from(base));
                 } catch (Exception ignore) {
                     traceSuppressed("vector.stampForWriter");
@@ -648,7 +666,7 @@ public class LangChainConfig {
 
             @Override
             public String add(Embedding embedding, TextSegment embedded) {
-                TextSegment stamped = stampForWriter(embedded);
+                TextSegment stamped = stampForWriter(embedding, embedded);
                 String id = writer.add(embedding, stamped);
                 // Upstash???筌?fail-soft??雅?퍔瑗띰㎖??壤?(???獄??
                 mirrorToUpstashFailSoft(id, embedding, stamped);
@@ -739,8 +757,8 @@ public class LangChainConfig {
                     }
 
                     java.util.List<TextSegment> stamped = new java.util.ArrayList<>(segOk.size());
-                    for (TextSegment s : segOk) {
-                        stamped.add(stampForWriter(s));
+                    for (int i = 0; i < segOk.size(); i++) {
+                        stamped.add(stampForWriter(embOk.get(i), segOk.get(i)));
                     }
 
                     java.util.List<String> ids = writer.addAll(embOk, stamped);
@@ -849,8 +867,8 @@ public class LangChainConfig {
                     }
 
                     java.util.List<TextSegment> stamped = new java.util.ArrayList<>(segOk.size());
-                    for (TextSegment s : segOk) {
-                        stamped.add(stampForWriter(s));
+                    for (int i = 0; i < segOk.size(); i++) {
+                        stamped.add(stampForWriter(embOk.get(i), segOk.get(i)));
                     }
 
                     try {

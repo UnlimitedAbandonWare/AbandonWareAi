@@ -91,9 +91,10 @@ final class NovaFocusState {
         // [WHY 2026-10-25] 모든 공개 target에 displayText 프로젝션 적용 — clipped는 실제 answerTruncated만 반영하고 modelOutcome·grounding은 lens/wire 모두에서 null로 둔다.
         View forTarget(String surface){
             String visible=NovaFocusAnswerService.displayText(answerText,answerComplete);
-            // Formatting and address removal do not mean the core answer was truncated.
-            boolean clipped=answerTruncated;
-            return new View(serverInstanceId,activationId,turnId,stateVersion,answerVersion,active,phase,draftText,questionText,visible,renderTarget,renderTarget.equals(surface)?renderReceiptTicket:null,idleRemainingMs,reason,presentation,clipped,hasMoreOnFold,answerLengthChars,null,answerComplete,null,gesture,luna,requestId,failedQuestionText,failedQuestionRetryable,cameraMode);}
+            boolean lens="lens".equals(surface);
+            String headline=lens?NovaFocusAnswerService.lensHeadline(visible,answerComplete):visible;
+            boolean lensClipped=lens&&visible!=null&&visible.codePointCount(0,visible.length())>NovaFocusAnswerService.LENS_HEADLINE_LIMIT;
+            return new View(serverInstanceId,activationId,turnId,stateVersion,answerVersion,active,phase,draftText,questionText,headline,renderTarget,renderTarget.equals(surface)?renderReceiptTicket:null,idleRemainingMs,reason,presentation,answerTruncated||lensClipped,hasMoreOnFold||lensClipped,answerLengthChars,null,answerComplete,null,gesture,luna,requestId,failedQuestionText,failedQuestionRetryable,cameraMode);}
     }
     /** 안경 손짓 선택 전달 단위 — pick은 TTL 안에만 노출되고 seq가 Fold의 중복 실행을 막는다. */
     record Gesture(String pick,long seq,boolean enabled){}

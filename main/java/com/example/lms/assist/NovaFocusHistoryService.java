@@ -108,7 +108,7 @@ public class NovaFocusHistoryService {
     private NovaFocusSettings serverDefaults(){
         var d=NovaFocusSettings.defaults();
         var selection=new NovaFocusSettings.AnswerSelection(NovaFocusSettings.AnswerSelection.Mode.AUTO,null,
-            new NovaFocusSettings.Routing(NovaFocusSettings.ExecutionTarget.AUTO,true,List.of("llmrouter.api3")));
+            new NovaFocusSettings.Routing(NovaFocusSettings.ExecutionTarget.AUTO,true,List.of()));
         return new NovaFocusSettings(defaultEnabled,d.wakeWord(),d.utteranceQuietMs(),d.followupIdleMs(),
             d.wakeListenTimeoutMs(),d.presentation(),d.recallEnabled(),d.rememberFactsEnabled(),
             d.snapshot(),selection,d.recentContext(),d.memory(),d.answerLengthChars(),d.quickAnswerEnabled(),d.webSearchEnabled(),d.effectiveReasoningPreset(),d.answerInstruction(),d.answerPreset(),d.cameraWakeWord(),null,false,true,null,List.of(),List.of());

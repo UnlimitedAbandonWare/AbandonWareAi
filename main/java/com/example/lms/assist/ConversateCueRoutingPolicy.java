@@ -28,7 +28,7 @@ final class ConversateCueRoutingPolicy {
     private final HybridLlmGatewayProbeService eligibility;
     private final Environment env;
     private final Clock clock;
-    private final com.example.lms.agent.GroqFreeTierGuard groqGuard;
+
     private final Map<String, Health> health = new HashMap<>();
     private final Map<String, Account> accounts = new HashMap<>();
     private ChatGptOAuthRegistration chatGptOAuth;
@@ -38,7 +38,7 @@ final class ConversateCueRoutingPolicy {
 
     ConversateCueRoutingPolicy(LlmRouterProperties routes, HybridLlmGatewayProbeService eligibility, Environment env, Clock clock) {
         this.routes = routes; this.eligibility = eligibility; this.env = env; this.clock = clock;
-        this.groqGuard=new com.example.lms.agent.GroqFreeTierGuard(env,new com.fasterxml.jackson.databind.ObjectMapper(),clock);
+
     }
 
     synchronized List<Choice> candidates(Demand demand, Set<String> used) {
@@ -69,16 +69,14 @@ final class ConversateCueRoutingPolicy {
                     || cfg.getCredentialEnv() == null || ConfigValueGuards.isMissing(env.getProperty(cfg.getCredentialEnv()))) {
                 recordSkip(skipped, key, "route_ineligible_or_credential_missing"); continue;
             }
+            if (com.example.lms.llm.OpenAiCompatBaseUrl.isRetiredGroq(key, cfg.getProvider(), cfg.getBaseUrl())) {
+                recordSkip(skipped, key, "provider_retired"); continue;
+            }
             if (used.contains(key)
                     || used.stream().map(routes.getModels()::get).filter(Objects::nonNull).anyMatch(c -> identity(c).equals(identity(cfg)))) {
                 recordSkip(skipped, key, "already_attempted_or_excluded"); continue;
             }
             String p = prefix(key);
-            // Groq's free-only requirement is independent of observational dollar budgets.
-            boolean groq="groq".equalsIgnoreCase(cfg.getProvider());
-            if (groq && !groqGuard.eligible(cfg.getName(),env.getProperty(cfg.getCredentialEnv()))) {
-                recordSkip(skipped, key, "groq_free_tier_unverified"); continue;
-            }
             int quality = (int) number(p+"quality", 1);
             int maximum = demand.gate() ? 2 : demand.quality() <= 2 ? 2 : demand.quality();
             if (quality < demand.quality() || quality > maximum
@@ -109,7 +107,7 @@ final class ConversateCueRoutingPolicy {
             }
             double estimate = estimate(key, demand.inputTokens(), demand.outputTokens());
             String quota = quotaPrefix(cfg); boolean fresh = snapshotFresh(quota);
-            boolean free = groq || fresh && a.snapshotRequests < number(quota+"verified-free-requests-remaining", 0);
+            boolean free = fresh && a.snapshotRequests < number(quota+"verified-free-requests-remaining", 0);
             double charged = free ? 0 : estimate;
             if (enforceCost&&(charged > demand.remainingUsd() || a.spent+charged > number(quota+"daily-budget-usd", .50)
                     || fresh && env.containsProperty(quota+"verified-balance-usd")
@@ -124,7 +122,7 @@ final class ConversateCueRoutingPolicy {
             if (result == null || !result.eligible()) {
                 recordSkip(skipped, key, "endpoint_not_eligible"); continue;
             }
-            choices.add(new Choice(key, charged, h.success, latency, groq?"free_only_wire_admission_required":free ? "verified_free_snapshot" : fresh ? "verified_snapshot" : "unknown"));
+            choices.add(new Choice(key, charged, h.success, latency, free ? "verified_free_snapshot" : fresh ? "verified_snapshot" : "unknown"));
         }
         // Fast classification must not time out and cool down the primary hint routes.
         // Primary-provider preference applies to final answers; quality remains an admission constraint.

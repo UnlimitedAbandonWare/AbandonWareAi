@@ -26,6 +26,12 @@ final class DisplayRelay {
     }
     synchronized Producer active(String key){return channel(key).producer;}
     synchronized boolean enabled(String key){return channel(key).enabled;}
+    /** Check the generation of the current producer without changing presence. */
+    synchronized long generation(String key,Producer expected,boolean requirePresence){
+        Channel c=channels.get(key);
+        return c!=null&&c.enabled&&Objects.equals(c.producer,expected)
+                &&(!requirePresence||clock.millis()-c.lastProducerSeen<=10000)?c.generation:-1;
+    }
     synchronized Producer activate(String key,String owner,String client,String assistId){
         Channel c=channel(key);var producer=new Producer(owner,client,assistId);
         c.producer=producer;c.generation++;c.eventId++;c.caption=null;c.hint=null;c.focus=null;c.lastSourceVersion=-1;

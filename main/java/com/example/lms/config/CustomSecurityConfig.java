@@ -16,11 +16,9 @@ import org.springframework.security.config.annotation.method.configuration.Enabl
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 import org.springframework.security.web.util.matcher.AntPathRequestMatcher;
+import org.springframework.security.web.util.matcher.AnyRequestMatcher;
 import org.springframework.security.web.csrf.CookieCsrfTokenRepository;
 import org.springframework.security.web.csrf.CsrfTokenRequestAttributeHandler;
-
-import java.util.UUID;
-
 
 /**
  * 커스텀 보안 설정.
@@ -40,27 +38,19 @@ import java.util.UUID;
 @RequiredArgsConstructor
 public class CustomSecurityConfig {
 
-    private final String runtimeRememberMeKey = UUID.randomUUID().toString();
-
-    @Value("${security.remember-me-key:${SECURITY_REMEMBER_ME_KEY:}}")
-    private String rememberMeKey;
-
     @Value("${server.https-port:443}")
     private int httpsPort;
 
     @Value("${server.http-port:80}")
     private int httpPort;
 
-    private String effectiveRememberMeKey() {
-        return ConfigValueGuards.isMissing(rememberMeKey) ? runtimeRememberMeKey : rememberMeKey.trim();
-    }
-
     @Bean
     @Order(Ordered.HIGHEST_PRECEDENCE + 20)
     @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
     SecurityFilterChain adminSecurity(HttpSecurity http,
                                       AdminDetailsServiceImpl adminDetailsService,
-                                      AdminTokenGuardInterceptor adminTokenGuardInterceptor) throws Exception {
+                                      AdminTokenGuardInterceptor adminTokenGuardInterceptor,
+                                      AppSecurityConfig appSecurity) throws Exception {
         var handler = new CsrfTokenRequestAttributeHandler();
         handler.setCsrfRequestAttributeName("_csrf");
 
@@ -86,10 +76,7 @@ public class CustomSecurityConfig {
                         // All other requests under the admin matcher must have ADMIN role
                         .anyRequest().hasRole("ADMIN")
                 )
-                .rememberMe(rem -> rem
-                        .key(effectiveRememberMeKey())
-                        .tokenValiditySeconds(24 * 60 * 60)
-                        .alwaysRemember(true))
+                .rememberMe(rem -> appSecurity.configureFormRememberMe(rem, adminDetailsService, AnyRequestMatcher.INSTANCE))
                 .logout(logout -> logout
                         .logoutRequestMatcher(new AntPathRequestMatcher("/logout", "POST"))
                         .logoutSuccessUrl("/login?logout")
