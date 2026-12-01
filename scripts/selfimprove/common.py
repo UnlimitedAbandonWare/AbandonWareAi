@@ -259,6 +259,73 @@ def events(output):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
 
 
+def inspect_json_artifact(path, *, jsonl=False):
+    """Inspect a JSON or JSONL artifact without silencing NUL/decode corruption."""
+    path = Path(path)
+    if not path.exists():
+        return {"status": "missing", "path": path.name, "bytes": 0, "nulBytes": 0,
+                "sha256": None, "errorClass": None}
+    raw = path.read_bytes()
+    nul_bytes = raw.count(b"\x00")
+    info = {"status": "ok", "path": path.name, "bytes": len(raw), "nulBytes": nul_bytes,
+            "sha256": digest(raw), "errorClass": None}
+    if nul_bytes:
+        info["status"] = "corrupt"
+        info["errorClass"] = "NulByteCorruption"
+        return info
+    try:
+        text = raw.decode("utf-8" if jsonl else "utf-8-sig")
+        if jsonl:
+            for line in text.splitlines():
+                if line.strip():
+                    json.loads(line)
+        else:
+            json.loads(text)
+    except (UnicodeDecodeError, ValueError) as exc:
+        info["status"] = "corrupt"
+        info["errorClass"] = type(exc).__name__
+    return info
+
+
+def archive_corrupt_artifact(output, path, report):
+    """Preserve corrupt artifact bytes under corrupt-archive before unlinking live path."""
+    path = Path(path)
+    raw = path.read_bytes()
+    expected_sha = digest(raw)
+    stamp = utc().strftime("%Y%m%dT%H%M%SZ")
+    archive_dir = Path(output) / "corrupt-archive"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    archive_path = archive_dir / f"{path.name}.{stamp}-{expected_sha[:12]}.bak"
+    fd, temporary = tempfile.mkstemp(prefix=archive_path.name + ".", suffix=".tmp", dir=archive_dir)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, archive_path)
+    except BaseException:
+        if Path(temporary).exists():
+            Path(temporary).unlink()
+        raise
+    if digest(archive_path.read_bytes()) != expected_sha:
+        raise ValueError("corrupt-archive-hash-mismatch")
+    receipt = {
+        "schema": "awx.selfimprove.corrupt-archive.v1",
+        "archivedAtUtc": utc().isoformat(),
+        "artifact": path.name,
+        "archiveFile": archive_path.name,
+        "bytes": len(raw),
+        "nulBytes": report.get("nulBytes", raw.count(b"\x00")),
+        "sha256": expected_sha,
+        "errorClass": report.get("errorClass") or "CorruptArtifact",
+    }
+    receipts_path = archive_dir / "receipts.jsonl"
+    prior = receipts_path.read_text(encoding="utf-8") if receipts_path.exists() else ""
+    write_text(receipts_path, prior + json.dumps(receipt, ensure_ascii=False) + "\n")
+    path.unlink()
+    return receipt
+
+
 @contextmanager
 def output_lock(output, name="analysis.lock"):
     """Nonblocking OS lock; process death releases it without stealing a lease."""

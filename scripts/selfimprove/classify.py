@@ -4,6 +4,8 @@ import json
 import re
 from .common import digest, read_json, write_json, write_text
 
+HTTP_FAILURE_CODES = (401, 403, 429)
+
 RULES = [
     ("ENC_PS51_PIPE", r"(?:powershell|ps5[.]?1).{0,100}(?:pipe|encoding|한글|깨짐)|pipe.{0,80}cp949"),
     ("WRAPPER_RELPATH_EXIT1", r"(?:wrapper|relative_to|relpath).{0,200}(?:exit|ValueError|relative)|tests? (?:passed|통과).{0,80}exit.?1"),
@@ -18,7 +20,10 @@ RULES = [
     ("CLI_CONTRACT_FAIL", r"unrecognized arguments?|invalid choice|expected one argument|unexpected keyword argument"),
     ("IO_PATH_FAIL", r"FileNotFoundError|No such file|cannot find (?:path|file)|can't open file|path-outside-root"),
     ("TOOL_TRANSPORT_FAIL", r"Browser is not available|HTTP.?400|tool.{0,80}(?:unavailable|not found)|MCP.{0,80}(?:failed|error)"),
-    ("PROVIDER_AUTH_FAIL", r"\b(?:401|403|429)\b|missing.api.key|rate.limit|unauthorized"),
+    ("PROVIDER_AUTH_FAIL",
+     r"\bHTTP(?:/[0-9]+(?:\.[0-9]+)?)?(?:[ \t]+(?:status(?:[ \t]+code)?|error))?"
+     r"(?:[ \t]*[:=][ \t]*|[ \t]+)(?:401|403|429)\b(?!\.[0-9])"
+     r"|\b(?:401|403|429)[ \t]+Client Error\b|missing.api.key|rate.limit|unauthorized"),
     ("BACKEND_UNAVAILABLE", r"backend_unavailable|ConnectionRefusedError|ECONNREFUSED"),
     ("VERIFICATION_FAIL", r"AssertionError|FAILED \(failures|BUILD FAILED|pytest.{0,40}failed|verificationExitCode.{0,8}[1-9]"),
     ("COMMAND_TIMEOUT", r"timed? out|TimeoutError|timeout.?expired"),
@@ -46,13 +51,21 @@ def failure_text(text):
             return ""  # Successful nested results are not the failed boundary.
         for key in ("firstBlockingRule","reasonCode","reason"):
             reason = data.get(key)
+            if (type(reason) is int and reason in HTTP_FAILURE_CODES
+                    or isinstance(reason, str) and re.fullmatch(r"(?:http_)?(?:401|403|429)", reason, re.I)):
+                return f"HTTP {str(reason)[-3:]}"
             if isinstance(reason,str) and re.fullmatch(r"[A-Za-z0-9_.:-]+",reason):
                 # A controlled boundary code is authoritative even when unknown.
                 # Explanatory output must not turn it into a different failure.
                 return reason
         fields = ("firstBlockingRule","reasonCode","reason","error","message","stderr","output","stdout")
         selected = [data[key] for key in fields if key in data and data[key]]
-        text = "\n".join(failure_text(value if isinstance(value,str) else json.dumps(value)) for value in selected)
+        parts = [failure_text(value if isinstance(value,str) else json.dumps(value)) for value in selected]
+        for key in ("httpStatus", "http_status"):
+            value = data.get(key)
+            if (type(value) is int or isinstance(value, str)) and str(value) in {"401", "403", "429"}:
+                parts.append(f"HTTP {value}")
+        text = "\n".join(parts)
     exceptions = re.findall(r"^[A-Za-z_][\w.]*(?:Error|Exception):[^\r\n]*",text,re.M)
     if exceptions:
         return exceptions[-1]

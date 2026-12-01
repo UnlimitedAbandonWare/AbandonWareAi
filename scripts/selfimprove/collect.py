@@ -6,7 +6,8 @@ import re
 import shlex
 import time
 from .classify import classify
-from .common import digest, events, read_json, utc, write_json, write_text
+from .common import (archive_corrupt_artifact, digest, events, inspect_json_artifact,
+                     read_json, utc, write_json, write_text)
 
 MAX_LINE = 8*1024*1024
 SCRIPT = re.compile(r"(?:scripts[\\/][\w.\\/-]+\.(?:py|ps1)|[\w.-]+\.(?:bat|cmd))", re.I)
@@ -109,6 +110,13 @@ def extract(rec, source, line):
 def collect(root, sessions, output, days=7, now=None, max_seconds=45):
     now = utc(now)
     since = now-timedelta(days=days)
+    recovered_corrupt = []
+    for name, is_jsonl in (("cursor.json", False), ("events.jsonl", True),
+                           ("observations.json", False), ("collect.json", False)):
+        target = output / name
+        report = inspect_json_artifact(target, jsonl=is_jsonl)
+        if report["status"] == "corrupt":
+            recovered_corrupt.append(archive_corrupt_artifact(output, target, report))
     cursor = read_json(output/"cursor.json", {"files":{}})
     rows = {row["id"]:row for row in events(output) if since <= utc(row["ts"]) <= now}
     if cursor.get("schema") != 7:
@@ -195,6 +203,8 @@ def collect(root, sessions, output, days=7, now=None, max_seconds=45):
               "malformed":malformed,"oversized":oversized,"unreadable":unreadable,"llm_calls":0,
               "window_start":since.isoformat(),"window_end":now.isoformat(),
               "observed_sessions":len(observed),"elapsed_ms":int((time.monotonic()-started)*1000)}
+    if recovered_corrupt:
+        result["recoveredCorrupt"] = recovered_corrupt
     write_json(output/"collect.json", result)
     return result
 

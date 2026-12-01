@@ -159,3 +159,136 @@ def prescribe(root, rows, output, top=5, llm_calls=0, feedback=None):
         "counts": {s: queue_states.count(s) for s in sorted(set(queue_states))}}
     write_json(output/"prescribe.json",result)
     return result
+
+
+ALLOWED_CANDIDATE_KINDS = ("shared_memory_note", "skill_health_advisory", "fluid_parameter")
+FORBIDDEN_TARGET_PREFIXES = ("source_edit", "provider_model", "fixed_core", "cost_policy", "lease_release", "git_")
+FLUID_BRIEF_PROFILES = ("compact", "standard")
+
+
+def _validate_fluid_proposal(proposal):
+    if not isinstance(proposal, dict) or not proposal:
+        return False, "empty_or_non_dict"
+    allowed_keys = {"readyBatchLimit", "briefProfile", "contextWeights"}
+    unknown = set(proposal) - allowed_keys
+    if unknown:
+        return False, "unknown_fluid_key:" + ",".join(sorted(unknown))
+    if "readyBatchLimit" in proposal:
+        val = proposal["readyBatchLimit"]
+        if type(val) is not int or not (1 <= val <= 20):
+            return False, "readyBatchLimit_out_of_bounds"
+    if "briefProfile" in proposal:
+        if proposal["briefProfile"] not in FLUID_BRIEF_PROFILES:
+            return False, "briefProfile_invalid"
+    if "contextWeights" in proposal:
+        cw = proposal["contextWeights"]
+        if not isinstance(cw, dict) or not cw:
+            return False, "contextWeights_invalid"
+        for k, v in cw.items():
+            if not isinstance(k, str) or type(v) is not int or not (0 <= v <= 100):
+                return False, "contextWeights_entry_invalid"
+        if sum(cw.values()) != 100:
+            return False, "contextWeights_sum_must_equal_100"
+    return True, ""
+
+
+def compile_signal_candidates(proposals, measurement=None, output=None, *, existing_trials=None, expires_at_utc=None, max_candidates=5):
+    """Compile validated signal-backed proposals into bounded, deduplicated candidates."""
+    cap = max(1, min(5, int(max_candidates)))
+    active_targets = set(existing_trials or ())
+    meas_verdict = (measurement or {}).get("verdict") if isinstance(measurement, dict) else None
+    meas_breaches = list((measurement or {}).get("guardBreaches") or []) if isinstance(measurement, dict) else []
+    by_target_hash = {}
+    contradicted_targets = set()
+    rejected = []
+    valid_items = []
+
+    for idx, raw in enumerate(list(proposals or [])):
+        if not isinstance(raw, dict):
+            rejected.append({"index": idx, "reason": "invalid_record"})
+            continue
+        target_id = str(raw.get("targetId") or "").strip()
+        kind = str(raw.get("kind") or "").strip()
+        if not target_id or any(target_id.startswith(p) for p in FORBIDDEN_TARGET_PREFIXES) or kind not in ALLOWED_CANDIDATE_KINDS:
+            rejected.append({"index": idx, "targetId": target_id, "kind": kind, "reason": "forbidden_target_or_kind"})
+            continue
+        if kind == "fluid_parameter":
+            ok_fluid, fluid_reason = _validate_fluid_proposal(raw.get("proposal"))
+            if not ok_fluid:
+                rejected.append({"index": idx, "targetId": target_id, "reason": fluid_reason})
+                continue
+        evidence_ids = sorted({str(x).strip() for x in (raw.get("evidenceIds") or []) if str(x).strip()})
+        sessions = {str(x).strip() for x in (raw.get("sessionIds") or []) if str(x).strip()}
+        explicit_corr = bool(raw.get("explicitCorrection"))
+        if len(evidence_ids) < 1 or (not explicit_corr and (len(evidence_ids) < 3 or len(sessions) < 2)):
+            rejected.append({"index": idx, "targetId": target_id, "reason": "insufficient_evidence"})
+            continue
+        if not raw.get("controlHash") or not raw.get("canaryHash") or raw.get("beforeRevision") is None:
+            rejected.append({"index": idx, "targetId": target_id, "reason": "missing_revision_or_hashes"})
+            continue
+        prop_hash = digest(json.dumps(raw.get("proposal"), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        prev_hash = by_target_hash.get(target_id)
+        if prev_hash is not None and prev_hash != prop_hash:
+            contradicted_targets.add(target_id)
+            rejected.append({"index": idx, "targetId": target_id, "reason": "contradictory_duplicate_target"})
+            continue
+        if prev_hash == prop_hash:
+            rejected.append({"index": idx, "targetId": target_id, "reason": "duplicate_proposal"})
+            continue
+        by_target_hash[target_id] = prop_hash
+        valid_items.append((raw, target_id, kind, prop_hash, evidence_ids, explicit_corr))
+
+    candidates = []
+    seen_targets = set()
+    for raw, target_id, kind, prop_hash, evidence_ids, explicit_corr in valid_items:
+        if target_id in contradicted_targets or target_id in seen_targets:
+            rejected.append({"targetId": target_id, "reason": "contradictory_or_duplicate_target"})
+            continue
+        if target_id in active_targets:
+            rejected.append({"targetId": target_id, "reason": "active_trial_exists"})
+            continue
+        seen_targets.add(target_id)
+        cid_payload = {
+            "targetId": target_id,
+            "kind": kind,
+            "beforeRevision": raw["beforeRevision"],
+            "proposal": raw.get("proposal"),
+            "evidenceIds": evidence_ids,
+        }
+        cid = digest(json.dumps(cid_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))[:24]
+        activation_ready = bool((not explicit_corr) and meas_verdict == "IMPROVED" and not meas_breaches)
+        candidates.append({
+            "schemaVersion": "awx.selfimprove-candidate.v1",
+            "candidateId": cid,
+            "targetId": target_id,
+            "kind": kind,
+            "beforeRevision": raw["beforeRevision"],
+            "proposal": raw.get("proposal"),
+            "proposalHash": prop_hash,
+            "evidenceIds": evidence_ids[:16],
+            "controlHash": str(raw["controlHash"]),
+            "canaryHash": str(raw["canaryHash"]),
+            "primaryMetric": str(raw.get("primaryMetric") or "completion_rate"),
+            "expiresAtUtc": str(raw.get("expiresAtUtc") or expires_at_utc or ""),
+            "rollbackRevision": raw.get("rollbackRevision", raw["beforeRevision"]),
+            "reviewOnly": bool(explicit_corr and not activation_ready),
+            "activationReady": activation_ready,
+            "score": float(raw.get("score") or 0.0),
+        })
+
+    candidates.sort(key=lambda c: (-c["score"], c["targetId"], c["candidateId"]))
+    if len(candidates) > cap:
+        for extra in candidates[cap:]:
+            rejected.append({"targetId": extra["targetId"], "candidateId": extra["candidateId"], "reason": "max_candidates_cap"})
+        candidates = candidates[:cap]
+    result = {
+        "schemaVersion": "awx.selfimprove-candidates.v1",
+        "compiledCount": len(candidates),
+        "rejectedCount": len(rejected),
+        "candidates": candidates,
+        "rejected": rejected[:50],
+        "source_edits": 0,
+    }
+    if output is not None:
+        write_json(output / "candidates.json", result)
+    return result

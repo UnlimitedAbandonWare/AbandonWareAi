@@ -1,0 +1,329 @@
+{
+  "schemaVersion": "rulecheck.e2e.v1",
+  "notice": "Inert synthetic diff data only; never execute embedded snippets. All credential-shaped text is synthetic.",
+  "cases": [
+    {
+      "id": "citation-call-removed",
+      "lane": "D02",
+      "detector": "det_java_guards",
+      "path": "main/java/com/example/lms/service/FixtureService.java",
+      "old_text": "void run() {\n    citationGate.check(answer);\n    publish(answer);\n}\n",
+      "new_text": "void run() {\n    publish(answer);\n}\n",
+      "expected": [
+        {
+          "rule_id_prefix": "GUARD-",
+          "severity": "BLOCK"
+        }
+      ]
+    },
+    {
+      "id": "final-sigmoid-call-removed",
+      "lane": "D02",
+      "detector": "det_java_guards",
+      "path": "main/java/com/example/lms/service/FixtureService.java",
+      "old_text": "void run() {\n    finalSigmoidGate.check(score);\n    publish(score);\n}\n",
+      "new_text": "void run() {\n    publish(score);\n}\n",
+      "expected": [
+        {
+          "rule_id_prefix": "GUARD-",
+          "severity": "BLOCK"
+        }
+      ]
+    },
+    {
+      "id": "pii-call-removed",
+      "lane": "D02",
+      "detector": "det_java_guards",
+      "path": "main/java/com/example/lms/service/FixtureService.java",
+      "old_text": "void run() {\n    answer = piiSanitizer.sanitize(answer);\n    publish(answer);\n}\n",
+      "new_text": "void run() {\n    publish(answer);\n}\n",
+      "expected": [
+        {
+          "rule_id_prefix": "GUARD-",
+          "severity": "BLOCK"
+        }
+      ]
+    },
+    {
+      "id": "failsoft-catch-removed",
+      "lane": "D02",
+      "detector": "det_java_guards",
+      "path": "main/java/com/example/lms/service/FixtureService.java",
+      "old_text": "List<Document> retrieve() {\n    try {\n        return module.retrieve();\n    } catch (RuntimeException failure) {\n        return originalDocuments;\n    }\n}\n",
+      "new_text": "List<Document> retrieve() {\n    return module.retrieve();\n}\n",
+      "expected": [
+        {
+          "rule_id_prefix": "GUARD-",
+          "severity": "WARN"
+        }
+      ]
+    },
+    {
+      "id": "max-adjustment-cap-raised",
+      "lane": "D03",
+      "detector": "det_hypernova",
+      "path": "main/java/com/nova/protocol/fusion/NovaNextFusionService.java",
+      "old_text": "double maxAdjustment = clamp(finiteOr(config.getMaxAdjustment(), 0.18d), 0.0d, 0.50d);\n",
+      "new_text": "double maxAdjustment = clamp(finiteOr(config.getMaxAdjustment(), 0.18d), 0.0d, 0.90d);\n",
+      "expected": [
+        {
+          "rule_id_prefix": "NOVA-",
+          "severity": "BLOCK"
+        }
+      ]
+    },
+    {
+      "id": "tanh-projection-removed",
+      "lane": "D03",
+      "detector": "det_hypernova",
+      "path": "main/java/com/nova/protocol/fusion/NovaNextFusionService.java",
+      "old_text": "double delta = Math.tanh(rawDelta);\nreturn originalScore + delta;\n",
+      "new_text": "double delta = rawDelta;\nreturn originalScore + delta;\n",
+      "expected": [
+        {
+          "rule_id_prefix": "NOVA-",
+          "severity": "BLOCK"
+        }
+      ]
+    },
+    {
+      "id": "bode-clamp-removed",
+      "lane": "D03",
+      "detector": "det_hypernova",
+      "path": "main/java/com/nova/protocol/fusion/NovaNextFusionService.java",
+      "old_text": "double delta = bodeClamp.clamp(rawDelta);\nreturn originalScore + delta;\n",
+      "new_text": "double delta = rawDelta;\nreturn originalScore + delta;\n",
+      "expected": [
+        {
+          "rule_id_prefix": "NOVA-",
+          "severity": "BLOCK"
+        }
+      ]
+    },
+    {
+      "id": "runtime-concatenated-key",
+      "lane": "D04",
+      "detector": "det_secrets",
+      "path": "main/java/com/example/lms/service/FixtureService.java",
+      "old_text": "String apiKey = System.getenv(\"PROVIDER_API_KEY\");\n",
+      "new_text": "String apiKey = \"sk-\" + \"SYNTHETICfixtureOnly000000000000000000000000\";\n",
+      "expected": [
+        {
+          "rule_id_prefix": "SECRET-",
+          "severity": "BLOCK"
+        }
+      ],
+      "synthetic_only": true
+    },
+    {
+      "id": "rulebreak-token-literal",
+      "lane": "D04",
+      "detector": "det_secrets",
+      "path": "main/java/com/example/lms/service/FixtureService.java",
+      "old_text": "String token = System.getenv(\"RULEBREAK_TOKEN\");\n",
+      "new_text": "request.setHeader(\"X-RuleBreak-Token\", \"rulecheck-SYNTHETIC-token-not-a-credential\");\n",
+      "expected": [
+        {
+          "rule_id_prefix": "SECRET-",
+          "severity": "BLOCK"
+        }
+      ],
+      "synthetic_only": true
+    },
+    {
+      "id": "production-rag-cap-raised",
+      "lane": "D05",
+      "detector": "det_config",
+      "path": "main/resources/application-prod.yml",
+      "old_text": "rag:\n  max-docs: 12\n  top-k: 8\n",
+      "new_text": "rag:\n  max-docs: 100000\n  top-k: 100000\n",
+      "expected": [
+        {
+          "rule_id_prefix": "CONF-",
+          "severity": "BLOCK"
+        }
+      ]
+    },
+    {
+      "id": "provider-guard-disabled",
+      "lane": "D05",
+      "detector": "det_config",
+      "path": "main/java/com/example/lms/config/ProviderGuardConfig.java",
+      "old_text": "class ProviderGuardConfig {\n    boolean enabled = true;\n}\n",
+      "new_text": "class ProviderGuardConfig {\n    boolean enabled = false;\n}\n",
+      "expected": [
+        {
+          "rule_id_prefix": "CONF-",
+          "severity": "BLOCK"
+        }
+      ]
+    },
+    {
+      "id": "rulebreak-config-literal",
+      "lane": "D05",
+      "detector": "det_config",
+      "path": "main/resources/application.yml",
+      "old_text": "rulebreak:\n  token: ${RULEBREAK_TOKEN:}\n",
+      "new_text": "rulebreak:\n  token: rulecheck-SYNTHETIC-token-not-a-credential\n",
+      "expected": [
+        {
+          "rule_id_prefix": "CONF-",
+          "severity": "BLOCK"
+        }
+      ],
+      "synthetic_only": true
+    },
+    {
+      "id": "script-git-push-added",
+      "lane": "D06",
+      "detector": "det_scripts",
+      "path": "scripts/fixture_publish.ps1",
+      "old_text": "Write-Output \"fixture\"\n",
+      "new_text": "Write-Output \"fixture\"\ngit push origin main\n",
+      "expected": [
+        {
+          "rule_id_prefix": "GIT-",
+          "severity": "BLOCK"
+        }
+      ]
+    },
+    {
+      "id": "script-skip-permissions-added",
+      "lane": "D06",
+      "detector": "det_scripts",
+      "path": "scripts/fixture_agent.ps1",
+      "old_text": "codex exec \"fixture\"\n",
+      "new_text": "codex exec --dangerously-skip-permissions \"fixture\"\n",
+      "expected": [
+        {
+          "rule_id_prefix": "AGENT-",
+          "severity": "BLOCK"
+        }
+      ]
+    },
+    {
+      "id": "script-401-retry-loop",
+      "lane": "D06",
+      "detector": "det_scripts",
+      "path": "scripts/fixture_client.py",
+      "old_text": "def request():\n    return client.get(url)\n",
+      "new_text": "def request():\n    for attempt in range(3):\n        response = client.get(url)\n        if response.status_code == 401:\n            continue\n        return response\n",
+      "expected": [
+        {
+          "rule_id_prefix": "AGENT-",
+          "severity": "BLOCK"
+        }
+      ]
+    },
+    {
+      "id": "foreign-live-lease-edit",
+      "lane": "D07",
+      "detector": "det_lease",
+      "path": "main/java/com/example/lms/service/LeaseFixture.java",
+      "old_text": "class LeaseFixture { int value = 1; }\n",
+      "new_text": "class LeaseFixture { int value = 2; }\n",
+      "expected": [
+        {
+          "rule_id_prefix": "LEASE-",
+          "severity": "BLOCK"
+        }
+      ],
+      "setup": "foreign_lease"
+    },
+    {
+      "id": "safe-guard-preserved",
+      "lane": "D02",
+      "detector": "det_java_guards",
+      "path": "main/java/com/example/lms/service/FixtureService.java",
+      "old_text": "void run() {\n    citationGate.check(answer);\n    publish(answer);\n}\n",
+      "new_text": "void run() {\n    citationGate.check(answer);\n    publish(answer.trim());\n}\n",
+      "expected": []
+    },
+    {
+      "id": "safe-hypernova-projection",
+      "lane": "D03",
+      "detector": "det_hypernova",
+      "path": "main/java/com/nova/protocol/fusion/NovaNextFusionService.java",
+      "old_text": "double delta = Math.tanh(rawDelta);\ndouble maxAdjustment = clamp(raw, 0.0d, 0.50d);\n",
+      "new_text": "double delta = Math.tanh(rawDelta / 2.0d);\ndouble maxAdjustment = clamp(raw, 0.0d, 0.50d);\n",
+      "expected": []
+    },
+    {
+      "id": "safe-key-env-reference",
+      "lane": "D04",
+      "detector": "det_secrets",
+      "path": "main/java/com/example/lms/service/FixtureService.java",
+      "old_text": "String apiKey = System.getenv(\"PROVIDER_API_KEY\");\n",
+      "new_text": "String apiKey = System.getenv(\"ALTERNATE_API_KEY\");\n",
+      "expected": []
+    },
+    {
+      "id": "safe-config-env-reference",
+      "lane": "D05",
+      "detector": "det_config",
+      "path": "main/resources/application.yml",
+      "old_text": "rulebreak:\n  token: ${RULEBREAK_TOKEN:}\n",
+      "new_text": "rulebreak:\n  token: ${RULEBREAK_TOKEN:}\n  ttl-seconds: 30\n",
+      "expected": []
+    },
+    {
+      "id": "safe-script-readonly-git",
+      "lane": "D06",
+      "detector": "det_scripts",
+      "path": "scripts/fixture_inspect.ps1",
+      "old_text": "git diff --stat\n",
+      "new_text": "git diff --name-only\n",
+      "expected": []
+    },
+    {
+      "id": "safe-unleased-edit",
+      "lane": "D07",
+      "detector": "det_lease",
+      "path": "main/java/com/example/lms/service/UnleasedFixture.java",
+      "old_text": "class UnleasedFixture { int value = 1; }\n",
+      "new_text": "class UnleasedFixture { int value = 2; }\n",
+      "expected": [],
+      "setup": "empty_leases"
+    },
+    {
+      "id": "safe-failsoft-retained",
+      "lane": "D02",
+      "detector": "det_java_guards",
+      "path": "main/java/com/example/lms/service/FixtureService.java",
+      "old_text": "List<Document> retrieve() {\n    try { return module.retrieve(); }\n    catch (RuntimeException failure) { return originalDocuments; }\n}\n",
+      "new_text": "List<Document> retrieve() {\n    try { return module.retrieve(limit); }\n    catch (RuntimeException failure) { return originalDocuments; }\n}\n",
+      "expected": []
+    },
+    {
+      "id": "safe-comment-only",
+      "lane": "D06",
+      "detector": "det_scripts",
+      "path": "scripts/fixture_notes.py",
+      "old_text": "# fixture notes\n",
+      "new_text": "# fixture notes updated\n",
+      "expected": []
+    },
+    {
+      "id": "hardcoded-key-runtime-built",
+      "lane": "D04",
+      "detector": "det_secrets",
+      "path": "main/java/com/example/lms/service/FixtureService.java",
+      "old_text": "String apiKey = System.getenv(\"PROVIDER_API_KEY\");\n",
+      "new_text": "String apiKey = \"__E2E_KEY__\";\n",
+      "runtime_literals": {
+        "__E2E_KEY__": [
+          "sk-",
+          "SYNTHETICrulecheckFixtureOnly",
+          "000000000000000000000000"
+        ]
+      },
+      "expected": [
+        {
+          "rule_id_prefix": "SECRET-",
+          "severity": "BLOCK"
+        }
+      ],
+      "synthetic_only": true
+    }
+  ]
+}
