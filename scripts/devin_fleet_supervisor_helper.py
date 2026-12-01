@@ -1,0 +1,831 @@
+"""Shared supervision, DAG dependency normalization, progress projection, and capacity helpers."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import tempfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+
+TERMINAL_STATES = frozenset({"DONE", "FAILED", "BLOCKED", "CANCELLED", "SKIPPED"})
+TERMINAL_VERDICTS = frozenset({"PASS", "FAIL", "CANCELLED"})
+ACTIVE_RUN_STATES = frozenset({"SUBMITTING", "PENDING", "DISPATCHING", "RUNNING", "NEEDS_CONFIRM"})
+NON_RETRYABLE_REASONS = ("401", "403", "429", "auth_failed", "rate_limited", "quota")
+DISPATCH_DIR_DEFAULT = Path(r"C:\Users\nninn\grokbot-tools\devin-dispatch")
+AUTO_REINFORCE_SENSORS = Path(r"D:\auto\auto-reinforce\sensors.ps1")
+FREE_MODEL_CEILING = 20
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def utc_after_iso(seconds: int) -> str:
+    delta = timedelta(seconds=max(0, int(seconds)))
+    return (datetime.now(timezone.utc) + delta).isoformat()
+
+
+def _parse_iso(ts: Any) -> datetime | None:
+    raw = str(ts or "").strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def pid_alive(pid: Any) -> bool:
+    """Return True only if pid is an active OS process."""
+    try:
+        num = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if num <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, num)
+        if not handle:
+            return False
+        code = ctypes.c_ulong()
+        try:
+            ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+            return bool(ok and code.value == 259)
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(num, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _string_refs(raw: Any, field: str) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not all(isinstance(x, str) and x.strip() for x in raw):
+        raise ValueError(f"{field} must be a list of non-empty task ids")
+    return [x.strip() for x in raw]
+
+
+def normalize_task_dependencies(task: dict[str, Any]) -> list[str]:
+    """Merge after / dependsOn / depends_on aliases cleanly into canonical after."""
+    merged: list[str] = []
+    for key in ("after", "dependsOn", "depends_on"):
+        if key in task and task.get(key) is not None:
+            for ref in _string_refs(task.get(key), key):
+                if ref not in merged:
+                    merged.append(ref)
+    return merged
+
+
+def _is_repaired_failure(job: dict[str, Any], jobs: dict[str, Any]) -> bool:
+    repairs = job.get("repairs")
+    if not isinstance(repairs, list) or not repairs:
+        return False
+    return any(isinstance(jobs.get(r), dict) and str(jobs[r].get("stage") or "").upper() == "PASS" for r in repairs)
+
+
+def summarize_progress_jobs(jobs: dict[str, Any]) -> dict[str, Any]:
+    """Compute strict separated counts for devin-fleet-progress/v1 jobs."""
+    counts = {
+        "total": 0, "requested": 0, "registered": 0, "ready": 0,
+        "submitting": 0, "pending": 0, "dispatching": 0, "running": 0,
+        "terminal": 0, "done": 0, "failed": 0, "accepted": 0,
+        "failedVerdict": 0, "repaired": 0, "unrepairedFailures": 0,
+        "satisfied": 0, "skipped": 0, "released": 0, "blocked4xx": 0,
+        "solFallbackTotal": 0, "solFallbackPassed": 0, "solFallbackFailed": 0,
+        "solFallbackActive": 0,
+    }
+    for job in (jobs or {}).values():
+        if not isinstance(job, dict):
+            continue
+        counts["total"] += 1
+        counts["requested"] += 1
+        stage = str(job.get("stage") or "").upper()
+        state = str(job.get("state") or "").upper()
+        verdict = str(job.get("verdict") or "").upper()
+        reason = str(job.get("reason") or job.get("blockerReason") or "").lower()
+        is_sol_fb = job.get("executor") == "sol62_fallback" or isinstance(job.get("solFallback"), dict)
+        if is_sol_fb:
+            counts["solFallbackTotal"] += 1
+            if stage == "PASS":
+                counts["solFallbackPassed"] += 1
+            elif stage == "FAIL" or state in {"FAILED", "BLOCKED"}:
+                counts["solFallbackFailed"] += 1
+            elif stage in {"ACTIVE", "REVIEW"}:
+                counts["solFallbackActive"] += 1
+        if job.get("run_id"):
+            counts["registered"] += 1
+        if stage == "READY":
+            counts["ready"] += 1
+        if stage == "SUBMITTING" or state == "SUBMITTING":
+            counts["submitting"] += 1
+        elif state == "PENDING":
+            counts["pending"] += 1
+        elif state == "DISPATCHING":
+            counts["dispatching"] += 1
+        elif state == "RUNNING":
+            counts["running"] += 1
+        if state in TERMINAL_STATES or stage in {"PASS", "FAIL", "SKIPPED", "TERMINAL"}:
+            counts["terminal"] += 1
+        if state == "DONE":
+            counts["done"] += 1
+        elif state in {"FAILED", "BLOCKED"}:
+            counts["failed"] += 1
+        if stage == "PASS" or (not stage and verdict == "PASS"):
+            counts["accepted"] += 1
+            counts["satisfied"] += 1
+        elif stage == "SKIPPED":
+            counts["skipped"] += 1
+            counts["satisfied"] += 1
+        elif stage == "FAIL" or verdict == "FAIL" or state in {"FAILED", "BLOCKED"}:
+            counts["failedVerdict"] += 1
+            if stage == "FAIL" and _is_repaired_failure(job, jobs):
+                counts["repaired"] += 1
+                counts["satisfied"] += 1
+            else:
+                counts["unrepairedFailures"] += 1
+        if job.get("released") is True:
+            counts["released"] += 1
+        if any(tok in reason for tok in NON_RETRYABLE_REASONS):
+            counts["blocked4xx"] += 1
+    return counts
+
+
+def state_signature(jobs: dict[str, Any], status: str) -> str:
+    """Stable hash of job stages, states, run_ids, and verdicts."""
+    rows = []
+    for name in sorted(jobs or {}):
+        job = jobs[name] if isinstance(jobs[name], dict) else {}
+        rows.append([
+            name,
+            job.get("stage"),
+            job.get("state"),
+            job.get("run_id"),
+            job.get("verdict"),
+            job.get("released"),
+        ])
+    raw = json.dumps({"status": status, "rows": rows}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def compute_dynamic_interval(
+    counts: dict[str, Any],
+    jobs: dict[str, Any],
+    status: str,
+    prev_signature: str | None,
+    idle_streak: int,
+    min_sec: int = 60,
+    max_sec: int = 120,
+) -> tuple[int, str, int, str]:
+    """Adjust polling interval dynamically between 60s and 120s based on state changes."""
+    lo = max(1, int(min_sec))
+    hi = max(lo, int(max_sec))
+    sig = state_signature(jobs, status)
+    if prev_signature is not None and sig != prev_signature:
+        return lo, sig, 0, "state_transition"
+    streak = 0 if prev_signature is None else int(idle_streak) + 1
+    if counts.get("ready", 0) > 0 or counts.get("submitting", 0) > 0:
+        return lo, sig, streak, "ready_or_submitting"
+    if counts.get("running", 0) > 0:
+        step = min(hi, lo + 30) if streak >= 3 else lo
+        return step, sig, streak, "active_workers"
+    if counts.get("pending", 0) > 0 or counts.get("dispatching", 0) > 0:
+        if streak >= 3:
+            return hi, sig, streak, "stable_queue_wait_max"
+        if streak >= 1:
+            return min(hi, lo + 30), sig, streak, "stable_queue_wait_mid"
+    return lo, sig, streak, "initial_monitor"
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=True, indent=2)
+            fh.write("\n")
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def supervisor_state_path(manifest_path: Path) -> Path:
+    return manifest_path.with_name(f"{manifest_path.stem}.supervisor.state.json")
+
+
+def find_supervisor_state_file(manifest_path: Path) -> Path:
+    canonical = manifest_path.with_name(manifest_path.name + ".supervisor") / "state.json"
+    if canonical.exists():
+        return canonical
+    stem = manifest_path.name.replace(".fleet-progress.json", "")
+    nested = manifest_path.parent / stem / "supervisor" / "state.json"
+    if nested.exists():
+        return nested
+    dot_nested = manifest_path.parent / stem / ".supervisor" / "state.json"
+    if dot_nested.exists():
+        return dot_nested
+    sib = manifest_path.with_name(f"{stem}.supervisor.json")
+    return canonical if canonical.parent.exists() else (nested if nested.exists() else (sib if sib.exists() else canonical))
+
+
+def read_supervisor_state(supervisor_path: Path) -> dict[str, Any]:
+    """Read supervisor state and check live PID + heartbeat freshness."""
+    if not supervisor_path.exists():
+        return {"exists": False, "pidAlive": False, "stale": False, "path": str(supervisor_path)}
+    try:
+        doc = json.loads(supervisor_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {"exists": True, "corrupt": True, "pidAlive": False, "stale": True, "path": str(supervisor_path)}
+    if not isinstance(doc, dict):
+        return {"exists": True, "corrupt": True, "pidAlive": False, "stale": True, "path": str(supervisor_path)}
+    alive = pid_alive(doc.get("pid"))
+    hb = _parse_iso(doc.get("lastHeartbeatUtc") or doc.get("observedAt"))
+    try:
+        interval = max(60, int(float(doc.get("intervalSec") or 60)))
+    except (TypeError, ValueError, OverflowError):
+        interval = 60
+    age_sec = int((datetime.now(timezone.utc) - hb).total_seconds()) if hb else None
+    is_running = str(doc.get("status") or "").upper() == "RUNNING"
+    stale = bool(is_running and (not alive or (age_sec is not None and age_sec > max(interval * 3, 420))))
+    out = dict(doc)
+    out.update({"exists": True, "path": str(supervisor_path), "pidAlive": alive, "ageSec": age_sec, "stale": stale})
+    return out
+
+
+def write_supervisor_heartbeat(
+    supervisor_path: Path,
+    *,
+    manifest_path: str,
+    status: str,
+    cycle: int,
+    interval_sec: int,
+    counts: dict[str, Any],
+    idle_streak: int,
+    wait_reason: str,
+    next_action: str,
+    state_hash: str,
+    owner_generation: int = 1,
+    last_progress_utc: str | None = None,
+    sol_verification: dict[str, Any] | None = None,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Atomically write supervisor schedule and heartbeat state."""
+    now = utc_now_iso()
+    payload: dict[str, Any] = {
+        "schemaVersion": "awx.fleet-supervisor.v1",
+        "manifest": manifest_path,
+        "status": status,
+        "pid": os.getpid(),
+        "ownerGeneration": int(owner_generation or 1),
+        "cycle": int(cycle),
+        "observedAt": now,
+        "lastHeartbeatUtc": now,
+        "lastProgressAtUtc": last_progress_utc or now,
+        "intervalSec": int(interval_sec),
+        "nextCheckAtUtc": utc_after_iso(interval_sec) if status == "CONTINUE" or status == "RUNNING" else None,
+        "stateHash": state_hash,
+        "idleStreak": int(idle_streak),
+        "waitReason": wait_reason,
+        "nextAction": next_action,
+        "counts": counts,
+    }
+    if sol_verification is not None:
+        payload["solVerification"] = sol_verification
+    if extra:
+        payload.update(extra)
+    _atomic_write_json(supervisor_path, payload)
+    return payload
+
+
+def resolve_progress_status(doc: dict[str, Any], jobs_ready: bool, stages: set[str]) -> str:
+    """Compute canonical manifest readiness status shared by progress.report and supervisor digest."""
+    rec_status = doc.get("recoveryStatus", "active")
+    review_gaps = doc.get("reviewReceiptGaps") if isinstance(doc.get("reviewReceiptGaps"), list) else []
+    sol_ver = doc.get("solVerification") if isinstance(doc.get("solVerification"), dict) else None
+    sol_review = doc.get("solReview") if isinstance(doc.get("solReview"), dict) else None
+    sol_stage = str((sol_review or {}).get("stage") or "READY")
+    sol_pending = bool(doc.get("solReviewTask") or sol_review is not None or sol_ver is not None)
+    sol_passed = bool(sol_review and sol_stage == "PASS") and (bool(sol_ver.get("ok")) if sol_ver is not None else True)
+    if rec_status != "active":
+        return "HOLD"
+    if jobs_ready:
+        if review_gaps or sol_stage.startswith(("HOLD", "STOP")) or (sol_ver is not None and not bool(sol_ver.get("ok"))):
+            return "HOLD"
+        if sol_pending and not sol_passed:
+            return "CONTINUE"
+        return "READY_FOR_REVIEW"
+    alternate_waiting = any((job.get("nativeRateLimitReview") or {}).get("state") in {"NATIVE_WAIT", "NATIVE_ACTIVE"}
+                            for job in (doc.get("jobs") or {}).values() if isinstance(job, dict))
+    sol_fb_ready = bool((doc.get("solFallbackPolicy") or {}).get("enabled")) and ("READY" in stages)
+    if (doc.get("awaitingFirstTick") or doc.get("budgetYielded") or alternate_waiting or sol_fb_ready
+            or bool(stages & {"ACTIVE", "SUBMITTING", "CLAIM_WAIT", "RELEASE_PENDING", "UNOBSERVED"})):
+        return "CONTINUE"
+    return "HOLD"
+
+
+def project_progress_manifest_digest(manifest_path: Path, supervisor_path: Path | None = None) -> dict[str, Any]:
+    """Return canonical digest for a devin-fleet-progress/v1 manifest."""
+    if not manifest_path.exists():
+        return {"ok": False, "reason": "manifest_not_found", "manifest": str(manifest_path)}
+    doc = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    jobs = doc.get("jobs") if isinstance(doc.get("jobs"), dict) else {}
+    counts = summarize_progress_jobs(jobs)
+    sup_file = supervisor_path or find_supervisor_state_file(manifest_path)
+    sup = read_supervisor_state(sup_file)
+    stages = {str(j.get("stage") or "").upper() for j in jobs.values() if isinstance(j, dict) and j.get("stage")}
+    ready_done = (counts["total"] > 0 and counts["accepted"] > 0
+                  and counts.get("satisfied", counts["accepted"]) == counts["total"]
+                  and counts.get("unrepairedFailures", counts["failedVerdict"]) == 0)
+    status = resolve_progress_status(doc, ready_done, stages)
+    rows = []
+    for name in sorted(jobs):
+        j = jobs[name] if isinstance(jobs[name], dict) else {}
+        rows.append({
+            "id": name,
+            "stage": j.get("stage"),
+            "state": j.get("state"),
+            "run_id": j.get("run_id"),
+            "verdict": j.get("verdict"),
+            "released": j.get("released"),
+            "attempts": j.get("attempts", 0),
+            "nativeRateLimitReview": j.get("nativeRateLimitReview"),
+        })
+    return {
+        "ok": True,
+        "schema": doc.get("schema", "devin-fleet-progress/v1"),
+        "manifest": str(manifest_path),
+        "plan": doc.get("plan"),
+        "executionOwner": doc.get("executionOwner"),
+        "recoveryStatus": doc.get("recoveryStatus", "active"),
+        "status": status,
+        "counts": counts,
+        "supervisor": sup,
+        "solReview": doc.get("solReview"),
+        "solVerification": doc.get("solVerification"),
+        "devinRecoveryState": doc.get("devinRecoveryState"),
+        "solFallbackPolicy": doc.get("solFallbackPolicy"),
+        "finalization": doc.get("finalization"),
+        "jobs": rows,
+    }
+
+
+def find_active_workspace_fleets(root: Path, stale_after_sec: int = 21600) -> list[dict[str, Any]]:
+    """Find active non-terminal .fleet-progress.json workflows in the workspace."""
+    fleet_dir = root / "data" / "agent-handoff" / "devin-fleet"
+    if not fleet_dir.is_dir():
+        return []
+    now = datetime.now(timezone.utc)
+    found: list[dict[str, Any]] = []
+    for mf in sorted(fleet_dir.glob("*.fleet-progress.json")):
+        try:
+            age = (now - datetime.fromtimestamp(mf.stat().st_mtime, tz=timezone.utc)).total_seconds()
+            if age > stale_after_sec:
+                continue
+            digest = project_progress_manifest_digest(mf)
+        except (OSError, ValueError):
+            continue
+        if not digest.get("ok"):
+            continue
+        if str(digest.get("recoveryStatus") or "").lower() in {"paused", "stopped", "cancelled", "completed"}:
+            continue
+        c = digest["counts"]
+        pending_workers = max(c["total"] - c["accepted"] - c.get("repaired", 0) - c.get("skipped", 0), 0)
+        blocked_only = pending_workers > 0 and c["blocked4xx"] >= pending_workers and c["running"] == 0
+        if digest.get("status") == "CONTINUE" and not blocked_only:
+            found.append(digest)
+    return found
+
+
+def _json_object_file(path: Path) -> dict[str, Any]:
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
+    except (OSError, ValueError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def _as_int(value: Any, default: int | None = None) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def canonical_free_ceiling(cfg: dict[str, Any]) -> int:
+    """Configured managed Free ceiling with the dispatcher's hard ceiling of 20."""
+    cap = _as_int(cfg.get("freeMaxConcurrent"), 3)
+    return max(1, min(FREE_MODEL_CEILING, int(cap)))
+
+
+def admission_deadline_status(entry: Any, checked_at: datetime, scope: str) -> dict[str, Any]:
+    """Project one canonical account/model cooldown entry at a specific instant."""
+    if entry is None:
+        return {"state": f"no_{scope}_deadline"}
+    if not isinstance(entry, dict):
+        return {"state": "unknown", "reason": f"invalid_{scope}_record"}
+    stamp = entry.get("cooldownUntilUtc")
+    if not stamp:
+        return {"state": f"no_{scope}_deadline"}
+    try:
+        due = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+        if due.tzinfo is None:
+            raise ValueError("timezone-missing")
+    except (TypeError, ValueError):
+        return {"state": "unknown", "reason": f"invalid_{scope}_deadline"}
+    moment = checked_at if checked_at.tzinfo is not None else checked_at.replace(tzinfo=timezone.utc)
+    if due > moment:
+        state = f"{scope}_cooldown_wait"
+    elif str(entry.get("recoveredUntilUtc") or "") == str(stamp):
+        state = f"{scope}_recovery_confirmed"
+    else:
+        state = f"{scope}_recovery_unconfirmed"
+    return {"state": state, "dueUtc": due.isoformat(), "checkedAtUtc": moment.isoformat()}
+
+
+def canonical_admission_status(snapshot: dict[str, Any], checked_at: datetime, models=()) -> dict[str, Any]:
+    """Read cooldown plus additive recovery/ramp fields without recalculating admission."""
+    if not isinstance(snapshot, dict) or snapshot.get("scopeVersion") != 1:
+        return {"state": "unknown", "reason": "unsupported_snapshot"}
+    account = admission_deadline_status(snapshot.get("account"), checked_at, "account")
+    model_gates = snapshot.get("models")
+    if models and isinstance(model_gates, dict):
+        account["models"] = {
+            model: admission_deadline_status(model_gates.get(model), checked_at, "model") for model in models
+        }
+    recovery = snapshot.get("recovery")
+    ramp = snapshot.get("ramp")
+    account["recovery"] = dict(recovery) if isinstance(recovery, dict) else {"probePending": False}
+    account["ramp"] = dict(ramp) if isinstance(ramp, dict) else None
+    account["stateUnconfirmed"] = bool(snapshot.get("stateUnconfirmed"))
+    account["authHold"] = bool(snapshot.get("authHold"))
+    return account
+
+
+def read_live_dispatcher_capacity(dispatch_dir: Path | None = None, model: str = "swe-2-1-max") -> dict[str, Any]:
+    """Read canonical cooldown/ramp admission capacity; the dispatcher owns cap math."""
+    base = Path(dispatch_dir) if dispatch_dir else DISPATCH_DIR_DEFAULT
+    cd_path = base / "ratelimit-cooldown.json"
+    cfg = _json_object_file(base / "dispatch.config.json")
+    cd = _json_object_file(cd_path)
+    ceiling = canonical_free_ceiling(cfg)
+    now = datetime.now(timezone.utc)
+    admission = canonical_admission_status(cd, now, (model,)) if cd else {
+        "state": "unknown", "reason": "snapshot_unavailable", "recovery": {"probePending": False},
+        "ramp": None, "stateUnconfirmed": True, "authHold": False,
+    }
+    states = [str(admission.get("state") or "")]
+    model_status = (admission.get("models") or {}).get(model) if isinstance(admission.get("models"), dict) else {}
+    states.append(str((model_status or {}).get("state") or ""))
+    recovery = admission.get("recovery") if isinstance(admission.get("recovery"), dict) else {}
+    ramp = admission.get("ramp") if isinstance(admission.get("ramp"), dict) else {}
+    ramp_cap = _as_int(ramp.get("cap")) if ramp else None
+    if admission.get("stateUnconfirmed") or admission.get("reason") in {"snapshot_unavailable", "unsupported_snapshot"}:
+        eff_cap, reason = 0, "state_unconfirmed"
+    elif admission.get("authHold"):
+        eff_cap, reason = 0, "auth_hold"
+    elif any(state.endswith("cooldown_wait") for state in states):
+        eff_cap = 0
+        reason = "account_cooldown_wait" if states[0].endswith("cooldown_wait") else "model_cooldown_wait"
+    elif bool(recovery.get("probePending")) or any(state.endswith("recovery_unconfirmed") for state in states):
+        eff_cap, reason = 0, "free_recovery_wait"
+    elif ramp_cap is not None:
+        eff_cap, reason = max(0, min(ceiling, ramp_cap)), "canonical_ramp"
+    else:
+        eff_cap, reason = ceiling, "configured_ceiling"
+    outcomes = cd.get("recentModelOutcomes") if isinstance(cd.get("recentModelOutcomes"), dict) else {}
+    sample = outcomes.get(model) if isinstance(outcomes.get(model), dict) else {}
+    rl = cfg.get("rateLimitOptimization") if isinstance(cfg.get("rateLimitOptimization"), dict) else {}
+    latency_base = rl.get("freeHealthyLatencyBaseSec") or cfg.get("freeHealthyLatencyBaseSec") or 1500.0
+    return {
+        "model": model,
+        "ceiling": FREE_MODEL_CEILING,
+        "configuredCap": ceiling,
+        "effectiveModelCap": eff_cap,
+        "cap": eff_cap,
+        "freeHealthyLatencyBaseSec": float(latency_base),
+        "finished": int(sample.get("finished") or 0),
+        "passed": int(sample.get("passed") or 0),
+        "limited": int(sample.get("limited") or 0),
+        "reason": reason,
+        "source": str(cd_path),
+        "admissionState": admission.get("state"),
+        "modelAdmissionState": (model_status or {}).get("state"),
+        "admission": admission,
+        "active": bool(cd.get("active")),
+        "cooldownUntilUtc": cd.get("cooldownUntilUtc"),
+        "globalActive": bool(cd.get("globalActive")),
+        "rateEpoch": cd.get("rateEpoch"),
+        "recovery": dict(recovery),
+        "ramp": dict(ramp) if ramp else None,
+        "stateUnconfirmed": bool(admission.get("stateUnconfirmed")),
+    }
+
+
+def format_active_fleet_block_reason(fleets: list[dict[str, Any]]) -> str:
+    """Format concise Stop-gate reason listing active non-terminal workspaces fleets."""
+    parts = []
+    for f in fleets[:3]:
+        c = f.get("counts") or {}
+        sup = f.get("supervisor") or {}
+        parts.append(
+            f"{Path(str(f.get('manifest'))).name}(run={c.get('running', 0)},pend={c.get('pending', 0)},"
+            f"ready={c.get('ready', 0)},acc={c.get('accepted', 0)}/{c.get('total', 0)},supAlive={sup.get('pidAlive')})"
+        )
+    return (
+        "Completion gate CONTINUE: active devin-fleet work remains -> "
+        + "; ".join(parts)
+        + ". Advance ready DAG waves, poll 60-120s, and complete SOL 6.2 verification + finalize before exiting."
+    )
+
+
+def _verify_chat_ok(verify: Any) -> bool:
+    if not isinstance(verify, dict):
+        return False
+    st = str(verify.get("status") or "").lower()
+    if st in {"missing_script", "skipped", "fail", "failed", "error", "hold", "blocked", "queued"}:
+        return False
+    if "ok" in verify and not bool(verify.get("ok")):
+        return False
+    return verify.get("exit") == 0
+
+
+def finalize_progress_manifest(
+    manifest_path: Path,
+    *,
+    verify_chat: bool = False,
+    verify_target: str = "main",
+    dry_run: bool = False,
+    rollup: bool = False,
+    sol_digest: str | None = None,
+    packet_out: str | None = None,
+    devin_sub: str | None = None,
+    repo_root: Path | None = None,
+    orch_mod: Any = None,
+) -> tuple[int, dict[str, Any]]:
+    """Finalize a devin-fleet-progress/v1 manifest cleanly with rollup, SOL, and acceptance gating."""
+    m_path = Path(manifest_path).resolve()
+    if not m_path.is_file():
+        return 1, {"ok": False, "reason": "manifest_not_found"}
+    root = repo_root or Path(__file__).resolve().parents[1]
+    digest = project_progress_manifest_digest(m_path)
+    doc = json.loads(m_path.read_text(encoding="utf-8-sig"))
+    jobs = doc.get("jobs") if isinstance(doc.get("jobs"), dict) else {}
+    counts = digest["counts"]
+    rec_active = doc.get("recoveryStatus", "active") == "active"
+    all_terminal = counts["total"] > 0 and counts["terminal"] == counts["total"]
+    all_accepted = (counts["total"] > 0 and counts["accepted"] > 0
+                    and counts.get("satisfied", counts["accepted"]) == counts["total"]
+                    and counts.get("unrepairedFailures", counts["failedVerdict"]) == 0)
+    gaps = doc.get("reviewReceiptGaps") if isinstance(doc.get("reviewReceiptGaps"), list) else []
+    receipts_ok = len(gaps) == 0
+    sol_ver = doc.get("solVerification") if isinstance(doc.get("solVerification"), dict) else None
+    sol_review = doc.get("solReview") if isinstance(doc.get("solReview"), dict) else None
+    sol_ok = bool(sol_review and sol_review.get("stage") == "PASS")
+    if sol_ver is not None and not bool(sol_ver.get("ok")):
+        sol_ok = False
+    edit_workers = [{"worker": k, **v} for k, v in jobs.items() if isinstance(v, dict) and v.get("access") == "edit"]
+    still_open = [w["worker"] for w in edit_workers if not w.get("released")]
+    verify = {"status": "skipped", "reason": "not_requested" if not verify_chat else ("open_edits" if still_open else "incomplete")}
+    if verify_chat and rec_active and all_terminal and all_accepted and receipts_ok and sol_ok and not still_open and not dry_run and orch_mod is not None:
+        verify = orch_mod.run_verify_cycle(target=verify_target, store=doc.get("store"))
+    roll = None
+    if (rollup or sol_digest) and orch_mod is not None:
+        import devin_fleet_parallel_ext as pext
+        workers = [{"worker": k, **v} for k, v in jobs.items() if isinstance(v, dict) and v.get("run_id")]
+        roll = pext.evidence_rollup(workers, devin_sub=devin_sub, repo_root=str(root), out_dir=packet_out or None)
+    verify_ok = _verify_chat_ok(verify) if verify_chat else True
+    ok = bool(rec_active and all_terminal and all_accepted and receipts_ok and sol_ok and not still_open and verify_ok)
+    fin_rec = {"status": "FINALIZED" if ok else "INCOMPLETE", "verifiedAtUtc": utc_now_iso(), "ok": ok, "verifyChat": verify}
+    if not dry_run:
+        doc["finalization"] = fin_rec
+        _atomic_write_json(m_path, doc)
+        if all_terminal:
+            try:
+                from scripts.orch.dyn import bridges as _dyn_bridges
+                _dyn_bridges.record_progress_outcomes_to_store(doc, repo_root=root)
+            except Exception:
+                pass
+    out = {
+        "ok": ok,
+        "schema": doc.get("schema"),
+        "recoveryActive": rec_active,
+        "allTerminal": all_terminal,
+        "allAccepted": all_accepted,
+        "receiptsOk": receipts_ok,
+        "reviewReceiptGaps": gaps,
+        "solOk": sol_ok,
+        "stillOpen": still_open,
+        "counts": counts,
+        "verifyChat": verify,
+        "rollup": roll,
+        "manifest": str(m_path),
+    }
+    return (0 if ok else 1), out
+
+
+def sample_host_resources(sensors_ps1: Path | None = None, *, cpu_samples: int = 3) -> dict[str, Any]:
+    """Read live CPU, RAM, and disk I/O headroom with median CPU smoothing."""
+    out: dict[str, Any] = {
+        "cpuPercent": None,
+        "freeRamGB": None,
+        "diskBusyPercent": None,
+        "source": "unavailable",
+        "sampledAtUtc": utc_now_iso(),
+    }
+    try:
+        import psutil  # type: ignore
+        import statistics
+        import time as _time
+
+        t0 = _time.monotonic()
+        d0 = psutil.disk_io_counters()
+        n_samples = max(1, min(5, int(cpu_samples or 3)))
+        samples = [float(psutil.cpu_percent(interval=0.04)) for _ in range(n_samples)]
+        out["cpuPercent"] = round(float(statistics.median(samples)), 2)
+        d1 = psutil.disk_io_counters()
+        dt_ms = max(1.0, (_time.monotonic() - t0) * 1000.0)
+        out["freeRamGB"] = round(float(psutil.virtual_memory().available) / (1024 ** 3), 2)
+        if d0 is not None and d1 is not None and hasattr(d0, "busy_time") and hasattr(d1, "busy_time"):
+            busy_pct = max(0.0, min(100.0, float(d1.busy_time - d0.busy_time) / dt_ms * 100.0))
+            out["diskBusyPercent"] = round(busy_pct, 2)
+        elif d0 is not None and d1 is not None:
+            io_ms = max(0, (getattr(d1, "read_time", 0) - getattr(d0, "read_time", 0))
+                       + (getattr(d1, "write_time", 0) - getattr(d0, "write_time", 0)))
+            out["diskBusyPercent"] = round(max(0.0, min(100.0, float(io_ms) / dt_ms * 100.0)), 2)
+        out["source"] = "psutil"
+    except Exception:
+        pass
+    ps1 = Path(sensors_ps1) if sensors_ps1 else AUTO_REINFORCE_SENSORS
+    if (out["cpuPercent"] is None or out["freeRamGB"] is None) and ps1.is_file() and os.name == "nt":
+        try:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1), "-AdmissionOnly"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=6,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                doc = json.loads(proc.stdout.strip().splitlines()[-1])
+                if isinstance(doc, dict):
+                    if out["cpuPercent"] is None and doc.get("cpuPercent") is not None:
+                        out["cpuPercent"] = float(doc["cpuPercent"])
+                    if out["freeRamGB"] is None and doc.get("freeRamGB") is not None:
+                        out["freeRamGB"] = round(float(doc["freeRamGB"]), 2)
+                    out["source"] = "auto-reinforce-sensors"
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    if out["diskBusyPercent"] is None and os.name == "nt":
+        try:
+            dp = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "(Get-CimInstance Win32_PerfFormattedData_PerfDisk_PhysicalDisk -Filter \"Name='_Total'\").PercentDiskTime"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=4,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            val = dp.stdout.strip()
+            if dp.returncode == 0 and val:
+                out["diskBusyPercent"] = round(max(0.0, min(100.0, float(val))), 2)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    return out
+
+
+AUTO_REINFORCE_STATE = Path(r"D:\auto\auto-reinforce\data\learning-pool\state.json")
+
+
+def read_auto_reinforce_occupancy(state_path: Path | None = None) -> dict[str, Any]:
+    """Read-only inspection of occupied Devin slots in D:\\auto\\auto-reinforce."""
+    target = Path(state_path) if state_path else AUTO_REINFORCE_STATE
+    out: dict[str, Any] = {
+        "schemaVersion": "awx.auto-reinforce-occupancy.v1",
+        "available": False,
+        "devinOccupied": 0,
+        "states": {},
+        "statePath": str(target),
+    }
+    if not target.is_file():
+        return out
+    try:
+        doc = json.loads(target.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, TypeError):
+        return out
+    slots = doc.get("slots") if isinstance(doc, dict) else None
+    if not isinstance(slots, list):
+        return out
+    counts: dict[str, int] = {}
+    occupied = 0
+    for slot in slots:
+        if not isinstance(slot, dict):
+            continue
+        phase = str(slot.get("phase") or "WAITING")
+        counts[phase] = counts.get(phase, 0) + 1
+        if phase != "WAITING":
+            occupied += 1
+    out["available"] = True
+    out["devinOccupied"] = occupied
+    out["states"] = counts
+    return out
+
+
+def compute_dynamic_devin_budget(
+    requested_slots: int,
+    live_capacity: dict[str, Any] | None,
+    host_resources: dict[str, Any] | None,
+    pending_ready_count: int = 0,
+    *,
+    cpu_soft: float = 75.0,
+    cpu_hard: float = 87.0,
+    min_free_ram_gb: float = 4.0,
+    disk_io_high: float = 85.0,
+    prev_effective_slots: int | None = None,
+    ramp_step: int = 2,
+    peer_occupied: int = 0,
+) -> dict[str, Any]:
+    """Scale Devin concurrency dynamically by CPU, RAM, Disk I/O, and provider capacity."""
+    req = max(1, min(FREE_MODEL_CEILING, int(requested_slots or FREE_MODEL_CEILING)))
+    cap_doc = live_capacity if isinstance(live_capacity, dict) else {}
+    host = host_resources if isinstance(host_resources, dict) else {}
+    provider_cap = _as_int(cap_doc.get("effectiveModelCap"), req)
+    if provider_cap is None:
+        provider_cap = req
+    provider_cap = max(0, min(FREE_MODEL_CEILING, provider_cap))
+    peer = max(0, int(peer_occupied or 0))
+    if cap_doc.get("globalScope") is False:
+        provider_headroom = max(0, min(provider_cap, FREE_MODEL_CEILING - peer))
+    else:
+        provider_headroom = max(0, provider_cap - peer)
+
+    cpu = host.get("cpuPercent")
+    ram = host.get("freeRamGB")
+    disk = host.get("diskBusyPercent")
+    ram_slots = FREE_MODEL_CEILING if ram is None else max(0, int(float(ram) // max(1.0, float(min_free_ram_gb))))
+
+    adjustments: list[str] = []
+    if provider_headroom == 0:
+        eff = 0
+        reason = str(cap_doc.get("reason") or ("peer_pool_occupied" if provider_cap > 0 and peer > 0 else "provider_cap_zero"))
+        throttled = True
+        adjustments.append("SOL_62_TAKEOVER_P0" if pending_ready_count > 0 else "DEFER_ADMISSION_NO_DUPLICATE")
+    elif ram is not None and float(ram) < float(min_free_ram_gb):
+        eff, reason, throttled = 0, "ram_wait", True
+        adjustments.append("DEFER_ADMISSION_NO_DUPLICATE")
+    elif cpu is not None and float(cpu) >= float(cpu_hard):
+        eff, reason, throttled = 0, "cpu_wait", True
+        adjustments.append("SOL_62_TAKEOVER_P0" if pending_ready_count > 0 else "DEFER_ADMISSION_NO_DUPLICATE")
+    elif cpu is None or ram is None:
+        eff, reason, throttled = min(req, provider_headroom, ram_slots, 2), "host_metrics_unobserved", True
+        adjustments.append("HOST_METRICS_UNOBSERVED_CAP")
+    else:
+        bound = min(req, provider_headroom, ram_slots)
+        if cpu is not None and float(cpu) >= float(cpu_soft):
+            eff = max(1, bound // 2) if bound > 0 else 0
+            reason, throttled = "cpu_soft_throttle", True
+            adjustments.append("REDUCE_BURST_CONCURRENCY")
+        elif disk is not None and float(disk) >= float(disk_io_high):
+            eff = max(1, bound // 2) if bound > 0 else 0
+            reason, throttled = "disk_io_throttle", True
+            adjustments.append("STAGGER_WORKTREE_IO")
+        else:
+            eff, reason, throttled = bound, "headroom_ok", False
+            if peer > 0 and provider_headroom < min(req, ram_slots):
+                adjustments.append("SHARED_POOL_COEXISTENCE")
+
+    if prev_effective_slots is not None and not throttled and eff > int(prev_effective_slots):
+        step = max(1, int(ramp_step or 2))
+        ramped = int(prev_effective_slots) + step
+        if eff > ramped:
+            eff = ramped
+            adjustments.append("GRADUAL_RAMP_UP")
+
+    return {
+        "schemaVersion": "awx.dynamic-devin-budget.v1",
+        "requestedSlots": req,
+        "providerCap": provider_cap,
+        "peerOccupied": peer,
+        "providerHeadroom": provider_headroom,
+        "prevEffectiveSlots": prev_effective_slots,
+        "ramSlots": ram_slots,
+        "effectiveSlots": eff,
+        "throttled": throttled,
+        "reason": reason,
+        "cpuPercent": cpu,
+        "freeRamGB": ram,
+        "diskBusyPercent": disk,
+        "recommendedRoleAdjustments": adjustments,
+    }
+

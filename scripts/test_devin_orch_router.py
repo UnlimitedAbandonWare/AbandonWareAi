@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""Offline unit tests for scripts/devin_orch_router.py and fleet auto-routing."""
+import io
+import json
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import devin_fleet_orchestrate as fleet  # noqa: E402
+import devin_orch_router as router  # noqa: E402
+
+
+class RouterUnitTests(unittest.TestCase):
+    def test_difficulty_and_model_routing_by_nature(self):
+        ro = router.route_task({
+            "title": "audit logs", "access": "read-only", "allowed_paths": [],
+            "goal": "inspect session telemetry logs safely", "acceptance": ["exit 0"],
+        })
+        self.assertEqual(ro["model"], "swe-2-1-max")
+        self.assertEqual(ro["difficulty"], "low")
+        self.assertEqual(ro["priority"], 2)
+
+        java_edit = router.route_task({
+            "title": "fix workflow", "access": "edit", "priority": "P0",
+            "allowed_paths": ["main/java/com/example/lms/service/ChatWorkflow.java"],
+            "goal": "repair workflow prompt build", "acceptance": ["test -> PASS"],
+        })
+        self.assertEqual(java_edit["model"], "swe-2-1-max")
+        self.assertEqual(java_edit["difficulty"], "high")
+        self.assertEqual(java_edit["priority"], 0)
+
+        single_doc = router.route_task({
+            "title": "doc update", "access": "edit",
+            "allowed_paths": ["docs/agents-rules/DEMO1-ROUTING-TABLE.md"],
+            "goal": "update routing table", "acceptance": ["grep PASS"],
+        })
+        self.assertEqual(single_doc["model"], "swe-2-1-max")
+        self.assertEqual(single_doc["difficulty"], "low")
+
+    def test_order_workers_puts_p0_before_p1_and_p2(self):
+        ordered = router.order_workers_for_launch([
+            {"worker": "w-ro", "index": 0, "access": "read-only", "priority": 2, "model": "swe-2-flash-max"},
+            {"worker": "w-p0", "index": 1, "access": "edit", "priority": 0, "model": "swe-2-max"},
+            {"worker": "w-p1", "index": 2, "access": "edit", "priority": 1, "model": "swe-2-flash-max"},
+        ])
+        self.assertEqual([w["worker"] for w in ordered], ["w-p0", "w-p1", "w-ro"])
+
+    def test_failure_reallocation_respects_no_429_retry(self):
+        prelaunch = router.classify_failure_action(
+            {"worker": "w1", "state": "PENDING", "pid": 0},
+            {"state": "PENDING", "reason": "model_cooldown_wait", "pid": 0, "devin_run_dir": ""},
+        )
+        self.assertEqual(prelaunch["action"], "FALLBACK_FLASH_PRELAUNCH")
+        self.assertTrue(prelaunch["retrySafe"])
+
+        for reason in ("ratelimit_cooldown", "HTTP 429 rate limit", "401 unauthorized", "403 forbidden"):
+            blocked = router.classify_failure_action(
+                {"worker": "w-no-retry", "state": "PENDING", "pid": 0},
+                {"state": "PENDING", "reason": reason, "pid": 0, "devin_run_dir": ""},
+            )
+            self.assertEqual(blocked["action"], "HOLD_RATELIMIT_NEEDS_CONFIRM", reason)
+            self.assertFalse(blocked["retrySafe"])
+            self.assertNotEqual(blocked["target"], router.LIGHT_MODEL)
+
+        admitted = {"worker": "w1-queued", "run_id": "r1", "state": "PENDING",
+                    "reason": "model_cooldown_wait"}
+        for reason in ("model_cooldown_wait", "free_capacity_wait", "free_recovery_wait",
+                       "claim_conflict: scoped lease"):
+            waiting = router.classify_failure_action(admitted, {"state": "PENDING", "reason": reason})
+            self.assertEqual(waiting["action"], "WAIT_IN_FLIGHT")
+            self.assertFalse(waiting["retrySafe"])
+        for row in (None, {"state": "UNKNOWN", "reason": "unknown_run_id"}):
+            held = router.classify_failure_action(admitted, row)
+            self.assertEqual(held["action"], "HOLD_STATUS_UNOBSERVED")
+            self.assertFalse(held["retrySafe"])
+
+        pacing = router.classify_failure_action(
+            {"worker": "w1b", "state": "PENDING", "pid": 0},
+            {"state": "PENDING", "reason": "free_pacing_wait", "pid": 0, "devin_run_dir": ""},
+        )
+        self.assertEqual(pacing["action"], "WAIT_IN_FLIGHT")
+
+        started_429 = router.classify_failure_action(
+            {"worker": "w2", "state": "NEEDS_CONFIRM", "pid": 99},
+            {"state": "NEEDS_CONFIRM", "verdict": "RATE_LIMITED",
+             "reason": "rate_limit_no_replay", "devin_run_dir": "D:/runs/x"},
+        )
+        self.assertEqual(started_429["action"], "HOLD_RATELIMIT_NEEDS_CONFIRM")
+        self.assertFalse(started_429["retrySafe"])
+
+    def test_free_pool_explicit_legacy_requires_verification_and_respects_holds(self):
+        explicit = [{"worker": "legacy", "model": "swe-2-max"}]
+        out, _meta = router.assign_free_pool_models(
+            explicit, {}, primary="swe-2-1-max", verifier=lambda model: True)
+        self.assertEqual(out[0]["model"], "swe-2-max")
+        self.assertEqual(out[0]["modelRouteReason"], "explicit-verified-free")
+
+        out, _meta = router.assign_free_pool_models(
+            explicit, {}, primary="swe-2-1-max",
+            verifier=lambda model: model == "swe-2-1-max")
+        self.assertEqual(out[0]["model"], "swe-2-1-max")
+        self.assertEqual(out[0]["requestedModel"], "swe-2-max")
+        self.assertEqual(out[0]["modelRouteReason"], "explicit-free-unverified-primary-pending")
+
+        out, _meta = router.assign_free_pool_models(
+            explicit, {"throttledModels": ["swe-2-max"]},
+            primary="swe-2-1-max", verifier=lambda model: True)
+        self.assertEqual(out[0]["model"], "swe-2-1-max")
+        self.assertEqual(out[0]["modelRouteReason"], "explicit-model-cooldown-primary-pending")
+
+        out, _meta = router.assign_free_pool_models(
+            explicit, {"models": {"swe-2-max": {"cooldownUntilUtc": "2999-01-01T00:00:00Z"}}},
+            primary="swe-2-1-max", verifier=lambda model: True)
+        self.assertEqual(out[0]["model"], "swe-2-1-max")
+        self.assertEqual(out[0]["modelRouteReason"], "explicit-model-cooldown-primary-pending")
+
+        out, meta = router.assign_free_pool_models(
+            [{"worker": "auto"}], {"account": {"cooldownUntilUtc": "2999-01-01T00:00:00Z"}},
+            primary="swe-2-1-max", verifier=lambda model: True)
+        self.assertEqual(out[0]["model"], "swe-2-1-max")
+        self.assertEqual(meta["globalModelHold"], "account-cooldown-active")
+
+        auto_primary, _meta = router.assign_free_pool_models(
+            [{"worker": "auto-primary", "model": "swe-2-1-max"}],
+            {"throttledModels": ["swe-2-1-max"]},
+            primary="swe-2-1-max", verifier=lambda model: True)
+        self.assertEqual(auto_primary[0]["model"], "swe-2-max")
+        self.assertEqual(auto_primary[0]["modelRouteReason"], "free-pool-load-balance")
+
+        tasks = [{"worker": "auto"}, {"worker": "legacy-flash", "model": "swe-2-flash-max"}]
+        out, meta = router.assign_free_pool_models(
+            tasks, {"hardBlockedAllModels": True, "throttledModels": ["swe-2-1-max"]},
+            primary="swe-2-1-max", verifier=lambda model: True)
+        self.assertEqual([n["model"] for n in out], ["swe-2-1-max", "swe-2-1-max"])
+        self.assertEqual(meta["globalModelHold"], "hard-blocked-all-models")
+        self.assertNotIn("swe-2-flash-max", meta["assignments"].values())
+
+    def test_recommend_model_uses_managed_primary_and_valid_policy_selection(self):
+        with mock.patch.object(router, "managed_model_id", return_value="swe-2-1-max"):
+            model, reason = router.recommend_model({"access": "read-only"})
+            self.assertEqual(model, "swe-2-1-max")
+            self.assertTrue(reason.startswith("managed-primary-"))
+
+        policy = {
+            "maxUntilExclusive": "2026-12-09T08:00:00Z",
+            "flashUntilExclusive": "2026-12-09T08:00:00Z",
+            "maxModels": ["swe-2-max"],
+            "flashModels": ["swe-2-flash-max"],
+            "fallbackModels": ["swe-2-1-max"],
+            "paidFallback": False,
+        }
+        catalog = {"families": [{"family_uid": "swe-2", "variants": [
+            {"model_uid": "swe-2-max", "cost_tier": "Free"},
+        ]}]}
+        now = datetime(2026, 11, 30, tzinfo=timezone.utc)
+        model, _reason = router.recommend_model(
+            {"access": "edit"}, primary="swe-2-1-max",
+            free_policy=policy, free_catalog=catalog, now=now)
+        self.assertEqual(model, "swe-2-max")
+
+        model, reason = router.recommend_model(
+            {"access": "edit", "model": "swe-2-max"}, primary="swe-2-1-max",
+            verifier=lambda candidate: False)
+        self.assertEqual(model, "swe-2-1-max")
+        self.assertEqual(reason, "explicit-free-unverified-managed-primary")
+
+    def test_rolling_admission_clamps_negative_cooldown_and_hard_blocked_parallelism(self):
+        tasks = [{"worker": "w%d" % i, "access": "read-only", "allowed_paths": []} for i in range(4)]
+        base = router.rolling_admission_plan(
+            tasks, {"free_ram_gb": 16, "cooldownHits": 0, "burst_rate_limit_prob": 0.2})
+        negative = router.rolling_admission_plan(
+            tasks, {"free_ram_gb": 16, "cooldownHits": -4, "burst_rate_limit_prob": 0.2})
+        self.assertEqual(negative["cooldownHits"], 0)
+        self.assertEqual(negative["startsPerWindow"], base["startsPerWindow"])
+
+        hard = router.rolling_admission_plan(
+            tasks, {"free_ram_gb": 16, "hardBlockedAllModels": True, "burst_rate_limit_prob": 0.2})
+        self.assertTrue(hard["hardBlockedAllModels"])
+        self.assertEqual(hard["startsPerWindow"], 1)
+        self.assertEqual(len({row["wave"] for row in hard["entries"]}), len(tasks))
+        self.assertGreaterEqual(hard["entries"][1]["startsAfterSec"], hard["windowSec"])
+
+    def test_sol_digest_written_compactly(self):
+        manifest = {"fleetId": "t26", "workers": [
+            {"worker": "w1", "run_id": "r1", "access": "edit", "model": "swe-2-max"},
+            {"worker": "w2", "run_id": "r2", "access": "read-only", "model": "swe-2-flash-max"},
+        ]}
+        rollup = {"packetBytes": 900, "workers": [
+            {"worker": "w1", "packet": {"changedFiles": [{"path": "scripts/a.py", "sha256": "abc1234567890"}]}}
+        ]}
+        by_id = {
+            "r1": {"state": "DONE", "accepted": True, "modelArg": "swe-2-max"},
+            "r2": {"state": "NEEDS_CONFIRM", "accepted": False, "reason": "rate_limit_no_replay", "devin_run_dir": "d"},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            md_path = Path(td) / "SOL_DIGEST.md"
+            meta = router.write_sol_digest(md_path, manifest, rollup=rollup, by_id=by_id)
+            self.assertLess(meta["mdBytes"], 2048)
+            self.assertTrue(md_path.is_file())
+            self.assertTrue(md_path.with_suffix(".json").is_file())
+            self.assertIn("HOLD_RATELIMIT_NEEDS_CONFIRM", md_path.read_text(encoding="utf-8"))
+
+
+class FleetAutoRouteIntegrationTests(unittest.TestCase):
+    def test_validate_auto_route_and_reallocate_cli(self):
+        plan_doc = {"tasks": [
+            {"worker": "w-ro", "title": "audit one", "access": "read-only",
+             "goal": "inspect scripts logging carefully", "allowed_paths": [],
+             "acceptance": ["exit 0"]},
+            {"worker": "w-fix", "title": "fix blocker", "access": "edit", "priority": "P0",
+             "goal": "fix failing unit test suite cleanly",
+             "allowed_paths": ["scripts/a.py", "scripts/b.py"],
+             "acceptance": ["unittest -> OK"]},
+        ]}
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "plan.json"
+            p.write_text(json.dumps(plan_doc), encoding="utf-8")
+            buf = io.StringIO()
+            with mock.patch.object(fleet, "managed_model_id", return_value="swe-2-1-max"), redirect_stdout(buf):
+                rc = fleet.main(["validate", "--plan", str(p), "--auto-route"])
+            out = json.loads(buf.getvalue())
+            self.assertEqual(rc, 0)
+            self.assertEqual([t["worker"] for t in out["tasks"]], ["w-fix", "w-ro"])
+            self.assertEqual([task["model"] for task in out["tasks"]], ["swe-2-1-max", "swe-2-1-max"])
+
+            m = Path(td) / "m.json"
+            m.write_text(json.dumps({
+                "fleetId": "demo", "workers": [{"worker": "w-fix", "run_id": "20261126-000001-fix-abcdef", "access": "edit"}]
+            }), encoding="utf-8")
+            buf2 = io.StringIO()
+            with mock.patch.object(fleet, "run_devin_sub", return_value={
+                "ok": True, "runs": [{"run_id": "20261126-000001-fix-abcdef", "state": "DONE", "accepted": True}]
+            }), redirect_stdout(buf2):
+                rc2 = fleet.main(["reallocate", "--manifest", str(m)])
+            out2 = json.loads(buf2.getvalue())
+            self.assertEqual(rc2, 0)
+            self.assertEqual(out2["actionCounts"], {"KEEP_ACCEPTED": 1})
+
+            buf3 = io.StringIO()
+            with mock.patch.object(fleet, "run_devin_sub", return_value={
+                "ok": False, "runs": [{"run_id": "20261126-000001-fix-abcdef",
+                                       "state": "UNKNOWN", "reason": "unknown_run_id"}]
+            }), redirect_stdout(buf3):
+                rc3 = fleet.main(["reallocate", "--manifest", str(m)])
+            self.assertEqual(rc3, 1)
+            self.assertEqual(json.loads(buf3.getvalue())["actionCounts"],
+                             {"HOLD_STATUS_UNOBSERVED": 1})
+
+    def test_rolling_admission_floor_and_parallel_tiebreak_and_cooldown_decay(self):
+        from scripts.orch.contracts import TaskDescriptor
+        from scripts.orch.dyn.pacing_hazard import compare_execution_modes
+        tasks = [{"worker": f"w{i}", "access": "read-only", "allowed_paths": []} for i in range(8)]
+        plan = router.rolling_admission_plan(tasks, queue_state={"free_ram_gb": 64, "cooldownHits": 2, "burst_rate_limit_prob": 0.2})
+        self.assertEqual(plan["maxStartsPerWindow"], 8)
+        self.assertGreaterEqual(plan["startsPerWindow"], 2)
+        descs = [TaskDescriptor.normalize(t, i) for i, t in enumerate(tasks[:4])]
+        cmp_res = compare_execution_modes(descs, free_ram_gb=64.0, burst_rate_limit_prob=0.05)
+        self.assertNotEqual(cmp_res["recommended_mode"], "SEQUENTIAL_CHAIN")
+        cap_state = router.model_capacity_state({"modelCaps": {"swe-2-1-max": 20}, "admissionSource": "test-src"})
+        self.assertEqual(cap_state["admissionSource"], "test-src")
+
+
+if __name__ == "__main__":
+    unittest.main()

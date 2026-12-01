@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import datetime as dt
 import json
 import os
@@ -33,8 +34,28 @@ try:
 except ImportError:
     ds = None  # type: ignore[assignment]
 
+try:
+    from build_error_mitigator import classify_spring_cycle_failure
+except ImportError:
+    classify_spring_cycle_failure = None
+
 LIVE_STATES = frozenset({"PENDING", "QUEUED", "DISPATCHING", "RUNNING"})
 TERMINAL_STATES = frozenset({"DONE", "FAILED", "EXITED_UNVERIFIED", "BLOCKED", "STOPPED", "NEEDS_CONFIRM", "CANCELLED"})
+SPRING_RECOVERY_HINTS = {
+    "gradle_lock_busy": "Check the Gradle lock owner before one retry.",
+    "compile_error": "Fix the first compiler error before rebuilding.",
+    "port_in_use": "Check agent_port_lease.py owner-of and select a fresh isolated port.",
+    "stale_jar_mismatch": "Check artifact identity with build_freshness_probe.py before launching.",
+    "jvm_startup_crash": "Inspect the first owned JVM startup error before restarting.",
+    "health_timeout": "Check the owned JVM and readiness log before rerunning isolated smoke.",
+}
+PROVIDER_HTTP_STOP = re.compile(
+    r"\b(?:https?(?:/\d+(?:\.\d+)?|[ _-]?(?:status|error))?|"
+    r"status(?:[ _-]?code)?|response(?:[ _-]code)?)"
+    r"[\s\"':=_(-]+(401|403|429)\b|"
+    r"\b(401)(?=\s+unauthorized)|\b(403)(?=\s+forbidden)|\b(429)(?=\s+too many requests)",
+    re.IGNORECASE,
+)
 
 
 def _utc_now() -> str:
@@ -242,6 +263,63 @@ def _locate_live_run_dir(status_row: dict[str, Any], runs_dir: Path | None = Non
     return None
 
 
+def _spring_failure_class(text, exit_code=None):
+    if not classify_spring_cycle_failure:
+        return None
+    try:
+        failure_class = classify_spring_cycle_failure(text, exit_code=exit_code).get("failureClass")
+        return failure_class if failure_class in SPRING_RECOVERY_HINTS else None
+    except Exception:
+        # An optional diagnostic must never decide whether fleet recovery can run.
+        return None
+
+
+def _atif_tool_observations(step):
+    observation = step.get("observation")
+    if isinstance(observation, dict) and isinstance(observation.get("results"), list):
+        yield from observation["results"]
+        return
+    calls = step.get("tool_calls") or []
+    for call in calls:
+        if isinstance(call, dict):
+            result = next((call[key] for key in atif._TC_ERROR_KEYS if call.get(key)), None)
+            if result is not None:
+                yield result
+            elif len(calls) == 1:
+                yield atif._first_text(step, atif._STEP_OBS_KEYS)
+    if not calls and step.get("source") == "tool" and observation:
+        yield observation
+
+
+def _atif_spring_signals(export):
+    """Keep only an allowlisted diagnosis and a normalized provider stop code."""
+    trace = atif._read_json_dict(export) or {}
+    recent = deque(maxlen=24)
+    for step in trace.get("steps") or ():
+        if not isinstance(step, dict) or step.get("source") not in ("agent", "tool"):
+            continue
+        for observation in _atif_tool_observations(step):
+            if isinstance(observation, dict):
+                text = atif._first_text(observation, ("content", "stderr", "stdout", "error", "message", "output"))
+                code = next((observation[key] for key in ("httpStatus", "http_status", "statusCode", "status_code", "exit_code")
+                             if type(observation.get(key)) is int), None)
+            else:
+                text, code = observation if isinstance(observation, str) else "", None
+            if code in reset_plan.STOP_CODES:
+                return {"atif_provider_stop": f"http_{code}"}
+            stop = PROVIDER_HTTP_STOP.search(text)
+            if stop:
+                return {"atif_provider_stop": f"http_{next(code for code in stop.groups() if code)}"}
+            if text or code is not None:
+                recent.append((text[:4096], code))
+    if len(recent) < 2:
+        return {}
+    last = _spring_failure_class(*recent[-1])
+    if last and last == _spring_failure_class(*recent[-2]):
+        return {"spring_failure_class": last}
+    return {}
+
+
 def read_atif_telemetry(status_row: dict[str, Any], runs_dir: Path | None = None, stall_sec: float = 300.0,
                         pid_alive_fn: Callable[[Any], bool] | None = None) -> dict[str, Any] | None:
     exp = locate_atif_export(status_row, runs_dir=runs_dir)
@@ -257,6 +335,7 @@ def read_atif_telemetry(status_row: dict[str, Any], runs_dir: Path | None = None
             parsed["export_path"] = str(exp)
             parsed["export_present"] = True
             parsed["deferred_export"] = False
+            parsed.update(_atif_spring_signals(exp))
             return parsed
         unparseable_err = str(parsed.get("error") or "unparseable_export")
 
@@ -342,7 +421,7 @@ def _check_pollution_signals(
     if process_alive is None:
         process_alive = tel.get("process_alive")
     deferred_export = bool(is_live and steps == 0 and export_present is False and process_alive is True)
-    if is_live and idle > stall_sec and not deferred_export:
+    if is_live and ((idle > stall_sec and not deferred_export) or (deferred_export and idle > max(stall_sec * 2.5, 900.0))):
         signals.append(f"live_stall_{int(idle)}s")
     if steps >= step_limit:
         signals.append(f"step_bloat_{steps}")
@@ -401,7 +480,11 @@ def evaluate_worker_health(
     wid = str(worker.get("worker") or worker.get("title") or "")
     run_id = str(worker.get("run_id") or s.get("run_id") or r_rec.get("run_id") or "")
     replacement_stop = worker.get("replacementStopReason")
-    recorded_stop = replacement_stop or (r_rec and _provider_stop_reason(r_rec))
+    sol_stop = None
+    if worker.get("executor") == "sol62_fallback" and worker.get("terminal") and worker.get("accepted") is not True:
+        sol_stop = _provider_stop_reason(worker) or _provider_stop_reason(worker.get("solFallback") or {})
+    atif_stop = (telemetry or {}).get("atif_provider_stop")
+    recorded_stop = replacement_stop or sol_stop or (r_rec and _provider_stop_reason(r_rec)) or atif_stop
     if not recorded_stop and not run_id and str(worker.get("stage") or "").upper() == "READY" and (
         "jobId" in worker or "after" in worker or "dependsOn" in worker or "depends_on" in worker or "repairs" in worker
     ):
@@ -426,7 +509,7 @@ def evaluate_worker_health(
     state = "BLOCKED" if replacement_stop else live_state or rec_state or manifest_state or "UNKNOWN"
     accepted = bool(s.get("accepted") if "accepted" in s else (r_rec.get("accepted") if "accepted" in r_rec else worker.get("accepted")))
     acc_status = str(s.get("acceptanceStatus") or r_rec.get("acceptanceStatus") or worker.get("acceptanceStatus") or "").upper()
-    reason = str(s.get("reason") or r_rec.get("reason") or worker.get("reason") or "")
+    reason = str(worker.get("reason") if sol_stop else (s.get("reason") or r_rec.get("reason") or worker.get("reason") or ""))
     verdict = str(s.get("verdict") or r_rec.get("verdict") or "").upper()
     pid = s.get("pid", worker.get("pid"))
     alive = pid_alive_fn(pid)
@@ -451,9 +534,15 @@ def evaluate_worker_health(
 
     def _attach_hazard(item: dict[str, Any]) -> dict[str, Any]:
         if item["action"] in ("RECOMMEND_COMPACT_REPLACE", "COMPACT_AND_RESPAWN"):
-            alternative = _loop_alternative(item.get("signals") or ())
+            signals = item.get("signals") or ()
+            alternative = _loop_alternative(signals)
             if alternative:
                 item["alternative"] = alternative
+            diagnosis = (tel_clean or {}).get("spring_failure_class")
+            if not diagnosis and any(signal.startswith("identical_error_loop_") for signal in signals):
+                diagnosis = _spring_failure_class(reason[:4096])
+            if diagnosis in SPRING_RECOVERY_HINTS:
+                item["springFailureClass"] = diagnosis
         try:
             if str(ROOT) not in sys.path:
                 sys.path.insert(0, str(ROOT))
@@ -750,6 +839,11 @@ def build_replacement_spec(
     except ImportError:
         attestation = None
     suffix = "\n" + attestation if attestation and len(attestation) < reset_plan.COMPRESSED_CONTEXT_LIMIT else ""
+    failure_class = health.get("springFailureClass")
+    if failure_class in SPRING_RECOVERY_HINTS and health.get("action") != "STOP_NO_RETRY":
+        hint = f"\nrecoveryHint={failure_class}: {SPRING_RECOVERY_HINTS[failure_class]}"
+        if len(hint) + len(suffix) + 170 < reset_plan.COMPRESSED_CONTEXT_LIMIT:
+            suffix = hint + suffix
     context = reset_plan.build_compressed_context(
         handoff, limit=reset_plan.COMPRESSED_CONTEXT_LIMIT - len(suffix),
     ) + suffix
@@ -1193,6 +1287,42 @@ def _merge_respawns_to_manifest(manifest_path: Path, fallback_manifest: dict[str
     manifest_path.write_text(json.dumps(disk, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+def _apply_sol_fallback_to_worker(w: dict[str, Any], fb_res: dict[str, Any], failure_class: str) -> dict[str, Any]:
+    """Persist SOL 6.2 fallback execution and independent SOL 6.2 #2 verification into a worker entry."""
+    updated = dict(w)
+    ver = fb_res.get("verification") or {}
+    w_res = fb_res.get("workerResult") or {}
+    updated["executor"] = "sol62_fallback"
+    if fb_res.get("stage"):
+        updated["stage"] = str(fb_res["stage"])
+    updated["state"] = fb_res.get("state") or ("DONE" if fb_res.get("accepted") else "FAILED")
+    updated["accepted"] = bool(fb_res.get("accepted"))
+    updated["terminal"] = True
+    updated["released"] = True
+    updated["acceptanceStatus"] = "PASS" if updated["accepted"] else "FAIL"
+    updated["reason"] = fb_res.get("reason") or failure_class
+    updated["solFallback"] = {
+        "failureClass": failure_class,
+        "reason": updated["reason"],
+        "model": w_res.get("model") or "gpt-6.2-sol",
+        "effort": w_res.get("effort") or "",
+        "sessionDir": w_res.get("sessionDir") or "",
+        "failoverLatencySec": fb_res.get("failoverLatencySec"),
+        "totalDurationSec": fb_res.get("totalDurationSec"),
+        "artifactDir": fb_res.get("artifactDir"),
+        "verifyOnly": bool(fb_res.get("verifyOnly")),
+    }
+    if ver:
+        updated["sol2Verification"] = {
+            "ok": bool(ver.get("ok")),
+            "verdict": ver.get("verdict"),
+            "independentSession": bool(ver.get("independentSession")),
+            "sessionDir": ver.get("sessionDir") or "",
+            "threadId": ver.get("threadId") or "",
+        }
+    return updated
+
+
 def rebalance_fleet(
     manifest_path: Path,
     *,
@@ -1210,6 +1340,12 @@ def rebalance_fleet(
     handoff_claim_fn: Callable[[str, str, Path, list[str]], dict[str, Any] | None] = _handoff_claim,
     runs_dir: Path | None = None,
     pid_alive_fn: Callable[[Any], bool] = _safe_pid_alive,
+    sol_fallback: bool = False,
+    max_sol_fallback: int = 2,
+    reserve_verifier_slots: int = 1,
+    sol_exec_fn: Callable[..., dict[str, Any]] | None = None,
+    sol_verify_fn: Callable[..., dict[str, Any]] | None = None,
+    devin_capacity_fn: Callable[[], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Verify unconfirmed completions and compact+respawn degraded/polluted workers safely."""
     report = inspect_fleet(
@@ -1231,56 +1367,168 @@ def rebalance_fleet(
     respawns: list[dict[str, Any]] = []
     skipped_blocked: list[dict[str, Any]] = []
     updated_workers: dict[str, dict[str, Any]] = {}
+    sol_fallbacks: list[dict[str, Any]] = []
+    sol_deferred: list[dict[str, Any]] = []
+    devin_cap: dict[str, Any] | None = None
     runs = _manifest_entries(manifest)
     by_wid = {str(w.get("worker") or ""): w for w in runs if isinstance(w, dict)}
 
-    for it in report["items"]:
-        act = it["action"]
-        if act == "STOP_NO_RETRY":
-            skipped_blocked.append({"worker": it["worker"], "run_id": it["run_id"],
-                                    "reason": "STOP_NO_RETRY_401_403_429", "stopReason": it["stopReason"]})
-            continue
-        if act not in ("COMPACT_AND_RESPAWN", "FALLBACK_MODEL_PRELAUNCH"):
-            continue
-        if not it["readyToRespawn"]:
-            skipped_blocked.append({"worker": it["worker"], "run_id": it["run_id"], "reason": "old_pid_still_alive"})
-            continue
-        if len(respawns) >= max_respawn:
-            continue
-
-        w = by_wid.get(it["worker"], {"worker": it["worker"], "run_id": it["run_id"]})
-        raw_pw = plan_by_worker.get(it["worker"])
-        access = str((raw_pw or {}).get("access") or w.get("access") or "")
-        pw = (_with_manifest_isolation(raw_pw, it["worker"], manifest.get("worktreeIsolation"))
-              if access == "edit" else raw_pw)
-        s_row = status_map.get(it["run_id"], {})
-        tel = read_atif_telemetry(s_row, runs_dir=runs_dir, stall_sec=stall_sec, pid_alive_fn=pid_alive_fn) if it["run_id"] else None
-        h_full = evaluate_worker_health(
-            w, s_row, tel, stall_sec=stall_sec, step_limit=step_limit,
-            token_limit=token_limit, cache_min_pct=cache_min_pct, pid_alive_fn=pid_alive_fn,
-        )
-        spec = build_replacement_spec(w, s_row, h_full, tel, repo_root=repo_root, plan_worker=pw)
+    if sol_fallback:
+        import devin_fleet_supervisor_helper as sup_helper
+        import sol62_fallback_executor as s62
+        devin_cap = devin_capacity_fn() if devin_capacity_fn else sup_helper.read_live_dispatcher_capacity()
+        devin_healthy = int((devin_cap or {}).get("effectiveModelCap") or 0) > 0
+        fb_candidates: list[dict[str, Any]] = []
         max_rep = max(1, min(5, int(manifest.get("maxReplacements", 1) or 1)))
-        entry, upd = _respawn_entry(
-            w, spec, h_full, apply=apply, store_dir=store_dir,
-            delegate_fn=delegate_fn, handoff_claim_fn=handoff_claim_fn,
-            s_row=s_row, repo_root=repo_root,
-            manifest_isolation=manifest.get("worktreeIsolation"),
-            pid_alive_fn=pid_alive_fn,
-            max_replacements=max_rep,
-        )
-        respawns.append(entry)
-        if upd:
-            updated_workers[it["worker"]] = upd
-        if entry.get("stopReason"):
-            blocked = {"worker": it["worker"], "run_id": it["run_id"], "stopReason": entry["stopReason"]}
-            skipped_blocked.append({**blocked, "reason": "STOP_NO_RETRY_401_403_429"})
-            report["reallocationPlan"].append(_quota_reallocation(w, pw, blocked))
+        for it in report["items"]:
+            wid = it["worker"]
+            w = by_wid.get(wid, {"worker": wid, "run_id": it.get("run_id")})
+            s_row = status_map.get(it.get("run_id") or "", {})
+            pw = plan_by_worker.get(wid) or {}
+            if (
+                devin_healthy
+                and not (w.get("executor") == "sol62_fallback" and w.get("terminal"))
+                and it["action"] == "COMPACT_AND_RESPAWN"
+                and it.get("readyToRespawn")
+                and int(w.get("replaceCount", 0) or 0) < max_rep
+                and len(respawns) < max_respawn
+            ):
+                access = str((pw or {}).get("access") or w.get("access") or "")
+                iso_pw = _with_manifest_isolation(pw, wid, manifest.get("worktreeIsolation")) if access == "edit" else pw
+                tel = read_atif_telemetry(s_row, runs_dir=runs_dir, stall_sec=stall_sec, pid_alive_fn=pid_alive_fn) if it["run_id"] else None
+                h_full = evaluate_worker_health(
+                    w, s_row, tel, stall_sec=stall_sec, step_limit=step_limit,
+                    token_limit=token_limit, cache_min_pct=cache_min_pct, pid_alive_fn=pid_alive_fn,
+                )
+                if h_full["action"] == "COMPACT_AND_RESPAWN":
+                    spec = build_replacement_spec(w, s_row, h_full, tel, repo_root=repo_root, plan_worker=iso_pw)
+                    entry, upd = _respawn_entry(
+                        w, spec, h_full, apply=apply, store_dir=store_dir,
+                        delegate_fn=delegate_fn, handoff_claim_fn=handoff_claim_fn,
+                        s_row=s_row, repo_root=repo_root,
+                        manifest_isolation=manifest.get("worktreeIsolation"),
+                        pid_alive_fn=pid_alive_fn, max_replacements=max_rep,
+                    )
+                    respawns.append(entry)
+                    if upd:
+                        updated_workers[wid] = upd
+                    continue
+            elig = s62.classify_fallback_eligibility(w, s_row, it, devin_cap)
+            if elig["eligible"]:
+                fb_candidates.append({
+                    "worker": wid,
+                    "priority": int(pw.get("priority") if pw.get("priority") is not None else w.get("priority", 2)),
+                    "eligibility": elig,
+                    "w": w,
+                    "pw": pw,
+                    "s_row": s_row,
+                    "item": it,
+                })
+        if fb_candidates and apply:
+            eff_sol_max = min(4, max(1, int(max_sol_fallback or 2)))
+            sched = s62.plan_sol62_fallback_schedule(
+                fb_candidates,
+                jobs=manifest.get("jobs") if isinstance(manifest.get("jobs"), dict) else by_wid,
+                max_sol_fallback=eff_sol_max,
+                reserve_verifier_slots=reserve_verifier_slots,
+                dynamic_pool=(int(max_sol_fallback or 0) >= 4),
+                devin_capacity=devin_cap,
+                sol_pool_path=(Path(store_dir) / "sol62-active-pool.json") if store_dir else None,
+            )
+            sol_deferred = [{"worker": d["worker"], "waitReason": d["waitReason"]} for d in sched["deferred"]]
+            fleet_id = str(report.get("fleetId") or manifest_path.stem)
+            for cand in sched["admitted"]:
+                wid = cand["worker"]
+                elig = cand["eligibility"]
+                if elig["decision"] == "VERIFY_ONLY_SOL2":
+                    fb_res = s62.verify_existing_sol_fallback(
+                        cand["w"], cand["s_row"], plan_worker=cand["pw"],
+                        fleet_id=fleet_id, repo_root=repo_root, verify_fn=sol_verify_fn,
+                    )
+                else:
+                    fb_res = s62.run_sol62_fallback_job(
+                        cand["w"], cand["s_row"], {**cand["item"], "failureClass": elig["failureClass"]},
+                        plan_worker=cand["pw"], active_jobs=by_wid, fleet_id=fleet_id,
+                        store_dir=store_dir, repo_root=repo_root, exec_fn=sol_exec_fn,
+                        verify_fn=sol_verify_fn, pid_alive_fn=pid_alive_fn,
+                        downstream_unblock=int(cand.get("downstreamUnblockCount") or 0),
+                        max_sol_workers=eff_sol_max,
+                        sol_pool_path=(Path(store_dir) / "sol62-active-pool.json") if store_dir else None,
+                    )
+                if fb_res.get("reason") == "sol62_pool_cap_reached":
+                    sol_deferred.append({"worker": wid, "waitReason": "sol62_pool_cap_reached"})
+                    continue
+                sol_fallbacks.append({"worker": wid, "decision": elig["decision"], "failureClass": elig["failureClass"], **{k: v for k, v in fb_res.items() if k not in ("handoff", "workerResult")}})
+                if fb_res.get("stage") in ("PASS", "FAIL"):
+                    updated_workers[wid] = {"origRunId": cand["w"].get("run_id"), "worker": _apply_sol_fallback_to_worker(cand["w"], fb_res, elig["failureClass"])}
+        elif fb_candidates:
+            sol_fallbacks = [{"worker": c["worker"], "dryRun": True, "decision": c["eligibility"]["decision"], "failureClass": c["eligibility"]["failureClass"]} for c in fb_candidates]
+    else:
+        for it in report["items"]:
+            act = it["action"]
+            if act == "STOP_NO_RETRY":
+                skipped_blocked.append({"worker": it["worker"], "run_id": it["run_id"],
+                                        "reason": "STOP_NO_RETRY_401_403_429", "stopReason": it["stopReason"]})
+                continue
+            if act not in ("COMPACT_AND_RESPAWN", "FALLBACK_MODEL_PRELAUNCH"):
+                continue
+            if not it["readyToRespawn"]:
+                skipped_blocked.append({"worker": it["worker"], "run_id": it["run_id"], "reason": "old_pid_still_alive"})
+                continue
+            if len(respawns) >= max_respawn:
+                continue
+
+            w = by_wid.get(it["worker"], {"worker": it["worker"], "run_id": it["run_id"]})
+            raw_pw = plan_by_worker.get(it["worker"])
+            access = str((raw_pw or {}).get("access") or w.get("access") or "")
+            pw = (_with_manifest_isolation(raw_pw, it["worker"], manifest.get("worktreeIsolation"))
+                  if access == "edit" else raw_pw)
+            s_row = status_map.get(it["run_id"], {})
+            tel = read_atif_telemetry(s_row, runs_dir=runs_dir, stall_sec=stall_sec, pid_alive_fn=pid_alive_fn) if it["run_id"] else None
+            h_full = evaluate_worker_health(
+                w, s_row, tel, stall_sec=stall_sec, step_limit=step_limit,
+                token_limit=token_limit, cache_min_pct=cache_min_pct, pid_alive_fn=pid_alive_fn,
+            )
+            if h_full["action"] == "STOP_NO_RETRY":
+                blocked = {"worker": it["worker"], "run_id": it["run_id"], "stopReason": h_full["stopReason"]}
+                skipped_blocked.append({**blocked, "reason": "STOP_NO_RETRY_401_403_429"})
+                report["reallocationPlan"].append(_quota_reallocation(w, pw, blocked))
+                counts = report["actionCounts"]
+                counts[act] -= 1
+                if not counts[act]:
+                    del counts[act]
+                counts["STOP_NO_RETRY"] = counts.get("STOP_NO_RETRY", 0) + 1
+                view = report["recoveryView"]
+                if act == "COMPACT_AND_RESPAWN":
+                    view["respawnReady"] -= 1
+                    if not view["respawnReady"]:
+                        del view["respawnReady"]
+                view["noRetryBlocked"] = view.get("noRetryBlocked", 0) + 1
+                it.update(action="STOP_NO_RETRY", stopReason=h_full["stopReason"], readyToRespawn=False,
+                          signals=h_full["signals"], reason=h_full["stopReason"])
+                continue
+            spec = build_replacement_spec(w, s_row, h_full, tel, repo_root=repo_root, plan_worker=pw)
+            max_rep = max(1, min(5, int(manifest.get("maxReplacements", 1) or 1)))
+            entry, upd = _respawn_entry(
+                w, spec, h_full, apply=apply, store_dir=store_dir,
+                delegate_fn=delegate_fn, handoff_claim_fn=handoff_claim_fn,
+                s_row=s_row, repo_root=repo_root,
+                manifest_isolation=manifest.get("worktreeIsolation"),
+                pid_alive_fn=pid_alive_fn,
+                max_replacements=max_rep,
+            )
+            respawns.append(entry)
+            if upd:
+                updated_workers[it["worker"]] = upd
+            if entry.get("stopReason"):
+                blocked = {"worker": it["worker"], "run_id": it["run_id"], "stopReason": entry["stopReason"]}
+                skipped_blocked.append({**blocked, "reason": "STOP_NO_RETRY_401_403_429"})
+                report["reallocationPlan"].append(_quota_reallocation(w, pw, blocked))
 
     if apply and updated_workers:
         _merge_respawns_to_manifest(manifest_path, manifest, updated_workers)
 
-    return {
+    out = {
         "ok": report["ok"],
         "reason": report["reason"],
         "fleetId": report["fleetId"],
@@ -1291,6 +1539,11 @@ def rebalance_fleet(
         "skippedBlocked": skipped_blocked,
         "reallocationPlan": report["reallocationPlan"],
     }
+    if sol_fallback:
+        out["solFallbacks"] = sol_fallbacks
+        out["solFallbackDeferred"] = sol_deferred
+        out["devinCapacity"] = devin_cap
+    return out
 
 
 def _compact_cli_output(data: dict[str, Any], compact: bool) -> dict[str, Any]:
@@ -1317,6 +1570,8 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--apply", action="store_true", help="Actually verify/handoff-claim/respawn replacements")
             p.add_argument("--max-respawn", type=int, default=5)
             p.add_argument("--max-verify", type=int, default=8)
+            p.add_argument("--sol-fallback", action="store_true", help="Execute SOL 6.2 fallback + independent SOL #2 verify for blocked/failed Devin work")
+            p.add_argument("--max-sol-fallback", type=int, default=2)
     args = ap.parse_args(argv)
     m_path = Path(args.manifest)
     if not m_path.is_file():
@@ -1336,6 +1591,7 @@ def main(argv: list[str] | None = None) -> int:
         m_path, apply=args.apply, max_respawn=args.max_respawn, max_verify=args.max_verify,
         stall_sec=args.stall_sec, step_limit=args.step_limit,
         token_limit=args.token_limit, cache_min_pct=args.cache_min_pct,
+        sol_fallback=args.sol_fallback, max_sol_fallback=args.max_sol_fallback,
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0 if res["ok"] else 1

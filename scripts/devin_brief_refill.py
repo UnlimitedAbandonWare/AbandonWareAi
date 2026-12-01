@@ -69,12 +69,27 @@ READONLY_RE = re.compile(
     r"\bDo not change files\.\s*$)")  # L238
 DEFAULT_AUTO_SINCE = "2026-10-18T15:00:00+09:00"  # dispatcher L43
 
+_ERRORS = []
+
+
+def _warn(func, exc, ctx=None):
+    """Surface a swallowed failure: one [NMB] line on stderr + collect it."""
+    msg = str(exc).replace("\r", " ").replace("\n", " ")[:80]
+    entry = "[NMB] %s: %s: %s" % (func, type(exc).__name__, msg)
+    if ctx:
+        entry += " (%s)" % ctx
+    _ERRORS.append(entry)
+    sys.stderr.write(entry + "\n")
+
 
 def _read(path, limit=None):
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
             return f.readlines()[:limit] if limit else f.read()
-    except OSError:
+    except FileNotFoundError:
+        return [] if limit else ""  # nmb1110: best-effort — optional input absent
+    except OSError as e:
+        _warn("_read", e, os.path.basename(str(path)))
         return [] if limit else ""
 
 
@@ -87,7 +102,10 @@ def active_locks(locks_dir):
     out = []
     try:
         names = os.listdir(locks_dir)
-    except OSError:
+    except FileNotFoundError:
+        return out  # nmb1110: best-effort — no locks dir means no locks
+    except OSError as e:
+        _warn("active_locks", e)
         return out
     for n in names:
         p = os.path.join(locks_dir, n)
@@ -102,7 +120,8 @@ def active_locks(locks_dir):
 def max_concurrent(config_path):
     try:
         return int(json.loads(_read(config_path)).get("maxConcurrent", 0))
-    except (ValueError, AttributeError):
+    except (ValueError, AttributeError) as e:
+        _warn("max_concurrent", e)
         return 0
 
 
@@ -111,7 +130,8 @@ def pinned_files(lock_paths):
     for lp in lock_paths:
         try:
             data = json.loads(_read(lp))
-        except ValueError:
+        except ValueError as e:
+            _warn("pinned_files", e, os.path.basename(lp))
             continue
         for f in data.get("files") or []:
             pinned.add(_norm(str(f)))
@@ -122,15 +142,21 @@ def run_names(runs_dir):
     try:
         return [n for n in os.listdir(runs_dir)
                 if os.path.isdir(os.path.join(runs_dir, n))]
-    except OSError:
+    except FileNotFoundError:
+        return []  # nmb1110: best-effort — no runs dir means nothing ran
+    except OSError as e:
+        _warn("run_names", e)
         return []
 
 
 def state_ran(state_path):
     """state.json -> (installedAt, ran brief-name stems, ran sha256 hashes)."""
+    raw = _read(state_path)
     try:
-        data = json.loads(_read(state_path))
-    except ValueError:
+        data = json.loads(raw)
+    except ValueError as e:
+        if raw.strip():  # nmb1110: corrupt state hides already-ran -> report
+            _warn("state_ran", e)
         data = {}
     names, hashes = set(), set()
     for key, row in (data.get("runs") or {}).items():
@@ -178,7 +204,8 @@ def _sha256_file(path):
     try:
         with open(path, "rb") as f:
             return hashlib.sha256(f.read()).hexdigest()
-    except OSError:
+    except OSError as e:
+        _warn("_sha256_file", e, os.path.basename(str(path)))
         return ""
 
 
@@ -195,7 +222,10 @@ def classify_briefs(downloads_dir, run_dirs, ran_names, ran_hashes, qrefs,
     eligible, blocked, detail = [], {}, []
     try:
         names = sorted(os.listdir(downloads_dir))
-    except OSError:
+    except FileNotFoundError:
+        return eligible, blocked, detail  # nmb1110: best-effort — empty inbox
+    except OSError as e:
+        _warn("classify_briefs", e)
         return eligible, blocked, detail
     rdirs = [rd.lower() for rd in run_dirs]
     for n in names:
@@ -223,6 +253,7 @@ def classify_briefs(downloads_dir, run_dirs, ran_names, ran_hashes, qrefs,
             try:
                 mtime = dt.datetime.fromtimestamp(os.path.getmtime(path))
             except OSError:
+                # nmb1110: best-effort — file may vanish between listdir/stat
                 mtime = None
             if mtime is None or mtime < auto_since:
                 reason = "stale_unmarked"
@@ -244,12 +275,12 @@ def _digest_ts(cell, now):
     try:
         ts = dt.datetime(now.year, mo, d, h, mi)
     except ValueError:
-        return None
+        return None  # nmb1110: best-effort — malformed digest date cell
     if ts > now + dt.timedelta(hours=1):
         try:
             ts = ts.replace(year=now.year - 1)
         except ValueError:
-            return None
+            return None  # nmb1110: best-effort — Feb-29 year rollover
     return ts
 
 
@@ -295,7 +326,7 @@ def channel_candidates(channel_path, since):
                 ts = dt.datetime.strptime(
                     m.group(1) + " " + m.group(2), "%Y-%m-%d %H:%M")
             except ValueError:
-                ts = None
+                ts = None  # nmb1110: best-effort — malformed channel ts
         if ts is not None and ts < since:
             continue
         parts = line.split("|")
@@ -326,7 +357,7 @@ def report_candidates(handoff_dir, since_ts):
                 if os.path.getmtime(p) < since_ts:
                     continue
             except OSError:
-                continue
+                continue  # nmb1110: best-effort — file vanished mid-walk
             rel = os.path.relpath(p, handoff_dir)
             for i, line in enumerate(_read(p).splitlines(), 1):
                 if "NEXT" not in line.upper() and "남은" not in line:
@@ -417,6 +448,7 @@ def main(argv=None):
                     help="print JSON payload to stdout")
     a = ap.parse_args(argv)
 
+    del _ERRORS[:]
     now = dt.datetime.now()
     since = now - dt.timedelta(hours=a.window_hours)
     locks = active_locks(a.locks_dir)
@@ -426,7 +458,8 @@ def main(argv=None):
     installed_at, ran_names, ran_hashes = state_ran(a.state_file)
     try:
         auto_since = dt.datetime.fromisoformat(a.auto_since)
-    except ValueError:
+    except ValueError as e:
+        _warn("main(auto_since)", e, a.auto_since)
         auto_since = dt.datetime(1970, 1, 1)
     if auto_since.tzinfo is not None:
         auto_since = auto_since.astimezone().replace(tzinfo=None)
@@ -460,6 +493,7 @@ def main(argv=None):
         "windowHours": a.window_hours,
         "pinnedFiles": sorted(pinned),
         "candidates": build_proposal(cands, pinned, a.top),
+        "errors": list(_ERRORS),
     }
     os.makedirs(a.out_dir, exist_ok=True)
     stamp = now.strftime("%Y%m%d-%H%M")

@@ -4,6 +4,8 @@ Creates a fake runs dir:
   - 3 overlapping runs at 10:10-10:20 -> max concurrency must be 3
   - same brief 'alpha' launched twice   -> reruns must be 1
   - one later run after a 90-min hole  -> one idle gap > 60 min
+  - runs under _archive/<category>/    -> counted with scanned.archive
+  - embedded queue ts + run.json ISO   -> queue-wait / startup-lag pctiles
 Verdict: PASS + exit 0 when every metric matches.
 """
 import contextlib
@@ -150,6 +152,54 @@ def main():
                      "--hours", "5", "--now", "2026-11-01 13:00:00", "--json", "--no-write"])
         p3 = json.loads(buf3.getvalue())
         check("rate_limited count", p3["runs"]["rate_limited"], 1)
+
+    with tempfile.TemporaryDirectory() as runs:
+        for start, end, suffix in (
+            ("10:00:00", "10:45:00", "aaaa0001"),
+            ("10:10:00", "10:20:00", "bbbb0002"),
+            ("10:30:00", "10:35:00", "cccc0003"),
+            ("10:45:00", "10:50:00", "dddd0004"),
+        ):
+            timestamp = start.replace(":", "")
+            folder = f"20261101-{timestamp}_PASTE_DEVIN_nested_20261101_{suffix}"
+            _mkrun(runs, folder, _t(f"2026-11-01 {end}"), verdict="DONE")
+        now = _t("2026-11-01 11:00:00")
+        rows = fp.scan_runs(runs, now - dt.timedelta(hours=1), now)
+        reruns = fp.compute(rows, now, 1, 0)["reruns"]
+        check("nested rerun overlaps", reruns["overlap"], 2)
+        check("reruns after all finished", reruns["after_done"], 1)
+
+    # _archive/<category>/ runs are scanned; inner folder timestamp -> queue
+    # wait, runner-output/run.json startedAt (ISO UTC) -> startup lag.
+    with tempfile.TemporaryDirectory() as runs5, tempfile.TemporaryDirectory() as locks5, tempfile.TemporaryDirectory() as out5:
+        cat = os.path.join(runs5, "_archive", "codexsub")
+        d1 = _mkrun(cat, "20261101-110000_PASTE_DEVIN_codexsub-20261101-103000-alpha_20261101_aaaa1111",
+                    _t("2026-11-01 11:20:00"), verdict="DONE")
+        ro = os.path.join(d1, "runner-output")
+        os.makedirs(ro, exist_ok=True)
+        rj = os.path.join(ro, "run.json")
+        with open(rj, "w", encoding="utf-8") as f:
+            json.dump({"startedAt": _t("2026-11-01 11:00:05").astimezone(dt.timezone.utc).isoformat()}, f)
+        os.utime(rj, (_t("2026-11-01 11:20:00").timestamp(),) * 2)
+        _mkrun(cat, "20261101-120000_PASTE_DEVIN_codexsub-20261101-114500-beta_20261101_bbbb2222",
+               _t("2026-11-01 12:10:00"), verdict="PARTIAL")
+        _mkrun(runs5, "20261101-130000_PASTE_DEVIN_top_20261101_cccc3333",
+               _t("2026-11-01 13:05:00"), verdict="DONE")
+
+        buf5 = io.StringIO()
+        with contextlib.redirect_stdout(buf5):
+            rc5 = fp.main(["--runs-dir", runs5, "--locks-dir", locks5, "--out-dir", out5,
+                           "--hours", "5", "--now", "2026-11-01 14:00:00", "--json", "--no-write"])
+        check("exit code #archive", rc5, 0)
+        p5 = json.loads(buf5.getvalue())
+        check("archive+top runs total", p5["runs"]["total"], 3)
+        check("scanned archive", p5["scanned"]["archive"], 2)
+        check("scanned top_level", p5["scanned"]["top_level"], 1)
+        check("queue-wait count", p5["lag"]["queue_wait_min"]["count"], 2)
+        check("queue-wait p50 min", p5["lag"]["queue_wait_min"]["p50"], 22.5)
+        check("queue-wait max min", p5["lag"]["queue_wait_min"]["max"], 30.0)
+        check("startup-lag count", p5["lag"]["startup_lag_s"]["count"], 1)
+        check("startup-lag p50 s", p5["lag"]["startup_lag_s"]["p50"], 5.0)
 
     print("RESULT: " + ("PASS" if not fails else "FAIL %s" % fails))
     return 0 if not fails else 1

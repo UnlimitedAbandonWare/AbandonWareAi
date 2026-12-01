@@ -1,0 +1,140 @@
+"""Select a Devin model from a caller-supplied Free catalog snapshot."""
+
+import json
+import os
+import re
+from datetime import datetime
+from pathlib import Path
+from typing import Literal, TypedDict
+
+
+# datetime.fromisoformat can normalize out-of-range offset minutes.
+_ISO_OFFSET = re.compile(r"(?:Z|[+-](?:[01][0-9]|2[0-3])(?::?[0-5][0-9])?)\Z")
+DEFAULT_MANAGED_MODEL = "swe-2-1-max"
+MANAGED_MODEL_FAMILIES = {
+    DEFAULT_MANAGED_MODEL: "swe-2-1",
+    "swe-2-max": "swe-2",
+    "swe-2-flash-max": "swe-2-flash",
+}
+
+
+def managed_model_settings(config_file=None):
+    if config_file is None:
+        config_file = (Path(os.environ.get("USERPROFILE", str(Path.home()))) /
+                       "grokbot-tools/devin-dispatch/dispatch.config.json")
+    try:
+        document = json.loads(Path(config_file).read_text(encoding="utf-8-sig"))
+        policy = document["managedLocalModel"]
+        model = policy["model"]
+        deadline = _expiry(policy["freeUntilExclusive"])
+        if model in MANAGED_MODEL_FAMILIES and policy["paidFallback"] is False:
+            return model, deadline
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return None, None
+
+
+def managed_model_id():
+    return managed_model_settings()[0] or DEFAULT_MANAGED_MODEL
+
+
+def exact_free_model(catalog, model):
+    if model not in MANAGED_MODEL_FAMILIES:
+        return False
+    try:
+        if model not in _free_models(catalog):
+            return False
+    except ValueError:
+        return False
+    return any(family.get("family_uid") == MANAGED_MODEL_FAMILIES[model] and
+               any(variant["model_uid"] == model for variant in family["variants"])
+               for family in catalog["families"])
+
+
+class Selection(TypedDict):
+    model: str | None
+    phase: Literal["max", "flash", "fallback"]
+    reason: str
+    valid_until: datetime | None
+
+
+def _expiry(value: object) -> datetime:
+    if not isinstance(value, str) or not _ISO_OFFSET.search(value.partition("T")[2]):
+        raise ValueError("Expected an ISO datetime with a UTC offset")
+    return datetime.fromisoformat(value)
+
+
+def _nonempty_text(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and value == value.strip()
+
+
+def _model_ids(value: object) -> list[str]:
+    if not isinstance(value, list) or any(not _nonempty_text(uid) for uid in value):
+        raise ValueError("Expected a list of model UIDs")
+    return value
+
+
+def _free_models(catalog: object) -> set[str]:
+    if not isinstance(catalog, dict) or not isinstance(catalog.get("families"), list):
+        raise ValueError("invalid_catalog")
+
+    tiers: dict[str, str] = {}
+    for family in catalog["families"]:
+        if not isinstance(family, dict) or not isinstance(family.get("variants"), list):
+            raise ValueError("invalid_catalog")
+        for variant in family["variants"]:
+            if not isinstance(variant, dict):
+                raise ValueError("invalid_catalog")
+            uid, tier = variant.get("model_uid"), variant.get("cost_tier")
+            if not _nonempty_text(uid) or not _nonempty_text(tier):
+                raise ValueError("invalid_catalog")
+            if uid in tiers:
+                raise ValueError("duplicate_model_uid")
+            tiers[uid] = tier
+    return {uid for uid, tier in tiers.items() if tier == "Free"}
+
+
+def select_model(policy: object, catalog: object, now: datetime) -> Selection:
+    """Use the active window's first eligible model from the supplied snapshot."""
+    result: Selection = {
+        "model": None, "phase": "fallback", "reason": "invalid_policy", "valid_until": None,
+    }
+    if not isinstance(now, datetime) or now.utcoffset() is None:
+        result["reason"] = "invalid_now"
+        return result
+    if not isinstance(policy, dict) or policy.get("paidFallback") is not False:
+        return result
+    try:
+        max_until = _expiry(policy.get("maxUntilExclusive"))
+        flash_until = _expiry(policy.get("flashUntilExclusive"))
+        max_models = _model_ids(policy.get("maxModels"))
+        flash_models = _model_ids(policy.get("flashModels"))
+        fallback_models = _model_ids(policy.get("fallbackModels"))
+    except ValueError:
+        return result
+    if max_until > flash_until:
+        return result
+
+    if now < max_until:
+        result["phase"], result["valid_until"] = "max", max_until
+        ordered_models = max_models
+    elif now < flash_until:
+        result["phase"], result["valid_until"] = "flash", flash_until
+        ordered_models = flash_models
+    else:
+        ordered_models = fallback_models
+
+    try:
+        free_models = _free_models(catalog)
+    except ValueError as exc:
+        result["reason"] = str(exc)
+        return result
+    if result["phase"] == "fallback":
+        free_models.difference_update(flash_models)
+
+    for uid in ordered_models:
+        if uid in free_models:
+            result["model"], result["reason"] = uid, "selected"
+            return result
+    result["reason"] = "no_free_model"
+    return result

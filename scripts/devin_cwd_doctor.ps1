@@ -59,7 +59,19 @@ if (-not $PinDir) { $PinDir = Join-Path $srcRootNorm 'var\devin-local-pin' }
 
 function Get-Sha12([string]$Path) {
   if (-not (Test-Path -LiteralPath $Path)) { return $null }
-  return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.Substring(0,12).ToLower()
+  $file = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+  $stream = [System.IO.File]::OpenRead($file)
+  try {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+      $digest = $sha.ComputeHash($stream)
+      return ([System.BitConverter]::ToString($digest, 0, 6)).Replace('-', '').ToLowerInvariant()
+    } finally {
+      $sha.Dispose()
+    }
+  } finally {
+    $stream.Dispose()
+  }
 }
 
 function Backup-File([string]$Path) {
