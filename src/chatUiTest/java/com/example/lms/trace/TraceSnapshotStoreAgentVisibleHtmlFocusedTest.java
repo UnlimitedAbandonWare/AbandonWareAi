@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.support.DefaultListableBeanFactory;
 
 import java.lang.reflect.Field;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 import static java.util.Map.entry;
@@ -122,13 +123,55 @@ class TraceSnapshotStoreAgentVisibleHtmlFocusedTest {
         assertFalse(html.contains("Cookie"));
     }
 
+    @Test
+    void heartbeatEvidenceTraceKeysSurviveLargeTraceTruncation() {
+        TraceSnapshotStore store = enabledStore(20, 800);
+        Map<String, Object> rawTrace = new LinkedHashMap<>();
+        for (int i = 0; i < 900; i++) {
+            rawTrace.put("filler.entry." + i, i);
+        }
+        rawTrace.put("chat.harmony.postprocess.decision", "verified_answer");
+        rawTrace.put("chat.harmony.postprocess.agentVisible", true);
+        rawTrace.put("chat.harmony.postprocess.reason", "all_checks_passed");
+        rawTrace.put("debug.ai.metrics.nextAction", "continue_observing_chat_harmony");
+        rawTrace.put("debug.ai.metrics.nextReason", "chat_harmony_observed");
+        rawTrace.put("traceMemory.triggered", false);
+        rawTrace.put("traceMemory.checkpoint.stage", "post_answer");
+        rawTrace.put("traceMemory.recovery.route", "continue_trace_memory_checkpointing");
+        rawTrace.put("traceMemory.suspectPayload.isolated", false);
+        rawTrace.put("traceMemory.fingerprint.current", "hash:0123456789ab");
+
+        String id = store.captureCustom("chat_harmony_persist", "POST", "/api/chat", 200, null, rawTrace, null);
+
+        assertNotNull(id);
+        TraceSnapshotStore.TraceSnapshot snapshot = store.get(id).orElseThrow();
+        assertEquals(910, snapshot.traceEntryCount());
+        assertTrue(snapshot.trace().size() <= 800);
+        assertTrue(snapshot.trace().containsKey("filler.entry.0"));
+        assertFalse(snapshot.trace().containsKey("filler.entry.899"));
+        assertEquals("verified_answer", snapshot.trace().get("chat.harmony.postprocess.decision"));
+        assertEquals(true, snapshot.trace().get("chat.harmony.postprocess.agentVisible"));
+        assertEquals("all_checks_passed", snapshot.trace().get("chat.harmony.postprocess.reason"));
+        assertEquals("continue_observing_chat_harmony", snapshot.trace().get("debug.ai.metrics.nextAction"));
+        assertEquals("chat_harmony_observed", snapshot.trace().get("debug.ai.metrics.nextReason"));
+        assertEquals(false, snapshot.trace().get("traceMemory.triggered"));
+        assertEquals("post_answer", snapshot.trace().get("traceMemory.checkpoint.stage"));
+        assertEquals("continue_trace_memory_checkpointing", snapshot.trace().get("traceMemory.recovery.route"));
+        assertEquals(false, snapshot.trace().get("traceMemory.suspectPayload.isolated"));
+        assertEquals("hash:0123456789ab", snapshot.trace().get("traceMemory.fingerprint.current"));
+    }
+
     private static TraceSnapshotStore enabledStore() {
+        return enabledStore(20, 100);
+    }
+
+    private static TraceSnapshotStore enabledStore(int maxSize, int maxEntries) {
         DefaultListableBeanFactory factory = new DefaultListableBeanFactory();
         TraceSnapshotStore store = new TraceSnapshotStore(factory.getBeanProvider(TraceHtmlBuilder.class));
         setField(store, "enabled", true);
-        setField(store, "maxSize", 20);
+        setField(store, "maxSize", maxSize);
         setField(store, "maxValueLen", 1000);
-        setField(store, "maxEntries", 100);
+        setField(store, "maxEntries", maxEntries);
         setField(store, "allowReasonsCsv", "");
         setField(store, "denyReasonsCsv", "");
         setField(store, "allowKeysCsv", "");

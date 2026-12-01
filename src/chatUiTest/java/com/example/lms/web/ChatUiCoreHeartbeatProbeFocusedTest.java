@@ -5,14 +5,19 @@ import com.example.lms.llm.LocalLlmSmokeHistoryDiagnosticsService;
 import com.example.lms.prompt.PromptBuilder;
 import com.example.lms.search.TraceStore;
 import com.example.lms.search.provider.HybridWebSearchProvider;
+import com.example.lms.service.trace.TraceHtmlBuilder;
+import com.example.lms.trace.TraceSnapshotStore;
 import com.example.lms.transform.QueryTransformer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.support.DefaultListableBeanFactory;
 
+import java.lang.reflect.Field;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
@@ -121,6 +126,33 @@ class ChatUiCoreHeartbeatProbeFocusedTest {
         assertEquals("agentDbContext", lane.get("lane"));
         assertEquals("WARN", lane.get("status"));
         assertEquals("agent_db_context_disabled", lane.get("reason"));
+    }
+
+    @Test
+    void enabledButUnavailableAgentDbDoesNotDegradeReadyCore() {
+        Map<String, Object> snapshot = ChatUiCoreHeartbeatProbe.snapshot(
+                "agent_db_context_probe_unavailable", provider(null),
+                provider(mock(PromptBuilder.class)), provider(mock(QueryTransformer.class)),
+                provider(mock(HybridWebSearchProvider.class)),
+                provider(null), provider(null), provider(null), provider(null));
+
+        assertEquals("OK", snapshot.get("status"));
+        assertEquals("desktop_only_ready", snapshot.get("decision"));
+        Map<String, Object> lane = mapList(snapshot.get("optionalLanes")).get(0);
+        assertEquals("WARN", lane.get("status"));
+        assertEquals("agent_db_context_unavailable", lane.get("reason"));
+    }
+
+    @Test
+    void missingCoreSearchStillDegradesHeartbeat() {
+        Map<String, Object> snapshot = ChatUiCoreHeartbeatProbe.snapshot(
+                "agent_db_context_probe_unavailable", provider(null),
+                provider(mock(PromptBuilder.class)), provider(mock(QueryTransformer.class)),
+                provider(null), provider(null), provider(null), provider(null), provider(null));
+
+        assertEquals("WARN", snapshot.get("status"));
+        assertEquals("core_beans_missing", snapshot.get("reason"));
+        assertEquals("restore_core_runtime_beans", snapshot.get("nextAction"));
     }
 
     @Test
@@ -244,6 +276,112 @@ class ChatUiCoreHeartbeatProbeFocusedTest {
         assertFalse(modelRuntime.toString().contains("ownerToken"));
         assertFalse(modelRuntime.toString().contains("private-token"));
         assertFalse(modelRuntime.toString().contains("rawSecret"));
+    }
+
+    @Test
+    void heartbeatEvidenceScanReachesPastTwentyHttpRequestSnapshots() {
+        TraceSnapshotStore store = traceSnapshotStore();
+
+        Map<String, Object> harmonyTrace = bulkTrace(900);
+        harmonyTrace.put("chat.harmony.postprocess.decision", "verified_answer");
+        harmonyTrace.put("chat.harmony.postprocess.agentVisible", true);
+        harmonyTrace.put("chat.harmony.postprocess.reason", "all_checks_passed");
+        harmonyTrace.put("chat.harmony.postprocess.weightedScore", 0.91d);
+        harmonyTrace.put("debug.ai.metrics.nextAction", "continue_observing_chat_harmony");
+        harmonyTrace.put("debug.ai.metrics.nextReason", "chat_harmony_observed");
+        String harmonyId = store.captureCustom("chat_harmony_persist", "POST", "/api/chat", 200, null,
+                harmonyTrace, null);
+
+        Map<String, Object> memoryTrace = bulkTrace(900);
+        memoryTrace.put("traceMemory.triggered", false);
+        memoryTrace.put("traceMemory.checkpoint.stage", "post_answer");
+        memoryTrace.put("traceMemory.recovery.route", "continue_trace_memory_checkpointing");
+        memoryTrace.put("traceMemory.suspectPayload.isolated", false);
+        memoryTrace.put("traceMemory.errorBreak.risk", "none");
+        memoryTrace.put("traceMemory.fingerprint.current", "hash:0123456789ab");
+        String memoryId = store.captureCustom("trace_memory_checkpoint", "POST", "/api/chat", 200, null,
+                memoryTrace, null);
+
+        for (int i = 0; i < 25; i++) {
+            store.captureCustom("http_request", "GET", "/static/app-" + i + ".js", 200, null,
+                    Map.of("ml.static.asset.index", i), null);
+        }
+
+        Map<String, Object> snapshot = ChatUiCoreHeartbeatProbe.snapshot(
+                "agent_db_context_disabled",
+                provider(null),
+                provider(mock(PromptBuilder.class)),
+                provider(mock(QueryTransformer.class)),
+                provider(mock(HybridWebSearchProvider.class)),
+                provider(null),
+                provider(null),
+                provider(null),
+                provider(store));
+
+        assertEquals("OK", snapshot.get("status"));
+
+        Map<String, Object> chatHarmony = map(snapshot.get("chatHarmony"));
+        assertEquals("OK", chatHarmony.get("status"));
+        assertEquals("latest_chat_harmony_trace", chatHarmony.get("reason"));
+        assertEquals("verified_answer", chatHarmony.get("latestDecision"));
+        assertEquals("all_checks_passed", chatHarmony.get("latestReason"));
+        assertEquals(906L, chatHarmony.get("latestTraceEntryCount"));
+
+        Map<String, Object> traceMemory = map(snapshot.get("traceMemory"));
+        assertEquals("OK", traceMemory.get("status"));
+        assertEquals("latest_trace_memory_trace", traceMemory.get("reason"));
+        assertEquals("post_answer", traceMemory.get("latestStage"));
+        assertEquals(906L, traceMemory.get("latestTraceEntryCount"));
+
+        Map<String, Object> health = map(snapshot.get("traceSnapshotHealth"));
+        assertEquals(20, health.get("summaryCount"));
+
+        assertEquals(harmonyId == null ? 0 : harmonyId.length(), chatHarmony.get("latestTraceIdLength"));
+        assertEquals(memoryId == null ? 0 : memoryId.length(), traceMemory.get("latestTraceIdLength"));
+    }
+
+    private static Map<String, Object> bulkTrace(int fillerCount) {
+        Map<String, Object> trace = new LinkedHashMap<>();
+        for (int i = 0; i < fillerCount; i++) {
+            trace.put("filler.entry." + i, i);
+        }
+        return trace;
+    }
+
+    private static TraceSnapshotStore traceSnapshotStore() {
+        DefaultListableBeanFactory factory = new DefaultListableBeanFactory();
+        TraceSnapshotStore store = new TraceSnapshotStore(factory.getBeanProvider(TraceHtmlBuilder.class));
+        setField(store, "enabled", true);
+        setField(store, "maxSize", 200);
+        setField(store, "maxValueLen", 1000);
+        setField(store, "maxEntries", 800);
+        setField(store, "allowReasonsCsv", "");
+        setField(store, "denyReasonsCsv", "");
+        setField(store, "allowKeysCsv", "");
+        setField(store, "allowKeysMode", "any");
+        setField(store, "denyKeysCsv", "");
+        setField(store, "captureSample", 1.0d);
+        setField(store, "minIntervalMs", 0L);
+        setField(store, "maxPerTrace", 0);
+        setField(store, "budgetWindowMs", 600_000L);
+        setField(store, "httpStatusMin", 400);
+        setField(store, "captureHttpOnDebug", true);
+        setField(store, "captureHttpOnMl", true);
+        setField(store, "captureHttpOnOrch", true);
+        setField(store, "captureHttpOnException", true);
+        setField(store, "htmlEnabled", false);
+        setField(store, "htmlMaxLen", 60_000);
+        return store;
+    }
+
+    private static void setField(Object target, String name, Object value) {
+        try {
+            Field field = target.getClass().getDeclaredField(name);
+            field.setAccessible(true);
+            field.set(target, value);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError("failed to set field " + name, e);
+        }
     }
 
     @SuppressWarnings("unchecked")

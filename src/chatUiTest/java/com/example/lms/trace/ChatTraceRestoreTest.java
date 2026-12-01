@@ -68,7 +68,7 @@ class ChatTraceRestoreTest {
     }
 
     @Test
-    void replayProjectionRemovesOnlyHtmlForSubscriberWithoutTracePermission() throws Exception {
+    void replayProjectionRemovesHtmlForSubscriberWithoutTracePermission() throws Exception {
         ServerSentEvent<ChatStreamEvent> original = ServerSentEvent
                 .<ChatStreamEvent>builder(ChatStreamEvent.trace("<details>private</details>"))
                 .event("trace").build();
@@ -84,6 +84,24 @@ class ChatTraceRestoreTest {
                 .<ChatStreamEvent>builder(ChatStreamEvent.token("synthetic token"))
                 .event("token").build();
         assertSame(token, project(token, false));
+    }
+
+    @Test
+    void replayProjectionRemovesNonHtmlDiagnosticsForGuestAndPreservesAdminEvent() throws Exception {
+        var debugSignal = new ChatStreamEvent.DebugFxSignal("pipeline", "ok", "neutral",
+                "synthetic debug", 1L, Map.of("maxTokens", "256"));
+        var transformer = new ChatStreamEvent.TransformerBlockSignal(
+                "model", "Model", "generate", "done", "ok", 1, 100L);
+        for (var diagnostic : List.of(ChatStreamEvent.debugFx(debugSignal),
+                ChatStreamEvent.transformer(List.of(transformer)))) {
+            var original = ServerSentEvent.builder(diagnostic).event(diagnostic.type()).id("synthetic-id").build();
+            var guest = project(original, false);
+            assertEquals(original.event(), guest.event());
+            assertEquals(original.id(), guest.id());
+            assertEquals(null, guest.data().debugFxSignal());
+            assertTrue(guest.data().transformerBlocks().isEmpty());
+            assertSame(original, project(original, true));
+        }
     }
 
     @SuppressWarnings("unchecked")

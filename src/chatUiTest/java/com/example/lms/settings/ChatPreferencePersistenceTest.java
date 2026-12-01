@@ -25,6 +25,23 @@ class ChatPreferencePersistenceTest {
         ReflectionTestUtils.setField(service, "entityManager", SharedEntityManagerCreator.createSharedEntityManager(emf));
     }
     @AfterEach void close() { emf.close(); }
+    @Test void explicitMemoryPersistsForOwnerAcrossRequestsAndRespectsConsentAndDeletion() {
+        String other = "b".repeat(64);
+        var consent = service.patch(owner, Map.of("memoryMode", "full"), List.of(), 0, null);
+        service.patch(other, Map.of("memoryMode", "full"), List.of(), 0, null);
+        assertTrue(service.ownerMemoryCommand(owner, "기억해: 표식=구름별-732", true).orElseThrow().contains("저장"));
+        assertEquals("구름별-732", service.ownerMemoryCommand(owner, "기억 불러와: 표식", true).orElseThrow());
+        assertFalse(service.ownerMemoryCommand(other, "기억 불러와: 표식", true).orElseThrow().contains("구름별"));
+        assertFalse(service.ownerMemoryCommand(owner, "기억 불러와: 표식", false).orElseThrow().contains("구름별"));
+        assertEquals(consent, service.read(owner));
+        var disabled = service.patch(owner, Map.of("memoryMode", "ephemeral"), List.of(), consent.revision(), consent.hash());
+        assertFalse(service.ownerMemoryCommand(owner, "기억 불러와: 표식", true).orElseThrow().contains("구름별"));
+        assertTrue(service.ownerMemoryCommand(owner, "기억 지워: 표식", false).orElseThrow().contains("지웠"));
+        service.patch(owner, Map.of("memoryMode", "full"), List.of(), disabled.revision(), disabled.hash());
+        assertFalse(service.ownerMemoryCommand(owner, "기억 불러와: 표식", true).orElseThrow().contains("구름별"));
+        assertTrue(service.ownerMemoryCommand(owner, "이 대화에선 짧게 답해", true).isEmpty());
+    }
+
     @Test void traceDisplayBooleanRoundtripUnsetAndOwnerIsolationPreserveMemory() {
         var off = service.patch(owner, Map.of("chatTraceEnabled", false, "memoryMode", "ephemeral"), List.of(), 0, null);
         assertEquals(false, service.read(owner).overrides().get("chatTraceEnabled"));

@@ -24,7 +24,8 @@ class ChatPreferenceSecurityTest {
     static final String A = "22222222-2222-4222-8222-222222222222", B = "33333333-3333-4333-8333-333333333333";
     static final java.util.Map<String, com.example.lms.service.ChatPreferenceService.State> states = new java.util.HashMap<>();
     @Configuration @EnableWebSecurity @EnableWebMvc @Import({AppSecurityConfig.class, com.example.lms.config.AdminTokenGuardWebMvcConfig.class,
-            com.example.lms.api.ChatPreferencesController.class})
+            com.example.lms.api.ChatPreferencesController.class, com.example.lms.api.RoutingSettingsController.class,
+            com.example.lms.api.SettingsController.class})
     static class Fixture {
 
         @Bean com.example.lms.web.ClientOwnerKeyResolver owner(jakarta.servlet.http.HttpServletRequest request) {
@@ -37,7 +38,23 @@ class ChatPreferenceSecurityTest {
         }
         @Bean com.example.lms.service.SettingsService settings() {
             var service = mock(com.example.lms.service.SettingsService.class);
-            when(service.getChatAdminOverrides()).thenReturn(java.util.Map.of()); return service;
+            when(service.getChatAdminOverrides()).thenReturn(java.util.Map.of());
+            when(service.getAllSettings()).thenReturn(java.util.Map.of(
+                    "CHAT_ROUTING_PROFILE_V1_LATEST_CHANGE", "operator-fixture", "TEMPERATURE", "0.2"));
+            return service;
+        }
+        @Bean com.example.lms.routing.RoutingSettingsService routingSettings() {
+            var service = mock(com.example.lms.routing.RoutingSettingsService.class);
+            var state = new com.example.lms.routing.RoutingSettingsService.State(
+                    0, null, com.example.lms.routing.RoutingProfile.empty());
+            when(service.readForOperations()).thenReturn(new com.example.lms.routing.RoutingSettingsService.OperationsState(state, null));
+            return service;
+        }
+        @Bean com.example.lms.routing.RoutingProfileResolver routingResolver() {
+            return mock(com.example.lms.routing.RoutingProfileResolver.class);
+        }
+        @Bean com.example.lms.api.SettingsCapabilityProjection routingCapabilities() {
+            return mock(com.example.lms.api.SettingsCapabilityProjection.class);
         }
         @Bean com.example.lms.service.ChatPreferenceService preferences() {
             var service = mock(com.example.lms.service.ChatPreferenceService.class);
@@ -69,7 +86,8 @@ class ChatPreferenceSecurityTest {
         states.clear(); context.register(Fixture.class); context.refresh();
         ReflectionTestUtils.setField(context.getBean(AdminTokenGuardInterceptor.class), "tokenRequired", true);
         ReflectionTestUtils.setField(context.getBean(AdminTokenGuardInterceptor.class), "expectedToken", "synthetic-fixture-capability");
-        mvc = MockMvcBuilders.webAppContextSetup(context).addFilters(new OwnerKeyBootstrapFilter(),
+        mvc = MockMvcBuilders.webAppContextSetup(context).addFilters(
+                new OwnerKeyBootstrapFilter(new com.example.lms.web.TrustedProxyPolicy("")),
                 context.getBean("springSecurityFilterChain", Filter.class)).build();
     }
     @AfterEach void close() { context.close(); }
@@ -122,5 +140,32 @@ class ChatPreferenceSecurityTest {
         assertEquals(403, mvc.perform(get("/admin/pipeline-status")).andReturn().getResponse().getStatus());
         assertEquals(403, mvc.perform(patch("/api/settings/routing").contentType("application/json").content("{}")).andReturn().getResponse().getStatus());
         assertEquals(403, mvc.perform(post("/api/settings/preferences").contentType("application/json").content("{}")).andReturn().getResponse().getStatus());
+    }
+    @Test void routingOperationsRequireAdministratorAndExcludeInternalStateFromGenericSettings() throws Exception {
+        String prefix = "/api/settings/routing/";
+        for (String action : java.util.List.of("read", "preview", "save", "rollback")) {
+            var anonymous = mvc.perform(post(prefix + action).contentType("application/json").content("{}"));
+            assertEquals(403, anonymous.andReturn().getResponse().getStatus());
+            var ordinary = mvc.perform(post(prefix + action).sessionAttr(
+                            org.springframework.security.web.context.HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY,
+                            new org.springframework.security.core.context.SecurityContextImpl(
+                                    new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(
+                                            "fixture-user", null, java.util.List.of(
+                                                    new org.springframework.security.core.authority.SimpleGrantedAuthority("ROLE_USER")))))
+                    .contentType("application/json").content("{}"));
+            assertEquals(403, ordinary.andReturn().getResponse().getStatus());
+        }
+        assertEquals(403, mvc.perform(post("/internal/agent/tools/invoke").contentType("application/json").content("{}"))
+                .andReturn().getResponse().getStatus());
+        var operator = mvc.perform(post(prefix + "read")
+                .header(AdminTokenGuardInterceptor.HEADER, "synthetic-fixture-capability")
+                .accept("application/json").contentType("application/json").content("{}"))
+                .andReturn().getResponse();
+        assertEquals(200, operator.getStatus());
+        assertTrue(operator.getContentAsString().contains("profileRevision"));
+        var general = mvc.perform(get("/api/settings").header(AdminTokenGuardInterceptor.HEADER, "synthetic-fixture-capability")
+                .accept("application/json")).andReturn().getResponse();
+        assertEquals(200, general.getStatus());
+        assertFalse(general.getContentAsString().contains("operator-fixture"));
     }
 }

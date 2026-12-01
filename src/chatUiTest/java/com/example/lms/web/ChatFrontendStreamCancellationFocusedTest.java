@@ -18,7 +18,9 @@ class ChatFrontendStreamCancellationFocusedTest {
         assertTrue(js.contains("function isActiveStreamRenderTarget(assistant, controller)"));
         assertTrue(js.contains("return assistant === activeStreamAssistant && controller === streamController"));
         String normalizedJs = js.replaceAll("\\s+", " ");
-        assertTrue(normalizedJs.contains("if (isActiveStreamRenderTarget(assistant, currentStreamController)) { renderChatEvent(eventPayload, assistant, effectiveType, exactFinalRun);"));
+        assertTrue(normalizedJs.contains("if (isActiveStreamRenderTarget(assistant, currentStreamController)) {"
+                + " updateRagProgress(cancelledStatus ? \"cancelled\" : effectiveType, eventPayload, statusSignal);"
+                + " renderChatEvent(eventPayload, assistant, effectiveType, exactFinalRun);"));
     }
 
     @Test
@@ -33,15 +35,24 @@ class ChatFrontendStreamCancellationFocusedTest {
     }
 
     @Test
-    void chatStreamsKeepWaitingUntilUserStopsInsteadOfAutoCancellingEvidenceAssembly() throws Exception {
+    void transportDeadlineKeepsTheExactRunAvailableForRecovery() throws Exception {
         String js = Files.readString(Path.of("main/resources/static/js/chat.js"), StandardCharsets.UTF_8);
+        String normalized = js.replaceAll("\\s+", " ");
+        assertTrue(js.contains("return streamServerBudgetMs(payload);"));
+        assertTrue(js.contains("meta[name=\"chat-request-budget-ms\"]"));
+        assertTrue(normalized.contains("elapsedMs >= streamAbsoluteCeilingMs || transportIdleMs() >= effectiveDeadlineMs"));
+        assertTrue(normalized.contains("const pendingRead = reader.read(); const read = clientDeadlinePromise == null"
+                + " ? pendingRead : Promise.race([pendingRead, clientDeadlinePromise]);"));
 
-        assertTrue(js.contains("function streamClientDeadlineMs(payload = {})"));
-        assertTrue(js.contains("return null;"));
-        assertTrue(js.contains("const clientDeadlineMs = streamClientDeadlineMs(payload);"));
-        assertTrue(js.contains("const clientDeadlinePromise = clientDeadlineMs == null ? null : new Promise"));
-        assertTrue(js.contains("if (clientDeadlineMs != null && (elapsedMs >= clientDeadlineMs"));
-        assertTrue(js.contains("const next = clientDeadlinePromise == null"));
-        assertTrue(js.contains("? await reader.read()"));
+        int deadline = js.indexOf("function triggerStreamClientDeadline(");
+        int heartbeat = js.indexOf("let streamHeartbeatTimer", deadline);
+        assertTrue(deadline >= 0 && heartbeat > deadline);
+        String detach = js.substring(deadline, heartbeat);
+        assertTrue(detach.contains("currentStreamController.abort()"));
+        assertFalse(detach.contains("requestServerCancel"));
+        assertFalse(detach.contains("clearActiveRunIdentity"));
+        assertFalse(detach.contains("streamCancelRequested = true"));
+        assertTrue(js.contains("await recoverExactRunAfterTransportLoss(expectedRun, loaderId)"));
+        assertTrue(js.contains("await requestServerCancelWithTimeout(expectedRun.sessionId, expectedRun.runToken)"));
     }
 }
