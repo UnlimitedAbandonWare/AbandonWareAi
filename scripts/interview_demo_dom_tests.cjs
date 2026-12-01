@@ -10,7 +10,7 @@ function harness(){
   const snapshot={assistId:'12345678-1234-1234-1234-123456789012',epoch:1,version:1,state:'RUNNING',outputConnections:1,card:null,metrics:{}};
   const fetch=async(url,options)=>{calls.push({url,options});if(url.endsWith('/card')){if(JSON.parse(options.body).kind==='status')return{ok:true,status:200,json:async()=>snapshot};if(rejectCard)throw Error('PRIVATE_TRANSPORT');return new Promise(resolve=>{releaseCard=()=>resolve({ok:true,status:200,json:async()=>({...snapshot,version:2,card:{text:'fixture',expiresAt:Date.now()+60000}})});});}return{ok:true,status:200,json:async()=>snapshot};};
   const document={getElementById:$,createElement:()=>new El(),querySelectorAll:s=>s==='input[name="kind"]'?radios:s==='[data-preset]'?presets:[],querySelector:s=>s==='input[name="kind"]:checked'?radios.find(r=>r.checked):s.startsWith('input[name="kind"][value=')?radios.find(r=>s.includes('"'+r.value+'"')):new El()};
-  let render;const logs=[];const window={InterviewCore:require(path.join(base,'interview/interview-core.js')),DisplayCore:{createClient:({onChange})=>{render=onChange;return{canSubmit:()=>false,cancel(){},setMessage(value){message=value;},submit(){submits++;onChange({phase:'LOADING',message});},newConversation(){}};}},addEventListener(){}};
+  let render;const logs=[];const window={RagInspector:require(path.join(base,'interview/rag-inspector.js')),InterviewCore:require(path.join(base,'interview/interview-core.js')),DisplayCore:{createClient:({onChange})=>{render=onChange;return{canSubmit:()=>false,cancel(){},setMessage(value){message=value;},submit(){submits++;onChange({phase:'LOADING',message});},newConversation(){}};}},addEventListener(){}};
   const context={window,document,console:{debug:(_tag,row)=>logs.push(row)},location:{origin:'http://192.168.1.4:18080'},performance,AbortController,Date,JSON,URL,Number,Math,setTimeout:f=>{timers.push(f);return timers.length;},clearTimeout(){},fetch,EventSource:class{addEventListener(){}close(){}}};
   vm.runInNewContext(fs.readFileSync(path.join(base,'interview/app.js'),'utf8'),context);
   return{$,calls,logs,presets,render,submits:()=>submits,connect:()=>$('connect-display').listeners.click(),send:()=>$('display-form').listeners.submit({preventDefault(){}}),edit:text=>{$('display-text').value=text;$('display-text').listeners.input();},reject:()=>{rejectCard=true;},release:()=>releaseCard()};
@@ -55,10 +55,15 @@ test('manual edits and a new question cannot reuse the prior answer provenance',
 });
 
 test('processing and terminal status use the same request once without publishing private text',async()=>{
-  for(const terminal of ['rate-limited','admission-unavailable','outcome-unknown','RESULT','FALLBACK']){
+  for(const terminal of ['rate-limited','admission-unavailable','outcome-unknown','RESULT','FALLBACK','HELD']){
     const h=harness();await h.connect();
     h.render({phase:'LOADING',message:'PRIVATE_QUESTION',metrics:{requestId:'request-status-1'}});
-    const state=['RESULT','FALLBACK'].includes(terminal)?{phase:'RESULT',message:'PRIVATE_QUESTION',result:{answer:'PRIVATE_ANSWER',sources:[],fallback:terminal==='FALLBACK'},metrics:{requestId:'request-status-1',roundTripMs:1}}:{phase:'ERROR',message:'PRIVATE_QUESTION',error:{code:terminal,message:'Safe state'},metrics:{requestId:'request-status-1'}};
+    const state=['RESULT','FALLBACK','HELD'].includes(terminal)?{phase:'RESULT',message:'PRIVATE_QUESTION',result:{answer:'PRIVATE_ANSWER',sources:[],fallback:terminal==='FALLBACK',held:terminal==='HELD'},metrics:{requestId:'request-status-1',roundTripMs:1}}:{phase:'ERROR',message:'PRIVATE_QUESTION',error:{code:terminal,message:'Safe state'},metrics:{requestId:'request-status-1'}};
+    if(terminal==='HELD'){
+      h.render(state);assert.equal(h.$('use-answer').disabled,true);
+      assert.equal(h.$('use-summary').disabled,true);
+      assert.match(h.$('answer-state').textContent,/보류/);
+    }
     h.render(state);h.render(state);await new Promise(setImmediate);
     const bodies=h.calls.filter(x=>x.url.endsWith('/card')).map(x=>JSON.parse(x.options.body));
     assert.equal(bodies.length,2);assert.deepEqual(bodies.map(b=>b.requestState),['LOADING',terminal]);

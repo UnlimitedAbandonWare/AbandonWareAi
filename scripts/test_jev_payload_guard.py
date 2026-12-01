@@ -10,7 +10,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = Path(__file__).with_name("jev_payload_guard.py")
-GOOD = ROOT / "data" / "agent-handoff" / "grok-jev-v2-support-20260930" / "java_evaluate_request.json"
+_CANONICAL_GOOD = ROOT / "scripts" / "fixtures" / "jev" / "java_evaluate_request.json"
+_LEGACY_GOOD = ROOT / "data" / "agent-handoff" / "grok-jev-v2-support-20260930" / "java_evaluate_request.json"
+GOOD = _CANONICAL_GOOD if _CANONICAL_GOOD.is_file() else _LEGACY_GOOD
 SPEC = importlib.util.spec_from_file_location("jev_payload_guard", SCRIPT)
 MOD = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MOD)

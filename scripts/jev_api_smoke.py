@@ -200,12 +200,12 @@ def _ledger_append(result, env):
         usage=usage, cost=delegate.get("cost")))
 
 
-def _budget_gate(base):
+def _budget_gate(base, *, allow_expired_period=False):
     """라이브 전송 직전 게이트. 거부 사유 문자열 또는 None."""
     host = (base.get("endpointHost") or "").lower()
     if jev_ledger is None:
         return "ledger-unavailable" if host == GATEWAY_HOST else None
-    return jev_ledger.gate(host)
+    return jev_ledger.gate(host, allow_expired_period=allow_expired_period)
 
 
 def _mtime_utc(path):
@@ -401,6 +401,8 @@ def main():
         description="Jev smoke thin wrapper -> jev_gateway_smoke.mjs (dry-run default)")
     ap.add_argument("--live", action="store_true",
                     help="run the delegate once (single POST)")
+    ap.add_argument("--allow-expired-period", action="store_true",
+                    help="ignore only the historical cutoff for one live smoke attempt")
     ap.add_argument("--ledger-append-shadow", metavar="LOG",
                     help="append app-shadow [AWX][jev] httpStatus>0 lines from LOG")
     ap.add_argument("--ledger-backfill", metavar="PATH",
@@ -408,6 +410,10 @@ def main():
     ap.add_argument("--ledger-summary", action="store_true",
                     help="print the JEV_SPEND ledger summary line")
     args = ap.parse_args()
+    if args.allow_expired_period and (
+        not args.live or args.ledger_summary or args.ledger_backfill or args.ledger_append_shadow
+    ):
+        ap.error("--allow-expired-period requires --live without ledger operations")
 
     if args.ledger_summary:
         return _ledger_summary()
@@ -469,7 +475,9 @@ def main():
     cmd[0] = node
 
     # P-1 사전 차단: 실제 게이트웨이 라이브 전송만 게이트한다 (loopback/mock 제외).
-    refuse = _budget_gate(base)
+    if args.allow_expired_period:
+        base["allowExpiredPeriod"] = True
+    refuse = _budget_gate(base, allow_expired_period=args.allow_expired_period)
     if refuse:
         result = dict(base, mode="live", verdict="BLOCKED",
                       reason="budget_refused:" + refuse,

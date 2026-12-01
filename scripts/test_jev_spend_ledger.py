@@ -17,10 +17,13 @@ import unittest
 from contextlib import redirect_stderr
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "scripts" / "apikit"))
 import jev_ledger  # noqa: E402
+import jev_api_smoke  # noqa: E402
 
 UTC = datetime.timezone.utc
 KST = jev_ledger.KST
@@ -217,6 +220,67 @@ class EnvOverride(LedgerCase):
                 del os.environ["AWX_JEV_LEDGER"]
             else:
                 os.environ["AWX_JEV_LEDGER"] = old
+
+
+class ExpiredPeriodSmoke(LedgerCase):
+    AFTER_CUTOFF = jev_ledger.PERIOD_END_KST + datetime.timedelta(days=1)
+
+    def test_explicit_override_preserves_other_refusals(self):
+        cases = (
+            ("day-cap", {"dayCount": jev_ledger.DAY_CAP}, "s-run"),
+            ("period-cap", {"totalUsd": jev_ledger.PERIOD_CAP_USD}, "s-run"),
+            ("auth-fail-today", {"authFailToday": True}, "s-run"),
+            ("rate-limit-today", {"rateLimitToday": 2}, "s-run"),
+            ("session-missing", {}, ""),
+            ("session-cap", {"sessionCount": jev_ledger.SESSION_CAP}, "s-run"),
+        )
+        for expected, summary, session in cases:
+            with self.subTest(reason=expected), mock.patch.object(
+                jev_ledger, "summarize", return_value={
+                    "dayCount": 0, "totalUsd": 0.0, "authFailToday": False,
+                    "rateLimitToday": 0, "sessionCount": 0, **summary,
+                },
+            ):
+                self.assertEqual(jev_ledger.gate(
+                    jev_ledger.GATEWAY_HOST, env={"AWX_AGENT_SESSION": session},
+                    now=self.AFTER_CUTOFF, path=self.path, allow_expired_period=True,
+                ), expected)
+
+    def test_wrapper_opt_in_spawns_once_and_records_attempt(self):
+        delegate = subprocess.CompletedProcess(
+            [], 0, '{"attempts":1,"jevResult":"PASS","httpStatus":200}', "")
+        with mock.patch.dict(os.environ, {"AWX_AGENT_SESSION": "s-run"}, clear=True), \
+             mock.patch.object(jev_api_smoke, "DEFAULT_OUTDIR", Path(self.dir.name)), \
+             mock.patch.object(jev_api_smoke, "_env_for_child",
+                               side_effect=lambda metadata: dict(os.environ)), \
+             mock.patch.object(jev_ledger, "ledger_path", return_value=self.path), \
+             mock.patch.object(jev_ledger, "_now_utc",
+                               side_effect=lambda now=None: now or self.AFTER_CUTOFF), \
+             mock.patch.object(shutil, "which", return_value="node"), \
+             mock.patch.object(subprocess, "run", return_value=delegate) as spawn, \
+             mock.patch("sys.stdout", new_callable=io.StringIO), \
+             redirect_stderr(io.StringIO()):
+            with mock.patch.object(sys, "argv", ["jev_api_smoke.py", "--live"]):
+                self.assertEqual(jev_api_smoke.main(), jev_ledger.GATE_EXIT)
+            spawn.assert_not_called()
+            with mock.patch.object(sys, "argv", [
+                "jev_api_smoke.py", "--live", "--allow-expired-period",
+            ]):
+                self.assertEqual(jev_api_smoke.main(), 0)
+            spawn.assert_called_once()
+        entries = jev_ledger.iter_entries(self.path)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["httpStatus"], 200)
+        self.assertEqual(entries[0]["session"], "s-run")
+
+    def test_wrapper_rejects_override_outside_live_smoke(self):
+        for other_args in ([], ["--live", "--ledger-summary"]):
+            with self.subTest(args=other_args), mock.patch.object(sys, "argv", [
+                "jev_api_smoke.py", "--allow-expired-period", *other_args,
+            ]), redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as err:
+                jev_api_smoke.main()
+            self.assertEqual(err.exception.code, 2)
+            self.assertIn("requires --live without ledger operations", stderr.getvalue())
 
 
 @unittest.skipUnless(shutil.which("node"), "node not on PATH")

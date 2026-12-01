@@ -79,7 +79,7 @@ def parse_stdout(out: bytes):
 
 
 class WorkGuardWrapperFixtures(unittest.TestCase):
-    """Process branches of the unchanged wrapper, isolated from the real guard."""
+    """Process branches of the wrapper, isolated from project policy."""
     def fixture(self):
         import tempfile
         temp = tempfile.TemporaryDirectory(prefix='guard wrapper spaces ')
@@ -88,7 +88,7 @@ class WorkGuardWrapperFixtures(unittest.TestCase):
         (root / 'scripts').mkdir()
         return root
 
-    def run_wrapper(self, root, source, *, spawn_failure=False):
+    def run_wrapper(self, root, source, *, spawn_failure=False, stdin=b'{}'):
         import shutil, time
         wrapper = ROOT / 'scripts/agent_work_guard.ps1'
         powershell = shutil.which(PWSH)
@@ -100,13 +100,45 @@ class WorkGuardWrapperFixtures(unittest.TestCase):
             env['PATH'] = str(root)
         started = time.perf_counter()
         proc = subprocess.run([powershell, '-NoProfile', '-NonInteractive', '-ExecutionPolicy',
-            'Bypass', '-File', str(wrapper)], input=b'{}', capture_output=True, env=env,
+            'Bypass', '-File', str(wrapper)], input=stdin, capture_output=True, env=env,
             cwd=str(root), timeout=20)
         rows=[]
         trace=root / 'var/agent-work-guard/hook-trace.jsonl'
         if trace.exists():
             rows=[json.loads(line) for line in trace.read_text(encoding='utf-8-sig').splitlines()]
         return proc, rows, time.perf_counter()-started
+
+    def test_large_valid_event_reaches_real_guard(self):
+        root = self.fixture()
+        (root / 'scripts/awx_paths.py').write_bytes((ROOT / 'scripts/awx_paths.py').read_bytes())
+        source = (ROOT / 'scripts/agent_work_guard.py').read_text(encoding='utf-8')
+        event = {"hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_use_id": "large-fixture",
+                 "tool_input": {"command": "python -V"}, "tool_response": {"output": "x" * 66000}}
+        for encoding in ("utf-8", "utf-8-sig"):
+            with self.subTest(encoding=encoding):
+                encoded = json.dumps(event).encode(encoding)
+                proc, rows, _ = self.run_wrapper(root, source, stdin=encoded)
+                self.assertEqual(0, proc.returncode)
+                self.assertEqual(b'', proc.stderr)
+                self.assertTrue(any(r.get('toolUseId') == 'large-fixture' and
+                                    r.get('declaredCommandFamily') == 'python' for r in rows))
+
+    def test_wrapper_drains_both_pipes_before_child_exit(self):
+        source = ("import sys\nsys.stdin.read()\n"
+                  "sys.stderr.write('x' * 70000)\nsys.stdout.write('y' * 70000)\n")
+        proc, rows, _ = self.run_wrapper(self.fixture(), source)
+        self.assertEqual(0, proc.returncode)
+        self.assertEqual(b'x' * 70000, proc.stderr)
+        self.assertEqual(b'y' * 70000, proc.stdout)
+        self.assertEqual(['enter', 'exit'], [r['phase'] for r in rows])
+
+    def test_wrapper_rejects_over_limit_with_a_trace_without_starting_child(self):
+        root = self.fixture()
+        source = "raise AssertionError('child must not run')"
+        proc, rows, _ = self.run_wrapper(root, source, stdin=b'x' * (1024 * 1024 + 1))
+        self.assertEqual(0, proc.returncode)
+        self.assertEqual(b'work-guard: hook-input-oversize', proc.stderr)
+        self.assertEqual(['enter', 'oversize'], [r['phase'] for r in rows])
 
     def test_wrapper_forwards_exit_stdout_stderr_without_trace_leak(self):
         for code in (0, 1, 2):
@@ -177,6 +209,25 @@ class CommandShape(unittest.TestCase):
                                      "%s %s[%s][%s] interpolates away $vars"
                                      % (cfg_path.name, event, gi, hi))
 
+    def test_codex_powershell_commands_hide_console(self):
+        # w12: every remaining Windows powershell spawn in .codex/hooks.json
+        # must hide its console and skip interactive/profile work so no window
+        # flashes on each prompt or edit.
+        cfg = load(ROOT / ".codex" / "hooks.json")
+        required = ("-windowstyle hidden", "-nologo", "-noprofile",
+                    "-noninteractive")
+        for event, gi, hi, hook in iter_hooks(cfg):
+            for field in ("command", "commandWindows"):
+                cmd = hook.get(field) or ""
+                if "powershell" not in cmd.lower():
+                    continue
+                lowered = cmd.lower()
+                for flag in required:
+                    self.assertIn(flag, lowered,
+                                  "%s %s[%s][%s] %s lacks %s"
+                                  % (cfg.get("description", "hooks.json"),
+                                     event, gi, hi, field, flag))
+
 
 class CodexContract(unittest.TestCase):
     """Each Codex-wired hook gets exit+stdout checked against the strict schema."""
@@ -233,6 +284,73 @@ class CodexContract(unittest.TestCase):
         self.assertEqual(0, code)
         kind, _ = parse_stdout(out)
         self.assertEqual("empty", kind)
+
+    def test_failed_search_offers_advice_without_replacing_output(self):
+        event = {"hook_event_name": "PostToolUse", "tool_name": "Bash",
+                 "tool_input": {"command": "rg --files scripts"},
+                 "tool_response": {"exit_code": 127,
+                                   "stderr": "bash: line 1: rg: command not found"}}
+        code, out, err = self.hook_run("Recording path/retry work guard", event)
+        self.assertEqual((0, b""), (code, err))
+        kind, payload = parse_stdout(out)
+        self.assertEqual("object", kind)
+        self.assertEqual({"hookSpecificOutput"}, set(payload))
+        context = payload["hookSpecificOutput"]
+        self.assertEqual("PostToolUse", context["hookEventName"])
+        self.assertIn("Get-ChildItem", context["additionalContext"])
+
+    def test_compaction_recalls_tool_recipe(self):
+        event = {"hook_event_name": "SessionStart", "source": "compact"}
+        group, = [group for group in self.cfg["hooks"]["SessionStart"] if any(
+            hook.get("statusMessage") == "Recalling tool recovery options" for hook in group["hooks"]
+        )]
+        self.assertEqual("^compact$", group["matcher"])
+        code, out, err = self.hook_run("Recalling tool recovery options", event)
+        self.assertEqual((0, b""), (code, err))
+        kind, payload = parse_stdout(out)
+        self.assertEqual("object", kind)
+        self.assertEqual({"hookSpecificOutput"}, set(payload))
+        context = payload["hookSpecificOutput"]
+        self.assertEqual("SessionStart", context["hookEventName"])
+        self.assertIn("scripts/dot_tool_pick.py --recipe", context["additionalContext"])
+        self.assertIn("verify the original requirement", context["additionalContext"])
+
+    def test_checkpoint_resume_hook_does_not_inject_unbound_context(self):
+        group, = [group for group in self.cfg["hooks"]["SessionStart"] if any(
+            hook.get("statusMessage") == "Recovering the active task checkpoint" for hook in group["hooks"]
+        )]
+        self.assertEqual("^(resume|compact)$", group["matcher"])
+        event = {"hook_event_name": "SessionStart", "source": "resume",
+                 "session_id": "unbound-test-session", "cwd": str(ROOT)}
+        code, out, err = self.hook_run("Recovering the active task checkpoint", event)
+        self.assertEqual((0, b""), (code, err))
+        self.assertEqual(("object", {}), parse_stdout(out))
+
+    def test_session_start_cockpit_hook_covers_startup_resume_compact(self):
+        group, = [group for group in self.cfg["hooks"]["SessionStart"] if any(
+            hook.get("statusMessage") == "Injecting fixed core and session cockpit" for hook in group["hooks"]
+        )]
+        self.assertEqual("^(startup|resume|compact)$", group["matcher"])
+        event = {"hook_event_name": "SessionStart", "source": "startup",
+                 "session_id": "ct-startup", "cwd": str(ROOT)}
+        code, out, err = self.hook_run("Injecting fixed core and session cockpit", event)
+        self.assertEqual((0, b""), (code, err))
+        kind, payload = parse_stdout(out)
+        self.assertEqual("object", kind)
+        self.assertEqual({"hookSpecificOutput"}, set(payload))
+        ctx = payload["hookSpecificOutput"]
+        self.assertEqual("SessionStart", ctx["hookEventName"])
+        self.assertIn("AWX fixed-core v1", json.dumps(ctx, ensure_ascii=False) if isinstance(ctx.get("additionalContext"), dict) else ctx["additionalContext"])
+        self.assertLessEqual(len(ctx["additionalContext"].encode("utf-8")), 1200)
+
+    def test_pre_edit_guard_matches_apply_patch_and_pascalcase_tools(self):
+        import re
+        group, = [group for group in self.cfg["hooks"]["PreToolUse"] if any(
+            hook.get("statusMessage") == "Checking source-edit lease conflicts" for hook in group["hooks"]
+        )]
+        pat = re.compile(group["matcher"])
+        for tool in ("apply_patch", "Edit", "Write", "edit", "write", "notebook_edit", "NotebookEdit", "MultiEdit"):
+            self.assertRegex(tool, pat)
 
     def test_malformed_stdin_soft_fails(self):
         code, out, err = run_hook(

@@ -188,7 +188,8 @@ def run(fetcher=None, root=ROOT, quiet=False):
         try:
             text = fetch(src["url"])
         except Exception as exc:  # 네트워크 실패 = 오류 (재시도 없음)
-            errors.append({"id": sid, "detail": f"fetch failed: {type(exc).__name__}: {exc}"})
+            errors.append({"id": sid, "status": "error",
+                           "detail": f"fetch failed: {type(exc).__name__}: {exc}"})
             continue
         if kind == "hub-events":
             r = check_hub_events(text, baseline)

@@ -58,10 +58,17 @@ EVENTS_DIR = "__patch_drop__/source-edit-events"
 LEASE_SCHEMA = "awx.source_edit_session.lease.v1"
 EVENT_MAX_BYTES = 4 * 1024 * 1024
 DEFAULT_STALE_GRACE_SECONDS = 120
+# ownerProcessId=0/missing leases can never produce dead-owner proof, so their
+# quarantine needs a far older merged expiry than the dead-PID path. A live or
+# slowly-renewing owner always keeps the merged expiry inside this floor.
+UNBOUND_STALE_GRACE_FLOOR_SECONDS = 24 * 60 * 60
 BUS_PY = SCRIPT_DIR / "awx_device_bus.py"
 JOURNAL_PY = SCRIPT_DIR / "work_journal.py"
 MAX_TARGETS = 64
 MAX_LEASES = 512
+# Helper subprocesses stay console-window-free on Windows; the flag is a no-op
+# elsewhere (creationflags=0 is the POSIX default).
+_HIDDEN_SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 # 사용자에게 보이는 문구는 "전달/중개 요청"이 아니라 현황 보고 1줄이다.
 # 소유자에게 끝내 달라는 부탁은 owner task dir의 요청 문서가 담당한다.
@@ -190,6 +197,8 @@ def iter_lock_leases(root: Path):
             "role": lease.get("role"),
             "startedAtUtc": lease.get("startedAtUtc") or lease.get("generatedAt"),
             "expiresAtUtc": lease.get("expiresAtUtc") or lease.get("expiresAt"),
+            "ownerProcessId": lease.get("ownerProcessId"),
+            "ownerUnbound": _owner_process_id(lease) == 0,
             "targetManifestHash": lease.get("targetManifestHash"),
             "targetPaths": sorted(set(targets)),
             # targetPaths 없고 manifest hash만 있으면 범위 미해석 -> 전부 겹침 취급
@@ -200,6 +209,19 @@ def iter_lock_leases(root: Path):
 
 def session_status_rows(root: Path):
     # 권위 있는 status -Json (ownerState/heartbeatState/바운드 스코프 해석 포함).
+    # run_ps transport가 원본이면 scope.fast_lease_summary(같은 바이트를 읽는
+    # 순수 Python 포트)로 pwsh 스폰 없이 같은 행을 만든다. 테스트가 transport를
+    # 교체한 경우에만 교체된 경로를 존중한다(관찰자 실패 주입 심 보존).
+    fast = getattr(scope, "fast_lease_summary", None)
+    if (callable(fast) and getattr(scope, "run_ps", None)
+            is getattr(scope, "_REAL_RUN_PS", None)):
+        summary = None
+        try:
+            summary = fast(root)
+        except Exception:
+            summary = None
+        if isinstance(summary, dict):
+            return summary.get("sourceLeases") or []
     try:
         proc = scope.run_ps(root, "status", want_json=True, timeout=60)
     except scope.ScopeError:
@@ -257,15 +279,20 @@ def classify(row: dict, owner_journal_status, release_pending: bool) -> str:
 
 def collect_leases(root: Path, my_task=None):
     # ps1 status 행(권위) + 직접 읽은 lease.json(보강 필드)을 leaseId로 병합.
+    from concurrent.futures import ThreadPoolExecutor
+
     now = utcnow()
-    session_rows = session_status_rows(root)
+    # Independent read-only I/O shares this scan's lifetime; never cache owner evidence.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        owners = pool.submit(owner_index, root)
+        session_rows = session_status_rows(root)
+        claims, journals, hash_map = owners.result()
     session_observed = session_rows is not None
     session_rows = session_rows or []
     by_lease_id = {r.get("leaseId"): r for r in session_rows if r.get("leaseId")}
     by_topic = {}
     for r in session_rows:
         by_topic.setdefault(str(r.get("topic") or ""), []).append(r)
-    claims, journals, hash_map = owner_index(root)
     my_claims = {c.get("leaseName") for c in scope.task_claims(root, my_task)} if my_task else set()
 
     rows = []
@@ -379,6 +406,8 @@ def scan_report(root: Path, targets, my_task=None):
                  "ownerTaskIdBasis": row.get("ownerTaskIdBasis"),
                  "ownerId": row.get("ownerId"), "role": row.get("role"),
                  "ownerState": row.get("ownerState"),
+                 "ownerProcessId": row.get("ownerProcessId"),
+                 "ownerUnbound": bool(row.get("ownerUnbound")),
                  "recoveryReason": row.get("recoveryReason"),
                  "ownerJournalStatus": row.get("ownerJournalStatus"),
                  "heartbeatState": row.get("heartbeatState"),
@@ -437,7 +466,11 @@ def _is_reparse(path: Path) -> bool:
     try:
         if os.path.islink(path):
             return True
-        return bool(getattr(os.stat(path), "st_file_attributes", 0) & 0x400)
+        if getattr(os.path, "isjunction", None) and os.path.isjunction(path):
+            return True
+        # lstat reads the junction/reparse point's own FILE_ATTRIBUTE_REPARSE_POINT;
+        # stat() follows the junction into its normal target directory and misses it.
+        return bool(getattr(os.lstat(path), "st_file_attributes", 0) & 0x400)
     except OSError:
         return True
 
@@ -450,10 +483,93 @@ def _fresh_effective_expiry(lease: dict, hb: dict):
     return max(candidates) if candidates else None
 
 
+def _owner_process_id(lease: dict) -> int:
+    # 0 = no process binding was ever recorded (ancient lease format).
+    # >0 = bound to a checkable process. -1 = recorded but unverifiable
+    # garbage; that is unknown evidence, not an unbound owner.
+    raw = lease.get("ownerProcessId")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return 0
+    try:
+        pid = int(str(raw))
+    except (TypeError, ValueError):
+        return -1
+    return pid if pid > 0 else (0 if pid == 0 else -1)
+
+
+def _unbound_reclaim_ready(row: dict, now: datetime, grace_seconds: int) -> bool:
+    # Unbound-owner stale reclaim needs a much older expiry than the dead-PID
+    # path: no process proof exists, so only a conservative floor separates an
+    # abandoned reservation from one a slow owner might still renew.
+    if not row.get("ownerUnbound"):
+        return False
+    expiry = parse_time(row.get("expiresAtUtc"))
+    if expiry is None or expiry > now:
+        return False
+    floor = max(grace_seconds, UNBOUND_STALE_GRACE_FLOOR_SECONDS)
+    return expiry <= now - timedelta(seconds=floor)
+
+
+def _open_coordination_handle(lock_path: Path, timeout_ms: int = 5000):
+    # Python twin of Open-AwxCoordinationHandle: open-or-create with all
+    # sharing disabled, retried every 50ms until timeout. The lock serializes
+    # registry publication (begin/end/heartbeat/recover), so the final
+    # evidence check and the move must happen inside it.
+    if os.name != "nt":
+        return None
+    import _winapi
+    open_always = 4            # OPEN_ALWAYS
+    regular_no_reparse = 0x00200080
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    while True:
+        try:
+            return _winapi.CreateFile(
+                str(lock_path), _winapi.GENERIC_READ | _winapi.GENERIC_WRITE,
+                0, 0, open_always, regular_no_reparse, 0)
+        except OSError as error:
+            if (error.winerror not in (32, 33)
+                    or time.monotonic() >= deadline):
+                raise
+            time.sleep(0.05)
+
+
+def _close_coordination_handle(handle) -> None:
+    if handle:
+        import _winapi
+        _winapi.CloseHandle(handle)
+
+
+def _read_and_validate_lease(root: Path, row: dict):
+    locks_root = Path(os.path.realpath(root / LOCKS_DIR))
+    lock_dir = Path(os.path.realpath(root / LOCKS_DIR / str(row.get("lockDir"))))
+    if lock_dir.parent != locks_root or not lock_dir.is_dir():
+        return None, None, None, "recovery-path-invalid"
+    if _is_reparse(lock_dir):
+        return None, None, None, "reparse-traversal"
+    children = sorted(lock_dir.iterdir())
+    if len(children) != 1 or children[0].name != "lease.json":
+        return None, None, None, "lease-inventory-changed"
+    try:
+        raw = children[0].read_bytes()
+        lease = json.loads(raw)
+    except (OSError, ValueError):
+        return None, None, None, "lease-json-invalid"
+    if not isinstance(lease, dict):
+        return None, None, None, "lease-json-invalid"
+    if (lease.get("schemaVersion") != LEASE_SCHEMA
+            or not str(lease.get("ownerId") or "").strip()
+            or str(lease.get("leaseId") or "") != str(row.get("leaseId") or "")):
+        return None, None, None, "lease-identity-changed"
+    lease_root = lease.get("root")
+    if (not lease_root or Path(os.path.realpath(str(lease_root))).as_posix().casefold()
+            != Path(os.path.realpath(root)).as_posix().casefold()):
+        return None, None, None, "recovery-owner-unproven"
+    return lock_dir, lease, raw, None
+
+
 def quarantine_stale(root: Path, row: dict, grace_seconds: int, now: datetime,
                      session_observed: bool) -> dict:
     # Native recovery owns process proof and the existing registry handle.
-    # A scan or expiry alone never grants authority to move a foreign lease.
     out = {"topic": row.get("topic"), "leaseId": row.get("leaseId"),
            "lockDir": row.get("lockDir"), "state": "hold", "reason": ""}
 
@@ -461,35 +577,10 @@ def quarantine_stale(root: Path, row: dict, grace_seconds: int, now: datetime,
         out["reason"] = reason
         return out
 
-    locks_root = Path(os.path.realpath(root / LOCKS_DIR))
-    lock_dir = Path(os.path.realpath(root / LOCKS_DIR / str(row.get("lockDir"))))
-    if lock_dir.parent != locks_root or not lock_dir.is_dir():
-        return hold("recovery-path-invalid")
-    if _is_reparse(lock_dir):
-        return hold("reparse-traversal")
-    children = sorted(lock_dir.iterdir())
-    if len(children) != 1 or children[0].name != "lease.json":
-        return hold("lease-inventory-changed")
-    lease_path = children[0]
-    try:
-        raw = lease_path.read_bytes()
-        lease = json.loads(raw)
-    except (OSError, ValueError):
-        return hold("lease-json-invalid")
+    lock_dir, lease, raw, err = _read_and_validate_lease(root, row)
+    if err:
+        return hold(err)
     fingerprint = hashlib.sha256(raw).hexdigest()
-    if not isinstance(lease, dict):
-        return hold("lease-json-invalid")
-    if (lease.get("schemaVersion") != LEASE_SCHEMA
-            or not str(lease.get("ownerId") or "").strip()
-            or str(lease.get("leaseId") or "") != str(row.get("leaseId") or "")):
-        return hold("lease-identity-changed")
-    lease_root = lease.get("root")
-    if (not lease_root or Path(os.path.realpath(str(lease_root))).as_posix().casefold()
-            != Path(os.path.realpath(root)).as_posix().casefold()):
-        return hold("recovery-owner-unproven")
-
-    # TOCTOU 가드: 스캔과 이동 사이의 heartbeat 갱신이 만료 예약을 다시
-    # live로 만드는 유일한 경로다. 이동 직전에 다시 읽어 확인한다.
     hb = read_heartbeat(root, lease, raw, now)
     effective = _fresh_effective_expiry(lease, hb)
     if effective is None:
@@ -498,8 +589,12 @@ def quarantine_stale(root: Path, row: dict, grace_seconds: int, now: datetime,
         return hold("refreshed-live")
     if effective > now - timedelta(seconds=grace_seconds):
         return hold("within-grace")
-    if not session_observed or row.get("ownerState") != "dead":
+    if not session_observed:
         return hold("owner-state-unverifiable")
+    if row.get("ownerState") != "dead":
+        return _quarantine_unbound_expired(
+            root, row, lease, lock_dir, fingerprint, hb, effective,
+            grace_seconds, now, out)
     try:
         proc = scope.run_ps(root, "recover", fingerprint=fingerprint,
                             recovery_lock=lock_dir.name, want_json=True)
@@ -517,6 +612,154 @@ def quarantine_stale(root: Path, row: dict, grace_seconds: int, now: datetime,
     recovered = matches[0]
     out.update(state="quarantined", reason=recovered["reason"],
                receipt=rel(root, Path(recovered["receipt"])))
+    return out
+
+
+def _has_reparse_ancestor(path: Path) -> bool:
+    """Return True if any existing ancestor of `path` is a symlink or junction."""
+    node = Path(os.path.abspath(path))
+    while True:
+        try:
+            exists = os.path.lexists(node)
+        except OSError:
+            exists = True
+        if exists and _is_reparse(node):
+            return True
+        if node.parent == node:
+            break
+        node = node.parent
+    return False
+
+
+def _quarantine_within_root(root: Path, quarantine: Path) -> bool:
+    """Verify quarantine resolves inside real root/QUARANTINE_DIR (blocking junction escape)."""
+    root_real = os.path.normcase(os.path.realpath(root))
+    q_expected = os.path.normcase(os.path.join(root_real, QUARANTINE_DIR))
+    q_real = os.path.normcase(os.path.realpath(quarantine))
+    return q_real.startswith(q_expected + os.sep) or q_real == q_expected
+
+
+def _rollback_quarantine_move(quarantined_lease: Path, lock_dir: Path,
+                              receipt_path: Path, quarantine: Path) -> bool:
+    """Best-effort revert if finalizing receipt.json fails right after os.rename."""
+    try:
+        if quarantined_lease.exists() and not lock_dir.exists():
+            os.rename(str(quarantined_lease), str(lock_dir))
+    except OSError:
+        return False
+    try:
+        receipt_path.unlink(missing_ok=True)
+        quarantine.rmdir()
+    except OSError:
+        pass
+    return lock_dir.is_dir() and not quarantined_lease.exists()
+
+
+def _commit_unbound_quarantine(root: Path, lock_dir: Path, quarantine: Path,
+                               receipt_path: Path, receipt: dict, lease: dict,
+                               targets: list, out: dict):
+    """Execute prepared quarantine move and preserve filesystem/report consistency."""
+    try:
+        atomic_write(receipt_path, json.dumps(receipt, ensure_ascii=True))
+    except OSError:
+        return "recovery-move-failed"
+    try:
+        os.rename(str(lock_dir), str(quarantine / "lease"))
+    except OSError:
+        try:
+            receipt_path.unlink(missing_ok=True)
+            quarantine.rmdir()
+        except OSError:
+            pass
+        return "recovery-move-failed"
+    try:
+        receipt["state"] = "quarantined"
+        atomic_write(receipt_path, json.dumps(receipt, ensure_ascii=True))
+    except OSError:
+        if _rollback_quarantine_move(quarantine / "lease", lock_dir,
+                                     receipt_path, quarantine):
+            return "recovery-finalize-failed"
+        out["receiptFinalizeError"] = True
+    try:
+        write_lease_event(root, "recover", lease, targets,
+                          "owner-unbound-expired")
+    except OSError:
+        out["eventWriteError"] = True
+    return None
+
+
+def _reverify_unbound_locked(root: Path, lock_dir: Path, lease: dict,
+                             fingerprint: str, floor: int):
+    children = sorted(lock_dir.iterdir())
+    if len(children) != 1 or children[0].name != "lease.json":
+        return None, "lease-inventory-changed"
+    latest_raw = children[0].read_bytes()
+    if hashlib.sha256(latest_raw).hexdigest() != fingerprint:
+        return None, "lease-identity-changed"
+    latest_hb = read_heartbeat(root, lease, latest_raw, utcnow())
+    if latest_hb.get("state") == "invalid":
+        return None, "heartbeat-evidence-changed"
+    latest_effective = _fresh_effective_expiry(lease, latest_hb)
+    if latest_effective is None:
+        return None, "expiry-missing"
+    checked = utcnow()
+    if latest_effective > checked:
+        return None, "refreshed-live"
+    if latest_effective > checked - timedelta(seconds=floor):
+        return None, "unbound-within-conservative-grace"
+    return checked, None
+
+
+def _quarantine_unbound_expired(root: Path, row: dict, lease: dict,
+                                lock_dir: Path, fingerprint: str,
+                                heartbeat: dict, effective: datetime,
+                                grace_seconds: int, now: datetime,
+                                out: dict) -> dict:
+    """Quarantine path for leases that never recorded a process binding."""
+    def hold(reason):
+        out["reason"] = reason
+        return out
+
+    if _owner_process_id(lease) != 0 or row.get("ownerState") == "alive":
+        return hold("owner-state-unverifiable")
+    if heartbeat.get("state") == "invalid":
+        return hold("heartbeat-evidence-changed")
+    floor = max(grace_seconds, UNBOUND_STALE_GRACE_FLOOR_SECONDS)
+    if effective > now - timedelta(seconds=floor):
+        return hold("unbound-within-conservative-grace")
+    promotion_lock = root / "__patch_drop__" / ".promotion.lock"
+    quarantine = root / QUARANTINE_DIR / uuid.uuid4().hex
+    if (_has_reparse_ancestor(promotion_lock)
+            or _has_reparse_ancestor(quarantine)
+            or _has_reparse_ancestor(lock_dir)
+            or not _quarantine_within_root(root, quarantine)):
+        return hold("reparse-traversal")
+    try:
+        handle = _open_coordination_handle(promotion_lock)
+    except OSError as error:
+        return hold("promotion-lock-busy"
+                    if getattr(error, "winerror", None) in (32, 33)
+                    else "promotion-lock-unavailable")
+    receipt_path = quarantine / "receipt.json"
+    try:
+        checked, hold_reason = _reverify_unbound_locked(
+            root, lock_dir, lease, fingerprint, floor)
+        if hold_reason:
+            return hold(hold_reason)
+        receipt = {"state": "prepared", "leaseId": lease.get("leaseId"),
+                   "leaseFingerprint": fingerprint,
+                   "reason": "owner-unbound-expired",
+                   "targetPaths": list(row.get("targetPaths") or []),
+                   "atUtc": iso(checked)}
+        fail_reason = _commit_unbound_quarantine(
+            root, lock_dir, quarantine, receipt_path, receipt, lease,
+            row.get("targetPaths") or [], out)
+        if fail_reason:
+            return hold(fail_reason)
+    finally:
+        _close_coordination_handle(handle)
+    out.update(state="quarantined", reason="owner-unbound-expired",
+               receipt=rel(root, receipt_path))
     return out
 
 
@@ -540,9 +783,21 @@ def reclaim_leases(root: Path, report: dict, rows, grace_seconds: int,
         if lifecycle == "orphan":
             skipped.append({**base, "reason": "orphan-manual-review"})
             continue
-        if not session_observed or row.get("ownerState") != "dead":
+        if not session_observed:
             skipped.append({**base, "reason": "owner-state-unverifiable"})
             continue
+        if row.get("ownerState") != "dead":
+            if not row.get("ownerUnbound"):
+                skipped.append({**base, "reason": "owner-state-unverifiable"})
+                continue
+            if row.get("heartbeatState") == "invalid":
+                skipped.append({**base,
+                                "reason": "heartbeat-evidence-changed"})
+                continue
+            if not _unbound_reclaim_ready(row, now, grace_seconds):
+                skipped.append({**base,
+                                "reason": "unbound-within-conservative-grace"})
+                continue
         if not execute:
             reclaimed.append({**base, "pending": True,
                               "expiredSeconds": row.get("expiredSeconds"),
@@ -589,20 +844,32 @@ def build_user_prompt(blocked_by_owner, lease_rows):
     return "\n".join(lines)
 
 
-def bus_event_ref(root: Path, fingerprint: str, doc_rel: str):
+def bus_event_ref(root: Path, fingerprint: str, doc_rel: str, trace=None):
     # notification-only 이벤트 참조. 실패해도 요청 문서 자체는 유효.
+    # trace(dict, optional): bounded exit-code/stderr capture so the emit
+    # failure stays diagnosable without polluting the JSON stdout contract.
     if not BUS_PY.is_file():
         return None
+    if isinstance(trace, dict):
+        trace.update(exitCode=None, errorMessage=None)
     task_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, "lease-release:" + fingerprint))
     try:
         proc = subprocess.run(
             [sys.executable, "-B", str(BUS_PY), "--root", str(root), "emit",
              "--task-id", task_uuid, "--event-type", "proposal_created",
              "--status", "proposed", "--file", doc_rel],
-            capture_output=True, text=True, timeout=40)
-    except (OSError, subprocess.TimeoutExpired):
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=40, creationflags=_HIDDEN_SUBPROCESS_FLAGS)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        if isinstance(trace, dict):
+            trace["errorMessage"] = type(error).__name__
         return None
     row = scope.parse_json_lines(proc.stdout)
+    if isinstance(trace, dict):
+        trace["exitCode"] = proc.returncode
+        tail = " ".join(str(proc.stderr or "").split())[:200]
+        if tail:
+            trace["errorMessage"] = tail
     if isinstance(row, dict) and row.get("status") == "queued":
         return row.get("eventRef")
     return None
@@ -658,10 +925,12 @@ def request_release(root: Path, owner_task: str, files, requester=None,
                                 leases or [])
         written = atomic_write(doc_path, text)
     doc_rel = rel(root, doc_path)
-    ref = bus_event_ref(root, fingerprint, doc_rel) if written else None
+    bus_trace = {} if written else None
+    ref = bus_event_ref(root, fingerprint, doc_rel, bus_trace) if written else None
     return {"task": owner_task, "path": doc_rel, "written": written,
             "alreadyPresent": not written, "unresolvedOwnerDir": unresolved,
-            "busEventRef": ref, "fingerprint": fingerprint}
+            "busEventRef": ref, "busEventTrace": bus_trace or None,
+            "fingerprint": fingerprint}
 
 
 def journal_lease_conflict(root: Path, task_id: str, owners, files, action, refs,
@@ -1144,7 +1413,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--stale-grace-seconds", dest="stale_grace", type=int,
                    default=DEFAULT_STALE_GRACE_SECONDS)
     p.add_argument("--include-orphan", action="store_true",
-                   help="also quarantine corrupt/unreadable locks (manual-review class)")
+                   help="legacy option retained for compatibility")
     p.add_argument("--dry-run", action="store_true",
                    help="report reclaim candidates without moving anything")
     p.set_defaults(func=cmd_reclaim)

@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """input_device_doc_watch 단위 테스트 — 네트워크는 전부 가짜 fetcher로 주입."""
 import importlib.util
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 
 SPEC = importlib.util.spec_from_file_location(
     "input_device_doc_watch",
@@ -91,6 +94,65 @@ class DocWatchTest(unittest.TestCase):
             rc = w.run(fetcher=bad, root=root, quiet=True)
             self.assertEqual(rc, 2)
             self.assertFalse(w.drift_file(root).exists())
+
+    def test_fetch_failure_reports_error_exit2_without_retry(self):
+        failures = [TimeoutError("offline"), URLError("offline")]
+        failures += [HTTPError("https://example.invalid", code, "synthetic failure", None, None)
+                     for code in (401, 403, 429)]
+        for failure in failures:
+            with self.subTest(failure=str(failure)), tempfile.TemporaryDirectory() as tmp:
+                root = make_root(tmp)
+                calls = []
+
+                def bad(url):
+                    calls.append(url)
+                    raise failure
+
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    rc = w.run(fetcher=bad, root=root, quiet=False)
+                self.assertEqual(rc, 2)
+                self.assertEqual(calls, [src["url"] for src in w.SOURCES])
+                lines = output.getvalue().splitlines()
+                self.assertEqual(len(lines), len(w.SOURCES))
+                for src, line in zip(w.SOURCES, lines):
+                    self.assertEqual(
+                        line, f"[doc-watch] {src['id']}: error - "
+                        f"fetch failed: {type(failure).__name__}: {failure}")
+                self.assertFalse(w.state_file(root).exists())
+                self.assertFalse(w.drift_file(root).exists())
+
+    def test_fetch_failure_preserves_state_and_drift_with_mixed_results(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            self.assertEqual(w.run(fetcher=fetcher(GOOD_PAGES), root=root, quiet=True), 0)
+            w.write_drift([{"id": "meta-display-help", "detail": "previous drift"}], root)
+            previous_state = w.state_file(root).read_bytes()
+            previous_drift = w.drift_file(root).read_bytes()
+            pages = dict(GOOD_PAGES)
+            pages["registry.npmjs.org"] = json.dumps({"dist-tags": {"latest": "0.0.16"}})
+            pages["meta.com"] = META_PAGE + "<!--changed-->"
+            good = fetcher(pages)
+            calls = []
+
+            def mixed(url):
+                calls.append(url)
+                if url == w.SOURCES[0]["url"]:
+                    raise TimeoutError("offline")
+                return good(url)
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                rc = w.run(fetcher=mixed, root=root, quiet=False)
+            self.assertEqual(rc, 2)
+            self.assertEqual(calls, [src["url"] for src in w.SOURCES])
+            self.assertIn("even-hub-device-apis: error - fetch failed: TimeoutError: offline",
+                          output.getvalue())
+            self.assertIn("npm-even-hub-sdk: drift -", output.getvalue())
+            self.assertIn("mentra-r1kt: ok -", output.getvalue())
+            self.assertIn("meta-display-help: drift -", output.getvalue())
+            self.assertEqual(w.state_file(root).read_bytes(), previous_state)
+            self.assertEqual(w.drift_file(root).read_bytes(), previous_drift)
 
     def test_content_hash_change_second_run(self):
         with tempfile.TemporaryDirectory() as tmp:
