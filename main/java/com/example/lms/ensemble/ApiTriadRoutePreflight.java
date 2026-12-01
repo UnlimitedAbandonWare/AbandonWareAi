@@ -83,7 +83,6 @@ public class ApiTriadRoutePreflight {
         try {
             String value = switch (provider) {
                 case "openai" -> keyResolver.resolveOpenAiApiKeyStrict();
-                case "groq" -> keyResolver.resolveGroqApiKeyStrict();
                 case "gemini" -> keyResolver.resolveGeminiApiKeyStrict();
                 default -> null;
             };
@@ -119,7 +118,6 @@ public class ApiTriadRoutePreflight {
         }
         return switch (provider) {
             case "openai" -> "api.openai.com".equals(host) || host.endsWith(".openai.com");
-            case "groq" -> "api.groq.com".equals(host) || host.endsWith(".groq.com");
             case "gemini" -> "generativelanguage.googleapis.com".equals(host);
             default -> false;
         };
@@ -148,7 +146,6 @@ public class ApiTriadRoutePreflight {
                     : path.replaceAll("/+$", "");
             return switch (provider) {
                 case "openai" -> "/v1".equals(normalizedPath);
-                case "groq" -> "/openai/v1".equals(normalizedPath);
                 case "gemini" -> "/v1beta/openai".equals(normalizedPath);
                 default -> false;
             };

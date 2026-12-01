@@ -18,6 +18,7 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -52,13 +53,27 @@ public class ChatSessionTraceRecorder {
     private static final Set<String> RELEASE_REASONS = Set.of(
             "verification_not_required", "verification_unknown_release", "verification_outcome_unknown",
             "verification_accepted", "verification_insufficient", "verification_rejected",
-            "verification_state_inconsistent", "verification_unavailable_excerpt", "verification_unavailable_guidance");
+            "verification_state_inconsistent", "verification_unavailable_excerpt", "verification_unavailable_guidance",
+            "claim_source_binding_unresolved");
     private static final Set<String> VERIFIER_TERMINAL_STAGES = Set.of(
             "not_run", "draft_presence", "entity_validation", "context_presence", "claim_verification",
             "source_credibility", "meta_check", "fact_classification", "evidence_coverage", "correction");
     private static final Set<String> VERIFIER_TERMINAL_REASONS = Set.of(
             "pass", "corrected", "insufficient", "rejected", "unknown");
+    private static final Set<String> VERIFIER_CLASSIFIER_STATUSES = Set.of(
+            "PASS", "CORRECTED", "INSUFFICIENT", "UNKNOWN", "not_run");
+    private static final Set<String> CLAIM_COVERAGE_STATES = Set.of("complete", "incomplete", "not_run");
+    private static final Set<String> VERIFIER_META_STATUSES = Set.of("CONSISTENT", "INSUFFICIENT", "MISMATCH", "malformed");
+    private static final Set<String> OFFICIAL_RECOVERY_GATES = Set.of("official_citation_not_required",
+            "page_fetch_not_allowed", "high_risk", "source_trust_uncertain", "verifier_degraded",
+            "too_few_promoted_sources", "ready");
     private static final int MAX_TRACE_KEYS = 256;
+    private static final int MAX_WEB_EVIDENCE_ROWS = 20;
+    private static final List<String> WEB_LINEAGE_STAGES = List.of("retrieval", "rerank", "promotionInput");
+    private static final Set<String> WEB_LOCATOR_STATES = Set.of(
+            "explicit_admitted", "explicit_rejected", "locator_missing", "text_fallback");
+    private static final Set<String> WEB_LOCATOR_REJECTIONS = Set.of(
+            "unsupported_scheme", "unsupported_host", "routed_fragment", "unsupported_query", "url_too_long", "invalid_uri");
     private static final long MAX_DEDUP_SCAN_BYTES = 512L * 1024L;
     private static final DateTimeFormatter DAY_DIR =
             DateTimeFormatter.ofPattern("yyyyMMdd").withZone(ZoneOffset.UTC);
@@ -144,15 +159,127 @@ public class ChatSessionTraceRecorder {
             record.put("releaseReasonCode", diagnosticLabel(meta.get("finalAnswer.releaseReason"), RELEASE_REASONS));
             record.put("terminalStage", diagnosticLabel(meta.get("factVerifier.terminalStage"), VERIFIER_TERMINAL_STAGES));
             record.put("terminalReason", diagnosticLabel(meta.get("factVerifier.terminalReason"), VERIFIER_TERMINAL_REASONS));
+            record.put("classifierStatus", diagnosticLabel(meta.get("factVerifier.classifier.status"), VERIFIER_CLASSIFIER_STATUSES));
+            record.put("claimSourceCoverage", diagnosticLabel(meta.get("claimVerifier.sourceCoverage"), CLAIM_COVERAGE_STATES));
+            record.put("verifierMetaStatus", diagnosticLabel(meta.get("factVerifier.meta.status"), VERIFIER_META_STATUSES));
+            record.put("repairEligible", truthy(meta.get("factVerifier.attributedRepair.eligible")));
+            record.put("repairAttempted", truthy(meta.get("factVerifier.attributedRepair")));
+            record.put("repairAccepted", truthy(meta.get("factVerifier.attributedRepair.accepted")));
+            record.put("repairPriorFallback", truthy(meta.get("factVerifier.attributedRepair.priorFallback")));
+            record.put("repairGuardBlocked", truthy(meta.get("factVerifier.attributedRepair.guardBlocked")));
+            record.put("repairSourceCount", asInt(meta.get("factVerifier.attributedRepair.sourceCount"), 0));
+            record.put("officialRecoveryGate", diagnosticLabel(
+                    meta.get("factVerifier.attributedRepair.officialRecoveryGate"), OFFICIAL_RECOVERY_GATES));
+            record.put("repairSourceFetchObserved", meta.containsKey("factVerifier.sourceFetch.elapsedMs"));
+            record.put("repairHydrationAttemptCount", optionalCount(meta.get("factVerifier.attributedRepair.hydrationAttemptCount")));
+            record.put("repairHydratedSourceCount", asInt(meta.get("factVerifier.attributedRepair.hydratedSourceCount"), 0));
+            record.put("repairHydratedSourceCountObserved", meta.containsKey("factVerifier.attributedRepair.hydratedSourceCount"));
+            record.put("repairHydrationAccessStopped", truthy(
+                    meta.get("factVerifier.attributedRepair.hydrationStoppedOnAccessFailure")));
             Object judgeUnavailable = meta.get("factVerifier.judgeUnavailable");
             record.put("judgeUnavailable", judgeUnavailable instanceof Boolean ? judgeUnavailable : null);
             record.put("fallbackCount", asInt(meta.get("llm.gateway.fallback.count"), 0));
+            if (!isDisplay) {
+                recordWebEvidenceAttribution(record, meta);
+                recordWebEvidenceLineage(record, meta);
+            }
             record.put("traceKeys", sanitizedTraceKeys(meta));
 
             append(recordId, sessionHash, record);
         } catch (Throwable t) {
             log.debug("chat session trace skipped: errorHash={} errorLength={}",
                     SafeRedactor.hashValue(String.valueOf(t)), String.valueOf(t).length());
+        }
+    }
+
+    private static void recordWebEvidenceAttribution(Map<String, Object> record, Map<String, Object> meta) {
+        if (meta.get("requestId") instanceof String requestId && !requestId.isBlank() && requestId.length() <= 128) {
+            record.put("requestIdHash", SafeRedactor.hashValueOrPreserve(requestId));
+        }
+        if (!(meta.get("rag.evidence.candidates") instanceof List<?> candidates)) {
+            return;
+        }
+        Set<WebEvidenceKey> promoted = new HashSet<>();
+        boolean promotionComplete = false;
+        if (meta.get("rag.evidence.public") instanceof List<?> publicRows) {
+            promotionComplete = true;
+            int webRows = 0;
+            for (Object value : publicRows) {
+                WebEvidenceKey key = WebEvidenceKey.from(value);
+                if (key == null) continue;
+                if (++webRows > MAX_WEB_EVIDENCE_ROWS) {
+                    promotionComplete = false;
+                    record.put("webEvidencePromotionTruncated", true);
+                    break;
+                }
+                promoted.add(key);
+            }
+        }
+        List<Map<String, Object>> rows = new ArrayList<>();
+        for (Object value : candidates) {
+            WebEvidenceKey key = WebEvidenceKey.from(value);
+            if (key == null) continue;
+            if (rows.size() == MAX_WEB_EVIDENCE_ROWS) {
+                record.put("webEvidenceAttributionTruncated", true);
+                break;
+            }
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("marker", key.marker());
+            if (key.sourceHash() != null) row.put("sourceHash", key.sourceHash());
+            if (((Map<?, ?>) value).get("snippetHash") instanceof String hash && hash.matches("[0-9a-f]{12}")) {
+                row.put("snippetHash", hash);
+            }
+            if (key.sourceHash() != null) {
+                if (promoted.contains(key)) {
+                    row.put("promoted", true);
+                } else if (promotionComplete && !promoted.contains(new WebEvidenceKey(key.marker(), null))) {
+                    row.put("promoted", false);
+                }
+            }
+            rows.add(row);
+        }
+        record.put("webEvidenceAttributionScope", "latest_promotion_snapshot");
+        record.put("webEvidenceAttribution", rows);
+    }
+
+    private static void recordWebEvidenceLineage(Map<String, Object> record, Map<String, Object> meta) {
+        Map<String, Object> stages = new LinkedHashMap<>();
+        for (String stage : WEB_LINEAGE_STAGES) {
+            if (!(meta.get("rag.evidence.webLineage." + stage) instanceof List<?> input)) continue;
+            List<Map<String, Object>> rows = new ArrayList<>();
+            for (Object item : input.subList(0, Math.min(input.size(), MAX_WEB_EVIDENCE_ROWS))) {
+                if (!(item instanceof Map<?, ?> candidate) || !(candidate.get("rank") instanceof Integer rank)
+                        || rank < 1 || rank > MAX_WEB_EVIDENCE_ROWS
+                        || !(candidate.get("locatorState") instanceof String state)
+                        || !WEB_LOCATOR_STATES.contains(state)) continue;
+                Map<String, Object> row = new LinkedHashMap<>();
+                for (String key : List.of("snippetHash", "sourceHash", "locatorInputHash")) {
+                    if (candidate.get(key) instanceof String hash && hash.matches("[0-9a-f]{12}")) row.put(key, hash);
+                }
+                if (!row.containsKey("snippetHash")) continue;
+                row.put("rank", rank);
+                row.put("locatorState", state);
+                if ("explicit_rejected".equals(state) && candidate.get("locatorRejection") instanceof String reason
+                        && WEB_LOCATOR_REJECTIONS.contains(reason)) row.put("locatorRejection", reason);
+                rows.add(row);
+            }
+            stages.put(stage, rows);
+        }
+        if (!stages.isEmpty()) record.put("webEvidenceLineage", stages);
+    }
+
+    private record WebEvidenceKey(String marker, String sourceHash) {
+        static WebEvidenceKey from(Object value) {
+            if (!(value instanceof Map<?, ?> row) || !"WEB".equals(row.get("kind"))
+                    || !(row.get("marker") instanceof String marker) || !marker.matches("W[1-9][0-9]{0,3}")) {
+                return null;
+            }
+            String sourceHash = null;
+            if (row.get("source") instanceof String source && source.length() <= 1000
+                    && (source.startsWith("https://") || source.startsWith("http://"))) {
+                sourceHash = SafeRedactor.hash12(source);
+            }
+            return new WebEvidenceKey(marker, sourceHash);
         }
     }
 
@@ -290,6 +417,10 @@ public class ChatSessionTraceRecorder {
             return n.doubleValue() != 0d;
         }
         return value != null && "true".equalsIgnoreCase(String.valueOf(value).trim());
+    }
+
+    private static Integer optionalCount(Object value) {
+        return value instanceof Number number ? Math.max(0, number.intValue()) : null;
     }
 
     private static int asInt(Object value, int fallback) {

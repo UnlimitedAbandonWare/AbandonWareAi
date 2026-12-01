@@ -80,7 +80,12 @@ public class ChatRequestDto {
         private transient ChatSettingsSnapshot chatSettingsSnapshot;
         public record ChatSettingsSnapshot(java.util.Map<String, Object> user,
                 java.util.Map<String, Object> admin, java.util.Map<String, Object> request,
-                java.util.Map<String, Object> factory) {
+                java.util.Map<String, Object> factory, String ownerMemoryScope) {
+                public ChatSettingsSnapshot(java.util.Map<String, Object> user,
+                        java.util.Map<String, Object> admin, java.util.Map<String, Object> request,
+                        java.util.Map<String, Object> factory) {
+                        this(user, admin, request, factory, null);
+                }
                 public ChatSettingsSnapshot(java.util.Map<String, Object> user,
                         java.util.Map<String, Object> admin, java.util.Map<String, Object> request) {
                         this(user, admin, request, null);
@@ -189,6 +194,15 @@ public class ChatRequestDto {
                 return Boolean.TRUE.equals(googleSearchRescueEnabled);
         }
 
+        /** Main-only opt-in; null inherits session/user defaults, false is explicit OFF. */
+        @Builder.Default
+        private Boolean alwaysSearchNaverBrave = null;
+
+        /** Preserve the existing Workflow's primitive guard without losing nullable wire intent. */
+        public boolean isAlwaysSearchNaverBrave() {
+                return Boolean.TRUE.equals(alwaysSearchNaverBrave);
+        }
+
         /** true → RAG 단독 실행 / false → 컨텍스트 주입 */
         private Boolean ragStandalone;
 
@@ -235,6 +249,18 @@ public class ChatRequestDto {
         @Builder.Default
         private String inputType = "text";
 
+        /** Optional client declaration only; never ownership, authorization, routing or hardware proof. */
+        public enum ClientSurface {
+                EVEN_G2;
+
+                @com.fasterxml.jackson.annotation.JsonCreator(mode = com.fasterxml.jackson.annotation.JsonCreator.Mode.DELEGATING)
+                public static ClientSurface fromJson(Object value) {
+                        if ("EVEN_G2".equals(value)) return EVEN_G2;
+                        throw new IllegalArgumentException("unsupported_client_surface");
+                }
+        }
+        private ClientSurface clientSurface;
+
         /* ────────── ④ 토큰 한도 ────────── */
         @Builder.Default
         private Integer maxMemoryTokens = 7_500;
@@ -270,10 +296,9 @@ public class ChatRequestDto {
 
         /**
          * Optional list of preferred web search providers. When null or empty the
-         * system will choose from its configured provider list (e.g. Bing,
-         * Tavily, GoogleCSE). Clients can specify multiple provider IDs such as
-         * ["BING", "TAVILY"] to query multiple backends in parallel. This
-         * attribute is ignored when searchMode is OFF.
+         * system will choose from the providers configured for the entry point.
+         * Clients can specify provider IDs supported by that entry point.
+         * This attribute is ignored when searchMode is OFF.
          */
         @JsonProperty("webProviders")
         @Builder.Default
@@ -449,6 +474,9 @@ public class ChatRequestDto {
                 if (verifiedRequestOwnerHash != null && !verifiedRequestOwnerHash.equals(hash))
                         throw new IllegalStateException("request_owner_already_bound");
                 verifiedRequestOwnerHash=hash;
+                if (attachmentOwnerIdentity == null && attachmentIds != null && !attachmentIds.isEmpty()) {
+                        bindAttachmentOwnerIdentity(identity);
+                }
         }
 
         @JsonIgnore @Getter(AccessLevel.NONE) @Setter(AccessLevel.NONE)

@@ -10,5 +10,6 @@ public enum TranslationRoute {
     @Deprecated MEM,
     @Deprecated GT,
     @Deprecated GPT,
-    FAILED
+    FAILED,
+    OAUTH
 }

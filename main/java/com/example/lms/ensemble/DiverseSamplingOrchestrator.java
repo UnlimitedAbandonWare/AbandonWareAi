@@ -118,8 +118,8 @@ public class DiverseSamplingOrchestrator {
     @Value("${ensemble.sampling.api-triad.support-primary-route:${ENSEMBLE_API_TRIAD_SUPPORT_PRIMARY_ROUTE:llmrouter.openai-premium}}")
     private String apiTriadSupportPrimaryRoute = "llmrouter.openai-premium";
 
-    @Value("${ensemble.sampling.api-triad.support-alternative-route:${ENSEMBLE_API_TRIAD_SUPPORT_ALTERNATIVE_ROUTE:llmrouter.api3}}")
-    private String apiTriadSupportAlternativeRoute = "llmrouter.api3";
+    @Value("${ensemble.sampling.api-triad.support-alternative-route:${ENSEMBLE_API_TRIAD_SUPPORT_ALTERNATIVE_ROUTE:}}")
+    private String apiTriadSupportAlternativeRoute = "";
 
     @Value("${ensemble.sampling.api-triad.falsify-route:${ENSEMBLE_API_TRIAD_FALSIFY_ROUTE:llmrouter.gemini-pro}}")
     private String apiTriadFalsifyRoute = "llmrouter.gemini-pro";
@@ -153,7 +153,8 @@ public class DiverseSamplingOrchestrator {
         if(budget==null||budget.remainingMillis()<=6500||contextAttemptLedger==null||timeline.isBlank())
             return skipContext(originals,"primary_answer_reserve");
         if(!contextAttemptLedger.contextPreparationAvailable(timeline))return skipContext(originals,"shared_attempt_budget");
-        if(!samplingAdmission.tryAcquire())return skipContext(originals,"admission_busy");
+        SamplingLease samplingLease = tryAcquireSamplingLease();
+        if (samplingLease == null) return skipContext(originals, "admission_busy");
         ExecutorService executor=null;Future<PreparedContextPacket> future=null;
         try{
             if(!modelFactory.contextPreparationReady(samplingModel))return skipContext(originals,"model_not_resident");
@@ -184,7 +185,7 @@ public class DiverseSamplingOrchestrator {
             wait=Math.min(wait,budget.remainingMillis()-5500);
             if(wait<1000)return skipContext(originals,"primary_answer_reserve");
             executor=Executors.newSingleThreadExecutor(daemonThreadFactory());
-            future=executor.submit(ContextPropagation.wrapCallable((Callable<PreparedContextPacket>)()->{
+            future = executor.submit(samplingLease.track(ContextPropagation.wrapCallable(() -> {
                 sourceCheck.run();com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
                 TraceStore.put("contextPrepareStatus","STARTED");
                 TraceStore.put("contextPrepare.requestedHelperHash",com.example.lms.trace.SafeRedactor.hashValue(samplingModel));
@@ -194,7 +195,7 @@ public class DiverseSamplingOrchestrator {
                 var packet=originals.validate(response==null||response.aiMessage()==null?null:response.aiMessage().text());
                 TraceStore.put("contextPrepareStatus",packet.isPresent()?"VALIDATED":"DISCARDED");
                 return packet.orElse(originals);
-            }));
+            })));
             long until=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(wait);
             while(true){
                 com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();sourceCheck.run();
@@ -218,7 +219,7 @@ public class DiverseSamplingOrchestrator {
         }finally{
             if(future!=null&&!future.isDone())future.cancel(true);
             if(executor!=null)shutdownPreparationWorker(executor);
-            samplingAdmission.release();
+            samplingLease.close();
         }
     }
     private static PreparedContextPacket skipContext(PreparedContextPacket original,String reason){
@@ -301,6 +302,7 @@ public class DiverseSamplingOrchestrator {
         String rawRid = rid == null || rid.isBlank() ? "unknown" : rid.trim();
         String ridHash = SafeRedactor.hash12(rawRid);
         String safeRid = ridHash == null || ridHash.isBlank() ? "unknown" : ridHash;
+        long triadStartedNanos = System.nanoTime();
         long configuredTimeoutMs = TimeUnit.SECONDS.toMillis(Math.max(1, samplingTimeoutSeconds));
         TimeBudget requestBudget = TimeBudgetContext.get();
         long requestRemainingMs = requestBudget == null
@@ -421,10 +423,16 @@ public class DiverseSamplingOrchestrator {
         Map<String, PreparedNode> preparedNodes = new HashMap<>();
         Map<String, Map<String, Object>> preparedTraceContexts = new HashMap<>();
         Map<String, Object> parentTraceContext = TraceStore.context();
-        long triadStartedNanos = System.nanoTime();
         long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMs);
         for (NodeSpec spec : nodeSpecs) {
             preparedTraceContexts.put(spec.id(), newWorkerTraceContext(spec, parentTraceContext));
+        }
+        String startupExhaustionReason = preparationExhaustionReason(
+                triadStartedNanos, timeoutNanos, requestBudget, primaryAnswerReserveMs);
+        if (startupExhaustionReason != null) {
+            runCancellationCheck(cancellationCheck);
+            return skipPreparedTriad(
+                    nodeSpecs, preparedTraceContexts, startupExhaustionReason, creativeLegacyTriad);
         }
         if (samplingContract == SamplingContract.THREE_ROLE_REFINEMENT || creativeLegacyTriad) {
             ExecutorService preparationExecutor = Executors.newSingleThreadExecutor(daemonThreadFactory());

@@ -8,12 +8,28 @@ import java.util.List;
 
 @Getter
 public class ChatResponseDto {
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private AnswerExecutionTrace executionTrace;
+
+    public ChatResponseDto withExecutionTrace(AnswerExecutionTrace trace) {
+        this.executionTrace = trace;
+        return this;
+    }
+
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
     private com.example.lms.learning.gemini.GeminiGateway.SearchRescueResult googleSearchRescue;
 
     public ChatResponseDto withGoogleSearchRescue(com.example.lms.learning.gemini.GeminiGateway.SearchRescueResult result) {
         this.googleSearchRescue = result;
+        return this;
+    }
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private Boolean answerHeld;
+
+    public ChatResponseDto withAnswerHeld(boolean held) {
+        this.answerHeld = held ? Boolean.TRUE : null;
         return this;
     }
 

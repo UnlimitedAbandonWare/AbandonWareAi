@@ -1,6 +1,7 @@
 package com.example.lms.dto;
 
 import com.example.lms.trace.SafeRedactor;
+import com.example.lms.service.rag.fusion.RrfScoreBreakdown;
 
 import java.util.List;
 import java.util.Map;
@@ -373,7 +374,7 @@ public record ChatStreamEvent(
          * Score drawdown signal for orchestration score cards.
          *
          * <p>Units: ratios. Ranges: scoreDelta, dropRatio, maxDrawdown,
-         * expectedDelta, and rawScoreDelta are clamped to [0,1]. Security:
+         * expectedDelta, rawScoreDelta and appliedScoreDrop are clamped to [0,1]. Security:
          * stage/guard/clamp labels are redacted/truncated. UI owner: the
          * scoreDelta/dropRatio/maxDrawdown/expectedDelta cards.</p>
          */
@@ -386,14 +387,24 @@ public record ChatStreamEvent(
                 String clampName,
                 String stage,
                 String guard,
-                Long eventId
+                Long eventId,
+                @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                Double appliedScoreDrop
         ) {
+                public ScoreDeltaSignal(Double scoreDelta, Double dropRatio, Double maxDrawdown,
+                                        Double expectedDelta, Double rawScoreDelta, String clampName,
+                                        String stage, String guard, Long eventId) {
+                        this(scoreDelta, dropRatio, maxDrawdown, expectedDelta, rawScoreDelta,
+                                clampName, stage, guard, eventId, null);
+                }
+
                 public ScoreDeltaSignal {
                         scoreDelta = clamp01(scoreDelta);
                         dropRatio = clamp01(dropRatio);
                         maxDrawdown = clamp01(maxDrawdown);
                         expectedDelta = clamp01(expectedDelta);
                         rawScoreDelta = clamp01(rawScoreDelta);
+                        appliedScoreDrop = clamp01(appliedScoreDrop);
                         clampName = cleanSignal(clampName);
                         stage = cleanSignal(stage);
                         guard = cleanSignal(guard);
@@ -476,8 +487,25 @@ public record ChatStreamEvent(
                 AgentWebSearchSnapshot agentWebSearch,
                 ContextUsageSnapshot contextUsage,
                 ExecutionModeSnapshot executionMode,
-                List<VectorRetrievalSnapshot> vectorRetrievals
+                List<VectorRetrievalSnapshot> vectorRetrievals,
+                RetrievalFusionSnapshot retrievalFusion,
+                OAuthOptionsSnapshot oauthOptions
         ) {
+                public PipelineSnapshot(String planId, String route, String answerMode,
+                                        Long traceTurnId, Integer webCount, Integer vectorCount,
+                                        Integer finalContextCount, Double citationCoverage,
+                                        Double finalSigmoid, String failureClass, String disabledReason,
+                                        String finalContextCountSource, Boolean planWhenPresent,
+                                        String planWhen, String planWhenPost, Boolean planLateActivation,
+                                        List<PlanStageSnapshot> planStages, AgentWebSearchSnapshot agentWebSearch,
+                                        ContextUsageSnapshot contextUsage, ExecutionModeSnapshot executionMode,
+                                        List<VectorRetrievalSnapshot> vectorRetrievals) {
+                        this(planId, route, answerMode, traceTurnId, webCount, vectorCount,
+                                finalContextCount, citationCoverage, finalSigmoid, failureClass, disabledReason,
+                                finalContextCountSource, planWhenPresent, planWhen, planWhenPost,
+                                planLateActivation, planStages, agentWebSearch, contextUsage, executionMode,
+                                vectorRetrievals, null, null);
+                }
                 public PipelineSnapshot(String planId, String route, String answerMode,
                                         Long traceTurnId, Integer webCount, Integer vectorCount,
                                         Integer finalContextCount, Double citationCoverage,
@@ -563,7 +591,13 @@ public record ChatStreamEvent(
         /** Store boundary observations only; request flags and aggregate counts are not receipts. */
         public record VectorRetrievalSnapshot(String executionId, String outcome, Integer storeAttempts,
                                               Integer storeResponses, Integer rawMatchCount, Integer keptCount,
-                                              Boolean bindingVerified) {
+                                              Boolean bindingVerified, String skipReason) {
+                public VectorRetrievalSnapshot(String executionId, String outcome, Integer storeAttempts,
+                                               Integer storeResponses, Integer rawMatchCount, Integer keptCount,
+                                               Boolean bindingVerified) {
+                        this(executionId, outcome, storeAttempts, storeResponses, rawMatchCount, keptCount,
+                                bindingVerified, null);
+                }
                 public VectorRetrievalSnapshot(String executionId, String outcome, Integer storeAttempts,
                                                Integer storeResponses, Integer rawMatchCount, Integer keptCount) {
                         this(executionId, outcome, storeAttempts, storeResponses, rawMatchCount, keptCount, false);
@@ -591,8 +625,24 @@ public record ChatStreamEvent(
                         if (!java.util.Set.of("OK", "ZERO", "FILTER_ZERO").contains(outcome)) {
                                 rawMatchCount = null; keptCount = null;
                         }
+                        if (!"NOT_RUN".equals(outcome) || skipReason == null
+                                || !java.util.Set.of("rag_disabled", "request_budget_low", "web_evidence_ready")
+                                        .contains(skipReason)) skipReason = null;
                 }
         }
+
+        /** Observed result of the request's hybrid query-list merge. */
+        public record RetrievalFusionSnapshot(String method, int nonemptyInputs, int outputCount,
+                @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                List<RrfScoreBreakdown.Row> scoreBreakdown) {
+            public RetrievalFusionSnapshot(String method, int nonemptyInputs, int outputCount) {
+                this(method, nonemptyInputs, outputCount, null);
+            }
+        }
+
+        /** Allowed option values from the direct OAuth request plus the provider's echo. */
+        public record OAuthOptionsSnapshot(String effortSent, String verbositySent,
+                                           boolean effortEchoed, boolean verbosityEchoed, String droppedOption) {}
 
         public record ExecutionModeSnapshot(String requested, String effective, String reason,
                                             Integer queryCount, Integer httpAttempts, Boolean expanded) {
@@ -649,9 +699,9 @@ public record ChatStreamEvent(
         public record SearchProviderSnapshot(String provider, String outcome, String failureReason,
                 Integer httpStatus, Boolean clientAttemptObserved, Boolean providerReceiptObserved,
                 Integer returnedCount, Integer afterFilterCount, Boolean cacheHit,
-                String maskedBy, String recoveredAt, String freshness) {
+                String maskedBy, String recoveredAt, String freshness, String providerAttemptId) {
                 public SearchProviderSnapshot {
-                        provider = provider != null && List.of("naver", "brave", "serpapi", "tavily").contains(provider) ? provider : "unknown";
+                        provider = provider != null && List.of("naver", "brave", "serpapi", "tavily", "exa").contains(provider) ? provider : "unknown";
                         outcome = outcome != null && List.of("OK", "TRUE_ZERO", "FILTER_ZERO", "FAIL_SOFT", "SKIPPED", "CACHE_HIT", "UNKNOWN")
                                 .contains(outcome) ? outcome : "UNKNOWN";
                         failureReason = cleanReason(failureReason);
@@ -659,10 +709,13 @@ public record ChatStreamEvent(
                                 && httpStatus >= 100 && httpStatus <= 599 ? httpStatus : null;
                         returnedCount = nonNegative(returnedCount);
                         afterFilterCount = nonNegative(afterFilterCount);
-                        maskedBy = maskedBy != null && List.of("naver", "brave", "serpapi", "tavily").contains(maskedBy) ? maskedBy : null;
+                        maskedBy = maskedBy != null && List.of("naver", "brave", "serpapi", "tavily", "exa").contains(maskedBy) ? maskedBy : null;
                         try { recoveredAt = recoveredAt == null ? null : java.time.Instant.parse(recoveredAt).toString(); }
                         catch (RuntimeException invalidTime) { recoveredAt = null; }
                         freshness = freshness != null && List.of("recent", "stale", "not_observed").contains(freshness) ? freshness : "not_observed";
+                        providerAttemptId = Boolean.TRUE.equals(clientAttemptObserved) && !Boolean.TRUE.equals(cacheHit)
+                                && providerAttemptId != null && providerAttemptId.matches("hash:[a-f0-9]{12}")
+                                ? providerAttemptId : null;
                 }
         }
 

@@ -15,7 +15,7 @@ import java.util.*;
 public class ApiFailureRecorder {
     private static final org.slf4j.Logger LOG=org.slf4j.LoggerFactory.getLogger(ApiFailureRecorder.class);
     private static final ObjectMapper JSON=new ObjectMapper();
-    private static final Set<String> PROVIDERS=Set.of("openai","gemini","groq","brave","naver","serpapi","tavily","deepgram","soniox","kakao","pinecone","upstash","supabase","anthropic","zai","vercel","opencode","local","unknown");
+    private static final Set<String> PROVIDERS=Set.of("openai","gemini","groq","brave","naver","serpapi","tavily","exa","deepgram","soniox","kakao","pinecone","upstash","supabase","anthropic","zai","vercel","opencode","local","unknown");
     private static final Set<String> CODES=Set.of("invalid_api_key","authentication_error","UNAUTHENTICATED","insufficient_quota","credit_balance_too_low","insufficient_balance","billing_hard_limit_reached","organization_usage_limit_exceeded","rate_limit_exceeded","rate_limit_error","RATE_LIMITED","QUOTA_LIMITED","SUBSCRIPTION_EXHAUSTED","SUBSCRIPTION_TOKEN_INVALID","SUBSCRIPTION_NOT_FOUND","model_not_found","model_not_allowed","model_permission_denied","permission_error","PERMISSION_DENIED","RESOURCE_EXHAUSTED","unsupported_country_region_territory","024","028","012","010",
             "json_invalid","schema_invalid","text_limit","output_limit","evidence_invalid","evidence_missing","unclassified");
     /** Post-response contract failures reuse the cue outputValidation vocabulary as the incident code. */
@@ -374,7 +374,7 @@ public class ApiFailureRecorder {
                 case "api.openai.com"->"openai";case "generativelanguage.googleapis.com"->"gemini";
                 case "api.groq.com"->"groq";case "api.search.brave.com"->"brave";case "openapi.naver.com","naverapihub.apigw.ntruss.com"->"naver";
                 case "serpapi.com"->"serpapi";case "api.tavily.com"->"tavily";case "api.deepgram.com"->"deepgram";
-                case "api.soniox.com","stt-rt.soniox.com"->"soniox";case "dapi.kakao.com"->"kakao";
+                case "api.soniox.com","stt-rt.soniox.com"->"soniox";
                 case "api.anthropic.com"->"anthropic";case "api.z.ai"->"zai";case "ai-gateway.vercel.sh"->"vercel";
                 case "opencode.ai"->"opencode";case "localhost","127.0.0.1","::1"->"local";
                 default->host.endsWith(".pinecone.io")?"pinecone":host.endsWith(".upstash.io")?"upstash":host.endsWith(".supabase.co")?"supabase":"unknown";
