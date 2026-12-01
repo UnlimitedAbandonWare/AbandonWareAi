@@ -1,0 +1,356 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" tests="170" skipped="0" failures="0" errors="0" timestamp="2026-11-26T01:33:12" hostname="DESKTOP-M5NOV6K" time="8.066">
+  <properties/>
+  <testcase name="scopeBoundExecutedEmptyHoldsWithScopeEmptyNotice()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.239"/>
+  <testcase name="retrievalExecutionClassifiesGateRejectSeparatelyFromEmpty()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.001"/>
+  <testcase name="lateEvidenceDetectorCoversNormalNullAndExceptionalDetourExits()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.017"/>
+  <testcase name="postprocessFailurePreservesEvidenceHoldInsteadOfPublishingDraft()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="1.578"/>
+  <testcase name="responsesTerminalStatesKeepTheirExistingFailureTypes()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.389"/>
+  <testcase name="verificationNotRequiredPreservesDirectResponse()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.001"/>
+  <testcase name="knownAcceptedPassAndCorrectionReleaseVerifiedContent()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.001"/>
+  <testcase name="evidenceZeroWithoutDirectivePublishesDraftButSkipsDurableMemory()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.049"/>
+  <testcase name="requestedButDisabledSourceAndAttributionFailureDoNotProveProviderFailure()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.001"/>
+  <testcase name="failSoftTelemetryCannotBecomeInconsistentPositiveVerdict()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.001"/>
+  <testcase name="attributedRepairRecognizesTheOriginalOfficialCitationRequest()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.001"/>
+  <testcase name="emptyEvidencePreservesUnknownVerdictReleaseReasonAndMemoryDenial()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.0"/>
+  <testcase name="currentReleaseFallbackDoesNotUseTodaysVersionForHistoricalDate()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.002"/>
+  <testcase name="expansionThatDropsDraftNumberIsRejected()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.002"/>
+  <testcase name="[1] query=Using the numbers in my previous message, calculate the amount including tax." classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.027"/>
+  <testcase name="[2] query=Could you calculate the amount including tax using the numbers in my previous message?" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.012"/>
+  <testcase name="[3] query=Using the figures in my previous message please calculate the total including tax." classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.012"/>
+  <testcase name="[4] query=What did I just say? Calculate the total including tax using those numbers." classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.01"/>
+  <testcase name="[5] query=이전 메시지에서 내가 보낸 금액에 세율을 적용해 합계를 계산해 주세요." classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.012"/>
+  <testcase name="confirmedEmptyWithPositiveLocatorLineageHonorsExplicitDirective()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.0"/>
+  <testcase name="[1] status=unknown" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.001"/>
+  <testcase name="[2] status=fail_soft" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.001"/>
+  <testcase name="[1] mode=ordinary" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.332"/>
+  <testcase name="[2] mode=ordinary-default-verification" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.048"/>
+  <testcase name="[3] mode=ordinary-uncited-regeneration" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.042"/>
+  <testcase name="[4] mode=official" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.037"/>
+  <testcase name="[5] mode=strict" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.037"/>
+  <testcase name="[6] mode=safe" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.035"/>
+  <testcase name="plainStopWithTextCannotProveProviderCompletion()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.023"/>
+  <testcase name="finalVerifierReceivesTheSameSessionFactsUsedByGeneration()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.025"/>
+  <testcase name="twoTurnEvidenceIdentitySurvivesFinalFit()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.839"/>
+  <testcase name="capturedFinalMessagesRejectPublicLiteralSystemPrompt()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.122"/>
+  <testcase name="capturedFinalMessagesKeepBuilderAndUserRolesWithoutRewriting()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.023"/>
+  <testcase name="[1] variant=cited" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.86"/>
+  <testcase name="[2] variant=fail_soft" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.027"/>
+  <testcase name="[3] variant=uncited" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.025"/>
+  <testcase name="[4] variant=unknown_marker" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.026"/>
+  <testcase name="[5] variant=extra_marker" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.025"/>
+  <testcase name="[6] variant=revision_mismatch" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.028"/>
+  <testcase name="[7] variant=foreign_owner" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.024"/>
+  <testcase name="[8] variant=wrong_requested_id" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.026"/>
+  <testcase name="[9] variant=empty" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.03"/>
+  <testcase name="[10] variant=failed" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.024"/>
+  <testcase name="[11] variant=rejected" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.027"/>
+  <testcase name="[12] variant=insufficient" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.024"/>
+  <testcase name="[13] variant=explicit_required" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.034"/>
+  <testcase name="[14] variant=accepted_unknown" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.026"/>
+  <testcase name="[15] variant=unrendered" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.026"/>
+  <testcase name="[16] variant=label_spoof" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.027"/>
+  <testcase name="[17] variant=long_document" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.03"/>
+  <testcase name="[18] variant=budget_omitted" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.053"/>
+  <testcase name="[19] variant=timed" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.157"/>
+  <testcase name="[20] variant=markdown_heading" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.027"/>
+  <testcase name="[21] variant=mixed" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.025"/>
+  <testcase name="[22] variant=mixed_cited" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.022"/>
+  <testcase name="[23] variant=mixed_inline" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.027"/>
+  <testcase name="[24] variant=mixed_foreign_marker" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.04"/>
+  <testcase name="[25] variant=quote" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.031"/>
+  <testcase name="[26] variant=unsupported_cited" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.029"/>
+  <testcase name="[27] variant=paraphrase_unknown" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.026"/>
+  <testcase name="[28] variant=punctuation_collision" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.026"/>
+  <testcase name="[29] variant=shared_citation" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.03"/>
+  <testcase name="[30] variant=truncated_qualifier" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.034"/>
+  <testcase name="[31] variant=fallback_restore" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.074"/>
+  <testcase name="[32] variant=hidden_middle" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.028"/>
+  <testcase name="[33] variant=visible_tail" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.021"/>
+  <testcase name="[34] variant=two_doc_exact_bold" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.02"/>
+  <testcase name="[35] variant=two_doc_plain_bold" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.021"/>
+  <testcase name="generalScopeEmptyStillReleasesAdaptiveDraft()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.001"/>
+  <testcase name="explicitEvidenceRequiredWinsOverScopeBound()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.0"/>
+  <testcase name="enforcedImageRequestHasOnePrimaryCallWithoutOptionalOrDurableWork()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.379"/>
+  <testcase name="emptyPromotedEvidenceDoesNotLeakRawCandidateSources()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.002"/>
+  <testcase name="evidenceHoldDeniesMemoryAndStillYieldsToApplicableS8Contract()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.001"/>
+  <testcase name="completedEnvelopeWithCodeLessErrorRetainsTextWithoutProof()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.001"/>
+  <testcase name="evidenceReleaseHoldWithFullMemoryNeverInvokesDurableWriters()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.023"/>
+  <testcase name="releasedProviderCompletionRetainsMetadataFromTheValidatedResponse()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.025"/>
+  <testcase name="[1] polishEnabled=true" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.019"/>
+  <testcase name="[2] polishEnabled=false" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.019"/>
+  <testcase name="rejectedVerificationCannotReleaseOriginalDraft()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.001"/>
+  <testcase name="originalUserQueryOwnsFinalEvidenceAttributionConstraintsAfterRewrite()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.004"/>
+  <testcase name="responsesTerminalSurvivesFullWorkflowWithoutFallbackOrHealthPromotion()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.143"/>
+  <testcase name="ordinaryAutoWorkflowPublishesBoundExcerptAfterJudgeTimeout()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.027"/>
+  <testcase name="explicitEvidenceAndScopedUnknownVerdictsKeepTheirHold()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.001"/>
+  <testcase name="[1] status=unknown" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.027"/>
+  <testcase name="[2] status=rejected" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.02"/>
+  <testcase name="documentScopePolicyDetectsBoundAndGeneralQueries()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.001"/>
+  <testcase name="explicitNullTerminalFieldsStillAllowProof()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.001"/>
+  <testcase name="retrievalContractPreservesRawIntentAndCoversEverySearchMode()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.0"/>
+  <testcase name="replacedAnswerCannotInheritProviderCompletion()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.021"/>
+  <testcase name="[1] mode=enforce" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.019"/>
+  <testcase name="[2] mode=shadow" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.028"/>
+  <testcase name="requestedLanesMustBeRepresentedByFinalTypedEvidence()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.0"/>
+  <testcase name="exactNumericContractSkipsExpansionAndKeepsDraft()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.017"/>
+  <testcase name="finalPostprocessSalvageNeverConsumesWrappedControlExceptions()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.056"/>
+  <testcase name="zeroLocatorFailureUnavailableDisabledAndLateEvidenceReleaseUnlessRequired()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.0"/>
+  <testcase name="[1] variant=failed" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.139"/>
+  <testcase name="[2] variant=cancelled" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.023"/>
+  <testcase name="[3] variant=empty" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.021"/>
+  <testcase name="[4] variant=success" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.023"/>
+  <testcase name="[5] variant=disabled" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.017"/>
+  <testcase name="legacyFourArgPolicyKeepsAdaptiveRelease()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.001"/>
+  <testcase name="scopeBoundGateRejectedIsNotReportedAsEmpty()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.0"/>
+  <testcase name="[1] answer=Blue." classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.019"/>
+  <testcase name="[2] answer=안녕하세요." classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.017"/>
+  <testcase name="currentReleaseFallbackKeepsOnlyExactlyBoundCurrentFact()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.001"/>
+  <testcase name="capturedFinalMessagesRejectMissingAssetWithoutUsingItsIdAsSystemText()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.018"/>
+  <testcase name="currentReleaseFallbackDoesNotPrintHistoricalOrUnrelatedExcerpts()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.0"/>
+  <testcase name="officialCitationRequestWithoutVerifiedSourcesWithholdsUnsupportedDraft()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.022"/>
+  <testcase name="insufficientEvidenceCannotReleaseOriginalDraft()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.0"/>
+  <testcase name="[1] exactOutput=true" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.004"/>
+  <testcase name="[2] exactOutput=false" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.002"/>
+  <testcase name="ordinaryInsufficientEvidenceGetsBoundedGuidanceWithoutTheUnsupportedDraft()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.001"/>
+  <testcase name="currentReleaseFallbackUsesOnlyTheRequestedSource()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.001"/>
+  <testcase name="[1] subsetStatus=pass, blankDraft=false, middleBody=false" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.024"/>
+  <testcase name="[2] subsetStatus=corrected, blankDraft=false, middleBody=false" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.021"/>
+  <testcase name="[3] subsetStatus=insufficient, blankDraft=false, middleBody=false" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.02"/>
+  <testcase name="[4] subsetStatus=rejected, blankDraft=false, middleBody=false" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.019"/>
+  <testcase name="[5] subsetStatus=unknown, blankDraft=false, middleBody=false" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.023"/>
+  <testcase name="[6] subsetStatus=pass, blankDraft=true, middleBody=false" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.026"/>
+  <testcase name="[7] subsetStatus=pass, blankDraft=false, middleBody=true" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.033"/>
+  <testcase name="[1] variant=unresolved" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.01"/>
+  <testcase name="[2] variant=resolved" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.029"/>
+  <testcase name="[3] variant=dictionary-seed" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.009"/>
+  <testcase name="[4] variant=unchanged-high" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.008"/>
+  <testcase name="releaseSummaryRequestKeepsItsEstablishedFallback()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.001"/>
+  <testcase name="[1] variant=concept" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.018"/>
+  <testcase name="[2] variant=concept-reference" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.018"/>
+  <testcase name="[3] variant=force-light" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.032"/>
+  <testcase name="[4] variant=force-deep" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.034"/>
+  <testcase name="[5] variant=evidence-only" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.029"/>
+  <testcase name="[6] variant=attachment" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.026"/>
+  <testcase name="[7] variant=current" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.033"/>
+  <testcase name="[8] variant=medical" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.028"/>
+  <testcase name="[9] variant=medication" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.029"/>
+  <testcase name="[10] variant=scope-no-search" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.014"/>
+  <testcase name="[11] variant=evidence-needed" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.023"/>
+  <testcase name="[12] variant=constitutional" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.051"/>
+  <testcase name="verifierAndPriorFallbackPrecedeEvidenceReplacement()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.003"/>
+  <testcase name="completedAnswerSurvivesFinalPostprocessFailureWithoutKnowledgeWrites()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.015"/>
+  <testcase name="postPromotionEarlyReturnsRemainOutsideNormalReleaseComposition()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.006"/>
+  <testcase name="[1] variant=guard" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.001"/>
+  <testcase name="[2] variant=composer" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.0"/>
+  <testcase name="[3] variant=wrong-subject" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.0"/>
+  <testcase name="[4] variant=wrong-url" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.001"/>
+  <testcase name="[5] variant=draft" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.0"/>
+  <testcase name="[6] variant=known-rejection" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.0"/>
+  <testcase name="[7] variant=required" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.0"/>
+  <testcase name="[8] variant=scoped" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.0"/>
+  <testcase name="[9] variant=unconfirmed" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.001"/>
+  <testcase name="[10] variant=judge-available" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.0"/>
+  <testcase name="stitchedStopCannotProveSingleProviderCompletion()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.019"/>
+  <testcase name="scopeBoundAttributionUnavailableHoldsWithUnverifiedNotice()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.001"/>
+  <testcase name="currentReleaseFallbackOmitsClaimsAfterEmptySearch()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.0"/>
+  <testcase name="mismatchedWorkflowOwnerProducesNoPromptLocalDocuments()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.015"/>
+  <testcase name="cancellationDuringFinalizationWithholdsCompletion()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.015"/>
+  <testcase name="capturedFinalMessagesAdmitOnlyResolvedAssetAndTraitBeforeContext()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.018"/>
+  <testcase name="officialCitationRequestWithholdsCandidateEvidenceWhenDraftGenerationFails()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.016"/>
+  <testcase name="[1] approved=true, ordinary=false" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.023"/>
+  <testcase name="[2] approved=false, ordinary=false" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.022"/>
+  <testcase name="[3] approved=false, ordinary=true" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.022"/>
+  <testcase name="insufficientRecoveryPreservesRejectedExplicitEvidenceAndOwnerScope()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.001"/>
+  <testcase name="scopeBoundEvidencePresentStillReleases()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.0"/>
+  <testcase name="missingBlankOrUnknownObservedModelCannotProveCompletion()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.005"/>
+  <testcase name="evidenceReplacementPrecedesAppendixAndDurableMemoryWriters()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.002"/>
+  <testcase name="currentReleaseFallbackDistinguishesStabilityAndTemporalSuffix()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.0"/>
+  <testcase name="inconsistentPositiveTelemetryFailsClosed()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.0"/>
+  <testcase name="expansionRefusalMarkerKeepsOriginalDraft()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.001"/>
+  <testcase name="understandingPreparationDoesNotHoldRunGateOrCommitAfterCancellation()" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.097"/>
+  <testcase name="[1] metadataPromoted=false" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.019"/>
+  <testcase name="[2] metadataPromoted=true" classname="com.example.lms.service.ChatWorkflowFinalVerificationReleaseGateTest" time="0.016"/>
+  <system-out><![CDATA[Standard Commons Logging discovery in action with spring-jcl: please remove commons-logging.jar from classpath in order to avoid potential conflicts
+10:33:14.399 [Test worker] WARN com.example.lms.service.ChatWorkflow -- [FinalAnswer] postprocess-failed causeClass=java.lang.IllegalStateException action=preserve_released_answer memorySaveAllowed=false
+10:33:14.406 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:14.842 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:15.150 [Test worker] INFO com.example.lms.service.rag.auth.DomainProfileLoader -- [DomainProfileLoader] loaded profiles: [official, docs, dev_community, community_blog, kr_company_disclosure, kr_company_startup, kr_company_hiring, kr_company_press, kr_company, jul14]
+10:33:15.298 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:15.347 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:15.389 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:15.428 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:15.465 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:15.501 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:15.522 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:15.546 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:15.698 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:15.746 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:16.257 [Test worker] INFO TRACE_SNAPSHOT -- [TRACE_SNAPSHOT] id=33fcfb3f-2549-4aab-bee6-112174e1dcb9 sidHash=hash:996f5b088feb traceHash=hash:e5827a471246 reqHash=hash:e5827a471246 status=null reason=chat.trace_html.final ml=false orch=true pathHash=hash:5d4b1ce1ab6f pathLength=9
+10:33:16.372 [Test worker] INFO TRACE_SNAPSHOT -- [TRACE_SNAPSHOT] id=246034cb-6d94-45e5-86bc-630c8b6ec723 sidHash=hash:996f5b088feb traceHash= reqHash= status=null reason=chat.trace_html.final ml=false orch=false pathHash=hash:5d4b1ce1ab6f pathLength=9
+10:33:16.509 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:16.534 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:17.397 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:17.423 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:17.449 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:17.475 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:17.502 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:17.531 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:17.555 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:17.580 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:17.611 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:17.636 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:17.664 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:17.688 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:17.724 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:17.750 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:17.777 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:17.806 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:17.836 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:17.891 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:18.048 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:18.076 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:18.102 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:18.125 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:18.153 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:18.193 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:18.224 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:18.255 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:18.281 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:18.309 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:18.340 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:18.374 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:18.450 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:18.478 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:18.499 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:18.520 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:18.542 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:18.894 [Test worker] INFO com.example.lms.telemetry.MlaBreadcrumb -- [CONVERSATION_FRAME_TELEMETRY] mode=enforce stance=repair reasonCode=explicit_stop lightweightRole=abstain imagePresent=true decodedImageBytes=0 imageMediaType=NONE visionRouteSelected=false wouldSelectVisionRoute=true refinerSuppressed=true expansionSuppressed=true memoryWriteSuppressed=true primaryAuthority=primary_model auxiliaryModelCallCount=0 primaryModelCallCount=0 wireAttemptCoverage=not_observed requestCorrelationHash=hash:aa35212efe9c
+10:33:18.898 [Test worker] INFO com.example.lms.telemetry.MlaBreadcrumb -- [CONVERSATION_FRAME_TELEMETRY] mode=enforce stance=repair reasonCode=explicit_stop lightweightRole=abstain imagePresent=true decodedImageBytes=0 imageMediaType=NONE visionRouteSelected=true wouldSelectVisionRoute=true refinerSuppressed=true expansionSuppressed=true memoryWriteSuppressed=true primaryAuthority=primary_model auxiliaryModelCallCount=0 primaryModelCallCount=0 wireAttemptCoverage=not_observed requestCorrelationHash=hash:aa35212efe9c
+10:33:18.916 [Test worker] INFO com.example.lms.telemetry.MlaBreadcrumb -- [CONVERSATION_FRAME_TELEMETRY] mode=enforce stance=repair reasonCode=explicit_stop lightweightRole=abstain imagePresent=true decodedImageBytes=0 imageMediaType=NONE visionRouteSelected=true wouldSelectVisionRoute=true refinerSuppressed=true expansionSuppressed=true memoryWriteSuppressed=true primaryAuthority=primary_model auxiliaryModelCallCount=0 primaryModelCallCount=1 wireAttemptCoverage=not_observed requestCorrelationHash=hash:aa35212efe9c
+10:33:18.917 [Test worker] INFO com.example.lms.llm.RequestedModelTimeoutPolicy -- [AWX] chat.run.max-duration-seconds deprecated for accepted execution; llm timeout retained as positive transport policy
+10:33:18.918 [awx-llm-hard-timeout-3] INFO com.example.lms.llm.ModelRuntimeHealthTracker.requestProof -- [LLM_WORKER_EXIT] phase=worker_exited scope=model_call runHash=hash:05637e94e011 stage=chat_draft modelHash=hash:06a5bf70c08a cancellationRequested=false
+10:33:18.920 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:18.951 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:18.996 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:19.016 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:19.193 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:19.221 [Test worker] WARN com.example.lms.service.ChatWorkflow -- [FinalAnswer] postprocess-failed causeClass=java.util.concurrent.CompletionException action=preserve_released_answer memorySaveAllowed=false
+10:33:19.222 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:19.241 [Test worker] WARN com.example.lms.service.ChatWorkflow -- [FinalAnswer] postprocess-failed causeClass=java.util.concurrent.CompletionException action=preserve_released_answer memorySaveAllowed=false
+10:33:19.242 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:19.266 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=released_text_changed
+10:33:19.275 [Test worker] INFO com.example.lms.telemetry.MlaBreadcrumb -- [CONVERSATION_FRAME_TELEMETRY] mode=enforce stance=repair reasonCode=explicit_stop lightweightRole=abstain imagePresent=true decodedImageBytes=0 imageMediaType=NONE visionRouteSelected=false wouldSelectVisionRoute=true refinerSuppressed=true expansionSuppressed=true memoryWriteSuppressed=true primaryAuthority=primary_model auxiliaryModelCallCount=0 primaryModelCallCount=0 wireAttemptCoverage=not_observed requestCorrelationHash=hash:a72cdcb65762
+10:33:19.275 [Test worker] INFO com.example.lms.telemetry.MlaBreadcrumb -- [CONVERSATION_FRAME_TELEMETRY] mode=enforce stance=repair reasonCode=explicit_stop lightweightRole=abstain imagePresent=true decodedImageBytes=0 imageMediaType=NONE visionRouteSelected=true wouldSelectVisionRoute=true refinerSuppressed=true expansionSuppressed=true memoryWriteSuppressed=true primaryAuthority=primary_model auxiliaryModelCallCount=0 primaryModelCallCount=0 wireAttemptCoverage=not_observed requestCorrelationHash=hash:a72cdcb65762
+10:33:19.284 [Test worker] INFO com.example.lms.telemetry.MlaBreadcrumb -- [CONVERSATION_FRAME_TELEMETRY] mode=enforce stance=repair reasonCode=explicit_stop lightweightRole=abstain imagePresent=true decodedImageBytes=0 imageMediaType=NONE visionRouteSelected=true wouldSelectVisionRoute=true refinerSuppressed=true expansionSuppressed=true memoryWriteSuppressed=true primaryAuthority=primary_model auxiliaryModelCallCount=0 primaryModelCallCount=1 wireAttemptCoverage=not_observed requestCorrelationHash=hash:a72cdcb65762
+10:33:19.285 [awx-llm-hard-timeout-1] INFO com.example.lms.llm.ModelRuntimeHealthTracker.requestProof -- [LLM_WORKER_EXIT] phase=worker_exited scope=model_call runHash=hash:a2cdc5686c64 stage=chat_draft modelHash=hash:06a5bf70c08a cancellationRequested=false
+10:33:19.286 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:19.294 [Test worker] INFO com.example.lms.telemetry.MlaBreadcrumb -- [CONVERSATION_FRAME_TELEMETRY] mode=shadow stance=repair reasonCode=explicit_stop lightweightRole=observe_only imagePresent=true decodedImageBytes=0 imageMediaType=NONE visionRouteSelected=false wouldSelectVisionRoute=true refinerSuppressed=false expansionSuppressed=false memoryWriteSuppressed=false primaryAuthority=primary_model auxiliaryModelCallCount=0 primaryModelCallCount=0 wireAttemptCoverage=not_observed requestCorrelationHash=hash:6a59ab512a17
+10:33:19.305 [Test worker] INFO com.example.lms.telemetry.MlaBreadcrumb -- [CONVERSATION_FRAME_TELEMETRY] mode=shadow stance=repair reasonCode=explicit_stop lightweightRole=observe_only imagePresent=true decodedImageBytes=0 imageMediaType=NONE visionRouteSelected=false wouldSelectVisionRoute=true refinerSuppressed=false expansionSuppressed=false memoryWriteSuppressed=false primaryAuthority=primary_model auxiliaryModelCallCount=0 primaryModelCallCount=1 wireAttemptCoverage=not_observed requestCorrelationHash=hash:6a59ab512a17
+10:33:19.306 [awx-llm-hard-timeout-2] INFO com.example.lms.llm.ModelRuntimeHealthTracker.requestProof -- [LLM_WORKER_EXIT] phase=worker_exited scope=model_call runHash=hash:8ad58deab956 stage=chat_draft modelHash=hash:4009fe4e1ba3 cancellationRequested=false
+10:33:19.312 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:19.332 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:19.517 [Test worker] WARN com.example.lms.service.ChatWorkflow -- [ChatService] ?좑툘 ??寃]]>&#x80;<![CDATA[??紐⑤뱶?대굹 topDocs 鍮꾩뼱?덉쓬! fused=0 ??reranked=0. ?꾪꽣留?怨쇰룄?? emptyTopDocsCount=1
+10:33:19.529 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:19.539 [Test worker] WARN com.example.lms.service.ChatWorkflow -- [ChatService] ?좑툘 ??寃]]>&#x80;<![CDATA[??紐⑤뱶?대굹 topDocs 鍮꾩뼱?덉쓬! fused=0 ??reranked=0. ?꾪꽣留?怨쇰룄?? emptyTopDocsCount=1
+10:33:19.553 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:19.563 [Test worker] WARN com.example.lms.service.ChatWorkflow -- [ChatService] ?좑툘 ??寃]]>&#x80;<![CDATA[??紐⑤뱶?대굹 topDocs 鍮꾩뼱?덉쓬! fused=0 ??reranked=0. ?꾪꽣留?怨쇰룄?? emptyTopDocsCount=1
+10:33:19.574 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:19.598 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:19.616 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:19.637 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:19.654 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:19.674 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:19.699 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:19.755 [Test worker] INFO com.example.lms.service.ChatWorkflow -- [Rescue]#1 redacted queryHash=hash:ff1866ba4bc6 queryLen=21
+10:33:19.755 [Test worker] INFO com.example.lms.service.ChatWorkflow -- [Rescue]#1, visionMode=STRICT, ?듬???'?뺣낫 遺]]>&#x80;<![CDATA[議? ?⑦꽩?쇰줈 ?먮퀎?섏뿀?쇰굹 利앷굅媛]]>&#x80;<![CDATA[ 議댁옱??(useWeb=true, topDocs=2, useRag=false, vectorDocs=0). EvidenceComposer濡?媛뺤젣 ?꾪솚?⑸땲?? (queryHash=hash:ff1866ba4bc6)
+10:33:19.756 [Test worker] WARN com.example.lms.service.ChatWorkflow -- [Rescue]#1 EvidenceComposer ?ㅽ뙣, Evidence 由ъ뒪?몃줈 Fallback ?쒕룄: errorHash=hash:4dd952b5e01c errorLength=63
+10:33:19.756 [Test worker] WARN com.example.lms.service.ChatWorkflow -- [Rescue]#1 Evidence 由ъ뒪???앹꽦???ㅽ뙣: errorHash=hash:753f30846f64 errorLength=66
+10:33:19.759 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:19.778 [Test worker] INFO com.example.lms.service.ChatWorkflow -- [Rescue]#1 redacted queryHash=hash:ff1866ba4bc6 queryLen=21
+10:33:19.778 [Test worker] INFO com.example.lms.service.ChatWorkflow -- [Rescue]#1, visionMode=STRICT, ?듬???'?뺣낫 遺]]>&#x80;<![CDATA[議? ?⑦꽩?쇰줈 ?먮퀎?섏뿀?쇰굹 利앷굅媛]]>&#x80;<![CDATA[ 議댁옱??(useWeb=true, topDocs=2, useRag=false, vectorDocs=0). EvidenceComposer濡?媛뺤젣 ?꾪솚?⑸땲?? (queryHash=hash:ff1866ba4bc6)
+10:33:19.778 [Test worker] WARN com.example.lms.service.ChatWorkflow -- [Rescue]#1 EvidenceComposer ?ㅽ뙣, Evidence 由ъ뒪?몃줈 Fallback ?쒕룄: errorHash=hash:4dd952b5e01c errorLength=63
+10:33:19.779 [Test worker] WARN com.example.lms.service.ChatWorkflow -- [Rescue]#1 Evidence 由ъ뒪???앹꽦???ㅽ뙣: errorHash=hash:753f30846f64 errorLength=66
+10:33:19.780 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:19.798 [Test worker] INFO com.example.lms.service.ChatWorkflow -- [Rescue]#1 redacted queryHash=hash:ff1866ba4bc6 queryLen=21
+10:33:19.799 [Test worker] INFO com.example.lms.service.ChatWorkflow -- [Rescue]#1, visionMode=STRICT, ?듬???'?뺣낫 遺]]>&#x80;<![CDATA[議? ?⑦꽩?쇰줈 ?먮퀎?섏뿀?쇰굹 利앷굅媛]]>&#x80;<![CDATA[ 議댁옱??(useWeb=true, topDocs=2, useRag=false, vectorDocs=0). EvidenceComposer濡?媛뺤젣 ?꾪솚?⑸땲?? (queryHash=hash:ff1866ba4bc6)
+10:33:19.799 [Test worker] WARN com.example.lms.service.ChatWorkflow -- [Rescue]#1 EvidenceComposer ?ㅽ뙣, Evidence 由ъ뒪?몃줈 Fallback ?쒕룄: errorHash=hash:4dd952b5e01c errorLength=63
+10:33:19.799 [Test worker] WARN com.example.lms.service.ChatWorkflow -- [Rescue]#1 Evidence 由ъ뒪???앹꽦???ㅽ뙣: errorHash=hash:753f30846f64 errorLength=66
+10:33:19.801 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:19.819 [Test worker] INFO com.example.lms.service.ChatWorkflow -- [Rescue]#1 redacted queryHash=hash:ff1866ba4bc6 queryLen=21
+10:33:19.819 [Test worker] INFO com.example.lms.service.ChatWorkflow -- [Rescue]#1, visionMode=STRICT, ?듬???'?뺣낫 遺]]>&#x80;<![CDATA[議? ?⑦꽩?쇰줈 ?먮퀎?섏뿀?쇰굹 利앷굅媛]]>&#x80;<![CDATA[ 議댁옱??(useWeb=true, topDocs=2, useRag=false, vectorDocs=0). EvidenceComposer濡?媛뺤젣 ?꾪솚?⑸땲?? (queryHash=hash:ff1866ba4bc6)
+10:33:19.819 [Test worker] WARN com.example.lms.service.ChatWorkflow -- [Rescue]#1 EvidenceComposer ?ㅽ뙣, Evidence 由ъ뒪?몃줈 Fallback ?쒕룄: errorHash=hash:4dd952b5e01c errorLength=63
+10:33:19.819 [Test worker] WARN com.example.lms.service.ChatWorkflow -- [Rescue]#1 Evidence 由ъ뒪???앹꽦???ㅽ뙣: errorHash=hash:753f30846f64 errorLength=66
+10:33:19.821 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:19.842 [Test worker] INFO com.example.lms.service.ChatWorkflow -- [Rescue]#1 redacted queryHash=hash:ff1866ba4bc6 queryLen=21
+10:33:19.842 [Test worker] INFO com.example.lms.service.ChatWorkflow -- [Rescue]#1, visionMode=STRICT, ?듬???'?뺣낫 遺]]>&#x80;<![CDATA[議? ?⑦꽩?쇰줈 ?먮퀎?섏뿀?쇰굹 利앷굅媛]]>&#x80;<![CDATA[ 議댁옱??(useWeb=true, topDocs=2, useRag=false, vectorDocs=0). EvidenceComposer濡?媛뺤젣 ?꾪솚?⑸땲?? (queryHash=hash:ff1866ba4bc6)
+10:33:19.842 [Test worker] WARN com.example.lms.service.ChatWorkflow -- [Rescue]#1 EvidenceComposer ?ㅽ뙣, Evidence 由ъ뒪?몃줈 Fallback ?쒕룄: errorHash=hash:4dd952b5e01c errorLength=63
+10:33:19.843 [Test worker] WARN com.example.lms.service.ChatWorkflow -- [Rescue]#1 Evidence 由ъ뒪???앹꽦???ㅽ뙣: errorHash=hash:753f30846f64 errorLength=66
+10:33:19.844 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:19.868 [Test worker] WARN com.example.lms.service.ChatWorkflow -- [LLM] attempt 1/1 failed: errorHash=hash:ab0d296caa97 errorLength=46
+10:33:19.870 [Test worker] ERROR com.example.lms.service.ChatWorkflow -- [LLM] unavailable after retries. sessionHash=hash:74234e98afe7, modelHash=hash:4009fe4e1ba3 err=errorHash=hash:71bbdd8abfed errorLength=57
+10:33:19.896 [Test worker] INFO com.example.lms.service.ChatWorkflow -- [Rescue]#1 redacted queryHash=hash:ff1866ba4bc6 queryLen=21
+10:33:19.896 [Test worker] INFO com.example.lms.service.ChatWorkflow -- [Rescue]#1, visionMode=STRICT, ?듬???'?뺣낫 遺]]>&#x80;<![CDATA[議? ?⑦꽩?쇰줈 ?먮퀎?섏뿀?쇰굹 利앷굅媛]]>&#x80;<![CDATA[ 議댁옱??(useWeb=true, topDocs=2, useRag=false, vectorDocs=0). EvidenceComposer濡?媛뺤젣 ?꾪솚?⑸땲?? (queryHash=hash:ff1866ba4bc6)
+10:33:19.899 [Test worker] WARN com.example.lms.service.ChatWorkflow -- [Rescue]#1 EvidenceComposer ?ㅽ뙣, Evidence 由ъ뒪?몃줈 Fallback ?쒕룄: errorHash=hash:4dd952b5e01c errorLength=63
+10:33:19.899 [Test worker] WARN com.example.lms.service.ChatWorkflow -- [Rescue]#1 Evidence 由ъ뒪???앹꽦???ㅽ뙣: errorHash=hash:753f30846f64 errorLength=66
+10:33:19.905 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:19.946 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:19.983 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:20.002 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:20.031 [Test worker] WARN com.example.lms.service.guard.EvidenceAwareGuard -- [Guard] Evidence ignored: 5 docs exist (strength=WEAK) but coverage=0.0. Forcing fallback.
+10:33:20.031 [Test worker] WARN com.example.lms.service.guard.EvidenceAwareGuard -- [Guard] Contradiction detected: 5 evidence docs exist but draft looks 'No Info' (mode=STRICT).
+10:33:20.035 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:20.068 [Test worker] WARN com.example.lms.service.guard.EvidenceAwareGuard -- [Guard] Evidence ignored: 10 docs exist (strength=WEAK) but coverage=0.0. Forcing fallback.
+10:33:20.068 [Test worker] WARN com.example.lms.service.guard.EvidenceAwareGuard -- [Guard] Contradiction detected: 10 evidence docs exist but draft looks 'No Info' (mode=STRICT).
+10:33:20.070 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:20.097 [Test worker] WARN com.example.lms.service.guard.EvidenceAwareGuard -- [Guard] Evidence ignored: 10 docs exist (strength=WEAK) but coverage=0.0. Forcing fallback.
+10:33:20.097 [Test worker] WARN com.example.lms.service.guard.EvidenceAwareGuard -- [Guard] Contradiction detected: 10 evidence docs exist but draft looks 'No Info' (mode=STRICT).
+10:33:20.099 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:20.124 [Test worker] WARN com.example.lms.service.guard.EvidenceAwareGuard -- [Guard] Evidence ignored: 10 docs exist (strength=WEAK) but coverage=0.0. Forcing fallback.
+10:33:20.124 [Test worker] WARN com.example.lms.service.guard.EvidenceAwareGuard -- [Guard] Contradiction detected: 10 evidence docs exist but draft looks 'No Info' (mode=STRICT).
+10:33:20.127 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:20.159 [Test worker] WARN com.example.lms.service.guard.EvidenceAwareGuard -- [Guard] Evidence ignored: 10 docs exist (strength=WEAK) but coverage=0.0. Forcing fallback.
+10:33:20.159 [Test worker] WARN com.example.lms.service.guard.EvidenceAwareGuard -- [Guard] Contradiction detected: 10 evidence docs exist but draft looks 'No Info' (mode=STRICT).
+10:33:20.161 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:20.186 [Test worker] WARN com.example.lms.service.guard.EvidenceAwareGuard -- [Guard] Evidence ignored: 10 docs exist (strength=WEAK) but coverage=0.0. Forcing fallback.
+10:33:20.186 [Test worker] WARN com.example.lms.service.guard.EvidenceAwareGuard -- [Guard] Contradiction detected: 10 evidence docs exist but draft looks 'No Info' (mode=STRICT).
+10:33:20.189 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:20.217 [Test worker] WARN com.example.lms.service.guard.EvidenceAwareGuard -- [Guard] Evidence ignored: 10 docs exist (strength=WEAK) but coverage=0.0. Forcing fallback.
+10:33:20.217 [Test worker] WARN com.example.lms.service.guard.EvidenceAwareGuard -- [Guard] Contradiction detected: 10 evidence docs exist but draft looks 'No Info' (mode=STRICT).
+10:33:20.218 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:20.234 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:20.256 [Test worker] WARN com.example.lms.service.guard.EvidenceAwareGuard -- [Guard] Evidence ignored: 10 docs exist (strength=WEAK) but coverage=0.0. Forcing fallback.
+10:33:20.256 [Test worker] WARN com.example.lms.service.guard.EvidenceAwareGuard -- [Guard] Contradiction detected: 10 evidence docs exist but draft looks 'No Info' (mode=STRICT).
+10:33:20.258 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:20.307 [Test worker] WARN com.example.lms.service.guard.EvidenceAwareGuard -- [Guard] Evidence ignored: 10 docs exist (strength=WEAK) but coverage=0.0. Forcing fallback.
+10:33:20.307 [Test worker] WARN com.example.lms.service.guard.EvidenceAwareGuard -- [Guard] Contradiction detected: 10 evidence docs exist but draft looks 'No Info' (mode=STRICT).
+10:33:20.309 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:20.328 [Test worker] WARN com.example.lms.service.ChatWorkflow -- [FinalAnswer] postprocess-failed causeClass=java.util.concurrent.CompletionException action=preserve_released_answer memorySaveAllowed=false
+10:33:20.328 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:20.359 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:20.375 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:20.391 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=request_inactive
+10:33:20.409 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:20.424 [Test worker] WARN com.example.lms.llm.NamedChatModel -- [breaker] model identity collapsed to non-model tag=release-gate-recording-fake (chat:draft breaker sharing risk)
+10:33:20.425 [Test worker] ERROR com.example.lms.service.ChatWorkflow -- [LLM] unavailable after retries. sessionHash=hash:74234e98afe7, modelHash=null err=errorHash=hash:50ad29474d47 errorLength=60
+10:33:20.449 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:20.472 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:20.494 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+10:33:20.593 [awx-llm-hard-timeout-2] INFO com.example.lms.llm.ModelRuntimeHealthTracker.requestProof -- [LLM_WORKER_EXIT] phase=worker_exited scope=model_call runHash=hash:4e240faa8231 stage=chat_draft modelHash=hash:4009fe4e1ba3 cancellationRequested=false
+10:33:20.594 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=unverified_response
+10:33:20.598 [pool-3-thread-2] INFO com.example.lms.service.chat.ChatRunRegistry -- [LLM_CANCEL_ACCEPTED] runHash=hash:4e240faa8231 observedAtEpochMs=1795656800598 boundary=application_cancellation
+10:33:20.619 [Test worker] INFO com.example.lms.service.ChatWorkflow -- [Rescue]#1 redacted queryHash=hash:926208e587ed queryLen=40
+10:33:20.619 [Test worker] INFO com.example.lms.service.ChatWorkflow -- [Rescue]#1, visionMode=STRICT, ?듬???'?뺣낫 遺]]>&#x80;<![CDATA[議? ?⑦꽩?쇰줈 ?먮퀎?섏뿀?쇰굹 利앷굅媛]]>&#x80;<![CDATA[ 議댁옱??(useWeb=false, topDocs=0, useRag=true, vectorDocs=1). EvidenceComposer濡?媛뺤젣 ?꾪솚?⑸땲?? (queryHash=hash:926208e587ed)
+10:33:20.620 [Test worker] WARN com.example.lms.service.ChatWorkflow -- [Rescue]#1 EvidenceComposer ?ㅽ뙣, Evidence 由ъ뒪?몃줈 Fallback ?쒕룄: errorHash=hash:03e510c095c8 errorLength=66
+10:33:20.620 [Test worker] WARN com.example.lms.service.ChatWorkflow -- [Rescue]#1 Evidence 由ъ뒪???앹꽦???ㅽ뙣: errorHash=hash:ac31d512384b errorLength=65
+10:33:20.621 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+F18_CHAR metadataPromoted=false contentLength=51 corruptedDisplay=true releaseStatus=UNVERIFIED releaseReason=evidence_unverified_release postprocessReason=none contentHash=632a0339919f92afb7e9fcb5b501096badb36561d61cb14807dfacb8e136b70c
+10:33:20.636 [Test worker] INFO com.example.lms.service.ChatWorkflow -- [Rescue]#1 redacted queryHash=hash:926208e587ed queryLen=40
+10:33:20.637 [Test worker] INFO com.example.lms.service.ChatWorkflow -- [Rescue]#1, visionMode=STRICT, ?듬???'?뺣낫 遺]]>&#x80;<![CDATA[議? ?⑦꽩?쇰줈 ?먮퀎?섏뿀?쇰굹 利앷굅媛]]>&#x80;<![CDATA[ 議댁옱??(useWeb=false, topDocs=0, useRag=true, vectorDocs=1). EvidenceComposer濡?媛뺤젣 ?꾪솚?⑸땲?? (queryHash=hash:926208e587ed)
+10:33:20.637 [Test worker] WARN com.example.lms.service.ChatWorkflow -- [Rescue]#1 EvidenceComposer ?ㅽ뙣, Evidence 由ъ뒪?몃줈 Fallback ?쒕룄: errorHash=hash:03e510c095c8 errorLength=66
+10:33:20.637 [Test worker] WARN com.example.lms.service.ChatWorkflow -- [Rescue]#1 Evidence 由ъ뒪???앹꽦???ㅽ뙣: errorHash=hash:ac31d512384b errorLength=65
+10:33:20.638 [Test worker] INFO com.example.lms.service.ProviderCompletionReceipt -- [AWX][provider-completion] reasonCode=release_not_allowed
+F18_CHAR metadataPromoted=true contentLength=51 corruptedDisplay=true releaseStatus=NOT_REQUIRED releaseReason=verification_not_required postprocessReason=none contentHash=632a0339919f92afb7e9fcb5b501096badb36561d61cb14807dfacb8e136b70c
+]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

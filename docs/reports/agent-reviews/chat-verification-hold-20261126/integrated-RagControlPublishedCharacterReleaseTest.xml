@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.example.lms.orchestration.control.RagControlPublishedCharacterReleaseTest" tests="3" skipped="0" failures="0" errors="0" timestamp="2026-11-26T01:33:12" hostname="DESKTOP-M5NOV6K" time="0.066">
+  <properties/>
+  <testcase name="releasesTheBoundPublicationAfterRejectionOfTheDraft()" classname="com.example.lms.orchestration.control.RagControlPublishedCharacterReleaseTest" time="0.046"/>
+  <testcase name="missingCitationWrongRequestOrHardGuardKeepsTheAnswerHeld()" classname="com.example.lms.orchestration.control.RagControlPublishedCharacterReleaseTest" time="0.007"/>
+  <testcase name="boundedAttemptLedgerOverflowDoesNotHoldPublishedCharacterExcerpt()" classname="com.example.lms.orchestration.control.RagControlPublishedCharacterReleaseTest" time="0.011"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

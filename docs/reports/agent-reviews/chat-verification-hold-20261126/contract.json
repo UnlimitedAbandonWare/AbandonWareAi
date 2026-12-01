@@ -1,0 +1,175 @@
+{
+  "blockers": [],
+  "supersedes": null,
+  "taskStatus": "completed",
+  "accessFailures": [],
+  "nextAction": "All mandatory artifacts verified.",
+  "observedAt": "2026-11-26T02:05:47.6236372+00:00",
+  "taskId": "chat-verification-hold-20261126",
+  "schemaVersion": "awx.task-continuity.v1",
+  "instructionRef": "user:20261126-chat-verification-hold",
+  "preferenceEvents": [],
+  "goal": "Correct confirmed verification-hold behavior at the primary /chat entry and supervise the requested Devin and SOL reviews",
+  "nonGoals": [
+    "Treat the snapshot as current runtime proof",
+    "Relax verification or memory eligibility without a proven regression"
+  ],
+  "deliverables": [
+    {
+      "version": "v1",
+      "sha256": "fb98e88c703223cbd45b7bba22bde50aad2533bfbbd26be1b33e0a4b1011ce8d",
+      "deliveries": [
+        {
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\chat-verification-hold-20261126\\current-baseline.json",
+          "status": "VERIFIED",
+          "environment": "demo1-windows-desktop",
+          "required": true,
+          "evidence": {
+            "environment": "demo1-windows-desktop",
+            "version": "v1",
+            "sha256": "fb98e88c703223cbd45b7bba22bde50aad2533bfbbd26be1b33e0a4b1011ce8d",
+            "taskRevision": 5,
+            "observedAt": "2026-11-26T02:05:47.6236372+00:00"
+          },
+          "method": "file"
+        }
+      ],
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\chat-verification-hold-20261126\\current-baseline.json",
+      "id": "current-baseline"
+    },
+    {
+      "version": "v1",
+      "sha256": "01ebb22c0ceb0ded92a11b628758c4bf587422ae7ae7295a91c84ce3e00375ba",
+      "deliveries": [
+        {
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\chat-verification-hold-20261126\\focused-red.json",
+          "status": "VERIFIED",
+          "environment": "demo1-windows-desktop",
+          "required": true,
+          "evidence": {
+            "environment": "demo1-windows-desktop",
+            "version": "v1",
+            "sha256": "01ebb22c0ceb0ded92a11b628758c4bf587422ae7ae7295a91c84ce3e00375ba",
+            "taskRevision": 5,
+            "observedAt": "2026-11-26T02:05:47.6236372+00:00"
+          },
+          "method": "file"
+        }
+      ],
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\chat-verification-hold-20261126\\focused-red.json",
+      "id": "focused-red"
+    },
+    {
+      "version": "v1",
+      "sha256": "9b9bc2765273b1ec2ad248ba03eb193638d7080b13796a53f73560b4cc0026f8",
+      "deliveries": [
+        {
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\chat-verification-hold-20261126\\focused-green.json",
+          "status": "VERIFIED",
+          "environment": "demo1-windows-desktop",
+          "required": true,
+          "evidence": {
+            "environment": "demo1-windows-desktop",
+            "version": "v1",
+            "sha256": "9b9bc2765273b1ec2ad248ba03eb193638d7080b13796a53f73560b4cc0026f8",
+            "taskRevision": 5,
+            "observedAt": "2026-11-26T02:05:47.6236372+00:00"
+          },
+          "method": "file"
+        }
+      ],
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\chat-verification-hold-20261126\\focused-green.json",
+      "id": "focused-green"
+    },
+    {
+      "version": "v1",
+      "sha256": "357392ef7d674661db4eb595416fc8bee9da11d3a64248c318b19dd4cf67bb10",
+      "deliveries": [
+        {
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\chat-verification-hold-20261126\\devin-terminal-receipts.json",
+          "status": "VERIFIED",
+          "environment": "demo1-windows-desktop",
+          "required": true,
+          "evidence": {
+            "environment": "demo1-windows-desktop",
+            "version": "v1",
+            "sha256": "357392ef7d674661db4eb595416fc8bee9da11d3a64248c318b19dd4cf67bb10",
+            "taskRevision": 5,
+            "observedAt": "2026-11-26T02:05:47.6236372+00:00"
+          },
+          "method": "file"
+        }
+      ],
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\chat-verification-hold-20261126\\devin-terminal-receipts.json",
+      "id": "devin-terminal-receipts"
+    },
+    {
+      "version": "v1",
+      "sha256": "6db7d50b0507caeb0646b0a6a20538f7b64bfa1554f6221c0ca0d4ac4fe4ada9",
+      "deliveries": [
+        {
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\chat-verification-hold-20261126\\sol-review.json",
+          "status": "VERIFIED",
+          "environment": "demo1-windows-desktop",
+          "required": true,
+          "evidence": {
+            "environment": "demo1-windows-desktop",
+            "version": "v1",
+            "sha256": "6db7d50b0507caeb0646b0a6a20538f7b64bfa1554f6221c0ca0d4ac4fe4ada9",
+            "taskRevision": 5,
+            "observedAt": "2026-11-26T02:05:47.6236372+00:00"
+          },
+          "method": "file"
+        }
+      ],
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\chat-verification-hold-20261126\\sol-review.json",
+      "id": "sol-review"
+    },
+    {
+      "version": "v1",
+      "sha256": "bb41885edd1d629c26d972c5c573cca3840dcee2ee7d310e05a140993c197931",
+      "deliveries": [
+        {
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\chat-verification-hold-20261126\\deployed-public-chat.json",
+          "status": "VERIFIED",
+          "environment": "demo1-windows-desktop",
+          "required": true,
+          "evidence": {
+            "environment": "demo1-windows-desktop",
+            "version": "v1",
+            "sha256": "bb41885edd1d629c26d972c5c573cca3840dcee2ee7d310e05a140993c197931",
+            "taskRevision": 5,
+            "observedAt": "2026-11-26T02:05:47.6236372+00:00"
+          },
+          "method": "file"
+        }
+      ],
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\chat-verification-hold-20261126\\deployed-public-chat.json",
+      "id": "deployed-public-chat"
+    },
+    {
+      "version": "v1",
+      "sha256": "bf11504a32e0168ea909d05e4011740296ec3ac85c1845e376faee05238c5b90",
+      "deliveries": [
+        {
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\chat-verification-hold-20261126\\fresh-chat-scenario.json",
+          "status": "VERIFIED",
+          "environment": "demo1-windows-desktop",
+          "required": true,
+          "evidence": {
+            "environment": "demo1-windows-desktop",
+            "version": "v1",
+            "sha256": "bf11504a32e0168ea909d05e4011740296ec3ac85c1845e376faee05238c5b90",
+            "taskRevision": 5,
+            "observedAt": "2026-11-26T02:05:47.6236372+00:00"
+          },
+          "method": "file"
+        }
+      ],
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\chat-verification-hold-20261126\\fresh-chat-scenario.json",
+      "id": "fresh-chat-scenario"
+    }
+  ],
+  "revision": 5,
+  "remaining": []
+}

@@ -1,0 +1,17 @@
+[
+  {
+    "id": "exact-after-request",
+    "file": "server-after.json",
+    "sha": "4565431F489EBF5AD4380331254B03AAF80E55EF4BD4A55F6475BA3A26C5F4E8"
+  },
+  {
+    "id": "canonical-binding-source",
+    "file": "main/java/com/example/lms/service/verification/ClaimVerifierService.java",
+    "sha": "B028733446133515758949D9C8EFBCF0101A5317CBE616FC1C53C0A3C0C22906"
+  },
+  {
+    "id": "partial-selector-red",
+    "file": "binding-red.json",
+    "sha": "7DA021BC87112A8FA2D399E0FF7FDF9184AD4856FEF2D4B8173D3825425F1B1B"
+  }
+]

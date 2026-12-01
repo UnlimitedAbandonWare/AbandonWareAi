@@ -1,0 +1,42 @@
+{
+  "requested": 20,
+  "tracked": [
+    "20261126-102132-hold-build-source-owner-0aa375",
+    "20261126-102133-hold-chat-entry-contract-e5d89b",
+    "20261126-102133-hold-hold-notice-reasons-c0b5eb",
+    "20261126-102134-hold-workflow-release-matrix-7d131b",
+    "20261126-102135-hold-verifier-precheck-696c0d",
+    "20261126-102135-hold-verifier-judge-status-a4566d",
+    "20261126-102136-hold-claim-pruning-safety-b2f2b0",
+    "20261126-102136-hold-temporal-release-guard-e470ff",
+    "20261126-102137-hold-verification-state-reducer-2458f0",
+    "20261126-102138-hold-final-control-precedence-607b8e",
+    "20261126-102157-hold-projection-fallback-audit-2618e5",
+    "20261126-102157-hold-citation-source-binding-dc42a9",
+    "20261126-102158-hold-search-metric-scope-9eef62",
+    "20261126-102159-hold-bounded-excerpt-eligibility-796d7c",
+    "20261126-102159-hold-sse-sync-contract-b3178a",
+    "20261126-102200-hold-chat-client-verdict-copy-8fa545",
+    "20261126-102201-hold-persisted-turn-verdict-598a9d",
+    "20261126-102202-hold-verification-cancel-budget-aa3574",
+    "20261126-102202-hold-rollout-proof-audit-b073ad",
+    "20261126-102612-hold-focused-patch-review-9af237",
+    "20261126-105007-hold-binding-fresh-review-45c9ba"
+  ],
+  "counts": {
+    "terminal": 21,
+    "registered": 21,
+    "requested": 21,
+    "queued": 0,
+    "returned": 21,
+    "started": 21,
+    "accepted": 14
+  },
+  "replacement": {
+    "supersedes": "20261126-102157-hold-citation-source-binding-dc42a9",
+    "run": "20261126-105007-hold-binding-fresh-review-45c9ba",
+    "reason": "historic-request-correlation-used-a-separate-prior-day-trace",
+    "scope": "historic request identity and current source releaseBlocked predicate"
+  },
+  "next": "All managed receipts reconciled. See devin-terminal-receipts.json."
+}

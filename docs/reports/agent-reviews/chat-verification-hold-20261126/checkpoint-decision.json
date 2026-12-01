@@ -1,0 +1,1 @@
+{"goalId":"chat-verification-hold-20261126","reasonCode":"confirmed-notice-misclassification","risk":{"recovery":0,"blastRadius":1,"regression":1,"uncertainty":0,"cost":0},"gates":{"bulkDelete":false,"unrecoverableOverwrite":false,"credentialChange":false,"externalRealData":false,"paidBulkCalls":false,"productionMutation":false,"permissionChange":false,"irreversibleLoss":false}}

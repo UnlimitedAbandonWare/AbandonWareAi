@@ -1,0 +1,19 @@
+{
+  "verdict": "PASS",
+  "observedAt": "2026-11-26T01:35:37.5664518+00:00",
+  "tests": 177,
+  "sourceSha256": {
+    "main/java/com/example/lms/orchestration/control/RagControlPresentationBoundary.java": "6795de8a0152ce78c3983b9ed41b39aba8bf0b8fe0ca9fcce89505540c0af02f",
+    "main/java/com/example/lms/orchestration/control/RagControlProjectionRenderer.java": "0272ac6e0fe773c8f78fdc74446bc47f1e62560d6ec7416995c3fbf5e66e8707",
+    "src/test/java/com/example/lms/orchestration/control/RagControlHoldNoticeTest.java": "1c190caf1215ceb58e56e492e8afb4ab17f6b178e89230f53335efa362679d71"
+  },
+  "model": "gpt-6.2-sol",
+  "policy": [
+    "chat-hold-final-policy-review-20261126",
+    "chat-hold-projection-edge-final-review-20261126"
+  ],
+  "solLanes": 2,
+  "delivery": [
+    "chat-hold-final-delivery-review-20261126"
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "historicalTrace": "NOT_OBSERVED",
+  "attachmentVideoHash": "dfc93d7fd0d2c4cdd725551dcec093859bcf98876dfd859e2a43071ac9c2d30c",
+  "baselinePublicHttp": 200,
+  "sourceSet": [
+    "main/java",
+    "main/resources",
+    "src/test/java"
+  ],
+  "observedAt": "2026-11-26T01:35:37.5664518+00:00",
+  "verdict": "PASS",
+  "commit": "37de951109ad4e89cf4c9132e349b31ab2bdf1b9",
+  "branch": "codex/owned-runtime-browser-restart",
+  "baselineLocalHttp": 200,
+  "rendererBefore": "3ddab1a525d2dbd25b2aef70e253ea6effbaa9ec092186344947c027825f652f"
+}

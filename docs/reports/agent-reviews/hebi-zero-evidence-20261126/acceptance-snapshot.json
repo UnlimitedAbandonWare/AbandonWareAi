@@ -1,0 +1,67 @@
+{
+  "checks": [
+    [
+      "request-trace",
+      "PASS",
+      "confirmed-baseline.json; public-diagnostic.json; server-diagnostic.json"
+    ],
+    [
+      "plan-regression",
+      "PASS",
+      "focused-red.json; focused-green.json"
+    ],
+    [
+      "policy-and-scope",
+      "PASS",
+      "final-change-digest.json; final-rulecheck.json"
+    ],
+    [
+      "public-search-rollout",
+      "PASS",
+      "deployed-public-chat.json"
+    ],
+    [
+      "public-citation-link",
+      "PASS",
+      "public-reference-after-search.json; server-reference-after-search.json"
+    ],
+    [
+      "bounded-claim-regression",
+      "PASS",
+      "binding-red.json; binding-green.json"
+    ],
+    [
+      "public-claim-rollout",
+      "BLOCKED",
+      "binding-rollout-watch.jsonl; queued-central-verification.json"
+    ],
+    [
+      "public-claim-verification",
+      "NOT_RUN",
+      "second release remains in central queue"
+    ],
+    [
+      "two-sol-reviews",
+      "PASS",
+      "gpt-6.2-sol policy and evidence delivery reviews completed"
+    ],
+    [
+      "twenty-devin-results",
+      "BLOCKED",
+      "devin-fleet-observed.json; observed Free admission waiting"
+    ]
+  ],
+  "liveStatus": {
+    "observedAt": "2026-11-26T13:37:47.3151213+09:00",
+    "claims": 28,
+    "verifyTicket": [
+      {
+        "id": "vq-1795666355383-61180",
+        "state": "pending"
+      }
+    ],
+    "watchElapsed": true,
+    "newCycleStarted": false,
+    "firstPublicBuild": "37de9511-dirty-20261126-122344"
+  }
+}
