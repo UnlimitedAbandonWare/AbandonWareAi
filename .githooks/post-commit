@@ -1,0 +1,29 @@
+#!/bin/sh
+# AWX post-commit (rationale-hub + shared-context): best-effort, never fails a commit.
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null)"
+[ -z "$ROOT" ] && exit 0
+PYBIN=""
+if command -v python >/dev/null 2>&1; then PYBIN="python"; elif command -v py >/dev/null 2>&1; then PYBIN="py -3"; fi
+if [ -z "$PYBIN" ]; then
+  if [ -f "$ROOT/scripts/rationale_hub/rat_cli.py" ]; then
+    ( mkdir -p "$ROOT/var/rationale-hub/logs" &&
+      printf '%s\n' 'post-commit skipped: python-unavailable' >> "$ROOT/var/rationale-hub/logs/hook-skip.log"
+    ) >/dev/null 2>&1
+  fi
+  exit 0
+fi
+
+if [ "${AWX_BATCH_COMMIT:-0}" != "1" ] && [ -f "$ROOT/scripts/rationale_hub/rat_cli.py" ]; then
+  ( RAT_ROOT="$ROOT" $PYBIN -B "$ROOT/scripts/rationale_hub/rat_cli.py" post-commit >/dev/null 2>&1 & ) >/dev/null 2>&1
+fi
+
+if [ "${AWX_SKIP_POST_COMMIT_CONTEXT:-0}" != "1" ] && [ -f "$ROOT/scripts/git_shared_context.py" ]; then
+  branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+  case "$branch" in
+    codex/owned-runtime-browser-restart|codex/git-shared-context-20261130)
+      $PYBIN -B "$ROOT/scripts/git_shared_context.py" local --root "$ROOT" --branch "$branch" >/dev/null 2>&1 ||
+        printf '%s\n' 'Local context refresh failed. The previous checkpoint is retained.' >&2
+      ;;
+  esac
+fi
+exit 0
