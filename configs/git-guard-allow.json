@@ -486,6 +486,18 @@
       "rule": "provider-key",
       "oid": "d26ddca5e23e536763f7687a32c4bb8e39834d00",
       "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: single-rule match for pre-push guard on audited synthetic fixture"
+    },
+    {
+      "path": "proc-toolkit/pex/redact/tests/test_redact.py",
+      "rule": "aws-access-key,private-key",
+      "oid": "b472c0334061908296d70bff8f63d844f4d0df46",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: Push-Protection-split LF git OID for synthetic redaction unit test"
+    },
+    {
+      "path": "proc-toolkit/pex/redact/tests/test_redact.py",
+      "rule": "private-key",
+      "oid": "b472c0334061908296d70bff8f63d844f4d0df46",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: single-rule match for pre-push guard on Push-Protection-split test_redact.py"
     }
   ]
 }

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -18,7 +19,7 @@ import urllib.request
 from git_auto_commit_orchestrator import hooks_active
 from git_auto_commit_policy import (
     CycleError, OID, emit, exact_root, gate, git, git_text, run, safe_regular, tool_json,
-    write_json,
+    valid_path, write_json,
 )
 from git_publish_review import parse_target
 
@@ -151,6 +152,58 @@ def _remote_ff_absorbed(repo: Path, prev_pub: str, base: str, head: str) -> bool
     return True
 
 
+def _collect_sanitized_head_blobs(repo: Path, commits: list[str], head: str) -> list[tuple[str, str, str]]:
+    """Collect (path, mode, head_blob) for paths declared via Sanitize-Push-Protection-Path trailers."""
+    declared: list[str] = []
+    seen: set[str] = set()
+    for c_oid in commits:
+        msg = git_text(repo, "show", "-s", "--format=%B", c_oid)
+        for line in msg.splitlines():
+            m = re.match(r"^Sanitize-Push-Protection-Path:\s*(.+?)\s*$", line)
+            if not m:
+                continue
+            rel = m.group(1)
+            if rel not in seen and valid_path(rel):
+                seen.add(rel)
+                declared.append(rel)
+    resolved: list[tuple[str, str, str]] = []
+    for rel in declared:
+        raw = git(repo, "ls-tree", "-z", head, "--", rel).stdout
+        for row in raw.split(b"\0"):
+            if not row or b"\t" not in row:
+                continue
+            hdr, _ = row.split(b"\t", 1)
+            fields = hdr.decode("ascii", errors="replace").split()
+            if len(fields) == 3 and fields[1] == "blob" and OID.fullmatch(fields[2]):
+                resolved.append((rel, fields[0], fields[2]))
+                break
+    return resolved
+
+
+def _apply_sanitized_blobs(repo: Path, tree_oid: str, overlays: list[tuple[str, str, str]], base_env: dict[str, str]) -> str | None:
+    """Replace any present legacy blob in tree_oid with its sanitized HEAD blob using an isolated index."""
+    needed = []
+    for rel, mode, head_blob in overlays:
+        cur_blob = git_text(repo, "rev-parse", "--verify", f"{tree_oid}:{rel}")
+        if cur_blob and cur_blob != head_blob:
+            needed.append((rel, mode, head_blob))
+    if not needed:
+        return tree_oid
+    with tempfile.TemporaryDirectory(prefix="awx-sanitize-tree-") as td:
+        env = {**base_env, "GIT_INDEX_FILE": str(Path(td) / "idx")}
+        if subprocess.run([gate.git_exe(), "--no-optional-locks", "read-tree", tree_oid],
+                          cwd=repo, env=env, capture_output=True, timeout=60, check=False).returncode != 0:
+            return None
+        for rel, mode, head_blob in needed:
+            if subprocess.run([gate.git_exe(), "--no-optional-locks", "update-index", "--cacheinfo", f"{mode},{head_blob},{rel}"],
+                              cwd=repo, env=env, capture_output=True, timeout=60, check=False).returncode != 0:
+                return None
+        wt = subprocess.run([gate.git_exe(), "--no-optional-locks", "write-tree"],
+                            cwd=repo, env=env, capture_output=True, text=True, timeout=60, check=False)
+        out_tree = wt.stdout.strip() if wt.returncode == 0 else ""
+        return out_tree if OID.fullmatch(out_tree) else None
+
+
 def _create_or_reuse_projection(repo: Path, branch: str, base: str, head: str,
                                  head_tree: str, state: dict, receipt: dict | None = None) -> str:
     existing = state.get("pendingCandidateOid")
@@ -189,6 +242,7 @@ def _create_or_reuse_projection(repo: Path, branch: str, base: str, head: str,
                 base_env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
                 base_env["PYTHONIOENCODING"] = "utf-8"
                 base_env["GIT_TERMINAL_PROMPT"] = "0"
+                sanitized_overlays = _collect_sanitized_head_blobs(repo, commits, head)
                 chain_ok = True
                 projected_count = 0
                 for c_oid in commits:
@@ -205,6 +259,12 @@ def _create_or_reuse_projection(repo: Path, branch: str, base: str, head: str,
                             chain_ok = False
                             break
                         c_tree = mt_tree
+                    if sanitized_overlays:
+                        san_tree = _apply_sanitized_blobs(repo, c_tree, sanitized_overlays, base_env)
+                        if not san_tree:
+                            chain_ok = False
+                            break
+                        c_tree = san_tree
                     if c_tree == parent_tree:
                         continue
                     msg = body.rstrip() + ("" if f"Source-Commit: {c_oid}" in body else f"\n\nSource-Commit: {c_oid}\n")
@@ -545,6 +605,7 @@ def push(repo, args, receipt):
         raise
     if proc.returncode:
         msg = _stderr_text(proc)
+        receipt["pushErrorTail"] = re.sub(r"https?://[^@\s]+@", "https://***@", msg.strip())[-400:]
         if AUTH_ERR_RE.search(msg):
             raise CycleError("remote-auth-or-permission")
         if "non-fast-forward" in msg.lower() or "fetch first" in msg.lower():
