@@ -39,9 +39,9 @@ sources:
 
 # Even Realities G2 디스플레이 사양·렌더 한계
 
-결론부터: **Even Hub 개발 표면의 캔버스는 눈당 576×288 px, 모노 그린 4-bit(16단계)가 확정**이다. 소비자 사양표의 640×350은 같은 기기에 대한 두 번째 공식 수치로, Even이 아직 reconcile하지 않았다 — 앱 개발은 보수적으로 576×288 기준 [1][2][5][9].
+demo-1의 Even Hub 앱은 **눈당 576×288 px, 16단계 녹색 그레이스케일(4-bit)**을 사용한다. 레이아웃, 이미지 래스터, SDK 컨테이너 좌표 및 테스트 픽스처가 따르는 기준이다. [Even Hub 개발 문서](https://hub.evenrealities.com/docs/getting-started/architecture)와 [g2-profile.js](../../main/resources/static/assets/g2-display/g2-profile.js)에서 확인했다. 640×350은 [소비자 지원 사양표](https://support.evenrealities.com/hc/en-us/articles/13499229138959-Specifications)의 수치이며, 640×400은 이전 프로젝트 메모에 남은 수치다.
 
-## 1. 해상도 — 두 공식 수치 충돌
+## 1. SDK 캔버스와 소비자 사양표
 
 | 출처 | 수치 | 성격 |
 |---|---|---|
@@ -52,7 +52,7 @@ sources:
 - EyeJive(2026-10-20)가 이 충돌을 공식 기록으로 정리: 두 문서 모두 같은 프레임을 기술하며, Even이 어느 쪽이 출하 하드웨어인지 밝히지 않음. "안전한 해석은 보수적인 것 — 작은 패널 가정" [9].
 - BLE 버전도 문서마다 다름: 개발 문서 5.2 vs 지원 사양표 5.4 [1][5].
 - G1 대비(Engadget 리뷰): 640×350(G1 640×200), 27.5°(25°), 60Hz(20Hz), 1200nits(1000nits) — 소비자 스펙 기준의 세대 차이 [10].
-- **demo-1 repo 판정**: 기존 KB·스킬이 "576×288 per-eye mono green 4bpp"로 기록해 왔고(`docs/kb/evenhub-sdk-devqr.md`, `demo1-g2-real-device-bringup`), Even Hub SDK는 컨테이너 좌표를 0–576/0–288로 검증한다. Hub 앱용 지오메트리는 576×288을 SSOT로 유지. 640×350은 "물리 패널 추정치"로만 인용.
+- **demo-1 repo 판정**: 기존 KB·스킬이 "576×288 per-eye mono green 4bpp"로 기록해 왔고(`var/archive/g2-evenhub-legacy/evenhub-sdk-devqr.md` — 2026-11-26 `docs/kb/`에서 이관, `demo1-g2-real-device-bringup`), Even Hub SDK는 컨테이너 좌표를 0–576/0–288로 검증한다. Hub 앱용 지오메트리는 576×288을 SSOT로 유지. 640×350은 소비자 사양표를 인용할 때 출처를 함께 표시.
 
 ## 2. 물리 디스플레이 사양
 
@@ -123,8 +123,8 @@ sources:
 
 ## 9. demo-1 repo 연결
 
-- QR 사이드로드·Prototype mode·SDK/CLI 버전: `docs/kb/evenhub-sdk-devqr.md` (geometry 576×288 per-eye 4bpp와 본 문서 일치)
-- Even Terminal이 렌더하는 캔버스도 동일 576×288: `docs/kb/even-terminal.md`
+- QR 사이드로드·Prototype mode·SDK/CLI 버전: `var/archive/g2-evenhub-legacy/evenhub-sdk-devqr.md` (geometry 576×288 per-eye 4bpp와 본 문서 일치; `docs/kb/`에서 이관)
+- Even Terminal이 렌더하는 캔버스도 동일 576×288: `var/archive/g2-evenhub-legacy/even-terminal.md` (`docs/kb/`에서 이관)
 - 실기 브링업·시뮬레이터 자동화·힌트 싱크 스킬: `.agents/skills/demo1-g2-*` — 한글 출력 설계 시 §5의 NOT_RUN(실기 한글 렌더)를 먼저 해소할 것
 
 ## 10. 검증 상태
@@ -135,3 +135,7 @@ sources:
 - **모순 있음**: 576×288(개발) vs 640×350(지원); BLE 5.2(개발) vs 5.4(지원). 커뮤니티 글리프 표는 시뮬레이터 v0.0.7(2025-02) 기준 — 현 펌웨어 드리프트 가능
 
 웹: W1_AUTH/W3_TECH · 검색 4회+본문페치 5회 · 본문확인 6 · 출처 15(T1 8) · 모순 있음(해상도·BLE)
+
+## 11. 2026-11-21 공개 웹 번들 확인
+
+공개 [G2 Hub 페이지](https://abandonwareai.kro.kr/assets/g2-hub/index.html)의 HTML이 직접 참조하는 JS 파일을 확인하고, 공개 응답과 저장소 배포 자산의 SHA-256을 비교한다. 2026-11-21 기준 참조 파일은 `index-DAHcZcLl.js`이며 HTML과 JS가 모두 일치했다. 이 확인은 서빙된 웹 자산에 대한 증거이며 물리 안경에서의 렌더 검증은 별도로 수행한다.

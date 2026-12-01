@@ -1,0 +1,85 @@
+{
+  "artifactDirectory": "var/api-knowledge-20261128/official-schemas",
+  "snapshots": [
+    {
+      "file": "exa-openapi.yaml",
+      "kind": "OpenAPI",
+      "url": "https://exa.ai/docs/exa-spec.yaml",
+      "version": "2.0.0",
+      "checkedAt": "2026-11-28",
+      "status": "downloaded",
+      "bytes": 412952,
+      "sha256": "d625c66c6bbcdf0b5fe57ccc74bd02005ae888f0f862e16e127722ddb1af499b"
+    },
+    {
+      "file": "openai-openapi.json",
+      "kind": "OpenAPI",
+      "url": "https://raw.githubusercontent.com/openai/openai-openapi/main/openapi.json",
+      "version": "2.3.0",
+      "checkedAt": "2026-11-28",
+      "status": "downloaded",
+      "bytes": 5145467,
+      "sha256": "3617ed972affd846248fa62eb46fdffe510d7db1073c8caab1de5c6b4fb20ff4"
+    },
+    {
+      "file": "typesafe-direct-openapi.json",
+      "kind": "OpenAPI",
+      "url": "https://api.typesafe.ai/openapi.json",
+      "version": "0.2.0",
+      "checkedAt": "2026-11-28",
+      "status": "downloaded",
+      "bytes": 22467,
+      "sha256": "3ca93b6e6b9aa8d7820531b78c66ed7a9798b11e6e163ad96b140fb3d75fbcf4"
+    },
+    {
+      "file": "soniox-openapi.yaml",
+      "kind": "OpenAPI",
+      "url": "https://docs.soniox.com/openapi.yaml",
+      "version": "1.0.0",
+      "checkedAt": "2026-11-28",
+      "status": "downloaded",
+      "bytes": 232843,
+      "sha256": "eeaf7a2893fc24c0c11b30f94db8c3d3ac0a1f2a48677dadb6e7d46a06a76258"
+    },
+    {
+      "file": "deepgram-openapi.yaml",
+      "kind": "OpenAPI",
+      "url": "https://developers.deepgram.com/openapi.yaml",
+      "version": "1.0.0",
+      "checkedAt": "2026-11-28",
+      "status": "downloaded",
+      "bytes": 194401,
+      "sha256": "3a5eba59cf57e18bb39518dd1f51e4f5578f695bdcbb5ccd5ec0fe66552caad1"
+    },
+    {
+      "file": "deepgram-asyncapi.yaml",
+      "kind": "AsyncAPI",
+      "url": "https://developers.deepgram.com/asyncapi.yaml",
+      "version": "1.0.0",
+      "checkedAt": "2026-11-28",
+      "status": "downloaded",
+      "bytes": 210676,
+      "sha256": "d3bdcf2771c450d70a2610fffe001c0cf1e9110787fbfee211f53ff59fdda73f"
+    },
+    {
+      "file": "mcp-2024-11-05.json",
+      "kind": "JSON Schema",
+      "url": "https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/main/schema/2024-11-05/schema.json",
+      "version": "2024-11-05",
+      "checkedAt": "2026-11-28",
+      "status": "downloaded",
+      "bytes": 87877,
+      "sha256": "61cea2392d4f284092d09bc84b9ac488c0d5618ac2b38a56942fc5b99fd960ce"
+    },
+    {
+      "file": "qdrant-openapi.json",
+      "kind": "OpenAPI",
+      "url": "https://raw.githubusercontent.com/qdrant/qdrant/v1.18.0/docs/redoc/master/openapi.json",
+      "version": "master",
+      "checkedAt": "2026-11-28",
+      "status": "downloaded",
+      "bytes": 535347,
+      "sha256": "666c7bb9fa23d5cde55bc00c45820128475916c1b10d39daf8b9e396e015658a"
+    }
+  ]
+}
