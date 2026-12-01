@@ -3,7 +3,16 @@ rem aw-dev: repo-local dev tool dispatcher. ASCII only (codepage-safe).
 rem All logic lives in tools\local_dev\aw_dev.py; this wrapper only finds
 rem an interpreter and forwards argv + the exit code unchanged.
 setlocal EnableExtensions EnableDelayedExpansion
+chcp 65001 >nul
+set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
 set "ROOT=%~dp0"
+set "AW_DEV_PY=%ROOT%tools\local_dev\aw_dev.py"
+if not exist "%AW_DEV_PY%" (
+  echo aw-dev: missing required target tools\local_dev\aw_dev.py 1>&2
+  echo aw-dev: restore the tracked deleted implementation, or use python -B scripts\script_doctor.py --fast --summary for script-health checks. 1>&2
+  exit /b 12
+)
 set "PY="
 
 rem Resolution order: AWX_PYTHON > bindings.local.json > uv cpython > PATH.
@@ -17,7 +26,7 @@ if not defined PY (
     for /f "delims=" %%i in ('where python 2^>nul') do (if not defined PROBE set "PROBE=%%i")
   )
   if defined PROBE (
-    for /f "usebackq delims=" %%i in (`"!PROBE!" -B "!ROOT!tools\local_dev\aw_dev.py" resolve-python 2^>nul`) do (
+    for /f "usebackq delims=" %%i in (`"!PROBE!" -B "%AW_DEV_PY%" resolve-python 2^>nul`) do (
       if not defined PY set "PY=%%i"
     )
   )
@@ -32,5 +41,5 @@ if not defined PY (
   exit /b 10
 )
 
-"%PY%" -B "%ROOT%tools\local_dev\aw_dev.py" %*
+"%PY%" -B "%AW_DEV_PY%" %*
 exit /b %ERRORLEVEL%

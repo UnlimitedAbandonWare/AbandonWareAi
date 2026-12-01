@@ -5,6 +5,14 @@
 # relax the policy.
 $ErrorActionPreference = 'Continue'
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$AwDevPy = Join-Path $Root 'tools\local_dev\aw_dev.py'
+if (-not (Test-Path -LiteralPath $AwDevPy -PathType Leaf)) {
+    [Console]::Error.WriteLine('aw-dev: missing required target tools\local_dev\aw_dev.py')
+    [Console]::Error.WriteLine('aw-dev: restore the tracked deleted implementation, or use python -B scripts\script_doctor.py --fast --summary for script-health checks.')
+    exit 12
+}
+$env:PYTHONUTF8 = '1'
+$env:PYTHONIOENCODING = 'utf-8'
 
 # Resolution order: AWX_PYTHON > bindings.local.json > uv cpython > PATH.
 $Py = $env:AWX_PYTHON
@@ -30,5 +38,5 @@ if (-not $Py) {
     exit 10
 }
 
-& $Py -B (Join-Path $Root 'tools\local_dev\aw_dev.py') @args
+& $Py -B $AwDevPy @args
 exit $LASTEXITCODE
