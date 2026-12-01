@@ -49,3 +49,17 @@ test('server held projection warns and counts a withheld answer without claiming
   const h=harness();h.edit('synthetic');h.send();await h.finish({content:'검증된 근거가 추가로 필요해 응답 본문을 보류했습니다.\n\n<!-- rag-control-projection:v1 -->\nSafety disclosure.',evidence:[]});
   assert.match(h.text('run-status'),/답변 보류/);assert.equal(h.nodes.get('stage-answer').dataset.state,'warning');assert.match(h.text('session-summary'),/보류 1/);assert.match(h.text('announcer'),/보류/);
 });
+
+test('opening an earlier response preserves its metrics and the active request state',async()=>{
+  const h=harness();h.edit('first');h.send();await h.finish({content:'First',evidence:[{title:'First source'}],pipelineSnapshot:{webCount:1,finalContextCount:1}});
+  const firstMetrics=h.text('metric-values');
+  const firstAnswer=h.nodes.get('messages').children[1];
+  const action=firstAnswer.children.find(c=>c.className==='message-actions').children[0];
+  h.edit('second');h.send();action.listeners.click();
+  assert.match(h.text('evidence-list'),/First source/);
+  assert.equal(h.text('metric-values'),firstMetrics);
+  assert.equal(h.text('run-status'),'처리 중');
+  assert.equal(h.nodes.get('stage-retrieval').dataset.state,'pending');
+  await h.finish({content:'Second',evidence:[]});
+  assert.equal(h.text('run-status'),'응답 수신');
+});

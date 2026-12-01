@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 # provider_health.ps1 -- presence + reachability probe for the chat fallback
-# providers (openai -> gemini -> groq -> ollama_3090). Prints key PRESENCE only
+# providers (openai -> gemini -> ollama_3090). Prints key PRESENCE only
 # (never values), endpoint host, TCP/HTTPS reachability, and HTTP status class.
 #
 #   powershell -NoProfile -File scripts\provider_health.ps1
@@ -21,7 +21,7 @@ $ErrorActionPreference = 'Continue'
 $providers = @(
     @{ name = 'openai';      env = @('OPENAI_API_KEY');          host = 'api.openai.com';                    port = 443;  kind = 'cloud' },
     @{ name = 'gemini';      env = @('GEMINI_API_KEY');          host = 'generativelanguage.googleapis.com'; port = 443;  kind = 'cloud' },
-    @{ name = 'groq';        env = @('GROQ_API_KEY');            host = 'api.groq.com';                      port = 443;  kind = 'cloud' },
+
     @{ name = 'chatgpt-oauth'; env = @();                        host = 'chatgpt.com';                       port = 443;  kind = 'oauth' },
     @{ name = 'ollama_3090'; env = @('LLM_API_KEY');             host = '127.0.0.1';                         port = 11435; kind = 'local' }
 )

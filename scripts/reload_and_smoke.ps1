@@ -35,7 +35,8 @@ param(
     [string]$BaseUrl = 'http://127.0.0.1:18180',
     [string]$ExpectV = 'admission-429-failclosed-20261019',
     [string]$SmokeKit = 'data\agent-handoff\devin-post-reload-smoke-20261019\smoke.py',
-    [string]$RunDir = ''
+    [string]$RunDir = '',
+    [string]$PythonExe = 'python'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -115,9 +116,12 @@ $slotLine = [string](Get-Content $slotPath -TotalCount 1)
 if ($slotLine -notmatch '^\s*free\b') { Stop-Brief "preflight: gradle slot busy -> $slotLine" 2 }
 Add-Result 'preflight.gradleSlot' 'PASS' "slot line: $slotLine"
 
-$smokePath = Join-Path $script:Root $SmokeKit
+$smokePath = $SmokeKit
+if (-not [IO.Path]::IsPathRooted($smokePath)) { $smokePath = Join-Path $script:Root $smokePath }
 if (-not (Test-Path $smokePath)) { Stop-Brief "smoke kit missing: $SmokeKit" 2 }
-if (-not (Get-Command python -ErrorAction SilentlyContinue)) { Stop-Brief 'python not on PATH (smoke kit + ready gate need it)' 2 }
+$pythonCommand = Get-Command $PythonExe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $pythonCommand) { Stop-Brief "Python executable unavailable: $PythonExe (smoke kit + ready gate need it)" 2 }
+$pythonPath = $pythonCommand.Source
 
 $leaseOut = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $script:Root $leaseTool) -Action status -Json
 $leaseSummary = $null
@@ -145,10 +149,14 @@ Write-Host '[STEP] reload: Start-RAG.bat (elevated ForceRestart + DevWatch)'
 $env:AWX_RAG_NO_PAUSE = '1'
 Push-Location $script:Root
 try {
-    & (Join-Path $script:Root 'Start-RAG.bat')
-    if ($LASTEXITCODE -ne 0) { Stop-Brief "Start-RAG exit=$LASTEXITCODE (launcher-already-running -> rerun once; live-test-window-active -> STOP)" 5 }
+    & (Join-Path $script:Root 'Start-RAG.bat') | Tee-Object -Variable launcherOutput | Out-Host
+    $launcherExit = $LASTEXITCODE
+    # A concurrent launcher owns the mutex; only readiness and smoke can validate it.
+    $launcherBusy = ($launcherOutput -join "`n") -match '(?m)^\S+ \S+ \[PREFLIGHT\] FAILED reason=launcher-already-running(?:\s|$)'
+    if ($launcherExit -ne 0 -and -not $launcherBusy) { Stop-Brief "Start-RAG exit=$launcherExit" 5 }
 } finally { Pop-Location }
-Add-Result 'reload' 'PASS' 'Start-RAG exit 0'
+if ($launcherExit -eq 0) { Add-Result 'reload' 'PASS' 'Start-RAG exit 0' }
+else { Add-Result 'reload' 'INFO' 'concurrent launcher; health, ready and smoke gates still required' }
 
 # --- wait for 200 ------------------------------------------------------------
 Write-Host "[STEP] wait: GET $BaseUrl/chat until HTTP 200 (timeout ${ReadyTimeoutSec}s)"
@@ -164,21 +172,21 @@ if (-not $ok200) { Stop-Brief "no HTTP 200 on $BaseUrl/chat within ${ReadyTimeou
 Add-Result 'wait200' 'PASS' 'GET /chat = 200'
 
 # --- ready gate ----------------------------------------------------------------
-$readyOut = & python -B (Join-Path $script:Root $readyTool) --ready 2>&1 | Out-String
-if ($readyOut -notmatch 'NOVA_READY=READY') { Stop-Brief ("ready gate not READY: " + $readyOut.Trim()) 6 }
+$readyOut = & $pythonPath -B (Join-Path $script:Root $readyTool) --ready 2>&1 | Out-String
+if ($LASTEXITCODE -ne 0 -or $readyOut -notmatch 'NOVA_READY=READY') { Stop-Brief ("ready gate not READY: " + $readyOut.Trim()) 6 }
 Add-Result 'readyGate' 'PASS' (($readyOut.Trim() -split "`n")[-1])
 
 # --- smoke ---------------------------------------------------------------------
 New-Item -ItemType Directory -Force $RunDir | Out-Null
 
-& python -B $smokePath --mode get --expect-v $ExpectV --out (Join-Path $RunDir 'served-after.json')
+& $pythonPath -B $smokePath --mode get --base $BaseUrl --root $script:Root --expect-v $ExpectV --out (Join-Path $RunDir 'served-after.json')
 $getExit = $LASTEXITCODE
 $getVerdict = 'FAIL'; if ($getExit -eq 0) { $getVerdict = 'PASS' }
 Add-Result 'smoke.get' $getVerdict "exit=$getExit out=served-after.json"
 if ($getExit -ne 0) { Stop-Brief 'smoke get FAIL (fail lane: items 1-2) -> rollback R2' 7 }
 
 if (-not $SkipChatSend) {
-    & python -B $smokePath --mode send --out (Join-Path $RunDir 'send.json')
+    & $pythonPath -B $smokePath --mode send --base $BaseUrl --root $script:Root --out (Join-Path $RunDir 'send.json')
     $sendExit = $LASTEXITCODE
     $sendVerdict = 'FAIL'; if ($sendExit -eq 0) { $sendVerdict = 'PASS' }
     Add-Result 'smoke.send' $sendVerdict "exit=$sendExit out=send.json"
@@ -187,7 +195,7 @@ if (-not $SkipChatSend) {
     Add-Result 'smoke.send' 'SKIPPED' '-SkipChatSend'
 }
 
-& python -B $smokePath --mode display --out (Join-Path $RunDir 'display.json')
+& $pythonPath -B $smokePath --mode display --base $BaseUrl --root $script:Root --out (Join-Path $RunDir 'display.json')
 $dispExit = $LASTEXITCODE
 $dispVerdict = 'FAIL'; if ($dispExit -eq 0) { $dispVerdict = 'PASS' }
 Add-Result 'smoke.display' $dispVerdict "exit=$dispExit out=display.json"

@@ -100,6 +100,17 @@ try {
     $t5 = Invoke-Trail -Root $r1 -ExtraArgs @('-JsonPath', $jsonOut)
     Assert-Trail ((Test-Path -LiteralPath $jsonOut) -and ((Get-Content -Raw $jsonOut | ConvertFrom-Json).latest.failurePoint -eq 'compile')) 'jsonpath: failurePoint in JSON file'
 
+    # --- Fixture 6: -Compact bounded card -------------------------------------
+    $t6 = Invoke-Trail -Root $r1 -ExtraArgs @('-Compact')
+    Assert-Trail ($t6.code -eq 4 -and $t6.text -match 'TRAIL CARD.*class=compile_or_build' -and $t6.text -match 'next=Verify-RAG\.bat') 'compact: card class+nextCommand'
+    Assert-Trail ($t6.text -notmatch 'TRAIL EVIDENCE-PATHS' -and $t6.text -match 'error=') 'compact: bounded card with error line'
+
+    # --- Fixture 7: -Compact on ready keeps exit 0 + JsonStdout spec intact ---
+    $t7 = Invoke-Trail -Root $r4 -ExtraArgs @('-Compact')
+    Assert-Trail ($t7.code -eq 0 -and $t7.text -match 'verdict=ready') 'compact-ready: exit 0 + verdict'
+    $t8 = Invoke-Trail -Root $r1 -ExtraArgs @('-JsonStdout','-Compact')
+    Assert-Trail (($t8.text.Trim() | ConvertFrom-Json).failureClass -eq 'compile_or_build') 'compact+jsonstdout: full JSON contract unchanged'
+
     Write-Host ""
     Write-Host "[TRAIL-TESTS] passed=$($script:Passed) failed=$($script:Failed)"
     if ($script:Failed -gt 0) { exit 1 }

@@ -15,7 +15,7 @@ Commands:
            (--dry-run lists planned moves without touching files)
 
 Docs are read-only SSOT; expiry here is a *documentation* contract and never
-touches runtime admission, GroqFreeTierGuard evidence TTL, or API keys.
+touches runtime admission, account limits, or API keys.
 
 Exit codes: 0 ok, 1 expired-found (check) / nothing-or-error per command notes,
 2 = usage or I/O error.
