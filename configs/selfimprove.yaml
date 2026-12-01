@@ -1,10 +1,13 @@
 {
-  "schema": "demo1.selfimprove.v1",
+  "schema": "awx.selfimprove.config.v1",
   "days": 7,
   "max_seconds": 45,
-  "top": 5,
-  "llm_budget": 500,
   "llm_enabled": false,
+  "auto_source_apply": false,
+  "top": 5,
   "revert_after_sessions": 3,
-  "auto_source_apply": false
+  "promotionEnabled": false,
+  "trialExpiryDays": 14,
+  "rollbackOnGuardFail": true,
+  "corruptArtifactPolicy": "archive-before-reset"
 }

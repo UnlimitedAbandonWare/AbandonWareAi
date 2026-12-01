@@ -1,0 +1,260 @@
+{
+  "schema": "post-boot-startup-dropin/v1",
+  "version": "2026-11-27",
+  "services": [
+    {
+      "id": "sandboxdoctor",
+      "name": "AWX-CodexSandboxDoctor",
+      "tier": "tier4_on_task",
+      "phase": "resume",
+      "order": 450,
+      "enabled": true,
+      "startPolicy": "on-task",
+      "dependsOn": [],
+      "ports": [],
+      "description": "Single hidden Codex SandboxDoctor scheduled task; the duplicate Startup shortcut is retired instead of launching a second doctor.",
+      "notes": "hidden single-instance doctor; duplicate AWX-CodexSandboxDoctor.lnk is excluded",
+      "conditions": {
+        "requiresNetwork": false,
+        "requiresAuth": false,
+        "windowless": true
+      },
+      "retry": {
+        "maxAttempts": 1,
+        "initialDelaySeconds": 60,
+        "maxDelaySeconds": 60,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "command": [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "scripts/codex_sandbox_doctor.ps1",
+        "-Action",
+        "Heal",
+        "-WithBrief"
+      ],
+      "workingDirectory": ".",
+      "launcher": {
+        "type": "post-boot-helper-verify",
+        "script": "scripts/post_boot_helpers.ps1",
+        "helperId": "sandboxdoctor",
+        "windowStyle": "hidden",
+        "dryRunSupported": true
+      },
+      "helper": {
+        "kind": "scheduled-task",
+        "taskName": "AWX-CodexSandboxDoctor",
+        "singleInstance": true,
+        "hidden": true,
+        "multipleInstancesPolicy": "IgnoreNew",
+        "exactlyOneAction": true,
+        "neverKillOrModifyExistingProcess": true,
+        "launcherMayVerifyOnly": true,
+        "action": {
+          "executable": "powershell.exe",
+          "arguments": [
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            "${projectRoot}/scripts/codex_sandbox_doctor.ps1",
+            "-Action",
+            "Heal",
+            "-WithBrief"
+          ],
+          "workingDirectory": "${projectRoot}",
+          "windowStyle": "Hidden",
+          "commandLineMustInclude": [
+            "codex_sandbox_doctor.ps1",
+            "-Action",
+            "Heal",
+            "-WithBrief"
+          ]
+        },
+        "startupShortcut": {
+          "name": "AWX-CodexSandboxDoctor.lnk",
+          "mustNotRemain": true,
+          "action": "quarantine-after-cutover",
+          "reason": "duplicate Startup shortcut for the hidden task-owned doctor"
+        }
+      },
+      "replaces": [
+        {
+          "type": "startupShortcut",
+          "name": "AWX-CodexSandboxDoctor.lnk",
+          "legacyWindowStyle": 7,
+          "action": "quarantine-after-cutover",
+          "reason": "the scheduled task is the single hidden owner; the shortcut is only a duplicate launcher"
+        }
+      ],
+      "safetyInvariants": [
+        "never register, unregister, rewrite, or delete the scheduled task from this launcher",
+        "never kill or modify an existing doctor process",
+        "the task must remain hidden and use MultipleInstancesPolicy IgnoreNew",
+        "do not use cmd.exe or a visible Startup shortcut"
+      ]
+    },
+    {
+      "id": "mouse-nudge",
+      "name": "GrokBotMouseNudge",
+      "tier": "tier4_on_task",
+      "phase": "resume",
+      "order": 460,
+      "enabled": true,
+      "startPolicy": "on-task",
+      "dependsOn": [],
+      "ports": [],
+      "description": "Windowless pythonw mouse-nudge helper with process reuse; the visible mouse_nudge.lnk duplicate is retired.",
+      "notes": "pythonw-only helper; visible mouse_nudge.lnk duplicate is excluded",
+      "conditions": {
+        "requiresNetwork": false,
+        "requiresAuth": false,
+        "windowless": true
+      },
+      "retry": {
+        "maxAttempts": 1,
+        "initialDelaySeconds": 60,
+        "maxDelaySeconds": 60,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "command": [
+        "pythonw.exe",
+        "C:/Users/nninn/grokbot-tools/mouse-nudge/mouse_nudge.py",
+        "900"
+      ],
+      "workingDirectory": "C:/Users/nninn/grokbot-tools/mouse-nudge",
+      "launcher": {
+        "type": "post-boot-helper-process",
+        "script": "scripts/post_boot_helpers.ps1",
+        "helperId": "mouse-nudge",
+        "windowStyle": "hidden",
+        "dryRunSupported": true
+      },
+      "helper": {
+        "kind": "pythonw-process",
+        "singleInstance": true,
+        "mutex": "Global\\GrokBotMouseNudge",
+        "executable": "C:/Users/nninn/AppData/Local/hermes/hermes-agent/venv/Scripts/pythonw.exe",
+        "processName": "pythonw.exe",
+        "script": "C:/Users/nninn/grokbot-tools/mouse-nudge/mouse_nudge.py",
+        "arguments": [
+          "900"
+        ],
+        "workingDirectory": "C:/Users/nninn/grokbot-tools/mouse-nudge",
+        "commandLineMustInclude": [
+          "mouse_nudge.py"
+        ],
+        "neverKillOrModifyExistingProcess": true,
+        "startupShortcut": {
+          "name": "mouse_nudge.lnk",
+          "mustNotRemain": true,
+          "legacyWindowStyle": 1,
+          "action": "quarantine-after-cutover",
+          "reason": "visible WinStyle=1 Startup shortcut duplicates the windowless pythonw owner"
+        }
+      },
+      "replaces": [
+        {
+          "type": "startupShortcut",
+          "name": "mouse_nudge.lnk",
+          "legacyWindowStyle": 1,
+          "action": "quarantine-after-cutover",
+          "reason": "the windowless pythonw process is canonical; the WinStyle=1 shortcut is a duplicate"
+        }
+      ],
+      "safetyInvariants": [
+        "reuse a live pythonw.exe process whose command line contains mouse_nudge.py",
+        "never kill or modify an existing mouse-nudge process",
+        "do not use python.exe, cmd.exe, a batch wrapper, or a visible console window",
+        "do not keep mouse_nudge.lnk as a WinStyle=1 duplicate after cutover"
+      ]
+    },
+    {
+      "id": "rulecheck-autolaunch",
+      "name": "RulecheckAutoLaunch",
+      "tier": "tier4_on_task",
+      "phase": "resume",
+      "order": 470,
+      "enabled": true,
+      "startPolicy": "on-task",
+      "dependsOn": [],
+      "ports": [],
+      "description": "Hidden RulecheckAutoLaunch scheduled task retained as the single rulecheck autolaunch owner.",
+      "notes": "hidden task; no Startup shortcut owner is introduced",
+      "conditions": {
+        "requiresNetwork": false,
+        "requiresAuth": false,
+        "windowless": true
+      },
+      "retry": {
+        "maxAttempts": 1,
+        "initialDelaySeconds": 60,
+        "maxDelaySeconds": 60,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "command": [
+        "powershell.exe",
+        "-NoProfile",
+        "-WindowStyle",
+        "Hidden",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "C:/Users/nninn/grokbot-tools/rulecheck-autolaunch/autolaunch.ps1"
+      ],
+      "workingDirectory": "C:/Users/nninn/grokbot-tools/rulecheck-autolaunch",
+      "launcher": {
+        "type": "post-boot-helper-verify",
+        "script": "scripts/post_boot_helpers.ps1",
+        "helperId": "rulecheck-autolaunch",
+        "windowStyle": "hidden",
+        "dryRunSupported": true
+      },
+      "helper": {
+        "kind": "scheduled-task",
+        "taskName": "RulecheckAutoLaunch",
+        "singleInstance": true,
+        "hidden": true,
+        "multipleInstancesPolicy": "IgnoreNew",
+        "exactlyOneAction": true,
+        "neverKillOrModifyExistingProcess": true,
+        "launcherMayVerifyOnly": true,
+        "action": {
+          "executable": "powershell.exe",
+          "arguments": [
+            "-NoProfile",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            "C:/Users/nninn/grokbot-tools/rulecheck-autolaunch/autolaunch.ps1"
+          ],
+          "workingDirectory": "C:/Users/nninn/grokbot-tools/rulecheck-autolaunch",
+          "windowStyle": "Hidden",
+          "commandLineMustInclude": [
+            "autolaunch.ps1"
+          ]
+        }
+      },
+      "replaces": [],
+      "safetyInvariants": [
+        "never register, unregister, rewrite, or delete the scheduled task from this launcher",
+        "the task must remain hidden and use MultipleInstancesPolicy IgnoreNew",
+        "do not add a Startup shortcut or visible console window"
+      ]
+    }
+  ]
+}

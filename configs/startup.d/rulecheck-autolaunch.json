@@ -1,0 +1,82 @@
+{
+  "schema": "post-boot-startup-dropin/v1",
+  "version": "2026-11-27",
+  "services": [
+    {
+      "id": "rulecheck-autolaunch",
+      "name": "RulecheckAutoLaunch",
+      "tier": "tier4_on_task",
+      "phase": "resume",
+      "order": 470,
+      "enabled": true,
+      "startPolicy": "on-task",
+      "dependsOn": [],
+      "ports": [],
+      "description": "Hidden RulecheckAutoLaunch scheduled task retained as the single rulecheck autolaunch owner.",
+      "notes": "hidden task; no Startup shortcut owner is introduced",
+      "conditions": {
+        "requiresNetwork": false,
+        "requiresAuth": false,
+        "windowless": true
+      },
+      "retry": {
+        "maxAttempts": 1,
+        "initialDelaySeconds": 60,
+        "maxDelaySeconds": 60,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "command": [
+        "powershell.exe",
+        "-NoProfile",
+        "-WindowStyle",
+        "Hidden",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "C:/Users/nninn/grokbot-tools/rulecheck-autolaunch/autolaunch.ps1"
+      ],
+      "workingDirectory": "C:/Users/nninn/grokbot-tools/rulecheck-autolaunch",
+      "launcher": {
+        "type": "post-boot-helper-verify",
+        "script": "scripts/post_boot_helpers.ps1",
+        "helperId": "rulecheck-autolaunch",
+        "windowStyle": "hidden",
+        "dryRunSupported": true
+      },
+      "helper": {
+        "kind": "scheduled-task",
+        "taskName": "RulecheckAutoLaunch",
+        "singleInstance": true,
+        "hidden": true,
+        "multipleInstancesPolicy": "IgnoreNew",
+        "exactlyOneAction": true,
+        "neverKillOrModifyExistingProcess": true,
+        "launcherMayVerifyOnly": true,
+        "action": {
+          "executable": "powershell.exe",
+          "arguments": [
+            "-NoProfile",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            "C:/Users/nninn/grokbot-tools/rulecheck-autolaunch/autolaunch.ps1"
+          ],
+          "workingDirectory": "C:/Users/nninn/grokbot-tools/rulecheck-autolaunch",
+          "windowStyle": "Hidden",
+          "commandLineMustInclude": [
+            "autolaunch.ps1"
+          ]
+        }
+      },
+      "replaces": [],
+      "safetyInvariants": [
+        "never register, unregister, rewrite, or delete the scheduled task from this launcher",
+        "the task must remain hidden and use MultipleInstancesPolicy IgnoreNew",
+        "do not add a Startup shortcut or visible console window"
+      ]
+    }
+  ]
+}

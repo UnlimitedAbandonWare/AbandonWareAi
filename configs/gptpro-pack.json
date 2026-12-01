@@ -7,6 +7,16 @@
   "maxFileMb": 2.0,
   "maxZipMb": 128,
   "allowFiles": ["gradle/wrapper/gradle-wrapper.jar"],
+  "dynamicPriority": {
+    "tiers": ["core_source", "structure_and_order", "recent_changes", "errors_and_traces", "test_results", "agent_handoff"],
+    "purposes": {
+      "general": {"core_source": 50, "structure_and_order": 15, "recent_changes": 12, "errors_and_traces": 10, "test_results": 8, "agent_handoff": 5},
+      "architecture": {"core_source": 55, "structure_and_order": 25, "recent_changes": 8, "errors_and_traces": 4, "test_results": 4, "agent_handoff": 4},
+      "bugfix": {"core_source": 45, "structure_and_order": 8, "recent_changes": 15, "errors_and_traces": 20, "test_results": 10, "agent_handoff": 2},
+      "directive": {"core_source": 45, "structure_and_order": 20, "recent_changes": 10, "errors_and_traces": 5, "test_results": 5, "agent_handoff": 15},
+      "review": {"core_source": 45, "structure_and_order": 10, "recent_changes": 25, "errors_and_traces": 8, "test_results": 10, "agent_handoff": 2}
+    }
+  },
   "evidence": {
     "evidenceDays": 3,
     "evidenceHistoryDays": 30,
@@ -44,8 +54,10 @@
         "frontend/jsconfig.json",
         "agents.md",
         "README.md",
+        "UAW.txt",
         ".env.example",
         "frontend/.env.example",
+        "docs/PRIMARY_SURFACE.md",
         "docs/PROJECT_STATUS.md",
         "docs/API_ROUTING_SPEC.md",
         "docs/architecture"
@@ -60,8 +72,11 @@
       ]
     },
     "backup": {
-      "comment": "full + Gradle wrapper/launcher BATs + .agents 규칙·스킬 + frontend 설정류 — 복원 가능한 90% 소스 백업. defaultProfile이라 인자 없이 실행 시 적용. (DevWatch.bat·frontend public/tsconfig 등 현 체크아웃에 없는 경로는 무해한 no-op)",
+      "comment": "full + Gradle wrapper/launcher BATs + .agents + frontend config + GPT Pro v3 context & evidence digest. defaultProfile이라 인자 없이 실행 시 적용.",
       "extends": "full",
+      "context": true,
+      "evidenceDigest": true,
+      "keepVendor": true,
       "include": [
         "gradlew",
         "gradlew.bat",
@@ -84,21 +99,32 @@
       ]
     },
     "ctx": {
-      "comment": "core 파일 선택 + GPT Pro 맥락 섹션 (_START_HERE/_RULES/_CURRENT_WORK/_CHANGES/_CODE_MAP/_RUNTIME/_TEST_INDEX). vendor/min JS 기본 제외(매니페스트 기록). --focus/--briefs/--drop-legacy 지원.",
+      "comment": "core 파일 선택 + GPT Pro 맥락 섹션 (_START_HERE/_ARCHITECTURE_AND_FLOW/_ACTIVE_VS_LEGACY/_RULES/_CURRENT_WORK/_CHANGES/_CODE_MAP/_RUNTIME/_TEST_INDEX/_EVIDENCE_DIGEST). vendor/min JS 기본 제외(매니페스트 기록). --focus/--briefs/--drop-legacy/--purpose 지원.",
       "extends": "core",
       "context": true,
+      "evidenceDigest": true,
       "include": []
     },
     "evidence": {
       "extends": "ctx",
       "context": true,
       "evidence": true,
+      "evidenceDigest": true,
       "include": []
     },
+    "gptpro": {
+      "comment": "GPT Pro 웹 최적화 풀 패키지: evidence + src/test + 동적 우선순위 + 무결성/보안 자동 검증.",
+      "extends": "evidence",
+      "context": true,
+      "evidence": true,
+      "evidenceDigest": true,
+      "include": ["src/test"]
+    },
     "brief": {
-      "comment": "ctx + java 골격화(본문 제거, --focus 매칭은 전문 유지). 목표 압축 전 ≤6MB — frontend·static·templates·장문 docs는 제외하고 맥락 섹션에 압축 반영. 기존 프로필 파일 선택 불변.",
+      "comment": "ctx + java 골격화(본문 제거, --focus 매칭은 전문 유지). 목표 압축 전 <=6MB — frontend·static·templates·장문 docs는 제외하고 맥락 섹션에 압축 반영. 기존 프로필 파일 선택 불변.",
       "extends": "core",
       "context": true,
+      "evidenceDigest": true,
       "skeletonJava": true,
       "excludePaths": [
         "frontend/",

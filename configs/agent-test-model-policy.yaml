@@ -27,9 +27,11 @@ limits:
 
 usageLog: "data/agent-handoff/test-model-policy/usage.jsonl"
 
-# Non-chat catalog entries that must never be resolved as a test target.
+# Catalog entries that cannot be tested as an exact chat route.
 neverSelect:
   - "chatgpt-oauth:codex-auto-review"
+  # ChatRequestSettingsMerger rewrites the retired Luna route before sending.
+  - "chatgpt-oauth:gpt-5.6-luna"
 
 # Catalog id prefixes that mean "remote/API lane"; everything else is local.
 apiPrefixes: ["chatgpt-oauth:", "llmrouter."]
@@ -38,21 +40,21 @@ apiPrefixes: ["chatgpt-oauth:", "llmrouter."]
 # OpenAI rate-card rows in data/agent-handoff/devin-test-model-api-policy-e575d169/OFFICIAL.md)
 purposes:
   quality:                          # RAG accuracy / evidence / final PASS judgement
-    prefer: ["chatgpt-oauth:gpt-6-astra", "chatgpt-oauth:gpt-5.6-sol", "chatgpt-oauth:gpt-5.5", "llmrouter.gemini-pro", "llmrouter.api3"]
+    prefer: ["chatgpt-oauth:gpt-6.2-sol", "chatgpt-oauth:gpt-6-astra", "chatgpt-oauth:gpt-5.6-sol", "chatgpt-oauth:gpt-5.5", "llmrouter.gemini-pro"]
   regression:                       # repeat runs, post-fix rechecks, multi-send
-    prefer: ["chatgpt-oauth:gpt-5.6-terra", "chatgpt-oauth:gpt-5.6-luna", "chatgpt-oauth:gpt-5.5", "llmrouter.api3", "llmrouter.gemini-cue"]
+    prefer: ["chatgpt-oauth:gpt-6.2-sol", "chatgpt-oauth:gpt-5.6-terra", "chatgpt-oauth:gpt-5.5", "llmrouter.gemini-cue"]
   smoke:                            # screen/send works at all
-    prefer: ["chatgpt-oauth:gpt-5.6-luna", "chatgpt-oauth:gpt-5.6-terra", "llmrouter.api3", "llmrouter.gemini-cue"]
+    prefer: ["chatgpt-oauth:gpt-6.2-sol", "chatgpt-oauth:gpt-5.6-terra", "llmrouter.gemini-cue"]
   cross_provider:                   # does another provider work
-    prefer: ["llmrouter.api3"]
+    prefer: ["llmrouter.gemini-cue", "llmrouter.gemini-pro"]
   local_fallback:                   # explicit "test the local path itself" only
     prefer: ["gemma4:26b", "qwen3.5:9b"]
   practice_chat:                    # free practice: light talk, tone/flow feel (correction 20261002)
-    prefer: ["chatgpt-oauth:gpt-5.6-luna", "chatgpt-oauth:gpt-5.6-terra", "llmrouter.api3", "llmrouter.gemini-cue"]
+    prefer: ["chatgpt-oauth:gpt-6.2-sol", "chatgpt-oauth:gpt-5.6-terra", "llmrouter.gemini-cue"]
   practice_reasoning:               # free practice: long reasoning, code/analysis questions
-    prefer: ["chatgpt-oauth:gpt-5.6-sol", "chatgpt-oauth:gpt-6-astra", "llmrouter.gemini-pro", "llmrouter.api3"]
+    prefer: ["chatgpt-oauth:gpt-6.2-sol", "chatgpt-oauth:gpt-5.6-sol", "chatgpt-oauth:gpt-6-astra", "llmrouter.gemini-pro"]
   practice_compare:                 # same prompt on two models; explicit purpose only, never auto
-    prefer: ["chatgpt-oauth:gpt-5.6-sol", "llmrouter.api3"]
+    prefer: ["chatgpt-oauth:gpt-6.2-sol", "llmrouter.gemini-pro"]
 
 # Auto classification for `resolve --purpose auto --prompt-file <f>` and
 # `plan --prompts-file <f>`. Keyword/length heuristics only — never a model

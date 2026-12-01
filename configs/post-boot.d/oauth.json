@@ -1,0 +1,98 @@
+{
+  "schema": "post-boot-startup-dropin/v1",
+  "version": "2026-11-27",
+  "name": "chatgpt-oauth-keepalive",
+  "enabled": true,
+  "tier": "tier1_critical",
+  "phase": "network_auth",
+  "order": 30,
+  "description": "Single hidden ChatGPT OAuth keepalive owner replacing the legacy task, limited refresh task, and duplicate Startup shortcut.",
+  "windowless": true,
+  "requiresNetwork": true,
+  "requiresAuth": true,
+  "dependencies": [
+    "network"
+  ],
+  "ports": [],
+  "singleInstance": true,
+  "launcher": {
+    "kind": "powershell-hidden",
+    "script": "scripts/post_boot_oauth_keepalive.ps1",
+    "arguments": [
+      "-NoProfile",
+      "-NonInteractive",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-WindowStyle",
+      "Hidden",
+      "-File",
+      "scripts/post_boot_oauth_keepalive.ps1",
+      "-Run"
+    ],
+    "workingDirectory": "${projectRoot}",
+    "lock": "var/post-boot-oauth-keepalive.launcher.lock",
+    "timeoutSeconds": 120
+  },
+  "target": {
+    "executable": "pythonw.exe",
+    "script": "scripts/chatgpt_oauth_keepalive.py",
+    "arguments": [
+      "-B",
+      "scripts/chatgpt_oauth_keepalive.py",
+      "--run"
+    ],
+    "receipt": "var/chatgpt-oauth-keepalive.json"
+  },
+  "networkGate": {
+    "enabled": true,
+    "probeType": "interface",
+    "waitSeconds": 45,
+    "pollIntervalSeconds": 3
+  },
+  "auth": {
+    "type": "chatgpt-oauth-dpapi",
+    "preserveExistingCredentials": true,
+    "readSecretFiles": false,
+    "neverRead": [
+      ".secrets/chatgpt_oauth_credentials.json",
+      ".secrets/auth.json",
+      "auth.json"
+    ]
+  },
+  "retry": {
+    "maxAttempts": 1,
+    "backoffSeconds": 0,
+    "restartOnFailure": false
+  },
+  "replaces": [
+    {
+      "type": "scheduledTask",
+      "name": "AWX_ChatGPT_OAuth_Keepalive",
+      "legacyLaunch": "oauth_keepalive.cmd",
+      "observedLastResult": 2147946720,
+      "action": "disable-after-cutover",
+      "reason": "broken legacy cmd-wrapped OAuth keepalive runner"
+    },
+    {
+      "type": "scheduledTask",
+      "name": "awx-oauth-refresh-aef5b5fde3",
+      "legacyLaunch": ".cmd",
+      "action": "disable-after-cutover",
+      "reason": "overlapping limited OAuth refresh runner"
+    },
+    {
+      "type": "startupShortcut",
+      "name": "AWX ChatGPT OAuth keepalive.lnk",
+      "legacyWindowStyle": 1,
+      "action": "quarantine-after-cutover",
+      "reason": "duplicate visible Startup shortcut"
+    }
+  ],
+  "safetyInvariants": [
+    "never open or copy OAuth credential files",
+    "preserve the existing DPAPI credential store in place",
+    "do not use cmd.exe or a visible Startup shortcut",
+    "run at most one keepalive process at a time",
+    "treat var/chatgpt-oauth-keepalive.json as the redacted status receipt"
+  ]
+}

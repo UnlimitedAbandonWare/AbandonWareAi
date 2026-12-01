@@ -445,6 +445,6 @@
     "readOnlyComparison": true,
     "oneShotStdlibScripts": true
   },
-  "actionPattern": "설치|(?<![A-Za-z0-9_])install(?![A-Za-z0-9_])|도입|추가|마이그레이션|전환|갈아타|새로\\s*만들|옮겨|띄우|재작성|(?<![A-Za-z0-9_])(?:introduce|add|adopt|migrate|rewrite|create|launch|switch)(?![A-Za-z0-9_])|(?:큐|queue).{0,25}(?:Kafka|RabbitMQ|BullMQ)로",
+  "actionPattern": "설치|(?<![A-Za-z0-9_])install(?![A-Za-z0-9_])|도입|추가|마이그레이션|전환|갈아타|새로\\s*만들|옮겨|로\\s*이전(?:해|하|할|을|$)|띄우|재작성|(?<![A-Za-z0-9_])(?:introduce|add|adopt|migrate|rewrite|create|launch|switch)(?![A-Za-z0-9_])|(?:큐|queue).{0,25}(?:Kafka|RabbitMQ|BullMQ)로",
   "serverContextPattern": "서버|server|런타임|runtime|백엔드|backend|listen\\s*\\(|express\\s*\\(|fastify\\s*\\("
 }

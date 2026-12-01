@@ -384,6 +384,12 @@
       "rule": "provider-key",
       "oid": "1650848885cce96d51e253db1e2f17a46ec68c58",
       "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: synthetic fixture key verified non-secret"
+    },
+    {
+      "path": "main/resources/static/assets/services/service-hero.webp",
+      "rule": "binary-scan-unavailable",
+      "oid": "c520be7d3ff5f35a8eec232f9f5e70068020149d",
+      "reason": "Verified static UI hero WebP image asset (45284 bytes)"
     }
   ]
 }

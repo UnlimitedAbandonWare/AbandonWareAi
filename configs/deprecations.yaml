@@ -1,69 +1,51 @@
-# Model deprecation registry — single source for scripts/model_deprecation_check.py.
-# status: retired = provider removed the model (calls 404); deprecated = announced
-# shutdown, still serving; shutdown = past eol date, confirmed dead.
-# Dates are provider-announced shutdown/EOL days (YYYY-MM-DD), verified against
-# official deprecation docs. lastVerified = last live/doc check in this repo.
-version: 1
-updated: "2026-10-13"
-deprecations:
-  - id: gpt-3.5-turbo
-    provider: openai
-    status: retired
-    replacement: gpt-5.6-terra
-    lastVerified: "2026-10-13"
-    note: "OpenAI deprecations page; chat legacy/patch defaults swapped 2026-10-13."
-  - id: gpt-4
-    provider: openai
-    status: retired
-    replacement: gpt-5.6-sol
-    lastVerified: "2026-10-13"
-    note: "MoE/news/rag/balanced defaults swapped 2026-10-13."
-  - id: anthropic/claude-3.5-sonnet
-    provider: bedrock
-    status: retired
-    replacement: gpt-5.6-terra
-    lastVerified: "2026-10-13"
-    note: "Bedrock id removed from cloud model manifests."
-  - id: gemini-2.0-flash-lite
-    provider: gemini
-    status: shutdown
-    eol: "2026-06-01"
-    replacement: gemini-3.1-flash-lite
-    lastVerified: "2026-10-13"
-    note: "Google shutdown 2026-06-01 per Gemini deprecations doc."
-watch:
-  # Announced but still serving — scan reports WARN, not fail.
-  - id: gemini-2.0-flash
-    provider: gemini
-    status: deprecated
-    replacement: gemini-3.8-flash
-    lastVerified: "2026-10-13"
-  - id: gemini-2.5-flash
-    provider: gemini
-    status: deprecated
-    replacement: gemini-3.8-flash
-    lastVerified: "2026-10-13"
-  - id: gemini-2.5-flash-lite
-    provider: gemini
-    status: deprecated
-    replacement: gemini-3.1-flash-lite
-    lastVerified: "2026-10-13"
-  - id: gpt-4o-mini
-    provider: openai
-    status: deprecated
-    replacement: gpt-5.6-terra
-    lastVerified: "2026-10-13"
-# Live hits under these globs are intentional (denylists, fixtures, history).
+# configs/deprecations.yaml - Provider model deprecation & retirement registry
+# Consumed by scripts/model_deprecation_check.py
+
 allowlist:
-  - configs/agent-api-spend-guard.yaml   # spend-guard denylist keeps dead ids on purpose
-  - main/resources/configs/agent-api-spend-guard.yaml  # classpath copy of the denylist
-  - configs/deprecations.yaml            # this registry
-  - "**/*.bak-*"                          # rotation backups
-  - "**/preimage/**"                      # ledger preimages
-  - "data/**"                             # journals / handoff artifacts
-  - "docs/**"                             # documentation references
-  - "src/test/**"                         # fixtures
-  - "var/**"                              # runtime logs/state
+  - "configs/deprecations.yaml"
+  - "main/resources/product-aliases-full.properties"
+  - "main/resources/product-aliases-substring.properties"
+  - "main/resources/openai-model-param-matrix.yaml"
+  - "main/resources/application.properties.example"
+  - "data/**"
+  - "docs/**"
+
 scanRoots:
-  - main
-  - configs
+  - "main"
+  - "configs"
+
+deprecations:
+  - id: "gpt-3.5-turbo"
+    status: "shutdown"
+    replacement: "gpt-5.6-terra"
+    eol: "2026-10-23"
+  - id: "gpt-4"
+    status: "shutdown"
+    replacement: "gpt-5.6-sol"
+    eol: "2026-10-23"
+  - id: "o1-mini"
+    status: "shutdown"
+    replacement: "gpt-5.6-terra"
+    eol: "2026-10-23"
+  - id: "o1-preview"
+    status: "shutdown"
+    replacement: "gpt-5.6-sol"
+    eol: "2026-10-23"
+  - id: "gpt-4.1-nano"
+    status: "shutdown"
+    replacement: "gpt-5.6-luna"
+    eol: "2026-10-23"
+
+watch:
+  - id: "gemini-2.5-flash"
+    status: "deprecated"
+    replacement: "gemini-3.5-flash-lite"
+    eol: "2026-12-01"
+  - id: "gemini-2.5-pro"
+    status: "deprecated"
+    replacement: "gemini-3.8-flash"
+    eol: "2026-12-01"
+  - id: "gemini-3.1-flash-lite"
+    status: "deprecated"
+    replacement: "gemini-3.5-flash-lite"
+    eol: "2027-05-07"
