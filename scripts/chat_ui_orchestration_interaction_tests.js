@@ -18,6 +18,12 @@ function detachFromParent(node) {
   node.parentElement = null;
 }
 
+function setConnectedTree(node, connected) {
+  if (!node) return;
+  node.isConnected = connected;
+  for (const c of node.children || []) setConnectedTree(c, connected);
+}
+
 function makeNode(tag = 'div', ownerDoc = null) {
   const attrs = new Map();
   const listeners = new Map();
@@ -31,7 +37,7 @@ function makeNode(tag = 'div', ownerDoc = null) {
     type: '',
     disabled: false,
     open: false,
-    isConnected: true,
+    isConnected: false,
     parentElement: null,
     ownerDocument: ownerDoc,
     dataset: {},
@@ -67,7 +73,7 @@ function makeNode(tag = 'div', ownerDoc = null) {
         if (!n) continue;
         detachFromParent(n);
         n.parentElement = el;
-        n.isConnected = el.isConnected;
+        setConnectedTree(n, el.isConnected);
         children.push(n);
       }
     },
@@ -77,7 +83,7 @@ function makeNode(tag = 'div', ownerDoc = null) {
         if (!n) continue;
         detachFromParent(n);
         n.parentElement = el;
-        n.isConnected = el.isConnected;
+        setConnectedTree(n, el.isConnected);
         children.unshift(n);
       }
     },
@@ -88,12 +94,12 @@ function makeNode(tag = 'div', ownerDoc = null) {
         if (!n) return;
         detachFromParent(n);
         n.parentElement = p;
-        n.isConnected = p.isConnected;
+        setConnectedTree(n, p.isConnected);
       });
       const idx = p.children.indexOf(el);
       p.children.splice(idx + 1, 0, ...nodes.filter(Boolean));
     },
-    remove() { detachFromParent(el); el.isConnected = false; },
+    remove() { detachFromParent(el); setConnectedTree(el, false); },
     replaceChildren(...nodes) { children.length = 0; el.append(...nodes); },
     contains(target) { return target === el || children.some((c) => c.contains(target)); },
     matches(sel) {
@@ -141,6 +147,7 @@ function loadUiHarness({ adminDiag = false, graphStatus = 'ready', sources = [{ 
   };
   const chatWindow = makeNode('div', null);
   chatWindow.id = 'chatWindow';
+  chatWindow.isConnected = true;
   const fakeDoc = {
     defaultView: fakeWin,
     _setActive: (node) => { activeEl = node; },
@@ -271,4 +278,30 @@ test('S03: legacy restore parity (admin OFF vs ON) & never overwrites structured
     h.fakeDoc.dispatchEvent({ type: 'brain-state:answer', detail: { evidenceCount: 0 } });
     assert.equal(pendingNode.nextElementSibling?.matches?.('[data-chat-mechanism]') || false, false);
   }
+});
+
+test('S04: body citation count matches .answer-citation chips and jump stays hidden on ready empty sources', () => {
+  const h = loadUiHarness({ graphStatus: 'ready', sources: [{ source: 'https://example.com', title: 'Doc 1', marker: '1', cited: true }] });
+  const a = h.node('article'); a.className = 'message assistant'; a.dataset.state = 'ready';
+  const body = h.node('div'); body.className = 'chat-answer-body';
+  const c1 = h.node('span'); c1.className = 'answer-citation';
+  const c2 = h.node('span'); c2.className = 'answer-citation';
+  body.append(c1, c2); a.append(body);
+  const prov = h.node('section'); prov.className = 'answer-provenance';
+  h.chatWindow.append(a, prov);
+
+  const s = h.projApi.buildMechanismProjection(null, {}, { executionTrace: { facts: { 'finalAnswer.publicEvidenceCount': 1 } } });
+  h.pv.restore(a, { mechanismProjection: s }, false);
+  const panel = prov.nextElementSibling;
+  assert.ok(panel.textContent.includes('공개 1 · 본문 2'), 'must count .answer-citation chip occurrences (2)');
+
+  // Empty readable sources on a visible .answer-provenance must NOT expose jump button
+  const aEmpty = h.node('article'); aEmpty.className = 'message assistant'; aEmpty.dataset.state = 'ready';
+  const provEmpty = h.node('section'); provEmpty.className = 'answer-provenance';
+  h.chatWindow.append(aEmpty, provEmpty);
+  h.graphViews.set(aEmpty, { status: 'ready', sources: [] });
+  h.pv.restore(aEmpty, { mechanismProjection: s }, false);
+  const emptyJump = provEmpty.nextElementSibling.querySelector('.chat-mechanism-jump-sources');
+  assert.equal(emptyJump.hidden, true);
+  assert.equal(emptyJump.disabled, true);
 });
