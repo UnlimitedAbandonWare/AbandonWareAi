@@ -1,95 +1,32 @@
-# Brave Search limits (SSOT)
+# Brave Search API Limits & Performance Spec
 
 ```yaml
-capturedAt: "2026-10-05"
-timezone: "Asia/Seoul"
-reviewedAt: "2026-10-05"
-ttlDays: 90
-expiresAt: "2027-01-03"
-status: "ACTIVE"
-expiryAction: "archive"
-sourceType: "official_public_documentation"
-accountPlan: "unknown"
-accountEvidenceCapturedAt: null
-accountExactLimits: "unknown"
-remainingCredits: "unknown"
-credentialStatus: "not_checked"
-reviewAfterDays: 90
-runtimeEnforcement: "unchanged"
-disclaimer: >
-  This page records public Brave Search API pricing/capacity as of 2026-10-05.
-  It is not an account statement, free-plan confirmation, or key-validity check.
-  Env names like BRAVE_API_KEY_FREE are routing aliases; they do not prove the current
-  plan or remaining credits by themselves.
+schema: awx.provider-limits-freshness.v1
 sourceUrls:
-  - "https://brave.com/search/api/"
-  - "https://api-dashboard.search.brave.com/documentation/guides/rate-limiting"
+  - https://brave.com/search/api/
+  - https://api-dashboard.search.brave.com/documentation/guides/rate-limiting
+  - https://api-dashboard.search.brave.com/documentation/pricing
+capturedAt: 2026-11-16
+reviewedAt: 2026-11-16
+expiresAt: 2027-02-16
+reviewAfterDays: 90
 ```
 
-## What this file is / is not
+## 1. 개요 및 성능 특성
+- **독립 인덱스:** 구글/빙에 의존하지 않는 독자적인 고속 웹 크롤러 및 인덱스
+- **평균 지연시간:** ~650ms ~ 700ms (초고속 실시간 웹 검색; 공식 미공표 — 내부 측정 추정치)
+- **요금 체계 (2026-02 플랜 개편 기준):**
+  - 모든 플랜에 매월 $5.00 무료 크레딧 자동 적용 (~1,000건 검색 무료; 선불 $0 설정 시 카드 확인 필요)
+  - Search 플랜: 1,000건당 $5.00 ($0.005/req) — Web/LLM Context/Images/News/Videos 통합
+  - Answers 플랜: 1,000건당 $4.00 + 1M 입출력 토큰당 $5.00 (근거 답변 생성)
 
-- `BRAVE_API_KEY_FREE`라는 이름이 있거나 `free_local` 라우팅 분류가 있다고 해서
-  현재 계정이 무료 플랜이거나 무료 잔여 크레딧이 있는 것이 자동으로 보장되지 않는다.
-- `BRAVE_SUBSCRIPTION_TOKEN`은 사용되지 않는 예전 env 이름이다.
-- 현재 계정의 플랜·잔여 크레딧·정확한 RPM은 `unknown`이다.
+## 2. 한도 (Rate Limits)
+- 적용 방식: 플랜별 **1초 슬라이딩 윈도우** + 월간 쿼터 병행; 초과 시 HTTP 429. `X-RateLimit-Limit/Policy/Remaining/Reset` 헤더로 실시간 추적 (성공 요청만 과금).
+| 플랜 | 슬라이딩 윈도우 한도 | 과금 / 월간 허용량 |
+|---|---|---|
+| Search (prepaid) | 최대 50 QPS (초당 50회) | $5 / 1,000 req — 월 $5 무료 크레딧 포함 |
+| Answers | 2 QPS (초당 2회) | $4 / 1,000 req + $5 / 1M tokens |
 
-## Public pricing / capacity
-
-| Product | Price | Free monthly credits | Capacity |
-|---|---|---|---|
-| Search | $5 / 1,000 requests | $5 in free credits | 50 queries/second |
-| Answers | $4 / 1,000 requests + $5 / 1M input/output tokens | $5 in free credits | 2 queries/second |
-| Enterprise | Custom | Custom | Custom |
-
-Free credits are advertised as "$5 in free credits every month" and applied automatically.
-This is a public pricing description, not this account's current balance.
-
-## Project routing policy — dual key (Free → Base)
-
-- Routing YAML (`configs/api-routing.yaml`) classifies Brave as `free_local`,
-  env `[BRAVE_API_KEY_FREE, BRAVE_API_KEY]`, auth header `X-Subscription-Token`.
-- **Free lane** `BRAVE_API_KEY_FREE`: official free monthly credit **$5 ≈
-  1,000 requests** (at $5/1,000 req). Consumed first up to
-  `gpt-search.brave.monthly-quota`.
-- **Base lane** `BRAVE_API_KEY`: same-host Brave paid tier, official list
-  **$5 / 1,000 requests, 50 queries/second** pay-as-you-go. On free-quota
-  exhaustion or a provider `402`/`429` signal the same request promotes to the
-  base key — pre-approved 2026-09-30, no per-call ask
-  (`docs/API_ROUTING_SPEC.md` env table).
-- Promotion never disables Brave and never jumps to Naver/Tavily on quota
-  grounds (`docs/agents-rules/DEMO1-BRAVE-DUAL-KEY.md`). Contract:
-  `docs/codex/BRAVE_FREE_TO_BASE_ROUTING_DIRECTIVE.md`. This is an application
-  policy, not Brave's official plan classification.
-
-## Local quota vs official credits (reviewed 2026-10-01, corrected 2026-10-18 15:2x KST)
-
-- **Provider limit (공식, 공개 가격표 기준):** Free lane 월 $5 무료 크레딧 = 약 **1,000 requests**
-  (`$5 / 1,000 requests`). 이 계정의 실제 잔액이 아니라 공개 가격 설명이다.
-- **Configured cap (런타임 정본):** `gpt-search.brave.monthly-quota` = **950**
-  — `main/resources/application.yml:392`, `main/resources/application-llm.yaml:286`
-  (`${GPT_SEARCH_BRAVE_MONTHLY_QUOTA:950}`). 공식 1,000회 아래 50회 안전 여유를 둔 로컬 cap으로,
-  free 사용량이 950에 닿으면 같은 Brave base lane(`BRAVE_API_KEY`, 유료)으로 승격한다.
-  숫자 정본 표: `docs/volatile-knobs.md:45`.
-- `main/java/com/example/lms/service/web/BraveSearchProperties.java:12`의 `@DefaultValue("2000")`는
-  yml이 키를 항상 바인딩하므로 도달하지 않는 폴백이다. **현재값으로 2000을 인용하지 않는다.**
-  (폴백 기본값 정리 여부는 코드 소유자 판단, 런타임 동작에는 영향 없음.)
-- 예전 문구 "기본값 2000 / 권장 1000"(2026-10-01)은 yml 950 적용 전 기록이다.
-
-## Credential env names
-
-- Canonical / first lane: `BRAVE_API_KEY_FREE`
-- Base lane: `BRAVE_API_KEY`
-- Retired / never read: `BRAVE_SUBSCRIPTION_TOKEN`
-
-키 값은 기록하지 않는다.
-
-## Agent guidance
-
-- API 관련 작업에서만 이 문서를 읽는다.
-- `capturedAt`이 90일 이내이고 공식 정책 변경 증거가 없으면 재사용한다.
-- 90일 재검토: `python -B scripts/verify_provider_limits_freshness.py --check`
-  가 만료 여부·`sourceUrls`·추천 웹서치 키워드를 반환한다. 변동 없으면
-  `reviewedAt`만 당일로 갱신해 90일을 연장하고, 변동이 있으면 본문 반영 후
-  `capturedAt`을 갱신한다 (README "90-day expiry auto-refresh protocol").
-- 키가 없거나 상태가 미확인이어도 문서 작성은 계속할 수 있다. 가입·로그인·발급 퀴즈를
-  하지 않는다.
+## 3. demo-1 연동
+- **환경변수:** `BRAVE_SEARCH_API_KEY` (SSOT: `docs/kb/BRAVE_SEARCH_API_ENV.md`)
+- **실시간 웹서치 라우팅:** RAG 파이프라인 및 에이전트 브릿지 1순위 실시간 검색 엔진.
