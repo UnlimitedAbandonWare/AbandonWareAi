@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,6 +20,7 @@ PRE_EDIT = ROOT / "scripts" / "devin_pre_edit_guard.ps1"
 WORK_GUARD = ROOT / "scripts" / "agent_work_guard.ps1"
 CAPABILITIES = ROOT / ".codex" / "hooks" / "project_capabilities_hook.ps1"
 TRIAGE = ROOT / ".codex" / "hooks" / "source_edit_triage.ps1"
+TRIAGE_ROOT = TRIAGE.with_name("source_edit_root_hook.ps1")
 
 
 def _run(script: Path, payload: str, cwd: Path, timeout: int = 20):
@@ -203,6 +205,43 @@ class UserPromptHooks(unittest.TestCase):
     def test_triage_malformed_exits_zero(self):
         code, _out, _err = _run(TRIAGE, "{not-json", HOME)
         self.assertEqual(code, 0)
+
+    def test_source_preview_routing_windows_and_portable(self):
+        cases = {
+            "Fix main/resources/static/chat.js.": "browser",
+            "Update main/java/com/example/lms/Foo.java.": "browser",
+            "Fix the chat page layout.": "browser",
+            "채팅 화면을 고쳐 줘.": "browser",
+            "Update docs. Then fix main/java/Foo.java.": "browser",
+            "Fix the tests for main/resources/static/chat.js.": "preflight",
+            "Update docs for the backend source code.": "preflight",
+            "main/resources/static/chat.js 테스트만 수정해 줘.": "preflight",
+            "Review the chat page and do not edit.": None,
+            "채팅 화면을 분석만 하고 수정하지 마.": None,
+            "Update the docs about the chat page.": None,
+            "Update the chat UI documentation.": None,
+            "Fix the chat UI tests.": None,
+            "Fix the chat page layout tests.": None,
+        }
+        for prompt, expected in cases.items():
+            with self.subTest(prompt=prompt):
+                event = json.dumps({"prompt": prompt}, ensure_ascii=False)
+                code, windows, err = _run(TRIAGE_ROOT, event, ROOT / "main")
+                self.assertEqual(code, 0, err)
+                portable = subprocess.run(
+                    [sys.executable, "-B", str(TRIAGE.with_suffix(".py"))],
+                    input=event.encode("utf-8"), capture_output=True, check=True, timeout=15,
+                ).stdout.decode("utf-8")
+                if expected is None:
+                    self.assertEqual(windows, "")
+                    self.assertEqual(portable, "")
+                    continue
+                self.assertEqual(json.loads(windows), json.loads(portable))
+                context = json.loads(windows)["hookSpecificOutput"]["additionalContext"]
+                self.assertLessEqual(len(context.encode("utf-8")), 512)
+                self.assertEqual("SOURCE_BROWSER:" in context, expected == "browser")
+                self.assertEqual("http://127.0.0.1:18180/chat" in context, expected == "browser")
+                self.assertIn("NEUTRAL_QUERY=APPLY", context)
 
 
 if __name__ == "__main__":
