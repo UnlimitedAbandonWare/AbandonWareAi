@@ -8,9 +8,9 @@ import sys
 _PKG_DIR = os.path.dirname(os.path.abspath(__file__))
 _NAMES = [
     "jev", "openai", "gemini", "ollama",
-    "groq", "anthropic", "mistral", "openrouter", "zai", "opencode",
+    "anthropic", "mistral", "openrouter", "zai", "opencode",
     "cerebras",
-    "brave", "tavily", "serpapi", "naver", "kakao",
+    "brave", "tavily", "serpapi", "naver",
     "deepgram", "soniox", "pinecone", "upstash",
 ]
 

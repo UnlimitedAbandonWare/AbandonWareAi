@@ -41,7 +41,7 @@ CONFIG_KEYS = (
 )
 
 DEFAULT_BLOCKED = ["gpt-4", "gpt-4o", "gpt-5", "gpt-5-mini", "gpt-5-chat-latest"]
-DEFAULT_EXPECTED_MODEL = "gpt-6.1-sol"
+DEFAULT_EXPECTED_MODEL = "gpt-6.2-sol"
 DEFAULT_EXPECTED_EFFORT = "high"
 DEFAULT_CUTOVER = "2026-11-01"  # ultra→high 사용자 결정일
 
@@ -390,11 +390,11 @@ def _selftest():
         # 정합 fixture는 ALIGNED
         cfg2 = os.path.join(td, "c2.toml")
         with open(cfg2, "w", encoding="utf-8") as fh:
-            fh.write('model = "gpt-6.1-sol"\nmodel_reasoning_effort = "high"\n')
+            fh.write('model = "gpt-6.2-sol"\nmodel_reasoning_effort = "high"\n')
         d2 = os.path.join(td, "s2")
         os.makedirs(os.path.join(d2, "a"))
         with open(os.path.join(d2, "a", "r.jsonl"), "w", encoding="utf-8") as fh:
-            fh.write(ctx("x1", "2026-11-02T00:00:00Z", "gpt-6.1-sol", "high") + "\n")
+            fh.write(ctx("x1", "2026-11-02T00:00:00Z", "gpt-6.2-sol", "high") + "\n")
             fh.write(tok("x1", "2026-11-02T00:01:00Z", 100) + "\n")
         res2 = audit(cfg2, d2)
         assert res2["verdict"] == "ALIGNED", res2["mismatches"]

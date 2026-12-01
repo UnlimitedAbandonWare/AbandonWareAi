@@ -207,10 +207,11 @@ def summarize(now=None, session=None, path=None):
     }
 
 
-def gate(host, env=None, now=None, path=None):
+def gate(host, env=None, now=None, path=None, *, allow_expired_period=False):
     """Pre-send block for the real gateway host only. Returns a refusal reason
     string, or None when the send may proceed. Callers must NOT send on a
-    reason and should exit GATE_EXIT with 'budget_refused:<reason>'."""
+    reason and should exit GATE_EXIT with 'budget_refused:<reason>'.
+    The explicit smoke-test option waives only the historical cutoff."""
     if (host or "").strip().lower() != GATEWAY_HOST:
         return None
     env = os.environ if env is None else env
@@ -221,7 +222,7 @@ def gate(host, env=None, now=None, path=None):
         return "day-cap"
     if s["totalUsd"] >= PERIOD_CAP_USD:
         return "period-cap"
-    if now.astimezone(KST) >= PERIOD_END_KST:
+    if not allow_expired_period and now.astimezone(KST) >= PERIOD_END_KST:
         return "period-ended"
     if s["authFailToday"]:
         return "auth-fail-today"

@@ -9,7 +9,7 @@ try:
 except ImportError:
     import common
 
-# NAVER Search v1 / API HUB Search v1 official contracts checked 2026-10-08.
+# NAVER Search v1 / API HUB Search v1 error-code contract checked 2026-11-18.
 SPEC = {
     "name": "naver",
     "key_envs": ["NAVER_APIHUB_CLIENT_ID", "NAVER_APIHUB_CLIENT_SECRET",
@@ -17,10 +17,10 @@ SPEC = {
     "hosts": ["naverapihub.apigw.ntruss.com", "openapi.naver.com"],
     "fix_url": "https://console.ncloud.com/",
     "doc_url": "https://api.ncloud-docs.com/docs/naver-api-hub-search-webkr",
-    "doc_checked": "2026-10-08",
+    "doc_checked": "2026-11-18",
     "code_paths": [("errorCode",), ("errorMessage",)],
-    "code_map": {"SE01": common.KEY_INVALID, "SE02": common.BAD_SHAPE,
-                 "SE03": common.BAD_SHAPE, "SE04": common.RATE_LIMIT,
+    "code_map": {"SE01": common.BAD_SHAPE, "SE02": common.BAD_SHAPE,
+                 "SE03": common.BAD_SHAPE, "SE04": common.BAD_SHAPE,
                  "SE05": common.BAD_SHAPE, "SE06": common.BAD_SHAPE, "SE99": common.SERVER_5XX},
 }
 APIHUB_BASE_URL = "https://naverapihub.apigw.ntruss.com"
@@ -139,9 +139,20 @@ def check(ctx):
     result = common.http_request("GET", url, headers, timeout=ctx["timeout"])
     cls, code, detail = common.classify(SPEC, result)
     if cls == common.OK:
-        try: total = json.loads(result["text"]).get("total")
-        except (ValueError, AttributeError): total = None
-        detail = "total=%s" % total
+        try:
+            payload = json.loads(result.get("text") or "")
+        except (ValueError, TypeError):
+            cls, detail = common.BAD_SHAPE, "invalid-search-json"
+        else:
+            if not isinstance(payload, dict):
+                cls, detail = common.BAD_SHAPE, "invalid-search-root"
+            elif "items" not in payload:
+                cls, detail = common.UNKNOWN, "search-schema-unknown"
+            elif not isinstance(payload["items"], list) or any(
+                    not isinstance(item, dict) for item in payload["items"]):
+                cls, detail = common.BAD_SHAPE, "invalid-search-items"
+            else:
+                detail = "items=%d" % len(payload["items"])
     row = dict(common.key_row(SPEC, ki, step="search", cls=cls, detail=detail, ms=result.get("ms")), **metadata)
     row["http"], row["code"] = result.get("status"), code
     return [common.scrub_result(row, ki["value"])]

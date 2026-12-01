@@ -165,19 +165,27 @@ def scan_channel(channel_paths):
 
 
 def join_outcome(brief, term_rows):
-    """파일명 slug + 본문 handoff-dir 후보 전부로 채널을 검색.
+    """분 순으로 정렬된 채널 행에서 slug + handoff-dir 후보를 검색.
 
     발행 시각(mtime) 이후의 첫 terminal 판정만 채택 — 이전 언급은 선행 사이클
     잡음으로 간주해 unmatched 처리."""
     issued = dt.datetime.strptime(brief["issued_minute"], "%Y-%m-%d %H:%M")
+    # Lower bound on the existing sorted rows, including the issuance minute.
+    lo, hi = 0, len(term_rows)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if term_rows[mid][1] < issued:
+            lo = mid + 1
+        else:
+            hi = mid
+
     best = None  # (minute, verdict, matched_token)
     for cand in brief.get("candidates") or [brief["slug"]]:
         sn = _norm(cand)
         if len(sn) < MIN_SLUG_NORM:
             continue
-        for text, minute, verdict in term_rows:
-            if minute < issued:
-                continue
+        for i in range(lo, len(term_rows)):
+            text, minute, verdict = term_rows[i]
             if sn in text and (best is None or minute < best[0]):
                 best = (minute, verdict, cand)
                 break

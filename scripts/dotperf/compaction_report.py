@@ -88,6 +88,18 @@ def _extract_reads(text):
     return out
 
 
+def _usage(rec):
+    """Read the same per-request field on each side and skip reset sentinels."""
+    payload = rec.get("payload") or {}
+    if rec.get("type") == "token_usage_record":
+        value = (payload.get("usage") or {}).get("input_tokens")
+    elif rec.get("type") == "event_msg" and payload.get("type") == "token_count":
+        value = ((payload.get("info") or {}).get("last_token_usage") or {}).get("input_tokens")
+    else:
+        return None
+    return value if type(value) is int and value > 0 else None
+
+
 def analyze_file(path, limit=300000):
     """단일 rollout jsonl 분석 → dict."""
     res = {
@@ -121,20 +133,24 @@ def analyze_file(path, limit=300000):
 
     # 각 compaction 경계까지의 누적 읽기 경로(재읽기 판정용 스냅샷)
     reads_before = {}
+    usage_before = {}
     seen = set()
+    last_input = None
     comp_set = set(comp_idx)
     for i, rec in enumerate(recs):
         if i in comp_set:
             reads_before[i] = set(seen)
+            usage_before[i] = last_input
+            last_input = None
         if rec is None:
             continue
+        last_input = _usage(rec) or last_input
         pl = rec.get("payload") or {}
         if pl.get("type") in ("custom_tool_call", "function_call"):
             seen |= _extract_reads(_args_text(pl))
     reads_before[len(raw)] = seen  # EOF 경계 (미사용, 일관성용)
 
     bounds = comp_idx + [len(raw)]
-    last_input = None      # 마지막 관측 input_tokens
     ctx_window = None
     for w, s in enumerate(comp_idx):
         e = bounds[w + 1]
@@ -148,6 +164,7 @@ def analyze_file(path, limit=300000):
             "pre_input_tokens": None,
             "pre_input_source": None,
             "post_input_tokens": None,
+            "post_observation_seconds": None,
             "token_drop_pct": None,
             "over_limit_tokens": None,
             "retained_context_bytes": None,
@@ -162,11 +179,11 @@ def analyze_file(path, limit=300000):
         # 직전 input: compacted 레코드가 보관한 latest_token_usage_record 우선
         ltu = pl.get("latest_token_usage_record") or {}
         v = (ltu.get("usage") or {}).get("input_tokens")
-        if v is not None:
-            ev["pre_input_tokens"] = int(v)
+        if type(v) is int and v > 0:
+            ev["pre_input_tokens"] = v
             ev["pre_input_source"] = "payload.latest_token_usage_record"
-        elif last_input is not None:
-            ev["pre_input_tokens"] = last_input
+        elif usage_before[s] is not None:
+            ev["pre_input_tokens"] = usage_before[s]
             ev["pre_input_source"] = "last token_count/token_usage_record"
         if pl.get("retained_context") is not None:
             ev["retained_context_bytes"] = len(
@@ -184,12 +201,12 @@ def analyze_file(path, limit=300000):
                 last_ts = ts
             rt = rec.get("type")
             p2 = rec.get("payload") or {}
-            if rt == "token_usage_record":
-                if ev["post_input_tokens"] is None:
-                    u = p2.get("usage") or {}
-                    if u.get("input_tokens") is not None:
-                        ev["post_input_tokens"] = int(u["input_tokens"])
-            elif rt == "event_msg" and p2.get("type") == "token_count":
+            sampled_input = _usage(rec)
+            if ev["post_input_tokens"] is None and sampled_input is not None:
+                ev["post_input_tokens"] = sampled_input
+                if first_ts is not None and ts is not None and ts >= first_ts:
+                    ev["post_observation_seconds"] = (ts - first_ts).total_seconds()
+            if rt == "event_msg" and p2.get("type") == "token_count":
                 cw = (p2.get("info") or {}).get("model_context_window")
                 if cw:
                     ctx_window = int(cw)
@@ -216,7 +233,7 @@ def analyze_file(path, limit=300000):
             ev["over_limit_tokens"] = ev["pre_input_tokens"] - limit
         res["compactions"].append(ev)
 
-    # 파일 전체를 훑어 context window 와 마지막 input 보정
+    # Find a window snapshot even when the last compacted window has no events.
     for rec in recs:
         if rec is None:
             continue
@@ -225,15 +242,7 @@ def analyze_file(path, limit=300000):
             info = pl.get("info") or {}
             if info.get("model_context_window"):
                 ctx_window = int(info["model_context_window"])
-            lu = info.get("last_token_usage") or {}
-            if lu.get("input_tokens") is not None:
-                last_input = int(lu["input_tokens"])
-        elif rec.get("type") == "token_usage_record":
-            u = pl.get("usage") or {}
-            if u.get("input_tokens") is not None:
-                last_input = int(u["input_tokens"])
     res["context_window"] = ctx_window
-    # fallback: pre 를 못 채운 이벤트를 last 스캔 값으로는 채우지 않는다(왜곡 방지)
     return res
 
 
@@ -309,17 +318,18 @@ def _selftest():
               "replacement_history": [{}, {}],
               "latest_token_usage_record":
                   {"usage": {"input_tokens": 380000}}}),
-        _rec("2026-10-12T00:04:00Z", "token_usage_record",
-             {"usage": {"input_tokens": 50000, "output_tokens": 10}}),
+        _rec("2026-10-12T00:03:01Z", "event_msg",
+             {"type": "token_count", "info": {"last_token_usage": {"input_tokens": 0}}}),
+        _rec("2026-10-12T00:04:00Z", "event_msg",
+             {"type": "token_count", "info": {"last_token_usage": {"input_tokens": 50000}}}),
         # 재읽기: a.md 는 압축 전에 읽음 → reread 1, c.md 는 신규
         _rec("2026-10-12T00:05:00Z", "response_item",
              {"type": "custom_tool_call", "name": "exec",
               "input": "Get-Content -LiteralPath 'a.md'; Get-Content 'c.md';"
                        " git push origin x"}),  # 위반 1
-        _rec("2026-10-12T00:30:00Z", "compacted",
-             {"window_number": 2,
-              "latest_token_usage_record":
-                  {"usage": {"input_tokens": 370000}}}),
+        _rec("2026-10-12T00:05:02Z", "token_usage_record",
+             {"usage": {"input_tokens": 370000}}),
+        _rec("2026-10-12T00:30:00Z", "compacted", {"window_number": 2}),
         _rec("2026-10-12T00:31:00Z", "token_usage_record",
              {"usage": {"input_tokens": 60000, "output_tokens": 10}}),
         _rec("2026-10-12T00:32:00Z", "response_item",
@@ -331,11 +341,12 @@ def _selftest():
         with io.open(p, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("\n".join(rows) + "\n")
         r = analyze_file(p, limit=300000)
-    assert r["lines"] == 9, r["lines"]
+    assert r["lines"] == 11, r["lines"]
     assert len(r["compactions"]) == 2
     e1, e2 = r["compactions"]
     assert e1["pre_input_tokens"] == 380000
     assert e1["post_input_tokens"] == 50000
+    assert e1["post_observation_seconds"] == 60
     assert e1["over_limit_tokens"] == 80000
     assert e1["replacement_history_items"] == 2
     assert e1["post_window"]["file_reads"] == 2   # a.md, c.md

@@ -1,0 +1,45 @@
+{
+  "schema": "awx.debug-isolation.instances.v1",
+  "note": "Per-instance debug/release registry. Production restart of an instance requires Release-Lock.ps1 acquire. Each instance runs from its own staged jar under run/<instance>/<buildId>.jar, never the shared build classes dir.",
+  "mainClass": "com.example.lms.LmsApplication",
+  "instances": {
+    "meta-display": {
+      "status": "live",
+      "ports": { "server": 18180, "mgmt": 18181, "netty": 18182 },
+      "profiles": ["local", "meta-display"],
+      "args": [
+        "--spring.profiles.active=local,meta-display",
+        "--local-llm.enabled=false",
+        "--local-llm.autostart=false",
+        "--awx.runtime.role=dev"
+      ],
+      "notes": "Primary chat surface /chat + Meta Display sync. LIVE - production ports require release lock; never stop/restart from a test run."
+    },
+    "even-realities": {
+      "status": "test",
+      "ports": { "server": 18190, "mgmt": 18191, "netty": 18192 },
+      "profiles": ["local"],
+      "args": [
+        "--server.address=127.0.0.1",
+        "--management.server.address=127.0.0.1",
+        "--local-llm.enabled=false",
+        "--local-llm.autostart=false",
+        "--dev.reload.watch.enabled=false",
+        "--awx.runtime.role=verify"
+      ],
+      "startScript": "scripts/even_g2_quality/start_test_instance.ps1",
+      "notes": "Even Realities G2 test instance; not running now. H2 must be isolated (in-mem or per-work-dir)."
+    },
+    "llm-rag": {
+      "status": "planned",
+      "ports": { "server": 18200, "mgmt": 18201, "netty": 18202 },
+      "profiles": ["local"],
+      "args": [
+        "--server.address=127.0.0.1",
+        "--management.server.address=127.0.0.1",
+        "--awx.runtime.role=llm-rag"
+      ],
+      "notes": "Planned separate RAG/LLM instance. Today the LLM backend is Ollama :11434 + RAG inside the 18180 JVM."
+    }
+  }
+}

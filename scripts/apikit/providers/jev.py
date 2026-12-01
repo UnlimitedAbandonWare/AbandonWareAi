@@ -61,9 +61,19 @@ _DELEGATE_REASON_CLASS = {
 }
 
 
+# 테스트가 common.http_request를 스텁하면 실제 전송이 아니다 — 게이트·원장
+# 기록은 임포트 시점의 실제 함수와 비교해 전송 경로가 실 구현일 때만 돌린다.
+_REAL_HTTP_REQUEST = common.http_request
+
+
+def _real_send(ki):
+    """키가 있고 전송 경로가 실 구현일 때만 게이트웨이에 실제 전송이 나간다."""
+    return bool(ki.get("value")) and common.http_request is _REAL_HTTP_REQUEST
+
+
 def _gateway_gate(ki):
-    """실제 전송 가능한 경우에만 사전 게이트. 키 부재는 전송 자체가 없다."""
-    if not ki.get("value"):
+    """실제 전송 가능한 경우에만 사전 게이트. 키 부재·스텁 경로는 전송 자체가 없다."""
+    if not _real_send(ki):
         return None
     if jev_ledger is None:
         return "ledger-unavailable"
@@ -97,7 +107,7 @@ def check(ctx):
         SPEC, ctx, ki=ki, step="credits", auth="bearer",
         url="https://ai-gateway.vercel.sh/v1/credits",
         ok=_credits_ok))
-    _ledger_record("credits", rows[-1], sent=bool(ki["value"]))
+    _ledger_record("credits", rows[-1], sent=_real_send(ki))
     if rows[-1]["cls"] in (common.KEY_INVALID, common.FORBIDDEN):
         rows.append(common.key_row(SPEC, ki, step="models", cls=common.UNKNOWN,
                                    detail="skipped after auth failure"))
@@ -125,7 +135,7 @@ def check(ctx):
         SPEC, ctx, ki=ki, step="models", auth="bearer",
         url="https://ai-gateway.vercel.sh/v1/models",
         ok=_models_ok))
-    _ledger_record("models", rows[-1], sent=bool(ki["value"]))
+    _ledger_record("models", rows[-1], sent=_real_send(ki))
     return rows
 
 

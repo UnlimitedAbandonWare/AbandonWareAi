@@ -6,16 +6,24 @@ in root launchers. The wider tree is reported as advisory. No network.
 """
 from __future__ import annotations
 
-import ast
-import json
-import os
-import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
-from script_mask import Parser, configure_stdio, find_secrets, mask_text
-from scripts_inventory import EXTENSIONS, collect, hardcoded_project_roots, repo_root
+_LAZY_MASK = ("Parser", "configure_stdio", "find_secrets", "mask_text")
+_LAZY_INVENTORY = ("EXTENSIONS", "collect", "hardcoded_project_roots", "repo_root")
+
+
+def __getattr__(name):
+    if name in _LAZY_MASK:
+        import script_mask as mod
+    elif name in _LAZY_INVENTORY:
+        import scripts_inventory as mod
+    else:
+        raise AttributeError("module %r has no attribute %r" % (__name__, name))
+    value = getattr(mod, name)
+    globals()[name] = value
+    return value
+
 
 SCHEMA = "awx.script-doctor.v1"
 DEFAULT_REPORT = Path("var/diagnostics/script_doctor_report.json")
@@ -29,6 +37,7 @@ OWNED = {
 }
 CONTENT_CAP = 1024 * 1024
 FINDING_CAP = 40
+FAST_SCAN_SUBDIRS = ("", "scripts")
 
 
 def resolve_under(root: Path, value: str) -> Path:
@@ -55,6 +64,7 @@ def read_text(path: Path) -> str | None:
 
 
 def python_syntax(root: Path, rels: list[str]) -> list[dict]:
+    import ast
     errors = []
     for rel in rels:
         if not rel.endswith(".py"):
@@ -70,6 +80,9 @@ def python_syntax(root: Path, rels: list[str]) -> list[dict]:
 
 
 def powershell_syntax(root: Path, rels: list[str]) -> tuple[list[str], str | None]:
+    import os
+    import subprocess
+    import tempfile
     if not rels:
         return [], None
     handle = tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False, suffix=".txt")
@@ -133,6 +146,7 @@ def root_style(root: Path) -> list[dict]:
 
 
 def secret_hits(root: Path, rels: list[str]) -> list[dict]:
+    from script_mask import find_secrets
     hits = []
     for rel in rels:
         text = read_text(root / rel)
@@ -150,6 +164,7 @@ def secret_hits(root: Path, rels: list[str]) -> list[dict]:
 
 def tracked_rels(root: Path) -> set[str] | None:
     """Tracked relpaths from one git ls-files call; None when unavailable."""
+    import subprocess
     try:
         completed = subprocess.run(
             ["git", "-c", "core.quotepath=false", "ls-files"],
@@ -164,6 +179,7 @@ def tracked_rels(root: Path) -> set[str] | None:
 
 
 def diagnose(root: Path | None = None) -> dict:
+    from scripts_inventory import EXTENSIONS, collect, hardcoded_project_roots, repo_root
     root = (root or repo_root()).resolve()
     tracked = tracked_rels(root)
     payload = collect(root)
@@ -255,6 +271,88 @@ def diagnose(root: Path | None = None) -> dict:
     }
 
 
+def fast_scan_rels(root: Path) -> list[str]:
+    """Bounded rel set for --fast: root-level scripts plus scripts/*."""
+    from scripts_inventory import EXTENSIONS
+    rels = []
+    for sub in FAST_SCAN_SUBDIRS:
+        base = root / sub if sub else root
+        if not base.is_dir():
+            continue
+        for path in sorted(base.iterdir()):
+            if path.is_file() and path.suffix.lower() in EXTENSIONS:
+                rels.append(path.relative_to(root).as_posix())
+    return rels
+
+
+def diagnose_fast(root: Path | None = None) -> dict:
+    """Sub-second bounded gate for agents: no git, no powershell subprocess,
+    no full-tree walk. Cheap checks (size/0-byte) cover root + scripts/*;
+    deep checks (ast parse, secret patterns) cover the gate surface only:
+    root-level launchers plus this rail's OWNED tools."""
+    from scripts_inventory import hardcoded_project_roots, repo_root
+    root = (root or repo_root()).resolve()
+    rels = fast_scan_rels(root)
+    gate_rels = [rel for rel in rels if "/" not in rel or rel in OWNED]
+    py_errors = python_syntax(root, gate_rels)
+    secrets = secret_hits(root, gate_rels)
+    hardcodes = hardcoded_project_roots(root)
+    empties = []
+    for rel in rels:
+        try:
+            if (root / rel).stat().st_size <= 3:
+                empties.append(rel)
+        except OSError:
+            continue
+    gate_secrets = [row for row in secrets if row["severity"] == "review"]
+    triggers = (
+        ["hardcoded-project-root %s" % h for h in hardcodes]
+        + ["python-syntax %s:%s" % (row["path"], row["line"]) for row in py_errors]
+        + ["secret-review %s:%s %s" % (row["path"], row["line"], row["pattern"])
+           for row in gate_secrets]
+        + ["empty-script %s" % rel for rel in empties]
+    )
+    return {
+        "schemaVersion": SCHEMA,
+        "mode": "fast",
+        "projectRoot": ".",
+        "healthy": not triggers,
+        "scanned": len(rels),
+        "gate": {
+            "hardcodedProjectRoot": len(hardcodes),
+            "pythonSyntaxErrors": len(py_errors),
+            "secretReviewHits": len(gate_secrets),
+            "emptyScripts": len(empties),
+        },
+        "triggers": triggers[:FINDING_CAP],
+        "notRun": [
+            {"item": "powershell-syntax",
+             "reason": "--fast skips the powershell parser subprocess"},
+            {"item": "scripts-deep-parse",
+             "reason": "--fast ast/secrets cover root + OWNED only; scripts/* get size/0-byte checks"},
+            {"item": "git-tracked-filter",
+             "reason": "--fast skips git ls-files"},
+        ],
+    }
+
+
+def print_fast_summary(report: dict) -> None:
+    for trig in report["triggers"]:
+        print("[TRIGGER] %s" % trig)
+    gate = report["gate"]
+    print(
+        "fast healthy=%s scanned=%s hardcoded=%s pySyntax=%s secrets=%s empty=%s"
+        % (
+            str(report["healthy"]).lower(),
+            report["scanned"],
+            gate["hardcodedProjectRoot"],
+            gate["pythonSyntaxErrors"],
+            gate["secretReviewHits"],
+            gate["emptyScripts"],
+        )
+    )
+
+
 def print_summary(report: dict) -> None:
     gate = report["gate"]
     advisory = report["advisory"]
@@ -275,28 +373,50 @@ def print_summary(report: dict) -> None:
     )
 
 
-def build_parser() -> Parser:
+def build_parser() -> "Parser":
+    from script_mask import Parser
     parser = Parser(description="Diagnose script assets. Read-only. No network.")
     parser.add_argument("--summary", action="store_true", help="print one health line")
+    parser.add_argument("--fast", action="store_true",
+                        help="bounded sub-second gate: root + scripts scan only, no git/powershell/full-walk")
     parser.add_argument("--json", metavar="PATH", help="write the report")
+    parser.add_argument("--json-stdout", action="store_true",
+                        help="print the report JSON to stdout")
     parser.add_argument("--root", default=None, help="project root override for tests")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    import json
+    from script_mask import configure_stdio, mask_text
     configure_stdio()
     args = build_parser().parse_args(argv)
+    from scripts_inventory import repo_root
     root = Path(args.root).resolve() if args.root else repo_root()
     write_report = bool(args.json) or not args.summary
     try:
+        if args.fast:
+            report = diagnose_fast(root)
+            if args.summary or (not args.json and not args.json_stdout):
+                print_fast_summary(report)
+            if args.json:
+                target = resolve_under(root, args.json)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                print("wrote %s" % display_path(root, target))
+            if args.json_stdout:
+                print(json.dumps(report, ensure_ascii=False))
+            return 0 if report["healthy"] else 1
         report = diagnose(root)
-        if args.summary or not args.json:
+        if args.summary or (not args.json and not args.json_stdout):
             print_summary(report)
         if write_report:
             target = resolve_under(root, args.json) if args.json else (root / DEFAULT_REPORT)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             print("wrote %s" % display_path(root, target))
+        if args.json_stdout:
+            print(json.dumps(report, ensure_ascii=False))
         return 0 if report["healthy"] else 1
     except OSError as exc:
         print(mask_text(str(exc)), file=sys.stderr)

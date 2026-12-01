@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """apikit expansion tests (2026-09-30) — cerebras provider + env-name gap
-coverage (KAKAO_REST_KEY, NAVER_APIHUB pair). Fixture-driven, no network, no
+coverage (NAVER_APIHUB pair). Fixture-driven, no network, no
 real keys. Run: python -m unittest scripts/apikit/test_apikit_expand.py"""
 import json
 import os
@@ -83,36 +83,6 @@ class CerebrasSpec(unittest.TestCase):
             "error_kind": "timeout", "text": None})
         self.assertEqual(common.NETWORK, cls)
         self.assertIn("timeout", detail)
-
-
-class KakaoKeyEnvAlias(unittest.TestCase):
-    def test_kakao_rest_key_env_name(self):
-        """KakaoPlacesClient reads KAKAO_REST_KEY; the probe must see it."""
-        self.assertIn("KAKAO_REST_KEY", PROVIDERS["kakao"].SPEC["key_envs"])
-        scopes = {"Process": {"KAKAO_REST_KEY": "kakao-fake-0001"},
-                  "User": {}, "Machine": {}}
-        ki = common.resolve_key(PROVIDERS["kakao"].SPEC["key_envs"], {}, scopes)
-        self.assertEqual("KAKAO_REST_KEY", ki["env"])
-        self.assertEqual("kakao-fake-0001", ki["value"])
-
-    def test_check_uses_rest_key_alias(self):
-        orig = common.http_request
-        seen = {}
-
-        def _http(method, url, headers=None, body=None, timeout=None):
-            seen["headers"] = headers or {}
-            return {"status": 200, "headers": {}, "ms": 3, "error": None,
-                    "error_kind": None, "text": '{"documents": [{}]}'}
-        try:
-            common.http_request = _http
-            scopes = {"Process": {"KAKAO_REST_KEY": "kakao-fake-0001"},
-                      "User": {}, "Machine": {}}
-            rows = PROVIDERS["kakao"].check(_ctx(scopes))
-            self.assertEqual(common.OK, rows[-1]["cls"])
-            self.assertEqual("KakaoAK kakao-fake-0001",
-                             seen["headers"].get("Authorization"))
-        finally:
-            common.http_request = orig
 
 
 class NaverApiHub(unittest.TestCase):

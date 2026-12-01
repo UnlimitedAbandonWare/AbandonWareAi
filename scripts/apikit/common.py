@@ -140,14 +140,9 @@ def _auth_token(key):
     return {"Authorization": "Token %s" % key}
 
 
-def _auth_kakao(key):
-    return {"Authorization": "KakaoAK %s" % key}
-
-
 AUTH_STYLES = {
     "bearer": _auth_bearer,
     "token": _auth_token,
-    "kakao": _auth_kakao,
     "x-goog": lambda k: {"x-goog-api-key": k},
     "x-subscription": lambda k: {"X-Subscription-Token": k},
     "x-api-key": lambda k: {"x-api-key": k},
