@@ -85,6 +85,20 @@
       return devices.some(d=>d.kind==='audioinput'&&d.deviceId===id)?false:reacquire(m);
     }
     function renewalMs(){const seconds=Number(segmentSeconds());return standalone()&&seconds>=5&&seconds<=60?seconds*1000:Math.max(5000,Math.min(540000,Number(client.state.audioRenewAfterMs||client.state.testStatus?.asr?.renewAfterMs)||540000));}
+    function armRoll(m){const wait=renewalMs();m.rollDue=now()+wait;m.roll=setTimer(()=>rollDue(m),wait);}
+    function rollDeferMs(m){
+      const quietMs=Math.max(200,Math.min(30000,Number(client.state.utteranceQuietMs)||900));
+      const limit=Number(client.state.audioStreamLimitMs||client.state.testStatus?.asr?.streamLimitMs)||0;
+      const cap=limit>10000?Math.min(20000,limit-10000):20000;
+      const voicedAgo=m.lastVoiceAt==null?Infinity:now()-m.lastVoiceAt;
+      return voicedAgo>=quietMs||now()-(m.rollDue||now())>=cap?0:Math.max(50,m.lastVoiceAt+quietMs-now());
+    }
+    function rollDue(m){
+      if(m.closed||current!==m)return;
+      const defer=rollDeferMs(m);
+      if(defer<=0){void renew(m,true);return;}
+      m.roll=setTimer(()=>rollDue(m),defer);
+    }
     async function stop(message='마이크를 중지했습니다. 진행 중인 답변도 취소됩니다.',failed=false,drain=false,rolling=false){
       if(!rolling){wanted=false;run++;clearTimer(recoveryTimer);}
       const stoppingRun=run;const m=current||completing;if(!m||drain&&m.finishing)return;current=null;completing=m;event('MIC_SESSION_STOP',{reason:failed?(state.errorCode||'fatal_capture_error'):'user_stop',...(state.errorStage?{stage:state.errorStage}:{})});m.closed=!drain;clearTimer(m.timer);clearTimer(m.watch);clearTimer(m.roll);clearTimer(m.permission);clearTimer(m.retry);if(!drain){wakePump(m);discard(m,'capture_stopped');}m.permissionStatus?.removeEventListener?.('change',m.permissionChanged);
@@ -131,12 +145,16 @@
       report(planned?'LISTENING':'RECONNECTING',planned?'전사 연결 갱신 중 · 이전 음성은 재전송하지 않습니다.':'음성 재연결 중 · 이전 음성은 재전송하지 않습니다.');
       try{
         await(m.pending||Promise.resolve());if(m.closed||!wanted)return;
+        if(planned){const defer=rollDeferMs(m);
+          if(defer>0){m.reconnecting=false;m.plannedRenewal=false;m.serverReady=true;void pump(m).catch(()=>{});
+            if(!m.finishing&&!m.closed){m.roll=setTimer(()=>rollDue(m),defer);report('LISTENING','수음 중 · 즉시 중지할 수 있습니다.');}
+            return;}}
         await client.endVoice({finish:true});if(m.closed)return;
         if(planned&&client.state.audioFinished!==true)throw Error('audio_finish_unconfirmed');
         if(reconnect)await client.reconnect({preserveSession:true});if(m.closed||!wanted)return;
         m.serverAttempted=true;await client.beginVoice({continuation:true,sttPolicy:m.sttPolicy,autoVoiceConsent:m.autoVoiceConsent});if(m.closed)return;
         m.sequence=0;m.paceAt=now();m.paceCredit=0;m.serverAttempted=true;m.apiPaused=false;m.waiting=false;m.serverReady=true;state.sttPausedReason=null;state.errorCode=null;state.reconnects=0;event('audio_resumed');state.segments++;trim(m);m.reconnecting=false;m.plannedRenewal=false;
-        void pump(m).catch(()=>{});if(!m.finishing&&!m.closed){m.roll=setTimer(()=>renew(m,true),renewalMs());report('LISTENING','수음 중 · 즉시 중지할 수 있습니다.');}
+        void pump(m).catch(()=>{});if(!m.finishing&&!m.closed){armRoll(m);report('LISTENING','수음 중 · 즉시 중지할 수 있습니다.');}
       }
       catch(error){if(m.closed||current!==m&&!(completing===m&&m.finishing))return;diagnostic(error,'server_begin',m);if(!m.finishing&&continuous&&apiLimit(error)){await pauseApi(m,error);return;}if(!m.finishing&&continuous&&recoverable(error)){waitForAudio(m,error);return;}state.errorCode=/^[a-z_]{1,64}$/.test(error?.message||'')?error.message:'asr_reconnect_failed';await stop('전사 재연결에 실패했습니다. 오류 코드와 연결을 확인해 주세요.',true);}
       finally{m.renewalDone=null;renewalDone();}
@@ -193,7 +211,7 @@
         m.node=new env.AudioWorkletNode(m.context,'conversate-pcm');m.node.onprocessorerror=()=>stop('음성 입력이 중단됐습니다.',true);
         m.node.port.onmessage=e=>{if(e.data?.stopped){m.flushed?.();return;}if(m.closed||!(e.data?.pcm instanceof ArrayBuffer)||!e.data.pcm.byteLength)return;
           m.lastFrame=now();state.lastFrameAt=Math.round(m.lastFrame);if(m.inputWaiting){m.inputWaiting=false;state.errorCode=null;event('audio_resumed');report('LISTENING','수음 중 · 입력 재개');}state.frames++;state.bytes+=e.data.pcm.byteLength;
-          const samples=new Int16Array(e.data.pcm);let peak=0;for(let i=0;i<samples.length;i++)peak=Math.max(peak,Math.abs(samples[i]));state.level=Math.round(peak/327.68);
+          const samples=new Int16Array(e.data.pcm);let peak=0;for(let i=0;i<samples.length;i++)peak=Math.max(peak,Math.abs(samples[i]));state.level=Math.round(peak/327.68);if(peak>=128)m.lastVoiceAt=m.lastFrame;
           if(m.apiPaused){state.droppedAudioMs+=e.data.pcm.byteLength/32;new Uint8Array(e.data.pcm).fill(0);if(state.frames%4===0)report('LISTENING',apiMessage);return;}
           if(continuous&&!m.finishing&&state.frames%4===0)report(m.waiting?'WAITING':m.reconnecting?'RECONNECTING':m.serverReady?'LISTENING':'STARTING',m.waiting||!m.serverReady?'전사 연결 대기 · 최근 음성 임시 보관':peak<128?'수음 중 · 무음 (오디오 유입 있음)':'수음 중 · 소리 감지');
           if(e.data.pcm.byteLength>7680||!continuous&&m.queue.length>=32){new Uint8Array(e.data.pcm).fill(0);state.errorCode='audio_transport_backpressure';void stop('오디오 입력을 확인해 주세요.',true);return;}
@@ -210,7 +228,7 @@
         if(m.closed)return false;m.starting=false;void pump(m).catch(()=>{});
         state.segments++;
         const seconds=Number(segmentSeconds());
-        if(continuous){m.lastFrame=now();m.watch=setTimer(()=>watchdog(m),1000);if(!m.apiPaused&&!m.waiting&&client.state.testStatus?.asr?.provider!=='whisper')m.roll=setTimer(()=>renew(m,true),renewalMs());
+        if(continuous){m.lastFrame=now();m.watch=setTimer(()=>watchdog(m),1000);if(!m.apiPaused&&!m.waiting&&client.state.testStatus?.asr?.provider!=='whisper')armRoll(m);
           void screenWake();}
         state.errorStage=null;
         event('MIC_SESSION_START');report(m.waiting?'WAITING':'LISTENING',m.waiting?'전사 연결 대기 · 마이크와 마지막 글자를 유지합니다.':m.apiPaused?apiMessage:continuous?'수음 중 · 전사를 유지하며 필요한 때만 힌트를 표시합니다.':'듣고 있습니다 · 질문이 확정되면 답변합니다.');return true;

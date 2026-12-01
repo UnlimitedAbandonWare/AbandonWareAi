@@ -15,7 +15,7 @@
         if(!Number.isSafeInteger(row?.settingsVersion)||!row.settings)throw Error('focus_contract');
         const snapshot=row.settings.snapshot||{enabled:false,source:'FOLD_REAR'};
         const mode=nextMode(snapshot.lensMode||'AUTO');
-        const saved=await client.focusRequest('settings',{settingsVersion:row.settingsVersion,settings:{snapshot:{...snapshot,lensMode:mode}}},{isCurrent});
+        const saved=await client.focusRequest('settings',{settingsVersion:row.settingsVersion,settings:{...row.settings,snapshot:{...snapshot,lensMode:mode}}},{isCurrent});
         if(disposed)return null;
         if(!isCurrent())throw Error('focus_session_stale');
         if(!Number.isSafeInteger(saved?.settingsVersion)||saved.settings?.snapshot?.lensMode!==mode)throw Error('focus_contract');

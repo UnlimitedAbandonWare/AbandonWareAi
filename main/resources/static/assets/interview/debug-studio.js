@@ -320,7 +320,7 @@
       meta.setAttribute('content', 'noindex');
       doc.head.appendChild(meta);
     }
-    if (typeof doc.title === 'string' && doc.title.indexOf('DEBUG') !== 0) doc.title = 'DEBUG · 곁 RAG Studio';
+    if (typeof doc.title === 'string') doc.title = '디버깅 서버 · RAG Studio';
     var details = doc.querySelector('details.debug');
     if (details) details.open = true;
     var h1 = doc.querySelector('.intro h1');

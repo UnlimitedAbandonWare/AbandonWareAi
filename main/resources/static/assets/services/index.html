@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="AbandonWare AI의 LLM · RAG 서버, 스마트 안경 인터페이스, 다바크 음성 서비스를 한 곳에서 만나보세요.">
+  <meta name="color-scheme" content="dark">
+  <title>AbandonWare AI · 서비스 홈</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="status.js" defer></script>
+</head>
+<body id="top">
+  <a class="skip" href="#main">본문 바로가기</a>
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand" href="#top">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        AbandonWare<span class="brand-ai">AI</span>
+      </a>
+      <nav aria-label="홈페이지 메뉴">
+        <a href="#services">서비스</a>
+        <a href="#architecture">설계</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="shell" tabindex="-1">
+    <section class="hero" aria-labelledby="hero-title">
+      <img class="hero-art" src="service-hero.webp" width="1440" height="960" alt="" fetchpriority="high">
+      <div class="hero-copy">
+        <p class="hero-kicker">Dynamic RAG Orchestration Platform</p>
+        <h1 id="hero-title">질문에서,<br><span>화면과 음성까지.</span></h1>
+        <p class="hero-description">직접 만든 LLM · RAG 서버와 스마트 안경 인터페이스, 음성 서비스를 한곳에서 살펴보세요.</p>
+        <a class="hero-link" href="#services">서비스 둘러보기 <span aria-hidden="true">↓</span></a>
+      </div>
+    </section>
+
+    <section id="services" class="services" aria-labelledby="services-title">
+      <div class="section-heading">
+        <div>
+          <h2 id="services-title">서비스</h2>
+          <p>접속 확인은 각 서비스의 웹 화면 응답을 기준으로 합니다.</p>
+        </div>
+        <div id="check-controls" hidden>
+          <button type="button" id="check-services" class="check-button">웹 접속 확인 <span aria-hidden="true">↻</span></button>
+          <p id="check-summary" class="sr-only" role="status"></p>
+        </div>
+      </div>
+
+      <div class="service-grid" id="service-grid">
+        <article class="service-card rag">
+          <div class="card-top">
+            <span class="service-icon icon-rag" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="service-status" data-service-status data-state="idle" hidden>확인 전</span>
+          </div>
+          <h3>LLM · RAG</h3>
+          <p class="service-name">Dynamic RAG 서버</p>
+          <p class="service-description">질문에 맞는 검색 경로를 고르고, 문서 후보를 다시 정렬해 답변에 필요한 근거를 구성합니다.</p>
+          <div class="card-actions">
+            <a class="service-entry" data-service-entry href="/chat">채팅 열기 <span aria-hidden="true">↗</span></a>
+          </div>
+        </article>
+
+        <article class="service-card meta">
+          <div class="card-top">
+            <span class="service-icon icon-meta" aria-hidden="true"><i></i><i></i></span>
+            <span class="service-status" data-service-status data-state="idle" hidden>확인 전</span>
+          </div>
+          <h3>Meta Ray-Ban Display</h3>
+          <p class="service-name">AWX Lens</p>
+          <p class="service-description">안경에 보낼 답변을 600×600 컬러 화면에서 미리 보고, 표시 방식과 글자 크기를 조정합니다.</p>
+          <div class="card-actions">
+            <a class="service-entry" data-service-entry href="/assets/display/index.html">AWX Lens 열기 <span aria-hidden="true">↗</span></a>
+            <a class="secondary-link" href="/assets/display/meta/index.html">수신 화면 <span aria-hidden="true">↗</span></a>
+          </div>
+        </article>
+
+        <article class="service-card g2">
+          <div class="card-top">
+            <span class="service-icon icon-g2" aria-hidden="true"><i></i><i></i></span>
+            <span class="service-status" data-service-status data-state="idle" hidden>확인 전</span>
+          </div>
+          <h3>Even Realities G2</h3>
+          <p class="service-name">G2 질문 · 연결</p>
+          <p class="service-description">브라우저에서 한국어로 질문하고, Even 앱에서 사용할 AI 에이전트 등록을 준비합니다.</p>
+          <div class="card-actions">
+            <a class="service-entry" data-service-entry href="/assets/g2-hub/index.html?hangul=bitmap">G2 질문 열기 <span aria-hidden="true">↗</span></a>
+            <a class="secondary-link" href="/assets/g2-display/index.html?mode=browser">가상 렌즈 · 대화 기록 <span aria-hidden="true">↗</span></a>
+            <a class="secondary-link" href="https://abandonwareai.kro.kr/assets/g2-connect/index.html" referrerpolicy="no-referrer">공식 연결 설정 <span aria-hidden="true">↗</span></a>
+          </div>
+        </article>
+
+        <article class="service-card dabark">
+          <div class="card-top">
+            <span class="service-icon icon-voice" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+            <span class="service-status" data-service-status data-state="idle" hidden>확인 전</span>
+          </div>
+          <h3>다바크 <span lang="en">Dabark</span></h3>
+          <p class="service-name">음성 대화</p>
+          <p class="service-description">마이크로 말하거나 글로 질문하고, 받은 답변을 브라우저 음성으로 듣습니다.</p>
+          <div class="card-actions">
+            <a class="service-entry" data-service-entry href="/assets/dabark/index.html">음성 화면 열기 <span aria-hidden="true">↗</span></a>
+            <a class="secondary-link" href="https://abandonwareai.kro.kr/assets/dabark/index.html" referrerpolicy="no-referrer">공식 음성 대화 <span aria-hidden="true">↗</span></a>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <section id="architecture" class="architecture" aria-labelledby="architecture-title">
+      <h2 id="architecture-title">검색 근거에서 답변까지</h2>
+      <div>
+        <p>Java · Spring 기반 서버에서 질문을 처리합니다. 검색과 재랭킹으로 고른 근거는 PromptBuilder에서 모델에 전달할 문맥으로 조립합니다.</p>
+        <p>이 서버를 웹 채팅, 안경용 화면, 브라우저 음성 대화에 맞춰 연결했습니다.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="shell site-footer">
+    <span>AbandonWare AI</span>
+    <a href="#top">맨 위로 <span aria-hidden="true">↑</span></a>
+  </footer>
+</body>
+</html>

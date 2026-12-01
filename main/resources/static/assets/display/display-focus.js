@@ -81,6 +81,31 @@
     const keepalive=options.target==='fold';
     let closeTimer=null,terminalKey='',terminalVisible=false,dismissedActivation='',lastDiagnostic='',scopeEndedActive=false;
     let fallbackStatus=options.fallbackStatus||null;
+    // 폴드 보드는 끝난 턴을 "Q: 질문 / A: 답변" 줄로 오래된 순서대로 보관한다(최신이 아래).
+    // 렌즈 경로·영수증 계약은 그대로 두고, 생략 없는 스크롤 로그로만 페이지한다.
+    const turns=[];
+    let turnsEl=null,shownTurnId='',shownText='';
+    function turnLimit(){const value=current?.presentation?.conversationTurns;return Number.isSafeInteger(value)?Math.max(1,Math.min(10,value)):3;}
+    function renderTurns(){
+      if(options.target!=='fold')return;
+      const anchor=options.question||options.answer,parent=anchor?.parentNode||anchor?.parentElement||(typeof options.panel?.insertBefore==='function'?options.panel:null);
+      if(!turnsEl){
+        if(!turns.length||!doc?.createElement||typeof parent?.insertBefore!=='function')return;
+        turnsEl=doc.createElement('div');turnsEl.className='nova-focus-turns';
+        if(turnsEl.style){turnsEl.style.whiteSpace='pre-wrap';turnsEl.style.overflowWrap='anywhere';turnsEl.style.color='#a8adb3';turnsEl.style.fontSize='16px';turnsEl.style.lineHeight='1.45';}
+        try{parent.insertBefore(turnsEl,anchor);}catch{turnsEl=null;return;}
+      }
+      turnsEl.textContent=turns.slice(-turnLimit()).map(turn=>'Q: '+turn.q+'\nA: '+turn.a).join('\n\n');
+      turnsEl.hidden=!turns.length;
+    }
+    function archiveTurn(prev){
+      if(options.target!=='fold'||!prev?.turnId)return;
+      const q=(prev.questionText||'').trim(),a=shownTurnId===prev.turnId?shownText:'';
+      if(!q&&!a)return;
+      turns.push({q,a});while(turns.length>10)turns.shift();
+      renderTurns();
+    }
+    function clearTurns(){turns.length=0;renderTurns();}
     const waitingReasons={output_lost:'출력 연결을 기다립니다.',producer_reclaimed:'기기를 다시 연결하고 있습니다.',presentation_unconfirmed:'마지막 답변을 유지하며 표시 확인을 기다립니다.',idle_timeout:'다음 질문을 기다립니다.',wake_no_question:'질문을 말씀해 주세요.',input_unconfirmed:'발화를 확정하지 못했습니다. 다시 말씀해 주세요.',generation_timeout:'답변 요청 시간이 끝났습니다. 다시 질문해 주세요.',focus_next_question_full:'대기 질문이 가득 찼습니다. 답변 뒤 다시 말씀해 주세요.',focus_question_already_queued:'이미 접수된 질문은 대기 순서대로 처리합니다.'};
     function reasonText(code){
       const label=options.reasonText?.(code);
@@ -115,7 +140,7 @@
     }
     function dismiss(){
       clearQuestion();rawPartialKeys.clear();proseKeys.clear();
-      renderFallback(null);dismissedActivation=current?.activationId||'';scopeEndedActive=false;cancelClose();clearGrounding();flow.accept(null);clearReceipts();
+      renderFallback(null);dismissedActivation=current?.activationId||'';scopeEndedActive=false;cancelClose();clearGrounding();flow.accept(null);clearReceipts();clearTurns();
       if(panel)panel.hidden=true;
     }
     function contractError(){
@@ -214,7 +239,7 @@
     function reset(){
       clearQuestion();rawPartialKeys.clear();
       scopeEndedActive=scopeEndedActive||!!current?.active&&dismissedActivation!==current.activationId;
-      renderFallback(null);cancelClose();clearGrounding();clearReceipts();flow.dispose();flow=makeFlow();
+      renderFallback(null);cancelClose();clearGrounding();clearReceipts();clearTurns();flow.dispose();flow=makeFlow();
       current=null;server='';version=-1;terminalKey='';dismissedActivation='';lastDiagnostic='';awaitingFresh=true;
       if(panel)panel.hidden=true;if(options.draft)options.draft.textContent='';if(options.status)options.status.textContent='';
     }
@@ -251,6 +276,7 @@
       const block=doc.createElement('div'),text=doc.createElement('div');text.textContent=body||NO_BODY;
       block.append(text);options.answer.replaceChildren(block);options.answer.style.overflow='auto';
       groundedHost=block;groundedKey=key;groundedHasBody=!!body;
+      shownTurnId=next.turnId;shownText=body;
       if(body)groundingReceipts(next);return true;
     }
     function groundingReceipts(next){
@@ -276,13 +302,16 @@
       if(next&&retiredScopes.has(scopeKey(next)))return !!current?.active;
       if(next&&current&&scopeKey(next)!==scopeKey(current)){
         retiredScopes.add(scopeKey(current));if(retiredScopes.size>32)retiredScopes.delete(retiredScopes.values().next().value);
+        clearTurns();
       }
       if(next){server=next.serverInstanceId;version=next.stateVersion;}
       if(keepalive&&!next?.active&&!next?.reason&&terminalKey){current=next||current;if(panel)panel.hidden=!terminalVisible;return false;}
       const wasActive=!!current?.active||scopeEndedActive;if(next)scopeEndedActive=false;
       if(!sameOutput(current,next))clearReceipts();
       if(reconnected){stopReceiptRetry();receiptDelay=500;for(const entry of receipts.values())if(!entry.done)entry.attempts=0;}
-      current=next;renderFallback(next);
+      const previous=current;current=next;renderFallback(next);
+      const newTurn=previous&&next&&scopeKey(previous)===scopeKey(next)&&previous.turnId!==next.turnId;
+      if(newTurn)archiveTurn(previous);
       if(options.target==='lens'){
         const quiet=!!next?.active&&connected&&['ANSWER_READY','PRESENTING','WAITING'].includes(next.phase)&&!!next.answerText&&(!next.reason||(next.phase==='WAITING'&&next.reason==='idle_timeout'))&&!next.failedQuestionText&&!next.hasMoreOnFold&&!next.answerTruncated;
         for(const el of [options.status,options.question,options.draft])if(el)el.hidden=quiet;
@@ -305,7 +334,16 @@
       if(panel)panel.hidden=!next?.active||!connected;
       if(!next?.active){clearQuestion();clearGrounding();flow.accept(null);clearReceipts();return false;}
       if(options.status)options.status.textContent='노바 · '+(LABELS[next.phase]||'대화 중')+(next.grounding?' · 검색 근거':next.hasMoreOnFold?' · 긴 응답 일부 표시':'');
-      if(options.question){paintFitted(options.question,next.questionText,false);options.question.dataset&&(options.question.dataset.turnId=next.turnId);}
+      if(options.question){
+        if(keepalive){
+          // 폴드 질문 줄은 max-height+overflow:auto라 잘리지 않게 원문을 두고 스크롤로 읽는다.
+          if(options.question.textContent!==(next.questionText||''))options.question.scrollTop=0;
+          options.question.textContent=next.questionText||'';
+        }else paintFitted(options.question,next.questionText,false);
+        options.question.dataset&&(options.question.dataset.turnId=next.turnId);
+      }
+      // A new turn anchors the board's latest position; identical polls never rewind user scroll.
+      if(newTurn&&options.target==='fold'&&typeof options.question?.scrollIntoView==='function')options.question.scrollIntoView({block:'start'});
       if(options.draft){paintFitted(options.draft,options.question?next.draftText:next.draftText||next.questionText,true);options.draft.scrollTop=options.draft.scrollHeight;}
       if(next.reason&&options.status){
         const code=reasonCode(next.reason);options.status.textContent+=' · '+(Object.prototype.hasOwnProperty.call(waitingReasons,code)?waitingReasons[code]:reasonText(code));
@@ -327,12 +365,13 @@
         if(shown===false)return missingBody(true);
         if(!shown)return missingBody();
         if(!flow.restore(shown)&&!flow.accept(shown)){clearQuestion();return contractError();}
+        if(shown.answerText){shownTurnId=next.turnId;shownText=Flow.publicText(shown.answerText,next.answerComplete!==false);}
       }catch{return contractError();}
       flow.pause(paused||!!doc?.hidden);void flush();return true;
     }
     function visibility(){if(doc?.hidden){awaitingFresh=true;stopReceiptRetry();flow.pause();}else if(!awaitingFresh)flow.pause(paused);}
     function togglePause(){paused=!paused;flow.pause(paused||awaitingFresh||!!doc?.hidden);return paused;}
-    function dispose(){disposed=true;clearQuestion();rawPartialKeys.clear();renderFallback(null);cancelClose();clearGrounding();clearReceipts();flow.dispose();if(panel)panel.hidden=true;}
+    function dispose(){disposed=true;clearQuestion();rawPartialKeys.clear();renderFallback(null);cancelClose();clearGrounding();clearReceipts();clearTurns();turnsEl?.remove?.();turnsEl=null;flow.dispose();if(panel)panel.hidden=true;}
     return {update,visibility,togglePause,replay:()=>flow.replay(),dismiss,reset,dispose,isActive:()=>!!current?.active&&dismissedActivation!==current.activationId||terminalVisible};
   }
   function receiptSender(host=globalThis){

@@ -5,8 +5,8 @@
 <title>AWX · Fold6 수음</title><link rel="manifest" href="manifest.webmanifest"><link rel="icon" type="image/png" href="favicon.png"><link rel="stylesheet" href="styles.css?v=watch-cam-20261012">
 <script>if(/[?&]cam=watch\b/.test(location.search)){const m=document.querySelector('link[rel="manifest"]');if(m)m.href='manifest-watch.webmanifest';}</script>
 <script src="display-lens.js?v=sha8-4d09d25d" defer></script>
-<script src="display-core.js?v=sha8-9e449a1d" defer></script><script src="display-conversate.js?v=sha8-d8b58db1" defer></script><script src="display-voice.js?v=sha8-52bcfc24" defer></script><script src="../../js/vendor/chat/marked-18.0.14.min.js?v=sha8-21568877" defer></script>
-<script src="display-focus-flow.js?v=sha8-694d7f40" defer></script><script src="display-focus.js?v=sha8-c13cbc1b" defer></script><script src="display-compat.js?v=sha8-aba0de48" defer></script><script src="display-snapshot.js?v=sha8-77397b14" defer></script><script src="display-focus-controls.js?v=sha8-76397b36" defer></script><script src="display-input-arbiter.js?v=sha8-a4f3aee9" defer></script><script src="display-remote-input.js?v=sha8-3c83db5d" defer></script><script src="display-remote-r1.js?v=sha8-ec072463" defer></script><script src="../g2-display/g2-auth-qr.js?v=sha8-6487ea28" defer></script><script src="display-g2-qr.js?v=sha8-747878db" defer></script><script src="app.js?v=sha8-fb24e045" defer></script>
+<script src="display-core.js?v=sha8-9e449a1d" defer></script><script src="display-conversate.js?v=sha8-fbaf8bd6" defer></script><script src="display-voice.js?v=sha8-52bcfc24" defer></script><script src="../../js/vendor/chat/marked-18.0.14.min.js?v=sha8-21568877" defer></script>
+<script src="display-focus-flow.js?v=sha8-694d7f40" defer></script><script src="display-focus.js?v=sha8-c13cbc1b" defer></script><script src="display-compat.js?v=sha8-aba0de48" defer></script><script src="display-snapshot.js?v=sha8-77397b14" defer></script><script src="display-focus-controls.js?v=sha8-76397b36" defer></script><script src="display-input-arbiter.js?v=sha8-7679b9b9" defer></script><script src="display-remote-input.js?v=sha8-3c83db5d" defer></script><script src="display-remote-r1.js?v=sha8-92284fa8" defer></script><script src="../g2-display/g2-auth-qr.js?v=sha8-6487ea28" defer></script><script src="display-g2-qr.js?v=sha8-747878db" defer></script><script src="app.js?v=sha8-fb24e045" defer></script>
 <style>
 #app.transcription { display:block; height:auto; max-height:none; min-height:100dvh; }
 #app > * { margin-bottom:16px; }
@@ -39,10 +39,12 @@
 #nova-settings-form > .lens-grid { max-width:none; grid-template-columns:minmax(0,1fr) minmax(0,1fr); }
 #nf-camera-alias-new { scroll-margin-top:160px; }
 #lens-display > .lens-grid > p, #ld-hint-font-reset { grid-column:1 / -1; }
-#ld-preset { width:96px; }
+#lens-display > .lens-grid { max-width:none; grid-template-columns:minmax(0,1fr) auto; }
+#ld-preset, #lens-display label[for="ld-preset"] { grid-column:1 / -1; }
+#ld-preset { width:100%; min-width:0; }
 </style></head><body data-fold6-test>
 <main id="app" class="transcription" aria-label="한국어 실시간 전사">
-<header><h1>AWX Lens <span>LIVE</span></h1><span id="connection" role="status">서버 연결 중</span></header>
+<header><h1>AWX Lens <span>Meta Ray-Ban Display · LIVE</span></h1><span id="connection" role="status">서버 연결 중</span></header>
 <div id="phone-controls" hidden><button id="microphone" class="focusable" type="button" aria-pressed="false">폴드6 수음 시작</button>
 <button id="finish" class="focusable" type="button" hidden disabled>마지막 전사 받고 중지</button>
 <p id="microphone-status" class="hint" role="status">시작을 누르기 전에는 수음하지 않습니다.</p>
@@ -67,6 +69,14 @@
 <a id="add-lens" class="focusable" hidden>Meta AI에 전사 화면 등록</a>
 <a id="display-url" class="focusable" href="meta/index.html" target="_blank" rel="noopener noreferrer">Meta 수신 화면을 브라우저로 확인</a>
 <p id="lens-link-note" class="hint">처음에는 안경 연결 주소를 만들어 Meta AI에 등록하세요.</p>
+
+<p id="display-surface-role-note" class="hint">이 화면은 수음·제어용입니다. 안경에는 Meta 안경 전용 수신 화면을 등록하세요. 브라우저 미리보기는 실제 안경 표시 확인이 아닙니다.</p>
+<details id="other-glasses-connection">
+<summary class="focusable" tabindex="0">다른 안경의 기존 답변 연결(선택)</summary>
+<h2>Even Realities G2</h2>
+<p class="hint">새 G2 대화는 전용 홈페이지에서 시작하세요. Meta 화면의 질문이나 연결 주소는 자동으로 옮기지 않습니다.</p>
+<a id="g2-dedicated-home" class="focusable" href="../g2-connect/index.html" rel="noreferrer">G2 전용 홈페이지 열기</a>
+<p class="hint">아래는 현재 세션의 기존 답변을 G2에서 보는 호환 기능입니다. 새 G2 대화와는 별개입니다.</p>
 <button id="g2-qr-open" class="focusable" type="button" disabled>G2 연결 QR 표시</button>
 <p id="g2-qr-status" class="hint" role="status">현재 세션에서 사용할 수 있는 기존 연결 주소가 필요합니다.</p>
 <section id="g2-qr-panel" hidden aria-label="G2 연결 QR">
@@ -75,7 +85,7 @@
 <p class="hint">QR에는 기존 답변 접근 권한이 들어 있습니다. 공유하지 말고 스캔 뒤 닫아 주세요.</p>
 <button id="g2-qr-close" class="focusable" type="button">QR 닫기</button>
 </section>
-<p id="display-surface-role-note" class="hint">이 화면은 수음·제어용입니다. 안경에는 Meta 안경 전용 수신 화면을 등록하세요. 브라우저 미리보기는 실제 안경 표시 확인이 아닙니다.</p>
+</details>
 <details id="lens-preview"><summary class="focusable" tabindex="0">안경 화면 브라우저 미리보기(디버그)</summary>
 <p class="hint">저장된 Meta 수신 화면을 브라우저에서 확인합니다.</p>
 <label class="hint" for="lens-preview-address">저장된 주소가 없으면 안경 연결 주소 또는 토큰 붙여넣기</label>
@@ -95,7 +105,21 @@
 <p id="nova-snapshot-status" class="hint" role="status"></p>
 </section>
 <section id="nova-history" hidden aria-label="노바 처리 기록"><h2>노바 처리 기록</h2><p>질문·답변 원문은 저장하지 않습니다.</p><div id="nova-history-list"></div><button id="nova-history-older" class="focusable" type="button">이전 처리</button><button id="nova-history-close" class="focusable" type="button">기록 닫기</button></section>
-<details id="advanced-settings"><summary class="focusable" tabindex="0">연결·입력 설정</summary>
+<details id="lens-display" open><summary class="focusable" tabindex="0">일반 사용자 설정 · 안경 표시</summary>
+<p class="hint">Meta Ray-Ban Display · 600×600 컬러. 표시 프리셋과 글자 크기를 고를 수 있습니다.</p>
+<div class="lens-grid">
+<label for="ld-preset">표시 프리셋</label><select id="ld-preset" class="focusable"><option value="">직접 조정</option><option value="DEFAULT">기본 (26px · 전사 4줄 · 힌트 11줄)</option><option value="READ_EASY">읽기 편함 (30px · 8줄)</option><option value="DENSE">정보 많음 (22px · 힌트 13줄)</option></select>
+<label for="ld-cap-font">전사 글자(px)</label><input id="ld-cap-font" class="focusable" type="number" min="20" max="36" step="1" value="26">
+<label for="ld-hint-font">Focus 답변·힌트 글자 크기(px)</label><input id="ld-hint-font" class="focusable" type="number" min="20" max="36" step="1" value="26">
+<label for="ld-hint-font-range">Focus 답변·힌트 글자 크기 조절</label><input id="ld-hint-font-range" class="focusable" type="range" min="20" max="36" step="1" value="26">
+<p id="ld-font-preview" style="font-size:26px;line-height:1.25;overflow-wrap:anywhere">노바 답변 예문 · 노바 · é · 👨‍👩‍👧‍👦 · 3.5mg</p><button id="ld-hint-font-reset" class="focusable" type="button">답변·힌트 글자 기본값</button>
+<p class="hint">글자 크기는 분량과 독립이며 새 답변부터 적용합니다. 설정은 현재 서버에서 유지됩니다.</p>
+</div>
+<div class="actions"><button id="ld-preset-apply" class="focusable" type="button">프리셋 적용</button><button id="ld-apply" class="focusable" type="button">안경 표시 적용</button></div>
+<p id="ld-status" class="hint" role="status">글자 크기를 바꾼 뒤 안경 표시 적용을 누르세요. 프리셋 적용은 글자 크기와 표시 줄 수를 함께 바꿉니다.</p>
+</details>
+<details id="advanced-settings"><summary class="focusable" tabindex="0">개발자 설정 · 모델·입력·생성 주기</summary>
+<p class="hint">모델, 전사 엔진, 연결과 세부 표시를 조정합니다. 각 항목의 저장·적용 버튼으로 반영합니다.</p>
 <section id="auto-voice-settings" aria-label="자동 음성 시작 설정">
 <h2>자동 음성 시작</h2>
 <p>준비 후 등록 문구가 확정 전사에 포함되면 대화 힌트를 시작합니다. 준비 중에는 힌트를 생성하지 않습니다. 짧은 문구는 우연히 일치할 수 있습니다.</p>
@@ -179,7 +203,7 @@
 <span class="hint" style="grid-column:1/-1">끄면 카메라·Focus 모드 모두 사진을 찍지 않고 음성으로만 답변합니다.</span>
 <label for="nf-snapshot-enabled">Focus 질문에도 사진 포함</label><input id="nf-snapshot-enabled" class="focusable" type="checkbox">
 <span class="hint" style="grid-column:1/-1">노바 Focus 질문의 자동 촬영 설정입니다. 카메라 모드의 사진 자동 분석은 이 스위치와 별개이며, 아래 무음 대기를 함께 적용합니다.</span>
-<label for="nf-snapshot-source">촬영 장치</label><select id="nf-snapshot-source" class="focusable"><option value="FOLD_REAR">폴드 후면 카메라</option><option value="DUAL">폴드+워치 동시(최대 2장)</option><option value="META_GLASSES" disabled>Meta 안경 카메라(미지원)</option></select>
+<label for="nf-snapshot-source">촬영 장치</label><select id="nf-snapshot-source" class="focusable"><option value="FOLD_REAR" selected>폴드6 후면 카메라 (기본)</option><option value="DUAL">폴드+워치 동시(최대 2장)</option><option value="META_GLASSES" disabled>Meta 안경 카메라(미지원)</option></select>
 <span id="nf-camera-guide" class="hint" style="grid-column:1/-1">폴드 후면을 요청하지만 브라우저가 실제 메인 광각 1x 렌즈를 보장하지 않습니다. 시험 촬영으로 화각을 확인하세요. 자전거에서는 안전하게 정차 후 호출·촬영하고 화면을 확인하세요.</span>
 <label for="nf-snapshot-test">카메라 시험 촬영</label><button id="nf-snapshot-test" class="focusable" type="button">이 폴드에서만 확인 · AI 전송 안 함</button>
 <label for="nf-watch-camera">워치 카메라 모드</label><input id="nf-watch-camera" class="focusable" type="checkbox">
@@ -233,13 +257,8 @@
 <input id="segment-custom" class="focusable" type="number" min="5" max="60" value="10" aria-label="사용자 지정 전사 구간 초" hidden>
 <button id="segment-apply" class="focusable" type="button">구간 적용</button><p id="segment-status" class="hint">연속 수음 · 발화가 끝나면 힌트 처리</p>
 
-<details id="lens-display"><summary class="focusable" tabindex="0">안경 표시 설정</summary>
+<details id="lens-tuning"><summary class="focusable" tabindex="0">표시 세부 조정 · 줄 수·유지시간·생성 주기</summary>
 <div class="lens-grid">
-<label for="ld-cap-font">전사 글자(px)</label><input id="ld-cap-font" class="focusable" type="number" min="20" max="36" step="1" value="26">
-<label for="ld-hint-font">Focus 답변·힌트 글자 크기(px)</label><input id="ld-hint-font" class="focusable" type="number" min="20" max="36" step="1" value="26">
-<label for="ld-hint-font-range">Focus 답변·힌트 글자 크기 조절</label><input id="ld-hint-font-range" class="focusable" type="range" min="20" max="36" step="1" value="26">
-<p id="ld-font-preview" style="font-size:26px;line-height:1.25;overflow-wrap:anywhere">노바 답변 예문 · 노바 · é · 👨‍👩‍👧‍👦 · 3.5mg</p><button id="ld-hint-font-reset" class="focusable" type="button">답변·힌트 글자 기본값</button>
-<p>글자 크기는 분량과 독립이며 새 답변부터 적용합니다. 설정은 현재 서버에서 유지됩니다.</p>
 <label for="ld-cap-lines">전사 최대 줄</label><input id="ld-cap-lines" class="focusable" type="number" min="3" max="8" step="1" value="4">
 <label for="ld-cap-ttl">전사 유지(초 · 최신 내용부터 · 1~100)</label><input id="ld-cap-ttl" class="focusable" type="number" min="1" max="100" step="1" value="20">
 <label for="ld-hint-lines">힌트 페이지 줄</label><input id="ld-hint-lines" class="focusable" type="number" min="4" max="13" step="1" value="11">
@@ -249,10 +268,9 @@
 <label for="ld-cooldown">힌트 생성 쿨다운(초 · 1~120)</label><input id="ld-cooldown" class="focusable" type="number" min="1" max="120" step="1" value="10">
 <label for="ld-force">강제 힌트 주기(초 · 1~600)</label><input id="ld-force" class="focusable" type="number" min="1" max="600" step="1" value="180">
 <label for="ld-hint-chars">힌트 목표 길이(자)</label><input id="ld-hint-chars" class="focusable" type="number" min="240" max="1100" step="10" value="1000">
-<label for="ld-preset">표시 프리셋</label><select id="ld-preset" class="focusable"><option value="">직접 조정</option><option value="DEFAULT">기본 (26px · 전사 4줄 · 힌트 11줄)</option><option value="READ_EASY">읽기 편함 (30px · 8줄)</option><option value="DENSE">정보 많음 (22px · 힌트 13줄)</option></select>
 </div>
-<div class="actions"><button id="ld-preset-apply" class="focusable" type="button">프리셋 적용</button><button id="ld-apply" class="focusable" type="button">안경 표시 적용</button><button id="ld-reset" class="focusable" type="button">기본값 복원</button></div>
-<p id="ld-status" class="hint" role="status">전사는 항상 작은 회색 · 표시 유지·넘김과 생성 주기(조용시간/쿨다운/강제힌트)는 저장 후·재접속 후 실제로 바뀝니다. 강제 힌트 기본 180초를 줄이지 않습니다.</p>
+<div class="actions"><a class="focusable" href="#ld-apply">안경 표시 적용으로 이동</a><button id="ld-reset" class="focusable" type="button">표시·맥락 기본값 복원</button></div>
+<p class="hint">조정 후 일반 사용자 설정의 안경 표시 적용을 누르세요. 표시 유지·넘김과 생성 주기는 저장 후·재접속 후 실제로 바뀝니다. 강제 힌트 기본값은 180초입니다.</p>
 </details>
 <details id="hint-context"><summary class="focusable" tabindex="0">힌트 맥락 설정</summary>
 <div class="lens-grid">
@@ -266,9 +284,79 @@
 <p id="hc-status" class="hint" role="status">끄면 힌트가 이전 대화를 보지 않습니다. 전사 원문과 저장은 그대로 유지됩니다. 새 주제 시작은 수음과 세션을 멈추지 않습니다.</p>
 </details>
 </section>
+<details id="chatgpt-auth"><summary class="focusable" tabindex="0">ChatGPT 인증</summary>
+<p>답변 AI의 ChatGPT(OAuth) 연결 상태입니다. 인증 시작은 이 서버 컴퓨터의 소유자 화면에서만 열립니다.</p>
+<p id="cg-auth-status" role="status">상태 확인 중</p>
+<p id="cg-auth-detail" class="hint">자격증명·인증 유효성 미확인</p>
+<div class="actions"><button id="cg-auth-check" class="focusable" type="button">상태 확인</button><button id="cg-auth-start" class="focusable" type="button" disabled>ChatGPT 인증하기</button><button id="cg-auth-cancel" class="focusable" type="button" disabled>인증 취소</button></div>
+<p class="hint">토큰은 화면에 표시하지 않습니다. 인증하기 버튼은 서버 컴퓨터(127.0.0.1) 접속에서만 켜집니다.</p>
+</details>
 <section aria-label="배경 TXT"><label for="context-file">배경 TXT 읽기 (선택 · UTF-8, 최대 8,000자)</label><input id="context-file" class="focusable" type="file" accept=".txt,text/plain"><p id="context-status" class="hint" role="status">파일은 현재 세션의 힌트 배경으로만 사용합니다.</p><button id="clear-context" class="focusable" type="button">배경 지우기</button></section>
 <details id="device-debug" hidden><summary class="focusable" tabindex="0">개발자 상태</summary><pre id="debug-state" aria-live="off"></pre></details>
 <nav class="actions" aria-label="전사 제어"><button id="pair" class="focusable" type="button">휴대폰 연결</button><button id="phone-mode" class="focusable" type="button">휴대폰에서 수음</button></nav>
 <nav class="actions" aria-label="연결 제어"><button id="reconnect" class="focusable" type="button" hidden>다시 연결</button><button id="stop" class="focusable" type="button">수음 중지</button><button id="unlink" class="focusable" type="button" hidden>연결 해제</button></nav>
 
-<p class="hint">기본 전사는 중지할 때까지 이어집니다. 구간 시간을 선택하면 해당 간격으로 연결을 갱신합니다. 힌트를 켜면 확정 발화에 필요한 경우에만 짧은 힌트를 요청합니다.</p></details><noscript>실시간 전사에는 JavaScript가 필요합니다.</noscript></main></body></html>
+<p class="hint">기본 전사는 중지할 때까지 이어집니다. 구간 시간을 선택하면 해당 간격으로 연결을 갱신합니다. 힌트를 켜면 확정 발화에 필요한 경우에만 짧은 힌트를 요청합니다.</p></details><script>
+// ChatGPT OAuth 카드 — 기존 /api/chatgpt-oauth/recovery 계약 재사용. 토큰·URL 값은 렌더하지 않는다.
+(function(){
+'use strict';
+var $=function(id){return document.getElementById(id);};
+if(!$('chatgpt-auth'))return;
+var statusEl=$('cg-auth-status'),detailEl=$('cg-auth-detail');
+var checkBtn=$('cg-auth-check'),startBtn=$('cg-auth-start'),cancelBtn=$('cg-auth-cancel');
+var BASE='/api/chatgpt-oauth/recovery',OPS=BASE+'/operations';
+var operationId=null,busy=false,pollTimer=null;
+var PHASE={NO_OPERATION:'인증 작업 없음',UNAVAILABLE:'인증 실행기 미연결',WAITING_FOR_USER:'브라우저 인증 대기',CALLBACK_RECEIVED:'콜백 수신 · 저장 미확인',EXCHANGING:'인증 교환 중',CREDENTIALS_STORED:'자격증명 저장 확인',CANCELLED:'인증 취소됨',TIMED_OUT:'인증 시간 종료',CANCELLATION_UNKNOWN:'취소 완료 미확인',FAILED:'인증 실패'};
+function xsrf(){var m=document.cookie.match(/(?:^|;\s*)XSRF-TOKEN=([^;]+)/);return m?decodeURIComponent(m[1]):null;}
+function call(url,method,retry){
+  var headers={Accept:'application/json'};
+  if(method==='POST'){var t=xsrf();if(t)headers['X-XSRF-TOKEN']=t;}
+  return fetch(url,{method:method,credentials:'same-origin',cache:'no-store',headers:headers}).then(function(res){
+    // 첫 POST는 서버가 새 XSRF-TOKEN 쿠키를 심고 403을 반환할 수 있다 — 그 경우 한 번만 재시도.
+    if(res.status===403&&method==='POST'&&retry!==false&&xsrf())return call(url,method,false);
+    if(res.status===401||res.status===403)throw Object.assign(new Error('guard'),{status:res.status});
+    if(!res.ok)throw Object.assign(new Error('http'),{status:res.status});
+    return res.json();
+  });
+}
+function pending(s){return s&&['WAITING_FOR_USER','CALLBACK_RECEIVED','EXCHANGING','CANCELLATION_UNKNOWN'].indexOf(s.phase)>=0;}
+function badge(s){
+  if(!s||s.schemaVersion!=='awx.chatgpt-oauth.recovery-operation.v1')return '상태 미확인';
+  var c=s.connectionStatus||{};
+  if(s.phase==='CREDENTIALS_STORED'||c.accessState==='fresh')return '인증됨';
+  if(c.accessState==='refresh_due')return '인증 갱신 필요';
+  if(c.accessState==='expired')return '인증 만료 · 재인증 필요';
+  if(c.credentialState==='missing')return '인증 필요';
+  if(pending(s))return '인증 진행 중';
+  if(s.phase==='UNAVAILABLE')return '실행기 미연결';
+  return '상태 미확인';
+}
+function render(s){
+  if(s&&s.operationId)operationId=s.operationId;
+  statusEl.textContent='ChatGPT 연결 · '+badge(s);
+  detailEl.textContent=(s&&PHASE[s.phase])||'상태 확인을 눌러 주세요';
+  startBtn.disabled=busy||!(s&&s.canStart===true);
+  cancelBtn.disabled=busy||!(s&&s.canCancel===true);
+  if(pending(s)){if(!pollTimer)pollTimer=setInterval(refresh,5000);}
+  else if(pollTimer){clearInterval(pollTimer);pollTimer=null;}
+}
+function refresh(){
+  return call(operationId?OPS+'/'+operationId:BASE,'GET').then(render).catch(function(e){
+    statusEl.textContent='ChatGPT 연결 · '+((e&&(e.status===401||e.status===403))?'권한 없음 · 소유자 확인 필요':'상태 미확인');
+    startBtn.disabled=true;cancelBtn.disabled=true;
+  });
+}
+checkBtn.addEventListener('click',function(){busy=true;refresh().finally(function(){busy=false;});});
+startBtn.addEventListener('click',function(){
+  if(busy)return;busy=true;
+  call(BASE+'/start','POST').then(render).catch(function(e){
+    detailEl.textContent=(e&&e.status===403)?'인증 시작 권한 없음 · 서버 소유자만 가능':'인증 시작 불가 · 상태를 다시 확인하세요';
+  }).finally(function(){busy=false;});
+});
+cancelBtn.addEventListener('click',function(){
+  if(busy||!operationId)return;busy=true;
+  call(OPS+'/'+operationId+'/cancel','POST').then(render).catch(function(){}).finally(function(){busy=false;});
+});
+refresh();
+})();
+</script><noscript>실시간 전사에는 JavaScript가 필요합니다.</noscript></main></body></html>

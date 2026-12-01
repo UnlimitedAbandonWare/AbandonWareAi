@@ -47,7 +47,7 @@
     if(cp>=0x2E80&&cp<=0x9FFF)return ATLAS.cellW;
     return ATLAS.cellW>>1;                        // 반각(Latin 등)
   }
-  function textPx(s){let w=0;for(const ch of String(s))w+=advanceOf(ch.codePointAt(0));return w;}
+  function textPx(s){let w=0;for(const ch of String(s).normalize('NFC'))w+=advanceOf(ch.codePointAt(0));return w;}
 
   // ---- 줄 나눔: px 폭 기준 그리디 랩(+단어 내 강제 절단, 내용 손실 없음) ---------
   function layoutBitmap(text,opts){
@@ -55,7 +55,7 @@
     const maxW=o.width-2*o.padX;
     const lines=[];let cur='',curPx=0;
     const flush=function(){lines.push(cur);cur='';curPx=0;};
-    for(const ch of String(text==null?'':text)){
+    for(const ch of String(text==null?'':text).normalize('NFC')){
       if(ch==='\n'){flush();continue;}
       const adv=advanceOf(ch.codePointAt(0));
       if(adv===0)continue;

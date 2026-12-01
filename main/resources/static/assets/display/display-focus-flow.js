@@ -122,7 +122,7 @@
     const host=options.host||globalThis,element=options.element;
     const raf=options.requestFrame||host.requestAnimationFrame.bind(host),caf=options.cancelFrame||host.cancelAnimationFrame.bind(host);
     let cfg=settings(options.settings),frame=null,disposed=false,paused=false,previous=null,elapsed=0,credit=0,delayedFrame=false;
-    let key='',answerText='',answerComplete=true,units=[],index=0,lines=[''],doneAt=null,pendingDone=false,firstPending=false,firstSent=false,shift=null,sentenceScroll=null,mode='grapheme',identity=null;
+    let key='',answerText='',answerComplete=true,units=[],index=0,lines=[''],doneAt=null,pendingDone=false,firstPending=false,firstSent=false,shift=null,sentenceScroll=null,mode='grapheme',identity=null,clipped=[];
     const retired=new Set(),retiredScopes=new Set();let highestVersion=-1,server='',activation='',firstUsefulUnits=0,usefulPending=false,firstUsefulSent=false,restorePoint=null;
     const usefulBoundary=text=>{const end=text.match(/[.!?。！？](?=\s|$)/u);return segment(end?text.slice(0,end.index+1):text,options.Segmenter===undefined?Intl.Segmenter:options.Segmenter).units.length;};
     const emit=(event,extra={})=>{try{options.onEvent?.(event,{...identity,...extra});}catch{}};
@@ -141,12 +141,21 @@
       options.onPaint?.({...view(),opacity,offset});
     }
     // 렌즈 UI는 스크롤 입력에 의존하지 않는다 — 상자가 줄어든 뒤에도 마지막 줄이 조용히 잘리지 않게
-    // 넘치는 동안은 이미 지나간 맨 윗줄부터 즉시 내보낸다.
+    // 넘치는 동안은 이미 지나간 맨 윗줄부터 clipped 에 보관하고, 영역이 다시 커지면 최신 줄부터 되돌린다.
     function fitRows(){
       if(!element||!(element.clientHeight>0)||typeof element.scrollHeight!=='number')return;
       let dropped=false,guard=0;
-      while(element.scrollHeight>element.clientHeight&&element.children.length>1&&guard++<64){lines.shift();element.firstElementChild.remove();dropped=true;}
+      while(element.scrollHeight>element.clientHeight&&element.children.length>1&&!shift&&guard++<64){clipped.push(lines.shift());element.firstElementChild.remove();dropped=true;}
       if(dropped){shift=null;for(let i=0;i<element.children.length;i++)element.children[i].style.transform='translateY(0px)';}
+      guard=0;
+      // 실제 DOM에서 scrollHeight는 clientHeight 아래로 내려가지 않으므로 여유 폭을
+      // 미리 재지 않고 후보 행을 넣어 overflow를 측정한다. lineLimit 상한은 유지한다.
+      while(clipped.length&&lines.length<lineLimit()&&!shift&&element.scrollHeight<=element.clientHeight&&guard++<64){
+        const row=element.ownerDocument.createElement('div');row.style.whiteSpace='pre-wrap';row.style.overflowWrap='anywhere';row.style.minHeight='1.25em';row.textContent=clipped[clipped.length-1];
+        element.insertBefore(row,element.firstElementChild);
+        if(element.scrollHeight>element.clientHeight){row.remove();break;}
+        lines.unshift(clipped.pop());
+      }
     }
     function fits(text){
       if(options.fitsLine)return options.fitsLine(text);
@@ -155,7 +164,7 @@
       const old=row.textContent;row.textContent=text;const ok=row.scrollHeight<=lineHeight()+1;row.textContent=old;return ok;
     }
     function schedule(){if(frame===null&&!disposed&&!paused&&key&&(doneAt===null&&(index<units.length||firstPending||usefulPending||pendingDone||shift||sentenceScroll)||doneAt!==null&&cfg.autoFadeEnabled&&elapsed<doneAt+cfg.tailHoldMs+cfg.fadeMs))frame=raf(tick);}
-    function reset(){if(frame!==null)caf(frame);frame=null;previous=null;delayedFrame=false;elapsed=credit=0;answerText='';answerComplete=true;firstUsefulUnits=0;usefulPending=firstUsefulSent=false;units=[];index=0;lines=[''];doneAt=null;pendingDone=firstPending=firstSent=false;shift=sentenceScroll=null;}
+    function reset(){if(frame!==null)caf(frame);frame=null;previous=null;delayedFrame=false;elapsed=credit=0;answerText='';answerComplete=true;firstUsefulUnits=0;usefulPending=firstUsefulSent=false;units=[];index=0;lines=[''];doneAt=null;pendingDone=firstPending=firstSent=false;shift=sentenceScroll=null;clipped=[];}
     function retire(){if(key){retired.add(key);if(retired.size>32)retired.delete(retired.values().next().value);}}
     function append(unit){
       const last=lines.length-1;
@@ -187,7 +196,7 @@
         const ratio=Math.min(1,(elapsed-sentenceScroll.start)/sentenceScroll.duration);paint(1,Math.floor(ratio*sentenceScroll.offset/lineHeight())*lineHeight());
         if(ratio>=1){sentenceScroll=null;credit=0;}schedule();return;
       }
-      if(shift){const ratio=Math.min(1,(elapsed-shift.start)/200);paint(1,ratio*shift.height);if(ratio>=1){lines.shift();shift=null;paint();}schedule();return;}
+      if(shift){const ratio=Math.min(1,(elapsed-shift.start)/200);paint(1,ratio*shift.height);if(ratio>=1){clipped.push(lines.shift());shift=null;paint();}schedule();return;}
       if(pendingDone){pendingDone=false;doneAt=elapsed;emit('presentation_done',{mode});}
       if(doneAt!==null){
         const fade=cfg.autoFadeEnabled?Math.max(0,elapsed-doneAt-cfg.tailHoldMs)/cfg.fadeMs:0;

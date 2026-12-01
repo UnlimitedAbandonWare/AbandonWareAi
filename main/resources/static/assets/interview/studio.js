@@ -9,7 +9,7 @@
   function stage(name,state,detail){$('stage-'+name).dataset.state=state;$('detail-'+name).textContent=detail;}
   function status(value,state=''){$('run-status').textContent=value;$('run-status').dataset.state=state;}
   function fields(id,rows){const container=$(id);container.replaceChildren();for(const [name,value] of rows){const row=document.createElement('div'),dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=name;dd.textContent=value;row.append(dt,dd);container.append(row);}}
-  function inspect(result,metrics={}){
+  function inspect(result,metrics={},updateStages=true){
     const info=result?.inspection||{},p=info.pipeline||{},sources=result?.sources||[];
     $('source-count').textContent=String(sources.length);const list=$('evidence-list');list.replaceChildren();
     if(!sources.length){const empty=document.createElement('div');empty.className='inspector-empty';const title=document.createElement('b'),note=document.createElement('p');title.textContent=result?'첨부된 문서 근거가 없습니다':'근거를 기다리고 있습니다';note.textContent=result?'검색 성공이나 검색 실패를 출처 개수만으로 단정하지 않습니다.':'질문을 보내면 출처와 검색 점수를 확인할 수 있습니다.';empty.append(title,note);list.append(empty);}
@@ -22,18 +22,18 @@
     }
     fields('routing-values',[['사용된 모델',plain(info.model)],['모델 실행 경로',info.executionRoute==='local'?'로컬 (서버 보고)':info.executionRoute==='api'?'API (서버 보고)':'미관측'],['검색 경로',plain(p.route)],['실행 계획',plain(p.planId)],['RAG 사용',info.ragUsed===true?'서버 보고: 사용':info.ragUsed===false?'서버 보고: 미사용':'미관측'],['답변 모드',plain(info.answerMode)],['Failure class',plain(p.failureClass)],['Disabled reason',plain(p.disabledReason)],['Provider 호출 증거','미관측']]);
     fields('metric-values',[['브라우저 왕복',ms(metrics.roundTripMs)],['웹 검색 문서',plain(p.webCount)],['벡터 검색 문서',plain(p.vectorCount)],['최종 컨텍스트 문서',plain(p.finalContextCount)],['인용 커버리지',plain(p.citationCoverage)],['최종 점수 (sigmoid)',plain(p.finalSigmoid)],['검색 지연시간',ms(info.retrievalMs)],['LLM 지연시간',ms(info.llmMs)],['HTTP 상태',plain(metrics.httpStatus)]]);
-    if(result){
+    if(result&&updateStages){
       stage('input','done','선택한 응답의 질문');
       stage('retrieval',p.webCount!==null||p.vectorCount!==null?'done':'',`웹 ${plain(p.webCount)} · 벡터 ${plain(p.vectorCount)}`);
       stage('evidence',sources.length?'done':'',sources.length?`근거 문서 ${sources.length}개`:'첨부 근거 없음');
       stage('context',p.finalContextCount!==null?'done':'',p.finalContextCount!==null?`최종 컨텍스트 ${p.finalContextCount}개`:'조합 상세 미관측');
       stage('answer',result.held||result.fallback?'warning':'done',result.held?'검증된 근거 부족 · 답변 보류':result.fallback?'안전 대체 응답 수신':'응답 수신 · 호출 증거 별도');
       status(result.held?'답변 보류':result.fallback?'대체 응답':p.failureClass?'제약 있는 응답':'응답 수신',result.held||result.fallback||p.failureClass?'warning':'done');
-      $('snapshot-note').textContent='선택한 답변의 최종 집계입니다. 문서 점수는 검색 단계와 점수 출처에 따라 해석하세요.';
     }
+    if(result)$('snapshot-note').textContent='선택한 답변의 최종 집계입니다. 문서 점수는 검색 단계와 점수 출처에 따라 해석하세요.';
   }
   function updateLedger(state){const row=ledger.record(state);if(row)console.debug('[rag-studio]',row);const totals=ledger.snapshot();$('session-summary').textContent=`응답 ${totals.completedResponses} · fallback ${totals.fallbackResponses} · 보류 ${totals.heldResponses} · 오류 ${totals.failedRequests} · 결과 미확인 ${totals.unknownOutcomes}`;$('metric-log').textContent=totals.rows.length?JSON.stringify(totals,null,2):'아직 요청이 없습니다.';}
-  function addMessage(role,text){const article=document.createElement('article');article.className='message '+role;const label=document.createElement('div');label.className='message-label';const avatar=document.createElement('span');avatar.className='avatar';avatar.textContent=role==='user'?'나':'✳';const name=document.createElement('span');name.textContent=role==='user'?'질문':'곁 · RAG';label.append(avatar,name);const body=document.createElement('p');body.className='message-text';body.textContent=text;article.append(label,body);$('messages').append(article);return {article,body};}
+  function addMessage(role,text){const article=document.createElement('article');article.className='message '+role;const label=document.createElement('div');label.className='message-label';const avatar=document.createElement('span');avatar.className='avatar';avatar.textContent=role==='user'?'나':'✳';const name=document.createElement('span');name.textContent=role==='user'?'질문':'디버깅 서버 · RAG';label.append(avatar,name);const body=document.createElement('p');body.className='message-text';body.textContent=text;article.append(label,body);$('messages').append(article);return {article,body};}
   function render(state){
     if(!client)return;$('ask').disabled=!client.canSubmit();$('cancel').hidden=state.phase!=='LOADING';$('voice').disabled=!voice?.supported||state.phase==='LOADING';$('char-count').textContent=state.message.length.toLocaleString('ko-KR')+' / 2,000';document.querySelectorAll('[data-preset]').forEach(b=>b.disabled=state.phase==='LOADING');
     if(lastPhase===state.phase)return;lastPhase=state.phase;$('request-notice').hidden=true;
@@ -45,11 +45,11 @@
       inspect(null);status('처리 중');stage('input','done','질문 전송됨');stage('retrieval','pending','서버 최종 응답 대기');stage('evidence','','근거 대기');stage('context','','구성 정보 대기');stage('answer','','응답 대기');
       $('snapshot-note').textContent='처리 중입니다. 단계별 완료 시각은 현재 전송 방식에서 관측되지 않습니다.';announce('질문을 보냈습니다.');
     }else if(state.phase==='RESULT'){
-      const result=state.result;activeAnswer.body.textContent=result.answer;
-      const meta=document.createElement('div');meta.className='message-meta';meta.textContent=`${result.inspection.model||'모델 미관측'} · ${(state.metrics.roundTripMs/1000).toFixed(2)}초 왕복 · 근거 ${result.sources.length}개${result.fallback?' · 대체 응답':''}`;activeAnswer.article.append(meta);
-      const actions=document.createElement('div');actions.className='message-actions';const evidence=document.createElement('button');evidence.type='button';evidence.textContent='이 답변의 근거 보기 ↗';evidence.addEventListener('click',()=>{inspect(result,state.metrics);selectTab('evidence');});actions.append(evidence);
+      const result=state.result,metrics={...state.metrics};activeAnswer.body.textContent=result.answer;
+      const meta=document.createElement('div');meta.className='message-meta';meta.textContent=`${result.inspection.model||'모델 미관측'} · ${(metrics.roundTripMs/1000).toFixed(2)}초 왕복 · 근거 ${result.sources.length}개${result.fallback?' · 대체 응답':''}`;activeAnswer.article.append(meta);
+      const actions=document.createElement('div');actions.className='message-actions';const evidence=document.createElement('button');evidence.type='button';evidence.textContent='이 답변의 근거 보기 ↗';evidence.addEventListener('click',()=>{inspect(result,metrics,client.state.phase!=='LOADING');selectTab('evidence');});actions.append(evidence);
       const copy=document.createElement('button');copy.type='button';copy.textContent='답변 복사';copy.addEventListener('click',async()=>{try{await navigator.clipboard.writeText(result.answer);announce('답변을 복사했습니다.');}catch(_){announce('이 브라우저에서는 복사할 수 없습니다. 답변을 직접 선택해 주세요.');}});actions.append(copy);activeAnswer.article.append(actions);
-      inspect(result,state.metrics);
+      inspect(result,metrics);
       if(result.held||result.fallback){$('request-notice').hidden=false;$('request-notice').textContent=result.held?'서버가 근거 검증 조건에 따라 답변을 보류했습니다. 아래 안전·증거 상태를 확인하세요.':'서버의 대체 응답입니다. 실제 모델 생성이 확인된 답변으로 집계하지 않습니다.';}
       updateLedger(state);announce(result.held?'근거 검증이 필요해 답변이 보류됐습니다.':result.fallback?'대체 응답이 도착했습니다.':'서버 응답이 도착했습니다. 근거를 확인하세요.');
     }else if(state.phase==='ERROR'){

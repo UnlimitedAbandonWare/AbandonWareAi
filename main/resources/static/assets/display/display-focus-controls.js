@@ -52,6 +52,9 @@
     // 워치 카메라 모드 — 카메라가 하나뿐인 장치(회전 카메라 워치)에서 후면 검증 없이 한 장을 보낸다.
     // 프로필은 이 기기 localStorage에만 저장한다 — 서버 공유 설정에 넣으면 폰의 rear-strict가 깨진다.
     const camProfileKey='awx.display.camProfile';
+    // 촬영 장치 기본은 항상 폴드6 후면(FOLD_REAR). 저장값이 없거나 알 수 없는 값이면 기본으로 되돌린다.
+    const SNAP_SOURCE_VALUES=new Set(['FOLD_REAR','DUAL','META_GLASSES']);
+    const normSnapSource=v=>SNAP_SOURCE_VALUES.has(v)?v:'FOLD_REAR';
     let cameraProfile=host.DisplaySnapshot?.resolveCameraProfile?.({search:host.location?.search||'',read:key=>{try{return host.localStorage?.getItem?.(key)||null;}catch{return null;}}})||'rear-strict';
     const watchMode=cameraProfile==='single-any';
     let wakeLock=null,wakeLockState='off',watchClockTimer=null;
@@ -345,7 +348,7 @@
       for(const [key,id] of Object.entries(presentation)){const e=$(id);if(e.type==='checkbox')e.checked=!!value.settings.presentation[key];else e.value=key==='tailHoldMs'?value.settings.presentation[key]/1000:value.settings.presentation[key];}
       const snap=value.settings.snapshot||{enabled:false,source:'FOLD_REAR'};
       const snapEnabled=$('nf-snapshot-enabled'),snapSource=$('nf-snapshot-source'),camAllowed=$('nf-camera-allowed');
-      if(snapEnabled)snapEnabled.checked=!!snap.enabled;if(snapSource)snapSource.value=snap.source||'FOLD_REAR';
+      if(snapEnabled)snapEnabled.checked=!!snap.enabled;if(snapSource)snapSource.value=normSnapSource(snap.source);
       if(camAllowed)camAllowed.checked=snap.cameraAllowed!==false;
       const selection=value.settings.answerSelection||{mode:'AUTO',modelId:''},routing=selection.routing||{executionTarget:'AUTO',fallbackAllowed:false,allowedFallbackIds:[]};
       if($('nf-answer-model')){const selections={'nf-answer-model':selection.mode==='FIXED'?selection.modelId:''};
@@ -440,7 +443,7 @@
     function cancelCaptureJobs({preserveMode=false}={}){
       if(!preserveMode)sessionCameraMode=false;snapshotEpoch++;
       for(const job of captureJobs.values()){job.cancelled=true;try{job.abort?.abort();}catch{}}
-      captureJobs.clear();snapshotter?.stop?.();if(snapshotNotice)clearSnapshotNotice();
+      captureJobs.clear();snapshotter?.stop?.();clearSnapshotNotice();
       const preview=$('nf-snapshot-preview');if(preview){preview.hidden=true;preview.removeAttribute('src');}
     }
     function cancelGesture(){gestureEpoch++;gestureJob?.abort?.();gestureJob=null;}
@@ -536,13 +539,13 @@
     }
     /** 질문별 claim→새 프레임→결과 보고. 명시적 카메라 모드에서만 스트림을 유지한다. */
     async function startSnapshotJob(command,focus){
-      snapshotNotice=null;
+      clearSnapshotNotice();
       const mySource=cameraProfile==='single-any'?'watch':'phone';
       const dual=Array.isArray(command.sources)&&command.sources.length>1;
       const job={requestId:command.requestId,captureId:command.captureId,source:command.source,cancelled:false,capturing:false,uploadAttempts:0,abort:new AbortController()};
       captureJobs.set(command.captureId,job);
       const epoch=scopeEpoch,status=$('nova-snapshot-status'),deadline=Date.now()+Math.max(0,command.expiresInMs||0);
-      const say=t=>{if(status)status.textContent=t;if(t&&watchBar)watchBar.shot.textContent=t;};
+      const say=t=>{if(status)status.textContent=t;if(watchBar)watchBar.shot.textContent=t;};
       // 취소·OFF·생산자 교체·폐기는 남은 단계를 모두 무효화한다.
       const stale=()=>job.cancelled||cameraLocalBlocked||(snapshotLocalBlocked&&command.trigger!=='camera_wake'&&!sessionCameraMode)||epoch!==scopeEpoch||disposed;
       if(status?.dataset)for(const key of ['snapshotUploadMs','snapshotAccepted','snapshotDuplicate','snapshotUploadAttempt'])delete status.dataset[key];
@@ -621,7 +624,7 @@
         if(['GENERAL','INTERVIEW','CUSTOM'].includes($('nf-answer-preset')?.value))settings.answerPreset=$('nf-answer-preset').value;
       for(const [key,id] of Object.entries(presentation)){const e=$(id);settings.presentation[key]=e.type==='checkbox'?e.checked:Number(e.value)*(key==='tailHoldMs'?1000:1);}
         // cameraAllowed=false는 사진 호출어·자동 촬영·시험 촬영 모두를 막는다. 구 페이지는 필드를 보내지 않아 서버 저장값을 유지한다.
-        if(snapEnabled)settings.snapshot={enabled:wantEnabled,source:(snapSource&&snapSource.value)||'FOLD_REAR',cameraAllowed:$('nf-camera-allowed')?$('nf-camera-allowed').checked:null};
+        if(snapEnabled)settings.snapshot={enabled:wantEnabled,source:normSnapSource(snapSource&&snapSource.value),cameraAllowed:$('nf-camera-allowed')?$('nf-camera-allowed').checked:null};
         if(snapEnabled&&settings.snapshot.source!==prev.source)cancelCaptureJobs();
         if($('nf-answer-model')){
           const model=$('nf-answer-model').value;
@@ -667,6 +670,8 @@
       }catch(error){
         if(disposed||scopeEpoch!==saveEpoch)return;
         notice(error);
+        // CAS 충돌 — 다른 기기(렌즈 모드 저장 포함)가 먼저 버전을 올렸다. 그대로 두면 이후 저장이 전부 같은 낡은 CAS로 실패하므로 서버 기준을 다시 읽는다. 미저장 편집은 그대로 둔다.
+        if(error?.message==='focus_settings_conflict'){settingsAttempts=0;void loadSettings();}
         // 서버 저장 실패 시에도 로컬 OFF는 유지한다 — 사용자의 OFF 의도가 우선이다.
         if(turningAutoOff){snapshotLocalBlocked=true;$('nf-status').textContent='이 기기의 촬영은 중지했습니다. 서버 설정 저장은 실패했습니다.';}
       }finally{settingsBusy=false;$('nf-save').disabled=disposed||!stored||!settingsOwnedReady;}
@@ -803,7 +808,7 @@
         &&state.focus?.cameraMode!==false&&!document.hidden
         &&(sessionCameraMode||cameraWake||(!snapshotLocalBlocked&&(stored==null||stored.settings?.snapshot?.enabled!==false)))
         &&!cameraLocalBlocked&&(stored?.settings?.snapshot?.cameraAllowed!==false)
-        &&!captureJobs.has(command.captureId)&&claimOpen)void startSnapshotJob(command,state.focus);
+        &&!captureJobs.has(command.captureId)&&captureJobs.size===0&&claimOpen)void startSnapshotJob(command,state.focus);
       // 안경 손짓 선택은 seq로 중복 실행을 막는다 — 서버가 TTL 안에서 같은 pick을 반복해 내려준다.
       const gesture=state.focus?.gesture,pickSeq=gesture?.seq;
       if(!owned||gesture?.enabled!==true)cancelGesture();

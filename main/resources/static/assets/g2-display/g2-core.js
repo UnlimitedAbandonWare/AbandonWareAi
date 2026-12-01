@@ -126,16 +126,17 @@
     var maxLines = G2_LAYOUT.maxLinesPerPage;
     var pageBudget = (Number.isInteger(budget) && budget > 0) ? budget : G2_LAYOUT.pageCharBudget;
 
-    var pages = [], buf = '', bufLen = 0, lineLen = 0, rows = 1, cols = 0;
+    var pages = [], buf = '', bufLen = 0, lineLen = 0, rows = 1, cols = 0, cr = false;
 
     // 클러스터를 (rows, cols, lineLen) 상태에 적용하는 시뮬레이터
     function apply(cps, st) {
       for (var i = 0; i < cps.length; i++) {
         var ch = cps[i];
+        if (ch === '\n' && st.cr) { st.cr = false; st.line = 0; continue; } // CRLF = 행 1개
         if (ch === '\r' || ch === '\n') {
-          st.rows++; st.cols = 0;
-          if (ch === '\n') st.line = 0; else st.line++;
+          st.rows++; st.cols = 0; st.line = 0; st.cr = (ch === '\r');
         } else {
+          st.cr = false;
           var w = _widthUnits(ch.codePointAt(0));
           if (st.cols + w > maxUnits) { st.rows++; st.cols = 0; }
           st.cols += w;
@@ -148,16 +149,16 @@
     var clusters = graphemes(text);
     for (var i = 0; i < clusters.length; i++) {
       var g = clusters[i];
-      var cps = Array.from(g);
-      var probe = apply(cps, { rows: rows, cols: cols, line: lineLen });
+      var cps = g.length === 1 ? [g] : Array.from(g);
+      var probe = apply(cps, { rows: rows, cols: cols, line: lineLen, cr: cr });
       if (buf !== '' &&
           (bufLen + cps.length > pageBudget || probe.line > maxUnits || probe.rows > maxLines)) {
         pages.push(buf);
         buf = ''; bufLen = 0; lineLen = 0; rows = 1; cols = 0;
-        probe = apply(cps, { rows: 1, cols: 0, line: 0 });
+        probe = apply(cps, { rows: 1, cols: 0, line: 0, cr: cr });
       }
       buf += g; bufLen += cps.length;
-      rows = probe.rows; cols = probe.cols; lineLen = probe.line;
+      rows = probe.rows; cols = probe.cols; lineLen = probe.line; cr = probe.cr;
     }
     if (buf !== '') pages.push(buf);
     return pages;
@@ -199,6 +200,7 @@
     var budgetMs = Number.isFinite(deps.budgetMs) ? deps.budgetMs : G2_CLIENT_BUDGET_MS;
     var deadlineMs = budgetMs +
       (Number.isFinite(deps.deadlineMarginMs) ? deps.deadlineMarginMs : G2_DEADLINE_MARGIN_MS);
+    var projectResult = deps.projectResult || projectResponse;
 
     var client = {
       state: {
@@ -215,6 +217,7 @@
     var inflight = false;
     var epoch = 0;
     var timerId = null;
+    var cancelRequest = null;
 
     client.setMessage = function (m) {
       message = typeof m === 'string' ? m : String(m === undefined || m === null ? '' : m);
@@ -223,6 +226,8 @@
     client.newConversation = function () {
       epoch++;
       if (timerId !== null) { clearTimer(timerId); timerId = null; }
+      if (cancelRequest) cancelRequest();
+      cancelRequest = null;
       inflight = false;
       submittedMessage = null;
       client.state.phase = 'IDLE';
@@ -235,7 +240,7 @@
     client.submit = function () {
       if (inflight) return Promise.resolve();           // 진행 중 중복 전송 금지
       if (message.trim() === '') return Promise.resolve(); // 빈 질문은 전송 없음
-      if (submittedMessage === message) return Promise.resolve(); // 동일 본문 재전송 금지
+      if (!deps.allowRepeatedMessages && submittedMessage === message) return Promise.resolve();
 
       var myEpoch = ++epoch;
       var payload = { message: message, sessionId: client.state.sessionId, inputType: 'text' };
@@ -246,12 +251,21 @@
 
       return new Promise(function (resolve) {
         var done = false;
+        var controller = typeof AbortController === 'function' ? new AbortController() : null;
         function finish() {
           if (done) return;
           done = true;
-          if (timerId !== null) { clearTimer(timerId); timerId = null; }
-          inflight = false;
+          // A replaced request still settles, but no longer owns shared resources.
+          if (epoch === myEpoch) {
+            if (timerId !== null) { clearTimer(timerId); timerId = null; }
+            inflight = false;
+            cancelRequest = null;
+          }
           resolve();
+        }
+        function abortRequest() {
+          if (controller) controller.abort();
+          finish();
         }
         function stale() { return epoch !== myEpoch || client.state.phase !== 'LOADING'; }
         function fail(code, extra) {
@@ -262,9 +276,10 @@
           client.state.error = err;
         }
 
+        cancelRequest = abortRequest;
         timerId = setTimer(function () {
           fail('outcome-unknown'); // deadline 초과 — 재전송 없이 실패 확정
-          finish();
+          abortRequest();
         }, deadlineMs);
 
         var req;
@@ -272,6 +287,7 @@
           req = fetchImpl(endpoint, {
             method: 'POST',
             credentials: 'same-origin',
+            signal: controller ? controller.signal : undefined,
             headers: {
               'Content-Type': 'application/json',
               'X-Budget-Ms': String(budgetMs),
@@ -289,6 +305,16 @@
           if (!res || !res.ok) {
             var status = res ? res.status : 0;
             var extra = null;
+            // The local preview bridge can allow another explicit submit.
+            if ((status === 409 || status >= 500) && res.headers && typeof res.headers.get === 'function') {
+              var recovery = res.headers.get('X-Awx-G2-Recovery');
+              if (status === 409 && recovery === 'reset-session') {
+                client.state.sessionId = null;
+                submittedMessage = null;
+              } else if (recovery === 'retry') {
+                submittedMessage = null;
+              }
+            }
             if (status === 429 && res.headers && typeof res.headers.get === 'function') {
               var ra = Number(res.headers.get('Retry-After'));
               if (Number.isFinite(ra)) extra = { retryAfterSeconds: ra };
@@ -299,7 +325,7 @@
           res.json().then(function (bodyJson) {
             if (stale()) return finish();
             try {
-              var projected = projectResponse(bodyJson); // 실패 시 폐쇄 오류
+              var projected = projectResult(bodyJson); // 실패 시 폐쇄 오류
               client.state.result = projected;
               client.state.sessionId = projected.sessionId;
               client.state.metrics.requestId =
@@ -315,8 +341,8 @@
             fail('response-invalid'); // ok 응답인데 JSON이 아님 — 원문 노출 없이 실패
             finish();
           });
-        }, function () {
-          fail('outcome-unknown'); // 전송 오류 — 서버 도달 여부 불명, 재시도 금지
+        }, function (error) {
+          fail(deps.requestError ? deps.requestError(error) : 'outcome-unknown');
           finish();
         });
       });

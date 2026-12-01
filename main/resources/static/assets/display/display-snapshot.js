@@ -46,7 +46,7 @@
       job.abort(new Error('cancelled'));
     }
     async function captureOnce(options={}){
-      if(current&&!current.done)return {ok:false,error:'capture_busy'};
+      if(current&&!current.done&&!current.cancelled)return {ok:false,error:'capture_busy'};
       if(!envNav?.mediaDevices?.getUserMedia||!envDoc)return {ok:false,error:'getusermedia_not_supported'};
       // 남은 서버 마감을 넘겨 재부여하지 않는다. 예산이 없으면 카메라를 열지 않는다.
       const timeoutMs=Math.max(0,Math.min(options.timeoutMs??12000,30000));
@@ -63,13 +63,16 @@
       const job=newJob();current=job;
       const guard=work=>Promise.race([work,job.aborted]);
       const timer=(ms,code)=>{const id=setTimer(()=>job.abort(new Error(code)),ms);job.timers.add(id);return id;};
-      let stream=null,video=null,stage='request';
+      let stream=null,video=null,stage='request',rearIdealRetry=false,reusedStream=false;
       const began=tick(),metrics={cameraReadyMs:null,frameReadyMs:null,resizeMs:null,blackCheckMs:null,encodeMs:null,reencodeMs:null,cameraHeldMs:null};
       const progress=next=>{stage=next;try{options.onState?.({stage:next,elapsedMs:elapsed(began,tick())});}catch{}};progress('request');
       try{
         const streamKey=cameraProfile+':'+facingMode;
         if(retained&&(!cameraMode||retained.key!==streamKey||retained.stream.getVideoTracks?.()[0]?.readyState==='ended'))releaseRetained();
-        if(cameraMode&&retained){stream=retained.stream;video=retained.video;retained=null;job.stream=stream;}
+        if(cameraMode&&retained){
+          ({stream,video,rearIdealRetry}=retained);
+          retained=null;job.stream=stream;reusedStream=true;
+        }
         if(!stream){
         const grantId=timer(Math.max(0,deadline-Date.now()),'camera_request_timeout');
         try{
@@ -99,6 +102,7 @@
           // deviceId 직접 열기가 사라진 장치로 실패하면 facingMode ideal로 한 번만 재시도한다.
           if((exact||(cameraProfile==='single-any'&&singleDeviceId))&&retriable&&!job.cancelled&&!job.done){
             if(Date.now()>=deadline)throw new Error('camera_request_timeout');
+            rearIdealRetry=exact;
             request=envNav.mediaDevices.getUserMedia({video:cameraProfile==='single-any'?{facingMode:{ideal:facingMode},width:{ideal:1280},height:{ideal:1280}}:{facingMode:{ideal:facingMode}},audio:false});
             request.then(late=>{if(job.cancelled||job.done||current!==job)stopTracks(late);else job.stream=late;}).catch(()=>{});
             stream=await guard(request);
@@ -112,10 +116,15 @@
         if(job.cancelled)return {ok:false,error:'cancelled'};
         const track=stream.getVideoTracks?.()[0];
         if(!track)return {ok:false,error:'camera_no_video_track'};
-        if(track.readyState==='ended')return {ok:false,error:'camera_unavailable'};
+        const usableTrack=()=>track.readyState!=='ended'&&track.muted!==true&&track.enabled!==false;
+        // A fresh source may unmute during the existing bounded first-frame wait.
+        if(track.readyState==='ended'||track.enabled===false||(reusedStream&&track.muted===true))return {ok:false,error:'camera_unavailable'};
         const reported=track.getSettings?.().facingMode;
         // single-any는 방향 보고가 없거나 'user'여도 진행한다 — 진단값만 결과에 남긴다.
-        if(cameraProfile!=='single-any'&&facingMode==='environment'&&reported&&reported!=='environment')return {ok:false,error:'camera_rear_unverified',reportedFacing:reported};
+        if(cameraProfile==='rear-strict'&&facingMode==='environment'
+          &&(rearIdealRetry||reported)&&reported!=='environment'){
+          return {ok:false,error:'camera_rear_unverified',reportedFacing:reported??null};
+        }
         video=video||envDoc.createElement('video');
         video.muted=true;video.playsInline=true;video.srcObject=stream;
         const frameId=timer(Math.min(5000,Math.max(0,deadline-Date.now())),'camera_frame_timeout');
@@ -128,6 +137,7 @@
           })());
         }finally{clearTimer(frameId);job.timers.delete(frameId);}
         if(job.cancelled)return {ok:false,error:'cancelled'};
+        if(!usableTrack())return {ok:false,error:'camera_unavailable'};
         const framed=tick();metrics.frameReadyMs=elapsed(opened,framed);progress('frame_ready');
         const w=video.videoWidth,h=video.videoHeight;
         if(!(w>0&&h>0))return {ok:false,error:'camera_frame_invalid'};
@@ -166,6 +176,7 @@
           }));}
           finally{clearTimer(nextId);job.timers.delete(nextId);clearTimer(pollId);job.timers.delete(pollId);if(callbackId!==undefined)video.cancelVideoFrameCallback?.(callbackId);}
           if(job.cancelled)return {ok:false,error:'cancelled'};
+          if(!usableTrack())return {ok:false,error:'camera_unavailable'};
           ctx.drawImage(video,0,0,cw,ch);
         }
         const dataUrl=canvas.toDataURL(mimeType,options.quality??0.8);
@@ -199,7 +210,7 @@
         }
         metrics.encodedChars=result.base64.length;metrics.decodedBytes=result.bytes;progress('encoded');
         if(cameraMode&&!job.cancelled){
-          retained={stream,video,key:streamKey};stream=null;video=null;job.stream=null;
+          retained={stream,video,key:streamKey,rearIdealRetry};stream=null;video=null;job.stream=null;
           result.metrics=metrics;progress('retained');
         }else{
           stopTracks(stream);stream=null;job.stream=null;
@@ -211,23 +222,28 @@
         return {ok:false,error:code,stage};
       }finally{
         if(stream)stopTracks(stream);
-        if(job.stream)stopTracks(job.stream);
+        if(job.stream&&job.stream!==stream)stopTracks(job.stream);
         if(video)video.srcObject=null;
         for(const id of job.timers)clearTimer(id);
         job.timers.clear();job.done=true;
         if(current===job)current=null;
       }
     }
-    return {captureOnce,setCameraMode,stop,get busy(){return current!=null&&!current.done;}};
+    return {captureOnce,setCameraMode,stop,get busy(){return current!=null&&!current.done&&!current.cancelled;}};
   }
   // 카메라 프로필 결정 — URL ?cam=이 최우선, 그 다음 localStorage 'awx.display.camProfile',
-  // 둘 다 없으면 'rear-strict'. 자동 감지는 여기서 적용하지 않고 watchCameraLikely로 추천만 한다.
+  // 둘 다 없으면 'rear-strict'(폴드6 후면). 자동 감지는 여기서 적용하지 않고 watchCameraLikely로 추천만 한다.
+  // 명시적 워치 선택만 single-any로 본다. 폴드 계열 별칭·알 수 없는 값·미설정·읽기 실패는
+  // 전부 폴드6 후면 기본으로 수렴한다 — 자동 감지나 저장값이 폰을 워치로 무단 전향시키지 않는다.
+  const WATCH_PROFILE_KEYS=new Set(['watch','single-any','watch-cam','watchcam']);
+  const FOLD_PROFILE_KEYS=new Set(['phone','rear','rear-strict','fold','fold6','fold-rear','fold6-rear','fold-rear-strict','phone-rear','galaxy-fold','zfold','zfold6']);
   function resolveCameraProfile({search,read}={}){
     const viaUrl=(/[?&]cam=([a-z0-9-]+)/i.exec(String(search||''))||[])[1]?.toLowerCase()||'';
-    if(viaUrl==='watch'||viaUrl==='single-any')return 'single-any';
-    if(viaUrl==='phone'||viaUrl==='rear'||viaUrl==='rear-strict')return 'rear-strict';
-    const stored=String((typeof read==='function'?read('awx.display.camProfile'):'')||'').toLowerCase();
-    if(stored==='watch'||stored==='single-any')return 'single-any';
+    if(WATCH_PROFILE_KEYS.has(viaUrl))return 'single-any';
+    if(FOLD_PROFILE_KEYS.has(viaUrl))return 'rear-strict';
+    let stored='';
+    try{stored=String((typeof read==='function'?read('awx.display.camProfile'):'')||'').toLowerCase();}catch{stored='';}
+    if(WATCH_PROFILE_KEYS.has(stored))return 'single-any';
     return 'rear-strict';
   }
   // 자동 감지 추천 조건: 화면 짧은 변 600px 이하 + videoinput이 정확히 1개. 결과는 추천 표시에만 쓴다.

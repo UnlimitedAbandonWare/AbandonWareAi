@@ -74,8 +74,8 @@
     function apply(v){
       if(!v||typeof v.serverId!=='string'||!Number.isSafeInteger(v.eventId)||v.eventId<1||!Number.isSafeInteger(v.generation)||!Number.isFinite(v.sentAt)||typeof v.enabled!=='boolean'||v.processing!=null&&typeof v.processing!=='boolean')throw Error('display_contract');
       for(const [value,max] of [[v.caption,v.caption?.rolling===true?16385:2048],[v.hint,LENS_HINT_CHARS_MAX]])if(value!=null&&(typeof value.text!=='string'||Array.from(value.text).length>max||!Number.isFinite(value.expiresAt)))throw Error('display_contract');
-      if(v.display!=null){const next=normDisplay(v.display);if(JSON.stringify(next)!==JSON.stringify(state.display)){state.display=next;diagnostic('display_applied',{...next});}}
       if(state.serverId===v.serverId&&(v.generation<state.generation||v.eventId<state.eventId))return;
+      if(v.display!=null){const next=normDisplay(v.display);if(JSON.stringify(next)!==JSON.stringify(state.display)){state.display=next;diagnostic('display_applied',{...next});}}
       if(state.serverId!==v.serverId||state.generation!==v.generation||!v.enabled){clearTimer(hintExpiry);state.hint='';shownHintKey='';retiredHintKeys.clear();}
       state.serverId=v.serverId;state.eventId=v.eventId;state.generation=v.generation;state.enabled=v.enabled;state.producerConnected=v.producerConnected===true;state.pending=v.processing===true;
       state.caption=v.enabled&&v.caption?.expiresAt>v.sentAt?v.caption.text:'';
@@ -83,8 +83,8 @@
       if(state.display.autoVoiceTrigger?.modeEnabled){
         const grant=v.autoVoiceTrigger||{},remaining=Math.min(grant.activationValidUntil||0,grant.hintDisplayValidUntil||0)-v.sentAt;
         state.autoVoiceTrigger=grant;
-        const withdraw=()=>{if(shownHintKey)retiredHintKeys.add(shownHintKey);clearTimer(hintExpiry);state.hint='';notify();};
-        clearTimer(autoExpiry);if(grant.state!=='ACTIVE'||!state.display.autoVoiceTrigger.hintsEnabled||remaining<=0||!v.hint)withdraw();else autoExpiry=setTimer(withdraw,Math.min(5000,remaining));
+        const withdraw=(publish=true)=>{if(shownHintKey)retiredHintKeys.add(shownHintKey);clearTimer(hintExpiry);state.hint='';if(publish)notify();};
+        clearTimer(autoExpiry);if(grant.state!=='ACTIVE'||!state.display.autoVoiceTrigger.hintsEnabled||remaining<=0||!v.hint)withdraw(false);else autoExpiry=setTimer(withdraw,Math.min(5000,remaining));
         if(grant.state!=='ACTIVE'||remaining<=0||!state.display.autoVoiceTrigger.hintsEnabled)v={...v,hint:null};
       }
       if(v.enabled&&v.hint?.expiresAt>v.sentAt){const key=v.hint.requestId||String(v.hint.expiresAt);if(!retiredHintKeys.has(key)&&key!==shownHintKey){if(shownHintKey)retiredHintKeys.add(shownHintKey);shownHintKey=key;clearTimer(hintExpiry);state.hint=v.hint.text;hintExpiry=setTimer(()=>{state.hint='';notify();},Math.min(state.display.hintTtlMs,Math.max(0,v.hint.expiresAt-v.sentAt)));}}
@@ -105,7 +105,7 @@
     const setTimer=options.setTimer||setTimeout,clearTimer=options.clearTimer||clearTimeout;
     const valid=/^[a-f0-9]{64}$/.test(options.token||'');
     const state={connection:valid?'CONNECTING':'DISCONNECTED',conversation:'',conversationExpiresAt:0,hint:'',hintId:'',hintFirstShownAt:0,hintExpiresAt:0,errorCode:valid?'':options.token?'lens_link_invalid':'lens_link_missing',action:valid?'':'reconnect_from_phone',display:{...DISPLAY_DEFAULTS},focus:null,pending:false};
-    let active=false,disposed=false,terminal=!valid,inflight=false,pollGeneration=0,timer,hintTimer,captionTimer,autoLeaseTimer,cancelRequest,retry=1000,retryNotBefore=0,lastHintKey='',captionKey='',suppressedCaptionKey='',captionShownAt=0;
+    let active=false,disposed=false,terminal=!valid,inflight=false,pollGeneration=0,timer,hintTimer,captionTimer,autoLeaseTimer,cancelRequest,retry=1000,retryNotBefore=0,lastHintKey='',captionKey='',captionShownAt=0;
     const retiredHintKeys=new Set();
     let hintServerCap=Infinity;
     const nowFn=typeof options.now==='function'?options.now:()=>Date.now();
@@ -159,19 +159,33 @@
       try{return await Promise.race([work,cancelled,new Promise((_,reject)=>{timeout=setTimer(()=>{controller?.abort();xhr?.abort();reject(Error('timeout'));},4000);})]);}
       finally{clearTimer(timeout);if(cancelRequest===cancel)cancelRequest=null;}
     }
-    // A hint keeps an idle window that restarts on each new utterance (default
-    // 20s, configurable); the server expiry stays the authoritative ceiling so
-    // a configured TTL never outlives the delivered card. A retired hintId may
-    // be shown again only when the server re-sends it with a new utterance.
+    // A hint owns its TTL from first show (default 20s, configurable); the
+    // server expiry stays the authoritative ceiling so a configured TTL never
+    // outlives the delivered card. New utterances never extend a live hint and
+    // never revive a retired hintId — expired or replaced hints stay hidden.
     function hintKeyOf(value){const id=typeof value.hintId==='string'?value.hintId:'';return id?'id:'+id:'text:'+value.hint;}
     function retireHint(key){if(key){retiredHintKeys.add(key);if(retiredHintKeys.size>32)retiredHintKeys.delete(retiredHintKeys.values().next().value);}}
     function expireHint(){if(nowFn()>=state.hintExpiresAt){const held=state.hintExpiresAt-state.hintFirstShownAt;retireHint(lastHintKey);lastHintKey='';state.hint='';state.hintId='';state.hintExpiresAt=0;hintServerCap=Infinity;diagnostic('hint_expired',{heldMs:held,ttlMs:state.display.hintTtlMs,at:nowFn()});notify();}}
     function applyHint(value){
-      const text=typeof value.hint==='string'?value.hint:'';if(!text.trim())return;
+      const text=typeof value.hint==='string'?value.hint:'';
+      // 서버가 카드를 거둘 때(hint:'' + hintId:null + hintExpiresAt:0) 표시 중 힌트도
+      // 즉시 내리고 TTL 타이머를 취소 — 빈 큐는 onChange가 페이지·전사 예산을 복구한다.
+      if(!text.trim()){if(state.hint||lastHintKey){lastHintKey='';state.hint='';state.hintId='';state.hintFirstShownAt=0;state.hintExpiresAt=0;hintServerCap=Infinity;clearTimer(hintTimer);diagnostic('hint_withdrawn',{at:nowFn()});}return;}
       const key=hintKeyOf(value),now=nowFn(),serverCap=value.hintExpiresAt>0?value.hintExpiresAt:Infinity;
+      if(key===lastHintKey){
+        // 같은 카드 재수신: 첫 표시 앵커·TTL 유지, 더 짧은 서버 마감만 즉시 적용 —
+        // 이미 지난 서버 마감은 카드를 지금 내린다. 더 늦은 마감은 TTL을 늘리지 않는다.
+        const cap=Math.min(hintServerCap,serverCap);
+        if(cap<state.hintExpiresAt){
+          hintServerCap=cap;state.hintExpiresAt=Math.min(state.hintFirstShownAt+state.display.hintTtlMs,cap);
+          clearTimer(hintTimer);if(state.hintExpiresAt<=now){expireHint();return;}
+          hintTimer=setTimer(expireHint,Math.max(1,state.hintExpiresAt-now));
+        }
+        if(!state.display.autoVoiceTrigger?.modeEnabled&&state.hintExpiresAt>now)state.hint=text;
+        return;
+      }
       if(serverCap<=now)return;
       if(retiredHintKeys.has(key)){diagnostic('hint_suppressed',{});return;}
-      if(key===lastHintKey){if(!state.display.autoVoiceTrigger?.modeEnabled&&state.hintExpiresAt>now)state.hint=text;return;}
       retireHint(lastHintKey);lastHintKey=key;
       state.hint=text;state.hintId=typeof value.hintId==='string'?value.hintId:'';
       state.hintFirstShownAt=now;
@@ -182,13 +196,12 @@
     // 교체한다. 동일 캡션 재폴링은 hold를 연장하지 않고, 만료 도래는 지움 없이 진단만 남긴다.
     function expireConversation(){if(nowFn()>=state.conversationExpiresAt){const held=state.conversationExpiresAt-captionShownAt;diagnostic('transcript_hold_elapsed',{heldMs:held,ttlMs:state.display.transcriptTtlMs,at:nowFn()});}}
     function applyConversation(value){
-      const text=typeof value.conversation==='string'?value.conversation:'';if(!text.trim()){suppressedCaptionKey='';return;}
+      const text=typeof value.conversation==='string'?value.conversation:'';if(!text.trim())return;
       const cap=Number.isFinite(value.conversationExpiresAt)&&value.conversationExpiresAt>0?value.conversationExpiresAt:Infinity;
       const key='text:'+text+'@'+(cap===Infinity?'open':cap),now=nowFn();
       if(cap<=now)return;
       if(key===captionKey)return;
-      suppressedCaptionKey='';captionKey=key;captionShownAt=now;state.conversation=text;
-      retiredHintKeys.clear();if(state.hint){state.hintExpiresAt=Math.min(now+state.display.hintTtlMs,hintServerCap);clearTimer(hintTimer);hintTimer=setTimer(expireHint,Math.max(1,state.hintExpiresAt-now));}
+      captionKey=key;captionShownAt=now;state.conversation=text;
       state.conversationExpiresAt=Math.min(now+state.display.transcriptTtlMs,cap);
       clearTimer(captionTimer);captionTimer=setTimer(expireConversation,Math.max(1,state.conversationExpiresAt-now));
       diagnostic('transcript_shown',{chars:Array.from(text).length,ttlMs:state.conversationExpiresAt-now,at:now});
@@ -210,8 +223,8 @@
         if(auto?.modeEnabled){
           const grant=value.autoVoiceTrigger||{},until=Math.min(grant.activationValidUntil||0,grant.hintDisplayValidUntil||0);
           clearTimer(autoLeaseTimer);
-          const withdraw=()=>{retireHint(lastHintKey);lastHintKey='';state.hint='';state.hintId='';clearTimer(hintTimer);notify();};
-          if(!auto.hintsEnabled||grant.state!=='ACTIVE'||until<=nowFn()||!value.hint.trim())withdraw();
+          const withdraw=(publish=true)=>{retireHint(lastHintKey);lastHintKey='';state.hint='';state.hintId='';clearTimer(hintTimer);if(publish)notify();};
+          if(!auto.hintsEnabled||grant.state!=='ACTIVE'||until<=nowFn()||!value.hint.trim())withdraw(false);
           else {applyHint(value);autoLeaseTimer=setTimer(withdraw,Math.max(1,until-nowFn()));}
           state.autoVoiceTrigger=grant;
         }else applyHint(value);
@@ -227,7 +240,7 @@
         state.errorCode=error.status===404?'lens_link_expired':error.status===403?'lens_link_denied':error.message==='contract'||error instanceof SyntaxError?'contract':error.message==='unsupported'?'unsupported':error.message==='timeout'||error.name==='AbortError'?'timeout':error.status?'http_'+error.status:'network';
         state.action=terminal?'reconnect_from_phone':'retrying';
         // 종료 링크(403/404)는 유지 전사·힌트·포커스를 지워 종료 안내만 남긴다 — 재연결·타임아웃은 그대로 유지.
-        if(terminal){active=false;state.conversation='';state.conversationExpiresAt=0;state.hint='';state.hintId='';state.hintFirstShownAt=0;state.hintExpiresAt=0;state.focus=null;captionKey='';suppressedCaptionKey='';captionShownAt=0;lastHintKey='';hintServerCap=Infinity;clearTimer(captionTimer);clearTimer(hintTimer);clearTimer(autoLeaseTimer);}else{retry=Math.min(30000,retry*2);retryNotBefore=nowFn()+(error.retryAfterMs||0);}notify();
+        if(terminal){active=false;state.conversation='';state.conversationExpiresAt=0;state.hint='';state.hintId='';state.hintFirstShownAt=0;state.hintExpiresAt=0;state.focus=null;captionKey='';captionShownAt=0;lastHintKey='';hintServerCap=Infinity;clearTimer(captionTimer);clearTimer(hintTimer);clearTimer(autoLeaseTimer);}else{retry=Math.min(30000,retry*2);retryNotBefore=nowFn()+(error.retryAfterMs||0);}notify();
       }finally{if(stamp===pollGeneration){inflight=false;if(active&&!disposed&&!terminal)timer=setTimer(poll,Math.min(2147483647,Math.max(retry,retryNotBefore-nowFn())));}}
     }
     function start(){if(active||disposed||terminal)return;active=true;void poll();}
@@ -285,8 +298,8 @@
   function fitCaption(el,text,maxLines){
     const raw=String(text||'').replace(/\s+/g,' ').trim();
     if(!el)return raw;
-    if(!raw){el.textContent='';return '';}
-    el.textContent=raw;
+    if(!raw){if(el.textContent!=='')el.textContent='';return '';}
+    if(el.textContent!==raw)el.textContent=raw;
     const cs=typeof getComputedStyle==='function'?getComputedStyle(el):null;
     let lh=cs?parseFloat(cs.lineHeight):NaN;
     if(!Number.isFinite(lh)||lh<=0)lh=((cs?parseFloat(cs.fontSize):NaN)||26)*1.25;
@@ -438,7 +451,11 @@
     const status=document.getElementById('status');
     const diagnostic=options.preview===true?()=>{}:(event,data)=>{window.AwxDisplayBoot?.note(event,data);try{console.debug('[lens]'+event,JSON.stringify(data||{}));}catch{}};
     const focus=window.NovaFocus&&document.getElementById('nova-focus')?window.NovaFocus.createProjection({host:window,document,target:'lens',panel:document.getElementById('nova-focus'),status:document.getElementById('nova-status'),draft:document.getElementById('nova-draft'),question:document.getElementById('nova-question'),answer:document.getElementById('nova-answer'),receipt:options.preview===true?()=>{}:window.NovaFocus.receiptSender(window),diagnostic}):null;
+    let mountDisposed=false;
+    let lastAutoPageMs=null;
     let hintRenderKey='',lastCueText='',hintPages=[],hintPage=0,hintPageTimer=null,lastState=null,lastSplitBand=0,lastSplitFont=0,hintAnchor=null,ringClosePending="";
+    // Repaint caches: identical inputs skip DOM writes and forced reflows.
+    let lastVarsKey='',lastFitText=null,lastFitLines=-1,lastFitFont=-1,lastFitW=-1,lastFitH=-1,lastHintRaw=null,lastLexer=null,cachedCue='';
     // Current capability/page memory only: no server history API or persistent storage.
     let historyRows=[],historyShown=[],historyIndex=0,historyMode='closed',historyPages=[],historyPage=0,historySeq=0;
     const historyPanel=document.createElement('section'),historyTitle=document.createElement('p'),historyList=document.createElement('div'),historyAnswer=document.createElement('p'),historyStatus=document.createElement('p');
@@ -448,7 +465,7 @@
     Object.assign(historyTitle.style,{fontSize:'22px',margin:'0 0 12px'});Object.assign(historyAnswer.style,{margin:'0',whiteSpace:'pre-wrap',maxHeight:'calc(100% - 84px)',overflow:'hidden'});
     Object.assign(historyStatus.style,{fontSize:'18px',margin:'12px 0 0',color:'#a8adb3'});historyPanel.appendChild(historyTitle);historyPanel.appendChild(historyList);historyPanel.appendChild(historyAnswer);historyPanel.appendChild(historyStatus);stage?.appendChild(historyPanel);
     function rememberLensAnswer(value){
-      const text=formatCue(value.text);if(!text)return;
+      const lex=!!window.marked?.lexer,text=value.text===lastHintRaw&&lex===lastLexer?cachedCue:(lastLexer=lex,cachedCue=formatCue(lastHintRaw=value.text));if(!text)return;
       const key=value.id?'id:'+value.id:'text:'+text,row=historyRows.find(r=>r.key===key);
       if(row)row.text=text;else historyRows.push({key,id:value.id||'local-'+(++historySeq),text});
       while(historyRows.length>40||historyRows.length>1&&historyRows.reduce((n,r)=>n+r.text.length,0)>64000)historyRows.shift();
@@ -472,7 +489,7 @@
     }
     function readLensHistory(index,expectedRow=historyShown[index]){
       // A queued DOM selection belongs to its original open Conversate snapshot.
-      if(historyMode!=='list'||document.hidden||!['CONNECTED','RECONNECTING'].includes(lastState?.connection)
+      if(mountDisposed||historyMode!=='list'||document.hidden||!['CONNECTED','RECONNECTING'].includes(lastState?.connection)
         ||lastState?.focus?.active||lastState?.focus?.luna?.active||focus?.isActive()||lunaCtl?.active?.())return;
       const row=historyShown[index];if(!row||row!==expectedRow)return;
       historyIndex=index;historyMode='body';historyPage=0;historyPanel.dataset.historyId=row.id;
@@ -500,15 +517,16 @@
     }
     function paint(){
       const state=lastState||{},c=cfg();
-      if(stage)for(const [k,v] of [['--cap-font',c.transcriptFontPx],['--hint-font',c.hintFontPx],['--cap-lines',c.transcriptMaxLines],['--hint-lines',hintBand()]])stage.style.setProperty(k,v+(k.endsWith('font')?'px':''));
+      if(stage){const hb=hintBand(),vars=c.transcriptFontPx+'/'+c.hintFontPx+'/'+c.transcriptMaxLines+'/'+hb;
+        if(vars!==lastVarsKey){lastVarsKey=vars;stage.style.setProperty('--cap-font',c.transcriptFontPx+'px');stage.style.setProperty('--hint-font',c.hintFontPx+'px');stage.style.setProperty('--cap-lines',c.transcriptMaxLines);stage.style.setProperty('--hint-lines',hb);}}
       const focused=focus?.update(state.focus,state.connection==='CONNECTED')===true;
-      if(focused){if(hint)hint.hidden=true;if(transcript)transcript.hidden=true;if(status){status.hidden=state.connection==='CONNECTED'&&!state.errorCode;status.textContent=status.hidden?'':statusLine(state);}lunaCtl?.hide();return;}
-      if(lunaCtl?.active()===true){if(hint)hint.hidden=true;if(transcript)transcript.hidden=true;if(status){const line=state.errorCode||state.connection!=='CONNECTED'?statusLine(state):'';status.hidden=false;status.textContent=line||' ';}return;}
-      if(historyMode!=='closed'){if(hint)hint.hidden=true;if(transcript)transcript.hidden=true;if(status)status.hidden=true;paintLensHistory();return;}
-      if(transcript)transcript.hidden=false;
+      if(focused){if(hint&&!hint.hidden)hint.hidden=true;if(transcript&&!transcript.hidden)transcript.hidden=true;if(status){const hide=state.connection==='CONNECTED'&&!state.errorCode;if(status.hidden!==hide)status.hidden=hide;const st=hide?'':statusLine(state);if(status.textContent!==st)status.textContent=st;}lunaCtl?.hide();return;}
+      if(lunaCtl?.active()===true){if(hint&&!hint.hidden)hint.hidden=true;if(transcript&&!transcript.hidden)transcript.hidden=true;if(status){const line=(state.errorCode||state.connection!=='CONNECTED')?statusLine(state):'';if(status.hidden)status.hidden=false;const next=line||' ';if(status.textContent!==next)status.textContent=next;}return;}
+      if(historyMode!=='closed'){if(hint&&!hint.hidden)hint.hidden=true;if(transcript&&!transcript.hidden)transcript.hidden=true;if(status&&!status.hidden)status.hidden=true;paintLensHistory();return;}
+      if(transcript&&transcript.hidden)transcript.hidden=false;
       const hasCue=hintPages.length>0;
       if(stage)stage.classList.toggle('has-cue',hasCue);
-      if(hint){const text=hasCue?hintPages[hintPage]:'';if(hint.textContent!==text)hint.textContent=text;hint.hidden=!hasCue;}
+      if(hint){const text=hasCue?hintPages[hintPage]:'';if(hint.textContent!==text)hint.textContent=text;if(hint.hidden===hasCue)hint.hidden=!hasCue;}
       // Transcript keeps its configured small band; a cue never restyles it.
       let capLines=c.transcriptMaxLines;
       if(hasCue){
@@ -519,15 +537,18 @@
         const lines=stage&&stage.clientHeight>0?captionLineBudget(c,hint?hint.clientHeight:0,stage.clientHeight,status?status.clientHeight:21,pad,parseFloat(ss?.rowGap)||10):LENS_LINE_BUDGET-measuredLines(hint);
         if(stage&&stage.clientHeight>0||lines>0)capLines=Math.max(MIN_CAPTION_LINES,Math.min(c.transcriptMaxLines,lines));
       }
-      if(transcript){if(transcript.style)transcript.style.maxHeight=(capLines*1.25)+'em';fitCaption(transcript,state.conversation,capLines);}
+      if(transcript){const mh=(capLines*1.25)+'em';if(transcript.style&&transcript.style.maxHeight!==mh)transcript.style.maxHeight=mh;
+        const fw=transcript.clientWidth,fh=transcript.clientHeight;
+        if(!(state.conversation===lastFitText&&capLines===lastFitLines&&c.transcriptFontPx===lastFitFont&&fw===lastFitW&&fh===lastFitH)){lastFitText=state.conversation;lastFitLines=capLines;lastFitFont=c.transcriptFontPx;lastFitW=fw;lastFitH=fh;fitCaption(transcript,state.conversation,capLines);}}
       if(status){
         const line=statusLine(state);
         // Keep the row's height reserved (nbsp) so the transcript's bottom edge
         // never jumps when the page indicator or a status message disappears.
-        status.hidden=false;status.textContent=line||' ';
+        const next=line||' ';if(status.hidden)status.hidden=false;if(status.textContent!==next)status.textContent=next;
       }
     }
     function schedulePages(){
+      if(mountDisposed)return;
       clearTimeout(hintPageTimer);hintPageTimer=null;
       if(cfg().autoVoiceTrigger?.modeEnabled)return;
       const ms=cfg().autoPageMs;
@@ -536,6 +557,7 @@
       // shortened to beat the hint's own TTL.
       if(hintPages.length>1&&ms>=1000){
         hintPageTimer=setTimeout(()=>{hintPageTimer=null;
+          if(mountDisposed)return;
           // 숨겨진 상태(pause와 무관한 페이지 타이머)에서는 넘기지 않는다 — 착용자가 돌아와도 보던 페이지를 유지.
           if(hintPages.length>1&&!document.hidden&&historyMode==='closed'){hintPage=(hintPage+1)%hintPages.length;hintAnchor=null;paint();diagnostic('hint_page',{page:hintPage+1,pages:hintPages.length,intervalMs:ms,at:Date.now()});}
           schedulePages();},ms);
@@ -543,10 +565,11 @@
     }
     function moveHint(delta){if(!hintPages.length)return;hintPage=(hintPage+delta+hintPages.length)%hintPages.length;hintAnchor=null;paint();schedulePages();}
     const receiver=createLensReceiver({token,preview:options.preview===true,diagnostic,onHint:rememberLensAnswer,onChange(state){
-      lastState=state;
+      const previousAutoPageMs=lastAutoPageMs;
+      lastState=state;lastAutoPageMs=cfg().autoPageMs;
       if(state.connection==='DISCONNECTED')clearLensHistory();else if(state.focus?.active||state.focus?.luna?.active)closeLensHistory(false);
       if(!gestureOn()||state.connection!=='CONNECTED'||(pickBox.open&&pickBox.focusActive!==(state.focus?.active===true))){pickClose();lunaCtl?.cancelInput?.();}
-      const cue=formatCue(state.hint);
+      const lex=!!window.marked?.lexer,cue=state.hint===lastHintRaw&&lex===lastLexer?cachedCue:(lastLexer=lex,cachedCue=formatCue(lastHintRaw=state.hint));
       const key=cue?(state.hintId?'id:'+state.hintId:'text:'+cue):'';
       const auto=cfg().autoVoiceTrigger;
       // An atomic card must be measured again when its effective display budget changes.
@@ -583,6 +606,7 @@
           let consumed=0;
           while(hintPage<hintPages.length-1){const length=Array.from(hintPages[hintPage].replace(/\s/g,'')).length;if(consumed+length>keep)break;consumed+=length;hintPage++;}
           schedulePages();}
+        else if(lastAutoPageMs!==previousAutoPageMs)schedulePages();
       }
       lunaCtl?.sync(state.focus?.luna);
       paint();
@@ -610,7 +634,7 @@
       if(ringClosePending===key)return;
       ringClosePending=key;void receiver.gesture('close').then(value=>{if(value?.accepted!==true&&ringClosePending===key)ringClosePending='';});
     }
-    function pickSelect(id){if(!pickBox.open||!gestureOn()||!pickBox.items.includes(id))return;pickClose();if(id==='close'&&focus?.isActive()===true)requestModeClose();else void receiver.gesture(id);}
+    function pickSelect(id){if(mountDisposed||!pickBox.open||!gestureOn()||!pickBox.items.includes(id))return;pickClose();if(id==='close'&&focus?.isActive()===true)requestModeClose();else void receiver.gesture(id);}
     function pickHandle(event){
       if(!pickBox.open)return false;
       if(['ArrowUp','Escape','Backspace','BrowserBack'].includes(event.key)){pickClose();return true;}
@@ -622,13 +646,14 @@
     // 입력 중재: HID 키도 arbiter를 거쳐 다른 기기와 중복 억제. pick/루나 컨텍스트는 기존 우선.
     const remoteInput=window.AwRemoteInput?.init?.({document,location,keyboard:false,
       onAction:(action,info)=>{
+        if(mountDisposed)return;
         if(document.hidden)return; // 잠든 렌즈(비가시) 입력 무시 — 키 경로 ignoreGestureEvent(:doc.hidden)와 같은 정책
         // 선택창이 열려 있으면 리모컨·링·템플 제스처도 키보드 경로(:464)처럼 pickHandle이 먼저 소비한다 — 안경에서 선택창을 못 쓰는 사각지대 제거.
         if(info?.source==='RING'&&action==='BACK'&&focus?.isActive()===true){pickClose();requestModeClose();return;}
         if(pickBox.open){const pk={SCROLL_UP:'ArrowLeft',SCROLL_DOWN:'ArrowRight',SELECT:'Enter',BACK:'Escape'}[action];if(pk&&pickHandle({key:pk}))return;}
         if(focus?.isActive()===true){if(action==='SELECT'&&gestureOn())pickOpen();return;} // gesture ON의 SELECT는 Focus 닫기 선택창을 연다.
         // 루나 표시 중 리모컨·링·템플 입력도 키보드 경로(:463)처럼 텔레프롬프터가 소비한다 — 숨은 힌트로 새지 않게.
-        if(lunaCtl?.active?.()===true){const lk={SCROLL_UP:'ArrowUp',SCROLL_DOWN:'ArrowDown',SELECT:'Enter',BACK:'Escape'}[action];if(lk&&lunaCtl.handleKey({key:lk}))return;}
+        if(lunaCtl?.active?.()===true){if(!gestureOn()){lunaCtl.cancelInput?.();return;}const lk={SCROLL_UP:'ArrowUp',SCROLL_DOWN:'ArrowDown',SELECT:'Enter',BACK:'Escape'}[action];if(lk&&lunaCtl.handleKey({key:lk}))return;}
         if(lensHistoryAction(action))return;
         if(info?.source==='RING'&&action==='SELECT'){openLensHistory();return;}
         if(action==='SCROLL_UP')moveHint(-1);
@@ -637,6 +662,7 @@
         else if(action==='BACK'){pickClose();lunaCtl?.cancelInput?.();}
       }});
     const onGestureKey=event=>{
+      if(mountDisposed)return;
       if(ignoreGestureEvent(event,document))return;
       if(!gestureOn()){pickClose();lunaCtl?.cancelInput?.();if(lunaCtl?.active?.())return;}
       if(gestureOn()&&pickHandle(event)){event.preventDefault();return;}
@@ -652,12 +678,13 @@
     };
     document.addEventListener('keydown',onGestureKey);
     const disposeReceiver=receiver.dispose;
-    receiver.dispose=()=>{document.removeEventListener?.('keydown',onGestureKey);clearLensHistory();pickClose();lunaCtl?.dispose?.();focus?.dispose();disposeReceiver();};
-    document.addEventListener('visibilitychange',()=>{focus?.visibility();if(document.hidden){pickClose();lunaCtl?.cancelInput?.();receiver.pause();}else receiver.start();});
-    window.addEventListener('online',()=>{pickClose();lunaCtl?.cancelInput?.();receiver.pause();receiver.start();});
+    receiver.dispose=()=>{if(mountDisposed)return;mountDisposed=true;document.removeEventListener?.('keydown',onGestureKey);clearTimeout(hintPageTimer);hintPageTimer=null;clearLensHistory();pickClose();lunaCtl?.dispose?.();focus?.dispose();disposeReceiver();};
+    document.addEventListener('visibilitychange',()=>{if(mountDisposed)return;focus?.visibility();if(document.hidden){pickClose();lunaCtl?.cancelInput?.();receiver.pause();}else receiver.start();});
+    window.addEventListener('online',()=>{if(mountDisposed)return;pickClose();lunaCtl?.cancelInput?.();receiver.pause();if(!document.hidden)receiver.start();});
     window.addEventListener('pagehide',()=>receiver.dispose());
     window.addEventListener('pageshow',event=>{if(event.persisted)location.reload();});
-    receiver.start();return receiver;
+    lastState=receiver.state;paint();
+    if(!document.hidden)receiver.start();return receiver;
   }
   // A lens hint is split at the element's measured page band (configurable line
   // count, real clientHeight when laid out) so every page stays inside the
@@ -744,9 +771,9 @@
     const diagnostic=preview?()=>{}:(event,data)=>{window.AwxDisplayBoot?.note(event,data);try{console.debug('[lens]'+event,JSON.stringify(data||{}));}catch{}};
     const channel=query.get('clientRole')==='test'?(query.get('channel')||'test-'+createClientId(window)):null;
     const card=createPresentation({hintElement:document.getElementById('transcript'),onChange(view){
-      document.getElementById('transcript').textContent=receiver?.state.caption||receiver?.state.hint?view.text:'';
-      const hint=document.getElementById('hint');hint.textContent='';hint.hidden=true;
-      const status=document.getElementById('status');if(status){status.hidden=false;status.textContent=view.status||' ';}
+      const tr=document.getElementById('transcript'),nt=receiver?.state.caption||receiver?.state.hint?view.text:'';if(tr.textContent!==nt)tr.textContent=nt;
+      const hint=document.getElementById('hint');if(hint.textContent!=='')hint.textContent='';if(!hint.hidden)hint.hidden=true;
+      const status=document.getElementById('status');if(status){const ns=view.status||' ';if(status.hidden)status.hidden=false;if(status.textContent!==ns)status.textContent=ns;}
     }});
     const focus=window.NovaFocus&&document.getElementById('nova-focus')?window.NovaFocus.createProjection({host:window,document,target:'lens',panel:document.getElementById('nova-focus'),status:document.getElementById('nova-status'),draft:document.getElementById('nova-draft'),question:document.getElementById('nova-question'),answer:document.getElementById('nova-answer'),receipt:preview?()=>{}:window.NovaFocus.receiptSender(window),diagnostic}):null;
     let acked='',receiver;
@@ -756,10 +783,10 @@
       lunaCtl?.sync(s.focus?.luna);
       if(s.focus?.gesture?.enabled!==true||s.connection!=='CONNECTED')lunaCtl?.cancelInput?.();
       const lunaShown=lunaCtl?.active()===true;
-      document.getElementById('transcript').hidden=!!(active||lunaShown);
+      {const tr=document.getElementById('transcript'),th=!!(active||lunaShown);if(tr.hidden!==th)tr.hidden=th;}
       if(!active||s.connection!=='CONNECTED')card.update(s);
-      const status=document.getElementById('status');if(status)status.hidden=!!(active||lunaShown)&&s.connection==='CONNECTED';
-      if(lunaShown){const h=document.getElementById('hint');if(h)h.hidden=true;}
+      const status=document.getElementById('status');if(status){const sh=!!(active||lunaShown)&&s.connection==='CONNECTED';if(status.hidden!==sh)status.hidden=sh;}
+      if(lunaShown){const h=document.getElementById('hint');if(h&&!h.hidden)h.hidden=true;}
       // This ACK reports a DOM update, not optical visibility on physical glasses.
       const key=s.serverId+':'+s.eventId;
       if(!preview&&s.connection==='CONNECTED'&&key!==acked&&!document.hidden)(typeof requestAnimationFrame==='function'?requestAnimationFrame:fn=>setTimeout(fn,16))(()=>{
