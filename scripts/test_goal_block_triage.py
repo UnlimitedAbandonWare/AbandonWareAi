@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 FIX = HERE / "fixtures" / "goal_block"
@@ -179,6 +180,65 @@ class MainSmokeTest(unittest.TestCase):
                      if s.get("status") == "BLOCKED_LOOP"]
             self.assertEqual(len(blocked), 6)  # 5 F1 sessions + secret fixture
             self.assertEqual(len(loops), 5)
+
+
+class LedgerTraversalTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.ledger = self.root / "ledger"
+        self.ledger.mkdir()
+        self.audit = self.ledger / "blocked-audit-scope.md"
+        self.audit.write_text("## Final blocked audit\nprotected scope 미정\n",
+                              encoding="utf-8")
+        self.default_dir = self.root / "data" / "agent-handoff"
+        self.vanishing = self.default_dir / "neo4j-home" / "data" / "databases"
+        self.vanishing.mkdir(parents=True)
+
+    def run_with_vanishing_directory(self, *arguments):
+        real_scandir = os.scandir
+
+        def scandir(path):
+            # Public fixture: the directory disappears just before descent,
+            # reproducing the original Path.glob -> os.scandir boundary.
+            if Path(path) == self.vanishing:
+                self.vanishing.rmdir()
+            return real_scandir(path)
+
+        output = io.StringIO()
+        with patch("os.scandir", side_effect=scandir), redirect_stdout(output):
+            rc = GBT.main(["--root", str(self.root), "--json", *arguments])
+        self.assertEqual(rc, 0)
+        return json.loads(output.getvalue())
+
+    def test_ledger_avoids_unrelated_missing_directory(self):
+        report = self.run_with_vanishing_directory("--ledger", str(self.ledger))
+        self.assertEqual(len(report["audits"]), 1)
+        self.assertEqual(report["audits"][0]["audit"], str(self.audit))
+        self.assertIn("SCOPE_AMBIGUITY", report["audits"][0]["labels"])
+        self.assertTrue(self.vanishing.is_dir())  # unrelated tree was untouched
+
+    def test_multiple_ledgers_avoid_unrelated_missing_directory(self):
+        second = self.root / "second-ledger"
+        second.mkdir()
+        (second / self.audit.name).write_text(self.audit.read_text(encoding="utf-8"),
+                                              encoding="utf-8")
+        report = self.run_with_vanishing_directory(
+            "--ledger", str(self.ledger), "--ledger", str(second))
+        self.assertEqual(len(report["audits"]), 2)
+        self.assertTrue(self.vanishing.is_dir())
+
+    def test_explicit_audit_directory_is_still_scanned(self):
+        with self.assertRaises(FileNotFoundError) as raised:
+            self.run_with_vanishing_directory(
+                "--ledger", str(self.ledger), "--audit-dir", str(self.default_dir))
+        self.assertEqual(Path(raised.exception.filename), self.vanishing)
+
+    def test_without_ledger_keeps_default_audit_scan(self):
+        with self.assertRaises(FileNotFoundError) as raised:
+            self.run_with_vanishing_directory()
+        self.assertEqual(Path(raised.exception.filename), self.vanishing)
 
 
 if __name__ == "__main__":

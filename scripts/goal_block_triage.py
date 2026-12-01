@@ -646,8 +646,8 @@ def main(argv=None):
     ap.add_argument("--sessions-dir", default=str(Path.home() / ".codex" / "sessions"))
     ap.add_argument("--ledger", action="append", default=[],
                     help="agent-handoff dir containing blocked-audit* files")
-    ap.add_argument("--audit-dir", default="data/agent-handoff",
-                    help="repo dir scanned for blocked-audit* (default data/agent-handoff; '' to skip)")
+    ap.add_argument("--audit-dir", default=None,
+                    help="extra repo dir scanned for blocked-audit* (default data/agent-handoff only without --ledger; '' to skip)")
     ap.add_argument("--locks-dir", default="__patch_drop__/source-edit-locks")
     ap.add_argument("--attachments-root",
                     default=str(Path.home() / ".codex" / "attachments"))
@@ -663,8 +663,11 @@ def main(argv=None):
         files.extend(sorted(day_dir.glob("rollout*.jsonl")))
 
     audit_dirs = list(args.ledger)
-    if args.audit_dir:
-        audit_dirs.append(root / args.audit_dir)
+    audit_dir = args.audit_dir
+    if audit_dir is None and not args.ledger:
+        audit_dir = "data/agent-handoff"
+    if audit_dir:
+        audit_dirs.append(root / audit_dir)
     for f in files:
         audit_dirs.append(f.parent)  # sibling audits
     audits = load_audits(audit_dirs)

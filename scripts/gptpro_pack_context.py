@@ -28,12 +28,16 @@ BRIEF_JAVA_BUDGET = 3 * 1024 * 1024  # brief: java 골격 합산 상한 (전체 
 
 CTX_ORDER = [
     "_START_HERE.md",
+    "_ARCHITECTURE_AND_FLOW.md",
+    "_ACTIVE_VS_LEGACY.md",
     "_RULES_AND_ROLES.md",
     "_CURRENT_WORK.md",
     "_CHANGES.md",
     "_CODE_MAP.md",
     "_RUNTIME.md",
     "_TEST_INDEX.md",
+    "_EVIDENCE_DIGEST.md",
+    "_PACK_PRIORITY_PLAN.json",
 ]
 
 MAPPING_ANN = re.compile(
@@ -194,13 +198,17 @@ def build_start_here(profile: str, sha7: str, dirty: bool, kst_now: str,
         "",
         "## 읽는 순서",
         "1. `_START_HERE.md` — 이 파일 (전체 지도)",
-        "2. `_RULES_AND_ROLES.md` — 에이전트 규칙·역할·비용/모델 순서 (AGENTS.md 전문 + SSOT 값)",
-        "3. `_CURRENT_WORK.md` — 지금 진행 중인 작업 (저널·최근 보고서·goal)",
-        "4. `_CHANGES.md` — 최근 커밋과 작업 트리 변경/diff",
-        "5. `_CODE_MAP.md` — 엔드포인트·설정 키·큰 파일 색인 (파일:줄)",
-        "6. `_RUNTIME.md` — 최근 기동/검증 상태 (값 없이 상태만)",
-        "7. `_TEST_INDEX.md` — 테스트 목록 (+--focus 관련 테스트 표시)",
-        "8. 그 다음 실제 소스 파일 — 전체 목록은 `_MANIFEST.md`",
+        "2. `_ARCHITECTURE_AND_FLOW.md` — P0 `/chat` 5-Tier RAG·GraphRAG·P1 기기 어댑터·프론트-백엔드 실제 호출 흐름",
+        "3. `_ACTIVE_VS_LEGACY.md` — 활성 구현 vs 미호출·설정 비활성화·은퇴/참조 레거시 구분표",
+        "4. `_RULES_AND_ROLES.md` — 에이전트 규칙·역할·비용/모델 순서 (AGENTS.md 전문 + SSOT 값)",
+        "5. `_CURRENT_WORK.md` — 지금 진행 중인 작업 (저널·최근 보고서·goal)",
+        "6. `_CHANGES.md` — 최근 커밋 의도·작업 트리 변경/diff",
+        "7. `_CODE_MAP.md` — 엔드포인트·설정 키·큰 파일·static/templates API 연결 색인 (파일:줄)",
+        "8. `_RUNTIME.md` — 최근 기동/검증 상태 (값 없이 상태만)",
+        "9. `_TEST_INDEX.md` — 테스트 목록 (+--focus 관련 테스트 표시)",
+        "10. `_EVIDENCE_DIGEST.md` — 최근 오류/Trace 포인터, 테스트 vs 라이브 검증, 핸드오프 요약",
+        "11. `_PACK_PRIORITY_PLAN.json` — 동적 우선순위 및 예산 할당 메타데이터",
+        "12. 그 다음 실제 소스 파일 — 전체 목록은 `_MANIFEST.md`",
         "",
         "## 섹션 크기 (대략 토큰 ≈ 글자수/4)",
         "| file | bytes | ~tokens |",
@@ -461,6 +469,9 @@ def build_changes(git, root: Path, include_match, changed: list[str],
 
     log = git("log", "--oneline", "-40")
     out += ["## git log --oneline -40", "", "```", (log or "NOT_RUN: git unavailable").rstrip(), "```", ""]
+    intents = git("log", "-15", "--format=%h %ad %s%n%b---", "--date=short")
+    intent_body, _ = _cap(intents or "NOT_RUN: git unavailable", 40 * 1024)
+    out += ["## 최근 15개 커밋 메시지 및 변경 의도", "", "```", intent_body.rstrip(), "```", ""]
     stat = git("log", "-10", "--stat=200")
     body, _ = _cap(stat or "NOT_RUN: git unavailable", 200 * 1024)
     out += ["## 최근 10개 커밋 --stat", "", "```", body.rstrip(), "```", ""]
@@ -490,15 +501,33 @@ def build_changes(git, root: Path, include_match, changed: list[str],
     out.append("")
 
     in_scope = [n for n in all_changed if include_match(n.lower())]
-    out += [f"### 포함 범위 안 변경 파일 전체 목록 ({len(in_scope)}개)", ""]
-    out += [f"- {n}" for n in in_scope] or ["- (없음)"]
+    try:
+        import gptpro_pack_priority as _gpp
+        in_scope = _gpp.prioritize_changed_files(in_scope)
+    except Exception:
+        pass
+    out += [f"### 포함 범위 안 변경 파일 전체 목록 ({len(in_scope)}개, 우선순위 상위 250개)", ""]
+    shown_scope = in_scope[:250]
+    out += [f"- {n}" for n in shown_scope] or ["- (없음)"]
+    if len(in_scope) > len(shown_scope):
+        out.append(f"- ... +{len(in_scope) - len(shown_scope)} more")
     out.append("")
 
-    # 포함 범위 안 변경 파일의 git diff — 파일당 40KB, 전체 1.5MB 상한.
-    out += [f"### 포함 범위 안 diff (파일당 ≤{CAP_DIFF_PER_FILE // 1024}KB, "
+    # 포함 범위 안 변경 파일의 git diff — 파일당 40KB, 전체 1.5MB / 최대 60파일 상한.
+    max_diff_calls = 60
+    out += [f"### 포함 범위 안 diff (우선순위 ≤{max_diff_calls}파일, 파일당 ≤{CAP_DIFF_PER_FILE // 1024}KB, "
             f"전체 ≤{diff_total // 1024}KB)", ""]
     budget = diff_total
-    for n in in_scope:
+    diff_calls = 0
+    untracked_shown = 0
+    untracked_extra = 0
+    for idx, n in enumerate(in_scope):
+        if budget <= 0 or diff_calls >= max_diff_calls:
+            rem = len(in_scope) - idx
+            if rem > 0:
+                meta["diffTruncated"].append(f"+{rem} files omitted (budget/call limit)")
+                out.append(f"```\n# +{rem} lower-priority changed files omitted (budget/call limit)\n```")
+            break
         path = root / n
         if not path.is_file():
             continue
@@ -511,8 +540,13 @@ def build_changes(git, root: Path, include_match, changed: list[str],
             continue
         st = status_map.get(n, "")
         if st == "??":
-            out.append(f"```\n# {n}: untracked file — diff 없음\n```")
+            if untracked_shown < 25:
+                out.append(f"```\n# {n}: untracked file — diff 없음\n```")
+                untracked_shown += 1
+            else:
+                untracked_extra += 1
             continue
+        diff_calls += 1
         diff = git("diff", "HEAD", "--", n)
         if diff is None:
             break
@@ -528,9 +562,12 @@ def build_changes(git, root: Path, include_match, changed: list[str],
         if dlen > budget:
             out.append(f"```\n# {n}: diff omitted — total budget exhausted\n```")
             meta["diffTruncated"].append(n + " (budget)")
+            budget = 0
             continue
         budget -= dlen
         out += [f"```diff", diff.rstrip(), "```", ""]
+    if untracked_extra:
+        out.append(f"```\n# ... +{untracked_extra} more untracked files omitted\n```")
     if meta["diffSkippedOversize"]:
         out += ["oversize로 diff 생략:"] + [f"- {n}" for n in meta["diffSkippedOversize"]] + [""]
     return "\n".join(out), meta
@@ -744,6 +781,36 @@ def build_code_map(root: Path, included: list[str], *, selected_only: bool = Fal
             out.append(f"| {route} | {rel} |")
             fr_rows += 1
     if fr_rows == 0:
+        out.append("| (발견 없음) | |")
+    out.append("")
+
+    # main/resources/static, templates 의 /api/... 연결 지도
+    out += ["## 백엔드 static/templates API 연결 (main/resources)", "", "| asset | api endpoints |", "|---|---|"]
+    api_pat = re.compile(r'(/api/[A-Za-z0-9_./{}-]+)')
+    web_rows = 0
+    if selected_only:
+        web_files = [root / rel for rel in included
+                     if (rel.startswith("main/resources/static/") or rel.startswith("main/resources/templates/"))
+                     and rel.lower().endswith((".js", ".html"))]
+    else:
+        web_files = []
+        for sub in ("main/resources/static", "main/resources/templates"):
+            d = root / sub
+            if d.is_dir():
+                web_files.extend(sorted(p for p in d.rglob("*") if p.is_file() and p.suffix.lower() in (".js", ".html")))
+    for wf in web_files:
+        text = _read(wf)
+        if not text:
+            continue
+        apis = sorted(set(api_pat.findall(text)))[:12]
+        if not apis:
+            continue
+        rel = wf.relative_to(root).as_posix()
+        out.append(f"| {rel} | {', '.join(apis)} |")
+        web_rows += 1
+        if web_rows >= 60:
+            break
+    if web_rows == 0:
         out.append("| (발견 없음) | |")
     out.append("")
     return "\n".join(out)
@@ -987,19 +1054,72 @@ def java_skeleton(text: str) -> tuple[str, bool]:
 # ---------------------------------------------------------------------------
 # 조합 진입점
 # ---------------------------------------------------------------------------
+def _preload_source_texts(root: Path, included: list[str]) -> dict[str, str]:
+    exts = (".java", ".yml", ".yaml", ".properties", ".kts", ".gradle", ".js", ".html")
+    texts: dict[str, str] = {}
+    for rel in included:
+        if rel.lower().endswith(exts):
+            data = _read(root / rel)
+            if data is not None:
+                texts[rel] = data
+    return texts
+
+
+def _v3_arch_flow(root: Path, included: list[str], kst_now: str,
+                  source_texts: dict[str, str]) -> tuple[str, dict]:
+    import gptpro_pack_arch_flow as gpaf
+    return gpaf.build_architecture_and_flow(
+        root, included, kst_now=kst_now, source_texts=source_texts)
+
+
+def _v3_active_legacy(root: Path, included: list[str], changed: list[str],
+                      kst_now: str, source_texts: dict[str, str]) -> tuple[str, dict]:
+    import gptpro_pack_active_legacy as gpal
+    return gpal.build_active_vs_legacy(
+        root, included, changed, kst_now=kst_now, source_texts=source_texts)
+
+
+def _v3_evidence_digest(root: Path, included: list[str], changed: list[str],
+                        scan_fn, kst_now: str, deterministic: bool) -> tuple[str, dict]:
+    import gptpro_pack_digest as gpd
+    return gpd.build_evidence_digest(
+        root, included, changed, scan_fn, kst_now=kst_now, deterministic=deterministic)
+
+
+def _v3_priority_plan(root: Path, profile: str, purpose: str,
+                      inc_sizes: list[tuple[str, int]], changed: list[str],
+                      focus: list[str], budget_mb: float | None,
+                      kst_now: str) -> tuple[str, dict]:
+    import gptpro_pack_priority as gpp
+    return gpp.build_priority_plan(
+        root, profile, purpose, inc_sizes, changed, focus,
+        budget_mb=budget_mb, kst_now=kst_now)
+
+
 def build_all(root: Path, profile: str, include_match, changed: list[str],
               git, max_file_mb: float, focus: list[str], briefs_dir: str | None,
               sha7: str, dirty: bool, kst_now: str, included: list[str],
-              scan_fn) -> tuple[list[tuple[str, str]], dict]:
+              scan_fn, *, purpose: str = "general", budget_mb: float | None = None,
+              evidence_digest: bool = True, deterministic: bool = False,
+              included_sizes: list[tuple[str, int]] | None = None) -> tuple[list[tuple[str, str]], dict]:
     """모든 맥락 섹션을 만들고 scan_fn으로 시크릿 라인을 제거한다.
     반환: ([(arcname, text)], meta)"""
     meta: dict = {"sections": {}, "secretLines": [], "truncated": [], "errors": []}
+    inc_sizes: list[tuple[str, int]] = []
     payload_bytes = 0
-    for rel in included:
-        try:
-            payload_bytes += (root / rel).stat().st_size
-        except OSError:
-            pass
+    if included_sizes is not None:
+        inc_sizes = list(included_sizes)
+        payload_bytes = sum(s for _, s in inc_sizes)
+    else:
+        for rel in included:
+            try:
+                sz = (root / rel).stat().st_size
+            except OSError:
+                sz = 0
+            inc_sizes.append((rel, sz))
+            payload_bytes += sz
+    source_texts = _preload_source_texts(root, included)
+
     def _changes():
         diff_budget = CAP_DIFF_TOTAL_BRIEF if profile == "brief" else CAP_DIFF_TOTAL
         text, ch_meta = build_changes(git, root, include_match, changed,
@@ -1010,7 +1130,30 @@ def build_all(root: Path, profile: str, include_match, changed: list[str],
         meta["diffNotes"] = notes
         return text
 
+    def _arch():
+        text, am = _v3_arch_flow(root, included, kst_now, source_texts)
+        meta["archFlow"] = am
+        return text
+
+    def _act_leg():
+        text, al = _v3_active_legacy(root, included, changed, kst_now, source_texts)
+        meta["activeLegacy"] = al
+        return text
+
+    def _digest():
+        text, ed = _v3_evidence_digest(root, included, changed, scan_fn, kst_now, deterministic)
+        meta["evidenceDigest"] = ed
+        return text
+
+    def _priority():
+        text, pm = _v3_priority_plan(
+            root, profile, purpose, inc_sizes, changed, focus, budget_mb, kst_now)
+        meta["priorityPlan"] = pm
+        return text
+
     builders = [
+        ("_ARCHITECTURE_AND_FLOW.md", _arch),
+        ("_ACTIVE_VS_LEGACY.md", _act_leg),
         ("_RULES_AND_ROLES.md", lambda: build_rules_and_roles(root)),
         ("_CURRENT_WORK.md", lambda: build_current_work(root, briefs_dir)),
         ("_CHANGES.md", _changes),
@@ -1018,6 +1161,9 @@ def build_all(root: Path, profile: str, include_match, changed: list[str],
         ("_RUNTIME.md", lambda: build_runtime(root)),
         ("_TEST_INDEX.md", lambda: build_test_index(root, focus)),
     ]
+    if evidence_digest:
+        builders.append(("_EVIDENCE_DIGEST.md", _digest))
+    builders.append(("_PACK_PRIORITY_PLAN.json", _priority))
     sections: dict[str, str] = {}
     for name, fn in builders:
         try:
@@ -1025,7 +1171,8 @@ def build_all(root: Path, profile: str, include_match, changed: list[str],
         except Exception as e:  # 섹션 실패는 팩을 죽이지 않는다
             text = f"# {name}\n\n- NOT_RUN: {type(e).__name__} {str(e)[:120]}\n"
             meta["errors"].append(f"{name}: {type(e).__name__}")
-        text, truncated = _cap(text, CAP_SECTION_DEFAULT)
+        cap_limit = 4 * 1024 * 1024 if name.endswith(".json") else CAP_SECTION_DEFAULT
+        text, truncated = _cap(text, cap_limit)
         if truncated:
             meta["truncated"].append(name)
         # 생성 텍스트도 시크릿 스캔 — 걸린 줄만 제거하고 기록 (S9).

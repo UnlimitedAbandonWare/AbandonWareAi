@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 from datetime import datetime, timezone
+import io
 import json
 from pathlib import Path
 import re
@@ -20,6 +22,13 @@ MEMSYNC_JOURNAL = Path("data/agent-handoff/shared-memory/journal.jsonl")
 MEMSYNC_TAIL_BYTES = 256 * 1024
 JOURNAL_COMMIT = re.compile(r"\AAUTO:committed=([0-9a-f]{7,64})(?:\s|\Z)", re.IGNORECASE)
 FRESHNESS_ORDER = {"current": 3, "unknown": 2, "drifted": 1, "deleted": 0}
+VERIFIED_RESULTS = {"verified"}
+VERIFIED_PAT = re.compile(r"\b(?:verified|pass(?:ed)?|green)\b", re.IGNORECASE)
+UNVERIFIED_PAT = re.compile(
+    r"\b(?:unverified|not[-_ ]verified|fail(?:ed)?|not_run|partial)\b",
+    re.IGNORECASE,
+)
+STALE_FRESHNESS = {"drifted", "deleted"}
 WORDS = re.compile(r"[^\W_]+", re.UNICODE)
 
 
@@ -67,6 +76,13 @@ def _git_rows(root, paths, terms, depth):
         yield from inspect_git.commit_experience(root, grep=pattern, limit=depth)
 
 
+def _verified_evidence(trailers, journal=None) -> bool:
+    if isinstance(journal, dict) and str(journal.get("result") or "").casefold() in VERIFIED_RESULTS:
+        return True
+    return any(VERIFIED_PAT.search(str(value)) and not UNVERIFIED_PAT.search(str(value))
+               for value in trailers.get("Acceptance", []))
+
+
 def _git_row(commit):
     notes = []
     for key in ("Failed-Approach", "Pattern", "Follow-Up", "Acceptance"):
@@ -74,6 +90,15 @@ def _git_row(commit):
     notes.extend(f"{key}: {value}" for key, value in commit["labels"].items() if value)
     row = {"source": "git", "ref": commit["sha"], "summary": _clean(commit["subject"]),
            "sourceFreshness": commit["sourceFreshness"], "paths": commit["changedFiles"]}
+    pitfall = _clean(" | ".join(commit["trailers"].get("Failed-Approach", [])), 180)
+    reuse = _clean(" | ".join([*commit["trailers"].get("Pattern", []),
+                               *commit["trailers"].get("Follow-Up", [])]), 180)
+    if pitfall:
+        row["pitfall"] = pitfall
+    if reuse:
+        row["reuse"] = reuse
+    if _verified_evidence(commit["trailers"], commit.get("journal")):
+        row["verified"] = True
     if commit.get("taskId"):
         row["taskId"] = commit["taskId"]
     return row, notes, commit["authorDate"]
@@ -110,7 +135,11 @@ def _linked_freshness(root, refs, commits):
 
 def _journal_rows(root, depth, commits):
     no_links(root / "data/agent-handoff/codex-autonomy")
-    for doc in recent_journals(root, depth, recent_directory_limit=64):
+    diagnostics = {}
+    with contextlib.redirect_stderr(io.StringIO()):
+        docs = list(recent_journals(root, depth, recent_directory_limit=64,
+                                    diagnostics=diagnostics))
+    for doc in docs:
         events = doc.get("events")
         events = [event for event in events if isinstance(event, dict)] if isinstance(events, list) else []
         notes = []
@@ -135,6 +164,8 @@ def _journal_rows(root, depth, commits):
         row = {"source": "journal", "ref": _clean(doc.get("taskId"), 120),
                "summary": _clean(doc.get("purpose")), "paths": list(dict.fromkeys(paths)),
                "sourceFreshness": freshness}
+        if str(doc.get("result") or "").casefold() in VERIFIED_RESULTS:
+            row["verified"] = True
         if linked:
             row["commit"] = linked
         if row["ref"] and (row["summary"] or notes):
@@ -188,8 +219,13 @@ def _rank(row, notes, at, targets, terms):
     if (targets or terms) and not (path_hits or keyword_hits):
         return None
     row["paths"] = list(dict.fromkeys([*matches, *paths]))[:4]
-    notes.sort(key=lambda note: len(set(terms).intersection(WORDS.findall(note.casefold()))),
-               reverse=True)
+    def note_score(note):
+        hits = len(set(terms).intersection(WORDS.findall(note.casefold())))
+        key = note.partition(":")[0].strip().casefold()
+        priority = {"failed-approach": 3, "pattern": 2, "follow-up": 2,
+                    "acceptance": 1}.get(key, 0)
+        return priority, hits
+    notes.sort(key=note_score, reverse=True)
     if notes:
         row["details"] = _clean(" | ".join(notes), 480)
     return (FRESHNESS_ORDER[row["sourceFreshness"]], path_hits, keyword_hits, _time(at))
@@ -273,13 +309,46 @@ def recall(root, *, ask='', targets=None, limit=5, max_bytes=1500, include_stale
     return _fit_rows([row for _, row in ranked], unavailable, limit, max_bytes)
 
 
+def _detail_signals(details):
+    pitfalls, reuse = [], []
+    for part in re.split(r"\s+\|\s+", details or ""):
+        key, sep, value = part.partition(":")
+        if not sep or not value.strip():
+            continue
+        key = key.strip().casefold()
+        if key == "failed-approach":
+            pitfalls.append(value.strip())
+        elif key in {"pattern", "follow-up"}:
+            reuse.append(value.strip())
+    return pitfalls, reuse
+
+
+def _compact_row_text(row) -> str:
+    if row["sourceFreshness"] in STALE_FRESHNESS:
+        return row["summary"]
+    details = row.get("details") or ""
+    parsed_pitfalls, parsed_reuse = _detail_signals(details)
+    pitfalls = [row["pitfall"]] if row.get("pitfall") else parsed_pitfalls
+    reuse = [row["reuse"]] if row.get("reuse") else parsed_reuse
+    if pitfalls or reuse:
+        parts = [row["summary"]]
+        if pitfalls:
+            parts.append("pitfall=" + pitfalls[0])
+        if reuse:
+            parts.append("reuse=" + reuse[0])
+        return "; ".join(filter(None, parts))
+    return " | ".join(filter(None, (row["summary"], details)))
+
+
 def format_compact_digest(result, max_bytes=250) -> str:
     """Format a source and freshness label on every line, even when clipped."""
     lines = []
     for row in result.get("entries", []):
-        lead = f"[{row['source']}:{row['sourceFreshness']}]"
+        fresh = row["sourceFreshness"] not in STALE_FRESHNESS
+        verified = ":verified" if fresh and row.get("verified") else ""
+        lead = f"[{row['source']}:{row['sourceFreshness']}{verified}]"
         ref = row["ref"][:12] if row["source"] == "git" else row["ref"]
-        text = " | ".join(filter(None, (row["summary"], row.get("details"))))
+        text = _compact_row_text(row)
         remaining = max_bytes - _byte_count("\n".join(lines)) - bool(lines)
         if remaining < _byte_count(lead):
             break

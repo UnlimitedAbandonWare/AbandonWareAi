@@ -1,6 +1,7 @@
 """Exercise scoped recall with synthetic Git and memsync evidence."""
 
 import json
+import sys
 
 import pytest
 
@@ -190,3 +191,66 @@ def test_unresolved_recent_journal_ref_cannot_hide_an_older_stale_receipt(tmp_pa
     journal = next(row for row in result["entries"] if row["source"] == "journal")
     assert journal["commit"] == linked["sha"]
     assert journal["sourceFreshness"] == "drifted"
+
+
+def test_verified_regression_and_tool_reuse_signals_are_compact(tmp_path, git_rows):
+    row = git_row("a")
+    row["trailers"] = {
+        "Failed-Approach": ["reread every skill"],
+        "Pattern": ["reuse fresh pack"],
+        "Acceptance": ["verified-by-pytest"],
+    }
+    row["journal"] = {"result": "verified"}
+    git_rows.append(row)
+
+    result = experience.recall(tmp_path, targets="src/retriever.py")
+    line = experience.format_compact_digest(result, 250)
+
+    assert result["entries"][0]["verified"] is True
+    assert result["entries"][0]["pitfall"] == "reread every skill"
+    assert result["entries"][0]["reuse"] == "reuse fresh pack"
+    assert line.startswith("[git:current:verified]")
+    assert "pitfall=reread every skill" in line
+    assert "reuse=reuse fresh pack" in line
+
+
+def test_stale_rows_do_not_advertise_verified_signals(tmp_path, git_rows):
+    row = git_row("a", freshness="drifted")
+    row["trailers"] = {
+        "Failed-Approach": ["reread every skill"],
+        "Pattern": ["reuse fresh pack"],
+        "Acceptance": ["verified-by-pytest"],
+    }
+    row["journal"] = {"result": "verified"}
+    git_rows.append(row)
+
+    result = experience.recall(tmp_path, targets="src/retriever.py")
+    line = experience.format_compact_digest(result, 250)
+
+    assert line.startswith("[git:drifted]")
+    assert "verified" not in line
+    assert "pitfall=" not in line
+    assert "reuse=" not in line
+
+
+@pytest.mark.parametrize("acceptance", ["unverified", "not verified", "verification failed", "PARTIAL"])
+def test_negative_acceptance_words_do_not_mark_rows_verified(tmp_path, git_rows, acceptance):
+    row = git_row("a")
+    row["trailers"] = {"Acceptance": [acceptance]}
+    git_rows.append(row)
+
+    result = experience.recall(tmp_path, targets="src/retriever.py")
+
+    assert "verified" not in result["entries"][0]
+    assert experience.format_compact_digest(result).startswith("[git:current]")
+
+
+def test_journal_scanner_diagnostic_stderr_does_not_pollute_recall(tmp_path, git_rows, monkeypatch, capsys):
+    def noisy_journals(*args, **kwargs):
+        print('{"schemaVersion":"awx.codex-diagnostic.v1"}', file=sys.stderr)
+        return iter(())
+
+    monkeypatch.setattr(experience, "recent_journals", noisy_journals)
+    experience.recall(tmp_path, targets="src/retriever.py")
+
+    assert capsys.readouterr().err == ""

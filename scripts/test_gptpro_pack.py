@@ -649,5 +649,80 @@ class EvidenceBoundaryTests(unittest.TestCase):
         self.assertIsNotNone(gp.name_block_reason("main/resources/application-secrets.properties"))
 
 
+class GptproPackV3Tests(unittest.TestCase):
+    def setUp(self):
+        self.work = Path(tempfile.mkdtemp(prefix="gptpro-v3-"))
+        self.repo = self.work / "repo"
+        self.out = self.work / "out"
+        build_fake_repo(self.repo)
+        write_file(self.repo, "UAW.txt", "# UAW contract\n")
+        write_file(self.repo, "docs/PRIMARY_SURFACE.md", "# Primary /chat\n")
+
+    def tearDown(self):
+        shutil.rmtree(self.work, ignore_errors=True)
+
+    def test_25_v3_ctx_sections_present_and_start_here_order(self):
+        r = run_pack(self.repo, self.out, "--profile", "ctx", "--purpose", "architecture")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        zp = sole_zip(self.out)
+        with zipfile.ZipFile(zp) as z:
+            names = set(z.namelist())
+            for req in ("_ARCHITECTURE_AND_FLOW.md", "_ACTIVE_VS_LEGACY.md",
+                        "_EVIDENCE_DIGEST.md", "_PACK_PRIORITY_PLAN.json",
+                        "UAW.txt", "docs/PRIMARY_SURFACE.md"):
+                self.assertIn(req, names, req)
+            start = z.read("_START_HERE.md").decode("utf-8")
+            v2_seq = ["_RULES_AND_ROLES.md", "_CURRENT_WORK.md", "_CHANGES.md",
+                      "_CODE_MAP.md", "_RUNTIME.md", "_TEST_INDEX.md"]
+            pos = [start.index(s) for s in v2_seq]
+            self.assertEqual(pos, sorted(pos))
+            plan = json.loads(z.read("_PACK_PRIORITY_PLAN.json").decode("utf-8"))
+            self.assertEqual(plan["purpose"], "architecture")
+
+    def test_26_v3_verify_flag_and_archive_integrity(self):
+        r = run_pack(self.repo, self.out, "--profile", "ctx", "--purpose", "bugfix",
+                     "--context-budget-mb", "8", "--verify")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("verify ok=True secretHits=0", r.stdout)
+
+    def test_27_v3_manifest_product_priority_and_readme_architecture(self):
+        for i in range(210):
+            write_file(self.repo, f".agents/tmp-{i:03d}.md", "note\n")
+        write_file(self.repo, "main/java/com/example/ChatService.java",
+                   "package com.example;\npublic class ChatService {}\n")
+        r = run_pack(self.repo, self.out, "--profile", "ctx")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        zp = sole_zip(self.out)
+        with zipfile.ZipFile(zp) as z:
+            manifest = z.read("_MANIFEST.md").decode("utf-8")
+            readme = z.read("_README_FOR_GPTPRO.md").decode("utf-8")
+        self.assertIn("main/java/com/example/ChatService.java", manifest)
+        self.assertIn("P0 `/chat`", readme)
+        self.assertIn("DeviceSurfaceAdapter", readme)
+        self.assertNotIn("Conversate/ASR", readme)
+
+    def test_28_v3_gptpro_profile_with_real_config(self):
+        shutil.copy(ROOT / "configs" / "gptpro-pack.json",
+                    self.repo / "configs" / "gptpro-pack.json")
+        write_file(self.repo, "main/java/com/example/App.java",
+                   "package com.example;\npublic class App {}\n")
+        write_file(self.repo, "src/test/java/com/example/AppTest.java",
+                   "package com.example;\npublic class AppTest {}\n")
+        subprocess.run(["git", "-C", str(self.repo), "add", "-A"], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.repo), "-c", "user.email=t@t", "-c", "user.name=t",
+             "commit", "-qm", "fixture"], check=True)
+        r = run_pack(self.repo, self.out, "--profile", "gptpro", "--no-codex", "--verify")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        zp = sole_zip(self.out)
+        names = zip_names(zp)
+        self.assertIn("_ARCHITECTURE_AND_FLOW.md", names)
+        self.assertIn("_ACTIVE_VS_LEGACY.md", names)
+        self.assertIn("_EVIDENCE_DIGEST.md", names)
+        self.assertIn("_PACK_PRIORITY_PLAN.json", names)
+        self.assertIn("src/test/java/com/example/AppTest.java", names)
+        self.assertTrue(any(n.startswith("_GPTPRO_EVIDENCE/") for n in names))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

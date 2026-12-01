@@ -1,13 +1,55 @@
+from hashlib import sha256
+import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
+from agent_scope_lease import CLAIM_SCHEMA
 import git_backlog_triage as triage
 from test_git_auto_commit_orchestrator import make_repo, write
 
 
 class TriageTest(unittest.TestCase):
+    def test_ownership_finds_own_claim_beyond_compact_limit(self):
+        path = "scripts/owned.py"
+        claims = [{"topic": f"older-{index}", "targets": [f"scripts/older{index}.py"]}
+                  for index in range(32)]
+        claims.append({"topic": "owned", "taskId": "task", "agent": "codex",
+                       "targets": [path], "leaseLifecycle": "live"})
+
+        def lease_tool(repo, script, args):
+            self.assertEqual(script, "agent_scope_lease.py")
+            full = "--all" in args
+            return 0, {"claims": claims if full else claims[:32],
+                       "claimsOmitted": 0 if full else 1, "leasesOmitted": 0,
+                       "leaseCounts": {}, "leases": [{"topic": "owned",
+                       "lifecycle": "live", "targetPaths": [path]}]}
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+                triage, "tool_json", side_effect=lease_tool):
+            blocked, _, _ = triage.ownership(Path(tmp), "task", "codex")
+        self.assertNotIn(path, blocked)
+        self.assertIn("scripts/older31.py", blocked)
+
+    def test_ownership_recovers_exact_claim_when_global_walk_omits_it(self):
+        task, topic, owner = "late-task", "late-topic", "late-owner"
+        path = "scripts/owned.py"
+        lease = {"topic": topic, "lifecycle": "live", "targetPaths": [path],
+                 "leaseId": "fixture-id", "taskIdHash": sha256(task.encode()).hexdigest(),
+                 "ownerHash": sha256(owner.encode()).hexdigest()}
+        report = {"leases": [lease], "claims": [], "leasesOmitted": 0, "claimsOmitted": 0,
+                  "leaseCounts": {}}
+        claim = {"schemaVersion": CLAIM_SCHEMA, "taskId": task,
+                 "agent": "codex", "topic": topic, "ownerId": owner, "leaseId": "fixture-id"}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(triage, "tool_json", return_value=(0, report)):
+            repo = Path(tmp)
+            claim_path = triage.claim_ref(task, topic)
+            write(repo, claim_path, json.dumps(claim))
+            self.assertNotIn(path, triage.ownership(repo, task, "codex")[0])
+            write(repo, claim_path, json.dumps({**claim, "ownerId": "other-owner"}))
+            self.assertIn(path, triage.ownership(repo, task, "codex")[0])
+
     def test_categorizes_foreign_staged_temp_and_bulk(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)

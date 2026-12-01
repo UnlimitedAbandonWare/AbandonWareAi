@@ -193,15 +193,62 @@ def untracked_entries(repo):
 
 
 def _crlf_only_paths(repo, tracked):
-    if not any(row["status"] == " M" for row in tracked):
+    modified = {row["path"] for row in tracked if row["status"] == " M"}
+    if not modified:
         return set()
-    all_diff = git(repo, "diff", "--name-only", "-z")
-    real_diff = git(repo, "diff", "--ignore-cr-at-eol", "--name-only", "-z")
-    if all_diff.returncode or real_diff.returncode:
+    # Read HEAD/index blobs in one cat-file --batch stream instead of `git diff --ignore-cr-at-eol`,
+    # which on Windows with core.autocrlf=true can still report EOL-only stat differences.
+    stage_proc = git(repo, "ls-files", "--stage", "-z")
+    if stage_proc.returncode:
         return set()
-    all_set = {p.decode("utf-8", errors="surrogateescape") for p in all_diff.stdout.split(b"\0") if p}
-    real_set = {p.decode("utf-8", errors="surrogateescape") for p in real_diff.stdout.split(b"\0") if p}
-    return all_set - real_set
+    oid_to_paths = {}
+    for entry in stage_proc.stdout.split(b"\0"):
+        if not entry or b"\t" not in entry:
+            continue
+        meta, raw_path = entry.split(b"\t", 1)
+        rel = raw_path.decode("utf-8", errors="surrogateescape")
+        if rel not in modified:
+            continue
+        parts = meta.split()
+        if len(parts) >= 2:
+            oid_to_paths.setdefault(parts[1].decode("ascii"), []).append(rel)
+    if not oid_to_paths:
+        return set()
+    batch_input = "".join(f"{oid}\n" for oid in oid_to_paths).encode("ascii")
+    cat_proc = run(
+        [gate.git_exe(), "--no-optional-locks", "-c", "core.fsmonitor=false", "cat-file", "--batch"],
+        repo,
+        data=batch_input,
+    )
+    if cat_proc.returncode:
+        return set()
+    buf = cat_proc.stdout
+    pos = 0
+    crlf_only = set()
+    while pos < len(buf):
+        nl = buf.find(b"\n", pos)
+        if nl == -1:
+            break
+        header = buf[pos:nl].decode("ascii", errors="replace").split()
+        pos = nl + 1
+        if len(header) >= 3 and header[1] == "blob":
+            oid = header[0]
+            size = int(header[2])
+            blob = buf[pos:pos + size]
+            pos += size + 1  # trailing LF after blob payload
+            norm_blob = blob.replace(b"\r\n", b"\n")
+            for rel in oid_to_paths.get(oid, ()):
+                try:
+                    disk = (repo / rel).read_bytes()
+                except OSError:
+                    continue
+                if disk.replace(b"\r\n", b"\n") == norm_blob:
+                    crlf_only.add(rel)
+        elif len(header) >= 2 and header[1] == "missing":
+            continue
+        else:
+            break
+    return crlf_only
 
 
 def write_resume_state(repo, report):

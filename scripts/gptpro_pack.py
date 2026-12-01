@@ -17,6 +17,7 @@ ChatGPT(GPT Pro)에 올려 분석을 맡긴다. **사용자 전용 수동 도구
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import re
@@ -26,6 +27,15 @@ import zipfile
 from datetime import datetime, timedelta, timezone
 from itertools import count
 from pathlib import Path
+
+if __name__ == "__main__":
+    for _stream_name in ("stdout", "stderr"):
+        _stream = getattr(sys, _stream_name, None)
+        if _stream and hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
 
 from awx_paths import resolve as _awx_resolve
 
@@ -119,6 +129,7 @@ DEFAULT_CONFIG = {
             "configs", "frontend/src", "frontend/scripts",
             "frontend/package.json", "frontend/next.config.mjs",
             "frontend/jsconfig.json", "agents.md", "README.md",
+            "UAW.txt", "docs/PRIMARY_SURFACE.md",
             ".env.example", "frontend/.env.example",
             "docs/PROJECT_STATUS.md", "docs/API_ROUTING_SPEC.md",
             "docs/architecture",
@@ -130,9 +141,11 @@ DEFAULT_CONFIG = {
         ]},
         # v2 (2026-10-03): core 파일 선택 + GPT Pro 맥락 섹션. vendor/min JS는
         # 새 프로필에서만 기본 제외 — 기존 main/core/full 선택 결과는 불변.
-        "ctx": {"extends": "core", "include": [], "context": True},
-        "evidence": {"extends": "ctx", "include": [], "context": True, "evidence": True},
-        "brief": {"extends": "core", "include": [], "context": True,
+        "ctx": {"extends": "core", "include": [], "context": True, "evidenceDigest": True},
+        "evidence": {"extends": "ctx", "include": [], "context": True, "evidence": True, "evidenceDigest": True},
+        "gptpro": {"extends": "evidence", "include": [{"path": "src/test", "ext": [".java"]}],
+                   "context": True, "evidence": True, "evidenceDigest": True, "keepVendor": False},
+        "brief": {"extends": "core", "include": [], "context": True, "evidenceDigest": True,
                   "skeletonJava": True,
                   "excludePaths": ["frontend/", "main/resources/static/",
                                    "main/resources/templates/",
@@ -199,7 +212,8 @@ def resolve_flags(profiles: dict, name: str):
         chain.append(spec)
         cur = spec.get("extends")
     for spec in reversed(chain):
-        for k in ("context", "skeletonJava", "excludePaths", "evidence"):
+        for k in ("context", "skeletonJava", "excludePaths", "evidence",
+                  "keepVendor", "evidenceDigest"):
             if k in spec:
                 flags[k] = spec[k]
     return flags
@@ -248,7 +262,7 @@ def name_block_reason(rel_l: str):
         return "secret-config-file"
     if ".secret" in leaf:
         return "secret-name-file"
-    if leaf == "auth.json":
+    if leaf in ("auth.json", "oauth.json"):
         return "auth-file"
     if leaf == "apikey" or APIKEY_LEAF.match(leaf):
         return "apikey-file"
@@ -427,10 +441,16 @@ def make_manifest(profile, sha, dirty, changed, included, excluded_counts,
             lines += [f"- truncated: {n}" for n in ctx.get("truncated", [])]
             lines += [f"- error: {n}" for n in ctx.get("errors", [])]
     lines += ["", "## working-tree changes at pack time (names only)"]
-    shown = changed[:200]
+    ordered_changed = changed
+    try:
+        import gptpro_pack_priority as _gpp
+        ordered_changed = _gpp.prioritize_changed_files(changed)
+    except Exception:
+        pass
+    shown = ordered_changed[:200]
     lines += [f"- {n}" for n in shown] or ["- (clean)"]
-    if len(changed) > len(shown):
-        lines.append(f"- ... +{len(changed) - len(shown)} more")
+    if len(ordered_changed) > len(shown):
+        lines.append(f"- ... +{len(ordered_changed) - len(shown)} more")
     return "\n".join(lines) + "\n"
 
 
@@ -471,16 +491,16 @@ def make_readme(root: Path, profile: str) -> str:
 
 ## 스택
 - Java {f['java']} + Spring Boot {f['springBoot']} (Gradle {f['gradle']}, Kotlin DSL)
-- LangChain4j {f['langchain4j']}, H2(file), 일부 Next.js 프론트/BFF (frontend/)
+- LangChain4j {f['langchain4j']}, H2(file), static Web UI (`main/resources/static/js/`) + Next.js BFF (`frontend/`)
 
 ## 한 줄 설명
-Conversate/ASR 전사 → 검색·보강 → LLM 힌트 생성 → Meta Ray-Ban Display 렌즈 표시를 하는
-Dynamic RAG Orchestration Platform이다. {cost} — 세부는 _RULES_AND_ROLES.md(있으면)와 configs/ 참조.
+P0 `/chat` (PageController → ChatApiController → ChatService → ChatWorkflow → 5-tier DynamicRagRoutePolicy, RetrieverChainConfig 기본 fixed) + P1 기기 어댑터(`com.example.lms.device.DeviceSurfaceAdapter`/`Registry` — Meta Ray-Ban Display · Even Realities G2 · Dabark) 구조의 AI RAG 플랫폼이다. {cost} — 세부는 _ARCHITECTURE_AND_FLOW.md, _ACTIVE_VS_LEGACY.md, _RULES_AND_ROLES.md 및 configs/ 참조.
 
 ## 폴더 지도
-- `main/java` — Spring 백엔드 (com.example.lms, ai.abandonware.nova)
-- `main/resources` — application*.yml/properties, static JS/CSS, templates, configs
-- `frontend/` — Next.js App Router BFF (app/api 프록시 + chat 페이지)
+- `main/java` — 활성 Spring 백엔드 (`com.example.lms`, `ai.abandonware.nova`, `com.example.lms.device`)
+- `main/resources` — `application*.yml/properties`, `static/` JS/CSS, `templates/` HTML, `configs`
+- `src/test/java` — 활성 단위/통합 테스트 (full/backup/gptpro 프로필)
+- `frontend/` — Next.js App Router BFF (`app/api` 프록시 + UI 페이지; `app/src/main/java_clean`·`project/src/main/java`는 비활성/부재 레거시)
 - `scripts/` — 진단/검증/에이전트 도구 (full 프로필만)
 - `configs/` — 라우팅·정책 YAML/JSON
 - `docs/` — PROJECT_STATUS.md(대표 현황), API_ROUTING_SPEC.md, architecture/
@@ -539,6 +559,20 @@ def collect(root: Path, include_specs):
         if any(spec_match(s, rel_l) for s in include_specs):
             matched.append(norm(rel))
     return sorted(set(matched)), git_ok
+
+
+def _run_post_verify(zp: Path, root: Path, args) -> bool:
+    if not getattr(args, "verify", False):
+        return True
+    try:
+        import gptpro_pack_verify as gpv
+        res = gpv.verify_zip_archive(zp, root, scan_fn=scan_text)
+    except Exception as exc:
+        print(f"[gptpro-pack] verify error: {type(exc).__name__}", file=sys.stderr)
+        return False
+    print(f"[gptpro-pack] verify ok={res.get('ok')} secretHits={res.get('secretHits')} "
+          f"gitParity={res.get('gitParity')} crcBad={len(res.get('badEntries') or [])}")
+    return bool(res.get("ok"))
 
 
 def cmd_pack(args) -> int:
@@ -647,9 +681,10 @@ def cmd_pack(args) -> int:
             ctx_meta["scopeExcludedCount"] = len(excluded_paths)
             print(f"[gptpro-pack] scope-excluded: {len(excluded_paths)} files "
                   f"({len(xpaths)} excludePaths)")
-        # vendor/min JS 기본 제외 (새 프로필만) — 이름·버전은 manifest로.
+        # vendor/min JS 기본 제외 (새 프로필만; keepVendor=true면 보존) — 이름·버전은 manifest로.
+        keep_vendor = bool(flags.get("keepVendor"))
         vend = [(r, s) for r, s in included
-                if not evidence_enabled and VENDOR_PATH.search(r.lower())]
+                if not evidence_enabled and not keep_vendor and VENDOR_PATH.search(r.lower())]
         if vend:
             vendor_list = []
             for rel, _ in vend:
@@ -705,6 +740,35 @@ def cmd_pack(args) -> int:
                 ctx_meta["focusTests"] = focus_tests
             print(f"[gptpro-pack] focus={','.join(focus)} "
                   f"main-matched={len(focus_rels)} tests-added={len(focus_tests)}")
+        # gptpro / --purpose bugfix (non-core/ctx/main/brief) 짝 테스트 자동 포함
+        purpose = (getattr(args, "purpose", None) or "general").lower()
+        if profile == "gptpro" or (purpose == "bugfix" and profile not in ("main", "core", "ctx", "brief")):
+            try:
+                import gptpro_pack_priority as _gpp
+                have = {r for r, _ in included}
+                paired_targets = _gpp.prioritize_changed_files(changed, focus)[:16] or [r for r, _ in included[:24]]
+                added_paired = []
+                for rel in _gpp.find_paired_tests(root, paired_targets, max_tests=16):
+                    if rel in have or name_block_reason(rel.lower()) or dir_block_reason(rel.lower()):
+                        continue
+                    p = root / rel
+                    try:
+                        sz = p.stat().st_size
+                    except OSError:
+                        continue
+                    if sz > max_file_mb * 1024 * 1024:
+                        continue
+                    text = read_text(p)
+                    if text is not None and scan_text(rel.lower(), text):
+                        continue
+                    included.append((rel, sz))
+                    have.add(rel)
+                    added_paired.append(rel)
+                if added_paired:
+                    included.sort(key=lambda t: t[0])
+                    ctx_meta["pairedTests"] = added_paired
+            except Exception:
+                pass
 
     captured = {}
     if evidence_enabled and not (args.dry_run or args.list):
@@ -806,7 +870,12 @@ def cmd_pack(args) -> int:
             sections, gen_meta = gpc.build_all(
                 root, profile, in_scope, changed, git_fn, max_file_mb, focus,
                 args.briefs, sha7, dirty, kst_now.strftime("%Y-%m-%d %H:%M KST"),
-                rel_list, scan_text)
+                rel_list, scan_text,
+                purpose=(getattr(args, "purpose", None) or "general"),
+                budget_mb=getattr(args, "context_budget_mb", None),
+                evidence_digest=bool(flags.get("evidenceDigest", True)),
+                deterministic=evidence_enabled,
+                included_sizes=included)
         finally:
             gpc._read=original_read
         ctx_meta.update(gen_meta)
@@ -893,6 +962,8 @@ def cmd_pack(args) -> int:
             zip_mb=zp.stat().st_size/1048576
             if zip_mb > max_zip_mb:
                 print(f'[gptpro-pack] WARNING: zip {zip_mb:.2f}MB > --max-zip-mb {max_zip_mb:g}.')
+            if not _run_post_verify(zp, root, args):
+                return 5
             return 0
         except Exception as error:
             # Exception text can contain credentials or source data.
@@ -932,6 +1003,8 @@ def cmd_pack(args) -> int:
         marker.write_text(str(zp), encoding="utf-8")
     except OSError:
         pass
+    if not _run_post_verify(zp, root, args):
+        return 5
     return 0
 
 
@@ -964,6 +1037,13 @@ def main(argv=None) -> int:
                    help='evidence: bounded related history, default 30 days; 3..90 and >= recent window')
     p.add_argument("--no-codex", action="store_true",
                    help="evidence: do not open Codex session records")
+    p.add_argument("--purpose", default="general",
+                   choices=["general", "architecture", "bugfix", "directive", "review"],
+                   help="context priority weighting purpose")
+    p.add_argument("--context-budget-mb", type=float, default=None,
+                   help="target budget hint in MB for _PACK_PRIORITY_PLAN.json")
+    p.add_argument("--verify", action="store_true",
+                   help="verify ZIP integrity, secret scan, and readiness after creation")
     p.add_argument("--no-pause", action="store_true",
                    help="consumed by Pack-GPTPro.bat; ignored here")
     p.add_argument("--no-explorer", action="store_true",
