@@ -29,7 +29,12 @@ function captureFixture(overrides={}){
   const client={state:{audioAvailable:true,audioFinished:true,role:'PHONE',linked:true},beginVoice:async()=>{starts++;},endVoice:async()=>{stops++;},voiceChunk:async(s,pcm)=>{chunks.push({s,length:pcm.length});}};
   Object.assign(env.navigator.mediaDevices,overrides);
   const c=createCapture({client,env,continuous:true,now:()=>time,setTimer(fn,ms){timers.set(++next,{fn,ms});return next;},clearTimer(id){timers.delete(id);}});
-  return{c,client,timers,track,chunks,media,contexts,get starts(){return starts;},get stops(){return stops;},get trackStops(){return trackStops;},frame(value=0){const pcm=new Int16Array(3840);pcm.fill(value);node.port.onmessage({data:{pcm:pcm.buffer}});},advance(ms){time+=ms;},async run(ms){const entry=[...timers].find(([,t])=>t.ms===ms);assert.ok(entry,'timer '+ms);timers.delete(entry[0]);await entry[1].fn();await flush();}};
+  return{c,client,timers,track,chunks,media,contexts,get starts(){return starts;},get stops(){return stops;},get trackStops(){return trackStops;},frame(value=0){const pcm=new Int16Array(3840);pcm.fill(value);node.port.onmessage({data:{pcm:pcm.buffer}});},advance(ms){time+=ms;},async run(ms,tol=250){
+    // Run the pending window once so a watchdog cannot hide the jittered retry.
+    const entries=[...timers].filter(([,t])=>t.ms>=ms&&t.ms<=ms+tol);
+    assert.ok(entries.length,'timer '+ms);
+    for(const [id,t] of entries){if(!timers.delete(id))continue;await t.fn();await flush();}
+  }};
 }
 for(const reason of ['assist_not_found','stale_epoch','network unavailable'])for(const successor of [false,true])test('cancelled initial capture ignores late '+reason+' failure'+(successor?' after a new start':''),async()=>{
   const f=captureFixture();let rejectBegin,attempts=0,reconnects=0;
