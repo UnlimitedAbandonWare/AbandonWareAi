@@ -1,0 +1,53 @@
+package com.example.lms.service;
+
+import com.example.lms.learning.context.RagLearningSupportContext;
+import com.example.lms.prompt.PromptContext;
+import com.example.lms.service.verbosity.VerbosityProfile;
+import org.junit.jupiter.api.Test;
+
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class ChatPromptContextStepTest {
+    @Test
+    void suppliedConversationKeepsTheConfirmedQuestionAndSearchRequirement() {
+        var conversation = new ChatConversationContext(
+                List.of(new ChatConversationContext.Turn("recent question", "recent answer")), "", List.of())
+                .withFocusGoogleSearch(true, true);
+        var context = contextFor(conversation);
+        assertEquals("confirmed", context.userQuery());
+        assertTrue(context.focusNativeGoogleSearch());
+        assertEquals("", context.history());
+        assertNull(context.lastAssistantAnswer());
+        assertEquals(2, conversation.roleMessages().size());
+    }
+
+    @Test
+    void ordinaryChatUsesOriginalQuestionAndKeepsConfirmedSubjectSeparate() {
+        var context = contextFor(ChatConversationContext.empty());
+        assertEquals("confirmed", context.userQuery());
+        assertTrue(context.systemInstruction().contains("네리아"));
+        assertFalse(context.focusNativeGoogleSearch());
+        assertEquals(List.of(), context.web());
+        assertEquals(List.of(), context.rag());
+        assertEquals("inline", context.citationStyle());
+        assertEquals("recent question", context.history());
+        assertEquals("recent answer", context.lastAssistantAnswer());
+    }
+
+    private static PromptContext contextFor(ChatConversationContext conversation) {
+        var turn = new ChatPromptContextStep.Turn("confirmed", "네리아", "recent answer",
+                "recent question", Map.of(), conversation, null);
+        var evidence = new ChatPromptContextStep.Evidence(true, null, List.of(), null, Map.of(),
+                RagLearningSupportContext.empty(), null);
+        var verbosity = new VerbosityProfile("standard", 0, 300, "enduser", "inline", List.of());
+        var policy = new ChatPromptContextStep.Policy("GENERAL", null, null, null, verbosity,
+                List.of(), null, null, null, null, null);
+        return ChatPromptContextStep.assemble(turn, evidence, policy, key -> null, key -> null).build();
+    }
+}
