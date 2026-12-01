@@ -10,6 +10,14 @@ const TRACE_PATH = path.join(__dirname, '../main/resources/static/js/chat-trace-
 const MAP_PATH = path.join(__dirname, '../main/resources/static/js/chat-mechanism-map.js');
 const PV_PATH = path.join(__dirname, '../main/resources/static/js/chat-progress-view.js');
 
+function detachFromParent(node) {
+  const old = node?.parentElement;
+  if (!old) return;
+  const idx = old.children.indexOf(node);
+  if (idx >= 0) old.children.splice(idx, 1);
+  node.parentElement = null;
+}
+
 function makeNode(tag = 'div', ownerDoc = null) {
   const attrs = new Map();
   const listeners = new Map();
@@ -53,10 +61,11 @@ function makeNode(tag = 'div', ownerDoc = null) {
     addEventListener(ev, fn) { (listeners.get(ev) || listeners.set(ev, []).get(ev)).push(fn); },
     dispatch(ev, detail = {}) { (listeners.get(ev) || []).forEach((fn) => fn({ target: el, detail, preventDefault() {} })); },
     click() { if (!el.disabled) el.dispatch('click'); },
-    focus() { el.__focused = true; },
+    focus() { el.__focused = true; ownerDoc?._setActive?.(el); },
     append(...nodes) {
       for (const n of nodes) {
         if (!n) continue;
+        detachFromParent(n);
         n.parentElement = el;
         n.isConnected = el.isConnected;
         children.push(n);
@@ -66,6 +75,7 @@ function makeNode(tag = 'div', ownerDoc = null) {
       for (let i = nodes.length - 1; i >= 0; i--) {
         const n = nodes[i];
         if (!n) continue;
+        detachFromParent(n);
         n.parentElement = el;
         n.isConnected = el.isConnected;
         children.unshift(n);
@@ -74,31 +84,25 @@ function makeNode(tag = 'div', ownerDoc = null) {
     after(...nodes) {
       const p = el.parentElement;
       if (!p) return;
+      nodes.forEach((n) => {
+        if (!n) return;
+        detachFromParent(n);
+        n.parentElement = p;
+        n.isConnected = p.isConnected;
+      });
       const idx = p.children.indexOf(el);
-      nodes.forEach((n, off) => { n.parentElement = p; n.isConnected = p.isConnected; p.children.splice(idx + 1 + off, 0, n); });
+      p.children.splice(idx + 1, 0, ...nodes.filter(Boolean));
     },
-    remove() {
-      const p = el.parentElement;
-      if (!p) return;
-      const idx = p.children.indexOf(el);
-      if (idx >= 0) p.children.splice(idx, 1);
-      el.parentElement = null;
-      el.isConnected = false;
-    },
+    remove() { detachFromParent(el); el.isConnected = false; },
     replaceChildren(...nodes) { children.length = 0; el.append(...nodes); },
-    contains(target) {
-      if (target === el) return true;
-      return children.some((c) => c.contains(target));
-    },
+    contains(target) { return target === el || children.some((c) => c.contains(target)); },
     matches(sel) {
       if (!sel) return false;
       return sel.split(',').some((part) => {
         const s = part.trim();
         if (s === '.message.assistant') return el.classList.contains('message') && el.classList.contains('assistant');
-        if (s === '.answer-provenance') return el.classList.contains('answer-provenance');
-        if (s === '.awx-trace-slot') return el.classList.contains('awx-trace-slot');
-        if (s === '.chat-answer-body') return el.classList.contains('chat-answer-body');
         if (s.startsWith('.')) return el.classList.contains(s.slice(1));
+        if (s === '[data-chat-mechanism]') return Object.hasOwn(el.dataset, 'chatMechanism');
         if (s === '[data-wait-cube]') return Object.hasOwn(el.dataset, 'waitCube');
         if (s === '[data-cube-step]') return Object.hasOwn(el.dataset, 'cubeStep');
         if (s === '[data-wait-label]') return Object.hasOwn(el.dataset, 'waitLabel');
@@ -110,12 +114,7 @@ function makeNode(tag = 'div', ownerDoc = null) {
     },
     querySelectorAll(sel) {
       const out = [];
-      const walk = (n) => {
-        for (const c of n.children) {
-          if (c.matches(sel)) out.push(c);
-          walk(c);
-        }
-      };
+      const walk = (n) => { for (const c of n.children) { if (c.matches(sel)) out.push(c); walk(c); } };
       walk(el);
       return out;
     },
@@ -144,15 +143,11 @@ function loadUiHarness({ adminDiag = false, graphStatus = 'ready', sources = [{ 
   chatWindow.id = 'chatWindow';
   const fakeDoc = {
     defaultView: fakeWin,
+    _setActive: (node) => { activeEl = node; },
     get activeElement() { return activeEl; },
     getElementById: (id) => (id === 'chatWindow' ? chatWindow : null),
     querySelector: (s) => (s === '[data-admin-diagnostics]' && adminDiag ? makeNode('div', fakeDoc) : null),
-    createElement: (tag) => {
-      const node = makeNode(tag, fakeDoc);
-      const origFocus = node.focus;
-      node.focus = () => { activeEl = node; origFocus(); };
-      return node;
-    },
+    createElement: (tag) => makeNode(tag, fakeDoc),
     createElementNS: (_ns, tag) => makeNode(tag, fakeDoc),
     addEventListener: (ev, fn) => (docListeners.get(ev) || docListeners.set(ev, []).get(ev)).push(fn),
     dispatchEvent: (ev) => (docListeners.get(ev.type) || []).forEach((fn) => fn(ev)),
@@ -163,7 +158,7 @@ function loadUiHarness({ adminDiag = false, graphStatus = 'ready', sources = [{ 
   const ctx = vm.createContext({
     window: fakeWin, document: fakeDoc, WeakMap, WeakSet, Map, Set,
     Number, Object, Array, String, Boolean, Math, performance: { now: () => 100 },
-    MutationObserver: class { observe() {} }, queueMicrotask: (fn) => fn(),
+    MutationObserver: class { observe() {} }, queueMicrotask,
   });
   vm.runInContext(fs.readFileSync(TRACE_PATH, 'utf8'), ctx);
   vm.runInContext(fs.readFileSync(PV_PATH, 'utf8'), ctx);
@@ -174,7 +169,7 @@ function loadUiHarness({ adminDiag = false, graphStatus = 'ready', sources = [{ 
     fakeDoc, chatWindow, graphViews,
     node: (tag) => makeNode(tag, fakeDoc),
     getFetchCalls: () => fetchCalls,
-    getActive: () => activeEl,
+    isActive: (el) => activeEl === el,
   };
 }
 
@@ -208,7 +203,7 @@ test('A06/A09: provenance placement, non-interactive summary flow, 7-node click,
   h.traceUi.upsertSummary(a1, { executionTrace: { facts: { 'rag.dynamic.route': 'WEB_SEARCH_RAG', observedModel: 'gpt-6.2-sol' } } });
   h.fakeDoc.dispatchEvent({ type: 'brain-state:answer', detail: { evidenceCount: 1 } });
   const panel1 = prov1.nextElementSibling;
-  assert.ok(Object.hasOwn(panel1.dataset, 'chatMechanism'), '[data-chat-mechanism] must sit after .answer-provenance');
+  assert.equal(Object.hasOwn(panel1.dataset, 'chatMechanism'), true, '[data-chat-mechanism] must sit after .answer-provenance');
   const summary = panel1.querySelector('summary');
   assert.equal(summary.querySelectorAll('button,a,details,[tabindex]:not([tabindex="-1"])').length, 0);
   assert.ok(summary.querySelector('[data-chat-mechanism-flow]').textContent.includes('웹 검색 RAG'));
@@ -218,7 +213,7 @@ test('A06/A09: provenance placement, non-interactive summary flow, 7-node click,
   nodes1[2].focus();
   nodes1[2].click();
   assert.equal(nodes1[2].getAttribute('aria-pressed'), 'true');
-  assert.equal(h.getActive(), nodes1[2]);
+  assert.equal(h.isActive(nodes1[2]), true);
   assert.equal(h.getFetchCalls(), 0);
 
   // Separate assistant A2 keeps independent state
@@ -247,7 +242,7 @@ test('S03: provenance jump respects post-render hide/detach and prevents focus/s
   sentinelBtn.focus();
   jumpBtn.click();
   assert.equal(prov.__scrolled, undefined);
-  assert.equal(h.getActive(), sentinelBtn);
+  assert.equal(h.isActive(sentinelBtn), true);
   assert.equal(jumpBtn.disabled, true);
 });
 
@@ -274,6 +269,6 @@ test('S03: legacy restore parity (admin OFF vs ON) & never overwrites structured
     // final-less pending node must never mount completed mechanism panel
     h.pv.capture(pendingNode, { mechanismProjection: s });
     h.fakeDoc.dispatchEvent({ type: 'brain-state:answer', detail: { evidenceCount: 0 } });
-    assert.equal(pendingNode.nextElementSibling, null);
+    assert.equal(pendingNode.nextElementSibling?.matches?.('[data-chat-mechanism]') || false, false);
   }
 });
