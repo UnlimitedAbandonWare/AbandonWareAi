@@ -19,6 +19,18 @@ class JavaMemberAssignmentTest(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         CP.secret_free((root / path).read_bytes(), path)
 
+    def test_response_lexeme_requires_the_exact_java_declaration_and_path(self):
+        path = "main/java/com/example/lms/api/ChatHarmonyTracePostprocessor.java"
+        lexeme = f"String {self.word} = text.substring(start, index + 1);"
+        self.scan(lexeme, path)
+        for text in (lexeme + "\n" + f'{self.word} = "synthetic-value";',
+                     "/*\n" + lexeme + "\n*/",
+                     lexeme.replace("index + 1", 'index + "synthetic-value"')):
+            with self.subTest(kind=text != lexeme), self.assertRaises(CP.CheckpointError):
+                self.scan(text, path)
+        with self.assertRaises(CP.CheckpointError):
+            self.scan(lexeme)
+
     def test_literal_expression_and_other_reference_remain_blocked(self):
         for rhs in ('"synthetic-value";', self.word + ' + "synthetic-value";', "otherValue;"):
             with self.subTest(rhs=rhs), self.assertRaises(CP.CheckpointError):

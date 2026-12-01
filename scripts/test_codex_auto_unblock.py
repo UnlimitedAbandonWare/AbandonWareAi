@@ -198,6 +198,35 @@ class BudgetTest(unittest.TestCase):
         self.assertFalse(r["allowed"])
         self.assertIn("auth-or-rate-fail-observed", r["reasons"])
 
+    def test_auth_class_tokens_block_extend_without_numeric_code(self):
+        # SSOT docs/API_ROUTING_SPEC.md §External API failure classification:
+        # 숫자 코드 없이 분류 토큰만 남은 ledger도 재시도·증액 금지 대상이다.
+        for token in ("KEY_INVALID_OR_EXPIRED", "PLAN_GATE",
+                      "FORBIDDEN_REGION_OR_IP", "QUOTA_OR_RATE_LIMIT",
+                      "QUOTA_OR_BALANCE"):
+            with self.subTest(token=token), tempfile.TemporaryDirectory() as td:
+                write(Path(td) / "journal.json", json.dumps(journal(
+                    "t-ffff6666", events=[
+                        {"kind": "verify", "text": "generation 10/10"},
+                        {"kind": "info", "text": "provider fail: " + token},
+                    ])))
+                r = self.run_budget(td)
+                self.assertFalse(r["allowed"])
+                self.assertIn("auth-or-rate-fail-observed", r["reasons"])
+
+    def test_http_402_billing_blocked_blocks_extend(self):
+        # DEMO1-API-ERROR-RETRY-TAXONOMY §0: 402=billing-blocked 재시도 금지.
+        with tempfile.TemporaryDirectory() as td:
+            write(Path(td) / "journal.json", json.dumps(journal(
+                "t-aaaa7777", events=[
+                    {"kind": "verify", "text": "generation 10/10"},
+                    {"kind": "info",
+                     "text": "upstream HTTP 402 billing-blocked"},
+                ])))
+            r = self.run_budget(td)
+        self.assertFalse(r["allowed"])
+        self.assertIn("auth-or-rate-fail-observed", r["reasons"])
+
     def test_already_extended_blocks_second(self):
         with tempfile.TemporaryDirectory() as td:
             write(Path(td) / "journal.json", json.dumps(journal(

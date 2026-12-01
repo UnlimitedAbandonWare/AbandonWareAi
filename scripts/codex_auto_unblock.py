@@ -83,6 +83,15 @@ def mask(text):
     return text
 
 
+def _diagnostic(stage, error=None, **details):
+    """Report only categories/codes; exception text and child output may be private."""
+    row = {"schemaVersion": "awx.codex-diagnostic.v1",
+           "component": "codex_auto_unblock", "stage": stage, **details}
+    if error is not None:
+        row["errorType"] = type(error).__name__
+    print(json.dumps(row, ensure_ascii=True), file=sys.stderr)
+
+
 def ledger_texts(ledger):
     """ledger 디렉터리의 판정 재료 텍스트를 모은다 (저널+보고서+handoff+감사)."""
     ledger = Path(ledger)
@@ -126,7 +135,18 @@ PRE_MODEL_RE = re.compile(
 MULT_RE = re.compile(r"[x×]\s*(\d+)")
 HARDCAP_RE = re.compile(
     r"hard[\s_-]?cap|절대\s*(증액|추가)\s*금지|증액\s*금지", re.IGNORECASE)
-AUTH_FAIL_RE = re.compile(r"\b(401|403|429)\b")
+# 재시도 금지 = SSOT docs/API_ROUTING_SPEC.md §External API failure
+# classification + DEMO1-API-ERROR-RETRY-TAXONOMY §0. 숫자 코드와 분류
+# 토큰 둘 다 잡는다 — ledger는 종종 코드 없이 클래스명만 남긴다.
+AUTH_FAIL_RE = re.compile(
+    r"\b(?:401|402|403|429)\b|"
+    r"KEY_INVALID_OR_EXPIRED|PLAN_GATE|FORBIDDEN_REGION_OR_IP|"
+    r"QUOTA_OR_(?:RATE_LIMIT|BALANCE)|"
+    r"auth[-_ ]?(?:invalid|blocked)|permission_denied|"
+    r"billing[-_ ]?blocked|rate_limited|insufficient_quota|"
+    r"credit_balance_exhausted|"
+    r"(?:organization|project)_(?:spend|usage)_limit_exceeded",
+    re.IGNORECASE)
 EXTENDED_RE = re.compile(
     r"D30|auto.?extend|자동\s*증액|증액\s*적용|live-budget", re.IGNORECASE)
 
@@ -400,13 +420,16 @@ def _scan_authoritative(root, paths, task=None):
         if scripts_dir not in sys.path:
             sys.path.insert(0, scripts_dir)
         import lease_conflict_autoflow as autoflow
-    except ImportError:
+    except ImportError as error:
+        _diagnostic("authoritative-import", error)
         return None
     try:
         targets = [autoflow.scope.canon(p) for p in paths]
         rep = autoflow.scan_report(Path(root).resolve(), targets,
                                    my_task=task)
-    except Exception:
+    except Exception as error:
+        # The compatibility fallback must carry the authority failure upstream.
+        _diagnostic("authoritative-scan", error)
         return None
     live, stale = [], []
     for row in rep.get("overlappingLeases", []):
@@ -495,20 +518,23 @@ def _waiter_turn_mine(my_ticket, now=None):
     d = my_ticket.parent
     try:
         tickets = sorted(d.glob("*.json"))
-    except OSError:
-        return True
+    except OSError as error:
+        _diagnostic("waiter-inventory", error)
+        return False  # An unreadable queue cannot prove that this turn is ours.
     my_created = None
     try:
         my_created = json.loads(my_ticket.read_text(
             encoding="utf-8", errors="replace")).get("createdAtUtc")
-    except (OSError, ValueError):
-        pass
+    except (OSError, ValueError) as error:
+        _diagnostic("waiter-own-record", error)
+        return False
     earliest, earliest_name = None, None
     for t in tickets:
         try:
             d2 = json.loads(t.read_text(encoding="utf-8", errors="replace"))
-        except (OSError, ValueError):
-            continue
+        except (OSError, ValueError) as error:
+            _diagnostic("waiter-peer-record", error)
+            return False
         exp = _parse_utc(d2.get("expiresAtUtc"))
         if exp is not None and exp <= now:
             continue  # 만료된 대기표는 건너뜀
@@ -534,8 +560,11 @@ def _default_heartbeat(task, root):
              str(Path(root) / "scripts" / "lease_conflict_autoflow.py"),
              "heartbeat", "--task", task],
             cwd=str(root), capture_output=True, text=True, timeout=30)
+        if proc.returncode != 0:
+            _diagnostic("heartbeat", exitCode=proc.returncode)
         return proc.returncode
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as error:
+        _diagnostic("heartbeat", error)
         return None
 
 
@@ -666,7 +695,8 @@ def write_pending(wait_dir, wait_id, rep, task=None, note=None):
         path.write_text(json.dumps(doc, ensure_ascii=False, indent=2),
                         encoding="utf-8")
         return str(path)
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError) as error:
+        _diagnostic("pending-record", error)
         return None
 
 
@@ -828,8 +858,8 @@ def lease_wait(paths, locks_dir, max_min="auto", interval=60, dry_run=False,
         if ticket is not None and not keep_ticket:
             try:
                 ticket.unlink(missing_ok=True)
-            except OSError:
-                pass
+            except OSError as error:
+                _diagnostic("waiter-cleanup", error)
 
 
 # ---------------------------------------------------------------------------

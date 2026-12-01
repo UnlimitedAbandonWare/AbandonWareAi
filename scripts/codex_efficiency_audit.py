@@ -33,6 +33,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from collections import Counter, defaultdict
@@ -55,6 +56,33 @@ DEFAULT_SESSIONS = Path.home() / ".codex" / "sessions"
 DEFAULT_TAIL_KIB = 1024
 EST_BYTES_PER_TOKEN = 4  # read_stats out_bytes 와 같은 바이트→토큰 근사 계열
 REUSE_DOC_TARGET_LIMIT = 1024  # per sampled session
+UAW_TOKEN_RE = re.compile(rb"[A-Za-z0-9_-]+")
+
+
+def _skill_scan_plan(names):
+    token_map = {}
+    complex_names = []
+    for name in names or []:
+        if not isinstance(name, str) or not name:
+            continue
+        raw = name.encode("utf-8")
+        if re.fullmatch(rb"[A-Za-z0-9_-]+", raw):
+            token_map[raw] = name
+        else:
+            complex_names.append(name)
+    return token_map, uaw._skill_name_re(complex_names)
+
+
+def _scan_skill_mentions(line, token_map, complex_re, mentions):
+    if token_map:
+        for match in UAW_TOKEN_RE.finditer(line):
+            name = token_map.get(match.group(0))
+            if name is not None:
+                mentions[name] = mentions.get(name, 0) + 1
+    if complex_re is not None:
+        for match in complex_re.finditer(line):
+            name = match.group(0).decode("utf-8", "replace")
+            mentions[name] = mentions.get(name, 0) + 1
 
 
 def _bucket(value):
@@ -565,6 +593,8 @@ class _SinglePassCollector:
         self.rs_dead = False
         self.uaw_obs = None
         self.uaw_skill_re = None
+        self.uaw_token_map = {}
+        self.uaw_complex_re = None
         self.uaw_selected = []
         self.uaw_alive = True
         self.entries = []
@@ -614,6 +644,8 @@ class _SinglePassCollector:
             (self.uaw_obs, self.uaw_skill_re,
              self.uaw_selected) = _uaw_selected(
                 self.sessions_dir, self.days, self.max_files)
+            self.uaw_token_map, self.uaw_complex_re = _skill_scan_plan(
+                (self.uaw_obs or {}).get("skillNames"))
         except Exception as exc:
             friction._nmb_warn("uaw_skill_friction", exc)
             self.uaw_alive = False
@@ -793,10 +825,8 @@ class _SinglePassCollector:
 
     def _uaw_feed(self, line, m):
         """uaw._scan_rollout 의 라인 단위 바이트 스캔과 동일."""
-        skill_re = self.uaw_skill_re
-        if skill_re is not None:
-            for mt in skill_re.finditer(line):
-                m["mentions"][mt.group(0).decode("utf-8", "replace")] += 1
+        _scan_skill_mentions(line, self.uaw_token_map,
+                             self.uaw_complex_re, m["mentions"])
         for key, pats in uaw._PATTERN_GROUPS:
             for pat in pats:
                 if pat in line:
@@ -867,7 +897,8 @@ class _SinglePassCollector:
         for cid, name, inp in calls:
             ob = outs[cid][0] if cid in paired else 0
             tot["out_bytes"] += ob
-            found = read_stats.files_in(inp)
+            found = (read_stats.files_in(inp)
+                     if ".md" in inp.lower() else ())
             for f, count in Counter(found).items():
                 s = per_file[f]
                 s["reads"] += count
@@ -1048,7 +1079,7 @@ def build_report(sessions_dir, days, max_files, top, repo_root=None,
     report.update(ctx["wait"])
     report["solAmplification"] = {k: amp.get(k) for k in (
         "sessionsMeasured", "delegation_ratio", "truncated_tokens_pct",
-        "doc_reread_bytes", "startup_lag_sec", "task_success_rate")}
+        "doc_reread_bytes", "startup_lag_sec", "task_success_rate", "detail")}
     report["errors"].extend(out["errors"][:10])
     report["scanProfile"] = ctx["bench"]
     report["elapsedMs"] = round((time.perf_counter() - started) * 1000, 1)

@@ -108,8 +108,9 @@ def cmd_packet(args) -> int:
     }
     delegate = (
         f"Use the {args.role} custom agent for this delegation packet.\n"
-        f"objective: {objective}\n"
-        + (f"scenario: {args.scenario}\n" if args.scenario else "")
+        f"objective: {json.dumps(objective, ensure_ascii=False)}\n"
+        + (f"scenario: {json.dumps(args.scenario, ensure_ascii=False)}\n"
+           if args.scenario else "")
         + f"deliveryMarker: {marker}\n"
         + f"allowed_write_paths: {json.dumps(allowed)}\n"
         + f"limits: browser_sends<={budget}, paid_calls=0, server_restarts=0, "

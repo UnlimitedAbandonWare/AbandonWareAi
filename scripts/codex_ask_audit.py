@@ -27,6 +27,19 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from codex_question_classifier import classify  # noqa: E402
 
+
+def _utf8_stdio():
+    # [WHY 2026-11-09] cp949 콘솔(Windows 기본)에서 em-dash/한글 출력이
+    # UnicodeEncodeError로 즉사하지 않게 stdout/stderr을 UTF-8 replace로 고정.
+    for _s in (sys.stdout, sys.stderr):
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError):
+            pass
+
+
+_utf8_stdio()
+
 KST = timezone(timedelta(hours=9))
 
 # 비밀값 가림 — 출력/evidence에 원문을 남기지 않는다.
@@ -299,6 +312,7 @@ def main(argv=None):
     ap.add_argument("--sessions-dir", help="override ~/.codex/sessions")
     ap.add_argument("--json", action="store_true", help="emit JSON")
     args = ap.parse_args(argv)
+    _utf8_stdio()
 
     if args.rollout:
         files = [args.rollout]
@@ -306,6 +320,12 @@ def main(argv=None):
     else:
         files = find_rollouts(args.days, args.sessions_dir)
         window = "days=%s files=%d" % (args.days, len(files))
+
+    notice = None
+    if args.rollout and not os.path.isfile(args.rollout):
+        notice = "rollout file not found: %s" % args.rollout
+    elif not files:
+        notice = "no rollout files matched (%s)" % window
 
     cards = []
     for f in files:
@@ -323,10 +343,12 @@ def main(argv=None):
         1 for a in free_asks if a["avoidable"])
 
     if args.json:
-        print(json.dumps({"window": window, "cards": cards,
+        print(json.dumps({"window": window, "notice": notice, "cards": cards,
                           "free_text_asks": free_asks,
                           "summary": summary}, ensure_ascii=False, indent=1))
     else:
+        if notice:
+            print("NOTICE: %s" % notice)
         print(render_table(cards, summary, window, free_asks))
     return 0
 

@@ -5,7 +5,7 @@
 // Every generation-bearing suite resolves its model through
 // scripts/test_model_policy.py (api-first until the 2026-12-30 cutoff) and the
 // child tools record each send to usage.jsonl under --run <this run id>.
-// Loopback only; there is no --public path. A suite that needs more
+// Standard suites are loopback only. A suite that needs more
 // generations than the remaining policy budget is NOT_RUN; if every API
 // candidate proves dead the run goes BLOCKED_API and later generation suites
 // are NOT_RUN (never a quiet local substitute). Evidence:
@@ -503,6 +503,82 @@ async function dispatchSuite(suite, ctx) {
   }
 }
 
+// ---------- chat-ui smoke ---------------------------------------------------
+// Read-only observable /chat fallback, activated only by
+// `--chat-ui-smoke <exact-url>`. Dispatches before suite config is read.
+// Exact allowlisted URL only, fresh context with serviceWorkers blocked, all
+// non-GET/HEAD routes aborted before navigation, never submits a generation,
+// never uses credentials. Receipt is one JSON line; blocked requests are a
+// count only -- no raw text, cookies, headers or error bodies.
+const CHAT_UI_SMOKE_URLS = new Set(['https://abandonwareai.kro.kr/chat',
+  'http://127.0.0.1:18180/chat']);
+const CHAT_UI_SMOKE_TEXT = 'chat-ui smoke synthetic probe';
+
+async function chatUiSmoke(argv) {
+  const emit = value => console.log(JSON.stringify(value));
+  if (argv.length !== 2 || argv[0] !== '--chat-ui-smoke') {
+    emit({ verdict: 'FAIL', check: 'chat-ui', reason: 'usage' });
+    return 2;
+  }
+  const url = argv[1];
+  if (!CHAT_UI_SMOKE_URLS.has(url)) {
+    emit({ verdict: 'FAIL', check: 'chat-ui', reason: 'url_not_allowed' });
+    return 2;
+  }
+  let chromium;
+  try { chromium = require('./chat_rag_golden_browser.js').loadChromium(); }
+  catch { emit({ verdict: 'FAIL', check: 'chat-ui', url, reason: 'playwright_missing' }); return 5; }
+  let browser;
+  try {
+    browser = await chromium.launch({ channel: 'msedge', headless: true,
+      args: ['--disable-gpu'], timeout: 15000 });
+  } catch { emit({ verdict: 'FAIL', check: 'chat-ui', url, reason: 'browser_launch_failed' }); return 1; }
+  let blockedRequests = 0;
+  try {
+    const ctx = await browser.newContext({ serviceWorkers: 'block' });
+    await ctx.route('**/*', route => {
+      const method = route.request().method();
+      if (method === 'GET' || method === 'HEAD') return route.continue();
+      blockedRequests += 1;
+      return route.abort('blockedbyclient');
+    });
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(10000);
+    const fail = (reason, extra) => {
+      emit(Object.assign({ verdict: 'FAIL', check: 'chat-ui', url, blockedRequests, reason }, extra));
+      return 1;
+    };
+    const resp = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => null);
+    if (!resp) return fail('navigation_failed');
+    const httpStatus = resp.status();
+    if (httpStatus !== 200) return fail('http_status_not_200', { httpStatus });
+    if (page.url() !== url) return fail('final_url_mismatch', { httpStatus });
+    const input = page.locator('#messageInput');
+    try { await input.waitFor({ timeout: 15000 }); }
+    catch { return fail('composer_missing', { httpStatus }); }
+    if (!await input.isEditable().catch(() => false))
+      return fail('composer_not_editable', { httpStatus });
+    const sendVisible = await page.locator('#sendBtn').isVisible().catch(() => false);
+    if (!sendVisible) return fail('send_not_visible', { httpStatus });
+    try {
+      await input.click();
+      await input.fill(CHAT_UI_SMOKE_TEXT);
+      if (await input.inputValue() !== CHAT_UI_SMOKE_TEXT)
+        return fail('composer_fill_mismatch', { httpStatus });
+      await input.fill('');
+      if (await input.inputValue() !== '') return fail('composer_clear_failed', { httpStatus });
+    } catch { return fail('composer_interaction_failed', { httpStatus }); }
+    emit({ verdict: 'PASS', check: 'chat-ui', url, httpStatus,
+      composerInteraction: true, sendVisible, blockedRequests });
+    return 0;
+  } catch {
+    emit({ verdict: 'FAIL', check: 'chat-ui', url, blockedRequests, reason: 'check_failed' });
+    return 1;
+  } finally {
+    await browser.close().catch(() => {});
+  }
+}
+
 // ---------- plan / orchestrate ------------------------------------------------
 async function runAgent(opts, deps) {
   deps = deps || defaultDeps();
@@ -703,8 +779,10 @@ function finish(result, evDir) {
 }
 
 async function main() {
+  const argv = process.argv.slice(2);
+  if (argv[0] === '--chat-ui-smoke') return chatUiSmoke(argv);
   let opts;
-  try { opts = parseArgs(process.argv.slice(2)); }
+  try { opts = parseArgs(argv); }
   catch (e) { console.log(JSON.stringify({ verdict: 'USAGE', reason: e.message })); return 2; }
   try {
     const result = await runAgent(opts);
@@ -723,7 +801,7 @@ async function main() {
   }
 }
 
-module.exports = { parseArgs, runAgent, defaultDeps, API_ROUTE, compareHistorical, faultSuiteDriver, routeOffline };
+module.exports = { parseArgs, runAgent, defaultDeps, API_ROUTE, compareHistorical, faultSuiteDriver, routeOffline, chatUiSmoke };
 if (require.main === module) {
   main().then(code => { process.exitCode = code; })
     .catch(e => { console.error(e.name + ': ' + e.message); process.exitCode = 1; });

@@ -215,11 +215,17 @@ def resolve_repo(raw: str, git_exe: str | None, timeout: float, *,
         require_registered_worktree(canonical, repo, git_exe, timeout)
     elif repo != canonical:
         marker = run_git(repo, ["config", "--local", "--get", "demo1.gittest"], git_exe, timeout)
+        if marker.returncode in (124, 127):
+            _check_proc(marker, "config")
         if marker.returncode != 0 or _text(marker.stdout) != "fixture":
             raise Denied("repo-not-allowed", 3)
     git_dir = run_git(repo, ["rev-parse", "--absolute-git-dir"], git_exe, timeout)
+    if git_dir.returncode in (124, 127):
+        _check_proc(git_dir, "rev-parse")
     if git_dir.returncode != 0:
         git_dir = run_git(repo, ["rev-parse", "--git-dir"], git_exe, timeout)
+        if git_dir.returncode in (124, 127):
+            _check_proc(git_dir, "rev-parse")
     resolved = _text(git_dir.stdout)
     if git_dir.returncode != 0 or not resolved or not (repo / resolved / "HEAD").exists():
         raise Denied("not-a-git-repo", 3)
@@ -264,6 +270,8 @@ def cmd_head_rev(repo: Path, args, git_exe):
     commit = _text(head.stdout)
     branch = run_git(repo, ["rev-parse", "--abbrev-ref", "HEAD"],
                      git_exe, args.timeout)
+    if branch.returncode in (124, 127):
+        _check_proc(branch, "rev-parse")
     name = _text(branch.stdout) if branch.returncode == 0 else ""
     detached = not name or name == "HEAD"
     payload = {"ok": True, "repo": str(repo), "commit": commit,
@@ -541,13 +549,10 @@ def _experience_name_set(repo, argv, paths, git_exe, timeout, *, numstat=False) 
     if not paths:
         return set()
     # Avoid spawning many Windows git processes for bulk historical commits.
-    if len(paths) > 32:
+    if len(paths) > 32 and not numstat:
         proc = run_git(repo, list(argv), git_exe, timeout)
         _check_proc(proc, "experience-freshness")
-        wanted = set(paths)
-        if numstat:
-            return {e["path"] for e in _numstat_entries(proc.stdout)} & wanted
-        return set(_lines_z(proc.stdout)) & wanted
+        return set(_lines_z(proc.stdout)) & set(paths)
     # Leave room for Git's fixed argv and Windows command-line quoting.
     batches, batch, size = [], [], 0
     for path in paths:
@@ -569,19 +574,82 @@ def _experience_name_set(repo, argv, paths, git_exe, timeout, *, numstat=False) 
     return names
 
 
+def _experience_head_entries(repo, head, paths, git_exe, timeout) -> dict[str, tuple[str, str]]:
+    proc = run_git(repo, ["ls-tree", "-r", "-z", head], git_exe, timeout)
+    _check_proc(proc, "experience-head-tree")
+    entries = {}
+    for row in _lines_z(proc.stdout):
+        info, _, path = row.partition("\t")
+        if path in paths:
+            mode, _, oid = info.split()
+            entries[path] = (mode, oid)
+    return entries
+
+
+def _experience_hidden_edits(repo, tracked, paths, git_exe, timeout) -> set[str]:
+    # Git trusts assume-unchanged and skip-worktree entries even without fsmonitor.
+    proc = run_git(repo, ["ls-files", "-v", "-z"], git_exe, timeout)
+    _check_proc(proc, "experience-index-flags")
+    hidden = {row[2:] for row in _lines_z(proc.stdout) if row[0].islower() or row[0] == "S"}
+    hidden &= paths
+    if not hidden:
+        return set()
+    config = run_git(repo, ["config", "--bool", "--default", "true", "--get", "core.filemode"],
+                     git_exe, timeout)
+    _check_proc(config, "experience-filemode")
+    check_mode = _text(config.stdout) == "true"
+    changed = set()
+    for path in sorted(hidden):
+        mode, oid = tracked[path]
+        if mode == "160000":
+            continue
+        target = repo / path
+        if target.is_symlink():
+            if mode != "120000":
+                changed.add(path)
+                continue
+            link = os.fsencode(os.readlink(target))
+            algorithm = "sha1" if len(oid) == 40 else "sha256"
+            blob = hashlib.new(algorithm, f"blob {len(link)}\0".encode() + link).hexdigest()
+        else:
+            resolved = target.resolve()
+            if (not target.is_file() or not resolved.is_relative_to(repo)
+                    or _forbidden_path(resolved.relative_to(repo).as_posix())):
+                changed.add(path)
+                continue
+            if check_mode and mode in {"100644", "100755"}:
+                executable = bool(target.stat().st_mode & 0o100)
+                if executable != (mode == "100755"):
+                    changed.add(path)
+                    continue
+            proc = run_git(repo, ["hash-object", "--", path], git_exe, timeout)
+            _check_proc(proc, "experience-worktree-blob")
+            blob = _text(proc.stdout)
+        if blob != oid:
+            changed.add(path)
+    return changed
+
+
 def _mark_experience_freshness(repo, entries, head, git_exe, timeout) -> None:
-    paths = sorted({path for entry in entries for path in entry["changedFiles"]})
+    paths = {path for entry in entries for path in entry["changedFiles"]}
+    if not paths:
+        return
     query = lambda argv, paths: _experience_name_set(repo, argv, paths, git_exe, timeout)
-    tracked = query(["ls-tree", "-r", "-z", "--name-only", head], paths)
+    tracked = _experience_head_entries(repo, head, paths, git_exe, timeout)
+    missing = {path for path, (mode, _) in tracked.items()
+               if not os.path.lexists(repo / path) or (
+                   mode != "160000" and not (repo / path).is_symlink() and (repo / path).is_dir())}
+    present = tracked.keys() - missing
     diff_flags = ["-z", "--no-renames", "--no-ext-diff", "--no-textconv"]
-    # diff-index preserves the index. Numstat filters stat-only changes by content.
+    # Numstat reads worktree content. Keep it scoped to the already filtered paths.
     dirty = _experience_name_set(repo, ["diff-index", "--numstat", *diff_flags, head],
-                                 paths, git_exe, timeout, numstat=True)
+                                 sorted(present), git_exe, timeout, numstat=True)
+    if present - dirty:
+        dirty.update(_experience_hidden_edits(repo, tracked, present - dirty, git_exe, timeout))
     diff = ["diff", "--name-only", *diff_flags]
-    missing = {path for path in tracked if not os.path.lexists(repo / path)}
     for entry in entries:
         changed = set(entry["changedFiles"])
-        if changed - tracked or changed & missing:
+        if changed - present:
             entry["sourceFreshness"] = "deleted"
         elif (changed & dirty or entry["sha"] != head
               and query([*diff, entry["sha"], head], sorted(changed))):
@@ -667,6 +735,8 @@ def cmd_index_lock(repo: Path, args, git_exe):
             idx = run_git(wt, ["rev-parse", "--path-format=absolute",
                                "--git-path", "index"], git_exe,
                           args.timeout)
+            if idx.returncode in (124, 127):
+                _check_proc(idx, "rev-parse")
             if idx.returncode != 0:
                 row["state"] = "unresolved"
             else:

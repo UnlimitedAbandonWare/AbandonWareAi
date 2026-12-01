@@ -2,6 +2,7 @@
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -14,6 +15,8 @@ SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 import checkpoint_doctor as doctor
 import codex_work_checkpoint as ck
+
+CLEANUP_HELPER = Path(ck.__file__).resolve().parents[1] / ".agents/skills/demo1-completed-directive-cleanup/scripts/cleanup_completed_directives.ps1"
 
 
 class ContinuityDeliveryTest(unittest.TestCase):
@@ -66,6 +69,99 @@ class ContinuityDeliveryTest(unittest.TestCase):
                                        expected_revision=self.contract["revision"],
                                        complete=True, environment="fixture")
 
+    def store_raw_state(self, text):
+        """Write deliberately malformed fixture bytes without the production writer."""
+        self.state.write_text("continuity: " + text + "\n", encoding="utf-8")
+        return self.state.read_bytes()
+
+    def test_duplicate_top_level_status_cannot_silently_replace_pause(self):
+        raw=json.dumps(self.contract).replace('"taskStatus": "active"','"taskStatus":"paused","taskStatus":"active"')
+        before=self.store_raw_state(raw)
+        result=doctor.check_launch_state(self.root,self.task,self.contract['instructionRef'],1)
+        self.assertFalse(result['allowed'])
+        self.assertEqual(self.state.read_bytes(),before)
+    def test_escaped_duplicate_and_nested_claim_keys_are_rejected(self):
+        raw=json.dumps(self.contract)
+        variants=[raw.replace('"revision": 1','"revision":0,"revis\\u0069on":1'),
+                  raw.replace('"remaining": []','"remaining":[{"amount":-2.5,"amount":2.5}]')]
+        for text in variants:
+            with self.subTest(shape='duplicate-field'):
+                self.store_raw_state(text)
+                with self.assertRaises(ValueError):doctor.read_contract(self.state)
+    def test_nonfinite_json_constants_and_overflow_are_not_launchable(self):
+        for number in ('NaN','Infinity','-Infinity','1e999'):
+            with self.subTest(number=number):
+                self.store_raw_state(json.dumps(self.contract).replace('"remaining": []','"remaining":[{"amount":'+number+'}]'))
+                self.assertFalse(doctor.check_launch_state(self.root,self.task,self.contract['instructionRef'],1)['allowed'])
+    def test_nonfinite_in_memory_update_preserves_current_state(self):
+        for number in (float('nan'),float('inf'),float('-inf')):
+            with self.subTest(kind='nonfinite-update'):
+                before=self.store_raw_state(json.dumps(self.contract))
+                update=copy.deepcopy(self.contract);update['revision']=2;update['remaining']=[{'amount':number}]
+                with self.assertRaises(ValueError):doctor.write_contract(self.state,update,expected_revision=1)
+                self.assertEqual(self.state.read_bytes(),before)
+                self.assertFalse(self.state.with_name('state.md.write-lock').exists())
+
+    def test_abrupt_writer_exit_does_not_strand_the_next_revision(self):
+        self.save()
+        script = ("import os, sys; from pathlib import Path; "
+                  "sys.path.insert(0, sys.argv[1]); from checkpoint_doctor import state_write_lock; "
+                  "lock = state_write_lock(Path(sys.argv[2])); lock.__enter__(); os._exit(0)")
+        result = subprocess.run([sys.executable, "-B", "-c", script, str(SCRIPTS), str(self.state)],
+                                capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0)
+        self.contract["revision"] = 2
+        doctor.write_contract(self.state, self.contract, expected_revision=1)
+        self.assertEqual(doctor.read_contract(self.state)["revision"], 2)
+    def test_finite_values_unicode_and_repeated_values_remain_lossless(self):
+        self.contract['remaining']=[{'negative':-2.5,'zero':0.0,'scientific':1e-4,'nested':{'negative':-2.5}}]
+        before=self.store_raw_state(json.dumps(self.contract,ensure_ascii=False))
+        self.assertEqual(doctor.read_contract(self.state),self.contract)
+        self.assertTrue(doctor.check_launch_state(self.root,self.task,self.contract['instructionRef'],1,
+                                                hashlib.sha256(before).hexdigest())['allowed'])
+
+    def test_usage_error_emits_one_json_remedy_line_on_stdout(self):
+        self.save()
+        result = subprocess.run([sys.executable, "-B", str(SCRIPTS / "checkpoint_doctor.py"),
+            "--check-launch", "--state", str(self.state), "--task-id", self.task,
+            "--latest-instruction-ref", "user:fixture-1", "--expected-revision", "1"],
+            capture_output=True, text=True)
+        self.assertEqual(2, result.returncode)
+        out = json.loads(result.stdout)
+        self.assertEqual("usage-error", out["reason"])
+        self.assertIn("--run", out["remedies"]["usage-error"])
+        self.assertTrue(out["nextAction"])
+
+    def test_gate_hold_report_carries_per_code_remedies_and_next_action(self):
+        self.contract["deliverables"][0]["deliveries"][0]["status"] = "BLOCKED"
+        self.save()
+        code, out = self.cli()
+        self.assertEqual(5, code, out)
+        self.assertIn("delivery-not-verified", out["errors"])
+        self.assertIn("delivery-not-verified", out["remedies"])
+        self.assertEqual(out["remedies"]["delivery-not-verified"], out["nextAction"])
+
+    def test_missing_run_checkpoint_reports_next_action(self):
+        result = subprocess.run([sys.executable, "-B", str(SCRIPTS / "checkpoint_doctor.py"),
+            "--root", str(self.root), "--run", str(self.root / "absent-run")],
+            capture_output=True, text=True)
+        self.assertEqual(2, result.returncode)
+        out = json.loads(result.stdout)
+        self.assertEqual("error", out["status"])
+        self.assertIn("--latest", out["nextAction"])
+
+    def test_non_ascii_output_survives_hostile_stdio_encoding(self):
+        run = self.root / "legacy"
+        run.mkdir()
+        (run / "checkpoint.json").write_text(json.dumps(
+            {"status": "verified", "nextAction": "한국어 다음 단계"}), encoding="utf-8")
+        env = dict(os.environ, PYTHONIOENCODING="cp1252")
+        result = subprocess.run([sys.executable, "-B", str(SCRIPTS / "checkpoint_doctor.py"),
+            "--root", str(self.root), "--run", str(run)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("한국어", result.stdout)
+
     def test_T1_attachment_success_cannot_replace_blocked_downloads(self):
         self.contract["deliverables"][0]["deliveries"][0]["status"] = "BLOCKED"
         self.save()
@@ -110,6 +206,19 @@ class ContinuityDeliveryTest(unittest.TestCase):
         self.assertIn("delivery-evidence-stale", doctor.check_continuity(
             self.state, latest_ref="user:resume-new-scope", expected_revision=2,
             complete=True, environment="fixture")["errors"])
+
+    def test_closed_or_paused_task_cannot_resume_or_complete_under_same_instruction(self):
+        for previous, target in (("paused", "active"), ("paused", "completed"),
+                                 ("cancelled", "active"), ("cancelled", "completed"),
+                                 ("completed", "active")):
+            with self.subTest(previous=previous, target=target), tempfile.TemporaryDirectory() as tmp:
+                state = Path(tmp) / "state.md"
+                original = dict(self.contract, taskStatus=previous)
+                doctor.write_contract(state, original, expected_revision=0)
+                update = dict(original, revision=2, taskStatus=target)
+                with self.assertRaisesRegex(ValueError, "instruction-change-required"):
+                    doctor.write_contract(state, update, expected_revision=1)
+                self.assertEqual(original, doctor.read_contract(state))
 
     def test_T6_failure_stays_action_target_environment_specific(self):
         self.contract["accessFailures"] = [{"action": "read", "target": "fixture:A",
@@ -349,6 +458,8 @@ class ContinuityDeliveryTest(unittest.TestCase):
             doctor.write_contract(self.state, self.contract, expected_revision=0)
         self.assertEqual(before, self.state.read_bytes())
 
+    @unittest.skipUnless(CLEANUP_HELPER.is_file(),
+                         "cleanup helper ps1 is not present in this checkout")
     def test_finalization_lock_and_postimage_check_reject_concurrent_state_change(self):
         self.save()
         run = self.state.parent / "cycle-race"
@@ -540,6 +651,20 @@ class RequestContractTest(unittest.TestCase):
                 "--request-contract", str(linked), "--root", folder], capture_output=True, text=True)
             self.assertEqual(2, result.returncode, result.stderr)
             self.assertEqual("REJECTED", json.loads(result.stdout)["status"])
+
+    def test_cli_hold_surfaces_stage_blocker_remedies(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "request.json"
+            doc = self.contract()
+            doc["stages"][0]["api"] = None
+            source.write_text(json.dumps(doc), encoding="utf-8")
+            result = subprocess.run([sys.executable, "-B", str(SCRIPTS / "checkpoint_doctor.py"),
+                "--request-contract", str(source), "--root", folder],
+                capture_output=True, text=True)
+            self.assertEqual(5, result.returncode, result.stderr)
+            out = json.loads(result.stdout)
+            self.assertIn("missing-slot:api", out["remedies"])
+            self.assertTrue(out["nextAction"])
 
     def test_cli_ready_hold_rejected_are_read_only(self):
         with tempfile.TemporaryDirectory() as folder:
