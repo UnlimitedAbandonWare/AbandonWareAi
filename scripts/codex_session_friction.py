@@ -13,13 +13,20 @@ Usage:
         [--days N]                     (default: 3; filename-date window)
         [--samples N]                  (max evidence samples per class; default 6)
         [--json-out PATH]              (also write the report JSON here)
+        [--tool-summary]                (bounded, aggregate-only shell tool report)
+        [--sol-amplification]           (SOL-vs-Devin amplification section only;
+                                         the same block is embedded in every report)
         [--pretty]
 
 Never prints secret VALUES: hold samples keep only file/line/pattern-name
 fields; matched text is never echoed back.
 """
 import argparse
+import hashlib
+import heapq
 import json
+import ntpath
+import os
 import re
 import statistics
 import sys
@@ -30,13 +37,34 @@ from pathlib import Path
 for _stream in (sys.stdout, sys.stderr):
     try:
         _stream.reconfigure(errors="replace")
+    # nmb1110: best-effort — cp949 콘솔에서 깨짐 방지용 재설정; 실패해도 출력은 진행됨
     except (AttributeError, ValueError, OSError):
         pass
 
-# --- byte patterns counted without json parsing ------------------------------
+_NMB_WARNED = set()  # (func, exc_type, note) — 동일 삼킴의 stderr 홍수 방지
+
+
+def _nmb_warn(func, exc, note=""):
+    """삼켜지던 실패를 위로 보이게 하는 stderr 한 줄: [NMB] <함수>: <예외타입>: <메시지 80자>."""
+    key = (func, type(exc).__name__, str(note)[:40])
+    if key in _NMB_WARNED:
+        return
+    _NMB_WARNED.add(key)
+    msg = str(exc)
+    if len(msg) > 80:
+        msg = msg[:77] + "..."
+    suffix = (" [%s]" % str(note)[:40]) if note else ""
+    print("[NMB] %s: %s: %s%s" % (func, type(exc).__name__, msg, suffix),
+          file=sys.stderr)
+
+# --- signatures in observed tool output --------------------------------------
 TRUNC_TOKEN_RE = re.compile(rb"Warning: truncated output \(original token count: (\d+)\)")
 TRUNC_LEN_RE = re.compile(rb"\[truncated, original length (\d+)\]")
 REASON_RE = re.compile(rb'"(?:reason|firstBlockingRule)":\s*"([^"\\]{1,120})"')
+REPORT_REASON_CODES = frozenset((
+    "uaw_brief_gate", "source-lease-drift", "secret-pattern", "index-lock",
+    "target-path-invalid", "lease-conflict", "pc_codex_cap", "permission-denied",
+))
 REFUSED_WORD_RE = re.compile(rb"refus(?:ed|al)[- ]?as[- ][a-z0-9-]+|refused[- ][a-z0-9-]{2,60}")
 
 SIMPLE_COUNTERS = {
@@ -55,10 +83,6 @@ SIMPLE_COUNTERS = {
     "source_lease_drift": rb"source-lease-drift",
     "secret_pattern_any": rb"secret-pattern",
 }
-
-STRUCT_MARKERS = (b'"token_usage_record"', b'"type":"compacted"', b'"name":"wait"',
-                  b'"name":"spawn_agent"', b'"name":"js"', b'McpToolCall',
-                  b'CommandExecution')
 
 FILENAME_DATE = re.compile(r"rollout-(\d{4})-(\d{2})-(\d{2})T")
 
@@ -84,15 +108,172 @@ BEARER_VALUE_RE = re.compile(r"\bbearer\s+[^\s\"'<>]+", re.IGNORECASE)
 ARGS_ERROR_RE = re.compile(
     r"unrecognized argument|invalid choice|expected one argument", re.IGNORECASE)
 LONG_RUN_SECONDS = 600.0
+TOOL_FAMILIES = {
+    "rg": "rg", "git": "git", "python": "python", "python3": "python", "py": "python",
+    "node": "node", "npm": "node", "npx": "node", "gradlew": "gradle", "gradle": "gradle",
+    "powershell": "powershell", "pwsh": "powershell", "get-content": "powershell",
+    "get-childitem": "powershell", "get-item": "powershell", "test-path": "powershell",
+    "get-command": "powershell", "get-ciminstance": "powershell",
+}
+COMMAND_HEAD = re.compile(r"""^\s*(?:&\s+)?(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s;&|]+))(?=\s|$)""")
+SPRING_CYCLE_TOOLS = {
+    "gradle": "gradle", "gradlew": "gradle", "gradle.bat": "gradle",
+    "gradlew.bat": "gradle", "gradle.cmd": "gradle", "gradlew.cmd": "gradle",
+    "gradle_truth_gate.ps1": "gradle", "agent_port_lease.py": "portLease",
+    "safe_service_port_ctl.py": "portLease", "build_freshness_probe.py": "buildFreshnessProbe",
+    "start-rag.bat": "restartReload", "close-rag.bat": "restartReload",
+    "reload-rag.bat": "restartReload", "dev_reload.ps1": "restartReload",
+    "smoke_isolated_jar.py": "smokeIsolatedJar",
+}
+
+# --- SOL 6.2 token-to-work amplification --------------------------------------
+POLL_CALL_NAMES = frozenset(("wait", "wait_agent", "sleep"))
+DOC_PATH_RE = re.compile(
+    r"([\w.\-/\\]*[\w.\-]+\.(?:md|markdown|txt|adoc|rst|log))\b", re.IGNORECASE)
+DOC_READ_CMD_RE = re.compile(
+    r"\b(?:get-content|gc|cat|type|more|select-string|findstr)\b|\.read_text\s*\(",
+    re.IGNORECASE)
 
 
-def file_date(path):
+def _parse_ts(value):
+    """rollout 레코드 상단 timestamp(ISO-8601) -> epoch 초 또는 None."""
+    if not isinstance(value, str) or len(value) < 10:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _doc_targets(command_text):
+    """문서 읽기 명령의 정규화 대상 집합(/ 구분·소문자·선행 ./ 제거)."""
+    if not DOC_READ_CMD_RE.search(command_text or ""):
+        return set()
+    targets = set()
+    for match in DOC_PATH_RE.finditer(command_text):
+        target = match.group(1).strip("\"'").replace("\\", "/").lower().lstrip("./")
+        if target:
+            targets.add(target)
+    return targets
+
+
+def mcp_server_family(server):
+    name = (server.casefold().replace("-", "_").removeprefix("mcp__")
+            if isinstance(server, str) else "")
+    return MCP_TOOL_FAMILIES.get(name, "other-mcp")
+
+
+def command_family(command):
+    if not command:
+        return "other"
+    first = ntpath.basename(str(command[0])).lower().removesuffix(".exe")
+    if first not in ("powershell", "pwsh", "cmd") or len(command) == 1:
+        return TOOL_FAMILIES.get(first.removesuffix(".cmd").removesuffix(".bat"), "other")
+    if str(command[-2]).lower() not in ("-command", "-c", "/c"):
+        return TOOL_FAMILIES.get(first, "other")
+    shell_text = str(command[-1])
+    match = COMMAND_HEAD.match(shell_text)
+    if not match or shell_text.lstrip().startswith(("'", '"')):
+        return "other"
+    head = ntpath.basename(next(value for value in match.groups() if value)).lower()
+    return TOOL_FAMILIES.get(re.sub(r"\.(?:exe|cmd|bat)$", "", head), "other")
+
+
+def _rg_search(command):
+    """Extract a single rg invocation without treating shell pipelines as rg."""
+    if not command:
+        return None
+    executable = ntpath.basename(str(command[0])).lower().removesuffix(".exe")
+    if executable == "rg":
+        args = command[1:]
+        faithful_exit = True
+    elif executable in ("powershell", "pwsh", "cmd"):
+        if len(command) < 3 or str(command[-2]).lower() not in ("-command", "-c", "/c"):
+            return None
+        text = str(command[-1])
+        # cmd /c propagates rg's real exit code; a bare pwsh -Command line does
+        # not (rg exit>=2 collapses to 1), so unforwarded searches only qualify
+        # when rg cannot hide its own error output behind --no-messages.
+        faithful_exit = executable == "cmd"
+        if executable != "cmd":
+            forwarding = re.search(r";[ \t]*exit[ \t]+\$LASTEXITCODE[ \t]*$", text, re.IGNORECASE)
+            if forwarding is not None:
+                faithful_exit = True
+                text = text[:forwarding.start()]
+        if re.search(r"[\r\n;&|<>`$()%!]", text.lstrip().removeprefix("&")):
+            return None
+        head = COMMAND_HEAD.match(text)
+        if head is None:
+            return None
+        program = ntpath.basename(next(value for value in head.groups() if value)).lower()
+        if program not in ("rg", "rg.exe"):
+            return None
+        args = _shell_words(text[head.end():])
+    else:
+        return None
+    return args, faithful_exit
+
+
+def is_plain_rg_search(command):
+    """Recognize single rg searches with no quiet assertion or masked shell error."""
+    invocation = _rg_search(command)
+    if invocation is None:
+        return False
+    args, faithful_exit = invocation
+    for arg in args:
+        bare = _unquote_arg(arg).lower()
+        if bare == "--quiet" or re.fullmatch(r"-[a-z]*q[a-z]*", bare):
+            return False
+        if not faithful_exit and bare == "--no-messages":
+            return False
+    return True
+
+
+def _verified_native_rg_no_match(command, args, item, payload):
+    """Confirm native rg with explicit --no-config, a pattern, and a verifiable local path."""
+    if ntpath.basename(str(command[0])).lower() not in ("rg", "rg.exe"):
+        return False
+    operands = []
+    options = True
+    has_no_config = False
+    for arg in args:
+        if options and arg == "--":
+            options = False
+        elif options and arg.startswith("-"):
+            if arg == "--no-config":
+                has_no_config = True
+            elif arg not in ("-n", "--line-number", "-F", "--fixed-strings",
+                             "-i", "--ignore-case", "-S", "--smart-case"):
+                return False
+        else:
+            operands.append(arg)
+    if not has_no_config:
+        return False
+    if len(operands) != 2 or not operands[0] or operands[1] in ("", "-"):
+        return False
+    target = Path(operands[1])
+    if not target.is_absolute():
+        cwd = item.get("cwd") or payload.get("cwd")
+        if not isinstance(cwd, str) or not Path(cwd).is_absolute():
+            return False
+        target = Path(cwd) / target
+    if target.drive.startswith("\\"):
+        return False
+    try:
+        return target.exists()
+    except OSError:
+        return False
+
+
+def file_date(path, *, warn=True):
     m = FILENAME_DATE.search(path.name)
     if not m:
         return None
     try:
         return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-    except ValueError:
+    except ValueError as exc:
+        if warn:
+            _nmb_warn("file_date", exc, path.name)
         return None
 
 
@@ -112,10 +293,12 @@ def parse_since(value):
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
         try:
             return date(int(text[:4]), int(text[5:7]), int(text[8:10]))
-        except ValueError:
+        except ValueError as exc:
+            _nmb_warn("parse_since", exc, text[:40])
             return None
     if re.fullmatch(r"\d+", text):
         return date.today() - timedelta(days=max(0, int(text) - 1))
+    _nmb_warn("parse_since", ValueError("unrecognized --since value"), text[:40])
     return None
 
 
@@ -125,17 +308,407 @@ def _redact(text):
     return SECRET_TEXT_RE.sub("***", masked)[:160]
 
 
+def _norm_script_name(match):
+    return match.group(1).replace("/", "\\").lower()
+
+
+def _unquote_arg(token):
+    text = str(token).strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        return text[1:-1]
+    return text
+
+
+def _shell_words(text):
+    """quote-aware 공백 분리 — 따옴표 안의 공백·세퍼레이터를 한 단어로 유지한다."""
+    words = []
+    i, n = 0, len(text)
+    while i < n:
+        while i < n and text[i] in " \t":
+            i += 1
+        if i >= n:
+            break
+        start = i
+        quote = None
+        while i < n:
+            ch = text[i]
+            if quote is not None:
+                if ch == quote:
+                    if i + 1 < n and text[i + 1] == quote:
+                        i += 2
+                        continue
+                    quote = None
+                i += 1
+                continue
+            if ch in "\"'":
+                quote = ch
+                i += 1
+                continue
+            if ch in " \t":
+                break
+            i += 1
+        words.append(text[start:i])
+    return words
+
+
+def _shell_pieces(text):
+    """따옴표 밖 셸 세퍼레이터로 (조각, 앞세퍼레이터) 목록을 만든다.
+
+    sep 종류: 'start' | 'stmt' (; | 개행 공백감싼 &) | '&&' | '||' |
+    '(' | ')' | '{' | '}'. 'stmt'는 새 statement 경계(파이프·cmd & 포함),
+    '&&'/'||'는 같은 statement 안의 and-or 연산자, 괄호·브레이스는 하위
+    표현식 조각이다."""
+    pieces = []
+    buf = []
+    i, n = 0, len(text)
+    quote = None
+    sep = "start"
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                if i + 1 < n and text[i + 1] == quote:
+                    buf.append(text[i + 1])
+                    i += 2
+                    continue
+                quote = None
+            elif ch == "`" and quote == '"':
+                if i + 1 < n:
+                    buf.append(text[i + 1])
+                    i += 2
+                    continue
+            i += 1
+            continue
+        if ch in "\"'":
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ";":
+            pieces.append(("".join(buf), sep))
+            buf, sep = [], "stmt"
+            i += 1
+            continue
+        if ch in "\r\n":
+            if ch == "\r" and i + 1 < n and text[i + 1] == "\n":
+                i += 1
+            pieces.append(("".join(buf), sep))
+            buf, sep = [], "stmt"
+            i += 1
+            continue
+        if ch == "|":
+            if i + 1 < n and text[i + 1] == "|":
+                pieces.append(("".join(buf), sep))
+                buf, sep = [], "||"
+                i += 2
+            else:
+                pieces.append(("".join(buf), sep))
+                buf, sep = [], "stmt"
+                i += 1
+            continue
+        if ch == "&":
+            if i + 1 < n and text[i + 1] == "&":
+                pieces.append(("".join(buf), sep))
+                buf, sep = [], "&&"
+                i += 2
+                continue
+            prev = text[i - 1] if i > 0 else " "
+            nxt = text[i + 1] if i + 1 < n else " "
+            if prev in " \t" and nxt in " \t":
+                pieces.append(("".join(buf), sep))
+                buf, sep = [], "stmt"
+                i += 1
+                continue
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in "(){}":
+            pieces.append(("".join(buf), sep))
+            buf, sep = [], ch
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    pieces.append(("".join(buf), sep))
+    return pieces
+
+
+def _command_kind(head_raw):
+    """헤드 토큰이 인터프리터/셸이면 계열을, 아니면 None을 돌려준다."""
+    head = _unquote_arg(head_raw)
+    base = ntpath.basename(head).lower()
+    for suffix in (".exe", ".com", ".cmd", ".bat"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    if re.fullmatch(r"(?:pythonw?|py)[\d.]*", base):
+        return "python"
+    if base in ("pwsh", "powershell"):
+        return "powershell"
+    if base == "cmd":
+        return "cmd"
+    if base in ("sh", "bash", "zsh", "dash"):
+        return "sh"
+    return None
+
+
+def _head_script_names(head_raw):
+    """명령 헤드 토큰 자체가 스크립트 경로일 때만 호출로 인정한다.
+
+    'rg x scripts\\a.py'처럼 공백을 포함한 인용 복합 문자열은 매치 앞부분이
+    경로 접두어로만 구성되지 않아 mention으로 걸러진다."""
+    text = _unquote_arg(head_raw)
+    names = []
+    for m in SCRIPT_NAME_RE.finditer(text):
+        if re.fullmatch(r"[&\\/.:\w-]*", text[: m.start()]) is None:
+            continue
+        names.append(_norm_script_name(m))
+    return names
+
+
+def _names_in_word(word):
+    return [_norm_script_name(m) for m in SCRIPT_NAME_RE.finditer(_unquote_arg(word))]
+
+
+# 인터프리터 플래그 표: 값이 따로 오는 스위치(다음 단어를 건너뛴다).
+_INTERP_VALUE_FLAGS = {
+    "python": frozenset(("-w", "-x")),
+    "powershell": frozenset((
+        "-executionpolicy", "-ep", "-wd", "-workingdirectory", "-windowstyle",
+        "-config", "-configurationname", "-settingsfile", "-inputformat",
+        "-outputformat", "-custompipename", "-psconsolefile")),
+    "cmd": frozenset(),
+    "sh": frozenset(("--rcfile", "--init-file", "-o")),
+}
+
+
+def _names_in_text(text, depth=0):
+    """명령 문자열 전체에서 호출된 스크립트명을 뽑는다(세퍼레이터·재귀 인식)."""
+    if depth > 3 or not text:
+        return []
+    names = []
+    for piece, sep in _shell_pieces(str(text)):
+        # ')' '}' 조각은 부모 인자 연속/키워드이므로 새 호출이 아니다.
+        if sep in (")", "}"):
+            continue
+        names += _simple_command_names(piece, depth)
+    return names
+
+
+def _simple_command_names(piece, depth):
+    """단순 명령 하나(세퍼레이터 없음)에서 호출 스크립트명을 뽑는다."""
+    words = _shell_words(piece)
+    while words and _unquote_arg(words[0]).lower() in ("&", ".", "&&", "||"):
+        words.pop(0)
+    if not words:
+        return []
+    names = _head_script_names(words[0])
+    kind = _command_kind(words[0])
+    if kind is None:
+        low = _unquote_arg(words[0]).lower()
+        if low in ("iex", "invoke-expression"):
+            return names + _names_in_text(
+                " ".join(_unquote_arg(w) for w in words[1:]), depth + 1)
+        if low in ("call", "start"):
+            for w in words[1:]:
+                wl = _unquote_arg(w).lower()
+                if wl.startswith("-") or wl.startswith("/"):
+                    continue
+                return names + _names_in_word(w)
+        return names
+    value_flags = _INTERP_VALUE_FLAGS[kind]
+    i = 1
+    while i < len(words):
+        wl = _unquote_arg(words[i]).lower()
+        if wl == "--":
+            if i + 1 < len(words):
+                names += _names_in_word(words[i + 1])
+            return names
+        if kind == "python" and wl in ("-c", "-m"):
+            return names
+        if kind == "powershell":
+            if wl in ("-command", "-c"):
+                return names + _names_in_text(
+                    " ".join(_unquote_arg(w) for w in words[i + 1:]), depth + 1)
+            if wl in ("-encodedcommand", "-ec"):
+                return names
+            if wl == "-file":
+                if i + 1 < len(words):
+                    names += _names_in_word(words[i + 1])
+                return names
+        if kind == "cmd" and wl in ("/c", "/k"):
+            return names + _names_in_text(
+                " ".join(_unquote_arg(w) for w in words[i + 1:]), depth + 1)
+        if kind == "sh" and wl in ("-c", "-lc", "-ic"):
+            return names + _names_in_text(
+                " ".join(_unquote_arg(w) for w in words[i + 1:]), depth + 1)
+        if wl.startswith("-") or (kind == "cmd" and len(wl) > 1 and wl.startswith("/")):
+            i += 2 if wl in value_flags else 1
+            continue
+        # 첫 번째 위치 인자 = 실행 스크립트; 이후 인자는 그 스크립트의 argv(mention).
+        names += _names_in_word(words[i])
+        return names
+    return names
+
+
 def script_names(command_text):
-    """명령 문자열에서 호출된 repo 스크립트 상대경로/배치명을 정규화해 뽑는다."""
+    """명령 문자열에서 '호출된' repo 스크립트 상대경로/배치명을 정규화해 뽑는다.
+
+    인터프리터 인자(python -B, pwsh -File)·호출 연산자(.\\, &, .) 위치의
+    스크립트만 호출로 인정하고, rg/Get-Content/git diff 등의 인자로 언급된
+    경로는 제외한다. 복합 명령(; && || | () {})은 세그먼트별로 해석한다."""
     names = []
     seen = set()
-    for m in SCRIPT_NAME_RE.finditer(command_text or ""):
-        name = m.group(1).replace("/", "\\").lower()
+    for name in _names_in_text(command_text):
         if name in seen:
             continue
         seen.add(name)
         names.append(name)
     return names
+
+
+def _command_names_text(cmd_list):
+    """스크립트 호출 추출용 명령 표면: 셸 -Command/-c//c 페이로드 또는 argv join."""
+    if not cmd_list:
+        return ""
+    first = ntpath.basename(str(cmd_list[0])).lower().removesuffix(".exe")
+    if first in ("powershell", "pwsh", "cmd") and len(cmd_list) > 1 \
+            and str(cmd_list[-2]).lower() in ("-command", "-c", "/c"):
+        return str(cmd_list[-1])
+    return " ".join(str(arg) for arg in cmd_list)
+
+
+def _failure_blame_names(text):
+    """실패 시 blame 대상 스크립트명 집합: 마지막 statement의 &&/|| 꼬리.
+
+    exit_code는 마지막 실행 statement의 종료코드만 반영하므로 앞선
+    statement 실패는 batch 의미상 가려진다(blend). 마지막 statement 안에서는
+    &&/|| left-fold를 모두 시뮬레이션해 '반드시 실패한' segment(주로 || 왼쪽
+    피연산자)와 '마지막 segment'를 blame한다. 순수 && 모호 체인에서는
+    trailing segment를 선택한다 — 관측된 batch 패턴(마지막 명령이 exit
+    code를 만든다)과 일치시키기 위함이다."""
+    pieces = _shell_pieces(str(text or ""))
+    last_idx = 0
+    for idx, (_, sep) in enumerate(pieces):
+        if sep == "stmt":
+            last_idx = idx
+    segs = []
+    ops = []
+    for piece, sep in pieces[last_idx:]:
+        if sep in ("&&", "||"):
+            segs.append([])
+            ops.append(sep)
+        elif not segs:
+            segs.append([])
+            ops.append("start")
+        segs[-1].append((piece, sep))
+    seg_names = []
+    for seg in segs:
+        names = []
+        for piece, sep in seg:
+            if sep in (")", "}"):
+                continue
+            names += _simple_command_names(piece, 0)
+        seg_names.append(names)
+    n = len(segs)
+    if n == 0:
+        return set()
+    if n > 12:
+        return set(seg_names[-1])
+    must_fail = None
+    satisfying = 0
+    for mask in range(1 << n):
+        acc = None
+        failed_idx = set()
+        for i in range(n):
+            if i == 0:
+                runs = True
+            elif ops[i] == "&&":
+                runs = acc == 0
+            else:
+                runs = acc == 1
+            if runs:
+                status = 1 if (mask >> i) & 1 else 0
+                acc = status
+                if status:
+                    failed_idx.add(i)
+        if acc == 1:
+            satisfying += 1
+            must_fail = failed_idx if must_fail is None else (must_fail & failed_idx)
+    if not satisfying or must_fail is None:
+        return set(seg_names[-1])
+    blame_idx = set(must_fail)
+    blame_idx.add(n - 1)
+    out = set()
+    for i in blame_idx:
+        out.update(seg_names[i])
+    return out
+
+
+RATE_LIMIT_REASONS = (
+    "account_cooldown_wait", "model_cooldown_wait", "free_recovery_wait",
+    "recovery_probe_drain_wait", "rate_limit_no_replay",
+)
+RATE_LIMIT_DIAGNOSTIC_RE = re.compile(
+    r"^(?:(?:error|agent error|provider error)\s*:\s*)*(?:"
+    r"(?:reached free model rate limit|rate limit exceeded)(?=$|[.,:(])"
+    r"|(?:http(?:/\d+(?:\.\d+)?)?(?: error)?"
+    r"|(?:unexpected |(?:api )?request failed with )?status(?: code)?"
+    r"|provider responded with)(?:\s*[:=]\s*|\s+)429"
+    r"(?:\s+too many requests)?(?=$|\s*[:.,(-])"
+    r"|retry-after(?: (?:retry )?(?:budget|retries))? exhaust(?:ed|ion)\b"
+    r")", re.IGNORECASE)
+RATE_LIMIT_REASON_RE = re.compile(
+    r"^(?:error\s*:\s*)?(?:(?:reason|holdReason)\s*[:=]\s*)?("
+    + "|".join(RATE_LIMIT_REASONS) + r")$", re.IGNORECASE)
+MARKDOWN_FENCE_RE = re.compile(r"^(`{3,}|~{3,})")
+
+
+def _rate_limit_receipt(output):
+    if not output.startswith("{"):
+        return False
+    try:
+        receipt = json.loads(output)
+    except (ValueError, RecursionError):
+        return False
+    error = receipt.get("error")
+    for record in (receipt, error):
+        if not isinstance(record, dict) or record.get("ok") is True:
+            continue
+        if any(record.get(key) in RATE_LIMIT_REASONS for key in ("reason", "holdReason")):
+            return True
+        if any(record.get(key) in (429, "429")
+               for key in ("status", "statusCode", "status_code", "httpStatus", "code")):
+            return True
+        fields = ("message",) if record is error else ("error",)
+        if any(isinstance(record.get(key), str)
+               and RATE_LIMIT_DIAGNOSTIC_RE.match(record[key].lstrip()) for key in fields):
+            return True
+    return False
+
+
+def _has_rate_limit_failure(output):
+    output = (output or "").strip()
+    if _rate_limit_receipt(output):
+        return True
+    # Ignore diagnostic examples pasted as fenced source or Markdown.
+    fence = ""
+    for line in output.splitlines():
+        line = line.strip()
+        marker = MARKDOWN_FENCE_RE.match(line)
+        if fence:
+            if line.startswith(fence) and not line.rstrip(fence[0]):
+                fence = ""
+            continue
+        if marker:
+            fence = marker[1]
+            continue
+        if (RATE_LIMIT_DIAGNOSTIC_RE.match(line)
+                or RATE_LIMIT_REASON_RE.fullmatch(line)
+                or _rate_limit_receipt(line)):
+            return True
+    return False
 
 
 def classify_failure(stderr, stdout):
@@ -144,8 +717,20 @@ def classify_failure(stderr, stdout):
         return "usage-error"
     if ENCODING_RE.search(blob):
         return "encoding"
-    if re.search(r"lease|targetconflict", blob, re.IGNORECASE):
+    if re.search(r"\bParserError\b", blob, re.IGNORECASE):
+        return "shell-parse"
+    if re.search(r"access (?:is )?denied|permission denied|os error 5\b|액세스가 거부", blob, re.IGNORECASE):
+        return "permission-denied"
+    if re.search(
+        r'\b(?:lease[- ](?:conflict|drift|blocked)|source-target-overlap)\b'
+        r'|"(?:targetConflict|leaseConflict)"\s*:\s*\{\s*"allowed"\s*:\s*false\b'
+        r'|\[source-edit-session\]\[status\]\s+conflictingCount=[1-9][0-9]*\b',
+        blob,
+        re.IGNORECASE,
+    ):
         return "lease-conflict"
+    if _has_rate_limit_failure(stderr) or _has_rate_limit_failure(stdout):
+        return "rate-limit"
     if re.search(r"timed? ?out|timeout", blob, re.IGNORECASE):
         return "timeout"
     if re.search(r"cannot find path|filenotfound|no such file|io error", blob, re.IGNORECASE):
@@ -165,6 +750,54 @@ def _new_script_row():
             "failure_classes": Counter(), "failure_samples": []}
 
 
+def _record_spring_cycle(rows, session, command, names, blame_names, family, failed, kpi_state=None):
+    categories = {SPRING_CYCLE_TOOLS.get(ntpath.basename(name)) for name in names} - {None}
+    failures = {SPRING_CYCLE_TOOLS.get(ntpath.basename(name)) for name in blame_names} - {None}
+    if family == "gradle":
+        categories.add("gradle")
+        if failed and "gradle" not in failures and len(_shell_pieces(command)) == 1:
+            failures.add("gradle")
+    if not categories:
+        return
+    # Keep one prior failure fingerprint per category and session. Intervening
+    # diagnostics preserve it, while a different invocation of that tool clears it.
+    fingerprint = hashlib.sha256(command.encode("utf-8", "replace")).digest()
+    previous = session.setdefault("spring_cycle_failures", {})
+    for category in categories:
+        row = rows[category]
+        was_retry = previous.get(category) == fingerprint
+        category_failed = failed and category in failures
+        row["calls"] += 1
+        row["retries"] += int(was_retry)
+        if kpi_state is not None and was_retry:
+            kpi_state[category]["retryCalls"] += 1
+            kpi_state[category]["retrySuccesses"] += int(not category_failed)
+        if category_failed:
+            row["failures"] += 1
+            previous[category] = fingerprint
+        else:
+            previous.pop(category, None)
+
+
+def _role_task_fit_signals(shell, mcp, spring):
+    """Group allowlisted tool patterns by observed outcome, with a two-call floor."""
+    signals = {"highFailure": {}, "highSuccess": {}, "mixedOrSparse": {}}
+    for surface, rows, failure_key in (("shell", shell, "failed"), ("mcp", mcp, "failed"),
+                                       ("spring", spring, "failures")):
+        for name, row in sorted(rows.items()):
+            calls, failed = row["calls"], row[failure_key]
+            if not calls:
+                continue
+            succeeded = calls - failed
+            group = "mixedOrSparse"
+            if calls >= 2 and 2 * failed >= calls:
+                group = "highFailure"
+            elif calls >= 2 and 4 * succeeded >= 3 * calls:
+                group = "highSuccess"
+            signals[group][f"{surface}:{name}"] = {"calls": calls, "failed": failed, "succeeded": succeeded}
+    return signals
+
+
 def _close_repeat_run(session, out):
     if session.get("run_len", 0) >= 2 and session.get("last_row") is not None:
         session["last_row"]["repeat_runs"] += 1
@@ -175,20 +808,52 @@ def _close_repeat_run(session, out):
 def record_command_exec(payload, item, out, session):
     """item_completed/CommandExecution 한 건을 스크립트별 마찰 지표로 집계."""
     st = out["script_calls"]
+    summary = out.get("tool_summary")
     cmd_list = item.get("command") or []
+    if not isinstance(cmd_list, list):
+        cmd_list = [cmd_list] if isinstance(cmd_list, str) else []
     cmd_text = str(cmd_list[-1]) if cmd_list else ""
-    names = script_names(cmd_text)
+    names_text = _command_names_text(cmd_list)
+    names = script_names(names_text)
     failed = item.get("status") == "failed"
     dur = item.get("duration") or {}
     try:
         secs = float(dur.get("secs") or 0) + float(dur.get("nanos") or 0) / 1e9
-    except (TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError) as exc:
+        out.setdefault("counters", Counter())["duration_parse_fail"] += 1
+        if summary is None:
+            _nmb_warn("record_command_exec", exc)
         secs = 0.0
     stdout = str(item.get("stdout") or "")[:4000]
     stderr = str(item.get("stderr") or "")[:4000]
+    observed_stdout = stdout
+    if not stdout and not stderr:
+        # Classify the current format without expanding the legacy sample payload.
+        observed_stdout = str(item.get("aggregated_output") or "")[:4000]
+    family_name = command_family(cmd_list)
+    if (failed and family_name == "rg" and type(item.get("exit_code")) is int and item["exit_code"] == 1
+            and not (observed_stdout.strip() or stderr.strip()) and is_plain_rg_search(cmd_list)):
+        invocation = _rg_search(cmd_list)
+        if invocation is not None:
+            counters = out.setdefault("counters", Counter())
+            counters["rg_match_empty"] += 1
+            if _verified_native_rg_no_match(cmd_list, invocation[0], item, payload):
+                counters["no_match"] += 1
+            else:
+                counters["rg_exit1_unverified"] += 1
+            failed = False
+    klass = classify_failure(stderr, observed_stdout) if failed else None
+    if summary is not None:
+        family = summary[family_name]
+        family["calls"] += 1
+        family["wall_seconds"] += secs
+        family["max_wall_seconds"] = max(family["max_wall_seconds"], secs)
+        if failed:
+            family["failed"] += 1
+            family["failure_classes"][klass] += 1
     interactive = bool(INTERACTIVE_CMD_RE.search(cmd_text)
-                       or INTERACTIVE_OUT_RE.search(stdout))
-    encoding = bool(ENCODING_RE.search(stderr) or ENCODING_RE.search(stdout))
+                       or INTERACTIVE_OUT_RE.search(observed_stdout))
+    encoding = bool(ENCODING_RE.search(stderr) or ENCODING_RE.search(observed_stdout))
     st["commands"] += 1
     session["exec_calls"] += 1
     if failed:
@@ -196,19 +861,40 @@ def record_command_exec(payload, item, out, session):
         session["exec_failed"] += 1
     if interactive:
         st["interactive_waits"] += 1
-        if len(st["interactive_samples"]) < 6:
+        if summary is None and len(st["interactive_samples"]) < 6:
             st["interactive_samples"].append(
                 {"session": session.get("_file", ""),
                  "script": names[0] if names else "",
                  "cmd": _redact(cmd_text)})
     if encoding:
         st["encoding_errors"] += 1
-    if secs >= LONG_RUN_SECONDS and len(st["long_runs"]) < 6:
+    if summary is None and secs >= LONG_RUN_SECONDS and len(st["long_runs"]) < 6:
         st["long_runs"].append({"session": session.get("_file", ""),
                                 "seconds": round(secs, 1),
                                 "status": item.get("status"),
                                 "cmd": _redact(cmd_text)})
+    doc_targets = _doc_targets(cmd_text)
+    if doc_targets:
+        out["doc_read_calls"] = out.get("doc_read_calls", 0) + 1
+        session["doc_read_calls"] = session.get("doc_read_calls", 0) + 1
+        raw_out = item.get("stdout") or item.get("aggregated_output") or ""
+        share = len(str(raw_out).encode("utf-8", "replace")) // len(doc_targets)
+        for target in doc_targets:
+            row = session.setdefault("_doc_reads", {}).setdefault(
+                target, {"reads": 0, "bytes": 0, "first_bytes": None})
+            row["reads"] += 1
+            row["bytes"] += share
+            if row["first_bytes"] is None:
+                row["first_bytes"] = share
     turn = payload.get("turn_id") or ""
+    # Attribute a failed shell batch to its failing tail, using the existing
+    # chain parser for both script friction and the Spring summary.
+    blame_names = _failure_blame_names(names_text) if failed and names else frozenset(names)
+    spring_cycle = out.get("spring_cycle")
+    if spring_cycle is not None:
+        _record_spring_cycle(spring_cycle, session, names_text, names, blame_names,
+                             family_name, failed,
+                             kpi_state=out.get("spring_cycle_kpi_state"))
     if not names:
         _close_repeat_run(session, out)
         session["last_call"] = None
@@ -219,12 +905,11 @@ def record_command_exec(payload, item, out, session):
         row["sessions"].add(session.get("_file", ""))
         row["wall_seconds"] += secs
         row["max_wall_seconds"] = max(row["max_wall_seconds"], secs)
-        if failed:
+        if failed and name in blame_names:
             row["failed"] += 1
             row["exit_codes"][str(item.get("exit_code"))] += 1
-            klass = classify_failure(stderr, stdout)
             row["failure_classes"][klass] += 1
-            if len(row["failure_samples"]) < 3:
+            if summary is None and len(row["failure_samples"]) < 3:
                 lines = [ln.strip() for ln in (stderr or stdout).splitlines() if ln.strip()]
                 row["failure_samples"].append(
                     {"class": klass, "text": _redact(lines[0] if lines else "(no output)")})
@@ -233,7 +918,7 @@ def record_command_exec(payload, item, out, session):
         if encoding:
             row["encoding_errors"] += 1
         last = session.get("last_call")
-        if last is not None and last[0] == turn and last[1] == name:
+        if turn and last is not None and last[0] == turn and last[1] == name:
             session["run_len"] += 1
             row["repeat_extra_calls"] += 1
             st["repeat_extra_calls"] += 1
@@ -257,11 +942,13 @@ def repo_script_index(repo_root):
             else:
                 files = [p for p in base.rglob(pattern)
                          if p.is_file() and p.suffix.lower() in (".py", ".ps1", ".bat", ".cmd")]
-        except OSError:
+        except OSError as exc:
+            _nmb_warn("repo_script_index", exc, str(base))
             continue
         for p in files:
             try:
                 index[p.name.lower()].append(str(p.relative_to(root)).replace("\\", "/"))
+            # nmb1110: best-effort — repo root 밖 경로는 상대화 불가, 색인에서만 제외
             except ValueError:
                 continue
     return index
@@ -307,20 +994,212 @@ def masked_hold_sample(line_bytes):
     return out or {"note": "hold-json-not-isolated"}
 
 
-def classify_line(line, out, samples, session):
-    """Structured (json) classification for lines carrying markers."""
+def decode_record(line, out, *, warn=True):
     try:
         rec = json.loads(line)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError) as exc:
+        out.setdefault("counters", Counter())["invalid_records"] += 1
+        if warn:
+            _nmb_warn("classify_line", exc)
+        return {}
+    if not isinstance(rec, dict):
+        out.setdefault("counters", Counter())["invalid_records"] += 1
+        return {}
+    return rec
+
+
+def _usage_total(node):
+    """TokenUsage dict -> nonnegative int total_tokens, else None."""
+    if isinstance(node, dict):
+        total = node.get("total_tokens")
+        if type(total) is int and total >= 0:
+            return total
+    return None
+
+
+# 누적 키 우선순위: 스레드 전체 > 작업/합계 > 단일 턴(그 턴까지의 누적)
+TOKEN_USAGE_CUMULATIVE_KEYS = (
+    "thread_token_usage", "total_token_usage", "task_token_usage",
+    "turn_token_usage")
+TOKEN_USAGE_SCOPE_RANK = {
+    "thread_token_usage": 3,
+    "total_token_usage": 3,
+    "task_token_usage": 2,
+    "turn_token_usage": 1,
+    "flat_total_tokens": 1,
+}
+# 직전 응답 한 건의 사용량 — 세션 누적이 아니므로 형태만 기록
+TOKEN_USAGE_SNAPSHOT_KEYS = ("usage", "last_token_usage")
+
+
+def _apply_session_tokens(session, scope_key, total):
+    """Preserve higher-scope session totals against later narrower turn/task records."""
+    rank = TOKEN_USAGE_SCOPE_RANK.get(scope_key, 1)
+    if rank >= session.get("_token_scope_rank", 0):
+        session["tokens"] = total
+        session["_token_scope_rank"] = rank
+        session["token_snapshot_observed"] = True
+
+
+def record_token_usage(payload, out, session):
+    """token_usage_record 레코드를 누적 토큰·형태(shape) 카운터로 분류한다."""
+    counters = out.setdefault("counters", Counter())
+    if not isinstance(payload, dict):
+        counters["token_usage_records_unclassified"] += 1
         return
+    shapes = out.setdefault("token_usage_shapes", Counter())
+    for key in TOKEN_USAGE_CUMULATIVE_KEYS:
+        total = _usage_total(payload.get(key))
+        if total is not None:
+            _apply_session_tokens(session, key, total)
+            shapes[key] += 1
+            counters["token_usage_records"] += 1
+            return
+    flat = payload.get("total_tokens")
+    if type(flat) is int and flat >= 0:
+        _apply_session_tokens(session, "flat_total_tokens", flat)
+        shapes["flat_total_tokens"] += 1
+        counters["token_usage_records"] += 1
+        return
+    for key in TOKEN_USAGE_SNAPSHOT_KEYS:
+        if _usage_total(payload.get(key)) is not None:
+            shapes[key] += 1
+            counters["token_usage_records"] += 1
+            return
+    counters["token_usage_records_unclassified"] += 1
+
+
+def record_token_count(payload, out, session):
+    """event_msg/token_count 의 info 를 누적 토큰·컨텍스트 창에 반영한다."""
+    counters = out.setdefault("counters", Counter())
+    info = payload.get("info")
+    if not isinstance(info, dict):
+        counters["token_count_info_missing"] += 1
+        return
+    window = info.get("model_context_window")
+    if type(window) is int and window > 0:
+        session["context_window"] = window
+    for key in TOKEN_USAGE_CUMULATIVE_KEYS:
+        total = _usage_total(info.get(key))
+        if total is not None:
+            _apply_session_tokens(session, key, total)
+            return
+    if _usage_total(info.get("last_token_usage")) is not None:
+        counters["token_count_last_only"] += 1
+        return
+    counters["token_count_unclassified"] += 1
+
+
+def _task_identity(payload):
+    for key in ("turn_id", "root_turn_id"):
+        value = payload.get(key)
+        if isinstance(value, str) and value:
+            return key + ":" + value
+        if type(value) is int:
+            return key + ":" + str(value)
+    started_at = payload.get("started_at")
+    if type(started_at) in (int, float):
+        return "started_at:" + str(started_at)
+    return None
+
+
+def _task_success_state(session):
+    return session.setdefault("_task_success", {
+        "by_id": {}, "anonymous_started": 0, "anonymous_open": 0,
+        "anonymous_matched": 0, "anonymous_unpaired": 0})
+
+
+def record_task_started(payload, session):
+    state = _task_success_state(session)
+    ident = _task_identity(payload)
+    if ident is None:
+        state["anonymous_started"] += 1
+        state["anonymous_open"] += 1
+        return
+    row = state["by_id"].setdefault(ident, {"started": 0, "completed": 0})
+    row["started"] += 1
+
+
+def record_task_complete(payload, session):
+    state = _task_success_state(session)
+    ident = _task_identity(payload)
+    if ident is None:
+        if state["anonymous_open"]:
+            state["anonymous_open"] -= 1
+            state["anonymous_matched"] += 1
+        else:
+            state["anonymous_unpaired"] += 1
+        return
+    row = state["by_id"].setdefault(ident, {"started": 0, "completed": 0})
+    row["completed"] += 1
+
+
+def task_success_metrics(sessions):
+    unique_started = unique_completed = 0
+    duplicate_starts = duplicate_completes = unpaired_completions = 0
+    for session in sessions:
+        state = session.get("_task_success") or {}
+        for row in (state.get("by_id") or {}).values():
+            started = row.get("started", 0)
+            completed = row.get("completed", 0)
+            if started:
+                unique_started += 1
+                unique_completed += int(bool(completed))
+            elif completed:
+                unpaired_completions += completed
+            duplicate_starts += max(0, started - 1)
+            duplicate_completes += max(0, completed - 1)
+        unique_started += state.get("anonymous_started", 0)
+        unique_completed += state.get("anonymous_matched", 0)
+        unpaired_completions += state.get("anonymous_unpaired", 0)
+    rate = None
+    if unique_started:
+        rate = round(min(1.0, max(0.0, unique_completed / unique_started)), 4)
+    return {"rate": rate, "uniqueTasksStarted": unique_started,
+            "uniqueTasksCompleted": unique_completed,
+            "duplicateTaskStarts": duplicate_starts,
+            "duplicateTaskCompletes": duplicate_completes,
+            "unpairedTaskCompletions": unpaired_completions}
+
+
+def classify_line(line, out, samples, session):
+    rec = decode_record(line, out)
+    if not rec:
+        out["counters"]["marker_line_json_parse_fail"] += 1
+    classify_record(rec, out, session)
+
+
+def classify_record(rec, out, session):
     rtype = rec.get("type")
-    payload = rec.get("payload") or {}
+    payload = rec.get("payload")
+    if not isinstance(payload, dict):
+        payload = {}
+    ts = _parse_ts(rec.get("timestamp"))
+    if ts is not None:
+        first = session.get("_first_ts")
+        if first is None or ts < first:
+            session["_first_ts"] = ts
+        if ((rtype == "response_item"
+             and payload.get("type") in ("function_call", "custom_tool_call"))
+                or (rtype == "event_msg" and payload.get("type") == "item_completed")):
+            work = session.get("_work_ts")
+            if work is None or ts < work:
+                session["_work_ts"] = ts
     if rtype == "token_usage_record":
-        usage = payload.get("usage") or {}
-        total = usage.get("total_tokens")
-        if not isinstance(total, (int, float)):
-            total = (usage.get("input_tokens") or 0) + (usage.get("output_tokens") or 0)
-        session["tokens"] += int(total or 0)
+        record_token_usage(payload, out, session)
+        return
+    if rtype == "event_msg" and payload.get("type") == "token_count":
+        record_token_count(payload, out, session)
+        return
+    if rtype == "event_msg" and payload.get("type") == "task_started":
+        out["task_started"] = out.get("task_started", 0) + 1
+        session["task_started"] = session.get("task_started", 0) + 1
+        record_task_started(payload, session)
+        return
+    if rtype == "event_msg" and payload.get("type") == "task_complete":
+        out["task_complete"] = out.get("task_complete", 0) + 1
+        session["task_complete"] = session.get("task_complete", 0) + 1
+        record_task_complete(payload, session)
         return
     if rtype == "compacted":
         out["compactions"] += 1
@@ -330,6 +1209,8 @@ def classify_line(line, out, samples, session):
         ptype = payload.get("type")
         if ptype == "function_call":
             name = payload.get("name")
+            if name in POLL_CALL_NAMES:
+                out["poll_calls"] = out.get("poll_calls", 0) + 1
             if name == "wait":
                 out["wait_calls"] += 1
                 session["wait_calls"] += 1
@@ -341,6 +1222,7 @@ def classify_line(line, out, samples, session):
                     args = json.loads(payload.get("arguments") or "{}")
                     atype = (args.get("agent_type") or args.get("subagent_type")
                              or args.get("role") or args.get("type") or "unknown")
+                # nmb1110: best-effort — arguments 깨짐은 정규식 폴백 + 'unparsed' 버킷으로 보고서에 이미 보임
                 except ValueError:
                     raw = payload.get("arguments") or ""
                     m = re.search(r'"(?:agent_type|subagent_type|role|type)"\s*:\s*"([a-zA-Z0-9_]+)"', raw)
@@ -354,9 +1236,14 @@ def classify_line(line, out, samples, session):
         if item.get("type") == "CommandExecution":
             record_command_exec(payload, item, out, session)
             return
+        if item.get("type") == "CollabAgentToolCall":
+            out.setdefault("counters", Counter())["collab_tool_calls"] += 1
+            return
         if item.get("type") == "McpToolCall":
             server = item.get("server", "?")
             tool = item.get("tool", "?")
+            out.setdefault("mcp_calls_by_family", Counter())[mcp_server_family(server)] += 1
+            session["mcp_calls"] = session.get("mcp_calls", 0) + 1
             failed = (item.get("status") == "failed"
                       or (isinstance(item.get("result"), dict)
                           and item["result"].get("isError")))
@@ -367,6 +1254,7 @@ def classify_line(line, out, samples, session):
                 try:
                     for part in (item.get("result") or {}).get("content") or []:
                         err += str(part.get("text", "")) + "\n"
+                # nmb1110: best-effort — content 항목이 dict 아니면 샘플 텍스트만 비움; 실패 자체는 by_tool 에 집계됨
                 except AttributeError:
                     pass
                 first = next((ln.strip() for ln in err.splitlines() if ln.strip()), "")
@@ -378,6 +1266,8 @@ def classify_line(line, out, samples, session):
 def scan_file(path, out, samples_max):
     session = {"tokens": 0, "compactions": 0, "wait_calls": 0, "spawn_agent": 0,
                "exec_calls": 0, "exec_failed": 0, "run_len": 0,
+               "doc_read_calls": 0, "mcp_calls": 0,
+               "task_started": 0, "task_complete": 0,
                "last_call": None, "last_row": None, "_file": path.name}
     try:
         stream = open(path, "rb")
@@ -386,9 +1276,23 @@ def scan_file(path, out, samples_max):
         return session
     with stream:
         for line in stream:
+            if not line.strip():
+                continue
+            out["bytes_scanned"] += len(line)
+            rec = decode_record(line, out)
+            classify_record(rec, out, session)
+            payload = rec.get("payload")
+            if not (rec.get("type") == "response_item" and isinstance(payload, dict)
+                    and payload.get("type") in ("function_call_output", "custom_tool_call_output")):
+                continue
+            # Count the output envelope once; CommandExecution can carry the same output.
+            output = payload.get("output", "")
+            line = (output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)).encode(
+                "utf-8", errors="replace")
             if b'"reason"' in line or b'firstBlockingRule' in line:
                 for m in REASON_RE.finditer(line):
-                    out["reasons"][m.group(1).decode("utf-8", "replace")] += 1
+                    reason = m.group(1).decode("utf-8", "replace")
+                    out["reasons"][reason if reason in REPORT_REASON_CODES else "other_reason"] += 1
             if b'refus' in line:
                 for m in REFUSED_WORD_RE.finditer(line):
                     out["refused_tokens"][m.group(0).decode("utf-8", "replace")[:80]] += 1
@@ -410,11 +1314,248 @@ def scan_file(path, out, samples_max):
             for m in TRUNC_LEN_RE.finditer(line):
                 out["truncated_length"]["count"] += 1
                 out["truncated_length"]["bytes_sum"] += int(m.group(1))
-            if any(mk in line for mk in STRUCT_MARKERS):
-                classify_line(line, out, samples_max, session)
     _close_repeat_run(session, out)
-    out["bytes_scanned"] += path.stat().st_size if path.exists() else 0
     return session
+
+
+MCP_TOOL_FAMILIES = {
+    "browser": "browser",
+    "browser_use": "browser",
+    "cua_repl": "browser",
+    "web": "web-search",
+    "exa": "web-search",
+    "search_service": "web-search",
+    "devin_sub": "delegation",
+    "glm_agent": "delegation",
+    "codex_app": "desktop",
+}
+
+
+def _rate_part(numerator, denominator):
+    return round(numerator / denominator, 4) if denominator else None
+
+
+def spring_dev_cycle_kpis(rows, state):
+    by_stage = {}
+    totals = {"calls": 0, "failures": 0, "retries": 0, "retrySuccesses": 0}
+    for name, row in sorted(rows.items()):
+        calls = row["calls"]
+        failures = row["failures"]
+        retries = row["retries"]
+        successes = calls - failures
+        retry_successes = (state.get(name) or {}).get("retrySuccesses", 0)
+        first_pass_calls = calls - retries
+        first_pass_successes = successes - retry_successes
+        entry = {
+            "calls": calls,
+            "failures": failures,
+            "retries": retries,
+            "successRate": _rate_part(successes, calls),
+            "failureRate": _rate_part(failures, calls),
+            "retryRate": _rate_part(retries, calls),
+            "retrySuccesses": retry_successes,
+            "retryRecoveryRate": _rate_part(retry_successes, retries),
+            "firstPassSuccessRate": _rate_part(first_pass_successes, first_pass_calls),
+        }
+        by_stage[name] = entry
+        for key in totals:
+            totals[key] += entry[key]
+    total_successes = totals["calls"] - totals["failures"]
+    first_pass_calls = totals["calls"] - totals["retries"]
+    first_pass_successes = total_successes - totals["retrySuccesses"]
+    totals.update({
+        "successRate": _rate_part(total_successes, totals["calls"]),
+        "failureRate": _rate_part(totals["failures"], totals["calls"]),
+        "retryRate": _rate_part(totals["retries"], totals["calls"]),
+        "retryRecoveryRate": _rate_part(totals["retrySuccesses"], totals["retries"]),
+        "firstPassSuccessRate": _rate_part(first_pass_successes, first_pass_calls),
+    })
+    return {"schemaVersion": "awx.spring-dev-cycle-kpis.v1",
+            "totals": totals, "byStage": by_stage}
+
+
+def bounded_tool_report(root, repo, start, end, max_files, tail_bytes, out):
+    eligible = 0
+
+    def candidates():
+        nonlocal eligible
+        for path in root.rglob("rollout-*.jsonl"):
+            day = file_date(path, warn=False)
+            if day is not None and start <= day <= end:
+                try:
+                    if not path.is_symlink():
+                        modified = path.stat().st_mtime_ns
+                        eligible += 1
+                        yield (modified, path)
+                except OSError:
+                    out["counters"]["unreadable_files"] += 1
+
+    out["tool_summary"] = defaultdict(_new_script_row)
+    spring_cycle = {name: {"calls": 0, "failures": 0, "retries": 0}
+                    for name in sorted(set(SPRING_CYCLE_TOOLS.values()))}
+    spring_cycle_kpi_state = {name: {"retryCalls": 0, "retrySuccesses": 0}
+                              for name in spring_cycle}
+    out["spring_cycle"] = spring_cycle
+    out["spring_cycle_kpi_state"] = spring_cycle_kpi_state
+    mcp_families = defaultdict(lambda: {"calls": 0, "failed": 0})
+    selected = heapq.nlargest(max_files, candidates())
+    opened = 0
+    for _, path in selected:
+        try:
+            with path.open("rb") as stream:
+                size = stream.seek(0, 2)
+                offset = max(0, size - tail_bytes)
+                boundary = int(offset > 0)
+                stream.seek(offset - boundary)
+                data = stream.read(tail_bytes + boundary)
+        except OSError:
+            out["counters"]["unreadable_files"] += 1
+            continue
+        opened += 1
+        out["bytes_scanned"] += len(data)
+        if boundary:
+            out["counters"]["tail_cut_files"] += 1
+            _, _, data = data.partition(b"\n")
+        session = {"exec_calls": 0, "exec_failed": 0, "_file": path.name}
+        for line in data.splitlines():
+            if not line.strip():
+                continue
+            record = decode_record(line, out, warn=False)
+            payload = record.get("payload")
+            if (record.get("type") != "event_msg" or not isinstance(payload, dict)
+                    or payload.get("type") != "item_completed"):
+                continue
+            item = payload.get("item")
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "CommandExecution":
+                record_command_exec(payload, item, out, session)
+            elif item.get("type") == "McpToolCall":
+                row = mcp_families[mcp_server_family(item.get("server"))]
+                result = item.get("result")
+                row["calls"] += 1
+                row["failed"] += int(item.get("status") == "failed"
+                                     or (isinstance(result, dict) and result.get("isError") is True))
+        _close_repeat_run(session, out)
+
+    def stats(row):
+        return {"calls": row["calls"], "failed": row["failed"],
+                "wallSeconds": round(row["wall_seconds"], 2),
+                "maxWallSeconds": round(row["max_wall_seconds"], 2),
+                "failureClasses": dict(row["failure_classes"])}
+
+    scripts = out["script_calls"]
+    known = ((name.replace("\\", "/"), row) for name, row in scripts["by_script"].items()
+             if (repo / name.replace("\\", "/")).is_file())
+    return {
+        "schemaVersion": "awx.codex-tool-summary.v1", "generatedAtUtc": out["generatedAtUtc"],
+        "window": {"since": start.isoformat(), "through": end.isoformat(),
+                   "maxFiles": max_files, "tailBytesPerFile": tail_bytes,
+                   "eligibleFiles": eligible,
+                   "selectedFiles": len(selected), "openedFiles": opened,
+                   "bytesRead": out["bytes_scanned"]},
+        "commands": scripts["commands"], "failed": scripts["failed"],
+        "repeatExtraCalls": scripts["repeat_extra_calls"],
+        "springDevCycle": spring_cycle,
+        "springDevCycleKpis": spring_dev_cycle_kpis(spring_cycle, spring_cycle_kpi_state),
+        "roleTaskFitSignals": _role_task_fit_signals(out["tool_summary"], mcp_families, spring_cycle),
+        "mcpToolFamilies": dict(sorted(mcp_families.items())),
+        "toolFamilies": {name: stats(row) for name, row in sorted(
+            out["tool_summary"].items(), key=lambda pair: (-pair[1]["calls"], pair[0]))},
+        "knownScriptMentions": {name: stats(row) for name, row in heapq.nlargest(
+            25, known, key=lambda pair: (pair[1]["calls"], pair[0]))},
+        "diagnostics": dict(out["counters"]),
+    }
+
+
+def sol_amplification(out, since=None):
+    """스캔 누적치로 SOL-vs-Devin 토큰-대-작업 증폭 지표를 계산한다(None=표본 없음)."""
+    sessions = list((out.get("sessions") or {}).values())
+    sc = out.get("script_calls") or {}
+    commands, failed = sc.get("commands", 0), sc.get("failed", 0)
+    mcp_deleg = (out.get("mcp_calls_by_family") or Counter()).get("delegation", 0)
+    spawn = (out.get("spawn_agent") or {}).get("total", 0)
+    collab = (out.get("counters") or Counter()).get("collab_tool_calls", 0)
+    delegate_calls = mcp_deleg + spawn + collab
+    trunc = out.get("truncated_output") or {}
+    trunc_sum = sum(trunc.get("token_counts") or [])
+    total_tokens = sum(s.get("tokens", 0) for s in sessions)
+    lags = sorted(max(0.0, s["_work_ts"] - s["_first_ts"]) for s in sessions
+                  if s.get("_first_ts") is not None and s.get("_work_ts") is not None)
+    reread_events = reread_bytes = unique_targets = 0
+    for s in sessions:
+        for row in (s.get("_doc_reads") or {}).values():
+            unique_targets += 1
+            if row["reads"] > 1:
+                reread_events += row["reads"] - 1
+                reread_bytes += row["bytes"] - (row["first_bytes"] or 0)
+    started, completed = out.get("task_started", 0), out.get("task_complete", 0)
+    task_metrics = task_success_metrics(sessions)
+    polls = out.get("poll_calls", 0)
+    lag_total = sum(lags)
+    amp = {
+        "schema": "awx.sol-amplification.v1",
+        "generatedAtUtc": out.get("generatedAtUtc"),
+        "sessionsMeasured": len(sessions),
+        "delegation_ratio": (round(delegate_calls / commands, 4)
+                              if commands else None),
+        "truncated_tokens_pct": (round(100.0 * trunc_sum / total_tokens, 2)
+                                  if total_tokens else None),
+        "doc_reread_bytes": reread_bytes,
+        "startup_lag_sec": {
+            "total": round(lag_total, 2),
+            "mean": round(lag_total / len(lags), 2) if lags else None,
+            "max": round(lags[-1], 2) if lags else None,
+            "measuredSessions": len(lags)},
+        "task_success_rate": task_metrics["rate"],
+        "detail": {
+            "delegation": {
+                "delegateCalls": delegate_calls,
+                "mcpDelegationCalls": mcp_deleg,
+                "spawnAgentCalls": spawn,
+                "collabToolCalls": collab,
+                "localCommands": commands,
+                "delegationSharePct": (
+                    round(100.0 * delegate_calls / (delegate_calls + commands), 2)
+                    if (delegate_calls + commands) else None)},
+            "truncation": {
+                "events": trunc.get("count", 0),
+                "tokenSum": trunc_sum,
+                "totalSessionTokens": total_tokens},
+            "docReread": {
+                "docReadCalls": out.get("doc_read_calls", 0),
+                "uniqueTargets": unique_targets,
+                "rereadEvents": reread_events,
+                "docRereadBytes": reread_bytes},
+            "startupPoll": {
+                "pollCalls": polls,
+                "waitCalls": out.get("wait_calls", 0),
+                "pollCallsPerSession": (round(polls / len(sessions), 3)
+                                        if sessions else None)},
+            "success": {
+                "commands": commands,
+                "failedCommands": failed,
+                "commandSuccessRate": (round((commands - failed) / commands, 4)
+                                       if commands else None),
+                "tasksStarted": started,
+                "tasksCompleted": completed,
+                "uniqueTasksStarted": task_metrics["uniqueTasksStarted"],
+                "uniqueTasksCompleted": task_metrics["uniqueTasksCompleted"],
+                "duplicateTaskStarts": task_metrics["duplicateTaskStarts"],
+                "duplicateTaskCompletes": task_metrics["duplicateTaskCompletes"],
+                "unpairedTaskCompletions": task_metrics["unpairedTaskCompletions"]}}}
+    if since is not None:
+        amp["since"] = since.isoformat()
+    return amp
+
+
+def write_report(report, args):
+    text = json.dumps(report, ensure_ascii=False, indent=2 if args.pretty else None, default=str)
+    if args.json_out:
+        path = Path(args.json_out)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text + "\n", encoding="utf-8")
+    print(text)
 
 
 def main(argv=None):
@@ -430,6 +1571,12 @@ def main(argv=None):
                     help="명시적 한 줄 JSON 출력(--pretty 없을 때와 동일, 문서용 별칭)")
     ap.add_argument("--repo-root", default=".",
                     help="missing-script 존재 확인에 쓰는 체크아웃 루트")
+    ap.add_argument("--tool-summary", action="store_true",
+                    help="aggregate shell usage without session identifiers or command/output samples")
+    ap.add_argument("--sol-amplification", action="store_true",
+                    help="SOL-vs-Devin amplification section only (also embedded in the standard report)")
+    ap.add_argument("--max-files", type=int, default=24, help="newest file limit for --tool-summary")
+    ap.add_argument("--tail-kib", type=int, default=1024, help="per-file read limit for --tool-summary")
     args = ap.parse_args(argv)
 
     root = Path(args.sessions_dir)
@@ -439,10 +1586,14 @@ def main(argv=None):
         "sessionsDir": str(root), "days": args.days,
         "files_scanned": 0, "files_matched": 0, "bytes_scanned": 0,
         "compactions": 0, "wait_calls": 0, "js_calls": 0,
+        "poll_calls": 0, "doc_read_calls": 0,
+        "task_started": 0, "task_complete": 0,
+        "mcp_calls_by_family": Counter(),
         "spawn_agent": {"total": 0, "by_type": Counter()},
         "truncated_output": {"count": 0, "token_counts": []},
         "truncated_length": {"count": 0, "bytes_sum": 0},
         "counters": Counter(), "reasons": Counter(), "refused_tokens": Counter(),
+        "token_usage_shapes": Counter(),
         "mcp_failures": {"by_tool": Counter(), "samples": defaultdict(list)},
         "secret_samples": [], "sessions": {}, "errors": [],
         "script_calls": {"commands": 0, "failed": 0, "repeat_runs": 0,
@@ -450,10 +1601,25 @@ def main(argv=None):
                          "encoding_errors": 0, "interactive_samples": [],
                          "long_runs": [], "by_script": defaultdict(_new_script_row)},
     }
+    if args.since is not None and since is None:
+        out["errors"].append("invalid --since ignored: %r" % str(args.since)[:40])
     if not root.is_dir():
-        print(json.dumps({"status": "error", "reason": "sessions-dir-missing",
-                          "path": str(root)}))
+        error = {"status": "error", "reason": "sessions-dir-missing"}
+        if not args.tool_summary:
+            error["path"] = str(root)
+        print(json.dumps(error))
         return 2
+    if args.tool_summary:
+        if not (1 <= args.max_files <= 100 and 1 <= args.tail_kib <= 4096
+                and args.max_files * (args.tail_kib * 1024 + 1) <= 64 * 1024 * 1024):
+            ap.error("--tool-summary requires 1–100 files, 1–4096 KiB per file, and at most 64 MiB total")
+        if (args.since is not None and since is None) or not 1 <= args.days <= 3650:
+            ap.error("invalid date window for --tool-summary")
+        end = date.today() + timedelta(days=1)
+        start = since or date.today() - timedelta(days=args.days - 1)
+        write_report(bounded_tool_report(root, Path(args.repo_root), start, end,
+                                         args.max_files, args.tail_kib * 1024, out), args)
+        return 0
     files = [p for p in root.rglob("*.jsonl") if p.is_file()]
     out["files_scanned"] = len(files)
     horizon = date.today() + timedelta(days=1)
@@ -467,6 +1633,18 @@ def main(argv=None):
         out["files_matched"] += 1
         session = scan_file(path, out, args.samples)
         out["sessions"][path.name] = session
+
+    amp = sol_amplification(out, since)
+    if args.sol_amplification:
+        write_report({"schemaVersion": "awx.sol-amplification-report.v1",
+                      "generatedAtUtc": out["generatedAtUtc"],
+                      "sessionsDir": out["sessionsDir"], "days": out["days"],
+                      "since": since.isoformat() if since else None,
+                      "files_scanned": out["files_scanned"],
+                      "files_matched": out["files_matched"],
+                      "bytes_scanned": out["bytes_scanned"],
+                      "solAmplification": amp}, args)
+        return 0
 
     counts = sorted(out["truncated_output"]["token_counts"])
     tok = out["truncated_output"]
@@ -508,6 +1686,7 @@ def main(argv=None):
         "truncated_output": tok_report,
         "truncated_length": out["truncated_length"],
         "counters": dict(out["counters"]),
+        "token_usage_shapes": dict(out["token_usage_shapes"]),
         "reasons_top": out["reasons"].most_common(40),
         "refused_tokens": out["refused_tokens"].most_common(40),
         "mcp_failures": {"by_tool": dict(out["mcp_failures"]["by_tool"]),
@@ -516,8 +1695,14 @@ def main(argv=None):
         "session_tokens_top": [{"session": k, "tokens": v["tokens"],
                                 "compactions": v["compactions"],
                                 "wait_calls": v["wait_calls"],
-                                "trunc_warn": v.get("trunc_warn", 0)}
+                                "trunc_warn": v.get("trunc_warn", 0),
+                                "context_window": v.get("context_window", 0)}
                                for k, v in sessions_sorted[:10]],
+        "sessions_with_token_snapshot": sum(
+            s.get("token_snapshot_observed", False) for s in out["sessions"].values()),
+        "sessions_with_context_window": sum(
+            1 for s in out["sessions"].values() if s.get("context_window")),
+        "solAmplification": amp,
         "scriptCalls": {
             "since": since.isoformat() if since else None,
             "totals": {"commands": sc["commands"], "failed": sc["failed"],
@@ -532,12 +1717,7 @@ def main(argv=None):
             "longRuns": sc["long_runs"]},
         "errors": out["errors"][:20],
     }
-    text = json.dumps(report, ensure_ascii=False,
-                      indent=2 if args.pretty else None, default=str)
-    if args.json_out:
-        Path(args.json_out).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.json_out).write_text(text + "\n", encoding="utf-8")
-    print(text if args.pretty else json.dumps(report, ensure_ascii=False, default=str))
+    write_report(report, args)
     return 0
 
 

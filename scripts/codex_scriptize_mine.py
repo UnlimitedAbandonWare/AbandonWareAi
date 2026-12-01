@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import io
 import json
 import os
@@ -75,11 +76,21 @@ def session_id8(path: Path) -> str:
 
 # --- JS 입력에서 exec_command cmd 추출 ----------------------------------------
 EXEC_CMD_RE = re.compile(
-    r"exec_command\s*\(\s*\{.{0,400}?cmd\s*:\s*"
-    r"('(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|`(?:\\.|[^`\\])*`)",
+    r"exec_command\s*\(\s*\{(?:[^{}]|\{[^{}]*\}){0,800}?"
+    r"cmd\s*:\s*('(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|`(?:\\.|[^`\\])*`)",
     re.DOTALL,
 )
+EXEC_CALLSITE_RE = re.compile(r"(?<![\w$])(?:tools\.)?exec_command\s*\(")
 TOOL_USE_RE = re.compile(r"tools\.([A-Za-z_]\w*)\s*\(")
+# cmd 가 문자열 리터럴이 아닌 간접 호출(배열/변수/스프레드 경유)
+INDIRECT_EXEC_RE = re.compile(
+    r"(?<![\w$])(?:tools\.)?exec_command\s*\(\s*(?:"
+    r"\{[^{}]{0,800}?\bcmd\s*[,}]"
+    r"|\{[^{}]{0,800}?\bcmd\s*:\s*(?![\"'`])"
+    r"|\{\s*\.\.\."
+    r"|[\[A-Za-z_$]"
+    r")"
+)
 
 
 def js_unescape(lit: str) -> str:
@@ -103,12 +114,491 @@ def js_unescape(lit: str) -> str:
     return re.sub(r"\\(u[0-9a-fA-F]{4}|.)", rep, body)
 
 
+# --- JS 구조 파서 보조 (문자열/브래킷 균형) --------------------------------------
+def _js_string_end(text: str, i: int) -> int:
+    """text[i] 가 ' " ` 이면 닫는 따옴표 다음 인덱스. 이스케이프·${} 처리."""
+    q = text[i]
+    j = i + 1
+    n = len(text)
+    while j < n:
+        c = text[j]
+        if c == "\\":
+            j += 2
+            continue
+        if q == "`" and c == "$" and j + 1 < n and text[j + 1] == "{":
+            e = _match_bracket(text, j + 1)
+            if e is None:
+                return n
+            j = e + 1
+            continue
+        if c == q:
+            return j + 1
+        j += 1
+    return n
+
+
+def _match_bracket(text: str, i: int):
+    """text[i] 가 [ { ( 이면 짝이 되는 닫힘 인덱스. 문자열·주석 건너뜀."""
+    close = {"[": "]", "{": "}", "(": ")"}[text[i]]
+    open_ch = text[i]
+    depth = 0
+    j = i
+    n = len(text)
+    while j < n:
+        c = text[j]
+        if c in "'\"`":
+            j = _js_string_end(text, j)
+            continue
+        if c == "/" and j + 1 < n:
+            if text[j + 1] == "/":
+                k = text.find("\n", j + 2)
+                j = n if k < 0 else k + 1
+                continue
+            if text[j + 1] == "*":
+                k = text.find("*/", j + 2)
+                j = n if k < 0 else k + 2
+                continue
+        if c == open_ch:
+            depth += 1
+        elif c == close:
+            depth -= 1
+            if depth == 0:
+                return j
+        j += 1
+    return None
+
+
+def _string_spans(text: str):
+    """모든 JS 문자열 리터럴의 (start,end) 목록."""
+    spans = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] in "'\"`":
+            e = _js_string_end(text, i)
+            spans.append((i, e))
+            i = e
+            continue
+        i += 1
+    return spans
+
+
+def _skipped_spans(text: str):
+    """문자열 + // /* */ 주석 span 목록(정렬됨)."""
+    spans = _string_spans(text)
+    out = list(spans)
+    pos = 0
+    n = len(text)
+    for s, e in spans:
+        for mm in re.finditer(r"//[^\n]*|/\*.*?\*/", text[pos:s], re.DOTALL):
+            out.append((pos + mm.start(), pos + mm.end()))
+        pos = e
+    for mm in re.finditer(r"//[^\n]*|/\*.*?\*/", text[pos:n], re.DOTALL):
+        out.append((pos + mm.start(), pos + mm.end()))
+    return sorted(out)
+
+
+def _in_skip(skip, pos: int) -> bool:
+    """skip=(starts, spans) 에 pos 가 문자열/주석 내부인지."""
+    starts, spans = skip
+    i = bisect.bisect_right(starts, pos) - 1
+    return i >= 0 and spans[i][0] <= pos < spans[i][1]
+
+
+def _make_skip(text: str):
+    spans = _skipped_spans(text)
+    return ([s for s, _e in spans], spans)
+
+
+def _rev_bracket(text: str, j: int, skip):
+    """text[j] 가 ] } ) 이면 대응 여는 브래킷 위치(문자열/주석 건너뜀)."""
+    starts, spans = skip
+    need = {']': '[', '}': '{', ')': '('}[text[j]]
+    depth = 0
+    i = j
+    while i >= 0:
+        k = bisect.bisect_right(starts, i) - 1
+        if k >= 0 and spans[k][0] <= i < spans[k][1]:
+            i = spans[k][0] - 1
+            continue
+        c = text[i]
+        if c in "]})":
+            depth += 1
+        elif c in "[{(":
+            depth -= 1
+            if depth == 0 and c == need:
+                return i
+        i -= 1
+    return None
+
+
+def _top_level_spans(text: str):
+    """리터럴 본문을 top-level 콤마로 나눠 (start,end) 목록 반환."""
+    spans = []
+    stack = []
+    pairs = {')': '(', ']': '[', '}': '{'}
+    start = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c in "'\"`":
+            i = _js_string_end(text, i)
+            continue
+        if c == "/" and i + 1 < n:
+            if text[i + 1] == "/":
+                k = text.find("\n", i + 2)
+                i = n if k < 0 else k + 1
+                continue
+            if text[i + 1] == "*":
+                k = text.find("*/", i + 2)
+                i = n if k < 0 else k + 2
+                continue
+        if c in "[{(":
+            stack.append(c)
+        elif c in ")]}":
+            if stack and stack[-1] == pairs[c]:
+                stack.pop()
+        elif c == "," and not stack:
+            spans.append((start, i))
+            start = i + 1
+        i += 1
+    last = text[start:]
+    if last.strip():
+        lead = len(last) - len(last.lstrip())
+        trail = len(last) - len(last.rstrip())
+        spans.append((start + lead, start + len(last) - trail))
+    return spans
+
+
+def _as_js_string(s: str):
+    """s 전체가 JS 문자열 리터럴이면 디코딩 값, 아니면 None."""
+    t = s.strip()
+    if t and t[0] in "'\"`" and _js_string_end(t, 0) == len(t):
+        return js_unescape(t)
+    return None
+
+
+_IDENT_RE = re.compile(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*")
+_LIT_RE = r"(\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)"
+
+
+def _const_table(text: str, skip):
+    """const/let/var NAME = <문자열 리터럴> → name:(pos, cmdstr)."""
+    out = {}
+    rx = re.compile(
+        r"(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*" + _LIT_RE + r"(?=\s*;|\s*$|\n)",
+        re.DOTALL)
+    for mm in rx.finditer(text):
+        if _in_skip(skip, mm.start()):
+            continue
+        out[mm.group(1)] = (mm.start(2), js_unescape(mm.group(2)))
+    return out
+
+
+def _resolve_ident(name: str, consts: dict, obj_consts):
+    if name in consts:
+        return consts[name]
+    if obj_consts and name in obj_consts:
+        return obj_consts[name]
+    return None
+
+
+def _cmd_from_props(inner: str, consts: dict, obj_consts, base: int):
+    """객체 리터럴 본문(inner, base=절대위치)에서 cmd 프로퍼티 → (pos, cmdstr)|None."""
+    for s, e in _top_level_spans(inner):
+        raw = inner[s:e]
+        prop = raw.strip()
+        if not prop or prop.startswith("..."):
+            continue
+        pstart = base + s + (len(raw) - len(raw.lstrip()))
+        m = re.match(r"cmd\s*:\s*" + _LIT_RE, prop)
+        if m:
+            lit = m.group(1)
+            return pstart + prop.find(lit), js_unescape(lit)
+        m = re.match(r"cmd\s*:\s*([A-Za-z_$][\w$]*)", prop)
+        if m:
+            r = _resolve_ident(m.group(1), consts, obj_consts)
+            if r:
+                return r
+            continue
+        if re.match(r"cmd\s*$", prop) and "cmd" in consts:
+            return consts["cmd"]
+    return None
+
+
+def _obj_table(text: str, consts: dict, skip):
+    """const NAME = { ...cmd: lit... } → name:(pos, cmdstr)."""
+    out = {}
+    for mm in re.finditer(r"(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*\{", text):
+        if _in_skip(skip, mm.start()):
+            continue
+        e = _match_bracket(text, mm.end() - 1)
+        if e is None:
+            continue
+        r = _cmd_from_props(text[mm.end():e], consts, None, mm.end())
+        if r:
+            out[mm.group(1)] = r
+    return out
+
+
+def _array_assignments(text: str, name: str, skip):
+    """NAME = [ ... ] 할당의 (b='[', e=']') 목록."""
+    rx = re.compile(r"(?<![\w$.])(?:const\s+|let\s+|var\s+)?" + re.escape(name) + r"\s*=\s*\[")
+    out = []
+    for mm in rx.finditer(text):
+        if _in_skip(skip, mm.start()):
+            continue
+        b = mm.end() - 1
+        e = _match_bracket(text, b)
+        if e is not None:
+            out.append((b, e))
+    return out
+
+
+def _cmds_from_elem(el: str, consts: dict, obj_consts, base: int, text: str = ""):
+    """배열 원소 하나에서 cmd 후보 (pos, cmdstr) 목록."""
+    out = []
+    t = el.strip()
+    if not t:
+        return out
+    lead = len(el) - len(el.lstrip())
+    if t[0] == "[":
+        e = _match_bracket(t, 0)
+        if e == len(t) - 1:
+            inner = t[1:-1]
+            for idx, (s, e2) in enumerate(_top_level_spans(inner)):
+                if idx == 0:
+                    continue  # 첫 원소는 label 위치
+                sub = inner[s:e2]
+                v = _as_js_string(sub)
+                if v is not None:
+                    slead = len(sub) - len(sub.lstrip())
+                    out.append((base + lead + 1 + s + slead, v))
+                    continue
+                ident = sub.strip()
+                if re.fullmatch(r"[A-Za-z_$][\w$]*", ident):
+                    r = _resolve_ident(ident, consts, obj_consts)
+                    if r:
+                        out.append(r)
+        return out
+    if t[0] == "{":
+        e = _match_bracket(t, 0)
+        if e == len(t) - 1:
+            r = _cmd_from_props(t[1:-1], consts, obj_consts, base + lead + 1)
+            if r:
+                out.append(r)
+        return out
+    v = _as_js_string(t)
+    if v is not None:
+        out.append((base + lead, v))
+        return out
+    if re.fullmatch(r"[A-Za-z_$][\w$]*", t):
+        r = _resolve_ident(t, consts, obj_consts)
+        if r:
+            out.append(r)
+    return out
+
+
+def _iter_exec_calls(text: str, skip):
+    """exec_command 호출 사이트 → (call_pos, kind, inner_base, inner)."""
+    for mm in EXEC_CALLSITE_RE.finditer(text):
+        if _in_skip(skip, mm.start()):
+            continue
+        i = mm.end()
+        while i < len(text) and text[i] in " \t\r\n":
+            i += 1
+        if i >= len(text):
+            continue
+        c = text[i]
+        if c == "{":
+            e = _match_bracket(text, i)
+            if e is not None:
+                yield mm.start(), "obj", i + 1, text[i + 1:e]
+        elif c in "([":
+            e = _match_bracket(text, i)
+            if e is not None:
+                yield mm.start(), "expr", i, text[i:e + 1]
+        else:
+            j = i
+            while j < len(text) and (text[j].isalnum() or text[j] in "_$.["):
+                j += 1
+            while j < len(text) and text[j] == "]":
+                j += 1
+            yield mm.start(), "expr", i, text[i:j]
+
+
+def _cmds_from_call(call_pos, kind, s, inner, consts, obj_consts, covered, in_shadow, text, skip):
+    """exec_command 인자 하나에서 간접 cmd 후보 (pos, cmdstr) 목록."""
+    out = []
+    if kind == "obj":
+        has_cmd = False
+        spreads = []
+        for ps, pe in _top_level_spans(inner):
+            raw = inner[ps:pe]
+            prop = raw.strip()
+            if not prop:
+                continue
+            pstart = s + ps + (len(raw) - len(raw.lstrip()))
+            if prop.startswith("..."):
+                spreads.append(prop)
+                continue
+            lm = re.match(r"cmd\s*:\s*" + _LIT_RE, prop)
+            if lm:
+                has_cmd = True
+                lit = lm.group(1)
+                a1 = pstart + prop.find(lit)
+                a2 = a1 + len(lit)
+                if not any(a1 < ce and cs < a2 for cs, ce in covered):
+                    out.append((a1, js_unescape(lit)))
+                continue
+            im = re.match(r"cmd\s*:\s*([A-Za-z_$][\w$]*)", prop)
+            if im:
+                has_cmd = True
+                if not in_shadow:
+                    r = _resolve_ident(im.group(1), consts, obj_consts)
+                    if r:
+                        out.append(r)
+                continue
+            if re.match(r"cmd\s*$", prop):
+                has_cmd = True
+                if not in_shadow and "cmd" in consts:
+                    out.append(consts["cmd"])
+        if not has_cmd and not in_shadow:
+            for sp in spreads:
+                nm = sp[3:].strip().split(".")[0].strip()
+                r = _resolve_ident(nm, consts, obj_consts)
+                if r:
+                    out.append(r)
+        return out
+    t = inner.strip()
+    while t.startswith("("):
+        e2 = _match_bracket(t, 0)
+        if e2 == len(t) - 1:
+            t = t[1:-1].strip()
+        else:
+            break
+    if not in_shadow and t.startswith("["):
+        e2 = _match_bracket(t, 0)
+        if e2 == len(t) - 1:
+            out.extend(_cmds_from_elem(t, consts, obj_consts, s, text))
+            return out
+    if not in_shadow and re.fullmatch(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*", t):
+        r = _resolve_ident(t.split(".")[0], consts, obj_consts)
+        if r:
+            out.append(r)
+            return out
+        for am in _array_assignments(text, t, skip):
+            body = text[am[0] + 1:am[1]]
+            for ps, pe in _top_level_spans(body):
+                out.extend(_cmds_from_elem(body[ps:pe], consts, obj_consts,
+                                            am[0] + 1 + ps, text))
+        return out
+    m3 = re.fullmatch(r"([A-Za-z_$][\w$]*)\[(\d+)\]", t)
+    if m3:
+        idx = int(m3.group(2))
+        for am in _array_assignments(text, m3.group(1), skip):
+            body = text[am[0] + 1:am[1]]
+            subs = _top_level_spans(body)
+            if idx < len(subs):
+                s2, e2 = subs[idx]
+                out.extend(_cmds_from_elem(body[s2:e2], consts, obj_consts,
+                                            am[0] + 1 + s2, text))
+    return out
+
+
+def _exec_sites(text: str, skip):
+    """exec_command 를 실행 인자로 쓰는 사이트 → (zones, array_spans)."""
+    zones = []
+    arrays = []
+    map_rx = re.compile(
+        r"(?:([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*)?\.\s*"
+        r"(?:map|forEach|flatMap)\s*\(")
+    for mm in map_rx.finditer(text):
+        if _in_skip(skip, mm.start()):
+            continue
+        p = mm.end() - 1
+        e = _match_bracket(text, p)
+        if e is None or "exec_command" not in text[p:e]:
+            continue
+        zones.append((p, e))
+        name = mm.group(1)
+        if name:
+            for am in _array_assignments(text, name, skip):
+                arrays.append((am[0], am[1]))
+        else:
+            k = mm.start() - 1
+            while k >= 0 and text[k] in " \t\n":
+                k -= 1
+            if k >= 0 and text[k] == "]":
+                bs = _rev_bracket(text, k, skip)
+                if bs is not None:
+                    arrays.append((bs, k))
+    for mm in re.finditer(r"\bfor\s*(?:await\s*)?\([^)]*?\bof\s+", text):
+        if _in_skip(skip, mm.start()):
+            continue
+        rest = mm.end()
+        nm = re.match(r"(?:Object\.(?:entries|keys|values)\(\s*)?([A-Za-z_$][\w$]*)", text[rest:])
+        if nm:
+            name = nm.group(1)
+            k = text.find("{", rest + nm.end(), rest + nm.end() + 500)
+            if k < 0:
+                continue
+            e = _match_bracket(text, k)
+            if e is None or "exec_command" not in text[k:e]:
+                continue
+            zones.append((k, e))
+            for am in _array_assignments(text, name, skip):
+                arrays.append((am[0], am[1]))
+            continue
+        if rest < len(text) and text[rest] == "[":
+            arr_b = rest
+            arr_e = _match_bracket(text, rest)
+            if arr_e is None:
+                continue
+            k = text.find(")", arr_e, arr_e + 300)
+            if k < 0:
+                continue
+            k2 = text.find("{", k, k + 300)
+            if k2 < 0:
+                continue
+            e2 = _match_bracket(text, k2)
+            if e2 is None or "exec_command" not in text[k2:e2]:
+                continue
+            zones.append((k2, e2))
+            arrays.append((arr_b, arr_e))
+    return zones, arrays
+
+
 def extract_cmds_from_input(input_text: str):
-    """exec JS 입력에서 모든 exec_command cmd 값을 순서대로 반환."""
-    cmds = []
-    for m in EXEC_CMD_RE.finditer(input_text or ""):
-        cmds.append(js_unescape(m.group(1)))
-    return cmds
+    """exec JS 입력에서 모든 exec_command cmd 값을 순서대로 반환.
+
+    리터럴 cmd:"..." 호출 외에 {cmd,}/{cmd:var}/exec_command(x)·배열(map/for-of)·
+    const 변수·{...spread} 경유의 간접 호출도 같은 입력 안에서 해석한다.
+    """
+    text = input_text or ""
+    found = []
+    covered = []
+    for m in EXEC_CMD_RE.finditer(text):
+        covered.append(m.span(1))
+        found.append((m.start(1), js_unescape(m.group(1))))
+    if INDIRECT_EXEC_RE.search(text):
+        skip = _make_skip(text)
+        consts = _const_table(text, skip)
+        obj_consts = _obj_table(text, consts, skip)
+        zones, arrays = _exec_sites(text, skip)
+        for call_pos, kind, s, inner in _iter_exec_calls(text, skip):
+            in_shadow = any(zs <= call_pos < ze for zs, ze in zones)
+            found.extend(_cmds_from_call(call_pos, kind, s, inner, consts,
+                                         obj_consts, covered, in_shadow, text, skip))
+        for b, e in arrays:
+            body = text[b + 1:e]
+            base = b + 1
+            for ps, pe in _top_level_spans(body):
+                found.extend(_cmds_from_elem(body[ps:pe], consts, obj_consts,
+                                              base + ps, text))
+    found.sort(key=lambda t: t[0])
+    return [c for _p, c in found]
 
 
 def split_statements(cmd: str):
@@ -262,6 +752,81 @@ def classify_risk(raw_cmds) -> str:
     return "state-change" if any(STATE_CHANGE_RE.search(c) for c in raw_cmds) else "read-only"
 
 
+# --- 콘솔 팝업 핫스팟 / 프로세스 재사용 -------------------------------------------
+AWX_SET_RE = re.compile(r"AWX_RAG_NO_PAUSE\s*=\s*[\"']?1\b")
+POPUP_GUARD_RE = re.compile(
+    r"AWX_RAG_NO_PAUSE\s*=\s*[\"']?1\b"
+    r"|-[wW][a-zA-Z]*\s+[\"']?Hidden\b"
+    r"|\bstart\s+(?:\"[^\"]*\"|'[^']*')?\s*/(?:min|b)\b"
+    r"|//[bB](?![A-Za-z0-9])"
+    r"|\b(?:wscript|cscript|pythonw)(?:\.exe)?\b"
+    r"|CreateNoWindow|NoNewWindow|conhost\s+--headless"
+    r"|/qn\b|/quiet\b",
+    re.IGNORECASE,
+)
+_CMDPOS = r'(?:^|[;&|{}]\s*)(?:&\s*)?[\"\']?(?:[\w.:\\/-]*[\\/])?'
+POPUP_LAUNCH_RES = (
+    ("powershell", re.compile(_CMDPOS + r'(?:powershell|pwsh)(?:\.exe)?(?=[\"\'\s]|$)', re.IGNORECASE)),
+    ("cmd", re.compile(_CMDPOS + r'cmd(?:\.exe)?(?=[\"\'\s]|$)', re.IGNORECASE)),
+    ("start", re.compile(_CMDPOS + r'start(?![\w-])(?=[\"\'\s]|$)', re.IGNORECASE)),
+    ("start-process", re.compile(_CMDPOS + r'Start-Process(?![\w-])(?=[\"\'\s]|$)', re.IGNORECASE)),
+    ("schtasks", re.compile(_CMDPOS + r'schtasks(?=[^|;&]*?/run\b)', re.IGNORECASE)),
+    ("wmic", re.compile(_CMDPOS + r'wmic(?=[^|;&]*?process\s+call\s+create)', re.IGNORECASE)),
+    ("mshta", re.compile(_CMDPOS + r'mshta(?:\.exe)?(?=[\"\'\s]|$)', re.IGNORECASE)),
+    ("msiexec", re.compile(_CMDPOS + r'msiexec(?:\.exe)?(?=[\"\'\s]|$)', re.IGNORECASE)),
+    ("script", re.compile(_CMDPOS + r'[^\s\"\'()]+\.(?:bat|cmd|ps1|psm1|vbs|hta)\b', re.IGNORECASE)),
+    ("posix-shell", re.compile(_CMDPOS + r'(?:wsl|bash|sh|zsh)(?:\.exe)?(?=[\"\'\s]|$)', re.IGNORECASE)),
+)
+
+
+def popup_launcher(stmt: str):
+    """문장 안의 창-생성 런처 종류 또는 None."""
+    for label, rx in POPUP_LAUNCH_RES:
+        if rx.search(stmt):
+            return label
+    return None
+
+
+REUSE_MCP_RE = re.compile(r"mcp__|\.mcp\b|mcp[-_](?:server|servers|tool|client|host)|\bMCP[A-Z_0-9]*\b")
+REUSE_DAEMON_RE = re.compile(
+    r"Start-Process|Start-RAG|Start-Spring|bootRun"
+    r"|gradlew?\b[^\n]*\b(?:bootRun|run)\b"
+    r"|npm\s+(?:run\s+)?(?:dev|start|serve)\b|yarn\s+(?:dev|start|serve)\b|pnpm\s+(?:dev|start|serve)\b"
+    r"|node\s+\S*\b(?:serve|server)\b|python\w*\s+-m\s+http\.server|uvicorn|flask\s+run|gunicorn"
+    r"|ollama\s+serve|caddy\s+(?:run|start)|docker\s+(?:run|compose\s+up|start)|javaw?\b[^\n]*-jar"
+    r"|spring-boot:run|--watch\b|pm2\s+(?:start|serve)",
+    re.IGNORECASE,
+)
+REUSE_PROC_RE = re.compile(
+    r"\b(?:python|pythonw|py|node|nodejs|pwsh|powershell|java|javaw|ruby|perl|dotnet|npm|npx|pnpm|yarn"
+    r"|gradlew?|mvnw?|cargo|deno|bun|php|lua)\b"
+    r"|(?:<PATH>|<NAME>|[\w.\\/-]+)\.(?:py|ps1|bat|cmd|js|mjs|ts|java|sh|sql)\b"
+    r"|scripts[\\/]|__patch_drop__[\\/]",
+    re.IGNORECASE,
+)
+READ_LEAD_RE = re.compile(
+    r"^\s*(?:&\s*)?(?:Get-Content|Select-String|rg|findstr|type|more|cat|gc|gci|ls|dir|Get-ChildItem"
+    r"|Test-Path|Resolve-Path|Split-Path|Get-Item|Measure-Object|Compare-Object|Out-String|Format-Table"
+    r"|Select-Object|Where-Object|ForEach-Object|Sort-Object|Group-Object|Get-Date|Get-Location|pwd|cd"
+    r"|Set-Location)\b",
+    re.IGNORECASE,
+)
+
+
+def classify_reuse(shape: str) -> str:
+    """반복 명령 모양의 재사용 방식 추정: mcp > persistent-daemon > in-process > shell."""
+    s = shape or ""
+    if REUSE_MCP_RE.search(s):
+        return "mcp"
+    if REUSE_DAEMON_RE.search(s):
+        return "persistent-daemon"
+    if READ_LEAD_RE.match(s):
+        return "shell"
+    if REUSE_PROC_RE.search(s):
+        return "in-process"
+    return "shell"
+
+
 # --- 한 파일 스캔 ---------------------------------------------------------------
 def _rec_ts(rec) -> float:
     ts = rec.get("timestamp")
@@ -315,10 +880,27 @@ def scan_file(path: Path, cwd_filter: str, max_mb: float, counters: Counter):
         occs.append({
             "shape": normalize(raw_cmd), "raw": raw_cmd, "ts": ts,
             "elapsed": None, "out_len": 0, "truncated": False, "failed": False,
+            "popup_kind": None, "popup_guarded": True,
         })
         idx = len(occs) - 1
         cur_seq.append(idx)
         return idx
+
+    def add_cmds(cmds, ts):
+        """cmd 문자열 목록을 문장 단위 occurrence 로. AWX_RAG_NO_PAUSE 문맥 추적."""
+        idxs = []
+        for cmd in cmds:
+            awx = False
+            for stmt in split_statements(cmd):
+                idx = add_occ(stmt, ts)
+                counters["commands_extracted"] += 1
+                kind = popup_launcher(stmt)
+                occs[idx]["popup_kind"] = kind
+                occs[idx]["popup_guarded"] = bool(awx or POPUP_GUARD_RE.search(stmt))
+                if AWX_SET_RE.search(stmt):
+                    awx = True
+                idxs.append(idx)
+        return idxs
 
     with io.open(path, "rb") as fh:
         for raw_line in fh:
@@ -381,13 +963,9 @@ def scan_file(path: Path, cwd_filter: str, max_mb: float, counters: Counter):
                     continue
                 for tn in TOOL_USE_RE.findall(inp):
                     tool_js_counts[tn] += 1
-                if name != "exec":
+                if name not in ("exec", "js"):
                     continue
-                idxs = []
-                for cmd in extract_cmds_from_input(inp):
-                    for stmt in split_statements(cmd):
-                        idxs.append(add_occ(stmt, ts))
-                        counters["commands_extracted"] += 1
+                idxs = add_cmds(extract_cmds_from_input(inp), ts)
                 if idxs and p.get("call_id"):
                     pending[p.get("call_id")] = {"occ": idxs, "ts": ts}
                 elif not idxs:
@@ -407,9 +985,20 @@ def scan_file(path: Path, cwd_filter: str, max_mb: float, counters: Counter):
                     except Exception:
                         counters["bad_json_lines"] += 1
                     if isinstance(cmd, str) and cmd.strip():
-                        idxs = [add_occ(st, ts) for st in split_statements(cmd)]
-                        counters["commands_extracted"] += len(idxs)
+                        idxs = add_cmds([cmd], ts)
                         if p.get("call_id"):
+                            pending[p.get("call_id")] = {"occ": idxs, "ts": ts}
+                elif name == "js":
+                    # function_call 형태의 JS(code 필드) 안 exec_command 도 명령으로 본다
+                    args = p.get("arguments")
+                    try:
+                        a = json.loads(args) if isinstance(args, str) else (args or {})
+                    except Exception:
+                        a = {}
+                    code = a.get("code") if isinstance(a, dict) else None
+                    if isinstance(code, str) and code.strip():
+                        idxs = add_cmds(extract_cmds_from_input(code), ts)
+                        if idxs and p.get("call_id"):
                             pending[p.get("call_id")] = {"occ": idxs, "ts": ts}
                 continue
 
@@ -607,7 +1196,59 @@ def aggregate(file_results, min_sessions, min_count):
             "example": sa["example"],
         })
     top_single.sort(key=lambda r: (-r["count"],))
-    return rows, top_single[:30]
+
+    # --- 프로세스 재사용 후보: 같은 세션에서 같은 모양이 >=3회 반복 ----------------
+    reuse_cand = {}
+    for res in file_results:
+        sid = res["session"]
+        per = {}
+        for turn in res["turns"]:
+            for i in turn:
+                occ = res["occs"][i]
+                per[occ["shape"]] = per.get(occ["shape"], 0) + 1
+        for shape, cnt in per.items():
+            if cnt < 3:
+                continue
+            agg = reuse_cand.setdefault(shape, {
+                "sessions": set(), "total": 0, "example": None, "kind": None})
+            agg["sessions"].add(sid)
+            agg["total"] += cnt
+            if agg["example"] is None:
+                for turn in res["turns"]:
+                    for i in turn:
+                        occ = res["occs"][i]
+                        if occ["shape"] == shape:
+                            agg["example"] = mask_example(occ["raw"])
+                            break
+                    if agg["example"]:
+                        break
+            agg["kind"] = classify_reuse(shape)
+    process_reuse = [
+        {"shape": shape, "session_count": len(agg["sessions"]), "count": agg["total"],
+         "reuse": agg["kind"], "example": agg["example"]}
+        for shape, agg in reuse_cand.items()
+    ]
+    process_reuse.sort(key=lambda r: (-r["count"], -r["session_count"], r["shape"]))
+    process_reuse = process_reuse[:50]
+
+    # --- 콘솔 팝업 핫스팟: 가드 없는 창-생성 런처 문장 ---------------------------
+    hotspots = {}
+    for res in file_results:
+        for occ in res["occs"]:
+            if not occ.get("popup_kind") or occ.get("popup_guarded"):
+                continue
+            h = hotspots.setdefault(occ["popup_kind"], {
+                "count": 0, "sessions": set(), "examples": []})
+            h["count"] += 1
+            h["sessions"].add(res["session"])
+            if len(h["examples"]) < 5 and occ["raw"]:
+                h["examples"].append(mask_example(occ["raw"]))
+    console_popups = [
+        {"kind": k, "count": v["count"], "session_count": len(v["sessions"]),
+         "examples": v["examples"]}
+        for k, v in sorted(hotspots.items(), key=lambda kv: (-kv[1]["count"], kv[0]))
+    ]
+    return rows, top_single[:30], process_reuse, console_popups
 
 
 # --- 출력 ----------------------------------------------------------------------
@@ -647,6 +1288,28 @@ def render_md(report, top_n=20):
             sh, r["session_count"], r["count"],
             r["avg_elapsed_s"] if r["avg_elapsed_s"] is not None else "?",
             r["trunc_ratio"] * 100, r["fail_ratio"] * 100, r["risk"]))
+    L.append("")
+    L.append("## 프로세스 재사용 후보 (세션 내 동일 명령 >=3회)")
+    L.append("")
+    L.append("| # | 명령 모양 | 세션 | 횟수 | 재사용 방식 | 예시 |")
+    L.append("|---|-----------|------|------|------------|------|")
+    for i, r in enumerate(report.get("process_reuse_candidates", [])[:20], 1):
+        sh = r["shape"].replace("|", "\\|")
+        if len(sh) > 110:
+            sh = sh[:107] + "…"
+        ex = (r["example"] or "").replace("|", "\\|")
+        if len(ex) > 60:
+            ex = ex[:57] + "…"
+        L.append("| %d | %s | %d | %d | %s | %s |" % (
+            i, sh, r["session_count"], r["count"], r["reuse"], ex))
+    L.append("")
+    L.append("## 콘솔 팝업 핫스팟 (hidden-window/AWX_RAG_NO_PAUSE 가드 없음)")
+    L.append("")
+    L.append("| 런처 | 문장 수 | 세션 | 예시 |")
+    L.append("|--------|---------|------|------|")
+    for r in report.get("console_popup_hotspots", [])[:20]:
+        ex = " / ".join((e.replace("|", "\\|")[:80] for e in r["examples"][:2]))
+        L.append("| %s | %d | %d | %s |" % (r["kind"], r["count"], r["session_count"], ex))
     L.append("")
     return "\n".join(L)
 
@@ -690,7 +1353,8 @@ def main(argv=None):
         if i % 50 == 0:
             print("[scan] %d/%d files..." % (i, len(files)), file=sys.stderr)
 
-    rows, top_single = aggregate(file_results, args.min_sessions, args.min_count)
+    rows, top_single, process_reuse, console_popups = aggregate(
+        file_results, args.min_sessions, args.min_count)
     for r in rows:
         verdict, detail, used = classify_bundle(r["_raws"] or [], tool_files, tool_keywords)
         r["verdict"] = verdict
@@ -733,6 +1397,8 @@ def main(argv=None):
         "summary": summary,
         "bundles": rows,
         "top_single": top_single,
+        "process_reuse_candidates": process_reuse,
+        "console_popup_hotspots": console_popups,
     }
 
     out_dir = Path(args.out_dir)

@@ -336,6 +336,24 @@ $ok19 = ($r.code -eq 0) -and ($r.text -match 'knownBenign":\s*2') -and ($r.text 
         ($r.text -match 'newErrors":\s*1') -and ($r.text -match '"5":\s*1') -and ($r.text -match 'latestLogBytes":\s*[1-9]')
 Add-Result 'T19-log-error-summary' $ok19 "exit=$($r.code)"
 
+# --- T20: AckVersion clears a pending upstream-recheck for the installed version ---
+$null = Invoke-Doctor 'Check' '-AppVersion 26.0.0-acktest'      # seeds pending marker
+$r = Invoke-Doctor 'AckVersion' '-AppVersion 26.0.0-acktest'
+$mk = Get-Content -LiteralPath (Join-Path $st 'codex-app-version.json') -Raw | ConvertFrom-Json
+$r2 = Invoke-Doctor 'Check' '-AppVersion 26.0.0-acktest'
+Add-Result 'T20-ackversion-clears' (($r.code -eq 0) -and ($r.text -match '"pendingReview":false') -and (-not $mk.pendingReview) -and ($r2.code -eq 0)) "ack=$($r.code) pending=$($mk.pendingReview) recheck=$($r2.code)"
+
+# --- T21: AckVersion refuses a version the pending review was not raised for ---
+$null = Invoke-Doctor 'Check' '-AppVersion 26.0.1-acktest'      # pending for .1
+$r = Invoke-Doctor 'AckVersion' '-AppVersion 26.0.2-acktest'    # installed moved again -> must not clear
+$mk = Get-Content -LiteralPath (Join-Path $st 'codex-app-version.json') -Raw | ConvertFrom-Json
+Add-Result 'T21-ackversion-mismatch' (($r.code -eq 2) -and $mk.pendingReview -and ($mk.version -eq '26.0.2-acktest') -and ($mk.previous -eq '26.0.1-acktest')) "ack=$($r.code) ver=$($mk.version) prev=$($mk.previous) pending=$($mk.pendingReview)"
+
+# --- T22: marker cleanup returns Check to OK ---
+Remove-Item -LiteralPath (Join-Path $st 'codex-app-version.json') -Force -ErrorAction SilentlyContinue
+$r = Invoke-Doctor 'Check'
+Add-Result 'T22-marker-clean-check' ($r.code -eq 0) "exit=$($r.code)"
+
 $results | Format-Table -AutoSize
 "RESULT: $pass/$($pass+$fail) PASS"
 if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }

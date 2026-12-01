@@ -11,6 +11,7 @@
 #
 # Usage   : powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File scripts\codex_sandbox_doctor.ps1 -Action Check
 #           -Action Heal [-DryRun] [-WithBrief]  -Action InstallSchedule  -Action UninstallSchedule
+#           -Action AckVersion  (clears a pending UPSTREAM_RECHECK after upstream review; DENY ACEs stay)
 #           -BriefRead -Check | -BriefRead -Heal [-DryRun] | -BriefRead -Revoke
 #           -BriefRead -Install | -BriefRead -Uninstall
 # BriefRead: Codex sandbox commands run as CodexSandboxOffline|Online (group
@@ -28,7 +29,7 @@
 # Exit    : 0 ok/action-done, 2 drift-or-heal-needed, 1 internal error.
 [CmdletBinding()]
 param(
-  [ValidateSet('Check','Heal','InstallSchedule','UninstallSchedule')]
+  [ValidateSet('Check','Heal','InstallSchedule','UninstallSchedule','AckVersion')]
   [string]$Action = 'Check',
   [string]$RuntimesRoot = (Join-Path $env:LOCALAPPDATA 'OpenAI\Codex\runtimes'),
   [string]$SandboxDir   = (Join-Path $env:USERPROFILE '.codex\.sandbox'),
@@ -188,7 +189,7 @@ function Write-DoctorLog([System.Collections.IDictionary]$Entry) {
     $safe = [ordered]@{ schemaVersion='doctor.log.v1'; ts=[DateTime]::UtcNow.ToString('o'); seq=([long]$state.seq+1); prevHash=$state.lastHash }
     foreach ($key in @('action','result','verdict','lastRefresh')) {
       $value = [string]$Entry[$key]
-      if ($value -in @('Check','Heal','InstallSchedule','UninstallSchedule','BriefCheck','BriefHeal','BriefRevoke','BriefInstall','BriefUninstall','ok','error','registered','exists-skip','DRIFT','OK','failed','success','none','healed','dry-run')) { $safe[$key] = $value }
+      if ($value -in @('Check','Heal','InstallSchedule','UninstallSchedule','AckVersion','BriefCheck','BriefHeal','BriefRevoke','BriefInstall','BriefUninstall','ok','error','registered','exists-skip','DRIFT','OK','failed','success','none','healed','dry-run')) { $safe[$key] = $value }
     }
     foreach ($key in @('errorsToday','runtimeBins','execCovered','denyMissing','knownBenign','knownFixedOs32','newErrors','setupErrors','latestLogBytes','totalLogBytes7d','pasteTotal','covered','missing','leaks','denied','leakFile','missingExplicit','nonTargetInheritedRx','denyApplied','removed','tasks','timeoutSec','timeoutPid','leaksExplicit','leaksInheritedOnly')) {
       if ($Entry.Contains($key) -and $Entry[$key] -is [ValueType] -and $Entry[$key] -isnot [bool]) { $safe[$key] = [long]$Entry[$key] }
@@ -333,8 +334,8 @@ function Get-CodexAppVersion {
 
 function Get-UpstreamRecheck {
   # App-version marker: first sight seeds baseline silently; a new version sets
-  # pendingReview and surfaces UPSTREAM_RECHECK until the marker file is removed
-  # (delete $StateDir\codex-app-version.json after checking issue #51613).
+  # pendingReview and surfaces UPSTREAM_RECHECK until acknowledged with
+  # -Action AckVersion (or the marker file removed) after checking issue #51613.
   param([string]$Ver)
   $r = @{ pending = $false; text = ''; version = $Ver }
   if (-not $Ver) { return $r }
@@ -354,7 +355,7 @@ function Get-UpstreamRecheck {
   }
   if ($m.pendingReview) {
     $r.pending = $true
-    $r.text = "UPSTREAM_RECHECK: OpenAI.Codex $Ver -- verify github.com/openai/codex/issues/51613 fixed before removing DENY ACEs; clear by deleting $marker"
+    $r.text = "UPSTREAM_RECHECK: OpenAI.Codex $Ver -- verify github.com/openai/codex/issues/51613 fixed before removing DENY ACEs; clear with -Action AckVersion"
   }
   return $r
 }
@@ -385,6 +386,35 @@ function Invoke-Check {
   if ($missing.Count -gt 0) { $missing | Select-Object -First 10 }
   if ($ur.pending) { $ur.text }
   if ($drift) { exit 2 } else { exit 0 }
+}
+
+function Invoke-AckVersion {
+  # Clear the upstream-recheck flag for the installed version after the operator
+  # verifies issue #51613. DENY ACEs stay untouched; the next app update re-raises
+  # pendingReview through the normal version-change path.
+  $ver = Get-CodexAppVersion
+  if (-not $ver) { "ERROR: no OpenAI.Codex app version detected"; exit 1 }
+  $marker = Join-Path $StateDir 'codex-app-version.json'
+  $m = $null
+  if (Test-Path -LiteralPath $marker) {
+    try { $m = Get-Content -LiteralPath $marker -Raw | ConvertFrom-Json } catch { $m = $null }
+  }
+  if ($m -and $m.version -ne $ver) {
+    $stale = @{ version=$ver; pendingReview=$true; since=(Get-Date).ToString('s'); previous=[string]$m.version }
+    [IO.File]::WriteAllText($marker, ($stale | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+    Write-DoctorLog @{ action='AckVersion'; result='error'; reasonCode='doctor-ackversion-mismatch' }
+    "ERROR: installed $ver differs from pending review $($stale.previous) -- re-check upstream first"; exit 2
+  }
+  $wasPending = [bool]($m -and $m.pendingReview)
+  $rec = @{ version=$ver; pendingReview=$false; acknowledged=(Get-Date).ToString('s') }
+  if ($m -and $m.since)    { $rec.since = $m.since }
+  if ($m -and $m.previous) { $rec.previous = $m.previous }
+  if (-not (Test-Path -LiteralPath $StateDir)) { New-Item -ItemType Directory -Force -Path $StateDir | Out-Null }
+  [IO.File]::WriteAllText($marker, ($rec | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+  $out = [ordered]@{ action='AckVersion'; appVersion=$ver; wasPending=$wasPending; pendingReview=$false }
+  Write-DoctorLog $out
+  $out | ConvertTo-Json -Compress
+  exit 0
 }
 
 function Invoke-Heal {
@@ -689,7 +719,7 @@ elseif ($BriefArgs -and $BriefArgs[0] -match '^(Check|Heal|Revoke|Install|Uninst
 if ($TimeoutMark) {
   # Internal: invoked by the detached watchdog child of a timed-out run to
   # append the chained timeout record before the watchdog kills the parent.
-  $act = if ($TimeoutOf -in @('Check','Heal','InstallSchedule','UninstallSchedule','BriefCheck','BriefHeal','BriefRevoke','BriefInstall','BriefUninstall')) { $TimeoutOf } else { 'Heal' }
+  $act = if ($TimeoutOf -in @('Check','Heal','InstallSchedule','UninstallSchedule','AckVersion','BriefCheck','BriefHeal','BriefRevoke','BriefInstall','BriefUninstall')) { $TimeoutOf } else { 'Heal' }
   try { Write-DoctorLog @{ action=$act; reasonCode='doctor-timeout'; timeoutSec=[long]$TimeoutSec; timeoutPid=[long]$TimeoutForPid } } catch {}
   exit 5
 }
@@ -728,6 +758,7 @@ try {
     'Heal'              { Invoke-Heal }
     'InstallSchedule'   { Invoke-InstallSchedule }
     'UninstallSchedule' { Invoke-UninstallSchedule }
+    'AckVersion'        { Invoke-AckVersion }
   }
 } catch {
   Write-DoctorLog @{ action=$Action; result='error'; error=$_.Exception.Message }

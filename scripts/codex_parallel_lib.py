@@ -14,10 +14,12 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import hashlib
 import heapq
+from itertools import islice
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 from datetime import datetime, timezone
 
@@ -27,6 +29,8 @@ try:
 except ImportError:  # pragma: no cover - direct module run fallback
     ck = None
 import lease_lifetime
+from agent_scope_lease import ScopeError, canon_or_none as canonical_lease_path, lease_summary
+from agent_scope_lease import parse_json_lines as source_status_json, run_ps as run_source_lease
 
 SCHEMA = "awx.parallel-lanes.v1"
 JOURNAL_BASE = "data/agent-handoff/codex-autonomy"
@@ -129,10 +133,20 @@ def normalize_key(text):
     return "goal:" + raw.upper() if raw else ""
 
 
+def _diagnostic(stage, error):
+    """Expose a failure category without private paths, contents or exception text."""
+    print(json.dumps({"schemaVersion": "awx.codex-diagnostic.v1",
+                      "component": "codex_parallel_lib", "stage": stage,
+                      "errorType": type(error).__name__}), file=sys.stderr)
+
+
 def _read_json(path):
     try:
         doc = json.loads(Path(path).read_bytes())
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        return None  # Optional records are normally absent in a fresh root.
+    except (OSError, ValueError) as error:
+        _diagnostic("json-read", error)
         return None
     return doc if isinstance(doc, dict) else None
 
@@ -205,15 +219,42 @@ def journal_metadata(path, stats):
 # heapq.nlargest picks the newest `limit` journals by content updatedAtUtc
 # from bounded headers, then only those bounded bodies are opened; the
 # post-read timestamp re-check flags journals a writer touched mid-scan.
-def recent_journals(root, limit, active_only=False, diagnostics=None):
+def sample_recent_journal_paths(base, limit, stats):
+    if ck is not None:
+        ck.no_links(base)
+    count = 0
+
+    def directories(entries):
+        nonlocal count
+        for entry in entries:
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if not stat.S_ISDIR(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
+                continue
+            count += 1
+            yield info.st_mtime_ns, entry.name
+
+    with os.scandir(base) as entries:
+        newest = heapq.nlargest(limit, directories(entries))
+    stats['coverage'] = 'recent_sample' if count > limit else 'all_candidates'
+    stats['candidateDirectories'] = count
+    return [base / name / 'journal.json' for _, name in newest]
+
+
+def recent_journals(root, limit, active_only=False, diagnostics=None, *, recent_directory_limit=None):
     """Yield newest published journals; bounded headers, <=limit bounded bodies.
 
-    Recency is content updatedAtUtc, never mtime or user authorization. Unknown
-    timestamps rank oldest. Skipped/oversize/denied metadata is explicit in the
-    optional diagnostics; this is discovery, not a completeness/permission proof.
+    Recency within the candidate set uses content updatedAtUtc. A caller may
+    request a recent directory sample for an advisory observation. Its coverage
+    is reported separately. Unknown timestamps rank oldest.
     """
     if type(limit) is not int or not 0 <= limit <= 512:
         raise ValueError("journal-payload-limit")
+    if recent_directory_limit is not None and (
+            type(recent_directory_limit) is not int or not 1 <= recent_directory_limit <= 512):
+        raise ValueError("journal-directory-sample-limit")
     stats = diagnostics if diagnostics is not None else {}
     stats.update(scanned=0, eligible=0, metadata_bytes=0, metadata_errors=0,
                  missing_timestamp=0, payload_reads=0, payload_bytes=0,
@@ -223,9 +264,13 @@ def recent_journals(root, limit, active_only=False, diagnostics=None):
     base = Path(root) / JOURNAL_BASE
     if not limit or not base.is_dir():
         return
+    if recent_directory_limit is None:
+        paths = base.glob("*/journal.json")
+    else:
+        paths = sample_recent_journal_paths(base, recent_directory_limit, stats)
 
     def candidates():
-        for path in base.glob("*/journal.json"):
+        for path in paths:
             stats["scanned"] += 1
             try:
                 meta = journal_metadata(path, stats)
@@ -241,9 +286,11 @@ def recent_journals(root, limit, active_only=False, diagnostics=None):
                     instant = instant.replace(tzinfo=timezone.utc)
                 stats["eligible"] += 1
                 yield instant, str(path), path, meta.get("updatedAtUtc")
-            except (OSError, ValueError, TypeError):
+            except (OSError, ValueError, TypeError) as error:
                 # A denied metadata read is never retried through the body path.
                 stats["metadata_errors"] += 1
+                if stats["metadata_errors"] == 1:
+                    _diagnostic("journal-metadata", error)
 
     for _, _, path, selected_time in heapq.nlargest(limit, candidates()):
         try:
@@ -264,8 +311,10 @@ def recent_journals(root, limit, active_only=False, diagnostics=None):
                 continue
             doc["_dir"] = path.parent
             yield doc
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError) as error:
             stats["payload_errors"] += 1
+            if stats["payload_errors"] == 1:
+                _diagnostic("journal-payload", error)
 
 
 # [WHY 2026-10-25] Back-compat shim: callers keep the old name and 512 cap,
@@ -289,16 +338,77 @@ def load_coop_state(root):
     return doc if isinstance(doc, dict) else {"writers": {}, "tickets": {}}
 
 
-def iter_source_leases(root):
+def _read_source_lease(path):
+    try:
+        if ck is not None:
+            ck.no_links(path)
+        return _read_json(path)
+    except (OSError, ValueError):
+        return None
+
+
+def _native_manifest_leases(root):
+    try:
+        summary = lease_summary(Path(root))
+    except (OSError, ScopeError, ValueError) as error:
+        _diagnostic("native-lease-summary", error)
+        return {}
+    return {row["topic"].casefold(): row
+            for row in summary.get("sourceLeases") or []
+            if isinstance(row, dict) and isinstance(row.get("topic"), str)
+            and row.get("status") in ("active", "expired")}
+
+
+def iter_source_leases(root, *, scan_errors=None, resolve_manifest=False):
+    """Yield known reservation paths and optionally report incomplete evidence."""
     base = Path(root) / LEASE_DIR
-    if not base.is_dir():
+    try:
+        if ck is not None:
+            ck.no_links(base)
+        locks = sorted(islice((p for p in base.iterdir() if p.suffix.lower() == ".lock"), 257))
+    except FileNotFoundError:
         return
-    for path in sorted(base.glob("*.lock/lease.json"))[:256]:
-        doc = _read_json(path)
-        if isinstance(doc, dict):
-            doc["_topic"] = path.parent.name[:-5]
-            doc["_leaseFile"] = str(path)
-            yield doc
+    except (OSError, ValueError):
+        if scan_errors is not None:
+            scan_errors.add("lease-inventory-unreadable")
+        return
+    if len(locks) > 256 and scan_errors is not None:
+        scan_errors.add("lease-scan-limit")
+    raw_records = ((lock, _read_source_lease(lock / "lease.json")) for lock in locks[:256])
+    # Pin every raw record before the first shared native snapshot.
+    records = list(raw_records) if resolve_manifest else raw_records
+    native_rows = None
+    for lock, doc in records:
+        path = lock / "lease.json"
+        if doc is None:
+            if scan_errors is not None:
+                scan_errors.add("lease-record-unreadable")
+            continue
+        topic = lock.name[:-5]
+        targets = doc.get("targetPaths")
+        manifest = doc.get("targetManifestHash")
+        if (resolve_manifest and "targetPaths" not in doc and isinstance(manifest, str)
+                and re.fullmatch(r"[0-9a-fA-F]{64}", manifest)):
+            # Native status verifies the bound manifest hash and reserve paths.
+            if native_rows is None:
+                native_rows = _native_manifest_leases(root)
+            native = native_rows.get(topic.casefold())
+            lease_id = doc.get("leaseId")
+            if (native is not None and (not lease_id or native.get("leaseId") == lease_id)
+                    and _read_source_lease(path) == doc):
+                targets = native.get("targetPaths")
+        if isinstance(targets, str):
+            targets = [targets]
+        paths = [canonical_lease_path(p.lower()) if isinstance(p, str) and p == p.strip()
+                 else None for p in targets] if isinstance(targets, list) else []
+        if scan_errors is not None:
+            expiry = parse_iso(doc.get("expiresAtUtc") or doc.get("expiresAt"))
+            if not paths or None in paths or expiry is None:
+                scan_errors.add("lease-scope-unverified")
+        doc["targetPaths"] = [p for p in paths if p]
+        doc["_topic"] = topic
+        doc["_leaseFile"] = str(path)
+        yield doc
 
 
 def lease_lifecycle(lease, now=None):
@@ -310,6 +420,8 @@ def lease_lifecycle(lease, now=None):
         return "unknown"
     now = now or datetime.now(timezone.utc)
     expiry = parse_iso(lease.get("expiresAtUtc") or lease.get("expiresAt"))
+    if expiry is not None and expiry.tzinfo is None:
+        expiry = expiry.replace(tzinfo=timezone.utc)
     lease_file = lease.get("_leaseFile")
     if lease_file and expiry is not None:
         try:
@@ -318,8 +430,8 @@ def lease_lifecycle(lease, now=None):
                 lease, Path(lease_file).read_bytes(), now)
             if lt["expires"] is not None and lt["effective"] is not None:
                 expiry = lt["effective"]
-        except OSError:
-            pass
+        except OSError as error:
+            _diagnostic("lease-lifetime", error)
     pid = lease.get("ownerProcessId")
     if isinstance(pid, int) and pid > 0 and ck is not None and ck.pid_alive(pid):
         return "live"
@@ -488,6 +600,84 @@ def detect_duplicates(root, key, scope, exclude_task=None, live_minutes=LIVE_MIN
     return out
 
 
+def historical_claims(root, claim_hits):
+    """Identify closed, expired claim records without releasing any reservation."""
+    now = datetime.now(timezone.utc)
+    expired = []
+    for claim, hits in claim_hits:
+        task, topic, owner = (claim.get(field) for field in ("taskId", "topic", "ownerId"))
+        ttl = claim.get("ttlMinutes")
+        claimed = parse_iso(claim.get("claimedAtUtc"))
+        if (all(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}", name)
+                for name in (task, topic)) and isinstance(owner, str) and owner
+                and type(ttl) is int and 1 <= ttl <= 540 and claimed is not None
+                and claimed.tzinfo is not None and (now - claimed).total_seconds() >= ttl * 60):
+            expired.append((claim, hits, task, topic, owner, claimed))
+    if not expired:
+        return []
+
+    try:
+        status = run_source_lease(Path(root), "status", want_json=True)
+    except (OSError, ScopeError, ValueError):
+        return []
+    native = source_status_json(status.stdout) if status.returncode == 0 else None
+    if not isinstance(native, dict):
+        return []
+    leases = native.get("sourceLeases")
+    if (not isinstance(leases, list) or type(native.get("sourceLeaseDirPresent")) is not bool
+            or (not native["sourceLeaseDirPresent"] and leases)
+            or native.get("sourceLeaseBlockingCount") != len(leases)
+            or native.get("sourceLeaseCorruptCount") != 0
+            or any(not isinstance(row, dict) or row.get("status") not in ("active", "expired")
+                   or not isinstance(row.get("topic"), str) or not row["topic"]
+                   or not isinstance(row.get("targetPaths"), list) or not row["targetPaths"]
+                   or not all(isinstance(path, str) and canonical_lease_path(path) == path
+                              for path in row["targetPaths"])
+                   or not all(isinstance(row.get(field), str) and
+                              re.fullmatch(r"[0-9a-fA-F]{64}", row[field])
+                              for field in ("taskIdHash", "ownerHash")) for row in leases)):
+        return []
+
+    coop = _read_source_lease(Path(root) / COOP_STATE) or {}
+    writers = coop.get("writers")
+    if not isinstance(writers, dict) or any(not isinstance(row, dict) for row in writers.values()):
+        return []
+    open_writers = []
+    for row in writers.values():
+        if row.get("state") == "RELEASED":
+            continue
+        paths = row.get("changedPaths")
+        open_writers.append((row.get("taskId"),
+                             [canon(path) for path in paths] if isinstance(paths, list) else []))
+    out = []
+    for claim, hits, task, topic, owner, claimed in expired:
+        task_hash = hashlib.sha256(task.encode("utf-8")).hexdigest()
+        owner_hash = hashlib.sha256(owner.encode("utf-8")).hexdigest()
+        if (any(str(row["topic"]).casefold() == topic.casefold()
+                or row["taskIdHash"].lower() == task_hash or row["ownerHash"].lower() == owner_hash
+                or overlapping(hits, [canon(path) for path in row["targetPaths"]])
+                for row in leases)
+                or any(writer_task == task or overlapping(hits, paths)
+                       for writer_task, paths in open_writers)):
+            continue
+        task_dir = Path(root) / JOURNAL_BASE / task
+        try:
+            journal = journal_metadata(task_dir / "journal.json", {"metadata_bytes": 0})
+        except (OSError, ValueError, TypeError):
+            continue
+        if (not isinstance(journal, dict) or journal.get("schemaVersion") != JOURNAL_SCHEMA
+                or journal.get("taskId") != task or journal.get("status") != "closed"):
+            continue
+        ended = parse_iso(journal.get("endedAtUtc"))
+        updated = parse_iso(journal.get("updatedAtUtc"))
+        if (ended is not None and updated is not None and ended.tzinfo is not None
+                and updated.tzinfo is not None and claimed <= ended <= updated <= now
+                and _read_source_lease(task_dir / f"scope-claim-{topic}.json") == claim):
+            out.append({"taskId": task, "topic": topic, "claimedAtUtc": claim["claimedAtUtc"],
+                        "reason": "closed-expired-claim-without-reservation"})
+    return out
+
+
 def role_decision(root, key, scope, exclude_task=None, live_minutes=LIVE_MINUTES_DEFAULT,
                   plan=None, lane=None):
     """OWNER | VERIFIER | TAKEOVER | WAIT per the duplicate/liveness rules."""
@@ -495,57 +685,73 @@ def role_decision(root, key, scope, exclude_task=None, live_minutes=LIVE_MINUTES
     dups = detect_duplicates(root, key, scope, exclude_task=exclude_task,
                              live_minutes=live_minutes,
                              plan_id=plan_id, lane_id=lane)
-    handed = [d for d in dups if d["handoff"]]
-    live_dups = [d for d in dups if d["live"] and not d["handoff"]]
-    if handed:
-        peer = handed[0]
-        return {"role": "TAKEOVER", "verdict": "DUPLICATE_GOAL_HANDOFF",
-                "duplicates": dups,
-                "baseline": {"taskId": peer["taskId"],
-                             "postimages": latest_checkpoint_postimages(root, peer["taskId"])},
-                "reason": "peer recorded a handoff - take over from its checkpoint"}
-    if live_dups:
+    declared_lane = plan_lane(plan, lane)
+    if declared_lane is not None and declared_lane.get("role") == "VERIFIER":
+        return {"role": "VERIFIER", "verdict": "CLEAR", "duplicates": dups,
+                "reason": "declared read-only verifier; overlaps are advisory"}
+    handed = next((d for d in dups if d["handoff"]), None)
+    if handed is None and any(d["live"] for d in dups):
         return {"role": "VERIFIER", "verdict": "DUPLICATE_GOAL_LIVE",
                 "duplicates": dups,
                 "reason": "same goal key + overlapping scope + live peer"}
-    quiet = [d for d in dups if not d["live"]]
-    if quiet:
-        peer = quiet[0]
-        return {"role": "TAKEOVER", "verdict": "DUPLICATE_GOAL_QUIET",
-                "duplicates": dups,
-                "baseline": {"taskId": peer["taskId"],
-                             "postimages": latest_checkpoint_postimages(root, peer["taskId"])},
-                "reason": "peer quiet past window or handoff recorded"}
-    # WAIT: a different goal holds a live claim/lease on part of the scope.
+    # A takeover still needs the same clear write scope as a new owner.
+    peer_tasks = {d["taskId"] for d in dups if isinstance(d.get("taskId"), str)}
     mine = [canon(p) for p in scope or []]
     blocking, partial_free = [], set(mine)
+    claim_hits = []
     for claim in iter_claims(root):
         if claim.get("released") or claim.get("taskId") == exclude_task:
             continue
-        if goal_key(claim.get("taskId"), claim.get("purpose")) == key:
-            continue
-        hits = overlapping(mine, [canon(t.get("path")) for t in claim.get("targets") or []])
+        targets = [canon(t.get("path")) for t in claim.get("targets") or []]
+        targets += [canon(p) for p in claim.get("reservePaths") or []]
+        hits = overlapping(mine, targets)
         if hits:
-            blocking.append({"taskId": claim.get("taskId"), "agent": claim.get("agent"),
-                             "topic": claim.get("topic"), "paths": hits})
+            claim_hits.append((claim, hits))
+    scan_errors = set()
+    leases = list(iter_source_leases(root, scan_errors=scan_errors, resolve_manifest=True))
+    history = [] if scan_errors else historical_claims(root, claim_hits)
+    archived = [(row["taskId"], row["topic"], row["claimedAtUtc"]) for row in history]
+    for claim, hits in claim_hits:
+        task_id = claim.get("taskId")
+        if (task_id, claim.get("topic"), claim.get("claimedAtUtc")) not in archived:
+            blocking.append({"taskId": task_id, "agent": claim.get("agent"),
+                             "topic": claim.get("topic"), "paths": hits,
+                             "sameGoalPeer": isinstance(task_id, str) and task_id in peer_tasks})
             partial_free -= set(hits)
-    for lease in iter_source_leases(root):
-        if lease_lifecycle(lease) != "live":
-            continue
+    for lease in leases:
         if lease_owned_by_task(lease, exclude_task):
             continue
-        hits = overlapping(mine, [canon(t) for t in lease.get("targetPaths") or []])
+        hits = overlapping(mine, lease["targetPaths"])
         if hits:
+            task_hash = lease.get("taskIdHash")
+            task_hint = (task_hash[:8] if isinstance(task_hash, str)
+                         and re.fullmatch(r"[0-9a-fA-F]{64}", task_hash) else "")
             blocking.append({"lease": lease.get("_topic"), "paths": hits,
-                             "taskId": lease.get("taskIdHash", "")[:8]})
+                             "taskId": task_hint,
+                             "sameGoalPeer": any(lease_owned_by_task(lease, task) for task in peer_tasks)})
             partial_free -= set(hits)
+    if mine and scan_errors:
+        return {"role": "WAIT", "verdict": "SOURCE_LEASE_SCOPE_UNKNOWN",
+                "duplicates": dups, "blockingClaims": blocking, "freeScope": [],
+                "sourceLeaseScanErrors": sorted(scan_errors),
+                "reason": "source lease inventory could not prove the requested write scope"}
     if blocking:
-        return {"role": "WAIT", "verdict": "FOREIGN_CLAIM_OVERLAP",
-                "duplicates": dups, "blockingClaims": blocking,
+        verdict = ("SAME_GOAL_CLAIM_OVERLAP" if all(c["sameGoalPeer"] for c in blocking)
+                   else "FOREIGN_CLAIM_OVERLAP")
+        return {"role": "WAIT", "verdict": verdict,
+                "duplicates": dups, "blockingClaims": blocking, "historicalClaims": history,
                 "freeScope": sorted(partial_free),
-                "reason": "live claim/lease of another goal overlaps part of scope"}
+                "reason": "an unreleased claim or lease overlaps part of the write scope"}
+    peer = handed or next((d for d in dups if not d["live"]), None)
+    if peer is not None:
+        verdict = "DUPLICATE_GOAL_HANDOFF" if peer["handoff"] else "DUPLICATE_GOAL_QUIET"
+        return {"role": "TAKEOVER", "verdict": verdict, "duplicates": dups, "historicalClaims": history,
+                "baseline": {"taskId": peer["taskId"],
+                             "postimages": latest_checkpoint_postimages(root, peer["taskId"])},
+                "reason": "peer quiet past window or handoff recorded"}
     return {"role": "OWNER", "verdict": "CLEAR",
-            "duplicates": dups, "reason": "no same-goal peer or overlap"}
+            "duplicates": dups, "historicalClaims": history,
+            "reason": "no same-goal peer or overlap"}
 
 
 def covered_by_live_writer(root, path):

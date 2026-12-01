@@ -6,9 +6,10 @@ quotas so parallel Codex chats share the heavy resources without colliding:
 server-restart (mutex), chat-smoke (plan total counter, default cap 2),
 gradle (concurrent cap 2, buildHostId unique), ollama-gpu-load (mutex),
 project-status-append (INTEGRATOR lane only). Tokens carry TTL + heartbeat +
-owner pid; dead owners show as `stale` in status. No auto-reclaim - reclaim
-is an explicit command. Advisory only: it composes agent_port_lease /
-coop_verify style records, never a new lock on files.
+owner pid; dead owners show as `stale` in status, are auto-reclaimed on the
+next acquire, and can still be reclaimed explicitly. Advisory only: it
+composes agent_port_lease / coop_verify style records, never a new lock on
+files.
 
 Store (per plan): data/agent-handoff/parallel-lanes/<planId>/quota.json
                   .quota.lock  xb-create mutex, dead-pid reclaim
@@ -27,7 +28,9 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import socket
 import sys
+import time
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -42,6 +45,21 @@ ROLE_RESOURCES = {"project-status-append"}
 ALL_RESOURCES = MUTEX_RESOURCES | COUNTED_RESOURCES | CONCURRENT_RESOURCES | ROLE_RESOURCES
 DEFAULT_CAPS = {"chat-smoke": 2, "gradle": 2}
 DEFAULT_TTL_MINUTES = 120
+# A live lock holder is waited out briefly instead of refused instantly:
+# the budget must cover several queued contenders on a slow shared tree,
+# not just one swap (each critical section rewrites quota.json). It still
+# fails bounded. A pid-less lock file older than LOCK_ORPHAN_SECONDS is a
+# crashed writer.
+LOCK_WAIT_SECONDS = 0.05
+LOCK_WAIT_ATTEMPTS = 40
+LOCK_ORPHAN_SECONDS = 30.0
+# Consecutive unlink() failures on a dead holder's lock before giving up;
+# each failure retries the xb-create first, so a racing reclaimer can win.
+LOCK_DEAD_UNLINK_ATTEMPTS = 3
+# os.replace can transiently fail while a lock-free `status` reader holds
+# quota.json open (Windows share mode) - retry briefly before giving up.
+SAVE_REPLACE_ATTEMPTS = 6
+SAVE_REPLACE_WAIT_SECONDS = 0.05
 
 
 class QuotaError(Exception):
@@ -50,44 +68,131 @@ class QuotaError(Exception):
         self.reason, self.code = reason, code
 
 
-def _holder_pid(lock):
+_LOCAL_HOST = socket.gethostname()
+
+
+def _lock_bytes(lock):
+    """Current lock-file content; None when it vanished (or is unreadable)."""
     try:
-        holder = json.loads(lock.read_bytes() or b"{}")
-        pid = holder.get("pid")
-        return pid if isinstance(pid, int) else None
-    except (OSError, ValueError):
+        return lock.read_bytes()
+    except OSError:
         return None
+
+
+def _lock_signature(lock):
+    """(content, mtime_ns, ctime_ns, size) identity; None when unreadable.
+
+    The stat fields catch a delete+recreate between observations, which a
+    bytes-only compare misses when a recycled generation ends up with a
+    colliding payload.
+    """
+    try:
+        stat = lock.stat()
+        return (lock.read_bytes(), stat.st_mtime_ns, stat.st_ctime_ns,
+                stat.st_size)
+    except OSError:
+        return None
+
+
+def _holder_pid(raw):
+    if raw is None:
+        return None
+    try:
+        pid = json.loads(raw or b"{}").get("pid")
+        return pid if isinstance(pid, int) else None
+    except (ValueError, AttributeError):
+        return None
+
+
+def _lock_age_seconds(lock):
+    """Lock file age; 0.0 when it vanished between the checks."""
+    try:
+        return max(0.0, time.time() - lock.stat().st_mtime)
+    except OSError:
+        return 0.0
 
 
 @contextmanager
 def exclusive_lock(directory):
-    """xb-create mutex; reclaim only a provably-dead holder's file."""
+    """xb-create mutex; reclaim only a provably-dead holder's file.
+
+    A live holder gets a bounded wait (LOCK_WAIT_* constants) instead of an
+    instant refusal. A lock file that never recorded a pid is reclaimed once
+    it outlives LOCK_ORPHAN_SECONDS - its writer died between create/write.
+
+    Reclaim is atomic-safe across processes: the file signature observed at
+    the dead-check (content + timestamps + size) is re-read right before
+    unlink() and the delete only runs when the whole signature is identical,
+    so a lock path recycled by a racing live holder is never removed out
+    from under it. A pid-less orphan additionally gets a second spaced
+    observation, so a writer stalled between create and payload-write is
+    never unlinked mid-write.
+
+    Release is generation-checked the same way: the holder's exact payload
+    bytes (pid + nonce) must still be at the path or unlink() is skipped, so
+    a recycled path's newer lock file is never removed by the older holder.
+    """
     directory.mkdir(parents=True, exist_ok=True)
     lock = directory / ".quota.lock"
     handle = None
-    for attempt in range(2):
+    payload = b""
+    deadline = time.monotonic() + LOCK_WAIT_ATTEMPTS * LOCK_WAIT_SECONDS
+    unlink_failures = 0
+    while handle is None:
         try:
             handle = lock.open("xb")
-            handle.write(json.dumps({"pid": os.getpid(),
-                                     "at": lib.utcnow()}).encode("utf-8"))
+            payload = json.dumps({"pid": os.getpid(), "at": lib.utcnow(),
+                                  "nonce": uuid.uuid4().hex[:12]}
+                                 ).encode("utf-8")
+            handle.write(payload)
             handle.flush()
-            break
+            os.fsync(handle.fileno())
         except FileExistsError:
-            pid = _holder_pid(lock)
-            if attempt == 0 and isinstance(pid, int) and not ck.pid_alive(pid):
+            observed = _lock_signature(lock)
+            pid = _holder_pid(observed[0] if observed else None)
+            dead = (isinstance(pid, int) and not ck.pid_alive(pid)) or \
+                (pid is None and _lock_age_seconds(lock) > LOCK_ORPHAN_SECONDS)
+            if dead:
+                # Identical signature = same dead generation; a changed or
+                # absent file means a racing process recycled the path - do
+                # not unlink it. The pid-less orphan waits one extra beat so
+                # a payload write landing between the two observations is
+                # seen before we delete anything.
+                if pid is None:
+                    time.sleep(LOCK_WAIT_SECONDS)
+                if observed is not None \
+                        and _lock_signature(lock) == observed:
+                    try:
+                        lock.unlink()
+                    except OSError:
+                        unlink_failures += 1
+                if unlink_failures >= LOCK_DEAD_UNLINK_ATTEMPTS:
+                    raise QuotaError("quota-store-locked", 6)
+                continue
+            if time.monotonic() < deadline:
+                time.sleep(LOCK_WAIT_SECONDS)
+                continue
+            raise QuotaError("quota-store-locked", 6)
+        except OSError:
+            # Write/fsync failed after create: drop only this generation's
+            # bytes, never whatever a racing process may have put there.
+            if handle is not None:
+                handle.close()
+                handle = None
                 try:
-                    lock.unlink()
-                    continue
+                    if _lock_bytes(lock) == payload:
+                        lock.unlink()
                 except OSError:
                     pass
-            raise QuotaError("quota-store-locked", 6)
+            raise
     try:
         yield handle
     finally:
         if handle is not None:
             handle.close()
         try:
-            lock.unlink()
+            if _lock_bytes(lock) == payload:
+                lock.unlink()
         except OSError:
             pass
 
@@ -115,23 +220,90 @@ def save_state(root, plan_id, state):
     directory = quota_dir(root, plan_id)
     directory.mkdir(parents=True, exist_ok=True)
     tmp = directory / "quota.json.tmp"
-    tmp.write_text(json.dumps(state, ensure_ascii=True, indent=2) + "\n",
-                   encoding="utf-8")
-    os.replace(tmp, directory / "quota.json")
+    with tmp.open("w", encoding="utf-8") as fh:
+        fh.write(json.dumps(state, ensure_ascii=True, indent=2) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    for attempt in range(SAVE_REPLACE_ATTEMPTS):
+        try:
+            os.replace(tmp, directory / "quota.json")
+            break
+        except OSError:
+            if attempt + 1 >= SAVE_REPLACE_ATTEMPTS:
+                raise
+            time.sleep(SAVE_REPLACE_WAIT_SECONDS)
+
+
+@contextmanager
+def _critical_state(root, plan_id):
+    """exclusive_lock + load + orphan sweep as one critical section.
+
+    Yields (state, save, reclaimed). save() persists mutations and marks
+    the state flushed. When the guarded operation raises (quota-exhausted,
+    token-missing, ...) the sweep marks are still persisted once, so a
+    failing caller cannot roll the auto-reclaim back in memory and leave
+    dead slots oscillating `stale` forever.
+    """
+    with exclusive_lock(quota_dir(root, plan_id)):
+        now = datetime.now(timezone.utc)
+        state = load_state(root, plan_id)
+        reclaimed = sweep_stale_tokens(state, now)
+        saved = [False]
+
+        def save():
+            save_state(root, plan_id, state)
+            saved[0] = True
+
+        try:
+            yield state, save, reclaimed
+        finally:
+            if reclaimed and not saved[0]:
+                try:
+                    save_state(root, plan_id, state)
+                except OSError:
+                    pass
 
 
 def token_state(token, now):
     if token.get("state") != "live":
         return token.get("state", "released")
     expiry = lib.parse_iso(token.get("expiresAtUtc"))
+    if expiry is None:
+        # Missing/corrupt TTL: bound the token by its last recorded activity
+        # so a malformed slot is still reclaimable as an orphan instead of
+        # pinning the resource forever.
+        base = lib.parse_iso(token.get("heartbeatAtUtc")) or \
+            lib.parse_iso(token.get("acquiredAtUtc"))
+        if base is not None:
+            expiry = base + timedelta(minutes=DEFAULT_TTL_MINUTES)
     if expiry is not None and expiry <= now:
         return "stale"
     pid = token.get("pid")
     # pid is optional owner-process evidence; 0/absent = TTL-only token.
-    if isinstance(pid, int) and pid > 0 and pid != os.getpid() \
-            and not ck.pid_alive(pid):
-        return "stale"
+    # It is only probed on the host that recorded it: a plan dir shared
+    # across machines (SMB workspace) must not reclaim a token whose owner
+    # is alive on another host but invisible to the local pid probe.
+    if isinstance(pid, int) and pid > 0 and pid != os.getpid():
+        host = token.get("pidHost") or ""
+        if (not host or host == _LOCAL_HOST) and not ck.pid_alive(pid):
+            return "stale"
     return "live"
+
+
+def sweep_stale_tokens(state, now):
+    """Auto-reclaim provably-stale tokens in place; returns reclaimed ids.
+
+    Persisted by the caller's save_state so orphans stop re-appearing as
+    `stale` forever. Token liveness itself never depends on this mark.
+    """
+    reclaimed = []
+    for token in (state.get("tokens") or {}).values():
+        if token_state(token, now) == "stale":
+            token["state"] = "reclaimed"
+            token["reclaimedAtUtc"] = now.isoformat()
+            token["reclaimReason"] = "auto-stale"
+            reclaimed.append(token.get("tokenId"))
+    return reclaimed
 
 
 def live_tokens(state, now, resource=None):
@@ -147,17 +319,27 @@ def lane_of(plan, lane_id):
 
 def cmd_acquire(root, args):
     plan = lib.load_plan(root, args.plan)
-    now = datetime.now(timezone.utc)
-    with exclusive_lock(quota_dir(root, args.plan)):
-        state = load_state(root, args.plan)
+    # Validate advisory identity before creating a lock or quota state.
+    if (plan is None or plan.get("planId") != args.plan
+            or not isinstance(plan.get("lanes"), list)
+            or not all(isinstance(lane, dict) for lane in plan["lanes"])):
+        raise QuotaError(f"plan-invalid:{args.plan}")
+    lane = lane_of(plan, args.lane)
+    if (not args.lane.strip() or args.lane != args.lane.strip() or lane is None
+            or not isinstance(lane.get("role"), str)
+            or lane["role"] not in
+            {"OWNER", "TAKEOVER", "INTEGRATOR", "VERIFIER", "WAIT"}):
+        raise QuotaError(f"lane-invalid:{args.lane}")
+    if args.resource in ROLE_RESOURCES and lane["role"] != "INTEGRATOR":
+        raise QuotaError("role-resource-requires-integrator", 7)
+    if args.resource == "gradle" and not args.build_host_id.strip():
+        raise QuotaError("build-host-id-required")
+    with _critical_state(root, args.plan) as (state, save, _reclaimed):
+        now = datetime.now(timezone.utc)
         if args.resource in COUNTED_RESOURCES:
             raise QuotaError(f"use-consume-for:{args.resource}")
         if args.resource not in ALL_RESOURCES:
             raise QuotaError(f"unknown-resource:{args.resource}")
-        if args.resource in ROLE_RESOURCES:
-            lane = lane_of(plan, args.lane) if plan else None
-            if lane is not None and lane.get("role") != "INTEGRATOR":
-                raise QuotaError("role-resource-requires-integrator", 7)
         live = live_tokens(state, now, args.resource)
         cap = (plan or {}).get("quotaPolicy", {}).get(
             "gradleConcurrent", DEFAULT_CAPS["gradle"]) \
@@ -169,33 +351,42 @@ def cmd_acquire(root, args):
         if len(live) >= cap:
             raise QuotaError(f"quota-exhausted:{args.resource}", 7)
         ttl = max(1, int(args.ttl_minutes or DEFAULT_TTL_MINUTES))
+        pid = args.pid if isinstance(args.pid, int) else 0
         token = {"tokenId": "lq-" + uuid.uuid4().hex[:12],
                  "resource": args.resource, "lane": args.lane,
                  "owner": args.owner or "", "taskId": args.task or "",
                  "buildHostId": args.build_host_id or "",
-                 "pid": args.pid if isinstance(args.pid, int) else 0,
+                 "pid": pid,
+                 "pidHost": _LOCAL_HOST if pid > 0 else "",
                  "state": "live", "acquiredAtUtc": now.isoformat(),
                  "heartbeatAtUtc": now.isoformat(),
                  "expiresAtUtc": (now + timedelta(minutes=ttl)).isoformat()}
         state["tokens"][token["tokenId"]] = token
-        save_state(root, args.plan, state)
+        save()
     print(json.dumps({"schemaVersion": SCHEMA, "ok": True, "token": token},
                      ensure_ascii=True))
     return 0
 
 
 def cmd_release(root, args):
-    with exclusive_lock(quota_dir(root, args.plan)):
-        state = load_state(root, args.plan)
+    with _critical_state(root, args.plan) as (state, save, reclaimed):
         token = (state.get("tokens") or {}).get(args.token)
         if token is None:
             raise QuotaError("token-missing")
         if args.owner and token.get("owner") != args.owner \
                 and token.get("taskId") != args.owner:
             raise QuotaError("token-owner-mismatch", 7)
+        if token.get("state") != "live":
+            if reclaimed:
+                save()
+            print(json.dumps({"schemaVersion": SCHEMA, "ok": True,
+                              "dedup": True, "tokenId": args.token,
+                              "state": token.get("state")},
+                             ensure_ascii=True))
+            return 0
         token["state"] = "released"
         token["releasedAtUtc"] = lib.utcnow()
-        save_state(root, args.plan, state)
+        save()
     print(json.dumps({"schemaVersion": SCHEMA, "ok": True,
                       "tokenId": args.token, "state": "released"},
                      ensure_ascii=True))
@@ -203,9 +394,8 @@ def cmd_release(root, args):
 
 
 def cmd_heartbeat(root, args):
-    now = datetime.now(timezone.utc)
-    with exclusive_lock(quota_dir(root, args.plan)):
-        state = load_state(root, args.plan)
+    with _critical_state(root, args.plan) as (state, save, _reclaimed):
+        now = datetime.now(timezone.utc)
         token = (state.get("tokens") or {}).get(args.token)
         if token is None:
             raise QuotaError("token-missing")
@@ -214,7 +404,7 @@ def cmd_heartbeat(root, args):
         ttl = max(1, int(args.ttl_minutes or DEFAULT_TTL_MINUTES))
         token["heartbeatAtUtc"] = now.isoformat()
         token["expiresAtUtc"] = (now + timedelta(minutes=ttl)).isoformat()
-        save_state(root, args.plan, state)
+        save()
     print(json.dumps({"schemaVersion": SCHEMA, "ok": True,
                       "tokenId": args.token, "heartbeatAtUtc": now.isoformat()},
                      ensure_ascii=True))
@@ -228,8 +418,7 @@ def cmd_consume(root, args):
     cap = (plan or {}).get("quotaPolicy", {}).get(
         "chatSmokePlanTotal", DEFAULT_CAPS["chat-smoke"])
     cap = int(args.cap or cap)
-    with exclusive_lock(quota_dir(root, args.plan)):
-        state = load_state(root, args.plan)
+    with _critical_state(root, args.plan) as (state, save, _reclaimed):
         used = state["consumption"].setdefault(args.resource, [])
         if args.request_id and any(u.get("requestId") == args.request_id
                                    for u in used):
@@ -242,7 +431,7 @@ def cmd_consume(root, args):
         used.append({"requestId": args.request_id or uuid.uuid4().hex[:12],
                      "lane": args.lane, "owner": args.owner or "",
                      "taskId": args.task or "", "atUtc": lib.utcnow()})
-        save_state(root, args.plan, state)
+        save()
     print(json.dumps({"schemaVersion": SCHEMA, "ok": True,
                       "used": len(used), "cap": cap}, ensure_ascii=True))
     return 0
@@ -250,17 +439,22 @@ def cmd_consume(root, args):
 
 def cmd_reclaim(root, args):
     """Explicit reclaim of a proven-stale token only; live is never touched."""
-    now = datetime.now(timezone.utc)
-    with exclusive_lock(quota_dir(root, args.plan)):
-        state = load_state(root, args.plan)
+    with _critical_state(root, args.plan) as (state, save, _reclaimed):
+        now = datetime.now(timezone.utc)
         token = (state.get("tokens") or {}).get(args.token)
         if token is None:
             raise QuotaError("token-missing")
+        if token.get("state") == "reclaimed":
+            print(json.dumps({"schemaVersion": SCHEMA, "ok": True,
+                              "dedup": True, "tokenId": args.token,
+                              "state": "reclaimed"},
+                             ensure_ascii=True))
+            return 0
         if token_state(token, now) != "stale":
             raise QuotaError("token-not-stale", 7)
         token["state"] = "reclaimed"
         token["reclaimedAtUtc"] = now.isoformat()
-        save_state(root, args.plan, state)
+        save()
     print(json.dumps({"schemaVersion": SCHEMA, "ok": True,
                       "tokenId": args.token, "state": "reclaimed"},
                      ensure_ascii=True))

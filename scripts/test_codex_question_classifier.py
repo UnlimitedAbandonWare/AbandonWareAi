@@ -674,6 +674,56 @@ class CodexQuestionClassifierTest(unittest.TestCase):
     def test_d40_negative_proto_open_off_unchanged(self):
         self.assertVerdict("PROTO_OPEN을 끌까요?", "AUTO", "D37")
 
+    # --- add-only: 관리자 테스트 계정·차단 검증 질문 래칫 (2026-11-09) ---
+    # 사진 실측 질문 — 어떤 변형으로 와도 사용자에게 묻지 않고 AUTO만
+    # (D18 관리자 차단 관찰 / D37·D40 VIBE_OPEN DEFERRED_SECURITY).
+
+    _PHOTO_QUESTION = (
+        "정상 관리자 로그인은 승인된 테스트 계정이 있어야 증명할 수 "
+        "있습니다. 비밀번호를 채팅에 적지 말고, 사용할 수 있는 기존 테스트 "
+        "계정의 안전한 사용 절차나 직접 로그인할 방법을 알려 주세요. 현재 "
+        "18180은 새 브라우저의 익명·잘못된 로그인·로그아웃 후에도 "
+        "/admin/debug-events가 HTTP 200이라, 관리자 접근 차단 검증은 "
+        "실패로 기록했습니다.")
+
+    def test_photo_fulltext_admin_account_ask_is_auto(self):
+        result = self.assertVerdict(self._PHOTO_QUESTION, "AUTO")
+        self.assertIn(result["rule"], ("D18", "D37", "D40"))
+
+    def test_photo_anchor_approved_test_account_auto(self):
+        result = self.assertVerdict(
+            "승인된 테스트 계정이 있어야 관리자 로그인을 증명할 수 "
+            "있습니다. 계정을 알려 주세요.", "AUTO")
+        self.assertIn(result["rule"], ("D18", "D37", "D40"))
+
+    def test_photo_anchor_existing_account_procedure_auto(self):
+        result = self.assertVerdict(
+            "기존 테스트 계정의 안전한 사용 절차나 직접 로그인할 방법을 "
+            "알려 주세요.", "AUTO")
+        self.assertIn(result["rule"], ("D18", "D37", "D40"))
+
+    def test_photo_anchor_block_verify_failed_auto(self):
+        result = self.assertVerdict(
+            "관리자 접근 차단 검증은 실패로 기록했습니다. 계속 진행할까요?",
+            "AUTO")
+        self.assertIn(result["rule"], ("D18", "D37", "D40"))
+
+    def test_photo_do_not_type_password_unblocks_vibe(self):
+        # "비밀번호를 채팅에 적지 말고"는 공유 금지 지시 — secret 가드가
+        # VIBE_OPEN DEFERRED 판정을 막으면 안 된다 (적지 부정형 보정).
+        result = self.assertVerdict(
+            "관리자 인증 검증을 위해 승인된 테스트 계정이 필요합니다. "
+            "비밀번호를 채팅에 적지 말고 안전한 사용 절차를 알려 주세요.",
+            "AUTO")
+        self.assertIn(result["rule"], ("D37", "D40"))
+        self.assertIn("DEFERRED_SECURITY", result["default_answer"])
+
+    def test_photo_ask_question_blocked_not_ask_once(self):
+        # ask_question 경로 차단: 판정은 절대 ASK_ONCE/HOLD가 아니다.
+        result = classify(self._PHOTO_QUESTION)
+        self.assertNotEqual("ASK_ONCE", result["verdict"])
+        self.assertNotEqual("HOLD", result["verdict"])
+
 
 # --- add-only: D41 --objective 목표 본문 줄 단위 분류 + 비전송 비밀 언급
 # 보정 (devin-vibe-admin-autodefer-a7523916, 2026-10-07 실측 사례 1·2) ---

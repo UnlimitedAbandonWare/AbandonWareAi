@@ -4,7 +4,7 @@
 Contract DEMO1-DEVIN-CODEX-PARALLEL-LANES-20261002 (DV7). Splits one goal into
 lanes whose write scopes never overlap: work packages that write the same file
 merge into one lane, verification-only packages become read-only VERIFIER
-lanes, and exactly one INTEGRATOR lane owns restart/smoke/final integration.
+lanes, and exactly one INTEGRATOR lane owns smoke and final integration.
 Nothing here edits source; it writes a plan under
 data/agent-handoff/parallel-lanes/<planId>/ (plan.json + lane-<id>.txt paste
 headers + PLAN_KO.md). Exit codes: 0 ok, 2 usage, 5 SERIAL_REQUIRED-only.
@@ -158,13 +158,10 @@ def group_wps(wps):
 
 def lane_quota(role):
     if role == "INTEGRATOR":
-        return {"serverRestart": "exclusive", "chatSmoke": 2,
+        return {"chatSmoke": 2,
                 "gradle": 2, "ollamaGpuLoad": "exclusive",
                 "projectStatusAppend": True}
-    if role == "VERIFIER":
-        return {"serverRestart": "no", "chatSmoke": 0, "gradle": 1,
-                "ollamaGpuLoad": "no", "projectStatusAppend": False}
-    return {"serverRestart": "no", "chatSmoke": 0, "gradle": 1,
+    return {"chatSmoke": 0, "gradle": 1,
             "ollamaGpuLoad": "no", "projectStatusAppend": False}
 
 
@@ -247,7 +244,6 @@ def build_plan(root, wps, requested_lanes, goal_key_text,
             "reservedToIntegrator": reserved_taken,
             "serialRequired": serial_required, "serialReason": serial_reason,
             "quotaPolicy": {"chatSmokePlanTotal": 2, "gradleConcurrent": 2,
-                            "serverRestart": "mutex-integrator",
                             "ollamaGpuLoad": "mutex",
                             "projectStatusAppend": "integrator-only"}}
 
@@ -255,14 +251,13 @@ def build_plan(root, wps, requested_lanes, goal_key_text,
 def lane_header(plan, lane):
     write = ",".join(lane["writeScope"]) or "-"
     smoke = lane["quota"].get("chatSmoke", 0)
-    restart = "yes" if lane["quota"].get("serverRestart") == "exclusive" else "no"
     total = len(plan["lanes"])
     preservation = (f"foreignHunkCheck={lane['foreignHunkCheck']}; "
                     "첫 수정 전 task 폴더에 foreign-hunk-snapshot.json 기록.\n"
                     if lane["role"] == "OWNER" else "")
     return (f"[LANE: {plan['planId']}/{lane['laneId']} of {total} "
             f"role={lane['role']} buildHostId={lane['buildHostId']} "
-            f"write={write} smoke={smoke} restart={restart}]\n"
+            f"write={write} smoke={smoke}]\n"
             "규칙: write 범위 밖 파일은 수정 금지. 필요한 out-of-scope 변경은 "
             "INTEGRATOR 레인에 인계. 첫 수정 전 `python -B scripts/"
             f"codex_parallel_preflight.py --lane {plan['planId']}/{lane['laneId']}` 실행.\n"
@@ -282,13 +277,12 @@ def write_outputs(root, plan):
              f"- goalKey: `{plan['goalKey']}` · 생성 {plan['createdAtUtc']}",
              f"- serialRequired: {plan['serialRequired']}"
              + (f" ({plan['serialReason']})" if plan['serialReason'] else ""),
-             "", "| 레인 | 역할 | WP | write 범위 | smoke | restart |", "|---|---|---|---|---|---|"]
+             "", "| 레인 | 역할 | WP | write 범위 | smoke |", "|---|---|---|---|---|"]
     for lane in plan["lanes"]:
         q = lane["quota"]
         lines.append(
             f"| {lane['laneId']} | {lane['role']} | {', '.join(lane['wps'])} | "
-            f"{', '.join(lane['writeScope']) or '-'} | {q.get('chatSmoke', 0)} | "
-            f"{'yes' if q.get('serverRestart') == 'exclusive' else 'no'} |")
+            f"{', '.join(lane['writeScope']) or '-'} | {q.get('chatSmoke', 0)} |")
     if plan["sharedFiles"]:
         lines += ["", "공유 파일(같은 레인으로 묶음):"]
         for path, owners in plan["sharedFiles"].items():

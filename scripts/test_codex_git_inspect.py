@@ -352,7 +352,7 @@ class MockedRunTests(InspectCase):
         return subprocess.CompletedProcess([], rc, payload, b"")
 
     def test_git_argv_carries_lock_and_fsmon_flags(self):
-        with mock.patch("subprocess.run",
+        with mock.patch.object(cgi, "run_owned_capture",
                         return_value=self.fake_proc()) as run:
             cgi.run_git(self.repo, ["rev-parse", "HEAD"], "git", 10)
         argv = run.call_args.args[0]
@@ -370,7 +370,7 @@ class MockedRunTests(InspectCase):
     def test_ambient_git_env_is_stripped(self):
         extra = {"GIT_DIR": "x", "GIT_INDEX_FILE": "y"}
         with mock.patch.object(cgi.os, 'environ', dict(os.environ, **extra)), \
-                mock.patch("subprocess.run",
+                mock.patch.object(cgi, "run_owned_capture",
                            return_value=self.fake_proc()) as run:
             cgi.run_git(self.repo, ["version"], "git", 10)
         env = run.call_args.kwargs["env"]
@@ -378,7 +378,7 @@ class MockedRunTests(InspectCase):
         self.assertNotIn("GIT_INDEX_FILE", env)
 
     def test_timeout_maps_to_exit_124_and_denied(self):
-        with mock.patch("subprocess.run",
+        with mock.patch.object(cgi, "run_owned_capture",
                         side_effect=subprocess.TimeoutExpired("git", 1)):
             proc = cgi.run_git(self.repo, ["version"], "git", 1)
         self.assertEqual(124, proc.returncode)
@@ -388,12 +388,26 @@ class MockedRunTests(InspectCase):
         self.assertEqual(3, raised.exception.code)
 
     def test_oserror_maps_to_git_not_found(self):
-        with mock.patch("subprocess.run", side_effect=OSError("no git")):
+        with mock.patch.object(cgi, "run_owned_capture", side_effect=OSError("no git")):
             proc = cgi.run_git(self.repo, ["version"], "git", 1)
         self.assertEqual(127, proc.returncode)
         with self.assertRaises(cgi.Denied) as raised:
             cgi._check_proc(proc, "version")
         self.assertEqual("git-not-found", raised.exception.reason)
+
+    def test_diff_limit_retains_exact_counts_and_partition(self):
+        args = cgi.parse_args(["diff-names", "--untracked", "--limit", "2"])
+        results = [self.fake_proc("b 파일\0a 파일\0".encode()),
+                   self.fake_proc("b 파일\0c 파일\0".encode())]
+        with mock.patch.object(cgi, "run_git", side_effect=results):
+            code, payload, lines = cgi.cmd_diff_names(self.repo, args, None)
+        self.assertEqual(0, code)
+        self.assertEqual(["a 파일", "b 파일"], payload["files"])
+        self.assertEqual(payload["files"], payload["trackedFiles"])
+        self.assertEqual([], payload["untrackedFiles"])
+        self.assertEqual(3, payload["count"])
+        self.assertEqual(1, payload["omitted"])
+        self.assertIn("truncated=true", lines[0])
 
 
 if __name__ == "__main__":

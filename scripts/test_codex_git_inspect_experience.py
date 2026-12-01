@@ -133,6 +133,27 @@ def test_handles_empty_commits_and_unresolved_task_ids(history):
     assert a["journal"] is None and b["journal"] is None
 
 
+@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+def test_checks_worktree_changes_hidden_by_the_index(history, flag):
+    history.record({"a.txt": b"original\n"}, "baseline")
+    history.git("update-index", flag, "--", "a.txt")
+    index = (history.root / ".git/index").read_bytes()
+
+    assert inspect_git.commit_experience(history.root, limit=1)[0]["sourceFreshness"] == "current"
+    (history.root / "a.txt").write_bytes(b"changed\n")
+    assert inspect_git.commit_experience(history.root, limit=1)[0]["sourceFreshness"] == "drifted"
+    assert (history.root / ".git/index").read_bytes() == index
+
+
+def test_file_replaced_with_directory_is_deleted(history):
+    history.record({"a.txt": b"original\n"}, "baseline")
+    target = history.root / "a.txt"
+    target.unlink()
+    target.mkdir()
+
+    assert inspect_git.commit_experience(history.root, limit=1)[0]["sourceFreshness"] == "deleted"
+
+
 def test_filters_date_grep_limit_and_snapshots_same_content(history):
     old = history.record({"a.txt": b"a\n"}, "old retrieval")
     history.record({"a.txt": b"b\n"}, "a different edit", date="2026-02-01T12:00:00+00:00")

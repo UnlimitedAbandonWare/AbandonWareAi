@@ -2,9 +2,10 @@
 """Read-only status board for one parallel-lane plan.
 
 Contract DEMO1-DEVIN-CODEX-PARALLEL-LANES-20261002 (DV9). Shows one row per
-lane: role, which chat picked it up (uuid prefix from the lane journal),
-last activity, files under a claim/checkpoint, latest recorded test result,
-smoke/restart quota usage, journal status. Never mutates anything.
+lane: role, selected journal and its status, legacy chat hint, activity and
+recorded test result, plus lane-wide claimed files and smoke/restart quota usage.
+The chat hint is a UUID prefix from journal text. Journal and file metadata do
+not establish native thread identity or runtime completion. Never mutates anything.
 
   python -B scripts/codex_lane_board.py --plan plan-ab12cd34
   python -B scripts/codex_lane_board.py --plan plan-ab12cd34 --json
@@ -74,21 +75,19 @@ def lane_rows(root, plan):
         restart_used = sum(1 for t in tokens.values()
                            if t.get("lane") == lane_id
                            and t.get("resource") == "server-restart")
-        status = "unassigned"
-        agent, chat, last, test = "", "", None, ""
-        for j in journals:
-            status = j.get("status") or status
-            agent = j.get("agent") or agent
-            chat = chat or chat_prefix(j)
-            activity = lib.journal_last_activity(root, j)
-            if activity and (last is None or activity > last):
-                last = activity
-            test = test or latest_test_result(root, j.get("taskId"))
+        # iter_journals ranks its bounded scan by the recorded updatedAtUtc.
+        selected = journals[0] if journals else {}
+        task_id = selected.get("taskId")
+        status = (selected.get("status") or "unknown") if journals else "unassigned"
+        last = lib.journal_last_activity(root, selected) if journals else None
+        test = latest_test_result(root, task_id) if task_id else ""
         rows.append({"laneId": lane_id, "role": lane.get("role"),
                      "wps": lane.get("wps") or [],
-                     "agent": agent, "chat": chat,
+                     "agent": selected.get("agent") or "", "chat": chat_prefix(selected),
                      "journalStatus": status,
                      "taskIds": [j.get("taskId") for j in journals],
+                     "selectedTaskId": task_id,
+                     "selectedJournalUpdatedAtUtc": selected.get("updatedAtUtc"),
                      "lastActivityUtc": last.isoformat() if last else None,
                      "claimedFiles": files,
                      "writeScope": lane.get("writeScope") or [],
@@ -102,12 +101,13 @@ def print_table(plan, rows):
     print(f"plan {plan['planId']}  goalKey={plan.get('goalKey')}  "
           f"serialRequired={plan.get('serialRequired')}")
     print(f"{'lane':<5} {'role':<11} {'chat':<9} {'status':<12} "
-          f"{'smoke':<6} {'rst':<4} {'lastActivityUtc':<26} files")
+          f"{'smoke':<6} {'rst':<4} {'lastActivityUtc':<26} {'selectedTaskId':<14} files")
     for row in rows:
         print(f"{row['laneId']:<5} {row['role']:<11} {row['chat'] or '-':<9} "
               f"{row['journalStatus']:<12} {row['chatSmokeUsed']:<6} "
               f"{row['serverRestartTokens']:<4} "
               f"{row['lastActivityUtc'] or '-':<26} "
+              f"{row['selectedTaskId'] or '-':<14} "
               f"{', '.join(row['claimedFiles'])[:80]}")
 
 

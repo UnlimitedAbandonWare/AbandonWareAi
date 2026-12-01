@@ -6,6 +6,13 @@ ENABLED (config.toml), installed-but-app-side (cache only), or already
 VISIBLE_IN_LAST_SESSION (mounted into the latest demo-1 Codex rollout's
 skill catalog / observed as a codex_apps call).
 
+config.toml is parsed with tomllib (Python 3.11 stdlib), so quoted keys
+like `"command" = ...` under `[mcp_servers."name"]` and remote
+`url = ...` endpoints are captured accurately. Each MCP server reports
+transport (stdio|remote|unknown), configured (endpoint declared) and
+verified (endpoint resolves locally); raw command/url/env values are
+never collected, stored or emitted.
+
 Never prints config values — only section names and boolean flags.
 All output passes through scripts/log_redact.py redact_text.
 
@@ -21,15 +28,13 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
+import tomllib
+import urllib.parse
 
 SCHEMA = "awx.codex-plugin-presence.v1"
 
-PLUGIN_SECTION_RE = re.compile(r'^\s*\[\s*plugins\."([^"]+)"\s*\]\s*$')
-MCP_SECTION_RE = re.compile(
-    r'^\s*\[\s*mcp_servers\.(?:"([^"]+)"|([\w.-]+?))(?:\.env)?\s*\]\s*$')
-ENABLED_RE = re.compile(r"^\s*enabled\s*=\s*(true|false)\s*(?:#.*)?$", re.IGNORECASE)
-COMMAND_RE = re.compile(r'^\s*command\s*=\s*"([^"]*)"\s*$')
 SKILL_LANE_RE = re.compile(r"^-\s+\*\*(.+?)\*\*")
 
 # lane -> cache/plugin id candidates (names only; never values)
@@ -61,58 +66,96 @@ LANE_MCP = {"GLM assist": ["glm_agent"],
 LANE_LABEL_ALIAS = {"web research": "exa"}
 
 
-def parse_config(config_path: Path) -> tuple[dict, dict]:
-    """Return ({plugin_id@market: enabled}, {mcp_name: {enabled, command}}).
+def _flag_enabled(value) -> bool:
+    """`enabled` absent -> True; TOML bool kept; str parsed loosely."""
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false", "no", "off")
+    return bool(value)
 
-    names+flags only — env values are never collected. The `.env`
-    sub-section is tracked so its keys are not mistaken for command lines."""
+
+def _mcp_transport(spec: dict) -> str:
+    """stdio when `command` declared, remote when `url` declared."""
+    url = spec.get("url")
+    if isinstance(url, str) and url.strip():
+        return "remote"
+    cmd = spec.get("command")
+    if isinstance(cmd, str) and cmd.strip():
+        return "stdio"
+    return "unknown"
+
+
+def _stdio_verified(command: str) -> bool:
+    """Executable resolves: path-like -> is_file, bare name -> PATH lookup."""
+    first = command.strip().split(maxsplit=1)[0].strip("\"'")
+    if not first:
+        return False
+    first = os.path.expandvars(os.path.expanduser(first))
+    if re.match(r"^[A-Za-z]:", first) or "/" in first or "\\" in first:
+        return Path(first).is_file()
+    return shutil.which(first) is not None
+
+
+def _remote_verified(url: str) -> bool:
+    """Well-formed http(s) endpoint; reachability is NOT probed."""
+    try:
+        parts = urllib.parse.urlsplit(url.strip())
+    except ValueError:
+        return False
+    return parts.scheme in ("http", "https") and bool(parts.netloc)
+
+
+def _mcp_info(spec) -> dict:
+    """Names+flags only: command/url/env values are never retained."""
+    if not isinstance(spec, dict):
+        spec = {}
+    transport = _mcp_transport(spec)
+    verified = False
+    if transport == "stdio":
+        verified = _stdio_verified(spec.get("command") or "")
+    elif transport == "remote":
+        verified = _remote_verified(spec.get("url") or "")
+    return {"enabled": _flag_enabled(spec.get("enabled")),
+            "transport": transport,
+            "configured": transport != "unknown",
+            "verified": verified}
+
+
+def parse_config(config_path: Path) -> tuple[dict, dict]:
+    """Return ({plugin_id@market: enabled}, {mcp_name: info}).
+
+    info keys: enabled, transport (stdio|remote|unknown), configured
+    (endpoint declared), verified (endpoint resolves locally). Parsed via
+    tomllib — quoted keys and `[mcp_servers."name".env]` subtables are
+    handled natively; env/secret values are never collected."""
     plugins: dict[str, bool] = {}
     mcps: dict[str, dict] = {}
     if not config_path.is_file():
         return plugins, mcps
-    section = ""
-    for raw in config_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        m = PLUGIN_SECTION_RE.match(raw)
-        if m:
-            section = "plugin:" + m.group(1)
-            continue
-        m = MCP_SECTION_RE.match(raw)
-        if m:
-            name = m.group(1) or m.group(2)
-            mcps.setdefault(name, {"enabled": True, "command": None})
-            section = ("mcp-env:" if raw.strip().rstrip("]").strip().endswith(".env")
-                       else "mcp:") + name
-            continue
-        if raw.strip().startswith("["):
-            section = ""
-            continue
-        if section.startswith("plugin:"):
-            em = ENABLED_RE.match(raw)
-            if em:
-                plugins[section[7:]] = em.group(1).lower() == "true"
-        elif section.startswith("mcp:"):
-            name = section[4:]
-            em = ENABLED_RE.match(raw)
-            if em:
-                mcps[name]["enabled"] = em.group(1).lower() == "true"
-            cm = COMMAND_RE.match(raw)
-            if cm:
-                mcps[name]["command"] = cm.group(1)
+    try:
+        data = tomllib.loads(config_path.read_bytes().decode("utf-8-sig"))
+    except (OSError, ValueError):
+        # TOMLDecodeError subclasses ValueError; bad config -> empty report
+        return plugins, mcps
+    psection = data.get("plugins")
+    if isinstance(psection, dict):
+        for pid, spec in psection.items():
+            plugins[str(pid)] = _flag_enabled(
+                spec.get("enabled") if isinstance(spec, dict) else spec)
+    msection = data.get("mcp_servers", data.get("mcpServers"))
+    if isinstance(msection, dict):
+        for name, spec in msection.items():
+            mcps[str(name)] = _mcp_info(spec)
     return plugins, mcps
 
 
 def _mcp_usable(info: dict) -> bool:
-    """ENABLED로 보고하려면 enabled!=false 이고 command가 있어야 한다.
-    command가 로컬 경로 형태면 디스크 존재까지 확인한다 (F1)."""
+    """ENABLED lane evidence needs enabled!=false AND a verified endpoint
+    (stdio executable resolves / remote url well-formed)."""
     if not info or info.get("enabled") is False:
         return False
-    cmd = (info.get("command") or "").strip()
-    if not cmd:
-        return False
-    first = cmd.split()[0].strip("\"'")
-    if re.match(r"^[A-Za-z]:", first) or "/" in first or "\\" in first:
-        return Path(first).is_file()
-    return True
+    return bool(info.get("verified"))
 
 
 def list_cache(codex_home: Path) -> set:
@@ -287,7 +330,9 @@ def build_report(root: Path, codex_home: Path, config: Path,
                    or d.lower() in s_al.lower() for d in declared):
             missing.append(s)
     return {"schemaVersion": SCHEMA, "configPlugins": plugins,
-            "mcpServers": sorted(mcps), "cacheCount": len(cache),
+            "mcpServers": sorted(mcps),
+            "mcpServerDetails": {n: mcps[n] for n in sorted(mcps)},
+            "cacheCount": len(cache),
             "latestSession": sess, "lanes": rows,
             "skillLanesMissing": missing}
 
@@ -305,8 +350,9 @@ def main(argv=None) -> int:
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
     try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except (AttributeError, OSError):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace",
+                               newline="")
+    except (AttributeError, OSError, TypeError, ValueError):
         pass
 
     try:
@@ -333,6 +379,12 @@ def main(argv=None) -> int:
                 r["lane"], r["status"],
                 ",".join(r["configEnabled"]) or "-",
                 ",".join(r["cacheHit"]) or "-"))
+        for n in rep["mcpServers"]:
+            d = rep["mcpServerDetails"][n]
+            lines.append("mcp\t{0}\t{1}\tenabled={2}\tconfigured={3}"
+                         "\tverified={4}".format(
+                             n, d["transport"], d["enabled"],
+                             d["configured"], d["verified"]))
         if rep["skillLanesMissing"]:
             lines.append("skillLanesMissing: "
                          + ",".join(rep["skillLanesMissing"]))

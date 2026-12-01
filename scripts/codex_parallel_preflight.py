@@ -13,7 +13,7 @@ What to run next?
 JSON fields: role, lane, verdict, duplicates[], liveWriters[],
 unclaimedEdits[], staleClaims{count,candidates[]}, overlappingClaims[],
 quota{}, laneViolation[], nextCommands[], summaryKo, toolSelection{}. Advisory by default;
---strict exits 7 on DUPLICATE_GOAL_LIVE or LANE_VIOLATION.
+--strict exits 7 when the requested write scope is blocked.
 --one-line/--for-dot prints a single compact PARALLEL_PREFLIGHT line instead.
 """
 from __future__ import annotations
@@ -35,7 +35,7 @@ SCHEMA = "awx.parallel-preflight.v1"
 
 
 def live_writers(root, scope):
-    """Open coop writers + unreleased claims + live leases touching scope."""
+    """Open cooperative writers touching the requested paths."""
     now_writers = []
     state = lib.load_coop_state(root)
     for writer in (state.get("writers") or {}).values():
@@ -46,20 +46,23 @@ def live_writers(root, scope):
             continue
         hits = lib.overlapping(scope, [lib.canon(c) for c in
                                        writer.get("changedPaths") or []])
+        if not hits:
+            continue
         now_writers.append({"kind": "coop-writer",
                             "editBatchId": writer.get("editBatchId"),
                             "agent": writer.get("agent"),
                             "taskId": writer.get("taskId"),
                             "heartbeatAgeSeconds": round(age, 1),
-                            "paths": hits or [lib.canon(c) for c in
-                                              writer.get("changedPaths") or []]})
+                            "paths": hits})
     return now_writers
 
 
-def overlapping_claims(root, scope, exclude_task=None):
+def overlapping_claims(root, scope, exclude_task=None, archived=()):
     out = []
     for claim in lib.iter_claims(root):
         if claim.get("released") or claim.get("taskId") == exclude_task:
+            continue
+        if (claim.get("taskId"), claim.get("topic"), claim.get("claimedAtUtc")) in archived:
             continue
         hits = lib.overlapping(scope, [lib.canon(t.get("path"))
                                        for t in claim.get("targets") or []])
@@ -68,17 +71,62 @@ def overlapping_claims(root, scope, exclude_task=None):
         if hits:
             out.append({"taskId": claim.get("taskId"), "agent": claim.get("agent"),
                         "topic": claim.get("topic"), "paths": sorted(set(hits))})
-    for lease in lib.iter_source_leases(root):
-        if lib.lease_lifecycle(lease) != "live":
-            continue
+    for lease in lib.iter_source_leases(root, resolve_manifest=True):
         if lib.lease_owned_by_task(lease, exclude_task):
             continue
-        hits = lib.overlapping(scope, [lib.canon(t)
-                                       for t in lease.get("targetPaths") or []])
+        hits = lib.overlapping(scope, lease["targetPaths"])
         if hits:
             out.append({"lease": lease.get("_topic"), "paths": hits,
                         "expiresAtUtc": lease.get("expiresAtUtc")})
     return out
+
+
+# [WHY 2026-11-25 CT13] Chat-tool collision guard: Codex desktop and the
+# fleet must not edit the same chat tool. Pure advisory — journals arrive
+# already loaded; no filesystem, no network, no leases (lease-taking stays
+# with agent_scope_lease).
+DEFAULT_CHAT_TOOL_PATHS = (
+    "chat_patch_verify_cycle.py",
+    "chat_public_browser_verify.mjs",
+    "main_chat_target_probe.py",
+    "vibe_chat_refresh.py",
+)
+
+
+def chat_tool_collisions(journals, tool_paths=None):
+    """Chat tool paths that appear in some journal's plannedScope.
+
+    `journals` is an iterable of journal dicts carrying `plannedScope` (a
+    generator is fine — scopes are materialized once); `tool_paths` defaults
+    to the four chat tools. Returns the sorted canonical tool paths that a
+    planned scope could touch."""
+    tools = DEFAULT_CHAT_TOOL_PATHS if tool_paths is None else tool_paths
+    scopes = set()
+    for journal in journals or []:
+        if not isinstance(journal, dict):
+            continue
+        for entry in journal.get("plannedScope") or []:
+            canon_entry = lib.canon(entry)
+            if canon_entry:
+                scopes.add(canon_entry)
+    hits = set()
+    for tool in tools or []:
+        canon_tool = lib.canon(tool)
+        if canon_tool and any(_scope_covers_tool(s, canon_tool) for s in scopes):
+            hits.add(canon_tool)
+    return sorted(hits)
+
+
+def _scope_covers_tool(canon_scope, canon_tool):
+    """Planned-scope entry could touch the tool: exact/dir prefix either way,
+    same basename (`scripts/<tool>` vs bare `<tool>`), or a bare tool name —
+    scripts-resident by convention — under the scoped dir."""
+    if lib.paths_overlap(canon_scope, canon_tool):
+        return True
+    if canon_scope.rsplit("/", 1)[-1] == canon_tool.rsplit("/", 1)[-1]:
+        return True
+    return "/" not in canon_tool and lib.paths_overlap(
+        canon_scope, "scripts/" + canon_tool)
 
 
 def lane_violations(root, plan, lane_id):
@@ -115,7 +163,6 @@ def quota_summary(root, plan, lane_id):
     policy = plan.get("quotaPolicy") or {}
     used_smoke = len((state.get("consumption") or {}).get("chat-smoke") or [])
     live = quota.live_tokens(state, now)
-    restart_taken = any(t.get("resource") == "server-restart" for t in live)
     gradle_live = [t for t in live if t.get("resource") == "gradle"]
     gpu_taken = any(t.get("resource") == "ollama-gpu-load" for t in live)
     lane_cap = (lane or {}).get("quota", {}).get("chatSmoke", 0)
@@ -124,10 +171,6 @@ def quota_summary(root, plan, lane_id):
             "chatSmokeLaneCap": lane_cap,
             "chatSmokeRemaining": max(0, min(policy.get("chatSmokePlanTotal", 2)
                                             - used_smoke, lane_cap)),
-            "serverRestart": ("exclusive" if lane and
-                              lane.get("quota", {}).get("serverRestart") == "exclusive"
-                              else "no"),
-            "serverRestartFree": not restart_taken,
             "gradleLive": len(gradle_live),
             "gradleCap": policy.get("gradleConcurrent", 2),
             "ollamaGpuLoadFree": not gpu_taken}
@@ -171,30 +214,53 @@ def summary_ko(verdict, role, dups, violations, quota_info):
                 "읽기 전용 검증 또는 사용자 확인 후 진행")
     if verdict == "DUPLICATE_GOAL_QUIET":
         return f"조용한 중복 목표 — {role}: 상대 마지막 checkpoint를 baseline으로 인수"
+    if verdict == "SAME_GOAL_CLAIM_OVERLAP":
+        return f"같은 목표의 미해제 쓰기 범위가 겹침 — {role}: 해제 확인 후 인수 가능"
     if verdict == "FOREIGN_CLAIM_OVERLAP":
         return f"다른 목표 claim/lease 겹침 — {role}: 비겹침 부분만 진행 가능"
+    if verdict == "FOREIGN_WRITER_OVERLAP":
+        return "다른 작업의 활성 편집 범위와 겹침 — 편집 종료 확인 후 다시 검사"
+    if verdict == "SOURCE_LEASE_SCOPE_UNKNOWN":
+        return "요청한 쓰기 범위의 임대 증거 미확인 — agent_scope_lease.py check로 확인"
+    if role == "VERIFIER":
+        return "읽기 전용 검증 진행 가능 — 점유 정보는 참고용"
     smoke = quota_info.get("chatSmokeRemaining") if isinstance(quota_info, dict) else None
     tail = f" · /chat 스모크 잔여 {smoke}회" if isinstance(smoke, int) else ""
     return f"진행 가능 — role={role}{tail}"
 
 
 def build_next_commands(args, plan, lane_id, role):
-    scope_args = " ".join(f"--path {p}" for p in (args.scope or "").split(",")
-                          if p.strip())
+    """Recommend writes only inside the lane's declared scope; advice is not authority."""
+    if role not in {"OWNER", "TAKEOVER", "INTEGRATOR"}:
+        return []
+    lane = lib.plan_lane(plan, lane_id)
+    paths = [p.strip() for p in (args.scope or "").split(",") if p.strip()]
+    if plan is not None:
+        declared = (lane or {}).get("writeScope")
+        if not isinstance(declared, list) or not declared:
+            return []
+        allowed = [lib.canon(p) if isinstance(p, str) else None for p in declared]
+        paths = paths or list(declared)
+        requested = [lib.canon(p) for p in paths]
+        # Overlap is symmetric; write containment must never include a parent.
+        if (not all(allowed) or not all(requested)
+                or any(not any(p == a or p.startswith(a + "/") for a in allowed)
+                       for p in requested)):
+            return []
+    scope_args = " ".join("--path '" + p.replace("'", "''") + "'" for p in paths)
     task = args.task or "<taskId>"
+    claim_task = f"--task {task}"
+    if not args.task and lane is not None and role in {"OWNER", "TAKEOVER", "INTEGRATOR"}:
+        # claim records --purpose in the journal only when opening a new task.
+        purpose = f"[LANE: {plan['planId']}/{lane_id} role={role}]".replace("'", "''")
+        claim_task = f"--slug <taskSlug> --purpose '{purpose}'"
     cmds = [
         f"python -B scripts/agent_scope_lease.py claim --agent {args.agent or '<agent>'} "
-        f"--task {task} {scope_args}".rstrip(),
+        f"{claim_task} {scope_args}".rstrip(),
         f"python -B scripts/coop_verify.py writer-begin --agent {args.agent or '<agent>'} "
-        f"--task {task}",
+        f"--task {task} {scope_args}".rstrip(),
     ]
     if plan is not None and lane_id:
-        lane = lib.plan_lane(plan, lane_id)
-        lane_q = (lane or {}).get("quota", {})
-        if lane_q.get("serverRestart") == "exclusive":
-            cmds.append(f"python -B scripts/codex_lane_quota.py acquire --plan "
-                        f"{plan['planId']} --lane {lane_id} --resource server-restart "
-                        f"--owner {task}")
         cmds.append(f"python -B scripts/codex_lane_quota.py acquire --plan "
                     f"{plan['planId']} --lane {lane_id} --resource gradle "
                     f"--build-host-id {(lane or {}).get('buildHostId', '<id>')} "
@@ -262,6 +328,14 @@ def run(root, args):
         if plan is None:
             return {"schemaVersion": SCHEMA, "ok": False,
                     "reason": f"plan-missing:{plan_id}"}, 2
+        # An explicit lane must establish identity before duplicate/owner logic.
+        lane = lib.plan_lane(plan, lane_id)
+        if (not lane_id.strip() or lane_id != lane_id.strip() or lane is None
+                or not isinstance(lane.get("role"), str)
+                or lane.get("role") not in
+                {"OWNER", "TAKEOVER", "INTEGRATOR", "VERIFIER", "WAIT"}):
+            return {"schemaVersion": SCHEMA, "ok": False,
+                    "reason": f"lane-invalid:{lane_id}"}, 2
     scope = [lib.canon(p) for p in (args.scope or "").split(",") if p.strip()]
     if plan is not None and lane_id:
         lane = lib.plan_lane(plan, lane_id)
@@ -274,6 +348,17 @@ def run(root, args):
     decision = lib.role_decision(root, key, scope, exclude_task=args.task,
                                  live_minutes=args.live_minutes,
                                  plan=plan, lane=lane_id)
+    # [WHY 2026-11-07] A handoff is per-peer consent: it overrides only the
+    # handing peer's own liveness. lib.role_decision skips the live check
+    # whenever ANY handoff exists, so a second same-goal peer that is live
+    # without a handoff would be masked into a TAKEOVER; keep it a HOLD.
+    if decision["role"] == "TAKEOVER" and any(
+            d.get("live") and not d.get("handoff")
+            for d in decision.get("duplicates") or []):
+        decision["role"] = "VERIFIER"
+        decision["verdict"] = "DUPLICATE_GOAL_LIVE"
+        decision["reason"] = ("same goal key + overlapping scope + live peer "
+                              "without handoff alongside the handed-off peer")
     for dup in decision.get("duplicates") or []:
         dup["occupiedPaths"] = peer_occupied_paths(root, dup.get("taskId"), scope)
     if plan is not None and lane_id:
@@ -285,12 +370,19 @@ def run(root, args):
     writers = live_writers(root, scope)
     edits = lib.unclaimed_edits(root, minutes=args.edit_minutes, scope=scope or None)
     stale = lib.stale_claims(root, hours=args.stale_hours)
-    overlaps = overlapping_claims(root, scope, exclude_task=args.task)
+    history = decision.get("historicalClaims") or []
+    archived = [(row["taskId"], row["topic"], row["claimedAtUtc"]) for row in history]
+    overlaps = overlapping_claims(root, scope, exclude_task=args.task, archived=archived)
     quota_info = quota_summary(root, plan, lane_id)
 
     verdict = decision["verdict"]
     if violations:
         verdict = "LANE_VIOLATION"
+    elif (verdict not in HOLD_VERDICTS and decision["role"] in {"OWNER", "TAKEOVER", "INTEGRATOR"}
+          and any(not args.task or writer["taskId"] != args.task
+                  or (args.agent and writer["agent"] and writer["agent"] != args.agent)
+                  for writer in writers)):
+        verdict = "FOREIGN_WRITER_OVERLAP"
     body = {"schemaVersion": SCHEMA, "ok": True,
             "role": decision["role"], "verdict": verdict,
             "lane": args.lane or None, "goalKey": key,
@@ -308,19 +400,24 @@ def run(root, args):
             # explicit status+reason so consumers distinguish a real advisory
             # from a missing key or an unrun probe.
             "toolSelection": task_tool_selection(root, args.task),
-            "nextCommands": build_next_commands(args, plan, lane_id,
-                                                decision["role"]),
+            "nextCommands": ([] if verdict in HOLD_VERDICTS else
+                             build_next_commands(args, plan, lane_id, decision["role"])),
             "summaryKo": summary_ko(verdict, decision["role"],
                                     decision.get("duplicates") or [],
                                     violations, quota_info)}
-    code = 7 if args.strict and (violations or verdict == "DUPLICATE_GOAL_LIVE") else 0
+    if decision.get("sourceLeaseScanErrors"):
+        body["sourceLeaseScanErrors"] = decision["sourceLeaseScanErrors"]
+    if history:
+        body["historicalClaims"] = history
+    code = 7 if args.strict and verdict in HOLD_VERDICTS else 0
     return body, code
 
 
 # [WHY 2026-10-25] Blocking verdicts only: a live duplicate, a foreign
-# claim/lease overlap and a lane write-scope violation all mean this lane must
-# not write; quiet/handoff duplicates end in TAKEOVER, so they still read GO.
-HOLD_VERDICTS = {"DUPLICATE_GOAL_LIVE", "FOREIGN_CLAIM_OVERLAP", "LANE_VIOLATION"}
+# claim/lease overlap and a lane write-scope violation all block writes.
+# Quiet/handoff duplicates can take over after an overlapping claim is released.
+HOLD_VERDICTS = {"DUPLICATE_GOAL_LIVE", "FOREIGN_CLAIM_OVERLAP", "SAME_GOAL_CLAIM_OVERLAP",
+                 "FOREIGN_WRITER_OVERLAP", "SOURCE_LEASE_SCOPE_UNKNOWN", "LANE_VIOLATION"}
 
 
 def one_line(body):

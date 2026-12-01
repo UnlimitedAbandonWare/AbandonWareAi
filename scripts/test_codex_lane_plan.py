@@ -73,7 +73,7 @@ class LanePlanTests(unittest.TestCase):
         ints = [l for l in plan["lanes"] if l["role"] == "INTEGRATOR"]
         self.assertEqual(len(ints), 1)
         integ = ints[0]
-        self.assertEqual(integ["quota"]["serverRestart"], "exclusive")
+        self.assertNotIn("serverRestart", integ["quota"])
         self.assertEqual(integ["quota"]["chatSmoke"], 2)
         self.assertEqual(sorted(integ["dependsOn"]),
                          [l["laneId"] for l in plan["lanes"]
@@ -85,6 +85,23 @@ class LanePlanTests(unittest.TestCase):
         self.assertIn("write=", lane_txt)
         self.assertTrue((self.root / PLAN_BASE / row["planId"] /
                          "PLAN_KO.md").is_file())
+
+    def test_generated_plan_and_briefs_omit_restart_quota(self):
+        proc, row = self.call("--wp", "owner=scripts/a.py",
+                              "--wp", "verifier=scripts/b.py")
+        self.assertEqual(proc.returncode, 0, proc.stderr[-300:])
+        plan = self.read_plan(row["planId"])
+        self.assertNotIn("serverRestart", plan["quotaPolicy"])
+        self.assertEqual({lane["role"] for lane in plan["lanes"]},
+                         {"OWNER", "VERIFIER", "INTEGRATOR"})
+        plan_dir = self.root / PLAN_BASE / row["planId"]
+        for lane in plan["lanes"]:
+            with self.subTest(role=lane["role"]):
+                self.assertNotIn("serverRestart", lane["quota"])
+                brief = (plan_dir / f"lane-{lane['laneId']}.txt").read_text(encoding="utf-8")
+                self.assertNotIn("restart=", brief)
+        overview = (plan_dir / "PLAN_KO.md").read_text(encoding="utf-8")
+        self.assertNotIn("| restart |", overview)
 
     def test_brief_file_wp_sections(self):
         brief = self.root / "BRIEF.txt"

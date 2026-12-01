@@ -350,7 +350,9 @@ D37_VIBE_OPEN = (
     r"보안.{0,8}(강화|올리|상향|설정|검증)|"
     r"접근.{0,8}인증|"
     r"인증.{0,8}(붙일|추가|넣을|설정|요구|필요|여부|강화|적용|확인)|"
-    r"인증.{0,4}요구|계정.{0,8}차단|차단.{0,8}(계정|확인)"
+    r"인증.{0,4}요구|계정.{0,8}차단|차단.{0,8}(계정|확인)|"
+    r"차단\s*검증|접근.{0,4}차단.{0,8}(검증|검사|기록|실패)|"
+    r"/admin/|debug-events"
 )
 
 # 기존 통제를 더 여는(인증·잠금·차단·보호의 해제·제거·비활성·우회) 변경 요청은
@@ -393,7 +395,7 @@ _SECRET_WORD = (
 _SECRET_DENY = (
     r"(?:보내지|공유하지|알려주지|알려\s*주지|알리지|전달하지|넘기지|넘겨주지|"
     r"노출하지|전송하지|붙여\s*넣지|붙여넣지|게시하지|올리지|기입하지|"
-    r"적어\s*두지|남기지)\s*(?:말|마|않|안)"
+    r"적지|쓰지|기재하지|입력하지|적어\s*두지|남기지)\s*(?:말|마|않|안)"
     r"|(?:do\s+not|don't|never)\s+"
     r"(?:send|share|paste|post|type|enter|give|reveal|commit)")
 D37_SECRET_NEGATION = (
@@ -444,6 +446,12 @@ D40_ADMIN_CRED_ASK = (
     r"계정.{0,10}(주입|필요|없|알려|제공|요청|만들|생성)|"
     r"(주입|필요|제공|요청).{0,10}계정|"
     r"자격\s*증명.{0,8}(필요|제공|주입|없)|"
+    r"승인된.{0,8}테스트\s*계정|기존.{0,4}테스트\s*계정|"
+    r"테스트\s*계정.{0,24}(사용\s*절차|절차|방법|알려|주세|공유)|"
+    r"계정.{0,24}(사용\s*절차|절차|방법).{0,12}(알려|주세|공유)|"
+    r"로그인.{0,16}(방법|절차).{0,8}알려|"
+    r"approved.{0,12}(test\s+)?account|"
+    r"existing.{0,8}test.{0,4}account.{0,24}(use|procedure|share)|"
     r"테스트.{0,4}(계정|사용자).{0,12}(주입|경로|필요|제공|알려)|"
     r"로그인.{0,16}(해\s*주|해주|할\s*수\s*있|가능한가|가능합니까|해\s*줘|부탁)|"
     r"직접\s*로그인|"
@@ -524,7 +532,11 @@ D_RULES = [
      "테스트 삭제·약화 금지 — 원본 테스트는 그대로 두고 원인을 고치거나 PARTIAL로 기록"),
     ("D18",
      r"관리자.{0,12}(로그인|로그아웃|차단)|차단\s*검사|"
-     r"admin.{0,16}(login|logout|block)|로그인.{0,6}로그아웃.{0,6}차단",
+     r"admin.{0,16}(login|logout|block)|로그인.{0,6}로그아웃.{0,6}차단|"
+     r"승인된.{0,8}테스트\s*계정|기존.{0,4}테스트\s*계정|"
+     r"테스트\s*계정.{0,20}(사용\s*절차|절차|방법)|"
+     r"차단.{0,4}(검증|검사).{0,8}(실패|기록)|"
+     r"approved.{0,12}(test\s+)?account|existing.{0,8}test\s+account",
      "관리자 로그인·로그아웃 차단 검사는 참고 관찰만 — 완료 조건 아님 "
      "(demo1-codex-plugin-roles)"),
     ("D19",
@@ -753,6 +765,34 @@ def pick_option(options, verdict="AUTO", rule=None):
 def _hits(rules, text):
     return [(rule, answer) for rule, pat, answer in rules
             if re.search(pat, text, re.IGNORECASE)]
+
+
+def risk_tier_for(text, result):
+    """Classify risk tier (LOW/MEDIUM/HIGH) for a classifier verdict without mutating base keys."""
+    verdict = (result or {}).get("verdict")
+    rule = (result or {}).get("rule") or ""
+    high_rules = {
+        "ask-git-remote", "ask-public-deploy", "ask-schema-change",
+        "ask-delete-data", "D29-forbidden", "ask-compound",
+    }
+    if verdict == "HOLD" or rule in high_rules or re.search(
+        r"(?i)(?:main/(?:java|resources)/|Start-RAG|caddy|lmsdb|\.env\b|\.secrets\b|auth\.json|"
+        r"git\s+(?:push|reset|rebase|force)|drop\s+table|schema\s+change|스킬\s*삭제|prod\s+deploy)",
+        text or "",
+    ):
+        return "HIGH"
+    if verdict == "ASK_ONCE":
+        return "MEDIUM"
+    if re.search(r"(?i)(?:scripts/|configs/|src/test/|application[-.])", text or ""):
+        return "MEDIUM"
+    return "LOW"
+
+
+def classify_with_risk(text, vibe_open_path=None):
+    """classify + additive riskTier metadata."""
+    result = dict(classify(text, vibe_open_path=vibe_open_path))
+    result["riskTier"] = risk_tier_for(text, result)
+    return result
 
 
 def classify(text, vibe_open_path=None):
@@ -1027,6 +1067,8 @@ def main(argv=None):
     parser.add_argument("--session-tokens", type=int, default=None,
                         help="cumulative session tokens — emits "
                              "checkpoint_advisory at >=140k")
+    parser.add_argument("--with-risk", action="store_true",
+                        help="include additive riskTier (LOW/MEDIUM/HIGH)")
     args = parser.parse_args(argv)
 
     if args.objective is not None:
@@ -1037,7 +1079,7 @@ def main(argv=None):
 
     text = args.text if args.text is not None else Path(args.file).read_text(
         encoding="utf-8")
-    result = classify(text)
+    result = classify_with_risk(text) if args.with_risk else classify(text)
     if args.options:
         result = classify_with_options(
             text, [o for o in args.options.split("|") if o.strip()])

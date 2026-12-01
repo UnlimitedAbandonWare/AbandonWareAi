@@ -24,10 +24,16 @@ def rec(ts, rtype, payload):
                       ensure_ascii=False)
 
 
-def exec_call(ts, call_id, cmds_js):
+def exec_call(ts, call_id, cmds_js, name="exec"):
     return rec(ts, "response_item", {
-        "type": "custom_tool_call", "name": "exec", "call_id": call_id,
+        "type": "custom_tool_call", "name": name, "call_id": call_id,
         "input": cmds_js, "status": "completed"})
+
+
+def fc_call(ts, call_id, name, arguments):
+    return rec(ts, "response_item", {
+        "type": "function_call", "name": name, "call_id": call_id,
+        "arguments": arguments if isinstance(arguments, str) else json.dumps(arguments)})
 
 
 def exec_out(ts, call_id, text):
@@ -200,6 +206,137 @@ class TestMine(unittest.TestCase):
         hit = [b for b in data["bundles"] if any("unique-cmd-a" in x for x in b["shape"])]
         if hit:
             self.assertEqual(hit[0]["session_count"], 2)
+
+
+class TestExtractCodeMode(unittest.TestCase):
+    """Code-Mode exec_command 간접 호출 형태 커버."""
+
+    def test_n1_shorthand_and_var(self):
+        inp = ('const cmd = "Get-Location";'
+               'await tools.exec_command({cmd});'
+               'const c = "git log -3";'
+               'await tools.exec_command({cmd: c, max_output_tokens: 500});')
+        self.assertEqual(m.extract_cmds_from_input(inp), ["Get-Location", "git log -3"])
+
+    def test_n2_pair_and_obj_arrays(self):
+        inp = ('await tools.exec_command(["lbl", "git status"]);'
+               'const cmds = [{cmd:"alpha-cmd"},{cmd:"beta-cmd"}];'
+               'await tools.exec_command(cmds[0]);')
+        self.assertEqual(m.extract_cmds_from_input(inp),
+                         ["git status", "alpha-cmd"])
+
+    def test_n3_map_forof_spread(self):
+        inp = ('const arr = [{cmd:"m-one"},{cmd:"m-two"}];'
+               'await Promise.allSettled(arr.map(x => tools.exec_command(x)));'
+               'const base = {cmd:"spread-cmd"};'
+               'await tools.exec_command({...base, shell:"powershell"});'
+               'for (const x of arr) { await tools.exec_command(x); }')
+        got = m.extract_cmds_from_input(inp)
+        for want in ("m-one", "m-two", "spread-cmd"):
+            self.assertIn(want, got)
+
+    def test_n4_backtick_and_bare(self):
+        inp = ('await tools.exec_command({cmd:`git log -n 5\\n`});'
+               'exec_command({cmd:"bare-one"});')
+        self.assertEqual(m.extract_cmds_from_input(inp), ["git log -n 5\n", "bare-one"])
+
+
+class TestNewFields(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="mine-sess-")
+
+    def _sess(self, uuid, lines_fn):
+        day = date.today()
+        path = Path(self.dir) / ("rollout-%sT10-00-00-%s.jsonl"
+                                 % (day.strftime("%Y-%m-%d"), uuid))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lines = [rec("2026-10-03T01:00:00.000Z", "session_meta",
+                     {"cwd": DEMO_CWD, "id": uuid})]
+        lines.extend(lines_fn())
+        with io.open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("\n".join(lines))
+        return path
+
+    def test_o1_js_custom_tool_name(self):
+        """custom_tool_call name='js' 도 exec_command 를 추출한다."""
+        def lines():
+            out = []
+            for i in range(3):
+                out.append(exec_call("2026-10-03T01:00:0%d.000Z" % i, "j%d" % i,
+                                     'await tools.exec_command({cmd:"js-name-cmd"})',
+                                     name="js"))
+                out.append(exec_out("2026-10-03T01:00:1%d.000Z" % i, "j%d" % i, "ok"))
+            return out
+        self._sess("1111111a-0000-0000-0000-000000000000", lines)
+        data, _ = run_mine(self.dir)
+        self.assertTrue(any("js-name-cmd" in r["shape"]
+                            for r in data["process_reuse_candidates"]))
+        self.assertEqual(data["summary"]["custom_tool_names"].get("js"), 3)
+
+    def test_o2_function_call_js_code(self):
+        """function_call name='js' 의 arguments.code 안 exec_command 도 추출."""
+        def lines():
+            out = []
+            for i in range(3):
+                out.append(fc_call("2026-10-03T01:00:0%d.000Z" % i, "f%d" % i, "js",
+                                   {"code": 'await tools.exec_command({cmd:"fc-js-cmd"})',
+                                    "title": "run"}))
+            out.append(fc_call("2026-10-03T01:00:09.000Z", "f9", "js",
+                               {"code": "await cua.getState();", "title": "no-exec"}))
+            return out
+        self._sess("2222222b-0000-0000-0000-000000000000", lines)
+        data, _ = run_mine(self.dir)
+        self.assertTrue(any("fc-js-cmd" in r["shape"]
+                            for r in data["process_reuse_candidates"]))
+        self.assertFalse(any("cua.getState" in r["shape"]
+                             for r in data["process_reuse_candidates"]))
+        self.assertEqual(data["summary"]["function_call_names"].get("js"), 4)
+
+    def test_o3_process_reuse_candidates(self):
+        """세션 내 동일 명령 >=3회 → process_reuse_candidates."""
+        cmds = ["python -B probe_health --json"] * 4
+        self._sess("3333333c-0000-0000-0000-000000000000",
+                   lambda: [exec_call("2026-10-03T01:00:0%d.000Z" % i, "r%d" % i,
+                                      js_cmd(c, i)) for i, c in enumerate(cmds)])
+        data, md = run_mine(self.dir)
+        hits = [r for r in data["process_reuse_candidates"]
+                if "probe_health" in r["shape"]]
+        self.assertTrue(hits)
+        self.assertGreaterEqual(hits[0]["count"], 3)
+        self.assertIn("프로세스 재사용 후보", md)
+
+    def test_o4_popup_hotspots_guarded_vs_unguarded(self):
+        """AWX_RAG_NO_PAUSE 없는 powershell 호출만 hotspot 에 잡힌다."""
+        def lines():
+            return [
+                exec_call("2026-10-03T01:00:01.000Z", "p1",
+                          js_cmd('powershell.exe -NoProfile -File C:\\x\\a.ps1')),
+                exec_call("2026-10-03T01:00:02.000Z", "p2",
+                          js_cmd('AWX_RAG_NO_PAUSE=1 powershell.exe -File b.ps1')),
+                exec_call("2026-10-03T01:00:03.000Z", "p3",
+                          js_cmd('powershell.exe -WindowStyle Hidden -File c.ps1')),
+                exec_call("2026-10-03T01:00:04.000Z", "p4",
+                          js_cmd('cmd /c run.bat')),
+            ]
+        self._sess("4444444d-0000-0000-0000-000000000000", lines)
+        data, md = run_mine(self.dir)
+        kinds = {h["kind"]: h["count"] for h in data["console_popup_hotspots"]}
+        self.assertEqual(kinds.get("powershell"), 1)   # unguarded only
+        self.assertEqual(kinds.get("cmd"), 1)          # cmd /c run.bat
+        self.assertIn("콘솔 팝업 핫스팟", md)
+        blob = json.dumps(data, ensure_ascii=False)
+        self.assertNotIn("a.ps1\n", blob)
+
+    def test_o5_reuse_example_masked(self):
+        """재사용 후보 example 도 시크릿 마스킹된다."""
+        cmd = 'curl -H "Authorization: %s" http://x' % FAKE_KEY
+        self._sess("5555555e-0000-0000-0000-000000000000",
+                   lambda: [exec_call("2026-10-03T01:00:0%d.000Z" % i, "s%d" % i,
+                                      js_cmd(cmd, i)) for i in range(3)])
+        data, md = run_mine(self.dir)
+        blob = json.dumps(data, ensure_ascii=False) + md
+        self.assertNotIn(FAKE_KEY, blob)
+        self.assertTrue(any("curl" in r["shape"] for r in data["process_reuse_candidates"]))
 
 
 if __name__ == "__main__":
