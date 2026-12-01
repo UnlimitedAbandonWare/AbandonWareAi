@@ -107,7 +107,29 @@ public final class TraceStore {
             Object value = context.get(key);
             if (value instanceof String id && id.matches("hash:[a-f0-9]{12}")) ids.put(key, id);
         }
+        String requestId = resolveRequestHash(context);
+        if (requestId != null) ids.put("requestId", requestId);
         return Map.copyOf(ids);
+    }
+
+    private static String resolveRequestHash(Map<String, Object> context) {
+        for (String key : List.of("requestId", "x-request-id", "trace.id")) {
+            Object raw = context == null ? null : context.get(key);
+            if (raw instanceof String value && !value.isBlank()) {
+                String hashed = SafeRedactor.hashValueOrPreserve(value);
+                if (hashed != null && hashed.matches("hash:[a-f0-9]{12}")) return hashed;
+            }
+        }
+        try {
+            String mdc = org.slf4j.MDC.get("x-request-id");
+            if (mdc != null && !mdc.isBlank()) {
+                String hashed = SafeRedactor.hashValueOrPreserve(mdc);
+                if (hashed != null && hashed.matches("hash:[a-f0-9]{12}")) return hashed;
+            }
+        } catch (RuntimeException ignore) {
+            // MDC lookup is optional inside detached workers.
+        }
+        return null;
     }
 
     public static void put(String key, Object value) {

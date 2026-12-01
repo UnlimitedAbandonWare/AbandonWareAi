@@ -1,11 +1,14 @@
 package com.example.lms.security;
 
+import com.example.lms.config.AppSecurityConfig;
 import com.example.lms.search.TraceStore;
+import com.example.lms.service.AdminDetailsServiceImpl;
 import com.example.lms.trace.SafeRedactor;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
+import org.springframework.http.HttpMethod;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.csrf.CookieCsrfTokenRepository;
@@ -31,6 +34,10 @@ import java.util.Locale;
 @Configuration
 @EnableWebSecurity
 public class ChatOpenSecurityConfig {
+    private static final OrRequestMatcher CHAT_ENTRY_READ = new OrRequestMatcher(
+            AntPathRequestMatcher.antMatcher(HttpMethod.GET, "/chat"),
+            AntPathRequestMatcher.antMatcher(HttpMethod.GET, "/chat-ui"),
+            AntPathRequestMatcher.antMatcher(HttpMethod.GET, "/chat-ui.html"));
     private static final List<String> DISPLAY_TEXT = List.of("/api/assist/display/lens/link", "/api/assist/display/lens/text", "/api/assist/display/bootstrap", "/api/assist/display/input", "/api/assist/display/poll",
             "/api/assist/display/transcription", "/api/assist/display/phone-test", "/api/assist/display/context", "/api/assist/display/link/code", "/api/assist/display/link/join",
             "/api/assist/display/focus/settings/read", "/api/assist/display/focus/settings", "/api/assist/display/focus/history",
@@ -166,7 +173,8 @@ public class ChatOpenSecurityConfig {
     @Order(1)
     @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
     SecurityFilterChain chatOpenChain(HttpSecurity http,
-                                      org.springframework.beans.factory.ObjectProvider<AdminTokenGuardFilter> protoOpenGuardFilter) throws Exception {
+                                      org.springframework.beans.factory.ObjectProvider<AdminTokenGuardFilter> protoOpenGuardFilter,
+                                      AppSecurityConfig appSecurity, AdminDetailsServiceImpl adminDetailsService) throws Exception {
         http
             .securityMatcher(new OrRequestMatcher(
                 this::displayRequest,
@@ -239,6 +247,8 @@ public class ChatOpenSecurityConfig {
                 }))
             .requestCache(cache -> cache.requestCache(new NullRequestCache()))
             .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.ALWAYS))
+            // Rehydrate the browser session on the chat page before its API requests.
+            .rememberMe(rem -> appSecurity.configureFormRememberMe(rem, adminDetailsService, CHAT_ENTRY_READ))
             .anonymous(Customizer.withDefaults());
 
         if (protoOpen) {

@@ -8,6 +8,7 @@ import com.example.lms.repository.AdministratorRepository;
 import com.example.lms.repository.ChatMessageRepository;
 import com.example.lms.repository.ChatSessionRepository;
 import com.example.lms.service.guard.EvidenceAwareGuard;
+import com.example.lms.service.postprocess.OutputSanitizer;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
@@ -630,7 +631,7 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
             List<ChatMessage> window = messageRepository.findNewestWindowBySessionId(
                     sessionId, org.springframework.data.domain.PageRequest.of(page, pageSize));
             for (ChatMessage message : window) {
-                if (!isMetaMessage(message.getContent())) {
+                if (isConversationMessage(message)) {
                     visible.add(message);
                     if (visible.size() == requestedLimit) {
                         break;
@@ -650,6 +651,23 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
             turns.add(new RecentHistoryTurn(message.getId(), message.getRole(), message.getContent(), order));
         }
         return Optional.of(List.copyOf(turns));
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public Optional<UserHistoryWindow> getUserHistoryBefore(Long sessionId, Long messageId, int limit) {
+        if (sessionId == null || messageId == null || messageId <= 0) return Optional.empty();
+        int take = Math.max(1, Math.min(limit, 64));
+        var rows = messageRepository.findBySession_IdAndRoleAndIdLessThanOrderByIdDesc(sessionId, "user",
+                messageId, org.springframework.data.domain.PageRequest.of(0, take + 1));
+        List<RecentHistoryTurn> turns = new java.util.ArrayList<>(Math.min(rows.size(), take));
+        for (int i = Math.min(rows.size(), take) - 1; i >= 0; i--) {
+            ChatMessage row = rows.get(i);
+            if (isConversationMessage(row)) {
+                turns.add(new RecentHistoryTurn(row.getId(), row.getRole(), row.getContent(), turns.size()));
+            }
+        }
+        return Optional.of(new UserHistoryWindow(List.copyOf(turns), rows.size() <= take));
     }
 
     @Override
@@ -715,6 +733,9 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
                 .orElseThrow();
         List<String> lines = selectedDelta.stream()
                 .filter(ChatHistoryServiceImpl::isConversationMessage)
+                // The caller supplies an assistant ID only for the current approved answer.
+                .filter(message -> "user".equalsIgnoreCase(message.getRole().trim())
+                        || Objects.equals(message.getId(), lastMessageId))
                 .map(ChatHistoryServiceImpl::formatSummaryLine)
                 .filter(s -> s != null && !s.isBlank())
                 .toList();
@@ -748,6 +769,7 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
                 : "";
 
         java.util.Map<String, Object> payload = new java.util.LinkedHashMap<>();
+        payload.put("provenanceVersion", 1);
         payload.put("lastMessageId", processedLastId);
         payload.put("anchors", anchors);
         payload.put("importantSentences", importantSentences);
@@ -879,7 +901,8 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
                     json,
                     new TypeReference<java.util.Map<String, Object>>() {
                     });
-            if (map == null) {
+            if (map == null || readInt(map.get("provenanceVersion")) != 1) {
+                // Old snapshots cannot distinguish approved claims from historical model output.
                 return Optional.empty();
             }
             String summary = !bodySummary.isBlank()
@@ -938,7 +961,9 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
             return false;
         }
         String content = message.getContent();
-        return content != null && !content.isBlank() && !isMetaMessage(content);
+        return content != null && !content.isBlank() && !isMetaMessage(content)
+                && (!"assistant".equals(role) || (!OutputSanitizer.isMissingBodyNotice(content)
+                        && !FollowUpTopicCarryoverHelper.isFinalVerificationNotice(content.stripLeading())));
     }
 
     private static String formatSummaryLine(ChatMessage message) {
@@ -1314,10 +1339,16 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
     public Optional<String> getLastAssistantMessage(Long sessionId) {
         if (sessionId == null)
             return Optional.empty();
-        return messageRepository
+        Optional<ChatMessage> latest = messageRepository
                 .findTopBySessionIdAndRoleOrderByCreatedAtDesc(sessionId, "assistant")
-                .or(() -> messageRepository.findTopBySessionIdAndRoleOrderByIdDesc(sessionId, "assistant"))
-                .map(ChatMessage::getContent);
+                .or(() -> messageRepository.findTopBySessionIdAndRoleOrderByIdDesc(sessionId, "assistant"));
+        if (latest.isEmpty() || isConversationMessage(latest.get())) {
+            return latest.map(ChatMessage::getContent);
+        }
+        return getRecentHistoryWindow(sessionId, 24).orElseGet(List::of).stream()
+                .filter(turn -> "assistant".equalsIgnoreCase(turn.role()))
+                .map(RecentHistoryTurn::content)
+                .reduce((older, newer) -> newer);
     }
 
         @Override

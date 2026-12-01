@@ -7,13 +7,17 @@ import java.util.*;
 
 /** Owner-bound lifecycle only. This class neither reads credentials nor launches a process. */
 public final class ChatGptOAuthRecoveryOperations {
-    public record Caller(String ownerHash, String actorHash, boolean serverDesktop) {
+    public record Caller(String ownerHash, String actorHash, boolean serverDesktop, boolean publicLaunch) {
+        public Caller(String ownerHash, String actorHash, boolean serverDesktop) {
+            this(ownerHash, actorHash, serverDesktop, false);
+        }
         public Caller {
             if (ownerHash == null || !ownerHash.matches("[0-9a-f]{64}")
                     || actorHash == null || !actorHash.matches("[0-9a-f]{64}"))
                 throw new Rejected(403, Reason.OWNER_CONTEXT_UNAVAILABLE);
         }
         @Override public String toString() { return "Caller[redacted]"; }
+        public boolean canControlServerRunner() { return serverDesktop || publicLaunch; }
     }
     public enum Phase {
         NO_OPERATION, UNAVAILABLE, WAITING_FOR_USER, CALLBACK_RECEIVED, EXCHANGING,
@@ -24,6 +28,9 @@ public final class ChatGptOAuthRecoveryOperations {
     }
     public enum Reason {
         NONE("none"), BRIDGE_UNAVAILABLE("existing_login_bridge_unavailable"),
+        RECOVERY_DISABLED("recovery_disabled"), INSTALLATION_UNVERIFIED("runner_installation_unverified"),
+        PENDING_LOGIN_EXISTS("runner_pending_login_exists"), BROWSER_OPEN_FAILED("browser_open_failed"),
+        LOGIN_DEPENDENCY_UNAVAILABLE("login_dependency_unavailable"), CALLBACK_PORT_UNAVAILABLE("callback_port_unavailable"),
         SERVER_DESKTOP_REQUIRED("server_desktop_required"), BUSY("operation_in_progress"),
         NOT_FOUND("operation_not_found"), OWNER_CONTEXT_UNAVAILABLE("owner_context_unavailable"),
         AUTHENTICATION_REQUIRED("caller_authentication_required"), CSRF_REQUIRED("csrf_required"),
@@ -46,6 +53,7 @@ public final class ChatGptOAuthRecoveryOperations {
     /** A verified existing CLI broker must bind the caller to its store/pending lock before enabling this SPI. */
     public interface ExistingLoginFlow {
         boolean canManage(Caller caller);
+        default Reason launchReadiness(Map<String,Object> status) { return Reason.NONE; }
         /** Sanitized core metadata only. Existing/fake implementations default to UNKNOWN without I/O. */
         default Map<String,Object> connectionStatus(Caller caller) { return unknownConnectionStatus(); }
         /** Must return a handle promptly; caller supplies no shell, path, URL, scope, or OAuth material. */
@@ -56,25 +64,29 @@ public final class ChatGptOAuthRecoveryOperations {
         Progress poll() throws Exception;
         /** True only after the broker confirms its owned operation stopped; never delete credentials. */
         boolean cancel() throws Exception;
+        /** Liveness proof is independent of whether a stopped child stored credentials. */
+        default boolean confirmedStopped() { return false; }
     }
     public record Progress(Phase phase, Reason reason) {
         public Progress {
             if (!Set.of(Phase.WAITING_FOR_USER, Phase.CALLBACK_RECEIVED, Phase.EXCHANGING,
-                    Phase.CREDENTIALS_STORED, Phase.FAILED).contains(phase))
+                    Phase.CREDENTIALS_STORED, Phase.FAILED, Phase.TIMED_OUT).contains(phase))
                 throw new IllegalArgumentException("unsupported_progress");
-            if (reason != Reason.NONE && reason != Reason.LOGIN_FAILED)
+            if (!Set.of(Reason.NONE, Reason.LOGIN_FAILED, Reason.BROWSER_OPEN_FAILED,
+                    Reason.LOGIN_DEPENDENCY_UNAVAILABLE, Reason.CALLBACK_PORT_UNAVAILABLE, Reason.TIMED_OUT).contains(reason))
                 throw new IllegalArgumentException("unsupported_progress_reason");
         }
     }
     public record Snapshot(String schemaVersion, String state, String phase, String reasonCode,
             String operationId, boolean canStart, boolean canCancel, String contextRevision,
             String connectionRevision, String credentialCompletion, String catalog,
-            Map<String,Object> connectionStatus, String expiresAt) {}
+            Map<String,Object> connectionStatus, String expiresAt, boolean serverDesktop, String runnerReasonCode) {}
 
     private static final int MAX_CONTEXTS = 128;
     private final Clock clock;
     private final Duration ttl;
     private final ExistingLoginFlow flow;
+    private final Reason unavailableReason;
     private final LinkedHashMap<String, Scope> scopes = new LinkedHashMap<>();
     private Operation active;
     private static final class Scope {
@@ -93,7 +105,11 @@ public final class ChatGptOAuthRecoveryOperations {
         }
     }
     public ChatGptOAuthRecoveryOperations(Clock clock, Duration ttl, ExistingLoginFlow flow) {
+        this(clock, ttl, flow, Reason.BRIDGE_UNAVAILABLE);
+    }
+    public ChatGptOAuthRecoveryOperations(Clock clock, Duration ttl, ExistingLoginFlow flow, Reason unavailableReason) {
         this.clock=Objects.requireNonNull(clock);
+        this.unavailableReason = Objects.requireNonNull(unavailableReason);
         if (ttl == null || ttl.isNegative() || ttl.isZero() || ttl.compareTo(Duration.ofMinutes(10))>0)
             throw new IllegalArgumentException("invalid_operation_ttl");
         this.ttl=ttl;this.flow=flow;
@@ -106,16 +122,18 @@ public final class ChatGptOAuthRecoveryOperations {
     }
     public synchronized Snapshot start(Caller caller) {
         requireAuthority(caller);
-        if (flow == null) throw new Rejected(503,Reason.BRIDGE_UNAVAILABLE);
-        if (!caller.serverDesktop()) throw new Rejected(409,Reason.SERVER_DESKTOP_REQUIRED);
-        if (active != null && !active.phase.terminal() && active.phase != Phase.CANCELLATION_UNKNOWN
-                && !clock.instant().isBefore(active.expiresAt))
-            stop(active,Phase.TIMED_OUT); // only confirmed stop releases the owned shared-store handle
+        if (flow == null) throw new Rejected(503, unavailableReason);
+        if (!caller.canControlServerRunner()) throw new Rejected(409,Reason.SERVER_DESKTOP_REQUIRED);
+        if (active != null && (active.phase == Phase.CANCELLATION_UNKNOWN
+                || !clock.instant().isBefore(active.expiresAt)))
+            poll(scopes.get(active.scopeKey));
         Scope scope=scope(caller);String key=key(caller);
         if (active != null) {
             if (!active.scopeKey.equals(key)) throw new Rejected(409,Reason.BUSY);
             return snapshot(caller,scope); // duplicate click cannot start or re-poll a helper
         }
+        Reason readiness = runnerReadiness(connectionStatus(caller));
+        if (readiness != Reason.NONE) throw new Rejected(503, readiness);
         String id=UUID.randomUUID().toString();
         final Handle handle;
         try { handle=Objects.requireNonNull(flow.start(caller,id)); }
@@ -129,6 +147,8 @@ public final class ChatGptOAuthRecoveryOperations {
     }
     public synchronized Snapshot cancel(Caller caller,String operationId) {
         Scope scope=owned(caller,operationId);Operation op=scope.operation;
+        if (!caller.canControlServerRunner()) throw new Rejected(409, Reason.SERVER_DESKTOP_REQUIRED);
+        poll(scope);
         if (!op.phase.terminal() && op.phase != Phase.CANCELLATION_UNKNOWN) stop(op,Phase.CANCELLED);
         return snapshot(caller,scope);
     }
@@ -162,18 +182,23 @@ public final class ChatGptOAuthRecoveryOperations {
     }
     private void poll(Scope scope) {
         Operation op=scope.operation;
-        if(op.phase.terminal() || op.phase==Phase.CANCELLATION_UNKNOWN)return;
-        if(!clock.instant().isBefore(op.expiresAt)) { stop(op,Phase.TIMED_OUT);return; }
+        if (op.phase.terminal()) return;
+        if (op.phase == Phase.CANCELLATION_UNKNOWN) {
+            releaseStopped(op);
+            return;
+        }
         final Progress progress;
         try { progress=Objects.requireNonNull(op.handle.poll()); }
         catch(Exception unavailable) {
             op.phase=Phase.CANCELLATION_UNKNOWN;op.reason=Reason.STATUS_UNAVAILABLE;
-            return; // execution unknown: reserve the single store, never replay
+            releaseStopped(op);
+            return;
         }
         op.phase=progress.phase();op.reason=progress.reason();
         if(op.phase==Phase.FAILED && op.reason==Reason.NONE)op.reason=Reason.LOGIN_FAILED;
         if(op.phase==Phase.CREDENTIALS_STORED)scope.connectionRevision=UUID.randomUUID().toString();
-        if(op.phase.terminal() && active==op)active=null;
+        if (op.phase.terminal() && active == op) active = null;
+        else if (!clock.instant().isBefore(op.expiresAt)) stop(op, Phase.TIMED_OUT);
     }
     private void stop(Operation op,Phase stoppedPhase) {
         boolean confirmed;
@@ -183,13 +208,20 @@ public final class ChatGptOAuthRecoveryOperations {
             if(active==op)active=null;
         } else {
             op.phase=Phase.CANCELLATION_UNKNOWN;op.reason=Reason.CANCELLATION_UNCONFIRMED;
+            releaseStopped(op);
         }
+    }
+    private void releaseStopped(Operation op) {
+        if (active == op && op.handle.confirmedStopped()) active = null;
     }
     private Snapshot snapshot(Caller caller,Scope scope) {
         Operation op=scope.operation;
-        Phase phase=op!=null?op.phase:flow==null?Phase.UNAVAILABLE:Phase.NO_OPERATION;
-        Reason reason=op!=null?op.reason:flow==null?Reason.BRIDGE_UNAVAILABLE
-                :caller.serverDesktop()?Reason.NONE:Reason.SERVER_DESKTOP_REQUIRED;
+        Map<String,Object> status = connectionStatus(caller);
+        Reason runner = runnerReadiness(status);
+        Phase phase = op != null ? op.phase : runner != Reason.NONE && runner != Reason.BUSY
+                ? Phase.UNAVAILABLE : Phase.NO_OPERATION;
+        Reason reason = op != null ? op.reason : runner != Reason.NONE ? runner
+                : caller.canControlServerRunner() ? Reason.NONE : Reason.SERVER_DESKTOP_REQUIRED;
         String state=switch(phase) {
             case WAITING_FOR_USER,CALLBACK_RECEIVED,EXCHANGING->"pending";
             case CREDENTIALS_STORED->"connected";
@@ -199,15 +231,23 @@ public final class ChatGptOAuthRecoveryOperations {
             default->"unknown";
         };
         return new Snapshot("awx.chatgpt-oauth.recovery-operation.v1",state,phase.name(),reason.code(),
-                op==null?null:op.id,flow!=null&&caller.serverDesktop()&&active==null,
-                op!=null&&!op.phase.terminal()&&op.phase!=Phase.CANCELLATION_UNKNOWN,
+                op==null?null:op.id,runner==Reason.NONE&&caller.canControlServerRunner(),
+                caller.canControlServerRunner()&&op!=null&&!op.phase.terminal()&&op.phase!=Phase.CANCELLATION_UNKNOWN,
                 scope.contextRevision,scope.connectionRevision,
-                phase==Phase.CREDENTIALS_STORED?"stored":"unobserved","unknown",connectionStatus(caller),
-                op==null?null:op.expiresAt.toString());
+                phase==Phase.CREDENTIALS_STORED?"stored":"unobserved","unknown",status,
+                op==null?null:op.expiresAt.toString(), caller.serverDesktop(), runner.code());
+    }
+    private Reason runnerReadiness(Map<String,Object> status) {
+        if (flow == null) return unavailableReason;
+        if (active != null) return Reason.BUSY;
+        try { return Objects.requireNonNull(flow.launchReadiness(status)); }
+        catch (RuntimeException unavailable) { return Reason.INSTALLATION_UNVERIFIED; }
     }
     private Map<String,Object> connectionStatus(Caller caller) {
         if(flow==null)return unknownConnectionStatus();
-        try{return ChatGptOAuthConnectionStatus.sanitize(flow.connectionStatus(caller));}
+        try{
+            return ChatGptOAuthConnectionStatus.sanitize(flow.connectionStatus(caller));
+        }
         catch(RuntimeException unavailable){return unknownConnectionStatus();}
     }
     private static Map<String,Object> unknownConnectionStatus() {

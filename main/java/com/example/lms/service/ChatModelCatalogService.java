@@ -102,13 +102,18 @@ public class ChatModelCatalogService {
     }
     /** A request-local proposal, using the same account metadata as the picker without inventory probes. */
     public java.util.Map<String, Object> firstSessionDefaults(java.util.Map<String, Object> factory, String ownerHash) {
-        String luna = "gpt-5.6-luna";
         if (!"preferred".equals(factory.get("modelSelectionMode"))
-                || chatGptOAuth == null || !chatGptOAuth.isRegisteredOwner(ownerHash)
-                || !isRegisteredOAuthModel(com.example.lms.llm.ChatGptOAuthRegistration.route(luna), ownerHash))
+                || chatGptOAuth == null)
             return factory;
+        // The same owner-scoped catalog controls both picker and default admission.
+        List<String> models = chatGptOAuth.models(ownerHash);
+        String successor = chatGptOAuth.verifiedSuccessorModel(ownerHash, models);
+        String preferred = successor == null
+                ? com.example.lms.llm.ChatGptOAuthRegistration.preferredSolModel(models) : successor;
+        if (preferred == null) return factory;
         var proposed = new java.util.LinkedHashMap<>(factory);
-        proposed.put("model", com.example.lms.llm.ChatGptOAuthRegistration.route(luna));
+        proposed.put("model", com.example.lms.llm.ChatGptOAuthRegistration.route(preferred));
+        if (successor != null) proposed.put("modelSelectionMode", "strict");
         return java.util.Map.copyOf(proposed);
     }
     public List<Choice> choices(String ownerHash) {
@@ -123,15 +128,20 @@ public class ChatModelCatalogService {
                         "configured", true, "", "account_catalog", "chatgpt_account_catalog"));
             }
         }
-        if (apiFirstEnabled) {
-            // OAuth-first 기본값: 계정 카탈로그 첫 슬러그(luna 계열)만 defaultChoice.
-            String oauthDefault = com.example.lms.llm.ChatGptOAuthRegistration.route(oauthModels.get(0));
+        String successor = chatGptOAuth.verifiedSuccessorModel(ownerHash, oauthModels);
+        String preferred = successor == null
+                ? com.example.lms.llm.ChatGptOAuthRegistration.preferredSolModel(oauthModels) : successor;
+        if ((apiFirstEnabled || successor != null) && preferred != null) {
+            String oauthDefault = com.example.lms.llm.ChatGptOAuthRegistration.route(preferred);
             List<Choice> rebased = new ArrayList<>(rows.size());
             for (Choice c : rows) {
+                boolean isDefault = c.id().equals(oauthDefault);
+                var metadata = isDefault && successor != null
+                        ? Map.<String, Object>of("verifiedSuccessor", true) : c.metadata();
                 rebased.add(new Choice(c.id(), c.provider(), c.endpointId(), c.modelId(),
                         c.status(), c.selectable(), c.reason(), c.release(), c.evidence(),
-                        c.id().equals(oauthDefault), c.capabilities(), c.reasons(),
-                        c.configured(), c.runtimeVerified(), c.metadata()));
+                        isDefault, c.capabilities(), c.reasons(),
+                        c.configured(), c.runtimeVerified(), metadata));
             }
             rows = rebased;
         }
@@ -202,6 +212,7 @@ public class ChatModelCatalogService {
             for (var row : cloud.classifyDefaultCatalog("chat")) {
                 if (!validId(row.modelId())) continue;
                 String route = row.routeKey();
+                if (com.example.lms.llm.OpenAiCompatBaseUrl.isRetiredGroq(route, row.provider(), null)) continue;
                 // Unverified manifest placeholders are not real selectable model IDs.
                 if (row.capabilities().contains("model_discovery")
                         || ((route == null || route.isBlank())
@@ -270,11 +281,10 @@ public class ChatModelCatalogService {
         }
     }
 
-    /** OAuth 부재 시 서버측 기본값 순위: paid API(기타 포함) > Gemini > groq-last.
+    /** OAuth 부재 시 서버측 기본값 순위: paid API(기타 포함) > Gemini.
         같은 클래스 안에서는 llmrouter.api-first.route-order 로 tie-break. */
     static int defaultRouteRank(Choice c, List<String> order) {
         int classRank = switch (String.valueOf(c.provider()).toLowerCase(Locale.ROOT)) {
-            case "groq" -> 30;
             case "gemini" -> 20;
             default -> 10;
         };
@@ -283,11 +293,10 @@ public class ChatModelCatalogService {
     }
 
     /** /api/chat/models 목록 계약(POST_RESTART_CHECK models.order):
-        oauth|luna|terra 계열(id/provider 기준) 0 -> 기타(Ollama/유료 API) 1 -> gemini 2 -> groq 3 맨 끝. */
+        oauth|luna|terra 계열(id/provider 기준) 0 -> 기타(Ollama/유료 API) 1 -> gemini 2. */
     static int listRank(Choice c) {
         String name = (String.valueOf(c.id()) + "/" + String.valueOf(c.provider())).toLowerCase(Locale.ROOT);
         if (name.contains("oauth") || name.contains("luna") || name.contains("terra")) return 0;
-        if (name.contains("groq")) return 3;
         if (name.contains("gemini")) return 2;
         return 1;
     }

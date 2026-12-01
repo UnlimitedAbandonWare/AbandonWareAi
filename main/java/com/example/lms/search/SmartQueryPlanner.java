@@ -4,6 +4,8 @@ package com.example.lms.search;
 import com.example.lms.infra.resilience.NightmareBreaker;
 import com.example.lms.infra.resilience.NightmareKeys;
 import com.example.lms.infra.resilience.NoiseRoutingGate;
+import com.example.lms.nlp.KoreanQueryNormalizer;
+import com.example.lms.nlp.QueryIntentSignals;
 import com.example.lms.service.guard.GuardContext;
 import com.example.lms.service.guard.GuardContextHolder;
 
@@ -19,7 +21,14 @@ import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Component;
 import java.util.List;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import com.example.lms.search.KeywordSelectionService;
 import com.example.lms.search.terms.SelectedTerms;
@@ -311,7 +320,7 @@ public class SmartQueryPlanner {
                     // Apply hygiene filtering based on domain caps and thresholds
                     List<String> cleanedQs = QueryHygieneFilter.sanitizeForDomain(qs, domain);
                     if (cleanedQs != null && !cleanedQs.isEmpty()) {
-                        return cleanedQs;
+                        return preserveCriticalQueryTerms(cleaned, cleanedQs, cleanedQs.size());
                     }
                     // Fail-soft: keywordSelection produced only empty/filtered queries; fall through to
                     // hybrid extraction rather than returning an empty plan (prevents fallback_blank loops).
@@ -348,7 +357,8 @@ public class SmartQueryPlanner {
         // 4) Apply hygiene filtering and mandatory subject anchoring. This
         // step removes duplicates, enforces the cap and inserts the subject
         // anchor into queries that lack it. Capture the kept list for trace.
-        List<String> hygieneKept = QueryHygieneFilter.sanitizeAnchored(cand, cap, jaccard, subject, null);
+        List<String> hygieneKept = preserveCriticalQueryTerms(cleaned,
+                QueryHygieneFilter.sanitizeAnchored(cand, cap, jaccard, subject, null), cap);
         // In the current implementation the final used queries are identical
         // to the hygiene kept list. If additional downstream filters are
         // introduced this variable can be updated accordingly.
@@ -364,6 +374,7 @@ public class SmartQueryPlanner {
             }
             finalQs = QueryHygieneFilter.sanitize(planned, Math.max(1, cap), 0.80);
         }
+        finalQs = preserveCriticalQueryTerms(cleaned, finalQs, cap);
 
         // Ensure SelectedTerms exists for downstream components (e.g.,
         // NeedleProbeEngine).
@@ -464,7 +475,7 @@ public class SmartQueryPlanner {
             }
             planned = QueryHygieneFilter.sanitize(planned, cap, 0.80);
         }
-        return planned;
+        return preserveCriticalQueryTerms(userPrompt, planned, cap);
     }
 
     /**
@@ -493,13 +504,273 @@ public class SmartQueryPlanner {
             }
             planned = QueryHygieneFilter.sanitize(planned, cap, 0.80);
         }
-        return planned;
+        return preserveCriticalQueryTerms(userPrompt, planned, cap);
     }
 
     // ⬅️ [제거] 이 메서드는 QueryHygieneFilter.sanitizeAnchored 내부 로직과 중복되므로 제거합니다.
     // private static String ensureSubjectAnchor(String q, String primary, String
     // alias) { /* ... */ }
     // Added by patch: simple multi-query plan
+
+    private static final Pattern CRITICAL_URL_LITERAL = Pattern.compile("https?://\\S+", Pattern.CASE_INSENSITIVE);
+    private static final Pattern CRITICAL_FILE_LITERAL = Pattern.compile(
+            "(?:[A-Za-z]:\\\\[^\\s<>\"'|?*]+"
+                    + "|(?:\\.{1,2}[\\/]|[\\/]|~[\\/])?[\\p{L}\\p{N}_.-]+(?:[\\/][\\p{L}\\p{N}_.-]+)+"
+                    + "|[\\p{L}\\p{N}_.-]+\\.(?:java|kt|kts|py|js|jsx|ts|tsx|json|xml|yaml|yml|md|gradle|properties|txt|csv|html|css|sql|bat|cmd|ps1|cjs|mjs))",
+            Pattern.UNICODE_CHARACTER_CLASS);
+    private static final Pattern CRITICAL_VERSION_LITERAL = Pattern.compile(
+            "[vV]?\\d+\\.\\d+(?:\\.\\d+){0,2}(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?");
+
+    static List<String> preserveCriticalQueryTerms(String source, List<String> queries, int maxQueries) {
+        int cap = Math.max(1, maxQueries);
+        CriticalQueryTerms critical = CriticalQueryTerms.from(source);
+        List<String> candidates = new ArrayList<>();
+        if (!critical.isEmpty()) {
+            String baseline = critical.baselineQuery(source);
+            if (!baseline.isBlank()) {
+                candidates.add(baseline);
+            }
+        }
+        if (queries != null) {
+            for (String query : queries) {
+                String candidate = stripListDecoration(query);
+                if (!candidate.isBlank()) {
+                    candidates.add(candidate);
+                }
+            }
+        }
+        List<String> repaired = new ArrayList<>();
+        for (String candidate : candidates) {
+            String fixed = critical.repair(candidate);
+            if (!fixed.isBlank()) {
+                repaired.add(fixed);
+            }
+        }
+        return dedupeEquivalentQueries(repaired, cap);
+    }
+
+    static List<String> dedupeEquivalentQueries(List<String> queries, int maxQueries) {
+        int cap = Math.max(1, maxQueries);
+        List<String> out = new ArrayList<>();
+        Set<String> canonicalKeys = new LinkedHashSet<>();
+        Set<String> tokenKeys = new LinkedHashSet<>();
+        if (queries == null) {
+            return out;
+        }
+        for (String query : queries) {
+            String cleaned = normalizeSpaces(stripListDecoration(query));
+            if (cleaned.isBlank()) {
+                continue;
+            }
+            String canonical = canonicalQueryKey(cleaned);
+            String tokenKey = canonicalTokenKey(canonical);
+            if (!canonicalKeys.add(canonical) || !tokenKeys.add(tokenKey)) {
+                continue;
+            }
+            out.add(cleaned);
+            if (out.size() >= cap) {
+                break;
+            }
+        }
+        return out;
+    }
+
+    private static String stripListDecoration(String value) {
+        return normalizeSpaces(value).replaceFirst("^(?:[-*•·]|\\d+[.:)])\\s+", "").trim();
+    }
+
+    private static String normalizeSpaces(String value) {
+        return Objects.toString(value, "").replaceAll("\\s+", " ").trim();
+    }
+
+    private static String canonicalQueryKey(String value) {
+        String canonical = normalizeSpaces(value).toLowerCase(Locale.ROOT)
+                .replaceAll("[\"'“”‘’`]", "")
+                .replaceAll("\\s*([,;:])\\s*", "$1")
+                .replaceAll("[.!?]+$", "");
+        return normalizeSpaces(canonical);
+    }
+
+    private static String canonicalTokenKey(String canonical) {
+        return Arrays.stream(canonical.split(" "))
+                .map(SmartQueryPlanner::stripEdgePunctuation)
+                .filter(token -> !token.isBlank())
+                .distinct()
+                .sorted()
+                .collect(Collectors.joining("\u0001"));
+    }
+
+    private static String stripEdgePunctuation(String token) {
+        int start = 0;
+        int end = token.length();
+        while (start < end && isEdgePunctuation(token.charAt(start))) {
+            start++;
+        }
+        while (end > start && isEdgePunctuation(token.charAt(end - 1))) {
+            end--;
+        }
+        return token.substring(start, end);
+    }
+
+    private static boolean isEdgePunctuation(char ch) {
+        return !Character.isLetterOrDigit(ch) && ch != '+' && ch != '#';
+    }
+
+    private static final class CriticalQueryTerms {
+        private final List<RequiredTerm> terms;
+        private final List<String> entities;
+        private final List<String> axes;
+        private final String condition;
+        private final boolean comparison;
+
+        private CriticalQueryTerms(List<RequiredTerm> terms, List<String> entities, List<String> axes,
+                String condition, boolean comparison) {
+            this.terms = List.copyOf(terms);
+            this.entities = List.copyOf(entities);
+            this.axes = List.copyOf(axes);
+            this.condition = Objects.toString(condition, "");
+            this.comparison = comparison;
+        }
+
+        static CriticalQueryTerms from(String source) {
+            String text = normalizeSpaces(source);
+            if (text.isBlank()) {
+                return new CriticalQueryTerms(List.of(), List.of(), List.of(), "", false);
+            }
+            LinkedHashMap<String, RequiredTerm> terms = new LinkedHashMap<>();
+            QueryIntentSignals.IntentSignalResult signals = QueryIntentSignals.analyze(text);
+            addTerm(terms, signals.conditionQualifier(), false);
+            for (String entity : signals.entities()) {
+                addTerm(terms, entity, false);
+            }
+            addKoEnAliases(text, signals.entities(), terms);
+            KoreanQueryNormalizer.NormalizedQuery normalized = KoreanQueryNormalizer.normalize(text);
+            for (String span : normalized.protectedSpans().values()) {
+                if (isProtectedSpecialLiteral(span)) {
+                    addTerm(terms, span, true);
+                }
+            }
+            return new CriticalQueryTerms(new ArrayList<>(terms.values()), signals.entities(),
+                    signals.comparisonAxes(), signals.conditionQualifier(), signals.comparisonDetected());
+        }
+
+        boolean isEmpty() {
+            return terms.isEmpty();
+        }
+
+        String repair(String query) {
+            String fixed = normalizeSpaces(query);
+            for (RequiredTerm term : terms) {
+                if (!contains(fixed, term)) {
+                    fixed = fixed.isBlank() ? term.text() : fixed + " " + term.text();
+                }
+            }
+            return normalizeSpaces(fixed);
+        }
+
+        String baselineQuery(String source) {
+            LinkedHashSet<String> parts = new LinkedHashSet<>();
+            if (!condition.isBlank()) {
+                parts.add(condition);
+            }
+            if (comparison && entities.size() >= 2) {
+                parts.addAll(entities);
+                if (!axes.isEmpty()) {
+                    parts.addAll(axes);
+                } else {
+                    boolean asciiOnly = Objects.toString(source, "").chars()
+                            .filter(Character::isLetter)
+                            .noneMatch(ch -> Character.UnicodeScript.of(ch) == Character.UnicodeScript.HANGUL);
+                    parts.add(asciiOnly ? "comparison" : "비교");
+                }
+            } else {
+                String base = normalizeSpaces(source).replaceAll("[.!?]+$", "");
+                if (!base.isBlank()) {
+                    parts.add(base);
+                }
+            }
+            String joined = String.join(" ", parts);
+            for (RequiredTerm term : terms) {
+                if (!contains(joined, term)) {
+                    parts.add(term.text());
+                    joined = String.join(" ", parts);
+                }
+            }
+            return normalizeSpaces(String.join(" ", parts));
+        }
+
+        private static boolean contains(String query, RequiredTerm term) {
+            String haystack = normalizeSpaces(query);
+            String needle = normalizeSpaces(term.text());
+            if (!term.caseSensitive()) {
+                haystack = haystack.toLowerCase(Locale.ROOT);
+                needle = needle.toLowerCase(Locale.ROOT);
+            }
+            return haystack.contains(needle);
+        }
+
+        private static void addTerm(LinkedHashMap<String, RequiredTerm> target, String value, boolean caseSensitive) {
+            String text = normalizeSpaces(value);
+            if (text.isBlank()) {
+                return;
+            }
+            String key = text.toLowerCase(Locale.ROOT);
+            RequiredTerm existing = target.get(key);
+            if (existing == null) {
+                target.put(key, new RequiredTerm(text, caseSensitive));
+            } else if (caseSensitive && !existing.caseSensitive()) {
+                target.put(key, new RequiredTerm(existing.text(), true));
+            }
+        }
+
+        private static void addKoEnAliases(String source, List<String> entities,
+                LinkedHashMap<String, RequiredTerm> target) {
+            for (String entity : entities) {
+                String name = normalizeSpaces(entity);
+                if (name.isBlank()) {
+                    continue;
+                }
+                Matcher alias = Pattern.compile("(?<![\\p{L}\\p{N}_])" + Pattern.quote(name)
+                                + "\\h*\\((?<alias>[^()]{1,80})\\)")
+                        .matcher(source);
+                while (alias.find()) {
+                    String value = normalizeSpaces(alias.group("alias"));
+                    if (isKoEnPair(name, value)) {
+                        addTerm(target, name, false);
+                        addTerm(target, value, false);
+                    }
+                }
+            }
+        }
+
+        private static boolean isKoEnPair(String left, String right) {
+            boolean leftKo = containsHangul(left);
+            boolean rightKo = containsHangul(right);
+            boolean leftLatin = containsLatin(left);
+            boolean rightLatin = containsLatin(right);
+            return (leftKo && rightLatin && !rightKo) || (leftLatin && rightKo && !rightLatin);
+        }
+
+        private static boolean containsHangul(String value) {
+            return value != null && value.chars()
+                    .anyMatch(ch -> Character.UnicodeScript.of(ch) == Character.UnicodeScript.HANGUL);
+        }
+
+        private static boolean containsLatin(String value) {
+            return value != null && value.chars()
+                    .anyMatch(ch -> Character.UnicodeScript.of(ch) == Character.UnicodeScript.LATIN);
+        }
+
+        private static boolean isProtectedSpecialLiteral(String value) {
+            String text = normalizeSpaces(value);
+            return CRITICAL_URL_LITERAL.matcher(text).matches()
+                    || CRITICAL_FILE_LITERAL.matcher(text).matches()
+                    || CRITICAL_VERSION_LITERAL.matcher(text).matches();
+        }
+
+        private record RequiredTerm(String text, boolean caseSensitive) {
+        }
+    }
 
     private static int safeSize(List<String> values) {
         return values == null ? 0 : values.size();

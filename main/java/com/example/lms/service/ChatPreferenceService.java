@@ -10,13 +10,19 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.*;
+import java.util.regex.Pattern;
 
 /** Sparse, owner-scoped chat defaults in the existing profile document. Reads never create rows. */
 @Service
 public class ChatPreferenceService {
+    private static final Pattern OWNER_MEMORY_COMMAND = Pattern.compile(
+            "(?iu)^(기억해|기억 불러와|기억 지워|remember|recall|forget)\\h*[:：]\\h*"
+                    + "([\\p{L}\\p{N}][\\p{L}\\p{N} _-]{0,39})(?:\\h*=\\h*([\\p{L}\\p{N} .,_-]{1,160}))?$");
+    private static final String OWNER_MEMORY = "chatOwnerMemory";
+    private static final int OWNER_MEMORY_LIMIT = 20;
     public static final Set<String> KEYS = Set.of("model", "modelSelectionMode", "executionMode", "temperature", "topP",
             "frequencyPenalty", "presencePenalty", "maxTokens", "useRag", "useWebSearch", "googleSearchRescueEnabled", "searchMode", "ragAnswerPolicy",
-            "customInstructions", "responseTone", "responseLength", "responseLanguage", "memoryMode", "chatTraceEnabled");
+            "customInstructions", "responseTone", "responseLength", "responseLanguage", "memoryMode", "chatTraceEnabled", "alwaysSearchNaverBrave");
     public record State(Map<String, Object> overrides, long revision, String hash) {}
     public static final class Conflict extends RuntimeException {
         public Conflict() { super("revision_conflict"); }
@@ -42,6 +48,47 @@ public class ChatPreferenceService {
     }
     public State read(String owner) {
         return transaction(true).execute(status -> state(document(row(owner, false))));
+    }
+
+    /** Explicit user-authored notes are scoped to the same server owner as chat preferences. */
+    public Optional<String> ownerMemoryCommand(String owner, String query, boolean effectiveFull) {
+        var command = OWNER_MEMORY_COMMAND.matcher(query.strip());
+        if (!command.matches()) return Optional.empty();
+        String operation = command.group(1).toLowerCase(Locale.ROOT);
+        boolean save = "기억해".equals(operation) || "remember".equals(operation);
+        boolean erase = "기억 지워".equals(operation) || "forget".equals(operation);
+        String label = command.group(2).strip().toLowerCase(Locale.ROOT);
+        String value = command.group(3) == null ? "" : command.group(3).strip();
+        if ((save && value.isEmpty()) || (!save && command.group(3) != null)) return Optional.empty();
+        if (save && value.matches("(?i)^(?:sk-|gsk_|ghp_|AIza|eyJ)[A-Za-z0-9_-]{12,}$"))
+            return Optional.of("인증 정보는 기억에 저장할 수 없습니다.");
+        if (owner == null) return Optional.of("이 브라우저의 기억 설정을 확인할 수 없습니다.");
+        var answer = transaction(!save && !erase).execute(status -> {
+            var profile = row(owner, save || erase);
+            var document = document(profile);
+            if (!erase && (!effectiveFull || !"full".equals(state(document).overrides().get("memoryMode"))))
+                return "설정에서 ‘검증된 기억 저장 및 사용’을 켜 주세요.";
+            var stored = document.get(OWNER_MEMORY) instanceof Map<?, ?> entries ? entries : Map.of();
+            Object previous = stored.get(label);
+            if (!save && !erase)
+                return previous instanceof String note ? note : "이 이름으로 저장된 기억이 없습니다.";
+            if (erase && previous == null) return "이 이름으로 저장된 기억이 없습니다.";
+            if (save && previous == null && stored.size() >= OWNER_MEMORY_LIMIT)
+                return "기억 20개를 저장했습니다. 새 기억을 저장하려면 먼저 하나를 지워 주세요.";
+            var notes = new LinkedHashMap<Object, Object>(stored);
+            if (save) notes.put(label, value);
+            else notes.remove(label);
+            document.put(OWNER_MEMORY, notes);
+            profile.setProfileMeta(encode(document));
+            entityManager.flush();
+            return save ? "기억을 저장했습니다." : "저장된 기억을 지웠습니다.";
+        });
+        return Optional.ofNullable(answer);
+    }
+
+    private String encode(Map<String, Object> document) {
+        try { return mapper.writeValueAsString(document); }
+        catch (Exception invalid) { throw new IllegalStateException("preferences_encode_failed"); }
     }
     @SuppressWarnings("unchecked")
     private Map<String, Object> document(UserPreferenceProfile row) {
@@ -75,9 +122,7 @@ public class ChatPreferenceService {
                 next.putAll(valid); removed.forEach(next::remove);
                 validate(next); // Combined sparse values must be valid before the update commits.
                 document.put("chatDefaults", Map.of("schemaVersion", 1, "revision", Math.addExact(revision, 1), "overrides", next));
-                String json;
-                try { json = mapper.writeValueAsString(document); }
-                catch (Exception invalid) { throw new IllegalStateException("preferences_encode_failed"); }
+                String json = encode(document);
                 if (row == null) {
                     row = new UserPreferenceProfile(); row.setOwnerKey(owner);
                     row.setProfileMeta(json); entityManager.persist(row);
@@ -112,7 +157,7 @@ public class ChatPreferenceService {
                 case "responseLength" -> valid = Set.of("brief", "standard", "deep").contains(value);
                 case "responseLanguage" -> valid = Set.of("auto", "ko", "en").contains(value);
                 case "memoryMode" -> valid = Set.of("hybrid", "ephemeral", "full").contains(value);
-                case "useRag", "useWebSearch", "googleSearchRescueEnabled", "chatTraceEnabled" -> valid = value instanceof Boolean;
+                case "useRag", "useWebSearch", "googleSearchRescueEnabled", "chatTraceEnabled", "alwaysSearchNaverBrave" -> valid = value instanceof Boolean;
                 default -> {
                     if (value instanceof Number number && Double.isFinite(number.doubleValue())) {
                         double v = number.doubleValue();

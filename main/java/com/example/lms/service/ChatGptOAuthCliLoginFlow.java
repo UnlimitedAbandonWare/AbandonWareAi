@@ -1,7 +1,7 @@
 package com.example.lms.service;
 
 import java.io.IOException;
-import java.nio.channels.*;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.security.*;
@@ -30,12 +30,13 @@ public final class ChatGptOAuthCliLoginFlow implements ExistingLoginFlow, AutoCl
         }
         @Override public String toString(){return "ApprovedManagementBinding[redacted]";}
     }
-    public enum Command { LOGIN, STATUS }
+    public enum Command { LOGIN, STATUS, STORE_STAMP }
     private static final String TRUSTED_BOOTSTRAP="import runpy,sys; from pathlib import Path; script=Path(sys.argv[1]); sys.path.insert(0,str(script.parent)); sys.argv=sys.argv[1:]; runpy.run_path(str(script),run_name='__main__')";
     @FunctionalInterface interface Launcher { Process launch(List<String> command) throws IOException; }
     @FunctionalInterface interface StoreBoundary { StoreAccess acquire() throws Exception; }
     interface StoreAccess extends AutoCloseable {
         boolean pendingExists() throws IOException;
+        default boolean credentialsUnchanged() throws IOException { return false; }
         void close() throws IOException;
     }
     private final ReviewedInstallation install;
@@ -86,6 +87,20 @@ public final class ChatGptOAuthCliLoginFlow implements ExistingLoginFlow, AutoCl
     @Override public Map<String,Object> connectionStatus(Caller caller) {
         return canManage(caller)?metadata.read():ChatGptOAuthConnectionStatus.unknown();
     }
+    @Override public synchronized Reason launchReadiness(Map<String,Object> status) {
+        if (closed) return Reason.BRIDGE_UNAVAILABLE;
+        try {
+            verifyInstallation();
+            if (pendingExists(install.root().resolve(".secrets/chatgpt_oauth_pending.json")))
+                return Reason.PENDING_LOGIN_EXISTS;
+            if (Boolean.FALSE.equals(status.get("loginValidationAvailable")))
+                return Reason.LOGIN_DEPENDENCY_UNAVAILABLE;
+            return Boolean.TRUE.equals(status.get("loginValidationAvailable"))
+                    ? Reason.NONE : Reason.INSTALLATION_UNVERIFIED;
+        } catch (Exception unavailable) {
+            return Reason.INSTALLATION_UNVERIFIED;
+        }
+    }
     public static boolean storeMatches(Path root,Path credentials,Path catalog) {
         if(root==null||credentials==null||catalog==null)return false;
         Path fixed=root.toAbsolutePath().normalize();
@@ -95,12 +110,16 @@ public final class ChatGptOAuthCliLoginFlow implements ExistingLoginFlow, AutoCl
     public static List<String> fixedCommand(ReviewedInstallation install,Command command) {
         List<String> result=new ArrayList<>(List.of(install.python().toString(),"-I","-u","-c",TRUSTED_BOOTSTRAP,
                 install.root().resolve("scripts/chatgpt_oauth_flow.py").toString(),"--root",install.root().toString()));
-        result.addAll(command==Command.LOGIN?List.of("login","--port","1455","--wait","240"):List.of("status","--json"));
+        result.addAll(switch (command) {
+            case LOGIN -> List.of("login", "--port", "1455", "--wait", "240", "--sync-models", "--managed");
+            case STATUS -> List.of("status", "--json");
+            case STORE_STAMP -> List.of("store-stamp");
+        });
         return List.copyOf(result);
     }
     private static boolean same(String a,String b){return MessageDigest.isEqual(a.getBytes(java.nio.charset.StandardCharsets.US_ASCII),b.getBytes(java.nio.charset.StandardCharsets.US_ASCII));}
     @Override public synchronized Handle start(Caller caller,String operationId) throws Exception {
-        if(closed||!canManage(caller)||!caller.serverDesktop())throw unavailable();
+        if(closed||!canManage(caller)||!caller.canControlServerRunner())throw unavailable();
         try {if(!UUID.fromString(operationId).toString().equals(operationId))throw unavailable();}
         catch(RuntimeException invalid){throw unavailable();}
         if(active!=null&&!active.released)throw unavailable();
@@ -117,7 +136,7 @@ public final class ChatGptOAuthCliLoginFlow implements ExistingLoginFlow, AutoCl
     }
     private StoreAccess acquireStore() throws Exception {
         verifyInstallation();
-        return Lease.acquire(install.root().resolve(".secrets/chatgpt_oauth_refresh.lock"));
+        return new StoreObservation(install.root().resolve(".secrets"), readStoreStamp());
     }
     private void verifyInstallation() throws Exception {
         if(!System.getProperty("os.name","").startsWith("Windows"))throw unavailable();
@@ -152,20 +171,30 @@ public final class ChatGptOAuthCliLoginFlow implements ExistingLoginFlow, AutoCl
         try {process.getOutputStream().close();}catch(IOException ignored) { /* never send stdin */ }
         return process;
     }
-    private static final class Lease implements StoreAccess {
-        final FileChannel channel;final FileLock lock;
-        final Path pending;
-        private Lease(FileChannel channel,FileLock lock,Path pending){this.channel=channel;this.lock=lock;this.pending=pending;}
-        static Lease acquire(Path path) throws Exception {
-            FileChannel channel=FileChannel.open(path,StandardOpenOption.CREATE,StandardOpenOption.READ,
-                    StandardOpenOption.WRITE,LinkOption.NOFOLLOW_LINKS);
-            try {
-                plain(path,false);FileLock lock=channel.tryLock(0,1,false);
-                if(lock==null)throw unavailable();return new Lease(channel,lock,path.resolveSibling("chatgpt_oauth_pending.json"));
-            }catch(Exception failure){channel.close();throw unavailable();}
+    private String readStoreStamp() throws Exception {
+        var result = ChatGptOAuthConnectionStatus.runBounded(fixedCommand(install, Command.STORE_STAMP), install.root());
+        String stamp = new String(result.output(), StandardCharsets.US_ASCII).strip();
+        if (result.exitCode() != 0 || !stamp.matches("missing|v1:[0-9a-f]{64}")) throw unavailable();
+        return stamp;
+    }
+    /** Use the same file identity as the guarded Python writer. Java's Windows fileKey can be null. */
+    private final class StoreObservation implements StoreAccess {
+        private final Path pending;
+        private final String before;
+        StoreObservation(Path directory, String before) {
+            pending = directory.resolve("chatgpt_oauth_pending.json");
+            this.before = before;
         }
-        public boolean pendingExists() throws IOException {return ChatGptOAuthCliLoginFlow.pendingExists(pending);}
-        public void close() throws IOException {try{if(lock.isValid())lock.release();}finally{channel.close();}}
+        public boolean pendingExists() throws IOException { return ChatGptOAuthCliLoginFlow.pendingExists(pending); }
+        public boolean credentialsUnchanged() throws IOException {
+            try {
+                verifyInstallation();
+                return before.equals(readStoreStamp());
+            } catch (Exception unobserved) {
+                throw new IOException("credential_file_identity_unavailable");
+            }
+        }
+        public void close() {}
     }
     private final class OwnedHandle implements Handle {
         final Process process;final StoreAccess lease;
@@ -181,22 +210,43 @@ public final class ChatGptOAuthCliLoginFlow implements ExistingLoginFlow, AutoCl
             // Exit0 is proof only for the pinned existing CLI: save+pending clear precede return0.
             // Never inspect a credential, authorize URL, raw stdout, or callback response.
             if(lease.pendingExists())throw unavailable();
-            terminal=process.exitValue()==0?new Progress(Phase.CREDENTIALS_STORED,Reason.NONE)
-                    :new Progress(Phase.FAILED,Reason.LOGIN_FAILED);
+            terminal = switch (process.exitValue()) {
+                case 0 -> new Progress(Phase.CREDENTIALS_STORED, Reason.NONE);
+                case 6 -> new Progress(Phase.FAILED, Reason.BROWSER_OPEN_FAILED);
+                case 7 -> new Progress(Phase.FAILED, Reason.LOGIN_DEPENDENCY_UNAVAILABLE);
+                case 8 -> new Progress(Phase.FAILED, Reason.CALLBACK_PORT_UNAVAILABLE);
+                case 9 -> new Progress(Phase.TIMED_OUT, Reason.TIMED_OUT);
+                default -> new Progress(Phase.FAILED, Reason.LOGIN_FAILED);
+            };
             release();return terminal;
+        }
+        @Override public synchronized boolean confirmedStopped() {
+            if (process.isAlive()) return false;
+            if (!released) {
+                try { release(); } catch (IOException ignored) { /* liveness is already proven */ }
+            }
+            return true;
         }
         @Override public synchronized boolean cancel() {
             if(terminal!=null)return terminal.phase()!=Phase.CREDENTIALS_STORED;
             // A successful child may have stored credentials already; never claim cancellation undid it.
-            if(!process.isAlive()&&process.exitValue()==0)return false;
-            cancelled=true;
             try {
-                if(process.isAlive())process.destroyForcibly();
-                if(!process.waitFor(1,TimeUnit.SECONDS)||lease.pendingExists())return false;
-                release();return true;
-            }catch(Exception unknown){return false;}
+                if (!process.isAlive()) return poll().phase() != Phase.CREDENTIALS_STORED;
+                process.destroyForcibly();
+                if (!process.waitFor(1, TimeUnit.SECONDS) || process.exitValue() == 0 || lease.pendingExists()
+                        || !lease.credentialsUnchanged()) return false;
+                cancelled = true;
+                release();
+                return true;
+            } catch (Exception unknown) {
+                return false;
+            }
         }
-        synchronized void expire(){expired=true;cancel();}
+        synchronized void expire() {
+            if (cancel()) {
+                if (terminal == null) terminal = new Progress(Phase.TIMED_OUT, Reason.TIMED_OUT);
+            } else if (terminal == null) expired = true;
+        }
         private void release() throws IOException {
             if(timer!=null)timer.cancel(false);
             lease.close();released=true;

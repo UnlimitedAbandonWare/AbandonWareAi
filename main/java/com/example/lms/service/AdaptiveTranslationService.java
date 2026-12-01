@@ -50,6 +50,8 @@ public class AdaptiveTranslationService {
     private final MemoryRepository         memoryRepo;
     private final SampleRepository         sampleRepo;
     private final GeminiClient             gemini;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.example.lms.llm.ChatGptOAuthRegistration chatGptOAuth;
     private final QualityMetricService qualityMetric;
     private final TextSimilarityUtil       similarityUtil;
 
@@ -103,7 +105,29 @@ public class AdaptiveTranslationService {
 
     /* ═══════════════════ PUBLIC ENTRY ═══════════════════ */
     public Mono<String> translate(String srcText, String srcLang, String tgtLang) {
+        return translate(srcText, srcLang, tgtLang, text -> fallbackTranslate(text, srcLang, tgtLang));
+    }
 
+    public Mono<String> translatePublicChat(String srcText, String srcLang, String tgtLang,
+            String verifiedOwnerHash, String requestedModel) {
+        return translate(srcText, srcLang, tgtLang, text -> Mono.fromCallable(() -> {
+            com.example.lms.llm.RequestedModelSelection.begin(null, verifiedOwnerHash);
+            try {
+                if (chatGptOAuth == null)
+                    throw com.example.lms.llm.ChatGptOAuthRegistration.unavailable("chatgpt_oauth_not_configured");
+                String prompt = "Translate from " + srcLang + " to " + tgtLang
+                        + ". Return only the translation.\n\n" + text;
+                return new TranslationOutcome(
+                        chatGptOAuth.chatText(requestedModel, prompt, 12_000L, "adaptive_translation"),
+                        TranslationRoute.OAUTH, 0.0);
+            } finally {
+                com.example.lms.search.TraceStore.clear();
+            }
+        }).subscribeOn(Schedulers.boundedElastic()));
+    }
+
+    private Mono<String> translate(String srcText, String srcLang, String tgtLang,
+            java.util.function.Function<String, Mono<TranslationOutcome>> inference) {
         /* 1 ─ PRE-RULE */
         String pre = ruleEngine.apply(srcText, srcLang, RulePhase.PRE);
         String hash = HashUtil.sha256(pre);
@@ -114,7 +138,7 @@ public class AdaptiveTranslationService {
                 .flatMap(opt ->
                         opt.filter(bandit::decideWithBoltzmann)
                                 .map(this::useMemory)
-                                .orElseGet(() -> fallbackTranslate(pre, srcLang, tgtLang))
+                                .orElseGet(() -> inference.apply(pre))
                 )
 
                 /* 3 ─ POST-RULE + 보상 기록 + 샘플 저장 */
@@ -197,7 +221,7 @@ public class AdaptiveTranslationService {
     private void recordReward(TranslationRoute route) {
         double reward = switch (route) {
             case MEMORY  -> 1.0;
-            case GEMINI  -> 0.6;
+            case GEMINI, OAUTH -> 0.6;
             default      -> 0.5; // FAILED 등
         };
         metrics.trackReward(reward);

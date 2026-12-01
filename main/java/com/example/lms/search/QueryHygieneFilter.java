@@ -1,18 +1,25 @@
 package com.example.lms.search;
 
+import com.example.lms.nlp.KoreanQueryNormalizer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 public final class QueryHygieneFilter {
     private static final Pattern NON_WORD = Pattern.compile("[^\\p{IsHangul}\\p{L}\\p{Nd}]+");
+    private static final Pattern WORD_SPAN = Pattern.compile("[\\p{L}\\h]+");
+    private static final int MAX_QUERY_LENGTH = 128;
 
     private QueryHygieneFilter() {
     }
@@ -28,11 +35,12 @@ public final class QueryHygieneFilter {
             if (value == null) {
                 continue;
             }
-            String query = shorten(value.trim());
+            KoreanQueryNormalizer.NormalizedQuery normalized = KoreanQueryNormalizer.normalize(value);
+            String query = shortenPreservingProtectedSpans(normalized.normalized(), normalized.protectedSpans());
             if (query.isEmpty()) {
                 continue;
             }
-            Set<String> current = tokens(query);
+            Set<String> current = tokens(query, normalized.protectedSpans());
             boolean duplicate = keptTokens.stream().anyMatch(existing -> jaccard(existing, current) >= jaccardThreshold);
             if (!duplicate) {
                 kept.add(query);
@@ -82,18 +90,94 @@ public final class QueryHygieneFilter {
         return sanitize(anchored, max, jaccardThreshold);
     }
 
-    private static String shorten(String value) {
-        return value.length() > 128 ? value.substring(0, 128) : value;
+    private static String shortenPreservingProtectedSpans(String value, Map<String, String> protectedSpans) {
+        if (value.length() <= MAX_QUERY_LENGTH) {
+            return value;
+        }
+        int end = MAX_QUERY_LENGTH;
+        boolean expanded;
+        do {
+            expanded = false;
+            for (String span : new LinkedHashSet<>(protectedSpans.values())) {
+                if (span == null || span.isEmpty()) {
+                    continue;
+                }
+                Matcher matches = protectedSpanMatcher(value, span);
+                while (matches.find()) {
+                    if (matches.start() < end && matches.end() > end) {
+                        end = matches.end();
+                        expanded = true;
+                    }
+                }
+            }
+        } while (expanded && end < value.length());
+        return value.substring(0, Math.min(end, value.length()));
     }
 
-    private static Set<String> tokens(String value) {
-        String cleaned = NON_WORD.matcher(value.toLowerCase(Locale.ROOT)).replaceAll(" ").trim();
+    private static Set<String> tokens(String value, Map<String, String> protectedSpans) {
+        MaskedText masked = maskProtectedSpans(value, protectedSpans);
+        String cleaned = NON_WORD.matcher(masked.text().toLowerCase(Locale.ROOT)).replaceAll(" ").trim();
         if (cleaned.isEmpty()) {
             return Set.of();
         }
         return Arrays.stream(cleaned.split("\\s+"))
                 .filter(token -> !token.isBlank())
                 .collect(Collectors.toCollection(LinkedHashSet::new));
+    }
+
+    static MaskedText maskProtectedSpans(String text, Map<String, String> protectedSpans) {
+        if (text == null || text.isEmpty() || protectedSpans == null || protectedSpans.isEmpty()) {
+            return new MaskedText(text, Map.of());
+        }
+        StringBuilder masked = new StringBuilder(text.length());
+        LinkedHashMap<String, String> tokensBySpan = new LinkedHashMap<>();
+        LinkedHashMap<String, String> tokensByPlaceholder = new LinkedHashMap<>();
+        int cursor = 0;
+        for (String span : protectedSpans.values()) {
+            if (span == null || span.isEmpty()) {
+                continue;
+            }
+            Matcher match = protectedSpanMatcher(text, span);
+            if (!match.find(cursor)) {
+                continue;
+            }
+            masked.append(text, cursor, match.start());
+            String token = tokensBySpan.computeIfAbsent(span, QueryHygieneFilter::stableProtectedToken);
+            masked.append(token);
+            tokensByPlaceholder.putIfAbsent(token, span);
+            cursor = match.end();
+        }
+        masked.append(text, cursor, text.length());
+        return new MaskedText(masked.toString(), tokensByPlaceholder);
+    }
+
+    static Matcher protectedSpanMatcher(String text, String span) {
+        String literal = Pattern.quote(span);
+        // Structured literals can be followed immediately by Korean particles.
+        if (WORD_SPAN.matcher(span).matches()) {
+            literal = "(?<![\\p{L}\\p{N}])" + literal + "(?![\\p{L}\\p{N}])";
+        }
+        return Pattern.compile(literal).matcher(text);
+    }
+
+    static String restoreProtectedSpans(String text, Map<String, String> tokensByPlaceholder) {
+        if (text == null || text.isEmpty() || tokensByPlaceholder == null || tokensByPlaceholder.isEmpty()) {
+            return text;
+        }
+        String restored = text;
+        for (Map.Entry<String, String> entry : tokensByPlaceholder.entrySet()) {
+            restored = restored.replace(entry.getKey(), entry.getValue());
+        }
+        return restored;
+    }
+
+    private static String stableProtectedToken(String value) {
+        long hash = 0xcbf29ce484222325L;
+        for (byte b : value.getBytes(StandardCharsets.UTF_8)) {
+            hash ^= b & 0xff;
+            hash *= 0x100000001b3L;
+        }
+        return "kqnp" + Long.toHexString(hash) + "x";
     }
 
     private static double jaccard(Set<String> left, Set<String> right) {
@@ -108,5 +192,25 @@ public final class QueryHygieneFilter {
         Set<String> union = new HashSet<>(left);
         union.addAll(right);
         return union.isEmpty() ? 0.0d : (double) intersection.size() / union.size();
+    }
+
+    static final class MaskedText {
+        private final String text;
+        private final Map<String, String> tokensByPlaceholder;
+
+        MaskedText(String text, Map<String, String> tokensByPlaceholder) {
+            this.text = text;
+            this.tokensByPlaceholder = tokensByPlaceholder == null
+                    ? Map.of()
+                    : java.util.Collections.unmodifiableMap(new LinkedHashMap<>(tokensByPlaceholder));
+        }
+
+        String text() {
+            return text;
+        }
+
+        Map<String, String> tokensByPlaceholder() {
+            return tokensByPlaceholder;
+        }
     }
 }

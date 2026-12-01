@@ -1,5 +1,6 @@
 package com.example.lms.search.policy;
 
+import com.example.lms.nlp.QueryIntentSignals;
 import com.example.lms.trace.SafeRedactor;
 
 import java.util.ArrayList;
@@ -8,6 +9,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Provider-safe query variant planner.
@@ -16,6 +19,10 @@ import java.util.Set;
  * counts/reason for redacted telemetry only.
  */
 public final class AdaptiveSearchQueryVariants {
+
+    private static final String DISABLED = "disabled";
+    private static final Pattern FENCE_OR_WHITESPACE = Pattern.compile(
+            "(?s:(```.*?(?:```|\\z)|~~~.*?(?:~~~|\\z)))|[\\p{Cntrl}\\s]+");
 
     public enum Provider {
         NAVER,
@@ -145,6 +152,9 @@ public final class AdaptiveSearchQueryVariants {
             if (q.endsWith(GrokPromotionDiscovery.VERIFICATION_SUFFIX)) {
                 return "verification:promotion_terms";
             }
+            if (q.endsWith(" 비교") || q.endsWith(" comparison")) {
+                return "verification:comparison_entities";
+            }
             if (q.endsWith(" implementation examples")) {
                 return "verification:implementation_examples";
             }
@@ -192,58 +202,121 @@ public final class AdaptiveSearchQueryVariants {
         long budgetMs = maxOverall > 0 ? Math.min(remaining, maxOverall) : Math.max(0L, remaining);
         long floorMs = Math.max(1L, o.perCallFloorMs());
 
+        int queryLimit = o.enabled()
+                ? (int) Math.min(maxQueries, Math.max(1L, budgetMs / floorMs))
+                : Integer.MAX_VALUE;
+
         String original = compact(originalQuery);
+        QueryIntentSignals.IntentSignalResult intentSignals = analyzeIntentSignals(original);
+        boolean comparisonIntent = intentSignals != null && intentSignals.comparisonDetected();
+        boolean recencyIntent = intentSignals != null && intentSignals.hasRecencyCue();
+        boolean conditionalIntent = intentSignals != null
+                && intentSignals.conditionQualifier() != null
+                && !intentSignals.conditionQualifier().isBlank();
+        boolean negatedComparison = intentSignals != null
+                && intentSignals.hasNegationOrException()
+                && !intentSignals.comparisonDetected()
+                && mentionsComparison(original);
+        boolean specialOnlyInput = intentSignals != null
+                && intentSignals.hasSpecialInput()
+                && !comparisonIntent
+                && !recencyIntent
+                && !conditionalIntent;
+        boolean recoveryRequested = o.providerEmpty() || o.afterFilterStarved() || o.recallMode();
         boolean promotionDiscovery = GrokPromotionDiscovery.matches(original);
         LinkedHashMap<String, String> out = new LinkedHashMap<>();
-        if (o.enabled() && promotionDiscovery) {
+        if (o.enabled() && (promotionDiscovery || comparisonIntent || recencyIntent || conditionalIntent
+                || negatedComparison || specialOnlyInput)) {
             // Keep plan/platform/account constraints even when rewrites fill the cap.
             add(out, original);
         }
-        addAll(out, baseCandidates);
-        add(out, original);
+        addAll(out, baseCandidates, queryLimit);
+        if (out.size() < queryLimit) {
+            add(out, original);
+        }
 
         if (out.isEmpty()) {
             return plan(List.of(), "blank", 0, 0, budgetMs, floorMs, false, SearchPolicyMode.OFF);
         }
         if (!o.enabled()) {
-            return plan(List.copyOf(out.values()), "disabled", 0, 0, budgetMs, floorMs, false, SearchPolicyMode.OFF);
+            return plan(List.copyOf(out.values()), DISABLED, 0, 0, budgetMs, floorMs, false, SearchPolicyMode.OFF);
         }
-        if (maxQueries <= 1 || budgetMs < floorMs * 2) {
-            return plan(capped(out, 1), "budget", 0, 0, budgetMs, floorMs, true, SearchPolicyMode.PRECISION);
+        if (queryLimit == 1) {
+            long perCallMs = budgetMs > 0 ? Math.min(floorMs, budgetMs) : floorMs;
+            return plan(capped(out, queryLimit), "budget", 0, 0, budgetMs, perCallMs, true, SearchPolicyMode.PRECISION);
+        }
+        if (specialOnlyInput && !recoveryRequested) {
+            List<String> queries = capped(out, queryLimit);
+            return plan(queries, "special-input", 0, 0, budgetMs,
+                    boundedPerCallMs(budgetMs, floorMs, queries.size()), true, SearchPolicyMode.PRECISION);
+        }
+        if (negatedComparison && !recoveryRequested) {
+            List<String> queries = capped(out, queryLimit);
+            return plan(queries, "negated-comparison", 0, 0, budgetMs,
+                    boundedPerCallMs(budgetMs, floorMs, queries.size()), true, SearchPolicyMode.PRECISION);
         }
 
         if (promotionDiscovery) {
             // A successful list-price result is not exhaustive account-offer evidence.
             // Reserve bounded discovery and verification slots before generic slices.
-            int affordableQueries = (int) Math.min(maxQueries, budgetMs / floorMs);
             LinkedHashMap<String, String> promotion = new LinkedHashMap<>();
             add(promotion, original);
             add(promotion, original + GrokPromotionDiscovery.DISCOVERY_SUFFIX);
-            if (affordableQueries >= 3) {
+            if (queryLimit >= 3) {
                 add(promotion, original + GrokPromotionDiscovery.VERIFICATION_SUFFIX);
             }
-            List<String> queries = capped(promotion, affordableQueries);
+            List<String> queries = capped(promotion, queryLimit);
             String reason = "promotion-discovery:" + triggerReason(o, false);
             return plan(queries, reason, 0, queries.size() - 1, budgetMs,
                     budgetMs / queries.size(), true, SearchPolicyMode.BALANCED);
         }
 
-        List<String> slices = QuerySlicer.slice(original, 2, 1, Math.max(1, maxQueries - out.size()));
-        boolean compound = isCompound(original, slices);
+        List<String> slices = QuerySlicer.slice(original, 2, 1, Math.max(1, queryLimit - out.size()));
+        boolean structuralCompound = isCompound(original, slices);
+        boolean signalCompound = intentSignals != null && intentSignals.compound();
+        boolean compound = structuralCompound || signalCompound;
         String trigger = triggerReason(o, compound);
-        SearchPolicyMode mode = o.providerEmpty() || o.afterFilterStarved() || o.recallMode()
-                ? SearchPolicyMode.RECALL
-                : SearchPolicyMode.BALANCED;
-        if ("base-only".equals(trigger)) {
-            return plan(capped(out, maxQueries), trigger, 0, 0, budgetMs, floorMs, true, SearchPolicyMode.BALANCED);
+        SearchPolicyMode mode;
+        if (specialOnlyInput) {
+            mode = SearchPolicyMode.PRECISION;
+        } else if (recoveryRequested) {
+            mode = SearchPolicyMode.RECALL;
+        } else if (comparisonIntent) {
+            mode = SearchPolicyMode.DISAMBIGUATE;
+        } else if (recencyIntent) {
+            mode = SearchPolicyMode.RECALL;
+        } else {
+            mode = SearchPolicyMode.BALANCED;
+        }
+        if (!recoveryRequested) {
+            if (comparisonIntent) {
+                trigger = conditionalIntent ? "comparative-conditional-query" : "comparative-query";
+            } else if (recencyIntent) {
+                trigger = "recency-query";
+            } else if (conditionalIntent) {
+                trigger = "conditional-query";
+            }
+        }
+        boolean intentDriven = comparisonIntent || recencyIntent || conditionalIntent;
+        boolean broadExpansion = recoveryRequested || structuralCompound || (signalCompound && !comparisonIntent);
+        if ("base-only".equals(trigger) && !intentDriven) {
+            return plan(capped(out, queryLimit), trigger, 0, 0, budgetMs, floorMs, true, SearchPolicyMode.BALANCED);
         }
 
         int expansionCount = 0;
         int beforeReservedLanes = out.size();
-        if ((mode == SearchPolicyMode.RECALL || "compound-query".equals(trigger)) && out.size() < maxQueries) {
+        if (intentDriven && out.size() < queryLimit) {
+            for (String laneVariant : intentAwareLaneVariants(original, intentSignals, mode)) {
+                add(out, laneVariant);
+                if (out.size() >= queryLimit) {
+                    break;
+                }
+            }
+        }
+        if (broadExpansion && out.size() < queryLimit) {
             for (String laneVariant : deterministicLaneVariants(original, mode)) {
                 add(out, laneVariant);
-                if (out.size() >= maxQueries) {
+                if (out.size() >= queryLimit) {
                     break;
                 }
             }
@@ -252,36 +325,123 @@ public final class AdaptiveSearchQueryVariants {
 
         int beforeSlices = out.size();
         for (String slice : slices) {
-            addLooselyDistinct(out, slice);
-            if (out.size() >= maxQueries) {
+            if (out.size() >= queryLimit) {
                 break;
             }
+            addLooselyDistinct(out, slice);
         }
         int sliceCount = Math.max(0, out.size() - beforeSlices);
 
-        if (out.size() < maxQueries) {
+        if (broadExpansion && out.size() < queryLimit) {
             int beforeMoreExpansions = out.size();
             if (mode != SearchPolicyMode.RECALL) {
                 for (String laneVariant : deterministicLaneVariants(original, mode)) {
                     add(out, laneVariant);
-                    if (out.size() >= maxQueries) {
+                    if (out.size() >= queryLimit) {
                         break;
                     }
                 }
             }
-            List<String> expansions = StochasticExpander.expand(original, mode, maxQueries - out.size());
+            List<String> expansions = StochasticExpander.expand(original, mode, queryLimit - out.size());
             for (String expansion : expansions) {
                 addLooselyDistinct(out, expansion);
-                if (out.size() >= maxQueries) {
+                if (out.size() >= queryLimit) {
                     break;
                 }
             }
             expansionCount += Math.max(0, out.size() - beforeMoreExpansions);
         }
-        int queryCount = Math.max(1, Math.min(maxQueries, out.size()));
-        long perCallMs = Math.max(floorMs, budgetMs / Math.max(1, queryCount));
+        List<String> queries = capped(out, queryLimit);
+        long perCallMs = boundedPerCallMs(budgetMs, floorMs, queries.size());
+        return plan(queries, trigger, sliceCount, expansionCount, budgetMs, perCallMs, true, mode);
+    }
 
-        return plan(capped(out, maxQueries), trigger, sliceCount, expansionCount, budgetMs, perCallMs, true, mode);
+    private static long boundedPerCallMs(long budgetMs, long floorMs, int queryCount) {
+        return Math.max(floorMs, budgetMs / Math.max(1, queryCount));
+    }
+
+    private static QueryIntentSignals.IntentSignalResult analyzeIntentSignals(String query) {
+        if (query == null || query.isBlank()) {
+            return null;
+        }
+        try {
+            return QueryIntentSignals.analyze(query);
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static List<String> intentAwareLaneVariants(
+            String query,
+            QueryIntentSignals.IntentSignalResult signals,
+            SearchPolicyMode mode) {
+        if (signals == null || mode == SearchPolicyMode.OFF) {
+            return List.of();
+        }
+        String base = queryStem(query);
+        if (base.isBlank()) {
+            return List.of();
+        }
+        LinkedHashMap<String, String> out = new LinkedHashMap<>();
+        String condition = compact(signals.conditionQualifier());
+        if (signals.comparisonDetected()) {
+            List<String> entities = signals.entities().stream()
+                    .map(AdaptiveSearchQueryVariants::compact)
+                    .filter(entity -> !entity.isBlank())
+                    .distinct()
+                    .toList();
+            if (entities.size() >= 2) {
+                String pair = String.join(" ", entities);
+                String axis = signals.comparisonAxes().stream()
+                        .map(AdaptiveSearchQueryVariants::compact)
+                        .filter(value -> !value.isBlank())
+                        .findFirst()
+                        .orElse("");
+                String core = pair + (axis.isBlank() ? "" : " " + axis);
+                String comparisonSuffix = containsHangul(core) ? " 비교" : " comparison";
+                add(out, withCondition(core + comparisonSuffix, condition));
+                add(out, withCondition(core + " official source", condition));
+            } else {
+                add(out, withCondition(base + " official source", condition));
+            }
+        }
+        if (signals.hasRecencyCue()) {
+            add(out, withCondition(base + " changelog", condition));
+            add(out, withCondition(base + " latest update", condition));
+        } else if (!signals.comparisonDetected() && !condition.isBlank()) {
+            add(out, withCondition(base + " official source", condition));
+        }
+        return List.copyOf(out.values());
+    }
+
+    private static String withCondition(String query, String condition) {
+        String q = compact(query);
+        String c = compact(condition);
+        if (q.isBlank() || c.isBlank() || key(q).contains(key(c))) {
+            return q;
+        }
+        return containsHangul(c) ? c + " " + q : q + " " + c;
+    }
+
+    private static String queryStem(String query) {
+        return compact(query).replaceAll("[\\s.!?。！？]+$", "");
+    }
+
+    private static boolean containsHangul(String value) {
+        String safe = compact(value);
+        return safe.codePoints().anyMatch(cp -> cp >= 0xAC00 && cp <= 0xD7A3);
+    }
+
+    private static boolean mentionsComparison(String query) {
+        String q = key(query);
+        return q.contains("비교")
+                || q.contains("차이")
+                || q.contains("compare")
+                || q.contains("comparing")
+                || q.contains("comparison")
+                || q.contains("versus")
+                || q.contains("difference")
+                || q.matches(".*(?:^|\\s)vs\\.?(?:\\s|$).*");
     }
 
     private static List<String> deterministicLaneVariants(String query, SearchPolicyMode mode) {
@@ -341,7 +501,12 @@ public final class AdaptiveSearchQueryVariants {
                 "release note",
                 "release notes",
                 "latest",
+                "current",
+                "today",
                 "recent",
+                "현재",
+                "오늘",
+                "요즘",
                 "최신",
                 "최근",
                 "업데이트",
@@ -414,14 +579,14 @@ public final class AdaptiveSearchQueryVariants {
 
     private static RewriteTemperatureProfile rewriteTemperatureProfile(SearchPolicyMode mode, boolean enabled) {
         if (!enabled || mode == null || mode == SearchPolicyMode.OFF) {
-            return new RewriteTemperatureProfile("disabled", 0.0d, 0.0d, 0.0d);
+            return new RewriteTemperatureProfile(DISABLED, 0.0d, 0.0d, 0.0d);
         }
         return switch (mode) {
             case PRECISION -> new RewriteTemperatureProfile("conservative", 0.12d, 0.22d, 0.08d);
             case BALANCED -> new RewriteTemperatureProfile("balanced", 0.18d, 0.42d, 0.18d);
             case RECALL -> new RewriteTemperatureProfile("exploratory", 0.22d, 0.68d, 0.30d);
             case DISAMBIGUATE -> new RewriteTemperatureProfile("disambiguate", 0.16d, 0.38d, 0.14d);
-            case OFF -> new RewriteTemperatureProfile("disabled", 0.0d, 0.0d, 0.0d);
+            case OFF -> new RewriteTemperatureProfile(DISABLED, 0.0d, 0.0d, 0.0d);
         };
     }
 
@@ -453,11 +618,14 @@ public final class AdaptiveSearchQueryVariants {
         return tokens.length >= 13;
     }
 
-    private static void addAll(LinkedHashMap<String, String> out, List<String> candidates) {
+    private static void addAll(LinkedHashMap<String, String> out, List<String> candidates, int queryLimit) {
         if (candidates == null) {
             return;
         }
         for (String candidate : candidates) {
+            if (out.size() >= queryLimit) {
+                break;
+            }
             add(out, candidate);
         }
     }
@@ -496,7 +664,14 @@ public final class AdaptiveSearchQueryVariants {
     }
 
     private static String compact(String value) {
-        return Objects.toString(value, "").replaceAll("\\p{Cntrl}", " ").replaceAll("\\s{2,}", " ").trim();
+        String input = Objects.toString(value, "");
+        return FENCE_OR_WHITESPACE.matcher(input).replaceAll(match -> {
+            String fence = match.group(1);
+            if (fence != null) {
+                return Matcher.quoteReplacement(fence);
+            }
+            return match.start() == 0 || match.end() == input.length() ? "" : " ";
+        });
     }
 
     private static String key(String value) {

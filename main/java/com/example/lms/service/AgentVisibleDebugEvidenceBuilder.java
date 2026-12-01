@@ -45,6 +45,10 @@ public final class AgentVisibleDebugEvidenceBuilder {
     };
     private static final Pattern DIRECT_DEBUG_UI_TOKEN_PATTERN =
             Pattern.compile("(?<![\\p{L}\\p{N}_])ui(?![\\p{L}\\p{N}_])");
+    private static final Pattern HYPOTHETICAL_INCIDENT_LEAD_PATTERN = Pattern.compile(
+            "^(?:\\[[^\\]\\r\\n]{1,40}\\]\\s*)?"
+                    + "(?:(?:(?:in|for) this |consider (?:this |the following )?)?(?:hypothetical|simulated) incident\\b"
+                    + "|(?:(?:\uB2E4\uC74C|\uC544\uB798)\\s+)?\uAC00\uC0C1\\s+\uC7A5\uC560)");
     private static final String[] DIRECT_CHAT_STATUS_PHRASES = {
             "chatbot status", "chat status", "chatbot state", "chat state",
             "chatbot health", "chat health", "chatbot current status", "chat current status",
@@ -1402,6 +1406,7 @@ public final class AgentVisibleDebugEvidenceBuilder {
                 "현재 수파베이스", "현재 슈파베이스");
         return !containsAny(text, DIRECT_DEBUG_OUTPUT_SUPPRESSION_MARKERS)
                 && !containsAny(text, DIRECT_DEBUG_CITATION_OUTPUT_MARKERS)
+                && !asksHypotheticalIncidentAnalysis(text)
                 && hasDirectDebugSubject(text)
                 && statusIntent;
     }
@@ -1411,8 +1416,14 @@ public final class AgentVisibleDebugEvidenceBuilder {
         return !containsAny(text, DIRECT_DEBUG_OUTPUT_SUPPRESSION_MARKERS)
                 && !asksBodyOutputInsteadOfDebugStatus(text)
                 && !asksRetrievalQualityProbeInsteadOfDebugStatus(text)
+                && !asksHypotheticalIncidentAnalysis(text)
                 && hasDirectDebugSubject(text)
                 && containsAny(text, DIRECT_DEBUG_STATUS_MARKERS);
+    }
+
+    private static boolean asksHypotheticalIncidentAnalysis(String text) {
+        return HYPOTHETICAL_INCIDENT_LEAD_PATTERN.matcher(text.stripLeading()).find()
+                && containsAny(text, "debugging steps", "reproduce", "reproduction", "\uB514\uBC84\uAE45 \uB2E8\uACC4", "\uC7AC\uD604");
     }
 
     private static boolean hasDirectDebugSubject(String text) {

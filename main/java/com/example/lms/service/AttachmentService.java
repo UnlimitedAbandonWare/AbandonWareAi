@@ -440,7 +440,10 @@ public class AttachmentService {
         for (String id : ids) {
             try {
                 com.example.lms.dto.AttachmentDto dto = currentDto(id);
-                if (dto == null) continue;
+                if (dto == null) {
+                    traceExtractionSkipped(id, "metadata_missing");
+                    continue;
+                }
                 if (fileIngestionService.supportsStructuredDocument(dto.name(), dto.contentType())) {
                     result.addAll(structuredDocuments(dto, 16_000 / ids.size(), question));
                     continue;
@@ -475,6 +478,7 @@ public class AttachmentService {
                                 id, com.example.lms.trace.SafeRedactor.hash12(dto.url()));
                     }
                     if (readPath == null) {
+                        traceExtractionSkipped(id, "stored_bytes_missing");
                         log.warn("Attachment not found: id={} urlHash={} existsOrig={} existsResolved={}",
                                 id, com.example.lms.trace.SafeRedactor.hash12(dto.url()),
                                 java.nio.file.Files.exists(path), java.nio.file.Files.exists(resolved));
@@ -506,17 +510,17 @@ public class AttachmentService {
                 String ct = dto.contentType() == null ? "" : dto.contentType().toLowerCase(java.util.Locale.ROOT);
                 String name = dto.name() == null ? "" : dto.name().toLowerCase(java.util.Locale.ROOT);
 
-                boolean likelyBinary = ct.startsWith("image/")
-                        || ct.startsWith("audio/")
-                        || ct.startsWith("video/")
-                        || name.endsWith(".zip") || name.endsWith(".jar") || name.endsWith(".exe")
-                        || name.endsWith(".dll") || name.endsWith(".so") || name.endsWith(".png")
-                        || name.endsWith(".jpg") || name.endsWith(".jpeg") || name.endsWith(".gif");
+                boolean likelyBinary = isBinaryLikeAttachment(name, ct);
 
                 boolean utf8FallbackAttempted = false;
                 String utf8FallbackEmptyReason = null;
                 if (text == null || text.isBlank()) {
                     if (likelyBinary) {
+                        traceExtractionSkipped(id, "binary_media");
+                        com.example.lms.search.TraceStore.put(
+                                "attachment.extraction.binaryMediaKind",
+                                com.example.lms.trace.SafeRedactor.traceLabelOrFallback(
+                                        attachmentType(dto.name(), dto.contentType()), "unknown"));
                         log.debug("Skipping UTF-8 fallback for binary-like attachment id={} nameHash={} contentType={}",
                                 id, com.example.lms.trace.SafeRedactor.hash12(dto.name()), dto.contentType());
                         continue;
@@ -1024,7 +1028,63 @@ public class AttachmentService {
         if (ct.startsWith("text/")) {
             return "text";
         }
+        if (ct.startsWith("image/") || hasImageExtension(fn)) {
+            return "image";
+        }
+        if (ct.startsWith("video/") || hasVideoExtension(fn)) {
+            return "video";
+        }
+        if (ct.startsWith("audio/") || hasAudioExtension(fn)) {
+            return "audio";
+        }
         return "attachment";
+    }
+
+    /** Binary payloads never reach the UTF-8 fallback; mobile media must be caught by extension too. */
+    private static boolean isBinaryLikeAttachment(String lowerName, String lowerContentType) {
+        return lowerContentType.startsWith("image/")
+                || lowerContentType.startsWith("audio/")
+                || lowerContentType.startsWith("video/")
+                || lowerContentType.startsWith("font/")
+                || hasImageExtension(lowerName)
+                || hasVideoExtension(lowerName)
+                || hasAudioExtension(lowerName)
+                || lowerName.endsWith(".zip") || lowerName.endsWith(".jar")
+                || lowerName.endsWith(".exe") || lowerName.endsWith(".dll")
+                || lowerName.endsWith(".so");
+    }
+
+    /** Common mobile image extensions; guards generic content types like application/octet-stream. */
+    private static boolean hasImageExtension(String lowerName) {
+        return lowerName.endsWith(".png") || lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg")
+                || lowerName.endsWith(".gif") || lowerName.endsWith(".webp") || lowerName.endsWith(".bmp")
+                || lowerName.endsWith(".heic") || lowerName.endsWith(".heif") || lowerName.endsWith(".avif")
+                || lowerName.endsWith(".tif") || lowerName.endsWith(".tiff") || lowerName.endsWith(".ico");
+    }
+
+    /** Common mobile video extensions; guards generic content types like application/octet-stream. */
+    private static boolean hasVideoExtension(String lowerName) {
+        return lowerName.endsWith(".mp4") || lowerName.endsWith(".m4v") || lowerName.endsWith(".mov")
+                || lowerName.endsWith(".webm") || lowerName.endsWith(".mkv") || lowerName.endsWith(".avi")
+                || lowerName.endsWith(".3gp") || lowerName.endsWith(".3g2") || lowerName.endsWith(".mpg")
+                || lowerName.endsWith(".mpeg") || lowerName.endsWith(".wmv");
+    }
+
+    /** Common mobile audio extensions; guards generic content types like application/octet-stream. */
+    private static boolean hasAudioExtension(String lowerName) {
+        return lowerName.endsWith(".mp3") || lowerName.endsWith(".m4a") || lowerName.endsWith(".aac")
+                || lowerName.endsWith(".wav") || lowerName.endsWith(".ogg") || lowerName.endsWith(".oga")
+                || lowerName.endsWith(".flac") || lowerName.endsWith(".opus") || lowerName.endsWith(".amr");
+    }
+
+    /** Records an explicit, redacted skip reason instead of silently dropping an attachment. */
+    private static void traceExtractionSkipped(String id, String reason) {
+        String safeReason = com.example.lms.trace.SafeRedactor.traceLabelOrFallback(reason, "unknown");
+        com.example.lms.search.TraceStore.put("attachment.text.emptyReason", safeReason);
+        com.example.lms.search.TraceStore.put("attachment.extraction.skippedReason", safeReason);
+        com.example.lms.search.TraceStore.inc("attachment.extraction.skippedCount");
+        com.example.lms.search.TraceStore.put("attachment.extraction.lastSkippedIdHash",
+                com.example.lms.trace.SafeRedactor.hashValue(id));
     }
 
     /**

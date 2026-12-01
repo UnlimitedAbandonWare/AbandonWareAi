@@ -173,6 +173,13 @@ public interface ChatHistoryService {
         return Optional.empty();
     }
 
+    /** Caller must admit the current session and message ID before reading private user rows. */
+    default Optional<UserHistoryWindow> getUserHistoryBefore(Long sessionId, Long messageId, int limit) {
+        return Optional.empty();
+    }
+
+    record UserHistoryWindow(List<RecentHistoryTurn> turns, boolean complete) {}
+
     /** Service-only row identity, never a public response payload. */
     record RecentHistoryTurn(Long messageId, String role, String content, int order) {
         String formattedLine() {
@@ -183,7 +190,7 @@ public interface ChatHistoryService {
                 case "system" -> "System";
                 default -> rawRole;
             };
-            return label + ": " + (content == null ? "" : content);
+            return label + ": " + (content == null ? "" : content.replaceAll("\\R", " "));
         }
     }
 

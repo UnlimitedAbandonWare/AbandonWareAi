@@ -1,6 +1,7 @@
 package com.example.lms.search.policy;
 
 import com.abandonware.ai.agent.integrations.TextUtils;
+import com.example.lms.nlp.QueryIntentSignals;
 import com.example.lms.search.TraceStore;
 import com.example.lms.trace.SafeRedactor;
 import org.springframework.stereotype.Component;
@@ -65,6 +66,14 @@ public class SearchPolicyEngine {
             return withCreativeProfile(forMode(uiMode, "ui-search-mode"), meta);
         }
 
+        QueryIntentSignals.IntentSignalResult intentSignals = analyzeIntentSignals(q);
+        if (intentSignals != null) {
+            SearchPolicyDecision intentDecision = decisionFromIntentSignals(intentSignals);
+            if (intentDecision != null) {
+                return withCreativeProfile(intentDecision, meta);
+            }
+        }
+
         // Lightweight intent heuristics
         String lower = q.toLowerCase(Locale.ROOT);
         int tokCount = TextUtils.tokenize(q).size();
@@ -91,6 +100,14 @@ public class SearchPolicyEngine {
     /**
      * Tune the planner hint used for SmartQueryPlanner.
      */
+    public int tunePlannerMaxQueries(int base, SearchPolicyDecision decision,
+            com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute route, boolean compound) {
+        if (route == null) return tunePlannerMaxQueries(base, decision);
+        if (!allowsRouteDecomposition(decision, route, compound)) return 1;
+        int tuned = tunePlannerMaxQueries(base, adaptDecisionForRoute(decision, route));
+        return Math.max(1, Math.min(routeQueryCap(decision, route), tuned));
+    }
+
     public int tunePlannerMaxQueries(int base, SearchPolicyDecision d) {
         int b = clamp(base, 1, 32);
         if (d == null) {
@@ -165,6 +182,30 @@ public class SearchPolicyEngine {
         return List.copyOf(out.values());
     }
 
+    /** The primary query keeps its identity. Route caps decide whether distinct clauses or rewrites may follow. */
+    public List<String> apply(List<String> planned, String originalQuery, SearchPolicyDecision decision,
+            com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute route, boolean compound) {
+        if (route == null) return apply(planned, originalQuery, decision);
+        var result = new LinkedHashMap<String, String>();
+        if (planned != null && !planned.isEmpty()) putDedup(result, planned.get(0));
+        if (result.isEmpty()) putDedup(result, originalQuery);
+        if (allowsRouteDecomposition(decision, route, compound)) {
+            int cap = routeQueryCap(decision, route);
+            List<String> seeded = seedRouteQueries(planned, originalQuery, decision, cap);
+            for (String query : apply(seeded, originalQuery, adaptDecisionForRoute(decision, route))) {
+                if (result.size() >= cap) break;
+                putDedup(result, query);
+            }
+        }
+        return List.copyOf(result.values());
+    }
+
+    public int tuneTopK(int baseTopK, SearchPolicyDecision decision,
+            com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute route) {
+        int tuned = tuneTopK(baseTopK, decision);
+        return route == null ? tuned : route.limitTopK(tuned);
+    }
+
     public int tuneTopK(int baseTopK, SearchPolicyDecision d) {
         int b = clamp(baseTopK, MIN_TOPK, MAX_TOPK);
         if (d == null || d.mode() == SearchPolicyMode.OFF) {
@@ -173,6 +214,12 @@ public class SearchPolicyEngine {
         double mul = d.webTopKMultiplier();
         int tuned = (int) Math.round(b * mul);
         return clamp(tuned, MIN_TOPK, MAX_TOPK);
+    }
+
+    public int tuneVecTopK(int baseTopK, SearchPolicyDecision decision,
+            com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute route) {
+        int tuned = tuneVecTopK(baseTopK, decision);
+        return route == null ? tuned : route.limitTopK(tuned);
     }
 
     public int tuneVecTopK(int baseTopK, SearchPolicyDecision d) {
@@ -259,6 +306,145 @@ public class SearchPolicyEngine {
                     1.10,
                     r);
         };
+    }
+
+    private static QueryIntentSignals.IntentSignalResult analyzeIntentSignals(String query) {
+        if (query == null || query.isBlank()) {
+            return null;
+        }
+        try {
+            return QueryIntentSignals.analyze(query);
+        } catch (RuntimeException failure) {
+            traceSuppressed("intentSignals.analyze", failure);
+            return null;
+        }
+    }
+
+    private static SearchPolicyDecision decisionFromIntentSignals(
+            QueryIntentSignals.IntentSignalResult signals) {
+        boolean conditional = signals.conditionQualifier() != null
+                && !signals.conditionQualifier().isBlank();
+        if (signals.hasMultiHopRelationCue()) {
+            return forMode(SearchPolicyMode.RECALL, "intent-relation");
+        }
+        if (signals.hasStalenessRecheckCue()) {
+            return forMode(SearchPolicyMode.PRECISION, "intent-staleness");
+        }
+        if (signals.comparisonDetected()) {
+            String reason = "intent-comparative";
+            if (conditional) {
+                reason += "-conditional";
+            }
+            if (signals.hasRecencyCue()) {
+                reason += "-recency";
+            }
+            return forMode(SearchPolicyMode.DISAMBIGUATE, reason);
+        }
+        if (signals.hasPriorEntityAttributeCue()) {
+            return forMode(SearchPolicyMode.PRECISION, "intent-prior-attribute");
+        }
+        if (signals.hasRecencyCue()) {
+            return forMode(SearchPolicyMode.RECALL,
+                    conditional ? "intent-recency-conditional" : "intent-recency");
+        }
+        if (signals.hasReleaseAvailabilityCue()) {
+            return forMode(SearchPolicyMode.RECALL, "intent-release-availability");
+        }
+        if (signals.hasTimelessDefinitionCue()) {
+            return forMode(SearchPolicyMode.PRECISION, "intent-timeless-definition");
+        }
+        if (signals.hasSpecialInput()) {
+            return forMode(SearchPolicyMode.PRECISION, "intent-special-input");
+        }
+        if (signals.hasNegationOrException()) {
+            return forMode(SearchPolicyMode.PRECISION, "intent-negation");
+        }
+        if (conditional) {
+            return forMode(SearchPolicyMode.BALANCED, "intent-conditional");
+        }
+        return null;
+    }
+
+    /** Return a route-capped copy whose rewrite and slicing budgets cannot exceed the route's query lanes. */
+    public SearchPolicyDecision adaptDecisionForRoute(SearchPolicyDecision decision,
+            com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute route) {
+        if (decision == null || route == null || decision.mode() == SearchPolicyMode.OFF) {
+            return decision;
+        }
+        int queryCap = routeQueryCap(decision, route);
+        int laneBudget = Math.max(0, queryCap - 1);
+        int maxFinalQueries = Math.min(decision.maxFinalQueries(), queryCap);
+        int maxSlices = Math.min(decision.maxSlices(), laneBudget);
+        int maxExpansions = Math.min(decision.maxExpansions(), laneBudget);
+        boolean slicingEnabled = decision.slicingEnabled() && maxSlices > 0;
+        boolean expansionEnabled = decision.expansionEnabled() && maxExpansions > 0;
+        double expansionRatio = decision.maxExpansions() <= 0
+                ? 0.0d
+                : (double) maxExpansions / (double) decision.maxExpansions();
+        double explorationRate = expansionEnabled
+                ? decision.rewriteExplorationRate() * expansionRatio
+                : 0.0d;
+        double explorationTemperature = expansionEnabled ? decision.rewriteExplorationTemperature() : 0.0d;
+        return new SearchPolicyDecision(
+                decision.mode(),
+                slicingEnabled,
+                expansionEnabled,
+                maxFinalQueries,
+                decision.sliceWindowSentences(),
+                decision.sliceOverlapSentences(),
+                maxSlices,
+                maxExpansions,
+                decision.webTopKMultiplier(),
+                decision.vecTopKMultiplier(),
+                decision.reason(),
+                decision.rewriteValidationTemperature(),
+                explorationTemperature,
+                explorationRate,
+                decision.rewriteTemperatureProfile());
+    }
+
+    private static boolean allowsRouteDecomposition(SearchPolicyDecision decision,
+            com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute route, boolean compound) {
+        if (decision == null || route == null) return false;
+        if (compound) return true;
+        if (isStalenessDecision(decision)) return routeQueryCap(decision, route) > 1;
+        return isRelationDecision(decision) && route.usesGraph();
+    }
+
+    private static int routeQueryCap(SearchPolicyDecision decision,
+            com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute route) {
+        int cap = Math.max(1, route.maxQueries());
+        return isStalenessDecision(decision) ? Math.min(cap, 2) : cap;
+    }
+
+    private static boolean isRelationDecision(SearchPolicyDecision decision) {
+        return decision != null && decision.reason() != null && decision.reason().startsWith("intent-relation");
+    }
+
+    private static boolean isStalenessDecision(SearchPolicyDecision decision) {
+        return decision != null && decision.reason() != null && decision.reason().startsWith("intent-staleness");
+    }
+
+    private static List<String> seedRouteQueries(
+            List<String> planned, String originalQuery, SearchPolicyDecision decision, int cap) {
+        if (!isStalenessDecision(decision) || cap < 2) {
+            return planned == null ? List.of() : planned;
+        }
+        var seeded = new LinkedHashMap<String, String>();
+        if (planned != null) {
+            for (String query : planned) putDedup(seeded, query);
+        }
+        if (seeded.isEmpty()) putDedup(seeded, originalQuery);
+        String verification = stalenessVerificationQuery(originalQuery);
+        if (seeded.size() < cap) putDedup(seeded, verification);
+        return List.copyOf(seeded.values());
+    }
+
+    private static String stalenessVerificationQuery(String originalQuery) {
+        String q = Objects.toString(originalQuery, "").trim().replaceAll("[\\s.!?。！？]+$", "");
+        if (q.isBlank()) return "";
+        boolean korean = q.codePoints().anyMatch(cp -> cp >= 0xAC00 && cp <= 0xD7A3);
+        return q + (korean ? " 최신 공식 확인" : " latest official confirmation");
     }
 
     private static boolean containsAny(String lower, String... needles) {
