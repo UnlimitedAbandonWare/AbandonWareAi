@@ -31,8 +31,20 @@ function Write-AgentSpendLog {
         [string]$PromptTokens='n/a',[string]$CompletionTokens='n/a',[string]$EstCostClass='n/a'
     )
     $session = if ($env:AWX_AGENT_SESSION) { $env:AWX_AGENT_SESSION } elseif ($env:AWX_AGENT_HOST) { "agent-host:$($env:AWX_AGENT_HOST)" } else { 'default' }
-    Write-Host ("[AWX][api-spend] session={0} agentMode={1} purpose={2} provider={3} model={4} tier={5} why={6} caller={7} cache={8} httpStatus={9} errorClass={10} promptTokens={11} completionTokens={12} estCostClass={13}" -f `
-        $session,(Test-AgentSpendMode),$Purpose,$Provider,$Model,$Tier,$Why,$Caller,$Cache,$HttpStatus,$ErrorClass,$PromptTokens,$CompletionTokens,$EstCostClass)
+    $line = "[AWX][api-spend] session={0} agentMode={1} purpose={2} provider={3} model={4} tier={5} why={6} caller={7} cache={8} httpStatus={9} errorClass={10} promptTokens={11} completionTokens={12} estCostClass={13}" -f `
+        $session,(Test-AgentSpendMode),$Purpose,$Provider,$Model,$Tier,$Why,$Caller,$Cache,$HttpStatus,$ErrorClass,$PromptTokens,$CompletionTokens,$EstCostClass
+    # This script is dot-sourced. Limit the encoding change to the log write.
+    $oldEncoding = $null
+    try {
+        $oldEncoding = [Console]::OutputEncoding
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    } catch { }
+    try { Write-Host $line }
+    finally {
+        if ($null -ne $oldEncoding) {
+            try { [Console]::OutputEncoding = $oldEncoding } catch { }
+        }
+    }
 }
 
 function Assert-AgentSpendAllow {

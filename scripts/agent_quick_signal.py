@@ -92,6 +92,12 @@ def emit(args):
     if code != 0:
         return code, {"status": "error", "step": "signal-new", "detail": created}
     sid = created.get("id")
+    if created.get("stored") is False:
+        return 0, {"schemaVersion": SCHEMA, "action": "emit", "status": "duplicate",
+                   "id": sid, "stored": False, "from": args.sender, "to": args.to,
+                   "kind": kind, "lane": None, "nextAgent": None, "dispatchAllowed": False,
+                   "overlapWarnings": [], "pasteFile": None, "mallowLine": None,
+                   "clipboard": "skipped", "autoSent": False}
 
     argv = ["--root", args.root, "--store", args.store, "--signal", sid, "--apply"]
     if args.no_classify:
@@ -305,6 +311,8 @@ def main():
             print("overlap-warning: " + json.dumps(warn, ensure_ascii=False))
         if result.get("status") == "held":
             print("handoff=held reasons=" + ", ".join(result["reasons"]))
+        elif result.get("status") == "duplicate":
+            print("handoff=duplicate")
         else:
             print("paste=" + str(result["pasteFile"]))
             print(result["mallowLine"])

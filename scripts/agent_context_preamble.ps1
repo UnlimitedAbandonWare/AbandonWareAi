@@ -7,12 +7,11 @@ param(
 $entryClock = [Diagnostics.Stopwatch]::StartNew()
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false) } catch { exit 0 }
-
-function Quote-ContextLiteral {
-    param([string]$Value)
-    return "'" + $Value.Replace("'", "''") + "'"
-}
+$OutputEncoding = [Text.UTF8Encoding]::new($false)
+try {
+    [Console]::InputEncoding = $OutputEncoding
+    [Console]::OutputEncoding = $OutputEncoding
+} catch { }
 
 function Invoke-ContextChild {
     param($Info, $Clock)
@@ -29,7 +28,8 @@ function Invoke-ContextChild {
         if ($remaining -le 0 -or -not $process.WaitForExit([Math]::Max(1, $remaining))) { return '' }
         $remaining = 1500 - [int]$Clock.ElapsedMilliseconds
         if ($remaining -le 0 -or -not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($stdout, $stderr), $remaining)) { return '' }
-        if ($process.ExitCode -ne 0 -or -not $stdout.IsCompleted -or $Clock.ElapsedMilliseconds -ge 1700) { return '' }
+        $exitCode = $process.ExitCode
+        if ($exitCode -ne 0 -or -not $stdout.IsCompleted -or $Clock.ElapsedMilliseconds -ge 1700) { return '' }
         if (-not $stderr.IsCompleted -or $stderr.GetAwaiter().GetResult()) { return '' }
         return $stdout.GetAwaiter().GetResult().TrimEnd("`r", "`n")
     } catch { if ($SelfTest) { throw }; return '' }
@@ -71,6 +71,10 @@ function Read-ContextOutput {
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
+$journalRoot = $env:AWX_CONTEXT_JOURNAL_ROOT
+$requested = $env:AWX_CONTEXT_REQUESTED_TASK
+$delay = [int]$env:AWX_CONTEXT_WORKER_DELAY
+$selectOnly = $env:AWX_CONTEXT_SELECT_ONLY -eq '1'
 if ($delay -gt 0) { Start-Sleep -Milliseconds $delay }
 if (-not (Test-Path -LiteralPath $journalRoot -PathType Container)) { exit 0 }
 $file = $null
@@ -100,9 +104,12 @@ foreach ($event in @($journal.events | Select-Object -Last 3)) {
 }
 $lines | ForEach-Object { [Console]::Out.WriteLine($_) }
 '@
-            $prefix = '$journalRoot=' + (Quote-ContextLiteral $JournalRoot) + ';$requested=' + (Quote-ContextLiteral $RequestedTask) + ';$delay=' + $DelayMs + ';$selectOnly=$' + $hasPythonContext.ToString().ToLowerInvariant() + ';'
+            $info.EnvironmentVariables['AWX_CONTEXT_JOURNAL_ROOT'] = $JournalRoot
+            $info.EnvironmentVariables['AWX_CONTEXT_REQUESTED_TASK'] = $RequestedTask
+            $info.EnvironmentVariables['AWX_CONTEXT_WORKER_DELAY'] = [string]$DelayMs
+            $info.EnvironmentVariables['AWX_CONTEXT_SELECT_ONLY'] = $(if ($hasPythonContext) { '1' } else { '0' })
             $info.FileName = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
-            $info.Arguments = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($prefix + $worker))
+            $info.Arguments = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($worker))
         }
         $result = Invoke-ContextChild $info $Clock
         if (-not $result) { return '' }

@@ -108,6 +108,14 @@ def main():
         arch = json.loads(
             (STORE / "archive" / (sid + ".json")).read_text(encoding="utf-8"))
         check("archive status done", arch["status"] == "done")
+        archived = STORE / "archive" / (sid + ".json")
+        before = (archived.read_bytes(), paste.stat().st_mtime_ns)
+        replay = run(["emit", "--from", "devin", "--to", "codex",
+                      "--summary", "quick alpha handoff",
+                      "--files", "scripts/x.py,scripts/y.py", "--no-classify"])
+        check("completed replay has no route or paste side effect",
+              replay.get("status") == "duplicate" and not replay["pasteFile"]
+              and before == (archived.read_bytes(), paste.stat().st_mtime_ns))
 
         predecessor = run(["emit", "--from", "devin", "--to", "codex",
                            "--summary", "active writer", "--kind", "devin-signal",

@@ -21,18 +21,18 @@ Observed:
 Read-only: probes never mutate leases/journals. Exit 0 always unless the report
 itself cannot be produced; degraded surfaces are fields, not exit codes.
 """
-import argparse
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
-import hashlib
+import time
 
 
 def sha(path):
+    import hashlib
+
     try:
         return hashlib.sha256(Path(path).read_bytes()).hexdigest()
     except OSError:
@@ -40,6 +40,9 @@ def sha(path):
 
 
 def run_json(argv, cwd, timeout=30):
+    # Importing preflight or asking for help must not load process machinery.
+    import subprocess
+
     try:
         out = subprocess.run(argv, cwd=cwd, capture_output=True, text=True,
                              timeout=timeout)
@@ -255,13 +258,14 @@ def release_requests(root, agent=None, limit=32):
     return field
 
 
-def peer_journals(root, journals_field, agent=None, tail=8):
+def peer_journals(root, journals_field, agent=None, tail=8, *, summary_only=False):
     """Active-journal summary + recent signal-kind event lines.
 
     Purpose strings are already truncated at journal open; event text is cut
     to 160 chars here. No file bodies, secrets, or conversation text.
     """
-    tasks = (((journals_field or {}).get("result") or {}).get("tasks") or [])
+    journal_result = (journals_field or {}).get("result") or {}
+    tasks = journal_result.get("tasks") or []
     rows = []
     for task in tasks[:32]:
         if not isinstance(task, dict):
@@ -272,23 +276,27 @@ def peer_journals(root, journals_field, agent=None, tail=8):
                      "eventCount": task.get("eventCount"),
                      "scopeCount": task.get("scopeCount"),
                      "purpose": str(task.get("purpose") or "")[:120]})
-    recent = []
-    base = root / JOURNAL_BASE
-    for row in rows[:16]:
-        task_id = str(row.get("taskId") or "")
-        if not SAFE_TASK.fullmatch(task_id):
-            continue
-        doc = read_json(base / task_id / "journal.json") or {}
-        for event in (doc.get("events") or [])[-40:]:
-            if not isinstance(event, dict):
+    field = {"activeCount": len(rows)}
+    if not summary_only:
+        recent = []
+        base = root / JOURNAL_BASE
+        for row in rows[:16]:
+            task_id = str(row.get("taskId") or "")
+            if not SAFE_TASK.fullmatch(task_id):
                 continue
-            kind = str(event.get("kind") or "")
-            text = str(event.get("text") or "")
-            if kind in SIGNAL_KINDS or text.startswith("AUTO:"):
-                recent.append({"taskId": task_id, "at": event.get("at"),
-                               "kind": kind, "text": text[:160]})
-    field = {"activeCount": len(rows), "journals": rows,
-             "recentSignals": recent[-tail:]}
+            doc = read_json(base / task_id / "journal.json") or {}
+            for event in (doc.get("events") or [])[-40:]:
+                if not isinstance(event, dict):
+                    continue
+                kind = str(event.get("kind") or "")
+                text = str(event.get("text") or "")
+                if kind in SIGNAL_KINDS or text.startswith("AUTO:"):
+                    recent.append({"taskId": task_id, "at": event.get("at"),
+                                   "kind": kind, "text": text[:160]})
+        field.update(journals=rows, recentSignals=recent[-tail:])
+    coverage = (journal_result.get("discovery") or {}).get("coverage")
+    if coverage is not None:
+        field["coverage"] = coverage
     if agent:
         field["agent"] = agent
         field["ownActiveCount"] = sum(
@@ -297,9 +305,10 @@ def peer_journals(root, journals_field, agent=None, tail=8):
     return field
 
 
-def inbox_field(root, py):
+def inbox_field(root, py, probe=None):
     """awx_device_bus.py inbox as a compact signal - refs only, last 5."""
-    res = run_json([py, "-B", "scripts/awx_device_bus.py", "inbox"], root)
+    res = (probe or run_json)([py, "-B", "scripts/awx_device_bus.py", "inbox",
+                              "--root", str(root)], root)
     result = res.get("result") if isinstance(res.get("result"), dict) else {}
     refs = result.get("eventRefs") or []
     return {"status": res.get("status"), "exitCode": res.get("exitCode"),
@@ -308,12 +317,12 @@ def inbox_field(root, py):
             "latestEventRefs": [str(r) for r in refs[-5:]]}
 
 
-def goal_switch_field(root, py, agent):
+def goal_switch_field(root, py, agent, probe=None):
     """Optional barrier-check summary; needs an owner name to be meaningful."""
     if not agent:
         return {"status": "skipped",
                 "reason": "agent not provided; run demo1_goal_switch_barrier.py check --agent <name>"}
-    res = run_json([py, "-B", "scripts/demo1_goal_switch_barrier.py", "check",
+    res = (probe or run_json)([py, "-B", "scripts/demo1_goal_switch_barrier.py", "check",
                     "--root", str(root), "--agent", agent], root, timeout=30)
     result = res.get("result") if isinstance(res.get("result"), dict) else {}
     keep = ("ownedInProgressCount", "foreignInProgressCount",
@@ -324,31 +333,65 @@ def goal_switch_field(root, py, agent):
             "check": check}
 
 
-def signals_field(root, py, agent, journals_field):
+def signals_field(root, py, agent, journals_field, probe=None, *, summarize_journals=False):
     return {"schemaVersion": "awx.agent-preflight.signals.v1",
             "agent": agent,
-            "inbox": inbox_field(root, py),
+            "inbox": inbox_field(root, py, probe),
             "releaseRequests": release_requests(root, agent),
-            "peerJournals": peer_journals(root, journals_field, agent),
-            "goalSwitch": goal_switch_field(root, py, agent)}
+            "peerJournals": peer_journals(root, journals_field, agent, summary_only=summarize_journals),
+            "goalSwitch": goal_switch_field(root, py, agent, probe)}
 
 
-def collect(root, agent=None, offline_readonly=False):
+def bounded_inventory(value):
+    """Retain inventory counts and samples without overflowing an MCP response."""
+    if not isinstance(value, dict):
+        return value
+    result = {}
+    for key, item in value.items():
+        if key == "purpose":  # Task prose is not needed for a guard observation.
+            continue
+        if isinstance(item, list):
+            result[key] = [bounded_inventory(row) for row in item[:5]]
+            result[key + "TotalCount"] = len(item)
+            result[key + "Truncated"] = len(item) > 5
+        else:
+            result[key] = bounded_inventory(item)
+    return result
+
+
+def collect(root, agent=None, offline_readonly=False, probe_budget_seconds=None):
     root = Path(root).resolve()
     py = sys.executable
+    if probe_budget_seconds is not None and (
+            not offline_readonly or not 0 < probe_budget_seconds <= 15):
+        raise ValueError("bounded-readonly-budget-required")
+    deadline = (time.monotonic() + probe_budget_seconds
+                if probe_budget_seconds is not None else None)
+
+    def probe(argv, cwd, timeout=30):
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {"status": "skipped", "reason": "probe-budget-exhausted"}
+            timeout = min(timeout, 3, remaining)
+        return run_json(argv, cwd, timeout=timeout)
+
     report = {"schemaVersion": "awx.agent-preflight.v1", "root": str(root),
               "mode": "offline-readonly" if offline_readonly else "standard"}
 
-    report["deviceBus"] = run_json(
-        [py, "-B", "scripts/awx_device_bus.py",
-         "status" if offline_readonly else "start"], root, timeout=45)
+    device_bus = [py, "-B", "scripts/awx_device_bus.py", "status" if offline_readonly else "start"]
+    if deadline is not None:
+        device_bus.append("--recent-registry")
+    report["deviceBus"] = probe([*device_bus, "--root", str(root)], root, timeout=45)
 
-    report["journals"] = run_json(
-        [py, "-B", "scripts/work_journal.py", "list", "--active"], root)
+    journals = [py, "-B", "scripts/work_journal.py", "list", "--active"]
+    if deadline is not None:
+        journals.append("--recent-journals")
+    report["journals"] = probe(journals, root)
 
     leases_script = root / "__patch_drop__" / "source_edit_session.ps1"
     if leases_script.is_file():
-        report["leases"] = run_json(
+        report["leases"] = probe(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
              str(leases_script), "-Action", "status", "-Root", str(root),
              "-Json"], root, timeout=45)
@@ -356,7 +399,8 @@ def collect(root, agent=None, offline_readonly=False):
         report["leases"] = {"status": "unavailable", "reason": "session-script-missing"}
     report["leaseGuidance"] = lease_guidance(report.get("leases"))
     report["changePlane"] = change_plane_field(root)
-    report["signals"] = signals_field(root, py, agent, report.get("journals"))
+    report["signals"] = signals_field(root, py, agent, report.get("journals"), probe,
+                                       summarize_journals=deadline is not None)
 
     def rel(*parts):
         p = root.joinpath(*parts)
@@ -379,8 +423,12 @@ def collect(root, agent=None, offline_readonly=False):
         "agent_preflight.py", "agent_session_watch.py", "agent_work_guard.py",
         "agent_machine_context.py")}
     ratchet = root / "scripts" / "behavior_ratchet.py"
-    if ratchet.is_file() and (root / "configs" / "behavior-ratchet.json").is_file():
-        report["behaviorRatchet"] = run_json(
+    if deadline is not None:
+        # Ratchet check may restore files; an MCP observation must not run it.
+        report["behaviorRatchet"] = {"status": "skipped",
+                                     "reason": "bounded-readonly-observation"}
+    elif ratchet.is_file() and (root / "configs" / "behavior-ratchet.json").is_file():
+        report["behaviorRatchet"] = probe(
             [py, "-B", str(ratchet), "--root", str(root), "check", "--json"],
             root, timeout=30)
         # check exit 4 (REVERTED) surfaces as status=error here; it is a
@@ -395,7 +443,7 @@ def collect(root, agent=None, offline_readonly=False):
         "note": "one-shot machine/env/tool/db-lane JSON probe; env names only, secrets never emitted"}
     guard = root / "scripts" / "agent_work_guard.py"
     if guard.is_file():
-        report["projectRoot"] = run_json(
+        report["projectRoot"] = probe(
             [py, "-B", str(guard), "root", "--root", str(root)], root, timeout=20)
     else:
         report["projectRoot"] = {"status": "unavailable",
@@ -404,21 +452,32 @@ def collect(root, agent=None, offline_readonly=False):
     if embed_guard.is_file():
         # WARN mode (no --strict): a nonzero exit is a guard verdict
         # (0 PASS / 1 FAIL / 2 WARN), never a preflight failure.
-        report["embedProviderOrder"] = run_json(
+        report["embedProviderOrder"] = probe(
             [py, "-B", str(embed_guard), "--root", str(root), "--json"],
             root, timeout=30)
     else:
         report["embedProviderOrder"] = {"status": "unavailable",
                                         "reason": "embed-guard-missing"}
     doctor = root / "scripts" / "envboot" / "doctor.py"
-    report["envboot"] = {"mode": "WARN", **run_json(
-        [py, "-B", str(doctor), "check", "--root", str(root), "--fast", "--json"],
-        root, timeout=5)} if doctor.is_file() else {
-            "mode": "WARN", "status": "unavailable", "reason": "doctor-missing"}
+    if deadline is not None:
+        # Doctor can inspect credentials/network; keep the status tool observational.
+        report["envboot"] = {"mode": "WARN", "status": "skipped",
+                             "reason": "bounded-readonly-observation"}
+    else:
+        report["envboot"] = {"mode": "WARN", **probe(
+            [py, "-B", str(doctor), "check", "--root", str(root), "--fast", "--json"],
+            root, timeout=5)} if doctor.is_file() else {
+                "mode": "WARN", "status": "unavailable", "reason": "doctor-missing"}
+    if deadline is not None:
+        for field in ("deviceBus", "journals", "leases", "signals",
+                      "projectRoot", "embedProviderOrder"):
+            report[field] = bounded_inventory(report[field])
     return report
 
 
 def main(argv=None):
+    import argparse
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=".")
     parser.add_argument("--agent", default=None,

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Scoped permission repair for agent CLI runtimes (Codex/Grok/Agy/Devin).
 

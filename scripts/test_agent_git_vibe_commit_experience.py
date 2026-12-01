@@ -3,6 +3,7 @@ import json
 import pytest
 
 import agent_git_vibe_commit as vibe
+import work_journal
 from test_codex_git_inspect_experience import History
 
 
@@ -57,8 +58,8 @@ def test_commit_candidate_round_trips_existing_and_new_trailers_and_journal(comm
                           "Agent: CLI", "Acceptance: fixture"]
         return {"ok": True, "exit": 0, "commit": "a" * 40}
 
-    def note(repo, task, value):
-        recorded.append((repo, task, value))
+    def note(repo, task, value, *, commit=None):
+        recorded.append((repo, task, value, commit))
         return "ok"
 
     monkeypatch.setattr(vibe.gate, "commit_selected", simulated_commit)
@@ -69,9 +70,113 @@ def test_commit_candidate_round_trips_existing_and_new_trailers_and_journal(comm
                                   "Agent": "JSON", "acceptance": "fixture"})])
     assert code == 0
     result = json.loads(capsys.readouterr().out)
+    sha = "a" * 40
     assert result["outcome"] == "committed" and result["journalNote"] == "ok"
-    assert recorded == [(history.root, "journal-task", "AUTO:committed=" + "a" * 40)]
+    assert result["journalNoteExperience"] == "ok"
+    assert recorded == [
+        (history.root, "journal-task", "AUTO:committed=" + sha, sha),
+        (history.root, "journal-task",
+         "AUTO:experience committed=" + sha + "\nPattern: bounded parsing\nPattern: UTF-8\n"
+         "Follow-Up: check bytes\nAgent: CLI\nAcceptance: fixture", sha),
+    ]
     assert message.read_bytes() == original and not messages[0].exists()
+
+
+def test_real_commit_links_sha_and_experience_summary_in_work_journal(commit_args, capsys):
+    history, _, argv = commit_args
+    history.git("config", "--local", "user.name", "Experience Fixture")
+    history.git("config", "--local", "user.email", "fixture@example.invalid")
+    work_journal.open_journal(history.root, "experience-task", "fixture", "journal integration", ["owned.txt"])
+
+    code = vibe.main([*argv, "--task-id", "experience-task", "--pattern", "bounded parsing",
+                      "--follow-up", "recheck recall", "--acceptance", "journal linked"])
+
+    assert code == 0
+    result = json.loads(capsys.readouterr().out)
+    sha = result["committed"]
+    assert result["outcome"] == "committed" and len(sha) == 40
+    _, journal = work_journal.load(history.root, "experience-task", locked=False)
+    events = journal["events"]
+    committed = next(event for event in events if event["text"] == "AUTO:committed=" + sha)
+    assert committed["commits"] == [sha]
+    experience = next(event for event in events if event["text"].startswith("AUTO:experience "))
+    assert sha in experience["text"]
+    assert "Pattern: bounded parsing" in experience["text"]
+    assert "Follow-Up: recheck recall" in experience["text"]
+    assert "Acceptance: journal linked" in experience["text"]
+    assert experience["commits"] == [sha]
+    packet = work_journal.handoff(history.root, "experience-task", write=False)
+    assert packet["reusablePatterns"] == ["bounded parsing"]
+    assert packet["followUps"] == ["recheck recall"]
+    assert packet["agentContinuity"]["latestCommit"] == sha
+    body = history.git("log", "-1", "--pretty=%B").decode()
+    assert "Task-Id: experience-task" in body
+    assert "Pattern: bounded parsing" in body
+    assert "Acceptance: journal linked" in body
+    assert "diff --git" not in body and "Changed-Files:" not in body
+
+
+def test_experience_json_file_is_combined_with_cli(commit_args, tmp_path, capsys):
+    _, _, argv = commit_args
+    document = tmp_path / "experience.json"
+    document.write_text(json.dumps({
+        "failed_approach": "direct write",
+        "follow-up": ["measure twice"],
+        "agent": "json-agent",
+        "acceptance": "file evidence",
+    }), encoding="utf-8")
+
+    code = vibe.main([*argv, "--dry-run", "--experience-json", str(document),
+                      "--follow-up", "verify again", "--pattern", "bounded parsing"])
+
+    assert code == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["plan"]["experienceTrailers"] == {
+        "Failed-Approach": ["direct write"], "Pattern": ["bounded parsing"],
+        "Follow-Up": ["measure twice", "verify again"], "Agent": ["json-agent"],
+        "Acceptance": ["file evidence"],
+    }
+
+
+@pytest.mark.parametrize(("name", "content"), [
+    ("missing.json", None),
+    ("experience.txt", "{}"),
+    ("secret-experience.json", "{}"),
+])
+def test_experience_json_file_rejects_missing_nonjson_and_secret_named_files(
+        commit_args, tmp_path, name, content, capsys):
+    _, _, argv = commit_args
+    document = tmp_path / name
+    if content is not None:
+        document.write_text(content, encoding="utf-8")
+
+    assert vibe.main([*argv, "--dry-run", "--experience-json", str(document)]) == 2
+    assert json.loads(capsys.readouterr().out)["deferred"] == "invalid-experience-json"
+
+
+def test_new_trailer_block_is_blank_separated_when_message_has_no_trailer(commit_args):
+    history, message, _ = commit_args
+    text = message.read_text(encoding="utf-8")
+    message.write_text(text.replace("\nSigned-off-by: Fixture <fixture@example.invalid>\n", "\n"),
+                       encoding="utf-8")
+
+    body = vibe._message_with_experience(history.root, message, {"Pattern": ["bounded parsing"]})
+
+    assert body is not None
+    assert body.endswith("\n\nPattern: bounded parsing\n")
+
+
+def test_existing_matching_experience_trailer_is_not_duplicated(commit_args):
+    history, message, _ = commit_args
+    with message.open("a", encoding="utf-8") as handle:
+        handle.write("Pattern: bounded parsing\n")
+
+    body = vibe._message_with_experience(
+        history.root, message, {"Pattern": ["bounded parsing"], "Agent": ["CLI"]})
+
+    assert body is not None
+    assert body.count("Pattern: bounded parsing") == 1
+    assert body.rstrip().endswith("Agent: CLI")
 
 
 @pytest.mark.parametrize("flag", ["--failed-approach", "--pattern", "--follow-up", "--agent", "--acceptance"])

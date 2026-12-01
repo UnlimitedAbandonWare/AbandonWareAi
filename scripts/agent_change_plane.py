@@ -664,9 +664,14 @@ def write_manifest(store, intent):
 
 def journal_note_best_effort(root, task_id, text):
     try:
-        return scope.journal_note(root, task_id, "plan", text[:400],
-                                  [STORE_REL + "/events.jsonl"])
-    except Exception:
+        ok = scope.journal_note(root, task_id, "plan", text[:400],
+                                [STORE_REL + "/events.jsonl"])
+        if not ok:
+            print("change-plane-journal-note-rejected", file=sys.stderr)
+        return ok
+    except Exception as error:
+        # The optional note must not undo an authoritative lease operation.
+        print("change-plane-journal-note-failed:" + type(error).__name__, file=sys.stderr)
         return False
 
 
@@ -767,8 +772,9 @@ def cmd_admit(root, args):
         state = store.load()
         try:
             reconcile_ghosts(store, root, state, exclude={args.intent})
-        except scope.ScopeError:
-            pass  # admit's own PS1 precheck below stays authoritative
+        except scope.ScopeError as error:
+            # Admit's own PS1 precheck below stays authoritative.
+            print("change-plane-reconcile-failed:" + type(error).__name__, file=sys.stderr)
         intent = find_intent(state, args.intent)
         if intent.get("state") not in ("proposed", "blocked"):
             raise PlaneError("intent-not-admissible:" +
@@ -794,7 +800,9 @@ def cmd_admit(root, args):
         proc = scope.run_ps(root, "status", manifest=str(manifest_path),
                             want_json=True)
         summary = scope.parse_json_lines(proc.stdout)
-        if proc.returncode == 6 or summary is None:
+        if proc.returncode not in (0, 7) or summary is None or (
+                proc.returncode == 0 and
+                not isinstance((summary.get("targetConflict") or {}).get("allowed"), bool)):
             reason = (summary or {}).get("reason") or "target-evidence-unavailable"
             mark_blocked(store, state, intent, reason,
                          conflict_fingerprint(reason, intent_paths(intent), []),
@@ -832,13 +840,16 @@ def cmd_admit(root, args):
                             ttl=intent.get("ttlMinutes") or 180,
                             task_id=intent.get("taskId"))
         receipt = scope.parse_json_lines(proc.stdout) or {}
-        if proc.returncode == 7 or receipt.get("acquired") is not True:
+        if (proc.returncode != 0 or receipt.get("acquired") is not True
+                or not receipt.get("leaseName")
+                or not SHA256_RE.fullmatch(str(receipt.get("fingerprint") or ""))):
             # Lost the precheck->begin race: re-scan and mark blocked.
             rows = []
             if proc.returncode == 7:
                 try:
                     rows = scope.lease_summary(root).get("sourceLeases") or []
-                except scope.ScopeError:
+                except scope.ScopeError as error:
+                    print("change-plane-lease-summary-failed:" + type(error).__name__, file=sys.stderr)
                     rows = []
             hits, leases = blocking_leases(intent_paths(intent), rows)
             annotate_owners(root, leases)
@@ -947,18 +958,22 @@ def cmd_seal(root, args):
         mine = [r for r in rows if r.get("topic") == lease.get("topic")]
         row = mine[0] if mine else None
         status = (row or {}).get("status") or "absent"
-        ok = status == "active"
+        # A matching topic can belong to a replacement lease generation.
+        ok = (status == "active" and bool(lease.get("fingerprint"))
+              and sha_file(root / LOCKS_REL / str(lease.get("leaseName") or "")
+                           / "lease.json") == lease["fingerprint"])
+        reason = None if ok else ("lease-identity-unproven" if status == "active" else "lease-not-active")
         if ok:
             intent["state"] = "sealed"
             intent["sealedAtUtc"] = iso(utcnow())
         store.append_event(state,
                            "intent.sealed" if ok else "intent.seal_failed",
-                           intent, {"leaseStatus": status,
+                            intent, {"leaseStatus": status, "reason": reason,
                                     "note": (args.note or "")[:400]})
         store.save(state)
     print(json.dumps({"schemaVersion": SCHEMA, "action": "seal",
                       "intentId": intent["intentId"], "sealed": ok,
-                      "leaseStatus": status}, ensure_ascii=True))
+                      "leaseStatus": status, "reason": reason}, ensure_ascii=True))
     return 0 if ok else 6
 
 
@@ -1302,14 +1317,8 @@ def latest_md(report):
 
 def cmd_status(root, args):
     store = Store(root)
-    # [WHY 2026-10-31] wave16 regen: one lease-summary spawn shared between
-    # the ghost sweep and the board - the same summary= pattern cmd_plan
-    # already uses. On ScopeError each consumer keeps its own fallback
-    # fetch, so the old retry behavior is unchanged.
-    try:
-        summary = scope.lease_summary(root)
-    except scope.ScopeError:
-        summary = None
+    # Fetch once; main reports unavailable authority with its existing error exit.
+    summary = scope.lease_summary(root)
     try:
         with store.lock():
             state = store.load()

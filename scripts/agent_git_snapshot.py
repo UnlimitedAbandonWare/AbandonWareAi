@@ -22,10 +22,12 @@ A snapshot commit is a sparse commit: its tree contains exactly the declared
 paths (git ls-tree -r --name-only <commit> is the manifest), parented on the
 current HEAD for lineage. A task stage keeps its first snapshot. Retrying
 with the same tree returns that snapshot, and a different tree conflicts.
-restore writes blob bytes directly (never
+restore writes blob bytes via atomic temp-file replace after a preimage
+re-check (never
 `git checkout`, which would stage into the main index). Files whose current
 bytes match any recorded stage, the index, or HEAD restore without --force;
-anything else defers `uncommitted-changes-detected`.
+anything else defers `uncommitted-changes-detected`, and a file that changed
+between assessment and write defers `preimage-changed`.
 
 stdout is exactly one JSON line. Exit 0 ok, 2 deferred/usage, 3 repo/env.
 """
@@ -60,6 +62,12 @@ AUTHOR_ENV = {
 # 절대 스냅샷하지 않는 비밀성 경로(값이 아니라 경로 형태로만 판정)
 SECRET_PATH_RE = re.compile(
     r"(^|/)(\.secrets|\.env(\..*)?|[^/]*\.(pem|key|pfx|p12|jks))$", re.I)
+# Same forbidden basenames safe_apply_patch/codex_git_inspect enforce.
+FORBIDDEN_NAMES = {"auth.json", "credentials.json", "id_rsa", "id_ed25519"}
+AMBIENT_GIT_ENV = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+)
 
 
 class Deferred(Exception):
@@ -76,8 +84,9 @@ def emit(payload: dict, code: int) -> int:
 
 def run_git(repo: Path, args: list[str], env_extra: dict | None = None,
             timeout: int = GIT_TIMEOUT) -> subprocess.CompletedProcess:
-    """git --no-optional-locks -C <repo> <args>; env_extra overlays os.environ."""
-    env = dict(os.environ)
+    """git --no-optional-locks -C <repo> <args>; ambient GIT_* is stripped,
+    then env_extra (e.g. the explicit temp GIT_INDEX_FILE) overlays."""
+    env = {k: v for k, v in os.environ.items() if k not in AMBIENT_GIT_ENV}
     env["PATH"] = str(Path(gate.git_exe()).parent) + os.pathsep + env.get("PATH", "")
     if env_extra:
         env.update(env_extra)
@@ -125,7 +134,8 @@ def normalize_paths(repo: Path, raw_paths: list[str],
                 or ":" in norm or norm == "." or norm.startswith("../")
                 or "/../" in norm or norm.endswith("/..")):
             raise Deferred("invalid-path", 2, badPath=raw)
-        if gate.path_forbidden(norm) or SECRET_PATH_RE.search(norm):
+        if (gate.path_forbidden(norm) or SECRET_PATH_RE.search(norm)
+                or Path(norm).name.lower() in FORBIDDEN_NAMES):
             raise Deferred("forbidden-path", 2, badPath=norm)
         if norm not in paths:
             paths.append(norm)
@@ -464,8 +474,10 @@ def cmd_restore(args) -> dict:
         row = {"path": rel, "blob": blob_sha}
         if not target.exists():
             row["worktree"] = "missing"
+            row["wtBlob"] = None
         else:
             wt = worktree_blob_sha(repo, rel)
+            row["wtBlob"] = wt
             if wt == blob_sha:
                 row["worktree"] = "unchanged"
             elif wt in known_blob_shas(repo, agent, args.task_id, rel):
@@ -494,7 +506,24 @@ def cmd_restore(args) -> dict:
                            detail=gate.git_stderr_tail(data.stderr))
         dest = repo / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data.stdout)
+        # Preimage check: the assessed bytes must still be on disk before we
+        # replace anything, so a concurrent writer is never silently clobbered.
+        live = worktree_blob_sha(repo, rel) if dest.exists() else None
+        if live != row["wtBlob"] and not args.force:
+            raise Deferred("preimage-changed", 2, badPath=rel,
+                           restoredPaths=restored)
+        # Atomic write: temp file in the same directory, fsync, os.replace.
+        fd, temporary = tempfile.mkstemp(prefix="." + dest.name + ".",
+                                         suffix=".snapshot-restore",
+                                         dir=dest.parent)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data.stdout)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, dest)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
         row["restoredSha256"] = sha256_file(dest)
         row["restoredBytes"] = len(data.stdout)
         restored.append(rel)
@@ -503,6 +532,25 @@ def cmd_restore(args) -> dict:
             "commit": commit, "ref": ref, "restored": restored,
             "unchanged": kept, "forced": bool(args.force), "files": rows,
             "exit": 0}
+
+
+def check_out_path(repo: Path, raw: str) -> Path:
+    """Validate --out: must resolve inside the repo or the system temp dir,
+    never inside a .git component, with a .diff/.patch suffix and a
+    non-secret filename."""
+    out = Path(raw)
+    out = (out if out.is_absolute() else Path.cwd() / out).resolve()
+    if any(part.lower() == ".git" for part in out.parts):
+        raise Deferred("invalid-out-path", 2, badPath=raw)
+    name = out.name.lower()
+    if (out.suffix.lower() not in (".diff", ".patch")
+            or name in FORBIDDEN_NAMES or SECRET_PATH_RE.search(name)
+            or out.is_dir()):
+        raise Deferred("invalid-out-path", 2, badPath=raw)
+    temp_root = Path(tempfile.gettempdir()).resolve()
+    if not (out.is_relative_to(repo) or out.is_relative_to(temp_root)):
+        raise Deferred("invalid-out-path", 2, badPath=raw)
+    return out
 
 
 def cmd_make_patch(args) -> dict:
@@ -518,7 +566,7 @@ def cmd_make_patch(args) -> dict:
     header = ("# AWX-PATCH: task_id={}, agent={}, stage={}, base_commit={}, "
               "created_at={}\n".format(args.task_id, agent, args.stage,
                                        commit, created)).encode("utf-8")
-    out_path = Path(args.out)
+    out_path = check_out_path(repo, args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(header + diff_p.stdout)
     summary = numstat(repo, commit, paths)
@@ -597,7 +645,8 @@ def parse_iso(text: str) -> datetime | None:
 
 def cmd_prune(args) -> dict:
     repo, _directory = resolve_repo(args.repo)
-    cutoff = datetime.now(timezone.utc) - timedelta(days=args.days)
+    days = max(1.0, args.days)
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     pruned, kept, skipped = [], [], []
     for row in list_refs(repo, args.agent, args.task_id):
         created = parse_iso(row["createdAt"])
@@ -616,7 +665,7 @@ def cmd_prune(args) -> dict:
         else:
             skipped.append({"ref": row["ref"],
                             "reason": gate.git_stderr_tail(delete.stderr)})
-    return {"outcome": "pruned", "days": args.days,
+    return {"outcome": "pruned", "days": days,
             "cutoffUtc": cutoff.isoformat(timespec="seconds"),
             "dryRun": bool(args.dry_run), "pruned": pruned,
             "prunedCount": len(pruned), "keptCount": len(kept),
@@ -664,7 +713,8 @@ def build_parser() -> argparse.ArgumentParser:
     listed.set_defaults(func=cmd_list)
 
     prune = sub.add_parser("prune")
-    prune.add_argument("--days", type=float, default=14)
+    prune.add_argument("--days", type=float, default=14,
+                       help="minimum 1; smaller values clamp to 1 day")
     prune.add_argument("--dry-run", action="store_true")
     prune.add_argument("--agent", default=None)
     prune.add_argument("--task-id", default=None)

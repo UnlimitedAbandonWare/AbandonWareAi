@@ -157,6 +157,23 @@ class AgentPortLeaseTest(unittest.TestCase):
         self.assertEqual(self.rt.load_lease(lease_id)["state"], "reserved")
         self.assertTrue(self.rt.release("agent-a", "session-a", lease_id)["ok"])
 
+    def test_expired_only_release_rechecks_heartbeat_under_allocation_lock(self):
+        lease_id = self.rt.acquire("agent-a", "session-a", port_range=(49000, 49010))["lease"]["leaseId"]
+        original_expiry = "2000-01-01T00:00:00Z"
+        lease = self.rt.load_lease(lease_id)
+        lease["expiresAt"] = original_expiry
+        self.rt.save_lease(lease)
+        self.assertTrue(self.rt.heartbeat("agent-a", "session-a", lease_id)["ok"])
+        kept = self.rt.release("agent-a", "session-a", lease_id, expired_only=True)
+        self.assertEqual(kept["cause"], "lease-heartbeat-live-or-unverified")
+        self.assertEqual(self.rt.load_lease(lease_id)["state"], "reserved")
+        lease["expiresAt"] = "invalid"
+        self.rt.save_lease(lease)
+        self.assertFalse(self.rt.release("agent-a", "session-a", lease_id, expired_only=True)["ok"])
+        lease["expiresAt"] = original_expiry
+        self.rt.save_lease(lease)
+        self.assertTrue(self.rt.release("agent-a", "session-a", lease_id, expired_only=True)["ok"])
+
     def test_parallel_acquires_get_distinct_ports(self):
         self.rt.port_bindable = lambda port: True
         self.rt.listen_owner = lambda port: None

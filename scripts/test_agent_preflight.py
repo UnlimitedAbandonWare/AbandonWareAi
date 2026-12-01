@@ -7,6 +7,9 @@ import unittest
 from unittest.mock import patch
 import contextlib
 import io
+import os
+from datetime import datetime, timedelta, timezone
+import uuid
 
 
 SCRIPT = Path(__file__).with_name("agent_preflight.py")
@@ -35,6 +38,119 @@ def journal_task(task_id, agent):
             "result": None, "startedAtUtc": "2026-09-26T00:00:00+00:00",
             "updatedAtUtc": "2026-09-26T00:01:00+00:00", "eventCount": 1,
             "scopeCount": 2, "purpose": "x" * 400}
+
+
+class BoundedReadOnlyTest(unittest.TestCase):
+    def test_observation_retains_protection_and_lease_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ('scripts/behavior_ratchet.py', 'configs/behavior-ratchet.json',
+                         'scripts/envboot/doctor.py', 'scripts/agent_work_guard.py',
+                         'scripts/embed_provider_order_guard.py',
+                         '__patch_drop__/source_edit_session.ps1', '.codex/hooks.json'):
+                target = root / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text('{}', encoding='utf-8')
+            clock, calls = [0.0], []
+
+            def probe(argv, cwd, timeout=30):
+                calls.append((argv, timeout))
+                clock[0] += timeout
+                return {'status': 'ok', 'result': {'sourceLeaseBlockingCount': 100,
+                        'sourceLeases': [{'topic': 'fixture', 'targets': ['path'] * 10,
+                                          'purpose': 'private task prose'}] * 100}}
+
+            with patch.object(AP, 'run_json', side_effect=probe), \
+                    patch('time.monotonic', side_effect=lambda: clock[0]):
+                out = AP.collect(root, offline_readonly=True, probe_budget_seconds=15)
+            self.assertLessEqual(sum(timeout for _, timeout in calls), 15)
+            self.assertTrue(all(0 < timeout <= 3 for _, timeout in calls))
+            self.assertEqual(calls[0][0][-4:], ['status', '--recent-registry', '--root', str(root)])
+            self.assertEqual(calls[1][0][-3:], ['list', '--active', '--recent-journals'])
+            self.assertNotIn('journals', out['signals']['peerJournals'])
+            self.assertNotIn('recentSignals', out['signals']['peerJournals'])
+            self.assertFalse(any('start' in argv or 'check' in argv for argv, _ in calls))
+            self.assertEqual(out['leaseGuidance']['blockingCount']['value'], 100)
+            leases = out['leases']['result']
+            self.assertEqual(len(leases['sourceLeases']), 5)
+            self.assertEqual(leases['sourceLeasesTotalCount'], 100)
+            self.assertTrue(leases['sourceLeasesTruncated'])
+            self.assertEqual(leases['sourceLeases'][0]['targetsTotalCount'], 10)
+            self.assertNotIn('private task prose', json.dumps(out))
+            self.assertIsNotNone(out['protections']['codexHook']['sha256'])
+            for key in ('behaviorRatchet', 'envboot'):
+                self.assertEqual(out[key]['status'], 'skipped')
+                self.assertEqual(out[key]['reason'], 'bounded-readonly-observation')
+
+    def test_exhausted_budget_does_not_launch_more_probes_or_claim_lease_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            lease = root / '__patch_drop__/source_edit_session.ps1'
+            lease.parent.mkdir()
+            lease.write_text('', encoding='utf-8')
+            clock = [0.0]
+
+            def timeout_probe(argv, cwd, timeout=30):
+                clock[0] += timeout
+                return {'status': 'unavailable', 'reason': 'TimeoutExpired'}
+
+            with patch.object(AP, 'run_json', side_effect=timeout_probe) as run, \
+                    patch('time.monotonic', side_effect=lambda: clock[0]):
+                out = AP.collect(root, offline_readonly=True, probe_budget_seconds=1)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(out['leases']['reason'], 'probe-budget-exhausted')
+            self.assertIsNone(out['leaseGuidance']['blockingCount']['value'])
+            self.assertIn('protections', out)
+
+    def test_recent_registry_sample_reports_coverage_without_changing_full_order(self):
+        from scripts.awx_device_bus import registry_status
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            registry = root / 'data' / 'device-resources' / 'registry' / 'desktop'
+            now = datetime.now(timezone.utc)
+
+            def receipt(age_seconds, file_age_seconds):
+                record = registry / (str(uuid.uuid4()) + '.json')
+                write_json(record, {
+                    'schemaVersion': 'awx.device-capabilities.v1', 'device': 'desktop',
+                    'timestamp': (now - timedelta(seconds=age_seconds)).isoformat(),
+                    'ttlSeconds': 300, 'privateField': 'must-not-leave-registry',
+                })
+                mtime = now.timestamp() - file_age_seconds
+                os.utime(record, (mtime, mtime))
+                return record
+
+            sampled = receipt(20, 2)
+            exact = receipt(5, 100)
+            receipt(-30, 1)
+            result = registry_status(root, recent_limit=2)
+
+            device = result['devices']['desktop']
+            self.assertEqual(device['freshness'], 'fresh')
+            self.assertTrue(device['registryRef'].endswith(sampled.name))
+            self.assertEqual(device['coverage'], 'recent_sample')
+            self.assertNotIn('privateField', json.dumps(result))
+            self.assertTrue(registry_status(root)['devices']['desktop']['registryRef'].endswith(exact.name))
+
+
+class StartupTest(unittest.TestCase):
+    def test_import_defers_process_hash_and_cli_modules(self):
+        import subprocess
+        import sys
+
+        code = (
+            "import importlib.util, sys\n"
+            "before = set(sys.modules)\n"
+            f"spec = importlib.util.spec_from_file_location('startup_preflight', {str(SCRIPT)!r})\n"
+            "module = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(module)\n"
+            "eager = (set(sys.modules) - before) & {'subprocess', 'hashlib', 'argparse'}\n"
+            "assert not eager, sorted(eager)\n"
+        )
+        proc = subprocess.run([sys.executable, "-B", "-c", code],
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 class PreflightSignalsTest(unittest.TestCase):

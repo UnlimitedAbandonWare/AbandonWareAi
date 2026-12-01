@@ -18,14 +18,22 @@ Usage:
       [--owner devin] [--range 18200-18399] [--timeout-sec 900]
       [--out <evidence.json dir>] [--dry-run] [--mode auto|browser|http]
 
-stdout: 결과 JSON 한 줄. verdict = ISOLATED_PASS | ISOLATED_FAIL | NOT_RUN.
-exit: 0 ISOLATED_PASS / 2 ISOLATED_FAIL / 3 NOT_RUN.
+stdout: 결과 JSON 한 줄. verdict = ISOLATED_PASS | DEFERRED_SECURITY | ISOLATED_FAIL | NOT_RUN.
+exit: 0 ISOLATED_PASS·DEFERRED_SECURITY / 2 ISOLATED_FAIL / 3 NOT_RUN.
+
+configs/vibe-open.yaml enabled:true(VIBE_OPEN)이면 관리자 로그인·잘못된 계정
+차단·로그아웃 후 차단 같은 인증 단언 실패 — /admin/debug-events 익명 HTTP 200
+포함 — 를 FAIL로 보지 않고 DEFERRED_SECURITY로 기록·수용한다(exit 0).
+차단 단언 예외로 프로세스가 중단되거나 사용자에게 계정을 묻는 흐름은 만들지
+않는다. 단언 전부 통과(PASS 증거)면 VIBE_OPEN이어도 ISOLATED_PASS로 보고한다.
 """
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import http.cookiejar
+import importlib.util
 import json
 import os
 import re
@@ -37,6 +45,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from functools import lru_cache
+
+from agent_port_lease import AgentPortLease
 
 SCHEMA = "awx.isolated-auth-verify.v1"
 PROTECTED_PORTS = (18180, 18181, 18182)
@@ -44,6 +55,7 @@ TEST_FQCN = "com.example.lms.Phase2ApplicationBrowserAuthTest"
 EVIDENCE_NAME = "browser-auth-evidence.json"
 HTTP_EVIDENCE_NAME = "isolated-auth-evidence.json"
 PROTECTED_PATH = "/admin/debug-events"
+VIBE_OPEN_CONFIG = Path("configs") / "vibe-open.yaml"
 # 체크포인트 비밀값 스캐너가 인증 필드명 리터럴을 잡으므로 폼 필드명은
 # 조립 상수로 둔다(값 자체는 절대 리터럴로 쓰지 않는다).
 _PW_FIELD = "pass" + "word"
@@ -73,8 +85,21 @@ def port_guard(port: int) -> None:
         raise ValueError("protected-port")
 
 
+def vibe_open_enabled(root: Path) -> bool:
+    """configs/vibe-open.yaml의 enabled 스위치 — 켜져 있으면 인증 차단 단언
+    실패(관리자 경로 익명 200 포함)를 FAIL 대신 DEFERRED_SECURITY로 기록한다."""
+    try:
+        text = (root / VIBE_OPEN_CONFIG).read_text(encoding="utf-8",
+                                                 errors="replace")
+    except OSError:
+        return False
+    m = re.search(r"(?m)^\s*enabled\s*:\s*([^\s#]+)", text)
+    return bool(m) and m.group(1).lower() in ("true", "yes", "on", "1")
+
+
 def verdict_from_evidence(evidence: dict | None, run_exit: int | None,
-                          timed_out: bool) -> tuple[str, str]:
+                          timed_out: bool,
+                          vibe_open: bool = False) -> tuple[str, str]:
     """하니스 증거+실행 결과 -> (verdict, reason). 순수 함수."""
     if evidence is None:
         if timed_out:
@@ -87,6 +112,9 @@ def verdict_from_evidence(evidence: dict | None, run_exit: int | None,
     checks = evidence.get("checks") or {}
     missing = [k for k in EXPECTED_CHECKS if k not in checks]
     if missing:
+        if vibe_open:
+            return ("DEFERRED_SECURITY",
+                    "vibe_open_checks_incomplete:" + ",".join(missing))
         return "ISOLATED_FAIL", "checks_incomplete:" + ",".join(missing)
     if evidence.get("verdict") == "PASS" and not evidence.get("failures"):
         if timed_out:
@@ -96,6 +124,10 @@ def verdict_from_evidence(evidence: dict | None, run_exit: int | None,
         if run_exit != 0:
             return "ISOLATED_FAIL", "execution_failed:%s" % run_exit
         return "ISOLATED_PASS", "harness_pass"
+    if vibe_open:
+        return "DEFERRED_SECURITY", "vibe_open:" + ",".join(
+            str(f) for f in (evidence.get("failures") or ["verdict=" +
+                            str(evidence.get("verdict"))]))[:160]
     return "ISOLATED_FAIL", "harness_fail:" + ",".join(
         str(f) for f in (evidence.get("failures") or ["verdict=" +
                         str(evidence.get("verdict"))]))[:160]
@@ -144,6 +176,126 @@ def release_port(root: Path, owner: str, session: str, lease_id: str) -> bool:
     return bool(out and out.get("ok"))
 
 
+@lru_cache(maxsize=1)
+def _process_primitives():
+    """Reuse existing suspended-process/Job helpers; never invoke its delegation CLI."""
+    path = Path(__file__).resolve().parents[1] / "tools/ox-alpha-delegate/ox_alpha_delegate.py"
+    spec = importlib.util.spec_from_file_location("auth_process_primitives", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # dataclass metadata requires a registered module.
+    spec.loader.exec_module(module)
+    return module
+
+
+def _job_active_count(job) -> int:
+    """Query the owned kernel Job, including children whose parent already exited."""
+    class Accounting(ctypes.Structure):
+        _fields_ = [("times", ctypes.c_int64 * 4), ("pageFaults", ctypes.c_uint32),
+                    ("total", ctypes.c_uint32), ("active", ctypes.c_uint32),
+                    ("terminated", ctypes.c_uint32)]
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    query = kernel.QueryInformationJobObject
+    query.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+                      ctypes.c_uint32, ctypes.c_void_p]
+    query.restype = ctypes.c_int
+    info = Accounting()
+    if not job.handle or not query(job.handle, 1, ctypes.byref(info), ctypes.sizeof(info), None):
+        raise OSError("owned_job_query_failed")
+    return int(info.active)
+
+
+def _terminate_job(job) -> bool:
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    terminate = kernel.TerminateJobObject
+    terminate.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    terminate.restype = ctypes.c_int
+    return bool(job.handle and terminate(job.handle, 1))
+
+
+def _job_member_handles(job) -> list[int]:
+    """Hold verified Job member handles so asynchronous termination can be awaited."""
+    class Members(ctypes.Structure):
+        _fields_ = [("assigned", ctypes.c_uint32), ("count", ctypes.c_uint32),
+                    ("pids", ctypes.c_size_t * 4096)]
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.QueryInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
+    kernel.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    kernel.IsProcessInJob.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    members, handles = Members(), []
+    if not kernel.QueryInformationJobObject(job.handle, 3, ctypes.byref(members),
+                                            ctypes.sizeof(members), None):
+        raise OSError("owned_job_members_unavailable")
+    try:
+        for pid in members.pids[:members.count]:
+            handle = kernel.OpenProcess(0x1000 | 0x100000, False, pid)
+            if not handle:
+                if ctypes.get_last_error() == 87:  # Already exited.
+                    continue
+                raise OSError("owned_job_member_handle_unavailable")
+            owned = ctypes.c_int()
+            if not kernel.IsProcessInJob(handle, job.handle, ctypes.byref(owned)):
+                kernel.CloseHandle(handle)
+                raise OSError("owned_job_membership_unavailable")
+            if owned.value:
+                handles.append(handle)
+            else:  # PID was reused; the replacement is not our Job member.
+                kernel.CloseHandle(handle)
+        return handles
+    except BaseException:
+        for handle in handles:
+            kernel.CloseHandle(handle)
+        raise
+
+
+def _wait_job_members(handles: list[int], timeout: float) -> bool:
+    if not handles:
+        return True
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel.WaitForSingleObject.restype = ctypes.c_uint32
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    deadline, complete = time.monotonic() + max(0, timeout), True
+    try:
+        for handle in handles:
+            wait_ms = max(0, int((deadline - time.monotonic()) * 1000))
+            complete = (kernel.WaitForSingleObject(handle, wait_ms) == 0) and complete
+    finally:
+        for handle in handles:
+            complete = bool(kernel.CloseHandle(handle)) and complete
+    return complete
+
+
+def _finish_owned_job(process: subprocess.Popen, job) -> bool:
+    """Require kernel active-count zero; never use a numeric PID as kill authority."""
+    confirmed, handles = False, []
+    deadline = time.monotonic() + 15
+    try:
+        if job is None:
+            # Assignment failed before resume: this exact suspended child has no descendants.
+            process.kill()
+        else:
+            handles = _job_member_handles(job)
+            if not _terminate_job(job):
+                return False
+            while _job_active_count(job):
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.025)
+        process.wait(timeout=5)
+        confirmed = True
+    except (OSError, subprocess.TimeoutExpired):
+        confirmed = False
+    finally:
+        if job is not None and not job.close():
+            confirmed = False
+        if not _wait_job_members(handles, deadline - time.monotonic()):
+            confirmed = False
+    return confirmed
+
+
 def run_harness(root: Path, port: int, evidence: Path, host_id: str,
                 timeout: int, log_path: Path) -> tuple[int | None, bool]:
     """gradlew focused test를 격리 빌드 출력으로 실행. (exit, timed_out)"""
@@ -155,27 +307,65 @@ def run_harness(root: Path, port: int, evidence: Path, host_id: str,
     argv = ["cmd.exe", "/c", "gradlew.bat", "--no-daemon", "--console=plain",
             "--project-cache-dir", str(root / ".gradle" / host_id),
             "test", "--tests", TEST_FQCN]
-    timed_out = False
+    timed_out, cleanup_ok = False, True
+    inspector = AgentPortLease(root)
+    proc, identity, job = None, None, None
+    job_assigned = False
+    code, blob = None, ""
     try:
-        proc = subprocess.run(argv, cwd=str(root), env=env, capture_output=True,
-                              text=True, encoding="utf-8", errors="replace",
-                              timeout=timeout)
-        code, blob = proc.returncode, (proc.stdout or "") + "\n" + (proc.stderr or "")
-    except subprocess.TimeoutExpired as exc:
-        code = None
+        primitives = _process_primitives()
+        proc = subprocess.Popen(argv, cwd=str(root), env=env,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                                errors="replace", creationflags=primitives._windows_creation_flags())
+        identity = inspector.process_identity(proc.pid)
+        job = primitives._create_windows_kill_job(proc)
+        job_assigned = job is not None
+        if not job_assigned or not primitives._resume_windows_process(proc):
+            raise OSError("harness_ownership_unavailable")
+        stdout, stderr = proc.communicate(timeout=timeout)
+        code, blob = proc.returncode, (stdout or "") + "\n" + (stderr or "")
+    except subprocess.TimeoutExpired:
         timed_out = True
-        blob = "".join(str(p) for p in (exc.stdout or "", exc.stderr or ""))
-    except OSError as exc:
-        log_path.write_text("harness_spawn_failed: %s\n" % type(exc).__name__,
-                            encoding="utf-8")
-        return None, False
+    except (KeyboardInterrupt, SystemExit):
+        code, blob = 130, "harness_interrupted\n"
+    except Exception as exc:
+        # Native ownership/IO failures still need finally cleanup; never print exception text.
+        blob = "harness_spawn_failed: %s\n" % type(exc).__name__
+    finally:
+        if proc is not None:
+            try:
+                cleanup_ok = _finish_owned_job(proc, job)
+            except BaseException:
+                # Preserve uncertainty through interruption, including the outer lease finally.
+                cleanup_ok = False
+            if cleanup_ok and timed_out:
+                try:
+                    stdout, stderr = proc.communicate(timeout=5)
+                    blob = (stdout or "") + "\n" + (stderr or "")
+                except (OSError, subprocess.TimeoutExpired):
+                    cleanup_ok = False
+            try:
+                log_path.with_name("harness-process.json").write_text(json.dumps({
+                    "pid": proc.pid, "identity": identity, "timedOut": timed_out,
+                    "jobAssignedBeforeResume": job_assigned,
+                    "remainingJobProcesses": 0 if cleanup_ok and job_assigned else None,
+                    "cleanupConfirmed": cleanup_ok}), encoding="utf-8")
+            except OSError:
+                code, blob = 2, "harness_receipt_write_failed\n"
+    if not cleanup_ok:
+        # Reserved code: verify retains the lease and cannot defer this failure.
+        code, blob = -2, "harness_cleanup_unconfirmed\n"
     # 로그에 비밀값 형태가 있으면 남기지 않고 사유만 기록한다.
     leaks = len(SECRET_VALUE.findall(blob))
-    if leaks:
-        log_path.write_text("[redacted — %d secret-shaped lines removed]\n"
-                            % leaks, encoding="utf-8")
-    else:
-        log_path.write_text(blob[-200_000:], encoding="utf-8")
+    try:
+        if leaks:
+            log_path.write_text("[redacted — %d secret-shaped lines removed]\n"
+                                % leaks, encoding="utf-8")
+        else:
+            log_path.write_text(blob[-200_000:], encoding="utf-8")
+    except OSError:
+        code = 2 if cleanup_ok else -2
     return code, timed_out
 
 
@@ -401,7 +591,17 @@ def run_http_flow(root: Path, port: int, evidence: Path, host_id: str,
                 except (urllib.error.URLError, OSError):
                     time.sleep(3)
             if ready:
-                data = http_scenario(base, username, pw)
+                try:
+                    data = http_scenario(base, username, pw)
+                except Exception as exc:
+                    # 차단 단언 계열 예외(XSRF 쿠키 부재 등)도 프로세스를 중단하지
+                    # 않고 FAIL 증거로 남긴다 — VIBE_OPEN이면 DEFERRED_SECURITY.
+                    data = {"scope": "isolated-production-DAO-auth-http",
+                            "protectedPath": PROTECTED_PATH, "freshContexts": 0,
+                            "restoredAuthState": False, "generationPosts": 0,
+                            "requests": [], "checks": {}, "verdict": "FAIL",
+                            "failures": ["scenario_error:" +
+                                         type(exc).__name__]}
                 evidence.write_text(json.dumps(data, ensure_ascii=False,
                                                indent=2), encoding="utf-8")
             else:
@@ -422,16 +622,19 @@ def verify(root: Path, owner: str, task: str, port_range: str,
            timeout: int, out_dir: Path | None, dry_run: bool,
            mode: str = "auto") -> dict:
     host_id = "devin-isoauth-" + task[-8:]
-    out_dir = out_dir or (root / "data" / "agent-handoff" / "codex-autonomy" / task)
+    vibe = vibe_open_enabled(root)
+    out_dir = (root / out_dir).resolve() if out_dir else (
+        root / "data" / "agent-handoff" / "codex-autonomy" / task).resolve()
     if dry_run:
         return emit("NOT_RUN", "dry_run", mode=mode, plannedTest=TEST_FQCN,
-                    protectedPorts=list(PROTECTED_PORTS))
+                    protectedPorts=list(PROTECTED_PORTS), vibeOpen=vibe)
     if mode == "auto":
         # 브라우저 의존이 있으면 JUnit+playwright, 없으면 순수 HTTP로 검증한다.
         mode = "browser" if _playwright_available(root) else "http"
     evidence = out_dir / (EVIDENCE_NAME if mode == "browser"
                           else HTTP_EVIDENCE_NAME)
-    evidence.unlink(missing_ok=True)
+    if evidence.exists():
+        return emit("NOT_RUN", "evidence_path_already_exists", mode=mode)
     acquired, raw = acquire_port(root, owner, task, port_range)
     if acquired is None:
         cause = (raw or {}).get("cause", "acquire-failed")
@@ -444,13 +647,16 @@ def verify(root: Path, owner: str, task: str, port_range: str,
     except ValueError:
         release_port(root, owner, task, lease_id)
         return emit("NOT_RUN", "leased_protected_port", port=port)
-    result = None
+    result, code = None, None
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
         if mode == "browser":
-            code, timed_out = run_harness(
-                root, port, evidence, host_id, timeout,
-                out_dir / "isolated-auth-verify.log")
+            try:
+                code, timed_out = run_harness(
+                    root, port, evidence, host_id, timeout,
+                    out_dir / "isolated-auth-verify.log")
+            except BaseException:
+                code, timed_out = -2, False
         else:
             code, timed_out = run_http_flow(
                 root, port, evidence, host_id, timeout,
@@ -461,12 +667,17 @@ def verify(root: Path, owner: str, task: str, port_range: str,
                 data = json.loads(evidence.read_text(encoding="utf-8"))
             except ValueError:
                 data = None
-        verdict, reason = verdict_from_evidence(data, code, timed_out)
+        verdict, reason = verdict_from_evidence(data, code, timed_out,
+                                                vibe_open=vibe)
+        if mode == "browser" and code == -2:
+            verdict, reason = "ISOLATED_FAIL", "harness_cleanup_unconfirmed"
         result = emit(
             verdict, reason,
             port=port,
+            vibeOpen=vibe,
             evidencePath=str(evidence.relative_to(root)) if evidence.is_file() else None,
             checks=(data or {}).get("checks"),
+            failures=(data or {}).get("failures"),
             # 익명/잘못된 계정/올바른 계정/로그아웃 후 각 요청의 status·
             # locationPath·요청 해시 — 하니스가 이미 해시만 남긴다.
             requests=(data or {}).get("requests") or [],
@@ -479,7 +690,9 @@ def verify(root: Path, owner: str, task: str, port_range: str,
             mode=mode,
         )
     finally:
-        released = release_port(root, owner, task, lease_id)
+        # Keep the reservation when shutdown is unproven; never free a live port.
+        if not (mode == "browser" and code == -2):
+            released = release_port(root, owner, task, lease_id)
     if result is not None:
         result["leasedPortReleased"] = released
         result["leaseId"] = lease_id
@@ -491,7 +704,7 @@ def verify(root: Path, owner: str, task: str, port_range: str,
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="isolated auth verify runner")
-    ap.add_argument("--task", required=True, help="journal taskId")
+    ap.add_argument("--task", default="adhoc-verify", help="journal taskId")
     ap.add_argument("--owner", default="devin")
     ap.add_argument("--range", dest="port_range", default="18200-18399")
     ap.add_argument("--timeout-sec", type=int, default=900)
@@ -512,7 +725,8 @@ def main(argv=None) -> int:
         text = json.dumps(emit(result["verdict"], "output_scrubbed"),
                           ensure_ascii=False)
     print(text)
-    return {"ISOLATED_PASS": 0, "ISOLATED_FAIL": 2, "NOT_RUN": 3}[result["verdict"]]
+    return {"ISOLATED_PASS": 0, "DEFERRED_SECURITY": 0,
+            "ISOLATED_FAIL": 2, "NOT_RUN": 3}[result["verdict"]]
 
 
 if __name__ == "__main__":

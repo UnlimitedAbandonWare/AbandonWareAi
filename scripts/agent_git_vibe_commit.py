@@ -371,13 +371,20 @@ def publish_review_summary(repo: Path) -> dict:
             "reasons": [str(item)[:120] for item in reasons[:12]]}
 
 
+def _safe_exists(path: Path) -> bool:
+    try:
+        return path.exists()
+    except PermissionError:
+        return False
+
+
 def build_plan(repo: Path, directory: Path, paths: list[str], args,
                lock_report: dict, trailers: dict[str, list[str]]) -> dict:
     mode = "strict" if args.strict_staging else "preserve-foreign-staged"
     message_file = Path(args.message_file)
     message_ok = gate.message_ok(message_file)
     deletions = (len(paths) if args.untrack_ignored
-                 else sum(1 for p in paths if not (repo / p).exists()))
+                 else sum(1 for p in paths if not _safe_exists(repo / p)))
     staged = gate.inspect_index(repo, None)
     staged_paths = staged.get("stagedPaths", [])
     plan: dict = {

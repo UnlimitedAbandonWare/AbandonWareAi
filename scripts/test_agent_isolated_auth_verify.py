@@ -13,7 +13,8 @@ import re
 import sys
 import unittest
 import tempfile
-from unittest.mock import patch
+from contextlib import chdir, contextmanager
+from unittest.mock import Mock, patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -46,6 +47,21 @@ def _pass_evidence():
                    "postLogoutProtected": 302},
         "verdict": "PASS", "failures": [],
     }
+
+
+@contextmanager
+def _mock_harness(cleanup=True):
+    process, job, primitives, inspector = Mock(pid=12345), Mock(handle=987), Mock(), Mock()
+    process.communicate.return_value = ("", "")
+    process.returncode = 0
+    inspector.process_identity.return_value = {"pid": 12345, "createTime": 99}
+    primitives._create_windows_kill_job.return_value = job
+    primitives._resume_windows_process.return_value = True
+    with patch.object(m.subprocess, "Popen", return_value=process), \
+            patch.object(m, "_process_primitives", return_value=primitives), \
+            patch.object(m, "AgentPortLease", return_value=inspector), \
+            patch.object(m, "_finish_owned_job", return_value=cleanup) as finish:
+        yield process, job, primitives, finish
 
 
 class IsolatedAuthVerifyTest(unittest.TestCase):
@@ -122,7 +138,7 @@ class IsolatedAuthVerifyTest(unittest.TestCase):
     def test_spawn_error_does_not_publish_private_exception_text(self):
         with tempfile.TemporaryDirectory() as folder:
             log = Path(folder) / "run.log"
-            with patch.object(m.subprocess, "run", side_effect=OSError(
+            with patch.object(m.subprocess, "Popen", side_effect=OSError(
                     "pass" + "word=" + "synthetic-private-marker")):
                 observed = m.run_harness(Path(folder), 18234,
                     Path(folder) / m.EVIDENCE_NAME, "synthetic", 1, log)
@@ -148,6 +164,23 @@ class IsolatedAuthVerifyTest(unittest.TestCase):
             self.assertEqual("port_release_failed", result["reason"])
             self.assertIsNone(result["sharedPortContacts"])
 
+    def test_relative_output_preserves_browser_result_and_releases_port(self):
+        with tempfile.TemporaryDirectory() as folder, chdir(folder):
+            root = Path(folder).resolve()
+            def fake_harness(root, port, evidence, *args):
+                evidence.write_text(json.dumps(_pass_evidence()), encoding="utf-8")
+                return 0, False
+            with patch.object(m, "acquire_port", return_value=(
+                    {"port": 18234, "leaseId": "synthetic-lease"}, {})), \
+                    patch.object(m, "run_harness", side_effect=fake_harness), \
+                    patch.object(m, "release_port", return_value=True) as release:
+                result = m.verify(root, "synthetic", "relative-output-task", "18200-18399",
+                                  1, Path("evidence"), False, mode="browser")
+            self.assertEqual("ISOLATED_PASS", result["verdict"])
+            self.assertEqual(Path("evidence") / m.EVIDENCE_NAME, Path(result["evidencePath"]))
+            self.assertTrue(result["leasedPortReleased"])
+            release.assert_called_once_with(root, "synthetic", "relative-output-task", "synthetic-lease")
+
     def test_dry_run_is_not_run(self):
         root = Path(__file__).resolve().parent.parent
         result = m.verify(root, "devin", "dryrun-task", "18200-18399",
@@ -156,6 +189,180 @@ class IsolatedAuthVerifyTest(unittest.TestCase):
         self.assertEqual("dry_run", result["reason"])
         blob = json.dumps(result, ensure_ascii=False)
         self.assertEqual(0, m.secret_leak_count(blob))
+
+    def test_existing_evidence_is_preserved_without_starting_a_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            output = root / "evidence"
+            output.mkdir()
+            evidence = output / m.EVIDENCE_NAME
+            original = json.dumps(_pass_evidence()).encode()
+            evidence.write_bytes(original)
+            with patch.object(m, "acquire_port") as acquire:
+                result = m.verify(root, "codex", "fresh-only", "18291-18291",
+                                  1, output, False, mode="browser")
+            self.assertEqual("NOT_RUN", result["verdict"])
+            self.assertEqual("evidence_path_already_exists", result["reason"])
+            self.assertEqual(original, evidence.read_bytes())
+            acquire.assert_not_called()
+
+    def test_timeout_terminates_owned_tree_before_waiting(self):
+        with tempfile.TemporaryDirectory() as folder, _mock_harness() as (process, job, primitives, finish):
+            process.communicate.side_effect = [m.subprocess.TimeoutExpired("synthetic", 1), ("", "")]
+            observed = m.run_harness(Path(folder), 18291,
+                                    Path(folder) / m.EVIDENCE_NAME, "synthetic", 1,
+                                    Path(folder) / "run.log")
+        self.assertEqual((None, True), observed)
+        finish.assert_called_once_with(process, job)
+        self.assertEqual(5, process.communicate.call_args.kwargs["timeout"])
+
+    def test_process_identity_mismatch_never_kills_reused_pid(self):
+        process, job = Mock(pid=12345), Mock(handle=987)
+        job.close.return_value = True
+        with patch.object(m, "_job_member_handles", return_value=[]), patch.object(m, "_terminate_job", return_value=True) as terminate, \
+                patch.object(m, "_job_active_count", return_value=0), \
+                patch.object(m.AgentPortLease, "kill_process") as kill_pid:
+            self.assertTrue(m._finish_owned_job(process, job))
+        terminate.assert_called_once_with(job)
+        kill_pid.assert_not_called()
+        process.kill.assert_not_called()
+
+    def test_cleanup_waits_for_recorded_descendants(self):
+        process, job = Mock(), Mock(handle=987)
+        job.close.return_value = True
+        with patch.object(m, "_job_member_handles", return_value=[]), patch.object(m, "_terminate_job", return_value=True), \
+                patch.object(m, "_job_active_count", side_effect=[2, 1, 0]) as count, \
+                patch.object(m.time, "sleep"):
+            self.assertTrue(m._finish_owned_job(process, job))
+        self.assertEqual(3, count.call_count)
+        process.wait.assert_called_once_with(timeout=5)
+        job.close.assert_called_once()
+
+    def test_failed_cleanup_cannot_return_successful_harness_exit(self):
+        with tempfile.TemporaryDirectory() as folder, _mock_harness(cleanup=False):
+            log = Path(folder) / "run.log"
+            observed = m.run_harness(Path(folder), 18291,
+                                    Path(folder) / m.EVIDENCE_NAME, "synthetic", 1, log)
+            self.assertEqual(-2, observed[0])
+            self.assertIn("harness_cleanup_unconfirmed", log.read_text(encoding="utf-8"))
+
+    def test_parent_exit_does_not_certify_an_unstopped_descendant(self):
+        with tempfile.TemporaryDirectory() as folder, _mock_harness(cleanup=False) as (process, job, _, finish):
+            process.poll.return_value = 0
+            observed = m.run_harness(Path(folder), 18291,
+                                    Path(folder) / m.EVIDENCE_NAME, "synthetic", 1,
+                                    Path(folder) / "run.log")
+            receipt = json.loads((Path(folder) / "harness-process.json").read_text())
+        self.assertNotEqual(0, observed[0])
+        self.assertFalse(receipt["cleanupConfirmed"])
+        finish.assert_called_once_with(process, job)
+
+    def test_cleanup_failure_retains_lease_and_is_never_deferred(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(m, "vibe_open_enabled", return_value=True), \
+                patch.object(m, "acquire_port", return_value=(
+                    {"port": 18291, "leaseId": "synthetic-lease"}, {})), \
+                patch.object(m, "run_harness", return_value=(-2, True)), \
+                patch.object(m, "release_port") as release:
+            result = m.verify(Path(folder), "codex", "cleanup-failure", "18291-18291",
+                              1, None, False, mode="browser")
+        self.assertEqual("ISOLATED_FAIL", result["verdict"])
+        self.assertEqual("harness_cleanup_unconfirmed", result["reason"])
+        self.assertFalse(result["leasedPortReleased"])
+        release.assert_not_called()
+
+    def test_reused_descendant_pid_is_not_terminated_after_parent_exit(self):
+        process, job = Mock(pid=12345), Mock(handle=987)
+        process.poll.return_value = 0
+        job.close.return_value = True
+        with patch.object(m, "_job_member_handles", return_value=[]), patch.object(m, "_terminate_job", return_value=True), \
+                patch.object(m, "_job_active_count", return_value=0), \
+                patch.object(m.subprocess, "run") as command:
+            self.assertTrue(m._finish_owned_job(process, job))
+        command.assert_not_called()  # No taskkill/PID lookup can adopt a replacement process.
+        process.kill.assert_not_called()
+
+    def test_owned_orphan_is_terminated_after_parent_exit(self):
+        process, job = Mock(), Mock(handle=987)
+        process.poll.return_value = 0
+        job.close.return_value = True
+        with patch.object(m, "_job_member_handles", return_value=[]), patch.object(m, "_terminate_job", return_value=True) as terminate, \
+                patch.object(m, "_job_active_count", side_effect=[1, 0]), \
+                patch.object(m.time, "sleep"):
+            self.assertTrue(m._finish_owned_job(process, job))
+        terminate.assert_called_once_with(job)
+
+    def test_no_observed_children_does_not_prove_cleanup(self):
+        process, job = Mock(), Mock(handle=987)
+        process.poll.return_value = 0
+        job.close.return_value = True
+        with patch.object(m, "_job_member_handles", return_value=[]), patch.object(m, "_terminate_job", return_value=True), \
+                patch.object(m, "_job_active_count", side_effect=OSError("unavailable")):
+            self.assertFalse(m._finish_owned_job(process, job))
+        job.close.assert_called_once()
+
+    def test_interrupt_with_unknown_cleanup_keeps_the_lease(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(m, "acquire_port", return_value=(
+                    {"port": 18291, "leaseId": "synthetic-lease"}, {})), \
+                patch.object(m, "run_harness", side_effect=KeyboardInterrupt), \
+                patch.object(m, "release_port") as release:
+            result = m.verify(Path(folder), "codex", "interrupted", "18291-18291",
+                              1, None, False, mode="browser")
+        self.assertEqual("ISOLATED_FAIL", result["verdict"])
+        release.assert_not_called()
+
+    def test_receipt_failure_does_not_erase_cleanup_uncertainty(self):
+        with tempfile.TemporaryDirectory() as folder, _mock_harness(cleanup=False), \
+                patch.object(Path, "write_text", side_effect=OSError("synthetic-private-value")):
+            result = m.run_harness(Path(folder), 18291,
+                                   Path(folder) / m.EVIDENCE_NAME, "synthetic", 1,
+                                   Path(folder) / "run.log")
+        self.assertEqual(-2, result[0])
+
+    def test_job_assignment_failure_never_resumes_child(self):
+        with tempfile.TemporaryDirectory() as folder, _mock_harness() as (process, _, primitives, finish):
+            primitives._create_windows_kill_job.return_value = None
+            result = m.run_harness(Path(folder), 18291,
+                                   Path(folder) / m.EVIDENCE_NAME, "synthetic", 1,
+                                   Path(folder) / "run.log")
+        primitives._resume_windows_process.assert_not_called()
+        process.communicate.assert_not_called()
+        finish.assert_called_once_with(process, None)
+        self.assertIsNone(result[0])
+
+    @unittest.skipUnless(m.os.name == "nt", "Windows kernel Job contract")
+    def test_kernel_job_cleans_unobserved_orphan_and_preserves_unrelated_process(self):
+        # No server/browser/provider: exercise the exact fast-parent-exit race with synthetic Python children.
+        primitives = m._process_primitives()
+        idle = "import time; time.sleep(60)"
+        unrelated = m.subprocess.Popen([sys.executable, "-c", idle],
+                                        stdout=m.subprocess.DEVNULL, stderr=m.subprocess.DEVNULL)
+        process, job = None, None
+        try:
+            source = ("import subprocess,sys; p=subprocess.Popen([sys.executable,'-c',"
+                      + repr(idle) + "],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,"
+                      "stderr=subprocess.DEVNULL); print(p.pid,flush=True)")
+            process = m.subprocess.Popen([sys.executable, "-c", source],
+                                        stdout=m.subprocess.PIPE, stderr=m.subprocess.PIPE,
+                                        text=True, creationflags=primitives._windows_creation_flags())
+            job = primitives._create_windows_kill_job(process)
+            self.assertIsNotNone(job)
+            self.assertEqual(1, m._job_active_count(job))
+            self.assertTrue(primitives._resume_windows_process(process))
+            output, _ = process.communicate(timeout=5)
+            self.assertEqual(0, process.returncode)
+            child_pid = int(output.strip())
+            inspector = m.AgentPortLease(Path.cwd())
+            self.assertIsNotNone(inspector.process_identity(child_pid))
+            self.assertTrue(m._finish_owned_job(process, job))
+            self.assertIsNone(inspector.process_identity(child_pid))
+            self.assertIsNone(unrelated.poll())
+        finally:
+            if process is not None and (job is None or job.handle is not None):
+                m._finish_owned_job(process, job)
+            unrelated.kill()
+            unrelated.wait(timeout=5)
 
 
 if __name__ == "__main__":

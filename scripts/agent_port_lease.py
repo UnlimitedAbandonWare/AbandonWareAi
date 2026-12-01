@@ -79,6 +79,8 @@ def parse_iso(text):
     try:
         moment = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
     except ValueError:
+        # nmb1110: best-effort — unparseable timestamp maps to None; holds_port
+        # then errs toward still-holding, the conservative direction.
         return None
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
@@ -118,6 +120,16 @@ def result(ok, cause=None, exit_code=0, **extra):
     return body
 
 
+def _nmb_warn(func, exc, detail=None):
+    """Surface a swallowed best-effort failure on stderr; never touches stdout."""
+    try:
+        message = ((str(detail) + ": ") if detail else "") + (str(exc) or "")
+        line = "[NMB] " + str(func) + ": " + type(exc).__name__ + ": " + message[:80]
+        print(redact(line), file=sys.stderr)
+    except Exception:
+        pass
+
+
 class AgentPortLease:
     def __init__(self, root):
         self.root = Path(root).resolve()
@@ -151,6 +163,8 @@ class AgentPortLease:
                         locked = True
                         break
                     except OSError:
+                        # nmb1110: best-effort — expected lock contention; the
+                        # deadline path raises alloc-lock-busy, never hides it.
                         if time.monotonic() >= deadline:
                             raise LeaseError("alloc-lock-busy", 3)
                         time.sleep(0.02)
@@ -170,20 +184,24 @@ class AgentPortLease:
                         import fcntl
                         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
                 except OSError:
+                    # nmb1110: best-effort — unlock failure is harmless; the
+                    # handle is still closed on the next line.
                     pass
             handle.close()
 
     def port_bindable(self, port):
-        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
-            if os.name == "nt":
-                probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            probe.bind(("127.0.0.1", int(port)))
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                if os.name == "nt":
+                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                # A wildcard bind covers loopback and wildcard listeners without
+                # consuming an ephemeral source port for a TCP connection.
+                probe.bind(("0.0.0.0", int(port)))
             return True
         except OSError:
+            # nmb1110: best-effort — probe contract: bind failure IS the answer
+            # (port occupied), not a hidden error.
             return False
-        finally:
-            probe.close()
 
     def listen_owner(self, port):
         if os.name != "nt":
@@ -193,7 +211,8 @@ class AgentPortLease:
                 ["netstat", "-ano", "-p", "tcp"],
                 capture_output=True, timeout=5, check=False,
             )
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            _nmb_warn("listen_owner", exc)
             return None
         decoded = (completed.stdout or b"").decode("utf-8", errors="replace")
         for line in decoded.splitlines():
@@ -205,7 +224,8 @@ class AgentPortLease:
             try:
                 return int(parts[-1])
             except ValueError:
-                return None
+                # nmb1110: one malformed row must not hide the real occupant.
+                continue
         return None
 
     def process_identity(self, pid):
@@ -216,6 +236,8 @@ class AgentPortLease:
             try:
                 os.kill(pid, 0)
             except OSError:
+                # nmb1110: best-effort — None means "no provable live identity";
+                # callers treat it as not-alive only on the stop path.
                 return None
             return {"pid": pid, "createTime": None}
         import ctypes
@@ -275,7 +297,8 @@ class AgentPortLease:
         for path in sorted(folder.glob("apl-*.json")):
             try:
                 found.append(json.loads(path.read_text(encoding="utf-8")))
-            except (OSError, json.JSONDecodeError):
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                _nmb_warn("list_leases", exc, detail=path.name)
                 continue
         return found
 
@@ -311,13 +334,17 @@ class AgentPortLease:
             data = data[-8_000_000:]
             data = data.split(b"\n", 1)[-1]
         rows = []
+        warned = False
         for line in data.decode("utf-8", errors="replace").splitlines():
             line = line.strip()
             if not line:
                 continue
             try:
                 rows.append(json.loads(line))
-            except json.JSONDecodeError:
+            except json.JSONDecodeError as exc:
+                if not warned:
+                    _nmb_warn("read_traces", exc)
+                    warned = True
                 continue
         return rows
 
@@ -456,13 +483,13 @@ class AgentPortLease:
             raise LeaseError("owner-mismatch", 3)
         return lease
 
-    def release(self, owner, session, lease_id):
+    def release(self, owner, session, lease_id, *, expired_only=False):
         try:
-            return self._release_owned(owner, session, lease_id)
+            return self._release_owned(owner, session, lease_id, expired_only=expired_only)
         except LeaseError as exc:
             return result(False, exc.cause, exc.exit_code)
 
-    def _release_owned(self, owner, session, lease_id):
+    def _release_owned(self, owner, session, lease_id, *, expired_only=False):
         with self.allocation_lock():
             lease = self._require_owned(lease_id, owner, session)
             if lease.get("state") == "cleanup_pending":
@@ -471,6 +498,13 @@ class AgentPortLease:
                 return result(False, "process-still-running", 3, lease=self._public_lease(lease))
             if lease.get("state") == "released":
                 return result(True, lease=self._public_lease(lease))
+            if expired_only:
+                if lease.get("state") not in {"stopped", "expired"}:
+                    expires = parse_iso(lease.get("expiresAt"))
+                    if expires is None or expires >= utc_now():
+                        return result(False, "lease-heartbeat-live-or-unverified", 3, lease=self._public_lease(lease))
+                if lease.get("pid") or not self.port_bindable(int(lease["port"])):
+                    return result(False, "port-release-unconfirmed", 3, lease=self._public_lease(lease))
             lease["state"] = "released"
             lease["endedAt"] = iso(utc_now())
             lease["cause"] = None
@@ -1046,6 +1080,8 @@ class AgentPortLease:
             try:
                 print("cleanup-pending-record-failed: " + type(record_error).__name__, file=sys.stderr)
             except BaseException:
+                # nmb1110: best-effort — preserve the original close exception
+                # even with closed output.
                 pass  # Preserve the original close exception even with closed output.
             if error is None and not isinstance(record_error, Exception):
                 raise
@@ -1149,6 +1185,25 @@ class AgentPortLease:
         return self._public_lease(self._require_owned(lease_id, owner, session))
 
 
+def list_port_owners(store_dir: str | Path | None = None) -> list[dict]:
+    """Read the ownership fields of leases that currently hold their ports."""
+    tool = AgentPortLease(Path(__file__).resolve().parent.parent)
+    if store_dir is not None:
+        tool.store = Path(store_dir)
+    now = utc_now()
+    fields = ("port", "owner", "session", "service", "pid", "state", "leaseId")
+    return [
+        {**{key: lease.get(key) for key in fields}, "expiresAtUtc": lease.get("expiresAt")}
+        for lease in tool.list_leases()
+        if isinstance(lease, dict) and tool.holds_port(lease, now)
+    ]
+
+
+def lookup_port_owner(port: int, store_dir: str | Path | None = None) -> dict | None:
+    """Return the active lease's owner record, or None if the port is unleased."""
+    return next((row for row in list_port_owners(store_dir) if row["port"] == port), None)
+
+
 def ctypes_filetime():
     import ctypes
     class FILETIME(ctypes.Structure):
@@ -1189,6 +1244,9 @@ def build_parser():
         command.add_argument("--lease", required=True)
         if name == "heartbeat":
             command.add_argument("--ttl-seconds", type=int, default=1800)
+        elif name == "release":
+            command.add_argument("--expired-only", action="store_true",
+                                 help="recheck lease expiry and port availability under the allocation lock")
 
     start = sub.add_parser("start", parents=[shared])
     common(start)
@@ -1254,6 +1312,10 @@ def build_parser():
     common(reap)
 
     sub.add_parser("contract", parents=[shared])
+    owner_of = sub.add_parser("owner-of", parents=[shared], help="Read active port lease ownership")
+    owner_of.add_argument("--port", type=int, required=True)
+    owner_of.add_argument("--store-dir", type=Path)
+    owner_of.add_argument("--json", action="store_true", help="Print JSON (the default)")
     return parser
 
 
@@ -1268,6 +1330,13 @@ def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
     tool = AgentPortLease(args.root)
+    if args.action == "owner-of":
+        if not 1 <= args.port <= 65535:
+            parser.error("--port must be between 1 and 65535")
+        owner = lookup_port_owner(args.port, args.store_dir or tool.store)
+        print(json.dumps({"ok": True, "port": args.port, "leased": owner is not None, "owner": owner},
+                         ensure_ascii=True))
+        return 0
     try:
         if args.action == "contract":
             body = result(True, protectedPorts=sorted(PROTECTED_PORTS), defaultRange=list(DEFAULT_RANGE),
@@ -1278,7 +1347,7 @@ def main(argv=None):
                 port=args.port, ttl_seconds=args.ttl_seconds,
             )
         elif args.action == "release":
-            body = tool.release(args.owner, args.session, args.lease)
+            body = tool.release(args.owner, args.session, args.lease, expired_only=args.expired_only)
         elif args.action == "heartbeat":
             body = tool.heartbeat(args.owner, args.session, args.lease, ttl_seconds=args.ttl_seconds)
         elif args.action == "stop":

@@ -90,6 +90,12 @@ NOISE_SUFFIX_RE = re.compile(
     r"(-?[0-9a-f]{6,8}|-?\d{8}(-\d{6})?|-r\d+|-stop|-stop-\d+)$")
 
 
+def _nmb_warn(func, exc):
+    """nmb1110: surface a swallowed failure on stderr (never secret values)."""
+    msg = "%s: %s" % (type(exc).__name__, exc)
+    sys.stderr.write("[NMB] %s: %s\n" % (func, msg[:80]))
+
+
 def kind_of(rel, base):
     parts = rel.split("/")
     ext = os.path.splitext(base)[1].lower()
@@ -141,7 +147,8 @@ def head_text(path, cap=REPORT_HEAD_BYTES):
             return ""
         with open(path, "rb") as f:
             return f.read(cap).decode("utf-8", "replace")
-    except OSError:
+    except OSError as e:
+        _nmb_warn("head_text", e)
         return ""
 
 
@@ -229,6 +236,7 @@ def collect_ref_map(root):
                         if os.lstat(p).st_size <= REF_MAX_BYTES:
                             doc_files.append(p)
                     except OSError:
+                        # nmb1110: best-effort — doc vanished between walk and lstat
                         pass
     token_docs = {}
     all_tokens = set()
@@ -237,7 +245,8 @@ def collect_ref_map(root):
         try:
             with open(p, "r", encoding="utf-8", errors="replace") as f:
                 text = f.read(REF_MAX_BYTES)
-        except OSError:
+        except OSError as e:
+            _nmb_warn("collect_ref_map", e)
             continue
         toks = set()
         for m in TOKEN_RE.finditer(text):
@@ -266,14 +275,14 @@ def journal_text_window(root, now):
             try:
                 st = os.lstat(p)
             except OSError:
-                continue
+                continue   # nmb1110: best-effort — journal vanished during walk
             if st.st_mtime < now - JOURNAL_WINDOW_SECONDS:
                 continue
             try:
                 with open(p, "r", encoding="utf-8", errors="replace") as f:
                     chunk = f.read(256 * 1024)
             except OSError:
-                continue
+                continue   # nmb1110: best-effort — skipped journal only narrows the 7d window
             texts.append(chunk)
             total += len(chunk)
             if total > JOURNAL_TEXT_CAP:
@@ -282,7 +291,10 @@ def journal_text_window(root, now):
 
 
 def live_pids(root):
-    """Live PIDs via tasklist (Windows) for the dead-pid DELETE rule."""
+    """Live PIDs via tasklist (Windows) for the dead-pid DELETE rule.
+
+    Returns None on failure: unknown liveness must keep .pid files —
+    an empty set here would mark live daemons dead-process-pid -> DELETE."""
     pids = set()
     try:
         import subprocess
@@ -292,8 +304,9 @@ def live_pids(root):
             parts = line.split('","')
             if len(parts) > 1 and parts[1].strip('"').isdigit():
                 pids.add(int(parts[1].strip('"')))
-    except Exception:
-        pass
+    except Exception as e:
+        _nmb_warn("live_pids", e)
+        return None
     return pids
 
 
@@ -349,7 +362,7 @@ def scan(root, original_dirs=None, downloads_dirs=None, progress=None,
         try:
             st = os.lstat(p)
         except OSError:
-            continue
+            continue   # nmb1110: best-effort — candidate vanished between walk and lstat
         cands.append((p, rel, st.st_size, st.st_mtime))
         sdir = session_dir_of(rel)
         if sdir and st.st_mtime > newest_by_sdir.get(sdir, 0.0):
@@ -379,6 +392,7 @@ def scan(root, original_dirs=None, downloads_dirs=None, progress=None,
             try:
                 originals_index.setdefault(os.lstat(p).st_size, []).append(p)
             except OSError:
+                # nmb1110: best-effort — unstatable file just skips the originals index
                 pass
     # non-scan parts of mixed roots (docs/* not scanned, scripts subdirs only)
     mixed = []
@@ -404,6 +418,7 @@ def scan(root, original_dirs=None, downloads_dirs=None, progress=None,
                     originals_index.setdefault(
                         os.lstat(fp).st_size, []).append(fp)
                 except OSError:
+                    # nmb1110: best-effort — unstatable file just skips the originals index
                     pass
     for mname, mroot in mixed:
         for dp, dn, fn in os.walk(mroot):
@@ -425,6 +440,7 @@ def scan(root, original_dirs=None, downloads_dirs=None, progress=None,
                     originals_index.setdefault(
                         os.lstat(fp).st_size, []).append(fp)
                 except OSError:
+                    # nmb1110: best-effort — unstatable file just skips the originals index
                     pass
     for d in downloads_dirs:
         d = os.path.abspath(d)
@@ -437,6 +453,7 @@ def scan(root, original_dirs=None, downloads_dirs=None, progress=None,
                     originals_index.setdefault(
                         os.lstat(fp).st_size, []).append(fp)
                 except OSError:
+                    # nmb1110: best-effort — unstatable file just skips the originals index
                     pass
 
     # ---- hash colliding groups only --------------------------------------
@@ -447,7 +464,8 @@ def scan(root, original_dirs=None, downloads_dirs=None, progress=None,
         if key not in sha_of:
             try:
                 sha_of[key] = sha256_file(abs_path)
-            except OSError:
+            except OSError as e:
+                _nmb_warn("ensure_sha", e)
                 sha_of[key] = None
         return sha_of[key]
 
@@ -558,7 +576,7 @@ def scan(root, original_dirs=None, downloads_dirs=None, progress=None,
         try:
             mt = os.lstat(dp).st_mtime
         except OSError:
-            continue
+            continue   # nmb1110: best-effort — dir vanished between walk and lstat
         prot = rel in tracked or under_prefix(rel, skip_prefixes) or \
             mt > now - RECENT_SECONDS or rel in all_tokens
         sdir_e = session_dir_of(rel)
@@ -677,10 +695,14 @@ def classify(rel, base, kind, tracked_f, ref_docs, recent_dir, mtime, now,
     if base.endswith(".pid"):
         try:
             pid = int(open(abs_path).read().strip())
+            if pids is None:
+                # nmb1110: pid list unavailable -> conservative keep
+                return "KEEP-LIVE", "pid-list-unavailable"
             if pid in pids:
                 return "KEEP-LIVE", "live-process-pid"
             return "DELETE", "dead-process-pid"
         except (OSError, ValueError):
+            # nmb1110: best-effort — conservative keep, why already distinct
             return "KEEP-LIVE", "unreadable-pid"
     if ref_docs:
         return "KEEP-LIVE", "referenced"
@@ -707,7 +729,7 @@ def size_is_zero(abs_path):
     try:
         return os.lstat(abs_path).st_size == 0
     except OSError:
-        return False
+        return False   # nmb1110: best-effort — unstatable is never "zero" (safe direction)
 
 
 # --------------------------------------------------------------------------
@@ -788,7 +810,8 @@ def cmd_find(args):
                          "summary": title_of(card, os.path.basename(card))})
     try:
         rows = load_catalog(root, args.catalog)
-    except OSError:
+    except OSError as e:
+        _nmb_warn("cmd_find", e)
         rows = []
     for r in rows:
         blob = " ".join([r["path"], r.get("topic") or "",
@@ -820,7 +843,8 @@ def cmd_show(args):
             return 0
     try:
         rows = load_catalog(root, args.catalog)
-    except OSError:
+    except OSError as e:
+        _nmb_warn("cmd_show", e)
         rows = []
     for r in rows:
         if r["path"] == q or r["path"].endswith("/" + q):
@@ -876,7 +900,8 @@ def cmd_prune(args):
         if os.path.isfile(p) and r["kind"] != "dir":
             try:
                 r["sha256"] = sha256_file(p)
-            except OSError:
+            except OSError as e:
+                _nmb_warn("cmd_prune", e)
                 r["sha256"] = None
     prows = plan_rows_from(act)
     ctx = {"root": os.path.abspath(args.root)}
