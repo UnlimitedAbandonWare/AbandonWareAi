@@ -625,4 +625,22 @@ class ChatSixWayOrchestrationComparisonTest {
         assertThat(HybridWebSearchProvider.romanizedSubjectVariants("스텔라이브")).contains("stellive");
         assertThat(HybridWebSearchProvider.romanizedSubjectVariants("헤비")).contains("hebi", "heavy");
     }
+
+    @Test
+    void technicalCliAndFrameworkConfigQuestionsRouteToLiteRagWhileKeepingLocalAndConceptDirect() {
+        var codexCli = decisions.decideForPublicChat(
+                "Codex CLI의 web_search 설정 옵션(cached, indexed, live, disabled)은 각각 어떻게 동작해?", 5);
+        assertThat(codexCli.route()).isEqualTo(DynamicRagRoute.LITE_RAG);
+        assertThat(codexCli.shouldSearch()).isTrue();
+
+        var springBoot = decisions.decideForPublicChat(
+                "Spring Boot server.shutdown graceful 설정은 어떻게 동작해?", 5);
+        assertThat(springBoot.route()).isEqualTo(DynamicRagRoute.LITE_RAG);
+        assertThat(springBoot.shouldSearch()).isTrue();
+
+        assertThat(decisions.decideForPublicChat("재귀 함수가 뭐야?", 5).route()).isEqualTo(DynamicRagRoute.DIRECT_ANSWER);
+        assertThat(decisions.decideForPublicChat("웹과 RAG 상태를 로컬에서 설명해줘.", 5).shouldSearch()).isFalse();
+        assertThat(decisions.decideForPublicChat("우리 프로젝트에서 ChatWorkflow가 StandardPromptBuilder를 어떻게 호출해?", 5)
+                .shouldSearch()).isFalse();
+    }
 }
