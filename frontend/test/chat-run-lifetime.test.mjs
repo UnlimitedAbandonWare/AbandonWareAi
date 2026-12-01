@@ -3,7 +3,7 @@ import vm from 'node:vm';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-const source = fs.readFileSync('main/resources/static/js/chat.js', 'utf8');
+const source = fs.readFileSync(new URL('../../main/resources/static/js/chat.js', import.meta.url), 'utf8');
 function activeFunction(name) {
   const start = new RegExp('^(?:async )?function ' + name + '\\(', 'm').exec(source)?.index;
   assert.notEqual(start, undefined, 'active function must exist: ' + name);
@@ -27,7 +27,11 @@ function fixture({ headersPending = false, attach = false, budget = 40, initialT
     document: { getElementById: () => assistant,
       querySelector: () => ({ getAttribute: () => String(budget) }) },
     window: { setInterval(fn) { const id = ++sequence; timers.set(id, fn); return id; },
-      clearInterval(id) { timers.delete(id); } },
+      clearInterval(id) { timers.delete(id); },
+      setTimeout(fn) { const id = ++sequence; timers.set(id, fn); return id; },
+      clearTimeout(id) { timers.delete(id); } },
+    setTimeout(fn) { const id = ++sequence; timers.set(id, fn); return id; },
+    clearTimeout(id) { timers.delete(id); },
     AbortController, TextDecoder, TextEncoder, DOMException, console,
     nowMs: () => now, MAX_SSE_EVENT_UTF8_BYTES: 65536, STREAM_STALE_WAIT_MS: 30000,
     activeStreamAssistant: assistant, activeStreamHeartbeatTimer: null, streamController: null,
