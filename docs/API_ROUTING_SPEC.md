@@ -1,21 +1,15 @@
 # API Routing Spec (demo-1)
 
+> 현재 호출 경로는 [API 지식 저장소](kb/api/API_INDEX.md)에서 확인한다. 아래에는 현재 오류·실행 계약과 날짜가 표시된 이전 인벤토리·설계 기록이 함께 있다.
+>
 > Snapshot date: 2026-09-18 (KST) · Machine: DESKTOP-M5NOV6K · Root: `C:\AbandonWare\demo-1\demo-1\src`
 > **Never put secret values in this file, logs, skills, PRs, or chat.** Reference env var **names** only.
 
 ## Purpose
 
-Codex / agents / humans must read this **before** adding search, RAG, transcription, embedding, or LLM calls.
+작업의 실제 호출 주체와 기능을 [API 선택과 대체](kb/api/API_ROUTING.md)에서 확인한다. 일반 공개 `/chat` 생성은 OAuth 전용이다. 다른 제품 경로의 일반 모델과 임베딩은 경로별 설정에서 API 우선 및 로컬 폴백 조건을 확인한다. 장애 기록에는 reason code, status, provider, endpoint class를 사용한다.
 
-Policy order (always):
-
-1. Prefer APIs already present in this environment (env / `.secrets/providers.json` / Spring props).
-2. Prefer **free / local** first, then **low-cost**, then **paid higher quality** only when needed.
-3. Prefer **Ollama** for chat / embed / vision when quality is acceptable. (embed 부분 폐기 2026-10-11 → API-first: `docs/agents-rules/DEMO1-EMBEDDING-API-FIRST.md`)
-4. Do **not** invent new providers or hardcode keys.
-5. On failure (0 calls, 401/403/404/429, quota, timeout), log **reason codes + status + provider + endpoint class** — never keys.
-
-Machine-readable twin: `configs/api-routing.yaml`.
+`main/resources/configs/api-routing.yaml`은 제품 런타임 클래스패스 리소스다. `configs/api-routing.yaml`은 운영 인벤토리 및 정책 검사에서 읽는 진입점이다. `policy.order`나 이전 비용 티어는 호출 표면의 실제 폴백과 함께 해석한다.
 Agent skill: `.agents/skills/demo1-api-routing-inventory/`.
 Provider limits SSOT (public docs, account details unknown): `docs/provider-limits/README.md`.
 Related existing skills: `$demo1-local-llm-gpu-gateway`, `$demo1-rag-platform`.
@@ -80,9 +74,9 @@ Spring Boot 3.3.4 / Spring Framework 6.1 and requires its own focused tests.
 
 ---
 
-## Live credential presence (names only)
+## 당시 자격 증명 인벤토리 (이름만)
 
-Observed on Desktop User/Process env and/or `.secrets/providers.json` / `.env`+`shared.env` (hard-linked).
+Historical snapshot from Desktop User/Process env and/or `.secrets/providers.json` / `.env`+`shared.env` (hard-linked).
 
 | Env var | Process/User env | Notes |
 |---|---|---|
@@ -92,7 +86,6 @@ Observed on Desktop User/Process env and/or `.secrets/providers.json` / `.env`+`
 | `TAVILY_API_KEY` | set | Web search |
 | `SERPAPI_API_KEY` | set | Web search |
 | `NAVER_CLIENT_ID` / `NAVER_CLIENT_SECRET` / `NAVER_KEYS` | in providers store | Search; process env may be empty until `use_project_keys.ps1` |
-| `KAKAO_REST_API_KEY` | in providers store | Places / maps style integrations |
 | `DEEPGRAM_API_KEY` (+ `_SECONDARY`) | set | STT |
 | `SONIOX_API_KEY` | set | STT realtime (`SONIOX_STT_MODEL=stt-rt-v5`, region `us`) |
 | `SONIOX_STT_ENABLED` | true (store) | Explicit opt-in |
@@ -208,7 +201,7 @@ OpenAI-compat base: `http://127.0.0.1:<port>/v1` · Native embed: `http://127.0.
 | code-only | Vercel AI Gateway | provider branch `LlmRouterAspect.java:1443`; manifest `cloud-models.manifest.yaml:195+` entries enabled=false; env-dependent | `ai-gateway.vercel.sh/v1` | `AI_GATEWAY_API_KEY` (`HybridLlmGatewayProbeService.java:560`) |
 
 **Code seams:** `LlmRouterAspect`, `LlmRouterBandit`, `FallbackAwareChatModel` (same-request failover executor), `ChatFallbackPolicy` + `ApiRoutingPolicySnapshot` (provider-order gate from `configs/api-routing.yaml` `chat_fallback`), `OpenAiChatModel`, `OllamaNativeChatModel`, `ChatGptOAuthRegistration`, `KeyResolver`, `ProviderGuardConfig`, `main/resources/application-llm.yaml`, `configs/models.manifest.yaml`.
-> 2026-10-13 확인: 레거시 코드 기본값 `openai.chat.model.moe:gpt-4`(main/java/com/example/lms/config/LangChainConfig.java:194)·`openai.api.model:gpt-3.5-turbo`(main/java/com/example/lms/service/ChatOrchestrator.java:329)는 각각 2026-10-23 종료(권장 대체 gpt-5.6-sol / gpt-5.6-terra) - https://developers.openai.com/api/docs/deprecations . 값 변경은 Codex 검토 항목.
+> 2026-11-28 소스 확인: 과거 `gpt-4`, `gpt-3.5-turbo` 기본값은 `LangChainConfig`와 `ChatOrchestrator`에서 각각 `gpt-5.6-sol`, `gpt-5.6-terra`로 교체되어 있다. [공식 중단 일정](https://developers.openai.com/api/docs/deprecations)
 > 2026-10-13 확인: `gemini-2.5-flash`/`gemini-2.5-pro`(application.yml:449-455 기본값)는 종료일 미발표(공식 표 "No shutdown date")이나 2026-09-18부터 과거 사용 프로젝트만 접근 - 신규는 3.5 Flash-Lite / 3.8 Flash 권장 https://ai.google.dev/gemini-api/docs/changelog , https://ai.google.dev/gemini-api/docs/deprecations .
 
 **Main-chat API-first mode (user decisions 2026-10-02/10-11; code-verified 2026-10-18):**
@@ -327,10 +320,10 @@ Never log: raw keys, Authorization headers, PCM audio, full prompts, or provider
 
 ## How agents should use this
 
-1. Open `docs/API_ROUTING_SPEC.md` and `configs/api-routing.yaml`.
-2. Run `ollama ls` and confirm ports with `/api/tags` (loopback only).
-3. Confirm env **names** present (`use_project_keys.ps1` or process env) — do not dump values.
-4. Pick lowest-cost capable route from the purpose table; escalate only on quality need or repeated local failure.
+1. 현재 작업에 해당하는 [API 색인](kb/api/API_INDEX.md)과 제품 호출 범위를 확인한다.
+2. 로컬 모델 대체를 검증하는 경우에만 Ollama 모델 목록과 해당 포트의 `/api/tags`를 확인한다.
+3. 자격 증명은 기존 resolver의 이름 및 가린 상태로 확인한다.
+4. 실행 정책, 승인된 예산과 입력·출력 호환을 충족하는 기존 경로를 선택한다.
 5. Patch existing seams (`KeyResolver`, search services, Conversate ASR, embedding model) — do not add parallel stacks.
 6. Keep LangChain4j at `1.0.1` purity (see `$demo1-rag-platform`).
 

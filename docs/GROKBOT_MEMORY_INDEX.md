@@ -1,16 +1,16 @@
 # GrokBot Sessions & Memory SSOT for Antigravity CLI
-> Generated on: 2026-11-05 08:32:58 UTC via `scripts/grok_to_agy_memory_bridge.py`
+> Generated on: 2026-11-27 16:21:38 UTC via `scripts/grok_to_agy_memory_bridge.py`
 > Purpose: Durable memory recall of GrokBot's sessions, topics, and observations for Antigravity CLI (`agy`).
 
 ## 1. Quick Stats
-- Total GrokBot Sessions: **82**
-- Total Memory Topics: **10**
-- Active Observations: **18**
+- Total GrokBot Sessions: **114**
+- Total Memory Topics: **11**
+- Active Observations: **0**
 
 ## 2. Active Standing Facts & Rules (from Grok standing contract)
 - **Project Root**: `C:\AbandonWare\demo-1\demo-1\src`
 - **Sole Remote**: `AbandonWareAi` (sole origin; no other remote is used).
-- **RTX 3090 Power Issue**: **RESOLVED 2026-09-24** → Local GPU lane is preferred first choice.
+- **RTX 3090 Hardware Power**: **RESOLVED 2026-09-24** → Heavy local harness/Ollama work may use GPU; product/model routing follows LIVE_STATE (AUTH > API > local fallback).
 - **Prototype Light**: Anonymous-first vibe coding (`demo.interview.enabled=false`), no auth friction.
 - **Conditional Local Git**: `status`/`diff`, selective `add` of owned paths, staged-blob scan, one local commit. Never unguided push/clean.
 - **Multi-Session Coexistence**: Only one live RAG/ForceRestart owner; shared work uses `agent_scope_lease.py` and `work_journal.py`.
@@ -23,6 +23,7 @@
 | `chatgpt-oauth.md` | ChatGPT OAuth demo-1 | active | ChatGPT OAuth covers the Python live harness, Java catalog routing, and closed Devin/Codex handoffs. |
 | `codex-companion-assist.md` | Codex companion assist | active | When Codex patches a demo-1 PASTE product brief, Grok adds only disjoint scripts, rules, skills, and guidelines and leav |
 | `devin-session-guard.md` | Devin session guard | active | Scripts that diagnose Devin CLI session-lock pileup on demo-1; Grok may change scripts and docs only. |
+| `grok-devin-fleet.md` | Grok Devin fleet20 | active | file-disjoint Devin fleet launcher for demo-1 /chat tooling, including dry-run cooldown behavior and the 2026-11-25 CT01 |
 | `jev-zdr.md` | Jev gateway ZDR | active | Jev ZDR stays default OFF; a Hobby 403 is a plan gate, and Grok only adds loopback mock evidence for the existing TOSS-0 |
 | `ma312in-assist.md` | ma312in assist and NW lease | active | Codex owns ma312in product patches; Grok stays docs-only while the NW timeout lease and chat wait layers remain split. |
 | `max-push-rail.md` | demo-1 MAX-PUSH rail and source-edit leases | active | The clean MAX-PUSH dynamic rail is tools-only; product Java stays with Codex, and live source-edit leases must not be fo |
@@ -32,341 +33,52 @@
 ## 4. GrokBot Recent & Key Sessions (Top 25)
 | Updated | Session Title / Goal | Turn Summary / First Prompt | Model | Messages | Session ID |
 |---|---|---|---|---|---|
-| 2026-10-12 10:17 | **Fetch local Spring Boot chat UI status** | Fetch local Spring Boot chat UI status | `grok-4.7` | 13 | `01a12f9d-a0e...` |
-| 2026-10-12 10:16 | **Fetch local Spring Boot chat UI status** | Fetch local Spring Boot chat UI status | `grok-4.7` | 9 | `01a12f9d-318...` |
-| 2026-10-11 07:20 | **01a129d2-270a-7c42-90ac-fa911a1c7ede** |  | `grok-4.7` | 0 | `01a129d2-270...` |
-| 2026-10-07 13:41 | **Codex Session Export Analysis and Assist** | Assist kit ready; selftest 0, productPass false | `grok-4.7` | 943 | `01a113d1-bd6...` |
-| 2026-10-07 01:50 | **01a1140d-aca5-7960-8162-8a881cef51b6** |  | `grok-4.7` | 0 | `01a1140d-aca...` |
-| 2026-10-07 01:36 | **Web Context Injection Fix Setup Assistan** | Web Context Injection Fix Setup Assistant | `grok-4.7` | 568 | `01a113ed-217...` |
-| 2026-10-06 23:01 | **Codex Assistant Tools Rules Scripts Guid** | Assist rail closed; productPass false, next NEXT_SPLIT | `grok-4.7` | 806 | `01a11357-83d...` |
-| 2026-10-06 22:50 | **Analyze Codex session evidence, patch to** | Session 413 read-only assist rail live; productPass false | `grok-4.7` | 472 | `01a1133e-679...` |
-| 2026-10-06 22:50 | **Codex Dynamic Auto Mode Patch Assistance** | Dynamic Auto assist rails in; cover SEARCH_GAP, productPass  | `grok-4.7` | 550 | `01a10ff8-d98...` |
-| 2026-10-06 22:50 | **Evidence chain fix patch toolkit** | Assist rails ready; scope OVERLAP, product Java untouched | `grok-4.7` | 583 | `01a11102-05b...` |
-| 2026-10-06 22:50 | **Codex wait-progress UI and truncation-fi** | Assist rails only; productPass false, pin ANCHOR_STALE | `grok-4.7` | 489 | `01a10fae-c7c...` |
-| 2026-10-06 22:50 | **Luna Auth Search Latency Codex Patch Ass** | Assist rail up; Codex owns patch, gap still open | `grok-4.7` | 722 | `01a10f3e-aef...` |
-| 2026-10-06 22:50 | **Rescue toggle persistence fix Codex assi** | Assist rails only; productPass false, Codex owns patch | `grok-4.7` | 465 | `01a1108e-707...` |
-| 2026-10-06 22:50 | **Assist Codex 10-turn browser regression ** | Read-only browser10 assist rails added; productPass still fa | `grok-4.7` | 629 | `01a10f68-318...` |
-| 2026-10-06 22:50 | **Fold6 audio reconnect Codex assist toolk** | Assist rails up; pin FRESH, cover SEARCH_GAP, productPass fa | `grok-4.7` | 575 | `01a11166-df4...` |
-| 2026-10-06 22:50 | **Implement Codex display search fallback ** | Assist rail closed; timeout gap open, Codex keeps GeminiGate | `grok-4.7` | 749 | `01a10ef1-87a...` |
-| 2026-10-06 22:50 | **Codex OAuth Model Order Patch Assistance** | OAuth-first picker left to Codex; gap tests 5/5 green | `grok-4.7` | 439 | `01a10fcd-805...` |
-| 2026-10-05 22:29 | **Codex Gemini Websearch Mode Patch Assist** | Assist rail verified; pin stale, cover search gap | `grok-4.7` | 402 | `01a10e22-247...` |
-| 2026-10-05 22:23 | **Assist Codex Multiuser Resilience Consen** | Assist ready: pin FRESH; cover SEARCH_GAP exit 4 | `grok-4.7` | 411 | `01a10c09-76e...` |
-| 2026-10-05 22:23 | **Codex 보조 도구·스크립트 준비** | Grounding assist tools ready; AnswerService seam still open | `grok-4.7` | 681 | `01a10c6c-f5b...` |
-| 2026-10-05 14:17 | **01a10c6d-059e-7521-a13d-0fe5cae96939** |  | `grok-4.7` | 0 | `01a10c6d-059...` |
-| 2026-10-05 06:26 | **01a10abe-5d9e-7f10-aa19-c9ae430a9885** |  | `grok-4.7` | 0 | `01a10abe-5d9...` |
-| 2026-10-05 00:51 | **Fix Devin MCP preflight cp949 tool defec** | Late 16-run already in now.txt; A1–A8 unchanged | `grok-4.7` | 785 | `01a10798-0aa...` |
-| 2026-10-05 00:06 | **Receipt freshness and doc-code drift too** | Claim tools closed; 15 tests OK, two DRIFT hits | `grok-4.7` | 625 | `01a10725-82f...` |
-| 2026-10-04 13:52 | **Sparse BM25 facts guard rules skill tool** | Sparse/BM25 guard PASS (0 findings); A1–A5 green | `grok-4.7` | 509 | `01a1062c-fb2...` |
+| 2026-11-27 04:57 | **Improve chat edit tools via Devin Codex** | 18 of 20 chat tools passed; CT16·CT18 closed offline | `grok-4.7` | 727 | `01a212c0-479...` |
+| 2026-11-27 04:57 | **01a212c0-02b1-7202-9405-029e3570c34f** |  | `grok-4.7` | 2 | `01a212c0-02b...` |
+| 2026-11-25 11:56 | **01a21290-33d8-71e0-ac62-b198d2db076c** |  | `grok-4.7` | 0 | `01a21290-33d...` |
+| 2026-11-25 11:55 | **01a2128f-c51a-71e0-a302-20fd487d8a72** |  | `grok-4.7` | 1 | `01a2128f-c51...` |
+| 2026-11-17 04:07 | **01a1e7af-ed65-7c02-925a-9656188d5551** |  | `grok-4.7` | 0 | `01a1e7af-ed6...` |
+| 2026-11-17 00:51 | **01a1ca95-22d8-7401-af33-4d9ceafe44a3** |  | `grok-4.7` | 0 | `01a1ca95-22d...` |
+| 2026-11-17 00:51 | **01a1ca21-8381-78d2-a8cf-edaef43ac26e** |  | `grok-4.7` | 0 | `01a1ca21-838...` |
+| 2026-11-17 00:51 | **01a1ca5c-6267-78a2-850f-0f758ddd2625** |  | `grok-4.7` | 0 | `01a1ca5c-626...` |
+| 2026-11-17 00:51 | **Receipt freshness and doc-code drift too** | Claim tools closed; 15 tests OK, two DRIFT hits | `grok-4.7` | 629 | `01a10725-82f...` |
+| 2026-11-17 00:51 | **01a1ca82-55df-7230-a415-4515c7a3137b** |  | `grok-4.7` | 0 | `01a1ca82-55d...` |
+| 2026-11-16 18:24 | **Cycle03 blocked runlock next-priority JS** | Cycle03 blocked runlock next-priority JSON | `grok-4.7` | 7 | `01a1e599-cba...` |
+| 2026-11-16 14:53 | **Cycle22 dispatcher heartbeat NO_NEW_ACTI** | Cycle22 dispatcher heartbeat NO_NEW_ACTION JSON | `grok-4.7` | 7 | `01a1e4d8-e06...` |
+| 2026-11-16 11:25 | **Cycle18 scheduler next-priority bottlene** | Cycle18 scheduler next-priority bottleneck assessment | `grok-4.7` | 7 | `01a1e419-831...` |
+| 2026-11-16 07:55 | **Cycle15 evidence coordination, NO_NEW_AC** | Cycle15 evidence coordination, NO_NEW_ACTION Korean JSON | `grok-4.7` | 7 | `01a1e358-7a7...` |
+| 2026-11-16 04:24 | **Cycle13 evidence-queue next-priority Kor** | Cycle13 evidence-queue next-priority Korean JSON | `grok-4.7` | 7 | `01a1e297-f4c...` |
+| 2026-11-16 00:55 | **Cycle10 invalid-card UAW diagnosis Korea** | Cycle10 invalid-card UAW diagnosis Korean JSON | `grok-4.7` | 7 | `01a1e1d8-940...` |
+| 2026-11-15 21:25 | **Cycle06 evidence-learning Korean JSON ne** | Cycle06 evidence-learning Korean JSON next-priority | `grok-4.7` | 7 | `01a1e117-420...` |
+| 2026-11-15 17:55 | **Cycle03 evidence-learning next-priority ** | Cycle03 evidence-learning next-priority Korean JSON | `grok-4.7` | 7 | `01a1e057-bae...` |
+| 2026-11-15 14:24 | **Cycle09 Korean JSON evidence-workflow ne** | Cycle09 Korean JSON evidence-workflow next-priority | `grok-4.7` | 7 | `01a1df97-209...` |
+| 2026-11-15 10:55 | **Local AI Workflow Stale Terminal Receipt** | Local AI Workflow Stale Terminal Receipt Bottleneck | `grok-4.7` | 7 | `01a1ded7-ee4...` |
+| 2026-11-15 07:45 | **Devin SOL Gemini Grok Evidence Cycle Bot** | Devin SOL Gemini Grok Evidence Cycle Bottlenecks | `grok-4.7` | 7 | `01a1de2a-98f...` |
+| 2026-11-15 07:30 | **01a1de1d-044e-7f71-b285-b3bc2e0c42b1** |  | `grok-4.7` | 0 | `01a1de1d-044...` |
+| 2026-11-13 06:05 | **01a1d382-a132-7cb2-9ef3-cc39d9b95a29** |  | `grok-4.7` | 0 | `01a1d382-a13...` |
+| 2026-11-13 03:00 | **Grok Bot journal.md continuity check** | Grok Bot journal.md continuity check | `grok-4.7` | 19 | `38750b0e-9dc...` |
+| 2026-11-13 02:51 | **Two-turn Grok Bot journal.md continuity ** | Two-turn Grok Bot journal.md continuity check | `grok-4.7` | 19 | `711fbdc9-185...` |
 
 ## 4b. Recent User Asks to GrokBot (prompt_history.jsonl excerpts)
 | Timestamp (UTC) | Ask (first line) | Session |
 |---|---|---|
-| 2026-10-06 02:02 | C:\Users\nninn\Downloads\PASTE_CODEX_DISPLAY_SEARCH_CAPABILITY_FALLBAC | `01a10ef1-87a...` |
-| 2026-10-06 03:26 | C:\Users\nninn\Downloads\PASTE_CODEX_DISPLAY_LUNA_AUTH_AND_SEARCH_LATE | `01a10f3e-aef...` |
-| 2026-10-06 04:11 | C:\Users\nninn\Downloads\PASTE_CODEX_CHAT_BROWSER_10TURN_REGRESSION_FI | `01a10f68-318...` |
-| 2026-10-06 05:28 | C:\Users\nninn\Downloads\PASTE_CODEX_CHAT_WAIT_PROGRESS_UI_20261006.md | `01a10fae-c7c...` |
-| 2026-10-06 06:02 | C:\Users\nninn\Downloads\PASTE_CODEX_CHAT_OAUTH_MODEL_ORDER_20261006.m | `01a10fcd-805...` |
-| 2026-10-06 06:49 | C:\Users\nninn\Downloads\PASTE_CODEX_DYNAMIC_AUTO_MODE_20261006.md 를 코 | `01a10ff8-d98...` |
-| 2026-10-06 09:32 | C:\Users\nninn\Downloads\PASTE_CODEX_GEMINI_RESCUE_TOGGLE_PERSISTENCE_ | `01a1108e-707...` |
-| 2026-10-06 11:39 | C:\Users\nninn\Downloads\PASTE_CODEX_SESSION392_EVIDENCE_CHAIN_FIX_202 | `01a11102-05b...` |
-| 2026-10-06 13:29 | C:\Users\nninn\Downloads\PASTE_CODEX_FOLD6_AUDIO_RECONNECT_FIX_2026100 | `01a11166-df4...` |
-| 2026-10-06 22:04 | C:\Users\nninn\Downloads\PASTE_CODEX_SESSION413_EVIDENCE_AND_ANSWER_RE | `01a1133e-679...` |
-| 2026-10-06 22:32 | C:\Users\nninn\Downloads\PASTE_CODEX_CONTEXT_COMPRESSION_REUSE_AND_GEM | `01a11357-83d...` |
-| 2026-10-07 00:45 | PASTE_CODEX_SESSION_CONTEXT_EXPORT_JSON_ZIP_20261007.md 분석하고, 소스수정 외에( | `01a113d1-bd6...` |
-| 2026-10-07 01:15 | C:\Users\nninn\Downloads\PASTE_CODEX_SESSION449_WEB_CONTEXT_INJECTION_ | `01a113ed-217...` |
-| 2026-10-12 10:16 | READ-ONLY task - do not modify, create, or delete any file or setting. | `01a12f9d-318...` |
-| 2026-10-12 10:17 | READ-ONLY task - do not modify, create, or delete any file or setting. | `01a12f9d-a0e...` |
+| 2026-11-13 02:51 | Continue the same goal from the preceding turn. Verify the outstanding | `711fbdc9-185...` |
+| 2026-11-13 02:59 | Run a two-turn synthetic read-only continuity check for the imported G | `38750b0e-9dc...` |
+| 2026-11-13 03:00 | Continue the same goal from the preceding turn. Verify the outstanding | `38750b0e-9dc...` |
+| 2026-11-15 07:44 | You are coordinating a local evidence-driven AI engineering learning c | `01a1de2a-98f...` |
+| 2026-11-15 10:54 | Coordinate an existing local AI engineering learning workflow using on | `01a1ded7-ee4...` |
+| 2026-11-15 14:23 | Coordinate an existing AI engineering evidence-learning workflow using | `01a1df97-209...` |
+| 2026-11-15 17:53 | Coordinate an existing AI engineering evidence-learning workflow using | `01a1e057-bae...` |
+| 2026-11-15 21:22 | Coordinate an existing AI engineering evidence-learning workflow using | `01a1e117-420...` |
+| 2026-11-16 00:53 | Coordinate an existing AI engineering evidence-learning workflow using | `01a1e1d8-940...` |
+| 2026-11-16 04:22 | Coordinate an existing AI engineering evidence-learning workflow using | `01a1e297-f4c...` |
+| 2026-11-16 07:53 | Coordinate an existing AI engineering evidence-learning workflow using | `01a1e358-7a7...` |
+| 2026-11-16 11:24 | Return only JSON with keys next_priority, bottlenecks, measurable_acce | `01a1e419-831...` |
+| 2026-11-16 14:53 | Return only JSON with keys next_priority, bottlenecks, measurable_acce | `01a1e4d8-e06...` |
+| 2026-11-16 18:23 | Return only JSON with keys next_priority, bottlenecks, measurable_acce | `01a1e599-cba...` |
+| 2026-11-25 12:50 | 데빈 20기 출격시켜서, 이게 코덱스에서, https://abandonwareai.kro.kr/chat  수정할떄 수정할때 쓰 | `01a212c0-479...` |
 
 ## 5. Active Observations & Learnings
-### 01a1108e-707a-77f3-b647-92361ab1ddd5__t000001-000001__n000.md
-```
----
-schema_version: 2
-type: user
-topic_hint: "demo-1 companion assist"
-keywords: ["companion assist","Codex","Grok","demo-1","scripts"]
-aliases: ["조수"]
-session_id: "01a1108e-707a-77f3-b647-92361ab1ddd5"
-from_turn: 1
-through_turn: 1
-extraction_model: "grok-4.7"
-prompt_version: "memory-v2-capture-1"
-created_at: 1791279819
-job_id: "cap_183d690adbae67aa392500d7"
-observation_ordinal: 0
-observation_coun...
-```
-
-### 01a1108e-707a-77f3-b647-92361ab1ddd5__t000001-000001__n001.md
-```
----
-schema_version: 2
-type: project
-topic_hint: "Gemini rescue toggle persistence"
-keywords: ["gemini-toggle-persistence-b1e5ee28","googleSearchRescue","codex-gemini-persistence"]
-aliases: ["GEMINI-RESCUE-TOGGLE","Gemini 검색 보강"]
-session_id: "01a1108e-707a-77f3-b647-92361ab1ddd5"
-from_turn: 1
-through_turn: 1
-extraction_model: "grok-4.7"
-prompt_version: "memory-v2-capture-1"
-created_at: 1791279819
-j...
-```
-
-### 01a1108e-707a-77f3-b647-92361ab1ddd5__t000001-000001__n002.md
-```
----
-schema_version: 2
-type: project
-topic_hint: "Gemini rescue toggle assist rail"
-keywords: ["gemini_rescue_toggle_assist.py","SEARCH_GAP","rescueExplicit","f1180ff2"]
-aliases: ["demo1-gemini-rescue-toggle-assist-20261006","awx.gemini-rescue-toggle-assist.v1"]
-session_id: "01a1108e-707a-77f3-b647-92361ab1ddd5"
-from_turn: 1
-through_turn: 1
-extraction_model: "grok-4.7"
-prompt_version: "memory-v2-ca...
-```
-
-### 01a11102-05bf-73c2-9bf4-82efbdf581ce__t000001-000001__n000.md
-```
----
-schema_version: 2
-type: user
-topic_hint: "codex companion assist"
-keywords: ["companion assist","Codex","Grok","disjoint files","product source"]
-aliases: ["session392 assistant role"]
-session_id: "01a11102-05bf-73c2-9bf4-82efbdf581ce"
-from_turn: 1
-through_turn: 1
-extraction_model: "grok-4.7"
-prompt_version: "memory-v2-capture-1"
-created_at: 1791287600
-job_id: "cap_33fa6c77103996770e66b431"
-ob...
-```
-
-### 01a11102-05bf-73c2-9bf4-82efbdf581ce__t000001-000001__n001.md
-```
----
-schema_version: 2
-type: project
-topic_hint: "session392 evidence-chain assist"
-keywords: ["session392","evidence chain","pair_brief_assist","SEARCH_GAP","OVERLAP"]
-aliases: ["awx.session392-evidence-chain-assist.v1","demo1-session392-evidence-chain-assist-20261006"]
-session_id: "01a11102-05bf-73c2-9bf4-82efbdf581ce"
-from_turn: 1
-through_turn: 1
-extraction_model: "grok-4.7"
-prompt_version: "mem...
-```
-
-### 01a11102-05bf-73c2-9bf4-82efbdf581ce__t000001-000001__n002.md
-```
----
-schema_version: 2
-type: project
-topic_hint: "dynamic-auto source lease"
-keywords: ["ChatWorkflow.java","ChatApiController.java","dynamic-auto","lease","force-release"]
-aliases: ["863d481f"]
-session_id: "01a11102-05bf-73c2-9bf4-82efbdf581ce"
-from_turn: 1
-through_turn: 1
-extraction_model: "grok-4.7"
-prompt_version: "memory-v2-capture-1"
-created_at: 1791287600
-job_id: "cap_33fa6c77103996770e66b43...
-```
-
-### 01a11102-05bf-73c2-9bf4-82efbdf581ce__t000001-000001__n003.md
-```
----
-schema_version: 2
-type: project
-topic_hint: "session392 evidence identity"
-keywords: ["currentTurnEvidenceIdentitySurvivesPromptJudgeAndFinalBinding","prompt.webCount","verifyDetailed","RED_PINNED"]
-aliases: ["stale-a-reuse","prior-counter-cache","late-event"]
-session_id: "01a11102-05bf-73c2-9bf4-82efbdf581ce"
-from_turn: 1
-through_turn: 1
-extraction_model: "grok-4.7"
-prompt_version: "memory-v2...
-```
-
-### 01a11102-05bf-73c2-9bf4-82efbdf581ce__t000001-000001__n004.md
-```
----
-schema_version: 2
-type: reference
-topic_hint: "checkpoint apply workflow"
-keywords: ["codex_work_checkpoint","source-lease-scope","apply","preimage-missing"]
-aliases: ["checkpoint apply"]
-session_id: "01a11102-05bf-73c2-9bf4-82efbdf581ce"
-from_turn: 1
-through_turn: 1
-extraction_model: "grok-4.7"
-prompt_version: "memory-v2-capture-1"
-created_at: 1791287600
-job_id: "cap_33fa6c77103996770e66b431"...
-```
-
-### 01a11166-df4d-7f71-a38d-7a39b5b5a15e__t000001-000001__n000.md
-```
----
-schema_version: 2
-type: user
-topic_hint: "demo-1 Codex companion assist"
-keywords: ["companion assist","no product source","Codex","PASTE","demo-1"]
-aliases: ["Grok assist","조수"]
-session_id: "01a11166-df4d-7f71-a38d-7a39b5b5a15e"
-from_turn: 1
-through_turn: 1
-extraction_model: "grok-4.7"
-prompt_version: "memory-v2-capture-1"
-created_at: 1791294460
-job_id: "cap_9425caa44fb6ece211636355"
-observat...
-```
-
-### 01a11166-df4d-7f71-a38d-7a39b5b5a15e__t000001-000001__n001.md
-```
----
-schema_version: 2
-type: project
-topic_hint: "Fold6 audio reconnect assist"
-keywords: ["fold6_audio_reconnect_assist.py","grok-3ebb49f7","SEARCH_GAP","productPass","FOLD6-AUDIO-RECONNECT-20261006"]
-aliases: ["demo1-fold6-audio-reconnect-assist-20261006"]
-session_id: "01a11166-df4d-7f71-a38d-7a39b5b5a15e"
-from_turn: 1
-through_turn: 1
-extraction_model: "grok-4.7"
-prompt_version: "memory-v2-captur...
-```
-
-### 01a11166-df4d-7f71-a38d-7a39b5b5a15e__t000001-000001__n002.md
-```
----
-schema_version: 2
-type: project
-topic_hint: "Fold6 display source pins"
-keywords: ["ea6ebbca92d8","85260f256354","ANCHOR_STALE","display-conversate.js","display-capture-recovery.test.cjs"]
-aliases: ["fold6-reconnect-stop-20261006-cacd59cf"]
-session_id: "01a11166-df4d-7f71-a38d-7a39b5b5a15e"
-from_turn: 1
-through_turn: 1
-extraction_model: "grok-4.7"
-prompt_version: "memory-v2-capture-1"
-created_...
-```
-
-### 01a1133e-6796-7221-9d90-d15b1e7b5b16__t000001-000001__n000.md
-```
----
-schema_version: 2
-type: user
-topic_hint: "demo-1 companion assist"
-keywords: ["companion assist","session413","tools","rules","scripts","product source"]
-aliases: ["조수","서브"]
-session_id: "01a1133e-6796-7221-9d90-d15b1e7b5b16"
-from_turn: 1
-through_turn: 1
-extraction_model: "grok-4.7"
-prompt_version: "memory-v2-capture-1"
-created_at: 1791325235
-job_id: "cap_84691d4080fcf6433e1d16a7"
-observation_...
-```
-
-### 01a1133e-6796-7221-9d90-d15b1e7b5b16__t000001-000001__n001.md
-```
----
-schema_version: 2
-type: project
-topic_hint: "session413 evidence-answer assist"
-keywords: ["session413","evidence-answer-assist","productPass","selftest"]
-aliases: ["awx.session413-evidence-answer-assist.v1"]
-session_id: "01a1133e-6796-7221-9d90-d15b1e7b5b16"
-from_turn: 1
-through_turn: 1
-extraction_model: "grok-4.7"
-prompt_version: "memory-v2-capture-1"
-created_at: 1791325235
-job_id: "cap_8469...
-```
-
-### 01a1133e-6796-7221-9d90-d15b1e7b5b16__t000001-000001__n002.md
-```
----
-schema_version: 2
-type: project
-topic_hint: "session413 Codex lease"
-keywords: ["session413-recovery-910ee375","lease","PROJECT_STATUS","force-release"]
-aliases: ["codex-session413"]
-session_id: "01a1133e-6796-7221-9d90-d15b1e7b5b16"
-from_turn: 1
-through_turn: 1
-extraction_model: "grok-4.7"
-prompt_version: "memory-v2-capture-1"
-created_at: 1791325235
-job_id: "cap_84691d4080fcf6433e1d16a7"
-obse...
-```
-
-### 01a1133e-6796-7221-9d90-d15b1e7b5b16__t000001-000001__n003.md
-```
----
-schema_version: 2
-type: project
-topic_hint: "session413 hash pins"
-keywords: ["ANCHOR_STALE","SHA12","FactVerifierService","SourceAnalyzerService","ChatWorkflow"]
-aliases: ["expectSha12"]
-session_id: "01a1133e-6796-7221-9d90-d15b1e7b5b16"
-from_turn: 1
-through_turn: 1
-extraction_model: "grok-4.7"
-prompt_version: "memory-v2-capture-1"
-created_at: 1791325235
-job_id: "cap_84691d4080fcf6433e1d16a7"...
-```
-
-### 01a1133e-6796-7221-9d90-d15b1e7b5b16__t000001-000001__n004.md
-```
----
-schema_version: 2
-type: project
-topic_hint: "session413 cover gaps"
-keywords: ["SEARCH_GAP","twoTurnEvidenceIdentitySurvivesFinalFit","cover"]
-aliases: ["session413 fixtures"]
-session_id: "01a1133e-6796-7221-9d90-d15b1e7b5b16"
-from_turn: 1
-through_turn: 1
-extraction_model: "grok-4.7"
-prompt_version: "memory-v2-capture-1"
-created_at: 1791325235
-job_id: "cap_84691d4080fcf6433e1d16a7"
-observation...
-```
-
-### session392-evidence-chain-assist-20261006.md
-```
-# session392 evidence-chain assist
-
-Grok journal session392-evidence-chain-assist-c46bd1fb closed verified on 2026-10-06. Scanner scripts/session392_evidence_chain_assist.py wraps pair_brief_assist.py. SSOT is var/codex-assist-session392-evidence-chain-20261006/. Selftest exit 0 was pin FRESH, cover SEARCH_GAP, scope OVERLAP, productPass false.
-
-Codex owner codex-dynamic-auto-dynamic-auto-social-r...
-```
-
-### session413-evidence-answer-assist-20261007.md
-```
-# Session413 evidence-answer assist
-
-- Journal session413-evidence-answer-assist-e5c9e649 closed verified. Lease released.
-- Codex journal session413-recovery-910ee375 stays in_progress. Do not force-release.
-- Do not restore paste SHA12 after pin DRIFT. Do not edit docs/PROJECT_STATUS.md while the report lease holds it.
-- Selftest exit 0 was pin ANCHOR_STALE, cover SEARCH_GAP, scope OVERLAP, prod...
-```
-
 ## 6. How Antigravity CLI Recalls GrokBot Context
 - **List all sessions**: `python -B scripts/grok_to_agy_memory_bridge.py list`
 - **Inspect session turns**: `python -B scripts/grok_to_agy_memory_bridge.py show <session_id>`
