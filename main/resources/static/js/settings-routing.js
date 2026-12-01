@@ -44,7 +44,7 @@ function createClient(fetcher,csrf){
   }catch(error){if(seq!==version)return {kind:'stale'};current={...current,kind:'unavailable'};return current;}
  }
  return {state:()=>current,read:(identity={})=>request('read',identity),preview:p=>request('preview',{profile:profile(p)},profile(p)),
-  save:(p,state)=>request('save',{profile:profile(p),expectedRevision:state.profileRevision,expectedProfileHash:state.profileHash??null},profile(p))};
+  save:(p,state)=>request('save',{profile:profile(p),expectedRevision:state.profileRevision,expectedProfileHash:state.profileHash??null,reason:'UI_UPDATE'},profile(p))};
 }
 function mount(doc,fetcher){
  const root=doc.getElementById('routing-root');if(!root)return;

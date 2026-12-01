@@ -15,13 +15,15 @@
   const STORAGE_KEY = 'awx.settings.v1.preferences';
   const REMEMBER_KEY = 'awx.settings.v1.rememberChatChanges';
   const MAX_BYTES = 16384;
-  const KEYS = Object.freeze(['model', 'modelSelectionMode', 'executionMode', 'searchMode', 'useRag', 'googleSearchRescueEnabled']);
-  const BOOLEAN_KEYS = ['useRag', 'googleSearchRescueEnabled'];
+  const KEYS = Object.freeze(['model', 'modelSelectionMode', 'executionMode', 'searchMode', 'useRag', 'googleSearchRescueEnabled', 'alwaysSearchNaverBrave']);
+  const BOOLEAN_KEYS = ['useRag', 'googleSearchRescueEnabled', 'alwaysSearchNaverBrave'];
+  // A page may ship without an optional toggle; the bridge still installs for the rest.
+  const OPTIONAL_KEYS = new Set(['searchMode', 'googleSearchRescueEnabled', 'alwaysSearchNaverBrave']);
   // Explanatory template fallbacks. Never persist this merged object on page load.
   const DEFAULTS = Object.freeze({ modelSelectionMode: 'preferred', executionMode: 'AUTO', searchMode: 'AUTO', useRag: true });
   const IDS = Object.freeze({ model: 'modelSelect', modelSelectionMode: 'modelSelectionMode',
     executionMode: 'executionModeSelect', searchMode: 'searchModeSelect', useRag: 'useRagToggle',
-    googleSearchRescueEnabled: 'googleSearchRescueToggle' });
+    googleSearchRescueEnabled: 'googleSearchRescueToggle', alwaysSearchNaverBrave: 'alwaysSearchNaverBraveToggle' });
 
   function isRecord(value) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -87,7 +89,7 @@
   }
 
   const PREFERENCE_KEYS = Object.freeze([...KEYS, 'temperature', 'topP', 'frequencyPenalty',
-    'presencePenalty', 'maxTokens', 'useWebSearch', 'ragAnswerPolicy',
+    'presencePenalty', 'maxTokens', 'useWebSearch', 'alwaysSearchNaverBrave', 'ragAnswerPolicy',
     'customInstructions', 'responseTone', 'responseLength', 'responseLanguage', 'memoryMode', 'chatTraceEnabled']);
   const CACHE_KEY = 'awx.settings.v2.preferences';
   function validatePreferences(value) {
@@ -98,7 +100,7 @@
       if (KEYS.includes(key)) Object.assign(clean, validateValues({[key]:v}));
       else {
         const ranges = {temperature:[0,2], topP:[0,1], frequencyPenalty:[-2,2], presencePenalty:[-2,2], maxTokens:[1,2147483647]};
-        const valid = ['useWebSearch','chatTraceEnabled'].includes(key) ? typeof v === 'boolean' :
+        const valid = ['useWebSearch','alwaysSearchNaverBrave','chatTraceEnabled'].includes(key) ? typeof v === 'boolean' :
           key === 'ragAnswerPolicy' ? ['adaptive','evidence_only'].includes(v) :
           key === 'customInstructions' ? typeof v === 'string' && v.length <= 4000 && Array.from(v).length <= 2000 :
           key === 'responseTone' ? ['neutral','friendly','formal'].includes(v) :
@@ -160,10 +162,12 @@
     if (unset.some(key => !PREFERENCE_KEYS.includes(key) || Object.hasOwn(clean,key))) throw new Error('초기화 범위 오류');
     const ack = await requestPreferences(win, {method:'PATCH', headers:{Accept:'application/json','Content-Type':'application/json'},
       body:JSON.stringify({expectedRevision:baseline.revision, expectedHash:baseline.hash, set:clean, unset,
-        ...(Object.hasOwn(clean,'chatTraceEnabled') || unset.includes('chatTraceEnabled')
+        ...(baseline.ownerScopeId || Object.hasOwn(clean,'chatTraceEnabled') || unset.includes('chatTraceEnabled')
           ? {expectedOwnerScopeId:baseline.ownerScopeId} : {})})});
     const observed = await readPreferences(win);
-    if (ack.revision !== observed.revision || ack.hash !== observed.hash) throw new Error('저장 확인 충돌 · 다시 읽어 주세요.');
+    if (ack.revision !== observed.revision || ack.hash !== observed.hash || ack.ownerScopeId !== observed.ownerScopeId
+        || (baseline.ownerScopeId && baseline.ownerScopeId !== observed.ownerScopeId))
+      throw new Error('저장 확인 충돌 · 다시 읽어 주세요.');
     if (migrate) {
       try { win.localStorage.removeItem(STORAGE_KEY); } catch { /* legacy copy survives a storage error */ }
     }
@@ -179,15 +183,25 @@
 
   function installBridge(win) {
     const doc = win.document;
-    const controls = Object.fromEntries(KEYS.map(key => [key, doc.getElementById(IDS[key])]));
-    if (KEYS.some(key => !controls[key]) || controls.model.dataset.awxSettingsBridge === 'bound') return;
+    const controls = Object.fromEntries(KEYS.map(key => {
+      const element = doc.getElementById(IDS[key]);
+      return [key, element?.dataset?.ownerScopeOnly === undefined ? element : null];
+    }));
+    if (KEYS.some(key => !controls[key] && !OPTIONAL_KEYS.has(key)) || controls.model.dataset.awxSettingsBridge === 'bound') return;
     controls.model.dataset.awxSettingsBridge = 'bound';
     const save = doc.getElementById('chat-save-defaults');
     const status = doc.getElementById('chat-defaults-status');
     const send = doc.getElementById('sendBtn');
     let baseline = null, pending = {}, applying = false, catalogReady = controls.model.dataset.awxModelCatalogHydrated === 'true', generation = 0, ready = false, saving = false, requestedReady = false;
+    let editRevision = 0;
+    let successorCatalogRefresh = -1;
+    let saveNeedsFreshBaseline = false;
     const edited = new Set();
+    const intentQueue = new Map();
+    let intentFlushPromise = null;
     const rescue = controls.googleSearchRescueEnabled;
+    const ownerScope = doc.getElementById(IDS.googleSearchRescueEnabled);
+    const naverBrave = controls.alwaysSearchNaverBrave;
     // Display intent belongs to the verified owner, never a conversation or generation payload.
     const trace = doc.getElementById('chatTraceToggle');
     function applyTrace(value) {
@@ -210,13 +224,30 @@
       if (status) status.textContent = text || code;
       doc.dispatchEvent(new win.CustomEvent('awx:settings-bridge-status', {detail:{code}}));
     }
+    function controlValue(key) {
+      const control = controls[key];
+      if (!control) return baseline?.effective?.[key];
+      return BOOLEAN_KEYS.includes(key) ? control.checked : control.value;
+    }
+    function reportCurrentSettings() {
+      // Automatic routing ignores the concrete model currently shown in the picker.
+      const bothAuto = controls.modelSelectionMode.value === 'auto' && baseline.effective.modelSelectionMode === 'auto';
+      if ([...edited].some(key => controls[key] && (key !== 'model' || !bothAuto) && controlValue(key) !== baseline.effective[key])) {
+        message('conversation-edited', '이 대화의 설정이 변경되었습니다. 새 대화에도 적용하려면 개인 기본값으로 저장하세요.');
+      } else if (freshSession()) {
+        message('server-applied', '기본 설정을 불러왔습니다.');
+      } else {
+        message('session-preserved', '현재 대화 설정 유지');
+      }
+    }
     function gate(value) {
       requestedReady = value;
       ready = value && (!doc.getElementById('modelBrowser') || (catalogReady && selectable(controls.model,controls.model.value)));
       controls.model.dataset.awxSettingsReady = ready ? 'ready' : 'loading';
       const composer = doc.getElementById('messageInput');
-      if (send) send.disabled = !ready || Boolean(composer && (composer.disabled || !composer.value?.trim()));
-      if (save) save.disabled = !ready || saving;
+      if (doc.getElementById('chatForm')) doc.dispatchEvent(new win.CustomEvent('awx:chat-settings-readiness'));
+      else if (send) send.disabled = !ready || Boolean(composer && (composer.disabled || !composer.value?.trim()));
+      if (save) save.disabled = !ready || saving || !baseline;
     }
     function selectable(control, value) {
       return Array.from(control.options || []).some(option => option.value === value && !option.disabled && !option.parentElement?.disabled);
@@ -233,18 +264,39 @@
     }
     function applyAvailable() {
       if (applying || !catalogReady) return;
-      if (!freshSession()) { pending = {}; gate(true); pinnedOrMessage('session-preserved','현재 대화 설정 유지'); return; }
+      if (!freshSession()) {
+        pending = {};
+        gate(true);
+        if (ready && baseline) reportCurrentSettings();
+        else pinnedOrMessage('session-preserved','현재 대화 설정 유지');
+        return;
+      }
       if (!baseline) return;
       // A selectable catalog default supersedes only the factory model pair.
-      if (controls.model.dataset.awxCatalogDefaultModel === controls.model.value
+      const catalogChoice = controls.model.dataset;
+      const strictOAuthDefault = baseline.sources.model === 'FACTORY'
+        && baseline.sources.modelSelectionMode === 'FACTORY'
+        && baseline.effective.modelSelectionMode === 'strict'
+        && baseline.effective.model?.startsWith('chatgpt-oauth:');
+      const sameVerifiedDefault = baseline.effective.model === controls.model.value
+        || (catalogChoice.awxCatalogDefaultKind !== 'verified-successor' && !strictOAuthDefault);
+      if (catalogChoice.awxCatalogDefaultModel === controls.model.value && sameVerifiedDefault
           && ['model','modelSelectionMode'].every(key => baseline.sources[key] === 'FACTORY')) {
         delete pending.model; delete pending.modelSelectionMode;
       }
+      if (strictOAuthDefault && pending.model && !selectable(controls.model, pending.model)
+          && successorCatalogRefresh !== generation) {
+        successorCatalogRefresh = generation;
+        doc.dispatchEvent(new win.CustomEvent('awx:successor-catalog-refresh'));
+        return;
+      }
       const mode = pending.modelSelectionMode ?? (edited.has('modelSelectionMode') ? controls.modelSelectionMode.value : null);
       applying = true;
+      controls.model.dataset.awxSettingsApplyingDefaults = 'true';
       try {
         for (const key of Object.keys(pending)) {
           const control = controls[key];
+          if (!control) { delete pending[key]; continue; }
           // The existing request builder maps auto mode to llmrouter.auto; the catalog keeps concrete choices.
           if (key === 'model' && pending[key] === 'llmrouter.auto' && mode === 'auto') { delete pending[key]; continue; }
           if (control.disabled || (!BOOLEAN_KEYS.includes(key) && !selectable(control, pending[key]))) continue;
@@ -260,23 +312,110 @@
           controls.modelSelectionMode.value = mode;
           controls.modelSelectionMode.dispatchEvent(new win.Event('change', {bubbles:true}));
         }
-      } finally { applying = false; }
+      } finally {
+        delete controls.model.dataset.awxSettingsApplyingDefaults;
+        applying = false;
+      }
       gate(Object.keys(pending).length === 0 && selectable(controls.model,controls.model.value));
-      message(ready ? 'server-applied' : 'pending-unavailable', ready ? '서버 개인 기본값 적용 · 현재 선택은 저장 버튼으로 저장' : '저장된 모델 가용성 확인 필요 · 사용할 모델을 선택하세요.');
+      if (ready) reportCurrentSettings();
+      else message('pending-unavailable','저장된 모델 가용성 확인 필요 · 사용할 모델을 선택하세요.');
+    }
+    // An explicit pick of one of these keys is owner intent, not a conversation
+    // draft: it is persisted immediately through the serialized CAS PATCH queue.
+    const INTENT_KEYS = new Set(['model', 'modelSelectionMode', 'googleSearchRescueEnabled', 'alwaysSearchNaverBrave']);
+    function syncDefaultChecked(snapshotValue) {
+      const effective = snapshotValue?.effective || {};
+      if (rescue && typeof effective.googleSearchRescueEnabled === 'boolean')
+        rescue.defaultChecked = effective.googleSearchRescueEnabled;
+      if (naverBrave && typeof effective.alwaysSearchNaverBrave === 'boolean')
+        naverBrave.defaultChecked = effective.alwaysSearchNaverBrave;
+    }
+    function queueIntent(key, value) {
+      intentQueue.set(key, value);
+      void flushIntent();
+    }
+    function intentSet(batch, current) {
+      const set = {};
+      for (const [key, value] of Object.entries(batch)) {
+        if (key === 'model' || key === 'modelSelectionMode') continue;
+        if (value !== current.effective[key]) set[key] = value;
+      }
+      if (Object.hasOwn(batch, 'model') || Object.hasOwn(batch, 'modelSelectionMode')) {
+        const mode = controls.modelSelectionMode.value;
+        if (mode === 'auto') {
+          if (current.effective.model !== 'llmrouter.auto') set.model = 'llmrouter.auto';
+          if (current.effective.modelSelectionMode !== 'auto') set.modelSelectionMode = 'auto';
+        } else {
+          // An unlisted saved model keeps its disabled placeholder option and its
+          // server pin; an explicit mode choice is recorded without pinning the
+          // placeholder value the next call could not use.
+          if (catalogPinnedUnknown()) pinnedOrMessage();
+          else if (controls.model.value !== current.effective.model) set.model = controls.model.value;
+          if (mode !== current.effective.modelSelectionMode) set.modelSelectionMode = mode;
+        }
+      }
+      return set;
+    }
+    async function flushIntent() {
+      if (intentFlushPromise) return intentFlushPromise;
+      intentFlushPromise = (async () => {
+        try {
+          while (intentQueue.size) {
+            const batch = Object.fromEntries(intentQueue);
+            intentQueue.clear();
+            if (!baseline) return;
+            const ticket = generation, ownerScopeId = baseline.ownerScopeId;
+            try {
+              let current = await readPreferences(win);
+              if (ticket !== generation) return;
+              if (ownerScopeId && current.ownerScopeId !== ownerScopeId) { void begin(); return; }
+              let set = intentSet(batch, current);
+              if (!Object.keys(set).length) { baseline = current; syncDefaultChecked(current); continue; }
+              let saved;
+              try {
+                saved = await savePreferences(win, current, set);
+              } catch (error) {
+                if (error?.status !== 409) throw error;
+                // A racing write won the revision: re-read the newest snapshot and
+                // retry once, keeping the user's queued intent intact.
+                current = await readPreferences(win);
+                if (ticket !== generation) return;
+                if (ownerScopeId && current.ownerScopeId !== ownerScopeId) { void begin(); return; }
+                set = intentSet(batch, current);
+                if (!Object.keys(set).length) { baseline = current; syncDefaultChecked(current); continue; }
+                saved = await savePreferences(win, current, set);
+              }
+              if (ticket !== generation) return;
+              baseline = saved;
+              saveNeedsFreshBaseline = false;
+              syncDefaultChecked(saved);
+              message('server-autosaved', '선택이 개인 기본값으로 저장되었습니다 · 다음 새 대화부터 적용');
+            } catch {
+              if (ticket === generation) {
+                saveNeedsFreshBaseline = true;
+                message('intent-save-failed', '자동 저장 실패 · 설정 페이지에서 서버 값을 확인하세요.');
+              }
+              return;
+            }
+          }
+        } finally { intentFlushPromise = null; }
+      })();
+      return intentFlushPromise;
     }
     async function begin() {
-      const ticket = ++generation; pending = {}; edited.clear();
+      const ticket = ++generation; pending = {}; edited.clear(); intentQueue.clear();
+      baseline = null;
       if (trace) { trace.disabled = true; applyTrace(false); }
       const session = sessionIdentity();
       let draft = null;
-      const priorScope = rescue.dataset.rescueOwnerScopeId;
-      delete rescue.dataset.rescueOwnerScopeId;
+      const priorScope = ownerScope?.dataset.rescueOwnerScopeId;
+      if (ownerScope) delete ownerScope.dataset.rescueOwnerScopeId;
       try {
         const settings = JSON.parse(win.sessionStorage.getItem('chat.controlSettings') || 'null');
         draft = settings;
         if (settings && settings.source !== 'factory' && settings.source !== 'catalog-default') {
           for (const key of KEYS) {
-            if (key !== 'googleSearchRescueEnabled' && Object.hasOwn(settings, key)) edited.add(key);
+            if (controls[key] && key !== 'googleSearchRescueEnabled' && Object.hasOwn(settings, key)) edited.add(key);
           }
         }
       } catch { /* malformed stored controls grant no preference override */ }
@@ -289,17 +428,20 @@
         baseline = value;
         applyTrace(value.overrides.chatTraceEnabled);
         if (trace) trace.disabled = !value.ownerScopeId;
-        if (typeof value.effective.googleSearchRescueEnabled === 'boolean')
+        // A new chat resets the toggle to defaultChecked (chat.js), so the
+        // verified value is synced before any scope fallback reads it below.
+        syncDefaultChecked(value);
+        if (rescue && typeof value.effective.googleSearchRescueEnabled === 'boolean')
           rescue.dataset.rescueInherited = String(value.effective.googleSearchRescueEnabled);
-        if (priorScope && priorScope !== value.ownerScopeId) {
+        if (rescue && priorScope && priorScope !== value.ownerScopeId) {
           if (!edited.has('googleSearchRescueEnabled')) {
             delete rescue.dataset.rescueExplicit;
             rescue.checked = rescue.defaultChecked === true;
           }
-        } else if (priorScope && rescue.dataset.rescueExplicit === 'true') edited.add('googleSearchRescueEnabled');
-        if (value.ownerScopeId) rescue.dataset.rescueOwnerScopeId = value.ownerScopeId;
+        } else if (rescue && priorScope && rescue.dataset.rescueExplicit === 'true') edited.add('googleSearchRescueEnabled');
+        if (ownerScope && value.ownerScopeId) ownerScope.dataset.rescueOwnerScopeId = value.ownerScopeId;
         // Legacy/unscoped caches are never authority for a new owner's rescue intent.
-        if (!edited.has('googleSearchRescueEnabled') && value.ownerScopeId
+        if (rescue && !edited.has('googleSearchRescueEnabled') && value.ownerScopeId
             && draft?.googleSearchRescueOwnerScopeId === value.ownerScopeId
             && draft.googleSearchRescueSessionId === session
             && typeof draft.googleSearchRescueEnabled === 'boolean') {
@@ -308,12 +450,12 @@
           edited.add('googleSearchRescueEnabled');
         }
         doc.dispatchEvent(new win.CustomEvent('awx:rescue-owner-verified'));
-        if (!fresh || !freshSession()) return;
-        pending = Object.fromEntries(KEYS.filter(key => !edited.has(key) && Object.hasOwn(value.effective,key)).map(key => [key,value.effective[key]]));
+        if (!fresh || !freshSession()) { gate(requestedReady); return; }
+        pending = Object.fromEntries(KEYS.filter(key => controls[key] && !edited.has(key) && Object.hasOwn(value.effective,key)).map(key => [key,value.effective[key]]));
         applyAvailable();
       } catch { if (ticket === generation) {
-        delete rescue.dataset.rescueOwnerScopeId;
-        if (!edited.has('googleSearchRescueEnabled')) delete rescue.dataset.rescueExplicit;
+        if (ownerScope) delete ownerScope.dataset.rescueOwnerScopeId;
+        if (rescue && !edited.has('googleSearchRescueEnabled')) delete rescue.dataset.rescueExplicit;
         baseline = null;
         if (trace) trace.disabled = true;
         gate(!freshSession());
@@ -322,13 +464,19 @@
         message('server-unavailable','개인 설정을 확인하지 못했습니다 · 저장은 서버 재확인 후 가능합니다.');
       } }
     }
-    for (const [key, control] of Object.entries(controls)) control.addEventListener('change', () => {
+    for (const [key, control] of Object.entries(controls)) { if (!control) continue; control.addEventListener('change', (event) => {
       if (applying || controls.model.dataset.applyingDefault === 'true') return;
-      // Changing the composer affects this conversation only. It is never a save.
+      // The session draft records every change; a trusted/explicit pick of an
+      // intent key also persists through the owner-scoped CAS PATCH queue.
       edited.add(key); delete pending[key];
-      if (baseline && catalogReady && Object.keys(pending).length === 0 && selectable(controls.model, controls.model.value)) gate(true);
-      else if (!baseline && selectable(controls.model, controls.model.value)) gate(true); // Prefs fetch failed: an explicit user choice unlocks send.
-    });
+      editRevision++;
+      if ((event.isTrusted === true || event.detail?.explicitModelChoice === true) && INTENT_KEYS.has(key))
+        queueIntent(key, controlValue(key));
+      if (baseline && catalogReady && Object.keys(pending).length === 0 && selectable(controls.model, controls.model.value)) {
+        gate(true);
+        if (ready) reportCurrentSettings();
+      } else if (!baseline && selectable(controls.model, controls.model.value)) gate(true); // Prefs fetch failed: an explicit user choice unlocks send.
+    }); }
     if (trace) trace.addEventListener('change', async () => {
       if (applying || trace.disabled || !baseline?.ownerScopeId) return;
       const ticket = generation, ownerScopeId = baseline.ownerScopeId, value = trace.checked;
@@ -355,18 +503,55 @@
       if (catalogReady) applyAvailable();
     });
     if (save) save.addEventListener('click', async () => {
-      if (!ready || saving) return;
-      const set = Object.fromEntries(KEYS.map(key => [key, BOOLEAN_KEYS.includes(key) ? controls[key].checked : controls[key].value]));
-      if (catalogPinnedUnknown()) { pinnedOrMessage(); return; }
+      if (!ready || saving || !baseline) return;
+      const selection = Object.fromEntries(KEYS.filter(key => controls[key]).map(key => [key, controlValue(key)]));
+      const changed = [...edited];
+      const ticket = generation, submittedEdit = editRevision;
+      const ownerScopeId = baseline.ownerScopeId;
       saving = true; save.disabled = true;
-      try { baseline = await savePreferences(win,baseline || await readPreferences(win),set); message('server-saved','개인 기본값 저장됨 · 다음 새 대화부터 적용'); }
-      catch { message('save-failed','저장 실패 · 현재 대화 선택은 유지합니다. 설정 페이지에서 서버 값을 확인하세요.'); }
-      finally { saving = false; save.disabled = !ready; }
+      try {
+        const current = saveNeedsFreshBaseline ? await readPreferences(win) : baseline;
+        if (ticket !== generation) return;
+        if (ownerScopeId && current.ownerScopeId !== ownerScopeId) { void begin(); return; }
+        const set = Object.fromEntries(changed.filter(key => Object.hasOwn(selection, key) && selection[key] !== current.effective[key])
+          .map(key => [key, selection[key]]));
+        if (selection.modelSelectionMode === 'auto') delete set.model;
+        if (Object.hasOwn(set, 'model') || Object.hasOwn(set, 'modelSelectionMode')) {
+          if (selection.modelSelectionMode !== 'auto' && catalogPinnedUnknown()) { pinnedOrMessage(); return; }
+          set.model = selection.modelSelectionMode === 'auto' ? 'llmrouter.auto' : selection.model;
+          set.modelSelectionMode = selection.modelSelectionMode;
+        }
+        if (!Object.keys(set).length) {
+          baseline = current;
+          saveNeedsFreshBaseline = false;
+          syncDefaultChecked(current);
+          message('server-unchanged','저장할 설정 변경이 없습니다.');
+          return;
+        }
+        const saved = await savePreferences(win,current,set);
+        if (ticket !== generation) return;
+        saveNeedsFreshBaseline = false;
+        baseline = saved;
+        syncDefaultChecked(saved);
+        if (submittedEdit !== editRevision && KEYS.some(key => controls[key] && controlValue(key) !== selection[key])) {
+          message('server-saved-earlier','저장을 누를 때의 선택을 저장했습니다. 이후 변경은 이 대화에만 적용됩니다.');
+        } else {
+          message('server-saved','개인 기본값 저장됨 · 다음 새 대화부터 적용');
+        }
+      } catch {
+        saveNeedsFreshBaseline = true;
+        if (ticket === generation) message('save-failed','저장 실패 · 현재 대화 선택은 유지합니다. 설정 페이지에서 서버 값을 확인하세요.');
+      } finally {
+        // The new conversation may have loaded its baseline before this save completed.
+        if (ticket !== generation) saveNeedsFreshBaseline = true;
+        saving = false;
+        save.disabled = !ready || !baseline;
+      }
     });
     doc.addEventListener('brain-state:session', event => {
       if (event.detail?.sessionId) {
-        generation++; pending = {}; gate(true); pinnedOrMessage('session-preserved','현재 대화 설정 유지');
-        if (trace || !rescue.dataset.rescueOwnerScopeId) void begin();
+        generation++; pending = {}; intentQueue.clear(); gate(true); pinnedOrMessage('session-preserved','현재 대화 설정 유지');
+        if (trace || !ownerScope?.dataset.rescueOwnerScopeId) void begin();
       }
       else void begin();
     });
@@ -384,6 +569,9 @@
       }
     });
     win.addEventListener('pagehide', () => { generation++; });
+    // A bfcache restore skips page load: re-verify the server snapshot so the
+    // composer, baseline and defaultChecked values reflect the current owner.
+    win.addEventListener('pageshow', event => { if (event?.persisted) void begin(); });
     void begin();
   }
   return Object.freeze({ STORAGE_KEY, REMEMBER_KEY, MAX_BYTES, DEFAULTS, KEYS, validModelId,

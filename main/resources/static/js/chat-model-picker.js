@@ -1,10 +1,33 @@
 /* Model choices are server-owned; browser preferences never grant availability. */
 (function (root) {
   const PAGE = 80;
+  const SOL_MODEL_ORDER = ["gpt-6.2-sol", "gpt-6.1-sol"];
+  const loopbackHosts = ["127.0.0.1", "localhost", "[::1]"];
+  const recoveryReasons = {
+    none: "인증 실행기 확인됨",
+    recovery_disabled: "이 서버의 웹 인증 실행기가 비활성화되어 있습니다.",
+    existing_login_bridge_unavailable: "실행기 등록 또는 OAuth 저장소 연결을 확인할 수 없습니다.",
+    runner_installation_unverified: "실행기 설치 검증에 실패했습니다. 서버 설정을 확인하세요.",
+    runner_pending_login_exists: "서버에 이전 인증 작업이 남아 있습니다. 서버 PC에서 해당 작업을 확인하세요.",
+    server_desktop_required: "인증 시작과 취소는 서버 PC의 로컬 설정에서 할 수 있습니다.",
+    operation_in_progress: "실행기가 인증 작업을 처리 중입니다.",
+    browser_open_failed: "서버 PC에서 인증 브라우저를 열지 못했습니다.",
+    login_dependency_unavailable: "서버 실행기의 인증 검증 구성 요소가 설치되지 않았습니다.",
+    callback_port_unavailable: "서버 인증 콜백 포트를 사용할 수 없습니다.",
+    login_start_failed: "실행기 시작 실패. 서버 PC에서 실행기 상태를 확인하세요.",
+    login_failed: "인증에 실패했습니다. 상태 확인 후 다시 시작할 수 있습니다.",
+    login_status_unavailable: "인증 작업 상태를 확인할 수 없습니다.",
+    cancellation_unconfirmed: "실행 종료 후 자격증명 저장 여부는 연결 상태에서 확인하세요.",
+    csrf_unavailable: "페이지를 새로고침한 후 다시 시도하세요.",
+    connection_unreachable: "인증 상태를 불러오지 못했습니다. 상태 확인을 다시 눌러 주세요."
+  };
+  const reasonLabel = reason => Object.hasOwn(recoveryReasons, reason) ? recoveryReasons[reason] : "";
 
   // Only a reviewed server adapter may advertise recovery routes. Opening this
   // panel never starts login, refreshes credentials, or changes chat settings.
   function connectionHttpAdapter(doc, card, fetchImpl) {
+    if (card.hasAttribute?.("data-connection-desktop-only")
+        && !loopbackHosts.includes(root.location?.hostname)) return null;
     const localApi = value => typeof value === "string" && /^\/api\/[a-zA-Z0-9/_-]+$/.test(value) ? value : null;
     const readUrl = localApi(card.dataset.connectionStatusUrl);
     if (!readUrl || typeof fetchImpl !== "function") return null;
@@ -25,7 +48,15 @@
         headers[header] = token;
       }
       const response = await fetchImpl(url, { method, credentials: "same-origin", cache: "no-store", redirect: "error", headers });
-      if (!response.ok) throw Object.assign(new Error("recovery_unavailable"), { status: response.status });
+      if (!response.ok) {
+        let reasonCode;
+        if ((response.headers.get("content-type") || "").includes("application/json")) {
+          const value = await response.json().catch(() => null);
+          if (value?.schemaVersion === "awx.chatgpt-oauth.recovery-error.v1" && reasonLabel(value.reasonCode))
+            reasonCode = value.reasonCode;
+        }
+        throw Object.assign(new Error("recovery_unavailable"), { status: response.status, reasonCode });
+      }
       if (response.redirected || !(response.headers.get("content-type") || "").includes("application/json")) throw new Error("invalid_response");
       const value = await response.json();
       if (context === contextEpoch && generation === requestGeneration
@@ -51,11 +82,15 @@
     const check = node("check"), start = node("start"), cancel = node("cancel"), catalogButton = node("catalog");
     if (![state, workflow, catalog, generation, check, start, cancel, catalogButton].every(Boolean)) return null;
     const adapter = env.adapter === undefined ? connectionHttpAdapter(doc, card, env.fetch || root.fetch) : env.adapter;
+    const desktopOnly = card.hasAttribute?.("data-connection-desktop-only");
+    const desktopLink = node("desktop-link"), localHelp = node("local-help");
+    const localBrowser = loopbackHosts.includes(root.location?.hostname);
     let snapshot = null, busy = false, stopped = false, epoch = 0, flight = null;
+    let httpStatus = 0, requestReason = "", pollTimer = null;
     let refreshedRevision = null, catalogObservation = "";
     const phases = {
       NO_OPERATION: "인증 작업 없음", UNAVAILABLE: "웹 인증 실행기 미연결",
-      WAITING_FOR_USER: "사용자 인증 대기", CALLBACK_RECEIVED: "콜백 수신 · 저장 완료 미확인",
+      WAITING_FOR_USER: "서버 Windows PC에서 열린 ChatGPT 페이지에서 인증하세요.", CALLBACK_RECEIVED: "콜백 수신 · 저장 완료 미확인",
       EXCHANGING: "인증 교환 중 · 저장 완료 미확인", CREDENTIALS_STORED: "자격증명 저장 확인",
       CANCELLED: "인증 작업 취소", TIMED_OUT: "인증 대기 시간 종료",
       CANCELLATION_UNKNOWN: "취소 완료 미확인", FAILED: "인증 작업 실패"
@@ -65,19 +100,31 @@
     const generationStates = { observed_success: "실제 생성 성공 관측", observed_failure: "실제 생성 실패 관측", unverified: "실제 생성 미확인" };
     const axes = {
       credentialState: { present: "자격증명 있음", missing: "자격증명 없음", unreadable: "자격증명 읽기 실패", invalid: "자격증명 확인 필요", unknown: "자격증명 미확인" },
-      accessState: { fresh: "인증 유효", refresh_due: "인증 갱신 시점", expired: "인증 만료", unknown: "인증 유효성 미확인" },
+      accessState: { fresh: "인증 유효", refresh_due: "인증 갱신 시점", expired: "인증 만료 · 재인증 필요", refresh_failed: "인증 갱신 실패 · 재인증 필요", unknown: "인증 유효성 미확인" },
       directScopeState: { granted: "호출 권한 확인", missing: "호출 권한 없음", unknown: "호출 권한 미확인" },
       ownerState: { matched: "소유자 일치 확인", mismatch: "소유자 불일치", unknown: "소유자 미확인" },
       requestedModelState: { available: "선택 모델 사용 가능", unavailable: "선택 모델 사용불가", unselected: "모델 선택 전", unknown: "선택 모델 미확인" }
     };
-    const active = value => ["WAITING_FOR_USER", "CALLBACK_RECEIVED", "EXCHANGING", "CANCELLATION_UNKNOWN"].includes(value?.phase);
+    const active = value => ["WAITING_FOR_USER", "CALLBACK_RECEIVED", "EXCHANGING"].includes(value?.phase)
+      || (value?.phase === "CANCELLATION_UNKNOWN" && !value.canStart);
     function render() {
       const connection = snapshot?.connectionStatus;
-      state.textContent = stopped ? "권한 또는 한도 응답으로 이 화면의 호출 중단"
-        : !adapter ? "웹 인증 연결 관리 이용불가 · 실행기 미연결" : readiness[connection?.readiness] || "연결 상태 미확인";
-      workflow.textContent = stopped ? "호출 중단 · 이 화면에서 추가 요청을 보내지 않습니다."
-        : snapshot?.phase === "CREDENTIALS_STORED" && snapshot.credentialCompletion !== "stored"
-        ? "자격증명 저장 완료 미확인" : snapshot ? phases[snapshot.phase] : "상태 확인 버튼으로 확인하세요.";
+      if (desktopLink) desktopLink.hidden = snapshot?.serverDesktop ?? localBrowser;
+      if (localHelp) localHelp.hidden = httpStatus !== 401;
+      const runner = reasonLabel(snapshot?.runnerReasonCode);
+      const connectionLabel = readiness[connection?.readiness];
+      state.textContent = stopped ? {
+        401: "운영자 로그인이 필요합니다.", 403: "이 세션에 인증 관리 권한이 없습니다.",
+        429: "요청 한도에 도달했습니다. 자동 확인을 멈췄습니다."
+      }[httpStatus] || "이 화면의 상태 확인을 멈췄습니다."
+        : requestReason || runner || (desktopOnly && !adapter
+          ? recoveryReasons.server_desktop_required : "인증 실행기 상태 미확인");
+      let phase = snapshot?.phase === "CREDENTIALS_STORED" && snapshot.credentialCompletion !== "stored"
+        ? "자격증명 저장 완료 미확인" : phases[snapshot?.phase];
+      if (snapshot?.phase === "UNAVAILABLE" && runner) phase = "인증 작업을 시작할 수 없습니다.";
+      const detail = snapshot?.reasonCode === snapshot?.runnerReasonCode ? "" : reasonLabel(snapshot?.reasonCode);
+      workflow.textContent = stopped ? "이 탭의 요청을 중단했습니다." :
+        [phase, detail, connectionLabel].filter(Boolean).join(" · ") || "상태 확인 버튼으로 확인하세요.";
       catalog.textContent = catalogObservation ? "마지막 목록 확인: " + catalogObservation : catalogStates[connection?.catalogState] || "목록 미확인";
       generation.textContent = generationStates[connection?.generationState] || "실제 생성 미확인";
       const details = node("details");
@@ -95,6 +142,10 @@
       // Copy only bounded public states. Raw messages, identifiers and URLs are never rendered.
       return {
         phase: value.phase, canStart: value.canStart === true, canCancel: value.canCancel === true,
+        serverDesktop: typeof value.serverDesktop === "boolean" ? value.serverDesktop : undefined,
+        reasonCode: reasonLabel(value.reasonCode) ? value.reasonCode : "",
+        runnerReasonCode: reasonLabel(value.runnerReasonCode) ? value.runnerReasonCode : "",
+        expiresAt: typeof value.expiresAt === "string" ? Date.parse(value.expiresAt) : NaN,
         connectionRevision: typeof value.connectionRevision === "string" && /^[a-zA-Z0-9-]{1,128}$/.test(value.connectionRevision) ? value.connectionRevision : null,
         credentialCompletion: value.credentialCompletion === "stored" ? "stored" : "unobserved",
         connectionStatus: { readiness: Object.hasOwn(readiness, c.readiness) ? c.readiness : "unknown",
@@ -107,10 +158,20 @@
       if (typeof env.onCatalogRefresh !== "function") return;
       const result = await env.onCatalogRefresh();
       if (ticket !== epoch) return;
-      if ([401, 403, 429].includes(result?.status)) stopped = true;
+      if ([401, 403, 429].includes(result?.status)) { stopped = true; httpStatus = result.status; }
       catalogObservation = result?.ok && Number.isSafeInteger(result.oauthCount) && result.oauthCount >= 0
         ? "OAuth 모델 " + result.oauthCount + "개 · 실제 생성은 별도 확인 필요"
         : "목록 갱신 미확인 · 현재 선택과 작성 내용 유지";
+    }
+    function scheduleStatusCheck() {
+      if (pollTimer !== null) root.clearTimeout?.(pollTimer);
+      pollTimer = null;
+      if (stopped || !["WAITING_FOR_USER", "CALLBACK_RECEIVED", "EXCHANGING"].includes(snapshot?.phase)
+          || !(snapshot.expiresAt > Date.now())) return;
+      pollTimer = root.setTimeout?.(() => {
+        pollTimer = null;
+        if (!busy) void perform("read");
+      }, 5000) ?? null;
     }
     function perform(action) {
       if (stopped || !adapter || typeof adapter[action] !== "function") return Promise.resolve({ ok: false });
@@ -123,12 +184,13 @@
       const operation = { action, promise: null };
       const current = () => ticket === epoch && flight === operation;
       flight = operation;
-      busy = true; render();
+      busy = true; requestReason = ""; render();
       operation.promise = (async () => {
         try {
           const value = await Promise.resolve().then(() => adapter[action]());
           if (!current()) return { ok: false };
           const observed = normalize(value);
+          if (!observed) requestReason = recoveryReasons.connection_unreachable;
           snapshot = !observed && action === "cancel"
             ? { ...snapshot, phase: "CANCELLATION_UNKNOWN", canStart: false, canCancel: false } : observed;
           if (snapshot?.phase === "CREDENTIALS_STORED" && snapshot.credentialCompletion === "stored"
@@ -141,14 +203,18 @@
           // A same-context terminal HTTP failure still stops future calls even
           // when a newer cancellation superseded this response.
           if (ticket === epoch) {
-            if ([401, 403, 429].includes(error?.status)) stopped = true;
-            if (current()) snapshot = action === "cancel"
-              ? { ...snapshot, phase: "CANCELLATION_UNKNOWN", canStart: false, canCancel: false } : null;
+            if ([401, 403, 429].includes(error?.status)) { stopped = true; httpStatus = error.status; }
+            if (current()) {
+              requestReason = reasonLabel(error?.reasonCode) || reasonLabel(error?.message)
+                || recoveryReasons.connection_unreachable;
+              snapshot = action === "cancel"
+                ? { ...snapshot, phase: "CANCELLATION_UNKNOWN", canStart: false, canCancel: false } : null;
+            }
             if (stopped) render();
           }
           return { ok: false };
         } finally {
-          if (flight === operation) { busy = false; flight = null; render(); }
+          if (flight === operation) { busy = false; flight = null; render(); scheduleStatusCheck(); }
         }
       })();
       return operation.promise;
@@ -156,6 +222,9 @@
     check.addEventListener("click", () => perform("read"));
     start.addEventListener("click", () => perform("start"));
     cancel.addEventListener("click", () => perform("cancel"));
+    root.addEventListener?.("focus", () => {
+      if (snapshot?.phase === "WAITING_FOR_USER" && !busy) void perform("read");
+    });
     catalogButton.addEventListener("click", async () => {
       if (busy || stopped) return;
       busy = true; render();
@@ -166,7 +235,8 @@
     doc.addEventListener("awx:rescue-owner-verified", () => {
       adapter?.invalidate?.();
       epoch++; flight = null; busy = false;
-      snapshot = null; catalogObservation = ""; refreshedRevision = null; render();
+      snapshot = null; requestReason = ""; catalogObservation = ""; refreshedRevision = null;
+      render(); scheduleStatusCheck();
     });
     render();
     if (root.location?.hash === "#chatgpt-connection" && String(card.tagName).toUpperCase() === "DETAILS") card.open = true;
@@ -186,6 +256,8 @@
     const moreButton = panel.querySelector("[data-model-more]");
     const closer = panel.querySelector("[data-model-close]");
     const opener = doc.getElementById("modelBrowserTrigger");
+    const providerTabs = Array.from(panel.querySelectorAll("[data-model-provider]"));
+    let providerRank = "";
     const isDialog = String(panel.tagName || panel.tag || "").toUpperCase() === "DIALOG";
     const storage = env.storage;
     const fetchImpl = env.fetch;
@@ -205,6 +277,7 @@
     let defaultApplied = false;
     let applyingDefault = false;
     let automaticDefaultActive = false;
+    let automaticDefaultWasSuccessor = false;
     function untouchedFreshChat() {
       if (isDefaults) return false;
       if (modelTouched || defaultApplied) return false;
@@ -249,6 +322,7 @@
       select.dataset.awxModelCatalogHydrated = catalogCurrent ? "true" : "false";
       const selected = choices.find(row => row.id === select.value);
       select.dataset.awxCatalogDefaultModel = automaticDefaultActive && selected?.selectable === true ? selected.id : "";
+      select.dataset.awxCatalogDefaultKind = automaticDefaultActive && automaticDefaultWasSuccessor ? "verified-successor" : "";
       doc.dispatchEvent(new CustomEvent("chat:model-catalog", { detail: { ready: catalogCurrent && selected?.selectable === true, hydrated: catalogCurrent } }));
     }
     function remember(id) {
@@ -308,10 +382,15 @@
       return { rank: 2, label: row.provider + " · 등록 모델" };
     }
     function displayRows(rows) {
-      return rows.map((row, index) => ({ row, index, group: displayGroup(row) }))
+      return rows.map((row, index) => {
+        const group = displayGroup(row);
+        const solRank = group.rank === 0 ? SOL_MODEL_ORDER.indexOf(row.modelId) : -1;
+        const order = row.metadata?.verifiedSuccessor === true && row.defaultChoice === true
+          ? -1 : solRank < 0 ? SOL_MODEL_ORDER.length : solRank;
+        return { row, index, group, solRank: order };
+      })
         .sort((a, b) => a.group.rank - b.group.rank
-          || Number(b.group.rank === 0 && b.row.modelId === "gpt-5.6-luna")
-            - Number(a.group.rank === 0 && a.row.modelId === "gpt-5.6-luna")
+          || a.solRank - b.solRank
           || Number(favorites.includes(b.row.id)) - Number(favorites.includes(a.row.id))
           || a.index - b.index)
         .map(item => item.row);
@@ -359,7 +438,7 @@
     function render() {
       const query = search.value.trim().toLowerCase();
       const mode = filter.value;
-      const key = mode + "\0" + query;
+      const key = providerRank + "\0" + mode + "\0" + query;
       if (key !== windowKey) {
         windowKey = key;
         windowSize = PAGE;
@@ -367,6 +446,7 @@
       let marker = focusedMarker();
       const scrollTop = list.scrollTop;
       let visible = choices.filter(row => (!query || (row.provider + " " + row.modelId).toLowerCase().includes(query))
+        && (!providerRank || String(displayGroup(row).rank) === providerRank)
         && (mode !== "available" || row.selectable)
         && (mode !== "unavailable" || !row.selectable)
         && (mode !== "favorites" || favorites.includes(row.id))
@@ -394,9 +474,9 @@
         choice.append(title, info);
         choice.addEventListener("click", () => {
           select.value = row.id;
-          select.dispatchEvent(new Event("change", { bubbles: true }));
+          select.dispatchEvent(new CustomEvent("change", { bubbles: true, detail: { explicitModelChoice: true } }));
           closePanel();
-          select.focus();
+          (opener || select).focus();
         });
         const favorite = doc.createElement("button");
         favorite.type = "button";
@@ -522,7 +602,7 @@
       if (panel.open) return;
       if (isDialog && typeof panel.showModal === "function") panel.showModal();
       else panel.open = true;
-      if (search && typeof search.focus === "function") search.focus();
+      closer?.focus();
     }
     async function refresh(discover = false, options = {}) {
       if (terminalCatalogStatus || terminalRecheckStatus) return { ok: false, status: terminalCatalogStatus || terminalRecheckStatus };
@@ -567,7 +647,8 @@
         const firstSessionDefault = (select.dataset.firstSessionModel || "").split(",")
           .map(id => id.trim()).map(id => choices.find(row => row.id === id && row.selectable))
           .find(Boolean);
-        const defaultChoice = firstSessionDefault || serverDefault;
+        const promotedDefault = serverDefault?.metadata?.verifiedSuccessor === true ? serverDefault : null;
+        const defaultChoice = promotedDefault || firstSessionDefault || serverDefault;
         const applyDefault = !options.preserveSelection && defaultChoice && untouchedFreshChat();
         const previous = applyDefault ? defaultChoice.id : select.value;
         renderNativeOptions(previous);
@@ -575,11 +656,15 @@
         if (applyDefault) {
           defaultApplied = true;
           automaticDefaultActive = true;
+          automaticDefaultWasSuccessor = Boolean(promotedDefault);
           applyingDefault = true;
           select.dataset.applyingDefault = "true";
           try {
             const mode = doc.getElementById("modelSelectionMode");
-            if (mode) { mode.value = firstSessionDefault ? "preferred" : "auto"; mode.dispatchEvent(new Event("change", { bubbles: true })); }
+            if (mode) {
+              mode.value = promotedDefault ? "strict" : firstSessionDefault ? "preferred" : "auto";
+              mode.dispatchEvent(new Event("change", { bubbles: true }));
+            }
             select.dispatchEvent(new Event("change", { bubbles: true })); ready();
           } finally { applyingDefault = false; delete select.dataset.applyingDefault; }
         }
@@ -623,19 +708,55 @@
         first.focus();
       }
     });
+    for (const tab of providerTabs) {
+      tab.addEventListener("click", () => {
+        providerRank = tab.dataset.modelProvider;
+        for (const peer of providerTabs) peer.setAttribute("aria-pressed", String(peer === tab));
+        render();
+      });
+    }
     search.addEventListener("input", render);
     filter.addEventListener("change", () => {
       render();
       if (!publicCatalogLoaded && ["all", "unavailable"].includes(filter.value)) void refresh(true);
     });
     panel.querySelector("[data-model-refresh]").addEventListener("click", () => refresh(["all", "unavailable"].includes(filter.value)));
-    select.addEventListener("change", () => {
-      if (!applyingDefault && automaticDefaultActive) {
+    const selectionMode = doc.getElementById("modelSelectionMode");
+    selectionMode?.addEventListener("change", (event) => {
+      if (event.isTrusted && automaticDefaultActive) {
         automaticDefaultActive = false;
-        const mode = doc.getElementById("modelSelectionMode");
-        if (mode) { mode.value = "strict"; mode.dispatchEvent(new Event("change", { bubbles: true })); }
+        ready();
       }
-      modelTouched = true; if (select.value) remember(select.value); if (!applyingDefault) ready(); render();
+    });
+    select.addEventListener("change", (event) => {
+      // A settings-bridge defaults replay is not a user edit: it still counts as
+      // a touched picker for later automatic defaults, but it must not reorder
+      // recents or fight the bridge's own mode write. The automatic-default
+      // marker survives only while the applied default stays selected.
+      if (select.dataset.awxSettingsApplyingDefaults === "true") {
+        modelTouched = true;
+        if (automaticDefaultActive && select.value !== select.dataset.awxCatalogDefaultModel) {
+          automaticDefaultActive = false;
+          ready();
+        }
+        render();
+        return;
+      }
+      const explicitChoice = event.isTrusted === true || event.detail?.explicitModelChoice === true;
+      const explicitAutoChoice = explicitChoice && selectionMode?.value === "auto";
+      if (!applyingDefault && (automaticDefaultActive || explicitAutoChoice)) {
+        automaticDefaultActive = false;
+        if (selectionMode) {
+          selectionMode.value = "strict";
+          selectionMode.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+      }
+      if (!applyingDefault) {
+        modelTouched = true;
+        if (select.value) remember(select.value);
+        ready();
+      }
+      render();
     });
     function handleEscape(event) {
       if (event.key !== "Escape" || !panel.open) return;
@@ -663,6 +784,7 @@
       recheckInFlight.clear();
     });
     const refreshPreservingSelection = () => refresh(["all", "unavailable"].includes(filter.value), { preserveSelection: true });
+    doc.addEventListener("awx:successor-catalog-refresh", () => { void refresh(false, { preserveSelection: true }); });
     const connectionManager = createConnectionManager(doc, { adapter: env.connectionAdapter, fetch: fetchImpl, onCatalogRefresh: refreshPreservingSelection });
     if (env.autostart !== false) void refresh(false);
     return { refresh, refreshPreservingSelection, render, connectionManager };

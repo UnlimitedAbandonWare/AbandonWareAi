@@ -7,25 +7,32 @@
   <meta name="_csrf_header" th:if="${_csrf != null}" th:content="${_csrf.headerName}">
   <link rel="stylesheet" href="/css/settings-page.css">
   <script defer src="/js/chat-settings-bridge.js"></script>
-  <script defer src="/js/settings-page.js"></script>
-  <script defer src="/js/chat-model-picker.js?v=oauth-connection-20261102"></script>
+  <script defer src="/js/settings-page.js?v=search-rescue-naver-brave-20261125"></script>
+  <script defer src="/js/chat-model-picker.js?v=oauth-recovery-20261129"></script>
   <script defer src="/js/settings-routing.js"></script>
 </head>
 <body>
 <header class="settings-header"><a class="brand" href="/chat">AbandonWare <b>AI</b></a><a href="/chat">대화로 돌아가기 ↗</a></header>
 <main class="settings-layout">
   <div class="settings-intro"><p class="eyebrow">WORKSPACE PREFERENCES</p><h1>설정</h1><p>새 대화에서 사용할 AI와 참고자료를 선택하세요.</p></div>
-  <nav class="settings-tabs" aria-label="설정 영역"><a href="#chatgpt-connection">ChatGPT 연결 관리</a><a href="#browser-settings">새 대화 기본값</a><a href="#developer-tools">개발자 도구</a></nav>
-  <section class="settings-card" id="chatgpt-connection" aria-labelledby="connection-heading">
-    <h2 id="connection-heading">ChatGPT 연결 관리</h2>
-    <p data-connection-state role="status" aria-live="polite">웹 인증 연결 관리 이용불가 · 실행기 미연결</p>
+  <nav class="settings-tabs" aria-label="설정 영역"><a th:if="${adminCodexAuth}" href="#chatgpt-connection">ChatGPT 연결 관리</a><a href="#browser-settings">새 대화 기본값</a><a href="#developer-tools">개발자 도구</a></nav>
+  <section class="settings-card" id="chatgpt-connection" aria-labelledby="connection-heading"
+      th:if="${adminCodexAuth}"
+      data-connection-status-url="/api/chatgpt-oauth/recovery"
+      data-connection-start-url="/api/chatgpt-oauth/recovery/start"
+      data-connection-operations-url="/api/chatgpt-oauth/recovery/operations">
+    <h2 id="connection-heading">홈페이지 ChatGPT OAuth 인증</h2>
+    <p class="help">연결 상태를 확인하고 인증이 만료되면 갱신하세요. 인증 페이지는 서버 Windows PC의 기본 브라우저에서 열립니다.</p>
+    <p class="help" data-connection-desktop-link>인증을 시작하려면 서버 Windows PC의 브라우저에서 <a href="http://127.0.0.1:18180/settings#chatgpt-connection" target="_blank" rel="noopener">로컬 연결 설정</a>을 여세요.</p>
+    <p class="help" data-connection-local-help hidden><a href="/login" target="_blank" rel="noopener">운영자로 로그인</a>한 뒤 이 탭을 새로고침하세요.</p>
+    <p data-connection-state role="status" aria-live="polite">서버 데스크톱에서 연결 상태를 확인할 수 있습니다.</p>
     <p data-connection-details>자격증명·호출 권한·소유자·선택 모델 미확인</p>
     <p data-connection-workflow>상태 확인 전</p>
     <p data-connection-catalog-status>목록 미확인</p>
     <p data-connection-generation>실제 생성 미확인</p>
     <div class="settings-actions">
       <button type="button" data-connection-check disabled>상태 확인</button>
-      <button type="button" data-connection-start disabled>ChatGPT 다시 연결</button>
+      <button type="button" data-connection-start disabled>ChatGPT 인증 페이지 열기</button>
       <button type="button" data-connection-cancel disabled>인증 취소</button>
       <button type="button" data-connection-catalog>모델 목록 새로고침</button>
     </div>
@@ -36,7 +43,6 @@
     <p class="help" id="local-scope">서버가 발급한 owner 쿠키의 개인 기본값을 다음 새 대화부터 적용합니다. 진행 중인 대화는 유지합니다. ‘기본 설정 따르기’는 이 항목을 별도로 지정하지 않는 선택입니다.</p>
     <div class="settings-grid">
       <label>답변에 사용할 AI<select id="modelSelect" data-preference="model" aria-describedby="local-scope local-status"><option value="">기본 설정 따르기 · 채팅에서 선택</option></select></label>
-      <label>웹에서 정보 찾기<select data-preference="searchMode" aria-describedby="search-help local-status"><option value="">기본 설정 따르기</option><option value="OFF">검색하지 않음</option><option value="AUTO">필요할 때 검색</option><option value="FORCE_LIGHT">직접 지정 · 빠른 검색</option><option value="FORCE_DEEP">직접 지정 · 깊이 검색</option></select></label>
       <label>저장된 참고자료 사용<select data-preference="useRag" aria-describedby="rag-help local-status"><option value="">기본 설정 따르기</option><option value="true">사용</option><option value="false">사용 안 함</option></select></label>
     </div>
     <button id="modelBrowserTrigger" type="button" aria-haspopup="dialog" aria-controls="modelBrowser">AI 모델 탐색 · 검색·즐겨찾기·최근 선택</button>
@@ -48,7 +54,7 @@
         <p data-model-catalog-status role="status" aria-live="polite">모델 상태 확인 중</p><p data-model-count role="status" tabindex="-1"></p><div class="model-browser-results" data-model-results></div><button type="button" data-model-more hidden>모델 더 보기</button>
       </div>
     </dialog>
-    <p class="help" id="search-help">웹 검색을 꺼도 외부 AI가 호출될 수 있습니다.</p><p class="help" id="rag-help">서비스가 접근할 수 있는 저장 자료를 답변에 참고합니다. 사용 안 함은 대화 기록 삭제나 기억 기능 전체 해제를 뜻하지 않습니다.</p>
+    <p class="help" id="rag-help">서비스가 접근할 수 있는 저장 자료를 답변에 참고합니다. 사용 안 함은 대화 기록 삭제나 기억 기능 전체 해제를 뜻하지 않습니다.</p>
     <details class="settings-advanced" open><summary>응답 선호 · 스탠다드 기본값</summary>
       <label>추가 지침<textarea data-preference="customInstructions" rows="4" aria-describedby="instructions-help local-status" placeholder="답변에서 참고할 사용자 선호를 적어 주세요."></textarea></label>
       <p class="help" id="instructions-help">최대 2,000 Unicode 문자입니다. 현재 질문의 명시 지침과 정정이 우선합니다. 서버의 보안·출처 규칙은 유지됩니다. 비워 저장하면 개인 지정값을 해제합니다.</p>
@@ -56,10 +62,10 @@
         <label>말투<select data-preference="responseTone"><option value="">기본 설정 따르기 · 기본</option><option value="neutral">기본</option><option value="friendly">친근하게</option><option value="formal">격식 있게</option></select></label>
         <label>답변 길이<select data-preference="responseLength"><option value="">기본 설정 따르기 · 표준</option><option value="brief">간결하게</option><option value="standard">표준</option><option value="deep">자세하게</option></select></label>
         <label>답변 언어<select data-preference="responseLanguage"><option value="">기본 설정 따르기 · 자동</option><option value="auto">질문 언어에 맞추기</option><option value="ko">한국어</option><option value="en">영어</option></select></label>
-        <label>대화 기억<select data-preference="memoryMode"><option value="">기본 설정 따르기 · 사용</option><option value="hybrid">현재 대화와 허용된 기억 사용</option><option value="ephemeral">메모리 읽기 끄기</option></select></label>
+        <label>대화 기억<select data-preference="memoryMode"><option value="">기본 설정 따르기</option><option value="full">검증된 기억 저장 및 사용</option><option value="hybrid">현재 대화와 허용된 기억 사용</option><option value="ephemeral">기억 사용 및 저장 끄기</option></select></label>
         <label>추론 수준<select disabled aria-describedby="reasoning-help"><option>모델 기본값</option></select></label>
       </div>
-      <p class="help">대화 기록 저장과 메모리 읽기는 별개입니다. 장기 기억 쓰기나 다른 세션 검색의 권한·동의 범위는 기존 설정을 따릅니다.</p>
+      <p class="help">기억 저장을 켜면 채팅에서 <code>기억해: 이름=값</code>으로 항목을 저장하고, 새 대화에서 <code>기억 불러와: 이름</code>으로 읽을 수 있습니다. <code>기억 지워: 이름</code>은 저장한 항목을 삭제합니다.</p>
       <p class="help" id="reasoning-help">현재 설정 경로에서 지원이 확인된 사용자 추론 옵션이 없어 모델 기본값을 사용합니다.</p>
     </details>
     <details class="settings-advanced" id="local-advanced"><summary id="local-advanced-summary">AI 사용 방식 · 기본 설정 따르기</summary><label>AI 사용 방식<select data-preference="modelSelectionMode" aria-describedby="mode-help local-status"><option value="">기본 설정 따르기</option><option value="preferred">선택한 AI를 우선 사용</option><option value="strict">이 AI만 사용</option><option value="oauth_api">OAuth → API만 · 로컬 제외</option><option value="auto">사용 가능한 AI에서 자동 선택</option></select></label><p class="help" id="mode-help">우선 사용은 허용된 대체 경로를 사용할 수 있습니다. 이 AI만 사용은 사용할 수 없어도 다른 AI로 바꾸지 않습니다. OAuth → API만은 선택한 OAuth가 명확히 거절된 경우에만 외부 API를 한 번 사용하며 로컬로 전환하지 않습니다. 추가 API 요금이 발생할 수 있습니다. 기본 설정 따르기와 자동 선택은 서로 다른 선택입니다.</p></details>

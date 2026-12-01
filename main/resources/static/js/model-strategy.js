@@ -718,6 +718,10 @@
   }
 
   async function initUI() {
+    if (document.body.hasAttribute("data-global-model-settings")) {
+      void refreshEmbeddingDiagnostics();
+      return;
+    }
     await loadCatalogue();
     const models = getInitialModels();
     cleanupStoredIds(models);

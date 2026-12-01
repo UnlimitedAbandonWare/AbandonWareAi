@@ -1,3 +1,66 @@
+.chat-app {
+  --trace-red: #9f1f32;
+  --trace-orange: #9a4d08;
+  --trace-gold: #765b08;
+  --trace-ok: #206545;
+  --trace-info: #2a5f88;
+  --trace-neutral: #5f6f76;
+  --trace-panel-bg: var(--surface, #ffffff);
+  --trace-panel-elev: var(--surface-soft, #f7faf8);
+  --trace-panel-ink: var(--ink, #14211f);
+  --trace-panel-muted: var(--muted, #53676d);
+  --trace-panel-line: var(--line, #d5dedb);
+  --trace-panel-line-strong: var(--line-strong, #aebfb7);
+  --trace-panel-focus: var(--focus, var(--accent-strong, #15533f));
+  --trace-danger-bg: #fff1f3;
+  --trace-danger-line: #e5a7b0;
+  --trace-warn-bg: #fff5e6;
+  --trace-warn-line: #e9bd7d;
+  --trace-gold-bg: #fff9df;
+  --trace-gold-line: #ddc768;
+  --trace-ok-bg: #ebf7f0;
+  --trace-ok-line: #9bcbae;
+  --trace-info-bg: #edf6fc;
+  --trace-info-line: #9cc3dd;
+  --trace-neutral-bg: #f2f6f5;
+  --trace-neutral-line: #c6d1cd;
+  --trace-radius-lg: 14px;
+  --trace-radius-md: 10px;
+  --trace-radius-sm: 8px;
+  --trace-shadow: 0 8px 24px rgba(25, 48, 41, .08), 0 1px 3px rgba(25, 48, 41, .06);
+}
+
+@media (prefers-color-scheme: dark) {
+  .chat-app.chat-workspace {
+    --trace-red: #ff9ead;
+    --trace-orange: #ffc287;
+    --trace-gold: #f0d47d;
+    --trace-ok: #a5d9b4;
+    --trace-info: #a9d0fa;
+    --trace-neutral: #b4bec7;
+    --trace-panel-bg: var(--surface, #1d2025);
+    --trace-panel-elev: var(--surface-soft, #272c35);
+    --trace-panel-ink: var(--ink, #eeede7);
+    --trace-panel-muted: var(--muted, #b3bac5);
+    --trace-panel-line: var(--line, #3d4350);
+    --trace-panel-line-strong: var(--line-strong, #777f90);
+    --trace-panel-focus: var(--focus, #b3c6ff);
+    --trace-danger-bg: #3a1f29;
+    --trace-danger-line: #8f4c5c;
+    --trace-warn-bg: #392819;
+    --trace-warn-line: #9a6a32;
+    --trace-gold-bg: #383115;
+    --trace-gold-line: #97863e;
+    --trace-ok-bg: #183226;
+    --trace-ok-line: #487d5a;
+    --trace-info-bg: #182e40;
+    --trace-info-line: #477396;
+    --trace-neutral-bg: #252b32;
+    --trace-neutral-line: #5d6873;
+    --trace-shadow: 0 10px 26px rgba(0, 0, 0, .34), 0 1px 3px rgba(0, 0, 0, .38);
+  }
+}
+
 .chat-app .awx-trace-slot {
   box-sizing: border-box;
   min-width: 0;
@@ -8,15 +71,17 @@
 
 .chat-app .awx-trace-overview {
   box-sizing: border-box;
-  margin: 8px 0;
+  margin: 8px 12px 0;
   padding: 8px 10px;
-  border: 1px solid #d5dedb;
-  border-radius: 6px;
-  color: #263b40;
-  background: #f8faf9;
+  border: 1px solid var(--trace-panel-line);
+  border-inline-start: 3px solid var(--trace-info);
+  border-radius: var(--trace-radius-md);
+  color: var(--trace-panel-ink);
+  background: var(--trace-panel-elev);
   font-size: 12px;
-  line-height: 1.6;
+  line-height: 1.55;
   overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
 }
 
 .chat-app .awx-trace-panel {
@@ -24,80 +89,610 @@
   width: 100%;
   max-width: 100%;
   max-height: min(62vh, 640px);
-  overflow: auto;
+  margin: 6px 0;
+  border: 1px solid var(--trace-panel-line);
+  border-radius: var(--trace-radius-lg);
+  background: var(--trace-panel-bg);
+  color: var(--trace-panel-ink);
+  box-shadow: var(--trace-shadow);
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   white-space: normal;
   overflow-wrap: anywhere;
   align-self: start;
+  font-size: 12.5px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  scrollbar-gutter: stable;
+}
+
+.chat-app .awx-trace-panel *,
+.chat-app .awx-trace-panel *::before,
+.chat-app .awx-trace-panel *::after {
+  box-sizing: border-box;
+}
+
+.chat-app .awx-trace-panel :is(div, section, details, summary, p, dl, dt, dd, table, pre, code, ul, ol, li, span, strong, small) {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .chat-app .awx-trace-panel > summary,
-.chat-app .awx-trace-panel .search-trace summary {
+.chat-app .awx-trace-panel .search-trace summary,
+.chat-app .awx-trace-panel .trace-orch > summary,
+.chat-app .awx-trace-panel details > summary {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 4px 8px;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: var(--trace-radius-sm);
+  color: var(--trace-panel-ink);
   cursor: pointer;
-  font-weight: 700;
+  font-weight: 720;
+  line-height: 1.45;
+  list-style: none;
+  overflow-wrap: anywhere;
 }
 
-.chat-app .awx-trace-panel .search-trace > summary {
-  display: block;
-  max-height: 4.5em;
-  overflow: hidden;
+.chat-app .awx-trace-panel > summary {
+  min-height: 44px;
+  padding: 11px 12px;
+  border-radius: var(--trace-radius-lg);
+  font-size: 13px;
 }
 
-.chat-app .awx-trace-panel .search-trace > summary::before { content: "▸ "; }
-.chat-app .awx-trace-panel .search-trace[open] > summary::before { content: "▾ "; }
+.chat-app .awx-trace-panel[open] > summary {
+  border-radius: var(--trace-radius-lg) var(--trace-radius-lg) 0 0;
+}
+
+.chat-app .awx-trace-panel > summary::-webkit-details-marker,
+.chat-app .awx-trace-panel .search-trace summary::-webkit-details-marker,
+.chat-app .awx-trace-panel details summary::-webkit-details-marker {
+  display: none;
+}
+
+.chat-app .awx-trace-panel > summary::before,
+.chat-app .awx-trace-panel .search-trace > summary::before,
+.chat-app .awx-trace-panel .trace-orch > summary::before,
+.chat-app .awx-trace-panel details > summary::before {
+  content: "";
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  margin: .42em 1px 0 0;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  opacity: .72;
+  transform: rotate(-45deg);
+  transform-origin: 55% 55%;
+  transition: transform .18s ease-out, opacity .18s ease-out;
+}
+
+.chat-app .awx-trace-panel[open] > summary::before,
+.chat-app .awx-trace-panel .search-trace[open] > summary::before,
+.chat-app .awx-trace-panel .trace-orch[open] > summary::before,
+.chat-app .awx-trace-panel details[open] > summary::before {
+  opacity: .95;
+  transform: rotate(45deg);
+}
+
+.chat-app .awx-trace-panel :is(summary:hover, summary:focus-visible) {
+  background: var(--trace-neutral-bg);
+}
+
+.chat-app .awx-trace-panel summary:focus-visible {
+  outline: 2px solid var(--trace-panel-focus);
+  outline-offset: -2px;
+}
+
+.chat-app .awx-trace-panel .search-trace,
+.chat-app .awx-trace-panel .trace-orch,
+.chat-app .awx-trace-panel .trace-fold,
+.chat-app .awx-trace-panel .trace-steps-panel,
+.chat-app .awx-trace-panel .trace-await,
+.chat-app .awx-trace-panel .trace-await-engine {
+  margin: 6px 0;
+  border-radius: var(--trace-radius-md);
+}
+
+.chat-app .awx-trace-panel .search-trace[open],
+.chat-app .awx-trace-panel .trace-orch[open],
+.chat-app .awx-trace-panel .trace-fold[open],
+.chat-app .awx-trace-panel .trace-steps-panel[open],
+.chat-app .awx-trace-panel .trace-await[open],
+.chat-app .awx-trace-panel .trace-await-engine[open] {
+  background: rgba(127, 143, 136, .045);
+}
+
+.chat-app .awx-trace-panel .awx-trace-meta {
+  margin: 8px 12px;
+}
 
 .chat-app .awx-trace-panel .awx-trace-meta dl {
   display: grid;
-  grid-template-columns: max-content minmax(0, 1fr);
-  gap: 2px 10px;
+  grid-template-columns: minmax(0, max-content) minmax(0, 1fr);
+  gap: 4px 12px;
   margin: 6px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--trace-panel-line);
+  border-radius: var(--trace-radius-md);
+  background: var(--trace-panel-elev);
 }
 
-.chat-app .awx-trace-panel .awx-trace-meta dd { margin: 0; }
-.chat-app .awx-trace-panel .awx-trace-status { margin: 8px 0; color: #53676d; }
-.chat-app .awx-trace-panel .trace-section { margin: 10px 0; padding: 8px; border: 1px solid #d5dedb; border-radius: 6px; }
-.chat-app .awx-trace-panel .trace-body { display: grid; gap: 8px; }
-.chat-app .awx-trace-panel .trace-kv { display: grid; gap: 4px; }
+.chat-app .awx-trace-panel .awx-trace-meta dt {
+  color: var(--trace-panel-muted);
+  font-weight: 720;
+  overflow-wrap: anywhere;
+}
+
+.chat-app .awx-trace-panel .awx-trace-meta dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.chat-app .awx-trace-panel .awx-trace-signals {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.chat-app .awx-trace-panel .awx-trace-body {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  margin: 0 12px 12px;
+}
+
+.chat-app .awx-trace-panel .awx-trace-status {
+  margin: 8px 0;
+  padding: 7px 9px;
+  border: 1px solid var(--trace-panel-line);
+  border-radius: var(--trace-radius-sm);
+  background: var(--trace-neutral-bg);
+  color: var(--trace-panel-muted);
+}
+
+.chat-app .awx-trace-panel .awx-trace-download {
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  max-width: 100%;
+  min-height: 32px;
+  margin: 6px 0 0;
+  padding: 4px 10px;
+  border: 1px solid var(--trace-info-line);
+  border-radius: 999px;
+  background: var(--trace-info-bg);
+  color: var(--trace-info);
+  font-weight: 720;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.chat-app .awx-trace-panel .trace-section {
+  min-width: 0;
+  margin: 8px 0;
+  padding: 8px;
+  border: 1px solid var(--trace-panel-line);
+  border-radius: var(--trace-radius-md);
+  background: var(--trace-panel-bg);
+  color: var(--trace-panel-ink);
+  overflow-wrap: anywhere;
+}
+
+.chat-app .awx-trace-panel .trace-section + .trace-section {
+  margin-top: 10px;
+}
+
+.chat-app .awx-trace-panel .trace-body {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.chat-app .awx-trace-panel div.trace-kv {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  margin: 6px 0;
+  overflow-wrap: anywhere;
+}
+
 .chat-app .awx-trace-panel .trace-mono,
 .chat-app .awx-trace-panel code,
-.chat-app .awx-trace-panel pre { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
-.chat-app .awx-trace-panel pre { white-space: pre-wrap; }
-.chat-app .awx-trace-panel table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; }
+.chat-app .awx-trace-panel pre {
+  font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.chat-app .awx-trace-panel code {
+  padding: 1px 4px;
+  border-radius: 5px;
+  background: var(--trace-neutral-bg);
+  overflow-wrap: anywhere;
+}
+
+.chat-app .awx-trace-panel pre {
+  max-width: 100%;
+  margin: 6px 0;
+  padding: 8px;
+  border: 1px solid var(--trace-panel-line);
+  border-radius: var(--trace-radius-sm);
+  background: var(--trace-neutral-bg);
+  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.chat-app .awx-trace-panel table {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  margin: 6px 0;
+  border-collapse: collapse;
+  border-spacing: 0;
+  overflow-x: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.chat-app .awx-trace-panel thead,
+.chat-app .awx-trace-panel tbody,
+.chat-app .awx-trace-panel tfoot {
+  min-width: 0;
+}
+
 .chat-app .awx-trace-panel th,
-.chat-app .awx-trace-panel td { padding: 3px 6px; border: 1px solid #d5dedb; text-align: left; vertical-align: top; }
-.chat-app .awx-trace-panel .trace-fold { margin: 6px 0; }
-.chat-app .awx-trace-panel .trace-pipeline-controls {
+.chat-app .awx-trace-panel td {
+  padding: 4px 7px;
+  border: 1px solid var(--trace-panel-line);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.chat-app .awx-trace-panel th {
+  color: var(--trace-panel-muted);
+  font-weight: 760;
+  white-space: normal;
+}
+
+.chat-app .awx-trace-panel table.trace-kv {
+  border: 1px solid var(--trace-panel-line);
+  border-radius: var(--trace-radius-sm);
+  background: var(--trace-panel-bg);
+}
+
+.chat-app .awx-trace-panel .trace-kv-group th {
+  padding-top: 8px;
+  border-top: 2px solid var(--trace-panel-line-strong);
+  background: var(--trace-panel-elev);
+  color: var(--trace-panel-ink);
+  font-size: 11px;
+  letter-spacing: .035em;
+  text-transform: uppercase;
+}
+
+.chat-app .awx-trace-panel .trace-kv-row-high th,
+.chat-app .awx-trace-panel .trace-kv-row-high td {
+  background: var(--trace-danger-bg);
+  color: var(--trace-red);
+}
+
+.chat-app .awx-trace-panel .trace-row-limit,
+.chat-app .awx-trace-panel .trace-size-limit {
+  margin: 4px 0;
+  color: var(--trace-panel-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.chat-app .awx-trace-panel .trace-pipeline-controls,
+.chat-app .awx-trace-panel .trace-steps-controls,
+.chat-app .awx-trace-panel .trace-await-controls {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   max-width: 100%;
+  min-width: 0;
   margin: 6px 0;
+  padding: 6px;
+  border: 1px solid var(--trace-panel-line);
+  border-radius: var(--trace-radius-md);
+  background: var(--trace-panel-elev);
 }
-.chat-app .awx-trace-panel .trace-pipeline-controls select { max-width: 100%; }
-.chat-app .awx-trace-panel [class*="trace-risk-"] { font-weight: 700; }
-.chat-app .chat-trace-toggle { display: flex; align-items: center; gap: 7px; margin: 8px 0; font-size: 13px; }
+
+.chat-app .awx-trace-panel .trace-pipeline-controls label,
+.chat-app .awx-trace-panel .trace-steps-controls label,
+.chat-app .awx-trace-panel .trace-await-controls label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  color: var(--trace-panel-muted);
+  font-size: 11.5px;
+  font-weight: 650;
+}
+
+.chat-app .awx-trace-panel .trace-pipeline-controls :is(input, select, button),
+.chat-app .awx-trace-panel .trace-steps-controls :is(input, select, button),
+.chat-app .awx-trace-panel .trace-await-controls :is(input, select, button) {
+  max-width: 100%;
+  min-height: 30px;
+  border: 1px solid var(--trace-panel-line-strong);
+  border-radius: 7px;
+  padding: 3px 7px;
+  background: var(--trace-panel-bg);
+  color: var(--trace-panel-ink);
+  font: inherit;
+  font-size: 11.5px;
+}
+
+.chat-app .awx-trace-panel .trace-pipeline-controls input[type="checkbox"],
+.chat-app .awx-trace-panel .trace-steps-controls input[type="checkbox"],
+.chat-app .awx-trace-panel .trace-await-controls input[type="checkbox"] {
+  min-height: 0;
+  accent-color: var(--trace-info);
+}
+
+.chat-app .awx-trace-panel .trace-await-copy {
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.chat-app .awx-trace-panel .trace-await-copy + span {
+  color: var(--trace-panel-muted);
+  font-size: 11px;
+}
+
+.chat-app .awx-trace-panel [class*="trace-risk-"] {
+  font-weight: 760;
+}
+
+.chat-app .awx-trace-panel :is(.trace-orch-strike, .trace-risk-high, .trace-risk-badge-high, .trace-pill-bad),
+.chat-app .chat-trace-badge[data-trace-tone="strike"] {
+  --trace-accent: var(--trace-red);
+  --trace-pill-bg: var(--trace-danger-bg);
+  --trace-pill-line: var(--trace-danger-line);
+}
+
+.chat-app .awx-trace-panel :is(.trace-orch-bypass, .trace-risk-warn, .trace-risk-badge-warn, .trace-pill-warn),
+.chat-app .chat-trace-badge[data-trace-tone="bypass"] {
+  --trace-accent: var(--trace-orange);
+  --trace-pill-bg: var(--trace-warn-bg);
+  --trace-pill-line: var(--trace-warn-line);
+}
+
+.chat-app .awx-trace-panel .trace-orch-compression,
+.chat-app .chat-trace-badge[data-trace-tone="compression"] {
+  --trace-accent: var(--trace-gold);
+  --trace-pill-bg: var(--trace-gold-bg);
+  --trace-pill-line: var(--trace-gold-line);
+}
+
+.chat-app .awx-trace-panel :is(.trace-risk-ok, .trace-risk-badge-ok, .trace-pill-ok) {
+  --trace-accent: var(--trace-ok);
+  --trace-pill-bg: var(--trace-ok-bg);
+  --trace-pill-line: var(--trace-ok-line);
+}
+
+.chat-app .awx-trace-panel .trace-pill-info {
+  --trace-accent: var(--trace-info);
+  --trace-pill-bg: var(--trace-info-bg);
+  --trace-pill-line: var(--trace-info-line);
+}
+
+.chat-app .awx-trace-panel .trace-orch-callout,
+.chat-app .awx-trace-panel details:is(.trace-risk-warn, .trace-risk-high) {
+  margin-block: 8px;
+  padding: 8px 10px;
+  background: var(--trace-panel-elev);
+  border: 1px solid var(--trace-panel-line);
+  border-inline-start: 4px solid var(--trace-accent, var(--trace-info));
+  border-radius: var(--trace-radius-md);
+  color: var(--trace-panel-ink);
+  overflow-wrap: anywhere;
+}
+
+.chat-app .awx-trace-panel .trace-pills {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-width: 100%;
+  margin-inline-start: 4px;
+  vertical-align: middle;
+}
+
+.chat-app .awx-trace-panel :is(.trace-pill, .trace-risk-badge),
+.chat-app .chat-mechanism .chat-trace-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 100%;
+  min-height: 22px;
+  padding: 2px 8px;
+  border: 1px solid var(--trace-pill-line, var(--trace-neutral-line));
+  border-radius: 999px;
+  background: var(--trace-pill-bg, var(--trace-neutral-bg));
+  color: var(--trace-accent, var(--trace-neutral));
+  font-size: 11px;
+  font-weight: 740;
+  line-height: 1.35;
+  letter-spacing: .012em;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.chat-app .awx-trace-panel .trace-risk-badge {
+  min-width: 42px;
+  font-size: 10px;
+  letter-spacing: .07em;
+  text-transform: uppercase;
+}
+
+.chat-app .awx-trace-panel .trace-pill {
+  margin-inline: 2px;
+}
+
+.chat-app .chat-mechanism > summary > .chat-trace-badges:not(:empty) {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-width: 100%;
+  vertical-align: middle;
+}
+
+.chat-app .chat-mechanism > summary > span:not(.chat-trace-badges):not(:empty) {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  min-height: 22px;
+  margin-inline-start: 6px;
+  padding: 2px 7px;
+  border: 1px solid var(--trace-neutral-line);
+  border-radius: 999px;
+  background: var(--trace-neutral-bg);
+  color: var(--trace-panel-muted, var(--muted, #53676d));
+  font-size: 11px;
+  font-weight: 680;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.chat-app .chat-mechanism > summary > :is(span[hidden], .chat-trace-badges:empty) {
+  display: none;
+}
+
+.chat-app.chat-workspace .chat-mechanism-attention {
+  border-inline-start: 4px solid var(--trace-orange);
+  background: linear-gradient(90deg, var(--trace-warn-bg), var(--trace-surface, var(--surface, #fff)) 38%);
+}
+
+@supports selector(::details-content) {
+  .chat-app .awx-trace-panel,
+  .chat-app .awx-trace-panel details,
+  .chat-app .chat-mechanism {
+    interpolate-size: allow-keywords;
+  }
+
+  .chat-app .awx-trace-panel::details-content,
+  .chat-app .awx-trace-panel details::details-content,
+  .chat-app .chat-mechanism::details-content {
+    block-size: 0;
+    overflow: hidden;
+    transition: block-size .22s ease-out;
+  }
+
+  .chat-app .awx-trace-panel[open]::details-content,
+  .chat-app .awx-trace-panel details[open]::details-content,
+  .chat-app .chat-mechanism[open]::details-content {
+    block-size: auto;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .chat-app .chat-mechanism {
+    animation: chat-trace-enter .22s ease-out both;
+  }
+
+  .chat-app .awx-trace-panel[open] > :not(summary),
+  .chat-app .awx-trace-panel details[open] > :not(summary),
+  .chat-app .chat-mechanism[open] > :not(summary) {
+    animation: chat-trace-content-in .18s ease-out both;
+  }
+
+  .chat-app :is(.chat-mechanism, .awx-trace-panel) > summary:focus {
+    animation: chat-trace-focus 1.2s ease-out;
+  }
+
+  .chat-app .message[data-state="pending"] .chat-progress-steps [data-state="active"]::before {
+    animation: chat-trace-progress 1s ease-in-out infinite alternate;
+  }
+}
+
+@keyframes chat-trace-enter {
+  from { opacity: .65; transform: translateY(3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes chat-trace-content-in {
+  from { opacity: .35; transform: translateY(-2px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes chat-trace-focus {
+  from { background: var(--tint, #e8f3eb); }
+  to { background: transparent; }
+}
+
+@keyframes chat-trace-progress {
+  from { opacity: .45; }
+  to { opacity: 1; }
+}
+
+.chat-app .chat-trace-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 8px 0;
+  font-size: 13px;
+}
 
 .chat-app .trace-dock {
   flex: 0 0 auto;
+  min-width: 0;
   margin: 4px 24px 8px;
-  border: 1px solid #d5dedb;
-  border-radius: 10px;
-  background: #f8faf9;
-  color: #263b40;
+  border: 1px solid var(--trace-panel-line);
+  border-radius: var(--trace-radius-lg);
+  background: var(--trace-panel-bg);
+  color: var(--trace-panel-ink);
+  box-shadow: var(--trace-shadow);
   font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
 }
+
 .chat-app .trace-dock-toggle {
-  display: block;
+  display: flex;
+  align-items: center;
+  gap: 7px;
   width: 100%;
+  min-height: 42px;
   padding: 9px 12px;
   border: 0;
   background: transparent;
   color: inherit;
   font: inherit;
-  font-weight: 700;
+  font-weight: 740;
   text-align: left;
   cursor: pointer;
 }
+
+.chat-app .trace-dock-toggle::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  opacity: .72;
+  transform: rotate(-45deg);
+  transition: transform .18s ease-out;
+}
+
+.chat-app .trace-dock-toggle[aria-expanded="true"]::before {
+  transform: rotate(45deg);
+}
+
+.chat-app .trace-dock-toggle:hover,
+.chat-app .trace-dock-toggle:focus-visible {
+  background: var(--trace-neutral-bg);
+}
+
 .chat-app .trace-dock-body {
   display: grid;
   gap: 8px;
@@ -105,11 +700,125 @@
   overflow: auto;
   padding: 0 12px 12px;
 }
-.chat-app .trace-dock-body[hidden] { display: none; }
+
+.chat-app .trace-dock-body[hidden] {
+  display: none;
+}
+
 .chat-app .trace-dock-current,
-.chat-app .trace-dock-history { min-width: 0; overflow-wrap: anywhere; }
-.chat-app .trace-dock-status { margin: 0; color: #53676d; }
-.chat-app .trace-dock-event { padding: 4px 0; border-top: 1px solid #e2e9e6; }
+.chat-app .trace-dock-history {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.chat-app .trace-dock-current {
+  padding: 7px 9px;
+  border: 1px solid var(--trace-info-line);
+  border-radius: var(--trace-radius-sm);
+  background: var(--trace-info-bg);
+}
+
+.chat-app .trace-dock-status {
+  margin: 0;
+  color: var(--trace-panel-muted);
+}
+
+.chat-app .trace-dock-event {
+  padding: 5px 0;
+  border-top: 1px solid var(--trace-panel-line);
+  overflow-wrap: anywhere;
+}
+
+@media (forced-colors: active) {
+  .chat-app .awx-trace-panel :is(.trace-pill, .trace-risk-badge),
+  .chat-app .chat-mechanism .chat-trace-badge,
+  .chat-app .chat-mechanism > summary > span:not(.chat-trace-badges):not(:empty) {
+    border-color: ButtonText;
+    background: ButtonFace;
+    color: ButtonText;
+  }
+}
+
 @media (max-width: 760px) {
-  .chat-app .trace-dock { margin: 4px 12px 8px; }
+  .chat-app .trace-dock {
+    margin: 4px 12px 8px;
+  }
+
+  .chat-app .awx-trace-panel {
+    max-height: min(58vh, 560px);
+    border-radius: 12px;
+    font-size: 12px;
+  }
+
+  .chat-app .awx-trace-panel > summary {
+    padding-inline: 10px;
+  }
+
+  .chat-app .awx-trace-panel .awx-trace-meta,
+  .chat-app .awx-trace-panel .awx-trace-body {
+    margin-inline: 8px;
+  }
+
+  .chat-app .awx-trace-panel .awx-trace-overview {
+    margin-inline: 8px;
+  }
+
+  .chat-app .awx-trace-panel .awx-trace-meta dl {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
+
+  .chat-app .awx-trace-panel .awx-trace-meta dd + dt {
+    margin-top: 6px;
+  }
+
+  .chat-app .awx-trace-panel .trace-section {
+    padding: 7px;
+  }
+
+  .chat-app .awx-trace-panel .trace-pipeline-controls,
+  .chat-app .awx-trace-panel .trace-steps-controls,
+  .chat-app .awx-trace-panel .trace-await-controls {
+    align-items: stretch;
+  }
+
+  .chat-app .awx-trace-panel .trace-pipeline-controls :is(select, input[type="search"], button),
+  .chat-app .awx-trace-panel .trace-steps-controls :is(select, input[type="search"], button),
+  .chat-app .awx-trace-panel .trace-await-controls :is(select, input[type="search"], button) {
+    flex: 1 1 132px;
+  }
+}
+
+@media (max-width: 430px) {
+  .chat-app .awx-trace-slot {
+    width: 100%;
+  }
+
+  .chat-app .awx-trace-panel {
+    margin-block: 4px;
+    font-size: 11.8px;
+    scrollbar-gutter: auto;
+  }
+
+  .chat-app .awx-trace-panel > summary,
+  .chat-app .awx-trace-panel .search-trace summary,
+  .chat-app .awx-trace-panel .trace-orch > summary,
+  .chat-app .awx-trace-panel details > summary {
+    gap: 3px 6px;
+  }
+
+  .chat-app .awx-trace-panel th,
+  .chat-app .awx-trace-panel td {
+    padding: 3px 5px;
+  }
+
+  .chat-app .awx-trace-panel :is(.trace-pill, .trace-risk-badge),
+  .chat-app .chat-mechanism .chat-trace-badge {
+    padding-inline: 7px;
+    font-size: 10.5px;
+  }
+
+  .chat-app .trace-dock {
+    margin-inline: 8px;
+  }
 }

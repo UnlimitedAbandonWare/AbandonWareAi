@@ -15,9 +15,8 @@ const dom = {
   modelSelect: $("modelSelect"),
   modelSelectionMode: $("modelSelectionMode"),
   executionMode: $("executionModeSelect"),
-  searchModeSelect: $("searchModeSelect"),
   useRag: $("useRagToggle"),
-  googleSearchRescue: $("googleSearchRescueToggle"),
+  understanding: $("understandingToggle"),
   chatMessages: $("chatWindow"),
   coreStatusRail: $("coreStatusRail"),
   streamStatus: $("streamStatus"),
@@ -238,6 +237,8 @@ let streamRenderSuppressed = false;
 let activeStreamHeartbeatTimer = null;
 let streamCancelInFlight = null;
 let sendMessageInFlight = false;
+let followUpComposerOpen = false;
+let queuedFollowUp = null;
 let activeSessionId = null;
 let activeRunToken = null;
 let activeRunGeneration = 0;
@@ -252,11 +253,17 @@ let latestStreamQueryRewriteHeartbeat = null;
 let restoredSessionHydrated = false;
 let restoredSessionHydrationGeneration = 0;
 let restoredRunResumeInFlight = null;
+const visibleFinalRuns = new WeakMap();
+const assistantStreamTextBuffers = new WeakMap();
+const pendingStreamRenderFrames = new WeakMap();
+const assistantStreamRenderState = new WeakMap();
+let pendingRestoredModelRoute = null;
 let pendingStopBeforeToken = null;
 const state = { currentSessionId: null, latestEvidenceRailItems: [], latestEvidenceRailOwner: null };
 const MAX_PENDING_ATTACHMENTS = 32;
 const MIC_PCM_MAX_BYTES = 320000;
 const pendingAttachments = [];
+let renderedAttachmentIds = "";
 let micRecording = null;
 let micUnavailable = false;
 let localControlOverrideActive = false;
@@ -372,7 +379,7 @@ const CHAT_FAILURE_BODY_CODES = new Set([
 ]);
 const CHAT_FAILURE_BODY_CODE_KEYS = ["reasonCode", "code", "error", "errorCode", "reason", "content"];
 const CHAT_FAILURE_STREAM_CODES = new Set([...CHAT_FAILURE_BODY_CODES,
-  "run_not_found_or_replaced", "run_registry_unavailable", "bad_request"]);
+  "run_not_found_or_replaced", "run_registry_unavailable", "bad_request", "run_active_before_dispatch"]);
 const CHAT_FAILURE_PROTOCOL_CODES = new Set(["sse_event_too_large", "malformed_terminal_event", "unexpected_content_type", "stream_incomplete"]);
 let chatAccessState = "checking";
 let chatModelCatalogReady = !document.getElementById("modelBrowser");
@@ -463,10 +470,13 @@ function classifyChatFailure(input = {}) {
   if (code === "chat_admission_exceeded") return chatFailureMeta("concurrency_limited", false, status, code, "check_run");
   if (code === "chat_model_budget_exceeded") return chatFailureMeta("model_budget_exceeded", false, status, code, "adjust_model_settings");
   if (code === "chat_retrieval_budget_exceeded" || code === "chat_provider_budget_exceeded") {
-    return chatFailureMeta(code === "chat_retrieval_budget_exceeded" ? "retrieval_budget_exceeded" : "provider_budget_exceeded", false, status, code, "adjust_search_settings");
+    return chatFailureMeta(code === "chat_retrieval_budget_exceeded" ? "retrieval_budget_exceeded" : "provider_budget_exceeded", false, status, code, "check_service");
   }
   if (["public_body_executor_saturated", "chat_admission_unavailable", "chat_plan_budget_unavailable"].includes(code)) {
     return chatFailureMeta("service_unavailable", false, status, code, "check_service");
+  }
+  if (status === null && code === "run_active_before_dispatch") {
+    return chatFailureMeta("run_unresolved", true, status, code, "check_run");
   }
   if (code === "idempotency_duplicate" || code === "idempotency_payload_mismatch"
     || code === "run_active" || code === "run_not_found_or_replaced") {
@@ -507,6 +517,9 @@ function classifyChatFailure(input = {}) {
   const protocolCode = CHAT_FAILURE_PROTOCOL_CODES.has(input.protocolCode) ? input.protocolCode : null;
   if (protocolCode) {
     return chatFailureMeta("stream_failed", false, null, protocolCode, "check_run");
+  }
+  if (status === 502) {
+    return chatFailureMeta("gateway_unavailable", false, status, null, "check_run");
   }
   if (status === 503) {
     return chatFailureMeta(
@@ -562,6 +575,7 @@ function chatFailureMessage(meta = {}) {
   if (meta.failureKind === "run_unresolved") return "이미 접수된 요청의 완료 여부를 확인해야 합니다. 기존 실행 상태를 확인해 주세요.";
   if (meta.failureKind === "quota_exceeded") return "사용 한도에 도달했습니다. 운영자에게 한도 설정을 확인해 주세요.";
   if (meta.failureKind === "model_unavailable") return "선택한 모델의 연결 또는 지원 상태를 확인해 주세요. 다른 사용 가능한 모델을 선택할 수 있습니다.";
+  if (meta.failureKind === "gateway_unavailable") return "서버 사이 연결에 문제가 생겨 요청 접수 여부를 확인할 수 없습니다. 질문은 입력창에 유지됩니다. 대화 기록에서 기존 실행을 확인해 주세요.";
   if (meta.failureKind === "service_unavailable") return "서버가 일시적으로 응답할 수 없습니다. 질문은 입력창에 유지됩니다.";
   if (meta.failureKind === "timeout") return "응답 대기 시간이 초과되었습니다. 질문과 수신한 내용은 유지됩니다.";
   if (meta.failureKind === "network_error") return "연결이 끊겼습니다. 수신한 답변은 유지됩니다. 연결 상태를 확인해 주세요.";
@@ -579,6 +593,7 @@ function installComposerDraftPersistence() {
 }
 
 function renderChatFailureNotice(assistant, meta, recovery = null) {
+  window.AwxChatProgressView?.announce?.("응답을 완료하지 못했습니다.");
   const partial = assistant?.dataset?.pendingPlaceholder !== "client-wait" && Boolean(assistant?.dataset?.ariaText?.trim());
   if (!partial) setMessageContent(assistant, "assistant", chatFailureMessage(meta), "error");
   const notice = document.createElement("div");
@@ -599,11 +614,10 @@ function renderChatFailureNotice(assistant, meta, recovery = null) {
     action.type = "button";
     const newSession = meta.nextAction === "choose_or_start_session";
     const chooseModel = meta.nextAction === "choose_model" || meta.nextAction === "adjust_model_settings";
-    const chooseSearch = meta.nextAction === "adjust_search_settings";
     const checkService = meta.nextAction === "check_service" || meta.nextAction === "check_quota";
     // Only this pre-generation admission rejection certifies that a new run is safe.
     const retry = meta.serverCode === "chat_rate_limited" && meta.status === 429 && recovery;
-    action.textContent = newSession ? "새 대화" : chooseModel ? "모델 설정 확인" : chooseSearch ? "검색 설정 확인"
+    action.textContent = newSession ? "새 대화" : chooseModel ? "모델 설정 확인"
       : checkService ? (dom.debugHeartbeatBar ? "서비스 상태 확인" : "서버 연결 확인") : retry ? "다시 시도" : meta.nextAction === "refresh_session" ? "새로고침" : "기존 실행 확인";
     if (retry && Number.isFinite(meta.retryAt)) {
       const updateWait = () => {
@@ -620,8 +634,8 @@ function renderChatFailureNotice(assistant, meta, recovery = null) {
         startNewChatSession();
         if (dom.messageInput) dom.messageInput.value = draft;
         syncSendButtonState();
-      } else if (chooseModel || chooseSearch) {
-        const control = chooseSearch ? dom.searchModeSelect : dom.modelSelect;
+      } else if (chooseModel) {
+        const control = dom.modelSelect;
         for (let settings = control?.closest?.("details"); settings; settings = settings.parentElement?.closest?.("details")) {
           settings.open = true;
         }
@@ -671,7 +685,7 @@ function renderChatFailureNotice(assistant, meta, recovery = null) {
           }
         }
       } else {
-        document.getElementById("historyPanel")?.setAttribute("open", "");
+        openChatDrawer(document.getElementById("historyPanel"));
         const current = strictBackendSessionId(state.currentSessionId);
         if (current !== null && !sendMessageInFlight && !restoredRunResumeInFlight) await selectSessionCandidate(current);
         else await refreshSessionList("failure-review");
@@ -848,25 +862,29 @@ function createSseEventParser({
   };
 }
 
+function isTerminalSseEventType(type) {
+  return type === "final" || type === "error" || type === "stream_failed";
+}
+
 function decodeSseEvent(event) {
   const eventType = event?.type || "message";
+  const namedTerminal = isTerminalSseEventType(eventType);
   try {
     const payload = JSON.parse(event?.data || "");
-    return {
-      effectiveType: payload?.type || eventType,
-      payload,
-      malformedTerminal: false
-    };
+    const effectiveType = payload?.type || eventType;
+    const conflictingTerminal = eventType !== "message" && eventType !== effectiveType
+      && (namedTerminal || isTerminalSseEventType(effectiveType));
+    if (!conflictingTerminal) return { effectiveType, payload, malformedTerminal: false };
   } catch {
-    const terminal = eventType === "final" || eventType === "error" || eventType === "stream_failed";
-    return {
-      effectiveType: terminal ? "stream_failed" : eventType,
-      payload: terminal
-        ? { type: "stream_failed", code: "malformed_terminal_event" }
-        : { type: eventType, data: event?.data || "" },
-      malformedTerminal: terminal
-    };
+    if (!namedTerminal) {
+      return { effectiveType: eventType, payload: { type: eventType, data: event?.data || "" }, malformedTerminal: false };
+    }
   }
+  return {
+    effectiveType: "stream_failed",
+    payload: { type: "stream_failed", code: "malformed_terminal_event" },
+    malformedTerminal: true
+  };
 }
 
 function streamClientDeadlineError(elapsedMs) {
@@ -901,19 +919,26 @@ function runTokenFromPayload(payload) {
   return normalizeRunToken(payload?.runToken ?? payload?.run_token ?? payload?.data);
 }
 
-function rememberActiveRunIdentity(sessionId, runToken) {
+let activeRunUnderstandingRequested = false;
+
+function rememberActiveRunIdentity(sessionId, runToken, understandingRequested) {
   const sid = normalizeSessionIdValue(sessionId);
   const token = normalizeRunToken(runToken);
   if (!sid || !token) return false;
   const changed = activeSessionId !== sid || activeRunToken !== token;
   activeSessionId = sid;
   activeRunToken = token;
+  if (changed || understandingRequested !== undefined) {
+    activeRunUnderstandingRequested = understandingRequested === true;
+  }
   if (changed) {
     activeRunGeneration += 1;
     invalidatePendingSessionSelectionForTranscriptOwnership();
   }
   try {
-    window.sessionStorage?.setItem(ACTIVE_RUN_STORAGE_KEY, JSON.stringify({ sessionId: sid, runToken: token }));
+    window.sessionStorage?.setItem(ACTIVE_RUN_STORAGE_KEY, JSON.stringify({
+      sessionId: sid, runToken: token, understandingRequested: activeRunUnderstandingRequested
+    }));
   } catch {
     // storage is optional for reload continuity
   }
@@ -924,7 +949,7 @@ function rememberActiveRunIdentity(sessionId, runToken) {
 function restoreActiveRunIdentity() {
   try {
     const parsed = JSON.parse(window.sessionStorage?.getItem(ACTIVE_RUN_STORAGE_KEY) || "null");
-    return rememberActiveRunIdentity(parsed?.sessionId, parsed?.runToken)
+    return rememberActiveRunIdentity(parsed?.sessionId, parsed?.runToken, parsed?.understandingRequested === true)
       ? { sessionId: activeSessionId, runToken: activeRunToken }
       : null;
   } catch {
@@ -936,6 +961,7 @@ function clearActiveRunIdentity() {
   const changed = activeSessionId != null || activeRunToken != null;
   activeSessionId = null;
   activeRunToken = null;
+  activeRunUnderstandingRequested = false;
   if (changed) activeRunGeneration += 1;
   try {
     window.sessionStorage?.removeItem(ACTIVE_RUN_STORAGE_KEY);
@@ -1030,7 +1056,7 @@ function sessionListContainer() {
 
 function removeSessionListOwnedRows(list) {
   if (!list) return;
-  ["[data-session-list-row]", "[data-session-list-state]", "[data-session-selection-state]"].forEach((selector) => {
+  ["[data-session-group]", ".history-entry", "[data-session-list-row]", "[data-session-list-state]", "[data-session-selection-state]"].forEach((selector) => {
     Array.from(list.querySelectorAll(selector)).forEach((row) => row.remove());
   });
 }
@@ -1048,26 +1074,68 @@ function syncSelectedSessionRow(sessionId = state.currentSessionId) {
   const list = sessionListContainer();
   if (!list) return;
   const selectedId = strictBackendSessionId(sessionId);
+  const title = document.getElementById("chatSessionTitle");
+  if (title) { title.hidden = true; title.textContent = ""; }
   Array.from(list.querySelectorAll("[data-session-list-row]")).forEach((row) => {
     const selected = selectedId !== null && row.dataset.sessionId === String(selectedId);
     row.dataset.sessionSelected = selected ? "true" : "false";
     row.setAttribute("aria-pressed", selected ? "true" : "false");
+    if (selected && title) { title.textContent = row.textContent; title.hidden = false; }
   });
 }
 
+let historyMutationPending = false;
+
 function sessionSelectionBusy() {
-  return Boolean(activeRunIdentitySnapshot() || activeStreamAssistant || pendingStopBeforeToken?.unresolved);
+  return Boolean(historyMutationPending || activeRunIdentitySnapshot() || activeStreamAssistant || pendingStopBeforeToken?.unresolved);
 }
 
 function syncSessionSelectionCapability() {
   const list = sessionListContainer();
   if (!list) return false;
   const disabled = sessionSelectionBusy();
+  if (dom.newChatBtn) dom.newChatBtn.disabled = historyMutationPending;
   Array.from(list.querySelectorAll("[data-session-list-row]")).forEach((row) => {
     row.disabled = disabled;
     row.setAttribute("aria-disabled", disabled ? "true" : "false");
   });
+  list.querySelectorAll("[data-session-delete]").forEach(button => { button.disabled = disabled; });
   return disabled;
+}
+
+function sessionDateLabel(value) {
+  if (typeof value !== "string" || !value.trim()) return "최근 대화";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "최근 대화";
+  const boundary = new Date();
+  boundary.setHours(0, 0, 0, 0);
+  if (date >= boundary) return "오늘";
+  boundary.setDate(boundary.getDate() - 1);
+  if (date >= boundary) return "어제";
+  boundary.setDate(boundary.getDate() - 5);
+  return date >= boundary ? "지난 7일" : "이전";
+}
+
+async function deleteChatHistoryEntry(id, control) {
+  if (sessionSelectionBusy() || sendMessageInFlight || !window.confirm("이 대화를 삭제할까요? 삭제한 대화는 복구할 수 없습니다.")) return;
+  historyMutationPending = true;
+  control.disabled = true;
+  syncSessionSelectionCapability();
+  syncSendButtonState();
+  try {
+    const response = await apiCall("/api/chat/sessions/" + id, { method: "DELETE" });
+    if (!response.ok) throw new Error("session_delete_failed");
+    historyMutationPending = false;
+    if (strictBackendSessionId(state.currentSessionId) === id) startNewChatSession();
+    await refreshSessionList("history-delete");
+    document.querySelector("#historyPanel[open] #newChatBtn")?.focus();
+  } catch {
+    setSessionSelectionNotice("대화를 삭제하지 못했습니다.");
+  } finally {
+    historyMutationPending = false;
+    syncSessionSelectionCapability();
+    syncSendButtonState();
+  }
 }
 
 function renderSessionList({ rows = [], state: requestedState = "ready", retryable = false } = {}) {
@@ -1099,6 +1167,7 @@ function renderSessionList({ rows = [], state: requestedState = "ready", retryab
     return [];
   }
 
+  const groups = new Map();
   const rendered = validRows.map(({ row, id }) => {
     const button = document.createElement("button");
     const title = safeDebugCockpitDetail(row?.title || `Session ${id}`);
@@ -1117,7 +1186,28 @@ function renderSessionList({ rows = [], state: requestedState = "ready", retryab
     button.addEventListener("click", () => {
       void selectSessionCandidate(id);
     });
-    list.appendChild(button);
+    const groupName = sessionDateLabel(row.updatedAt || row.createdAt);
+    if (!groups.has(groupName)) {
+      const group = document.createElement("section");
+      group.dataset.sessionGroup = groupName;
+      const header = document.createElement("h3");
+      header.textContent = groupName;
+      group.appendChild(header);
+      groups.set(groupName, group);
+      list.appendChild(group);
+    }
+    const entry = document.createElement("div");
+    entry.className = "history-entry";
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "workspace-icon";
+    remove.dataset.sessionDelete = "true";
+    remove.textContent = "×";
+    remove.setAttribute("aria-label", title + " 삭제");
+    remove.addEventListener("click", () => void deleteChatHistoryEntry(id, remove));
+    entry.appendChild(button);
+    entry.appendChild(remove);
+    groups.get(groupName).appendChild(entry);
     return button;
   });
   syncSelectedSessionRow();
@@ -1260,7 +1350,10 @@ function renderRestoredTurnTrace(bubble, trace) {
   if (!bubble || !trace) return null;
   const snapshotId = typeof trace.snapshotId === "string" ? trace.snapshotId : "";
   if (!TURN_TRACE_SNAPSHOT_ID.test(snapshotId)) return null;
-  return window.AwxChatTraceUi?.restore(bubble, trace) || null;
+  const traceTurnId = normalizeMessageTurnId(trace.fields?.traceTurnId);
+  const panel = window.AwxChatTraceUi?.restore(bubble, trace) || null;
+  if (traceTurnId !== null) bubble.dataset.answerTraceTurnId = String(traceTurnId);
+  return panel;
 }
 
 function chatTraceRequestUrl(url) {
@@ -1276,20 +1369,33 @@ function validateSessionDetail(candidateId, detail) {
       (detail.settings === null || typeof detail.settings !== "object" || Array.isArray(detail.settings))) {
     return null;
   }
+  const turnTraces = validateTurnTraces(detail.turnTraces);
+  const tracesByTurnId = turnTracesByTurnId(turnTraces);
   const messages = detail.messages
     .filter((message) => {
       const role = String(message?.role || "").toLowerCase();
       return (role === "user" || role === "assistant") && typeof message?.content === "string";
     })
-    .map((message) => ({
-      role: String(message.role).toLowerCase(),
-      content: message.content,
-      turnId: normalizeMessageTurnId(message.turnId ?? message.id),
-      executionMode: String(message.role).toLowerCase() === "assistant" ? message.executionMode : undefined,
-      evidence: String(message.role).toLowerCase() === "assistant" && Array.isArray(message.evidence)
-        ? message.evidence : undefined
-    }));
-  const turnTraces = validateTurnTraces(detail.turnTraces);
+    .map((message) => {
+      const role = String(message.role).toLowerCase();
+      const turnId = normalizeMessageTurnId(message.turnId ?? message.id);
+      const assistant = role === "assistant";
+      const traceFields = tracesByTurnId.get(turnId)?.fields;
+      return {
+        role,
+        content: message.content,
+        turnId,
+        answerMode: assistant ? message.answerMode || message.answer_mode : undefined,
+        // The session-wide model can describe a different assistant reply.
+        model: assistant ? message.model || message.modelUsed || message.model_used
+          || traceFields?.modelUsed || traceFields?.observedModel : undefined,
+        executionMode: assistant ? message.executionMode : undefined,
+        evidence: assistant && Array.isArray(message.evidence) ? message.evidence : undefined,
+        planStages: assistant && Array.isArray(message.planStages) ? message.planStages.slice(0, 32) : undefined,
+        executionTrace: assistant ? message.executionTrace : undefined,
+        legacyTrace: assistant && message.legacyTrace === true
+      };
+    });
   return { ...detail, id: expectedId, messages, turnTraces, settings: detail.settings || {} };
 }
 
@@ -1305,6 +1411,7 @@ function sessionListRowMetadata(candidateId) {
 }
 
 let visibleTraceRefreshGeneration = 0;
+const executionModeReceipts = new WeakMap();
 
 async function refreshVisibleTurnTraces() {
   const refreshGeneration = ++visibleTraceRefreshGeneration;
@@ -1321,10 +1428,15 @@ async function refreshVisibleTurnTraces() {
     const validated = validateSessionDetail(sid, detail);
     if (!validated) return;
     const byTurn = turnTracesByTurnId(validated.turnTraces);
+    const legacyTurns = new Set(validated.messages.filter(message => message.legacyTrace).map(message => message.turnId));
     for (const bubble of dom.chatMessages.querySelectorAll(".message.assistant[data-turn-id]")) {
-      const turnTrace = byTurn.get(normalizeMessageTurnId(bubble.dataset.turnId));
-      if (turnTrace && bubble.isConnected) renderRestoredTurnTrace(bubble, turnTrace);
+      if (!bubble.isConnected) continue;
+      const turnId = normalizeMessageTurnId(bubble.dataset.turnId);
+      const turnTrace = byTurn.get(turnId);
+      if (turnTrace) renderRestoredTurnTrace(bubble, turnTrace);
+      else if (legacyTurns.has(turnId)) window.AwxChatTraceUi?.upsertLegacySummary?.(bubble, true);
     }
+    restoreSessionModeBadge(sid, validated);
   } catch (_) {
     // Trace restoration is diagnostic only; the transcript remains available.
   }
@@ -1332,8 +1444,13 @@ async function refreshVisibleTurnTraces() {
 
 document.addEventListener("change", event => {
   if (!event.target?.matches?.("[data-chat-trace-toggle]")) return;
-  if (window.AwxChatTraceUi?.enabled()) void refreshVisibleTurnTraces();
-  else visibleTraceRefreshGeneration += 1;
+  if (window.AwxChatTraceUi?.enabled()) {
+    for (const bubble of dom.chatMessages?.querySelectorAll(".message.assistant") || []) {
+      const executionMode = executionModeReceipts.get(bubble);
+      if (executionMode) renderExecutionModeReceipt({ executionMode }, bubble);
+    }
+    void refreshVisibleTurnTraces();
+  } else visibleTraceRefreshGeneration += 1;
 });
 
 async function selectSessionCandidate(candidateId) {
@@ -1382,29 +1499,14 @@ async function selectSessionCandidate(candidateId) {
       else dom.chatMessages.textContent = "";
     }
     const restoredTurnTraces = turnTracesByTurnId(validated.turnTraces);
-    validated.messages.forEach((message) => {
-      const node = appendMessage(message.role, message.content, restoredMessageRenderState(message));
-      if (message.turnId != null) node.dataset.turnId = String(message.turnId);
-      if (message.role === "assistant") {
-        renderExecutionModeReceipt({ executionMode: message.executionMode }, node);
-        node.dataset.sessionId = String(id);
-        if (Array.isArray(message.evidence) && message.evidence.length) {
-          renderEvidenceRail(message.evidence, node, { answerText: message.content });
-        }
-        try {
-          window.ChatEvidenceGraph?.restore(node, { sessionId: id, turnId: message.turnId,
-            evidence: message.evidence, answerText: message.content });
-        } catch { /* Optional answer view. */ }
-      }
-      const turnTrace = restoredTurnTraces.get(message.turnId);
-      if (turnTrace) renderRestoredTurnTrace(node, turnTrace);
-    });
+    validated.messages.forEach(message => appendRestoredTranscriptMessage(message, id, restoredTurnTraces));
+    if (dom.understanding) dom.understanding.checked = false;
     applyRestoredSessionSettings(validated, { source: "session-list", persist: false });
     restoreSessionModeBadge(id, { ...validated, ...listMetadata });
     syncSelectedSessionRow(id);
     syncSessionSelectionCapability();
     dispatchBrainStateSignal("session", { sessionId: id });
-    if (historyPanel && narrowChat?.matches) historyPanel.open = false;
+    if (historyPanel?.open && typeof historyPanel.close === "function") historyPanel.close();
     return true;
   } catch (error) {
     if (generation !== sessionSelectionGeneration || sessionSelectionBusy() ||
@@ -1431,7 +1533,6 @@ function currentControlSettings(source = "") {
     model: dom.modelSelect?.value || "",
     modelSelectionMode: dom.modelSelectionMode?.value || "strict",
     executionMode: dom.executionMode?.value || "AUTO",
-    searchMode: dom.searchModeSelect?.value || "AUTO",
     useRag: dom.useRag?.checked !== false
   };
   if (source) settings.source = source;
@@ -1467,7 +1568,7 @@ function restoreStoredControlSettings() {
   const settings = storedControlSettings();
   if (!settings) return false;
   localControlOverrideActive = settings.source === "user";
-  const model = String(restoredSessionSetting(settings, "model", "modelId") ?? "").trim();
+  const model = restoredSessionModel(settings);
   if (model && dom.modelSelect
       && !Array.from(dom.modelSelect.options || []).some((option) => option.value === model)) {
     // Preserve the selected identity until the asynchronous catalog verifies availability.
@@ -1496,29 +1597,12 @@ function resetControlSettingsToDefaults() {
   if (defaultSelectionMode) dom.modelSelectionMode.value = defaultSelectionMode.value;
   const defaultExecutionMode = defaultSelectOption(dom.executionMode);
   if (defaultExecutionMode) dom.executionMode.value = defaultExecutionMode.value;
-  const defaultSearchMode = defaultSelectOption(dom.searchModeSelect);
-  if (defaultSearchMode) dom.searchModeSelect.value = defaultSearchMode.value;
   if (dom.useRag) dom.useRag.checked = dom.useRag.defaultChecked !== false;
+  if (dom.understanding) dom.understanding.checked = false;
   if (dom.googleSearchRescue) {
     dom.googleSearchRescue.checked = dom.googleSearchRescue.defaultChecked === true;
     delete dom.googleSearchRescue.dataset.rescueExplicit;
   }
-}
-
-function isSmokeProofSession() {
-  const search = String(window.location?.search || "");
-  return /(?:^\?|&)codexSmoke(?:=|&|$)/.test(search)
-    || /(?:^\?|&)awxSmoke(?:=|&|$)/.test(search)
-    || /(?:^\?|&)proofMode=browser(?:&|$)/.test(search);
-}
-
-function applySmokeProofControlDefaults() {
-  if (!isSmokeProofSession() || !dom.searchModeSelect || !selectCanUseValue(dom.searchModeSelect, "OFF")) {
-    return false;
-  }
-  dom.searchModeSelect.value = "OFF";
-  dom.searchModeSelect.dataset.smokeProofDefault = "local-only";
-  return true;
 }
 
 function streamAbortError() {
@@ -1577,13 +1661,14 @@ function clearOrphanedSessionlessTranscript() {
 }
 
 function startNewChatSession() {
-  if (dom.messageInput?.disabled || pendingStopBeforeToken?.unresolved) {
+  if (historyMutationPending || sendMessageInFlight || dom.messageInput?.disabled || pendingStopBeforeToken?.unresolved) {
     setStatusRailValue(dom.traceStatus, "stop response first");
     return false;
   }
   beginChatTransitionDebugTurn("turn:not-observed", "new-chat");
   restoredSessionHydrationGeneration += 1;
   forgetCurrentSessionId();
+  if (dom.understanding) dom.understanding.checked = false;
   if (dom.googleSearchRescue) {
     dom.googleSearchRescue.checked = dom.googleSearchRescue.defaultChecked === true;
     delete dom.googleSearchRescue.dataset.rescueExplicit;
@@ -1640,6 +1725,13 @@ function restoredSessionSetting(settings, ...keys) {
   return null;
 }
 
+function restoredSessionModel(settings) {
+  const model = String(restoredSessionSetting(settings, "model", "modelId") ?? "").trim();
+  return /^(?:chatgpt-oauth:|openai:)?gpt-5\.6-luna$/.test(model)
+    ? model.replace(/gpt-5\.6-luna$/, "gpt-6.2-sol")
+    : model;
+}
+
 function restoredSessionBoolean(value) {
   if (typeof value === "boolean") return value;
   if (value == null) return null;
@@ -1653,7 +1745,91 @@ function selectCanUseValue(select, value) {
   const text = String(value ?? "").trim();
   if (!select || !text) return false;
   const options = Array.from(select.options || []);
-  return options.length === 0 || options.some((option) => String(option.value) === text);
+  return options.length > 0 && options.some((option) => String(option.value) === text);
+}
+
+function restoredSelectionMode(value) {
+  const mode = String(value ?? "").trim();
+  return ["preferred", "strict", "auto", "oauth_api"].includes(mode) ? mode : null;
+}
+
+function selectableOptionForValue(select, value) {
+  const text = String(value ?? "").trim();
+  if (!select || !text) return null;
+  return Array.from(select.options || [])
+    .find((option) => String(option.value) === text && option.disabled !== true && option.hidden !== true) || null;
+}
+
+function currentRestoredRouteOwnerScope() {
+  return dom.googleSearchRescue?.dataset?.rescueOwnerScopeId || "";
+}
+
+function clearPendingRestoredModelRoute() {
+  pendingRestoredModelRoute = null;
+}
+
+function rememberPendingRestoredModelRoute(model, mode, sessionId = null) {
+  const requested = String(model ?? "").trim();
+  if (!requested) return null;
+  pendingRestoredModelRoute = {
+    model: requested,
+    mode: restoredSelectionMode(mode),
+    sessionId: normalizeSessionIdValue(sessionId),
+    generation: restoredSessionHydrationGeneration,
+    ownerScopeId: currentRestoredRouteOwnerScope()
+  };
+  return pendingRestoredModelRoute;
+}
+
+function pendingRestoredModelRouteIsCurrent(pending = pendingRestoredModelRoute) {
+  return Boolean(pending)
+    && pending.generation === restoredSessionHydrationGeneration
+    && pending.sessionId === normalizeSessionIdValue(state.currentSessionId)
+    && pending.ownerScopeId === currentRestoredRouteOwnerScope();
+}
+
+function ensureUnavailableRestoredModelOption(model) {
+  const requested = String(model ?? "").trim();
+  if (!requested || !dom.modelSelect || typeof document?.createElement !== "function") return null;
+  const existing = Array.from(dom.modelSelect.options || [])
+    .find((option) => String(option.value) === requested);
+  if (existing) return existing;
+  const option = document.createElement("option");
+  option.value = requested;
+  option.textContent = `요청 모델 사용 불가 · ${requestedModelLabel(requested)}`;
+  option.disabled = true;
+  option.dataset.awxUnavailableRestoredModel = "true";
+  if (typeof dom.modelSelect.prepend === "function") dom.modelSelect.prepend(option);
+  else dom.modelSelect.appendChild?.(option);
+  return option;
+}
+
+function applyPendingRestoredModelRoute(detail = {}) {
+  const pending = pendingRestoredModelRoute;
+  if (!pending) return false;
+  if (!pendingRestoredModelRouteIsCurrent(pending) || localControlOverrideActive) {
+    clearPendingRestoredModelRoute();
+    return false;
+  }
+  if (detail?.hydrated !== true) return false;
+  const option = selectableOptionForValue(dom.modelSelect, pending.model);
+  if (option) {
+    if (pending.mode && dom.modelSelectionMode) dom.modelSelectionMode.value = pending.mode;
+    dom.modelSelect.value = pending.model;
+    clearPendingRestoredModelRoute();
+    syncControlStatus({ persist: false });
+    return true;
+  }
+  ensureUnavailableRestoredModelOption(pending.model);
+  const strict = pending.mode === "strict";
+  if (strict) {
+    dom.modelSelect.value = pending.model;
+    chatModelCatalogReady = false;
+  }
+  setStatusRailValue(dom.modelStatus, strict
+    ? `요청 모델 사용 불가 ${requestedModelLabel(pending.model)}`
+    : `요청 모델 사용 불가 ${requestedModelLabel(pending.model)} · 현재 경로 유지`);
+  return false;
 }
 
 function applyRestoredSessionSettings(detail = {}, options = {}) {
@@ -1668,26 +1844,27 @@ function applyRestoredSessionSettings(detail = {}, options = {}) {
     syncControlStatus({ persist: false });
     return false;
   }
-  const restoredModel = restoredSessionSetting(settings, "model", "modelId");
-  if (dom.modelSelectionMode && ["preferred", "strict", "auto", "oauth_api"].includes(settings.modelSelectionMode)) {
-    dom.modelSelectionMode.value = settings.modelSelectionMode;
+  const restoredModel = restoredSessionModel(settings);
+  const restoredMode = restoredSelectionMode(settings.modelSelectionMode);
+  if (restoredMode && dom.modelSelectionMode) {
+    dom.modelSelectionMode.value = restoredMode;
   }
   let modelApplied = false;
-  if (restoredModel && dom.modelSelect && selectCanUseValue(dom.modelSelect, restoredModel)) {
-    dom.modelSelect.value = String(restoredModel).trim();
+  const requestedModel = String(restoredModel || "").trim();
+  if (requestedModel && dom.modelSelect && selectCanUseValue(dom.modelSelect, requestedModel)) {
+    dom.modelSelect.value = requestedModel;
     modelApplied = true;
+    if (pendingRestoredModelRoute?.model === requestedModel && pendingRestoredModelRouteIsCurrent()) {
+      clearPendingRestoredModelRoute();
+    }
+  } else if (requestedModel && dom.modelSelect) {
+    rememberPendingRestoredModelRoute(requestedModel, restoredMode, detail?.id ?? state.currentSessionId);
   }
 
-  const restoredSearchMode = restoredSessionSetting(settings, "searchMode", "search_mode");
   const restoredExecutionMode = restoredSessionSetting(settings, "executionMode", "execution_mode");
   if (dom.executionMode && ["AUTO", "STRIKE", "SELF_ASK"].includes(restoredExecutionMode)) {
     dom.executionMode.value = restoredExecutionMode;
   }
-  const searchMode = restoredSearchMode == null ? null : String(restoredSearchMode).trim().toUpperCase();
-  if (searchMode && dom.searchModeSelect && selectCanUseValue(dom.searchModeSelect, searchMode)) {
-    dom.searchModeSelect.value = searchMode;
-  }
-
   const restoredUseRag = restoredSessionBoolean(restoredSessionSetting(settings, "useRag", "use_rag"));
   if (restoredUseRag !== null && dom.useRag) {
     dom.useRag.checked = restoredUseRag;
@@ -1747,6 +1924,7 @@ async function hydrateRestoredSessionTranscript() {
   const hydrationMessageCount = dom.chatMessages?.children?.length || 0;
   const hasExistingMessages = hydrationMessageCount > 0;
   if (!sid || restoredSessionHydrated) {
+    if (sid) void resumeStoredRunIfNeeded(sid);
     markControlHydrationReady();
     return false;
   }
@@ -1786,22 +1964,7 @@ async function hydrateRestoredSessionTranscript() {
       const renderedMessages = [];
       const restoredTurnTraces = turnTracesByTurnId(validated.turnTraces);
       for (const message of messages) {
-        const node = appendMessage(message.role, message.content, restoredMessageRenderState(message));
-        if (message.turnId != null) node.dataset.turnId = String(message.turnId);
-        if (message.role === "assistant") {
-          renderExecutionModeReceipt({ executionMode: message.executionMode }, node);
-          node.dataset.sessionId = String(sid);
-          if (Array.isArray(message.evidence) && message.evidence.length) {
-            renderEvidenceRail(message.evidence, node, { answerText: message.content });
-          }
-          try {
-            window.ChatEvidenceGraph?.restore(node, { sessionId: sid, turnId: message.turnId,
-              evidence: message.evidence, answerText: message.content });
-          } catch { /* Optional answer view. */ }
-        }
-        const turnTrace = restoredTurnTraces.get(message.turnId);
-        if (turnTrace) renderRestoredTurnTrace(node, turnTrace);
-        renderedMessages.push(node);
+        renderedMessages.push(appendRestoredTranscriptMessage(message, sid, restoredTurnTraces));
       }
       applyRestoredTerminalStoppedState(validated, renderedMessages);
       if (window.AwxChatTraceUi?.enabled() && validated.turnTraces.length === 0) {
@@ -1810,9 +1973,10 @@ async function hydrateRestoredSessionTranscript() {
     }
     applyRestoredSessionSettings(validated);
     restoreSessionModeBadge(sid, validated);
+    const restoredScroll = !hasExistingMessages && restoreChatScrollAnchor(sid);
     void resumeStoredRunIfNeeded(sid);
     const restoredTranscript = !hasExistingMessages && messages.length > 0;
-    if (restoredTranscript) focusRestoredComposerIfDocumentOwned();
+    if (restoredTranscript && !restoredScroll) focusRestoredComposerIfDocumentOwned();
     hydrationCompleted = true;
     return restoredTranscript;
   } catch (error) {
@@ -1836,6 +2000,113 @@ async function hydrateRestoredSessionTranscript() {
   }
 }
 
+function appendRestoredTranscriptMessage(message, sid, traces) {
+  const node = appendMessage(message.role, message.content, restoredMessageRenderState(message));
+  if (message.turnId != null) node.dataset.turnId = String(message.turnId);
+  if (message.role === "assistant") {
+    enhanceAnswerPresentation(node, message);
+    renderExecutionModeReceipt({ executionMode: message.executionMode }, node);
+    node.dataset.sessionId = String(sid);
+    const restoredEvidenceContext = {
+      answerMode: message.answerMode,
+      model: message.model,
+      executionTrace: projectExecutionTraceForEvidence(message.executionTrace)
+    };
+    const restoredEvidenceInput = typeof sameTurnEvidenceRailInput === "function"
+      ? sameTurnEvidenceRailInput(message.evidence, restoredEvidenceContext)
+      : Array.isArray(message.evidence)
+        ? { render: true, evidence: message.evidence,
+            receipt: message.evidence.length ? "positive" : "explicit-empty",
+            diagnosticOnly: message.evidence.length === 0 }
+        : { render: false, evidence: message.evidence, receipt: "omitted", diagnosticOnly: false };
+    if (restoredEvidenceInput.render) {
+      renderEvidenceRail(restoredEvidenceInput.evidence, node, {
+        answerText: message.content,
+        ...restoredEvidenceContext,
+        evidenceReceipt: restoredEvidenceInput.receipt,
+        diagnosticOnly: restoredEvidenceInput.diagnosticOnly
+      });
+    }
+    try {
+      window.ChatEvidenceGraph?.restore(node, { sessionId: sid, turnId: message.turnId,
+        evidence: message.evidence, answerText: message.content });
+    } catch { /* Optional answer view. */ }
+  }
+  const trace = traces.get(message.turnId);
+  if (trace) renderRestoredTurnTrace(node, trace);
+  if (message.role === "assistant") {
+    const traceUi = window.AwxChatTraceUi;
+    const executionMode = executionModeReceipts.get(node);
+    if (executionMode || message.planStages?.length || message.executionTrace) {
+      traceUi?.upsertSummary?.(node, { planStages: message.planStages, executionMode,
+        executionTrace: message.executionTrace, traceEvidence: message.evidence }, { restored: true });
+    }
+    if (message.legacyTrace && !trace) traceUi?.upsertLegacySummary?.(node, true);
+  }
+  return node;
+}
+
+async function restorePersistedRunAnswer(expectedRun, answer, exactAssistantId = null, target = null) {
+  const sid = expectedRun.sessionId;
+  const response = await apiCall(chatTraceRequestUrl(`/api/chat/sessions/${sid}?restoreProbe=true`));
+  const detail = validateSessionDetail(sid, await response.json());
+  if (normalizeSessionIdValue(state.currentSessionId) !== sid) return false;
+  if (target) {
+    if (!target.isConnected || target.dataset.turnId !== String(exactAssistantId)
+        || target.dataset.sessionId !== String(sid)) return false;
+  } else if (!sameActiveRunIdentity(expectedRun)) return false;
+  const message = detail?.messages.findLast(row => row.role === "assistant"
+    && (exactAssistantId === null || row.turnId === exactAssistantId));
+  if (!message?.turnId || message.content.trim() !== answer) return false;
+  const evidenceContext = {
+    answerMode: message.answerMode,
+    model: message.model,
+    executionTrace: projectExecutionTraceForEvidence(message.executionTrace)
+  };
+  if (target) {
+    enhanceAnswerPresentation(target, message);
+    const exactEvidenceInput = sameTurnEvidenceRailInput(message.evidence, evidenceContext);
+    if (exactEvidenceInput.render) {
+      renderEvidenceRail(exactEvidenceInput.evidence, target, {
+        answerText: message.content,
+        ...evidenceContext,
+        evidenceReceipt: exactEvidenceInput.receipt,
+        diagnosticOnly: exactEvidenceInput.diagnosticOnly
+      });
+    }
+    window.ChatEvidenceGraph?.restore(target, { sessionId: sid, turnId: message.turnId,
+      evidence: message.evidence, answerText: message.content });
+    if (message.executionTrace) window.AwxChatTraceUi?.upsertSummary?.(target,
+      { executionTrace: message.executionTrace, planStages: message.planStages,
+        traceEvidence: message.evidence }, { restored: true });
+    return true;
+  }
+  const nodes = Array.from(dom.chatMessages?.children || []);
+  const turnId = String(message.turnId);
+  if (nodes.some(node => node.dataset.turnId === turnId)) return true;
+  const liveFinal = nodes.find(node => sameActiveRunIdentity(visibleFinalRuns.get(node)));
+  if (liveFinal) {
+    enhanceAnswerPresentation(liveFinal, message);
+    liveFinal.dataset.turnId = turnId;
+    liveFinal.dataset.sessionId = String(sid);
+    if (exactAssistantId !== null) {
+      const liveEvidenceInput = sameTurnEvidenceRailInput(message.evidence, evidenceContext);
+      if (liveEvidenceInput.render) {
+        renderEvidenceRail(liveEvidenceInput.evidence, liveFinal, {
+          answerText: message.content,
+          ...evidenceContext,
+          evidenceReceipt: liveEvidenceInput.receipt,
+          diagnosticOnly: liveEvidenceInput.diagnosticOnly
+        });
+      }
+    }
+    visibleFinalRuns.delete(liveFinal);
+  } else {
+    appendRestoredTranscriptMessage(message, sid, turnTracesByTurnId(detail.turnTraces));
+  }
+  return true;
+}
+
 async function resumeStoredRunIfNeeded(expectedSessionId) {
   if (restoredRunResumeInFlight) return restoredRunResumeInFlight;
   const restored = activeSessionId && activeRunToken
@@ -1853,7 +2124,6 @@ async function resumeStoredRunIfNeeded(expectedSessionId) {
   const resumeTask = (async () => {
     let resumeAssistant = null;
     if (dom.messageInput) dom.messageInput.disabled = true;
-    if (dom.sendBtn) dom.sendBtn.disabled = true;
     if (dom.stopBtn) dom.stopBtn.disabled = false;
     setComposerBusy(true);
     try {
@@ -1868,6 +2138,8 @@ async function resumeStoredRunIfNeeded(expectedSessionId) {
           ? runState.lastAssistant.trim()
           : "";
         if (runState?.currentRun === true && restoredAnswer) {
+          if (!await restorePersistedRunAnswer(expectedRun, restoredAnswer, normalizeMessageTurnId(runState.assistantMessageId))
+              || !sameActiveRunIdentity(expectedRun)) return false;
           const acknowledged = await acknowledgeExactRun(
             expectedRun.sessionId, expectedRun.runToken, "recovery");
           if (acknowledged) clearActiveRunIdentityIfMatch(expectedRun);
@@ -1891,6 +2163,7 @@ async function resumeStoredRunIfNeeded(expectedSessionId) {
         && dom.chatMessages.lastElementChild.dataset.sessionId === String(sid)
         ? dom.chatMessages.lastElementChild : null;
       resumeAssistant = transcriptTail || appendMessage("assistant", "");
+      if (activeRunUnderstandingRequested) requestedAnswerUnderstanding.add(resumeAssistant);
       if (transcriptTail) {
         // 재사용한 중단 꼬리 말풍선의 stopped 래치를 풀어야 attach 스트림이
         // isActiveStreamRenderTarget을 통과해 토큰을 렌더링할 수 있다.
@@ -1928,7 +2201,6 @@ async function resumeStoredRunIfNeeded(expectedSessionId) {
       return false;
     } finally {
       if (dom.messageInput) dom.messageInput.disabled = false;
-      if (dom.sendBtn) dom.sendBtn.disabled = false;
       if (dom.stopBtn) dom.stopBtn.disabled = true;
       setComposerBusy(false);
       if (activeStreamAssistant === resumeAssistant) activeStreamAssistant = null;
@@ -1952,27 +2224,48 @@ async function recoverExactRunAfterTransportLoss(expectedRun, loaderId) {
     if (!assistant) return null;
     const ariaText = String(assistant.dataset?.ariaText || "");
     const nodes = Array.from(assistant.childNodes || []);
-    const textLength = String(assistant.textContent || "").trim().length;
-    if (!ariaText.trim() && textLength === 0) return null;
-    return { ariaText, nodes, textLength };
+    const text = String(assistant.textContent || "");
+    if (!ariaText.trim() && !text.trim()) return null;
+    return { ariaText, ariaLabel: assistant.getAttribute("aria-label"), nodes, text };
   }
   function restoreRecoveredAssistantPartial(assistant, snapshot) {
     if (!assistant || !snapshot) return;
     clearAssistantPendingPlaceholder(assistant);
-    const currentLength = String(assistant.textContent || "").trim().length;
-    // 재연결 스트림이 보관분보다 더 많은 내용을 다시 그린 뒤 끊겼으면 새 내용을 유지한다.
-    if (currentLength >= snapshot.textLength) return;
+    const replayedText = String(assistant.textContent || "");
+    const replayedAriaText = String(assistant.dataset?.ariaText || "");
+    // 보관된 재생 구간의 앞부분이 잘릴 수 있으므로 길이만으로 이어진 답변을 판정하지 않는다.
+    if (replayedText.startsWith(snapshot.text) && replayedAriaText.startsWith(snapshot.ariaText)) return;
     if (typeof assistant.replaceChildren === "function") assistant.replaceChildren(...snapshot.nodes);
     else { assistant.textContent = ""; snapshot.nodes.forEach((child) => assistant.appendChild(child)); }
     if (assistant.dataset) assistant.dataset.ariaText = snapshot.ariaText;
+    if (isAssistantStreamStopped(assistant)) {
+      assistant.setAttribute("aria-label", `${messageAriaLabel("assistant", snapshot.ariaText)} (stopped)`);
+    } else if (snapshot.ariaLabel === null) {
+      assistant.removeAttribute("aria-label");
+    } else {
+      assistant.setAttribute("aria-label", snapshot.ariaLabel);
+    }
   }
   if (!sameActiveRunIdentity(expectedRun)) return false;
-  const response = await apiCall(chatTraceRequestUrl(`/api/chat/state?sessionId=${expectedRun.sessionId}`), {
-    headers: withChatCorrelationHeaders({}, expectedRun)
-  });
-  if (!sameActiveRunIdentity(expectedRun)) return false;
-  const runState = await response.json();
-  if (!sameActiveRunIdentity(expectedRun)) return false;
+  const recoveryStateTimeoutMs = 5000;
+  const stateAbort = new AbortController();
+  const stateRequest = apiCall(chatTraceRequestUrl(`/api/chat/state?sessionId=${expectedRun.sessionId}`), {
+    headers: withChatCorrelationHeaders({}, expectedRun),
+    signal: stateAbort.signal
+  }).then(response => sameActiveRunIdentity(expectedRun) ? response.json() : null);
+  let timeoutId;
+  let runState;
+  try {
+    runState = await Promise.race([stateRequest, new Promise(resolve => {
+      timeoutId = window.setTimeout(() => {
+        resolve(null);
+        stateAbort.abort();
+      }, recoveryStateTimeoutMs);
+    })]);
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
+  if (!runState || !sameActiveRunIdentity(expectedRun)) return false;
   if (runState?.persisted === true) {
     const restoredAnswer = typeof runState?.lastAssistant === "string"
       ? runState.lastAssistant.trim()
@@ -1985,7 +2278,19 @@ async function recoverExactRunAfterTransportLoss(expectedRun, loaderId) {
     if (recoveredAssistant) {
       clearAssistantPendingPlaceholder(recoveredAssistant);
       setMessageContent(recoveredAssistant, "assistant", restoredAnswer);
-      try { window.ChatEvidenceGraph?.restore(recoveredAssistant); } catch { /* No persisted provenance. */ }
+      visibleFinalRuns.set(recoveredAssistant, expectedRun);
+      const exactAssistantId = normalizeMessageTurnId(runState.assistantMessageId);
+      if (exactAssistantId !== null) {
+        recoveredAssistant.dataset.turnId = String(exactAssistantId);
+        recoveredAssistant.dataset.sessionId = String(expectedRun.sessionId);
+        if (Array.isArray(runState.planStages)) {
+          try {
+            window.AwxChatTraceUi?.upsertSummary?.(recoveredAssistant, { planStages: runState.planStages }, { restored: true });
+          } catch { /* Optional observations must not delay the existing recovery ACK. */ }
+        }
+        void restorePersistedRunAnswer(expectedRun, restoredAnswer, exactAssistantId, recoveredAssistant)
+          .catch(() => {}); // The exact receipt is optional for ACK and can also be restored from history.
+      }
     }
     const acknowledged = await acknowledgeExactRun(
       expectedRun.sessionId, expectedRun.runToken, "recovery");
@@ -2212,13 +2517,6 @@ const modelStatusRailValue = (model, mode) => {
   return modelText || "-";
 };
 
-const searchModeRailValue = (mode) => {
-  const upper = String(mode || "AUTO").trim().toUpperCase();
-  if (upper === "FORCE_LIGHT") return "LIGHT";
-  if (upper === "FORCE_DEEP") return "DEEP";
-  return upper || "AUTO";
-};
-
 const modelFallbackDiagnostic = (model, mode) => {
   const normalized = normalizedAnswerMode(mode) || finalAnswerMode({}, model);
   return normalized && String(normalized).startsWith("FALLBACK") ? answerModeLabel(normalized).text : null;
@@ -2252,8 +2550,7 @@ function renderFallbackEvidenceDiagnostic(target, mode, pipeline = {}, evidence 
   card.textContent = `Fallback evidence: ${detail}`;
   card.setAttribute("aria-label", `Fallback evidence: ${detail}`);
   markChatDiagnosticNode(card);
-  target?.appendChild(card);
-  scrollChatToLatestAssistant();
+  return showTurnDiagnostic(target, "fallback-evidence", card);
 }
 
 const DIRECT_LITERAL_DIAGNOSTIC_SELECTOR = [
@@ -2527,18 +2824,15 @@ function promoteQueryRewriteTransformerToHeartbeat(blocks = []) {
 
 function upsertAnswerModeBadge(target, mode) {
   if (!target || !mode) return;
-  let badgeEl = target.querySelector?.("[data-answer-mode-badge]");
-  if (!badgeEl) {
-    badgeEl = document.createElement("small");
-    badgeEl.dataset.answerModeBadge = "true";
-    markChatDiagnosticNode(badgeEl);
-    target.appendChild(badgeEl);
-  }
+  const badgeEl = document.createElement("small");
+  badgeEl.dataset.answerModeBadge = "true";
+  markChatDiagnosticNode(badgeEl);
   const label = safeDebugCockpitDetail(answerModeRailText(mode) || String(mode));
   badgeEl.className = "message-debug-fx answer-mode-badge";
   badgeEl.dataset.answerMode = String(mode);
   badgeEl.textContent = `Answer mode: ${label}`;
   badgeEl.setAttribute("aria-label", `Answer mode: ${label}`);
+  return showTurnDiagnostic(target, "answer-mode", badgeEl);
 }
 
 function persistAnswerModeBadge(sessionId, mode) {
@@ -2611,9 +2905,37 @@ function upsertSessionModeBadgeInList(sessionId, mode, traceTurnId) {
   }
   const modeText = answerModeRailText(mode) || mode;
   row.dataset.sessionMode = String(mode);
-  row.dataset.sessionModeTraceTurnId = String(traceTurnId || "-");
-  row.textContent = `${sessionTraceLabel(sid)} ${modeText} ${traceTurnId || "-"}`;
+  const exactTraceTurn = normalizeMessageTurnId(traceTurnId);
+  row.dataset.sessionModeTraceTurnId = exactTraceTurn === null ? "-" : String(exactTraceTurn);
+  const label = `${sessionTraceLabel(sid)} ${modeText} ${traceRailLabel(traceTurnId) || "-"}`;
+  row.textContent = label;
+  if (sessionModeTraceTarget(sid, exactTraceTurn)) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.addEventListener("click", () => {
+      const target = sessionModeTraceTarget(sid, exactTraceTurn);
+      if (!target) return;
+      if (!historyPanel?.open) {
+        window.AwxChatTraceUi?.openAnswerTrace?.(target);
+        return;
+      }
+      historyPanel.addEventListener("close", () => {
+        const current = sessionModeTraceTarget(sid, exactTraceTurn);
+        if (current === target) window.AwxChatTraceUi?.openAnswerTrace?.(target);
+      }, { once: true });
+      historyPanel.close();
+    });
+    row.replaceChildren(button);
+  }
   persistSessionModeTraceTurn(sid, traceTurnId);
+}
+
+function sessionModeTraceTarget(sessionId, traceTurnId) {
+  if (traceTurnId === null || strictBackendSessionId(state.currentSessionId) !== sessionId) return null;
+  const matches = dom.chatMessages?.querySelectorAll(
+    `.message.assistant[data-answer-trace-turn-id="${traceTurnId}"]`);
+  return matches?.length === 1 ? matches[0] : null;
 }
 
 const sessionTraceLabel = (sessionId) => {
@@ -2901,22 +3223,28 @@ function setCoreStatus(status, detail) {
 
 function setCurrentModelBadge(model) {
   const value = String(model || "-").trim() || "-";
+  const label = requestedModelLabel(value);
   if (!dom.currentModelBadge) return;
-  dom.currentModelBadge.textContent = value;
-  dom.currentModelBadge.title = `Current model: ${value}`;
-  dom.currentModelBadge.setAttribute("aria-label", `Current model: ${value}`);
+  dom.currentModelBadge.dataset.modelId = value;
+  if (dom.currentModelBadge.textContent !== label) dom.currentModelBadge.textContent = label;
+  dom.currentModelBadge.title = `Current model: ${label}`;
+  dom.currentModelBadge.setAttribute("aria-label", `Current model: ${label}`);
+}
+
+function requestedModelLabel(model) {
+  return model === "chatgpt-oauth:gpt-6.2-sol" ? "GPT-6.2 Sol · OAuth" : model;
 }
 
 function syncControlStatus(options = {}) {
   const selectedModel = dom.modelSelect?.value || "-";
-  setStatusRailValue(dom.modelStatus, `요청 ${selectedModel}`);
+  setStatusRailValue(dom.modelStatus, `요청 ${requestedModelLabel(selectedModel)}`);
   setCurrentModelBadge(selectedModel);
-  setStatusRailValue(dom.searchStatus, `요청 ${searchModeRailValue(dom.searchModeSelect?.value)}`);
+  setStatusRailValue(dom.searchStatus, "자동 판단");
   const ragState = dom.useRag?.checked === false ? "OFF" : "ON";
   setStatusRailValue(dom.ragStatus, `요청 ${ragState}`);
   if (dom.responseSettingsSummary) {
     const executionLabel = {AUTO:"자동", STRIKE:"빠르게", SELF_ASK:"추가 검색"}[dom.executionMode?.value || "AUTO"];
-    dom.responseSettingsSummary.textContent = `이번 요청 우선 · 역할/Focus 설정 별도 | 요청 모델 ${selectedModel} | 선택 방식 ${dom.modelSelectionMode?.value || "strict"} | 전략 ${executionLabel} | 검색 ${searchModeRailValue(dom.searchModeSelect?.value)} | RAG ${ragState}`;
+    dom.responseSettingsSummary.textContent = `이번 요청 우선 · 역할/Focus 설정 별도 | 요청 모델 ${selectedModel} | 선택 방식 ${dom.modelSelectionMode?.value || "strict"} | 전략 ${executionLabel} | RAG ${ragState}`;
   }
   if (dom.useRag) {
     const label = `RAG: ${ragState}`;
@@ -2929,8 +3257,14 @@ function syncControlStatus(options = {}) {
 }
 
 function handleControlChange() {
+  if (dom.modelSelect?.dataset.awxSettingsApplyingDefaults === "true") {
+    syncControlStatus({ persist: false });
+    return;
+  }
   const ready = controlHydrationPhase === ControlHydrationPhase.READY;
-  if (ready) {
+  const applyingDefault = dom.modelSelect?.dataset.applyingDefault === "true";
+  if (ready && !applyingDefault) {
+    clearPendingRestoredModelRoute();
     localControlOverrideActive = true;
   }
   syncControlStatus({ source: "user", persist: ready });
@@ -2941,7 +3275,10 @@ function syncSendButtonState(options = {}) {
   if (!dom.sendBtn) return;
   const busy = options.busy ?? dom.messageInput?.disabled === true;
   const hasDraft = Boolean(dom.messageInput?.value?.trim());
-  dom.sendBtn.disabled = busy || pendingStopBeforeToken?.unresolved === true || !hasDraft || !chatModelCatalogReady || chatAccessState === "login_required" || chatAccessState === "forbidden";
+  const attachmentBlocked = pendingAttachments.some(item => item.uploading || !item.id);
+  dom.sendBtn.disabled = busy || historyMutationPending || pendingStopBeforeToken?.unresolved === true
+    || !hasDraft || !chatModelCatalogReady || dom.modelSelect?.dataset.awxSettingsReady === "loading" || attachmentBlocked
+    || chatAccessState === "login_required" || chatAccessState === "forbidden";
 }
 
 function hasComposerDraftRailToRefresh() {
@@ -2975,26 +3312,28 @@ function syncComposerDraftState() {
   markComposerDraftReady();
 }
 
-function setComposerBusy(isBusy) {
+function setComposerBusy(isBusy, acceptsFollowUp = false) {
   dom.chatMessages?.setAttribute("aria-busy", isBusy ? "true" : "false");
   if (dom.sendBtn) {
-    const sendLabel = isBusy ? "질문 전송 중" : "질문 전송";
+    const sendLabel = acceptsFollowUp ? "후속 질문 대기열에 추가" : isBusy ? "질문 전송 중" : "질문 전송";
     dom.sendBtn.setAttribute("aria-label", sendLabel);
     dom.sendBtn.title = sendLabel;
-    dom.sendBtn.textContent = isBusy ? "…" : "↑";
-    syncSendButtonState({ busy: isBusy });
+    dom.sendBtn.textContent = isBusy && !acceptsFollowUp ? "…" : "↑";
+    if (dom.form?.classList?.contains("composer")) dom.sendBtn.hidden = isBusy && !acceptsFollowUp;
+    syncSendButtonState({ busy: isBusy && !acceptsFollowUp });
   }
   if (dom.stopBtn) {
     const stopLabel = isBusy ? "답변 생성 중지" : "답변 중지";
     dom.stopBtn.setAttribute("aria-label", stopLabel);
     dom.stopBtn.title = stopLabel;
-    dom.stopBtn.textContent = "중지";
+    dom.stopBtn.textContent = "■";
     dom.stopBtn.hidden = !isBusy;
     dom.stopBtn.style.display = isBusy ? "" : "none";
   }
 }
 
 const CHAT_SCROLL_BOTTOM_TOLERANCE_PX = 24;
+const CHAT_SCROLL_ANCHOR_KEY = "chat.scrollAnchor.v1";
 let chatScrollFollowPinned = true;
 let chatScrollExpectedTop = null;
 let chatScrollExpectedAt = 0;
@@ -3005,13 +3344,59 @@ function chatMessagesDistanceToBottom() {
   return Math.max(0, (el.scrollHeight || 0) - (el.scrollTop || 0) - (el.clientHeight || 0));
 }
 
+function storeChatScrollAnchor() {
+  const sessionId = normalizeSessionIdValue(state.currentSessionId);
+  const transcript = dom.chatMessages;
+  if (!sessionId || !transcript) return;
+  try {
+    const storage = window.sessionStorage;
+    storage?.removeItem(CHAT_SCROLL_ANCHOR_KEY);
+    if (chatMessagesDistanceToBottom() <= CHAT_SCROLL_BOTTOM_TOLERANCE_PX) return;
+    const top = transcript.getBoundingClientRect().top;
+    const anchor = Array.from(transcript.querySelectorAll(".message"))
+      .find(node => node.getBoundingClientRect().bottom > top);
+    const turnId = normalizeMessageTurnId(anchor?.dataset.turnId);
+    const saved = { sessionId, scrollTop: Math.max(0, Math.round(transcript.scrollTop)) };
+    if (turnId) {
+      saved.turnId = turnId;
+      saved.offset = Math.round(anchor.getBoundingClientRect().top - top);
+    }
+    storage?.setItem(CHAT_SCROLL_ANCHOR_KEY, JSON.stringify(saved));
+  } catch { /* Transcript scrolling still works when storage is disabled. */ }
+}
+
+function restoreChatScrollAnchor(sessionId) {
+  const transcript = dom.chatMessages;
+  if (!transcript) return false;
+  try {
+    const saved = JSON.parse(window.sessionStorage?.getItem(CHAT_SCROLL_ANCHOR_KEY) || "null");
+    if (saved?.sessionId !== sessionId) return false;
+    const anchor = saved.turnId && Number.isSafeInteger(saved.offset)
+      ? Array.from(transcript.querySelectorAll(".message[data-turn-id]"))
+        .find(node => normalizeMessageTurnId(node.dataset.turnId) === saved.turnId)
+      : null;
+    let scrollTop = saved.scrollTop;
+    if (anchor) {
+      const top = anchor.getBoundingClientRect().top - transcript.getBoundingClientRect().top;
+      scrollTop = Math.round(transcript.scrollTop + top - saved.offset);
+    }
+    if (!Number.isSafeInteger(scrollTop)) return false;
+    writeChatScrollTop(scrollTop);
+    chatScrollFollowPinned = chatMessagesDistanceToBottom() <= CHAT_SCROLL_BOTTOM_TOLERANCE_PX;
+    syncLatestAnswerShortcut();
+    return true;
+  } catch { return false; }
+}
+
+window.addEventListener("pagehide", storeChatScrollAnchor);
+
 function writeChatScrollTop(top) {
   const el = dom.chatMessages;
   if (!el) return;
   const maxTop = Math.max(0, (el.scrollHeight || 0) - (el.clientHeight || 0));
-  chatScrollExpectedTop = Math.min(top, maxTop);
+  chatScrollExpectedTop = Math.max(0, Math.min(top, maxTop));
   chatScrollExpectedAt = Date.now();
-  el.scrollTop = top;
+  el.scrollTop = Math.max(0, top);
 }
 
 function noteChatUserScrollIntent() {
@@ -3024,28 +3409,88 @@ function noteChatUserScrollIntent() {
   }
   chatScrollExpectedTop = null;
   chatScrollFollowPinned = chatMessagesDistanceToBottom() <= CHAT_SCROLL_BOTTOM_TOLERANCE_PX;
+  syncLatestAnswerShortcut();
 }
 
-function scrollChatToBottom(force = false) {
+const CHAT_JUMP_SHORTCUT_HIDE_THRESHOLD_PX = 96;
+let chatScrollRafId = 0;
+
+function flushScheduledChatScroll() {
+  if (chatScrollRafId && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(chatScrollRafId);
+  }
+  chatScrollRafId = 0;
+}
+
+function scrollChatToBottom(force = false, options = {}) {
   if (!dom.chatMessages) return;
   if (force) chatScrollFollowPinned = true;
-  if (!chatScrollFollowPinned) return;
-  writeChatScrollTop(dom.chatMessages.scrollHeight);
+  if (options?.stream === true && !force && typeof requestAnimationFrame === "function") {
+    if (!chatScrollRafId) {
+      chatScrollRafId = requestAnimationFrame(() => {
+        chatScrollRafId = 0;
+        if (!dom.chatMessages) return;
+        if (chatScrollFollowPinned) writeChatScrollTop(dom.chatMessages.scrollHeight);
+        syncLatestAnswerShortcut();
+      });
+    }
+    return;
+  }
+  flushScheduledChatScroll();
+  if (chatScrollFollowPinned) writeChatScrollTop(dom.chatMessages.scrollHeight);
+  syncLatestAnswerShortcut();
 }
 
 function scrollChatToLatestAssistant() {
-  if (!dom.chatMessages) return;
-  if (!chatScrollFollowPinned) return;
-  const children = Array.from(dom.chatMessages.children || []);
-  const latestAssistant = children.reverse().find((child) => child?.dataset?.speaker === "assistant");
-  if (!latestAssistant || !Number.isFinite(latestAssistant.offsetTop)) {
-    scrollChatToBottom();
-    return;
+  scrollChatToBottom();
+}
+
+function syncLatestAnswerShortcut() {
+  const shortcut = document.getElementById("chatJumpLatest");
+  if (shortcut) {
+    const answer = latestAssistantMessage();
+    shortcut.hidden = !answer
+      || chatMessagesDistanceToBottom() <= CHAT_JUMP_SHORTCUT_HIDE_THRESHOLD_PX
+      || isLatestAnswerStartVisible(answer)
+      || isLatestAnswerBottomComfortablyVisible(answer);
   }
-  const maxScroll = Math.max(0, (dom.chatMessages.scrollHeight || 0) - (dom.chatMessages.clientHeight || 0));
-  const containerOffset = Number.isFinite(dom.chatMessages.offsetTop) ? dom.chatMessages.offsetTop : 0;
-  const targetTop = Math.max(0, latestAssistant.offsetTop - containerOffset - 8);
-  writeChatScrollTop(Math.max(0, Math.min(targetTop, maxScroll || targetTop)));
+}
+
+function latestAssistantMessage() {
+  return Array.from(dom.chatMessages?.querySelectorAll(".message.assistant") || []).at(-1);
+}
+
+function isLatestAnswerStartVisible(answer) {
+  const top = answer.getBoundingClientRect().top;
+  const viewport = dom.chatMessages.getBoundingClientRect();
+  return top >= viewport.top - 1 && top < viewport.bottom - CHAT_SCROLL_BOTTOM_TOLERANCE_PX;
+}
+
+function isLatestAnswerBottomComfortablyVisible(answer) {
+  if (!answer || !dom.chatMessages) return false;
+  const rect = answer.getBoundingClientRect();
+  const viewport = dom.chatMessages.getBoundingClientRect();
+  if (!viewport || (viewport.height <= 0 && viewport.bottom <= 0)) return false;
+  return rect.bottom > viewport.top + CHAT_SCROLL_BOTTOM_TOLERANCE_PX
+    && rect.bottom <= viewport.bottom + CHAT_JUMP_SHORTCUT_HIDE_THRESHOLD_PX;
+}
+
+function jumpToLatestAssistant() {
+  const answer = latestAssistantMessage();
+  const transcript = dom.chatMessages;
+  if (!answer || !transcript) return;
+  const rect = answer.getBoundingClientRect();
+  const viewport = transcript.getBoundingClientRect();
+  if (rect.top < viewport.top - 1) {
+    writeChatScrollTop(transcript.scrollHeight);
+  } else {
+    const top = rect.top - viewport.top + transcript.scrollTop - 12;
+    writeChatScrollTop(top);
+  }
+  chatScrollFollowPinned = chatMessagesDistanceToBottom() <= CHAT_SCROLL_BOTTOM_TOLERANCE_PX;
+  answer.tabIndex = -1;
+  answer.focus({ preventScroll: true });
+  syncLatestAnswerShortcut();
 }
 
 function messageAriaLabel(role, text) {
@@ -3091,6 +3536,11 @@ function markChatDiagnosticNode(node) {
   return node;
 }
 
+function showTurnDiagnostic(assistant, key, node) {
+  if (assistant?.dataset?.messageRole !== "assistant") return null;
+  return window.AwxChatTraceUi?.upsertDiagnostic(assistant, "runtime", node, key) || null;
+}
+
 function defaultMessageState(role, text, state) {
   if (state) return state;
   const value = String(text || "").trim();
@@ -3103,7 +3553,10 @@ function setMessageContent(node, role, text, state) {
   if (!node) return;
   clearAssistantPendingPlaceholder(node);
   const content = String(text ?? "");
-  const cleanText = role === "assistant" ? stripAssistantReasoningBlocks(text) : content;
+  const rawCleanText = role === "assistant" ? stripAssistantReasoningBlocks(text) : content;
+  const cleanText = role === "assistant" && typeof cleanAssistantProseArtifacts === "function"
+    ? cleanAssistantProseArtifacts(rawCleanText)
+    : rawCleanText;
   const effectiveState = defaultMessageState(role, cleanText, state);
   if (role !== "assistant" || effectiveState !== "ready" || !renderAssistantAnswer(node, cleanText)) {
     node.textContent = cleanText;
@@ -3136,6 +3589,7 @@ function isAssistantStreamStopped(node) {
 
 function markAssistantStreamStopped(node) {
   if (!node) return false;
+  if (typeof cancelScheduledStreamRender === "function") cancelScheduledStreamRender(node);
   if (isAssistantStreamStopped(node)) return true;
   clearSelectionEntropyTrace(node);
   const stoppedAriaText = String(node.dataset?.ariaText || "");
@@ -3150,6 +3604,7 @@ function markAssistantStreamStopped(node) {
     setMessageContent(node, "assistant", "Response stopped", "stopped");
   }
   node.dataset.streamCancelState = "stopped";
+  window.AwxChatProgressView?.announce?.("응답이 중지되었습니다.");
   try { window.ChatEvidenceGraph?.invalidate(node, "cancelled"); } catch { /* Preserve the stop latch. */ }
   recordChatTransitionDebug({
     kind: "terminal",
@@ -3302,13 +3757,14 @@ function isIdleRetrievalWarmupState(answerOutput = {}, modelRuntime = {}, provid
 
 function assistantWaitLabel(node) {
   const completed = {
-    ready: '검색 완료', empty: '검색 종료 · 자료 미확보',
-    partial: '검색 종료 · 일부 자료만 확보', skipped: '검색 생략'
+    ready: '참고자료 확보', empty: '참고자료 미확보',
+    partial: '일부 참고자료 확보'
   }[node.dataset.waitSearchOutcome];
-  const phase = node.dataset.waitPhase;
-  const current = phase === 'generating' ? '답변 작성 중'
-    : phase === 'searching' ? '검색 중'
-    : phase === 'attaching' ? '이전 응답에 다시 연결 중' : 'Planning';
+  const current = {
+    analyzing: '질문 분석 중', strategy: '검색 필요성 판단 중', retrieving: '참고자료 확인 중',
+    searching: '관련 자료 탐색 중', expanding: '추가 근거 검색 중', verifying: '검색 결과 교차검증 중',
+    preparing: '답변 구성 중', generating: '답변 구성 중', attaching: '이전 응답에 다시 연결 중'
+  }[node.dataset.waitPhase] || '요청을 준비하는 중';
   return completed ? `${completed} · ${current}` : current;
 }
 
@@ -3323,7 +3779,7 @@ function markAssistantClientWait(node, elapsedMs) {
     row = document.createElement('div');
     row.className = 'chat-wait-progress'; row.dataset.waitProgress = 'true';
     const spinner = document.createElement('span');
-    spinner.className = 'chat-wait-spinner'; spinner.setAttribute('aria-hidden', 'true');
+    spinner.className = 'chat-wait-spinner chat-wait-skeleton'; spinner.setAttribute('aria-hidden', 'true');
     const label = document.createElement('span'); label.dataset.waitLabel = 'true';
     label.setAttribute('role', 'status'); label.setAttribute('aria-live', 'polite');
     label.setAttribute('aria-atomic', 'true');
@@ -3352,13 +3808,19 @@ function updateAssistantWaitProgress(node, signal = {}) {
       || isAssistantStreamStopped(node)) return;
   const code = String(signal.code || '').toLowerCase();
   if (code === 'answer_generation_started') node.dataset.waitPhase = 'generating';
-  else if (code === 'web_search_running' && !node.dataset.waitSearchOutcome
-      && node.dataset.waitPhase !== 'generating') node.dataset.waitPhase = 'searching';
+  else if (code === 'answer_preparation_ready' && node.dataset.waitPhase !== 'generating') {
+    node.dataset.waitPhase = 'preparing';
+  } else if (code === 'question_analysis_started') node.dataset.waitPhase = 'analyzing';
+  else if (code === 'search_strategy_started') node.dataset.waitPhase = 'strategy';
+  else if (code === 'source_search_started' && !['searching', 'expanding', 'preparing', 'generating', 'verifying'].includes(node.dataset.waitPhase)) node.dataset.waitPhase = 'retrieving';
+  else if (code === 'web_search_running') node.dataset.waitPhase = 'searching';
+  else if (code === 'search_expansion_started') node.dataset.waitPhase = 'expanding';
+  else if (code === 'search_verification_started') node.dataset.waitPhase = 'verifying';
   else if (/^retrieval_completed_(ready|empty|partial|skipped)$/.test(code)) {
-    if (!node.dataset.waitSearchOutcome) node.dataset.waitSearchOutcome = code.slice('retrieval_completed_'.length);
-    if (node.dataset.waitPhase !== 'generating') node.dataset.waitPhase = 'preparing';
+    if (code !== 'retrieval_completed_skipped') node.dataset.waitSearchOutcome = code.slice('retrieval_completed_'.length);
   }
   markAssistantClientWait(node, node.dataset.waitMs || 0);
+  if (typeof window !== "undefined") window.AwxChatProgressView?.observe?.(node, code);
 }
 
 function clearAssistantPendingPlaceholder(node) {
@@ -3386,7 +3848,7 @@ function appendMessage(role, text, state) {
   setMessageContent(node, role, text, state);
   if (role === "assistant" && node.dataset.state === "pending") markAssistantClientWait(node, 0);
   dom.chatMessages.appendChild(node);
-  scrollChatToBottom(true);
+  scrollChatToBottom(role === "user");
   return node;
 }
 
@@ -3452,14 +3914,156 @@ function filterAssistantReasoningChunk(chunk, assistant, final = false) {
   return visible;
 }
 
+function cleanAssistantProseArtifacts(text) {
+  const source = String(text ?? "");
+  if (!source || (!source.includes("`") && !/\[(?:V|W)\d+\s*:/i.test(source))) {
+    return source;
+  }
+  const cleanProseOnly = (prose) => {
+    if (!prose) return "";
+    let out = prose.replace(/\[(?:V|W)\d+\s*:[^\]\r\n]{1,300}\](?!\()/gi, "");
+    if (out !== prose) {
+      out = out.replace(/([ \t]+)(?=[.,!?;:)\]}])/g, (ws, _g, offset) => {
+        const prevChar = offset > 0 ? out[offset - 1] : "\n";
+        return prevChar === "\n" ? ws : "";
+      });
+      out = out.replace(/([^\r\n \t])[ \t]{2,}(?=[^\r\n \t])/g, "$1 ");
+      out = out.replace(/[ \t]+(?=$|\r?\n)/g, "");
+    }
+    return out;
+  };
+  const cleanOutsideFences = (chunk) => {
+    if (!chunk) return "";
+    let result = "";
+    let proseStart = 0;
+    let i = 0;
+    while (i < chunk.length) {
+      if (chunk[i] !== "`") {
+        i += 1;
+        continue;
+      }
+      let slashes = 0;
+      for (let b = i - 1; b >= 0 && chunk[b] === "\\"; b -= 1) slashes += 1;
+      if (slashes % 2 === 1) {
+        i += 1;
+        continue;
+      }
+      let runEnd = i;
+      while (runEnd < chunk.length && chunk[runEnd] === "`") runEnd += 1;
+      const runLen = runEnd - i;
+      const paraBreak = runLen === 2 ? chunk.indexOf("\n", runEnd) : chunk.indexOf("\n\n", runEnd);
+      const searchLimit = paraBreak >= 0 ? paraBreak : chunk.length;
+      let closeStart = -1;
+      let scan = runEnd;
+      while (scan < searchLimit) {
+        if (chunk[scan] !== "`") {
+          scan += 1;
+          continue;
+        }
+        let closeEnd = scan;
+        while (closeEnd < searchLimit && chunk[closeEnd] === "`") closeEnd += 1;
+        if (closeEnd - scan === runLen) {
+          closeStart = scan;
+          break;
+        }
+        scan = closeEnd;
+      }
+      if (closeStart >= 0) {
+        const inner = chunk.slice(runEnd, closeStart);
+        const isEmptySpan = !inner.trim();
+        const isDoubleBacktickWithSpaces = runLen === 2
+          && !inner.includes("`")
+          && (/^\s|\s$/.test(inner) || inner.includes("\n"));
+        if (!isEmptySpan && !isDoubleBacktickWithSpaces) {
+          result += cleanProseOnly(chunk.slice(proseStart, i));
+          result += chunk.slice(i, closeStart + runLen);
+          i = closeStart + runLen;
+          proseStart = i;
+          continue;
+        }
+        if (isEmptySpan) {
+          result += cleanProseOnly(chunk.slice(proseStart, i));
+          const beforeChar = result.slice(-1);
+          const afterChar = chunk[closeStart + runLen] || "";
+          if (beforeChar === " " && (afterChar === " " || /[.,!?;:)\]}]/.test(afterChar))) {
+            result = result.slice(0, -1);
+          } else if (beforeChar && !/\s/.test(beforeChar) && afterChar && !/[\s.,!?;:)\]}]/.test(afterChar)) {
+            result += " ";
+          }
+          i = closeStart + runLen;
+          proseStart = i;
+          continue;
+        }
+      }
+      if (runLen === 2) {
+        result += cleanProseOnly(chunk.slice(proseStart, i));
+        const beforeChar = result.slice(-1);
+        const afterChar = chunk[runEnd] || "";
+        if (beforeChar === " " && (afterChar === " " || /[.,!?;:)\]}]/.test(afterChar))) {
+          result = result.slice(0, -1);
+        }
+        i = runEnd;
+        proseStart = i;
+        continue;
+      }
+      i = runEnd;
+    }
+    result += cleanProseOnly(chunk.slice(proseStart));
+    return result;
+  };
+  const lines = source.split(/(\r?\n)/);
+  let output = "";
+  let proseBuf = "";
+  let openFence = null;
+  for (let idx = 0; idx < lines.length; idx += 2) {
+    const line = lines[idx];
+    const eol = lines[idx + 1] || "";
+    if (!openFence) {
+      const openMatch = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)$/.exec(line);
+      if (openMatch && !(openMatch[1][0] === "`" && openMatch[2].includes("`"))) {
+        output += cleanOutsideFences(proseBuf);
+        proseBuf = "";
+        openFence = { char: openMatch[1][0], len: openMatch[1].length };
+        output += line + eol;
+      } else {
+        proseBuf += line + eol;
+      }
+    } else {
+      output += line + eol;
+      const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+      if (closeMatch && closeMatch[1][0] === openFence.char && closeMatch[1].length >= openFence.len) {
+        openFence = null;
+      }
+    }
+  }
+  if (proseBuf) output += cleanOutsideFences(proseBuf);
+  return output;
+}
+
 function appendTextWithBreaks(bubble, text) {
   if (!bubble) return;
   if (isAssistantStreamStopped(bubble)) return;
   const safeText = String(text || "");
   if (!safeText) return;
-  safeText.split(/\r?\n/).forEach((part, index) => {
-    if (index > 0) bubble.appendChild(document.createElement("br"));
-    bubble.appendChild(document.createTextNode(part));
+  const railAnchor = typeof latestEvidenceRail === "function" ? latestEvidenceRail(bubble) : null;
+  const insertNode = (child) => {
+    if (railAnchor && railAnchor.parentElement === bubble && typeof bubble.insertBefore === "function") {
+      bubble.insertBefore(child, railAnchor);
+    } else {
+      bubble.appendChild(child);
+    }
+  };
+  const parts = safeText.split(/\r?\n/);
+  parts.forEach((part, index) => {
+    if (index > 0) insertNode(document.createElement("br"));
+    const prevNode = railAnchor && railAnchor.parentElement === bubble
+      ? railAnchor.previousSibling
+      : bubble.lastChild;
+    if (part && prevNode?.nodeType === 3 && typeof prevNode.appendData === "function") {
+      prevNode.appendData(part);
+    } else if (part || parts.length === 1) {
+      insertNode(document.createTextNode(part));
+    }
   });
   markAssistantAnswerReady(bubble, safeText);
 }
@@ -3468,11 +4072,26 @@ function renderAssistantAnswer(node, text) {
   const renderer = window.ChatAnswerRenderer;
   if (!renderer || typeof renderer.render !== "function") return false;
   try {
-    renderer.render(node, String(text ?? ""));
+    const cleanText = typeof cleanAssistantProseArtifacts === "function"
+      ? cleanAssistantProseArtifacts(String(text ?? ""))
+      : String(text ?? "");
+    renderer.render(node, cleanText);
+    if (typeof node.querySelectorAll === "function") {
+      for (const code of node.querySelectorAll("code")) {
+        if (!code.closest?.("pre") && !String(code.textContent || "").trim()) {
+          code.remove();
+        }
+      }
+    }
     return true;
   } catch {
     return false;
   }
+}
+
+function enhanceAnswerPresentation(node, metadata) {
+  try { window.ChatAnswerRenderer?.enhance?.(node, metadata); }
+  catch { /* The original answer remains readable if a visual cannot be drawn. */ }
 }
 
 function markAssistantAnswerReady(bubble, safeText) {
@@ -3483,20 +4102,67 @@ function markAssistantAnswerReady(bubble, safeText) {
   if (String(bubble.title || "").startsWith("Response still pending (")) bubble.title = "";
   bubble.setAttribute("role", "article");
   bubble.setAttribute("aria-label", messageAriaLabel("assistant", ariaText));
-  reflectAssistantModelFallback(ariaText || bubble.textContent || "");
-  if (looksLikeMojibake(bubble.textContent || "")) {
+  const fullText = ariaText || bubble.textContent || "";
+  reflectAssistantModelFallback(fullText);
+  if (looksLikeMojibake(fullText) && !bubble.parentElement?.querySelector?.(".answer-integrity-warning")) {
     renderAnswerIntegrityWarning(bubble, "output.integrity");
+  }
+}
+
+function pairedEmphasisMatch(text) {
+  const source = String(text || "");
+  if (!source.includes("**") && !source.includes("__")) return null;
+  const match = /(\*\*|__)(?=\S)([^\r\n*_]{1,500}?)(?<=\S)\1/.exec(source);
+  return match ? { content: match[2], index: match.index, length: match[0].length } : null;
+}
+
+function nodeInsideProtectedMarkup(node) {
+  for (let current = node?.parentElement || null; current; current = current.parentElement) {
+    if (current.matches?.("code,pre,a,button,[data-answer-citation],.answer-citation")) return true;
+  }
+  return false;
+}
+
+function promotePairedTerminalEmphasis(bubble) {
+  const root = bubble?.classList?.contains?.("chat-answer-body")
+    ? bubble
+    : bubble?.querySelector?.(".chat-answer-body") || bubble;
+  if (!root || typeof document?.createElement !== "function") return;
+  const nodes = [];
+  const visit = (node) => {
+    for (const child of Array.from(node?.childNodes || [])) {
+      if (child.nodeType === 3) nodes.push(child);
+      else visit(child);
+    }
+  };
+  visit(root);
+  for (const textNode of nodes) {
+    if (nodeInsideProtectedMarkup(textNode)) continue;
+    const match = pairedEmphasisMatch(textNode.nodeValue);
+    if (!match || typeof textNode.replaceWith !== "function") continue;
+    const doc = textNode.ownerDocument || document;
+    const strong = doc.createElement("strong");
+    strong.textContent = match.content;
+    textNode.replaceWith(
+      textNode.nodeValue.slice(0, match.index),
+      strong,
+      textNode.nodeValue.slice(match.index + match.length)
+    );
   }
 }
 
 function renderAssistantFinalAnswer(bubble, text) {
   if (!bubble) return;
-  const safeText = String(text || "");
+  const rawText = String(text || "");
+  const safeText = typeof cleanAssistantProseArtifacts === "function"
+    ? cleanAssistantProseArtifacts(rawText)
+    : rawText;
   if (!safeText || isAssistantStreamStopped(bubble)) return;
   if (!renderAssistantAnswer(bubble, safeText)) {
     appendTextWithBreaks(bubble, safeText);
     return;
   }
+  promotePairedTerminalEmphasis(bubble);
   markAssistantAnswerReady(bubble, safeText);
 }
 
@@ -3735,27 +4401,19 @@ function renderExecutionModeReceipt(pipeline = {}, assistant) {
     "simple-query": "기본 경로", "global-disabled": "추가 확인 비활성", "cheap-search-mode": "간단 검색",
     "search-budget": "검색 예산 제한"
   };
-  let summary = assistant.querySelector?.("[data-execution-mode-receipt]");
-  if (!summary) {
-    summary = document.createElement("small");
-    summary.dataset.executionModeReceipt = "true";
-    const meta = document.createElement("div");
-    meta.dataset.role = "execution-mode-meta";
-    meta.style.display = "block";
-    meta.style.marginTop = "0.5rem";
-    meta.style.borderTop = "1px solid var(--border-color, #d1d5db)";
-    meta.style.paddingTop = "0.4rem";
-    markChatDiagnosticNode(meta);
-    meta.appendChild(summary);
-    assistant.appendChild(meta);
-  }
+  assistant.dataset.executionModeRequested = receipt.requested;
+  assistant.dataset.executionModeEffective = receipt.effective;
+  executionModeReceipts.set(assistant, receipt);
+  if (!window.AwxChatTraceUi?.enabled()) return;
+  const summary = document.createElement("small");
+  summary.dataset.executionModeReceipt = "true";
+  markChatDiagnosticNode(summary);
   const parts = [`전략: ${labels[receipt.requested]} → ${labels[receipt.effective]}`];
   if (Number.isInteger(receipt.queryCount) && receipt.queryCount >= 0 && receipt.queryCount <= 3) parts.push(`검색 질의 ${receipt.queryCount}개`);
   if (Number.isInteger(receipt.httpAttempts) && receipt.httpAttempts >= 0 && receipt.httpAttempts <= 6) parts.push(`검색 전송 ${receipt.httpAttempts}회`);
   if (reasons[receipt.reason]) parts.push(reasons[receipt.reason]);
   summary.textContent = parts.join(" · ");
-  assistant.dataset.executionModeRequested = receipt.requested;
-  assistant.dataset.executionModeEffective = receipt.effective;
+  showTurnDiagnostic(assistant, "execution-mode", summary);
 }
 
 const renderTraceSignalDetail = (signal, pipeline, assistant) => {
@@ -3776,7 +4434,7 @@ const renderTraceSignalDetail = (signal, pipeline, assistant) => {
     appendTraceSignalLabel(detail, "search results", search.returnedCount);
   }
   (Array.isArray(search?.providers) ? search.providers : []).slice(0, 32).forEach(row => {
-    if (!["naver", "brave", "serpapi", "tavily"].includes(row?.provider)) return;
+    if (!["naver", "brave", "serpapi", "tavily", "exa"].includes(row?.provider)) return;
     const provider = row.provider;
     appendTraceSignalLabel(detail, `${provider} status`, row.outcome);
     appendTraceSignalLabel(detail, `${provider} HTTP`, row.httpStatus);
@@ -3829,7 +4487,8 @@ const renderScoreDeltaDetail = (signal, assistant) => {
     ["dropRatio", signal.dropRatio],
     ["maxDrawdown", signal.maxDrawdown],
     ["expectedDelta", signal.expectedDelta],
-    ["rawScoreDelta", signal.rawScoreDelta]
+    ["rawScoreDelta", signal.rawScoreDelta],
+    ["appliedScoreDrop", signal.appliedScoreDrop]
   ].filter(([, value]) => isSupportedScoreDeltaNumber(value));
   const labelFields = [
     ["clampName", signal.clampName],
@@ -4064,7 +4723,7 @@ function reconcileChatHarmonyRailFromDebugFx(payload = {}, bubble) {
 }
 
 function renderDebugFxTrace(payload, bubble) {
-  if (shouldSuppressMessageDiagnostics(bubble?.parentElement || bubble)) return;
+  if (shouldSuppressMessageDiagnostics(bubble)) return;
   const labels = debugFxLabels(payload);
   promoteLocalLlmDebugFxToHeartbeat(labels);
   const summary = debugFxSummary(payload);
@@ -4074,8 +4733,8 @@ function renderDebugFxTrace(payload, bubble) {
   const boundaryPhase = debugFxBoundaryPhase(phase);
   const code = safeDebugCockpitDetail(signal?.code || "");
   const prefix = [phase === "-" ? "" : phase, code === "-" ? "" : code].filter(Boolean).join("/");
-  const target = bubble?.parentElement || bubble || dom.chatMessages;
-  pruneStaleLocalLlmDebugFxTraces(target, labels);
+  const existing = bubble?.__lastDebugFxTrace;
+  if (existing) pruneStaleLocalLlmDebugFxTraces(existing.parentElement, labels);
   const trace = document.createElement("div");
   trace.className = "message-debug-fx";
   trace.dataset.role = "debug-fx";
@@ -4085,7 +4744,9 @@ function renderDebugFxTrace(payload, bubble) {
   trace.textContent = prefix ? `Debug FX ${prefix}: ${summary}` : `Debug FX: ${summary}`;
   trace.setAttribute("aria-label", `Debug FX: ${summary}`);
   markChatDiagnosticNode(trace);
-  target?.appendChild(trace);
+  const applied = showTurnDiagnostic(bubble, boundaryPhase === "final" ? "debug-final" : "debug-live", trace);
+  if (applied) bubble.__lastDebugFxTrace = applied;
+  return applied;
 }
 
 function handleDebugFxSignal(payload = {}) {
@@ -4156,12 +4817,40 @@ function evidenceMarker(item) {
   return safeDebugCockpitDetail(evidenceValue(item, ["marker", "citation", "citationMarker", "citation_marker"]));
 }
 
-function citedEvidenceMarkersFromText(text) {
+function citedEvidenceMarkersFromText(text, evidence = []) {
   const markers = new Set();
-  String(text || "").replace(/\[([A-Z]\d+)]/gi, (_, marker) => {
-    markers.add(String(marker || "").toUpperCase());
-    return "";
-  });
+  const source = String(text || "");
+  const collect = (value) => {
+    for (const match of value.matchAll(/\[([A-Z]\d+)]/gi)) markers.add(match[1].toUpperCase());
+  };
+  if (!/\[[A-Z]\d+]/i.test(source)) return markers;
+  if (source.length <= 200000 && typeof window !== "undefined" && window.marked?.lexer) {
+    const sourcesByMarker = new Map(evidence.map((item) => [evidenceMarker(item).toUpperCase(), evidenceUrl(item)]));
+    const scan = (part) => {
+      if (part.type === "link") {
+        const linkedMarker = part.text.match(/^[A-Z]\d+$/i)?.[0].toUpperCase();
+        if (linkedMarker && sourcesByMarker.get(linkedMarker) === part.href) markers.add(linkedMarker);
+        return;
+      }
+      if (["code", "codespan", "image", "html", "escape", "def"].includes(part.type)) return;
+      if (part.tokens) part.tokens.forEach(scan);
+      else if (part.items) part.items.forEach(scan);
+      else if (part.type === "table") {
+        for (const cell of [...part.header, ...part.rows.flat()]) cell.tokens.forEach(scan);
+      } else if (part.type === "text" && typeof part.text === "string") collect(part.text);
+    };
+    try {
+      for (const part of window.marked.lexer(source, { gfm: true })) {
+        if (part.type === "heading" && /^sources$/i.test(part.text.trim())) break;
+        scan(part);
+      }
+      return markers;
+    } catch {
+      markers.clear();
+    }
+  }
+  // Without a lexer, only count unambiguous prose.
+  if (!/[`~<]|\]\s*[([]|^\s*#{1,6}\s+sources\s*$/im.test(source)) collect(source);
   return markers;
 }
 
@@ -4193,7 +4882,7 @@ function prioritizedEvidenceItems(items, context = {}) {
   const answerText = context.answerText || context.text || "";
   const citedMarkers = context.citedMarkers instanceof Set
     ? context.citedMarkers
-    : citedEvidenceMarkersFromText(answerText);
+    : citedEvidenceMarkersFromText(answerText, items);
   const ranked = items
     .map((item, index) => ({
       item,
@@ -4223,7 +4912,7 @@ function evidenceCitationState(items, context = {}) {
   if (!markerItems.length) return "";
   const citedMarkers = context.citedMarkers instanceof Set
     ? context.citedMarkers
-    : citedEvidenceMarkersFromText(context.answerText || context.text || "");
+    : citedEvidenceMarkersFromText(context.answerText || context.text || "", items);
   const citedEvidenceCount = markerItems.filter((marker) => citedMarkers.has(marker)).length;
   if (citedEvidenceCount === 0) return "searched-but-uncited";
   if (citedEvidenceCount < markerItems.length) return "partially-cited";
@@ -4233,7 +4922,8 @@ function evidenceCitationState(items, context = {}) {
 function presentEvidenceQuality({
   citationState = "",
   evidenceCount = 0,
-  externalUnavailable = false
+  externalUnavailable = false,
+  emptyBadgeLabel = ""
 } = {}) {
   const count = Math.max(0, Number(evidenceCount) || 0);
   const citation = String(citationState || "");
@@ -4241,8 +4931,8 @@ function presentEvidenceQuality({
   if (citation === "cited") {
     return {
       code: "citation-backed",
-      visibleLabel: "인용 확인됨",
-      accessibleLabel: "근거 품질: 인용 확인됨",
+      visibleLabel: "본문 인용 연결",
+      accessibleLabel: "근거 상태: 본문 인용 연결",
       tone: "ok",
       evidenceCount: count,
       detail: "",
@@ -4282,10 +4972,22 @@ function presentEvidenceQuality({
       sourceBasis: "pipeline.disabledReason"
     };
   }
+  if (count === 0) {
+    const label = String(emptyBadgeLabel || "").trim() || "대화 맥락/일반 답변";
+    return {
+      code: "not-observed",
+      visibleLabel: label,
+      accessibleLabel: `근거 상태: ${label}`,
+      tone: "neutral",
+      evidenceCount: 0,
+      detail: "",
+      sourceBasis: "no-authoritative-mapping"
+    };
+  }
   return {
     code: "not-observed",
-    visibleLabel: "근거 상태 관측 안 됨",
-    accessibleLabel: "근거 품질: 근거 상태 관측 안 됨",
+    visibleLabel: "근거 연결 미확인",
+    accessibleLabel: "근거 품질: 근거 연결 미확인",
     tone: "neutral",
     evidenceCount: count,
     detail: "",
@@ -4583,6 +5285,9 @@ function evidenceTitle(item, index) {
   const host = evidenceHost(item);
   const marker = evidenceMarker(item);
   const label = evidenceValue(item, ["title", "source", "provider", "name", "label"]);
+  if (/^\[WEB:[^\]\r\n]+\|CRED:[^\]\r\n]+\]/i.test(label)) {
+    return safeDebugCockpitDetail(window.ChatEvidenceGraph?.sourceLabel?.(item) || host || marker || `Evidence #${index + 1}`);
+  }
   if (marker && host && (!label || /^https?:\/\//i.test(String(label).trim()))) {
     return `${marker} ${host}`;
   }
@@ -4636,43 +5341,408 @@ function isRenderableEvidenceItem(item) {
   return hasUsefulEvidenceLabel(item) || isEmptyEvidenceMetadata(item);
 }
 
+function projectExecutionTraceForEvidence(trace) {
+  if (!trace || typeof trace !== "object" || Array.isArray(trace)) return null;
+  const sourceFacts = trace.facts && typeof trace.facts === "object" && !Array.isArray(trace.facts)
+    ? trace.facts
+    : {};
+  const facts = {};
+  [
+    "answer.mode",
+    "observedModel",
+    "prompt.webCount",
+    "prompt.citableEvidenceCount",
+    "finalAnswer.publicEvidenceCount",
+    "finalAnswer.releaseStatus",
+    "finalAnswer.releaseReason",
+    "finalAnswer.evidenceReleaseState",
+    "finalAnswer.presentationReason",
+    "finalAnswer.verificationStatus",
+    "finalAnswer.presentationHeld",
+    "rag.evidence.promotion.disabledReason",
+    "factVerifier.terminalReason",
+    "factVerifier.terminalStage",
+    "factVerifier.meta.status"
+  ].forEach((key) => {
+    if (!Object.prototype.hasOwnProperty.call(sourceFacts, key)) return;
+    const value = sourceFacts[key];
+    if (!["string", "number", "boolean"].includes(typeof value)) return;
+    if (typeof value === "number" && !Number.isFinite(value)) return;
+    facts[key] = value;
+  });
+  const searches = Array.isArray(trace.searches)
+    ? trace.searches.slice(0, 12).map((row) => {
+        if (!row || typeof row !== "object" || Array.isArray(row)) return null;
+        const projected = {};
+        [
+          "provider",
+          "outcome",
+          "returnedCount",
+          "afterFilterCount",
+          "resultCount",
+          "contributionCount",
+          "clientAttemptObserved",
+          "providerReceiptObserved",
+          "cacheHit"
+        ]
+          .forEach((key) => {
+            if (!Object.prototype.hasOwnProperty.call(row, key)) return;
+            const value = row[key];
+            if (!["string", "number", "boolean"].includes(typeof value)) return;
+            if (typeof value === "number" && !Number.isFinite(value)) return;
+            projected[key] = value;
+          });
+        return Object.keys(projected).length ? projected : null;
+      }).filter(Boolean)
+    : [];
+  return { facts, searches };
+}
+
+function evidenceTraceFacts(context = {}) {
+  const direct = context.executionTraceFacts && typeof context.executionTraceFacts === "object"
+    && !Array.isArray(context.executionTraceFacts)
+    ? context.executionTraceFacts
+    : null;
+  if (direct) return direct;
+  const trace = context.executionTrace && typeof context.executionTrace === "object"
+    && !Array.isArray(context.executionTrace)
+    ? context.executionTrace
+    : {};
+  return trace.facts && typeof trace.facts === "object" && !Array.isArray(trace.facts) ? trace.facts : {};
+}
+
+function boundedEvidenceCount(value) {
+  const count = Number(value);
+  return Number.isFinite(count) && count >= 0 && count <= 1000000 ? count : null;
+}
+
+function hasPositiveEvidenceCount(...values) {
+  return values.some((value) => {
+    const count = boundedEvidenceCount(value);
+    return count !== null && count > 0;
+  });
+}
+
+function successfulRetrievalCount(row) {
+  const filtered = boundedEvidenceCount(row?.afterFilterCount ?? row?.keptCount);
+  if (filtered !== null) return filtered;
+  for (const value of [row?.returnedCount, row?.resultCount, row?.contributionCount]) {
+    const count = boundedEvidenceCount(value);
+    if (count !== null) return count;
+  }
+  return null;
+}
+
+function evidenceRetrievalRows(context = {}) {
+  const pipeline = context.pipeline && typeof context.pipeline === "object" ? context.pipeline : {};
+  const trace = context.executionTrace && typeof context.executionTrace === "object"
+    && !Array.isArray(context.executionTrace)
+    ? context.executionTrace
+    : {};
+  return {
+    vectors: Array.isArray(pipeline.vectorRetrievals) ? pipeline.vectorRetrievals : [],
+    providers: [
+      ...(Array.isArray(pipeline.agentWebSearch?.providers) ? pipeline.agentWebSearch.providers : []),
+      ...(Array.isArray(trace.searches) ? trace.searches : [])
+    ]
+  };
+}
+
+function sameTurnEvidenceRailInput(evidence, context = {}) {
+  const normalized = context.executionTrace || context.pipeline ? context : { pipeline: context };
+  if (Array.isArray(evidence)) {
+    return evidence.length > 0
+      ? { render: true, evidence, receipt: "positive", diagnosticOnly: false }
+      : { render: true, evidence, receipt: "explicit-empty", diagnosticOnly: true };
+  }
+  const facts = evidenceTraceFacts(normalized);
+  const publicZero = boundedEvidenceCount(facts["finalAnswer.publicEvidenceCount"]) === 0;
+  const claimPassIncomplete = publicZero
+    && String(facts["finalAnswer.verificationStatus"] || "").toLowerCase() === "pass";
+  if (webRetrievalReturnedHits(normalized) && (claimPassIncomplete || finalVerificationIncompleteWithZeroPublicCitations(facts))) {
+    return { render: true, evidence: [], receipt: "omitted-terminal-zero", diagnosticOnly: true };
+  }
+  return { render: false, evidence, receipt: "omitted", diagnosticOnly: false };
+}
+
+function rememberAssistantStreamText(bubble, text, options = {}) {
+  const chunk = String(text || "");
+  if (!bubble || !chunk) return;
+  const prior = assistantStreamTextBuffers.get(bubble) || "";
+  let next;
+  if (options && options.delta === true) {
+    next = prior + chunk;
+  } else if (chunk.startsWith(prior)) next = chunk;
+  else if (prior.startsWith(chunk)) next = prior;
+  else {
+    let overlap = Math.min(prior.length, chunk.length);
+    while (overlap > 0 && !chunk.startsWith(prior.slice(-overlap))) overlap -= 1;
+    next = prior + chunk.slice(overlap);
+  }
+  assistantStreamTextBuffers.set(bubble, next.slice(-200000));
+}
+
+function cancelScheduledStreamRender(bubble) {
+  if (!bubble) return;
+  const frameId = pendingStreamRenderFrames.get(bubble);
+  if (frameId != null && typeof globalThis.cancelAnimationFrame === "function") {
+    globalThis.cancelAnimationFrame(frameId);
+  }
+  pendingStreamRenderFrames.delete(bubble);
+}
+
+function recordClientStreamMetric(bubble, patch = {}) {
+  const startedAt = Number(bubble?.dataset?.streamStartedAt);
+  const elapsedMs = Number.isFinite(startedAt) ? Math.max(0, Math.round(nowMs() - startedAt)) : null;
+  if (patch.firstRender && elapsedMs != null && bubble?.dataset && bubble.dataset.firstTokenRenderedMs == null) {
+    bubble.dataset.firstTokenRenderedMs = String(elapsedMs);
+  }
+  const metrics = Object.assign({
+    firstSseMs: bubble?.dataset?.streamSseStartMs != null ? Number(bubble.dataset.streamSseStartMs) : null,
+    firstTokenRenderedMs: bubble?.dataset?.firstTokenRenderedMs != null ? Number(bubble.dataset.firstTokenRenderedMs) : null,
+    firstAnswerMs: bubble?.dataset?.streamFirstAnswerMs != null ? Number(bubble.dataset.streamFirstAnswerMs) : null,
+    chunkCount: patch.chunkCount ?? assistantStreamRenderState.get(bubble)?.chunkCount ?? 0,
+    totalStreamMs: patch.total ? elapsedMs : (globalThis.__awxLastStreamMetrics?.totalStreamMs ?? null)
+  }, patch.total && elapsedMs != null ? { totalStreamMs: elapsedMs } : {});
+  try {
+    globalThis.__awxLastStreamMetrics = metrics;
+  } catch { /* Non-writable global in tests stays safe. */ }
+}
+
+function flushScheduledStreamRender(bubble) {
+  pendingStreamRenderFrames.delete(bubble);
+  if (!bubble || isAssistantStreamStopped(bubble) || bubble?.dataset?.waitStopped === "true") return;
+  const stateEntry = assistantStreamRenderState.get(bubble) || { renderedLen: 0, chunkCount: 0 };
+  const accumulated = assistantStreamTextBuffers.get(bubble) || "";
+  if (!accumulated || accumulated.length <= stateEntry.renderedLen) return;
+  const deltaSlice = accumulated.slice(stateEntry.renderedLen);
+  const renderer = window.ChatAnswerRenderer;
+  const canRenderMarkdown = typeof renderer?.renderStreaming === "function"
+    && typeof bubble.querySelector === "function"
+    && typeof document?.createElement === "function"
+    && typeof bubble.appendChild === "function";
+  if (canRenderMarkdown) {
+    let liveBody = bubble.querySelector(":scope > [data-stream-live-body]");
+    if (!liveBody) {
+      liveBody = document.createElement("div");
+      liveBody.dataset.streamLiveBody = "true";
+      const railAnchor = typeof latestEvidenceRail === "function" ? latestEvidenceRail(bubble) : null;
+      if (railAnchor && railAnchor.parentElement === bubble && typeof bubble.insertBefore === "function") {
+        bubble.insertBefore(liveBody, railAnchor);
+      } else {
+        bubble.appendChild(liveBody);
+      }
+    }
+    renderer.renderStreaming(liveBody, accumulated);
+    markAssistantAnswerReady(bubble, accumulated);
+  } else {
+    appendTextWithBreaks(bubble, deltaSlice);
+  }
+  stateEntry.renderedLen = accumulated.length;
+  assistantStreamRenderState.set(bubble, stateEntry);
+  recordClientStreamMetric(bubble, { firstRender: true });
+  scrollChatToBottom(false, { stream: true });
+  refreshEvidenceRailFromAnswerText(bubble, {
+    answerMode: "streamed",
+    model: state.responseModelUsed || dom.modelSelect?.value || "-"
+  });
+}
+
+function scheduleStreamRender(bubble) {
+  if (!bubble || isAssistantStreamStopped(bubble)) return;
+  if (typeof globalThis.requestAnimationFrame === "function" && typeof bubble.querySelector === "function") {
+    if (pendingStreamRenderFrames.has(bubble)) return;
+    const frameId = globalThis.requestAnimationFrame(() => flushScheduledStreamRender(bubble));
+    pendingStreamRenderFrames.set(bubble, frameId);
+  } else {
+    flushScheduledStreamRender(bubble);
+  }
+}
+
+function clearAssistantStreamTextBuffer(bubble) {
+  if (typeof cancelScheduledStreamRender === "function") cancelScheduledStreamRender(bubble);
+  if (bubble) {
+    assistantStreamTextBuffers.delete(bubble);
+    if (typeof assistantStreamRenderState !== "undefined") assistantStreamRenderState.delete(bubble);
+  }
+}
+
+function authoritativeFinalAnswerText(payload, bubble) {
+  const terminal = stripAssistantReasoningBlocks(typeof payload?.data === "string" ? payload.data : "");
+  if (terminal) return { text: terminal, source: "terminal" };
+  const buffered = stripAssistantReasoningBlocks(assistantStreamTextBuffers.get(bubble) || "");
+  if (buffered) return { text: buffered, source: "filtered-stream-buffer" };
+  return { text: "", source: "missing" };
+}
+
+function allExecutedRetrievalsZero(context = {}) {
+  const facts = evidenceTraceFacts(context);
+  const pipeline = context.pipeline && typeof context.pipeline === "object" ? context.pipeline : {};
+  if (webRetrievalReturnedHits(context)
+    || hasPositiveEvidenceCount(facts["prompt.webCount"], facts["prompt.citableEvidenceCount"], pipeline.webCount, pipeline.vectorCount)) {
+    return false;
+  }
+  const rows = evidenceRetrievalRows(context);
+  const executed = [];
+  rows.vectors.forEach((row) => {
+    const outcome = String(row?.outcome || "").toUpperCase();
+    if (!outcome || outcome === "NOT_RUN") return;
+    executed.push({ kind: "vector", outcome, row });
+  });
+  rows.providers.forEach((row) => {
+    const outcome = String(row?.outcome || "").toUpperCase();
+    if (!outcome || outcome === "SKIPPED") return;
+    executed.push({ kind: "web", outcome, row });
+  });
+  if (!executed.length) return false;
+  return executed.every(({ kind, outcome, row }) => {
+    const successCount = successfulRetrievalCount(row);
+    if (successCount !== null && successCount > 0) return false;
+    return kind === "vector"
+      ? outcome === "ZERO" || outcome === "FILTER_ZERO"
+      : outcome === "TRUE_ZERO" || outcome === "FILTER_ZERO";
+  });
+}
+
+function webRetrievalReturnedHits(context = {}) {
+  const facts = evidenceTraceFacts(context);
+  const pipeline = context.pipeline && typeof context.pipeline === "object" ? context.pipeline : {};
+  if (hasPositiveEvidenceCount(facts["prompt.webCount"], pipeline.webCount, facts["prompt.citableEvidenceCount"])) {
+    return true;
+  }
+  return evidenceRetrievalRows(context).providers.some((row) => {
+    const provider = String(row?.provider || "").trim();
+    if (!provider) return false;
+    const outcome = String(row?.outcome || "").trim().toUpperCase();
+    if (outcome === "OK") {
+      return (successfulRetrievalCount(row) ?? 0) > 0;
+    }
+    if (!outcome && row?.clientAttemptObserved === true && row?.providerReceiptObserved === true && row?.cacheHit !== true) {
+      const afterFilter = boundedEvidenceCount(row?.afterFilterCount ?? row?.keptCount);
+      return afterFilter !== null && afterFilter > 0;
+    }
+    return false;
+  });
+}
+
+function finalVerificationIncompleteWithZeroPublicCitations(facts) {
+  const publicEvidenceCount = boundedEvidenceCount(facts["finalAnswer.publicEvidenceCount"]);
+  if (publicEvidenceCount !== 0) return false;
+  const verificationStatus = String(facts["finalAnswer.verificationStatus"] || "").toLowerCase();
+  const releaseStatus = String(facts["finalAnswer.releaseStatus"] || "").toUpperCase();
+  const releaseReason = String(facts["finalAnswer.releaseReason"] || "").toLowerCase();
+  const terminalReason = String(facts["factVerifier.terminalReason"] || "").toLowerCase();
+  const metaStatus = String(facts["factVerifier.meta.status"] || "").toUpperCase();
+  return verificationStatus === "insufficient"
+    || verificationStatus === "partial"
+    || releaseStatus === "UNVERIFIED"
+    || releaseStatus === "HOLD"
+    || releaseReason.startsWith("verification_insufficient")
+    || terminalReason === "insufficient"
+    || metaStatus === "INSUFFICIENT";
+}
+
 function emptyEvidenceState(context = {}) {
+  const facts = evidenceTraceFacts(context);
+  const model = String(context.model || context.modelUsed || context.model_used || facts.observedModel || "").toLowerCase();
   const mode =
     normalizedAnswerMode(context.answerMode || context.answer_mode || context.mode) ||
-    finalAnswerMode({}, context.model || context.modelUsed || context.model_used);
-  const model = String(context.model || context.modelUsed || context.model_used || "").toLowerCase();
+    normalizedAnswerMode(facts["answer.mode"]) ||
+    finalAnswerMode({}, model);
+  const retrievedZero = allExecutedRetrievalsZero(context);
   if (String(mode || "").toUpperCase() === "HISTORY_CURRENT_TURN") {
     return {
       context: "current-turn-memory",
-      text: "Current turn memory - no external evidence",
-      label: "current turn memory, no external evidence"
+      badgeLabel: "대화 맥락 답변",
+      text: "현재 대화 맥락으로 답변했습니다 · 외부 검색 근거 없음",
+      label: "대화 맥락 답변, 외부 검색 근거 없음"
     };
   }
   if (String(mode || "").toUpperCase() === "HISTORY_RECENT") {
     return {
       context: "history-fallback",
-      text: "Recent history - no external evidence",
-      label: "recent history fallback, no external evidence"
+      badgeLabel: "최근 대화 기록",
+      text: "최근 대화 기록 기반 · 외부 검색 근거 없음",
+      label: "최근 대화 기록 기반, 외부 검색 근거 없음"
     };
   }
   if (String(mode || "").toUpperCase() === "FALLBACK_LOCAL") {
     return {
       context: "local-fallback",
-      text: "Local fallback - no external evidence",
-      label: "local fallback, no external evidence"
+      badgeLabel: "로컬 안전 응답",
+      text: "로컬 안전 응답 · 외부 검색 근거 없음",
+      label: "로컬 안전 응답, 외부 검색 근거 없음"
     };
   }
   if (model.includes("history:fallback")) {
     return {
       context: "history-fallback",
-      text: "Recent history - no external evidence",
-      label: "recent history fallback, no external evidence"
+      badgeLabel: "최근 대화 기록",
+      text: "최근 대화 기록 기반 · 외부 검색 근거 없음",
+      label: "최근 대화 기록 기반, 외부 검색 근거 없음"
+    };
+  }
+  if (webRetrievalReturnedHits(context)
+    && boundedEvidenceCount(facts["finalAnswer.publicEvidenceCount"]) === 0
+    && String(facts["finalAnswer.verificationStatus"] || "").toLowerCase() === "pass") {
+    return {
+      context: "retrieved-unlinked",
+      badgeLabel: "검색 자료 확보 · 출처 연결 미완료",
+      text: "검색 자료 확보 · 출처 연결 미완료",
+      label: "검색 자료 확보, 출처 연결 미완료"
+    };
+  }
+  if (webRetrievalReturnedHits(context) && finalVerificationIncompleteWithZeroPublicCitations(facts)) {
+    return {
+      context: "retrieved-unverified",
+      badgeLabel: "검색 자료 확보 · 답변 검증 미완료",
+      text: "검색 자료 확보 · 답변 검증 미완료",
+      label: "검색 자료 확보, 답변 검증 미완료"
+    };
+  }
+  if (retrievedZero) {
+    return {
+      context: "no-external-evidence",
+      badgeLabel: "검색 결과 없음",
+      text: "외부 검색 근거 없음",
+      label: "검색 결과 없음, 외부 검색 근거 없음"
+    };
+  }
+  const executedProviders = evidenceRetrievalRows(context).providers.filter((row) => {
+    const outcome = String(row?.outcome || "").trim().toUpperCase();
+    return outcome && outcome !== "SKIPPED";
+  });
+  if (executedProviders.some((row) => {
+    const outcome = String(row?.outcome || "").trim().toUpperCase();
+    return outcome === "AUTH_OR_CONFIG" || outcome === "RATE_LIMIT";
+  })) {
+    return {
+      context: "search-restricted",
+      badgeLabel: "검색 제한·설정 확인",
+      text: "외부 검색 제한 또는 설정 문제로 근거를 확인하지 못했습니다",
+      label: "검색 제한 또는 설정 확인 필요, 외부 검색 근거 없음"
+    };
+  }
+  const searchIncomplete = executedProviders.some((row) => {
+    const outcome = String(row?.outcome || "").trim().toUpperCase();
+    return outcome === "TIMEOUT_OR_BUDGET" || outcome === "PROVIDER_ERROR" || outcome === "PARSE_ERROR";
+  }) || (!webRetrievalReturnedHits(context) && (
+    facts["chat.search.light.requested"] === true
+    || String(facts["finalAnswer.releaseReason"] || "") === "unresolved_identity_clarification_required"
+  ));
+  if (searchIncomplete) {
+    return {
+      context: "search-incomplete",
+      badgeLabel: "검색 확인 미완료",
+      text: "검색 확인이 완료되지 않았습니다 · 외부 검색 근거 없음",
+      label: "검색 확인 미완료, 외부 검색 근거 없음"
     };
   }
   return {
     context: "no-external-evidence",
-    text: "No external evidence",
-    label: "no external evidence"
+    badgeLabel: "대화 맥락/일반 답변",
+    text: "외부 검색 근거 없음",
+    label: "대화 맥락 또는 일반 답변, 외부 검색 근거 없음"
   };
 }
 
@@ -4702,6 +5772,13 @@ function mountEvidenceRail(holder, target, items) {
   if (existingRail && existingCount > 0 && items.length === 0 && holder.dataset.explicitEmpty !== "true") {
     return existingRail;
   }
+  if (existingRail
+    && existingRail.dataset?.signature === holder.dataset?.signature
+    && (existingRail.dataset?.citationState || "") === (holder.dataset?.citationState || "")
+    && (existingRail.dataset?.evidenceQuality || "") === (holder.dataset?.evidenceQuality || "")
+    && existingRail.getAttribute?.("aria-label") === holder.getAttribute?.("aria-label")) {
+    return existingRail;
+  }
   if (existingRail) {
     existingRail.replaceWith(holder);
     scrollChatToLatestAssistant();
@@ -4716,13 +5793,17 @@ function renderEvidenceRail(evidence, target, context = {}) {
   if (shouldSuppressMessageDiagnostics(target)) return null;
   // An explicit [] revokes evidence; an omitted field may reuse only this answer's cache.
   const explicitEvidence = Array.isArray(evidence);
+  const diagnosticOnly = context.diagnosticOnly === true;
   const incomingItems = Array.isArray(evidence) ? evidence : [];
-  const cachedSourceItems = !explicitEvidence && Array.isArray(target?.__awxEvidenceRailItems)
+  const cachedSourceItems = !explicitEvidence && !diagnosticOnly && Array.isArray(target?.__awxEvidenceRailItems)
     ? target.__awxEvidenceRailItems
-    : !explicitEvidence && state.latestEvidenceRailOwner === target && Array.isArray(state.latestEvidenceRailItems)
+    : !explicitEvidence && !diagnosticOnly && state.latestEvidenceRailOwner === target && Array.isArray(state.latestEvidenceRailItems)
       ? state.latestEvidenceRailItems
     : [];
   const items = explicitEvidence ? incomingItems : cachedSourceItems;
+  if (!(context.citedMarkers instanceof Set)) {
+    context = { ...context, citedMarkers: citedEvidenceMarkersFromText(context.answerText || context.text || "", items) };
+  }
   const renderableItems = prioritizedEvidenceItems(
     items.filter((item) => isRenderableEvidenceItem(item)),
     context
@@ -4738,7 +5819,8 @@ function renderEvidenceRail(evidence, target, context = {}) {
   const evidenceQuality = presentEvidenceQuality({
     citationState,
     evidenceCount: renderableItems.length,
-    externalUnavailable: hasExplicitExternalUnavailable(pipeline)
+    externalUnavailable: hasExplicitExternalUnavailable(pipeline),
+    emptyBadgeLabel: emptyState?.badgeLabel || ""
   });
   recordChatTransitionDebug({
     kind: "evidence",
@@ -4773,6 +5855,8 @@ function renderEvidenceRail(evidence, target, context = {}) {
   holder.className = "evidence-rail";
   holder.dataset.role = "evidence";
   if (explicitEvidence && incomingItems.length === 0) holder.dataset.explicitEmpty = "true";
+  holder.dataset.evidenceReceipt = context.evidenceReceipt
+    || (explicitEvidence ? (incomingItems.length ? "positive" : "explicit-empty") : "omitted");
   holder.dataset.count = String(renderableItems.length);
   holder.dataset.evidenceQuality = evidenceQuality.code;
   if (items.length !== renderableItems.length) holder.dataset.sourceCount = String(items.length);
@@ -4790,12 +5874,12 @@ function renderEvidenceRail(evidence, target, context = {}) {
   holder.setAttribute(
     "aria-label",
     emptyState
-      ? `Evidence: ${renderableItems.length} item${renderableItems.length === 1 ? "" : "s"} (${emptyState.label})`
+      ? `근거 ${renderableItems.length}건 (${emptyState.label})`
       : `Evidence: ${renderableItems.length} item${renderableItems.length === 1 ? "" : "s"}${citationLabel ? ` (${citationLabel})` : ""}`
   );
 
   const heading = document.createElement("strong");
-  heading.textContent = renderableItems.length === 0 ? `Evidence ${renderableItems.length}:` : `Evidence ${renderableItems.length}`;
+  heading.textContent = renderableItems.length === 0 ? `근거 ${renderableItems.length}` : `Evidence ${renderableItems.length}`;
   holder.appendChild(heading);
   appendEvidenceQualityBadge(holder, evidenceQuality);
 
@@ -4819,9 +5903,7 @@ function renderEvidenceRail(evidence, target, context = {}) {
     const title = evidenceTitle(item, index);
     const host = evidenceHost(item);
     const rawSource = evidenceValue(item, ["source", "provider", "type", "kind"]);
-    const meta = safeDebugCockpitDetail(
-      host ? `source:${host}` : rawSource && rawSource !== title ? `source:${rawSource}` : "source:local"
-    );
+    const meta = safeDebugCockpitDetail(host || (rawSource && rawSource !== title ? rawSource : "로컬 자료"));
     const rawSnippet = evidenceSnippet(item);
     const snippet = isPlaceholderEvidenceText(rawSnippet) ? "" : rawSnippet;
     const summary = [title, meta, snippet].filter(Boolean).join(" - ");
@@ -4847,6 +5929,16 @@ function renderEvidenceRail(evidence, target, context = {}) {
     const metaNode = document.createElement("small");
     metaNode.textContent = meta;
     card.appendChild(metaNode);
+    const classification = window.ChatEvidenceGraph?.sourceClassification?.(item);
+    if (classification) {
+      const detail = document.createElement("details");
+      const toggle = document.createElement("summary");
+      toggle.textContent = "분류 상세";
+      const value = document.createElement("span");
+      value.textContent = classification;
+      detail.append(toggle, value);
+      card.appendChild(detail);
+    }
     if (snippet) {
       const snippetNode = document.createElement("em");
       snippetNode.textContent = snippet;
@@ -4872,19 +5964,27 @@ function renderEvidenceRail(evidence, target, context = {}) {
   return mountEvidenceRail(holder, target, renderableItems);
 }
 
-function refreshEvidenceRailFromAnswerText(target, text, context = {}) {
-  const answerText = String(text || "");
+function streamedAssistantAnswerText(target) {
+  // Streaming writes text nodes and line breaks alongside the evidence rail.
+  return Array.from(target?.childNodes || [], node =>
+    node.nodeType === 3 ? node.textContent : node.nodeName === "BR" ? "\n" : ""
+  ).join("");
+}
+
+function refreshEvidenceRailFromAnswerText(target, context = {}) {
   const items = Array.isArray(target?.__awxEvidenceRailItems) ? target.__awxEvidenceRailItems
     : state.latestEvidenceRailOwner === target ? state.latestEvidenceRailItems : [];
-  if (!answerText.trim() || !Array.isArray(items) || !items.length) {
-    return null;
-  }
+  if (!Array.isArray(items) || !items.length) return null;
+  const answerText = streamedAssistantAnswerText(target);
+  if (!answerText.trim()) return null;
+  const citedMarkers = citedEvidenceMarkersFromText(answerText, items);
   const hasReferencedEvidence = items
     .some((item) => Number.isFinite(evidenceAnswerTextIndex(item, answerText)));
-  if (!hasReferencedEvidence) return null;
+  if (!citedMarkers.size && !hasReferencedEvidence) return null;
   return renderEvidenceRail(undefined, target, {
     ...context,
-    answerText
+    answerText,
+    citedMarkers
   });
 }
 
@@ -6024,28 +7124,62 @@ function renderLiveDebugHeartbeat(partial = {}) {
 }
 
 let debugHeartbeatAccessBlocked = false;
+let debugHeartbeatInFlight = null;
+
+function publicHeartbeatDetail(data, fallbackReason = 'limited') {
+  const band = data?.statusBand === 'OK' ? 'OK' : 'WARN';
+  const lane = Array.isArray(data?.optionalLanes)
+    ? data.optionalLanes.find(item => item?.lane === 'agentDbContext')
+    : null;
+  const reason = safeDebugCockpitDetail(
+    data?.reasonCode || lane?.reason || fallbackReason
+  );
+  const coreState = band === 'OK' ? 'OK' : 'WARN';
+  return {
+    status: band,
+    detail: `live:${coreState} core:${coreState} ui:OK model:SUPPORTING answer:SUPPORTING proof:SUPPORTING external:SUPPORTING reason:${reason}`
+  };
+}
+
 async function refreshDebugHeartbeat() {
-  if (!dom.debugHeartbeatBar || debugHeartbeatAccessBlocked) return;
-  try {
-    let data;
+  const hasAdminHeartbeat = Boolean(dom.debugHeartbeatBar);
+  const hasPublicRail = Boolean(dom.healthStatus);
+  if ((!hasAdminHeartbeat && !hasPublicRail) || debugHeartbeatAccessBlocked) return;
+  if (debugHeartbeatInFlight) return debugHeartbeatInFlight;
+  let run;
+  run = (async () => {
     try {
-      data = await readHeartbeatJson(CHAT_UI_HEARTBEAT_API, "chat_ui_heartbeat_unavailable");
+      let data;
+      try {
+        data = await readHeartbeatJson(CHAT_UI_HEARTBEAT_API, "chat_ui_heartbeat_unavailable");
+      } catch (error) {
+        if (!hasAdminHeartbeat || [401, 403, 429].includes(error?.status)) throw error;
+        data = await readPipelineHealthJson();
+      }
+      if (!hasAdminHeartbeat) {
+        const mapped = publicHeartbeatDetail(data, "public_heartbeat_limited");
+        setServerStatusRailHealth(mapped.status, mapped.detail);
+        return;
+      }
+      // The public heartbeat is a limited projection, never full pipeline proof.
+      if (data.statusBand) {
+        const lane = Array.isArray(data.optionalLanes) ? data.optionalLanes.find(item => item?.lane === 'agentDbContext') : null;
+        const limited = new Error(lane?.reason === 'agent_db_context_disabled'
+          ? 'pipeline_health_disabled_core_only' : 'pipeline_health_core_only');
+        limited.coreStatus = data.statusBand;
+        throw limited;
+      }
+      renderDebugHeartbeat(data);
     } catch (error) {
-      if ([401, 403, 429].includes(error?.status)) throw error;
-      data = await readPipelineHealthJson();
-    }
-    // The public heartbeat is a limited projection, never full pipeline proof.
-    if (data.statusBand) {
-      const lane = Array.isArray(data.optionalLanes) ? data.optionalLanes.find(item => item?.lane === 'agentDbContext') : null;
-      const limited = new Error(lane?.reason === 'agent_db_context_disabled'
-        ? 'pipeline_health_disabled_core_only' : 'pipeline_health_core_only');
-      limited.coreStatus = data.statusBand;
-      throw limited;
-    }
-    renderDebugHeartbeat(data);
-  } catch (error) {
-    if ([401, 403, 429].includes(error?.status)) debugHeartbeatAccessBlocked = true;
-    const heartbeatReason = safeDebugCockpitDetail(error?.message || "pipeline_health_unavailable");
+      if ([401, 403, 429].includes(error?.status)) debugHeartbeatAccessBlocked = true;
+      const heartbeatReason = safeDebugCockpitDetail(error?.message || "pipeline_health_unavailable");
+      if (!hasAdminHeartbeat) {
+        setServerStatusRailHealth(
+          'WARN',
+          `live:WARN core:WARN model:UNKNOWN answer:WARN proof:UNKNOWN external:UNKNOWN reason:${heartbeatReason}`
+        );
+        return;
+      }
     if (heartbeatReason === "pipeline_health_unavailable") setDebugHeartbeatSummary('WARN', 'pipeline_health_unavailable');
     else setDebugHeartbeatSummary('WARN', error?.coreStatus ? `limited_core_status:${error.coreStatus}; ${heartbeatReason}` : heartbeatReason);
     setDebugHeartbeatField('external', 'WARN', heartbeatReason);
@@ -6086,7 +7220,12 @@ async function refreshDebugHeartbeat() {
     setDebugFlowStep('action', 'WARN', 'Action', 'WAIT', 'next_proof_unknown');
     const recoveryDetail = localLlmRecoveryDetail(lastLocalLlmRecovery);
     if (recoveryDetail) setDebugHeartbeatField('model', 'WARN', `${recoveryDetail} (최근 확인 상태)`);
+  } finally {
+    if (debugHeartbeatInFlight === run) debugHeartbeatInFlight = null;
   }
+  })();
+  debugHeartbeatInFlight = run;
+  return run;
 }
 
 async function readHeartbeatJson(path, nonJsonReason, options = {}) {
@@ -6133,30 +7272,9 @@ async function readPipelineHealthJson() {
   });
 }
 
-function latestPlanModeDiagnostic(target, route) {
-  const children = Array.from(target?.children || []);
-  const anchor = latestMessageDiagnosticAnchor(target);
-  const anchorIndex = anchor?.parentElement === target ? children.indexOf(anchor) : -1;
-  const startIndex = anchorIndex >= 0 ? anchorIndex + 1 : 0;
-  for (let i = children.length - 1; i >= startIndex; i -= 1) {
-    const node = children[i];
-    if (node?.matches?.('.message-debug-fx.plan-mode-diagnostic[data-role="plan-mode"]')
-      && node.dataset.planRoute === route) {
-      return node;
-    }
-  }
-  return null;
-}
-
-function renderPlanModeCard(meta = {}, target = dom.chatMessages) {
+function renderPlanModeCard(meta = {}, target) {
   if (shouldSuppressMessageDiagnostics(target)) return null;
   const route = safeDebugCockpitDetail(meta.route || meta.planId || "plan");
-  const existing = latestPlanModeDiagnostic(target, route);
-  if (existing) {
-    existing.textContent = `Plan route: ${route}`;
-    existing.setAttribute("aria-label", `Plan route: ${route}`);
-    return existing;
-  }
   const card = document.createElement("div");
   card.className = "message-debug-fx plan-mode-diagnostic";
   card.dataset.role = "plan-mode";
@@ -6164,57 +7282,26 @@ function renderPlanModeCard(meta = {}, target = dom.chatMessages) {
   card.textContent = `Plan route: ${route}`;
   card.setAttribute("aria-label", `Plan route: ${route}`);
   markChatDiagnosticNode(card);
-  target?.appendChild(card);
-  return card;
+  return showTurnDiagnostic(target, "plan-mode", card);
 }
 
 function isMessageDiagnosticAnchor(target) {
   return Boolean(target?.classList?.contains("message") || target?.dataset?.speaker);
 }
 
-function insertAfterMessageAnchor(anchor, node) {
-  const parent = anchor?.parentElement;
-  if (!parent || !node) return false;
-  if (typeof anchor.after === "function") {
-    anchor.after(node);
-    return true;
-  }
-  if (Array.isArray(parent.children)) {
-    const existingIndex = parent.children.indexOf(node);
-    if (existingIndex >= 0) parent.children.splice(existingIndex, 1);
-    const anchorIndex = parent.children.indexOf(anchor);
-    if (anchorIndex >= 0) {
-      node.parentElement = parent;
-      parent.children.splice(anchorIndex + 1, 0, node);
-      parent.children.forEach((child, index) => {
-        child.nextElementSibling = parent.children[index + 1] || null;
-      });
-      return true;
-    }
-  }
-  parent.appendChild(node);
-  return true;
-}
-
 function renderTransformerCoreRail(target, blocks = [], meta = {}) {
-  if (!target) return null;
-  if (shouldSuppressMessageDiagnostics(target)) return null;
-  const anchor = isMessageDiagnosticAnchor(target) ? target : null;
-  const container = anchor?.parentElement || target;
-  let holder = anchor ? anchor.__transformerCoreRail : target.querySelector?.('[data-role="transformer-core-rail"]');
-  if (holder && anchor && holder.parentElement !== container) holder = null;
+  if (!window.AwxChatTraceUi?.enabled() || !isMessageDiagnosticAnchor(target)
+      || shouldSuppressMessageDiagnostics(target)) return null;
+  let holder = target.__transformerCoreRail;
+  if (holder && !holder.isConnected) holder = null;
   if (!holder) {
     holder = document.createElement("aside");
     holder.dataset.role = "transformer-core-rail";
     holder.dataset.ttsIgnore = "1";
     holder.className = "transformer-core-rail";
     markChatDiagnosticNode(holder);
-    if (anchor) {
-      insertAfterMessageAnchor(anchor, holder);
-      anchor.__transformerCoreRail = holder;
-    } else {
-      container.appendChild(holder);
-    }
+    if (!showTurnDiagnostic(target, "transformer", holder)) return null;
+    target.__transformerCoreRail = holder;
   }
   const safeBlocks = (Array.isArray(blocks) && blocks.length ? blocks : [{ label: "Transformer", status: meta.status || "running" }]).slice(0, 12);
   holder.replaceChildren();
@@ -6236,7 +7323,7 @@ function renderTransformerCoreRail(target, blocks = [], meta = {}) {
     }
     holder.appendChild(row);
   });
-  applyChatHarmonyRailStatus(holder, anchor?.__chatHarmonyFinalStatus);
+  applyChatHarmonyRailStatus(holder, target.__chatHarmonyFinalStatus);
   return holder;
 }
 
@@ -6383,6 +7470,53 @@ function renderGoogleSearchRescue(receipt, bubble) {
   panel.append(label, text, sources, suggestions); bubble.appendChild(panel);
 }
 
+const answerUnderstanding = new WeakMap();
+const requestedAnswerUnderstanding = new WeakSet();
+const finalizedAnswerUnderstanding = new WeakSet();
+
+function captureAnswerUnderstanding(assistant, data) {
+  if (!requestedAnswerUnderstanding.has(assistant) || typeof data !== "string" || data.length > 16_384) return;
+  let value;
+  try { value = JSON.parse(data); } catch { return; }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const clean = item => typeof item === "string" ? item.trim().slice(0, 600) : "";
+  const list = items => Array.isArray(items) ? items.slice(0, 10).map(clean).filter(Boolean) : [];
+  const tldr = clean(value.tldr), points = list(value.keyPoints), actions = list(value.actionItems);
+  if (!tldr && !points.length && !actions.length) return;
+  const previous = answerUnderstanding.get(assistant);
+  answerUnderstanding.set(assistant, { tldr, points, actions, panel: previous?.panel });
+}
+
+function renderAnswerUnderstanding(assistant) {
+  const value = answerUnderstanding.get(assistant);
+  if (!value || assistant.dataset.state !== "ready" || !dom.chatMessages?.contains(assistant)) return;
+  const panel = value.panel || document.createElement("details");
+  panel.className = "chat-mechanism chat-understanding";
+  panel.dataset.chatUnderstanding = "";
+  const heading = document.createElement("summary");
+  heading.textContent = "이해 요약";
+  panel.replaceChildren(heading);
+  if (value.tldr) {
+    const text = document.createElement("p");
+    text.textContent = value.tldr;
+    panel.append(text);
+  }
+  for (const [label, entries] of [["주요 요점", value.points], ["실행 항목", value.actions]]) {
+    if (!entries.length) continue;
+    const title = document.createElement("strong");
+    title.textContent = label;
+    const list = document.createElement("ul");
+    for (const entry of entries) {
+      const item = document.createElement("li");
+      item.textContent = entry;
+      list.append(item);
+    }
+    panel.append(title, list);
+  }
+  if (!value.panel) assistant.after(panel);
+  value.panel = panel;
+}
+
 function renderChatEvent(payload, assistant, fallbackType = "message", exactFinalRun = null) {
   const rawType = payload?.type || fallbackType || "message";
   const type = rawType === "stream_failed" ? "error" : rawType;
@@ -6400,15 +7534,13 @@ function renderChatEvent(payload, assistant, fallbackType = "message", exactFina
     const bubble = assistant;
     const visibleText = filterAssistantReasoningChunk(payload.data || "", bubble);
     if (visibleText.trim()) clearAssistantPendingPlaceholder(bubble);
+    rememberAssistantStreamText(bubble, visibleText, { delta: type === "token" });
     if (visibleText && (visibleText.trim() || bubble?.dataset?.state === "ready")) {
-      appendTextWithBreaks(bubble, visibleText);
-      scrollChatToBottom();
+      const renderEntry = assistantStreamRenderState.get(bubble) || { renderedLen: 0, chunkCount: 0 };
+      renderEntry.chunkCount += 1;
+      assistantStreamRenderState.set(bubble, renderEntry);
+      scheduleStreamRender(bubble);
     }
-    refreshEvidenceRailFromAnswerText(bubble,
-      bubble?.dataset?.ariaText || bubble?.textContent || "", {
-        answerMode: "streamed",
-        model: state.responseModelUsed || dom.modelSelect?.value || "-"
-      });
   } else if (type === "session") {
     const sid = sessionIdFromPayload(payload);
     const runToken = runTokenFromPayload(payload);
@@ -6419,7 +7551,7 @@ function renderChatEvent(payload, assistant, fallbackType = "message", exactFina
       }));
     }
     if (sid) {
-      if (!rememberActiveRunIdentity(sid, runToken)) {
+      if (!rememberActiveRunIdentity(sid, runToken, requestedAnswerUnderstanding.has(assistant))) {
         activeSessionId = sid;
         activeRunToken = null;
       }
@@ -6446,6 +7578,11 @@ function renderChatEvent(payload, assistant, fallbackType = "message", exactFina
       clearSelectionEntropyTrace(assistant);
     }
   } else if (type === "final") {
+    if (exactFinalRun && !sameActiveRunIdentity(exactFinalRun)) {
+      recordChatTransitionDebug({ kind: "late-event", to: "blocked", reasonCode: "stale-final-run", lateEventBlocked: true });
+      return;
+    }
+    cancelScheduledStreamRender(assistant);
     const generationIncomplete = payload.generationTermination?.status === "incomplete"
       || payload.generationTermination?.partial === true;
     clearAssistantPendingPlaceholder(assistant);
@@ -6466,16 +7603,6 @@ function renderChatEvent(payload, assistant, fallbackType = "message", exactFina
     const observedProvider = [payload.observedProvider, payload.observed_provider]
       .find(value => typeof value === "string" && value.trim())?.trim() || null;
     const reportedModel = hasObservation ? observedModel : legacyReportedModel;
-    try {
-      window.AwxChatTraceUi?.upsertSummary?.(assistant, { observedModel, observedProvider,
-        searchProviders: (payload.pipelineSnapshot || payload.pipeline_snapshot)?.agentWebSearch?.providers,
-        vectorRetrievals: (payload.pipelineSnapshot || payload.pipeline_snapshot)?.vectorRetrievals,
-        ragRequested: assistant?.dataset?.ragRequested === "true" ? true
-          : assistant?.dataset?.ragRequested === "false" ? false : null,
-        webRequested: assistant?.dataset?.webRequested === "true" ? true
-          : assistant?.dataset?.webRequested === "false" ? false : null
-      });
-    } catch { /* Optional diagnostics must not interrupt final answer delivery or ACK. */ }
     const model = hasObservation ? observedModel || "UNKNOWN" : legacyModel;
     const finalSessionId = sessionIdFromPayload(payload);
     const sid = finalSessionId || state.currentSessionId;
@@ -6488,11 +7615,18 @@ function renderChatEvent(payload, assistant, fallbackType = "message", exactFina
     const finalMode = normalizedAnswerMode(pipeline.answerMode || pipeline.answer_mode || pipeline.mode) || inferredMode;
     const traceTurnId = payload.traceTurnId || payload.trace_turn_id || pipeline.traceTurnId || pipeline.trace_turn_id || state.responseTraceId || "ready";
     const bubble = assistant;
+    if (bubble) {
+      const exactTraceTurn = normalizeMessageTurnId(payload.traceTurnId ?? payload.trace_turn_id
+        ?? pipeline.traceTurnId ?? pipeline.trace_turn_id);
+      if (exactTraceTurn !== null) bubble.dataset.answerTraceTurnId = String(exactTraceTurn);
+    }
     assistantReasoningStates.delete(bubble);
-    const completeAnswer = stripAssistantReasoningBlocks(payload.data || "");
-    if (!generationIncomplete && !completeAnswer && !String(bubble?.dataset?.ariaText || "").trim()) {
+    const finalAnswer = authoritativeFinalAnswerText(payload, bubble);
+    const completeAnswer = finalAnswer.text;
+    if (!generationIncomplete && !completeAnswer) {
       throw chatFailureError(classifyChatFailure({ protocolCode: "malformed_terminal_event" }));
     }
+    const preservedChunkCount = assistantStreamRenderState.get(bubble)?.chunkCount || 0;
     if (completeAnswer && bubble) {
       const selectionEntropyCard = bubble.querySelector?.("[data-selection-entropy-card]") || null;
       clearAssistantPendingPlaceholder(bubble);
@@ -6500,8 +7634,38 @@ function renderChatEvent(payload, assistant, fallbackType = "message", exactFina
       else bubble.textContent = "";
       if (bubble.dataset) bubble.dataset.ariaText = "";
       renderAssistantFinalAnswer(bubble, completeAnswer);
+      if (!generationIncomplete && bubble.dataset.ariaText?.trim()) {
+        window.AwxChatProgressView?.observeDisplay?.(bubble, "body");
+      }
+      if (!generationIncomplete) enhanceAnswerPresentation(bubble, payload);
       scrollChatToBottom();
       if (selectionEntropyCard) bubble.appendChild(selectionEntropyCard);
+      clearAssistantStreamTextBuffer(bubble);
+    }
+    const streamStartedAt = Number(bubble?.dataset?.streamStartedAt);
+    if (Number.isFinite(streamStartedAt) && bubble?.dataset?.ariaText?.trim()
+        && bubble.dataset.streamFirstAnswerMs == null) {
+      bubble.dataset.streamFirstAnswerMs = String(Math.max(0, Math.round(nowMs() - streamStartedAt)));
+    }
+    recordClientStreamMetric(bubble, { total: true, chunkCount: preservedChunkCount });
+    try {
+      window.AwxChatTraceUi?.upsertSummary?.(bubble, { observedModel, observedProvider,
+        executionTrace: payload.executionTrace,
+        traceEvidence: payload.evidence,
+        executionMode: pipeline.executionMode,
+        contextUsage: pipeline.contextUsage,
+        planStages: pipeline.planStages,
+        searchProviders: pipeline.agentWebSearch?.providers,
+        vectorRetrievals: pipeline.vectorRetrievals,
+        retrievalFusion: pipeline.retrievalFusion,
+        ragRequested: bubble?.dataset?.ragRequested === "true" ? true
+          : bubble?.dataset?.ragRequested === "false" ? false : null,
+        webRequested: bubble?.dataset?.webRequested === "true" ? true
+          : bubble?.dataset?.webRequested === "false" ? false : null
+      });
+    } catch { /* Optional diagnostics must not interrupt final answer delivery or ACK. */ }
+    if (bubble && completeAnswer && !generationIncomplete && sameActiveRunIdentity(exactFinalRun)) {
+      visibleFinalRuns.set(bubble, exactFinalRun);
     }
     try {
       window.ChatEvidenceGraph?.finalize(bubble, {
@@ -6518,10 +7682,9 @@ function renderChatEvent(payload, assistant, fallbackType = "message", exactFina
     if (String(finalMode || "").toUpperCase().startsWith("FALLBACK")) {
       reflectAssistantModelFallback(bubble?.dataset?.ariaText || bubble?.textContent || "");
     }
-    setStatusRailValue(dom.modelStatus, hasObservation && !observedModel
-      ? `선택 ${modelStatusRailValue(dom.modelSelect?.value)} · 응답 모델 미관측`
-      : `${reportedModel ? "적용" : "요청"} ${modelStatusRailValue(model, finalMode)}`);
-    if (reportedModel) setCurrentModelBadge(modelStatusRailValue(model, finalMode));
+    if (!hasObservation) {
+      setStatusRailValue(dom.modelStatus, `${reportedModel ? "적용" : "요청"} ${modelStatusRailValue(model, finalMode)}`);
+    }
     renderExecutionModeReceipt(pipeline, bubble);
     const directLiteralDiagnosticsSuppressed = suppressDirectLiteralDiagnostics(bubble, finalMode, model);
     const compactExternalProofDiagnosticsSuppressed = suppressCompactExternalProofDiagnostics(bubble, finalMode, model);
@@ -6542,24 +7705,33 @@ function renderChatEvent(payload, assistant, fallbackType = "message", exactFina
     });
     // [WHY 2026-10-25] The status rail mirrors the observed model only when the
     // server actually reported one — a guessed value never overwrites it.
-    if (hasObservation) setStatusRailValue(dom.modelStatus, `응답 ${model}`);
+    if (hasObservation) {
+      const requestedModel = bubble?.dataset.requestedModel || dom.modelSelect?.value;
+      setStatusRailValue(dom.modelStatus, observedModel
+        ? `응답 ${model}`
+        : `선택 ${modelStatusRailValue(requestedModel)} · 응답 모델 미관측`);
+    }
     resetCurrentTurnHealthOverlay();
     renderPrimaryDiagnostic(selectPrimaryDiagnostic({
       healthOverlay: currentTurnHealthOverlay,
       answerMode: finalMode,
       isStopAvailable: false
     }));
-    if (!messageDiagnosticsSuppressed && bubble?.parentElement) upsertAnswerModeBadge(bubble.parentElement, finalMode);
+    if (!messageDiagnosticsSuppressed) upsertAnswerModeBadge(bubble, finalMode);
     persistAnswerModeBadge(sid || state.currentSessionId, finalMode);
     upsertSessionModeBadgeInList(sid || state.currentSessionId, finalMode, traceTurnId);
     if (!messageDiagnosticsSuppressed) {
       renderEvidenceRail(payload.evidence, assistant, {
         answerMode: finalMode,
         model,
-        answerText: bubble?.dataset?.ariaText || bubble?.textContent || "",
-        pipeline
+        answerText: completeAnswer || bubble?.textContent || "",
+        pipeline,
+        executionTrace: projectExecutionTraceForEvidence(payload.executionTrace),
+        evidenceReceipt: Array.isArray(payload.evidence)
+          ? (payload.evidence.length ? "positive" : "explicit-empty")
+          : "omitted"
       });
-      renderFallbackEvidenceDiagnostic(bubble?.parentElement || dom.chatMessages, finalMode, pipeline, payload.evidence, model);
+      renderFallbackEvidenceDiagnostic(bubble, finalMode, pipeline, payload.evidence, model);
     }
     renderGoogleSearchRescue(payload.googleSearchRescue, bubble);
     if (generationIncomplete) {
@@ -6572,12 +7744,17 @@ function renderChatEvent(payload, assistant, fallbackType = "message", exactFina
       updateOrchestrationSignalBar({ streamStatus: "error", streamContext: "stream_incomplete" });
       setCoreStatus("error", "stream_incomplete");
     } else {
+      if (bubble && completeAnswer) {
+        finalizedAnswerUnderstanding.add(bubble);
+        renderAnswerUnderstanding(bubble);
+      }
       dispatchBrainStateSignal('answer', {
         sessionId: sid,
         answerMode: finalMode,
-        evidenceCount: Array.isArray(payload.evidence) ? payload.evidence.length : 0,
+        evidenceCount: Array.isArray(payload.evidence) ? payload.evidence.length : null,
         learningContext: payload.learningContext || payload.learning_context || {}
       });
+      window.AwxChatProgressView?.announce?.("응답이 완료되었습니다.");
       setCoreStatus("done", finalMode || "done");
     }
     if (strictBackendSessionId(sid) !== null) void refreshSessionList("final");
@@ -6589,6 +7766,11 @@ function renderChatEvent(payload, assistant, fallbackType = "message", exactFina
     });
     setCoreStatus("streaming", `thoughts:${thoughtEventCount}`);
   } else if (type === "understanding") {
+    captureAnswerUnderstanding(assistant, payload.data);
+    if (finalizedAnswerUnderstanding.has(assistant)) {
+      renderAnswerUnderstanding(assistant);
+      return;
+    }
     understandingEventCount += 1;
     updateOrchestrationSignalBar({
       streamStatus: "understanding",
@@ -6629,16 +7811,21 @@ function renderChatEvent(payload, assistant, fallbackType = "message", exactFina
         route: signal.phase || signal.code || "status",
         answerMode: "MODEL_WAIT",
         pipelineSnapshot: {}
-      });
+      }, assistant);
     }
     setCoreStatus("streaming", waitReason || statusContext(signal));
   } else if (type === "evidence") {
     const evidenceCount = Array.isArray(payload.evidence) ? payload.evidence.length : 0;
-    renderEvidenceRail(payload.evidence, assistant, {
+    const rail = renderEvidenceRail(payload.evidence, assistant, {
       answerMode: "streamed",
       model: state.responseModelUsed || dom.modelSelect?.value || "-",
-      answerText: assistant?.dataset?.ariaText || assistant?.textContent || ""
+      answerText: streamedAssistantAnswerText(assistant)
     });
+    const hasVisibleSources = Number(rail?.dataset?.count) > 0;
+    if (Array.isArray(payload.evidence)) {
+      window.AwxChatProgressView?.presentSources?.(assistant, hasVisibleSources ? payload.evidence : []);
+    }
+    if (hasVisibleSources) window.AwxChatProgressView?.observeDisplay?.(assistant, "sources");
     updateOrchestrationSignalBar({ streamStatus: "evidence", streamContext: `evidence:${evidenceCount}` });
   } else if (type === "scoreDelta") {
     const signal = payload?.scoreDelta || {};
@@ -6665,6 +7852,11 @@ function renderChatEvent(payload, assistant, fallbackType = "message", exactFina
     const liveHeartbeatModelReason = transformerBadges.model || transformerBadges.modelBadge || pipeline.failureClass || pipeline.disabledReason || pipeline.answerMode;
     const bubble = assistant;
     renderExecutionModeReceipt(pipeline, bubble);
+    if (type === "trace" && Array.isArray(pipeline.planStages)) {
+      try {
+        window.AwxChatTraceUi?.upsertSummary?.(bubble, { planStages: pipeline.planStages });
+      } catch { /* Optional diagnostics cannot interrupt streaming. */ }
+    }
     if (type === "transformer") {
       if (!hasBlocks && meta?.status === "final") return;
       renderTransformerCoreRail(bubble || dom.chatMessages, blocks, meta);
@@ -6692,7 +7884,7 @@ function renderChatEvent(payload, assistant, fallbackType = "message", exactFina
         route: pipeline.route || meta.status || "transformer",
         pipelineSnapshot: pipeline,
         learningContext: payload.learningContext || {}
-      }, bubble?.parentElement || dom.chatMessages);
+      }, bubble);
     }
     if (type === "trace") {
       if (typeof CustomEvent === "function" && typeof document.dispatchEvent === "function") {
@@ -6720,7 +7912,6 @@ function renderChatEvent(payload, assistant, fallbackType = "message", exactFina
     updateOrchestrationSignalBar({ streamStatus: "error", streamContext: "message_failed" });
     setCoreStatus("error", "message_failed");
   } else {
-    const target = assistant?.parentElement || dom.chatMessages;
     const diagnostic = document.createElement("div");
     diagnostic.className = "message-debug-fx";
     diagnostic.dataset.role = "stream-diagnostic";
@@ -6728,7 +7919,7 @@ function renderChatEvent(payload, assistant, fallbackType = "message", exactFina
     diagnostic.textContent = `Stream event ${eventName}`;
     diagnostic.setAttribute("aria-label", diagnostic.textContent);
     markChatDiagnosticNode(diagnostic);
-    target?.appendChild(diagnostic);
+    showTurnDiagnostic(assistant, "stream-event", diagnostic);
     setStatusRailValue(dom.traceStatus, eventName);
     scrollChatToLatestAssistant();
   }
@@ -7038,7 +8229,7 @@ async function cancelActiveStream(options = {}) {
 async function waitForPendingStreamCancel() {
   if (!streamCancelInFlight) return;
   if (dom.messageInput) dom.messageInput.disabled = true;
-  if (dom.sendBtn) dom.sendBtn.disabled = true;
+  syncSendButtonState();
   setCoreStatus("stopped", "finishing server cancel");
   try {
     await streamCancelInFlight;
@@ -7299,26 +8490,51 @@ async function submitImageJob(text, assistant) {
 }
 
 async function sendMessage() {
-  if (!chatModelCatalogReady) return;
+  if (historyMutationPending) return;
+  if (!chatModelCatalogReady || dom.modelSelect?.dataset.awxSettingsReady === "loading") return;
   if (chatAccessState === "login_required" || chatAccessState === "forbidden") return;
   const text = dom.messageInput.value.trim();
   if (!text) {
     clearBlankComposerDraft();
     return;
   }
-  if (pendingAttachments.some(item => item.uploading)) {
-    setStatusRailValue(dom.traceStatus, "첨부 업로드 완료 후 전송");
+  if (pendingAttachments.some(item => item.uploading || !item.id)) {
+    const waiting = pendingAttachments.some(item => item.uploading);
+    setStatusRailValue(dom.traceStatus, waiting ? "첨부 업로드 완료 후 전송" : "업로드에 실패한 파일을 제거하거나 다시 첨부하세요");
     return;
   }
-  if (sendMessageInFlight || restoredRunResumeInFlight) return;
+  if (restoredRunResumeInFlight) return;
   if (pendingStopBeforeToken?.unresolved) {
     showRetryableCancelOutcome("request outcome unknown; retry Stop");
     return;
   }
+  if (sendMessageInFlight) {
+    if (followUpComposerOpen && !queuedFollowUp && !isImagineCommand(text)) {
+      queuedFollowUp = { text, payload: snapshotChatSubmission(text) };
+      dom.messageInput.value = "";
+      dom.messageInput.disabled = true;
+      syncSendButtonState();
+      setStatusRailValue(dom.traceStatus, "이전 응답 확인 후 전송");
+    }
+    return;
+  }
   sendMessageInFlight = true;
   try {
-    return await sendMessageUnlocked(text);
+    let completedSession = await sendMessageUnlocked(text);
+    while (queuedFollowUp) {
+      const followUp = queuedFollowUp;
+      queuedFollowUp = null;
+      const currentSessionId = sessionIdFromPayload({ sessionId: state.currentSessionId });
+      if (!completedSession || completedSession !== currentSessionId) {
+        dom.messageInput.value = followUp.text;
+        syncSendButtonState();
+        setStatusRailValue(dom.traceStatus, "후속 질문을 입력창에 보관했습니다");
+        return;
+      }
+      completedSession = await sendMessageUnlocked(followUp.text, followUp.payload);
+    }
   } finally {
+    followUpComposerOpen = false;
     sendMessageInFlight = false;
   }
 }
@@ -7332,18 +8548,20 @@ function modelSelectionPayload() {
   };
 }
 
-async function sendMessageUnlocked(text) {
-  // Capture this submission before cancellation yields to mutable controls.
-  const payload = {
+function snapshotChatSubmission(text) {
+  return {
     message: text,
     question: text,
     ...modelSelectionPayload(),
     useRag: dom.useRag?.checked ?? true,
-    useWebSearch: dom.searchModeSelect?.value !== "OFF",
-    googleSearchRescueEnabled: currentControlSettings().googleSearchRescueEnabled,
-    searchMode: dom.searchModeSelect?.value || "AUTO",
+    understandingEnabled: dom.understanding?.checked === true,
     executionMode: dom.executionMode?.value || "AUTO"
   };
+}
+
+async function sendMessageUnlocked(text, payload = snapshotChatSubmission(text)) {
+  const turnUiStartedAt = nowMs();
+  followUpComposerOpen = false;
   const currentSessionId = sessionIdFromPayload({ sessionId: state.currentSessionId });
   if (currentSessionId) payload.sessionId = currentSessionId;
   const attachmentIds = pendingAttachments.map(item => item.id).filter(Boolean).slice(0, MAX_PENDING_ATTACHMENTS);
@@ -7369,9 +8587,12 @@ async function sendMessageUnlocked(text) {
   const loaderId = `assistant-${Date.now()}-${++assistantMessageSequence}`;
   beginChatTransitionDebugTurn(`turn:${assistantMessageSequence}`, "new-turn");
   const assistant = appendMessage("assistant", "");
+  assistant.dataset.turnUiStartedAt = String(turnUiStartedAt);
+  window.AwxChatProgressView?.announce?.("");
+  if (payload.understandingEnabled === true) requestedAnswerUnderstanding.add(assistant);
   assistant.id = loaderId;
   assistant.dataset.ragRequested = String(payload.useRag);
-  assistant.dataset.webRequested = String(payload.useWebSearch);
+  if (typeof payload.model === "string") assistant.dataset.requestedModel = payload.model;
   assistant.dataset.executionModeRequested = payload.executionMode;
   suppressAnswerOnlyDiagnostics(assistant, draftText);
   // B5: keep the submitted scope with its turn; controls may change while it runs.
@@ -7381,7 +8602,7 @@ async function sendMessageUnlocked(text) {
     requestScope.dataset.role = "request-settings-scope";
     requestScope.textContent = `이번 요청(REQUEST) · 모델 ${String(payload.model || "기본값").slice(0, 200)} · 선택 방식 ${payload.modelSelectionMode} · 요청값 우선 · 역할/Focus 설정 별도 · 최종 실행 미관측`;
     markChatDiagnosticNode(requestScope);
-    assistant.insertAdjacentElement?.("afterend", requestScope);
+    showTurnDiagnostic(assistant, "request-scope", requestScope);
   }
   activeStreamAssistant = assistant;
   invalidatePendingSessionSelectionForTranscriptOwnership();
@@ -7390,16 +8611,17 @@ async function sendMessageUnlocked(text) {
   dom.messageInput.value = "";
   updateOrchestrationSignalBar({
     streamStatus: "connecting",
-    streamContext: payload.searchMode,
+    streamContext: "AUTO",
     model: payload.model,
     pipelineSnapshot: {}
   });
-  setStatusRailValue(dom.searchStatus, `요청 ${searchModeRailValue(payload.searchMode)}`);
+  setStatusRailValue(dom.searchStatus, "자동 판단");
   setStatusRailValue(dom.ragStatus, `요청 ${payload.useRag ? "ON" : "OFF"}`);
-  dom.messageInput.disabled = true;
-  dom.sendBtn.disabled = true;
+  const imageCommand = isImagineCommand(text);
+  followUpComposerOpen = !imageCommand && attachmentIds.length === 0;
+  dom.messageInput.disabled = !followUpComposerOpen;
   if (dom.stopBtn) dom.stopBtn.disabled = false;
-  setComposerBusy(true);
+  setComposerBusy(true, followUpComposerOpen);
   renderPrimaryDiagnostic(selectPrimaryDiagnostic({
     healthOverlay: currentTurnHealthOverlay,
     streamStatus: "connecting",
@@ -7412,13 +8634,14 @@ async function sendMessageUnlocked(text) {
   }));
   setCoreStatus("streaming", "connecting");
   try {
-    const imageCommand = isImagineCommand(text);
     if (imageCommand) {
       await submitImageJob(text, assistant);
-    } else {
-      await streamChat(payload, loaderId);
+      clearDraft = true;
+      return null;
     }
+    const completedSession = await streamChatWithAdmissionRetry(payload, loaderId);
     clearDraft = true;
+    return completedSession;
   } catch (error) {
     const pendingStop = pendingStopBeforeToken;
     if (pendingStop?.assistant === assistant && !streamCancelRequested) {
@@ -7497,14 +8720,15 @@ async function sendMessageUnlocked(text) {
       setCoreStatus("error", expectedRun ? "exact run recovery unavailable" : "message_failed");
     }
   } finally {
+    followUpComposerOpen = false;
     dom.messageInput.disabled = false;
-    dom.sendBtn.disabled = false;
-    dom.messageInput.value = clearDraft ? "" : draftText;
+    if (!clearDraft && !queuedFollowUp && !dom.messageInput.value.trim()) {
+      dom.messageInput.value = draftText;
+    }
     if (clearDraft && pendingAttachments.length) {
       pendingAttachments.length = 0;
       renderAttachChips();
     }
-    dom.messageInput.focus();
     if (dom.stopBtn) dom.stopBtn.disabled = true;
     setComposerBusy(false);
     streamCancelRequested = false;
@@ -7555,8 +8779,73 @@ function generationIdempotencyHeaders(payload) {
   return { "Idempotency-Key": key };
 }
 
+async function streamChatWithAdmissionRetry(payload, loaderId) {
+  const delays = [200, 400, 800];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await streamChat(payload, loaderId);
+    } catch (error) {
+      const failure = error?.chatFailure;
+      if (payload.attach === true || !payload.sessionId || failure?.status !== null
+        || failure.serverCode !== "run_active_before_dispatch") {
+        throw error;
+      }
+      const rejectedController = streamController;
+      if (rejectedController) rejectedController.requestReceipt = null;
+      if (!pendingStopBeforeToken && attempt < delays.length) {
+        await new Promise(resolve => window.setTimeout(resolve, delays[attempt]));
+      }
+      const pendingStop = pendingStopBeforeToken;
+      if (pendingStop && pendingStop.controller === rejectedController) {
+        applySuccessfulStreamCancel(null, {
+          ...pendingStop.options,
+          assistant: pendingStop.assistant || document.getElementById(loaderId),
+          controller: rejectedController,
+          railReason: "not-dispatched",
+          streamContext: "not-dispatched",
+          coreReason: "request not dispatched"
+        });
+      }
+      if (pendingStop || streamCancelRequested || rejectedController?.signal.aborted) {
+        throw streamAbortError();
+      }
+      if (attempt >= delays.length) throw error;
+      if (sessionIdFromPayload(payload) !== sessionIdFromPayload({ sessionId: state.currentSessionId })) {
+        throw error;
+      }
+      // The old key can retain an admission fence even though generation never started.
+      chatAdmissionKeys.delete(payload);
+    }
+  }
+}
+
 async function streamChat(payload, loaderId, options = {}) {
   const assistant = document.getElementById(loaderId);
+  const ragProgressNode = document.getElementById("chatRagProgress");
+  const labels = ["질문", "벡터 검색", "프롬프트", "응답"];
+  const stages = labels.map(() => "대기");
+  function updateRagProgress(type, event, signal) {
+    if (!ragProgressNode) return;
+    if (type === "session") stages[0] = "접수";
+    else if (type === "status") {
+      if (signal?.phase !== "rag_inspector") return;
+      if (signal.code === "vector_complete") stages[1] = "완료";
+      else if (signal.code === "vector_reused") stages[1] = "결과 재사용";
+      else if (signal.code === "vector_skipped") stages[1] = "생략";
+      else if (signal.code === "prompt_complete") stages[2] = "구성 완료";
+      else return;
+    } else if (type === "token" && typeof event?.data === "string" && event.data) stages[3] = "스트리밍";
+    else if (type === "final") {
+      for (let index = 0; index < 3; index++) if (stages[index] === "대기") stages[index] = "관측 없음";
+      stages[3] = event?.generationTermination ? "생성 미완료" : "최종 수신";
+    } else if (type === "error") stages[3] = "오류";
+    else if (type === "cancelled") stages[3] = "취소";
+    else if (type === "interrupted") stages[3] = "최종 이벤트 미수신";
+    else if (type !== "start") return;
+    const progressText = labels.map((label, index) => `${label} · ${stages[index]}`).join(" / ");
+    if (ragProgressNode.textContent !== progressText) ragProgressNode.textContent = progressText;
+  }
+  updateRagProgress("start");
   if (payload?.attach !== true && typeof CustomEvent === "function" && typeof document.dispatchEvent === "function") {
     document.dispatchEvent(new CustomEvent("awx:trace-turn", { detail: {} }));
   }
@@ -7588,6 +8877,7 @@ async function streamChat(payload, loaderId, options = {}) {
       assistant.dataset.streamStartedEpochMs = String(Date.now());
       delete assistant.dataset.streamSseStartMs;
       delete assistant.dataset.streamFirstAnswerMs;
+      delete assistant.dataset.firstTokenRenderedMs;
     }
   }
   const streamWaitMs = () => {
@@ -7663,6 +8953,7 @@ async function streamChat(payload, loaderId, options = {}) {
     return new TypeError("stream dropped before terminal event");
   };
   let reader = null;
+  let partialFinalTimer = null;
   try {
     const streamUrl = chatTraceRequestUrl(payload?.attach === true
       ? "/api/chat/stream?attach=true" : "/api/chat/stream");
@@ -7672,6 +8963,8 @@ async function streamChat(payload, loaderId, options = {}) {
         "Content-Type": "application/json",
         "Accept": "text/event-stream",
         "X-Chat-Run-Ack-Required": "1",
+        "X-Awx-Chat-Surface": "chat",
+        "X-Awx-Rag-Inspector": "true",
         ...admissionHeaders,
         ...streamServerBudgetHeaders(payload)
       }, { sessionId: payload.sessionId, runToken: payload.runToken }),
@@ -7721,7 +9014,11 @@ async function streamChat(payload, loaderId, options = {}) {
     }
     reader = response.body.getReader();
     let terminalFailureMeta = null;
+    let partialFinalWait = null;
+    const partialOAuthReason = "chatgpt_oauth_response_incomplete";
     let finalAckPromise = null;
+    let finalizedSession = null;
+    let sessionEventSeen = false;
     const parser = createSseEventParser({
       onEvent(event) {
         const decoded = decodeSseEvent(event);
@@ -7735,19 +9032,57 @@ async function streamChat(payload, loaderId, options = {}) {
         const statusSignal = eventPayload?.statusSignal || eventPayload?.status_signal || eventPayload?.signal || eventPayload;
         const cancelledStatus = effectiveType === "status" &&
           (statusSignal?.cancelled === true || String(statusSignal?.code || "").toLowerCase() === "cancelled");
+        if (effectiveType === "session") {
+          if (!sessionEventSeen && assistant && payload?.attach === true && payload.runToken
+            && sessionIdFromPayload(eventPayload) === sessionIdFromPayload(payload)
+            && runTokenFromPayload(eventPayload) === normalizeRunToken(payload.runToken)) {
+            // The retained session frame precedes the replayed tokens. A suffix alone may start inside a tag.
+            assistantReasoningStates.delete(assistant);
+          }
+          sessionEventSeen = true;
+        }
         const failureEvent = effectiveType === "error" || effectiveType === "stream_failed";
+        const awaitingPartialFinal = partialFinalWait !== null;
+        if (awaitingPartialFinal) {
+          window.clearTimeout(partialFinalTimer);
+          partialFinalWait = null;
+          const termination = eventPayload?.generationTermination;
+          if (effectiveType !== "final" || (event.type !== "final" && event.type !== "message")
+            || termination?.reason !== partialOAuthReason || termination?.status !== "incomplete"
+            || termination.partial !== true || termination.hasText !== true
+            || typeof eventPayload.data !== "string" || !eventPayload.data.trim()) return false;
+          terminalFailureMeta = null;
+        }
+        if (effectiveType === "status" && statusSignal?.phase === "rag_inspector" && !cancelledStatus) {
+          updateRagProgress("status", eventPayload, statusSignal);
+          return true;
+        }
         if (failureEvent) {
+          updateRagProgress("error", eventPayload);
           terminalEventSeen = true;
+          const streamCode = sseFailureCode(eventPayload);
+          const mayBeAdmitted = sessionEventSeen || firstAnswerSeen || activeRunIdentitySnapshot();
           clearActiveRunIdentity();
           terminalFailureMeta = classifyChatFailure(decoded.malformedTerminal
             ? { protocolCode: "malformed_terminal_event" }
-            : { streamCode: sseFailureCode(eventPayload) });
+            : { streamCode: mayBeAdmitted && streamCode === "run_active_before_dispatch" ? "run_active" : streamCode });
+          // The OAuth producer can send its partial text in the very next final frame.
+          if (effectiveType === "error" && (event.type === "error" || event.type === "message")
+            && eventPayload?.data === partialOAuthReason
+            && (!Object.prototype.hasOwnProperty.call(eventPayload, "code") || eventPayload.code === partialOAuthReason)) {
+            partialFinalWait = new Promise(resolve => {
+              partialFinalTimer = window.setTimeout(() => resolve(null), 1000);
+            });
+            return true;
+          }
           return false;
         }
-        const exactFinalRun = effectiveType === "final" ? activeRunIdentitySnapshot() : null;
+        const exactFinalRun = effectiveType === "final" && !awaitingPartialFinal
+          ? activeRunIdentitySnapshot() : null;
         terminalEventSeen = terminalEventSeen || effectiveType === "final" || cancelledStatus;
         if (streamAbortRequested()) throw streamAbortOrTransportDropError();
         if (isActiveStreamRenderTarget(assistant, currentStreamController)) {
+          updateRagProgress(cancelledStatus ? "cancelled" : effectiveType, eventPayload, statusSignal);
           renderChatEvent(eventPayload, assistant, effectiveType, exactFinalRun);
           if (effectiveType === "session" && assistant?.dataset) {
             const requestHash = eventPayload?.traceSignal?.requestIdHash;
@@ -7757,6 +9092,7 @@ async function streamChat(payload, loaderId, options = {}) {
           // SSE liveness and first visible answer remain separate observations.
           const visibleAnswer = (effectiveType === "token" || effectiveType === "message" || effectiveType === "final")
             && String(assistant?.dataset?.ariaText || "").trim().length > 0;
+          if (visibleAnswer && !terminalEventSeen) window.AwxChatProgressView?.observeDisplay?.(assistant, "body");
           if (visibleAnswer && assistant?.dataset && assistant.dataset.streamFirstAnswerMs == null) {
             assistant.dataset.streamFirstAnswerMs = String(streamWaitMs());
           }
@@ -7777,8 +9113,11 @@ async function streamChat(payload, loaderId, options = {}) {
             lateEventBlocked: true
           });
         }
-        if (effectiveType === "final") {
+        if (effectiveType === "final" && !awaitingPartialFinal) {
           if (exactFinalRun && responseHeader(response, "X-Idempotent-Replay") !== "true") {
+            if (!eventPayload?.generationTermination) {
+              finalizedSession = normalizeSessionIdValue(exactFinalRun.sessionId);
+            }
             finalAckPromise = acknowledgeExactRun(
               exactFinalRun.sessionId, exactFinalRun.runToken, "final")
               .then((acknowledged) => {
@@ -7793,23 +9132,29 @@ async function streamChat(payload, loaderId, options = {}) {
       }
     });
     while (true) {
-      const next = clientDeadlinePromise == null
-        ? await reader.read()
-        : await Promise.race([reader.read(), clientDeadlinePromise]);
+      const pendingRead = reader.read();
+      const read = clientDeadlinePromise == null ? pendingRead
+        : Promise.race([pendingRead, clientDeadlinePromise]);
+      const next = partialFinalWait == null ? await read
+        : await Promise.race([read, partialFinalWait]).catch(error => {
+          if (streamAbortRequested()) throw error;
+          // Once the typed failure arrived, a failed trailing read cannot replace it.
+          return null;
+        });
       if (streamAbortRequested()) throw streamAbortOrTransportDropError();
-      if (next.done) break;
+      if (!next || next.done) break;
       if (next.value?.byteLength > 0) lastTransportProgressAt = nowMs();
       parser.push(next.value);
-      if (terminalFailureMeta) throw chatFailureError(terminalFailureMeta);
-      if (terminalEventSeen) break;
+      if (terminalEventSeen && !partialFinalWait) break;
     }
     parser.finish();
     if (terminalFailureMeta) throw chatFailureError(terminalFailureMeta);
     if (finalAckPromise) {
       // Final delivery ended the transport; its ACK has a separate timeout.
       stopStreamHeartbeat();
-      if (clientDeadlinePromise == null) await finalAckPromise;
-      else await Promise.race([finalAckPromise, clientDeadlinePromise]);
+      const acknowledged = clientDeadlinePromise == null ? await finalAckPromise
+        : await Promise.race([finalAckPromise, clientDeadlinePromise]);
+      if (!acknowledged) finalizedSession = null;
     }
     if (!terminalEventSeen) {
       const exactRun = activeRunIdentitySnapshot();
@@ -7820,7 +9165,12 @@ async function streamChat(payload, loaderId, options = {}) {
       }
       throw chatFailureError(classifyChatFailure({ protocolCode: "stream_incomplete" }));
     }
+    return finalizedSession;
   } finally {
+    window.clearTimeout(partialFinalTimer);
+    if (!terminalEventSeen && assistant && assistant === activeStreamAssistant && currentStreamController === streamController) {
+      updateRagProgress(streamCancelRequested ? "cancelled" : "interrupted");
+    }
     // [WHY 2026-10-25] chat_ui_stream_reader_cleanup_tests.cjs contract: inside
     // finally both cancel() and releaseLock() run in try/catch so a detached
     // reader or stalled cancel can never mask the stream outcome.
@@ -7881,9 +9231,13 @@ function openOpsWindow(name, options = {}) {
     const targetName = OPS_WINDOW_ACTIONS[action];
     if (!targetName) return;
     event.preventDefault();
-    openOpsWindow(targetName, {
+    const opened = openOpsWindow(targetName, {
       protectedSurface: link.getAttribute("data-admin-surface") === "protected"
     });
+    const status = document.getElementById("chatOpsMenuStatus");
+    if (!opened && status) {
+      status.textContent = "이 채팅에서는 운영 콘솔을 열 수 없습니다. 실행 상태는 ‘운영 진단’에서 확인할 수 있습니다.";
+    }
   });
 });
 
@@ -7908,39 +9262,82 @@ function syncChatAccessNotice() {
   }
 }
 const historyPanel = document.getElementById("historyPanel");
+const historyTrigger = document.getElementById("historyTrigger");
+const chatInspector = document.getElementById("chatInspector");
+const modelBrowser = document.getElementById("modelBrowser");
+const inspectorTrigger = document.getElementById("inspectorTrigger");
+const workspaceMenu = inspectorTrigger?.closest(".workspace-menu");
+
+function openChatDrawer(drawer) {
+  if (!drawer || drawer.open || document.querySelector("dialog[open]")) return;
+  if (typeof drawer.showModal === "function") drawer.showModal();
+}
+
+const strategyButton = document.getElementById("chatStrategyTrigger");
+const strategyPanel = document.getElementById("chatStrategyPanel");
+strategyButton?.addEventListener("click", () => {
+  if (!strategyPanel) return;
+  strategyPanel.hidden = !strategyPanel.hidden;
+  strategyButton.setAttribute("aria-expanded", String(!strategyPanel.hidden));
+  if (!strategyPanel.hidden) strategyPanel.scrollIntoView?.({ block: "nearest" });
+});
+
+historyTrigger?.addEventListener("click", () => openChatDrawer(historyPanel));
+historyPanel?.addEventListener("close", () => historyTrigger?.focus());
+inspectorTrigger?.addEventListener("click", () => {
+  if (workspaceMenu?.open) {
+    workspaceMenu.open = false;
+    workspaceMenu.querySelector("summary")?.focus();
+  }
+  openChatDrawer(chatInspector);
+});
+document.addEventListener("click", (event) => {
+  if (workspaceMenu?.open && !workspaceMenu.contains(event.target)) workspaceMenu.open = false;
+});
+document.addEventListener("awx:chat-settings-readiness", () => syncSendButtonState());
 document.addEventListener("chat:model-catalog", (event) => {
   chatModelCatalogReady = event.detail?.ready === true;
+  applyPendingRestoredModelRoute(event.detail || {});
   syncSendButtonState();
 });
-const narrowChat = window.matchMedia?.("(max-width: 760px)");
-if (historyPanel && narrowChat?.matches) historyPanel.open = false;
-narrowChat?.addEventListener?.("change", (event) => {
-  if (historyPanel) historyPanel.open = !event.matches;
-});
 document.addEventListener("keydown", (event) => {
+  if (event.ctrlKey && event.shiftKey && !event.altKey && event.code === "KeyD" && chatInspector) {
+    event.preventDefault();
+    if (chatInspector.open) chatInspector.close();
+    else if (workspaceMenu?.open) inspectorTrigger.click();
+    else openChatDrawer(chatInspector);
+  }
   if (event.key !== "Escape") return;
-  document.querySelectorAll(".answer-tools[open], .admin-tools[open]").forEach(panel => { panel.open = false; });
-  if (historyPanel && narrowChat?.matches) historyPanel.open = false;
+  if (workspaceMenu?.open) {
+    workspaceMenu.open = false;
+    workspaceMenu.querySelector("summary")?.focus();
+  }
 });
+document.getElementById("chatJumpLatest")?.addEventListener("click", jumpToLatestAssistant);
 // ===== 첨부 (기존 /api/attachments 업로드 계약을 /api/chat/attachments 별칭으로 위임) =====
 function renderAttachChips() {
   const list = dom.attachList;
   if (!list) return;
   list.replaceChildren();
   list.hidden = pendingAttachments.length === 0;
-  const consentLabel = $("attachmentGraphConsentLabel");
-  if (consentLabel) consentLabel.hidden = pendingAttachments.length === 0;
-  const consent = $("attachmentGraphConsent");
-  if (consent) consent.checked = false;
-  const preparationLabel = $("contextPreparationLabel");
-  if (preparationLabel) preparationLabel.hidden = pendingAttachments.length === 0;
-  const preparation = $("contextPreparationRequested");
-  if (preparation) preparation.checked = false;
+  const ready = pendingAttachments.length > 0 && pendingAttachments.every(item => item.id);
+  const attachmentIds = ready ? JSON.stringify(pendingAttachments.map(item => item.id)) : "";
+  for (const [labelId, inputId] of [
+    ["attachmentGraphConsentLabel", "attachmentGraphConsent"],
+    ["contextPreparationLabel", "contextPreparationRequested"]
+  ]) {
+    const label = $(labelId);
+    if (label) label.hidden = !ready;
+    const input = $(inputId);
+    if (input && (!ready || attachmentIds !== renderedAttachmentIds)) input.checked = false;
+  }
+  renderedAttachmentIds = attachmentIds;
   pendingAttachments.forEach((item, index) => {
     const chip = document.createElement("li");
     chip.className = "attach-chip" + (item.error ? " error" : "");
     const label = document.createElement("span");
-    label.textContent = item.uploading ? `${item.name} · 업로드 중…` : item.name;
+    label.textContent = item.uploading ? `${item.name} · 업로드 중…`
+      : item.error ? `${item.name} · 업로드 실패. 제거 후 다시 첨부하세요.` : item.name;
     chip.appendChild(label);
     const remove = document.createElement("button");
     remove.type = "button";
@@ -7955,6 +9352,7 @@ function renderAttachChips() {
     chip.appendChild(remove);
     list.appendChild(chip);
   });
+  syncSendButtonState();
 }
 
 async function uploadSelectedAttachments(fileList) {
@@ -7997,7 +9395,6 @@ async function uploadSelectedAttachments(fileList) {
     setStatusRailValue(dom.traceStatus, "첨부 업로드 실패");
   }
   renderAttachChips();
-  syncSendButtonState();
 }
 
 // ===== 음성 입력: conversate pcm-worklet(16kHz Int16 mono) → /api/chat/transcribe =====
@@ -8132,11 +9529,32 @@ async function micRecordingCancel() {
   setStatusRailValue(dom.traceStatus, "");
 }
 
-dom.attachBtn?.addEventListener("click", () => dom.attachInput?.click());
+dom.attachBtn?.addEventListener("click", () => {
+  if (!sendMessageInFlight) dom.attachInput?.click();
+});
 dom.attachInput?.addEventListener("change", () => {
-  void uploadSelectedAttachments(dom.attachInput.files);
+  if (!sendMessageInFlight) void uploadSelectedAttachments(dom.attachInput.files);
   dom.attachInput.value = "";
 });
+
+dom.form?.addEventListener("dragover", (event) => {
+  if (!Array.from(event.dataTransfer?.types || []).includes("Files")) return;
+  event.preventDefault();
+  const blocked = sendMessageInFlight || dom.messageInput?.disabled;
+  event.dataTransfer.dropEffect = blocked ? "none" : "copy";
+  dom.form.classList.toggle("is-file-drop", !blocked);
+});
+dom.form?.addEventListener("dragleave", (event) => {
+  if (!dom.form.contains(event.relatedTarget)) dom.form.classList.remove("is-file-drop");
+});
+dom.form?.addEventListener("drop", (event) => {
+  dom.form.classList.remove("is-file-drop");
+  const files = event.dataTransfer?.files;
+  if (!files?.length) return;
+  event.preventDefault();
+  if (!sendMessageInFlight && !dom.messageInput?.disabled) void uploadSelectedAttachments(files);
+});
+
 dom.micBtn?.addEventListener("click", () => {
   if (dom.messageInput?.disabled) return;
   if (micRecording) void micRecordingFinish(); else void micRecordingStart();
@@ -8155,16 +9573,22 @@ dom.sendBtn?.addEventListener("click", () => {
 dom.modelSelect?.addEventListener("change", handleControlChange);
 dom.modelSelectionMode?.addEventListener("change", handleControlChange);
 dom.executionMode?.addEventListener("change", handleControlChange);
-dom.searchModeSelect?.addEventListener("change", handleControlChange);
 dom.useRag?.addEventListener("change", handleControlChange);
 dom.googleSearchRescue?.addEventListener("change", () => {
   if (dom.googleSearchRescue.dataset.awxSettingsApplying === "true") return;
   dom.googleSearchRescue.dataset.rescueExplicit = "true";
   handleControlChange();
 });
-document.addEventListener("awx:rescue-owner-verified", () => persistControlSettings());
-dom.newChatBtn?.addEventListener("click", startNewChatSession);
+document.addEventListener("awx:rescue-owner-verified", () => persistControlSettings(storedControlSettings()?.source));
+dom.newChatBtn?.addEventListener("click", () => {
+  if (startNewChatSession() && historyPanel?.open) {
+    historyPanel.close();
+    requestAnimationFrame(() => dom.messageInput?.focus());
+  }
+});
 dom.chatMessages?.addEventListener("scroll", noteChatUserScrollIntent);
+window.addEventListener?.("resize", syncLatestAnswerShortcut);
+window.visualViewport?.addEventListener?.("resize", syncLatestAnswerShortcut);
 document.querySelectorAll(".qa[data-q]").forEach((button) => {
   button.addEventListener("click", handleQuickPromptClick);
 });
@@ -8178,8 +9602,7 @@ dom.form?.addEventListener("submit", (event) => {
 initializeContextSummary();
 if (!restoreStoredControlSettings()) {
   resetControlSettingsToDefaults();
-  const smokeProofDefaultsApplied = applySmokeProofControlDefaults();
-  syncControlStatus({ source: "factory", persist: !smokeProofDefaultsApplied });
+  syncControlStatus({ source: "factory" });
 }
 setComposerBusy(false);
 try {

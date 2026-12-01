@@ -2,6 +2,7 @@
   'use strict';
   const core = window.AwxSettingsCore;
   const fields = [...document.querySelectorAll('[data-preference]')];
+  const visibleKeys = new Set(fields.map(field => field.dataset.preference));
   const localStatus = document.getElementById('local-status');
   const catalogStatus = document.getElementById('model-catalog-status');
   const drafts=new Map();
@@ -9,7 +10,7 @@
   let saved={},undo=null,baseline=null,migration=false,saving=false,reloadGeneration=0,resetting=false;
   const saveButton=document.getElementById('local-save');
   const resetButton=document.getElementById('local-reset');
-  const names={model:'답변 AI',modelSelectionMode:'AI 사용 방식',executionMode:'실행 전략',searchMode:'웹 검색',useRag:'참고자료',temperature:'Temperature',topP:'Top P',frequencyPenalty:'Frequency penalty',presencePenalty:'Presence penalty',maxTokens:'Max tokens',ragAnswerPolicy:'근거 부족 시 답변',customInstructions:'추가 지침',responseTone:'말투',responseLength:'답변 길이',responseLanguage:'답변 언어',memoryMode:'대화 기억'};
+  const names={model:'답변 AI',modelSelectionMode:'AI 사용 방식',executionMode:'실행 전략',searchMode:'웹 검색',useRag:'참고자료',googleSearchRescueEnabled:'검색 자동 보강',alwaysSearchNaverBrave:'네이버·Brave 상시 검색',temperature:'Temperature',topP:'Top P',frequencyPenalty:'Frequency penalty',presencePenalty:'Presence penalty',maxTokens:'Max tokens',ragAnswerPolicy:'근거 부족 시 답변',customInstructions:'추가 지침',responseTone:'말투',responseLength:'답변 길이',responseLanguage:'답변 언어',memoryMode:'대화 기억'};
   const describe=v=>v===undefined||v===''?'기본 설정 따르기':String(v);
   const scopeNames={REQUEST:'이번 요청',SESSION:'현재 대화',USER:'개인 설정',ADMIN_DB:'서버 공통',ADMIN_CONFIG:'서버 구성',FACTORY:'공장 기본값'};
   let catalog = [];
@@ -72,7 +73,7 @@
         :baseline?'서버 개인 설정 · revision '+baseline.revision+' · 다음 새 대화부터 적용됩니다.':'서버 개인 설정 확인 중';
       if(baseline){
         const list=document.getElementById('personal-values');list.replaceChildren();
-        for(const key of core.PREFERENCE_KEYS){
+        for(const key of visibleKeys){
           const name=document.createElement('dt'),value=document.createElement('dd');
           name.textContent=key;
           value.textContent=String(baseline.effective[key])+' · '+(scopeNames[baseline.sources[key]]||'출처 미확인')+' · 다음 새 대화 기본값 · 공장값 '+String(baseline.factoryDefaults[key])
@@ -91,7 +92,7 @@
   }
 
   function fieldValue(key,value) {
-    if (['useRag','useWebSearch','googleSearchRescueEnabled'].includes(key)) return value === 'true';
+    if (['useRag','useWebSearch','googleSearchRescueEnabled','alwaysSearchNaverBrave'].includes(key)) return value === 'true';
     if (['temperature','topP','frequencyPenalty','presencePenalty','maxTokens'].includes(key)) return Number(value);
     return value;
   }
@@ -166,7 +167,7 @@
   document.getElementById('local-migrate').addEventListener('click',()=>{
     try{
       const values=core.readSettings(window.localStorage);
-      for(const[key,value]of Object.entries(values))drafts.set(key,String(value));
+      for(const[key,value]of Object.entries(values))if(visibleKeys.has(key))drafts.set(key,String(value));
       migration=true;render();localStatus.textContent='이전 브라우저 값 가져오기 미리보기 · 개인 기본값 저장을 눌러 적용하세요.';
     }catch{localStatus.textContent='이전 브라우저 설정 형식 오류 · 원본은 유지합니다.';}
   });
@@ -175,7 +176,7 @@
       const file=event.target.files?.[0];if(!file)return;
       if(file.size>core.MAX_BYTES)throw new Error('too_large');
       const values=core.importPreferences(await file.text());
-      for(const[key,value]of Object.entries(values))drafts.set(key,String(value));
+      for(const[key,value]of Object.entries(values))if(visibleKeys.has(key))drafts.set(key,String(value));
       render();localStatus.textContent='가져오기 미리보기 · 저장 버튼을 눌러 서버에 적용하세요.';
     }catch{localStatus.textContent='가져오기 실패 · 기존 값과 초안은 유지합니다.';}
     finally{event.target.value='';}
