@@ -1,0 +1,6 @@
+interface:
+  display_name: "Demo1 Session Preflight Cockpit"
+  short_description: "One-call session-startup preflight: tool pick, leases, memsync, cockpit"
+  default_prompt: "Use $demo1-session-preflight-cockpit at session or task start to run scripts/codex_turn_start_cli.py --ask \"<task>\" --compact for a single sub-second startup check."
+policy:
+  allow_implicit_invocation: true

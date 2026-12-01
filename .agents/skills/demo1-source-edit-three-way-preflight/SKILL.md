@@ -9,6 +9,15 @@ Freeze one redacted EvidenceSnapshot and create exactly three logical review
 packets before application-source mutation. The default process mode is
 `single-agent-logical-roles`; do not spawn mandatory subagents.
 
+## Fast-Path Exemptions (Skip Gate Completely)
+
+Do NOT run this three-way preflight for:
+1. **Read-only / Verification**: Analysis, log review, testing, status probes, and report generation.
+2. **Non-Product / Documentation / Scripts**: Edits to Markdown (`*.md`), scripts (`scripts/*`, `tools/*`), configuration fixtures, or test assets outside production Java roots.
+3. **Simple Local Quick Tasks**: Single reversible non-product files per `DEMO1-LOCAL-QUICK-TASKS.md`.
+4. **Isolated Test Harnesses**: Focused unit tests or mock fixtures with dedicated target leases.
+When exempt, proceed directly to target lease/preimage verification and execute with integer 0 exit.
+
 ## Fixed workflow
 
 1. Confirm Desktop root, active sourceSets, declared targets, live file hashes,
@@ -57,8 +66,9 @@ an index-dependent operation with `index-lock-present`, `snapshot-unfrozen`, `sc
 `tri-preflight-timeout` after `preflightWallClockMaxSeconds=120`. Reject on
 redaction failure or undeclared source write.
 
-For an index-independent edit or a prior GPU HOLD, use `scoped-blocker-recovery`
-to establish the operation scope. A lock observation alone does not fail this
+For an index-independent edit or a prior GPU HOLD, verify the declared file target
+manifest directly (`__patch_drop__/source_edit_session.ps1 -Action status -TargetManifest <file>`)
+without invoking external deprecated skills. A lock observation alone does not fail this
 preflight: require the existing scoped lease, writer, target-manifest and immediate
 preimage checks. This changes no query count, score, order-stability, or authority gate.
 

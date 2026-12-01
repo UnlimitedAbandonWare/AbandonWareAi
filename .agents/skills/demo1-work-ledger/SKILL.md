@@ -12,11 +12,12 @@ Git is not the change log (`AGENTS.md` `DEMO1-GIT-LOCAL-FIRST`): preimage bytes,
 SHA-256, and `difflib.unified_diff` in the cycle dir are the restore/diff evidence.
 ## When
 
-- Use for any task that creates/modifies/deletes/moves files under the project
-  root `<repo>`, by any agent (Codex, Devin, Grok,
-  Notebook producers).
-- Skip for read-only explanation, search, or status checks — no journal, no
+- Use for substantial application-source mutations under the project root `<repo>`,
+  by any agent (Codex, Devin, Grok, Notebook producers).
+- Skip for read-only explanation, search, probes, or status checks — no journal, no
   preimage needed.
+- Skip for single-file non-product edits, test fixtures, scripts, and simple local
+  tasks under `DEMO1-LOCAL-QUICK-TASKS.md` — direct edit with quick verification.
 - Application-source edits still require the existing gates
   (`demo1-source-edit-three-way-preflight`, target-scoped lease). This skill
   records work; it never grants mutation authority.

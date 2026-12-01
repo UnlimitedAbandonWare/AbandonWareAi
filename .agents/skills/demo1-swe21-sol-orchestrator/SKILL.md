@@ -1,0 +1,20 @@
+---
+name: demo1-swe21-sol-orchestrator
+description: Coordinate a managed Devin and SOL fleet, or resume a demo-1 development task between Antigravity and Codex using a manual Orchestra handoff.
+---
+
+# SWE-2.1 and Sol fleet recovery
+
+Open `docs/agents-rules/DEMO1-SWE21-SOL-ORCHESTRATION.md` from the demo-1 project root for fleet allocation and recovery. Pin the outcome checks and reconcile exact run IDs before allocating work. Choose an available agent for each task based on scope, difficulty, prior evidence, and the cost of transferring context. For independent acceptance, assign a reviewer who did not implement the change.
+
+Use one plan and manifest, and check host headroom before allocating independent work. Record queued, started, returned and accepted separately. Reconcile the original run ID, delivery evidence, and ownership before transferring work. When using another agent for delayed work, link the evidence to the original ID and preserve its observed native status. Resume from the last source-bound checkpoint after a stall.
+
+## Resume from GPT Pro or Codex Git memory
+
+Use the [Git memory procedure](../../../docs/agents-rules/DEMO1-SWE21-SOL-ORCHESTRATION.md#git-memory-between-gpt-pro-and-codex-desktop) when an instruction or checkpoint includes a repository, source branch, task ID, publication SHA and Orchestra signal ID. Run the pinned restore and retain its reference in the existing task journal. At a session restart, context compaction or worker transfer, restore that same reference and compare the current source scope before reusing an earlier check. Give a worker one verified evidence reference and one missing check for its scope. Keep the same work and run IDs in the local manifest and use the scoped lease before any edit.
+
+## Resume development in the other client
+
+Read [the manual handoff procedure](../../../docs/agents-rules/DEMO1-SWE21-SOL-ORCHESTRATION.md#manual-development-handoff) for the existing journal and signal commands. Use `orchestra_paste.py --continuation` for a development signal between `agy` and `codex`. The user opens the brief in the other client. From the brief or render receipt, take `signalStore` and validate the immediate parent there before registering a return for the same task. Recheck current HEAD, scope hashes, lease and prior test evidence. Carry the last valid evidence references and the next runnable check to the receiving session. Refresh the affected scopes when their inputs or membership change.
+
+Honor the user's chosen native Orchestrator and use its own coordination features when useful. Read [adaptive routing and measurement](../../../docs/agents-rules/DEMO1-SWE21-SOL-ORCHESTRATION.md#adaptive-routing-and-measurement) when selecting a route or comparing outcomes. For an application patch or Spring verification, use the existing scoped patch preflight and `demo1-chat-deploy-verify` when the affected surface calls for them.
