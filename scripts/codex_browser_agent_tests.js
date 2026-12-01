@@ -19,10 +19,10 @@ function makeDeps(over = {}) {
       const tool = String(args[0] || '');
       if (tool.includes('chat_practice_browser'))
         return { status: 0, stdout: JSON.stringify({ verdict: 'ALL_OK', calls: 2,
-          items: [{ selected: 'chatgpt-oauth:gpt-5.6-luna', observed: 'chatgpt-oauth:gpt-5.6-luna', http: 200, result: 'OK' }] }) };
+          items: [0, 1].map(index => ({ index, selected: 'chatgpt-oauth:gpt-5.6-luna', observed: 'chatgpt-oauth:gpt-5.6-luna', http: 200, result: 'OK' })) }) };
       if (tool.includes('chat_rag_golden_browser'))
         return { status: 0, stdout: JSON.stringify({ sends: 9,
-          results: [{ id: 'C1', verdict: 'PASS', reasons: [] }] }) };
+          results: ['C1', 'C2', 'C5', 'C3', 'C4', 'C6', 'C7', 'C8'].map(id => ({ id, round: 1, verdict: 'PASS', reasons: [] })) }) };
       if (tool.includes('phase2_full_app'))
         return { status: 0, stdout: JSON.stringify({ fullApplicationBrowserChecks: 12,
           modelPolicy: { http: 200, checkVerdict: 'OK' } }) };
@@ -32,7 +32,7 @@ function makeDeps(over = {}) {
         return { status: 0, stdout: JSON.stringify({ verdict: 'DONE',
           summary: { cells: 6, pass: 6, fail: 0, blocked: 0, not_observed: 0 } }) };
       if (tool.includes('trace_dock_browser_probe'))
-        return { status: 0, stdout: 'probe-ok' };
+        return { status: 0, stdout: JSON.stringify({ verdict: 'PASS', evidenceVerdict: 'PASS', acceptance: { scope: 'trace-dock-only', individualChecks: 'PASS', assetEvidence: 'PASS' } }) };
       return { status: 0, stdout: '{}' };
     },
     getCatalog: async () => [
@@ -48,8 +48,14 @@ function makeDeps(over = {}) {
     usageRows: run => [],
     exists: p => true,
     now: () => Date.now(),
-    faultDriver: async () => ({ verdict: 'PASS',
-      cells: [{ scenario: 'error-late', verdict: 'PASS', reasons: [] }], generations: 0 }),
+    faultDriver: async (suite, options) => ({ verdict: 'PASS',
+      cells: suite.scenarios.map(scenario => {
+        const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/aGQAAAAASUVORK5CYII=', 'base64');
+        const screenshot = path.join(options.shotDir, scenario + '.png');
+        fs.writeFileSync(screenshot, png);
+        return { scenario, verdict: 'PASS', observed: true, reasons: [], screenshot,
+          screenshotCaptured: true, screenshotSha256: require('node:crypto').createHash('sha256').update(png).digest('hex') };
+      }), generations: 0 }),
     env: {},
   };
   return Object.assign(deps, over);
@@ -159,7 +165,7 @@ test('all-dead smoke results propagate api_blocked to later generation suites', 
       return { status: 6, stdout: JSON.stringify({ verdict: 'MIXED', calls: 2, items: [
         { selected: 'chatgpt-oauth:gpt-5.6-luna', observed: null, http: 503, result: 'BLOCKED_API' },
         { selected: 'chatgpt-oauth:gpt-5.6-luna', observed: null, http: 503, result: 'BLOCKED_API' }] }) };
-    if (tool.includes('trace_dock')) return { status: 0, stdout: 'ok' };
+    if (tool.includes('trace_dock')) return { status: 0, stdout: JSON.stringify({ verdict: 'PASS', evidenceVerdict: 'PASS', acceptance: { scope: 'trace-dock-only', individualChecks: 'PASS', assetEvidence: 'PASS' } }) };
     return { status: 0, stdout: '{}' };
   } });
   const result = await runAgent(opts({}), deps);
@@ -189,4 +195,257 @@ test('--only runs a single bundle and generation totals come from the usage ledg
   assert.equal(result.suites[0].generations, 2);
   assert.equal(result.generations.used, 2);
   assert.equal(result.generations.perModel['chatgpt-oauth:gpt-5.6-luna'], 2);
+});
+
+test('empty golden observations never pass', async () => {
+  const r = await runAgent(opts({ only: 'golden' }), makeDeps({
+    spawn: () => ({ status: 0, stdout: JSON.stringify({ results: [], sends: 0 }) }) }));
+  assert.notEqual(r.suites[0].verdict, 'PASS');
+  assert.notEqual(r.verdict, 'PASS');
+});
+
+test('blocked golden observations remain blocked at aggregate level', async () => {
+  const r = await runAgent(opts({ only: 'golden' }), makeDeps({
+    spawn: () => ({ status: 0, stdout: JSON.stringify({ results: [{ id: 'C1', verdict: 'BLOCKED' }] }) }) }));
+  assert.equal(r.suites[0].verdict, 'BLOCKED');
+  assert.notEqual(r.verdict, 'PASS');
+});
+
+test('unknown golden observation is not a success', async () => {
+  const r = await runAgent(opts({ only: 'golden' }), makeDeps({
+    spawn: () => ({ status: 0, stdout: JSON.stringify({ results: [{ id: 'C1', verdict: 'UNKNOWN' }] }) }) }));
+  assert.notEqual(r.suites[0].verdict, 'PASS');
+});
+
+test('empty smoke ALL_OK is not an observed success', async () => {
+  const r = await runAgent(opts({ only: 'smoke' }), makeDeps({
+    spawn: () => ({ status: 0, stdout: JSON.stringify({ verdict: 'ALL_OK', items: [] }) }) }));
+  assert.notEqual(r.verdict, 'PASS');
+});
+
+for (const summary of [undefined, { cells: 0, pass: 0, fail: 0, blocked: 0, not_observed: 0 },
+  { cells: 1, pass: 0, fail: 0, blocked: 1, not_observed: 0 },
+  { cells: 1, pass: 0, fail: 0, blocked: 0, not_observed: 1 }]) {
+  test('gesture DONE cannot hide absent/blocked/unobserved cells ' + JSON.stringify(summary), async () => {
+    const deps = makeDeps({ spawn: (_f, args) => String(args[0]).includes('_tests')
+      ? { status: 0, stdout: 'ok' } : { status: 0, stdout: JSON.stringify({ verdict: 'DONE', summary }) } });
+    const r = await runAgent(opts({ only: 'gesture' }), deps);
+    assert.notEqual(r.suites[0].verdict, 'PASS');
+    assert.notEqual(r.verdict, 'PASS');
+  });
+}
+
+test('fault PASS with no cells is not an observation', async () => {
+  const r = await runAgent(opts({ only: 'fault' }), makeDeps({
+    faultDriver: async () => ({ verdict: 'PASS', cells: [] }) }));
+  assert.notEqual(r.verdict, 'PASS');
+});
+
+test('fault screenshot failure cannot remain PASS', async () => {
+  const r = await runAgent(opts({ only: 'fault' }), makeDeps({ faultDriver: async () => ({
+    verdict: 'PASS', cells: [{ scenario: 'error-late', verdict: 'PASS', screenshotCaptured: false }]
+  }) }));
+  assert.notEqual(r.verdict, 'PASS');
+});
+
+test('trace exit zero without structured observations is not a PASS', async () => {
+  const r = await runAgent(opts({ only: 'trace' }), makeDeps({ spawn: () => ({ status: 0, stdout: 'ok' }) }));
+  assert.notEqual(r.verdict, 'PASS');
+});
+
+test('a dry-run is PLANNED and never aggregate PASS', async () => {
+  const r = await runAgent(opts({ dryRun: true }), makeDeps());
+  assert.equal(r.verdict, 'PLANNED');
+});
+
+test('offline synthetic skips catalog policy usage and child tools', async () => {
+  const forbidden = () => { throw Error('unexpected_live_or_policy_call'); };
+  const r = await runAgent(opts({ offlineSynthetic: true, only: 'fault' }), makeDeps({
+    getCatalog: forbidden, policy: forbidden, usageRows: forbidden, spawn: forbidden }));
+  assert.equal(r.mode, 'offline-synthetic');
+  assert.equal(r.generations.used, 0);
+  assert.equal(r.preflight.catalog, 'NOT_APPLICABLE');
+});
+
+test('offline flag accepts only fault and does not broaden suite selection', () => {
+  assert.equal(parseArgs(['--offline-synthetic']).offlineSynthetic, true);
+  assert.throws(() => parseArgs(['--offline-synthetic', '--only', 'trace']), /offline_synthetic/);
+});
+
+test('mixed known and unknown selection is rejected before preflight', async () => {
+  const forbidden = () => { throw Error('preflight_must_not_run'); };
+  const r = await runAgent(opts({ only: 'fault,unknown' }), makeDeps({ getCatalog: forbidden, policy: forbidden }));
+  assert.equal(r.verdict, 'USAGE');
+});
+
+test('same-input historical PLANNED remains PLANNED without reusing execution', async () => {
+  const first = await runAgent(opts({ dryRun: true, evidenceStage: 'candidate' }), makeDeps());
+  const second = await runAgent(opts({ dryRun: true, evidenceStage: 'candidate', compareEvidence: first.evidence.json }), makeDeps());
+  assert.equal(second.history.state, 'MATCH_RECORDED_INPUTS_ONLY');
+  assert.equal(second.history.reusedExecution, false);
+  assert.equal(second.verdict, 'PLANNED');
+  assert.equal(second.counts.reportedRows, 0);
+});
+
+test('candidate historical evidence cannot match source stage', async () => {
+  const first = await runAgent(opts({ dryRun: true, evidenceStage: 'candidate' }), makeDeps());
+  const second = await runAgent(opts({ dryRun: true, evidenceStage: 'source', compareEvidence: first.evidence.json }), makeDeps());
+  assert.equal(second.history.state, 'CONDITIONS_DIFFER');
+});
+
+test('legacy evidence with no conditions is incomplete', async () => {
+  const ledger = tempLedger();
+  const legacy = path.join(ledger, 'legacy.json');
+  fs.writeFileSync(legacy, JSON.stringify({ verdict: 'PASS' }));
+  const r = await runAgent(opts({ dryRun: true, evidenceStage: 'candidate', compareEvidence: legacy }), makeDeps());
+  assert.equal(r.history.state, 'REFERENCE_INCOMPLETE');
+});
+
+test('a missing historical screenshot invalidates its artifact reference', async () => {
+  const first = await runAgent(opts({ only: 'fault', evidenceStage: 'candidate' }), makeDeps());
+  assert.equal(first.verdict, 'PASS');
+  fs.unlinkSync(first.suites[0].cells[0].screenshot); // Explicit missing historical artifact.
+  const second = await runAgent(opts({ only: 'fault', evidenceStage: 'candidate', compareEvidence: first.evidence.json }), makeDeps());
+  assert.equal(second.history.state, 'REFERENCE_ARTIFACT_INVALID');
+  assert.equal(second.history.reusedExecution, false);
+});
+
+test('child failure cannot be overridden by a successful JSON verdict', async () => {
+  const deps = makeDeps();
+  const spawn = deps.spawn;
+  deps.spawn = (...args) => ({ ...spawn(...args), status: 1 });
+  const r = await runAgent(opts({ only: 'smoke' }), deps);
+  assert.equal(r.verdict, 'FAIL');
+});
+
+test('matrix JSON before its textual summary is still observed', async () => {
+  const deps = makeDeps();
+  const spawn = deps.spawn;
+  deps.spawn = (...args) => {
+    const out = spawn(...args);
+    if (String(args[1][0]).endsWith('chat_auth_model_matrix_browser.js')) out.stdout += '\n[matrix] cells=6 pass=6';
+    return out;
+  };
+  const r = await runAgent(opts({ only: 'gesture' }), deps);
+  assert.equal(r.verdict, 'PASS');
+});
+
+for (const [url, method] of [['http://fixture.invalid/api/unexpected', 'POST'],
+  ['https://external.invalid/api/chat/stream', 'POST'], ['http://fixture.invalid/api/chat/stream', 'GET']]) {
+  test('offline unexpected requests are aborted ' + method + ' ' + url, async () => {
+    const { routeOffline } = require('./codex_browser_agent');
+    let handler, aborts = 0, continues = 0;
+    const errors = [];
+    const context = { route: async (_p, cb) => { handler = cb; }, routeWebSocket: async () => {} };
+    await routeOffline(context, 'http://fixture.invalid', 'error-late', errors);
+    await handler({ request: () => ({ url: () => url, method: () => method }),
+      abort: async () => { aborts++; }, continue: async () => { continues++; },
+      fulfill: async () => assert.fail('unexpected request cannot receive a success fixture') });
+    assert.equal(aborts, 1);
+    assert.equal(continues, 0);
+    assert.equal(errors.length, 1);
+  });
+}
+
+test('offline websocket is closed and recorded', async () => {
+  const { routeOffline } = require('./codex_browser_agent');
+  let handler, closed = 0;
+  const errors = [];
+  await routeOffline({ route: async () => {}, routeWebSocket: async (_p, cb) => { handler = cb; } },
+    'http://fixture.invalid', 'error-late', errors);
+  handler({ url: () => 'wss://external.invalid/socket', close: () => { closed++; } });
+  assert.equal(closed, 1);
+  assert.equal(errors.length, 1);
+});
+
+test('offline mode refuses an unavailable websocket interceptor', async () => {
+  const { routeOffline } = require('./codex_browser_agent');
+  await assert.rejects(routeOffline({ route: async () => {} }, 'http://fixture.invalid', 'error-late', []),
+    /offline_websocket_interception_unavailable/);
+});
+
+test('input drift during a suite invalidates its PASS', async () => {
+  const ledger = tempLedger();
+  const tool = path.join(ledger, 'known-fixture.js');
+  fs.writeFileSync(tool, '// before');
+  const suites = path.join(ledger, 'suites.json');
+  fs.writeFileSync(suites, JSON.stringify({ suites: [{ id: 'fault', tool, estGenerations: 0, purpose: 'none',
+    scenarios: ['error-late', 'cancel-late'] }] }));
+  const deps = makeDeps();
+  const driver = deps.faultDriver;
+  deps.faultDriver = async (...args) => { fs.writeFileSync(tool, '// after'); return driver(...args); };
+  const r = await runAgent(opts({ only: 'fault', suites }), deps);
+  assert.equal(r.suites[0].verdict, 'PASS');
+  assert.equal(r.inputCurrentness, 'DRIFT');
+  assert.equal(r.verdict, 'FAIL');
+});
+
+test('trace JSON PASS without acceptance observations is not a PASS', async () => {
+  const r = await runAgent(opts({ only: 'trace' }), makeDeps({
+    spawn: () => ({ status: 0, stdout: JSON.stringify({ verdict: 'PASS', evidenceVerdict: 'PASS' }) }) }));
+  assert.notEqual(r.verdict, 'PASS');
+});
+
+test('offline ACK and cancel are limited to the exact synthetic run identity', async () => {
+  const { routeOffline } = require('./codex_browser_agent');
+  let handler, continued = 0, aborted = 0, fulfilled = [];
+  const failures = [];
+  const offline = await routeOffline({ route: async (_p, cb) => { handler = cb; }, routeWebSocket: async () => {} },
+    'http://fixture.invalid', 'cancel-late', failures);
+  const request = (endpoint, payload) => handler({ request: () => ({ method: () => 'POST',
+    url: () => 'http://fixture.invalid' + endpoint, postDataJSON: () => payload }),
+    continue: async () => { continued++; }, abort: async () => { aborted++; },
+    fulfill: async value => { fulfilled.push(JSON.parse(value.body)); } });
+  await request('/api/chat/ack', { sessionId: 424242, runToken: 'wrong-run', phase: 'ready' });
+  assert.equal(aborted, 1);
+  assert.equal(offline.state.acknowledged, false);
+  await request('/api/chat/ack', { sessionId: 424242, runToken: 'synthetic-run', phase: 'ready' });
+  assert.equal(fulfilled[0].acknowledged, true);
+  await request('/api/chat/cancel', { sessionId: 424242, runToken: 'synthetic-run' });
+  assert.equal(continued, 1);
+  assert.equal(offline.state.cancelled, true);
+});
+
+test('offline session reads cannot broaden to a different conversation', async () => {
+  const { routeOffline } = require('./codex_browser_agent');
+  let handler, aborted = 0;
+  await routeOffline({ route: async (_p, cb) => { handler = cb; }, routeWebSocket: async () => {} },
+    'http://fixture.invalid', 'cancel-late', []);
+  await handler({ request: () => ({ method: () => 'GET', url: () => 'http://fixture.invalid/api/chat/sessions/999?restoreProbe=true' }),
+    abort: async () => { aborted++; }, fulfill: async () => assert.fail('different session must be rejected') });
+  assert.equal(aborted, 1);
+});
+
+test('zero-generation offline mode reports a zero generation limit', async () => {
+  const r = await runAgent(opts({ offlineSynthetic: true, only: 'fault' }), makeDeps());
+  assert.equal(r.generations.limit, 0);
+  assert.equal(r.counts.observedFaultCells, 2);
+});
+
+test('fault rows without observed=true cannot be a PASS', async () => {
+  const deps = makeDeps();
+  const driver = deps.faultDriver;
+  deps.faultDriver = async (...args) => {
+    const out = await driver(...args);
+    out.cells.forEach(c => { delete c.observed; });
+    return out;
+  };
+  const r = await runAgent(opts({ only: 'fault' }), deps);
+  assert.notEqual(r.verdict, 'PASS');
+  assert.equal(r.counts.observedFaultCells, 0);
+});
+
+test('negative fixture counts cannot create a matrix PASS', async () => {
+  const deps = makeDeps({ spawn: (_f, args) => String(args[0]).includes('_tests')
+    ? { status: 0, stdout: 'ok' } : { status: 0, stdout: JSON.stringify({ verdict: 'DONE',
+      summary: { cells: 1, fixtureCells: -1, pass: 0, fail: 0, blocked: 0, not_observed: 0 } }) } });
+  const r = await runAgent(opts({ only: 'gesture' }), deps);
+  assert.notEqual(r.verdict, 'PASS');
+});
+
+test('an API block does not hide an independently observed fault failure', async () => {
+  const r = await runAgent(opts({ only: 'fault,smoke' }), makeDeps({ getCatalog: async () => [],
+    faultDriver: async () => ({ verdict: 'FAIL', cells: [], reasons: ['fixture_failed'] }) }));
+  assert.equal(r.verdict, 'FAIL');
+  assert.equal(r.suites.find(s => s.id === 'smoke').verdict, 'NOT_RUN');
 });

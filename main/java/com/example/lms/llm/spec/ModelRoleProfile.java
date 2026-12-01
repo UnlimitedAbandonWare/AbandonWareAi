@@ -87,7 +87,7 @@ public record ModelRoleProfile(ModelKey modelKey, TierReference nominalTier, Set
         catch (IllegalArgumentException ex) { tier = Tier.UNKNOWN; }
         Set<Role> roles = new java.util.HashSet<>();
         if (m.get("supportedRoles") instanceof java.util.Collection<?> values) for (Object v : values) {
-            try { roles.add(Role.valueOf(String.valueOf(v))); } catch (IllegalArgumentException ignored) { }
+            try { roles.add(Role.valueOf(String.valueOf(v))); } catch (IllegalArgumentException ignored) { System.getLogger(ModelRoleProfile.class.getName()).log(System.Logger.Level.DEBUG,"catalog role label unrecognized",ignored);}
         }
         // Catalog capability labels are not adapter/endpoint verification.
         ModelCapabilities.Profile caps = ModelCapabilities.Profile.unknown();

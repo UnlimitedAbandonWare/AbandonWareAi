@@ -21,15 +21,16 @@ PATTERNS = [
     ("symbol_log_missing", r"symbol:\s+variable\s+log", "lombok", "Logger 정의 또는 Lombok @Slf4j 필요"),
 ]
 PATTERN_REGEX = [(pid, re.compile(rx, re.IGNORECASE), cat, hint) for pid, rx, cat, hint in PATTERNS]
-SECRET_FRAGMENT_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_])(?:"
-    r"sk-[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{20,}|"
-    r"gsk_[A-Za-z0-9_-]{20,}|pcsk_[A-Za-z0-9_-]{20,}|"
-    r"sb_(?:secret|publishable)_[A-Za-z0-9_-]{10,}|sbp_[A-Za-z0-9_-]{10,}|"
-    r"(?:authorization|cookie)\s*[:=]\s*[^\r\n]+|"
-    r"(?:password|passwd|pwd|client[-_.]?secret|api[-_.]?key|token)\s*[:=]\s*\S+|"
-    r"bearer\s+[A-Za-z0-9._~+/=-]{12,})"
-)
+if __package__:
+    from .build_error_secret_mask import SECRET_FRAGMENT_RE
+else:
+    # Direct scripts and spec_from_file_location callers need a sibling path.
+    import importlib.util as _importlib_util
+    _mask_spec = _importlib_util.spec_from_file_location(
+        "build_error_secret_mask", os.path.join(os.path.dirname(__file__), "build_error_secret_mask.py"))
+    _mask_module = _importlib_util.module_from_spec(_mask_spec)
+    _mask_spec.loader.exec_module(_mask_module)
+    SECRET_FRAGMENT_RE = _mask_module.SECRET_FRAGMENT_RE
 
 def scan_text(text: str):
     counts = collections.Counter()

@@ -120,8 +120,10 @@ class FailurePatternMemoryTailIoTest {
         Path p=write("recall", "{\"kind\":\"wanted\",\"patchAction\":\"old\"}\n" + rows(0,1_000,"\n",true));
         FailurePatternMemoryService service=service(p);
         assertEquals(0, service.recall(Map.of("kind","wanted")).get("matchCount"));
-        Files.writeString(p,"{\"kind\":\"wanted\",\"patchAction\":\"latest\"}\n",java.nio.file.StandardOpenOption.APPEND);
-        Map<String,Object> result=service.recall(Map.of("kind","wanted"));
+        service.record(Map.of("kind","wanted", "patchAction","latest", "sourceSha256","a".repeat(64),
+                "contractRevision","tail.v1", "scopeHash12","b".repeat(12)));
+        Map<String,Object> result=service.recall(Map.of("kind","wanted", "sourceSha256","a".repeat(64),
+                "contractRevision","tail.v1", "scopeHash12","b".repeat(12)));
         assertEquals(1,result.get("matchCount"));
         assertEquals("latest",result.get("recommendedAction"));
     }

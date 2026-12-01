@@ -3,7 +3,7 @@
 ## Verified In This Checkout
 
 - CWD: `<repo>`
-- Existing repo-local skills: `.agents/skills/context-purity-vector-memory`, `.agents/skills/judge-recovery`
+- Existing repo-local skills: `.agents/skills/context-purity-vector-memory` (REMOVED/not installed 2026-11-02 audit), `.agents/skills/judge-recovery` (REMOVED/not installed 2026-11-02 audit)
 - Root build files: `settings.gradle`, `settings.gradle.kts`, `build.gradle.kts`, `app/build.gradle.kts`
 - Root `settings.gradle` includes `:app`; `:demo-1` and `:lms-core` are gated by `includeLegacyModules`.
 - Root `build.gradle.kts` sets Java 17, Spring Boot 3.3.4, and `dev.langchain4j:langchain4j` plus `langchain4j-open-ai` at `1.0.1`.

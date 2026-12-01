@@ -1,6 +1,6 @@
 ---
 name: demo1-rag-resilience-observability
-description: "Use when working on demo-1 resilience, failure learning"
+description: "Use when working on demo-1 resilience, failure learning · 복원력 관측"
 ---
 
 # Demo1 RAG Resilience Observability

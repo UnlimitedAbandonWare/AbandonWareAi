@@ -2,6 +2,7 @@ package com.example.lms.transform;
 
 import static com.example.lms.transform.QueryTransformerFailureSupport.*;
 
+import ai.abandonware.nova.orch.aop.LlmRouterAspect;
 import ai.abandonware.nova.orch.failpattern.FailurePatternOrchestrator;
 
 import com.example.lms.infra.resilience.FriendShieldPatternDetector;
@@ -24,6 +25,7 @@ import java.util.*;
 import java.util.Objects;
 import java.util.regex.Pattern;
 import dev.langchain4j.model.chat.ChatModel;
+import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.data.message.SystemMessage;
 import dev.langchain4j.data.message.UserMessage;
 import org.springframework.lang.Nullable;
@@ -228,6 +230,24 @@ public class QueryTransformer {
      */
     @org.springframework.beans.factory.annotation.Value("${query-transformer.llm.min-live-budget-ms:0}")
     private long llmMinLiveBudgetMs;
+
+    // API-first lane for the rewrite call: one bounded registered cloud route
+    // via LlmRouterAspect.apiAttempt (never enters local/auto fallback); the
+    // local fastChatModel stays the last resort.
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private LlmRouterAspect llmRouterAspect;
+
+    @org.springframework.beans.factory.annotation.Value("${query-transformer.api-first.enabled:true}")
+    private boolean apiFirstEnabled;
+
+    @org.springframework.beans.factory.annotation.Value("${query-transformer.api-first.route:api3}")
+    private String apiFirstRoute;
+
+    @org.springframework.beans.factory.annotation.Value("${query-transformer.api-first.timeout-ms:1500}")
+    private int apiFirstTimeoutMs;
+
+    @org.springframework.beans.factory.annotation.Value("${query-transformer.api-first.max-tokens:256}")
+    private int apiFirstMaxTokens;
 
     /**
      * Local soft-cooldown window for transient QTX LLM failures (model loading /
@@ -1179,6 +1199,24 @@ public class QueryTransformer {
         }
     }
 
+    /**
+     * API-first lane: one bounded registered cloud-route attempt; returns null
+     * when disabled or unavailable so the local fastChatModel stays the last
+     * resort.
+     */
+    private ChatModel apiLaneOrNull() {
+        if (!apiFirstEnabled || llmRouterAspect == null) {
+            return null;
+        }
+        try {
+            return llmRouterAspect.apiAttempt(apiFirstRoute, apiFirstTimeoutMs, apiFirstMaxTokens);
+        } catch (RuntimeException unavailable) {
+            TraceStore.inc("qtx.apiLane.unavailable");
+            TraceStore.putIfAbsent("qtx.apiLane.unavailableType", unavailable.getClass().getSimpleName());
+            return null;
+        }
+    }
+
     /** LangChain4j 표준 메시지 호출로 LLM을 실행 */
     private String runLLM(String prompt) {
         final String breakerKey = NightmareKeys.QUERY_TRANSFORMER_RUN_LLM;
@@ -1260,14 +1298,49 @@ public class QueryTransformer {
         long started = System.nanoTime();
         String queryTransformerPromptForMessage = prompt;
         try {
-            String text = chatModel.chat(List.of(
+            List<ChatMessage> qtxMessages = List.of(
                     SystemMessage.from("""
                             간결하고 한 줄로만 응답하세요.
                             - 고유명사에 대해 확실히 알지 못하는 속성은 절대로 추측하거나 창작하지 마세요.
                             - 모르는 경우 원문의 표현만 약간 정리하거나, 검색에 도움이 되는 일반적인 키워드만 제안하세요.
                             - 존재하지 않는 조직명, 집단, 세계관 설정을 만들어내지 마세요.
                             """),
-                    UserMessage.from(queryTransformerPromptForMessage))).aiMessage().text();
+                    UserMessage.from(queryTransformerPromptForMessage));
+            String text = null;
+            ChatModel apiLane = apiLaneOrNull();
+            if (apiLane != null) {
+                long apiStarted = System.nanoTime();
+                try {
+                    var apiResp = apiLane.chat(qtxMessages);
+                    if (apiResp != null && apiResp.aiMessage() != null
+                            && apiResp.aiMessage().text() != null && !apiResp.aiMessage().text().isBlank()) {
+                        text = apiResp.aiMessage().text();
+                        try {
+                            TraceStore.put("qtx.apiLane.used",
+                                    SafeRedactor.traceLabelOrFallback(apiFirstRoute, "api"));
+                            TraceStore.put("qtx.apiLane.latencyMs",
+                                    Math.max(0L, (System.nanoTime() - apiStarted) / 1_000_000L));
+                            TraceStore.inc("qtx.apiLane.used.count");
+                        } catch (RuntimeException traceFailure) {
+                            traceSuppressed("apiLane.trace");
+                        }
+                    }
+                } catch (RuntimeException apiFailure) {
+                    try {
+                        TraceStore.inc("qtx.apiLane.failed");
+                        TraceStore.putIfAbsent("qtx.apiLane.errorType", apiFailure.getClass().getSimpleName());
+                        TraceStore.put("qtx.apiLane.latencyMs",
+                                Math.max(0L, (System.nanoTime() - apiStarted) / 1_000_000L));
+                    } catch (RuntimeException traceFailure) {
+                        traceSuppressed("apiLane.failTrace");
+                    }
+                    log.debug("[QueryTransformer] api lane unavailable; falling back to local fast lane. errorType={}",
+                            apiFailure.getClass().getSimpleName());
+                }
+            }
+            if (text == null || text.isBlank()) {
+                text = chatModel.chat(qtxMessages).aiMessage().text();
+            }
 
             // 빈 응답은 "옵션(QTX) 단계"에서는 soft-failure로 처리:
             // - breaker 과민 트립을 막고

@@ -1,0 +1,12 @@
+﻿{
+    "targets":  [
+                    {
+                        "path":  "main/java/com/example/lms/api/ChatConversationExportSupport.java",
+                        "sha256":  "9B9F249E9BC2D7D4D7FCD5657BCC2DE5DBACC1945E5688D9A693808BB0EE7706"
+                    },
+                    {
+                        "path":  "src/chatUiTest/java/com/example/lms/api/ChatConversationExportContractTest.java",
+                        "sha256":  "ABB6F51F6E244278BD0BD7E9ED3D2FB28D8B7BF12D54F6B5F4625B5AF7B5038F"
+                    }
+                ]
+}

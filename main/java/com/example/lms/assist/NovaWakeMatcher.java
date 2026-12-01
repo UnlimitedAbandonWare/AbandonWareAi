@@ -9,6 +9,11 @@ import java.util.regex.Pattern;
 public final class NovaWakeMatcher {
     private NovaWakeMatcher(){}
     public record Match(int start,int end,String question){@Override public String toString(){return "NovaWakeMatch[redacted]";}}
+    static Optional<Match> findCommand(String text,String wake){
+        var match=find(text,wake);if(match.isEmpty())return match;
+        String prefix=text.substring(0,match.get().start()).strip();
+        return prefix.matches("[\\p{P}\\p{Z}\\s]*")||prefix.matches("(?s).*[.!?。！？][\\p{P}\\p{Z}\\s]*")?match:Optional.empty();
+    }
     public static Optional<Match> find(String raw,String wake){
         if(raw==null||wake==null||wake.isBlank())return Optional.empty();
         var normalized=new StringBuilder();var starts=new ArrayList<Integer>();var ends=new ArrayList<Integer>();

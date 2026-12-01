@@ -37,6 +37,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -46,8 +47,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class OpenAiResponsesChatModelTest {
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
-    void mainAnswerContinuesOutputLimitOnceWithoutRepeatingItsPrefix(boolean oauth) throws Exception {
+    @org.junit.jupiter.params.provider.CsvSource({"false,false", "true,false", "true,true"})
+    void mainAnswerContinuesOutputLimitOnceWithoutRepeatingItsPrefix(boolean oauth, boolean withImage) throws Exception {
         var requests = new java.util.concurrent.CopyOnWriteArrayList<Map<?, ?>>();
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/v1/responses", exchange -> {
@@ -73,13 +74,58 @@ class OpenAiResponsesChatModelTest {
             var model = oauth ? new OpenAiResponsesChatModel(base, "gpt-5.6-sol", 5_000L, () -> "synthetic-oauth-bearer")
                     : new OpenAiResponsesChatModel(base, "synthetic-api-key-value", "gpt-5.6-sol", 5_000L,
                             null, "primary", null, null, 2048);
+            byte[] imageBytes = null;
+            UserMessage message = UserMessage.from("synthetic probe");
+            if (withImage) {
+                var image = new java.awt.image.BufferedImage(32, 32, java.awt.image.BufferedImage.TYPE_INT_RGB);
+                for (int y = 0; y < 32; y++) {
+                    for (int x = 0; x < 32; x++) {
+                        image.setRGB(x, y, ((x / 8 + y / 8) % 2 == 0) ? 0x336699 : 0xffcc33);
+                    }
+                }
+                var encoded = new java.io.ByteArrayOutputStream();
+                assertTrue(javax.imageio.ImageIO.write(image, "png", encoded));
+                imageBytes = encoded.toByteArray();
+                message = UserMessage.from(TextContent.from("synthetic probe"),
+                        ImageContent.from(Base64.getEncoder().encodeToString(imageBytes), "image/png"));
+            }
             var answer = com.example.lms.llm.TimedChatModelCaller.chatResponse(model,
-                    List.of(UserMessage.from("synthetic probe")), java.time.Duration.ofSeconds(10),
+                    List.of(message), java.time.Duration.ofSeconds(10),
                     "chat_draft", "gpt-5.6-sol", null, null);
             assertEquals("The answer is complete.", answer.aiMessage().text());
             assertEquals(dev.langchain4j.model.output.FinishReason.STOP, answer.finishReason());
             assertEquals(4096, answer.tokenUsage().outputTokenCount());
             assertEquals(2, requests.size());
+            if (withImage) {
+                for (var request : requests) {
+                    var wireInput = (List<?>) request.get("input");
+                    var originalUser = (Map<?, ?>) wireInput.get(0);
+                    assertEquals("user", originalUser.get("role"));
+                    var content = (List<?>) originalUser.get("content");
+                    assertEquals(2, content.size());
+                    assertEquals("input_text", ((Map<?, ?>) content.get(0)).get("type"));
+                    assertEquals("synthetic probe", ((Map<?, ?>) content.get(0)).get("text"));
+                    var imagePart = (Map<?, ?>) content.get(1);
+                    assertEquals("input_image", imagePart.get("type"));
+                    String imageUrl = (String) imagePart.get("image_url");
+                    assertTrue(imageUrl.startsWith("data:image/png;base64,"));
+                    byte[] receivedImage = Base64.getDecoder().decode(imageUrl.substring("data:image/png;base64,".length()));
+                    assertArrayEquals(imageBytes, receivedImage, "both HTTP requests keep the original PNG bytes");
+                    var decoded = javax.imageio.ImageIO.read(new java.io.ByteArrayInputStream(receivedImage));
+                    assertNotNull(decoded);
+                    assertEquals(32, decoded.getWidth());
+                    assertEquals(32, decoded.getHeight());
+                    int imageCount = 0;
+                    for (var item : wireInput) {
+                        if (((Map<?, ?>) item).get("content") instanceof List<?> parts) {
+                            for (var part : parts) {
+                                if ("input_image".equals(((Map<?, ?>) part).get("type"))) imageCount++;
+                            }
+                        }
+                    }
+                    assertEquals(1, imageCount, "continuation must not duplicate the photo");
+                }
+            }
             var input = (List<?>) requests.get(1).get("input");
             assertEquals("assistant", ((Map<?, ?>) input.get(input.size() - 2)).get("role"));
             assertTrue(new ObjectMapper().writeValueAsString(input).contains("The answer is "));
@@ -165,6 +211,54 @@ class OpenAiResponsesChatModelTest {
         assertEquals("OLDER_ASSISTANT_MARKER", wire.path("input").get(2).path("content").asText());
         assertEquals("CURRENT_QUESTION_MARKER",
                 wire.path("input").get(3).path("content").get(0).path("text").asText());
+    }
+
+    @Test
+    void oauthInlineImageReachesTheExistingResponsesTransport() throws Exception {
+        var received = new AtomicReference<String>();
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/responses", exchange -> {
+            calls.incrementAndGet();
+            received.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            var body = ("event: response.completed\ndata: {\"type\":\"response.completed\","
+                    + "\"response\":{\"id\":\"synthetic-image\",\"model\":\"synthetic-vision\","
+                    + "\"status\":\"completed\",\"output_text\":\"synthetic image answer\"}}\n\n")
+                    .getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, body.length);
+            try (var output = exchange.getResponseBody()) { output.write(body); }
+        });
+        server.start();
+        try {
+            var model = new OpenAiResponsesChatModel("http://127.0.0.1:" + server.getAddress().getPort() + "/v1",
+                    "synthetic-vision", 5_000L, () -> "synthetic-oauth-bearer");
+            var result = model.chat(List.of(UserMessage.from(TextContent.from("read this image"),
+                    ImageContent.from("QUJD", "image/jpeg"))));
+            assertEquals("synthetic image answer", result.aiMessage().text());
+            assertEquals(1, calls.get());
+            var wire = new ObjectMapper().readTree(received.get());
+            assertEquals("synthetic-vision", wire.path("model").asText());
+            var parts = wire.path("input").get(0).path("content");
+            assertEquals(2, parts.size());
+            assertEquals("input_text", parts.get(0).path("type").asText());
+            assertEquals("read this image", parts.get(0).path("text").asText());
+            assertEquals("input_image", parts.get(1).path("type").asText());
+            assertEquals("data:image/jpeg;base64,QUJD", parts.get(1).path("image_url").asText());
+        } finally { server.stop(0); }
+    }
+
+    @Test
+    void oauthImageUrlsAndUnsupportedMediaRemainRejectedBeforeTransport() throws Exception {
+        var serialize = OpenAiResponsesChatModel.class.getDeclaredMethod("responsesInput", List.class);
+        serialize.setAccessible(true);
+        for (var image : List.of(ImageContent.from("https://synthetic.invalid/image.jpg"),
+                ImageContent.from("QUJD", "application/octet-stream"))) {
+            var failure = assertThrows(java.lang.reflect.InvocationTargetException.class,
+                    () -> serialize.invoke(null, List.of(UserMessage.from(image))));
+            assertTrue(failure.getCause() instanceof LlmGatewayException);
+            assertEquals("responses_content_unsupported", ((LlmGatewayException) failure.getCause()).reasonCode());
+        }
     }
 
     @org.junit.jupiter.params.ParameterizedTest

@@ -108,9 +108,25 @@ def ledger_path(day=None):
     return os.path.join(LEDGER_DIR, day + ".jsonl")
 
 
-def append_record(rec):
+def append_record(rec, *, hook=False):
     os.makedirs(LEDGER_DIR, exist_ok=True)
     rec = dict(rec)
+    if hook and rec.get("phase") == "end":
+        # Environment key/t0 are labels, not evidence of a currently open run.
+        # Keep the existing three-day reader scope; incomplete history is unknown.
+        try:
+            matches = [r for r in iter_records(strict=True) if r.get("runKey") == rec.get("runKey")]
+        except (ValueError, UnicodeError, TypeError, AttributeError):
+            return None
+        if len(matches) != 1:
+            return None
+        begin = matches[0]
+        if (begin.get("phase") != "begin" or not isinstance(begin.get("bat"), str)
+                or begin["bat"].lower() != rec["bat"].lower()
+                or type(begin.get("invocationStartedAtMs")) is not int
+                or begin["invocationStartedAtMs"] != rec.get("invocationStartedAtMs")):
+            return None
+        # Snapshot check only: this read/append pair is not a cross-process CAS.
     rec["schemaVersion"] = SCHEMA
     rec.setdefault("ts_kst", _ts_kst())
     rec.setdefault("caller", detect_caller())
@@ -120,21 +136,28 @@ def append_record(rec):
     return rec
 
 
-def iter_records(days=3):
+def iter_records(days=3, *, strict=False):
     out = []
     for i in range(days):
         day = (_now_kst() - timedelta(days=i)).strftime("%Y%m%d")
         p = ledger_path(day)
         if not os.path.exists(p):
             continue
-        with io.open(p, "r", encoding="utf-8", errors="replace") as f:
+        with io.open(p, "r", encoding="utf-8", errors="strict" if strict else "replace") as f:
             for line in f:
+                if strict and not line.endswith("\n"):
+                    raise ValueError("ledger-history-unconfirmed")
                 line = line.strip()
                 if not line:
                     continue
                 try:
-                    out.append(json.loads(line))
+                    row = json.loads(line)
+                    if strict and not isinstance(row, dict):
+                        raise ValueError("ledger-history-unconfirmed")
+                    out.append(row)
                 except Exception:
+                    if strict:
+                        raise ValueError("ledger-history-unconfirmed") from None
                     continue
     out.sort(key=lambda r: r.get("ts_kst") or "")
     return out
@@ -167,12 +190,30 @@ def cmd_newrun(_a):
 
 
 def cmd_append(a):
+    if getattr(a, "hook", False):
+        # Strict only for the hook producer; legacy UNKNOWN receipts remain
+        # recoverable through the existing CLI/open-begin contract.
+        try:
+            if (not a.bat.strip() or not re.fullmatch(r"[a-f0-9]{12}", a.runkey or "")
+                    or not re.fullmatch(r"[0-9]{1,16}", a.t0 or "") or int(a.t0) <= 0
+                    or (a.phase == "end" and
+                        not re.fullmatch(r"[+-]?[0-9]{1,10}", a.exit or ""))):
+                raise ValueError()
+        except (TypeError, ValueError):
+            print("[BAT_RECEIPT] status=NOT_RUN reason=invalid_hook_arguments runtimeEvidence=UNKNOWN", file=sys.stderr)
+            return 2
     rec = {
         "phase": a.phase,
         "bat": a.bat,
         "args": mask_args(a.args or ""),
         "cwd": a.cwd or os.getcwd(),
+        "receiptScope": "bat_wrapper",
+        "runtimeEvidence": "UNKNOWN",
+        "callerEvidence": "environment_label",
+        "runKeyScope": "bat_invocation",
     }
+    if getattr(a, "hook", False):
+        rec["invocationStartedAtMs"] = int(a.t0)
     if a.runkey:
         rec["runKey"] = a.runkey
     if a.exit is not None:
@@ -189,7 +230,17 @@ def cmd_append(a):
         rec["runId"] = a.runid
     if a.result:
         rec["result_path"] = a.result
-    append_record(rec)
+    try:
+        saved = append_record(rec, hook=getattr(a, "hook", False))
+    except PermissionError:
+        print("[BAT_RECEIPT] status=FAILED reason=ledger_access_denied runtimeEvidence=UNKNOWN", file=sys.stderr)
+        return 13
+    except OSError:
+        print("[BAT_RECEIPT] status=FAILED reason=ledger_write_failed runtimeEvidence=UNKNOWN", file=sys.stderr)
+        return 1
+    if saved is None:
+        print("[BAT_RECEIPT] status=NOT_RUN reason=begin_unconfirmed runtimeEvidence=UNKNOWN", file=sys.stderr)
+        return 3
     return 0
 
 
@@ -227,26 +278,30 @@ def _parse_ts(rec):
 def open_begins(rows, now=None, hours=OPEN_BEGIN_HOURS):
     """Return [(rec, state)] for 'begin' records with no matching 'end'.
 
-    A begin is matched when an 'end' shares its runKey, or — for records with
+    A begin is matched when a confirmed 'end' shares its bat and runKey, or — for records with
     no runKey — an 'end' for the same bat exists at a later ts_kst.
     state is "RUNNING/ORPHAN" when the begin is within `hours`, else "ORPHAN".
     """
     now = now or _now_kst()
-    ended_keys = {r.get("runKey") for r in rows
-                  if r.get("phase") == "end" and r.get("runKey")}
+    confirmed_ends = [r for r in rows if r.get("phase") == "end" and
+                      (type(r.get("exit")) is int or
+                       (r.get("exit") is None and
+                        (success(r) or r.get("status") == "failed")))]
+    ended_keys = {((r.get("bat") or "").lower(), r.get("runKey"))
+                  for r in confirmed_ends if r.get("runKey")}
     out = []
     for r in rows:
         if r.get("phase") != "begin":
             continue
         key = r.get("runKey")
-        if key and key in ended_keys:
+        if key and ((r.get("bat") or "").lower(), key) in ended_keys:
             continue
         if not key:
             bat = (r.get("bat") or "").lower()
             ts = r.get("ts_kst") or ""
             if any(x.get("phase") == "end" and
                    (x.get("bat") or "").lower() == bat and
-                   (x.get("ts_kst") or "") >= ts for x in rows):
+                   (x.get("ts_kst") or "") >= ts for x in confirmed_ends):
                 continue
         ts = _parse_ts(r)
         recent = bool(ts) and (now - ts) <= timedelta(hours=hours)
@@ -286,12 +341,22 @@ def cmd_summary(a):
 
 
 def cmd_should_run(a):
-    rows = [r for r in _ends(iter_records(a.days)) if
+    all_rows = list(iter_records(a.days))
+    if any((r.get("bat") or "").lower() == a.bat.lower()
+           for r, _ in open_begins(all_rows)):
+        print("FIX_FIRST: %s has an unconfirmed begin; recover existing results before rerun" % a.bat)
+        return 4
+    rows = [r for r in _ends(all_rows) if
             (r.get("bat") or "").lower() == a.bat.lower()]
     if not rows:
         print("RUN: no prior record for %s" % a.bat)
         return 0
     last = rows[-1]
+    if not (type(last.get("exit")) is int or
+            (last.get("exit") is None and
+             (success(last) or last.get("status") == "failed"))):
+        print("FIX_FIRST: %s has an unconfirmed end; recover existing results before rerun" % a.bat)
+        return 4
     # FIX_FIRST: last 2 runs failed with the same signature
     if len(rows) >= 2:
         s1, s2 = failure_sig(rows[-1]), failure_sig(rows[-2])
@@ -413,6 +478,7 @@ def main(argv=None):
     s.add_argument("--runid")
     s.add_argument("--result")
     s.add_argument("--cwd")
+    s.add_argument("--hook", action="store_true", help="validate the BAT hook producer's receipt arguments")
     s.set_defaults(fn=cmd_append)
     s = sub.add_parser("tail")
     s.add_argument("--days", type=int, default=3)

@@ -61,6 +61,23 @@ Execution failed for task ':test'.
 BUILD FAILED in 40s
 """
 
+GRADLE_FAILURE_FOOTER = """
+* Try:
+> Run with --scan to get full insights.
+> Get more help at https://help.gradle.org.
+
+Deprecated Gradle features were used in this build.
+For more on this, please refer to https://docs.gradle.org/current/userguide/command_line_interface.html#sec:command_line_warnings
+to determine if they come from your own scripts or plugins.
+"""
+
+SUITE_FOUR_FAILURES = """<testsuite name="FourFailures" tests="4" failures="4" errors="0" skipped="0">
+ <testcase name="a"><failure message="expected"/></testcase>
+ <testcase name="b"><failure message="expected"/></testcase>
+ <testcase name="c"><failure message="expected"/></testcase>
+ <testcase name="d"><failure message="expected"/></testcase>
+</testsuite>"""
+
 GREEN_LOG = """
 > Task :test
 BUILD SUCCESSFUL in 12s
@@ -109,6 +126,50 @@ class ClassifyVerdictFixtures(unittest.TestCase):
         xml = summarize_xml(_xml_fixture(""))
         out = classify_verdict(TEST_FAIL_LOG, xml, 1)
         self.assertEqual(out["verdict"], "RED")
+
+    def test_four_failures_with_gradle_footer_are_red(self):
+        tmp = _xml_fixture(SUITE_FOUR_FAILURES)
+        self.addCleanup(shutil.rmtree, tmp)
+        xml = summarize_xml(tmp)
+        self.assertEqual((xml["executed"], xml["failures"]), (4, 4))
+        for newline in ("\n", "\r\n"):
+            for heading in ("* Try:", "* Exception is:"):
+                with self.subTest(newline=repr(newline), heading=heading):
+                    log = (TEST_FAIL_LOG + GRADLE_FAILURE_FOOTER.replace(
+                        "* Try:", heading)).replace("\n", newline)
+                    out = classify_verdict(log, xml, 1)
+                    self.assertEqual(out["verdict"], "RED")
+                    self.assertEqual(out["markers"]["config"], [])
+
+    def test_test_failure_with_gradle_footer_without_xml_is_red(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            xml = summarize_xml(Path(tmp))
+            out = classify_verdict(TEST_FAIL_LOG + GRADLE_FAILURE_FOOTER, xml, 1)
+        self.assertEqual(out["verdict"], "RED")
+
+    def test_multiline_configuration_reason_still_blocks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            xml = summarize_xml(Path(tmp))
+        for reason in ("Plugin could not be found", "No repositories are defined",
+                       "Could not evaluate settings"):
+            with self.subTest(reason=reason):
+                log = "* What went wrong:\n" + reason + "\n" + GRADLE_FAILURE_FOOTER
+                out = classify_verdict(log, xml, 1)
+                self.assertEqual(out["verdict"], "BASELINE_BLOCKED")
+                self.assertTrue(out["markers"]["config"])
+
+    def test_compile_failure_with_gradle_footer_still_blocks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = classify_verdict(COMPILE_FAIL_LOG + GRADLE_FAILURE_FOOTER,
+                                   summarize_xml(Path(tmp)), 1)
+        self.assertEqual(out["verdict"], "BASELINE_BLOCKED")
+        self.assertTrue(out["markers"]["compile"])
+
+    def test_test_failure_with_footer_and_zero_exit_is_wrapper_lie(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = classify_verdict(TEST_FAIL_LOG + GRADLE_FAILURE_FOOTER,
+                                   summarize_xml(Path(tmp)), 0)
+        self.assertEqual(out["verdict"], "WRAPPER_EXIT_LIE")
 
     def test_baseline_blocked_compile(self):
         xml = summarize_xml(_xml_fixture(""))
@@ -169,6 +230,21 @@ class ClassifyVerdictFixtures(unittest.TestCase):
         xml = summarize_xml(tmp, since_epoch=4102444800)  # 2100
         self.assertEqual(xml["staleXmlCount"], 1)
         self.assertEqual(xml["executed"], 0)
+
+    def test_fresh_failures_exclude_stale_passing_xml(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            old = directory / "TEST-old.xml"
+            fresh = directory / "TEST-fresh.xml"
+            old.write_text(SUITE_PASS, encoding="utf-8")
+            fresh.write_text(SUITE_FOUR_FAILURES, encoding="utf-8")
+            os.utime(old, (100, 100))
+            os.utime(fresh, (200, 200))
+            xml = summarize_xml(directory, since_epoch=150)
+        self.assertEqual((xml["files"], xml["staleXmlCount"]), (2, 1))
+        self.assertEqual((xml["tests"], xml["executed"], xml["failures"]), (4, 4, 4))
+        self.assertEqual(xml["suites"], ["FourFailures"])
 
 
 class Ps1GuardContract(unittest.TestCase):

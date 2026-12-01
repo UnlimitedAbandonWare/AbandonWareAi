@@ -7,7 +7,7 @@
     <meta name="_csrf" th:if="${_csrf != null}" th:content="${_csrf.token}">
     <meta name="_csrf_header" th:if="${_csrf != null}" th:content="${_csrf.headerName}">
     <title>AbandonWare AI</title>
-    <link rel="stylesheet" href="/css/chat-style.css?v=chat-attach-stt-20260925">
+    <link rel="stylesheet" href="/css/chat-style.css?v=chat-style-20261019b">
     <link rel="stylesheet" href="/css/chat-trace.css?v=trace-dock-r2-20260929">
     <link rel="stylesheet" href="/css/chat-display-bridge.css?v=interview-absorb-20261001">
     <script defer src="/js/fetch-wrapper.js"></script>
@@ -20,17 +20,37 @@
     <script defer src="/js/chat-answer-renderer.js?v=20260923-document-1"></script>
     <script defer src="/js/chat-evidence-graph.js?v=answer-provenance-20261005"></script>
   <script defer src="/js/chat-conversation-export.js?v=context-export-20261007"></script>
-  <script defer src="/js/chat.js?v=sol-first-session-20261005"></script>
+  <script defer src="/js/chat.js?v=main-surface-defaults-20261025"></script>
   <script defer src="/assets/interview/interview-core.js?v=interview-absorb-20261001"></script>
   <script defer src="/js/chat-display-bridge.js?v=interview-absorb-20261001"></script>
-  <script defer src="/js/chat-model-picker.js?v=sol-first-session-20261005"></script>
+  <script defer src="/js/chat-model-picker.js?v=oauth-connection-20261102"></script>
 </head>
 <body class="chat-app" data-auth-mode="form-login" data-vibe-feature-pool="open" data-feature-pool="open" th:attr="data-chat-surface=${chatSurface}">
+<aside id="nova-guest-banner" hidden style="padding:8px 16px;background:#172b43;color:#e9edf4" aria-label="Nova 게스트 체험 안내">
+    <a href="/demo/nova" style="color:inherit">Meta Ray-Ban Display용 AI 비서 Nova 체험하기 (GraphRAG·기억·음성 전사 연동)</a>
+    <button id="nova-guest-banner-close" type="button" aria-label="Nova 체험 배너 닫기">닫기</button>
+</aside>
+<script defer src="/demo/nova/banner.js"></script>
 <span hidden data-testid="feature-pool" data-vibe-feature-pool-state="open">open</span>
 <header class="top-utility-bar">
     <a class="brand-mark" href="/chat" aria-label="AbandonWare AI"><span class="brand-symbol" aria-hidden="true">a<span>•</span></span>AbandonWare <span class="brand-ai">AI</span></a>
     <nav class="app-menu-bar" aria-label="Primary">
         <a href="/settings" data-menu-action="open-settings">설정</a>
+        <details id="chatgpt-connection" class="admin-tools">
+            <summary>ChatGPT 연결 관리</summary>
+            <div class="admin-tools-menu" aria-label="ChatGPT 연결 상태">
+                <p data-connection-state role="status" aria-live="polite">웹 인증 연결 관리 이용불가 · 실행기 미연결</p>
+                <p data-connection-details>자격증명·호출 권한·소유자·선택 모델 미확인</p>
+                <p data-connection-workflow>상태 확인 전</p>
+                <p data-connection-catalog-status>목록 미확인</p>
+                <p data-connection-generation>실제 생성 미확인</p>
+                <button type="button" data-connection-check disabled>상태 확인</button>
+                <button type="button" data-connection-start disabled>ChatGPT 다시 연결</button>
+                <button type="button" data-connection-cancel disabled>인증 취소</button>
+                <button type="button" data-connection-catalog>모델 목록 새로고침</button>
+                <p>목록을 갱신해도 선택한 AI와 작성 중인 메시지를 유지합니다.</p>
+            </div>
+        </details>
         <!-- vibe/proto-open: admin 콘솔은 선택 표면 — 디버그 1순위는 Read-RAG-Debug.bat / var/rag-launcher/LATEST.json. /admin/** 는 proto-open에서 토큰 없이 열림 -->
         <details class="admin-tools">
             <summary>고급 도구 (선택)</summary>
@@ -58,28 +78,41 @@
     </details>
     <section class="chat-area-wrapper" aria-label="Chat">
         <header class="conversation-header">
-            <div class="conversation-copy"><h1>대화</h1><span class="workspace-caption">생각을 이어가는 공간</span></div>
-            <details class="answer-tools" data-conversation-export>
-                <summary>전체 대화 진단 다운로드</summary>
-                <div class="answer-tools-panel">
-                    <p>현재 대화와 이전 본인 대화의 보존 자료를 함께 내려받습니다. 최대 10개 대화.</p>
-                    <div data-export-options aria-label="내보낼 본인 대화"></div>
-                    <button type="button" data-export-more hidden>이전 대화 더 불러오기</button>
-                    <p data-export-status role="status" aria-live="polite">저장된 대화를 선택하세요.</p>
-                    <button type="button" data-export-format="json">JSON 다운로드</button>
-                    <button type="button" data-export-format="zip">ZIP 다운로드</button>
-                    <button type="button" data-export-fresh>새로 캡처</button>
-                </div>
-            </details>
+            <div class="conversation-copy"><h1>일반 챗봇</h1><span class="workspace-caption">답변 · 출처 URL · 진단 상세</span></div>
             <details class="answer-tools">
                 <summary>답변별 디버깅 <span aria-hidden="true">↗</span></summary>
                 <div class="answer-tools-panel">
+                    <!-- B2_CHAT_DEVELOPMENT_BOUNDARY_BEGIN -->
+                    <details class="diagnostics-disclosure" data-chat-development-boundary>
+                        <summary>코드 수정 요청 안내</summary>
+                        <p>대화로 코드를 분석하고 수정안 초안을 작성할 수 있습니다. 실제 파일 적용은 대상 파일의 변경 결과가 확인되어야 합니다.</p>
+                        <p>웹 검색·이미지 기능의 실행 여부는 각 요청 결과에서 확인하세요. 검색·이미지 결과만으로 저장소 파일이 수정되지는 않습니다.</p>
+                        <dl aria-label="코드 수정 단계의 확인 기준">
+                            <dt data-development-stage-definition="proposal">분석·수정안</dt>
+                            <dd>설명과 패치 초안이며, 실제 파일 변경과 별도입니다.</dd>
+                            <dt data-development-stage-definition="applied">APPLIED · 파일 적용</dt>
+                            <dd>대상 파일과 실제 변경 결과 확인이 필요합니다.</dd>
+                            <dt data-development-stage-definition="verified">VERIFIED · 검증</dt>
+                            <dd>적용된 파일에 대한 검사 결과 확인이 필요합니다.</dd>
+                            <dt data-development-stage-definition="deployed">DEPLOYED · 실행본 반영</dt>
+                            <dd>현재 실행본이 검증한 변경과 일치하는지 확인이 필요합니다.</dd>
+                        </dl>
+                        <p data-development-execution-state="not-observed" data-capability-reason="source_execution_not_observed">파일 수정 실행 연결: 미확인. 이 안내만으로 적용·검증·배포 완료를 확인할 수 없습니다.</p>
+                        <p>실행자에게 전달할 초안에는 대상 파일, 변경안, 확인 방법을 함께 준비하세요.</p>
+                    </details>
+                    <!-- B2_CHAT_DEVELOPMENT_BOUNDARY_END -->
                     <div data-admin-diagnostics th:if="${chatDiagnosticsEnabled}">
                     <p class="panel-heading">답변별 디버깅 표시</p>
                     <label class="chat-trace-toggle"><input id="chatTraceToggle" type="checkbox" data-chat-trace-toggle checked> 각 답변의 디버깅 트레이스 표시</label>
 <details class="diagnostics-disclosure" data-testid="chat-diagnostics">
             <summary id="diagnosticsSummaryControl" aria-label="Diagnostics: Checking signals"><span>Diagnostics</span><span id="diagnosticsSummary" data-status="WARN">Checking signals</span></summary>
             <div class="diagnostics-stack">
+                <div class="orch-signal-badges" aria-label="Core status">
+                    <span data-orch-badge="model" data-status="warn">Model</span>
+                    <span data-orch-badge="dpp" data-status="warn">DPP</span>
+                    <span data-orch-badge="cfvm" data-status="warn">CFVM</span>
+                    <span data-orch-badge="supabase" data-status="warn">Supabase</span>
+                </div>
                 <section aria-label="Runtime toolkit">
                     <div id="runtimeToolkitStatus" role="status" data-status="WARN">런타임 검증 대기</div>
                     <pre id="runtimeToolkitServices" style="white-space:pre-wrap;overflow-wrap:anywhere">현재 런타임 증거가 없습니다.</pre>
@@ -238,47 +271,6 @@
             </div>
         </details>
                     </div>
-            <div class="status-rail" id="coreStatusRail" data-core-status="idle" data-testid="chat-core-status-rail" >
-                <div class="status-pill" aria-label="Route: idle" title="Route: idle"><strong>Route</strong> <span id="streamStatus" data-orch-field="route" data-testid="chat-stream-status">idle</span></div>
-                <div class="status-pill" aria-label="Model: gemma4:26b" title="Model: gemma4:26b"><strong>Model</strong> <span id="modelStatus" data-testid="chat-model-status" th:text="${currentModel} ?: 'gemma4:26b'">gemma4:26b</span></div>
-                <div class="status-pill" aria-label="Context: AUTO" title="Context: AUTO"><strong>Context</strong> <span id="searchStatus" data-orch-field="contextCounts" data-testid="chat-search-status">AUTO</span></div>
-                <div class="status-pill" aria-label="RAG: OFF" title="RAG: OFF"><strong>RAG</strong> <span id="ragStatus" data-orch-field="rag" data-testid="chat-rag-status">OFF</span></div>
-                <div class="status-pill" aria-label="Trace: ready" title="Trace: ready"><strong>Trace</strong> <span id="traceStatus" data-orch-field="traceTurn" data-testid="chat-trace-status">ready</span></div>
-                <div class="status-pill" aria-label="Quality: not assessed" title="Quality: not assessed"><strong>Quality</strong> <span id="qualityStatus" data-orch-field="quality" data-testid="chat-quality-status">미평가</span></div>
-                <div class="status-pill" data-health-pill role="status" aria-live="polite" aria-atomic="true" aria-label="Health: checking" title="Health: checking"><strong>Health</strong> <span id="healthStatus" data-orch-field="health" data-status="warn" data-testid="chat-health-status">checking</span></div>
-                <div id="decisionRibbon"
-                     class="decision-ribbon"
-                     data-testid="chat-decision-ribbon"
-                     aria-label="Observed decision: state not observed">
-                    <strong class="decision-ribbon__title">Decision</strong>
-                    <ol class="decision-ribbon__stages">
-                        <li data-decision-stage="route" data-state="not-observed" aria-label="Route: state not observed">
-                            <span class="decision-ribbon__stage">Route</span>
-                            <span data-decision-state-label>Not observed</span>
-                        </li>
-                        <li data-decision-stage="context" data-state="not-observed" aria-label="Context: state not observed">
-                            <span class="decision-ribbon__stage">Context</span>
-                            <span data-decision-state-label>Not observed</span>
-                        </li>
-                        <li data-decision-stage="retrieve" data-state="not-observed" aria-label="Retrieve: state not observed">
-                            <span class="decision-ribbon__stage">Retrieve</span>
-                            <span data-decision-state-label>Not observed</span>
-                        </li>
-                        <li data-decision-stage="evidence" data-state="not-observed" aria-label="Evidence: state not observed">
-                            <span class="decision-ribbon__stage">Evidence</span>
-                            <span data-decision-state-label>Not observed</span>
-                        </li>
-                        <li data-decision-stage="answer" data-state="not-observed" aria-label="Answer: state not observed">
-                            <span class="decision-ribbon__stage">Answer</span>
-                            <span data-decision-state-label>Not observed</span>
-                        </li>
-                        <li data-decision-stage="recover" data-state="not-observed" aria-label="Recover: state not observed">
-                            <span class="decision-ribbon__stage">Recover</span>
-                            <span data-decision-state-label>Not observed</span>
-                        </li>
-                    </ol>
-                </div>
-            </div>
         <details id="contextSummary" class="context-summary" data-testid="chat-context-summary" open>
             <summary>대화 상태 · 컨텍스트</summary>
             <div class="context-summary__body" aria-live="polite">
@@ -299,9 +291,6 @@
                 <p class="trace-dock-status" role="status" data-testid="trace-dock-status">진단 대기</p>
             </div>
         </aside>
-                </div>
-            </details>
-        </header>
         <details class="response-settings" data-testid="chat-response-settings">
             <summary>대화 설정</summary>
             <div class="control-panel" aria-label="Chat controls">
@@ -323,6 +312,7 @@
                     <select id="modelSelectionMode" aria-label="모델 사용 방식">
                         <option value="preferred" selected>선택 모델 우선 · 장애 시 자동 우회</option>
                         <option value="strict">선택 모델만 사용</option>
+                        <option value="oauth_api">OAuth → API만 · 로컬 제외</option>
                         <option value="auto">자동 선택</option>
                     </select>
                 </label>
@@ -364,6 +354,62 @@
             <div class="help"><button type="button" id="chat-save-defaults" disabled>현재 선택을 개인 기본값으로 저장</button><span id="chat-defaults-status" role="status" aria-live="polite">개인 설정 확인 중</span></div>
             <span id="responseSettingsSummary" class="sr-only">설정 확인 중</span>
         </details>
+                </div>
+            </details>
+            <div class="status-rail" id="coreStatusRail" data-core-status="idle" data-testid="chat-core-status-rail" >
+                <div class="status-pill" aria-label="Route: idle" title="Route: idle"><strong>Route</strong> <span id="streamStatus" data-orch-field="route" data-testid="chat-stream-status">idle</span></div>
+                <div class="status-pill" aria-label="Model: gemma4:26b" title="Model: gemma4:26b"><strong>Model</strong> <span id="modelStatus" data-testid="chat-model-status" th:text="${currentModel} ?: 'gemma4:26b'">gemma4:26b</span></div>
+                <div class="status-pill" aria-label="Context: AUTO" title="Context: AUTO"><strong>Context</strong> <span id="searchStatus" data-orch-field="contextCounts" data-testid="chat-search-status">AUTO</span></div>
+                <div class="status-pill" aria-label="RAG: ON" title="RAG: ON"><strong>RAG</strong> <span id="ragStatus" data-orch-field="rag" data-testid="chat-rag-status">ON</span></div>
+                <div class="status-pill" aria-label="Trace: ready" title="Trace: ready"><strong>Trace</strong> <span id="traceStatus" data-orch-field="traceTurn" data-testid="chat-trace-status">ready</span></div>
+                <div class="status-pill" aria-label="Quality: not assessed" title="Quality: not assessed"><strong>Quality</strong> <span id="qualityStatus" data-orch-field="quality" data-testid="chat-quality-status">미평가</span></div>
+                <div class="status-pill" data-health-pill role="status" aria-live="polite" aria-atomic="true" aria-label="Health: checking" title="Health: checking"><strong>Health</strong> <span id="healthStatus" data-orch-field="health" data-status="warn" data-testid="chat-health-status">checking</span></div>
+            </div>
+            <details class="answer-tools" data-conversation-export>
+                <summary>전체 대화 진단 다운로드</summary>
+                <div class="answer-tools-panel">
+                    <p>현재 대화와 이전 본인 대화의 보존 자료를 함께 내려받습니다. 최대 10개 대화.</p>
+                    <div data-export-options aria-label="내보낼 본인 대화"></div>
+                    <button type="button" data-export-more hidden>이전 대화 더 불러오기</button>
+                    <p data-export-status role="status" aria-live="polite">저장된 대화를 선택하세요.</p>
+                    <button type="button" data-export-format="json">JSON 다운로드</button>
+                    <button type="button" data-export-format="zip">ZIP 다운로드</button>
+                    <button type="button" data-export-fresh>새로 캡처</button>
+                <div id="decisionRibbon"
+                     class="decision-ribbon"
+                     data-testid="chat-decision-ribbon"
+                     aria-label="Observed decision: state not observed">
+                    <strong class="decision-ribbon__title">Decision</strong>
+                    <ol class="decision-ribbon__stages">
+                        <li data-decision-stage="route" data-state="not-observed" aria-label="Route: state not observed">
+                            <span class="decision-ribbon__stage">Route</span>
+                            <span data-decision-state-label>Not observed</span>
+                        </li>
+                        <li data-decision-stage="context" data-state="not-observed" aria-label="Context: state not observed">
+                            <span class="decision-ribbon__stage">Context</span>
+                            <span data-decision-state-label>Not observed</span>
+                        </li>
+                        <li data-decision-stage="retrieve" data-state="not-observed" aria-label="Retrieve: state not observed">
+                            <span class="decision-ribbon__stage">Retrieve</span>
+                            <span data-decision-state-label>Not observed</span>
+                        </li>
+                        <li data-decision-stage="evidence" data-state="not-observed" aria-label="Evidence: state not observed">
+                            <span class="decision-ribbon__stage">Evidence</span>
+                            <span data-decision-state-label>Not observed</span>
+                        </li>
+                        <li data-decision-stage="answer" data-state="not-observed" aria-label="Answer: state not observed">
+                            <span class="decision-ribbon__stage">Answer</span>
+                            <span data-decision-state-label>Not observed</span>
+                        </li>
+                        <li data-decision-stage="recover" data-state="not-observed" aria-label="Recover: state not observed">
+                            <span class="decision-ribbon__stage">Recover</span>
+                            <span data-decision-state-label>Not observed</span>
+                        </li>
+                    </ol>
+                </div>
+                </div>
+            </details>
+        </header>
         <div id="chatAccessNotice" class="chat-access-notice" role="status" hidden></div>
         <div class="chat-transcript-region">
             <div id="chatEmptyState" class="chat-empty-state">
@@ -402,6 +448,6 @@
 </main>
 <!-- === Scripts -->
 
-<script defer src="/js/chat-settings-bridge.js"></script>
+<script defer src="/js/chat-settings-bridge.js?v=prefs-down-send-gate-20261019"></script>
 </body>
 </html>

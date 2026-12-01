@@ -113,8 +113,9 @@ _PAID_KILL_SWITCH = ("0", "false", "no", "off")
 
 def paid_generation_authorized(root: Path) -> bool:
     """2026-10-03 kill-switch semantics: paid lanes are ON by default for
-    agent work (agent_spend_order codex_credits -> external_paid_api ->
-    free_tier -> local_ollama). AWX_AGENT_ALLOW_PAID_MODELS=0/false/no/off
+    agent work (agent_spend_order devin_subscription -> external_paid_api ->
+    codex_credits -> free_tier -> local_ollama, 2026-10-11 ECONOMY update).
+    AWX_AGENT_ALLOW_PAID_MODELS=0/false/no/off
     blocks even with a positive budget; otherwise authorized by env flag,
     positive AWX_CREDIT_BUDGET, or guard-yaml authorized_credit_budget."""
     if (os.environ.get("AWX_AGENT_ALLOW_PAID_MODELS", "").strip().lower()

@@ -393,7 +393,7 @@ public class SerpApiProvider extends AbstractWebSearchProvider {
                 TraceStore.append("web.serpapi.attempt.runs", java.util.Map.copyOf(row));
             } catch (RuntimeException unavailableTraceSink) {
                 // A closed observation sink must never replace the provider outcome.
-            } finally {
+            System.getLogger(SerpApiProvider.class.getName()).log(System.Logger.Level.DEBUG,"serpapi attempt trace append failed; provider outcome unchanged",unavailableTraceSink);} finally {
                 TraceStore.installContext(parent);
             }
         }

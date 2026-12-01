@@ -15,8 +15,8 @@ class GuardPropertyBindingContractTest {
         String citationGate = Files.readString(Path.of("main/java/com/example/lms/guard/CitationGate.java"));
         String piiSanitizer = Files.readString(Path.of("main/java/com/example/lms/guard/PiiSanitizer.java"));
 
-        assertTrue(citationGate.contains("@Value(\"${guard.citation.min_count:2}\")"));
-        assertTrue(citationGate.contains("@Value(\"${guard.citation.require_official:true}\")"));
+        assertTrue(citationGate.contains("@Value(\"${guard.citation.min_count:0}\")"));
+        assertTrue(citationGate.contains("@Value(\"${guard.citation.require_official:false}\")"));
         assertTrue(piiSanitizer.contains("@Value(\"${guard.pii.enabled:true}\")"));
         assertTrue(piiSanitizer.contains("@Value(\"${guard.pii.mode:redact}\")"));
         assertFalse(citationGate.contains("System.getProperty"));

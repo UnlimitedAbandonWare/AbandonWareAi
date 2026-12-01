@@ -25,6 +25,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.mock;
@@ -38,7 +39,7 @@ import static org.springframework.test.web.servlet.setup.MockMvcBuilders.standal
 class GraphRagThumbnailDiagnosticsFlowTest {
 
     @Test
-    void thumbnailBridgeFeedsBrainStateSnapshotAndDiagnosticsStayRedacted() throws Exception {
+    void thumbnailBridgeRefusalKeepsSnapshotEmptyAndDiagnosticsStayRedacted() throws Exception {
         BrainStateProperties props = new BrainStateProperties();
         Neo4jKgChunkWriter writer = mock(Neo4jKgChunkWriter.class);
         when(writer.disabledReason()).thenReturn("disabled");
@@ -72,26 +73,27 @@ class GraphRagThumbnailDiagnosticsFlowTest {
                 .setMessageConverters(new MappingJackson2HttpMessageConverter())
                 .build();
 
+        assertEquals(3, com.example.lms.search.TraceStore.get(
+                "uaw.thumbnail.relationThumbnail.emittedPairCount"));
+
         mvc.perform(get("/api/diagnostics/rag/brain-state/snapshot/__UAW_THUMBNAIL__"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.sessionId").value(BrainStateText.hash12("__UAW_THUMBNAIL__")))
-                .andExpect(jsonPath("$.totalChunks").value(3))
-                .andExpect(jsonPath("$.domainSummaries[0].domain").value("UAW_THUMB"))
-                .andExpect(jsonPath("$.domainSummaries[0].entityCount").value(3))
+                .andExpect(jsonPath("$.totalChunks").value(0))
+                .andExpect(jsonPath("$.domainSummaries").isEmpty())
                 .andExpect(jsonPath("$.sourceText").doesNotExist())
                 .andExpect(content().string(not(containsString("__UAW_THUMBNAIL__"))))
                 .andExpect(content().string(not(containsString("Alpha and Beta are related"))));
 
         mvc.perform(get("/api/diagnostics/rag/brain-state/entities/UAW_THUMB").param("limit", "10"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.count").value(3))
-                .andExpect(jsonPath("$.items[0].domain").value("UAW_THUMB"))
-                .andExpect(jsonPath("$.items[0].name").exists())
+                .andExpect(jsonPath("$.count").value(0))
+                .andExpect(jsonPath("$.items").isEmpty())
                 .andExpect(content().string(not(containsString("coastal route context"))));
     }
 
     @Test
-    void thumbnailWarmupFlowsIntoKgAxisAndPromptContext() {
+    void thumbnailWarmupEmissionTracedButRefusedFromKgSelection() {
         com.example.lms.search.TraceStore.clear();
         BrainStateProperties props = new BrainStateProperties();
         Neo4jKgChunkWriter writer = mock(Neo4jKgChunkWriter.class);
@@ -150,21 +152,18 @@ class GraphRagThumbnailDiagnosticsFlowTest {
 
         UnifiedRagOrchestrator.QueryResponse response = orchestrator.query(request);
 
-        assertEquals(1, response.results.size());
-        UnifiedRagOrchestrator.Doc selected = response.results.get(0);
-        assertEquals("breadcrumb", selected.meta.get("kg_relation_prompt_context_layer"));
-        assertTrue(selected.snippet.startsWith("relationThumbnailContext:"));
-        assertTrue(selected.snippet.contains("Alpha"));
-        assertTrue(selected.snippet.contains("Gamma"));
-        assertFalse(selected.snippet.contains("core relationship anchors"));
+        assertTrue(response.results == null || response.results.stream()
+                .noneMatch(doc -> doc.snippet != null && doc.snippet.startsWith("relationThumbnailContext:")));
+        assertTrue(response.results == null || response.results.stream()
+                .noneMatch(doc -> doc.meta != null && doc.meta.containsKey("kg_relation_prompt_context_layer")));
         @SuppressWarnings("unchecked")
         Map<String, Object> kgAxis = (Map<String, Object>) response.debug.get("rag.eval.kgAxis");
         assertEquals(2, kgAxis.get("uawRelationThumbnailInputAnchorCount"));
         assertEquals(2, kgAxis.get("uawRelationThumbnailSelectedAnchorCount"));
         assertEquals(1, kgAxis.get("uawRelationThumbnailEmittedPairCount"));
         assertEquals(false, kgAxis.get("uawRelationThumbnailSliced"));
-        assertEquals(1, kgAxis.get("relationThumbnailSelectedCount"));
-        assertEquals("applied", kgAxis.get("relationThumbnailStatus"));
+        assertEquals(0, kgAxis.get("relationThumbnailSelectedCount"));
+        assertNotEquals("applied", kgAxis.get("relationThumbnailStatus"));
         assertEquals(1, com.example.lms.search.TraceStore.get("rag.eval.kgAxis.uawRelationThumbnailEmittedPairCount"));
         assertFalse(String.valueOf(response.debug).contains(queryText));
         com.example.lms.search.TraceStore.clear();

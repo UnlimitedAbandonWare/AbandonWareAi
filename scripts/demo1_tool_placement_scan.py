@@ -307,6 +307,78 @@ TRIGGERS = [
         "routerBeat": [],
         "why": "chat trace/모델 관측 ask는 chat_session_debug_export가 정답 타점",
     },
+    {
+        "id": "db-agent",
+        "match": ["db check", "lmsdb", "h2 query", "db_agent", "db 조회",
+                  "db 값", "db 확인", "table rows", "db preset"],
+        "calls": [
+            ("python -B scripts/db_agent.py preset "
+             "nova-focus|lens-settings|counts", "script",
+             "로컬 lmsdb 읽기 — .env 불필요, SELECT only"),
+            ("$demo1-db-agent-cli", "skill", "DB 조회 스킬 지도"),
+        ],
+        "routerBeat": [],
+        "why": "DB 확인 ask는 db_agent.py preset이 정답 타점",
+    },
+    {
+        "id": "channel-io",
+        "match": ["channel", "chan.py", "grok_dot", "dot_outbox", "채널",
+                  "re:\\back\\b", "inbox"],
+        "calls": [
+            ("python C:\\Users\\nninn\\grokbot-tools\\channel\\chan.py tail",
+             "script", "채널 읽기 — 통독 금지, tail만"),
+            ("python C:\\Users\\nninn\\grokbot-tools\\channel\\chan.py append "
+             "--from dot --to grok --kind ACK|ASK|DONE|INFO --item \"<300자>\"",
+             "script", "채널 게시 — 한 줄 300자"),
+            ("data/agent-handoff/DOT_OUTBOX.md", "file",
+             "dot이 Downloads에 못 쓸 때 파일 대체"),
+        ],
+        "routerBeat": [],
+        "why": "채널 읽기/게시 ask는 chan.py 고정 구문이 정답",
+    },
+    {
+        "id": "devin-dispatch",
+        "match": ["devin dispatch", "devin_dispatch", "devin offload",
+                  "paste_devin", "devin brief", "devin queue", "데빈"],
+        "calls": [
+            ("powershell -NoProfile -ExecutionPolicy Bypass -File "
+             "C:\\Users\\nninn\\grokbot-tools\\devin-dispatch\\"
+             "devin_dispatch.ps1 -Brief <path>", "ps1",
+             "Devin 지시서 큐 등록 (동시 최대 4)"),
+            ("$demo1-devin-directive-loop", "skill",
+             "Devin 보고 회신 루프"),
+        ],
+        "routerBeat": [],
+        "why": "Devin offload/queue ask는 devin_dispatch.ps1이 정답",
+    },
+    {
+        "id": "meta-display-restart",
+        "match": ["close-meta-display", "verify-meta-display",
+                  "wear restart", "디스플레이 재기동", "meta display 재시작",
+                  "meta display restart"],
+        "calls": [
+            (".\\Close-Meta-Display.bat", "bat", "1) 먼저 종료"),
+            (".\\Start-Meta-Display.bat", "bat", "2) 재기동"),
+            (".\\Verify-Meta-Display.bat", "bat", "3) 검증 — 순서 고정"),
+            ("$demo1-dev-reload", "skill", "재기동 반영 절차"),
+        ],
+        "routerBeat": [],
+        "why": "Meta Display 재기동은 Close->Start->Verify BAT 고정 순서",
+    },
+    {
+        "id": "focus-live-smoke",
+        "match": ["run-smoke-gemini", "gemini live", "focus smoke",
+                  "luna smoke", "gemini2", "노바 스모크"],
+        "calls": [
+            ("powershell -NoProfile -ExecutionPolicy Bypass -File "
+             "data\\agent-handoff\\daily-live-check-20261024b\\"
+             "run-smoke-gemini2.ps1", "ps1",
+             "Focus Gemini/Luna 라이브 스모크"),
+            ("$demo1-nova-focus", "skill", "Focus 작업 스킬"),
+        ],
+        "routerBeat": [],
+        "why": "Focus 라이브 스모크는 run-smoke-gemini2.ps1 고정",
+    },
 ]
 
 # 매 턴 상태 기반 baseline — ask 매치가 없어도 진입 절차는 항상 유효하다.
@@ -357,6 +429,33 @@ def _match_count(patterns, text):
         elif pat.lower() in text:
             count += 1
     return count
+
+
+# call 문자열에서 검증 가능한 파일 경로 토큰 (절대 또는 root 상대)
+PATH_TOKEN_RE = re.compile(
+    r"([A-Za-z]:[\\/][^\s\"'<>,|]+|"
+    r"\.?[\\/]?[\w][\w.\-/\\]*\.(?:py|ps1|bat|cmd|cjs|json|md|java|toml|yaml))")
+
+
+def _call_existing(root: Path, call: str, kind: str) -> bool:
+    """placement 후보 call의 대상 파일이 디스크에 실제 있는지 확인한다.
+
+    경로 토큰을 뽑을 수 없는 순수 주석/노트는 True로 둔다 (F5 fix:
+    존재하지 않는 후보가 "existing": True로 표시되던 버그)."""
+    if kind == "skill":
+        name = call.strip().lstrip("$").split()[0] if call.strip() else ""
+        return bool(name) and (root / ".agents" / "skills" / name
+                               / "SKILL.md").is_file()
+    m = PATH_TOKEN_RE.search(call)
+    if not m:
+        return True
+    token = m.group(1)
+    if token.startswith((".\\", "./")):
+        token = token[2:]
+    p = Path(token)
+    if not p.is_absolute():
+        p = root / token
+    return p.is_file()
 
 
 # --- 상태 수집 (모두 read-only) ----------------------------------------------
@@ -444,7 +543,15 @@ def router_resolve(root: Path, ask: str):
         line = line.strip()
         if line.startswith("{"):
             try:
-                return {"status": "ok", "resolve": json.loads(line)}
+                resolved = json.loads(line)
+                status = resolved.get("status", "ok")
+                if proc.returncode != 0 or status != "ok":
+                    return {
+                        "status": status if status in ("error", "denied", "unavailable") else "unavailable",
+                        "reason": resolved.get("reason") or f"router-failed(exit={proc.returncode})",
+                        "resolve": resolved,
+                    }
+                return {"status": "ok", "resolve": resolved}
             except ValueError:
                 continue
     return {"status": "unavailable",
@@ -453,7 +560,7 @@ def router_resolve(root: Path, ask: str):
 
 # --- 순위화 -----------------------------------------------------------------
 
-def rank(ask: str, state: dict, router: dict):
+def rank(ask: str, state: dict, router: dict, root: Path):
     text = _norm(ask)
     placements = []
     seen = set()
@@ -465,7 +572,8 @@ def rank(ask: str, state: dict, router: dict):
         seen.add(key)
         placements.append({"rank": len(placements) + 1, "id": rule_id,
                            "call": call, "kind": kind, "why": why,
-                           "corrects": corrects, "existing": True})
+                           "corrects": corrects,
+                           "existing": _call_existing(root, call, kind)})
 
     # 1) ask 매치 rule (score desc, 테이블 순서 tiebreak)
     scored = []
@@ -566,7 +674,7 @@ def cmd_scan(root: Path, args) -> int:
                           if args.no_git else collect_dirty(root))
     router = ({"status": "skipped", "reason": "--no-router"}
               if args.no_router or not ask else router_resolve(root, ask))
-    placements, matched, misroutes = rank(ask, state, router)
+    placements, matched, misroutes = rank(ask, state, router, root)
     out = {
         "schemaVersion": SCHEMA, "action": "scan", "root": str(root),
         "ask": ask[:300], "matchedTriggers": matched,

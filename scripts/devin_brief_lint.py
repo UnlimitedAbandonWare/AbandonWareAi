@@ -10,6 +10,12 @@ from pathlib import Path
 
 SCHEMA = "devin-brief-lint.v1"
 UNBOUNDED = ("알아서 전부", "전체 개선", "다 고쳐", "전부 고쳐", "알아서 개선")
+# PASTE_<AGENT>_* 파일명 접두사로 브리프 종류를 판정한다 (add-only: grok-takeover-kit).
+BRIEF_PREFIX_KINDS = (
+    ("PASTE_GROK", "grok"),
+    ("PASTE_DEVIN", "devin"),
+    ("PASTE_CODEX", "codex"),
+)
 PATH_RE = re.compile(
     r"(?i)([\w./\\-]+\.(?:py|ps1|md|java|js|yml|yaml|json|bat)\b"
     r"|(?:scripts|main|frontend|\.windsurf|\.agents|\.grok)[/\\])"
@@ -21,8 +27,19 @@ LEASE_HOLD_RE = re.compile(
     r"(?<![0-9A-Za-z_])HOLD(?![0-9A-Za-z_])[^\n]{0,80}(lease|리스|잠금)",
     re.I)
 LEASE_WAIT_RE = re.compile(r"lease[-_ ]?wait", re.I)
+# PASTE_GROK_* 브리프 전용 추가 검사 (add-only; DEVIN/CODEX/generic 검사 불변).
+ENV_DENY_RE = re.compile(
+    r"\.env\b|\.secrets\b|비밀\s*파일|env\s*(읽기|열람|접근)", re.I)
+LIVE_CAP_RE = re.compile(
+    r"(호출\s*상한|외부\s*모델\s*호출|live\s*call|최대\s*\d+\s*회)", re.I)
+PARTIAL3_RE = re.compile(
+    r"(?i)partial[^\n]{0,80}(3|세)\s*회|(3|세)\s*회[^\n]{0,80}partial")
+TAKEOVER_LINE_RE = re.compile(r"(?i)grok_takeover[^\n]*true|true[^\n]*grok_takeover")
+TAKEOVER_NEG_RE = re.compile(r"(?i)금지|hold|유지|않|못|don't|do\s*not|보관")
 # VIBE_OPEN 동안 admin 로그인·로그아웃 차단 검사는 Acceptance 완료 조건이
 # 아니다 — 브리프의 Acceptance 섹션에 그런 줄이 있으면 WARN (차단 아님).
+# 렌즈(MRBD 600x600) 화면 파일 — 수정 허용에 있으면 lens_visual_check 증거 필수 (DEMO1-LENS-VISUAL-VERIFY).
+LENS_ALLOW_RE = re.compile(r"(?i)assets[/\\]display[/\\]meta[/\\][\w.-]+\.(js|html|css)|meta[/\\](receiver\.js|index\.html)")
 ADMIN_CHECK_WARN = "ADMIN_CHECK_UNDER_VIBE_OPEN"
 ADMIN_CHECK_SUGGEST = (
     "관리자·로그인·로그아웃 검사는 VIBE_OPEN이므로 HTTP status만 기록하고 "
@@ -44,6 +61,23 @@ _NEXT_HEAD = re.compile(
 # A1·수용 … 형식으로 시작하는 줄은 Acceptance 항목으로 본다(헤딩 없는 브리프).
 _ACCEPT_ITEM = re.compile(
     r"^\s*[-*]?\s*(A\d{1,2}|수용|완료\s*조건|acceptance)\b", re.I)
+
+
+def _brief_kind(name: str) -> str:
+    """파일명 접두사로 브리프 종류 판정: PASTE_GROK_*/PASTE_DEVIN_*/PASTE_CODEX_*."""
+    upper = (name or "").upper()
+    for prefix, kind in BRIEF_PREFIX_KINDS:
+        if upper.startswith(prefix):
+            return kind
+    return "generic"
+
+
+def _takeover_flip_line(text: str) -> bool:
+    """grok_takeover=true 지시 줄이 있는지 (부정·보관 표현이 같은 줄에 있으면 제외)."""
+    for line in text.splitlines():
+        if TAKEOVER_LINE_RE.search(line) and not TAKEOVER_NEG_RE.search(line):
+            return True
+    return False
 
 
 def _vibe_open_enabled(cfg_path=None):
@@ -95,6 +129,10 @@ SUGGEST = {
     "forbid_full_test": "절대 금지에 전체 테스트 스위트를 적으세요.",
     "forbid_secrets": "절대 금지에 비밀값 출력·열람을 적으세요.",
     "forbid_chat_js": "절대 금지에 chat.js를 적으세요. 예외가 필요하면 파일과 줄 수를 한 줄로 한정하세요.",
+    "forbid_env_access": "절대 금지에 .env·비밀 파일 열람을 적으세요. env 주입은 PC 측 스크립트가 합니다.",
+    "live_call_cap": "공통 규칙에 라이브 호출 상한(외부 모델 호출 최대 N회)을 적으세요.",
+    "partial3_exit": "같은 목표 PARTIAL/HOLD 3회 연속이면 종료하고 티켓으로 넘기는 규칙을 적으세요.",
+    "lens_visual_evidence": "렌즈(meta/receiver.js·index.html·css) 수정 지시서는 Acceptance에 `node tools\\lens_visual_check\\lens_visual_check.cjs --serve-source` PASS + 600x600 PNG·results.json 경로를 넣고, 없으면 PARTIAL이라고 적으세요 (docs/agents-rules/DEMO1-LENS-VISUAL-VERIFY.md).",
 }
 
 
@@ -121,8 +159,9 @@ def _check(check_id: str, ok: bool, detail: str) -> dict:
     return {"id": check_id, "ok": bool(ok), "detail": detail}
 
 
-def lint_text(text: str, vibe_open_path=None) -> dict:
-    """Return FIT plus missing items. text is the brief body."""
+def lint_text(text: str, vibe_open_path=None, brief_name="") -> dict:
+    """Return FIT plus missing items. text is the brief body.
+    brief_name이 PASTE_GROK_* 접두사면 Grok 전용 추가 검사를 덧붙인다."""
     lines = text.splitlines()
     anti_indexes = [index for index, line in enumerate(lines) if "[ANTI-STOP]" in line]
     top_ok = any(index < 12 for index in anti_indexes)
@@ -177,6 +216,23 @@ def lint_text(text: str, vibe_open_path=None) -> dict:
         _check("forbid_secrets", bool(re.search(r"비밀|secret", deny, re.I)), "비밀" if re.search(r"비밀|secret", deny, re.I) else "금지 목록에 없음"),
         _check("forbid_chat_js", bool(re.search(r"(?i)chat\.js", deny)), "chat.js" if re.search(r"(?i)chat\.js", deny) else "금지 목록에 없음"),
     ]
+    # DEMO1-LENS-VISUAL-VERIFY (add-only): 렌즈 파일을 수정 허용에 둔 지시서는 실렌더 증거 단계 필수.
+    if LENS_ALLOW_RE.search(allow_body):
+        checks.append(_check("lens_visual_evidence", "lens_visual_check" in text,
+                             "lens_visual_check" if "lens_visual_check" in text else "렌즈 수정 허용인데 실렌더 증거 단계 없음"))
+    kind = _brief_kind(brief_name)
+    if kind == "grok":
+        checks.extend([
+            _check("forbid_env_access",
+                   bool(ENV_DENY_RE.search(deny)),
+                   ".env/비밀 파일" if ENV_DENY_RE.search(deny) else "금지 목록에 없음"),
+            _check("live_call_cap",
+                   bool(LIVE_CAP_RE.search(text)),
+                   "호출 상한" if LIVE_CAP_RE.search(text) else "없음"),
+            _check("partial3_exit",
+                   bool(PARTIAL3_RE.search(text)),
+                   "PARTIAL 3회 종료" if PARTIAL3_RE.search(text) else "없음"),
+        ])
     for item in checks:
         if item["id"] == "step_count":
             item["count"] = steps
@@ -192,6 +248,10 @@ def lint_text(text: str, vibe_open_path=None) -> dict:
     if _vibe_open_enabled(vibe_open_path) and admin_check_in_acceptance(text):
         warnings.append(ADMIN_CHECK_WARN)
         suggestions.append(ADMIN_CHECK_SUGGEST)
+    if kind == "grok" and _takeover_flip_line(text):
+        warnings.append("GROK_TAKEOVER_FLAG_FLIP")
+        suggestions.append(
+            "grok_takeover 전환은 사용자 HOLD — 브리프가 플래그를 켜라고 지시하면 안 됩니다.")
     by_id = {item["id"]: item for item in checks}
     if not by_id["unbounded_scope"]["ok"]:
         fit = "HANDOFF"
@@ -203,6 +263,7 @@ def lint_text(text: str, vibe_open_path=None) -> dict:
         fit = "SPLIT"
     return {
         "schema": SCHEMA,
+        "briefKind": kind,
         "fit": fit,
         "stepCount": steps,
         "missing": missing,
@@ -227,7 +288,7 @@ def render_console(result: dict, source: str) -> str:
 
 def lint_path(path: Path) -> dict:
     text = path.read_text(encoding="utf-8", errors="replace")
-    result = lint_text(text)
+    result = lint_text(text, brief_name=path.name)
     result["source"] = str(path)
     return result
 

@@ -16,13 +16,14 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class SonioxSttServiceTest {
     final ObjectMapper json=new ObjectMapper();
+    final AtomicReference<HttpHeaders> sentHeaders=new AtomicReference<>();
     String token(String text,boolean stable,int start,int end){
         return "{\"text\":\""+text+"\",\"is_final\":"+stable+",\"start_ms\":"+start+",\"end_ms\":"+end+"}";
     }
     String tokens(String... values){return "{\"tokens\":["+String.join(",",values)+"]}";}
     WebSocketClient fake(AtomicInteger attempts,Mono<Void> outcome){return new WebSocketClient(){
         public Mono<Void> execute(URI uri,WebSocketHandler handler){attempts.incrementAndGet();return outcome;}
-        public Mono<Void> execute(URI uri,HttpHeaders headers,WebSocketHandler handler){return execute(uri,handler);}
+        public Mono<Void> execute(URI uri,HttpHeaders headers,WebSocketHandler handler){sentHeaders.set(headers);return execute(uri,handler);}
     };}
     SonioxSttService service(String key,boolean enabled,String region,WebSocketClient client,URI uri){
         return new SonioxSttService(json,key,enabled,"stt-rt-v5",region,client,uri);
@@ -77,22 +78,49 @@ class SonioxSttServiceTest {
         var e=assertThrows(RuntimeException.class,()->failed.transcribePcm16Mono(Flux.empty(),()->{}).collectList().block());
         assertEquals("soniox:transport_error",e.getMessage());assertNull(e.getCause());assertEquals(2,attempts.get());
     }
+    @Test void bearerAuthorizationUsesTheHeaderOverloadNotTheConfigMap(){
+        var attempts=new AtomicInteger();
+        var s=service("synthetic",true,"us",fake(attempts,Mono.<Void>empty()),null);
+        s.transcribePcm16Mono(Flux.empty(),()->{}).collectList().block();
+        assertNotNull(sentHeaders.get());assertEquals("Bearer synthetic",sentHeaders.get().getFirst(HttpHeaders.AUTHORIZATION));assertEquals(1,attempts.get());
+    }
+    @Test void handshakeRejectionMapsToAuthFailedAndNeverLeaksTheKey(){
+        var server=HttpServer.create().host("127.0.0.1").port(0).route(routes->routes.get("/stt",(request,response)->
+            "Bearer synthetic".equals(request.requestHeaders().get(HttpHeaders.AUTHORIZATION))?response.sendWebsocket((in,out)->out.sendString(Flux.empty()).then()):response.status(401).send())).bindNow();
+        try{
+            var s=service("wrong-key",true,"us",new ReactorNettyWebSocketClient(),URI.create("ws://127.0.0.1:"+server.port()+"/stt"));
+            var e=assertThrows(RuntimeException.class,()->s.transcribePcm16Mono(Flux.just(new byte[640]),()->{}).collectList().block(Duration.ofSeconds(8)));
+            assertEquals("soniox:auth_failed",e.getMessage());assertFalse(e.toString().contains("wrong-key"));assertFalse(e.toString().contains("synthetic"));assertNull(e.getCause());
+        }finally{server.disposeNow();}
+    }
     @Test void realSocketSendsConfigurationBeforePcmThenDrainsFinished(){
-        var frames=new ArrayList<String>();var valid=new AtomicBoolean();var bytes=new AtomicInteger();var connected=new AtomicBoolean();
+        var frames=new ArrayList<String>();var valid=new AtomicBoolean();var bytes=new AtomicInteger();var connected=new AtomicBoolean();var auth=new AtomicReference<String>();
         String finalMessage=tokens(token("테스트",true,0,500),token("<end>",true,500,500));
-        var server=HttpServer.create().host("127.0.0.1").port(0).route(routes->routes.get("/stt",(request,response)->response.sendWebsocket((in,out)->
+        var server=HttpServer.create().host("127.0.0.1").port(0).route(routes->routes.get("/stt",(request,response)->{
+            auth.set(request.requestHeaders().get(HttpHeaders.AUTHORIZATION));
+            return response.sendWebsocket((in,out)->
             in.receiveFrames().concatMap(frame->{
                 if(frame instanceof BinaryWebSocketFrame binary){frames.add("pcm");bytes.addAndGet(binary.content().readableBytes());}
                 if(frame instanceof TextWebSocketFrame text){
                     if(text.text().isEmpty()){frames.add("end");return out.sendString(Flux.just(finalMessage,"{\"finished\":true}")).then();}
-                    frames.add("config");try{var c=json.readTree(text.text());valid.set(c.path("api_key").asText().equals("synthetic")&&c.path("model").asText().equals("stt-rt-v5")&&c.path("audio_format").asText().equals("pcm_s16le")&&c.path("sample_rate").asInt()==16000&&c.path("enable_endpoint_detection").asBoolean());}catch(Exception e){throw new AssertionError();}
+                    frames.add("config");try{var c=json.readTree(text.text());valid.set(!c.has("api_key")&&c.path("model").asText().equals("stt-rt-v5")&&c.path("audio_format").asText().equals("pcm_s16le")&&c.path("sample_rate").asInt()==16000&&c.path("enable_endpoint_detection").asBoolean());}catch(Exception e){throw new AssertionError();}
                 }return Mono.empty();
-            }).then()))).bindNow();
+            }).then());})).bindNow();
         try{
             var s=service("synthetic",true,"us",new ReactorNettyWebSocketClient(),URI.create("ws://127.0.0.1:"+server.port()+"/stt"));
             var result=s.transcribePcm16Mono(Flux.just(new byte[640]),()->connected.set(true)).collectList().block(Duration.ofSeconds(8));
-            assertTrue(valid.get());assertTrue(connected.get());assertEquals(List.of("config","pcm","end"),frames);assertEquals(640,bytes.get());
+            assertEquals("Bearer synthetic",auth.get());assertTrue(valid.get());assertTrue(connected.get());assertEquals(List.of("config","pcm","end"),frames);assertEquals(640,bytes.get());
             assertNotNull(result);assertEquals(1,result.size());assertTrue(result.get(0).isFinal());assertEquals("테스트",result.get(0).text());
         }finally{server.disposeNow();}
+    }
+    @Test @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named="SONIOX_LIVE",matches="1")
+    void liveSonioxAcceptsBearerAndReturnsOneTranscript() throws Exception {
+        var key=System.getenv("SONIOX_API_KEY");assertNotNull(key);assertFalse(key.isBlank());
+        var s=new SonioxSttService(json,key,true,"stt-rt-v5","us",new ReactorNettyWebSocketClient(),null);assertTrue(s.isConfigured());
+        byte[] pcm;try(var in=javax.sound.sampled.AudioSystem.getAudioInputStream(new java.io.File("tools/device-twin/fixtures/talk.wav"))){pcm=in.readAllBytes();}
+        int seconds=Math.min(6,pcm.length/(16000*2));assertTrue(seconds>0);var chunks=new ArrayList<byte[]>();
+        for(int off=0;off<seconds*32000;off+=6400)chunks.add(java.util.Arrays.copyOfRange(pcm,off,off+6400));
+        var result=s.transcribePcm16Mono(Flux.fromIterable(chunks),()->{}).collectList().block(Duration.ofSeconds(45));
+        assertNotNull(result);assertFalse(result.isEmpty());
     }
 }

@@ -7,6 +7,7 @@ import io.netty.channel.ChannelOption;
 import io.netty.handler.codec.http.websocketx.WebSocketClientHandshakeException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpHeaders;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.socket.WebSocketMessage;
 import org.springframework.web.reactive.socket.client.ReactorNettyWebSocketClient;
@@ -62,10 +63,11 @@ public class SonioxSttService {
             if(audio==null||connected==null)return Flux.error(failure("invalid_audio_options"));
             return Flux.<Transcript>create(sink->{
                 var decoder=new Decoder(json);
-                var subscription=client.execute(endpoint,session->{
+                var headers=new HttpHeaders();headers.setBearerAuth(credential);
+                var subscription=client.execute(endpoint,headers,session->{
                     Sinks.One<Void> ended=Sinks.one(),finished=Sinks.one();
                     String config;
-                    try {config=json.writeValueAsString(Map.of("api_key",credential,"model",model,"audio_format","pcm_s16le",
+                    try {config=json.writeValueAsString(Map.of("model",model,"audio_format","pcm_s16le",
                             "sample_rate",16000,"num_channels",1,"language_hints",language==null?List.of("ko","en"):List.of(language),"enable_endpoint_detection",true));}
                     catch(Exception invalid){return Mono.error(failure("invalid_configuration"));}
                     Flux<WebSocketMessage> media=audio.map(bytes->{
@@ -84,7 +86,7 @@ public class SonioxSttService {
                             .takeUntil(message->decoder.finished).then(Mono.defer(()->decoder.finished?session.close():Mono.error(failure("unexpected_close"))));
                     return Mono.when(send,receive);
                 }).onErrorMap(this::sanitize).subscribe(ignored->{},sink::error,()->{
-                    if(apiFailureRecorder!=null)try{apiFailureRecorder.recordSuccess("soniox",model);}catch(RuntimeException ignored){}
+                    if(apiFailureRecorder!=null)try{apiFailureRecorder.recordSuccess("soniox",model);}catch(RuntimeException ignored){System.getLogger(SonioxSttService.class.getName()).log(System.Logger.Level.DEBUG,"soniox success record failed",ignored);}
                     sink.complete();
                 });
                 sink.onDispose(subscription);

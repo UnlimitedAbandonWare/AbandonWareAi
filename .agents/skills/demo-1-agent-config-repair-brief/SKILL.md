@@ -1,10 +1,7 @@
 ---
 name: demo-1-agent-config-repair-brief
-description: >-
-  Use this when an agent tool (Codex/Devin/agy/Grok
-  CLI/GLM/MCP/instructions/approvals/web search/cwd) misbehaves or its settings
-  must change: diagnose from logs first, then write a backup-first, add-only
-  repair brief with one live check.
+description: "Use when an agent tool misbehaves or its settings must change · 도구 수리"
+# Use when an agent tool misbehaves or its settings must change.
 ---
 # demo-1 Agent Config Repair Brief
 ## When

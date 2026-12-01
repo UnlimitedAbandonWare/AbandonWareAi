@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import math
 import os
@@ -28,6 +29,17 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+
+if sys.stdout and hasattr(sys.stdout, "buffer"):
+    try:
+        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+if sys.stderr and hasattr(sys.stderr, "buffer"):
+    try:
+        sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 SCHEMA = "awx.agent-cost-meter.v1"
 MB = 1_000_000
@@ -46,6 +58,13 @@ ITEM_TYPES = ("CommandExecution", "McpToolCall", "FileChange",
               "CollabAgentToolCall")
 
 
+def _nmb_warn(func: str, exc: BaseException) -> None:
+    """삼키던 실패를 stderr 한 줄로 노출(nmb1110; 비밀값 미포함)."""
+    msg = " ".join(str(exc).split())[:80]
+    print("[NMB] %s: %s: %s" % (func, type(exc).__name__, msg),
+          file=sys.stderr)
+
+
 def utcnow() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -59,6 +78,7 @@ def parse_ts(value: str):
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.timestamp()
+    # nmb1110: best-effort — 파싱 실패는 계약상 None(NOT_AVAILABLE) 반환이 정본
     except (ValueError, TypeError):
         return None
 
@@ -125,6 +145,7 @@ def duration_ms(item: dict):
     if isinstance(d, dict):
         try:
             return int(d.get("secs", 0)) * 1000 + int(d.get("nanos", 0)) / 1e6
+        # nmb1110: best-effort — duration 형상 이상은 missingDuration 카운터로 이미 노출
         except (TypeError, ValueError):
             return None
     if isinstance(d, (int, float)):
@@ -161,6 +182,7 @@ def iter_session_files(sessions_dir: Path, since_ts, until_ts):
                         continue
                     if day_u and fd > day_u:
                         continue
+                # nmb1110: best-effort — 파일명 날짜 파싱 실패는 프리필터만 건너뜀(파일은 계속 처리)
                 except ValueError:
                     pass
             yield Path(root) / name
@@ -183,8 +205,10 @@ def scan_sessions(sessions_dir: Path, since_ts, until_ts, top_n: int) -> dict:
     for path in iter_session_files(sessions_dir, since_ts, until_ts):
         sessions_seen.add(str(path))
         in_window = False
+        bad_lines = 0
         try:
             fh = path.open("r", encoding="utf-8", errors="replace")
+        # nmb1110: best-effort — 열기 실패는 errors 필드에 이미 기록됨
         except OSError as exc:
             errors.append("%s: %s" % (path.name, type(exc).__name__))
             continue
@@ -195,7 +219,9 @@ def scan_sessions(sessions_dir: Path, since_ts, until_ts, top_n: int) -> dict:
                     continue
                 try:
                     rec = json.loads(line)
-                except ValueError:
+                except ValueError as exc:
+                    bad_lines += 1
+                    _nmb_warn("scan_sessions", exc)
                     continue
                 ts = parse_ts(rec.get("timestamp"))
                 if since_ts is not None and (ts is None or ts < since_ts):
@@ -243,6 +269,9 @@ def scan_sessions(sessions_dir: Path, since_ts, until_ts, top_n: int) -> dict:
                         "function_call", "custom_tool_call"):
                     name = str(payload.get("name") or "?")
                     tool_call_names[name] = tool_call_names.get(name, 0) + 1
+        if bad_lines:
+            errors.append("%s: %d malformed-jsonl-lines"
+                          % (path.name, bad_lines))
         if in_window:
             sessions_in_window.add(str(path))
 
@@ -283,6 +312,7 @@ def scan_hook_trace(trace_path: Path, since_ts, until_ts) -> dict:
     blocks = {}
     missing_pair = 0
     rows = 0
+    bad_lines = 0
     if not trace_path.is_file():
         return {"present": False, "path": str(trace_path)}
     with trace_path.open("r", encoding="utf-8", errors="replace") as fh:
@@ -292,7 +322,9 @@ def scan_hook_trace(trace_path: Path, since_ts, until_ts) -> dict:
                 continue
             try:
                 rec = json.loads(line)
-            except ValueError:
+            except ValueError as exc:
+                bad_lines += 1
+                _nmb_warn("scan_hook_trace", exc)
                 continue
             ts = parse_ts(rec.get("at"))
             if since_ts is not None and (ts is None or ts < since_ts):
@@ -333,6 +365,9 @@ def scan_hook_trace(trace_path: Path, since_ts, until_ts) -> dict:
         "pythonDedupRows": len(py_dedup),
         "psExitRows": ps_dedup,
         "missingPair": missing_pair,
+        "malformedJsonLines": bad_lines,
+        "errors": ([] if not bad_lines
+                   else ["%d malformed-jsonl-lines" % bad_lines]),
         "blocks": sorted(blocks.values(), key=lambda b: b["at"] or ""),
         "blockCount": len(blocks),
     }
@@ -400,6 +435,7 @@ def atomic_write(path: Path, text: str) -> None:
             fh.write(text)
         os.replace(tmp, path)
     except BaseException:
+        # nmb1110: best-effort — 임시파일 정리 실패는 무시; 원 예외가 위로 전파됨
         try:
             os.unlink(tmp)
         except OSError:
@@ -447,6 +483,7 @@ def main(argv=None) -> int:
         try:
             before = json.loads(Path(a.compare[0]).read_text(encoding="utf-8"))
             after = json.loads(Path(a.compare[1]).read_text(encoding="utf-8"))
+        # nmb1110: best-effort — 로드 실패는 status:error + exit 2 로 이미 보고
         except (OSError, ValueError) as exc:
             print(json.dumps({"status": "error", "reason": "compare-load",
                               "detail": str(exc)[:200]}))

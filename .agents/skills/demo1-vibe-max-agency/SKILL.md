@@ -1,6 +1,7 @@
 ---
 name: demo1-vibe-max-agency
-description: Use when the user asks for vibe coding, maximum agency, or autonomous four-agent operation (Devin/Grok/Codex/Cline) in demo-1 — same root, same evidence, same restart contract.
+description: "Use when the user asks for vibe coding / maximum-agency four-agent operation · 최대 실행"
+# Use when the user asks for vibe coding / maximum-agency four-agent operation.
 ---
 
 # demo1 Vibe-Max-Agency
@@ -19,5 +20,7 @@ description: Use when the user asks for vibe coding, maximum agency, or autonomo
 - Never relax hard constraints: no `.secrets/`/`apikey.txt`/`.env*`/`shared.env*` reads or prints, no openssl key changes.
 - Never force-release, recover, or delete another agent's **live** lease (valid TTL / recent heartbeat / proven-alive owner). An expired stale lease is reclaimed only via `lease_conflict_autoflow.py reclaim` quarantine — never by hand.
 - No production-secret deploys. Paid-provider calls follow the `$demo1-agent-api-spend-guard` SSOT — ON by default (`codex_credits → external_paid_api → free_tier → local_ollama`), `AWX_AGENT_ALLOW_PAID_MODELS=0` is the kill switch.
+  SUPERSEDED(2026-10-11, `docs/agents-rules/DEMO1-ECONOMY-DEVIN-FIRST.md` §3): 위 인용 순서는 2026-10-03 기록 — 현재 = `devin_subscription → external_paid_api → codex_credits(occasional) → free_tier → local_ollama`.
+  SUPERSEDED again by AGENTS.md:63 (2026-10-24 OAuth quota-first): 현행 = `devin_subscription → oauth(chatgpt-oauth:* / gpt-5.6-luna / codex_oauth) → external_paid_api → free_tier → local_ollama`.
 - Do not delete the skill catalog or broadly modify `.agents/skills/`; do not enable `agent.db-context` in public/base profiles.
 - Do not start/stop/ForceRestart the live runtime just to verify these rule/config changes (see `.clinerules/00-demo1-cline-bridge.md` Runtime protection).

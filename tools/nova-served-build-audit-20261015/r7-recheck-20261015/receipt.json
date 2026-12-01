@@ -1,0 +1,92 @@
+{
+  "contractId": "DEMO1-DISPLAY-5H-R9-R7-RECHECK",
+  "collectedAtUtc": "2026-10-15T02:35:12.207870+00:00",
+  "server": "http://127.0.0.1:18180",
+  "source": "main/resources/static/assets/display/display-focus-flow.js",
+  "r7ExpectedSha256": "c86375b09b55a917fc16f07c4197a9929fa83651683c34cfbb8114ede10acdc0",
+  "r7SourceMatches": true,
+  "before": {
+    "main/resources/static/assets/display/display-focus-flow.js": {
+      "status": "measured",
+      "sha256": "c86375b09b55a917fc16f07c4197a9929fa83651683c34cfbb8114ede10acdc0",
+      "bytes": 12482,
+      "mtimeNs": 1792031212390141400,
+      "stableRead": true
+    },
+    "build/resources/main/static/assets/display/display-focus-flow.js": {
+      "status": "measured",
+      "sha256": "2f1225251d2fef5f4f5649eed93e4b045fd3433b3990c738598c786ca8ac7e1f",
+      "bytes": 12391,
+      "mtimeNs": 1791937622767541200,
+      "stableRead": true
+    },
+    "build/desktop/resources/main/static/assets/display/display-focus-flow.js": {
+      "status": "measured",
+      "sha256": "c86375b09b55a917fc16f07c4197a9929fa83651683c34cfbb8114ede10acdc0",
+      "bytes": 12482,
+      "mtimeNs": 1792031549915587900,
+      "stableRead": true
+    }
+  },
+  "after": {
+    "main/resources/static/assets/display/display-focus-flow.js": {
+      "status": "measured",
+      "sha256": "c86375b09b55a917fc16f07c4197a9929fa83651683c34cfbb8114ede10acdc0",
+      "bytes": 12482,
+      "mtimeNs": 1792031212390141400,
+      "stableRead": true
+    },
+    "build/resources/main/static/assets/display/display-focus-flow.js": {
+      "status": "measured",
+      "sha256": "2f1225251d2fef5f4f5649eed93e4b045fd3433b3990c738598c786ca8ac7e1f",
+      "bytes": 12391,
+      "mtimeNs": 1791937622767541200,
+      "stableRead": true
+    },
+    "build/desktop/resources/main/static/assets/display/display-focus-flow.js": {
+      "status": "measured",
+      "sha256": "c86375b09b55a917fc16f07c4197a9929fa83651683c34cfbb8114ede10acdc0",
+      "bytes": 12482,
+      "mtimeNs": 1792031549915587900,
+      "stableRead": true
+    }
+  },
+  "stable": true,
+  "served": {
+    "url": "http://127.0.0.1:18180/assets/display/display-focus-flow.js?v=nova-stay-alive-20261010",
+    "host": "127.0.0.1",
+    "port": 18180,
+    "requestedAtUtc": "2026-10-15T02:35:12.142344+00:00",
+    "httpGet": 1,
+    "status": "measured",
+    "httpStatus": 200,
+    "contentType": "text/javascript",
+    "sha256": "2f1225251d2fef5f4f5649eed93e4b045fd3433b3990c738598c786ca8ac7e1f",
+    "bytes": 12391,
+    "receivedAtUtc": "2026-10-15T02:35:12.206870+00:00"
+  },
+  "verdict": "STALE_SOURCE_NOT_SERVED",
+  "r7ProductFiles": [
+    {
+      "path": "main/resources/static/assets/display/display-focus-flow.js",
+      "sha256": "c86375b09b55a917fc16f07c4197a9929fa83651683c34cfbb8114ede10acdc0",
+      "change": "one event condition plus comment"
+    }
+  ],
+  "limits": {
+    "httpGet": 1,
+    "builds": 0,
+    "deployments": 0,
+    "main18180StartsRestarts": 0,
+    "paidApi": 0,
+    "modelCalls": 0,
+    "realDevice": "NOT_RUN",
+    "performanceMs": null,
+    "classpath": "UNKNOWN"
+  },
+  "notes": [
+    "One changed R7 static asset only; test file is not an HTTP asset.",
+    "Real index query string used, no redirect/proxy/session/cookie/body persisted.",
+    "Different desktop copy is recorded independently; actual classpath unknown."
+  ]
+}

@@ -2,6 +2,7 @@ package com.example.lms.api;
 
 import java.util.Optional;
 
+import com.example.lms.assist.JevDecisionAdvisor;
 import com.example.lms.domain.ChatSession;
 import com.example.lms.dto.ChatRequestDto;
 import com.example.lms.dto.ChatResponseDto;
@@ -162,7 +163,8 @@ public class ChatApiController {
         return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(Map.of("status", HttpStatus.SERVICE_UNAVAILABLE.value(),
-                        "reasonCode", failure.code()));
+                        "reasonCode", failure.code(),
+                        "message", failure.userMessage()));
     }
 
     @ExceptionHandler(HttpMessageNotReadableException.class)
@@ -205,6 +207,17 @@ public class ChatApiController {
             boolean finalUseRag,
             SearchDecisionService decisions,
             Integer topK) {
+        return shouldUseWebForSearchMode(query, searchMode, finalUseWeb, finalUseRag, decisions, topK, null);
+    }
+
+    static boolean shouldUseWebForSearchMode(
+            String query,
+            SearchMode searchMode,
+            boolean finalUseWeb,
+            boolean finalUseRag,
+            SearchDecisionService decisions,
+            Integer topK,
+            JevDecisionAdvisor jevAdvisor) {
         if (!finalUseWeb) {
             return false;
         }
@@ -226,6 +239,7 @@ public class ChatApiController {
                 SearchDecisionService service = decisions == null ? new SearchDecisionService() : decisions;
                 try {
                     SearchDecision decision = service.decide(query, SearchMode.AUTO, null, topK);
+                    traceJevMainAdvice(jevAdvisor, query, decision);
                     yield decision != null && decision.shouldSearch();
                 } catch (RuntimeException ex) {
                     TraceStore.put("chat.search.autoDecision.failed", true);
@@ -235,6 +249,36 @@ public class ChatApiController {
                 }
             }
         };
+    }
+
+    /**
+     * Shadow-only Jev advice for the main /chat AUTO branch: writes trace keys
+     * and never steers the search decision (fail-open on any gap).
+     */
+    private static void traceJevMainAdvice(JevDecisionAdvisor jevAdvisor, String query, SearchDecision decision) {
+        if (jevAdvisor == null || decision == null) {
+            return;
+        }
+        try {
+            String baseline = "search=" + (decision.shouldSearch() ? "WEB" : "NONE")
+                    + " depth=" + String.valueOf(decision.depth());
+            JevDecisionAdvisor.Advice advice = jevAdvisor.advise("main", query, baseline);
+            if (advice == null) {
+                return;
+            }
+            Boolean agree = null;
+            if (advice.usable() && advice.verdict() != JevDecisionAdvisor.Verdict.CLARIFY) {
+                boolean jevWantsWeb = advice.verdict() == JevDecisionAdvisor.Verdict.WEB
+                        || advice.verdict() == JevDecisionAdvisor.Verdict.HYBRID;
+                agree = jevWantsWeb == decision.shouldSearch();
+            }
+            TraceStore.put("chat.jev.main.verdict", advice.decision());
+            TraceStore.put("chat.jev.main.agree", agree);
+        } catch (RuntimeException ex) {
+            TraceStore.put("chat.jev.main.adviseFailed", true);
+            TraceStore.put("chat.jev.main.adviseFailureType",
+                    SafeRedactor.traceLabelOrFallback(ex.getClass().getSimpleName(), "unknown"));
+        }
     }
 
     static String emptyFinalTextFallback(String query) {
@@ -989,6 +1033,9 @@ public class ChatApiController {
     private SearchDecisionService searchDecisionService;
 
     @Autowired(required = false)
+    private JevDecisionAdvisor jevDecisionAdvisor;
+
+    @Autowired(required = false)
     private com.example.lms.service.MemoryReinforcementService memoryReinforcementService;
 
     @Autowired(required = false)
@@ -1015,6 +1062,12 @@ public class ChatApiController {
 
     @Autowired(required = false)
     private SelectionReplayRequestResolver selectionReplayRequestResolver;
+
+    // Test seam: a dedicated scheduler may replace the shared boundedElastic pool so
+    // unit tests do not depend on wall-clock queueing behind unrelated tasks.
+    private volatile reactor.core.scheduler.Scheduler chatBlockingScheduler = Schedulers.boundedElastic();
+    private volatile reactor.core.scheduler.Scheduler chatStreamWorkerScheduler = Schedulers.boundedElastic();
+
     /**
      * Location service for intent detection and personalised location
      * responses. Injected to allow early interception of "where am I"
@@ -1456,8 +1509,12 @@ public class ChatApiController {
             ResponseEntity.BodyBuilder ok = ResponseEntity.ok();
             String modelHdr = (body.getModelUsed() != null && !body.getModelUsed().isBlank())
                     ? body.getModelUsed()
-                    : settingsService.getAllSettings().getOrDefault(KEY_DEFAULT_MODEL, FALLBACK_MODEL);
-            ok.header("X-Model-Used", modelHdr);
+                    : (body.getGenerationTermination() == null
+                            ? settingsService.getAllSettings().getOrDefault(KEY_DEFAULT_MODEL, FALLBACK_MODEL)
+                            : null);
+            if (modelHdr != null) {
+                ok.header("X-Model-Used", modelHdr);
+            }
             if (body.getSessionId() != null) {
                 ok.header("X-Session-Id", String.valueOf(body.getSessionId()));
             }
@@ -1468,7 +1525,8 @@ public class ChatApiController {
             return ok.body(body);
         } catch (java.util.concurrent.CancellationException cancelled) {
             String reason = "run_active".equals(cancelled.getMessage()) ? "run_active" : "request_cancelled";
-            return ResponseEntity.status(HttpStatus.CONFLICT)
+            return withChatCorrelationHeaders(
+                    ResponseEntity.status(HttpStatus.CONFLICT), dto)
                     .body(new ChatResponseDto(reason, null, "cancelled", false));
         }
     }
@@ -1572,8 +1630,12 @@ public class ChatApiController {
             // ?????깆젷 ????嶺뚮ㅄ維??숈춻??놁떳 ?リ옇?▽빳?(??臾먯뱺嶺??ル??, ???껇????????깆젧?띠룆????뿉????揶?
             String modelHdr = (body.getModelUsed() != null && !body.getModelUsed().isBlank())
                     ? body.getModelUsed()
-                    : settingsService.getAllSettings().getOrDefault(KEY_DEFAULT_MODEL, FALLBACK_MODEL);
-            ok.header("X-Model-Used", modelHdr);
+                    : (body.getGenerationTermination() == null
+                            ? settingsService.getAllSettings().getOrDefault(KEY_DEFAULT_MODEL, FALLBACK_MODEL)
+                            : null);
+            if (modelHdr != null) {
+                ok.header("X-Model-Used", modelHdr);
+            }
         if (body.getSessionId() != null) {
             ok.header("X-Session-Id", String.valueOf(body.getSessionId()));
         }
@@ -1588,15 +1650,18 @@ public class ChatApiController {
         }));
         // Offload the blocking call to a bounded elastic scheduler and attach a common
         // error handler.
-        mono = mono.subscribeOn(Schedulers.boundedElastic())
+        mono = mono.subscribeOn(chatBlockingScheduler)
                 .onErrorResume(ex -> {
                     if (ex instanceof com.example.lms.llm.ModelSelectionException selection) {
-                        return Mono.just(ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY)
-                                .body(new ChatResponseDto(selection.code(), null, "error-model", false)));
+                        return Mono.just(withChatCorrelationHeaders(
+                                ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY), req)
+                                .body(new ChatResponseDto(selection.userMessage() + " [" + selection.code() + "]",
+                                        null, "error-model", false)));
                     }
                     if (ex instanceof java.util.concurrent.CancellationException cancelled) {
                         String reason = "run_active".equals(cancelled.getMessage()) ? "run_active" : "request_cancelled";
-                        return Mono.just(ResponseEntity.status(HttpStatus.CONFLICT)
+                        return Mono.just(withChatCorrelationHeaders(
+                                ResponseEntity.status(HttpStatus.CONFLICT), req)
                                 .body(new ChatResponseDto(reason, null, "cancelled", false)));
                     }
                     if (ex instanceof SelectionReplayRequestException selectionFailure) {
@@ -1616,7 +1681,8 @@ public class ChatApiController {
                     log.error("[AWX][chat] chat-failed type={} error={}", ex == null ? "unknown" : ex.getClass().getSimpleName(), String.format("errorHash=%s errorLength=%d", SafeRedactor.hashValue(String.valueOf(ex)), String.valueOf(ex).length()));
                     String rawError = ex == null ? null : ex.getMessage();
                     String formatted = String.format("Error: errorHash=%s errorLength=%d", SafeRedactor.hashValue(rawError), rawError == null ? 0 : rawError.length());
-                    return Mono.just(ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                    return Mono.just(withChatCorrelationHeaders(
+                            ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR), req)
                             .body(new ChatResponseDto(formatted, null, "error-model", false)));
                 });
         // Propagate the client IP in the Reactor context. Downstream components can
@@ -1634,7 +1700,7 @@ public class ChatApiController {
             @AuthenticationPrincipal UserDetails principal,
             HttpServletRequest request) {
         if (req == null) {
-            return Flux.just(sse(ChatStreamEvent.error("bad_request")));
+            return errorFinalFlux("bad_request", null);
         }
         // Capture authority on the request thread. Generation and replay may run on
         // other threads, where SecurityContextHolder is not the subscriber's context.
@@ -1700,29 +1766,35 @@ public class ChatApiController {
         if (attach && (req.getSessionId() == null
                 || runTokenHeader == null
                 || runTokenHeader.isBlank())) {
-            return Flux.just(sse(ChatStreamEvent.error("run_not_found_or_replaced")));
+            return errorFinalFlux("run_not_found_or_replaced", req.getSessionId());
         }
 
         ResponseEntity<ChatResponseDto> denied = ChatSessionAccessGuard.authorize(
                 historyService, req.getSessionId(), username, preResolvedOwnerKey, log);
         if (denied != null) {
-            return Flux.just(sse(ChatStreamEvent.error(
-                    attach ? "run_not_found_or_replaced" : "session_forbidden")));
+            return errorFinalFlux(attach ? "run_not_found_or_replaced" : "session_forbidden",
+                    req.getSessionId());
         }
         // bug_xa: header sessionId?띠럾? ???덈츎??DTO sessionId?띠럾? null????? attach/嶺뚮∥???꾨뎨????곕츩??ル벣遊??怨뺣깹????袁⑥춸 ??        // ???깅쾳
         // Attach is an exact, read-only replay operation. It never starts generation.
         if (attach) {
             if (runRegistry == null) {
-                return Flux.just(sse(ChatStreamEvent.error("run_registry_unavailable")));
+                return errorFinalFlux("run_registry_unavailable", req.getSessionId());
             }
             return runRegistry.attachInteractiveExact(req.getSessionId(), runTokenHeader)
                     .map(events -> events.map(event -> projectTraceForSubscriber(event, mayReadTraceHtml)))
-                    .orElseGet(() -> Flux.just(
-                            sse(ChatStreamEvent.error("run_not_found_or_replaced"))));
+                    .orElseGet(() -> errorFinalFlux("run_not_found_or_replaced", req.getSessionId()));
         }
         final PublicChatAdmissionGuard.Lease admissionLease =
                 requireChatAdmission(username, preResolvedOwnerKey);
         final AtomicBoolean admissionTransferredToWorker = new AtomicBoolean(false);
+        final AtomicReference<ChatRunRegistry.WorkerLifecycle> pendingWorkerLifecycle = new AtomicReference<>();
+        final AtomicBoolean workerSubscriptionTerminated = new AtomicBoolean(false);
+        final Runnable cancelWorkerBeforeStart = () -> {
+            workerSubscriptionTerminated.set(true);
+            ChatRunRegistry.WorkerLifecycle pending = pendingWorkerLifecycle.get();
+            if (pending != null) pending.cancelBeforeStart();
+        };
         try {
         bindAttachmentOwnerIfPresent(req, username, preResolvedOwnerKey);
         final String receiptKeyHash = requestReceiptKeyHash(request);
@@ -1731,10 +1803,14 @@ public class ChatApiController {
         if (req.getSessionId() != null && runRegistry != null) {
             ChatRunRegistry.BeginResult started = runRegistry.beginOrJoin(req.getSessionId());
             if (!started.owner()) {
-                return Flux.just(sse(ChatStreamEvent.error("run_active")));
+                // 종료 쌍 보장: sink 생성 전이라 가드를 쓸 수 없어 error -> final 2건을 직접 낸다.
+                return Flux.just(sse(ChatStreamEvent.error("run_active")),
+                        sse(ChatStreamEvent.doneWithAnswer("", null, false, req.getSessionId(),
+                                null, null, LearningContextMetadata.empty(), List.of(), null)));
             }
             if (receiptKeyHash != null) runRegistry.bindRequestReceipt(started.context(), receiptOwnerHash, receiptKeyHash);
             initialRun.set(started);
+            pendingWorkerLifecycle.set(runRegistry.workerLifecycle(started.context()));
         }
         final var priorWebEvidence = initialRun.get() == null ? java.util.List.<dev.langchain4j.rag.content.Content>of()
                 : java.util.Optional.ofNullable(runRegistry.priorWebEvidence(initialRun.get().context(),
@@ -1769,6 +1845,23 @@ public class ChatApiController {
         final AtomicReference<String> streamOutcomeRef = new AtomicReference<>();
         final AtomicReference<String> streamModelRef = new AtomicReference<>();
         final AtomicReference<java.util.Map<String, Object>> streamTraceMetaRef = new AtomicReference<>();
+        // 취소/디태치가 아닌 모든 종료 경로가 error -> final 쌍을 정확히 1회 내도록 하는 단일 가드.
+        final AtomicBoolean terminalEmitted = new AtomicBoolean(false);
+        final java.util.function.BiConsumer<String, Boolean> emitTerminalOnce = (reasonCode, errorAlreadyEmitted) -> {
+            if (!terminalEmitted.compareAndSet(false, true)) {
+                return;
+            }
+            try {
+                if (!Boolean.TRUE.equals(errorAlreadyEmitted)) {
+                    sink.tryEmitNext(sse(ChatStreamEvent.error(reasonCode)));
+                }
+                sink.tryEmitNext(sse(ChatStreamEvent.doneWithAnswer(
+                        "", streamModelRef.get(), false, currentSessionId.get(), null, null,
+                        LearningContextMetadata.empty(), List.of(), null)));
+            } catch (Throwable ignore) {
+                logSuppressed("stream.terminal.once");
+            }
+        };
         final ChatRunRegistry.InteractiveClient interactiveClient = runRegistry.interactiveClient();
         if (runContextRef.get() != null) interactiveClient.bind(runContextRef.get());
         // Capture local variables for use within lambda; lambda parameters must be
@@ -1814,11 +1907,26 @@ public class ChatApiController {
         } catch (Throwable ignore) {
             logSuppressed("stream.status.started");
         }
+        final ChatRunRegistry.WorkerLifecycle initialWorkerLifecycle = pendingWorkerLifecycle.get();
         Disposable d = Mono.fromRunnable(() -> {
             if (!admissionLease.startWork()) {
+                emitTerminalOnce.accept("run_active", false);
+                sink.tryEmitComplete();
                 return;
             }
+            final java.util.List<ChatRunRegistry.WorkerLifecycle> enteredWorkerLifecycles = new java.util.ArrayList<>();
             try {
+                // P01_STREAM_ENTER_BEGIN: only this actual worker thread may enter.
+                if (initialWorkerLifecycle != null) {
+                    if (workerSubscriptionTerminated.get()) initialWorkerLifecycle.cancelBeforeStart();
+                    if (!initialWorkerLifecycle.enter()) {
+                        emitTerminalOnce.accept("request_cancelled", false);
+                        sink.tryEmitComplete();
+                        return;
+                    }
+                    enteredWorkerLifecycles.add(initialWorkerLifecycle);
+                }
+                // P01_STREAM_ENTER_END
             try (var __ruleBreakScope = __capturedRuleBreak.bind()) {
             ChatRunExecutionContext.Scope runScope = null;
             try {
@@ -2055,6 +2163,7 @@ public class ChatApiController {
                                                     TraceStore.get("attachment.bind.reason"), "not_attempted")), null);
                         } catch (Exception ignored) {
                             // Diagnostic failure does not alter attachment authorization or generation.
+                            log.debug("attachment.bind debug-event emit suppressed", ignored);
                         }
                     }
                 }
@@ -2077,9 +2186,23 @@ public class ChatApiController {
                     }
                     if (!started.owner()) {
                         sink.tryEmitNext(sse(ChatStreamEvent.error("run_active")));
+                        emitTerminalOnce.accept("run_active", true);
                         return;
                     }
                     ChatRunExecutionContext runContext = started.context();
+                    // P01_STREAM_OWNER_BEGIN: retain every entered exact handle until this worker exits.
+                    ChatRunRegistry.WorkerLifecycle exactWorkerLifecycle = initialRun.get() != null
+                            && initialRun.get().context().sameRun(runContext)
+                            ? initialWorkerLifecycle : runRegistry.workerLifecycle(runContext);
+                    pendingWorkerLifecycle.set(exactWorkerLifecycle);
+                    if (exactWorkerLifecycle != null && !enteredWorkerLifecycles.contains(exactWorkerLifecycle)) {
+                        if (workerSubscriptionTerminated.get()) exactWorkerLifecycle.cancelBeforeStart();
+                        if (!exactWorkerLifecycle.enter()) {
+                            throw new java.util.concurrent.CancellationException("request_cancelled");
+                        }
+                        enteredWorkerLifecycles.add(exactWorkerLifecycle);
+                    }
+                    // P01_STREAM_OWNER_END
                     runRegistry.priorWebEvidence(runContext, AttachmentOwnerIdentity.forActor(_username, preResolvedOwnerKey).hash());
                     if (receiptKeyHash != null) runRegistry.bindRequestReceipt(runContext, receiptOwnerHash, receiptKeyHash);
                     runContextRef.set(runContext);
@@ -2263,7 +2386,8 @@ public class ChatApiController {
                         effectiveSearchMode(dto.getMessage(), sm);
                 recordSearchModeRewriteHint(effectiveSearchMode);
                 final boolean allowWeb = !__localSocialReply && (__reusePriorWebForCall && __finalUseWeb || shouldUseWebForSearchMode(
-                        dto.getMessage(), effectiveSearchMode, __finalUseWeb, __finalUseRag, searchDecisionService, topKParam));
+                        dto.getMessage(), effectiveSearchMode, __finalUseWeb, __finalUseRag, searchDecisionService, topKParam,
+                        jevDecisionAdvisor));
                 markCheapSearchMode(gctx, effectiveSearchMode, "stream.preSearch");
                 final String __providerSearchQuery = providerSearchQuery(dto.getMessage());
                 NaverSearchService.SearchResult sr;
@@ -2537,6 +2661,7 @@ public class ChatApiController {
                 bindGeneralGraphScope(dtoForCall, session, _username, preResolvedOwnerKey);
                 ChatWorkflow.captureControllerSearchReceipts(dtoForCall, controllerPrefetchStartedAtEpochMs, controllerPrefetchExecutionId);
                 ChatResult result = chatService.continueChat(dtoForCall, __webSupplier);
+                emitFallbackSwitchNotice(sink, __capturedBudget, __streamStartedNs);
                 boolean finalAnswerMemorySaveAllowed =
                         !Boolean.FALSE.equals(TraceStore.get("finalAnswer.memorySaveAllowed"));
                 ChatRunExecutionContext generatedRun = runContextRef.get();
@@ -2807,6 +2932,7 @@ public class ChatApiController {
                         throw new IllegalStateException("exact transcript persistence outcome rejected");
                     }
                     persistedAssistantMessageIdRef.set(assistantMessageId);
+                    emitFinalizedUnderstanding(understandingPlan, committingRun, assistantMessageId);
                     // The append/afterCommit audit must reach the pointer before it projects metadata.
                     persistenceTraceMeta.putAll(TraceStore.getByPrefix("decision.reconstruction."));
 
@@ -2898,6 +3024,7 @@ public class ChatApiController {
                                 result.evidenceMetadata(),
                                 finalPipelineSnapshot).withGoogleSearchRescue(result.googleSearchRescue()).withObservation(traceMetaForSnapshot);
                 requestCompletion.accept(completedRequestEvent);
+                terminalEmitted.set(true);
                 Sinks.EmitResult finalEmitResult = emitFinalStreamEvent(
                         committingRun,
                         sink,
@@ -2957,6 +3084,7 @@ public class ChatApiController {
                     recordRunTerminal(runContextRef.get(), "error");
                     recordModelRequestTerminal("error", requestTimelineId, null);
                     sink.tryEmitNext(sse(ChatStreamEvent.error(safeFailure.code())));
+                    emitTerminalOnce.accept(safeFailure.code(), true);
                     return;
                 }
                 if (ex instanceof ChatHistoryService.SessionQuotaExceededException) {
@@ -2966,6 +3094,7 @@ public class ChatApiController {
                     recordRunTerminal(runContextRef.get(), "error");
                     recordModelRequestTerminal("error", requestTimelineId, null);
                     sink.tryEmitNext(sse(ChatStreamEvent.error("session_quota_exceeded")));
+                    emitTerminalOnce.accept("session_quota_exceeded", true);
                     return;
                 }
                 if (isStreamCancellation(ex, runContextRef.get())) {
@@ -2981,21 +3110,29 @@ public class ChatApiController {
                 if (responseTerminal != null) {
                     var run = runContextRef.get();
                     String terminalTimelineId = requestTimelineId;
-                    if (run != null) run.admitCall(() -> {
+                    Runnable terminalEmit = () -> {
+                        terminalEmitted.set(true);
                         recordRunTerminal(run, responseTerminal.reasonCode());
                         recordModelRequestTerminal(responseTerminal.reasonCode(), terminalTimelineId,
                                 responseTerminal.metadata().modelName());
                         streamOutcomeRef.compareAndSet(null, responseTerminal.reasonCode());
-                        if (responseTerminal.reasonCode().startsWith("chatgpt_oauth_")) {
+                        if (responseTerminal.reasonCode().startsWith("chatgpt_oauth_")
+                                || responseTerminal.partialText() == null
+                                || responseTerminal.partialText().isBlank()) {
                             sink.tryEmitNext(sse(ChatStreamEvent.error(responseTerminal.reasonCode())));
                         }
                         sink.tryEmitNext(sse(ChatStreamEvent.terminal(
                                 ChatResponseDto.terminal(responseTerminal, currentSessionId.get()))));
-                    });
+                    };
+                    // run==null(runContextRef.set 이전 실패)이나 admitCall 거부여도 종료 이벤트는 정확히 1회 낸다.
+                    if (run == null || !run.admitCall(terminalEmit)) {
+                        terminalEmit.run();
+                    }
                     return;
                 }
                 recordRunTerminal(runContextRef.get(), "error");
                 recordModelRequestTerminal("error", requestTimelineId, null);
+                terminalEmitted.set(true);
                 logStreamFailureDiagnostics(ex);
                 // Avoid direct string concatenation when building error messages
                 String errMsg = com.example.lms.llm.ModelSelectionException.streamFailureCode(ex);
@@ -3020,6 +3157,15 @@ public class ChatApiController {
                         selectionEntropy, selectionDecisionLedger, true);
                 emitSelectionEntropy(sink);
                 sink.tryEmitNext(sse(ChatStreamEvent.error(errMsg)));
+                try {
+                    sink.tryEmitNext(sse(ChatStreamEvent.doneWithAnswer(
+                            com.example.lms.llm.ModelSelectionException.userMessage(errMsg)
+                                    + " [" + errMsg + "]",
+                            streamModelRef.get(), false, currentSessionId.get(), null, null,
+                            LearningContextMetadata.empty(), List.of(), null)));
+                } catch (Throwable ignore) {
+                    logSuppressed("stream.error.userMessage");
+                }
             } finally {
                 // 세션 디버그 증거: TraceContext 정리 전에 메타를 스냅샷한다.
                 try {
@@ -3086,6 +3232,16 @@ public class ChatApiController {
                 } catch (Throwable t) {
                     log.debug("Failed to finish exact run: {}", errorSummary(t));
                 }
+                // 마지막 안전망: 취소/디태치가 아닌데 종료 쌍이 없으면 complete 전에 1회 낸다.
+                try {
+                    ChatRunExecutionContext finalRun = runContextRef.get();
+                    if (!clientDetached.get()
+                            && !(finalRun != null && finalRun.isCancellationRequested())) {
+                        emitTerminalOnce.accept("error", false);
+                    }
+                } catch (Throwable ignore) {
+                    logSuppressed("stream.terminal.finally");
+                }
                 sink.tryEmitComplete();
             }
         }
@@ -3120,6 +3276,9 @@ public class ChatApiController {
                 } catch (Throwable ignore) {
                     logSuppressed("stream.lifecycle.errorEmit");
                 }
+                if (failedRun == null || !failedRun.isCancellationRequested()) {
+                    emitTerminalOnce.accept(errorMessage, true);
+                }
                 GuardContextHolder.clear();
                 try {
                     TraceContext.cleanupCurrentThread();
@@ -3149,11 +3308,31 @@ public class ChatApiController {
             }
             }
             } finally {
-                admissionLease.finishWork();
+                // P01_STREAM_EXIT_BEGIN: cleanup completion, never a subscriber/dispose callback.
+                try {
+                    admissionLease.finishWork();
+                } finally {
+                    for (ChatRunRegistry.WorkerLifecycle entered : enteredWorkerLifecycles) {
+                        try {
+                            entered.exited();
+                        } catch (Throwable ignore) {
+                            logSuppressed("stream.workerLifecycle.exit");
+                        }
+                    }
+                    ChatRunRegistry.WorkerLifecycle pending = pendingWorkerLifecycle.get();
+                    if (pending != null) pending.cancelBeforeStart();
+                }
+                // P01_STREAM_EXIT_END
             }
         })
-                .subscribeOn(Schedulers.boundedElastic())
-                .doFinally(ignored -> admissionLease.close())
+                .subscribeOn(chatStreamWorkerScheduler)
+                .doFinally(ignored -> {
+                    try {
+                        admissionLease.close();
+                    } finally {
+                        cancelWorkerBeforeStart.run();
+                    }
+                })
                 .subscribe();
         admissionTransferredToWorker.set(true);
         runWorkerRef.set(d);
@@ -3192,7 +3371,11 @@ public class ChatApiController {
                 .contextWrite(Context.of("clientIp", clientIp));
         } finally {
             if (!admissionTransferredToWorker.get()) {
-                admissionLease.close();
+                try {
+                    admissionLease.close();
+                } finally {
+                    cancelWorkerBeforeStart.run();
+                }
             }
         }
     }
@@ -3345,6 +3528,13 @@ public class ChatApiController {
 
     private static ServerSentEvent<ChatStreamEvent> sse(ChatStreamEvent e) {
         return ServerSentEvent.<ChatStreamEvent>builder(e).event(e.type()).build();
+    }
+
+    // 종료 쌍 보장: sink 생성 전 조기 반환도 BB와 같은 error -> final 2건을 낸다.
+    private static Flux<ServerSentEvent<ChatStreamEvent>> errorFinalFlux(String reasonCode, Long sessionId) {
+        return Flux.just(sse(ChatStreamEvent.error(reasonCode)),
+                sse(ChatStreamEvent.doneWithAnswer("", null, false, sessionId,
+                        null, null, LearningContextMetadata.empty(), List.of(), null)));
     }
 
     private static ServerSentEvent<ChatStreamEvent> projectTraceForSubscriber(
@@ -3752,6 +3942,44 @@ public class ChatApiController {
     }
 
     /**
+     * API->fallback 전환이 같은 워커 스레드 TraceStore에 기록되면 사용자에게
+     * 상태(status/model_fallback)로 정확히 한 번 알린다. 답변 텍스트·라우팅 순서는 건드리지 않는다.
+     */
+    private void emitFallbackSwitchNotice(
+            Sinks.Many<ServerSentEvent<ChatStreamEvent>> sink,
+            com.abandonware.ai.addons.budget.TimeBudget capturedBudget,
+            long streamStartedNs) {
+        try {
+            Object succeeded = TraceStore.get("llm.gateway.fallback.succeeded");
+            Object count = TraceStore.get("llm.gateway.fallback.count");
+            if (!Boolean.TRUE.equals(succeeded)
+                    && !(count instanceof Number n && n.intValue() > 0)) {
+                return;
+            }
+            Object reasonMeta = TraceStore.get("llm.gateway.fallbackReason");
+            if (reasonMeta == null) {
+                reasonMeta = TraceStore.get("llm.gateway.fallbackAware.primaryFailure");
+            }
+            String message = "model fallback "
+                    + traceLabelOr(TraceStore.get("llm.gateway.fallback.fromRoute"), "primary")
+                    + " -> "
+                    + traceLabelOr(TraceStore.get("llm.gateway.fallback.selectedRoute"), "fallback")
+                    + " (" + traceLabelOr(reasonMeta, "unknown") + ")";
+            Long remainingMs = capturedBudget == null ? null : capturedBudget.remainingMillis();
+            long tookMs = Math.max(0L, (System.nanoTime() - streamStartedNs) / 1_000_000L);
+            sink.tryEmitNext(sse(ChatStreamEvent.status(ChatStreamEvent.StatusSignal.of(
+                    "stream", "model_fallback", message, remainingMs, tookMs, false))));
+        } catch (Throwable ignore) {
+            logSuppressed("stream.fallbackSwitch.status");
+        }
+    }
+
+    private static String traceLabelOr(Object value, String fallback) {
+        String text = value == null ? null : String.valueOf(value).trim();
+        return text == null || text.isBlank() ? fallback : text;
+    }
+
+    /**
      * 세션 디버그 증거를 exactly-once로 기록한다. 여러 종료 경로(성공/취소/오류/
      * 라이프사이클 실패)가 동시에 호출해도 once 가드가 첫 호출만 통과시킨다.
      * 레코더가 없거나 쓰기 실패여도 채팅 흐름에 영향을 주지 않는다.
@@ -4122,6 +4350,20 @@ public class ChatApiController {
         return jamminiModeHeader;
     }
 
+    private static ResponseEntity.BodyBuilder withChatCorrelationHeaders(
+            ResponseEntity.BodyBuilder builder, ChatRequestDto req) {
+        if (req != null) {
+            if (req.getSessionId() != null) {
+                builder.header("X-Session-Id", String.valueOf(req.getSessionId()));
+            }
+            String requestedModel = req.getModel();
+            if (requestedModel != null && !requestedModel.isBlank()) {
+                builder.header("X-Model-Used", requestedModel);
+            }
+        }
+        return builder.header("Access-Control-Expose-Headers", EXPOSE_HEADERS);
+    }
+
     private static void applyRequestSessionId(ChatRequestDto req, String sessionIdHeader, String conversationIdHeader) {
         if (req == null || req.getSessionId() != null) {
             return;
@@ -4454,6 +4696,13 @@ public class ChatApiController {
             throw new java.util.concurrent.CancellationException("run_active");
         }
         ChatRunExecutionContext syncRun = syncStarted.context();
+        // P01_SYNC_ENTER_BEGIN
+        final ChatRunRegistry.WorkerLifecycle syncWorkerLifecycle = runRegistry.workerLifecycle(syncRun);
+        if (syncWorkerLifecycle != null && !syncWorkerLifecycle.enter()) {
+            throw new java.util.concurrent.CancellationException("request_cancelled");
+        }
+        try {
+        // P01_SYNC_ENTER_END
         final var priorWebEvidence = java.util.Optional.ofNullable(runRegistry.priorWebEvidence(syncRun,
                 AttachmentOwnerIdentity.forActor(username, preResolvedOwnerKey).hash())).orElseGet(java.util.List::of);
         final boolean __reusePriorWeb = !priorWebEvidence.isEmpty() && ChatWorkflow.isPriorWebComparisonRequest(dto);
@@ -4526,7 +4775,8 @@ public class ChatApiController {
         final com.example.lms.gptsearch.dto.SearchMode effectiveSearchMode =
                 effectiveSearchMode(dto.getMessage(), sm);
         boolean performSearch = !__localSocialReply && (__reusePriorWeb && __finalUseWeb || shouldUseWebForSearchMode(
-                dto.getMessage(), effectiveSearchMode, __finalUseWeb, __finalUseRag, searchDecisionService, topKParam));
+                dto.getMessage(), effectiveSearchMode, __finalUseWeb, __finalUseRag, searchDecisionService, topKParam,
+                jevDecisionAdvisor));
         final boolean agentWebAuthority = isAdmin(
                 org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication());
         final boolean agentWebRequest = agentWebRequestAuthorized(agentWebAuthority);
@@ -4761,6 +5011,7 @@ public class ChatApiController {
         if (syncPersistenceAccepted) {
             syncRun.markPersisted();
         }
+        emitFinalizedUnderstanding(understandingPlan, syncRun, assistantMessageId);
         captureFinalizedGraph(dtoForCall, dtoForCall.getGeneralGraphScope(), persistedUserMessageId,
                 assistantMessageId, syncRagControlProjection.held());
 
@@ -4894,6 +5145,31 @@ public class ChatApiController {
         try {
             // Reuse the actual model-input selection; reparsing here can change ZIP selection/revision.
             TraceStore.put("attachment.context.usedCount",dtoForCall.getUsedAttachmentSources().size());
+            java.util.List<String> __idsForMeta = uiReq == null ? null : uiReq.getAttachmentIds();
+            if (__idsForMeta != null && !__idsForMeta.isEmpty()) {
+                int __total = __idsForMeta.size();
+                int __loaded = 0;
+                try {
+                    AttachmentOwnerIdentity __attachmentOwner = uiReq.getAttachmentOwnerIdentity();
+                    var __docsForMeta = __attachmentOwner == null
+                            ? java.util.List.<dev.langchain4j.data.document.Document>of()
+                            : attachmentService.asDocumentsForSession(
+                                    __idsForMeta,
+                                    completedSession == null || completedSession.getId() == null
+                                            ? null
+                                            : String.valueOf(completedSession.getId()),
+                                    __attachmentOwner);
+                    if (__docsForMeta != null)
+                        __loaded = __docsForMeta.size();
+                } catch (Exception ignore) {
+                    logSuppressed("sync.attachmentMeta.extract");
+                }
+                int __failed = __total - __loaded;
+                if (__failed > 0) {
+                    historyService.appendMessage(completedSession.getId(), "system",
+                            String.format(ATTACHMENT_LOAD_FAILURE_FORMAT, __total, __failed));
+                }
+            }
         } catch (Exception ignore) {
             logSuppressed("sync.attachmentMeta");
         }
@@ -4975,6 +5251,11 @@ public class ChatApiController {
             }
             runRegistry.markDone(syncRun);
         }
+        } finally {
+            // P01_SYNC_EXIT_BEGIN: after the sync body, run binding, trace and markDone cleanup.
+            if (syncWorkerLifecycle != null) syncWorkerLifecycle.exited();
+            // P01_SYNC_EXIT_END
+        }
     }
 
         // "lc:OpenAiChatModel:..." ?筌먐븍Ф ?꾩렮維쀥젆?
@@ -5038,6 +5319,15 @@ public class ChatApiController {
         } catch (RuntimeException unavailable) {
             TraceStore.put("retrieval.kg.brainState.capture.outcome", "failed");
         }
+    }
+
+    private void emitFinalizedUnderstanding(
+            com.example.lms.service.understanding.UnderstandingCommitService.TranscriptPlan plan,
+            ChatRunExecutionContext exactRun, Long assistantMessageId) {
+        if (assistantMessageId == null || assistantMessageId <= 0 || exactRun == null || plan == null
+                || plan.finalized() == null || plan.fallback() == null || chatStreamEmitter == null) return;
+        try { chatStreamEmitter.emitUnderstanding(exactRun, plan.fallback()); }
+        catch (Exception ignore) { logSuppressed("finalized.understanding.emit"); }
     }
 
     private void bindGeneralGraphScope(ChatRequestDto request, ChatSession session,

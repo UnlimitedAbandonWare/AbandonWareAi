@@ -1,7 +1,7 @@
 """Golden-set regression for the vibe skill router.
 
 Each line of fixtures/vibe_router_golden.jsonl is {id, ask, primary, optional?}.
-primary null expects a no-match fallback. Fails when pass rate < 90%.
+primary null expects a no-match fallback. Fails when pass rate < 95%.
 """
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ def _load_cases():
 class GoldenRouterTest(unittest.TestCase):
     def test_golden_pass_rate(self):
         cases = _load_cases()
-        self.assertGreaterEqual(len(cases), 30, "golden set needs 30+ cases")
+        self.assertGreaterEqual(len(cases), 100, "golden set needs 100+ cases")
         failures = []
         for case in cases:
             result = router.resolve(INDEX, case["ask"], str(ROOT))
@@ -56,7 +56,7 @@ class GoldenRouterTest(unittest.TestCase):
             f"golden pass rate: {rate:.1%} ({len(cases)-len(failures)}/{len(cases)})",
             file=sys.stderr,
         )
-        self.assertGreaterEqual(rate, 0.90, "\n" + "\n".join(failures))
+        self.assertGreaterEqual(rate, 0.95, "\n" + "\n".join(failures))
 
     def test_resolved_skills_exist(self):
         for case in _load_cases():

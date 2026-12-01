@@ -309,7 +309,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
 
     @Override
     public List<String> search(String query, int topK) {
-        return withRequestBudget(() -> searchWithinBudget(query, topK));
+        return com.example.lms.llm.FocusAttemptBudget.searchCall(() -> withRequestBudget(() -> searchWithinBudget(query, topK)));
     }
 
     private List<String> searchWithinBudget(String query, int topK) {
@@ -621,11 +621,15 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         }
 
         boolean braveUsable = false;
+        String braveUnavailableReason = "UNKNOWN";
         try {
-            braveUsable = braveService != null && braveService.isEnabled()
+            boolean braveEnabled = braveService != null && braveService.isEnabled();
+            braveUnavailableReason = braveEnabled ? "BREAKER_OR_COOLDOWN" : "AUTH_OR_CONFIG";
+            braveUsable = braveEnabled
                     && !(nightmareBreaker != null && nightmareBreaker.isOpen(NightmareKeys.WEBSEARCH_BRAVE))
                     && !braveService.isCoolingDown();
         } catch (Exception ignore) {
+            braveUnavailableReason = "PROVIDER_ERROR";
             traceSuppressed("braveUsable.direct", ignore);
         }
 
@@ -655,15 +659,20 @@ public class HybridWebSearchProvider implements WebSearchProvider {
                 log.warn("[Hybrid] Brave primary failed errorHash={} errorLength={}", SafeRedactor.hashValue(e.getMessage()), e.getMessage() == null ? 0 : e.getMessage().length());
             }
         } else {
+            if (cycle != null) cycle.observe(braveUnavailableReason);
             recordBraveSkipped("breaker_or_cooldown", "direct", 0L);
             log.warn("[Hybrid] Brave primary skipped (breaker/cooldown). Falling back to Naver.");
         }
 
         boolean naverUsable = false;
+        String naverUnavailableReason = "UNKNOWN";
         try {
-            naverUsable = naverService != null && naverService.isEnabled()
+            boolean naverEnabled = naverService != null && naverService.isEnabled();
+            naverUnavailableReason = naverEnabled ? "BREAKER_OR_COOLDOWN" : "AUTH_OR_CONFIG";
+            naverUsable = naverEnabled
                     && !(nightmareBreaker != null && nightmareBreaker.isOpen(NightmareKeys.WEBSEARCH_NAVER));
         } catch (Exception ignore) {
+            naverUnavailableReason = "PROVIDER_ERROR";
             traceSuppressed("naverUsable.directFallback", ignore);
         }
 
@@ -672,9 +681,11 @@ public class HybridWebSearchProvider implements WebSearchProvider {
             try {
                 if (!canStartSearchAttempt()) return Collections.emptyList();
                 List<String> naver;
-                if (cycle == null) naver = naverService.searchSnippetsSync(query, topK);
+                if (cycle == null) naver = naverService.searchSnippetsSync(query, topK,
+                        java.time.Duration.ofMillis(capRequestWait(Long.MAX_VALUE)));
                 else {
-                    NaverSearchService.SearchResult result = naverService.searchWithTraceSync(query, topK);
+                    NaverSearchService.SearchResult result = naverService.searchWithTraceSync(query, topK,
+                        java.time.Duration.ofMillis(capRequestWait(Long.MAX_VALUE)));
                     cycle.observe(result == null || result.trace() == null ? "UNKNOWN" : result.trace().outcomeClass);
                     naver = result == null ? Collections.emptyList() : result.snippets();
                 }
@@ -688,6 +699,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
                 log.warn("[Hybrid] Naver fallback failed errorHash={} errorLength={}", SafeRedactor.hashValue(e.getMessage()), e.getMessage() == null ? 0 : e.getMessage().length());
             }
         } else {
+            if (cycle != null) cycle.observe(naverUnavailableReason);
             try {
                 TraceStore.put("web.naver.skipped", true);
                 TraceStore.put("web.naver.skipped.reason", "breaker_open_or_half_open");
@@ -718,7 +730,8 @@ public class HybridWebSearchProvider implements WebSearchProvider {
             else if (nightmareBreaker != null && nightmareBreaker.isOpen(NightmareKeys.WEBSEARCH_NAVER)) failure = "BREAKER_OR_COOLDOWN";
             else {
                 requests = 1;
-                var result = naverService.searchWithTraceSync(query, topK);
+                var result = naverService.searchWithTraceSync(query, topK,
+                        java.time.Duration.ofMillis(capRequestWait(Long.MAX_VALUE)));
                 failure = result == null || result.trace() == null ? "UNKNOWN" : result.trace().outcomeClass;
                 if (result != null && result.snippets() != null) naver = result.snippets();
             }
@@ -814,7 +827,8 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         if (naverUsable) {
             try {
                 if (!canStartSearchAttempt()) return Collections.emptyList();
-                List<String> naver = naverService.searchSnippetsSync(query, topK);
+                List<String> naver = naverService.searchSnippetsSync(query, topK,
+                        java.time.Duration.ofMillis(capRequestWait(Long.MAX_VALUE)));
                 if (naver != null && !naver.isEmpty()) {
                     log.info("[Hybrid] Naver primary returned {} snippets", naver.size());
                     return naver;
@@ -917,9 +931,10 @@ public class HybridWebSearchProvider implements WebSearchProvider {
     }
 
     private long capRequestWait(long requestedMs) {
-        TimeBudget budget = TimeBudgetContext.get();
-        long capped = budget == null ? Math.max(0L, requestedMs) : budget.capWaitMillis(requestedMs);
-        return Math.min(capped, com.example.lms.trace.TraceContext.current().remainingMillis());
+        // ChatWorkflow binds this internally; reserve only the original question root.
+        long reserveMs = Math.max(0L, Math.min(5_000L, TraceStore.getLong("web.answerReserveMs")));
+        return TimeBudgetContext.capOptionalWaitMillis(requestedMs, reserveMs,
+                com.example.lms.trace.TraceContext.current().remainingMillis());
     }
 
     private long requestDeadline(long providerLimitMs) {
@@ -3610,7 +3625,8 @@ public class HybridWebSearchProvider implements WebSearchProvider {
                 if (!canStartSearchAttempt()) {
                     return new NaverSearchService.SearchResult(Collections.emptyList(), null);
                 }
-                NaverSearchService.SearchResult result = naverService.searchWithTraceSync(query, topK);
+                NaverSearchService.SearchResult result = naverService.searchWithTraceSync(query, topK,
+                        java.time.Duration.ofMillis(capRequestWait(Long.MAX_VALUE)));
                 if (result != null && result.snippets() != null && !result.snippets().isEmpty()) {
                     return result;
                 }
@@ -3650,7 +3666,8 @@ public class HybridWebSearchProvider implements WebSearchProvider {
                 if (!canStartSearchAttempt()) {
                     return new NaverSearchService.SearchResult(Collections.emptyList(), null);
                 }
-                NaverSearchService.SearchResult result = naverService.searchWithTraceSync(query, topK);
+                NaverSearchService.SearchResult result = naverService.searchWithTraceSync(query, topK,
+                        java.time.Duration.ofMillis(capRequestWait(Long.MAX_VALUE)));
                 if (result != null && result.snippets() != null && !result.snippets().isEmpty()) {
                     log.info("[Hybrid] Naver primary (trace) returned {} snippets", result.snippets().size());
                     return result;

@@ -1,6 +1,6 @@
 ---
 name: demo1-adaptive-rule-lab
-description: Use when demo-1 skills, rules or directives need semantic discovery, overlap review
+description: "Use when demo-1 skills, rules or directives need semantic discovery, overlap review · 규칙 겹침"
 ---
 
 # Adaptive Rule Lab

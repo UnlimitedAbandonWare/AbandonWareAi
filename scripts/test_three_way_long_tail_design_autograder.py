@@ -12,6 +12,14 @@ import unittest
 from unittest import mock
 from pathlib import Path
 
+# [WHY 2026-10-25] `python -B -m unittest <path>` from the repo root imports
+# [WHY 2026-10-25] this file as a namespace-package member, so the test's own
+# [WHY 2026-10-25] directory never lands on sys.path; insert it and the repo
+# [WHY 2026-10-25] root from __file__ so the imports below work under every
+# [WHY 2026-10-25] documented invocation (04a006d9 wave5 convention).
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # repo root
+sys.path.insert(0, str(Path(__file__).resolve().parent))      # sibling modules
+
 import score_three_way_long_tail_design as design_grader
 from score_three_way_long_tail_design import (
     GradeDesignInputError,

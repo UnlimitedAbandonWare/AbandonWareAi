@@ -421,8 +421,9 @@ class ApiExceptionResponseRedactionContractTest {
         assertTrue(classpath.contains("traceSuppressed(\"classpath.probe\", t);"));
         assertTrue(debugEvents.contains("traceSuppressed(\"stream.resume\", ignore);"));
         assertTrue(debugEvents.contains("traceSuppressed(\"stream.hello\", e);"));
-        assertTrue(debugEvents.contains("traceSuppressed(\"stream.initial\", e);"));
-        assertTrue(debugEvents.contains("traceSuppressed(\"stream.tail\", e);"));
+        assertTrue(debugEvents.contains("session.sendEvents(initial, \"stream.initial\");"));
+        assertTrue(debugEvents.contains("session.sendEvents(session.newEvents(snapshot), \"stream.tail\");"));
+        assertTrue(debugEvents.contains("traceSuppressed(stage, failure);"));
         assertTrue(debugEvents.contains("traceSuppressed(\"stream.heartbeat\", e);"));
         assertTrue(debugEvents.contains("traceSuppressed(\"stream.sleep\", ie);"));
         assertTrue(debugEvents.contains("traceSuppressed(\"safeList\", ignore);"));
@@ -462,7 +463,12 @@ class ApiExceptionResponseRedactionContractTest {
                 org.mockito.Mockito.mock(dev.langchain4j.store.embedding.EmbeddingStore.class);
         dev.langchain4j.model.chat.ChatModel chatModel =
                 org.mockito.Mockito.mock(dev.langchain4j.model.chat.ChatModel.class);
-        IntegrationController controller = new IntegrationController(brave, wiki, embeddingStore, chatModel);
+        com.example.lms.llm.DynamicChatModelFactory chatModelFactory =
+                org.mockito.Mockito.mock(com.example.lms.llm.DynamicChatModelFactory.class);
+        @SuppressWarnings("unchecked")
+        org.springframework.beans.factory.ObjectProvider<com.example.lms.llm.ChatGptOAuthRegistration> oauthProvider =
+                org.mockito.Mockito.mock(org.springframework.beans.factory.ObjectProvider.class);
+        IntegrationController controller = new IntegrationController(brave, wiki, embeddingStore, chatModel, chatModelFactory, oauthProvider);
 
         ResponseEntity<Map<String, Object>> response = controller.integrations();
         String body = String.valueOf(response.getBody());

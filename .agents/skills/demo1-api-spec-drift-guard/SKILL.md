@@ -1,6 +1,6 @@
 ---
 name: demo1-api-spec-drift-guard
-description: Use when demo-1 docs/skills disagree with live vendor APIs or Ollama inventory
+description: "Use when demo-1 docs/skills disagree with live vendor APIs or Ollama inventory · 스펙 드리프트"
 ---
 
 # Demo1 API Spec Drift Guard

@@ -1030,7 +1030,7 @@ public class BraveSearchService implements WebSearchProvider {
 
         private static BraveAttemptObservation start(String query, com.example.lms.debug.ApiFailureRecorder recorder) {
             try { return new BraveAttemptObservation(query, recorder); }
-            catch (RuntimeException unavailableContext) { return null; }
+            catch (RuntimeException unavailableContext) { TraceStore.put("web.brave.attemptContext.unavailable", unavailableContext.getClass().getSimpleName()); return null; }
         }
 
         private void received(int httpStatus) {
@@ -1081,6 +1081,7 @@ public class BraveSearchService implements WebSearchProvider {
                 row.put("elapsedMs", Math.max(0L, (System.nanoTime() - startedNs) / 1_000_000L));
                 TraceStore.append("web.brave.attempt.runs", java.util.Map.copyOf(row));
             } catch (RuntimeException unavailableTraceSink) {
+                TraceStore.put("web.brave.traceSink.unavailable", unavailableTraceSink.getClass().getSimpleName());
                 // A closed observation sink must never replace the provider outcome.
                 return;
             } finally {
@@ -1870,8 +1871,27 @@ public class BraveSearchService implements WebSearchProvider {
                         && root.path("query").isObject();
                 return braveEnvelope ? BraveResponseShape.VALID_NO_WEB : BraveResponseShape.INVALID;
             }
-            return web.isObject() && web.path("results").isArray()
-                    ? BraveResponseShape.VALID : BraveResponseShape.INVALID;
+            if (!web.isObject()) {
+                return BraveResponseShape.INVALID;
+            }
+            com.fasterxml.jackson.databind.JsonNode results = web.path("results");
+            if (!results.isArray()) {
+                return BraveResponseShape.INVALID;
+            }
+            if (results.size() == 0) {
+                return BraveResponseShape.VALID;
+            }
+            // A nonempty array must contain at least one item the existing mapper
+            // can use. Title/description are trimmed; URL contributes a prefix.
+            for (com.fasterxml.jackson.databind.JsonNode result : results) {
+                if (result.isObject()
+                        && (!result.path("title").asText("").trim().isBlank()
+                                || !result.path("description").asText("").trim().isBlank()
+                                || !result.path("url").asText("").isBlank())) {
+                    return BraveResponseShape.VALID;
+                }
+            }
+            return BraveResponseShape.INVALID;
         } catch (Exception ignored) {
             TraceStore.put("web.brave.responseShapeFallbackReason", "invalid_json_shape");
             TraceStore.inc("web.brave.responseShapeFallbackCount");
@@ -2255,7 +2275,7 @@ public class BraveSearchService implements WebSearchProvider {
                 }
             } catch (NumberFormatException ignored) {
                 // Malformed optional hints retain the existing conservative fallback.
-            }
+            System.getLogger(BraveSearchService.class.getName()).log(System.Logger.Level.DEBUG,"brave rate-limit hint unparsable",ignored);}
         }
         return waitMs > 0L ? waitMs : DEFAULT_429_COOLDOWN_MS;
     }

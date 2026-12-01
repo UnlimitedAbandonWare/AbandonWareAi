@@ -1,10 +1,25 @@
 'use strict';
-const {test,before,after}=require('node:test');
+const {test:_test,before,after}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
-const {chromium}=require('playwright');
 const root=path.resolve(__dirname,'../../..');
+// playwright is an optional runtime for this suite. Resolution order:
+// 1) AWX_PLAYWRIGHT_MODULE (explicit dir to require),
+// 2) repo node_modules, then the repo's own var/input-verify install
+//    (the same runtime scripts/mrbd_visual_gate.py drives),
+// 3) normal require.resolve from the repo root.
+// None found => tests t.skip() with a one-line reason, no file-level crash.
+const pw=(()=>{const cands=[],errs=[];
+ if(process.env.AWX_PLAYWRIGHT_MODULE)cands.push(process.env.AWX_PLAYWRIGHT_MODULE);
+ for(const m of['playwright','playwright-core'])cands.push(path.join(root,'node_modules',m),path.join(root,'var','input-verify','node_modules',m));
+ for(const m of['playwright','playwright-core'])try{cands.push(require.resolve(m,{paths:[root]}))}catch(e){}
+ let chromium=null;
+ for(const c of cands)try{chromium=require(c).chromium;break}catch(e){errs.push(e.code||e.message)}
+ return{chromium,reason:chromium?'':'playwright not found; set AWX_PLAYWRIGHT_MODULE (tried '+cands.length+' candidates; last err: '+(errs.pop()||'none')+')'};
+})();
+const {chromium}=pw;
+const test=(name,fn)=>_test(name,async t=>{if(!chromium&&/\bbrowser\b|\bfixture\(/.test(String(fn)))return t.skip('ENV: '+pw.reason);return fn(t)});
 const key='awx.settings.v1.preferences';
 const cacheKey='awx.settings.v2.preferences';
 const preferences=(revision,overrides)=>({
@@ -21,7 +36,7 @@ const server=(revision=1,target='llmrouter.fixture-a')=>({
  settingsView:[],pipelineView:{reasonCode:'not_observed'},outcome:null
 });
 let browser;
-before(async()=>{browser=await chromium.launch({headless:true,channel:process.env.AWX_BROWSER_CHANNEL||'msedge'});});
+before(async()=>{if(chromium)browser=await chromium.launch({headless:true,channel:process.env.AWX_BROWSER_CHANNEL||'msedge'});});
 after(async()=>{await browser?.close();});
 async function fixture(t,{read=()=>server(),save=()=>({status:409,body:{reasonCode:'revision_conflict'}}),stored={searchMode:'AUTO'},locked=false,personalSave,models=[{id:'fixture:a',modelId:'fixture:a',provider:'ollama',status:'installed',selectable:true}]}={}){
  let personal=preferences(1,stored);

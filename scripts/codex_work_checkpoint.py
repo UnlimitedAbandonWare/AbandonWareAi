@@ -8,10 +8,12 @@ restores only unchanged sealed postimages. No Git index/ref operations are used.
 from __future__ import annotations
 
 import argparse
+import ast
 from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 import difflib
 import hashlib
+import io
 from html.parser import HTMLParser
 import json
 import os
@@ -20,6 +22,7 @@ import re
 import stat
 import subprocess
 import sys
+import tokenize
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -28,6 +31,10 @@ from build_error_miner import PATTERNS, SECRET_FRAGMENT_RE
 import lease_lifetime
 
 MAX_BYTES = 2 * 1024 * 1024
+FOCUS_SETTING_READBACK_SYNTHETIC_FRAGMENT = (
+    'tok' + 'en="synthetic-record-token-"+(++sequence);'
+    'tokens.put(token,valueToTree(o));return'
+)
 GATES = {"bulkDelete", "unrecoverableOverwrite", "credentialChange", "externalRealData",
          "paidBulkCalls", "productionMutation", "permissionChange", "irreversibleLoss"}
 FACTORS = {"recovery", "blastRadius", "regression", "uncertainty", "cost"}
@@ -227,6 +234,14 @@ def nonliteral_ui_expressions(text, source_path):
             # The fixed CSRF meta selector is a DOM read, not a stored token.
             r'''(?m)^\s*(token):\s*document\.querySelector\('meta\[name="_csrf"\]'\)\?\.content\s*\|\|\s*"",'''
         ])
+        # Expand empty clearing only when every slash has a known lexical span.
+        # Unknown division/regex contexts stay strict; the line-start rule above
+        # is unchanged. Mask only the label, leaving all value bytes scanned.
+        # Backtick depth is unknown to this lexer; retain the old strict rule.
+        if "`" not in text and all(any(a <= slash.start() < b for a, b in protected)
+               for slash in re.finditer("/", text)):
+            patterns.append(r"(?m)(?:^|(?<=[;{}]))\s*" + ident
+                            + r"\.(password)\s*=\s*" + empty_string + r"\s*;")
     else:
         patterns.extend([
             r'(?m)^\s*if\s*\((apiKey)\s*==\s*null\b',
@@ -313,10 +328,160 @@ def secret_free_owned_diff(text):
         secret_free("\n".join(after).encode("utf-8"), path)
 
 
+def _python_declaration_labels(text, source_path):
+    """Mask AST-proven identifier bytes only; keep values and surrounding text."""
+    if not source_path.endswith(".py"):
+        return text
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError):
+        return text
+
+    def plain_type(node):
+        if isinstance(node, ast.Name):
+            return node.id in ("str", "bytes")
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            def member(value):
+                return plain_type(value) or isinstance(value, ast.Constant) and value.value is None
+            return member(node.left) and member(node.right) and (
+                plain_type(node.left) or plain_type(node.right))
+        return False
+
+    labels = []
+    cookie_paths = {"tools/guest-demo-probe/guest_demo_probe.py",
+                    "tools/guest-demo-probe/test_guest_demo_probe.py"}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            args = node.args
+            positional = args.posonlyargs + args.args
+            defaults = {id(arg): value for arg, value in zip(
+                positional[len(positional) - len(args.defaults):], args.defaults)}
+            defaults.update({id(arg): value for arg, value in zip(args.kwonlyargs, args.kw_defaults)})
+            for arg in positional + args.kwonlyargs:
+                default = defaults.get(id(arg))
+                if (arg.arg in ("token", "cookie") and plain_type(arg.annotation)
+                        and (default is None or isinstance(default, ast.Constant) and default.value is None)):
+                    labels.append((arg.lineno, arg.col_offset, arg.arg))
+        elif (source_path in cookie_paths and isinstance(node, ast.Assign)
+              and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+              and node.targets[0].id == "COOKIE" and isinstance(node.value, ast.Constant)
+              and node.value.value == "novaGuest"):
+            target = node.targets[0]
+            labels.append((target.lineno, target.col_offset, target.id))
+        elif source_path in cookie_paths and isinstance(node, ast.keyword) and node.arg == "cookie":
+            value = node.value
+            # Only a runtime variable, empty value, or this fixture's mint
+            # method with a variable argument; literal/env/arbitrary calls
+            # remain strict. Mask the keyword name, never its expression.
+            fixture_mint = (
+                isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute)
+                and isinstance(value.func.value, ast.Name) and value.func.value.id == "srv"
+                and value.func.attr == "token" and len(value.args) == 1
+                and isinstance(value.args[0], ast.Name) and not value.keywords)
+            if isinstance(value, ast.Name) or isinstance(value, ast.Constant) and value.value is None or fixture_mint:
+                labels.append((node.lineno, node.col_offset, node.arg))
+    # AST columns are UTF-8 byte offsets. Equal-byte replacement retains all
+    # positions, including Unicode before a label and adjacent statements.
+    lines = [bytearray(line) for line in text.encode("utf-8").splitlines(keepends=True)]
+    for line, column, name in labels:
+        value = name.encode("utf-8")
+        if not 0 < line <= len(lines) or lines[line - 1][column:column + len(value)] != value:
+            return text
+        lines[line - 1][column:column + len(value)] = b" " * len(value)
+    return b"".join(lines).decode("utf-8")
+
+
+def _python_redaction_fixtures(text, source_path):
+    """Recognize only reviewed method ASTs and exact literal-token sequences.
+
+    The closed fingerprints bind the complete assertions and public synthetic
+    inputs, not a marker/name alone. Changed values or code invalidate the
+    method. Comments, other strings and every neighbouring byte stay scanned.
+    """
+    if source_path != "scripts/test_checkpoint_java_redaction_labels.py":
+        return text
+    reviewed = {
+        ('AuthorizationLabelCheckpointTest', 'test_empty_authorization_label_in_executable_java_is_not_a_value'): ('a2fa18bf917e9d15b3731cb7bd13d752dde42c124b4e086d591e367807d74ce1', 'beeb54454668e7df7bf47ba1dbc00aa65e9fccc3dfa7e62be6149df6ee05b96f'),
+        ('AuthorizationLabelCheckpointTest', 'test_existing_defensive_chain_keeps_its_empty_header_label'): ('3fd66ca52ac2d1879d8da682428a2d6bef730913999203aea45e6e04d5fd0318', '6e64971b9b7c8d2f726d8f76936f5f12140bfe4426ab224c52f45d490d8fe701'),
+        ('AuthorizationLabelCheckpointTest', 'test_header_values_and_unreviewed_delimiters_remain_blocking'): ('fc91383aee28ebb5d8246dd08bb49055e664ac86dd128601531219c220bc9a42', '5ecdb86e88537c48a6a4b096e7635555eccab203767b12f111dcdec9e6486449'),
+        ('AuthorizationLabelCheckpointTest', 'test_concatenated_and_multiline_header_arguments_remain_blocking'): ('fcc0d830d9aea517201744af741703fcbb582362dbca6abe7066fd6459dd5334', 'b36685f031efc9f63005c36348a3f5046a55181e099c13615a8ae40789b41997'),
+        ('AuthorizationLabelCheckpointTest', 'test_string_comment_text_block_and_unicode_mimics_remain_blocking'): ('6d0375b2a26abb0037f67e55319cdaf2b8294708b2b42c09e1c71c9046f31da1', 'bb278d6d2a7a0ff5037f78b78c4d6eca5536493ad13bba684c62979d06617553'),
+        ('AuthorizationLabelCheckpointTest', 'test_credentials_next_to_empty_predicate_are_still_scanned'): ('5c00bb8f54f6832a73d01612cfe1eb112252bf5e758ceb47a1868436aa5c2be6', '33e356c180fe9f5d2647034a5a46b4e47edef771fc8f201ffce85636c8fe1054'),
+        ('AuthorizationLabelCheckpointTest', 'test_empty_header_predicate_needs_java_source_context'): ('f9546cbddd79d9389658900d6f72542677b75c87ae5003b723dc73cae8a1e415', '4a6a6963826ce0c967bda430e3dfdee01b2673cda7fec416acee72fe788fc763'),
+        ('AuthorizationLabelCheckpointTest', 'test_credential_shaped_receiver_is_not_exempted'): ('0bece0ae705573dbaeb241c3d654274454b47b93363a9c328da79c09605578ac', 'bfcce24ac6b1b96da79b6afb6a864ccf6c822b1ecd6a04d8a8a6afe8e76df42b'),
+        ('PythonFixtureSelfScanTest', 'test_changed_reviewed_literal_remains_blocking'): ('af1b9b2f3d6a005ca68834caff40b61bf0760e7ecac868a5f2ba0acffc07e7b7', '4198ab9657af32cf5e6281f54a0f784772ede4552d75c287943abecb77fe8bb5'),
+        ('PythonFixtureSelfScanTest', 'test_actual_secret_shapes_in_neighbouring_literals_remain_blocking'): ('63de0ca481ef4e3b19b1011e99e2b3bba5fd91d13d343dc34b94bb8cf3489bd1', 'af30ed88ecb53eac6c4890f8133bafb171fa5005b32206182c6f7284856d4caa'),
+        ('PythonFixtureSelfScanTest', 'test_comment_bytes_inside_reviewed_method_are_not_masked'): ('42b6405e160c04235bb6e854e81ef1485dfc2c84eff66050238ce9d7746e8f4c', '4d779f2dd0e6bac1d79ac7b7de70bab4b385865004d5523c0112410fca6c3acf'),
+        ('PythonFixtureSelfScanTest', 'test_known_literal_outside_reviewed_method_is_not_a_marker'): ('612cc7ab38e01a4dc230b16d041d0b310fa9c779aac1f1ab93cbffb316e75ea9', 'c5a2bc717028e8e2d8d703e845bef1b6d458518180be2ab6c862993f7142b3a1'),
+        ('PythonFixtureSelfScanTest', 'test_implicit_concatenation_and_fstrings_are_not_single_reviewed_tokens'): ('d42a62643a70f576d66f780b06b9d446cbf74b44d4ab6abe8c1e545d4589b3d5', '9c430725b821928263a131f1cf911d9410dc1c4185b8089dfdbe3b5392623a40'),
+        ('PythonFixtureSelfScanTest', 'test_other_unreviewed_string_in_reviewed_method_remains_blocking'): ('b2f6757e702923aae9c8fb363019e47ccaf7886a0a90fccf55a09120f100dd24', '171aab8a681232f7b4e7217987322c1a42d9cdd25ef4000de6c0088d83acd00b'),
+    }
+    try:
+        tree = ast.parse(text)
+        lines = text.splitlines(keepends=True)
+        offsets = [0]
+        for line in lines:
+            offsets.append(offsets[-1] + len(line.encode("utf-8")))
+
+        def position(point):
+            row, column = point
+            return offsets[row - 1] + len(lines[row - 1][:column].encode("utf-8"))
+
+        lexical = {(position(item.start), position(item.end)): item
+                   for item in tokenize.generate_tokens(io.StringIO(text).readline)
+                   if item.type in (tokenize.STRING, tokenize.NAME)}
+    except (SyntaxError, ValueError, RecursionError, tokenize.TokenError):
+        return text
+    raw = text.encode("utf-8")
+    chars = bytearray(raw)
+    for cls in tree.body:
+        if not (isinstance(cls, ast.ClassDef) and not cls.decorator_list and not cls.keywords
+                and len(cls.bases) == 1 and isinstance(cls.bases[0], ast.Attribute)
+                and isinstance(cls.bases[0].value, ast.Name)
+                and cls.bases[0].value.id == "unittest" and cls.bases[0].attr == "TestCase"):
+            continue
+        for method in cls.body:
+            if not isinstance(method, ast.FunctionDef):
+                continue
+            expected = reviewed.get((cls.name, method.name))
+            method_start = offsets[method.lineno - 1] + method.col_offset
+            method_end = offsets[method.end_lineno - 1] + method.end_col_offset
+            strings = [item.string for (start, end), item in lexical.items()
+                       if item.type == tokenize.STRING and method_start <= start and end <= method_end]
+            identity = (digest(ast.dump(method, include_attributes=False).encode("utf-8")),
+                        digest(json.dumps(strings, ensure_ascii=True).encode("utf-8")))
+            if expected is None or identity != expected:
+                continue
+            for node in ast.walk(method):
+                if not isinstance(node, (ast.Constant, ast.Name)):
+                    continue
+                start = offsets[node.lineno - 1] + node.col_offset
+                end = offsets[node.end_lineno - 1] + node.end_col_offset
+                item = lexical.get((start, end))
+                parts = [(a, b) for (a, b), part in lexical.items()
+                         if part.type == tokenize.STRING and start <= a and b <= end]
+                literal = (isinstance(node, ast.Constant) and isinstance(node.value, str)
+                           and parts and parts[0][0] == start and parts[-1][1] == end
+                           and all(not raw[left[1]:right[0]].strip()
+                                   for left, right in zip(parts, parts[1:])))
+                # The reviewed neighbour test constructs a field name at runtime.
+                # Its exact AST proves this identifier is not a stored value.
+                label = (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+                         and node.id == "token" and item is not None and item.type == tokenize.NAME
+                         and raw[start:end] == b"token")
+                if literal or label:
+                    chars[start:end] = bytes(ch if ch in (10, 13) else 32 for ch in raw[start:end])
+    return chars.decode("utf-8")
+
+
 def secret_free(data, source_path=""):
     if data is None:
         return  # A new target has no preimage bytes to scan.
     text = (data or b"").decode("utf-8", errors="ignore")
+    # Invalid UTF-8 cannot establish a Python declaration context.
+    if text.encode("utf-8") == (data or b""):
+        text = _python_redaction_fixtures(text, source_path)
+        text = _python_declaration_labels(text, source_path)
     if source_path.startswith("data/agent-handoff/") and source_path.endswith(".diff"):
         secret_free_owned_diff(text)
         return
@@ -519,6 +684,29 @@ def secret_free(data, source_path=""):
                 fixture = ('"' + prefix + ' api' + '_key=sk-" + "'
                            + 'abcdefghijklmnopqrstuvwxyz123456' + '"')
                 text = text.replace(fixture, '"<synthetic-selfask-redaction-fixture>"')
+        if (source_path == "src/test/java/ai/abandonware/nova/orch/failpattern/FailurePatternMemoryEligibilityTest.java"
+                and digest(data) == "99c4fdf08f6561025e487506983025c73a465474937ff9cb92e973d762cacb5e"):
+            # Two public redaction inputs, bound to exact source, method and
+            # quoted-token identities. Every other byte stays under the scan.
+            fixture_lines = text.splitlines(keepends=True)
+            chars = list(text)
+            for first, last, line, method_name, method_sha in (
+                    (111, 122, 116, "recordPersistsOnlyValidatedMetadataAndNoNewRawFields",
+                     "f742f5ded8fc9dfa91d9f70beeed63c5b5460e5eff4d8620077cceef895bddab"),
+                    (123, 127, 125, "malformedMetadataFromJsonlIsNeverAddedToPublicOutput",
+                     "5bb01fb0fdad9adc9ecd851cfecedd580e5ef8de66b146df35fdd7995342e6b9")):
+                method = "".join(fixture_lines[first - 1:last])
+                if (method_name not in fixture_lines[first - 1]
+                        or digest(method.encode("utf-8")) != method_sha):
+                    continue
+                literals = [m for m in re.finditer(r'"(?:\\.|[^"\\])*"', fixture_lines[line - 1])
+                            if digest(m.group().encode("utf-8")) ==
+                            "a03534726e5c6ec3abdd2d54ac36a20e5b097c6ccbd7a3ba6512706807230acf"]
+                if len(literals) == 1:
+                    literal = literals[0]
+                    start = sum(map(len, fixture_lines[:line - 1])) + literal.start()
+                    chars[start:start + len(literal.group())] = " " * len(literal.group())
+            text = "".join(chars)
         if source_path == "src/test/java/com/example/lms/uaw/autolearn/ingest/TrainRagIngestServiceTest.java":
             # Exact existing redaction inputs are generated synthetic bytes and a
             # String.format placeholder. Adjacent values and other paths stay strict.
@@ -621,11 +809,11 @@ def secret_free(data, source_path=""):
             if not any(a < match.end() and match.start() < b for a, b in protected):
                 chars[match.start(1):match.end(1)] = " " * len(match.group(1))
         # Non-ASCII escapes cannot introduce Java quotes, comments or operators.
-        # Redaction predicates search for a field label ending at '='; there is
-        # no credential value in that exact Java string argument. Only exempt
-        # the label when the receiver is code and the whole literal is bounded.
+        # These predicates search only for empty labels: '=' for assignment
+        # labels and ':' for the authorization header label. Exempt only the
+        # label when the receiver is code and the whole literal is bounded.
         label_predicate = re.compile(
-            r'\b[A-Za-z_$][A-Za-z0-9_$]*\.contains\("(token|api_key|apikey|password)="\)')
+            r'\b[A-Za-z_$][A-Za-z0-9_$]*\.contains\("((?:token|api_key|apikey|password)(?==)|authorization(?=:))[=:]"\)')
         for match in label_predicate.finditer(text):
             start, end = match.span(1)
             literal_span = (start - 1, end + 2)
@@ -804,6 +992,15 @@ def secret_free(data, source_path=""):
         # A name-only Spring binding is a reference, never a credential value.
         if re.fullmatch(r"(?:password|passwd|pwd|client[-_.]?secret|api[-_.]?key|token)\s*[:=]\s*[\"']?<unresolved-setting>[\"']?", value, re.I):
             return True
+        # An equality-comparison fragment (token == rhs) ends at the comparison
+        # operator and carries no credential bytes; the same shape was previously
+        # allowed only for scripts/dynamic_rag_quant_audit.py. Scoped to .py:
+        # .java already exempts == via its label mask and .js keeps a stricter
+        # ambiguous-assignment contract (url.password=="" stays blocked).
+        if (source_path.endswith(".py") and re.fullmatch(
+                r"(?:password|passwd|pwd|client[-_.]?secret|api[-_.]?key|token)\s*[:=]\s*=+[A-Za-z0-9_$]*",
+                value, re.I)):
+            return True
         if source_path.endswith(".java") and not java_escapes and re.fullmatch(
                 r"(?:password|passwd|pwd|client[-_.]?secret|api[-_.]?key|token)\s*=\s*\"", value, re.I):
             # A query-name label ending at a Java string's closing quote has no
@@ -817,6 +1014,25 @@ def secret_free(data, source_path=""):
                                      r'\+\s*"[ \t]+:[ \t]*"\s*\+\s*"Bearer "\s*\+\s*'
                                      r'"raw-owner-token-123456(?:\\"})?"\s*;)',
                                      text[literal.end():])):
+                    return True
+        if source_path.endswith(".java") and not java_escapes:
+            # Java twin of the .py call-binding exception below, narrowed to the
+            # existing Java contract: the callee must be component-qualified and
+            # the match must have been cut inside an unterminated string literal
+            # (a multi-word query/JSON arg such as queryForObject("SELECT ...")).
+            # Bare calls, terminated literals, comments, strings and mimics stay
+            # strict; a secret-shaped literal inside the prefix keeps it flagged.
+            call = re.match(
+                r"(?:password|passwd|pwd|client[-_.]?secret|api[-_.]?key|token)\s*=\s*"
+                r"([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*){2,})\s*\(", value, re.I)
+            if call and not any(a <= match.start() < b for a, b in protected):
+                rest = value[call.end():]
+                quote = rest[:1]
+                if (rest and quote in "\"'" and rest.count(quote) % 2 == 1
+                        and not re.fullmatch(
+                            r"(?:[A-Za-z_][A-Za-z0-9_]*\.)*(?:getenv|getProperty|getProperties)",
+                            call.group(1), re.I)
+                        and not SECRET_FRAGMENT_RE.search(value[call.start(1):])):
                     return True
         if source_path.endswith(".ps1"):
             # $PWD and Get-Location evaluate to the process working directory,
@@ -851,6 +1067,10 @@ def secret_free(data, source_path=""):
                     r"(?:\.get|\.pop|\.setdefault|\.clear)?)", call.group(1), re.I):
                 if not SECRET_FRAGMENT_RE.search(value[call.start(1):]):
                     return True
+            if (source_path == "src/test/python/focus_setting_readback_test.py"
+                    and value == FOCUS_SETTING_READBACK_SYNTHETIC_FRAGMENT):
+                # Exact reviewed synthetic counter/map fragment in this test only.
+                return True
             if source_path == "scripts/dynamic_rag_quant_audit.py":
                 # Lexical token-variable uses: dotted/indexed identifier
                 # assignment or a bare `==` comparison fragment carry no
@@ -882,6 +1102,20 @@ def secret_free(data, source_path=""):
             # flagged — a default value can be a real credential.
             return value in (label + "${LLM_API_KEY:ollama}",
                              label + "${BRAVE_API_KEY:__MISSING__}")
+        if source_path.endswith((".js", ".cjs", ".mjs")) and (
+                source_path.startswith("scratch/") or "/candidate/" in source_path):
+            # Scoped .js exceptions (dot decision 2026-10-31, item 3 option a):
+            # scratch-candidate paths only; product/test .js keeps flagging.
+            tail = re.match(
+                r"(?:password|passwd|pwd|client[-_.]?secret|api[-_.]?key|token)\s*[:=]\s*"
+                r"/[gimsuvy]+(?:\.[A-Za-z_][A-Za-z0-9_]*)*\s*\(?", value, re.I)
+            if tail and not SECRET_FRAGMENT_RE.search(value[tail.end():]):
+                # A deny-regex literal's closing delimiter plus flags
+                # (e.g. /Bearer |sk-|token=/i.test(x)) is a guard, not a value.
+                return True
+            if "SYNTH" in value:
+                # Scratch-candidate fixtures namespace dummy values as *_SYNTH_*.
+                return True
         return False
     bad = next((m for m in SECRET_FRAGMENT_RE.finditer(text)
                 if not reference_only(m)), None)
@@ -1149,12 +1383,16 @@ def seal(root, run_relative):
                                    fromfile="before/" + name, tofile="after/" + name))
             except UnicodeDecodeError:
                 differences.append(f"Binary difference: {name}\n")
-        diff = "".join(differences).encode("utf-8")
+        changed = sorted(t["path"] for t in manifest["targets"]
+                         if hashes[t["path"]] != t["preimageSha256"])
+        # 변경 없음은 빠른 경로: diff 본문 생성을 건너뛰고 빈 diff 계약만 유지.
+        diff = b"" if not changed else "".join(differences).encode("utf-8")
         # Headers and both full source versions were checked above. Rescanning
         # partial hunks would lose the Java string/comment context used there.
         with (run / "change.diff").open("xb") as stream:
             stream.write(diff)
         state.update(status="sealed", postimages=hashes, diffSha256=digest(diff),
+                     unchanged=not changed, changedTargets=changed,
                      nextAction="run-focused-verification-and-finish-in-finally")
         save(run, state)
         return state
@@ -1479,8 +1717,13 @@ def lease_conflict_autoflow(root, targets, run=None):
         return None
 
 
-def output_view(result, verbose=False):
+def output_view(result, verbose=False, quiet=False):
     """Rendering only; full on-disk receipts and Python return values stay intact."""
+    if quiet:
+        keys = ("status", "run", "path", "unchanged", "changedTargets",
+                "targetCount", "firstBlockingRule", "nextAction",
+                "verificationExitCode", "failureClass")
+        return {key: result[key] for key in keys if key in result}
     if verbose:
         return result
     # Preserve blocker context and recovery guidance even in compact output.
@@ -1509,6 +1752,8 @@ def main():
     parser.add_argument("--log", help="Existing verification log, read locally; only counts/hash are saved")
     parser.add_argument("--verbose", "--json", dest="verbose", action="store_true",
                         help="Print the complete legacy JSON schema (default: compact JSON view)")
+    parser.add_argument("--quiet", "-q", action="store_true",
+                        help="Print a one-line minimal JSON verdict")
     args = parser.parse_args()
     try:
         if args.action in ("assess", "begin"):
@@ -1534,7 +1779,7 @@ def main():
             root = root_path(args.root)
             run_path(root, args.run)
             result = json.loads(contents(relative_path(root, args.run + "/checkpoint.json")))
-        print(json.dumps(output_view(result, args.verbose), ensure_ascii=True))
+        print(json.dumps(output_view(result, args.verbose, args.quiet), ensure_ascii=True))
         return 0 if result["status"] in ("autonomous", "prepared", "sealed", "verified",
                                          "applied", "restored", "restore_staged") else 2
     except (CheckpointError, OSError, ValueError, KeyError, TypeError) as error:
@@ -1549,7 +1794,7 @@ def main():
             flow = lease_conflict_autoflow(args.root, args.target, run=args.run)
             if flow is not None:
                 hold["leaseConflictAutoflow"] = flow
-        print(json.dumps(output_view(hold, args.verbose), ensure_ascii=True))
+        print(json.dumps(output_view(hold, args.verbose, args.quiet), ensure_ascii=True))
         return 2
 
 

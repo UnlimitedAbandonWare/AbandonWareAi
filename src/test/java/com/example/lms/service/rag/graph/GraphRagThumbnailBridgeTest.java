@@ -40,6 +40,8 @@ class GraphRagThumbnailBridgeTest {
 
         try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext()) {
             context.registerBean(GraphRagChunkingService.class, () -> chunkingService);
+            context.registerBean(com.example.lms.service.AttachmentSourceStore.class,
+                    () -> mock(com.example.lms.service.AttachmentSourceStore.class));
             context.registerBean("applicationTaskExecutor", Executor.class, () -> directExecutor);
             context.registerBean(GraphRagThumbnailBridge.class);
             context.refresh();
@@ -64,6 +66,8 @@ class GraphRagThumbnailBridgeTest {
 
         try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext()) {
             context.registerBean(GraphRagChunkingService.class, () -> chunkingService);
+            context.registerBean(com.example.lms.service.AttachmentSourceStore.class,
+                    () -> mock(com.example.lms.service.AttachmentSourceStore.class));
             context.registerBean("applicationTaskExecutor", Executor.class, () -> rejectingExecutor);
             context.registerBean(GraphRagThumbnailBridge.class);
             context.refresh();

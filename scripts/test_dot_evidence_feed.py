@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import subprocess
 import sys
@@ -167,6 +168,111 @@ class FeedCase(unittest.TestCase):
         payload = json.loads(r.stdout)
         self.assertEqual(payload["schemaVersion"], "awx.dot-evidence-feed.v1")
         self.assertEqual(payload["trace"], "hash:tj")
+
+
+    def runtime_claim(self, launcher_run="20261004-190353-bound", runtime_digit="1"):
+        receipt = {"schemaVersion": "awx.rag_launcher_result.v1",
+                   "runId": launcher_run,
+                   "runtimeRunId": "awx-chat-runtime-" + runtime_digit * 32,
+                   "sourceSha256": "a" * 64}
+        raw = json.dumps(receipt, sort_keys=True).encode("utf-8")
+        directory = self.launcher / launcher_run
+        directory.mkdir(exist_ok=True)
+        (directory / "result.json").write_bytes(raw)
+        return {"launcherRunId": launcher_run,
+                "runtimeRunId": receipt["runtimeRunId"],
+                "sourceSha256": "a" * 64,
+                "receiptSha256": hashlib.sha256(raw).hexdigest()}
+
+    def runtime_line(self, rows):
+        result = self.run_feed(make_events(self.tmp, rows), "--latest", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["schemaVersion"], "awx.dot-evidence-feed.v1")
+        return next(line for line in payload["lines"] if line.startswith("[RUNTIME]"))
+
+    def test_time_near_launcher_without_binding_is_unknown(self):
+        near = (datetime.now(timezone.utc) + timedelta(hours=9)).strftime("%Y%m%d-%H%M%S") + "-unrelated"
+        (self.launcher / near).mkdir()
+        line = self.runtime_line([ndjson_row(now_iso(), "hash:unbound")])
+        self.assertIn("launcherRun=UNKNOWN", line)
+        self.assertNotIn(near, line)
+
+    def test_explicit_binding_wins_over_newer_near_launcher(self):
+        claim = self.runtime_claim()
+        near = (datetime.now(timezone.utc) + timedelta(hours=9)).strftime("%Y%m%d-%H%M%S") + "-unrelated"
+        (self.launcher / near).mkdir()
+        line = self.runtime_line([ndjson_row(now_iso(), "hash:bound", data={"runtimeEvidence": claim})])
+        self.assertIn("launcherRun=20261004-190353-bound", line)
+        self.assertIn("runtimeRunId=awx-chat-runtime-" + "1" * 32, line)
+        self.assertIn("sourceSha256=" + "a" * 64, line)
+        self.assertIn("binding=MATCHED", line)
+        self.assertNotIn(near, line)
+
+    def test_runtime_id_mismatch_is_unknown(self):
+        claim = self.runtime_claim()
+        claim["runtimeRunId"] = "awx-chat-runtime-" + "2" * 32
+        line = self.runtime_line([ndjson_row(now_iso(), "hash:wrong-runtime", data={"runtimeEvidence": claim})])
+        self.assertIn("launcherRun=UNKNOWN", line)
+
+    def test_source_sha_mismatch_is_unknown(self):
+        claim = self.runtime_claim()
+        claim["sourceSha256"] = "b" * 64
+        line = self.runtime_line([ndjson_row(now_iso(), "hash:wrong-source", data={"runtimeEvidence": claim})])
+        self.assertIn("launcherRun=UNKNOWN", line)
+
+    def test_changed_receipt_bytes_are_not_joined(self):
+        claim = self.runtime_claim()
+        path = self.launcher / claim["launcherRunId"] / "result.json"
+        path.write_bytes(path.read_bytes() + b"\n")
+        line = self.runtime_line([ndjson_row(now_iso(), "hash:changed-receipt", data={"runtimeEvidence": claim})])
+        self.assertIn("launcherRun=UNKNOWN", line)
+
+    def test_missing_binding_fields_do_not_borrow_other_evidence(self):
+        for key in ("launcherRunId", "runtimeRunId", "sourceSha256", "receiptSha256"):
+            with self.subTest(missing=key):
+                claim = self.runtime_claim()
+                del claim[key]
+                line = self.runtime_line([ndjson_row(now_iso(), "hash:partial", data={"runtimeEvidence": claim})])
+                self.assertIn("launcherRun=UNKNOWN", line)
+
+    def test_legacy_receipt_without_runtime_and_source_is_unknown(self):
+        claim = self.runtime_claim()
+        raw = json.dumps({"schemaVersion": "awx.rag_launcher_result.v1",
+                          "runId": claim["launcherRunId"], "ok": True}).encode("utf-8")
+        (self.launcher / claim["launcherRunId"] / "result.json").write_bytes(raw)
+        claim["receiptSha256"] = hashlib.sha256(raw).hexdigest()
+        line = self.runtime_line([ndjson_row(now_iso(), "hash:legacy", data={"runtimeEvidence": claim})])
+        self.assertIn("launcherRun=UNKNOWN", line)
+
+    def test_conflicting_bindings_in_selected_trace_are_unknown(self):
+        first = self.runtime_claim()
+        second = self.runtime_claim("20261004-190354-other", "2")
+        line = self.runtime_line([
+            ndjson_row(now_iso(0.1), "hash:conflict", data={"runtimeEvidence": first}),
+            ndjson_row(now_iso(), "hash:conflict", data={"runtimeEvidence": second})])
+        self.assertIn("launcherRun=UNKNOWN", line)
+
+    def test_other_trace_binding_is_not_used_for_latest_trace(self):
+        claim = self.runtime_claim()
+        line = self.runtime_line([
+            ndjson_row(now_iso(0.1), "hash:older-bound", data={"runtimeEvidence": claim}),
+            ndjson_row(now_iso(), "hash:latest-unbound")])
+        self.assertIn("launcherRun=UNKNOWN", line)
+
+    def test_missing_malformed_or_wrong_schema_receipt_is_unknown(self):
+        for raw in (None, b"{", b"[]", b"x" * 65537, b"[" * 2000 + b"]" * 2000,
+                    b'{"schemaVersion":"awx.runtime-source-receipt.v1"}'):
+            with self.subTest(receipt_kind="missing" if raw is None else str(raw[:40])):
+                claim = self.runtime_claim()
+                path = self.launcher / claim["launcherRunId"] / "result.json"
+                if raw is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(raw)
+                    claim["receiptSha256"] = hashlib.sha256(raw).hexdigest()
+                line = self.runtime_line([ndjson_row(now_iso(), "hash:invalid-receipt", data={"runtimeEvidence": claim})])
+                self.assertIn("launcherRun=UNKNOWN", line)
 
 
 if __name__ == "__main__":

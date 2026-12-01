@@ -1,6 +1,9 @@
 """Fixture checks for the MAX-PUSH Clean rail. No product source writes."""
+import contextlib
 import importlib.util
+import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -88,6 +91,41 @@ class ExecutorScanTest(unittest.TestCase):
     def test_missing_dir_is_not_observed(self):
         report = SCAN.scan_dir(Path("C:/no/such/max-push-logs"), 5, Path("C:/no/such"))
         self.assertEqual("not_observed", report["status"])
+
+
+class PushModeToggleTest(unittest.TestCase):
+    """ECONOMY is the default; maxpush needs --mode or DEMO1_PUSH_MODE."""
+
+    def run_mode(self, argv):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            SKIP.main(argv)
+        return json.loads(buf.getvalue())["pushMode"]
+
+    def setUp(self):
+        self._saved = os.environ.pop("DEMO1_PUSH_MODE", None)
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.addCleanup(self._restore_env)
+
+    def _restore_env(self):
+        if self._saved is not None:
+            os.environ["DEMO1_PUSH_MODE"] = self._saved
+
+    def test_default_is_economy(self):
+        self.assertEqual("economy", self.run_mode(["--root", self._tmp.name]))
+
+    def test_flag_and_env_toggle(self):
+        self.assertEqual("maxpush", self.run_mode(
+            ["--root", self._tmp.name, "--mode", "maxpush"]))
+        os.environ["DEMO1_PUSH_MODE"] = "maxpush"
+        self.assertEqual("maxpush", self.run_mode(["--root", self._tmp.name]))
+        self.assertEqual("economy", self.run_mode(
+            ["--root", self._tmp.name, "--mode", "economy"]))
+
+    def test_junk_env_falls_back_to_economy(self):
+        os.environ["DEMO1_PUSH_MODE"] = "ultra"
+        self.assertEqual("economy", self.run_mode(["--root", self._tmp.name]))
 
 
 class DoneGuardTest(unittest.TestCase):

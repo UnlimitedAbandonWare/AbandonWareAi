@@ -1,6 +1,7 @@
 ---
 name: demo1-toolchain-auto-select
-description: Use when starting vibe-coding or verification on demo-1 to detect the existing toolchain (build/test/run entries) instead of inventing commands
+description: "Use at vibe-coding start to detect the existing toolchain · 툴체인 선택"
+# Use at vibe-coding start to detect the existing toolchain.
 ---
 
 # demo1-toolchain-auto-select

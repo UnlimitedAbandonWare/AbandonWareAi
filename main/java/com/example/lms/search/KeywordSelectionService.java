@@ -82,6 +82,21 @@ public class KeywordSelectionService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private QueryTransformer queryTransformer;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ai.abandonware.nova.orch.aop.LlmRouterAspect llmRouterAspect;
+
+    @org.springframework.beans.factory.annotation.Value("${keyword-selection.api-first.enabled:true}")
+    private boolean apiFirstEnabled;
+
+    @org.springframework.beans.factory.annotation.Value("${keyword-selection.api-first.route:api3}")
+    private String apiFirstRoute;
+
+    @org.springframework.beans.factory.annotation.Value("${keyword-selection.api-first.timeout-ms:2500}")
+    private int apiFirstTimeoutMs;
+
+    @org.springframework.beans.factory.annotation.Value("${keyword-selection.api-first.max-tokens:512}")
+    private int apiFirstMaxTokens;
+
     /**
      * Strip enclosing triple backtick code fences from a JSON string. LLMs
      * sometimes wrap JSON responses in markdown code fences (``` or ```json),
@@ -184,6 +199,72 @@ public class KeywordSelectionService {
             TraceStore.put("aux.keywordSelection.skipConversationLength", conversation == null ? 0 : conversation.length());
         } catch (Throwable suppressed) {
             traceSuppressed("diagnosticSmoke.skipTrace", suppressed);
+        }
+    }
+
+    /**
+     * API-first lane for the keyword-selection LLM call: one bounded registered
+     * cloud route via {@link ai.abandonware.nova.orch.aop.LlmRouterAspect#apiAttempt}
+     * (never enters local/auto fallback), then the local fast lane as the last
+     * resort. A blank API reply still degrades to the local lane; the existing
+     * blank/heuristic fallback below stays unchanged.
+     */
+    private String callKeywordSelectionModel(String prompt) {
+        ChatModel apiLane = apiLaneOrNull();
+        if (apiLane != null) {
+            long apiStarted = System.nanoTime();
+            try {
+                var apiResp = apiLane.chat(java.util.List.of(UserMessage.from(prompt)));
+                String out = apiResp == null || apiResp.aiMessage() == null
+                        || apiResp.aiMessage().text() == null ? "" : apiResp.aiMessage().text();
+                if (!out.isBlank()) {
+                    try {
+                        TraceStore.put("keywordSelection.apiLane.used", true);
+                        TraceStore.put("keywordSelection.apiLane.route",
+                                SafeRedactor.traceLabelOrFallback(apiFirstRoute, "api"));
+                        TraceStore.put("keywordSelection.apiLane.latencyMs",
+                                Math.max(0L, (System.nanoTime() - apiStarted) / 1_000_000L));
+                    } catch (RuntimeException traceFailure) {
+                        traceSuppressed("apiLane.trace", traceFailure);
+                    }
+                    return out;
+                }
+            } catch (RuntimeException apiFailure) {
+                try {
+                    TraceStore.put("keywordSelection.apiLane.failed", true);
+                    TraceStore.put("keywordSelection.apiLane.errorType", errorType(apiFailure));
+                } catch (RuntimeException traceFailure) {
+                    traceSuppressed("apiLane.failTrace", traceFailure);
+                }
+            }
+        }
+        return chatModel
+                .chat(java.util.List.of(UserMessage.from(prompt)))
+                .aiMessage()
+                .text();
+    }
+
+    private ChatModel apiLaneOrNull() {
+        if (!apiFirstEnabled || llmRouterAspect == null) {
+            return null;
+        }
+        String key = apiFirstRoute == null ? "" : apiFirstRoute.trim();
+        if (key.startsWith("llmrouter.")) {
+            key = key.substring("llmrouter.".length());
+        }
+        if (key.isEmpty()) {
+            return null;
+        }
+        try {
+            return llmRouterAspect.apiAttempt(key, apiFirstTimeoutMs, apiFirstMaxTokens);
+        } catch (RuntimeException unavailable) {
+            try {
+                TraceStore.inc("keywordSelection.apiLane.unavailable");
+                TraceStore.putIfAbsent("keywordSelection.apiLane.unavailableType", errorType(unavailable));
+            } catch (RuntimeException traceFailure) {
+                traceSuppressed("apiLane.unavailableTrace", traceFailure);
+            }
+            return null;
         }
     }
 
@@ -630,10 +711,7 @@ public class KeywordSelectionService {
                 }
             }
             modelStarted = System.nanoTime();
-            json = chatModel
-                    .chat(java.util.List.of(UserMessage.from(selectedTermsPrompt)))
-                    .aiMessage()
-                    .text();
+            json = callKeywordSelectionModel(selectedTermsPrompt);
             modelResponseReceived = true;
             boolean friendShieldResponse = FriendShieldPatternDetector.looksLikeSilentFailure(json);
             if (friendShieldResponse && permit != null) {

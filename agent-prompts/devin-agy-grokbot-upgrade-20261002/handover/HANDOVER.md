@@ -51,6 +51,7 @@
 - 다른 세션의 lease·hunk·장부·staging 건드리기
 - DB 스키마 변경, 데이터셋 삭제(백업만 한다), 유료 API 반복 호출
 - skip-permissions / danger-full-access 같은 모드를 지시서에서 권하지 않는다.
+  SUPERSEDED(2026-10-12, `tools/agents/run-agent.mjs` R32 + `docs/PROJECT_STATUS.md` cli-env-relax): 이미 켜진 기본 런처 플래그(agy `AWX_AGY_YOLO=1`, codex `-a never` tier1)의 언급·유지는 허용 — 금지는 기본값을 넘는 추가 우회 모드 권장으로 한정한다.
 
 ## 6. 역할 분담 (기본값, 사용자가 바꿀 수 있음)
 - Codex = 제품 소스 수정.
@@ -61,6 +62,7 @@
 
 ## 7. 비용 규칙
 - 비용 순서(2026-10-03 사용자 결정, 화력 위주): ① Codex 크레딧(현재 62,500) → ② 외부 유료 API → ③ 무료 → ④ 로컬 Ollama(RTX 3090)는 맨 마지막 예외 폴백이다. 예전 로컬·무료 우선 순서는 폐기했다. 라이브 API 호출은 지시서마다 상한을 두고(전체 브라우저 자가점검 약 25회), 401/403/429면 재시도하지 않는다.
+  SUPERSEDED(2026-10-11, `docs/agents-rules/DEMO1-ECONOMY-DEVIN-FIRST.md` §3): 현재 순서 = Devin(구독) → 외부 유료 API → Codex 크레딧(가끔) → 무료 → 로컬 Ollama 마지막. 호출 상한·재시도 금지 조항은 그대로 유효.
 - 외부 API 오류는 원인을 찾아 보고서 맨 위에 쓴다. mock 통과는 live 검증이 아니다.
 - agy 자신도 크레딧·한도를 사거나 결제 설정을 바꾸지 않는다.
 

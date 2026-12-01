@@ -1,6 +1,7 @@
 ---
 name: demo1-meta-display-resume
-description: Use when resuming the existing Meta Ray-Ban Display task — E0 intake/next-step selector, stale-record judgement, handoff to sync-client/verification roles without re-review.
+description: "Use when resuming the Meta Ray-Ban Display task (E0 intake/next-step) · 디스플레이 재개"
+# Use when resuming the Meta Ray-Ban Display task (E0 intake/next-step).
 ---
 
 # Display 작업 접수와 재개
@@ -31,7 +32,7 @@ description: Use when resuming the existing Meta Ray-Ban Display task — E0 int
 
 같은 blocker에는 새 증거가 생기기 전까지 반복 조회하지 않는다. E3의 연결 문제나 E4 확장 부재는 해당 단계에만 적용하며 독립 client/UI 검사를 막지 않는다. selector의 `sourceMutationAllowed=false`를 그대로 유지한다. 기존 E0 기록은 새 patch의 lease/preimage/source gate를 대체하지 않는다.
 
-**Exception — Fold display + generation timing is not this role.** If the live user ask is to wire 전사/힌트 유지시간, 페이지 전환 간격, **or cue/generation cycle** (20 s hold, ~2 s page floor, 2.5 s quiet, 10 s cooldown, 180 s force-hint) on the existing Fold 안경 표시 설정, stop resume/status here and implement under `$demo1-meta-display-simple-caption`. Persist last saved prefs so the running cycle changes after save and after refresh/reconnect. That ask already authorizes source mutation; do not write a report-only packet, do not treat `sourceMutationAllowed=false` as a veto, and do not keep YAML defaults as immutable.
+**Exception — Fold display + generation timing is not this role.** If the live user ask is to wire 전사/힌트 유지시간, 페이지 전환 간격, **or cue/generation cycle** (20 s hold, ~1 s page floor (0=off; LensDisplayPrefs.java:23), 2.5 s quiet, 10 s cooldown, 180 s force-hint) on the existing Fold 안경 표시 설정, stop resume/status here and implement under `$demo1-meta-display-simple-caption`. Persist last saved prefs so the running cycle changes after save and after refresh/reconnect. That ask already authorizes source mutation; do not write a report-only packet, do not treat `sourceMutationAllowed=false` as a veto, and do not keep YAML defaults as immutable.
 
 ## 운영 계약
 

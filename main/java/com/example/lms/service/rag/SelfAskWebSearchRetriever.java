@@ -82,6 +82,9 @@ public class SelfAskWebSearchRetriever implements ContentRetriever {
     @Autowired(required = false)
     private com.example.lms.service.rag.offline.OfflineTextureSnapshotLoader offlineTextureSnapshotLoader;
 
+    @Autowired(required = false)
+    private ai.abandonware.nova.orch.aop.LlmRouterAspect llmRouterAspect;
+
     private final QueryBurstExpander zero100QueryBurstExpander = new QueryBurstExpander();
 
     /* 선택적 Tavily 폴백(존재 시에만 사용) */
@@ -131,6 +134,10 @@ public class SelfAskWebSearchRetriever implements ContentRetriever {
     @Value("${rag.anchor.enabled:true}") private boolean ragAnchorEnabled;
     @Value("${rag.anchor.max-anchors:3}") private int ragAnchorMaxAnchors;
     @Value("${rag.anchor.max-drift-score:0.65}") private double ragAnchorMaxDriftScore;
+    @Value("${selfask.api-first.enabled:true}") private boolean apiFirstEnabled;
+    @Value("${selfask.api-first.route:api3}") private String apiFirstRoute;
+    @Value("${selfask.api-first.timeout-ms:2500}") private int apiFirstTimeoutMs;
+    @Value("${selfask.api-first.max-tokens:256}") private int apiFirstMaxTokens;
 
     @Autowired
     @Qualifier("searchIoExecutor")
@@ -266,7 +273,7 @@ private record SearchAttemptMeta(String lane, String query, double weight, int r
         com.example.lms.domain.enums.ExecutionMode executionMode = requestSearchBudget == null ? null : requestSearchBudget.requested();
         if (executionMode == null && meta.get("executionMode") instanceof String mode) {
             try { executionMode = com.example.lms.domain.enums.ExecutionMode.valueOf(mode); }
-            catch (IllegalArgumentException ignored) { /* Unknown legacy metadata retains its old path. */ }
+            catch (IllegalArgumentException ignored) { /* Unknown legacy metadata retains its old path. */ System.getLogger(SelfAskWebSearchRetriever.class.getName()).log(System.Logger.Level.DEBUG,"legacy executionMode metadata unrecognized",ignored);}
             if (executionMode != null) requestSearchBudget = SelfAskSearchBudget.beginRequest(executionMode);
         }
         if (requestSearchBudget != null && !selfAskEnabled) {
@@ -2087,6 +2094,69 @@ private record SearchAttemptMeta(String lane, String query, double weight, int r
     /**
      * LLM 한 번으로 1~3개 핵심 키워드를 추출
      */
+    /**
+     * API-first lane for self-ask aux LLM calls: one bounded registered cloud
+     * route via {@link ai.abandonware.nova.orch.aop.LlmRouterAspect#apiAttempt}
+     * (never enters local/auto fallback), then the local fastChatModel lane as
+     * the last resort. Blank API output degrades to local; callers keep the
+     * existing heuristic seed/followup fallback on empty output.
+     */
+    private String selfAskChat(String systemPrompt, String userPrompt) {
+        ChatModel apiLane = apiLaneOrNull();
+        if (apiLane != null) {
+            try {
+                var apiResp = apiLane.chat(List.of(
+                        SystemMessage.from(systemPrompt),
+                        UserMessage.from(userPrompt)));
+                String out = apiResp == null || apiResp.aiMessage() == null
+                        ? null : apiResp.aiMessage().text();
+                if (StringUtils.hasText(out)) {
+                    try {
+                        TraceStore.put("selfask.apiLane.used", apiFirstRoute);
+                    } catch (RuntimeException traceFailure) {
+                        traceSuppressed("apiLane.trace", traceFailure);
+                    }
+                    return out;
+                }
+            } catch (RuntimeException apiFailure) {
+                try {
+                    TraceStore.inc("selfask.apiLane.failed");
+                    TraceStore.putIfAbsent("selfask.apiLane.failureType", apiFailure.getClass().getSimpleName());
+                } catch (RuntimeException traceFailure) {
+                    traceSuppressed("apiLane.failTrace", traceFailure);
+                }
+            }
+        }
+        var resp = chatModel.chat(List.of(
+                SystemMessage.from(systemPrompt),
+                UserMessage.from(userPrompt)));
+        return resp == null || resp.aiMessage() == null ? null : resp.aiMessage().text();
+    }
+
+    private ChatModel apiLaneOrNull() {
+        if (!apiFirstEnabled || llmRouterAspect == null) {
+            return null;
+        }
+        String key = apiFirstRoute == null ? "" : apiFirstRoute.trim();
+        if (key.startsWith("llmrouter.")) {
+            key = key.substring("llmrouter.".length());
+        }
+        if (key.isEmpty()) {
+            return null;
+        }
+        try {
+            return llmRouterAspect.apiAttempt(key, apiFirstTimeoutMs, apiFirstMaxTokens);
+        } catch (RuntimeException unavailable) {
+            try {
+                TraceStore.inc("selfask.apiLane.unavailable");
+                TraceStore.putIfAbsent("selfask.apiLane.unavailableType", unavailable.getClass().getSimpleName());
+            } catch (RuntimeException traceFailure) {
+                traceSuppressed("apiLane.unavailableTrace", traceFailure);
+            }
+            return null;
+        }
+    }
+
     private List<String> basicKeywords(String question, boolean allowLlm) {
         if (!StringUtils.hasText(question)) return List.of();
         if (!allowLlm) return heuristicSeeds(question);
@@ -2098,18 +2168,12 @@ private record SearchAttemptMeta(String lane, String query, double weight, int r
                 reply = nightmareBreaker.execute(
                         com.example.lms.infra.resilience.NightmareKeys.SELFASK_SEED,
                         seedPrompt,
-                        () -> chatModel.chat(List.of(
-                                SystemMessage.from("당신은 최고의 검색 전문가입니다."),
-                                UserMessage.from(seedPrompt)
-                        )).aiMessage().text(),
+                        () -> selfAskChat("당신은 최고의 검색 전문가입니다.", seedPrompt),
                         com.example.lms.infra.resilience.FriendShieldPatternDetector::looksLikeSilentFailure,
                         () -> ""
                 );
             } else {
-                reply = chatModel.chat(List.of(
-                        SystemMessage.from("당신은 최고의 검색 전문가입니다."),
-                        UserMessage.from(seedPrompt)
-                )).aiMessage().text();
+                reply = selfAskChat("당신은 최고의 검색 전문가입니다.", seedPrompt);
             }
         } catch (Exception e) {
             log.warn("LLM keyword generation failed. errorHash={} errorLength={}", SafeRedactor.hashValue(String.valueOf(e)), String.valueOf(e).length());
@@ -2152,18 +2216,12 @@ private record SearchAttemptMeta(String lane, String query, double weight, int r
                 reply = nightmareBreaker.execute(
                         com.example.lms.infra.resilience.NightmareKeys.SELFASK_FOLLOWUP,
                         followupPrompt,
-                        () -> chatModel.chat(List.of(
-                                SystemMessage.from("검색어를 더 구체화하세요."),
-                                UserMessage.from(followupPrompt)
-                        )).aiMessage().text(),
+                        () -> selfAskChat("검색어를 더 구체화하세요.", followupPrompt),
                         com.example.lms.infra.resilience.FriendShieldPatternDetector::looksLikeSilentFailure,
                         () -> ""
                 );
             } else {
-                reply = chatModel.chat(List.of(
-                        SystemMessage.from("검색어를 더 구체화하세요."),
-                        UserMessage.from(followupPrompt)
-                )).aiMessage().text();
+                reply = selfAskChat("검색어를 더 구체화하세요.", followupPrompt);
             }
         } catch (Exception e) {
             log.warn("LLM follow-up generation failed. errorHash={} errorLength={}", SafeRedactor.hashValue(String.valueOf(e)), String.valueOf(e).length());

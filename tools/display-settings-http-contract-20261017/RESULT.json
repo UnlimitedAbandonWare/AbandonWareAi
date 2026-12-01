@@ -1,0 +1,251 @@
+{
+  "taskId": "display-settings-http-contract-20261017-1219",
+  "status": "PASS_OFFLINE_SETTINGS_CONTRACT_CLOSED",
+  "run": {
+    "runId": "80b7fd41-a0bb-4f5b-bed0-43869281c563",
+    "scope": "settings-http-contract-offline",
+    "startedAt": "2026-10-17T03:31:03.677945+00:00",
+    "status": "passed",
+    "executable": "cmd.exe",
+    "argumentCount": 14,
+    "cwd": "C:\\AbandonWare\\demo-1\\demo-1\\src",
+    "commandArgv": [
+      "cmd.exe",
+      "/d",
+      "/c",
+      "gradlew.bat",
+      "--offline",
+      "-I",
+      "data/agent-handoff/codex-autonomy/display-settings-http-contract-20261017-1219/focused.init.gradle",
+      ":test",
+      "--tests",
+      "com.example.lms.assist.NovaFocusSettingsHttpPersistenceTest",
+      "--no-daemon",
+      "--console=plain",
+      "-Pawx.splitBuildOutputs=true",
+      "-Pawx.buildHostId=desktop",
+      "-Pawx.buildRootDir="
+    ],
+    "commandSha256": "65c3c227e82b983944deb6117bd97b4d0553c1b2b0852d7eb0c087d4300a908f",
+    "sourceIdentity": [
+      {
+        "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\src\\test\\java\\com\\example\\lms\\assist\\NovaFocusSettingsHttpPersistenceTest.java",
+        "kind": "file",
+        "sha256": "807a84ba3c430188579c85e7ab898280ff6988e73f164c02620b079c62598cac",
+        "bytes": 15259
+      },
+      {
+        "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\main\\java\\com\\example\\lms\\assist\\DisplayConversateController.java",
+        "kind": "file",
+        "sha256": "3ced9f83f264960b54c97cd5b2dffb62f92c1962f87e1c50be96c9c6d8f16379",
+        "bytes": 83786
+      },
+      {
+        "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\main\\java\\com\\example\\lms\\assist\\NovaFocusHistoryService.java",
+        "kind": "file",
+        "sha256": "c97d22582a34fef663597363df2ab8c68c4b78c7bbd34ed308b5bfd2cdb32c56",
+        "bytes": 33860
+      },
+      {
+        "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\main\\java\\com\\example\\lms\\assist\\NovaFocusSettings.java",
+        "kind": "file",
+        "sha256": "3f98fa6926940c24f83bbbcafd346ccf526618ad098129e2dfdb08bfd56d3932",
+        "bytes": 24764
+      },
+      {
+        "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\main\\java\\com\\example\\lms\\assist\\NovaFocusService.java",
+        "kind": "file",
+        "sha256": "9a039a4d47cb0f41cb300f5740ba8814c82a5b53422ebb735281c906b7d2497e",
+        "bytes": 67662
+      },
+      {
+        "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\main\\java\\com\\example\\lms\\config\\AgentToolOpsConfig.java",
+        "kind": "file",
+        "sha256": "276d3c243d83c85efdd85812c3e49790f4f3e5a0ffad09755ab28dcfec6140ff",
+        "bytes": 11009
+      },
+      {
+        "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\main\\java\\com\\abandonware\\ai\\agent\\contract\\ContractValidator.java",
+        "kind": "file",
+        "sha256": "1bc5d26ac642af7945d8b2ac434c6b60cba6a7cf31307d4045cc78de48f9e229",
+        "bytes": 663
+      },
+      {
+        "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\data\\agent-handoff\\codex-autonomy\\display-settings-http-contract-20261017-1219\\focused.init.gradle",
+        "kind": "file",
+        "sha256": "39d6673cf295365ea0715fdb98418f8a2de6064ff4ec0a5b79ec565a6fb36285",
+        "bytes": 299
+      }
+    ],
+    "expectedSuites": [
+      "com.example.lms.assist.NovaFocusSettingsHttpPersistenceTest"
+    ],
+    "exitCode": 0,
+    "verificationExitCode": 0,
+    "resultFiles": [
+      {
+        "suite": "com.example.lms.assist.NovaFocusSettingsHttpPersistenceTest",
+        "path": "TEST-com.example.lms.assist.NovaFocusSettingsHttpPersistenceTest.xml",
+        "sha256": "10c679b63551f270e9f385489ce4423742b9b84050d3735a2b4a908cfc1feac6",
+        "counts": {
+          "tests": 1,
+          "failures": 0,
+          "errors": 0,
+          "skipped": 0
+        }
+      }
+    ],
+    "failures": [],
+    "log": "command.log",
+    "ownerRun": {
+      "runId": "80b7fd41-a0bb-4f5b-bed0-43869281c563",
+      "tool": "run_verified_command",
+      "recorderPid": 44128,
+      "parentPid": 57844,
+      "agentHost": null,
+      "cwd": "C:\\AbandonWare\\demo-1\\demo-1\\src",
+      "commandId": null,
+      "contractPath": null,
+      "stageId": null,
+      "phase": null,
+      "startedAt": "2026-10-17T03:31:03.677945+00:00",
+      "declared": {
+        "sources": [
+          "src/test/java/com/example/lms/assist/NovaFocusSettingsHttpPersistenceTest.java",
+          "main/java/com/example/lms/assist/DisplayConversateController.java",
+          "main/java/com/example/lms/assist/NovaFocusHistoryService.java",
+          "main/java/com/example/lms/assist/NovaFocusSettings.java",
+          "main/java/com/example/lms/assist/NovaFocusService.java",
+          "main/java/com/example/lms/config/AgentToolOpsConfig.java",
+          "main/java/com/abandonware/ai/agent/contract/ContractValidator.java",
+          "data/agent-handoff/codex-autonomy/display-settings-http-contract-20261017-1219/focused.init.gradle"
+        ],
+        "suites": [
+          "com.example.lms.assist.NovaFocusSettingsHttpPersistenceTest"
+        ],
+        "expectedArtifacts": [
+          "run.json",
+          "command.log",
+          "TEST-com.example.lms.assist.NovaFocusSettingsHttpPersistenceTest.xml"
+        ]
+      }
+    },
+    "pid": 53116,
+    "endedAt": "2026-10-17T03:31:22.816599+00:00",
+    "elapsedMs": 19121,
+    "totals": {
+      "tests": 1,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    "servedReceipt": {
+      "servedFromRunId": "80b7fd41-a0bb-4f5b-bed0-43869281c563",
+      "servedAt": "2026-10-17T03:31:22.818600+00:00",
+      "statusAtServe": "passed",
+      "phaseOutcomeAtServe": null,
+      "artifactSha256": {
+        "command.log": "7104af4c5669492ff17e346361d0704bdd2ef6026bcf9bf2a90a4d89476d3812",
+        "TEST-com.example.lms.assist.NovaFocusSettingsHttpPersistenceTest.xml": "10c679b63551f270e9f385489ce4423742b9b84050d3735a2b4a908cfc1feac6"
+      },
+      "servedSha256": "f384d01d1a5162c5207904bdd227f9865b5337d89e1b7098ba53a64091dd93a7"
+    },
+    "contractMetrics": {
+      "complete": true,
+      "contractAssertions": 131,
+      "isolationAssertions": 37,
+      "requests": 14,
+      "mockProviderInvocations": 0,
+      "providerBoundToMock": true,
+      "socketServersStartedByFixture": 0
+    }
+  },
+  "newTest": "src/test/java/com/example/lms/assist/NovaFocusSettingsHttpPersistenceTest.java",
+  "testSha256": "807a84ba3c430188579c85e7ab898280ff6988e73f164c02620b079c62598cac",
+  "productBefore": {
+    "main/java/com/example/lms/assist/NovaFocusHistoryService.java": "c97d22582a34fef663597363df2ab8c68c4b78c7bbd34ed308b5bfd2cdb32c56",
+    "main/java/com/example/lms/assist/NovaFocusSettings.java": "3f98fa6926940c24f83bbbcafd346ccf526618ad098129e2dfdb08bfd56d3932",
+    "main/java/com/example/lms/assist/NovaFocusService.java": "9a039a4d47cb0f41cb300f5740ba8814c82a5b53422ebb735281c906b7d2497e",
+    "main/java/com/example/lms/assist/DisplayConversateController.java": "3ced9f83f264960b54c97cd5b2dffb62f92c1962f87e1c50be96c9c6d8f16379",
+    "main/java/com/example/lms/config/AgentToolOpsConfig.java": "276d3c243d83c85efdd85812c3e49790f4f3e5a0ffad09755ab28dcfec6140ff",
+    "main/java/com/abandonware/ai/agent/contract/ContractValidator.java": "1bc5d26ac642af7945d8b2ac434c6b60cba6a7cf31307d4045cc78de48f9e229"
+  },
+  "productAfter": {
+    "main/java/com/example/lms/assist/NovaFocusHistoryService.java": "c97d22582a34fef663597363df2ab8c68c4b78c7bbd34ed308b5bfd2cdb32c56",
+    "main/java/com/example/lms/assist/NovaFocusSettings.java": "3f98fa6926940c24f83bbbcafd346ccf526618ad098129e2dfdb08bfd56d3932",
+    "main/java/com/example/lms/assist/NovaFocusService.java": "9a039a4d47cb0f41cb300f5740ba8814c82a5b53422ebb735281c906b7d2497e",
+    "main/java/com/example/lms/assist/DisplayConversateController.java": "3ced9f83f264960b54c97cd5b2dffb62f92c1962f87e1c50be96c9c6d8f16379",
+    "main/java/com/example/lms/config/AgentToolOpsConfig.java": "276d3c243d83c85efdd85812c3e49790f4f3e5a0ffad09755ab28dcfec6140ff",
+    "main/java/com/abandonware/ai/agent/contract/ContractValidator.java": "1bc5d26ac642af7945d8b2ac434c6b60cba6a7cf31307d4045cc78de48f9e229"
+  },
+  "attempts": [
+    {
+      "runId": "c8bac285-bd01-4b16-bead-9b6f0c3ec168",
+      "exitCode": 1,
+      "classification": "FIXTURE_MISSING_ADMISSION_BEAN_NOT_PRODUCT_RED",
+      "contractAssertions": 0,
+      "isolationAssertions": 7
+    },
+    {
+      "runId": "189df9d3-3fc5-4ead-bc86-950fde544cf2",
+      "exitCode": 1,
+      "classification": "FIXTURE_CONTENT_NEGOTIATION_NO_JSON_ACCEPT_NOT_PRODUCT_RED",
+      "contractAssertions": 1,
+      "isolationAssertions": 8
+    },
+    {
+      "runId": "80b7fd41-a0bb-4f5b-bed0-43869281c563",
+      "exitCode": 0,
+      "classification": "OFFLINE_CONTRACT_PASS_NOT_PRODUCT_FIX"
+    }
+  ],
+  "httpTransport": "MockMvc servlet requests, explicit Accept application/json, no socket server",
+  "mapperProof": "actual AgentToolOpsConfig conditional bean in isolated Spring context; same instance injected to History and MVC converter",
+  "storage": "unique H2 in-memory JPA datasource, create/drop restricted to fixture",
+  "mockProviderInvocations": 0,
+  "actualProviderApiCalls": 0,
+  "main18180Contact": 0,
+  "operationalDbOrUserProfileAccess": 0,
+  "mainServed": "UNKNOWN",
+  "physicalDevice": "NOT_RUN",
+  "productSpeedupMs": null,
+  "newDevinDispatchesByThisTask": 0,
+  "grokAck": {
+    "status": "RECEIVED",
+    "channelLine": 1258,
+    "scope": "prior analysis ACK and executor availability statement"
+  },
+  "foreignDevinClaim": {
+    "channelLine": 1257,
+    "scope": "app.js + new display-app-local-settings.test.cjs; Java excluded",
+    "runDirectory": "C:/Users/nninn/grokbot-tools/devin-dispatch/runs/20261017-122553_PASTE_DEVIN_settings-persist_20261017",
+    "pid": 52764,
+    "modeLabel": "dangerous",
+    "status": "CLAIM_OBSERVED_NOT_COMPLETION_VERIFIED",
+    "model": "swe-2-max as reported by Grok; entitlement not verified"
+  },
+  "nextAction": "Do not repeat settings offline contract without new discrepancy; device/live surface unverified; respect foreign app.js writer",
+  "applicationSourceChangedByThisTask": false,
+  "monitoredJavaSourcesUnchanged": true,
+  "settingsCandidateClosed": true,
+  "repeatWithoutNewDiscrepancy": false,
+  "wiki": {
+    "refresh": "PASS / foreign app.js page flagged / writes0",
+    "lint": "FAIL",
+    "issues": [
+      {
+        "code": "STALE",
+        "page": "docs/wiki/meta-display-nova-focus.md",
+        "source": "main/resources/static/assets/display/app.js",
+        "expected": "7736c9b32aad",
+        "actual": "7b859482f183",
+        "scope": "foreign active Devin writer; docs update deferred"
+      }
+    ]
+  },
+  "deadline": {
+    "authorized": "2026-10-20T11:53:00+09:00",
+    "grokReported": "2026-10-20T12:00:00+09:00",
+    "correctionNeeded": true
+  }
+}

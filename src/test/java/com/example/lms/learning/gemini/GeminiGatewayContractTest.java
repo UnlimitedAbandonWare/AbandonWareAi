@@ -35,6 +35,24 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class GeminiGatewayContractTest {
+    @Test void nativeSearchReservesThinkingBudgetWithoutChangingOrdinaryChatOrLargerLimits() {
+        var messages=List.<dev.langchain4j.data.message.ChatMessage>of(UserMessage.from("synthetic short answer"));
+        for(String effort:java.util.Arrays.asList(null,"low","medium","high")){
+            var spec=new GeminiGateway.RouterSpec("https://generativelanguage.googleapis.com/v1beta/openai",
+                "gemini-3.8-flash",Duration.ofSeconds(2),0,null,null,null,null,160,effort);
+            var grounded=GeminiGateway.nativeChatBody(messages,spec,true);
+            assertTrue(grounded.containsKey("tools"));
+            assertTrue((Integer)((Map<?,?>)grounded.get("generationConfig")).get("maxOutputTokens")>=4096,
+                "Native maxOutputTokens includes thinking and tool work before visible answer tokens");
+            assertEquals(160,((Map<?,?>)GeminiGateway.nativeChatBody(messages,spec,false).get("generationConfig")).get("maxOutputTokens"));
+        }
+        var larger=new GeminiGateway.RouterSpec("https://generativelanguage.googleapis.com/v1beta/openai",
+            "gemini-3.8-flash",Duration.ofSeconds(2),0,null,null,null,null,8192,"medium");
+        assertEquals(8192,((Map<?,?>)GeminiGateway.nativeChatBody(messages,larger,true).get("generationConfig")).get("maxOutputTokens"));
+        var other=new GeminiGateway.RouterSpec("https://generativelanguage.googleapis.com/v1beta/openai",
+            "gemini-fixture",Duration.ofSeconds(2),0,null,null,null,null,160);
+        assertEquals(160,((Map<?,?>)GeminiGateway.nativeChatBody(messages,other,true).get("generationConfig")).get("maxOutputTokens"));
+    }
     @Test void compatibleFocusReasoningUsesOnlyTheSupportedWireField() throws Exception {
         var payload=new AtomicReference<com.fasterxml.jackson.databind.JsonNode>();
         var server=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);

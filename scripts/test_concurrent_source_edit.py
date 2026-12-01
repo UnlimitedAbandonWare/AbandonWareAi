@@ -12,6 +12,8 @@ from scripts.test_scoped_blocker_recovery import ROOT, CONTRACT, ps_quote
 class NotebookConcurrencyTests(unittest.TestCase):
     ps = fixtures.ScopedBlockerTests.ps
     git = fixtures.ScopedBlockerTests.git
+    _drain_ps = fixtures.ScopedBlockerTests._drain_ps
+    _stop_ps_host = fixtures.ScopedBlockerTests._stop_ps_host
 
     def setUp(self):
         fixtures.ScopedBlockerTests.setUp(self)

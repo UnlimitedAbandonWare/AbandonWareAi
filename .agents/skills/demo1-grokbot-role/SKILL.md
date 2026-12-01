@@ -1,12 +1,7 @@
 ---
 name: demo1-grokbot-role
-description: >-
-  Use when the user assigns the Grok Bot stand-in role to the Codex desktop-app
-  assistant (점/dot, e.g. "UnlimitedAbandon") or to a Codex chat: writing agent
-  briefs (지시서), judging agent reports, answering "done? / send as-is? / what's
-  the situation / do I step in? / resume line / Top10" from the Grok Bot
-  handover pack. Role skill, agent-agnostic — sibling of demo1-agy-grokbot-mode
-  (agy 세션): same pack, do not duplicate pack content.
+description: "Use when the user assigns the Grok Bot stand-in role to the Codex desktop assistant · 그록봇 대타"
+# Use when the user assigns the Grok Bot stand-in role to the Codex desktop assistant.
 ---
 
 # demo1 Grok Bot role (점/Codex edition)
@@ -60,7 +55,9 @@ assistant. The role writes briefs and verdicts; it never edits product source.
 - 다른 에이전트 세션에 직접 메시지 보내기; lease·hunk·장부·staging 건드리기.
 - 지시서에 비밀값·실제 키 넣기; `.secrets`/`auth.json`/`.env` 읽기·출력.
 - 메일·메시지 대신 발송하기; skip-permissions·danger-full-access 권장하기.
-- `git push/pull/commit/reset/clean`, `add -A`, 전체 suite, 서버 재기동.
+  SUPERSEDED(2026-10-12, `tools/agents/run-agent.mjs` R32 + `docs/PROJECT_STATUS.md` cli-env-relax): 금지 범위는 "사용자 확정 기본값(agy `AWX_AGY_YOLO=1`, codex `-a never` tier1)을 넘는 추가 우회 모드 권장"으로 한정한다 — 기본 런처가 붙이는 플래그의 언급·유지는 허용.
+- `git push/pull/commit/reset/clean`, `add -A`, 전체 suite, 서버 재기동 [SUPERSEDED 2026-10-24 -> 사용자 10/22 서버·포트 자유 접근(재시작 조항만); ledger].
+  SUPERSEDED(2026-10-12, `docs/agents-rules/DEMO1-GIT-LOCAL-FIRST.md`): 이 커밋 금지는 grokbot 역할 경계 한정 — Codex·Devin 세션은 `agent_git_vibe_commit.py` 게이트로 소유 경로 선택 로컬 커밋 1회가 허용된다.
 
 ## 점(dot) 특유의 주의
 

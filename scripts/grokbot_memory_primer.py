@@ -74,10 +74,18 @@ def _brief_summary(row):
 
 
 def _iso_to_dt(value):
+    """Return aware time, UTC when representable; legacy naive ISO means UTC."""
     if not value:
         return None
     try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        try:
+            return moment.astimezone(timezone.utc)
+        except OverflowError:
+            # Valid boundary offsets remain comparable without materializing UTC.
+            return moment
     except Exception:
         return None
 
@@ -95,11 +103,14 @@ def _read_json(path):
 def collect_active_leases(now=None):
     """Active (not expired) source-edit leases: topic + target count only."""
     now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
     leases = []
     for path in glob.glob(LEASE_GLOB):
         data = _read_json(path) or {}
         topic = data.get("topic") or os.path.basename(os.path.dirname(path)).replace(".lock", "")
         exp = _iso_to_dt(data.get("expiresAtUtc") or data.get("expiresAt"))
+        # Unknown expiry stays conservatively active; the primer grants no release.
         status = "expired" if (exp and exp < now) else "active"
         leases.append({
             "topic": topic,
@@ -252,7 +263,9 @@ def _fmt_text(data):
 
 
 def build_primer(fmt="markdown", max_chars=DEFAULT_MAX_CHARS):
-    """Return the primer text, always <= max_chars (hard cap, marker-appended)."""
+    """Return a bounded primer; JSON needs >=2 chars and uses structural omission."""
+    if fmt == "json" and max_chars < 2:
+        raise ValueError("JSON max_chars must be at least 2")
     data = {
         "generatedAtKst": datetime.now(KST).strftime("%Y-%m-%d %H:%M KST"),
         "maxChars": max_chars,
@@ -260,6 +273,7 @@ def build_primer(fmt="markdown", max_chars=DEFAULT_MAX_CHARS):
         "t2": tier2_episodic(),
         "t3": tier3_semantic(),
     }
+    episodic_counts = {key: len(rows) for key, rows in data["t2"].items()}
     def render():
         if fmt == "json":
             return json.dumps(data, ensure_ascii=False, indent=1)
@@ -268,15 +282,26 @@ def build_primer(fmt="markdown", max_chars=DEFAULT_MAX_CHARS):
     out = render()
     if len(out) > max_chars:
         # shrink episodic first (keep T1/T3)
+        if fmt == "json":
+            data["truncated"] = True
         data["t2"]["sessions"] = data["t2"]["sessions"][:1]
         data["t2"]["briefs"] = [dict(b, summary=_clip(b["summary"], 36)) for b in data["t2"]["briefs"][:2]]
         out = render()
     if len(out) > max_chars and fmt == "json":
-        # keep JSON valid: reduce episodic/journal detail to counts
-        data["t2"] = {"briefs": len(data["t2"]["briefs"]), "sessions": len(data["t2"]["sessions"]),
-                      "omitted": True}
-        data["t1"]["journals"] = len(data["t1"]["journals"])
-        out = render()
+        # Serialize counts, never cut serialized JSON or expose partial records.
+        t1 = data["t1"]
+        data["t1"] = {"leases": len(t1["leases"]),
+                      "activeLeases": sum(l["status"] == "active" for l in t1["leases"]),
+                      "journals": len(t1["journals"]), "gitDirty": t1["gitDirty"]}
+        data["t2"] = dict(episodic_counts, omitted=True)
+        data["t3"] = {"omitted": True}
+        out = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        if len(out) > max_chars:
+            out = json.dumps({"maxChars": max_chars, "truncated": True}, separators=(",", ":"))
+        if len(out) > max_chars:
+            marker = '{"truncated":true}'
+            out = marker if len(marker) <= max_chars else "{}"
+        return out
     if len(out) > max_chars:
         out = out[: max_chars - 16].rstrip() + "\n…[truncated]"
     return out

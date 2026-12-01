@@ -1,0 +1,363 @@
+{
+ "meta": {
+  "purpose": "docopt P7 golden questions - agent ops facts, expected = current winner file:line",
+  "created": "2026-10-18 P7 devin-p7",
+  "source": "P3 CONFLICTS winners + live file:line re-verified 2026-10-18 ~16:1x KST",
+  "hit_rule": "expected path (without :line) compared to ranked result paths"
+ },
+ "questions": [
+  {
+   "id": "q01",
+   "q": "Devin 동시 실행 상한은 몇 개인가?",
+   "answer": "3",
+   "keywords": [
+    "Devin",
+    "동시",
+    "실행",
+    "최대"
+   ],
+   "expected": "docs/agents-rules/DEMO1-ROLE-OPT-20261018.md:79",
+   "cat": "dispatch-queue"
+  },
+  {
+   "id": "q02",
+   "q": "라이브 외부 호출 기본 상한은 몇 회인가?",
+   "answer": "10",
+   "keywords": [
+    "라이브",
+    "호출",
+    "상한",
+    "10"
+   ],
+   "expected": "docs/agents-rules/DEMO1-ECONOMY-DEVIN-FIRST.md:14",
+   "cat": "cost-api"
+  },
+  {
+   "id": "q03",
+   "q": "유료 API 하루 비용 상한은?",
+   "answer": "약 1,000원",
+   "keywords": [
+    "유료",
+    "API",
+    "비용",
+    "하루",
+    "1,000"
+   ],
+   "expected": "docs/agents-rules/DEMO1-ROLE-OPT-20261018.md:40",
+   "cat": "cost-api"
+  },
+  {
+   "id": "q04",
+   "q": "에이전트 작업 비용 순서는?",
+   "answer": "Devin>paid>codex>credit>free>local>ollama>oauth",
+   "keywords": [
+    "비용",
+    "순서",
+    "cost",
+    "Devin"
+   ],
+   "expected": "AGENTS.md:50",
+   "cat": "cost-api"
+  },
+  {
+   "id": "q05",
+   "q": "PROTO_OPEN 인증 상태는?",
+   "answer": "on (proto-open)",
+   "keywords": [
+    "PROTO_OPEN",
+    "proto-open",
+    "인증"
+   ],
+   "expected": "docs/agents-rules/DEMO1-PROTOTYPE-AUTH-LIGHT.md:15",
+   "cat": "entry-rules"
+  },
+  {
+   "id": "q06",
+   "q": "dispatch 실행 모델은?",
+   "answer": "Devin SWE-2 Max",
+   "keywords": [
+    "SWE-2",
+    "Devin",
+    "실행",
+    "모델"
+   ],
+   "expected": "docs/agents-rules/DEMO1-ROLE-OPT-20261018.md:24",
+   "cat": "dispatch-queue"
+  },
+  {
+   "id": "q07",
+   "q": "MAX-PUSH 규칙의 현재 상태는?",
+   "answer": "종료됨",
+   "keywords": [
+    "MAX-PUSH",
+    "종료",
+    "규칙"
+   ],
+   "expected": "docs/agents-rules/DEMO1-ECONOMY-DEVIN-FIRST.md:8",
+   "cat": "cost-api"
+  },
+  {
+   "id": "q08",
+   "q": "판정 큐 SLA는 몇 분인가?",
+   "answer": "60분",
+   "keywords": [
+    "판정",
+    "SLA",
+    "60",
+    "큐"
+   ],
+   "expected": "docs/agents-rules/DEMO1-ROLE-OPT-20261018.md:35",
+   "cat": "dispatch-queue"
+  },
+  {
+   "id": "q09",
+   "q": "채널 한 줄 최대 길이는?",
+   "answer": "300자",
+   "keywords": [
+    "채널",
+    "한 줄",
+    "300"
+   ],
+   "expected": "docs/agents-rules/DEMO1-ROLE-OPT-20261018.md:39",
+   "cat": "dispatch-queue"
+  },
+  {
+   "id": "q10",
+   "q": "Devin 준비 큐는 몇 개인가?",
+   "answer": "2개",
+   "keywords": [
+    "Devin",
+    "준비",
+    "큐",
+    "브리프"
+   ],
+   "expected": "docs/agents-rules/DEMO1-ROLE-OPT-20261018.md:31",
+   "cat": "dispatch-queue"
+  },
+  {
+   "id": "q11",
+   "q": "Devin이 18180 서버를 재시작할 수 있는가?",
+   "answer": "금지 (재시작은 제외 항목)",
+   "keywords": [
+    "18180",
+    "재시작",
+    "Devin"
+   ],
+   "expected": "docs/agents-rules/DEMO1-ROLE-OPT-20261018.md:24",
+   "cat": "dispatch-queue"
+  },
+  {
+   "id": "q12",
+   "q": "MRBD 대상 화면 크기는?",
+   "answer": "600x600",
+   "keywords": [
+    "MRBD",
+    "600x600",
+    "화면",
+    "Display"
+   ],
+   "expected": "docs/agents-rules/DEMO1-MRBD-VISUAL-GATE.md:4",
+   "cat": "mrbd-display"
+  },
+  {
+   "id": "q13",
+   "q": "문서 등급에서 가장 높은 등급은?",
+   "answer": "T0 (사용자 확정 + 코드 앵커)",
+   "keywords": [
+    "T0",
+    "등급",
+    "문서",
+    "사용자"
+   ],
+   "expected": "docs/agents-rules/DEMO1-DOC-TIER.md:9",
+   "cat": "doc-tier"
+  },
+  {
+   "id": "q14",
+   "q": "Meta 포트 18180-18182는 agent port lease 대상인가?",
+   "answer": "아니오 - Start/Close/Debug BAT 전용",
+   "keywords": [
+    "18180",
+    "port",
+    "lease",
+    "Meta"
+   ],
+   "expected": "docs/agents-rules/DEMO1-AGENT-PORT-LEASE.md:5",
+   "cat": "git-lease"
+  },
+  {
+   "id": "q15",
+   "q": "에이전트 커밋의 유일한 경로는?",
+   "answer": "agent_git_vibe_commit.py",
+   "keywords": [
+    "commit",
+    "커밋",
+    "agent_git_vibe_commit"
+   ],
+   "expected": "docs/agents-rules/DEMO1-GIT-LOCAL-FIRST.md:9",
+   "cat": "git-lease"
+  },
+  {
+   "id": "q16",
+   "q": "금지된 git 작업에는 무엇이 있는가?",
+   "answer": "push/pull/fetch/merge/rebase/reset/add -A 등",
+   "keywords": [
+    "push",
+    "fetch",
+    "rebase",
+    "add -A",
+    "금지"
+   ],
+   "expected": "AGENTS.md:52",
+   "cat": "entry-rules"
+  },
+  {
+   "id": "q17",
+   "q": "소스를 넓게 읽기 전에 먼저 읽어야 할 것은?",
+   "answer": "docs/wiki/index.md + 관련 페이지",
+   "keywords": [
+    "wiki",
+    "index",
+    "넓게",
+    "읽기"
+   ],
+   "expected": "AGENTS.md:113",
+   "cat": "entry-rules"
+  },
+  {
+   "id": "q18",
+   "q": "conversate.display-ttl-ms 기본값은?",
+   "answer": "20000",
+   "keywords": [
+    "display-ttl-ms",
+    "20000",
+    "ttl"
+   ],
+   "expected": "docs/volatile-knobs.md:17",
+   "cat": "mrbd-display"
+  },
+  {
+   "id": "q19",
+   "q": "conversate.cue.force-after-ms 기본값은?",
+   "answer": "180000",
+   "keywords": [
+    "force-after-ms",
+    "180000",
+    "cue"
+   ],
+   "expected": "docs/volatile-knobs.md:25",
+   "cat": "mrbd-display"
+  },
+  {
+   "id": "q20",
+   "q": "Gemini 테스트 호출의 KST 일 KRW 상한은?",
+   "answer": "KRW 5,000 (월 20,000 중 빡빡한 쪽)",
+   "keywords": [
+    "Gemini",
+    "KRW",
+    "5,000",
+    "상한"
+   ],
+   "expected": "docs/agents-rules/DEMO1-TEST-SPEND-CAP.md:22",
+   "cat": "cost-api"
+  },
+  {
+   "id": "q21",
+   "q": "게스트 데모 일일 KRW 가드 값은?",
+   "answer": "10,000",
+   "keywords": [
+    "게스트",
+    "데모",
+    "KRW",
+    "10,000"
+   ],
+   "expected": "docs/agents-rules/DEMO1-TEST-SPEND-CAP.md:18",
+   "cat": "cost-api"
+  },
+  {
+   "id": "q22",
+   "q": "RAG 검색 rrf k 값은?",
+   "answer": "60",
+   "keywords": [
+    "rrf",
+    "k",
+    "search"
+   ],
+   "expected": "configs/application-rag.yml:3",
+   "cat": "rag-search"
+  },
+  {
+   "id": "q23",
+   "q": "RAG reranker topN 값은?",
+   "answer": "70",
+   "keywords": [
+    "reranker",
+    "topN",
+    "70"
+   ],
+   "expected": "configs/application-rag.yml:11",
+   "cat": "rag-search"
+  },
+  {
+   "id": "q24",
+   "q": "Nova Focus의 wake token은?",
+   "answer": "노바",
+   "keywords": [
+    "노바",
+    "wake",
+    "Focus"
+   ],
+   "expected": ".agents/skills/demo1-nova-focus/SKILL.md:8",
+   "cat": "mrbd-display"
+  },
+  {
+   "id": "q25",
+   "q": "주력 화면의 로컬 URL은?",
+   "answer": "http://127.0.0.1:18180/chat",
+   "keywords": [
+    "chat",
+    "18180",
+    "주력",
+    "화면"
+   ],
+   "expected": "docs/PRIMARY_SURFACE.md:88",
+   "cat": "entry-rules"
+  },
+  {
+   "id": "q26",
+   "q": "임베딩 provider 라우팅 정책은?",
+   "answer": "API 우선 (로컬 임베딩 부분 폐기)",
+   "keywords": [
+    "embedding",
+    "API",
+    "provider"
+   ],
+   "expected": "docs/agents-rules/DEMO1-EMBEDDING-API-FIRST.md:10",
+   "cat": "entry-rules"
+  },
+  {
+   "id": "q27",
+   "q": "작업 상태 문서 갱신은 어느 스크립트로?",
+   "answer": "work_journal.py open|note|close",
+   "keywords": [
+    "work_journal",
+    "STATUS",
+    "journal"
+   ],
+   "expected": "docs/agents-rules/DEMO1-WORK-LEDGER.md:6",
+   "cat": "entry-rules"
+  },
+  {
+   "id": "q28",
+   "q": "port lease의 계약 순서는?",
+   "answer": "port.acquire -> process.start -> health.check -> debug.trace -> verify -> stop -> release",
+   "keywords": [
+    "port.acquire",
+    "lease",
+    "agent_port_lease"
+   ],
+   "expected": "docs/agents-rules/DEMO1-AGENT-PORT-LEASE.md:5",
+   "cat": "git-lease"
+  }
+ ]
+}

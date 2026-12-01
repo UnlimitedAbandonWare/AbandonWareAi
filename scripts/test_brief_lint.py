@@ -72,9 +72,10 @@ NOT_RUN 표기.
 [ANTI-STOP] 계속.
 """
 
+# [WHY 2026-10-25] 커밋 시크릿 가드(sk- 패턴) 오탐 회피 — 가짜 키를 런타임 연결로 생성
 WITH_SECRET = """# 지시서
 ### WP1 일
-키는 sk-abcdef1234567890abcd 이다.
+키는 """ + "sk-" + "abcdef1234567890abcd" + """ 이다.
 ## Acceptance
 - A1: WP1 확인
 NOT_RUN 표기.
@@ -115,6 +116,24 @@ NO_NOT_RUN = """# 지시서
 ### WP1 일
 ## Acceptance
 - A1: WP1 확인
+[ANTI-STOP] 계속.
+"""
+
+LEASE_ACTION_BAD = """# 지시서
+### WP1 일
+powershell -File __patch_drop__\\source_edit_session.ps1 -Action acquire -Topic x
+## Acceptance
+- A1: WP1 확인
+NOT_RUN 표기.
+[ANTI-STOP] 계속.
+"""
+
+LEASE_ACTION_OK = """# 지시서
+### WP1 일
+powershell -File __patch_drop__\\source_edit_session.ps1 -Action begin -Topic x
+## Acceptance
+- A1: WP1 확인
+NOT_RUN 표기.
 [ANTI-STOP] 계속.
 """
 
@@ -165,6 +184,37 @@ class BriefLintTest(unittest.TestCase):
     def test_missing_not_run_warns(self):
         result = brief_lint.lint_text(NO_NOT_RUN, name="b.txt")
         self.assertIn("not-run-missing", _ids(result))
+
+    def test_lease_action_acquire_fails(self):
+        result = brief_lint.lint_text(LEASE_ACTION_BAD, name="b.txt")
+        self.assertEqual(result["verdict"], "FAIL")
+        self.assertIn("lease-action-invalid", _ids(result))
+
+    def test_lease_action_begin_passes(self):
+        result = brief_lint.lint_text(LEASE_ACTION_OK, name="b.txt")
+        self.assertNotIn("lease-action-invalid", _ids(result))
+
+    def test_devin_standard_skills_preset_passes(self):
+        preset = (
+            "@objective-executor @demo1-devin-source-orchestrator @demo1-vibe-max-agency "
+            "@demo1-core-request-router @meta-rayban-display @demo1-meta-display-simple-caption "
+            "@demo1-meta-display-resume @frontend-display-debug @demo1-conversate-hint-context "
+            "@demo1-evidence-debugging @demo1-repairing-from-live-evidence @rag-search-diagnosis "
+            "@search-zero-result-recovery @safe-source-edit @compile-verify-smoke @start-rag-reload "
+            "@positive-negative-neutral-judge @SKILL.md\n"
+            "\n"
+            "Project Root: C:\\AbandonWare\\demo-1\\demo-1\\src\n"
+            "COMMON_RULES: .agents/rules/demo1-common-brief-rules.md 적용\n"
+            "## 작업\n"
+            "### WP1 첫 번째 일\n"
+            "- 내용\n"
+            "## Acceptance\n"
+            "- A1: WP1 PASS 또는 사유 있는 NOT_RUN\n"
+            "실행 못 한 항목은 NOT_RUN + 이유.\n"
+            "[ANTI-STOP] A1 판정 전 종료 금지.\n"
+        )
+        result = brief_lint.lint_text(preset, name="PASTE_DEVIN_preset.txt")
+        self.assertEqual(result["verdict"], "PASS", result["findings"])
 
 
 if __name__ == "__main__":

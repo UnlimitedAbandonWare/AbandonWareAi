@@ -109,7 +109,17 @@ skill), Meta Display lens content, or PatchDrop bundle ingestion.
   user instruction ref/revision and verified environment. Missing proof stays
   incomplete; report matching pre-existing files without claiming authorship.
 
+## Devin queue intake (ECONOMY §2, 2026-10-11)
+
+Devin 세션은 시작할 때 `data/agent-queue/devin.md` 맨 위 `[ ]` 1건을 꺼내(`python -B scripts/devin_queue.py next --claim --session <이름>`) 처리하고, 끝나면 `done`으로 표시한 뒤 다음 항목으로 넘어간다. Grok Bot이 증폭한 `PASTE_DEVIN_*` 지시서가 이 큐로 들어온다.
+
 ## References
 
 - `references/review-loop-patterns.md` — recurring failure-pattern catalog
   with official-contract notes.
+
+## 병합 노트 (2026-10-11)
+
+`demo1-devin-task-fit`은 이 스킬로 redirect 병합 — 붙여넣은 지시서 분류 잘 맞음/조건부/안 맞음은 `devin_brief_lint.py` GOOD·SPLIT·HANDOFF로 판정.
+
+다음: demo1-agy-directive-writer, demo1-devin-source-orchestrator

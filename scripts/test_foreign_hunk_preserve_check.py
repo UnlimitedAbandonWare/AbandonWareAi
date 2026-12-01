@@ -9,6 +9,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
+# [WHY 2026-10-25] `python -B -m unittest scripts.<name>` from the repo root
+# [WHY 2026-10-25] loads this file as a namespace-package member, so scripts/
+# [WHY 2026-10-25] never lands on sys.path; insert the script dir and repo root
+# [WHY 2026-10-25] from __file__ so sibling and scripts.* imports resolve under
+# [WHY 2026-10-25] every documented invocation (04a006d9 wave5 pattern).
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 SCRIPT = Path(__file__).with_name("foreign_hunk_preserve_check.py")
 SPEC = importlib.util.spec_from_file_location("foreign_hunk_preserve_check", SCRIPT)
 MOD = importlib.util.module_from_spec(SPEC)

@@ -47,8 +47,9 @@ $fixture = Join-Path ([IO.Path]::GetTempPath()) ('awx-debug-test-' + [guid]::New
 New-Item -ItemType Directory -Path $fixture | Out-Null
 try {
     $log = Join-Path $fixture 'out.log'
-    $ts = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ss.fff') + '+0900'
-    $old = (Get-Date).AddHours(-5).ToString('yyyy-MM-ddTHH:mm:ss.fff') + '+0900'
+    $fixtureNow = [DateTimeOffset]::Now.ToOffset([TimeSpan]::FromHours(9))
+    $ts = $fixtureNow.ToString('yyyy-MM-ddTHH:mm:ss.fff') + '+0900'
+    $old = $fixtureNow.AddHours(-5).ToString('yyyy-MM-ddTHH:mm:ss.fff') + '+0900'
     @(
         "$old INFO  [ sid ] c.e.l.a.DisplayConversateController - display.conversate inputPath=glasses_input decision=x"
         "$ts INFO  [ sid ] c.e.l.a.DisplayConversateController - display.conversate state=RUNNING reason=started"
@@ -248,7 +249,7 @@ try {
 
     # I) -JsonStdout process boundary: exactly one JSON document on stdout.
     $psExe = (Get-Process -Id $PID).Path
-    $jsonOut = & $psExe -NoProfile -ExecutionPolicy Bypass -File $dbg -Role dev -Action verify -JsonStdout 2>$null
+    $jsonOut = & $psExe -NoProfile -File $dbg -Role dev -Action verify -JsonStdout 2>$null
     $jsonExit = $LASTEXITCODE
     Assert-DbgTest ($jsonExit -in @(0, 3, 6)) 'verify -JsonStdout preserves exit code'
     $doc = $null; $parseOk = $false

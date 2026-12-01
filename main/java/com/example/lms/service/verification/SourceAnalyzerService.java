@@ -3,6 +3,7 @@ package com.example.lms.service.verification;
 import com.example.lms.domain.enums.SourceCredibility;
 import com.example.lms.search.TraceStore;
 import com.example.lms.service.rag.auth.AuthorityScorer;
+import com.example.lms.service.rag.auth.DomainWhitelist;
 import com.example.lms.trace.SafeRedactor;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.ObjectProvider;
@@ -22,7 +23,6 @@ import org.slf4j.Logger;
  *
  * <p>분석은 다음 우선순위로 진행됩니다:
  * <ol>
- * <li><b>명시적 텍스트 단서:</b> 내용에 '모순', '상충' 등 명백한 충돌 키워드가 있으면 즉시 {@code CONFLICTING}으로 판정합니다.</li>
  * <li><b>URL 기반 정밀 분석 (AuthorityScorer):</b> 출처 URL의 가중치를 정밀하게 평가하여 {@code OFFICIAL}, {@code RELIABLE} 등으로 판정합니다. ({@code AuthorityScorer} Bean이 있는 경우)</li>
  * <li><b>휴리스틱 폴백:</b> 위 방법이 불가능할 경우, URL의 도메인 종류와 '루머', '추측' 같은 키워드를 종합해 신뢰도를 추정합니다.</li>
  * </ol>
@@ -36,8 +36,6 @@ public class SourceAnalyzerService {
     private final ObjectProvider<AuthorityScorer> authorityScorerProvider;
 
     // --- 텍스트 단서 패턴 (두 버전의 키워드 통합 및 강화) ---
-    private static final Pattern CONFLICT_TXT = Pattern.compile(
-            "(?i)(상반|엇갈|모순|상충|서로\\s*다르|반박|conflict|contradict)");
     private static final Pattern FAN_CUE = Pattern.compile(
             "(?i)(fan-?made|추측|루머|유출|소문|카더라|predicted|예상 스펙|추정|확정 아님|datamine|rumor|leak|unconfirmed|speculation)");
 
@@ -58,12 +56,8 @@ public class SourceAnalyzerService {
             return SourceCredibility.INSUFFICIENT;
         }
 
-        // 1. 텍스트에서 명백한 충돌 단서 확인
-        if (CONFLICT_TXT.matcher(context).find()) {
-            return SourceCredibility.CONFLICTING;
-        }
-
-        // 2. AuthorityScorer를 이용한 URL 기반 정밀 분석
+        // 충돌 단어만으로 모순을 확정하지 않는다. 구조화된 검증은 FactVerifierService에서 수행한다.
+        // 1. AuthorityScorer를 이용한 URL 기반 정밀 분석
         AuthorityScorer scorer = authorityScorerProvider.getIfAvailable();
         List<String> urls = extractUrls(context);
         if (scorer != null && !urls.isEmpty()) {
@@ -80,7 +74,7 @@ public class SourceAnalyzerService {
             }
         }
 
-        // 3. 휴리스틱 폴백 분석
+        // 2. 휴리스틱 폴백 분석
         return judgeByHeuristics(context, urls);
     }
 
@@ -179,12 +173,13 @@ public class SourceAnalyzerService {
 
     // 도메인 분류 헬퍼 (V1, V2 목록 통합)
     private static boolean isOfficial(String h) {
-        return h.endsWith(".go.kr") || h.endsWith(".ac.kr") || h.contains(".gov") || h.contains(".edu")
+        return h.endsWith(".go.kr") || h.endsWith(".ac.kr") || h.endsWith(".gov") || h.endsWith(".edu")
                 // [FUTURE_TECH FIX] 제조사 공식
-                || h.contains("samsung.com") || h.contains("news.samsung.com")
-                || h.contains("apple.com") || h.contains("support.apple.com")
+                || DomainWhitelist.matchesAllowlistHost(h, "samsung.com")
+                || DomainWhitelist.matchesAllowlistHost(h, "apple.com")
                 // 기존 게임 도메인
-                || h.contains("hoyoverse.com") || h.contains("hoyolab.com");
+                || DomainWhitelist.matchesAllowlistHost(h, "hoyoverse.com")
+                || DomainWhitelist.matchesAllowlistHost(h, "hoyolab.com");
     }
 
     private static boolean isReliable(String h) {

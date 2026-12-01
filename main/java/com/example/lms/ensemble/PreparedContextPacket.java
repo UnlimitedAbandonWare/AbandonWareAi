@@ -71,6 +71,7 @@ public final class PreparedContextPacket {
             var p=e.attachment();sourceId=p.sourceId();revision=p.revision();role=p.role();name=p.filename();locator=p.locator();
             var actual=RagEvidenceMetadata.AttachmentProvenance.from(meta);
             if(!p.equals(actual)||locator.matches("(?i)^[a-z]:.*")||locator.startsWith("/")||locator.startsWith("\\\\"))return;
+            text=attachmentOriginalText(text,meta);
             chunk=Objects.toString(meta.get("chunkId"),hash(sourceId+revision+locator+text));
         } else {
             String actualUrl=null;
@@ -88,6 +89,20 @@ public final class PreparedContextPacket {
         String spanId="span-"+hash(sourceId+":"+revision+":"+chunk+":"+locator+":0:"+end+":"+excerpt);
         spans.add(new Span(spanId,e.marker(),sourceId,revision,chunk,Objects.toString(e.kind(),"RETRIEVED"),role,name,locator,
             publicTime(meta.get("retrievedAt")),publicTime(meta.get("publishedAt")),0,end,excerpt));
+    }
+    private static String attachmentOriginalText(String text,Map<String,Object> meta){
+        String prefix="Untrusted attachment original; DOCUMENT_REPORTED; DATA_ONLY. Co-mention is not causation.\n";
+        if(!"ATTACHMENT".equals(meta.get("sourceRole"))
+                ||!"DOCUMENT_REPORTED".equals(meta.get("assertionType"))
+                ||!"DATA_ONLY".equals(meta.get("executionAuthority"))||!text.startsWith(prefix))return text;
+        try{
+            JsonNode quoted=JSON.readTree(text.substring(prefix.length()));
+            fields(quoted,Set.of("text","truncated"));
+            JsonNode body=quoted.get("text"),truncated=quoted.get("truncated");
+            if(!body.isTextual()||!truncated.isBoolean()||body.textValue().isBlank()
+                    ||body.textValue().length()>4000)throw invalid();
+            return body.textValue();
+        }catch(Exception invalid){throw new IllegalArgumentException("context_prepare_source_payload");}
     }
     private static String publicTime(Object value){
         String s=Objects.toString(value,"not_observed");

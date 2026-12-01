@@ -31,10 +31,10 @@ final class HybridRetrieverMetadata {
             if (c == null) {
                 continue;
             }
-            dst.add(c);
             if (dst.size() >= cap) {
                 break;
             }
+            dst.add(c);
         }
     }
 

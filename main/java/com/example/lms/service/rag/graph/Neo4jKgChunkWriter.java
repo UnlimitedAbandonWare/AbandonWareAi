@@ -31,6 +31,9 @@ public class Neo4jKgChunkWriter {
     private final Neo4jKnowledgeGraphProperties properties;
     private final BrainStateProperties brainProperties;
     private volatile Driver driver;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.example.lms.service.rag.kg.SeededGraphProperties seededGraph;
+    private volatile boolean entityIndexAttempted;
     private volatile WriteReport lastWrite = WriteReport.disabled("not_attempted");
 
     public Neo4jKgChunkWriter(Neo4jKnowledgeGraphProperties properties, BrainStateProperties brainProperties) {
@@ -56,6 +59,15 @@ public class Neo4jKgChunkWriter {
         int portMappingCount = 0;
         String logLane = laneForLog(chunks);
         try (Session session = openSession()) {
+            if (seededGraph != null && seededGraph.isEnabled() && !entityIndexAttempted) {
+                entityIndexAttempted = true;
+                try {
+                    session.run("CREATE FULLTEXT INDEX " + com.example.lms.service.rag.kg.Neo4jKnowledgeGraphClient.ENTITY_FULLTEXT_INDEX
+                            + " IF NOT EXISTS FOR (e:KgEntity) ON EACH [e.name, e.aliases]").consume();
+                } catch (RuntimeException unavailable) {
+                    TraceStore.put("retrieval.kg.seeded.indexStatus", "unavailable");
+                }
+            }
             for (int start = 0; start < chunks.size(); start += batchSize) {
                 List<KgChunk> batch = chunks.subList(start, Math.min(chunks.size(), start + batchSize));
                 for (KgChunk chunk : batch) {

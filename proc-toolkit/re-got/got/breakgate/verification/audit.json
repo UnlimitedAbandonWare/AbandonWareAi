@@ -1,0 +1,25 @@
+{
+  "status": "PASS",
+  "source_files": [
+    {
+      "path": "proc-toolkit\\re-got\\got\\breakgate\\judge.py",
+      "bytes": 5665,
+      "lines": 141,
+      "sha12": "45799e1c9df5"
+    },
+    {
+      "path": "proc-toolkit\\re-got\\got\\breakgate\\tests\\test_judge.py",
+      "bytes": 12359,
+      "lines": 269,
+      "sha12": "ebeadb050948"
+    },
+    {
+      "path": "proc-toolkit\\re-got\\got\\breakgate\\README.md",
+      "bytes": 1901,
+      "lines": 31,
+      "sha12": "dc39176c75d1"
+    }
+  ],
+  "temporary_files_remaining": 0,
+  "goal_tracking": "NOT_RUN: persistent thread unavailable"
+}

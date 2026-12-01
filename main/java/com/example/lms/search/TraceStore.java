@@ -39,7 +39,7 @@ public final class TraceStore {
      */
     private static final String SEQ_PREFIX = "__seq.";
 
-    private static final Set<String> INTERNAL_ONLY_KEYS = Set.of("selectedTerms");
+    private static final Set<String> INTERNAL_ONLY_KEYS = Set.of("selectedTerms", "llm.call.cancellationSnapshot");
     private static final List<String> INTERNAL_ONLY_PREFIXES = List.of(
             "web.failsoft.hybridEmptyFallback.result.");
     private static final String INTERNAL_DYNAMIC_KEYS = "__trace.internal.keys";

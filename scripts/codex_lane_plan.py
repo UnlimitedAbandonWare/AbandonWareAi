@@ -168,7 +168,10 @@ def lane_quota(role):
             "ollamaGpuLoad": "no", "projectStatusAppend": False}
 
 
-def build_plan(root, wps, requested_lanes, goal_key_text):
+def build_plan(root, wps, requested_lanes, goal_key_text,
+               foreign_hunk_check="required"):
+    if foreign_hunk_check not in ("required", "optional"):
+        raise ValueError("foreign-hunk-policy-invalid")
     groups, shared = group_wps(wps)
     # A group whose every WP name reads like verification becomes VERIFIER.
     verify_groups = [g for g in groups
@@ -217,6 +220,9 @@ def build_plan(root, wps, requested_lanes, goal_key_text):
                       "wps": sorted(group["wps"]),
                       "writeScope": sorted(group["scope"]),
                       "readScope": sorted(group["scope"]),
+                      "foreignHunkCheck": foreign_hunk_check,
+                      "foreignHunkPolicyBasis": "declared-write-scope"
+                          if foreign_hunk_check == "required" else "explicit-optional",
                       "buildHostId": f"codex-lane-{lane_id.lower()}",
                       "quota": lane_quota("OWNER"), "dependsOn": []})
     for i, group in enumerate(verify_groups):
@@ -251,12 +257,16 @@ def lane_header(plan, lane):
     smoke = lane["quota"].get("chatSmoke", 0)
     restart = "yes" if lane["quota"].get("serverRestart") == "exclusive" else "no"
     total = len(plan["lanes"])
+    preservation = (f"foreignHunkCheck={lane['foreignHunkCheck']}; "
+                    "첫 수정 전 task 폴더에 foreign-hunk-snapshot.json 기록.\n"
+                    if lane["role"] == "OWNER" else "")
     return (f"[LANE: {plan['planId']}/{lane['laneId']} of {total} "
             f"role={lane['role']} buildHostId={lane['buildHostId']} "
             f"write={write} smoke={smoke} restart={restart}]\n"
             "규칙: write 범위 밖 파일은 수정 금지. 필요한 out-of-scope 변경은 "
             "INTEGRATOR 레인에 인계. 첫 수정 전 `python -B scripts/"
-            f"codex_parallel_preflight.py --lane {plan['planId']}/{lane['laneId']}` 실행.\n")
+            f"codex_parallel_preflight.py --lane {plan['planId']}/{lane['laneId']}` 실행.\n"
+            + preservation)
 
 
 def write_outputs(root, plan):
@@ -297,6 +307,8 @@ def main(argv=None):
                         help='"name=path1,path2" 반복 인자')
     parser.add_argument("--lanes", type=int, default=0, help="레인 상한 (기본 자동)")
     parser.add_argument("--goal-key", default="", help="목표 키 (기본: Contract 추출)")
+    parser.add_argument("--foreign-hunk-check", choices=("required", "optional"),
+                        default="required", help="OWNER 보존 검사 정책 (기본 required)")
     args = parser.parse_args(argv)
     root = Path(args.root).resolve()
 
@@ -321,7 +333,7 @@ def main(argv=None):
         purpose_text = Path(args.brief).read_text(encoding="utf-8", errors="replace") \
             if args.brief else " ".join(w["name"] for w in wps)
         key = lib.goal_key("", purpose_text)
-    plan = build_plan(root, wps, args.lanes, key)
+    plan = build_plan(root, wps, args.lanes, key, args.foreign_hunk_check)
     plan["source"] = source
     plan_path = write_outputs(root, plan)
     print(json.dumps({"schemaVersion": lib.SCHEMA, "ok": True,
@@ -329,7 +341,8 @@ def main(argv=None):
                       "serialRequired": plan["serialRequired"],
                       "lanes": [{"laneId": l["laneId"], "role": l["role"],
                                  "wps": l["wps"],
-                                 "writeScope": l["writeScope"]}
+                                 "writeScope": l["writeScope"],
+                                 "foreignHunkCheck": l.get("foreignHunkCheck")}
                                 for l in plan["lanes"]]}, ensure_ascii=True))
     return 5 if plan["serialRequired"] else 0
 

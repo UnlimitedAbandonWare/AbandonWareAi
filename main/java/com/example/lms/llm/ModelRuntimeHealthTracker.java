@@ -125,7 +125,7 @@ public class ModelRuntimeHealthTracker {
 
     public void recordApiFailure(String url, String model, Throwable failure) {
         try { if (apiFailureRecorder != null) apiFailureRecorder.recordException(url, model, failure); }
-        catch (RuntimeException ignored) { org.slf4j.LoggerFactory.getLogger(ModelRuntimeHealthTracker.class).warn("[API_FAILURE] observation_unavailable"); }
+        catch (RuntimeException ignored) { com.example.lms.search.TraceStore.put("llm.observation.unavailable", "api_failure"); org.slf4j.LoggerFactory.getLogger(ModelRuntimeHealthTracker.class).warn("[API_FAILURE] observation_unavailable"); }
     }
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.example.lms.config.LocalLlmProcessManager localLlmProcessManager;
@@ -181,7 +181,7 @@ public class ModelRuntimeHealthTracker {
                         if(Set.of("invalid_api_key","insufficient_quota","invalid_request_error","rate_limit_exceeded","model_not_found",
                                 "unsupported_parameter","unsupported_value","max_tokens","max_completion_tokens","temperature","model","response_format").contains(value))values.put("error_"+field,value);
                     }
-                }catch(Exception ignored){/* Deliberately discard the body. */}
+                }catch(Exception ignored){com.example.lms.search.TraceStore.put("llm.responseBody.discard","deliberate");/* Deliberately discard the body. */}
             }
         }
         public Map<String,Object> snapshot(){return Map.copyOf(values);}
@@ -347,7 +347,7 @@ public class ModelRuntimeHealthTracker {
                                 + "observedAtEpochMs={} afterCancel={} dropped={} providerReceiptObserved=false",
                         timeline.requestHash, row.get("requestExecutionHash"), runHash, logical, attempt,
                         eventSequence, event, boundary, at, row.get("afterCancel"), timeline.lifecycleDropped);
-            } catch (RuntimeException ignored) { /* observation is fail-soft */ }
+            } catch (RuntimeException ignored) { com.example.lms.search.TraceStore.put("llm.observation.failSoft", "ignored"); /* observation is fail-soft */ }
         }
     }
 
@@ -786,7 +786,7 @@ public class ModelRuntimeHealthTracker {
                     timeline.attemptClientSequences.getOrDefault(attempt.sequence(), 0));
         } catch (RuntimeException ignored) {
             // Proof logging must never change the provider call outcome.
-        }
+        System.getLogger(ModelRuntimeHealthTracker.class.getName()).log(System.Logger.Level.DEBUG,"request proof log failed; provider outcome unchanged",ignored);}
     }
 
     private static void logDroppedRequestAttemptState(RequestTimeline timeline) {
@@ -798,7 +798,7 @@ public class ModelRuntimeHealthTracker {
                     timeline.attemptDropped);
         } catch (RuntimeException ignored) {
             // Count-only overflow evidence must not change the provider call outcome.
-        }
+        System.getLogger(ModelRuntimeHealthTracker.class.getName()).log(System.Logger.Level.DEBUG,"dropped-request proof log failed; provider outcome unchanged",ignored);}
     }
 
     /** Return an immutable redacted copy of the bounded per-request attempt ledger. */
@@ -1008,7 +1008,7 @@ public class ModelRuntimeHealthTracker {
                     receiptSource);
         } catch (RuntimeException ignored) {
             // Receipt logging must never change the controlled receiver result.
-        }
+        System.getLogger(ModelRuntimeHealthTracker.class.getName()).log(System.Logger.Level.DEBUG,"provider receipt proof log failed; receiver result unchanged",ignored);}
     }
 
     /** Enable one shared inference ceiling without restarting prior request work. */
@@ -2318,7 +2318,7 @@ public class ModelRuntimeHealthTracker {
             }
         } catch (IllegalArgumentException ignore) {
             // Fall through to the strict host-label allowlist.
-        }
+        System.getLogger(ModelRuntimeHealthTracker.class.getName()).log(System.Logger.Level.DEBUG,"endpoint label not a URI",ignore);}
         String label = value.toLowerCase(Locale.ROOT);
         if (label.length() <= 120
                 && label.matches("(?:localhost|[a-z0-9-]+(?:\\.[a-z0-9-]+)+)(?::[0-9]{1,5})?")) {

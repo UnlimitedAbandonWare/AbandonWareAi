@@ -1,6 +1,6 @@
 ---
 name: demo1-triangulating-counter-evidence
-description: "Use when an anchored RAG or agent claim needs two or more counter-evidence stages"
+description: "Use when an anchored RAG or agent claim needs two or more counter-evidence stages · 반증 수집"
 ---
 
 # Demo1 Triangulating Counter Evidence

@@ -1,6 +1,18 @@
 @echo off
 setlocal
-rem 에이전트/CI 비대화형 세션 자동 감지 (무한 pause 방지) — ForceRestart-RAG.bat와 동일 규칙
+rem Default to the existing noGPU path; do not duplicate an explicit switch.
+set "RAG_NOGPU_ARG=-NoGpu"
+set "RAG_OPEN_BROWSER_ARG=-OpenBrowser"
+set "RAG_UNSUPPORTED_BROWSER_BOOLEAN="
+for %%G in (%*) do (
+  if /i "%%~G"=="-NoGpu" set "RAG_NOGPU_ARG="
+  if /i "%%~G"=="-NoGpu:$true" set "RAG_NOGPU_ARG="
+  if /i "%%~G"=="-NoGpu:$false" set "RAG_NOGPU_ARG="
+  if /i "%%~G"=="-OpenBrowser" set "RAG_OPEN_BROWSER_ARG="
+  if /i "%%~G"=="-OpenBrowser:$true" set "RAG_UNSUPPORTED_BROWSER_BOOLEAN=1"
+  if /i "%%~G"=="-OpenBrowser:$false" set "RAG_UNSUPPORTED_BROWSER_BOOLEAN=1"
+)
+rem Detect agent/CI sessions to prevent an indefinite pause.
 if defined DEVIN set "AWX_RAG_NO_PAUSE=1"
 if defined AGENT_SESSION set "AWX_RAG_NO_PAUSE=1"
 if defined AWX_AGENT_WORKER set "AWX_RAG_NO_PAUSE=1"
@@ -12,19 +24,29 @@ if defined CODEX_THREAD_ID set "AWX_RAG_NO_PAUSE=1"
 if defined ANTIGRAVITY set "AWX_RAG_NO_PAUSE=1"
 if defined AGY_SESSION set "AWX_RAG_NO_PAUSE=1"
 if defined NONINTERACTIVE set "AWX_RAG_NO_PAUSE=1"
-echo %cmdcmdline% | findstr /i /c:"/c " >nul && set "AWX_RAG_NO_PAUSE=1"
 cd /d "%~dp0"
+rem [models-sync] run sync-models when chatgpt-oauth models.json is missing or <64B; non-blocking (boot continues on failure)
+if not exist "%~dp0data\agent-handoff\chatgpt-oauth\models.json" (python -B "%~dp0scripts\chatgpt_oauth_flow.py" sync-models >nul 2>nul) else (for %%F in ("%~dp0data\agent-handoff\chatgpt-oauth\models.json") do if %%~zF lss 64 python -B "%~dp0scripts\chatgpt_oauth_flow.py" sync-models >nul 2>nul)
 if exist "%~dp0scripts\bat_run_hook.cmd" call "%~dp0scripts\bat_run_hook.cmd" begin "%~nx0" %*
 title AbandonWare Meta Display RAG Launcher
+call "%~dp0scripts\bat_policy_preflight.cmd" pre "%~nx0"
+if defined RAG_UNSUPPORTED_BROWSER_BOOLEAN (
+  echo [FAILED] reason=unsupported-browser-boolean. Windows PowerShell 5.1 -File requires a bare switch.
+  echo [USAGE] Use bare -OpenBrowser. For headless operation use existing AWX_RAG_NO_PAUSE=1.
+  set "RAG_EXIT=2"
+  goto rag_finish
+)
 if defined AWX_RAG_NO_PAUSE (
-  "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\start_rag_stack.ps1" -MetaDisplay -ForceRestart -DevWatch -Preload %*
+  "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\start_rag_stack.ps1" -MetaDisplay -ForceRestart -DevWatch -Preload %RAG_NOGPU_ARG% %*
 ) else (
-  "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\start_rag_stack.ps1" -MetaDisplay -ForceRestart -DevWatch -OpenBrowser -Preload %*
+  "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\start_rag_stack.ps1" -MetaDisplay -ForceRestart -DevWatch %RAG_OPEN_BROWSER_ARG% -Preload %RAG_NOGPU_ARG% %*
 )
 set "RAG_EXIT=%ERRORLEVEL%"
+:rag_finish
 echo.
 if not "%RAG_EXIT%"=="0" echo [FAILED] Launcher exit code: %RAG_EXIT%. See the stage and log path above.
-echo You may close this window. Running services remain available. DevWatch keeps reloading on source changes.
+echo You may close this window. Running services remain available. DevWatch reloads when enabled; NoGpu uses explicit restarts.
 if exist "%~dp0scripts\bat_run_hook.cmd" call "%~dp0scripts\bat_run_hook.cmd" end "%~nx0" %RAG_EXIT%
+call "%~dp0scripts\bat_policy_preflight.cmd" post "%~nx0" %RAG_EXIT%
 if not defined AWX_RAG_NO_PAUSE pause
 exit /b %RAG_EXIT%

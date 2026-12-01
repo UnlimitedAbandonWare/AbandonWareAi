@@ -78,7 +78,7 @@ class HttpTransportCancellationTest {
     }
 
     @ParameterizedTest @ValueSource(strings = {"sdk", "native", "embedding"})
-    void lastInteractiveDisconnectClosesUpstreamWithinOneSecond(String transport) throws Exception {
+    void lastInteractiveDetachPreservesUpstreamUntilExplicitStop(String transport) throws Exception {
         assertTransportCloses(transport, true);
     }
 
@@ -134,9 +134,15 @@ class HttpTransportCancellationTest {
                 assertThat(exited.getCount()).as("upstream caller is still blocked before cancellation").isEqualTo(1);
                 assertThat(socketClosed.getCount()).as("peer socket is still open before cancellation").isEqualTo(1);
                 long start = System.nanoTime();
-                if (disconnect) interactive.dispose();
-                else assertThat(new ChatCancellationCommandHandler().cancel(72001L, run.clientToken(), () -> true, registry, () -> {}).cancelled()).isTrue();
-                long allowance = TimeUnit.SECONDS.toNanos(disconnect ? 1 : 2);
+                if (disconnect) {
+                    // Detach preserves the accepted run (2026-10-03 contract change, ChatRunRegistry.InteractiveClient.release).
+                    interactive.dispose();
+                    assertThat(exited.await(300, TimeUnit.MILLISECONDS)).as("detached run keeps the upstream caller blocked").isFalse();
+                    assertThat(socketClosed.getCount()).as("peer socket stays open while the run is preserved").isEqualTo(1);
+                    assertThat(run.isCancellationRequested()).as("detach alone must not cancel the run").isFalse();
+                    assertThat(new ChatCancellationCommandHandler().cancel(72001L, run.clientToken(), () -> true, registry, () -> {}).cancelled()).isTrue();
+                } else assertThat(new ChatCancellationCommandHandler().cancel(72001L, run.clientToken(), () -> true, registry, () -> {}).cancelled()).isTrue();
+                long allowance = TimeUnit.SECONDS.toNanos(2);
                 assertThat(exited.await(Math.max(1, allowance - (System.nanoTime() - start)), TimeUnit.NANOSECONDS)).as("caller released before provider response/timeout").isTrue();
                 assertThat(socketClosed.await(Math.max(1, allowance - (System.nanoTime() - start)), TimeUnit.NANOSECONDS)).as("peer observed EOF/reset, independently of app completion").isTrue();
                 if (disconnect) System.out.println("disconnectFixture transport=" + transport + " upstreamClosedMs=" + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));

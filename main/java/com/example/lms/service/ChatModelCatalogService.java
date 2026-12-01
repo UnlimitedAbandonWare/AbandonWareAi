@@ -123,6 +123,20 @@ public class ChatModelCatalogService {
                         "configured", true, "", "account_catalog", "chatgpt_account_catalog"));
             }
         }
+        if (apiFirstEnabled) {
+            // OAuth-first 기본값: 계정 카탈로그 첫 슬러그(luna 계열)만 defaultChoice.
+            String oauthDefault = com.example.lms.llm.ChatGptOAuthRegistration.route(oauthModels.get(0));
+            List<Choice> rebased = new ArrayList<>(rows.size());
+            for (Choice c : rows) {
+                rebased.add(new Choice(c.id(), c.provider(), c.endpointId(), c.modelId(),
+                        c.status(), c.selectable(), c.reason(), c.release(), c.evidence(),
+                        c.id().equals(oauthDefault), c.capabilities(), c.reasons(),
+                        c.configured(), c.runtimeVerified(), c.metadata()));
+            }
+            rows = rebased;
+        }
+        rows.sort(Comparator.comparingInt(ChatModelCatalogService::listRank)
+                .thenComparing(Choice::provider).thenComparing(Choice::modelId));
         return List.copyOf(rows);
     }
 
@@ -227,16 +241,15 @@ public class ChatModelCatalogService {
                         focusSearchMetadata(row.metadata(),route,row.provider(),row.modelId())));
             }
         }
-        List<Choice> snapshot = rows.stream().distinct().sorted(Comparator.comparing(Choice::provider)
-                .thenComparing(Choice::modelId)).toList();
+        List<Choice> snapshot = rows.stream().distinct().sorted(Comparator.comparingInt(ChatModelCatalogService::listRank)
+                .thenComparing(Choice::provider).thenComparing(Choice::modelId)).toList();
         if (apiFirstEnabled) {
             var order = Arrays.stream(apiFirstRouteOrder.split(",")).map(String::trim).toList();
             String defaultId = snapshot.stream().filter(c -> c.selectable() && c.id().startsWith("llmrouter.")
                     && !Set.of("Ollama", "local", "ollama", "local_llm",
                             com.example.lms.llm.ChatGptOAuthRegistration.PROVIDER).contains(c.provider()))
-                    .min(Comparator.comparingInt(c -> {
-                        int rank = order.indexOf(c.endpointId()); return rank < 0 ? 1000 : rank;
-                    })).map(Choice::id).orElse("");
+                    .min(Comparator.comparingInt(c -> defaultRouteRank(c, order)))
+                    .map(Choice::id).orElse("");
             snapshot = snapshot.stream().map(c -> new Choice(c.id(), c.provider(), c.endpointId(), c.modelId(),
                     c.status(), c.selectable(), c.reason(), c.release(), c.evidence(),
                     c.id().equals(defaultId), c.capabilities(), c.reasons(),
@@ -255,6 +268,28 @@ public class ChatModelCatalogService {
         } finally {
             synchronized (stateLock) { serverRefreshing = false; }
         }
+    }
+
+    /** OAuth 부재 시 서버측 기본값 순위: paid API(기타 포함) > Gemini > groq-last.
+        같은 클래스 안에서는 llmrouter.api-first.route-order 로 tie-break. */
+    static int defaultRouteRank(Choice c, List<String> order) {
+        int classRank = switch (String.valueOf(c.provider()).toLowerCase(Locale.ROOT)) {
+            case "groq" -> 30;
+            case "gemini" -> 20;
+            default -> 10;
+        };
+        int routeRank = order.indexOf(c.endpointId());
+        return classRank * 10_000 + (routeRank < 0 ? 9_999 : routeRank);
+    }
+
+    /** /api/chat/models 목록 계약(POST_RESTART_CHECK models.order):
+        oauth|luna|terra 계열(id/provider 기준) 0 -> 기타(Ollama/유료 API) 1 -> gemini 2 -> groq 3 맨 끝. */
+    static int listRank(Choice c) {
+        String name = (String.valueOf(c.id()) + "/" + String.valueOf(c.provider())).toLowerCase(Locale.ROOT);
+        if (name.contains("oauth") || name.contains("luna") || name.contains("terra")) return 0;
+        if (name.contains("groq")) return 3;
+        if (name.contains("gemini")) return 2;
+        return 1;
     }
 
     /** Settings policy reads reuse this snapshot; they never initiate catalog discovery. */
@@ -437,7 +472,8 @@ public class ChatModelCatalogService {
                     "stale", false, row.reason(), row.release(), "public_catalog_stale") : row;
             merged.putIfAbsent(row.id(), projection);
         }
-        return List.copyOf(merged.values());
+        return merged.values().stream().sorted(Comparator.comparingInt(ChatModelCatalogService::listRank)
+                .thenComparing(Choice::provider).thenComparing(Choice::modelId)).toList();
     }
 
     private void refreshPublicCatalog(Collection<Choice> configured) {
@@ -470,7 +506,7 @@ public class ChatModelCatalogService {
                 }
             } catch (RuntimeException unavailable) {
                 // Keep existing configured/local choices; never invent model IDs on lookup failure.
-            }
+            System.getLogger(ChatModelCatalogService.class.getName()).log(System.Logger.Level.DEBUG,"public catalog lookup failed; configured/local choices kept",unavailable);}
             synchronized (stateLock) {
                 if (flight == generation) {
                     if (success) publicCatalog = List.copyOf(found);

@@ -48,10 +48,14 @@ public interface JobService {
     default java.util.Optional<Admission> findAdmission(String type,String owner,String key,String fingerprint){throw new UnsupportedOperationException("durable_idempotency_required");}
     record Admission(String taskId,boolean replayed,String state){}
     String UNDERSTANDING_TYPE = "understanding_summary_v1";
+    /** Internal finalized-answer memory work; never aliases the optional understanding feature. */
+    String FINALIZED_MEMORY_TYPE = "finalized_memory_v1";
     /** Internal derived work: compute has no transaction; commit owns its short source transaction. */
     interface DerivedJobHandler {
         default boolean recover(DerivedClaim claim, String payload) throws Exception { return false; }
         String compute(String payload) throws Exception;
+        /** Optional idempotent projections after the prepared checkpoint, outside the commit transaction. */
+        default void beforeCommit(DerivedClaim claim, String payload, String prepared) throws Exception { }
         void commit(DerivedClaim claim, String payload, String prepared) throws Exception;
     }
     record DerivedClaim(String taskId, String token) {
@@ -67,6 +71,23 @@ public interface JobService {
     default void requireDerivedLease(DerivedClaim claim) { throw new UnsupportedOperationException("derived_jobs_required"); }
     default void completeDerived(DerivedClaim claim) { throw new UnsupportedOperationException("derived_jobs_required"); }
     default boolean cancelDerivedRun(String owner, long sessionId, String originalRunId) { return false; }
+    /** Type-scoped extension. Existing stores retain the exact F01 implementation and fail closed for new types. */
+    default Admission enqueueDerivedOnce(String type, Object payload, DerivedIdentity identity, String key, String fingerprint) {
+        if (UNDERSTANDING_TYPE.equals(type)) return enqueueDerivedOnce(payload, identity, key, fingerprint);
+        throw new UnsupportedOperationException("typed_derived_jobs_required");
+    }
+    default void requireDerivedLease(String type, DerivedClaim claim) {
+        if (UNDERSTANDING_TYPE.equals(type)) { requireDerivedLease(claim); return; }
+        throw new UnsupportedOperationException("typed_derived_jobs_required");
+    }
+    default void completeDerived(String type, DerivedClaim claim) {
+        if (UNDERSTANDING_TYPE.equals(type)) { completeDerived(claim); return; }
+        throw new UnsupportedOperationException("typed_derived_jobs_required");
+    }
+    default boolean cancelDerivedRun(String type, String owner, long sessionId, String originalRunId) {
+        if (UNDERSTANDING_TYPE.equals(type)) return cancelDerivedRun(owner, sessionId, originalRunId);
+        throw new UnsupportedOperationException("typed_derived_jobs_required");
+    }
     final class IdempotencyConflict extends RuntimeException {public IdempotencyConflict(){super("idempotency_conflict");}}
 
     record JobSnapshot(String taskId, String state, long createdAt, Long completedAt,

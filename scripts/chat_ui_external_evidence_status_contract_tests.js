@@ -9,9 +9,10 @@ const chatJs = fs.readFileSync(path.join(root, 'main', 'resources', 'static', 'j
 function extractFunction(name) {
   const start = chatJs.indexOf(`function ${name}(`);
   assert.ok(start >= 0, `helper ${name} must exist in chat.js`);
-  const end = chatJs.indexOf('\n}\n', start);
-  assert.ok(end >= 0, `helper ${name} must terminate at column 0`);
-  return chatJs.slice(start, end + 3);
+  const tail = chatJs.slice(start);
+  const term = /\n}\r?\n/.exec(tail);
+  assert.ok(term, `helper ${name} must terminate at column 0`);
+  return tail.slice(0, term.index + term[0].length);
 }
 
 function extractBlock(startMarker, endMarker) {

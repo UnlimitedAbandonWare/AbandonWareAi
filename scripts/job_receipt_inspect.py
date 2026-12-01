@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+from decimal import Decimal, InvalidOperation
 import json
 import os
 from pathlib import Path
@@ -137,18 +138,64 @@ def classify_outcome_unknown(row: dict) -> str:
     return "retryable"
 
 
+def _count_value(row: dict) -> int:
+    value = row["CNT"] if "CNT" in row else row.get("cnt")
+    if isinstance(value, bool) or not isinstance(value, (int, float, str, Decimal)):
+        raise ValueError("invalid-count")
+    try:
+        number = Decimal(str(value))
+    except InvalidOperation:
+        raise ValueError("invalid-count") from None
+    if not number.is_finite() or number < 0 or number != number.to_integral_value():
+        raise ValueError("invalid-count")
+    return int(number)
+
+
 def summarize(results: dict, limit: int) -> dict:
     """쿼리 결과 dict → 판정 요약. 순수 함수 — fixture 테스트는 여기만 쓴다."""
+    count_queries = {"stateCounts", "typeCounts", "ttlCandidates", "callbackCounts",
+                     "receiptCounts", "receiptOrphans", "resultOrphans"}
+    scalar_counts = {"receiptOrphans", "resultOrphans"}
+    observed, rows, query_errors = {}, {}, {}
+    for key in build_queries(0, limit):
+        query = results.get(key, {})
+        source_rows = query.get("rows")
+        observed[key] = bool(query.get("ok")) and isinstance(source_rows, list)
+        rows[key] = []
+        if not query.get("ok"):
+            query_errors[key] = query.get("error")
+            continue
+        if not isinstance(source_rows, list):
+            query_errors[key] = "invalid-rows"
+            continue
+        if key in scalar_counts and len(source_rows) != 1:
+            observed[key] = False
+            query_errors[key] = "invalid-count"
+            continue
+        for row in source_rows:
+            if not isinstance(row, dict):
+                observed[key] = False
+                query_errors[key] = "invalid-rows"
+                continue
+            if key in count_queries:
+                try:
+                    row = dict(row, CNT=_count_value(row))
+                except ValueError:
+                    observed[key] = False
+                    query_errors[key] = "invalid-count"
+                    continue
+            rows[key].append(row)
+    complete = all(observed.values())
     counts = {str(r.get("STATE") or r.get("state") or "?"):
-              int(r.get("CNT") or r.get("cnt") or 0)
-              for r in (results.get("stateCounts", {}).get("rows") or [])}
+              r["CNT"]
+              for r in rows["stateCounts"]}
     by_type = {}
-    for r in (results.get("typeCounts", {}).get("rows") or []):
+    for r in rows["typeCounts"]:
         jt = str(r.get("JOB_TYPE") or r.get("job_type") or "?")
         st = str(r.get("STATE") or r.get("state") or "?")
-        by_type.setdefault(jt, {})[st] = int(r.get("CNT") or r.get("cnt") or 0)
+        by_type.setdefault(jt, {})[st] = r["CNT"]
 
-    stuck_rows = results.get("stuckRunning", {}).get("rows") or []
+    stuck_rows = rows["stuckRunning"]
     stuck = [{"taskId": r.get("TASK_ID") or r.get("task_id"),
               "jobType": r.get("JOB_TYPE") or r.get("job_type"),
               "state": r.get("STATE") or r.get("state"),
@@ -158,7 +205,7 @@ def summarize(results: dict, limit: int) -> dict:
               "leaseUntil": r.get("LEASE_UNTIL") or r.get("lease_until"),
               "kind": "lease_expired"} for r in stuck_rows]
 
-    outcome_rows = results.get("outcomeUnknown", {}).get("rows") or []
+    outcome_rows = rows["outcomeUnknown"]
     outcome = {"retryable": 0, "exhausted": 0, "cancel_finalize_pending": 0,
                "rows": []}
     for r in outcome_rows:
@@ -176,47 +223,56 @@ def summarize(results: dict, limit: int) -> dict:
                "jobType": r.get("JOB_TYPE") or r.get("job_type"),
                "errorCode": r.get("ERROR_CODE") or r.get("error_code"),
                "completedAt": r.get("COMPLETED_AT") or r.get("completed_at")}
-              for r in (results.get("failed", {}).get("rows") or [])]
+              for r in rows["failed"]]
 
     ttl = {str(r.get("STATE") or r.get("state") or "?"):
-           int(r.get("CNT") or r.get("cnt") or 0)
-           for r in (results.get("ttlCandidates", {}).get("rows") or [])}
+           r["CNT"]
+           for r in rows["ttlCandidates"]}
 
     callbacks = {str(r.get("CALLBACK_STATE") or r.get("callback_state") or "?"):
-                 int(r.get("CNT") or r.get("cnt") or 0)
-                 for r in (results.get("callbackCounts", {}).get("rows") or [])}
+                 r["CNT"]
+                 for r in rows["callbackCounts"]}
 
     receipt_q = results.get("receiptCounts", {})
-    receipts = {"available": bool(receipt_q.get("ok")),
-                "error": receipt_q.get("error"),
+    receipts = {"available": observed["receiptCounts"],
+                "error": query_errors.get("receiptCounts"),
                 "byState": {str(r.get("RECEIPT_STATE") or r.get("receipt_state") or "?"):
-                            int(r.get("CNT") or r.get("cnt") or 0)
-                            for r in (receipt_q.get("rows") or [])}}
+                            r["CNT"]
+                            for r in rows["receiptCounts"]}
+                           if observed["receiptCounts"] else None}
     for key, name in (("receiptOrphans", "orphanReceipts"),
                       ("resultOrphans", "orphanResults")):
-        q = results.get(key, {})
-        cnt = 0
-        if q.get("ok") and q.get("rows"):
-            cnt = int(q["rows"][0].get("CNT") or q["rows"][0].get("cnt") or 0)
-        receipts[name] = {"count": cnt, "observed": bool(q.get("ok")),
-                          "error": q.get("error")}
+        cnt = rows[key][0]["CNT"] if observed[key] else None
+        receipts[name] = {"count": cnt, "observed": observed[key],
+                          "error": query_errors.get(key)}
 
     total = sum(counts.values())
-    attention = (len(stuck) > 0 or outcome["exhausted"] > 0 or
+    attention = (counts.get("FAILED", 0) > 0 or
+                 any(states.get("FAILED", 0) > 0 for states in by_type.values()) or
+                 len(stuck) > 0 or outcome["exhausted"] > 0 or
                  outcome["cancel_finalize_pending"] > 0 or len(failed) > 0 or
-                 receipts.get("orphanReceipts", {}).get("count", 0) > 0)
-    verdict = "attention" if attention else "healthy"
+                 (receipts.get("orphanReceipts", {}).get("count") or 0) > 0)
+    verdict = "attention" if attention else "healthy" if complete else "unknown"
     return {
-        "totalJobs": total,
-        "stateCounts": counts,
-        "jobTypeCounts": by_type,
-        "stuck": {"count": len(stuck), "truncated": len(stuck) >= limit,
+        "complete": complete,
+        "queryErrors": query_errors,
+        "totalJobs": total if observed["stateCounts"] else None,
+        "stateCounts": counts if observed["stateCounts"] else None,
+        "jobTypeCounts": by_type if observed["typeCounts"] else None,
+        "stuck": {"count": len(stuck) if observed["stuckRunning"] else None,
+                  "observed": observed["stuckRunning"],
+                  "truncated": len(stuck) >= limit if observed["stuckRunning"] else None,
                   "candidates": stuck},
-        "outcomeUnknown": {k: v for k, v in outcome.items() if k != "rows"} |
-                          {"candidates": outcome["rows"][:limit]},
-        "failed": {"count": len(failed), "candidates": failed[:limit]},
-        "ttlCandidates": {"total": sum(ttl.values()), "byState": ttl},
-        "callbackCounts": callbacks,
+        "outcomeUnknown": {k: v if observed["outcomeUnknown"] else None
+                           for k, v in outcome.items() if k != "rows"} |
+                          {"observed": observed["outcomeUnknown"],
+                           "candidates": outcome["rows"][:limit]},
+        "failed": {"count": len(failed) if observed["failed"] else None,
+                   "observed": observed["failed"], "candidates": failed[:limit]},
+        "ttlCandidates": {"total": sum(ttl.values()) if observed["ttlCandidates"] else None,
+                          "byState": ttl if observed["ttlCandidates"] else None,
+                          "observed": observed["ttlCandidates"]},
+        "callbackCounts": callbacks if observed["callbackCounts"] else None,
         "receipts": receipts,
         "verdict": verdict,
         "retryCaps": {"compute": COMPUTE_CAP, "commit": COMMIT_CAP,
@@ -319,7 +375,7 @@ def main(argv=None) -> int:
         "verdict": verdict,
         "summary": summary,
         "queryErrors": {k: v.get("error") for k, v in results.items()
-                        if not v.get("ok")},
+                        if not v.get("ok")} | (summary["queryErrors"] if summary else {}),
         "masking": {"neverSelected": list(NEVER_SELECTED),
                     "note": "identity/status 컬럼만 SELECT; payload·body·자격 값은 읽지 않음"},
         "limits": {"candidateLimit": limit,

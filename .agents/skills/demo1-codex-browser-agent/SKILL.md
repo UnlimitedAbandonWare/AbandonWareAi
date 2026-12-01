@@ -1,15 +1,25 @@
 ---
 name: demo1-codex-browser-agent
-description: 브라우저 테스트 때 먼저 사용 — Codex가 /chat 브라우저 테스트·셀프체크·회귀 확인을 할 때 chatgpt-oauth API 모델로 넓게 자동 실행하고, 로컬 LLM은 로컬 경로 시험일 때만 쓴다.
+description: "Codex가 /chat 브라우저 테스트·셀프체크·회귀 시 oauth API 모델로 자동 실행. 브라우저 테스트"
 ---
 
 # demo1 Codex Browser Agent
 
-브라우저로 /chat을 시험하는 모든 작업의 진입점. `scripts/codex_browser_agent.js`
-한 번 실행으로 smoke → golden RAG → fault → fullapp → gesture → trace 순서의
-묶음을 돌리고, **실제로 답한 모델(observed)이 고른 모델과 같을 때만 PASS**다.
+브라우저로 /chat을 시험하는 모든 작업의 진입점. 최신 사용자·위임 범위에서 검사 모드를 먼저 정한다. 실제 모델 생성이 허용된 `local-live` 요청은 `scripts/codex_browser_agent.js`의 기존 묶음을 사용하며, **실제로 답한 모델(observed)이 고른 모델과 같을 때만 실제 생성 검사 PASS**다.
 
-## 우선순위 (goal보다 위)
+## 요청 범위와 검사 모드
+
+- `synthetic-ui`: 요청된 합성 UI/fixture 검사만 사용한다. 전체 통합 실행기나 모델 목록 preflight를 호출하지 않으며 실제 모델/API 생성 0회·안경 전송 0회다. provider observed는 `NOT_APPLICABLE`로 기록한다. dry-run의 생성 0회도 현재 범위 밖 API 접근을 허가하지 않는다.
+- `local-live`: 실제 서비스/모델 검증이 허용된 경우에만 아래 실행 순서와 테스트 모델 정책을 적용한다.
+- `official-simulator`: 공식 확장 사용이 요청된 경우 기존 `demo1-meta-display-verification`의 E4 계약을 사용한다. custom viewport는 공식 Simulator 증거가 아니다.
+
+스킬/문서 제작만 요청됐으면 브라우저·API 실행은 NOT_RUN이다. 모드 선택은 기존 E3/E4 증거 조건을 없애거나 요청 범위를 확장하지 않는다.
+
+기존 `targetHashes/checks`의 근거에 명시된 `revision`과 후보·시험한 묶음·HTTP 제공 자산의 SHA-256을 자산별로 연결한다. 변경 파일과 필수 공통 의존 자산의 고정 목록 전체가 동일 revision·동일 바이트여야 한다. 빈 자산 목록·누락 revision/자산·중복 자산·한 자산 drift를 거부한다. HTTP를 실제 확인하지 않았으면 NOT_RUN이며 파일 해시로 관측을 대신하지 않는다. 기존 selector/schema가 추가 metadata까지 자동 검증한다고 주장하지 않는다.
+
+후보/HTTP PASS, `sourceApplied`, local-live, official-simulator 결과는 각각 기록한다. 앞 단계 PASS로 뒤 단계를 승격하지 않는다. 기존 고정 파일 범위 밖 Planner 등은 명시적인 후속 scope revision·소유권 계약으로만 다루며 조용히 포함하거나 생략하지 않는다.
+
+## 실제 모델 생성 시 정책
 
 - AWX-TEST-MODEL-POLICY: 2026-12-30 23:59 KST까지 api_first — 테스트 모델은
   `chatgpt-oauth:*`(ChatGPT 플랜 크레딧). goal의 "local first"보다 이 정책이 우선.
@@ -17,7 +27,7 @@ description: 브라우저 테스트 때 먼저 사용 — Codex가 /chat 브라�
 - 조용한 로컬 대체는 절대 PASS가 아니다: 매 전송 뒤 `check --selected --observed`,
   `SILENT_FALLBACK`/`LOCAL_BEFORE_CUTOFF`/`UNOBSERVED`/`MISMATCH`는 FAIL.
 
-## 실행 순서
+## local-live 실행 순서 (실제 서비스/모델 검사가 허용된 경우만)
 
 ```powershell
 Set-Location C:\AbandonWare\demo-1\demo-1\src

@@ -32,7 +32,7 @@ final class SonioxAsrTransport implements ConversateAsrBridge.Transport {
         var pcm=audio.asFlux().doOnDiscard(byte[].class,b->Arrays.fill(b,(byte)0));
         wire.update((language==null?service.transcribePcm16Mono(pcm,connected):service.transcribePcm16Mono(pcm,connected,language)).subscribe(result->{if(!closed.get())events.accept(json.createObjectNode().put("type","transcript")
                 .put("utteranceId",captureId+"-"+result.utterance()).put("revision",++revision).put("text",result.text()).put("final",result.isFinal()));},
-                error->fail(error.getMessage()!=null&&error.getMessage().matches("soniox:[a-z_]+")?error.getMessage():"ASR_STREAM_FAILED"),()->{
+                error->fail(error.getMessage()!=null&&error.getMessage().matches("soniox:([a-z_]+|http_[1-5][0-9]{2})")?error.getMessage():"ASR_STREAM_FAILED"),()->{
                     if(finishing&&closed.compareAndSet(false,true)){deadline.dispose();finished.complete(null);}else fail("ASR_STREAM_ENDED");
                 }));
     }

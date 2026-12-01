@@ -33,17 +33,24 @@ class FaithfulnessPromptTraceContractTest(unittest.TestCase):
         source = ROOT / "main/java/com/example/lms/service/ChatWorkflow.java"
         text = source.read_text(encoding="utf-8")
 
+        # [WHY 2026-10-25] wave8-faithfulness-apply: primary routing moved to
+        # modelRouter.routeMain (ChatWorkflow.java:3264, "Freeze the main route
+        # before projecting context and output budgets"); the bare route( anchor
+        # now lands on the post-primary PAIRING guard lambda, so the publish
+        # anchor and the routeMain freeze anchor replace the stale chain.
+        main_route = text.find("modelRouter.routeMain(")
         call = text.find("FaithfulnessPromptTracePublisher.publishBeforeLlm(")
         projection = text.find("RagFailureBlackboxService.projectCurrentTrace(", call)
-        route = text.find("modelRouter.route(", call)
-        primary_call = text.find("draft = callWithRetryReportingSuccess(", route)
+        primary_call = text.find("draft = callWithRetryReportingSuccess(", call)
+        pairing_route = text.find("modelRouter.route(", primary_call)
         retry_wrapper = text.find("private String callWithRetryReportingSuccess(", primary_call)
         timed_chat = text.find("TimedChatModelCaller.chat(", retry_wrapper)
 
-        self.assertGreater(call, 0, "ChatWorkflow must publish prompt metrics")
+        self.assertGreater(main_route, 0, "ChatWorkflow must freeze the main route via routeMain")
+        self.assertGreater(call, main_route, "main route is frozen before metric publish for budget projection")
         self.assertGreater(projection, call, "scorecard projection should run after metric publish")
-        self.assertGreater(route, projection, "metric publish must happen before model routing")
-        self.assertGreater(primary_call, route, "metric publish must happen before the primary LLM call")
+        self.assertGreater(primary_call, call, "metric publish must happen before the primary LLM call")
+        self.assertGreater(pairing_route, primary_call, "PAIRING guard route must run after the primary call")
         self.assertGreater(retry_wrapper, primary_call, "primary call must use the retry wrapper")
         self.assertGreater(timed_chat, retry_wrapper, "retry wrapper must own the timed model invocation")
 

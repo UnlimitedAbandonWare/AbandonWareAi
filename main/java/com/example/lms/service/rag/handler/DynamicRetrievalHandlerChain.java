@@ -701,16 +701,10 @@ boolean forceNoMemory = gctx != null && (gctx.isSensitiveTopic() || gctx.planBoo
                 mask("[" + src + "]", e, qText);
             }
         }
-        // Apply weighted RRF fusion across available sources
-        java.util.List<java.util.List<Content>> sources = new java.util.ArrayList<>();
-        if (!webRes.isEmpty())
-            sources.add(webRes);
-        if (!vecRes.isEmpty())
-            sources.add(vecRes);
-        if (!kgRes.isEmpty())
-            sources.add(kgRes);
+        // Weight keys are positional: an empty leg must retain its source slot.
+        java.util.List<java.util.List<Content>> sources = java.util.List.of(webRes, vecRes, kgRes);
 
-        if (!sources.isEmpty()) {
+        if (sources.stream().anyMatch(source -> !source.isEmpty())) {
 
             // RDI-based deceleration: shrink topK when the risk signal is high
             int usedTopK = topK;

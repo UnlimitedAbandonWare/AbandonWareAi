@@ -172,8 +172,48 @@ final class ChatStreamSignalBuilder {
                 planStages(safeMeta),
                 agentWebSearchSnapshot(safeMeta),
                 contextUsageSnapshot(safeMeta),
-                executionModeSnapshot(safeMeta));
+                executionModeSnapshot(safeMeta),
+                vectorRetrievalSnapshots(safeMeta));
         return isEmptyPipelineSnapshot(snapshot) ? null : snapshot;
+    }
+
+    static List<ChatStreamEvent.VectorRetrievalSnapshot> vectorRetrievalSnapshots(Map<String, Object> meta) {
+        if (!(meta.get("vector.retrieval.executions.v1") instanceof List<?> rows) || rows.isEmpty()) return null;
+        List<ChatStreamEvent.VectorRetrievalSnapshot> snapshots = new ArrayList<>();
+        for (Object value : rows) {
+            if (snapshots.size() >= 32) break;
+            if (!(value instanceof Map<?, ?> row)) continue;
+            Object expected = meta.get("vector.retrieval.bindings.v1") instanceof Map<?, ?> bindings
+                    ? bindings.get(row.get("executionId")) : null;
+            Map<?, ?> binding = expected instanceof Map<?, ?> valueBinding ? valueBinding : Map.of();
+            Object ownerId = meta.get("vector.retrieval.ownerId");
+            Object requestId = meta.get("requestId");
+            if (!(requestId instanceof String id) || id.isBlank()) requestId = meta.get("x-request-id");
+            String requestHash = requestId instanceof String id && !id.isBlank() ? SafeRedactor.hashValue(id) : null;
+            String retrievalHash = meta.get("retrievalExecutionId") instanceof String id && !id.isBlank()
+                    ? SafeRedactor.hashValue(id) : null;
+            boolean bound = ownerId instanceof String id
+                    && id.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+                    && ownerId.equals(binding.get("ownerId")) && ownerId.equals(row.get("ownerId"))
+                    && java.util.Objects.equals(requestHash, binding.get("requestIdHash"))
+                    && java.util.Objects.equals(binding.get("requestIdHash"), row.get("requestIdHash"))
+                    && java.util.Objects.equals(binding.get("retrievalExecutionIdHash"), row.get("retrievalExecutionIdHash"))
+                    && (retrievalHash == null || retrievalHash.equals(binding.get("retrievalExecutionIdHash")))
+                    && (!row.containsKey("requestId") || java.util.Objects.equals(requestId, row.get("requestId")))
+                    && (!row.containsKey("retrievalExecutionId")
+                        || java.util.Objects.equals(meta.get("retrievalExecutionId"), row.get("retrievalExecutionId")));
+            Integer[] counts = new Integer[4];
+            String[] keys = {"storeAttempts", "storeResponses", "rawMatchCount", "keptCount"};
+            for (int i = 0; i < keys.length; i++) {
+                Object count = row.get(keys[i]);
+                if (count instanceof Integer n && n >= 0 && n <= 1000000) counts[i] = n;
+            }
+            snapshots.add(new ChatStreamEvent.VectorRetrievalSnapshot(
+                    row.get("executionId") instanceof String id ? id : null,
+                    row.get("outcome") instanceof String outcome ? outcome : null,
+                    counts[0], counts[1], counts[2], counts[3], bound));
+        }
+        return snapshots.isEmpty() ? null : List.copyOf(snapshots);
     }
 
     static ChatStreamEvent.ExecutionModeSnapshot executionModeSnapshot(Map<String, Object> meta) {
@@ -221,11 +261,25 @@ final class ChatStreamSignalBuilder {
 
     private static List<ChatStreamEvent.SearchProviderSnapshot> searchProviderSnapshots(Map<String, Object> meta) {
         List<ChatStreamEvent.SearchProviderSnapshot> out = new ArrayList<>();
-        for (String provider : List.of("naver", "brave")) {
-            String key = provider.equals("naver") ? "web.naver.filter.runs" : "web.brave.attempt.runs";
-            if (!(meta.get(key) instanceof List<?> rows)) continue;
-            for (Object item : rows) {
-                if (out.size() >= 32) return List.copyOf(out);
+        List<String> providers = List.of("naver", "brave", "serpapi", "tavily");
+        List<List<?>> runs = new ArrayList<>();
+        int[] next = new int[providers.size()];
+        for (int i = 0; i < providers.size(); i++) {
+            String provider = providers.get(i);
+            String key = "web." + provider + (provider.equals("naver") ? ".filter.runs" : ".attempt.runs");
+            List<?> rows = meta.get(key) instanceof List<?> values ? values : List.of();
+            runs.add(rows);
+            next[i] = rows.size() - 1;
+        }
+        // Share the bounded projection fairly, retaining each provider's latest valid receipts first.
+        for (int turn = 0, idleTurns = 0; out.size() < 32 && idleTurns < providers.size(); turn++) {
+            int providerIndex = turn % providers.size();
+            String provider = providers.get(providerIndex);
+            List<?> rows = runs.get(providerIndex);
+            int previousSize = out.size();
+            for (int rowIndex = next[providerIndex]; rowIndex >= 0; rowIndex--) {
+                next[providerIndex] = rowIndex - 1;
+                Object item = rows.get(rowIndex);
                 if (!(item instanceof Map<?, ?> row)) continue;
                 if (meta.get("requestId") != null && row.get("requestId") != null
                         && !meta.get("requestId").equals(row.get("requestId"))) continue;
@@ -237,6 +291,11 @@ final class ChatStreamSignalBuilder {
                         || (!attempted && Boolean.TRUE.equals(meta.get("web." + provider + ".cacheOnly.hit")));
                 String failure = safeString(firstNonNull(row.get("failureReason"), row.get("failureClass")));
                 String raw = safeString(firstNonNull(row.get("outcome"), row.get("failureClass")));
+                if ("EMPTY".equals(raw)) {
+                    raw = "after-filter-starvation".equals(failure) ? "FILTER_ZERO"
+                            : Set.of("provider_empty", "provider-empty").contains(failure == null ? "" : failure)
+                            ? "TRUE_ZERO" : "UNKNOWN";
+                }
                 String outcome = "NONE".equals(raw) ? "OK" : Set.of("OK", "TRUE_ZERO", "FILTER_ZERO").contains(raw == null ? "" : raw)
                         ? raw : Set.of("DISABLED", "COOLDOWN", "RATE_LIMIT_LOCAL").contains(raw == null ? "" : raw)
                         ? "SKIPPED" : "unknown".equalsIgnoreCase(raw) || raw == null ? "UNKNOWN" : "FAIL_SOFT";
@@ -272,7 +331,9 @@ final class ChatStreamSignalBuilder {
                         maskedBy,
                         attempted && receipt && Set.of("OK", "TRUE_ZERO", "FILTER_ZERO").contains(outcome)
                                 ? safeString(row.get("recoveredAt")) : null, freshness));
+                break;
             }
+            idleTurns = out.size() == previousSize ? idleTurns + 1 : 0;
         }
         return List.copyOf(out);
     }
@@ -1684,7 +1745,8 @@ final class ChatStreamSignalBuilder {
                 && snapshot.planStages() == null
                 && snapshot.agentWebSearch() == null
                 && snapshot.contextUsage() == null
-                && snapshot.executionMode() == null);
+                && snapshot.executionMode() == null
+                && snapshot.vectorRetrievals() == null);
     }
 
     private static ChatStreamEvent.TransformerBlockSignal block(

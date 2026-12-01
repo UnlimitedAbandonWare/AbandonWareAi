@@ -36,3 +36,7 @@ __pycache__/
 !/var/meta-display-db/
 /var/meta-display-db/*
 !/var/meta-display-db/export/
+
+# --- execperm-20261018 (Grok Bot): ACL-denied dirs (os error 5 for rg); unreadable for every agent ---
+/docs/agent/
+/_patch_artifacts/

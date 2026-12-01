@@ -45,6 +45,7 @@ class CitationGateEvidenceComposerBoundaryContractTest {
 
         GuardContext context = GuardContext.defaultContext();
         context.setMinCitations(2);
+        context.setHighRiskQuery(true);
         GuardContextHolder.set(context);
 
         RagEvidenceAttributionService attribution = new RagEvidenceAttributionService(
@@ -220,7 +221,7 @@ class CitationGateEvidenceComposerBoundaryContractTest {
                 "composeEvidenceFallback(modelFailureFallbackQuestion,"),
                 requestBudgetBranch);
         assertTrue(requestBudgetBranch.contains(
-                "citableEvidence), modelFailureFallbackQuestion)"),
+                "citableEvidence, historyStr), modelFailureFallbackQuestion)"),
                 requestBudgetBranch);
     }
 

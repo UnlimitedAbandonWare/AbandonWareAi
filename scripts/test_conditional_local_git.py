@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -41,10 +42,35 @@ def git(repo: Path, *args: str) -> None:
 
 
 class ConditionalLocalGitTests(unittest.TestCase):
-    def test_policy_names_the_canonical_root_and_keeps_push_forbidden(self) -> None:
+    # [WHY 2026-10-25] 테스트별 git init+config 8회 spawn 대신 클래스당
+    # 템플릿 repo 1회 + 테스트마다 copytree (test_git_ship_easy.py 패턴).
+    @classmethod
+    def setUpClass(cls):
+        cls._tpl_tmp = Path(tempfile.mkdtemp(prefix="clg-tpl-"))
+        cls._tpl = cls._tpl_tmp / "repo"
+        cls._tpl.mkdir()
+        git(cls._tpl, "init", "-b", "main")
+        for key, value in (
+            ("user.name", "Gate Test"),
+            ("user.email", "gate-test@example.com"),
+            ("demo1.gittest", "fixture"),
+            ("commit.gpgsign", "false"),
+            ("gc.auto", "0"),
+            ("maintenance.auto", "false"),
+            ("core.fsmonitor", "false"),
+        ):
+            git(cls._tpl, "config", "--local", key, value)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._tpl_tmp, ignore_errors=True)
+
+    def test_policy_is_scoped_to_the_repository_and_keeps_push_forbidden(self) -> None:
         proc = run_tool("policy")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn(r"C:\AbandonWare\demo-1\demo-1\src", proc.stdout)
+        # The policy uses a portable placeholder; runtime ownership is enforced
+        # by the gate rather than by a machine-specific path in its prose.
+        self.assertIn("`<repo>` only.", proc.stdout)
         self.assertIn("push", proc.stdout)
         self.assertIn("AGENTS.override.md", proc.stdout)
 
@@ -80,15 +106,7 @@ class ConditionalLocalGitTests(unittest.TestCase):
 
     def make_repo(self, root: Path) -> Path:
         repo = root / "repo"
-        repo.mkdir()
-        git(repo, "init", "-b", "main")
-        git(repo, "config", "--local", "user.name", "Gate Test")
-        git(repo, "config", "--local", "user.email", "gate-test@example.com")
-        git(repo, "config", "--local", "demo1.gittest", "fixture")
-        git(repo, "config", "--local", "commit.gpgsign", "false")
-        git(repo, "config", "--local", "gc.auto", "0")
-        git(repo, "config", "--local", "maintenance.auto", "false")
-        git(repo, "config", "--local", "core.fsmonitor", "false")
+        shutil.copytree(self._tpl, repo)
         return repo
 
     def test_commit_scans_the_staged_blob_and_rejects_a_secret(self) -> None:
@@ -435,6 +453,67 @@ class ConditionalLocalGitTests(unittest.TestCase):
                                  env={"GIT_INDEX_FILE": str(Path(tmp) / "foreign-index")})
             self.assertEqual("ambient-git-routing", json.loads(alternate.stdout)["reason"])
 
+    # [WHY 2026-11-01] gitopt-clg-lock-wait: commit_selected의 index.lock 즉시
+    # 실패를 AWX_CLG_LOCK_WAIT_MS(기본 3000ms, 250ms 폴링) 한시 대기로 완화한다.
+    # 외국 lock은 절대 삭제하지 않고, 0이면 종전 즉시 실패와 동일해야 한다.
+    def test_selected_lock_wait_commits_after_foreign_lock_is_released(self):
+        import threading
+        import time
+
+        with FixtureDirectory() as tmp:
+            repo, message = self.selected_fixture(Path(tmp))
+            lock = repo / ".git/index.lock"
+            lock.write_bytes(b"foreign owner")
+
+            def release():
+                time.sleep(1.0)
+                lock.unlink()
+
+            releaser = threading.Thread(target=release, daemon=True)
+            # Keep the native environment intact for later Windows Git child processes.
+            with mock.patch.object(os, "environ", {**os.environ, "AWX_CLG_LOCK_WAIT_MS": "8000"}):
+                releaser.start()
+                result = gate.commit_selected(repo, message, ["owned.txt"])
+            releaser.join(5)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["reason"], "committed-selected")
+            self.assertFalse(lock.exists())
+
+    def test_selected_lock_wait_still_fails_when_lock_persists(self):
+        import time
+
+        with FixtureDirectory() as tmp:
+            repo, message = self.selected_fixture(Path(tmp))
+            lock = repo / ".git/index.lock"
+            lock.write_bytes(b"foreign owner")
+            with mock.patch.object(os, "environ", {**os.environ, "AWX_CLG_LOCK_WAIT_MS": "600"}):
+                started = time.monotonic()
+                result = gate.commit_selected(repo, message, ["owned.txt"])
+                elapsed = time.monotonic() - started
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["reason"], "index-lock")
+            self.assertEqual(result["exit"], 4)
+            self.assertGreaterEqual(elapsed, 0.5)
+            self.assertLess(elapsed, 4.0)
+            self.assertEqual(b"foreign owner", lock.read_bytes())
+
+    def test_selected_lock_wait_zero_keeps_instant_fail(self):
+        import time
+
+        with FixtureDirectory() as tmp:
+            repo, message = self.selected_fixture(Path(tmp))
+            lock = repo / ".git/index.lock"
+            lock.write_bytes(b"foreign owner")
+            with mock.patch.object(os, "environ", {**os.environ, "AWX_CLG_LOCK_WAIT_MS": "0"}):
+                started = time.monotonic()
+                result = gate.commit_selected(repo, message, ["owned.txt"])
+                elapsed = time.monotonic() - started
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["reason"], "index-lock")
+            self.assertEqual(result["exit"], 4)
+            self.assertLess(elapsed, 2.5)
+            self.assertEqual(b"foreign owner", lock.read_bytes())
+
     def test_selected_newborn_commit_leaves_foreign_addition_staged(self):
         with FixtureDirectory() as tmp:
             repo = self.make_repo(Path(tmp))
@@ -610,6 +689,78 @@ class ConditionalLocalGitTests(unittest.TestCase):
             self.assertEqual(result["errorType"], "TimeoutExpired")
             self.assertTrue(result["errorDetail"])
 
+    # [WHY 2026-10-25] --message-file 선행 UTF-8 BOM(EF BB BF)이 커밋 subject에
+    # U+FEFF로 남던 결함(18012e1b). 메시지 로딩 seam에서 BOM 1개를 벗기고
+    # git에는 BOM 없는 본문만 stdin으로 넘어가야 한다(실 커밋 없이 spy로 관찰).
+    def test_commit_message_file_bom_is_stripped_before_git(self) -> None:
+        with FixtureDirectory() as tmp:
+            repo = self.make_repo(Path(tmp))
+            (repo / "owned.txt").write_text("owned\n", encoding="utf-8")
+            git(repo, "add", "--", "owned.txt")
+            message = repo / "msg.txt"
+            plain_body = "Reason: x\nVerify: y\nConstraint: z\n".encode("utf-8")
+            message.write_bytes(b"\xef\xbb\xbf" + plain_body)
+            self.assertTrue(gate.message_ok(message))
+            captured = {}
+            real_git = gate.git
+
+            def spy(repo_arg, args, data=None):
+                if args[:1] == ["commit"]:
+                    captured["args"] = args
+                    captured["data"] = data
+                    return subprocess.CompletedProcess(args, 0, b"", b"")
+                return real_git(repo_arg, args)
+
+            with mock.patch.object(gate, "git", side_effect=spy):
+                gate.do_commit(repo, message, ["owned.txt"])
+            self.assertEqual(["commit", "-F", "-"], captured["args"])
+            self.assertTrue(captured["data"].startswith(b"Reason:"))
+            self.assertNotIn(b"\xef\xbb\xbf", captured["data"])
+            body = gate.commit_message_text(message)
+            self.assertIsNotNone(body)
+            self.assertFalse(body.startswith("\ufeff"))
+            # BOM 없는 파일은 디코드-재인코드 후에도 바이트 동일해야 한다.
+            plain = repo / "plain.txt"
+            plain.write_bytes(plain_body)
+            self.assertEqual(plain_body,
+                             gate.commit_message_text(plain).encode("utf-8"))
+
+    # [WHY 2026-10-25] wave4-clg: message-missing-reason-verify-constraint 거절
+    # JSON의 hint 필드가 필수 헤더(영/한)와 실제 누락 헤더를 알려야 한다.
+    def test_commit_message_rejection_hint_names_missing_sections(self) -> None:
+        with FixtureDirectory() as tmp:
+            repo = self.make_repo(Path(tmp))
+            (repo / "owned.txt").write_text("owned\n", encoding="utf-8")
+            git(repo, "add", "--", "owned.txt")
+            message = repo / "msg.txt"
+            message.write_text("Reason: only the reason\n", encoding="utf-8")
+            for extra in ([], ["--preserve-foreign-staged"]):
+                with self.subTest(extra=extra):
+                    proc = run_tool("commit", "--repo", str(repo),
+                                    "--message-file", str(message),
+                                    *extra, "--path", "owned.txt")
+                    payload = json.loads(proc.stdout)
+                    self.assertEqual(proc.returncode, 2, proc.stdout)
+                    self.assertEqual(payload["reason"],
+                                     "message-missing-reason-verify-constraint")
+                    hint = payload["hint"]
+                    for required in ("Reason:", "Verify:", "Constraint:",
+                                     "이유:", "검증:", "제약:"):
+                        self.assertIn(required, hint)
+                    missing = hint.rsplit("missing:", 1)[-1]
+                    self.assertIn("Verify:", missing)
+                    self.assertIn("Constraint:", missing)
+                    self.assertNotIn("Reason:", missing)
+            absent = repo / "absent.txt"
+            proc = run_tool("commit", "--repo", str(repo),
+                            "--message-file", str(absent), "--path", "owned.txt")
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["reason"],
+                             "message-missing-reason-verify-constraint")
+            missing = payload["hint"].rsplit("missing:", 1)[-1]
+            for required in ("Reason:", "Verify:", "Constraint:"):
+                self.assertIn(required, missing)
+
     def test_add_rejects_pycache_and_compiled_artifacts(self) -> None:
         for path in ("scripts/__pycache__/x.cpython-311.pyc",
                      "tools/__pycache__/miner.pyc",
@@ -624,6 +775,80 @@ class ConditionalLocalGitTests(unittest.TestCase):
     def test_live_canonical_repo_is_not_a_fixture(self) -> None:
         proc = run_tool("check", "--", "git", "add", "--", ".secrets/providers.json")
         self.assertEqual(json.loads(proc.stdout)["verdict"], "forbid")
+
+    # [WHY 2026-10-25] --dry-run-summary / preflight: 한 줄 게이트, git 무쓰기.
+    def test_dry_run_summary_reports_clean_targets_and_foreign_staging(self) -> None:
+        with FixtureDirectory() as tmp:
+            repo = self.make_repo(Path(tmp))
+            (repo / "owned.txt").write_text("owned\n", encoding="utf-8")
+            (repo / "foreign.txt").write_text("foreign\n", encoding="utf-8")
+            git(repo, "add", "--", "foreign.txt")
+            index_before = (repo / ".git" / "index").read_bytes()
+            for argv in (("--dry-run-summary", "--repo", str(repo),
+                          "--files", "owned.txt"),
+                         ("preflight", "--repo", str(repo),
+                          "--files", "owned.txt")):
+                with self.subTest(argv=argv):
+                    proc = run_tool(*argv)
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    line = proc.stdout.strip()
+                    self.assertTrue(line.startswith("PREFLIGHT_OK"), line)
+                    self.assertIn("targets=1", line)
+                    self.assertIn("foreign_staged=1", line)
+                    self.assertIn("lock=free", line)
+            self.assertEqual(index_before, (repo / ".git" / "index").read_bytes())
+
+    def test_dry_run_summary_blocks_denylisted_secret_path(self) -> None:
+        with FixtureDirectory() as tmp:
+            repo = self.make_repo(Path(tmp))
+            (repo / ".env.local").write_text("x=1\n", encoding="utf-8")
+            proc = run_tool("--dry-run-summary", "--repo", str(repo),
+                            "--files", ".env.local", "owned.txt")
+            line = proc.stdout.strip()
+            self.assertTrue(line.startswith("PREFLIGHT_BLOCKED"), line)
+            self.assertIn("reason=forbidden-path:.env.local", line)
+            self.assertEqual(proc.returncode, 2)
+
+    def test_dry_run_summary_blocks_on_active_index_lock(self) -> None:
+        with FixtureDirectory() as tmp:
+            repo = self.make_repo(Path(tmp))
+            (repo / "owned.txt").write_text("owned\n", encoding="utf-8")
+            lock = repo / ".git" / "index.lock"
+            lock.write_bytes(b"foreign owner")
+            proc = run_tool("--dry-run-summary", "--repo", str(repo),
+                            "--files", "owned.txt")
+            line = proc.stdout.strip()
+            self.assertTrue(line.startswith("PREFLIGHT_BLOCKED"), line)
+            self.assertIn("reason=index-lock", line)
+            self.assertIn("lock=present", line)
+            self.assertEqual(proc.returncode, 4)
+            self.assertEqual(b"foreign owner", lock.read_bytes())
+
+    def test_dry_run_summary_blocks_on_missing_target(self) -> None:
+        with FixtureDirectory() as tmp:
+            repo = self.make_repo(Path(tmp))
+            proc = run_tool("preflight", "--repo", str(repo),
+                            "--files", "ghost.txt")
+            line = proc.stdout.strip()
+            self.assertTrue(line.startswith("PREFLIGHT_BLOCKED"), line)
+            self.assertIn("reason=target-missing:ghost.txt", line)
+            self.assertEqual(proc.returncode, 2)
+
+    def test_direct_do_commit_and_commit_selected_enforce_user_window(self) -> None:
+        with FixtureDirectory() as tmp:
+            repo = self.make_repo(Path(tmp))
+            (repo / "owned.txt").write_text("owned\n", encoding="utf-8")
+            msg = repo / "msg.txt"
+            msg.write_text("Reason: x\nVerify: y\nConstraint: z\n", encoding="utf-8")
+            flag = repo / "var" / "git-commit-window.flag"
+            flag.parent.mkdir(parents=True, exist_ok=True)
+            flag.write_text(json.dumps({
+                "openedAt": datetime.now(timezone.utc).isoformat(), "ttlMinutes": 5, "by": "user",
+            }), encoding="utf-8")
+            r1 = gate.do_commit(repo, msg, ["owned.txt"])
+            r2 = gate.commit_selected(repo, msg, ["owned.txt"])
+            self.assertEqual((r1["ok"], r1["reason"]), (False, "user-commit-window-open"))
+            self.assertEqual((r2["ok"], r2["reason"]), (False, "user-commit-window-open"))
 
 
 if __name__ == "__main__":

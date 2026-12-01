@@ -23,6 +23,24 @@ harmony_pressure_report = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
 SPEC.loader.exec_module(harmony_pressure_report)
 
+# [WHY 2026-10-25] Perf: ~33 read-only breadcrumb tests each call
+# build_report(ROOT), a ~7.6s full Java-tree rescan (~250s total).
+# Memoize per root so the suite pays the scan once. Tests only read the
+# report dict (verified: no mutation of the returned dict in this file),
+# so a plain cached return is safe; add copy.deepcopy if that changes.
+_build_report_uncached = harmony_pressure_report.build_report
+_report_cache = {}
+
+
+def _build_report_cached(root):
+    key = str(root)
+    if key not in _report_cache:
+        _report_cache[key] = _build_report_uncached(root)
+    return _report_cache[key]
+
+
+harmony_pressure_report.build_report = _build_report_cached
+
 FROZEN_OWNER_PATHS = (
     "main/java/com/example/lms/config/LocalLlmProcessManager.java",
     "main/java/com/example/lms/llm/ModelRuntimeHealthTracker.java",

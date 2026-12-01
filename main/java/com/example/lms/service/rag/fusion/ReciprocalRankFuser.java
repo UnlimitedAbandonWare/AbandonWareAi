@@ -4,10 +4,12 @@ import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.rag.content.Content;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import org.springframework.stereotype.Component;
 
 @Component
@@ -34,12 +36,15 @@ public class ReciprocalRankFuser {
                 continue;
             }
             int rank = 0;
+            Set<String> seenInSource = new HashSet<>();
             for (Content content : source) {
                 if (content == null) {
                     continue;
                 }
                 rank++;
                 String key = keyOf(content);
+                // Preserve original ranks, with one vote per document per source.
+                if (!seenInSource.add(key)) continue;
                 firstSeen.putIfAbsent(key, content);
                 scores.merge(key, 1.0d / ((double) k + rank), Double::sum);
             }

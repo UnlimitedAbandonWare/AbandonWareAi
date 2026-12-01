@@ -56,6 +56,39 @@ class DisplayLensSettingsTest {
         }
         for(int invalid:new int[]{19,37})assertThrows(ResponseStatusException.class,()->LensDisplayPrefs.defaults(540).patch(mapper.readValue("{\"hintFontPx\":"+invalid+"}",LensDisplayPrefs.Patch.class)));
     }
+    @Test void patchIntegerFieldsRejectFractionAndStringInsteadOfCoercing() throws Exception {
+        for(String field:new String[]{"transcriptMaxLines","hintPageLines","hintTargetChars","historyMaxChars","historyMaxTokens"})
+            for(String raw:new String[]{"6.5","\"6\""})
+                assertThrows(Exception.class,()->mapper.readValue("{\""+field+"\":"+raw+"}",LensDisplayPrefs.Patch.class),field+"="+raw);
+        var applied=LensDisplayPrefs.defaults(540).patch(mapper.readValue(
+                "{\"transcriptMaxLines\":6,\"hintPageLines\":8,\"hintTargetChars\":300,\"historyMaxChars\":400,\"historyMaxTokens\":100}",LensDisplayPrefs.Patch.class));
+        assertEquals(6,applied.transcriptMaxLines());assertEquals(8,applied.hintPageLines());assertEquals(300,applied.hintTargetChars());
+        assertEquals(400,applied.historyMaxChars());assertEquals(100,applied.historyMaxTokens());
+    }
+    @Test void patchLongFieldsRejectFractionAndStringInsteadOfCoercing() throws Exception {
+        for(String field:new String[]{"transcriptTtlMs","hintTtlMs","autoPageMs","historyWindowMs","triggerQuietMs","cueCooldownMs","forceAfterMs"})
+            for(String raw:new String[]{"6000.5","\"6000\""})
+                assertThrows(Exception.class,()->mapper.readValue("{\""+field+"\":"+raw+"}",LensDisplayPrefs.Patch.class),field+"="+raw);
+        var applied=LensDisplayPrefs.defaults(540).patch(mapper.readValue(
+                "{\"transcriptTtlMs\":20000,\"hintTtlMs\":30000,\"autoPageMs\":0,\"historyWindowMs\":60000,\"triggerQuietMs\":2500,\"cueCooldownMs\":10000,\"forceAfterMs\":180000}",LensDisplayPrefs.Patch.class));
+        assertEquals(20000L,applied.transcriptTtlMs());assertEquals(30000L,applied.hintTtlMs());assertEquals(0L,applied.autoPageMs());
+        assertEquals(60000L,applied.historyWindowMs());assertEquals(2500L,applied.triggerQuietMs());
+        assertEquals(10000L,applied.cueCooldownMs());assertEquals(180000L,applied.forceAfterMs());
+    }
+    @Test void patchBooleanFieldsRejectNonBooleanInsteadOfCoercing() throws Exception {
+        for(String field:new String[]{"historyEnabled","topicResetEnabled"})
+            for(String raw:new String[]{"1","0","\"true\"","\"false\""})
+                assertThrows(Exception.class,()->mapper.readValue("{\""+field+"\":"+raw+"}",LensDisplayPrefs.Patch.class),field+"="+raw);
+        for(String field:new String[]{"modeEnabled","hintsEnabled","restoreDefaults"})
+            for(String raw:new String[]{"1","0","\"true\"","\"false\""})
+                assertThrows(Exception.class,()->mapper.readValue("{\"autoVoiceTrigger\":{\""+field+"\":"+raw+"}}",LensDisplayPrefs.Patch.class),field+"="+raw);
+        var applied=LensDisplayPrefs.defaults(540).patch(mapper.readValue(
+                "{\"historyEnabled\":false,\"topicResetEnabled\":false,\"autoVoiceTrigger\":{\"hintsEnabled\":false}}",LensDisplayPrefs.Patch.class));
+        assertFalse(applied.historyEnabled());assertFalse(applied.topicResetEnabled());
+        assertFalse(applied.autoVoiceTrigger().hintsEnabled());
+        var kept=applied.patch(mapper.readValue("{\"historyEnabled\":null,\"autoVoiceTrigger\":{\"hintsEnabled\":null}}",LensDisplayPrefs.Patch.class));
+        assertFalse(kept.historyEnabled());assertFalse(kept.autoVoiceTrigger().hintsEnabled());
+    }
     @Test void revisionConflictAndOwnerScopeAreEchoedWithoutGenerating() throws Exception {
         var sessions=new ConversateSessionService();var owners=mock(ClientOwnerKeyResolver.class);
         when(owners.ownerKey()).thenReturn("synthetic-a");var controller=new DisplayConversateController(sessions,owners,new InterviewDemoPublicAddress());
@@ -63,7 +96,8 @@ class DisplayLensSettingsTest {
         var http=new MockHttpServletRequest();http.setScheme("https");http.setServerName("example.test");http.setServerPort(443);http.addHeader("Origin","https://example.test");http.addHeader("X-Display-Client","1");
         String client="12345678123442348234123456789abc";
         try{
-            var connection=controller.phoneTest(new DisplayConversateController.Connection(null,0,client),http).getBody();
+            var prepared=controller.phoneTest(new DisplayConversateController.Connection(null,0,client),http).getBody();
+            var connection=controller.phoneTest(new DisplayConversateController.Connection(prepared.assistId(),prepared.epoch(),client,true,false),http).getBody();
             var json=mapper.valueToTree(Map.of("assistId",connection.assistId(),"epoch",connection.epoch(),"clientId",client,"display",Map.of("hintFontPx",36),"expectedSettingsVersion",0));
             var request=assertDoesNotThrow(()->mapper.treeToValue(json,DisplayConversateController.LensSettings.class));
             var applied=controller.lensSettings(request,http).getBody();
@@ -83,8 +117,10 @@ class DisplayLensSettingsTest {
             var owners=mock(ClientOwnerKeyResolver.class);when(owners.ownerKey()).thenReturn("synthetic-concurrent-owner");
             var first=fixture.display(database.history(),firstSessions,owners);var second=fixture.display(database.history(),secondSessions,owners);
             var http=fixture.displayRequest("test-1234567812345678");String client="12345678123442348234123456789abc";
-            var a=first.phoneTest(new DisplayConversateController.Connection(null,0,client),http).getBody();
-            var b=second.phoneTest(new DisplayConversateController.Connection(null,0,client),http).getBody();
+            var preparedA=first.phoneTest(new DisplayConversateController.Connection(null,0,client),http).getBody();
+            var preparedB=second.phoneTest(new DisplayConversateController.Connection(null,0,client),http).getBody();
+            var a=first.phoneTest(new DisplayConversateController.Connection(preparedA.assistId(),preparedA.epoch(),client,true,false),http).getBody();
+            var b=second.phoneTest(new DisplayConversateController.Connection(preparedB.assistId(),preparedB.epoch(),client,true,false),http).getBody();
             var start=new java.util.concurrent.CountDownLatch(1);var writers=java.util.concurrent.Executors.newFixedThreadPool(2);
             java.util.concurrent.Callable<Integer> writeA=()->{start.await();try{first.lensSettings(request(a,client,36,0),http);return 200;}catch(ResponseStatusException conflict){return conflict.getStatusCode().value();}};
             java.util.concurrent.Callable<Integer> writeB=()->{start.await();try{second.lensSettings(request(b,client,20,0),http);return 200;}catch(ResponseStatusException conflict){return conflict.getStatusCode().value();}};

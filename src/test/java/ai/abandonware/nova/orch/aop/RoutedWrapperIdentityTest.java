@@ -20,7 +20,9 @@ class RoutedWrapperIdentityTest {
             var cfg = FallbackAwareChatModelApiFirstRoutingTest.route("openai", stub);
             ChatModel selected = FallbackAwareChatModelApiFirstRoutingTest.select(
                     FallbackAwareChatModelApiFirstRoutingTest.aspect(Map.of("a", cfg), true));
-            assertInstanceOf(FallbackAwareChatModel.class, selected);
+            assertInstanceOf(NamedChatModel.class, selected);
+            assertInstanceOf(FallbackAwareChatModel.class,
+                    org.springframework.test.util.ReflectionTestUtils.getField(selected, "val$delegate"));
             assertIdentity(selected, cfg.getName(), "openai");
             assertEquals(0, stub.calls.get(), "construction must not generate");
         }

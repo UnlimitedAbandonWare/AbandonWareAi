@@ -98,6 +98,16 @@ public final class LlmErrorClassifier {
             if (isModelRequiredMsg(lowerAll)) {
                 return new Result("MODEL_REQUIRED", false, null, shortMsg(t == null ? null : t.getMessage()));
             }
+            // langchain4j 어댑터가 제공자 null-필드 응답을 IAE로 감싸는 경우: 간헐적
+            // 제공자 결함이므로 재시도 가능한 PROVIDER_MALFORMED로 분류한다.
+            for (Throwable x : chain) {
+                if (x instanceof IllegalArgumentException && isProviderNullFieldMsg(safeLower(x.getMessage()))) {
+                    return new Result("PROVIDER_MALFORMED", true, null, shortMsg(x.getMessage()));
+                }
+            }
+            if (isProviderNullFieldMsg(lowerAll)) {
+                return new Result("PROVIDER_MALFORMED", true, null, shortMsg(t == null ? null : t.getMessage()));
+            }
             if (lowerAll.contains("blank response") || lowerAll.contains("empty response")) {
                 return new Result("BLANK_RESPONSE", true, null, shortMsg(t == null ? null : t.getMessage()));
             }
@@ -149,6 +159,12 @@ public final class LlmErrorClassifier {
 
     private static String safeLower(String s) {
         return (s == null) ? "" : s.toLowerCase(Locale.ROOT);
+    }
+
+    private static boolean isProviderNullFieldMsg(String lowerMsg) {
+        return lowerMsg.contains("cannot be null")
+                && (lowerMsg.contains("text") || lowerMsg.contains("content") || lowerMsg.contains("message")
+                        || lowerMsg.contains("response") || lowerMsg.contains("tool"));
     }
 
     private static boolean isModelRequiredMsg(String lowerMsg) {

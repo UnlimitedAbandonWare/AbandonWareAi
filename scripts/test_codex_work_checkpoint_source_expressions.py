@@ -11,6 +11,185 @@ from scripts.test_codex_work_checkpoint import CP, decision
 class SourceExpressionCheckpointTest(unittest.TestCase):
     setting = "api" + "Key"
 
+    def test_guest_cookie_runtime_keyword_masks_only_its_ast_label(self):
+        name = "coo" + "kie"
+        for rhs in ("session_cookie", "srv.token(sess)", "None"):
+            source = "reply(body, " + name + "=" + rhs + ")"
+            for path in ("tools/guest-demo-probe/guest_demo_probe.py",
+                         "tools/guest-demo-probe/test_guest_demo_probe.py"):
+                with self.subTest(rhs=rhs, path=path):
+                    CP.secret_free(source.encode(), path)
+
+    def test_guest_cookie_keyword_literals_mimics_and_env_are_strict(self):
+        name = "coo" + "kie"
+        source = "reply(body, " + name + "=srv.token(sess))"
+        samples = [source.replace("srv.token(sess)", rhs) for rhs in
+                   ('"opaque-value"', 'srv.token("opaque-value")', "read_secret()",
+                    "os.getenv(name)", "os.environ.get(name)", "values[name]")]
+        samples += ["# " + source, repr(source), source + "\ninvalid syntax!",
+                    source + "; pass" + "word='opaque-value'",
+                    source + '\n"' + name + '=opaque-value"']
+        for sample in samples:
+            with self.subTest(length=len(sample)), self.assertRaisesRegex(
+                    CP.CheckpointError, "secret-pattern"):
+                CP.secret_free(sample.encode(), "tools/guest-demo-probe/test_guest_demo_probe.py")
+        for path in ("scripts/example.py", "docs/example.md", ""):
+            with self.subTest(path=path), self.assertRaisesRegex(CP.CheckpointError, "secret-pattern"):
+                CP.secret_free(source.encode(), path)
+
+    @staticmethod
+    def guest_hash_function():
+        return ('import hashlib\ndef _handle(value):\n'
+                '    if not value:\n        return "none"\n'
+                '    return "sha256:" + hashlib.sha256(value.encode("utf-8", "replace")).hexdigest()[:8]\n')
+
+    def test_guest_cookie_fingerprint_remains_conservatively_blocked(self):
+        name = "coo" + "kie"
+        source = self.guest_hash_function() + 'print(f"한글 ' + name + '={_handle(value)}")'
+        with self.assertRaisesRegex(CP.CheckpointError, "secret-pattern"):
+            CP.secret_free(source.encode(), "tools/guest-demo-probe/guest_demo_probe.py")
+        for altered in (source.replace("_handle(value)}", "value}"),
+                        source.replace('return "none"', 'return value'),
+                        source + '\n_handle = lambda value: value',
+                        source.replace("import hashlib", "hashlib = other"),
+                        source.replace('print(f"', 'print("'),
+                        source + '\nprint(f"' + name + '={value}")',
+                        source + '\n"' + name + '=opaque-value"',
+                        source + '\nprint(f"{call(\'' + name + '=opaque-value\')}")',
+                        source + '\ninvalid syntax!'):
+            with self.subTest(length=len(altered)), self.assertRaisesRegex(
+                    CP.CheckpointError, "secret-pattern"):
+                CP.secret_free(altered.encode(), "tools/guest-demo-probe/guest_demo_probe.py")
+
+    def test_guest_cookie_hash_context_keeps_adjacent_and_literal_rhs_strict(self):
+        name = "coo" + "kie"
+        prefix = self.guest_hash_function()
+        for statement in ('print(f"' + name + '={{_handle(value)}}")',
+                          'print(f"' + name + '={_handle(\'opaque-value\')}")',
+                          'print(f"' + name + '={_handle(value)} ' + name + '=opaque-value")',
+                          'print(f"' + name + '={_handle(value)} {call(\'' + name + '=opaque-value\')}")',
+                          'print(f"' + name + '={_handle(value)}"); api' + 'Key="opaque-value"'):
+            with self.subTest(length=len(statement)), self.assertRaisesRegex(
+                    CP.CheckpointError, "secret-pattern"):
+                CP.secret_free((prefix + statement).encode(), "tools/guest-demo-probe/guest_demo_probe.py")
+        source = prefix + 'print(f"' + name + '={_handle(value)}")'
+        with self.assertRaisesRegex(CP.CheckpointError, "secret-pattern"):
+            CP.secret_free(source.encode(), "scripts/example.py")
+
+    def test_guest_hash_decorators_and_other_name_bindings_are_strict(self):
+        name = "coo" + "kie"
+        emit = 'print(f"' + name + '={_handle(value)}")'
+        prefix = self.guest_hash_function()
+        samples = [prefix.replace('def _handle(value):',
+                                 '@lambda fn: (lambda value: "opaque-value")\ndef _handle(value):') + emit]
+        samples += [prefix + statement + '\n' + emit for statement in
+                    ('import alternate as hashlib', 'from alternate import hashlib',
+                     'from alternate import *', 'hashlib.sha256 = replacement',
+                     'hashlib.__dict__["sha256"] = replacement',
+                     'hashlib.__dict__.update(sha256=replacement)',
+                     'namespace = hashlib.__dict__; namespace["sha256"] = replacement',
+                     'm = hashlib; m.__dict__["sha256"] = replacement',
+                     'h = _handle; h.__globals__["_handle"] = lambda value: value',
+                     'import sys; m = sys.modules["hashlib"]; m.sha256 = replacement',
+                     'import sys; ns = sys.modules[__name__].__dict__; ns["_handle"] = lambda value: value',
+                     'use(_handle)',
+                     'class hashlib: pass', 'del _handle',
+                     'globals()["_handle"] = replacement')]
+        samples.append(prefix + 'def render(_handle):\n    ' + emit)
+        for source in samples:
+            with self.subTest(length=len(source)), self.assertRaisesRegex(CP.CheckpointError, "secret-pattern"):
+                CP.secret_free(source.encode(), "tools/guest-demo-probe/guest_demo_probe.py")
+
+    def test_python_typed_parameter_label_is_not_a_credential(self):
+        name = "to" + "ken"
+        for annotation in ("str", "bytes", "str | None", "None | bytes"):
+            for default in ("", " = None"):
+                source = "def f(한글: str, " + name + ": " + annotation + default + "):\n    pass\n"
+                with self.subTest(annotation=annotation, default=default):
+                    CP.secret_free(source.encode(), "tools/guest-demo-probe/test_guest_demo_probe.py")
+        CP.secret_free(("async def f(*, " + name + ": str | None = None): pass").encode(),
+                       "scripts/example.py")
+
+    def test_python_typed_parameter_unsafe_defaults_and_annotations_are_blocked(self):
+        name = "to" + "ken"
+        for annotation, default in (("str", ' = "opaque-credential-value"'),
+                                    ("str", " = os.getenv('OWNER')"),
+                                    ("str", " = read_value()"),
+                                    ('"str"', ""), ("typing.Optional[str]", ""),
+                                    ("Custom", "")):
+            source = "def f(" + name + ": " + annotation + default + "): pass"
+            with self.subTest(annotation=annotation, default=default), self.assertRaisesRegex(
+                    CP.CheckpointError, "secret-pattern"):
+                CP.secret_free(source.encode(), "scripts/example.py")
+
+    def test_python_typed_cookie_parameter_is_label_only(self):
+        name = "coo" + "kie"
+        source = "def f(*, " + name + ": str | None = None): pass"
+        CP.secret_free(source.encode(), "tools/guest-demo-probe/guest_demo_probe.py")
+        for altered in (source.replace("= None", "= 'opaque-credential-value'"),
+                        source.replace("= None", "= os.getenv('OWNER')"),
+                        "# " + source, repr(source), source + "\ninvalid syntax!",
+                        source + "; pass" + "word='opaque-credential-value'",
+                        source + "\npass" + "word='opaque-credential-value'"):
+            with self.subTest(length=len(altered)), self.assertRaisesRegex(CP.CheckpointError, "secret-pattern"):
+                CP.secret_free(altered.encode(), "tools/guest-demo-probe/guest_demo_probe.py")
+
+    def test_python_ast_positions_do_not_treat_string_controls_as_source_newlines(self):
+        name = "to" + "ken"
+        for character in ("\v", "\f", "\x85", "\u2028", "\u2029"):
+            source = ('x = "' + character + '      ' + name + '=opaque-credential-value"\n'
+                      + 'def f(' + name + ': str\n): pass\n')
+            with self.subTest(codepoint=ord(character)), self.assertRaisesRegex(
+                    CP.CheckpointError, "secret-pattern"):
+                CP.secret_free(source.encode(), "scripts/test_dynamic_rag_quant_audit.py")
+        for newline in ("\n", "\r\n", "\r"):
+            source = newline.join(('x = "한글"', 'def f(' + name + ': str): pass', ''))
+            CP.secret_free(source.encode(), "scripts/example.py")
+
+    def test_python_parameter_label_keeps_literals_mimics_and_parse_failure_strict(self):
+        name = "to" + "ken"
+        signature = "def f(" + name + ": str | None): pass"
+        other = "pass" + "word=" + repr("opaque-credential-value")
+        for source in ("# " + signature, repr(signature), signature + "\ninvalid syntax!",
+                       signature + "; " + other, signature + "\n" + other,
+                       signature + '\n"' + 'sk-' + 'x' * 24 + '"'):
+            with self.subTest(length=len(source)), self.assertRaisesRegex(CP.CheckpointError, "secret-pattern"):
+                CP.secret_free(source.encode(), "scripts/example.py")
+        for path in ("docs/example.md", "main/java/Example.java", "example.js"):
+            with self.assertRaisesRegex(CP.CheckpointError, "secret-pattern"):
+                CP.secret_free(signature.encode(), path)
+
+    def test_public_guest_cookie_name_masks_only_the_assignment_label(self):
+        label = "COO" + "KIE"
+        source = label + " = 'novaGuest'"
+        paths = ("tools/guest-demo-probe/guest_demo_probe.py",
+                 "tools/guest-demo-probe/test_guest_demo_probe.py")
+        for path in paths:
+            CP.secret_free(source.encode(), path)
+            CP.secret_free(("한글 = 1; " + source).encode(), path)
+            for altered in (source.replace("novaGuest", "opaque-credential-value"),
+                            "# " + source, repr(source), source + "\ninvalid syntax!",
+                            label + " = os.getenv('OWNER')", label + " = other = 'novaGuest'",
+                            label + " = 'nova' + 'Guest'",
+                            source + "; pass" + "word='opaque-credential-value'",
+                            source + "\npass" + "word='opaque-credential-value'"):
+                with self.subTest(path=path, length=len(altered)), self.assertRaisesRegex(
+                        CP.CheckpointError, "secret-pattern"):
+                    CP.secret_free(altered.encode(), path)
+        with self.assertRaisesRegex(CP.CheckpointError, "secret-pattern"):
+            CP.secret_free(source.encode(), "scripts/example.py")
+
+    def test_python_ast_label_default_mapping_and_invalid_utf8_are_strict(self):
+        name = "to" + "ken"
+        CP.secret_free(("def f(" + name + ": str, other=None): pass").encode(), "scripts/example.py")
+        CP.secret_free(("def f(other, /, *, " + name + ": bytes = None): pass").encode(), "scripts/example.py")
+        for source in ("def f(other=None, " + name + ": str='opaque-credential-value'): pass",
+                       "def f(*, " + name + ": str='opaque-credential-value'): pass"):
+            with self.assertRaisesRegex(CP.CheckpointError, "secret-pattern"):
+                CP.secret_free(source.encode(), "scripts/example.py")
+        with self.assertRaisesRegex(CP.CheckpointError, "secret-pattern"):
+            CP.secret_free(("def f(" + name + ": str): pass").encode() + b"\xff", "scripts/example.py")
+
     def test_nightly_invalid_private_key_fixture_is_exact_and_path_bounded(self):
         fixture = "'-----BEGIN " + "PRIVATE KEY-----\\nsynthetic'"
         path = "scripts/test_codex_nightly_review.py"

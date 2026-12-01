@@ -1,10 +1,15 @@
 """Real temporary Git repositories exercise scoped guards, never the live index."""
+import atexit
+import base64
 import hashlib
 import json
 import os
 from pathlib import Path
+import queue
+import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 
@@ -12,9 +17,137 @@ ROOT = Path(__file__).resolve().parents[1]
 CONTRACT = ROOT / "__patch_drop__/source_edit_lease_contract.ps1"
 SESSION = ROOT / "__patch_drop__/source_edit_session.ps1"
 
+# [WHY 2026-10-26] wave20: persistent powershell host. Measured n=114
+# `powershell -NoProfile -Command` spawns (~92.5s cumulative vs 78.7s
+# suite wall, avg ~810ms each) — process startup dominates, not script
+# work. One host per test serves each ps() call in a FRESH nested
+# runspace: streams 3-6 merge into stdout like a real -Command spawn's
+# console output, and per-call function overrides (Get-CimInstance/git)
+# reset with the runspace just as they do per process. Exit-code parity
+# with `powershell -Command`: only an explicit `exit` propagates a code
+# — native-call $LASTEXITCODE leftovers are ignored on success. The
+# generated call file ends with `$global:__awx_w20_ps_eos = $true`, so
+# eos=False in the result means `exit` fired (wave19 measured plain
+# $LASTEXITCODE only because its stubs always exited explicitly).
+# Same recipe as test_agent_scope_lease.py wave19 (commit f7bf0259);
+# product .ps1 files untouched.
+_HOST_PS1 = r"""
+$ErrorActionPreference = 'Continue'
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+    $rc = 1; $stdout = ''; $stderr = ''
+    try {
+        $req = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line)) | ConvertFrom-Json
+        $file = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($req.file))
+        [object[]]$argv = @($req.args | ForEach-Object { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($_)) })
+        $named = @{}
+        for ($i = 0; $i -lt $argv.Count; $i++) {
+            $tok = [string]$argv[$i]
+            if ($tok.StartsWith('-')) {
+                $key = $tok.Substring(1)
+                if ($i + 1 -lt $argv.Count -and -not ([string]$argv[$i + 1]).StartsWith('-')) { $named[$key] = [string]$argv[++$i] }
+                else { $named[$key] = $true }
+            }
+        }
+        $ps = [powershell]::Create()
+        try {
+            [void]$ps.AddScript('param($f, [hashtable]$h) $global:__awx_w20_ps_eos = $false; $o = & $f @h 3>&1 4>&1 5>&1 6>&1; [pscustomobject]@{ lines = @($o | ForEach-Object { [string]$_ }); code = $LASTEXITCODE; eos = [bool]$global:__awx_w20_ps_eos }').AddArgument($file).AddArgument($named)
+            $res = @($ps.Invoke())[0]
+            if ($null -ne $res) {
+                $stdout = [string]::Join("`n", @($res.lines))
+                if ($res.eos) { $rc = 0 }
+                elseif ($null -ne $res.code) { $rc = [int]$res.code }
+                else { $rc = 0 }
+            } elseif ($ps.HadErrors) { $rc = 1 } else { $rc = 0 }
+            if ($ps.Streams.Error.Count -gt 0) {
+                $stderr = [string]::Join("`n", @($ps.Streams.Error | ForEach-Object { [string]$_ }))
+            }
+        } finally { $ps.Dispose() }
+    } catch { $stderr = [string]$_; $rc = 1 }
+    [Console]::Out.WriteLine((@{ rc = $rc; stdout = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($stdout)); stderr = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($stderr)) } | ConvertTo-Json -Compress))
+    [Console]::Out.Flush()
+}
+"""
+
+
+# [WHY 2026-10-26] wave22: suite-wide host pool keyed by env snapshot.
+# wave20 kept one powershell host per test (measured n=47 spawns,
+# ~44.6s suite wall, ~810ms startup each). The host already serves
+# every ps() call in a FRESH nested runspace, so one shared host per
+# env keeps the identical stream/exit-code surface. Keying on the
+# whole env preserves the wave20 contract that each call runs with
+# the same env a -Command child would get: tests mutating self.env
+# (GIT_INDEX_FILE) get their own host. Pooled hosts outlive per-test
+# cleanup and stop via atexit; a wedged host is evicted and respawns.
+_PS_POOL = {}
+_PS_POOL_LOCK = threading.Lock()
+_PS_HOST_PS1 = None
+
+
+def _shared_host_ps1():
+    global _PS_HOST_PS1
+    if _PS_HOST_PS1 is None:
+        fd, path = tempfile.mkstemp(prefix="awx-w22-ps-host-", suffix=".ps1")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(_HOST_PS1)
+        _PS_HOST_PS1 = Path(path)
+    return _PS_HOST_PS1
+
+
+def _evict_ps_host(key, entry):
+    with _PS_POOL_LOCK:
+        if _PS_POOL.get(key) is entry:
+            del _PS_POOL[key]
+    try:
+        entry[0].kill()
+    except Exception:
+        pass
+
+
+def _stop_ps_pool():
+    for entry in list(_PS_POOL.values()):
+        proc = entry[0]
+        if proc.poll() is None:
+            try:
+                proc.stdin.close()
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+    if _PS_HOST_PS1 is not None:
+        try:
+            _PS_HOST_PS1.unlink()
+        except OSError:
+            pass
+
+
+atexit.register(_stop_ps_pool)
+
 
 def ps_quote(value):
     return "'" + str(value).replace("'", "''") + "'"
+
+
+# [WHY 2026-10-26] wave25: per-test `git init` spawn cost ~54ms x 47
+# (~2.5s suite wall) for an empty repo whose .git content is identical
+# every run — git-init writes no absolute paths into the skeleton. Init
+# once into a process-lifetime template and copytree it per test;
+# tests still see a real .git (index.lock/MERGE_HEAD/worktree fixtures
+# unchanged), only the spawn disappears.
+_GIT_TEMPLATE = None
+_GIT_TEMPLATE_LOCK = threading.Lock()
+
+
+def _empty_git_template():
+    global _GIT_TEMPLATE
+    with _GIT_TEMPLATE_LOCK:
+        if _GIT_TEMPLATE is None:
+            holder = tempfile.TemporaryDirectory(prefix="awx-git-tmpl-")
+            env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+            env.pop("GIT_INDEX_FILE", None)
+            subprocess.run(["git", "--no-optional-locks", "-C", holder.name, "init", "--quiet"],
+                           env=env, capture_output=True, check=True, timeout=20)
+            atexit.register(holder.cleanup)
+            _GIT_TEMPLATE = holder
+        return _GIT_TEMPLATE
 
 
 class ScopedBlockerTests(unittest.TestCase):
@@ -27,21 +160,106 @@ class ScopedBlockerTests(unittest.TestCase):
         # A Python child inherits PowerShell 7 module paths unchanged; let the
         # Windows PowerShell child construct its own compatible module path.
         self.env.pop("PSModulePath", None)
-        self.git("init", "--quiet")
+        shutil.copytree(Path(_empty_git_template().name) / ".git", self.root / ".git")
         (self.root / "__patch_drop__").mkdir()
         (self.root / "target.txt").write_text("user preimage\n")
         self.manifest = self.root / "targets.json"
         self.manifest.write_text(json.dumps({"targets": [{"path": "target.txt", "sha256": hashlib.sha256((self.root / "target.txt").read_bytes()).hexdigest()}]}))
+        # wave22: hosts live in the module pool keyed by env (see the
+        # wave22 note above _PS_POOL); these instance refs only mirror
+        # the entry this test used so borrower aliases still work.
+        self._ps_host = None
+        self._ps_lines = None
+        self._ps_calls = 0
+        self.addCleanup(self._stop_ps_host)
 
     def git(self, *args):
         return subprocess.run(["git", "--no-optional-locks", "-C", str(self.root), *args], env=self.env, capture_output=True, check=True, timeout=20)
 
+    def _drain_ps(self, proc, lines):
+        for line in proc.stdout:
+            lines.put(line)
+        lines.put(None)
+
+    def _stop_ps_host(self):
+        proc = self._ps_host
+        self._ps_host = None
+        self._ps_lines = None
+        if proc is None:
+            return
+        with _PS_POOL_LOCK:
+            pooled = any(entry[0] is proc for entry in _PS_POOL.values())
+        if pooled:
+            return  # pooled hosts stay alive for later tests
+        if proc.poll() is None:
+            try:
+                proc.stdin.close()
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+        for stream in (proc.stdin, proc.stdout):
+            try:
+                if stream and not stream.closed:
+                    stream.close()
+            except Exception:
+                pass
+
     def ps(self, code):
-        bootstrap = "$ErrorActionPreference='Stop'; Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Utility/Microsoft.PowerShell.Utility.psd1') -Force; "
+        # [WHY 2026-10-26] wave25: dropped the per-call Import-Module
+        # (measured ~19ms x ~130 calls ~= 2.5s). Each call already runs
+        # in a FRESH nested runspace, so -Force re-import never had an
+        # already-loaded module to force; inbox cmdlets (ConvertTo-Json
+        # & co.) autoload in the nested runspace even with PSModulePath
+        # popped — verified by staged suite run.
+        bootstrap = "$ErrorActionPreference='Stop'; "
         # Arrange the fixture's process inventory. Unrelated desktop Git readers
         # otherwise race this test; Git paths, locks and lease I/O remain real.
         bootstrap += "function Get-CimInstance { @() }; "
-        return subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", bootstrap + code], env=self.env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=35)
+        # The per-host lock serializes concurrent session threads through
+        # the single request/response pipe; lease semantics still come
+        # from disk state. Hosts are pooled by env snapshot (wave22).
+        key = frozenset(self.env.items())
+        with _PS_POOL_LOCK:
+            entry = _PS_POOL.get(key)
+            if entry is None or entry[0].poll() is not None:
+                proc = subprocess.Popen(
+                    ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(_shared_host_ps1())],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    text=True, encoding="utf-8", errors="replace", env=self.env)
+                lines = queue.Queue()
+                threading.Thread(target=self._drain_ps, args=(proc, lines), daemon=True).start()
+                entry = [proc, lines, threading.Lock()]
+                _PS_POOL[key] = entry
+        self._ps_host, self._ps_lines = entry[0], entry[1]
+        with entry[2]:
+            # The bootstrap+code body runs from a per-call .ps1 inside the
+            # host's fresh nested runspace — identical stream/exit-code
+            # surface as a `powershell -Command` spawn, minus the startup.
+            # utf-8-sig BOM lets Windows PowerShell read it as UTF-8. The
+            # trailing eos line proves the file completed (did not `exit`).
+            call = self.root / f"ps-call-{self._ps_calls}.ps1"
+            self._ps_calls += 1
+            call.write_text(bootstrap + code + "\n$global:__awx_w20_ps_eos = $true\n", encoding="utf-8-sig")
+            req = {"file": base64.b64encode(str(call).encode("utf-8")).decode(), "args": []}
+            line = base64.b64encode(json.dumps(req, ensure_ascii=True).encode("utf-8")).decode()
+            try:
+                self._ps_host.stdin.write(line + "\n")
+                self._ps_host.stdin.flush()
+                raw = self._ps_lines.get(timeout=35)
+            except (queue.Empty, BrokenPipeError, OSError):
+                _evict_ps_host(key, entry)
+                self._stop_ps_host()
+                raise subprocess.TimeoutExpired("powershell-host", 35)
+            if raw is None:
+                _evict_ps_host(key, entry)
+                self._stop_ps_host()
+                raise subprocess.TimeoutExpired("powershell-host", 35)
+        row = json.loads(raw)
+        return subprocess.CompletedProcess(
+            args=["powershell-host"],
+            returncode=int(row.get("rc", 1)),
+            stdout=base64.b64decode(row.get("stdout") or "").decode("utf-8", errors="replace"),
+            stderr=base64.b64decode(row.get("stderr") or "").decode("utf-8", errors="replace"))
 
     def contract(self, code):
         result = self.ps(f"$ErrorActionPreference='Stop'; . {ps_quote(CONTRACT)}; " + code)
@@ -308,14 +526,18 @@ class ScopedBlockerTests(unittest.TestCase):
 
     def test_codex_formatted_diff_inventory_is_read_only(self):
         command = 'git.exe -c diff.mnemonicPrefix=false -c diff.noprefix=false -c core.quotePath=false -c safe.bareRepository=explicit -c core.hooksPath=NUL -c core.fsmonitor=false diff --no-ext-diff --no-textconv --color=always --src-prefix=a/ --dst-prefix=b/ --find-renames --raw --no-abbrev --numstat -z'
-        row = self.contract(f'Test-AwxGitWriterApplies -CommandLine {ps_quote(command)} -ProjectRoot {ps_quote(self.root)} | ConvertTo-Json')
-        self.assertFalse(row)
-        for unsafe in (' --output=side-effect.txt', ' --ext-diff', ' --textconv'):
-            row = self.contract(f'Test-AwxGitWriterApplies -CommandLine {ps_quote(command + unsafe)} -ProjectRoot {ps_quote(self.root)} | ConvertTo-Json')
+        unsafes = (' --output=side-effect.txt', ' --ext-diff', ' --textconv')
+        disableds = ('0', '', 'off', 'no')
+        # [WHY 2026-10-25] wave12: all 8 Test-AwxGitWriterApplies checks share one
+        # pwsh spawn via this file's existing @(...) | ConvertTo-Json batch idiom
+        # (test_unknown_or_side_effecting_git_commands precedent); asserts same.
+        variants = [command] + [command + u for u in unsafes] + [command.replace('core.fsmonitor=false', 'core.fsmonitor=' + d) for d in disableds]
+        calls = ','.join(f'(Test-AwxGitWriterApplies -CommandLine {ps_quote(cmd)} -ProjectRoot {ps_quote(self.root)})' for cmd in variants)
+        rows = self.contract(f'@({calls}) | ConvertTo-Json')
+        self.assertFalse(rows[0])
+        for unsafe, row in zip(unsafes, rows[1:4]):
             self.assertTrue(row, unsafe)
-        for disabled in ('0', '', 'off', 'no'):
-            disabled_command = command.replace('core.fsmonitor=false', 'core.fsmonitor=' + disabled)
-            row = self.contract(f'Test-AwxGitWriterApplies -CommandLine {ps_quote(disabled_command)} -ProjectRoot {ps_quote(self.root)} | ConvertTo-Json')
+        for disabled, row in zip(disableds, rows[4:]):
             self.assertFalse(row, disabled)
 
     def test_unlocated_git_writer_allows_scoped_source_entrypoint(self):
@@ -371,16 +593,27 @@ class ScopedBlockerTests(unittest.TestCase):
 
     def test_index_write_holds_and_unproven_build_side_effects_hold(self):
         (self.root / ".git/index.lock").touch()
-        for operation in ("index-write", "build"):
+        # [WHY 2026-10-25] wave12: batch both decisions into one pwsh spawn via
+        # this file's own @(...) | ConvertTo-Json idiom (precedent at
+        # test_unknown_or_side_effecting_git_commands); asserts/subTests same.
+        operations = ("index-write", "build")
+        calls = ','.join(f'(Get-AwxScopedOperationDecision -Operation {op} -GitEvidence $e)' for op in operations)
+        rows = self.contract(f"$e=Get-AwxGitOperationEvidence -ProjectRoot {ps_quote(self.root)}; @({calls}) | ConvertTo-Json -Depth 6")
+        for operation, row in zip(operations, rows):
             with self.subTest(operation=operation):
-                row = self.contract(f"$e=Get-AwxGitOperationEvidence -ProjectRoot {ps_quote(self.root)}; Get-AwxScopedOperationDecision -Operation {operation} -GitEvidence $e | ConvertTo-Json -Depth 6")
                 self.assertFalse(row["allowed"])
                 self.assertFalse(row["repositoryWideHold"])
 
     def test_gpu_fault_blocks_only_dependent_operation(self):
-        for operation, required, expected in (("read-only", "$false", True), ("worktree-edit", "$false", True), ("runtime", "$true", False)):
+        # [WHY 2026-10-25] wave12: all three decisions in one pwsh spawn via the
+        # file's existing @(...) | ConvertTo-Json batch idiom; asserts same.
+        cases = (("read-only", "$false", True), ("worktree-edit", "$false", True), ("runtime", "$true", False))
+        calls = ','.join(
+            f'(Get-AwxScopedOperationDecision -Operation {op} -GitEvidence $e -TargetsVerified $true -SourceLeaseChecked $true -RequiresGpu:{req} -GpuAvailable $false)'
+            for op, req, _ in cases)
+        rows = self.contract(f"$e=[pscustomobject]@{{ok=$true;indexLockPresent=$false;activeOperation=$false;writerCount=0;writerCheckAvailable=$true}}; @({calls}) | ConvertTo-Json -Depth 6")
+        for (operation, required, expected), row in zip(cases, rows):
             with self.subTest(operation=operation):
-                row = self.contract(f"$e=[pscustomobject]@{{ok=$true;indexLockPresent=$false;activeOperation=$false;writerCount=0;writerCheckAvailable=$true}}; Get-AwxScopedOperationDecision -Operation {operation} -GitEvidence $e -TargetsVerified $true -SourceLeaseChecked $true -RequiresGpu:{required} -GpuAvailable $false | ConvertTo-Json -Depth 6")
                 self.assertEqual(row["allowed"], expected)
 
     def test_fingerprint_ignores_clock_but_changes_with_source_or_resource(self):
@@ -455,16 +688,25 @@ class ScopedBlockerTests(unittest.TestCase):
         self.assertEqual(self.contract(f'@({calls}) | ConvertTo-Json'), [True] * len(commands))
 
     def test_reader_evidence_keeps_index_writes_held_and_mixed_writer_blocks(self):
-        prefix = "function Get-CimInstance { [pscustomobject]@{CommandLine='git.exe status --short'} }; "
-        code = f"$e=Get-AwxGitOperationEvidence -ProjectRoot {ps_quote(self.root)}; @{{evidence=$e;edit=(Get-AwxScopedOperationDecision -Operation worktree-edit -GitEvidence $e -TargetsVerified $true -SourceLeaseChecked $true);index=(Get-AwxScopedOperationDecision -Operation index-write -GitEvidence $e)}} | ConvertTo-Json -Depth 7"
-        row = self.contract(prefix + code)
+        # [WHY 2026-10-25] wave12: reader-only and mixed evidence rows in one
+        # pwsh spawn (Get-CimInstance mock redefined between the two probes);
+        # asserts unchanged.
+        code = f"$e=Get-AwxGitOperationEvidence -ProjectRoot {ps_quote(self.root)}; @{{evidence=$e;edit=(Get-AwxScopedOperationDecision -Operation worktree-edit -GitEvidence $e -TargetsVerified $true -SourceLeaseChecked $true);index=(Get-AwxScopedOperationDecision -Operation index-write -GitEvidence $e)}}"
+        local_writer = ps_quote(f'git.exe -C "{self.root}" checkout topic')
+        merged = (
+            "function Get-CimInstance { [pscustomobject]@{CommandLine='git.exe status --short'} }; "
+            f"$r1 = & {{ {code} }}; "
+            f"function Get-CimInstance {{ [pscustomobject]@{{CommandLine='git.exe status --short'}}; [pscustomobject]@{{CommandLine={local_writer}}} }}; "
+            f"$r2 = & {{ {code} }}; "
+            "@($r1, $r2) | ConvertTo-Json -Depth 7"
+        )
+        rows = self.contract(merged)
+        row = rows[0]
         self.assertEqual(row['evidence']['writerCount'], 0)
         self.assertEqual(row['evidence']['worktreeReadOnlyCount'], 1)
         self.assertTrue(row['edit']['allowed'])
         self.assertFalse(row['index']['allowed'], 'status may still refresh the index')
-        local_writer = ps_quote(f'git.exe -C "{self.root}" checkout topic')
-        mixed = f"function Get-CimInstance {{ [pscustomobject]@{{CommandLine='git.exe status --short'}}; [pscustomobject]@{{CommandLine={local_writer}}} }}; "
-        row = self.contract(mixed + code)
+        row = rows[1]
         self.assertEqual(row['evidence']['writerCount'], 1)
         self.assertFalse(row['edit']['allowed'])
 
@@ -538,9 +780,15 @@ class ScopedBlockerTests(unittest.TestCase):
         self.assertEqual(Path(row['indexLockPath']), Path(index + '.lock'))
 
     def test_index_affecting_apply_options_are_not_worktree_only(self):
-        for flag in ('--index', '--cached', '--3way', '--intent-to-add', '-3', '-N'):
+        # [WHY 2026-10-25] wave12: six flag decisions in one pwsh spawn via the
+        # file's @(...) | ConvertTo-Json batch idiom; per-flag subTests kept.
+        flags = ('--index', '--cached', '--3way', '--intent-to-add', '-3', '-N')
+        calls = ','.join(
+            f'(Get-AwxScopedOperationDecision -Operation worktree-edit -GitEvidence $e -TargetsVerified $true -SourceLeaseChecked $true -GitApplyArguments @({ps_quote(flag)}))'
+            for flag in flags)
+        rows = self.contract(f"$e=[pscustomobject]@{{ok=$true;indexLockPresent=$false;activeOperation=$false;writerCount=0;writerCheckAvailable=$true}}; @({calls}) | ConvertTo-Json -Depth 6")
+        for flag, row in zip(flags, rows):
             with self.subTest(flag=flag):
-                row = self.contract(f"$e=[pscustomobject]@{{ok=$true;indexLockPresent=$false;activeOperation=$false;writerCount=0;writerCheckAvailable=$true}}; Get-AwxScopedOperationDecision -Operation worktree-edit -GitEvidence $e -TargetsVerified $true -SourceLeaseChecked $true -GitApplyArguments @({ps_quote(flag)}) | ConvertTo-Json")
                 self.assertFalse(row['allowed'])
                 self.assertEqual(row['firstBlockingRule'], 'index-mutating-apply-option')
 

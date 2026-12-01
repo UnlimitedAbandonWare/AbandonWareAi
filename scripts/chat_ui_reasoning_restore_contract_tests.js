@@ -19,7 +19,7 @@ function reasoningHarness() {
     isAssistantStreamStopped: bubble => bubble?.stopped === true,
     recordChatTransitionDebug() {}, clearAssistantPendingPlaceholder() {},
     appendTextWithBreaks(bubble, text) { bubble.textContent += text; },
-    refreshEvidenceRailFromAnswerText() {}, state: {}, dom: {},
+    refreshEvidenceRailFromAnswerText() {}, scrollChatToBottom() {}, state: {}, dom: {},
   });
   const declarations = source.split('\n').filter(line =>
     /^(?:const|let) (?:assistantReasoningPattern|suppressAssistantReasoning|assistantReasoningStates)\b/.test(line));
@@ -128,6 +128,8 @@ function hydrationHarness() {
     state: { currentSessionId: 42 }, dom: { chatMessages: { children: messages } },
     // This harness observes transcript restoration; trace/receipt views have their own tests.
     window: {}, markControlHydrationReady() {}, chatTraceRequestUrl: url => url,
+    stripAssistantReasoningBlocks: reasoningHarness().context.stripAssistantReasoningBlocks,
+
     turnTracesByTurnId: () => new Map(), renderExecutionModeReceipt() {},
     sessionIdFromPayload: p => p.sessionId, restoreCurrentSessionId: () => 42,
     normalizeSessionIdValue: n => n, beginChatTransitionDebugTurn() {},
@@ -144,7 +146,7 @@ function hydrationHarness() {
     isHttp403: error => error?.status === 403,
   });
   vm.runInContext('let restoredSessionHydrated = false; let restoredSessionHydrationGeneration = 0;\n' +
-    activeFunction('hydrateRestoredSessionTranscript'), context);
+    activeFunction('restoredMessageRenderState') + '\n' + activeFunction('hydrateRestoredSessionTranscript'), context);
   return { context, messages, calls: () => calls, hydrate: () => context.hydrateRestoredSessionTranscript(),
     run: text => vm.runInContext(text, context) };
 }

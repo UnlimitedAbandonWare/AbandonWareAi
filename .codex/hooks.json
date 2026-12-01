@@ -20,7 +20,7 @@
             "type": "command",
             "command": "sh -c 'd=\"$PWD\"; n=0; i=0; found=\"\"; while [ \"$i\" -lt 32 ]; do if [ -e \"$d/.git\" ] && [ -f \"$d/AGENTS.md\" ] && [ -f \"$d/settings.gradle.kts\" ] && [ -f \"$d/build.gradle.kts\" ] && [ -f \"$d/.codex/hooks/source_edit_triage.sh\" ]; then n=$((n+1)); found=\"$d/.codex/hooks/source_edit_triage.sh\"; fi; [ \"$d\" = \"/\" ] && break; d=$(dirname \"$d\"); i=$((i+1)); done; if [ \"$n\" -eq 1 ]; then exec sh \"$found\"; fi; if [ \"$n\" -gt 1 ]; then echo source-edit-preflight-root-ambiguous >&2; else echo source-edit-preflight-root-unresolved >&2; fi; exit 2' ",
             "commandWindows": "powershell -NoProfile -ExecutionPolicy Bypass -File .codex\\hooks\\source_edit_root_hook.ps1",
-            "timeout": 2,
+            "timeout": 10,
             "statusMessage": "Checking source-edit preflight",
             "additionalContextLimit": 512
           }
@@ -33,8 +33,8 @@
         "hooks": [
           {
             "type": "command",
-            "commandWindows": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/devin_pre_edit_guard.ps1",
-            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/devin_pre_edit_guard.ps1",
+            "commandWindows": "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\devin_pre_edit_guard.ps1",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\devin_pre_edit_guard.ps1",
             "timeout": 15,
             "statusMessage": "Checking source-edit lease conflicts"
           }
@@ -45,8 +45,8 @@
         "hooks": [
           {
             "type": "command",
-            "commandWindows": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/agent_work_guard.ps1",
-            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/agent_work_guard.ps1",
+            "commandWindows": "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\agent_work_guard.ps1",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\agent_work_guard.ps1",
             "timeout": 12,
             "statusMessage": "Checking path/retry work guard"
           }
@@ -59,8 +59,8 @@
         "hooks": [
           {
             "type": "command",
-            "commandWindows": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/agent_work_guard.ps1",
-            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/agent_work_guard.ps1",
+            "commandWindows": "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\agent_work_guard.ps1",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\agent_work_guard.ps1",
             "timeout": 12,
             "statusMessage": "Recording path/retry work guard"
           }
@@ -68,6 +68,17 @@
       }
     ],
     "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "commandWindows": "python -B scripts/selfimprove/run.py end-hook --hook-stop",
+            "command": "python -B scripts/selfimprove/run.py end-hook --hook-stop",
+            "timeout": 10,
+            "statusMessage": "Collecting redacted session failure evidence"
+          }
+        ]
+      },
       {
         "hooks": [
           {

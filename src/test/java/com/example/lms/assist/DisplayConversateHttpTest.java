@@ -28,7 +28,133 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class DisplayConversateHttpTest {
-    @Test void sameOwnerReplacementSuspendsFocusWhileDifferentOwnerDetachesAndOldProducerIsFenced() throws Exception {
+    @Test void oldStartCannotResumeAfterSameClientReclaims() throws Exception { pendingAudioCannotSurviveSameClientReclaim("audio/start"); }
+    @Test void oldChunkCannotCountAfterSameClientReclaims() throws Exception { pendingAudioCannotSurviveSameClientReclaim("audio/chunk"); }
+    @Test void oldBatchCannotAcknowledgeAfterSameClientReclaims() throws Exception { pendingAudioCannotSurviveSameClientReclaim("audio/chunk-batch"); }
+
+    private void pendingAudioCannotSurviveSameClientReclaim(String route) throws Exception {
+        var controller=context.getBean(DisplayConversateController.class);var sessions=context.getBean(ConversateSessionService.class);
+        Object previousAsr=org.springframework.test.util.ReflectionTestUtils.getField(controller,"asr");
+        Object previousEnabled=org.springframework.test.util.ReflectionTestUtils.getField(controller,"phoneTestEnabled");
+        var entered=new java.util.concurrent.CountDownLatch(1);var release=new java.util.concurrent.CountDownLatch(1);
+        var workers=java.util.concurrent.Executors.newSingleThreadExecutor();
+        java.util.concurrent.Future<HttpResponse<String>> pending=null;
+        org.springframework.test.util.ReflectionTestUtils.setField(controller,"phoneTestEnabled",true);
+        try {
+            String channel="test-"+String.format("%016x",Integer.toUnsignedLong(route.hashCode()));
+            var c=new Client(channel);var claim=c.connection(null,0);claim.put("activate",true);
+            var firstResponse=c.post("phone-test",claim);assertEquals(200,firstResponse.statusCode());
+            var first=JSON.readTree(firstResponse.body());String id=first.path("assistId").asText();long epoch=first.path("epoch").asLong();
+            var bindings=(Map<?,?>)org.springframework.test.util.ReflectionTestUtils.getField(controller,"bindings");
+            Object binding=bindings.values().stream().filter(b->id.equals(org.springframework.test.util.ReflectionTestUtils.getField(b,"id"))).findFirst().orElseThrow();
+            String owner=(String)org.springframework.test.util.ReflectionTestUtils.getField(binding,"owner");
+            var oldSnapshot=sessions.status(owner,id);var fake=mock(ConversateAsrBridge.class);
+            when(fake.available()).thenReturn(true);when(fake.renewAfterMs()).thenReturn(540000L);
+            when(fake.displayDiagnostics(any())).thenReturn(Map.of());when(fake.displayUsage()).thenReturn(Map.of());
+            if(route.equals("audio/start"))when(fake.start(eq(owner),eq(id),eq(epoch),nullable(ConversateCloudStt.StreamPolicy.class))).thenAnswer(call->{entered.countDown();assertTrue(release.await(3,java.util.concurrent.TimeUnit.SECONDS));return Map.of();});
+            else when(fake.chunk(eq(owner),eq(id),eq(epoch),eq(0L),anyString())).thenAnswer(call->{entered.countDown();assertTrue(release.await(3,java.util.concurrent.TimeUnit.SECONDS));return oldSnapshot;});
+            org.springframework.test.util.ReflectionTestUtils.setField(controller,"asr",fake);
+            var old=c.connection(id,epoch);String pcm=Base64.getEncoder().encodeToString(new byte[640]);
+            if(route.equals("audio/chunk")){old.put("sequence",0);old.put("pcm",pcm);}
+            if(route.equals("audio/chunk-batch"))old.put("frames",List.of(Map.of("sequence",0,"pcm",pcm),Map.of("sequence",1,"pcm",pcm)));
+            pending=workers.submit(()->c.post(route,old));assertTrue(entered.await(2,java.util.concurrent.TimeUnit.SECONDS));
+            var other=c.connection(id,epoch);other.put("clientId",UUID.randomUUID().toString().replace("-",""));other.put("activate",true);
+            var otherResponse=c.post("phone-test",other);assertEquals(200,otherResponse.statusCode());
+            long otherEpoch=JSON.readTree(otherResponse.body()).path("epoch").asLong();assertTrue(otherEpoch>epoch);
+            var again=c.connection(id,epoch);again.put("activate",true);
+            var latestResponse=c.post("phone-test",again);assertEquals(200,latestResponse.statusCode());
+            long latestEpoch=JSON.readTree(latestResponse.body()).path("epoch").asLong();assertTrue(latestEpoch>otherEpoch);
+            sessions.displayTest(owner,id,latestEpoch,"CURRENT_PRODUCER");
+            assertEquals(200,c.post("poll",c.connection(id,latestEpoch)).statusCode());
+            var relay=(DisplayRelay)org.springframework.test.util.ReflectionTestUtils.getField(controller,"relay");
+            String subscriber="e".repeat(32);var relayBefore=relay.poll(channel,subscriber);var producer=relay.active(channel);
+            var beforeCounters=new HashMap<String,Object>();
+            for(String field:List.of("lastAudioSequence","lastAudioEpoch","lastAudioAt","lastStartAt"))beforeCounters.put(field,org.springframework.test.util.ReflectionTestUtils.getField(binding,field));
+            assertEquals(409,c.post("audio/stop",c.connection(id,epoch)).statusCode());
+            var oldAck=c.connection(id,epoch);oldAck.put("version",0);oldAck.put("phase","caption_rendered");assertEquals(409,c.post("ack",oldAck).statusCode());
+            long bytes=((Number)org.springframework.test.util.ReflectionTestUtils.getField(binding,"audioBytes")).longValue();
+            long starts=((Number)org.springframework.test.util.ReflectionTestUtils.getField(binding,"audioStarts")).longValue();int beforeCalls=calls.get();
+            release.countDown();var late=pending.get(4,java.util.concurrent.TimeUnit.SECONDS);
+            var relayAfter=relay.poll(channel,subscriber);
+            assertAll(()->assertEquals(409,late.statusCode(),"an old completion must fail the current epoch guard"),()->assertTrue(late.body().contains("stale_epoch")),
+                ()->assertEquals(bytes,((Number)org.springframework.test.util.ReflectionTestUtils.getField(binding,"audioBytes")).longValue()),
+                ()->assertEquals(starts,((Number)org.springframework.test.util.ReflectionTestUtils.getField(binding,"audioStarts")).longValue()),
+                ()->assertEquals(latestEpoch,sessions.status(owner,id).epoch()),()->assertEquals("CURRENT_PRODUCER",sessions.status(owner,id).caption().text()),
+                ()->assertEquals(producer,relay.active(channel)),()->assertEquals(relayBefore.generation(),relayAfter.generation()),
+                ()->assertEquals(relayBefore.eventId(),relayAfter.eventId()),()->assertEquals(relayBefore.caption(),relayAfter.caption()),()->assertEquals(beforeCalls,calls.get()));
+            for(var counter:beforeCounters.entrySet())assertEquals(counter.getValue(),org.springframework.test.util.ReflectionTestUtils.getField(binding,counter.getKey()),counter.getKey());
+            if(!route.equals("audio/start"))verify(fake,never()).chunk(eq(owner),eq(id),eq(epoch),eq(1L),anyString());
+        } finally {
+            release.countDown();
+            try {if(pending!=null&&!pending.isDone())try{pending.get(5,java.util.concurrent.TimeUnit.SECONDS);}catch(Exception cleanup){pending.cancel(true);}
+                workers.shutdownNow();assertTrue(workers.awaitTermination(2,java.util.concurrent.TimeUnit.SECONDS));
+            } finally {org.springframework.test.util.ReflectionTestUtils.setField(controller,"asr",previousAsr);org.springframework.test.util.ReflectionTestUtils.setField(controller,"phoneTestEnabled",previousEnabled);}
+        }
+    }
+
+    @BeforeEach void isolateRelayFixture(){
+        var controller=context.getBean(DisplayConversateController.class);
+        var relay=org.springframework.test.util.ReflectionTestUtils.getField(controller,"relay");
+        synchronized(controller){
+            synchronized(relay){((Map<?,?>)org.springframework.test.util.ReflectionTestUtils.getField(relay,"channels")).clear();}
+            // Each method has its own request budget; production limits remain unchanged.
+            var global=org.springframework.test.util.ReflectionTestUtils.getField(controller,"global");
+            Arrays.fill((int[])org.springframework.test.util.ReflectionTestUtils.getField(global,"counts"),0);
+        }
+    }
+@Test void onlyExplicitSameOwnerStartReclaimsAndAutomaticNullAssistRetryNeverSteals() throws Exception {
+    var controller=context.getBean(DisplayConversateController.class);
+    var previous=org.springframework.test.util.ReflectionTestUtils.getField(controller,"phoneTestEnabled");
+    org.springframework.test.util.ReflectionTestUtils.setField(controller,"phoneTestEnabled",true);
+    try {
+        var c=new Client("test-ca11ca11abcd9876");
+        var hello=c.connection(null,0);hello.put("activate",false);
+        var idleResponse=c.post("phone-test",hello);assertEquals(200,idleResponse.statusCode());
+        var idle=JSON.readTree(idleResponse.body());
+        assertNotEquals("THIS DEVICE",idle.at("/testStatus/relay/eventOwner").asText());
+        assertTrue(idle.at("/testStatus/canClaimProducer").asBoolean());
+        assertFalse(idle.path("autoVoiceSettings").isNull());
+        var unclaimed=c.connection(idle.path("assistId").asText(),idle.path("epoch").asLong());
+        assertEquals(403,c.post("audio/start",unclaimed).statusCode());
+        hello.put("activate",true);
+        var first=JSON.readTree(c.post("phone-test",hello).body());
+        var old=c.connection(first.path("assistId").asText(),first.path("epoch").asLong());
+        assertEquals(200,c.post("audio/start",old).statusCode());
+        var otherChannel=new Client("test-ca11ca11abcd9877");
+        for(var storedCookie:c.cookies.getCookieStore().getCookies())otherChannel.cookies.getCookieStore().add(URI.create(base),storedCookie);
+        var readOnly=otherChannel.connection(first.path("assistId").asText(),first.path("epoch").asLong());readOnly.put("activate",false);
+        assertEquals(200,otherChannel.post("phone-test",readOnly).statusCode());
+        assertEquals("THIS DEVICE",JSON.readTree(c.post("poll",old).body()).at("/testStatus/relay/eventOwner").asText(),"read-only preparation cannot move the active producer channel");
+        String fresh=UUID.randomUUID().toString().replace("-","");
+        var automatic=new HashMap<String,Object>(old);automatic.put("clientId",fresh);automatic.put("activate",false);
+        var observed=JSON.readTree(c.post("phone-test",automatic).body());
+        assertEquals(first.path("epoch"),observed.path("epoch"));
+        assertEquals("OTHER CLIENT",observed.at("/testStatus/relay/eventOwner").asText());
+        assertTrue(observed.at("/testStatus/canClaimProducer").asBoolean());
+        automatic.put("activate",true);
+        var claimedResponse=c.post("phone-test",automatic);assertEquals(200,claimedResponse.statusCode());
+        var claimed=JSON.readTree(claimedResponse.body());
+        assertEquals(first.path("assistId"),claimed.path("assistId"));
+        assertTrue(claimed.path("epoch").asLong()>first.path("epoch").asLong());
+        assertEquals("THIS DEVICE",claimed.at("/testStatus/relay/eventOwner").asText());
+        assertEquals(403,c.post("audio/stop",old).statusCode());
+        var lateRetry=c.connection(null,0);lateRetry.put("activate",false);
+        var late=JSON.readTree(c.post("phone-test",lateRetry).body());
+        assertEquals(claimed.path("epoch"),late.path("epoch"));
+        assertEquals("OTHER CLIENT",late.at("/testStatus/relay/eventOwner").asText());
+        var current=c.connection(claimed.path("assistId").asText(),claimed.path("epoch").asLong());current.put("clientId",fresh);
+        assertEquals("THIS DEVICE",JSON.readTree(c.post("poll",current).body()).at("/testStatus/relay/eventOwner").asText());
+        var foreign=new Client("test-ca11ca11abcd9876");var denied=foreign.connection(null,0);denied.put("activate",true);
+        assertEquals(403,foreign.post("phone-test",denied).statusCode());
+        denied.put("activate",false);
+        var foreignObserved=JSON.readTree(foreign.post("phone-test",denied).body());
+        assertFalse(foreignObserved.at("/testStatus/canClaimProducer").asBoolean());
+        assertEquals("OTHER CLIENT",foreignObserved.at("/testStatus/relay/eventOwner").asText());
+        assertEquals(claimed.path("epoch"),JSON.readTree(c.post("poll",current).body()).path("epoch"));
+    } finally {org.springframework.test.util.ReflectionTestUtils.setField(controller,"phoneTestEnabled",previous);}
+}
+
+    @Test void sameOwnerReplacementSuspendsFocusWhileDifferentOwnerClaimIsRejectedAndOldProducerIsFenced() throws Exception {
         var controller=context.getBean(DisplayConversateController.class);var sessions=context.getBean(ConversateSessionService.class);
         Object priorFocus=org.springframework.test.util.ReflectionTestUtils.getField(sessions,"novaFocus");var focus=mock(NovaFocusService.class);
         org.springframework.test.util.ReflectionTestUtils.setField(sessions,"novaFocus",focus);
@@ -48,10 +174,93 @@ class DisplayConversateHttpTest {
             var reclaimed=sessions.status(owner,oldId);assertTrue(reclaimed.epoch()>first.path("epoch").asLong());assertEquals("WAITING",reclaimed.audio().state());
             assertEquals("RUNNING",sessions.status(owner,replacement.assistId()).state());assertEquals(0,context.getBean(ConversateAsrBridge.class).activeCount());
             var foreign=new Client("test-1029384756abcdef");var takeover=foreign.connection(null,0);takeover.put("activate",true);
-            assertEquals(200,foreign.post("phone-test",takeover).statusCode());
-            verify(focus).detach(replacement.assistId(),"producer_changed");
+            assertEquals(403,foreign.post("phone-test",takeover).statusCode());
+            verify(focus,never()).detach(replacement.assistId(),"producer_changed");
         }finally{org.springframework.test.util.ReflectionTestUtils.setField(sessions,"novaFocus",priorFocus);org.springframework.test.util.ReflectionTestUtils.setField(controller,"phoneTestEnabled",false);}
     }
+@Test void pendingOldFinishCannotPublishAfterManualProducerClaim() throws Exception {
+    pendingOldFinishCannotPublishAfterClaim(false);
+}
+
+@Test void pendingOldFinishCannotFollowMutableBindingIntoReplacementSession() throws Exception {
+    pendingOldFinishCannotPublishAfterClaim(true);
+}
+
+private void pendingOldFinishCannotPublishAfterClaim(boolean replacementSession) throws Exception {
+    var controller=context.getBean(DisplayConversateController.class);
+    var sessions=context.getBean(ConversateSessionService.class);
+    Object previousAsr=org.springframework.test.util.ReflectionTestUtils.getField(controller,"asr");
+    Object previousEnabled=org.springframework.test.util.ReflectionTestUtils.getField(controller,"phoneTestEnabled");
+    var entered=new java.util.concurrent.CountDownLatch(1);var release=new java.util.concurrent.CountDownLatch(1);
+    var workers=java.util.concurrent.Executors.newSingleThreadExecutor(r->{var t=new Thread(r,"late-finish-http-test");t.setDaemon(true);return t;});
+    java.util.concurrent.Future<HttpResponse<String>> pending=null;
+    org.springframework.test.util.ReflectionTestUtils.setField(controller,"phoneTestEnabled",true);
+    try {
+        String channel=replacementSession?"test-f1a15e0000000002":"test-f1a15e0000000001";
+        var c=new Client(channel);var hello=c.connection(null,0);hello.put("activate",true);
+        var firstResponse=c.post("phone-test",hello);assertEquals(200,firstResponse.statusCode());
+        var first=JSON.readTree(firstResponse.body());String id=first.path("assistId").asText();long epoch=first.path("epoch").asLong();
+        var bindings=(Map<?,?>)org.springframework.test.util.ReflectionTestUtils.getField(controller,"bindings");
+        Object binding=bindings.values().stream().filter(b->id.equals(org.springframework.test.util.ReflectionTestUtils.getField(b,"id"))).findFirst().orElseThrow();
+        String owner=(String)org.springframework.test.util.ReflectionTestUtils.getField(binding,"owner");
+        var oldSnapshot=sessions.displayTest(owner,id,epoch,"OLD_PENDING_FINISH");
+        var fake=mock(ConversateAsrBridge.class);
+        when(fake.available()).thenReturn(true);when(fake.renewAfterMs()).thenReturn(540000L);
+        when(fake.displayDiagnostics(any())).thenReturn(Map.of());when(fake.displayUsage()).thenReturn(Map.of());
+        when(fake.finish(eq(owner),eq(id),eq(epoch))).thenAnswer(call->{
+            entered.countDown();assertTrue(release.await(3,java.util.concurrent.TimeUnit.SECONDS),"test releases the pending provider finish");return oldSnapshot;
+        });
+        org.springframework.test.util.ReflectionTestUtils.setField(controller,"asr",fake);
+        var oldStop=c.connection(id,epoch);oldStop.put("finish",true);
+        pending=workers.submit(()->c.post("audio/stop",oldStop));
+        assertTrue(entered.await(2,java.util.concurrent.TimeUnit.SECONDS),"old producer passed the first guard and entered finish");
+
+        String currentId=id;
+        if(replacementSession){
+            // Existing HTTP handover fixture uses this same bounded replacement seam.
+            var replacement=sessions.startPublicDisplay(owner);currentId=replacement.assistId();
+            synchronized(controller){org.springframework.test.util.ReflectionTestUtils.setField(binding,"id",currentId);}
+        }
+        String freshClient=UUID.randomUUID().toString().replace("-","");
+        var claim=c.connection(currentId,epoch);claim.put("clientId",freshClient);claim.put("activate",true);
+        var claimResponse=c.post("phone-test",claim);assertEquals(200,claimResponse.statusCode());
+        var claimed=JSON.readTree(claimResponse.body());long currentEpoch=claimed.path("epoch").asLong();
+        assertEquals(currentId,claimed.path("assistId").asText());
+        if(!replacementSession)assertTrue(currentEpoch>epoch);
+        sessions.displayTest(owner,currentId,currentEpoch,"CURRENT_PRODUCER");
+        var current=c.connection(currentId,currentEpoch);current.put("clientId",freshClient);
+        assertEquals(200,c.post("poll",current).statusCode());
+        var relay=(DisplayRelay)org.springframework.test.util.ReflectionTestUtils.getField(controller,"relay");
+        String subscriber="d".repeat(32);var before=relay.poll(channel,subscriber);
+        assertNotNull(before.caption());assertEquals("CURRENT_PRODUCER",before.caption().text());
+        var active=relay.active(channel);assertEquals(freshClient,active.client());assertEquals(currentId,active.assistId());
+        int beforeCalls=calls.get();
+
+        release.countDown();var late=pending.get(4,java.util.concurrent.TimeUnit.SECONDS);
+        var after=relay.poll(channel,subscriber); // Direct poll does not refresh content from Session.
+        assertAll(
+            ()->assertEquals(replacementSession?404:403,late.statusCode(),"late finish must revalidate binding and producer"),
+            ()->assertEquals(active,relay.active(channel)),
+            ()->assertEquals(before.generation(),after.generation()),
+            ()->assertEquals(before.eventId(),after.eventId(),"late finish must not publish under the current producer"),
+            ()->assertEquals(before.caption(),after.caption()),
+            ()->assertEquals("CURRENT_PRODUCER",sessions.status(owner,active.assistId()).caption().text()),
+            ()->assertEquals(currentEpoch,sessions.status(owner,active.assistId()).epoch()),
+            ()->assertEquals(beforeCalls,calls.get(),"the fixture does not generate model answers")
+        );
+        verify(fake,times(1)).finish(owner,id,epoch);
+    } finally {
+        release.countDown();
+        try{
+            if(pending!=null&&!pending.isDone())try{pending.get(5,java.util.concurrent.TimeUnit.SECONDS);}catch(Exception cleanup){pending.cancel(true);}
+            workers.shutdownNow();assertTrue(workers.awaitTermination(2,java.util.concurrent.TimeUnit.SECONDS));
+        }finally{
+            org.springframework.test.util.ReflectionTestUtils.setField(controller,"asr",previousAsr);
+            org.springframework.test.util.ReflectionTestUtils.setField(controller,"phoneTestEnabled",previousEnabled);
+        }
+    }
+}
+
     static ServletWebServerApplicationContext context;static String base;static final ObjectMapper JSON=new ObjectMapper();static final AtomicInteger calls=new AtomicInteger();static final java.util.concurrent.atomic.AtomicBoolean asrFails=new java.util.concurrent.atomic.AtomicBoolean();
     static final String SYNTHETIC_FINAL="지금 회의에서는 RAG 검색 품질과 안경 렌즈에 보이는 전사 줄 수를 어떻게 조정할지 이야기하고 있습니다. 방금 나온 질문과 다음 결정 사항, 그리고 렌즈에 표시할 문장을 빠짐없이 정리해 주시면 감사하겠습니다.";
     @BeforeAll static void boot(){
@@ -121,7 +330,7 @@ class DisplayConversateHttpTest {
         assertEquals(401,client.http.send(socket,HttpResponse.BodyHandlers.discarding()).statusCode());
         assertEquals(before+2,LegacyProbe.calls.get());assertTrue(client.bootstrap().path("ready").asBoolean());
     }
-    @Test void autoVoiceSettingsStayProducerPrivateAndChatGreetingDoesNotPrepareCapture() throws Exception {
+    @Test void autoVoiceSettingsStayOwnerPrivateAndChatGreetingDoesNotPrepareCapture() throws Exception {
         var controller=context.getBean(DisplayConversateController.class);
         org.springframework.test.util.ReflectionTestUtils.setField(controller,"phoneTestEnabled",true);
         try{
@@ -142,8 +351,8 @@ class DisplayConversateHttpTest {
             connection=phone.connection(applied.path("assistId").asText(),applied.path("epoch").asLong());
             var subscriber=new HashMap<>(connection);subscriber.put("clientId","e".repeat(32));
             var subscriberView=JSON.readTree(phone.post("poll",subscriber).body());
-            assertTrue(subscriberView.path("autoVoiceSettings").isNull());
-            assertFalse(subscriberView.toString().contains(registered));
+            assertEquals(registered,subscriberView.at("/autoVoiceSettings/phrases/0/text").asText());
+            assertEquals("OTHER CLIENT",subscriberView.at("/testStatus/relay/eventOwner").asText());
             assertEquals(404,new Client("test-8080aaaabbbbcccc").post("poll",connection).statusCode());
             var linked=JSON.readTree(phone.post("lens/link",connection).body());
             var lens=new Client();var lensResponse=lens.post("lens/text",Map.of("token",linked.path("token").asText()));
@@ -330,7 +539,7 @@ class DisplayConversateHttpTest {
         var controller=context.getBean(DisplayConversateController.class);var phone=new Client();JsonNode view=null;
         org.springframework.test.util.ReflectionTestUtils.setField(controller,"phoneTestEnabled",true);
         try {
-            var response=phone.post("phone-test",phone.connection(null,0));assertEquals(200,response.statusCode());view=JSON.readTree(response.body());
+            var explicit=phone.connection(null,0);explicit.put("activate",true);var response=phone.post("phone-test",explicit);assertEquals(200,response.statusCode());view=JSON.readTree(response.body());
             assertEquals("STANDALONE",view.path("role").asText());assertFalse(view.path("linked").asBoolean());assertFalse(view.path("hintsEnabled").asBoolean());
             var body=phone.connection(view.path("assistId").asText(),view.path("epoch").asLong());
             assertEquals(403,phone.raw("phone-test",body,"https://foreign.invalid",true).statusCode());
@@ -359,7 +568,7 @@ class DisplayConversateHttpTest {
         var globalWindow=org.springframework.test.util.ReflectionTestUtils.getField(controller,"global");
         org.springframework.test.util.ReflectionTestUtils.setField(globalWindow,"started",System.currentTimeMillis()-120_000L);
         try {
-            var view=JSON.readTree(phone.post("phone-test",phone.connection(null,0)).body());
+            var explicit=phone.connection(null,0);explicit.put("activate",true);var view=JSON.readTree(phone.post("phone-test",explicit).body());
             var body=phone.connection(view.path("assistId").asText(),view.path("epoch").asLong());body.put("text","합성 배경");
             int before=calls.get();var loaded=phone.post("context",body);assertEquals(200,loaded.statusCode());
             assertEquals(5,JSON.readTree(loaded.body()).path("testStatus").path("backgroundChars").asInt());assertEquals(before,calls.get());
@@ -393,11 +602,15 @@ class DisplayConversateHttpTest {
             assertEquals(200,automation.post("relay/test",test).statusCode());
             assertEquals("FOLD TEST #001",JSON.readTree(lens.post("relay/poll",lc).body()).path("caption").path("text").asText());
             assertEquals("THIS DEVICE",JSON.readTree(a.post("poll",ac).body()).at("/testStatus/relay/eventOwner").asText());
-            var b=new Client();var bc=b.connection(null,0);bc.put("activate",true);var bv=JSON.readTree(b.post("phone-test",bc).body());
-            assertEquals(403,a.post("relay/test",send).statusCode());assertEquals(403,a.post("audio/start",ac).statusCode());assertEquals(403,a.post("audio/stop",ac).statusCode());
-            assertEquals("OTHER CLIENT",JSON.readTree(a.post("poll",ac).body()).at("/testStatus/relay/eventOwner").asText());
-            var newer=b.connection(bv.path("assistId").asText(),bv.path("epoch").asLong());newer.put("number",3);newer.put("fromFold",false);
-            assertEquals(200,b.post("relay/test",newer).statusCode());
+            var b=new Client();var bc=b.connection(null,0);bc.put("activate",true);assertEquals(403,b.post("phone-test",bc).statusCode());
+            assertEquals(200,a.post("relay/test",send).statusCode());
+            var started=a.post("audio/start",ac);assertEquals(200,started.statusCode());
+            ac.put("epoch",JSON.readTree(started.body()).path("epoch").asLong());
+            var stopped=a.post("audio/stop",ac);assertEquals(200,stopped.statusCode());
+            ac.put("epoch",JSON.readTree(stopped.body()).path("epoch").asLong());
+            assertEquals("THIS DEVICE",JSON.readTree(a.post("poll",ac).body()).at("/testStatus/relay/eventOwner").asText());
+            var newer=new HashMap<>(ac);newer.put("number",3);newer.put("fromFold",false);
+            assertEquals(200,a.post("relay/test",newer).statusCode());
             var last=JSON.readTree(lens.post("relay/poll",lc).body());assertEquals("DISPLAY TEST #003",last.path("caption").path("text").asText());assertTrue(last.path("eventId").asLong()>first.path("eventId").asLong());
         }finally{org.springframework.test.util.ReflectionTestUtils.setField(controller,"phoneTestEnabled",false);}
     }
@@ -419,6 +632,44 @@ class DisplayConversateHttpTest {
             var started=c.post("audio/start",start);assertEquals(200,started.statusCode());start.remove("continuation");start.put("epoch",JSON.readTree(started.body()).path("epoch").asLong());
             assertEquals(403,c.post("audio/stop",old).statusCode());
             assertEquals("READY",JSON.readTree(c.post("poll",start).body()).path("audioState").asText());assertEquals(200,c.post("audio/stop",start).statusCode());
+        }finally{org.springframework.test.util.ReflectionTestUtils.setField(controller,"phoneTestEnabled",false);}
+    }
+    @Test void relaySettingsRejectsNullOrMissingSegmentSeconds() throws Exception {
+        var controller=context.getBean(DisplayConversateController.class);org.springframework.test.util.ReflectionTestUtils.setField(controller,"phoneTestEnabled",true);
+        try{
+            var c=new Client("test-e5e610c7b1e70000");var hello=c.connection(null,0);hello.put("activate",true);
+            var view=JSON.readTree(c.post("phone-test",hello).body());
+            var settings=c.connection(view.path("assistId").asText(),view.path("epoch").asLong());settings.put("enabled",true);
+            settings.put("segmentSeconds",10);var ok=c.post("relay/settings",settings);assertEquals(200,ok.statusCode());
+            assertEquals(10,JSON.readTree(ok.body()).at("/testStatus/relay/segmentSeconds").asInt());
+            var explicitNull=new HashMap<>(settings);explicitNull.put("segmentSeconds",null);
+            assertEquals(400,c.post("relay/settings",explicitNull).statusCode());
+            var missing=new HashMap<>(settings);missing.remove("segmentSeconds");
+            assertEquals(400,c.post("relay/settings",missing).statusCode());
+            var still=JSON.readTree(c.post("poll",c.connection(view.path("assistId").asText(),view.path("epoch").asLong())).body());
+            assertEquals(10,still.at("/testStatus/relay/segmentSeconds").asInt());
+            var reapply=new HashMap<>(settings);reapply.put("segmentSeconds",10);
+            assertEquals(200,c.post("relay/settings",reapply).statusCode());
+        }finally{org.springframework.test.util.ReflectionTestUtils.setField(controller,"phoneTestEnabled",false);}
+    }
+    @Test void relaySettingsRejectsNullOrMissingEnabled() throws Exception {
+        var controller=context.getBean(DisplayConversateController.class);org.springframework.test.util.ReflectionTestUtils.setField(controller,"phoneTestEnabled",true);
+        try{
+            var c=new Client("test-e5e610c7b1e70001");var hello=c.connection(null,0);hello.put("activate",true);
+            var view=JSON.readTree(c.post("phone-test",hello).body());
+            var settings=c.connection(view.path("assistId").asText(),view.path("epoch").asLong());settings.put("enabled",true);
+            settings.put("segmentSeconds",10);assertEquals(200,c.post("relay/settings",settings).statusCode());
+            var poll=c.connection(view.path("assistId").asText(),view.path("epoch").asLong());
+            assertTrue(JSON.readTree(c.post("poll",poll).body()).at("/testStatus/relay/enabled").asBoolean());
+            var explicitNull=new HashMap<>(settings);explicitNull.put("enabled",null);
+            assertEquals(400,c.post("relay/settings",explicitNull).statusCode());
+            var missing=new HashMap<>(settings);missing.remove("enabled");
+            assertEquals(400,c.post("relay/settings",missing).statusCode());
+            var still=JSON.readTree(c.post("poll",poll).body());
+            assertTrue(still.at("/testStatus/relay/enabled").asBoolean());
+            var disable=new HashMap<>(settings);disable.put("enabled",false);disable.put("segmentSeconds",10);
+            assertEquals(200,c.post("relay/settings",disable).statusCode());
+            assertFalse(JSON.readTree(c.post("poll",poll).body()).at("/testStatus/relay/enabled").asBoolean());
         }finally{org.springframework.test.util.ReflectionTestUtils.setField(controller,"phoneTestEnabled",false);}
     }
     @Test void sameOwnerReloadRetainsCaptionAndImmediatelyContinuesWithNewProducer() throws Exception {
@@ -611,4 +862,19 @@ class DisplayConversateHttpTest {
         @org.springframework.web.bind.annotation.RequestMapping({"/api/chat/sync","/api/chat/history","/ws/chat"})
         String legacy(){calls.incrementAndGet();return "synthetic-legacy-response";}
     }
+    @Test void focusSettingsRequestRetainsPartialJsonAndOldTypedConstructorWireShape() throws Exception{
+        var request=JSON.readValue("{\"assistId\":\"synthetic-assist\",\"epoch\":1,\"clientId\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"settingsVersion\":3,\"settings\":{\"answerLengthChars\":480,\"enabled\":false}}",
+            DisplayConversateController.FocusSettings.class);
+        assertNull(request.settings());assertEquals(480,request.rawSettings().path("answerLengthChars").intValue());
+        assertFalse(request.rawSettings().path("enabled").booleanValue());assertFalse(request.rawSettings().has("wakeWord"));
+        var original=NovaFocusSettings.defaults();
+        var typed=new DisplayConversateController.FocusSettings("synthetic-assist",1,"a".repeat(32),3,original);
+        var wire=JSON.valueToTree(typed);
+        assertFalse(wire.has("rawSettings"));assertEquals(JSON.valueToTree(original),wire.get("settings"));
+        var restored=JSON.treeToValue(wire,DisplayConversateController.FocusSettings.class);
+        assertEquals(wire.get("settings"),restored.rawSettings());
+        var nullSettings=JSON.readValue("{\"settings\":null}",DisplayConversateController.FocusSettings.class);
+        assertTrue(nullSettings.rawSettings().isNull());
+    }
+
 }

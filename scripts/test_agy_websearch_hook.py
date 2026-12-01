@@ -242,7 +242,8 @@ class InstallerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             home = make_home(td)
             out = run_installer(home, "--check")
-            self.assertEqual(0, out.returncode)
+            # read_url 미구성 홈이면 READ_URL FAIL 이라 exit 1 (W2 verdict).
+            self.assertEqual(1, out.returncode)
             text = out.stdout.decode("utf-8")
             self.assertIn("RULE OFF", text)
             self.assertIn("HOOK OFF", text)
@@ -385,6 +386,121 @@ class UawProfileTests(unittest.TestCase):
             self.assertNotIn(UAW_HOOK_NAME, merged)
             # --apply --profile uaw 는 base를 보장하므로 base 키는 남는다
             self.assertIn("awx-websearch-default", merged)
+
+
+class ReadUrlRepairTests(unittest.TestCase):
+    """--repair-read-url: 웹 읽기 자동 승인 계층(settings allow +
+    config.json internetAccessPolicy/shared grant)만 점검·복구."""
+
+    def _config(self, home: Path) -> Path:
+        return home / ".gemini" / "config" / "config.json"
+
+    def _settings(self, home: Path) -> Path:
+        return home / ".gemini" / "antigravity-cli" / "settings.json"
+
+    def test_18_repair_empty_home_creates_minimal(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            out = run_installer(home, "--repair-read-url")
+            self.assertEqual(0, out.returncode, out.stderr.decode("utf-8", "replace"))
+            settings = json.loads(self._settings(home).read_text(encoding="utf-8"))
+            self.assertIn(ALLOW_ENTRY, settings["permissions"]["allow"])
+            cfg = json.loads(self._config(home).read_text(encoding="utf-8"))
+            us = cfg["userSettings"]
+            self.assertEqual("AGENT_SETTING_POLICY_ALLOW",
+                             us["internetAccessPolicy"])
+            self.assertIn(ALLOW_ENTRY,
+                          us["globalPermissionGrants"]["allow"])
+            self.assertIn("READURL ON", out.stdout.decode("utf-8"))
+
+    def test_19_repair_merges_and_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = make_home(td)
+            cfg = self._config(home)
+            cfg.write_text(json.dumps({
+                "userSettings": {
+                    "internetAccessPolicy": "AGENT_SETTING_POLICY_ASK",
+                    "globalPermissionGrants": {"allow": ["command(git apply)"]},
+                    "themeMode": "THEME_MODE_DARK",
+                },
+                "other": {"keep": True},
+            }, indent=2), encoding="utf-8")
+            self.assertEqual(0, run_installer(home, "--repair-read-url").returncode)
+            first = {p: sha256(p) for p in (self._settings(home), cfg)}
+            # ASK -> ALLOW 전환, 외부 grant·키 보존
+            us = json.loads(cfg.read_text(encoding="utf-8"))["userSettings"]
+            self.assertEqual("AGENT_SETTING_POLICY_ALLOW",
+                             us["internetAccessPolicy"])
+            self.assertIn("command(git apply)",
+                          us["globalPermissionGrants"]["allow"])
+            self.assertIn(ALLOW_ENTRY, us["globalPermissionGrants"]["allow"])
+            self.assertEqual("THEME_MODE_DARK", us["themeMode"])
+            self.assertTrue(json.loads(cfg.read_text(encoding="utf-8"))
+                            ["other"]["keep"])
+            # settings.json 에는 중복 없이 한 번만 들어간다
+            st = self._settings(home).read_text(encoding="utf-8")
+            self.assertEqual(1, st.count(ALLOW_ENTRY))
+            # 재실행 = 바이트 불변
+            self.assertEqual(0, run_installer(home, "--repair-read-url").returncode)
+            self.assertEqual(first[self._settings(home)],
+                             sha256(self._settings(home)))
+            self.assertEqual(first[cfg], sha256(cfg))
+
+    def test_20_repair_deny_is_conflict_not_override(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = make_home(td)
+            cfg = self._config(home)
+            cfg.write_text(json.dumps({
+                "userSettings": {
+                    "internetAccessPolicy": "AGENT_SETTING_POLICY_DENY",
+                }}, indent=2), encoding="utf-8")
+            before = sha256(cfg)
+            out = run_installer(home, "--repair-read-url")
+            self.assertEqual(1, out.returncode)
+            self.assertIn("CONFLICT", out.stdout.decode("utf-8"))
+            self.assertEqual(before, sha256(cfg))
+
+    def test_21_repair_malformed_config_safe_fail(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = make_home(td)
+            cfg = self._config(home)
+            cfg.write_text("{not json", encoding="utf-8")
+            before = sha256(cfg)
+            out = run_installer(home, "--repair-read-url")
+            self.assertEqual(2, out.returncode)
+            self.assertIn("unparsable", out.stdout.decode("utf-8"))
+            self.assertEqual(before, sha256(cfg))
+            # settings.json 쪽은 정상 복구된다 (계층 독립)
+            st = self._settings(home).read_text(encoding="utf-8")
+            self.assertIn(ALLOW_ENTRY, st)
+
+    def test_22_repair_malformed_settings_safe_fail(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = make_home(td)
+            settings = self._settings(home)
+            settings.write_text("{not json", encoding="utf-8")
+            before = sha256(settings)
+            out = run_installer(home, "--repair-read-url")
+            self.assertEqual(2, out.returncode)
+            self.assertIn("unparsable", out.stdout.decode("utf-8"))
+            self.assertEqual(before, sha256(settings))
+            # config.json 쪽은 정상 복구된다
+            us = json.loads(self._config(home).read_text(encoding="utf-8"))[
+                "userSettings"]
+            self.assertEqual("AGENT_SETTING_POLICY_ALLOW",
+                             us["internetAccessPolicy"])
+
+    def test_23_apply_uninstall_shared_config_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = make_home(td)
+            cfg = self._config(home)
+            self.assertFalse(cfg.exists())
+            self.assertEqual(0, run_installer(home, "--apply").returncode)
+            self.assertTrue(cfg.exists())
+            out = run_installer(home, "--uninstall")
+            self.assertEqual(0, out.returncode,
+                             out.stderr.decode("utf-8", "replace"))
+            self.assertFalse(cfg.exists())
 
 
 if __name__ == "__main__":

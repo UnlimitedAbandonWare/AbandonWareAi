@@ -1,12 +1,7 @@
 ---
 name: demo1-triad-deliberation
-description: >-
-  Use for non-trivial demo-1 decisions, ambiguous failures, API/spec drift,
-  Ray-Ban Display/RAG/LLM tradeoffs, or when the user asks for
-  positive/negative/neutral cross-check. Runs affirmative, adversarial, and
-  calm judge passes with optional web fact-check, then returns a verdict-first
-  answer. Not for trivial wording edits, token-save stops, single-seam patches
-  that are already clear, or when the user forbids deliberation.
+description: "Use for non-trivial demo-1 decisions, ambiguous failures, or API/spec drift cross-checks · 삼중 심의 — general deliberation; approval-quiz gate = demo1-vibe-selfask-judge-auto, Codex self-ask subagents = demo1-codex-selfask-triad"
+# Use for non-trivial demo-1 decisions, ambiguous failures, or API/spec drift cross-checks.
 ---
 
 # Demo1 Triad Deliberation
@@ -108,3 +103,9 @@ tools\agents\cross-check.cmd <scope-path> [--cli agy] [--model m] [--test-log f]
 ## Related
 - User alias Skill: `positive-negative-neutral-judge` (same deliberation contract for Devin Desktop).
 
+
+## 병합 노트 (2026-10-11)
+
+`positive-negative-neutral-judge`는 이 스킬로 redirect 병합 — 출력 계약: 최종 판정 최상단 → 근거, 과장·비유·창발 아이디어 금지.
+
+다음: demo1-vibe-selfask-judge-auto, demo1-triangulating-counter-evidence

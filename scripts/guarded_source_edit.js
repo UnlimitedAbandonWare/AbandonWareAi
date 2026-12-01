@@ -144,7 +144,8 @@ async function guardedSourceEdit(tools, options) {
       chunks.push(r.output || '');
       parts.push(r.output || '');
     }
-    return {...r, output: parts.join('\n')};
+    // Output chunks can split a JSON line; do not insert bytes into the stream.
+    return {...r, output: parts.join('')};
   }
   async function resumeGate(expectedInputDigest) {
     const checked = await completed('resume-check', receipt, expectedInputDigest);
@@ -180,7 +181,7 @@ async function guardedSourceEdit(tools, options) {
       result.failureLine = failureLine(chunks.join(''));
       return result;
     }
-    const row = chunks.join('\n').split(/\r?\n/).find(line => line.startsWith('{') && line.includes('awx.source-edit-acquired.v1'));
+    const row = chunks.join('').split(/\r?\n/).find(line => line.startsWith('{') && line.includes('awx.source-edit-acquired.v1'));
     receipt = row ? JSON.parse(row) : null;
     if (!receipt || receipt.acquired !== true || receipt.topic !== options.topic
       || !/^[a-f0-9]{32}$/.test(receipt.leaseId)
@@ -244,9 +245,32 @@ async function guardedSourceEdit(tools, options) {
     result.editCalls++;
     renewalPaused = false;
     scheduleRenewal();
-    const edited = await tools.apply_patch(options.patch);
-    if (edited?.isError || (edited?.exit_code != null && edited.exit_code !== 0))
-      throw new Error('edit-tool-failed');
+    // [WHY 2026-10-25] A bare 'edit-tool-failed' hid denied vs failed vs
+    // transport-unknown and dropped the tool's detail text; record outcome +
+    // exit code on result and attach it to the thrown error for caller/finally.
+    try {
+      const edited = await tools.apply_patch(options.patch);
+      result.editExitCode = Number.isInteger(edited?.exit_code) ? edited.exit_code : null;
+      const denied = edited?.status === 'denied';
+      if (denied || edited?.isError || (edited?.exit_code != null && edited.exit_code !== 0)) {
+        result.editOutcome = denied ? 'denied' : 'failed';
+        const detail = [edited?.message, edited?.output,
+          ...(Array.isArray(edited?.content) ? edited.content
+            .filter(item => item?.type === 'text').map(item => item.text) : [])]
+          .filter(value => typeof value === 'string' && value).join('\n');
+        throw new Error(detail || 'edit-tool-failed', {cause: edited});
+      }
+      // A resolved call is the edit API's success acknowledgement; it may be {}.
+      result.editOutcome = 'success';
+    } catch (error) {
+      // A thrown transport/tool error does not prove whether the edit happened.
+      result.editOutcome ||= 'unknown';
+      result.editExitCode ??= null;
+      result.reason = 'edit-tool-' + result.editOutcome;
+      const failure = error instanceof Error ? error : new Error(String(error), {cause: error});
+      failure.editResult = result; // finally also records the release outcome.
+      throw failure;
+    }
     result.editCompleted = true;
     if (renewalInFlight) await renewalInFlight;
     if (!writable()) return result;

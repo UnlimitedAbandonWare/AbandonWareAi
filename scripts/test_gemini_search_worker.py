@@ -16,6 +16,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 from scripts import gemini_search_worker as w  # noqa: E402
+from scripts import gemini_spend_ledger as real_ledger  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 FAKE_KEY = "AIza" + "SyTESTKEYdeadbeef0000000000000000"  # 가짜 키 — 출력 금지 대상(형태 분할: 스캐너 오탐 아닌 키-모양 리터럴 차단 대응)
@@ -65,6 +66,14 @@ class GeminiSearchWorkerTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="gsw-test-"))
         self.state = self.tmp / "state"
+        # 단위 테스트가 실제 원장(var/api-spend)을 오염시키지 않도록 스텁.
+        self._ledger_stub = SimpleNamespace(
+            tokens_from_usage=real_ledger.tokens_from_usage,
+            append_record=lambda *a, **kw: None)
+        self._ledger_patch = mock.patch.dict(
+            sys.modules, {"gemini_spend_ledger": self._ledger_stub})
+        self._ledger_patch.start()
+        self.addCleanup(self._ledger_patch.stop)
 
     def _search(self, fake, args=None):
         args = args or _args()
@@ -226,6 +235,56 @@ class GeminiSearchWorkerTest(unittest.TestCase):
         self.assertEqual(lines[0]["briefId"], "b-9")
         self.assertEqual(lines[0]["verdict"], "GROUNDED_OK")
         self.assertLessEqual(len(lines[0]["q"]), 80)
+
+    def test_14_card_usage_includes_thoughts(self):
+        # dot 05:28: 카드 usage에 thoughtsTokenCount가 실려야 한다.
+        payload = _grounded()
+        payload["usageMetadata"] = {"promptTokenCount": 98,
+                                    "candidatesTokenCount": 1,
+                                    "thoughtsTokenCount": 567,
+                                    "totalTokenCount": 666}
+        card, _, _ = self._search(CountingHttp([(200, payload)]))
+        self.assertEqual(card["usage"]["thoughtsTokenCount"], 567)
+        self.assertEqual(card["usage"]["totalTokenCount"], 666)
+
+    def test_15_spend_log_passes_full_usage(self):
+        # spend_log → append_record: thoughts·toolUse·잔차까지 전달돼야 한다.
+        calls = []
+        fake_ledger = SimpleNamespace(
+            tokens_from_usage=real_ledger.tokens_from_usage,
+            append_record=lambda root, **kw: calls.append(kw) or None)
+        usage = {"promptTokenCount": 98, "candidatesTokenCount": 1,
+                 "thoughtsTokenCount": 567, "totalTokenCount": 666}
+        with mock.patch.dict(sys.modules,
+                             {"gemini_spend_ledger": fake_ledger}), \
+                mock.patch.object(sys, "stderr", io.StringIO()):
+            w.spend_log(_args(), "gemini-3.8-flash", "miss", 200, "",
+                        usage, "GROUNDED_OK")
+        self.assertEqual(len(calls), 1)
+        kw = calls[0]
+        self.assertEqual(kw["input_tokens"], 98)
+        self.assertEqual(kw["output_tokens"], 568)
+        self.assertEqual(kw["extra"]["thoughts_tokens"], 567)
+        self.assertEqual(kw["extra"]["total_tokens"], 666)
+        self.assertNotIn("usageResidual", kw["extra"])
+
+    def test_16_spend_log_tool_use_and_residual(self):
+        calls = []
+        fake_ledger = SimpleNamespace(
+            tokens_from_usage=real_ledger.tokens_from_usage,
+            append_record=lambda root, **kw: calls.append(kw) or None)
+        usage = {"promptTokenCount": 100, "toolUsePromptTokenCount": 50,
+                 "candidatesTokenCount": 10, "unknownFutureCount": 35,
+                 "totalTokenCount": 200}
+        with mock.patch.dict(sys.modules,
+                             {"gemini_spend_ledger": fake_ledger}), \
+                mock.patch.object(sys, "stderr", io.StringIO()):
+            w.spend_log(_args(), "gemini-3.8-flash", "miss", 200, "",
+                        usage, "GROUNDED_OK")
+        kw = calls[0]
+        self.assertEqual(kw["input_tokens"], 150)
+        self.assertEqual(kw["output_tokens"], 50)   # 10 + residual 40
+        self.assertEqual(kw["extra"]["usageResidual"], 40)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=576, initial-scale=1.0, user-scalable=no">
+<meta name="referrer" content="no-referrer">
+<meta name="description" content="AWX Even Realities G2 quiet text lens preview — 576x288 px per eye, mono green 16 levels">
+<meta name="theme-color" content="#000000">
+<title>AWX G2 — Even Realities G2</title>
+<style>
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: #000000; color: #00ff00;
+  font-family: "Malgun Gothic", Consolas, monospace; }
+body { display: flex; flex-direction: column; min-height: 100vh; }
+.eyes { display: flex; gap: 12px; padding: 10px; flex: 0 0 auto; }
+.eye { width: 576px; }
+.eye header { font-size: 12px; color: #008800; letter-spacing: 0.2em; padding: 2px 4px; }
+.eye pre { margin: 0; width: 576px; height: 288px; overflow: hidden;
+  border: 1px solid #00ff00; padding: 8px;
+  font-size: 16px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere;
+  color: #00ff00; background: #000000; }
+.hud { padding: 8px 10px; font-size: 14px; color: #008800; }
+.hud:empty, [hidden] { display: none !important; }
+#g2-composer { display: flex; gap: 8px; padding: 8px 10px; }
+#g2-message { flex: 1; background: #000000; color: #00ff00;
+  border: 1px solid #008800; padding: 6px 8px; font: inherit; font-size: 14px; }
+#g2-composer button, #g2-pages button { background: #000000; color: #00ff00;
+  border: 1px solid #00ff00; padding: 6px 14px; font: inherit; font-size: 14px; cursor: pointer; }
+#g2-pages { display: flex; align-items: center; gap: 10px; padding: 4px 10px 12px;
+  font-size: 13px; color: #008800; }
+</style>
+<script src="g2-profile.js" defer></script>
+<script src="g2-core.js" defer></script>
+<script src="g2-mono-renderer.js" defer></script>
+<script src="g2-hangul-atlas.js" defer></script>
+<script src="g2-hangul-bitmap.js" defer></script>
+<script src="g2-input-map.js" defer></script>
+<script src="g2-boot.js" defer></script>
+</head>
+<body data-device="even-g2" data-route="/g2/" data-storage-prefix="awx.g2.">
+<main class="eyes" aria-label="per-eye canvas preview">
+  <section class="eye" aria-label="left eye">
+    <header>LEFT · 576x288</header>
+    <pre id="eye-left" data-eye="left"></pre>
+  </section>
+  <section class="eye" aria-label="right eye">
+    <header>RIGHT · 576x288</header>
+    <pre id="eye-right" data-eye="right"></pre>
+  </section>
+</main>
+<p id="g2-status" class="hud">boot…</p>
+<form id="g2-composer" aria-label="phone composer preview">
+  <input id="g2-message" type="text" autocomplete="off" placeholder="질문 입력 (G2에는 물리 키보드 없음 — 폰 컴포저 시뮬레이션)">
+  <button type="submit">send</button>
+</form>
+<nav id="g2-pages" aria-label="page turn preview">
+  <button id="g2-prev" type="button">prev</button>
+  <span id="g2-page-no"></span>
+  <button id="g2-next" type="button">next</button>
+</nav>
+</body>
+</html>

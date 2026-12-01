@@ -1,10 +1,7 @@
 ---
 name: demo1-codex-oauth-route-assist
-description: >-
-  Use when assisting Codex on OAuth routing, terminal metadata, or credit-benefit
-  work. Prepares read-only anchors, loopback mock samples, config wording maps,
-  and a dry-run focused verifier. Product Java stays Codex-owned. A tool PASS is
-  not an application completion.
+description: "Use when assisting Codex on OAuth routing or terminal metadata work · OAuth 라우팅"
+# Use when assisting Codex on OAuth routing or terminal metadata work.
 ---
 
 # demo1-codex-oauth-route-assist

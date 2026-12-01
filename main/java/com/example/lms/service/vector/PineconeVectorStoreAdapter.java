@@ -61,6 +61,18 @@ public final class PineconeVectorStoreAdapter implements EmbeddingStore<TextSegm
         return verifiedHost;
     }
 
+    /** Best-effort warm of the verified index host off the first user call.
+     * Failures keep the lazy describe path: verifiedHost stays unset and the next
+     * real call retries with the same contract. */
+    public void warmup() {
+        try {
+            host();
+        } catch (RuntimeException suppressed) {
+            org.slf4j.LoggerFactory.getLogger("rag.pipeline").debug(
+                    "[rag-pipeline] stage=vector operation=warmup status=suppressed");
+        }
+    }
+
     private void validate(Embedding embedding) {
         if (embedding == null || embedding.vector().length != fingerprint.dimensions())
             throw failure("query_dimension_mismatch");
@@ -128,13 +140,14 @@ public final class PineconeVectorStoreAdapter implements EmbeddingStore<TextSegm
         body.put("topK", Math.max(1, Math.min(1000, search.maxResults())));
         body.put("includeMetadata", true);
         body.put("includeValues", false);
-        body.put("filter", Map.of("$and", List.of(caller, comparison("emb_fp", "$eq", fingerprint.fingerprint()))));
+        body.put("filter", Map.of("$and", List.of(caller,
+                comparison("emb_fp", "$in", new ArrayList<>(fingerprint.acceptedFingerprints())))));
         JsonNode response = request(HttpMethod.POST, host() + "/query", body, "query");
         if (!response.path("matches").isArray()) throw failure("invalid_query_response");
         List<EmbeddingMatch<TextSegment>> matches = new ArrayList<>();
         for (JsonNode row : response.path("matches")) {
             JsonNode md = row.path("metadata");
-            if (!fingerprint.matches(md.path("emb_fp").asText())) continue;
+            if (!fingerprint.acceptsStored(md.path("emb_fp").asText())) continue;
             String text = md.path("text_segment").asText(md.path("text").asText(""));
             if (text.isBlank() || !row.path("score").isNumber()) continue;
             Map<String, Object> map = JSON.convertValue(md, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {});

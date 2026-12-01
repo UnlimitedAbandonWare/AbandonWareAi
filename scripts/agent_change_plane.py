@@ -405,6 +405,15 @@ def reconcile_ghosts(store, root, state, dry_run=False, summary=None,
     states ride along as evidence only — the PS1 lease rows are the
     authority, not journal bookkeeping. Never ends a lease and never deletes
     intents or events."""
+    if not any(intent.get("state") == "blocked"
+               for intent in state.get("intents") or []):
+        # [WHY 2026-10-31] wave16 regen: with zero blocked intents the sweep
+        # is a proven no-op (the loop below skips every other state and
+        # mutates nothing), so the lease-summary pwsh spawn (~0.9s each on
+        # Windows) and the journal scan are unobservable - skip them. Each
+        # admit on a clean board and each status with no ghosts saves one
+        # spawn.
+        return {"superseded": [], "revived": [], "stillBlocked": []}
     if summary is None:
         summary = scope.lease_summary(root)
     if journals is None:
@@ -1166,12 +1175,13 @@ def port_lease_rows(root):
     return rows
 
 
-def board(root, store):
+def board(root, store, summary=None):
     state = store.load()
-    try:
-        summary = scope.lease_summary(root)
-    except scope.ScopeError:
-        summary = None
+    if summary is None:
+        try:
+            summary = scope.lease_summary(root)
+        except scope.ScopeError:
+            summary = None
     rows = (summary or {}).get("sourceLeases") or []
     by_topic = lease_rows_by_topic(summary)
     intents = []
@@ -1292,14 +1302,23 @@ def latest_md(report):
 
 def cmd_status(root, args):
     store = Store(root)
+    # [WHY 2026-10-31] wave16 regen: one lease-summary spawn shared between
+    # the ghost sweep and the board - the same summary= pattern cmd_plan
+    # already uses. On ScopeError each consumer keeps its own fallback
+    # fetch, so the old retry behavior is unchanged.
+    try:
+        summary = scope.lease_summary(root)
+    except scope.ScopeError:
+        summary = None
     try:
         with store.lock():
             state = store.load()
-            reconcile = reconcile_ghosts(store, root, state)
+            reconcile = reconcile_ghosts(store, root, state,
+                                         summary=summary)
             store.save(state)
     except (PlaneError, scope.ScopeError) as error:
         reconcile = {"skipped": str(error)}
-    state, report = board(root, store)
+    state, report = board(root, store, summary=summary)
     report["reconcile"] = reconcile
     atomic_write(store.latest_path, latest_md(report))
     print(json.dumps(report, ensure_ascii=True))

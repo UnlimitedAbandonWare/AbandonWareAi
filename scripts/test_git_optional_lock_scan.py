@@ -25,6 +25,36 @@ def unprotected(findings):
 
 
 class PyDetectionTest(unittest.TestCase):
+    def test_protected_carrier_with_exe_argument_is_covered(self):
+        src = (
+            'def launch(argv, git_exe):\n'
+            '    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")\n'
+            '    return subprocess.run(argv, env=env)\n'
+            '\n'
+            'launch(["gh", "auth", "status"], git_exe)\n'
+            'launch([git_exe, "status"], git_exe)\n')
+        self.assertEqual(unprotected(py(src)), [])
+
+    def test_transitive_protected_carrier_with_exe_argument_is_covered(self):
+        src = (
+            'def launch(argv, git_exe):\n'
+            '    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")\n'
+            '    return subprocess.run(argv, env=env)\n'
+            '\n'
+            'def owner(script, argv, git_exe):\n'
+            '    return launch([python, script, *argv], git_exe)\n'
+            '\n'
+            'owner("git_ship.py", ["status"], git_exe)\n')
+        self.assertEqual(unprotected(py(src)), [])
+
+    def test_unprotected_carrier_with_exe_argument_still_flags(self):
+        src = (
+            'def launch(argv, git_exe):\n'
+            '    return subprocess.run(argv)\n'
+            '\n'
+            'launch([git_exe, "status"], git_exe)\n')
+        self.assertEqual(len(unprotected(py(src))), 1)
+
     def test_direct_status_flagged(self):
         f = unprotected(py(
             'import subprocess\n'

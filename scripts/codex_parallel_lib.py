@@ -10,7 +10,10 @@ observed, never mutated. Reclaim stays with the existing tools.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
+import heapq
 import json
 import os
 from pathlib import Path
@@ -31,6 +34,14 @@ COOP_STATE = "data/agent-handoff/coop-verify/state.json"
 PLAN_BASE = "data/agent-handoff/parallel-lanes"
 LEASE_DIR = "__patch_drop__/source-edit-locks"
 JOURNAL_SCHEMA = "awx.work_journal.v1"
+# [WHY 2026-10-25] Two-phase bounded reads exist because journal.json events
+# bodies grow without bound; 32KB header + 256KB body caps keep one preflight
+# run linear over task-dir count, mirroring work_journal.load's own bound.
+JOURNAL_METADATA_BYTES = 32 * 1024
+JOURNAL_PAYLOAD_BYTES = 256 * 1024  # same per-record bound as work_journal.load
+# [WHY 2026-10-25] ContextVar (not module global) so each invocation gets a
+# fresh failure memo that cannot leak across parallel callers or runs.
+_JOURNAL_METADATA_FAILURES = ContextVar("journal_metadata_failures", default=None)
 CLAIM_SCHEMA = "awx.agent-scope-claim.v1"
 PLAN_SCHEMA = "awx.parallel-lane-plan.v1"
 
@@ -126,15 +137,141 @@ def _read_json(path):
     return doc if isinstance(doc, dict) else None
 
 
-def iter_journals(root):
+# [WHY 2026-10-25] Stops at the canonical writer's "events" line so selection
+# fields (schemaVersion/status/updatedAtUtc/purpose) are read without paying
+# for the trailing events body; the byte budget fails closed on oversize.
+def _journal_metadata(path, stats):
+    """Read bounded metadata, stopping before the writer's trailing events body."""
+    if ck is not None:
+        ck.no_links(path)
+    parts, size = [], 0
+    with path.open("rb") as stream:
+        while size <= JOURNAL_METADATA_BYTES:
+            line = stream.readline(JOURNAL_METADATA_BYTES - size + 1)
+            stats["metadata_bytes"] += len(line)
+            size += len(line)
+            if size > JOURNAL_METADATA_BYTES:
+                raise ValueError("journal-metadata-budget")
+            if not line:
+                break
+            if line.startswith(b'  "events":'):
+                # Canonical writer keeps all selection fields before events.
+                prefix = b"".join(parts).rstrip().removesuffix(b",")
+                meta = json.loads(prefix + b"\n}")
+                if "updatedAtUtc" in meta and "status" in meta:
+                    return meta
+            parts.append(line)
+    # Small compact/legacy records are supported within the same byte budget.
+    return json.loads(b"".join(parts))
+
+
+# [WHY 2026-10-25] reset() runs even on exceptional exit, so a memoized denial
+# is discarded after each invocation; a stale failure can never poison the
+# next caller's fresh observation of the same path.
+@contextmanager
+def journal_metadata_failure_scope():
+    """Remember failed observations only for one caller's invocation."""
+    token = _JOURNAL_METADATA_FAILURES.set({})
+    try:
+        yield
+    finally:
+        _JOURNAL_METADATA_FAILURES.reset(token)
+
+
+# [WHY 2026-10-25] A denied/invalid journal is probed once per invocation:
+# the memo stores only the exception category (never text/traceback — paths
+# and purposes may be private) and re-raises a synthetic error of the same
+# type, so later scans/tool-selection never reopen a refused file.
+def journal_metadata(path, stats):
+    """Reuse an observed failure without reopening; successful reads stay fresh."""
+    failures = _JOURNAL_METADATA_FAILURES.get()
+    if failures is None:
+        return _journal_metadata(path, stats)
+    key = os.path.normcase(os.path.abspath(path))
+    failure_type = failures.get(key)
+    if failure_type is not None:
+        raise failure_type("journal-metadata-failure-already-observed") from None
+    try:
+        return _journal_metadata(path, stats)
+    except (OSError, ValueError, TypeError) as error:
+        # Keep only a standard category, never exception text or tracebacks.
+        failures[key] = next(kind for kind in (PermissionError, FileNotFoundError,
+                              NotADirectoryError, OSError, ValueError, TypeError)
+                             if isinstance(error, kind))
+        raise
+
+
+# [WHY 2026-10-25] Recency-ranked discovery replaces read-everything scans:
+# heapq.nlargest picks the newest `limit` journals by content updatedAtUtc
+# from bounded headers, then only those bounded bodies are opened; the
+# post-read timestamp re-check flags journals a writer touched mid-scan.
+def recent_journals(root, limit, active_only=False, diagnostics=None):
+    """Yield newest published journals; bounded headers, <=limit bounded bodies.
+
+    Recency is content updatedAtUtc, never mtime or user authorization. Unknown
+    timestamps rank oldest. Skipped/oversize/denied metadata is explicit in the
+    optional diagnostics; this is discovery, not a completeness/permission proof.
+    """
+    if type(limit) is not int or not 0 <= limit <= 512:
+        raise ValueError("journal-payload-limit")
+    stats = diagnostics if diagnostics is not None else {}
+    stats.update(scanned=0, eligible=0, metadata_bytes=0, metadata_errors=0,
+                 missing_timestamp=0, payload_reads=0, payload_bytes=0,
+                 payload_errors=0, changed_during_scan=0, payload_limit=limit,
+                 metadata_byte_limit=JOURNAL_METADATA_BYTES,
+                 payload_byte_limit=JOURNAL_PAYLOAD_BYTES)
     base = Path(root) / JOURNAL_BASE
-    if not base.is_dir():
+    if not limit or not base.is_dir():
         return
-    for path in sorted(base.glob("*/journal.json"))[:512]:
-        doc = _read_json(path)
-        if doc is not None:
+
+    def candidates():
+        for path in base.glob("*/journal.json"):
+            stats["scanned"] += 1
+            try:
+                meta = journal_metadata(path, stats)
+                if not isinstance(meta, dict) or meta.get("schemaVersion") != JOURNAL_SCHEMA:
+                    continue
+                if active_only and meta.get("status") != "in_progress":
+                    continue
+                instant = parse_iso(meta.get("updatedAtUtc"))
+                if instant is None:
+                    stats["missing_timestamp"] += 1
+                    instant = datetime.min.replace(tzinfo=timezone.utc)
+                elif instant.tzinfo is None:
+                    instant = instant.replace(tzinfo=timezone.utc)
+                stats["eligible"] += 1
+                yield instant, str(path), path, meta.get("updatedAtUtc")
+            except (OSError, ValueError, TypeError):
+                # A denied metadata read is never retried through the body path.
+                stats["metadata_errors"] += 1
+
+    for _, _, path, selected_time in heapq.nlargest(limit, candidates()):
+        try:
+            if ck is not None:
+                ck.no_links(path)
+            with path.open("rb") as stream:
+                stats["payload_reads"] += 1
+                raw = stream.read(JOURNAL_PAYLOAD_BYTES + 1)
+            stats["payload_bytes"] += len(raw)
+            if len(raw) > JOURNAL_PAYLOAD_BYTES:
+                raise ValueError("journal-payload-budget")
+            doc = json.loads(raw)
+            if not isinstance(doc, dict) or doc.get("schemaVersion") != JOURNAL_SCHEMA:
+                raise ValueError("journal-schema")
+            if doc.get("updatedAtUtc") != selected_time:
+                stats["changed_during_scan"] += 1
+            if active_only and doc.get("status") != "in_progress":
+                continue
             doc["_dir"] = path.parent
             yield doc
+        except (OSError, ValueError, TypeError):
+            stats["payload_errors"] += 1
+
+
+# [WHY 2026-10-25] Back-compat shim: callers keep the old name and 512 cap,
+# but now get recency-ranked bounded reads instead of first-512-by-path order.
+def iter_journals(root):
+    yield from recent_journals(root, 512)
 
 
 def iter_claims(root):
@@ -319,7 +456,11 @@ def detect_duplicates(root, key, scope, exclude_task=None, live_minutes=LIVE_MIN
     now = datetime.now(timezone.utc)
     mine = [canon(p) for p in scope or []]
     out = []
-    for journal in iter_journals(root):
+    # [WHY 2026-10-25] Duplicate detection needs only in-progress peers, so the
+    # scan pre-filters on status from bounded metadata instead of letting closed
+    # journals' full bodies fill the recency window.
+    # Closed history must not crowd unfinished peers out of duplicate checks.
+    for journal in recent_journals(root, 512, active_only=True):
         if journal.get("status") != "in_progress":
             continue
         if journal.get("taskId") == exclude_task:

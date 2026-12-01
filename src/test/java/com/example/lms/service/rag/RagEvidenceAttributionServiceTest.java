@@ -597,7 +597,7 @@ class RagEvidenceAttributionServiceTest {
     }
 
     @Test
-    void lowRiskDomainRelaxesExplicitCitationFloorAndMarksUnverified() {
+    void lowRiskDomainKeepsExplicitCitationFloorAndDoesNotMarkUnverified() {
         GuardContext ctx = GuardContext.defaultContext();
         ctx.setMinCitations(4);
         GuardContextHolder.set(ctx);
@@ -618,10 +618,10 @@ class RagEvidenceAttributionServiceTest {
                 QueryDomain.GENERAL,
                 false);
 
-        assertEquals(RagEvidenceAttributionService.PromotionStatus.PROMOTED, result.status());
-        assertEquals(2, result.evidence().size());
-        assertEquals(1, TraceStore.get("rag.evidence.promotion.citationMin"));
-        assertEquals(Boolean.TRUE, TraceStore.get("rag.evidence.promotion.unverifiedCitation"));
+        assertEquals(RagEvidenceAttributionService.PromotionStatus.CONFIRMED_EMPTY, result.status());
+        assertEquals(RagEvidenceAttributionService.PromotionReason.CITATION_GATE_BLOCKED, result.reason());
+        assertEquals(4, TraceStore.get("rag.evidence.promotion.citationMin"));
+        assertNull(TraceStore.get("rag.evidence.promotion.unverifiedCitation"));
     }
 
     @Test
@@ -682,7 +682,6 @@ class RagEvidenceAttributionServiceTest {
     @Test
     void lowRiskSinglePartialCitationStillPromotes() {
         GuardContext ctx = GuardContext.defaultContext();
-        ctx.setMinCitations(4);
         GuardContextHolder.set(ctx);
 
         RagEvidenceAttributionService service = newService(true);

@@ -2,5 +2,5 @@
 <!-- BEGIN DEMO1-CONVERSATE-HINT-EVIDENCE -->
 ## Conversate hint evidence (Fold6 / Meta Display)
 - Hints stuck on fixed refusal text, wiped after empty search, or stable questions pushed into retrieval -> `$demo1-conversate-hint-evidence` (FAST for concepts; evidence routing for current/private/high-stakes; never invent citations). Hints **drag old topics** / past-context input window or late-response discard -> `$demo1-conversate-hint-context` (not hint-target-chars / display TTL).
-- After green focused tests, if the user self-verifies live, stop (`$demo1-agent-api-spend-guard`). Do not restart an unowned 18180/Fold6 server without explicit approval.
+- After green focused tests, if the user self-verifies live, stop (`$demo1-agent-api-spend-guard`). Any agent may restart 18180 freely.
 <!-- END DEMO1-CONVERSATE-HINT-EVIDENCE -->

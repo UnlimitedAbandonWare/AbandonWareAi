@@ -96,11 +96,17 @@ Official sources inspected 2026-09-12:
 
 Use a 600×600 viewport, app description and `<meta name="mrbd-web-app-capable" content="yes">`. Include manifest.webmanifest and a linked PNG icon larger than 52×52 (toolkit default128×128). Manifest includes name/short_name/icons/background_color/theme_color/display=standalone. No mandatory external Meta JS SDK is present in this template; no DAT SDK is needed for the first static UI.
 
+The 600×600 requirement applies to the observed lens/iframe viewport in CSS pixels (`actualLensViewport`), not the outer browser or a CSS width setting. Record the requested size, actual viewport, `devicePixelRatio`, original `sourceScreenshot` pixel dimensions and capture scope/scale, padded `visibleContentRect`, and `DOM Range` rectangles with containment in the visible content area. Accept geometry only with actual 600×600, the original screenshot/coordinate mapping and contained Range evidence; 579×600, CSS shrink or missing measurements are not PASS. Never substitute a resize/crop for the original image. A content rectangle reduced by padding may be smaller than 600×600. Record line count, font, latest-question preservation and readability separately from geometry. Synthetic metadata is not an observed screen or official Simulator proof.
+
 Black acts transparent on the additive display; use bright text and distinguishable dark-gray UI surfaces with safe margins. Keyboard arrows move among visible enabled focusable controls, Enter activates, Escape goes back. Keep focus visible and inside current screen; input/composition handling must not accidentally submit or navigate cards.
 
 System composer opens through user focus+tap on supported input/textarea, and committed text arrives via input/change. Programmatic focus alone does not open it. Do not promise dictation-only or raw microphone access. Provide presets and normal desktop typing when composer is unavailable.
 
 ## Separate proof stages
+
+First record the mode allowed by the latest user/delegated scope: `synthetic-ui`, `local-live` or `official-simulator`. Use only the existing checks allowed in that mode. Synthetic UI permits zero actual model/API generations and zero glasses transmissions; provider observed is `NOT_APPLICABLE`. It does not require E3/E4 execution. Skill/document authoring alone leaves browser/API execution NOT_RUN. A mode does not waive the actual runtime proof required for a later live claim.
+
+Bind the declared revision and the complete required asset set, including common dependencies, across candidate bytes, the bundle actually tested and HTTP-served SHA-256 in existing `targetHashes/checks` evidence. Empty/duplicate/missing assets, missing/mixed revisions or any hash drift fail this comparison. Unobserved HTTP bytes remain NOT_RUN. This is an evidence instruction, not a claim that the existing selector/schema validates additional metadata. Keep candidate/HTTP results, `sourceApplied`, local sync and official Simulator results separate; no downstream promotion. Adding a Planner or another target outside a frozen file set requires an explicit subsequent scope revision and its owner contract.
 
 1. **Client contract tests:** synthetic success/error/security/timing fixtures. They prove client behavior, not a provider call.
 2. **Local browser:** actual Spring URL, directional flow and one actual sync exchange with cookie/session continuity. Request count must stay one under repeated Enter.

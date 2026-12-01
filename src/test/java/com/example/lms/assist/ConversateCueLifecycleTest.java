@@ -11,6 +11,9 @@ class ConversateCueLifecycleTest {
     static class MutableClock extends Clock {long now=100000;public ZoneId getZone(){return ZoneOffset.UTC;}public Clock withZone(ZoneId z){return this;}public Instant instant(){return Instant.ofEpochMilli(now);}public long millis(){return now;}}
     static class Pipeline extends ConversateAnswerPipeline {
         final List<List<String>> contexts=new CopyOnWriteArrayList<>();final AtomicInteger calls=new AtomicInteger();volatile boolean noCue,topicChanged;
+        @Override public Outcome answerLive(String q,List<String> context,List<PreparedMaterialReader.Material> docs,long now,String path,String id,boolean forceHint,int hintTargetChars){
+            return answerLive(q,context,docs,now,path,id,forceHint);
+        }
         @Override boolean usesApiCues(){return true;}
         @Override public Outcome answerLive(String q,List<String> context,List<PreparedMaterialReader.Material> docs,long now,String path,String id,boolean forceHint){
             contexts.add(context);calls.incrementAndGet();var card=noCue?null:new ConversateSessionService.Card("SHOW","CUE","조건을 확인하세요.",List.of(),now+15000);
@@ -70,6 +73,65 @@ class ConversateCueLifecycleTest {
             assertTrue(controller.bootstrap(connection,http).getBody().ready());org.mockito.Mockito.verifyNoInteractions(local);
             controller.hints(new DisplayConversateController.HintControl(view.assistId(),view.epoch(),"a".repeat(32),false),http);
             assertFalse(controller.transcription(connection,http).getBody().hintsEnabled());
+        }
+    }
+
+    @Test void shortHintCannotShortenConfiguredTranscriptSilenceHold()throws Exception{
+        independentTranscriptHold(1000L);
+    }
+    @Test void longHintCannotExtendConfiguredTranscriptSilenceHold()throws Exception{
+        independentTranscriptHold(30000L);
+    }
+    private void independentTranscriptHold(long hintTtl)throws Exception{
+        String owner="d".repeat(64);var clock=new MutableClock();var pipeline=new Pipeline();
+        var mapper=new com.fasterxml.jackson.databind.ObjectMapper();
+        var prefs=LensDisplayPrefs.defaults(800).patch(mapper.readValue("{\"transcriptTtlMs\":7000,\"hintTtlMs\":"+hintTtl+"}",LensDisplayPrefs.Patch.class));
+        try(var service=new ConversateSessionService(clock,pipeline)){
+            service.displayPrefs(ignored->prefs);
+            var focus=org.mockito.Mockito.mock(NovaFocusService.class);
+            org.springframework.test.util.ReflectionTestUtils.setField(service,"novaFocus",focus);
+            var s=service.start(owner);var output=service.output(owner,s.assistId(),s.epoch()).subscribe();
+            var closes=new AtomicInteger();service.registerCapture(owner,s.assistId(),s.epoch(),closes::incrementAndGet);
+            try{
+                service.submit(owner,s.assistId(),s.epoch(),utterance("initial","synthetic first question"),"phone_voice","initial");settle(service,s);
+                var shown=service.status(owner,s.assistId());
+                assertNotNull(shown.caption());assertNotNull(shown.card());
+                assertEquals(100000+hintTtl,shown.card().expiresAt());
+                assertEquals(107000,shown.caption().expiresAt(),"hint completion must preserve the selected transcript deadline");
+                org.mockito.Mockito.clearInvocations(focus);
+                clock.now=106999;service.maintain();assertNotNull(service.status(owner,s.assistId()).caption());
+                clock.now=107000;service.maintain();var hidden=service.status(owner,s.assistId());
+                assertNull(hidden.caption());assertEquals("RUNNING",hidden.state());assertEquals(s.epoch(),hidden.epoch());
+                assertEquals(0,closes.get(),"screen expiry must not close capture");
+                assertEquals(2,hidden.metrics().contextTurns(),"screen expiry keeps user and cue context");
+                org.mockito.Mockito.verify(focus,org.mockito.Mockito.atLeastOnce()).active(s.assistId());
+                org.mockito.Mockito.verify(focus,org.mockito.Mockito.atLeastOnce()).view(owner,s.assistId(),s.epoch());
+                org.mockito.Mockito.verifyNoMoreInteractions(focus);
+                service.submit(owner,s.assistId(),s.epoch(),new ConversateQuestionPolicy.Utterance("next","next",1,false,"next partial"),"phone_voice","next");
+                assertEquals("next partial",service.status(owner,s.assistId()).caption().text());
+                assertEquals(114000,service.status(owner,s.assistId()).caption().expiresAt());
+                service.submit(owner,s.assistId(),s.epoch(),utterance("followup","synthetic follow up"),"phone_voice","followup");settle(service,s);
+                assertTrue(pipeline.contexts.get(1).stream().anyMatch(t->t.contains("synthetic first question")),"follow-up still receives prior context");
+            }finally{output.dispose();}
+        }
+    }
+
+    @Test void continuedPartialRefreshesSilenceDeadlineButStatusPollsNeverExtendIt()throws Exception{
+        String owner="d".repeat(64);var clock=new MutableClock();
+        var prefs=LensDisplayPrefs.defaults(800).patch(new com.fasterxml.jackson.databind.ObjectMapper().readValue("{\"transcriptTtlMs\":7000,\"hintTtlMs\":1000}",LensDisplayPrefs.Patch.class));
+        try(var service=new ConversateSessionService(clock,new Pipeline())){
+            service.displayPrefs(ignored->prefs);var s=service.start(owner);var output=service.output(owner,s.assistId(),s.epoch()).subscribe();
+            var closes=new AtomicInteger();service.registerCapture(owner,s.assistId(),s.epoch(),closes::incrementAndGet);
+            try{
+                service.submit(owner,s.assistId(),s.epoch(),new ConversateQuestionPolicy.Utterance("speech","speech",1,false,"first partial"),"phone_voice","speech");
+                assertEquals(107000,service.status(owner,s.assistId()).caption().expiresAt());
+                clock.now=106000;service.submit(owner,s.assistId(),s.epoch(),new ConversateQuestionPolicy.Utterance("speech","speech",2,false,"continued partial"),"phone_voice","speech");
+                assertEquals(113000,service.status(owner,s.assistId()).caption().expiresAt());
+                clock.now=107000;service.maintain();assertEquals("continued partial",service.status(owner,s.assistId()).caption().text());
+                clock.now=112999;for(int i=0;i<5;i++)assertEquals(113000,service.status(owner,s.assistId()).caption().expiresAt());
+                clock.now=113000;service.maintain();var hidden=service.status(owner,s.assistId());
+                assertNull(hidden.caption());assertEquals("RUNNING",hidden.state());assertEquals(s.epoch(),hidden.epoch());assertEquals(0,closes.get());
+            }finally{output.dispose();}
         }
     }
 }

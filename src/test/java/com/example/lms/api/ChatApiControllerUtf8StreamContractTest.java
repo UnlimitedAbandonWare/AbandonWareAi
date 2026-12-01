@@ -122,8 +122,9 @@ class ChatApiControllerUtf8StreamContractTest {
                     .content("{\"message\":\"synthetic\",\"sessionId\":42,\"useRag\":false,\"useWebSearch\":false}"))
                     .andReturn();
             assertEquals(503, result.getResponse().getStatus());
-            var body = f.mapper.readValue(result.getResponse().getContentAsString(), Map.class);
-            assertEquals(Map.of("status", 503, "reasonCode", code), body);
+            var body = f.mapper.readValue(result.getResponse().getContentAsString(StandardCharsets.UTF_8), Map.class);
+            assertEquals(Map.of("status", 503, "reasonCode", code,
+                    "message", com.example.lms.llm.ModelSelectionException.userMessage(code)), body);
             verify(f.chat, times(1)).continueChat(any(ChatRequestDto.class), any());
             verify(f.history, never()).appendMessageReturningId(anyLong(), eq("assistant"), anyString());
             assertFalse(f.registry.isRunning(42L));

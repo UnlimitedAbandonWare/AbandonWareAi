@@ -528,4 +528,109 @@ try {
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# --- plan4: JVM class-failure receipt binding (synthetic stderr fixtures) ---
+$cnfLibPath = Join-Path $PSScriptRoot "ask_jvm_classpath_receipt.ps1"
+if (-not (Test-Path -LiteralPath $cnfLibPath -PathType Leaf)) {
+    throw "[FAIL] plan4 class-failure helper missing: $cnfLibPath"
+}
+. $cnfLibPath
+$cnfLibSource = Get-Content -Raw -LiteralPath $cnfLibPath
+$repoRootPath = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+
+# (a) single ClassNotFoundException line -> LINKED with extracted className
+$fixtureA = "java.lang.ClassNotFoundException: com.example.lms.learning.ops.RagLearningOpsDashboardService`$ModelAgg"
+$receiptA = New-AwxJvmClassFailureReceipt -StderrText $fixtureA -RunId "test-plan4-a" -ListenerPid 0 -Root $repoRootPath
+if ([string]$receiptA.verdict -cne "LINKED") {
+    throw "[FAIL] fixture A verdict=$($receiptA.verdict)"
+}
+if ([string]$receiptA.className -cne 'com.example.lms.learning.ops.RagLearningOpsDashboardService$ModelAgg') {
+    throw "[FAIL] fixture A className=$($receiptA.className)"
+}
+if ([string]$receiptA.exceptionKind -cne "ClassNotFound") {
+    throw "[FAIL] fixture A exceptionKind=$($receiptA.exceptionKind)"
+}
+if ([string]$receiptA.sourceHint -cne "main/java/com/example/lms/learning/ops/RagLearningOpsDashboardService.java") {
+    throw "[FAIL] fixture A sourceHint=$($receiptA.sourceHint)"
+}
+if ([string]$receiptA.detectedAtKst -notmatch '^\d{4}-\d{2}-\d{2}') {
+    throw "[FAIL] fixture A detectedAtKst missing"
+}
+
+# (b) NoClassDefFoundError (slash form) + caused-by ClassNotFound -> same className
+$fixtureB = @'
+java.lang.NoClassDefFoundError: com/example/lms/learning/ops/RagLearningOpsDashboardService$ModelAgg
+	at java.base/java.lang.ClassLoader.defineClass1(Native Method)
+Caused by: java.lang.ClassNotFoundException: com.example.lms.learning.ops.RagLearningOpsDashboardService$ModelAgg
+	... 12 more
+'@
+$receiptB = New-AwxJvmClassFailureReceipt -StderrText $fixtureB -RunId "test-plan4-b" -ListenerPid 4242 -Root $repoRootPath
+if ([string]$receiptB.verdict -cne "LINKED") {
+    throw "[FAIL] fixture B verdict=$($receiptB.verdict)"
+}
+if ([string]$receiptB.className -cne 'com.example.lms.learning.ops.RagLearningOpsDashboardService$ModelAgg') {
+    throw "[FAIL] fixture B className=$($receiptB.className)"
+}
+if ([string]$receiptB.exceptionKind -cne "NoClassDefFound") {
+    throw "[FAIL] fixture B exceptionKind=$($receiptB.exceptionKind)"
+}
+if ([int]$receiptB.listenerPid -ne 4242) {
+    throw "[FAIL] fixture B listenerPid lost"
+}
+$receiptBJson = $receiptB | ConvertTo-Json -Depth 8 -Compress
+Assert-NotContains "stderrTokens carry no raw stack frames" $receiptBJson "Native Method"
+if (@($receiptB.stderrTokens).Count -gt 8) {
+    throw "[FAIL] stderrTokens unbounded"
+}
+
+# (c) compile errors only, no CNF token -> UNKNOWN; existing compile-at-boot path stays
+$fixtureC = @'
+main\java\com\example\lms\Foo.java:12: error: cannot find symbol
+2 errors
+'@
+$receiptC = New-AwxJvmClassFailureReceipt -StderrText $fixtureC -RunId "test-plan4-c" -Root $repoRootPath
+if ([string]$receiptC.verdict -cne "UNKNOWN") {
+    throw "[FAIL] fixture C verdict=$($receiptC.verdict)"
+}
+if (-not [string]::IsNullOrEmpty([string]$receiptC.className)) {
+    throw "[FAIL] fixture C className must stay empty"
+}
+Assert-Contains "listener keeps compile-at-boot detection" $source "compile-failed-at-boot"
+Assert-Contains "listener keeps verification-failed status" $source '"verification-failed"'
+
+# (d) receipt redaction: no raw command line, env blocks, or absolute paths
+$cnfCpManifest = Join-Path ([IO.Path]::GetTempPath()) ("plan4-cp-" + [guid]::NewGuid().ToString("N") + ".txt")
+try {
+    [IO.File]::WriteAllText($cnfCpManifest, "C:\AbandonWare\demo-1\demo-1\src\build\libs\app.jar;C:\tools\other.jar`r`nD:\libs\third.jar", (New-Object System.Text.UTF8Encoding($false)))
+    $receiptD = New-AwxJvmClassFailureReceipt -StderrText $fixtureA -ClasspathManifestPath $cnfCpManifest -RunId "test-plan4-d" -Root $repoRootPath
+} finally {
+    Remove-Item -LiteralPath $cnfCpManifest -Force -ErrorAction SilentlyContinue
+}
+$receiptDJson = $receiptD | ConvertTo-Json -Depth 8 -Compress
+Assert-NotContains "receipt stores no process command text" $receiptDJson "ommandLine"
+Assert-NotContains "receipt stores no env block" $receiptDJson '"env'
+Assert-NotContains "receipt stores no drive-qualified path (C:)" $receiptDJson 'C:\'
+Assert-NotContains "receipt stores no drive-qualified path (D:)" $receiptDJson 'D:\'
+if (@($receiptD.classpathTokens) -notcontains 'app.jar') {
+    throw "[FAIL] classpathTokens must carry jar basenames"
+}
+Assert-NotContains "helper never reads process command text" $cnfLibSource "ommandLine"
+
+# (e) outer NoClassDefFound vs caused-by ClassNotFound naming different classes -> MISMATCH
+$fixtureE = @'
+java.lang.NoClassDefFoundError: com/example/lms/Outer$Inner
+Caused by: java.lang.ClassNotFoundException: com.example.lms.Different$Thing
+'@
+$receiptE = New-AwxJvmClassFailureReceipt -StderrText $fixtureE -RunId "test-plan4-e" -Root $repoRootPath
+if ([string]$receiptE.verdict -cne "MISMATCH") {
+    throw "[FAIL] fixture E verdict=$($receiptE.verdict)"
+}
+if ([string]$receiptE.className -cne 'com.example.lms.Different$Thing') {
+    throw "[FAIL] fixture E must bind the caused-by className=$($receiptE.className)"
+}
+
+# listener wiring: boot-failure path must consult the helper and surface the receipt
+Assert-Contains "listener loads plan4 helper" $source "ask_jvm_classpath_receipt.ps1"
+Assert-Contains "listener emits jvmClassFailure" $source "jvmClassFailure"
+Assert-Contains "listener keeps listenerPid=null when unknown" $source "listenerPid"
+
 Write-Host "[PASS] chat_ui_vibe_listener_tests"

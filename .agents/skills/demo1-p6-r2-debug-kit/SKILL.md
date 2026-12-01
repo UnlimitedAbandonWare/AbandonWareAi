@@ -1,6 +1,6 @@
 ---
 name: demo1-p6-r2-debug-kit
-description: Use when Codex P6-R2 work (owned routes / vector receipts / verify triage) is stuck — 증상 → 읽기 전용 stdlib 도구 → 출력 위치 한 장 표
+description: "Codex P6-R2 막힘 — 증상→읽기 전용 stdlib 도구→출력 위치 한 장 표. P6 디버그"
 ---
 
 # demo1-p6-r2-debug-kit

@@ -35,6 +35,17 @@
         if(key==='pipeline'&&value!==null&&typeof value==='object'){shown={...value};if(!Number.isInteger(shown.jevLatencyMs)||shown.jevLatencyMs<0)delete shown.jevLatencyMs;}
         dd.textContent=typeof shown==='object'?JSON.stringify(shown):String(shown);output.append(dt,dd);}},
       onState(state){document.getElementById('diagnostic-status').textContent=({OFF:'진단 꺼짐',STARTING:'권한 확인 중',ON:'진단 조회 중',DENIED:'개발자 권한을 확인해 주세요.',NO_SESSION:'이 브라우저에 허가된 세션이 없습니다.',UNAVAILABLE:'진단을 조회하지 못했습니다.'})[state];button.textContent=['STARTING','ON'].includes(state)?'진단 끄기':'진단 켜기';}});
+    // 입력 출처 진단: display 페이지의 AwRemoteInput이 localStorage에 남긴 스냅샷을 함께 표시.
+    const inputSection=document.getElementById('input-source-data');
+    const renderInputDiag=()=>{if(!inputSection)return;let snap=null;try{snap=JSON.parse(globalThis.localStorage?.getItem('awx.inputDiag')||'null');}catch{}
+      inputSection.replaceChildren();
+      const add=(k,v)=>{const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=k;dd.textContent=v;inputSection.append(dt,dd);};
+      add('입력 출처',snap?.last?`${snap.last.source} · ${snap.last.action}`:'수신된 입력 없음');
+      if(snap){add('입력 기기 활성',Object.entries(snap.enabled||{}).filter(([,v])=>v).map(([k])=>k).join(', ')||'없음');
+        add('억제된 입력',Object.entries(snap.suppressed||{}).filter(([,v])=>v>0).map(([k,v])=>`${k}:${v}`).join(', ')||'0');
+        if(snap.corrections?.length)add('자동 교정',snap.corrections.join(', '));
+        add('관측 시각',snap.at);}};
+    renderInputDiag();globalThis.addEventListener('storage',e=>{if(e.key==='awx.inputDiag')renderInputDiag();});
     button.onclick=()=>observer.isActive()?observer.stop():observer.start();
     globalThis.addEventListener('pagehide',()=>observer.stop());
   }

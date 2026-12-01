@@ -158,9 +158,43 @@ public class LlmRouterAspect {
         }
         if (originalArgs != null && originalArgs.length > 0 && originalArgs[0] instanceof String requested
                 && com.example.lms.llm.ChatGptOAuthRegistration.isRoute(requested)) {
-            // The factory owns this explicit route, including self-invoked prepared answers.
-            // Never alias, bandit-select, or catch it in the API-key fallback below.
-            return pjp.proceed();
+            // Strict/default OAuth remains exact. Only the separately selected policy permits API billing.
+            if (!com.example.lms.llm.RequestedModelSelection.oauthApiOnly(requested)) return pjp.proceed();
+            CallArgs ca = CallArgs.parse(originalArgs);
+            ChatModel primary;
+            try { primary = (ChatModel) pjp.proceed(); }
+            catch (RuntimeException rejected) {
+                primary = new ChatModel() {
+                    public ChatResponse doChat(ChatRequest request) { throw rejected; }
+                };
+            }
+            TraceStore.put("llm.gateway.fallback.policy", "oauth_api_only");
+            return new FallbackAwareChatModel(primary,
+                    (failure, used) -> {
+                        var considered = new java.util.LinkedHashSet<String>(used);
+                        if (props != null) props.getModels().forEach((key, cfg) -> {
+                            if (isLocalEligibilityProvider(cfg.getProvider())
+                                    || com.example.lms.llm.LocalLlmGatewaySecurity.isLoopbackBaseUrl(cfg.getBaseUrl()))
+                                considered.add(key);
+                        });
+                        for (int i = 0; props != null && i < props.getModels().size(); i++) {
+                            var candidate = nextEligibleSelection(null, ca, considered, true);
+                            if (candidate == null) return null;
+                            considered.add(candidate.key());
+                            String provider = candidate.cfg().getProvider();
+                            if (isLocalEligibilityProvider(provider)
+                                    || com.example.lms.llm.ChatGptOAuthRegistration.PROVIDER.equals(provider)
+                                    || "chatgpt-oauth".equals(provider)) continue;
+                            ChatModel api = apiAttempt(candidate.key(),
+                                    (int) Math.min(Integer.MAX_VALUE, ca.timeoutMs),
+                                    ca.maxTokens == null ? 1024 : ca.maxTokens, null, false);
+                            return new FallbackAwareChatModel.ResolvedFallback(api, candidate.key(), null);
+                        }
+                        return null;
+                    }, gatewayFailureClassifier, gatewayBreadcrumbPublisher, requested,
+                    modelRuntimeHealthTracker, null, null, 1)
+                    .withOAuthApiOnlyPolicy().withFallbackGate(this::chatFallbackEnabled)
+                    .withMaskedFallbackReporter(this::reportMaskedFallback);
         }
         if (props == null || !props.isEnabled() || bandit == null) {
             return pjp.proceed();
@@ -307,6 +341,12 @@ public class LlmRouterAspect {
         structured-output contract keep the existing JSON-object mode. */
     public ChatModel apiAttempt(String routeKey, int timeoutMs, int maxTokens,
             dev.langchain4j.model.chat.request.json.JsonSchema cueJsonSchema) {
+        return apiAttempt(routeKey, timeoutMs, maxTokens, cueJsonSchema, true);
+    }
+
+    /** One normal-chat API attempt; no route fallback, local provider or same-route retry. */
+    public ChatModel apiAttempt(String routeKey, int timeoutMs, int maxTokens,
+            dev.langchain4j.model.chat.request.json.JsonSchema cueJsonSchema, boolean cueJson) {
         if (com.example.lms.llm.ChatGptOAuthRegistration.isRoute(routeKey)) {
             if (chatGptOAuth == null)
                 throw com.example.lms.llm.ChatGptOAuthRegistration.unavailable("chatgpt_oauth_not_configured");
@@ -319,13 +359,22 @@ public class LlmRouterAspect {
                 || isLocalEligibilityProvider(cfg.getProvider())) {
             throw new IllegalArgumentException("api_route_required");
         }
+        // A 401/403 parks this route for llmrouter.auth-demote-ms; bounded callers
+        // (cue gate/hint/direct, SelfAsk, verifiers) skip it without a wire attempt.
+        if (bandit != null && bandit.isAuthDemoted(routeKey)) {
+            throw new IllegalStateException("api_route_auth_demoted", new com.example.lms.llm.ModelSelectionException("provider_unauthorized"));
+        }
+        if (bandit != null && bandit.isServerCoolingDown(routeKey)) {
+            throw new LlmGatewayException("Route is waiting for Retry-After", LlmFailureClass.RATE_LIMIT_COOLDOWN, "retry_after_cooldown");
+        }
         if (gatewayProbeService == null
                 || !gatewayProbeService.evaluate(routeKey, cfg, "chat").eligible()) {
             throw new IllegalStateException("api_route_unavailable");
         }
         var args = new CallArgs("llmrouter." + routeKey, 0.0, null, null, null,
-                Math.max(64, Math.min(1024, maxTokens)), Math.max(1, (timeoutMs + 999) / 1000), 0);
-        args.cueJson = true;
+                cueJson ? Math.max(64, Math.min(1024, maxTokens)) : Math.max(1, maxTokens),
+                Math.max(1, (timeoutMs + 999) / 1000), 0);
+        args.cueJson = cueJson;
         args.cueJsonSchema = cueJsonSchema;
         args.cueTimeoutMs = Math.max(1, timeoutMs);
         return recordOutcomes(buildRoutedModel(new LlmRouterBandit.Selected(routeKey, cfg), args,
@@ -426,6 +475,10 @@ public class LlmRouterAspect {
         }
         if (!sel.cfg().isEnabled()) {
             failRoute(sel.key(), sel.cfg().getBaseUrl(), "route_disabled");
+        }
+        ChatModel oauthPreferred = oauthFirstAliasModel(sel, ca);
+        if (oauthPreferred != null) {
+            return oauthPreferred;
         }
         if (!sel.key().equals(original.key()) && gatewayProbeService != null && hasCapabilityRequirements(original.cfg())) {
             RoutingEligibility inherited = gatewayProbeService.evaluate(sel.key(), sel.cfg(), stage(ca, sel.cfg()));
@@ -560,9 +613,23 @@ public class LlmRouterAspect {
         }
         String requestTimelineId = capturedRequestTimelineId();
         AtomicReference<ModelRuntimeHealthTracker.RequestAttemptRoute> fallbackRoute = new AtomicReference<>();
+        java.util.Map<String, LlmFailureClass> lastProviderFailure = new java.util.HashMap<>();
+        java.util.Set<String> failureAttributedRoutes = new java.util.HashSet<>();
         FallbackAwareChatModel fallbackAware = new FallbackAwareChatModel(roleBound(primary,sel,ca,!sel.key().equals(original.key())),
                 (failureClass, usedRoutes) -> {
                     long fbNanos = System.nanoTime();
+                    for (String failedKey : usedRoutes) {
+                        if (failureAttributedRoutes.add(failedKey)) {
+                            var failedCfg = props.getModels() == null ? null : props.getModels().get(failedKey);
+                            if (failedCfg != null) {
+                                lastProviderFailure.put(
+                                        com.example.lms.llm.gateway.ChatFallbackPolicy.normalizeProvider(
+                                                firstNonBlank(failedCfg.getProvider(),
+                                                        providerForBaseUrl(failedCfg.getBaseUrl()))),
+                                        failureClass);
+                            }
+                        }
+                    }
                     if (usedRoutes.stream().anyMatch(com.example.lms.llm.ChatGptOAuthRegistration::isRoute)) return null;
                     if (routingPolicy.agentModeActive() && usedRoutes.size() > routingPolicy.maxClassifiedRetries())
                         return null;
@@ -587,7 +654,12 @@ public class LlmRouterAspect {
                     if (remainingBudget != null && remainingBudget.remainingMillis() <= 0) return null;
                     LlmRouterBandit.Selected candidate = null;
                     boolean usesDeviceFallback = false;
-                    if (preferCloudOnLocalFailure() && !apiFirstEnabled()) candidate = nextEligibleSelection(original, ca, considered, ca.routingInvocation==null);
+                    if (preferCloudOnLocalFailure() && !apiFirstEnabled()) candidate = nextEligibleSelection(original, ca, considered, ca.routingInvocation==null, lastProviderFailure);
+                    // [WHY 2026-10-25] Device fallback is consulted only on the primary's first device-class
+                    // failure (GPU_DEVICE_LOST/VRAM_OOM, usedRoutes.size() <= 1): the rejected GPU never
+                    // started generation, so a different validated device may take over. Later hops and
+                    // non-device failures keep the generic eligible selection below; widening this gate
+                    // would let an unproven same-provider hop bypass the provider-order fence downstream.
                     if (candidate == null && usedRoutes.size() <= 1
                             && (failureClass == LlmFailureClass.GPU_DEVICE_LOST
                             || failureClass == LlmFailureClass.VRAM_OOM)) {
@@ -596,10 +668,13 @@ public class LlmRouterAspect {
                         usesDeviceFallback = candidate != null;
                     }
                     if (candidate == null) {
-                        candidate = nextEligibleSelection(original, ca, considered, !apiFirstEnabled() && ca.routingInvocation==null);
+                        candidate = nextEligibleSelection(original, ca, considered, !apiFirstEnabled() && ca.routingInvocation==null, lastProviderFailure);
                     }
                     if (candidate != null && localLlmProcessManager != null
                             && !localLlmProcessManager.isAvailable(candidate.cfg().getBaseUrl())) candidate = null;
+                    // [WHY 2026-10-25] This eligibility/capability re-check is part of what
+                    // ResolvedFallback.validatedDeviceFallback certifies; without it the gateway could
+                    // admit a device fallback that lost the primary's required capabilities.
                     if (candidate != null && usesDeviceFallback && gatewayProbeService != null && hasCapabilityRequirements(original.cfg())) {
                         RoutingEligibility inherited = gatewayProbeService.evaluate(candidate.key(), candidate.cfg(), stage(ca, candidate.cfg()));
                         if (inherited == null || !inherited.eligible() || !preservesRequirements(original.cfg(), candidate.cfg(), inherited))
@@ -634,10 +709,13 @@ public class LlmRouterAspect {
                             candidate.cfg() == null ? null : candidate.cfg().getName(),
                             String.valueOf(failureClass),
                             java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - fbNanos));
+                    // [WHY 2026-10-25] Pass usesDeviceFallback explicitly on ResolvedFallback so FallbackAwareChatModel
+                    // can admit validated device-fallback routes on GPU_DEVICE_LOST/VRAM_OOM without ambient TraceStore state.
                     return new FallbackAwareChatModel.ResolvedFallback(
                             roleBound(fallbackModel,candidate,ca,true),
                             candidate.key(),
-                            fallbackRoute.get());
+                            fallbackRoute.get(),
+                            usesDeviceFallback);
                     }
                     return null;
                 },
@@ -647,9 +725,12 @@ public class LlmRouterAspect {
                 modelRuntimeHealthTracker,
                 requestTimelineId,
                 primaryRoute.get(),
-                apiFirstEnabled() ? 2 : gatewayProbeService != null && gatewayProbeService.cloudFallbackEnabled()
+                apiFirstEnabled() ? 3 : gatewayProbeService != null && gatewayProbeService.cloudFallbackEnabled()
                         && isLocalEligibilityProvider(sel.cfg().getProvider()) ? 2 : 1)
-                .withMaskedFallbackReporter(this::reportMaskedFallback);
+                .withMaskedFallbackReporter(this::reportMaskedFallback)
+                .withFallbackGate(() -> chatFallbackEnabled())
+                .withRouteProviderLookup(this::routeProviderName)
+                .withFallbackProviderOrder(routingPolicy.chatFallbackProviderOrder());
         ChatModel delegate = apiFirstEnabled() ? fallbackAware.withApiFirstPolicy() : fallbackAware;
         ChatModel scoped = new com.example.lms.llm.NamedChatModel() {
             public String resolvedModelName() { return com.example.lms.llm.NamedChatModel.resolve(delegate); }
@@ -664,6 +745,20 @@ public class LlmRouterAspect {
             }
         };
         return rememberRoutedIdentity(scoped, sel, primaryRoute.get(), providedProtocol);
+    }
+
+    /** chat_fallback kill switch: AWX_CHAT_FALLBACK_ENABLED / awx.chat-fallback.enabled, default on. */
+    private boolean chatFallbackEnabled() {
+        String flag = env == null ? null : env.getProperty(com.example.lms.llm.gateway.ChatFallbackPolicy.ENABLED_PROP);
+        if (flag == null && env != null) {
+            flag = env.getProperty(com.example.lms.llm.gateway.ChatFallbackPolicy.ENABLED_ENV);
+        }
+        return com.example.lms.llm.gateway.ChatFallbackPolicy.enabled(flag);
+    }
+
+    private String routeProviderName(String key) {
+        var cfg = key == null || props == null || props.getModels() == null ? null : props.getModels().get(key);
+        return cfg == null ? null : firstNonBlank(cfg.getProvider(), providerForBaseUrl(cfg.getBaseUrl()));
     }
 
     private ChatModel rememberRoutedIdentity(
@@ -751,7 +846,42 @@ public class LlmRouterAspect {
         return new FallbackAwareChatModel.ResolvedFallback(model, route, null);
     }
 
+    /** OAuth-first 별칭 라우트: 소유자 ChatGPT OAuth 카탈로그가 같은 모델 slug 를
+        들고 있으면 paid-API 라우트 대신 chatgpt_oauth 레인으로 보낸다.
+        OAuth 레인 부재/불일치 시 null 을 반환해 등록 라우트를 그대로 탄다 — 프로바이더 삭제 없음. */
+    private static final java.util.Set<String> OAUTH_FIRST_ALIAS_ROUTES = java.util.Set.of(
+            "openai-economy", "openai-balanced", "openai-premium");
+
+    ChatModel oauthFirstAliasModel(LlmRouterBandit.Selected sel, CallArgs ca) {
+        if (chatGptOAuth == null || sel == null || sel.cfg() == null
+                || !OAUTH_FIRST_ALIAS_ROUTES.contains(sel.key())
+                || com.example.lms.llm.ChatGptOAuthRegistration.isRoute(ca.requestedModelId)) {
+            return null;
+        }
+        // 바인딩된 호출도 같은 slug 별칭은 허용한다 — 선언된 후보 모델과 동일 모델을
+        // OAuth 레인이 무과금으로 서빙하므로 후보 동일성이 깨지지 않는다.
+        if (ca.routingInvocation != null) {
+            String boundModel = ca.routingInvocation.candidate("llmrouter." + sel.key())
+                    .map(com.example.lms.routing.RunRoutingSnapshot.Candidate::modelId).orElse(null);
+            if (boundModel == null || !boundModel.equals(trimToNull(sel.cfg().getName()))) return null;
+        }
+        if (!"openai".equalsIgnoreCase(firstNonBlank(sel.cfg().getProvider(), ""))) {
+            return null;
+        }
+        String slug = trimToNull(sel.cfg().getName());
+        if (slug == null || !chatGptOAuth
+                .models(com.example.lms.llm.RequestedModelSelection.ownerHash()).contains(slug)) {
+            return null;
+        }
+        long timeout = routeTimeoutMillis(
+                ca.cueTimeoutMs > 0 ? ca.cueTimeoutMs : Math.max(1_000L, ca.timeoutMs), "primary");
+        var budget = com.abandonware.ai.addons.budget.TimeBudgetContext.get();
+        if (budget != null) timeout = Math.max(1L, Math.min(timeout, budget.remainingMillis()));
+        return chatGptOAuth.modelFor(com.example.lms.llm.ChatGptOAuthRegistration.route(slug), timeout);
+    }
+
     private boolean roleCandidateAllowed(CallArgs ca,String key,LlmRouterProperties.ModelConfig cfg) {
+        if (bandit != null && bandit.isServerCoolingDown(key)) return false;
         if(ca==null || ca.routingInvocation==null)return true;
         return cfg!=null && cfg.isEnabled() && ca.routingInvocation.matches("llmrouter."+key,cfg.getName(),
                 firstNonBlank(cfg.getProvider(),providerForBaseUrl(cfg.getBaseUrl())))
@@ -900,6 +1030,12 @@ public class LlmRouterAspect {
 
     private LlmRouterBandit.Selected nextEligibleSelection(LlmRouterBandit.Selected primary, CallArgs ca,
             java.util.Set<String> usedRoutes, boolean cloudOnly) {
+        return nextEligibleSelection(primary, ca, usedRoutes, cloudOnly, java.util.Map.of());
+    }
+
+    private LlmRouterBandit.Selected nextEligibleSelection(LlmRouterBandit.Selected primary, CallArgs ca,
+            java.util.Set<String> usedRoutes, boolean cloudOnly,
+            java.util.Map<String, LlmFailureClass> providerLastFailure) {
         if (gatewayProbeService == null || (cloudOnly && !apiFirstEnabled() && !gatewayProbeService.cloudFallbackEnabled())
                 || props == null || props.getModels() == null) return null;
         java.util.LinkedHashSet<String> ordered = new java.util.LinkedHashSet<>();
@@ -922,17 +1058,31 @@ public class LlmRouterAspect {
             var cfg = props.getModels().get(key);
             if (cfg != null) {
                 usedEndpoints.add(endpointModelIdentity(cfg));
-                if (!isLocalEligibilityProvider(cfg.getProvider())) usedProviders.add(cfg.getProvider());
+                String usedProvider = firstNonBlank(cfg.getProvider(), providerForBaseUrl(cfg.getBaseUrl()));
+                if (!isLocalEligibilityProvider(usedProvider)) usedProviders.add(
+                        com.example.lms.llm.gateway.ChatFallbackPolicy.normalizeProvider(usedProvider));
             }
         }
         for (String key : ca!=null && ca.routingInvocation!=null ? ordered : ordered.stream()
                 .sorted(java.util.Comparator.comparingInt(k -> routeTier(props.getModels().get(k)))).toList()) {
             var cfg = props.getModels().get(key);
-            if (!roleCandidateAllowed(ca,key,cfg) || !automaticRouteAllowed(cfg) || usedRoutes.contains(key)
-                    || usedEndpoints.contains(endpointModelIdentity(cfg))) continue;
-            String provider = firstNonBlank(cfg.getProvider(), providerForBaseUrl(cfg.getBaseUrl()));
+            String skipReason = !roleCandidateAllowed(ca,key,cfg) ? "role_or_cooldown"
+                    : !automaticRouteAllowed(cfg) ? "policy_gate"
+                    : usedRoutes.contains(key) ? "route_cycle"
+                    : (bandit != null && bandit.isAuthDemoted(key)) ? "auth_demoted"
+                    : usedEndpoints.contains(endpointModelIdentity(cfg)) ? "endpoint_dupe" : null;
+            if (skipReason != null) { noteLegSkipped(key, cfg == null ? null
+                    : com.example.lms.llm.gateway.ChatFallbackPolicy.normalizeProvider(
+                    firstNonBlank(cfg.getProvider(), providerForBaseUrl(cfg.getBaseUrl()))), skipReason); continue; }
+            String provider = com.example.lms.llm.gateway.ChatFallbackPolicy.normalizeProvider(
+                    firstNonBlank(cfg.getProvider(), providerForBaseUrl(cfg.getBaseUrl())));
             boolean local = isLocalEligibilityProvider(provider);
-            if (apiFirstEnabled() && !local && (usedProviders.contains(provider) || usedProviders.size() >= 2)) continue;
+            if (apiFirstEnabled() && !local) {
+                boolean providerSeen = usedProviders.contains(provider);
+                if (providerSeen
+                        ? providerLastFailure.get(provider) != LlmFailureClass.MODEL_MISSING
+                        : usedProviders.size() >= apiFirstCloudProviderCap()) continue;
+            }
             if(ca!=null && ca.routingInvocation!=null && !local && !apiFirstEnabled())continue;
             if(ca!=null && ca.routingInvocation!=null && local && !apiFirstEnabled() && !gatewayProbeService.localFailoverEnabled()){
                 var device=primary==null?null:validatedDeviceFallbackSelection(primary,ca,false);
@@ -940,7 +1090,7 @@ public class LlmRouterAspect {
             }
             if ((cloudOnly && local) || (!local && !apiFirstEnabled() && !gatewayProbeService.cloudFallbackEnabled())) continue;
             RoutingEligibility eligibility = gatewayProbeService.evaluate(key, cfg, stage(ca, cfg));
-            if (eligibility == null || !eligibility.eligible()) continue;
+            if (eligibility == null || !eligibility.eligible()) { noteLegSkipped(key, provider, "probe_ineligible"); continue; }
             if (apiFirstEnabled() && local) {
                 if (localSlotSaturated(cfg)) {
                     markLocalContended(new LlmRouterBandit.Selected(key, cfg));
@@ -960,6 +1110,33 @@ public class LlmRouterAspect {
             return new LlmRouterBandit.Selected(key, cfg);
         }
         return null;
+    }
+
+    /** Bounded skip breadcrumb: makes policy/probe-denied legs observable without raw messages. */
+    private void noteLegSkipped(String key, String provider, String reason) {
+        try {
+            java.util.Map<String,Object> ev = new java.util.LinkedHashMap<>();
+            ev.put("event", "api.route.leg.skipped");
+            ev.put("routeKey", key);
+            ev.put("provider", provider);
+            ev.put("reason", reason);
+            TraceStore.append("llm.route.leg.skipped", ev);
+        } catch (Exception ignore) { }
+    }
+
+    /** api-first cloud hop cap = distinct non-local providers in chat_fallback.order (2 when undeclared). */
+    private int apiFirstCloudProviderCap() {
+        var order = routingPolicy == null
+                ? java.util.List.<String>of() : routingPolicy.chatFallbackProviderOrder();
+        if (order.isEmpty()) {
+            return 2;
+        }
+        long cloud = order.stream()
+                .map(com.example.lms.llm.gateway.ChatFallbackPolicy::normalizeProvider)
+                .filter(provider -> !"ollama_3090".equals(provider))
+                .distinct()
+                .count();
+        return (int) Math.max(1L, cloud);
     }
 
     private static boolean hasCapabilityRequirements(LlmRouterProperties.ModelConfig cfg) {
@@ -1169,9 +1346,8 @@ public class LlmRouterAspect {
 
     private static boolean isLocalEligibilityProvider(String provider) {
         return provider == null
-                || provider.isBlank()
-                || "local".equalsIgnoreCase(provider)
-                || "ollama".equalsIgnoreCase(provider);
+                || "ollama_3090".equals(
+                        com.example.lms.llm.gateway.ChatFallbackPolicy.normalizeProvider(provider));
     }
 
     private LlmRouterBandit.Selected deviceFallbackSelection(
@@ -1194,6 +1370,10 @@ public class LlmRouterAspect {
         return fallback;
     }
 
+    // [WHY 2026-10-25] "Validated" device fallback = declared deviceFallbackKey, distinct deviceRole and
+    // distinct endpoint identity hash, same stage, probe-eligible, capability-preserving (see
+    // validatedDeviceFallbackSelection). Only this proof lets FallbackAwareChatModel admit a fallback that
+    // stays on the same normalized ollama_3090 provider; a generic local->local hop has none of it.
     private LlmRouterBandit.Selected runtimeDeviceFallbackSelection(
             LlmRouterBandit.Selected selected,
             CallArgs callArgs) {
@@ -1628,7 +1808,10 @@ public class LlmRouterAspect {
                     "openai_chat_completions", ca, cfg);
         }
 
-        String apiKey = resolveApiKeyForBaseUrl(baseUrl, cfg.getProvider());
+        String routeCredential = resolveRouteCredentialEnv(cfg);
+        String apiKey = routeCredential != null
+                ? routeCredential
+                : resolveApiKeyForBaseUrl(baseUrl, cfg.getProvider());
         boolean localGatewayRoute = isLocalEligibilityProvider(cfg.getProvider());
         if (localGatewayRoute) {
             LocalLlmGatewaySecurity.assertLocalGatewayEndpointAllowed(
@@ -1998,6 +2181,16 @@ public class LlmRouterAspect {
         return resolution.valueOrNull();
     }
 
+    /** Route-declared credential env overrides the provider default, matching probe admission. */
+    private String resolveRouteCredentialEnv(LlmRouterProperties.ModelConfig cfg) {
+        String envName = cfg == null ? null : cfg.getCredentialEnv();
+        if (!StringUtils.hasText(envName)) {
+            return null;
+        }
+        String value = env == null ? null : env.getProperty(envName.trim());
+        return StringUtils.hasText(value) && !looksLikePlaceholderKey(value) ? value.trim() : null;
+    }
+
     private String resolveApiKeyForBaseUrl(String baseUrl) {
         return resolveApiKeyForBaseUrl(baseUrl, null);
     }
@@ -2129,6 +2322,13 @@ public class LlmRouterAspect {
                 + SafeRedactor.traceLabelOrFallback(disabledReason, "unknown");
         if ("route_disabled".equals(disabledReason)) {
             throw new LlmGatewayException(message, LlmFailureClass.DISABLED, "route_disabled");
+        }
+        // 에이전트 지출 가드 거부는 업스트림 장애가 아니라 정책 판정이다 — typed
+        // DISABLED로 유지해 공개 오류 경계가 허용된 정책 사유를 보존하게 한다.
+        if ("paid_model_override_required".equals(disabledReason)
+                || "model_auto_blocked_stale".equals(disabledReason)
+                || (disabledReason != null && disabledReason.startsWith("agent_spend_"))) {
+            throw new LlmGatewayException(message, LlmFailureClass.DISABLED, disabledReason);
         }
         throw new IllegalStateException(message);
     }
@@ -2430,6 +2630,9 @@ public class LlmRouterAspect {
         }
 
         private ChatResponse doChat(List<ChatMessage> messages, ChatRequest request) {
+            if (bandit != null && bandit.isServerCoolingDown(key)) {
+                throw new LlmGatewayException("Route is waiting for Retry-After", LlmFailureClass.RATE_LIMIT_COOLDOWN, "retry_after_cooldown");
+            }
             long started = System.nanoTime();
             try {
                 ChatResponse response = invokeDelegate(delegate, messages, request);
@@ -2437,18 +2640,19 @@ public class LlmRouterAspect {
                 record(success, success ? LlmFailureClass.NONE : LlmFailureClass.UNKNOWN, started);
                 return response;
             } catch (com.example.lms.llm.gateway.LlmResponseTerminalException terminal) {
-                if (terminal.failureClass().hardBreakerFailure()) record(false, terminal.failureClass(), started);
+                if (terminal.failureClass().hardBreakerFailure() || terminal.failureClass() == LlmFailureClass.RATE_LIMIT_COOLDOWN)
+                    record(false, terminal.failureClass(), started, terminal);
                 throw terminal;
             } catch (IllegalArgumentException | IllegalStateException ex) {
                 LlmFailureClass failureClass = classifyFailure(ex);
-                record(false, failureClass, started);
+                record(false, failureClass, started, ex);
                 throw ex;
             } catch (NullPointerException | UnsupportedOperationException | UncheckedIOException ex) {
                 LlmFailureClass failureClass = classifyFailure(ex);
-                record(false, failureClass, started);
+                record(false, failureClass, started, ex);
                 throw ex;
             } catch (RuntimeException ex) {
-                record(false, classifyFailure(ex), started);
+                record(false, classifyFailure(ex), started, ex);
                 throw ex;
             }
         }
@@ -2461,13 +2665,22 @@ public class LlmRouterAspect {
         }
 
         private void record(boolean success, LlmFailureClass failureClass, long startedNanos) {
+            record(success, failureClass, startedNanos, null);
+        }
+
+        private void record(boolean success, LlmFailureClass failureClass, long startedNanos, Throwable failure) {
             long latencyMs = Math.max(0L, (System.nanoTime() - startedNanos) / 1_000_000L);
             LlmFailureClass safeFailureClass = failureClass == null ? LlmFailureClass.UNKNOWN : failureClass;
             if (!success) onFailure.accept(safeFailureClass);
             try { incidentReporter.accept(success, safeFailureClass); }
             catch (RuntimeException ignored) { traceSuppressed("incident.record", ignored); }
             if (bandit != null) {
-                bandit.recordOutcome(key, success, latencyMs, safeFailureClass);
+                long retryAfterMs = 0L;
+                if (!success && safeFailureClass == LlmFailureClass.RATE_LIMIT_COOLDOWN && failure != null) {
+                    try { retryAfterMs = com.example.lms.llm.gateway.ChatFallbackPolicy.retryAfterDelayMs(failure, Long.MAX_VALUE); }
+                    catch (RuntimeException ignored) { traceSuppressed("retryAfter.record", ignored); }
+                }
+                bandit.recordOutcome(key, success, latencyMs, safeFailureClass, retryAfterMs);
             }
             try {
                 TraceStore.put("llmrouter.bandit.rewardRecorded", true);

@@ -52,7 +52,9 @@ class FocusMemoryApiFallbackTest {
         verify(context.getBean(OllamaEmbeddingModel.class),never()).embedPrivate(anyString());assertEquals(3,requests.get());
     }
     @Test void localFailureFallsBackOnceAndCooldownAvoidsRepeatedLocalAttempts(){
-        ReflectionTestUtils.setField(memory,"localEnabled",true);String a=owner();assertTrue(save(a).indexed());
+        ReflectionTestUtils.setField(memory,"localEnabled",true);String a=owner();
+        // Save helper uses consent1, so configure the legacy preference in the persisted profile directly.
+        legacyPreference(a);assertTrue(save(a).indexed());
         assertEquals(1,memory.retrieve(memory.scope(a,"c"),"different wording",()->true).vectorHits());
         assertTrue(save(owner()).indexed());verify(context.getBean(OllamaEmbeddingModel.class),times(1)).embedPrivate(anyString());
         assertEquals(3,requests.get());
@@ -65,7 +67,7 @@ class FocusMemoryApiFallbackTest {
     @Test void localVectorsAreNotComparedWithCloudVectors(){
         ReflectionTestUtils.setField(memory,"localEnabled",true);
         doReturn(Embedding.from(new float[]{1,0,0})).when(context.getBean(OllamaEmbeddingModel.class)).embedPrivate(anyString());
-        String a=owner();assertTrue(save(a).indexed());ReflectionTestUtils.setField(memory,"localEnabled",false);
+        String a=owner();legacyPreference(a);assertTrue(save(a).indexed());ReflectionTestUtils.setField(memory,"localEnabled",false);
         var result=memory.retrieve(memory.scope(a,"c"),"different wording",()->true);
         assertEquals(0,result.vectorHits());assertEquals(0,requests.get());assertEquals("no_compatible_embeddings",result.degradationReason());
     }
@@ -79,12 +81,20 @@ class FocusMemoryApiFallbackTest {
         }
         assertEquals(0,requests.get());
     }
-    @Test void absentCloudFlagLeavesBeanDisabledEvenWithCredentials(){
+    void legacyPreference(String owner){
+        var em=context.getBean(jakarta.persistence.EntityManagerFactory.class).createEntityManager();
+        try{em.getTransaction().begin();var p=em.find(NovaFocusProfile.class,NovaFocusHistoryService.scope(owner,"c"));
+            var policy=FocusMemoryContractTest.settings(true,true,new NovaFocusSettings.Memory(null,null,null,NovaFocusSettings.Memory.EmbeddingPrefer.LOCAL_THEN_CLOUD,null));
+            p.setSettingsJson(new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(policy));p.setSettingsVersion(1);
+            em.getTransaction().commit();
+        }catch(Exception e){throw new AssertionError(e);}finally{em.close();}
+    }
+    @Test void absentCloudFlagEnablesBeanWithValidCredentials(){
         try(var disabled=new AnnotationConfigApplicationContext()){
             disabled.getEnvironment().getPropertySources().addFirst(new MapPropertySource("absent",Map.of(
                 "embedding.fallback.api-key","synthetic-fixture-credential","embedding.fallback.enabled","true")));
             disabled.register(FocusMemoryEmbeddingConfig.class);disabled.refresh();
-            assertTrue(disabled.getBeansOfType(FocusMemoryEmbeddingConfig.FocusCloudEmbedding.class).isEmpty());
+            assertEquals(1,disabled.getBeansOfType(FocusMemoryEmbeddingConfig.FocusCloudEmbedding.class).size());
         }
         assertEquals(0,requests.get());
     }

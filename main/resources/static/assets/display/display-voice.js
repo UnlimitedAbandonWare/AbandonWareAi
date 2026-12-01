@@ -1,7 +1,7 @@
 (function(root,factory){if(typeof module==='object'&&module.exports)module.exports=factory();else root.DisplayVoice=factory();})(typeof globalThis!=='undefined'?globalThis:this,function(){
   'use strict';
   function createCapture({client,env=globalThis,onChange=()=>{},setTimer=setTimeout,clearTimer=clearTimeout,continuous=false,now=()=>performance.now(),deviceId=()=>'',onDeviceFallback=()=>{},segmentSeconds=()=>0,sttPolicy=()=>null,autoVoiceConsent=()=>false}){
-    const state={phase:'OFF',message:'음성 시작을 누른 동안만 서버로 전송합니다.',frames:0,bytes:0,level:0,reconnects:0,segments:0,events:[],sttPausedReason:null,droppedAudioMs:0,deviceLabel:'',permission:'not_requested',inputRate:null,audioContext:null,errorCode:null,errorStage:null,lastFrameAt:null,lastSendAt:null};let current=null,completing=null,wanted=false,run=0,recoveryTimer=null;
+    const state={phase:'OFF',message:'음성 시작을 누른 동안만 서버로 전송합니다.',frames:0,bytes:0,level:0,reconnects:0,segments:0,events:[],sttPausedReason:null,droppedAudioMs:0,deviceLabel:'',permission:'not_requested',inputRate:null,audioContext:null,errorCode:null,errorStage:null,lastFrameAt:null,lastSendAt:null};let current=null,completing=null,wanted=false,run=0,recoveryTimer=null,lastReconnectKick=-Infinity;
     const standalone=()=>client.state.role==='STANDALONE';
     let focusActive=false,screenLock=null,screenPending=null;
     const needsScreen=()=>focusActive||!!current&&!current.closed;
@@ -23,13 +23,18 @@
       const errorCode=/^[a-z_][a-z0-9_]{0,63}$/.test(error?.message||'')?error.message:error?.message==='display-timeout'?'display_timeout':state.errorCode||'audio_transport_failed';
       const fields={stage,httpStatus:Number.isInteger(error?.status)?error.status:0,epoch:client.state.epoch||0,
         producerMismatch:error?.message==='event_owner_required'||client.state.testStatus?.relay?.eventOwner==='OTHER CLIENT',
-        lastFrameAgeMs:state.frames&&m?Math.max(0,Math.min(600000,Math.round(now()-m.lastFrame))):null,errorCode};
+        lastFrameAgeMs:state.lastFrameAt!=null?Math.max(0,Math.min(600000,Math.round(now()-state.lastFrameAt))):null,errorCode};
       event('capture_error',fields);try{void client.captureDiagnostic?.(fields)?.catch?.(()=>{});}catch{}
     }
     const apiLimit=error=>/^(?:asr_(?:budget_[a-z_]+|quota_exceeded|rate_limited|auth_failed|audio_format_invalid)|display_rate_limited)$/.test(error?.message||'');
     const apiMessage='수음 유지 · 전사 API 제한으로 전사 대기 중 (대기 구간은 저장하지 않습니다).';
     async function pauseApi(m,error){
       if(current!==m||m.closed||!wanted)return;
+      if(['asr_auth_failed','asr_quota_exceeded','asr_rate_limited'].includes(error.message)){
+        state.errorCode=error.message;state.sttPausedReason=error.message;
+        // Terminal STT failures release the microphone before awaiting server cleanup.
+        await stop('전사 인증 또는 사용 한도 오류로 마이크를 중지했습니다. 오류를 확인한 뒤 다시 시작해 주세요.',true);return;
+      }
       m.apiPaused=true;m.reconnecting=false;m.plannedRenewal=false;m.serverReady=false;wakePump(m);discard(m,'api_paused');clearTimer(m.roll);
       state.sttPausedReason=error.message;event('STT_API_PAUSED',{reason:error.message});
       await client.endVoice({finish:true}).catch(()=>{});m.serverAttempted=false;
@@ -45,7 +50,7 @@
       m.media.getAudioTracks().forEach(t=>{
         t.onended=()=>{if(current!==m||m.closed)return;if(continuous)void reacquire(m);else{state.errorCode='microphone_device_ended';void stop('마이크 연결이 종료됐습니다.',true);}};
         t.onmute=()=>{if(current!==m||m.closed)return;m.inputWaiting=true;event('audio_waiting',{reason:'microphone_muted'});report('WAITING','입력 대기 · 마지막 전사를 유지합니다.');};
-        t.onunmute=()=>{if(current!==m||m.closed)return;m.lastFrame=now();state.lastFrameAt=Math.round(m.lastFrame);m.inputWaiting=false;state.errorCode=null;event('audio_resumed');report('LISTENING','수음 중 · 입력 재개');};
+        t.onunmute=()=>{if(current!==m||m.closed)return;m.inputWaiting=false;state.errorCode=null;event('audio_resumed');report('LISTENING','수음 중 · 입력 재개');};
       });
     }
     async function permissionStatus(m){
@@ -82,7 +87,7 @@
     function renewalMs(){const seconds=Number(segmentSeconds());return standalone()&&seconds>=5&&seconds<=60?seconds*1000:Math.max(5000,Math.min(540000,Number(client.state.audioRenewAfterMs||client.state.testStatus?.asr?.renewAfterMs)||540000));}
     async function stop(message='마이크를 중지했습니다. 진행 중인 답변도 취소됩니다.',failed=false,drain=false,rolling=false){
       if(!rolling){wanted=false;run++;clearTimer(recoveryTimer);}
-      const m=current||completing;if(!m||drain&&m.finishing)return;current=null;completing=m;event('MIC_SESSION_STOP',{reason:failed?(state.errorCode||'fatal_capture_error'):'user_stop',...(state.errorStage?{stage:state.errorStage}:{})});m.closed=!drain;clearTimer(m.timer);clearTimer(m.watch);clearTimer(m.roll);clearTimer(m.permission);clearTimer(m.retry);if(!drain){wakePump(m);discard(m,'capture_stopped');}m.permissionStatus?.removeEventListener?.('change',m.permissionChanged);
+      const stoppingRun=run;const m=current||completing;if(!m||drain&&m.finishing)return;current=null;completing=m;event('MIC_SESSION_STOP',{reason:failed?(state.errorCode||'fatal_capture_error'):'user_stop',...(state.errorStage?{stage:state.errorStage}:{})});m.closed=!drain;clearTimer(m.timer);clearTimer(m.watch);clearTimer(m.roll);clearTimer(m.permission);clearTimer(m.retry);if(!drain){wakePump(m);discard(m,'capture_stopped');}m.permissionStatus?.removeEventListener?.('change',m.permissionChanged);
       void screenWake();
       if(m.media&&!m.tracksStopped){m.tracksStopped=true;m.media.getTracks().forEach(t=>{t.onended=t.onmute=t.onunmute=null;t.stop();});}
       // Page suspension can delay AudioContext.close(). Stop the server without
@@ -100,9 +105,9 @@
         if(m.serverAttempted){await client.endVoice({...drain?{finish:true}:{},autoVoiceStop:!rolling});if(drain&&!client.state.autoVoiceSettings?.modeEnabled&&client.state.audioFinished!==true){message='마이크는 꺼졌지만 마지막 전사 완료는 확인되지 않았습니다.';failed=true;}}
       }catch{state.errorCode='audio_finish_unconfirmed';message='마이크는 꺼졌지만 마지막 전사 완료는 확인되지 않았습니다.';failed=true;await client.endVoice().catch(()=>{});}
       finally{clearTimer(deadline);m.closed=true;wakePump(m);discard(m,'capture_stopped');m.node?.disconnect();if(m.context&&!m.contextClosed){m.contextClosed=true;void m.context.close().catch(()=>{});}if(completing===m)completing=null;}
-      report(failed?'ERROR':'OFF',message);
+      if(run===stoppingRun)report(failed?'ERROR':'OFF',message);
     }
-    function watchdog(m){if(m.closed)return;if(now()-m.lastFrame>5000&&!m.inputWaiting){m.inputWaiting=true;state.errorCode=null;event('audio_waiting',{reason:'input_gap'});report('WAITING','입력 대기 · 마지막 전사를 유지합니다.');}m.watch=setTimer(()=>watchdog(m),1000);}
+    function watchdog(m){if(m.closed)return;if(m.context?.state==='suspended'&&!m.thawing&&wanted){m.thawing=resume().finally(()=>{m.thawing=null;});}if(now()-m.lastFrame>5000&&!m.inputWaiting){m.inputWaiting=true;state.errorCode=null;event('audio_waiting',{reason:'input_gap'});report('WAITING','입력 대기 · 마지막 전사를 유지합니다.');}m.watch=setTimer(()=>watchdog(m),1000);}
     function waitForAudio(m,error){
       if(m.closed||!wanted)return;m.reconnecting=false;m.plannedRenewal=false;m.serverReady=false;m.waiting=true;trim(m);
       clearTimer(m.roll);clearTimer(m.retry);event('audio_waiting',{reason:/^[a-z_]{1,64}$/.test(error?.message||'')?error.message:'transport'});
@@ -164,7 +169,7 @@
       if(client.state.autoVoiceSettings?.modeEnabled&&!autoVoiceConsent()){state.errorCode='auto_voice_consent_required';report('ERROR','먼저 안내와 동의를 확인하고 대화 준비를 눌러 주세요.');return false;}
       if(!resuming){wanted=true;run++;state.segments=0;state.reconnects=0;}else if(!wanted)return false;
       if(!supported()||!client.state.audioAvailable||(continuous&&!standalone()&&(client.state.role!=='PHONE'||!client.state.linked))){state.errorCode=null;state.errorStage='precheck';diagnostic(Error('capture_precheck_failed'),'precheck');report('ERROR','휴대폰 연결, 마이크 지원과 전사 서버 설정을 확인해 주세요.');return false;}
-      const m={queue:[],queuedBytes:0,sequence:0,closed:false,busy:false,serverReady:false,starting:true,lastFrame:now(),staleRetries:0};current=m;state.frames=state.bytes=state.level=0;state.errorCode=null;state.errorStage=null;state.sttPausedReason=null;state.permission='requesting';report('STARTING',resuming?'다음 전사 구간을 시작합니다.':'마이크 권한을 확인하고 있습니다.');
+      const m={queue:[],queuedBytes:0,sequence:0,closed:false,busy:false,serverReady:false,starting:true,lastFrame:now(),staleRetries:0};current=m;state.frames=state.bytes=state.level=0;state.lastFrameAt=state.lastSendAt=null;state.errorCode=null;state.errorStage=null;state.sttPausedReason=null;state.permission='requesting';report('STARTING',resuming?'다음 전사 구간을 시작합니다.':'마이크 권한을 확인하고 있습니다.');
       try{
         const selected=sttPolicy();m.sttPolicy=selected?Object.freeze({...selected,allowedFallbacks:Object.freeze([...(selected.allowedFallbacks||[])])}):null;
         m.autoVoiceConsent=autoVoiceConsent()===true;
@@ -215,17 +220,16 @@
     // lock without dropping the mic, the queue, or the server segment.
     async function resume(){
       const m=current;if(!m||m.closed)return false;
-      m.lastFrame=now();state.lastFrameAt=Math.round(m.lastFrame);
       if(m.context){
         state.audioContext=m.context.state;
-        if(m.context.state==='suspended'){try{await m.context.resume();}catch{}state.audioContext=m.context.state;if(m.context.state==='running')event('audio_resumed',{reason:'context_resumed'});}
+        if(m.context.state==='suspended'){try{await m.context.resume();}catch{}if(current!==m||m.closed||!wanted)return false;state.audioContext=m.context.state;if(m.context.state==='running')event('audio_resumed',{reason:'context_resumed'});}
       }
       void screenWake();
       if(m.media?.getAudioTracks().some(t=>t.readyState==='ended'))return reacquire(m);
       if(m.waiting&&!m.retry)void renew(m);
       return m.context?m.context.state!=='suspended':true;
     }
-    async function reconnect(){const m=current;if(!m||m.closed||!wanted){await client.reconnect({preserveSession:true});return false;}if(m.starting)return false;if(m.reconnecting)return m.renewalDone;await renew(m,false,true);return !m.closed;}
+    async function reconnect(){const m=current,stamp=now();if(!m||m.closed||!wanted){if(stamp-lastReconnectKick<1000)return false;lastReconnectKick=stamp;await client.reconnect({preserveSession:true});return false;}if(m.starting)return false;if(m.reconnecting)return m.renewalDone;if(stamp-lastReconnectKick<1000)return !m.closed;lastReconnectKick=stamp;await renew(m,false,true);return !m.closed;}
     return {state,supported,start,stop,resume,reconnect,deviceChanged,setFocusActive,finish:()=>stop('마지막 전사를 받고 마이크를 중지했습니다.',false,true),isActive:()=>current!==null};
   }
   return {createCapture};

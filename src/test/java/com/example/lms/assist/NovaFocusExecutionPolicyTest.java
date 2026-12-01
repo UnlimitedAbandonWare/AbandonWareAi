@@ -107,8 +107,38 @@ class NovaFocusExecutionPolicyTest {
                 var g=new com.example.lms.learning.gemini.GeminiGateway.GroundedAnswer("원문",f.choices.get(r.getModel()).modelId(),metadata,List.of("원문"),true);
                 return new ChatResult("원문",g.model(),false,Set.of(),List.of(),g);
             };
-            var error=assertThrows(IllegalStateException.class,()->f.answer(selection("FIXED",A,"GEMINI_WEBSEARCH_ONLY",true,List.of(B))));
-            assertEquals(observed?"focus_search_attribution_unavailable":"focus_search_not_observed",error.getMessage());assertEquals(1,f.calls.size());
+            if(observed){
+                // Broken attribution on an observed answer still fails on the first call.
+                var error=assertThrows(IllegalStateException.class,()->f.answer(selection("FIXED",A,"GEMINI_WEBSEARCH_ONLY",true,List.of(B))));
+                assertEquals("focus_search_attribution_unavailable",error.getMessage());assertEquals(1,f.calls.size());
+            }else{
+                // Ungrounded after the re-ask degrades to an unverified publish (never a fake observed).
+                var result=f.adapter.answerResult(7L,"안녕?",null,null,
+                    new NovaFocusHistoryService.Context(List.of(),"",List.of(),List.of(),selection("FIXED",A,"GEMINI_WEBSEARCH_ONLY",true,List.of(B)),2),null,()->true);
+                assertEquals("synthetic answer",result.text());assertNull(result.grounding());assertEquals(2,f.calls.size());
+                assertEquals("search_unverified",TraceStore.get("focus.search.degraded"));
+            }
+        }
+    }
+    @Test void unobservedExclusiveDegradesToUnverifiedAnswer() throws Exception {
+        try(var f=new Fixture()){
+            f.geminiChoices();f.response=f::ungrounded;
+            var result=f.adapter.answerResult(7L,"최신 소식을 찾아줘",null,null,
+                new NovaFocusHistoryService.Context(List.of(),"",List.of(),List.of(),selection("FIXED",A,"GEMINI_WEBSEARCH_ONLY",true,List.of(B)),2),null,()->true);
+            assertEquals("원문",result.text());assertNull(result.grounding());assertEquals(2,f.calls.size());
+            assertEquals(Boolean.TRUE,TraceStore.get("focus.search.groundingRetry"));
+            assertEquals("search_unverified",TraceStore.get("focus.search.degraded"));
+            assertEquals("search_not_observed",TraceStore.get("focus.search.groundingStatus"));
+        }
+    }
+    @Test void unobservedExclusiveReaskPublishesGroundedAnswer() throws Exception {
+        try(var f=new Fixture()){
+            f.geminiChoices();var attempt=new java.util.concurrent.atomic.AtomicInteger();
+            f.response=r->attempt.incrementAndGet()==1?f.success(r):f.grounded(r);
+            var result=f.adapter.answerResult(7L,"최신 소식을 찾아줘",null,null,
+                new NovaFocusHistoryService.Context(List.of(),"",List.of(),List.of(),selection("FIXED",A,"GEMINI_WEBSEARCH_ONLY",true,List.of(B)),2),null,()->true);
+            assertEquals("원문",result.text());assertNotNull(result.grounding());assertEquals(2,f.calls.size());
+            assertEquals(Boolean.TRUE,TraceStore.get("focus.search.groundingRetry"));
         }
     }
     @Test void dedicatedResultRejectsDifferentModelOrLateCancellation() throws Exception {
@@ -349,6 +379,12 @@ class NovaFocusExecutionPolicyTest {
             var cfg=config.getModels().get(id.substring("llmrouter.".length()));cfg.setProvider("gemini");cfg.setName(id.equals(A)?"gemini-3.8-flash":"gemini-3.5-flash-lite");
             choices.put(id,new ChatModelCatalogService.Choice(id,"gemini",id.substring("llmrouter.".length()),cfg.getName(),"configured",true,"","unknown","server_catalog",false,List.of(),List.of(),true,false,Map.of("googleSearchSupported",true)));
         }}
+        ChatResult ungrounded(ChatRequestDto r){
+            var g=new com.example.lms.learning.gemini.GeminiGateway.GroundedAnswer("원문",choices.get(r.getModel()).modelId(),
+                new com.example.lms.learning.gemini.GeminiGateway.GroundingMetadata(List.of(),List.of(),List.of(),
+                    new com.example.lms.learning.gemini.GeminiGateway.SearchEntryPoint("<div>Suggestions</div>")),List.of("원문"),true);
+            return new ChatResult("원문",g.model(),false,Set.of(),List.of(),g);
+        }
         ChatResult grounded(ChatRequestDto r){
             var g=new com.example.lms.learning.gemini.GeminiGateway.GroundedAnswer("원문",choices.get(r.getModel()).modelId(),
                 new com.example.lms.learning.gemini.GeminiGateway.GroundingMetadata(List.of("query"),

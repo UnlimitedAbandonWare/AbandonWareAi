@@ -1,9 +1,7 @@
 ---
 name: demo1-ops-surface-thin
-description: >-
-  Use when demo-1 agent-prompts/targets ops residue bloats the ops surface;
-  archives closed directives only via a WhatIf-first Move script. Never a
-  replacement for demo1-safe-cleanup or demo1-completed-directive-cleanup.
+description: "Use when ops residue bloats the ops surface; archive closed directives · 운영 정리"
+# Use when ops residue bloats the ops surface; archive closed directives.
 ---
 
 # demo1-ops-surface-thin (OSTP)

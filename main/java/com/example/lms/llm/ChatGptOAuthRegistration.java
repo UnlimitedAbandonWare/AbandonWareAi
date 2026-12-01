@@ -60,6 +60,11 @@ public class ChatGptOAuthRegistration {
         return ownerHash != null && ownerHash.matches("[0-9a-f]{64}") && ownerHash.equals(registeredOwnerHash);
     }
 
+    /** Pure configured-layout check; reads no credential content and grants no management permission. */
+    public boolean recoveryStoreMatches(Path fixedRoot) {
+        return enabled && com.example.lms.service.ChatGptOAuthCliLoginFlow.storeMatches(fixedRoot, credentials, catalog);
+    }
+
     private boolean ownerAllowed(String ownerHash) {
         return !ownAccountOnly || ownerHash != null && ownerHash.matches("[0-9a-f]{64}")
                 && ownerHash.equals(registeredOwnerHash) && accountRef != null && !accountRef.isBlank();
@@ -74,7 +79,7 @@ public class ChatGptOAuthRegistration {
                 JsonNode subject = JSON.readTree(java.util.Base64.getUrlDecoder().decode(parts[1])).path("sub");
                 if (subject.isTextual()) source = subject.textValue();
             }
-        } catch (Exception invalidPayload) { /* Use the harness's safe fallback precedence. */ }
+        } catch (Exception invalidPayload) { org.slf4j.LoggerFactory.getLogger(ChatGptOAuthRegistration.class).debug("id_token payload not decodable; fingerprint fallback used"); /* Use the harness's safe fallback precedence. */ }
         for (String field : List.of("refresh_token", "access_token", "client_id")) {
             if (!source.isEmpty()) break;
             JsonNode value = credentials.path(field);
@@ -348,9 +353,15 @@ public class ChatGptOAuthRegistration {
         Path canonical = Path.of(".secrets/chatgpt_oauth_credentials.json").toAbsolutePath().normalize();
         Path harness = Path.of("scripts/chatgpt_oauth_flow.py").toAbsolutePath().normalize();
         if (!canonical.equals(credentials) || !Files.isRegularFile(harness)) return false;
-        Process process = new ProcessBuilder("python", "-B", harness.toString(),
-                "--root", Path.of(".").toAbsolutePath().normalize().toString(),
-                "--buffer", Long.toString(refreshBufferSeconds), "get-token")
+        Path limitedHelper = Path.of("scripts/chatgpt_oauth_refresh_limited.ps1").toAbsolutePath().normalize();
+        ProcessBuilder launch = elevatedProcess() && Files.isRegularFile(limitedHelper)
+                ? new ProcessBuilder("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                        "-File", limitedHelper.toString(),
+                        "-Root", Path.of(".").toAbsolutePath().normalize().toString())
+                : new ProcessBuilder("python", "-B", harness.toString(),
+                        "--root", Path.of(".").toAbsolutePath().normalize().toString(),
+                        "--buffer", Long.toString(refreshBufferSeconds), "get-token");
+        Process process = launch
                 .redirectOutput(ProcessBuilder.Redirect.DISCARD)
                 .redirectError(ProcessBuilder.Redirect.DISCARD).start();
         try {
@@ -359,6 +370,23 @@ public class ChatGptOAuthRegistration {
             return process.exitValue() == 0;
         } finally {
             if (process.isAlive()) process.destroyForcibly();
+        }
+    }
+
+    /** Elevated-token probe (High Mandatory Level SID): under an elevated JVM
+        the refresh write must run through the /RL LIMITED scheduled-task
+        helper so the credentials file keeps the normal user's owner. An
+        unknown answer keeps the direct path (same behavior as before). */
+    private static boolean elevatedProcess() {
+        try {
+            Process probe = new ProcessBuilder("whoami", "/groups", "/fo", "csv", "/nh")
+                    .redirectError(ProcessBuilder.Redirect.DISCARD).start();
+            String groups = new String(probe.getInputStream().readAllBytes(),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            return probe.waitFor(10, TimeUnit.SECONDS) && probe.exitValue() == 0
+                    && groups.contains("S-1-16-12288");
+        } catch (Exception unavailable) {
+            return false;
         }
     }
 

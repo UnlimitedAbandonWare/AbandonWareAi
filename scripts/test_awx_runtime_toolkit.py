@@ -7,8 +7,31 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+# [WHY 2026-10-25] `python -m unittest <path>` loads this file as a
+# [WHY 2026-10-25] namespace-package member, so neither the checkout root nor
+# [WHY 2026-10-25] scripts/ lands on sys.path; insert both so `scripts.*` and
+# [WHY 2026-10-25] sibling imports resolve under every documented invocation.
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import awx_mcp_toolbox as toolbox
 import awx_mcp_stdio_server as bridge
+
+# [WHY 2026-10-26] transport_smoke sends a hardcoded 3s/6s execution budget in
+# [WHY 2026-10-26] _meta; the assertions only need the server-enforced deadline
+# [WHY 2026-10-26] to fire, not its full duration. Clamping at the existing
+# [WHY 2026-10-26] send_rpc seam keeps every assertion against a real
+# [WHY 2026-10-26] request_timeout while saving ~1.5s per uncached smoke.
+_PROBE_BUDGET_MS = 1500
+
+
+def _bounded_probe_budget(params):
+    if isinstance(params, dict) and isinstance(params.get("_meta"), dict):
+        meta = dict(params["_meta"])
+        if type(meta.get("awx/executionTimeoutMs")) is int:
+            meta["awx/executionTimeoutMs"] = min(meta["awx/executionTimeoutMs"], _PROBE_BUDGET_MS)
+            params = dict(params, _meta=meta)
+    return params
 
 
 class RuntimeToolkitTest(unittest.TestCase):
@@ -180,6 +203,10 @@ class RuntimeToolkitTest(unittest.TestCase):
         client = toolbox.RuntimeToolkit()
         client.http_snapshot = Mock(return_value={"springPid": 1, "FULL_LOAD_READY": False, "requiredTotal": 3, "requiredReady": 1})
         client.publish = Mock(return_value=True)
+        send_rpc = client.send_rpc
+        def bounded_send(method, params=None):
+            return send_rpc(method, _bounded_probe_budget(params))
+        client.send_rpc = bounded_send
         self.addCleanup(client.stop)
         return client
 

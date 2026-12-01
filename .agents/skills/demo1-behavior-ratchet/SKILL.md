@@ -1,6 +1,7 @@
 ---
 name: demo1-behavior-ratchet
-description: Use when landed behavior/rules must not silently revert (원복/되돌리기/revert/회귀 잠금/래칫/behavior ratchet) — after a patch lands run `check` then `update`; a locked entry can only be released by a user-approved ADR + `unlock`.
+description: >-
+  Use when landed behavior/rules must not silently revert (원복/회귀 잠금).
 ---
 
 # demo1-behavior-ratchet — one-way lock for landed behavior

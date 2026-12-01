@@ -76,10 +76,11 @@ class Cli:
         self.catalog_path.write_text(json.dumps(rows), encoding="utf-8")
         return self.catalog_path
 
-    def run(self, *args, now=PRE):
+    def run(self, *args, now=PRE, use_catalog=True):
         cmd = [sys.executable, "-B", str(TOOL), *args,
-               "--catalog", str(self.catalog_path),
                "--usage-log", str(self.usage)]
+        if use_catalog:
+            cmd += ["--catalog", str(self.catalog_path)]
         if now is not None and args[0] in ("resolve", "check", "plan"):
             cmd += ["--now", now]
         env = dict(os.environ, PYTHONIOENCODING="utf-8")
@@ -187,6 +188,29 @@ class CheckTest(unittest.TestCase):
                                   "chatgpt-oauth:gpt-5.6-luna",
                                   "--observed", "gpt-5.5")
         self.assertEqual((rc, out["verdict"]), (1, "SILENT_FALLBACK"))
+
+    # 7d. live-probe regression (devin-chat-live-probe-20261019): UI/server
+    #     report a bare modelId + provider without the route prefix — never
+    #     LOCAL_BEFORE_CUTOFF; with catalog+provider it resolves to the route.
+    def test_07d_bare_modelid_provider_not_local(self):
+        rc, out, _ = self.cli.run("check", "--selected", "llmrouter.api3",
+                                  "--observed", "openai/gpt-oss-120b",
+                                  "--provider", "groq")
+        self.assertEqual((rc, out["verdict"]), (0, "OK"))
+        rc, out, _ = self.cli.run("check", "--selected", "llmrouter.api3",
+                                  "--observed", "openai/gpt-oss-120b",
+                                  "--provider", "groq", use_catalog=False)
+        self.assertEqual(out["verdict"], "SILENT_FALLBACK")
+
+    # 7e. real local ids still flagged, provider absent or a local provider
+    def test_07e_local_ids_still_flagged(self):
+        for extra in ([], ["--provider", "Ollama"]):
+            for observed in ("qwen3.5:9b", "gemma4:26b", "ollama:qwen3.5:9b"):
+                rc, out, _ = self.cli.run("check", "--selected", "llmrouter.api3",
+                                          "--observed", observed, *extra)
+                self.assertEqual((rc, out["verdict"]),
+                                 (1, "LOCAL_BEFORE_CUTOFF"),
+                                 (observed, extra, out))
 
 
 class UsageAndBudgetTest(unittest.TestCase):
@@ -513,6 +537,104 @@ class SpendGateEnvTest(unittest.TestCase):
         out = run_guard("0")
         self.assertIn("paid_blocked_kill_switch", out)
         self.assertEqual(["False", "True"], verdicts(out))
+
+
+class WireObservationTest(unittest.TestCase):
+    """22-25. model_policy_step prefers providerUsed/modelUsed wire fields
+    (sse-provider-field: the final SSE event and the sync body share the
+    @JsonUnwrapped GenerationObservation contract), falls back to the
+    observedProvider/observedModel aliases and then to the operator flag,
+    and reports the harvest source as wire|flag."""
+
+    class _Resp:
+        """Minimal urlopen response: status + headers + one JSON body."""
+
+        def __init__(self, payload, headers=None, status=200):
+            self.status = status
+            self.headers = headers or {}
+            self._body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, _size=-1):
+            return self._body
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.cli = Cli(Path(self._td.name))
+        self.cli.write_catalog(catalog())
+        spec = importlib.util.spec_from_file_location("tmp_tool", TOOL)
+        self.tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.tool)
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def _step(self, payload, headers=None, **kw):
+        orig = self.tool.urllib.request.urlopen
+        self.tool.urllib.request.urlopen = \
+            lambda req, timeout=None: self._Resp(payload, headers)
+        try:
+            # cross_provider selects llmrouter.api3 (modelId
+            # openai/gpt-oss-120b) so a groq-observed answer checks OK.
+            return self.tool.model_policy_step(
+                "local", "http://127.0.0.1:9", "cross_provider",
+                catalog_path=str(self.cli.catalog_path),
+                usage_log=str(self.cli.usage),
+                now=self.tool.parse_now(PRE), **kw)
+        finally:
+            self.tool.urllib.request.urlopen = orig
+
+    # 22. new-server wire fields win; sources reported as wire
+    def test_22_wire_fields_preferred(self):
+        out = self._step({"type": "final", "data": "OK",
+                          "modelUsed": "openai/gpt-oss-120b",
+                          "providerUsed": "groq"})
+        self.assertEqual(out["send"], "sent")
+        self.assertEqual(out["observedModel"], "openai/gpt-oss-120b")
+        self.assertEqual(out["observedProvider"], "groq")
+        self.assertEqual(out["modelSource"], "wire")
+        self.assertEqual(out["providerSource"], "wire")
+        self.assertEqual(out["checkVerdict"], "OK")
+
+    # 23. old server without providerUsed: observedProvider alias + header
+    #     still count as wire
+    def test_23_observed_alias_and_header_still_wire(self):
+        out = self._step({"type": "final", "data": "OK",
+                          "modelUsed": "openai/gpt-oss-120b",
+                          "observedProvider": "groq"})
+        self.assertEqual(out["observedProvider"], "groq")
+        self.assertEqual(out["providerSource"], "wire")
+        self.assertEqual(out["checkVerdict"], "OK")
+        out = self._step({"type": "final", "data": "OK",
+                          "modelUsed": "openai/gpt-oss-120b"},
+                         headers={"x-provider-used": "groq"})
+        self.assertEqual(out["observedProvider"], "groq")
+        self.assertEqual(out["providerSource"], "wire")
+
+    # 24. wire silent -> operator flag fallback, reported as flag
+    def test_24_operator_flag_fallback(self):
+        out = self._step({"type": "final", "data": "OK"},
+                         observed="openai/gpt-oss-120b", provider="groq")
+        self.assertEqual(out["observedModel"], "openai/gpt-oss-120b")
+        self.assertEqual(out["observedProvider"], "groq")
+        self.assertEqual(out["modelSource"], "flag")
+        self.assertEqual(out["providerSource"], "flag")
+        self.assertEqual(out["checkVerdict"], "OK")
+
+    # 25. wire beats an operator flag that disagrees
+    def test_25_wire_beats_flag(self):
+        out = self._step({"type": "final", "data": "OK",
+                          "modelUsed": "openai/gpt-oss-120b",
+                          "providerUsed": "groq"},
+                         provider="Ollama")
+        self.assertEqual(out["observedProvider"], "groq")
+        self.assertEqual(out["providerSource"], "wire")
+        self.assertEqual(out["checkVerdict"], "OK")
 
 
 if __name__ == "__main__":

@@ -60,8 +60,6 @@ public class WebSearchRetriever implements ContentRetriever {
     private final com.example.lms.service.rag.detector.GameDomainDetector domainDetector;
     // 교육 토픽 분류기: 교육 도메인일 때 스니펫 필터링에 사용된다.
     private final com.example.lms.service.rag.filter.EducationDocClassifier educationClassifier;
-    private static final Pattern META_TAG = Pattern.compile("\\[[^\\]]+\\]");
-    private static final Pattern TIME_TAG = Pattern.compile("\\b\\d{1,2}:\\d{2}\\b");
     /* 🔵 봇/캡차 페이지 힌트 */
     /* 등에서 반환되는 캡차/봇 차단 힌트 제거용 */
     private static final Pattern CAPTCHA_HINT = Pattern.compile(
@@ -97,9 +95,8 @@ public class WebSearchRetriever implements ContentRetriever {
         if (raw == null)
             return "";
 
-        String s = META_TAG.matcher(raw).replaceAll("");
-        s = TIME_TAG.matcher(s).replaceAll("");
-        return s.replace("\n", " ").trim();
+        // Bracketed terms and clock times may be query constraints, not metadata.
+        return raw.replace("\n", " ").trim();
     }
 
     /**
@@ -380,6 +377,21 @@ public class WebSearchRetriever implements ContentRetriever {
             }
         }
 
+        // Admit the original leg before mapping its preprocessed representation.
+        // A denied new search may still use already-fetched, site-matching evidence.
+        boolean queryAliasAllowed = usedPrefetched
+                || SelfAskSearchBudget.tryQueryAlias(requestedIdentityQuery, normalized);
+        if (!queryAliasAllowed) {
+            TraceStore.put("webSearch.queryAliasDenied", true);
+            TraceStore.put("webSearch.providerFailureClass", "timeout_or_budget");
+            if (siteReuseSeed == null || siteReuseSeed.isEmpty()) {
+                traceWebSearchCounts(normalized, k, 0, 0, null);
+                return java.util.Collections.emptyList();
+            }
+            first = siteReuseSeed;
+            usedPrefetched = true;
+            TraceStore.put("webSearch.siteFilterReuseSeedCount", siteReuseSeed.size());
+        }
         if (!usedPrefetched) {
             if (!prefetchSnips.isEmpty()) {
                 TraceStore.put("webSearch.prefetch.decision", "fresh_search");
@@ -428,7 +440,7 @@ public class WebSearchRetriever implements ContentRetriever {
         // intentionally swallowed to avoid impacting the main retrieval.
         List<String> supplemental = java.util.Collections.emptyList();
         // Only fan-out when the primary provider returned fewer than the desired count.
-        if (multiSearch != null && (first == null || first.size() < k)
+        if (queryAliasAllowed && multiSearch != null && (first == null || first.size() < k)
                 && (!usedPrefetched
                         || (hasSiteFilters && reusedBaseSerpSource != null
                                 && reusedBaseSerpSource.contains("siteFilter:skip"))
@@ -437,11 +449,10 @@ public class WebSearchRetriever implements ContentRetriever {
                 var q = new com.acme.aicore.domain.model.WebSearchQuery(normalized);
                 // [Patch] Limit fanout to two providers (Naver, Brave) and
                 // allow up to 5 seconds to account for network variability.
-                // The block duration never exceeds the remaining request budget.
+                // Preserve the caller's answer reserve for optional fan-out.
                 long multiBudgetMs = webBudgetMs > 0 ? Math.min(5000L, Math.max(600L, webBudgetMs)) : 5000L;
-                if (requestBudget != null) {
-                    multiBudgetMs = Math.min(multiBudgetMs, requestBudget.remainingMillis());
-                }
+                multiBudgetMs = com.abandonware.ai.addons.budget.TimeBudgetContext
+                        .capOptionalWaitMillis(multiBudgetMs, 5_000L);
                 if (multiBudgetMs <= 0L) {
                     TraceStore.put("webSearch.multiSearch.budgetExhausted", true);
                     com.example.lms.search.DeadlineProbe.skip("web.multiSearch", "budget_exhausted");
@@ -458,7 +469,8 @@ public class WebSearchRetriever implements ContentRetriever {
                     supplemental = bundle.docs().stream()
                             .map(d -> {
                                 String core = (d.title() + " - " + d.snippet()).trim();
-                                return core.isBlank() ? d.url() : core;
+                                 // Preserve source identity for citations, dedupe and page augmentation.
+                                 return d.url() == null || d.url().isBlank() ? core : d.url() + " - " + core;
                             })
                             .filter(s -> s != null && !s.isBlank())
                             .toList();
@@ -527,17 +539,23 @@ public class WebSearchRetriever implements ContentRetriever {
         }
 
         // 2) 폴백: 지나친 공손어/호칭 정리
-        String courtesyQuery = normalized.replace("교수님", "교수").replace("님", "");
+        // Only recognized honorific tokens share a query; lexical and quoted forms stay intact.
+        String courtesyQuery = normalized.matches("(?s).*[\"'`<>＜＞\\p{Pi}\\p{Pf}\\p{Ps}\\p{Pe}].*")
+                ? normalized
+                : normalized.replaceAll(
+                        "(?<![\\p{L}\\p{N}_])교수님(?=(?:께서|께|의|은|이|을|과|도|만)?(?:$|[^\\p{L}\\p{N}_]))",
+                        "교수");
         Object attemptsValue = TraceStore.get("webSearch.providerAttempts");
         int attemptsUsed = attemptsValue instanceof Number n ? n.intValue() : 0;
         String failureClass = canonicalWebFailureClass(first == null ? 0 : first.size(), ranked.size(), null);
         List<String> fallback = List.of();
         if (!usedPrefetched && ranked.size() < MIN_SNIPPETS && !courtesyQuery.equals(normalized)
                 && attemptsUsed < maxAttempts
-                && (requestBudget == null || requestBudget.remainingMillis() > 0L)
+                && com.abandonware.ai.addons.budget.TimeBudgetContext.capOptionalWaitMillis(1L, 5_000L) > 0L
                 && (webBudgetMs <= 0 || System.currentTimeMillis() - webStartedMs < webBudgetMs)
                 && ("none".equals(failureClass) || "provider_empty".equals(failureClass)
-                    || "after_filter_starvation".equals(failureClass))) {
+                    || "after_filter_starvation".equals(failureClass))
+                && SelfAskSearchBudget.tryQueryAlias(requestedIdentityQuery, courtesyQuery)) {
             try {
                 TraceStore.put("webSearch.providerAttempts", attemptsUsed + 1);
                 com.example.lms.search.RequestTrace.emit("web.fallback", "call",
@@ -1138,6 +1156,13 @@ public class WebSearchRetriever implements ContentRetriever {
             if (remain <= 0) {
                 break;
             }
+            // 최소 유효 호출 시간: backoff 뒤 남는 예산이 이보다 적으면 sleep 없이 종료한다.
+            final long minUsefulAttemptMs = 300L;
+            if (remain - backoffMs < minUsefulAttemptMs) {
+                log.debug("[WebSearchRetriever] fail-soft stage={} remainMs={} backoffMs={}",
+                        "retry.skipNoBudget", remain, backoffMs);
+                break;
+            }
             backoffMs = Math.min(backoffMs, remain);
 
             try {
@@ -1158,12 +1183,16 @@ public class WebSearchRetriever implements ContentRetriever {
     private static String extractUrl(String text) {
         if (text == null)
             return null;
+        String declaredSource = HtmlTextUtil.extractSearchSourceUrl(text);
+        if (declaredSource != null) {
+            return declaredSource;
+        }
         try {
             int a = text.indexOf("href=\"");
             if (a >= 0) {
                 int s = a + 6, e = text.indexOf('"', s);
                 if (e > s) {
-                    return sanitizeUrl(text.substring(s, e));
+                    return HtmlTextUtil.normalizeUrl(text.substring(s, e));
                 }
             }
         } catch (Exception ignore) {
@@ -1214,7 +1243,7 @@ public class WebSearchRetriever implements ContentRetriever {
      */
     private Content toWebContent(String text, String url, String providerName) {
         String t = (text == null) ? "" : text;
-        String u = sanitizeUrl(url);
+        String u = HtmlTextUtil.normalizeUrl(url);
         if (u == null || u.isBlank()) {
             // fail-soft: recover from the text itself (e.g., "URL: https://..." or "[출처] https://...")
             u = extractUrl(t);

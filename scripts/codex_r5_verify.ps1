@@ -140,6 +140,7 @@ $selected = @($groups.Keys)
 if ($Wp -ne 'All') { $selected = @($Wp) }
 
 $packages = @()
+$firstFailureExit = 0
 foreach ($name in $selected) {
     $resolved = @()
     foreach ($pattern in $groups[$name]) {
@@ -159,11 +160,12 @@ foreach ($name in $selected) {
     }
     $gradleExit = $null
     $gradleStatus = 'NOT_RUN'
-    if ($runGradle -and $command) {
+    if ($runGradle -and $command -and $firstFailureExit -eq 0) {
         Push-Location $Root
         try {
             & .\gradlew.bat test @($testArgs | ForEach-Object { '--tests'; $_ })
             $gradleExit = $LASTEXITCODE
+            if ($gradleExit -ne 0) { $firstFailureExit = $gradleExit }
             $gradleStatus = if ($gradleExit -eq 0) { 'PASS' } else { 'FAIL' }
         } finally {
             Pop-Location
@@ -181,7 +183,7 @@ foreach ($name in $selected) {
         command       = $command
         gradle_status = $gradleStatus
         gradle_exit   = $gradleExit
-        tests_executed = $(if ($runGradle) { 'see gradle_exit; this runner does not parse surefire counts' } else { 'NOT_RUN' })
+        tests_executed = $(if ($null -ne $gradleExit) { 'see gradle_exit; this runner does not parse surefire counts' } else { 'NOT_RUN' })
     }
 }
 
@@ -191,11 +193,12 @@ $verifyRag = [ordered]@{
     status    = 'NOT_RUN'
     exit      = $null
 }
-if ($WithVerifyRag -and $runGradle) {
+if ($WithVerifyRag -and $runGradle -and $firstFailureExit -eq 0) {
     Push-Location $Root
     try {
         & .\Verify-RAG.bat
         $verifyRag.exit = $LASTEXITCODE
+        if ($verifyRag.exit -ne 0) { $firstFailureExit = $verifyRag.exit }
         $verifyRag.status = if ($verifyRag.exit -eq 0) { 'PASS' } else { 'FAIL' }
     } finally {
         Pop-Location
@@ -238,4 +241,4 @@ foreach ($pkg in $packages) {
 if ($WithVerifyRag) {
     Write-Output ("Verify-RAG: " + $verifyRag.status)
 }
-exit 0
+exit $firstFailureExit

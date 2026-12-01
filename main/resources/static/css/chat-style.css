@@ -1458,6 +1458,7 @@ button,
 }
 
 .admin-tools:not([open]) > :not(summary),
+details.answer-tools:not([open]) > :not(summary),
 details.response-settings:not([open]) > :not(summary),
 .diagnostics-disclosure:not([open]) > :not(summary) {
     display: none;

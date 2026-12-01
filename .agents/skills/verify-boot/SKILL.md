@@ -1,6 +1,6 @@
 ---
 name: verify-boot
-description: Use when deriving or running Desktop/Mac mini/Notebook boot
+description: "Use when deriving or running Desktop/Mac mini/Notebook boot · 부팅 검증"
 ---
 
 # Verify Boot

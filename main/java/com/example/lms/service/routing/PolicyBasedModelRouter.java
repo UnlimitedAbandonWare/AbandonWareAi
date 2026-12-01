@@ -56,6 +56,10 @@ public class PolicyBasedModelRouter implements ModelRouter {
 
     @Value("${llm.timeout-seconds:12}")
     private int timeoutSeconds;
+    // API 메인 채팅 attempt-1 상한: 기본 12s가 느린 TTFT를 자르지 않도록
+    // 비로컬 primary에만 하한을 둔다(로컬 Ollama 레인은 변경 없음).
+    @Value("${llm.main-attempt-timeout-seconds:20}")
+    private int mainAttemptTimeoutSeconds;
     @Value("${llm.fast.timeout-seconds:3}")
     private int fastTimeoutSeconds;
     @Value("${llm.high.timeout-seconds:30}")
@@ -278,6 +282,11 @@ public class PolicyBasedModelRouter implements ModelRouter {
         } else {
             String oauth = !apiFirstEnabled && !toolsRequired && policy != null && policy.complexMainRequest(query, intent)
                     && factory != null ? factory.automaticMainRoute() : null;
+            // API-first 모드에서도 명시 모델이 없으면 OAuth 메인 라우트를 먼저 시도한다
+            // (사용자 우선순위 1=chatgpt-oauth; 부재 시 api-first route-order가 이어서 폴백).
+            if (oauth == null && apiFirstEnabled && !toolsRequired && factory != null) {
+                oauth = factory.automaticMainRoute();
+            }
             if (oauth != null && factory.canServeQuietly(oauth)) {
                 selected = exactRequestedModel(oauth, targetMaxTokens);
                 selectedKey = oauth;
@@ -301,6 +310,10 @@ public class PolicyBasedModelRouter implements ModelRouter {
                     selectedKey = bound.binding().primary().target();
                     int roleTimeout = role == com.example.lms.routing.RoutingProfile.Role.MAIN_FAST ? fastTimeoutSeconds
                             : role == com.example.lms.routing.RoutingProfile.Role.MAIN_HIGH ? highTimeoutSeconds : timeoutSeconds;
+                    var boundPrimary = bound.binding().primary();
+                    if (role == com.example.lms.routing.RoutingProfile.Role.MAIN_DEFAULT
+                            && boundPrimary != null && !boundPrimary.local())
+                        roleTimeout = Math.max(roleTimeout, mainAttemptTimeoutSeconds);
                     double roleTemperature = role == com.example.lms.routing.RoutingProfile.Role.MAIN_FAST ? fastTemperature
                             : role == com.example.lms.routing.RoutingProfile.Role.MAIN_HIGH ? highTemperature : defaultTemperature;
                     selected = factory.lcWithTimeout(selectedKey,roleTemperature,null,null,null,
@@ -309,11 +322,22 @@ public class PolicyBasedModelRouter implements ModelRouter {
                     reason = "role_main";
                 } else if (apiFirstEnabled) {
                     if (factory == null) throw new IllegalStateException("routing_factory_unavailable");
-                    selectedKey = "llmrouter.auto";
-                    selected = factory.lcWithTimeout(selectedKey, defaultTemperature, null, null, null,
-                            targetMaxTokens == null || targetMaxTokens <= 0 ? 1024 : targetMaxTokens,
-                            timeoutSeconds, 0);
-                    reason = "api_first_main";
+                    // Explicit llmrouter.* preference stays the primary only when route()
+                    // actually applied it (non-base bean); FallbackAware already wraps it,
+                    // so api-first fallback order is preserved. groq api3 must not shadow
+                    // a requested route as the default.
+                    if (requestedModel != null && requestedModel.startsWith("llmrouter.")
+                            && factory.canServeQuietly(requestedModel) && selected != null
+                            && selected != fastModel && selected != highModel && selected != defaultModel) {
+                        selectedKey = requestedModel;
+                        reason = "explicit_llmrouter_preferred";
+                    } else {
+                        selectedKey = "llmrouter.auto";
+                        selected = factory.lcWithTimeout(selectedKey, defaultTemperature, null, null, null,
+                                targetMaxTokens == null || targetMaxTokens <= 0 ? 1024 : targetMaxTokens,
+                                Math.max(timeoutSeconds, mainAttemptTimeoutSeconds), 0);
+                        reason = "api_first_main";
+                    }
                 }
             }
         }
@@ -657,7 +681,8 @@ public class PolicyBasedModelRouter implements ModelRouter {
             throw new com.example.lms.llm.ModelSelectionException("model_unavailable");
         }
         // Logical cloud IDs were already resolved against the server catalog in ChatWorkflow.
-        if (factory == null || (!requested.startsWith("llmrouter.") && !factory.canServe(requested))) {
+        if (factory == null || (!requested.startsWith("llmrouter.")
+                && !com.example.lms.llm.RequestedModelSelection.oauthApiOnly(requested) && !factory.canServe(requested))) {
             throw new com.example.lms.llm.ModelSelectionException("provider_not_configured");
         }
         try {

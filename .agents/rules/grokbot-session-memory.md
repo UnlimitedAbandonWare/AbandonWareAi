@@ -4,7 +4,7 @@ trigger: always_on
 
 <!-- BEGIN GROKBOT-SESSION-MEMORY-FOR-AGY -->
 # GrokBot Session Memory Bridge for Antigravity CLI
-<!-- Synced: 2026-10-02 08:17 UTC | Sessions: 44 | Topics: 20 -->
+<!-- Synced: 2026-11-05 08:32 UTC | Sessions: 82 | Topics: 10 -->
 
 ## GrokBot Standing Context & Shared Memory
 - GrokBot and Antigravity CLI share the Project Root: `C:\AbandonWare\demo-1\demo-1\src`.
@@ -16,26 +16,26 @@ trigger: always_on
 - **AutoGrade B Assist**: B00 registered; Codex owns B02 search failure repair.
 - **Jev Gateway ZDR**: Default OFF; Hobby 403 plan gate handled via offline mock fixtures.
 - **ma312in / Adaptive Wait**: ChatWorkflow & timeout layers split; Codex owns product Java; Grok/agy assists via diagnostic probes.
-- **Clean MAX-PUSH Dynamic Rail**: Tools-only dynamic push rail; product Java stays with Codex.
+- **Clean MAX-PUSH Dynamic Rail** (2026-10-11 종료): Tools-only dynamic push rail; product Java stays with Codex.
 - **Agent Port Lease**: Dynamic port acquire/release (`demo1-agent-port-lease`).
 - **RTX 3090**: Hardware power resolved 2026-09-24. Local Ollama GPU lane is primary.
 
 ## GrokBot Recent High-Impact Sessions
-- `[2026-10-02]` **Devin log self-heal: MCP, hooks, IDE env** (`01a0faa2-88df-7c83-9ffa-985e524e736f`): Reload Devin so NEEDS_RELOAD rows can pass
-- `[2026-10-02]` **# GROK CLI 지시서 — 면접 화면(127.0.0.1:18180/chat에 뜨던 "곁 RAG** (`01a0f63a-51db-7950-b559-4e4e2978a1cd`): Overlay and tests landed; index.html still unhooked
-- `[2026-10-01]` **Codex R5 OAuth Assist Toolkit Staging** (`01a0f531-38a1-7b21-85e2-aad214711007`): R5 assist ready; null metadata already coalesced
-- `[2026-09-30]` **Jev tooling handoff and ChatGPT OAuth review** (`01a0f052-ff07-7972-9a08-c20b3e4f70d9`): R2 구현은 끝. 남은 건 서버 재기동 후 gpt-5.5 한 번 확인
-- `[2026-09-30]` **Clean Rail Kit A-E MAX-PUSH Prep** (`01a0e7ec-1eda-76d3-abf3-8e9f48006c75`): Clean rail kit A ready; product stays Codex
-- `[2026-09-30]` **JEV mock free-plan ZDR smoke Codex follow-up** (`01a0ecc9-b440-7571-b7d3-7c7c1457689a`): Hobby mock: ZDR on 403, off 200; SSOT pending
-- `[2026-09-30]` **JEV v2 R3 mock gateway and contract fixtures** (`01a0ef81-795a-7783-b3aa-8036e253994d`): Jev v2 offline mock ready; live calls 0
-- `[2026-09-30]` **Grok assist TRACE-R2 JEV lease pointers** (`01a0ec89-379a-7340-a4ba-983a79ac4ba0`): TRACE R2 rails ready; 5s pre-token abort risk
+- `[2026-10-12]` **Fetch local Spring Boot chat UI status** (`01a12f9d-a0e9-7052-8302-aa9bc57a118b`): Fetch local Spring Boot chat UI status
+- `[2026-10-12]` **Fetch local Spring Boot chat UI status** (`01a12f9d-3183-7130-af53-1477bee68fd4`): Fetch local Spring Boot chat UI status
+- `[2026-10-11]` **01a129d2-270a-7c42-90ac-fa911a1c7ede** (`01a129d2-270a-7c42-90ac-fa911a1c7ede`): 
+- `[2026-10-07]` **Codex Session Export Analysis and Assistant Prep** (`01a113d1-bd6a-7553-8c67-610683e024b2`): Assist kit ready; selftest 0, productPass false
+- `[2026-10-07]` **01a1140d-aca5-7960-8162-8a881cef51b6** (`01a1140d-aca5-7960-8162-8a881cef51b6`): 
+- `[2026-10-07]` **Web Context Injection Fix Setup Assistant** (`01a113ed-2171-7791-998f-6b9450ea99fc`): Web Context Injection Fix Setup Assistant
+- `[2026-10-06]` **Codex Assistant Tools Rules Scripts Guidelines** (`01a11357-83d0-7ed3-afd6-b47929ee1e7f`): Assist rail closed; productPass false, next NEXT_SPLIT
+- `[2026-10-06]` **Analyze Codex session evidence, patch tools/rules** (`01a1133e-6796-7221-9d90-d15b1e7b5b16`): Session 413 read-only assist rail live; productPass false
 
 ## Latest user asks to GrokBot (excerpts)
-- `[2026-09-30]` 데빈 세션인데, 해당 세션보고, 뭐 해달라고 해야하는거 같냐? 있으면 지시서 써줘. quark-mastodon이야. 해당 세션에 붙혀넣으려구. (`01a0f052-ff0...`)
-- `[2026-09-30]` 아래내용 보면 더 할거 있어보이냐?**선택된 R2 목표의 WP1–WP5를 구현·검증했고, 상태를 `DONE_OFFLINE`으로 완료했습니다.** (`01a0f052-ff0...`)
-- `[2026-10-01]` C:\Users\nninn\Downloads\m312221ain_Codex_handoff_20261001.zipC:\Users\nninn\Dow (`01a0f531-38a...`)
-- `[2026-10-01]` # GROK CLI 지시서 — 면접 화면(127.0.0.1:18180/chat에 뜨던 "곁 RAG & Display Studio")을 로컬 디버 (`01a0f63a-51d...`)
-- `[2026-10-02]` @objective-executor @demo1-devin-source-orchestrator @demo1-vibe-max-agency @dem (`01a0faa2-88d...`)
+- `[2026-10-06]` C:\Users\nninn\Downloads\PASTE_CODEX_CONTEXT_COMPRESSION_REUSE_AND_GEMINI_OPTION (`01a11357-83d...`)
+- `[2026-10-07]` PASTE_CODEX_SESSION_CONTEXT_EXPORT_JSON_ZIP_20261007.md 분석하고, 소스수정 외에(이미 코덱스가 패치 (`01a113d1-bd6...`)
+- `[2026-10-07]` C:\Users\nninn\Downloads\PASTE_CODEX_SESSION449_WEB_CONTEXT_INJECTION_FIX_202610 (`01a113ed-217...`)
+- `[2026-10-12]` READ-ONLY task - do not modify, create, or delete any file or setting. Fetch the (`01a12f9d-318...`)
+- `[2026-10-12]` READ-ONLY task - do not modify, create, or delete any file or setting. Fetch the (`01a12f9d-a0e...`)
 
 ## Quick Retrieval Commands for agy
 - Search Grok sessions/topics/asks: `python -B scripts/grok_to_agy_memory_bridge.py search <query>`

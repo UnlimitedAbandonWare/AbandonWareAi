@@ -16,7 +16,7 @@ class ChatFrontendSecurityTest {
     void chatUiScriptVersionBumpsForFeaturePoolPendingWaitAndKoreanImageFix() throws Exception {
         String html = Files.readString(Path.of("main/resources/templates/chat-ui.html"), StandardCharsets.UTF_8);
 
-        assertTrue(html.contains("/js/chat.js?v=mgain-trace-20260926"));
+        assertTrue(html.contains("/js/chat.js?v=chat23-round12-model-per-turn-20261020"));
         assertFalse(html.contains("chat-ui-20260708-feature-pool-pending-v6"));
         assertFalse(html.contains("chat-ui-20260707-rag-budget-v5"));
         assertFalse(html.contains("chat-ui-20260707-rag-heartbeat-v4"));
@@ -156,8 +156,8 @@ class ChatFrontendSecurityTest {
         assertTrue(css.contains("min-height: clamp(150px, 24vh, 220px);"));
         assertTrue(css.contains(".model-strategy-bar {\n        gap: .35rem;\n        max-height: 54px;"));
         assertTrue(css.contains(".drop-zone,\n    .input-toggle-row {\n        display: none !important;"));
-        assertTrue(html.contains("min-height: var(--top-bar-min-height);"));
-        assertTrue(html.contains("height: auto;"));
+        assertTrue(css.contains("min-height: var(--top-bar-min-height);"));
+        assertTrue(css.contains("height: auto;"));
     }
 
     @Test
@@ -348,7 +348,8 @@ class ChatFrontendSecurityTest {
 
     @Test
     void debugFxSummaryPrioritizesLocalLlmActionBeforeHarmonyObservation() throws Exception {
-        String chat = Files.readString(Path.of("main/resources/static/js/chat.js"), StandardCharsets.UTF_8);
+        String chat = Files.readString(Path.of("main/resources/static/js/chat.js"), StandardCharsets.UTF_8)
+                .replace("\r\n", "\n");
         String body = functionBody(chat, "function debugFxSummary(payload = {}) {");
         String actionHelper = functionBody(chat, "function effectiveLocalLlmDebugAction(labels = {}) {");
 
@@ -1246,7 +1247,8 @@ class ChatFrontendSecurityTest {
 
     @Test
     void operatorDebugLinksExposePipelineStatusFromChatUi() throws Exception {
-        String chat = Files.readString(Path.of("main/resources/static/js/chat.js"), StandardCharsets.UTF_8);
+        String chat = Files.readString(Path.of("main/resources/static/js/chat.js"), StandardCharsets.UTF_8)
+                .replace("\r\n", "\n");
         String html = Files.readString(Path.of("main/resources/templates/chat-ui.html"), StandardCharsets.UTF_8);
 
         assertTrue(html.contains("data-menu-action=\"open-pipeline-status\""));
@@ -1371,7 +1373,8 @@ class ChatFrontendSecurityTest {
 
     @Test
     void sessionSignalRendererExposesSessionIdInSignalBar() throws Exception {
-        String chat = Files.readString(Path.of("main/resources/static/js/chat.js"), StandardCharsets.UTF_8);
+        String chat = Files.readString(Path.of("main/resources/static/js/chat.js"), StandardCharsets.UTF_8)
+                .replace("\r\n", "\n");
 
         assertTrue(chat.contains("const sessionTraceLabel = (sessionId) =>"));
         assertTrue(chat.contains("const traceRailLabel = (traceTurn) =>"));
@@ -1488,8 +1491,8 @@ class ChatFrontendSecurityTest {
         assertTrue(chat.contains("const finalAnswerMode = (payload, model) =>"));
         assertTrue(chat.contains("payload.ragUsed ?? payload.rag_used"));
         assertTrue(chat.contains("return ragUsed === true ? \"rag\" : ragUsed === false ? \"chat\" : null;"));
-        assertTrue(chat.contains("const inferredMode = finalAnswerMode(payload, model);"));
-        assertTrue(chat.contains("const inferredMode = finalAnswerMode(payload, model);"));
+        assertTrue(chat.contains("const inferredMode = finalAnswerMode(payload, legacyModel);"));
+        assertTrue(chat.contains("const inferredMode = finalAnswerMode(payload, legacyModel);"));
     }
 
     @Test
@@ -1581,11 +1584,11 @@ class ChatFrontendSecurityTest {
     }
 
     @Test
-    void chatSearchDefaultsToDemandDrivenOff() throws Exception {
+    void chatSearchDefaultsToAutoSelected() throws Exception {
         String html = Files.readString(Path.of("main/resources/templates/chat-ui.html"), StandardCharsets.UTF_8);
 
-        assertTrue(html.contains("<option value=\"OFF\" selected>"));
-        assertFalse(html.contains("<option value=\"AUTO\" selected>"));
+        assertTrue(html.contains("<option value=\"AUTO\" selected>"));
+        assertFalse(html.contains("<option value=\"OFF\" selected>"));
     }
 
     @Test
@@ -1831,7 +1834,8 @@ class ChatFrontendSecurityTest {
         assertTrue(chat.contains("stripAssistantReasoningBlocks(text)"));
         assertTrue(chat.contains("stripAssistantReasoningBlocks(html)"));
         assertTrue(chat.contains("stripAssistantReasoningBlocks(rawHtml)"));
-        assertTrue(chat.contains("appendTextWithBreaks(bubble, filterAssistantReasoningChunk(payload.data || \"\", bubble))"));
+        assertTrue(chat.contains("const visibleText = filterAssistantReasoningChunk(payload.data || \"\", bubble);"));
+        assertTrue(chat.contains("appendTextWithBreaks(bubble, visibleText);"));
         assertFalse(chat.contains("appendTextWithBreaks(bubble, payload.data || \"\")"));
     }
 
@@ -1954,18 +1958,20 @@ class ChatFrontendSecurityTest {
     @Test
     void shortDesktopDisclosuresKeepTranscriptAndComposerReachable() throws Exception {
         String css = Files.readString(Path.of("main/resources/static/css/chat-style.css"), StandardCharsets.UTF_8);
-        String shortDesktop = cssBlockAfter(css,
-                "@media (min-width: 761px) and (max-height: 880px) {");
-        assertTrue(shortDesktop.contains("height: auto;"),
-                "short desktop chrome must not collapse the transcript or clip the composer");
-        assertTrue(shortDesktop.contains("min-height: calc(100dvh - var(--top-bar-min-height) - 20px);"));
+        String shortDesktop = cssBlockAfter(css, "@media (min-width: 761px) {");
+        assertTrue(shortDesktop.contains("max-height: min(10vh, 88px);"),
+                "open diagnostics stay height-clamped so the transcript keeps room on desktop");
         assertFalse(shortDesktop.contains("overflow: auto;"),
                 "the wrapper must not replace the transcript as the focus-scroll container");
+        String transcript = cssBlockAfter(css, ".chat-transcript-region {");
+        assertTrue(transcript.contains("min-height: 0;"),
+                "the transcript must shrink before the static composer is displaced");
         String diagnostics = cssBlockAfter(css,
                 ".chat-area-wrapper:has(> .diagnostics-disclosure[open]) > .diagnostics-disclosure[open] > .diagnostics-stack {");
         assertTrue(diagnostics.contains("max-height: min(10vh, 88px);"));
-        String settings = cssBlockAfter(css, ".chat-area-wrapper:has(> .response-settings[open]) {");
-        assertTrue(settings.contains("height: auto;"));
+        String settings = cssBlockAfter(css, ".chat-app .response-settings {");
+        assertTrue(settings.contains("max-height: min(42dvh, 360px);"));
+        assertTrue(settings.contains("overflow-y: auto;"));
     }
 
     @Test
@@ -2142,7 +2148,7 @@ class ChatFrontendSecurityTest {
         assertTrue(pillText.contains("white-space: normal;"));
         assertTrue(pillText.contains("overflow-wrap: anywhere;"));
 
-        int finalMobileStart = css.lastIndexOf("@media (max-width: 760px) {");
+        int finalMobileStart = css.indexOf("/* conversation-first-mobile */");
         assertTrue(finalMobileStart >= 0);
         String finalMobile = css.substring(finalMobileStart);
         String mobileRail = cssBlockAfter(finalMobile, ".status-rail {");

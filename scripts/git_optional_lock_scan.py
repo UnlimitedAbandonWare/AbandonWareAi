@@ -335,6 +335,11 @@ def _classify_stmt(stmt: list, path: Path, safe_helpers: set,
     if carrier is not None:
         lo, hi = carrier["open"] + 1, carrier["close"] - 1
 
+    # Honor the already-resolved protected helper before interpreting its
+    # executable argument as an unprotected direct invocation.
+    if carrier is not None and carrier["name"] in safe_helpers:
+        return None
+
     if exe_inside(lo, hi):
         return {"file": str(path), "line": start_row, "kind": "direct",
                 "snippet": snippet, "unprotected": True,

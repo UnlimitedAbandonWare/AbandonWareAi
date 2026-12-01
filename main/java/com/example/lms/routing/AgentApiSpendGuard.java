@@ -44,6 +44,8 @@ public final class AgentApiSpendGuard {
         }
         if (!explicitPaidOverride && !policy.explicitPaidOverride()
                 && "paid_quality".equals(policy.tierName(policy.tier("llm", provider)))) {
+            ApiSpendAttribution.record(purpose, provider, model, "paid_quality", "paid_model_override_required",
+                    caller, "forced", null, "blocked", null, null, "llm_paid");
             return new Decision(false, "paid_model_override_required", "forced");
         }
         String why = "verification_required";

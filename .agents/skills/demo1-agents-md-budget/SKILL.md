@@ -1,6 +1,7 @@
 ---
 name: demo1-agents-md-budget
-description: Use when adding or editing rule blocks in AGENTS.md, when agents seem to ignore rules that live past a byte budget (Codex 65,536 B here, agy ~24,000 B), or when AGENTS.md size needs checking. Detail SSOT docs live in docs/agents-rules/ and stubs point at them.
+description: "Use when adding/editing AGENTS.md rule blocks or checking its byte budget · 규칙 예산"
+# Use when adding/editing AGENTS.md rule blocks or checking its byte budget.
 ---
 
 # demo1-agents-md-budget — AGENTS.md byte-budget guard

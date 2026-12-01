@@ -249,8 +249,8 @@ class ModelLoadoutRoutingTest {
         var gateway = new com.example.lms.llm.gateway.FallbackAwareChatModel(f.model(), () -> fallback, null, null, "fixture-model", "fallback-fixture");
         ReflectionTestUtils.setField(f.router(), "defaultModel", gateway);
         assertNotNull(run(f, "근거의 모순을 검증해 주세요"));
-        assertEquals(List.of("primary", "fallback"), order);
-        assertEquals(2, f.calls().size());
+        assertEquals(List.of("primary", "primary", "fallback"), order);
+        assertEquals(3, f.calls().size());
         assertTrue(f.calls().stream().noneMatch(messages -> messages.toString().contains("### LOADOUT")));
         assertEquals(Boolean.FALSE, TraceStore.get("prompt.loadout.applied"));
     }

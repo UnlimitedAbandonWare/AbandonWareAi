@@ -98,6 +98,8 @@ APP_JAVA_CLEAN_RUNTIME_EXCLUDES = (
 ENV_REFS = (
     "NAVER_APIHUB_CLIENT_ID",
     "NAVER_APIHUB_CLIENT_SECRET",
+    "NAVER_CLIENT_ID",
+    "NAVER_CLIENT_SECRET",
     "OPENAI_API_KEY",
     "BRAVE_API_KEY",
     "BRAVE_API_KEY_FREE",
@@ -253,6 +255,20 @@ PRODUCER_KIT_FILES = (
     "scripts/awx_mcp_producer_handoff.py",
     "scripts/awx_mcp_completion_audit.py",
     "scripts/awx_mcp_control_tower_pipeline.py",
+    # [WHY 2026-11-01] wave9 follow-up B5: ship HTTP adapter/deps/docs; verifier fixture is the sole intentional test-fixture exception.
+    "scripts/awx_mcp_http_server.py",
+    "scripts/awx_mcp_http_auth.py",
+    "scripts/awx_mcp_oauth_store.py",
+    "scripts/start_awx_mcp_http.ps1",
+    "scripts/verify_awx_mcp_http_auth.ps1",
+    "scripts/test_awx_mcp_http_server.py",
+    "scripts/requirements-awx-mcp-http.txt",
+    "docs/awx-mcp-remote.md",
+    # [WHY 2026-10-25] wave9: toolbox lazy-import deps (grok:1204/kimi:1210/preflight:1408/session:1417) must ship so consumer kit handlers run
+    "scripts/awx_grok_review_adapter.py",
+    "scripts/awx_kimi_review_adapter.py",
+    "scripts/awx_session_evidence.py",
+    "scripts/agent_preflight.py",
     "__patch_drop__/producer_bundle.py",
     "__patch_drop__/producer_bundle.ps1",
     "main/resources/mcp/awx-control-tower-tools.json",
@@ -9849,9 +9865,8 @@ def setup_config_path(source_root: str, role: str) -> str:
 
 
 def setup_audit_log_path(source_root: str, role: str) -> str:
-    if role == "macmini":
-        return source_root.rstrip("/\\").replace("\\", "/") + "/.codex/awx-control-tower.audit.jsonl"
-    return str(Path(source_root) / ".codex" / "awx-control-tower.audit.jsonl")
+    # The receiving host resolves its local state directory at execution time.
+    return ""
 
 
 def producer_setup_command(

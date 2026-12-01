@@ -1,0 +1,36 @@
+{
+  "schema": "awx.config-key-owners.v1",
+  "note": "JSON-compatible YAML (JSON is YAML 1.2) so scripts stay stdlib-only. A brief that defines a key under a prefix owned by another brief gets MERGE_INTO in brief_overlap_map / fk send.",
+  "owners": {
+    "search.*": {
+      "owner": "passive-websearch-signal",
+      "files": ["configs/api-routing.yaml", "main/java/com/example/lms/service/ChatWorkflow.java"],
+      "note": "search.enabled toggle and passive web-search signal stream"
+    },
+    "vision.*": {
+      "owner": "fast-vision-direct",
+      "files": ["configs/api-routing.yaml", "static/assets/camera.html"],
+      "note": "direct fast-vision capture path and reduction knobs (768px/150KB)"
+    },
+    "input.*": {
+      "owner": "input-device-harmony",
+      "files": ["static/assets/receiver.html", "static/assets/app.js"],
+      "note": "input arbiter, remote keyboard/touch harmony on display frontend"
+    },
+    "router.*": {
+      "owner": "domain-router-shadow",
+      "files": ["main/java/com/example/lms/service/ChatWorkflow.java", "configs/router-shadow.yaml"],
+      "note": "domain router shadow-mode keys (observe-only until promoted)"
+    },
+    "remote.*": {
+      "owner": "display-remote-input-r1",
+      "files": ["static/assets/receiver.html", "main/java/com/example/lms/web/DisplayController.java"],
+      "note": "display remote-input channel r1"
+    },
+    "camera.*": {
+      "owner": "camera-capture-finish-wp2",
+      "files": ["static/assets/camera.html", "main/java/com/example/lms/web/CameraController.java"],
+      "note": "camera capture finish wp2 — 409600-byte upload cap SSOT"
+    }
+  }
+}

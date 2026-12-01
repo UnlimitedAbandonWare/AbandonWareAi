@@ -258,7 +258,7 @@ public class KeyResolver {
     }
 
     private static String resolveStrict(String label, Source... sources) {
-        int count = 0;
+        boolean conflict = false;
         String picked = null;
         List<String> set = new ArrayList<>();
 
@@ -267,19 +267,22 @@ public class KeyResolver {
                 if (s == null)
                     continue;
                 if (s.value != null) {
-                    count++;
-                    picked = s.value;
+                    if (picked == null) {
+                        picked = s.value;
+                    } else if (!picked.equals(s.value)) {
+                        conflict = true;
+                    }
                     set.add(s.name);
                 }
             }
         }
 
-        if (count == 0) {
+        if (picked == null) {
             return null;
         }
-        if (count > 1) {
+        if (conflict) {
             throw new IllegalStateException(
-                    "Conflicting " + label + " API keys: set only ONE of " + set);
+                    "Conflicting " + label + " API key aliases: " + set);
         }
         return picked;
     }

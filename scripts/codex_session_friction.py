@@ -27,6 +27,12 @@ from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
+
 # --- byte patterns counted without json parsing ------------------------------
 TRUNC_TOKEN_RE = re.compile(rb"Warning: truncated output \(original token count: (\d+)\)")
 TRUNC_LEN_RE = re.compile(rb"\[truncated, original length (\d+)\]")
@@ -51,21 +57,234 @@ SIMPLE_COUNTERS = {
 }
 
 STRUCT_MARKERS = (b'"token_usage_record"', b'"type":"compacted"', b'"name":"wait"',
-                  b'"name":"spawn_agent"', b'"name":"js"', b'McpToolCall')
+                  b'"name":"spawn_agent"', b'"name":"js"', b'McpToolCall',
+                  b'CommandExecution')
 
 FILENAME_DATE = re.compile(r"rollout-(\d{4})-(\d{2})-(\d{2})T")
 
+# --- CommandExecution(item_completed) per-script friction --------------------
+SCRIPT_NAME_RE = re.compile(
+    r"(scripts[\\/][\w.\-]+\.(?:py|ps1|cmd|bat)|__patch_drop__[\\/][\w.\-]+\.(?:py|ps1)"
+    r"|[\w.\-]+\.(?:bat|cmd))\b", re.IGNORECASE)
+INTERACTIVE_CMD_RE = re.compile(
+    r"read-host|press any key|계속하려면|아무 키|\bchoice\b|set /p|cmd\s*/c\s*pause"
+    r"|(?:^|[;&|])\s*pause\b|pause\.exe", re.IGNORECASE)
+INTERACTIVE_OUT_RE = re.compile(
+    r"press any key|계속하려면|아무 키|선택>|0~7 중에서|입력>|read-host", re.IGNORECASE)
+ENCODING_RE = re.compile(
+    r"unicode(de|en)codeerror|cp949|codec can't (?:de|en)code|illegal multibyte"
+    r"|with bom| bom ", re.IGNORECASE)
+SECRET_TEXT_RE = re.compile(
+    r"(sk-[A-Za-z0-9_\-]{8,}|rt_[A-Za-z0-9_\-]{8,}|(api[_-]?key|token|secret|password)"
+    r"[\"'=:\s]+[A-Za-z0-9_\-\.]{8,})", re.IGNORECASE)
+CREDENTIAL_HEADER_RE = re.compile(
+    r"\b(?:authorization|proxy-authorization|cookie|set-cookie)\s*:\s*[^\r\n]+",
+    re.IGNORECASE)
+BEARER_VALUE_RE = re.compile(r"\bbearer\s+[^\s\"'<>]+", re.IGNORECASE)
+ARGS_ERROR_RE = re.compile(
+    r"unrecognized argument|invalid choice|expected one argument", re.IGNORECASE)
+LONG_RUN_SECONDS = 600.0
 
-def file_in_window(path, days, today=None):
+
+def file_date(path):
     m = FILENAME_DATE.search(path.name)
     if not m:
-        return False
+        return None
     try:
-        d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
     except ValueError:
+        return None
+
+
+def file_in_window(path, days, today=None):
+    d = file_date(path)
+    if d is None:
         return False
     today = today or date.today()
     return today - timedelta(days=days - 1) <= d <= today + timedelta(days=1)
+
+
+def parse_since(value):
+    """--since: 'YYYY-MM-DD' 또는 정수 일수(오늘 기준 과거 N일)."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        try:
+            return date(int(text[:4]), int(text[5:7]), int(text[8:10]))
+        except ValueError:
+            return None
+    if re.fullmatch(r"\d+", text):
+        return date.today() - timedelta(days=max(0, int(text) - 1))
+    return None
+
+
+def _redact(text):
+    masked = CREDENTIAL_HEADER_RE.sub("***", str(text or ""))
+    masked = BEARER_VALUE_RE.sub("***", masked)
+    return SECRET_TEXT_RE.sub("***", masked)[:160]
+
+
+def script_names(command_text):
+    """명령 문자열에서 호출된 repo 스크립트 상대경로/배치명을 정규화해 뽑는다."""
+    names = []
+    seen = set()
+    for m in SCRIPT_NAME_RE.finditer(command_text or ""):
+        name = m.group(1).replace("/", "\\").lower()
+        if name in seen:
+            continue
+        seen.add(name)
+        names.append(name)
+    return names
+
+
+def classify_failure(stderr, stdout):
+    blob = (stderr or "") + "\n" + (stdout or "")
+    if ARGS_ERROR_RE.search(blob):
+        return "usage-error"
+    if ENCODING_RE.search(blob):
+        return "encoding"
+    if re.search(r"lease|targetconflict", blob, re.IGNORECASE):
+        return "lease-conflict"
+    if re.search(r"timed? ?out|timeout", blob, re.IGNORECASE):
+        return "timeout"
+    if re.search(r"cannot find path|filenotfound|no such file|io error", blob, re.IGNORECASE):
+        return "io-missing"
+    if re.search(r"secret-pattern|secret", blob, re.IGNORECASE):
+        return "secret-guard"
+    if re.search(r"verificationexitcode\"?\s*[:=]\s*[1-9]|failed \(|failures=[1-9]", blob):
+        return "verification-failed"
+    return "other"
+
+
+def _new_script_row():
+    return {"calls": 0, "failed": 0, "sessions": set(), "exit_codes": Counter(),
+            "wall_seconds": 0.0, "max_wall_seconds": 0.0,
+            "repeat_runs": 0, "repeat_extra_calls": 0,
+            "interactive_waits": 0, "encoding_errors": 0,
+            "failure_classes": Counter(), "failure_samples": []}
+
+
+def _close_repeat_run(session, out):
+    if session.get("run_len", 0) >= 2 and session.get("last_row") is not None:
+        session["last_row"]["repeat_runs"] += 1
+        out["script_calls"]["repeat_runs"] += 1
+    session["run_len"] = 0
+
+
+def record_command_exec(payload, item, out, session):
+    """item_completed/CommandExecution 한 건을 스크립트별 마찰 지표로 집계."""
+    st = out["script_calls"]
+    cmd_list = item.get("command") or []
+    cmd_text = str(cmd_list[-1]) if cmd_list else ""
+    names = script_names(cmd_text)
+    failed = item.get("status") == "failed"
+    dur = item.get("duration") or {}
+    try:
+        secs = float(dur.get("secs") or 0) + float(dur.get("nanos") or 0) / 1e9
+    except (TypeError, ValueError):
+        secs = 0.0
+    stdout = str(item.get("stdout") or "")[:4000]
+    stderr = str(item.get("stderr") or "")[:4000]
+    interactive = bool(INTERACTIVE_CMD_RE.search(cmd_text)
+                       or INTERACTIVE_OUT_RE.search(stdout))
+    encoding = bool(ENCODING_RE.search(stderr) or ENCODING_RE.search(stdout))
+    st["commands"] += 1
+    session["exec_calls"] += 1
+    if failed:
+        st["failed"] += 1
+        session["exec_failed"] += 1
+    if interactive:
+        st["interactive_waits"] += 1
+        if len(st["interactive_samples"]) < 6:
+            st["interactive_samples"].append(
+                {"session": session.get("_file", ""),
+                 "script": names[0] if names else "",
+                 "cmd": _redact(cmd_text)})
+    if encoding:
+        st["encoding_errors"] += 1
+    if secs >= LONG_RUN_SECONDS and len(st["long_runs"]) < 6:
+        st["long_runs"].append({"session": session.get("_file", ""),
+                                "seconds": round(secs, 1),
+                                "status": item.get("status"),
+                                "cmd": _redact(cmd_text)})
+    turn = payload.get("turn_id") or ""
+    if not names:
+        _close_repeat_run(session, out)
+        session["last_call"] = None
+        return
+    for name in names:
+        row = st["by_script"][name]
+        row["calls"] += 1
+        row["sessions"].add(session.get("_file", ""))
+        row["wall_seconds"] += secs
+        row["max_wall_seconds"] = max(row["max_wall_seconds"], secs)
+        if failed:
+            row["failed"] += 1
+            row["exit_codes"][str(item.get("exit_code"))] += 1
+            klass = classify_failure(stderr, stdout)
+            row["failure_classes"][klass] += 1
+            if len(row["failure_samples"]) < 3:
+                lines = [ln.strip() for ln in (stderr or stdout).splitlines() if ln.strip()]
+                row["failure_samples"].append(
+                    {"class": klass, "text": _redact(lines[0] if lines else "(no output)")})
+        if interactive:
+            row["interactive_waits"] += 1
+        if encoding:
+            row["encoding_errors"] += 1
+        last = session.get("last_call")
+        if last is not None and last[0] == turn and last[1] == name:
+            session["run_len"] += 1
+            row["repeat_extra_calls"] += 1
+            st["repeat_extra_calls"] += 1
+        else:
+            _close_repeat_run(session, out)
+            session["run_len"] = 1
+        session["last_call"] = (turn, name)
+        session["last_row"] = row
+
+
+def repo_script_index(repo_root):
+    """basename -> [repo-relative path] 존재하는 스크립트 색인(missing 추천용)."""
+    root = Path(repo_root)
+    index = defaultdict(list)
+    for base, pattern in ((root / "scripts", "*"), (root / ".agents", "*"), (root, "*.bat")):
+        if not base.is_dir():
+            continue
+        try:
+            if base == root:
+                files = [p for p in base.glob(pattern) if p.is_file()]
+            else:
+                files = [p for p in base.rglob(pattern)
+                         if p.is_file() and p.suffix.lower() in (".py", ".ps1", ".bat", ".cmd")]
+        except OSError:
+            continue
+        for p in files:
+            try:
+                index[p.name.lower()].append(str(p.relative_to(root)).replace("\\", "/"))
+            except ValueError:
+                continue
+    return index
+
+
+def missing_script_report(out, repo_root):
+    """호출됐는데 디스크에 없는 scripts\\/*, __patch_drop__\\/*, *.bat 목록+추천."""
+    root = Path(repo_root)
+    index = repo_script_index(repo_root)
+    missing = {}
+    for name, row in out["script_calls"]["by_script"].items():
+        rel = name.replace("\\", "/")
+        if rel.startswith(("scripts/", "__patch_drop__/")):
+            exists = (root / rel).is_file()
+        elif rel.lower().endswith((".bat", ".cmd")):
+            exists = (root / rel).is_file() or (root / rel.split("/")[-1]).is_file()
+        else:
+            continue
+        if not exists:
+            row["missing_on_disk"] = True
+            missing[rel] = {"calls": row["calls"],
+                            "suggested": index.get(rel.split("/")[-1].lower(), [])[:3]}
+    return missing
 
 
 def masked_hold_sample(line_bytes):
@@ -80,11 +299,11 @@ def masked_hold_sample(line_bytes):
                 "independentWorkCompleted", "nextAction"):
         m = re.search(r'"%s":\s*"([^"\\]{1,160})"' % re.escape(key), frag)
         if m:
-            out[key] = m.group(1)
+            out[key] = _redact(m.group(1))
     for key in ("path", "file", "target", "line", "lineNumber", "pattern"):
         m = re.search(r'"%s":\s*("([^"\\]{1,200})"|\d{1,7})' % re.escape(key), frag)
         if m:
-            out[key] = m.group(2) if m.group(2) is not None else int(m.group(1))
+            out[key] = _redact(m.group(2)) if m.group(2) is not None else int(m.group(1))
     return out or {"note": "hold-json-not-isolated"}
 
 
@@ -132,6 +351,9 @@ def classify_line(line, out, samples, session):
         return
     if rtype == "event_msg" and payload.get("type") == "item_completed":
         item = payload.get("item") or {}
+        if item.get("type") == "CommandExecution":
+            record_command_exec(payload, item, out, session)
+            return
         if item.get("type") == "McpToolCall":
             server = item.get("server", "?")
             tool = item.get("tool", "?")
@@ -149,12 +371,14 @@ def classify_line(line, out, samples, session):
                     pass
                 first = next((ln.strip() for ln in err.splitlines() if ln.strip()), "")
                 if len(out["mcp_failures"]["samples"].get(key, [])) < 3:
-                    out["mcp_failures"]["samples"].setdefault(key, []).append(first[:200])
+                    out["mcp_failures"]["samples"].setdefault(key, []).append(_redact(first))
         return
 
 
 def scan_file(path, out, samples_max):
-    session = {"tokens": 0, "compactions": 0, "wait_calls": 0, "spawn_agent": 0}
+    session = {"tokens": 0, "compactions": 0, "wait_calls": 0, "spawn_agent": 0,
+               "exec_calls": 0, "exec_failed": 0, "run_len": 0,
+               "last_call": None, "last_row": None, "_file": path.name}
     try:
         stream = open(path, "rb")
     except OSError as exc:
@@ -188,20 +412,28 @@ def scan_file(path, out, samples_max):
                 out["truncated_length"]["bytes_sum"] += int(m.group(1))
             if any(mk in line for mk in STRUCT_MARKERS):
                 classify_line(line, out, samples_max, session)
+    _close_repeat_run(session, out)
     out["bytes_scanned"] += path.stat().st_size if path.exists() else 0
     return session
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--sessions-dir", default=str(Path.home() / ".codex" / "sessions"))
     ap.add_argument("--days", type=int, default=3)
+    ap.add_argument("--since", default=None,
+                    help="YYYY-MM-DD 또는 정수 일수; 지정 시 --days 창 대신 이 날짜 이후만")
     ap.add_argument("--samples", type=int, default=6)
     ap.add_argument("--json-out", default=None)
     ap.add_argument("--pretty", action="store_true")
-    args = ap.parse_args()
+    ap.add_argument("--json", action="store_true",
+                    help="명시적 한 줄 JSON 출력(--pretty 없을 때와 동일, 문서용 별칭)")
+    ap.add_argument("--repo-root", default=".",
+                    help="missing-script 존재 확인에 쓰는 체크아웃 루트")
+    args = ap.parse_args(argv)
 
     root = Path(args.sessions_dir)
+    since = parse_since(args.since)
     out = {
         "generatedAtUtc": datetime.now(timezone.utc).isoformat(),
         "sessionsDir": str(root), "days": args.days,
@@ -213,6 +445,10 @@ def main():
         "counters": Counter(), "reasons": Counter(), "refused_tokens": Counter(),
         "mcp_failures": {"by_tool": Counter(), "samples": defaultdict(list)},
         "secret_samples": [], "sessions": {}, "errors": [],
+        "script_calls": {"commands": 0, "failed": 0, "repeat_runs": 0,
+                         "repeat_extra_calls": 0, "interactive_waits": 0,
+                         "encoding_errors": 0, "interactive_samples": [],
+                         "long_runs": [], "by_script": defaultdict(_new_script_row)},
     }
     if not root.is_dir():
         print(json.dumps({"status": "error", "reason": "sessions-dir-missing",
@@ -220,8 +456,13 @@ def main():
         return 2
     files = [p for p in root.rglob("*.jsonl") if p.is_file()]
     out["files_scanned"] = len(files)
+    horizon = date.today() + timedelta(days=1)
     for path in files:
-        if not file_in_window(path, args.days):
+        if since is not None:
+            d = file_date(path)
+            if d is None or not (since <= d <= horizon):
+                continue
+        elif not file_in_window(path, args.days):
             continue
         out["files_matched"] += 1
         session = scan_file(path, out, args.samples)
@@ -235,6 +476,24 @@ def main():
                   "max": (max(counts) if counts else 0)}
     sessions_sorted = sorted(out["sessions"].items(),
                              key=lambda kv: kv[1].get("tokens", 0), reverse=True)
+    sc = out["script_calls"]
+    missing = missing_script_report(out, args.repo_root)
+    by_script = {}
+    for name, row in sorted(sc["by_script"].items(), key=lambda kv: -kv[1]["calls"]):
+        by_script[name] = {
+            "calls": row["calls"], "failed": row["failed"],
+            "sessions": len(row["sessions"]),
+            "exitCodes": dict(row["exit_codes"]),
+            "wallSeconds": round(row["wall_seconds"], 1),
+            "maxWallSeconds": round(row["max_wall_seconds"], 1),
+            "repeatRuns": row["repeat_runs"],
+            "repeatExtraCalls": row["repeat_extra_calls"],
+            "interactiveWaits": row["interactive_waits"],
+            "encodingErrors": row["encoding_errors"],
+            "failureClasses": dict(row["failure_classes"]),
+            "failureSamples": row["failure_samples"]}
+        if row.get("missing_on_disk"):
+            by_script[name]["missingOnDisk"] = True
     report = {
         "generatedAtUtc": out["generatedAtUtc"],
         "sessionsDir": out["sessionsDir"], "days": out["days"],
@@ -259,6 +518,18 @@ def main():
                                 "wait_calls": v["wait_calls"],
                                 "trunc_warn": v.get("trunc_warn", 0)}
                                for k, v in sessions_sorted[:10]],
+        "scriptCalls": {
+            "since": since.isoformat() if since else None,
+            "totals": {"commands": sc["commands"], "failed": sc["failed"],
+                       "uniqueScripts": len(by_script),
+                       "repeatRuns": sc["repeat_runs"],
+                       "repeatExtraCalls": sc["repeat_extra_calls"],
+                       "interactiveWaits": sc["interactive_waits"],
+                       "encodingErrors": sc["encoding_errors"]},
+            "byScript": by_script,
+            "missingScripts": missing,
+            "interactiveSamples": sc["interactive_samples"],
+            "longRuns": sc["long_runs"]},
         "errors": out["errors"][:20],
     }
     text = json.dumps(report, ensure_ascii=False,

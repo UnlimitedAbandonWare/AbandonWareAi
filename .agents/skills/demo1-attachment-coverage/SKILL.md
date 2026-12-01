@@ -1,6 +1,7 @@
 ---
 name: demo1-attachment-coverage
-description: Use when a Codex/agent goal comes with attachments (goal-objective.md + ## name: path list, Downloads, ZIP) — every attachment must be opened and classified, not only the convenient ones
+description: "Use when a goal comes with attachments (goal-objective.md + file list) · 첨부 확인"
+# Use when a goal comes with attachments (goal-objective.md + file list).
 ---
 
 # demo1 Attachment Coverage

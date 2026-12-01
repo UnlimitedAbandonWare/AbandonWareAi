@@ -32,7 +32,8 @@ function setup() {
     appendMessage: (role, content) => { observed.transcript += content; return { dataset: {} }; },
     renderExecutionModeReceipt() {}, applyRestoredSessionSettings() {}, restoreSessionModeBadge() {},
     syncSelectedSessionRow() {}, syncSessionSelectionCapability() {},
-    dispatchBrainStateSignal: (type, data) => observed.signals.push({ type, data })
+    dispatchBrainStateSignal: (type, data) => observed.signals.push({ type, data }),
+    historyPanel: { open: true }, narrowChat: { matches: false }
   });
   vm.runInContext(slice('function refreshSessionList(', 'const TURN_TRACE_SNAPSHOT_ID'), context);
   vm.runInContext(slice('async function selectSessionCandidate(', 'function currentControlSettings('), context);

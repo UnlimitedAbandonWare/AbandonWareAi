@@ -280,6 +280,21 @@ class StackFitGuardTest(unittest.TestCase):
         self.assertEqual(self.text(held)["verdict"], "DECLINE")
         self.assertEqual(self.text('- hold(새로 도입 금지, 대안 필수): Docker 런타임 전환, 새 프레임워크 재작성')["verdict"], "FIT")
 
+    def test_langchain4j_pinned_upgrade_is_decline(self):
+        result = self.text("dev.langchain4j:langchain4j:1.21.0 으로 업그레이드")
+        self.assertEqual(result["verdict"], "DECLINE")
+        self.assertEqual(result["exitCode"], 4)
+        self.assertIn("langchain4j-upgrade", [f["tech"] for f in result["findings"]])
+
+    def test_langchain4j_pinned_keep_is_fit_and_diff_decline(self):
+        self.assertEqual(self.text("dev.langchain4j:langchain4j:1.0.1 유지")["verdict"], "FIT")
+        self.assertEqual(self.changed("build.gradle.kts",
+            'implementation("dev.langchain4j:langchain4j:1.0.1")',
+            'implementation("dev.langchain4j:langchain4j:1.21.0")')["verdict"], "DECLINE")
+        self.assertEqual(self.changed("build.gradle.kts",
+            'implementation("dev.langchain4j:langchain4j:1.0.1")',
+            'implementation("dev.langchain4j:langchain4j:1.0.1")')["verdict"], "FIT")
+
     def test_stdlib_literal_documentation_and_unrelated_binary_paths(self):
         data = 'import json\nexample = "FastAPI() uvicorn.run(app) express()"\nprint(json.dumps(example))'
         self.assertEqual(self.changed("scripts/one_shot.py", "", data)["verdict"], "FIT")

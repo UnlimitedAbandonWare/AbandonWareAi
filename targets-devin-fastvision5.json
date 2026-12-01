@@ -1,0 +1,28 @@
+{
+    "targets":  [
+                    {
+                        "path":  "src/test/java/com/example/lms/assist/FastVisionServiceTest.java",
+                        "sha256":  "203943b5c9b2dc0cbaf6743433f775b9cbb73eff16fa1ef84a60ba676c2c87ef"
+                    },
+                    {
+                        "path":  "src/test/java/com/example/lms/assist/NovaFocusLensModeTest.java",
+                        "sha256":  "80556bc6236547f2b76db18cfee68bb955773b58535dc12fd3dbdfc580a72245"
+                    },
+                    {
+                        "path":  "src/test/java/com/example/lms/assist/NovaFocusAnswerServiceTest.java",
+                        "sha256":  "dc3240938252ba4ba656bd89a9877028648c15dc4b377b5c186ae2333861ff11"
+                    },
+                    {
+                        "path":  "configs/vision-fast.yaml",
+                        "sha256":  "75b413c61c20b23e4e0673686d871487ace9ea69f41ea453736d1ed9f650f343"
+                    },
+                    {
+                        "path":  "main/resources/configs/vision-fast.yaml",
+                        "sha256":  "75b413c61c20b23e4e0673686d871487ace9ea69f41ea453736d1ed9f650f343"
+                    },
+                    {
+                        "path":  "main/java/com/example/lms/assist/FastVisionService.java",
+                        "sha256":  "84be6b682a5c3a12659e0615cc21e8b6a7ae877ba8663705537c8071cca86677"
+                    }
+                ]
+}

@@ -1,6 +1,6 @@
 ---
 name: nextjs-rag-bff
-description: Design or implement a Next.js App Router frontend/BFF for the Dynamic RAG
+description: "Design or implement a Next.js App Router frontend/BFF for the Dynamic RAG · 프론트엔드 설계"
 ---
 
 # Next.js RAG BFF

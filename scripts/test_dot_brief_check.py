@@ -71,6 +71,170 @@ class BriefCase(unittest.TestCase):
         self.assertIn("VERDICT: PASS", r.stdout)
         self.assertIn("targets=3/3", r.stdout)
 
+    def execution_contract(self):
+        route = {"route": "chatgpt-oauth:gpt-5.6-luna",
+                 "classification": "remote-oauth", "evidence": "catalog:1"}
+        return {
+            "questionAuthorization": "approved", "questionCap": 1,
+            "localGeneration": "forbidden",
+            "allowedRouteEvidence": [dict(route, role="requested"),
+                                     dict(route, role="preferred")],
+            "fallbackEvidence": {"strict": True, "status": "disabled",
+                                 "routes": [], "evidence": "policy:1"},
+            "requiredSearchMode": "AUTO",
+            "payloadEvidenceLevel": {
+                "level": "actual-payload", "evidence": "capture:1",
+                "savedSearchMode": "AUTO", "controlSearchMode": "AUTO",
+                "payloadSearchMode": "AUTO", "requestedRoute": route["route"],
+                "preferredRoute": route["route"], "strict": True},
+        }
+
+    def run_contract(self, contract):
+        text = GOOD_BRIEF + "\n```execution-contract\n" + json.dumps(contract) + "\n```\n"
+        r = self.run_check(text, "--no-lease", "--json")
+        return r, json.loads(r.stdout)
+
+    def test_execution_consistent_contract_is_brief_only(self):
+        r, data = self.run_contract(self.execution_contract())
+        self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+        contract = data["executionContract"]
+        self.assertEqual("brief-contract-only", contract["scope"])
+        self.assertFalse(contract["runtimeGuard"])
+        self.assertEqual("declaration-only", contract["evidenceVerification"])
+        self.assertEqual("BRIEF_READY_ONLY", contract["questionGate"])
+
+    def test_execution_local_selection_rejected_despite_api0_nogpu(self):
+        c = self.execution_contract()
+        c["allowedRouteEvidence"][0].update(route="ollama:qwen", classification="local")
+        c["note"] = "API0 NoGpu existing model list unchanged"
+        r, data = self.run_contract(c)
+        self.assertEqual(2, r.returncode)
+        self.assertIn("LOCAL_GENERATION_FORBIDDEN", data["executionContract"]["errors"])
+
+    def test_execution_local_id_cannot_be_labelled_remote(self):
+        c = self.execution_contract()
+        c["allowedRouteEvidence"][0]["route"] = "http://127.0.0.1:11434/api/chat"
+        r, data = self.run_contract(c)
+        self.assertEqual(2, r.returncode)
+        self.assertIn("LOCAL_GENERATION_FORBIDDEN", data["executionContract"]["errors"])
+
+    def test_execution_remote_primary_unknown_backup_rejected(self):
+        c = self.execution_contract()
+        c["fallbackEvidence"].update(status="classified", routes=[{
+            "route": "backup", "classification": "unknown", "evidence": "catalog:2"}])
+        r, data = self.run_contract(c)
+        self.assertEqual(2, r.returncode)
+        self.assertIn("ROUTE_UNCLASSIFIED", data["executionContract"]["errors"])
+
+    def test_execution_nonstrict_without_fallback_evidence_rejected(self):
+        c = self.execution_contract()
+        c["fallbackEvidence"] = {"strict": False}
+        r, data = self.run_contract(c)
+        self.assertEqual(2, r.returncode)
+        self.assertIn("FALLBACK_EVIDENCE_REQUIRED", data["executionContract"]["errors"])
+
+    def test_execution_local_fallback_rejected(self):
+        c = self.execution_contract()
+        c["fallbackEvidence"].update(status="classified", routes=[{
+            "route": "ollama:qwen", "classification": "local", "evidence": "catalog:2"}])
+        r, data = self.run_contract(c)
+        self.assertEqual(2, r.returncode)
+        self.assertIn("LOCAL_GENERATION_FORBIDDEN", data["executionContract"]["errors"])
+
+    def test_execution_required_search_control_off_is_requirement_mismatch(self):
+        c = self.execution_contract()
+        c["payloadEvidenceLevel"].update(controlSearchMode="OFF", payloadSearchMode="OFF")
+        r, data = self.run_contract(c)
+        self.assertEqual(2, r.returncode)
+        self.assertIn("SEARCH_REQUIREMENT_MISMATCH", data["executionContract"]["errors"])
+        self.assertFalse(data["executionContract"]["productBugInferred"])
+
+    def test_execution_saved_auto_conversation_off_can_be_intentional(self):
+        c = self.execution_contract()
+        c["requiredSearchMode"] = "OFF"
+        c["payloadEvidenceLevel"].update(controlSearchMode="OFF", payloadSearchMode="OFF")
+        r, data = self.run_contract(c)
+        self.assertEqual(0, r.returncode, r.stdout)
+        self.assertFalse(data["executionContract"]["productBugInferred"])
+
+    def test_execution_payload_search_must_match_requirement(self):
+        c = self.execution_contract()
+        c["payloadEvidenceLevel"]["payloadSearchMode"] = "OFF"
+        r, data = self.run_contract(c)
+        self.assertEqual(2, r.returncode)
+        self.assertIn("SEARCH_REQUIREMENT_MISMATCH", data["executionContract"]["errors"])
+
+    def test_execution_live_ready_without_actual_payload_rejected(self):
+        for level in ("preview", "source", "mock", "not-observed"):
+            with self.subTest(level=level):
+                c = self.execution_contract()
+                c["payloadEvidenceLevel"]["level"] = level
+                c["liveReady"] = True
+                r, data = self.run_contract(c)
+                self.assertEqual(2, r.returncode)
+                self.assertIn("LIVE_READY_WITHOUT_PAYLOAD", data["executionContract"]["errors"])
+                self.assertIn("HOLD_PAYLOAD_NOT_OBSERVED", data["executionContract"]["holds"])
+
+    def test_execution_preview_alone_keeps_question_hold(self):
+        c = self.execution_contract()
+        c["payloadEvidenceLevel"]["level"] = "preview"
+        r, data = self.run_contract(c)
+        self.assertEqual(1, r.returncode)
+        self.assertEqual("HOLD", data["executionContract"]["questionGate"])
+        self.assertIn("HOLD_PAYLOAD_NOT_OBSERVED", data["action"])
+
+    def test_execution_payload_route_and_strict_must_match(self):
+        for field, value in (("requestedRoute", "other"), ("preferredRoute", "other"),
+                             ("strict", False)):
+            with self.subTest(field=field):
+                c = self.execution_contract()
+                c["payloadEvidenceLevel"][field] = value
+                r, data = self.run_contract(c)
+                self.assertEqual(2, r.returncode)
+                self.assertIn("PAYLOAD_ROUTE_MISMATCH", data["executionContract"]["errors"])
+
+    def test_execution_authorization_and_cap_required(self):
+        for field, value in (("questionAuthorization", "not-authorized"),
+                             ("questionCap", 0), ("questionCap", True)):
+            with self.subTest(field=field, value=value):
+                c = self.execution_contract()
+                c[field] = value
+                r, _ = self.run_contract(c)
+                self.assertEqual(2, r.returncode)
+
+    def test_execution_required_fields_cannot_be_omitted(self):
+        for field in self.execution_contract():
+            with self.subTest(field=field):
+                c = self.execution_contract()
+                del c[field]
+                r, _ = self.run_contract(c)
+                self.assertEqual(2, r.returncode)
+
+    def test_execution_question_marker_requires_contract(self):
+        r = self.run_check(GOOD_BRIEF + "\nQUESTION_EXECUTION: true\n", "--no-lease", "--json")
+        self.assertEqual(2, r.returncode)
+        self.assertIn("EXECUTION_CONTRACT_MISSING", json.loads(r.stdout)["executionContract"]["errors"])
+
+    def test_execution_malformed_or_duplicate_contract_fails(self):
+        for body in ("{", "[]", "{}\n```\n```execution-contract\n{}"):
+            with self.subTest(body=body):
+                r = self.run_check(GOOD_BRIEF + "\n```execution-contract\n" + body + "\n```\n",
+                                   "--no-lease", "--json")
+                self.assertEqual(2, r.returncode)
+
+    def test_execution_route_evidence_cannot_be_omitted(self):
+        c = self.execution_contract()
+        c["allowedRouteEvidence"][0]["evidence"] = ""
+        r, data = self.run_contract(c)
+        self.assertEqual(2, r.returncode)
+        self.assertIn("ROUTE_UNCLASSIFIED", data["executionContract"]["errors"])
+
+    def test_execution_missing_preferred_route_rejected(self):
+        c = self.execution_contract()
+        c["allowedRouteEvidence"].pop()
+        r, _ = self.run_contract(c)
+        self.assertEqual(2, r.returncode)
+
     def test_missing_fqcn_fails(self):
         bad = GOOD_BRIEF.replace(
             "com.example.lms.service.FactVerifierService",

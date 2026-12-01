@@ -75,6 +75,17 @@ class SearchDecisionServiceTest {
     }
 
     @Test
+    void autoModeSkipsExplicitKoreanSearchProhibitionWithoutQuestionMarker() {
+        SearchDecisionService service = new SearchDecisionService();
+        // 금지문구가 명시적 검색 명령을 지운다(질문 표지 없음 → 휴리스틱 비검색)
+        assertFalse(service.decide("검색해서 확인하지 마. 알고 있는 대로 두 문장으로 답해줘.",
+                SearchMode.AUTO, null, 5).shouldSearch());
+        // 같은 패턴의 명령형은 LIGHT 검색 — 금지문구가 없으면 검색 의도가 산다
+        assertTrue(service.decide("검색해서 확인해줘.",
+                SearchMode.AUTO, null, 5).shouldSearch());
+    }
+
+    @Test
     void autoModeSkipsIncidentalWebAndRagMention() {
         SearchDecision decision = new SearchDecisionService().decide(
                 "웹과 RAG 상태를 로컬에서 설명해줘.",

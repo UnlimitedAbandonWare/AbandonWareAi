@@ -24,7 +24,7 @@ class ConversateApiRouteTest {
         try{
             var props=new LlmRouterProperties();var api=new LlmRouterProperties.ModelConfig();api.setProvider("openai");api.setName("openai/gpt-oss-120b");api.setCredentialEnv("FIXTURE_API_KEY");api.setBaseUrl("http://127.0.0.1:"+http.getAddress().getPort()+"/v1");api.setStage("chat");api.setFallbackKey("local");props.getModels().put("api",api);
             var local=new LlmRouterProperties.ModelConfig();local.setProvider("local");local.setName("fixture-local");local.setBaseUrl(api.getBaseUrl());props.getModels().put("local",local);
-            var env=new MockEnvironment().withProperty("FIXTURE_API_KEY","synthetic-key");var policy=new LlmGatewayProperties();policy.setEnforcement(LlmGatewayProperties.Enforcement.ENFORCE);policy.getCloud().setEnabled(true);policy.getCloud().setRouteKey("local");
+            var env=new MockEnvironment().withProperty("FIXTURE_API_KEY","synthetic-key").withProperty("openai.api-key",java.util.UUID.randomUUID().toString());var policy=new LlmGatewayProperties();policy.setEnforcement(LlmGatewayProperties.Enforcement.ENFORCE);policy.getCloud().setEnabled(true);policy.getCloud().setRouteKey("local");
             var tracker=new ModelRuntimeHealthTracker();var probe=new HybridLlmGatewayProbeService(policy,tracker,null,new LlmRouteScorer(),env);
             @SuppressWarnings("unchecked") ObjectProvider<KeyResolver> keys=mock(ObjectProvider.class);var guard=new NovaModelGuardProperties();guard.setEnabled(false);
             var router=new LlmRouterAspect(env,props,new LlmRouterBandit(props),guard,keys,probe,null,new LlmGatewayFailureClassifier(),tracker,null);

@@ -32,6 +32,11 @@ dot(사용자의 ChatGPT "UnlimitedAbandon") = **지시서 작성 + Downloads �
   맨명령으로 제품 작업 시작.
 - **맨명령 거절 한 줄**: `스킬 또는 지시서(또는 [DOT-BRIEF])를 먼저 넣어
   주세요. 맨명령으로 제품 수정·멀티세션 오토는 하지 않습니다.`
+- **Codex 사용 경계 (ECONOMY §2, 2026-10-11)**: 동시 Codex 세션 ≤2개,
+  Devin이 막힌 깊은 Java 원인 추적만, 새 세션 금지·끝난 세션 재사용 —
+  `docs/agents-rules/DEMO1-ECONOMY-DEVIN-FIRST.md`.
+  [SUPERSEDED 2026-11-01 → Codex 쓰기 3 + 판정 1 상시, 새 세션 rotation 허용;
+  ledger CODEX-ROTATION — mirror of `docs/agents-rules/DEMO1-DOT-CONTROL-TOWER.md:120`]
 
 ## SERIAL_LANE (세션당 활성 지시서 1개)
 

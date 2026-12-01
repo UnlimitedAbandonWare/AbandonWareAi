@@ -46,8 +46,8 @@ public class PageController {
 
     @Value("${demo.interview.enabled:false}")
     private boolean interviewDemo;
-    @Value("${public.request-budget.max-time-budget-ms:300000}")
-    private long chatRequestBudgetMs = 300_000L;
+    @Value("${public.request-budget.max-time-budget-ms:600000}")
+    private long chatRequestBudgetMs = 600_000L;
 
     private final ModelEntityRepository  modelRepo;
     private final CurrentModelRepository currentRepo;

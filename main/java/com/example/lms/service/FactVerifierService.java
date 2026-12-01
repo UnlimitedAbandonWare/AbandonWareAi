@@ -2,6 +2,7 @@
 // src/main/java/com/example/lms/service/FactVerifierService.java
 package com.example.lms.service;
 
+import ai.abandonware.nova.orch.aop.LlmRouterAspect;
 import com.abandonware.ai.addons.budget.TimeBudget;
 import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import com.example.lms.llm.TimedChatModelCaller;
@@ -33,6 +34,7 @@ import org.slf4j.Logger;
 
 
 import org.springframework.beans.factory.annotation.Qualifier; // ✅ 수정: Qualifier 임포트 추가
+import org.springframework.beans.factory.annotation.Value;
 
 
 /**
@@ -49,6 +51,21 @@ public class FactVerifierService {
     private final ClaimVerifierService claimVerifier;
     private final EvidenceGate evidenceGate;
     private final PromptBuilder promptBuilder;
+
+    /** Optional API-first lane for the bounded meta-verify/correction aux calls; the local highModel remains the fallback. */
+    @Autowired(required = false)
+    private LlmRouterAspect llmRouterAspect;
+    @Value("${nova.orch.fact-verify.api-first.enabled:true}")
+    private boolean factVerifyApiFirstEnabled = true;
+    @Value("${nova.orch.fact-verify.api-first.route:api3}")
+    private String factVerifyApiRoute = "api3";
+    @Value("${nova.orch.fact-verify.api-first.timeout-ms:2500}")
+    private int factVerifyApiTimeoutMs = 2500;
+    @Value("${nova.orch.fact-verify.api-first.max-tokens:512}")
+    private int factVerifyApiMaxTokens = 512;
+    // One aggregate auxiliary-verification budget; never changes the selected answer model.
+    @Value("${nova.orch.fact-verify.total-timeout-ms:8000}")
+    private long factVerifyTotalTimeoutMs = 8000L;
 
     // 선택적으로 주입되는 의존성
     @Autowired(required = false)
@@ -111,7 +128,8 @@ public class FactVerifierService {
         ## TASK
         1. Read the **Question**, **Context**, and **Draft answer** below.
         2. Compare the Draft with the Context (Context has higher authority).
-        3. A fact is verified only if **at least two independent Context lines** state the same information.
+        3. A fact is verified only if Context directly supports the full claim; entity co-mentions are not sufficient.
+           Repeated text and line breaks do not establish independent sources. WEB/VECTOR/LOCAL labels are not source IDs.
         4. Remove or explicitly mark any named entities (characters/items/regions) that **do not appear in Context**.
            4-1. For any **pairing/synergy** claims (e.g., "A works well with B"):
                - Treat as VERIFIED only if Context contains an explicit synergy cue
@@ -158,26 +176,41 @@ public class FactVerifierService {
             String model,
             boolean isFollowUp) {
         com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
-        TraceStore.put("claimVerifier.judge.disabledReason", null);
-        TraceStore.put("factStatusClassifier.judge.disabledReason", null);
-        TraceStore.put("factVerifier.input.evidenceChars", context == null ? 0 : context.length());
-        TraceStore.put("factVerifier.input.memoryChars", memory == null ? 0 : memory.length());
-        TraceStore.put("factVerifier.meta.status", "not_run");
-        TraceStore.put("factVerifier.classifier.status", "not_run");
-        VerificationState state = new VerificationState();
-        String answer = verifyInternal(question, context, memory, draft, model, isFollowUp, 0, state);
-        TraceStore.put("factVerifier.terminalStage", state.terminalStage);
-        TraceStore.put("factVerifier.terminalReason", state.status);
-        TraceStore.put("factVerifier.judgeUnavailable", state.judgeUnavailable);
-        return new DetailedVerificationResult(
-                answer,
-                state.status,
-                state.outcomeKnown,
-                state.acceptedForMemory,
-                !state.partialReleaseBlocked && "unknown".equals(state.status)
-                        && (state.judgeUnavailable
-                        || judgeDependencyUnavailable(TraceStore.get("claimVerifier.judge.disabledReason"))
-                        || judgeDependencyUnavailable(TraceStore.get("factStatusClassifier.judge.disabledReason"))));
+        TimeBudget previousBudget = TimeBudgetContext.get();
+        long verificationWaitMs = com.example.lms.service.chat.ChatRunExecutionContext.capRequestWait(
+                Math.max(1L, factVerifyTotalTimeoutMs));
+        boolean stageBudgetInstalled = previousBudget == null
+                || previousBudget.remainingMillis() > verificationWaitMs;
+        if (stageBudgetInstalled) TimeBudgetContext.set(new TimeBudget(verificationWaitMs));
+        try {
+            TraceStore.put("claimVerifier.judge.disabledReason", null);
+            TraceStore.put("factStatusClassifier.judge.disabledReason", null);
+            TraceStore.put("factVerifier.input.evidenceChars", context == null ? 0 : context.length());
+            TraceStore.put("factVerifier.input.memoryChars", memory == null ? 0 : memory.length());
+            TraceStore.put("factVerifier.meta.status", "not_run");
+            TraceStore.put("factVerifier.classifier.status", "not_run");
+            VerificationState state = new VerificationState();
+            state.optionalMetaVerdictAllowed = previousBudget != null;
+            String answer = verifyInternal(question, context, memory, draft, model, isFollowUp, 0, state);
+            TraceStore.put("factVerifier.terminalStage", state.terminalStage);
+            TraceStore.put("factVerifier.terminalReason", state.status);
+            TraceStore.put("factVerifier.judgeUnavailable", state.judgeUnavailable);
+            return new DetailedVerificationResult(
+                    answer,
+                    state.status,
+                    state.outcomeKnown,
+                    state.acceptedForMemory,
+                    !state.partialReleaseBlocked && "unknown".equals(state.status)
+                            && (state.judgeUnavailable
+                            || judgeDependencyUnavailable(TraceStore.get("claimVerifier.judge.disabledReason"))
+                            || judgeDependencyUnavailable(TraceStore.get("factStatusClassifier.judge.disabledReason"))),
+                    state.releaseBlocked);
+        } finally {
+            if (stageBudgetInstalled) {
+                if (previousBudget == null) TimeBudgetContext.clear();
+                else TimeBudgetContext.set(previousBudget);
+            }
+        }
     }
 
     public record DetailedVerificationResult(
@@ -185,7 +218,12 @@ public class FactVerifierService {
             String status,
             boolean outcomeKnown,
             boolean acceptedForMemory,
-            boolean verificationUnavailable) {
+            boolean verificationUnavailable,
+            boolean releaseBlocked) {
+        public DetailedVerificationResult(String answer, String status, boolean outcomeKnown,
+                boolean acceptedForMemory, boolean verificationUnavailable) {
+            this(answer, status, outcomeKnown, acceptedForMemory, verificationUnavailable, false);
+        }
         public DetailedVerificationResult(String answer, String status, boolean outcomeKnown, boolean acceptedForMemory) {
             this(answer, status, outcomeKnown, acceptedForMemory, false);
         }
@@ -223,7 +261,7 @@ public class FactVerifierService {
             if (vr.isEntityMismatch()) {
                 log.warn("[Verify] Unsupported entities detected by validator");
                 if (attempt < MAX_HEALING_RETRIES) {
-                    List<String> uc = computeUnsupportedEntities(context, memory, draft);
+                    List<String> uc = computeUnsupportedEntities(context, memory, extractEntities(draft));
                     if (!uc.isEmpty()) {
                         String healed = correctiveRegenerate(question, context, memory, draft, model, uc);
                         return verifyInternal(question, context, memory, healed, model, isFollowUp, attempt + 1, state);
@@ -247,6 +285,7 @@ public class FactVerifierService {
                 return draft;
             }
             var result = claimVerifier.verifyClaims("", draft, model);
+            state.releaseBlocked = result.releaseBlocked();
             state.terminalStage = "claim_verification";
             state.reject(claimOutcomeKnown(result) ? "insufficient" : "unknown");
             return result.verifiedAnswer();
@@ -291,7 +330,8 @@ public class FactVerifierService {
 
         try {
             state.terminalStage = "meta_check";
-            String metaVerdict = optionalMetaVerdict(question, context).orElseGet(() ->
+            String metaVerdict = (state.optionalMetaVerdictAllowed
+                    ? optionalMetaVerdict(question, context) : Optional.<String>empty()).orElseGet(() ->
                     callChatModel(buildVerifierPrompt("FACT_META_CHECK", META_TEMPLATE, question, context), state));
             MetaVerdict parsedMetaVerdict = parseMetaVerdict(metaVerdict);
             TraceStore.put("factVerifier.meta.status",
@@ -339,7 +379,9 @@ public class FactVerifierService {
             state.markFailSoft();
         }
 
-        boolean isGrounded = isGroundedInContext(context, extractEntities(draft), 2);
+        List<String> draftEntities = extractEntities(draft);
+        EntityCoverage entityCoverage = entityCoverageInContext(context, draftEntities);
+        TraceStore.put("factVerifier.entityCoverage", entityCoverage.name());
         List<String> ragLines = toLines(context);
         List<String> memoryLines = toLines(memory);
         List<String> kbLines = List.of();
@@ -350,24 +392,19 @@ RiskBand risk = QueryRiskClassifier.classify(question, null);
         boolean hasEnoughEvidence = evidenceGate.hasSufficientCoverage(
                 question, ragLines, memoryLines, kbLines, isFollowUp);
 
-        boolean strongWebHit = hasStrongWebHit(question, ragLines);
-        if (!hasEnoughEvidence && strongWebHit) {
-            log.debug("[Verify] Coverage insufficient but strong hit detected in evidence context → overriding coverage gate");
-            hasEnoughEvidence = true;
-        }
-
-        if (!isGrounded || !hasEnoughEvidence) {
+        if (entityCoverage == EntityCoverage.MISSING || !hasEnoughEvidence) {
             state.terminalStage = "evidence_coverage";
             state.partialReleaseBlocked = true;
-            log.debug("[Verify] 근거 부족(grounded: {}, evidence: {})", isGrounded, hasEnoughEvidence);
+            log.debug("[Verify] 근거 부족(entityCoverage: {}, evidence: {})", entityCoverage, hasEnoughEvidence);
             if (attempt < MAX_HEALING_RETRIES) {
-                List<String> uc = computeUnsupportedEntities(context, memory, draft);
+                List<String> uc = computeUnsupportedEntities(context, memory, draftEntities);
                 if (!uc.isEmpty()) {
                     String healed = correctiveRegenerate(question, context, memory, draft, model, uc);
                     return verifyInternal(question, context, memory, healed, model, isFollowUp, attempt + 1, state);
                 }
             }
             var result = claimVerifier.verifyClaims(mergeContext(context, memory), draft, model);
+            state.releaseBlocked = result.releaseBlocked();
             state.terminalStage = "claim_verification";
             state.reject(claimOutcomeKnown(result) ? "insufficient" : "unknown");
             return result.verifiedAnswer().isBlank() ? "정보 없음" : result.verifiedAnswer();
@@ -377,9 +414,11 @@ RiskBand risk = QueryRiskClassifier.classify(question, null);
             case PASS:
                 state.terminalStage = "claim_verification";
                 var passResult = claimVerifier.verifyClaims(mergeContext(context, memory), draft, model);
+                state.releaseBlocked = passResult.releaseBlocked();
                 String passAnswer = passResult.verifiedAnswer();
                 if (attempt < MAX_HEALING_RETRIES) {
-                    List<String> ucPass = computeUnsupportedEntities(context, memory, passAnswer);
+                    List<String> ucPass = computeUnsupportedEntities(context, memory,
+                            Objects.equals(passAnswer, draft) ? draftEntities : extractEntities(passAnswer));
                     if (!ucPass.isEmpty()) {
                         String healed = correctiveRegenerate(question, context, memory, passAnswer, model, ucPass);
                         return verifyInternal(question, context, memory, healed, model, isFollowUp, attempt + 1, state);
@@ -388,12 +427,13 @@ RiskBand risk = QueryRiskClassifier.classify(question, null);
                 state.accept(
                         "pass",
                         claimOutcomeKnown(passResult),
-                        passResult.acceptedForMemory());
+                        passResult.acceptedForMemory() && passResult.unsupportedClaims().isEmpty());
                 return passAnswer;
 
             case INSUFFICIENT:
                 state.partialReleaseBlocked = true;
                 var insufficientResult = claimVerifier.verifyClaims(mergeContext(context, memory), draft, model);
+                state.releaseBlocked = insufficientResult.releaseBlocked();
                 state.reject(claimOutcomeKnown(insufficientResult) ? "insufficient" : "unknown");
                 return insufficientResult.verifiedAnswer();
 
@@ -415,10 +455,11 @@ RiskBand risk = QueryRiskClassifier.classify(question, null);
                     String correctedText = correction.content();
 
                     var finalResult = claimVerifier.verifyClaims(mergeContext(context, memory), correctedText, model);
+                    state.releaseBlocked = finalResult.releaseBlocked();
                     state.terminalStage = "claim_verification";
                     String finalAns = finalResult.verifiedAnswer();
                     if (attempt < MAX_HEALING_RETRIES) {
-                        List<String> ucFinal = computeUnsupportedEntities(context, memory, finalAns);
+                        List<String> ucFinal = computeUnsupportedEntities(context, memory, extractEntities(finalAns));
                         if (!ucFinal.isEmpty()) {
                             String healed = correctiveRegenerate(question, context, memory, finalAns, model, ucFinal);
                             return verifyInternal(question, context, memory, healed, model, isFollowUp, attempt + 1, state);
@@ -430,7 +471,8 @@ RiskBand risk = QueryRiskClassifier.classify(question, null);
                     state.accept(
                             verifiedStatus,
                             claimOutcomeKnown(finalResult),
-                            finalResult.acceptedForMemory() && StringUtils.hasText(finalAns));
+                        finalResult.acceptedForMemory() && finalResult.unsupportedClaims().isEmpty()
+                                && StringUtils.hasText(finalAns));
                     return finalAns;
                 } catch (Exception e) {
                     TimedChatModelCaller.rethrowIfCancelledOrTerminal(e);
@@ -535,8 +577,36 @@ RiskBand risk = QueryRiskClassifier.classify(question, null);
             TimeBudget requestBudget = TimeBudgetContext.get();
             if (requestBudget != null && requestBudget.expired()) return "";
             var userMessage = UserMessage.from(factVerifierPrompt);
+            dev.langchain4j.model.chat.response.ChatResponse apiResponse = null;
+            if (factVerifyApiFirstEnabled && llmRouterAspect != null) {
+                long apiWaitMs = factVerifyApiTimeoutMs;
+                if (requestBudget != null) {
+                    apiWaitMs = Math.min(apiWaitMs, Math.max(1L, requestBudget.remainingMillis()));
+                }
+                try {
+                    apiResponse = llmRouterAspect
+                            .apiAttempt(factVerifyApiRoute, (int) apiWaitMs, factVerifyApiMaxTokens)
+                            .chat(List.of(userMessage));
+                    try {
+                        TraceStore.put("factVerifier.apiLane.used", Boolean.TRUE);
+                    } catch (RuntimeException traceFailure) {
+                        log.debug("[FactVerifier] fail-soft stage={}", "apiLane.trace");
+                    }
+                } catch (RuntimeException apiFailure) {
+                    TimedChatModelCaller.rethrowIfCancelledOrTerminal(apiFailure);
+                    try {
+                        TraceStore.put("factVerifier.apiLane.failed", Boolean.TRUE);
+                        TraceStore.put("factVerifier.apiLane.failed.reason",
+                                SafeRedactor.traceLabelOrFallback(apiFailure.getMessage(), "unknown"));
+                    } catch (RuntimeException traceFailure) {
+                        log.debug("[FactVerifier] fail-soft stage={}", "apiLane.trace");
+                    }
+                }
+            }
             dev.langchain4j.data.message.AiMessage ai;
-            if (requestBudget == null) {
+            if (apiResponse != null) {
+                ai = apiResponse.aiMessage();
+            } else if (requestBudget == null) {
                 var res = verifier.chat(userMessage);
                 ai = res == null ? null : res.aiMessage();
             } else {
@@ -573,6 +643,7 @@ RiskBand risk = QueryRiskClassifier.classify(question, null);
     }
 
     private static final class VerificationState {
+        private boolean optionalMetaVerdictAllowed;
         private String terminalStage = "not_run";
         private String status = "unknown";
         private boolean outcomeKnown;
@@ -580,6 +651,7 @@ RiskBand risk = QueryRiskClassifier.classify(question, null);
         private boolean failSoft;
         private boolean judgeUnavailable;
         private boolean partialReleaseBlocked;
+        private boolean releaseBlocked;
         private boolean sourceTrustUncertain;
 
         private void markFailSoft() {
@@ -644,8 +716,7 @@ RiskBand risk = QueryRiskClassifier.classify(question, null);
         }
     }
 
-    private List<String> computeUnsupportedEntities(String ctx, String mem, String text) {
-        List<String> entities = extractEntities(text);
+    private List<String> computeUnsupportedEntities(String ctx, String mem, List<String> entities) {
         if (entities.isEmpty()) return List.of();
         String evidence = (ctx == null ? "" : ctx) + "\n" + (mem == null ? "" : mem);
         String lowerEv = evidence.toLowerCase(Locale.ROOT);
@@ -779,20 +850,27 @@ RiskBand risk = QueryRiskClassifier.classify(question, null);
                 .toList();
     }
 
-    private static boolean isGroundedInContext(String context, List<String> entities, int minLines) {
-        if (context == null || context.isBlank() || entities == null || entities.isEmpty()) {
-            return entities == null || entities.isEmpty();
+    private enum EntityCoverage {
+        PRESENT, MISSING, UNKNOWN
+    }
+
+    /** Entity presence only; full-claim support remains the claim verifier's responsibility.
+     * The caller passes flattened text, without stable source IDs or support spans,
+     * so line/occurrence counts cannot establish independent sources.
+     */
+    private static EntityCoverage entityCoverageInContext(String context, List<String> entities) {
+        if (entities == null || entities.isEmpty()
+                || entities.stream().anyMatch(entity -> entity == null || entity.isBlank())) {
+            return EntityCoverage.UNKNOWN;
         }
-        String[] lines = context.split("\\R+");
-        int entitiesFound = 0;
+        if (context == null || context.isBlank()) return EntityCoverage.MISSING;
+        String evidence = context.replaceAll("(?U)\\s+", " ").strip().toLowerCase(Locale.ROOT);
         for (String entity : entities) {
-            long lineCount = Arrays.stream(lines)
-                    .filter(line -> line.toLowerCase(Locale.ROOT).contains(entity.toLowerCase(Locale.ROOT)))
-                    .count();
-            if (lineCount >= minLines) {
-                entitiesFound++;
+            String normalized = entity.replaceAll("(?U)\\s+", " ").strip().toLowerCase(Locale.ROOT);
+            if (!evidence.contains(normalized)) {
+                return EntityCoverage.MISSING;
             }
         }
-        return entitiesFound >= entities.size();
+        return EntityCoverage.PRESENT;
     }
 }

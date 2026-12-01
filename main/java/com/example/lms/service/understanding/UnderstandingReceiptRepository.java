@@ -15,6 +15,8 @@ import java.util.*;
 public class UnderstandingReceiptRepository {
     private final JdbcTemplate jdbc;
     private final ChatMessageRepository messages;
+    @jakarta.persistence.PersistenceContext
+    private jakarta.persistence.EntityManager finalizedEntityManager;
     public UnderstandingReceiptRepository(DataSource dataSource, ChatMessageRepository messages) {
         this.jdbc = new JdbcTemplate(dataSource);
         this.messages = messages;
@@ -54,4 +56,55 @@ public class UnderstandingReceiptRepository {
                 task.originalRunId(), claim.taskId(), usumId, org.apache.commons.codec.digest.DigestUtils.sha256Hex(summaryJson), System.currentTimeMillis());
     }
     private record ReceiptRow(List<Object> tuple, long usumId, String resultHash, String state) { }
+
+    /** Distinct kind; existing UNDERSTANDING methods above retain their USUM contract. */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public Optional<Long> findFinalized(DeferredUnderstandingTask.FinalizedMemoryTask task) {
+        requireTransaction();
+        var rows = jdbc.query("SELECT owner_namespace,session_id,channel,consent_epoch,user_message_id,user_revision,assistant_message_id,assistant_revision,kind,usum_message_id,result_sha256,receipt_state FROM awx_understanding_receipts WHERE effect_key=? FOR UPDATE",
+                (rs, row) -> new ReceiptRow(List.of(rs.getString(1), rs.getLong(2), rs.getString(3),
+                        rs.getLong(4), rs.getLong(5), rs.getLong(6), rs.getLong(7), rs.getLong(8), rs.getString(9)),
+                        rs.getLong(10), rs.getString(11), rs.getString(12)), task.effectKey());
+        if (rows.isEmpty()) return Optional.empty();
+        ReceiptRow receipt = rows.get(0);
+        // For this kind only, the historical usum_message_id column is an assistant source pointer.
+        if (!task.sourceTuple().equals(receipt.tuple()) || !"PERSISTED".equals(receipt.state())
+                || receipt.usumId() != task.assistantMessageId()
+                || !task.policyFingerprint().equals(receipt.resultHash())) throw new JobService.DerivedRejected();
+        requireFinalizedAssistant(task);
+        return Optional.of(receipt.usumId());
+    }
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void insertFinalized(DeferredUnderstandingTask.FinalizedMemoryTask task, JobService.DerivedClaim claim) {
+        requireTransaction();
+        requireFinalizedAssistant(task);
+        jdbc.update("INSERT INTO awx_understanding_receipts(effect_key,owner_namespace,session_id,channel,consent_epoch,user_message_id,user_revision,assistant_message_id,assistant_revision,kind,original_run_id,job_task_id,usum_message_id,result_sha256,persisted_at,receipt_state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'PERSISTED')",
+                task.effectKey(), task.ownerNamespace(), task.sessionId(), task.channel(), task.consentEpoch(),
+                task.userMessageId(), task.userRevision(), task.assistantMessageId(), task.assistantRevision(), task.kind(),
+                task.originalRunId(), claim.taskId(), task.assistantMessageId(), task.policyFingerprint(), System.currentTimeMillis());
+    }
+    private void requireFinalizedAssistant(DeferredUnderstandingTask.FinalizedMemoryTask task) {
+        var assistant = messages.findById(task.assistantMessageId()).orElseThrow(JobService.DerivedRejected::new);
+        if (finalizedEntityManager != null) finalizedEntityManager.refresh(assistant, jakarta.persistence.LockModeType.PESSIMISTIC_WRITE);
+        if (assistant.getSession() == null || !Objects.equals(assistant.getSession().getId(), task.sessionId())
+                || !"assistant".equals(assistant.getRole()) || assistant.getContent() == null
+                || !org.apache.commons.codec.digest.DigestUtils.sha256Hex(assistant.getContent()).equals(task.approvedAnswerHash()))
+            throw new JobService.DerivedRejected();
+    }
+    /** Only the same-turn, already-approved legacy USUM pointer carried by this exact task is read. */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public String finalizedLegacySummary(DeferredUnderstandingTask.FinalizedMemoryTask task) {
+        requireTransaction();
+        if (task.legacyUsumId() == null) return null;
+        var message = messages.findById(task.legacyUsumId()).orElseThrow(JobService.DerivedRejected::new);
+        if (finalizedEntityManager != null) finalizedEntityManager.refresh(message, jakarta.persistence.LockModeType.PESSIMISTIC_WRITE);
+        String prefix = UnderstandAndMemorizeInterceptor.USUM_META_PREFIX;
+        if (message.getSession() == null || !Objects.equals(message.getSession().getId(), task.sessionId())
+                || !"system".equals(message.getRole()) || message.getContent() == null
+                || !message.getContent().startsWith(prefix)) throw new JobService.DerivedRejected();
+        String json = message.getContent().substring(prefix.length());
+        if (!org.apache.commons.codec.digest.DigestUtils.sha256Hex(json).equals(task.legacySummaryHash()))
+            throw new JobService.DerivedRejected();
+        return json;
+    }
 }

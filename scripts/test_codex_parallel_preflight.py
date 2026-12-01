@@ -1,5 +1,6 @@
 """Preflight golden scenarios (DV12 1-8, 11). Temp-root only; every fixture
 is synthetic - no real journal/lease/claim is touched."""
+import argparse
 import hashlib
 import json
 import os
@@ -8,10 +9,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "scripts" / "codex_parallel_preflight.py"
+sys.path.insert(0, str(TOOL.parent))
+import codex_parallel_preflight as PF
 JBASE = "data/agent-handoff/codex-autonomy"
 PLAN_BASE = "data/agent-handoff/parallel-lanes"
 GOAL = "DEMO1-CODEX-CHAT-TIMEOUT-FAILOVER-V2-20261002"
@@ -308,6 +312,258 @@ class PreflightScenarios(unittest.TestCase):
         self.assertEqual(row["verdict"], "FOREIGN_CLAIM_OVERLAP")
         self.assertIn(topic, [c.get("lease") for c in row["overlappingClaims"]])
         self.assertIn(topic, [c.get("lease") for c in row["blockingClaims"]])
+
+class TaskToolSelectionScenarios(unittest.TestCase):
+    setUp = PreflightScenarios.setUp
+    write_journal = PreflightScenarios.write_journal
+    call = PreflightScenarios.call
+
+    def test_registered_task_emits_one_local_advisory_not_execution(self):
+        purpose = "check db tables; synthetic private task detail"
+        self.write_journal("tool-task", purpose, ["scripts/db_agent.py"])
+        (self.root / "scripts/db_agent.py").write_text(
+            "raise AssertionError('must not execute')\n", encoding="utf-8")
+        skill = self.root / ".agents/skills/demo1-db-agent-cli/SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("---\nname: demo1-db-agent-cli\ndescription: synthetic db helper\n---\n", encoding="utf-8")
+        proc, body = self.call("--task", "tool-task", "--scope", "scripts/db_agent.py", "--edit-minutes", "0")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("toolSelection", body)
+        row = body["toolSelection"]
+        self.assertEqual(row["status"], "assessed")
+        self.assertTrue(row["advisoryOnly"])
+        self.assertEqual(row["inputSource"], "task-journal-purpose")
+        self.assertEqual(row["inputSha256"], hashlib.sha256(purpose.encode()).hexdigest())
+        self.assertEqual(row["pick"]["intent"], "db-check")
+        self.assertTrue(row["pick"]["verifiedExisting"])
+        self.assertEqual(row["pick"]["skill"]["name"], "demo1-db-agent-cli")
+        self.assertEqual(row["pick"]["executionStatus"], "NOT_RUN")
+        self.assertEqual(row["skillExecutionStatus"], "NOT_RUN")
+        self.assertEqual(row["mcpPreflight"]["status"], "NOT_RUN")
+        self.assertNotIn("ask", row["pick"])
+        self.assertNotIn(purpose, json.dumps(row))
+
+    def test_no_explicit_task_skips_instead_of_guessing_from_goal_or_peer(self):
+        self.write_journal("tempting-peer", "check db tables", [])
+        proc, body = self.call("--goal-key", "check db tables", "--edit-minutes", "0")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("toolSelection", body)
+        self.assertEqual(body["toolSelection"]["status"], "skipped")
+        self.assertEqual(body["toolSelection"]["reason"], "task-not-provided")
+        self.assertEqual(body["toolSelection"]["executionStatus"], "NOT_RUN")
+        self.assertNotIn("pick", body["toolSelection"])
+
+    def test_missing_task_records_unavailable_without_guessing(self):
+        proc, body = self.call("--task", "missing-task", "--edit-minutes", "0")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("toolSelection", body)
+        self.assertEqual(body["toolSelection"]["status"], "unavailable")
+        self.assertEqual(body["toolSelection"]["reason"], "task-journal-missing")
+        self.assertEqual(body["toolSelection"]["executionStatus"], "NOT_RUN")
+
+    def test_unmapped_task_preserves_unavailable_fallback_and_not_run(self):
+        self.write_journal("unmapped-task", "zzzq unmapped frobnicate", [])
+        proc, body = self.call("--task", "unmapped-task", "--edit-minutes", "0")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("toolSelection", body)
+        pick = body["toolSelection"]["pick"]
+        self.assertFalse(pick["verifiedExisting"])
+        self.assertEqual(pick["preflight"]["nextAction"], "report-unavailable")
+        self.assertIsNone(pick["preflight"]["nextCommand"])
+        self.assertEqual(pick["executionStatus"], "NOT_RUN")
+
+    def test_denied_task_metadata_is_probed_once_and_picker_is_not_called(self):
+        helper = getattr(PF, "task_tool_selection", None)
+        self.assertTrue(callable(helper), "entry has no task-scoped tool selection")
+        with mock.patch.object(PF.lib, "_journal_metadata", side_effect=PermissionError("private detail")) as read, \
+                mock.patch("dot_tool_pick.pick") as pick:
+            row = helper(self.root, "denied-task")
+        read.assert_called_once()
+        pick.assert_not_called()
+        self.assertEqual(row["status"], "denied")
+        self.assertEqual(row["reason"], "task-journal-access-denied")
+        self.assertEqual(row["executionStatus"], "NOT_RUN")
+        self.assertNotIn("private detail", json.dumps(row))
+
+    def test_invalid_task_never_opens_metadata_or_picker(self):
+        helper = getattr(PF, "task_tool_selection", None)
+        self.assertTrue(callable(helper), "entry has no task-scoped tool selection")
+        with mock.patch.object(PF.lib, "_journal_metadata") as read, mock.patch("dot_tool_pick.pick") as pick:
+            row = helper(self.root, "../outside")
+        read.assert_not_called()
+        pick.assert_not_called()
+        self.assertEqual(row["status"], "error")
+        self.assertEqual(row["reason"], "invalid-task-id")
+        self.assertEqual(row["executionStatus"], "NOT_RUN")
+
+    def test_picker_denial_is_not_mislabeled_as_journal_denial(self):
+        metadata = {"schemaVersion": "awx.work_journal.v1", "purpose": "check db tables"}
+        with mock.patch.object(PF.lib, "_journal_metadata", return_value=metadata) as read, \
+                mock.patch("dot_tool_pick.pick", side_effect=PermissionError("private detail")) as pick:
+            row = PF.task_tool_selection(self.root, "picker-denied-task")
+        read.assert_called_once()
+        pick.assert_called_once()
+        self.assertEqual(row["status"], "denied")
+        self.assertEqual(row["reason"], "picker-access-denied")
+        self.assertEqual(row["executionStatus"], "NOT_RUN")
+        self.assertEqual(row["mcpPreflight"]["status"], "NOT_RUN")
+        self.assertNotIn("private detail", json.dumps(row))
+
+
+class FullRunMetadataFailureScenarios(unittest.TestCase):
+    setUp = PreflightScenarios.setUp
+    write_journal = PreflightScenarios.write_journal
+
+    def selected_task(self):
+        target = self.write_journal("selected-task", "check db tables", ["scripts/fake.py"]) / "journal.json"
+        args = argparse.Namespace(lane="", scope="scripts/fake.py", goal_key="DEMO1-ENTRY-BOUNDARY",
+                                  task="selected-task", agent="synthetic-review", live_minutes=20,
+                                  edit_minutes=0, stale_hours=24, strict=False)
+        return target, args
+
+    def test_full_run_reuses_observed_denial_without_reopening_metadata(self):
+        self.check_full_run_failure(PermissionError, "denied", "task-journal-access-denied")
+
+    def test_full_run_reuses_observed_io_error_without_reopening_metadata(self):
+        self.check_full_run_failure(OSError, "error", "task-journal-invalid-or-unavailable")
+
+    def check_full_run_failure(self, error_type, status, reason):
+        target, args = self.selected_task()
+        original, attempts = PF.lib._journal_metadata, []
+
+        def failed(path, stats):
+            if Path(path) == target:
+                attempts.append(path)
+                raise error_type("synthetic private marker; no native read")
+            return original(path, stats)
+
+        with mock.patch.object(PF.lib, "_journal_metadata", side_effect=failed), mock.patch("dot_tool_pick.pick") as picker:
+            body, code = PF.run(self.root, args)
+        self.assertEqual(len(attempts), 1, "whole run must reuse its earlier metadata failure")
+        picker.assert_not_called()
+        self.assertEqual(code, 0)
+        self.assertEqual(body["role"], "OWNER")
+        self.assertEqual(body["verdict"], "CLEAR")
+        self.assertEqual(body["quota"], {"available": "no-plan"})
+        self.assertEqual(body["toolSelection"]["status"], status)
+        self.assertEqual(body["toolSelection"]["reason"], reason)
+        self.assertEqual(body["toolSelection"]["executionStatus"], "NOT_RUN")
+        self.assertEqual(body["toolSelection"]["skillExecutionStatus"], "NOT_RUN")
+        self.assertEqual(body["toolSelection"]["mcpPreflight"]["status"], "NOT_RUN")
+        self.assertNotIn("synthetic private marker", json.dumps(body))
+
+    def test_failure_observations_end_with_each_invocation(self):
+        target, args = self.selected_task()
+        original, attempts = PF.lib._journal_metadata, []
+
+        def denied(path, stats):
+            if Path(path) == target:
+                attempts.append(path)
+                raise PermissionError("synthetic; no native read")
+            return original(path, stats)
+
+        with mock.patch.object(PF.lib, "_journal_metadata", side_effect=denied), mock.patch("dot_tool_pick.pick") as picker:
+            for _ in range(2):
+                before = len(attempts)
+                body, code = PF.run(self.root, args)
+                self.assertEqual(len(attempts) - before, 1)
+                self.assertEqual(code, 0)
+                self.assertEqual(body["toolSelection"]["executionStatus"], "NOT_RUN")
+        picker.assert_not_called()
+
+    def test_failure_observations_are_discarded_after_exceptional_exit(self):
+        target, args = self.selected_task()
+        original, attempts = PF.lib._journal_metadata, []
+
+        def denied(path, stats):
+            if Path(path) == target:
+                attempts.append(path)
+                raise PermissionError("synthetic; no native read")
+            return original(path, stats)
+
+        with mock.patch.object(PF.lib, "_journal_metadata", side_effect=denied), mock.patch("dot_tool_pick.pick") as picker:
+            with mock.patch.object(PF.lib, "stale_claims", side_effect=RuntimeError("synthetic abort")):
+                with self.assertRaisesRegex(RuntimeError, "synthetic abort"):
+                    PF.run(self.root, args)
+            row = PF.task_tool_selection(self.root, "selected-task")
+        self.assertEqual(len(attempts), 2)  # aborted run, then a separate standalone observation
+        self.assertEqual(row["status"], "denied")
+        self.assertEqual(row["executionStatus"], "NOT_RUN")
+        picker.assert_not_called()
+
+
+# [WHY 2026-10-25] --one-line/--for-dot gives dot a single greppable verdict
+# line; the flag must never change the default JSON contract.
+class OneLineCompactScenarios(unittest.TestCase):
+    setUp = PreflightScenarios.setUp
+    write_journal = PreflightScenarios.write_journal
+    write_claim = PreflightScenarios.write_claim
+    write_plan = PreflightScenarios.write_plan
+    peer_journal = PreflightScenarios.peer_journal
+
+    def call_text(self, *args):
+        return subprocess.run(
+            [sys.executable, "-B", str(TOOL), "--root", str(self.root), *args],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=120)
+
+    def test_one_line_clear_reports_go(self):
+        proc = self.call_text("--goal-key", GOAL, "--scope", "scripts/a.py",
+                              "--edit-minutes", "0", "--one-line")
+        self.assertEqual(proc.returncode, 0, proc.stderr[-300:])
+        self.assertEqual(proc.stdout.strip(),
+                         "PARALLEL_PREFLIGHT status=GO active_lanes=0 overlaps=0")
+
+    def test_for_dot_alias_emits_identical_line(self):
+        args = ("--goal-key", GOAL, "--scope", "scripts/a.py", "--edit-minutes", "0")
+        one = self.call_text(*args, "--one-line")
+        dot = self.call_text(*args, "--for-dot")
+        self.assertEqual(one.returncode, 0, one.stderr[-300:])
+        self.assertEqual(dot.stdout, one.stdout)
+
+    def test_one_line_output_is_exactly_one_line(self):
+        proc = self.call_text("--one-line")
+        self.assertEqual(proc.returncode, 0, proc.stderr[-300:])
+        self.assertEqual(len(proc.stdout.strip().splitlines()), 1)
+        self.assertTrue(proc.stdout.startswith("PARALLEL_PREFLIGHT "))
+
+    def test_one_line_live_duplicate_reports_hold(self):
+        self.peer_journal(age_min=3)
+        proc = self.call_text("--goal-key", GOAL,
+                              "--scope", "src/test/java,main/java/com/example/lms",
+                              "--one-line")
+        self.assertEqual(proc.returncode, 0, proc.stderr[-300:])
+        self.assertEqual(proc.stdout.strip(),
+                         "PARALLEL_PREFLIGHT status=HOLD active_lanes=1 overlaps=0")
+
+    def test_one_line_foreign_claim_reports_overlap(self):
+        self.write_claim("other-goal-ccccdddd", "other-topic", ["scripts/a.py"])
+        proc = self.call_text("--goal-key", GOAL,
+                              "--scope", "scripts/a.py,scripts/free.py",
+                              "--one-line")
+        self.assertEqual(proc.returncode, 0, proc.stderr[-300:])
+        self.assertEqual(proc.stdout.strip(),
+                         "PARALLEL_PREFLIGHT status=HOLD active_lanes=0 overlaps=1")
+
+    def test_one_line_strict_duplicate_keeps_exit_7(self):
+        self.peer_journal(age_min=3)
+        proc = self.call_text("--goal-key", GOAL, "--scope", "src/test/java",
+                              "--strict", "--one-line")
+        self.assertEqual(proc.returncode, 7)
+        self.assertTrue(proc.stdout.startswith("PARALLEL_PREFLIGHT status=HOLD"))
+
+    def test_one_line_missing_plan_reports_hold_not_json(self):
+        proc = self.call_text("--lane", "plan-missing999/A", "--one-line")
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout.strip(),
+                         "PARALLEL_PREFLIGHT status=HOLD active_lanes=0 overlaps=0")
+
+    def test_default_invocation_still_emits_json(self):
+        proc = self.call_text("--goal-key", GOAL, "--scope", "scripts/a.py",
+                              "--edit-minutes", "0")
+        self.assertEqual(proc.returncode, 0, proc.stderr[-300:])
+        self.assertEqual(json.loads(proc.stdout)["verdict"], "CLEAR")
+
 
 if __name__ == "__main__":
     unittest.main()

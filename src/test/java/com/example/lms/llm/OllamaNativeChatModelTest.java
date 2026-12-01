@@ -47,6 +47,28 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class OllamaNativeChatModelTest {
 
+    @ParameterizedTest
+    @CsvSource({"stop,STOP", "length,LENGTH", "unknown,", ","})
+    void nativeFinishReasonPreservesTruncationWithoutInventingMissingReasons(
+            String wireReason, String expectedReason) throws Exception {
+        String reasonField = wireReason == null ? "" : ",\"done_reason\":\"" + wireReason + "\"";
+        HttpServer server = startServer(new AtomicReference<>(""),
+                "{\"model\":\"synthetic-native\",\"done\":true,\"message\":{\"role\":\"assistant\","
+                        + "\"content\":\"Synthetic answer prefix\"}" + reasonField + "}");
+        try {
+            OllamaNativeChatModel model = new OllamaNativeChatModel(
+                    "http://127.0.0.1:" + server.getAddress().getPort() + "/v1",
+                    "synthetic-native", Duration.ofSeconds(2), 32, 0.1d);
+            ChatResponse response = model.chat(List.of(UserMessage.from("synthetic finish receipt")));
+            assertEquals(expectedReason == null ? null
+                    : dev.langchain4j.model.output.FinishReason.valueOf(expectedReason), response.finishReason());
+            assertEquals("Synthetic answer prefix", response.aiMessage().text());
+            assertEquals("synthetic-native", response.metadata().modelName());
+        } finally {
+            server.stop(0);
+        }
+    }
+
     @AfterEach
     void clearTrace() {
         TraceStore.clear();
@@ -943,6 +965,7 @@ class OllamaNativeChatModelTest {
             ChatResponse response = model.chat(List.of(UserMessage.from("use the tool")));
 
             assertTrue(response.aiMessage().hasToolExecutionRequests());
+            assertEquals(dev.langchain4j.model.output.FinishReason.TOOL_EXECUTION, response.finishReason());
             var request = response.aiMessage().toolExecutionRequests().get(0);
             assertEquals("lookup", request.name());
             assertTrue(request.arguments().contains("\"q\":\"synthetic\""), request.arguments());

@@ -4,7 +4,16 @@ spring:
   profiles:
     default: ${SPRING_PROFILES_DEFAULT:local}
   config:
-    import: ${APP_CONFIG_IMPORT:optional:application-proj-override.yml,optional:openai-model-param-matrix.yaml,optional:orchestration-stage-policy.yml,optional:classpath:application-llm.yaml,optional:classpath:application-deepgram-local.yml}
+    import: ${APP_CONFIG_IMPORT:optional:application-proj-override.yml,optional:openai-model-param-matrix.yaml,optional:orchestration-stage-policy.yml,optional:classpath:application-llm.yaml,optional:classpath:application-deepgram-local.yml,optional:classpath:configs/vision-fast.yaml}
+
+focus:
+  memory:
+    dedupe-threshold: ${FOCUS_MEMORY_DEDUPE_THRESHOLD:0.92}
+    recency-half-life-days: ${FOCUS_MEMORY_RECENCY_HALF_LIFE_DAYS:30}
+    note-ttl-hours: ${FOCUS_MEMORY_NOTE_TTL_HOURS:72}
+    embedding:
+      cloud-enabled: ${FOCUS_MEMORY_CLOUD_ENABLED:true}
+      local-enabled: ${FOCUS_MEMORY_LOCAL_ENABLED:false}
 
 deepgram:
   api-key: ${DEEPGRAM_API_KEY:}
@@ -445,6 +454,7 @@ gemini:
       curation: ${GEMINI_GATEWAY_CURATION_MODEL:gemini-2.5-pro}
       router: ${GEMINI_GATEWAY_ROUTER_MODEL:gemini-2.5-pro}
       long-input: ${GEMINI_GATEWAY_LONG_INPUT_MODEL:gemini-2.5-flash}
+      transcript-correction: ${GEMINI_GATEWAY_TRANSCRIPT_CORRECTION_MODEL:gemini-3.8-flash}
     purpose:
       search-expansion:
         enabled: ${GEMINI_GATEWAY_SEARCH_EXPANSION_ENABLED:true}
@@ -458,6 +468,8 @@ gemini:
         enabled: ${GEMINI_GATEWAY_CURATION_ENABLED:false}
       router:
         enabled: ${GEMINI_GATEWAY_ROUTER_ENABLED:false}
+      transcript-correction:
+        enabled: ${GEMINI_GATEWAY_TRANSCRIPT_CORRECTION_ENABLED:true}
 web:
   trace:
     expose: ${WEB_TRACE_EXPOSE:false}
@@ -640,6 +652,18 @@ rag:
         contamination-threshold: 0.35
         apply-threshold: 0.65
         require-current-signal: true
+
+# API-first rerank option (opt-in): when enabled with a non-dummy key and model,
+# BiEncoderReranker calls the provider /v2/rerank first, then falls back to the
+# local bi-encoder embedding path. Index/vector embeddings stay local Ollama.
+rerank:
+  api:
+    enabled: ${RERANK_API_ENABLED:true}
+    key: ${COHERE_API_KEY:}
+    gateway-key: ${AI_GATEWAY_API_KEY:}
+    model: ${RERANK_API_MODEL:rerank-v4.0-fast}
+    endpoint: ${RERANK_API_ENDPOINT:https://api.cohere.com/v2/rerank}
+    timeout-ms: ${RERANK_API_TIMEOUT_MS:1200}
 
 irregularity:
   error-break-threshold: 0.55

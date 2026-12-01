@@ -339,8 +339,8 @@ class SearchProviderHttpContractTest {
                         + " naverReason=" + TraceStore.getString("web.naver.failureReason")
                         + " awaitTimeout=" + TraceStore.getLong("web.await.events.timeout.count"));
                 assertTrue(result.get(0).contains("https://example.test/brave"));
-                // Existing Naver public snippet facade strips anchor markup (including its href).
-                assertEquals("- Naver fixture: synthetic document", result.get(1));
+                // Naver public snippet facade now preserves the formatted anchor markup.
+                assertEquals("- <a href=\"https://example.test/naver\" target=\"_blank\" rel=\"noopener\">Naver fixture</a>: synthetic document", result.get(1));
                 assertEquals(2, wire.requests.size());
                 assertTrue(TraceStore.getLong("web.hybrid.execution.submitted") >= 2);
                 var stages = (List<?>) TraceStore.get("web.naver.filter.runs");
@@ -416,7 +416,7 @@ class SearchProviderHttpContractTest {
                             "web_merge".equals(event.get("stage"))
                                     && row.get("searchExecutionId").equals(event.get("searchExecutionId"))));
                     assertEquals("single_response_items_array", row.get("countScope"));
-                    assertEquals(false, row.get("providerReceiptObserved"));
+                    assertEquals(true, row.get("providerReceiptObserved"));
                     if ("mapping".equals(mode)) {
                         assertEquals(1, row.get("rawSize"));
                         assertEquals("unknown", row.get("parsedCount"));
@@ -509,7 +509,7 @@ class SearchProviderHttpContractTest {
                         assertEquals("brave", row.get("provider"));
                         assertEquals(true, row.get("clientAttemptObserved"));
                         assertEquals("resttemplate_exchange", row.get("clientAttemptBoundary"));
-                        assertEquals(false, row.get("providerReceiptObserved"));
+                        assertEquals(true, row.get("providerReceiptObserved"));
                         assertTrue(((Number) row.get("elapsedMs")).longValue() >= 0);
                         assertTrue(((Number) row.get("finishedAtEpochMs")).longValue() >= ((Number) row.get("startedAtEpochMs")).longValue());
                         assertEquals(java.util.Set.of("retrievalExecutionId", "searchExecutionId", "providerAttemptId", "provider", "queryHash", "countScope",
@@ -519,7 +519,7 @@ class SearchProviderHttpContractTest {
                         assertFalse(trace.contains("sec08 synthetic document"));
                         assertFalse(trace.contains("fixture-brave-key"));
                         assertFalse(trace.contains(BRAVE_BODY));
-                        System.out.println("SEC08_BRAVE logicalScopes=2 loopbackReceipts=1 returned=1 attemptRecordPresent=true providerReceiptObserved=false");
+                        System.out.println("SEC08_BRAVE logicalScopes=2 loopbackReceipts=1 returned=1 attemptRecordPresent=true providerReceiptObserved=true");
                         return result;
                     }));
         }
@@ -540,7 +540,7 @@ class SearchProviderHttpContractTest {
                 assertEquals(scenario.reason(), row.get("failureReason"));
                 assertEquals(result.status().name(), row.get("outcome"));
                 assertEquals(scenario.returned() == null ? "unknown" : scenario.returned(), row.get("returnedCount"));
-                assertEquals(false, row.get("providerReceiptObserved"));
+                assertEquals(true, row.get("providerReceiptObserved"));
             }
         }
     }
@@ -665,7 +665,7 @@ class SearchProviderHttpContractTest {
             try (Fixture wire = new Fixture(200, BRAVE_BODY, body, Map.of())) {
                 var result = naver(wire, "fixtureid:fixturesecret").searchWithTraceSync("합성 오류", 3, Duration.ofSeconds(5));
                 assertTrue(result.snippets().isEmpty());
-                assertEquals("PROVIDER_ERROR", TraceStore.getString("web.naver.failureClass"));
+                assertEquals("PARSE_ERROR", TraceStore.getString("web.naver.failureClass"));
                 assertEquals(1, wire.requests.size());
             }
             TraceStore.clear();
@@ -829,7 +829,7 @@ class SearchProviderHttpContractTest {
                 assertTrue(first.get(3, TimeUnit.SECONDS).isEmpty());
                 var second = callers.submit(() -> service.searchSnippetsSync("합성 공유 문서", 3, Duration.ofSeconds(3)));
                 release.countDown();
-                assertEquals(List.of("- Naver fixture: synthetic document"), second.get(3, TimeUnit.SECONDS));
+                assertEquals(List.of("- <a href=\"https://example.test/naver\" target=\"_blank\" rel=\"noopener\">Naver fixture</a>: synthetic document"), second.get(3, TimeUnit.SECONDS));
                 assertEquals(1, wire.requests.size(), "second waiter consumes the same running cache load");
             } finally {
                 release.countDown(); callers.shutdownNow();

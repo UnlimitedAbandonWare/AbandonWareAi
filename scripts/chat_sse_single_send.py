@@ -80,8 +80,6 @@ def extract_stream(text: str, sent_model=None) -> dict:
     token_parts, final_parts, error_parts = [], [], []
     terminal_count = final_count = error_count = 0
     terminal = None
-    first_body_ms = None
-    t0 = None
 
     for i, ev in enumerate(events):
         payload = None
@@ -168,7 +166,9 @@ def extract_stream(text: str, sent_model=None) -> dict:
              for k, v in e.items()}
             for e in acc["errors"]],
         "diagnostics": diag,
-        "firstBodyMs": first_body_ms,
+        # [WHY 2026-10-25] Re-parsed saved text has no client receipt clock, so
+        # offline extraction honestly reports null instead of a fake timing.
+        "firstBodyMs": None,  # Saved SSE text has no client receipt clock.
     }
     return out
 
@@ -184,7 +184,7 @@ def _collect(payload):
 
 
 def send_once(base: str, message: str, model: str, mode: str, max_tokens: int,
-              timeout: float) -> tuple[int, str, str, float]:
+              timeout: float, *, timing: dict | None = None) -> tuple[int, str, str, float]:
     """정확히 1회 POST. 반환: (httpStatus, rawSseText, requestId, elapsedMs)."""
     request_id = f"devin-gemini-{int(time.time() * 1000)}-{os.getpid()}"
     body = json.dumps({
@@ -205,14 +205,35 @@ def send_once(base: str, message: str, model: str, mode: str, max_tokens: int,
     started = time.monotonic()
     chunks = []
     status = 0
+    # [WHY 2026-10-25] firstBodyMs (first useful publish) is stamped from the
+    # live receipt clock: read1 returns available bytes immediately and the
+    # incremental parser catches the first token/final without buffer-fill waits.
+    parser = obs.SseParser()
+    if timing is not None:
+        timing["firstBodyMs"] = None
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             status = resp.status
+            read_chunk = getattr(resp, "read1", resp.read)
             while True:
-                chunk = resp.read(65536)
+                # read(size) may wait for size bytes or EOF, hiding early SSE.
+                chunk = read_chunk(65536)
                 if not chunk:
                     break
                 chunks.append(chunk)
+                arrived_ms = (time.monotonic() - started) * 1000.0
+                if timing is not None and timing["firstBodyMs"] is None:
+                    for event in parser.feed(chunk):
+                        try:
+                            payload = json.loads(event["data"])
+                        except json.JSONDecodeError:
+                            payload = event["data"]
+                        etype = payload.get("type") or event["event"] \
+                            if isinstance(payload, dict) else event["event"]
+                        body = _event_text(payload)
+                        if etype in ("token", "final") and body and body.strip():
+                            timing["firstBodyMs"] = round(arrived_ms, 1)
+                            break
     except urllib.error.HTTPError as e:
         status = e.code
         try:
@@ -246,10 +267,15 @@ def main(argv=None) -> int:
         out["surface"] = args.surface
         out["requestCount"] = 0
     else:
+        # [WHY 2026-10-25] Live timing merges into the same result schema as
+        # offline extraction, so one document records both firstBodyMs and
+        # terminal stream completion cleanly.
+        timing = {}
         status, raw, request_id, elapsed = send_once(
             args.base, args.message, args.model, args.mode,
-            args.max_tokens, args.timeout)
+            args.max_tokens, args.timeout, timing=timing)
         out = extract_stream(raw, sent_model=args.model)
+        out.update(timing)
         out.update({
             "surface": args.surface,
             "httpStatus": status,

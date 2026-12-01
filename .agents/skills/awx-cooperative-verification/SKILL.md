@@ -1,6 +1,7 @@
 ---
 name: awx-cooperative-verification
-description: "Use when shared-worktree agent edits must not trigger repeated mid-edit builds: writer edit_batch markers, deferred verification tickets, DEFERRED-is-never-PASS reporting"
+description: "Use when shared-worktree edits must not trigger mid-edit builds · 협동 검증"
+# Use when shared-worktree edits must not trigger mid-edit builds.
 ---
 
 # awx-cooperative-verification — 협업 지연검증 레일

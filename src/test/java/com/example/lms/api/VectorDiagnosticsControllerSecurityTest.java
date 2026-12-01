@@ -79,7 +79,7 @@ class VectorDiagnosticsControllerSecurityTest {
     @Test
     void anonymousCannotInvokeVectorDiagnostics() throws Exception {
         mvc.perform(get("/api/vector/diagnostics"))
-                .andExpect(status().is3xxRedirection());
+                .andExpect(status().isForbidden());
     }
 
     @Test

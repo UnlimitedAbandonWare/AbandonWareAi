@@ -40,7 +40,7 @@
       if (!KEYS.includes(key)) throw new Error('지원하지 않는 설정 키가 있습니다.');
       const v = value[key];
       const valid = key === 'model' ? validModelId(v) : BOOLEAN_KEYS.includes(key) ? typeof v === 'boolean' :
-        key === 'modelSelectionMode' ? ['preferred', 'strict', 'auto'].includes(v) :
+        key === 'modelSelectionMode' ? ['preferred', 'strict', 'auto', 'oauth_api'].includes(v) :
         key === 'executionMode' ? ['AUTO', 'STRIKE', 'SELF_ASK'].includes(v) :
           ['AUTO', 'OFF', 'FORCE_LIGHT', 'FORCE_DEEP'].includes(v);
       if (!valid) throw new Error('설정 값의 형식 또는 범위가 맞지 않습니다.');
@@ -126,7 +126,7 @@
     const reasons = ['adapter_omits_sampling','model_omits_sampling','configured_adapter','route_unobserved',
       'automatic_route_unobserved','final_reasoning_unobserved','sampling_not_verified'];
     const temperature = isRecord(raw) && typeof raw.model === 'string' && raw.model.length <= 200
-      && ['preferred','strict','auto'].includes(raw.modelSelectionMode)
+      && ['preferred','strict','auto','oauth_api'].includes(raw.modelSelectionMode)
       && ['YES','NO','UNKNOWN'].includes(raw.support) && reasons.includes(raw.reasonCode)
       ? {model:raw.model,modelSelectionMode:raw.modelSelectionMode,support:raw.support,reasonCode:raw.reasonCode}
       : null;
@@ -185,7 +185,7 @@
     const save = doc.getElementById('chat-save-defaults');
     const status = doc.getElementById('chat-defaults-status');
     const send = doc.getElementById('sendBtn');
-    let baseline = null, pending = {}, applying = false, catalogReady = false, generation = 0, ready = false;
+    let baseline = null, pending = {}, applying = false, catalogReady = controls.model.dataset.awxModelCatalogHydrated === 'true', generation = 0, ready = false, saving = false, requestedReady = false;
     const edited = new Set();
     const rescue = controls.googleSearchRescueEnabled;
     // Display intent belongs to the verified owner, never a conversation or generation payload.
@@ -211,17 +211,36 @@
       doc.dispatchEvent(new win.CustomEvent('awx:settings-bridge-status', {detail:{code}}));
     }
     function gate(value) {
-      ready = value; controls.model.dataset.awxSettingsReady = value ? 'ready' : 'loading';
-      if (send && !value) send.disabled = true;
-      if (save) save.disabled = !value;
+      requestedReady = value;
+      ready = value && (!doc.getElementById('modelBrowser') || (catalogReady && selectable(controls.model,controls.model.value)));
+      controls.model.dataset.awxSettingsReady = ready ? 'ready' : 'loading';
+      const composer = doc.getElementById('messageInput');
+      if (send) send.disabled = !ready || Boolean(composer && (composer.disabled || !composer.value?.trim()));
+      if (save) save.disabled = !ready || saving;
     }
     function selectable(control, value) {
       return Array.from(control.options || []).some(option => option.value === value && !option.disabled && !option.parentElement?.disabled);
     }
+    // The picker keeps an unlisted saved route as a disabled option; persisting it
+    // would silently pin a model the next call cannot use.
+    function catalogPinnedUnknown() {
+      const value = controls.model.value;
+      return Boolean(catalogReady && value && !selectable(controls.model, value));
+    }
+    function pinnedOrMessage(code, text) {
+      if (catalogPinnedUnknown()) message('model-unlisted','선택한 모델이 현재 서버 목록에 없습니다 · 사용 가능한 모델을 고른 뒤 저장하세요.');
+      else message(code, text);
+    }
     function applyAvailable() {
-      if (applying || !baseline || !catalogReady) return;
-      if (!freshSession()) { pending = {}; gate(true); message('session-preserved','현재 대화 설정 유지'); return; }
-      const mode = pending.modelSelectionMode;
+      if (applying || !catalogReady) return;
+      if (!freshSession()) { pending = {}; gate(true); pinnedOrMessage('session-preserved','현재 대화 설정 유지'); return; }
+      if (!baseline) return;
+      // A selectable catalog default supersedes only the factory model pair.
+      if (controls.model.dataset.awxCatalogDefaultModel === controls.model.value
+          && ['model','modelSelectionMode'].every(key => baseline.sources[key] === 'FACTORY')) {
+        delete pending.model; delete pending.modelSelectionMode;
+      }
+      const mode = pending.modelSelectionMode ?? (edited.has('modelSelectionMode') ? controls.modelSelectionMode.value : null);
       applying = true;
       try {
         for (const key of Object.keys(pending)) {
@@ -255,7 +274,7 @@
       try {
         const settings = JSON.parse(win.sessionStorage.getItem('chat.controlSettings') || 'null');
         draft = settings;
-        if (settings && settings.source !== 'factory') {
+        if (settings && settings.source !== 'factory' && settings.source !== 'catalog-default') {
           for (const key of KEYS) {
             if (key !== 'googleSearchRescueEnabled' && Object.hasOwn(settings, key)) edited.add(key);
           }
@@ -304,10 +323,11 @@
       } }
     }
     for (const [key, control] of Object.entries(controls)) control.addEventListener('change', () => {
-      if (applying) return;
+      if (applying || controls.model.dataset.applyingDefault === 'true') return;
       // Changing the composer affects this conversation only. It is never a save.
       edited.add(key); delete pending[key];
       if (baseline && catalogReady && Object.keys(pending).length === 0 && selectable(controls.model, controls.model.value)) gate(true);
+      else if (!baseline && selectable(controls.model, controls.model.value)) gate(true); // Prefs fetch failed: an explicit user choice unlocks send.
     });
     if (trace) trace.addEventListener('change', async () => {
       if (applying || trace.disabled || !baseline?.ownerScopeId) return;
@@ -331,17 +351,21 @@
     });
     doc.addEventListener('chat:model-catalog', event => {
       catalogReady = event.detail?.hydrated === true || event.detail?.ready === true;
-      if (catalogReady) applyAvailable(); else if (freshSession()) gate(false);
+      gate(requestedReady);
+      if (catalogReady) applyAvailable();
     });
     if (save) save.addEventListener('click', async () => {
-      if (!ready) return;
+      if (!ready || saving) return;
       const set = Object.fromEntries(KEYS.map(key => [key, BOOLEAN_KEYS.includes(key) ? controls[key].checked : controls[key].value]));
+      if (catalogPinnedUnknown()) { pinnedOrMessage(); return; }
+      saving = true; save.disabled = true;
       try { baseline = await savePreferences(win,baseline || await readPreferences(win),set); message('server-saved','개인 기본값 저장됨 · 다음 새 대화부터 적용'); }
       catch { message('save-failed','저장 실패 · 현재 대화 선택은 유지합니다. 설정 페이지에서 서버 값을 확인하세요.'); }
+      finally { saving = false; save.disabled = !ready; }
     });
     doc.addEventListener('brain-state:session', event => {
       if (event.detail?.sessionId) {
-        generation++; pending = {}; gate(true); message('session-preserved','현재 대화 설정 유지');
+        generation++; pending = {}; gate(true); pinnedOrMessage('session-preserved','현재 대화 설정 유지');
         if (trace || !rescue.dataset.rescueOwnerScopeId) void begin();
       }
       else void begin();
@@ -350,7 +374,7 @@
       if (!ready && event.target?.closest?.('#sendBtn')) { event.preventDefault(); event.stopImmediatePropagation(); }
     }, true);
     doc.addEventListener('keydown', event => {
-      if (!ready && event.key === 'Enter' && !event.shiftKey && event.target?.closest?.('textarea')) {
+      if (!ready && event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229 && event.target?.closest?.('textarea')) {
         event.preventDefault(); event.stopImmediatePropagation();
       }
     }, true);

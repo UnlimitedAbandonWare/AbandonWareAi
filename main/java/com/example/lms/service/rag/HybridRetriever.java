@@ -6,6 +6,7 @@ import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import com.example.lms.service.rag.fusion.ReciprocalRankFuser;
+import com.example.lms.service.rag.fusion.UrlCanonicalKey;
 import com.example.lms.service.rag.handler.RetrievalHandler;
 import com.example.lms.search.QueryHygieneFilter;
 import com.example.lms.util.SoftmaxUtil;
@@ -87,6 +88,8 @@ public class HybridRetriever implements ContentRetriever {
     // supports per-source weights tuned at runtime via the HyperparameterService.
     @Autowired(required = false)
     private com.example.lms.service.rag.fusion.WeightedReciprocalRankFuser weightedFuser;
+    @Autowired(required = false)
+    private com.example.lms.service.rag.handler.KnowledgeGraphHandler seededGraphHandler;
     private final AnswerQualityEvaluator qualityEvaluator;
     private final SelfAskPlanner selfAskPlanner;
     private final RelevanceScoringService relevanceScoringService;
@@ -135,6 +138,10 @@ public class HybridRetriever implements ContentRetriever {
     private final QueryComplexityGate gate;
     @Autowired(required = false)
     private com.example.lms.assist.JevCandidateSignal jevCandidateSignal;
+
+    // Shadow-only hard-negative trap collector (hard_negative.shadow.enabled=false default).
+    @Autowired(required = false)
+    private com.example.lms.service.rag.HardNegativeShadowLogger hardNegativeShadowLogger;
 
     // (????? ?????濡ろ떟??????- ???源끹걬癲???딅텑??釉뚰????怨뚮옖?????????
     @Autowired(required = false)
@@ -584,7 +591,7 @@ public class HybridRetriever implements ContentRetriever {
             // fail-soft
         }
 
-        final LinkedHashSet<Content> mergedContents = new LinkedHashSet<>();
+        final LinkedHashSet<Content> mergedContents = UrlCanonicalKey.newContentDedupeSet();
         final boolean applyPrefuseCap = prefuseCap > 0;
         final int maxCandidates = applyPrefuseCap ? Math.max(1, prefuseCap) : Integer.MAX_VALUE;
         final int minNeed = applyPrefuseCap ? Math.max(1, Math.min(topK, maxCandidates)) : topK;
@@ -672,7 +679,8 @@ public class HybridRetriever implements ContentRetriever {
                 List<Content> filteredVectResults = (vectResults == null) ? java.util.Collections.emptyList()
                         : vectResults.stream().filter(this::allowVectorChunk).collect(Collectors.toList());
                 // deduplicate results while preserving order
-                LinkedHashSet<Content> unique = new LinkedHashSet<>(filteredVectResults);
+                LinkedHashSet<Content> unique = UrlCanonicalKey.newContentDedupeSet();
+                unique.addAll(filteredVectResults);
                 List<Content> deduped = new ArrayList<>(unique);
                 // rank by cosine similarity.
                 try {
@@ -713,7 +721,9 @@ public class HybridRetriever implements ContentRetriever {
                     webResults = webSearchRetriever.retrieve(query);
                 } catch (Exception e) {
                     log.warn("[HybridRetriever] Web search failed errorHash={} errorLength={}", SafeRedactor.hashValue(String.valueOf(e)), String.valueOf(e).length());
+                    HybridRetrieverTraceSuppressions.trace("web.retrieve", e);
                 }
+                com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
                 HybridRetrieverTraceSuppressions.traceHybridWebRollup(webResults);
 
                 if (webResults != null && !webResults.isEmpty()) {
@@ -731,6 +741,7 @@ public class HybridRetriever implements ContentRetriever {
 
                 if (mergedContents.size() < minNeed && mergedContents.size() < maxCandidates
                         && tavilyWebSearchRetriever != null) {
+                    com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
                     try {
                         addCapped(mergedContents, tavilyWebSearchRetriever.retrieve(query), maxCandidates);
                     } catch (Exception e) {
@@ -742,7 +753,17 @@ public class HybridRetriever implements ContentRetriever {
                 addCapped(mergedContents, analyzeRetriever.retrieve(query), maxCandidates);
 
                 if (mergedContents.size() < minNeed && mergedContents.size() < maxCandidates) {
-                    List<Content> webResults = webSearchRetriever.retrieve(query);
+                    List<Content> webResults = Collections.emptyList();
+                    try {
+                        webResults = webSearchRetriever.retrieve(query);
+                    } catch (java.util.concurrent.CancellationException cancelled) {
+                        throw cancelled;
+                    } catch (RuntimeException e) {
+                        if (Thread.currentThread().isInterrupted()) throw e;
+                        log.warn("[HybridRetriever] Web search failed errorHash={} errorLength={}",
+                                SafeRedactor.hashValue(String.valueOf(e)), String.valueOf(e).length());
+                        HybridRetrieverTraceSuppressions.trace("web.retrieve", e);
+                    }
                     HybridRetrieverTraceSuppressions.traceHybridWebRollup(webResults);
                     addCapped(mergedContents, webResults, maxCandidates);
                 }
@@ -771,11 +792,33 @@ public class HybridRetriever implements ContentRetriever {
                 addCapped(mergedContents, selfAskRetriever.retrieve(query), maxCandidates);
 
                 if (mergedContents.size() < minNeed && mergedContents.size() < maxCandidates) {
-                    addCapped(mergedContents, analyzeRetriever.retrieve(query), maxCandidates);
+                    try {
+                        addCapped(mergedContents, analyzeRetriever.retrieve(query), maxCandidates);
+                    } catch (java.util.concurrent.CancellationException cancelled) {
+                        throw cancelled;
+                    } catch (RuntimeException e) {
+                        if (Thread.currentThread().isInterrupted()) throw e;
+                        log.warn("[HybridRetriever] Analyze retrieval failed errorHash={} errorLength={}",
+                                SafeRedactor.hashValue(String.valueOf(e)), String.valueOf(e).length());
+                        HybridRetrieverTraceSuppressions.trace("analyze.retrieve", e);
+                    }
+                    if (Thread.currentThread().isInterrupted()) {
+                        throw new java.util.concurrent.CancellationException("hybrid_analyze_interrupted");
+                    }
                 }
 
                 if (mergedContents.size() < minNeed && mergedContents.size() < maxCandidates) {
-                    List<Content> webResults = webSearchRetriever.retrieve(query);
+                    List<Content> webResults = Collections.emptyList();
+                    try {
+                        webResults = webSearchRetriever.retrieve(query);
+                    } catch (java.util.concurrent.CancellationException cancelled) {
+                        throw cancelled;
+                    } catch (RuntimeException e) {
+                        if (Thread.currentThread().isInterrupted()) throw e;
+                        log.warn("[HybridRetriever] Web search failed errorHash={} errorLength={}",
+                                SafeRedactor.hashValue(String.valueOf(e)), String.valueOf(e).length());
+                        HybridRetrieverTraceSuppressions.trace("web.retrieve", e);
+                    }
                     HybridRetrieverTraceSuppressions.traceHybridWebRollup(webResults);
                     addCapped(mergedContents, webResults, maxCandidates);
                 }
@@ -1768,6 +1811,7 @@ public class HybridRetriever implements ContentRetriever {
                         try {
                             acc = future.get().contents();
                         } catch (java.util.concurrent.ExecutionException completedFailure) {
+                            if (completedFailure.getCause() instanceof Error error) throw error;
                             if (completedFailure.getCause()
                                     instanceof java.util.concurrent.CancellationException cancelled) {
                                 traceHybridExecutor(
@@ -1936,6 +1980,11 @@ public class HybridRetriever implements ContentRetriever {
                             cancelled.initCause(interrupted);
                             throw cancelled;
                         } catch (java.util.concurrent.ExecutionException e) {
+                            if (e.getCause() instanceof Error error) {
+                                futures.forEach(future -> future.cancel(false));
+                                pool.purge();
+                                throw error;
+                            }
                             if (e.getCause() instanceof java.util.concurrent.CancellationException cancelled) {
                                 futures.forEach(future -> future.cancel(false));
                                 pool.purge();
@@ -2054,8 +2103,40 @@ public class HybridRetriever implements ContentRetriever {
             if ((fused == null || fused.isEmpty()) && !"success".equals(terminalReason)) {
                 return emptyEvidence("hybrid_all", terminalReason, integrityStarted);
             }
+            if (seededGraphHandler != null && seededGraphHandler.isSeededHopEnabled()
+                    && remainingBudgetMillis(requestBudget, localDeadlineNanos) > 0L) {
+                var graphQuery = QueryUtils.buildQuery(queries.get(0), metaHints);
+                var originalCandidates = fused;
+                java.util.concurrent.Future<java.util.List<Content>> graphFuture = null;
+                try {
+                    graphFuture = retrievalExecutor().submit(com.example.lms.infra.exec.ContextPropagation.wrapCallable(() ->
+                            seededGraphHandler.expandSeeded(graphQuery,originalCandidates,fuseLimit,
+                                    remainingBudgetMillis(requestBudget,localDeadlineNanos))));
+                    long graphRemaining = remainingBudgetMillis(requestBudget,localDeadlineNanos);
+                    if (graphRemaining <= 0) throw new java.util.concurrent.TimeoutException("seeded_graph_deadline");
+                    fused = graphFuture.get(graphRemaining,java.util.concurrent.TimeUnit.MILLISECONDS);
+                } catch (java.util.concurrent.TimeoutException exhausted) {
+                    if (graphFuture != null) graphFuture.cancel(false);
+                    TraceStore.put("retrieval.kg.seeded.status","deadline_exhausted");
+                } catch (InterruptedException interrupted) {
+                    if (graphFuture != null) graphFuture.cancel(false);
+                    Thread.currentThread().interrupt();
+                    throw new java.util.concurrent.CancellationException("seeded_graph_caller_cancelled");
+                } catch (java.util.concurrent.ExecutionException failed) {
+                    if (failed.getCause() instanceof java.util.concurrent.CancellationException cancelled) throw cancelled;
+                    TraceStore.put("retrieval.kg.seeded.status","unavailable");
+                } catch (java.util.concurrent.RejectedExecutionException saturated) {
+                    TraceStore.put("retrieval.kg.seeded.status","executor_saturated");
+                }
+            }
             if (fused != null && !fused.isEmpty() && jevCandidateSignal != null) {
+                java.util.List<Content> fusedBeforeJev =
+                        (hardNegativeShadowLogger != null && hardNegativeShadowLogger.enabled())
+                                ? new ArrayList<>(fused) : null;
                 fused = jevCandidateSignal.rerank(queries.get(0), fused);
+                if (fusedBeforeJev != null) {
+                    hardNegativeShadowLogger.logDemotions(queries.get(0), fusedBeforeJev, fused);
+                }
             }
             return fused == null ? java.util.List.of() : fused;
         } catch (java.util.concurrent.CancellationException cancelled) {

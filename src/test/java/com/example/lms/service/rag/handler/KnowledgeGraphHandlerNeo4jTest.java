@@ -43,6 +43,40 @@ class KnowledgeGraphHandlerNeo4jTest {
     }
 
     @Test
+    void publicManualRelationsRemainRetrievableWithEmptyJpaMentionCatalogue() {
+        var session = mock(org.neo4j.driver.Session.class);
+        var row = new Neo4jKgEntry("GraphRAG", "Concept", 0.9, Instant.now(),
+                Map.of("RELATIONSHIP_ASSOCIATED_WITH", Set.of("Neo4j")), List.of("graphdb_manual_learning"));
+        when(session.<List<Neo4jKgEntry>>executeRead(org.mockito.ArgumentMatchers.any()))
+                .thenReturn(List.of(row));
+        var kb = mock(KnowledgeBaseService.class);
+        when(kb.inferDomain(anyString())).thenReturn("GENERAL");
+        when(kb.findMentionedEntities(anyString(), anyString())).thenReturn(Set.of());
+        var handler = new KnowledgeGraphHandler(kb, realClient(session),
+                new KgTailPowerMeanScorer(false, 2.0, 0.25));
+
+        var out = handler.retrieve(new Query("GraphRAG uses Neo4j"));
+
+        assertFalse(out.isEmpty(), "persisted PUBLIC relations must not depend on the JPA mention catalogue");
+        assertEquals(1, TraceStore.get("retrieval.kg.neo4j.returnedCount"));
+        assertEquals("success", TraceStore.get("retrieval.kg.neo4j.status"));
+        verify(kb, never()).getAllRelationships(anyString(), anyString());
+        verify(session).close();
+    }
+
+    @Test
+    void publicMentionDiscoveryRetainsSourceFencesAndBlankQueriesDoNotOpenSession() {
+        String cypher = (String) ReflectionTestUtils.getField(Neo4jKnowledgeGraphClient.class, "LOOKUP_RELATION_QUERY");
+        assertTrue(cypher.contains("$query CONTAINS toLower(e.name)"));
+        assertTrue(cypher.contains("e.scopeKey = 'PUBLIC' AND target.scopeKey = 'PUBLIC'"));
+        assertTrue(cypher.contains("r.source = 'graphdb_manual_learning' AND r.scopeKey = 'PUBLIC'"));
+        var session = mock(org.neo4j.driver.Session.class);
+        var client = realClient(session);
+        assertTrue(client.lookupMentioned("GENERAL", "   ", 8).isEmpty());
+        verify(session, never()).executeRead(org.mockito.ArgumentMatchers.any());
+    }
+
+    @Test
     void realClientFailureCannotActivateUnscopedJpaFallback() {
         var session = mock(org.neo4j.driver.Session.class);
         when(session.<List<Neo4jKgEntry>>executeRead(org.mockito.ArgumentMatchers.any()))

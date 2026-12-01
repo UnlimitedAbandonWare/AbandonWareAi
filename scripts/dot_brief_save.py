@@ -159,7 +159,10 @@ def append_log(entry: dict) -> None:
 
 def scan_secrets(text: str) -> None:
     for pat in SECRET_PATTERNS:
-        if pat in text:
+        if pat == "sk-":
+            if re.search(r"(?<![a-zA-Z0-9])sk-[A-Za-z0-9]{8,}", text):
+                fail("BLOCKED_SECRET", EXIT_SECRET, pattern=pat)
+        elif pat in text:
             fail("BLOCKED_SECRET", EXIT_SECRET, pattern=pat)
 
 
@@ -334,7 +337,7 @@ def main(argv=None) -> int:
     sp.add_argument("--check", action="store_true")
     sp.set_defaults(func=cmd_save)
 
-    rp = sub.add_parser("rescue", help="%TEMP%\\demo1-*\\PASTE_*.txt 회수")
+    rp = sub.add_parser("rescue", help="%%TEMP%%\\demo1-*\\PASTE_*.txt 회수")
     rp.add_argument("--hours", type=int, default=24)
     rp.add_argument("--apply", action="store_true")
     rp.add_argument("--dry-run", action="store_true")

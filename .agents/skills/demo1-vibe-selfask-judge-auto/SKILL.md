@@ -1,6 +1,7 @@
 ---
 name: demo1-vibe-selfask-judge-auto
-description: Use when a demo-1 vibe task is about to ask the user an approval quiz (1/2/3 choice) — run the POSITIVE/NEGATIVE/COUNTEREXAMPLE self-ask then a NEUTRAL JUDGE that emits exactly one verdict AUTO / ASK_ONCE / HOLD; reversible local paths go AUTO, only irreversible asks reach the user (one question max).
+description: "Use when a demo-1 task is about to ask an approval quiz - run Self-Ask judge first · 자기 판정 — approval-quiz judge only; broad deliberation = demo1-triad-deliberation"
+# Use when a demo-1 task is about to ask an approval quiz - run Self-Ask judge first.
 ---
 
 # demo1-vibe-selfask-judge-auto

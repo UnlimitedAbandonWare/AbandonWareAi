@@ -47,6 +47,58 @@ public class GeminiCurationService {
         return ingestWithResult(event).delta();
     }
 
+    /** Existing configuration snapshot only; no provider or store work. */
+    public com.example.lms.service.understanding.DeferredUnderstandingTask.CurationApproval finalizedApproval() {
+        if (!enabled || !Double.isFinite(minConfidence)) return null;
+        String model = modelId == null || modelId.isBlank() ? "gemini-2.5-pro" : modelId;
+        return new com.example.lms.service.understanding.DeferredUnderstandingTask.CurationApproval(
+                model, Math.max(1L, timeoutSeconds), minConfidence);
+    }
+    /** T2 compute only. The client returns empty delta for ordinary failures; only escaping exceptions reach worker retry. */
+    public KnowledgeDelta prepareFinalized(LearningEvent event,
+            com.example.lms.service.understanding.DeferredUnderstandingTask.CurationApproval approval) {
+        if (!enabled || approval == null || event == null) return emptyDelta();
+        if (org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive())
+            throw new IllegalStateException("curation_compute_in_transaction");
+        KnowledgeDelta delta = geminiClient.curate(event, approval.modelId(), Duration.ofSeconds(approval.timeoutSeconds()));
+        if (isEmpty(delta)) return emptyDelta();
+        return acceptedFinalized(delta, approval);
+    }
+    /** Reapply the same admission list to all sinks; disabling the existing feature remains a veto. */
+    public KnowledgeDelta acceptedFinalized(KnowledgeDelta delta,
+            com.example.lms.service.understanding.DeferredUnderstandingTask.CurationApproval approval) {
+        if (!enabled || approval == null || isEmpty(delta)) return emptyDelta();
+        List<MemorySnippet> accepted = delta.memories().stream()
+                .filter(ms -> ms != null && ms.text() != null && !ms.text().isBlank())
+                .filter(ms -> Double.isFinite(ms.confidence())
+                        && Math.max(0.0, Math.min(1.0, ms.confidence())) >= approval.minConfidence()
+                        && Math.max(0.0, Math.min(1.0, ms.confidence())) >= minConfidence)
+                .toList();
+        return new KnowledgeDelta(delta.triples(), delta.rules(), delta.aliases(), accepted, delta.protectedTerms());
+    }
+    /** Existing stable-ID index/KB projections; never run embedding calls under the T3 SQL transaction. */
+    public void projectFinalized(KnowledgeDelta prepared,
+            com.example.lms.service.understanding.DeferredUnderstandingTask.CurationApproval approval) {
+        if (org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive())
+            throw new IllegalStateException("curation_projection_in_transaction");
+        KnowledgeDelta accepted = acceptedFinalized(prepared, approval);
+        if (isEmpty(accepted)) return;
+        com.example.lms.service.chat.FinalizedMemoryPersistence.persist(null,
+                java.util.concurrent.CancellationException::new,
+                (stage, failure) -> {
+                    if (failure instanceof com.example.lms.jobs.JobService.DerivedRejected terminal) throw terminal;
+                    if (Thread.currentThread().isInterrupted())
+                        throw new IllegalStateException("finalized_projection_interrupted", failure);
+                    // Only ordinary optional failures reach this sink; the established contract rethrows cancellation/interruption.
+                    log.warn("Applying finalized knowledge delta failed. errorHash={} errorLength={}",
+                            SafeRedactor.hashValue(messageOf(failure)), messageLength(failure));
+                },
+                new com.example.lms.service.chat.FinalizedMemoryPersistence.Stage("finalized_knowledge_projection", () -> {
+                    knowledgeBaseService.apply(accepted);
+                    embeddingStoreManager.index(accepted.memories());
+                }));
+    }
+
     public CurationResult ingestWithResult(LearningEvent event) {
         if (!enabled) {
             return notApplied("curation_disabled", emptyDelta());

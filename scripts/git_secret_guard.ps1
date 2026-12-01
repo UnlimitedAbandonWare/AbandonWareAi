@@ -1,4 +1,4 @@
-param(
+﻿param(
     [ValidateSet("manual", "pre-commit", "pre-push")]
     [string]$Mode = "manual",
     [switch]$ScanAll,
@@ -10,10 +10,63 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = "Stop"
 
+function Resolve-AwxPython {
+    # Working interpreter: env override -> py launcher -> PATH entries outside
+    # \WindowsApps\ (the 0-byte store alias stub exits 9009) -> repo venv.
+    # Every candidate must pass `python -c "import sys"` before use.
+    $candidates = New-Object System.Collections.Generic.List[object]
+    if (-not [string]::IsNullOrWhiteSpace($env:AWX_PYTHON)) {
+        $candidates.Add(@{ Exe = $env:AWX_PYTHON; Args = @() })
+    }
+    $pyLauncher = Get-Command py -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -ne $pyLauncher) {
+        $candidates.Add(@{ Exe = $pyLauncher.Source; Args = @('-3') })
+    }
+    foreach ($dir in ($env:PATH -split ';')) {
+        if ([string]::IsNullOrWhiteSpace($dir)) { continue }
+        if ($dir -match '\\WindowsApps(\\|$)') { continue }
+        foreach ($name in @('python.exe', 'python3.exe')) {
+            $candidatePath = Join-Path $dir $name
+            if (Test-Path -LiteralPath $candidatePath -PathType Leaf) {
+                $candidates.Add(@{ Exe = $candidatePath; Args = @() })
+            }
+        }
+    }
+    foreach ($venvName in @('venv', '.venv')) {
+        $candidatePath = Join-Path $PSScriptRoot ("..\" + $venvName + "\Scripts\python.exe")
+        if (Test-Path -LiteralPath $candidatePath -PathType Leaf) {
+            $candidates.Add(@{ Exe = [IO.Path]::GetFullPath($candidatePath); Args = @() })
+        }
+    }
+    $seen = @{}
+    foreach ($candidate in $candidates) {
+        $key = ($candidate.Exe + '|' + ($candidate.Args -join ' ')).ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        try {
+            & $candidate.Exe @($candidate.Args) -c 'import sys' *>$null
+            if ($LASTEXITCODE -eq 0) { return $candidate }
+        } catch {
+            # Candidate failed to launch; try the next one.
+        }
+    }
+    return $null
+}
+
+function ConvertTo-RedactedStderr {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return '' }
+    if ($Text.Length -gt 200) { $Text = $Text.Substring(0, 200) }
+    return [regex]::Replace($Text, '(?i)(sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{8,}|gsk_[A-Za-z0-9_-]{8,}|pcsk_[A-Za-z0-9_-]{8,}|sbp_[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9-]{6,}|ghp_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{8,}|(?:key|token|secret|password|passwd|authorization|bearer)\s*[:=]\s*\S+)', '<REDACTED>')
+}
+
 # Pre-commit inspects the index itself. Manual working-tree scans cannot prove it.
 if ($Mode -eq 'pre-commit' -and -not $SelfTest) {
     if ($ScanAll -or $Path.Count -gt 0) { throw 'pre-commit-scope-override-forbidden' }
-    & python -B (Join-Path $PSScriptRoot 'git_staged_guard.py') --root (Get-Location).Path
+    $python = Resolve-AwxPython
+    if ($null -eq $python) { throw 'staged-guard-python-unavailable' }
+    $pyArgs = $python.Args
+    & $python.Exe @pyArgs -B (Join-Path $PSScriptRoot 'git_staged_guard.py') --root (Get-Location).Path
     if ($LASTEXITCODE -ne 0) { exit 1 }
     exit 0
 }
@@ -289,7 +342,14 @@ function Start-GitReader {
     $info.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
     $process = New-Object Diagnostics.Process
     $process.StartInfo = $info
-    [void]$process.Start()
+    $prevInputEncoding = [Console]::InputEncoding
+    [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+    try {
+        [void]$process.Start()
+        $null = $process.StandardInput
+    } finally {
+        [Console]::InputEncoding = $prevInputEncoding
+    }
     return $process
 }
 
@@ -318,8 +378,9 @@ function Get-CommittedBlobMap {
 
 function Read-CommittedTextOrNull {
     param($Process, [string]$Oid, [string]$Path = '')
-    $Process.StandardInput.WriteLine($Oid)
-    $Process.StandardInput.Flush()
+    $reqBytes = [Text.Encoding]::ASCII.GetBytes($Oid + "`n")
+    $Process.StandardInput.BaseStream.Write($reqBytes, 0, $reqBytes.Length)
+    $Process.StandardInput.BaseStream.Flush()
     $reader = [IO.BinaryReader]::new($Process.StandardOutput.BaseStream)
     $header = New-Object Text.StringBuilder
     $where = 'path=' + $Path + ' oid=' + $Oid
@@ -556,15 +617,52 @@ try {
 $findings = @($findings)
 if ($Mode -eq 'pre-push' -and $findings.Count -gt 0) {
     # Only allowance lookup maps IDs; regexes and displayed IDs stay unchanged.
-    $allowRuleMap = @{ openai = 'provider-key'; 'google-ai' = 'provider-key' }
+    $allowRuleMap = @{
+        openai = 'provider-key'
+        'google-ai' = 'provider-key'
+        groq = 'provider-key'
+        pinecone = 'provider-key'
+        'supabase-api-key' = 'supabase-key'
+        'supabase-access-token' = 'supabase-key'
+    }
     $metadata = @($findings | ForEach-Object {
         $rule = if ($allowRuleMap.ContainsKey($_.Rule)) { $allowRuleMap[$_.Rule] } else { $_.Rule }
-        @{ path = $_.Path; rule = $rule; oid = [string]$blobMap[$_.Path] }
+        $blobOid = $blobMap[$_.Path]
+        @{ path = [string]$_.Path; rule = [string]$rule; oid = $(if ($null -ne $blobOid) { [string]$blobOid } else { '' }) }
     })
-    $decisions = ConvertTo-Json -InputObject $metadata -Compress | & python -B (Join-Path $PSScriptRoot 'git_guard_fast.py') --root $rootPath --check-allow-stdin
-    if ($LASTEXITCODE -ne 0) { throw 'allowance-check-unavailable' }
-    $decisions = ConvertFrom-Json -InputObject ($decisions -join "`n")
-    if (@($decisions).Count -ne $findings.Count) { throw 'allowance-check-incomplete' }
+    $python = Resolve-AwxPython
+    if ($null -eq $python) {
+        throw 'allowance-check-unavailable exit=na python=none stderr=no-working-python-found'
+    }
+    $metaPath = Join-Path ([IO.Path]::GetTempPath()) ('awx-allow-' + [Guid]::NewGuid().ToString('N') + '.json')
+    $stderrPath = Join-Path ([IO.Path]::GetTempPath()) ('awx-allow-' + [Guid]::NewGuid().ToString('N') + '.stderr')
+    $helperExit = -1
+    $stderrHead = ''
+    $decisions = @()
+    try {
+        $metaJson = ConvertTo-Json -InputObject @($metadata) -Compress -Depth 4
+        if (-not $metaJson.TrimStart().StartsWith('[')) { $metaJson = "[$metaJson]" }
+        [IO.File]::WriteAllText($metaPath, $metaJson, (New-Object System.Text.UTF8Encoding($false)))
+        $pyArgs = $python.Args
+        $decisions = & $python.Exe @pyArgs -B (Join-Path $PSScriptRoot 'git_guard_fast.py') --root $rootPath --check-allow-file $metaPath 2>$stderrPath
+        $helperExit = $LASTEXITCODE
+    } finally {
+        if (Test-Path -LiteralPath $metaPath -PathType Leaf) {
+            Remove-Item -LiteralPath $metaPath -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $stderrPath -PathType Leaf) {
+            $stderrHead = [string](Get-Content -LiteralPath $stderrPath -TotalCount 1 -ErrorAction SilentlyContinue)
+            Remove-Item -LiteralPath $stderrPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+    if ($helperExit -ne 0) {
+        $helperOut = @($decisions | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -First 1)
+        $outHead = if ($helperOut.Count -gt 0) { [string]$helperOut[0] } else { '' }
+        throw ('allowance-check-unavailable exit=' + $helperExit + ' python=' + $python.Exe + ' stderr=' + (ConvertTo-RedactedStderr $stderrHead) + ' out=' + (ConvertTo-RedactedStderr $outHead))
+    }
+    $decObj = ConvertFrom-Json -InputObject ($decisions -join "`n")
+    $decisions = if ($decObj -is [System.Array]) { $decObj } else { @($decObj) }
+    if ($decisions.Count -ne $findings.Count) { throw 'allowance-check-incomplete' }
     $blocked = New-Object System.Collections.Generic.List[object]
     for ($i = 0; $i -lt $findings.Count; $i++) {
         if ($decisions[$i] -isnot [bool]) { throw 'allowance-check-invalid' }

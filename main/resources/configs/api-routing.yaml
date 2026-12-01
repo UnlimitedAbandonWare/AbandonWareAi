@@ -10,11 +10,25 @@ policy:
   chat_wait:
     request_cap_property: public.request-budget.max-time-budget-ms
     request_cap_source: main/resources/application-llm.yaml
-    request_cap_default_ms: 300000
+    request_cap_default_ms: 600000  # application-llm.yaml default PUBLIC_REQUEST_MAX_TIME_BUDGET_MS:600000
     request_cap_contract: wall-clock ceiling; latency/progress display stays; exhaustion = stop or fail-soft + explicit timeout reason
     endpoint_capacity_scope: service_endpoint
     caller_timeout_releases_capacity: false
     primary_timeout_division_for_fallback: false
+
+# P1 chat provider failover chain (2026-10-13): config-driven order + per-class policy.
+# Executed by FallbackAwareChatModel via ApiRoutingPolicySnapshot.chatFallbackProviderOrder.
+# Root copy: configs/api-routing.yaml — keep in sync.
+chat_fallback:
+  enabled_env: AWX_CHAT_FALLBACK_ENABLED   # unset/anything-not-false => on; 0/false/off => zero transitions
+  enabled_prop: awx.chat-fallback.enabled
+  order: [openai, gemini, groq, ollama_3090]
+  failure_policy:
+    auth_401_403:          {class: AUTH_MISSING,           same_route_retries: 0, action: next_provider}
+    model_gone_404:        {class: MODEL_MISSING,          same_route_retries: 0, action: next_provider, log: "[AWX][fallback][MODEL_GONE]", level: error}
+    rate_limit_429:        {class: RATE_LIMIT_COOLDOWN,    same_route_retries: 1, backoff: retry_after, max_backoff_ms: 5000, action: next_provider}
+    transient_5xx_timeout: {class: [TIMEOUT_SOFT, HEALTH_DOWN, PROVIDER_ERROR, SOFT_CIRCUIT_OPEN], same_route_retries: 0, action: next_provider}
+    blocked:               {class: [EMBEDDING_DIM_MISMATCH, DISABLED, CONTEXT_TOO_SMALL, BAD_REQUEST], action: block_route, log: "[AWX][embed-provider] fallback_blocked_dim_mismatch"}
 
 ollama:
   default_hosts:

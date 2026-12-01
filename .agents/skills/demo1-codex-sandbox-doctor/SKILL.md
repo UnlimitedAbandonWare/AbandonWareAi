@@ -1,6 +1,7 @@
 ---
 name: demo1-codex-sandbox-doctor
-description: "dot·Codex PC 명령이 helper_unknown_error·setup refresh had errors·Access denied로 실행 전 실패할 때, 또는 Downloads 지시서를 dot이 못 읽을 때 Check → Heal 순서로 쓰는 샌드박스 수복 스킬."
+description: "Use when dot/Codex commands fail at sandbox setup (helper_unknown_error) · 샌드박스 수리"
+# Use when dot/Codex commands fail at sandbox setup (helper_unknown_error).
 ---
 
 # demo1-codex-sandbox-doctor

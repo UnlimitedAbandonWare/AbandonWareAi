@@ -1,6 +1,6 @@
 ---
 name: build-error-miner
-description: Use when classifying build or boot logs through the demo-1 MCP control tower
+description: "Use when classifying build or boot logs through the demo-1 MCP control tower · 빌드 에러"
 ---
 
 # Build Error Miner

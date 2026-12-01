@@ -387,20 +387,20 @@ class LlmRouterRequestTimelineTest {
     }
 
     @Test
-    void responsesPrimaryMalformed200FallsBackExactlyOnceAndRewardsFailure() throws Throwable {
-        assertResponsesPrimaryFailureFallsBackExactlyOnce(
+    void responsesPrimaryMalformed200StopsWithoutReplayAndRewardsFailure() throws Throwable {
+        assertResponsesPrimaryFailureStopsWithoutReplay(
                 200, "not-json-private", LlmFailureClass.PROVIDER_ERROR, "provider_error");
     }
 
     @Test
-    void responsesPrimaryHttp503FallsBackExactlyOnceAndRewardsFailure() throws Throwable {
-        assertResponsesPrimaryFailureFallsBackExactlyOnce(
+    void responsesPrimaryHttp503StopsWithoutReplayAndRewardsFailure() throws Throwable {
+        assertResponsesPrimaryFailureStopsWithoutReplay(
                 503, "{\"error\":\"primary-private\"}", LlmFailureClass.HEALTH_DOWN, "health_down");
     }
 
     @Test
     void routedResponsesFallbackTypedErrorKeepsOneFallbackDirectHttpRow() throws Throwable {
-        HttpServer primaryServer = statusServer("/v1/chat/completions", 503,
+        HttpServer primaryServer = statusServer("/v1/chat/completions", 404,
                 "{\"error\":\"primary-private\"}");
         HttpServer fallbackServer = statusServer("/v1/responses", 503,
                 "{\"error\":\"fallback-private\"}");
@@ -416,7 +416,9 @@ class LlmRouterRequestTimelineTest {
         LlmRouterProperties props = responsesFallbackProps(
                 "http://127.0.0.1:" + primaryServer.getAddress().getPort() + "/v1",
                 "http://127.0.0.1:" + fallbackServer.getAddress().getPort() + "/v1");
-        MockEnvironment env = baseEnv().withProperty("llm.api-key-openai", "loopback-test-key");
+        MockEnvironment env = baseEnv().withProperty("llm.api-key-openai", "loopback-test-key")
+                .withProperty("llmrouter.api-first.enabled", "true")
+                .withProperty("llmrouter.api-first.route-order", "primary,responses-fallback");
         HybridLlmGatewayProbeService gateway = eligibleGateway();
         LlmRouterAspect aspect = new LlmRouterAspect(
                 env, props, new LlmRouterBandit(props), guard, emptyKeyResolverProvider(),
@@ -427,7 +429,8 @@ class LlmRouterRequestTimelineTest {
             LlmGatewayException failure = assertThrows(LlmGatewayException.class,
                     () -> model.chat(List.of(UserMessage.from("router-fallback-prompt-private"))));
             assertEquals(LlmFailureClass.HEALTH_DOWN, failure.failureClass());
-            assertEquals("responses_http_503", failure.reasonCode());
+            assertEquals("failover_exhausted", failure.reasonCode());
+            assertEquals("responses_http_503", assertInstanceOf(LlmGatewayException.class, failure.getCause()).reasonCode());
             List<Map<String, Object>> rows = tracker.redactedRequestAttemptLedger(timelineId);
             List<Map<String, Object>> fallbackRows = rows.stream()
                     .filter(row -> "openai_responses".equals(row.get("protocol")))
@@ -536,7 +539,7 @@ class LlmRouterRequestTimelineTest {
         return props;
     }
 
-    private static void assertResponsesPrimaryFailureFallsBackExactlyOnce(
+    private static void assertResponsesPrimaryFailureStopsWithoutReplay(
             int primaryStatus,
             String primaryBody,
             LlmFailureClass expectedFailureClass,
@@ -579,27 +582,24 @@ class LlmRouterRequestTimelineTest {
             ChatModel model = assertInstanceOf(ChatModel.class, aspect.aroundLcWithTimeout(
                     new FakePjp("factory-result", "llmrouter.responses-primary",
                             null, null, null, null, 64, 5)));
-            ChatResponse response = model.chat(List.of(UserMessage.from("responses-primary-prompt-private")));
-
-            assertEquals("fallback-result-private", response.aiMessage().text());
+            RuntimeException failure = assertThrows(RuntimeException.class,
+                    () -> model.chat(List.of(UserMessage.from("responses-primary-prompt-private"))));
+            if (primaryStatus == 200) {
+                var terminal = assertInstanceOf(com.example.lms.llm.gateway.LlmResponseTerminalException.class, failure);
+                assertEquals("responses_contract_error", terminal.reasonCode());
+            } else {
+                var uncertain = assertInstanceOf(LlmGatewayException.class, failure);
+                assertEquals("provider_execution_uncertain", uncertain.reasonCode());
+                assertEquals(expectedFailureClass, uncertain.failureClass());
+            }
             assertEquals(1, primaryExchanges.get(), "primary must perform exactly one physical exchange");
-            assertEquals(1, fallbackExchanges.get(), "fallback must perform exactly one physical exchange");
-            assertEquals(List.of(
-                    new BanditOutcome("responses-primary", false, expectedFailureClass),
-                    new BanditOutcome("chat-fallback", true, LlmFailureClass.NONE)),
-                    bandit.outcomes(),
-                    "the failed primary must receive zero reward before the successful fallback is rewarded");
-
+            assertEquals(0, fallbackExchanges.get(), "terminal or uncertain responses must never replay");
+            assertEquals(List.of(new BanditOutcome("responses-primary", false, expectedFailureClass)),
+                    bandit.outcomes(), "only the failed primary receives a reward observation");
             List<Map<String, Object>> rows = tracker.redactedRequestAttemptLedger(timelineId);
-            assertEquals(2, rows.size(), "one primary and one fallback exchange must produce two rows only");
-            Map<String, Object> primary = rows.stream()
-                    .filter(row -> "primary".equals(row.get("role")))
-                    .findFirst()
-                    .orElseThrow();
-            Map<String, Object> fallback = rows.stream()
-                    .filter(row -> "fallback".equals(row.get("role")))
-                    .findFirst()
-                    .orElseThrow();
+            assertEquals(1, rows.size(), "one failed exchange must produce exactly one row");
+            Map<String, Object> primary = rows.get(0);
+            assertEquals("primary", primary.get("role"));
             assertEquals("openai_responses", primary.get("protocol"));
             assertEquals("failed", primary.get("outcome"));
             assertEquals(expectedLedgerFailureClass, primary.get("failureClass"));
@@ -607,14 +607,6 @@ class LlmRouterRequestTimelineTest {
             assertEquals(Boolean.TRUE, primary.get("clientHttpResponseObserved"));
             assertEquals(Boolean.FALSE, primary.get("providerAttemptObserved"));
             assertEquals(Boolean.FALSE, primary.get("wireAttemptObserved"));
-            assertEquals("openai_chat_completions", fallback.get("protocol"));
-            assertEquals("success", fallback.get("outcome"));
-            assertEquals("none", fallback.get("failureClass"));
-            assertEquals(Boolean.TRUE, fallback.get("responseObserved"));
-            assertEquals(2, rows.stream()
-                    .map(row -> row.get("logicalCallOrdinal") + ":" + row.get("attemptOrdinal"))
-                    .distinct()
-                    .count(), "each physical exchange must retain one unique logical-call/attempt tuple");
             String redacted = rows + "\n" + TraceStore.getAll();
             assertFalse(redacted.contains("responses-primary-prompt-private"));
             assertFalse(redacted.contains(primaryBody));
@@ -672,9 +664,10 @@ class LlmRouterRequestTimelineTest {
                 String key,
                 boolean success,
                 long latencyMs,
-                LlmFailureClass failureClass) {
+                LlmFailureClass failureClass,
+                long retryAfterMs) {
             outcomes.add(new BanditOutcome(key, success, failureClass));
-            super.recordOutcome(key, success, latencyMs, failureClass);
+            super.recordOutcome(key, success, latencyMs, failureClass, retryAfterMs);
         }
 
         private List<BanditOutcome> outcomes() {

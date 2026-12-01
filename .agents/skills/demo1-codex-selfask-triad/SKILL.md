@@ -1,6 +1,7 @@
 ---
 name: demo1-codex-selfask-triad
-description: 'Use when a demo-1 Codex decision needs three read-only subagent axes (UAW self-ask): definer=contract/definition, aliaser=alias/omission, challenger=counterexample. Use for explicit three-way long-tail query branching. Auto-attach on verdict-splitting RED/GREEN, second failed hypothesis, P0/P1 "done" claim, or conflicting evidence; never for typos or clear single edits.'
+description: "Use when a Codex decision needs three read-only subagent axes (UAW self-ask) · 삼자 판정 — Codex self-ask subagent axes only"
+# Use when a Codex decision needs three read-only subagent axes (UAW self-ask).
 ---
 
 # demo1-codex-selfask-triad

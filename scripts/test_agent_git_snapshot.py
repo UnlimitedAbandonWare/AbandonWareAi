@@ -114,6 +114,25 @@ class SnapshotTests(unittest.TestCase):
         head = git(self.repo, "rev-parse", "HEAD").stdout.decode().strip()
         self.assertEqual(head, data["head"])
 
+    def test_take_preserves_first_stage_and_reuses_same_tree(self):
+        before = self.take("pre", "file.txt")
+        retry = self.take("pre", "file.txt")
+        self.assertFalse(before["reused"])
+        self.assertTrue(retry["reused"])
+        for field in ("ref", "commit", "tree", "head", "createdAt"):
+            self.assertEqual(before[field], retry[field], field)
+
+        (self.repo / "file.txt").write_bytes(b"changed fixture only\n")
+        result, code = self.run_tool(
+            "take", "--task-id", self.task, "--agent", "tester",
+            "--stage", "pre", "--path", "file.txt")
+        self.assertEqual(2, code, result)
+        self.assertEqual("snapshot-stage-conflict", result["deferred"])
+        ref = git(self.repo, "rev-parse", "--verify", before["ref"])
+        self.assertEqual(0, ref.returncode)
+        self.assertEqual(before["commit"], ref.stdout.decode().strip())
+        self.assertTrue(self.take("post", "file.txt")["mainIndexUnchanged"])
+
     # DV2: diff reports the exact change set against the snapshot
     def test_diff_reports_changes(self):
         snap = self.take("pre", "file.txt")

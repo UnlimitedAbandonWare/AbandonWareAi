@@ -161,7 +161,7 @@ public class ImageJobService {
      * moving average used for ETA estimation.
      */
     // 더 안전: 단순 프로퍼티 플레이스홀더 사용
-    @Scheduled(fixedDelayString = "${image.jobs.relay-delay-ms}")
+    @Scheduled(fixedDelayString = "${image.jobs.relay-delay-ms:15000}")
     @Transactional
     public void processNext() {
         ImageJob job = jobRepo.findFirstByStatusOrderByCreatedAtAsc(ImageJob.Status.PENDING);

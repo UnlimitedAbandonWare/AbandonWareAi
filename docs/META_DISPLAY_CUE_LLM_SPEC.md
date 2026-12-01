@@ -6,7 +6,7 @@ Purpose: keep multi-model **fallback**, but normalize **input conversation conte
 
 | Cap | Value | Where |
 |---|---|---|
-| Hint page lines | default ~8 per page (`max-height: 1.25em * 8.1`), configurable via dev settings | `meta/index.html` `#hint` |
+| Hint page lines | current value: `docs/volatile-knobs.md` (default **11** per page; CSS `max-height: calc(1.25em * var(--hint-lines, 11))` in `meta/index.html`, `receiver.js` `DISPLAY_DEFAULTS.hintPageLines`), configurable via dev settings (2026-10-18 정정: 이전 ~8 / `1.25em * 8.1`) | `meta/index.html` `#hint` |
 | Lens line budget | default ~13 rendered lines shared by transcript+hint (measured `scrollHeight`; transcript newest-units-first, default max ~4 beside a hint page), configurable via dev settings | `receiver.js` `LENS_LINE_BUDGET`, `#transcript` |
 | Hint chars | hard cap **1180** Unicode (`ConversateSessionService.HINT_TEXT_MAX`), <=**24** `\n` lines (`HINT_LINE_MAX`); default generation target **1000** (`conversate.cue.hint-target-chars`), per-owner adjustable 240–1100 via `relay/lens-settings` `hintTargetChars` | `ConversateCardPrompt.cueHint`, `parseHint`, `Card`, `ConversateCardVerifier`, `shortLensText(...,HINT_TEXT_MAX)`, `receiver.js` `LENS_HINT_CHARS_MAX` |
 | Caption visible | `visible-chars` (default 200) rolling store; `lens-conversation-chars` (default 280) lens projection | rolling transcript on lens ??**not** doubled with hint context |
@@ -62,7 +62,7 @@ After Java/YAML edits: `Start-RAG` / `start_rag_stack.ps1 -MetaDisplay -ForceRes
 
 ## Hint length + force refresh (2026-09-18b)
 
-- Prompt SSOT: `ConversateCardPrompt.cueHint` — default **4–8 lines**, avoid 1–2 line / clarify-only answers except simple questions.
+- Prompt SSOT: `ConversateCardPrompt.cueHint` — default **11–15 lines** at target 1000 (`minLines`–`maxLines` derived from `hint-target-chars`; 4–8 was the legacy 540-target shape — 2026-10-18 정정), avoid 1–2 line / clarify-only answers except simple questions.
 - Shared `max-output-tokens` for all cue routes (default 1536; do not per-model inflate).
 - Rolling normal path: deterministic transcript trigger (probability sampling removed) — a final utterance with normalized delta ≥ `trigger-min-delta-chars` (default 120) fires `utterance_end`; accumulated delta ≥120 plus quiet ≥ `trigger-quiet-ms` (YAML factory default 2500ms; **Fold 안경 표시 설정 overrides and persists**) of no transcript change fires `transcript_delta`. Both gated by `cooldown-ms` (factory default 10s, same Fold prefs), inflight/queue, and the `hintHoldUntil` display hold (`display-ttl-ms` factory default 20000; follows the set hint hold).
 - Safety path: after `force-after-ms` (YAML factory default 180s; **Fold prefs override and persist** — do not keep 180s frozen) if `transcriptDeltaChars` ≥ `force-min-delta-chars` (50), enqueue `forceHint=true` which upgrades `NO_CUE` → `CUE` once.
@@ -73,6 +73,6 @@ After Java/YAML edits: `Start-RAG` / `start_rag_stack.ps1 -MetaDisplay -ForceRes
 
 - Generation target: default **1000** Hangul characters (`conversate.cue.hint-target-chars`), per-owner adjustable 240–1100 via `relay/lens-settings` `hintTargetChars`; previous default was 480–540.
 - Hard cap: **1180** (`HINT_TEXT_MAX`), ≤24 lines (`HINT_LINE_MAX`). Default; adjustable only through the shared constants.
-- On-lens rendering: transcript+hint share a measured shared rendered-line budget (default ~13, configurable; hint default ~11 lines/page; transcript newest-units-first, default max ~4 lines beside a hint) at default **26–30px**; **4–8** lines remains the hint-generation shape, not a display cap — do not equate line count with full char budget. Transcript stays small/gray from first show; its size/color/weight must not change when a hint appears or disappears.
+- On-lens rendering: transcript+hint share a measured shared rendered-line budget (default ~13, configurable; hint default ~11 lines/page; transcript newest-units-first, default max ~4 lines beside a hint) at default **26px** (`LensDisplayPrefs` DEFAULT preset — 30px is the READ_EASY preset; 2026-10-18 정정: 이전 26–30px); the **11–15** line generation shape at target 1000 is not a display cap — do not equate line count with full char budget. Transcript stays small/gray from first show; its size/color/weight must not change when a hint appears or disappears.
 - `max-output-tokens` is API budget (shared cue routes, default **1536**) — not character count; tune further only with `finishReason=length` / measured cuts.
 - force-hint factory default **180s / Δ50chars**. The **180s** is a default, not a lock — Fold 안경 표시 설정 must change the live force-after cycle and remember the last saved value. Δ50 stays a char gate unless the user asked to tune it.

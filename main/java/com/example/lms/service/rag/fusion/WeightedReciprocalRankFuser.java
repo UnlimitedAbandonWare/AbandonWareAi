@@ -88,7 +88,6 @@ public class WeightedReciprocalRankFuser {
         if (weightKeys != null && !weightKeys.isBlank()) {
             this.configuredKeys = Arrays.stream(weightKeys.split(","))
                     .map(String::trim)
-                    .filter(s -> !s.isEmpty())
                     .collect(Collectors.toList());
         } else {
             this.configuredKeys = Collections.emptyList();
@@ -100,8 +99,8 @@ public class WeightedReciprocalRankFuser {
      * score for each document is computed as the sum across source lists of
      * {@code w_i / (k + rank_i)}.  Documents not present in a particular
      * source list do not contribute a term for that list.  A document that
-     * appears in multiple lists will accumulate contributions from each
-     * occurrence.
+     * appears in multiple lists will accumulate one contribution per list.
+     * Repeated identities within a list retain their rank slots but add no vote.
      *
      * @param sourceLists the lists of documents produced by different retrieval
      *                    strategies.  Each sublist must be sorted in
@@ -145,14 +144,16 @@ public class WeightedReciprocalRankFuser {
             if (list == null) continue;
             int rank = 0;
             double weight = w[i];
+            Set<String> seenInSource = new HashSet<>();
             for (Content content : list) {
                 if (content == null) continue;
                 rank++;
                 String key = keyOf(content);
+                if (!seenInSource.add(key)) continue;
                 firstAppearance.putIfAbsent(key, content);
                 firstRank.merge(key, rank, Math::min);
                 sourceLabels.putIfAbsent(key, safeSourceLabel(content, i));
-                double term = (weight / (k + rank)) * (1.0d + langAlignBonus(safeSourceLang(content), queryLang));
+                double term = (weight / ((double) k + rank)) * (1.0d + langAlignBonus(safeSourceLang(content), queryLang));
                 scores.merge(key, term, Double::sum);
                 sourceContributions.computeIfAbsent(key, ignored -> new ArrayList<>()).add(term);
             }
@@ -360,13 +361,13 @@ public class WeightedReciprocalRankFuser {
                 }
                 for (String key : java.util.List.of(
                         "url", "uri", "source_url", "sourceUrl", "link", "href", "canonical", "permalink",
-                        "doc_id", "docId", "source")) {
+                        "doc_id", "docId", "ocr_id", "source")) {
                     Object value = md.get(key);
                     if (value != null) {
                         String s = String.valueOf(value).trim();
                         if (!s.isBlank()) {
                             if ("source".equals(key)
-                                    && ("general_graph_evidence".equals(s) || "web".equalsIgnoreCase(s)
+                                    && ("general_graph_evidence".equals(s) || "ocr".equalsIgnoreCase(s) || "web".equalsIgnoreCase(s)
                                     || s.toLowerCase(java.util.Locale.ROOT).startsWith("web:"))) {
                                 continue;
                             }
@@ -392,7 +393,7 @@ public class WeightedReciprocalRankFuser {
             String canonical = RerankCanonicalizer.canonicalKey(normalized);
             return canonical == null || canonical.isBlank() ? normalized : canonical;
         }
-        return normalized.toLowerCase(java.util.Locale.ROOT);
+        return "ocr_id".equals(key) ? normalized : normalized.toLowerCase(java.util.Locale.ROOT);
     }
 
     private static boolean isUrlMetadataKey(String key) {

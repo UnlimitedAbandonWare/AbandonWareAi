@@ -1,6 +1,7 @@
 ---
 name: demo1-agy-skill-pack
-description: "agy가 새 스킬·규칙·탐침 절차를 만들거나 개편할 때 SKILL.md 한 장만 내지 않고 등급(S/M/L)에 맞는 Skill Pack(스킬+intent+companion+검사기)으로 묶어 산출하거나, 기존 산출물의 팩 충족 여부를 감사할 때. 기존 스킬의 문구 한 줄 수정(S) 판정이나 지시서 골격 작성 자체에는 쓰지 않음."
+description: "Use when agy creates/reworks a skill/rule as a full Skill Pack · 스킬 팩"
+# Use when agy creates/reworks a skill/rule as a full Skill Pack.
 ---
 
 # demo1 agy skill pack

@@ -8,6 +8,8 @@ import org.slf4j.LoggerFactory;
 /** Canonical key generator for deduping same documents across sources. */
 public final class RerankCanonicalizer {
     private static final Logger log = LoggerFactory.getLogger(RerankCanonicalizer.class);
+    private static final java.util.regex.Pattern PERCENT_ESCAPE =
+            java.util.regex.Pattern.compile("%[0-9a-fA-F]{2}");
 
     private RerankCanonicalizer() {}
     public static String canonicalKey(String urlOrId) {
@@ -43,7 +45,8 @@ public final class RerankCanonicalizer {
                 query = kept.length() == 0 ? null : kept.toString();
             }
             String base = scheme + (authority == null ? "" : "//" + authority) + path;
-            return (query == null) ? base : (base + "?" + query);
+            return PERCENT_ESCAPE.matcher((query == null) ? base : (base + "?" + query))
+                    .replaceAll(match -> match.group().toUpperCase(Locale.ROOT));
         } catch (IllegalArgumentException e) {
             log.debug("[RerankCanonicalizer] fail-soft stage={}", "canonicalKey");
             // Not a URL; use as-is without fragments

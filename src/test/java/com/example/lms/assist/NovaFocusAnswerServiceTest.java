@@ -14,6 +14,70 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class NovaFocusAnswerServiceTest {
+    @Test void nullRoomGuestUsesRealAdapterWithoutSessionRegistryOrPersistentContext()throws Exception {
+        var chat=mock(ChatService.class);var runs=spy(new ChatRunRegistry());
+        var adapter=new NovaFocusAnswerService(chat,mock(PublicRequestBudgetGuard.class),runs);
+        var memory=new NovaFocusHistoryService.Context(List.of(),"",List.of(),List.of(),
+                new NovaFocusSettings.AnswerSelection(NovaFocusSettings.AnswerSelection.Mode.FIXED,"fixed-fixture"),0,400,false,false);
+        when(chat.continueChat(any(),isNull(),any())).thenAnswer(call->{
+            ChatRequestDto request=call.getArgument(0);ChatConversationContext context=call.getArgument(2);
+            assertNull(request.getSessionId());assertEquals("EPHEMERAL",request.getMemoryMode());assertFalse(request.isUseRag());
+            assertNull(ChatRunExecutionContext.current());assertFalse(ChatRunExecutionContext.isAcceptedExecution());
+            assertTrue(context.present());assertTrue(context.memoryText().isEmpty());
+            return ChatResult.of("Synthetic guest answer.","fixed-fixture",false);
+        });
+        try{
+            assertEquals("Synthetic guest answer.",adapter.answer(null,"Synthetic guest question",memory));
+            assertDoesNotThrow(()->adapter.cancel(null));
+            verify(chat).continueChat(any(),isNull(),any());verifyNoInteractions(runs);
+            assertNull(ChatRunExecutionContext.current());assertFalse(ChatRunExecutionContext.isAcceptedExecution());
+            assertTrue(((Map<?,?>)ReflectionTestUtils.getField(adapter,"active")).isEmpty());
+        }finally{ReflectionTestUtils.invokeMethod(runs,"shutdown");}
+    }
+    @Test void simultaneousNullRoomGuestsRemainIndependentInActualAdapter()throws Exception {
+        var chat=mock(ChatService.class);var runs=spy(new ChatRunRegistry());
+        var adapter=new NovaFocusAnswerService(chat,mock(PublicRequestBudgetGuard.class),runs);
+        var memory=new NovaFocusHistoryService.Context(List.of(),"",List.of(),List.of(),
+                new NovaFocusSettings.AnswerSelection(NovaFocusSettings.AnswerSelection.Mode.FIXED,"fixed-fixture"),0,400,false,false);
+        var ready=new CountDownLatch(2);var pool=Executors.newFixedThreadPool(2);
+        when(chat.continueChat(any(),isNull(),any())).thenAnswer(call->{
+            ChatRequestDto request=call.getArgument(0);assertNull(request.getSessionId());assertNull(ChatRunExecutionContext.current());
+            ready.countDown();assertTrue(ready.await(2,TimeUnit.SECONDS));
+            return ChatResult.of("Answer for "+request.getMessage(),"fixed-fixture",false);
+        });
+        try{
+            var a=pool.submit(()->adapter.answer(null,"guest-a",memory));var b=pool.submit(()->adapter.answer(null,"guest-b",memory));
+            assertEquals("Answer for guest-a",a.get(5,TimeUnit.SECONDS));assertEquals("Answer for guest-b",b.get(5,TimeUnit.SECONDS));
+            verifyNoInteractions(runs);verify(chat,times(2)).continueChat(any(),isNull(),any());
+        }finally{pool.shutdownNow();ReflectionTestUtils.invokeMethod(runs,"shutdown");}
+    }
+    @Test void nullRoomRetainsFiniteBudgetAndRejectsAnInheritedUserRun()throws Exception {
+        var chat=mock(ChatService.class);var runs=new ChatRunRegistry();
+        ReflectionTestUtils.setField(runs,"replayCapacity",32);ReflectionTestUtils.setField(runs,"ttlSeconds",60);
+        var adapter=new NovaFocusAnswerService(chat,mock(PublicRequestBudgetGuard.class),runs);
+        var memory=new NovaFocusHistoryService.Context(List.of(),"",List.of(),List.of(),
+                new NovaFocusSettings.AnswerSelection(NovaFocusSettings.AnswerSelection.Mode.FIXED,"fixed-fixture"),0,400,false,false);
+        var previous=com.abandonware.ai.addons.budget.TimeBudgetContext.get();
+        when(chat.continueChat(any(),isNull(),any())).thenAnswer(call->{
+            assertFalse(ChatRunExecutionContext.isAcceptedExecution());assertTrue(ChatRunExecutionContext.capRequestWait(10000)<=5000);
+            return ChatResult.of("Synthetic guest answer.","fixed-fixture",false);
+        });
+        try{
+            var budget=new com.abandonware.ai.addons.budget.TimeBudget(5000);
+            com.abandonware.ai.addons.budget.TimeBudgetContext.set(budget);
+            assertEquals("Synthetic guest answer.",adapter.answer(null,"Synthetic",memory));
+            assertSame(budget,com.abandonware.ai.addons.budget.TimeBudgetContext.get());
+            com.abandonware.ai.addons.budget.TimeBudgetContext.set(new com.abandonware.ai.addons.budget.TimeBudget(1000));
+            assertEquals("focus_budget_exhausted",assertThrows(CancellationException.class,
+                    ()->adapter.answer(null,"insufficient budget",memory)).getMessage());
+            var existing=runs.beginOrJoin(73L).context();
+            try(var binding=ChatRunExecutionContext.bind(existing)){
+                var failure=assertThrows(IllegalStateException.class,()->adapter.answer(null,"not inherited",memory));
+                assertEquals("focus_run_scope_conflict",failure.getMessage());assertSame(existing,ChatRunExecutionContext.current());
+            }
+            verify(chat,times(1)).continueChat(any(),isNull(),any());
+        }finally{if(previous==null)com.abandonware.ai.addons.budget.TimeBudgetContext.clear();else com.abandonware.ai.addons.budget.TimeBudgetContext.set(previous);ReflectionTestUtils.invokeMethod(runs,"shutdown");}
+    }
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings={"HP Reverb G2 specs?","Ray-Ban Meta specs?","Meta Ray-Ban Display specs?"})
     void confirmedProductQuestionAndOldContextReachWorkflowWithoutCorrectionOrSearchPermission(String question) throws Exception {
@@ -253,8 +317,8 @@ class NovaFocusAnswerServiceTest {
         ReflectionTestUtils.setField(runs,"replayCapacity",32);ReflectionTestUtils.setField(runs,"ttlSeconds",60);
         var adapter=new NovaFocusAnswerService(chat,budgets,runs);var request=org.mockito.ArgumentCaptor.forClass(ChatRequestDto.class);
         when(chat.continueChat(any(),isNull(),any()))
-            .thenReturn(ChatResult.of("충분한 증거를 찾지 못했습니다.","recording",false))
-            .thenReturn(ChatResult.of("웹 근거 응답","recording",false));
+            .thenAnswer(call->{com.example.lms.search.TraceStore.clear();return ChatResult.of("충분한 증거를 찾지 못했습니다.","recording",false);})
+            .thenAnswer(call->{com.example.lms.search.TraceStore.clear();return ChatResult.of("웹 근거 응답","recording",false);});
         var memory=new NovaFocusHistoryService.Context(List.of(),"",List.of());
         try{
             assertEquals("웹 근거 응답",adapter.answer(7L,"2026년 춘계 회의 일정이 언제야?",memory));
@@ -269,13 +333,14 @@ class NovaFocusAnswerServiceTest {
             assertEquals("EXPLICIT_UNKNOWN",trace.get("focus.unknown.trigger"));
             assertEquals("GENERAL",trace.get("focus.unknown.mode"));
             assertEquals(true,trace.get("focus.unknown.webRetry"));assertEquals("replaced",trace.get("focus.unknown.outcome"));
+            assertEquals("allowed",trace.get("focus.unknown.reason"));
         }finally{ReflectionTestUtils.invokeMethod(runs,"shutdown");}
     }
     @Test void blankAnswerRetriesOnceThenStillThrowsEmpty(){
         var chat=mock(ChatService.class);var budgets=mock(PublicRequestBudgetGuard.class);var runs=new ChatRunRegistry();
         ReflectionTestUtils.setField(runs,"replayCapacity",32);ReflectionTestUtils.setField(runs,"ttlSeconds",60);
         var adapter=new NovaFocusAnswerService(chat,budgets,runs);
-        when(chat.continueChat(any(),isNull(),any())).thenReturn(ChatResult.of("","recording",false));
+        when(chat.continueChat(any(),isNull(),any())).thenAnswer(call->{com.example.lms.search.TraceStore.clear();return ChatResult.of("","recording",false);});
         var memory=new NovaFocusHistoryService.Context(List.of(),"",List.of());
         try{
             var failure=assertThrows(IllegalStateException.class,()->adapter.answer(7L,"모르는 것을 알려 줘",memory));
@@ -284,6 +349,25 @@ class NovaFocusAnswerServiceTest {
             var trace=NovaFocusAnswerService.diagnosticTrace();
             assertEquals("EMPTY_ANSWER",trace.get("focus.unknown.trigger"));
             assertEquals(true,trace.get("focus.unknown.webRetry"));
+            assertEquals("GENERAL",trace.get("focus.unknown.mode"));assertEquals("allowed",trace.get("focus.unknown.reason"));
+        }finally{ReflectionTestUtils.invokeMethod(runs,"shutdown");}
+    }
+    @Test void failedUnknownWebRetryKeepsTheOriginalDecisionAfterWorkflowClear(){
+        var chat=mock(ChatService.class);var budgets=mock(PublicRequestBudgetGuard.class);var runs=new ChatRunRegistry();
+        ReflectionTestUtils.setField(runs,"replayCapacity",32);ReflectionTestUtils.setField(runs,"ttlSeconds",60);
+        var adapter=new NovaFocusAnswerService(chat,budgets,runs);var calls=new java.util.concurrent.atomic.AtomicInteger();
+        when(chat.continueChat(any(),isNull(),any())).thenAnswer(call->{
+            com.example.lms.search.TraceStore.clear();
+            if(calls.incrementAndGet()==1)return ChatResult.of("충분한 증거를 찾지 못했습니다.","recording",false);
+            throw new IllegalArgumentException("synthetic_retry_failure");
+        });
+        var memory=new NovaFocusHistoryService.Context(List.of(),"",List.of());
+        try{
+            var failure=assertThrows(IllegalArgumentException.class,()->adapter.answer(7L,"합성 일정 확인",memory));
+            assertEquals("synthetic_retry_failure",failure.getMessage());assertEquals(2,calls.get());
+            var trace=NovaFocusAnswerService.diagnosticTrace();
+            assertEquals("EXPLICIT_UNKNOWN",trace.get("focus.unknown.trigger"));assertEquals("GENERAL",trace.get("focus.unknown.mode"));
+            assertEquals(true,trace.get("focus.unknown.webRetry"));assertEquals("allowed",trace.get("focus.unknown.reason"));
         }finally{ReflectionTestUtils.invokeMethod(runs,"shutdown");}
     }
     @Test void unknownWebDisabledNeverRetries(){
@@ -551,7 +635,9 @@ class NovaFocusAnswerServiceTest {
         var memory=new NovaFocusHistoryService.Context(List.of(),"",List.of(),List.of(),
             new NovaFocusSettings.AnswerSelection(NovaFocusSettings.AnswerSelection.Mode.AUTO,null,routing),0);
         try{
-            assertEquals("합성 응답",adapter.answer(7L,"아까 정한 이름은?",memory));
+            var result=adapter.answerResult(7L,"아까 정한 이름은?",null,null,memory,null,()->true);
+            assertEquals("합성 응답",result.text());
+            assertEquals("AUTO",new com.fasterxml.jackson.databind.ObjectMapper().valueToTree(result.modelOutcome()).path("requestedSelectionMode").asText());
             verify(chat).continueChat(request.capture(),isNull(),any());
             assertEquals("llmrouter.gemini-pro",request.getValue().getModel());
             assertTrue(request.getValue().isStrictModelSelection());
@@ -603,7 +689,9 @@ class NovaFocusAnswerServiceTest {
         var memory=new NovaFocusHistoryService.Context(List.of(),"",List.of(),List.of(),
             new NovaFocusSettings.AnswerSelection(NovaFocusSettings.AnswerSelection.Mode.FIXED,"pinned-model",routing),0);
         try{
-            assertEquals("합성 응답",adapter.answer(7L,"아까 정한 이름은?",memory));
+            var result=adapter.answerResult(7L,"아까 정한 이름은?",null,null,memory,null,()->true);
+            assertEquals("합성 응답",result.text());
+            assertEquals("FIXED",new com.fasterxml.jackson.databind.ObjectMapper().valueToTree(result.modelOutcome()).path("requestedSelectionMode").asText());
             verify(chat).continueChat(request.capture(),isNull(),any());
             assertEquals("pinned-model",request.getValue().getModel());
         }finally{ReflectionTestUtils.invokeMethod(runs,"shutdown");}
@@ -616,6 +704,217 @@ class NovaFocusAnswerServiceTest {
         ReflectionTestUtils.setField(history,"defaultEnabled",true);
         NovaFocusSettings on=ReflectionTestUtils.invokeMethod(history,"serverDefaults");
         assertTrue(on.enabled());
-        assertFalse(on.recallEnabled());assertFalse(on.rememberFactsEnabled());
+        assertFalse(on.recallEnabled());assertTrue(on.rememberFactsEnabled());
     }
+    @Test void multiImageTurnKeepsBothImagesOnTheExistingDtoPath() throws Exception{
+        var chat=mock(ChatService.class);var budgets=mock(PublicRequestBudgetGuard.class);var runs=new ChatRunRegistry();
+        ReflectionTestUtils.setField(runs,"replayCapacity",32);ReflectionTestUtils.setField(runs,"ttlSeconds",60);
+        var adapter=new NovaFocusAnswerService(chat,budgets,runs);var request=org.mockito.ArgumentCaptor.forClass(ChatRequestDto.class);
+        var fast=mock(FastVisionService.class);
+        ReflectionTestUtils.setField(adapter,"fastVision",fast);
+        when(fast.answerImage(any(),any(),any(),any(),any())).thenReturn(new NovaFocusAnswer.Result("fast 답변",null,null));
+        when(chat.continueChat(any(),isNull(),any())).thenReturn(ChatResult.of("두 장 응답","recording",false));
+        var memory=new NovaFocusHistoryService.Context(List.of(),"",List.of());
+        try{
+            var result=adapter.answerResultImages(7L,"두 사진 비교해줘",
+                List.of(new NovaFocusState.SnapImage("phone","QQ==","image/jpeg"),
+                    new NovaFocusState.SnapImage("watch","Qg==","image/png")),
+                memory,null,()->true,null);
+            assertEquals("두 장 응답",result.text());
+            verify(fast,never()).answerImage(any(),any(),any(),any(),any());
+            verify(chat).continueChat(request.capture(),isNull(),any());
+            var dto=request.getValue();
+            assertEquals("QQ==",dto.getImageBase64());assertEquals("image/jpeg",dto.getImageMediaType());
+            assertEquals("focus_snapshot",dto.getSnapshotSource());
+            assertNotNull(dto.getImages());assertEquals(2,dto.getImages().size());
+            assertEquals("phone",dto.getImages().get(0).source());
+            assertEquals("QQ==",dto.getImages().get(0).imageBase64());
+            assertEquals("image/jpeg",dto.getImages().get(0).imageMediaType());
+            assertEquals("watch",dto.getImages().get(1).source());
+            assertEquals("Qg==",dto.getImages().get(1).imageBase64());
+            assertEquals("image/png",dto.getImages().get(1).imageMediaType());
+        }finally{ReflectionTestUtils.invokeMethod(runs,"shutdown");}
+    }
+    @Test void threeValidImagesKeepOnlyTheFirstTwoOnTheDtoPath() throws Exception{
+        var chat=mock(ChatService.class);var budgets=mock(PublicRequestBudgetGuard.class);var runs=new ChatRunRegistry();
+        ReflectionTestUtils.setField(runs,"replayCapacity",32);ReflectionTestUtils.setField(runs,"ttlSeconds",60);
+        var adapter=new NovaFocusAnswerService(chat,budgets,runs);var request=org.mockito.ArgumentCaptor.forClass(ChatRequestDto.class);
+        var fast=mock(FastVisionService.class);
+        ReflectionTestUtils.setField(adapter,"fastVision",fast);
+        when(chat.continueChat(any(),isNull(),any())).thenReturn(ChatResult.of("두 장 응답","recording",false));
+        var memory=new NovaFocusHistoryService.Context(List.of(),"",List.of());
+        try{
+            adapter.answerResultImages(7L,"세 사진",
+                List.of(new NovaFocusState.SnapImage("a","QQ==","image/jpeg"),
+                    new NovaFocusState.SnapImage("b","Qg==","image/png"),
+                    new NovaFocusState.SnapImage("c","Qw==","image/webp")),
+                memory,null,()->true,null);
+            verify(fast,never()).answerImage(any(),any(),any(),any(),any());
+            verify(chat).continueChat(request.capture(),isNull(),any());
+            var dto=request.getValue();
+            assertNotNull(dto.getImages());assertEquals(2,dto.getImages().size(),"existing contract keeps at most two images");
+            assertEquals("a",dto.getImages().get(0).source());assertEquals("b",dto.getImages().get(1).source());
+        }finally{ReflectionTestUtils.invokeMethod(runs,"shutdown");}
+    }
+    @Test void nullAndBlankImagesAreFilteredBeforeTheCountCheck() throws Exception{
+        var chat=mock(ChatService.class);var budgets=mock(PublicRequestBudgetGuard.class);var runs=new ChatRunRegistry();
+        ReflectionTestUtils.setField(runs,"replayCapacity",32);ReflectionTestUtils.setField(runs,"ttlSeconds",60);
+        var adapter=new NovaFocusAnswerService(chat,budgets,runs);var request=org.mockito.ArgumentCaptor.forClass(ChatRequestDto.class);
+        var fast=mock(FastVisionService.class);
+        ReflectionTestUtils.setField(adapter,"fastVision",fast);
+        when(chat.continueChat(any(),isNull(),any())).thenReturn(ChatResult.of("두 장 응답","recording",false));
+        var memory=new NovaFocusHistoryService.Context(List.of(),"",List.of());
+        try{
+            adapter.answerResultImages(7L,"두 사진",
+                java.util.Arrays.asList(null,new NovaFocusState.SnapImage("a","QQ==","image/jpeg"),
+                    new NovaFocusState.SnapImage("blank","  ","image/jpeg"),
+                    new NovaFocusState.SnapImage("b","Qg==","image/png")),
+                memory,null,()->true,null);
+            verify(fast,never()).answerImage(any(),any(),any(),any(),any());
+            verify(chat).continueChat(request.capture(),isNull(),any());
+            var dto=request.getValue();
+            assertNotNull(dto.getImages());assertEquals(2,dto.getImages().size());
+            assertEquals("a",dto.getImages().get(0).source());assertEquals("b",dto.getImages().get(1).source());
+        }finally{ReflectionTestUtils.invokeMethod(runs,"shutdown");}
+    }
+    @Test void singleImageStillUsesFastPathFromDirectAndListCalls() throws Exception{
+        var chat=mock(ChatService.class);var budgets=mock(PublicRequestBudgetGuard.class);var runs=new ChatRunRegistry();
+        ReflectionTestUtils.setField(runs,"replayCapacity",32);ReflectionTestUtils.setField(runs,"ttlSeconds",60);
+        var adapter=new NovaFocusAnswerService(chat,budgets,runs);
+        var fast=mock(FastVisionService.class);
+        ReflectionTestUtils.setField(adapter,"fastVision",fast);
+        when(fast.answerImage(any(),any(),any(),any(),any())).thenReturn(new NovaFocusAnswer.Result("fast 답변",null,null));
+        var memory=new NovaFocusHistoryService.Context(List.of(),"",List.of());
+        try{
+            assertEquals("fast 답변",adapter.answer(7L,"이거 뭐야?","QQ==","image/jpeg",memory,null,()->true));
+            assertEquals("fast 답변",adapter.answerResultImages(8L,"이거 뭐야?",
+                List.of(new NovaFocusState.SnapImage("phone","Qg==","image/png")),memory,null,()->true,null).text());
+            var captor=org.mockito.ArgumentCaptor.forClass(String.class);
+            verify(fast,times(2)).answerImage(any(),captor.capture(),captor.capture(),any(),any());
+            assertEquals(List.of("QQ==","image/jpeg","Qg==","image/png"),captor.getAllValues());
+            verifyNoInteractions(chat);
+        }finally{ReflectionTestUtils.invokeMethod(runs,"shutdown");}
+    }
+    @Test void multiImageControlsStayOnTheAdapterPath() throws Exception{
+        var chat=mock(ChatService.class);var budgets=mock(PublicRequestBudgetGuard.class);var runs=new ChatRunRegistry();
+        ReflectionTestUtils.setField(runs,"replayCapacity",32);ReflectionTestUtils.setField(runs,"ttlSeconds",60);
+        var adapter=new NovaFocusAnswerService(chat,budgets,runs);var request=org.mockito.ArgumentCaptor.forClass(ChatRequestDto.class);
+        when(chat.continueChat(any(),isNull(),any())).thenReturn(ChatResult.of("응답","recording",false));
+        var memory=new NovaFocusHistoryService.Context(List.of(),"",List.of());
+        var images=List.of(new NovaFocusState.SnapImage("a","QQ==","image/jpeg"),new NovaFocusState.SnapImage("b","Qg==","image/png"));
+        try{
+            adapter.answerResultImages(7L,"텍스트만",List.of(),memory,null,()->true,null);
+            verify(chat).continueChat(any(),isNull(),any());
+            clearInvocations(chat);
+            var fast=mock(FastVisionService.class);
+            ReflectionTestUtils.setField(adapter,"fastVision",fast);ReflectionTestUtils.setField(adapter,"visionMode","tool");
+            adapter.answerResultImages(8L,"tool 모드",images,memory,null,()->true,null);
+            verify(chat).continueChat(request.capture(),isNull(),any());
+            assertNotNull(request.getValue().getImages());assertEquals(2,request.getValue().getImages().size());
+            verify(fast,never()).answerImage(any(),any(),any(),any(),any());
+            clearInvocations(chat);
+            var plain=new NovaFocusAnswerService(chat,budgets,runs);
+            plain.answerResultImages(9L,"fast 없음",images,memory,null,()->true,null);
+            verify(chat).continueChat(any(),isNull(),any());
+        }finally{ReflectionTestUtils.invokeMethod(runs,"shutdown");}
+    }
+    @Test void cancelledMultiImageTurnCallsNeitherFastNorChat() throws Exception{
+        var chat=mock(ChatService.class);var budgets=mock(PublicRequestBudgetGuard.class);var runs=new ChatRunRegistry();
+        ReflectionTestUtils.setField(runs,"replayCapacity",32);ReflectionTestUtils.setField(runs,"ttlSeconds",60);
+        var adapter=new NovaFocusAnswerService(chat,budgets,runs);
+        var fast=mock(FastVisionService.class);
+        ReflectionTestUtils.setField(adapter,"fastVision",fast);
+        var memory=new NovaFocusHistoryService.Context(List.of(),"",List.of());
+        try{
+            assertThrows(java.util.concurrent.CancellationException.class,
+                ()->adapter.answerResultImages(7L,"취소",
+                    List.of(new NovaFocusState.SnapImage("a","QQ==","image/jpeg"),
+                        new NovaFocusState.SnapImage("b","Qg==","image/png")),
+                    memory,null,()->false,null));
+            verify(fast,never()).answerImage(any(),any(),any(),any(),any());
+            verifyNoInteractions(chat);
+        }finally{ReflectionTestUtils.invokeMethod(runs,"shutdown");}
+    }
+    @Test void boundedFocusAnswerDoesNotInvokeGenericMinimumWordExpansion() throws Exception {
+        assertFocusExpansionCalls(80,1,0);
+    }
+    @Test void legacyUnboundedFocusAnswerKeepsGenericMinimumWordExpansion() throws Exception {
+        assertFocusExpansionCalls(null,2,1);
+    }
+    private void assertFocusExpansionCalls(Integer length,int expectedModelCalls,int expectedExpansionCalls) throws Exception {
+        String answer="맑은 낮의 하늘은 공기가 햇빛의 파란빛을 더 많이 산란시켜 파랗게 보입니다.";
+        var model=mock(dev.langchain4j.model.chat.ChatModel.class);
+        var messages=new ArrayList<List<dev.langchain4j.data.message.ChatMessage>>();
+        when(model.chat(anyList())).thenAnswer(call->{
+            messages.add(List.copyOf(call.<List<dev.langchain4j.data.message.ChatMessage>>getArgument(0)));
+            return dev.langchain4j.model.chat.response.ChatResponse.builder()
+                .aiMessage(dev.langchain4j.data.message.AiMessage.from(answer)).build();
+        });
+        var modelRouter=mock(com.example.lms.service.routing.ModelRouter.class);
+        when(modelRouter.route(anyString(),nullable(String.class),anyString(),anyInt(),anyString())).thenReturn(model);
+        when(modelRouter.routeMain(anyString(),nullable(String.class),anyString(),anyInt(),anyString(),anyString(),anyBoolean())).thenReturn(model);
+        when(modelRouter.resolveModelName(model)).thenReturn("focus-recording-fake");
+        var subjectResolver=mock(com.example.lms.service.subject.SubjectResolver.class);
+        when(subjectResolver.analyze(anyString(),anyList(),any())).thenReturn(
+            com.example.lms.service.subject.SubjectAnalysis.builder()
+                .category(com.example.lms.service.subject.SubjectCategory.GENERAL).build());
+        var detector=mock(com.example.lms.service.rag.detector.UniversalDomainDetector.class);
+        when(detector.detect(anyString(),any())).thenReturn("GENERAL");
+        var preprocessor=mock(com.example.lms.service.rag.pre.QueryContextPreprocessor.class);
+        when(preprocessor.getInteractionRules(anyString())).thenReturn(Map.of());
+        var verbosity=new com.example.lms.service.verbosity.VerbosityDetector();
+        ReflectionTestUtils.setField(verbosity,"minBrief",120);
+        ReflectionTestUtils.setField(verbosity,"minStd",250);
+        ReflectionTestUtils.setField(verbosity,"tokBrief",800);
+        ReflectionTestUtils.setField(verbosity,"tokStd",1000);
+        var expander=spy(new com.example.lms.service.answer.AnswerExpanderService(new com.example.lms.prompt.StandardPromptBuilder()));
+        var workflow=mock(ChatWorkflow.class,CALLS_REAL_METHODS);
+        ReflectionTestUtils.setField(workflow,"interactionPolicyMode","off");
+        ReflectionTestUtils.setField(workflow,"queryDomainClassifier",new com.example.lms.nlp.QueryDomainClassifier());
+        ReflectionTestUtils.setField(workflow,"guardProfileProps",new com.example.lms.guard.GuardProfileProps());
+        ReflectionTestUtils.setField(workflow,"subjectResolver",subjectResolver);
+        ReflectionTestUtils.setField(workflow,"domainDetector",detector);
+        ReflectionTestUtils.setField(workflow,"domainStrategyFactory",new com.example.lms.service.strategy.DomainStrategyFactory());
+        ReflectionTestUtils.setField(workflow,"verbosityDetector",verbosity);
+        ReflectionTestUtils.setField(workflow,"sectionSpecGenerator",new com.example.lms.service.verbosity.SectionSpecGenerator());
+        ReflectionTestUtils.setField(workflow,"qcPreprocessor",preprocessor);
+        ReflectionTestUtils.setField(workflow,"evidenceAwareGuard",mock(com.example.lms.service.guard.EvidenceAwareGuard.class));
+        ReflectionTestUtils.setField(workflow,"promptBuilder",new com.example.lms.prompt.StandardPromptBuilder());
+        ReflectionTestUtils.setField(workflow,"modelRouter",modelRouter);
+        ReflectionTestUtils.setField(workflow,"lengthVerifier",new com.example.lms.service.answer.LengthVerifierService());
+        ReflectionTestUtils.setField(workflow,"verifier",mock(FactVerifierService.class));
+        ReflectionTestUtils.setField(workflow,"answerExpander",expander);
+        ReflectionTestUtils.setField(workflow,"ensembleFinalAnswerService",mock(com.example.lms.ensemble.EnsembleFinalAnswerService.class));
+        ReflectionTestUtils.setField(workflow,"finalAnswerPostProcessor",new com.example.lms.service.postprocess.FinalAnswerPostProcessor(
+            new com.example.lms.service.postprocess.OutputSanitizer()));
+        ReflectionTestUtils.setField(workflow,"chatUsageLedger",new com.example.lms.debug.ai.ChatUsageLedger());
+        ReflectionTestUtils.setField(workflow,"llmProvider","local");
+        ReflectionTestUtils.setField(workflow,"defaultModel","focus-recording-fake");
+        ReflectionTestUtils.setField(workflow,"llmTimeoutSeconds",2);
+        ReflectionTestUtils.setField(workflow,"requestedModelTimeoutSeconds",2);
+        ReflectionTestUtils.setField(workflow,"llmMaxAttempts",0);
+        ReflectionTestUtils.setField(workflow,"llmBackoffMs",0L);
+        ReflectionTestUtils.setField(workflow,"llmRetryMaxTotalMs",5000L);
+        ReflectionTestUtils.setField(workflow,"llmFastBailoutMinTimeoutHitsWithEvidence",10);
+        var runs=new ChatRunRegistry();
+        ReflectionTestUtils.setField(runs,"replayCapacity",32);ReflectionTestUtils.setField(runs,"ttlSeconds",60);
+        var adapter=new NovaFocusAnswerService(new ChatService(workflow),mock(PublicRequestBudgetGuard.class),runs);
+        var memory=new NovaFocusHistoryService.Context(List.of(),"",List.of(),List.of(),
+            new NovaFocusSettings.AnswerSelection(NovaFocusSettings.AnswerSelection.Mode.AUTO,null),0,length,false,false);
+        try {
+            assertEquals(answer,adapter.answer(7L,"맑은 날 하늘이 파랗게 보이는 이유는?",memory));
+            verify(model,times(expectedModelCalls)).chat(anyList());
+            verify(expander,times(expectedExpansionCalls)).expandWithLc(anyString(),any(),same(model));
+            if(length!=null)assertTrue(messages.get(0).stream()
+                .filter(dev.langchain4j.data.message.SystemMessage.class::isInstance)
+                .map(m->((dev.langchain4j.data.message.SystemMessage)m).text())
+                .anyMatch(t->t.contains("DISPLAY FOCUS OUTPUT")&&t.contains("길이 맞춤 padding 금지")));
+        } finally {
+            ReflectionTestUtils.invokeMethod(runs,"shutdown");
+            com.example.lms.service.guard.GuardContextHolder.clear();
+            com.abandonware.ai.addons.budget.TimeBudgetContext.clear();
+            com.example.lms.search.TraceStore.clear();
+        }
+    }
+
 }

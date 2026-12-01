@@ -43,7 +43,7 @@
 
 - Prototype light: canonical root only, no admin/SMB/Docker/scheduled tasks, PROTO-LIGHT skills default-off → AGENTS.md#Prototype light mode, `docs/PROTOTYPE_LIGHT.md`
 - Self-Ask judge before any approval quiz: POSITIVE → NEGATIVE → COUNTEREXAMPLE → NEUTRAL JUDGE emits exactly one of AUTO / ASK_ONCE / HOLD → AGENTS.md#Vibe Self-Ask judge, `.agents/skills/demo1-vibe-selfask-judge-auto/SKILL.md`
-- CLI mirrors: `scripts/agent_done_evidence_guard.py` (exit 2 = no evidence), `scripts/agent_vibe_auto_decision.py` (0=AUTO/3=ASK_ONCE/4=HOLD) → AGENTS.md#Clean-quarantine mining, `.agents/skills/self-ask-query-rewrite-safe-patch/SKILL.md`
+- CLI mirrors: `scripts/agent_done_evidence_guard.py` (exit 2 = no evidence), `scripts/agent_vibe_auto_decision.py` (0=AUTO/3=ASK_ONCE/4=HOLD) → AGENTS.md#Clean-quarantine mining, `.agents/skills/demo1-vibe-selfask-judge-auto/SKILL.md`  # (2026-11-02 audit: `self-ask-query-rewrite-safe-patch` 미존재 — judge-auto 스킬로 재지정)
 
 ## Build / multi-session
 

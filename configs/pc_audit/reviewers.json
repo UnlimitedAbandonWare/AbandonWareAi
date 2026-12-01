@@ -1,0 +1,20 @@
+{
+  "schema": "awx.pc-audit.reviewers.v1",
+  "enabled": false,
+  "dailyCap": 2,
+  "comment": "선택적 리뷰어. enabled:false 기본 — 호출은 --invoke-reviewers 플래그와 이 파일 enabled:true 둘 다 필요. verdict는 자동 승인 없이 사람이 읽는다.",
+  "agents": {
+    "agy": {
+      "dailyCap": 2,
+      "timeoutSec": 180,
+      "command": null,
+      "note": "agy CLI 명령 확정 전까지 null — 호출 시 reviewers.json에 command 배열을 채운다 ({prompt} 플레이스홀더)"
+    },
+    "grok-cli": {
+      "dailyCap": 2,
+      "timeoutSec": 180,
+      "command": null,
+      "note": "grok CLI 명령 확정 전까지 null"
+    }
+  }
+}

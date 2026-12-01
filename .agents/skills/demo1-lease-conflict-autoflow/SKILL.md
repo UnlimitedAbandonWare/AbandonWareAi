@@ -1,6 +1,7 @@
 ---
 name: demo1-lease-conflict-autoflow
-description: 'Use when overlapping source-edit leases block a task: classify each blocking lease as live / stale / orphan, recover only proven-dead owners, continue free targets, and leave one standard release request per conflict fingerprint — live leases are never force-released.'
+description: "Use when overlapping source-edit leases block a task: live/stale/foreign classify · 리스 충돌"
+# Use when overlapping source-edit leases block a task: live/stale/foreign classify.
 ---
 
 # demo1 Lease Conflict Autoflow
@@ -105,6 +106,13 @@ fingerprint for live owners. Live leases are never force-released.
    `{owner, files, action, reclaimedStale}` and each reclaim writes
    `AUTO:lease-reclaimed=<owner|reason>` into your own journal — never
    into the owner's.
+9. Prepared-patch staleness (S1): before applying a staged whole-file copy or
+   a diff cut earlier, run `python -B scripts/patch_rebase_check.py file
+   --base <preimage> --staged <copy> --live <target>` (or `diff --patch p.diff
+   --live-dir .`). FAIL = another session's hunks would be erased — apply
+   hunk-by-hunk (3-way), never a blind whole-file copy. (2026-10-10
+   INVALIDATED lensGesture case; evidence
+   `data/agent-handoff/devin-codex-stumble-skills-20261011/EVIDENCE.md`.)
 
 ## Don't
 
@@ -146,3 +154,9 @@ dry-run only (reclaim stays with this flow's `reclaim`). See
 ## Overlapping lease = auto-resume, never a stop (additive)
 
 An overlapping live lease must not end the session: lease-wait while doing non-overlapping work, then lease_resume_check.py exit code (0 continue / 10 re-plan+resume / 20 hold that file only). SSOT: $demo1-parallel-auto-resume (.agents/skills/demo1-parallel-auto-resume/SKILL.md).
+
+## 병합 노트 (2026-10-11)
+
+`demo1-parallel-auto-resume`은 이 스킬로 redirect 병합 — 겹친 live lease는 세션 종료·질문 없이 lease-wait → 파일 재독 → 새 계획 → 자동 재개(위 additive 섹션이 계약).
+
+다음: agent-scope-lease, demo1-codex-parallel-lanes

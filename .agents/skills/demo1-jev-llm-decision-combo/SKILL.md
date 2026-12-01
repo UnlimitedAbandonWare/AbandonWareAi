@@ -1,3 +1,9 @@
+---
+name: demo1-jev-llm-decision-combo
+description: "Use when a /chat decision bug appears or the routing policy needs offline Jev+LLM re-eval · 답 보류"
+# Use when a /chat decision bug appears or the routing policy needs offline Jev+LLM re-eval.
+---
+
 # demo1-jev-llm-decision-combo
 
 Use when a main-chat `/chat` decision bug appears ("searched when it shouldn't",

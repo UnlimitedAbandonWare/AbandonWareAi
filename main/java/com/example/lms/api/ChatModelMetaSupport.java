@@ -16,7 +16,11 @@ final class ChatModelMetaSupport {
     /** Prefer a concrete model id over LangChain wrapper labels. */
     static String resolveModelUsed(String fromLlm, String requested, String fallbackModel) {
         String cand = safeTrim(fromLlm);
+        String observed = observedServingModel();
         if (cand == null) {
+            if (observed != null) {
+                return observed;
+            }
             String req = safeTrim(requested);
             return (req != null && !req.isBlank()) ? req : fallbackModel;
         }
@@ -32,9 +36,28 @@ final class ChatModelMetaSupport {
             return cand + suffix;
         }
 
+        if (observed != null) {
+            return observed + suffix;
+        }
         String req = safeTrim(requested);
         String base = (req != null && !req.isBlank()) ? req : fallbackModel;
         return base + suffix;
+    }
+
+    /**
+     * The model the gateway actually observed serving this turn, if any.
+     * Never the requested/configured name: a fabricated label is worse than
+     * falling back to the previous behavior.
+     */
+    private static String observedServingModel() {
+        try {
+            String observed = safeTrim(
+                    com.example.lms.dto.GenerationObservation.current().observedModel());
+            return (observed != null && !observed.isBlank() && !isWrapperLabel(observed))
+                    ? observed : null;
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     static String safeTrim(String s) {

@@ -316,3 +316,85 @@ test("local provenance with contradictory exact model identity remains unclassif
   const f=fixture(); await f.respond(0,[localRow,contradiction,oauthSol]);
   assert.deepEqual(renderedIds(f),[oauthSol.id,contradiction.id,localRow.id]);
 });
+
+// Recheck must reload the scope currently requested by the user's browser filter.
+// Public catalog rows are metadata-only and remain unavailable to generation.
+const publicCatalogRow = {id:"remote:public-fixture",modelId:"public-fixture",provider:"Ollama",
+  endpointId:"public-metadata",selectable:false,status:"remote",reason:"remote_selection_disabled",release:"stable"};
+for (const mode of ["all","unavailable"]) {
+  test("metadata recheck retains active discovery filter: "+mode, async()=>{
+    const f=fixture(storedApi);
+    const unchecked={...models(1)[0],selectable:false,reason:"capability_not_observed"};
+    const configured=[unchecked,apiModel];
+    await f.respond(0,configured);
+    f.change(mode);
+    await f.respond(1,[...configured,publicCatalogRow]);
+    assert.ok(renderedIds(f).includes(publicCatalogRow.id),"explicit discovery must show public metadata before recheck");
+    const recheck=f.list.querySelector(".model-recheck");
+    assert.ok(recheck,"the unavailable local row must offer the real recheck button");
+    recheck.click();
+    const probe=f.calls[2];
+    assert.match(probe.url,/\/api\/chat\/models\/recheck\?id=local%3A0/);
+    assert.equal(probe.opts.method,"POST");
+    probe.resolve({ok:true,redirected:false,headers:{get:()=>"application/json"},json:async()=>({})});
+    await settle();
+    assert.equal(f.calls.length,4,"one recheck must issue exactly one follow-up catalog request");
+    const refreshed=[{...models(1)[0],selectable:true},apiModel];
+    // Match ChatModelCatalogService.choices(discover): only discover=true includes public rows.
+    await f.respond(3,f.calls[3].url.includes("discover=true")?[...refreshed,publicCatalogRow]:refreshed);
+    assert.equal(f.select.value,storedApi.model,"metadata recheck must preserve exact configured model identity");
+    assert.equal(f.selectionMode.value,"strict","metadata recheck must preserve strict selection mode");
+    assert.equal(f.ready.at(-1),true,"configured model must remain available");
+    assert.equal(f.filter.value,mode,"filter must remain the user's requested scope");
+    assert.ok(renderedIds(f).includes(publicCatalogRow.id),"recheck must not drop public rows from the active discovery view");
+    assert.equal(f.list.querySelectorAll(".model-choice-select").find(b=>b.getAttribute("data-model-id")===publicCatalogRow.id).disabled,true,
+      "browsing public metadata must never enable an unavailable model");
+  });
+}
+
+test("metadata recheck respects a filter narrowed while its POST is pending",async()=>{
+  const f=fixture(storedApi),unchecked={...models(1)[0],selectable:false,reason:"capability_not_observed"};
+  await f.respond(0,[unchecked,apiModel]);
+  f.change("unavailable"); await f.respond(1,[unchecked,apiModel,publicCatalogRow]);
+  f.list.querySelector(".model-recheck").click();
+  f.change("available");
+  f.calls[2].resolve({ok:true,redirected:false,headers:{get:()=>"application/json"},json:async()=>({})});
+  await settle();
+  assert.equal(f.calls[3].url,"/api/chat/models","a narrowed view must not initiate new public discovery");
+  await f.respond(3,[...models(1),apiModel]);
+  assert.equal(f.filter.value,"available");
+  assert.equal(f.select.value,storedApi.model); assert.equal(f.ready.at(-1),true);
+  assert.equal(renderedIds(f).includes(publicCatalogRow.id),false);
+});
+
+for (const failure of ["network","json"]) {
+  test("metadata recheck failure restores the visible retry button: "+failure,async()=>{
+    const f=fixture(storedApi),unchecked={...models(1)[0],selectable:false,reason:"capability_not_observed"};
+    await f.respond(0,[unchecked,apiModel]);
+    f.change("unavailable"); await f.respond(1,[unchecked,apiModel,publicCatalogRow]);
+    const button=f.list.querySelector(".model-recheck");
+    button.click(); button.click();
+    assert.equal(button.disabled,true,"recheck stays disabled while its POST is pending");
+    assert.equal(f.calls.length,3,"pending button clicks must not duplicate the metadata POST");
+    f.calls[2].resolve({ok:true,redirected:false,headers:{get:()=>"application/json"},json:async()=>({})});
+    await settle();
+    assert.equal(button.disabled,true,"recheck stays disabled while its catalog refresh is pending");
+    if(failure==="network") f.calls[3].reject(new Error("synthetic catalog unavailable"));
+    else f.calls[3].resolve({ok:true,redirected:false,headers:{get:()=>"application/json"},json:async()=>{throw new SyntaxError("synthetic malformed catalog");}});
+    await settle(); await settle();
+    assert.equal(f.list.querySelector(".model-recheck"),button,"failed refresh preserves the stale visible row");
+    assert.equal(f.ready.at(-1),false,"failed catalog refresh must keep sending disabled");
+    assert.equal(button.disabled,false,"completed failed recheck must let the user retry without changing filters");
+    button.click(); button.click();
+    assert.equal(f.calls.length,5,"a real retry click must issue exactly one new metadata POST");
+    assert.equal(f.calls[4].opts.method,"POST");
+    f.calls[4].resolve({ok:true,redirected:false,headers:{get:()=>"application/json"},json:async()=>({})});
+    await settle();
+    await f.respond(5,[...models(1),apiModel,publicCatalogRow]);
+    assert.equal(f.calls.filter(call=>call.url.includes("/api/chat/models/recheck")).length,2);
+    assert.equal(f.select.value,storedApi.model,"retry must preserve exact configured model selection");
+    assert.equal(f.selectionMode.value,"strict"); assert.equal(f.ready.at(-1),true);
+    assert.equal(f.filter.value,"unavailable");
+    assert.equal(f.list.querySelectorAll(".model-choice-select").find(b=>b.getAttribute("data-model-id")===publicCatalogRow.id).disabled,true);
+  });
+}

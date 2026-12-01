@@ -3,6 +3,7 @@ package com.example.lms.api;
 import com.example.lms.debug.DebugEventStore;
 import com.example.lms.service.AttachmentOwnerIdentity;
 import com.example.lms.service.chat.ChatRunRegistry;
+import com.example.lms.service.rag.RagEvidenceAttributionService;
 import com.example.lms.trace.SafeRedactor;
 import com.example.lms.trace.TraceSnapshotStore;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -372,7 +373,18 @@ public final class ChatConversationExportSupport {
                 "ring", source(sameSession ? "partial" : "unavailable", ringReason, "process_ring"), "conflicts", conflicts));
         turn.put("events", sameSession ? correlatedEvents(snapshot, snapshot.sessionId(), budget) : source("unavailable", ringReason, "process_ring"));
         turn.put("run", source("unavailable", "historical_exact_run_not_recorded", "process_registry"));
-        turn.put("evidence", source("partial", "saved_answer_sources_only_raw_retrieval_not_retained", "assistant_body"));
+        List<Map<String, Object>> citations = new ArrayList<>();
+        for (var item : value.evidence()) {
+            if (item == null || item.marker() == null || !item.marker().startsWith("W")) continue;
+            String url = RagEvidenceAttributionService.sanitizePublicUrl(item.source());
+            if (url == null) continue;
+            citations.add(Map.of("marker", item.marker(), "url", url, "title", text(item.title())));
+        }
+        Map<String, Object> evidence = new LinkedHashMap<>(
+                source("partial", "saved_answer_sources_only_raw_retrieval_not_retained", "assistant_body"));
+        evidence.put("citations", citations);
+        evidence.put("citationReason", citations.isEmpty() ? "evidence_not_retained" : "retained_public_evidence");
+        turn.put("evidence", evidence);
         turn.put("prompt", source("partial", "typed_metadata_only_delivery_unknown", "durable_pointer"));
         return turn;
     }

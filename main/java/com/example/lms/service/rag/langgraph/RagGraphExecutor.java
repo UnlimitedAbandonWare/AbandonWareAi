@@ -1,5 +1,6 @@
 package com.example.lms.service.rag.langgraph;
 
+import ai.abandonware.nova.orch.trace.MlaOtelBridge;
 import com.abandonware.ai.addons.budget.TimeBudget;
 import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import com.example.lms.infra.exec.ContextPropagation;
@@ -102,6 +103,7 @@ public class RagGraphExecutor {
     private DomainWhitelist domainWhitelist;
     private volatile CompiledGraph<RagGraphState> compiledGraph;
     private volatile CheckpointStatus checkpointStatus = CheckpointStatus.memory();
+    private volatile String checkpointIdStartupFailure;
 
     @Autowired
     public RagGraphExecutor(UnifiedRagOrchestrator orchestrator,
@@ -129,15 +131,35 @@ public class RagGraphExecutor {
         this(orchestrator, repairHandlerProvider, properties, null, null);
     }
 
+    @jakarta.annotation.PostConstruct
+    void initializeCheckpointIds() {
+        if (properties.isOff()) {
+            return;
+        }
+        long startedNanos = System.nanoTime();
+        try {
+            UUID.randomUUID();
+            log.info("[LangGraph] checkpoint UUID startup status=ready elapsedMs={}",
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos));
+        } catch (RuntimeException | LinkageError | InternalError failure) {
+            // Keep startup failure graph-local; do not transfer its interrupt cause to later requests.
+            checkpointIdStartupFailure = failure.getClass().getSimpleName();
+            log.warn("[LangGraph] checkpoint UUID startup status=failed elapsedMs={} errorType={}",
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos), checkpointIdStartupFailure);
+        }
+    }
+
     public QueryResponse execute(QueryRequest request) {
+        MlaOtelBridge.GraphTask taskTrace = MlaOtelBridge.captureGraphTask();
         long configuredTimeoutMs = Math.max(0L, properties.getTimeoutMs());
         TimeBudget requestBudget = TimeBudgetContext.get();
         if (configuredTimeoutMs <= 0L && (requestBudget == null || graphExecutor == null)) {
-            return executeInternal(request);
+            return taskTrace.run(() -> executeInternal(request));
         }
 
         long timeoutMs = effectiveTimeoutMs(configuredTimeoutMs, requestBudget);
         if (timeoutMs <= 0L) {
+            taskTrace.observeCancellation(false, false, false, false);
             recordTimeoutCancellation(0L, false, false, false, false);
             throw new IllegalStateException("LangGraph RAG execution timed out after 0ms");
         }
@@ -153,7 +175,7 @@ public class RagGraphExecutor {
                     ContextPropagation.wrapSupplier(() -> {
                         workerStarted.set(true);
                         try {
-                            return executeInternal(request);
+                            return taskTrace.run(() -> executeInternal(request));
                         } finally {
                             workerFinished.set(true);
                         }
@@ -167,12 +189,14 @@ public class RagGraphExecutor {
         } catch (TimeoutException e) {
             boolean cancelAccepted = future.cancel(false);
             WorkerObservation observation = snapshotWorkerObservation(workerStarted, workerFinished);
+            taskTrace.observeCancellation(true, cancelAccepted, observation.started(), observation.finished());
             recordTimeoutCancellation(timeoutMs, true, cancelAccepted,
                     observation.started(), observation.finished());
             throw new IllegalStateException("LangGraph RAG execution timed out after " + timeoutMs + "ms", e);
         } catch (InterruptedException e) {
             boolean cancelAccepted = future.cancel(false);
             WorkerObservation observation = snapshotWorkerObservation(workerStarted, workerFinished);
+            taskTrace.observeCancellation(true, cancelAccepted, observation.started(), observation.finished());
             recordWorkerCancellation(true, cancelAccepted, observation.started(), observation.finished());
             throw terminalInterruption(e);
         } catch (Exception e) {
@@ -323,7 +347,7 @@ public class RagGraphExecutor {
         if (!hasSeedCandidates && !hasSeedWeb && !hasSeedVector) {
             throw new IllegalArgumentException("Offline LangGraph replay requires at least one seed fixture");
         }
-        return executeInternal(request);
+        return MlaOtelBridge.captureGraphTask().run(() -> executeInternal(request));
     }
 
     private QueryResponse executeInternal(QueryRequest request) {
@@ -634,6 +658,9 @@ public class RagGraphExecutor {
     }
 
     private CompiledGraph<RagGraphState> graph() {
+        if (checkpointIdStartupFailure != null) {
+            throw new IllegalStateException("Checkpoint UUID startup failed: " + checkpointIdStartupFailure);
+        }
         CompiledGraph<RagGraphState> existing = compiledGraph;
         if (existing != null) {
             return existing;

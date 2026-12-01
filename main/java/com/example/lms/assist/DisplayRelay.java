@@ -10,7 +10,8 @@ final class DisplayRelay {
     static final String VERSION="fold-meta-relay-20260916.1";
     record Producer(String owner,String client,String assistId) {}
     record Event(String serverId,long eventId,long generation,long sentAt,boolean enabled,boolean producerConnected,
-                 DisplayContentView.Transcript caption,DisplayContentView.TextCard hint,LensDisplayPrefs display,NovaFocusState.View focus,Map<String,Object> autoVoiceTrigger) {}
+                 DisplayContentView.Transcript caption,DisplayContentView.TextCard hint,LensDisplayPrefs display,NovaFocusState.View focus,Map<String,Object> autoVoiceTrigger,
+                 @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_DEFAULT) boolean processing) {}
     private final Clock clock;
     private final String serverId=UUID.randomUUID().toString();
     private final Map<String,Channel> channels=new HashMap<>();
@@ -30,12 +31,27 @@ final class DisplayRelay {
         c.producer=producer;c.generation++;c.eventId++;c.caption=null;c.hint=null;c.focus=null;c.lastSourceVersion=-1;
         c.connectedAt=c.changedAt=c.lastProducerSeen=clock.millis();return producer;
     }
+    /** Only the authenticated owner may retire the exact disconnected producer reference. */
+    synchronized boolean releaseStale(String key,Producer expected,String owner){
+        Channel c=channel(key);
+        // WHY (2026-10-25 stale-producer fix): a reloaded display document mints a new clientId, so the dead
+        // page's tuple kept the channel "OTHER CLIENT" and left the settings UI read-only until the channel
+        // aged out. The checks below are a compare-and-delete: the exact tuple must still be current (a
+        // producer reclaimed after the caller's snapshot is never evicted), the authenticated owner must
+        // match (foreign owners can never clear), and the 10s bound is the same presence window poll()
+        // reports as producerConnected and presence() renews — a live owner skipping one heartbeat keeps it.
+        if(expected==null||!Objects.equals(expected.owner(),owner)||!expected.equals(c.producer)
+                ||clock.millis()-c.lastProducerSeen<=10000)return false;
+        // eventId++ lets subscribers observe the ownership change on their next poll; changedAt feeds diagnostics.
+        c.producer=null;c.changedAt=clock.millis();c.eventId++;return true;
+    }
     synchronized void presence(String key,Producer producer){Channel c=channel(key);if(producer.equals(c.producer))c.lastProducerSeen=clock.millis();}
     synchronized boolean publish(String key,Producer producer,DisplayContentView.Transcript caption,DisplayContentView.TextCard hint){
         return publish(key,producer,caption,hint,null);
     }
     synchronized boolean publish(String key,Producer producer,DisplayContentView.Transcript caption,DisplayContentView.TextCard hint,NovaFocusState.View focus){
         Channel c=channel(key);if(!producer.equals(c.producer))return false;
+        caption=boundCaption(caption);
         if(!Objects.equals(c.caption,caption)||!Objects.equals(c.hint,hint)||!Objects.equals(c.focus,focus)){
             if(caption!=null&&!Objects.equals(c.caption,caption))c.lastTranscriptAt=clock.millis();
             c.caption=caption;c.hint=hint;c.focus=focus;c.eventId++;
@@ -55,6 +71,9 @@ final class DisplayRelay {
         return poll(key,subscriber,display,preview,Map.of());
     }
     synchronized Event poll(String key,String subscriber,LensDisplayPrefs display,boolean preview,Map<String,Object> autoVoiceTrigger){
+        return poll(key,subscriber,display,preview,autoVoiceTrigger,false);
+    }
+    synchronized Event poll(String key,String subscriber,LensDisplayPrefs display,boolean preview,Map<String,Object> autoVoiceTrigger,boolean processing){
         Channel c=channel(key);long now=clock.millis();
         Subscriber sub=null;
         if(!preview){
@@ -66,7 +85,7 @@ final class DisplayRelay {
         if(c.hint!=null&&c.hint.expiresAt()<=now){c.hint=null;c.eventId++;}
         if(sub!=null&&sub.sent!=c.eventId){sub.sent=c.eventId;c.lastSentAt=now;}
         boolean connected=c.producer!=null&&now-c.lastProducerSeen<=10000;
-        return new Event(serverId,c.eventId,c.generation,now,c.enabled,connected,c.enabled?c.caption:null,c.enabled?c.hint:null,display,c.enabled&&connected?c.focus:null,autoVoiceTrigger);
+        return new Event(serverId,c.eventId,c.generation,now,c.enabled,connected,c.enabled?c.caption:null,c.enabled?c.hint:null,display,c.enabled&&connected?c.focus:null,autoVoiceTrigger,processing);
     }
     synchronized void ack(String key,String subscriber,long eventId){
         Channel c=channel(key);Subscriber sub=c.subscribers.get(subscriber);
@@ -84,6 +103,15 @@ final class DisplayRelay {
         out.put("lastEventId",c.eventId);out.put("generation",c.generation);out.put("enabled",c.enabled);
         out.put("segmentSeconds",c.segmentSeconds);out.put("transport","HTTPS_POLL_1S");out.put("webSocketSse","not_used");
         out.put("deploymentVersion",VERSION);out.put("hardwareVisibility","not_observed");return out;
+    }
+    /** Subscribers contract-reject captions over 2048 code points (16385 rolling); the fan-out keeps the tail with a continuation marker instead of dropping the whole event. */
+    private static DisplayContentView.Transcript boundCaption(DisplayContentView.Transcript caption){
+        if(caption==null||caption.text()==null)return caption;
+        int max=caption.rolling()?16385:2048;
+        int count=caption.text().codePointCount(0,caption.text().length());
+        if(count<=max)return caption;
+        return new DisplayContentView.Transcript(caption.utteranceId(),caption.revision(),caption.isFinal(),
+                "\u2026"+caption.text().substring(caption.text().offsetByCodePoints(0,count-(max-1))),caption.expiresAt(),caption.rolling());
     }
     private static void require(Channel c,Producer p){if(!Objects.equals(c.producer,p))throw error(FORBIDDEN,"event_owner_required");}
     private static final class Subscriber {long seen,sent;}

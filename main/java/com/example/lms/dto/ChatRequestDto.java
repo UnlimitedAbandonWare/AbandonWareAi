@@ -394,6 +394,23 @@ public class ChatRequestDto {
         @JsonAlias("snapshot_source")
         private String snapshotSource;
 
+        /**
+         * source 키로 묶인 추가 스냅샷 이미지 목록(최대 2장). 비어 있으면 단일
+         * {@link #imageBase64} 경로를 그대로 쓴다. 첫 번째 이미지는 하위호환을 위해
+         * imageBase64/imageMediaType에도 그대로 담긴다.
+         */
+        @JsonProperty("images")
+        private List<ImageAttachment> images;
+
+        /** source 키로 묶인 스냅샷 이미지 한 장 — source는 기존 allowlist(watch|phone|glasses)다. */
+        public record ImageAttachment(String source,String imageBase64,String imageMediaType){
+                public String resolvedMediaType(){
+                        return imageMediaType==null||imageMediaType.isBlank()
+                                ?"image/png"
+                                :imageMediaType.trim().toLowerCase(java.util.Locale.ROOT);
+                }
+        }
+
         @JsonIgnore
         public String resolvedImageMediaType() {
                 return imageMediaType == null || imageMediaType.isBlank()

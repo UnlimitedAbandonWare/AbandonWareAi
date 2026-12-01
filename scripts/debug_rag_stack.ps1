@@ -17,7 +17,7 @@
     status : 0 ready, 3 not-running, 4 degraded (unproven ownership / not ready), 1 diag error
     start  : 0 ready+verbose applied, 5 ready but verbose NOT applied (reused JVM),
              2 blocked (protected/conflict/duplicate), 1 failed
-    restart: same as start; stop phase failure -> 1
+    restart: same as start; launcher verifies before owned replacement
     tail/threads/jfr : 0 ok, 3 not-running, 1 failed
     verify : 0 all executed checks pass (skipped/blocked/not_observed are
              reported as run-state, not passes), 3 not-running,
@@ -40,6 +40,7 @@ param(
     [string]$Loggers = '',
     [string]$Pattern = '',
     [switch]$OpenBrowser,
+    [string[]]$ChangedAssetPath = @(),
     [switch]$WithCompile,
     [switch]$DryRun,
     [switch]$Json,
@@ -65,6 +66,7 @@ $script:DbgHistoryLines = [int]$HistoryLines
 $script:DbgLoggers = [string]$Loggers
 $script:DbgPattern = [string]$Pattern
 $script:DbgOpenBrowser = [bool]$OpenBrowser
+$script:DbgChangedAssetPath = @($ChangedAssetPath | ForEach-Object { $_ -split ',' })
 $script:DbgWithCompile = [bool]$WithCompile
 $script:DbgDryRun = [bool]$DryRun
 $script:DbgJson = [bool]$Json
@@ -195,7 +197,20 @@ function Get-DebugWatchStateAssessment {
         $wpid = 0; [void][int]::TryParse([string]$State.pid, [ref]$wpid)
         if ($wpid -gt 0) { $result.pidAlive = ($null -ne (Get-Process -Id $wpid -ErrorAction SilentlyContinue)) }
         try { $result.port18180Listening = ($null -ne (Get-RagPortOwner -Port 18180)) } catch { }
-        $result.assessment = if (-not $result.pidAlive -or -not $result.port18180Listening) { 'stale_running' } else { 'consistent' }
+        if (-not $result.pidAlive) {
+            # recorded watcher pid is gone: correct the state file once so a dead
+            # watcher stops raising permanent stale_running WARNs.
+            $result.assessment = 'not_running'
+            try {
+                $statePath = Join-Path $script:RagRoot 'var\dev-reload\watch.state.json'
+                if (Test-Path -LiteralPath $statePath -PathType Leaf) {
+                    $raw = [IO.File]::ReadAllText($statePath)
+                    $fixed = [regex]::Replace($raw, '"status"\s*:\s*"running"', '"status":"stopped"', 1)
+                    if ($fixed -ne $raw) { [IO.File]::WriteAllText($statePath, $fixed, [Text.UTF8Encoding]::new($false)) }
+                }
+                $State.status = 'stopped'
+            } catch { }
+        } elseif (-not $result.port18180Listening) { $result.assessment = 'stale_running' } else { $result.assessment = 'consistent' }
     }
     return [pscustomobject]$result
 }
@@ -220,59 +235,127 @@ function Get-DebugWatcherRows {
     }
 }
 
+function Get-DebugRuntimeKey {
+    param($RuntimeRow)
+    if ($null -eq $RuntimeRow) { return '' }
+    try {
+        if ($RuntimeRow.ownership.ok -isnot [bool] -or -not $RuntimeRow.ownership.ok -or
+            -not $RuntimeRow.metaDisplay -or -not $RuntimeRow.manifest.present -or
+            $RuntimeRow.manifest.runtimeRole -cne $RuntimeRow.role -or
+            [int]$RuntimeRow.processId -le 0 -or [int]$RuntimeRow.port -le 0 -or
+            [string]::IsNullOrWhiteSpace([string]$RuntimeRow.manifest.runIdHash)) { return '' }
+        $ticks = [datetime]::Parse([string]$RuntimeRow.creationDate).ToUniversalTime().Ticks
+        return ('{0}|{1}|{2}|{3}|{4}' -f $RuntimeRow.role, $RuntimeRow.processId, $ticks, $RuntimeRow.manifest.runIdHash, $RuntimeRow.port)
+    } catch { return '' }
+}
+
+function Get-DebugAssetBytes {
+    param([int]$Port, [string]$AssetPath)
+    $wc = [Net.WebClient]::new()
+    try { return ,$wc.DownloadData(('http://127.0.0.1:{0}/{1}' -f $Port, $AssetPath)) }
+    finally { $wc.Dispose() }
+}
+
 function Get-DebugFreshness {
-    param([string]$RuntimeCreationUtc, [int]$Port = 0)
-    $roots = @('main\java', 'main\resources', 'app\src\main\java_clean', 'app\src\main\resources') |
-        ForEach-Object { Join-Path $script:RagRoot $_ } | Where-Object { Test-Path -LiteralPath $_ }
-    $newest = $null
-    foreach ($root in $roots) {
-        $candidate = Get-ChildItem -LiteralPath $root -Recurse -File -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending | Select-Object -First 1
-        if ($null -ne $candidate -and ($null -eq $newest -or $candidate.LastWriteTime -gt $newest.LastWriteTime)) { $newest = $candidate }
-    }
+    param([string]$RuntimeCreationUtc, [int]$Port = 0, $RuntimeRow = $null,
+        [string[]]$ChangedAssetPath = @($script:DbgChangedAssetPath))
     $row = [ordered]@{
         newestSource = ''; newestSourceWriteUtc = ''; runtimeCreatedUtc = $RuntimeCreationUtc
-        sourcesNewer = 'not_observed'; servedAsset = [ordered]@{ path = ''; sourceHash = ''; servedHash = ''; match = 'not_observed' }
+        sourcesNewer = 'not_observed'; runtimeSourcesNewer = 'not_observed'; sourceScan = 'complete'
+        servedAsset = [ordered]@{ path = ''; sourceHash = ''; servedHash = ''; match = 'not_observed' }
+        bundle = [ordered]@{ scope = 'declared-static-assets'; expectedCount = @($ChangedAssetPath).Count
+            observedCount = 0; assets = @(); runtimeBefore = ''; runtimeAfter = ''; runtimeStable = $false; status = 'not-requested' }
+    }
+    $created = $null
+    try { if ($RuntimeCreationUtc) { $created = [datetime]::Parse($RuntimeCreationUtc).ToUniversalTime() } } catch { }
+    if ($null -ne $created) { $row.sourcesNewer = 'false'; $row.runtimeSourcesNewer = 'false' }
+    $newest = $null
+    foreach ($relRoot in @('main/java', 'main/resources')) {
+        $root = Join-Path $script:RagRoot $relRoot
+        if (-not (Test-Path -LiteralPath $root -PathType Container)) { $row.sourceScan = 'incomplete'; continue }
+        try {
+            foreach ($file in @(Get-ChildItem -LiteralPath $root -Recurse -File -ErrorAction Stop)) {
+                if ($null -eq $newest -or $file.LastWriteTime -gt $newest.LastWriteTime) { $newest = $file }
+                $rel = (ConvertTo-AwxRelativePath -Root $script:RagRoot -Path $file.FullName).Replace('\', '/')
+                if ($null -ne $created -and $file.LastWriteTime.ToUniversalTime() -gt $created) {
+                    $row.sourcesNewer = 'true-stale-candidate'
+                    if ($rel -notmatch '(?i)^main/resources/static/') { $row.runtimeSourcesNewer = 'true-stale-candidate' }
+                }
+            }
+        } catch { $row.sourceScan = 'incomplete' }
     }
     if ($null -ne $newest) {
         $row.newestSource = ConvertTo-AwxRelativePath -Root $script:RagRoot -Path $newest.FullName
         $row.newestSourceWriteUtc = $newest.LastWriteTime.ToUniversalTime().ToString('o')
-        if (-not [string]::IsNullOrWhiteSpace($RuntimeCreationUtc)) {
-            try {
-                $created = [datetime]::Parse($RuntimeCreationUtc).ToUniversalTime()
-                if ($newest.LastWriteTime.ToUniversalTime() -gt $created) {
-                    $rel = [string]$row.newestSource
-                    $row.sourcesNewer = if ($rel -match '(?i)assist\\|assets\\display\\|application-meta-display') {
-                        'true-stale-candidate'
-                    } else {
-                        'unrelated-source-mtime'
-                    }
-                } else {
-                    $row.sourcesNewer = 'false'
-                }
-            } catch { }
-        }
     }
-    if ($script:DbgRole -eq 'wear' -and $Port -gt 0) {
-        $rel = 'main\resources\static\assets\display\meta\receiver.js'
-        $src = Join-Path $script:RagRoot $rel
-        $row.servedAsset.path = $rel
-        if (Test-Path -LiteralPath $src -PathType Leaf) {
-            try {
-                $row.servedAsset.sourceHash = Get-AwxFileSha256Hex -Path $src
-                $wc = [Net.WebClient]::new()
+    $expectedKey = Get-DebugRuntimeKey -RuntimeRow $RuntimeRow
+    $beforeKey = ''; $afterKey = ''
+    if ($expectedKey -and $Port -gt 0) {
+        $before = @(Get-DebugRuntimes | Where-Object { $_.metaDisplay -and $_.role -ceq $RuntimeRow.role -and [int]$_.port -eq $Port })
+        if ($before.Count -eq 1) { $beforeKey = Get-DebugRuntimeKey -RuntimeRow $before[0] }
+    }
+    $dateMatches = $false
+    try { $dateMatches = ($null -ne $created -and $created.Ticks -eq [datetime]::Parse([string]$RuntimeRow.creationDate).ToUniversalTime().Ticks) } catch { }
+    $canObserve = ($expectedKey -and $beforeKey -ceq $expectedKey -and $dateMatches -and $row.sourceScan -eq 'complete')
+    $staticRoot = [IO.Path]::GetFullPath((Join-Path $script:RagRoot 'main/resources/static'))
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($requested in @($ChangedAssetPath)) {
+        $rel = ([string]$requested).Trim().Replace('\', '/')
+        $asset = [ordered]@{ path = ''; sourceHash = ''; servedHash = ''; match = 'invalid-path' }
+        $valid = ($rel -match '(?i)^main/resources/static/(?:assets|css|js|images|fonts)/[A-Za-z0-9_./-]+\.(?:js|css|html|svg|png|jpe?g|webp|gif|woff2?)$' -and
+            $rel -notmatch '//' -and $rel -notmatch '(^|/)\.' -and $rel -notmatch '(?i)\.(?:bak|backup|old)(?:\.|$)')
+        if ($valid) {
+            $src = [IO.Path]::GetFullPath((Join-Path $script:RagRoot $rel))
+            $valid = $src.StartsWith($staticRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)
+        }
+        if ($valid) {
+            $asset.path = $rel
+            if (-not $seen.Add($src)) { $asset.match = 'duplicate' }
+            elseif (-not $canObserve) { $asset.match = 'not_observed' }
+            elseif (-not (Test-Path -LiteralPath $src -PathType Leaf)) { $asset.match = 'source-missing' }
+            else {
                 try {
-                    $bytes = $wc.DownloadData(('http://127.0.0.1:{0}/assets/display/meta/receiver.js' -f $Port))
-                    $row.servedAsset.servedHash = Get-AwxSha256Hex -Bytes $bytes
-                    $row.servedAsset.match = if ($row.servedAsset.sourceHash -ceq $row.servedAsset.servedHash) { 'match' } else { 'mismatch' }
-                } finally { $wc.Dispose() }
-            } catch {
-                $row.servedAsset.match = 'fetch-failed'
+                    $probe = $src
+                    while ($probe.Length -ge $staticRoot.Length) {
+                        if (((Get-Item -LiteralPath $probe -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'asset-link-unproven' }
+                        if ($probe -ceq $staticRoot) { break }
+                        $probe = [IO.Path]::GetDirectoryName($probe)
+                    }
+                    $asset.sourceHash = Get-AwxFileSha256Hex -Path $src
+                    $asset.match = 'fetch-failed'
+                    [byte[]]$bytes = Get-DebugAssetBytes -Port $Port -AssetPath $rel.Substring('main/resources/static/'.Length)
+                    $asset.servedHash = Get-AwxSha256Hex -Bytes $bytes
+                    $row.bundle.observedCount++
+                    $afterHash = Get-AwxFileSha256Hex -Path $src
+                    $asset.match = if ($afterHash -cne $asset.sourceHash) { 'source-changed' }
+                        elseif ($asset.sourceHash -ceq $asset.servedHash) { 'match' } else { 'mismatch' }
+                } catch {
+                    if (-not $asset.sourceHash) { $asset.match = 'invalid-path' }
+                }
             }
         }
+        $row.bundle.assets += [pscustomobject]$asset
+        if ($rel -ieq 'main/resources/static/assets/display/meta/receiver.js') {
+            $row.servedAsset = [ordered]@{ path = $asset.path; sourceHash = $asset.sourceHash; servedHash = $asset.servedHash; match = $asset.match }
+        }
+    }
+    if ($beforeKey) {
+        $after = @(Get-DebugRuntimes | Where-Object { $_.metaDisplay -and $_.role -ceq $RuntimeRow.role -and [int]$_.port -eq $Port })
+        if ($after.Count -eq 1) { $afterKey = Get-DebugRuntimeKey -RuntimeRow $after[0] }
+    }
+    $row.bundle.runtimeBefore = $beforeKey; $row.bundle.runtimeAfter = $afterKey
+    $row.bundle.runtimeStable = [bool]($expectedKey -and $beforeKey -ceq $expectedKey -and $afterKey -ceq $beforeKey)
+    if ($row.bundle.expectedCount -gt 0) {
+        $row.bundle.status = if (-not $canObserve) { 'not-proven' }
+            elseif (-not $row.bundle.runtimeStable) { 'runtime-changed' }
+            elseif (@($row.bundle.assets | Where-Object { $_.match -eq 'mismatch' }).Count -gt 0) { 'mismatch' }
+            elseif ($row.bundle.observedCount -eq $row.bundle.expectedCount -and
+                @($row.bundle.assets | Where-Object { $_.match -ne 'match' }).Count -eq 0) { 'match' }
+            else { 'incomplete' }
     }
     return [pscustomobject]$row
 }
+
 
 function Get-DebugLogPath {
     param([object]$RuntimeRow)
@@ -286,6 +369,7 @@ function Get-DebugLogPath {
 $script:DebugRetentionPattern = '^(dev|wear)-\d{8}-\d{6}-|^(dev|wear)-tail-|^threads-(dev|wear)-|\.jfr$'
 $script:DebugLogWindowMaxBytes = 8MB
 $script:DebugLogWindowMaxLines = 20000
+$script:DebugTimestampPattern = '^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)(?=\s|$)'
 
 $script:DebugStageMarkers = @{
     wear = @(
@@ -335,7 +419,7 @@ function Test-DebugStageLine {
 
 function Get-DebugLogWindow {
     param([string]$LogPath)
-    $cutoff = (Get-Date).AddMinutes(-$script:DbgLogMinutes)
+    $cutoff = [DateTimeOffset]::Now.AddMinutes(-$script:DbgLogMinutes)
     $buf = New-Object 'System.Collections.Generic.List[string]'
     $fs = $null; $reader = $null
     try {
@@ -356,11 +440,11 @@ function Get-DebugLogWindow {
     }
     $recent = New-Object 'System.Collections.Generic.List[string]'
     foreach ($line in $buf) {
-        $m = [regex]::Match($line, '^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})')
+        $m = [regex]::Match($line, $script:DebugTimestampPattern)
         if ($m.Success) {
-            try {
-                if ([datetime]::Parse($m.Groups[1].Value) -lt $cutoff) { continue }
-            } catch { }
+            $stamp = [DateTimeOffset]::MinValue
+            # Preserve explicit offsets; naive runtime log times remain host-local.
+            if ([DateTimeOffset]::TryParse($m.Groups[1].Value, [ref]$stamp) -and $stamp -lt $cutoff) { continue }
         }
         $recent.Add($line)
     }
@@ -394,7 +478,7 @@ function Get-DebugStageSummary {
         }
         if ($hits.Count -gt 0) {
             $last = [string]$hits[-1]
-            $tm = [regex]::Match($last, '^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+[+-]\d{4})')
+            $tm = [regex]::Match($last, $script:DebugTimestampPattern)
             if ($tm.Success) { $row.lastAt = $tm.Groups[1].Value }
             if ($last -match 'conversate\.cue') {
                 foreach ($key in $script:DebugCueKeys) {
@@ -451,8 +535,8 @@ function Invoke-DebugChildScript {
     # Runs a stack script in a child powershell. Output goes to files (not a
     # live pipeline): a detached runtime inheriting the child's stdout handle
     # would otherwise keep a streaming pipe open forever after the launcher
-    # exits. -Wait only waits on the direct child; captured output is replayed
-    # into console + debug log afterwards.
+    # exits. Wait on the direct child handle, not Start-Process -Wait, which
+    # also waits for descendants. Replay captured output after the child exits.
     param([string]$ScriptPath, [string[]]$ArgList, [hashtable]$EnvSet = @{})
     $base = Join-Path $script:DebugDir ("{0}-{1}-child-{2}" -f $script:DbgRole, $script:RunStamp, [IO.Path]::GetFileNameWithoutExtension($ScriptPath))
     $outFile = "$base.out.log"; $errFile = "$base.err.log"
@@ -462,9 +546,12 @@ function Invoke-DebugChildScript {
         [Environment]::SetEnvironmentVariable($k, [string]$EnvSet[$k])
     }
     try {
-        $argsLine = '-NoLogo -NoProfile -ExecutionPolicy Bypass -File "{0}" {1}' -f $ScriptPath, ($ArgList -join ' ')
-        $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argsLine -NoNewWindow -Wait -PassThru `
+        $argsLine = '-NoLogo -NoProfile -File "{0}" {1}' -f $ScriptPath, ($ArgList -join ' ')
+        $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argsLine -NoNewWindow -PassThru `
             -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+        $null = $p.Handle
+        $p.WaitForExit()
+        $p.Refresh()
         $code = [int]$p.ExitCode
     } finally {
         foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }
@@ -481,12 +568,14 @@ function Invoke-DebugChildScript {
 }
 
 function Get-DebugStartArgs {
-    $argList = @('-MetaDisplay', '-TimeoutSeconds', [string]$script:DbgTimeout)
+    param([switch]$ForceRestart)
+    $argList = @('-MetaDisplay', '-NoGpu', '-TimeoutSeconds', [string]$script:DbgTimeout)
     if ($script:DbgRole -eq 'wear') {
         $argList += '-Wear'
     } else {
         $argList += '-ForceRestart', '-DevWatch'
     }
+    if ($ForceRestart -and $argList -notcontains '-ForceRestart') { $argList += '-ForceRestart' }
     if ($script:DbgOpenBrowser) { $argList += '-OpenBrowser' }
     return $argList
 }
@@ -501,6 +590,7 @@ function Find-DebugRunDir {
 }
 
 function Invoke-DebugStart {
+    param([switch]$ForceRestart)
     $loggers = @(Resolve-DebugLoggers)
     if ($loggers.Count -eq 0) {
         Write-DebugStage 'START' 'FAILED' 'no valid logger spec (use name=LEVEL entries, e.g. -Loggers "com.example.lms.assist=DEBUG")'
@@ -508,7 +598,7 @@ function Invoke-DebugStart {
         return 1
     }
     $stack = Join-Path $PSScriptRoot 'start_rag_stack.ps1'
-    $argList = @(Get-DebugStartArgs)
+    $argList = @(Get-DebugStartArgs -ForceRestart:$ForceRestart)
     $planned = 'start_rag_stack.ps1 ' + ($argList -join ' ')
     if ($script:DbgDryRun) {
         Write-DebugStage 'START' 'DRYRUN' "env AWX_RAG_DEBUG_LOGGERS=$($loggers -join ';')"
@@ -576,25 +666,13 @@ function Invoke-DebugStart {
 }
 
 function Invoke-DebugRestart {
-    $stopScript = Join-Path $PSScriptRoot 'stop_rag_stack.ps1'
-    $stopArgs = @('-MetaDisplay')
-    if ($script:DbgRole -eq 'wear') { $stopArgs += '-Wear' }
-    $planned = 'stop_rag_stack.ps1 ' + ($stopArgs -join ' ')
     if ($script:DbgDryRun) {
-        Write-DebugStage 'RESTART' 'DRYRUN' "would run: $planned"
-        Write-DebugStage 'RESTART' 'DRYRUN' 'then a debug start (see -Action start -DryRun)'
+        Write-DebugStage 'RESTART' 'DRYRUN' 'would delegate one ForceRestart to the launcher; no process started or stopped'
         $script:Report.status = 'dry-run'; $script:Report.ok = $true
         return 0
     }
-    Write-DebugStage 'RESTART' 'RUN' $planned
-    $stopExit = Invoke-DebugChildScript -ScriptPath $stopScript -ArgList $stopArgs
-    if ($stopExit -ne 0) {
-        Write-DebugStage 'RESTART' 'FAILED' "stop phase exit=$stopExit; start phase aborted"
-        $script:Report.status = 'restart-stop-failed'
-        return 1
-    }
-    Write-DebugStage 'RESTART' 'STOPPED' 'stop phase ok; starting with verbose loggers'
-    return (Invoke-DebugStart)
+    # The launcher validates isolated outputs before replacing the owned runtime.
+    return (Invoke-DebugStart -ForceRestart)
 }
 
 function Invoke-DebugStatus {
@@ -608,6 +686,13 @@ function Invoke-DebugStatus {
     if ($target.Count -eq 0) {
         Write-DebugStage 'RUNTIME' 'DOWN' "no $script:DbgRole meta-display runtime running"
         $script:Report.status = 'not-running'
+        # [AWX-WEAR-GUIDE] add-only: a live wear runtime satisfies the same fixed
+        # ports; point the operator at the wear-role verifier instead of letting
+        # exit 3 read as 'server down'. Behavior (status/exit) unchanged.
+        $peerWear = @($runtimes | Where-Object { $_.metaDisplay -and $_.role -eq 'wear' })
+        if ($script:DbgRole -eq 'dev' -and $peerWear.Count -gt 0) {
+            Write-DebugStage 'RUNTIME' 'INFO' ("wear runtime detected pid=" + [int]$peerWear[0].processId + ": verify with Verify-Meta-Display.bat / Debug-Meta-Display.bat -Role wear, not Verify-RAG.bat; exit 3 here means 'no dev runtime', not 'server down'")
+        }
     } else {
         foreach ($rt in $target) {
             $script:Report.runtimes += $rt
@@ -628,7 +713,7 @@ function Invoke-DebugStatus {
         }
         Write-DebugStage 'READINESS' $(if ($readyWeb -eq 'True') { 'OK' } else { 'CHECK' }) "webReady=$readyWeb mgmtHealth=$mgmt"
         $script:Report.readiness = [ordered]@{ webReady = $readyWeb; mgmtHealth = $mgmt }
-        $fresh = Get-DebugFreshness -RuntimeCreationUtc $rt0.creationDate -Port $rt0.port
+        $fresh = Get-DebugFreshness -RuntimeCreationUtc $rt0.creationDate -Port $rt0.port -RuntimeRow $rt0
         $freshLabel = if ($fresh.sourcesNewer -eq 'true-stale-candidate') { 'STALE-CANDIDATE' } elseif ($fresh.sourcesNewer -eq 'unrelated-source-mtime') { 'INFO' } else { 'INFO' }
         $served = ''
         if ($fresh.servedAsset -and $fresh.servedAsset.match -ne 'not_observed') {
@@ -920,6 +1005,15 @@ function Invoke-DebugVerify {
 
     $runtimes = @(Get-DebugRuntimes)
     $target = @($runtimes | Where-Object { $_.metaDisplay -and $_.role -eq $script:DbgRole })
+    if ($script:DbgRole -eq 'dev' -and $target.Count -eq 0) {
+        # dev runtime absent: an active wear runtime owns the same fixed port
+        # 18180, so verify against it instead of failing 'no dev runtime'.
+        $peerWear = @($runtimes | Where-Object { $_.metaDisplay -and $_.role -eq 'wear' })
+        if ($peerWear.Count -gt 0) {
+            $target = $peerWear
+            Write-DebugStage 'VERIFY' 'INFO' "dev runtime absent; verifying active wear runtime on shared port 18180 pid=$([int]$peerWear[0].processId)"
+        }
+    }
     $script:Report.runtimes = @($target)
     $rt0 = if ($target.Count -gt 0) { $target[0] } else { $null }
     $runtimeDown = ($null -eq $rt0)
@@ -1031,23 +1125,28 @@ function Invoke-DebugVerify {
     $checks += [pscustomobject]$cfgRow
     Write-DebugStage 'VERIFY' $(if ($cfgRow.verdict -eq 'pass') { 'OK' } elseif ($cfgRow.verdict -eq 'warn') { 'WARN' } else { 'FAIL' }) "check=config status=$($cfgRow.status) $($cfgRow.detail)"
 
-    $fresh = if ($null -ne $rt0) { Get-DebugFreshness -RuntimeCreationUtc $rt0.creationDate -Port ([int]$rt0.port) } else { $null }
+    $fresh = if ($null -ne $rt0) { Get-DebugFreshness -RuntimeCreationUtc $rt0.creationDate -Port ([int]$rt0.port) -RuntimeRow $rt0 } else { $null }
     $freshRow = New-DebugCheckRow 'freshness'
     $freshRow.status = 'current'
     if ($null -eq $fresh) {
         $freshRow.run = 'not_observed'; $freshRow.status = 'not_observed'; $freshRow.detail = 'no runtime to compare against'
         Set-DebugCheckVerdict $freshRow 'warn'
     } else {
-        $freshRow.evidence = [ordered]@{ newestSource = $fresh.newestSource; newestSourceWriteUtc = $fresh.newestSourceWriteUtc; servedAsset = $fresh.servedAsset.match }
-        $freshRow.detail = "sourcesNewer=$($fresh.sourcesNewer) newest=$($fresh.newestSource)"
-        # mtime evidence only suspects staleness (DevTools restart may already
-        # have applied it); served-asset hash mismatch is the confirmed case.
-        if ($fresh.sourcesNewer -eq 'true-stale-candidate') {
-            Set-DebugCheckVerdict $freshRow 'fail'; $freshRow.status = 'stale-candidate'
-            $freshRow.evidence.reason = 'source_newer_than_process'; $freshRow.evidence.confidence = 'unproven'
-        } elseif ($fresh.servedAsset.match -eq 'mismatch') {
+        $freshRow.evidence = [ordered]@{ newestSource = $fresh.newestSource; newestSourceWriteUtc = $fresh.newestSourceWriteUtc
+            servedAsset = $fresh.servedAsset.match; bundle = $fresh.bundle; runtimeSourcesNewer = $fresh.runtimeSourcesNewer }
+        $freshRow.detail = "sourcesNewer=$($fresh.sourcesNewer) newest=$($fresh.newestSource) bundle=$($fresh.bundle.status)"
+        if ($fresh.bundle.runtimeStable -and ($fresh.servedAsset.match -eq 'mismatch' -or
+            @($fresh.bundle.assets | Where-Object { $_.match -eq 'mismatch' }).Count -gt 0)) {
             Set-DebugCheckVerdict $freshRow 'fail'; $freshRow.status = 'served-asset-mismatch'
             $freshRow.evidence.reason = 'served_hash_differs'; $freshRow.evidence.confidence = 'confirmed'
+        } elseif ($fresh.runtimeSourcesNewer -eq 'true-stale-candidate') {
+            Set-DebugCheckVerdict $freshRow 'fail'; $freshRow.status = 'stale-candidate'
+            $freshRow.evidence.reason = 'runtime_source_newer_than_process'; $freshRow.evidence.confidence = 'unproven'
+        } elseif ($fresh.bundle.status -eq 'match') {
+            $freshRow.status = 'resource-current'
+        } else {
+            Set-DebugCheckVerdict $freshRow 'warn'; $freshRow.status = 'asset-bundle-not-proven'
+            $freshRow.evidence.reason = $fresh.bundle.status; $freshRow.evidence.confidence = 'unproven'
         }
     }
     $checks += [pscustomobject]$freshRow
@@ -1269,8 +1368,8 @@ function Show-DebugHelp {
         '  start    start target with per-launch verbose loggers (process-env -> --logging.level.*'
         '           JVM args). dev mirrors Start-RAG (ForceRestart+DevWatch, no browser unless'
         '           -OpenBrowser); wear mirrors Start-Meta-Display (reuse if already running).'
-        '  restart  role-scoped Close (stop_rag_stack) + debug start. dev -> Close-RAG equivalent,'
-        '           wear -> Close-Meta-Display equivalent. Other roles and shared Ollama stay untouched.'
+        '  restart  one forced debug start; launcher verifies before owned replacement.'
+        '           Other roles and shared Ollama stay untouched.'
         '  tail     recent matching history (default 30, -HistoryLines / -StageContextLines) then bounded'
         '           follow (default 30s, -TailSeconds <=600, -MaxTailLines, optional -Pattern regex).'
         '           Closing the watch never stops the server.'
@@ -1281,7 +1380,9 @@ function Show-DebugHelp {
         '           loopback HTTP probes (home/chat-ui/interview asset/mgmt health + role probe),'
         '           generic exception+config+port-bind classes over the out-log window with'
         '           first/last hit lines, config-file presence, source-vs-runtime freshness,'
-        '           DevWatch state, shared Ollama. Report schema awx.debug.verify.v2:'
+        '           DevWatch state, shared Ollama. -ChangedAssetPath declares public static assets;'
+        '           use an array in PowerShell or one comma-separated value with native -File/BAT.'
+        '           Missing bundle/identity proof is not a freshness pass. Report schema awx.debug.verify.v2:'
         '           checks[].run (executed|skipped|blocked|not_observed) + verdict + Boolean ok,'
         '           failedChecks/warnChecks/notRun/firstFailure/hint, and verdict{tool,scope,'
         '           build,tests,target,fullVerification=false} - tool ran vs target verified vs'
@@ -1334,7 +1435,7 @@ function Invoke-DebugTrail {
     # also call Read-RAG-Debug.bat / scripts\read_rag_debug_trail.ps1 directly.
     $trailScript = Join-Path $PSScriptRoot 'read_rag_debug_trail.ps1'
     if (-not (Test-Path -LiteralPath $trailScript -PathType Leaf)) { Write-DebugStage 'INIT' 'FAILED' 'trail-script-missing'; return 1 }
-    $trailArgs = @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',$trailScript,'-Root',$script:RagRoot)
+    $trailArgs = @('-NoLogo','-NoProfile','-File',$trailScript,'-Root',$script:RagRoot)
     if ($script:DbgJsonStdout) { $trailArgs += '-JsonStdout' }
     # Child stdout is re-emitted via the console so it never lands in this
     # function's return value (which must stay a single int exit code).

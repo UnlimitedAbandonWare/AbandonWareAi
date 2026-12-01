@@ -1,0 +1,12 @@
+{"id":"q01","q":"삼성 갤럭시 Z 폴드7 출시일 스펙","lang":"ko","kind":"product","expected_keywords":["폴드7","출시"],"expected_domains":["samsung.com"]}
+{"id":"q02","q":"서울 오늘 날씨 미세먼지","lang":"ko","kind":"local","expected_keywords":["서울","날씨"],"expected_domains":["weather.go.kr","naver.com"]}
+{"id":"q03","q":"OpenAI GPT-5 release date features","lang":"en","kind":"news","expected_keywords":["gpt-5","release"],"expected_domains":["openai.com"]}
+{"id":"q04","q":"Spring Boot 4.0 release notes","lang":"en","kind":"version","expected_keywords":["spring boot","release"],"expected_domains":["spring.io","github.com"]}
+{"id":"q05","q":"langchain4j 최신 버전 변경점","lang":"ko","kind":"version","expected_keywords":["langchain4j"],"expected_domains":["github.com","docs.langchain4j.dev"]}
+{"id":"q06","q":"부산 해운대 맛집 추천","lang":"ko","kind":"local","expected_keywords":["부산","맛집"],"expected_domains":["naver.com"]}
+{"id":"q07","q":"RTX 5090 가격 스펙 비교","lang":"ko","kind":"product","expected_keywords":["rtx","5090"],"expected_domains":["nvidia.com"]}
+{"id":"q08","q":"Python 3.14 release date PEP","lang":"en","kind":"version","expected_keywords":["python","3.14"],"expected_domains":["python.org","peps.python.org"]}
+{"id":"q09","q":"2026년 코스피 전망 증시","lang":"ko","kind":"news","expected_keywords":["코스피","전망"],"expected_domains":[]}
+{"id":"q10","q":"Meta Ray-Ban Display glasses review","lang":"en","kind":"product","expected_keywords":["ray-ban","display"],"expected_domains":["meta.com","theverge.com"]}
+{"id":"q11","q":"그래들 Gradle 9 새 기능","lang":"ko","kind":"tech","expected_keywords":["gradle"],"expected_domains":["gradle.org","docs.gradle.org"]}
+{"id":"q12","q":"gradle daemon out of memory heap space fix","lang":"en","kind":"tech","expected_keywords":["gradle","memory"],"expected_domains":["stackoverflow.com","docs.gradle.org"]}

@@ -1,5 +1,6 @@
 package com.example.lms.service.disambiguation;
 
+import ai.abandonware.nova.orch.aop.LlmRouterAspect;
 import ai.abandonware.nova.orch.failpattern.FailurePatternOrchestrator;
 
 import com.example.lms.infra.resilience.IrregularityProfiler;
@@ -23,6 +24,8 @@ import com.example.lms.prompt.DisambiguationPromptBuilder;
 import com.example.lms.trace.SafeRedactor;
 import com.example.lms.transform.QueryTransformerSubQueryFallback;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.langchain4j.data.message.UserMessage;
+import dev.langchain4j.model.chat.ChatModel;
 import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -71,6 +74,27 @@ public class QueryDisambiguationService {
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private DebugEventStore debugEventStore;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private LlmRouterAspect llmRouterAspect;
+
+    @Value("${nova.orch.disambiguation.api-first.enabled:true}")
+    private boolean disambigApiFirstEnabled;
+
+    @Value("${nova.orch.disambiguation.api-first.route:api3}")
+    private String disambigApiRoute;
+
+    @Value("${nova.orch.disambiguation.api-first.timeout-ms:2500}")
+    private int disambigApiTimeoutMs;
+
+    @Value("${nova.orch.disambiguation.api-first.max-tokens:256}")
+    private int disambigApiMaxTokens;
+
+    @Value("${nova.orch.disambiguation.seed-short-skip.enabled:true}")
+    private boolean disambigSeedShortSkipEnabled;
+
+    @Value("${nova.orch.disambiguation.seed-short-skip.max-chars:40}")
+    private int disambigSeedShortSkipMaxChars;
 
     @Value("${nova.orch.enabled:true}")
     private boolean novaOrchEnabled;
@@ -136,6 +160,14 @@ public class QueryDisambiguationService {
         } catch (Exception e) {
             log.debug("[Disambig] DomainTermDictionary lookup failed. errorHash={} errorLength={}",
                     SafeRedactor.hashValue(messageOf(e)), messageLength(e));
+        }
+
+        // Cheap skip: a short query already resolved by a protected-term seed is
+        // unambiguous - return the deterministic seed instead of paying an LLM hop.
+        if (disambigSeedShortSkipEnabled && seed != null
+                && query.trim().length() <= disambigSeedShortSkipMaxChars) {
+            traceDisambiguationSkip("seed_short", query);
+            return seed;
         }
 
         // Query hygiene: definitional/meaning questions should not pay an extra LLM round-trip.
@@ -348,9 +380,7 @@ public class QueryDisambiguationService {
         try {
             // 단계별 key로 breaker 상태를 공유해야 aux-down 신호가 오케스트레이션까지 전파된다.
             modelStarted = System.nanoTime();
-            String raw = permit == null
-                    ? llmClient.complete(queryDisambiguationPrompt)
-                    : llmClient.completeWithPermit(permit, "disambiguation", queryDisambiguationPrompt);
+            String raw = callDisambiguationModel(queryDisambiguationPrompt, permit, queryHash);
             modelResponseReceived = true;
             if (raw == null || raw.isBlank()) {
                 if (permit != null) {
@@ -587,6 +617,53 @@ public class QueryDisambiguationService {
         } catch (RuntimeException ex) {
             traceSuppressed("diagnosticSkip.trace", ex);
         }
+    }
+
+    /**
+     * API-first lane for the disambiguation LLM call: one bounded registered cloud
+     * route via {@link LlmRouterAspect#apiAttempt} (never enters local/auto
+     * fallback), then the local fast lane as the last resort. A blank API reply is
+     * terminal (handled by the existing blank path); only failures degrade local.
+     */
+    private String callDisambiguationModel(String prompt, NightmareBreaker.CallPermit permit, String queryHash) {
+        if (disambigApiFirstEnabled && llmRouterAspect != null) {
+            String key = disambigApiRoute == null ? "" : disambigApiRoute.trim();
+            if (key.startsWith("llmrouter.")) {
+                key = key.substring("llmrouter.".length());
+            }
+            if (!key.isEmpty()) {
+                long apiStarted = System.nanoTime();
+                try {
+                    ChatModel apiModel = llmRouterAspect.apiAttempt(key, disambigApiTimeoutMs, disambigApiMaxTokens);
+                    var res = apiModel == null ? null : apiModel.chat(List.of(UserMessage.from(prompt)));
+                    String out = res == null || res.aiMessage() == null || res.aiMessage().text() == null
+                            ? "" : res.aiMessage().text();
+                    try {
+                        TraceStore.put("disambig.apiLane.used", true);
+                        TraceStore.put("disambig.apiLane.route", SafeRedactor.traceLabelOrFallback(key, "api"));
+                        TraceStore.put("disambig.apiLane.latencyMs", Math.max(0L, (System.nanoTime() - apiStarted) / 1_000_000L));
+                        TraceStore.put("disambig.apiLane.blank", out.isBlank());
+                    } catch (RuntimeException traceFailure) {
+                        traceSuppressed("apiLane.trace", traceFailure);
+                    }
+                    return out;
+                } catch (RuntimeException apiFailure) {
+                    try {
+                        TraceStore.put("disambig.apiLane.failed", true);
+                        TraceStore.put("disambig.apiLane.route", SafeRedactor.traceLabelOrFallback(key, "api"));
+                        TraceStore.put("disambig.apiLane.errorType", apiFailure.getClass().getSimpleName());
+                        TraceStore.put("disambig.apiLane.latencyMs", Math.max(0L, (System.nanoTime() - apiStarted) / 1_000_000L));
+                    } catch (RuntimeException traceFailure) {
+                        traceSuppressed("apiLane.failTrace", traceFailure);
+                    }
+                    log.debug("[Disambig] api lane unavailable; falling back to local fast lane. queryHash={} errorType={}",
+                            queryHash, apiFailure.getClass().getSimpleName());
+                }
+            }
+        }
+        return permit == null
+                ? llmClient.complete(prompt)
+                : llmClient.completeWithPermit(permit, "disambiguation", prompt);
     }
 
 	private DisambiguationResult fallback(String query) {

@@ -5,6 +5,8 @@
 **작성자:** Cline (검토용)
 **목적:** RAG 웹 검색 경로를 "Brave free → Brave base → (Tavily → SerpAPI) → Naver" 순서로 정합화한다. 검색 **프로바이더 조합(orchestration)** 위주로 수정하며, 개별 프로바이더의 내부 HTTP/파싱 로직은 건드리지 않는다.
 
+> **현재값 주석 (2026-10-18):** 이 지시서의 "월 2,000 / 기본 2000"은 작성 당시 기록이다. 현재 런타임 cap은 `gpt-search.brave.monthly-quota` = **950** (`main/resources/application.yml:392`, 공식 무료 $5 ≈ 1,000회 아래 안전 여유), 정본 `docs/volatile-knobs.md:45`, 설명 `docs/provider-limits/brave-search-limits.md`.
+
 관련 SSOT:
 - `docs/codex/BRAVE_FREE_TO_BASE_ROUTING_DIRECTIVE.md` — Brave free/base 이중 키 계약
 - `configs/api-routing.yaml` — 머신 리더블 라우팅 표 (`routes.search` 절)

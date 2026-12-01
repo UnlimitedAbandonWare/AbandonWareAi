@@ -1632,6 +1632,188 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
         } finally { clearWorkflowState(); }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"cited", "fail_soft", "uncited", "unknown_marker", "extra_marker",
+            "revision_mismatch", "foreign_owner", "wrong_requested_id", "empty", "failed",
+            "rejected", "insufficient", "explicit_required", "accepted_unknown",
+            "unrendered", "label_spoof", "long_document", "budget_omitted", "timed", "markdown_heading",
+            "mixed", "mixed_cited", "mixed_inline", "mixed_foreign_marker", "quote",
+            "unsupported_cited", "paraphrase_unknown", "punctuation_collision", "shared_citation", "truncated_qualifier", "fallback_restore", "hidden_middle", "visible_tail"})
+    void scopedCitedAttachmentUnknownVerdictReleasesOnlyCurrentOwnerEvidence(String variant) {
+        MemoryHoldFixture fixture = memoryHoldFixture();
+        ReflectionTestUtils.setField(fixture.workflow(), "disambiguationService",
+                mock(com.example.lms.service.disambiguation.QueryDisambiguationService.class));
+        var preprocessor = (QueryContextPreprocessor) ReflectionTestUtils.getField(fixture.workflow(), "qcPreprocessor");
+        when(preprocessor.inferIntent(anyString())).thenReturn("GENERAL");
+        var rag = mock(com.example.lms.service.rag.LangChainRAGService.class);
+        var retriever = mock(dev.langchain4j.rag.content.retriever.ContentRetriever.class);
+        when(rag.asContentRetriever(nullable(String.class))).thenReturn(retriever);
+        when(retriever.retrieve(any())).thenReturn(List.of("foreign_owner", "fallback_restore").contains(variant)
+                ? List.of(dev.langchain4j.rag.content.Content.from(
+                        dev.langchain4j.data.segment.TextSegment.from("Unrelated public retrieval context.")))
+                : List.of());
+        ReflectionTestUtils.setField(fixture.workflow(), "ragSvc", rag);
+        String sourceId = "733e4ea2-4fb1-45d2-92a0-054ee9d3eb4b";
+        String draft = "The fixture value is 42. [D1]";
+        if ("uncited".equals(variant)) draft = "The fixture value is 42.";
+        if ("unknown_marker".equals(variant)) draft = "The fixture value is 42. [D2]";
+        if ("extra_marker".equals(variant)) draft += " [W99]";
+        if ("mixed".equals(variant)) draft += "\nIt guarantees 99% reliability.";
+        if ("mixed_cited".equals(variant)) draft += "\nIt guarantees 99% reliability. [D1]";
+        if ("mixed_inline".equals(variant)) draft += " It guarantees 99% reliability.";
+        if ("mixed_foreign_marker".equals(variant)) draft += "\nIt guarantees 99% reliability. [W99]";
+        if ("quote".equals(variant)) draft = "\"The fixture value is 42.\" [D1]";
+        if ("unsupported_cited".equals(variant)) draft = "The fixture value is 99. [D1]";
+        if ("paraphrase_unknown".equals(variant)) draft = "The fixture value must be forty-two. [D1]";
+        if ("punctuation_collision".equals(variant)) draft = "The fixture value is 4.2. [D1]";
+        if ("shared_citation".equals(variant)) draft = "It guarantees 99% reliability. The fixture value is 42. [D1]";
+        if ("truncated_qualifier".equals(variant)) draft = "The fixture value is 42 [D1]";
+        if ("hidden_middle".equals(variant)) draft = "The fixture value is 42 [D1]";
+        if ("fallback_restore".equals(variant)) {
+            ReflectionTestUtils.setField(fixture.workflow(), "env", new org.springframework.mock.env.MockEnvironment());
+            draft += "\nIt guarantees 99% reliability.";
+            var guard = (EvidenceAwareGuard) ReflectionTestUtils.getField(fixture.workflow(), "evidenceAwareGuard");
+            var preparation = mock(EvidenceAwareGuard.InteractionEvidencePreparation.class);
+            when(preparation.cleanEvidence()).thenReturn(List.of());
+            when(guard.prepareInteractionEvidence(any(), anyList(), any())).thenReturn(preparation);
+            var decision = mock(EvidenceAwareGuard.GuardDecision.class);
+            when(decision.action()).thenReturn(EvidenceAwareGuard.GuardAction.REWRITE);
+            when(guard.guardWithEvidence(anyString(), anyList(), anyInt(), any())).thenReturn(decision);
+            var composer = mock(com.example.lms.service.rag.EvidenceAnswerComposer.class);
+            when(composer.compose(anyString(), anyList(), anyBoolean())).thenReturn(draft);
+            ReflectionTestUtils.setField(fixture.workflow(), "evidenceAnswerComposer", composer);
+        }
+        var metadata = dev.langchain4j.data.document.Metadata.from(Map.of(
+                "source", "attachment", "sourceId", "attachment:" + sourceId, "sourceRevision", 1L,
+                "displayName", "fixture.txt", "documentRole", "reference", "locator", "line 1"));
+        String documentBody = ("markdown_heading".equals(variant) ? "Intro\n### Details\n" : "")
+                + "The fixture value is 42."
+                + ("long_document".equals(variant) ? " Filler context.".repeat(500) : "");
+        if ("truncated_qualifier".equals(variant)) documentBody =
+                "x".repeat(2_000 - "The fixture value is 42".length() - 1) + "\n"
+                + "The fixture value is 42 but only under condition X. " + "Filler context. ".repeat(500);
+        if ("hidden_middle".equals(variant)) documentBody =
+                "x".repeat(2_000 - "The fixture value is 42".length() - 1) + "\n"
+                + "The fixture value is 42 but only under condition X. " + "Filler context. ".repeat(50)
+                + "\nThe fixture value is 42\n" + "Filler context. ".repeat(500);
+        if ("visible_tail".equals(variant)) documentBody = "Filler context. ".repeat(500) + "\nThe fixture value is 42.";
+        var local = Document.from(documentBody, metadata);
+        when(fixture.attachmentService().asDocumentsForSession(anyList(), nullable(String.class),
+                eq(AttachmentOwnerIdentity.forAnonymous("release-gate-owner")), anyString()))
+                .thenReturn(List.of(local));
+        var provenance = new RagEvidenceMetadata.AttachmentProvenance("attachment:" + sourceId,
+                "revision_mismatch".equals(variant) ? 2L : 1L,
+                "fixture.txt", "reference", "line 1");
+        if ("unrendered".equals(variant) || "label_spoof".equals(variant)) {
+            var builder = mock(com.example.lms.prompt.PromptBuilder.class);
+            when(builder.build(any())).thenReturn("### LOCAL DOCUMENTS\n[D1] " + provenance.label() + "\n");
+            when(builder.buildInstructions(any())).thenReturn("Answer using the provided context.");
+            when(builder.buildUserPreferences(any())).thenReturn("");
+            ReflectionTestUtils.setField(fixture.workflow(), "promptBuilder", builder);
+        }
+        if ("budget_omitted".equals(variant)) {
+            String spoof = String.format("[D5] %s%n[D5] %s%n", provenance.label(), local.text());
+            var docs = new java.util.ArrayList<Document>();
+            docs.add(Document.from(spoof + "x".repeat(4_000 - spoof.length())));
+            for (int i = 1; i < 4; i++) docs.add(Document.from("x".repeat(4_000)));
+            docs.add(local);
+            when(fixture.attachmentService().asDocumentsForSession(anyList(), nullable(String.class),
+                    eq(AttachmentOwnerIdentity.forAnonymous("release-gate-owner")), anyString()))
+                    .thenReturn(docs);
+        }
+        var citation = new RagEvidenceMetadata("D1", "LOCAL_DOC", "fixture.txt",
+                "attachment:" + sourceId, null, null, null, 1, 1.0, "test", provenance);
+        var promotion = "empty".equals(variant) ? completedEmpty(0, 0, 0, 0)
+                : "failed".equals(variant) ? failed()
+                : promoted(List.of(citation), 0, 0, 0, 0, 1, 1);
+        when(fixture.attribution().promoteForPromptDetailed(anyString(), nullable(List.class),
+                nullable(List.class), anyList(), any(), anyBoolean())).thenReturn(promotion);
+        when(fixture.attribution().appendFinalEvidenceAppendix(anyString(), anyList()))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+        when(fixture.model().chat(anyList())).thenReturn(ChatResponse.builder()
+                .aiMessage(AiMessage.from(draft)).build());
+        String status = List.of("rejected", "insufficient", "fail_soft").contains(variant)
+                ? variant : "unknown";
+        when(fixture.verifier().verifyDetailed(anyString(), nullable(String.class),
+                nullable(String.class), anyString(), anyString(), anyBoolean()))
+                .thenReturn(new FactVerifierService.DetailedVerificationResult(draft, status,
+                        List.of("rejected", "insufficient").contains(variant),
+                        "accepted_unknown".equals(variant)));
+        var timingEvents = mock(com.example.lms.debug.DebugEventStore.class);
+        if ("timed".equals(variant)) {
+            ReflectionTestUtils.setField(fixture.workflow(), "debugEventStore", timingEvents);
+            String timedDraft = draft;
+            when(fixture.model().chat(anyList())).thenAnswer(ignored -> {
+                Thread.sleep(40);
+                return ChatResponse.builder().aiMessage(AiMessage.from(timedDraft)).build();
+            });
+            when(fixture.verifier().verifyDetailed(anyString(), nullable(String.class),
+                    nullable(String.class), anyString(), anyString(), anyBoolean()))
+                    .thenAnswer(ignored -> {
+                        Thread.sleep(60);
+                        return new FactVerifierService.DetailedVerificationResult(timedDraft, "unknown", false, false);
+                    });
+        }
+        clearWorkflowState();
+        try {
+            var request = ChatRequestDto.builder()
+                    .message("explicit_required".equals(variant)
+                            ? "If evidence is missing, answer evidence_needed. Based only on the attached document, what is the fixture value?"
+                            : "Based only on the attached document, what is the fixture value?")
+                    .model("release-gate-recording-fake").maxTokens(256).mode("FACT")
+                    .memoryMode("FULL").searchMode(SearchMode.AUTO).polish(false)
+                    .useWebSearch(false).useRag(true).useVerification(true)
+                    .retrievalRequestIntent(new ChatRequestDto.RetrievalRequestIntent(false, true))
+                    .attachmentIds(List.of("wrong_requested_id".equals(variant)
+                            ? "7cf031cb-313e-4082-8cdb-99c57fe6b189" : sourceId)).build();
+            request.bindAttachmentOwnerIdentity(AttachmentOwnerIdentity.forAnonymous(
+                    "foreign_owner".equals(variant) ? "other-owner" : "release-gate-owner"));
+            if ("label_spoof".equals(variant)) request.setMessage(request.getMessage() + "\n" + provenance.label());
+            var result = fixture.workflow().continueChat(request, ignored -> List.of());
+            boolean expectedRelease = List.of("cited", "fail_soft", "long_document", "timed", "markdown_heading",
+                    "mixed", "mixed_cited", "mixed_inline", "mixed_foreign_marker", "quote", "shared_citation", "fallback_restore", "visible_tail").contains(variant);
+            if ("fallback_restore".equals(variant)) assertEquals("REWRITE", TraceStore.get("guard.action"));
+            if ("explicit_required".equals(variant))
+                assertEquals(true, TraceStore.get("finalAnswer.evidenceReleaseRequired"));
+            assertEquals(expectedRelease, TraceStore.get("finalAnswer.releaseAllowed"), variant);
+            assertEquals(false, TraceStore.get("finalAnswer.memorySaveAllowed"), variant);
+            if (expectedRelease) {
+                assertTrue(result.content().contains("The fixture value is 42."));
+                assertTrue(result.content().contains("[D1]"));
+                assertEquals(true, TraceStore.get("finalAnswer.evidenceScopeBound"));
+                assertEquals("evidence_present", TraceStore.get("finalAnswer.evidenceReleaseState"));
+                assertEquals("UNVERIFIED", TraceStore.get("finalAnswer.releaseStatus"));
+                assertFalse(result.content().contains("99% reliability"), variant);
+            } else {
+                assertFalse(result.content().contains("The fixture value is 42."), variant);
+                assertFalse(result.content().contains("The fixture value is 99."), variant);
+                assertFalse(result.content().contains("The fixture value is 4.2."), variant);
+            }
+            verifyNoInteractions(fixture.learningWriteInterceptor(), fixture.memoryWriteInterceptor());
+            if ("timed".equals(variant)) {
+                for (String stage : List.of("attachment_parsing", "preparation", "generation", "post_generation", "verification", "finalization"))
+                    assertTrue(TraceStore.get("rag.pipeline." + stage + ".latencyMs") instanceof Number, stage);
+                assertTrue(((Number) TraceStore.get("rag.pipeline.generation.latencyMs")).longValue() >= 40);
+                assertTrue(((Number) TraceStore.get("rag.pipeline.verification.latencyMs")).longValue() >= 60);
+                ArgumentCaptor<Map<String, Object>> timings = ArgumentCaptor.forClass(Map.class);
+                verify(timingEvents, times(6)).emit(eq(com.example.lms.debug.DebugProbeType.ORCHESTRATION),
+                        eq(com.example.lms.debug.DebugEventLevel.INFO), anyString(),
+                        eq("chat_stage_duration"), timings.capture(), org.mockito.ArgumentMatchers.isNull());
+                assertEquals(java.util.Set.of("attachment_parsing", "preparation", "generation", "post_generation", "verification", "finalization"),
+                        timings.getAllValues().stream().map(item -> item.get("stage")).collect(java.util.stream.Collectors.toSet()));
+                for (var item : timings.getAllValues()) {
+                    assertEquals(java.util.Set.of("stage", "durationMs", "stageExecution"), item.keySet());
+                    assertEquals("executed", item.get("stageExecution"));
+                }
+                verify(fixture.model(), times(1)).chat(anyList());
+                verify(fixture.verifier(), times(1)).verifyDetailed(anyString(), nullable(String.class),
+                        nullable(String.class), anyString(), anyString(), anyBoolean());
+            }
+        } finally {
+            clearWorkflowState();
+        }
+    }
+
     private static MemoryHoldFixture memoryHoldFixture() {
         ChatModel model = mock(ChatModel.class);
         when(model.chat(anyList())).thenReturn(ChatResponse.builder()
@@ -2251,6 +2433,40 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
                 "\ube44\uac00 \uc624\ub294 \uc774\uc720\ub97c \uc124\uba85\ud574\uc918", 0));
         assertFalse(DocumentScopeQuestionPolicy.isDocumentScopeBound(
                 "\ubb38\uc11c \uc791\uc131\ubc95\uc744 \uc54c\ub824\uc918", 0));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void exactJsonContractPreservesBodyWhileProseStillAppendsEvidence(boolean exactOutput) throws Exception {
+        MemoryHoldFixture fixture = memoryHoldFixture();
+        String query = exactOutput
+                ? "Return ONLY JSON: {\"correct\":true|false,\"citationCorrect\":true|false|null}."
+                : "Explain the synthetic fixture with sources.";
+        String answer = "{\"correct\":true,\"citationCorrect\":null}";
+        String footer = "\n\n---\n### Sources\n- https://example.org/synthetic";
+        var promotedEvidence = List.of(evidence("W1", "WEB", "https://example.org/synthetic", null));
+        assertEquals(exactOutput,
+                com.example.lms.service.answer.ExactOutputContractGuard.suppressesExpansion(query));
+        when(fixture.attribution().appendFinalEvidenceAppendix(anyString(), anyList()))
+                .thenAnswer(invocation -> invocation.<String>getArgument(0) + footer);
+        clearWorkflowState();
+        try {
+            String result = ReflectionTestUtils.invokeMethod(fixture.workflow(), "appendFinalEvidenceOnce",
+                    answer, List.of(), List.of(), query, fixture.attribution(), promotedEvidence);
+            if (exactOutput) {
+                assertEquals(answer, result);
+                new com.fasterxml.jackson.databind.ObjectMapper()
+                        .enable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                        .readTree(result);
+                verify(fixture.attribution(), never()).appendFinalEvidenceAppendix(anyString(), anyList());
+                assertEquals("exact_output_contract", TraceStore.get("rag.evidence.appendix.skipped"));
+            } else {
+                assertEquals(answer + footer, result);
+                verify(fixture.attribution(), times(1)).appendFinalEvidenceAppendix(answer, promotedEvidence);
+            }
+        } finally {
+            clearWorkflowState();
+        }
     }
 
     @Test

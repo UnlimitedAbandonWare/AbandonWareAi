@@ -1,6 +1,6 @@
 ---
 name: demo1-agy-report-review
-description: "demo-1 에이전트 보고서·진행 로그·포커스 테스트 로그의 주장과 Acceptance 근거를 비교해 판정 및 남은 검증을 작성할 때. 직접 구현·검사 실행·관찰하지 않은 검사 PASS 판정에는 쓰지 않음."
+description: "에이전트 보고서·로그 주장과 Acceptance 근거 비교 판정·남은 검증 작성. 보고서 판정"
 ---
 
 # demo1 agy 보고서 판정 / 재개 문장

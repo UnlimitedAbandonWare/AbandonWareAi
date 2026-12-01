@@ -1,3 +1,4 @@
+<!-- 진입 요약은 docs/agents-rules/DEMO1-ENTRY-CARD.md (2026-10-18 add-only pointer) -->
 <!-- moved-from: AGENTS.md L344-L353 sha256=05204838ed48279ac5f8fefd88023ea6289608fc66d7df98960978214cf27710 movedAt=2026-10-04T02:47:32.936911+00:00 -->
 <!-- BEGIN DEMO1-GIT-LOCAL-FIRST -->
 ## Local Source First; Conditional Local Git (this canonical root only)

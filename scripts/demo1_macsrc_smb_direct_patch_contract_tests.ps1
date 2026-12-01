@@ -3,6 +3,18 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+# --- wave13 candidate (not part of production script) ---
+# WHY: original Invoke-Guard spawns `powershell -File` per call (~30 procs/run).
+# Candidate: one fresh runspace + [powershell]::Create() pipeline per call.
+#  - `exit` inside the &-invoked guard ends that invocation only; the wrapper
+#    pipeline survives (verified), and `exit N` writes the runspace-scoped
+#    $LASTEXITCODE, read back via SessionStateProxy (verified 0/2/6 round-trip).
+#    The guard's single emitter always calls exit, so the value is never stale.
+#  - flat `-Name value` list -> hashtable splat; bare `-Switch` -> Present.
+#  - stdout objects are joined; other streams appended to mimic `2>&1` for the
+#    JSON parse (interleave order differs, but the guard emits a single JSON row).
+
 $script:Pass = 0
 $script:Fail = 0
 
@@ -47,14 +59,52 @@ function Get-CanonicalPath {
 
 function Invoke-Guard {
     param([string[]]$Arguments)
-    $all = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $tool) + $Arguments
     $previousPreference = $ErrorActionPreference
+    $previousPolicyEnv = $env:PSExecutionPolicyPreference
     $ErrorActionPreference = "Continue"
+    $env:PSExecutionPolicyPreference = "Bypass"
+    $runspace = [runspacefactory]::CreateRunspace()
+    $ps = $null
+    $exitCode = 0
+    $text = ""
     try {
-        $output = @(& powershell @all 2>&1)
-        $exitCode = $LASTEXITCODE
-    } finally { $ErrorActionPreference = $previousPreference }
-    $text = $output -join "`n"
+        $runspace.Open()
+        $ps = [powershell]::Create()
+        $ps.Runspace = $runspace
+        $named = [ordered]@{}
+        for ($i = 0; $i -lt $Arguments.Count; $i++) {
+            $arg = $Arguments[$i]
+            if (-not $arg.StartsWith("-")) { continue }
+            if (($i + 1) -lt $Arguments.Count -and -not $Arguments[$i + 1].StartsWith("-")) {
+                $named[$arg.TrimStart("-")] = $Arguments[$i + 1]; $i++
+            } else {
+                $named[$arg.TrimStart("-")] = [System.Management.Automation.SwitchParameter]::Present
+            }
+        }
+        $null = $ps.AddScript('param([string]$toolPath, [System.Collections.IDictionary]$toolArgs) & $toolPath @toolArgs').AddArgument($tool).AddArgument($named)
+        $stdout = $null
+        try { $stdout = @($ps.Invoke()) } catch { $exitCode = 1; $text = [string]$_ }
+        if ($null -ne $stdout) {
+            $parts = New-Object System.Collections.Generic.List[string]
+            foreach ($item in $stdout) { $parts.Add([string]$item) }
+            foreach ($rec in $ps.Streams.Error) { $parts.Add([string]$rec) }
+            foreach ($rec in $ps.Streams.Warning) { $parts.Add([string]$rec) }
+            foreach ($rec in $ps.Streams.Verbose) { $parts.Add([string]$rec) }
+            foreach ($rec in $ps.Streams.Debug) { $parts.Add([string]$rec) }
+            foreach ($rec in $ps.Streams.Information) { $parts.Add([string]$rec) }
+            $text = $parts -join "`n"
+        }
+        $code = $runspace.SessionStateProxy.PSVariable.GetValue("LASTEXITCODE")
+        if ($null -ne $code) { $exitCode = [int]$code }
+    } catch {
+        $exitCode = 1
+        $text = [string]$_
+    } finally {
+        if ($ps) { $ps.Dispose() }
+        $runspace.Dispose()
+        $env:PSExecutionPolicyPreference = $previousPolicyEnv
+        $ErrorActionPreference = $previousPreference
+    }
     $json = $null
     try { $json = $text | ConvertFrom-Json } catch { }
     return [pscustomobject]@{ exitCode = $exitCode; text = $text; json = $json }

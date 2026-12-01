@@ -1,0 +1,18 @@
+{
+  "device": "even-g2",
+  "route": "/g2/",
+  "canonicalPath": "/assets/g2-display/index.html",
+  "entryHtml": "index.html",
+  "modules": ["g2-profile.js", "g2-core.js", "g2-mono-renderer.js", "g2-input-map.js", "g2-boot.js"],
+  "storagePrefix": "awx.g2.",
+  "sessionNamespace": "g2",
+  "syncEndpoint": "/api/chat/sync",
+  "preview": {
+    "host": "127.0.0.1",
+    "port": 18790,
+    "appRoot": "main/resources/static/assets/display/g2",
+    "health": "/__g2_preview_health",
+    "launcher": "candidate-artifacts/g2-launcher-20261103-sol61-8c43-r2/g2_launcher.py"
+  },
+  "note": "G2 웹 심 정적 매핑 (devin-g2d-webseam-261103g2d, STAGE ONLY). 프리뷰 런처는 appRoot=<이 디렉터리>를 '/'에 서빙하고, '/g2/'는 다중 표면 호스트의 계획 마운트 지점이다. Meta 파일·포트·스토리지 키는 참조하지 않는다."
+}

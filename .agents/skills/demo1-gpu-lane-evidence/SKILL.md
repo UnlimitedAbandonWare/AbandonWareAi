@@ -1,10 +1,7 @@
 ---
 name: demo1-gpu-lane-evidence
-description: >-
-  Use for dual-GPU Ollama lane work on DESKTOP-M5NOV6K (RTX 3060 + RTX 3090):
-  routing chat/fast/embed roles to the intended card, proving which GPU
-  actually ran a request, and separating "resident model" from "generating
-  tokens" from "answer held".
+description: "Use for dual-GPU Ollama lane work on DESKTOP-M5NOV6K (3060+3090) · GPU 레인"
+# Use for dual-GPU Ollama lane work on DESKTOP-M5NOV6K (3060+3090).
 ---
 
 # Demo1 GPU Lane Evidence (DESKTOP-M5NOV6K, RTX 3060 + RTX 3090)

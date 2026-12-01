@@ -1,0 +1,262 @@
+{
+  "contractId": "DEMO1-DISPLAY-FIVE-HOUR-20261015-R7",
+  "taskId": "nova-render-flow-audit-20261015",
+  "checkedAtUtc": "2026-10-15T02:31:07.534598+00:00",
+  "status": "SOURCE_VERIFIED_SHARED_WIKI_PENDING",
+  "changedProductFiles": [
+    {
+      "path": "main/resources/static/assets/display/display-focus-flow.js",
+      "sha256": "c86375b09b55a917fc16f07c4197a9929fa83651683c34cfbb8114ede10acdc0",
+      "change": "one event condition plus comment"
+    },
+    {
+      "path": "src/test/js/display-focus-flow.test.cjs",
+      "sha256": "fa96de9a04316bc548479cea8d315c9b2d151ca97d6783d8e4f25301be38518b",
+      "change": "capture painted state and two new regression cases; original 35 tests retained"
+    }
+  ],
+  "greenSourceHashesStillMatch": true,
+  "runs": {
+    "baseline": {
+      "runId": "6290f0a2-4994-4e47-8f2e-5f18423bd999",
+      "exitCode": 0,
+      "receipt": "data/agent-handoff/codex-autonomy/nova-render-flow-audit-20261015/baseline/run.json",
+      "commandLog": "data/agent-handoff/codex-autonomy/nova-render-flow-audit-20261015/baseline/command.log",
+      "nodeLogCounts": {
+        "tests": 35,
+        "pass": 35,
+        "fail": 0,
+        "skipped": 0
+      }
+    },
+    "red": {
+      "runId": "5d20c95a-42e7-4592-91d5-bf7597ddc43e",
+      "exitCode": 1,
+      "receipt": "data/agent-handoff/codex-autonomy/nova-render-flow-audit-20261015/red/run.json",
+      "commandLog": "data/agent-handoff/codex-autonomy/nova-render-flow-audit-20261015/red/command.log",
+      "nodeLogCounts": {
+        "tests": 37,
+        "pass": 35,
+        "fail": 2,
+        "skipped": 0
+      }
+    },
+    "green": {
+      "runId": "09d3ff3d-c6b1-4525-9577-30038d83bbff",
+      "exitCode": 0,
+      "receipt": "data/agent-handoff/codex-autonomy/nova-render-flow-audit-20261015/green/run.json",
+      "commandLog": "data/agent-handoff/codex-autonomy/nova-render-flow-audit-20261015/green/command.log",
+      "nodeLogCounts": {
+        "tests": 37,
+        "pass": 37,
+        "fail": 0,
+        "skipped": 0
+      }
+    },
+    "witness": {
+      "runId": "7857aff6-dae7-4ea4-84b8-cab9ffbedb2e",
+      "exitCode": 0,
+      "receipt": "data/agent-handoff/codex-autonomy/nova-render-flow-audit-20261015/witness/run.json",
+      "commandLog": "data/agent-handoff/codex-autonomy/nova-render-flow-audit-20261015/witness/command.log",
+      "nodeLogCounts": {
+        "tests": null,
+        "pass": null,
+        "fail": null,
+        "skipped": null
+      }
+    },
+    "wiki-lint": {
+      "runId": "c4600f88-711a-4f18-ae58-57b1df42eb6c",
+      "exitCode": 1,
+      "receipt": "data/agent-handoff/codex-autonomy/nova-render-flow-audit-20261015/wiki-lint/run.json",
+      "commandLog": "data/agent-handoff/codex-autonomy/nova-render-flow-audit-20261015/wiki-lint/command.log",
+      "nodeLogCounts": {
+        "tests": null,
+        "pass": null,
+        "fail": null,
+        "skipped": null
+      }
+    }
+  },
+  "syntheticWitness": {
+    "scope": "synthetic fake-RAF product-module control",
+    "frameMs": 20,
+    "viewportLines": 4,
+    "lineCharacters": 2,
+    "cases": [
+      {
+        "baseline": {
+          "source": "data/agent-handoff/codex-autonomy/nova-render-flow-audit-20261015/source-01/before/0.bin",
+          "sha256": "2f1225251d2fef5f4f5649eed93e4b045fd3433b3990c738598c786ca8ac7e1f",
+          "answerComplete": false,
+          "firstVisible": {
+            "name": "first_visible",
+            "atMs": 120,
+            "lines": [
+              "1"
+            ],
+            "offset": 0
+          },
+          "firstUseful": {
+            "name": "first_useful_visible",
+            "atMs": 760,
+            "lines": [
+              "12",
+              "34",
+              "56",
+              "78",
+              "."
+            ],
+            "offset": 0
+          },
+          "presentationDone": null,
+          "firstUsefulInsideViewport": false
+        },
+        "current": {
+          "source": "main/resources/static/assets/display/display-focus-flow.js",
+          "sha256": "c86375b09b55a917fc16f07c4197a9929fa83651683c34cfbb8114ede10acdc0",
+          "answerComplete": false,
+          "firstVisible": {
+            "name": "first_visible",
+            "atMs": 120,
+            "lines": [
+              "1"
+            ],
+            "offset": 0
+          },
+          "firstUseful": {
+            "name": "first_useful_visible",
+            "atMs": 960,
+            "lines": [
+              "34",
+              "56",
+              "78",
+              "."
+            ],
+            "offset": 0
+          },
+          "presentationDone": null,
+          "firstUsefulInsideViewport": true
+        }
+      },
+      {
+        "baseline": {
+          "source": "data/agent-handoff/codex-autonomy/nova-render-flow-audit-20261015/source-01/before/0.bin",
+          "sha256": "2f1225251d2fef5f4f5649eed93e4b045fd3433b3990c738598c786ca8ac7e1f",
+          "answerComplete": true,
+          "firstVisible": {
+            "name": "first_visible",
+            "atMs": 120,
+            "lines": [
+              "1"
+            ],
+            "offset": 0
+          },
+          "firstUseful": {
+            "name": "first_useful_visible",
+            "atMs": 760,
+            "lines": [
+              "12",
+              "34",
+              "56",
+              "78",
+              "."
+            ],
+            "offset": 0
+          },
+          "presentationDone": {
+            "name": "presentation_done",
+            "atMs": 960,
+            "lines": [
+              "34",
+              "56",
+              "78",
+              "."
+            ],
+            "offset": 0
+          },
+          "firstUsefulInsideViewport": false
+        },
+        "current": {
+          "source": "main/resources/static/assets/display/display-focus-flow.js",
+          "sha256": "c86375b09b55a917fc16f07c4197a9929fa83651683c34cfbb8114ede10acdc0",
+          "answerComplete": true,
+          "firstVisible": {
+            "name": "first_visible",
+            "atMs": 120,
+            "lines": [
+              "1"
+            ],
+            "offset": 0
+          },
+          "firstUseful": {
+            "name": "first_useful_visible",
+            "atMs": 960,
+            "lines": [
+              "34",
+              "56",
+              "78",
+              "."
+            ],
+            "offset": 0
+          },
+          "presentationDone": {
+            "name": "presentation_done",
+            "atMs": 960,
+            "lines": [
+              "34",
+              "56",
+              "78",
+              "."
+            ],
+            "offset": 0
+          },
+          "firstUsefulInsideViewport": true
+        }
+      }
+    ],
+    "physicalDevice": "NOT_RUN",
+    "servedBuild": "NOT_RUN",
+    "providerLatencyMs": null,
+    "speedupMs": null
+  },
+  "physicalDevice": "NOT_RUN",
+  "servedBuild": "NOT_RUN",
+  "providerModel": "NOT_RUN",
+  "speedupMs": null,
+  "modelLatencyMs": null,
+  "characterIntervalChanged": false,
+  "historicalLatencyNote": "Parent supplied Oct13 one-sample 12.078s DOM callback interval. Historical reference only; not measured or promoted by R7.",
+  "wikiHandoff": {
+    "ownerThread": "01a13d46-bdb4-71e4-9e49-92e2f04f000b",
+    "path": "docs/wiki/meta-display-nova-focus.md",
+    "lintIssues": 1,
+    "reason": "STALE source hash 2f1225251d2f -> c86375b09b55",
+    "requestSent": true,
+    "updatedByThisLane": false
+  },
+  "directive": {
+    "path": "tools/nova-render-flow-audit-20261015/DIRECTIVE.md",
+    "downloadsPath": "C:\\Users\\nninn\\Downloads\\DEMO1_Display_R7_RenderFlow_20261015.md",
+    "sha256": "d10d3abb98ee17a1351540aaf34122b513e12880be0376dda761cc828b013d74",
+    "downloadHashMatch": true
+  },
+  "safety": {
+    "main18180StartsRestartsOrGeneration": 0,
+    "providerCalls": 0,
+    "newSessions": 0,
+    "gitMutations": 0,
+    "protectedSettingsWrites": 0,
+    "secretValueReads": 0
+  },
+  "communication": {
+    "parentDirectFirstMessage": "thread-not-found; no retry; final platform notification is automatic",
+    "coordinatorOwnershipHandoff": "message accepted by tool"
+  },
+  "earlierWorkflowFindings": [
+    "agent_preflight: off-lane embedding warning and behavior ratchet error; not changed",
+    "awx_device_bus start: resource-operation-rejected; no bypass",
+    "expected RED test checkpoint test-02 rolled back; exact sealed test bytes reapplied in test-03; both final source/test checkpoints verified",
+    "artifact directory lease was not accepted by checkpoint as exact file scope; product lease released and exact artifact-file lease obtained; no write through rejected gate"
+  ]
+}

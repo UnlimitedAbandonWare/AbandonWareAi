@@ -1,10 +1,7 @@
 ---
 name: demo1-chat-session-debug
 description: >-
-  Use when Grok/Devin/Codex/Cline must answer "왜 이 모델/이 경고?" for a chat or
-  Meta Display session: read the durable per-run trace under
-  var/debug/chat-session-traces via scripts/chat_session_debug_export.py and
-  share only the export path
+  Use to answer '왜 이 모델/이 경고?' for a chat or Meta Display session.
 ---
 
 # demo1-chat-session-debug

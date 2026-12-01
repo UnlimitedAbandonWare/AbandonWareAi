@@ -1,6 +1,7 @@
 ---
 name: demo1-output-budget
-description: SSOT for tool-output token budget on demo-1 — bounded reads (rg/line-range/out_peek), JSON-via-file, wait discipline, and patch retry rules that keep Codex sessions from burning millions of tokens on dumped files
+description: "SSOT for tool-output token budget: bounded reads, JSON-via-file, jq-free · 출력 예산"
+# SSOT for tool-output token budget: bounded reads, JSON-via-file, jq-free.
 ---
 
 # demo1 Output Budget (SSOT)
@@ -82,6 +83,7 @@ willpower, bounds the output.
   re-read then apply ONCE) are the strikes themselves, not extra chances.
 - On stop: record the cause in one line in `state.md` or a journal note,
   then hand off or ASK the user — do not keep burning context on the loop.
+  SUPERSEDED(2026-10-11, `docs/agents-rules/DEMO1-NO-QUESTION-AUTO.md`): 반복 실패 정지 후에는 기록+인계가 기본 — 질문은 ASK_ONCE 세트(비가역 삭제·결제·외부 발송·공개 인증)에만 남긴다.
 
 ## Related tools
 

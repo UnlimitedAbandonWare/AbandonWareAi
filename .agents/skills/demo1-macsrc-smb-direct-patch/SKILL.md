@@ -1,6 +1,7 @@
 ---
 name: demo1-macsrc-smb-direct-patch
-description: "PROTO-LIGHT: default skip unless user explicitly names this skill — Use when a Notebook or agent is explicitly authorized to patch application source"
+description: "Use for authorized Notebook Y:\ direct patches (PROTO-LIGHT) · 패치드롭"
+# Use for authorized Notebook Y:\ direct patches (PROTO-LIGHT).
 ---
 
 # Demo1 Y-Drive SMB Direct Patch

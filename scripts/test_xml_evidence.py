@@ -36,7 +36,8 @@ CONFIG_FAIL_PATTERNS = [
     re.compile(r"Could not determine the dependencies", re.I),
     re.compile(r"Script compilation error", re.I),
     re.compile(r"Could not resolve all artifacts for configuration", re.I),
-    re.compile(r"What went wrong:.*(?:plugin|repositories|settings)", re.I | re.S),
+    # Keep multiline reasons, but stop before Try/Exception/footer sections.
+    re.compile(r"What went wrong:(?:(?!\r?\n[ \t]*\*).)*(?:plugin|repositories|settings)", re.I | re.S),
 ]
 COMPILE_FAIL_PATTERNS = [
     re.compile(r"Execution failed for task ':?(?:[\w-]+:)?compile(?:Java|Kotlin|TestJava|TestKotlin)'", re.I),

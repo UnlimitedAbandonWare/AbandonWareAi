@@ -221,10 +221,14 @@ class AgentPortLease:
         import ctypes
         filetime = ctypes_filetime()
         kernel = ctypes.windll.kernel32
-        handle = kernel.OpenProcess(0x1000, False, pid)
+        handle = kernel.OpenProcess(0x1000 | 0x100000, False, pid)
         if not handle:
             return None
         try:
+            # Retained handles keep exited processes queryable. Only a
+            # nonsignaled process (WAIT_TIMEOUT) has an active identity.
+            if kernel.WaitForSingleObject(handle, 0) != 0x102:
+                return None
             created, exited = filetime(), filetime()
             kernel_time, user_time = filetime(), filetime()
             ok = kernel.GetProcessTimes(

@@ -139,7 +139,7 @@ public final class GlmAgentCore {
                             safeObserver.accept(attempt);
                         } catch (RuntimeException ignored) {
                             // Observability cannot alter provider execution.
-                        }
+                        System.getLogger(GlmAgentCore.class.getName()).log(System.Logger.Level.DEBUG,"subagent attempt observer callback failed; provider execution unchanged",ignored);}
                     },
                     providerId -> !activationPolicyEnforced
                             || !GlmActivationStateMachine.GLM_PROVIDER_ID.equals(providerId)

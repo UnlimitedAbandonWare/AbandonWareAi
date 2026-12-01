@@ -15,6 +15,7 @@ import org.springframework.web.servlet.ViewResolver;
 import org.springframework.web.util.HtmlUtils;
 
 import org.jsoup.Jsoup;
+import org.jsoup.nodes.Document;
 import org.jsoup.nodes.Element;
 
 import java.nio.charset.StandardCharsets;
@@ -27,14 +28,19 @@ import java.util.regex.Matcher;
 
 @Configuration
 public class ChatUiViewConfig {
+    @org.springframework.beans.factory.annotation.Value("${nova.guest-demo.enabled:false}")
+    private boolean guestDemoEnabled;
 
     @Bean
     public ViewResolver chatUiResourceViewResolver() {
-        return new ChatUiResourceViewResolver();
+        return new ChatUiResourceViewResolver(guestDemoEnabled);
     }
 
     private static final class ChatUiResourceViewResolver implements ViewResolver, Ordered {
-        private static final View CHAT_UI = new ClasspathHtmlView("templates/chat-ui.html");
+        private final View CHAT_UI;
+        private ChatUiResourceViewResolver(boolean guestDemoEnabled) {
+            CHAT_UI = new ClasspathHtmlView("templates/chat-ui.html", guestDemoEnabled);
+        }
         private static final View SETTINGS = new ClasspathHtmlView("templates/settings.html");
         private static final View LOGIN = new ClasspathHtmlView("templates/login.html");
         private static final View INDEX = new ClasspathHtmlView("templates/index.html");
@@ -69,10 +75,16 @@ public class ChatUiViewConfig {
     private static final class ClasspathHtmlView implements View {
         private final String path;
         private final ClassPathResource resource;
+        private final boolean guestDemoEnabled;
 
         private ClasspathHtmlView(String path) {
+            this(path, false);
+        }
+
+        private ClasspathHtmlView(String path, boolean guestDemoEnabled) {
             this.path = path;
             this.resource = new ClassPathResource(path);
+            this.guestDemoEnabled = guestDemoEnabled;
         }
 
         @Override
@@ -92,7 +104,7 @@ public class ChatUiViewConfig {
             response.setContentType(MediaType.TEXT_HTML_VALUE);
             String html = StreamUtils.copyToString(resource.getInputStream(), StandardCharsets.UTF_8);
             if ("templates/chat-ui.html".equals(path)) {
-                html = renderChatUiHtml(html, model, request);
+                html = renderChatUiHtml(html, model, request, guestDemoEnabled);
             } else if ("templates/login.html".equals(path)) {
                 html = renderLoginHtml(html, model, request);
             } else if ("templates/index.html".equals(path) || "templates/dashboard.html".equals(path)) {
@@ -106,11 +118,13 @@ public class ChatUiViewConfig {
         private static String renderChatUiHtml(
                 String html,
                 Map<String, ?> model,
-                HttpServletRequest request) {
+                HttpServletRequest request,
+                boolean guestDemoEnabled) {
             // This application deliberately uses classpath views (no Thymeleaf runtime).
             // Project the few server-owned values through an HTML parser, not regex conditions.
             var document = Jsoup.parse(html);
             document.outputSettings().prettyPrint(false);
+            if (!guestDemoEnabled) document.select("#nova-guest-banner, script[src='/demo/nova/banner.js']").remove();
             Object requestBudget = model.get("chatRequestBudgetMs");
             if (requestBudget instanceof Number budget && budget.longValue() > 0) {
                 document.select("meta[name=chat-request-budget-ms]")
@@ -130,6 +144,19 @@ public class ChatUiViewConfig {
             if ("compact".equals(surface)) document.select(".conversation-sidebar").remove();
             String selected = currentModel(model);
             document.select("[data-current-model], #modelStatus").forEach(element -> element.text(selected));
+            renderModelSelect(document, model, selected);
+            // No inert template expressions may survive the explicit projection.
+            for (Element element : document.getAllElements()) {
+                for (var attribute : new ArrayList<>(element.attributes().asList())) {
+                    if (attribute.getKey().startsWith("th:") || attribute.getKey().equals("xmlns:th")) {
+                        element.removeAttr(attribute.getKey());
+                    }
+                }
+            }
+            return renderCsrfMeta(document.outerHtml(), model, request);
+        }
+
+        private static void renderModelSelect(Document document, Map<String, ?> model, String selected) {
             Element select = document.getElementById("modelSelect");
             if (select != null) {
                 select.empty();
@@ -140,15 +167,6 @@ public class ChatUiViewConfig {
                     if (id.equals(selected)) option.attr("selected", "");
                 }
             }
-            // No inert template expressions may survive the explicit projection.
-            for (Element element : document.getAllElements()) {
-                for (var attribute : new ArrayList<>(element.attributes().asList())) {
-                    if (attribute.getKey().startsWith("th:") || attribute.getKey().equals("xmlns:th")) {
-                        element.removeAttr(attribute.getKey());
-                    }
-                }
-            }
-            return renderCsrfMeta(document.outerHtml(), model, request);
         }
 
         private static String renderLoginHtml(String html,

@@ -23,7 +23,7 @@ test('late final receipt ticket acknowledges an already visible prefix without r
  assert.equal(f.events.filter(e=>e.name==='first_visible'&&e.detail.renderReceiptTicket==='synthetic-ticket').length,1);
 });
 function fixture(options={}){let now=0,id=0;const pending=new Map(),events=[],paints=[];
- const flow=createFlow({requestFrame(fn){pending.set(++id,fn);return id;},cancelFrame(id){pending.delete(id);},fitsLine:text=>segment(text).units.length<=12,onEvent:(name,detail)=>events.push({name,detail,at:now}),onPaint:value=>paints.push(value),...options});
+ const flow=createFlow({requestFrame(fn){pending.set(++id,fn);return id;},cancelFrame(id){pending.delete(id);},fitsLine:text=>segment(text).units.length<=12,onEvent:(name,detail)=>events.push({name,detail,at:now,paint:paints.at(-1)}),onPaint:value=>paints.push(value),...options});
  return {flow,pending,events,paints,step(ms=80){now+=ms;const calls=[...pending.values()];pending.clear();calls.forEach(fn=>fn(now));},run(ms){for(let t=0;t<ms;t+=20)this.step(20);}};
 }
 test('600 graphemes remain active beyond 20s; completion and fade follow the final glyph',()=>{
@@ -158,4 +158,147 @@ test('a vacated snapshot mid-presentation still resets immediately',()=>{
  assert.equal(f.flow.state().done,false);assert.ok(f.flow.state().index>0);
  f.flow.accept(snapshot('',{stateVersion:2,phase:'LISTENING'}));
  assert.equal(f.flow.state().lines.join(''),'');
+});
+const photoTurn=(turnId,text,extra={})=>({active:true,serverInstanceId:'boot',activationId:'activation',turnId,stateVersion:1,answerVersion:1,answerText:text,renderReceiptTicket:'9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08',...extra});
+test('watch photo turn B replaces turn A mid-presentation inside one activation',()=>{
+ const f=fixture();
+ f.flow.accept(photoTurn('photo-a','사진 첫 답변 절반',{answerComplete:false}));f.run(500);
+ assert.ok(f.flow.state().index>0);
+ assert.equal(f.flow.accept(photoTurn('photo-b','사진 둘째 답변.',{stateVersion:2})),true);
+ assert.equal(f.flow.state().index,0);assert.equal(f.flow.state().lines.join(''),'');
+ f.run(2000);
+ assert.ok(f.flow.state().key.includes('photo-b'));
+ assert.equal(f.flow.state().lines.join(''),'사진 둘째 답변.');
+ const done=f.events.filter(e=>e.name==='presentation_done');
+ assert.equal(done.length,1);assert.equal(done[0].detail.turnId,'photo-b');
+ assert.equal(f.events.filter(e=>e.name==='first_visible').at(-1).detail.turnId,'photo-b');
+});
+test('late poll from a retired photo turn cannot overwrite or re-acknowledge turn B',()=>{
+ const f=fixture();
+ f.flow.accept(photoTurn('photo-a','사진 첫 답변.'));f.run(1200);
+ f.flow.accept(photoTurn('photo-b','사진 둘째 답변.',{stateVersion:2}));f.run(1500);
+ const doneCount=f.events.filter(e=>e.name==='presentation_done').length;
+ const visCount=f.events.filter(e=>e.name==='first_visible').length;
+ assert.equal(f.flow.accept(photoTurn('photo-a','사진 첫 답변.',{stateVersion:3})),false);
+ assert.equal(f.flow.accept(photoTurn('photo-b','사진 둘째 답변.',{stateVersion:1})),false);
+ f.run(1000);
+ assert.equal(f.events.filter(e=>e.name==='presentation_done').length,doneCount);
+ assert.equal(f.events.filter(e=>e.name==='first_visible').length,visCount);
+ assert.ok(f.flow.state().key.includes('photo-b'));
+ assert.equal(f.flow.state().lines.join(''),'사진 둘째 답변.');
+});
+test('a same-turn photo answer regression (lower answerVersion, newer stateVersion) restarts display',()=>{
+ const f=fixture();
+ f.flow.accept(photoTurn('photo-a','사진 첫 답변.'));f.run(1200);
+ f.flow.accept(photoTurn('photo-b','사진 둘째 답변 v2.',{stateVersion:2,answerVersion:2}));f.run(1500);
+ assert.equal(f.flow.accept(photoTurn('photo-b','사진 둘째 답변.',{stateVersion:3,answerVersion:1})),true);
+ assert.equal(f.flow.state().index,0);
+ f.run(1500);
+ assert.equal(f.flow.state().lines.join(''),'사진 둘째 답변.');
+ assert.equal(f.flow.state().key,'boot/activation/photo-b/1');
+ assert.equal(f.events.filter(e=>e.name==='first_visible').length,3);
+});
+test('photo answer render receipts carry the exact 5-field identity once each',()=>{
+ const f=fixture();
+ f.flow.accept(photoTurn('photo-a','사진 답변 본문.'));f.run(2500);
+ for(const name of ['first_visible','presentation_done']){
+  const hits=f.events.filter(e=>e.name===name);assert.equal(hits.length,1);
+  assert.deepEqual(Object.keys(hits[0].detail).sort(),['activationId','answerVersion','mode','renderReceiptTicket','serverInstanceId','turnId']);
+  assert.equal(hits[0].detail.serverInstanceId,'boot');assert.equal(hits[0].detail.activationId,'activation');
+  assert.equal(hits[0].detail.turnId,'photo-a');assert.equal(hits[0].detail.answerVersion,1);
+  assert.equal(hits[0].detail.renderReceiptTicket,'9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08');
+ }
+});
+test('lens retainAfterPresentation holds the photo answer until the session boundary',()=>{
+ const f=fixture({retainAfterPresentation:true});
+ f.flow.accept(photoTurn('photo-a','사진 답변 유지.'));f.run(15000);
+ assert.equal(f.flow.state().done,true);assert.equal(f.flow.state().lines.join(''),'사진 답변 유지.');
+ assert.equal(f.paints.at(-1).opacity,1);assert.equal(f.pending.size,0);
+ assert.equal(f.flow.accept(photoTurn('photo-a','',{answerText:'',stateVersion:2,phase:'LISTENING'})),true);
+ assert.equal(f.flow.state().lines.join(''),'사진 답변 유지.');
+ assert.equal(f.events.filter(e=>e.name==='presentation_done').length,1);
+ f.flow.accept(photoTurn('photo-a','',{answerText:'',stateVersion:3,phase:'LISTENING',active:false}));
+ assert.equal(f.flow.state().lines.join(''),'');assert.equal(f.flow.state().key,'');
+ const g=fixture();g.flow.accept(photoTurn('photo-a','사진 답변 유지.'));g.run(15000);
+ assert.equal(g.paints.at(-1).opacity,0);
+});
+test('a photo answer after server instance change restarts instead of resuming old state',()=>{
+ const f=fixture();
+ f.flow.accept(photoTurn('photo-a','이전 서버 답변 절반입니다',{answerComplete:false}));f.run(400);
+ assert.ok(f.flow.state().index>0);
+ assert.equal(f.flow.accept(photoTurn('photo-a','이전 서버 답변 절반입니다',{serverInstanceId:'boot2',stateVersion:1,answerComplete:false})),true);
+ assert.equal(f.flow.state().index,0);assert.equal(f.flow.state().lines.join(''),'');
+ f.run(1200);
+ const visible=f.events.filter(e=>e.name==='first_visible');
+ assert.equal(visible.length,2);assert.equal(visible[1].detail.serverInstanceId,'boot2');
+ assert.ok(f.flow.state().key.startsWith('boot2/'));
+});
+test('stale same-turn retired answerVersion with newer stateVersion cannot rewind paint or receipts',()=>{
+ const f=fixture();
+ f.flow.accept(photoTurn('t','첫 버전 답변.'));f.run(1200);
+ f.flow.accept(photoTurn('t','둘째 버전 답변입니다.',{stateVersion:2,answerVersion:2}));f.run(1200);
+ const key=f.flow.state().key,lines=f.flow.state().lines.join(''),index=f.flow.state().index,paints=f.paints.length;
+ const visible=f.events.filter(e=>e.name==='first_visible').length,done=f.events.filter(e=>e.name==='presentation_done').length;
+ assert.equal(f.flow.accept(photoTurn('t','첫 버전 답변.',{stateVersion:3,answerVersion:1})),false);
+ assert.equal(f.flow.accept(photoTurn('t','첫 버전 답변.',{stateVersion:4,answerVersion:1})),false);
+ f.run(800);
+ assert.equal(f.flow.state().key,key);assert.equal(f.flow.state().lines.join(''),lines);assert.ok(f.flow.state().index>=index);
+ assert.equal(f.events.filter(e=>e.name==='first_visible').length,visible);assert.equal(f.events.filter(e=>e.name==='presentation_done').length,done);
+ assert.ok(f.paints.slice(paints).every(p=>p.lines.join('')!=='첫 버전 답변.'));
+});
+test('same-server descending stateVersion is rejected without touching the display',()=>{
+ const f=fixture();
+ f.flow.accept(photoTurn('t','버전 다섯 답변.',{stateVersion:5}));f.run(800);
+ const lines=f.flow.state().lines.join('');
+ assert.equal(f.flow.accept(photoTurn('t','버전 다섯 답변.',{stateVersion:4})),false);
+ assert.equal(f.flow.accept(photoTurn('u','다른 턴 답변.',{stateVersion:4})),false);
+ f.run(400);
+ assert.equal(f.flow.state().lines.join(''),lines);
+ assert.ok(f.flow.state().key.startsWith('boot/activation/t/'));
+});
+test('recover-shaped restore accepts only a never-displayed answer identity',()=>{
+ const f=fixture();
+ f.flow.accept(photoTurn('a','이전 턴 답변.'));f.run(1200);
+ f.flow.accept(photoTurn('b','현재 턴 답변.',{stateVersion:2,answerVersion:2}));f.run(1200);
+ assert.equal(f.flow.accept(photoTurn('a','이전 턴 답변.',{stateVersion:3})),false);
+ assert.ok(f.flow.state().key.includes('/b/'));
+ assert.equal(f.flow.accept(photoTurn('c','복구된 미표시 답변.',{stateVersion:4})),true);
+ assert.equal(f.flow.state().index,0);assert.equal(f.flow.state().lines.join(''),'');
+ f.run(1500);
+ assert.equal(f.flow.state().lines.join(''),'복구된 미표시 답변.');
+ assert.ok(f.flow.state().key.startsWith('boot/activation/c/'));
+});
+test('explicit replay re-presents once and subsequent polls keep the version contract',()=>{
+ const f=fixture();
+ f.flow.accept(photoTurn('a','재생 대상 답변.'));f.run(2000);
+ assert.equal(f.events.filter(e=>e.name==='presentation_done').length,1);
+ f.flow.replay();assert.equal(f.flow.state().index,0);f.run(2000);
+ assert.equal(f.events.filter(e=>e.name==='presentation_done').length,2);
+ assert.equal(f.flow.accept(photoTurn('a','재생 대상 답변.',{stateVersion:2})),true);
+ assert.equal(f.events.filter(e=>e.name==='presentation_done').length,2);
+ assert.equal(f.flow.accept(photoTurn('a','재생 대상 답변.',{stateVersion:1})),false);
+ assert.equal(f.flow.accept(photoTurn('b','다음 답변.',{stateVersion:3})),true);f.run(1200);
+ assert.equal(f.flow.state().lines.join(''),'다음 답변.');
+});
+test('a new activation on the same server resets display state like a fresh session',()=>{
+ const f=fixture();
+ f.flow.accept(photoTurn('a','이전 활성화 답변.'));f.run(1200);
+ assert.equal(f.flow.accept(photoTurn('a','새 활성화 첫 답변.',{activationId:'activation2',stateVersion:1})),true);
+ assert.equal(f.flow.state().index,0);assert.equal(f.flow.state().lines.join(''),'');
+ f.run(1500);
+ assert.equal(f.flow.state().lines.join(''),'새 활성화 첫 답변.');
+ assert.ok(f.flow.state().key.startsWith('boot/activation2/'));
+ const visible=f.events.filter(e=>e.name==='first_visible');
+ assert.equal(visible.length,2);assert.equal(visible[1].detail.activationId,'activation2');
+});
+for(const answerComplete of [false,true])test(`first useful receipt waits for the first sentence to scroll into view (complete=${answerComplete})`,()=>{
+ const f=fixture({fitsLine:text=>text.length<=2,settings:{maxVisibleLines:4,autoFadeEnabled:false}});
+ f.flow.accept(snapshot('12345678.',{answerComplete,answerPrefixStable:true}));f.run(760);
+ assert.equal(f.flow.state().index,9);assert.equal(f.flow.state().lines.length,5);
+ assert.equal(f.events.filter(e=>e.name==='first_useful_visible').length,0,'the final punctuation is still below the four-line viewport');
+ assert.equal(f.events.filter(e=>e.name==='first_visible').length,1);
+ f.run(240);
+ const useful=f.events.filter(e=>e.name==='first_useful_visible');assert.equal(useful.length,1);
+ assert.equal(useful[0].paint.lines.length,4);assert.equal(useful[0].paint.lines.at(-1),'.');assert.equal(useful[0].paint.offset,0);
+ assert.equal(f.events.filter(e=>e.name==='presentation_done').length,answerComplete?1:0);
 });

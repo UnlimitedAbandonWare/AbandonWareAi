@@ -1,6 +1,6 @@
 ---
 name: demo1-cross-subsystem-guard
-description: Use when a demo-1 patch touches StrategyConflictResolver, ExecutionPlan, ExtremeZ
+description: "Use when a demo-1 patch touches StrategyConflictResolver, ExecutionPlan, ExtremeZ · 서브시스템 가드"
 ---
 
 # Demo1 Cross Subsystem Guard

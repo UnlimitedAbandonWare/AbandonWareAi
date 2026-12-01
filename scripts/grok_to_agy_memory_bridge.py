@@ -392,7 +392,7 @@ def build_rule_content(sessions, topics, obs, prompts):
         "- **AutoGrade B Assist**: B00 registered; Codex owns B02 search failure repair.",
         "- **Jev Gateway ZDR**: Default OFF; Hobby 403 plan gate handled via offline mock fixtures.",
         "- **ma312in / Adaptive Wait**: ChatWorkflow & timeout layers split; Codex owns product Java; Grok/agy assists via diagnostic probes.",
-        "- **Clean MAX-PUSH Dynamic Rail**: Tools-only dynamic push rail; product Java stays with Codex.",
+        "- **Clean MAX-PUSH Dynamic Rail** (2026-10-11 종료): Tools-only dynamic push rail; product Java stays with Codex.",
         "- **Agent Port Lease**: Dynamic port acquire/release (`demo1-agent-port-lease`).",
         "- **RTX 3090**: Hardware power resolved 2026-09-24. Local Ollama GPU lane is primary.",
         "",

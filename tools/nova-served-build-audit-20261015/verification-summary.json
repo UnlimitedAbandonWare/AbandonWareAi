@@ -1,0 +1,78 @@
+{
+  "checkedAtUtc": "2026-10-15T02:30:31.960168+00:00",
+  "status": "PARTIAL",
+  "evidenceChecks": "PASS",
+  "staticCaptureMatches": 10,
+  "focusedUnitTests": 10,
+  "failures": 0,
+  "sourceCurrent": [
+    {
+      "source": "main/resources/static/assets/display/app.js",
+      "currentSha256": "d342a8f1aa37d65b9e4e798f18562a969c160b340ba9cfad698f2d409ff8da70",
+      "capturedSourceSha256": "d342a8f1aa37d65b9e4e798f18562a969c160b340ba9cfad698f2d409ff8da70",
+      "changedSinceCapture": false
+    },
+    {
+      "source": "main/resources/static/assets/display/meta/receiver.js",
+      "currentSha256": "6998550410f3665df46a55a7d7b79d61ca5356589ede433a554e8f3f98b7df85",
+      "capturedSourceSha256": "6998550410f3665df46a55a7d7b79d61ca5356589ede433a554e8f3f98b7df85",
+      "changedSinceCapture": false
+    },
+    {
+      "source": "main/resources/static/assets/display/display-focus-controls.js",
+      "currentSha256": "6b6342857eb9a8303e1006f95b9c708844b21c81de040d4d58b81a4223db4337",
+      "capturedSourceSha256": "6b6342857eb9a8303e1006f95b9c708844b21c81de040d4d58b81a4223db4337",
+      "changedSinceCapture": false
+    },
+    {
+      "source": "main/resources/static/assets/display/display-focus-flow.js",
+      "currentSha256": "c86375b09b55a917fc16f07c4197a9929fa83651683c34cfbb8114ede10acdc0",
+      "capturedSourceSha256": "2f1225251d2fef5f4f5649eed93e4b045fd3433b3990c738598c786ca8ac7e1f",
+      "changedSinceCapture": true
+    },
+    {
+      "source": "main/resources/static/assets/display/display-input-arbiter.js",
+      "currentSha256": "a4f3aee991d0c28176df6af64ae4f55cd5d0656ebd97b4d040a72a58bfd39710",
+      "capturedSourceSha256": "a4f3aee991d0c28176df6af64ae4f55cd5d0656ebd97b4d040a72a58bfd39710",
+      "changedSinceCapture": false
+    },
+    {
+      "source": "main/resources/static/assets/display/display-conversate.js",
+      "currentSha256": "f6389a1553eda7957815be31dd1acdb48ce54f601c7bcaf7710671f5a855b9df",
+      "capturedSourceSha256": "f6389a1553eda7957815be31dd1acdb48ce54f601c7bcaf7710671f5a855b9df",
+      "changedSinceCapture": false
+    },
+    {
+      "source": "main/resources/static/assets/display/display-snapshot.js",
+      "currentSha256": "448f75914028044d959f1a3ae75299505a1453f7e8553f2c442b0750e9a7c0d4",
+      "capturedSourceSha256": "448f75914028044d959f1a3ae75299505a1453f7e8553f2c442b0750e9a7c0d4",
+      "changedSinceCapture": false
+    },
+    {
+      "source": "main/resources/static/assets/display/display-lens.js",
+      "currentSha256": "4d09d25dcef975374fa271391a20f2ad25f2ef38c76b07d55411893e6a007bb2",
+      "capturedSourceSha256": "4d09d25dcef975374fa271391a20f2ad25f2ef38c76b07d55411893e6a007bb2",
+      "changedSinceCapture": false
+    },
+    {
+      "source": "main/resources/static/assets/display/index.html",
+      "currentSha256": "7f5879d1088cb983aa70e3a29c3cf34bca5068bc265a4a32ec1217f76a5bcf4b",
+      "capturedSourceSha256": "7f5879d1088cb983aa70e3a29c3cf34bca5068bc265a4a32ec1217f76a5bcf4b",
+      "changedSinceCapture": false
+    },
+    {
+      "source": "main/resources/static/assets/display/receiver.html",
+      "currentSha256": "64c64dc2868f0eb5929a366ac28c995f0965f1aa9fcab58f60169753ebe097c1",
+      "capturedSourceSha256": "64c64dc2868f0eb5929a366ac28c995f0965f1aa9fcab58f60169753ebe097c1",
+      "changedSinceCapture": false
+    }
+  ],
+  "runs": {
+    "live-run": "ce95af7b-594f-4aaf-9fe9-e65d9a2fd7b6",
+    "receipt-tests": "21d92d76-3aa6-42b5-a360-2e033653fbbe"
+  },
+  "download": "C:\\Users\\nninn\\Downloads\\DISPLAY_R9_EXECUTION_COMPARISON_20261015_79248ff8.md",
+  "additionalHttpCalls": 0,
+  "productMutations": 0,
+  "notes": "Current drift makes served freshness unproven; initial capture is historical. No new HTTP."
+}

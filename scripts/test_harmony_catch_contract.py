@@ -1,12 +1,28 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from dataclasses import asdict
 from pathlib import Path
+
+# [WHY 2026-10-25] `python -B -m unittest scripts.<name>` from the repo root
+# [WHY 2026-10-25] loads this file as a namespace-package member, so scripts/
+# [WHY 2026-10-25] never lands on sys.path; insert the script dir and repo root
+# [WHY 2026-10-25] from __file__ so sibling and scripts.* imports resolve under
+# [WHY 2026-10-25] every documented invocation (04a006d9 wave5 pattern).
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+# [WHY 2026-10-25] the toolbox subprocess probes below load
+# [WHY 2026-10-25] scripts/awx_mcp_toolbox.py under an external cwd via -c, so
+# [WHY 2026-10-25] `scripts.*` imports inside it can only resolve through the
+# [WHY 2026-10-25] PYTHONPATH it inherits from this process.
+os.environ["PYTHONPATH"] = os.pathsep.join(
+    [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
+    + [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p])
 
 from scripts.harmony_catch_contract import (
     CatchEvidence,

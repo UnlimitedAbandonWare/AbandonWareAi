@@ -25,7 +25,12 @@ from typing import Any
 
 import awx_mcp_toolbox as toolbox
 import awx_codex_review_adapter as review_adapter
-from awx_paths import resolve as _awx_resolve
+
+try:
+    from awx_paths import resolve as _awx_resolve
+except ImportError:  # producer-kit copy without the registry
+    def _awx_resolve(_key, **kw):
+        return Path(__file__).resolve().parents[1]
 
 
 def _awx_root_fwd() -> str:
@@ -211,6 +216,13 @@ class StdioSession:
                     continue
                 self.receive(request)
         finally:
+            # [WHY 2026-10-25] EOF: cancel in-flight (workerStarted) requests
+            # before the drain join so a running tools/call emits no result
+            # after parent EOF; queued requests must still drain.
+            with self.lock:
+                for state in self.active.values():
+                    if state["workerStarted"]:
+                        state["cancel"].set()
             try:
                 self.queue.put_nowait(None)
             except queue.Full:

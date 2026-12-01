@@ -1,0 +1,55 @@
+# Gemini spend governor SSOT — agent/tool observed spend guard.
+# Governs agent-side Gemini calls (scripts/tools), NOT a production hard cap.
+# Pricing source: https://ai.google.dev/gemini-api/docs/pricing (checked 2026-10-14 KST).
+version: "2026-10-14"
+
+caps:
+  # 사용자 결정 2026-10-14 05:09 KST: Gemini 유료 일 상한 KRW 2,000 — 상한(ceiling)일 뿐 소진 목표 아님; 무료 경로 우선.
+  daily_cap_krw: 2000
+  # AI Studio Is777 프로젝트 월 cap 미러 (사용자 화면 ₩789/₩20,000).
+  monthly_cap_krw: 20000
+  # Day/month boundaries are Asia/Seoul (KST), not UTC.
+  timezone: "Asia/Seoul"
+
+fx:
+  # USD->KRW mid-market approx. 확인일 2026-10-13 (Oct-2026 range ~1,330~1,361).
+  usd_krw: 1340
+  usd_krw_as_of: "2026-10-13"
+
+tiers:
+  # usage = max(dayKrw/dailyCap, monthKrw/monthlyCap) — 더 빡빡한 쪽이 이긴다.
+  warn_at: 0.70            # >=70%: 저렴한 Flash 모델로 강등 권고
+  mock_only_at: 0.90       # >=90%: mock/free tier만 허용
+  block_at: 1.00           # >=100%: block (check는 nonzero exit)
+  downgrade_model: "gemini-2.5-flash-lite"  # 강등 대상 저렴 Flash
+
+pricing:
+  source_url: "https://ai.google.dev/gemini-api/docs/pricing"
+  checked_at: "2026-10-14"
+  # Paid tier, USD per 1M tokens. usageMetadata promptTokenCount/candidatesTokenCount 기준.
+  per_1m_usd:
+    gemini-2.5-flash:       { input: 0.30, output: 2.50 }
+    gemini-2.5-flash-lite:  { input: 0.10, output: 0.40 }
+    gemini-3.8-flash:       { input: 0.75, output: 3.75 }   # ~2026-12-31 이후 $1.50/$7.50
+    gemini-3.6-flash:       { input: 0.75, output: 3.75 }   # ~2026-12-31 이후 $1.50/$7.50
+    gemini-3.5-flash-lite:  { input: 0.30, output: 2.50 }
+    gemini-2.5-pro:         { input: 1.25, output: 10.00 }  # prompts <=200k
+    gemini-3.1-pro-preview: { input: 2.00, output: 12.00 }  # prompts <=200k
+    gemini-4-argon:         { input: 2.00, output: 10.00 }  # ~2026-11-30 이후 $4.00/$20.00
+    gemini-omni-flash:      { input: 1.50, output: 9.00 }
+  # 알 수 없는 모델은 보수적으로 최고가(pro급)로 계상한다.
+  unknown_model: { input: 2.00, output: 12.00 }
+  # 접미사 모델 id(gemini-2.5-flash-001 등)는 prefix 매칭으로 위 표에 귀속.
+
+ledger:
+  dir: "var/api-spend"                       # repo-relative
+  file_pattern: "gemini-{yyyymmdd}.jsonl"    # 파일명 날짜 = KST 기준
+
+flags:
+  # 제품 경로 사전검사 훅 — 기본 off. on은 별도 지시서가 있을 때만.
+  product_precheck: false
+
+reconcile:
+  # W4: Cloud Billing BigQuery export / Billing API 읽기 전용 reconcile.
+  # 구성이 없으면 NOT_CONFIGURED (현재 상태). 새 자격증명 생성 금지.
+  mode: "auto"

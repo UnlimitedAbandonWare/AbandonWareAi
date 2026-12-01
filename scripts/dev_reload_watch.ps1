@@ -70,6 +70,52 @@ function Get-ReloadTier([string[]]$Paths) {
     return 'NONE'
 }
 
+function Get-DevFileSha12([string]$Path) {
+    return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.Substring(0,12)
+}
+
+function Resolve-DevServedStaticDir {
+    # Served lane = the same rule the launcher applies for the running runtime
+    # (scripts\start_rag_stack.ps1 Start-RagSpring: MetaDisplay dev ->
+    # build\desktop-meta-display, wear -> build\desktop-meta-display-wear,
+    # otherwise desktop-rag-launcher). The lane dir must exist on disk; if it
+    # cannot be resolved we log and let the caller skip - never guess a lane.
+    $lane = 'desktop-rag-launcher'
+    if ($script:WatchMetaDisplay) {
+        $lane = 'desktop-meta-display'
+        if (Test-DevWearRuntime) { $lane = 'desktop-meta-display-wear' }
+    }
+    $dir = Join-Path $script:RagRoot ('build\{0}\resources\main\static' -f $lane)
+    if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
+        Write-DevReload ("static sync skipped - served lane unresolved ({0})" -f $dir)
+        return $null
+    }
+    return $dir
+}
+
+function Sync-DevStaticToServedLane([string[]]$Paths) {
+    $laneStatic = Resolve-DevServedStaticDir
+    if ($null -eq $laneStatic) { return }
+    $srcStatic = [IO.Path]::GetFullPath((Join-Path $script:RagRoot 'main\resources\static'))
+    $laneFull = [IO.Path]::GetFullPath($laneStatic)
+    $sep = [IO.Path]::DirectorySeparatorChar
+    foreach ($p in $Paths) {
+        try {
+            $full = [IO.Path]::GetFullPath($p)
+            if (-not $full.StartsWith($srcStatic + $sep, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { continue }
+            $dest = [IO.Path]::GetFullPath((Join-Path $laneFull $full.Substring($srcStatic.Length + 1)))
+            if (-not $dest.StartsWith($laneFull + $sep, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            $before = if (Test-Path -LiteralPath $dest -PathType Leaf) { Get-DevFileSha12 $dest } else { 'absent' }
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null
+            Copy-Item -LiteralPath $full -Destination $dest -Force
+            Write-DevReload ("static -> served lane {0} sha12 {1} -> {2}" -f $full.Substring($srcStatic.Length + 1), $before, (Get-DevFileSha12 $dest))
+        } catch {
+            Write-DevReload ("static sync item failed ({0}): {1}" -f $p, $_.Exception.Message)
+        }
+    }
+}
+
 function Invoke-DevCompile {
     Write-DevReload 'rebuild → gradle :compileJava :processResources'
     $gradlew = Join-Path $script:RagRoot 'gradlew.bat'
@@ -132,9 +178,10 @@ function Invoke-DevSpringRestart {
     $stack = Join-Path $PSScriptRoot 'start_rag_stack.ps1'
     $p = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
         -ArgumentList @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',$stack,'-MetaDisplay','-ForceRestart') `
-        -WorkingDirectory $script:RagRoot -Wait -PassThru -NoNewWindow `
+        -WorkingDirectory $script:RagRoot -PassThru -NoNewWindow `
         -RedirectStandardOutput (Join-Path $script:LogDir 'last-restart.out.log') `
         -RedirectStandardError (Join-Path $script:LogDir 'last-restart.err.log')
+    if ($p -is [System.Diagnostics.Process]) { $p | Wait-Process }
     if ($p.ExitCode -ne 0) {
         $info = Get-DevLatestLauncherReason
         $detail = ''
@@ -162,6 +209,7 @@ function Invoke-DevReloadCycle([string[]]$Paths) {
     }
     if ($tier -eq 'STATIC') {
         Write-DevReload "source changed (static) → no Spring restart → client refresh/reconnect on next poll :: $sample"
+        Sync-DevStaticToServedLane $Paths
         Save-DevReloadState @{ lastTier = 'STATIC'; status = 'static-only'; sample = $sample }
         return
     }

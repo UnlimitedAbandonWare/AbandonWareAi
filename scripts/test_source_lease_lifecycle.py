@@ -7,6 +7,15 @@ import sys
 import shutil
 import datetime
 import unittest
+from pathlib import Path
+
+# [WHY 2026-10-25] `python -B -m unittest <path>` from the repo root imports
+# [WHY 2026-10-25] this file as a namespace-package member, so the test's own
+# [WHY 2026-10-25] directory never lands on sys.path; insert it and the repo
+# [WHY 2026-10-25] root from __file__ so the sibling imports below (and their
+# [WHY 2026-10-25] `from scripts...` imports) work under every invocation.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # repo root
+sys.path.insert(0, str(Path(__file__).resolve().parent))      # sibling modules
 
 import test_scoped_blocker_recovery as scoped
 from test_scoped_blocker_recovery import ps_quote, SESSION
@@ -19,6 +28,8 @@ class LeaseLifecycleTests(unittest.TestCase):
     ps = scoped.ScopedBlockerTests.ps
     contract = scoped.ScopedBlockerTests.contract
     session = scoped.ScopedBlockerTests.session
+    _drain_ps = scoped.ScopedBlockerTests._drain_ps
+    _stop_ps_host = scoped.ScopedBlockerTests._stop_ps_host
 
     def lease_path(self, topic='fixture'):
         return self.root / f'__patch_drop__/source-edit-locks/{topic}.lock/lease.json'
@@ -215,6 +226,11 @@ class NotebookLifetimeTests(unittest.TestCase):
         return self.fixture.guard_call(*args, **kwargs)
     git = scoped.ScopedBlockerTests.git
     ps = scoped.ScopedBlockerTests.ps
+    # [WHY 2026-10-26] wave22 e123c3f2 패턴 — ps/git이 self._drain_ps/
+    # [WHY 2026-10-26] self._stop_ps_host를 역참조하므로 borrower가 함께 빌려 둔다
+    # [WHY 2026-10-26] (test_borrow_helper_guard BHG-LATENT 해소).
+    _drain_ps = scoped.ScopedBlockerTests._drain_ps
+    _stop_ps_host = scoped.ScopedBlockerTests._stop_ps_host
     assert_ok = notebook.NotebookConcurrencyTests.assert_ok
 
     @unittest.skipUnless(shutil.which('pwsh'), 'PowerShell 7 is not installed')

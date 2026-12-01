@@ -185,7 +185,7 @@ public final class SonioxSidecarManager implements SmartLifecycle {
     private static void stopOwned(Process process){
         if(process==null)return;
         var descendants=process.descendants().toList();
-        try{process.getOutputStream().close();}catch(IOException ignored){}
+        try{process.getOutputStream().close();}catch(IOException ignored){System.getLogger(SonioxSidecarManager.class.getName()).log(System.Logger.Level.DEBUG,"sidecar stdin close failed",ignored);}
         try{if(!process.waitFor(1500,TimeUnit.MILLISECONDS)){for(var p:descendants)if(p.isAlive())p.destroyForcibly();process.destroyForcibly();process.waitFor(1000,TimeUnit.MILLISECONDS);}}
         catch(InterruptedException interrupted){for(var p:descendants)if(p.isAlive())p.destroyForcibly();process.destroyForcibly();Thread.currentThread().interrupt();}
     }

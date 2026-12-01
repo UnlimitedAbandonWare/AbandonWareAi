@@ -37,8 +37,8 @@ Content hash: `7c99663bfc1da3fd9b430ba5c85fdf248ca413af4e2b8b2afc56ca155f8ad545`
 | reference | [.agents/skills/demo1-cross-subsystem-guard/references/cross-subsystem-guard-reference.md](demo1-cross-subsystem-guard/references/cross-subsystem-guard-reference.md) | subsystem-boundary, verification | current | unknown |
 | skill | [demo1-demand-driven-external-proof](demo1-demand-driven-external-proof/SKILL.md) | external-proof, verification | current | unknown |
 | reference | [.agents/skills/demo1-demand-driven-external-proof/references/demand-driven-external-proof-reference.md](demo1-demand-driven-external-proof/references/demand-driven-external-proof-reference.md) | external-proof, verification | current | unknown |
-| skill | [demo1-desktop-autonomous-safe-patch](demo1-desktop-autonomous-safe-patch/SKILL.md) | safe-patch, goal-intake | current | unknown |
-| reference | [.agents/skills/demo1-desktop-autonomous-safe-patch/references/desktop-safe-patch-contract.md](demo1-desktop-autonomous-safe-patch/references/desktop-safe-patch-contract.md) | safe-patch, goal-intake | current | unknown |
+| skill | [demo1-desktop-autonomous-safe-patch](demo1-desktop-autonomous-safe-patch/SKILL.md) | safe-patch, goal-intake | stale (dir absent 2026-11-02 audit) | unknown |
+| reference | [.agents/skills/demo1-desktop-autonomous-safe-patch/references/desktop-safe-patch-contract.md](demo1-desktop-autonomous-safe-patch/references/desktop-safe-patch-contract.md) | safe-patch, goal-intake | stale (dir absent 2026-11-02 audit) | unknown |
 | skill | [demo1-desktop-canonical-goal-intake](demo1-desktop-canonical-goal-intake/SKILL.md) | goal-intake, source-ownership | current | unknown |
 | reference | [.agents/skills/demo1-desktop-canonical-goal-intake/references/directive-rebinding-contract.md](demo1-desktop-canonical-goal-intake/references/directive-rebinding-contract.md) | goal-intake, source-ownership | current | unknown |
 | reference | [.agents/skills/demo1-desktop-canonical-goal-intake/references/tool-readiness.md](demo1-desktop-canonical-goal-intake/references/tool-readiness.md) | goal-intake, source-ownership | current | unknown |

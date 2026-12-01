@@ -14,6 +14,8 @@ Commands (run from the Project Root):
     apply --file F (--dry-run|--i-mean-it) [--allow-tables a,b]
     upsert-admin --username N [--role ROLE_ADMIN] [--name N]
                 [--via auto|file|live-http] [--verify-only|--dry-run]
+    --quick-health | --summary [--json]
+                                      one compact DB-health line, no subcommand
 
 Lane select: --via auto (default; env AWX_DB_VIA overrides) = file first, and
 when the JDBC probe reports locked the READ commands (status/tables/schema/
@@ -52,6 +54,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.parse
 from pathlib import Path
 from types import SimpleNamespace
@@ -95,6 +98,12 @@ F01_LOCAL_MIGRATIONS = {
     "docs/diagnostics/f01b-understanding-receipt-proposal.sql":
         "837e1b9b03312b09d4f48534c465b79427f4918c3055d8f2d2ab32ae7118ccb5",
 }
+# Original Focus A3: one immutable nullable-column script, never arbitrary SQL.
+FOCUS_MEMORY_MIGRATION_PATH = (
+    "data/agent-handoff/codex-autonomy/focus-memory-tiered-migration-01a129ce/nullable-memory-tier.sql")
+FOCUS_MEMORY_MIGRATION_SHA256 = "f7132bd139923458050e91722d7add9a9f866475b8925798b9ab5b2f02c2840c"
+FOCUS_MEMORY_MIGRATION_STATEMENT = (
+    'ALTER TABLE "PUBLIC"."focus_memory_fact" ADD COLUMN "memory_tier" VARCHAR(16) NULL')
 TARGET_RES = (
     re.compile(r"\binsert\s+into\s+([\"`\w.]+)", re.IGNORECASE),
     re.compile(r"\bmerge\s+into\s+([\"`\w.]+)", re.IGNORECASE),
@@ -109,6 +118,17 @@ MASK_COLS_RE = re.compile(
     r"password|passwd|secret|token|credential|api_key|apikey|rrn",
     re.IGNORECASE)
 VIA_ENV = "AWX_DB_VIA"  # auto|file|live (reads) / auto|file|live-http (upsert)
+VIBE_ENV = "AWX_DB_VIBE"  # '1' or --vibe: opt-in looser local guard
+VIBE_SNAPSHOT_CMDS = {"tables", "schema", "get-user", "verify-admin", "query"}
+_VIBE_SNAPSHOT = None  # {'dir','ageSec'} once a vibe snapshot serves this process
+
+# Run-record defaults: every read command writes its emitted JSON payload to
+# var/db-agent/runs/<yyyymmdd-HHMMss>-<cmd>.json (UTF-8, no BOM) and adds the
+# repo-relative "savedTo" path to stdout. --no-save or a failed write skips it.
+RUNS_DIR = ROOT / "var" / "db-agent" / "runs"
+READ_SAVE_CMDS = {"status", "tables", "schema", "get-user",
+                  "verify-admin", "query", "preset"}
+_EMIT = {"out": None, "ascii": False, "save": True}
 
 
 # ---------------------------------------------------------------- output / io
@@ -116,11 +136,57 @@ VIA_ENV = "AWX_DB_VIA"  # auto|file|live (reads) / auto|file|live-http (upsert)
 def emit(payload: dict, code: int = 0, pretty: bool = False) -> int:
     payload.setdefault("ok", code == 0)
     payload.setdefault("exitCode", code)
+    if _VIBE_SNAPSHOT is not None:
+        payload.setdefault("lane", "snapshot")
+        payload.setdefault("snapshotAgeSec", _VIBE_SNAPSHOT["ageSec"])
+    saved = _maybe_save_run(payload)
+    if saved:
+        payload.setdefault("savedTo", saved)
     if pretty:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        print(json.dumps(payload, ensure_ascii=_EMIT["ascii"], indent=2))
     else:
-        print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+        print(json.dumps(payload, ensure_ascii=_EMIT["ascii"],
+                         separators=(",", ":")))
     return code
+
+
+def _emit_opts_from(args) -> None:
+    """Bind --out/--ascii/--no-save onto emit() for this process."""
+    _EMIT["out"] = getattr(args, "out", None)
+    _EMIT["ascii"] = bool(getattr(args, "ascii", False))
+    _EMIT["save"] = not bool(getattr(args, "no_save", False))
+
+
+def _maybe_save_run(payload: dict) -> str | None:
+    """UTF-8 run record for read commands. -> repo-relative path or None."""
+    if payload.get("cmd") not in READ_SAVE_CMDS:
+        return None
+    out = _EMIT.get("out")
+    if not out and not _EMIT.get("save", True):
+        return None
+    try:
+        if out:
+            dest = Path(out)
+            if not dest.is_absolute():
+                dest = ROOT / dest
+        else:
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            name = payload.get("cmd") or "run"
+            dest = RUNS_DIR / f"{stamp}-{name}.json"
+            n = 2
+            while dest.exists():
+                dest = RUNS_DIR / f"{stamp}-{name}-{n}.json"
+                n += 1
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8")
+        try:
+            return dest.relative_to(ROOT).as_posix()
+        except ValueError:
+            return str(dest)
+    except OSError:
+        return None
 
 
 def redact(text: str) -> str:
@@ -267,8 +333,61 @@ def require_ready(args, cmd: str) -> tuple[dict | None, str | None, dict | None]
                             "hint": "set META_DISPLAY_H2_JAR or restore the Gradle cache"}
     gate = lock_gate(info, jar, cmd)
     if gate:
+        # 바이브 모드 읽기: 락이면 사본 스냅샷으로 응답(live HTTP·토큰 불필요)
+        if (vibe_mode(args) and cmd in VIBE_SNAPSHOT_CMDS
+                and gate.get("reason") == "locked"):
+            sinfo, serr = vibe_snapshot(info, cmd)
+            if serr:
+                # 사본 실패(Access denied 등) → 기존 락 동작으로 퇴행(live 폴백 포함)
+                gate["vibeSnapshot"] = serr.get("reason") or "failed"
+                return info, jar, gate
+            return sinfo, jar, None
         return info, jar, gate
     return info, jar, None
+
+
+def vibe_mode(args) -> bool:
+    """opt-in vibe guard relaxation: --vibe or env AWX_DB_VIBE=1."""
+    return bool(getattr(args, "vibe", False)) or os.environ.get(VIBE_ENV) == "1"
+
+
+def vibe_snapshot(info: dict, cmd: str) -> tuple[dict | None, dict | None]:
+    """락 걸린 스토어의 읽기 전용 스냅샷 사본 -> (info, err). 원본은 읽기만."""
+    src = Path(info["mvDb"])
+    snap_root = ROOT / "var" / "tmp" / "db-vibe-snapshot"
+    dest_dir = None
+    try:
+        snap_root.mkdir(parents=True, exist_ok=True)
+        dest_dir = Path(tempfile.mkdtemp(
+            prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=str(snap_root)))
+        dest = dest_dir / src.name
+        shutil.copyfile(src, dest)
+        age = max(0, int(time.time() - src.stat().st_mtime))
+    except OSError as e:
+        if dest_dir is not None:
+            shutil.rmtree(dest_dir, ignore_errors=True)
+        return None, {"cmd": cmd, "reason": "vibe-snapshot-failed",
+                      "dbFile": str(src), "detail": str(e)[:300], "_exit": 3}
+    global _VIBE_SNAPSHOT
+    _VIBE_SNAPSHOT = {"dir": str(dest_dir), "ageSec": age}
+    base = Path(str(dest)[:-len(".mv.db")])
+    url = f"jdbc:h2:file:{base.resolve().as_posix()};{URL_OPTS};ACCESS_MODE_DATA=r"
+    return {"url": url, "dbBase": str(base), "mvDb": str(dest),
+            "urlSource": "vibe-snapshot"}, None
+
+
+def vibe_backup(info: dict) -> tuple[str | None, str | None]:
+    """vibe apply 직전 mv.db 사본 -> (backupDir, err)."""
+    src = Path(info["mvDb"])
+    backup_root = ROOT / "var" / "backup"
+    try:
+        backup_root.mkdir(parents=True, exist_ok=True)
+        dest_dir = Path(tempfile.mkdtemp(
+            prefix=time.strftime("db-vibe-%Y%m%d-%H%M%S-"), dir=str(backup_root)))
+        shutil.copy2(src, dest_dir / src.name)
+    except OSError as e:
+        return None, str(e)[:300]
+    return str(dest_dir), None
 
 
 # ------------------------------------------------- live lane (HTTP fallback)
@@ -467,6 +586,7 @@ def live_query(args, sql: str, jdbc=None) -> int:
 # ---------------------------------------------------------------- commands
 
 def cmd_status(args) -> int:
+    _emit_opts_from(args)
     info, err = resolve_db(args)
     if err:
         err.update({"cmd": "status"})
@@ -508,6 +628,9 @@ def cmd_status(args) -> int:
                                "httpStatus": code,
                                "ok": bool((lp or {}).get("ok")),
                                "tokenSource": tsrc or "none"}
+            payload["readable"] = bool(code == 200 and (lp or {}).get("ok"))
+            if payload["readable"]:
+                payload["readVia"] = "live-http"
             if code == 200 and isinstance(lp, dict):
                 payload["live"]["tableCount"] = lp.get("tableCount")
             elif code in (401, 403):
@@ -526,6 +649,7 @@ def cmd_status(args) -> int:
 
 
 def cmd_tables(args) -> int:
+    _emit_opts_from(args)
     if via_mode(args) == "live":
         guard = live_guard(args, "tables")
         if guard:
@@ -565,6 +689,7 @@ def cmd_tables(args) -> int:
 
 
 def cmd_schema(args) -> int:
+    _emit_opts_from(args)
     if via_mode(args) == "live":
         guard = live_guard(args, "schema")
         if guard:
@@ -604,6 +729,7 @@ def cmd_schema(args) -> int:
 
 
 def cmd_get_user(args) -> int:
+    _emit_opts_from(args)
     if via_mode(args) == "live":
         guard = live_guard(args, "get-user")
         if guard:
@@ -645,6 +771,7 @@ def cmd_verify_admin(args) -> int:
     """Read-only admin check mirroring db-agent.ps1 -Action VerifyAdmin:
     exit 0 = row present AND hashPrefix is bcrypt ($2a/$2b/$2y);
     exit 5 = row missing or non-bcrypt; 3 = still locked (no live lane)."""
+    _emit_opts_from(args)
     if via_mode(args) == "live":
         guard = live_guard(args, "verify-admin")
         if guard:
@@ -709,6 +836,7 @@ def live_get_user_capture(args, jdbc=None) -> tuple[dict | None, dict | None]:
 
 
 def cmd_query(args) -> int:
+    _emit_opts_from(args)
     if args.file:
         try:
             sql = Path(args.file).read_text(encoding="utf-8-sig")
@@ -745,6 +873,300 @@ def cmd_query(args) -> int:
     return emit({"cmd": "query", "columns": res["columns"],
                  "rows": rows[:max_rows], "rowCount": min(len(rows), max_rows),
                  "truncated": truncated}, 0, args.pretty)
+
+
+# ---------------------------------------------------------------- presets
+
+# [WHY 2026-10-25] quick-summary: dot이 `preset` 경로에서도 같은 한 줄 헬스를
+# 쓰게 하는 alias — 수집 로직은 _quick_health 하나만 두어 출력 계약이
+# flag/preset 두 표기 사이에서 절대 갈라지지 않게 한다(중복 구현 금지).
+PRESET_NAMES = ("nova-focus", "lens-settings", "counts", "quick-summary")
+
+
+def _live_select(args, sql: str, jdbc=None):
+    """SELECT over the live lane -> (cols, rows, via, err|None)."""
+    code, payload, tsrc = live_call(args, "POST", f"{LIVE_API}/query",
+                                    {"sql": sql, "maxRows": MAX_ROWS_HARD})
+    if code != 200 or not (payload or {}).get("ok"):
+        err, exit_code = live_fail("preset", code, payload, tsrc, jdbc)
+        err["_exit"] = exit_code
+        return None, None, "live-http", err
+    cols = [str(c) for c in (payload.get("columns") or [])]
+    rows = [[r.get(c) for c in cols] if isinstance(r, dict) else list(r)
+            for r in (payload.get("rows") or [])]
+    return cols, mask_cells(cols, rows), "live-http", None
+
+
+def _select_rows(args, sql: str):
+    """auto-lane read-only SELECT -> (cols, rows, via, err|None)."""
+    if via_mode(args) == "live":
+        guard = live_guard(args, "preset")
+        if guard:
+            return None, None, "live-http", guard
+        return _live_select(args, sql)
+    info, jar, err = require_ready(args, "preset")
+    if err:
+        if live_wanted(args, err, info):
+            return _live_select(args, sql, jdbc=err.get("jdbc"))
+        return None, None, "file", err
+    res, qerr = query_via_csvwrite(info, jar, sql)
+    if qerr:
+        qerr.setdefault("_exit", 3 if qerr.get("locked") else 5)
+        return None, None, "file", qerr
+    return res["columns"], res["rows"], "file", None
+
+
+def _model_catalog(args) -> dict:
+    """GET /api/chat/models (public, no token) -> {checked, ids, selectableById}."""
+    code, payload, _tsrc = live_call(args, "GET", "/api/chat/models")
+    if code != 200 or not isinstance(payload, list):
+        return {"checked": False, "httpStatus": code}
+    ids, selectable = set(), {}
+    for m in payload:
+        if isinstance(m, dict) and m.get("id"):
+            ids.add(m["id"])
+            selectable[m["id"]] = bool(m.get("selectable", True))
+    return {"checked": True, "ids": ids, "selectableById": selectable}
+
+
+def _row_meta(rec: dict) -> dict:
+    sv = rec.get("settings_version")
+    try:
+        sv = int(sv)
+    except (TypeError, ValueError):
+        pass
+    return {"channel": rec.get("channel"),
+            "owner12": (str(rec.get("owner_key"))[:12]
+                        if rec.get("owner_key") else None),
+            "settingsVersion": sv}
+
+
+def _parse_settings_json(rec: dict):
+    """-> (dict|None, error|None). A broken row never kills the command."""
+    raw = rec.get("settings_json")
+    try:
+        sj = json.loads(raw) if isinstance(raw, str) else (raw or {})
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return None, "settings_json-not-json"
+    return (sj if isinstance(sj, dict) else {}), None
+
+
+def _profile_row(row, cols, catalog: dict) -> dict:
+    """nova_focus_profile row -> normalized summary incl. catalog cross-check."""
+    rec = {str(c).lower(): v for c, v in zip(cols, row)}
+    entry = _row_meta(rec)
+    sj, perr = _parse_settings_json(rec)
+    if perr:
+        entry["parseError"] = perr
+        if rec.get("settings_json"):
+            entry["rawPreview"] = str(rec.get("settings_json"))[:80]
+        return entry
+    entry["enabled"] = sj.get("enabled")
+    sel = sj.get("answerSelection") or {}
+    routing = sel.get("routing") or {}
+    entry["answerSelection"] = {
+        "mode": sel.get("mode"), "modelId": sel.get("modelId"),
+        "executionTarget": routing.get("executionTarget"),
+        "fallbackAllowed": routing.get("fallbackAllowed")}
+    mid = sel.get("modelId")
+    if not catalog.get("checked"):
+        entry["catalog"] = {"checked": False, "selectable": None}
+    elif mid and mid in catalog["ids"]:
+        ok = catalog["selectableById"].get(mid, False)
+        entry["catalog"] = {"checked": True, "selectable": ok}
+        if not ok:
+            entry["warning"] = "pinned_model_not_selectable"
+    elif mid:
+        entry["catalog"] = {"checked": True, "selectable": False}
+        entry["warning"] = "pinned_model_not_in_catalog"
+    else:
+        entry["catalog"] = {"checked": True, "selectable": None}
+    return entry
+
+
+def _preset_gate(args, sql: str, name: str) -> int | None:
+    gate = check_sql(sql)
+    if gate:
+        return emit({"cmd": "preset", "preset": name,
+                     "reason": "sql-rejected", "gate": gate}, 2, args.pretty)
+    return None
+
+
+def _preset_nova_focus(args) -> int:
+    where = ("" if getattr(args, "include_test", False)
+             else " WHERE channel NOT LIKE 'test-%'")
+    sql = ("SELECT channel, owner_key, settings_version, settings_json "
+           f"FROM nova_focus_profile{where} ORDER BY channel")
+    gate = _preset_gate(args, sql, "nova-focus")
+    if gate is not None:
+        return gate
+    cols, rows, via, err = _select_rows(args, sql)
+    if err:
+        return emit(err, err.pop("_exit", 5), args.pretty)
+    catalog = _model_catalog(args)
+    profiles = [_profile_row(r, cols, catalog) for r in rows]
+    return emit({"cmd": "preset", "preset": "nova-focus", "via": via,
+                 "catalogChecked": bool(catalog.get("checked")),
+                 "rowCount": len(profiles), "profiles": profiles},
+                0, args.pretty)
+
+
+def _preset_lens_settings(args) -> int:
+    sql = ("SELECT channel, owner_key, settings_version, settings_json "
+           "FROM nova_focus_profile WHERE channel = 'LENS_SETTINGS'")
+    gate = _preset_gate(args, sql, "lens-settings")
+    if gate is not None:
+        return gate
+    cols, rows, via, err = _select_rows(args, sql)
+    if err:
+        return emit(err, err.pop("_exit", 5), args.pretty)
+    profiles = []
+    for r in rows:
+        rec = {str(c).lower(): v for c, v in zip(cols, r)}
+        entry = _row_meta(rec)
+        sj, perr = _parse_settings_json(rec)
+        if perr:
+            entry["parseError"] = perr
+        else:
+            entry["lensSettings"] = sj
+        profiles.append(entry)
+    return emit({"cmd": "preset", "preset": "lens-settings", "via": via,
+                 "rowCount": len(profiles), "profiles": profiles},
+                0, args.pretty)
+
+
+def _preset_counts(args) -> int:
+    sql = ("SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM "
+           "INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA <> 'INFORMATION_SCHEMA' "
+           "ORDER BY TABLE_SCHEMA, TABLE_NAME")
+    gate = _preset_gate(args, sql, "counts")
+    if gate is not None:
+        return gate
+    cols, rows, via, err = _select_rows(args, sql)
+    if err:
+        return emit(err, err.pop("_exit", 5), args.pretty)
+    tables = [{"schema": r[0], "name": r[1],
+               "type": r[2] if len(r) > 2 else ""} for r in rows]
+    counts = {}
+    bases = [t for t in tables
+             if (t["type"] or "").upper() in ("BASE TABLE", "TABLE")]
+    if bases:
+        union = " UNION ALL ".join(
+            f"SELECT {sql_literal(t['name'])} AS T, COUNT(*) FROM "
+            f"{quote_ident(t['schema'])}.{quote_ident(t['name'])}"
+            for t in bases)
+        c2, r2, _via2, cerr = _select_rows(args, union)
+        if not cerr:
+            counts = {row[0]: int(row[1]) for row in r2 if len(row) >= 2}
+    for t in tables:
+        t["rowCount"] = counts.get(t["name"])
+    return emit({"cmd": "preset", "preset": "counts", "via": via,
+                 "tableCount": len(tables), "tables": tables},
+                0, args.pretty)
+
+
+# [WHY 2026-10-25] dot ergonomics contract: one compact line answers "is the
+# runtime DB reachable, and how" without paging through status/tables JSON.
+# The live lane is probed FIRST (HTTP with a capped 5s timeout, no JVM spawn)
+# because the common state is "server holds the file lock"; the JDBC probe
+# runs only when the live lane cannot answer, so the helper stays fast in the
+# locked-but-live state yet still works fully offline. presetCount derives
+# from PRESET_NAMES so the line can never drift from the real preset registry.
+def _quick_health(args) -> tuple[dict, int]:
+    """Collect reachability facts -> (payload fields, exit code). No emit."""
+    via = via_mode(args)
+    h = {"presetCount": len(PRESET_NAMES), "presets": list(PRESET_NAMES)}
+    info, err = resolve_db(args)
+    if err:
+        h.update(reachable=False, mode="resolve-error",
+                 reason=err.get("reason") or err.get("error"))
+        return h, 2
+    h["dbExists"] = Path(info["mvDb"]).is_file()
+    if via != "file":
+        qargs = SimpleNamespace(
+            **{**vars(args),
+               "timeout": min(getattr(args, "timeout", 15) or 15, 5)})
+        code, lp, tsrc = live_call(qargs, "GET", f"{LIVE_API}/tables")
+        if code == 200 and (lp or {}).get("ok"):
+            h.update(reachable=True, mode="live-http",
+                     tableCount=lp.get("tableCount"),
+                     tokenSource=tsrc or "none")
+            return h, 0
+        h["live"] = {"httpStatus": code,
+                     "reason": ("auth-blocked" if code in (401, 403)
+                                else "live-unreachable" if code is None
+                                else (lp or {}).get("reason")
+                                or f"http-{code}")}
+    if via == "live":
+        h.update(reachable=False, mode="live-http-failed",
+                 reason=h["live"]["reason"])
+        return h, 3
+    if not h["dbExists"]:
+        h.update(reachable=False, mode="missing", reason="db-file-missing")
+        return h, 2
+    jar = find_h2_jar()
+    if not jar or not shutil.which("java"):
+        h.update(reachable=False, mode="unprobed",
+                 reason="toolchain-missing")
+        return h, 4
+    probe = jdbc_probe(info, jar)
+    h["jdbc"] = {"locked": probe["locked"], "exit": probe["jdbcExit"]}
+    if not probe["locked"] and probe["jdbcExit"] == 0:
+        h.update(reachable=True, mode="file-jdbc")
+        return h, 0
+    if probe["locked"]:
+        h.update(reachable=False, mode="locked",
+                 reason=(h.get("live") or {}).get("reason") or "locked")
+        return h, 3
+    h.update(reachable=False, mode="open-failed", reason="db-open-failed")
+    return h, 5
+
+
+def cmd_quick_health(args) -> int:
+    """--quick-health/--summary handler: one text line by default, compact
+    JSON with --json. The text path prints directly (not emit) so a quick
+    ping never leaves a run-record file."""
+    _emit_opts_from(args)
+    h, code = _quick_health(args)
+    if getattr(args, "json", False):
+        return emit({"cmd": "quick-health", **h}, code, args.pretty)
+    parts = ["db-health",
+             "reachable=" + ("1" if h.get("reachable") else "0"),
+             f"mode={h.get('mode')}"]
+    if h.get("reason"):
+        parts.append(f"reason={h['reason']}")
+    if h.get("tableCount") is not None:
+        parts.append(f"tables={h['tableCount']}")
+    if h.get("jdbc"):
+        parts.append("locked=" + ("1" if h["jdbc"].get("locked") else "0"))
+    parts.append(f"presets={h['presetCount']}")
+    print(" ".join(parts))
+    return code
+
+
+def _preset_quick_summary(args) -> int:
+    """`preset quick-summary` = --quick-health through the preset route, but
+    always the standard preset JSON envelope so run records stay parseable."""
+    h, code = _quick_health(args)
+    return emit({"cmd": "preset", "preset": "quick-summary", **h},
+                code, args.pretty)
+
+
+def cmd_preset(args) -> int:
+    """One-line readable DB summaries (SELECT only, no .env needed)."""
+    _emit_opts_from(args)
+    name = (getattr(args, "preset_name", None) or "").strip().lower()
+    if name == "nova-focus":
+        return _preset_nova_focus(args)
+    if name == "lens-settings":
+        return _preset_lens_settings(args)
+    if name == "counts":
+        return _preset_counts(args)
+    if name == "quick-summary":
+        return _preset_quick_summary(args)
+    return emit({"cmd": "preset", "preset": name or None,
+                 "reason": "unknown-preset", "known": list(PRESET_NAMES)},
+                2, args.pretty)
 
 
 # ---------------------------------------------------------------- write lane
@@ -920,7 +1342,7 @@ def classify_statement(stmt: str, allowlist: set[str]) -> dict:
             return {"verdict": "deny", "reason": "target-parse-failed",
                     "keyword": first}
         short = target.strip('"`').split(".")[-1].casefold()
-        if short not in allowlist:
+        if allowlist is not None and short not in allowlist:
             return {"verdict": "deny",
                     "reason": f"table-not-allowlisted({short})",
                     "keyword": first, "targetTable": target}
@@ -941,9 +1363,11 @@ def cmd_apply(args) -> int:
             if name.strip():
                 allowlist.add(name.strip().casefold())
     approved_hash = getattr(args, "approved_migration_sha256", None)
+    focus_migration = False
     if approved_hash:
         relative = sql_file.absolute().relative_to(ROOT).as_posix() if sql_file.absolute().is_relative_to(ROOT) else ""
-        expected = F01_LOCAL_MIGRATIONS.get(relative)
+        focus_migration = relative == FOCUS_MEMORY_MIGRATION_PATH
+        expected = FOCUS_MEMORY_MIGRATION_SHA256 if focus_migration else F01_LOCAL_MIGRATIONS.get(relative)
         canonical = ROOT / relative
         if (not expected or approved_hash != expected
                 or hashlib.sha256(sql_bytes).hexdigest() != expected
@@ -959,13 +1383,29 @@ def cmd_apply(args) -> int:
                 or Path(str(DEFAULT_DB_BASE) + ".mv.db").resolve() != Path(str(DEFAULT_DB_BASE) + ".mv.db").absolute()):
             return emit({"cmd": "apply", "applied": False,
                          "reason": "approved-migration-local-store-required"}, 5, args.pretty)
-        required_tables = {"awx_jobs", "awx_job_results"}
-        if sql_file.name == "f01b-understanding-receipt-proposal.sql":
-            required_tables.add("awx_understanding_receipts")
-        if not required_tables.issubset(allowlist):
-            return emit({"cmd": "apply", "applied": False,
-                         "reason": "approved-migration-table-allowlist-required"}, 5, args.pretty)
+        if focus_migration:
+            requested_tables = {name.strip().casefold() for csv in (args.allow_tables or [])
+                                for name in csv.split(",") if name.strip()}
+            if requested_tables != {"focus_memory_fact"}:
+                return emit({"cmd": "apply", "applied": False,
+                             "reason": "approved-migration-table-allowlist-required"}, 5, args.pretty)
+            allowlist = requested_tables
+        else:
+            required_tables = {"awx_jobs", "awx_job_results"}
+            if sql_file.name == "f01b-understanding-receipt-proposal.sql":
+                required_tables.add("awx_understanding_receipts")
+            if not required_tables.issubset(allowlist):
+                return emit({"cmd": "apply", "applied": False,
+                             "reason": "approved-migration-table-allowlist-required"}, 5, args.pretty)
+    vibe = vibe_mode(args)
+    if vibe and not approved_hash:
+        # 바이브 모드: 테이블 허용목록 해제(금지 DDL 정규식·--i-mean-it은 그대로)
+        allowlist = None
     statements = split_statements(sql_text)
+    if focus_migration and (len(statements) != 1
+                            or statements[0].strip() != FOCUS_MEMORY_MIGRATION_STATEMENT):
+        return emit({"cmd": "apply", "applied": False,
+                     "reason": "approved-migration-statement-mismatch"}, 5, args.pretty)
     plan = []
     all_allowed = True
     for i, stmt in enumerate(statements):
@@ -974,13 +1414,15 @@ def cmd_apply(args) -> int:
             # Exact approved bytes above bind additive columns and indexes.
             # Generic apply continues to reject ALTER and CREATE INDEX.
             verdict = {"verdict": "allow", "keyword": verdict["keyword"],
-                       "targetTable": "awx_jobs", "approval": "sha256-bound-local-migration"}
+                       "targetTable": "focus_memory_fact" if focus_migration else "awx_jobs",
+                       "approval": "sha256-bound-local-migration"}
         verdict["index"] = i
         plan.append(verdict)
         if verdict["verdict"] != "allow":
             all_allowed = False
     base = {"cmd": "apply", "file": str(sql_file), "statementCount": len(plan),
-            "statements": plan, "writeAllowlist": sorted(allowlist)}
+            "statements": plan,
+            "writeAllowlist": "*" if allowlist is None else sorted(allowlist)}
     if approved_hash:
         base["approvedMigrationSha256"] = approved_hash
         base["dbFile"] = str(DEFAULT_DB_BASE) + ".mv.db"
@@ -1001,6 +1443,13 @@ def cmd_apply(args) -> int:
     if err:
         err.update(base)
         return emit(err, err.pop("_exit"), args.pretty)
+    if vibe:
+        backup_dir, berr = vibe_backup(info)
+        if berr:
+            return emit({**base, "applied": False,
+                         "reason": "vibe-backup-failed", "detail": berr},
+                        5, args.pretty)
+        base["vibeBackup"] = backup_dir
     code, out, serr = run_runscript(jar, info["url"], sql_text)
     if code != 0:
         tail = " ".join((serr or out).split())[:400]
@@ -1014,11 +1463,6 @@ def cmd_apply(args) -> int:
 # ---------------------------------------------------------------- main
 
 def main() -> int:
-    p = argparse.ArgumentParser(
-        description="Agent CLI over the Start-RAG file H2 (SELECT default; "
-                    "writes need explicit flags). One-line JSON on stdout. "
-                    "Flags go AFTER the subcommand: db_agent.py status --pretty",
-        formatter_class=argparse.RawDescriptionHelpFormatter)
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--pretty", action="store_true",
                         help="indented JSON instead of one-line")
@@ -1029,7 +1473,37 @@ def main() -> int:
                              "http://127.0.0.1:18180)")
     common.add_argument("--timeout", type=int, default=15,
                         help="live lane HTTP timeout seconds")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    common.add_argument("--vibe", action="store_true",
+                        help="opt-in vibe mode (env AWX_DB_VIBE=1): locked reads "
+                             "answer from a snapshot copy; apply widens the table "
+                             "allowlist (deny-DDL kept) with a pre-apply backup")
+    common.add_argument("--out", default=None,
+                        help="also write the emitted JSON payload to this file "
+                             "(UTF-8); replaces the default runs/ record")
+    common.add_argument("--ascii", action="store_true",
+                        help="escape non-ASCII on stdout (cp949-safe consoles)")
+    common.add_argument("--no-save", action="store_true",
+                        help="skip the default var/db-agent/runs/<ts>-<cmd>.json "
+                             "run record (read commands)")
+    common.add_argument("--json", action="store_true",
+                        help="with --quick-health/--summary emit the compact "
+                             "JSON payload instead of the text line (presets "
+                             "already emit one-line JSON)")
+    p = argparse.ArgumentParser(
+        parents=[common],
+        description="Agent CLI over the Start-RAG file H2 (SELECT default; "
+                    "writes need explicit flags). One-line JSON on stdout. "
+                    "Flags go AFTER the subcommand: db_agent.py status --pretty",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    # [WHY 2026-10-25] dot 한 줄 헬스체크: 서브커맨드 없이 reachable/mode/
+    # presets만 요약한다. --summary 는 --quick-health 의 alias — 둘 다
+    # cmd_quick_health 하나로 디스패치해 두 표기의 출력 계약이 갈라지지 않는다.
+    p.add_argument("--quick-health", action="store_true",
+                   help="one compact DB-health line: reachable/mode/reason/"
+                        "tables/presets (no subcommand needed)")
+    p.add_argument("--summary", action="store_true",
+                   help="alias of --quick-health")
+    sub = p.add_subparsers(dest="cmd")
 
     read_via = {"choices": ("auto", "file", "live"), "default": None,
                 "help": "auto=file->live-fallback on lock (env AWX_DB_VIA), "
@@ -1060,6 +1534,14 @@ def main() -> int:
     q.add_argument("--file", default=None, help="read SQL from a file")
     q.add_argument("--max-rows", type=int, default=MAX_ROWS_DEFAULT)
     q.add_argument("--via", **read_via)
+    pr = sub.add_parser("preset", parents=[common],
+                        help="one-line readable summaries (SELECT only): "
+                             "nova-focus | lens-settings | counts | "
+                             "quick-summary")
+    pr.add_argument("preset_name", choices=PRESET_NAMES)
+    pr.add_argument("--include-test", action="store_true",
+                    help="include test-* channels (excluded by default)")
+    pr.add_argument("--via", **read_via)
     a = sub.add_parser("apply", parents=[common],
                        help="apply a .sql file; --dry-run or --i-mean-it required")
     a.add_argument("--file", required=True)
@@ -1069,7 +1551,7 @@ def main() -> int:
     a.add_argument("--allow-tables", action="append",
                    help="extend the write allowlist beyond administrators (csv)")
     a.add_argument("--approved-migration-sha256",
-                   help="explicitly approved, pinned F01 migration only; requires canonical --db-path")
+                   help="explicitly approved, pinned local F01 or Focus migration; requires canonical --db-path")
     u = sub.add_parser("upsert-admin", parents=[common],
                        help="admin MERGE; file lane wraps create-local-admin.ps1, "
                             "live-http lane posts the guarded endpoint; "
@@ -1087,10 +1569,14 @@ def main() -> int:
                     help="report the plan + env readiness, no mutation")
 
     args = p.parse_args()
+    if args.cmd is None:
+        if not (args.quick_health or args.summary):
+            p.error("a subcommand or --quick-health/--summary is required")
+        return cmd_quick_health(args)
     handlers = {
         "status": cmd_status, "tables": cmd_tables, "schema": cmd_schema,
         "get-user": cmd_get_user, "verify-admin": cmd_verify_admin,
-        "query": cmd_query,
+        "query": cmd_query, "preset": cmd_preset,
         "apply": cmd_apply, "upsert-admin": cmd_upsert_admin,
     }
     return handlers[args.cmd](args)

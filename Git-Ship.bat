@@ -22,7 +22,7 @@ if %ERRORLEVEL%==0 (
   python -B "%PROJECT_ROOT%\scripts\git_ship.py" %*
 )
 set "EXITCODE=%ERRORLEVEL%"
-if "%AWX_RAG_NO_PAUSE%"=="" pause
+if "%AWX_RAG_NO_PAUSE%"=="" if "%AWX_NONINTERACTIVE%"=="" pause
 exit /b %EXITCODE%
 
 :easy

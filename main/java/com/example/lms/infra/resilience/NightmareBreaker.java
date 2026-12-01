@@ -1381,6 +1381,33 @@ public class NightmareBreaker {
                 return FailureKind.HTTP_5XX;
         }
 
+        // Local pre-wire denials must not count as upstream rate limits: the
+        // bandit cooldown gate, local contention refusals and GroqFreeTierGuard
+        // ledger denials all refuse before any wire attempt, and the sanitized
+        // ModelSelectionException("rate_limited"/"model_circuit_open") minted
+        // from them string-matches the "rate"+"limit" arm below. A typed 429
+        // anywhere in the chain is real upstream evidence and keeps RATE_LIMIT.
+        java.util.Set<String> localPrewireReasons = java.util.Set.of(
+                "retry_after_cooldown", "local_backend_busy",
+                "groq_rpm_exhausted", "groq_rpd_exhausted", "groq_tpm_exhausted", "groq_tpd_exhausted",
+                "groq_header_requests_exhausted", "groq_header_tokens_exhausted", "groq_retry_after");
+        boolean wireRateLimitEvidence = false;
+        boolean localPrewireDenial = false;
+        for (Throwable cur = t; cur != null;) {
+            if (cur instanceof WebClientResponseException w429 && w429.getStatusCode().value() == 429
+                    || cur instanceof HttpException h429 && h429.statusCode() == 429) wireRateLimitEvidence = true;
+            else if (cur instanceof com.example.lms.llm.gateway.LlmGatewayException gw
+                    && (gw.failureClass() == com.example.lms.llm.gateway.LlmFailureClass.RATE_LIMIT_COOLDOWN
+                            && localPrewireReasons.contains(gw.reasonCode())
+                        || gw.failureClass() == com.example.lms.llm.gateway.LlmFailureClass.SOFT_CIRCUIT_OPEN
+                            && "local_contended".equals(gw.reasonCode()))) localPrewireDenial = true;
+            else if (cur instanceof com.example.lms.llm.ModelSelectionException mse
+                    && ("rate_limited".equals(mse.code()) || "model_circuit_open".equals(mse.code()))) localPrewireDenial = true;
+            Throwable next = cur.getCause();
+            cur = next == cur ? null : next;
+        }
+        if (localPrewireDenial && !wireRateLimitEvidence) return FailureKind.REJECTED;
+
         String msg = safeLower(root.getMessage());
         if (isModelRequiredMsg(msg))
             return FailureKind.CONFIG;

@@ -135,7 +135,9 @@ class AutoflowDispatchTest(unittest.TestCase):
                         cwd=cwd, env={**os.environ, 'PYTHONIOENCODING': 'cp949:strict'},
                         capture_output=True, timeout=10)
                     def normalize(data):
-                        return data.decode('cp949').replace('lease_conflict_autoflow.py',
+                        # 파이프 출력 계약은 UTF-8 고정 — 한쪽이 cp949로 새면
+                        # decode 자체가 실패해 동등성 붕괴를 즉시 잡는다.
+                        return data.decode('utf-8').replace('lease_conflict_autoflow.py',
                             'entry.py').replace('codex_auto_unblock.py', 'entry.py').split()
                     results.append((proc.returncode, normalize(proc.stdout), normalize(proc.stderr)))
                 with self.subTest(args=args):
@@ -661,6 +663,48 @@ class LeaseWaitEnqueueTest(unittest.TestCase):
             CAU.lease_wait(["scripts/x.py"], td, enqueue=True, task="me",
                            dry_run=True, scanner=rich_scanner())
             self.assertFalse((Path(td) / "waiters").exists())
+
+
+class PipeEncodingTest(unittest.TestCase):
+    """파이프 캡처는 UTF-8 고정(에이전트가 UTF-8로 읽는다), 콘솔은 cp949 유지."""
+
+    def test_pipe_help_is_utf8_under_cp949_ioencoding(self):
+        import os, subprocess
+        proc = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "--help"],
+            capture_output=True, timeout=30,
+            env={**os.environ, "PYTHONIOENCODING": "cp949"})
+        self.assertEqual(proc.returncode, 0)
+        text = proc.stdout.decode("utf-8")  # cp949 바이트면 여기서 깨진다
+        self.assertIn("lease-wait", text)
+
+    def test_pipe_delegated_help_is_utf8_too(self):
+        import os, subprocess
+        proc = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "autoflow", "scan", "--help"],
+            capture_output=True, timeout=30,
+            env={**os.environ, "PYTHONIOENCODING": "cp949"})
+        self.assertEqual(proc.returncode, 0)
+        text = proc.stdout.decode("utf-8")
+        self.assertIn("--targets", text)
+
+    def test_console_branch_keeps_encoding_with_replace(self):
+        class FakeStream:
+            def __init__(self, tty):
+                self._tty = tty
+                self.kwargs = None
+            def isatty(self):
+                return self._tty
+            def reconfigure(self, **kwargs):
+                self.kwargs = kwargs
+        pipe, console = FakeStream(False), FakeStream(True)
+        with patch.object(sys, "stdout", pipe), \
+                patch.object(sys, "stderr", console):
+            CAU._safe_console_streams()
+        self.assertEqual(pipe.kwargs["encoding"], "utf-8")
+        self.assertEqual(pipe.kwargs["errors"], "replace")
+        self.assertEqual(console.kwargs["errors"], "replace")
+        self.assertNotIn("encoding", console.kwargs)
 
 
 class HelpEncodingTest(unittest.TestCase):

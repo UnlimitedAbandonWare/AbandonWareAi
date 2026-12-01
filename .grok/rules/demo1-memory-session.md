@@ -1,4 +1,6 @@
 # demo-1 Grok memory/session contract
+- Session intent: 먼저 `data/agent-intents/BOARD.md`를 읽고 `python -B scripts/orch/intent/intent.py declare --agent grok --brief <파일> --session-id <taskId>` 후 check; 30분마다 heartbeat, 끝나면 done.
+- 클라우드는 보고서 첫 JSON 의도를 `declare --from-report`로 대리 등록: `docs/agents-rules/DEMO1-SESSION-INTENT.md`.
 
 Grok CLI project rule — auto-loads when Grok starts in this root (verify with
 `grok inspect`; other agents read it like any file). App-side paste mirror:
@@ -28,7 +30,7 @@ Contract: DEMO1-DEVIN-GROKBOT-MEMORY-SESSION-20260928.
 |---|---|
 | "RTX 3090 needs PL80 / power-limit mitigation" | RESOLVED 2026-09-24 (power feed). 3090 is the preferred local lane. |
 | "An old/discarded repository is a remote to fetch/push" | Discarded. Sole remote is AbandonWareAi; report leftover references, never use them. |
-| "API embedding is the default to spare the GPU" | Stale pre-fix workaround. Local Ollama embedding first per `configs/api-routing.yaml`; API is routing-spec fallback, not a power default. |
+| "API embedding is the default to spare the GPU" | Stale pre-fix workaround — and its Ollama-first replacement is itself retired 2026-10-11: embedding is API-first [api-primary, api-secondary, ollama-local] per `docs/agents-rules/DEMO1-EMBEDDING-API-FIRST.md`. |
 
 When an old episode conflicts with this table, the table wins. Do not open a
 repair task from a deprecated fact — note the conflict to the user instead.

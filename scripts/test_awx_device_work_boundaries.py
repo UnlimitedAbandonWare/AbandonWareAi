@@ -115,6 +115,8 @@ class ExistingSourceGuardTest(unittest.TestCase):
     git=guards.ScopedBlockerTests.git
     ps=guards.ScopedBlockerTests.ps
     session=guards.ScopedBlockerTests.session
+    _drain_ps=guards.ScopedBlockerTests._drain_ps
+    _stop_ps_host=guards.ScopedBlockerTests._stop_ps_host
 
     def setUp(self):
         guards.ScopedBlockerTests.setUp(self)

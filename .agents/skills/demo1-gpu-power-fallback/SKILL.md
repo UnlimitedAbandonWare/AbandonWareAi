@@ -1,13 +1,14 @@
 ---
 name: demo1-gpu-power-fallback
-description: Use when a local Ollama/embedding/local-LLM call fails on DESKTOP-M5NOV6K (RTX 3090 power issue resolved) — classify the failure, cap local retry <=1, fall back to the api-routing.yaml API order; product main /chat routing is API/OAuth-first and app-owned
+description: "Use when a local Ollama/LLM call fails on DESKTOP-M5NOV6K and API fallback is needed · GPU 폴백"
+# Use when a local Ollama/LLM call fails on DESKTOP-M5NOV6K and API fallback is needed.
 ---
 
 # demo1 GPU Power Fallback (RTX 3090)
 
 > **2026-09 RESOLVED:** DESKTOP-M5NOV6K RTX 3090의 전력 피크/불안정 이슈는
 > **별도 보조 PSU 전원 투입으로 해결됨**. 3090은 정상 운용 대상이며 로컬
-> Ollama·임베딩·로컬 LLM 작업은 **3090 로컬 우선**이다 (제품 main `/chat`
+> Ollama·임베딩·로컬 LLM 작업은 **3090 로컬 우선**이다 (임베딩 순서만 폐기 → API-first: `docs/agents-rules/DEMO1-EMBEDDING-API-FIRST.md`; 제품 main `/chat`
 > 생성 라우팅은 별개 — API·OAuth 우선·Ollama 마지막 폴백, 앱 코드 소관).
 > "3090이 불안해서" API로 상시 우회하던 구 지침은 폐기 — 이 스킬은 **분류된
 > 명시적 로컬 실패 1건**의 폴백 판정만 얇게 얹는다 — 새 오케스트레이터/HTTP

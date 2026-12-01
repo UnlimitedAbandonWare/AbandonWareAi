@@ -12,6 +12,7 @@
 //   <ledger>/evidence/browser-agent-<ts>.{json,md} (no answer text).
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 
 const ROOT = path.resolve(__dirname, '..');
@@ -21,10 +22,13 @@ const DEFAULT_SUITES = path.join(ROOT, 'configs', 'codex-browser-agent-suites.js
 const DEFAULT_LEDGER = path.join(ROOT, 'data', 'agent-handoff', 'codex-browser-agent');
 const API_ROUTE = /^(?:chatgpt-oauth:|llmrouter\.)/;
 const API_DEAD_SIGNAL = /oauth|stream_required|timeout|blocked_api|local_before_cutoff|unobserved|backend|no_response|provider_not_configured|401|403|429|503/i;
+// Explicitly pass the same producer plan that the aggregate will verify.
+const GOLDEN_CASES = ['C1', 'C2', 'C5', 'C3', 'C4', 'C6', 'C7', 'C8'];
 
 function parseArgs(argv) {
   const a = { base: 'http://127.0.0.1:18180', dryRun: false, only: null,
-    maxCalls: null, ledger: DEFAULT_LEDGER, run: null, suites: DEFAULT_SUITES, headful: false };
+    maxCalls: null, ledger: DEFAULT_LEDGER, run: null, suites: DEFAULT_SUITES, headful: false,
+    offlineSynthetic: false, compareEvidence: null, evidenceStage: 'UNSPECIFIED' };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i];
     if (k === '--base') a.base = argv[++i];
@@ -35,6 +39,9 @@ function parseArgs(argv) {
     else if (k === '--run') a.run = argv[++i];
     else if (k === '--suites') a.suites = path.resolve(ROOT, argv[++i]);
     else if (k === '--headful') a.headful = true;
+    else if (k === '--offline-synthetic') a.offlineSynthetic = true;
+    else if (k === '--compare-evidence') a.compareEvidence = path.resolve(ROOT, argv[++i]);
+    else if (k === '--evidence-stage') a.evidenceStage = argv[++i];
     else throw Error('unknown_arg:' + k);
   }
   const url = new URL(a.base);
@@ -45,7 +52,147 @@ function parseArgs(argv) {
   if (a.maxCalls != null && (!Number.isInteger(a.maxCalls) || a.maxCalls < 0 || a.maxCalls > 25))
     throw Error('invalid_max_calls');
   if (a.run != null && !/^[A-Za-z0-9_.:-]{1,80}$/.test(a.run)) throw Error('invalid_run');
+  if (a.offlineSynthetic && a.only && a.only !== 'fault') throw Error('offline_synthetic_requires_fault');
+  if (!['candidate', 'source', 'UNSPECIFIED'].includes(a.evidenceStage)) throw Error('invalid_evidence_stage');
   return a;
+}
+
+function sha(value) { return crypto.createHash('sha256').update(value).digest('hex'); }
+function fileIdentity(file, root = ROOT) {
+  return { path: path.relative(root, file).replace(/\\/g, '/'),
+    sha256: fs.existsSync(file) && fs.statSync(file).isFile() ? sha(fs.readFileSync(file)) : null };
+}
+function observations(rows, expected) {
+  if (!Array.isArray(rows) || !rows.length) return 'NOT_RUN';
+  if (rows.some(r => r.verdict === 'FAIL')) return 'FAIL';
+  if (rows.some(r => /^BLOCKED/.test(r.verdict))) return 'BLOCKED';
+  if (rows.length !== expected || rows.some(r => r.verdict !== 'PASS')) return 'PARTIAL';
+  return 'PASS';
+}
+function aggregate(suites) {
+  if (!suites.length) return 'NOT_RUN';
+  if (suites.some(s => s.verdict === 'FAIL')) return 'FAIL';
+  if (suites.some(s => /^BLOCKED/.test(s.verdict))) return 'BLOCKED';
+  if (suites.every(s => s.verdict === 'PLANNED')) return 'PLANNED';
+  return suites.every(s => s.verdict === 'PASS') ? 'PASS' : 'PARTIAL';
+}
+
+function exactObservations(rows, expected, identity) {
+  const keys = rows.map(identity);
+  return expected.length > 0 && keys.length === expected.length && new Set(keys).size === keys.length
+    && keys.every(key => expected.includes(key));
+}
+
+// Read only regular PNGs belonging to this run's shot directory. Inspect path
+// components before reading bytes so a reparse target is never used as evidence.
+function verifyScreenshot(cell, shotDir) {
+  if (!cell.screenshotCaptured) return { state: 'NOT_CAPTURED' };
+  if (typeof cell.screenshot !== 'string' || !cell.screenshot) return { state: 'PATH_MISSING' };
+  if (!/^[a-f0-9]{64}$/.test(cell.screenshotSha256 || '')) return { state: 'SHA_MISSING_OR_INVALID' };
+  const root = path.resolve(shotDir), file = path.resolve(cell.screenshot);
+  const relative = path.relative(root, file);
+  if (!relative || relative.startsWith('..') || path.isAbsolute(relative) || !file.toLowerCase().endsWith('.png'))
+    return { state: 'OUTSIDE_RUN_OR_NOT_PNG' };
+  try {
+    const parsed = path.parse(file);
+    let current = parsed.root;
+    for (const part of file.slice(parsed.root.length).split(path.sep)) {
+      current = path.join(current, part);
+      const stat = fs.lstatSync(current);
+      if (stat.isSymbolicLink()) return { state: 'REPARSE_PATH' };
+      if (current !== file && !stat.isDirectory()) return { state: 'NOT_REGULAR_PATH' };
+    }
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size > 32 * 1024 * 1024) return { state: 'NOT_REGULAR_PNG' };
+    const bytes = fs.readFileSync(file), digest = sha(bytes);
+    if (digest !== cell.screenshotSha256) return { state: 'SHA_MISMATCH' };
+    const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+    if (bytes.length < 45 || !bytes.subarray(0, 8).equals(signature)
+        || bytes.readUInt32BE(8) !== 13 || bytes.toString('ascii', 12, 16) !== 'IHDR'
+        || !bytes.readUInt32BE(16) || !bytes.readUInt32BE(20)
+        || !bytes.subarray(-12).equals(Buffer.from([0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])))
+      return { state: 'INVALID_PNG' };
+    return { state: 'VALID', sha256: digest, bytes: bytes.length,
+      width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
+  } catch (error) {
+    return { state: error.code === 'ENOENT' ? 'FILE_MISSING' : 'FILE_UNREADABLE' };
+  }
+}
+
+// Static assets are served only from the template's explicit JS/CSS list.
+// No request is forwarded to a product service, model, audio or external host.
+function offlineAssets() {
+  const template = path.join(ROOT, 'main/resources/templates/chat-ui.html');
+  const files = new Map([['/chat-ui', template]]);
+  const html = fs.readFileSync(template, 'utf8');
+  for (const match of html.matchAll(/(?:src|href)=["'](\/[^"']+\.(?:js|css)(?:\?[^"']*)?)["']/g)) {
+    const pathname = new URL(match[1], 'http://fixture.invalid').pathname;
+    if (pathname.includes('..')) throw Error('invalid_fixture_asset');
+    files.set(pathname, path.join(ROOT, 'main/resources/static', pathname));
+  }
+  return files;
+}
+
+async function routeOffline(ctx, origin, scenario, failures) {
+  const files = offlineAssets();
+  const seen = new Map();
+  const state = { cancelled: false, acknowledged: false };
+  if (typeof ctx.routeWebSocket !== 'function') throw Error('offline_websocket_interception_unavailable');
+  await ctx.routeWebSocket('**/*', ws => {
+    failures.push('unexpected_fixture_websocket:' + sha(ws.url()));
+    ws.close();
+  });
+  await ctx.route('**/*', async route => {
+    const req = route.request(), u = new URL(req.url()), method = req.method();
+    const json = value => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(value) });
+    if (u.origin === origin) {
+      if (method === 'POST' && u.pathname === '/api/chat/stream') return route.continue();
+      if (scenario === 'cancel-late' && method === 'POST'
+          && ['/api/chat/ack', '/api/chat/cancel'].includes(u.pathname)) {
+        let payload;
+        try { payload = req.postDataJSON(); } catch { /* rejected below */ }
+        if (payload && Number(payload.sessionId) === 424242 && payload.runToken === 'synthetic-run') {
+          if (u.pathname === '/api/chat/ack' && ['ready', 'final', 'recovery'].includes(payload.phase)) {
+            state.acknowledged = true; return json({ acknowledged: true, fixture: true });
+          }
+          if (u.pathname === '/api/chat/cancel') { state.cancelled = true; return route.continue(); }
+        }
+      }
+      if (method === 'HEAD' && u.pathname === '/api/chat/ui-heartbeat')
+        return route.fulfill({ status: 200, body: '' });
+      if (method === 'GET') {
+        if (scenario === 'cancel-late' && u.pathname === '/api/chat/sessions/424242'
+            && u.searchParams.get('restoreProbe') === 'true')
+          return json({ id: 424242, found: true, messages: [], turnTraces: [], fixture: true });
+        if (scenario === 'cancel-late' && u.pathname === '/api/chat/state' && u.searchParams.get('sessionId') === '424242')
+          return json({ sessionId: 424242, runToken: 'synthetic-run', terminal: state.cancelled,
+            runStatus: state.cancelled ? 'cancelled' : 'running', persisted: false, attachable: false, fixture: true });
+        if (u.pathname === '/api/chat/models') return json([{ id: 'chatgpt-oauth:fixture-only',
+          modelId: 'chatgpt-oauth:fixture-only', provider: 'fixture', selectable: true, defaultChoice: true }]);
+        if (u.pathname === '/api/chat/sessions') return json([]);
+        if (u.pathname === '/api/settings/preferences') return json({ revision: 0, hash: null,
+          defaultsVersion: 'offline-fixture-v1', overrides: {},
+          effective: { model: 'chatgpt-oauth:fixture-only', modelSelectionMode: 'strict',
+            executionMode: 'AUTO', searchMode: 'AUTO', useRag: false }, factoryDefaults: {}, sources: {} });
+        if (u.pathname === '/api/chat/ui-heartbeat') return json({ status: 'fixture' });
+        if (u.pathname === '/demo/nova/config') return json({ enabled: false });
+        if (u.pathname === '/agent/db-context/pipeline-health') return json({ status: 'fixture' });
+        if (u.pathname === '/favicon.ico') return route.fulfill({ status: 204, body: '' });
+        const file = files.get(u.pathname);
+        if (file && fs.existsSync(file) && fs.statSync(file).isFile()) {
+          const body = fs.readFileSync(file);
+          seen.set(u.pathname, { ...fileIdentity(file), responseSha256: sha(body), source: 'fixture-local-file' });
+          return route.fulfill({ status: 200, contentType: u.pathname === '/chat-ui' ? 'text/html; charset=utf-8'
+            : file.endsWith('.css') ? 'text/css' : 'text/javascript', body });
+        }
+      }
+    }
+    const knownPaths = { '/api/diagnostics/debug/events/page': 'trace-event-page',
+      '/api/chat/sessions/424242': 'fixture-session-detail', '/api/assist/bootstrap': 'assist-bootstrap' };
+    failures.push('unexpected_fixture_request:' + method + ':' + (knownPaths[u.pathname] || sha(u.origin + u.pathname)));
+    return route.abort('blockedbyclient');
+  });
+  return { assets: seen, state };
 }
 
 function defaultDeps() {
@@ -81,31 +228,48 @@ function defaultDeps() {
 async function faultSuiteDriver(suite, opts) {
   const { createFaultFixture } = require('./chat_ui_browser_fault_fixture.js');
   let chromium;
-  try { ({ chromium } = require('playwright')); }
-  catch (e) { return { verdict: 'NOT_RUN', reasons: ['PLAYWRIGHT_MISSING'], cells: [] }; }
+  let automationVersion = 'NOT_OBSERVED';
+  for (const module of ['playwright', 'playwright-core', path.join(ROOT, 'var/input-verify/node_modules/playwright-core')]) {
+    try { ({ chromium } = require(module)); automationVersion = require(module + '/package.json').version; break; }
+    catch { /* installed candidates only */ }
+  }
+  if (!chromium) return { verdict: 'NOT_RUN', reasons: ['PLAYWRIGHT_MISSING'], cells: [] };
   const targetPort = Number(new URL(opts.base).port) || 18180;
-  const browser = await chromium.launch({ channel: 'msedge', headless: true });
+  const browser = await chromium.launch({ channel: opts.offlineSynthetic ? 'chrome' : 'msedge',
+    headless: true, args: ['--disable-gpu'], timeout: 15000 });
+  const browserVersion = browser.version();
   const cells = [];
   try {
     for (const scenario of suite.scenarios || ['error-late']) {
       const fixture = createFaultFixture({ targetPort, scenario, lateDelayMs: 75 });
       await new Promise(r => fixture.listen(0, '127.0.0.1', r));
       const port = fixture.address().port;
+      let ctx, page;
+      const fixtureFailures = [], pageErrors = [];
+      let phase = 'context';
       try {
-        const ctx = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
-        const page = await ctx.newPage();
-        const pageErrors = [];
+        ctx = await browser.newContext({ viewport: { width: 1440, height: 1000 }, serviceWorkers: 'block' });
+        const offline = opts.offlineSynthetic
+          ? await routeOffline(ctx, 'http://127.0.0.1:' + port, scenario, fixtureFailures) : null;
+        page = await ctx.newPage();
         page.on('pageerror', e => pageErrors.push(String(e).split('\n')[0].slice(0, 120)));
         const t0 = Date.now();
+        phase = 'navigate';
         await page.goto('http://127.0.0.1:' + port + '/chat-ui', { waitUntil: 'domcontentloaded' });
+        phase = 'input';
         await page.locator('#messageInput').waitFor({ timeout: 15000 });
+        if (opts.offlineSynthetic) {
+          await page.waitForFunction(() => document.querySelector('#modelSelect')?.dataset.awxSettingsReady === 'ready',
+            null, { timeout: 5000 });
+        }
         await page.locator('#messageInput').fill('browser-agent fault probe');
+        phase = 'send';
         await page.locator('#sendBtn').click();
         let lateGrowth = 0;
         if (scenario === 'cancel-late') {
           await page.waitForTimeout(400);
           const stop = page.locator('#stopBtn');
-          if (await stop.count()) await stop.click().catch(() => {});
+          await stop.click({ timeout: 5000 });
           const len = () => page.evaluate(
             `(()=>[...document.querySelectorAll('[data-message-role="assistant"],.message.assistant')]
               .map(e=>e.innerText||'').join('').length)()`);
@@ -122,33 +286,57 @@ async function faultSuiteDriver(suite, opts) {
             status: (document.querySelector('#modelStatus,#traceStatus') || {}).innerText || '' };
         })()`);
         const shot = path.join(opts.shotDir, 'fault-' + scenario + '.png');
-        await page.screenshot({ path: shot }).catch(() => {});
+        let screenshotCaptured = false;
+        let screenshotSha256 = null;
+        try {
+          await page.screenshot({ path: shot });
+          const bytes = fs.readFileSync(shot);
+          screenshotCaptured = bytes.length > 0;
+          screenshotSha256 = screenshotCaptured ? sha(bytes) : null;
+        } catch { /* explicit failure reason below */ }
         const surfaced = snap.notices.length > 0 || snap.assistants.length > 0
           || /error|오류|실패|cancel|취소|지연/i.test(snap.status);
-        const reasons = pageErrors.slice();
+        const reasons = pageErrors.concat(fixtureFailures);
+        if (!screenshotCaptured) reasons.push('screenshot_not_captured');
+        if (offline && scenario === 'cancel-late' && (!offline.state.acknowledged || !offline.state.cancelled))
+          reasons.push('fixture_cancel_not_observed');
         if (!surfaced) reasons.push('no_error_surface');
         if (lateGrowth > 0) reasons.push('late_tokens_after_stop:' + lateGrowth);
         cells.push({ scenario, verdict: reasons.length ? 'FAIL' : 'PASS', reasons,
-          ms: Date.now() - t0, screenshot: shot });
-        await ctx.close();
+          observed: true, ms: Date.now() - t0, screenshot: shot, screenshotCaptured, screenshotSha256,
+          dataSource: opts.offlineSynthetic ? 'offline-synthetic' : 'live-loopback-fixture',
+          assets: offline ? [...offline.assets.values()] : [],
+          fixtureLifecycle: offline ? offline.state : null });
       } catch (e) {
-        cells.push({ scenario, verdict: 'FAIL',
-          reasons: ['driver:' + String(e.message || e).split('\n')[0].slice(0, 120)] });
+        const shot = path.join(opts.shotDir, 'fault-' + scenario + '-driver-failure.png');
+        let screenshotCaptured = false, screenshotSha256 = null;
+        try {
+          await page.screenshot({ path: shot, timeout: 5000 });
+          screenshotSha256 = sha(fs.readFileSync(shot)); screenshotCaptured = true;
+        } catch { /* keep failure explicit */ }
+        cells.push({ scenario, verdict: 'FAIL', observed: false, screenshot: shot, screenshotCaptured, screenshotSha256,
+          reasons: ['driver:' + phase + ':' + String(e.message || e).split('\n')[0].slice(0, 120)]
+            .concat(fixtureFailures, pageErrors, screenshotCaptured ? [] : ['screenshot_not_captured']) });
       } finally {
+        fixture.closeAllConnections();
+        if (ctx) await ctx.close();
         await new Promise(r => fixture.close(r));
       }
     }
   } finally {
     await browser.close();
   }
-  return { verdict: cells.every(c => c.verdict === 'PASS') ? 'PASS' : 'FAIL',
-    cells, generations: 0 };
+  return { verdict: observations(cells, (suite.scenarios || ['error-late']).length),
+    cells, generations: 0, browserVersion, automationVersion };
 }
 
 // ---------- suite runners ----------------------------------------------------
 function lastJson(stdout) {
-  const line = (stdout || '').trim().split('\n').filter(Boolean).pop();
-  try { return line ? JSON.parse(line) : null; } catch { return null; }
+  for (const line of (stdout || '').trim().split('\n').reverse()) {
+    try { const value = JSON.parse(line); if (value && typeof value === 'object' && !Array.isArray(value)) return value; }
+    catch { /* child tools can emit a human-readable summary after JSON */ }
+  }
+  return null;
 }
 
 function spawnTool(deps, toolRel, args, extra, suite, ctx) {
@@ -185,37 +373,70 @@ async function dispatchSuite(suite, ctx) {
         '--base', opts.base, '--run', run, '--max-calls', String(sends)]
         .concat(opts.headful ? ['--headful'] : []), null, suite, ctx);
       const j = r.json || {};
-      const items = (j.items || []).map(i => ({ selected: i.selected, observed: i.observed,
+      const items = (Array.isArray(j.items) ? j.items : []).map(i => ({ index: i.index,
+        selected: i.selected, observed: i.observed, complete: i.complete, answerPresent: i.answerPresent,
         http: i.http, ms: i.ms, result: i.result, purpose: i.purpose }));
+      const expected = (suite.prompts || []).map((_p, index) => index);
+      const complete = exactObservations(items, expected, i => Number.isInteger(i.index) ? i.index : null);
+      const contradiction = items.some(i => i.result === 'OK' && (!Number.isInteger(i.http)
+        || i.http < 200 || i.http >= 300 || i.complete === false || i.answerPresent === false));
+      const callsValid = Number.isInteger(j.calls) && j.calls >= expected.length && j.calls <= sends;
       const verdict = j.verdict === 'ALL_OK' ? 'PASS'
         : j.verdict === 'NOT_RUN' ? 'NOT_RUN' : 'FAIL';
-      return { id: suite.id, verdict, generations: j.calls || 0, items,
-        reasons: j.verdict && verdict === 'FAIL' ? [j.verdict] : (j.reason ? [j.reason] : []),
+      const checked = verdict !== 'PASS' ? verdict : !items.length ? 'NOT_RUN'
+        : contradiction || items.some(i => i.result !== 'OK') ? 'FAIL'
+        : !complete ? 'PARTIAL' : !callsValid ? 'FAIL' : 'PASS';
+      return { id: suite.id, verdict: r.status !== 0 && checked === 'PASS' ? 'FAIL' : checked, generations: j.calls || 0, items,
+        observationPlan: { expectedIndices: expected, reported: items.length, complete },
+        reasons: (j.verdict && verdict === 'FAIL' ? [j.verdict] : (j.reason ? [j.reason] : []))
+          .concat(!r.json ? ['result_json_missing'] : !Array.isArray(j.items) ? ['observation_list_missing']
+            : !items.length ? ['zero_observations'] : [])
+          .concat(r.status !== 0 ? ['tool_exit_' + r.status] : [])
+          .concat(contradiction ? ['contradictory_observation'] : [])
+          .concat(items.length && !complete ? ['incomplete_or_duplicate_observations'] : [])
+          .concat(verdict === 'PASS' && complete && !callsValid ? ['reported_calls_inconsistent'] : []),
         report: j.report, apiDead: items.length > 0 && items.every(i =>
           i.result && i.result !== 'OK' && API_DEAD_SIGNAL.test(String(i.result) + ' ' + String(i.http))) };
     }
     case 'golden': {
       const sends = Math.min(10, ctx.remaining());
       const r = spawnTool(deps, toolRel, ['--base', opts.base, '--purpose', 'quality',
-        '--run', run, '--max-sends', String(sends), '--repeat', '1'], null, suite, ctx);
+        '--run', run, '--max-sends', String(sends), '--repeat', '1', '--only', GOLDEN_CASES.join(',')], null, suite, ctx);
       const j = r.json || {};
-      const rows = (j.results || []).map(x => ({ id: x.id, verdict: x.verdict,
+      const rows = (Array.isArray(j.results) ? j.results : []).map(x => ({ id: x.id, round: x.round, verdict: x.verdict,
         requestedModel: x.requestedModel, observedModel: x.observedModel,
         reasons: x.reasons || [] }));
-      const fails = rows.filter(x => x.verdict === 'FAIL').length;
       const blocked = rows.filter(x => x.verdict === 'BLOCKED').length;
-      const verdict = !j.results ? 'FAIL' : fails ? 'FAIL' : blocked ? 'BLOCKED' : 'PASS';
+      const expected = GOLDEN_CASES.map(id => id + ':1');
+      const complete = exactObservations(rows, expected, x => Number.isInteger(x.round) ? x.id + ':' + x.round : null);
+      const observed = observations(rows, expected.length);
+      const verdict = r.status !== 0 && !blocked ? 'FAIL' : observed === 'PASS' && !complete ? 'PARTIAL' : observed;
       const sendsDone = j.sends || 0;
       return { id: suite.id, verdict, generations: sendsDone, rows,
-        reasons: rows.flatMap(x => (x.reasons || []).map(rr => x.id + ':' + rr)).slice(0, 12),
+        observationPlan: { expectedCases: expected, reported: rows.length, complete },
+        reasons: rows.flatMap(x => (x.reasons || []).map(rr => x.id + ':' + rr)).slice(0, 12)
+          .concat(!r.json ? ['result_json_missing'] : !Array.isArray(j.results) ? ['observation_list_missing']
+            : !rows.length ? ['zero_observations'] : verdict === 'BLOCKED' ? ['blocked_observations']
+            : verdict === 'PARTIAL' ? ['unobserved_results'] : [])
+          .concat(rows.length && !complete ? ['incomplete_or_duplicate_observations'] : []),
         output: j.output,
         apiDead: sendsDone > 0 && rows.length > 0 && rows.every(x => x.verdict !== 'PASS')
           && rows.some(x => (x.reasons || []).some(rr => API_DEAD_SIGNAL.test(rr))) };
     }
     case 'fault': {
-      const out = await deps.faultDriver(suite, { base: opts.base, shotDir });
-      return { id: suite.id, verdict: out.verdict, generations: 0,
-        cells: out.cells || [], reasons: out.reasons || [] };
+      const out = await deps.faultDriver(suite, { base: opts.base, shotDir, offlineSynthetic: !!opts.offlineSynthetic });
+      const cells = out.cells || [];
+      const expectedScenarios = suite.scenarios || ['error-late'];
+      const complete = cells.every(c => c.observed === true)
+        && JSON.stringify(cells.map(c => c.scenario).sort()) === JSON.stringify(expectedScenarios.slice().sort());
+      const screenshotFailed = cells.some(c => c.verdict === 'PASS' && (!c.screenshotCaptured || !c.screenshotSha256));
+      const verdict = out.verdict !== 'PASS' ? out.verdict : screenshotFailed ? 'FAIL'
+        : !complete && cells.length ? 'PARTIAL' : observations(cells, expectedScenarios.length);
+      return { id: suite.id, verdict, generations: 0,
+        cells, browserVersion: out.browserVersion || 'NOT_OBSERVED',
+        automationVersion: out.automationVersion || 'NOT_OBSERVED',
+        reasons: (out.reasons || []).concat(screenshotFailed ? ['screenshot_not_captured'] : [])
+          .concat(!cells.length ? ['zero_observations'] : !complete ? ['incomplete_scenarios'] : []) };
     }
     case 'fullapp': {
       const user = process.env.DEMO1_TEST_USER, pass = process.env.DEMO1_TEST_PASS,
@@ -227,9 +448,11 @@ async function dispatchSuite(suite, ctx) {
       const r = spawnTool(deps, toolRel, [opts.base, '--model-purpose', 'regression', '--run', run],
         { input: fixture }, suite, ctx);
       const j = r.json || {};
-      const verdict = r.status === 0 ? 'PASS' : 'FAIL';
+      const verdict = r.status !== 0 ? 'FAIL' : Number.isInteger(j.fullApplicationBrowserChecks)
+        && j.fullApplicationBrowserChecks > 0 ? 'PASS' : 'NOT_RUN';
       return { id: suite.id, verdict, generations: 0,
-        reasons: r.status === 0 ? [] : ['phase2_exit_' + r.status],
+        reasons: r.status !== 0 ? ['phase2_exit_' + r.status] : verdict === 'NOT_RUN'
+          ? [j.fullApplicationBrowserChecks === 0 ? 'zero_observations' : 'check_count_missing'] : [],
         checks: j.fullApplicationBrowserChecks, modelPolicy: j.modelPolicy || null };
     }
     case 'gesture': {
@@ -244,11 +467,17 @@ async function dispatchSuite(suite, ctx) {
       const r = spawnTool(deps, toolRel, ['--live', '--tier', 'smoke', '--max-gen', String(sends),
         '--purpose', 'smoke', '--run', run, '--base', opts.base], null, suite, ctx);
       const j = r.json || {};
-      const verdict = j.verdict === 'DONE' ? (j.summary && j.summary.fail ? 'FAIL' : 'PASS')
-        : j.verdict === 'NOT_RUN' ? 'NOT_RUN' : 'FAIL';
+      const s = j.summary;
+      const valid = s && ['cells', 'pass', 'fail', 'blocked', 'not_observed'].every(k => Number.isInteger(s[k]) && s[k] >= 0)
+        && (s.fixtureCells == null || Number.isInteger(s.fixtureCells) && s.fixtureCells >= 0);
+      const verdict = j.verdict === 'NOT_RUN' ? 'NOT_RUN' : j.verdict !== 'DONE' ? 'FAIL'
+        : !valid || !s.cells ? 'NOT_RUN' : s.fail ? 'FAIL' : s.blocked ? 'BLOCKED'
+        : s.not_observed || s.pass !== s.cells + (s.fixtureCells || 0) ? 'PARTIAL' : r.status !== 0 ? 'FAIL' : 'PASS';
       return { id: suite.id, verdict, generations: 0,
         summary: j.summary, report: j.report,
-        reasons: j.reason ? [j.reason] : [],
+        reasons: (j.reason ? [j.reason] : []).concat(!valid ? ['summary_missing_or_invalid']
+          : !s.cells ? ['zero_observations'] : s.blocked ? ['blocked_observations']
+          : s.not_observed ? ['unobserved_cells'] : verdict === 'PARTIAL' ? ['incomplete_cells'] : []),
         apiDead: j.summary && j.summary.blocked > 0 && j.summary.pass === 0 };
     }
     case 'trace': {
@@ -260,8 +489,14 @@ async function dispatchSuite(suite, ctx) {
         reasons: ['trace_dock_testids_absent'], generations: 0 };
       if (r.status === 5) return { id: suite.id, verdict: 'NOT_RUN',
         reasons: ['PLAYWRIGHT_MISSING'], generations: 0 };
-      return { id: suite.id, verdict: r.status === 0 ? 'PASS' : 'FAIL', generations: 0,
-        reasons: r.status === 0 ? [] : ['probe_exit_' + r.status], out: outJson };
+      const j = r.json || {};
+      const checked = j.acceptance && j.acceptance.scope === 'trace-dock-only'
+        && j.acceptance.individualChecks === 'PASS' && j.acceptance.assetEvidence === 'PASS';
+      return { id: suite.id, verdict: r.status !== 0 ? 'FAIL' : j.verdict === 'PASS'
+        && j.evidenceVerdict === 'PASS' && checked ? 'PASS' : j.evidenceVerdict === 'FAIL' ? 'FAIL' : 'NOT_RUN',
+        checks: checked ? 1 : 0, generations: 0,
+        reasons: r.status !== 0 ? ['probe_exit_' + r.status] : !r.json ? ['result_json_missing']
+          : !checked ? ['trace_observations_missing'] : j.evidenceVerdict !== 'PASS' ? ['trace_evidence_not_complete'] : [], out: outJson };
     }
     default:
       return { id: suite.id, verdict: 'NOT_RUN', reasons: ['unknown_suite'], generations: 0 };
@@ -273,18 +508,43 @@ async function runAgent(opts, deps) {
   deps = deps || defaultDeps();
   const cfg = JSON.parse(fs.readFileSync(opts.suites, 'utf8'));
   const run = opts.run || ('cba-' + Date.now().toString(36));
-  const maxGens = Math.min(cfg.maxApiGenerationsPerRun || 25, opts.maxCalls == null ? 25 : opts.maxCalls);
+  const maxGens = opts.offlineSynthetic ? 0
+    : Math.min(cfg.maxApiGenerationsPerRun || 25, opts.maxCalls == null ? 25 : opts.maxCalls);
   const ledgerDir = opts.ledger;
   const evDir = path.join(ledgerDir, 'evidence');
   const shotDir = path.join(evDir, 'shots-' + run);
   fs.mkdirSync(shotDir, { recursive: true });
+  const onlyList = opts.only ? String(opts.only).split(',').map(s => s.trim()).filter(Boolean)
+    : opts.offlineSynthetic ? ['fault'] : null;
+  const wanted = onlyList ? cfg.suites.filter(s => onlyList.includes(s.id)) : cfg.suites;
 
   const result = { tool: 'codex_browser_agent', schema: 'awx.codex-browser-agent.v1',
     run, base: opts.base, dryRun: !!opts.dryRun, at: new Date().toISOString(),
-    maxGenerations: maxGens, preflight: {}, suites: [] };
+    mode: opts.offlineSynthetic ? 'offline-synthetic' : 'local-live',
+    stage: opts.evidenceStage || 'UNSPECIFIED', maxGenerations: maxGens, preflight: {}, suites: [] };
+  if (onlyList && (wanted.length !== onlyList.length || opts.offlineSynthetic && onlyList.some(s => s !== 'fault'))) {
+    result.verdict = 'USAGE'; result.reason = 'unknown_or_disallowed_suite:' + opts.only;
+    return finish(result, evDir);
+  }
+  const inputFiles = [__filename, opts.suites, ...wanted.map(s => path.resolve(ROOT, s.tool))];
+  if (opts.offlineSynthetic) inputFiles.push(...offlineAssets().values());
+  const snapshotInputs = () => [...new Set(inputFiles)].sort().map(f => fileIdentity(f));
+  const inputsBefore = snapshotInputs();
+  result.conditions = { mode: result.mode, stage: result.stage, suites: wanted,
+    base: opts.offlineSynthetic ? 'EPHEMERAL_LOCAL_FIXTURE' : opts.base,
+    faultViewport: { width: 1440, height: 1000 }, node: process.version, platform: process.platform,
+    arch: process.arch, execution: { dryRun: !!opts.dryRun, headful: !!opts.headful,
+      maxGenerations: maxGens }, inputs: inputsBefore, inputScope: opts.offlineSynthetic
+      ? 'runner-fixture-template-and-explicit-assets' : 'runner-and-tools-only:served-assets-NOT_RUN' };
 
   // Preflight: catalog + policy resolves + budget (0 generations).
   let catalog = [];
+  let remaining = 0;
+  let apiBlockedAtStart = false;
+  if (opts.offlineSynthetic) {
+    Object.assign(result.preflight, { catalog: 'NOT_APPLICABLE', policy: 'NOT_APPLICABLE',
+      budget: 'NOT_APPLICABLE', modelObserved: 'NOT_APPLICABLE' });
+  } else {
   try { catalog = await deps.getCatalog(opts.base); }
   catch (e) { result.preflight.catalog = 'ERR:' + String(e.message || e).slice(0, 80); }
   const selectable = Array.isArray(catalog) ? catalog.filter(m => m.selectable !== false) : [];
@@ -301,17 +561,12 @@ async function runAgent(opts, deps) {
   }
   const cap = deps.policy(['budget', '--run', run]);
   const alreadyUsed = cap.used || 0;
-  let remaining = Math.max(0, Math.min(cap.remaining == null ? maxGens : cap.remaining, maxGens - alreadyUsed));
+  remaining = Math.max(0, Math.min(cap.remaining == null ? maxGens : cap.remaining, maxGens - alreadyUsed));
   result.preflight.budget = { limit: maxGens, usedBefore: alreadyUsed, remaining };
+  apiBlockedAtStart = apiSelectable.length === 0;
+  }
 
   const ctx = { deps, opts, run, shotDir, ledgerDir, remaining: () => remaining };
-  const onlyList = opts.only ? String(opts.only).split(',').map(s => s.trim()).filter(Boolean) : null;
-  const wanted = onlyList ? cfg.suites.filter(s => onlyList.includes(s.id)) : cfg.suites;
-  if (onlyList && !wanted.length) {
-    result.verdict = 'USAGE'; result.reason = 'unknown_suite:' + opts.only;
-    return finish(result, evDir);
-  }
-  const apiBlockedAtStart = apiSelectable.length === 0;
 
   for (const suite of wanted) {
     const row = { id: suite.id, title: suite.title, tool: suite.tool,
@@ -331,30 +586,66 @@ async function runAgent(opts, deps) {
     }
     if (opts.dryRun) { row.verdict = 'PLANNED'; result.suites.push(row); continue; }
     const t0 = deps.now();
-    const rowsBefore = deps.usageRows(run).length;
+    const rowsBefore = opts.offlineSynthetic ? 0 : deps.usageRows(run).length;
     let out;
     try { out = await runSuite(suite, ctx); }
     catch (e) { out = { verdict: 'FAIL', reasons: ['runner:' + String(e.message || e).split('\n')[0].slice(0, 120)] }; }
     out.ms = deps.now() - t0;
     // Generation count is the usage-ledger delta under this run id (authoritative;
     // child tools record every send with --run <run>).
-    out.generations = Math.max(0, deps.usageRows(run).length - rowsBefore);
+    out.generations = opts.offlineSynthetic ? 0 : Math.max(0, deps.usageRows(run).length - rowsBefore);
     Object.assign(row, out);
     if (out.generations) remaining -= out.generations;
     if (out.apiDead) ctx.apiDead = true;
     result.suites.push(row);
   }
 
-  const used = deps.usageRows(run);
+  const used = opts.offlineSynthetic ? [] : deps.usageRows(run);
   result.generations = { run, used: used.length, limit: maxGens,
     perModel: used.reduce((m, r) => { m[r.model] = (m[r.model] || 0) + 1; return m; }, {}),
     codes: used.reduce((m, r) => { m[String(r.code)] = (m[String(r.code)] || 0) + 1; return m; }, {}) };
   result.publicSends = 0;
-  const fails = result.suites.filter(s => s.verdict === 'FAIL').length;
-  const notRun = result.suites.filter(s => s.verdict === 'NOT_RUN').length;
-  result.verdict = apiBlockedAtStart && result.suites.some(s => s.estGenerations > 0) ? 'BLOCKED_API'
-    : fails ? 'FAIL' : notRun ? 'PARTIAL' : 'PASS';
+  const observedVerdict = aggregate(result.suites);
+  result.verdict = observedVerdict === 'FAIL' ? 'FAIL'
+    : apiBlockedAtStart && result.suites.some(s => s.estGenerations > 0) ? 'BLOCKED_API' : observedVerdict;
+  const inputsAfter = snapshotInputs();
+  const missing = inputsBefore.some(i => !i.sha256) || inputsAfter.some(i => !i.sha256);
+  const drift = JSON.stringify(inputsBefore) !== JSON.stringify(inputsAfter);
+  result.inputCurrentness = missing ? 'MISSING' : drift ? 'DRIFT' : 'MATCH_DECLARED_INPUTS_ONLY';
+  if (missing || drift) { result.verdict = 'FAIL'; result.reason = 'input_' + result.inputCurrentness.toLowerCase(); }
+  result.conditions.browserVersions = result.suites.filter(s => s.browserVersion).map(s => s.browserVersion);
+  result.conditions.automationVersions = result.suites.filter(s => s.automationVersion).map(s => s.automationVersion);
+  result.conditions.conditionHash = sha(JSON.stringify(result.conditions));
+  result.history = compareHistorical(opts.compareEvidence, result);
+  result.acceptance = { scope: result.mode, officialSimulator: 'NOT_RUN', physicalGlasses: 'NOT_RUN',
+    sourceApplied: 'NOT_ASSERTED', liveModel: opts.offlineSynthetic ? 'NOT_RUN' : 'SUITE_SPECIFIC' };
   return finish(result, evDir);
+}
+
+function compareHistorical(file, current) {
+  if (!file) return { state: 'NO_REFERENCE', reusedExecution: false };
+  let prior;
+  try { prior = JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch { return { state: 'REFERENCE_UNREADABLE', reusedExecution: false }; }
+  const priorConditions = prior.conditions;
+  const validHash = priorConditions && priorConditions.conditionHash
+    === sha(JSON.stringify(Object.fromEntries(Object.entries(priorConditions).filter(([k]) => k !== 'conditionHash'))));
+  if (!validHash || !current.conditions || current.stage === 'UNSPECIFIED')
+    return { state: 'REFERENCE_INCOMPLETE', reusedExecution: false };
+  const same = priorConditions.conditionHash === current.conditions.conditionHash;
+  if (same && prior.verdict === 'PASS') {
+    if (typeof prior.run !== 'string' || !/^[A-Za-z0-9_.:-]{1,80}$/.test(prior.run))
+      return { state: 'REFERENCE_INCOMPLETE', reusedExecution: false };
+    const root = path.join(path.dirname(file), 'shots-' + prior.run);
+    const cells = (prior.suites || []).flatMap(s => s.cells || []);
+    for (const cell of cells) {
+      if (verifyScreenshot(cell, root).state !== 'VALID')
+        return { state: 'REFERENCE_ARTIFACT_INVALID', reusedExecution: false };
+    }
+  }
+  return { state: same ? 'MATCH_RECORDED_INPUTS_ONLY' : 'CONDITIONS_DIFFER',
+    priorVerdict: prior.verdict, reusedExecution: false,
+    scope: 'input-currentness-only;not-a-new-PASS;not-source-or-device-proof' };
 }
 
 function finish(result, evDir) {
@@ -362,12 +653,46 @@ function finish(result, evDir) {
   const jsonPath = path.join(evDir, 'browser-agent-' + stamp + '.json');
   const mdPath = path.join(evDir, 'browser-agent-' + stamp + '.md');
   result.evidence = { json: jsonPath, md: mdPath };
+  const shotDir = path.join(evDir, 'shots-' + result.run);
+  for (const suite of result.suites.filter(s => s.id === 'fault')) {
+    const imagePaths = new Set();
+    for (const cell of suite.cells || []) {
+      cell.screenshotVerification = verifyScreenshot(cell, shotDir);
+      if (cell.screenshotVerification.state === 'VALID') {
+        const resolved = path.resolve(cell.screenshot);
+        const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+        if (imagePaths.has(key)) cell.screenshotVerification = { state: 'DUPLICATE_PATH' };
+        else imagePaths.add(key);
+      }
+      cell.screenshotVerified = cell.screenshotVerification.state === 'VALID';
+      if (cell.verdict === 'PASS' && !cell.screenshotVerified) {
+        cell.verdict = 'FAIL';
+        cell.reasons = (cell.reasons || []).concat(['current_screenshot_' + cell.screenshotVerification.state.toLowerCase()]);
+        suite.verdict = 'FAIL';
+        suite.reasons = (suite.reasons || []).concat(['current_screenshot_invalid:' + cell.scenario]);
+        result.verdict = 'FAIL';
+      }
+    }
+  }
+  result.artifactVerificationAt = new Date().toISOString();
+  result.counts = { plannedSuites: result.suites.length,
+    plannedOnlySuites: result.suites.filter(s => s.verdict === 'PLANNED').length,
+    reportedRows: result.suites.reduce((n, s) => n + (Array.isArray(s.cells) ? s.cells.length
+      : Array.isArray(s.items) ? s.items.length : Array.isArray(s.rows) ? s.rows.length
+      : s.summary ? (s.summary.pass || 0) + (s.summary.fail || 0) : Number.isInteger(s.checks) ? s.checks : 0), 0),
+    observedFaultCells: result.suites.flatMap(s => s.cells || []).filter(c => c.observed === true).length,
+    failedSuites: result.suites.filter(s => s.verdict === 'FAIL').length,
+    blockedSuites: result.suites.filter(s => /^BLOCKED/.test(s.verdict)).length,
+    screenshotsDeclared: result.suites.flatMap(s => s.cells || []).filter(c => c.screenshotCaptured).length,
+    screenshotsCaptured: result.suites.flatMap(s => s.cells || []).filter(c => c.screenshotVerified).length };
   fs.mkdirSync(evDir, { recursive: true });
   fs.writeFileSync(jsonPath, JSON.stringify(result, null, 2));
   const lines = ['# browser-agent ' + stamp, '',
     'run=' + result.run + ' base=' + result.base + ' verdict=' + result.verdict +
     (result.generations ? ' generations=' + result.generations.used + '/' + result.generations.limit : '') +
     ' publicSends=' + result.publicSends, '',
+    'mode=' + result.mode + ' stage=' + result.stage + ' inputCurrentness=' + result.inputCurrentness,
+    'historicalReference=' + (result.history ? result.history.state : 'NOT_RUN') + ' (no execution reused)', '',
     '| suite | verdict | est_gen | gen | purpose | reasons |', '|---|---|---|---|---|---|'];
   for (const s of result.suites)
     lines.push('| ' + s.id + ' | ' + s.verdict + ' | ' + s.estGenerations + ' | ' +
@@ -389,6 +714,8 @@ async function main() {
         reasons: s.reasons || [] })) }));
     if (result.verdict === 'BLOCKED_API') return 3;
     if (result.verdict === 'FAIL') return 1;
+    if (result.verdict === 'USAGE') return 2;
+    if (result.verdict === 'BLOCKED' || result.verdict === 'PARTIAL' || result.verdict === 'NOT_RUN') return 4;
     return 0;
   } catch (e) {
     console.log(JSON.stringify({ verdict: 'ERROR', reason: String(e.message || e).split('\n')[0].slice(0, 160) }));
@@ -396,7 +723,7 @@ async function main() {
   }
 }
 
-module.exports = { parseArgs, runAgent, defaultDeps, API_ROUTE };
+module.exports = { parseArgs, runAgent, defaultDeps, API_ROUTE, compareHistorical, faultSuiteDriver, routeOffline };
 if (require.main === module) {
   main().then(code => { process.exitCode = code; })
     .catch(e => { console.error(e.name + ': ' + e.message); process.exitCode = 1; });

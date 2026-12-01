@@ -1,6 +1,7 @@
 ---
 name: demo1-evidence-debugging
-description: Use when demo-1 debugging starts from logs or a reproducible symptom, including first-answer or immediate-follow-up context and evidence assembly failures
+description: "Use when debugging starts from logs or a reproducible symptom · 근거 디버깅"
+# Use when debugging starts from logs or a reproducible symptom.
 ---
 
 # Demo1 Evidence Debugging

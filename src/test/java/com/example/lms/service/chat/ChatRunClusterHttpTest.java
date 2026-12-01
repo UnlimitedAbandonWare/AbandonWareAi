@@ -91,9 +91,11 @@ class ChatRunClusterHttpTest {
     }
     @Test @Order(3) void completedReplayRetainsOldTokenAndFinalAckWhileCurrentPointerMovesToOtherNode() {
         var first=a.beginOrJoin(203L).context();
+        assertTrue(a.workerLifecycle(first).enter());
         assertTrue(first.markGenerationSucceeded());assertTrue(first.tryBeginTranscriptCommit());assertTrue(first.markPersisted());
         assertTrue(first.claimTerminalEvent("completed"));assertTrue(first.recordFinalEmit("ok",false));
         a.emit(first,ServerSentEvent.builder(ChatStreamEvent.token("old fixture answer")).build());assertTrue(a.markDone(first));
+        assertTrue(a.workerLifecycle(first).exited());
         var next=b.beginOrJoin(203L).context();
         assertEquals(next.clientToken(),a.currentRunToken(203L).orElseThrow());
         assertFalse(a.describeExact(203L,first.clientToken()).orElseThrow().current());

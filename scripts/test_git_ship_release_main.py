@@ -1,32 +1,292 @@
 """Main release contract, real Git against temporary local bare repos only."""
+import atexit
 import contextlib
 import datetime
 import io
 import json
 import os
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from scripts import git_ship as ship, git_ship_easy as easy
-from scripts.test_git_ship import ShipCase, git
+# [WHY 2026-10-26] 속도 레인(wave35, 199be638/d8c566d9 패턴): cmd\git.exe는
+# wrapper라 호출마다 mingw64\bin\git.exe를 한 번 더 띄운다(스폰 2개/호출).
+# git_ship.DEFAULT_GIT(=AWX_GIT_EXE)·test_git_ship.GIT는 임포트 시점에
+# 바인딩되므로 scripts 임포트보다 먼저 실체 바이너리+config-free env를 고정한다.
+GIT = os.environ.get("AWX_GIT_EXE") or shutil.which("git") or r"F:\git\cmd\git.exe"
+_inner_git = (Path(GIT).resolve().parent.parent / "mingw64" / "bin" / "git.exe")
+if Path(GIT).parent.name.lower() == "cmd" and _inner_git.is_file():
+    GIT = str(_inner_git)
+os.environ["AWX_GIT_EXE"] = GIT
+os.environ["PATH"] = str(Path(GIT).parent) + os.pathsep + os.environ.get(
+    "PATH", "")
+os.environ.setdefault("GIT_TERMINAL_PROMPT", "0")
+os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
+_gc_empty = Path(tempfile.gettempdir()) / "awx-test-gitconfig-empty"
+try:
+    _gc_empty.write_text("", encoding="ascii")
+    os.environ["GIT_CONFIG_GLOBAL"] = str(_gc_empty)
+except OSError:
+    pass
+
+import scripts.test_git_ship as _tgs
+from scripts import git_ship as ship, git_ship_easy as easy, git_staged_guard
+from scripts.test_git_ship import ShipCase
+# [WHY] 199be638 속도 기계 재사용: Git.run 읽기메모(쓰기 verb마다 플러시) +
+# persistent cat-file --batch + in-proc staged guard + hardlink repo copy.
+# ls-remote·lease probe 등 원격/상태 질의는 메모 대상이 아니다(규칙 유지).
+from scripts.test_git_ship_easy import (
+    _REPO_MEMO, _copy_repo, _drop_batches, _drop_memo, _git_run_memo,
+    _guard_git, _inproc_staged_guard, _invalidate_memo, _rmtree_rw)
 
 SOURCE = "codex/owned-runtime-browser-restart"
 
 
+def git(repo, *args, check=True):
+    """test_git_ship.git와 동일 + 쓰기 verb가 지나가면 repo 가변 메모를 버린다."""
+    if args:
+        _invalidate_memo(repo, args)
+    return _tgs.git(repo, *args, check=check)
+
+
+def _inproc_lease_probe(root, timeout=20):
+    """[WHY 2026-10-26] load_active_lease_paths는 호출마다 sys.executable로
+    repo/scripts/agent_scope_lease.py를 띄운다(release apply당 2회, ~0.3s).
+    _inproc_staged_guard와 같은 이유로 fixture 스크립트를 runpy in-proc으로
+    실행한다: 같은 파일·같은 cwd·같은 argv("who"), stdout JSON과
+    missing/error/ok 판정 분기도 load_active_lease_paths 원본과 동일.
+    결과는 매 호출마다 실제 실행해 새로 계산한다(캐시 아님)."""
+    script = Path(root) / "scripts" / "agent_scope_lease.py"
+    if not script.is_file():
+        return set(), "missing", 0
+    buf, argv, cwd = io.StringIO(), sys.argv[:], os.getcwd()
+    try:
+        os.chdir(str(root))
+        sys.argv = [str(script), "who"]
+        with contextlib.redirect_stdout(buf):
+            try:
+                runpy.run_path(str(script), run_name="__main__")
+            except SystemExit as exc:
+                if exc.code not in (None, 0):
+                    return set(), "error", 0
+            except Exception:
+                return set(), "error", 0
+    finally:
+        sys.argv = argv
+        os.chdir(cwd)
+    try:
+        data = json.loads(buf.getvalue())
+    except ValueError:
+        return set(), "error", 0
+    if not isinstance(data, dict) or not isinstance(
+            data.get("leases"), list) or len(data["leases"]) >= 512:
+        return set(), "error", 0
+    paths, count = set(), 0
+    for lease in data.get("leases") or []:
+        if lease.get("lifecycle") == "live" or lease.get("status") == "active":
+            count += 1
+            paths.update(ship._norm(str(p))
+                         for p in lease.get("targetPaths") or [])
+        elif lease.get("lifecycle") in ("orphan", "corrupt"):
+            return paths, "error", count
+    return paths, "ok", count
+
+
+# ----------------------------------------------------------------------
+# persistent cat-file --batch-check 파이프 (d8c566d9 persistent-host 패턴)
+# ----------------------------------------------------------------------
+# cmd_pending_main/_release_plan은 plan 한 번에 `cat-file -e` 2개 +
+# `cat-file --batch-check=` 1개를 스폰한다(release apply는 plan 2회).
+# batch-check 프로토콜은 입력 한 줄당 출력 한 줄이라 repo당 지속 프로세스
+# 하나를 파이프로 재사용해도 결과가 spawn과 같다(매 질의마다 라이브 odb를
+# 읽는다 — 메모/캐시 아님). 프로세스가 죽으면 원래 경로로 폴백한다.
+_CF_FMT = "%(objectname) %(objecttype) %(objectsize)"
+_CF_PROCS = {}
+
+
+def _cf_proc(root):
+    key = str(Path(root).resolve())
+    proc = _CF_PROCS.get(key)
+    if proc is None or proc.poll() is not None:
+        proc = subprocess.Popen(
+            [GIT, "--no-optional-locks", "-C", key, "cat-file",
+             "--batch-check=" + _CF_FMT],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        _CF_PROCS[key] = proc
+    return proc
+
+
+def _cf_ask(root, lines):
+    """batch-check 질의 lines를 보내고 답 lines 리스트를 돌려준다.
+    실패/불일치면 None -> 호출자가 원래 spawn 경로를 쓴다."""
+    proc = _cf_proc(root)
+    try:
+        proc.stdin.write(("\n".join(lines) + "\n").encode("ascii"))
+        proc.stdin.flush()
+        return [proc.stdout.readline().decode("ascii", "replace").rstrip("\n")
+                for _ in lines]
+    except (OSError, ValueError):
+        _CF_PROCS.pop(str(Path(root).resolve()), None)
+        return None
+
+
+def _catfile_pipe(root, qargs, input_text):
+    """ship이 쓰는 두 cat-file 형태만 파이프로 처리한다:
+    - ("-e", <rev>)       : header가 "... missing"이면 rc!=0, 아니면 0.
+    - ("--batch-check=<그 fmt>",) + input_text : 질의 줄 수만큼 읽어 그대로 반환.
+    그 외 인수/포맷은 None을 돌려 원래 Git.run 경로를 타게 한다."""
+    if qargs[:1] == ("-e",) and len(qargs) == 2 and input_text is None:
+        out = _cf_ask(root, [qargs[1]])
+        if out is None or len(out) != 1 or not out[0]:
+            return None
+        if out[0].endswith(" missing") or len(out[0].split()) != 3:
+            return (1, "", "")
+        return (0, "", "")
+    if (len(qargs) == 1 and qargs[0] == "--batch-check=" + _CF_FMT
+            and input_text is not None):
+        lines = [ln for ln in input_text.splitlines() if ln.strip()]
+        out = _cf_ask(root, lines)
+        if out is None or len(out) != len(lines):
+            return None
+        return (0, "\n".join(out) + ("\n" if out else ""), "")
+    return None
+
+
+# [WHY] 이 파일에서 remote URL은 setUp의 config 교체 이후 바뀌지 않는다
+# (remote set-url/config 쓰기 호출 없음 — grep으로 확인). 그래서
+# get-url 계열은 repo-불변 "i" 티어로 메모한다. 새로 config를 바꾸는
+# 헬퍼를 추가하면 이 블록을 먼저 지워야 한다.
+_CFG_IMMUTABLE = (("remote", "get-url"), ("remote", "get-url", "--push"))
+
+
+def _release_git_run(self, args, timeout=ship.GIT_TIMEOUT,
+                     input_text=None):
+    t = tuple(str(a) for a in args)
+    if t[:1] == ("cat-file",):
+        res = _catfile_pipe(self.root, t[1:], input_text)
+        if res is not None:
+            return res
+    if input_text is None and any(
+            t[:len(p)] == p for p in _CFG_IMMUTABLE):
+        key = (str(Path(self.root).resolve()), "i", t)
+        if key in _REPO_MEMO:
+            return _REPO_MEMO[key]
+        res = _git_run_memo(self, args, timeout=timeout,
+                            input_text=input_text)
+        _REPO_MEMO[key] = res
+        return res
+    return _git_run_memo(self, args, timeout=timeout, input_text=input_text)
+
+
+def _drop_cf_procs(tmp):
+    base = str(Path(tmp).resolve())
+    for key, proc in list(_CF_PROCS.items()):
+        if key.startswith(base):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            _CF_PROCS.pop(key, None)
+
+
+def _kill_all_cf():
+    for proc in _CF_PROCS.values():
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+atexit.register(_kill_all_cf)
+
+
+def _copy_bare(src, dst):
+    """[WHY] bare origin도 objects는 content-addressed라 _copy_repo와 같은
+    이유로 hardlink 복제한다(테스트당 copytree 워크 ~30파일 절감)."""
+    dst.mkdir()
+    for item in src.iterdir():
+        if item.name == "objects":
+            try:
+                shutil.copytree(item, dst / "objects", copy_function=os.link)
+            except OSError:
+                _rmtree_rw(dst / "objects")
+                shutil.copytree(item, dst / "objects")
+        elif item.is_dir():
+            shutil.copytree(item, dst / item.name)
+        else:
+            shutil.copy2(item, dst / item.name)
+
+
 class MainReleaseCase(ShipCase):
-    def setUp(self):
-        super().setUp()
-        (self.repo / ".git" / "info" / "exclude").write_text("var/\nscripts/\n", encoding="utf-8")
-        toolsdir = self.repo / "scripts"
+    # [WHY 2026-10-25] ShipCase.setUp의 테스트별 git init/config/bare origin/
+    # remote add/commit/push ~10 spawn 대신 클래스당 템플릿 repo+origin 1회 +
+    # 테스트마다 copytree (test_git_ship_easy.py _copy_repo_template /
+    # test_conditional_local_git.py setUpClass 패턴). origin URL만 사본으로 고친다.
+    @classmethod
+    def setUpClass(cls):
+        cls._tpl_tmp = Path(tempfile.mkdtemp(prefix="gitship-main-tpl-"))
+        cls._tpl_repo = cls._tpl_tmp / "repo"
+        cls._tpl_origin = cls._tpl_tmp / "origin.git"
+        cls._tpl_repo.mkdir()
+        git(cls._tpl_repo, "init", "-b", "main")
+        git(cls._tpl_repo, "config", "user.email", "t@example.invalid")
+        git(cls._tpl_repo, "config", "user.name", "sandbox")
+        cls._tpl_origin.mkdir()
+        git(cls._tpl_origin, "init", "--bare", "-b", "main")
+        git(cls._tpl_repo, "remote", "add", "origin", str(cls._tpl_origin))
+        (cls._tpl_repo / "README.md").write_text("hello\n", encoding="utf-8")
+        git(cls._tpl_repo, "add", "README.md")
+        git(cls._tpl_repo, "commit", "-m", "init")
+        (cls._tpl_repo / ".git" / "info" / "exclude").write_text(
+            "var/\nscripts/\n", encoding="utf-8")
+        toolsdir = cls._tpl_repo / "scripts"
         toolsdir.mkdir()
         (toolsdir / "agent_scope_lease.py").write_text(
             'import json\nfrom pathlib import Path\n'
             'leases=[json.loads(p.read_text()) for p in Path("__patch_drop__/source-edit-locks").glob("*/lease.json")]\n'
             'print(json.dumps({"leases":leases}))\n', encoding="utf-8")
-        git(self.repo, "push", "origin", "main")
-        self.old = self.head()
+        git(cls._tpl_repo, "push", "origin", "main")
+        cls._tpl_head = git(cls._tpl_repo, "rev-parse", "HEAD").stdout.strip()
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._tpl_tmp, ignore_errors=True)
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gitship-"))
+        self.repo = self.tmp / "repo"
+        self.origin = self.tmp / "origin.git"
+        _copy_repo(self._tpl_repo, self.repo)
+        _copy_bare(self._tpl_origin, self.origin)
+        # remote set-url 스폰 대신 config 텍스트만 교체(결과 동일, 불일치 시
+        # 실제 git 명령으로 폴백한다).
+        cfg = self.repo / ".git" / "config"
+        text = cfg.read_text(encoding="utf-8")
+        if str(self._tpl_origin) in text:
+            cfg.write_text(text.replace(str(self._tpl_origin),
+                                        str(self.origin)), encoding="utf-8")
+        else:
+            git(self.repo, "remote", "set-url", "origin", str(self.origin))
+        self.old = self._tpl_head
         self.g = ship.Git(str(self.repo), ship.DEFAULT_GIT)
+        # Git.run 읽기메모 + persistent cat-file --batch + in-proc staged guard
+        # + in-proc lease probe (실행은 매회, 인터프리터 스폰만 제거).
+        for target, attr, repl in (
+                (ship, "run_staged_guard", _inproc_staged_guard),
+                (ship, "load_active_lease_paths", _inproc_lease_probe),
+                (git_staged_guard, "git", _guard_git),
+                (ship.Git, "run", _release_git_run)):
+            p = patch.object(target, attr, repl)
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(_drop_batches, self.tmp)
+        self.addCleanup(_drop_cf_procs, self.tmp)
 
     def source(self, unrelated=False):
         if unrelated:
@@ -45,7 +305,14 @@ class MainReleaseCase(ShipCase):
         return SimpleNamespace(source=SOURCE, remote="origin", apply=False,
                                expect_main=kw.pop("expect_main", self.remote_sha("main")), **kw)
 
+    def w(self, rel, text):
+        # worktree 직접 쓰기는 git 쓰기와 같이 가변 메모를 무효화한다.
+        p = super().w(rel, text)
+        _drop_memo(self.repo)
+        return p
+
     def release(self, **kw):
+        _drop_memo(self.repo)  # apply 경계 보험: 호출 직전 메모를 비운다.
         a = self.args(**kw)
         a.apply = True
         with patch.dict(os.environ, {"AWX_PUBLISH_APPROVED": "1"}):

@@ -101,7 +101,7 @@ public class ChatPreferenceService {
             switch (key) {
                 case "model" -> valid = value instanceof String text && text.length() <= 180
                         && text.matches("[a-zA-Z0-9][a-zA-Z0-9._/:+\\-]*") && !text.matches("^(sk-|AIza|eyJ).*");
-                case "modelSelectionMode" -> valid = Set.of("preferred", "strict", "auto").contains(value);
+                case "modelSelectionMode" -> valid = Set.of("preferred", "strict", "auto", "oauth_api").contains(value);
                 case "executionMode" -> valid = value instanceof String text && java.util.Arrays.stream(
                         com.example.lms.domain.enums.ExecutionMode.values()).anyMatch(mode -> mode.name().equals(text));
                 case "searchMode" -> valid = Set.of("AUTO", "OFF", "FORCE_LIGHT", "FORCE_DEEP").contains(value);
@@ -133,6 +133,9 @@ public class ChatPreferenceService {
         if ("strict".equals(clean.get("modelSelectionMode")) && clean.get("model") instanceof String model
                 && ("auto".equals(model) || "llmrouter.auto".equals(model)))
             throw new IllegalArgumentException("strict_requires_concrete_model");
+        if ("oauth_api".equals(clean.get("modelSelectionMode")) && clean.get("model") instanceof String model
+                && !com.example.lms.llm.ChatGptOAuthRegistration.isRoute(model))
+            throw new IllegalArgumentException("oauth_api_requires_oauth_model");
         return Collections.unmodifiableMap(clean);
     }
     private String hash(Map<String, Object> values) {

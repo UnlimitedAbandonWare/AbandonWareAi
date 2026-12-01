@@ -66,18 +66,7 @@ public class LlmGatewayFailureClassifier {
             if (current instanceof LlmGatewayException gatewayFailure) {
                 String reason = gatewayFailure.reasonCode();
                 if ("failover_exhausted".equals(reason)
-                        || "provider_execution_uncertain".equals(reason)
-                        || "tool_side_effect_started".equals(reason)
-                        || "stream_error_after_partial".equals(reason)
-                        || "timeout_after_partial".equals(reason)
-                        || "context_limit_exceeded".equals(reason)
-                        || "capability_mismatch".equals(reason)
-                        || (!allowQuotaTransition && QUOTA_ERROR_CODES.contains(reason))
-                        || CHATGPT_OAUTH_ERROR_CODES.contains(reason)
-                        || "route_disabled".equals(reason)
-                        || "responses_tools_unsupported".equals(reason)
-                        || "responses_content_unsupported".equals(reason)
-                        || "route_mapping_unconfirmed".equals(reason)) {
+                        || isNonReplayableGatewayReason(reason, allowQuotaTransition)) {
                     return true;
                 }
             }
@@ -96,6 +85,63 @@ public class LlmGatewayFailureClassifier {
             current = next;
         }
         return false;
+    }
+
+    /**
+     * Non-replayable gateway reasonCodes, excluding the {@code failover_exhausted}
+     * wrapper itself so {@link #isFailoverExhaustedOnly} can tell a bare chain
+     * exhaustion from a harder terminal cause.
+     */
+    private static boolean isNonReplayableGatewayReason(String reason, boolean allowQuotaTransition) {
+        return "provider_execution_uncertain".equals(reason)
+                || "tool_side_effect_started".equals(reason)
+                || "stream_error_after_partial".equals(reason)
+                || "timeout_after_partial".equals(reason)
+                || "context_limit_exceeded".equals(reason)
+                || "capability_mismatch".equals(reason)
+                || (!allowQuotaTransition && QUOTA_ERROR_CODES.contains(reason))
+                || CHATGPT_OAUTH_ERROR_CODES.contains(reason)
+                || "route_disabled".equals(reason)
+                || "responses_tools_unsupported".equals(reason)
+                || "responses_content_unsupported".equals(reason)
+                || "route_mapping_unconfirmed".equals(reason);
+    }
+
+    /**
+     * True when {@code failover_exhausted} is the only non-replayable marker in
+     * the chain: the bounded failover loop produced no answer and no harder
+     * terminal cause (quota/auth codes, uncertain execution, terminal response)
+     * is present. A degraded-answer rescue may still run for such failures —
+     * e.g. a chain that ended on pre-wire breaker denials
+     * ({@code retry_after_cooldown}) without reaching the wire.
+     */
+    public static boolean isFailoverExhaustedOnly(Throwable failure) {
+        Throwable current = failure;
+        int depth = 0;
+        boolean sawExhausted = false;
+        while (current != null && depth++ < MAX_CAUSE_DEPTH) {
+            if (current instanceof LlmResponseTerminalException) return false;
+            if (current instanceof LlmGatewayException gatewayFailure) {
+                String reason = gatewayFailure.reasonCode();
+                if ("failover_exhausted".equals(reason)) {
+                    sawExhausted = true;
+                } else if (isNonReplayableGatewayReason(reason, false)) {
+                    return false;
+                }
+            }
+            if (current instanceof HttpException http
+                    && hasNonReplayableErrorCode(http.getMessage())) {
+                return false;
+            }
+            if (current instanceof WebClientResponseException web
+                    && hasNonReplayableErrorCode(web.getResponseBodyAsString())) {
+                return false;
+            }
+            Throwable next = current.getCause();
+            if (next == current) break;
+            current = next;
+        }
+        return sawExhausted;
     }
 
     /** Exact structured quota signal, separate from retryable rate limiting. */
@@ -206,6 +252,11 @@ public class LlmGatewayFailureClassifier {
         if (t instanceof CallNotPermittedException) {
             return LlmFailureClass.SOFT_CIRCUIT_OPEN;
         }
+        // langchain4j 어댑터가 제공자 null-필드 응답(content=null 등)을 IAE로 감쌀 때
+        // UNKNOWN 대신 제공자 오류로 분류해 UNKNOWN 브레이커 503 확산을 막는다.
+        if (t instanceof IllegalArgumentException && isProviderNullFieldMessage(t.getMessage())) {
+            return LlmFailureClass.PROVIDER_ERROR;
+        }
         if (t instanceof ConnectException || t instanceof UnknownHostException) {
             return LlmFailureClass.HEALTH_DOWN;
         }
@@ -311,6 +362,9 @@ public class LlmGatewayFailureClassifier {
                 || m.contains("device-side assert") || m.contains("illegal memory access")) {
             return LlmFailureClass.PROVIDER_ERROR;
         }
+        if (isProviderNullFieldMessage(m)) {
+            return LlmFailureClass.PROVIDER_ERROR;
+        }
         if (m.contains("stream")) {
             return LlmFailureClass.STREAM_ERROR;
         }
@@ -321,5 +375,16 @@ public class LlmGatewayFailureClassifier {
             return LlmFailureClass.RESPONSE_MODEL_UNVERIFIED;
         }
         return LlmFailureClass.UNKNOWN;
+    }
+
+    /** langchain4j null-guard for provider response fields (AiMessage.from(null) -> "text cannot be null"). */
+    private static boolean isProviderNullFieldMessage(String message) {
+        if (message == null) {
+            return false;
+        }
+        String m = message.toLowerCase(Locale.ROOT);
+        return m.contains("cannot be null")
+                && (m.contains("text") || m.contains("content") || m.contains("message")
+                        || m.contains("response") || m.contains("tool"));
     }
 }

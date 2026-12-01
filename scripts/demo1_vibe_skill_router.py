@@ -62,7 +62,17 @@ def project_routes(root, page=0, max_bytes=8000):
         key = path
         if key not in snapshots:
             try:
-                data = path.read_bytes()
+                # [WHY 2026-10-25] pairedArtifact may pin a directory
+                # ('scripts/relay/' on demo1-relay-collector); its snapshot is
+                # the immediate (name, kind, size) listing so add/remove/resize
+                # invalidates the cached projection like a file rewrite does.
+                if path.is_dir():
+                    data = projection_json(sorted(
+                        (p.name, "d" if p.is_dir() else "f",
+                         0 if p.is_dir() else p.stat().st_size)
+                        for p in path.iterdir())).encode("utf-8")
+                else:
+                    data = path.read_bytes()
                 stat = path.stat()
                 snapshots[key] = (data, (stat.st_dev, stat.st_ino))
             except FileNotFoundError:
@@ -70,6 +80,11 @@ def project_routes(root, page=0, max_bytes=8000):
         return snapshots[key]
     def checked_path(relative):
         relative = relative.partition("#")[0]
+        # [WHY 2026-10-25] a single trailing '/' marks a directory
+        # pairedArtifact ('scripts/relay/'); normalize it away so the segment
+        # validator does not read it as an empty segment. '//' still fails.
+        if relative.endswith("/"):
+            relative = relative[:-1]
         path = Path(relative)
         if (path.is_absolute() or ":" in relative or "\\" in relative
                 or any(part.casefold() in ("", ".", "..", ".secrets") for part in relative.split("/"))
@@ -238,11 +253,17 @@ def _scalar(text):
     text = text.strip()
     if text in ("", "null", "~", "Null", "NULL"):
         return None
+    if text in ("true", "True", "TRUE", "false", "False", "FALSE"):
+        return text in ("true", "True", "TRUE")
     if text.startswith("[") and text.endswith("]"):
         inner = text[1:-1].strip()
         if not inner:
             return []
-        return [_scalar(part) for part in inner.split(",")]
+        # [WHY 2026-10-25] inner.split(",") also cut commas inside quoted scalars
+        # ('a,b'), corrupting values. The lookahead splits only on a comma whose
+        # remainder holds balanced '...'/"..." state, so quoted commas stay data.
+        parts = re.split(r""",(?=(?:[^'"]|'[^']*'|"(?:[^"\\]|\\.)*")*$)""", inner)
+        return [_scalar(part) for part in parts]
     if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
         return text[1:-1]
     if re.fullmatch(r"-?\d+", text):
@@ -332,6 +353,53 @@ def load_index(root, index_rel):
 
 def _norm(text):
     return re.sub(r"\s+", " ", (text or "").lower()).strip()
+
+
+def _recommendation_text(user_text, index):
+    """Score affirmative clauses only; never rewrite the caller's request.
+
+    This is a conservative recommendation view, not execution/approval logic.
+    Unclear exclusions/alternatives and incidental quotes supply no evidence.
+    """
+    parts = re.split(
+        r"(?<=[.!?])\s+|[;\n]+|\bbut\s+(?:do\s+)?|"
+        r"(?<=말고)\s*|(?<=아니라)\s*|(?<=하고)\s+|"
+        r",\s*(?=(?:use|choose|select|do\s+not|don't|not)\b)|"
+        r"\s+(?=(?:and\s+)?(?:do\s+not|don't|never|without|instead\s+of)\b)",
+        user_text or "", flags=re.I)
+    affirmative = []
+    for part in parts:
+        # A quote is a mention unless an affirmative command explicitly uses it.
+        def quote(match):
+            prefix, suffix = part[:match.start()], part[match.end():]
+            selected = re.search(r"\b(?:use|choose|select|invoke|run|call)\s*$", prefix, re.I)
+            selected = selected or re.match(r"\s*(?:을|를)?\s*(?:사용|선택|실행|호출)", suffix)
+            return match.group() if selected else " "
+        part = re.sub(r'"[^"\n]*"|(?<!\w)\'[^\'\n]*\'|`[^`\n]*`', quote, part)
+        if re.search(
+                r"\b(?:do\s+not|don't|never|avoid|exclude|without)\b|"
+                r"^\s*(?:not\b|instead\s+of)|\b(?:forbidden|prohibited)\b|"
+                r"지\s*(?:마|말)|말고|아니라|금지|제외", part, re.I):
+            # Preserve existing literal behavior requests expressed negatively
+            # by the index itself; excluded tool names do not meet this test.
+            for entry in index.get("intents") or []:
+                if not isinstance(entry, dict):
+                    continue
+                for pattern in entry.get("match") or []:
+                    if (isinstance(pattern, str) and not pattern.startswith("re:") and pattern.lower() in part.lower()
+                            and re.search(r"\b(?:not|never|avoid)\b|지(?:\s*(?:마|말)|$)", pattern, re.I)):
+                        affirmative.append(pattern)
+            continue
+        if (re.search(r"\?.*\bor\b|\bor\b.*\?", part, re.I)
+                or re.search(r"\b(?:maybe|perhaps|not sure|undecided)\b.*\bor\b", part, re.I)
+                or re.search(r"(?:또는|혹은).*(?:모르|미정|결정하지|불명확)", part)
+                or re.search(r"(?:쓸지|할지).*(?:모르|미정)", part)
+                or re.fullmatch(r"\s*[\w.-]+\s*\?\s*", part)
+                or (re.search(r"\bis\s+not\b", part, re.I)
+                    and not re.search(r"\bnot\s+(?:working|configured|available|reachable|responding|running)\b", part, re.I))):
+            continue
+        affirmative.append(part)
+    return " ".join(affirmative)
 
 
 def _match_count(patterns, text):
@@ -452,7 +520,7 @@ def _invariant_guards(index):
 
 
 def resolve(index, user_text, root="."):
-    text = _norm(user_text)
+    text = _norm(_recommendation_text(user_text, index))
     families = index.get("families") or {}
     defaults = index.get("default_forbid_families") or []
     tier, tier_hits, tier_cfg = _auto_promote(index, text)

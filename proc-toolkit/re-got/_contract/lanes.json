@@ -1,0 +1,122 @@
+﻿[
+    {
+        "lane":  "judge-graph",
+        "folder":  "got/graph",
+        "brief":  "C:\\Users\\nninn\\Downloads\\PASTE_CODEX_re-got-judge-graph_20261109.txt",
+        "wave":  1
+    },
+    {
+        "lane":  "judge-breakgate",
+        "folder":  "got/breakgate",
+        "brief":  "C:\\Users\\nninn\\Downloads\\PASTE_CODEX_re-got-judge-breakgate_20261109.txt",
+        "wave":  1
+    },
+    {
+        "lane":  "prehook",
+        "folder":  "runners/prehook",
+        "brief":  "C:\\Users\\nninn\\Downloads\\PASTE_CODEX_re-got-prehook_20261109.txt",
+        "wave":  1
+    },
+    {
+        "lane":  "runner-codex",
+        "folder":  "runners/codex",
+        "brief":  "C:\\Users\\nninn\\Downloads\\PASTE_CODEX_re-got-runner-codex_20261109.txt",
+        "wave":  1
+    },
+    {
+        "lane":  "runner-devin",
+        "folder":  "runners/devin",
+        "brief":  "C:\\Users\\nninn\\Downloads\\PASTE_CODEX_re-got-runner-devin_20261109.txt",
+        "wave":  1
+    },
+    {
+        "lane":  "rag-fetch",
+        "folder":  "rag",
+        "brief":  "C:\\Users\\nninn\\Downloads\\PASTE_CODEX_re-got-rag-fetch_20261109.txt",
+        "wave":  1
+    },
+    {
+        "lane":  "breadcrumb",
+        "folder":  "breadcrumb",
+        "brief":  "C:\\Users\\nninn\\Downloads\\PASTE_CODEX_re-got-breadcrumb_20261109.txt",
+        "wave":  1
+    },
+    {
+        "lane":  "probe-portscan",
+        "folder":  "probes/portscan",
+        "brief":  "C:\\Users\\nninn\\Downloads\\PASTE_CODEX_re-got-probe-portscan_20261109.txt",
+        "wave":  1
+    },
+    {
+        "lane":  "probe-deadpid",
+        "folder":  "probes/deadpid",
+        "brief":  "C:\\Users\\nninn\\Downloads\\PASTE_CODEX_re-got-probe-deadpid_20261109.txt",
+        "wave":  1
+    },
+    {
+        "lane":  "probe-restartloop",
+        "folder":  "probes/restartloop",
+        "brief":  "C:\\Users\\nninn\\Downloads\\PASTE_CODEX_re-got-probe-restartloop_20261109.txt",
+        "wave":  1
+    },
+    {
+        "lane":  "probe-reportstate",
+        "folder":  "probes/reportstate",
+        "brief":  "C:\\Users\\nninn\\Downloads\\PASTE_CODEX_re-got-probe-reportstate_20261109.txt",
+        "wave":  1
+    },
+    {
+        "lane":  "probe-logfail",
+        "folder":  "probes/logfail",
+        "brief":  "C:\\Users\\nninn\\Downloads\\PASTE_CODEX_re-got-probe-logfail_20261109.txt",
+        "wave":  1
+    },
+    {
+        "lane":  "probe-load",
+        "folder":  "probes/load",
+        "brief":  "C:\\Users\\nninn\\Downloads\\PASTE_CODEX_re-got-probe-load_20261109.txt",
+        "wave":  1
+    },
+    {
+        "lane":  "errnorm",
+        "folder":  "errnorm",
+        "brief":  "C:\\Users\\nninn\\Downloads\\PASTE_CODEX_re-got-errnorm_20261109.txt",
+        "wave":  1
+    },
+    {
+        "lane":  "winners",
+        "folder":  "winners",
+        "brief":  "C:\\Users\\nninn\\Downloads\\PASTE_CODEX_re-got-winners_20261109.txt",
+        "wave":  1
+    },
+    {
+        "lane":  "fallback-enqueue",
+        "folder":  "fallback",
+        "brief":  "C:\\Users\\nninn\\Downloads\\PASTE_CODEX_re-got-fallback-enqueue_20261109.txt",
+        "wave":  1
+    },
+    {
+        "lane":  "skills-doc",
+        "folder":  "skills",
+        "brief":  "C:\\Users\\nninn\\Downloads\\PASTE_CODEX_re-got-skills-doc_20261109.txt",
+        "wave":  1
+    },
+    {
+        "lane":  "loop",
+        "folder":  "loop",
+        "brief":  "C:\\Users\\nninn\\Downloads\\PASTE_CODEX_re-got-loop_20261109.txt",
+        "wave":  1
+    },
+    {
+        "lane":  "integration",
+        "folder":  "tests",
+        "brief":  "C:\\Users\\nninn\\Downloads\\PASTE_CODEX_re-got-integration_20261109.txt",
+        "wave":  2
+    },
+    {
+        "lane":  "final-confirm",
+        "folder":  "confirm",
+        "brief":  "C:\\Users\\nninn\\Downloads\\PASTE_CODEX_re-got-final-confirm_20261109.txt",
+        "wave":  3
+    }
+]

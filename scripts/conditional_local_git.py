@@ -29,6 +29,8 @@ ALLOWED_REMOTE_NAME = "origin"
 SCHEMA = "awx.conditional-local-git.v1"
 LOCK_MARKER_PREFIX = b"conditional-local-git:"  # commit_selected가 index.lock에 쓰는 소유 marker
 MARKER_LOCK_SETTLE_SECONDS = 1.0  # marker lock 회수 전 관찰 정착 창(진행 중 publish 노출용)
+DEFAULT_LOCK_WAIT_MS = 3000  # commit_selected index.lock 한시 대기 상한(ms); 0=즉시 실패
+LOCK_WAIT_POLL_SECONDS = 0.25  # index.lock 해제 재확인 폴링 간격
 DEFAULT_STALE_LOCK_DAYS = 0.25  # 6h: lock 서브커맨드와 오케스트레이터가 공유하는 TTL SSOT
 
 READ_ONLY = {"status", "diff", "rev-parse", "ls-files", "show", "log", "version", "help"}
@@ -82,10 +84,12 @@ def git_exe() -> str:
     return _GIT_EXE
 
 
-def git(repo: Path, args: list[str]) -> subprocess.CompletedProcess[bytes]:
+# [WHY 2026-10-25] data는 `commit -F -` stdin 본문 전달용 옵션. 미지정 시 동작 동일.
+def git(repo: Path, args: list[str], data: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
     try:
         return subprocess.run(
             [git_exe(), "--no-optional-locks", "-C", str(repo), *args],
+            input=data,
             capture_output=True,
             check=False,
         )
@@ -477,23 +481,62 @@ def inspect_index(repo: Path, expected: list[str] | None) -> dict:
     }
 
 
-def message_ok(path: Path) -> bool:
+def commit_message_text(path: Path) -> str | None:
+    """커밋 메시지 원문; 파일이 없으면 None.
+
+    [WHY 2026-10-25] utf-8-sig 디코드로 선행 UTF-8 BOM(U+FEFF) 1개를 제거한다.
+    PowerShell `Set-Content -Encoding utf8` 메시지 파일의 BOM이 커밋 subject에
+    남던 결함(18012e1b)을 막기 위함. BOM 없는 파일은 utf-8과 바이트 동일하다.
+    """
     if not path.is_file():
-        return False
-    body = path.read_text(encoding="utf-8")
-    return all(any(label in body for label in group) for group in LABELS)
+        return None
+    return path.read_text(encoding="utf-8-sig")
+
+
+def message_ok(path: Path) -> bool:
+    body = commit_message_text(path)
+    return body is not None and all(
+        any(label in body for label in group) for group in LABELS)
+
+
+def message_hint(path: Path) -> str:
+    """커밋 메시지 거절 힌트: 필요한 섹션 헤더와 실제로 빠진 헤더.
+
+    [WHY 2026-10-25] message-missing-reason-verify-constraint 거절 JSON에 원인이
+    없어 에이전트가 무엇을 고칠지 재시도로 알아내야 했다(wave4-clg-message-hint).
+    LABELS 각 그룹에서 어느 라벨도 본문에 없으면 그 canonical 이름을 missing에
+    싣는다. 파일 자체가 없으면 세 그룹 전부 missing이다.
+    """
+    body = commit_message_text(path)
+    groups = [f"{english}|{korean}" for korean, english in LABELS]
+    missing = [english for korean, english in LABELS
+               if body is None or not any(label in body
+                                          for label in (korean, english))]
+    return ("required sections: " + ", ".join(groups)
+            + "; missing: " + ", ".join(missing))
 
 
 def do_commit(repo: Path, message_file: Path, paths: list[str]) -> dict:
+    flag = user_commit_window_open(repo)
+    if flag is not None:
+        return {"ok": False, "exit": 4, "reason": "user-commit-window-open",
+                "flag": {k: flag.get(k) for k in ("openedAt", "ttlMinutes", "by")}}
     first = inspect_index(repo, paths)
     if not first["ok"]:
         return first
     if not message_ok(message_file):
-        return {"ok": False, "exit": 2, "reason": "message-missing-reason-verify-constraint"}
+        # [WHY 2026-10-25] hint로 필요/누락 헤더를 알려 재시도 시행착오를 줄인다.
+        return {"ok": False, "exit": 2, "reason": "message-missing-reason-verify-constraint",
+                "hint": message_hint(message_file)}
     again = inspect_index(repo, paths)
     if again.get("snapshot") != first.get("snapshot"):
         return {"ok": False, "exit": 4, "reason": "index-changed-during-scan"}
-    proc = git(repo, ["commit", "-F", str(message_file)])
+    body = commit_message_text(message_file)
+    if body is None:  # message_ok 통과 뒤 파일이 사라진 경우만
+        return {"ok": False, "exit": 2, "reason": "message-missing-reason-verify-constraint",
+                "hint": message_hint(message_file)}
+    # [WHY 2026-10-25] BOM 제거본을 `-F -` stdin으로 넘겨 subject의 U+FEFF를 막는다.
+    proc = git(repo, ["commit", "-F", "-"], data=body.encode("utf-8"))
     if proc.returncode != 0:
         return {"ok": False, "exit": 2, "reason": "commit-failed",
                 "gitExit": proc.returncode,
@@ -539,10 +582,20 @@ def git_stderr_tail(data: bytes, limit: int = 240) -> str:
     return redact_snippet(data[-4096:] if data else b"", limit)
 
 
-def commit_selected(repo: Path, message_file: Path, paths: list[str]) -> dict:
-    """Commit an isolated candidate and publish only owned entries to the shared index."""
+def commit_selected(repo: Path, message_file: Path, paths: list[str], *,
+                    allow_noop: bool = False,
+                    untrack_ignored: bool = False) -> dict:
+    """Commit an isolated candidate and publish only owned entries to the shared index.
+
+    untrack_ignored=True replaces the worktree `add` with an index-only removal:
+    each declared path must be a regular HEAD-tracked entry, must match literal
+    `git check-ignore --no-index`, and must sit in the shared index exactly as
+    in HEAD (or already be absent); every declared path counts against the
+    deletion cap and worktree bytes are never touched.
+    """
     import os
     import tempfile
+    import time
     import uuid
 
     def fail(reason: str, code: int = 4, **extra) -> dict:
@@ -557,6 +610,10 @@ def commit_selected(repo: Path, message_file: Path, paths: list[str]) -> dict:
         return fail("repo-not-allowed", 3)
     if git(repo, ["version"]).returncode != 0:
         return fail("git-not-found", 3)
+    flag = user_commit_window_open(repo)
+    if flag is not None:
+        return fail("user-commit-window-open", 4,
+                    flag={k: flag.get(k) for k in ("openedAt", "ttlMinutes", "by")})
     directory = git_dir(repo)
     if directory is None or not identity_present(repo):
         return fail("missing-repository-or-identity", 3)
@@ -566,18 +623,29 @@ def commit_selected(repo: Path, message_file: Path, paths: list[str]) -> dict:
     if remote["originMismatch"]:
         return fail("origin-mismatch", 2)
     if not message_ok(message_file):
-        return fail("message-missing-reason-verify-constraint", 2)
+        return fail("message-missing-reason-verify-constraint", 2,
+                    hint=message_hint(message_file))
+    message_text = commit_message_text(message_file)
+    if message_text is None:  # message_ok 통과 뒤 파일이 사라진 경우만
+        return fail("message-missing-reason-verify-constraint", 2,
+                    hint=message_hint(message_file))
     wanted = set(paths)
     if len(wanted) != len(paths) or not wanted:
         return fail("invalid-selected-paths", 2)
     for name in wanted:
         p = Path(name)
-        if (path_forbidden(name) or "\\" in name or ":" in name or p.as_posix() != name
+        lowered = name.lower()
+        in_git = lowered.startswith(".git/") or "/.git/" in f"/{lowered}"
+        bad_path = (name.startswith("../") or name == ".." or Path(name).is_absolute() or in_git
+                    if untrack_ignored else path_forbidden(name))
+        if (bad_path or "\\" in name or ":" in name or p.as_posix() != name
                 or any(x in ("", ".", "..") for x in name.split("/"))
                 or (repo / p).is_dir() or not (repo / p).resolve().is_relative_to(repo)):
             return fail("invalid-selected-path", 2)
     candidate_paths = sorted(wanted)
-    candidate_deletions = sum(1 for name in candidate_paths if not (repo / name).exists())
+    candidate_deletions = (len(candidate_paths) if untrack_ignored
+                           else sum(1 for name in candidate_paths
+                                    if not (repo / name).exists()))
     blast = {"candidatePathCount": len(candidate_paths),
              "candidateDeletionCount": candidate_deletions,
              "worktreeCounts": worktree_counts(repo)}
@@ -619,8 +687,20 @@ def commit_selected(repo: Path, message_file: Path, paths: list[str]) -> dict:
     acquired = False
     committed = None
     try:
-        if lock.exists():
-            return fail("index-lock")
+        # [WHY 2026-11-01] gitopt-clg-lock-wait: 일시적 index.lock은
+        # AWX_CLG_LOCK_WAIT_MS(기본 3000ms, 250ms 폴링) 한도 안에서 해제를 기다린다.
+        # 0이면 종전 즉시 실패와 동일. 외국 lock은 절대 삭제하지 않고,
+        # 사라진 뒤의 취득은 아래 xb-open + shared-index 재검증이 그대로 지킨다.
+        try:
+            wait_ms = max(0, int(os.environ.get("AWX_CLG_LOCK_WAIT_MS",
+                                                str(DEFAULT_LOCK_WAIT_MS))))
+        except ValueError:
+            wait_ms = DEFAULT_LOCK_WAIT_MS
+        deadline = time.monotonic() + wait_ms / 1000.0
+        while lock.exists():
+            if time.monotonic() >= deadline:
+                return fail("index-lock")
+            time.sleep(LOCK_WAIT_POLL_SECONDS)
         original = shared.read_bytes() if shared.exists() else None
         before = entries()
         head_result = git(repo, ["rev-parse", "--verify", "HEAD"])
@@ -630,7 +710,48 @@ def commit_selected(repo: Path, message_file: Path, paths: list[str]) -> dict:
             candidate = Path(tmp) / "candidate-index"
             publication = Path(tmp) / "publication-index"
             run(["read-tree", old_head] if old_head else ["read-tree", "--empty"], candidate)
-            run(["add", "--", *sorted(wanted)], candidate)
+            if untrack_ignored:
+                head_entries = entries(candidate)
+                non_regular = [name for name in sorted(wanted)
+                               if (head_entries.get(name) or b"").split(b" ", 1)[0]
+                               not in (b"100644", b"100755")]
+                if non_regular:
+                    return fail("untrack-not-tracked-regular", 2, paths=non_regular)
+                # check-ignore rejects GIT_LITERAL_PATHSPECS; its stdin
+                # operands are already matched as literal pathnames.
+                check_env = {k: v for k, v in environment.items()
+                             if k != "GIT_LITERAL_PATHSPECS"}
+                check = subprocess.run(
+                    [git_exe(), "-c", "gc.auto=0", "-c", "maintenance.auto=false",
+                     "-C", str(repo), "check-ignore", "--no-index", "-z",
+                     "--stdin"],
+                    input=b"".join(name.encode("utf-8") + b"\0"
+                                   for name in sorted(wanted)),
+                    env=check_env, capture_output=True, timeout=120,
+                    check=False)
+                if check.returncode not in (0, 1):
+                    raise RuntimeError("untrack-check-ignore-failed(exit="
+                                       + str(check.returncode) + ")")
+                ignored = {item.decode("utf-8")
+                           for item in check.stdout.split(b"\0") if item}
+                if ignored != wanted:
+                    return fail("untrack-not-ignored", 2,
+                                paths=sorted(wanted - ignored))
+                conflicting = [name for name in sorted(wanted)
+                               if name in before and before[name] != head_entries[name]]
+                if conflicting:
+                    return fail("untrack-conflicting-staging", 2, paths=conflicting)
+                run(["update-index", "-z", "--index-info"], candidate,
+                    b"".join(b"0 " + b"0" * 40 + b"\t" + name.encode("utf-8") + b"\0"
+                             for name in sorted(wanted)))
+            else:
+                run(["add", "--", *sorted(wanted)], candidate)
+            # Only the isolated candidate can identify a no-op with foreign staging present.
+            if allow_noop:
+                baseline = [old_head] if old_head else []
+                changed = run(["diff", "--cached", "--name-only", "-z", *baseline], candidate)
+                if not changed:
+                    return {"ok": True, "exit": 0, "reason": "no-selected-changes", "commit": None}
             expected = Path(tmp) / "paths.json"
             expected.write_text(json.dumps(sorted(wanted)), encoding="utf-8")
             scan_env = dict(environment, GIT_INDEX_FILE=str(candidate))
@@ -681,7 +802,8 @@ def commit_selected(repo: Path, message_file: Path, paths: list[str]) -> dict:
             head_now = git(repo, ["rev-parse", "--verify", "HEAD"])
             if (text(head_now.stdout) if head_now.returncode == 0 else None) != old_head:
                 return fail("head-changed-before-commit")
-            run(["commit", "-F", str(message_file.resolve())], candidate)
+            # [WHY 2026-10-25] BOM 제거본을 `-F -` stdin으로 넘긴다(do_commit과 동일).
+            run(["commit", "-F", "-"], candidate, message_text.encode("utf-8"))
             committed = text(run(["rev-parse", "HEAD"]))
             # Hooks remain enabled. A hook that unexpectedly changes the candidate is never hidden.
             if text(run(["rev-parse", "HEAD^{tree}"])) != candidate_tree:
@@ -705,6 +827,7 @@ def commit_selected(repo: Path, message_file: Path, paths: list[str]) -> dict:
             return {"ok": True, "exit": 0, "reason": "committed-selected", "commit": committed,
                     "foreignStagingPreserved": True, "foreignEntryCount": len(foreign),
                     "selectedPathCount": len(wanted), "snapshot": scan_result["indexIdentity"],
+                    "untrackIgnored": untrack_ignored,
                     "candidatePathCount": len(candidate_paths),
                     "candidateDeletionCount": candidate_deletions,
                     "worktreeCounts": worktree_counts(repo)}
@@ -842,9 +965,70 @@ def clear_stale_lock(repo: Path, days: float, backup_dir: Path) -> dict:
             "backup": str(dest), "indexUnchanged": index_before == index_after}
 
 
+def dry_run_summary(repo: Path, files: list[str]) -> int:
+    """Emit one compact preflight line; strictly read-only, never mutates git state.
+
+    [WHY 2026-10-25] 디스패치형 러너가 selective commit 직전 게이트를 git 쓰기 없이
+    한 줄로 확인할 수 있어야 한다: lock 유무, foreign staged 수, denylist,
+    target 존재/디렉터리 여부를 검사해 PREFLIGHT_OK|PREFLIGHT_BLOCKED 를 출력.
+    """
+    targets = sorted({
+        re.sub(r"^\./+", "", item.replace("\\", "/")) for item in files
+    })
+
+    def blocked(reason: str, code: int, foreign: int = 0,
+                lock: str = "unknown") -> int:
+        print(f"PREFLIGHT_BLOCKED reason={reason} targets={len(targets)} "
+              f"foreign_staged={foreign} lock={lock}")
+        return code
+
+    if not targets:
+        return blocked("no-targets", 2)
+    for name in targets:
+        if path_forbidden(name):
+            return blocked(f"forbidden-path:{name}", 2)
+    if git(repo, ["version"]).returncode != 0:
+        return blocked("git-not-found", 3)
+    if not repo_allowed(repo):
+        return blocked("repo-not-allowed", 3)
+    directory = git_dir(repo)
+    if directory is None:
+        return blocked("not-a-git-repo", 3)
+    lock_state = "present" if (directory / "index.lock").exists() else "free"
+    if lock_state == "present":
+        return blocked("index-lock", 4, lock=lock_state)
+    for name in targets:
+        if (repo / name).is_dir():
+            return blocked(f"target-is-dir:{name}", 2, lock=lock_state)
+    records, error = staged_changes(repo)
+    if error:
+        return blocked(f"status-{error}", 3, lock=lock_state)
+    foreign = len({row["path"] for row in records} - set(targets))
+    for name in targets:
+        if (repo / name).exists() or name in {row["path"] for row in records}:
+            continue
+        listed = git(repo, ["ls-files", "-z", "--", name])
+        if listed.returncode != 0 or not listed.stdout:
+            return blocked(f"target-missing:{name}", 2,
+                           foreign=foreign, lock=lock_state)
+    print(f"PREFLIGHT_OK targets={len(targets)} foreign_staged={foreign} "
+          f"lock={lock_state}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Conditional local Git gate")
-    sub = parser.add_subparsers(dest="cmd", required=True)
+    # [WHY 2026-10-25] 최상위 --dry-run-summary는 subcommand 없이 단독 동작해야
+    # 하므로 subparsers를 optional로 두고, 없을 때는 기존과 동일하게 error(exit 2).
+    parser.add_argument("--dry-run-summary", action="store_true",
+                        help="emit one PREFLIGHT_OK/PREFLIGHT_BLOCKED line for "
+                             "--files then exit; performs no git mutation")
+    parser.add_argument("--files", nargs="*", default=None,
+                        help="target paths checked by --dry-run-summary / preflight")
+    parser.add_argument("--repo", default=None,
+                        help="repo root for standalone --dry-run-summary "
+                             "(default: canonical root)")
+    sub = parser.add_subparsers(dest="cmd")
     sub.add_parser("policy")
     check = sub.add_parser("check")
     check.add_argument("git_args", nargs=argparse.REMAINDER)
@@ -859,15 +1043,36 @@ def build_parser() -> argparse.ArgumentParser:
                         help="add/scan/commit only selected paths; preserve all other staging")
     commit.add_argument("--strict-staging", action="store_true",
                         help="explicit exact-match staged-set contract (the default mode)")
+    commit.add_argument("--untrack-ignored", action="store_true",
+                        help="selected mode only: commit the untracking of declared "
+                             "ignored HEAD-tracked regular files (index removal "
+                             "only; worktree bytes are preserved)")
     lock = sub.add_parser("lock")
     lock.add_argument("--repo", required=True)
     lock.add_argument("--days", type=float, default=DEFAULT_STALE_LOCK_DAYS)
     lock.add_argument("--backup-dir", default=None)
+    # [WHY 2026-10-25] preflight는 --dry-run-summary의 subcommand 형태 별칭.
+    preflight = sub.add_parser("preflight",
+                             help="read-only one-line preflight summary "
+                                  "(same output as --dry-run-summary)")
+    preflight.add_argument("--repo", default=None)
+    preflight.add_argument("--files", nargs="*", default=None)
+    preflight.add_argument("--dry-run-summary", action="store_true",
+                           help="accepted for symmetry; preflight already "
+                                "emits the summary line")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    # [WHY 2026-10-25] 요약 선은 subcommand 여부와 무관하게 최우선으로 처리한다.
+    if args.dry_run_summary or args.cmd == "preflight":
+        files = args.files if args.files is not None else []
+        repo = Path(args.repo) if args.repo else Path(CANONICAL)
+        return dry_run_summary(repo, files)
+    if args.cmd is None:
+        parser.error("the following arguments are required: cmd")
     if args.cmd == "policy":
         path = policy_path()
         if not path.is_file():
@@ -894,11 +1099,16 @@ def main(argv: list[str] | None = None) -> int:
         return emit(visible, result["exit"])
     if args.preserve_foreign_staged and args.strict_staging:
         return emit({"ok": False, "reason": "conflicting-staging-flags"}, 2)
+    if args.untrack_ignored and not args.preserve_foreign_staged:
+        return emit({"ok": False,
+                     "reason": "untrack-ignored-requires-preserve-foreign-staged"}, 2)
     flag = user_commit_window_open(repo)
     if flag is not None:
         return emit({"status": "blocked", "reason": "user-commit-window-open",
                      "flag": {k: flag.get(k) for k in ("openedAt", "ttlMinutes", "by")}}, 4)
-    result = (commit_selected(repo, Path(args.message_file), args.path) if args.preserve_foreign_staged
+    result = (commit_selected(repo, Path(args.message_file), args.path,
+                              untrack_ignored=args.untrack_ignored)
+              if args.preserve_foreign_staged
               else do_commit(repo, Path(args.message_file), args.path))
     visible = {key: value for key, value in result.items() if key != "exit"}
     return emit(visible, result["exit"])

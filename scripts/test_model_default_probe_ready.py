@@ -1,11 +1,19 @@
 """Targeted tests for model_default_probe --ready / --restarts-since (no network, no DB, no live probes).
 Run: python -B scripts\\test_model_default_probe_ready.py -v   (targeted only)"""
 import datetime as dt, json, os, pathlib, sys, tempfile, time, types, unittest
+from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import model_default_probe as s
 
 KST = s.KST
 NOW = dt.datetime(2026, 10, 9, 20, 30, 0, tzinfo=KST)
+
+
+# [WHY 2026-10-25] last_launcher_restart()가 벽시계 now-3d로 런처 런을 걸러 10-09 픽스처가 노화 — 시간 동결로 복구.
+class _FrozenNow(dt.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return NOW.astimezone(tz) if tz is not None else NOW.replace(tzinfo=None)
 CAT = [{'id': 'chatgpt-oauth:gpt-5.6-luna', 'selectable': True}, {'id': 'llmrouter.openai-economy', 'selectable': False}]
 def prof(model='chatgpt-oauth:gpt-5.6-luna', mode='AUTO'):
     sj = json.dumps({'answerSelection': {'mode': mode, 'modelId': model, 'routing': {'fallbackAllowed': True}}})
@@ -28,6 +36,8 @@ def probes(health='UP', mutex=False, alive=True, port=59544):
 class Ready(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.root = pathlib.Path(self.tmp.name)
+        self._now_patch = mock.patch.object(s._dt_mod, 'datetime', _FrozenNow)
+        self._now_patch.start(); self.addCleanup(self._now_patch.stop)
         run = self.root / 'var/rag-launcher/20261009-195643-c6ba302f'; run.mkdir(parents=True)
         (run / 'result.json').write_text(json.dumps({'status': 'ready', 'springReused': False, 'springPid': 59544,
             'role': 'dev', 'caller': 'devin', 'completedAtUtc': '2026-10-09T11:00:32.5Z'}), encoding='utf-8')
@@ -67,6 +77,23 @@ class Ready(unittest.TestCase):
         self.assertEqual((out['verdict'], code), ('RUNTIME_DOWN', 2))
         self.assertEqual(self.gate([ev(20, 26)], port=1234)[0]['verdict'], 'RUNTIME_RECORD_STALE')
         self.assertEqual(self.gate([ev(20, 26)], alive=False)[0]['verdict'], 'RUNTIME_RECORD_STALE')
+
+    def test_stale_launcher_wrapper_flagged_when_completed_run_holds_mutex(self):
+        run = self.root / 'var/rag-launcher/20261009-195643-c6ba302f'
+        (run / 'chat-ui-vibe-listener-18180.result.json').write_text(
+            json.dumps({'status': 'listener-ready'}), encoding='utf-8')
+        (run / 'launcher.log').write_text('boot ok\n', encoding='utf-8')
+        old = time.time() - 300
+        os.utime(run / 'launcher.log', (old, old))
+        out, _ = self.gate([ev(20, 26)], mutex=True)
+        self.assertTrue(out['runtime']['staleLauncherWrapper'])
+        self.assertEqual(out['verdict'], 'LAUNCHER_BUSY')
+        self.assertIn('좀비', out['koreanOneLiner'])
+        out2, _ = self.gate([ev(20, 26)])
+        self.assertFalse(out2['runtime']['staleLauncherWrapper'])
+        self.assertNotIn('좀비', out2['koreanOneLiner'])
+        out3, _ = self.gate([ev(20, 26)], mutex=True, health=None)
+        self.assertFalse(out3['runtime']['staleLauncherWrapper'])
 
     def test_java_change_after_restart_is_stale_static_change_is_sha_checked(self):
         j = self.root / 'main/java/com/example/lms/assist/NovaFocusState.java'; j.parent.mkdir(parents=True); j.write_text('x')

@@ -11,11 +11,22 @@ public final class RequestedModelSelection {
     }
     public static void begin(String model, String ownerHash) {
         TraceStore.putInternal(KEY, model == null || model.isBlank() ? null : model.trim());
+        TraceStore.putInternal(KEY + ".oauthApiOnly", null);
         TraceStore.putInternal(KEY + ".outputLimit", null);
         TraceStore.putInternal(KEY + ".mainDecision", null);
         TraceStore.putInternal(KEY + ".mainRole", null);
         TraceStore.putInternal(KEY + ".mainConstruction", null);
         TraceStore.putInternal(KEY + ".owner", ownerHash);
+    }
+    /** Separate, explicit billing policy; ordinary strict selections never enable it. */
+    public static void allowOAuthApiFallback(boolean allowed) {
+        Object selected = TraceStore.get(KEY);
+        TraceStore.putInternal(KEY + ".oauthApiOnly", allowed && selected instanceof String id
+                && ChatGptOAuthRegistration.isRoute(id) ? Boolean.TRUE : null);
+    }
+    public static boolean oauthApiOnly(String model) {
+        return matches(model) && ChatGptOAuthRegistration.isRoute(model)
+                && Boolean.TRUE.equals(TraceStore.get(KEY + ".oauthApiOnly"));
     }
     public static String ownerHash() {
         Object value=TraceStore.get(KEY + ".owner");

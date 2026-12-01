@@ -1,9 +1,7 @@
 ---
 name: demo1-agent-admin-auto-session
-description: >-
-  Use when an agent needs admin access to verify something and is about to ask
-  the user to log in — never ask; run the access gate and proceed with the auto
-  admin session, else PROTO_OPEN observe, else HOLD.
+description: "Use when an agent needs admin access and would ask the user to log in · 관리자 로그인"
+# Use when an agent needs admin access and would ask the user to log in.
 ---
 
 # demo1-agent-admin-auto-session
@@ -19,7 +17,7 @@ SSOT: `docs/agents-rules/DEMO1-AGENT-ADMIN-AUTO.md` (규칙 본문 — 여기서
 
 ```powershell
 $PY -B scripts/agent_admin_access_gate.py
-# mode=auto_session         -> python -B scripts/agent_admin_session.py --base-url http://127.0.0.1:18180
+# mode=auto_session         -> python -B scripts/agent_admin_session.py --base-url http://127.0.0.1:18180   # 2026-11-02 audit: 미구현 스크립트 — 실존은 agent_admin_access_gate.py뿐
 # mode=proto_open_observe   -> http://127.0.0.1:18180 읽기 관찰로 검증, "관찰(observe)"로 기록
 # mode=hold_codex_patch_pending -> HOLD 기록(재개 조건 포함), 다음 작업 계속
 ```

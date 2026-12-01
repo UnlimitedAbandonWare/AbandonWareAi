@@ -1,10 +1,7 @@
 ---
 name: demo1-agent-change-plane
-description: >-
-  Use before any source write that could overlap a parallel agent session on
-  this checkout: a cross-agent ChangeIntent board layered over the source-edit
-  lease — declare intent, admit non-overlapping work via the real begin, renew
-  via heartbeat, append-only events, one release request per conflict fingerprint.
+description: "Use before a source write that could overlap a parallel agent session · 변경 평면"
+# Use before a source write that could overlap a parallel agent session.
 ---
 
 # demo1 Agent Change Plane

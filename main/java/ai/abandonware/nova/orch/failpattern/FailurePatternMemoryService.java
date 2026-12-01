@@ -96,20 +96,31 @@ public class FailurePatternMemoryService {
         String intentHash12 = hash(input == null ? null : input.get("intent"));
         int limit = boundedInt(input == null ? null : input.get("limit"), 5, 1, 20);
 
+        // Relevance is historical; recommendation admission uses the caller's current fingerprint.
+        Instant now = Instant.now();
+        List<Map<String, Object>> rows = readRows();
+        Map<String, Instant> replacements = replacementTimes(rows, now);
         List<Map<String, Object>> matches = new ArrayList<>();
-        for (Map<String, Object> row : readRows()) {
+        for (Map<String, Object> row : rows) {
             int score = score(kind, source, failureClass, hotspot, intentHash12, row);
             if (score <= 0) {
                 continue;
             }
             Map<String, Object> match = publicRow(row);
             match.put("score", score);
+            String reason = recommendationReason(input, row, replacements, now);
+            match.put("recommendationStatus", reason.isEmpty() ? "ELIGIBLE" : "NEEDS_REVALIDATION");
+            match.put("revalidationReason", reason);
             matches.add(match);
         }
         matches.sort(Comparator
                 .<Map<String, Object>>comparingInt(row -> ((Number) row.getOrDefault("score", 0)).intValue())
                 .reversed()
                 .thenComparing(row -> String.valueOf(row.getOrDefault("ts", "")), Comparator.reverseOrder()));
+        // Historical display limit must not select a stale action over an eligible lower-ranked row.
+        Map<String, Object> recommended = matches.stream()
+                .filter(row -> "ELIGIBLE".equals(row.get("recommendationStatus")))
+                .findFirst().orElse(Map.of());
         if (matches.size() > limit) {
             matches = new ArrayList<>(matches.subList(0, limit));
         }
@@ -117,7 +128,10 @@ public class FailurePatternMemoryService {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("matches", matches);
         out.put("matchCount", matches.size());
-        out.put("recommendedAction", matches.isEmpty() ? "" : matches.get(0).getOrDefault("patchAction", ""));
+        out.put("recommendedAction", recommended.getOrDefault("patchAction", ""));
+        out.put("recommendedPatternId", recommended.getOrDefault("patternId", ""));
+        out.put("recommendationStatus", !recommended.isEmpty() ? "ELIGIBLE"
+                : matches.isEmpty() ? "NO_MATCH" : "NEEDS_REVALIDATION");
         out.put("schema", "failure-pattern-recall.v1");
         return out;
     }
@@ -151,6 +165,7 @@ public class FailurePatternMemoryService {
         row.put("evidenceHash12", evidenceHash12);
         row.put("matrix", matrix);
         row.put("patternId", patternId(kind, source, failureClass, hotspot, patchAction, decision, intentHash12));
+        recommendationMetadata(row, input, true);
         row.put("schema", "failure-pattern-memory.v1");
 
         try {
@@ -365,7 +380,101 @@ public class FailurePatternMemoryService {
                 out.put(key, row.get(key));
             }
         }
+        recommendationMetadata(out, row, false);
         return out;
+    }
+
+    // Additive v1 metadata: no raw scope, source contents, credentials, or implicit TTL.
+    private static void recommendationMetadata(Map<String, Object> out, Map<String, Object> input,
+                                               boolean recording) {
+        out.put("sourceSha256", fingerprint(input, "sourceSha256", 64));
+        out.put("scopeHash12", fingerprint(input, "scopeHash12", 12));
+        out.put("contractRevision", contractRevision(input));
+        out.put("recommendationState", recording && (input == null || !input.containsKey("recommendationState"))
+                ? "ACTIVE" : recommendationState(input));
+        if (input != null && input.containsKey("validUntil")) {
+            Instant expiry = instant(input.get("validUntil"));
+            out.put("validUntil", expiry == null ? "invalid" : expiry.toString());
+        }
+        if (input != null && input.containsKey("supersedesPatternId")) {
+            out.put("supersedesPatternId", fingerprint(input, "supersedesPatternId", 12));
+        }
+    }
+
+    private static String fingerprint(Map<String, Object> input, String key, int size) {
+        Object value = input == null ? null : input.get(key);
+        return value instanceof String text && text.matches("(?i)[0-9a-f]{" + size + "}")
+                ? text.toLowerCase(Locale.ROOT) : "";
+    }
+
+    private static String contractRevision(Map<String, Object> input) {
+        Object value = input == null ? null : input.get("contractRevision");
+        return value instanceof String text && text.matches("[A-Za-z0-9_.:-]{1,80}")
+                && text.equals(SafeRedactor.traceLabel(text)) ? text : "";
+    }
+
+    private static String recommendationState(Map<String, Object> input) {
+        Object value = input == null ? null : input.get("recommendationState");
+        return value instanceof String text && Set.of("ACTIVE", "RESOLVED", "CANCELLED", "SUPERSEDED").contains(text)
+                ? text : "UNKNOWN";
+    }
+
+    private static Instant instant(Object value) {
+        if (!(value instanceof String text)) return null;
+        try {
+            return Instant.parse(text);
+        } catch (java.time.format.DateTimeParseException ignored) {
+            return null;
+        }
+    }
+
+    private static String recommendationContext(Map<String, Object> row) {
+        String sourceSha = fingerprint(row, "sourceSha256", 64);
+        String scope = fingerprint(row, "scopeHash12", 12);
+        String contract = contractRevision(row);
+        return sourceSha.isEmpty() || scope.isEmpty() || contract.isEmpty() ? ""
+                : sourceSha + "|" + contract + "|" + scope;
+    }
+
+    // Lifecycle events append a reference; retained history is never rewritten or removed.
+    private static Map<String, Instant> replacementTimes(List<Map<String, Object>> rows, Instant now) {
+        Map<String, Instant> times = new LinkedHashMap<>();
+        for (Map<String, Object> event : rows) {
+            String context = recommendationContext(event);
+            String previous = fingerprint(event, "supersedesPatternId", 12);
+            Instant at = instant(event.get("ts"));
+            if (!context.isEmpty() && !previous.isEmpty() && at != null && !at.isAfter(now)
+                    && !"UNKNOWN".equals(recommendationState(event))) {
+                times.merge(context + "|" + previous, at, (a, b) -> a.isAfter(b) ? a : b);
+            }
+        }
+        return times;
+    }
+
+    private static String recommendationReason(Map<String, Object> input, Map<String, Object> row,
+                                               Map<String, Instant> replacements, Instant now) {
+        for (String key : List.of("scopeHash12", "sourceSha256", "contractRevision")) {
+            String expected = "contractRevision".equals(key) ? contractRevision(input)
+                    : fingerprint(input, key, "sourceSha256".equals(key) ? 64 : 12);
+            String actual = "contractRevision".equals(key) ? contractRevision(row)
+                    : fingerprint(row, key, "sourceSha256".equals(key) ? 64 : 12);
+            String name = "scopeHash12".equals(key) ? "scope" : "sourceSha256".equals(key) ? "source" : "contract";
+            if (expected.isEmpty() != actual.isEmpty()) return name + "_unknown";
+            if (!expected.equals(actual)) return name + "_mismatch";
+        }
+        Instant observed = instant(row.get("ts"));
+        if (observed == null || observed.isAfter(now)) return "timestamp_invalid";
+        if (row.containsKey("validUntil")) {
+            Instant expiry = instant(row.get("validUntil"));
+            if (expiry == null || !expiry.isAfter(observed)) return "expiry_invalid";
+            if (!now.isBefore(expiry)) return "expired";
+        }
+        String state = recommendationState(row);
+        if ("UNKNOWN".equals(state)) return "state_unknown";
+        if (!"ACTIVE".equals(state)) return state.toLowerCase(Locale.ROOT);
+        Instant replaced = replacements.get(recommendationContext(row) + "|" + fingerprint(row, "patternId", 12));
+        if (replaced != null && !replaced.isBefore(observed)) return "superseded";
+        return label(row, "patchAction").isEmpty() ? "action_missing" : "";
     }
 
     @SuppressWarnings("unchecked")

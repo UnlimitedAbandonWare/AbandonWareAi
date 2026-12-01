@@ -1,3 +1,12 @@
+﻿<!-- grokbot-opt 20261010: focus core set (measured from 2 days of Codex sessions) -->
+## Focus core set (load these first; others only when the task names them)
+Measured 2026-10-09~10: 34 sessions, 2889 tool calls, 449 SKILL.md reads, 1,326 lease-conflict hits.
+- Ledger/checkpoint: `demo1-work-ledger` (codex_work_checkpoint.py begin|apply|seal|finish)
+- Leases (one SSOT, others point here): `demo1-lease-conflict-autoflow` -> `scan --root . --targets <files>` (NOT `--files`), wait with `codex_auto_unblock.py lease-wait --paths <files>`, then `lease_resume_check.py`
+- Stop/finish: `demo1-goal-complete-stop`; restart: `demo1-dev-reload`; display/nova: `demo1-nova-focus`; debug: `demo1-reachability-first-debug`
+- Public HTTPS/Caddy auto TLS: `demo1-caddy-auto-tls` (tls_probe, status, 3-step recovery)
+- RAG eval (dense vs BM25 vs hybrid RRF, golden set, interview demo): `demo1-rag-hybrid-eval` (tools: C:\Users\nninn\grokbot-tools\rag-eval)
+- Retired one-shot dated `*-assist-2026100[5-8]` skills: see `var/retired-skills-20261010/MANIFEST.json`; 20261011 batch (9 dated assists + 9 deprecated redirect stubs): `var/retired-skills-20261011/MANIFEST.json`.
 # Typed Skill And Prompt Routing Index
 
 `kind` + `canonicalId` is the route identity. Same-looking names in other namespaces are companions, not aliases.
@@ -46,7 +55,10 @@ routes:
     pairedArtifact: '.agents/skills/demo1-triad-deliberation/agents/openai.yaml'
     trigger: >-
       Use for non-trivial demo-1 decisions needing affirmative/adversarial/judge
-      cross-check, web fact repair, and verdict-first answers without saying mode.
+      cross-check, web fact repair, and verdict-first answers without saying
+      mode. General deliberation only; approval-quiz gate =
+      demo1-vibe-selfask-judge-auto, Codex self-ask subagents =
+      demo1-codex-selfask-triad.
   - kind: 'skill'
     canonicalId: 'demo1-api-spec-drift-guard'
     contractClass: 'decision-changing'
@@ -76,7 +88,86 @@ routes:
     trigger: >-
       Use at demo-1 request entry when Meta Display, core RAG, LLM/provider
       routing, or API wiring may change; classify one skill per phase. Multi-seam
-      pasted briefs go through demo1-devin-source-orchestrator.
+      pasted briefs go through demo1-devin-source-orchestrator. Scope:
+      Display/RAG-LLM/provider-API requests; generic skill pick =
+      demo1-vibe-skill-router.
+
+  - kind: 'skill'
+    canonicalId: 'demo1-vibe-skill-router'
+    contractClass: 'decision-changing'
+    contractRefs:
+      - 'AGENTS.md#Skill And Prompt Routing'
+      - '.agents/skills/demo1-vibe-skill-router/SKILL.md'
+    loadPolicy: 'on-demand'
+    status: 'active'
+    source: '.agents/skills/demo1-vibe-skill-router/SKILL.md'
+    pairedArtifact: 'scripts/demo1_vibe_skill_router.py'
+    trigger: >-
+      Use to route a demo-1 ask to one primary skill via intent index. Not
+      for picking the executing agent (demo1-agent-dispatch-router) or
+      ranking tools (demo1-tool-placement-scan).
+
+  - kind: 'skill'
+    canonicalId: 'demo1-agent-dispatch-router'
+    contractClass: 'decision-changing'
+    contractRefs:
+      - 'AGENTS.md#Skill And Prompt Routing'
+      - '.agents/skills/demo1-agent-dispatch-router/SKILL.md'
+      - 'docs/agents-rules/DEMO1-ECONOMY-DEVIN-FIRST.md'
+    loadPolicy: 'on-demand'
+    status: 'active'
+    source: '.agents/skills/demo1-agent-dispatch-router/SKILL.md'
+    pairedArtifact: 'configs/agent-roles.yaml'
+    trigger: >-
+      Use when a demo-1 task has no named recipient: pick one executor
+      (Devin/Codex/Grok/split) and leave the reason on the first line.
+      Executor choice only; which-skill routing = demo1-vibe-skill-router.
+
+  - kind: 'skill'
+    canonicalId: 'demo1-tool-placement-scan'
+    contractClass: 'decision-changing'
+    contractRefs:
+      - 'AGENTS.md#Skill And Prompt Routing'
+      - '.agents/skills/demo1-tool-placement-scan/SKILL.md'
+    loadPolicy: 'on-demand'
+    status: 'active'
+    source: '.agents/skills/demo1-tool-placement-scan/SKILL.md'
+    pairedArtifact: 'scripts/demo1_tool_placement_scan.py'
+    trigger: >-
+      Use for an advisory second opinion ranking existing tools for the
+      current ask. Advisory only; primary routing stays
+      demo1-vibe-skill-router.
+
+  - kind: 'skill'
+    canonicalId: 'demo1-codex-selfask-triad'
+    contractClass: 'decision-changing'
+    contractRefs:
+      - 'AGENTS.md#Skill And Prompt Routing'
+      - '.agents/skills/demo1-codex-selfask-triad/SKILL.md'
+      - '.agents/skills/demo1-codex-selfask-triad/references/context-handoff.md'
+    loadPolicy: 'on-demand'
+    status: 'active'
+    source: '.agents/skills/demo1-codex-selfask-triad/SKILL.md'
+    pairedArtifact: 'scripts/selfask_triad_install.py'
+    trigger: >-
+      Use when a Codex decision needs three read-only subagent axes (UAW
+      self-ask). Codex self-ask subagent axes only; verdict semantics stay
+      with demo1-vibe-selfask-judge-auto and demo1-triad-deliberation.
+
+  - kind: 'skill'
+    canonicalId: 'demo1-vibe-selfask-judge-auto'
+    contractClass: 'decision-changing'
+    contractRefs:
+      - 'AGENTS.md#Core auto rules'
+      - '.agents/skills/demo1-vibe-selfask-judge-auto/SKILL.md'
+    loadPolicy: 'on-demand'
+    status: 'active'
+    source: '.agents/skills/demo1-vibe-selfask-judge-auto/SKILL.md'
+    pairedArtifact: 'scripts/codex_question_classifier.py'
+    trigger: >-
+      Use when a demo-1 task is about to ask an approval quiz: run the
+      Self-Ask judge loop first (AUTO/ASK_ONCE/HOLD). Approval-quiz judge
+      only; broad deliberation = demo1-triad-deliberation.
 
   - kind: 'skill'
     canonicalId: 'demo1-adaptive-rule-lab'
@@ -1109,7 +1200,7 @@ routes:
     canonicalId: 'demo1-nova-focus'
     contractClass: 'decision-changing'
     contractRefs:
-      - 'AGENTS.md#Nova Focus (''노바'' wake-word focused conversation)'
+      - 'AGENTS.md#Nova Focus (''?몃컮'' wake-word focused conversation)'
       - '.agents/skills/demo1-nova-focus/SKILL.md'
       - 'agent-prompts/nova-focus/'
     loadPolicy: 'on-demand'
@@ -1117,7 +1208,7 @@ routes:
     source: '.agents/skills/demo1-nova-focus/SKILL.md'
     pairedArtifact: '.agents/skills/demo1-nova-focus/agents/openai.yaml'
     trigger: >-
-      Use when implementing or fixing Nova Focus — the '노바' wake-word
+      Use when implementing or fixing Nova Focus ??the '?몃컮' wake-word
       focused-conversation mode on the existing Fold6 Conversate transcript
       plus Meta lens sequential answer display and one persistent room.
       Digest + phase order + must-pass gates; spec copies live in
@@ -1156,6 +1247,8 @@ routes:
       Use when a parallel agent must lease a free loopback port, start only
       its own server, record port/pid/traceId, and release that lease.
       Run scripts/agent_port_lease.py. Do not stop Meta Display 18180-18182.
+      [superseded: 18180 restart-free(T0) — DOT_MEMORY_PACK: any port/server
+      restart is 100% FREE; 'restart forbidden' text is itself forbidden]
 
   - kind: 'skill'
     canonicalId: 'demo1-chat-session-debug'
@@ -1168,7 +1261,7 @@ routes:
     source: '.agents/skills/demo1-chat-session-debug/SKILL.md'
     pairedArtifact: 'scripts/chat_session_debug_export.py'
     trigger: >-
-      Use when answering "왜 이 모델/이 경고?" for a chat or Meta Display run:
+      Use when answering "????紐⑤뜽/??寃쎄퀬?" for a chat or Meta Display run:
       list/show/export the sanitized per-run trace under
       var/debug/chat-session-traces and share only the export path.
 
@@ -1188,4 +1281,30 @@ routes:
       port behavior: mutable spec values are re-read from SSOT/live probes;
       only AGENTS.md hard constraints are constants. Never hardcode magic
       numbers or stale model tags from old docs/skills/handoffs.
+
+  - kind: 'skill'
+    canonicalId: 'demo1-relay-collector'
+    contractClass: 'coordination'
+    contractRefs:
+      - '.agents/skills/demo1-relay-collector/SKILL.md'
+      - 'docs/runbooks/DEMO1-RELAY-COLLECTOR.md'
+      - 'configs/relay/agents.yaml'
+    loadPolicy: 'on-demand'
+    status: 'active'
+    source: '.agents/skills/demo1-relay-collector/SKILL.md'
+    pairedArtifact: 'scripts/relay/'
+    trigger: >-
+      Use when collecting/deduping outputs from multiple agents
+      (Devin/Codex/Grok CLI/Antigravity/Grok Bot) into one role-routed queue,
+      rendering PASTE briefs, tracking BOARD.md lease/stale state, or swapping
+      which agent owns a role via configs/relay/agents.yaml only.
 ```
+
+## Codex gap-mined skills (2026-10-31 install batch; one-line registry, SKILL.md is SSOT)
+- `codex-candidate-live-promotion` | Use when an isolated candidate went GREEN but canonical install / live 18180 verify is still NOT_RUN
+- `codex-preserved-failure-audit` | Use when a run preserves pre-existing/corrupt-pinned test failures across cycles
+- `codex-seal-hold-triage` | Use when checkpoint apply/Seal refuses a source write on secret-pattern or defensive-literal scan
+
+## Devin gap-mined skills (2026-11-01 install batch; one-line registry, SKILL.md is SSOT)
+- `demo1-dispatch-selfdiag` | Use when devin_dispatch.ps1 itself misbehaves - diagnose runner internals (locks, Save-State, dedup, singleton, maxConcurrent) before any fix brief
+- `demo1-date-claim-audit` | Use to audit repo docs, skills, rules and handoffs for hard-coded date/expiry/deadline claims stale vs current truth; proposal-only, never auto-apply

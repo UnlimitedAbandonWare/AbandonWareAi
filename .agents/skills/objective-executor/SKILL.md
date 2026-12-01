@@ -1,6 +1,6 @@
 ---
 name: objective-executor
-description: "Use for open-ended multi-step objectives needing investigation, implementation, test"
+description: "Use for open-ended multi-step objectives needing investigation, implementation, test · 다단계 작업"
 triggers:
   - user
   - model
@@ -32,7 +32,7 @@ triggers:
 ## Anti-patterns
 - Skill을 전부 호출하지 말 것.
 - Plan만 하고 끝내라는 요청이 아니면, Devin Local Plan은 구현 전 승인 단계일 뿐이므로 사용자가 실행을 원하면 승인 후 구현까지 이어갈 것.
-- Fold 안경 표시 설정의 전사/힌트 유지·페이지 간격 **그리고 힌트 생성 주기**(20초 hold, ~2초 페이지 하한, 2.5초 quiet, 10초 cooldown, 180초 force-hint)는 **소스 패치**다. YAML/스킬에 적힌 숫자는 기본값일 뿐 불변이 아니다. 저장값을 기억하고, 저장 직후와 재접속 후 **실제 주기·만료·트리거가 바뀌어야** 한다. 마지막 페이지에 맞춘 간격 당김은 금지. `$demo1-meta-display-simple-caption` + AGENTS.md DEMO1-META-RAYBAN-DISPLAY-RUNTIME을 따른다. 보고서만 쓰지 말 것.
+- Fold 안경 표시 설정의 전사/힌트 유지·페이지 간격 **그리고 힌트 생성 주기**(20초 hold, ~1초 페이지 하한(0=off; LensDisplayPrefs.java:23), 2.5초 quiet, 10초 cooldown, 180초 force-hint)는 **소스 패치**다. YAML/스킬에 적힌 숫자는 기본값일 뿐 불변이 아니다. 저장값을 기억하고, 저장 직후와 재접속 후 **실제 주기·만료·트리거가 바뀌어야** 한다. 마지막 페이지에 맞춘 간격 당김은 금지. `$demo1-meta-display-simple-caption` + AGENTS.md DEMO1-META-RAYBAN-DISPLAY-RUNTIME을 따른다. 보고서만 쓰지 말 것.
 - Grok Bot 설정·`.agents` 원본을 삭제/덮어쓰지 말 것.
 
 ## Large patches

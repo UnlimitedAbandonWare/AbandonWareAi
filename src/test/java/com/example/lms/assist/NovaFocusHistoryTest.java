@@ -63,6 +63,28 @@ class NovaFocusHistoryTest {
         assertNotEquals(saved.settings().answerSelection(),store.settings(owner+"other","dedicated").settings().answerSelection());
         assertNotEquals(saved.settings().answerSelection(),store.settings(owner,"other-channel").settings().answerSelection());
     }
+    @Test void cameraAliasesSurviveRestartOmissionExplicitClearAndOwnerIsolation() throws Exception {
+        String owner=UUID.randomUUID().toString(),channel="camera-aliases";var mapper=new ObjectMapper();
+        var node=(com.fasterxml.jackson.databind.node.ObjectNode)mapper.valueToTree(store.settings(owner,channel).settings());
+        String alias=NovaFocusSettings.defaults().cameraWakeWordOrDefault();node.put("cameraWakeWord","lens");node.putArray("cameraAliases").add(alias);
+        store.settings(owner,channel,0,mapper.treeToValue(node,NovaFocusSettings.class));
+        var restarted=new NovaFocusHistoryService(context.getBean(org.springframework.transaction.PlatformTransactionManager.class),mapper,null);
+        org.springframework.test.util.ReflectionTestUtils.setField(restarted,"em",SharedEntityManagerCreator.createSharedEntityManager(context.getBean(EntityManagerFactory.class)));
+        assertEquals(mapper.valueToTree(List.of(alias)),mapper.valueToTree(restarted.settings(owner,channel).settings()).path("cameraAliases"));
+        node.remove("cameraWakeWord");node.remove("cameraAliases");
+        var kept=store.settings(owner,channel,1,mapper.treeToValue(node,NovaFocusSettings.class)).settings();assertEquals("lens",kept.cameraWakeWord());assertEquals(mapper.valueToTree(List.of(alias)),mapper.valueToTree(kept).path("cameraAliases"));
+        assertEquals(0,mapper.valueToTree(restarted.settings("other-"+owner,channel).settings()).path("cameraAliases").size());
+        node.putArray("cameraAliases");store.settings(owner,channel,2,mapper.treeToValue(node,NovaFocusSettings.class));assertEquals(mapper.valueToTree(List.of()),mapper.valueToTree(restarted.settings(owner,channel).settings()).path("cameraAliases"));
+    }
+    @Test void lunaNewDefaultExplicitOffAndPersistedLegacyMissingRemainDistinct() throws Exception {
+        String owner=UUID.randomUUID().toString(),channel="luna-default";var mapper=new ObjectMapper();var fresh=store.settings(owner,channel).settings();assertTrue(fresh.lunaEnabledOrDefault());
+        var node=(com.fasterxml.jackson.databind.node.ObjectNode)mapper.valueToTree(fresh);node.put("lunaEnabled",false);store.settings(owner,channel,0,mapper.treeToValue(node,NovaFocusSettings.class));
+        var restarted=new NovaFocusHistoryService(context.getBean(org.springframework.transaction.PlatformTransactionManager.class),mapper,null);
+        org.springframework.test.util.ReflectionTestUtils.setField(restarted,"em",SharedEntityManagerCreator.createSharedEntityManager(context.getBean(EntityManagerFactory.class)));
+        assertFalse(restarted.settings(owner,channel).settings().lunaEnabledOrDefault());node.remove("lunaEnabled");store.settings(owner,channel,1,mapper.treeToValue(node,NovaFocusSettings.class));assertFalse(restarted.settings(owner,channel).settings().lunaEnabledOrDefault());
+        var em=context.getBean(EntityManagerFactory.class).createEntityManager();try{em.getTransaction().begin();em.find(NovaFocusProfile.class,NovaFocusHistoryService.scope(owner,channel)).setSettingsJson(mapper.writeValueAsString(node));em.getTransaction().commit();}finally{em.close();}
+        assertTrue(restarted.settings(owner,channel).settings().lunaEnabledOrDefault());
+    }
     static AnnotationConfigApplicationContext context;
     static NovaFocusHistoryService store;
     @Configuration static class Database {
@@ -241,6 +263,35 @@ class NovaFocusHistoryTest {
         var old=new ObjectMapper().readValue("{\"enabled\":true,\"wakeWord\":\"노바\",\"utteranceQuietMs\":1200,\"followupIdleMs\":20000,\"wakeListenTimeoutMs\":8000}",NovaFocusSettings.class);
         assertNull(old.snapshot());assertFalse(old.snapshotOrDefault().enabled());
     }
+    @Test void lensModeSurvivesCameraAllowedPreserveMerge() throws Exception {
+        String owner=UUID.randomUUID().toString(),other=UUID.randomUUID().toString();var mapper=new ObjectMapper();
+        var otherOwner=store.settings(other,"lens-merge");
+        var otherChannel=store.settings(owner,"lens-other");
+        var node=(com.fasterxml.jackson.databind.node.ObjectNode)mapper.valueToTree(store.settings(owner,"lens-merge").settings());
+        ((com.fasterxml.jackson.databind.node.ObjectNode)node.path("snapshot")).put("cameraAllowed",false);
+        store.settings(owner,"lens-merge",0,mapper.treeToValue(node,NovaFocusSettings.class));
+        var next=(com.fasterxml.jackson.databind.node.ObjectNode)mapper.valueToTree(store.settings(owner,"lens-merge").settings());
+        var snap=(com.fasterxml.jackson.databind.node.ObjectNode)next.path("snapshot");
+        snap.put("lensMode","TEXT");snap.remove("cameraAllowed");
+        snap.put("enabled",true);snap.put("source","META_GLASSES");
+        var incoming=mapper.treeToValue(next,NovaFocusSettings.class);
+        assertEquals(2,store.settings(owner,"lens-merge",1,incoming).settingsVersion());
+        var saved=store.settings(owner,"lens-merge").settings();
+        assertFalse(saved.snapshot().cameraAllowedOrDefault());
+        assertEquals(NovaFocusLensMode.TEXT,saved.snapshot().lensModeOrDefault());
+        assertTrue(saved.snapshot().enabled());assertEquals("META_GLASSES",saved.snapshot().source());
+        assertThrows(IllegalArgumentException.class,()->store.settings(owner,"lens-merge",1,incoming));
+        assertEquals(saved,store.settings(owner,"lens-merge").settings());
+        assertEquals(2,store.settings(owner,"lens-merge").settingsVersion());
+        assertEquals(otherOwner,store.settings(other,"lens-merge"));
+        assertEquals(otherChannel,store.settings(owner,"lens-other"));
+        var off=(com.fasterxml.jackson.databind.node.ObjectNode)mapper.valueToTree(saved);
+        snap=(com.fasterxml.jackson.databind.node.ObjectNode)off.path("snapshot");
+        snap.remove("lensMode");snap.remove("cameraAllowed");
+        assertEquals(3,store.settings(owner,"lens-merge",2,mapper.treeToValue(off,NovaFocusSettings.class)).settingsVersion());
+        assertFalse(store.settings(owner,"lens-merge").settings().snapshot().cameraAllowedOrDefault());
+        assertEquals(NovaFocusLensMode.AUTO,store.settings(owner,"lens-merge").settings().snapshot().lensModeOrDefault());
+    }
     @Test void multilingualMemoryUsesByteCeilingRatherThanEnglishCharacterRatio(){
         String text="한글👨‍👩‍👧‍👦é".repeat(500);
         String bounded=NovaFocusHistoryService.memoryClip(text,600);
@@ -304,10 +355,241 @@ class NovaFocusHistoryTest {
         var cleared=store.settings(owner,"mem",2,new NovaFocusSettings(true,d.wakeWord(),1500,25000,9000,d.presentation(),true,false,d.snapshot(),d.answerSelection(),null,new NovaFocusSettings.Memory(null,null,null,null,null))).settings().memory();
         assertEquals(NovaFocusSettings.Memory.GraphMode.OFF,cleared.graphMode());assertEquals(4,cleared.maxEvidence().intValue());
         assertNull(cleared.mode());assertNull(cleared.webOnUnknown());
-        assertEquals(NovaFocusSettings.Memory.EmbeddingPrefer.LOCAL_THEN_CLOUD,cleared.embeddingPrefer());
+        assertEquals(NovaFocusSettings.Memory.EmbeddingPrefer.CLOUD_THEN_LOCAL,cleared.embeddingPrefer());
         assertThrows(IllegalArgumentException.class,()->new NovaFocusSettings.Memory(null,null,9,null,null));
         assertThrows(IllegalArgumentException.class,()->new NovaFocusSettings.Memory(null,null,0,null,null));
         // CAS 동작은 그대로다.
         assertThrows(IllegalArgumentException.class,()->store.settings(owner,"mem",2,legacy));
     }
+
+    @Test void persistedMissingLunaUsesDefaultAndKeepsVersion() throws Exception {assertStoredLunaFlag("missing",true);}
+    @Test void persistedNullLunaUsesDefaultAndKeepsVersion() throws Exception {assertStoredLunaFlag("null",true);}
+    @Test void persistedFalseLunaStaysDisabled() throws Exception {assertStoredLunaFlag("false",false);}
+    @Test void persistedTrueLunaStaysEnabled() throws Exception {assertStoredLunaFlag("true",true);}
+    private void assertStoredLunaFlag(String flag,boolean expected) throws Exception {
+        String owner=UUID.randomUUID().toString(),channel="nullable-luna-"+flag;var mapper=new ObjectMapper();
+        var initial=store.settings(owner,channel).settings();store.settings(owner,channel,0,initial);
+        var raw=(com.fasterxml.jackson.databind.node.ObjectNode)mapper.valueToTree(initial);
+        if(flag.equals("missing"))raw.remove("lunaEnabled");else if(flag.equals("null"))raw.putNull("lunaEnabled");else raw.put("lunaEnabled",expected);
+        var em=context.getBean(EntityManagerFactory.class).createEntityManager();
+        try{em.getTransaction().begin();em.find(NovaFocusProfile.class,NovaFocusHistoryService.scope(owner,channel)).setSettingsJson(mapper.writeValueAsString(raw));em.getTransaction().commit();}finally{em.close();}
+        var read=store.settings(owner,channel);assertEquals(1,read.settingsVersion());assertEquals(expected,read.settings().lunaEnabledOrDefault());
+        var projected=(com.fasterxml.jackson.databind.node.ObjectNode)mapper.valueToTree(read.settings());
+        var untouched=raw.deepCopy();untouched.remove("lunaEnabled");projected.remove("lunaEnabled");assertEquals(untouched,projected,"only Luna default interpretation may change");
+        assertFalse(read.settings().enabled());assertFalse(read.settings().gestureTriggerEnabledOrDefault());assertTrue(read.settings().lunaScriptsOrDefault().isEmpty());
+        var state=new NovaFocusState("server",read.settings());assertFalse(state.input(new ConversateQuestionPolicy.Utterance("partial","partial",0,false,"루나"),50));
+        var finalWord=new ConversateQuestionPolicy.Utterance("luna-final","luna-final",0,true,"루나");assertEquals(expected,state.input(finalWord,100));
+        if(expected){assertTrue(state.view(100).luna().active());assertEquals(0,state.view(100).luna().scriptCount());assertEquals("luna_no_scripts",state.view(100).reason());long revision=state.view(100).stateVersion();state.input(finalWord,150);assertEquals(revision,state.view(150).stateVersion());assertFalse(state.view(150).active());}
+        else assertNull(state.view(100).luna());
+        // An old client omits Luna; server-owned value/default survives save.
+        var legacy=raw.deepCopy();legacy.remove("lunaEnabled");
+        var saved=store.settings(owner,channel,1,mapper.treeToValue(legacy,NovaFocusSettings.class));assertEquals(2,saved.settingsVersion());assertEquals(expected,saved.settings().lunaEnabledOrDefault());
+        assertThrows(IllegalArgumentException.class,()->store.settings(owner,channel,1,read.settings()));
+        var reopened=new NovaFocusHistoryService(context.getBean(org.springframework.transaction.PlatformTransactionManager.class),mapper,null);
+        org.springframework.test.util.ReflectionTestUtils.setField(reopened,"em",SharedEntityManagerCreator.createSharedEntityManager(context.getBean(EntityManagerFactory.class)));
+        assertEquals(expected,reopened.settings(owner,channel).settings().lunaEnabledOrDefault());assertEquals(2,reopened.settings(owner,channel).settingsVersion());
+    }
+    @Test void collidingLegacyNullLunaDoesNotHijackCommandsOrBrickRead() throws Exception {
+        var mapper=new ObjectMapper();
+        for(String field:List.of("wakeWord","cameraWakeWord","exitWord","cameraAliases")){
+            String owner=UUID.randomUUID().toString(),channel="luna-collision-"+field;var initial=store.settings(owner,channel).settings();store.settings(owner,channel,0,initial);
+            var raw=(com.fasterxml.jackson.databind.node.ObjectNode)mapper.valueToTree(initial);raw.putNull("lunaEnabled");
+            if(field.equals("cameraAliases"))raw.putArray(field).add("루나");else raw.put(field,"루나");
+            var em=context.getBean(EntityManagerFactory.class).createEntityManager();
+            try{em.getTransaction().begin();em.find(NovaFocusProfile.class,NovaFocusHistoryService.scope(owner,channel)).setSettingsJson(mapper.writeValueAsString(raw));em.getTransaction().commit();}finally{em.close();}
+            var read=store.settings(owner,channel);assertEquals(1,read.settingsVersion());assertFalse(read.settings().lunaEnabledOrDefault());assertNull(read.settings().lunaEnabled());if(field.equals("cameraAliases"))assertThrows(IllegalArgumentException.class,()->new NovaFocusState("server",read.settings()));else assertDoesNotThrow(()->new NovaFocusState("server",read.settings()));
+        }
+    }
+
+    @Test void implicitLunaSaveUsesFinalCommandsAndKeepsStoredModelRouting() throws Exception {
+        var mapper=new ObjectMapper();
+        for(boolean priorCollision:List.of(false,true)){
+            String owner=UUID.randomUUID().toString(),channel="luna-transition-"+priorCollision;var initial=store.settings(owner,channel).settings();store.settings(owner,channel,0,initial);
+            var legacySelection=new NovaFocusSettings.AnswerSelection(NovaFocusSettings.AnswerSelection.Mode.FIXED,(String)org.springframework.test.util.ReflectionTestUtils.getField(store,"defaultDisplayModel"),new NovaFocusSettings.Routing(NovaFocusSettings.ExecutionTarget.AUTO,false,List.of()));
+            var raw=(com.fasterxml.jackson.databind.node.ObjectNode)mapper.valueToTree(initial);raw.putNull("lunaEnabled");raw.put("wakeWord",priorCollision?"루나":"노바");raw.put("wakeListenTimeoutMs",8000);raw.set("answerSelection",mapper.valueToTree(legacySelection));
+            var em=context.getBean(EntityManagerFactory.class).createEntityManager();
+            try{em.getTransaction().begin();em.find(NovaFocusProfile.class,NovaFocusHistoryService.scope(owner,channel)).setSettingsJson(mapper.writeValueAsString(raw));em.getTransaction().commit();}finally{em.close();}
+            var payload=raw.deepCopy();payload.remove("lunaEnabled");payload.remove("answerSelection");payload.put("wakeWord",priorCollision?"노바":"루나");
+            var saved=store.settings(owner,channel,1,mapper.treeToValue(payload,NovaFocusSettings.class));
+            assertEquals(legacySelection,saved.settings().answerSelection(),"implicit Luna must not persist an unrelated legacy model/routing migration");
+            assertEquals(8000,saved.settings().wakeListenTimeoutMs());assertEquals(priorCollision,saved.settings().lunaEnabledOrDefault());
+            var reopened=store.settings(owner,channel);assertEquals(2,reopened.settingsVersion());assertEquals(saved.settings().lunaEnabledOrDefault(),reopened.settings().lunaEnabledOrDefault());
+            var state=new NovaFocusState("server",saved.settings());state.input(new ConversateQuestionPolicy.Utterance("transition","transition",0,true,"루나"),100);
+            assertEquals(priorCollision,state.view(100).luna()!=null&&state.view(100).luna().active());
+        }
+    }
+
+    private com.fasterxml.jackson.databind.node.ObjectNode memoryDefaultsFixture(boolean recall){
+        var node=(com.fasterxml.jackson.databind.node.ObjectNode)new ObjectMapper().valueToTree(NovaFocusSettings.defaults());
+        node.put("recallEnabled",recall);node.put("rememberFactsEnabled",false);return node;
+    }
+    private void memoryDefaultsSeed(String owner,String channel,String json,long version){
+        var em=context.getBean(EntityManagerFactory.class).createEntityManager();
+        try{em.getTransaction().begin();var p=new NovaFocusProfile();p.setId(NovaFocusHistoryService.scope(owner,channel));
+            p.setOwnerKey(owner);p.setChannel(channel);p.setSettingsJson(json);p.setSettingsVersion(version);p.setMemoryRevision(7);
+            em.persist(p);em.getTransaction().commit();}finally{em.close();}
+    }
+    private NovaFocusProfile memoryDefaultsStored(String owner,String channel){
+        var em=context.getBean(EntityManagerFactory.class).createEntityManager();
+        try{return em.find(NovaFocusProfile.class,NovaFocusHistoryService.scope(owner,channel));}finally{em.close();}
+    }
+    @Test void memorySaveDefaultOnDoesNotEnableRecallCaptureOrCreateAProfile(){
+        String owner=UUID.randomUUID().toString();var value=store.settings(owner,"memory-default");
+        assertTrue(value.settings().effectiveRememberFactsEnabled());assertFalse(value.settings().effectiveRecallEnabled());
+        assertFalse(value.settings().enabled());assertFalse(value.settings().gestureTriggerEnabledOrDefault());
+        assertFalse(value.settings().snapshotOrDefault().enabled());assertEquals(0,value.settingsVersion());
+        assertNull(memoryDefaultsStored(owner,"memory-default"));
+    }
+    @Test void legacyMemoryDefaultsPreserveEffectiveRecallAndAllOtherFields() throws Exception{
+        var mapper=new ObjectMapper();
+        for(String flag:List.of("missing","null","false"))for(String mode:List.of("legacy","OFF","RECALL","FULL"))for(boolean recall:List.of(false,true)){
+            String owner=UUID.randomUUID().toString(),channel="memory-migrate";var raw=memoryDefaultsFixture(recall);
+            if(flag.equals("missing"))raw.remove("rememberFactsEnabled");else if(flag.equals("null"))raw.putNull("rememberFactsEnabled");
+            if(!mode.equals("legacy"))((com.fasterxml.jackson.databind.node.ObjectNode)raw.path("memory")).put("mode",mode);
+            var previous=mapper.treeToValue(raw,NovaFocusSettings.class);memoryDefaultsSeed(owner,channel,mapper.writeValueAsString(raw),5);
+            var read=store.settings(owner,channel);assertTrue(read.settings().rememberFactsEnabled());assertTrue(read.settings().effectiveRememberFactsEnabled());
+            assertEquals(previous.effectiveRecallEnabled(),read.settings().effectiveRecallEnabled());assertEquals(6,read.settingsVersion());
+            var expected=raw.deepCopy();expected.put("rememberFactsEnabled",true);expected.put("memoryDefaultsVersion",1);
+            if(mode.equals("OFF")||mode.equals("RECALL")){expected.put("recallEnabled",previous.effectiveRecallEnabled());((com.fasterxml.jackson.databind.node.ObjectNode)expected.path("memory")).putNull("mode");}
+            var persisted=memoryDefaultsStored(owner,channel);assertEquals(expected,mapper.readTree(persisted.getSettingsJson()));assertEquals(7,persisted.getMemoryRevision());
+            String stable=persisted.getSettingsJson();assertEquals(6,store.settings(owner,channel).settingsVersion());assertEquals(stable,memoryDefaultsStored(owner,channel).getSettingsJson());
+            assertThrows(IllegalArgumentException.class,()->store.settings(owner,channel,5,read.settings()));
+        }
+    }
+    @Test void memoryDefaultsAlreadyOnAndNullJsonNeverWriteOrBumpVersion() throws Exception{
+        var mapper=new ObjectMapper();
+        for(String mode:List.of("legacy","FULL","null-json")){
+            String owner=UUID.randomUUID().toString();var raw=memoryDefaultsFixture(false);raw.put("rememberFactsEnabled",true);
+            if(mode.equals("FULL"))((com.fasterxml.jackson.databind.node.ObjectNode)raw.path("memory")).put("mode","FULL");
+            String json=mode.equals("null-json")?null:mapper.writeValueAsString(raw);memoryDefaultsSeed(owner,"on",json,4);
+            assertTrue(store.settings(owner,"on").settings().effectiveRememberFactsEnabled());assertEquals(4,store.settings(owner,"on").settingsVersion());
+            assertEquals(json,memoryDefaultsStored(owner,"on").getSettingsJson());
+        }
+    }
+    @Test void memoryDefaultsOnlyTouchTheCurrentOwnerChannelAndNeverLensSettings() throws Exception{
+        var mapper=new ObjectMapper();String owner=UUID.randomUUID().toString(),other=UUID.randomUUID().toString();
+        String json=mapper.writeValueAsString(memoryDefaultsFixture(false));memoryDefaultsSeed(owner,"a",json,1);
+        memoryDefaultsSeed(owner,"b",json,1);memoryDefaultsSeed(other,"a",json,1);
+        String lens=mapper.writeValueAsString(LensDisplayPrefs.defaults(160));memoryDefaultsSeed(owner,"LENS_SETTINGS",lens,8);
+        assertTrue(store.settings(owner,"a").settings().rememberFactsEnabled());
+        for(String[] untouched:new String[][]{{owner,"b"},{other,"a"}}){var p=memoryDefaultsStored(untouched[0],untouched[1]);assertEquals(json,p.getSettingsJson());assertEquals(1,p.getSettingsVersion());}
+        assertEquals(8,store.lensSettings(owner,160).settingsVersion());assertEquals(lens,memoryDefaultsStored(owner,"LENS_SETTINGS").getSettingsJson());
+    }
+    @Test void memoryDefaultsMalformedJsonFailsWithoutChangingTheStoredRow(){
+        for(String json:List.of("{","[]","null")){
+            String owner=UUID.randomUUID().toString();memoryDefaultsSeed(owner,"bad",json,3);
+            assertThrows(IllegalStateException.class,()->store.settings(owner,"bad"));var p=memoryDefaultsStored(owner,"bad");
+            assertEquals(json,p.getSettingsJson());assertEquals(3,p.getSettingsVersion());
+        }
+    }
+    @Test void memoryDefaultsOffAfterNormalSaveSurvivesReadAndServiceRestart() throws Exception{
+        var mapper=new ObjectMapper();String owner=UUID.randomUUID().toString();memoryDefaultsSeed(owner,"off",mapper.writeValueAsString(memoryDefaultsFixture(true)),5);
+        var migrated=store.settings(owner,"off");var payload=(com.fasterxml.jackson.databind.node.ObjectNode)mapper.valueToTree(migrated.settings());
+        payload.put("rememberFactsEnabled",false);payload.remove("snapshot");payload.remove("recentContext");
+        var saved=store.settings(owner,"off",6,mapper.treeToValue(payload,NovaFocusSettings.class));assertFalse(saved.settings().effectiveRememberFactsEnabled());
+        assertTrue(saved.settings().effectiveRecallEnabled());assertEquals(7,saved.settingsVersion());
+        assertEquals(1,mapper.readTree(memoryDefaultsStored(owner,"off").getSettingsJson()).path("memoryDefaultsVersion").asInt());
+        var restarted=new NovaFocusHistoryService(context.getBean(org.springframework.transaction.PlatformTransactionManager.class),mapper,null);
+        org.springframework.test.util.ReflectionTestUtils.setField(restarted,"em",SharedEntityManagerCreator.createSharedEntityManager(context.getBean(EntityManagerFactory.class)));
+        assertFalse(restarted.settings(owner,"off").settings().effectiveRememberFactsEnabled());assertEquals(7,restarted.settings(owner,"off").settingsVersion());
+        payload.putObject("memory").put("mode","OFF");store.settings(owner,"off",7,mapper.treeToValue(payload,NovaFocusSettings.class));
+        var off=store.settings(owner,"off");assertFalse(off.settings().effectiveRememberFactsEnabled());assertFalse(off.settings().effectiveRecallEnabled());assertEquals(8,off.settingsVersion());
+    }
+    @Test void concurrentFirstMemoryReadsPerformExactlyOneEntityUpdate() throws Exception{
+        var mapper=new ObjectMapper();String owner=UUID.randomUUID().toString();memoryDefaultsSeed(owner,"race",mapper.writeValueAsString(memoryDefaultsFixture(false)),9);
+        var stats=context.getBean(EntityManagerFactory.class).unwrap(org.hibernate.SessionFactory.class).getStatistics();boolean enabled=stats.isStatisticsEnabled();
+        stats.setStatisticsEnabled(true);stats.clear();var pool=Executors.newFixedThreadPool(2);var ready=new CountDownLatch(2);var start=new CountDownLatch(1);
+        try{
+            Callable<NovaFocusHistoryService.Settings> read=()->{ready.countDown();if(!start.await(5,TimeUnit.SECONDS))throw new IllegalStateException("fixture_start_timeout");return store.settings(owner,"race");};
+            var a=pool.submit(read);var b=pool.submit(read);assertTrue(ready.await(5,TimeUnit.SECONDS));start.countDown();
+            assertEquals(10,a.get(10,TimeUnit.SECONDS).settingsVersion());assertEquals(10,b.get(10,TimeUnit.SECONDS).settingsVersion());
+            assertEquals(1,stats.getEntityUpdateCount());String json=memoryDefaultsStored(owner,"race").getSettingsJson();
+            assertEquals(10,store.settings(owner,"race").settingsVersion());assertEquals(1,stats.getEntityUpdateCount());assertEquals(json,memoryDefaultsStored(owner,"race").getSettingsJson());
+        }finally{start.countDown();pool.shutdownNow();stats.setStatisticsEnabled(enabled);}
+    }
+    private static com.fasterxml.jackson.databind.node.ObjectNode displaySettingsSeed(ObjectMapper mapper){
+        var node=(com.fasterxml.jackson.databind.node.ObjectNode)mapper.valueToTree(NovaFocusSettings.defaults());
+        node.put("enabled",true).put("recallEnabled",true).put("rememberFactsEnabled",true);
+        node.put("gestureTriggerEnabled",true).put("lunaEnabled",true).put("lunaScriptIndex",0);
+        node.put("answerPreset","CUSTOM").put("answerInstruction","SYNTH_INSTRUCTION\n\nSYNTH_TAIL");
+        ((com.fasterxml.jackson.databind.node.ObjectNode)node.get("presentation"))
+            .put("charIntervalMs",100).put("maxVisibleLines",8).put("tailHoldMs",10000);
+        var selection=node.putObject("answerSelection");selection.put("mode","FIXED").put("modelId","synthetic-model-a");
+        selection.putObject("routing").put("executionTarget","API_ONLY").put("fallbackAllowed",true)
+            .putArray("allowedFallbackIds").add("synthetic-model-b");
+        var memory=node.putObject("memory");memory.put("mode","FULL").put("graphMode","AUTO").put("maxEvidence",6)
+            .put("embeddingPrefer","CLOUD_THEN_LOCAL").put("webOnUnknown",true);
+        var scripts=node.putArray("lunaScripts");
+        scripts.addObject().put("title","SYNTH|A").put("text","SYNTH_LINE\n\nSYNTH|BODY");
+        scripts.addObject().put("title","SYNTH_B").put("text","SYNTH_SECOND");
+        return node;
+    }
+    @Test void displayPartialSettingsMergeBeforeNormalizationAndPreserveNestedPolicyAndNulls() throws Exception{
+        String owner=UUID.randomUUID().toString(),channel="display-settings-partial";var mapper=new ObjectMapper();
+        var initial=store.settings(owner,channel,0,mapper.treeToValue(displaySettingsSeed(mapper),NovaFocusSettings.class));
+        var patch=mapper.createObjectNode().put("enabled",false).put("answerLengthChars",480).put("lunaScriptIndex",0);
+        patch.putNull("answerInstruction").putNull("answerPreset");
+        patch.putObject("presentation").put("charIntervalMs",120);
+        patch.putObject("answerSelection").putObject("routing").put("fallbackAllowed",false);
+        var saved=store.settingsPatch(owner,channel,initial.settingsVersion(),patch);
+        assertFalse(saved.settings().enabled());assertTrue(saved.settings().recallEnabled());assertTrue(saved.settings().rememberFactsEnabled());
+        assertEquals(480,saved.settings().effectiveAnswerLengthChars());assertEquals(Integer.valueOf(0),saved.settings().lunaScriptIndex());
+        assertEquals(120,saved.settings().presentation().charIntervalMs());
+        assertEquals(initial.settings().presentation().maxVisibleLines(),saved.settings().presentation().maxVisibleLines());
+        assertEquals(initial.settings().presentation().tailHoldMs(),saved.settings().presentation().tailHoldMs());
+        assertEquals(initial.settings().answerInstruction(),saved.settings().answerInstruction());
+        assertEquals(NovaFocusSettings.AnswerPreset.CUSTOM,saved.settings().answerPreset());
+        assertEquals(initial.settings().answerSelection().modelId(),saved.settings().answerSelection().modelId());
+        assertEquals(initial.settings().answerSelection().routing().allowedFallbackIds(),saved.settings().answerSelection().routing().allowedFallbackIds());
+        assertFalse(saved.settings().answerSelection().routing().fallbackAllowed());
+        assertEquals(initial.settings().memory(),saved.settings().memory());
+        assertEquals(initial.settings().lunaScripts(),saved.settings().lunaScripts());
+        var clear=mapper.createObjectNode().put("answerInstruction","");clear.putArray("lunaScripts");
+        var cleared=store.settingsPatch(owner,channel,saved.settingsVersion(),clear);
+        assertEquals("",cleared.settings().answerInstruction());assertTrue(cleared.settings().lunaScriptsOrDefault().isEmpty());
+        assertEquals(NovaFocusSettings.AnswerPreset.CUSTOM,cleared.settings().answerPreset());
+        assertTrue(store.settings(owner+"other",channel).settings().lunaScriptsOrDefault().isEmpty());
+        assertTrue(store.settings(owner,channel+"other").settings().lunaScriptsOrDefault().isEmpty());
+    }
+    @Test void displayPartialSettingsRejectUnknownInvalidAndStaleCasWithoutChangingStoredValues() throws Exception{
+        String owner=UUID.randomUUID().toString(),channel="display-settings-atomic";var mapper=new ObjectMapper();
+        var before=store.settings(owner,channel,0,mapper.treeToValue(displaySettingsSeed(mapper),NovaFocusSettings.class));
+        var unknown=mapper.createObjectNode();unknown.putNull("unknownSetting");
+        var nestedUnknown=mapper.createObjectNode();nestedUnknown.putObject("memory").put("unknownSetting",true);
+        var invalid=mapper.createObjectNode().put("enabled",false);invalid.putObject("presentation").put("charIntervalMs",0);
+        var badIndexType=mapper.createObjectNode().put("lunaScriptIndex","1");
+        var badIndexBounds=mapper.createObjectNode().put("lunaScriptIndex",2);
+        var nullCore=mapper.createObjectNode().putNull("enabled");
+        for(var patch:List.of(unknown,nestedUnknown,invalid,badIndexType,badIndexBounds,nullCore)){
+            assertThrows(IllegalArgumentException.class,()->store.settingsPatch(owner,channel,before.settingsVersion(),patch));
+            assertEquals(before,store.settings(owner,channel));
+        }
+        assertThrows(IllegalArgumentException.class,()->store.settingsPatch(owner,channel,0,mapper.createObjectNode().put("enabled",false)));
+        assertEquals(before,store.settings(owner,channel));
+    }
+    @Test void lunaSelectionPersistsAcrossFreshServiceAndReconnectWithoutDuplicateWrites() throws Exception{
+        String owner=UUID.randomUUID().toString(),channel="display-settings-selection";var mapper=new ObjectMapper();
+        var initial=store.settings(owner,channel,0,mapper.treeToValue(displaySettingsSeed(mapper),NovaFocusSettings.class));
+        var clock=java.time.Clock.fixed(java.time.Instant.EPOCH,java.time.ZoneOffset.UTC);
+        var answers=mock(org.springframework.beans.factory.ObjectProvider.class);
+        var first=new NovaFocusService(store,answers,null,clock);String firstId=UUID.randomUUID().toString();
+        first.attach(owner,channel,firstId,1);
+        assertEquals(true,first.gesture(owner,firstId,1,"luna-script-1").get("accepted"));
+        var selected=store.settings(owner,channel);
+        assertEquals(initial.settingsVersion()+1,selected.settingsVersion());assertEquals(Integer.valueOf(1),selected.settings().lunaScriptIndex());
+        assertEquals(true,first.gesture(owner,firstId,1,"luna-script-1").get("accepted"));
+        assertEquals(selected.settingsVersion(),store.settings(owner,channel).settingsVersion());
+        var fresh=new NovaFocusService(store,answers,null,clock);String freshId=UUID.randomUUID().toString();
+        fresh.attach(owner,channel,freshId,1);assertEquals(true,fresh.gesture(owner,freshId,1,"luna").get("accepted"));assertEquals(1,fresh.view(owner,freshId,1).luna().scriptIndex());
+        fresh.attach(owner,channel,freshId,2);assertEquals(1,fresh.view(owner,freshId,2).luna().scriptIndex());
+        assertThrows(IllegalArgumentException.class,()->fresh.configurePatch(owner,freshId,2,initial.settingsVersion(),mapper.createObjectNode().put("lunaScriptIndex",0)));
+        assertEquals(1,fresh.view(owner,freshId,2).luna().scriptIndex());assertEquals(selected,store.settings(owner,channel));
+        assertEquals(true,fresh.gesture(owner,freshId,2,"luna-script-0").get("accepted"));
+        var zero=store.settings(owner,channel);assertEquals(Integer.valueOf(0),zero.settings().lunaScriptIndex());
+        assertEquals(true,fresh.gesture(owner,freshId,2,"luna-script-0").get("accepted"));
+        assertEquals(zero.settingsVersion(),store.settings(owner,channel).settingsVersion());
+        var restarted=new NovaFocusService(store,answers,null,clock);String restartedId=UUID.randomUUID().toString();
+        restarted.attach(owner,channel,restartedId,1);assertEquals(true,restarted.gesture(owner,restartedId,1,"luna").get("accepted"));assertEquals(0,restarted.view(owner,restartedId,1).luna().scriptIndex());
+    }
+
 }

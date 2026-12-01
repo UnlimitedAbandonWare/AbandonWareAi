@@ -4,28 +4,23 @@
 # configured `publish.allowTarget` matches the effective push URL, the
 # AWX_PUBLISH_APPROVED env is set for this invocation, the candidate tree and
 # outgoing history scan clean, and the pushed ref is a single fast-forward.
+# The two read-only checks run concurrently on one buffered copy of the hook
+# stdin; this hook fails if either one fails.
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null)"
 if [ -z "$ROOT" ]; then
   exit 0
 fi
 REMOTE="$1"
-REVIEW_STDIN="$(cat)"
-PUSH_COMMIT="$(printf '%s\n' "$REVIEW_STDIN" | awk 'NF == 4 { print $2; exit }')"
-if [ -z "$PUSH_COMMIT" ]; then
-  PUSH_COMMIT=HEAD
-fi
-
-if command -v pwsh >/dev/null 2>&1; then
-  pwsh -NoProfile -File "$ROOT/scripts/git_secret_guard.ps1" -Mode pre-push -Commit "$PUSH_COMMIT"
-elif command -v powershell.exe >/dev/null 2>&1; then
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$ROOT/scripts/git_secret_guard.ps1" -Mode pre-push -Commit "$PUSH_COMMIT"
-else
-  echo "[AWX][git-guard] BLOCK: PowerShell is required for the secret guard hook." >&2
+TMPD="$(mktemp -d "${TMPDIR:-/tmp}/awx-prepush.XXXXXX" 2>/dev/null || mktemp -d /tmp/awx-prepush.XXXXXX 2>/dev/null)"
+if [ -z "$TMPD" ] || [ ! -d "$TMPD" ]; then
+  echo "[AWX][pre-push] BLOCK: unable to create temp dir for stdin buffering." >&2
   exit 1
 fi
-GUARD_RC=$?
-if [ "$GUARD_RC" -ne 0 ]; then
-  exit "$GUARD_RC"
+trap 'rm -rf "$TMPD"' EXIT
+cat > "$TMPD/stdin"
+PUSH_COMMIT="$(awk 'NF == 4 { print $2; exit }' "$TMPD/stdin")"
+if [ -z "$PUSH_COMMIT" ]; then
+  PUSH_COMMIT=HEAD
 fi
 
 ALLOW_TARGET="$(git config --get publish.allowTarget 2>/dev/null)"
@@ -36,12 +31,32 @@ if command -v python >/dev/null 2>&1; then
 elif command -v py >/dev/null 2>&1; then
   PYBIN="py -3"
 fi
-if [ -z "$PYBIN" ]; then
-  echo "[AWX][publish-review] BLOCK: python is required for the publish review." >&2
-  exit 1
+
+( if command -v pwsh >/dev/null 2>&1; then
+    pwsh -NoProfile -File "$ROOT/scripts/git_secret_guard.ps1" -Mode pre-push -Commit "$PUSH_COMMIT"
+  elif command -v powershell.exe >/dev/null 2>&1; then
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$ROOT/scripts/git_secret_guard.ps1" -Mode pre-push -Commit "$PUSH_COMMIT"
+  else
+    echo "[AWX][git-guard] BLOCK: PowerShell is required for the secret guard hook." >&2
+    exit 1
+  fi ) <"$TMPD/stdin" >"$TMPD/guard.out" 2>&1 &
+GUARD_PID=$!
+( if [ -z "$PYBIN" ]; then
+    echo "[AWX][publish-review] BLOCK: python is required for the publish review." >&2
+    exit 1
+  fi
+  $PYBIN -B "$ROOT/scripts/git_publish_review.py" \
+    --root "$ROOT" --hook-stdin --remote "$REMOTE" \
+    ${ALLOW_TARGET:+--allow-target "$ALLOW_TARGET"} \
+    ${ALLOW_REF:+--allow-ref "$ALLOW_REF"} ) <"$TMPD/stdin" >"$TMPD/review.out" 2>&1 &
+REVIEW_PID=$!
+GUARD_RC=0
+REVIEW_RC=0
+wait "$GUARD_PID" || GUARD_RC=$?
+wait "$REVIEW_PID" || REVIEW_RC=$?
+cat "$TMPD/guard.out"
+cat "$TMPD/review.out"
+if [ "$GUARD_RC" -ne 0 ]; then
+  exit "$GUARD_RC"
 fi
-printf '%s\n' "$REVIEW_STDIN" | $PYBIN -B "$ROOT/scripts/git_publish_review.py" \
-  --root "$ROOT" --hook-stdin --remote "$REMOTE" \
-  ${ALLOW_TARGET:+--allow-target "$ALLOW_TARGET"} \
-  ${ALLOW_REF:+--allow-ref "$ALLOW_REF"}
-exit $?
+exit "$REVIEW_RC"

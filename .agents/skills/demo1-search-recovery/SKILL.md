@@ -1,6 +1,7 @@
 ---
 name: demo1-search-recovery
-description: Use when demo-1 main chat search errors recur after a correction, a follow-up search fails, or search cancellation leaves recovery unproved; Korean triggers include 검색 오류, 교정 반복, 후속 검색 실패.
+description: "Use when demo-1 main chat search errors recur or follow-up search fails · 검색 복구"
+# Use when demo-1 main chat search errors recur or follow-up search fails.
 ---
 
 # Demo1 Search Recovery

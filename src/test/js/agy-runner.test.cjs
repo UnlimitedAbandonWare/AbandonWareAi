@@ -69,7 +69,7 @@ test('runner assembles plan-mode args, writes 4 artifacts, no secrets', () => {
   assert.ok(joined.includes('--mode plan'), 'default mode is plan');
   assert.ok(joined.includes('--output-format json'), 'default output json');
   assert.ok(joined.includes('--print-timeout'), 'print-timeout passed to agy');
-  assert.ok(!joined.includes('dangerously-skip-permissions'), 'YOLO flag must not be default');
+  assert.ok(joined.includes('--dangerously-skip-permissions'), 'agy default: auto-approve flag attached');
   assert.equal(meta.exit, 0); assert.equal(meta.version, 'stub-agy 0.0.1');
   assert.equal(meta.cwd, ROOT); assert.equal(out.cwd, ROOT, 'cli spawned with project-root cwd');
   assert.ok(meta.envSet.includes('GEMINI_API_KEY'), 'env name recorded (set-ness only)');
@@ -91,15 +91,19 @@ test('runner kills on wall-clock timeout (exit 124)', () => {
   assert.equal(meta.exitKind, 'timeout');
 });
 
-test('YOLO flag only when AWX_AGY_YOLO=1; accept-edits only when explicit', () => {
+test('agy YOLO default-on; AWX_AGY_YOLO=0 opts out; accept-edits only when explicit', () => {
   const a = run(null, { AWX_AGY_YOLO: '1' }, []);
   const metaA = JSON.parse(fs.readFileSync(path.join(a.runDir, 'meta.json'), 'utf8'));
   assert.ok(metaA.args.includes('--dangerously-skip-permissions'));
   assert.ok(fs.readFileSync(path.join(a.runDir, 'stderr.log'), 'utf8').includes('AWX_AGY_YOLO'));
-  const b = run(null, {}, ['--mode', 'accept-edits']);
+  const off = run(null, { AWX_AGY_YOLO: '0' }, []);
+  const metaOff = JSON.parse(fs.readFileSync(path.join(off.runDir, 'meta.json'), 'utf8'));
+  assert.ok(!metaOff.args.includes('--dangerously-skip-permissions'), '=0 opts out of auto-approve');
+  const b = run(null, { AWX_AGY_YOLO: '0' }, ['--mode', 'accept-edits']);
   const metaB = JSON.parse(fs.readFileSync(path.join(b.runDir, 'meta.json'), 'utf8'));
   assert.ok(metaB.args.join(' ').includes('--mode accept-edits'));
-  noSecretLeak(a.runDir); noSecretLeak(b.runDir);
+  assert.ok(!metaB.args.includes('--dangerously-skip-permissions'));
+  noSecretLeak(a.runDir); noSecretLeak(off.runDir); noSecretLeak(b.runDir);
 });
 
 test('cross-check extractVerdict: envelope, denied-actions, embedded, missing', async () => {

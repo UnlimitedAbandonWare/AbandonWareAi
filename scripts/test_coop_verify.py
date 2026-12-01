@@ -276,7 +276,7 @@ class CoopVerifyTest(unittest.TestCase):
         ticket.update(state="VERIFYING", verifierPid=999999)
         before = deepcopy(ticket)
         CV.save_state(self.store_dir(), state)
-        with patch.object(CV.ck, "pid_alive", return_value=False):
+        with patch.object(CV.verified_runner, "pid_alive", return_value=False):
             code, _ = self._call(CV.cmd_recover, self.args())
         self.assertEqual(code, 0)
         after = self.state()["tickets"][first["ticketId"]]
@@ -311,7 +311,7 @@ class CoopVerifyTest(unittest.TestCase):
                     lock.mkdir()
                 elif lock_pid is not None:
                     lock.write_text(json.dumps({"pid": lock_pid}))
-                with patch.object(CV.ck, "pid_alive", side_effect=lambda p:
+                with patch.object(CV.verified_runner, "pid_alive", side_effect=lambda p:
                                   True if p == os.getpid() else alive):
                     code, _ = self._call(CV.cmd_recover, self.args())
                 self.assertEqual(code, 0)
@@ -702,6 +702,64 @@ class CoopVerifyTest(unittest.TestCase):
             self._call(CV.cmd_writer_heartbeat, self.args(
                 batch_id=w["editBatchId"], **{"token": "wrong-token"}))
         self.assertIn("writer-token-mismatch", str(caught.exception))
+
+    def test_status_masks_tokens_for_every_writer_state(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        states = ("EDITING", "CHECKPOINT", "BLOCKED_UNKNOWN_OWNER", "RELEASED")
+        for index, state_name in enumerate(states):
+            batch_id = "synthetic-status-" + str(index)
+            token = bytes(range(index, index + 16)).hex()
+            with patch.object(CV.uuid, "uuid4", return_value=SimpleNamespace(hex=token)):
+                self._call(CV.cmd_writer_begin, self.args(agent="me", batch_id=batch_id))
+            state = self.state()
+            state["writers"][batch_id]["state"] = state_name
+            if state_name == "CHECKPOINT":
+                state["writers"][batch_id]["heartbeatAtUtc"] = "2000-01-01T00:00:00+00:00"
+            CV.save_state(self.store_dir(), state)
+
+        before = self.state()
+        token_files = {w: CV.token_file(self.store_dir(), w).read_bytes()
+                       for w in before["writers"]}
+        status = self.status(agent="me")
+        raw = json.dumps(status)
+        for batch_id, writer in before["writers"].items():
+            with self.subTest(state=writer["state"]):
+                public = status["writers"]["all"][batch_id]
+                self.assertNotIn(writer["writerToken"], raw)
+                self.assertEqual(public["writerToken"], CV.mask_token(writer["writerToken"]))
+                self.assertTrue(public["writerTokenMasked"])
+                self.assertEqual(public["state"], writer["state"])
+                self.assertEqual(public["ownerPid"], writer["ownerPid"])
+        self.assertEqual(self.state()["writers"], before["writers"])
+        self.assertEqual({w: CV.token_file(self.store_dir(), w).read_bytes()
+                          for w in before["writers"]}, token_files)
+        self.assertEqual(status["writers"]["active"], ["synthetic-status-0"])
+        self.assertEqual(status["writers"]["staleSuspect"], ["synthetic-status-1"])
+        self.assertEqual(status["writers"]["blockedUnknownOwner"], ["synthetic-status-2"])
+        self.assertEqual(status["turnEnd"]["openWriters"],
+                         ["synthetic-status-0", "synthetic-status-1"])
+        self.assertFalse(status["turnEnd"]["allowedToEnd"])
+
+    def test_status_keeps_writer_authority_and_file_fallback(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        token = bytes(range(16)).hex()
+        with patch.object(CV.uuid, "uuid4", return_value=SimpleNamespace(hex=token)):
+            _, writer = self._call(CV.cmd_writer_begin, self.args(
+                agent="me", batch_id="synthetic-status-authority"))
+        self.status(agent="me")
+        with self.assertRaisesRegex(Exception, "writer-token-mismatch"):
+            self._call(CV.cmd_writer_heartbeat, self.args(
+                batch_id=writer["editBatchId"], token=bytes(range(16, 32)).hex()))
+        code, _ = self._call(CV.cmd_writer_heartbeat, self.args(
+            batch_id=writer["editBatchId"], token=bytes(range(16)).hex()))
+        self.assertEqual(code, 0)
+        code, _ = self.writer_end(writer)
+        self.assertEqual(code, 0)
+        self.assertFalse(CV.token_file(self.store_dir(), writer["editBatchId"]).exists())
 
     # -- WP1: writer-begin stdout은 평문 토큰을 노출하지 않는다 ------------------
     def test_writer_begin_stdout_masks_token_but_file_carries_it(self):

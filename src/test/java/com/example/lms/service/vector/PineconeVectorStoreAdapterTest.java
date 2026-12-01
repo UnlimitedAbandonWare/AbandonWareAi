@@ -49,6 +49,9 @@ class PineconeVectorStoreAdapterTest {
     final ObjectMapper json = new ObjectMapper();
     final List<Map<String,Object>> bodies = new ArrayList<>();
     final AtomicInteger calls = new AtomicInteger();
+    final AtomicInteger describes = new AtomicInteger();
+    volatile long describeLatencyMs = 0;
+    volatile int describeStatus = 200;
     String description = "{\"status\":{\"ready\":true},\"dimension\":2,\"metric\":\"cosine\",\"host\":\"fixture.svc.pinecone.io\"}";
     String reply = "{\"matches\":[{\"id\":\"a\",\"score\":0.8,\"metadata\":{\"text_segment\":\"synthetic\",\"sid\":\"A\",\"emb_fp\":\"openai|fixture|2\"}}]}";
     int status = 200;
@@ -66,6 +69,10 @@ class PineconeVectorStoreAdapterTest {
         WebClient http=WebClient.builder().exchangeFunction(req -> {
             calls.incrementAndGet();
             boolean describe=req.url().getHost().equals("api.pinecone.io");
+            if (describe) {
+                describes.incrementAndGet();
+                try { Thread.sleep(describeLatencyMs); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }
             if (!describe) {
                 var capture = new MockClientHttpRequest(req.method(),req.url());
                 var context = new BodyInserter.Context() {
@@ -77,7 +84,7 @@ class PineconeVectorStoreAdapterTest {
                 try { bodies.add(json.readValue(capture.getBodyAsString().block(),Map.class)); }
                 catch(Exception e) { throw new AssertionError(e); }
             }
-            return Mono.just(ClientResponse.create(HttpStatus.valueOf(describe?200:status))
+            return Mono.just(ClientResponse.create(HttpStatus.valueOf(describe?describeStatus:status))
                     .header("Content-Type","application/json").body(describe?description:reply).build());
         }).build();
         return new PineconeVectorStoreAdapter(http,p,fingerprint(),Duration.ofMillis(500));
@@ -163,5 +170,41 @@ class PineconeVectorStoreAdapterTest {
         factory.registerBeanDefinition("embeddingStore",composite);
         factory.registerBeanDefinition("federatedEmbeddingStore",federated);
         assertThat(factory.getBean(dev.langchain4j.store.embedding.EmbeddingStore.class)).isSameAs(factory.getBean("federatedEmbeddingStore"));
+    }
+
+    /** Invokes the adapter warm hook when present; pre-patch builds expose none, so this
+     * suite still compiles there and shows RED: the first real call keeps paying describe. */
+    private static void warm(PineconeVectorStoreAdapter store) throws Exception {
+        try {
+            PineconeVectorStoreAdapter.class.getMethod("warmup").invoke(store);
+        } catch (NoSuchMethodException prePatch) {
+            // Lazy-only path: nothing warms the host, the first real call resolves it itself.
+        }
+    }
+
+    @Test void warmupMovesDescribeOffTheFirstQuery() throws Exception {
+        describeLatencyMs = 400;
+        var store = adapter();
+        warm(store);
+        int describesAfterWarm = describes.get();
+        store.search(query());
+        assertThat(describes.get()).as("first query must not pay the describe")
+                .isEqualTo(describesAfterWarm);
+    }
+    @Test void firstQueryStillPaysDescribeWhenNothingWarmed() {
+        var store = adapter();
+        store.search(query());
+        store.search(query());
+        assertThat(describes).hasValue(1);
+    }
+    @Test void failedWarmupLeavesTheLazyDescribePathIntact() throws Exception {
+        describeStatus = 503;
+        var store = adapter();
+        warm(store);
+        assertThatThrownBy(() -> store.search(query())).hasMessage("pinecone_http_503");
+        describeStatus = 200;
+        store.search(query());
+        store.search(query());
+        assertThat(describes).hasValue(3);
     }
 }

@@ -1,0 +1,51 @@
+# configs/input-devices.yaml — 입력 기기 역할·값 SSOT (Grok Bot 2026-10-13, 실험 단계: 전부 변수)
+# 원칙: 여기 값은 상수가 아니라 실험 변수. 코드에 숫자/키를 박지 말고 이 파일에서 읽는다.
+# 고정(변경 금지) 항목은 pinned 섹션에만 둔다.
+version: 1
+pinned:
+  langchain4j: "1.0.1"   # 의존성 깨짐 때문에 고정. 최신이라고 올리지 않음(호환 brief 필요)
+roles:
+  rayban_display:
+    role: view_and_capture        # 화면 표시 + 카메라 촬영만. 조작 입력원 아님
+    input: false
+    capture: true                 # 촬영은 항상 화면 표시와 함께(무표시 촬영 금지)
+  neural_band_hand:
+    enabled: false                # 기본 OFF. 앱에 신호가 오는 방식은 확인 필요
+    experimental_bridge_to_r1: false  # 실험: 손 제스처 대신 R1 터치로 같은 동작
+  even_r1:
+    enabled: false                # ?r1=1 또는 설정에서 켬, 연결은 사용자 버튼
+    hand: right                   # left|right
+    invert_swipe: auto            # auto|true|false (auto = hand로 결정)
+  even_g2_touch:
+    enabled: true
+  hid_remote:
+    enabled: true
+actions: [SCROLL_UP, SCROLL_DOWN, SELECT, BACK, LONG_ACTION]
+keymap:                           # 웹 keydown → 동작 (리모컨)
+  SCROLL_UP: [ArrowUp, PageUp, AudioVolumeUp]
+  SCROLL_DOWN: [ArrowDown, PageDown, AudioVolumeDown]
+  SELECT: [Enter, " "]
+  BACK: [Escape, Backspace]
+r1_gestures:                      # 링 제스처 → 동작
+  swipe_up: SCROLL_UP
+  swipe_down: SCROLL_DOWN
+  single_tap: SELECT
+  double_tap: BACK
+  hold: LONG_ACTION
+hand_gestures:                    # 손 제스처 → 동작 (roles.neural_band_hand.enabled=true 일 때만 수신)
+  swipe_up: SCROLL_UP
+  swipe_down: SCROLL_DOWN
+  single_tap: SELECT
+  double_tap: BACK
+  hold: LONG_ACTION
+timing_ms:
+  long_press: 600
+  dedupe_window: 150
+  r1_init_delay: 300
+  r1_after_fc: 200
+  ble_reconnect_backoff: [1000, 3000, 10000]
+priority: [even_r1, hid_remote, even_g2_touch, neural_band_hand]
+sources:                          # 문서 감시 대상(값이 바뀌면 제안만, 자동 반영 안 함)
+  - https://hub.evenrealities.com/docs/build/device-apis
+  - https://www.npmjs.com/package/@evenrealities/even_hub_sdk
+  - https://github.com/Mentra-Community/MentraOS

@@ -13,11 +13,12 @@
 //     [--run <ledgerId>] [--public] [--headful] [--prompt "text"]
 //
 // Public URL only with --public (adds [devin-test] prefix, caps sends at 3).
-// 401/403/429 never retry the same model — one re-resolve to the next rank.
+// 401/403/429 stop this run on the chat path; no re-resolve or extra transmission.
 // Driver `browser` needs playwright; when absent the run reports NOT_RUN.
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
 
 const ROOT = path.resolve(__dirname, '..');
 const POLICY = path.join(ROOT, 'scripts', 'test_model_policy.py');
@@ -103,6 +104,86 @@ function recordRow(run, purpose, model, code) {
     '--model', model, '--code', String(code), '--run', run]);
 }
 
+// A requested selector/header is not evidence of the provider that answered.
+function observedLabel(value) {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,199}$/.test(value)) return null;
+  if (/^(unknown|null|none)$/i.test(value) || /^(sk-|gsk_|bearer|eyJ)/i.test(value)) return null;
+  return value;
+}
+
+function cancelledSignal(data) {
+  return data?.statusSignal?.cancelled === true
+    || ['cancelled', 'canceled', 'stopped'].includes(String(data?.statusSignal?.code || '').toLowerCase());
+}
+
+function providerIdentity(provider) {
+  return provider === 'chatgpt-oauth' ? 'chatgpt_oauth' : provider;
+}
+
+function responseEvidence(data, terminal, answerPresent, headerModel = null) {
+  data = data && typeof data === 'object' ? data : {};
+  const provider = observedLabel(data.observedProvider);
+  const alias = observedLabel(data.providerUsed);
+  const providerConflict = provider && alias && providerIdentity(provider) !== providerIdentity(alias);
+  const status = typeof data.status === 'string' ? data.status.toLowerCase() : '';
+  const failed = cancelledSignal(data) || data.generationTermination != null || data.error != null
+    || (status && !['completed', 'complete', 'done', 'final', 'succeeded', 'success', 'ok'].includes(status));
+  const serverHash = data.traceSignal?.traceIdHash;
+  const traceHash = typeof serverHash === 'string' && /^hash:[a-f0-9]{12}$/i.test(serverHash)
+    ? serverHash.toLowerCase()
+    : Number.isSafeInteger(data.traceTurnId) && data.traceTurnId > 0
+      ? 'hash:' + createHash('sha256').update(String(data.traceTurnId)).digest('hex').slice(0, 12) : null;
+  return {
+    observed: observedLabel(data.observedModel),
+    observedProvider: providerConflict ? 'UNKNOWN' : provider || alias || 'UNKNOWN',
+    reportedModel: observedLabel(data.modelUsed), headerReportedModel: observedLabel(headerModel),
+    complete: !!terminal && !!answerPresent && !failed, answerPresent: !!answerPresent,
+    traceHash,
+    httpLayer: 'application_chat', providerHttp: 'UNKNOWN',
+    reason: failed ? 'terminal_failure' : providerConflict ? 'provider_receipt_conflict' : null,
+  };
+}
+
+function streamEvidence(body, headerModel) {
+  const { bareModelId } = require('./browser_model_select.js');
+  let terminal = null, tokensPresent = false, failed = false, conflict = false;
+  for (const frame of String(body).split(/\r?\n\r?\n/)) {
+    const lines = frame.split(/\r?\n/);
+    const raw = lines.filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
+    if (!raw || raw === '[DONE]') continue;
+    let data;
+    try { data = JSON.parse(raw); } catch { failed = true; continue; }
+    if (!data || typeof data !== 'object') { failed = true; continue; }
+    const name = lines.find(line => line.startsWith('event:'))?.slice(6).trim();
+    const type = data.type || name;
+    if (type === 'token' || type === 'message') tokensPresent ||= typeof data.data === 'string' && !!data.data.trim();
+    if (['error', 'stream_failed', 'cancelled', 'stopped'].includes(type)
+        || cancelledSignal(data) || data.generationTermination != null) failed = true;
+    if (type === 'final' || type === 'done') {
+      tokensPresent ||= typeof data.data === 'string' && !!data.data.trim();
+      const next = responseEvidence(data, true, tokensPresent, headerModel);
+      failed ||= next.reason === 'terminal_failure' || next.reason === 'provider_receipt_conflict';
+      if (terminal) {
+        conflict ||= !!(terminal.observed && next.observed && bareModelId(terminal.observed) !== bareModelId(next.observed))
+          || (terminal.observedProvider !== 'UNKNOWN' && next.observedProvider !== 'UNKNOWN'
+            && providerIdentity(terminal.observedProvider) !== providerIdentity(next.observedProvider))
+          || !!(terminal.traceHash && next.traceHash && terminal.traceHash !== next.traceHash);
+        next.observed ||= terminal.observed;
+        if (next.observedProvider === 'UNKNOWN') next.observedProvider = terminal.observedProvider;
+        next.traceHash ||= terminal.traceHash;
+      }
+      terminal = next;
+    }
+  }
+  const evidence = terminal || responseEvidence(null, false, tokensPresent, headerModel);
+  if (failed) { evidence.complete = false; evidence.reason = 'terminal_failure'; }
+  if (conflict) {
+    evidence.complete = false; evidence.reason = 'terminal_identity_conflict';
+    evidence.observed = null; evidence.observedProvider = 'UNKNOWN'; evidence.traceHash = null;
+  }
+  return evidence;
+}
+
 async function sendSync(base, model, message) {
   const t0 = Date.now();
   try {
@@ -113,31 +194,68 @@ async function sendSync(base, model, message) {
         strictModelSelection: true, useRag: false, useWebSearch: false,
         searchMode: 'OFF', maxTokens: 64 }),
     });
-    let observed = resp.headers.get('x-model-used');
-    try {
-      const data = await resp.json();
-      observed = data.modelUsed || data.observedModel || data.actualModel || observed;
-    } catch (e) { /* non-json body */ }
-    return { http: resp.status, observed, ms: Date.now() - t0 };
+    const headerModel = resp.headers.get('x-model-used');
+    let evidence = responseEvidence(null, false, false, headerModel);
+    if (resp.status >= 200 && resp.status < 300) {
+      try {
+        const data = await resp.json();
+        evidence = responseEvidence(data, true, typeof data.content === 'string' && !!data.content.trim(), headerModel);
+      } catch { evidence.reason = 'malformed_response'; }
+    }
+    return { http: resp.status, ...evidence, ms: Date.now() - t0 };
   } catch (e) {
-    return { http: 'ERR:' + e.name, observed: null, ms: Date.now() - t0 };
+    return { http: 'ERR:' + e.name, ...responseEvidence(null, false, false), ms: Date.now() - t0 };
   }
 }
 
 async function sendBrowser(page, base, model, message) {
-  const { selectModel, readObservedModel } = require('./browser_model_select.js');
+  const { selectModel } = require('./browser_model_select.js');
   const select = await selectModel(page, model);
-  const t0 = Date.now();
-  const responsePromise = page.waitForResponse(
-    r => r.url().startsWith(base + '/api/chat/stream') ||
-         r.url().startsWith(base + '/api/chat/sync'),
-    { timeout: ANSWER_WAIT_MS });
   await page.locator('#messageInput').fill(message);
-  await page.locator('#sendBtn').click();
-  const response = await responsePromise;
-  await page.waitForTimeout(2000);
-  const observed = response.headers()['x-model-used'] || await readObservedModel(page);
-  return { http: response.status(), observed, ms: Date.now() - t0, select };
+  const t0 = Date.now(), requests = new Set();
+  const isChatRequest = request => request.method() === 'POST'
+    && [base + '/api/chat/stream', base + '/api/chat/sync'].includes(request.url());
+  const remember = request => { if (isChatRequest(request)) requests.add(request); };
+  page.on('request', remember);
+  let timer, response, evidence = responseEvidence(null, false, false);
+  // Subscribe before clicking, then obtain the response through that exact Request.
+  // Body/model equality filters candidates; only Request identity proves the binding.
+  const requestPromise = page.waitForRequest(request => {
+    if (!isChatRequest(request)) return false;
+    try {
+      const body = request.postDataJSON();
+      return body && body.model === (select.selectedValue || model)
+        && (body.message === message || body.question === message);
+    } catch { return false; }
+  }, { timeout: ANSWER_WAIT_MS });
+  try {
+    const [, request] = await Promise.all([page.locator('#sendBtn').click(), requestPromise]);
+    const timeout = new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('response_completion_timeout')),
+        Math.max(1, ANSWER_WAIT_MS - (Date.now() - t0)));
+    });
+    response = await Promise.race([request.response(), timeout]);
+    if (!response || response.request() !== request || response.url() !== request.url()) {
+      evidence.reason = 'request_identity_unverified';
+    } else {
+      const headers = response.headers();
+      evidence = responseEvidence(null, false, false, headers['x-model-used']);
+      if (response.status() >= 200 && response.status() < 300) {
+        const body = await Promise.race([response.body(), timeout]);
+        if (String(headers['content-type'] || '').includes('text/event-stream')) {
+          evidence = streamEvidence(body.toString('utf8'), headers['x-model-used']);
+        } else {
+          const data = JSON.parse(body.toString('utf8'));
+          evidence = responseEvidence(data, true, typeof data.content === 'string' && !!data.content.trim(), headers['x-model-used']);
+        }
+      }
+    }
+    if (requests.size !== 1 || !requests.has(request)) {
+      evidence = { ...responseEvidence(null, false, false), reason: 'request_identity_ambiguous' };
+    }
+  } catch { evidence.reason = 'response_completion_unverified'; }
+  finally { clearTimeout(timer); page.removeListener('request', remember); }
+  return { http: response ? response.status() : 'ERR:UnverifiedResponse', ...evidence, ms: Date.now() - t0, select };
 }
 
 async function runOnce(args) {
@@ -149,12 +267,46 @@ async function runOnce(args) {
     driver: args.driver, public: args.public, maxCalls: args.maxCalls,
     plan: planned.verdict, mode: planned.mode, calls: 0, items: [] };
   if (planned.verdict !== 'PLANNED') { out.verdict = planned.verdict; return out; }
+  if (!Array.isArray(planned.items) || planned.items.length === 0) {
+    out.verdict = 'NOT_RUN';
+    out.reason = Array.isArray(planned.items) ? 'NO_PLANNED_ITEMS' : 'INVALID_PLANNED_ITEMS';
+    return out;
+  }
 
-  let calls = 0, browser = null, page = null, pageReady = false;
+  let calls = 0, browser = null, page = null, pageReady = false, terminalHttp = null;
   if (args.driver === 'browser') {
     let chromium;
-    try { ({ chromium } = require('playwright')); }
-    catch (e) { out.verdict = 'NOT_RUN'; out.reason = 'PLAYWRIGHT_MISSING'; return out; }
+    // Reuse the installed paths supported by mrbd_visual_gate.py; never install here.
+    const candidates = [path.join(ROOT, 'var', 'input-verify', 'node_modules', 'playwright-core'),
+      path.join(ROOT, 'node_modules', 'playwright-core'), path.join(ROOT, 'node_modules', 'playwright')];
+    if (process.env.APPDATA) candidates.push(path.join(process.env.APPDATA,
+      'npm', 'node_modules', 'openclaw', 'node_modules', 'playwright-core'));
+    candidates.push('playwright-core', 'playwright');
+    for (const candidate of candidates) {
+      let entry;
+      try { entry = require.resolve(candidate); }
+      catch (e) {
+        if (e.code !== 'MODULE_NOT_FOUND' || e.path) throw e;
+        const probes = path.isAbsolute(candidate) ? [candidate] :
+          (require.resolve.paths(candidate) || []).map(dir => path.join(dir, candidate));
+        for (const probe of probes) {
+          try { fs.lstatSync(probe); }
+          catch (lookupError) {
+            if (['ENOENT', 'ENOTDIR'].includes(lookupError.code)) continue;
+            throw lookupError;
+          }
+          throw e; // Present package/directory with an unusable entry point.
+        }
+        continue;
+      }
+      // A denied or broken installed package must stop, rather than try another copy.
+      const installed = require(entry);
+      if (!installed.chromium || typeof installed.chromium.launch !== 'function')
+        throw Error('PLAYWRIGHT_INVALID_EXPORT');
+      chromium = installed.chromium;
+      break;
+    }
+    if (!chromium) { out.verdict = 'NOT_RUN'; out.reason = 'PLAYWRIGHT_MISSING'; return out; }
     browser = await chromium.launch({ channel: 'msedge', headless: !args.headful });
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
     page = await context.newPage();
@@ -162,7 +314,7 @@ async function runOnce(args) {
       const req = route.request();
       if (req.method() === 'POST' &&
           /\/api\/chat\/(?:stream|sync)$/.test(new URL(req.url()).pathname) &&
-          calls >= args.maxCalls) return route.abort('blockedbyclient');
+          (terminalHttp !== null || calls >= args.maxCalls)) return route.abort('blockedbyclient');
       return route.continue();
     });
   }
@@ -173,7 +325,14 @@ async function runOnce(args) {
         purpose: item.purpose, autoReason: item.autoReason,
         selected: item.selected, newConversation: item.newConversation };
       out.items.push(row);
-      if (item.verdict !== 'RESOLVED' || !item.selected) { row.result = item.verdict; continue; }
+      if (item.verdict !== 'RESOLVED' || !item.selected) { row.result = item.verdict === 'OK' ? 'NO_SEND' : item.verdict; continue; }
+      if (terminalHttp !== null) {
+        row.result = 'NOT_RUN_BLOCKED_PATH'; row.blockedByHttp = terminalHttp;
+        row.http = 'NOT_RUN'; row.httpLayer = 'application_chat'; row.providerHttp = 'UNKNOWN';
+        row.observedProvider = 'UNKNOWN'; row.complete = false; row.answerPresent = false;
+        row.reason = 'earlier_auth_or_quota_on_chat_path';
+        continue;
+      }
       const text = rows[item.index] ? rows[item.index].text : item.promptSummary;
       const message = (args.public ? PUBLIC_PREFIX : '') + text;
 
@@ -192,22 +351,26 @@ async function runOnce(args) {
         }
         calls++;
         recordRow(run, item.purpose, item.selected, sent.http);
-        row.http = sent.http; row.ms = sent.ms; row.observed = sent.observed;
+        row.http = sent.http; row.ms = sent.ms; row.observed = sent.observed || null;
+        row.observedProvider = sent.observedProvider || 'UNKNOWN';
+        row.reportedModel = sent.reportedModel || null; row.headerReportedModel = sent.headerReportedModel || null;
+        row.httpLayer = 'application_chat'; row.providerHttp = 'UNKNOWN';
+        row.complete = sent.complete === true; row.answerPresent = sent.answerPresent === true;
+        row.traceHash = sent.traceHash || null; row.reason = sent.reason || null;
         if (AUTH_QUOTA.has(sent.http)) {
-          const again = policyCli(['resolve', '--purpose', item.purpose,
-            '--base', args.base]).parsed;
+          terminalHttp = sent.http;
           row.authOrQuota = sent.http;
-          if (again.verdict === 'RESOLVED' && again.selected !== item.selected
-              && attempts < 2) {
-            item.selected = again.selected;
-            row.selected = again.selected; row.newConversation = true;
-            continue;   // one re-resolve to the next rank, never same model
-          }
           row.result = 'BLOCKED_API';
           break;
         }
-        row.result = policyCli(['check', '--selected', item.selected,
-          '--observed', String(sent.observed || '')]).parsed.verdict;
+        if (!(sent.http >= 200 && sent.http < 300)) row.result = 'HTTP_FAILURE';
+        else if (!row.complete || !row.answerPresent) row.result = 'INCOMPLETE_RESPONSE';
+        else if (!row.observed) row.result = 'UNOBSERVED';
+        else if (row.observedProvider === 'UNKNOWN') row.result = 'UNOBSERVED_PROVIDER';
+        else if (String(item.selected).startsWith('chatgpt-oauth:')
+            && !['chatgpt_oauth', 'chatgpt-oauth'].includes(row.observedProvider)) row.result = 'MODEL_PROVIDER_MISMATCH';
+        else row.result = policyCli(['check', '--selected', item.selected,
+          '--observed', row.observed, '--provider', row.observedProvider]).parsed.verdict;
         done = true;
       }
       if (!row.result) row.result = 'NO_SEND';
@@ -217,19 +380,20 @@ async function runOnce(args) {
   }
 
   out.calls = calls;
-  out.verdict = out.items.every(i => i.result === 'OK') ? 'ALL_OK' : 'MIXED';
+  out.verdict = calls > 0 && out.items.every(i => i.result === 'OK') ? 'ALL_OK' : 'MIXED';
   fs.mkdirSync(LEDGER, { recursive: true });
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const reportPath = path.join(LEDGER, 'practice-' + stamp + '.md');
   const lines = ['# practice ' + stamp, '',
     'base=' + args.base + ' run=' + run + ' driver=' + args.driver +
     ' mode=' + planned.mode + ' calls=' + calls + '/' + args.maxCalls, '',
-    '| # | prompt(40) | purpose | auto | selected | observed | http | ms | newConv | result |',
-    '|---|---|---|---|---|---|---|---|---|---|'];
+    '| # | prompt(40) | purpose | auto | selected | observed | provider | appHTTP | complete | traceHash | ms | newConv | result |',
+    '|---|---|---|---|---|---|---|---|---|---|---|---|---|'];
   for (const i of out.items)
     lines.push('| ' + i.index + ' | ' + String(i.prompt).replace(/\|/g, '/') +
       ' | ' + i.purpose + ' | ' + (i.autoReason || '') + ' | ' + (i.selected || '-') +
-      ' | ' + (i.observed || '-') + ' | ' + (i.http || '-') + ' | ' + (i.ms || '-') +
+      ' | ' + (i.observed || '-') + ' | ' + (i.observedProvider || 'UNKNOWN') +
+      ' | ' + (i.http || '-') + ' | ' + i.complete + ' | ' + (i.traceHash || 'UNKNOWN') + ' | ' + (i.ms || '-') +
       ' | ' + i.newConversation + ' | ' + i.result + ' |');
   fs.writeFileSync(reportPath, lines.join('\n') + '\n');
   out.report = reportPath;
@@ -242,7 +406,7 @@ if (require.main === module) {
     .then(out => {
       process.stdout.write(JSON.stringify(out) + '\n');
       if (out.verdict === 'NOT_RUN') process.exitCode = 5;
-      else if (out.verdict !== 'ALL_OK' && out.verdict !== 'MIXED') process.exitCode = 6;
+      else if (out.verdict !== 'ALL_OK') process.exitCode = 6;
     })
     .catch(e => { console.error(e.name + ': ' + e.message); process.exitCode = 1; });
 }

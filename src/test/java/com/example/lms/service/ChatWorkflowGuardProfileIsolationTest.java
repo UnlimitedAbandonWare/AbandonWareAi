@@ -239,6 +239,7 @@ class ChatWorkflowGuardProfileIsolationTest {
             ChatRequestDto request = ChatRequestDto.builder().message(A)
                     .model("release-gate-recording-fake").maxTokens(256)
                     .memoryMode("EPHEMERAL").searchMode(SearchMode.AUTO)
+                    .executionMode(com.example.lms.domain.enums.ExecutionMode.SELF_ASK)
                     .officialSourcesOnly(true).useWebSearch(true).useRag(true).useVerification(true)
                     .retrievalRequestIntent(new ChatRequestDto.RetrievalRequestIntent(true, true)).build();
             fixture.workflow().continueChat(request, ignored -> List.of());
@@ -363,6 +364,7 @@ class ChatWorkflowGuardProfileIsolationTest {
             ReflectionTestUtils.setField(fixture.workflow(), "webSearchRetriever", web);
             ChatRequestDto request = ChatRequestDto.builder().message(A).model("release-gate-recording-fake").maxTokens(256)
                     .memoryMode("EPHEMERAL").searchMode("light".equals(control) ? SearchMode.FORCE_LIGHT : SearchMode.AUTO)
+                    .executionMode(com.example.lms.domain.enums.ExecutionMode.SELF_ASK)
                     .useWebSearch(true).useRag(true).useVerification(true)
                     .retrievalRequestIntent(new ChatRequestDto.RetrievalRequestIntent(true, true)).build();
             fixture.workflow().continueChat(request, ignored -> List.of());
@@ -379,7 +381,10 @@ class ChatWorkflowGuardProfileIsolationTest {
             if (light) assertEquals(Boolean.TRUE, TraceStore.get("search.mode.lightPlannerFanout.skipped"));
             else {
                 assertNotNull(downstream.get(), "the planned list must reach the controlled Hybrid retriever");
-                List<String> expectedBranches = returned.get() == null || returned.get().isEmpty() ? List.of(plannerQuery.get()) : returned.get();
+                var bounded = new java.util.LinkedHashSet<String>();
+                bounded.add(plannerQuery.get());
+                if (returned.get() != null) bounded.addAll(returned.get());
+                List<String> expectedBranches = bounded.stream().limit(3).toList();
                 assertEquals(expectedBranches, downstream.get(), "requested maximum and actual returned branch count are separate");
                 assertFalse(Boolean.TRUE.equals(TraceStore.get("retrieval.preLlm.queryFanout.capped")), "primary fixture has no finite request-budget cap");
             }
@@ -571,6 +576,7 @@ class ChatWorkflowGuardProfileIsolationTest {
         ReflectionTestUtils.setField(workflow, "latestTechAutoDisableVector", false);
         ReflectionTestUtils.setField(workflow, "rescueCount", new java.util.concurrent.atomic.AtomicLong());
         ReflectionTestUtils.setField(workflow, "emptyTopDocsCount", new java.util.concurrent.atomic.AtomicLong());
+        ReflectionTestUtils.setField(workflow, "executionSelfAskEnabled", true);
     }
 
     private static void clearWorkflowState() {

@@ -18,6 +18,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -117,6 +118,12 @@ public class ChatRunRegistry {
         volatile long ownerLeaseDeadlineNanos = Long.MAX_VALUE;
         volatile boolean ownerLeaseConfirmed = true;
         volatile boolean clusterFinalized;
+        volatile boolean workerStopped;
+        boolean durableDrainUnknown;
+        final CompletableFuture<Void> workerExited = new CompletableFuture<>();
+        final CompletableFuture<Void> effectsDrained = new CompletableFuture<>();
+        ChatRunOwnerDirectory.TerminationEvidence clusterTermination;
+        WorkerLifecycle workerLifecycle;
         String verifiedOwnerHash;
         String requestReceiptKeyHash;
         String priorEvidenceOwnerHash;
@@ -129,6 +136,7 @@ public class ChatRunRegistry {
         boolean cancellationCallbacksComplete;
         List<ServerSentEvent<ChatStreamEvent>> cancellationTerminalEvidence = List.of();
         final Object commitLease = new Object();
+        final com.abandonware.ai.addons.budget.TimeBudget totalExecutionDeadline;
         final Object routingState = new Object();
         volatile com.example.lms.routing.RunRoutingSnapshot routingSnapshot;
         volatile com.example.lms.api.SettingsPlanProjection.View routingPlan;
@@ -168,6 +176,12 @@ public class ChatRunRegistry {
         final Map<String, java.util.function.LongConsumer> cancellationObservers = new java.util.LinkedHashMap<>();
 
         Run(Long sessionId, Sinks.Many<ServerSentEvent<ChatStreamEvent>> sink, long startedMillis) {
+            this(sessionId, sink, startedMillis, null);
+        }
+
+        Run(Long sessionId, Sinks.Many<ServerSentEvent<ChatStreamEvent>> sink, long startedMillis,
+                com.abandonware.ai.addons.budget.TimeBudget totalExecutionDeadline) {
+            this.totalExecutionDeadline = totalExecutionDeadline;
             this.sessionId = sessionId;
             this.sink = sink;
             this.lastProgressMillis = startedMillis;
@@ -185,6 +199,7 @@ public class ChatRunRegistry {
     private volatile ScheduledFuture<?> staleSweep;
     private volatile ScheduledFuture<?> ownerSweep;
     private ChatRunCluster cluster;
+    private ChatRunOwnerDirectory ownerDirectory;
     private com.example.lms.routing.RoutingProfileResolver routingProfileResolver;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
@@ -222,21 +237,26 @@ public class ChatRunRegistry {
     }
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
-    public void setCluster(ChatRunCluster cluster) { this.cluster = cluster; }
+    public void setCluster(ChatRunCluster cluster) {
+        this.cluster = cluster;
+        this.ownerDirectory = cluster == null ? null : cluster.directory();
+    }
 
     /** Local monotonic deadline is conservative relative to the DB lease. */
     private boolean leaseValid(Run run) {
-        return cluster == null || (run.ownerLeaseConfirmed && System.nanoTime() < run.ownerLeaseDeadlineNanos);
+        return !run.workerStopped && (ownerDirectory == null
+                || (run.ownerLeaseConfirmed && System.nanoTime() < run.ownerLeaseDeadlineNanos));
     }
 
     void renewOwnerLeases() {
-        if (cluster == null) return;
+        if (ownerDirectory == null) return;
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(ChatRunOwnerDirectory.LEASE_MILLIS);
         var active = runsByToken.values().stream()
-                .filter(r -> isInFlight(r.status) || r.terminalWriteInProgress).toList();
+                .filter(r -> isInFlight(r.status) || r.terminalWriteInProgress
+                        || (r.clusterTermination != null && !r.workerStopped)).toList();
         java.util.Set<String> renewed;
         try {
-            renewed = cluster.directory().renew(active.stream().map(r -> r.runId).collect(java.util.stream.Collectors.toSet()));
+            renewed = ownerDirectory.renew(active.stream().map(r -> r.runId).collect(java.util.stream.Collectors.toSet()));
         } catch (RuntimeException unavailable) {
             active.forEach(run -> run.ownerLeaseConfirmed = false);
             log.warn("[AWX][chat-run] owner renewal unavailable; ownership=unknown action=retain_run_and_fence_authority");
@@ -251,7 +271,7 @@ public class ChatRunRegistry {
                 // Missing renewal or elapsed lease is not proof that the worker died.
                 // Retain the run; leaseValid still fences new calls and durable effects.
                 try {
-                    if (cluster.directory().currentToken(run.sessionId)
+                    if (ownerDirectory.currentToken(run.sessionId)
                             .filter(token -> !token.equals(run.runId)).isPresent()) {
                         cancelRun(run, () -> { }, false, true);
                     }
@@ -261,14 +281,20 @@ public class ChatRunRegistry {
             }
         }
         for (Run run : runsByToken.values()) {
-            if (isTerminal(run.status) && !run.clusterFinalized) finishClusterOwner(run);
+            if (isTerminal(run.status) && !run.clusterFinalized) scheduleTerminalEvictionOnce(run);
         }
-        try { cluster.directory().prune(); } catch (RuntimeException unavailable) { /* Retry on next bounded sweep. */ }
+        try { ownerDirectory.prune(); } catch (RuntimeException unavailable) { /* Retry on next bounded sweep. */ System.getLogger(ChatRunRegistry.class.getName()).log(System.Logger.Level.DEBUG,"owner directory prune failed; retried on next bounded sweep",unavailable);}
     }
 
     private void finishClusterOwner(Run run) {
-        if (cluster == null || run.clusterFinalized) return;
-        try { run.clusterFinalized = cluster.directory().finish(run.sessionId, run.runId, ttlSeconds); }
+        if (ownerDirectory == null || run.clusterFinalized || run.clusterTermination == null
+                || !run.workerExited.isDone() || !run.effectsDrained.isDone()) return;
+        try {
+            boolean finalized = ownerDirectory.finish(run.sessionId, run.runId, ttlSeconds)
+                    || ownerDirectory.recoverAfterTermination(run.clusterTermination, ttlSeconds);
+            // Concurrent sweeps must never overwrite a successful finalization with false.
+            if (finalized) run.clusterFinalized = true;
+        }
         catch (RuntimeException unavailable) {
             log.warn("[AWX][chat-run] owner release unavailable; no automatic takeover");
         }
@@ -290,6 +316,10 @@ public class ChatRunRegistry {
     @Value("${chat.resume.deletion-cancel-wait-millis:5000}")
     long deletionCancelWaitMillis = DEFAULT_DELETION_CANCEL_WAIT_MILLIS;
 
+    /** Opt-in total from run admission, not an ingress or per-call timeout. Zero preserves long answers. */
+    @Value("${chat.run.total-timeout-millis:0}")
+    long acceptedRunTotalTimeoutMillis;
+
     public ChatRunRegistry() {
         this(Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "chat-run-evictor");
@@ -303,9 +333,16 @@ public class ChatRunRegistry {
     }
 
     ChatRunRegistry(ScheduledExecutorService evictor, LongSupplier clock, boolean ownsEvictor) {
+        this(evictor, clock, ownsEvictor, null);
+    }
+
+    /** Isolated-store constructor; production still receives its directory through setCluster. */
+    ChatRunRegistry(ScheduledExecutorService evictor, LongSupplier clock, boolean ownsEvictor,
+                    ChatRunOwnerDirectory ownerDirectory) {
         this.evictor = Objects.requireNonNull(evictor, "evictor");
         this.clock = Objects.requireNonNull(clock, "clock");
         this.ownsEvictor = ownsEvictor;
+        this.ownerDirectory = ownerDirectory;
     }
 
     @PostConstruct
@@ -313,7 +350,7 @@ public class ChatRunRegistry {
         if (!staleSweepStarted.compareAndSet(false, true)) {
             return;
         }
-        if (cluster != null) ownerSweep = evictor.scheduleWithFixedDelay(this::renewOwnerLeases, 2, 2, TimeUnit.SECONDS);
+        if (ownerDirectory != null) ownerSweep = evictor.scheduleWithFixedDelay(this::renewOwnerLeases, 2, 2, TimeUnit.SECONDS);
         long intervalSeconds = staleSweepIntervalSeconds();
         staleSweep = evictor.scheduleWithFixedDelay(
                 this::runStaleSweepSafely,
@@ -393,7 +430,8 @@ public class ChatRunRegistry {
         AtomicBoolean owner = new AtomicBoolean(false);
         Run run = runs.compute(sessionId, (id, existing) -> {
             if (existing == null || (isTerminal(existing.status) && !existing.deletionFence)) {
-                Run created = new Run(id, Sinks.many().replay().limit(replayCapacity), clock.getAsLong());
+                Run created = new Run(id, Sinks.many().replay().limit(replayCapacity), clock.getAsLong(), newAcceptedRunBudget());
+                created.workerLifecycle = new WorkerLifecycle(created);
                 if (existing != null) {
                     synchronized (existing.gate) {
                         if (existing.status == Status.DONE && !existing.deletionFence
@@ -406,9 +444,11 @@ public class ChatRunRegistry {
                         }
                     }
                 }
-                if (cluster != null) {
+                if (ownerDirectory != null) {
                     created.ownerLeaseDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(ChatRunOwnerDirectory.LEASE_MILLIS);
-                    cluster.directory().claim(id, created.runId);
+                    ownerDirectory.claim(id, created.runId);
+                    created.clusterTermination = ownerDirectory.trackTermination(id, created.runId,
+                            created.workerExited, created.effectsDrained).orElseThrow(ChatRunOwnerDirectory::unavailable);
                 }
                 owner.set(true);
                 runsByToken.put(created.runId, created);
@@ -418,6 +458,73 @@ public class ChatRunRegistry {
         });
         captureRouting(run); // Outside the commit/cancellation gate and map mutation.
         return new BeginResult(contextFor(run, owner.get()), owner.get());
+    }
+
+    /** Opaque exact-run handle. Controller owners must wire the actual worker boundary before integration. */
+    public WorkerLifecycle workerLifecycle(ChatRunExecutionContext ownerContext) {
+        Run run = exactRun(ownerContext);
+        if (!isOwner(run, ownerContext) || run.workerLifecycle == null)
+            throw new IllegalArgumentException("run_worker_owner_required");
+        return run.workerLifecycle;
+    }
+
+    public final class WorkerLifecycle {
+        private final Run run;
+        private int state; // 0 NEW, 1 ENTERED, 2 EXITED, 3 NEVER_STARTED
+        private Thread workerThread;
+        private WorkerLifecycle(Run run) { this.run = run; }
+
+        /** Called by the actual worker immediately before this run's body. False forbids body entry. */
+        public boolean enter() {
+            synchronized (run.gate) {
+                if (state != 0) return false;
+                state = 1;
+                workerThread = Thread.currentThread();
+                return true;
+            }
+        }
+
+        /** Called only in the entered worker's outermost finally, after actual run-owned work returns. */
+        public boolean exited() {
+            synchronized (run.gate) {
+                if (workerThread != Thread.currentThread() || (state != 1 && state != 2)) return false;
+                state = 2;
+                run.workerStopped = true;
+            }
+            run.workerExited.complete(null);
+            completeWorkerDrain(run);
+            return true;
+        }
+
+        /** Atomic zero-work proof. A racing/late worker must honor enter()==false and skip the body. */
+        public boolean cancelBeforeStart() {
+            synchronized (run.gate) {
+                if (state != 0 && state != 3) return false;
+                state = 3;
+                run.workerStopped = true;
+            }
+            run.workerExited.complete(null);
+            completeWorkerDrain(run);
+            return true;
+        }
+    }
+
+    private void completeWorkerDrain(Run run) {
+        if (!run.workerStopped) return;
+        // markDone does not create a worker receipt. Here the independent body/zero-work receipt already exists.
+        boolean finalizePending;
+        synchronized (run.gate) {
+            finalizePending = isInFlight(run.status) && !run.terminalWriteInProgress;
+        }
+        if (finalizePending) {
+            markDone(contextFor(run, true));
+        }
+        synchronized (run.gate) {
+            if (run.terminalWriteInProgress || run.durableDrainUnknown || !isTerminal(run.status)) return;
+            // workerStopped fences new admissions; an already-admitted synchronous action has returned.
+            run.effectsDrained.complete(null);
+        }
+        scheduleTerminalEvictionOnce(run);
     }
 
     private static boolean validOwnerHash(String hash) {
@@ -935,6 +1042,10 @@ public class ChatRunRegistry {
             try {
                 action.run();
                 return true;
+            } catch (RuntimeException | Error failure) {
+                // A failed synchronous write can have an unknown durable outcome; return is not settlement proof.
+                synchronized (run.gate) { run.durableDrainUnknown = true; }
+                throw failure;
             } finally {
                 synchronized (run.gate) {
                     run.terminalWriteInProgress = false;
@@ -944,6 +1055,7 @@ public class ChatRunRegistry {
         } finally {
             run.terminalWriteLock.unlock();
             finishCancellation(run);
+            completeWorkerDrain(run);
         }
     }
 
@@ -1053,7 +1165,7 @@ public class ChatRunRegistry {
     private static void notifyCancellationObserver(java.util.function.LongConsumer observer, long at) {
         try { observer.accept(at); } catch (RuntimeException ignored) {
             // Observation cannot prevent exact-run cancellation.
-        }
+        System.getLogger(ChatRunRegistry.class.getName()).log(System.Logger.Level.DEBUG,"cancellation observer notify failed; exact-run cancellation unchanged",ignored);}
     }
 
     boolean permitsEmission(ChatRunExecutionContext context) {
@@ -1270,6 +1382,7 @@ public class ChatRunRegistry {
                 try {
                     beforeTerminal.run();
                 } catch (Throwable failure) {
+                    synchronized (run.gate) { run.durableDrainUnknown = true; }
                     log.warn("[AWX][chat-run] cancellation terminal action failed type={}",
                             failure.getClass().getSimpleName());
                 }
@@ -1320,6 +1433,7 @@ public class ChatRunRegistry {
         }
         run.cancellationComplete.countDown();
         scheduleTerminalEvictionOnce(run);
+        completeWorkerDrain(run);
     }
 
     private boolean isOwner(Run run, ChatRunExecutionContext context) {
@@ -1335,12 +1449,19 @@ public class ChatRunRegistry {
         }
     }
 
+    private com.abandonware.ai.addons.budget.TimeBudget newAcceptedRunBudget() {
+        if (acceptedRunTotalTimeoutMillis < 0L)
+            throw new IllegalArgumentException("chat.run.total-timeout-millis must be nonnegative");
+        return acceptedRunTotalTimeoutMillis == 0L ? null
+                : new com.abandonware.ai.addons.budget.TimeBudget(acceptedRunTotalTimeoutMillis);
+    }
+
     private ChatRunExecutionContext contextFor(Run run, boolean owner) {
         return new ChatRunExecutionContext(
                 this,
                 run.sessionId,
                 run.runId,
-                owner ? run.commitLease : null);
+                owner ? run.commitLease : null, run.totalExecutionDeadline);
     }
 
     private Run exactRun(ChatRunExecutionContext context) {
@@ -1416,10 +1537,15 @@ public class ChatRunRegistry {
                     || expectedRun.terminalEvictionScheduled) {
                 return;
             }
+        }
+        finishClusterOwner(expectedRun);
+        synchronized (expectedRun.gate) {
+            if (expectedRun.terminalEvictionScheduled) return;
+            // Retain exact receipts until durable owner finalization; TTL alone cannot erase uncertainty.
+            if (expectedRun.clusterTermination != null && !expectedRun.clusterFinalized) return;
             expectedRun.terminalEvictionScheduled = true;
             expectedRun.evidenceExpiresAtMillis = clock.getAsLong() + Math.max(0L, ttlSeconds) * 1000L;
         }
-        finishClusterOwner(expectedRun);
         long delaySeconds = expectedRun.deletionFence
                 ? Math.max(1, ttlSeconds)
                 : Math.max(0, ttlSeconds);

@@ -20,7 +20,9 @@ fresh temp index, and snapshots publish to refs/agent-snapshots/<agent>/
 
 A snapshot commit is a sparse commit: its tree contains exactly the declared
 paths (git ls-tree -r --name-only <commit> is the manifest), parented on the
-current HEAD for lineage. restore writes blob bytes directly (never
+current HEAD for lineage. A task stage keeps its first snapshot. Retrying
+with the same tree returns that snapshot, and a different tree conflicts.
+restore writes blob bytes directly (never
 `git checkout`, which would stage into the main index). Files whose current
 bytes match any recorded stage, the index, or HEAD restore without --force;
 anything else defers `uncommitted-changes-detected`.
@@ -265,6 +267,21 @@ def worktree_blob_sha(repo: Path, rel: str) -> str | None:
     return gate.text(proc.stdout) if proc.returncode == 0 else None
 
 
+def existing_snapshot(repo: Path, ref: str, tree: str) -> tuple[str, str | None, str] | None:
+    fields = "%(refname)%00%(objectname)%00%(tree)%00%(parent)%00"
+    fields += "%(committerdate:iso-strict)%00%(symref)"
+    proc = run_git(repo, ["for-each-ref", f"--format={fields}", ref])
+    if proc.returncode != 0:
+        raise Deferred("snapshot-ref-read-failed", 3, ref=ref)
+    for row in gate.text(proc.stdout).splitlines():
+        name, commit, saved_tree, parent, created_at, symbolic = row.split("\0")
+        if name == ref:
+            if symbolic or saved_tree != tree:
+                raise Deferred("snapshot-stage-conflict", 2, ref=ref)
+            return commit, parent or None, created_at.replace("Z", "+00:00")
+    return None
+
+
 def cmd_take(args) -> dict:
     repo, directory = resolve_repo(args.repo)
     agent = check_token("agent", args.agent)
@@ -299,27 +316,31 @@ def cmd_take(args) -> dict:
     finally:
         drop_tmpdir(tmpdir)
 
-    message = ("awx-snapshot: agent={} task={} stage={} files={}\n\n{}"
-               .format(agent, task_id, args.stage, len(paths),
-                       "\n".join(paths)))
-    commit_env = dict(AUTHOR_ENV)
-    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    commit_env["GIT_AUTHOR_DATE"] = now
-    commit_env["GIT_COMMITTER_DATE"] = now
-    argv = ["commit-tree", tree]
-    head = head_commit(repo)
-    if head:
-        argv += ["-p", head]
-    argv += ["-m", message]
-    commit_p = run_git(repo, argv, env_extra=commit_env)
-    if commit_p.returncode != 0:
-        raise Deferred("commit-tree-failed", 3,
-                       detail=gate.git_stderr_tail(commit_p.stderr))
-    commit = gate.text(commit_p.stdout)
-    ref_p = run_git(repo, ["update-ref", ref, commit])
-    if ref_p.returncode != 0:
-        raise Deferred("update-ref-failed", 3,
-                       detail=gate.git_stderr_tail(ref_p.stderr))
+    saved = existing_snapshot(repo, ref, tree)
+    if saved is None:
+        message = ("awx-snapshot: agent={} task={} stage={} files={}\n\n{}"
+                   .format(agent, task_id, args.stage, len(paths), "\n".join(paths)))
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        commit_env = dict(AUTHOR_ENV, GIT_AUTHOR_DATE=now, GIT_COMMITTER_DATE=now)
+        argv = ["commit-tree", tree]
+        head = head_commit(repo)
+        if head:
+            argv += ["-p", head]
+        commit_p = run_git(repo, [*argv, "-m", message], env_extra=commit_env)
+        if commit_p.returncode != 0:
+            raise Deferred("commit-tree-failed", 3,
+                           detail=gate.git_stderr_tail(commit_p.stderr))
+        commit = gate.text(commit_p.stdout)
+        # An all-zero old OID requires an absent ref, even if another worker
+        # publishes between our read and this write.
+        ref_p = run_git(repo, ["update-ref", "--no-deref", ref, commit, "0" * len(commit)])
+        if ref_p.returncode != 0:
+            saved = existing_snapshot(repo, ref, tree)
+            if saved is None:
+                raise Deferred("update-ref-failed", 3,
+                               detail=gate.git_stderr_tail(ref_p.stderr))
+    if saved is not None:
+        commit, head, now = saved
     index_after = gate.index_sha256(directory)
     return {"outcome": "snapshotted", "taskId": task_id, "agent": agent,
             "stage": args.stage, "commit": commit, "tree": tree, "ref": ref,
@@ -327,7 +348,7 @@ def cmd_take(args) -> dict:
             "mainIndexUnchanged": index_before == index_after,
             "indexSha256Before": index_before,
             "indexSha256After": index_after,
-            "createdAt": now, "exit": 0}
+            "createdAt": now, "reused": saved is not None, "exit": 0}
 
 
 def cmd_diff(args) -> dict:

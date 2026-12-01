@@ -1,6 +1,6 @@
 ---
 name: demo1-meta-display-webapp
-description: Use when starting or coordinating a Meta Ray-Ban Display RAG webapp task in demo-1
+description: "Use when starting or coordinating a Meta Ray-Ban Display RAG webapp task in demo-1 · 디스플레이 웹앱"
 ---
 
 # Meta Ray-Ban Display 작업 진입

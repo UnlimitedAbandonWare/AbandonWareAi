@@ -9,6 +9,49 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 class ChatHarmonyScopedSentenceInstructionTest {
     @AfterEach void clearTrace() { TraceStore.clear(); }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "python.org/downloads/", "https://www.python.org/downloads/", "PYTHON.ORG", "api.python.org"})
+    void twoSentenceLimitKeepsTheOfficialDomainAndItsQualification(String domain) {
+        String answer = "Synthetic release fixture-v1 is ready. Official notes are at " + domain + " with details.";
+        assertEquals(answer, ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(
+                new LinkedHashMap<>(), "Explain the synthetic release in two sentences.", answer));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "Contact Dr. Smith for details.", "Use e.g. Python release notes.",
+            "The U.S. release is ready.", "It applies in the U.S.", "The value is 0.25.",
+            "The first sentence ends here.", "The first sentence ends here!", "The first sentence ends here?"})
+    void oneSentenceLimitPreservesInternalDotsButStillStopsAtTheRealBoundary(String first) {
+        assertEquals(first, ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(
+                new LinkedHashMap<>(), "Explain the synthetic result in one sentence.",
+                first + " Another sentence follows."));
+    }
+
+    // [WHY 2026-10-25] Regression for the domain-dot edge: a multi-label domain or full URL
+    // that ENDS the first clause must keep every inner dot out of the boundary count, so a
+    // one-sentence cap returns the intact first clause instead of a mid-domain fragment like
+    // "Official notes are at docs." The lowercase-follow case also pins that a trailing
+    // domain '.' still counts as a real boundary (it is not an abbreviation token).
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "'Official notes are at docs.python.org. Extra detail follows.','Official notes are at docs.python.org.'",
+            "'Official notes are at https://docs.python.org/3/. Extra detail follows.','Official notes are at https://docs.python.org/3/.'",
+            "'Official notes live on api.python.org. lowercase detail follows.','Official notes live on api.python.org.'"})
+    void oneSentenceLimitKeepsADomainOrUrlThatEndsTheFirstClause(String answer, String expected) {
+        assertEquals(expected, ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(
+                new LinkedHashMap<>(), "Explain the synthetic result in one sentence.", answer));
+    }
+
+    @Test
+    void oneSentenceLimitStillSplitsAdjacentKoreanSentencesWithoutWhitespace() {
+        String first = "\uCCAB \uBB38\uC7A5\uC785\uB2C8\uB2E4.";
+        assertEquals(first, ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(
+                new LinkedHashMap<>(), "Explain the synthetic result in one sentence.",
+                first + "\uB2E4\uC74C \uBB38\uC7A5\uC785\uB2C8\uB2E4."));
+    }
+
     @Test
     void globalSentenceLimitKeepsTheDottedVersionAndItsQualification() {
         var meta = new LinkedHashMap<String, Object>();

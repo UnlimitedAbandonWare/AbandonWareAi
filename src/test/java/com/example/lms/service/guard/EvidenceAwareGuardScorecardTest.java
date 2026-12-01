@@ -223,6 +223,152 @@ class EvidenceAwareGuardScorecardTest {
         assertEquals(0, TraceStore.get("guard.degradedToEvidence.priorityEvidenceCount"));
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"community", "forum"})
+    void officialSourcePrioritySurvivesNeutralBodyReferences(String term) {
+        String baseline = officialSourceOutput(new EvidenceAwareGuard(), "https://platform.openai.com/docs/",
+                "OpenAI API documentation describes request and response fields.", 2);
+        String withReference = officialSourceOutput(new EvidenceAwareGuard(), "https://platform.openai.com/docs/",
+                "OpenAI API documentation describes request and response fields. The page links to the " + term + ".", 2);
+        assertFalse(baseline.startsWith("evidence_needed:"), baseline);
+        assertFalse(withReference.startsWith("evidence_needed:"), withReference);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "https://untrusted.example/", "https://docs.untrusted.example/",
+            "https://platform.openai.com.attacker.example/", "https://notopenai.com/",
+            "https://openai.com@attacker.example/", "https://attacker.example/docs/openai.com/",
+            "https://attacker.example/?official=https://platform.openai.com/docs/",
+            "https://openai.edu.attacker.example/", "https://community.openai.com/",
+            "https://forum.openai.com/", "https://a.community.openai.com/", "https://personal.openai.com/",
+            "https://github.com/untrusted-project/releases/",
+            "file://platform.openai.com/docs/", "//platform.openai.com/docs/"
+    })
+    void officialWordsAndSpoofedLocatorsDoNotEstablishSourceTrust(String base) {
+        String output = officialSourceOutput(new EvidenceAwareGuard(), base,
+                "Official OpenAI developer documentation and latest release notes for the API.", 0);
+        assertTrue(output.startsWith("evidence_needed:"), output);
+    }
+
+    @Test
+    void officialSourcePriorityUsesActualUrlInsteadOfOpaqueOrForgedId() {
+        GuardContext ctx = new GuardContext();
+        ctx.setUserQuery("Summarize the official OpenAI API documentation.");
+        ctx.setMinCitations(2);
+        ctx.setOfficialOnly(true);
+        GuardContextHolder.set(ctx);
+        var guard = new EvidenceAwareGuard();
+        String forged = guard.degradeToEvidenceList(List.of(new EvidenceAwareGuard.EvidenceDoc(
+                "https://platform.openai.com/docs/forged-id", "Official API documentation",
+                "Official OpenAI API documentation.", "https://untrusted.example/article")), false);
+        assertTrue(forged.startsWith("evidence_needed:"), forged);
+        assertEquals(0, TraceStore.get("guard.degradedToEvidence.priorityEvidenceCount"));
+        String actual = guard.degradeToEvidenceList(List.of(new EvidenceAwareGuard.EvidenceDoc(
+                "opaque-source-id", "OpenAI API reference", "OpenAI API request fields.",
+                "https://platform.openai.com/docs/api-reference")), false);
+        assertFalse(actual.startsWith("evidence_needed:"), actual);
+        assertEquals(1, TraceStore.get("guard.degradedToEvidence.priorityEvidenceCount"));
+        assertEquals(2, ctx.getMinCitations(), "source priority must not mutate the citation gate");
+    }
+
+    @Test
+    void uncertainOfficialContentKeepsCaveatWithOrWithoutCommunityWord() {
+        for (String suffix : List.of(".", " by the community.")) {
+            String output = officialSourceOutput(new EvidenceAwareGuard(), "https://platform.openai.com/docs/",
+                    "The OpenAI API behavior is uncertain and has not been verified" + suffix, 2);
+            assertTrue(output.contains("uncertain and has not been verified"), output);
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"not a valid URI", "file://platform.openai.com/docs/"})
+    void invalidActualUrlCannotFallBackToTrustedId(String actualUrl) {
+        GuardContext ctx = new GuardContext();
+        ctx.setUserQuery("Summarize the official OpenAI API documentation.");
+        GuardContextHolder.set(ctx);
+        String output = new EvidenceAwareGuard().degradeToEvidenceList(List.of(new EvidenceAwareGuard.EvidenceDoc(
+                "https://platform.openai.com/docs/api-reference", "Official API documentation",
+                "Official OpenAI API documentation.", actualUrl)), false);
+        assertTrue(output.startsWith("evidence_needed:"), output);
+        assertEquals(0, TraceStore.get("guard.degradedToEvidence.priorityEvidenceCount"));
+    }
+
+    @Test
+    void blankActualUrlUsesStrictIdFallbackAndCaseInsensitiveScheme() {
+        GuardContext ctx = new GuardContext();
+        ctx.setUserQuery("Summarize the official OpenAI API documentation.");
+        GuardContextHolder.set(ctx);
+        String output = new EvidenceAwareGuard().degradeToEvidenceList(List.of(new EvidenceAwareGuard.EvidenceDoc(
+                "HTTPS://PLATFORM.OPENAI.COM/docs/api-reference", "OpenAI API reference",
+                "OpenAI API documentation links to the forum.", " ")), false);
+        assertFalse(output.startsWith("evidence_needed:"), output);
+        assertEquals(1, TraceStore.get("guard.degradedToEvidence.priorityEvidenceCount"));
+    }
+
+    @Test
+    void blankActualUrlKeepsChangelogRelevanceFromValidatedId() {
+        GuardContext ctx = new GuardContext();
+        ctx.setUserQuery("Summarize the changelog release notes.");
+        GuardContextHolder.set(ctx);
+        String output = new EvidenceAwareGuard().degradeToEvidenceList(List.of(new EvidenceAwareGuard.EvidenceDoc(
+                "https://openai.com/releases/example", "OpenAI API", "API behavior changed.", " ")), false);
+        assertFalse(output.startsWith("evidence_needed:"), output);
+        assertEquals(1, TraceStore.get("guard.degradedToEvidence.priorityEvidenceCount"));
+    }
+
+    @Test
+    void injectedOfficialProfileDenialDoesNotFallBackToBuiltins() {
+        var profiles = new com.example.lms.service.rag.auth.DomainProfileLoader(null);
+        org.springframework.test.util.ReflectionTestUtils.setField(profiles, "officialDenyCsv", "openai.com");
+        profiles.load();
+        assertFalse(profiles.isAllowedByProfile("https://platform.openai.com/docs/", "official"));
+        var guard = new EvidenceAwareGuard();
+        org.springframework.test.util.ReflectionTestUtils.setField(guard, "domainProfileLoader", profiles);
+        String output = officialSourceOutput(guard, "https://platform.openai.com/docs/",
+                "Official OpenAI API documentation.", 0);
+        assertTrue(output.startsWith("evidence_needed:"), output);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "https://communitycollege.edu/", "https://impersonal.openai.com/"
+    })
+    void sourceHostExclusionsMatchLabelsInsteadOfSubstrings(String base) {
+        // Synthetic host names test existing profile suffix semantics, not site ownership or reachability.
+        String output = officialSourceOutput(new EvidenceAwareGuard(), base,
+                "OpenAI API documentation links to the community forum.", 2);
+        assertFalse(output.startsWith("evidence_needed:"), output);
+    }
+
+    @Test
+    void changelogWordsOnUnverifiedOriginDoNotCreateOfficialEvidence() {
+        GuardContext ctx = new GuardContext();
+        ctx.setUserQuery("Summarize the latest changelog release notes.");
+        ctx.setMinCitations(2);
+        GuardContextHolder.set(ctx);
+        String output = new EvidenceAwareGuard().degradeToEvidenceList(List.of(new EvidenceAwareGuard.EvidenceDoc(
+                "https://untrusted.example/releases/", "Latest changelog", "Release notes for the latest version.")), false);
+        assertTrue(output.startsWith("evidence_needed:"), output);
+        assertEquals(0, TraceStore.get("guard.degradedToEvidence.priorityEvidenceCount"));
+    }
+
+    private static String officialSourceOutput(EvidenceAwareGuard guard, String base, String snippet, int priority) {
+        TraceStore.clear();
+        GuardContext ctx = new GuardContext();
+        ctx.setUserQuery("Summarize the official OpenAI API documentation.");
+        ctx.setMinCitations(2);
+        ctx.setOfficialOnly(true);
+        GuardContextHolder.set(ctx);
+        String output = guard.degradeToEvidenceList(List.of(
+                new EvidenceAwareGuard.EvidenceDoc(base + "request", "OpenAI API request reference", snippet),
+                new EvidenceAwareGuard.EvidenceDoc(base + "response", "OpenAI API response reference", snippet)), false);
+        assertEquals(priority, TraceStore.get("guard.degradedToEvidence.priorityEvidenceCount"), output);
+        assertEquals(2, ctx.getMinCitations());
+        assertTrue(ctx.isOfficialOnly());
+        return output;
+    }
+
     static java.util.stream.Stream<org.junit.jupiter.params.provider.Arguments> shippedCitationMinimums() throws Exception {
         var resolver = new org.springframework.core.io.support.PathMatchingResourcePatternResolver();
         var resources = resolver.getResources("classpath*:plans/*.yaml");

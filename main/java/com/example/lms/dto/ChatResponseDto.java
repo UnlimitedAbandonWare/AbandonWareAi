@@ -33,7 +33,7 @@ public class ChatResponseDto {
     @JsonInclude(JsonInclude.Include.NON_NULL)
     private final String evidenceHint;
     @com.fasterxml.jackson.annotation.JsonUnwrapped
-    private final GenerationObservation observation = GenerationObservation.from(com.example.lms.search.TraceStore.getAll());
+    private final GenerationObservation observation;
 
     /** Numeric/categorical receipt only. Provider error messages and request bodies stay private. */
     public record GenerationTermination(String status, String reason, String incompleteReason,
@@ -135,7 +135,7 @@ public class ChatResponseDto {
                            List<RagEvidenceMetadata> evidence, ChatStreamEvent.PipelineSnapshot pipelineSnapshot,
                            SelectionEntropyProjection selectionEntropy, java.util.Map<String, Object> capturedMeta) {
         this(content, sessionId, modelUsed, ragUsed, answerMode, traceTurnId, learningContext,
-                evidence, pipelineSnapshot, selectionEntropy, null, evidenceHintFrom(capturedMeta));
+                evidence, pipelineSnapshot, selectionEntropy, null, evidenceHintFrom(capturedMeta), capturedMeta);
     }
 
     /** Fixed public status only; never project arbitrary trace values into the response. */
@@ -158,6 +158,16 @@ public class ChatResponseDto {
                            List<RagEvidenceMetadata> evidence, ChatStreamEvent.PipelineSnapshot pipelineSnapshot,
                            SelectionEntropyProjection selectionEntropy, GenerationTermination generationTermination,
                            String evidenceHint) {
+        this(content, sessionId, modelUsed, ragUsed, answerMode, traceTurnId, learningContext,
+                evidence, pipelineSnapshot, selectionEntropy, generationTermination, evidenceHint,
+                com.example.lms.search.TraceStore.getAll());
+    }
+
+    private ChatResponseDto(String content, Long sessionId, String modelUsed, boolean ragUsed,
+                           String answerMode, Long traceTurnId, LearningContextMetadata learningContext,
+                           List<RagEvidenceMetadata> evidence, ChatStreamEvent.PipelineSnapshot pipelineSnapshot,
+                           SelectionEntropyProjection selectionEntropy, GenerationTermination generationTermination,
+                           String evidenceHint, java.util.Map<String, Object> capturedMeta) {
         this.content = content;
         this.sessionId = sessionId;
         this.modelUsed = modelUsed;
@@ -170,5 +180,6 @@ public class ChatResponseDto {
         this.selectionEntropy = selectionEntropy;
         this.generationTermination = generationTermination;
         this.evidenceHint = evidenceHint;
+        this.observation = GenerationObservation.from(capturedMeta == null ? java.util.Map.of() : capturedMeta);
     }
 }

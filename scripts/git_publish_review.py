@@ -2,7 +2,7 @@
 """Read-only publish-review: candidate tree + outgoing history + push target.
 
 Verifies the *actual* bytes a future approved push would send -- the candidate
-tree AND the added blobs inside each outgoing commit -- plus the effective
+tree AND the new versions of files in each outgoing commit -- plus the effective
 push URL (host/owner/repo after url.*.insteadOf rewrites), the ref/OID pairs
 from pre-push stdin when in hook mode, and ancestry (fast-forward) against
 the recorded remote OID. Never fetches, never pushes, never prints secret
@@ -25,7 +25,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from git_staged_guard import MAX_BYTES, PATTERNS, path_rule  # noqa: E402
+from git_staged_guard import MAX_BYTES, PATTERNS, _small_report_image, path_rule  # noqa: E402
 from git_guard_fast import load_allow, is_allowed  # noqa: E402
 
 SCHEMA = "awx.publish-review.v1"
@@ -83,6 +83,70 @@ def mask_url(url: str) -> str:
     return re.sub(r"(://|//)[^/@\s]+@", r"\1***@", url.strip())
 
 
+class CatFileBatch:
+    """One persistent `git cat-file --batch` reader shared by every blob in a
+    scan (same pattern as git_secret_guard.ps1 Start-GitReader +
+    Read-CommittedTextOrNull): write the oid, read '<oid> blob <size>' header,
+    then <size> content bytes, then a trailing LF."""
+
+    def __init__(self, root: Path):
+        env = dict(os.environ)
+        env.update(SAFE_ENV)
+        try:
+            self.proc = subprocess.Popen(
+                ["git", "--no-optional-locks", "cat-file", "--batch"],
+                cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, env=env)
+        except OSError:
+            raise ReviewError("git-unavailable") from None
+
+    def read(self, oid: str, max_keep: int | None = None) -> tuple[int, bytes | None]:
+        """Return (size, blob); blob is None when size > max_keep, in which
+        case the oversized content is drained in chunks, not retained."""
+        self.proc.stdin.write(oid.encode("ascii") + b"\n")
+        self.proc.stdin.flush()
+        parts = self.proc.stdout.readline().split()
+        if len(parts) == 2 and parts[1] == b"missing":
+            raise ReviewError("git-missing-object")
+        if (len(parts) != 3 or parts[0] != oid.encode("ascii")
+                or parts[1] != b"blob"):
+            raise ReviewError("bad-batch-header")
+        size = int(parts[2])
+        if max_keep is not None and size > max_keep:
+            remaining = size
+            while remaining:
+                chunk = self.proc.stdout.read(min(remaining, 65536))
+                if not chunk:
+                    raise ReviewError("incomplete-blob-read")
+                remaining -= len(chunk)
+            blob = None
+        else:
+            blob = self.proc.stdout.read(size)
+            if len(blob) != size:
+                raise ReviewError("incomplete-blob-read")
+        if self.proc.stdout.read(1) != b"\n":
+            raise ReviewError("incomplete-blob-read")
+        return size, blob
+
+    def close(self) -> None:
+        try:
+            if self.proc.stdin:
+                self.proc.stdin.close()
+            self.proc.wait(timeout=GIT_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired):
+            self.proc.kill()
+        finally:
+            if self.proc.stdout:
+                self.proc.stdout.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
 def parse_target(url: str) -> dict:
     """Effective host/owner/repo from a push URL; credentials flagged."""
     url = url.strip()
@@ -97,8 +161,12 @@ def parse_target(url: str) -> dict:
             "hasCredentials": bool(parsed.username or parsed.password)}
 
 
-def scan_blob(root: Path, oid: str, path: str, findings: list, scanned: set,
-              allowed=None, allow_entries=None) -> int:
+def is_private_chat_path(path: str) -> bool:
+    return (path.lower() + "/").startswith(("uploads/chat/", "src/uploads/chat/"))
+
+
+def scan_blob(reader: CatFileBatch, oid: str, path: str, findings: list,
+              scanned: set, allowed=None, allow_entries=None) -> int:
     identity = (path, oid)  # Allowances and path restrictions are path-specific.
     if identity in scanned or oid == ZERO_OID:
         return 0
@@ -111,82 +179,131 @@ def scan_blob(root: Path, oid: str, path: str, findings: list, scanned: set,
         else:
             findings.append(finding)
     rule = path_rule(path)
+    if rule is None and is_private_chat_path(path):
+        rule = "private-chat-upload-path"
     if rule:
         # Existing private/path gates retain precedence and never read values.
         findings.append({"pathHash": hashlib.sha256(path.encode()).hexdigest(), "rule": rule})
         return 0
-    size = int(git(root, "cat-file", "-s", oid))
+    size, blob = reader.read(oid, max_keep=MAX_BYTES)
     if size > MAX_BYTES:
         findings.append({"pathHash": hashlib.sha256(path.encode()).hexdigest(),
                          "rule": "blob-size-limit"})
         return 0
-    blob = git(root, "cat-file", "blob", oid)
-    if len(blob) != size:
-        raise ReviewError("incomplete-blob-read")
     rules = [name for name, pattern in PATTERNS if re.search(pattern, blob)]
-    if b"\0" in blob:
+    if b"\0" in blob and not _small_report_image(path, size):
         rules.append("binary-scan-unavailable")
     if rules:
         record(",".join(rules))
     return 1
 
 
-def scan_tree(root: Path, candidate: str) -> dict:
+def load_allowlist(root: Path, allowlist_file: str | None,
+                   allowlist_sha256: str | None) -> tuple[list, dict]:
+    """One allowlist snapshot for the whole review.
+
+    Default: configs/git-guard-allow.json under root (same contract as
+    load_allow). A manual override requires BOTH --allowlist-file and
+    --allowlist-sha256: the raw file bytes are SHA256-verified against the
+    supplied hex (case-insensitive) and only those verified bytes are
+    parsed -- never a re-read. Incomplete, unreadable, mismatched, or
+    malformed explicit input raises ReviewError with a fixed redacted
+    reason; the path, digest values, and file content are never echoed.
+    """
+    if (allowlist_file is None) != (allowlist_sha256 is None):
+        raise ReviewError("allowlist-explicit-incomplete")
+    if allowlist_file is None:
+        return load_allow(root), {"source": "repo-config"}
+    expected_digest = allowlist_sha256.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
+        raise ReviewError("allowlist-sha256-invalid")
+    try:
+        raw = Path(allowlist_file).read_bytes()
+    except OSError:
+        raise ReviewError("allowlist-file-unreadable") from None
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest != expected_digest:
+        raise ReviewError("allowlist-sha256-mismatch") from None
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise ReviewError("allowlist-malformed") from None
+    entries = doc.get("entries") if isinstance(doc, dict) else None
+    if not isinstance(entries, list) or not all(
+            isinstance(entry, dict) for entry in entries):
+        raise ReviewError("allowlist-malformed") from None
+    return entries, {"source": "explicit-file", "sha256": digest}
+
+
+def scan_tree(root: Path, candidate: str,
+              allow_entries: list | None = None) -> dict:
     raw = git(root, "ls-tree", "-r", "-z", "--full-tree", candidate)
     findings: list = []
     allowed: list = []
-    allow_entries = load_allow(root)
+    if allow_entries is None:
+        allow_entries = load_allow(root)
     scanned: set = set()
     files = blobs = 0
-    for row in raw.split(b"\0"):
-        if not row:
-            continue
-        header, _, path_b = row.partition(b"\t")
-        fields = header.decode("ascii").split()
-        if len(fields) != 3 or fields[1] != "blob":
-            continue
-        path = path_b.decode("utf-8", errors="surrogateescape")
-        files += 1
-        blobs += scan_blob(root, fields[2], path, findings, scanned, allowed, allow_entries)
+    with CatFileBatch(root) as reader:
+        for row in raw.split(b"\0"):
+            if not row:
+                continue
+            header, _, path_b = row.partition(b"\t")
+            fields = header.decode("ascii").split()
+            if len(fields) != 3:
+                continue
+            path = path_b.decode("utf-8", errors="surrogateescape")
+            if fields[1] != "blob" and not is_private_chat_path(path):
+                continue
+            files += 1
+            blobs += scan_blob(reader, fields[2], path, findings, scanned,
+                               allowed, allow_entries)
     return {"scope": "candidate-tree", "commit": candidate,
             "fileCount": files, "scannedBlobCount": blobs,
             "findings": findings, "allowed": allowed, "ok": not findings}
 
 
-def scan_history(root: Path, base: str, candidate: str) -> dict:
-    """Scan blobs *added* by each commit in base..candidate."""
-    commits = [ln for ln in git(root, "rev-list", "--no-merges",
-                                f"{base}..{candidate}").decode().splitlines() if ln]
-    merge_commits = [ln for ln in git(root, "rev-list", "--merges",
-                                      f"{base}..{candidate}").decode().splitlines() if ln]
-    commits += merge_commits
+def scan_history(root: Path, base: str, candidate: str,
+                 allow_entries: list | None = None) -> dict:
+    """Scan each outgoing commit's added and changed file versions."""
+    commits = git(root, "rev-list", f"--max-count={HISTORY_COMMIT_LIMIT + 1}",
+                  f"{base}..{candidate}").decode().splitlines()
     truncated = len(commits) > HISTORY_COMMIT_LIMIT
     commits = commits[:HISTORY_COMMIT_LIMIT]
     findings: list = []
     allowed: list = []
-    allow_entries = load_allow(root)
+    if allow_entries is None:
+        allow_entries = load_allow(root)
     scanned: set = set()
     blobs = 0
-    for oid in commits:
-        raw = git(root, "diff-tree", "-r", "--root", "--diff-filter=A", "-z", oid)
-        # -z layout: ':om nm ooid noid S\0path\0[:next...]' -- pairs of records.
-        records = raw.split(b"\0")
-        idx = 0
-        while idx < len(records):
-            rec = records[idx]
-            idx += 1
-            if not rec.startswith(b":"):
-                continue
-            fields = rec.decode("ascii", "replace").split()
-            if len(fields) < 5:
-                continue
-            new_oid = fields[3]
-            if idx < len(records):
-                path = records[idx].decode("utf-8", "surrogateescape")
+    with CatFileBatch(root) as reader:
+        for oid in commits:
+            # An unchanged version is either covered by the first parent's
+            # history or already reachable from base. Side commits are scanned too.
+            raw = git(root, "diff-tree", "-r", "--root", "--no-commit-id",
+                      "--diff-merges=first-parent", "--no-renames",
+                      "--ignore-submodules=none", "--diff-filter=AMT", "-z", oid)
+            # -z layout: ':om nm ooid noid S\0path\0[:next...]' -- record pairs.
+            records = raw.split(b"\0")
+            idx = 0
+            while idx < len(records):
+                rec = records[idx]
                 idx += 1
-            else:
-                path = ""
-            blobs += scan_blob(root, new_oid, path, findings, scanned, allowed, allow_entries)
+                if not rec.startswith(b":"):
+                    continue
+                fields = rec.decode("ascii", "replace").split()
+                if len(fields) < 5:
+                    continue
+                new_oid = fields[3]
+                if idx < len(records):
+                    path = records[idx].decode("utf-8", "surrogateescape")
+                    idx += 1
+                else:
+                    path = ""
+                if fields[1] == "160000" and not is_private_chat_path(path):
+                    raise ReviewError("history-submodule-unverified")
+                blobs += scan_blob(reader, new_oid, path, findings, scanned,
+                                   allowed, allow_entries)
     return {"scope": "outgoing-history", "base": base, "candidate": candidate,
             "commitCount": len(commits), "truncated": truncated,
             "scannedBlobCount": blobs, "findings": findings, "allowed": allowed,
@@ -279,6 +396,13 @@ def main() -> int:
     parser.add_argument("--hook-stdin", action="store_true",
                         help="read pre-push stdin ref lines and evaluate them")
     parser.add_argument("--approval-env", default="AWX_PUBLISH_APPROVED")
+    parser.add_argument("--allowlist-file", default=None,
+                        help="manual-only explicit allowlist JSON; requires "
+                             "--allowlist-sha256 and is rejected with "
+                             "--hook-stdin")
+    parser.add_argument("--allowlist-sha256", default=None,
+                        help="expected SHA256 hex of the --allowlist-file "
+                             "bytes (case-insensitive)")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     root = Path(args.root).resolve()
@@ -289,6 +413,12 @@ def main() -> int:
                     "reasons": []}
     incomplete = False
     try:
+        if args.hook_stdin and (args.allowlist_file is not None
+                                or args.allowlist_sha256 is not None):
+            raise ReviewError("allowlist-override-in-hook-mode")
+        allow_entries, allow_source = load_allowlist(
+            root, args.allowlist_file, args.allowlist_sha256)
+        result["allowlist"] = allow_source
         stdin_lines: list[str] = []
         if args.hook_stdin:
             stdin_lines = [ln for ln in sys.stdin.read().splitlines() if ln.strip()]
@@ -302,7 +432,7 @@ def main() -> int:
         candidate_oid = git(root, "rev-parse", "--verify",
                             f"{args.candidate}^{{commit}}").decode().strip()
         result["candidateOid"] = candidate_oid
-        result["treeScan"] = scan_tree(root, candidate_oid)
+        result["treeScan"] = scan_tree(root, candidate_oid, allow_entries)
         if not result["treeScan"]["ok"]:
             result["reasons"].append("tree-secret-or-path-finding")
         if args.base:
@@ -313,7 +443,9 @@ def main() -> int:
                 result["reasons"].append("history-not-verifiable")
                 incomplete = True
             else:
-                result["historyScan"] = scan_history(root, args.base, candidate_oid)
+                result["historyScan"] = scan_history(root, args.base,
+                                                     candidate_oid,
+                                                     allow_entries)
                 if not result["historyScan"]["ok"]:
                     result["reasons"].append("history-secret-or-truncated")
         else:

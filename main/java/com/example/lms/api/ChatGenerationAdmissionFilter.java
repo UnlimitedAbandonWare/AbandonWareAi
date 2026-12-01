@@ -270,7 +270,7 @@ public final class ChatGenerationAdmissionFilter extends OncePerRequestFilter {
     @Scheduled(fixedDelay = 60_000) public void purgeExpired() {
         if (demoAdmission()) return;
         try { jdbc.update("DELETE FROM awx_chat_requests WHERE expires_at<=? LIMIT 1000", System.currentTimeMillis()); }
-        catch (RuntimeException unavailable) { /* Admission itself fails closed; preserve unknown claims. */ }
+        catch (RuntimeException unavailable) { /* Admission itself fails closed; preserve unknown claims. */ System.getLogger(ChatGenerationAdmissionFilter.class.getName()).log(System.Logger.Level.DEBUG,"admission purge failed; claims preserved",unavailable);}
     }
     private final class Claim implements AsyncListener {
         private final String key, token;
@@ -302,7 +302,7 @@ public final class ChatGenerationAdmissionFilter extends OncePerRequestFilter {
         }
         private void markUnknown() {
             try { jdbc.update("UPDATE awx_chat_requests SET state='OUTCOME_UNKNOWN',completed_at=NULL,expires_at=NULL WHERE key_hash=? AND claim_token=? AND state='IN_PROGRESS'",key,token); }
-            catch (RuntimeException unavailable) { /* Keep the non-expiring fence; never retry inference. */ }
+            catch (RuntimeException unavailable) { /* Keep the non-expiring fence; never retry inference. */ System.getLogger(ChatGenerationAdmissionFilter.class.getName()).log(System.Logger.Level.DEBUG,"admission outcome fence update failed; non-expiring fence kept",unavailable);}
         }
         public void onComplete(AsyncEvent event) { finish(((HttpServletResponse) event.getAsyncContext().getResponse()).getStatus() < 500); }
         public void onTimeout(AsyncEvent event) { finish(false); }

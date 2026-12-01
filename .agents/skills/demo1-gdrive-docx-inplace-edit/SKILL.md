@@ -1,6 +1,7 @@
 ---
 name: demo1-gdrive-docx-inplace-edit
-description: "Google Drive(docs.google.com) 링크의 대용량 .docx — 이력서·경력기술서·포트폴리오 문서를 사본 없이 원본 '편집하기'로 고칠 때. '파일이 너무 커서 변경사항을 저장할 수 없음' 경고가 떠도 같은 링크 재열기로만 저장 판정. 사본 만들기·빈 문서 이동·다운로드 금지."
+description: >-
+  Use to edit large Google Drive .docx in place (이력서/포트폴리오).
 ---
 
 # demo1 Google Drive .docx 원본 제자리 편집

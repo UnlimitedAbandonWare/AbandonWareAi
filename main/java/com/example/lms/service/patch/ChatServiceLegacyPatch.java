@@ -328,7 +328,8 @@ public class ChatServiceLegacyPatch {
     // `app.ai.default-model` property (e.g. gpt-5-mini) and fall back to the
     // legacy `openai.api.model` setting when unspecified.  This model is
     // used when the router returns a null ChatModel.
-    @Value("${app.ai.default-model:${openai.api.model:gpt-3.5-turbo}}")
+    // 2026-10-13 replaced: gpt-3.5-turbo shutdown 2026-10-23 -> gpt-5.6-terra https://developers.openai.com/api/docs/deprecations
+    @Value("${app.ai.default-model:${openai.api.model:gpt-5.6-terra}}")
     private String defaultModel;
     @Value("${openai.fine-tuning.custom-model-id:}")
     private String tunedModelId;

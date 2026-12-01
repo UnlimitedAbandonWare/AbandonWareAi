@@ -1,0 +1,23 @@
+{
+  "attempt": 0,
+  "expected_verdict": "ABANDON",
+  "expected_exit": 4,
+  "agent_sessions": [
+    {
+      "id": "codex-d",
+      "pid": null,
+      "started": "2026-11-09T15:00:00+09:00",
+      "report": "FAIL 403",
+      "alive": false
+    }
+  ],
+  "logs": [
+    "2026-11-09 14:57:00 ERROR HTTP 403 Forbidden from upstream (no retry)",
+    "2026-11-09 14:57:01 Get-Process: Access is denied (pid 4)"
+  ],
+  "restarts": [],
+  "load": {
+    "cpu_pct": 10,
+    "ram_free_gb": 33
+  }
+}

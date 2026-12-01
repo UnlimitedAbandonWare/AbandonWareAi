@@ -4,23 +4,187 @@ Real repo files are never touched: --root points at a fabricated checkout and
 the source-edit session ps1 runs with -Root <fixture>. Powershell-dependent
 cases are skipped where powershell is unavailable.
 """
+import base64
+import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import queue
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 
 ROOT = Path(__file__).resolve().parents[1]
+# [WHY 2026-10-25] `python -m unittest scripts/test_...py`로 실행하면 scripts/가
+# sys.path에 없어 `import lease_conflict_autoflow`가 실패한다(직접 실행과
+# 모듈 실행 양쪽을 지원하기 위해 스크립트 디렉터리를 선등록).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 TOOL = ROOT / "scripts" / "lease_conflict_autoflow.py"
 SESSION = ROOT / "__patch_drop__" / "source_edit_session.ps1"
 BASE = "data/agent-handoff/codex-autonomy"
 NOW = datetime.now(timezone.utc)
+# [WHY 2026-10-25] wave11: 49회의 `python -B` 스폰(개당 ~1.5s 인터프리터 기동)이
+# 이 스위트 97s의 대부분이었다. test_agent_change_plane.py wave9 레시피와 같은
+# 계약으로 flow.main(argv)을 같은 프로세스에서 호출한다. 모듈은 무상태라
+# 호출 간 오염이 없고, 내부 pwsh 호출(source_edit_session.ps1)은 그대로 실제
+# subprocess로 남아 세션 경로의 검증 강도는 변하지 않는다.
+import lease_conflict_autoflow as flow
+
+# [WHY 2026-10-26] wave21: instrumented run shows the residual wall is the
+# real `pwsh -File <session>` spawn per scope.run_ps call inside the
+# in-proc flow.main path (measured n=84, ~27.3s of 64.7s, ~42%). _run_ps
+# keeps ONE pwsh host for the whole file and serves each action in a
+# FRESH nested runspace — same recipe as test_agent_scope_lease.py
+# (wave19): exit codes surface via $LASTEXITCODE, info-stream markers
+# merge into stdout like a real spawn, per-call function/env state resets
+# with the runspace. The 5 self.ps() `powershell -Command` probes stay
+# real subprocesses on purpose.
+_HOST_PS1 = r"""
+$ErrorActionPreference = 'Continue'
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+    $rc = 1; $stdout = ''; $stderr = ''
+    try {
+        $req = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line)) | ConvertFrom-Json
+        $file = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($req.file))
+        [object[]]$argv = @($req.args | ForEach-Object { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($_)) })
+        $named = @{}
+        for ($i = 0; $i -lt $argv.Count; $i++) {
+            $tok = [string]$argv[$i]
+            if ($tok.StartsWith('-')) {
+                $key = $tok.Substring(1)
+                if ($i + 1 -lt $argv.Count -and -not ([string]$argv[$i + 1]).StartsWith('-')) { $named[$key] = [string]$argv[++$i] }
+                else { $named[$key] = $true }
+            }
+        }
+        $ps = [powershell]::Create()
+        try {
+            [void]$ps.AddScript('param($f, [hashtable]$h) $o = & $f @h 3>&1 4>&1 5>&1 6>&1; [pscustomobject]@{ lines = @($o | ForEach-Object { [string]$_ }); code = $LASTEXITCODE }').AddArgument($file).AddArgument($named)
+            $res = @($ps.Invoke())[0]
+            if ($null -ne $res) {
+                $stdout = [string]::Join("`n", @($res.lines))
+                if ($null -ne $res.code) { $rc = [int]$res.code }
+                elseif ($ps.HadErrors) { $rc = 1 } else { $rc = 0 }
+            } elseif ($ps.HadErrors) { $rc = 1 } else { $rc = 0 }
+            if ($ps.Streams.Error.Count -gt 0) {
+                $stderr = [string]::Join("`n", @($ps.Streams.Error | ForEach-Object { [string]$_ }))
+            }
+            if ($ps.InvocationStateInfo.State -eq 'Failed' -and $null -ne $ps.InvocationStateInfo.Reason) { $rc = 1 }
+        } finally { $ps.Dispose() }
+    } catch { $stderr = [string]$_; $rc = 1 }
+    [Console]::Out.WriteLine((@{ rc = $rc; stdout = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($stdout)); stderr = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($stderr)) } | ConvertTo-Json -Compress))
+    [Console]::Out.Flush()
+}
+"""
+
+_PWSH = (r"C:\Users\nninn\.cache\codex-runtimes\codex-primary-runtime"
+         r"\dependencies\native\powershell\pwsh.exe")
+_pwsh_host = None
+_pwsh_lines = None
+_pwsh_host_ps1 = None
+_pwsh_lock = threading.Lock()
+
+
+def _pwsh_host_path():
+    global _pwsh_host_ps1
+    if _pwsh_host_ps1 is None:
+        fd, name = tempfile.mkstemp(prefix="awx-lca-host-", suffix=".ps1")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(_HOST_PS1)
+        _pwsh_host_ps1 = Path(name)
+    return _pwsh_host_ps1
+
+
+def _drain_pwsh(proc, lines):
+    for line in proc.stdout:
+        lines.put(line)
+    lines.put(None)
+
+
+def _stop_pwsh_host():
+    global _pwsh_host
+    proc = _pwsh_host
+    _pwsh_host = None
+    if proc and proc.poll() is None:
+        try:
+            proc.stdin.close()
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+
+
+def _run_ps(root, action, topic=None, owner=None, manifest=None,
+            fingerprint=None, ttl=None, task_id=None, want_json=False,
+            timeout=75, recovery_lock=None):
+    # In-proc twin of flow.scope.run_ps (same contract as the wave19
+    # scope-lease twin): identical session-file/env/argv surface, but the
+    # action runs in a nested runspace inside one shared pwsh host instead
+    # of a fresh `pwsh -File` process per call.
+    session = os.environ.get("AWX_SCOPE_SESSION_PS1") or str(flow.scope.SESSION_PS1)
+    if not Path(session).is_file():
+        raise flow.scope.ScopeError("source-edit-session-missing")
+    cmd = [_PWSH, "-NoProfile", "-NonInteractive",
+           "-File", session, "-Action", action, "-Root", str(root)]
+    if topic:
+        cmd += ["-Topic", str(topic)]
+    if owner:
+        cmd += ["-OwnerId", str(owner)]
+    if manifest:
+        cmd += ["-TargetManifest", str(manifest)]
+    if fingerprint:
+        cmd += ["-LeaseFingerprint", str(fingerprint)]
+    if recovery_lock:
+        cmd += ["-RecoveryLockName", str(recovery_lock)]
+    if ttl:
+        cmd += ["-TtlMinutes", str(int(ttl))]
+    if task_id:
+        cmd += ["-TaskId", str(task_id)]
+    if want_json:
+        cmd += ["-Json"]
+    global _pwsh_host, _pwsh_lines
+    with _pwsh_lock:
+        if _pwsh_host is None or _pwsh_host.poll() is not None:
+            host_env = {key: value for key, value in os.environ.items()
+                        if key.casefold() != "psmodulepath"}
+            _pwsh_host = subprocess.Popen(
+                [_PWSH, "-NoProfile", "-NonInteractive", "-File",
+                 str(_pwsh_host_path())],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+                errors="replace", env=host_env)
+            _pwsh_lines = queue.Queue()
+            threading.Thread(target=_drain_pwsh,
+                             args=(_pwsh_host, _pwsh_lines),
+                             daemon=True).start()
+        req = {"file": base64.b64encode(session.encode("utf-8")).decode(),
+               "args": [base64.b64encode(str(a).encode("utf-8")).decode()
+                        for a in cmd[5:]]}
+        line = base64.b64encode(
+            json.dumps(req, ensure_ascii=True).encode("utf-8")).decode()
+        try:
+            _pwsh_host.stdin.write(line + "\n")
+            _pwsh_host.stdin.flush()
+            raw = _pwsh_lines.get(timeout=timeout)
+        except (queue.Empty, BrokenPipeError, OSError):
+            _stop_pwsh_host()
+            raise flow.scope.ScopeError("session-timeout")
+        if raw is None:
+            _stop_pwsh_host()
+            raise flow.scope.ScopeError("session-timeout")
+    row = json.loads(raw)
+    return SimpleNamespace(
+        returncode=int(row.get("rc", 1)),
+        stdout=base64.b64decode(row.get("stdout") or "").decode(
+            "utf-8", errors="replace"),
+        stderr=base64.b64decode(row.get("stderr") or "").decode(
+            "utf-8", errors="replace"))
 
 
 def sha(text):
@@ -36,6 +200,26 @@ def ps_quote(value):
 
 
 def run_tool(root, *args):
+    # [WHY 2026-10-25] in-proc 호출: int return / SystemExit code가 예전 자식
+    # returncode를 대신하고 redirect_*가 capture_output을 대신한다(stdout의
+    # JSON 한 줄 계약은 동일). 자식과 같은 os.environ을 공유하므로 env 계약도
+    # 동일하다.
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+            patch.object(flow.scope, "run_ps", _run_ps):
+        try:
+            rc = flow.main(["--root", str(root), *args])
+        except SystemExit as exc:
+            code = exc.code
+            rc = code if isinstance(code, int) else (0 if code is None else 2)
+    return SimpleNamespace(returncode=rc, stdout=out.getvalue(),
+                           stderr=err.getvalue())
+
+
+def run_tool_subprocess(root, *args):
+    # [WHY 2026-10-25] 실제 CLI 진입 계약(python -B scripts/lease_conflict_autoflow.py
+    # argv 파싱·파이프 stdout 형태)만 검증하는 스모크 경로. 나머지 호출은 전부
+    # in-proc run_tool을 쓴다.
     return subprocess.run(
         [sys.executable, "-B", str(TOOL), "--root", str(root), *args],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -144,6 +328,54 @@ class LeaseConflictAutoflowTests(unittest.TestCase):
         self.assertEqual(lease["ownerTaskId"], self.owner_task)
         self.assertEqual(lease["status"], "active")
         self.assertIsNotNone(lease["ageSeconds"])
+
+    # [WHY 2026-10-25] --for-dot-compact: dot/Grok이 387KB scan JSON 대신
+    # <=10줄 요약으로 claim/conflict를 확인하는 출력 경로를 고정한다.
+    def test_scan_for_dot_compact_zero_claims(self):
+        fx = Fixture(self)  # lease를 만들지 않은 새 fixture = 활성 claim 0
+        proc = run_tool(fx.root, "scan", "--for-dot-compact")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = [l for l in proc.stdout.strip().splitlines() if l.strip()]
+        self.assertLessEqual(len(lines), 10)
+        self.assertTrue(lines[0].startswith("AWX_LEASE_COMPACT "))
+        self.assertIn("ACTIVE_CLAIMS=0", lines[1])
+        self.assertIn("CONFLICTS=0", lines[1])
+        self.assertIn("STALE=0", lines[1])
+        self.assertIn("FILES=[]", proc.stdout)
+
+    def test_scan_for_dot_compact_active_claim(self):
+        proc = run_tool(self.fx.root, "scan", "--for-dot-compact")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = proc.stdout.strip().splitlines()
+        self.assertLessEqual(len(lines), 10)
+        self.assertIn("ACTIVE_CLAIMS=1", proc.stdout)
+        self.assertIn("CONFLICTS=0", proc.stdout)
+        self.assertIn("main/java/x/llmrouteraspect.java", proc.stdout)
+        self.assertIn("L exact-model-selection live", proc.stdout)
+
+    def test_scan_for_dot_compact_conflict_lists_blocked_file(self):
+        proc = run_tool(self.fx.root, "scan", "--for-dot-compact",
+                        "--targets", "main/java/x/llmrouteraspect.java",
+                        "other.txt")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = proc.stdout.strip().splitlines()
+        self.assertLessEqual(len(lines), 10)
+        self.assertIn("CONFLICTS=1", proc.stdout)
+        self.assertIn("BLOCKED_TARGETS=1", proc.stdout)
+        self.assertIn("blocked=main/java/x/llmrouteraspect.java", proc.stdout)
+
+    def test_for_dot_compact_top_level_flag(self):
+        proc = run_tool_subprocess(self.fx.root, "--for-dot-compact", "scan")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(proc.stdout.startswith("AWX_LEASE_COMPACT "))
+        self.assertIn("ACTIVE_CLAIMS=1", proc.stdout)
+
+    def test_scan_default_output_remains_single_line_json(self):
+        proc = run_tool_subprocess(self.fx.root, "scan", "--targets", "other.txt")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len([l for l in proc.stdout.splitlines()
+                              if l.strip()]), 1)
+        self.assertEqual(last_json(proc)["action"], "scan")
 
     def test_expired_owner_with_closed_journal_is_finishing(self):
         self.fx.lease("done-task", ["done.txt"], "done-task-00000001",
@@ -373,7 +605,7 @@ class LeaseConflictAutoflowTests(unittest.TestCase):
         path, _ = self.fx.lease("fresh-expired", ["fresh.txt"],
                                 "fresh-task-000001", expired=True, proven_dead=True)
         doc = json.loads(path.read_text())
-        doc["expiresAtUtc"] = iso(NOW - timedelta(seconds=30))
+        doc["expiresAtUtc"] = iso(datetime.now(timezone.utc) - timedelta(seconds=30))
         doc["expiresAt"] = doc["expiresAtUtc"]
         path.write_text(json.dumps(doc), encoding="utf-8")
         row = last_json(run_tool(self.fx.root, "reclaim",
@@ -442,6 +674,101 @@ class LeaseConflictAutoflowTests(unittest.TestCase):
         # 미리보기는 실제로 옮기지 않는다
         self.assertTrue((self.fx.root / "__patch_drop__/source-edit-locks/"
                          "stale-preview.lock").is_dir())
+
+    def test_ensure_free_targets_clear_exit0(self):
+        proc = run_tool(self.fx.root, "ensure", "--targets", "other.txt",
+                        "--task", self.my_task)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        row = last_json(proc)
+        self.assertEqual(row["verdict"], "CLEAR")
+        self.assertEqual(row["proceed"], ["other.txt"])
+        self.assertEqual(row["blocked"], [])
+        self.assertEqual(row["rounds"], 1)
+        self.assertEqual(row["waitedSeconds"], row["waitedSeconds"])  # 존재 확인
+        self.assertEqual(row["nextAction"], "proceed")
+
+    def test_ensure_blocked_writes_request_and_exit7(self):
+        proc = run_tool(self.fx.root, "ensure", "--targets",
+                        "main/java/x/llmrouteraspect.java",
+                        "--task", self.my_task)
+        self.assertEqual(proc.returncode, 7)
+        row = last_json(proc)
+        self.assertEqual(row["verdict"], "BLOCKED")
+        self.assertEqual(row["blocked"], ["main/java/x/llmrouteraspect.java"])
+        self.assertEqual(row["nextAction"], "WAIT")
+        request = (self.fx.root / BASE / self.owner_task
+                   / "LEASE_RELEASE_REQUEST.md")
+        self.assertTrue(request.is_file())
+        # release 요청은 지문당 1회 — 두 번째 호출도 한 문서만 유지한다
+        second = run_tool(self.fx.root, "ensure", "--targets",
+                          "main/java/x/llmrouteraspect.java",
+                          "--task", self.my_task)
+        self.assertEqual(second.returncode, 7)
+        self.assertEqual(
+            request.read_text(encoding="utf-8").count("LEASE_RELEASE_REQUEST"), 1)
+
+    def test_ensure_no_request_writes_nothing(self):
+        proc = run_tool(self.fx.root, "ensure", "--no-request", "--targets",
+                        "main/java/x/llmrouteraspect.java",
+                        "--task", self.my_task)
+        self.assertEqual(proc.returncode, 7)
+        self.assertFalse((self.fx.root / BASE / self.owner_task
+                          / "LEASE_RELEASE_REQUEST.md").exists())
+
+    def test_ensure_partial_proceeds_exit0(self):
+        proc = run_tool(self.fx.root, "ensure", "--targets",
+                        "main/java/x/llmrouteraspect.java", "other.txt",
+                        "--task", self.my_task)
+        self.assertEqual(proc.returncode, 0)
+        row = last_json(proc)
+        self.assertEqual(row["verdict"], "PARTIAL")
+        self.assertEqual(row["proceed"], ["other.txt"])
+        self.assertEqual(row["blocked"], ["main/java/x/llmrouteraspect.java"])
+
+    def test_ensure_reclaims_stale_then_clear(self):
+        self.fx.lease("dead-ensure", ["stale-e.txt"], "dead-e-task-001",
+                      expired=True, proven_dead=True)
+        proc = run_tool(self.fx.root, "ensure", "--targets", "stale-e.txt",
+                        "--task", self.my_task)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        row = last_json(proc)
+        self.assertEqual(row["verdict"], "CLEAR")
+        self.assertEqual(row["proceed"], ["stale-e.txt"])
+        self.assertEqual(len(row["reclaimedStale"]), 1)
+        self.assertFalse((self.fx.root / "__patch_drop__/source-edit-locks/"
+                          "dead-ensure.lock").exists())
+
+    def test_ensure_wait_times_out_bounded(self):
+        proc = run_tool(self.fx.root, "ensure", "--wait-seconds", "2",
+                        "--poll-seconds", "1", "--targets",
+                        "main/java/x/llmrouteraspect.java",
+                        "--task", self.my_task)
+        self.assertEqual(proc.returncode, 7)
+        row = last_json(proc)
+        self.assertEqual(row["verdict"], "BLOCKED")
+        self.assertEqual(row["nextAction"], "WAITING")
+        self.assertTrue(row["waitEnabled"])
+        self.assertGreaterEqual(row["waitedSeconds"], 1.0)
+        self.assertGreaterEqual(row["rounds"], 1)
+
+    def test_ensure_wait_clears_when_owner_releases(self):
+        import threading
+        lock = (self.fx.root / "__patch_drop__"
+                / "source-edit-locks" / "exact-model-selection.lock")
+        releaser = threading.Timer(
+            1.0, lambda: shutil.rmtree(str(lock), ignore_errors=True))
+        releaser.start()
+        try:
+            proc = run_tool(self.fx.root, "ensure", "--wait-seconds", "30",
+                            "--poll-seconds", "1", "--targets",
+                            "main/java/x/llmrouteraspect.java",
+                            "--task", self.my_task)
+        finally:
+            releaser.cancel()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        row = last_json(proc)
+        self.assertEqual(row["verdict"], "CLEAR")
+        self.assertEqual(row["proceed"], ["main/java/x/llmrouteraspect.java"])
 
 
 @unittest.skipUnless(shutil.which("powershell"), "powershell not installed")

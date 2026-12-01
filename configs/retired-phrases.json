@@ -65,6 +65,15 @@
       "allow_if_line_contains": []
     },
     {
+      "id": "embed-3090-local-first",
+      "type": "regex",
+      "pattern": "(?i)(embed|임베딩)[^\\n]{0,40}(ollama[\\s_-]*first|ollama\\s*우선|로컬\\s*우선|local[\\s_-]*first|3090[\\s_-]*local)",
+      "replacement_hint": "임베딩 provider 순서는 api-primary → api-secondary → ollama-local (docs/agents-rules/DEMO1-EMBEDDING-API-FIRST.md)",
+      "since": "2026-10-11",
+      "scope_globs": ["**/*"],
+      "allow_if_line_contains": []
+    },
+    {
       "id": "source-edit-session-old-actions",
       "type": "regex",
       "pattern": "-Action\\s+(acquire|release)\\b",

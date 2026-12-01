@@ -50,8 +50,17 @@ PUSH_TIMEOUT_S = 1500
 SAFE_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
 
 PROTECTED_BRANCHES = {"main", "master"}
-DEFAULT_LOCK_WAIT_S = 3.0
-DEFAULT_LOCK_RETRIES = 10
+
+
+def _env_number(name, cast, fallback):
+    try:
+        return cast(os.environ.get(name, ""))
+    except (TypeError, ValueError):
+        return fallback
+
+
+DEFAULT_LOCK_WAIT_S = _env_number("EASY_LOCK_WAIT_S", float, 3.0)
+DEFAULT_LOCK_RETRIES = _env_number("EASY_LOCK_RETRIES", int, 30)
 DEFAULT_MAX_MB = 10.0
 WARN_BLOB_MB = 50.0
 BLOCK_BLOB_MB = 100.0
@@ -1264,7 +1273,7 @@ def main(argv=None) -> int:
         _emit(res, args.json, pretty)
     if args.cmd == "scan" and not res["ok"]:
         return EXIT_SECRET
-    if args.cmd == "verify" and not res["ok"] and res["remoteReachable"]:
+    if args.cmd == "verify" and not res["ok"]:
         return EXIT_VERIFY
     if args.cmd == "ship" and not res["ok"]:
         return EXIT_ERROR

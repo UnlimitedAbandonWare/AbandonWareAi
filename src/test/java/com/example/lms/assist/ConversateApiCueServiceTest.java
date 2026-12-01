@@ -834,15 +834,15 @@ class ConversateApiCueServiceTest {
         route("cheap",1,true);String hint="가".repeat(510);
         respond(k->"{\"text\":\""+hint+"\",\"evidenceIds\":[]}");
         var result=service().answer("어떻게 답할까요?",List.of(),List.of(),true);
-        assertEquals("API_CUE",result.reason());assertNotNull(result.card());assertEquals(hint,result.card().text());
+        assertEquals("API_CUE",result.reason());assertNotNull(result.card());var pages=result.card().detailPages();assertEquals(hint,String.join("",pages));assertEquals(pages.get(0),result.card().text());
         int chars=hint.codePointCount(0,hint.length());assertTrue(chars>=480&&chars<=540);
-        assertEquals(chars,result.stages().cue().get("hintTextChars"));assertEquals(chars,result.stages().cue().get("cardTextChars"));
+        int headChars=result.card().text().codePointCount(0,result.card().text().length());assertTrue(headChars>0&&headChars<=120);assertEquals(chars,result.stages().cue().get("hintTextChars"));assertEquals(headChars,result.stages().cue().get("cardTextChars"));
     }
     @Test void cardAcceptsExactlyTheHardCapAndRejectsOnePastIt(){
         route("cheap",1,true);String hint="가".repeat(ConversateSessionService.HINT_TEXT_MAX);
         respond(k->"{\"text\":\""+hint+"\",\"evidenceIds\":[]}");
         var result=service().answer("어떻게 답할까요?",List.of(),List.of(),true);
-        assertEquals("API_CUE",result.reason());assertNotNull(result.card());assertEquals(hint,result.card().text());
+        assertEquals("API_CUE",result.reason());assertNotNull(result.card());var capPages=result.card().detailPages();assertEquals(hint,String.join("",capPages));assertEquals(capPages.get(0),result.card().text());assertTrue(capPages.get(0).codePointCount(0,capPages.get(0).length())<=120);
         reset(router);respond(k->"{\"text\":\""+"가".repeat(ConversateSessionService.HINT_TEXT_MAX+1)+"\",\"evidenceIds\":[]}");
         var over=service().answer("어떻게 답할까요?",List.of(),List.of(),true);
         assertEquals("GENERATION_INVALID_OUTPUT",over.reason());assertNull(over.card());

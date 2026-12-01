@@ -61,16 +61,19 @@ This is a public pricing description, not this account's current balance.
   `docs/codex/BRAVE_FREE_TO_BASE_ROUTING_DIRECTIVE.md`. This is an application
   policy, not Brave's official plan classification.
 
-## Local quota vs official credits (reviewed 2026-10-01)
+## Local quota vs official credits (reviewed 2026-10-01, corrected 2026-10-18 15:2x KST)
 
-- `main/java/com/example/lms/service/web/BraveSearchProperties.java:12`의
-  `monthlyQuota` 기본값은 `2000`이다(`gpt-search.brave.monthly-quota`).
-- 공식 무료 크레딧은 **월 $5 = 1,000 쿼리**(`$5 / 1,000 requests`)이므로 기본값과
-  1,000회 불일치가 있다. 1,001~2,000 구간에서 `BRAVE_API_KEY_FREE`가 실제로는
-  소진된 뒤 `BRAVE_API_KEY` base lane(유료)으로 자동 전환될 수 있다.
-- 코드 기본값 조정 전까지 권장 설정: `gpt-search.brave.monthly-quota: 1000`
-  (환경변수 `GPT_SEARCH_BRAVE_MONTHLYQUOTA` 계열 relaxed binding).
-  기본값 1000 조정은 Codex 인계 항목(`data/agent-handoff/zero-cost-audit/FOR_CODEX.md`).
+- **Provider limit (공식, 공개 가격표 기준):** Free lane 월 $5 무료 크레딧 = 약 **1,000 requests**
+  (`$5 / 1,000 requests`). 이 계정의 실제 잔액이 아니라 공개 가격 설명이다.
+- **Configured cap (런타임 정본):** `gpt-search.brave.monthly-quota` = **950**
+  — `main/resources/application.yml:392`, `main/resources/application-llm.yaml:286`
+  (`${GPT_SEARCH_BRAVE_MONTHLY_QUOTA:950}`). 공식 1,000회 아래 50회 안전 여유를 둔 로컬 cap으로,
+  free 사용량이 950에 닿으면 같은 Brave base lane(`BRAVE_API_KEY`, 유료)으로 승격한다.
+  숫자 정본 표: `docs/volatile-knobs.md:45`.
+- `main/java/com/example/lms/service/web/BraveSearchProperties.java:12`의 `@DefaultValue("2000")`는
+  yml이 키를 항상 바인딩하므로 도달하지 않는 폴백이다. **현재값으로 2000을 인용하지 않는다.**
+  (폴백 기본값 정리 여부는 코드 소유자 판단, 런타임 동작에는 영향 없음.)
+- 예전 문구 "기본값 2000 / 권장 1000"(2026-10-01)은 yml 950 적용 전 기록이다.
 
 ## Credential env names
 

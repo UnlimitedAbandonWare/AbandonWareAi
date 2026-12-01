@@ -1,9 +1,7 @@
 ---
 name: demo1-rtx3090-health-watch
-description: >-
-  Use when the user mentions RTX 3090 / GPU / fan noise / driver resets on
-  DESKTOP-M5NOV6K, or a watch alert exists - read latest/alert JSON and report
-  hypotheses only
+description: "Use for RTX 3090/GPU/fan/driver mentions on DESKTOP-M5NOV6K · 3090 감시"
+# Use for RTX 3090/GPU/fan/driver mentions on DESKTOP-M5NOV6K.
 ---
 
 # demo1-rtx3090-health-watch

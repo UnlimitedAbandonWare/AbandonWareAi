@@ -84,9 +84,9 @@ class OutboxDiagnosticsControllerSecurityTest {
     void anonymousCannotReadOutboxDiagnostics() {
         assertAll(
                 () -> mvc.perform(get("/api/nova/outbox/stats"))
-                        .andExpect(status().is3xxRedirection()),
+                        .andExpect(status().isForbidden()),
                 () -> mvc.perform(get("/api/nova/outbox/peek").param("limit", "1"))
-                        .andExpect(status().is3xxRedirection()));
+                        .andExpect(status().isForbidden()));
     }
 
     @Test

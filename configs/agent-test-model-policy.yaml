@@ -38,19 +38,19 @@ apiPrefixes: ["chatgpt-oauth:", "llmrouter."]
 # OpenAI rate-card rows in data/agent-handoff/devin-test-model-api-policy-e575d169/OFFICIAL.md)
 purposes:
   quality:                          # RAG accuracy / evidence / final PASS judgement
-    prefer: ["chatgpt-oauth:gpt-6-astra", "chatgpt-oauth:gpt-5.6-sol", "chatgpt-oauth:gpt-5.5"]
+    prefer: ["chatgpt-oauth:gpt-6-astra", "chatgpt-oauth:gpt-5.6-sol", "chatgpt-oauth:gpt-5.5", "llmrouter.gemini-pro", "llmrouter.api3"]
   regression:                       # repeat runs, post-fix rechecks, multi-send
-    prefer: ["chatgpt-oauth:gpt-5.6-terra", "chatgpt-oauth:gpt-5.6-luna", "chatgpt-oauth:gpt-5.5"]
+    prefer: ["chatgpt-oauth:gpt-5.6-terra", "chatgpt-oauth:gpt-5.6-luna", "chatgpt-oauth:gpt-5.5", "llmrouter.api3", "llmrouter.gemini-cue"]
   smoke:                            # screen/send works at all
-    prefer: ["chatgpt-oauth:gpt-5.6-luna", "chatgpt-oauth:gpt-5.6-terra"]
+    prefer: ["chatgpt-oauth:gpt-5.6-luna", "chatgpt-oauth:gpt-5.6-terra", "llmrouter.api3", "llmrouter.gemini-cue"]
   cross_provider:                   # does another provider work
     prefer: ["llmrouter.api3"]
   local_fallback:                   # explicit "test the local path itself" only
     prefer: ["gemma4:26b", "qwen3.5:9b"]
   practice_chat:                    # free practice: light talk, tone/flow feel (correction 20261002)
-    prefer: ["chatgpt-oauth:gpt-5.6-luna", "chatgpt-oauth:gpt-5.6-terra"]
+    prefer: ["chatgpt-oauth:gpt-5.6-luna", "chatgpt-oauth:gpt-5.6-terra", "llmrouter.api3", "llmrouter.gemini-cue"]
   practice_reasoning:               # free practice: long reasoning, code/analysis questions
-    prefer: ["chatgpt-oauth:gpt-5.6-sol", "chatgpt-oauth:gpt-6-astra"]
+    prefer: ["chatgpt-oauth:gpt-5.6-sol", "chatgpt-oauth:gpt-6-astra", "llmrouter.gemini-pro", "llmrouter.api3"]
   practice_compare:                 # same prompt on two models; explicit purpose only, never auto
     prefer: ["chatgpt-oauth:gpt-5.6-sol", "llmrouter.api3"]
 

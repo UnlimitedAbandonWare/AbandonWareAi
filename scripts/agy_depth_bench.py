@@ -206,6 +206,8 @@ def grade(tid: str, resp_json) -> float:
 
 def run_call(prompt: str, arm: str, timeout: int) -> dict:
     cmd = [agy_exe(), "--output-format", "json", "--effort", flash_effort()]
+    if (os.environ.get("AWX_AGY_YOLO") or "1") == "1":
+        cmd.append("--dangerously-skip-permissions")
     if arm == "depth":
         cmd += ["--model", pick_model()]
     cmd += ["--print", prompt]

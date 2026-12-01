@@ -5,6 +5,7 @@ import org.springframework.stereotype.Component;
 
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * EmbeddingFingerprint provides a stable identifier for the currently
@@ -126,9 +127,47 @@ public class EmbeddingFingerprint {
         return Objects.equals(fingerprint(), fpValue.trim());
     }
 
+    /**
+     * Stored {@link #META_EMB_FP} values accepted on read. The plain
+     * fingerprint accepts only itself; {@link EffectiveEmbeddingFingerprint}
+     * widens this set while the API lane serves, so segments stamped with the
+     * configured local fingerprint during the lane-on/static-stamp window
+     * (provider differs, same dimension + normalization) still hit.
+     */
+    public Set<String> acceptedFingerprints() {
+        return Set.of(fingerprint());
+    }
+
+    /** Read-path acceptance against {@link #acceptedFingerprints()}. */
+    public boolean acceptsStored(String fpValue) {
+        return fpValue != null && acceptedFingerprints().contains(fpValue.trim());
+    }
+
     private static String norm(String s) {
         if (s == null)
             return "";
         return s.trim().toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * Non-managed snapshot fingerprint for the model the query-embed API lane
+     * actually serves. Normalization and filter policy (enabled / allowLegacy /
+     * bypassIfMetadataMissing) are inherited from the configured local
+     * fingerprint so the same {@link #fingerprint()} suffix rule applies.
+     */
+    public static EmbeddingFingerprint laneView(String provider, String model, int dimensions,
+            EmbeddingFingerprint policyTemplate) {
+        EmbeddingFingerprint f = new EmbeddingFingerprint();
+        f.provider = provider;
+        f.legacyProvider = "";
+        f.model = model;
+        f.dimensions = dimensions;
+        if (policyTemplate != null) {
+            f.normalization = policyTemplate.normalization;
+            f.enabled = policyTemplate.enabled;
+            f.allowLegacy = policyTemplate.allowLegacy;
+            f.bypassIfMetadataMissing = policyTemplate.bypassIfMetadataMissing;
+        }
+        return f;
     }
 }

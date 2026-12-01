@@ -6,15 +6,18 @@ const html=fs.readFileSync('main/resources/static/assets/display/meta/index.html
 const flush=()=>new Promise(setImmediate);
 const previewKey='awx.display.lensPreview.live',grantKey='awx.display.lens.live';
 function previewStorage(){const data=new Map();return {data,getItem:k=>data.get(k)||null,setItem:(k,v)=>data.set(k,v),removeItem:k=>data.delete(k)};}
+function domElement(tag){return {tagName:String(tag).toUpperCase(),id:'',type:'',className:'',textContent:'',value:'',hidden:false,checked:false,disabled:false,open:false,scrollTop:0,clientHeight:0,style:{},dataset:{},children:[],files:[],
+ classList:{toggle(){}},append(...k){this.children.push(...k);},appendChild(k){this.children.push(k);return k;},prepend(...k){this.children.unshift(...k);},replaceChildren(...k){this.children.splice(0,this.children.length,...k);},remove(){},add(k){this.children.push(k);},
+ setAttribute(k,v){this[k]=v;},removeAttribute(k){delete this[k];},focus(){},click(){this.onclick?.();},scrollIntoView(){},querySelector(s){const t=String(s).toUpperCase();return this.children.find(c=>c.tagName===t)||null;},querySelectorAll(s){const t=String(s).toUpperCase();return this.children.filter(c=>c.tagName===t);},getClientRects:()=>[1],addEventListener(e,fn){this[e]=fn;}};}
 function previewPage(storage){
  const nodes=new Map(),calls=[],status={textContent:''};let client,observe;
- const get=id=>{if(!nodes.has(id))nodes.set(id,{value:'',textContent:'',hidden:false,style:{},src:'about:blank',open:false,clientWidth:320,files:[],
-  classList:{toggle(){}},setAttribute(){},removeAttribute(k){delete this[k];},focus(){},add(){},replaceChildren(){},getClientRects:()=>[],addEventListener(e,fn){this[e]=fn;}});return nodes.get(id);};
+ const get=id=>{if(!nodes.has(id))nodes.set(id,{value:'',textContent:'',hidden:false,style:{},src:'about:blank',open:false,clientWidth:320,files:[],dataset:{},children:[],
+  classList:{toggle(){}},append(...k){this.children.push(...k);},setAttribute(){},removeAttribute(k){delete this[k];},focus(){},add(){},replaceChildren(){},getClientRects:()=>[],addEventListener(e,fn){this[e]=fn;}});return nodes.get(id);};
  get('lens-preview-frame').contentDocument={getElementById:id=>id==='status'?status:null};
  const host={DisplayCore:{},DisplayConversate:{createClient(options){client=createClient({...options,storage,uuid:()=>id,setTimer:()=>1,clearTimer(){},
   fetchImpl:async(url,options)=>{calls.push(url.split('/').slice(4).join('/'));return {ok:true,status:200,headers:{get:()=>null},json:async()=>view()};}});return client;}},
   DisplayVoice:{createCapture:()=>({state:{},isActive:()=>false,stop(){}})},location:{href:'https://example.test/assets/display/index.html',search:''},addEventListener(){}};
- const context={window:host,location:host.location,document:{body:{hasAttribute:()=>false},getElementById:get,addEventListener(){},visibilityState:'visible'},navigator:{},localStorage:storage,
+ const context={window:host,location:host.location,document:{body:{hasAttribute:()=>false},getElementById:get,createElement:domElement,querySelectorAll:()=>[],addEventListener(){},visibilityState:'visible'},navigator:{},localStorage:storage,
   URL,URLSearchParams,crypto:{randomUUID:()=>id},setTimeout:()=>1,clearTimeout(){},requestAnimationFrame:fn=>fn(),
   MutationObserver:class{constructor(fn){observe=fn;}observe(){}disconnect(){observe=null;}}};
  vm.runInNewContext(fs.readFileSync('main/resources/static/assets/display/app.js','utf8'),context);
@@ -88,6 +91,84 @@ test('pending lens request has bounded timeout and cannot overlap a second poll'
  assert.equal(signal.aborted,true);assert.equal(f.receiver.state.errorCode,'timeout');assert.equal(f.timers.size,1);f.receiver.dispose();assert.equal(f.timers.size,0);
 });
 const id='12345678-1234-4234-8234-123456789abc';
+
+test('token lens resumes immediately after 10 or 20 minute pause and rejects retired read completions',async()=>{
+ for(const minutes of [10,20])for(const retiredOutcome of ['success','404','network']){
+  let now=1000;const requests=[];
+  const response=(body,status=200)=>({ok:status===200,status,json:async()=>body});
+  const f=lensFixture({now:()=>now,fetchImpl:(url,options)=>new Promise((resolve,reject)=>requests.push({url,options,at:now,resolve,reject}))});
+  try{
+   f.receiver.start();assert.equal(requests.length,1);
+   const retired=requests[0];f.receiver.pause();assert.equal(retired.options.signal.aborted,true);
+   now+=minutes*60*1000;f.receiver.start();
+   assert.equal(requests.length,2,'Resume must issue a new READ synchronously, before the old finally runs');
+   const fresh=requests[1];assert.equal(fresh.at-retired.at,minutes*60*1000);
+   void f.receiver.poll();assert.equal(requests.length,2,'One current-generation READ at a time');
+   await flush();
+   assert.equal([...f.timers.values()].filter(timer=>timer.ms===1000).length,0,'Retired finally must not schedule a current-generation retry while the fresh READ is pending');
+   fresh.resolve(response({conversation:'fresh voice '+minutes,hint:'',conversationExpiresAt:now+50000}));await flush();
+   assert.equal([...f.timers.values()].filter(timer=>timer.ms===1000).length,1,'Only the completed current-generation READ may schedule its next poll');
+   assert.equal(f.receiver.state.connection,'CONNECTED');assert.equal(f.receiver.state.conversation,'fresh voice '+minutes);
+   const timersBefore=[...f.timers].map(([key,value])=>({key,ms:value.ms}));
+   if(retiredOutcome==='network')retired.reject(Error('retired network failure'));
+   else retired.resolve(response({conversation:'retired caption',hint:''},retiredOutcome==='404'?404:200));
+   await flush();
+   assert.equal(f.receiver.state.connection,'CONNECTED');assert.equal(f.receiver.state.errorCode,'');
+   assert.equal(f.receiver.state.action,'');assert.equal(f.receiver.state.conversation,'fresh voice '+minutes);
+   assert.equal(requests.length,2);
+   assert.deepEqual([...f.timers].map(([key,value])=>({key,ms:value.ms})),timersBefore,'Retired completion must not add a retry or replace current timers');
+   for(const request of requests){
+    assert.equal(request.url,'/api/assist/display/lens/text');
+    assert.deepEqual(Object.keys(JSON.parse(request.options.body)),['token']);
+   }
+  }finally{
+   f.receiver.dispose();for(const request of requests)request.resolve(response({conversation:'',hint:''}));await flush();
+   assert.equal(f.timers.size,0);
+  }
+ }
+});
+
+test('retired read finally cannot clear the current cancellation handle across repeated pause and resume',async()=>{
+ let now=1000;const requests=[];
+ const response=conversation=>({ok:true,status:200,json:async()=>({conversation,hint:'',conversationExpiresAt:now+50000})});
+ const f=lensFixture({now:()=>now,fetchImpl:(url,options)=>new Promise(resolve=>requests.push({url,options,resolve}))});
+ try{
+  f.receiver.start();const first=requests[0];f.receiver.pause();now+=20*60*1000;f.receiver.start();
+  assert.equal(requests.length,2);const second=requests[1];
+  await flush();assert.equal(second.options.signal.aborted,false);
+  first.resolve(response('retired first'));await flush();
+  f.receiver.pause();
+  assert.equal(second.options.signal.aborted,true,'Old read cleanup must not erase the new cancelRequest');
+  now+=10*60*1000;f.receiver.start();assert.equal(requests.length,3);const current=requests[2];
+  void f.receiver.poll();assert.equal(requests.length,3);
+  await flush();current.resolve(response('current voice'));await flush();
+  const timersBefore=[...f.timers].map(([key,value])=>({key,ms:value.ms}));
+  second.resolve(response('retired second'));await flush();
+  assert.equal(f.receiver.state.connection,'CONNECTED');assert.equal(f.receiver.state.conversation,'current voice');
+  assert.deepEqual([...f.timers].map(([key,value])=>({key,ms:value.ms})),timersBefore);
+  assert.ok(requests.every(request=>request.url==='/api/assist/display/lens/text'));
+  assert.ok(requests.every(request=>Object.keys(JSON.parse(request.options.body)).join()==='token'));
+ }finally{
+  f.receiver.dispose();for(const request of requests)request.resolve(response(''));await flush();assert.equal(f.timers.size,0);
+ }
+});
+
+test('terminal denial and dispose cannot restart the token READ or create audio, producer or ACK traffic',async()=>{
+ for(const status of [403,404]){
+  const f=lensFixture();
+  try{
+   f.set({},status);f.receiver.start();await flush();assert.equal(f.calls.length,1);
+   assert.equal(f.receiver.state.connection,'DISCONNECTED');
+   f.receiver.start();await f.poll();assert.equal(f.calls.length,1);assert.equal(f.timers.size,0);
+   f.receiver.dispose();f.receiver.start();await f.poll();assert.equal(f.calls.length,1);
+   assert.ok(f.calls.every(call=>call.url==='/api/assist/display/lens/text'));
+   assert.ok(f.calls.every(call=>Object.keys(call.body).join()==='token'));
+  }finally{f.receiver.dispose();}
+ }
+ const f=lensFixture();
+ f.receiver.dispose();f.receiver.start();await f.poll();
+ assert.equal(f.calls.length,0);assert.equal(f.timers.size,0);
+});
 const view=extra=>({assistId:id,epoch:1,version:1,ready:true,role:'STANDALONE',hintsEnabled:true,captionTtlMs:100000,cardTtlMs:100000,...extra});
 function clientFixture(storage,handler){
  const calls=[],timers=new Map();let n=0;
@@ -104,7 +185,7 @@ test('Fold reuses its saved grant across reload and only replaces a rejected gra
  expired=true;assert.notEqual((await next.c.lensLink()).token,a.token);assert.equal(issued,2);next.c.dispose();
 });
 test('temporary validation failure preserves saved grant without silently rotating it',async()=>{
- const saved={token:'a'.repeat(64),expiresAt:Date.now()+43200000};let writes=0;
+ const saved={assistId:id,token:'a'.repeat(64),expiresAt:Date.now()+43200000};let writes=0;
  const f=clientFixture({getItem:()=>JSON.stringify(saved),setItem:()=>writes++},async route=>route==='lens/text'?[{},503]:[view()]);
  f.c.start();await flush();await assert.rejects(f.c.lensLink());assert.equal(writes,0);assert.equal(f.calls.includes('lens/link'),false);f.c.dispose();
 });
@@ -137,7 +218,7 @@ test('lost initial start retries an untouched session normally and preserves rea
 });
 
 test('expired cached link renews by producer connection without adopting its read token',async()=>{
- const saved={token:'a'.repeat(64),expiresAt:Date.now()-1000,sticky:true};let sent,stored;
+ const saved={assistId:id,token:'a'.repeat(64),expiresAt:Date.now()-1000,sticky:true};let sent,stored;
  const f=clientFixture({getItem:()=>JSON.stringify(saved),setItem:(_k,v)=>stored=JSON.parse(v)},async(route,body)=>{
   if(route==='lens/link'){sent=body;return[{token:'b'.repeat(64),expiresAt:Date.now()+2592000000,sticky:true}];}return[view()];
  });
@@ -157,13 +238,13 @@ function standalonePage(storage){
  const nodes=new Map();let client,captureOptions;
  const voice={state:{phase:'OFF',errorCode:null,errorStage:null,permission:'not_requested',events:[],level:0,frames:0,bytes:0},
   isActive(){return this.state.phase==='LISTENING';},start:async()=>true,async stop(){this.state.phase='OFF';},async finish(){},async resume(){return true;},async reconnect(){return false;},async deviceChanged(){return false;}};
- const get=id=>{if(!nodes.has(id))nodes.set(id,{value:'',textContent:'',hidden:false,style:{setProperty(){}},checked:false,open:false,files:[],
-  classList:{toggle(){}},setAttribute(){},removeAttribute(){},focus(){},add(){},replaceChildren(){},getClientRects:()=>[1],addEventListener(e,fn){this[e]=fn;}});return nodes.get(id);};
+ const get=id=>{if(!nodes.has(id))nodes.set(id,{value:'',textContent:'',hidden:false,style:{setProperty(){}},checked:false,open:false,files:[],dataset:{},children:[],
+  classList:{toggle(){}},append(...k){this.children.push(...k);},setAttribute(){},removeAttribute(){},focus(){},add(){},replaceChildren(){},getClientRects:()=>[1],addEventListener(e,fn){this[e]=fn;}});return nodes.get(id);};
  const host={DisplayCore:{},DisplayConversate:{createClient(options){client=createClient({...options,storage,uuid:()=>id,setTimer:()=>1,clearTimer(){},
    fetchImpl:async()=>({ok:true,status:200,headers:{get:()=>null},json:async()=>view({audioAvailable:true,audioState:'OFF',testStatus:{relay:{eventOwner:'THIS DEVICE',enabled:true,segmentSeconds:0}}})})});return client;}},
-  DisplayVoice:{createCapture(options){captureOptions=options;return voice;}},location:{href:'https://example.test/assets/display/index.html',search:''},addEventListener(){}};
+  DisplayVoice:{createCapture(options){captureOptions=options;return voice;}},location:{href:'https://example.test/assets/display/index.html',search:'?clientRole=test&channel=live'},addEventListener(){}};
  vm.runInNewContext(fs.readFileSync('main/resources/static/assets/display/app.js','utf8'),
-  {window:host,location:host.location,document:{body:{hasAttribute:()=>true},getElementById:get,addEventListener(){},visibilityState:'visible',activeElement:null},
+  {window:host,location:host.location,document:{body:{hasAttribute:()=>true},getElementById:get,createElement:domElement,querySelectorAll:()=>[],addEventListener(){},visibilityState:'visible',activeElement:null},
    navigator:{},localStorage:storage,Option:class{constructor(text,value){this.text=text;this.value=value;}},URL,URLSearchParams,crypto:{randomUUID:()=>id},
    setTimeout:()=>1,clearTimeout(){},requestAnimationFrame:fn=>fn(),MutationObserver:class{observe(){}disconnect(){}}});
  return {get,client,voice,captureOptions,dispose(){client.dispose();}};

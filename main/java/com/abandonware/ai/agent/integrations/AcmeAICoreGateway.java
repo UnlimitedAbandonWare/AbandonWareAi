@@ -219,7 +219,12 @@ public class AcmeAICoreGateway implements WebSearchGateway {
 
     private static String eligibleProviderId(WebSearchProvider provider) {
         try { return provider == null ? "" : provider.id(); }
-        catch (RuntimeException unavailable) { return ""; }
+        catch (RuntimeException unavailable) {
+            LOG.log(System.Logger.Level.DEBUG,
+                    "[AWX][agent][acme-gateway] diagnostics skipped stage=eligible_provider_id errorType={0}",
+                    unavailable.getClass().getSimpleName());
+            return "";
+        }
     }
 
     private static boolean credentialEligible(ProviderCredentialResolver resolver, String id) {
@@ -227,6 +232,9 @@ public class AcmeAICoreGateway implements WebSearchGateway {
         try {
             return resolver.resolve(ProviderCredentialResolver.Provider.valueOf(id.toUpperCase(Locale.ROOT))).enabled();
         } catch (IllegalArgumentException unknown) {
+            LOG.log(System.Logger.Level.DEBUG,
+                    "[AWX][agent][acme-gateway] diagnostics skipped stage=credential_eligible errorType={0}",
+                    unknown.getClass().getSimpleName());
             return false;
         }
     }

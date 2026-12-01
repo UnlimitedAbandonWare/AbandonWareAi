@@ -1,6 +1,6 @@
 ---
 name: scoped-blocker-recovery
-description: Use when repeated HOLD/no_progress, index.lock, or partial GPU blocks demo-1 work
+description: "Use when repeated HOLD/no_progress, index.lock, or partial GPU blocks demo-1 work · 막힘 복구"
 ---
 
 # Scoped Blocker Recovery

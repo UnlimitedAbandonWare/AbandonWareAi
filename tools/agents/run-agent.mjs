@@ -4,8 +4,9 @@
 // - Plain Node, zero external deps.
 // - Prompt always comes from a file (avoids CMD quoting issues).
 // - Default mode is read-only "plan"; accept-edits only when explicitly passed.
-// - --dangerously-skip-permissions / bypass flags are NEVER attached unless
-//   AWX_AGY_YOLO=1 (a warning line is written to stderr.log when they are).
+// - --dangerously-skip-permissions / bypass flags: attached for agy by DEFAULT
+//   (AWX_AGY_YOLO=0 opts out); for grok/codex only when AWX_AGY_YOLO=1
+//   (a warning line is written to stderr.log when they are).
 // - No secret values are ever logged: only env var NAMES (set/unset) are recorded.
 // Usage:
 //   node run-agent.mjs --cli agy --role review --prompt-file prompt.md
@@ -157,7 +158,11 @@ function main() {
   const exe = resolveCli(cli);
   if (!exe) fail(`${cli} executable not found (env ${def.envExe}, PATH, or known install path)`, 3);
 
-  const yolo = process.env.AWX_AGY_YOLO === '1';
+  // agy: auto-approve is the default posture (R32 2026-10-12) — AWX_AGY_YOLO=0
+  // opts out for one run. grok/codex lanes keep the explicit =1 opt-in.
+  const yolo = cli === 'agy'
+    ? (process.env.AWX_AGY_YOLO || '1') === '1'
+    : process.env.AWX_AGY_YOLO === '1';
   const timeoutMs = parseTimeoutMs(v.timeout);
   const schema = v.schema
     ? (fs.existsSync(v.schema) ? { file: path.resolve(v.schema) } : { inline: v.schema })

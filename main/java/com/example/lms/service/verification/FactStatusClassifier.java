@@ -1,5 +1,6 @@
 package com.example.lms.service.verification;
 
+import ai.abandonware.nova.orch.aop.LlmRouterAspect;
 import ai.abandonware.nova.orch.llm.ExpectedFailureChatModel;
 import com.abandonware.ai.addons.budget.TimeBudget;
 import com.abandonware.ai.addons.budget.TimeBudgetContext;
@@ -10,7 +11,9 @@ import com.example.lms.search.TraceStore;
 import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.data.message.UserMessage;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import java.time.Duration;
 import java.util.Arrays;
@@ -35,6 +38,18 @@ public class FactStatusClassifier {
 
     /** ChatModel은 선택적으로 주입됩니다. 없으면 휴리스틱 분류만 동작합니다. */
     private final ObjectProvider<ChatModel> chatModelProvider;
+
+    /** Optional API-first lane for the bounded status-judge aux call; the local judgeChatModel remains the fallback. */
+    @Autowired(required = false)
+    private LlmRouterAspect llmRouterAspect;
+    @Value("${nova.orch.fact-status.api-first.enabled:true}")
+    private boolean factStatusApiFirstEnabled = true;
+    @Value("${nova.orch.fact-status.api-first.route:api3}")
+    private String factStatusApiRoute = "api3";
+    @Value("${nova.orch.fact-status.api-first.timeout-ms:2500}")
+    private int factStatusApiTimeoutMs = 2500;
+    @Value("${nova.orch.fact-status.api-first.max-tokens:512}")
+    private int factStatusApiMaxTokens = 512;
 
     public FactStatusClassifier(@Qualifier("judgeChatModel") ObjectProvider<ChatModel> chatModelProvider) {
         this.chatModelProvider = chatModelProvider;
@@ -77,17 +92,12 @@ public class FactStatusClassifier {
 
         // 2. LLM 사용이 가능하면, 정밀 분류를 시도합니다.
         ChatModel llm = chatModelProvider == null ? null : chatModelProvider.getIfAvailable();
-        if (llm == null || llm instanceof ExpectedFailureChatModel) {
-            traceJudgeFailSoft("judge_model_unavailable");
-            observation.skipped("judge_model_unavailable");
-            observation.finish("heuristic", false, "judge_model_unavailable");
-            return heuristicStatus;
-        }
-        if (llm != null && isNotBlank(context) && context.length() >= 80 && isNotBlank(model)) {
+        if (isNotBlank(context) && context.length() >= 80 && isNotBlank(model)) {
             try {
                 String factStatusClassificationPrompt = String.format(CLASSIFICATION_TEMPLATE, toNn(question), toNn(context), toNn(draft));
                 String rawResponse = callChatModel(llm, factStatusClassificationPrompt, observation);
                 if (isBlank(rawResponse)) {
+                    traceJudgeFailSoft("judge_empty_response");
                     return heuristicStatus;
                 }
                 FactVerificationStatus llmStatus = parseLabel(rawResponse);
@@ -148,14 +158,14 @@ public class FactStatusClassifier {
      * LLM의 텍스트 응답을 FactVerificationStatus enum으로 파싱합니다.
      */
     private FactVerificationStatus parseLabel(String rawResponse) {
-        if (isBlank(rawResponse)) return FactVerificationStatus.INSUFFICIENT;
+        if (rawResponse == null) return FactVerificationStatus.UNKNOWN;
 
-        String upperResponse = rawResponse.trim().toUpperCase();
-        if (upperResponse.startsWith("PASS")) return FactVerificationStatus.PASS;
-        if (upperResponse.startsWith("CORRECTED")) return FactVerificationStatus.CORRECTED;
-        if (upperResponse.startsWith("INSUFFICIENT")) return FactVerificationStatus.INSUFFICIENT;
-
-        return FactVerificationStatus.UNKNOWN;
+        return switch (rawResponse.strip()) {
+            case "PASS" -> FactVerificationStatus.PASS;
+            case "CORRECTED" -> FactVerificationStatus.CORRECTED;
+            case "INSUFFICIENT" -> FactVerificationStatus.INSUFFICIENT;
+            default -> FactVerificationStatus.UNKNOWN;
+        };
     }
     // 클래스 내부 private helpers 근처에 추가
     private boolean isBlank(String s) {
@@ -178,7 +188,7 @@ public class FactStatusClassifier {
      */
     private String callChatModel(ChatModel llm, String factStatusClassificationPrompt, JudgeCallObservation observation) {
         com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
-        if (llm == null || factStatusClassificationPrompt == null) return "";
+        if (factStatusClassificationPrompt == null) return "";
         try {
             TimeBudget requestBudget = TimeBudgetContext.get();
             if (requestBudget != null && requestBudget.expired()) {
@@ -188,27 +198,61 @@ public class FactStatusClassifier {
                 return "";
             }
             var userMessage = UserMessage.from(factStatusClassificationPrompt);
-            dev.langchain4j.model.chat.response.ChatResponse response;
-            if (requestBudget == null) {
-                try (var judgeBinding = observation.bind()) {
-                    observation.invocationStarted();
-                    response = llm.chat(userMessage);
+            dev.langchain4j.model.chat.response.ChatResponse response = null;
+            if (factStatusApiFirstEnabled && llmRouterAspect != null) {
+                long apiWaitMs = factStatusApiTimeoutMs;
+                if (requestBudget != null) {
+                    apiWaitMs = Math.min(apiWaitMs, Math.max(1L, requestBudget.remainingMillis()));
                 }
-                observation.responseReceived(response);
-            } else {
-                long remainingMs = requestBudget.remainingMillis();
-                if (remainingMs <= 0L) {
-                    traceJudgeFailSoft("request_budget_exhausted");
-                observation.skipped("request_budget_exhausted");
-                observation.finish("heuristic", false, "request_budget_exhausted");
+                try {
+                    response = llmRouterAspect
+                            .apiAttempt(factStatusApiRoute, (int) apiWaitMs, factStatusApiMaxTokens)
+                            .chat(List.of(userMessage));
+                    observation.responseReceived(response);
+                    try {
+                        TraceStore.put("factStatusClassifier.apiLane.used", Boolean.TRUE);
+                    } catch (RuntimeException traceFailure) {
+                        log.debug("[FactStatusClassifier] fail-soft stage={}", "apiLane.trace");
+                    }
+                } catch (RuntimeException apiFailure) {
+                    TimedChatModelCaller.rethrowIfCancelledOrTerminal(apiFailure);
+                    try {
+                        TraceStore.put("factStatusClassifier.apiLane.failed", Boolean.TRUE);
+                        TraceStore.put("factStatusClassifier.apiLane.failed.reason",
+                                SafeRedactor.traceLabelOrFallback(apiFailure.getMessage(), "unknown"));
+                    } catch (RuntimeException traceFailure) {
+                        log.debug("[FactStatusClassifier] fail-soft stage={}", "apiLane.trace");
+                    }
+                }
+            }
+            if (response == null) {
+                if (llm == null || llm instanceof ExpectedFailureChatModel) {
+                    traceJudgeFailSoft("judge_model_unavailable");
+                    observation.skipped("judge_model_unavailable");
+                    observation.finish("heuristic", false, "judge_model_unavailable");
                     return "";
                 }
-                response = TimedChatModelCaller.chatResponse(
-                        llm,
-                        List.of(userMessage),
-                        Duration.ofMillis(remainingMs),
-                        "fact_status_classifier_judge",
-                        llm.getClass().getName(), observation);
+                if (requestBudget == null) {
+                    try (var judgeBinding = observation.bind()) {
+                        observation.invocationStarted();
+                        response = llm.chat(userMessage);
+                    }
+                    observation.responseReceived(response);
+                } else {
+                    long remainingMs = requestBudget.remainingMillis();
+                    if (remainingMs <= 0L) {
+                        traceJudgeFailSoft("request_budget_exhausted");
+                    observation.skipped("request_budget_exhausted");
+                    observation.finish("heuristic", false, "request_budget_exhausted");
+                        return "";
+                    }
+                    response = TimedChatModelCaller.chatResponse(
+                            llm,
+                            List.of(userMessage),
+                            Duration.ofMillis(remainingMs),
+                            "fact_status_classifier_judge",
+                            llm.getClass().getName(), observation);
+                }
             }
             com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
             var ai = response == null ? null : response.aiMessage();

@@ -1,0 +1,155 @@
+{
+  "runId": "ce95af7b-594f-4aaf-9fe9-e65d9a2fd7b6",
+  "scope": "verification",
+  "startedAt": "2026-10-15T02:23:51.446772+00:00",
+  "status": "passed",
+  "executable": "python",
+  "argumentCount": 2,
+  "cwd": "C:\\AbandonWare\\demo-1\\demo-1\\src",
+  "commandArgv": [
+    "python",
+    "-B",
+    "tools/nova-served-build-audit-20261015/collect.py"
+  ],
+  "commandSha256": "8949085bb6981e0006286d34fc764c314b6f8662c4833809aeb9c37bf68d2d86",
+  "sourceIdentity": [
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\tools\\nova-served-build-audit-20261015\\collect.py",
+      "kind": "file",
+      "sha256": "20212da03da4fe370821938383e61d374bea5f7258e444121a19533d456a59ee",
+      "bytes": 6212
+    },
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\runtime_source_receipt.py",
+      "kind": "file",
+      "sha256": "ec1a6e520671ed0e1419542eb1adb6695c03521b9e2355162f8d52a05978ce38",
+      "bytes": 21258
+    },
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\runtime_launcher_classify.py",
+      "kind": "file",
+      "sha256": "8e3eadbf0894a2eeb9158a6f65a2cd8a26a4282cc907c495471c88456479fc43",
+      "bytes": 9222
+    },
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\main\\resources\\static\\assets\\display\\meta\\receiver.js",
+      "kind": "file",
+      "sha256": "6998550410f3665df46a55a7d7b79d61ca5356589ede433a554e8f3f98b7df85",
+      "bytes": 44690
+    },
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\main\\resources\\static\\assets\\display\\app.js",
+      "kind": "file",
+      "sha256": "d342a8f1aa37d65b9e4e798f18562a969c160b340ba9cfad698f2d409ff8da70",
+      "bytes": 48856
+    },
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\main\\resources\\static\\assets\\display\\display-focus-controls.js",
+      "kind": "file",
+      "sha256": "6b6342857eb9a8303e1006f95b9c708844b21c81de040d4d58b81a4223db4337",
+      "bytes": 72650
+    },
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\main\\resources\\static\\assets\\display\\display-focus-flow.js",
+      "kind": "file",
+      "sha256": "2f1225251d2fef5f4f5649eed93e4b045fd3433b3990c738598c786ca8ac7e1f",
+      "bytes": 12391
+    },
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\main\\resources\\static\\assets\\display\\display-input-arbiter.js",
+      "kind": "file",
+      "sha256": "a4f3aee991d0c28176df6af64ae4f55cd5d0656ebd97b4d040a72a58bfd39710",
+      "bytes": 14926
+    },
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\main\\resources\\static\\assets\\display\\display-conversate.js",
+      "kind": "file",
+      "sha256": "f6389a1553eda7957815be31dd1acdb48ce54f601c7bcaf7710671f5a855b9df",
+      "bytes": 31729
+    },
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\main\\resources\\static\\assets\\display\\display-snapshot.js",
+      "kind": "file",
+      "sha256": "448f75914028044d959f1a3ae75299505a1453f7e8553f2c442b0750e9a7c0d4",
+      "bytes": 15419
+    },
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\main\\resources\\static\\assets\\display\\display-lens.js",
+      "kind": "file",
+      "sha256": "4d09d25dcef975374fa271391a20f2ad25f2ef38c76b07d55411893e6a007bb2",
+      "bytes": 2827
+    },
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\main\\resources\\static\\assets\\display\\index.html",
+      "kind": "file",
+      "sha256": "7f5879d1088cb983aa70e3a29c3cf34bca5068bc265a4a32ec1217f76a5bcf4b",
+      "bytes": 36970
+    },
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\main\\resources\\static\\assets\\display\\receiver.html",
+      "kind": "file",
+      "sha256": "64c64dc2868f0eb5929a366ac28c995f0965f1aa9fcab58f60169753ebe097c1",
+      "bytes": 1826
+    }
+  ],
+  "expectedSuites": [],
+  "exitCode": 0,
+  "verificationExitCode": 0,
+  "resultFiles": [],
+  "failures": [],
+  "log": "command.log",
+  "ownerRun": {
+    "runId": "ce95af7b-594f-4aaf-9fe9-e65d9a2fd7b6",
+    "tool": "run_verified_command",
+    "recorderPid": 34136,
+    "parentPid": 56528,
+    "agentHost": null,
+    "cwd": "C:\\AbandonWare\\demo-1\\demo-1\\src",
+    "commandId": null,
+    "contractPath": null,
+    "stageId": null,
+    "phase": null,
+    "startedAt": "2026-10-15T02:23:51.446772+00:00",
+    "declared": {
+      "sources": [
+        "tools/nova-served-build-audit-20261015/collect.py",
+        "scripts/runtime_source_receipt.py",
+        "scripts/runtime_launcher_classify.py",
+        "main/resources/static/assets/display/meta/receiver.js",
+        "main/resources/static/assets/display/app.js",
+        "main/resources/static/assets/display/display-focus-controls.js",
+        "main/resources/static/assets/display/display-focus-flow.js",
+        "main/resources/static/assets/display/display-input-arbiter.js",
+        "main/resources/static/assets/display/display-conversate.js",
+        "main/resources/static/assets/display/display-snapshot.js",
+        "main/resources/static/assets/display/display-lens.js",
+        "main/resources/static/assets/display/index.html",
+        "main/resources/static/assets/display/receiver.html"
+      ],
+      "suites": [],
+      "expectedArtifacts": [
+        "run.json",
+        "command.log"
+      ]
+    }
+  },
+  "pid": 57316,
+  "endedAt": "2026-10-15T02:23:52.785553+00:00",
+  "elapsedMs": 1313,
+  "totals": {
+    "tests": 0,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0
+  },
+  "servedReceipt": {
+    "servedFromRunId": "ce95af7b-594f-4aaf-9fe9-e65d9a2fd7b6",
+    "servedAt": "2026-10-15T02:23:52.785553+00:00",
+    "statusAtServe": "passed",
+    "phaseOutcomeAtServe": null,
+    "artifactSha256": {
+      "command.log": "62e367bac65f5345ae5078c01aa8c421b46de82a679063f712603de5bc7ca2af"
+    },
+    "servedSha256": "7911d48ec6a6dbb7f5a4242684f433e2de4e5e3b83ee3a1ed394ed01532153aa"
+  }
+}

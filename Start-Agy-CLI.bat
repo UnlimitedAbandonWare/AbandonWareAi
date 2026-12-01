@@ -118,6 +118,24 @@ if not "%AWX_AGY_AUTH_STATUS%"=="0" (
 )
 set "AWX_RAG_NO_PAUSE=%AWX_RAG_NO_PAUSE_PREV%"
 
+REM  Web-read auto-approve (idempotent, non-blocking, 2026-10-13):
+REM  --check first; --repair-read-url only on demand. One status line per
+REM  launch ([Start-Agy-CLI] read_url: OK|REPAIRED|FAIL|SKIP).
+set "READURL_STATE=SKIP"
+where python >nul 2>&1
+if errorlevel 1 (
+    echo [Start-Agy-CLI] WARN: python not found - read_url auto-approve skipped
+) else if exist "%~dp0scripts\agy_websearch_install.py" (
+    python -B "%~dp0scripts\agy_websearch_install.py" --check >nul 2>&1
+    if errorlevel 1 (
+        python -B "%~dp0scripts\agy_websearch_install.py" --repair-read-url >nul 2>&1
+        if errorlevel 1 (set "READURL_STATE=FAIL") else (set "READURL_STATE=REPAIRED")
+    ) else (
+        set "READURL_STATE=OK"
+    )
+)
+echo [Start-Agy-CLI] read_url: %READURL_STATE%
+
 REM  Session seed + quota hint (non-blocking, 2026-10-05): writes
 REM  var\agy-seed\latest.md for the depth router and prints a one-line hint
 REM  when recent cli logs show RESOURCE_EXHAUSTED/quota/429. Never blocks.

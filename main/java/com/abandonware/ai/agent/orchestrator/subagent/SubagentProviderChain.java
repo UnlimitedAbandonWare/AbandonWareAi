@@ -511,7 +511,7 @@ public final class SubagentProviderChain {
             observer.accept(attempt);
         } catch (RuntimeException ignored) {
             // Observability must never change provider execution semantics.
-        }
+        System.getLogger(SubagentProviderChain.class.getName()).log(System.Logger.Level.DEBUG,"subagent attempt observer failed; provider semantics unchanged",ignored);}
     }
 
     private static String safeProviderId(String providerId) {

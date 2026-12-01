@@ -1,9 +1,7 @@
 ---
 name: demo1-cloud-zip-answer-intake
-description: Use when the user pastes an answer that Codex web / GPT Pro / dot
-  wrote from a demo1_*.zip source snapshot (sandbox:/mnt/data links, "ZIP 기준",
-  NOT_RUN 표기) — split it, re-anchor claims on the live tree, scope-check it,
-  and turn it into an adopt/adjust/discard card before anyone implements it.
+description: "Use when the user pastes a cloud-agent (GPT Pro/Codex web/dot) answer from a demo1 ZIP · 클라우드 답변"
+# Use when the user pastes a cloud-agent (GPT Pro/Codex web/dot) answer from a demo1 ZIP.
 ---
 
 # demo-1 cloud ZIP answer intake

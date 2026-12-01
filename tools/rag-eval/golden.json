@@ -1,0 +1,72 @@
+{
+  "corpusSha256": "bfab88c85660e658f9a983ef2a1058e1f883b4911aee212fa4546b4f8c8558c2",
+  "queries": [
+    {
+      "id": "q1",
+      "type": "exact",
+      "query": "현재 프로젝트 코드명과 첫 시연일은?",
+      "relevance": {
+        "A_project_codename.md": 1
+      },
+      "evidence": [
+        "docs/demo/fixtures/interview-rag/A_project_codename.md"
+      ]
+    },
+    {
+      "id": "q2",
+      "type": "paraphrase",
+      "query": "이 프로젝트를 처음 보여주는 날짜는 언제야?",
+      "relevance": {
+        "A_project_codename.md": 1
+      },
+      "evidence": [
+        "docs/demo/fixtures/interview-rag/A_project_codename.md"
+      ]
+    },
+    {
+      "id": "q3",
+      "type": "mixed",
+      "query": "What is the confirmed AWX project codename?",
+      "relevance": {
+        "A_project_codename.md": 1
+      },
+      "evidence": [
+        "docs/demo/fixtures/interview-rag/A_project_codename.md"
+      ]
+    },
+    {
+      "id": "q4",
+      "type": "short",
+      "query": "근거 점수 기준",
+      "relevance": {
+        "B_rag_policy.md": 1
+      },
+      "evidence": [
+        "docs/demo/fixtures/interview-rag/B_rag_policy.md"
+      ]
+    },
+    {
+      "id": "q5",
+      "type": "exact",
+      "query": "이 합성 정책의 최소 인용 개수는?",
+      "relevance": {
+        "B_rag_policy.md": 1
+      },
+      "evidence": [
+        "docs/demo/fixtures/interview-rag/B_rag_policy.md"
+      ]
+    },
+    {
+      "id": "q6",
+      "type": "recency",
+      "query": "2025년 12월 폐기된 코드명 메모는?",
+      "relevance": {
+        "C_conflict.md": 1
+      },
+      "evidence": [
+        "docs/demo/fixtures/interview-rag/C_conflict.md"
+      ]
+    }
+  ],
+  "warning": "Synthetic interface fixture only; not saved user history or production retrieval quality."
+}

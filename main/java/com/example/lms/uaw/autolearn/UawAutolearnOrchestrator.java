@@ -186,6 +186,10 @@ public class UawAutolearnOrchestrator {
                 }
 				int ingested = retrainOrchestrator.maybeRetrain(dataset.toPath(), result.acceptedCount(), token);
 				traceIdleRetrainResult(result, ingested);
+				if (!retrainOrchestrator.isLastIngestComplete()) {
+					log.warn("[UAW] ingest incomplete; counting tick as failure so budget backoff engages.");
+					return;
+				}
 
 				// [PATCH] Optional: run one self-clean cycle after retrain (shadow-merge/quarantine-redrive/global rebuild)
 				if (selfCleanOrchestrator != null) {

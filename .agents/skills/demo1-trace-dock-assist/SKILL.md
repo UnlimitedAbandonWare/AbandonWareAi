@@ -1,7 +1,7 @@
 ---
 name: demo1-trace-dock-assist
-description: >-
-  Use when assisting the Codex always-on dual trace dock contract (DEMO1-CODEX-TRACE-DOCK-ALWAYS-ON-20260929-R2) — Devin rails only: F09 cost guard + a11y notes + static check pointers. Separate from mgain per-answer debug-trace; product JS/HTML stays Codex-owned. JE-1 late 401/403/429 is a parallel track.
+description: "Use when assisting the Codex always-on dual trace dock contract · 트레이스 독"
+# Use when assisting the Codex always-on dual trace dock contract.
 ---
 
 # demo1-trace-dock-assist

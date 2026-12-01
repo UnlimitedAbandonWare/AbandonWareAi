@@ -10,11 +10,53 @@ policy:
   chat_wait:
     request_cap_property: public.request-budget.max-time-budget-ms
     request_cap_source: main/resources/application-llm.yaml
-    request_cap_default_ms: 300000
+    request_cap_default_ms: 600000  # application-llm.yaml:854 default PUBLIC_REQUEST_MAX_TIME_BUDGET_MS:600000
     request_cap_contract: wall-clock ceiling; latency/progress display stays; exhaustion = stop or fail-soft + explicit timeout reason
     endpoint_capacity_scope: service_endpoint
     caller_timeout_releases_capacity: false
     primary_timeout_division_for_fallback: false
+
+# P1 chat provider failover chain (2026-10-13): config-driven order + per-class policy.
+# Executed by FallbackAwareChatModel via ApiRoutingPolicySnapshot.chatFallbackProviderOrder.
+# Runtime reads the classpath copy (main/resources/configs/api-routing.yaml) — keep in sync.
+# The classpath copy intentionally omits the embedding: block and the tier:subscription
+# chatgpt_oauth entry below — ApiRoutingPolicySnapshot rejects tiers outside policy.order
+# (api_routing_candidate_invalid), so never copy this file verbatim into classpath.
+chat_fallback:
+  enabled_env: AWX_CHAT_FALLBACK_ENABLED   # unset/anything-not-false => on; 0/false/off => zero transitions
+  enabled_prop: awx.chat-fallback.enabled
+  order: [openai, gemini, groq, ollama_3090]
+  failure_policy:
+    auth_401_403:          {class: AUTH_MISSING,           same_route_retries: 0, action: next_provider}
+    model_gone_404:        {class: MODEL_MISSING,          same_route_retries: 0, action: next_provider, log: "[AWX][fallback][MODEL_GONE]", level: error}
+    rate_limit_429:        {class: RATE_LIMIT_COOLDOWN,    same_route_retries: 1, backoff: retry_after, max_backoff_ms: 5000, action: next_provider}
+    transient_5xx_timeout: {class: [TIMEOUT_SOFT, HEALTH_DOWN, SOFT_CIRCUIT_OPEN], same_route_retries: 0, action: next_provider}
+    # PROVIDER_ERROR is terminal under api-first (FallbackAwareChatModel.fallbackAllowed); no failover.
+    # Legacy mode (api-first off) fails over only on GPU_DEVICE_LOST/VRAM_OOM/MODEL_MISSING/local_backend_busy-429.
+    # api-first allowed set: AUTH_MISSING HEALTH_DOWN TIMEOUT_SOFT RATE_LIMIT_COOLDOWN SOFT_CIRCUIT_OPEN GPU_DEVICE_LOST VRAM_OOM MODEL_MISSING
+    blocked:               {class: [EMBEDDING_DIM_MISMATCH, DISABLED, CONTEXT_TOO_SMALL, BAD_REQUEST], action: block_route, log: "[AWX][embed-provider] fallback_blocked_dim_mismatch"}
+
+# Embedding provider order SSOT — user decision 2026-10-11 11:05 KST
+# ("화력 우선, 요금은 문제 아님"). Rule text:
+# docs/agents-rules/DEMO1-EMBEDDING-API-FIRST.md
+# Guard: python -B scripts/embed_provider_order_guard.py
+# NOTE: runtime does not read this block yet — the guard does. The
+# routes.embed list below is the legacy runtime-era listing and keeps its
+# original entry order until Codex E1/E2 lands the provider switch via
+# shadow index + 100-doc validation.
+embedding:
+  order: [api-primary, api-secondary, ollama-local]
+  dimension_lock: true
+  api_primary:
+    # key-bearing highest-quality API embedding model; concrete model id is
+    # fixed by Codex E2 bakeoff results
+    env: [OPENAI_API_KEY]
+    model_default: "text-embedding-3-small"
+  ollama_local:
+    # last-resort fallback only: classified API outage / key expiry, logged
+    # once as [AWX][embed-provider] fallback
+    env: [LLM_BASE_URL, EMBED_BASE_URL, OLLAMA_HOST]
+    model_pref: ["qwen3-embedding:4b", "qwen3-embedding:latest", "nomic-embed-text:latest", "bge-m3:latest"]
 
 ollama:
   default_hosts:
@@ -136,7 +178,7 @@ routes:
       env: [LLM_VISION_BASE_URL, LLM_VISION_MODEL]
       model_pref: ["qwen3-vl:8b"]
     - id: chatgpt_oauth
-      tier: subscription        # ChatGPT 구독 포함량 먼저 → 크레딧(공급자 관리)
+      tier: subscription        # inventory-only tier id — outside policy.order; do NOT copy verbatim into classpath yaml. ChatGPT 구독 포함량 먼저 → 크레딧(공급자 관리)
       env: []                   # 토큰은 앱 OAuth 저장소. env 값 읽기·복사 금지
       enabledProp: CHATGPT_OAUTH_ENABLED   # 런타임 근거 main/resources/application-meta-display.yml:278
       note: "메인 /chat 1순위(2026-10-02 결정). 3090 사고 시 llm 폴백 1순위"
@@ -179,4 +221,4 @@ routes:
 
 debug:
   logger: "com.example.lms.routing.ApiRoutingDebug"
-  fields: [purpose, provider, model, endpointClass, attempt, httpStatus, errorClass, fallbackTo, keyPresent, keySource]
+  fields: [purpose, provider, model, endpointClass, attempt, httpStatus, errorClass, exceptionClass, fallbackTo, keyPresent, keySource]

@@ -315,6 +315,107 @@ def dispatch_lint(text: str) -> dict:
             "roleSwitch": bool(warnings and "DISPATCH_MULTI_GOAL" in warnings)}
 
 
+def execution_contract_check(text: str) -> dict:
+    """Lint a no-local question brief's declarations; never observe or guard a send."""
+    result = {"scope": "brief-contract-only", "runtimeGuard": False,
+              "evidenceVerification": "declaration-only", "productBugInferred": False,
+              "status": "skipped", "questionGate": "NOT_EVALUATED", "errors": [], "holds": []}
+    blocks = re.findall(r"(?ims)^\s*```execution-contract\s*\n(.*?)^\s*```\s*$", text)
+    required = bool(re.search(r"(?im)^\s*(QUESTION_EXECUTION|LIVE_READY)\s*:\s*true\b", text))
+    if not blocks and not required and not re.search(r"(?im)^\s*```execution-contract\b", text):
+        return result
+    errors, holds = result["errors"], result["holds"]
+    contract = None
+    if len(blocks) != 1:
+        errors.append("EXECUTION_CONTRACT_MISSING" if not blocks else "EXECUTION_CONTRACT_INVALID")
+    else:
+        try:
+            contract = json.loads(blocks[0])
+        except ValueError:
+            pass
+        if not isinstance(contract, dict):
+            errors.append("EXECUTION_CONTRACT_INVALID")
+    if isinstance(contract, dict):
+        if contract.get("questionAuthorization") != "approved":
+            errors.append("QUESTION_NOT_AUTHORIZED")
+        cap = contract.get("questionCap")
+        if type(cap) is not int or cap <= 0:
+            errors.append("QUESTION_CAP_REQUIRED")
+        if contract.get("localGeneration") != "forbidden":
+            errors.append("LOCAL_POLICY_REQUIRED")
+
+        def evidence(value):
+            return isinstance(value, str) and bool(value.strip())
+
+        def check_route(row):
+            if not isinstance(row, dict):
+                errors.append("ROUTE_UNCLASSIFIED")
+                return
+            route, classification = row.get("route"), row.get("classification")
+            if (not evidence(route) or not evidence(row.get("evidence"))
+                    or classification not in ("remote-oauth", "remote-api", "local")):
+                errors.append("ROUTE_UNCLASSIFIED")
+            if classification == "local" or (isinstance(route, str) and re.search(
+                    r"^(ollama|local)(?:$|[:/])|(?:^|://)(localhost|127(?:\.\d{1,3}){3}|\[?::1\]?)(?:$|[:/])",
+                    route, re.I)):
+                errors.append("LOCAL_GENERATION_FORBIDDEN")
+
+        routes = contract.get("allowedRouteEvidence")
+        roles = {}
+        if not isinstance(routes, list) or not routes:
+            errors.append("ALLOWED_ROUTE_EVIDENCE_REQUIRED")
+        else:
+            for row in routes:
+                check_route(row)
+                role = row.get("role") if isinstance(row, dict) else None
+                if role not in ("requested", "preferred") or role in roles:
+                    errors.append("ALLOWED_ROUTE_EVIDENCE_REQUIRED")
+                else:
+                    roles[role] = row.get("route")
+        if set(roles) != {"requested", "preferred"}:
+            errors.append("ALLOWED_ROUTE_EVIDENCE_REQUIRED")
+        fallback = contract.get("fallbackEvidence")
+        fallback = fallback if isinstance(fallback, dict) else {}
+        backup = fallback.get("routes")
+        status = fallback.get("status")
+        if (type(fallback.get("strict")) is not bool or not evidence(fallback.get("evidence"))
+                or not isinstance(backup, list) or status not in ("disabled", "classified")
+                or (status == "disabled" and backup) or (status == "classified" and not backup)):
+            errors.append("FALLBACK_EVIDENCE_REQUIRED")
+        if isinstance(backup, list):
+            for row in backup:
+                check_route(row)
+
+        search = contract.get("requiredSearchMode")
+        modes = ("AUTO", "ON", "OFF")
+        if search not in (*modes, "ANY"):
+            errors.append("SEARCH_REQUIREMENT_REQUIRED")
+        payload = contract.get("payloadEvidenceLevel")
+        payload = payload if isinstance(payload, dict) else {}
+        level = payload.get("level")
+        if level not in ("actual-payload", "preview", "source", "mock", "not-observed"):
+            errors.append("PAYLOAD_EVIDENCE_REQUIRED")
+        observed = level == "actual-payload" and evidence(payload.get("evidence"))
+        if not observed:
+            holds.append("HOLD_PAYLOAD_NOT_OBSERVED")
+            if contract.get("liveReady") or re.search(r"(?im)^\s*LIVE_READY\s*:\s*true\b", text):
+                errors.append("LIVE_READY_WITHOUT_PAYLOAD")
+        control, wire_search = payload.get("controlSearchMode"), payload.get("payloadSearchMode")
+        if control not in modes or (observed and wire_search not in modes):
+            errors.append("SEARCH_EVIDENCE_REQUIRED")
+        if search in modes and (control != search or (observed and wire_search != search)):
+            errors.append("SEARCH_REQUIREMENT_MISMATCH")
+        if observed and (payload.get("requestedRoute") != roles.get("requested")
+                         or payload.get("preferredRoute") != roles.get("preferred")
+                         or type(payload.get("strict")) is not bool
+                         or payload.get("strict") != fallback.get("strict")):
+            errors.append("PAYLOAD_ROUTE_MISMATCH")
+    result["errors"] = list(dict.fromkeys(errors))
+    result["status"] = "FAIL" if errors else "WARN" if holds else "PASS"
+    result["questionGate"] = "HOLD" if errors or holds else "BRIEF_READY_ONLY"
+    return result
+
+
 def check_brief(text: str, root: Path, do_lease: bool):
     hard_missing = [k for k, rx in REQUIRED_HARD.items() if not rx.search(text)]
     soft_missing = [k for k, rx in REQUIRED_SOFT.items() if not rx.search(text)]
@@ -356,12 +457,13 @@ def check_brief(text: str, root: Path, do_lease: bool):
                              and not LEASE_WAIT_RE.search(text))
     admin_check_vibe = bool(_vibe_open_enabled(root)
                             and admin_check_in_acceptance(text))
+    execution = execution_contract_check(text)
     verdict = "PASS"
-    if hard_missing or missing or hard_anti:
+    if hard_missing or missing or hard_anti or execution["errors"]:
         verdict = "FAIL"
     elif (soft_missing or lease.get("blocked") or soft_anti
           or not targets or dispatch["warnings"] or hold_without_wait
-          or admin_check_vibe):
+          or admin_check_vibe or execution["holds"]):
         verdict = "WARN"
     actions = []
     if hard_missing:
@@ -382,6 +484,9 @@ def check_brief(text: str, root: Path, do_lease: bool):
                        "lease-wait --max-min auto 대기 명령 줄 추가 권고")
     if admin_check_vibe:
         actions.append(ADMIN_CHECK_WARN + " — " + ADMIN_CHECK_SUGGEST)
+    if execution["status"] != "skipped":
+        actions.append("brief-contract-only: " + ",".join(
+            execution["errors"] + execution["holds"] or [execution["questionGate"]]))
     if not actions:
         actions.append("ready — Codex/실행 세션에 붙여넣기 가능")
     return {
@@ -394,6 +499,7 @@ def check_brief(text: str, root: Path, do_lease: bool):
         "dispatch": dispatch,
         "leaseHoldWithoutWait": hold_without_wait,
         "adminCheckUnderVibeOpen": admin_check_vibe,
+        "executionContract": execution,
         "action": " | ".join(actions),
     }
 

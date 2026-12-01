@@ -14,12 +14,12 @@ function transport(handler,options={}){
 }
 function capture(start=async()=>{},options={}){
   let time=0,n=0,acquisitions=0,starts=0,stops=0;
-  const nodes=[],sources=[],tracks=[],sent=[],constraints=[],timers=new Map(),permission={state:'granted',addEventListener(_name,fn){this.listener=fn;},removeEventListener(){this.listener=null;}};
+  const contexts=[],nodes=[],sources=[],tracks=[],sent=[],constraints=[],timers=new Map(),permission={state:'granted',addEventListener(_name,fn){this.listener=fn;},removeEventListener(){this.listener=null;}};
   const stream=()=>{const track={readyState:'live',label:'synthetic',getSettings:()=>({deviceId:'input-one'}),stop(){this.readyState='ended';}};
     tracks.push(track);return{getTracks:()=>[track],getAudioTracks:()=>[track]};};
   class Context{
-    constructor(){this.state='running';this.sampleRate=48000;this.destination={};this.audioWorklet={addModule:async()=>{}};}
-    async resume(){this.state='running';}async close(){this.state='closed';}
+    constructor(){contexts.push(this);this.resumes=0;this.state='running';this.sampleRate=48000;this.destination={};this.audioWorklet={addModule:async()=>{}};}
+    async resume(){this.resumes++;this.state='running';}async close(){this.state='closed';}
     createMediaStreamSource(media){const source={media,disconnects:0,connect:node=>node,disconnect(){this.disconnects++;}};sources.push(source);return source;}createGain(){return{gain:{value:1},connect(){}};}
   }
   class Worklet{constructor(){this.port={postMessage(){}};nodes.push(this);}connect(node){return node;}disconnect(){}}
@@ -31,7 +31,7 @@ function capture(start=async()=>{},options={}){
       getUserMedia:async args=>{constraints.push(args);acquisitions++;return stream();},enumerateDevices:async()=>[{kind:'audioinput',deviceId:'input-one'}]}}};
   const voice=createCapture({client,env,continuous:true,now:()=>time,...options,
     setTimer(fn,ms){timers.set(++n,{fn,ms,due:time+ms});return n;},clearTimer:k=>timers.delete(k)});
-  return{voice,client,env,nodes,sources,tracks,sent,timers,permission,constraints,get starts(){return starts;},get acquisitions(){return acquisitions;},
+  return{voice,client,env,contexts,nodes,sources,tracks,sent,timers,permission,constraints,get starts(){return starts;},get acquisitions(){return acquisitions;},
     pcm(marker=1000){const samples=new Int16Array(320);samples.fill(marker);nodes.at(-1).port.onmessage({data:{pcm:samples.buffer}});},
     async advance(ms){time+=ms;for(const[k,timer]of [...timers].sort((a,b)=>a[1].due-b[1].due)){if(timer.due<=time&&timers.delete(k))timer.fn();}await flush();await flush();}
   };
@@ -45,7 +45,7 @@ function reloadApp({store=new Map(),permission='granted',initial={},time=1000,pe
   const document={body:{hasAttribute:()=>true},visibilityState:'visible',hidden:false,addEventListener(){},
     getElementById(key){if(!nodes.has(key))nodes.set(key,{value:'',hidden:true,checked:false,style:{setProperty(){}},classList:{toggle(){}},setAttribute(){},removeAttribute(){},addEventListener(){},focus(){},add(){},replaceChildren(){}});return nodes.get(key);}};
   let client={state:{assistId:id,epoch:2,version:2,connection:'READY',ready:true,role:'STANDALONE',audioAvailable:true,audioFinished:true,testStatus:{relay:{eventOwner:'THIS DEVICE',segmentSeconds:0}},...initial},
-    start(){clientOptions.onChange(this.state);},pause(){},dispose(){},storedLensLink:()=>null,async acknowledge(){},async relaySettings(){}};
+    start(){clientOptions.onChange(this.state);},pause(){},dispose(){},storedLensLink:()=>null,async reconnect(){return this.state;},async acknowledge(){},async relaySettings(){}};
   const navigator={permissions:permission===null?undefined:{query:()=>permissionGate?.promise||Promise.resolve({state:permission})}};
   vm.runInNewContext(fs.readFileSync(path.resolve(__dirname,'../../../main/resources/static/assets/display/app.js'),'utf8'),{
     document,navigator,location:{search:''},URLSearchParams,Date:{now:()=>time},crypto:{randomUUID:()=>id},sessionStorage:storage,localStorage:{getItem:()=>null},
@@ -426,3 +426,77 @@ for(const reason of ['stale_epoch','assist_paused']){
   }finally{await f.client.endVoice();f.client.dispose();}
  });
 }
+
+
+function explicitClaimApp({blockClaim=false,blockSecondPreparation=false}={}){
+  const gate=deferred();let preparations=0,owned=false;let f;
+  const ready=()=>view({role:'STANDALONE',audioFinished:true,captionTtlMs:20000,cardTtlMs:20000,
+    testStatus:{canClaimProducer:true,relay:{eventOwner:owned?'THIS DEVICE':'OTHER CLIENT',segmentSeconds:0}}});
+  const app=reloadApp({clientFactory(options){f=transport(async(route,body)=>{
+    if(route==='phone-test'){
+      preparations++;
+      if(body.activate===true){if(blockClaim)await gate.promise;owned=true;}
+      else if(blockSecondPreparation&&preparations===2)await gate.promise;
+    }
+    return ready();
+  },options);return f.client;}});
+  return{app,f,release:()=>gate.resolve()};
+}
+test('manual Start is available for same-owner busy producer and disabled for another owner',async()=>{
+  const same=reloadApp({initial:{testStatus:{canClaimProducer:true,relay:{eventOwner:'OTHER CLIENT',segmentSeconds:0}}}});
+  assert.equal(same.nodes.get('microphone').disabled,false);
+  const other=reloadApp({initial:{testStatus:{canClaimProducer:false,relay:{eventOwner:'OTHER CLIENT',segmentSeconds:0}}}});
+  assert.equal(other.nodes.get('microphone').disabled,true);
+});
+test('automatic page preparation never activates a producer',async()=>{
+  const x=explicitClaimApp();await flush();await flush();
+  assert.equal(x.f.calls.find(c=>c.route==='phone-test').body.activate,false);
+  assert.equal(x.app.f.voice.isActive(),false);x.app.client.dispose();
+});
+test('manual Start claims once before capture and ordinary beginVoice never reclaims',async()=>{
+  const x=explicitClaimApp();await flush();await flush();assert.equal(x.app.nodes.get('microphone').disabled,false);
+  x.app.nodes.get('microphone').onclick();await flush();await flush();await flush();await flush();
+  assert.equal(x.f.calls.filter(c=>c.route==='phone-test'&&c.body.activate===true).length,1);
+  assert.equal(x.app.f.voice.isActive(),true);
+  assert.equal(x.f.calls.filter(c=>c.route==='audio/start').length,1);
+  await x.app.f.voice.stop();x.app.client.dispose();
+});
+test('manual claim timeout releases Start and its late success never starts capture',async()=>{
+  const x=explicitClaimApp({blockClaim:true});await flush();await flush();
+  x.app.nodes.get('microphone').onclick();await flush();await flush();assert.equal(x.app.nodes.get('microphone').disabled,true);
+  const deadline=[...x.f.timers].find(([,v])=>v.ms===10000);assert.ok(deadline);
+  x.f.timers.delete(deadline[0]);deadline[1].fn();await flush();await flush();
+  assert.equal(x.app.nodes.get('microphone').disabled,false);assert.equal(x.app.f.voice.isActive(),false);
+  x.release();await flush();await flush();
+  assert.equal(x.f.calls.filter(c=>c.route==='audio/start').length,0);x.app.client.dispose();
+});
+test('Stop during pending manual claim fences late capture and releases Start',async()=>{
+  const x=explicitClaimApp({blockClaim:true});await flush();await flush();
+  x.app.nodes.get('microphone').onclick();await flush();await flush();
+  await x.app.nodes.get('stop').onclick();x.release();await flush();await flush();
+  assert.equal(x.app.nodes.get('microphone').disabled,false);assert.equal(x.app.f.voice.isActive(),false);
+  assert.equal(x.f.calls.filter(c=>c.route==='audio/start').length,0);x.app.client.dispose();
+});
+test('Stop cancels a claim queued behind older read-only preparation before activation',async()=>{
+  const x=explicitClaimApp({blockSecondPreparation:true});await flush();await flush();
+  const older=x.app.client.reconnect({preserveSession:false});await flush();await flush();
+  x.app.nodes.get('microphone').onclick();await flush();await flush();
+  await x.app.nodes.get('stop').onclick();x.release();await older;await flush();await flush();
+  assert.equal(x.f.calls.filter(c=>c.body.activate===true).length,0);
+  assert.equal(x.f.calls.filter(c=>c.route==='audio/start').length,0);assert.equal(x.app.f.voice.isActive(),false);x.app.client.dispose();
+});
+
+for(const minutes of [10,20])test(`night WP1 ${minutes}m lens loss thaws suspended context without phone UI`,async()=>{
+  const f=capture();await f.voice.start();f.pcm(901);await flush();
+  const sent=f.sent.length,stamp=f.voice.state.lastFrameAt,ctx=f.contexts[0],resumes=ctx.resumes;
+  ctx.state='suspended';await f.advance(minutes*60000);
+  assert.ok(ctx.resumes>resumes,'live timers must use existing AudioContext resume');
+  assert.equal(f.voice.state.lastFrameAt,stamp,'resume is not an incoming PCM frame');
+  f.pcm(902);await flush();assert.equal(f.sent.length,sent+1);assert.equal(f.sent.at(-1).marker,902);
+  assert.equal(f.acquisitions,1);await f.voice.stop();ctx.state='suspended';const after=ctx.resumes;
+  await f.advance(1200000);await f.voice.resume();assert.equal(ctx.resumes,after);assert.equal(f.voice.isActive(),false);
+});
+test('night WP1 visible return cannot invent last audio input timestamp',async()=>{
+  const f=capture();await f.voice.start();f.pcm();await flush();const stamp=f.voice.state.lastFrameAt;
+  await f.advance(10000);await f.voice.resume();assert.equal(f.voice.state.lastFrameAt,stamp);await f.voice.stop();
+});

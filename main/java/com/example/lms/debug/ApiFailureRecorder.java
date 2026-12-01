@@ -253,7 +253,7 @@ public class ApiFailureRecorder {
                     ?state.lastSuccessAt:agg.get("lastSeen");
             boolean recent=false;
             try{long age=nowMs-Instant.parse(String.valueOf(observedAt)).toEpochMilli();recent=age>=0&&age<recentMs;}
-            catch(Exception ignored){}
+            catch(Exception ignored){LOG.debug("observedAt unparsable; provider treated as stale",ignored);}
             String state2=!recent?"STALE":consecutive==0?"OK":consecutive>=2?"DEGRADED":"WARNING";
             agg.put("freshness",recent?"recent":"stale");
             agg.put("state",state2);
@@ -339,7 +339,7 @@ public class ApiFailureRecorder {
             for(var node:List.of(json.path("error").path("code"),json.path("error").path("type"),json.path("error").path("status"),json.path("errorCode"),json.path("code"))) {
                 if(CODES.contains(node.asText())){code=node.asText();break;}
             }
-        }catch(Exception ignored){/* Never retain or print the body. */}
+        }catch(Exception ignored){LOG.debug("api failure body not JSON; code kept unconfirmed");/* Never retain or print the body. */}
         String category;
         if(Set.of("insufficient_quota","credit_balance_too_low","insufficient_balance","billing_hard_limit_reached","organization_usage_limit_exceeded").contains(code))category="billing_quota";
         else if(Set.of("QUOTA_LIMITED","SUBSCRIPTION_EXHAUSTED").contains(code))category="quota_exhausted";
@@ -350,7 +350,11 @@ public class ApiFailureRecorder {
         else if(code.equals("unsupported_country_region_territory"))category="region_policy";
         else category=switch(status){case 401->"authentication";case 402->"payment_required";case 403->"permission_or_policy";case 404->"model_or_endpoint";case 408,504->"timeout";case 429->"quota_or_rate_limit";default->status>=500?"provider_server_error":status>=400?"request_error":transportCategory(error);};
         // Explicit provider codes and HTTP statuses are observed facts; transport inference is only suspected.
-        String evidence=!code.equals("unconfirmed")||status>=400?"CONFIRMED":"unconfirmed".equals(category)?"UNKNOWN":"SUSPECTED";
+        // Throwable simple name is a bounded, secret-free diagnostic label for
+        // untyped failures (status==0); it never counts as a confirmed code.
+        if(code.equals("unconfirmed")&&status<=0&&error!=null)
+            code="ex_"+error.getClass().getSimpleName();
+        String evidence=(!code.equals("unconfirmed")&&!code.startsWith("ex_"))||status>=400?"CONFIRMED":"unconfirmed".equals(category)?"UNKNOWN":"SUSPECTED";
         return new Classification(category,code,evidence);
     }
     private static String transportCategory(Throwable error) {
@@ -394,7 +398,8 @@ public class ApiFailureRecorder {
             for(var row:JSON.readValue(Files.readString(path),Incident[].class)) {
                 if(!PROVIDERS.contains(row.provider())||!safeModel(row.model()).equals(row.model())||row.count()<1
                         ||row.category()==null||!row.category().matches("[a-z_]{1,40}")
-                        ||!(row.errorCode().equals("unconfirmed")||CODES.contains(row.errorCode())))continue;
+                        ||!(row.errorCode().equals("unconfirmed")||CODES.contains(row.errorCode())
+                                ||row.errorCode().matches("ex_[A-Za-z][A-Za-z0-9_$]{0,60}")))continue;
                 Instant.parse(row.firstSeen());Instant.parse(row.lastSeen());
                 if(row.lastSuccessAt()!=null)Instant.parse(row.lastSuccessAt());
                 if(row.recoveredAt()!=null)Instant.parse(row.recoveredAt());
@@ -441,6 +446,6 @@ public class ApiFailureRecorder {
             catch(AtomicMoveNotSupportedException e){Files.move(temp,path,StandardCopyOption.REPLACE_EXISTING);}
             persistenceHealthy=true;
         }catch(Exception e){persistenceHealthy=false;LOG.warn("[API_FAILURE] persistence_write_failed");}
-        finally {if(temp!=null)try{Files.deleteIfExists(temp);}catch(Exception ignored){}}
+        finally {if(temp!=null)try{Files.deleteIfExists(temp);}catch(Exception ignored){LOG.debug("api failure temp cleanup failed",ignored);}}
     }
 }

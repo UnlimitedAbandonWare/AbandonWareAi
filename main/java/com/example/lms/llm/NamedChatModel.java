@@ -72,7 +72,7 @@ public interface NamedChatModel extends ChatModel {
                     com.example.lms.trace.SafeRedactor.hashValue(resolved));
         } catch (RuntimeException ignore) {
             // 진단 기록 실패는 키 해석을 방해하지 않는다.
-        }
+        System.getLogger(NamedChatModel.class.getName()).log(System.Logger.Level.DEBUG,"breaker key-collapse trace write failed; resolution unchanged",ignore);}
         String requested = requestedModel == null ? "" : requestedModel.trim();
         if (isConcreteModelTag(requested)) {
             CollapseLog.warnOnce(requested);

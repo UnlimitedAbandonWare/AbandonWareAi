@@ -80,7 +80,7 @@ public final class RequestTrace {
                 return b;
             }
         } catch (RuntimeException ignored) {
-        }
+        System.getLogger(RequestTrace.class.getName()).log(System.Logger.Level.DEBUG,"trace enabled flag read failed; using master",ignored);}
         return masterEnabled;
     }
 
@@ -101,7 +101,7 @@ public final class RequestTrace {
         try {
             TraceStore.context().putIfAbsent(T0_KEY, System.nanoTime());
         } catch (RuntimeException ignored) {
-        }
+        System.getLogger(RequestTrace.class.getName()).log(System.Logger.Level.DEBUG,"request t0 origin write failed; trace ordering unchanged",ignored);}
     }
 
     public static void emit(String stage, String event) {
@@ -131,7 +131,7 @@ public final class RequestTrace {
             appendEvent(ctx, sb.toString());
         } catch (RuntimeException ignored) {
             // debug telemetry only — never break the request path
-        }
+        System.getLogger(RequestTrace.class.getName()).log(System.Logger.Level.DEBUG,"request trace event append failed; request path unchanged",ignored);}
     }
 
     /**
@@ -155,7 +155,7 @@ public final class RequestTrace {
             }
             emit(stage, "doc", fields);
         } catch (RuntimeException ignored) {
-        }
+        System.getLogger(RequestTrace.class.getName()).log(System.Logger.Level.DEBUG,"doc event emit failed; trace counting unaffected",ignored);}
     }
 
     /** Ordered event lines recorded so far for this request; empty when none. */

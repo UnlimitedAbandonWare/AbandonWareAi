@@ -20,6 +20,50 @@ public final class ChatRunExecutionContext {
     private final String runId;
     private final Object commitLease;
 
+    // Focus capacity belongs to actual model work, including cancellation drain.
+    private volatile boolean retainWorkerCapacityUntilExit;
+
+    public void retainWorkerCapacityUntilExit() {
+        retainWorkerCapacityUntilExit = true;
+    }
+
+    public boolean workerCapacityRetainedUntilExit() {
+        return retainWorkerCapacityUntilExit;
+    }
+
+
+    private volatile com.abandonware.ai.addons.budget.TimeBudget requestDeadline;
+    private final com.abandonware.ai.addons.budget.TimeBudget totalExecutionDeadline;
+
+    /** Explicit internal deadline for this question; ordinary accepted runs retain their contract. */
+    public synchronized void installRequestDeadline(com.abandonware.ai.addons.budget.TimeBudget deadline) {
+        Objects.requireNonNull(deadline, "deadline");
+        if (requestDeadline != null && requestDeadline != deadline)
+            throw new IllegalStateException("request_deadline_already_installed");
+        requestDeadline = deadline;
+    }
+
+    public static com.abandonware.ai.addons.budget.TimeBudget requestDeadline() {
+        var run = current();
+        if (run == null) return null;
+        var question = run.requestDeadline;
+        var total = run.totalExecutionDeadline;
+        return question == null ? total : total == null || question.remainingMillis() <= total.remainingMillis()
+                ? question : total;
+    }
+
+    /** The optional admission root; absent unless the operator explicitly enables the total policy. */
+    public static com.abandonware.ai.addons.budget.TimeBudget totalExecutionDeadline() {
+        var run = current();
+        return run == null ? null : run.totalExecutionDeadline;
+    }
+
+    /** Ordinary total-only runs retain long per-call waits; explicit Focus/stage limits stay bounded. */
+    public static boolean hasTotalExecutionDeadlineOnly() {
+        var run = current();
+        return run != null && run.totalExecutionDeadline != null && run.requestDeadline == null;
+    }
+
     // Internal Focus capability on this exact run, never a public request field.
     private static final ThreadLocal<String> PROVIDER_TEXT_STAGE = new ThreadLocal<>();
     private volatile java.util.function.Consumer<String> foldTextConsumer;
@@ -29,6 +73,8 @@ public final class ChatRunExecutionContext {
     private int foldDiagnosticStart = -1;
     private final long foldStartedNanos = System.nanoTime();
     private long foldFirstDeltaNanos, foldFirstUsefulNanos, foldFinalNanos;
+    private final java.util.List<ProviderStreamObservation> foldProviderAttempts = new java.util.ArrayList<>();
+    private int foldProviderAttemptCount;
 
     public void installFoldTextConsumer(java.util.function.Consumer<String> consumer) {
         if (foldTextConsumer != null) throw new IllegalStateException("focus_stream_already_installed");
@@ -48,9 +94,40 @@ public final class ChatRunExecutionContext {
         return run != null && run.foldTextConsumer != null && run.foldStreamingAllowed
                 && "chat_draft".equals(PROVIDER_TEXT_STAGE.get()) ? run::acceptFoldDelta : null;
     }
-    private synchronized void acceptFoldDelta(String delta) {
+    /** Captured before async transport; identity is the exact run, never thread-local MDC on callbacks. */
+    public static ProviderStreamObservation providerStreamObservation() {
+        if (providerTextConsumer() == null) return null;
+        var run = current();
+        synchronized (run) {
+            var observation = new ProviderStreamObservation(run, ++run.foldProviderAttemptCount);
+            if (run.foldProviderAttempts.size() < 8) run.foldProviderAttempts.add(observation);
+            return observation;
+        }
+    }
+    public static final class ProviderStreamObservation {
+        private final ChatRunExecutionContext run;
+        private final int attempt;
+        private long firstDelta, firstPublicPrefix, completeEventReceived;
+        private ProviderStreamObservation(ChatRunExecutionContext run, int attempt) { this.run = run; this.attempt = attempt; }
+        public void accept(String delta) { run.acceptFoldDelta(this, delta); }
+        /** A validated SSE completion received locally, not remote generation or UI completion. */
+        public void completeEventReceived() {
+            synchronized (run) { if (completeEventReceived == 0) completeEventReceived = System.nanoTime(); }
+        }
+        private java.util.Map<String,Object> snapshot() {
+            var row = new java.util.LinkedHashMap<String,Object>();
+            row.put("attempt", attempt);
+            if (firstDelta != 0) row.put("firstDeltaNs", firstDelta - run.foldStartedNanos);
+            if (firstPublicPrefix != 0) row.put("firstPublicPrefixNs", firstPublicPrefix - run.foldStartedNanos);
+            if (completeEventReceived != 0) row.put("completeEventReceivedNs", completeEventReceived - run.foldStartedNanos);
+            return java.util.Map.copyOf(row);
+        }
+    }
+    private void acceptFoldDelta(String delta) { acceptFoldDelta(null, delta); }
+    private synchronized void acceptFoldDelta(ProviderStreamObservation observation, String delta) {
         if (!permitsEmission()) throw new java.util.concurrent.CancellationException("focus_stream_cancelled");
         if (!foldStreamingAllowed || delta == null) return;
+        if (observation != null && observation.firstDelta == 0) observation.firstDelta = System.nanoTime();
         if (foldFirstDeltaNanos == 0) foldFirstDeltaNanos = System.nanoTime();
         if (foldDeltas.isEmpty()) delta = delta.stripLeading();
         foldDeltas.append(delta);
@@ -62,6 +139,7 @@ public final class ChatRunExecutionContext {
         if (!safe.startsWith(foldPublished)) throw new IllegalStateException("focus_stream_final_mismatch");
         foldTextConsumer.accept(safe);
         foldPublished = safe;
+        if (observation != null && observation.firstPublicPrefix == 0) observation.firstPublicPrefix = System.nanoTime();
         if (foldFirstUsefulNanos == 0) foldFirstUsefulNanos = System.nanoTime();
     }
     public synchronized boolean foldHasPublished() { return !foldPublished.isEmpty(); }
@@ -79,10 +157,21 @@ public final class ChatRunExecutionContext {
         if (foldFirstUsefulNanos != 0) result.put("focus.stream.firstUsefulPublishedMs", (foldFirstUsefulNanos-foldStartedNanos)/1_000_000L);
         if (foldFinalNanos != 0) result.put("focus.stream.finalValidatedMs", (foldFinalNanos-foldStartedNanos)/1_000_000L);
         result.put("focus.stream.publishedChars", foldPublished.length());
+        if (!foldProviderAttempts.isEmpty()) {
+            result.put("focus.stream.runHash", redactedRunIdentity());
+            result.put("focus.stream.providerAttempts", foldProviderAttempts.stream().map(ProviderStreamObservation::snapshot).toList());
+            result.put("focus.stream.providerAttemptsOmitted", foldProviderAttemptCount - foldProviderAttempts.size());
+        }
         return result;
     }
 
     ChatRunExecutionContext(ChatRunRegistry registry, Long sessionId, String runId, Object commitLease) {
+        this(registry, sessionId, runId, commitLease, null);
+    }
+
+    ChatRunExecutionContext(ChatRunRegistry registry, Long sessionId, String runId, Object commitLease,
+            com.abandonware.ai.addons.budget.TimeBudget totalExecutionDeadline) {
+        this.totalExecutionDeadline = totalExecutionDeadline;
         this.registry = Objects.requireNonNull(registry, "registry");
         this.sessionId = Objects.requireNonNull(sessionId, "sessionId");
         this.runId = Objects.requireNonNull(runId, "runId");
@@ -135,17 +224,24 @@ public final class ChatRunExecutionContext {
         if (Thread.currentThread().isInterrupted() || (run != null && run.isCancellationRequested())) {
             throw new java.util.concurrent.CancellationException("exact chat run cancelled");
         }
+        var deadline = requestDeadline();
+        if (deadline != null && deadline.cancelled())
+            throw new java.util.concurrent.CancellationException("focus_request_cancelled");
+        if (deadline != null && deadline.expired())
+            throw new java.util.concurrent.CancellationException("focus_deadline_exhausted");
     }
 
-    /** Accepted runs retain finite transport waits without inheriting an ingress deadline. */
+    /** Accepted runs waive ingress deadlines; an explicitly installed question deadline still caps waits. */
     public static long capRequestWait(long configuredMillis) {
         throwIfCancelled();
-        if (isAcceptedExecution()) {
+        if (isAcceptedExecution() && requestDeadline() == null) {
             if (configuredMillis <= 0) throw new IllegalArgumentException("positive transport wait required");
             return configuredMillis;
         }
-        var budget = com.abandonware.ai.addons.budget.TimeBudgetContext.get();
-        long remaining = budget == null ? configuredMillis : budget.capWaitMillis(configuredMillis);
+        var root = requestDeadline();
+        var child = com.abandonware.ai.addons.budget.TimeBudgetContext.get();
+        long remaining = root == null ? configuredMillis : root.capWaitMillis(configuredMillis);
+        if (child != null) remaining = child.capWaitMillis(remaining);
         if (remaining <= 0) {
             throw new com.example.lms.llm.gateway.LlmGatewayException("request budget exhausted",
                     com.example.lms.llm.gateway.LlmFailureClass.TIMEOUT_SOFT, "request_budget_exhausted");

@@ -83,7 +83,45 @@
   }
 
   function showOverview(state, fields) {
+    const providerOverview = row => {
+      const count = value => Number.isSafeInteger(value) && value >= 0 && value <= 1000000 ? value : null;
+      const returned = count(row.returnedCount), kept = count(row.afterFilterCount);
+      const received = row.clientAttemptObserved === true && row.providerReceiptObserved === true;
+      let outcome = ["OK", "TRUE_ZERO", "FILTER_ZERO", "FAIL_SOFT", "SKIPPED", "CACHE_HIT", "UNKNOWN"]
+        .includes(row.outcome) ? row.outcome : "UNKNOWN";
+      if (["OK", "TRUE_ZERO", "FILTER_ZERO"].includes(outcome) && !received) outcome = "UNKNOWN";
+      if (outcome === "TRUE_ZERO" && returned !== 0) outcome = "UNKNOWN";
+      if (outcome === "FILTER_ZERO" && !(returned > 0 && kept === 0)) outcome = "UNKNOWN";
+      // Brave emits normal empty results as OK + true_zero, not TRUE_ZERO.
+      if (outcome === "OK" && returned === 0) outcome = row.provider === "brave"
+        && row.failureReason === "true_zero" && kept === 0 ? "TRUE_ZERO" : "UNKNOWN";
+      if (returned !== null && kept !== null && kept > returned) outcome = "UNKNOWN";
+      if (outcome === "SKIPPED" && row.clientAttemptObserved === true) outcome = "UNKNOWN";
+      if (outcome === "CACHE_HIT" && row.cacheHit !== true) outcome = "UNKNOWN";
+      const reason = {
+        TIMEOUT: "시간 초과", RATE_LIMIT: "요청 제한", RATE_LIMIT_LOCAL: "요청 제한",
+        DISABLED: "제공자 비활성", COOLDOWN: "제공자 대기 중", MISSING_KEY: "검색 키 미설정",
+        AUTH_OR_CONFIG: "검색 인증·설정 확인",
+        timeout: "시간 초과", search_timeout: "시간 초과", request_timeout: "시간 초과",
+        rate_limit: "요청 제한", "rate-limit": "요청 제한", http_429: "요청 제한",
+        disabled: "제공자 비활성", provider_disabled: "제공자 비활성",
+        missing_key: "검색 키 미설정", "missing-key": "검색 키 미설정", no_api_key: "검색 키 미설정"
+      };
+      const advice = {OK: "검색 완료", TRUE_ZERO: "검색 결과 0건", FILTER_ZERO: "필터 후 0건",
+        SKIPPED: "검색 미실행", CACHE_HIT: "캐시 사용", UNKNOWN: "결과 미확인"};
+      const knownReason = Object.prototype.hasOwnProperty.call(reason, row.failureReason) ? reason[row.failureReason] : null;
+      const description = ["FAIL_SOFT", "UNKNOWN", "SKIPPED"].includes(outcome)
+        ? knownReason || (outcome === "FAIL_SOFT" ? "검색 오류" : advice[outcome]) : advice[outcome];
+      // Numeric aggregates and missing counts never prove provider success or zero.
+      const counts = ["OK", "TRUE_ZERO", "FILTER_ZERO", "CACHE_HIT"].includes(outcome)
+        ? " · 반환 " + (returned ?? "NOT_OBSERVED") + " · 필터 후 " + (kept ?? "NOT_OBSERVED") : "";
+      return outcome + " (" + description + ")" + counts;
+    };
     const summary = state.summaryFields;
+    for (const key of ["ragRequested", "webRequested"]) {
+      if (Object.prototype.hasOwnProperty.call(fields || {}, key))
+        summary[key] = typeof fields[key] === "boolean" ? fields[key] : null;
+    }
     if (typeof fields?.observedModel === "string" &&
       /^[A-Za-z0-9][A-Za-z0-9._/:+\-]{0,199}$/.test(fields.observedModel)
       && !/^(sk-|AIza|eyJ)/.test(fields.observedModel)) summary.observedModel = fields.observedModel;
@@ -96,13 +134,47 @@
     if (typeof fields?.observedProvider === "string" &&
         /^[A-Za-z0-9_.:-]{1,80}$/.test(fields.observedProvider) &&
         !/^(sk-|AIza|eyJ)/.test(fields.observedProvider)) summary.observedProvider = fields.observedProvider;
+    if (Object.prototype.hasOwnProperty.call(fields || {}, "searchProviders")) {
+      const rows = Array.isArray(fields.searchProviders) ? fields.searchProviders.slice(0, 32) : [];
+      for (const provider of ["brave", "naver"]) {
+        const observations = rows.filter(row => row?.provider === provider);
+        const outcome = observations.length === 1 ? providerOverview(observations[0])
+          : observations.length ? `MULTIPLE_ATTEMPTS(${observations.length})` : "NOT_OBSERVED (실행 영수증 없음)";
+        summary[provider] = outcome;
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(fields || {}, "vectorRetrievals")) {
+      const rows = Array.isArray(fields.vectorRetrievals) ? fields.vectorRetrievals.slice(0, 32) : [];
+      const describe = row => {
+        const n = value => Number.isInteger(value) && value >= 0 && value <= 1000000;
+        const identity = typeof row?.executionId === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(row.executionId);
+        let outcome = ["OK", "ZERO", "FILTER_ZERO", "ERROR", "NOT_RUN", "UNKNOWN"].includes(row?.outcome) ? row.outcome : "UNKNOWN";
+        const attempts = row?.storeAttempts, responses = row?.storeResponses;
+        const raw = row?.rawMatchCount, kept = row?.keptCount;
+        if (!identity || row?.bindingVerified !== true || !n(attempts) || !n(responses) || responses > attempts
+            || (["OK", "ZERO", "FILTER_ZERO"].includes(outcome) &&
+                (!n(raw) || !n(kept) || kept > raw || responses === 0 || responses !== attempts))
+            || (outcome === "OK" && kept <= 0) || (outcome === "ZERO" && (raw !== 0 || kept !== 0))
+            || (outcome === "FILTER_ZERO" && (raw <= 0 || kept !== 0))
+            || (outcome === "NOT_RUN" && attempts !== 0) || (outcome === "ERROR" && (attempts === 0 || responses !== 0))) outcome = "UNKNOWN";
+        const labels = {OK:"검색 완료", ZERO:"검색 결과 0건", FILTER_ZERO:"필터 후 0건", ERROR:"검색 오류", NOT_RUN:"store 미실행", UNKNOWN:"결과 미확인"};
+        return outcome + " (" + labels[outcome] + ")" + (["OK", "ZERO", "FILTER_ZERO"].includes(outcome)
+          ? " · 반환 " + raw + " · 필터 후 " + kept : "");
+      };
+      summary.vectorRetrieval = rows.length === 1 ? describe(rows[0])
+        : rows.length ? `MULTIPLE_EXECUTIONS(${rows.length})` : "미관측";
+    }
     const model = summary.observedModel ?? "NOT_OBSERVED";
     const provider = summary.observedProvider ?? "NOT_OBSERVED";
     const evidence = summary['prompt.citableEvidenceCount'] ?? "NOT_OBSERVED";
     const mode = summary['orch.mode'] ?? "NOT_OBSERVED";
     // The aggregate search signal cannot identify either provider's outcome.
     state.overview.textContent = "이 답변 추적 · 모델: " + model +
-      " · 응답 제공자: " + provider + " · Brave: NOT_OBSERVED · Naver: NOT_OBSERVED" +
+      " · 응답 제공자: " + provider + " · Brave: " + (summary.brave ?? "NOT_OBSERVED") +
+      " · Naver: " + (summary.naver ?? "NOT_OBSERVED") +
+      " · RAG 요청: " + (summary.ragRequested === false ? "OFF (SKIPPED)" : summary.ragRequested === true ? "ON" : "미관측") +
+      " · RAG 실행: " + (summary.vectorRetrieval ?? "미관측") +
+      " · 웹 요청: " + (summary.webRequested === false ? "OFF" : summary.webRequested === true ? "ON" : "미관측") +
       " · 인용 가능한 근거: " + evidence + " · 모드: " + mode;
     state.slot.hidden = !enabled();
     state.summaryAvailable = true;

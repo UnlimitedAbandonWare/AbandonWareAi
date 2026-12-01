@@ -12,15 +12,18 @@ What to run next?
 
 JSON fields: role, lane, verdict, duplicates[], liveWriters[],
 unclaimedEdits[], staleClaims{count,candidates[]}, overlappingClaims[],
-quota{}, laneViolation[], nextCommands[], summaryKo. Advisory by default;
+quota{}, laneViolation[], nextCommands[], summaryKo, toolSelection{}. Advisory by default;
 --strict exits 7 on DUPLICATE_GOAL_LIVE or LANE_VIOLATION.
+--one-line/--for-dot prints a single compact PARALLEL_PREFLIGHT line instead.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 from datetime import datetime, timezone
 import json
 import os
+import re
 from pathlib import Path
 import sys
 
@@ -199,6 +202,58 @@ def build_next_commands(args, plan, lane_id, role):
     return cmds
 
 
+# [WHY 2026-10-25] Advisory-only contract: the pick comes from ONE explicit
+# task's journal purpose — never inferred from goal key or peer journals — and
+# the tool/skill/MCP is never executed (statuses stay NOT_RUN so the verifier
+# can tell "adviser ran" apart from "tool ran").
+def task_tool_selection(root, task):
+    """Advisory from one explicit task; never execute its tool, skill or MCP."""
+    packet = {"advisoryOnly": True, "selectionMode": "automatic-from-explicit-task",
+              "executionStatus": "NOT_RUN", "skillExecutionStatus": "NOT_RUN",
+              "mcpPreflight": {"status": "NOT_RUN", "reason": "connector-availability-not-probed"}}
+    if not task:
+        return {**packet, "status": "skipped", "reason": "task-not-provided"}
+    # [WHY 2026-10-25] Strict task-id allowlist blocks traversal ("../outside")
+    # before the JOURNAL_BASE join; an invalid id fails closed, file unopened.
+    if not isinstance(task, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}", task):
+        return {**packet, "status": "error", "reason": "invalid-task-id"}
+    phase = "task-journal"
+    try:
+        # Reuse the bounded, no-links metadata reader; never enumerate skills
+        # or fall back to a different task when this task cannot be read.
+        metadata = lib.journal_metadata(Path(root) / lib.JOURNAL_BASE / task / "journal.json",
+                                         {"metadata_bytes": 0})
+        if not isinstance(metadata, dict) or metadata.get("schemaVersion") != lib.JOURNAL_SCHEMA:
+            return {**packet, "status": "error", "reason": "task-journal-schema-invalid"}
+        purpose = metadata.get("purpose")
+        if not isinstance(purpose, str) or not purpose.strip():
+            return {**packet, "status": "skipped", "reason": "task-purpose-missing"}
+        phase = "picker"
+        from dot_tool_pick import pick
+        choice = pick(Path(root), purpose)
+        choice.pop("ask", None)  # purpose may be private; output only its hash
+    # [WHY 2026-10-25] Phase-tagged reasons keep a journal denial distinct from
+    # a picker denial, and raw exception text is never emitted — purposes and
+    # paths may be private (tests assert the private marker stays absent).
+    except (FileNotFoundError, NotADirectoryError):
+        return {**packet, "status": "unavailable", "reason": phase + "-missing"}
+    except PermissionError:
+        return {**packet, "status": "denied", "reason": phase + "-access-denied"}
+    except ImportError:
+        return {**packet, "status": "unavailable", "reason": "picker-unavailable"}
+    except (OSError, ValueError, TypeError):
+        return {**packet, "status": "error", "reason": phase + "-invalid-or-unavailable"}
+    # [WHY 2026-10-25] Output carries only sha256(purpose), never the purpose
+    # itself — the journal purpose is user-private text; hash still lets a
+    # reviewer confirm which input produced the pick.
+    return {**packet, "status": "assessed", "inputSource": "task-journal-purpose",
+            "inputSha256": hashlib.sha256(purpose.encode("utf-8")).hexdigest(), "pick": choice}
+
+
+# [WHY 2026-10-25] One run scans all journals, then tool-selection re-reads the
+# caller's own journal; a shared failure scope makes a denied file single-probe
+# and keeps the "denied" verdict stable inside this invocation.
+@lib.journal_metadata_failure_scope()
 def run(root, args):
     plan, lane_id = None, None
     if args.lane:
@@ -249,6 +304,10 @@ def run(root, args):
             "overlappingClaims": overlaps,
             "laneViolation": violations,
             "quota": quota_info,
+            # [WHY 2026-10-25] Always-present field: even "skipped" reports an
+            # explicit status+reason so consumers distinguish a real advisory
+            # from a missing key or an unrun probe.
+            "toolSelection": task_tool_selection(root, args.task),
             "nextCommands": build_next_commands(args, plan, lane_id,
                                                 decision["role"]),
             "summaryKo": summary_ko(verdict, decision["role"],
@@ -256,6 +315,29 @@ def run(root, args):
                                     violations, quota_info)}
     code = 7 if args.strict and (violations or verdict == "DUPLICATE_GOAL_LIVE") else 0
     return body, code
+
+
+# [WHY 2026-10-25] Blocking verdicts only: a live duplicate, a foreign
+# claim/lease overlap and a lane write-scope violation all mean this lane must
+# not write; quiet/handoff duplicates end in TAKEOVER, so they still read GO.
+HOLD_VERDICTS = {"DUPLICATE_GOAL_LIVE", "FOREIGN_CLAIM_OVERLAP", "LANE_VIOLATION"}
+
+
+def one_line(body):
+    """`PARALLEL_PREFLIGHT status=<GO|HOLD> active_lanes=<n> overlaps=<n>`.
+
+    Compact single-line verdict so dot can preflight a lane inside one chat
+    message instead of parsing the full JSON body."""
+    ok = body.get("ok", False)
+    status = "GO" if ok and body.get("verdict") not in HOLD_VERDICTS else "HOLD"
+    # [WHY 2026-10-25] active_lanes = live same-goal peers + open coop writers
+    # touching scope; overlaps = foreign claims/live leases touching scope.
+    # blockingClaims re-derives those same claims, so counting it too would
+    # double-count one foreign claim.
+    active = len(body.get("duplicates") or []) + len(body.get("liveWriters") or [])
+    overlaps = len(body.get("overlappingClaims") or [])
+    return (f"PARALLEL_PREFLIGHT status={status} "
+            f"active_lanes={active} overlaps={overlaps}")
 
 
 def main(argv=None):
@@ -272,9 +354,20 @@ def main(argv=None):
     parser.add_argument("--stale-hours", type=int, default=lib.STALE_CLAIM_HOURS)
     parser.add_argument("--strict", action="store_true")
     parser.add_argument("--json", action="store_true", help="(호환용; 출력은 항상 JSON)")
+    # [WHY 2026-10-25] --for-dot is an alias of --one-line: dispatched briefs
+    # spell the flag either way, and one dest keeps both names on one attribute.
+    parser.add_argument("--one-line", "--for-dot", dest="one_line",
+                        action="store_true",
+                        help="print one compact PARALLEL_PREFLIGHT line instead of JSON")
     args = parser.parse_args(argv)
     body, code = run(Path(args.root).resolve(), args)
-    print(json.dumps(body, ensure_ascii=True, indent=2))
+    # [WHY 2026-10-25] --one-line replaces the whole stdout body, it does not
+    # append to it: dot greps exactly one line, so stray JSON would break the
+    # contract. Default (flag absent) output stays untouched.
+    if args.one_line:
+        print(one_line(body))
+    else:
+        print(json.dumps(body, ensure_ascii=True, indent=2))
     return code
 
 

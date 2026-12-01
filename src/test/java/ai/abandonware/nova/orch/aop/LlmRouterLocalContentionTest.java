@@ -48,6 +48,67 @@ import static org.mockito.Mockito.when;
 class LlmRouterLocalContentionTest {
 
     @Test
+    void typedAdmissionRejectionEscapesLocalTailWithoutTraceEvidence() {
+        for (String reason : List.of("local_contended", "local_backend_busy")) {
+            var failureClass = reason.equals("local_contended")
+                    ? com.example.lms.llm.gateway.LlmFailureClass.SOFT_CIRCUIT_OPEN
+                    : com.example.lms.llm.gateway.LlmFailureClass.RATE_LIMIT_COOLDOWN;
+            var failure = new com.example.lms.llm.gateway.LlmGatewayException("admission refused", failureClass, reason);
+            var primaryCalls = new AtomicInteger(); var fallbackCalls = new AtomicInteger();
+            ChatModel primary = new ChatModel() {
+                public dev.langchain4j.model.chat.response.ChatResponse doChat(dev.langchain4j.model.chat.request.ChatRequest request) {
+                    primaryCalls.incrementAndGet(); throw failure;
+                }
+            };
+            ChatModel fallback = new ChatModel() {
+                public dev.langchain4j.model.chat.response.ChatResponse doChat(dev.langchain4j.model.chat.request.ChatRequest request) {
+                    fallbackCalls.incrementAndGet();
+                    return dev.langchain4j.model.chat.response.ChatResponse.builder()
+                            .aiMessage(dev.langchain4j.data.message.AiMessage.from("CLOUD_OK")).build();
+                }
+            };
+            TraceStore.put("llm.localEndpoint.selectionDecision", "unrelated");
+            var routed = new com.example.lms.llm.gateway.FallbackAwareChatModel(primary,
+                    (failureType, used) -> new com.example.lms.llm.gateway.FallbackAwareChatModel.ResolvedFallback(fallback, "cloud", null),
+                    new LlmGatewayFailureClassifier(), null, "primary", null, null, null, 1)
+                    .withApiFirstPolicy().withRouteProviderLookup(key -> key.equals("primary") ? "local" : "openai")
+                    .withFallbackProviderOrder(List.of("openai", "ollama_3090"));
+            assertEquals("CLOUD_OK", routed.chat(List.of(UserMessage.from("synthetic"))).aiMessage().text());
+            assertEquals(reason.equals("local_backend_busy") ? 2 : 1, primaryCalls.get());
+            assertEquals(1, fallbackCalls.get());
+            TraceStore.clear();
+        }
+    }
+
+    @Test
+    void staleBusyTraceCannotAuthorizeLocalTailEscape() {
+        var failure = new com.example.lms.llm.gateway.LlmGatewayException("generic refusal",
+                com.example.lms.llm.gateway.LlmFailureClass.SOFT_CIRCUIT_OPEN, "provider_unavailable");
+        var fallbackCalls = new AtomicInteger();
+        ChatModel primary = new ChatModel() {
+            public dev.langchain4j.model.chat.response.ChatResponse doChat(dev.langchain4j.model.chat.request.ChatRequest request) {
+                throw failure;
+            }
+        };
+        ChatModel fallback = new ChatModel() {
+            public dev.langchain4j.model.chat.response.ChatResponse doChat(dev.langchain4j.model.chat.request.ChatRequest request) {
+                fallbackCalls.incrementAndGet(); throw new AssertionError("unsafe fallback");
+            }
+        };
+        TraceStore.put("llm.localEndpoint.selectionDecision", "local_backend_busy");
+        var routed = new com.example.lms.llm.gateway.FallbackAwareChatModel(primary,
+                (failureType, used) -> new com.example.lms.llm.gateway.FallbackAwareChatModel.ResolvedFallback(fallback, "cloud", null),
+                new LlmGatewayFailureClassifier(), null, "primary", null, null, null, 1)
+                .withApiFirstPolicy().withRouteProviderLookup(key -> key.equals("primary") ? "local" : "openai")
+                .withFallbackProviderOrder(List.of("openai", "ollama_3090"));
+        var thrown = assertThrows(com.example.lms.llm.gateway.LlmGatewayException.class,
+                () -> routed.chat(List.of(UserMessage.from("synthetic"))));
+        assertEquals("failover_exhausted", thrown.reasonCode());
+        org.junit.jupiter.api.Assertions.assertSame(failure, thrown.getCause());
+        assertEquals(0, fallbackCalls.get());
+    }
+
+    @Test
     void saturatedLocalPrimaryBypassesToEligibleCloudWithLocalContendedReason() throws Throwable {
         try (OpenAiStub local = stub(500, "{\"error\":\"must not be called\"}");
              OpenAiStub cloud = stub(200,

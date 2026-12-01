@@ -120,12 +120,15 @@ def main(argv=None):
     ap = argparse.ArgumentParser(
         description="apply_patch 전 기준 문자열 존재 여부 사전 확인.")
     ap.add_argument("--file", help="대상 파일 경로")
-    ap.add_argument("--needle", help="찾을 기준 문자열 (리터럴)")
-    ap.add_argument("--needle-file", dest="needle_file", help="기준 문자열을 담은 파일")
+    needle_args = ap.add_mutually_exclusive_group()
+    needle_args.add_argument("--needle", help="찾을 기준 문자열 (리터럴)")
+    needle_args.add_argument("--needle-file", dest="needle_file", help="기준 문자열을 담은 파일")
     ap.add_argument("--test", action="store_true", help="자체점검")
     args = ap.parse_args(argv)
 
     if args.test:
+        if any(value is not None for value in (args.file, args.needle, args.needle_file)):
+            ap.error("--test cannot be combined with --file, --needle, or --needle-file")
         return _self_test()
     if not args.file:
         ap.error("--file is required")

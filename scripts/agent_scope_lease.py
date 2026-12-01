@@ -156,7 +156,7 @@ def run_ps(root: Path, action: str, topic=None, owner=None, manifest=None,
     session = os.environ.get("AWX_SCOPE_SESSION_PS1") or str(SESSION_PS1)
     if not Path(session).is_file():
         raise ScopeError("source-edit-session-missing")
-    cmd = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+    cmd = [r"C:\Users\nninn\.cache\codex-runtimes\codex-primary-runtime\dependencies\native\powershell\pwsh.exe", "-NoProfile", "-NonInteractive",
            "-File", session, "-Action", action, "-Root", str(root)]
     if topic:
         cmd += ["-Topic", str(topic)]
@@ -751,8 +751,9 @@ def cmd_stale_reclaim(root: Path, args) -> int:
     if not AUTOFLOW_PY.is_file():
         raise ScopeError("autoflow-tool-missing")
     cmd = [sys.executable, "-B", str(AUTOFLOW_PY), "--root", str(root), "reclaim"]
-    for target in args.targets or []:
-        cmd += ["--targets", target]
+    for group in args.targets or []:
+        for target in (group if isinstance(group, list) else [group]):
+            cmd += ["--targets", target]
     if args.task:
         cmd += ["--task", args.task]
     if args.stale_grace is not None:

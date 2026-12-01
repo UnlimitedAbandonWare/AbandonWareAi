@@ -394,11 +394,13 @@ function Get-CompletionAuditBootstrapDecision {
     param(
         [Parameter(Mandatory = $true)][string]$ProjectRoot,
         [int]$MaxAgeSeconds = 86400,
-        [int]$FutureToleranceSeconds = 300
+        [int]$FutureToleranceSeconds = 300,
+        # WHY: -OutputDir runs reuse/refresh their own audit mirror instead of the canonical var\codex-smoke copy (wave25 residual isolation).
+        [string]$ArtifactPath = ''
     )
 
     $relativePath = 'var/codex-smoke/awx-mcp-completion-audit-current.json'
-    $path = Join-Path $ProjectRoot 'var\codex-smoke\awx-mcp-completion-audit-current.json'
+    $path = if ([string]::IsNullOrWhiteSpace($ArtifactPath)) { Join-Path $ProjectRoot 'var\codex-smoke\awx-mcp-completion-audit-current.json' } else { $ArtifactPath }
     $result = [ordered]@{
         mode = 'cold'
         reuseAllowed = $false
@@ -3215,9 +3217,15 @@ function Get-BrowserUseSmokeSummary {
 }
 
 function Get-PeerEvidenceBusSummary {
-    param([Parameter(Mandatory = $true)][string]$ProjectRoot)
+    param(
+        [Parameter(Mandatory = $true)][string]$ProjectRoot,
+        # WHY: explicit artifact path lets -OutputDir-redirected runs summarize the file they just wrote instead of a stale canonical var\codex-smoke copy.
+        [string]$ArtifactPath = ''
+    )
 
-    $artifactPath = Join-Path $ProjectRoot 'var\codex-smoke\peer-evidence-bus.json'
+    if ([string]::IsNullOrWhiteSpace($ArtifactPath)) {
+        $ArtifactPath = Join-Path $ProjectRoot 'var\codex-smoke\peer-evidence-bus.json'
+    }
     $safePath = Get-SafePacketString -Text $artifactPath -ProjectRoot $ProjectRoot
     if (-not (Test-Path -LiteralPath $artifactPath)) {
         return [ordered]@{
@@ -3515,9 +3523,13 @@ function Test-PeerEvidenceBusReuseCandidate {
 }
 
 function Get-WebProbeRefreshSummary {
-    param([Parameter(Mandatory = $true)][string]$ProjectRoot)
+    param(
+        [Parameter(Mandatory = $true)][string]$ProjectRoot,
+        # WHY: -OutputDir runs summarize the artifact the run just wrote instead of a stale canonical var\codex-smoke copy (wave25 residual isolation).
+        [string]$ArtifactPath = ''
+    )
 
-    $artifactPath = Join-Path $ProjectRoot 'var\codex-smoke\web-probe-refresh.json'
+    $artifactPath = if ([string]::IsNullOrWhiteSpace($ArtifactPath)) { Join-Path $ProjectRoot 'var\codex-smoke\web-probe-refresh.json' } else { $ArtifactPath }
     $safePath = Get-SafePacketString -Text $artifactPath -ProjectRoot $ProjectRoot
     $staleAfterMinutes = 1440
     if (-not (Test-Path -LiteralPath $artifactPath)) {
@@ -4461,7 +4473,10 @@ $blockerStatePath = ''
 $blockerInputsChanged = $false
 if (-not $Status) {
     $Root = Resolve-RepoRoot $Root
-    $blockerStatePath = Join-Path $Root 'var\codex-smoke\goal-next-auto.blocker-state.json'
+    # WHY: blocker-state is goal-next-owned evidence; under -OutputDir it binds to goalEvidenceRoot so a redirected run never rewrites canonical var\codex-smoke (wave25 residual isolation).
+    $goalEvidenceRoot = if (-not [string]::IsNullOrWhiteSpace($OutputDir)) { Resolve-RepoPath -ProjectRoot $Root -PathText $OutputDir } else { Resolve-RepoPath -ProjectRoot $Root -PathText 'var\codex-smoke' }
+    New-Item -ItemType Directory -Force -Path $goalEvidenceRoot | Out-Null
+    $blockerStatePath = Join-Path $goalEvidenceRoot 'goal-next-auto.blocker-state.json'
     $blockerInputIdentity = Get-GoalNextBlockerIdentity -ProjectRoot $Root -Mode $requestMode -RecoveryEvidencePath $RecoveryEvidencePath
     Write-Verbose "[AWX][goal-next-resume] inputIdentity=$blockerInputIdentity"
     $previousBlocker = Read-JsonObjectFromFile -Path $blockerStatePath
@@ -4483,9 +4498,11 @@ if (-not $Status) {
 if ($Status -or $EnsureFresh) {
     $Root = Resolve-RepoRoot $Root
     $defaultSmokeRoot = Resolve-RepoPath -ProjectRoot $Root -PathText 'var\codex-smoke'
-    New-Item -ItemType Directory -Force -Path $defaultSmokeRoot | Out-Null
-    $latestPointerPath = Join-Path $defaultSmokeRoot 'goal-next-auto.latest.json'
-    $statusPath = Join-Path $defaultSmokeRoot 'goal-next-auto.status.json'
+    # WHY: honor -OutputDir for latest/status evidence so temp-safe regeneration of stale mcp_toolbox artifacts never rewrites canonical var\codex-smoke; default runs keep the canonical root.
+    $goalEvidenceRoot = if (-not [string]::IsNullOrWhiteSpace($OutputDir)) { Resolve-RepoPath -ProjectRoot $Root -PathText $OutputDir } else { $defaultSmokeRoot }
+    New-Item -ItemType Directory -Force -Path $goalEvidenceRoot | Out-Null
+    $latestPointerPath = Join-Path $goalEvidenceRoot 'goal-next-auto.latest.json'
+    $statusPath = Join-Path $goalEvidenceRoot 'goal-next-auto.status.json'
     $nowUtc = (Get-Date).ToUniversalTime()
     $generatedAtText = $nowUtc.ToString('o')
     $statusDecision = 'evidence_needed'
@@ -4518,7 +4535,7 @@ if ($Status -or $EnsureFresh) {
     $computerUseSummary = $currentComputerUseSummary
     $currentBrowserUseSummary = Get-BrowserUseSmokeSummary -ProjectRoot $Root
     $browserUseSummary = $currentBrowserUseSummary
-    $currentPeerEvidenceBusSummary = Get-PeerEvidenceBusSummary -ProjectRoot $Root
+    $currentPeerEvidenceBusSummary = Get-PeerEvidenceBusSummary -ProjectRoot $Root -ArtifactPath (Join-Path $goalEvidenceRoot 'peer-evidence-bus.json')
     $peerEvidenceBusSummary = $currentPeerEvidenceBusSummary
     $currentWebProbeRefreshSummary = $null
     $webProbeRefreshSummary = New-OptionalWebProbeRefreshContract
@@ -4803,15 +4820,22 @@ if ($Status -or $EnsureFresh) {
 }
 
 $Root = Resolve-RepoRoot $Root
+# WHY: capture explicit -OutputDir before the default is applied so the evidence root can honor it.
+$goalEvidenceExplicitOutputDir = -not [string]::IsNullOrWhiteSpace($OutputDir)
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
     $OutputDir = 'var\codex-smoke\goal-next-auto'
 }
 $defaultSmokeRoot = Resolve-RepoPath -ProjectRoot $Root -PathText 'var\codex-smoke'
-$completionAuditCanonicalPath = Join-Path $defaultSmokeRoot 'awx-mcp-completion-audit-current.json'
 $OutputDir = Resolve-RepoPath -ProjectRoot $Root -PathText $OutputDir
+# WHY: -OutputDir redirects goal-next latest/status + peer-evidence-bus evidence for temp-safe regeneration
+# of stale mcp_toolbox artifacts; without -OutputDir the canonical var\codex-smoke root is unchanged.
+$goalEvidenceRoot = if ($goalEvidenceExplicitOutputDir) { $OutputDir } else { $defaultSmokeRoot }
+# WHY: completion-audit mirror + breadcrumbs are goal-next-owned evidence; they bind to the same goalEvidenceRoot so an -OutputDir run leaves canonical var\codex-smoke untouched (wave25 residual isolation).
+$completionAuditCanonicalPath = Join-Path $goalEvidenceRoot 'awx-mcp-completion-audit-current.json'
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
-New-Item -ItemType Directory -Force -Path $defaultSmokeRoot | Out-Null
-$breadcrumbTimelinePath = Join-Path $defaultSmokeRoot 'goal-next-auto.breadcrumbs.jsonl'
+# WHY: canonical dir only materializes for default runs; a redirected run leaves var\codex-smoke absent entirely.
+if (-not $goalEvidenceExplicitOutputDir) { New-Item -ItemType Directory -Force -Path $defaultSmokeRoot | Out-Null }
+$breadcrumbTimelinePath = Join-Path $goalEvidenceRoot 'goal-next-auto.breadcrumbs.jsonl'
 $breadcrumbFusionPath = Join-Path $OutputDir 'goal-next-auto.breadcrumb-fusion.json'
 $previousBreadcrumb = Read-LastJsonLine -Path $breadcrumbTimelinePath
 $previousBreadcrumbSummary = New-PreviousBreadcrumbSummary -Previous $previousBreadcrumb
@@ -4822,7 +4846,7 @@ $supabaseSmokeDir = Join-Path $OutputDir 'supabase-readonly-smoke'
 $supabaseApplyDir = Join-Path $OutputDir 'supabase-apply'
 $externalApplyDir = Join-Path $OutputDir 'external-apply'
 $desktopControlLoopPath = Join-Path $OutputDir 'desktop-control-loop.result.json'
-$peerEvidenceBusPath = Join-Path $defaultSmokeRoot 'peer-evidence-bus.json'
+$peerEvidenceBusPath = Join-Path $goalEvidenceRoot 'peer-evidence-bus.json'
 
 $supabaseSmokeSummaryPath = Join-Path $supabaseSmokeDir 'supabase-readonly-snapshot.summary.json'
 $supabaseSmokeLogPath = Join-Path $OutputDir 'supabase-smoke.log'
@@ -4838,7 +4862,7 @@ if ($RequireSupabaseProof) {
     $supabaseSmoke = New-SkippedProcessCapture -Name 'supabase_smoke' -LogPath $supabaseSmokeLogPath -Reason 'supabase-proof-not-requested'
 }
 $supabaseSmokeSummary = Get-SupabaseSmokeSummary -SummaryPath $supabaseSmokeSummaryPath -ProjectRoot $Root
-$defaultSupabaseSmokeDir = Join-Path $defaultSmokeRoot 'supabase-readonly-snapshot'
+$defaultSupabaseSmokeDir = Join-Path $goalEvidenceRoot 'supabase-readonly-snapshot'
 if ($RequireSupabaseProof -and (Test-Path -LiteralPath $supabaseSmokeDir -PathType Container)) {
     New-Item -ItemType Directory -Force -Path $defaultSupabaseSmokeDir | Out-Null
     Get-ChildItem -LiteralPath $supabaseSmokeDir -File -ErrorAction SilentlyContinue | ForEach-Object {
@@ -4993,7 +5017,8 @@ if ($null -eq $peerEvidenceBus) {
     Set-Content -LiteralPath $peerEvidenceBusPath -Value $peerEvidenceBus.Output -Encoding UTF8
 }
 
-$webProbeRefreshPath = Join-Path $defaultSmokeRoot 'web-probe-refresh.json'
+# WHY: web-probe artifact is goal-next-owned evidence; under -OutputDir it binds to goalEvidenceRoot (wave25 residual isolation).
+$webProbeRefreshPath = Join-Path $goalEvidenceRoot 'web-probe-refresh.json'
 $webProbeRefreshLogPath = Join-Path $OutputDir 'web-probe-refresh.log'
 $webProbeRefreshBeforePresent = $false
 $webProbeRefreshBeforeHash = ''
@@ -5011,7 +5036,7 @@ if ($RefreshWebProbe) {
         nodeRole = 'desktop'
         root = $Root
         targetMetric = 'harmony'
-        output_path = 'var/codex-smoke/web-probe-refresh.json'
+        output_path = $webProbeRefreshPath
     } | ConvertTo-Json -Depth 10 -Compress)
     $webProbeRefresh = Invoke-PythonStdinCapture `
         -Name 'web_probe_refresh' `
@@ -5046,7 +5071,7 @@ $completionAuditPreflightArgs = @('--root', $Root, '--output', $completionAuditP
 if ($RequireSupabaseProof) {
     $completionAuditPreflightArgs += '--require-supabase-proof'
 }
-$completionAuditBootstrap = Get-CompletionAuditBootstrapDecision -ProjectRoot $Root
+$completionAuditBootstrap = Get-CompletionAuditBootstrapDecision -ProjectRoot $Root -ArtifactPath $completionAuditCanonicalPath
 if ($completionAuditBootstrap.preflightRequired) {
     $completionAuditPreflight = Invoke-PythonCapture `
         -Name 'completion_audit_preflight' `
@@ -5058,7 +5083,7 @@ if ($completionAuditBootstrap.preflightRequired) {
         -ArtifactLabel 'awx-mcp-completion-audit.preflight.result.json'
     $completionAuditBootstrap['preflightExecuted'] = $true
     if (Test-Path -LiteralPath $completionAuditPreflightOutputPath) {
-        New-Item -ItemType Directory -Force -Path $defaultSmokeRoot | Out-Null
+        New-Item -ItemType Directory -Force -Path $goalEvidenceRoot | Out-Null
         Copy-Item -LiteralPath $completionAuditPreflightOutputPath -Destination $completionAuditCanonicalPath -Force
     }
 } else {
@@ -5096,10 +5121,10 @@ $computerUseSummary = Get-ComputerUseSmokeSummary -ProjectRoot $Root
 $secretHits += [int]$computerUseSummary.secretHits
 $browserUseSummary = Get-BrowserUseSmokeSummary -ProjectRoot $Root
 $secretHits += [int]$browserUseSummary.secretHits
-$peerEvidenceBusSummary = Get-PeerEvidenceBusSummary -ProjectRoot $Root
+$peerEvidenceBusSummary = Get-PeerEvidenceBusSummary -ProjectRoot $Root -ArtifactPath $peerEvidenceBusPath
 $secretHits += [int]$peerEvidenceBusSummary.secretHits
 $webProbeRefreshSummary = if ($RefreshWebProbe) {
-    Get-WebProbeRefreshSummary -ProjectRoot $Root
+    Get-WebProbeRefreshSummary -ProjectRoot $Root -ArtifactPath $webProbeRefreshPath
 } else {
     New-OptionalWebProbeRefreshContract
 }
@@ -5384,8 +5409,8 @@ if ($RequireSupabaseProof -and $null -ne $supabaseExternalInputGate -and [string
     $firstAction = [string]$supabaseExternalInputGate.action
     $firstActionSource = [string]$supabaseExternalInputGate.source
 }
-$latestPointerPath = Join-Path $defaultSmokeRoot 'goal-next-auto.latest.json'
-New-Item -ItemType Directory -Force -Path $defaultSmokeRoot | Out-Null
+$latestPointerPath = Join-Path $goalEvidenceRoot 'goal-next-auto.latest.json'
+New-Item -ItemType Directory -Force -Path $goalEvidenceRoot | Out-Null
 Write-JsonFile -Path $latestPointerPath -Value ([ordered]@{
     schemaVersion = 'awx.goal_next_auto.latest.v1'
     generatedAt = $generatedAtText
@@ -6011,8 +6036,8 @@ Write-JsonFile -Path $digestPath -Value ([ordered]@{
 })
 Write-TextFile -Path $digestMarkdownPath -Value (($digestMarkdownLines | ForEach-Object { Redact-SensitiveText ([string]$_) }) -join "`n")
 
-New-Item -ItemType Directory -Force -Path $defaultSmokeRoot | Out-Null
-$latestPointerPath = Join-Path $defaultSmokeRoot 'goal-next-auto.latest.json'
+New-Item -ItemType Directory -Force -Path $goalEvidenceRoot | Out-Null
+$latestPointerPath = Join-Path $goalEvidenceRoot 'goal-next-auto.latest.json'
 Write-JsonFile -Path $latestPointerPath -Value ([ordered]@{
     schemaVersion = 'awx.goal_next_auto.latest.v1'
     generatedAt = $generatedAtText
@@ -6066,7 +6091,7 @@ Write-JsonFile -Path $latestPointerPath -Value ([ordered]@{
     secretHits = $secretHits
 })
 
-$statusPath = Join-Path $defaultSmokeRoot 'goal-next-auto.status.json'
+$statusPath = Join-Path $goalEvidenceRoot 'goal-next-auto.status.json'
 Write-JsonFile -Path $statusPath -Value ([ordered]@{
     schemaVersion = 'awx.goal_next_auto.status.v1'
     generatedAt = $generatedAtText

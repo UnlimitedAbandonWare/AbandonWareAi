@@ -28,7 +28,7 @@ class NovaFocusServiceTest {
     @Test void sleepCancellationKeepsBusyFenceUntilWorkerExitsAndLateResultCannotReplacePair() throws Exception {
         try(var f=new EpochFixture()){
             doReturn(new NovaFocusAnswer.Result("kept",null)).when(f.answer).answerResult(any(),any(),any(),any(),any(),any(),any(),any());
-            f.ask(1,"first");f.awaitAnswer(1);
+            f.ask(1,"first");f.awaitAnswer(1);f.presented(1);
             var started=new CountDownLatch(1);var release=new CountDownLatch(1);
             doAnswer(call->{started.countDown();assertTrue(release.await(3,TimeUnit.SECONDS));return new NovaFocusAnswer.Result("stale",null);})
                 .when(f.answer).answerResult(any(),any(),any(),any(),any(),any(),any(),any());
@@ -43,7 +43,7 @@ class NovaFocusServiceTest {
             while(Boolean.TRUE.equals(f.service.diagnostics(f.owner,"assist",2).get("busy"))&&System.nanoTime()<deadline)Thread.sleep(5);
             assertEquals(false,f.service.diagnostics(f.owner,"assist",2).get("busy"));assertEquals("kept",f.service.view(f.owner,"assist",2).answerText());
             doReturn(new NovaFocusAnswer.Result("next",null)).when(f.answer).answerResult(any(),any(),any(),any(),any(),any(),any(),any());
-            f.service.maintain();f.awaitAnswer(2);assertEquals("next",f.service.view(f.owner,"assist",2).answerText());
+            f.presented(2);f.service.maintain();f.awaitAnswer(2);assertEquals("next",f.service.view(f.owner,"assist",2).answerText());
         }
     }
     @Test void voiceExitImmediatelyCancelsInFlightAdapterAndLateResultCannotReopen() throws Exception {
@@ -95,6 +95,271 @@ class NovaFocusServiceTest {
             String packet=rows.toString();
             for(String value:List.of("private-question-fixture","private-answer-fixture",v.renderReceiptTicket(),f.owner))
                 assertFalse(packet.contains(value));
+        }
+    }
+    @Test void acceptedPhotoTerminalCarriesFinalAuditAlongTheSameRequestLineage() throws Exception {
+        try(var f=new EpochFixture()){
+            var rows=observe(f.service,mock(com.example.lms.debug.DebugEventStore.class));
+            var d=NovaFocusSettings.defaults();
+            var settings=new NovaFocusSettings(true,d.wakeWord(),d.utteranceQuietMs(),d.followupIdleMs(),d.wakeListenTimeoutMs(),
+                d.presentation(),d.recallEnabled(),d.rememberFactsEnabled(),new NovaFocusSettings.Snapshot(true,"FOLD_REAR"));
+            when(f.history.settings(anyString(),anyString(),anyLong(),any())).thenReturn(new NovaFocusHistoryService.Settings(1,settings));
+            assertEquals(1,f.service.configure(f.owner,"assist",1,0,settings).settingsVersion());
+            var pixels=new java.awt.image.BufferedImage(32,32,java.awt.image.BufferedImage.TYPE_INT_RGB);
+            for(int y=0;y<32;y++)for(int x=0;x<32;x++)pixels.setRGB(x,y,((x/4+y/4)%2==0)?0xffe0a0:0x203080);
+            var encoded=new java.io.ByteArrayOutputStream();assertTrue(javax.imageio.ImageIO.write(pixels,"png",encoded));
+            String image=Base64.getEncoder().encodeToString(encoded.toByteArray());
+            doReturn(new NovaFocusAnswer.Result("SNAPSHOT_USABLE: 1 | ok\nprivate-photo-answer",null))
+                .when(f.answer).answerResult(any(),any(),any(),any(),any(),any(),any(),any());
+            f.ask(1,"private-photo-question");
+            var command=f.service.snapshotCommand(f.owner,"assist",1,f.time.now);assertNotNull(command);
+            assertEquals(true,f.service.snapshotClaim(f.owner,"assist",1,command.requestId(),command.captureId(),"phone").get("granted"));
+            assertEquals(true,f.service.snapshotResult(f.owner,"assist",1,command.requestId(),command.captureId(),image,"image/png",null,"phone").get("accepted"));
+            f.time.now+=300;f.service.maintain();f.awaitAnswer(1);
+            var view=f.service.view(f.owner,"assist",1);assertEquals("private-photo-answer",view.answerText());
+            f.presented(1);
+            for(String stage:List.of("first_visible","presentation_done"))
+                assertTrue(f.service.rendered(new NovaFocusService.Receipt(view.serverInstanceId(),view.activationId(),view.turnId(),view.answerVersion(),view.renderReceiptTicket(),stage)));
+            ((ExecutorService)org.springframework.test.util.ReflectionTestUtils.getField(f.service,"diagnosticWriter")).submit(()->{}).get(2,TimeUnit.SECONDS);
+            var stages=List.of("focus_snapshot_accepted","focus_generation_started","focus_model_attempt","focus_terminal","focus_first_visible","focus_presentation_done");
+            var joined=rows.stream().filter(row->stages.contains(row.get("stage"))).toList();
+            for(String stage:stages)assertEquals(1,joined.stream().filter(row->stage.equals(row.get("stage"))).count(),stage);
+            for(String key:List.of("ownerHash","sessionHash","serverInstanceHash","requestHash","epoch"))
+                assertEquals(1,joined.stream().map(row->row.get(key)).distinct().count(),key);
+            assertTrue(((String)joined.stream().filter(row->"focus_snapshot_accepted".equals(row.get("stage"))).findFirst().orElseThrow().get("captureHash")).matches("hash:[0-9a-f]{12}"));
+            var terminal=joined.stream().filter(row->"focus_terminal".equals(row.get("stage"))).findFirst().orElseThrow();
+            assertEquals("success",terminal.get("outcome"));
+            var terminalModel=(Map<?,?>)terminal.get("answerModel");
+            var sessionModel=(Map<?,?>)f.service.diagnostics(f.owner,"assist",1).get("answerModel");
+            assertEquals(List.of("phone"),sessionModel.get("focus.snapshot.imagesUsed"));
+            assertEquals(List.of("phone"),sessionModel.get("focus.snapshot.sourcesSubmitted"));
+            assertEquals("parsed",sessionModel.get("focus.snapshot.verdict"));
+            for(String key:List.of("focus.snapshot.imagesUsed","focus.snapshot.sourcesSubmitted","focus.snapshot.verdict"))assertEquals(sessionModel.get(key),terminalModel.get(key),key);
+            assertNull(terminalModel.get("focus.request.attemptCount"),"fake adapter cannot prove HTTP/provider count");
+            for(var row:joined){
+                if("focus_snapshot_accepted".equals(row.get("stage")))assertNull(row.get("hardwareRenderedObserved"));
+                else assertEquals(false,row.get("hardwareRenderedObserved"),String.valueOf(row.get("stage")));
+            }
+            for(String raw:List.of(image,"private-photo-question","private-photo-answer",view.renderReceiptTicket(),f.owner))assertFalse(joined.toString().contains(raw));
+            verify(f.answer,times(1)).answerResult(any(),any(),eq(image),eq("image/png"),any(),any(),any(),any());
+        }
+    }
+
+    // Opt-in real browser binding: absent port means NOT_RUN, never a fake browser pass.
+    @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named="AWX_CAMERA_BROWSER_PORT",matches="1819[0-9]")
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+    @org.junit.jupiter.api.Timeout(60)
+    void acceptedPhotoReachesRealBrowserAndSameServiceReceipt(boolean corruptReceiptVersion) throws Exception {
+        int port=Integer.parseInt(System.getenv("AWX_CAMERA_BROWSER_PORT"));
+        var root=java.nio.file.Path.of("").toAbsolutePath().normalize();
+        var artifacts=java.nio.file.Path.of(Objects.requireNonNull(System.getenv("AWX_CAMERA_BROWSER_OUTPUT"))).toAbsolutePath().normalize();
+        assertTrue(artifacts.startsWith(root.resolve("data/agent-handoff/codex-autonomy")),"browser artifacts must remain task-scoped");
+        java.nio.file.Files.createDirectories(artifacts);
+        String mode=corruptReceiptVersion?"stale":"accepted";
+        var requests=new java.util.concurrent.atomic.AtomicInteger();
+        var accepted=new java.util.concurrent.CopyOnWriteArrayList<String>();
+        var statuses=new java.util.concurrent.CopyOnWriteArrayList<Integer>();
+        var server=com.sun.net.httpserver.HttpServer.create();
+        var workers=Executors.newCachedThreadPool();server.setExecutor(workers);
+        Process browser=null;
+        java.nio.file.Files.write(artifacts.resolve(mode+"-bridge-progress.json"),NovaFocusModelSelectionTest.JSON.writeValueAsBytes(Map.of("requests",0,"accepted",List.of())));
+        try(var f=new EpochFixture(typedAdapter(),"lens")){
+            var rows=observe(f.service,mock(com.example.lms.debug.DebugEventStore.class));
+            var d=NovaFocusSettings.defaults();
+            var settings=new NovaFocusSettings(true,d.wakeWord(),d.utteranceQuietMs(),d.followupIdleMs(),d.wakeListenTimeoutMs(),
+                d.presentation(),d.recallEnabled(),d.rememberFactsEnabled(),new NovaFocusSettings.Snapshot(true,"FOLD_REAR"));
+            when(f.history.settings(anyString(),anyString(),anyLong(),any())).thenReturn(new NovaFocusHistoryService.Settings(1,settings));
+            f.service.configure(f.owner,"assist",1,0,settings);
+            var pixels=new java.awt.image.BufferedImage(32,32,java.awt.image.BufferedImage.TYPE_INT_RGB);
+            for(int y=0;y<32;y++)for(int x=0;x<32;x++)pixels.setRGB(x,y,((x/4+y/4)%2==0)?0xffe0a0:0x203080);
+            var encoded=new java.io.ByteArrayOutputStream();assertTrue(javax.imageio.ImageIO.write(pixels,"png",encoded));
+            String image=Base64.getEncoder().encodeToString(encoded.toByteArray());
+            doReturn(new NovaFocusAnswer.Result("SNAPSHOT_USABLE: 1 | ok\nsynthetic photo answer",null))
+                .when(f.answer).answerResult(any(),any(),any(),any(),any(),any(),any(),any());
+            f.ask(1,"synthetic-photo-question");
+            var command=f.service.snapshotCommand(f.owner,"assist",1,f.time.now);assertNotNull(command);
+            assertEquals(true,f.service.snapshotClaim(f.owner,"assist",1,command.requestId(),command.captureId(),"phone").get("granted"));
+            assertEquals(true,f.service.snapshotResult(f.owner,"assist",1,command.requestId(),command.captureId(),image,"image/png",null,"phone").get("accepted"));
+            f.time.now+=300;f.service.maintain();f.awaitAnswer(1);
+            var view=f.service.view(f.owner,"assist",1);assertEquals("synthetic photo answer",view.answerText());
+            assertEquals("lens",view.renderTarget());assertNotNull(view.forTarget("lens").renderReceiptTicket(),"real browser must receive receipt authority");
+            // Mirror the controller's existing immutable lens projection; keep all receipt identity fields.
+            server.createContext("/api/assist/display/lens/text",exchange->{
+                try{byte[] body=NovaFocusModelSelectionTest.JSON.writeValueAsBytes(new DisplayConversateController.LensText("","",null,0,0,null,f.service.view(f.owner,"assist",1).forTarget("lens")));
+                    exchange.getResponseHeaders().set("Content-Type","application/json");exchange.getResponseHeaders().set("Cache-Control","no-store");
+                    exchange.sendResponseHeaders(200,body.length);exchange.getResponseBody().write(body);
+                }finally{exchange.close();}
+            });
+            server.createContext("/api/assist/display/focus/rendered",exchange->{
+                try{
+                    byte[] raw=exchange.getRequestBody().readNBytes(8193);
+                    boolean ok=false;String event="invalid";
+                    if("POST".equals(exchange.getRequestMethod())&&raw.length<=8192){
+                        var receipt=NovaFocusModelSelectionTest.JSON.readValue(raw,NovaFocusService.Receipt.class);
+                        event=receipt.event();ok=f.service.rendered(receipt);
+                    }
+                    requests.incrementAndGet();int status=ok?200:409;statuses.add(status);if(ok)accepted.add(event);
+                    byte[] body=NovaFocusModelSelectionTest.JSON.writeValueAsBytes(ok?Map.of("received",true):Map.of("error","focus_receipt_stale"));
+                    exchange.getResponseHeaders().set("Content-Type","application/json");exchange.getResponseHeaders().set("Cache-Control","no-store");
+                    exchange.getResponseHeaders().set("X-Test-Receipt-Accepted",Boolean.toString(ok));exchange.getResponseHeaders().set("X-Test-Reason-Code",ok?"none":"focus_receipt_stale");
+                    exchange.sendResponseHeaders(status,body.length);exchange.getResponseBody().write(body);
+                    java.nio.file.Files.write(artifacts.resolve(mode+"-bridge-progress.json"),NovaFocusModelSelectionTest.JSON.writeValueAsBytes(Map.of("requests",requests.get(),"accepted",accepted,"httpStatuses",statuses)));
+                }finally{exchange.close();}
+            });
+            String html="""
+                <!doctype html><meta charset="utf-8"><title>Synthetic Focus fixture</title>
+                <style>body{margin:0;background:#111;color:white}.stage{width:800px;height:580px;padding:24px;box-sizing:border-box}
+                #nova-answer{width:740px;height:260px;font:26px/32.5px sans-serif;overflow:hidden}[hidden]{display:none!important}</style>
+                <main class="stage"><div id="transcript"></div><div id="hint"></div><div id="status"></div>
+                <section id="nova-focus" hidden><div id="nova-status"></div><div id="nova-draft"></div><div id="nova-question"></div><div id="nova-answer"></div></section></main>
+                <script src="/assets/display/display-focus-flow.js"></script><script src="/assets/display/display-focus.js"></script><script src="/assets/display/meta/receiver.js"></script>
+                """;
+            var scripts=Set.of("/assets/display/display-focus-flow.js","/assets/display/display-focus.js","/assets/display/meta/receiver.js");
+            server.createContext("/",exchange->{
+                try{
+                    String path=exchange.getRequestURI().getPath();byte[] body;String type;
+                    if("/".equals(path)){body=html.getBytes(java.nio.charset.StandardCharsets.UTF_8);type="text/html; charset=utf-8";}
+                    else if(scripts.contains(path)){body=java.nio.file.Files.readAllBytes(root.resolve("main/resources/static"+path));type="text/javascript; charset=utf-8";}
+                    else{exchange.sendResponseHeaders(404,-1);return;}
+                    exchange.getResponseHeaders().set("Content-Type",type);exchange.getResponseHeaders().set("Cache-Control","no-store");
+                    exchange.sendResponseHeaders(200,body.length);exchange.getResponseBody().write(body);
+                }finally{exchange.close();}
+            });
+            server.bind(new java.net.InetSocketAddress("127.0.0.1",port),0);server.start();
+            var builder=new ProcessBuilder("node",root.resolve("src/test/js/camera-focus-browser.cjs").toString(),Integer.toString(port),artifacts.toString(),mode)
+                .directory(root.toFile()).redirectOutput(artifacts.resolve(mode+"-driver.log").toFile()).redirectError(ProcessBuilder.Redirect.DISCARD);
+            builder.environment().keySet().removeIf(k->!Set.of("PATH","PATHEXT","SYSTEMROOT","WINDIR","TEMP","TMP","USERPROFILE","LOCALAPPDATA","NODE_PATH","PROGRAMFILES","PROGRAMFILES(X86)","PROGRAMW6432","SYSTEMDRIVE","COMSPEC","HOMEDRIVE").contains(k.toUpperCase(Locale.ROOT)));
+            browser=builder.start();assertTrue(browser.waitFor(40,TimeUnit.SECONDS),"owned browser driver deadline");
+            assertEquals(0,browser.exitValue(),"real browser proof failed; inspect sanitized driver result");
+            ((ExecutorService)org.springframework.test.util.ReflectionTestUtils.getField(f.service,"diagnosticWriter")).submit(()->{}).get(2,TimeUnit.SECONDS);
+            assertTrue(requests.get()>0,"no actual receipt reached server");
+            if(corruptReceiptVersion){assertTrue(accepted.isEmpty());assertTrue(statuses.stream().allMatch(status->status==409));}
+            else{assertEquals(List.of("first_visible","presentation_done"),accepted);assertEquals(List.of(200,200),statuses);}
+            var stages=List.of("focus_snapshot_accepted","focus_generation_started","focus_model_attempt","focus_terminal","focus_first_visible","focus_presentation_done");
+            var joined=rows.stream().filter(row->stages.contains(row.get("stage"))).toList();
+            for(String stage:stages)assertEquals(corruptReceiptVersion&&Set.of("focus_first_visible","focus_presentation_done").contains(stage)?0:1,joined.stream().filter(row->stage.equals(row.get("stage"))).count(),stage);
+            for(String key:List.of("ownerHash","sessionHash","serverInstanceHash","requestHash","epoch"))assertEquals(1,joined.stream().map(row->row.get(key)).distinct().count(),key);
+            for(String raw:List.of(image,view.renderReceiptTicket(),f.owner,"synthetic-photo-question","synthetic photo answer"))assertFalse(joined.toString().contains(raw));
+            var snapshot=joined.stream().filter(row->"focus_snapshot_accepted".equals(row.get("stage"))).findFirst().orElseThrow();
+            var evidence=new LinkedHashMap<String,Object>();evidence.put("mode",mode);evidence.put("requestHash",snapshot.get("requestHash"));evidence.put("captureHash",snapshot.get("captureHash"));
+            evidence.put("epoch",snapshot.get("epoch"));evidence.put("stages",joined.stream().map(row->row.get("stage")).toList());evidence.put("receiptHttpStatuses",statuses);
+            evidence.put("receiptEventsAccepted",accepted);evidence.put("evidenceBoundary","real_edge_dom_same_service_synthetic_binding");evidence.put("hardwareRenderedObserved",false);evidence.put("providerWireObserved",false);
+            java.nio.file.Files.write(artifacts.resolve(mode+"-service.json"),NovaFocusModelSelectionTest.JSON.writerWithDefaultPrettyPrinter().writeValueAsBytes(evidence));
+            verify(f.answer,times(1)).answerResult(any(),any(),eq(image),eq("image/png"),any(),any(),any(),any());
+        }finally{
+            if(browser!=null&&browser.isAlive()){browser.descendants().forEach(ProcessHandle::destroy);browser.destroyForcibly();browser.waitFor(2,TimeUnit.SECONDS);}
+            server.stop(0);workers.shutdownNow();assertTrue(workers.awaitTermination(3,TimeUnit.SECONDS));
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+    @org.junit.jupiter.api.Timeout(15)
+    void photoRetryReminderContinuationHasSeparateSyntheticHttpBoundAndExactCancel(boolean cancelAtSeventh) throws Exception {
+        var adapterCalls=new java.util.concurrent.atomic.AtomicInteger();
+        var modelCalls=new java.util.concurrent.atomic.AtomicInteger();
+        var receivedHttp=new java.util.concurrent.atomic.AtomicInteger();
+        var cancellationEvents=new java.util.concurrent.atomic.AtomicInteger();
+        var seventhReceived=new CountDownLatch(1);var releaseSeventh=new CountDownLatch(1);var seventhExited=new CountDownLatch(1);
+        var registry=spy(new com.example.lms.service.chat.ChatRunRegistry());
+        org.springframework.test.util.ReflectionTestUtils.setField(registry,"replayCapacity",16);
+        org.springframework.test.util.ReflectionTestUtils.setField(registry,"ttlSeconds",300);
+        var admitted=new java.util.concurrent.atomic.AtomicReference<com.example.lms.service.chat.ChatRunExecutionContext>();
+        var chat=mock(com.example.lms.service.ChatService.class);
+        var adapter=spy(new NovaFocusAnswerService(chat,mock(com.example.lms.api.PublicRequestBudgetGuard.class),registry));
+        var server=com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1",0),0);
+        var serverWorkers=Executors.newCachedThreadPool();server.setExecutor(serverWorkers);
+        server.createContext("/synthetic",exchange->{
+            int call=receivedHttp.incrementAndGet();
+            try{
+                if(cancelAtSeventh&&call==7){seventhReceived.countDown();releaseSeventh.await();}
+                byte[] body=Integer.toString(call).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(call==2||call==6?503:200,body.length);exchange.getResponseBody().write(body);
+            }catch(InterruptedException stopped){Thread.currentThread().interrupt();}
+             catch(java.io.IOException closed){if(!(cancelAtSeventh&&call==7))throw new RuntimeException("synthetic fixture transport failed",closed);}
+            finally{exchange.close();}
+        });
+        server.start();
+        var client=java.net.http.HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
+        var uri=java.net.URI.create("http://127.0.0.1:"+server.getAddress().getPort()+"/synthetic");
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(com.example.lms.llm.TimedChatModelCaller.class,"resetSharedExecutorForTest",1,1);
+        try(var f=new EpochFixture(adapter)){
+            var rows=observe(f.service,mock(com.example.lms.debug.DebugEventStore.class));
+            var d=NovaFocusSettings.defaults();
+            var settings=new NovaFocusSettings(true,d.wakeWord(),d.utteranceQuietMs(),d.followupIdleMs(),d.wakeListenTimeoutMs(),
+                d.presentation(),d.recallEnabled(),d.rememberFactsEnabled(),new NovaFocusSettings.Snapshot(true,"FOLD_REAR"));
+            var settingsTree=(com.fasterxml.jackson.databind.node.ObjectNode)NovaFocusModelSelectionTest.JSON.valueToTree(settings);
+            settingsTree.set("answerSelection",NovaFocusModelSelectionTest.JSON.readTree("{\"mode\":\"FIXED\",\"modelId\":\"gpt-5.6-sol\"}"));
+            settings=NovaFocusModelSelectionTest.JSON.treeToValue(settingsTree,NovaFocusSettings.class);assertNull(settings.answerSelection().routing());
+            when(f.history.settings(anyString(),anyString(),anyLong(),any())).thenReturn(new NovaFocusHistoryService.Settings(1,settings));
+            assertEquals(1,f.service.configure(f.owner,"assist",1,0,settings).settingsVersion());
+            var pixels=new java.awt.image.BufferedImage(32,32,java.awt.image.BufferedImage.TYPE_INT_RGB);
+            for(int y=0;y<32;y++)for(int x=0;x<32;x++)pixels.setRGB(x,y,((x/4+y/4)%2==0)?0xffe0a0:0x203080);
+            var encoded=new java.io.ByteArrayOutputStream();assertTrue(javax.imageio.ImageIO.write(pixels,"png",encoded));
+            String image=Base64.getEncoder().encodeToString(encoded.toByteArray());
+            dev.langchain4j.model.chat.ChatModel model=new dev.langchain4j.model.chat.ChatModel(){
+                @Override public dev.langchain4j.model.chat.response.ChatResponse doChat(dev.langchain4j.model.chat.request.ChatRequest request){
+                    int entry=modelCalls.incrementAndGet();
+                    try{
+                        var response=client.send(java.net.http.HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(5))
+                            .POST(java.net.http.HttpRequest.BodyPublishers.noBody()).build(),java.net.http.HttpResponse.BodyHandlers.ofString());
+                        int received=Integer.parseInt(response.body());assertEquals(entry,received);
+                        if(response.statusCode()==503)throw new com.example.lms.llm.ModelSelectionException("backend_unavailable");
+                        String text=(received%2==1)?"synthetic prefix\n":received==8?"SNAPSHOT_USABLE: 1 | ok\nsynthetic final":"synthetic unmarked";
+                        return dev.langchain4j.model.chat.response.ChatResponse.builder().aiMessage(dev.langchain4j.data.message.AiMessage.from(text))
+                            .finishReason(received%2==1?dev.langchain4j.model.output.FinishReason.LENGTH:dev.langchain4j.model.output.FinishReason.STOP).build();
+                    }catch(InterruptedException stopped){Thread.currentThread().interrupt();throw new CancellationException("synthetic transport cancelled");}
+                     catch(java.io.IOException failed){throw new AssertionError("synthetic transport failed",failed);}
+                    finally{if(entry==7)seventhExited.countDown();}
+                }
+            };
+            doAnswer(call->{adapterCalls.incrementAndGet();assertEquals(image,call.getArgument(2));return call.callRealMethod();})
+                .when(adapter).answerResult(any(),any(),any(),any(),any(),any(),any(),any());
+            when(chat.continueChat(any(),isNull(),any())).thenAnswer(call->{
+                com.example.lms.dto.ChatRequestDto dto=call.getArgument(0);
+                var run=com.example.lms.service.chat.ChatRunExecutionContext.current();assertNotNull(run);admitted.set(run);
+                run.observeCancellation("synthetic-composition",at->cancellationEvents.incrementAndGet());
+                assertEquals(image,dto.getImageBase64());
+                // This OpenAI-shaped test id selects the existing continuation branch; no provider is contacted.
+                var response=com.example.lms.llm.TimedChatModelCaller.chatResponse(model,
+                    List.of(dev.langchain4j.data.message.UserMessage.from(dev.langchain4j.data.message.TextContent.from(dto.getMessage()),
+                        dev.langchain4j.data.message.ImageContent.from(dto.getImageBase64(),dto.getImageMediaType()))),
+                    Duration.ofSeconds(5),"chat_draft","gpt-5.6-sol",null,null);
+                return com.example.lms.service.ChatResult.of(response.aiMessage().text(),"gpt-5.6-sol",false);
+            });
+            f.ask(1,"synthetic-photo-question");var command=f.service.snapshotCommand(f.owner,"assist",1,f.time.now);assertNotNull(command);
+            assertEquals(true,f.service.snapshotClaim(f.owner,"assist",1,command.requestId(),command.captureId(),"phone").get("granted"));
+            assertEquals(true,f.service.snapshotResult(f.owner,"assist",1,command.requestId(),command.captureId(),image,"image/png",null,"phone").get("accepted"));
+            f.time.now+=300;f.service.maintain();
+            if(cancelAtSeventh){
+                assertTrue(seventhReceived.await(3,TimeUnit.SECONDS));f.service.close(f.owner,"assist",1,"user_closed");
+                assertTrue(seventhExited.await(2,TimeUnit.SECONDS));
+                long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(2);
+                while(Boolean.TRUE.equals(f.service.diagnostics(f.owner,"assist",1).get("busy"))&&System.nanoTime()<until)Thread.sleep(5);
+                assertEquals(false,f.service.diagnostics(f.owner,"assist",1).get("busy"));
+                assertFalse(f.service.view(f.owner,"assist",1).active());assertEquals("",f.service.view(f.owner,"assist",1).answerText());
+                assertEquals(1,cancellationEvents.get());assertEquals(7,modelCalls.get());assertEquals(7,receivedHttp.get());
+                verify(registry).cancelExact(7L,admitted.get().clientToken());
+            }else{
+                f.awaitAnswer(1);assertTrue(f.service.view(f.owner,"assist",1).answerText().contains("synthetic final"));f.presented(1);
+                assertEquals(8,modelCalls.get());assertEquals(8,receivedHttp.get());assertEquals(0,cancellationEvents.get());
+            }
+            awaitRows(rows,"focus_terminal");
+            ((ExecutorService)org.springframework.test.util.ReflectionTestUtils.getField(f.service,"diagnosticWriter")).submit(()->{}).get(2,TimeUnit.SECONDS);
+            assertEquals(4,adapterCalls.get());assertEquals(1,rows.stream().filter(row->"focus_generation_started".equals(row.get("stage"))).count());
+            assertEquals(4,rows.stream().filter(row->"focus_model_attempt".equals(row.get("stage"))&&"attempted".equals(row.get("outcome"))).count());
+            assertEquals(List.of(1,2,1,2),rows.stream().filter(row->"focus_model_attempt".equals(row.get("stage"))&&"attempted".equals(row.get("outcome"))).map(row->row.get("attempt")).toList());
+            assertEquals(1,rows.stream().filter(row->"focus_terminal".equals(row.get("stage"))).count());
+            assertEquals(cancelAtSeventh?0:1,rows.stream().filter(row->"focus_terminal".equals(row.get("stage"))&&"success".equals(row.get("outcome"))).count());
+            assertEquals(cancelAtSeventh?0:1,rows.stream().filter(row->"focus_first_visible".equals(row.get("stage"))).count());
+            assertEquals(cancelAtSeventh?0:1,rows.stream().filter(row->"focus_presentation_done".equals(row.get("stage"))).count());
+            verify(f.history,times(1)).accept(anyString(),anyString(),anyString(),anyString(),anyString());
+        }finally{
+            releaseSeventh.countDown();server.stop(0);serverWorkers.shutdownNow();assertTrue(serverWorkers.awaitTermination(2,TimeUnit.SECONDS));
+            Boolean stopped=org.springframework.test.util.ReflectionTestUtils.invokeMethod(com.example.lms.llm.TimedChatModelCaller.class,"shutdownSharedExecutorForTest",1000L);
+            assertEquals(Boolean.TRUE,stopped);
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(registry,"shutdown");
         }
     }
     @Test void blockedDiagnosticSinkDoesNotHoldCaptureStateAndKeepsOriginalEpoch() throws Exception {
@@ -173,8 +438,8 @@ class NovaFocusServiceTest {
             assertEquals("presentation_unconfirmed",waiting.reason());assertEquals("answer",waiting.answerText());assertTrue(waiting.renderReceiptTicket().isEmpty());
             assertEquals(false,f.service.diagnostics(f.owner,"assist",1).get("busy"));assertEquals(false,f.service.diagnostics(f.owner,"assist",1).get("snapshotPending"));
             assertEquals(false,rows.stream().filter(r->"focus_terminal".equals(r.get("stage"))).findFirst().orElseThrow().get("hardwareRenderedObserved"));
-            f.ask(1,"after-unconfirmed");f.awaitAnswer(1);assertTrue(f.service.view(f.owner,"assist",1).active());
-            verify(f.answer,times(2)).answerResult(any(),any(),any(),any(),any(),any(),any(),any());
+            f.ask(1,"after-unconfirmed");assertEquals(1,f.service.diagnostics(f.owner,"assist",1).get("bufferedQuestions"));assertTrue(f.service.view(f.owner,"assist",1).active());
+            verify(f.answer,times(1)).answerResult(any(),any(),any(),any(),any(),any(),any(),any());
             assertFalse(rows.stream().anyMatch(r->"focus_lifecycle_closed".equals(r.get("stage"))));
         }
     }
@@ -233,6 +498,74 @@ class NovaFocusServiceTest {
             assertEquals("success",rows.get(6).get("outcome"));
         }
     }
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"current","partial"})
+    void failedAttemptCallbacksCannotRemainCurrentDuringRetry(String probe) throws Exception {
+        try(var f=new EpochFixture()){
+            var oldCurrent=new java.util.concurrent.atomic.AtomicReference<java.util.function.BooleanSupplier>();
+            var oldPartial=new java.util.concurrent.atomic.AtomicReference<java.util.function.Consumer<String>>();
+            var retryCurrent=new java.util.concurrent.atomic.AtomicReference<java.util.function.BooleanSupplier>();
+            var attempts=new java.util.concurrent.atomic.AtomicInteger();
+            var retryStarted=new CountDownLatch(1);var finish=new CountDownLatch(1);
+            doAnswer(call->{
+                if(attempts.incrementAndGet()==1){
+                    oldCurrent.set(call.getArgument(6));oldPartial.set(call.getArgument(7));
+                    throw new RuntimeException(new TimeoutException("synthetic timeout"));
+                }
+                retryCurrent.set(call.getArgument(6));retryStarted.countDown();
+                assertTrue(finish.await(5,TimeUnit.SECONDS));
+                java.util.function.Consumer<String> partial=call.getArgument(7);
+                partial.accept("recovered");
+                return new NovaFocusAnswer.Result("recovered-answer",null);
+            }).when(f.answer).answerResult(any(),any(),any(),any(),any(),any(),any(),any());
+            try{
+                f.ask(1,"retry-callback-probe");assertTrue(retryStarted.await(3,TimeUnit.SECONDS));
+                assertTrue(retryCurrent.get().getAsBoolean(),"live retry must remain current");
+                if(probe.equals("current"))assertFalse(oldCurrent.get().getAsBoolean(),"failed attempt must be stale before retry publishes");
+                else assertThrows(CancellationException.class,()->oldPartial.get().accept("stale first attempt"));
+                assertEquals("",f.service.view(f.owner,"assist",1).answerText());
+            }finally{finish.countDown();}
+            f.awaitAnswer(1);
+            assertEquals("recovered-answer",f.service.view(f.owner,"assist",1).answerText());
+            assertFalse(retryCurrent.get().getAsBoolean(),"completed successful attempt must also become stale");
+            assertEquals(2,attempts.get());
+            verify(f.answer,times(2)).answerResult(any(),any(),any(),any(),any(),any(),any(),any());
+        }
+    }
+    @Test void followupWithoutCurrentPartialRetriesDespitePreviousAnswerVersion() throws Exception {
+        try(var f=new EpochFixture()){
+            doReturn(new NovaFocusAnswer.Result("first-answer",null)).when(f.answer)
+                .answerResult(any(),any(),any(),any(),any(),any(),any(),any());
+            f.ask(1,"first");f.awaitAnswer(1);f.presented(1);
+            long previousVersion=f.service.view(f.owner,"assist",1).answerVersion();
+            assertTrue(previousVersion>0);
+            doThrow(new RuntimeException(new java.util.concurrent.TimeoutException("synthetic timeout")))
+                .doReturn(new NovaFocusAnswer.Result("recovered-followup",null)).when(f.answer)
+                .answerResult(any(),any(),any(),any(),any(),any(),any(),any());
+            f.ask(1,"followup");f.awaitAnswer(1);
+            assertEquals("recovered-followup",f.service.view(f.owner,"assist",1).answerText());
+            assertTrue(f.service.view(f.owner,"assist",1).answerVersion()>previousVersion);
+            verify(f.answer,times(3)).answerResult(any(),any(),any(),any(),any(),any(),any(),any());
+        }
+    }
+    @Test void currentPartialStillPinsTheFirstAttemptAfterPreviousAnswer() throws Exception {
+        try(var f=new EpochFixture()){
+            var rows=observe(f.service,mock(com.example.lms.debug.DebugEventStore.class));
+            doReturn(new NovaFocusAnswer.Result("first-answer",null)).when(f.answer)
+                .answerResult(any(),any(),any(),any(),any(),any(),any(),any());
+            f.ask(1,"first");f.awaitAnswer(1);f.presented(1);
+            doAnswer(call->{
+                java.util.function.Consumer<String> partial=call.getArgument(7);
+                partial.accept("current partial");
+                throw new RuntimeException(new java.util.concurrent.TimeoutException("synthetic timeout"));
+            }).when(f.answer).answerResult(any(),any(),any(),any(),any(),any(),any(),any());
+            f.ask(1,"followup");
+            long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(3);
+            while(System.nanoTime()<deadline&&rows.stream().filter(r->"focus_terminal".equals(r.get("stage"))).count()<2)Thread.sleep(5);
+            assertEquals(2,rows.stream().filter(r->"focus_terminal".equals(r.get("stage"))).count());
+            verify(f.answer,times(2)).answerResult(any(),any(),any(),any(),any(),any(),any(),any());
+        }
+    }
     @Test void allAttemptsFailingKeepsFocusWithUnavailableAndTheRealReasonCode() throws Exception {
         try(var f=new EpochFixture()){
             var rows=observe(f.service,mock(com.example.lms.debug.DebugEventStore.class));
@@ -265,10 +598,29 @@ class NovaFocusServiceTest {
             assertEquals("focus_answer_unavailable",f.service.view(f.owner,"assist",1).reason());
         }
     }
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"401,false","403,false","429,false","429,true","0,true"})
+    void providerAuthAndRateLimitsCannotReplayTheFocusAdapter(int status,boolean wrapped) throws Exception {
+        try(var f=new EpochFixture()){
+            var rows=observe(f.service,mock(com.example.lms.debug.DebugEventStore.class));
+            RuntimeException failure=status==0?new com.example.lms.llm.ModelSelectionException("rate_limited")
+                :new dev.langchain4j.exception.HttpException(status,"synthetic_rate_limit");
+            if(wrapped)failure=new RuntimeException("synthetic_wrapper",failure);
+            doThrow(failure).doReturn(new NovaFocusAnswer.Result("unexpected-replay",null)).when(f.answer)
+                .answerResult(any(),any(),any(),any(),any(),any(),any(),any());
+            f.ask(1,"probe");awaitRows(rows,"focus_terminal");
+            verify(f.answer,times(1)).answerResult(any(),any(),any(),any(),any(),any(),any(),any());
+            assertEquals("",f.service.view(f.owner,"assist",1).answerText());
+            assertEquals("focus_answer_unavailable",f.service.view(f.owner,"assist",1).reason());
+            if(status==429||status==0)assertEquals("llm_rate_limited",rows.stream()
+                .filter(r->"focus_terminal".equals(r.get("stage"))).findFirst().orElseThrow().get("reasonCode"));
+        }
+    }
     private static NovaFocusAnswer typedAdapter(){
         var adapter=mock(NovaFocusAnswer.class);
         doCallRealMethod().when(adapter).answerResult(any(),any(),any(),any(),any(),any(),any());
         doCallRealMethod().when(adapter).answerResult(any(),any(),any(),any(),any(),any(),any(),any());
+        doCallRealMethod().when(adapter).answerResultImages(any(),any(),anyList(),any(),any(),any(),any());
         return adapter;
     }
     @org.junit.jupiter.params.ParameterizedTest
@@ -479,9 +831,12 @@ class NovaFocusServiceTest {
         final String owner="a".repeat(64);
         final Time time=new Time();
         final NovaFocusHistoryService history=mock(NovaFocusHistoryService.class);
-        final NovaFocusAnswer answer=typedAdapter();
+        final NovaFocusAnswer answer;
         final NovaFocusService service;
-        EpochFixture(){
+        EpochFixture(){this(typedAdapter());}
+        EpochFixture(NovaFocusAnswer answer){this(answer,"fold");}
+        EpochFixture(NovaFocusAnswer answer,String renderTarget){
+            this.answer=answer;
             @SuppressWarnings("unchecked") ObjectProvider<NovaFocusAnswer> provider=mock(ObjectProvider.class);
             when(provider.getIfAvailable()).thenReturn(answer);
             when(history.settings(anyString(),anyString())).thenReturn(new NovaFocusHistoryService.Settings(0,NovaFocusSettings.defaults()));
@@ -491,7 +846,7 @@ class NovaFocusServiceTest {
                 new NovaFocusHistoryService.Accepted("turn-"+sequence.incrementAndGet(),7L,"ACCEPTED",true));
             when(history.terminal(anyString(),anyString(),anyString(),eq("COMPLETED"),anyString())).thenReturn(true);
             service=new NovaFocusService(history,provider,new PublicChatAdmissionGuard(),time);
-            service.attach(owner,"live","assist",1);service.open(owner,"assist",1,"fold");
+            service.attach(owner,"live","assist",1);service.open(owner,"assist",1,renderTarget);
         }
         void ask(long epoch,String question){service.input(owner,"assist",epoch,question,question);time.now+=1200;service.maintain();}
         void awaitAnswer(long epoch) throws Exception {
@@ -667,9 +1022,10 @@ class NovaFocusServiceTest {
             var view=service.view(owner,"assist",1);
             assertEquals("device_unavailable",view.reason());assertEquals("question",view.questionText());
             assertNull(service.snapshotCommand(owner,"assist",1,time.now));
-            // 촬영 실패 뒤에도 같은 질문이 사진 없이 생성 경로로 진행된다.
+            // 촬영 실패는 질문과 오류를 보존하되 사진 없는 모델 요청을 자동 발행하지 않는다(0830b431).
             time.now=1400;service.maintain();
-            verify(answer,timeout(3000)).answer(anyLong(),eq("question"),any(),isNull(),any());
+            assertEquals("WAITING",service.view(owner,"assist",1).phase());
+            verify(answer,never()).answer(anyLong(),anyString(),any(),any(),any());
         }
     }
     @Test void turningVoiceWakeOffCancelsFocusWorkAndPreservesBinding() throws Exception {

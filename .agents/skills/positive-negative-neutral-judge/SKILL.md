@@ -1,6 +1,7 @@
 ---
 name: positive-negative-neutral-judge
-description: "Use when the user wants positive/negative/neutral cross-check, triad deliberation"
+redirect: demo1-triad-deliberation
+description: "Redirect alias → demo1-triad-deliberation — 긍정·부정·중립 삼중 심의."
 triggers:
   - user
   - model

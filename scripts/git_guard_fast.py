@@ -35,7 +35,7 @@ CACHE_TRIM_LINES = 100_000
 # Rules whose allow-list entries are honored only under test/fixture paths.
 KEY_RULES = ("provider-key", "github-token", "slack-token", "aws-access-key",
              "private-key")
-ALLOW_PATH_GLOBS = ("scripts/test_*", "*/fixtures/*", "fixtures/*",
+ALLOW_PATH_GLOBS = ("scripts/test_*", "scripts/*_tests.ps1", "*/fixtures/*", "fixtures/*",
                     "src/test/**", "src/test/*")
 
 _GIT_PROCS = [0]
@@ -475,6 +475,8 @@ def main():
     ap.add_argument("--staged", action="store_true")
     ap.add_argument("--check-allow-stdin", action="store_true",
                     help="partition metadata-only path/rule/oid records")
+    ap.add_argument("--check-allow-file",
+                    help="read metadata-only path/rule/oid records from UTF-8 JSON file")
     ap.add_argument("--diff", nargs=2, metavar=("A", "B"))
     ap.add_argument("--paths-file")
     ap.add_argument("--reference", action="store_true")
@@ -491,9 +493,19 @@ def main():
     if args.no_cache:
         cache_file = Path(os.devnull)
     allow_entries = _load_allow(root, args.allow_file)
-    if args.check_allow_stdin:
+    if args.check_allow_stdin or args.check_allow_file:
         try:
-            records = json.load(sys.stdin)
+            raw = (Path(args.check_allow_file).read_bytes()
+                   if args.check_allow_file else sys.stdin.buffer.read())
+            try:
+                text = raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                text = raw.decode("cp949")
+            records = json.loads(text)
+            if isinstance(records, dict) and isinstance(records.get("value"), list):
+                records = records["value"]
+            elif isinstance(records, dict):
+                records = [records]
             if not isinstance(records, list) or not all(
                     isinstance(f, dict) and all(isinstance(f.get(k), str)
                                                 for k in ("path", "rule", "oid"))
@@ -501,7 +513,7 @@ def main():
                 raise ValueError("invalid-allowance-metadata")
             print(json.dumps([is_allowed(f, allow_entries) for f in records]))
             return 0
-        except (OSError, ValueError):
+        except (OSError, UnicodeError, ValueError):
             print(json.dumps({"ok": False, "reason": "invalid-allowance-metadata"}))
             return 2
     try:

@@ -75,7 +75,10 @@ $t0 = Get-Date
 $prev = Get-Location
 try {
     Set-Location -LiteralPath $root
-    $result = & $agy --output-format stream-json --model $model --effort $effort --print $prompt 2>&1
+    if (-not $env:AWX_AGY_YOLO) { $env:AWX_AGY_YOLO = '1' }
+    $yoloArgs = @()
+    if ($env:AWX_AGY_YOLO -eq '1') { $yoloArgs += '--dangerously-skip-permissions' }
+    $result = & $agy --output-format stream-json --model $model --effort $effort @yoloArgs --print $prompt 2>&1
     $exitCode = $LASTEXITCODE
 } finally {
     Set-Location $prev

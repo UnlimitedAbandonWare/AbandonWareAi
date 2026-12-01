@@ -13,6 +13,9 @@ Actions:
       nextActions : ordered guidance for the current state
   guide --reason <firstBlockingRule>
       static map from a failed checkpoint/lease reason to the next action
+  observe-run --run-id <expected> < sanitized-observation.json
+      read-only interpretation of a caller-supplied native run observation;
+      never starts/retries a command or verifies process liveness itself
 
 Read-only: never releases, reclaims, or edits foreign journals/leases.
 Exit codes: 0 ok (including "holds found"), 2 usage/subprocess error.
@@ -78,26 +81,110 @@ GUIDE = {
 }
 
 
-def _run(cmd, timeout=60):
+def _strict_json(text):
+    def reject_constant(value):
+        raise ValueError("non-finite-json")
+    def unique_object(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError("duplicate-json-key")
+            obj[key] = value
+        return obj
+    return json.loads(text, parse_constant=reject_constant,
+                      object_pairs_hook=unique_object)
+
+
+def _reported_error(data):
+    if type(data.get("httpStatus")) is int and data["httpStatus"] in (401, 403, 429):
+        return f"http-stop:{data['httpStatus']}"
+    if data.get("errorCategory") == "HTTP_STOP":
+        return "http-stop:reported"
+    if (data.get("errorCategory") == "ACCESS_DENIED" or
+            data.get("status") in ("denied", "access_denied") or
+            data.get("reasonCode") == "access-denied"):
+        return "access-denied"
+    if data.get("status") in ("unavailable", "skipped", "error"):
+        reason = data.get("reasonCode")
+        if reason in ("tool-unavailable", "invalid-arguments", "file-not-found",
+                      "access-denied", "execution-not-run", "execution-unknown"):
+            return reason
+        return f"reported-status({data['status']})"
+    return None
+
+
+def _unavailable(error):
+    category, next_action = "EVIDENCE_UNAVAILABLE", "inspect-local-evidence"
+    for prefix, kind, action in (
+        ("tool-unavailable", "TOOL_UNAVAILABLE", "use-existing-same-scope-read-fallback"),
+        ("invalid-arguments", "INVALID_ARGUMENTS", "correct-local-arguments"),
+        ("file-not-found", "FILE_NOT_FOUND", "verify-local-input-path"),
+        ("access-denied", "ACCESS_DENIED", "preserve-denial:stop-same-action"),
+        ("http-stop:", "HTTP_STOP", "preserve-stop:no-further-request"),
+        ("execution-not-run", "NOT_RUN", "inspect-original-run-request"),
+        ("execution-unknown", "EXECUTION_UNKNOWN", "inspect-native-run-status"),
+        ("empty-output", "EMPTY_OUTPUT", "inspect-local-output"),
+        ("non-json-output", "INVALID_OUTPUT", "inspect-local-output"),
+        ("non-object-output", "INVALID_OUTPUT", "inspect-local-output"),
+        ("subprocess-error", "COMMAND_FAILED", "inspect-local-command-result"),
+    ):
+        if error.startswith(prefix):
+            category, next_action = kind, action
+            break
+    return {"status": "unavailable", "error": error,
+            "errorCategory": category, "nextAction": next_action}
+
+
+def _run(cmd, timeout=60, allowed_exit_codes=(0,)):
     try:
         proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True,
                               text=True, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        return None, str(error)
+    except FileNotFoundError:
+        return None, "tool-unavailable"
+    except PermissionError:
+        return None, "access-denied"
+    except subprocess.TimeoutExpired:
+        return None, "execution-unknown:timeout"
+    except OSError:
+        return None, "execution-unknown:os-error"
+    if proc.returncode not in allowed_exit_codes:
+        # Only explicit structured failure reasons are classified; exit 2 alone
+        # is not proof of bad arguments, and stderr is never echoed.
+        try:
+            data = _strict_json(proc.stdout.strip())
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            error = _reported_error(data)
+            if error:
+                return None, error
+        return None, f"subprocess-error(exit={proc.returncode})"
+    if not proc.stdout.strip():
+        return None, f"empty-output(exit={proc.returncode})"
     try:
-        return json.loads(proc.stdout.strip()), None
+        data = _strict_json(proc.stdout.strip())
     except ValueError:
         return None, f"non-json-output(exit={proc.returncode})"
+    if not isinstance(data, dict):
+        return None, "non-object-output"
+    error = _reported_error(data)
+    if error:
+        return None, error
+    return data, None
 
 
 def _journal_summary(root):
     data, err = _run([sys.executable, "-B", str(SCRIPTS / "work_journal.py"),
                       "list", "--active", "--root", str(root)])
     if err:
-        return {"status": "unavailable", "error": err}
+        return _unavailable(err)
+    tasks = data.get("tasks")
+    if not isinstance(tasks, list) or any(not isinstance(task, dict)
+                                          for task in tasks):
+        return _unavailable("invalid-journal-output")
     now = datetime.now(timezone.utc)
     rows = []
-    for task in (data or {}).get("tasks", []):
+    for task in tasks:
         age_h = None
         try:
             stamp = datetime.fromisoformat(
@@ -125,9 +212,20 @@ def _lease_summary(root, targets_manifest):
            "-Action", "status", "-Root", str(root), "-Json"]
     if targets_manifest:
         cmd += ["-TargetManifest", targets_manifest]
-    data, err = _run(cmd, timeout=90)
+    # Status exit 7 is the documented blocking-inventory verdict, not a
+    # subprocess failure. Retain it only with the expected inventory shape.
+    data, err = _run(cmd, timeout=90, allowed_exit_codes=(0, 7))
     if err:
-        return {"status": "unavailable", "error": err}
+        return _unavailable(err)
+    counts = ("sourceLeaseBlockingCount", "sourceLeaseActiveCount",
+              "sourceLeaseCorruptCount", "sourceLeaseExpiredCount")
+    if any(type(data.get(key)) is not int or data[key] < 0 for key in counts):
+        return _unavailable("invalid-lease-output")
+    conflict = data.get("targetConflict")
+    if ((targets_manifest or conflict is not None) and
+            (not isinstance(conflict, dict) or
+             type(conflict.get("allowed")) is not bool)):
+        return _unavailable("invalid-target-conflict-output")
     out = {
         "status": "ok",
         "blockingCount": data.get("sourceLeaseBlockingCount"),
@@ -136,7 +234,6 @@ def _lease_summary(root, targets_manifest):
         "expiredCount": data.get("sourceLeaseExpiredCount"),
         "topics": data.get("sourceLeaseActiveTopics") or [],
     }
-    conflict = data.get("targetConflict")
     if isinstance(conflict, dict):
         out["beginAllowed"] = conflict.get("allowed")
         out["conflictingPaths"] = conflict.get("conflictingPaths")
@@ -148,7 +245,11 @@ def _reclaim_candidates(root):
                       str(SCRIPTS / "lease_conflict_autoflow.py"), "reclaim",
                       "--dry-run", "--root", str(root)])
     if err:
-        return {"status": "unavailable", "error": err}
+        return _unavailable(err)
+    fields = ("reclaimed", "candidates", "skipped")
+    if (not any(key in data for key in fields) or
+            any(not isinstance(data[key], list) for key in fields if key in data)):
+        return _unavailable("invalid-reclaim-output")
     return {"status": "ok",
             "candidates": (data or {}).get("reclaimed")
             or (data or {}).get("candidates") or [],
@@ -157,10 +258,19 @@ def _reclaim_candidates(root):
 
 def _next_actions(leases, journals, reclaim):
     actions = []
+    for name, field in (("leases", leases), ("journals", journals),
+                        ("quarantineCandidates", reclaim)):
+        if field.get("status") != "ok":
+            actions.append(f"evidence-incomplete: {name} status="
+                           f"{field.get('status', 'unknown')}; dependent-step-waits; "
+                           f"{field.get('nextAction', 'inspect-local-evidence')}")
     if leases.get("status") == "ok":
         if leases.get("beginAllowed") is False:
             actions.append("target-conflict: proceed non-overlapping paths "
                            "only; never force-release a live lease")
+        elif leases.get("beginAllowed") is not True:
+            actions.append("target-evidence-missing: target overlap unverified; "
+                           "supply --targets <TargetManifest JSON file>")
         if (leases.get("expiredCount") or 0) > 0 or reclaim.get("candidates"):
             actions.append("stale lease candidates exist: "
                            "lease_conflict_autoflow.py reclaim (dry-run "
@@ -187,6 +297,10 @@ def cmd_status(args) -> dict:
         "leases": leases,
         "quarantineCandidates": reclaim,
         "journals": journals,
+        "evidenceStatus": ("complete" if all(
+            field.get("status") == "ok" for field in (leases, journals, reclaim))
+            and type(leases.get("beginAllowed")) is bool
+            else "incomplete"),
         "nextActions": _next_actions(leases, journals, reclaim),
     }
 
@@ -206,6 +320,43 @@ def cmd_guide(args) -> dict:
     }
 
 
+def cmd_observe_run(args) -> dict:
+    # This is diagnostic input, never authority to execute or retry. Only
+    # allowlisted state fields affect output; raw input is never returned.
+    out = {"schemaVersion": SCHEMA, "evidenceSource": "caller-supplied-observation",
+           "executionVerified": False, "automaticRetry": False,
+           "reportedRunState": "UNKNOWN", "nextAction": "inspect-native-run-status"}
+    try:
+        text = sys.stdin.read(65537)
+        data = _strict_json(text) if len(text) <= 65536 else None
+    except (ValueError, OSError, RecursionError):
+        data = None
+    if not isinstance(data, dict):
+        return out
+    error = _reported_error(data)
+    if error == "access-denied" or (error and error.startswith("http-stop:")):
+        out["nextAction"] = "preserve-stop:no-further-request"
+        return out
+    if not args.run_id.strip() or data.get("runId") != args.run_id:
+        return out
+    status, process = data.get("status"), data.get("processState")
+    exit_code = data.get("exitCode")
+    if (status == "running" and process == "alive" and
+            data.get("identityConfirmed") is True and
+            data.get("started") is not False and exit_code is None):
+        out.update(reportedRunState="RUNNING", nextAction="wait-existing-run")
+    elif (status == "not_run" and data.get("started") is False and
+          process == "not-started" and data.get("pid") is None and exit_code is None):
+        out.update(reportedRunState="NOT_RUN", nextAction="inspect-original-run-request")
+    elif (process == "dead" and data.get("identityConfirmed") is True and
+          data.get("started") is not False and type(exit_code) is int):
+        if status == "completed" and exit_code == 0:
+            out.update(reportedRunState="COMPLETED", nextAction="inspect-existing-result")
+        elif status == "failed" and exit_code != 0:
+            out.update(reportedRunState="FAILED", nextAction="inspect-original-run-request")
+    return out
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
@@ -216,9 +367,16 @@ def main(argv=None) -> int:
                    help="skip the PowerShell lease inventory (journals+reclaim only)")
     p = sub.add_parser("guide")
     p.add_argument("--reason", required=True)
+    p = sub.add_parser("observe-run", help="interpret sanitized native run status from stdin")
+    p.add_argument("--run-id", required=True, help="expected existing run ID; never starts a run")
     args = parser.parse_args(argv)
 
-    result = cmd_status(args) if args.action == "status" else cmd_guide(args)
+    if args.action == "status":
+        result = cmd_status(args)
+    elif args.action == "guide":
+        result = cmd_guide(args)
+    else:
+        result = cmd_observe_run(args)
     print(json.dumps(result, ensure_ascii=True))
     return 0
 

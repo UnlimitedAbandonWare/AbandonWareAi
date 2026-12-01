@@ -1,6 +1,7 @@
 ---
 name: demo1-db-agent-cli
-description: Use when an agent must read, check, or change the demo-1 local DB (Meta Display lmsdb file H2) — status, query, admin upsert — including what a lock (exit 3) means.
+description: "Use for demo-1 local DB reads/writes (lmsdb file H2, db_agent.py) · DB 조회"
+# Use for demo-1 local DB reads/writes (lmsdb file H2, db_agent.py).
 ---
 
 # demo1-db-agent-cli
@@ -21,6 +22,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/db-agent.ps1 -Action
 Every command emits exactly one JSON document on stdout — parse it, do not
 grep it. Exit codes: `0` ok | `2` usage/denied | `3` locked | `4` missing
 tools/db file | `5` verify or row missing.
+
+## Presets (SELECT only, .env 불필요)
+
+```
+python -B scripts/db_agent.py preset nova-focus|lens-settings|counts [--include-test] [--out F | --no-save | --ascii]
+```
+
+`nova-focus` parses `nova_focus_profile.settings_json` per row
+(`answerSelection.mode/modelId/executionTarget/fallbackAllowed`) and
+cross-checks `GET /api/chat/models` (`pinned_model_not_in_catalog` warning).
+Reads auto-save UTF-8 run JSON to `var/db-agent/runs/` + print `savedTo`.
 
 ## Two DB lanes — do not conflate
 

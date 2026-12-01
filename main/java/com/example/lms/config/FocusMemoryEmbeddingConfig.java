@@ -23,13 +23,13 @@ public class FocusMemoryEmbeddingConfig {
 
     @Bean
     @ConditionalOnMissingBean(FocusCloudEmbedding.class)
-    @ConditionalOnProperty(name = "focus.memory.embedding.cloud-enabled", havingValue = "true", matchIfMissing = false)
+    @ConditionalOnProperty(name = "focus.memory.embedding.cloud-enabled", havingValue = "true", matchIfMissing = true)
     @Conditional(EmbeddingFallbackKeyPresentCondition.class)
     public FocusCloudEmbedding focusCloudEmbedding(
             @Value("${embedding.fallback.api-key:${openai.api.key:${OPENAI_API_KEY:}}}") String apiKey,
-            @Value("${embedding.fallback.base-url:${openai.api.url:${openai.base-url:https://api.openai.com}}}") String baseUrl,
-            @Value("${embedding.fallback.model:text-embedding-3-small}") String model,
-            @Value("${embedding.fallback.dimensions:${embedding.dimensions:1536}}") int dimensions) {
+            @Value("${focus.memory.embedding.base-url:${embedding.fallback.base-url:${openai.api.url:${openai.base-url:https://api.openai.com}}}}") String baseUrl,
+            @Value("${focus.memory.embedding.model:${embedding.fallback.model:text-embedding-3-small}}") String model,
+            @Value("${focus.memory.embedding.dimensions:${embedding.fallback.dimensions:${embedding.dimensions:1536}}}") int dimensions) {
         if (ConfigValueGuards.isMissing(apiKey) || dimensions < 1)
             throw new IllegalStateException("focus_embedding_config_invalid");
         final String endpoint = normalizeBaseUrl(baseUrl);

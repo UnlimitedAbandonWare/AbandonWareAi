@@ -1,26 +1,26 @@
-# DEMO1-DOT-CONTROL-TOWER — dot = 지시서 작성·Downloads 배달 (아침 페이스)
+# DEMO1-DOT-CONTROL-TOWER — dot = 지시서 작성·Downloads 배달 (아침 페이스) [SUPERSEDED 2026-10-24 -> Devin 실행 / dot 판정+중작업 / Grok 오케스트레이터]
 
 > 2026-10-05 사용자 재지정(아침 페이스 복구). dot(ChatGPT "UnlimitedAbandon")은
-> **지시서(PASTE)를 만들어 Downloads에 놓는 것까지**가 역할이다. 그 파일을
-> Codex/해당 세션에 붙여 넣고 적용·보류를 판단하는 것은 **사용자 손수**다.
-> dot이 계획·발송·감시·룰 갱신·제품 조사를 오토로 다 돌리는 상태는 금지다.
+> **지시서(PASTE)를 만들어 Downloads에 놓는 것까지**가 역할이다. 그 파일을 [SUPERSEDED 2026-10-24 -> Devin 실행 / dot 판정+중작업 / Grok 오케스트레이터]
+> Codex/해당 세션에 붙여 넣고 적용·보류를 판단하는 것은 **사용자 손수**다. [SUPERSEDED 2026-10-24 -> Devin 실행 / dot 판정+중작업 / Grok 오케스트레이터]
+> dot이 계획·발송·감시·룰 갱신·제품 조사를 오토로 다 돌리는 상태는 금지다. [SUPERSEDED 2026-10-24 -> Devin 실행 / dot 판정+중작업 / Grok 오케스트레이터]
 > 스킬: `.agents/skills/demo1-dot-control-tower/SKILL.md`
 
 ## 1. 역할 계약 (아침 페이스)
 
-- **dot Primary**: 사용자가 목표·스킬·자료를 주면
+- **dot Primary**: 사용자가 목표·스킬·자료를 주면 [SUPERSEDED 2026-10-24 -> Devin 실행 / dot 판정+중작업 / Grok 오케스트레이터]
   `PASTE_CODEX_<UPPER_SNAKE>_<YYYYMMDD>.md` 또는
   `PASTE_<AGENT>_<kebab>_<date>.txt` 지시서를 작성하고 Downloads에
-  sha12 MATCH 사본이 놓일 때까지가 dot의 완료다.
-- **사용자 Primary**: 그 파일을 Codex/해당 세션에 **손수** 붙여 넣고,
-  적용·보류는 사용자가 판단한다.
-- **Codex** = 사용자가 붙인 지시서만 실행하는 제품 소스 작성자.
-- **Devin** = 이 계약을 룰·스킬·도구·검증으로 굳히는 지원(뒤집지 않음).
-  Grok Bot = 사용자 옆 분석·지시서 보조. agy·Grok CLI = 하위 작업자.
+  sha12 MATCH 사본이 놓일 때까지가 dot의 완료다. [SUPERSEDED 2026-10-24 -> Devin 실행 / dot 판정+중작업 / Grok 오케스트레이터]
+- **사용자 Primary**: 그 파일을 Codex/해당 세션에 **손수** 붙여 넣고, [SUPERSEDED 2026-10-24 -> Devin 실행 / dot 판정+중작업 / Grok 오케스트레이터]
+  적용·보류는 사용자가 판단한다. [SUPERSEDED 2026-10-24 -> Devin 실행 / dot 판정+중작업 / Grok 오케스트레이터]
+- **Codex** = 사용자가 붙인 지시서만 실행하는 제품 소스 작성자. [SUPERSEDED 2026-10-24 -> Devin 실행 / dot 판정+중작업 / Grok 오케스트레이터]
+- **Devin** = 이 계약을 룰·스킬·도구·검증으로 굳히는 지원(뒤집지 않음). [SUPERSEDED 2026-10-24 -> Devin 실행 / dot 판정+중작업 / Grok 오케스트레이터]
+  Grok Bot = 사용자 옆 분석·지시서 보조. agy·Grok CLI = 하위 작업자. [SUPERSEDED 2026-10-24 -> Devin 실행 / dot 판정+중작업 / Grok 오케스트레이터]
 - 충돌 우선순위: **사용자 직접 지시 > dot 최신 지시서 > 기존 SSOT 문구**. 단
   비밀값·PROTO_OPEN·lease 안전 규칙은 누구도 못 바꾼다.
-- dot 대체 금지: 다른 에이전트는 dot 역할을 가져가지 않고 보조 지시서
-  (companion)만 쓴다.
+- dot 대체 금지: 다른 에이전트는 dot 역할을 가져가지 않고 보조 지시서 [SUPERSEDED 2026-10-24 -> Devin 실행 / dot 판정+중작업 / Grok 오케스트레이터]
+  (companion)만 쓴다. [SUPERSEDED 2026-10-24 -> Devin 실행 / dot 판정+중작업 / Grok 오케스트레이터]
 
 ## 1-A. dot Forbidden (오토 실패 잠금)
 
@@ -116,6 +116,9 @@ b. **안경 기본 후보** = 빠른 Luna, 복잡한 질문 Astra. OpenAI 웹검
 c. **하위 에이전트 연동** — 공식 기능 우선(Codex 내장 서브에이전트, Devin 공식
    ChatGPT 구독 연결, Grok Build는 `codex exec` 위임). **토큰·쿠키 복사로 다른
    CLI에 붙이는 방식 금지**. 짧은 읽기 전용 작업부터 비교 후 확대.
+d. **Codex 사용 경계 (ECONOMY, 2026-10-11)** — 동시 Codex 세션 ≤2개, 용도는
+   Devin이 막힌 깊은 Java 원인 추적 1건씩. 새 세션 금지, 끝난 세션 재사용. [SUPERSEDED 2026-11-01 → Codex 쓰기 3 + 판정 1 상시, 새 세션 rotation 허용; ledger CODEX-ROTATION]
+   SSOT: `docs/agents-rules/DEMO1-ECONOMY-DEVIN-FIRST.md` §2~3.
 
 이 3개의 **소스·설정 반영은 dot→Codex lane**. 이 문서는 "정책이 이렇다"만 적는다.
 

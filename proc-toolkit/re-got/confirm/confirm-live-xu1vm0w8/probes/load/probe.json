@@ -1,0 +1,25 @@
+{
+  "probe": "load",
+  "ok": true,
+  "error_class": "timeout",
+  "suspects": [
+    {
+      "pid": null,
+      "port": null,
+      "name": null,
+      "score": 0.5,
+      "reason": "live process sampling exceeded timeout; rankings are partial"
+    }
+  ],
+  "evidence": [
+    "cpu_pct=54.2",
+    "ram_free_gb=30.3251",
+    "top_cpu=[{\"pid\":0,\"ppid\":0,\"name\":\"System Idle Process\",\"cpu_pct\":948.9,\"ram_gb\":7.62939453125e-06},{\"pid\":25168,\"ppid\":61448,\"name\":\"java.exe\",\"cpu_pct\":244.1,\"ram_gb\":1.5144729614257812},{\"pid\":5960,\"ppid\":null,\"name\":null,\"cpu_pct\":129.4,\"ram_gb\":0.5929946899414062},{\"pid\":8552,\"ppid\":null,\"name\":null,\"cpu_pct\":97.7,\"ram_gb\":0.22983932495117188},{\"pid\":12952,\"ppid\":null,\"name\":null,\"cpu_pct\":68.4,\"ram_gb\":0.13912200927734375},{\"pid\":2828,\"ppid\":null,\"name\":null,\"cpu_pct\":46.4,\"ram_gb\":0.10903167724609375},{\"pid\":13980,\"ppid\":null,\"name\":null,\"cpu_pct\":46.4,\"ram_gb\":0.10358810424804688},{\"pid\":4288,\"ppid\":null,\"name\":null,\"cpu_pct\":41.5,\"ram_gb\":0.29659271240234375},{\"pid\":3224,\"ppid\":null,\"name\":null,\"cpu_pct\":24.4,\"ram_gb\":0.054107666015625},{\"pid\":60336,\"ppid\":null,\"name\":null,\"cpu_pct\":19.5,\"ram_gb\":0.15383529663085938}]",
+    "top_ram=[{\"pid\":10128,\"ppid\":null,\"name\":null,\"cpu_pct\":0.0,\"ram_gb\":2.1248016357421875},{\"pid\":25168,\"ppid\":61448,\"name\":\"java.exe\",\"cpu_pct\":244.1,\"ram_gb\":1.5144729614257812},{\"pid\":25564,\"ppid\":null,\"name\":null,\"cpu_pct\":4.9,\"ram_gb\":0.7469482421875},{\"pid\":12760,\"ppid\":null,\"name\":null,\"cpu_pct\":17.1,\"ram_gb\":0.715850830078125},{\"pid\":5960,\"ppid\":null,\"name\":null,\"cpu_pct\":129.4,\"ram_gb\":0.5929946899414062},{\"pid\":30044,\"ppid\":null,\"name\":null,\"cpu_pct\":11.9,\"ram_gb\":0.5590782165527344},{\"pid\":47336,\"ppid\":null,\"name\":null,\"cpu_pct\":0.0,\"ram_gb\":0.4111595153808594},{\"pid\":23664,\"ppid\":null,\"name\":null,\"cpu_pct\":14.6,\"ram_gb\":0.338409423828125},{\"pid\":8724,\"ppid\":null,\"name\":null,\"cpu_pct\":0.0,\"ram_gb\":0.32938385009765625},{\"pid\":29436,\"ppid\":null,\"name\":null,\"cpu_pct\":0.0,\"ram_gb\":0.3174018859863281}]",
+    "process_coverage=partial"
+  ],
+  "meta": {
+    "elapsed_ms": 812,
+    "source": "live"
+  }
+}

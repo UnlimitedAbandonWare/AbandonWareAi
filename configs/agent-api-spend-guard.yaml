@@ -13,16 +13,19 @@ policy:
   production_hard_caps: false
   dedupe_identical_probes: true
   skip_successful_verification_replay: true
-  # Agent-work spend/model order — SSOT (2026-10-03 directive).
+  # Agent-work spend/model order — SSOT (2026-10-11 ECONOMY update,
+  # docs/agents-rules/DEMO1-ECONOMY-DEVIN-FIRST.md §3; supersedes 2026-10-03).
   # Capability-first, not savings-first. This block governs AGENT sessions
   # (Codex/Devin/Grok CLI/Cline vibe coding & verification) only — product
   # runtime routing stays in configs/api-routing.yaml (HOLD).
-  #   1. codex_credits     — ChatGPT OAuth plan lane (chatgpt-oauth:*, Codex CLI)
-  #   2. external_paid_api — OpenAI/Anthropic/Gemini/Groq paid keys, OpenRouter
+  #   1. devin_subscription — Devin sessions (subscription lane)
+  #   2. external_paid_api  — OpenAI/Anthropic/Gemini/Groq paid keys, OpenRouter
   #      paid, Vercel AI Gateway USD (separate budget, never mix units)
-  #   3. free_tier         — free provider tiers
-  #   4. local_ollama      — local Ollama (RTX 3090)
-  agent_spend_order: [codex_credits, external_paid_api, free_tier, local_ollama]
+  #   3. codex_credits      — ChatGPT OAuth plan lane, occasional
+  #      (chatgpt-oauth:*, Codex CLI)
+  #   4. free_tier          — free provider tiers
+  #   5. local_ollama       — local Ollama (last; GPU-lost notice = do not call)
+  agent_spend_order: [devin_subscription, external_paid_api, codex_credits, free_tier, local_ollama]
   posture: capability_first
   # Codex (ChatGPT OAuth plan) credits — as of 2026-10-03, a user-reported
   # ALLOCATION input, not an observed balance (observed stays null/unknown).
@@ -51,6 +54,7 @@ policy:
     - gpt-5
     - gpt-5-mini
     - gpt-5-chat-latest
+    # STALE(2026-10-13, dead config - denylist entries, never called): gpt-4 & gpt-4o-2024-05-13 shut down 2026-10-23; gpt-5-2025-08-07 / gpt-5-mini-2025-08-07 retire 2026-12-11 - https://developers.openai.com/api/docs/deprecations .
   # Named verification picks exempt from the stale-auto block when the credit
   # budget authorizes the call; still never silently auto-selected.
   verification_allow_models:

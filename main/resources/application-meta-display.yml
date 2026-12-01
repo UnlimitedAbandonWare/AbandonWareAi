@@ -156,6 +156,14 @@ conversate:
     # Request ceiling is clamped at 10000ms in NovaFocusAnswerService; 10000 keeps
     # >=2000ms for one fallback admission after a primary attempt burns its budget.
     timeout-ms: ${CONVERSATE_FOCUS_TIMEOUT_MS:10000}
+nova:
+  guest-demo:
+    # Public guest demo: signed 2h cookie sessions, 5 concurrent, 10 questions each.
+    # Reservations use a conservative per-question KRW ceiling; the durable ledger
+    # still bounds the day at this cap and marks the monetary basis UNKNOWN.
+    enabled: ${NOVA_GUEST_DEMO_ENABLED:false}
+    daily-budget-krw: ${NOVA_GUEST_DEMO_DAILY_BUDGET_KRW:10000}
+    daily-ledger: ${NOVA_GUEST_DEMO_DAILY_LEDGER:C:/AbandonWare/demo-1/demo-1/src/var/nova-guest-daily-budget.jsonl}
 demo:
   interview:
     # Conversate uses the existing authenticated owner and generation boundary.

@@ -1,9 +1,12 @@
 ---
 name: demo1-project-root
-description: Use when a session starts, cwd looks wrong (e.g. resolves to the user home), or paths must be anchored — lock Project Root to <repo>
+description: "Use when a session starts or cwd looks wrong - anchors the root · 프로젝트 루트"
+# Use when a session starts or cwd looks wrong - anchors the root.
 ---
 
 # demo1-project-root
+
+<!-- merged 2026-11-02 from grokbot-handoff copy -->
 
 ## Project Root (SSOT)
 
@@ -35,6 +38,9 @@ Grokbot/Codex/Devin chats alike.
   read-only input sources, never the product root.
 - Do not pick `C:\AbandonWare`, `C:\AbandonWare\demo-1`, or
   `...\demo-1\demo-1` as the code root unless the user explicitly redirects.
+- If an agent reports missing classes, mass compile errors or an unexpected
+  HEAD, first compare its cwd + HEAD with this root (Codex/Clean worktree
+  copies and a `C:\Users\nninn` cwd are not the root).
 - AGENTS.md SSOT section: `DEMO1-PROJECT-ROOT`. Grokbot one-liner:
   `agent-prompts/grokbot-default-project-root.md`.
 

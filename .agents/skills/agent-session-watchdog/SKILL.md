@@ -1,6 +1,7 @@
 ---
 name: agent-session-watchdog
-description: Shared Devin/Grok/Codex/Cline session-health watchdog — scan agent session stores for verified failure patterns and run bounded diagnostics
+description: "Use to scan agent session stores for verified failure patterns · 세션 감시"
+# Use to scan agent session stores for verified failure patterns.
 ---
 
 # agent-session-watchdog

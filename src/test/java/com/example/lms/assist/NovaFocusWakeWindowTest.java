@@ -38,14 +38,17 @@ class NovaFocusWakeWindowTest {
         var request=s.tick(4200);
         assertNotNull(request);assertEquals("지금 몇 시야",request.question());
     }
-    // T4 호출어만 말하고 침묵: 기존 wake_no_question 유지.
-    @Test void wakeOnlyStillClosesAsNoQuestion() {
+    // T4 확정 호출어 뒤 침묵: 기존 stay-alive 계약대로 WAITING에서 후속 질문을 받는다.
+    @Test void confirmedWakeSilenceWaitsForNextQuestion() {
         var s=state();
         s.input(u("t4",0,false,"노바"),0);
         s.input(u("t4",1,true,"노바"),400);
         assertEquals("LISTENING",s.view(400).phase());
         assertNull(s.tick(8400));
-        assertFalse(s.active());assertEquals("wake_no_question",s.view(8400).reason());
+        assertTrue(s.active());assertEquals("WAITING",s.view(8400).phase());
+        assertEquals("wake_no_question",s.view(8400).reason());
+        s.input(u("t4-next",0,true,"후속 질문"),8500);
+        assertEquals("후속 질문",s.tick(9700).question());
     }
     // T5 부분 전사에서 호출어가 사라지면 wake_retracted 유지.
     @Test void retractedWakeStillClosesAsRetracted() {

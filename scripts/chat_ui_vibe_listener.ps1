@@ -19,21 +19,43 @@ param(
     [string]$ProjectCacheDir = "",
     [string]$GradleUserHome = "",
     [string]$OutDir = "build\codex-smoke",
-    [int]$ReadyTimeoutSeconds = 90
+    [int]$ReadyTimeoutSeconds = 90,
+    [switch]$NoGpu
 )
 
 $ErrorActionPreference = "Stop"
+$script:ListenerPhases = [Collections.Generic.List[object]]::new()
+$script:ListenerPhaseCoverage = [ordered]@{verification='NOT_REACHED';'verified-cleanup'='NOT_REACHED';
+    'boot-and-http-probe'='NOT_REACHED';'fresh-runtime-provenance'='NOT_REACHED'}
+$script:ListenerCleanupOutcomes = [ordered]@{priorRuntime='NOT_REACHED';newRuntime='NOT_REACHED'}
+$script:ListenerNoGpu = [bool]$NoGpu
 $lifecyclePath = Join-Path $PSScriptRoot "chat_ui_vibe_lifecycle.ps1"
 if (-not (Test-Path -LiteralPath $lifecyclePath -PathType Leaf)) {
     throw "lifecycle-library-missing"
 }
 . $lifecyclePath
 
+$cnfHelperPath = Join-Path $PSScriptRoot "ask_jvm_classpath_receipt.ps1"
+if (Test-Path -LiteralPath $cnfHelperPath -PathType Leaf) {
+    . $cnfHelperPath
+}
+
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
 $currentRoot = (Resolve-Path -LiteralPath (Get-Location).Path).Path
 if (-not $currentRoot.Equals($root, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "canonical-root-mismatch"
 }
+$listenerWatchTargets = @()
+if ($script:ListenerNoGpu) {
+    try { $listenerWatchTargets = @(Get-StopWatchTargets -RequireEvidence -Root $root) }
+    catch {
+        if ($_.Exception.Message -eq 'no-gpu-watchers-unproven' -and
+            -not (Test-Path -LiteralPath (Join-Path $root 'var\meta-display.local.properties') -PathType Leaf)) {
+            Write-Warning 'gpu watcher scan unproven and local ASR config absent; continuing (a proven dev_reload_watch.ps1 still refuses NoGpu)'
+        } else { throw }
+    }
+}
+if ($script:ListenerNoGpu -and $listenerWatchTargets.Count -gt 0) { throw 'no-gpu-existing-devwatch' }
 
 function Resolve-AwxRootedPath {
     param([string]$Path)
@@ -54,6 +76,13 @@ function Write-Json {
 
     $Data['uiSurface'] = $UiSurface
     $Data['springProfile'] = $SpringProfile
+    $Data['selectedExecutionPath'] = 'bootRun'
+    $Data['sourceClassResourceBinding'] = 'NOT_VERIFIED_BY_LAUNCHER'
+    $Data['phaseTimings'] = @($script:ListenerPhases.ToArray())
+    $Data['phaseCoverage'] = $script:ListenerPhaseCoverage
+    $Data['cleanupOutcomes'] = $script:ListenerCleanupOutcomes
+    $Data['readiness'] = [ordered]@{httpProbe=$(if ($Data['status'] -eq 'listener-ready') { 'PASS' } else { 'NOT_PROVEN' });
+        changedAssetBundle='NOT_RUN';browserFirstFrame='NOT_RUN';lens600x600='NOT_RUN';modelGeneration='NOT_RUN'}
     $json = $Data | ConvertTo-Json -Depth 8 -Compress
     $resultPort = 0
     if ($Data.Contains("selectedPorts")) {
@@ -95,6 +124,17 @@ function Start-ChatUiListener {
         [int]$TimeoutSeconds
     )
 
+    $listenerWatchTargets = @()
+    if ($script:ListenerNoGpu) {
+        try { $listenerWatchTargets = @(Get-StopWatchTargets -RequireEvidence -Root $root) }
+        catch {
+            if ($_.Exception.Message -eq 'no-gpu-watchers-unproven' -and
+                -not (Test-Path -LiteralPath (Join-Path $root 'var\meta-display.local.properties') -PathType Leaf)) {
+                Write-Warning 'gpu watcher scan unproven and local ASR config absent; continuing (a proven dev_reload_watch.ps1 still refuses NoGpu)'
+            } else { throw }
+        }
+    }
+    if ($script:ListenerNoGpu -and $listenerWatchTargets.Count -gt 0) { throw 'no-gpu-existing-devwatch' }
     # Refresh at the actual launch boundary; recovery from a long-lived shell
     # must use current Windows settings instead of its inherited credentials.
     . (Join-Path $PSScriptRoot 'use_project_keys.ps1') -Root $root -Runtime | Out-Null
@@ -105,6 +145,9 @@ function Start-ChatUiListener {
     $applicationArgs = "--server.port=$ServerPort --management.server.port=$ManagementPort --netty.port=$NettyPort --awx.runtime.run-id=$RunId --awx.runtime.role=$RuntimeRole"
     if ($SpringProfile) {
         $applicationArgs += " --spring.profiles.active=$SpringProfile"
+    }
+    if ($script:ListenerNoGpu) {
+        $applicationArgs += ' --local-llm.enabled=false --local-llm.autostart=false --awx.runtime.no-gpu=true'
     }
     # Per-launch debug loggers only (process-env, set by debug_rag_stack.ps1 /
     # Debug-*.bat, never persisted). Entries become visible --logging.level.*
@@ -125,13 +168,26 @@ function Start-ChatUiListener {
         "--args=`"$applicationArgs`""
     )
     $launchBoundaryUtc = (Get-Date).ToUniversalTime()
-    $proc = Start-Process -FilePath (Join-Path $root "gradlew.bat") `
+    $priorAsrDevice = [Environment]::GetEnvironmentVariable('CONVERSATE_ASR_DEVICE','Process')
+    $priorCudaDevices = [Environment]::GetEnvironmentVariable('CUDA_VISIBLE_DEVICES','Process')
+    try {
+        if ($script:ListenerNoGpu) {
+            [Environment]::SetEnvironmentVariable('CONVERSATE_ASR_DEVICE','cpu','Process')
+            [Environment]::SetEnvironmentVariable('CUDA_VISIBLE_DEVICES','-1','Process')
+        }
+        $proc = Start-Process -FilePath (Join-Path $root "gradlew.bat") `
         -ArgumentList $args `
         -WorkingDirectory $root `
         -PassThru `
         -RedirectStandardOutput $outLog `
         -RedirectStandardError $errLog `
         -WindowStyle Hidden
+    } finally {
+        if ($script:ListenerNoGpu) {
+            [Environment]::SetEnvironmentVariable('CONVERSATE_ASR_DEVICE',$priorAsrDevice,'Process')
+            [Environment]::SetEnvironmentVariable('CUDA_VISIBLE_DEVICES',$priorCudaDevices,'Process')
+        }
+    }
     $launcherIdentity = $null
     $identityDeadline = (Get-Date).AddSeconds(3)
     while ((Get-Date) -lt $identityDeadline -and $null -eq $launcherIdentity) {
@@ -263,8 +319,16 @@ $env:AWX_SPLIT_BUILD_OUTPUTS = "1"
 $env:AWX_BUILD_HOST_ID = $BuildHostId
 $env:GRADLE_USER_HOME = $GradleUserHome
 
+# Even an exception before Write-Json must leave the entered/not-reached phases
+# and cleanup uncertainty. This outer finally never retries a failed action.
+try {
 $verifyOut = Join-Path $resolvedOutDir "chat-ui-vibe-verification.out.log"
 $verifyErr = Join-Path $resolvedOutDir "chat-ui-vibe-verification.err.log"
+$verificationStartedUtc = (Get-Date).ToUniversalTime().ToString('o')
+$verificationClock = [Diagnostics.Stopwatch]::StartNew()
+$verification = $null
+$verificationReturned = $false
+try {
 $verification = if ($SkipVerification) {
     [pscustomobject][ordered]@{
         exitCode = 0
@@ -282,13 +346,31 @@ $verification = if ($SkipVerification) {
         -OutLog $verifyOut `
         -ErrLog $verifyErr
 }
-if ([int]$verification.exitCode -ne 0) {
+$verificationReturned = $true
+} finally {
+$verificationClock.Stop()
+$verificationExitValue = $verification.exitCode
+# Admission and diagnostics use the same uncoerced value. In particular, null,
+# Boolean false, string "0" and floating zero must never become successful 0.
+$verificationExitIsInteger = $null -ne $verificationExitValue -and (@([sbyte], [byte], [int16], [uint16], [int32], [uint32], [int64], [uint64]) -contains $verificationExitValue.GetType())
+$verificationExitAccepted = $verificationReturned -and $verificationExitIsInteger -and $verificationExitValue -eq 0
+$verificationExitEvidence = if ($verificationExitIsInteger) { 'integer' } elseif ($null -eq $verificationExitValue) { 'missing-or-null' } elseif ($verificationExitValue -is [bool]) { 'boolean' } else { 'non-integer' }
+$verificationStatus = if (-not $verificationReturned) { 'FAIL' } elseif (-not $verificationExitIsInteger) { 'UNKNOWN' } elseif (-not $verificationExitAccepted) { 'FAIL' } elseif ($SkipVerification) { 'SKIPPED' } else { 'PASS' }
+$script:ListenerPhaseCoverage['verification'] = $verificationStatus
+$script:ListenerPhases.Add([ordered]@{phase='verification';startedAtUtc=$verificationStartedUtc;
+    endedAtUtc=(Get-Date).ToUniversalTime().ToString('o');elapsedMs=$verificationClock.Elapsed.TotalMilliseconds;
+    status=$verificationStatus;executionOutcome=$(if ($verificationReturned) { 'RETURNED' } else { 'THREW' });
+    actualExitCode=$(if ($verificationExitIsInteger) { $verificationExitValue } else { $null });verificationExitEvidence=$verificationExitEvidence})
+}
+if (-not $verificationExitAccepted) {
     Write-Json @{
         schemaVersion = "awx.chat_ui_vibe_listener.v1"
         ok = $false
         status = "verification-failed"
         mutationAllowed = $false
         verificationStatus = [string]$verification.status
+        verificationExitStatus = $verificationStatus
+        verificationExitEvidence = $verificationExitEvidence
         verificationTaskCount = [int]$verification.taskCount
         selectedPorts = [ordered]@{
             server = [int]$portPlan.serverPort
@@ -377,11 +459,28 @@ if (-not $portPlan.ok) {
     exit 2
 }
 
+$cleanupClock = [Diagnostics.Stopwatch]::StartNew()
+$cleanupStartedUtc = (Get-Date).ToUniversalTime().ToString('o')
+$cleanup = $null
+$cleanupCompleted = $false
+$script:ListenerCleanupOutcomes['priorRuntime'] = 'UNKNOWN'
+try {
 $cleanup = Invoke-AwxVerifiedCleanup `
-    -VerificationExitCode ([int]$verification.exitCode) `
+    -VerificationExitCode ([int]$verificationExitValue) `
     -Manifest $priorAfterVerification `
     -Root $root
+$cleanupObservedStatus = [string]$cleanup.status
+if (-not [string]::IsNullOrWhiteSpace($cleanupObservedStatus)) { $script:ListenerCleanupOutcomes['priorRuntime'] = $cleanupObservedStatus }
 $priorCleanup = ConvertTo-AwxCleanupEvidence -Cleanup $cleanup
+$cleanupCompleted = $true
+} finally {
+$cleanupClock.Stop()
+$cleanupStatus = if ($cleanupCompleted -and $cleanup.ok) { 'PASS' } else { 'FAIL' }
+$script:ListenerPhaseCoverage['verified-cleanup'] = $cleanupStatus
+$script:ListenerPhases.Add([ordered]@{phase='verified-cleanup';status=$cleanupStatus;startedAtUtc=$cleanupStartedUtc;
+    endedAtUtc=(Get-Date).ToUniversalTime().ToString('o');elapsedMs=$cleanupClock.Elapsed.TotalMilliseconds;
+    executionOutcome=$(if ($cleanupCompleted) { 'RETURNED' } else { 'THREW' });cleanupOutcome=$script:ListenerCleanupOutcomes['priorRuntime']})
+}
 if (-not $cleanup.ok) {
     Write-Json @{
         schemaVersion = "awx.chat_ui_vibe_listener.v1"
@@ -424,6 +523,7 @@ if (-not $manifestConsumption.ok) {
 
 $runId = "awx-chat-runtime-" + [guid]::NewGuid().ToString("N")
 $started = $null
+$bootClock = [Diagnostics.Stopwatch]::StartNew()
 try {
     $started = Start-ChatUiListener `
         -ServerPort ([int]$portPlan.serverPort) `
@@ -434,7 +534,15 @@ try {
         -CacheDir $ProjectCacheDir `
         -LogDir $resolvedOutDir `
         -TimeoutSeconds $ReadyTimeoutSeconds
+    $script:ListenerCleanupOutcomes['newRuntime'] = 'NOT_REQUESTED'
+    $bootClock.Stop()
+    $script:ListenerPhaseCoverage['boot-and-http-probe'] = 'PASS'
+    $script:ListenerPhases.Add([ordered]@{phase='boot-and-http-probe';status='PASS';elapsedMs=$bootClock.Elapsed.TotalMilliseconds})
 } catch {
+    $script:ListenerCleanupOutcomes['newRuntime'] = 'UNKNOWN'
+    $bootClock.Stop()
+    $script:ListenerPhaseCoverage['boot-and-http-probe'] = 'FAIL'
+    $script:ListenerPhases.Add([ordered]@{phase='boot-and-http-probe';status='FAIL';elapsedMs=$bootClock.Elapsed.TotalMilliseconds})
     $startError = [string]$_.Exception.Message
     $listenerOutLog = Join-Path $resolvedOutDir ("chat-ui-vibe-listener-{0}.out.log" -f [int]$portPlan.serverPort)
     $listenerErrLog = Join-Path $resolvedOutDir ("chat-ui-vibe-listener-{0}.err.log" -f [int]$portPlan.serverPort)
@@ -442,16 +550,39 @@ try {
     # A compiler diagnostic inside bootRun is a verification defect surfacing
     # late; keep it distinct from a pure boot/readiness failure.
     $compileAtBoot = $false
+    $jvmClassFailure = $null
+    $jvmClassFailurePath = Join-Path $resolvedOutDir ("chat-ui-vibe-listener-{0}.class-failure.json" -f [int]$portPlan.serverPort)
     if (Test-Path -LiteralPath $listenerErrLog -PathType Leaf) {
         $compileAtBoot = [bool](Select-String -LiteralPath $listenerErrLog -Pattern '\.(java|kt|groovy|scala):\d+(:\d+)?:\s*error\b' -CaseSensitive -Quiet -ErrorAction SilentlyContinue) -or
             [bool](Select-String -LiteralPath $listenerErrLog -Pattern '^\s*\d+\s+errors?\s*$' -Quiet -ErrorAction SilentlyContinue)
+        if (Get-Command New-AwxJvmClassFailureReceipt -ErrorAction SilentlyContinue) {
+            $failedPid = 0
+            if (Test-Path -LiteralPath $listenerPidFile -PathType Leaf) {
+                [void][int]::TryParse((Get-Content -LiteralPath $listenerPidFile -Raw).Trim(), [ref]$failedPid)
+            }
+            $jvmClassFailure = New-AwxJvmClassFailureReceipt -ErrLogPath $listenerErrLog -RunId $runId -ListenerPid $failedPid -Root $root
+            if ([string]$jvmClassFailure.verdict -ne "UNKNOWN") {
+                $failureJson = $jvmClassFailure | ConvertTo-Json -Depth 8 -Compress
+                [IO.File]::WriteAllText($jvmClassFailurePath, $failureJson, (New-Object System.Text.UTF8Encoding($false)))
+            }
+        }
     }
     Write-Json @{
         schemaVersion = "awx.chat_ui_vibe_listener.v1"
         ok = $false
         status = if ($compileAtBoot) { "verification-failed" } else { "runtime-start-failed" }
         mutationAllowed = $true
-        reason = if ($compileAtBoot) { "compile-failed-at-boot" } elseif ($startError -match '^[a-z0-9-]{1,100}$') { $startError } else { "runtime-start-or-readiness-failed" }
+        reason = if ($compileAtBoot) { "compile-failed-at-boot" } elseif ($null -ne $jvmClassFailure -and [string]$jvmClassFailure.verdict -ne "UNKNOWN") { "jvm-class-failure-detected" } elseif ($startError -match '^[a-z0-9-]{1,100}$') { $startError } else { "runtime-start-or-readiness-failed" }
+        jvmClassFailure = if ($null -ne $jvmClassFailure) {
+            [ordered]@{
+                verdict = [string]$jvmClassFailure.verdict
+                className = [string]$jvmClassFailure.className
+                exceptionKind = [string]$jvmClassFailure.exceptionKind
+                listenerPid = if ($null -ne $jvmClassFailure.listenerPid) { [int]$jvmClassFailure.listenerPid } else { $null }
+                sourceHint = [string]$jvmClassFailure.sourceHint
+                receiptPath = if ([string]$jvmClassFailure.verdict -ne "UNKNOWN") { ConvertTo-AwxRelativePath -Root $root -Path $jvmClassFailurePath } else { "" }
+            }
+        } else { $null }
         priorCleanup = $priorCleanup
         selectedPorts = [ordered]@{
             server = [int]$portPlan.serverPort
@@ -460,7 +591,7 @@ try {
         }
         protectedPorts = @($protected)
         evidencePaths = @(
-            foreach ($p in @($listenerErrLog, $listenerOutLog, $listenerPidFile, $verifyErr, $verifyOut)) {
+            foreach ($p in @($listenerErrLog, $listenerOutLog, $listenerPidFile, $jvmClassFailurePath, $verifyErr, $verifyOut)) {
                 if (Test-Path -LiteralPath $p -PathType Leaf) { ConvertTo-AwxRelativePath -Root $root -Path $p }
             }
         )
@@ -469,6 +600,11 @@ try {
     exit 4
 }
 
+$provenanceClock = [Diagnostics.Stopwatch]::StartNew()
+$provenanceStartedUtc = (Get-Date).ToUniversalTime().ToString('o')
+$provenance = $null
+$provenanceReturned = $false
+try {
 $provenance = Test-AwxFreshRuntimeProvenance `
     -Root $root `
     -LauncherPid ([int]$started.processId) `
@@ -477,8 +613,21 @@ $provenance = Test-AwxFreshRuntimeProvenance `
     -ServerPort ([int]$portPlan.serverPort) `
     -SourceAssetPath $sourceAssetPath `
     -UiSurface $UiSurface
+$provenanceReturned = $true
+} finally {
+$provenanceClock.Stop()
+$provenanceStatus = if ($provenanceReturned -and $provenance.ok) { 'PASS' } else { 'FAIL' }
+if (-not $provenanceReturned) { $script:ListenerCleanupOutcomes['newRuntime'] = 'UNKNOWN' }
+$script:ListenerPhaseCoverage['fresh-runtime-provenance'] = $provenanceStatus
+$script:ListenerPhases.Add([ordered]@{phase='fresh-runtime-provenance';status=$provenanceStatus;startedAtUtc=$provenanceStartedUtc;
+    endedAtUtc=(Get-Date).ToUniversalTime().ToString('o');elapsedMs=$provenanceClock.Elapsed.TotalMilliseconds;
+    executionOutcome=$(if ($provenanceReturned) { 'RETURNED' } else { 'THREW' });cleanupOutcome=$script:ListenerCleanupOutcomes['newRuntime']})
+}
 if (-not $provenance.ok) {
+    $script:ListenerCleanupOutcomes['newRuntime'] = 'UNKNOWN'
     $newRuntimeCleanup = Stop-AwxStartedProcessTree -LauncherIdentity $started.launcherIdentity -TimeoutSeconds 15
+    $newCleanupObservedStatus = [string]$newRuntimeCleanup.status
+    if (-not [string]::IsNullOrWhiteSpace($newCleanupObservedStatus)) { $script:ListenerCleanupOutcomes['newRuntime'] = $newCleanupObservedStatus }
     Write-Json @{
         schemaVersion = "awx.chat_ui_vibe_listener.v1"
         ok = $false
@@ -505,6 +654,8 @@ $lineage = Get-AwxProcessLineage `
 $runIdHash = Get-AwxSha256Hex -Bytes ([System.Text.Encoding]::UTF8.GetBytes($runId))
 $state = [ordered]@{
     schemaVersion = "awx.chat_ui_owned_runtime.v1"
+    selectedExecutionPath = 'bootRun'
+    sourceClassResourceBinding = 'NOT_VERIFIED_BY_LAUNCHER'
     rootHash = Get-AwxCanonicalRootHash -Root $root
     runId = $runId
     runIdHash = $runIdHash
@@ -555,4 +706,14 @@ Write-Json @{
     port = [int]$portPlan.serverPort
     listener = $started
     nextAction = "open_browser_target_url"
+}
+} finally {
+    # Evidence persistence is independent of the result path. Preserve the
+    # original failure if the evidence write itself fails; never claim it saved.
+    try {
+        Write-AwxJsonAtomic -Path (Join-Path $resolvedOutDir "chat-ui-vibe-listener-$Port.phases.json") -Data ([ordered]@{
+            schemaVersion='awx.listener_phase_observation.v1';observedAtUtc=(Get-Date).ToUniversalTime().ToString('o');
+            phaseTimings=@($script:ListenerPhases.ToArray());phaseCoverage=$script:ListenerPhaseCoverage;
+            cleanupOutcomes=$script:ListenerCleanupOutcomes;browserFirstFrame='NOT_RUN';modelGeneration='NOT_RUN'})
+    } catch { [Console]::Error.WriteLine('listener-phase-evidence-write-failed') }
 }

@@ -63,7 +63,7 @@ public class DisplayConversateController {
         public Connection(String assistId,long epoch,String clientId,boolean activate,boolean continuation){this(assistId,epoch,clientId,activate,continuation,null);}
     }
     public record RelayPoll(String clientId,long eventId,Boolean preview){public RelayPoll(String clientId,long eventId){this(clientId,eventId,null);}}
-    public record RelaySettings(String assistId,long epoch,String clientId,boolean enabled,int segmentSeconds){}
+    public record RelaySettings(String assistId,long epoch,String clientId,Boolean enabled,Integer segmentSeconds){}
     public record RelayTest(String assistId,long epoch,String clientId,int number,boolean fromFold){}
     public record Input(String assistId,long epoch,String clientId,String requestId,String text,List<String> eventOrder,String verificationMode){@Override public String toString(){return "DisplayInput[redacted]";}}
     public record AutoVoicePresentation(long presentationRevision,boolean hintsEnabled){public AutoVoicePresentation{if(presentationRevision<0)throw error(HttpStatus.BAD_REQUEST,"invalid_auto_voice_revision");}}
@@ -73,14 +73,32 @@ public class DisplayConversateController {
     public record AudioBatchAck(View view,long acceptedThrough,int acceptedCount){}
     public record AudioStop(String assistId,long epoch,String clientId,boolean finish,boolean autoVoiceStop){public AudioStop(String assistId,long epoch,String clientId,boolean finish){this(assistId,epoch,clientId,finish,false);}}
     public record View(String assistId,long epoch,String state,String reason,long version,DisplayContentView.TextCard card,String requestId,boolean processing,boolean ready,boolean audioAvailable,String audioState,String voiceRequestId,
-                       DisplayContentView.Transcript caption,long captionTtlMs,long cardTtlMs,boolean hintsEnabled,String role,boolean linked,boolean linkPending,String confirmation,boolean audioFinished,long audioRenewAfterMs,Map<String,Object> testStatus,NovaFocusState.View focus,boolean focusProducer,NovaFocusState.Command focusControl,LensDisplayPrefs.AutoVoiceTrigger autoVoiceSettings,Map<String,Object> autoVoiceRuntime){}
+                       DisplayContentView.Transcript caption,long captionTtlMs,long cardTtlMs,boolean hintsEnabled,String role,boolean linked,boolean linkPending,String confirmation,boolean audioFinished,long audioRenewAfterMs,Map<String,Object> testStatus,NovaFocusState.View focus,boolean focusProducer,NovaFocusState.Command focusControl,LensDisplayPrefs.AutoVoiceTrigger autoVoiceSettings,String cueKind,Map<String,Object> autoVoiceRuntime){}
     @Autowired(required=false) private NovaFocusService novaFocus;
     public record DiagnosticRequest(String assistId,boolean enabled){}
-    public record FocusCommand(String assistId,long epoch,String clientId,String renderTarget,String requestId,String text,String imageBase64,String imageMediaType,String captureId,String error){
-        public FocusCommand(String assistId,long epoch,String clientId,String renderTarget,String requestId,String text){this(assistId,epoch,clientId,renderTarget,requestId,text,null,null,null,null);}
+    public record FocusCommand(String assistId,long epoch,String clientId,String renderTarget,String requestId,String text,String imageBase64,String imageMediaType,String captureId,String error,String kind,String source,Map<String,Object> captureMetrics){
+        public FocusCommand(String assistId,long epoch,String clientId,String renderTarget,String requestId,String text,String imageBase64,String imageMediaType,String captureId,String error,String kind,String source){this(assistId,epoch,clientId,renderTarget,requestId,text,imageBase64,imageMediaType,captureId,error,kind,source,null);}
+        public FocusCommand(String assistId,long epoch,String clientId,String renderTarget,String requestId,String text,String imageBase64,String imageMediaType,String captureId,String error,String kind){this(assistId,epoch,clientId,renderTarget,requestId,text,imageBase64,imageMediaType,captureId,error,kind,null);}
+        public FocusCommand(String assistId,long epoch,String clientId,String renderTarget,String requestId,String text){this(assistId,epoch,clientId,renderTarget,requestId,text,null,null,null,null,null);}
         @Override public String toString(){return "FocusCommand[redacted]";}
     }
-    public record FocusSettings(String assistId,long epoch,String clientId,long settingsVersion,NovaFocusSettings settings){}
+    public record FocusSettings(String assistId,long epoch,String clientId,long settingsVersion,NovaFocusSettings settings,
+                                @com.fasterxml.jackson.annotation.JsonIgnore com.fasterxml.jackson.databind.JsonNode rawSettings){
+        public FocusSettings(String assistId,long epoch,String clientId,long settingsVersion,NovaFocusSettings settings){
+            this(assistId,epoch,clientId,settingsVersion,settings,null);
+        }
+        public FocusSettings {if(rawSettings!=null)rawSettings=rawSettings.deepCopy();}
+        @com.fasterxml.jackson.annotation.JsonCreator
+        public static FocusSettings fromJson(
+                @com.fasterxml.jackson.annotation.JsonProperty("assistId") String assistId,
+                @com.fasterxml.jackson.annotation.JsonProperty("epoch") long epoch,
+                @com.fasterxml.jackson.annotation.JsonProperty("clientId") String clientId,
+                @com.fasterxml.jackson.annotation.JsonProperty("settingsVersion") long settingsVersion,
+                @com.fasterxml.jackson.annotation.JsonProperty("settings") com.fasterxml.jackson.databind.JsonNode settings){
+            return new FocusSettings(assistId,epoch,clientId,settingsVersion,null,settings==null?com.fasterxml.jackson.databind.node.NullNode.getInstance():settings);
+        }
+        @Override public String toString(){return "FocusSettings[redacted]";}
+    }
     public record FocusHistory(String assistId,long epoch,String clientId,Long beforeSequence,int limit){}
     public record FocusMemoryCommand(String assistId,long epoch,String clientId,FocusMemoryService.Edit edit,String sourceId,long revision,long consentRevision){
         @Override public String toString(){return "FocusMemoryCommand[redacted]";}
@@ -109,7 +127,7 @@ public class DisplayConversateController {
         validateClient(client);Binding b=bound(caller,id);requireProducer(b,client);
         if(b.relayChannel==null||b.producerClient==null)throw error(HttpStatus.FORBIDDEN,"event_owner_required");
         var s=sessions.status(b.owner,b.id);if(s.epoch()!=epoch||!s.state().equals("RUNNING"))throw error(HttpStatus.CONFLICT,"focus_session_stale");
-        if(novaFocus==null)throw error(HttpStatus.SERVICE_UNAVAILABLE,"focus_unavailable");return b;
+        if(novaFocus==null)throw error(HttpStatus.SERVICE_UNAVAILABLE,"focus_unavailable");novaFocus.attach(b.owner,b.relayChannel,b.id,epoch,b.focusModelOwner);return b;
     }
     private <T>ResponseEntity<T> focusCall(java.util.function.Supplier<T> action){
         try{return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(action.get());}
@@ -124,7 +142,9 @@ public class DisplayConversateController {
     @PostMapping("/api/assist/display/focus/settings")
     public synchronized ResponseEntity<?> focusSettings(@RequestBody FocusSettings r,HttpServletRequest http){
         String caller=owner(http);limited(caller,1);Binding b=focusBinding(caller,r.assistId(),r.epoch(),r.clientId());
-        return focusCall(()->novaFocus.configure(b.owner,b.id,r.epoch(),r.settingsVersion(),r.settings()));
+        return focusCall(()->r.rawSettings()!=null
+            ?novaFocus.configurePatch(b.owner,b.id,r.epoch(),r.settingsVersion(),r.rawSettings())
+            :novaFocus.configure(b.owner,b.id,r.epoch(),r.settingsVersion(),r.settings()));
     }
     @PostMapping("/api/assist/display/focus/history")
     public synchronized ResponseEntity<?> focusHistory(@RequestBody FocusHistory r,HttpServletRequest http){
@@ -135,7 +155,7 @@ public class DisplayConversateController {
     public synchronized ResponseEntity<?> focusOpen(@RequestBody FocusCommand r,HttpServletRequest http){
         String caller=owner(http);limited(caller,1);Binding b=focusBinding(caller,r.assistId(),r.epoch(),r.clientId());
         String target=r.renderTarget()==null||r.renderTarget().equals("auto")?focusTarget(b):r.renderTarget();
-        return focusCall(()->novaFocus.open(b.owner,b.id,r.epoch(),target));
+        return focusCall(()->r.requestId()!=null?novaFocus.open(b.owner,b.id,r.epoch(),target,r.kind(),r.requestId()):r.kind()==null?novaFocus.open(b.owner,b.id,r.epoch(),target):novaFocus.open(b.owner,b.id,r.epoch(),target,r.kind()));
     }
     @PostMapping("/api/assist/display/focus/input")
     public synchronized ResponseEntity<?> focusInput(@RequestBody FocusCommand r,HttpServletRequest http){
@@ -150,13 +170,20 @@ public class DisplayConversateController {
     /** 촬영 명령의 단일 생산자 claim. 중복 claim은 같은 작업에 합류하고 결과만 다시 받는다. */
     @PostMapping("/api/assist/display/focus/snapshot/claim")
     public synchronized ResponseEntity<?> focusSnapshotClaim(@RequestBody FocusCommand r,HttpServletRequest http){
-        String caller=owner(http);limited(caller,2);Binding b=focusBinding(caller,r.assistId(),r.epoch(),r.clientId());
-        return focusCall(()->novaFocus.snapshotClaim(b.owner,b.id,r.epoch(),r.requestId(),r.captureId()));
+        String caller=owner(http);limited(caller,2);Binding b=focusSnapshotBinding(caller,r.assistId(),r.epoch(),r.clientId());
+        return focusCall(()->novaFocus.snapshotClaim(b.owner,b.id,r.epoch(),r.requestId(),r.captureId(),r.source()));
+    }
+    /** 듀얼 촬영에서는 같은 owner·같은 채널의 비생산자 기기(워치)도 명령된 source 슬롯을 claim·제출한다. 슬롯 권한은 상태 기계가 requestId+captureId+expected source로 검증한다. */
+    private Binding focusSnapshotBinding(String caller,String id,long epoch,String client){
+        validateClient(client);Binding b=bound(caller,id);
+        if(b.relayChannel==null||b.producerClient==null)throw error(HttpStatus.FORBIDDEN,"event_owner_required");
+        var s=sessions.status(b.owner,b.id);if(s.epoch()!=epoch||!s.state().equals("RUNNING"))throw error(HttpStatus.CONFLICT,"focus_session_stale");
+        if(novaFocus==null)throw error(HttpStatus.SERVICE_UNAVAILABLE,"focus_unavailable");return b;
     }
     /** 수락된 이미지는 그대로 generate 진행, 실패는 질문 보존 후 이유 표시. 업로드 응답 유실 재시도는 같은 식별자로 멱등 처리된다. */
     @PostMapping("/api/assist/display/focus/snapshot/result")
     public synchronized ResponseEntity<?> focusSnapshotResult(@RequestBody FocusCommand r,HttpServletRequest http){
-        String caller=owner(http);limited(caller,1);Binding b=focusBinding(caller,r.assistId(),r.epoch(),r.clientId());
+        String caller=owner(http);limited(caller,1);Binding b=focusSnapshotBinding(caller,r.assistId(),r.epoch(),r.clientId());
         if(r.error()==null||r.error().isBlank()){
             if(r.imageBase64()==null||r.imageBase64().isBlank())throw error(HttpStatus.BAD_REQUEST,"focus_snapshot_image_required");
             if(budgets!=null){
@@ -165,12 +192,12 @@ public class DisplayConversateController {
                 budgets.validateChatProjected(probe,PlanHints.empty("nova-focus"),false,false);
             }
         }
-        return focusCall(()->novaFocus.snapshotResult(b.owner,b.id,r.epoch(),r.requestId(),r.captureId(),r.imageBase64(),r.imageMediaType(),r.error()));
+        return focusCall(()->novaFocus.snapshotResult(b.owner,b.id,r.epoch(),r.requestId(),r.captureId(),r.imageBase64(),r.imageMediaType(),r.error(),r.source(),r.captureMetrics()));
     }
     @PostMapping("/api/assist/display/focus/close")
     public synchronized ResponseEntity<?> focusClose(@RequestBody FocusCommand r,HttpServletRequest http){
         String caller=owner(http);limited(caller,1);Binding b=focusBinding(caller,r.assistId(),r.epoch(),r.clientId());
-        return focusCall(()->{novaFocus.close(b.owner,b.id,r.epoch(),"user_closed");return novaFocus.view(b.owner,b.id,r.epoch());});
+        return focusCall(()->{novaFocus.close(b.owner,b.id,r.epoch(),"user_closed",r.requestId());return novaFocus.view(b.owner,b.id,r.epoch());});
     }
     @PostMapping("/api/assist/display/focus/rendered")
     public synchronized ResponseEntity<?> focusRendered(@RequestBody NovaFocusService.Receipt r,HttpServletRequest http){
@@ -180,9 +207,11 @@ public class DisplayConversateController {
     }
     public record LensView(String assistId,long epoch,long version,boolean ready,DisplayContentView.TextCard card,DisplayContentView.Transcript caption,long captionTtlMs,long cardTtlMs){}
     public record LensRead(String token,Boolean preview){public LensRead(String token){this(token,null);}@Override public String toString(){return "LensRead[redacted]";}}
+    public record LensGesture(String token,String pick){@Override public String toString(){return "LensGesture[redacted]";}}
     public record LensLink(String token,long expiresAt,boolean sticky){@Override public String toString(){return "LensLink[redacted]";}}
-    public record LensText(String conversation,String hint,String hintId,long hintExpiresAt,long conversationExpiresAt,LensDisplayPrefs display,NovaFocusState.View focus,@com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_EMPTY) Map<String,Object> autoVoiceTrigger){
-        public LensText(String conversation,String hint,String hintId,long hintExpiresAt,long conversationExpiresAt,LensDisplayPrefs display,NovaFocusState.View focus){this(conversation,hint,hintId,hintExpiresAt,conversationExpiresAt,display,focus,Map.of());}
+    public record LensText(String conversation,String hint,String hintId,long hintExpiresAt,long conversationExpiresAt,LensDisplayPrefs display,NovaFocusState.View focus,@com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_EMPTY) Map<String,Object> autoVoiceTrigger,@com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_DEFAULT) boolean processing,@com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_EMPTY) List<String> hintPages){
+        public LensText(String conversation,String hint,String hintId,long hintExpiresAt,long conversationExpiresAt,LensDisplayPrefs display,NovaFocusState.View focus){this(conversation,hint,hintId,hintExpiresAt,conversationExpiresAt,display,focus,Map.of(),false,List.of());}
+        public LensText(String conversation,String hint,String hintId,long hintExpiresAt,long conversationExpiresAt,LensDisplayPrefs display,NovaFocusState.View focus,Map<String,Object> autoVoiceTrigger){this(conversation,hint,hintId,hintExpiresAt,conversationExpiresAt,display,focus,autoVoiceTrigger,false,List.of());}
     }
     public record LensSettings(String assistId,long epoch,String clientId,LensDisplayPrefs.Patch display,Boolean restoreDefaults,Long expectedSettingsVersion){
         public LensSettings(String assistId,long epoch,String clientId,LensDisplayPrefs.Patch display,Boolean restoreDefaults){this(assistId,epoch,clientId,display,restoreDefaults,null);}
@@ -318,7 +347,25 @@ public class DisplayConversateController {
         if(!Boolean.TRUE.equals(request.preview()))b.lastFocusLensRead=now;
         var caption=DisplayContentView.caption(s.caption(),now);
         var hint=sessions.hintsEnabled(b.owner,b.id)?DisplayContentView.card(s.card(),now):null;
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(new LensText(shortLensText(caption==null?null:caption.text(),lensConversationChars),shortLensText(hint==null?null:hint.text(),ConversateSessionService.HINT_TEXT_MAX),hint==null?null:hint.requestId(),hint==null?0:hint.expiresAt(),caption==null?0:caption.expiresAt(),prefsFor(b.owner).renderSafe(),lensFocus(b,s),prefsFor(b.owner).autoVoiceTrigger().modeEnabled()?sessions.autoVoiceState(b.owner,b.id):Map.of()));
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(new LensText(shortLensText(caption==null?null:caption.text(),lensConversationChars),shortLensText(hint==null?null:hint.text(),ConversateSessionService.HINT_TEXT_MAX),hint==null?null:hint.requestId(),hint==null?0:hint.expiresAt(),caption==null?0:caption.expiresAt(),prefsFor(b.owner).renderSafe(),lensFocus(b,s),prefsFor(b.owner).autoVoiceTrigger().modeEnabled()?sessions.autoVoiceState(b.owner,b.id):Map.of(),s.metrics().inFlight()>0||s.metrics().queueLength()>0,lensHintPages(hint)));
+    }
+    /** 안경 손짓 선택 1건: 기존 렌즈 토큰 경로로 받아 생산자 폴링에 싣는다. 개발자 설정이 꺼져 있으면 거절만 한다. */
+    @PostMapping("/api/assist/display/lens/gesture")
+    public synchronized ResponseEntity<?> lensGesture(@RequestBody LensGesture request,HttpServletRequest http){
+        String caller=owner(http);limited(caller,1);String token=request.token();
+        LensGrant grant=token!=null&&token.matches("[a-f0-9]{64}")?lensGrants.get(token):null;
+        boolean sticky=false;
+        if(stickyLensEnabled&&token!=null&&token.matches("[a-f0-9]{64}")){
+            try{var saved=stickyLensStore().find(token);if(saved!=null){grant=new LensGrant(saved.owner(),null,saved.expiresAt());sticky=true;}}
+            catch(java.io.IOException|IllegalArgumentException unavailable){throw error(HttpStatus.SERVICE_UNAVAILABLE,"lens_store_unavailable");}
+        }
+        Binding b=grant==null?null:bindings.get(grant.owner());long now=clock.millis();
+        if(grant==null||grant.expiresAt()<=now)throw error(HttpStatus.NOT_FOUND,"lens_link_expired");
+        if(b==null||b.id==null||!sticky&&!grant.assistId().equals(b.id))throw error(sticky?HttpStatus.SERVICE_UNAVAILABLE:HttpStatus.NOT_FOUND,sticky?"lens_producer_waiting":"lens_link_expired");
+        if(novaFocus==null)throw error(HttpStatus.SERVICE_UNAVAILABLE,"focus_unavailable");
+        Snapshot s;
+        try{s=sessions.status(b.owner,b.id);}catch(ResponseStatusException missing){if(sticky&&missing.getStatusCode().value()==404)throw error(HttpStatus.SERVICE_UNAVAILABLE,"lens_producer_waiting");throw missing;}
+        return focusCall(()->novaFocus.gesture(b.owner,b.id,s.epoch(),request.pick()));
     }
     private StickyLensGrantStore stickyLensStore(){if(stickyLensStore==null)stickyLensStore=new StickyLensGrantStore(stickyLensPath);return stickyLensStore;}
     private NovaFocusState.View foldFocus(Binding b,Snapshot s){var v=novaFocus==null?null:novaFocus.view(b.owner,b.id,s.epoch());return v==null?null:v.forTarget("fold");}
@@ -328,6 +375,7 @@ public class DisplayConversateController {
         var v=novaFocus.view(b.owner,b.id,s.epoch());return v==null?null:v.forTarget("lens");
     }
     private static String shortLensText(String value){return shortLensText(value,280);}
+    private static List<String> lensHintPages(DisplayContentView.TextCard card){return card==null||card.detailPages().isEmpty()?List.of():card.detailPages();}
     private static String shortLensText(String value,int maxChars){
         if(value==null)return "";String text=value.replaceAll("\\s+"," ").strip();int max=Math.max(24,Math.min(1400,maxChars));int count=text.codePointCount(0,text.length());
         if(count<=max)return text;return "\u2026"+text.substring(text.offsetByCodePoints(0,count-(max-1)));
@@ -356,15 +404,43 @@ public class DisplayConversateController {
         var s=sessions.status(caller,b.id);
         // Keep the existing cue gate default and the user\'s explicit hint preference.
         String channel=relayChannel(http);
+        if(b.relayChannel==null)b.relayChannel=channel; // Preparation cannot move an existing producer between channels.
         var prior=relay.active(channel);
         var requested=new DisplayRelay.Producer(caller,request.clientId(),b.id);
-        if(((request.activate()||request.assistId()==null)&&!requested.equals(prior))||(prior!=null&&prior.owner().equals(caller)&&prior.client().equals(request.clientId())&&!prior.assistId().equals(b.id))){
+        // A reloaded document may release its own inactive, expired reference; claiming stays explicit.
+        // WHY (2026-10-25 stale-producer fix): a document reload mints a new clientId, so prior!=requested even
+        // for the same owner/browser; without this branch the dead tuple kept activeEventOwner=<old client>
+        // and canClaimProducer=false, leaving the settings page read-only until the channel aged out (~1h).
+        if(!request.activate()&&prior!=null&&prior.owner().equals(caller)&&!requested.equals(prior)
+                &&inactiveProducer(prior)&&relay.releaseStale(channel,prior,caller)){
+            // Gated to activate=false: explicit Start already reclaims via the normal same-owner path below,
+            // and a foreign owner still fails at event_owner_required. prior=null makes the rest of prepare
+            // see an unowned channel — the stale reference is only cleared, never auto-claimed.
+            if(Objects.equals(b.producerClient,prior.client()))b.producerClient=null; // drop the stored binding only when it was the dead client
+            prior=null;
+        }
+        if(request.activate()&&prior!=null&&!prior.owner().equals(caller))throw error(HttpStatus.FORBIDDEN,"event_owner_required");
+        // Only an explicit same-owner Start can replace the current producer.
+        if(request.activate()&&!requested.equals(prior)){
             if(prior!=null){Binding old=bindings.get(prior.owner());if(old!=null&&prior.assistId()!=null)try{var oldState=sessions.status(prior.owner(),prior.assistId());sessions.control(prior.owner(),prior.assistId(),oldState.epoch(),prior.owner().equals(caller)?"producer_reclaimed":"producer_changed");}catch(ResponseStatusException missing){if(missing.getStatusCode().value()!=404)throw missing;}}
             b.relayChannel=channel;b.producerClient=request.clientId();b.lastStartAt=0;b.segmentSeconds=defaultSegmentSeconds==0?0:Math.max(5,Math.min(60,defaultSegmentSeconds));
             var producer=relay.activate(channel,caller,request.clientId(),b.id);relay.configure(channel,producer,true,b.segmentSeconds);
             s=sessions.status(caller,b.id);s=sessions.pollOutput(caller,b.id,s.epoch(),request.clientId());
         }else if(requested.equals(prior))relay.presence(channel,requested);
         return result(b,s,caller,request.clientId());
+    }
+
+    // Stale-release precondition: the old producer must be provably dead, not merely silent. Active Nova Focus,
+    // audio still RUNNING, or inFlight/queued work means it is still producing and keeps its claim; a 404
+    // session can never produce again, so the reference is permanently stale. Without this gate a plain reload
+    // could tear ownership away from a live capture session.
+    private boolean inactiveProducer(DisplayRelay.Producer producer){
+        if(novaFocus!=null&&novaFocus.active(producer.assistId()))return false;
+        try{
+            var previous=sessions.status(producer.owner(),producer.assistId());
+            return ("OFF".equals(previous.audio().state())||"STOPPED".equals(previous.audio().state()))
+                &&previous.metrics().inFlight()==0&&previous.metrics().queueLength()==0;
+        }catch(ResponseStatusException missing){if(missing.getStatusCode().value()==404)return true;throw missing;}
     }
 
     /** Subscriber-only projection. It never registers session output or controls capture. */
@@ -379,9 +455,9 @@ public class DisplayConversateController {
     public synchronized ResponseEntity<DisplayRelay.Event> relayPoll(@RequestBody RelayPoll request,HttpServletRequest http){
         if(!phoneTestEnabled)throw error(HttpStatus.NOT_FOUND,"phone_test_disabled");
         String caller=owner(http),channel=relayChannel(http);validateClient(request.clientId());limited(caller,2);
-        var p=relay.active(channel);
-        if(p!=null)try{var s=sessions.status(p.owner(),p.assistId());relay.publish(channel,p,DisplayContentView.caption(s.caption(),clock.millis()),sessions.hintsEnabled(p.owner(),p.assistId())?DisplayContentView.card(s.card(),clock.millis()):null,lensFocus(bindings.get(p.owner()),s));}catch(ResponseStatusException missing){if(missing.getStatusCode().value()!=404)throw missing;relay.publish(channel,p,null,null);}
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(relay.poll(channel,request.clientId(),p==null?null:prefsFor(p.owner()).renderSafe(),Boolean.TRUE.equals(request.preview()),p==null?Map.of():sessions.autoVoiceState(p.owner(),p.assistId())));
+        var p=relay.active(channel);boolean processing=false;
+        if(p!=null)try{var s=sessions.status(p.owner(),p.assistId());processing=s.metrics().inFlight()>0||s.metrics().queueLength()>0;relay.publish(channel,p,DisplayContentView.caption(s.caption(),clock.millis()),sessions.hintsEnabled(p.owner(),p.assistId())?DisplayContentView.card(s.card(),clock.millis()):null,lensFocus(bindings.get(p.owner()),s));}catch(ResponseStatusException missing){if(missing.getStatusCode().value()!=404)throw missing;relay.publish(channel,p,null,null);}
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(relay.poll(channel,request.clientId(),p==null?null:prefsFor(p.owner()).renderSafe(),Boolean.TRUE.equals(request.preview()),p==null?Map.of():sessions.autoVoiceState(p.owner(),p.assistId()),processing));
     }
     @PostMapping("/api/assist/display/relay/ack")
     public synchronized ResponseEntity<?> relayAck(@RequestBody RelayPoll request,HttpServletRequest http){
@@ -393,6 +469,8 @@ public class DisplayConversateController {
     public synchronized ResponseEntity<View> relaySettings(@RequestBody RelaySettings request,HttpServletRequest http){
         String caller=owner(http);validateClient(request.clientId());Binding b=bound(caller,request.assistId());requireProducer(b,request.clientId());limited(caller,1);
         if(b.relayChannel==null)throw error(HttpStatus.CONFLICT,"event_owner_required");
+        if(request.enabled()==null)throw error(HttpStatus.BAD_REQUEST,"invalid_relay_enabled");
+        if(request.segmentSeconds()==null)throw error(HttpStatus.BAD_REQUEST,"invalid_segment_seconds");
         relay.configure(b.relayChannel,producer(b),request.enabled(),request.segmentSeconds());b.segmentSeconds=request.segmentSeconds();
         return result(b,sessions.status(b.owner,b.id),caller);
     }
@@ -405,7 +483,7 @@ public class DisplayConversateController {
         if(focusHistory==null){
             var current=lensSettingsFor(b.owner);
             if(request.expectedSettingsVersion()!=null&&request.expectedSettingsVersion()!=current.settingsVersion())throw error(HttpStatus.CONFLICT,"lens_settings_conflict");
-            var applied=Boolean.TRUE.equals(request.restoreDefaults())?LensDisplayPrefs.defaults(defaultHintTargetChars):current.display().patch(request.display());
+            var applied=Boolean.TRUE.equals(request.restoreDefaults())?current.display().restoredDefaults(defaultHintTargetChars):current.display().patch(request.display());
             updated=new NovaFocusHistoryService.LensSettings(current.settingsVersion()+1,applied);
         }else try{updated=focusHistory.lensSettings(b.owner,request.expectedSettingsVersion(),request.display(),Boolean.TRUE.equals(request.restoreDefaults()),defaultHintTargetChars);}
         catch(IllegalArgumentException failure){
@@ -428,6 +506,7 @@ public class DisplayConversateController {
     private static String relayChannel(HttpServletRequest http){String channel=http.getHeader("X-Display-Test-Channel");if(channel==null)return "live";if(!channel.matches("test-[a-f0-9]{16,32}"))throw error(HttpStatus.BAD_REQUEST,"invalid_test_channel");return channel;}
     private DisplayRelay.Producer producer(Binding b){return new DisplayRelay.Producer(b.owner,b.producerClient,b.id);}
     private void requireProducer(Binding b,String client){
+        if(b.standalone&&(b.relayChannel==null||b.producerClient==null))throw error(HttpStatus.FORBIDDEN,"event_owner_required");
         if(b.relayChannel!=null&&(!client.equals(b.producerClient)||!producer(b).equals(relay.active(b.relayChannel))))throw error(HttpStatus.FORBIDDEN,"event_owner_required");
     }
 
@@ -521,7 +600,7 @@ public class DisplayConversateController {
 
     @PostMapping("/api/assist/display/bootstrap")
     public synchronized ResponseEntity<View> bootstrap(@RequestBody Connection request,HttpServletRequest http){
-        String owner=owner(http);validateClient(request.clientId());Binding b=limited(owner,0);
+        String owner=owner(http);validateClient(request.clientId());Binding b=limited(owner,0);bindFocusModelOwner(owner);
         if(!ready())throw error(HttpStatus.SERVICE_UNAVAILABLE,"display_preparing");
         Snapshot s=null;
         if(b.id!=null)try{s=sessions.status(owner,b.id);}catch(ResponseStatusException missing){if(missing.getStatusCode().value()!=404)throw missing;}
@@ -562,11 +641,15 @@ public class DisplayConversateController {
         boolean current=b.relayChannel==null||request.clientId().equals(b.producerClient)&&producer(b).equals(relay.active(b.relayChannel));
         return result(b,owner.equals(b.owner)&&current?sessions.pollOutput(b.owner,b.id,state.epoch(),request.clientId()):state,owner,request.clientId());
     }
+    @GetMapping("/api/assist/display/recap/{assistId}")
+    public ResponseEntity<Map<String,Boolean>> recapReady(@PathVariable String assistId,HttpServletRequest http){
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(Map.of("recapReady",sessions.recapReady(owner(http),assistId)));
+    }
     @PostMapping("/api/assist/display/audio/start")
     public ResponseEntity<View> audioStart(@RequestBody Connection request,HttpServletRequest http){
-        String owner=owner(http);Binding b;long epoch;
-        synchronized(this){audioGuard();validateClient(request.clientId());b=audioBinding(owner,request.assistId());requireProducer(b,request.clientId());
-            var current=sessions.status(b.owner,b.id);boolean resumable=false;
+        String owner=owner(http),sessionOwner,sessionId;Binding b;long epoch;
+        synchronized(this){audioGuard();validateClient(request.clientId());b=audioBinding(owner,request.assistId());requireProducer(b,request.clientId());sessionOwner=b.owner;sessionId=b.id;
+            var current=sessions.status(sessionOwner,sessionId);boolean resumable=false;
             if(request.continuation()){
                 long minimum=b.lastSegmentSeconds==0?asr.renewAfterMs():b.lastSegmentSeconds*1000L;
                 if(resumable=Set.of("WAITING","API_PAUSED").contains(current.audio().state())||"finished".equals(current.audio().runtime().get("stopReason")))minimum=Math.min(minimum,1000);
@@ -575,50 +658,50 @@ public class DisplayConversateController {
                 limited(owner,7);
             }else limited(owner,3);
             if(current.epoch()!=request.epoch()&&!resumable)throw error(HttpStatus.CONFLICT,"stale_epoch");
-            if(request.continuation())current=sessions.nextSegment(b.owner,b.id,current.epoch());
-            else if(current.audio().state().equals("STOPPED")&&current.audio().runtime().containsKey("stopReason"))current=sessions.control(b.owner,b.id,request.epoch(),"text_fallback");
-            epoch=current.epoch();if(!b.transcription)sessions.pollOutput(b.owner,b.id,epoch,request.clientId());}
-        var selected=prefsFor(b.owner).autoVoiceTrigger();var policy=request.sttPolicy();
+            if(request.continuation())current=sessions.nextSegment(sessionOwner,sessionId,current.epoch());
+            else if(current.audio().state().equals("STOPPED")&&current.audio().runtime().containsKey("stopReason"))current=sessions.control(sessionOwner,sessionId,request.epoch(),"text_fallback");
+            epoch=current.epoch();if(!b.transcription)sessions.pollOutput(sessionOwner,sessionId,epoch,request.clientId());}
+        var selected=prefsFor(sessionOwner).autoVoiceTrigger();var policy=request.sttPolicy();
         if(selected.modeEnabled()){
-            if(request.continuation()&&sessions.autoVoiceState(b.owner,b.id).get("state").equals("DISARMED"))throw error(HttpStatus.CONFLICT,"auto_voice_reprepare_required");
+            if(request.continuation()&&sessions.autoVoiceState(sessionOwner,sessionId).get("state").equals("DISARMED"))throw error(HttpStatus.CONFLICT,"auto_voice_reprepare_required");
             if(!request.continuation()&&!Boolean.TRUE.equals(request.autoVoiceConsent()))throw error(HttpStatus.BAD_REQUEST,"auto_voice_consent_required");
             try{policy=policy==null?new ConversateCloudStt.StreamPolicy("auto",false,List.of(),selected.language()):new ConversateCloudStt.StreamPolicy(policy.engine(),policy.fallbackAllowed(),policy.allowedFallbacks(),selected.language());}
             catch(IllegalArgumentException invalid){throw error(HttpStatus.BAD_REQUEST,"stt_language_unsupported");}
         }
-        try{asr.start(b.owner,b.id,epoch,policy);
-            synchronized(this){if(!selected.equals(prefsFor(b.owner).autoVoiceTrigger())){if(sessions.status(b.owner,b.id).epoch()==epoch)sessions.disarmAutoVoice(b.owner,b.id,epoch);throw error(HttpStatus.CONFLICT,"auto_voice_settings_stale");}
-                sessions.armAutoVoice(b.owner,b.id,epoch,request.continuation(),Boolean.TRUE.equals(request.autoVoiceConsent()));}}
-        catch(RuntimeException failure){if(prefsFor(b.owner).autoVoiceTrigger().modeEnabled()&&sessions.status(b.owner,b.id).epoch()==epoch)sessions.disarmAutoVoice(b.owner,b.id,epoch);throw failure;}
-        synchronized(this){requireProducer(b,request.clientId());b.audioStarts++;b.lastStartAt=clock.millis();b.lastSegmentSeconds=b.segmentSeconds;return result(b,sessions.status(b.owner,b.id),owner,request.clientId());}
+        try{asr.start(sessionOwner,sessionId,epoch,policy);
+            synchronized(this){if(bound(owner,sessionId)!=b)throw error(HttpStatus.NOT_FOUND,"assist_not_found");requireProducer(b,request.clientId());if(!selected.equals(prefsFor(sessionOwner).autoVoiceTrigger())){if(sessions.status(sessionOwner,sessionId).epoch()==epoch)sessions.disarmAutoVoice(sessionOwner,sessionId,epoch);throw error(HttpStatus.CONFLICT,"auto_voice_settings_stale");}
+                sessions.armAutoVoice(sessionOwner,sessionId,epoch,request.continuation(),Boolean.TRUE.equals(request.autoVoiceConsent()));}}
+        catch(RuntimeException failure){if(prefsFor(sessionOwner).autoVoiceTrigger().modeEnabled()&&sessions.status(sessionOwner,sessionId).epoch()==epoch)sessions.disarmAutoVoice(sessionOwner,sessionId,epoch);throw failure;}
+        synchronized(this){if(bound(owner,sessionId)!=b)throw error(HttpStatus.NOT_FOUND,"assist_not_found");requireProducer(b,request.clientId());b.audioStarts++;b.lastStartAt=clock.millis();b.lastSegmentSeconds=b.segmentSeconds;return result(b,sessions.status(sessionOwner,sessionId),owner,request.clientId());}
     }
     @PostMapping("/api/assist/display/audio/chunk")
     public ResponseEntity<View> audioChunk(@RequestBody AudioChunk request,HttpServletRequest http){
-        String owner=owner(http);Binding b;
-        synchronized(this){audioGuard();validateClient(request.clientId());b=audioBinding(owner,request.assistId());requireProducer(b,request.clientId());limited(owner,4);}
-        Snapshot s=asr.chunk(b.owner,b.id,request.epoch(),request.sequence(),request.pcm());
-        synchronized(this){requireProducer(b,request.clientId());if(request.sequence()>b.lastAudioSequence||request.epoch()!=b.lastAudioEpoch){b.audioBytes+=Base64.getDecoder().decode(request.pcm()).length;b.lastAudioAt=clock.millis();b.lastAudioSequence=request.sequence();b.lastAudioEpoch=request.epoch();autoPresentation(b,request.epoch(),request.autoVoiceTrigger());}return result(b,sessions.status(b.owner,b.id),owner,request.clientId());}
+        String owner=owner(http),sessionOwner,sessionId;Binding b;
+        synchronized(this){audioGuard();validateClient(request.clientId());b=audioBinding(owner,request.assistId());requireProducer(b,request.clientId());sessionOwner=b.owner;sessionId=b.id;limited(owner,4);}
+        Snapshot s=asr.chunk(sessionOwner,sessionId,request.epoch(),request.sequence(),request.pcm());
+        synchronized(this){if(bound(owner,sessionId)!=b)throw error(HttpStatus.NOT_FOUND,"assist_not_found");requireProducer(b,request.clientId());if(sessions.status(sessionOwner,sessionId).epoch()!=request.epoch())throw error(HttpStatus.CONFLICT,"stale_epoch");if(request.sequence()>b.lastAudioSequence||request.epoch()!=b.lastAudioEpoch){b.audioBytes+=Base64.getDecoder().decode(request.pcm()).length;b.lastAudioAt=clock.millis();b.lastAudioSequence=request.sequence();b.lastAudioEpoch=request.epoch();autoPresentation(b,request.epoch(),request.autoVoiceTrigger());}return result(b,sessions.status(sessionOwner,sessionId),owner,request.clientId());}
     }
     @PostMapping("/api/assist/display/audio/chunk-batch")
     public ResponseEntity<AudioBatchAck> audioBatch(@RequestBody AudioBatch request,HttpServletRequest http){
-        String owner=owner(http);Binding b;int[] lengths;
-        synchronized(this){audioGuard();validateClient(request.clientId());b=audioBinding(owner,request.assistId());requireProducer(b,request.clientId());
+        String owner=owner(http),sessionOwner,sessionId;Binding b;int[] lengths;
+        synchronized(this){audioGuard();validateClient(request.clientId());b=audioBinding(owner,request.assistId());requireProducer(b,request.clientId());sessionOwner=b.owner;sessionId=b.id;
             lengths=validateAudioBatch(request.frames());limited(owner,4,lengths.length);}
         Snapshot snapshot=null;
         for(int i=0;i<lengths.length;i++){
             var frame=request.frames().get(i);
-            synchronized(this){requireProducer(b,request.clientId());}
+            synchronized(this){if(bound(owner,sessionId)!=b)throw error(HttpStatus.NOT_FOUND,"assist_not_found");requireProducer(b,request.clientId());if(sessions.status(sessionOwner,sessionId).epoch()!=request.epoch())throw error(HttpStatus.CONFLICT,"stale_epoch");}
             var budget=com.abandonware.ai.addons.budget.TimeBudgetContext.get();
             if(budget!=null&&budget.remainingMillis()<=0)throw error(HttpStatus.REQUEST_TIMEOUT,"audio_batch_deadline");
             // The existing bridge owns sequence, duplicate, epoch and transport ACK fences.
-            snapshot=asr.chunk(b.owner,b.id,request.epoch(),frame.sequence(),frame.pcm());
-            synchronized(this){requireProducer(b,request.clientId());
+            snapshot=asr.chunk(sessionOwner,sessionId,request.epoch(),frame.sequence(),frame.pcm());
+            synchronized(this){if(bound(owner,sessionId)!=b)throw error(HttpStatus.NOT_FOUND,"assist_not_found");requireProducer(b,request.clientId());if(sessions.status(sessionOwner,sessionId).epoch()!=request.epoch())throw error(HttpStatus.CONFLICT,"stale_epoch");
                 if(frame.sequence()>b.lastAudioSequence||request.epoch()!=b.lastAudioEpoch){
                     b.audioBytes+=lengths[i];b.lastAudioAt=clock.millis();b.lastAudioSequence=frame.sequence();b.lastAudioEpoch=request.epoch();
                     autoPresentation(b,request.epoch(),request.autoVoiceTrigger());
                 }
             }
         }
-        synchronized(this){requireProducer(b,request.clientId());var response=result(b,sessions.status(b.owner,b.id),owner,request.clientId());
+        synchronized(this){if(bound(owner,sessionId)!=b)throw error(HttpStatus.NOT_FOUND,"assist_not_found");requireProducer(b,request.clientId());if(sessions.status(sessionOwner,sessionId).epoch()!=request.epoch())throw error(HttpStatus.CONFLICT,"stale_epoch");var response=result(b,sessions.status(sessionOwner,sessionId),owner,request.clientId());
             return ResponseEntity.status(response.getStatusCode()).headers(response.getHeaders())
                 .body(new AudioBatchAck(response.getBody(),request.frames().get(lengths.length-1).sequence(),lengths.length));}
     }
@@ -640,13 +723,19 @@ public class DisplayConversateController {
     private void autoPresentation(Binding b,long epoch,AutoVoicePresentation grant){if(grant!=null)sessions.autoVoiceFrame(b.owner,b.id,epoch,grant.presentationRevision(),grant.hintsEnabled());}
     @PostMapping("/api/assist/display/audio/stop")
     public ResponseEntity<View> audioStop(@RequestBody AudioStop request,HttpServletRequest http){
-        String owner=owner(http);Binding b;
-        synchronized(this){audioGuard();validateClient(request.clientId());b=bound(owner,request.assistId());requireProducer(b,request.clientId());
+        String owner=owner(http),sessionOwner,sessionId;Binding b;
+        synchronized(this){audioGuard();validateClient(request.clientId());b=bound(owner,request.assistId());requireProducer(b,request.clientId());sessionOwner=b.owner;sessionId=b.id;
             if(request.autoVoiceStop()&&prefsFor(b.owner).autoVoiceTrigger().modeEnabled()){sessions.disarmAutoVoice(b.owner,b.id,request.epoch());return result(b,sessions.status(b.owner,b.id),owner);}
             // Omitted/false preserves the existing immediate-cancellation contract.
             if(!request.finish())return result(b,sessions.control(b.owner,b.id,request.epoch(),"text_fallback"),owner);}
-        var stopped=asr.finish(b.owner,b.id,request.epoch());
-        synchronized(this){return result(b,stopped,owner);}
+        var stopped=asr.finish(sessionOwner,sessionId,request.epoch());
+        synchronized(this){
+            if(bound(owner,sessionId)!=b)throw error(HttpStatus.NOT_FOUND,"assist_not_found");
+            requireProducer(b,request.clientId());
+            var current=sessions.status(sessionOwner,sessionId);
+            if(current.epoch()!=request.epoch()||stopped==null||stopped.epoch()!=request.epoch()||!sessionId.equals(stopped.assistId()))throw error(HttpStatus.CONFLICT,"stale_epoch");
+            return result(b,current,owner,request.clientId());
+        }
     }
     private void audioGuard(){if(!audioEnabled)throw error(HttpStatus.NOT_FOUND,"display_audio_disabled");if(asr==null)throw error(HttpStatus.SERVICE_UNAVAILABLE,"asr_disabled");}
     private Binding bound(String owner,String id){expireLinks();String linked=phoneLinks.get(owner);Binding b=bindings.get(linked==null?owner:linked);if(b==null||id==null||!id.equals(b.id)||(linked!=null&&!owner.equals(b.phoneOwner)))throw error(HttpStatus.NOT_FOUND,"assist_not_found");sessions.status(b.owner,id);return b;}
@@ -667,7 +756,7 @@ public class DisplayConversateController {
     private ResponseEntity<View> result(Binding b,Snapshot s,String caller){return result(b,s,caller,b.producerClient);}
     private ResponseEntity<View> result(Binding b,Snapshot s,String caller,String client){
         if(novaFocus!=null&&b.relayChannel!=null&&s.state().equals("RUNNING")){
-            try{novaFocus.attach(b.owner,b.relayChannel,b.id,s.epoch());novaFocus.defaultTarget(b.owner,b.id,s.epoch(),focusTarget(b));}catch(RuntimeException unavailable){/* Existing transcription stays available when Focus storage is unavailable. */}
+            try{novaFocus.attach(b.owner,b.relayChannel,b.id,s.epoch(),b.focusModelOwner);novaFocus.defaultTarget(b.owner,b.id,s.epoch(),focusTarget(b));}catch(RuntimeException unavailable){/* Existing transcription stays available when Focus storage is unavailable. */LOG.debug("display focus attach failed",unavailable);}
         }
         if(!Objects.equals(b.loggedState,s.state()+":"+s.reason())){
             b.loggedState=s.state()+":"+s.reason();LOG.info("display.conversate state={} reason={}",s.state(),s.reason());
@@ -678,15 +767,20 @@ public class DisplayConversateController {
         if(prefsFor(b.owner).autoVoiceTrigger().modeEnabled()&&!sessions.hintsEnabled(b.owner,b.id))card=null;
         if(b.relayChannel!=null)relay.publish(b.relayChannel,producer(b),caption,sessions.hintsEnabled(b.owner,b.id)?card:null,lensFocus(b,s));
         boolean focusProducer=novaFocus!=null&&b.relayChannel!=null&&Objects.equals(client,b.producerClient)&&producer(b).equals(relay.active(b.relayChannel));
+        // 듀얼 촬영: standalone에서는 같은 owner의 어떤 기기도 명령을 본다. 각 기기는 자기 source 슬롯만 claim·집행한다.
+        boolean focusControlVisible=focusProducer||(b.standalone&&b.relayChannel!=null&&novaFocus!=null);
         var view=new View(s.assistId(),s.epoch(),s.state(),publicReason(s.reason()),s.version(),card,s.diagnostics().requestId(),s.metrics().inFlight()>0||s.metrics().queueLength()>0,s.state().equals("RUNNING"),audioEnabled&&asr!=null&&asr.available(),s.audio().state(),"phone_voice".equals(s.diagnostics().inputPath())?s.diagnostics().requestId():null,
                 caption,caption==null?0:Math.max(0,caption.expiresAt()-now),card==null?0:Math.max(0,card.expiresAt()-now),sessions.hintsEnabled(b.owner,b.id),caller.equals(b.owner)?(b.standalone?"STANDALONE":"DISPLAY"):"PHONE",b.phoneOwner!=null,b.pendingPhone!=null,b.confirmation,"finished".equals(s.audio().runtime().get("stopReason")),asr==null?540000:asr.renewAfterMs(),b.standalone?testStatus(b,s,client):null,foldFocus(b,s),focusProducer,
-                focusProducer?novaFocus.snapshotCommand(b.owner,b.id,s.epoch(),now):null,
-                caller.equals(b.owner)&&Objects.equals(client,b.producerClient)?prefsFor(b.owner).autoVoiceTrigger():null,
+                focusControlVisible?novaFocus.snapshotCommand(b.owner,b.id,s.epoch(),now):null,
+                caller.equals(b.owner)&&(b.standalone||Objects.equals(client,b.producerClient))?prefsFor(b.owner).autoVoiceTrigger():null,
+                sessions.cueKindForDisplay(b.owner,b.id),
                 sessions.autoVoiceState(b.owner,b.id));
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).header("Referrer-Policy","no-referrer").body(view);
     }
     private Map<String,Object> testStatus(Binding b,Snapshot s,String client){
         var status=new LinkedHashMap<String,Object>();
+        var prior=b.relayChannel==null?null:relay.active(b.relayChannel);
+        status.put("canClaimProducer",prior==null||prior.owner().equals(b.owner));
         status.put("transcript",sessions.transcriptDiagnostics(b.owner,b.id));
         if(novaFocus!=null)try{status.put("focus",novaFocus.diagnostics(b.owner,b.id,s.epoch()));}catch(IllegalArgumentException unavailable){status.put("focus",Map.of("available",false));}
         if(runtimeDiagnostics!=null)status.put("displayRuntime",runtimeDiagnostics.snapshot());
@@ -720,9 +814,23 @@ public class DisplayConversateController {
     }
     private static ResponseStatusException limitedError(int seconds){return new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS,"display_rate_limited"){@Override public HttpHeaders getHeaders(){var h=new HttpHeaders();h.set("Retry-After",Integer.toString(seconds));return h;}};}
     private static void validateClient(String client){if(client==null||!client.matches("[a-f0-9]{32}"))throw error(HttpStatus.BAD_REQUEST,"invalid_output_client");}
+    /** Capture only after the existing HTTP owner check, never from a token-derived bound() lookup. */
+    private String bindFocusModelOwner(String displayOwner){
+        var b=bindings.get(displayOwner);
+        if(b!=null)b.focusModelOwner=currentFocusModelOwner();
+        return displayOwner;
+    }
+    /** Same principal derivation as ChatModelCatalogController; no request-body identity is accepted. */
+    private com.example.lms.service.AttachmentOwnerIdentity currentFocusModelOwner(){
+        String key=owners.ownerKey();
+        if("system:no-request".equals(key))return null;
+        var auth=org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
+        String actor=auth==null||!auth.isAuthenticated()?null:auth.getName();
+        return com.example.lms.service.AttachmentOwnerIdentity.forActor(actor,key);
+    }
     private String owner(HttpServletRequest request){
         String origin=request.getHeader("Origin");
-        if(origin==null&&"GET".equals(request.getMethod())&&"/api/diagnostics/display".equals(request.getRequestURI().substring(request.getContextPath().length()))&&"same-origin".equals(request.getHeader("Sec-Fetch-Site"))&&"1".equals(request.getHeader("X-Display-Client")))return DigestUtils.sha256Hex("public-display:"+owners.ownerKey());
+        if(origin==null&&"GET".equals(request.getMethod())&&"/api/diagnostics/display".equals(request.getRequestURI().substring(request.getContextPath().length()))&&"same-origin".equals(request.getHeader("Sec-Fetch-Site"))&&"1".equals(request.getHeader("X-Display-Client")))return bindFocusModelOwner(DigestUtils.sha256Hex("public-display:"+owners.ownerKey()));
         if(!"1".equals(request.getHeader("X-Display-Client"))||origin==null||"cross-site".equals(request.getHeader("Sec-Fetch-Site")))throw error(HttpStatus.FORBIDDEN,"display_origin_required");
         boolean valid=false;
         try{
@@ -731,10 +839,10 @@ public class DisplayConversateController {
             valid=shape&&request.getScheme().equals(uri.getScheme())&&request.getServerName().equalsIgnoreCase(uri.getHost())&&request.getServerPort()==port;
             boolean loopback=Set.of("127.0.0.1","::1").contains(request.getRemoteAddr());
             valid|=shape&&loopback&&origin.equals(address.currentOrigin())&&request.getServerName().equalsIgnoreCase(uri.getHost());
-        }catch(IllegalArgumentException ignored){}
+        }catch(IllegalArgumentException ignored){System.getLogger(DisplayConversateController.class.getName()).log(System.Logger.Level.DEBUG,"display origin header unparsable",ignored);}
         if(!valid)throw error(HttpStatus.FORBIDDEN,"display_origin_required");
         String testChannel=relayChannel(request);
-        return DigestUtils.sha256Hex("public-display:"+owners.ownerKey()+(testChannel.equals("live")?"":":"+testChannel));
+        return bindFocusModelOwner(DigestUtils.sha256Hex("public-display:"+owners.ownerKey()+(testChannel.equals("live")?"":":"+testChannel)));
     }
     @ExceptionHandler(ResponseStatusException.class)
     ResponseEntity<?> failure(ResponseStatusException error,HttpServletRequest request){
@@ -760,7 +868,7 @@ public class DisplayConversateController {
                 data.put("count",w.count);data.put("windowSeconds",60);
                 data.put("firstAt",java.time.Instant.ofEpochMilli(w.firstAt).toString());data.put("lastAt",java.time.Instant.ofEpochMilli(w.lastAt).toString());
                 try{debugEvents.emit(com.example.lms.debug.DebugProbeType.ORCHESTRATION,com.example.lms.debug.DebugEventLevel.WARN,
-                        "display_conflict_loop","display_conflict_loop "+reason,"display.http.conflict",data,null);}catch(RuntimeException ignored){}
+                        "display_conflict_loop","display_conflict_loop "+reason,"display.http.conflict",data,null);}catch(RuntimeException ignored){LOG.debug("display conflict-loop event emit failed",ignored);}
             }
         }
     }
@@ -774,9 +882,10 @@ public class DisplayConversateController {
         return switch(reason){
             case "API_CUE","RAG_ANSWER","MATCH","MATCH_REFINED" -> "CONTENT_READY";
             case "started","resumed" -> "READY";
+            case "output_lost" -> "OUTPUT_PAUSED";
             case "READY","RUNNING","DUPLICATE","NO_CUE","OPENAI_DIRECT_OK","OPENAI_DIRECT_ERROR","CONTEXT_RESET" -> reason;
             default -> "PROCESSING_FAILED";
         };
     }
-    private static final class Binding {String relayChannel,producerClient;int segmentSeconds=0,lastSegmentSeconds=0;long lastStartAt,lastFocusLensRead;String id,owner,phoneOwner,pendingPhone,code,confirmation,joinRequest,directRequestId,loggedState;boolean transcription,standalone;long createdAt,lastSeen,codeExpires,audioBytes,lastAudioAt,lastTranscriptAt,audioStarts,lastAudioEpoch,lastAudioSequence=-1;final Window window=new Window();}
+    private static final class Binding {com.example.lms.service.AttachmentOwnerIdentity focusModelOwner;String relayChannel,producerClient;int segmentSeconds=0,lastSegmentSeconds=0;long lastStartAt,lastFocusLensRead;String id,owner,phoneOwner,pendingPhone,code,confirmation,joinRequest,directRequestId,loggedState;boolean transcription,standalone;long createdAt,lastSeen,codeExpires,audioBytes,lastAudioAt,lastTranscriptAt,audioStarts,lastAudioEpoch,lastAudioSequence=-1;final Window window=new Window();}
 }

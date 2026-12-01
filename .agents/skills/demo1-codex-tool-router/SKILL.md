@@ -1,6 +1,7 @@
 ---
 name: demo1-codex-tool-router
-description: Use when Codex runs the R2/Jev hotfix audit and must pick exactly one judgement tool per step (baseline, ZIP anchors, Gradle truth, web repro, log redaction)
+description: "Use when picking one judgement tool per step in the R2/Jev audit · 도구 선택"
+# Use when picking one judgement tool per step in the R2/Jev audit.
 ---
 
 # Demo1 Codex Tool Router (hotfix R2 scabbard)

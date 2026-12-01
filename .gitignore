@@ -341,3 +341,54 @@ bin/
 !/__patch_drop__/applied/
 /__patch_drop__/applied/*
 !/__patch_drop__/applied/README.md
+
+# --- gitopt 2026-11-01 (add-only; tracked files unaffected) ---
+/scratch/
+/w6f257/
+/_rescue/
+/backups/
+*.bak
+*.bak-*
+*.bak_*
+*.bak.*
+__pycache__/
+*.pyc
+tools/display-r1-tester-*/runs/
+/candidate.fixed.diff
+
+# --- fixloop-2100 C3 (2026-11-05): auth stores + key-file gaps ---
+# Bare names match at any level; complements root-only /.secrets/ above.
+.secrets
+auth.json
+service-account*.json
+id_rsa
+id_dsa
+id_ecdsa
+id_ed25519
+*.ppk
+*.ovpn
+.netrc
+
+# --- Hygiene exclusions for candidate artifacts and caches (2026-11-09) ---
+candidate-artifacts/
+app/scratch/
+app/quarantine/
+docs/agent-archive/catalog.jsonl
+docs/reports/agent-reviews/**/gradle-cache/
+docs/reports/agent-reviews/**/binary/
+
+# Local chat uploads and pytest cache
+/uploads/chat/
+/.pytest_cache/
+
+# Local temporary work trees and conditional Git receipts
+/UsersnninnAppDataLocalTemp*/
+/tests/_tmp_offline/
+/var/git-autocommit/
+/proc-toolkit/re-got/confirm/confirm-live-*/
+
+# Runtime workdir artifacts (keep g2-runtime README visible)
+/run/*
+!/run/g2-runtime/
+/run/g2-runtime/*
+!/run/g2-runtime/README.md

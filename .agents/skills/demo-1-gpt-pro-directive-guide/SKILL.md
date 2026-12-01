@@ -1,10 +1,7 @@
 ---
 name: demo-1-gpt-pro-directive-guide
-description: >-
-  Use this when the user will hand GPT Pro (or another sandbox model) a
-  demo1_*.zip snapshot and wants a brief telling it to unpack the ZIP, actually
-  do the work, and return a patch: start from the v2 harmonized template, and
-  only add a task-specific brief when the user wants one.
+description: "Use when handing GPT Pro a demo1_*.zip snapshot plus a work directive · GPT 지시서"
+# Use when handing GPT Pro a demo1_*.zip snapshot plus a work directive.
 ---
 # demo-1 GPT Pro ZIP Work Brief
 ## When

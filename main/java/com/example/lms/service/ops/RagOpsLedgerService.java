@@ -570,10 +570,6 @@ public class RagOpsLedgerService {
                 || falsey(debug.get("langgraph.shadow.promotionEligible"))) {
             return new Decision("DEGRADED", "langgraph-promotion-blocked");
         }
-        int resultCount = response == null || response.results == null ? 0 : response.results.size();
-        if (resultCount == 0) {
-            return new Decision("ZERO_RESULT", "zero-result");
-        }
         if (truthyAny(trace, "web.naver.providerDisabled", "web.brave.providerDisabled", "web.serpapi.providerDisabled", "web.tavily.providerDisabled")) {
             return new Decision("DEGRADED", "provider-disabled");
         }
@@ -583,8 +579,16 @@ public class RagOpsLedgerService {
         if (truthyAny(trace, "web.naver.cancelled", "web.brave.cancelled", "web.serpapi.cancelled", "web.tavily.cancelled")) {
             return new Decision("DEGRADED", "cancelled");
         }
-        if (truthyAny(trace, "web.timeout", "web.naver.timeout", "web.brave.timeout", "web.serpapi.timeout", "web.tavily.timeout")) {
+        if (truthyAny(trace, "web.timeout", "web.naver.timeout", "web.brave.timeout", "web.serpapi.timeout", "web.tavily.timeout")
+                || ("timeout_or_budget".equals(trace.get("webSearch.failureClass"))
+                    && toIntSafe(trace.get("webSearch.returnedCount"), -1) == 0
+                    && toIntSafe(trace.get("webSearch.afterFilterCount"), -1) <= 0)) {
             return new Decision("DEGRADED", "timeout");
+        }
+        // An empty result set does not erase an observed retrieval failure.
+        int resultCount = response == null || response.results == null ? 0 : response.results.size();
+        if (resultCount == 0) {
+            return new Decision("ZERO_RESULT", "zero-result");
         }
         return new Decision("OK", "none");
     }

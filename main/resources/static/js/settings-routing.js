@@ -114,7 +114,7 @@ function mount(doc,fetcher){
   for(const element of form.querySelectorAll('select,input'))element.disabled=unavailable;
   form.hidden=locked||!state.data;
   preview.disabled=save.disabled=unavailable||pending||needsDecision||state.kind!=='ready';
-  status.textContent=locked?'서버 설정 접근 권한이 필요합니다. 브라우저 기본값은 계속 사용할 수 있습니다.':state.kind==='conflict'?'다른 저장이 먼저 반영되었습니다. 선택값은 유지했습니다. 서버 값을 다시 읽고 비교하세요.':state.kind==='unavailable'?'서버 정책을 확인할 수 없습니다. 자동 재시도나 저장은 하지 않습니다.':state.kind==='ready'?'프로필 revision '+state.data.profileRevision+' · 실행 라우팅 '+(state.data.runtimeEnabled?'ON':'OFF')+' · 런타임 지원 '+value(state.data.runtimeSupported):'확인 중';
+  status.textContent=locked?'서버 설정 접근 권한이 필요합니다. 브라우저 기본값은 계속 사용할 수 있습니다.':state.kind==='conflict'?'다른 저장이 먼저 반영되었습니다. 선택값은 유지했습니다. 서버 값을 다시 읽고 비교하세요.':state.kind==='unavailable'?'서버 정책을 확인할 수 없습니다. 자동 재시도나 저장은 하지 않습니다.':state.kind==='ready'?'프로필 revision '+state.data.profileRevision+' · 저장 프로필 '+value(state.data.profileEnabled)+' · 실행 라우팅 '+value(state.data.runtimeEnabled)+' · 런타임 지원 '+value(state.data.runtimeSupported)+' · '+(state.data.outcome?'동일 실행 관측 별도 표시':'동일 실행 미관측'):'확인 중';
   if(!state.data){
    data=null;comparison.hidden=true;useDraft.hidden=useServer.hidden=true;
    for(const elementId of ['capability-view','pipeline-view']){

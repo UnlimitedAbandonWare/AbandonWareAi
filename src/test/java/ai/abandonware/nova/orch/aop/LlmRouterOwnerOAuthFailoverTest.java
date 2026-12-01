@@ -215,7 +215,13 @@ class LlmRouterOwnerOAuthFailoverTest {
         try (Fixture f = new Fixture()) {
             f.main(OWNER, false);
             f.localFailure = new LlmGatewayException("timeout", LlmFailureClass.TIMEOUT_SOFT, "backend_timeout");
-            f.cloudAnswer(); f.noOAuth(); assertEquals(1, f.localCalls.get());
+            // A dispatched timeout cannot move backwards from the local tail to an API.
+            var failure = assertThrows(LlmGatewayException.class,
+                    () -> f.routed().chat(List.of(UserMessage.from("synthetic"))));
+            assertEquals("failover_exhausted", failure.reasonCode());
+            assertEquals(LlmFailureClass.TIMEOUT_SOFT, failure.failureClass());
+            assertSame(f.localFailure, failure.getCause());
+            f.noOAuth(); assertEquals(1, f.localCalls.get()); assertEquals(0, f.cloudCalls.get());
         }
     }
 
@@ -255,7 +261,8 @@ class LlmRouterOwnerOAuthFailoverTest {
             ChatModel nativeLocal = new OllamaNativeChatModel(baseUrl, LOCAL, java.time.Duration.ofSeconds(5),
                     128, 0.0, null, new ModelRuntimeHealthTracker(), false);
             ChatResponse answer = f.routed(nativeLocal, baseUrl).chat(List.of(UserMessage.from("synthetic")));
-            assertEquals(1, f.localCalls.get()); f.noOAuth();
+            assertEquals(2, f.localCalls.get(), "429 permits exactly one bounded same-route retry"); f.noOAuth();
+            assertEquals(Boolean.TRUE, TraceStore.get("llm.gateway.fallback.rateLimitRetryFailed"));
             assertEquals("CLOUD_OK", answer.aiMessage().text()); assertEquals(1, f.cloudCalls.get());
         }
     }

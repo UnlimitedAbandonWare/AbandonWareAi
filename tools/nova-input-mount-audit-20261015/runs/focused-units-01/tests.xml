@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+	<testcase name="OFF: Enter/arrows keep the existing hint paging and never open the picker" time="0.016875" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-gesture-trigger.test.cjs"/>
+	<testcase name="OFF without any focus field is identical: Enter moves hints, no picker branch" time="0.002809" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-gesture-trigger.test.cjs"/>
+	<testcase name="OFF + focus active: Enter stays swallowed for focus, picker never opens" time="0.002644" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-gesture-trigger.test.cjs"/>
+	<testcase name="ON + focus idle: pinch opens the picker, Left/Right select, pinch sends exactly one relay pick" time="0.003994" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-gesture-trigger.test.cjs"/>
+	<testcase name="ON: five idle seconds or Up close the picker without any POST; reopening still works" time="0.002559" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-gesture-trigger.test.cjs"/>
+	<testcase name="ON + focus active: picker offers only close and sends it once" time="0.002838" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-gesture-trigger.test.cjs" failure="Expected values to be strictly equal:true !== false">
+		<failure type="testCodeFailure" message="Expected values to be strictly equal:true !== false">
+[Error [ERR_TEST_FAILURE]: Expected values to be strictly equal:
+
+true !== false
+] {
+  code: 'ERR_TEST_FAILURE',
+  failureType: 'testCodeFailure',
+  cause: AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  true !== false
+  
+      at TestContext.&lt;anonymous> (C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-gesture-trigger.test.cjs:102:9)
+      at async Test.run (node:internal/test_runner/test:1113:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:788:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: true,
+    expected: false,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+}
+		</failure>
+	</testcase>
+	<testcase name="hand gesture ignored by default (neural_band_hand.enabled=false)" time="0.002242" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="hand gesture accepted only when explicitly enabled" time="0.000329" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="dedupe: same action from different device within 150ms fires once" time="0.000231" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="dedupe: same action after window accepted" time="0.000233" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="disabled device event ignored" time="0.000203" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="contradictory config: same key on two actions corrected at runtime only" time="0.000291" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="disabled device declared primary is corrected" time="0.000184" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="r1 enabled without Web Bluetooth -> runtime disabled + correction" time="0.000169" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="unknown event value ignored" time="0.000227" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="gesture mapping to unknown action dropped at validation" time="0.000344" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="invertSwipe: left hand auto-inverts swipe direction" time="0.000192" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="invertSwipe explicit false keeps direction" time="0.000173" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="LONG_ACTION always marks visible indicator" time="0.000259" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="diagnostics reports last action source id" time="0.000176" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="hub event values map per Even Hub doc; unmapped value ignored" time="0.000196" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="r1 byte parser: gesture/battery/state/unknown per protocol doc" time="0.002099" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="embedded DEFAULT_CONFIG parity with configs/input-devices.yaml SSOT" time="0.002080" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<!-- tests 23 -->
+	<!-- suites 0 -->
+	<!-- pass 22 -->
+	<!-- fail 1 -->
+	<!-- cancelled 0 -->
+	<!-- skipped 0 -->
+	<!-- todo 0 -->
+	<!-- duration_ms 106.3292 -->
+</testsuites>

@@ -6,5 +6,5 @@ title AbandonWare Meta Display RAG Stopper
 set "RAG_EXIT=%ERRORLEVEL%"
 echo.
 if not "%RAG_EXIT%"=="0" echo [FAILED] Stop exit code: %RAG_EXIT%. See the stage and log path above.
-if not defined AWX_RAG_NO_PAUSE pause
+if not defined AWX_RAG_NO_PAUSE if not defined AWX_NONINTERACTIVE pause
 exit /b %RAG_EXIT%

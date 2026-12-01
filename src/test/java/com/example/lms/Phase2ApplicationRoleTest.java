@@ -24,8 +24,7 @@ class Phase2ApplicationRoleTest extends Phase2ApplicationTestSupport {
         var admin = login(account("ROLE_ADMIN"));
         for (String path : DIAGNOSTICS) {
             var rejected = get(anonymous, path, null);
-            assertThat(rejected.statusCode()).isEqualTo(302);
-            assertThat(rejected.headers().firstValue("Location").orElseThrow()).endsWith("/login");
+            assertThat(rejected.statusCode()).isEqualTo(403);
             assertThat(get(user, path, null).statusCode()).isEqualTo(403);
             assertJson(get(admin, path, null));
         }

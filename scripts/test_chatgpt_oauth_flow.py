@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -377,6 +378,197 @@ class FlowContractTest(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertEqual(attempts["n"], 2)
         self.assertIn("refresh failed (1/3)", out)
+
+    def _assert_terminal_watch(self, status, error, reason):
+        """A terminal response must not reach the next watchdog cycle."""
+        write_creds(self.root, fake_creds(self.now, expires_in=100))
+        attempts, sleeps = [], []
+
+        def rejected(*args, **kwargs):
+            attempts.append(1)
+            return status, {}, {"error": error}
+
+        args = ns(root=str(self.root), buffer=300, interval=60, lead=600,
+                  max_runs=3, once=False)
+        with self.assertRaises(F.FlowError) as cm:
+            self.capture(F.cmd_watch_token, args, http_fn=rejected,
+                         now=self.now, sleep_fn=sleeps.append)
+        self.assertEqual(len(attempts), 1, "terminal grant was submitted again")
+        self.assertEqual(sleeps, [], "terminal error entered a retry delay")
+        self.assertEqual(cm.exception.code, 3)
+        self.assertEqual(cm.exception.http_status, status)
+        self.assertEqual(cm.exception.reason_code, reason)
+        self.assertFalse(cm.exception.retryable)
+
+    def test_watch_token_terminal_401_does_not_retry(self):
+        self._assert_terminal_watch(401, "unknown", "unauthorized")
+
+    def test_watch_token_terminal_403_does_not_retry(self):
+        self._assert_terminal_watch(403, "unknown", "forbidden")
+
+    def test_watch_token_terminal_429_does_not_retry(self):
+        self._assert_terminal_watch(429, "unknown", "rate_limited")
+
+    def test_watch_token_invalid_grant_does_not_retry(self):
+        self._assert_terminal_watch(400, "invalid_grant", "invalid_grant")
+
+    def test_watch_token_invalid_client_does_not_retry(self):
+        self._assert_terminal_watch(400, {"code": "invalid_client"}, "invalid_client")
+
+    @staticmethod
+    def _connection_observations(**changes):
+        result = dict(credentialState="present", accessState="fresh",
+                      directScopeState="granted", ownerState="matched",
+                      catalogState="ready", catalogCount=2,
+                      requestedModelState="available", lastProviderOutcome="unknown")
+        result.update(changes)
+        return result
+
+    def test_connection_status_fresh_scope_missing_is_not_ready(self):
+        self.assertTrue(callable(getattr(F, "build_connection_status", None)),
+                        "missing pure connection-status projection")
+        snapshot = F.build_connection_status(self._connection_observations(
+            directScopeState="missing", catalogState="missing", catalogCount=None))
+        self.assertEqual(snapshot["readiness"], "not_ready")
+        self.assertIn("scope_missing", snapshot["reasonCodes"])
+        self.assertIn("catalog_missing", snapshot["reasonCodes"])
+        self.assertEqual(snapshot["recoveryAdvice"]["action"], "review_permissions")
+
+    def test_connection_status_preserves_unknown_and_specific_recovery(self):
+        self.assertTrue(callable(getattr(F, "build_connection_status", None)))
+        cases = [
+            ({}, "ready", "none"),
+            ({"ownerState": "unknown"}, "unknown", "check_status"),
+            ({"ownerState": "mismatch"}, "not_ready", "review_owner"),
+            ({"catalogState": "missing", "catalogCount": None}, "not_ready", "refresh_catalog"),
+            ({"catalogCount": 0}, "not_ready", "refresh_catalog"),
+            ({"requestedModelState": "unavailable"}, "not_ready", "choose_model"),
+            ({"accessState": "expired"}, "not_ready", "check_status"),
+            ({"lastProviderOutcome": "invalid_grant"}, "not_ready", "open_connection_management"),
+            ({"lastProviderOutcome": "invalid_client"}, "not_ready", "review_client_configuration"),
+            ({"lastProviderOutcome": "forbidden"}, "not_ready", "review_access"),
+            ({"lastProviderOutcome": "rate_limited"}, "not_ready", "wait"),
+            ({"lastProviderOutcome": "transient_error"}, "not_ready", "retry_later"),
+        ]
+        for changes, readiness, advice in cases:
+            with self.subTest(changes=changes):
+                got = F.build_connection_status(self._connection_observations(**changes))
+                self.assertEqual(got["readiness"], readiness)
+                self.assertEqual(got["recoveryAdvice"]["action"], advice)
+                self.assertFalse(got["recoveryAdvice"]["automatic"])
+        callback = F.build_connection_status({"lastProviderOutcome": "callback_received"})
+        self.assertEqual(callback["readiness"], "unknown")
+        self.assertEqual(callback["generationState"], "unverified")
+        ready = F.build_connection_status(self._connection_observations())
+        self.assertEqual(ready["generationState"], "unverified")
+
+    def test_connection_status_metadata_has_zero_side_effects(self):
+        self.assertTrue(callable(getattr(F, "build_connection_status", None)))
+        data = self._connection_observations(access_token=FAKE_ACCESS,
+            owner="OWNER-SENTINEL", scope="SCOPE-SENTINEL", path="PATH-SENTINEL",
+            client_id="CLIENT-SENTINEL", callback_url="URL-SENTINEL")
+        before = json.dumps(data, sort_keys=True)
+        with mock.patch.object(F, "http", side_effect=AssertionError("network")), \
+             mock.patch.object(F, "load_credentials", side_effect=AssertionError("read")), \
+             mock.patch.object(F, "save_credentials", side_effect=AssertionError("write")):
+            output = F.build_connection_status(data)
+        self.assertEqual(json.dumps(data, sort_keys=True), before)
+        text = json.dumps(output)
+        for sentinel in [FAKE_ACCESS, "OWNER-SENTINEL", "SCOPE-SENTINEL",
+                         "PATH-SENTINEL", "CLIENT-SENTINEL", "URL-SENTINEL"]:
+            self.assertNotIn(sentinel, text)
+        for day in (29, 30, 31):
+            self.assertEqual(F.build_connection_status(dict(data, ageDays=day)), output)
+
+    def test_connection_status_json_preserves_legacy_status(self):
+        write_creds(self.root, fake_creds(self.now))
+        before = F.cred_file(self.root).read_bytes()
+        rc, legacy = self.capture(F.cmd_status, ns(root=str(self.root)), now=self.now)
+        self.assertEqual(rc, 0)
+        self.assertIn("status: valid", legacy)
+        rc, output = self.capture(F.cmd_status,
+            ns(root=str(self.root), json_output=True), now=self.now)
+        self.assertEqual(rc, 0)
+        self.assertTrue(output.lstrip().startswith("{"), "status --json returned legacy text")
+        snapshot = json.loads(output)
+        self.assertEqual(snapshot["readiness"], "not_ready")
+        self.assertEqual(snapshot["ownerState"], "unknown")
+        self.assertEqual(snapshot["generationState"], "unverified")
+        self.assertEqual(F.cred_file(self.root).read_bytes(), before)
+        for sentinel in SECRET_STRINGS + [str(self.root), ISSUED_CLIENT, "openid profile email"]:
+            self.assertNotIn(sentinel, output)
+
+    def test_connection_status_json_cli_absent_is_safe(self):
+        result = subprocess.run([sys.executable, "-B", str(SCRIPT), "--root",
+            str(self.root), "status", "--json"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, "JSON status option was rejected")
+        output = json.loads(result.stdout)
+        self.assertEqual(output["credentialState"], "missing")
+        self.assertEqual(output["readiness"], "not_ready")
+        self.assertNotIn(str(self.root), result.stdout)
+
+    def test_connection_status_json_extreme_expiry_is_invalid(self):
+        creds = fake_creds(self.now)
+        creds["expires_at"] = 10 ** 1000
+        write_creds(self.root, creds)
+        result = subprocess.run([sys.executable, "-B", str(SCRIPT), "--root",
+            str(self.root), "status", "--json"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, "malformed expiry crashed metadata projection")
+        snapshot = json.loads(result.stdout)
+        self.assertEqual(snapshot["credentialState"], "invalid")
+        self.assertEqual(snapshot["accessState"], "unknown")
+        self.assertEqual(snapshot["readiness"], "not_ready")
+        for secret in SECRET_STRINGS:
+            self.assertNotIn(secret, result.stdout + result.stderr)
+
+    def test_connection_status_json_invalid_utf8_credential_is_invalid(self):
+        path = F.cred_file(self.root)
+        path.write_bytes(b"\xff")
+        before = path.read_bytes()
+        with mock.patch.object(F, "http", side_effect=AssertionError("network")), \
+             mock.patch.object(F, "_refresh", side_effect=AssertionError("refresh")), \
+             mock.patch.object(F, "save_credentials", side_effect=AssertionError("write")):
+            try:
+                rc, output = self.capture(F.cmd_status,
+                    ns(root=str(self.root), json_output=True), now=self.now)
+            except UnicodeError:
+                self.fail("invalid UTF-8 credential escaped the JSON boundary")
+        self.assertEqual(rc, 2, "invalid bytes must not become a successful credential")
+        snapshot = json.loads(output)
+        self.assertEqual(snapshot["credentialState"], "invalid")
+        self.assertEqual(snapshot["readiness"], "not_ready")
+        self.assertEqual(snapshot["generationState"], "unverified")
+        self.assertEqual(path.read_bytes(), before)
+        self.assertNotIn(str(self.root), output)
+        self.assertNotIn("UnicodeDecodeError", output)
+        with self.assertRaises(UnicodeError):
+            F.load_credentials(self.root)  # Keep the protected loader strict.
+
+    def test_connection_status_json_invalid_utf8_catalog_is_invalid(self):
+        credentials = fake_creds(self.now)
+        credentials["scope"] = "chatgpt.tokens.use.direct"
+        write_creds(self.root, credentials)
+        catalog = F.models_file(self.root)
+        catalog.write_bytes(b"\xff")
+        before = F.cred_file(self.root).read_bytes()
+        with mock.patch.object(F, "http", side_effect=AssertionError("network")), \
+             mock.patch.object(F, "_refresh", side_effect=AssertionError("refresh")), \
+             mock.patch.object(F, "save_credentials", side_effect=AssertionError("write")):
+            try:
+                rc, output = self.capture(F.cmd_status,
+                    ns(root=str(self.root), json_output=True), now=self.now)
+            except UnicodeError:
+                self.fail("invalid UTF-8 catalog escaped the JSON boundary")
+        self.assertEqual(rc, 0)  # Metadata query success is not authentication success.
+        snapshot = json.loads(output)
+        self.assertEqual(snapshot["catalogState"], "invalid")
+        self.assertEqual(snapshot["readiness"], "not_ready")
+        self.assertEqual(snapshot["generationState"], "unverified")
+        self.assertIn("catalog_invalid", snapshot["reasonCodes"])
+        self.assertEqual(F.cred_file(self.root).read_bytes(), before)
+        self.assertEqual(catalog.read_bytes(), b"\xff")
+        for value in SECRET_STRINGS + [str(self.root), "chatgpt.tokens.use.direct"]:
+            self.assertNotIn(value, output)
 
     def test_http_parses_body_larger_than_8k(self):
         """Regression: real http() must not truncate JSON bodies at 8192 bytes

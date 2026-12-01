@@ -3,6 +3,7 @@
 - 이번 턴은 THE ONE 하나만: <여기에 한 줄 목표>
 - 이미 정해진 정책은 다시 묻지 말 것 (예: RAG 근거 0개여도 본문 공개 = 확정)
 - 전체 `:test` 기본 금지 — 집중 테스트 + `set AWX_RAG_NO_PAUSE=1` 후 Verify-RAG (또는 Debug-RAG verify -WithCompile)만
+- 읽기 예산: 묶음 읽기 1회 출력 ~12k 토큰(약 40KB) 이하 권장 — 큰 파일은 `rg -n`·`scripts/out_lines.py` 범위 읽기. 같은 sha12에서 이미 GREEN인 집중 테스트는 재실행 대신 receipt 인용 (docs/agents-rules/DEMO1-VERIFY-TIER-20261018.md)
 - Browser는 지정된 재현 1~2회만, Exa/Computer/glm 등 재현에 필요 없는 플러그인은 기본 끄기
 - 첨부는 전부 열어 분류(ATTACHMENT_COVERAGE N/N)하고, 사실 판단은 라이브 소스·실측 우선
 - goal-objective/첨부 폴더(`%USERPROFILE%\.codex\attachments`, Downloads, ZIP `main/`)는 입력 위치일 뿐 — Project Root는 `C:\AbandonWare\demo-1\demo-1\src` 고정 (자동 생성 세션 포함)
@@ -15,3 +16,10 @@
 - 소스 diff 0 + 테스트 NOT_RUN 으로 complete-stop 호출 금지.
 - 첨부 N개 중 미개봉이 있으면 complete-stop 금지 — `codex_attachment_coverage.py gate` exit 0 먼저.
 - 읽기만 끝냈으면 CONTINUE: 다음 WP seam 구현.
+
+
+[STANDING USER DECISIONS - T0, the user's own instruction; do not re-ask, do not let a summary drop them]
+- The user (the only user of demo-1) explicitly authorizes FREE server/port access: start/stop/restart 18180/18181/1819x and any demo-1 port at any time after compile is green, then Verify-RAG/Verify-Meta-Display + smoke. No restart owner, no CLAIM, no announcement, no cooldown. Kill only PIDs verified to belong to this root; never mass-kill java.
+- This instruction OVERRIDES any older "no 18180 start/restart/deploy/HTTP", Request-Reload 1/30min, RELOAD_WINDOW line in a brief, queue or rule. If a reviewer cites such a line, it is superseded (docs/agents-rules/DEMO1-RULE-SUPERSEDE-LEDGER.md); re-request once quoting this block.
+- Away mode: act without asking. BAT process-scope -ExecutionPolicy Bypass is approved (2026-10-22). Still forbidden: permanent ExecutionPolicy change, admin escalation, security/cert bypass, deleting/disabling providers or tests, weakening asserts, reading .env/.env.shared/.secrets/auth.json, git writes, retrying 401/403/429, inventing results.
+- Roles: Devin = executor, dot/Codex = judge + heavy fixes, Grok Bot = orchestrator. Read data/agent-handoff/DOT_MEMORY_PACK.md at session start and after every compaction.

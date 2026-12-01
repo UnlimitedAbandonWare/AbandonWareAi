@@ -6,10 +6,12 @@
   const catalogStatus = document.getElementById('model-catalog-status');
   const drafts=new Map();
   const retry=document.getElementById('local-retry'), revert=document.getElementById('local-revert'), undoButton=document.getElementById('local-undo');
-  let saved={},undo=null,baseline=null,migration=false,saving=false;
+  let saved={},undo=null,baseline=null,migration=false,saving=false,reloadGeneration=0,resetting=false;
   const saveButton=document.getElementById('local-save');
+  const resetButton=document.getElementById('local-reset');
   const names={model:'답변 AI',modelSelectionMode:'AI 사용 방식',executionMode:'실행 전략',searchMode:'웹 검색',useRag:'참고자료',temperature:'Temperature',topP:'Top P',frequencyPenalty:'Frequency penalty',presencePenalty:'Presence penalty',maxTokens:'Max tokens',ragAnswerPolicy:'근거 부족 시 답변',customInstructions:'추가 지침',responseTone:'말투',responseLength:'답변 길이',responseLanguage:'답변 언어',memoryMode:'대화 기억'};
   const describe=v=>v===undefined||v===''?'기본 설정 따르기':String(v);
+  const scopeNames={REQUEST:'이번 요청',SESSION:'현재 대화',USER:'개인 설정',ADMIN_DB:'서버 공통',ADMIN_CONFIG:'서버 구성',FACTORY:'공장 기본값'};
   let catalog = [];
   function temperatureSupport() {
     if(['model','modelSelectionMode'].some(key=>drafts.has(key)&&drafts.get(key)===''))return 'UNKNOWN';
@@ -73,7 +75,7 @@
         for(const key of core.PREFERENCE_KEYS){
           const name=document.createElement('dt'),value=document.createElement('dd');
           name.textContent=key;
-          value.textContent=String(baseline.effective[key])+' · '+baseline.sources[key]+' · 공장값 '+String(baseline.factoryDefaults[key])
+          value.textContent=String(baseline.effective[key])+' · '+(scopeNames[baseline.sources[key]]||'출처 미확인')+' · 다음 새 대화 기본값 · 공장값 '+String(baseline.factoryDefaults[key])
             +(key==='temperature'?' · 상속 계산값 · '+(support==='NO'?'선택 경로 미전송':support==='YES'?'실제 전송값 미관측':'적용 미확인'):'');
           list.append(name,value);
         }
@@ -83,7 +85,7 @@
       const summary=document.getElementById('local-advanced-summary');
       if(summary){
         const mode=fields.find(f=>f.dataset.preference==='modelSelectionMode').value;
-        summary.textContent='AI 사용 방식 · '+({'':'기본 설정 따르기',preferred:'선택한 AI를 우선 사용',strict:'이 AI만 사용',auto:'사용 가능한 AI에서 자동 선택'}[mode]||'확인 필요');
+        summary.textContent='AI 사용 방식 · '+({'':'기본 설정 따르기',preferred:'선택한 AI를 우선 사용',strict:'이 AI만 사용',oauth_api:'OAuth → API만 · 로컬 제외',auto:'사용 가능한 AI에서 자동 선택'}[mode]||'확인 필요');
       }
     } catch { localStatus.textContent='브라우저 저장소를 읽을 수 없습니다. 기존 값은 보존합니다.'; }
   }
@@ -94,12 +96,15 @@
     return value;
   }
   async function reload(preserveDrafts=true) {
+    const ticket=++reloadGeneration,previous=baseline;
     try {
-      baseline=await core.readPreferences(window);
+      const loaded=await core.readPreferences(window);
+      if(ticket!==reloadGeneration || baseline!==previous)return;
+      baseline=loaded;
       if(!preserveDrafts)drafts.clear();
       render();
 
-    }catch{localStatus.textContent='개인 설정 서버 읽기 실패 · 현재 선택과 초안은 유지합니다.';}
+    }catch{if(ticket===reloadGeneration && baseline===previous)localStatus.textContent='개인 설정 서버 읽기 실패 · 현재 선택과 초안은 유지합니다.';}
   }
   async function persist(){
     if(!baseline||saving)return;
@@ -121,22 +126,27 @@
       localStatus.textContent='저장 실패'+(error.status===409?' · 다른 저장과 충돌하여 서버 값을 다시 읽었습니다.':'')+' · 초안은 유지합니다. 확인 후 다시 저장하세요.';
     }finally{saving=false;saveButton.disabled=!baseline||!drafts.size;retry.disabled=false;}
   }
-  for(const field of fields)field.addEventListener('change',()=>{
-    drafts.set(field.dataset.preference,field.value);render();
-  });
+  for(const field of fields){
+    const remember=()=>{drafts.set(field.dataset.preference,field.value);render();};
+    field.addEventListener('change',remember);
+    if(field.tagName==='TEXTAREA')field.addEventListener('input',remember);
+  }
   saveButton.addEventListener('click',persist);
   retry.addEventListener('click',persist);
   revert.addEventListener('click',()=>{drafts.clear();migration=false;render();});
   document.getElementById('local-reload').addEventListener('click',()=>void reload(true));
-  document.getElementById('local-reset').addEventListener('click',async()=>{
-    if(!baseline)return;
+  resetButton.addEventListener('click',async()=>{
+    if(!baseline||resetting)return;
     if(!window.confirm('개인 설정과 저장되지 않은 초안을 해제하고 서버 공통값을 상속할까요? 진행 중인 대화는 유지합니다.'))return;
-    const before=baseline.overrides;
+    resetting=true;resetButton.disabled=true;
+    const before=baseline.overrides,submitted=new Map(drafts);
     try{
       baseline=await core.savePreferences(window,baseline,{},core.PREFERENCE_KEYS);
-      drafts.clear();undo={values:before,revision:baseline.revision,hash:baseline.hash};render();
-      localStatus.textContent='개인 설정 해제됨 · 서버 공통값과 공장 기본값을 상속합니다.';
+      for(const[key,value]of submitted){if(drafts.get(key)===value)drafts.delete(key);}
+      undo={values:before,revision:baseline.revision,hash:baseline.hash};render();
+      localStatus.textContent='개인 설정 해제됨 · 서버 공통값과 공장 기본값을 상속합니다.'+(drafts.size?' · '+localStatus.textContent:'');
     }catch{localStatus.textContent='초기화 실패 · 기존 값과 초안은 보존합니다.';}
+    finally{resetting=false;resetButton.disabled=false;}
   });
   undoButton.addEventListener('click',async()=>{
     if(!undo || !baseline)return;
@@ -216,7 +226,7 @@
         const name=document.createElement('dt'), value=document.createElement('dd');
         name.textContent=key;value.textContent=String(values[key]);list.append(name,value);
       }
-      status.textContent='설정값 · 요청·모델에 따른 실제 적용값과 실행 관측값은 별도입니다.';
+      status.textContent='서버 공통값 · 개인 기본값과 별도입니다. 요청 > 현재 대화 > 개인 > 서버 공통 > 공장 순으로 적용합니다. 역할 프로필과 Focus 설정은 별도이며, 최종 실행은 답변별 관측이 필요합니다.';
     } catch { status.textContent='서버 설정 미관측 · 다시 페이지를 열어 확인하세요.'; }
   }
   render(); void reload(); void readServer(); void readModels();

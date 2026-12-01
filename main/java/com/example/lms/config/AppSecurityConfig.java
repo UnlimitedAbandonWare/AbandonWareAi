@@ -9,6 +9,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -98,6 +99,28 @@ public class AppSecurityConfig {
 
     private String effectiveRememberMeKey() {
         return ConfigValueGuards.isMissing(rememberMeKey) ? runtimeRememberMeKey : rememberMeKey.trim();
+    }
+
+    @Bean
+    @Order(-1)
+    @ConditionalOnProperty(name = "nova.guest-demo.enabled", havingValue = "true")
+    @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
+    public SecurityFilterChain novaGuestSecurityFilterChain(HttpSecurity http) throws Exception {
+        http.securityMatcher("/demo/nova", "/demo/nova/**",
+                        "/assets/display/display-focus.js", "/assets/display/display-focus-flow.js")
+                // GuestDemoFilter checks the registered guest's nonce on every mutation.
+                .csrf(csrf -> csrf.disable())
+                .authorizeHttpRequests(authorize -> authorize.anyRequest().permitAll())
+                .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .anonymous(Customizer.withDefaults())
+                .requestCache(cache -> cache.disable());
+        if (forceHttps) {
+            if (httpPort > 0 && httpsPort > 0 && httpPort != httpsPort) {
+                http.portMapper(mapper -> mapper.http(httpPort).mapsTo(httpsPort));
+            }
+            http.requiresChannel(channel -> channel.anyRequest().requiresSecure());
+        }
+        return http.build();
     }
 
     @Bean

@@ -139,10 +139,31 @@ direct_call_only:
   - compile-verify-smoke         # explicit user ask only
   - demo1-macsrc-smb-direct-patch       # PROTO-LIGHT + family member
   - patchdrop-safe-patch-orchestrator   # family member + explicit intent
+  - demo1-devin-task-fit                # redirect alias -> demo1-devin-directive-loop
+  - demo1-parallel-devin-no-collision   # redirect alias -> demo1-codex-parallel-lanes
 
 intents:
   # --- explicit-ask intents first: `explicit: true` makes a scored one win over
   #     generic intents like source-write even at lower raw score ---
+  - intent: brief-sequencer
+    match:
+      - 지시서 시퀀서
+      - 지시서 순서
+      - 한꺼번에 줘도
+      - 한번에 보내
+      - 겹치는 지시서
+      - brief sequencer
+      - brief overlap
+      - fk map
+      - fk send
+      - BRIEF_MAP
+      - 여러 지시서
+      - 동시에 보내
+    primary_skill: demo1-brief-sequencer
+    optional_skill: null
+    forbid_families: []
+    notes: PASTE_* 지시서 2건+ 대기 시 겹침 지도(fk map)와 send 게이트로 순서·중복 강제; 단일 지시서는 대상 아님
+
   - intent: patchdrop-apply
     explicit: true
     match:
@@ -188,7 +209,7 @@ intents:
       - cross-check
       - 교차 검증
     primary_skill: demo1-triad-deliberation
-    optional_skill: positive-negative-neutral-judge
+    optional_skill: demo1-vibe-selfask-judge-auto
     forbid_families: []
     notes: 명시적 심의 요청 전용; 일반 ambiguous 결정에 자동 진입 금지
 
@@ -305,6 +326,26 @@ intents:
     forbid_families: []
     notes: Codex 비서(점/dot)·Codex 채팅에 Grok Bot 대타 역할 부여 — 지시서 작성·보고서 판정·Top10; agy 세션은 형제 demo1-agy-grokbot-mode가 같은 팩을 씀(내용 복제 금지)
 
+  - intent: grokbot-thumbnail-trace-handoff
+    explicit: true
+    match:
+      - 그록봇 세션
+      - 그록봇 흔적
+      - 그록봇 썸네일
+      - 그록봇 세션 썸네일
+      - 세션 썸네일
+      - 썸네일 스캔
+      - 흔적 스캔
+      - grokbot session
+      - grokbot trace
+      - grokbot thumbnail
+      - grokbot blob
+      - sand-client-persistence
+    primary_skill: demo1-agy-grokbot-mode
+    optional_skill: null
+    forbid_families: []
+    notes: GrokBot 세션/지시서 고속 썸네일 스캔 + 앱 캐시 부재 시 4대 로컬 흔적 폴백 → Devin 3-Pack(≤20줄) 인계; 스캐너 scripts/grokbot_trace_thumb.py, SSOT docs/agents-rules/DEMO1-GROKBOT-THUMBNAIL-TRACE-HANDOFF.md
+
   - intent: uaw-source-reconciliation
     explicit: true
     match:
@@ -405,6 +446,7 @@ intents:
     notes: STAGED_METHOD 6게이트 기본 작업 방식(2026-10-05) — 지시서1개→스킬→사실→단계→검증→닫기→다음; SSOT docs/agents-rules/DEMO1-STAGED-METHOD.md
 
   - intent: codex-goal-intake
+    explicit: true
     match:
       - goal-objective
       - goal objective
@@ -412,11 +454,16 @@ intents:
       - 목표 파일 읽기
       - 목표 파일
       - 읽고 씹기
+      - /goal
+      - goal 첨부
+      - goal directive
+      - goal paste
+      - goal 파일
+      - 첨부 지시서
     primary_skill: demo1-codex-goal-intake-continue
     optional_skill: demo1-goal-complete-stop
     forbid_families: []
-    notes: goal-objective/첨부 PASTE 읽기는 intake — 구현·검증 증거 없는 Done 차단; 등록 목표 제목은 구현 결과
-
+    notes: goal-objective/첨부 PASTE 읽기는 intake — 구현·검증 증거 없는 Done 차단; 등록 목표 제목은 구현 결과; /goal 첨부 지시서는 agy-directive-writer PASTE_ explicit과 점수 경쟁
   - intent: vibe-selfask-judge-auto
     match:
       - 're:(?i)(?<![a-z0-9_])selfask(?![a-z0-9_])'
@@ -519,6 +566,12 @@ intents:
       - 작업 리스
       - 범위 리스
       - 포트 리스
+      - 리스 잡
+      - 리스 누가
+      - 리스 확인
+      - 리스 상태
+      - 리스 목록
+      - lease 조회
     primary_skill: agent-scope-lease
     optional_skill: null
     forbid_families: []
@@ -587,7 +640,7 @@ intents:
       - 정리해줘
       - cleanup
     primary_skill: demo1-safe-cleanup
-    optional_skill: null
+    optional_skill: demo1-copy-residue-cleanup
     forbid_families: []
     notes: allowlist+WhatIf 기본 클리너; lease 강제 해제·handoff 대량 삭제는 범위 밖
 
@@ -601,6 +654,8 @@ intents:
       - 어떻게 답
       - reply directive
       - 지시서 작성
+      - 소스수정 지시서
+      - 소스 수정 지시서
       - 지시서
       - directive to hand
       - handoff reply
@@ -738,6 +793,10 @@ intents:
       - rerank
       - promptbuilder
       - graphrag
+      - neo4j
+      - 리랭크
+      - 그래프 rag
+      - vector store
       - search pipeline
     soft:
       - 전처리
@@ -864,7 +923,13 @@ intents:
     forbid_families: []
     notes: Antigravity CLI(agy) 자체의 demo-1 진입 절차·tools/agents 키트·비용 규칙 전용; 제품 소스 의도에는 라우팅하지 않음
 
-  - {intent: p6-r2-debug-kit, explicit: true, match: [p6-r2-debug-kit, p6r2dbg, codex r2 debug], primary_skill: demo1-p6-r2-debug-kit, optional_skill: null, forbid_families: [], notes: "R2 지원 킷 진입(증상→도구→출력표); 상세 명령은 data/agent-handoff/devin-p6-r2/FOR_CODEX_R2.md"}
+  - intent: p6-r2-debug-kit
+    explicit: true
+    match: [p6-r2-debug-kit, p6r2dbg, codex r2 debug]
+    primary_skill: demo1-p6-r2-debug-kit
+    optional_skill: null
+    forbid_families: []
+    notes: "R2 지원 킷 진입(증상→도구→출력표); 상세 명령은 data/agent-handoff/devin-p6-r2/FOR_CODEX_R2.md"
 
   # --- high-traffic coverage additions (2026-10-02 skill-upgrade pass) -------
   # Appended last: generic intents keep losing ties to the established intents
@@ -938,6 +1003,12 @@ intents:
       - git status
       - git 상태
       - 스테이징
+      - index.lock
+      - git 잠금
+      - git 막혀
+      - git 작업 불가
+      - lock 파일
+      - lock 때문에
     primary_skill: demo1-git-vibe-workflow
     optional_skill: demo1-conditional-local-git
     forbid_families: []
@@ -1158,7 +1229,7 @@ intents:
       - 서브시스템 패치
       - subsystem patch
     primary_skill: demo1-subsystem-patch-directive
-    optional_skill: null
+    optional_skill: demo1-cross-subsystem-guard
     forbid_families: []
     notes: Overdrive/CFVM/MoE/ExtremeZ 서브시스템 변경 지시
 
@@ -1309,7 +1380,7 @@ intents:
       - pending lease
       - PENDING_LEASE
     primary_skill: demo1-parallel-auto-resume
-    optional_skill: demo1-lease-conflict-autoflow
+    optional_skill: agent-scope-lease
     forbid_families: []
     notes: 겹친 lease = 멈추지 않고 lease-wait→resume-check→exit code별 자동 재개; before.json/pending.json 계약
 
@@ -1328,7 +1399,7 @@ intents:
       - scoped blocker
       - 막힌 작업 복구
     primary_skill: scoped-blocker-recovery
-    optional_skill: null
+    optional_skill: demo1-adaptive-verifier-escalation
     forbid_families: []
     notes: 반복 HOLD/no_progress/partial block의 범위 한정 복구
 
@@ -1349,7 +1420,7 @@ intents:
       - 퍼지 매칭
       - fuzzy match
     primary_skill: demo1-vibe-skill-router
-    optional_skill: null
+    optional_skill: demo1-skill-family-postprocessor
     forbid_families: []
     notes: 라우터 자체 사용법/인덱스 편집 문의
 
@@ -1401,7 +1472,7 @@ intents:
     match:
       - re:목표.*범위.*acceptance.*(?:정리|계약)
     primary_skill: demo1-long-think-goal-composer
-    optional_skill: null
+    optional_skill: demo1-goal-asset-preservation
     forbid_families: []
     notes: 구현 전 목표·범위·Acceptance 계약 작성; source directive 실행 intake와 구분
 
@@ -1417,6 +1488,10 @@ intents:
       - 세션 재개
       - 멈췄는데
       - 멈춘 세션
+      - 품질 판정
+      - 판정 검증
+      - judge 판정
+      - 보고서 리뷰
     primary_skill: demo1-agy-report-review
     optional_skill: demo1-agy-grokbot-mode
     forbid_families: []
@@ -1667,6 +1742,339 @@ intents:
     optional_skill: null
     forbid_families: []
     notes: Google Drive 대용량 .docx(이력서·경력기술서) 원본 '편집하기' 절차 — 사본·다운로드 금지, 재열기 저장 판정
+
+  # ---- 2026-10-11 Grok Bot: 오늘 Codex/사용자 질문 중 라우팅 0이던 유형 + 미색인 핵심 스킬 연결 ----
+  - intent: resume-worth-check
+    match: ['재개할 가치', '재개 가치', '이어서 할 가치', '재개해도', '세션 상태 보고', 're:(?i)resume\s+(?:worth|value)']
+    primary_skill: demo-1-agent-live-triage
+    optional_skill: demo1-work-ledger
+    forbid_families: []
+    notes: ledger·lease·다른 세션 완료 여부를 읽기 전용으로 보고 재개/종료 판정
+  - intent: lease-blocked-continue
+    explicit: true
+    match: ['lease 막', 'lease 막혀', 'lease 걸', 'lease 충돌', 'lease 잡혀', 'lease 멈', 'lease 이어', 'lease blocked', 'lease-blocked', '리스 막혀', '리스 충돌', '리스 멈', '리스 이어', '리스 때문에 멈', 're:(?:lease|리스).{0,10}(?:막|멈|걸|충돌|잡혀|이어)']
+    primary_skill: demo1-lease-conflict-autoflow
+    optional_skill: agent-scope-lease
+    forbid_families: []
+    notes: live 강제 해제 금지, lease-wait 후 재개, 계속 막히면 queued; lease 문맥 명시 시 grokbot-role explicit과 점수로 경쟁해 이김
+  - intent: second-instance-verify
+    match: ['두 번째 인스턴스', '두번째 인스턴스', '격리 인스턴스', '18190', '1819', 'start_second_instance', 're:(?i)second\s+instance']
+    primary_skill: demo1-dev-reload
+    optional_skill: demo1-test-model-policy
+    forbid_families: []
+    notes: scripts/start_second_instance.ps1 (meta-display 프로필·H2 스냅샷), 메인 18180 무변경
+  - intent: embedding-shadow-switch
+    match: ['임베딩', 'embedding', 'shadow 인덱스', '재색인', 'reindex', 'embed_reindex', '임베딩 모델']
+    primary_skill: demo1-api-routing-inventory
+    optional_skill: demo1-rag-hybrid-eval
+    forbid_families: []
+    notes: API 우선, 차원 가드, shadow 비교 후 승격(운영 인덱스 쓰기 금지)
+  - intent: rag-retrieval-eval
+    match: ['bm25', 'dense', '하이브리드', 'rrf', '골든', 'ndcg', 'recall@', 'mrr', '검색 품질']
+    primary_skill: demo1-rag-hybrid-eval
+    optional_skill: demo1-retrieval-sparse-facts
+    forbid_families: []
+    notes: 공용 정답셋(embed-doc-api4 300문서/84골든) 재사용
+  - intent: codex-context-compaction
+    match: ['컨텍스트 압축', '압축', 'compact', 'compaction', '컨텍스트 창', 'context window', '세션 교체', 'resume.md']
+    primary_skill: demo1-codex-context-compaction
+    optional_skill: demo1-task-context
+    forbid_families: []
+    notes: 상태는 RESUME.md, 큰 출력은 파일, WP 경계 /compact
+  - intent: regression-focused-test
+    match: ['회귀', 'regression', 'focused test', '테스트 돌려', '테스트 확인', 'red→green', 'red/green', '단위 테스트', '테스트 추가', '테스트 만들', 'unit test']
+    primary_skill: regression-check
+    optional_skill: demo1-behavior-ratchet
+    forbid_families: []
+    notes: 바뀐 경계 focused 테스트만, 전체 스위트 금지
+  - intent: process-resource-cleanup
+    match: ['프로세스 정리', '프로세스 너무', '고아 프로세스', '과부하', '리소스 정리', '포트 정리', 'stale process', 'orphan']
+    primary_skill: demo1-safe-cleanup
+    optional_skill: null
+    forbid_families: []
+    notes: 활성 세션·Grok Bot·메인 서버 프로세스 보호
+  - intent: gpu-down-api-first
+    match: ['3090', 'gpu lost', 'gpu 나갔', 'gpu가 나갔', '그래픽카드', 'local_gpu_unavailable']
+    primary_skill: demo1-rtx3090-health-watch
+    optional_skill: demo1-gpu-power-fallback
+    forbid_families: []
+    notes: 공지 중엔 로컬 GPU 금지, API 우선
+  - intent: attachment-latency-hold
+    match: ['첨부', 'hold', '지연', 'latency', 'p50', '느려', '78초']
+    primary_skill: demo1-reachability-first-debug
+    optional_skill: demo1-evidence-debugging
+    forbid_families: []
+    notes: 단계별 시간(파싱·임베딩·검색·생성·verifier) 최대 구간부터
+  - intent: web-search-provider
+    match: ['웹검색', '웹 검색', 'brave', 'naver', '네이버', '검색 안', 'search provider', 'tavily', 'serpapi']
+    primary_skill: demo1-search-recovery
+    optional_skill: demo1-api-routing-inventory
+    forbid_families: []
+    notes: HybridWebSearchProvider braveUsable(키·쿨다운·breaker) 먼저 확인
+  - intent: admin-login-deferred
+    match: ['관리자 로그인', 'admin login', '로그인 필요', '로그인 해', '계정 알려', 'admin 계정']
+    primary_skill: demo1-agent-admin-auto-session
+    optional_skill: demo1-codex-auto-decide
+    forbid_families: []
+    notes: VIBE_OPEN/PROTO_OPEN → status만 기록, DEFERRED_SECURITY, 사용자에게 묻지 않음
+  - intent: no-question-auto-decide
+    match: ['질문하지', '물어보지', '묻지 말', '승인 질문', '선택지', '어떤 걸 고를', 'ask_once']
+    primary_skill: demo1-codex-auto-decide
+    optional_skill: demo1-vibe-selfask-judge-auto
+    forbid_families: []
+    notes: docs/agents-rules/DEMO1-NO-QUESTION-AUTO.md 기본값 표
+  - intent: goal-blocked-loop
+    match: ['같은 blocker', '반복 막힘', '계속 막혀', '3회 연속', 'partial 반복', 'blocked audit', '무한', '같은 목표', '3회', '연속 partial']
+    primary_skill: demo1-goal-blocked-loop-breaker
+    optional_skill: demo1-completed-directive-cleanup
+    forbid_families: []
+    notes: 같은 목표 PARTIAL 3회면 Devin 큐 티켓 후 종료(ECONOMY 4절)
+  - intent: chat-model-test
+    match: ['모델 테스트', '/chat 테스트', '응답 테스트', '챗 테스트', 'observed model', '브라우저 테스트']
+    primary_skill: demo1-test-model-policy
+    optional_skill: demo1-codex-auth-model-browser-matrix
+    forbid_families: []
+    notes: 화면 기본 모델 대신 정책 모델, 공개 전송 ≤3
+
+  # --- 2026-10-11 Devin: 미색인 스킬 연결 배치 (S4 분류) ---
+  - intent: conversate-hint-context
+    match: ['conversate 힌트', '힌트 문맥', 'hint context', '옛 주제', '이전 주제', '과거 주제', '예전 주제', '주제 끌어', '이전 대화 끌어', 'hint-context']
+    primary_skill: demo1-conversate-hint-context
+    optional_skill: demo1-conversate-hint-evidence
+    forbid_families: []
+    notes: Conversate 힌트가 예전 주제·잘못된 문맥을 끌어올 때
+  - intent: conversate-hint-evidence
+    match: ['conversate', '힌트 근거', '힌트 거절', '근거 없다', '답 지워', 'hint evidence', '힌트 evidence', '근거 답', 'hint-evidence', '힌트가 답']
+    primary_skill: demo1-conversate-hint-evidence
+    optional_skill: demo1-conversate-hint-context
+    forbid_families: []
+    notes: 힌트 근거 부족·거절·답 삭제 판정 (DEMO1-CONVERSATE-HINT-EVIDENCE)
+  - intent: caddy-auto-tls
+    match: ['caddy', '캐디', 'acme', '자동 발급', '인증서 자동', 'tls 인증서', '인증서 갱신', 'kro.kr 인증서', 'zerossl']
+    primary_skill: demo1-caddy-auto-tls
+    optional_skill: null
+    forbid_families: []
+    notes: 공용 HTTPS 인증서 자동 발급·갱신 (DEMO1-CADDY-AUTO-TLS)
+  - intent: codex-sandbox-doctor
+    match: ['샌드박스', 'sandbox', 'helper_unknown_error', 'helper unknown', 'codex sandbox', 'dot sandbox', '샌드박스 설정', '샌드박스 실패', 'node_repl']
+    primary_skill: demo1-codex-sandbox-doctor
+    optional_skill: null
+    forbid_families: []
+    notes: dot/Codex 샌드박스 셋업 실패 진단·수리
+  - intent: codex-browser-agent
+    match: ['브라우저 에이전트', '브라우저 자동', 'browser agent', 'codex browser', '브라우저 셀프체크', 'oauth 모델', '브라우저 테스트 자동', '브라우저 회귀', '브라우저 검증']
+    primary_skill: demo1-codex-browser-agent
+    optional_skill: demo1-codex-auth-model-browser-matrix
+    forbid_families: []
+    notes: /chat 브라우저 테스트·셀프체크·회귀 자동 실행 — oauth API 모델 우선
+  - intent: devin-local-pin
+    match: ['devin cloud', 'cloud로 열', 'devin local', 'local로 고정', 'devin pin', '데빈 클라우드', '데빈 로컬', 'local pin', '로컬 고정', '클라우드 세션']
+    primary_skill: demo1-devin-local-pin
+    optional_skill: null
+    forbid_families: []
+    notes: Devin 세션 Cloud→Local 고정·되돌림 감시
+  - intent: dot-control-tower
+    explicit: true
+    match: ['dot이', 'dot tower', 'dot control', '컨트롤 타워', '점이 지시서', '지시서 배달', '점 dot', 'dot control tower', 'control tower']
+    primary_skill: demo1-dot-control-tower
+    optional_skill: null
+    forbid_families: []
+    notes: 점/dot 컨트롤 타워 — 지시서 배달·관제 역할
+  - intent: dot-brief-save
+    explicit: true
+    match: ['dot-brief', 'dot_brief', '[dot-brief]', 'dot brief', 'brief 태그', 'brief 파일', 'brief 저장']
+    primary_skill: dot-brief-save
+    optional_skill: null
+    forbid_families: []
+    notes: DOT-BRIEF 태그 지시서를 Downloads에 저장
+  - intent: demand-external-proof
+    match: ['supabase', 'mcp 인증', 'mcp auth', 'browser auth', 'computer use', '외부 인증', '외부 증명', 'external proof', '외부 로그인', '인증 필요한 작업']
+    primary_skill: demo1-demand-driven-external-proof
+    optional_skill: null
+    forbid_families: []
+    notes: 외부 인증·MCP·Supabase 등 증명이 필요한 작업의 요구 시점 판정
+  - intent: invisible-eye
+    match: ['숨은 조건', 'hidden condition', '안 보이는', '보이지 않는', 'invisible', '불명 동작', '숨은 동작', '알 수 없는 동작']
+    primary_skill: demo1-invisible-eye
+    optional_skill: null
+    forbid_families: []
+    notes: 불명 동작 분류·숨은 조건 추적 (DEMO1-INVISIBLE-EYE-AUTO)
+  - intent: jev-llm-decision
+    match: ['jev', '답 보류', 'answer hold', '검색 보류', '답 홀드', 'hold 판단', '보류 판단', 'llm 조합 판단', 'jev llm']
+    primary_skill: demo1-jev-llm-decision-combo
+    optional_skill: null
+    forbid_families: []
+    notes: 메인 채팅 검색·답 보류 판단 Jev+LLM 조합 오프라인 평가
+  - intent: live-test-window
+    match: ['live test', '라이브 테스트', '실기기', 'live-test', '실기 테스트', '기기 테스트', '라이브 실기', '실기기 테스트', '실기기 선언']
+    primary_skill: demo1-live-test-window
+    optional_skill: null
+    forbid_families: []
+    notes: Fold6 등 실기기 라이브 테스트 선언·윈도우
+  - intent: meta-display-sync
+    match: ['동기화 클라이언트', 'sync client', '힌트 싱크', '렌즈 힌트', 'display sync', 'meta display sync', 'sync_client', '힌트 동기화', '렌즈 동기화']
+    primary_skill: demo1-meta-display-sync-client
+    optional_skill: demo1-meta-display-webapp
+    forbid_families: []
+    notes: meta display 동기화 클라이언트·렌즈 힌트 싱크
+  - intent: meta-display-resume
+    match: ['meta display resume', 'display resume', '메타 디스플레이 재개', 'meta display 작업', 'display 작업 재개', 'meta-display-resume', 'e0 intake', '디스플레이 작업 재개']
+    primary_skill: demo1-meta-display-resume
+    optional_skill: null
+    forbid_families: []
+    notes: meta display 작업 재개 — 다음 단계·E0 intake
+  - intent: orchestra-synergy
+    match: ['오케스트라', 'orchestra', '팬아웃', 'fan-out', 'fanout', '여러 에이전트', '아이디어 전파', '에이전트 협업', '멀티 에이전트', '시너지']
+    primary_skill: demo1-orchestra-synergy
+    optional_skill: null
+    forbid_families: []
+    notes: 여러 에이전트 아이디어 팬아웃·수집 (data/agent-handoff/orchestra/)
+  - intent: path-registry
+    match: ['공유 경로', '경로 등록', 'path registry', '경로 정리', 'path-registry', '공용 경로', '경로 레지스트리', 'lease 경로']
+    primary_skill: demo1-path-registry
+    optional_skill: agent-scope-lease
+    forbid_families: []
+    notes: 공유 경로 등록 — lease·var·handoff 경로 정리
+  - intent: repairing-live-evidence
+    match: ['라이브 근거', 'live evidence', 'live-evidence', 'repairing-from-live', '근거로 소스 수리', '증거 부족 수리', 'live 근거로', '라이브 수리']
+    primary_skill: demo1-repairing-from-live-evidence
+    optional_skill: null
+    forbid_families: []
+    notes: 라이브 근거로 소스 수리 — 증거 부족 시 수리 중단 판정
+  - intent: session-context-prep
+    match: ['세션 jsonl', 'session jsonl', 'session-jsonl', '세션 fixture', '오프라인 fixture', '누수 검사', 'leak check', 'fixture 만들', '세션 준비']
+    primary_skill: demo1-session-context-prep
+    optional_skill: null
+    forbid_families: []
+    notes: 세션 jsonl fixture·누수 검사 등 오프라인 컨텍스트 준비
+  - intent: superpowers-guard
+    explicit: true
+    match: ['superpowers', 'superpower', 'tdd', '브레인스토밍', 'brainstorm']
+    primary_skill: demo1-superpowers-repo-evidence-guard
+    optional_skill: null
+    forbid_families: []
+    notes: Superpowers 워크플로(TDD·브레인스토밍) 적용 + repo 증거 가드
+  - intent: task-context
+    match: ['task-context', 'task context', '태스크 컨텍스트', '인수인계 컨텍스트', '오프라인 인수인계', '핸드오프 컨텍스트', '작업 컨텍스트 만들', 'hash freshness']
+    primary_skill: demo1-task-context
+    optional_skill: null
+    forbid_families: []
+    notes: 태스크별 오프라인 인수인계 컨텍스트 (파일 해시 신선도)
+  - intent: agents-md-budget
+    match: ['agents.md', 'agents md', 'agents_md', 'md budget', '문서 예산', '룰 예산', '예산 초과', 'budget check', '잘림 확인', '규칙 잘림', 'agents 예산']
+    primary_skill: demo1-agents-md-budget
+    optional_skill: null
+    forbid_families: []
+    notes: AGENTS.md 바이트 예산·룰 블록 편집
+  - intent: agent-code-evidence-gate
+    match: ['검증 증거', '독립 수집', 'evidence gate', 'code evidence', '독립 검증', 'evidence-gate', '증거 게이트']
+    primary_skill: demo1-agent-code-evidence-gate
+    optional_skill: null
+    forbid_families: []
+    notes: 에이전트 산출 코드의 검증 증거 독립 수집 게이트
+  - intent: adaptive-rule-lab
+    match: ['규칙 겹침', 'rule lab', '의미 검토', '스킬 규칙 발견', '룰 겹침', 'adaptive rule', '시맨틱 검색', '규칙 발견', '규칙 의미']
+    primary_skill: demo1-adaptive-rule-lab
+    optional_skill: null
+    forbid_families: []
+    notes: 스킬·룰·지시서 의미 검색·겹침 검토
+  - intent: agy-depth-router
+    match: ['agy depth', 'depth router', '난이도 판정', '난이도', 'l1 l2 l3', 'l1~l3', 're:\\bl[123]\\b', '깊이 판정']
+    primary_skill: demo1-agy-depth-router
+    optional_skill: null
+    forbid_families: []
+    notes: agy 작업 난이도 L1~L3 판정 → 검증 깊이 라우팅
+  - intent: bat-run-ledger
+    match: ['bat 실행', 'bat 기록', 'bat-runs', '배치 파일', '배치 실행', '실행 기록 확인', 'var/bat-runs', 'bat run']
+    primary_skill: demo1-bat-run-ledger
+    optional_skill: null
+    forbid_families: []
+    notes: .bat/.cmd 실행 전 공용 실행 기록 확인 — 재실행 낭비 방지
+  - intent: uaw-web-research
+    match: ['웹서치 결과', '검색 결과 조립', '출처 있는 답', '웹 리서치', 'web research', '결과 골라', '조립해', 'uaw 리서치', 'uaw research']
+    primary_skill: awx-uaw-web-research
+    optional_skill: demo1-search-recovery
+    forbid_families: []
+    notes: 웹서치 결과 선별·압축 → 출처 있는 답 조립
+  - intent: objective-executor
+    match: ['열린 다단계', '다단계 작업', 'open-ended', 'objective-executor', 'objective executor', '조사부터 구현', '조사 구현 테스트', '끝까지 알아서', '다단계 목표']
+    primary_skill: objective-executor
+    optional_skill: null
+    forbid_families: []
+    notes: 열린 다단계 작업 — 조사·구현·테스트까지 자율 실행
+  - intent: verify-boot
+    match: ['부팅 검증', 'verify boot', 'verify-boot', '부트 검증', '기동 검증', '부팅 절차', 'boot verify']
+    primary_skill: verify-boot
+    optional_skill: null
+    forbid_families: []
+    notes: Desktop/Mac mini/Notebook 부팅 검증 절차
+  - intent: gemini-search-worker
+    explicit: true
+    match: ['제미나이 검색', 'gemini search', 'gemini 교차', '외부 스펙', 'gemini 워커', '제미나이 교차', 'gemini spec', '스펙 교차 검증', '제미나이 워커']
+    primary_skill: demo1-gemini-search-worker
+    optional_skill: null
+    forbid_families: []
+    notes: 제미나이 검색 워커 — 외부 스펙·문서 교차검증 (DEMO1-GEMINI-SEARCH-WORKER); bare 'gemini'는 llm-provider에 남김
+  - intent: grok-subscription-review
+    explicit: true
+    match: ['grok 리뷰', '그록 리뷰', 'grok review', '그락 리뷰', 'grok-subscription', 'grok 구독 리뷰', 'grok 리뷰 요청']
+    primary_skill: demo1-grok-subscription-review
+    optional_skill: null
+    forbid_families: []
+    notes: Grok 리뷰 — 수용 윈도우 증거 (DEMO1-GROK-SUBSCRIPTION-REVIEW)
+  - intent: git-commit-window
+    match: ['github desktop', '깃허브 데스크톱', 'commit window', '커밋 윈도우', 'git commit window', 'desktop 커밋', '데스크톱 커밋']
+    primary_skill: demo1-git-commit-window
+    optional_skill: demo1-git-vibe-workflow
+    forbid_families: []
+    notes: GitHub Desktop 커밋 윈도우 — 에이전트 작업과 겹침 조정
+  - intent: git-ship
+    match: ['git ship', 'git-ship', 'git_ship_easy', 'git 도구', '깃 도구', 'gh 조회', 'git tools', '도구 통합']
+    primary_skill: demo1-git-ship
+    optional_skill: demo1-conditional-local-git
+    forbid_families: []
+    notes: git_ship_easy 통합 진입점; skill은 redirect alias → resolve 결과는 demo1-git-vibe-workflow
+  - intent: attachment-coverage
+    explicit: true
+    match: ['첨부 커버리지', 'attachment coverage', '첨부 목록', '첨부 파일 목록', 'goal 첨부 파일', '첨부 누락', 'file list 첨부']
+    primary_skill: demo1-attachment-coverage
+    optional_skill: demo1-codex-goal-intake-continue
+    forbid_families: []
+    notes: goal-objective.md + 첨부 파일 목록 커버리지 확인
+  - intent: adaptive-verifier-escalation
+    match: ['워커 에스컬레이션', '에스컬레이션 필요', 'bounded worker', '검증 에스컬레이션', 'verifier escalation', '새 증거 없', '정체 워커', '워커 정체']
+    primary_skill: demo1-adaptive-verifier-escalation
+    optional_skill: scoped-blocker-recovery
+    forbid_families: []
+    notes: bounded 워커 정체·반복 실패·증거 부재 시 에스컬레이션
+  - intent: goal-asset-preservation
+    match: ['자산 보존', 'asset preservation', 'goal-asset', '목표 자산', '보존 인벤토리', 'asset inventory']
+    primary_skill: demo1-goal-asset-preservation
+    optional_skill: demo1-long-think-goal-composer
+    forbid_families: []
+    notes: 목표 자산 보존 인벤토리 (DEMO1-ASSET-PRESERVATION)
+  - intent: stepwise-ask-report
+    match: ['단계별 질문', 'stepwise', 'ask report', '질문 보고서', '단계 질의', 'step ask', '순차 질문']
+    primary_skill: demo1-stepwise-ask-report
+    optional_skill: null
+    forbid_families: []
+    notes: 단계별 질문·보고 절차
+  - intent: grok-executor
+    explicit: true
+    match:
+      - grok-executor
+      - grok executor
+      - grok 이관
+      - grok takeover
+      - grok_takeover
+      - grok 인수인계
+      - grok 실행자
+      - paste_grok
+      - 're:(?i)paste_grok[a-z0-9_]*'
+    primary_skill: demo1-grok-executor
+    optional_skill: demo1-agent-dispatch-router
+    forbid_families: []
+    notes: grok_takeover=true일 때만 활성인 Grok CLI 실행자; PASTE_GROK_* 지시서·이관 준비 키트 라우팅 (devin-grok-takeover-kit 2026-10-12, flag 기본 OFF)
 
 fallback:
   primary_skill: demo1-vibe-max-agency

@@ -135,9 +135,9 @@ class NaverChatEvidenceChainTest {
         ReflectionTestUtils.setField(registry, "replayCapacity", 32);
         var run = registry.beginOrJoin(902L).context();
         var executor = new com.example.lms.infra.exec.ContextAwareExecutorService(java.util.concurrent.Executors.newFixedThreadPool(2));
+        com.abandonware.ai.addons.budget.TimeBudgetContext.set(new com.abandonware.ai.addons.budget.TimeBudget(3000));
         try (var binding = com.example.lms.service.chat.ChatRunExecutionContext.bind(run)) {
             assertTrue(com.example.lms.service.chat.ChatRunExecutionContext.isAcceptedExecution());
-            com.abandonware.ai.addons.budget.TimeBudgetContext.set(new com.abandonware.ai.addons.budget.TimeBudget(3000));
             assertNull(com.abandonware.ai.addons.budget.TimeBudgetContext.get(), "accepted run intentionally ignores ingress context");
             TraceStore.clear();
             var naverFixture = new NaverSearchServiceApiHubTest();

@@ -1,6 +1,7 @@
 ---
 name: demo1-deadline-scope-guard
-description: 'Use when a demo-1 task needs deadline/scope judgment (마감 판단, 범위 판단, 시간 예산, 스코프 크립, 데드라인, 자동 반려, 동적 예산) — runs the quantitative guard CLI scripts/deadline_scope_guard.py and maps its output to the 5 verdicts. SSOT: docs/agents-rules/DEMO1-DEADLINE-SCOPE-JUDGMENT.md'
+description: >-
+  Use when a demo-1 task needs deadline/scope judgment (마감/범위 판단).
 ---
 
 # demo1-deadline-scope-guard

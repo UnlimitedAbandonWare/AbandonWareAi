@@ -31,6 +31,9 @@ public class AutolearnRagRetrainOrchestrator {
     // When acceptedCount==0 we still sometimes "probe" ingest to flush any backlog
     // created by delayed persistence or cross-process writers.
     private volatile long lastProbeEpochMs = 0L;
+    // Whether the most recent ingest attempt inside maybeRetrain completed;
+    // reset at the start of each call so skipped runs never read stale.
+    private volatile boolean lastIngestComplete = true;
 
     public AutolearnRagRetrainOrchestrator(TrainRagIngestService ingestService,
                                           UawAutolearnProperties props) {
@@ -39,6 +42,7 @@ public class AutolearnRagRetrainOrchestrator {
     }
 
     public int maybeRetrain(Path jsonl, int acceptedCount, PreemptionToken token) {
+        lastIngestComplete = true;
         // Policy:
         // - acceptedCount >= minAcceptedToTrain : ingest this verified batch.
         // - acceptedCount == 0 : occasionally probe ingest (cooldown) in case
@@ -80,6 +84,7 @@ public class AutolearnRagRetrainOrchestrator {
 
         TrainRagIngestService.IngestOutcome outcome =
                 ingestService.ingestNewSamplesDetailed(jsonl, datasetName, token);
+        lastIngestComplete = outcome.complete();
         int n = outcome.storedDocs();
         TraceStore.put("uaw.retrain.ingest.count", n);
         TraceStore.put("uaw.retrain.ingest.complete", outcome.complete());
@@ -99,6 +104,10 @@ public class AutolearnRagRetrainOrchestrator {
                     datasetFileHash(jsonl), datasetFileLength(jsonl), hashOrEmpty(jsonl));
         }
         return n;
+    }
+
+    public boolean isLastIngestComplete() {
+        return lastIngestComplete;
     }
 
     private static void traceCheck(Path jsonl,

@@ -7,7 +7,7 @@ on a 127.0.0.1/localhost base unless --catalog supplies a fixture.
   resolve --purpose quality [--now ISO] [--catalog f.json] [--base URL]
   resolve --purpose auto --prompt-file f.txt [--has-attachment]  (classify first)
   plan    --prompts-file f.json|f.txt                          (auto per prompt)
-  check   --selected ID --observed ID [--now ISO]
+  check   --selected ID --observed ID [--provider P] [--now ISO]
   record  --agent A --purpose P --model ID --code C [--run R] [--kind K]
   budget  [--run R]
 
@@ -296,15 +296,26 @@ def resolve(purpose, *, catalog=None, policy=None, now=None, usage_log=None):
             "selected": None, "candidates": candidates}
 
 
-def canonical_id(model_id, policy=None, catalog=None):
+def canonical_id(model_id, policy=None, catalog=None, provider=None):
     s = str(model_id or "")
     if catalog:
         ids = {c.get("id") for c in catalog}
         if s in ids:
             return s
-        by_model = {c.get("modelId"): c.get("id") for c in catalog}
-        if s in by_model:
-            return by_model[s]
+        if provider is None:
+            by_model = {c.get("modelId"): c.get("id") for c in catalog}
+            if s in by_model:
+                return by_model[s]
+        else:
+            # provider evidence narrows the modelId -> route-id match so a
+            # bare observed id like "openai/gpt-oss-120b" maps to
+            # "llmrouter.api3" instead of falling to the local lane
+            match = next((c.get("id") for c in catalog
+                          if c.get("modelId") == s
+                          and str(c.get("provider") or "").lower()
+                          == str(provider).lower()), None)
+            if match:
+                return match
     policy = policy or {}
     known = {remote_prefix_stripped(m): m
              for spec in (policy.get("purposes") or {}).values()
@@ -312,35 +323,57 @@ def canonical_id(model_id, policy=None, catalog=None):
     return known.get(s, s)
 
 
-def same_model(selected, observed, catalog=None):
+def same_model(selected, observed, catalog=None, provider=None):
     if selected == observed:
         return True
     if remote_prefix_stripped(selected) == remote_prefix_stripped(observed):
         if str(selected).startswith("chatgpt-oauth:") or str(observed).startswith("chatgpt-oauth:"):
             return True
     if catalog:
-        by_model = {c.get("modelId"): c.get("id") for c in catalog}
-        sel_id = by_model.get(selected, selected)
-        obs_id = by_model.get(observed, observed)
+        sel_id = canonical_id(selected, catalog=catalog)
+        obs_id = canonical_id(observed, catalog=catalog, provider=provider)
         if sel_id and sel_id == obs_id:
             return True
     return False
 
 
-def check(selected, observed, *, policy=None, now=None, catalog=None):
+LOCAL_PROVIDERS = ("ollama", "local")
+
+
+def provider_lane(provider, catalog, policy):
+    """Lane of the observed model per provider evidence. A provider that
+    serves api-prefixed route ids (or is simply not a known local provider)
+    keeps a bare modelId off the local lane."""
+    if catalog:
+        rows = [c for c in catalog
+                if str(c.get("provider") or "").lower() == str(provider).lower()]
+        if rows:
+            return ("api" if any(lane_of(c.get("id"), policy) == "api"
+                                 for c in rows) else "local")
+    return "local" if str(provider or "").strip().lower() in LOCAL_PROVIDERS \
+        else "api"
+
+
+def check(selected, observed, *, policy=None, now=None, catalog=None,
+          provider=None):
     policy = policy if policy is not None else load_policy()
     now = now or datetime.now(KST)
     mode = mode_at(policy, now)
     out = {"selected": selected, "observed": observed, "mode": mode}
+    if provider:
+        out["provider"] = provider
     if not observed or str(observed).strip().lower() in ("null", "none", "-",
                                                          "unknown", ""):
         out["verdict"] = "UNOBSERVED"  # no model answered; not a fallback
         return out
-    if same_model(selected, observed, catalog):
+    if same_model(selected, observed, catalog, provider):
         out["verdict"] = "OK"
         return out
-    obs_id = canonical_id(observed, policy, catalog)
-    if (lane_of(obs_id, policy) == "local"
+    obs_id = canonical_id(observed, policy, catalog, provider=provider)
+    obs_lane = lane_of(obs_id, policy)
+    if obs_lane == "local" and provider:
+        obs_lane = provider_lane(provider, catalog, policy)
+    if (obs_lane == "local"
             and lane_of(selected, policy) == "api" and mode == "api_first"):
         out["verdict"] = "LOCAL_BEFORE_CUTOFF"
         return out
@@ -407,7 +440,8 @@ def plan(prompts, *, catalog=None, policy=None, now=None, usage_log=None):
 
 def model_policy_step(target, origin, purpose, *, catalog_path=None,
                       usage_log=None, send=True, run=None, timeout=None,
-                      now=None, agent="devin-probe"):
+                      now=None, agent="devin-probe",
+                      observed=None, provider=None):
     if timeout is None:
         # 답 대기 상한: chat.run.max-duration-seconds + 20s (env 없으면 620초).
         try:
@@ -444,25 +478,39 @@ def model_policy_step(target, origin, purpose, *, catalog_path=None,
         "maxTokens": 64,
     }).encode("utf-8")
     url = origin.rstrip("/") + "/api/chat/sync"
-    code, observed = None, None
+    code, wire_observed, wire_provider = None, None, None
     req = urllib.request.Request(url, data=body, method="POST", headers={
         "Content-Type": "application/json", "Accept": "application/json",
         "User-Agent": "devin-test-model-policy/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             code = resp.status
-            observed = resp.headers.get("x-model-used")
+            wire_observed = resp.headers.get("x-model-used")
+            wire_provider = resp.headers.get("x-provider-used")
             data = json.loads(resp.read(4 * 1024 * 1024).decode("utf-8"))
-            observed = data.get("modelUsed") or observed
+            # 와이어 필드 우선: providerUsed/modelUsed는 최종 SSE 이벤트와 sync
+            # 본문(@JsonUnwrapped GenerationObservation)에 같이 실린다.
+            wire_observed = (data.get("modelUsed") or data.get("observedModel")
+                             or wire_observed)
+            wire_provider = (data.get("providerUsed") or data.get("provider")
+                             or data.get("observedProvider") or wire_provider)
     except urllib.error.HTTPError as exc:
         code = exc.code
     except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as exc:
         code = type(exc).__name__
+    # 구 서버가 와이어 필드를 전혀 싣지 않으면 오퍼레이터 플래그로 폴백한다.
+    observed = wire_observed or observed
+    provider = wire_provider or provider
     record(agent, purpose, res["selected"], code if code is not None else "error",
            run=run, usage_log=usage_log, policy=policy)
     chk = check(res["selected"], observed, policy=policy, now=now,
-                catalog=catalog)
+                catalog=catalog, provider=provider)
     out.update({"send": "sent", "http": code, "observedModel": observed,
+                "observedProvider": provider,
+                "modelSource": "wire" if wire_observed
+                               else ("flag" if observed else None),
+                "providerSource": "wire" if wire_provider
+                                  else ("flag" if provider else None),
                 "checkVerdict": chk["verdict"]})
     return out
 
@@ -501,6 +549,9 @@ def main(argv=None):
     p = sub.add_parser("check")
     p.add_argument("--selected", required=True)
     p.add_argument("--observed", required=True)
+    p.add_argument("--provider",
+                   help="observed provider (e.g. groq) — keeps a bare API "
+                        "modelId off the local lane")
     _common(p)
     p = sub.add_parser("record")
     p.add_argument("--agent", required=True)
@@ -569,7 +620,7 @@ def main(argv=None):
         if args.catalog:
             catalog = load_catalog(args.catalog)
         out = check(args.selected, args.observed, policy=policy, now=now,
-                    catalog=catalog)
+                    catalog=catalog, provider=args.provider)
         _emit(out)
         return 0 if out["verdict"] == "OK" else 1
     if args.cmd == "record":

@@ -1,6 +1,6 @@
 ---
 name: demo1-skill-family-postprocessor
-description: "Use when demo-1 repo-local skill families need postprocessing, validation"
+description: "Use when demo-1 repo-local skill families need postprocessing, validation · 스킬 후처리"
 ---
 
 # Demo1 Skill Family Postprocessor

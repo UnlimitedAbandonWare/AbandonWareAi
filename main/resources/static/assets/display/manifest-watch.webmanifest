@@ -1,0 +1,12 @@
+{
+  "name": "AWX Watch Cam · 워치 촬영",
+  "short_name": "AWX Watch",
+  "description": "워치 크롬으로 Display 단발 촬영을 돕는 카메라 페이지",
+  "lang": "ko",
+  "start_url": "./index.html?cam=watch",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#000000",
+  "theme_color": "#1c1e21",
+  "icons": [{ "src": "favicon.png", "sizes": "128x128", "type": "image/png", "purpose": "any" }]
+}

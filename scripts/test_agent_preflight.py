@@ -4,6 +4,9 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
+import contextlib
+import io
 
 
 SCRIPT = Path(__file__).with_name("agent_preflight.py")
@@ -125,6 +128,23 @@ class PreflightSignalsTest(unittest.TestCase):
         self.assertEqual(out["schemaVersion"], "awx.agent-preflight.v1")
         self.assertIn("signals", out)
         self.assertIn("releaseRequests", out["signals"])
+
+    def test_envboot_missing_is_advisory(self):
+        out = AP.collect(self.root)
+        self.assertEqual(out['envboot']['mode'], 'WARN')
+        self.assertEqual(out['envboot']['status'], 'unavailable')
+
+    def test_envboot_failure_keeps_fresh_evidence_and_preflight_exit_zero(self):
+        doctor = self.root / 'scripts/envboot/doctor.py'
+        doctor.parent.mkdir(parents=True)
+        doctor.write_text("import json, sys\nprint(json.dumps({'status':'FAIL','counts':{'BLOCKER':1}}))\nsys.exit(1)\n", encoding='utf-8')
+        out = AP.collect(self.root)
+        self.assertEqual(out['envboot']['mode'], 'WARN')
+        self.assertEqual(out['envboot']['exitCode'], 1)
+        self.assertEqual(out['envboot']['result']['status'], 'FAIL')
+        with patch.object(AP, 'collect', return_value=out), contextlib.redirect_stdout(io.StringIO()) as printed:
+            self.assertEqual(AP.main(['--root', str(self.root)]), 0)
+        self.assertEqual(json.loads(printed.getvalue())['envboot']['result']['counts']['BLOCKER'], 1)
 
 
 if __name__ == "__main__":

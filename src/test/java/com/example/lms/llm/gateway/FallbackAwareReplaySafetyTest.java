@@ -334,57 +334,78 @@ class FallbackAwareReplaySafetyTest {
     @Test
     void sliceExhaustedPrimaryTimeoutLeavesBudgetForFallback() {
         AtomicInteger fallbackCalls = new AtomicInteger();
+        TimeBudget parent = new TimeBudget(30_000L);
         FallbackAwareChatModel model = new FallbackAwareChatModel(
                 model(ignored -> {
                     TimeBudget slice = TimeBudgetContext.get();
-                    assertTrue(slice != null, "primary는 슬라이스된 예산을 관측해야 한다");
+                    assertTrue(slice != null && slice != parent,
+                            "above-floor primary must observe a child budget");
                     while (!slice.expired()) {
-                        Thread.yield();
+                        java.util.concurrent.locks.LockSupport.parkNanos(5_000_000L);
                     }
                     throw new LlmGatewayException("slice deadline reached",
                             LlmFailureClass.TIMEOUT_SOFT, "timeout_before_first_token");
                 }),
-                () -> model(ignored -> answer("backup", fallbackCalls)),
+                () -> model(ignored -> {
+                    assertSame(parent, TimeBudgetContext.get(), "fallback must observe the parent budget");
+                    assertTrue(parent.remainingMillis() > 0L, "floor must leave fallback budget above 20s");
+                    return answer("backup", fallbackCalls);
+                }),
                 new LlmGatewayFailureClassifier(), null, "primary", "backup");
-        TimeBudgetContext.set(new TimeBudget(1000));
+        TimeBudgetContext.set(parent);
         try {
             assertEquals("backup", model.chat(messages()).aiMessage().text());
+            assertSame(parent, TimeBudgetContext.get(), "caller budget must be restored");
         } finally {
             TimeBudgetContext.clear();
         }
         assertEquals(1, fallbackCalls.get());
         Object sliceMs = TraceStore.get("llm.gateway.fallback.timeSliceAllocatedMs");
-        assertTrue(sliceMs instanceof Number && ((Number) sliceMs).longValue() > 0L);
+        assertTrue(sliceMs instanceof Number && ((Number) sliceMs).longValue() == 20_000L,
+                "30s request must allocate the approved 20s primary floor");
         assertEquals(Boolean.TRUE, TraceStore.get("llm.gateway.fallbackAware.primarySliceExhausted"));
     }
 
-    @Test
-    void primaryTimeSliceIsScopedAndRestoredForCaller() {
+    @ParameterizedTest
+    @ValueSource(longs = {5_000L, 30_000L, 60_000L})
+    void primaryTimeSliceIsScopedAndRestoredForCaller(long budgetMs) {
         AtomicInteger primaryCalls = new AtomicInteger();
-        TimeBudget parent = new TimeBudget(5000);
+        TimeBudget parent = new TimeBudget(budgetMs);
         FallbackAwareChatModel model = wrapper(
                 ignored -> {
                     primaryCalls.incrementAndGet();
                     TimeBudget slice = TimeBudgetContext.get();
-                    assertTrue(slice != null && slice != parent,
-                            "primary 호출 구간에는 슬라이스 예산이 보여야 한다");
-                    long sliceRemaining = slice.remainingMillis();
-                    assertTrue(sliceRemaining > 0L && sliceRemaining <= parent.remainingMillis(),
-                            "슬라이스는 부모 잔여 예산 이내여야 한다");
+                    if (budgetMs < 20_000L) {
+                        assertSame(parent, slice, "sub-floor primary gets the whole remaining budget");
+                    } else {
+                        assertTrue(slice != null && slice != parent,
+                                "above-floor primary must observe a child budget");
+                        long sliceRemaining = slice.remainingMillis();
+                        assertTrue(sliceRemaining > 0L && sliceRemaining <= parent.remainingMillis(),
+                                "child budget must remain within the parent budget");
+                    }
                     return ChatResponse.builder().aiMessage(AiMessage.from("primary")).build();
                 },
                 ignored -> answer("unexpected", new AtomicInteger()));
         TimeBudgetContext.set(parent);
         try {
             assertEquals("primary", model.chat(messages()).aiMessage().text());
-            assertSame(parent, TimeBudgetContext.get(), "호출 후 부모 예산 객체가 복원되어야 한다");
+            assertSame(parent, TimeBudgetContext.get(), "caller budget must be restored");
         } finally {
             TimeBudgetContext.clear();
         }
         assertEquals(1, primaryCalls.get());
         Object sliceMs = TraceStore.get("llm.gateway.fallback.timeSliceAllocatedMs");
-        assertTrue(sliceMs instanceof Number && ((Number) sliceMs).longValue() > 0L
-                && ((Number) sliceMs).longValue() < 5000L);
+        assertTrue(sliceMs instanceof Number);
+        long allocatedMs = ((Number) sliceMs).longValue();
+        if (budgetMs < 20_000L) {
+            assertEquals(0L, allocatedMs, "no child slice is allocated below the floor");
+        } else if (budgetMs == 30_000L) {
+            assertEquals(20_000L, allocatedMs, "floor overrides the 60 percent share");
+        } else {
+            assertTrue(allocatedMs > 35_000L && allocatedMs <= 36_000L,
+                    "60s request keeps the approximately 60 percent primary slice");
+        }
     }
 
     @Test

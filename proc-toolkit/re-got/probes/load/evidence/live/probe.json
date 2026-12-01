@@ -1,0 +1,13 @@
+{
+  "probe": "load",
+  "ok": true,
+  "error_class": "timeout",
+  "suspects": [],
+  "evidence": [
+    "load collection exceeded timeout"
+  ],
+  "meta": {
+    "elapsed_ms": 2000,
+    "source": "live"
+  }
+}

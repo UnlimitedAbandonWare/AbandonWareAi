@@ -1,6 +1,6 @@
 ---
 name: demo1-rag-platform
-description: "Use when changing the Dynamic RAG Orchestration Platform backend in demo-1"
+description: "Use when changing the Dynamic RAG Orchestration Platform backend in demo-1 · RAG 백엔드"
 ---
 
 # Demo1 RAG Platform

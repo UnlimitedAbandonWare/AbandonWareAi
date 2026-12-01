@@ -41,6 +41,7 @@ public class RagEvidenceAttributionService {
 
     private static final Pattern MARKER_PATTERN = Pattern.compile("\\[([WVD])(\\d+)]");
     private static final Pattern URL_IN_TEXT = Pattern.compile("https?://[^\\s\\]\\)\"'<>]+", Pattern.CASE_INSENSITIVE);
+    private static final Pattern URL_ESCAPE_PATTERN = Pattern.compile("%[0-9a-fA-F]{2}");
     private static final int MAX_APPENDIX_LINES = 12;
     private static final Set<String> FINAL_EVIDENCE_HEADINGS = Set.of(
             "### sources",
@@ -219,6 +220,22 @@ public class RagEvidenceAttributionService {
         return promoteForPromptDetailed(question, webDocs, vectorDocs, localDocs, domain, followUp).evidence();
     }
 
+    /**
+     * Promote evidence already admitted by the gates on a prior turn. The reuse turn's
+     * query is often a meta/comparison prompt whose tokens never appear in the staged
+     * documents, so re-running the coverage gate deterministically drops verified
+     * prior evidence; only citable-locator and named-official filtering is re-applied.
+     */
+    public List<RagEvidenceMetadata> priorTurnCitableEvidence(String question, List<Content> priorDocs) {
+        List<Candidate> candidates = fromContents("WEB", "W", priorDocs);
+        if (candidates.isEmpty()) {
+            return List.of();
+        }
+        return filteredCitableCandidates(question, candidates).stream()
+                .map(Candidate::metadata)
+                .toList();
+    }
+
     public PromotionResult promoteForPromptDetailed(
             String question,
             List<Content> webDocs,
@@ -354,8 +371,13 @@ public class RagEvidenceAttributionService {
 
         List<RagEvidenceMetadata> selected;
         if (usedMarkers.isEmpty()) {
+            Set<String> seenLocators = new LinkedHashSet<>();
             selected = evidence.stream()
                     .filter(e -> e != null && e.marker() != null)
+                    .filter(e -> {
+                        String locator = locatorKey(e);
+                        return locator != null && seenLocators.add(locator);
+                    })
                     .limit(3)
                     .toList();
         } else {
@@ -467,9 +489,14 @@ public class RagEvidenceAttributionService {
                 }
                 continue;
             }
-            String sourceUrl = sanitizePublicUrl(firstNonBlank(value(metadata, "url"), value(metadata, "link"),
-                    value(metadata, "source"), value(metadata, "uri"), value(metadata, "document_url")));
-            if (sourceUrl == null) {
+            String sourceReference = firstNonBlank(value(metadata, "url"), value(metadata, "link"),
+                    value(metadata, "source"), value(metadata, "uri"), value(metadata, "document_url"));
+            String sourceUrl = sanitizePublicUrl(sourceReference);
+            boolean explicitWebLocator = sourceReference != null
+                    && (sourceReference.regionMatches(true, 0, "http://", 0, 7)
+                    || sourceReference.regionMatches(true, 0, "https://", 0, 8));
+            // A rejected explicit web locator must not be replaced by a body reference.
+            if (sourceUrl == null && !explicitWebLocator) {
                 sourceUrl = sanitizePublicUrl(firstUrlFromText(text));
             }
             RagEvidenceMetadata item = new RagEvidenceMetadata(
@@ -750,7 +777,8 @@ public class RagEvidenceAttributionService {
         try {
             GuardContext ctx = GuardContextHolder.getOrDefault();
             boolean highRisk = ctx != null && ctx.isHighRiskQuery();
-            if (domain != null && domain.isLowRisk() && !highRisk) {
+            boolean explicitMin = ctx != null && ctx.getMinCitations() != null && ctx.getMinCitations() > 0;
+            if (domain != null && domain.isLowRisk() && !highRisk && !explicitMin) {
                 return Math.min(strict, 1);
             }
         } catch (Throwable ignore) {
@@ -882,7 +910,9 @@ public class RagEvidenceAttributionService {
         }
         String source = firstNonBlank(metadata.source());
         if (source != null) {
-            return "url:" + source.toLowerCase(Locale.ROOT);
+            // Preserve path/query case; percent-escape hex case does not change identity.
+            return "url:" + URL_ESCAPE_PATTERN.matcher(source)
+                    .replaceAll(match -> match.group().toUpperCase(Locale.ROOT));
         }
         String path = firstNonBlank(metadata.filePath());
         if (path != null) {
@@ -1135,15 +1165,23 @@ public class RagEvidenceAttributionService {
         return null;
     }
 
-    private static String firstUrlFromText(String text) {
+    public static String firstUrlFromText(String text) {
         if (text == null || text.isBlank()) {
             return null;
+        }
+        String declaredSource = com.example.lms.util.HtmlTextUtil.extractSearchSourceUrl(text);
+        if (declaredSource != null) {
+            return declaredSource;
         }
         Matcher matcher = URL_IN_TEXT.matcher(text);
         if (!matcher.find()) {
             return null;
         }
         String url = matcher.group();
+        String href = com.example.lms.util.HtmlTextUtil.extractFirstHref(text);
+        if (href != null && matcher.start() == text.indexOf(href)) {
+            return com.example.lms.util.HtmlTextUtil.normalizeUrl(href);
+        }
         while (url != null && !url.isBlank()) {
             char last = url.charAt(url.length() - 1);
             if (last == '.' || last == ',' || last == ';' || last == ':' || last == '!' || last == '?') {

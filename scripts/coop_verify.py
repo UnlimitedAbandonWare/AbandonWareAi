@@ -39,8 +39,15 @@ import sys
 import time
 import uuid
 
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import codex_work_checkpoint as ck
+import run_verified_command as verified_runner
 
 SCHEMA = "awx.coop-verify.v1"
 DEFAULT_STORE = "data/agent-handoff/coop-verify"
@@ -180,7 +187,8 @@ def exclusive_lock(directory: Path, name: str, busy_error: str):
             break
         except FileExistsError:
             pid = _holder_pid(lock)
-            if attempt == 0 and isinstance(pid, int) and not ck.pid_alive(pid):
+            if (attempt == 0 and type(pid) is int and pid > 0 and pid != os.getpid()
+                    and verified_runner.pid_alive(pid) is False):
                 try:
                     lock.unlink()
                     continue
@@ -323,6 +331,61 @@ def _file_entry(root: Path, path: Path) -> dict:
     return entry
 
 
+def _sealed_manifest(root, scope):
+    """Pin the existing exact-byte manifest; never turn an incomplete read into reuse."""
+    if not scope:
+        raise CoopError("input-seal-scope-required")
+    checked = 0
+    for name in scope:
+        path = _compile_path(root, name, local=True)
+        paths = path.rglob("*") if path.is_dir() else (path,)
+        for child in paths:
+            _compile_path(root, str(child), local=True)
+            if child.is_file():
+                checked += 1
+                if checked > MAX_SCOPE_FILES:
+                    raise CoopError("input-seal-incomplete")
+    manifest = scope_manifest(root, scope)
+    if any(row.get("missing") or row.get("truncated") or not row.get("sha256")
+           for row in manifest["entries"]):
+        raise CoopError("input-seal-incomplete")
+    return manifest
+
+
+def cmd_impact(root, directory, args, cfg):
+    """Read-only reassignment plan for explicitly selected, sealed tickets.
+
+    This is not a new verdict or a dispatcher. Existing receipts stay historical;
+    only intersecting checks are proposed for a fresh request/run-once.
+    """
+    changed = sorted({norm_rel(root, path) for path in args.path})
+    state = load_state(directory)
+    rows = []
+    for ticket_id in dict.fromkeys(args.ticket):
+        ticket = ticket_record(state, directory, ticket_id)
+        if not ticket or not ticket.get("inputSeal"):
+            raise CoopError("input-seal-required")
+        scope = ticket["scope"]
+        affected = [path for path in changed if scope_overlaps([path], scope)]
+        try:
+            observed = _sealed_manifest(root, scope)
+        except (OSError, ValueError):
+            observed = None
+        drift = observed != ticket["inputSeal"]
+        invalidated = bool(affected) or drift
+        rows.append({"ticketId": ticket_id, "storedState": ticket["state"],
+            "state": "INVALIDATED" if invalidated else "UNCHANGED",
+            "reassignRequired": invalidated, "affectedPaths": affected,
+            "referenceOnlyPaths": [path for path in changed if path not in affected
+                and scope_overlaps([path], ticket.get("referenceScope", []))],
+            "inputRevision": ticket["inputSeal"]["manifestSha256"],
+            "observedInputRevision": observed["manifestSha256"] if observed else None,
+            "inputDrift": drift, "verificationStatus": "NOT_RUN"})
+    return emit({"schemaVersion": SCHEMA, "action": "impact", "tickets": rows,
+                 "reassignTicketIds": [row["ticketId"] for row in rows if row["reassignRequired"]],
+                 "note": "read-only plan; submit fresh requests only for affected checks"})
+
+
 def emit(payload) -> int:
     print(json.dumps(payload, ensure_ascii=True))
     return 0
@@ -358,7 +421,9 @@ def cmd_status(root, directory, args, cfg) -> int:
         refresh_ticket_states(state, now, cfg)
         save_state(directory, state)
     active, suspect, blocked = classify_writers(state, now, cfg)
-    writers = {k: {**w, "heartbeatAgeSeconds": age_seconds(w.get("heartbeatAtUtc", ""), now)}
+    writers = {k: {**w, "writerToken": mask_token(w.get("writerToken")),
+                  "writerTokenMasked": True,
+                  "heartbeatAgeSeconds": age_seconds(w.get("heartbeatAtUtc", ""), now)}
                for k, w in state["writers"].items()}
     tickets = state["tickets"]
     if args.ticket:
@@ -410,6 +475,17 @@ def cmd_status(root, directory, args, cfg) -> int:
     return emit(payload)
 
 
+def _note_verification_interference(state, writer):
+    # Record the actual mutation event under the same state lock. Clock equality
+    # and later writer archival cannot erase this ticket-local batch identity.
+    for ticket in state["tickets"].values():
+        if (ticket.get("state") in TICKET_INFLIGHT and
+                scope_overlaps(writer.get("changedPaths") or [], ticket.get("scope") or [])):
+            batches = ticket.setdefault("interferingWriterBatches", [])
+            if writer["editBatchId"] not in batches:
+                batches.append(writer["editBatchId"])
+
+
 def cmd_writer_begin(root, directory, args, cfg) -> int:
     agent = clean_name(args.agent, "agent")
     task_id = clean_name(args.task or "unknown", "task-id")
@@ -445,6 +521,7 @@ def cmd_writer_begin(root, directory, args, cfg) -> int:
             "changedPaths": paths,
         }
         state["writers"][batch_id] = writer
+        _note_verification_interference(state, writer)
         inflight = [t["ticketId"] for t in state["tickets"].values()
                     if t.get("state") in TICKET_INFLIGHT
                     and scope_overlaps(paths, t.get("scope") or [])]
@@ -486,6 +563,7 @@ def cmd_writer_heartbeat(root, directory, args, cfg) -> int:
         if args.source_changed:
             writer["lastSourceChangeAtUtc"] = now.isoformat()
             state["lastSourceChangeAtUtc"] = now.isoformat()
+            _note_verification_interference(state, writer)
         save_state(directory, state)
     return emit({"schemaVersion": SCHEMA, "action": "writer-heartbeat",
                  "editBatchId": args.batch_id, "state": writer["state"],
@@ -505,6 +583,7 @@ def cmd_writer_checkpoint(root, directory, args, cfg) -> int:
         if args.path:
             writer["changedPaths"] = sorted(set(writer.get("changedPaths") or [])
                                             | {norm_rel(root, p) for p in args.path})
+        _note_verification_interference(state, writer)
         save_state(directory, state)
     return emit({"schemaVersion": SCHEMA, "action": "writer-checkpoint",
                  "editBatchId": args.batch_id, "state": "CHECKPOINT"})
@@ -521,6 +600,7 @@ def cmd_writer_end(root, directory, args, cfg) -> int:
         writer["heartbeatAtUtc"] = now.isoformat()
         writer["lastSourceChangeAtUtc"] = now.isoformat()
         state["lastSourceChangeAtUtc"] = now.isoformat()
+        _note_verification_interference(state, writer)
         refresh_ticket_states(state, now, cfg)
         save_state(directory, state)
         try:
@@ -530,6 +610,327 @@ def cmd_writer_end(root, directory, args, cfg) -> int:
     return emit({"schemaVersion": SCHEMA, "action": "writer-end",
                  "editBatchId": args.batch_id, "state": "RELEASED",
                  "note": "release is not a success verdict"})
+
+
+COMPILE_SCHEMA = "awx.coop-compile.v1"
+
+
+def _compile_hash(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _compile_path(root, name, *, local=False):
+    if not isinstance(name, str) or not name:
+        raise CoopError("compile-path-invalid")
+    path = Path(os.path.abspath(root / name))
+    if local and not path.is_relative_to(root):
+        raise CoopError("compile-output-outside-root")
+    if any(p.lower().startswith(".env") or p.lower() in
+           {".secrets", ".git", ".codex", ".aws", "auth.json"} for p in path.parts):
+        raise CoopError("compile-sensitive-path")
+    ck.no_links(path)
+    return path
+
+
+def _compile_files(root, paths):
+    rows = []
+    for path in paths:
+        path = _compile_path(root, str(path))
+        if not path.is_file():
+            raise CoopError("compile-input-missing")
+        rows.append({"path": str(path), "sha256": _compile_hash(path),
+                     "bytes": path.stat().st_size})
+    return rows
+
+
+def _compile_inventory(root, directory):
+    directory = _compile_path(root, str(directory), local=True)
+    if not directory.is_dir():
+        raise CoopError("compile-classes-missing")
+    rows = []
+    for path in sorted(directory.rglob("*")):
+        _compile_path(root, str(path))
+        if path.is_file():
+            if path.suffix != ".class":
+                raise CoopError("compile-unexpected-output")
+            rows.append({"path": path.relative_to(directory).as_posix(),
+                         "sha256": _compile_hash(path)})
+    if not rows:
+        raise CoopError("compile-classes-empty")
+    return rows
+
+
+def _compile_context(root, contract_path):
+    # Explicit javac inputs: no annotation processors, implicit compilation,
+    # argument files, inherited classpath, or caller-supplied compiler switches.
+    for key in ("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "JDK_JAVAC_OPTIONS", "_JAVA_OPTIONS", "CLASSPATH"):
+        if os.environ.get(key):
+            raise CoopError("compile-inherited-java-options")
+    path = _compile_path(root, contract_path, local=True)
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if (not isinstance(doc, dict) or set(doc) !=
+            {"schemaVersion", "jdkHome", "sources", "classpath", "release"}
+            or doc["schemaVersion"] != COMPILE_SCHEMA or doc["release"] != 17):
+        raise CoopError("compile-contract-invalid")
+    for key in ("sources", "classpath"):
+        if (not isinstance(doc[key], list) or not 0 < len(doc[key]) <= 128 or
+                not all(isinstance(x, str) and x for x in doc[key])):
+            raise CoopError("compile-input-list-invalid")
+    sources = [_compile_path(root, x, local=True) for x in doc["sources"]]
+    jars = [_compile_path(root, x) for x in doc["classpath"]]
+    if (any(x.suffix != ".java" for x in sources) or
+            any(x.suffix != ".jar" for x in jars) or
+            len(set(sources + jars)) != len(sources + jars)):
+        raise CoopError("compile-input-type-or-duplicate")
+    import zipfile
+    for jar in jars:
+        with zipfile.ZipFile(jar) as archive:
+            if "META-INF/MANIFEST.MF" in archive.namelist():
+                entry = archive.getinfo("META-INF/MANIFEST.MF")
+                if entry.file_size > 128 * 1024:
+                    raise CoopError("compile-jar-manifest-too-large")
+                manifest = archive.read(entry).decode("utf-8", "replace")
+                if __import__("re").search(r"(?im)^Class-Path:", manifest):
+                    raise CoopError("compile-transitive-classpath-not-supported")
+    home = _compile_path(root, doc["jdkHome"])
+    suffix = ".exe" if os.name == "nt" else ""
+    java, javac = home / "bin" / ("java" + suffix), home / "bin" / ("javac" + suffix)
+    # Hash the installed compiler/runtime implementation, not just java -version.
+    jdk_files = [home / "release", java, javac]
+    for folder in (home / "bin", home / "lib", home / "conf"):
+        for item in sorted(folder.rglob("*")):
+            _compile_path(root, str(item))
+            if item.is_file() and item not in jdk_files:
+                jdk_files.append(item)
+    runner = Path(__file__).with_name("run_verified_command.py")
+    identity = {"contract": _compile_files(root, [path]),
+                "sources": _compile_files(root, sources),
+                "classpath": _compile_files(root, jars),
+                "jdk": _compile_files(root, jdk_files),
+                "runner": _compile_files(root, [runner])}
+    return doc, identity, java, javac, sources, jars
+
+
+def _compile_read_scope(root, bundle, *, classes=True):
+    # Content validators hash the complete read set; coordinator scope also
+    # needs these paths so registered write/restore events cannot disappear.
+    paths = [Path(row["path"]) for group in bundle.get("inputs", {}).values()
+             for row in group]
+    if classes:
+        output = Path(bundle["output"])
+        paths.extend(output / name for name in (
+            "classes", "receipt/run.json", "receipt/command.log", "empty-sourcepath"))
+    return sorted({path.relative_to(root).as_posix() for path in paths
+                   if path.is_relative_to(root)})
+
+
+def _compile_argv(javac, sources, jars, output):
+    return [str(javac), "-encoding", "UTF-8", "--release", "17", "-proc:none",
+            "-implicit:none", "-sourcepath", str(output / "empty-sourcepath"),
+            "-classpath", os.pathsep.join(map(str, jars)), "-d", str(output / "classes"),
+            *map(str, sources)]
+
+
+def _produce_compile(root, args):
+    import run_verified_command as runner
+    output = _compile_path(root, args.output, local=True)
+    doc, before, java, javac, sources, jars = _compile_context(root, args.contract)
+    if any(Path(row["path"]).is_relative_to(output)
+           for group in before.values() for row in group):
+        raise CoopError("compile-output-input-overlap")
+    output.mkdir(parents=True, exist_ok=False)
+    (output / "classes").mkdir()
+    (output / "empty-sourcepath").mkdir()
+    argv = _compile_argv(javac, sources, jars, output)
+    report = runner.run(argv, root, output / "receipt", execution_phase="compile",
+                        timeout=args.timeout_seconds, sources=sources)
+    try:
+        after = _compile_context(root, args.contract)[1]
+    except (OSError, ValueError):
+        after = {}
+    accepted = (report.get("exitCode") == 0 and report.get("verificationExitCode") == 0
+                and report.get("compilerOutcome") == "clean" and before == after)
+    try:
+        inventory = _compile_inventory(root, output / "classes") if accepted else []
+    except (OSError, ValueError):
+        accepted, inventory = False, []
+    bundle = {"schemaVersion": COMPILE_SCHEMA, "cwd": str(root), "output": str(output),
+              "contract": str(_compile_path(root, args.contract)), "inputs": before,
+              "inputsAfter": after, "argv": argv, "classInventory": inventory,
+              "runId": report["runId"], "receiptSha256": _compile_hash(output / "receipt/run.json"),
+              "logSha256": _compile_hash(output / "receipt/command.log"),
+              "accepted": accepted, "executionKind": "FRESH_COMPILE",
+              "rawExit": report.get("exitCode"), "verificationExit": report.get("verificationExitCode"),
+              "compilerOutcome": report.get("compilerOutcome"), "createdAtUtc": utcnow()}
+    return report, bundle
+
+
+def cmd_compile_java(root, directory, args, cfg):
+    # Use the existing durable admission, writer interference and single runner
+    # for compilation too. Only that final verdict may seal an accepted bundle.
+    from contextlib import redirect_stdout
+    from io import StringIO
+    contract = _compile_path(root, args.contract, local=True).relative_to(root).as_posix()
+    output = _compile_path(root, args.output, local=True)
+    _, identity, _, javac, sources, jars = _compile_context(root, contract)
+    if output.exists():
+        raise CoopError("compile-output-already-exists")
+    request = build_parser().parse_args(["request", "--agent", "compile-java",
+        "--task", "compile-" + uuid.uuid4().hex[:16], "--profile", "compile-java",
+        "--target-mode", "exact", "--timeout-seconds", str(args.timeout_seconds),
+        "--command-json", json.dumps(_compile_argv(javac, sources, jars, output)),
+        *[item for path in _compile_read_scope(root, {"inputs": identity}, classes=False)
+            for item in ("--scope", path)]])
+    request.compile_produce = {"contract": contract, "output": output.relative_to(root).as_posix()}
+    capture = StringIO()
+    with redirect_stdout(capture):
+        cmd_request(root, directory, request, cfg)
+    ticket_id = json.loads(capture.getvalue())["ticketId"]
+    code, result = run_once(root, directory, argparse.Namespace(ticket=ticket_id), cfg)
+    if (output / "compile.json").is_file():
+        bundle = json.loads((output / "compile.json").read_text(encoding="utf-8"))
+        emit({"action": "compile-java", "ticketId": ticket_id, "state": result["state"],
+              "accepted": bundle["accepted"], "rawExit": bundle["rawExit"],
+              "verificationExit": bundle["verificationExit"], "compilerOutcome": bundle["compilerOutcome"],
+              "bundle": str(output / "compile.json"), "bundleSha256": _compile_hash(output / "compile.json"),
+              "classCount": len(bundle["classInventory"]), "executionKind": "FRESH_COMPILE"})
+    else:
+        emit({**result, "action": "compile-java", "accepted": False})
+    return code
+
+
+def validate_compile_bundle(root, bundle_path, expected_sha256, contract_path):
+    """Integrity of a caller-pinned local receipt; hashes are not an authorship signature."""
+    import run_verified_command as runner
+    path = _compile_path(root, bundle_path, local=True)
+    if (not isinstance(expected_sha256, str) or len(expected_sha256) != 64
+            or _compile_hash(path) != expected_sha256):
+        raise CoopError("compile-bundle-hash-mismatch")
+    bundle = json.loads(path.read_text(encoding="utf-8"))
+    doc, identity, java, javac, sources, jars = _compile_context(root, contract_path)
+    output = _compile_path(root, bundle["output"], local=True)
+    if (bundle.get("schemaVersion") != COMPILE_SCHEMA or bundle.get("cwd") != str(root)
+            or bundle.get("contract") != str(_compile_path(root, contract_path))
+            or path != output / "compile.json" or bundle.get("accepted") is not True
+            or bundle.get("executionKind") != "FRESH_COMPILE"
+            or bundle.get("coordinationVerdict") != "VERIFIED_PASS"
+            or not bundle.get("coordinationTicketId")
+            or bundle.get("inputs") != identity or bundle.get("inputsAfter") != identity):
+        raise CoopError("compile-input-identity-mismatch")
+    if (list(_compile_path(root, str(output / "empty-sourcepath"), local=True).iterdir()) or
+            bundle.get("argv") != _compile_argv(javac, sources, jars, output)):
+        raise CoopError("compile-argv-mismatch")
+    receipt_path = _compile_path(root, str(output / "receipt/run.json"), local=True)
+    log_path = _compile_path(root, str(output / "receipt/command.log"), local=True)
+    if (_compile_hash(receipt_path) != bundle.get("receiptSha256") or
+            _compile_hash(log_path) != bundle.get("logSha256")):
+        raise CoopError("compile-receipt-hash-mismatch")
+    report = json.loads(receipt_path.read_text(encoding="utf-8"))
+    if (report.get("cwd") != str(root) or report.get("runId") != bundle.get("runId")
+            or report.get("commandArgv") != bundle.get("argv")
+            or report.get("executionPhase") != "compile" or report.get("status") != "passed"
+            or any(type(report.get(k)) is not int or report[k] != 0
+                   for k in ("exitCode", "verificationExitCode"))
+            or report.get("compilerOutcome") != "clean"
+            or runner.compiler_outcome(log_path.read_text(encoding="utf-8"), report) != "clean"
+            or (bundle.get("rawExit"), bundle.get("verificationExit"), bundle.get("compilerOutcome")) != (0, 0, "clean")):
+        raise CoopError("compile-outcome-not-clean")
+    if _compile_inventory(root, output / "classes") != bundle.get("classInventory"):
+        raise CoopError("compile-class-inventory-mismatch")
+    return bundle
+
+
+def cmd_check_compile(root, directory, args, cfg):
+    bundle = validate_compile_bundle(root, args.bundle, args.bundle_sha256, args.contract)
+    return emit({"accepted": True, "runId": bundle["runId"], "executionKind": "IMMUTABLE_COMPILE_REUSE",
+                 "newCompileExecuted": False, "classCount": len(bundle["classInventory"])})
+
+
+def _compile_test_argv(root, reuse):
+    bundle = validate_compile_bundle(root, reuse["bundle"], reuse["sha256"], reuse["contract"])
+    doc = json.loads(_compile_path(root, reuse["contract"]).read_text(encoding="utf-8"))
+    output = _compile_path(root, reuse["testOutput"], local=True)
+    # All mutable test output is disjoint from compiler input and output.
+    compile_output = Path(bundle["output"])
+    if output == root or output.is_relative_to(compile_output) or compile_output.is_relative_to(output):
+        raise CoopError("compile-test-output-overlap")
+    for group in bundle["inputs"].values():
+        if any(Path(row["path"]).is_relative_to(output) for row in group):
+            raise CoopError("compile-test-input-overlap")
+    inventory = {row["path"] for row in bundle["classInventory"]}
+    names = reuse["suites"] + reuse["origins"]
+    if (not reuse["suites"] or not reuse["origins"] or
+            any(not __import__("re").fullmatch(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+", name)
+                or name.replace(".", "/") + ".class" not in inventory for name in names)):
+        raise CoopError("compile-test-class-not-owned")
+    java = Path(doc["jdkHome"]) / "bin" / ("java.exe" if os.name == "nt" else "java")
+    cp = [str(compile_output / "classes"), *[row["path"] for row in bundle["inputs"]["classpath"]]]
+    log = (output / "origins.log").relative_to(root).as_posix()
+    if any(c in log for c in (":", ",", "=", "%")):
+        raise CoopError("compile-origin-log-path-invalid")
+    argv = [str(java), "-Xlog:class+load=info:file=" + log, "-cp", os.pathsep.join(cp),
+            "org.junit.platform.console.ConsoleLauncher", "execute", "--disable-banner",
+            "--disable-ansi-colors", "--fail-if-no-tests", "--reports-dir", str(output / "junit")]
+    argv += [arg for suite in reuse["suites"] for arg in ("--select-class", suite)]
+    return bundle, argv, output
+
+
+def _execute_compile_tests(root, reuse, expected_argv, timeout):
+    import run_verified_command as runner
+    import xml.etree.ElementTree as ET
+    bundle, argv, output = _compile_test_argv(root, reuse)
+    if argv != expected_argv:
+        raise CoopError("compile-consumer-argv-mismatch")
+    output.mkdir(parents=True, exist_ok=False)
+    report = runner.run(argv, root, output / "receipt", suites=["JUnit Jupiter"],
+                        xml_dir=output / "junit", timeout=timeout,
+                        xml_names={"JUnit Jupiter": "TEST-junit-jupiter.xml"})
+    evidence = {"executionKind": "IMMUTABLE_COMPILE_REUSE", "newCompileExecuted": False,
+                "compileRunId": bundle["runId"], "bundleSha256": reuse["sha256"],
+                "originalRawExit": bundle["rawExit"], "originalVerificationExit": bundle["verificationExit"],
+                "compilerOutcome": bundle["compilerOutcome"], "testRunId": report["runId"],
+                "testRawExit": report["exitCode"], "testVerificationExit": report["verificationExitCode"],
+                "testReceipt": str(output / "receipt/run.json"), "tests": report["totals"],
+                "testEvidenceValid": False}
+    try:
+        validate_compile_bundle(root, reuse["bundle"], reuse["sha256"], reuse["contract"])
+    except (OSError, ValueError, KeyError) as exc:
+        evidence["identityError"] = str(exc)
+        return report, evidence
+    if report["verificationExitCode"] != 0:
+        return report, evidence
+    try:
+        xml = ET.parse(output / "junit/TEST-junit-jupiter.xml").getroot()
+        runner.junit_counts(xml, "JUnit Jupiter", strict=True)
+        cases = xml.findall("testcase")
+        selected = {case.get("classname") for case in cases}
+        if selected != set(reuse["suites"]) or report["totals"]["skipped"]:
+            evidence["reason"] = "compile-selected-tests-not-executed"
+            return report, evidence
+        origins = (output / "origins.log").read_text(encoding="utf-8")
+        expected_origin = (Path(bundle["output"]) / "classes").as_uri() + "/"
+        observed = {}
+        for line in origins.splitlines():
+            match = __import__("re").search(r"\[class,load\] ([\w.$]+) source: (.+)$", line)
+            if match and match[1] in reuse["suites"] + reuse["origins"]:
+                observed.setdefault(match[1], []).append(match[2])
+        # HotSpot prints file:/C:/ while pathlib emits file:///C:/; normalize the URI path.
+        from urllib.parse import unquote, urlparse
+        expected_path = unquote(urlparse(expected_origin).path).rstrip("/")
+        valid = all(name in observed and all(unquote(urlparse(value).path).rstrip("/") == expected_path
+                    for value in observed[name]) for name in reuse["suites"] + reuse["origins"])
+        evidence.update(testEvidenceValid=valid, origins=observed,
+                        originLogSha256=_compile_hash(output / "origins.log"),
+                        reason=None if valid else "compile-class-origin-mismatch")
+        return report, evidence
+    except (OSError, ValueError, ET.ParseError) as exc:
+        evidence["reason"] = "compile-test-evidence-invalid:" + type(exc).__name__
+        return report, evidence
+
 
 
 def _parse_command(args):
@@ -561,7 +962,10 @@ def _same_intent(a, b):
             return False
     if a["taskId"] in ("", "unknown") or b["taskId"] in ("", "unknown"):
         return False
-    return (sorted(a["scope"]) == sorted(b["scope"])
+    return (a.get("compileProduce") == b.get("compileProduce")
+            and a.get("compileReuse") == b.get("compileReuse")
+            and a.get("inputSeal") == b.get("inputSeal")
+            and sorted(a["scope"]) == sorted(b["scope"])
             and all(a[k] == b[k] for k in fields if k != "scope"))
 
 
@@ -570,7 +974,20 @@ def cmd_request(root, directory, args, cfg) -> int:
     task_id = clean_name(args.task or "unknown", "task-id")
     profile = clean_name(args.profile or "default", "profile")
     scope = sorted({norm_rel(root, s) for s in args.scope or []})
-    argv_cmd = _parse_command(args)
+    reuse = None
+    if getattr(args, "compile_bundle", None):
+        if args.command or args.command_json or not args.compile_sha256 or not args.compile_contract or not args.test_output:
+            raise CoopError("compile-consumer-contract-required")
+        reuse = {"bundle": norm_rel(root, args.compile_bundle), "sha256": args.compile_sha256,
+                 "contract": norm_rel(root, args.compile_contract), "testOutput": norm_rel(root, args.test_output),
+                 "suites": sorted(set(args.junit_suite)), "origins": sorted(set(args.origin_class))}
+        bundle, argv_cmd, _ = _compile_test_argv(root, reuse)
+        scope = sorted(set(scope + _compile_read_scope(root, bundle)
+                           + [reuse["contract"], reuse["bundle"]]))
+    else:
+        if any(getattr(args, key, None) for key in ("compile_sha256", "compile_contract", "test_output", "junit_suite", "origin_class")):
+            raise CoopError("compile-bundle-required")
+        argv_cmd = _parse_command(args)
     mode = args.target_mode
     identity = args.target_identity or None
     intent = {"taskId": task_id, "profile": profile, "scope": scope,
@@ -578,6 +995,20 @@ def cmd_request(root, directory, args, cfg) -> int:
               "verifyCommand": argv_cmd,
               "requiredStages": args.stage or ["verifyCommand"],
               "timeoutSeconds": args.timeout_seconds or cfg["build_timeout_seconds"]}
+    if getattr(args, "compile_produce", None):
+        intent["compileProduce"] = args.compile_produce
+        intent["requiredStages"] = ["fresh-compile", "compile-identity-validation"]
+    if reuse:
+        intent["compileReuse"] = reuse
+        intent["requiredStages"] = ["compile-reuse-validation", "focused-junit"]
+    if getattr(args, "seal_inputs", False):
+        # Compile consumers already expand scope with the complete existing
+        # read-set, including contract/bundle/classes. Do not reimplement ABA.
+        intent["inputSeal"] = _sealed_manifest(root, scope)
+        intent["referenceScope"] = sorted({norm_rel(root, path)
+            for path in getattr(args, "reference_scope", [])})
+    elif getattr(args, "reference_scope", []):
+        raise CoopError("input-seal-required")
     now = datetime.now(timezone.utc)
     with exclusive_lock(directory, ".coop.lock", "coordination-locked"):
         state = load_state(directory)
@@ -591,6 +1022,9 @@ def cmd_request(root, directory, args, cfg) -> int:
                     covered.append({"requester": agent, "taskId": task_id,
                                     "requestedAtUtc": now.isoformat(),
                                     "verifyCommand": argv_cmd})
+                    if "referenceScope" in intent:
+                        ticket["referenceScope"] = sorted(set(ticket.get("referenceScope", []))
+                                                          | set(intent["referenceScope"]))
                     ticket["updatedAtUtc"] = now.isoformat()
                     save_state(directory, state)
                     return emit({"schemaVersion": SCHEMA, "action": "request",
@@ -728,6 +1162,7 @@ def run_once(root, directory, args, cfg):
         handle.flush()
         ticket["state"] = "VERIFYING"
         ticket["verifyStartedAtUtc"] = now.isoformat()
+        ticket["interferingWriterBatches"] = []
         ticket["verifierPid"] = os.getpid()
         save_state(directory, state)
     try:
@@ -748,13 +1183,42 @@ def _execute_verify(root, directory, ticket, cfg):
     started = datetime.now(timezone.utc)
     argv = ticket.get("verifyCommand") or []
     exit_code, out_tail, err_tail, env_error = None, "", "", None
+    compile_evidence, reuse_error, produced_bundle = None, None, None
+    seal_error = ("sealed-input-revision-mismatch" if ticket.get("inputSeal")
+                  and before != ticket["inputSeal"] else None)
     try:
-        proc = subprocess.run(argv, cwd=str(root), capture_output=True,
-                              timeout=ticket.get("timeoutSeconds")
-                              or cfg["build_timeout_seconds"])
-        exit_code = proc.returncode
-        out_tail = proc.stdout.decode("utf-8", "replace")[-RECEIPT_LOG_TAIL:]
-        err_tail = proc.stderr.decode("utf-8", "replace")[-RECEIPT_LOG_TAIL:]
+        if seal_error:
+            pass  # INVALIDATED below; no command executes on another revision.
+        elif ticket.get("compileProduce"):
+            produced = ticket["compileProduce"]
+            report, produced_bundle = _produce_compile(root, argparse.Namespace(
+                contract=produced["contract"], output=produced["output"],
+                timeout_seconds=ticket.get("timeoutSeconds") or cfg["build_timeout_seconds"]))
+            exit_code = report["exitCode"]
+            if produced_bundle["argv"] != argv:
+                reuse_error = "compile-producer-argv-mismatch"
+            elif produced_bundle["inputs"] != produced_bundle["inputsAfter"]:
+                reuse_error = "compile-producer-input-drift"
+            elif not produced_bundle["accepted"]:
+                env_error = "FOCUSED_TEST_EVIDENCE_FAILED"
+        elif ticket.get("compileReuse"):
+            report, compile_evidence = _execute_compile_tests(root, ticket["compileReuse"], argv,
+                ticket.get("timeoutSeconds") or cfg["build_timeout_seconds"])
+            exit_code = report["exitCode"]
+            reuse_error = compile_evidence.get("identityError")
+            if not compile_evidence["testEvidenceValid"]:
+                env_error = "FOCUSED_TEST_EVIDENCE_FAILED"
+        else:
+            proc = subprocess.run(argv, cwd=str(root), capture_output=True,
+                                  timeout=ticket.get("timeoutSeconds")
+                                  or cfg["build_timeout_seconds"])
+            exit_code = proc.returncode
+            out_tail = proc.stdout.decode("utf-8", "replace")[-RECEIPT_LOG_TAIL:]
+            err_tail = proc.stderr.decode("utf-8", "replace")[-RECEIPT_LOG_TAIL:]
+    except (ValueError, KeyError) as exc:
+        if not (ticket.get("compileReuse") or ticket.get("compileProduce")):
+            raise
+        reuse_error = str(exc)
     except subprocess.TimeoutExpired:
         exit_code, env_error = None, "TIMEOUT"
     except OSError as exc:
@@ -773,17 +1237,26 @@ def _execute_verify(root, directory, ticket, cfg):
                 or (w.get("lastSourceChangeAtUtc") or "") > start)
             and scope_overlaps(w.get("changedPaths") or [],
                                ticket.get("scope") or [])]
+        interfering = sorted(set(interfering) | set(state["tickets"].get(ticket["ticketId"], {}).get("interferingWriterBatches", [])))
         drifted = before["manifestSha256"] != after["manifestSha256"]
-        if interfering or drifted:
+        if interfering or drifted or reuse_error or seal_error:
             verdict, code = "INVALIDATED", EXIT_INVALIDATED
         elif env_error and env_error.startswith("TIMEOUT"):
             verdict, code = "TIMEOUT", EXIT_ENV
+        elif env_error == "FOCUSED_TEST_EVIDENCE_FAILED":
+            verdict, code = "FAILED", EXIT_FAILED
         elif env_error:
             verdict, code = "ENVIRONMENT_ERROR", EXIT_ENV
         elif exit_code == 0:
             verdict, code = "VERIFIED_PASS", EXIT_PASS
         else:
             verdict, code = "FAILED", EXIT_FAILED
+        if produced_bundle is not None:
+            produced_bundle["accepted"] = produced_bundle["accepted"] and verdict == "VERIFIED_PASS"
+            produced_bundle["coordinationTicketId"] = ticket["ticketId"]
+            produced_bundle["coordinationVerdict"] = verdict
+            bundle_path = Path(produced_bundle["output"]) / "compile.json"
+            ck.write_json(bundle_path, produced_bundle)
         receipt_rel = None
         receipt = {
             "schemaVersion": SCHEMA + ".receipt", "ticketId": ticket["ticketId"],
@@ -794,8 +1267,17 @@ def _execute_verify(root, directory, ticket, cfg):
             "startedAtUtc": started.isoformat(), "endedAtUtc": ended.isoformat(),
             "durationMs": int((ended - started).total_seconds() * 1000),
             "inputManifestBefore": before, "inputManifestAfter": after,
+            **({"sealedInputRevision": ticket["inputSeal"]["manifestSha256"],
+                "referenceScope": ticket.get("referenceScope", []), "inputSealError": seal_error}
+               if ticket.get("inputSeal") else {}),
             "interferingWriters": interfering,
             "stdoutTail": out_tail, "stderrTail": err_tail,
+            **({"compileProduce": {"bundle": str(bundle_path), "sha256": _compile_hash(bundle_path),
+                  "runId": produced_bundle["runId"], "accepted": produced_bundle["accepted"],
+                  "compilerOutcome": produced_bundle["compilerOutcome"]}}
+               if produced_bundle is not None else {}),
+            **({"compileReuse": compile_evidence, "compileReuseError": reuse_error}
+               if ticket.get("compileReuse") else {}),
         }
         receipt_rel = "receipts/" + ticket["ticketId"] + ".json"
         (directory / "receipts").mkdir(parents=True, exist_ok=True)
@@ -869,7 +1351,7 @@ def cmd_recover(root, directory, args, cfg) -> int:
                 report["keptAlive"].append(writer["editBatchId"])
                 continue
             pid = writer.get("ownerPid")
-            dead = isinstance(pid, int) and not ck.pid_alive(pid)
+            dead = type(pid) is int and pid > 0 and pid != os.getpid() and verified_runner.pid_alive(pid) is False
             if not dead:
                 report["keptAlive"].append(writer["editBatchId"])
                 continue
@@ -887,12 +1369,12 @@ def cmd_recover(root, directory, args, cfg) -> int:
             for ticket in state["tickets"].values():
                 pid = ticket.get("verifierPid")
                 if ticket.get("state") == "VERIFYING" and type(pid) is int \
-                        and pid > 0 and ck.pid_alive(pid) is False:
+                        and pid > 0 and pid != os.getpid() and verified_runner.pid_alive(pid) is False:
                     ticket["state"] = "INVALIDATED"
         lock = directory / ".verify.lock"
         if lock.is_file():
             pid = _holder_pid(lock)
-            if not (isinstance(pid, int) and ck.pid_alive(pid)):
+            if type(pid) is int and pid > 0 and pid != os.getpid() and verified_runner.pid_alive(pid) is False:
                 try:
                     lock.unlink()
                     report["verifyLockReclaimed"] = True
@@ -915,6 +1397,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--set", dest="overrides", action="append", default=[],
                    metavar="name=seconds", help="timing knob override (tests)")
     sub = p.add_subparsers(dest="action", required=True)
+
+    s = sub.add_parser("compile-java", help="compile explicit Java17 inputs once into a fresh immutable bundle")
+    s.add_argument("--contract", required=True)
+    s.add_argument("--output", required=True)
+    s.add_argument("--timeout-seconds", type=int, default=300)
+    s.set_defaults(func=cmd_compile_java)
+
+    s = sub.add_parser("check-compile", help="validate pinned compile bytes; never a fresh test verdict")
+    s.add_argument("--bundle", required=True)
+    s.add_argument("--bundle-sha256", required=True)
+    s.add_argument("--contract", required=True)
+    s.set_defaults(func=cmd_check_compile)
 
     s = sub.add_parser("status", help="world view + per-agent turnEnd block")
     s.add_argument("--agent")
@@ -953,13 +1447,28 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--task")
     s.add_argument("--profile")
     s.add_argument("--scope", action="append", default=[])
+    s.add_argument("--seal-inputs", action="store_true",
+                   help="pin exact execution input bytes at request time")
+    s.add_argument("--reference-scope", action="append", default=[],
+                   help="reference-only paths; never removed from execution scope")
     s.add_argument("--command")
     s.add_argument("--command-json")
+    s.add_argument("--compile-bundle")
+    s.add_argument("--compile-sha256")
+    s.add_argument("--compile-contract")
+    s.add_argument("--test-output")
+    s.add_argument("--junit-suite", action="append", default=[])
+    s.add_argument("--origin-class", action="append", default=[])
     s.add_argument("--stage", action="append", default=[])
     s.add_argument("--target-mode", choices=("latest", "exact"), default="latest")
     s.add_argument("--target-identity")
     s.add_argument("--timeout-seconds", type=int)
     s.set_defaults(func=cmd_request)
+
+    s = sub.add_parser("impact", help="read-only affected-check plan for sealed tickets")
+    s.add_argument("--ticket", action="append", required=True)
+    s.add_argument("--path", action="append", required=True)
+    s.set_defaults(func=cmd_impact)
 
     s = sub.add_parser("run-once", help="verify one eligible ticket; 0==VERIFIED_PASS")
     s.add_argument("--ticket")

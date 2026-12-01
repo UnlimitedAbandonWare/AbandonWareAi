@@ -80,13 +80,18 @@ public final class GroqFreeTierGuard {
             long[] windows={60_000,DAY,60_000,DAY,3_600_000,DAY};
             long seconds=audioSeconds==0?0:Math.max(10,audioSeconds); // conservative minimum; never claim billed usage
             long[] amount={1,1,tokens,tokens,seconds,seconds};
+            // A fresh upstream token-remaining observation supersedes worst-case output reservations for tpm only;
+            // the observe-row gate below still enforces remaining minus spend since that observation.
+            boolean freshTokenHeader=rows.stream().anyMatch(row->"observe".equals(row.path("kind").asText())
+                    &&model.equals(row.path("model").asText())
+                    &&row.has("tokensRemaining")&&row.path("tokensUntil").asLong()>now);
             for(int i=0;i<DIMENSIONS.length;i++){
                 if(PUBLISHED.get(model)[i]==0)continue;
                 long cap=(long)Math.floor(Math.min(PUBLISHED.get(model)[i],p.path("limits").path(model).path(DIMENSIONS[i]).asLong())*(1-margin));
                 String field=i<2?"requests":i<4?"tokens":"audioSeconds";
                 long used=0;for(JsonNode row:rows)if(row.path("kind").asText().equals("reserve")&&row.path("model").asText().equals(model)
                         &&now-row.path("at").asLong()<windows[i])used=Math.addExact(used,row.path(field).asLong());
-                if(amount[i]>cap-used)throw denied("groq_"+DIMENSIONS[i]+"_exhausted");
+                if(amount[i]>cap-used&&!(i==2&&freshTokenHeader))throw denied("groq_"+DIMENSIONS[i]+"_exhausted");
             }
             for(JsonNode row:rows)if(row.path("model").asText().equals(model)&&"observe".equals(row.path("kind").asText())){
                 for(String field:List.of("requests","tokens")){
@@ -122,7 +127,7 @@ public final class GroqFreeTierGuard {
     }
     static long retryAfter(Map<String,List<String>> headers,long now){
         String text=header(headers,"retry-after");
-        try{double seconds=Double.parseDouble(text);if(Double.isFinite(seconds)&&seconds>=0)return Math.max(1000,Math.min(DAY,(long)Math.ceil(seconds*1000)));}catch(Exception ignored){}
+        try{double seconds=Double.parseDouble(text);if(Double.isFinite(seconds)&&seconds>=0)return Math.max(1000,Math.min(DAY,(long)Math.ceil(seconds*1000)));}catch(Exception ignored){System.getLogger(GroqFreeTierGuard.class.getName()).log(System.Logger.Level.DEBUG,"retry-after header not numeric",ignored);}
         try{return Math.max(1000,Math.min(DAY,ZonedDateTime.parse(text,java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()-now));}catch(Exception ignored){return 60000;}
     }
     private static long duration(String text,long fallback){

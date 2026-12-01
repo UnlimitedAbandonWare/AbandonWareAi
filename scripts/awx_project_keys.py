@@ -12,7 +12,11 @@ import shutil
 from pathlib import Path
 import subprocess
 
-from awx_paths import resolve as _awx_resolve
+try:
+    from awx_paths import resolve as _awx_resolve
+except ImportError:  # producer-kit copy without the registry
+    def _awx_resolve(_key, **kw):
+        return Path(__file__).resolve().parents[1]
 
 try:
     from scripts.awx_project_secrets import SecretStore, Conflict, environment, plain_path, usable, manual_values_active

@@ -28,6 +28,7 @@ const context = vm.createContext({
   async sendMessage() { sent++; }, async selectSessionCandidate(id) { inspected = id; },
   async refreshSessionList() { inspected = -1; }, async refreshDebugHeartbeat() { health++; }
 });
+vm.runInContext('const pendingAttachments = [];', context);
 vm.runInContext(source.slice(source.indexOf('function chatFailureMeta('),
   source.indexOf('function chatFailureError(')), context);
 let checks = 0;

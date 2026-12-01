@@ -466,7 +466,7 @@ public class DiverseSamplingOrchestrator {
                             break;
                         } catch (TimeoutException pollTimeout) {
                             // Poll again so caller cancellation and the primary-answer reserve remain authoritative.
-                        }
+                        System.getLogger(DiverseSamplingOrchestrator.class.getName()).log(System.Logger.Level.DEBUG,"triad preparation poll timeout; re-polling",pollTimeout);}
                     }
                     activePreparation = null;
                     if (prepared == null) {

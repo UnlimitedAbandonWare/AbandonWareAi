@@ -1,6 +1,7 @@
 ---
 name: demo1-gemini-search-worker
-description: "소스만으로 확정 못 하는 외부 사양(공식 API 형식·모델 id·가격·라이브러리 버전 동작)을 Gemini Flash + Google Search grounding으로 확인하고 출처 달린 ≤3KB 카드를 받을 때 사용"
+description: "Use to verify external specs via Gemini Flash + Google Search grounding · 제미나이 검색"
+# Use to verify external specs via Gemini Flash + Google Search grounding.
 ---
 
 # demo1 Gemini Search Worker

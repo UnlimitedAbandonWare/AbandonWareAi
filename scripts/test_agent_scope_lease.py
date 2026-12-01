@@ -1,16 +1,87 @@
 ﻿"""Scope coordinator tests; every mutation happens inside a temporary root."""
+import base64
+import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import queue
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "scripts" / "agent_scope_lease.py"
+
+sys.path.insert(0, str(ROOT / "scripts"))
+# [WHY 2026-10-25] wave11: invoke the tool's argparse main(argv) in-process
+# (one import + redirect_stdout/stderr + int exit) instead of spawning
+# `python -B agent_scope_lease.py` per call (~100 spawns, wave10 diag rank 1).
+# Same recipe as test_agent_change_plane.py wave9; the pwsh/journal children
+# inside the tool stay real so session/journal semantics are unchanged.
+import agent_scope_lease as _scope
+# [WHY 2026-10-26] wave18: wave11 already removed the per-call
+# `python -B agent_scope_lease.py` spawns; the remaining Python-child cost
+# is the tool's own `python -B work_journal.py` / `lease_conflict_autoflow.py`
+# spawns (probe: 7.7s of 27.5s over 6 tests). Both expose main() entries, so
+# _invoke_tool swaps _scope.run_journal/_scope.autoflow_plan for in-proc
+# calls with the same argv/env/stdout contract. The pwsh session stub stays
+# a real child (session semantics unchanged); a swapped JOURNAL_PY
+# (journal-close-failure fixture) still spawns as a real child too.
+import work_journal as _journal
+import lease_conflict_autoflow as _autoflow
+
+# [WHY 2026-10-26] wave19: after wave18 the residual wall is the real
+# `pwsh -File <session stub>` spawn per run_ps call (measured n=77,
+# 70.3s of 74.3s, avg 913ms). The stub still delegates to the real
+# source_edit_session.ps1 — the cost is process startup, not script work.
+# _run_ps below keeps one pwsh host per test and serves each action in a
+# FRESH nested runspace: exit codes surface via $LASTEXITCODE, the info
+# stream (Write-Host markers) merges into success like a real spawn's
+# stdout, and stub-provided function overrides (Get-CimInstance) reset
+# per call exactly as they do per process. Product code untouched.
+_HOST_PS1 = r"""
+$ErrorActionPreference = 'Continue'
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+    $rc = 1; $stdout = ''; $stderr = ''
+    try {
+        $req = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line)) | ConvertFrom-Json
+        $file = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($req.file))
+        [object[]]$argv = @($req.args | ForEach-Object { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($_)) })
+        $named = @{}
+        for ($i = 0; $i -lt $argv.Count; $i++) {
+            $tok = [string]$argv[$i]
+            if ($tok.StartsWith('-')) {
+                $key = $tok.Substring(1)
+                if ($i + 1 -lt $argv.Count -and -not ([string]$argv[$i + 1]).StartsWith('-')) { $named[$key] = [string]$argv[++$i] }
+                else { $named[$key] = $true }
+            }
+        }
+        $ps = [powershell]::Create()
+        try {
+            [void]$ps.AddScript('param($f, [hashtable]$h) $o = & $f @h 3>&1 4>&1 5>&1 6>&1; [pscustomobject]@{ lines = @($o | ForEach-Object { [string]$_ }); code = $LASTEXITCODE }').AddArgument($file).AddArgument($named)
+            $res = @($ps.Invoke())[0]
+            if ($null -ne $res) {
+                $stdout = [string]::Join("`n", @($res.lines))
+                if ($null -ne $res.code) { $rc = [int]$res.code }
+                elseif ($ps.HadErrors) { $rc = 1 } else { $rc = 0 }
+            } elseif ($ps.HadErrors) { $rc = 1 } else { $rc = 0 }
+            if ($ps.Streams.Error.Count -gt 0) {
+                $stderr = [string]::Join("`n", @($ps.Streams.Error | ForEach-Object { [string]$_ }))
+            }
+            if ($ps.InvocationStateInfo.State -eq 'Failed' -and $null -ne $ps.InvocationStateInfo.Reason) { $rc = 1 }
+        } finally { $ps.Dispose() }
+    } catch { $stderr = [string]$_; $rc = 1 }
+    [Console]::Out.WriteLine((@{ rc = $rc; stdout = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($stdout)); stderr = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($stderr)) } | ConvertTo-Json -Compress))
+    [Console]::Out.Flush()
+}
+"""
 
 
 class AgentScopeLeaseTests(unittest.TestCase):
@@ -32,12 +103,196 @@ class AgentScopeLeaseTests(unittest.TestCase):
             encoding="utf-8")
         self.env = {**os.environ, "AWX_SCOPE_SESSION_PS1": str(stub)}
         self.env.pop("PSModulePath", None)
+        # wave19: one pwsh host per test, spawned lazily on the first
+        # session action; same PSModulePath-free child env as run_ps.
+        self._host_ps1 = self.root / "pwsh_session_host.ps1"
+        self._host_ps1.write_text(_HOST_PS1, encoding="utf-8")
+        self._pwsh_host = None
+        self._pwsh_lines = None
+        self.addCleanup(self._stop_pwsh_host)
+
+    def _drain_pwsh(self, proc, lines):
+        for line in proc.stdout:
+            lines.put(line)
+        lines.put(None)
+
+    def _stop_pwsh_host(self):
+        proc = self._pwsh_host
+        self._pwsh_host = None
+        if proc and proc.poll() is None:
+            try:
+                proc.stdin.close()
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+        if proc:
+            for stream in (proc.stdin, proc.stdout):
+                try:
+                    if stream and not stream.closed:
+                        stream.close()
+                except Exception:
+                    pass
+
+    def _run_ps(self, root, action, topic=None, owner=None, manifest=None,
+                fingerprint=None, ttl=None, task_id=None, want_json=False,
+                timeout=75, recovery_lock=None):
+        # In-proc twin of _scope.run_ps: identical session-file/env/argv
+        # contract, but the action runs in a nested runspace inside one
+        # per-test pwsh host instead of a fresh `pwsh -File` process.
+        session = os.environ.get("AWX_SCOPE_SESSION_PS1") or str(_scope.SESSION_PS1)
+        if not Path(session).is_file():
+            raise _scope.ScopeError("source-edit-session-missing")
+        pwsh = (r"C:\Users\nninn\.cache\codex-runtimes\codex-primary-runtime"
+                r"\dependencies\native\powershell\pwsh.exe")
+        cmd = [pwsh, "-NoProfile", "-NonInteractive",
+               "-File", session, "-Action", action, "-Root", str(root)]
+        if topic:
+            cmd += ["-Topic", str(topic)]
+        if owner:
+            cmd += ["-OwnerId", str(owner)]
+        if manifest:
+            cmd += ["-TargetManifest", str(manifest)]
+        if fingerprint:
+            cmd += ["-LeaseFingerprint", str(fingerprint)]
+        if recovery_lock:
+            cmd += ["-RecoveryLockName", str(recovery_lock)]
+        if ttl:
+            cmd += ["-TtlMinutes", str(int(ttl))]
+        if task_id:
+            cmd += ["-TaskId", str(task_id)]
+        if want_json:
+            cmd += ["-Json"]
+        host_env = {key: value for key, value in os.environ.items()
+                    if key.casefold() != "psmodulepath"}
+        if self._pwsh_host is None or self._pwsh_host.poll() is not None:
+            self._pwsh_host = subprocess.Popen(
+                [pwsh, "-NoProfile", "-NonInteractive", "-File",
+                 str(self._host_ps1)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+                errors="replace", env=host_env)
+            self._pwsh_lines = queue.Queue()
+            threading.Thread(target=self._drain_pwsh,
+                             args=(self._pwsh_host, self._pwsh_lines),
+                             daemon=True).start()
+        req = {"file": base64.b64encode(session.encode("utf-8")).decode(),
+               "args": [base64.b64encode(str(a).encode("utf-8")).decode()
+                        for a in cmd[5:]]}
+        line = base64.b64encode(
+            json.dumps(req, ensure_ascii=True).encode("utf-8")).decode()
+        try:
+            self._pwsh_host.stdin.write(line + "\n")
+            self._pwsh_host.stdin.flush()
+            raw = self._pwsh_lines.get(timeout=timeout)
+        except (queue.Empty, BrokenPipeError, OSError):
+            self._stop_pwsh_host()
+            raise _scope.ScopeError("session-timeout")
+        if raw is None:
+            self._stop_pwsh_host()
+            raise _scope.ScopeError("session-timeout")
+        row = json.loads(raw)
+        return SimpleNamespace(
+            returncode=int(row.get("rc", 1)),
+            stdout=base64.b64decode(row.get("stdout") or "").decode(
+                "utf-8", errors="replace"),
+            stderr=base64.b64decode(row.get("stderr") or "").decode(
+                "utf-8", errors="replace"))
+
+    def _invoke_tool(self, invoke, env):
+        # [WHY 2026-10-25] run the tool's argparse entry in this process:
+        # patch.dict(clear=True) emulates the old env= child env (including
+        # the dropped PSModulePath), redirect_* captures stdout/stderr, and
+        # the int return / SystemExit code stands in for the old returncode.
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err), \
+                mock.patch.object(_scope, "run_journal", self._run_journal), \
+                mock.patch.object(_scope, "autoflow_plan", self._autoflow_plan), \
+                mock.patch.object(_scope, "run_ps", self._run_ps):
+            try:
+                rc = invoke()
+            except SystemExit as exc:
+                code = exc.code
+                rc = code if isinstance(code, int) else (0 if code is None else 2)
+        return SimpleNamespace(
+            returncode=rc, stdout=out.getvalue(), stderr=err.getvalue())
+
+    def _run_py_inproc(self, main, argv, takes_argv=True):
+        # Same contract as a subprocess.run child: int returncode plus
+        # captured stdout/stderr; env comes from the caller's patch.dict.
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            try:
+                if takes_argv:
+                    rc = main(list(argv))
+                else:
+                    with mock.patch.object(
+                            sys, "argv", ["child.py", *argv]):
+                        rc = main()
+            except SystemExit as exc:
+                code = exc.code
+                rc = code if isinstance(code, int) else (
+                    0 if code is None else 2)
+        return SimpleNamespace(
+            returncode=rc, stdout=out.getvalue(), stderr=err.getvalue())
+
+    def _run_journal(self, root, *args, timeout=40):
+        # In-proc twin of _scope.run_journal (same argv build). A swapped
+        # JOURNAL_PY (journal_close_failure fixture) still spawns for real.
+        journal_py = Path(_scope.JOURNAL_PY)
+        if not journal_py.is_file():
+            raise _scope.ScopeError("work-journal-missing")
+        argv = [*args, "--root", str(root)]
+        if journal_py.resolve() != (
+                ROOT / "scripts" / "work_journal.py").resolve():
+            return subprocess.run(
+                [sys.executable, "-B", str(journal_py), *argv],
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=timeout)
+        return self._run_py_inproc(_journal.main, argv, takes_argv=False)
+
+    def _autoflow_plan(self, root, goal_paths, task_id=None, execute=False,
+                       mark=True):
+        # In-proc twin of _scope.autoflow_plan: identical argv, JSON-line
+        # parsing and error rows; only the 90s child wall-clock is dropped.
+        autoflow_py = Path(_scope.AUTOFLOW_PY)
+        if not autoflow_py.is_file():
+            return {"status": "unavailable",
+                    "reason": "autoflow-tool-missing"}
+        argv = ["--root", str(root), "plan", "--goal-files", *goal_paths]
+        if task_id:
+            argv += ["--task", task_id]
+        if execute:
+            argv += ["--execute"]
+        if not mark:
+            argv += ["--no-mark"]
+        if autoflow_py.resolve() != (
+                ROOT / "scripts" / "lease_conflict_autoflow.py").resolve():
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-B", str(autoflow_py), *argv],
+                    capture_output=True, text=True, encoding="utf-8",
+                    errors="replace", timeout=90)
+            except (OSError, subprocess.TimeoutExpired):
+                return {"status": "unavailable",
+                        "reason": "autoflow-call-failed"}
+        else:
+            try:
+                proc = self._run_py_inproc(_autoflow.main, argv)
+            except (OSError, _scope.ScopeError):
+                return {"status": "unavailable",
+                        "reason": "autoflow-call-failed"}
+        row = _scope.parse_json_lines(proc.stdout)
+        if not isinstance(row, dict):
+            return {"status": "error", "reason": "autoflow-json-missing",
+                    "exitCode": proc.returncode}
+        return row
 
     def call(self, *args, expect=None, env=None):
-        proc = subprocess.run(
-            [sys.executable, "-B", str(TOOL), "--root", str(self.root), *args],
-            env=env or self.env, capture_output=True, text=True, encoding="utf-8",
-            errors="replace", timeout=120)
+        argv = ["--root", str(self.root), *args]
+        proc = self._invoke_tool(lambda: _scope.main(argv), env or self.env)
         if expect is not None:
             self.assertEqual(proc.returncode, expect,
                              f"{args}: rc={proc.returncode} out={proc.stdout} err={proc.stderr[-400:]}")
@@ -369,17 +624,13 @@ class AgentScopeLeaseTests(unittest.TestCase):
             f"sys.path.insert(0, {str(ROOT / 'scripts')!r})\n"
             f"runpy.run_path({str(ROOT / 'scripts' / 'work_journal.py')!r}, run_name='__main__')\n",
             encoding="utf-8")
-        launcher = (
-            "import sys; from pathlib import Path; "
-            f"sys.path.insert(0, {str(ROOT / 'scripts')!r}); "
-            "import agent_scope_lease as scope; "
-            f"scope.JOURNAL_PY = Path({str(failure_tool)!r}); "
-            "sys.exit(scope.main(sys.argv[1:]))")
-        proc = subprocess.run(
-            [sys.executable, "-B", "-c", launcher, "--root", str(self.root),
-             "done", "--task", claimed["taskId"], "--close-result", "verified"],
-            env=self.env, capture_output=True, text=True, encoding="utf-8",
-            errors="replace", timeout=120)
+        # [WHY 2026-10-25] same JOURNAL_PY swap the old `-c` launcher did, but
+        # in-process; run_journal still spawns failure_tool as a real child.
+        with mock.patch.object(_scope, "JOURNAL_PY", failure_tool):
+            proc = self._invoke_tool(
+                lambda: _scope.main(["--root", str(self.root), "done", "--task",
+                                     claimed["taskId"], "--close-result", "verified"]),
+                self.env)
         self.assertEqual(proc.returncode, 6, proc.stdout + proc.stderr)
         row = json.loads(proc.stdout.strip().splitlines()[-1])
         self.assertTrue(row["released"])
@@ -488,6 +739,21 @@ class AgentScopeLeaseTests(unittest.TestCase):
         self.assertNotIn(b'UnicodeEncodeError', proc.stderr)
         self.assertNotIn(b'UnicodeEncodeError', proc.stdout)
 
+
+
+    def test_reclaim_targets_append_nargs_groups_are_flattened(self):
+        # --targets is action=append + nargs=+ -> list of lists; forwarding to
+        # autoflow must flatten or subprocess.run raises TypeError (exit 6).
+        self.foreign_lease("stale-targets", ["target.txt"])
+        proc, row = self.call("reclaim", "--targets", "target.txt", "other.txt",
+                              "--targets", "sub/dir", "--dry-run")
+        self.assertEqual(proc.returncode, 0,
+                         f"rc={proc.returncode} out={proc.stdout} err={proc.stderr[-400:]}")
+        self.assertEqual(row["action"], "reclaim")
+        self.assertEqual(sorted(row["targets"]),
+                         ["other.txt", "sub/dir", "target.txt"])
+        skipped = {s["topic"]: s["reason"] for s in row["skipped"]}
+        self.assertEqual(skipped.get("stale-targets"), "owner-state-unverifiable")
 
 if __name__ == "__main__":
     unittest.main()

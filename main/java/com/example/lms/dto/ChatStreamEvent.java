@@ -475,8 +475,22 @@ public record ChatStreamEvent(
                 List<PlanStageSnapshot> planStages,
                 AgentWebSearchSnapshot agentWebSearch,
                 ContextUsageSnapshot contextUsage,
-                ExecutionModeSnapshot executionMode
+                ExecutionModeSnapshot executionMode,
+                List<VectorRetrievalSnapshot> vectorRetrievals
         ) {
+                public PipelineSnapshot(String planId, String route, String answerMode,
+                                        Long traceTurnId, Integer webCount, Integer vectorCount,
+                                        Integer finalContextCount, Double citationCoverage,
+                                        Double finalSigmoid, String failureClass, String disabledReason,
+                                        String finalContextCountSource, Boolean planWhenPresent,
+                                        String planWhen, String planWhenPost, Boolean planLateActivation,
+                                        List<PlanStageSnapshot> planStages, AgentWebSearchSnapshot agentWebSearch,
+                                        ContextUsageSnapshot contextUsage, ExecutionModeSnapshot executionMode) {
+                        this(planId, route, answerMode, traceTurnId, webCount, vectorCount,
+                                finalContextCount, citationCoverage, finalSigmoid, failureClass, disabledReason,
+                                finalContextCountSource, planWhenPresent, planWhen, planWhenPost,
+                                planLateActivation, planStages, agentWebSearch, contextUsage, executionMode, null);
+                }
                 public PipelineSnapshot(String planId, String route, String answerMode,
                                         Long traceTurnId, Integer webCount, Integer vectorCount,
                                         Integer finalContextCount, Double citationCoverage,
@@ -542,6 +556,41 @@ public record ChatStreamEvent(
                         planWhen = cleanPlanWhen(planWhen);
                         planWhenPost = cleanPlanWhen(planWhenPost);
                         planStages = planStages == null ? null : List.copyOf(planStages);
+                        vectorRetrievals = vectorRetrievals == null ? null : List.copyOf(vectorRetrievals);
+                }
+        }
+
+        /** Store boundary observations only; request flags and aggregate counts are not receipts. */
+        public record VectorRetrievalSnapshot(String executionId, String outcome, Integer storeAttempts,
+                                              Integer storeResponses, Integer rawMatchCount, Integer keptCount,
+                                              Boolean bindingVerified) {
+                public VectorRetrievalSnapshot(String executionId, String outcome, Integer storeAttempts,
+                                               Integer storeResponses, Integer rawMatchCount, Integer keptCount) {
+                        this(executionId, outcome, storeAttempts, storeResponses, rawMatchCount, keptCount, false);
+                }
+                public VectorRetrievalSnapshot {
+                        bindingVerified = Boolean.TRUE.equals(bindingVerified);
+                        boolean identity = executionId != null && executionId.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
+                        if (!identity) executionId = null;
+                        outcome = java.util.Set.of("OK", "ZERO", "FILTER_ZERO", "ERROR", "NOT_RUN", "UNKNOWN")
+                                .contains(outcome == null ? "" : outcome) ? outcome : "UNKNOWN";
+                        boolean counts = storeAttempts != null && storeResponses != null
+                                && storeAttempts >= 0 && storeAttempts <= 1000000
+                                && storeResponses >= 0 && storeResponses <= storeAttempts;
+                        boolean results = rawMatchCount != null && keptCount != null && rawMatchCount >= 0
+                                && rawMatchCount <= 1000000 && keptCount >= 0 && keptCount <= rawMatchCount;
+                        if (!identity || !counts || !bindingVerified
+                                || (java.util.Set.of("OK", "ZERO", "FILTER_ZERO").contains(outcome)
+                                    && (!results || storeResponses == 0 || !storeResponses.equals(storeAttempts)))
+                                || ("OK".equals(outcome) && keptCount <= 0)
+                                || ("ZERO".equals(outcome) && (rawMatchCount != 0 || keptCount != 0))
+                                || ("FILTER_ZERO".equals(outcome) && (rawMatchCount <= 0 || keptCount != 0))
+                                || ("NOT_RUN".equals(outcome) && storeAttempts != 0)
+                                || ("ERROR".equals(outcome) && (storeAttempts == 0 || storeResponses != 0))) outcome = "UNKNOWN";
+                        if (!counts) { storeAttempts = null; storeResponses = null; }
+                        if (!java.util.Set.of("OK", "ZERO", "FILTER_ZERO").contains(outcome)) {
+                                rawMatchCount = null; keptCount = null;
+                        }
                 }
         }
 

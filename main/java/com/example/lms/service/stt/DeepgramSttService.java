@@ -117,7 +117,7 @@ public class DeepgramSttService {
                                             : Mono.error(failure("finish_unconfirmed"))));
                     return Mono.when(send, receive);
                 }).onErrorMap(this::sanitize).subscribe(ignored -> { }, sink::error, () -> {
-                    if(apiFailureRecorder!=null)try{apiFailureRecorder.recordSuccess("deepgram","nova-3");}catch(RuntimeException ignored){}
+                    if(apiFailureRecorder!=null)try{apiFailureRecorder.recordSuccess("deepgram","nova-3");}catch(RuntimeException ignored){System.getLogger(DeepgramSttService.class.getName()).log(System.Logger.Level.DEBUG,"deepgram success record failed",ignored);}
                     sink.complete();
                 });
                 sink.onDispose(subscription);

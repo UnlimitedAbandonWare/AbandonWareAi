@@ -351,6 +351,7 @@ public class UpstashVectorStoreAdapter implements EmbeddingStore<TextSegment> {
                     .block();
 
             if (resp == null || resp.isBlank()) {
+                com.example.lms.vector.FederatedEmbeddingStore.markSearchFailure(request);
                 return new EmbeddingSearchResult<>(List.of());
             }
 
@@ -361,6 +362,7 @@ public class UpstashVectorStoreAdapter implements EmbeddingStore<TextSegment> {
                 resultArr = mapper.readTree(resp).path("matches");
             }
             if (!resultArr.isArray()) {
+                com.example.lms.vector.FederatedEmbeddingStore.markSearchFailure(request);
                 return new EmbeddingSearchResult<>(List.of());
             }
 
@@ -392,6 +394,7 @@ public class UpstashVectorStoreAdapter implements EmbeddingStore<TextSegment> {
             return new EmbeddingSearchResult<>(out);
 
         } catch (Exception e) {
+            com.example.lms.vector.FederatedEmbeddingStore.markSearchFailure(request);
             log.warn("Upstash query failed errorHash={} errorLength={}",
                     SafeRedactor.hashValue(messageOf(e)), messageLength(e));
             return new EmbeddingSearchResult<>(List.of());

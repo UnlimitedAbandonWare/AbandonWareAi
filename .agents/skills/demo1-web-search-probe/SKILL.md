@@ -1,6 +1,6 @@
 ---
 name: demo1-web-search-probe
-description: "코딩 중 모르는 에러 발생 시 기술 지문 정제 및 4대 특수 탐침 플레이트(공식 문서·GitHub 이슈·재현 코드·교차 검증)를 통해 Exa/웹서치 해결력을 극대화하고 3KB 이하 골든 컨텍스트를 합성하는 스킬"
+description: "모르는 에러 시 4대 탐침(공식·이슈·재현·교차)으로 웹서치 해결력 극대화. 웹검색 탐침"
 ---
 
 # Demo1 Web Search Probe

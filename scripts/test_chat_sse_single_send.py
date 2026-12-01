@@ -10,6 +10,9 @@ import json
 import os
 import sys
 import unittest
+from unittest.mock import patch
+from contextlib import redirect_stdout
+from io import StringIO
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import chat_sse_single_send as s
@@ -137,6 +140,77 @@ class ExtractStreamTest(unittest.TestCase):
 
     def test_request_hash_is_12hex(self):
         self.assertRegex(s.sha12("devin-gemini-1"), r"^[0-9a-f]{12}$")
+
+
+class ReceiptTimingTest(unittest.TestCase):
+    class Response:
+        status = 200
+
+        def __init__(self, chunks):
+            self.chunks = list(chunks)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read1(self, size):
+            return self.chunks.pop(0) if self.chunks else b""
+
+        def read(self, size):
+            # Buffered read(size) may wait until EOF on small SSE streams.
+            data = b"".join(self.chunks)
+            self.chunks.clear()
+            return data
+
+    def send_chunks(self, chunks, times):
+        timing = {}
+        with patch.object(s.urllib.request, "urlopen", return_value=self.Response(chunks)) as opened, \
+                patch.object(s.time, "monotonic", side_effect=times):
+            result = s.send_once("http://fixture.invalid", "synthetic", "fixture-model",
+                                 "strict", 16, 3.0, timing=timing)
+        self.assertEqual(opened.call_count, 1)
+        self.assertEqual(len(result), 4)  # Preserve existing caller contract.
+        return result, timing
+
+    def test_first_body_before_eof_ignores_control_and_partial_event(self):
+        chunks = [
+            b'event: status\ndata: {"type":"status","data":"working"}\n\n',
+            b'event: token\ndata: {"type":"token","data":"hel',
+            b'lo"}\n\n',
+            b'event: final\ndata: {"type":"final","data":"hello"}\n\n',
+        ]
+        result, timing = self.send_chunks(chunks, [10, 10.01, 10.05, 10.2, 10.8, 10.9])
+        self.assertAlmostEqual(timing["firstBodyMs"], 200.0)
+        self.assertAlmostEqual(result[3], 900.0)
+        self.assertLess(timing["firstBodyMs"], result[3])
+        self.assertEqual(s.extract_stream(result[1])["bodyChars"], 5)
+
+    def test_final_only_body_and_split_utf8_are_measured(self):
+        data = 'event: final\ndata: {"type":"final","data":"가"}\n\n'.encode("utf-8")
+        cut = data.index("가".encode("utf-8")) + 1
+        _, timing = self.send_chunks([data[:cut], data[cut:]], [10, 10.1, 10.4, 10.5])
+        self.assertAlmostEqual(timing["firstBodyMs"], 400.0)
+
+    def test_control_blank_and_error_do_not_invent_first_body(self):
+        chunks = [
+            b'event: heartbeat\ndata: {"type":"heartbeat","data":"alive"}\n\n',
+            b'event: token\ndata: {"type":"token","data":"   "}\n\n',
+            b'event: error\ndata: {"type":"error","data":"backend_timeout"}\n\n',
+        ]
+        _, timing = self.send_chunks(chunks, [10, 10.1, 10.2, 10.3, 10.4])
+        self.assertIsNone(timing["firstBodyMs"])
+
+    def test_cli_exports_receipt_timing_while_offline_remains_unknown(self):
+        chunks = [b'event: token\ndata: {"type":"token","data":"hello"}\n\n']
+        stdout = StringIO()
+        with patch.object(s.urllib.request, "urlopen", return_value=self.Response(chunks)), \
+                patch.object(s.time, "monotonic", side_effect=[10, 10.2, 10.5]), \
+                redirect_stdout(stdout):
+            self.assertEqual(s.main(["--message", "synthetic", "--base", "http://fixture.invalid"]), 0)
+        self.assertAlmostEqual(json.loads(stdout.getvalue())["firstBodyMs"], 200.0)
+        self.assertIsNone(s.extract_stream(FIXTURE_OK)["firstBodyMs"])
 
 
 if __name__ == "__main__":

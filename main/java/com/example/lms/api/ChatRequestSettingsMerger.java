@@ -51,7 +51,7 @@ public final class ChatRequestSettingsMerger {
         ChatRequestDto normalized = ui.toBuilder().model((String) valid.get("model"))
                 .modelSelectionMode((String) valid.get("modelSelectionMode"))
                 .executionMode(com.example.lms.domain.enums.ExecutionMode.valueOf((String) valid.get("executionMode")))
-                .strictModelSelection("strict".equals(valid.get("modelSelectionMode")))
+                .strictModelSelection("strict".equals(valid.get("modelSelectionMode")) || "oauth_api".equals(valid.get("modelSelectionMode")))
                 .temperature(((Number) valid.get("temperature")).doubleValue())
                 .topP(((Number) valid.get("topP")).doubleValue())
                 .frequencyPenalty(((Number) valid.get("frequencyPenalty")).doubleValue())
@@ -82,6 +82,8 @@ public final class ChatRequestSettingsMerger {
             boolean logicalAuto = java.util.Set.of("llmrouter.auto", "auto").contains(model);
             String mode = tier.containsKey("modelSelectionMode") ? String.valueOf(tier.get("modelSelectionMode"))
                     : logicalAuto ? "auto" : "preferred";
+            if ("oauth_api".equals(mode) && !com.example.lms.llm.ChatGptOAuthRegistration.isRoute(model))
+                throw new IllegalArgumentException("oauth_api_requires_oauth_model");
             if (logicalAuto && "strict".equals(mode)) throw new IllegalArgumentException("strict_requires_concrete_model");
             if ("auto".equals(mode)) values.put("model", "llmrouter.auto");
             values.put("modelSelectionMode", mode);

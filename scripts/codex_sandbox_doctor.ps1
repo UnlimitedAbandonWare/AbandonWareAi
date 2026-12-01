@@ -9,7 +9,7 @@
 #           excludes write-data, the open succeeds, and WRITE_DAC (the real ACL update) still works.
 #           Deny only on files, never dirs: zip-style runtime updates delete+create, not in-place.
 #
-# Usage   : powershell -NoProfile -ExecutionPolicy Bypass -File scripts\codex_sandbox_doctor.ps1 -Action Check
+# Usage   : powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File scripts\codex_sandbox_doctor.ps1 -Action Check
 #           -Action Heal [-DryRun] [-WithBrief]  -Action InstallSchedule  -Action UninstallSchedule
 #           -BriefRead -Check | -BriefRead -Heal [-DryRun] | -BriefRead -Revoke
 #           -BriefRead -Install | -BriefRead -Uninstall
@@ -44,6 +44,12 @@ param(
   [string]$BriefPrefix = 'PASTE_',
   [string[]]$BriefExt  = @('.txt','.md'),
   [string]$BriefGroup  = 'CodexSandboxUsers',
+  [ValidateRange(0,86400)] [int]$TimeoutSec = 240,
+  [int]$BackupKeep = 12,
+  [switch]$PruneBackups,
+  [switch]$TimeoutMark,
+  [int]$TimeoutForPid = 0,
+  [string]$TimeoutOf = '',
   [string]$AppVersion  = '',
   [ValidateRange(1024,104857600)] [long]$MaxActiveBytes = 1000000,
   [ValidateRange(2,100)] [int]$MaxFiles = 5,
@@ -184,10 +190,10 @@ function Write-DoctorLog([System.Collections.IDictionary]$Entry) {
       $value = [string]$Entry[$key]
       if ($value -in @('Check','Heal','InstallSchedule','UninstallSchedule','BriefCheck','BriefHeal','BriefRevoke','BriefInstall','BriefUninstall','ok','error','registered','exists-skip','DRIFT','OK','failed','success','none','healed','dry-run')) { $safe[$key] = $value }
     }
-    foreach ($key in @('errorsToday','runtimeBins','execCovered','denyMissing','knownBenign','knownFixedOs32','newErrors','setupErrors','latestLogBytes','totalLogBytes7d','pasteTotal','covered','missing','leaks','denied','leakFile','missingExplicit','nonTargetInheritedRx','denyApplied','removed','tasks')) {
+    foreach ($key in @('errorsToday','runtimeBins','execCovered','denyMissing','knownBenign','knownFixedOs32','newErrors','setupErrors','latestLogBytes','totalLogBytes7d','pasteTotal','covered','missing','leaks','denied','leakFile','missingExplicit','nonTargetInheritedRx','denyApplied','removed','tasks','timeoutSec','timeoutPid','leaksExplicit','leaksInheritedOnly')) {
       if ($Entry.Contains($key) -and $Entry[$key] -is [ValueType] -and $Entry[$key] -isnot [bool]) { $safe[$key] = [long]$Entry[$key] }
     }
-    $safe.reasonCode = if ($Entry.Contains('error')) { 'doctor-action-error' } elseif ($Entry['verdict'] -eq 'DRIFT') { 'doctor-drift' } else { 'doctor-observation' }
+    $safe.reasonCode = if ($Entry.Contains('reasonCode')) { [string]$Entry['reasonCode'] } elseif ($Entry.Contains('error')) { 'doctor-action-error' } elseif ($Entry['verdict'] -eq 'DRIFT') { 'doctor-drift' } else { 'doctor-observation' }
     $safe.evictedRows = [long]$state.evictedRows; $safe.evictedBytes = [long]$state.evictedBytes
     $safe.hash = Get-DoctorLogDigest ($safe | ConvertTo-Json -Compress)
     $line = ($safe | ConvertTo-Json -Compress) + "`n"
@@ -405,6 +411,7 @@ function Invoke-Heal {
   Write-DoctorLog $out
   $out | ConvertTo-Json -Compress
   if ($ur.pending) { $ur.text }
+  Invoke-AclBackupRetention
   if ($WithBrief) { Invoke-BriefHeal }  # exits with brief-heal status
   exit 0
 }
@@ -421,7 +428,7 @@ function Invoke-InstallSchedule {
   # '<TaskName>-Logon' sibling for the logon trigger. Existing names are never overwritten.
   # keep /tr <= 261 chars (schtasks limit): defaults resolve all paths from the script location
   $self = (Resolve-Path -LiteralPath $PSCommandPath).Path
-  $arg = 'powershell -NoProfile -ExecutionPolicy Bypass -File \"' + $self + '\" -Action Heal -WithBrief'
+  $arg = 'powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"' + $self + '\" -Action Heal -WithBrief'
   $made = @()
   if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
     # converge the existing task: attach -WithBrief so one schedule covers both heals
@@ -449,13 +456,13 @@ function Invoke-InstallSchedule {
       $cmdPath = Join-Path ([Environment]::GetFolderPath('Startup')) "$TaskName.cmd"
       if (Test-Path -LiteralPath $cmdPath) {
         if ((Get-Content -LiteralPath $cmdPath -Raw) -notmatch '-WithBrief') {
-          $cmd = "@echo off`r`npowershell -NoProfile -ExecutionPolicy Bypass -File `"$self`" -Action Heal -WithBrief`r`n"
+          $cmd = "@echo off`r`npowershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$self`" -Action Heal -WithBrief`r`n"
           [IO.File]::WriteAllText($cmdPath, $cmd, [Text.Encoding]::ASCII)
           $made += "$cmdPath(+WithBrief)"; "UPDATED: $cmdPath (attached -WithBrief)"
         } else { "EXISTS: $cmdPath" }
       }
       else {
-        $cmd = "@echo off`r`npowershell -NoProfile -ExecutionPolicy Bypass -File `"$self`" -Action Heal -WithBrief`r`n"
+        $cmd = "@echo off`r`npowershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$self`" -Action Heal -WithBrief`r`n"
         [IO.File]::WriteAllText($cmdPath, $cmd, [Text.Encoding]::ASCII)
         $made += $cmdPath; "REGISTERED: $cmdPath (startup .cmd fallback)"
       }
@@ -482,6 +489,20 @@ function Invoke-UninstallSchedule {
   exit 0
 }
 
+function Invoke-AclBackupRetention {
+  # Keep newest $BackupKeep of acl-briefdir-backup-*/acl-backup-* in $StateDir.
+  # Always prints a plan line; deletion happens only under -PruneBackups.
+  if ($BackupKeep -lt 1 -or -not (Test-Path -LiteralPath $StateDir)) { return }
+  $drop = @()
+  foreach ($pat in @('acl-briefdir-backup-*.txt','acl-backup-*.txt')) {
+    $files = @(Get-ChildItem -LiteralPath $StateDir -Filter $pat -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+    if ($files.Count -gt $BackupKeep) { $drop += @($files | Select-Object -Skip $BackupKeep) }
+  }
+  $bytes = [int64]0; if ($drop.Count) { $bytes = [int64](($drop | Measure-Object Length -Sum).Sum) }
+  if ($PruneBackups) { foreach ($f in $drop) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue } }
+  "PRUNE_PLAN keep=$BackupKeep delete=$($drop.Count) bytes=$bytes mode=$(if($PruneBackups){'pruned'}else{'dry-run'})"
+}
+
 # --- BriefRead: explicit (R) grant of $BriefDir\PASTE_*.txt|.md to the sandbox group ---
 
 function Test-BriefTarget([System.IO.FileSystemInfo]$F) {
@@ -504,7 +525,8 @@ function Get-BriefAceInfo([string]$Path) {
 }
 
 function Get-BriefScan {
-  $targets = @(); $missing = @(); $denied = @(); $covered = 0; $leaks = @(); $inheritedRx = 0
+  $targets = @(); $missing = @(); $denied = @(); $covered = 0; $leaks = @()
+  $leaksExplicit = @(); $leaksInherited = @(); $inheritedRx = 0
   foreach ($f in @(Get-ChildItem -LiteralPath $BriefDir -File -ErrorAction SilentlyContinue)) {
     $i = Get-BriefAceInfo $f.FullName
     if (Test-BriefTarget $f) {
@@ -512,13 +534,15 @@ function Get-BriefScan {
       if ($i.Deny) { $denied += $f.FullName }
       if ($i.ExplicitRead) { $covered++ } else { $missing += $f.FullName }   # MISSING_EXPLICIT
     } else {
-      if ($i.ExplicitAny -or $i.InheritedAny) { $leaks += $f.FullName }       # LEAK_FILE: any group ACE
+      if ($i.ExplicitAny) { $leaks += $f.FullName; $leaksExplicit += $f.FullName }        # LEAK_FILE (fixable)
+      elseif ($i.InheritedAny) { $leaks += $f.FullName; $leaksInherited += $f.FullName }  # LEAK_FILE (inherited-only: clears via folder fix, cannot heal per-file)
       elseif ($i.InheritedRead) { $inheritedRx++ }
     }
   }
   $dirInfo = Get-BriefAceInfo $BriefDir
   [ordered]@{ targets=$targets; missing=$missing; denied=$denied; covered=$covered;
-              leaks=$leaks; nonTargetInheritedRx=$inheritedRx;
+              leaks=$leaks; leaksExplicit=$leaksExplicit; leaksInheritedOnly=$leaksInherited;
+              nonTargetInheritedRx=$inheritedRx;
               dirExplicit=$dirInfo.ExplicitAny; dirLeak=($dirInfo.ExplicitAny -or $dirInfo.InheritedAny) }
 }
 
@@ -527,6 +551,7 @@ function Invoke-BriefCheck {
   $drift = $s.dirLeak -or ($s.leaks.Count -gt 0) -or ($s.missing.Count -gt 0) -or ($s.denied.Count -gt 0)
   $out = [ordered]@{ action='BriefCheck'; dir=$BriefDir; pasteTotal=$s.targets.Count;
     covered=$s.covered; missing=$s.missing.Count; leaks=$s.leaks.Count; denied=$s.denied.Count;
+    leaksExplicit=$s.leaksExplicit.Count; leaksInheritedOnly=$s.leaksInheritedOnly.Count;
     leakFolder=[bool]$s.dirLeak; leakFile=$s.leaks.Count; missingExplicit=$s.missing.Count;
     nonTargetInheritedRx=$s.nonTargetInheritedRx; dirAceExplicit=$s.dirExplicit;
     verdict=($(if($drift){'DRIFT'}else{'OK'})) }
@@ -542,7 +567,10 @@ function Invoke-BriefCheck {
 function Invoke-BriefHeal {
   $s = Get-BriefScan
   $applied = 0; $failed = @(); $leaksRemoved = 0; $backup = ''; $dirRemoved = $false
-  if ((-not $DryRun) -and ($s.dirLeak -or $s.leaks.Count -gt 0)) {
+  # Backup only when there is explicit work to do; inherited-only leaks are not
+  # fixable per-file, so a converged run must not keep stacking /T backups.
+  $fixable = $s.dirExplicit -or ($s.leaksExplicit.Count -gt 0)
+  if ((-not $DryRun) -and $fixable) {
     if (-not (Test-Path -LiteralPath $StateDir)) { New-Item -ItemType Directory -Force -Path $StateDir | Out-Null }
     $backup = Join-Path $StateDir ("acl-briefdir-backup-" + (Get-Date -Format 'yyyyMMdd-HHmmss') + ".txt")
     icacls $BriefDir /save $backup /T /C | Out-Null
@@ -555,7 +583,7 @@ function Invoke-BriefHeal {
       if ($LASTEXITCODE -eq 0) { $dirRemoved = $true } else { $failed += $BriefDir }
     }
   }
-  foreach ($p in $s.leaks) {
+  foreach ($p in $s.leaksExplicit) {
     $i = Get-BriefAceInfo $p
     if (-not $i.ExplicitAny) { continue }   # inherited-only entries clear via folder fix
     if ($DryRun) { $leaksRemoved++; continue }
@@ -569,9 +597,11 @@ function Invoke-BriefHeal {
   }
   $out = [ordered]@{ action='BriefHeal'; dryRun=[bool]$DryRun; dir=$BriefDir;
     pasteTotal=$s.targets.Count; granted=$applied; failed=$failed.Count; leaks=$s.leaks.Count;
+    leaksExplicit=$s.leaksExplicit.Count; leaksInheritedOnly=$s.leaksInheritedOnly.Count;
     dirLeakRemoved=$dirRemoved; leaksRemoved=$leaksRemoved; backup=$backup }
   Write-DoctorLog $out
   $out | ConvertTo-Json -Compress
+  Invoke-AclBackupRetention
   if ($failed.Count -gt 0) { "FAILED:"; $failed | Select-Object -First 10; exit 2 }
   exit 0
 }
@@ -603,7 +633,7 @@ function Invoke-BriefRevoke {
 
 function Invoke-BriefInstall {
   $self = (Resolve-Path -LiteralPath $PSCommandPath).Path
-  $arg = 'powershell -NoProfile -ExecutionPolicy Bypass -File \"' + $self + '\" -BriefRead -Heal'
+  $arg = 'powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"' + $self + '\" -BriefRead -Heal'
   $made = @()
   if (Get-ScheduledTask -TaskName $BriefTaskName -ErrorAction SilentlyContinue) {
     "EXISTS: $BriefTaskName"
@@ -621,7 +651,7 @@ function Invoke-BriefInstall {
       $cmdPath = Join-Path ([Environment]::GetFolderPath('Startup')) "$BriefTaskName.cmd"
       if (Test-Path -LiteralPath $cmdPath) { "EXISTS: $cmdPath" }
       else {
-        $cmd = "@echo off`r`npowershell -NoProfile -ExecutionPolicy Bypass -File `"$self`" -BriefRead -Heal`r`n"
+        $cmd = "@echo off`r`npowershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$self`" -BriefRead -Heal`r`n"
         [IO.File]::WriteAllText($cmdPath, $cmd, [Text.Encoding]::ASCII)
         $made += $cmdPath; "REGISTERED: $cmdPath (startup .cmd fallback)"
       }
@@ -656,6 +686,25 @@ elseif ($Install)   { $bm = 'Install' }
 elseif ($Uninstall) { $bm = 'Uninstall' }
 elseif ($BriefMode) { $bm = $BriefMode }
 elseif ($BriefArgs -and $BriefArgs[0] -match '^(Check|Heal|Revoke|Install|Uninstall)$') { $bm = $Matches[1] }
+if ($TimeoutMark) {
+  # Internal: invoked by the detached watchdog child of a timed-out run to
+  # append the chained timeout record before the watchdog kills the parent.
+  $act = if ($TimeoutOf -in @('Check','Heal','InstallSchedule','UninstallSchedule','BriefCheck','BriefHeal','BriefRevoke','BriefInstall','BriefUninstall')) { $TimeoutOf } else { 'Heal' }
+  try { Write-DoctorLog @{ action=$act; reasonCode='doctor-timeout'; timeoutSec=[long]$TimeoutSec; timeoutPid=[long]$TimeoutForPid } } catch {}
+  exit 5
+}
+if ($TimeoutSec -gt 0 -and $PSCommandPath) {
+  # Watchdog: a run blocked on ACL/metadata I/O must not pin the scheduled
+  # task. Detached child sleeps $TimeoutSec, then marks the log and kills us.
+  try {
+    $selfW = (Resolve-Path -LiteralPath $PSCommandPath).Path
+    $ctx = if ($BriefRead -or $bm) { 'Brief' + $(if ($bm) { $bm } else { 'Check' }) } else { $Action }
+    $born = (Get-Process -Id $PID).StartTime.ToString('o')   # guard: only kill if same boot-time (PID reuse)
+    $wd = "Start-Sleep -Seconds $TimeoutSec; `$pr = Get-Process -Id $PID -ErrorAction SilentlyContinue; if (`$pr -and `$pr.StartTime.ToString('o') -eq '$born') { & '$selfW' -TimeoutMark -TimeoutOf '$ctx' -TimeoutForPid $PID -StateDir '$StateDir' -TimeoutSec $TimeoutSec; Stop-Process -Id $PID -Force }"
+    Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-Command',$wd) -WindowStyle Hidden
+  } catch {}
+}
+if ($env:AWX_DOCTOR_TEST_HANG_SEC) { Start-Sleep -Seconds ([int]$env:AWX_DOCTOR_TEST_HANG_SEC) }   # regression-test hook only
 if ($BriefRead -or $bm) {
   if (-not $BriefRead -and $bm) { "ERROR: -$bm requires -BriefRead"; exit 1 }
   if (-not $bm) { $bm = 'Check' }

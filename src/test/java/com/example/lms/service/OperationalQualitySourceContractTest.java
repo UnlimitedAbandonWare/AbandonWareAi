@@ -200,7 +200,7 @@ class OperationalQualitySourceContractTest {
                 Path.of("main/java/com/example/lms/api/ChatApiController.java"),
                 StandardCharsets.UTF_8);
 
-        int streamSearchMode = source.indexOf("final boolean allowWeb = shouldUseWebForSearchMode");
+        int streamSearchMode = source.indexOf("final boolean allowWeb = !__localSocialReply");
         int streamMark = source.indexOf(
                 "markCheapSearchMode(gctx, effectiveSearchMode, \"stream.preSearch\")", streamSearchMode);
         int streamSearch = source.indexOf(
@@ -212,7 +212,7 @@ class OperationalQualitySourceContractTest {
         assertTrue(source.contains("case FORCE_LIGHT, FORCE_DEEP -> true;"),
                 "explicit search modes should bypass the AUTO search heuristic");
 
-        int syncSearchMode = source.indexOf("boolean performSearch = shouldUseWebForSearchMode", streamSearch + 1);
+        int syncSearchMode = source.indexOf("boolean performSearch = !__localSocialReply", streamSearch + 1);
         int syncMark = source.indexOf(
                 "markCheapSearchMode(__preSearchCtx, effectiveSearchMode, \"sync.preSearch\")", syncSearchMode);
         int syncSearch = source.indexOf(

@@ -1,6 +1,7 @@
 ---
 name: demo1-retrieval-sparse-facts
-description: "Use when sparse retrieval, BM25, or Pinecone hybrid is discussed. Read the SSOT, then run the facts guard before any change."
+description: "Use for sparse retrieval/BM25/Pinecone hybrid questions · 스파스 검색"
+# Use for sparse retrieval/BM25/Pinecone hybrid questions.
 ---
 
 # Retrieval sparse facts

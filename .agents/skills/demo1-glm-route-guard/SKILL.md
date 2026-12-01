@@ -1,6 +1,7 @@
 ---
 name: demo1-glm-route-guard
-description: Use when Codex wants GLM assist (glm_worker, glm-offload, GLM rebuttal/review) — native glm_worker spawn fails with HTTP 400 under the ChatGPT login; run the route preflight and use the glm_agent MCP lane or mark GLM=SESSION_UNAVAILABLE
+description: "Use when Codex wants GLM assist (glm_worker, GLM rebuttal/review) · GLM 어시스트"
+# Use when Codex wants GLM assist (glm_worker, GLM rebuttal/review).
 ---
 
 # Demo1 GLM Route Guard

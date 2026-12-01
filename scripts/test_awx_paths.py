@@ -6,11 +6,45 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from contextlib import redirect_stderr
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import awx_paths
+
+
+class MissingRegistryBootstrapTest(unittest.TestCase):
+    def test_root_without_registry(self):
+        with mock.patch.object(awx_paths, "load_registry", side_effect=FileNotFoundError), \
+                mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(awx_paths.resolve("repo.root"), awx_paths.ROOT)
+
+    def test_root_override_without_registry(self):
+        with mock.patch.object(awx_paths, "load_registry", side_effect=FileNotFoundError), \
+                mock.patch.dict(os.environ, {"AWX_ROOT": "C:/fixture-root"}, clear=True):
+            self.assertEqual(awx_paths.resolve("repo.root"), Path("C:/fixture-root"))
+
+    def test_git_path_fallback_without_registry(self):
+        with mock.patch.object(awx_paths, "load_registry", side_effect=FileNotFoundError), \
+                mock.patch.object(awx_paths.shutil, "which", return_value="C:/fixture/git.exe"):
+            self.assertEqual(awx_paths.resolve("git.exe"), Path("C:/fixture/git.exe"))
+
+    def test_missing_git_and_other_keys_still_fail(self):
+        with mock.patch.object(awx_paths, "load_registry", side_effect=FileNotFoundError), \
+                mock.patch.object(awx_paths.shutil, "which", return_value=None):
+            for key in ("git.exe", "lease.locks"):
+                with self.subTest(key=key), self.assertRaises(FileNotFoundError):
+                    awx_paths.resolve(key)
+
+    def test_unreadable_registry_is_not_bypassed(self):
+        with mock.patch.object(awx_paths, "load_registry", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                awx_paths.resolve("git.exe")
+
+    def test_explicit_missing_entry_still_fails(self):
+        with self.assertRaises(KeyError):
+            awx_paths.resolve("git.exe", registry={})
 
 
 class RegistryLoadTest(unittest.TestCase):

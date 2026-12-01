@@ -1486,11 +1486,43 @@ final class ChatHarmonyTracePostprocessor {
         return sentenceSegments(text).size();
     }
 
+    // [WHY 2026-10-25] N-sentence output caps (Astra/Ollama post-shaping) truncate at the
+    // first N real sentence boundaries. Dots inside domain names (python.org,
+    // docs.python.org), URLs, decimals (3.14) and abbreviations (e.g., i.e., etc., vs., Dr.,
+    // U.S.) are intra-token punctuation, never sentence ends: counting them as boundaries
+    // would emit broken fragments such as "Official notes are at docs." and silently drop
+    // the source domain, value or qualifier the user asked for. The guards below veto '.'
+    // between digits (decimals) and between ASCII letters/digits (domain/URL label joins),
+    // then keep the abbreviation family non-terminal — e.g./i.e./Mr./Mrs./Ms./Dr./Prof.
+    // unconditionally, the ambiguous group (etc./vs./single-letter dotted tokens like u.s.)
+    // only when a lowercase word follows, so a genuine clause end after them still counts.
     private static boolean isSentenceBoundary(String text, int index) {
         char c = text.charAt(index);
         if (c == '.' && index > 0 && index + 1 < text.length()
                 && Character.isDigit(text.charAt(index - 1)) && Character.isDigit(text.charAt(index + 1))) {
             return false;
+        }
+        if (c == '.') {
+            if (index > 0 && index + 1 < text.length()) {
+                char before = text.charAt(index - 1), after = text.charAt(index + 1);
+                if (before < 128 && after < 128
+                        && Character.isLetterOrDigit(before) && Character.isLetterOrDigit(after)) {
+                    return false;
+                }
+            }
+            int start = index;
+            while (start > 0 && (Character.isLetter(text.charAt(start - 1)) || text.charAt(start - 1) == '.')) {
+                start--;
+            }
+            String token = text.substring(start, index + 1);
+            int following = index + 1;
+            while (following < text.length() && Character.isWhitespace(text.charAt(following))) following++;
+            if (following < text.length()
+                    && (token.matches("(?i)(?:e\\.g\\.|i\\.e\\.|Mr\\.|Mrs\\.|Ms\\.|Dr\\.|Prof\\.)")
+                    || (Character.isLowerCase(text.charAt(following))
+                    && token.matches("(?i)(?:(?:[a-z]\\.){2,}|etc\\.|vs\\.)")))) {
+                return false;
+            }
         }
         return c == '.' || c == '!' || c == '?' || c == '\n'
                 || c == '\u3002' || c == '\uff01' || c == '\uff1f';

@@ -1,5 +1,6 @@
 ---
-trigger: always_on
+trigger: model_decision
+description: Use only for main /chat verification when the directive names no target; never for Meta Display/receiver/lens/settings-screen briefs (GrokBot 2026-10-17 - was always-on, conflicted with the no-public-chat-send rule)
 ---
 
 # demo1-default-target-main-chat

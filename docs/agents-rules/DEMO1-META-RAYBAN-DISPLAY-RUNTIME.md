@@ -7,4 +7,6 @@
   - 스마트안경(Ray-Ban Meta) 실시간 런타임(Cue 힌트 및 Nova Focus 실시간 질의)은 1~2초 내 초저지연 HUD 표시가 필수이므로, 느린 로컬 모델(Ollama) 사용을 전면 금지한다.
   - 실시간 큐 및 포커스 폴백은 항상 초경량·초고속 고효율 API 모델(Gemini Flash-Lite, Groq, Luna 5.6 등)을 최우선으로 배선한다.
   - 기존 로컬 모델 코드(`ConversateLocalCardGenerator.java`)는 삭제하지 않고 보존하여, 오프라인 테스트/픽스처 및 명시적 로컬 전용 격리 모드(`conversate.cue.local-support-enabled=true` opt-in)에서만 재활용한다.
+  - 범위 메모: 위 "최우선" 목록은 렌즈 실시간(cue/focus) 경로 한정. `/chat` 응답 경로는 2026-11-02 사용자 우선순위(ChatGPT OAuth → paid → Gemini; groq first 금지)를 따른다 — 두 규칙의 표면이 다르다(충돌 시 dot 판정).
+- 문서 충돌·다른 기기 값 차단(예: Even G2 640x350/576x288 ≠ MRBD): MRBD 화면 600x600 = T0 (`meta/index.html:5`,`:13`), 등급·범위 규칙 `docs/agents-rules/DEMO1-DOC-TIER.md` (2026-10-18).
 <!-- END DEMO1-META-RAYBAN-DISPLAY-RUNTIME -->

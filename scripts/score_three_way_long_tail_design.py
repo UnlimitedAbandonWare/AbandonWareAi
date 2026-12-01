@@ -29,6 +29,15 @@ _SECRET_VALUE = re.compile(
     re.I,
 )
 _SECRET_KEY = re.compile(r"(?:api[_-]?key|token|secret|authorization|password|credential)", re.I)
+_WHITESPACE_RUN = re.compile(r"\s+")
+
+
+def _secret_value_hit(value: str) -> bool:
+    """Also flag token-shaped secrets split by inserted whitespace."""
+    if _SECRET_VALUE.search(value):
+        return True
+    compact = _WHITESPACE_RUN.sub("", value)
+    return compact != value and _SECRET_VALUE.search(compact) is not None
 
 WEIGHTS = {
     "scopeSeparation": 10,
@@ -125,7 +134,7 @@ def _safe_scan(value: Any) -> int:
         seen += 1
         if depth > _MAX_DEPTH or seen > _MAX_NODES:
             raise GradeDesignInputError("structure-depth-exceeded")
-        if _SECRET_KEY.search(parent_key) or (isinstance(current, str) and _SECRET_VALUE.search(current)):
+        if _SECRET_KEY.search(parent_key) or (isinstance(current, str) and _secret_value_hit(current)):
             raise GradeDesignInputError("secret-like-content")
         if isinstance(current, float) and not math.isfinite(current):
             raise GradeDesignInputError("non-finite-value")

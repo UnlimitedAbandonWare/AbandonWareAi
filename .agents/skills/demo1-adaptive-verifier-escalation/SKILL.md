@@ -1,6 +1,6 @@
 ---
 name: demo1-adaptive-verifier-escalation
-description: Use when a bounded worker stalls, repeats failures, produces no new evidence
+description: "Use when a bounded worker stalls, repeats failures, produces no new evidence · 워커 에스컬레이션"
 ---
 
 # Demo1 Adaptive Verifier Escalation

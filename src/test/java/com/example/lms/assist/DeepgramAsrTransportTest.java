@@ -24,14 +24,17 @@ class DeepgramAsrTransportTest {
         final AtomicInteger bytes=new AtomicInteger();final AtomicReference<Disposable> input=new AtomicReference<>();
         final AtomicBoolean inputCompleted=new AtomicBoolean();
         final DeepgramAsrTransport transport;
+        volatile java.util.function.Consumer<JsonNode> eventObserver=event->{};
+        volatile java.util.function.Consumer<String> failureObserver=reason->{};
+        volatile Runnable audioObserver=()->{};
         Fixture(boolean ready,boolean consume,Duration wall,long limit)throws Exception {
             when(service.isConfigured()).thenReturn(true);
             when(service.transcribePcm16Mono(any(),eq(16000),eq("ko"),any())).thenAnswer(invocation->{
                 Flux<byte[]> audio=invocation.getArgument(0);connected.set(invocation.getArgument(3));
-                return results.asFlux().doOnSubscribe(s->{if(consume)input.set(audio.doOnComplete(()->inputCompleted.set(true)).subscribe(b->bytes.addAndGet(b.length)));if(ready)connected.get().run();})
+                return results.asFlux().doOnSubscribe(s->{if(consume)input.set(audio.doOnComplete(()->inputCompleted.set(true)).subscribe(b->{bytes.addAndGet(b.length);audioObserver.run();}));if(ready)connected.get().run();})
                         .doFinally(s->{cancelled.set(true);if(input.get()!=null)input.get().dispose();});
             });
-            transport=new DeepgramAsrTransport(json,service,events::add,failures::add,wall,limit);
+            transport=new DeepgramAsrTransport(json,service,event->{events.add(event);eventObserver.accept(event);},reason->{failures.add(reason);failureObserver.accept(reason);},wall,limit);
         }
         void send(long seq)throws Exception {transport.send(json.writeValueAsString(Map.of("seq",seq,"pcm",Base64.getEncoder().encodeToString(new byte[640]))));}
         void result(String text,boolean fin,boolean speech,double start,double duration){results.tryEmitNext(new DeepgramSttService.Transcript(text,fin,speech,start,duration));}
@@ -39,6 +42,52 @@ class DeepgramAsrTransportTest {
         public void close(){transport.close();}
     }
     private Fixture fixture()throws Exception{return new Fixture(true,true,Duration.ofSeconds(600),DeepgramAsrTransport.MAX_AUDIO_BYTES);}
+    @Test void callbacksAndFailuresNeverRunWithTheTransportMonitorHeld()throws Exception {
+        var held=new CopyOnWriteArrayList<Boolean>();
+        try(var f=new Fixture(false,true,Duration.ofSeconds(600),DeepgramAsrTransport.MAX_AUDIO_BYTES)){
+            f.eventObserver=event->held.add(Thread.holdsLock(f.transport));
+            f.failureObserver=reason->held.add(Thread.holdsLock(f.transport));
+            f.connected.get().run();f.send(0);f.result("first",true,false,0,1);
+            f.result("tail",true,true,1,1);
+            f.result("x".repeat(8193),false,false,2,1);
+            assertEquals(List.of("ASR_TRANSCRIPT_LIMIT"),f.failures);
+            assertTrue(held.size()>=5,"ready, ack, transcripts and failure were observed");
+            assertTrue(held.stream().noneMatch(Boolean::booleanValue),"external consumers must never inherit the transport monitor");
+            assertFalse(f.transport.alive());assertTrue(f.cancelled.get());
+        }
+    }
+    @Test void blockedTranscriptConsumerCannotBlockCaptureSenderOrClose()throws Exception {
+        var entered=new CountDownLatch(1);var release=new CountDownLatch(1);var capture=new Object();
+        var executor=Executors.newFixedThreadPool(2,r->{var t=new Thread(r,"transport-lock-fixture");t.setDaemon(true);return t;});
+        try(var f=fixture()){
+            f.eventObserver=event->{if("transcript".equals(event.path("type").asText())){
+                entered.countDown();try{assertTrue(release.await(3,TimeUnit.SECONDS));}catch(InterruptedException e){Thread.currentThread().interrupt();throw new AssertionError(e);}
+            }};
+            var callback=executor.submit(()->f.result("confirmed",true,false,0,1));
+            assertTrue(entered.await(1,TimeUnit.SECONDS),"transcript consumer reached the barrier");
+            // The barrier represents a consumer waiting for Capture, while its sender owns Capture.
+            var sender=executor.submit(()->{synchronized(capture){f.send(0);}return null;});
+            try{
+                sender.get(1,TimeUnit.SECONDS);
+                executor.submit(()->f.transport.close()).get(1,TimeUnit.SECONDS);
+                assertFalse(f.transport.alive());assertTrue(f.cancelled.get());assertEquals(640,f.transport.acceptedBytes());
+            }finally{release.countDown();callback.get(2,TimeUnit.SECONDS);sender.get(2,TimeUnit.SECONDS);}
+            assertEquals(1,f.events.stream().filter(e->"transcript".equals(e.path("type").asText())).count());
+            int count=f.events.size();f.result("late",true,true,1,1);f.connected.get().run();
+            assertEquals(count,f.events.size(),"closed streams reject late readiness and transcript events");
+        }finally{release.countDown();executor.shutdownNow();}
+    }
+    @Test void synchronousAudioDeliveryAlsoCallsTranscriptOutsideTheTransportMonitor()throws Exception {
+        try(var f=fixture()){
+            var held=new CopyOnWriteArrayList<Boolean>();
+            f.eventObserver=event->{if("transcript".equals(event.path("type").asText()))held.add(Thread.holdsLock(f.transport));};
+            f.audioObserver=()->f.result("synchronous",false,false,0,1);
+            f.send(0);
+            assertEquals(List.of(false),held,"Sink emission may reenter the result consumer synchronously");
+            assertEquals(640,f.bytes.get());assertEquals(640,f.transport.acceptedBytes());
+            assertTrue(f.failures.isEmpty());
+        }
+    }
     @Test void finishStopsNewAudioAndWaitsForFinalDrainBeforeClosing()throws Exception {
         try(var f=fixture()){
             f.send(0);f.result("confirmed",true,false,0,1);
@@ -84,6 +133,15 @@ class DeepgramAsrTransportTest {
     @Test void accountAndRequestFailuresRetainTerminalReasonsUsedByDisplay()throws Exception {
         var cases=Map.of("http_401","ASR_AUTH_FAILED","http_403","ASR_AUTH_FAILED","http_402","ASR_QUOTA_EXCEEDED",
                 "http_429","ASR_RATE_LIMITED","http_400","ASR_AUDIO_FORMAT_INVALID","provider_error","ASR_PROVIDER_FAILED");
+        for(var item:cases.entrySet())try(var f=fixture()){
+            f.results.tryEmitError(new IllegalStateException("deepgram:"+item.getKey()));
+            assertEquals(List.of(item.getValue()),f.failures);assertFalse(f.transport.alive());
+            verify(f.service,times(1)).transcribePcm16Mono(any(),eq(16000),eq("ko"),any());
+        }
+    }
+    @Test void unmappedHttpFailuresKeepTheirStatusCode()throws Exception {
+        var cases=Map.of("http_425","ASR_HTTP_425","http_503","ASR_HTTP_503","http_408","ASR_HTTP_408",
+                "http_999","ASR_STREAM_FAILED","http_42","ASR_STREAM_FAILED");
         for(var item:cases.entrySet())try(var f=fixture()){
             f.results.tryEmitError(new IllegalStateException("deepgram:"+item.getKey()));
             assertEquals(List.of(item.getValue()),f.failures);assertFalse(f.transport.alive());

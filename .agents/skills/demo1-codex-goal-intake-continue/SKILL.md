@@ -1,6 +1,6 @@
 ---
 name: demo1-codex-goal-intake-continue
-description: Use when Codex or demo-1 session starts from goal-objective.md / attached PASTE so reading is never Done
+description: "Use when Codex or demo-1 session starts from goal-objective.md / attached PASTE so reading is never · goal 읽기"
 ---
 
 # Codex Goal Intake → Continue

@@ -28,6 +28,7 @@ exit: 0 ok / 2 usage / 3 증거 없음 / 4 내부 오류
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -149,6 +150,7 @@ def group_traces(rows):
 
 def find_trace(groups, want: str):
     w = norm_hash(want)
+    matches = []
     for key in groups:
         cand = {key, norm_hash(key)}
         for ts, ev in groups[key]:
@@ -158,8 +160,8 @@ def find_trace(groups, want: str):
                     cand.add(v)
                     cand.add(norm_hash(v))
         if w in cand or want in cand:
-            return key
-    return None
+            matches.append(key)
+    return matches[0] if len(matches) == 1 else None
 
 
 def is_hostlike(s: str) -> bool:
@@ -261,28 +263,52 @@ def summarize(trace, events):
     return d, first_ts
 
 
-def launcher_run_for(ts):
-    root = launcher_root()
-    try:
-        dirs = sorted((p for p in root.iterdir() if p.is_dir()), reverse=True)
-    except OSError:
+def launcher_run_for(events):
+    """Match explicit producer claims to pinned receipt bytes; never infer by time.
+
+    Existing launcher receipts without runtime/source metadata stay unknown.
+    Matching claims are evidence correlation, not proof of live generation.
+    """
+    fields = ("launcherRunId", "runtimeRunId", "sourceSha256", "receiptSha256")
+    claims = set()
+    for _, event in events:
+        data = event.get("data")
+        if not isinstance(data, dict) or "runtimeEvidence" not in data:
+            continue
+        claim = data["runtimeEvidence"]
+        if not isinstance(claim, dict) or any(not isinstance(claim.get(k), str) for k in fields):
+            return None
+        claims.add(tuple(claim[k] for k in fields))
+    if len(claims) != 1:
         return None
-    if ts is None:
-        return dirs[0].name if dirs else None
-    best = None
-    for p in dirs[:8]:
-        m = re.match(r"(\d{8})-(\d{6})", p.name)
-        if not m:
-            continue
-        try:
-            start = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")
-        except ValueError:
-            continue
-        # launcher dir ts is local KST; trace ts is UTC — compare loosely
-        delta = abs((ts.replace(tzinfo=None) - (start - timedelta(hours=9))).total_seconds())
-        if delta < 6 * 3600 and (best is None or delta < best[0]):
-            best = (delta, p.name)
-    return best[1] if best else (dirs[0].name if dirs else None)
+    launcher, runtime, source_sha, receipt_sha = next(iter(claims))
+    if (not re.fullmatch(r"[0-9]{8}-[0-9]{6}-[A-Za-z0-9_-]{1,64}", launcher)
+            or not re.fullmatch(r"awx-chat-runtime-[a-f0-9]{32}", runtime)
+            or not re.fullmatch(r"[a-f0-9]{64}", source_sha)
+            or not re.fullmatch(r"[a-f0-9]{64}", receipt_sha)):
+        return None
+    root = launcher_root()
+    directory = root / launcher
+    path = directory / "result.json"
+    try:
+        # The claim selects one run directory, never an arbitrary file path.
+        for part in (*root.parents, root, directory, path):
+            if part.is_symlink() or getattr(part, "is_junction", lambda: False)():
+                return None
+        with path.open("rb") as handle:
+            raw = handle.read(65_537)
+        if len(raw) > 65_536 or hashlib.sha256(raw).hexdigest() != receipt_sha:
+            return None
+        receipt = json.loads(raw.decode("utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if (not isinstance(receipt, dict)
+            or receipt.get("schemaVersion") != "awx.rag_launcher_result.v1"
+            or receipt.get("runId") != launcher
+            or receipt.get("runtimeRunId") != runtime
+            or receipt.get("sourceSha256") != source_sha):
+        return None
+    return dict(zip(fields, (launcher, runtime, source_sha, receipt_sha)))
 
 
 def build_lines(trace, events, window_hours, total_events, total_traces):
@@ -322,9 +348,13 @@ def build_lines(trace, events, window_hours, total_events, total_traces):
         f"[SOURCES] {src}",
         f"[SUMMARY] {summary}",
     ]
-    run = launcher_run_for(first_ts)
-    if run:
-        lines.append(f"[RUNTIME] launcherRun={run}")
+    run = launcher_run_for(events)
+    lines.append(
+        f"[RUNTIME] launcherRun={run['launcherRunId'] if run else 'UNKNOWN'} "
+        f"runtimeRunId={run['runtimeRunId'] if run else 'UNKNOWN'} "
+        f"sourceSha256={run['sourceSha256'] if run else 'UNKNOWN'} "
+        f"receiptSha256={run['receiptSha256'] if run else 'UNKNOWN'} "
+        f"binding={'MATCHED' if run else 'UNKNOWN'}")
     return lines
 
 
@@ -360,7 +390,7 @@ def main(argv=None) -> int:
     if args.trace or args.request:
         key = find_trace(groups, args.trace or args.request)
         if key is None:
-            print(f"trace not found in window: {args.trace or args.request}", file=sys.stderr)
+            print(f"trace not found or ambiguous in window: {args.trace or args.request}", file=sys.stderr)
             return EXIT_NO_DATA
     else:
         key = max(groups, key=lambda k: groups[k][-1][0])

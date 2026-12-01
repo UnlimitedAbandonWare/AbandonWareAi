@@ -3,6 +3,20 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const fs = require('node:fs');
 const source = fs.readFileSync('main/resources/static/js/chat.js','utf8');
+// Extraction by declaration name: chat.js symbol order is free to change, so
+// the harness must locate each needed function by name instead of by its
+// neighbours. A missing or renamed function throws here, not mid-test.
+const TOP_LEVEL_BOUNDARY=/\n(?:async\s+)?function\s|\n(?:const|let|var|class)\s|\n(?:if|for|while|switch|try|do)\b/;
+function functionSource(name) {
+  const decl=new RegExp('\\n(?:async\\s+)?function\\s+'+name+'\\s*\\(').exec(source);
+  if(!decl) throw new Error('chat.js is missing function '+name+'()');
+  const rest=source.slice(decl.index+1);
+  const next=TOP_LEVEL_BOUNDARY.exec(rest);
+  return (next ? rest.slice(0,next.index) : rest).trimEnd()+'\n';
+}
+function loadFunctions(context,...names) {
+  for(const name of names) vm.runInContext(functionSource(name),context);
+}
 function setup({type='text/event-stream', wire='', wires=null, run=null, abort=false,
   stall=false, fetchStall=false, controlledReads=false, deadline=null}={}) {
   const observed={calls:0,readers:0,cancelled:0,acks:0,rendered:[],heartbeatCleared:0,
@@ -19,6 +33,7 @@ function setup({type='text/event-stream', wire='', wires=null, run=null, abort=f
     nowMs:()=>observed.clock,window:{setInterval:callback=>{observed.tick=callback;return 1;}},
     invalidatePendingSessionSelectionForTranscriptOwnership(){},syncSessionSelectionCapability(){},
     clearActiveStreamHeartbeat(){observed.heartbeatCleared++;},streamClientDeadlineMs:()=>deadline,
+    streamServerBudgetMs:()=>deadline==null?600000:deadline,
     STREAM_STALE_WAIT_MS:60000,
     updateOrchestrationSignalBar(){},markAssistantClientWait(){},setCoreStatus(){},
     cancelActiveStream:async()=>{observed.cancelRequests++;},
@@ -50,7 +65,7 @@ function setup({type='text/event-stream', wire='', wires=null, run=null, abort=f
       let sent=false;
       return {ok:true,status:200,redirected:false,headers:{get:()=>type},
         body:{cancel:async()=>{observed.cancelled++;},getReader:()=>{observed.readers++;return {
-          read:async()=>{if(abort) context.streamController.abort();
+          read:async()=>{if(abort){context.streamCancelRequested=true;context.streamController.abort();}
             if(controlledReads)return new Promise(resolve=>observed.pendingReads.push(resolve));
             if(sent || !responseWire)return stall ? new Promise(()=>{}) : {done:true};
             sent=true;return {done:false,value:new TextEncoder().encode(responseWire)};}
@@ -58,10 +73,10 @@ function setup({type='text/event-stream', wire='', wires=null, run=null, abort=f
       };
     }
   });
-  vm.runInContext(source.slice(source.indexOf('function chatTraceRequestUrl('),source.indexOf('function validateSessionDetail(')),context);
-  vm.runInContext(source.slice(source.indexOf('function filterAssistantReasoningChunk('),source.indexOf('function appendTextWithBreaks(')),context);
-  vm.runInContext(source.slice(source.indexOf('function sseFieldValue('),source.indexOf('function streamClientDeadlineError(')),context);
-  vm.runInContext(source.slice(source.indexOf('async function streamChat('),source.indexOf('function dispatchBrainStateSignal(')),context);
+  loadFunctions(context,'chatTraceRequestUrl');
+  loadFunctions(context,'filterAssistantReasoningChunk');
+  loadFunctions(context,'sseFieldValue','createSseEventParser','decodeSseEvent');
+  loadFunctions(context,'readBoundedFailureBody','normalizeSessionIdValue','streamChat');
   return {context,observed,assistant,send:()=>context.streamChat({model:'synthetic'},'assistant')};
 }
 const event=(name,data)=>'event: '+name+'\ndata: '+JSON.stringify(data)+'\n\n';
@@ -104,22 +119,21 @@ function setupExactRecovery({sessionId=711,runToken='synthetic-run',replaceDurin
     }};
   };
   vm.runInContext('let activeSessionId=null; let activeRunToken=null; let activeRunGeneration=0; let sessionSelectionGeneration=0; let pendingStopBeforeToken=null; const ACTIVE_RUN_STORAGE_KEY="chat.activeRun"; const CURRENT_SESSION_STORAGE_KEY="chat.currentSessionId";',context);
-  vm.runInContext(source.slice(source.indexOf('function normalizeSessionIdValue('),
-    source.indexOf('function restoreCurrentSessionId(')),context);
-  vm.runInContext(source.slice(source.indexOf('function sessionIdFromPayload('),
-    source.indexOf('function stripAssistantReasoningBlocks(')),context);
-  vm.runInContext(source.slice(source.indexOf('function copyHeaders('),
-    source.indexOf('function responseHeader(')),context);
-  vm.runInContext(source.slice(source.indexOf('function renderChatEvent('),
-    source.indexOf('async function requestServerCancel(')),context);
+  loadFunctions(context,'normalizeSessionIdValue','strictBackendSessionId',
+    'invalidatePendingSessionSelectionForTranscriptOwnership','normalizeRunToken',
+    'runTokenFromPayload','rememberActiveRunIdentity','restoreActiveRunIdentity',
+    'clearActiveRunIdentity','activeRunIdentitySnapshot','sameActiveRunIdentity',
+    'clearActiveRunIdentityIfMatch','rememberCurrentSessionId');
+  loadFunctions(context,'sessionIdFromPayload');
+  loadFunctions(context,'copyHeaders','hasHeader','makeRequestId','withChatCorrelationHeaders');
+  loadFunctions(context,'renderChatEvent');
   const productionRender=vm.runInContext('renderChatEvent',context);
   context.__renderTransportEvent=(payload,bubble,type)=>{
     if(type==='session')return productionRender(payload,bubble,type);
     observed.rendered.push({event:type,payload});
   };
   vm.runInContext('renderChatEvent=__renderTransportEvent',context);
-  vm.runInContext(source.slice(source.indexOf('async function recoverExactRunAfterTransportLoss('),
-    source.indexOf('function reconcileRestoredSessionTranscript(')),context);
+  loadFunctions(context,'recoverExactRunAfterTransportLoss');
   return s;
 }
 test('HTTP 200 HTML is cancelled before SSE parsing and never retried',async()=>{
@@ -202,8 +216,7 @@ test('NW client idle and HTTP body budgets use the rendered positive policy or l
   const context=vm.createContext({document:{querySelector:()=>({getAttribute:()=>String(admitted)})},
     STREAM_SERVER_EVIDENCE_BUDGET_MS:120000,STREAM_SERVER_WEB_BUDGET_MS:30000,
     STREAM_SERVER_MODEL_BUDGET_MS:90000});
-  vm.runInContext(source.slice(source.indexOf('function streamClientDeadlineMs('),
-    source.indexOf('function streamServerBudgetHeaders(')),context);
+  loadFunctions(context,'streamClientDeadlineMs','streamServerBudgetMs');
   for(const payload of [{},{useRag:true},{useWebSearch:true},{searchMode:'FORCE_DEEP'}]) {
     assert.equal(context.streamClientDeadlineMs(payload),240000);
     assert.equal(context.streamServerBudgetMs(payload),240000);
@@ -353,6 +366,24 @@ test('live status, blank and reasoning bytes renew liveness but silence still de
   assert.equal(s.observed.heartbeatCleared,1);
 });
 
+test('continuously renewed transport still detaches at the four-budget absolute ceiling',async()=>{
+  const s=setup({controlledReads:true,deadline:1500,run:timeoutRun});
+  const outcome=s.send().then(()=>({ok:true}),error=>({error}));
+  await new Promise(setImmediate);
+  for(const clock of [1000,2000,3000,4000,5000,5999]) {
+    s.observed.clock=clock;
+    s.observed.pendingReads.shift()({done:false,value:new TextEncoder().encode(event('status',{code:'working'}))});
+    await new Promise(setImmediate);
+    s.observed.tick();
+    assert.equal(s.context.streamController.signal.aborted,false);
+  }
+  s.observed.clock=6000;s.observed.tick();
+  assert.equal((await outcome).error.name,'DeadlineError');
+  assertTransportDetached(s);
+  assert.equal(s.observed.cancelRequests,0);
+  assert.equal(s.observed.heartbeatCleared,1);
+});
+
 test('explicit concurrent user Stop posts the exact cancel once after transport detach',async()=>{
   const s=setup({stall:true,deadline:1500,run:timeoutRun});
   const rejected=assert.rejects(s.send(),{name:'DeadlineError'});
@@ -368,11 +399,9 @@ test('explicit concurrent user Stop posts the exact cancel once after transport 
       s.context.streamRenderSuppressed=true;options.controller.abort();
       s.context.clearActiveRunIdentityIfMatch(expected);return true;}
   });
-  vm.runInContext(source.slice(source.indexOf('async function requestServerCancel('),
-    source.indexOf('async function acknowledgeExactRun(')),s.context);
+  loadFunctions(s.context,'requestServerCancel');
   s.context.requestServerCancelWithTimeout=(sid,token)=>s.context.requestServerCancel(sid,token);
-  vm.runInContext(source.slice(source.indexOf('async function cancelActiveStream('),
-    source.indexOf('async function waitForPendingStreamCancel(')),s.context);
+  loadFunctions(s.context,'cancelActiveStream');
   assert.deepEqual(await Promise.all([s.context.cancelActiveStream(),s.context.cancelActiveStream()]),[true,true]);
   assert.equal(s.observed.stateCalls.length,1);
   const cancel=s.observed.stateCalls[0];
@@ -383,10 +412,11 @@ test('explicit concurrent user Stop posts the exact cancel once after transport 
   assert.equal(s.observed.acks,0);
 });
 
-test('submission retains its settings and context while previous cancellation is pending',async()=>{
+test('submission retains its settings and context while previous cancellation is pending',async(t)=>{
   const harness=fs.readFileSync('scripts/chat_ui_stream_contract_tests.js','utf8');
   const fixtureEnd=harness.indexOf('const script = fs.readFileSync(');
   assert(fixtureEnd>=0,'repository DOM fixture boundary missing');
+  const completedModes=[];
   for(const mode of ['strict','preferred','auto']) {
     const scenario=`
       for(const id of ['modelSelectionMode','executionModeSelect','googleSearchRescueToggle',
@@ -421,11 +451,18 @@ test('submission retains its settings and context while previous cancellation is
     assert.deepEqual(JSON.parse(JSON.stringify(sent)),{
       message:'synthetic submitted question',question:'synthetic submitted question',
       model:mode==='auto'?'llmrouter.auto':'synthetic-model-A',
+      modelSelectionMode:mode,
       strictModelSelection:mode==='strict',useRag:false,useWebSearch:false,
       googleSearchRescueEnabled:false,searchMode:'OFF',executionMode:'AUTO',
       sessionId:712,attachmentIds:[41],attachmentGraphConsent:true,contextPreparationRequested:true
     },`submitted ${mode} settings changed during cancellation`);
+    assert.equal(sent.modelSelectionMode,mode,`submitted ${mode} must retain its explicit selection mode`);
+    assert.equal(sent.strictModelSelection,mode==='strict',`submitted ${mode} strict flag must match its mode`);
+    assert.equal(sent.model,mode==='auto'?'llmrouter.auto':'synthetic-model-A',`submitted ${mode} model route must match its mode`);
+    completedModes.push(mode);
+    t.diagnostic(`B5 submission assertions completed: ${mode}`);
   }
+  assert.deepEqual(completedModes,['strict','preferred','auto'],'all three submission modes must complete their original payload assertions');
 });
 
 test('WP6 user cancellation after SSE start blocks a late answer without ACK',async()=>{
@@ -435,6 +472,7 @@ test('WP6 user cancellation after SSE start blocks a late answer without ACK',as
   await new Promise(setImmediate);
   s.observed.clock=6000;s.observed.tick();
   assert.equal(s.observed.cancelRequests,0);
+  s.context.streamCancelRequested=true;
   s.context.streamController.abort();
   s.observed.pendingReads.shift()({done:false,
     value:new TextEncoder().encode(event('token',{data:'late answer'}))});

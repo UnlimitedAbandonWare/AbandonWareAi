@@ -58,6 +58,7 @@ The literal cases preserve null/blank rejection, signs, whitespace, multiplicati
 Trace characterization covers schema, headers, ZIP entry order, default JSON key order, checksums, exact 262,144-byte acceptance, 262,145-byte rejection, a real 201-event ring limited to 200 entries, already-hashed ID preservation, untrusted-ID rejection, legacy diagnostics and serialization failure. The before/after archive SHA-256 is `24a2933e79c44eb27ccd4da3a1ac1038e27f5df4b670f9852b67468c98dbe3c6`. This probe freezes `exportedAt`, uses an explicitly sorted mapper to avoid JVM-randomized `Map.of` order, and normalizes only ZIP DOS timestamp fields. It establishes equal archive bytes under those controls; raw wall-clock ZIP bytes were not claimed equal. Default mapper key order is asserted separately.
 
 Official Java 17 references checked on 2026-10-05: [Pattern](https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/regex/Pattern.html), [Math.multiplyExact](https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/lang/Math.html). Local build contracts remain Spring Boot 3.3.4 and LangChain4j 1.0.1; dependencies and configuration were not edited.
+> 2026-10-13: LangChain4j 1.0.1은 의존성 호환성 때문에 의도적으로 고정(pinned 1.0.1 on purpose due to dependency compatibility). dependency-compat 지시서 없이 업그레이드 금지(do not upgrade without a dependency-compat brief).
 
 ## Reconciled external drift
 

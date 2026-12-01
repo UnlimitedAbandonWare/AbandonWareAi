@@ -1,6 +1,7 @@
 ---
 name: demo1-goal-switch-barrier
-description: Use when a demo-1 agent's objective rotates or a new purpose must open while old in_progress journals/leases remain — closes owned journals superseded/abandoned, releases owned leases, forces skill re-resolve, and rejects instructional text mistaken for acceptance
+description: "Use when an objective rotates while old in_progress journals/leases remain · 목표 전환"
+# Use when an objective rotates while old in_progress journals/leases remain.
 ---
 
 # demo1 Goal-Switch Barrier

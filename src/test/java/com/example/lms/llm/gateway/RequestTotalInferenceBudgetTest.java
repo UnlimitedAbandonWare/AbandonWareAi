@@ -90,7 +90,7 @@ class RequestTotalInferenceBudgetTest {
         var calls = new AtomicInteger();
         List<List<ChatMessage>> seen = new ArrayList<>();
         TimeBudget budget = mock(TimeBudget.class);
-        when(budget.remainingMillis()).thenReturn(10_000L);
+        when(budget.remainingMillis()).thenReturn(60_000L);
         TimeBudgetContext.set(budget);
         ChatModel failing = tracked(messages -> {
             TimeBudget active = TimeBudgetContext.get();

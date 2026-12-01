@@ -178,6 +178,19 @@ public class AgentToolInvoker {
             result.put("userConsentGranted", userConsentGranted);
             result.put("budgetBounded", budgetBounded);
             result.put("resultValidation", "PASSED");
+            // Keep the source-content boundary inline even when metadata moves to an artifact.
+            if ("source.map".equals(id) || "repo.scan".equals(id)) {
+                Object sourceMap = sanitizedData.get("sourceMap");
+                boolean stale = sourceMap instanceof Map<?, ?> map && "stale".equals(map.get("sourceStatus"));
+                result.put("sourceEvidence", Map.of(
+                        "sourceStatus", stale ? "stale" : "source_not_resolved",
+                        "sourceContentRead", false,
+                        "patchEvidenceReady", false,
+                        "requiredEvidence", List.of("activeSourcePath", "fileLine", "sourceSha256",
+                                "observedAtUtc", "currentSourceSha256", "acceptance"),
+                        "guidance", "Do not claim source was read, verified or applied from structural metadata. "
+                                + "Use authorized source-content evidence; require current SHA and target lease/preimage before editing."));
+            }
             if (entry.returnsLargePayloadByReference() || bytes.length > maxInline) {
                 result.put("data", Map.of("summary", "payload stored as artifact", "inlineBytes", bytes.length));
                 result.put("artifact", artifactWriter.write("tool-response", id, sanitizedData));

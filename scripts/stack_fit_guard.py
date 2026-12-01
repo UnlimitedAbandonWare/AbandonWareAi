@@ -152,8 +152,10 @@ def text_findings(policy, text):
                 continue
             held = (re.search(r"(?<![A-Za-z0-9_])HOLD(?![A-Za-z0-9_])", lines[number - 1]) and
                     re.search(r"규칙과\s*충돌|CONFLICT/ASK_ONCE", lines[number - 1]))
-            if re.search(policy["actionPattern"], clause, re.I) or held:
-                f = finding(item, "prior-held-proposal" if held else "text-request", "text", number, clause)
+            pinned = bool(item.get("pinned"))
+            if pinned or re.search(policy["actionPattern"], clause, re.I) or held:
+                kind = "pinned-version" if pinned else ("prior-held-proposal" if held else "text-request")
+                f = finding(item, kind, "text", number, clause)
                 if held:
                     f["directConflict"] = True
                 found.append(f)
@@ -214,6 +216,19 @@ def change_findings(policy, change):
     if forbidden_path(Path(path)) or policy_artifact(path):
         return []
     found = []
+    # pinned 항목은 버전 그 자체가 위반 — exemptions·액션 단어 없이 추가된 줄에서 먼저 탐지.
+    pinned = [item for item in policy["hold"] if item.get("pinned")]
+    if pinned:
+        seen = Counter(change.before.splitlines())
+        for line_no, value in enumerate(change.after.splitlines(), 1):
+            if seen[value]:
+                seen[value] -= 1
+                continue
+            if value.strip().startswith(("#", "//", "/*", "*")):
+                continue
+            for item in pinned:
+                if re.search(item["pattern"], value, re.I):
+                    found.append(finding(item, "pinned-version", path, line_no, value))
     old = dependencies(path, change.before)
     new = dependencies(path, change.after)
     exempt = policy["exemptions"]

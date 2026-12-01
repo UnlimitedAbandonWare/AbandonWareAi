@@ -1,6 +1,7 @@
 ---
 name: demo1-live-test-window
-description: Use when the user declares a live device test (Fold6/Meta Ray-Ban Display) — no 18180 restart/compile while the marker is active; symptom reports map to logs by time only
+description: "Use when the user declares a live device test (Fold6/Ray-Ban Display) · 실기기 테스트"
+# Use when the user declares a live device test (Fold6/Ray-Ban Display).
 ---
 
 # demo1-live-test-window

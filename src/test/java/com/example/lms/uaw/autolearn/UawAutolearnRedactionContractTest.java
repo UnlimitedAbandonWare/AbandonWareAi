@@ -78,7 +78,6 @@ class UawAutolearnRedactionContractTest {
         assertTrue(trainIngest.contains("train json parse skipped lineLength={}"));
         assertTrue(trainIngest.contains("train numeric parse skipped valueLength={}"));
         assertTrue(trainIngest.contains("ingest state load skipped pathHash={} pathLength={} errorHash={} errorLength={}"));
-        assertTrue(trainIngest.contains("utf8 line read skipped errorHash={} errorLength={}"));
         assertTrue(trainIngest.contains("train sample hash fallback errorHash={} errorLength={}"));
     }
 

@@ -5,9 +5,18 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+# [WHY 2026-10-25] `python -B -m unittest <path>` from the repo root imports
+# [WHY 2026-10-25] this file as a namespace-package member, so the test's own
+# [WHY 2026-10-25] directory never lands on sys.path; insert it and the repo
+# [WHY 2026-10-25] root from __file__ so exec_module's awx_paths import works
+# [WHY 2026-10-25] under every documented invocation (04a006d9 convention).
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # repo root
+sys.path.insert(0, str(Path(__file__).resolve().parent))      # sibling modules
 
 SCRIPT = Path(__file__).resolve().parent / "settings_defaults_static_check.py"
 spec = importlib.util.spec_from_file_location("sd_static_check", SCRIPT)

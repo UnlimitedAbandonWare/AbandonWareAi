@@ -139,7 +139,189 @@ def evidence_row(root, name, receipt, code, bindings, valid=True, tier=None):
             "currentApplicable": applicable, "state": state, "bindings": bindings}
 
 
-def collect(root, task, checkpoint_root=None, coop_store=None):
+def handoff_input_path(root, directory, name=None):
+    path = safe_path(root, name) if name is not None else safe_path(directory, "handoff-input.json")
+    if path.name != "handoff-input.json":
+        raise ContextError("handoff-input-filename-required")
+    for entry in (path, *path.parents):
+        if entry.is_symlink() or getattr(entry, "is_junction", lambda: False)():
+            raise ContextError("handoff-input-reparse-path")
+        if entry == root:
+            break
+    return path
+
+
+def request_revision(value):
+    # Producers share a task-local monotonic rN counter; arbitrary labels are unordered.
+    if not isinstance(value, str) or not re.fullmatch(r"r(?:0|[1-9][0-9]{0,17})", value):
+        raise ContextError("handoff-input-revision-contract: expected task-local rN")
+    return int(value[1:])
+
+
+def handoff_metadata(root, directory, task, name, sources):
+    """Project caller-maintained facts; never resolve or execute declared targets."""
+    result = {"status": "NOT_PROVIDED", "authority": "DECLARATIVE_ONLY",
+              "scope": "TASK_DECLARATION", "ownerApplicability": "UNKNOWN",
+              "retryPolicy": "NO_AUTOMATIC_RETRY", "request": None, "denials": []}
+    history = []
+    previous_binding = None
+    try:
+        previous_path, previous = load_current(root, task)
+    except ContextError as exc:
+        if exc.code != 4:
+            raise
+    else:
+        old_facts = previous.get("handoff", {})
+        if not isinstance(old_facts, dict) or not isinstance(old_facts.get("denials", []), list):
+            raise ContextError("handoff-history-invalid")
+        history = old_facts.get("denials", [])
+        previous_binding = old_facts.get("requestBinding")
+        if previous_binding is None and old_facts.get("request") is not None:
+            old_request = old_facts["request"]
+            if not isinstance(old_request, dict):
+                raise ContextError("handoff-history-invalid")
+            revision = old_request.get("revision")
+            previous_binding = {"revision": revision, "revisionSequence": request_revision(revision),
+                                "sourceRefSha256": None, "requestSha256": None, "scope": "TASK_DECLARATION"}
+        if previous_binding is not None:
+            if (not isinstance(previous_binding, dict)
+                    or set(previous_binding) != {"revision", "revisionSequence", "sourceRefSha256", "requestSha256", "scope"}
+                    or type(previous_binding["revisionSequence"]) is not int
+                    or request_revision(previous_binding["revision"]) != previous_binding["revisionSequence"]
+                    or previous_binding["scope"] != "TASK_DECLARATION"
+                    or any(value is not None and (not isinstance(value, str) or not SHA_RE.fullmatch(value))
+                           for value in (previous_binding["sourceRefSha256"], previous_binding["requestSha256"]))):
+                raise ContextError("handoff-history-binding-invalid")
+            # Preserve only the sequence/digest watermark, never prior request permissions.
+            result["requestBinding"] = dict(previous_binding)
+        result["denials"] = list(history)
+        if history:
+            result["denialHistory"] = {"revision": previous_path.name, "factsSha256": sha(encoded(history))}
+    path = handoff_input_path(root, directory, name)
+    relative = path.relative_to(root).as_posix() if name is not None else "handoff-input.json"
+    if clean(relative) != relative:
+        raise ContextError("handoff-input-path-not-exportable")
+    input_binding = {"origin": "project" if name is not None else "task", "path": relative,
+                     "sha256": None, "absent": True}
+    result["inputBinding"] = input_binding
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(JSON_LIMIT + 1)
+    except FileNotFoundError:
+        if name is None:
+            return result
+        raise ContextError("handoff-input-missing") from None
+    except OSError:
+        raise ContextError("handoff-input-unreadable") from None
+    if len(raw) > JSON_LIMIT:
+        raise ContextError("handoff-input-size-cap")
+    input_binding.update(sha256=sha(raw), absent=False)
+    try:
+        def unique_object(pairs):
+            value = {}
+            for key, item in pairs:
+                if key in value:
+                    raise ValueError("duplicate key")
+                value[key] = item
+            return value
+        value = json.loads(raw, object_pairs_hook=unique_object,
+                           parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+    except (ValueError, UnicodeError):
+        raise ContextError("handoff-input-invalid-json") from None
+
+    def fields(item, expected):
+        if not isinstance(item, dict) or set(item) != set(expected):
+            raise ContextError("handoff-input-fields")
+
+    def text(item):
+        if not isinstance(item, str) or not item.strip() or len(item) > 240:
+            raise ContextError("handoff-input-text-bounds")
+        return clean(item)
+
+    def texts(items):
+        if not isinstance(items, list) or len(items) > 20:
+            raise ContextError("handoff-input-list-bounds")
+        return [text(item) for item in items]
+
+    fields(value, ("schemaVersion", "taskId", "request", "denials"))
+    if value["schemaVersion"] != "awx.task-handoff-input.v1" or value["taskId"] != task:
+        raise ContextError("handoff-input-task-or-schema-mismatch")
+    request = value["request"]
+    scalar_fields = ("sourceRef", "revision", "summary", "role")
+    list_fields = ("targets", "allowedActions", "excludedActions", "prerequisites")
+    fields(request, scalar_fields + list_fields)
+    result["request"] = {key: text(request[key]) for key in scalar_fields}
+    result["request"].update({key: texts(request[key]) for key in list_fields})
+    current_binding = {"revision": request["revision"], "revisionSequence": request_revision(request["revision"]),
+                       "sourceRefSha256": sha(encoded(request["sourceRef"])),
+                       "requestSha256": sha(encoded(request)), "scope": "TASK_DECLARATION"}
+    if previous_binding is not None:
+        if current_binding["revisionSequence"] < previous_binding["revisionSequence"]:
+            raise ContextError("handoff-input-STALE: task revision regressed")
+        if (current_binding["revisionSequence"] == previous_binding["revisionSequence"]
+                and (current_binding["requestSha256"] != previous_binding["requestSha256"]
+                     or current_binding["sourceRefSha256"] != previous_binding["sourceRefSha256"])):
+            raise ContextError("handoff-input-CONFLICT: same task revision has different or unbound content")
+    result["requestBinding"] = current_binding
+    denials = value["denials"]
+    if not isinstance(denials, list) or len(denials) > 20:
+        raise ContextError("handoff-input-denial-bounds")
+    result["denials"] = []
+    for denial in denials + history:
+        fields(denial, ("action", "target", "reasonCode", "state", "executionState", "completed",
+                        "independentWork", "resumeEvidence", "httpStatus"))
+        if denial["state"] not in ("DENIED", "PENDING", "OUTCOME_UNKNOWN"):
+            raise ContextError("handoff-input-denial-state")
+        if denial["executionState"] not in ("NOT_RUN", "FAILED", "UNKNOWN"):
+            raise ContextError("handoff-input-execution-state")
+        status = denial["httpStatus"]
+        if status is not None and (type(status) is not int or not 100 <= status <= 599):
+            raise ContextError("handoff-input-http-status")
+        row = {key: text(denial[key]) for key in ("action", "target", "reasonCode", "state", "executionState")}
+        row.update({key: texts(denial[key]) for key in ("completed", "independentWork", "resumeEvidence")})
+        row["httpStatus"] = status
+        if row not in result["denials"]:
+            result["denials"].append(row)
+    if len(result["denials"]) > 20:
+        raise ContextError("handoff-input-denial-history-bounds")
+    result["status"] = "RECORDED"
+    sources.append({"path": "handoff-input/" + input_binding["origin"] + "/" + relative,
+                    "sha256": sha(raw), "bytes": len(raw), "state": "read"})
+    return result
+
+
+def handoff_freshness(root, task, document):
+    """Check only recorded metadata bytes/absence; owner and user-request authority stay unknown."""
+    result = {"state": "UNKNOWN", "scope": "RECORDED_INPUT_BYTES", "ownerApplicability": "UNKNOWN"}
+    facts = document.get("handoff", {})
+    binding_data = facts.get("inputBinding") if isinstance(facts, dict) else None
+    if not isinstance(binding_data, dict) or set(binding_data) != {"origin", "path", "sha256", "absent"}:
+        return result
+    try:
+        root, _, _, directory = locations(root, task)
+        origin, name = binding_data["origin"], binding_data["path"]
+        if origin not in ("task", "project") or not isinstance(name, str) or clean(name) != name:
+            return result
+        if origin == "task" and name != "handoff-input.json":
+            return result
+        expected = binding_data["sha256"]
+        absent = binding_data["absent"]
+        if type(absent) is not bool or (absent and expected is not None) or (not absent and (not isinstance(expected, str) or not SHA_RE.fullmatch(expected))):
+            return result
+        path = handoff_input_path(root, directory, name if origin == "project" else None)
+        try:
+            with path.open("rb") as stream:
+                raw = stream.read(JSON_LIMIT + 1)
+        except FileNotFoundError:
+            result["state"] = "FRESH" if absent else "STALE"
+        else:
+            result["state"] = "FRESH" if not absent and len(raw) <= JSON_LIMIT and sha(raw) == expected else "STALE"
+    except (OSError, ContextError, ValueError, TypeError):
+        pass
+    return result
+
+
+def collect(root, task, checkpoint_root=None, coop_store=None, handoff_input=None):
     root, base, handoff, directory = locations(root, task)
     sources, rows = [], []
     counts = dict.fromkeys(("missing", "unreadable", "unknown", "oversize", "eventsOmitted", "receiptsOmitted"), 0)
@@ -148,6 +330,7 @@ def collect(root, task, checkpoint_root=None, coop_store=None):
         counts["unknown"] += 1
         journal = None
     journal = journal or {}
+    handoff_facts = handoff_metadata(root, directory, task, handoff_input, sources)
     events = journal.get("events", [])
     if not isinstance(events, list):
         counts["unknown"] += 1
@@ -255,7 +438,8 @@ def collect(root, task, checkpoint_root=None, coop_store=None):
               "goal": clean(journal.get("purpose")), "taskStatus": clean(journal.get("status", "unknown")),
               "builtAtUtc": datetime.now(timezone.utc).isoformat(), "events": event_views,
               "state": "STALE_PASS" if any(r["state"] == "STALE_PASS" for r in rows) else "EVIDENCE_ONLY",
-              "verification": rows, "sources": sources, "counts": counts,
+              "verification": rows, "sources": sources, "counts": counts, "handoff": handoff_facts,
+              "handoffFreshness": {"state": "SNAPSHOT_ONLY", "scope": "RECORDED_INPUT_BYTES", "ownerApplicability": "UNKNOWN"},
               "truncated": any(counts[k] for k in ("oversize", "eventsOmitted", "receiptsOmitted")),
               "nextCheck": stale or ["Run the task's focused verification; reported text alone is not proof."],
               "warnings": ["Dirty/foreign lease state: not_observed; inspect ownership before editing."]}
@@ -286,6 +470,19 @@ def markdown(result):
             key = (row["item"], row["state"])
             repeated[key] = repeated.get(key, 0) + 1
     lines += [f"- {clean(key[0])}: {key[1]}; attempts={count}" for key, count in repeated.items()]
+    handoff = result.get("handoff", {})
+    lines += ["", "## Request and denial facts", "DECLARATIVE_ONLY; NO_AUTOMATIC_RETRY",
+              "Caller-recorded context; verify the current request separately. No permission is granted.",
+              "Denials do not authorize an alternate path or command. UNKNOWN requires a permitted state check first.",
+              "scope=TASK_DECLARATION; ownerApplicability=UNKNOWN; owner isolation NOT_RUN",
+              "Input freshness: " + result.get("handoffFreshness", {}).get("state", "UNKNOWN") + "; recorded bytes only, not latest user authority."]
+    if handoff.get("request"):
+        for key, value in handoff["request"].items():
+            lines.append("- " + key + ": " + ("; ".join(value) if isinstance(value, list) else value))
+    else:
+        lines.append("- request: NOT_PROVIDED")
+    for denial in handoff.get("denials", []):
+        lines.append("- denial: " + json.dumps(denial, ensure_ascii=False, sort_keys=True))
     lines += ["", "## Next check"] + ["- " + clean(s) for s in result["nextCheck"]]
     lines += ["", "## Warnings"] + ["- " + clean(s) for s in result["warnings"]]
     lines += ["- truncated=" + str(result["truncated"]).lower() + "; counts=" + json.dumps(result["counts"], sort_keys=True)]
@@ -318,6 +515,9 @@ def bounded(result):
         result[key].pop()
         result["counts"][key + "Omitted"] += 1
         result["truncated"] = True
+    if len(encoded(result)) > JSON_LIMIT or len(markdown(result).encode("utf-8")) > MD_LIMIT:
+        # Do not silently discard caller scope or denial facts to fit the projection.
+        raise ContextError("context-budget-exceeded")
     return result
 
 
@@ -346,14 +546,17 @@ def publish(root, task, collect_result):
     context = safe_path(directory, "context")
     context.mkdir(parents=True, exist_ok=True)
     lock = context / ".build.lock"
+    # Windows owns deletion for the lifetime of this handle, including a crash.
+    # CREATE_EXCLUSIVE still preserves pre-existing/legacy owners unchanged.
+    temporary_flag = getattr(os, "O_TEMPORARY", 0)
     try:
-        fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY | temporary_flag, 0o600)
     except FileExistsError:
         # Unknown or dead owners are never removed blindly; no age-based stealing.
         raise ContextError("BUSY: inspect the lock owner PID before recovery", 3)
     lock_owner = encoded({"pid": os.getpid(), "nonce": uuid.uuid4().hex})
     try:
-        with os.fdopen(fd, "wb") as stream:
+        with os.fdopen(fd, "wb", closefd=False) as stream:
             stream.write(lock_owner)
         result = collect_result()
         numbers = [int(p.name[1:]) for p in context.iterdir() if re.fullmatch(r"r[0-9]{6}", p.name)]
@@ -379,8 +582,11 @@ def publish(root, task, collect_result):
         os.replace(pointer, context / "current.json")
         return result
     finally:
-        if lock.exists() and lock.read_bytes() == lock_owner:
-            lock.unlink()
+        try:
+            if not temporary_flag and lock.exists() and lock.read_bytes() == lock_owner:
+                lock.unlink()
+        finally:
+            os.close(fd)
 
 
 def build(root, task, dry_run=False, **kwargs):
@@ -427,9 +633,12 @@ def verify(root, task):
             raise ValueError()
         checks = [binding(Path(root).resolve(), b["path"], b["sha256"], b["absent"]) for b in bindings]
         stale = sorted({b["path"] for b in checks if b["currentApplicable"] is not True})
-        state = "STALE" if stale or sources.get("bindingCoverageIncomplete") else "FRESH"
+        target_state = "STALE" if stale or sources.get("bindingCoverageIncomplete") else "FRESH"
+        metadata = handoff_freshness(root, task, document)
+        state = "FRESH" if target_state == "FRESH" and metadata["state"] == "FRESH" else "STALE"
         return {"state": state, "exitCode": 10 if state == "STALE" else 0, "changed": stale,
-                "scope": "revision-integrity-and-recorded-target-hashes; not task completion"}
+                "targetState": target_state, "handoffFreshness": metadata,
+                "scope": "revision-integrity-recorded-target-hashes-and-handoff-input-bytes; not task completion or owner/request authority"}
     except (ContextError, OSError, ValueError, KeyError, TypeError):
         return {"state": "CORRUPT", "exitCode": 20, "changed": []}
 
@@ -481,6 +690,7 @@ def main(argv=None):
             sub.add_argument("--dry-run", action="store_true")
             sub.add_argument("--checkpoint-root", help="Explicit selected task checkpoint directory (AWX_TASK_CONTEXT_CHECKPOINT_ROOT)")
             sub.add_argument("--coop-store")
+            sub.add_argument("--handoff-input", help="Repo-relative handoff-input.json; caller-recorded facts only. Default: selected task directory")
         if action == "list":
             sub.add_argument("--since-hours", type=float)
             sub.add_argument("--limit", type=int, default=20)
@@ -488,11 +698,13 @@ def main(argv=None):
     try:
         if args.command == "build":
             result = build(args.root, args.task, dry_run=args.dry_run,
-                           checkpoint_root=args.checkpoint_root, coop_store=args.coop_store)
+                           checkpoint_root=args.checkpoint_root, coop_store=args.coop_store,
+                           handoff_input=args.handoff_input)
             print(encoded(result).decode("utf-8").rstrip() if args.json else markdown(result), end="\n" if args.json else "")
         elif args.command == "show":
             directory, document = load_current(args.root, args.task)
-            sys.stdout.write((directory / ("context.json" if args.json else "context.md")).read_text(encoding="utf-8"))
+            display = dict(document, handoffFreshness=handoff_freshness(args.root, args.task, document))
+            sys.stdout.write(encoded(display).decode("utf-8") if args.json else markdown(display))
         elif args.command == "verify":
             result = verify(args.root, args.task)
             print(json.dumps(result, ensure_ascii=True) if args.json else result["state"])

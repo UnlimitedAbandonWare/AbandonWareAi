@@ -52,7 +52,7 @@ public class SourceMapTool implements AgentTool {
 
     @Override
     public String description() {
-        return "List registered tool ids and Spring routes in a bounded redacted map.";
+        return "List registered tool ids and Spring routes; structural metadata only, source contents are not read.";
     }
 
     @Override
@@ -71,6 +71,9 @@ public class SourceMapTool implements AgentTool {
         boolean targeted = !pattern.isBlank() || !prefix.isBlank() || !method.isBlank()
                 || input.containsKey("cursor") || input.containsKey("limit");
         Map<String, Object> out = new LinkedHashMap<>();
+        out.put("sourceStatus", "source_not_resolved");
+        out.put("sourceContentRead", false);
+        out.put("patchEvidenceReady", false);
         out.put("toolIds", registry.all().stream().map(AgentTool::id).sorted().toList());
         out.put("duplicateToolIds", registry.duplicateToolIdCounts());
 

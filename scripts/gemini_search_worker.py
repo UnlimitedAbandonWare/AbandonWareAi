@@ -310,11 +310,32 @@ def spend_log(args, model: str, cache: str, http_status, error_class: str,
         "errorClass": error_class,
         "promptTokens": (usage or {}).get("promptTokenCount", 0),
         "completionTokens": (usage or {}).get("candidatesTokenCount", 0),
+        "thoughtsTokens": (usage or {}).get("thoughtsTokenCount", 0),
+        "totalTokens": (usage or {}).get("totalTokenCount", 0),
         "estCostClass": "free_quota_or_low_paid",
         "verdict": verdict,
     }
     print("[AWX][api-spend] " + json.dumps(rec, ensure_ascii=False),
           file=sys.stderr)
+    # devin-gemini-spend-governor: KRW 지출 원장 훅. 캐시 히트는 비용 0 → 생략.
+    # 실패해도 검색 경로를 막지 않는다(관측성 only).
+    if cache != "hit":
+        try:
+            import gemini_spend_ledger  # same-dir script
+            norm = gemini_spend_ledger.tokens_from_usage(usage)
+            extra = {"httpStatus": http_status, "verdict": verdict,
+                     "session": rec["session"]}
+            for k in ("thoughts_tokens", "total_tokens", "usageResidual"):
+                if k in norm:
+                    extra[k] = norm[k]
+            gemini_spend_ledger.append_record(
+                _script_root(), model=model,
+                input_tokens=norm["input_tokens"],
+                output_tokens=norm["output_tokens"],
+                caller="gemini_search_worker.py",
+                extra=extra)
+        except Exception:
+            pass
 
 
 # --- 카드 조립 -----------------------------------------------------------------
@@ -402,7 +423,8 @@ def build_card(payload: dict, model: str, model_source: str,
         "webSearchQueries": queries[:8],
         "finishReason": finish or None,
         "usage": {k: usage.get(k) for k in
-                  ("promptTokenCount", "candidatesTokenCount", "totalTokenCount")
+                  ("promptTokenCount", "candidatesTokenCount",
+                   "thoughtsTokenCount", "totalTokenCount")
                   if usage.get(k) is not None},
         "requestId": payload.get("responseId"),
     })

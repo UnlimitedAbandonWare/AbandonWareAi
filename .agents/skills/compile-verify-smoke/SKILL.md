@@ -1,6 +1,6 @@
 ---
 name: compile-verify-smoke
-description: "Use ONLY when the user explicitly asks to compile or run smoke/verify scripts"
+description: "Use ONLY when the user explicitly asks to compile or run smoke/verify scripts · 컴파일 검증"
 triggers:
   - user
   - model

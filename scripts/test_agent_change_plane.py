@@ -1,17 +1,79 @@
 """Change-plane tests; every mutation happens inside a temporary root."""
+import base64
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
+import queue
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "scripts" / "agent_change_plane.py"
 LOCKS = Path("__patch_drop__") / "source-edit-locks"
 STORE = Path("data") / "agent-handoff" / "change-plane"
+
+sys.path.insert(0, str(ROOT / "scripts"))
+# [WHY 2026-10-25] wave9: invoke the argparse tools in-process (one import +
+# main(argv) under redirect_stdout/stderr, int exit) instead of spawning
+# `python -B` per assertion (~95s suite -> dominated by interpreter startup).
+# The pwsh facade stays real: run_ps inside agent_scope_lease still spawns
+# source_edit_session.ps1 through the stub pointed at by AWX_SCOPE_SESSION_PS1.
+import agent_change_plane as _change_plane
+import agent_scope_lease as _scope
+import work_journal as _work_journal
+
+# [WHY 2026-10-26] wave29: residual wall after the wave9 in-proc
+# conversion was the real `pwsh -File <session stub>` spawn per run_ps
+# call. Verbatim lift of the proven test_agent_scope_lease recipe
+# (persistent-host family f7bf0259/c1ec9f92/bed7b29d): one pwsh host
+# per test serves each action in a FRESH nested runspace - exit codes
+# surface via $LASTEXITCODE, Write-Host markers merge into the success
+# stream like a real spawn's stdout, and stub-provided function
+# overrides reset per call exactly as they do per process.
+_HOST_PS1 = r"""
+$ErrorActionPreference = 'Continue'
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+    $rc = 1; $stdout = ''; $stderr = ''
+    try {
+        $req = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line)) | ConvertFrom-Json
+        $file = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($req.file))
+        [object[]]$argv = @($req.args | ForEach-Object { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($_)) })
+        $named = @{}
+        for ($i = 0; $i -lt $argv.Count; $i++) {
+            $tok = [string]$argv[$i]
+            if ($tok.StartsWith('-')) {
+                $key = $tok.Substring(1)
+                if ($i + 1 -lt $argv.Count -and -not ([string]$argv[$i + 1]).StartsWith('-')) { $named[$key] = [string]$argv[++$i] }
+                else { $named[$key] = $true }
+            }
+        }
+        $ps = [powershell]::Create()
+        try {
+            [void]$ps.AddScript('param($f, [hashtable]$h) $o = & $f @h 3>&1 4>&1 5>&1 6>&1; [pscustomobject]@{ lines = @($o | ForEach-Object { [string]$_ }); code = $LASTEXITCODE }').AddArgument($file).AddArgument($named)
+            $res = @($ps.Invoke())[0]
+            if ($null -ne $res) {
+                $stdout = [string]::Join("`n", @($res.lines))
+                if ($null -ne $res.code) { $rc = [int]$res.code }
+                elseif ($ps.HadErrors) { $rc = 1 } else { $rc = 0 }
+            } elseif ($ps.HadErrors) { $rc = 1 } else { $rc = 0 }
+            if ($ps.Streams.Error.Count -gt 0) {
+                $stderr = [string]::Join("`n", @($ps.Streams.Error | ForEach-Object { [string]$_ }))
+            }
+            if ($ps.InvocationStateInfo.State -eq 'Failed' -and $null -ne $ps.InvocationStateInfo.Reason) { $rc = 1 }
+        } finally { $ps.Dispose() }
+    } catch { $stderr = [string]$_; $rc = 1 }
+    [Console]::Out.WriteLine((@{ rc = $rc; stdout = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($stdout)); stderr = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($stderr)) } | ConvertTo-Json -Compress))
+    [Console]::Out.Flush()
+}
+"""
 
 
 class AgentChangePlaneTests(unittest.TestCase):
@@ -33,12 +95,138 @@ class AgentChangePlaneTests(unittest.TestCase):
             encoding="utf-8")
         self.env = {**os.environ, "AWX_SCOPE_SESSION_PS1": str(stub)}
         self.env.pop("PSModulePath", None)
+        # wave29: one pwsh host per test, spawned lazily on the
+        # first session action; same PSModulePath-free child env
+        # as run_ps.
+        self._host_ps1 = self.root / "pwsh_session_host.ps1"
+        self._host_ps1.write_text(_HOST_PS1, encoding="utf-8")
+        self._pwsh_host = None
+        self._pwsh_lines = None
+        self.addCleanup(self._stop_pwsh_host)
+        # [WHY 2026-10-31] wave16 regen: run_journal children use the same
+        # wave9 in-proc recipe as _invoke_tool - the real work_journal.main
+        # still runs with identical argv/env, only without a python child
+        # spawn. The pwsh run_ps path stays real through the wave29 host.
+        patcher = mock.patch.object(_scope, "run_journal",
+                                    self._run_journal_inproc)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _run_journal_inproc(self, root, *args, timeout=40):
+        # Mirrors run_journal argv: [JOURNAL_PY, *args, --root, root].
+        return self._invoke_tool(
+            _work_journal.main, [*args, "--root", str(root)])
+
+    def _drain_pwsh(self, proc, lines):
+        for line in proc.stdout:
+            lines.put(line)
+        lines.put(None)
+
+    def _stop_pwsh_host(self):
+        proc = self._pwsh_host
+        self._pwsh_host = None
+        if proc and proc.poll() is None:
+            try:
+                proc.stdin.close()
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+        if proc:
+            for stream in (proc.stdin, proc.stdout):
+                try:
+                    if stream and not stream.closed:
+                        stream.close()
+                except Exception:
+                    pass
+
+    def _run_ps(self, root, action, topic=None, owner=None, manifest=None,
+                fingerprint=None, ttl=None, task_id=None, want_json=False,
+                timeout=75, recovery_lock=None):
+        # In-proc twin of _scope.run_ps: identical session-file/env/argv
+        # contract, but the action runs in a nested runspace inside one
+        # per-test pwsh host instead of a fresh `pwsh -File` process.
+        session = os.environ.get("AWX_SCOPE_SESSION_PS1") or str(_scope.SESSION_PS1)
+        if not Path(session).is_file():
+            raise _scope.ScopeError("source-edit-session-missing")
+        pwsh = (r"C:\Users\nninn\.cache\codex-runtimes\codex-primary-runtime"
+                r"\dependencies\native\powershell\pwsh.exe")
+        cmd = [pwsh, "-NoProfile", "-NonInteractive",
+               "-File", session, "-Action", action, "-Root", str(root)]
+        if topic:
+            cmd += ["-Topic", str(topic)]
+        if owner:
+            cmd += ["-OwnerId", str(owner)]
+        if manifest:
+            cmd += ["-TargetManifest", str(manifest)]
+        if fingerprint:
+            cmd += ["-LeaseFingerprint", str(fingerprint)]
+        if recovery_lock:
+            cmd += ["-RecoveryLockName", str(recovery_lock)]
+        if ttl:
+            cmd += ["-TtlMinutes", str(int(ttl))]
+        if task_id:
+            cmd += ["-TaskId", str(task_id)]
+        if want_json:
+            cmd += ["-Json"]
+        host_env = {key: value for key, value in os.environ.items()
+                    if key.casefold() != "psmodulepath"}
+        if self._pwsh_host is None or self._pwsh_host.poll() is not None:
+            self._pwsh_host = subprocess.Popen(
+                [pwsh, "-NoProfile", "-NonInteractive", "-File",
+                 str(self._host_ps1)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+                errors="replace", env=host_env)
+            self._pwsh_lines = queue.Queue()
+            threading.Thread(target=self._drain_pwsh,
+                             args=(self._pwsh_host, self._pwsh_lines),
+                             daemon=True).start()
+        req = {"file": base64.b64encode(session.encode("utf-8")).decode(),
+               "args": [base64.b64encode(str(a).encode("utf-8")).decode()
+                        for a in cmd[5:]]}
+        line = base64.b64encode(
+            json.dumps(req, ensure_ascii=True).encode("utf-8")).decode()
+        try:
+            self._pwsh_host.stdin.write(line + "\n")
+            self._pwsh_host.stdin.flush()
+            raw = self._pwsh_lines.get(timeout=timeout)
+        except (queue.Empty, BrokenPipeError, OSError):
+            self._stop_pwsh_host()
+            raise _scope.ScopeError("session-timeout")
+        if raw is None:
+            self._stop_pwsh_host()
+            raise _scope.ScopeError("session-timeout")
+        row = json.loads(raw)
+        return SimpleNamespace(
+            returncode=int(row.get("rc", 1)),
+            stdout=base64.b64decode(row.get("stdout") or "").decode(
+                "utf-8", errors="replace"),
+            stderr=base64.b64decode(row.get("stderr") or "").decode(
+                "utf-8", errors="replace"))
+
+    def _invoke_tool(self, invoke, argv):
+        # [WHY 2026-10-25] run a tool's argparse entry in this process:
+        # patch.dict(clear=True) emulates the old env=self.env child env
+        # (including the dropped PSModulePath), sys.argv is patched for tools
+        # whose main() parses it, redirect_* captures stdout/stderr, and the
+        # int return / SystemExit code stands in for the old returncode.
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(sys, "argv", ["tool", *argv]), \
+                mock.patch.object(_scope, "run_ps", self._run_ps), \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            try:
+                rc = invoke()
+            except SystemExit as exc:
+                code = exc.code
+                rc = code if isinstance(code, int) else (0 if code is None else 2)
+        return SimpleNamespace(
+            returncode=rc, stdout=out.getvalue(), stderr=err.getvalue())
 
     def call(self, *args, expect=None):
-        proc = subprocess.run(
-            [sys.executable, "-B", str(TOOL), "--root", str(self.root), *args],
-            env=self.env, capture_output=True, text=True, encoding="utf-8",
-            errors="replace", timeout=120)
+        argv = ["--root", str(self.root), *args]
+        proc = self._invoke_tool(lambda: _change_plane.main(argv), argv)
         if expect is not None:
             self.assertEqual(proc.returncode, expect,
                              f"{args}: rc={proc.returncode} out={proc.stdout} err={proc.stderr[-400:]}")
@@ -186,12 +374,11 @@ class AgentChangePlaneTests(unittest.TestCase):
 
     def test_request_release_writes_owner_doc(self):
         owner_task = "owner-task-1"
-        opened = subprocess.run(
-            [sys.executable, "-B", str(ROOT / "scripts" / "work_journal.py"),
-             "open", "--root", str(self.root), "--task-id", owner_task,
+        opened = self._invoke_tool(
+            _work_journal.main,
+            ["open", "--root", str(self.root), "--task-id", owner_task,
              "--agent", "codex-b", "--purpose", "owner task",
-             "--scope", "target.txt"],
-            capture_output=True, text=True, timeout=30)
+             "--scope", "target.txt"])
         self.assertEqual(opened.returncode, 0, opened.stdout + opened.stderr)
         self.admit(self.propose(task=owner_task)["intentId"])
         mine = self.propose(agent="devin-a", task="task-me")

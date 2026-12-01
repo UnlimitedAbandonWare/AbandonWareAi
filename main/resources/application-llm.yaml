@@ -143,7 +143,7 @@ llm:
     base-url: ${llm.base-url:http://127.0.0.1:11434/v1}
     chat-model: ${llm.chat-model:gemma4:26b}
     embed-model: ${embedding.model:qwen3-embedding:4b}
-    timeout-ms: ${LLM_OLLAMA_TIMEOUT_MS:12000}
+    timeout-ms: ${LLM_OLLAMA_TIMEOUT_MS:60000}
   ollama-native:
     num-gpu: ${LLM_OLLAMA_NATIVE_NUM_GPU:}
 
@@ -160,6 +160,7 @@ local-llm:
   health-check-attempt-timeout: ${LOCAL_LLM_HEALTH_CHECK_ATTEMPT_TIMEOUT:2s}
   fail-fast: ${LOCAL_LLM_FAIL_FAST:true}
   cuda-auto-discover: ${LOCAL_LLM_CUDA_AUTO_DISCOVER:true}
+  cuda-visible-device: ${LOCAL_LLM_CUDA_VISIBLE_DEVICE:}
   log-dir: ${LOCAL_LLM_LOG_DIR:var/codex-runtime}
   warmup:
     enabled: ${LOCAL_LLM_WARMUP_ENABLED:true}
@@ -169,8 +170,8 @@ local-llm:
     model: ${LOCAL_LLM_WARMUP_MODEL:${llm.chat-model:gemma4:26b}}
     embed-model: ${LOCAL_LLM_WARMUP_EMBED_MODEL:${embedding.model:qwen3-embedding:4b}}
     dimensions: ${LOCAL_LLM_WARMUP_DIMENSIONS:${embedding.dimensions:1536}}
-    keep-alive: ${LOCAL_LLM_WARMUP_KEEP_ALIVE:5m}
-    timeout-ms: ${LOCAL_LLM_WARMUP_TIMEOUT_MS:120000}
+    keep-alive: ${LOCAL_LLM_WARMUP_KEEP_ALIVE:30m}
+    timeout-ms: ${LOCAL_LLM_WARMUP_TIMEOUT_MS:300000}
 
 # Web / retrieval timeouts tuned to reduce false timeouts
 tavily.enabled: ${TAVILY_ENABLED:false}
@@ -187,6 +188,17 @@ filters.domain_filter.enabled: false
 selfask.enabled: ${SELFASK_ENABLED:false}
 selfask.use-llm-seeds: false
 selfask.use-llm-followups: false
+# Conditional self-ask aux LLM calls (keyword selection + self-ask seed/followup):
+# one bounded registered cloud route (LlmRouterAspect.apiAttempt) first, then the
+# local llm.fast lane as last resort; existing heuristic fallback unchanged.
+keyword-selection.api-first.enabled: ${KEYWORD_SELECTION_API_FIRST_ENABLED:true}
+keyword-selection.api-first.route: ${KEYWORD_SELECTION_API_ROUTE:api3}
+keyword-selection.api-first.timeout-ms: ${KEYWORD_SELECTION_API_TIMEOUT_MS:2500}
+keyword-selection.api-first.max-tokens: ${KEYWORD_SELECTION_API_MAX_TOKENS:512}
+selfask.api-first.enabled: ${SELFASK_API_FIRST_ENABLED:true}
+selfask.api-first.route: ${SELFASK_API_ROUTE:api3}
+selfask.api-first.timeout-ms: ${SELFASK_API_TIMEOUT_MS:2500}
+selfask.api-first.max-tokens: ${SELFASK_API_MAX_TOKENS:256}
 
 # RAG defaults
 retrieval:
@@ -254,6 +266,19 @@ embedding:
   dimension-guard-mode: ${EMBEDDING_DIM_GUARD_MODE:WARN_ONLY}
   log-dimension-mismatch: ${EMBEDDING_LOG_DIM_MISMATCH:true}
   timeout-seconds: ${EMBED_TIMEOUT_SECONDS:30}
+
+  # API-first query-embed lane (default ON; SSOT
+  # docs/agents-rules/DEMO1-EMBEDDING-API-FIRST.md). Rollback:
+  # EMBED_API_LANE_ENABLED=false. Activates only when
+  # api-lane.dimensions == embedding.dimensions (vector index dim); any API
+  # error falls back to the local delegate, no retry on 401/403/429.
+  api-lane:
+    enabled: ${EMBED_API_LANE_ENABLED:true}
+    base-url: ${EMBED_API_LANE_BASE_URL:https://api.openai.com/v1}
+    api-key: ${EMBED_API_LANE_KEY:${OPENAI_API_KEY:}}
+    model: ${EMBED_API_LANE_MODEL:text-embedding-3-small}
+    dimensions: ${EMBED_API_LANE_DIMENSIONS:${EMBED_DIMENSIONS:1536}}
+    timeout-seconds: ${EMBED_API_LANE_TIMEOUT_SECONDS:${EMBED_TIMEOUT_SECONDS:30}}
 
   fallback:
     enabled: ${EMBED_FALLBACK_ENABLED:false}
@@ -324,10 +349,38 @@ openai:
 # ?????????????????????????????????????????????????????????????????????
 nova:
   orch:
+
+    # API-first lane for the bounded meta-verify/correction calls inside the
+    # final answer verification chain; the local highModel remains the fallback.
+    fact-verify:
+      api-first:
+        enabled: ${NOVA_FACT_VERIFY_API_FIRST_ENABLED:true}
+        route: ${NOVA_FACT_VERIFY_API_FIRST_ROUTE:api3}
+        timeout-ms: ${NOVA_FACT_VERIFY_API_FIRST_TIMEOUT_MS:2500}
+        max-tokens: ${NOVA_FACT_VERIFY_API_FIRST_MAX_TOKENS:512}
+
+    # API-first lane for the bounded status-judge call inside the same chain;
+    # the local judgeChatModel remains the fallback.
+    fact-status:
+      api-first:
+        enabled: ${NOVA_FACT_STATUS_API_FIRST_ENABLED:true}
+        route: ${NOVA_FACT_STATUS_API_FIRST_ROUTE:api3}
+        timeout-ms: ${NOVA_FACT_STATUS_API_FIRST_TIMEOUT_MS:2500}
+        max-tokens: ${NOVA_FACT_STATUS_API_FIRST_MAX_TOKENS:512}
+
     overdrive:
       enabled: true
       auto-activate-compression: true
       mark-compression-mode: true
+
+    # API-first lane for the bounded claim-judge calls inside the final answer
+    # verification chain; the local judgeChatModel remains the fallback.
+    claim-verify:
+      api-first:
+        enabled: ${NOVA_CLAIM_VERIFY_API_FIRST_ENABLED:true}
+        route: ${NOVA_CLAIM_VERIFY_API_FIRST_ROUTE:api3}
+        timeout-ms: ${NOVA_CLAIM_VERIFY_API_FIRST_TIMEOUT_MS:2500}
+        max-tokens: ${NOVA_CLAIM_VERIFY_API_FIRST_MAX_TOKENS:512}
 
     # Massive Parallel Query Expansion (disabled by default)
     extremez:
@@ -356,6 +409,20 @@ nova:
     # Thread-interrupt hygiene for pooled web-search threads
     interrupt-hygiene:
       enabled: true
+
+    # Query disambiguation API-first lane: one bounded registered cloud route
+    # (LlmRouterAspect.apiAttempt - never enters local/auto fallback) before the
+    # local llm.fast lane; local stays the last resort. seed-short-skip avoids an
+    # LLM hop for short queries already resolved by a protected-term seed.
+    disambiguation:
+      api-first:
+        enabled: ${NOVA_DISAMBIG_API_FIRST_ENABLED:true}
+        route: ${NOVA_DISAMBIG_API_ROUTE:api3}
+        timeout-ms: ${NOVA_DISAMBIG_API_TIMEOUT_MS:2500}
+        max-tokens: ${NOVA_DISAMBIG_API_MAX_TOKENS:256}
+      seed-short-skip:
+        enabled: ${NOVA_DISAMBIG_SEED_SHORT_SKIP_ENABLED:true}
+        max-chars: ${NOVA_DISAMBIG_SEED_SHORT_SKIP_MAX_CHARS:40}
 
     # ?????????????????????????????????????????????????????????????????????
     # OpenAI Chat/Responses endpoint compatibility guard
@@ -468,7 +535,7 @@ nova:
         mode: WEAK_REORDER
         naver-trace-timeout-cooldown-seconds: 30
         circuit-open-cooldown-seconds: 60
-        disambig-fallback-cooldown-seconds: 15
+        disambig-fallback-cooldown-seconds: 120
 
       # Optional: more precise circuit-open counting via Resilience4j events
       resilience4j-events:
@@ -481,8 +548,8 @@ nova:
 llmrouter:
   enabled: true
   api-first:
-    enabled: ${LLMROUTER_API_FIRST:false}
-    route-order: ${LLMROUTER_API_FIRST_ROUTE_ORDER:api3,gemini-pro,mistral-medium,openai-balanced,openai-premium}
+    enabled: ${LLMROUTER_API_FIRST:true}
+    route-order: ${LLMROUTER_API_FIRST_ROUTE_ORDER:openai-economy,openai-balanced,openai-premium,mistral-medium,gemini-pro,api3}
   fallback-when-openai-missing: ${LLMROUTER_FALLBACK_WHEN_OPENAI_MISSING:true}
   cooldown-ms: 20000
 
@@ -518,7 +585,7 @@ llmrouter:
       enabled: ${LLMROUTER_API3_ENABLED:true}
       provider: groq
       stage: chat
-      fallback-only: ${LLMROUTER_API3_FALLBACK_ONLY:true}
+      fallback-only: ${LLMROUTER_API3_FALLBACK_ONLY:false}
       response-model-verification-required: true
       name: ${LLMROUTER_API3_NAME:openai/gpt-oss-120b}
       base-url: ${LLMROUTER_API3_BASE_URL:https://api.groq.com/openai/v1}
@@ -550,7 +617,7 @@ llmrouter:
       stage: chat
       fallback-only: true
       response-model-verification-required: true
-      name: ${LLMROUTER_GEMINI_PRO_NAME:gemini-2.5-pro}
+      name: ${LLMROUTER_GEMINI_PRO_NAME:gemini-3.8-flash}
       base-url: ${LLMROUTER_GEMINI_PRO_BASE_URL:https://generativelanguage.googleapis.com/v1beta/openai}
       credential-env: GEMINI_API_KEY
       min-context-tokens: ${LLMROUTER_GEMINI_PRO_MIN_CONTEXT_TOKENS:1048576}
@@ -646,12 +713,30 @@ prompt-pose:
 # UAW (Autolearn) gate / dataset internal API (Nova Overlay)
 # ?????????????????????????????????????????????????????????????????????
 query-transformer:
+  # Query rewrite API-first lane: one bounded registered cloud route
+  # (LlmRouterAspect.apiAttempt - never enters local/auto fallback) before the
+  # local llm.fast lane; local stays the last resort.
+  api-first:
+    enabled: ${QUERY_TRANSFORMER_API_FIRST_ENABLED:true}
+    route: ${QUERY_TRANSFORMER_API_ROUTE:api3}
+    timeout-ms: ${QUERY_TRANSFORMER_API_TIMEOUT_MS:1500}
+    max-tokens: ${QUERY_TRANSFORMER_API_MAX_TOKENS:256}
   llm:
     timeout-ms-hint: 2000
     inflight-timeout-ms: ${QUERY_TRANSFORMER_INFLIGHT_TIMEOUT_MS:4000}
     # Coalesce window for qtx soft-cooldown pulses (ms).
     # Helps avoid cooldown accumulation spikes when LLM loading/timeout repeats in a tight loop.
     soft-cooldown-coalesce-window-ms: ${QUERY_TRANSFORMER_SOFT_COOLDOWN_COALESCE_WINDOW_MS:750}
+
+# Query analysis API-first lane: one bounded registered cloud route
+# (LlmRouterAspect.apiAttempt - never enters local/auto fallback) before the
+# local llm.fast lane; local stays the last resort.
+query-analysis:
+  api-first:
+    enabled: ${QUERY_ANALYSIS_API_FIRST_ENABLED:true}
+    route: ${QUERY_ANALYSIS_API_ROUTE:api3}
+    timeout-ms: ${QUERY_ANALYSIS_API_TIMEOUT_MS:1500}
+    max-tokens: ${QUERY_ANALYSIS_API_MAX_TOKENS:512}
 
 uaw:
   # Autolearn "?ъ슜??遺?? ?먮떒?먯꽌 GET/HEAD ?대쭅???ъ슜???쒕룞?쇰줈 蹂댁? ?딅룄濡?

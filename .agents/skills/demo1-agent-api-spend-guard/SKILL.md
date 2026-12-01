@@ -1,6 +1,6 @@
 ---
 name: demo1-agent-api-spend-guard
-description: "Use during demo-1 vibe-coding/verification when API credits may burn from probes"
+description: "Use during demo-1 vibe-coding/verification when API credits may burn from probes · API 비용"
 ---
 
 # Demo1 Agent API Spend Guard
@@ -11,7 +11,9 @@ description: "Use during demo-1 vibe-coding/verification when API credits may bu
 - `docs/AGENT_API_SPEND_GUARD.md`
 - `docs/API_ROUTING_SPEC.md`
 
-## Agent spend order (SSOT — 2026-10-03)
+## Agent spend order (SSOT — 2026-10-03; SUPERSEDED(2026-10-24, `docs/agents-rules/DEMO1-ECONOMY-DEVIN-FIRST.md` §3))
+
+- SUPERSEDED(2026-10-24, `docs/agents-rules/DEMO1-ECONOMY-DEVIN-FIRST.md` §3): current order = **Devin (swe-2-max unlimited) → OAuth (`chatgpt-oauth:*` / `gpt-5.6-luna` / Codex OAuth first) → external paid API → free tier → local Ollama last** (Codex credits = occasional lane; quota exhausted 10/31); the 1–4 numbered list below is the 2026-10-03 record kept for provenance.
 
 For agent sessions (Codex / Devin / Grok CLI / Cline vibe coding and
 verification) the model·cost priority is **capability-first** — strong models
@@ -92,3 +94,13 @@ ext=user-self-verify|await-restart-approval.
   레인만 사용(`python -B scripts/test_model_policy.py resolve --purpose <p>`,
   skill `demo1-test-model-policy`). 로컬로 조용히 폴백되면 그 검증은 PASS가
   아니다. 2026-12-31부터 로컬 레인 재허용.
+
+## Update 2026-10-14 → 10-17 (merged 2026-11-02 from grokbot-handoff copy; newer user decisions — where they conflict, the 2026-10-24 order above wins)
+
+- Agent model calls: unlimited OAuth/login lanes first (ChatGPT login, Codex credits, Devin SWE-2 Max free until 2026-11-30). Paid Gemini API only for what OAuth can't do (vision, embedding).
+- Paid API is a **cap, not a target**. Brief wording: "기본은 무료, 무료로 안 되는 일에만 유료 호출, 하루 <cap>원 이하, 꼭 쓸 필요 없음". Never write "paid 0" by default, and never a bare number that reads like a budget to spend.
+- Amounts in KRW (KST day): latest user statement 2026-10-17 = about 1,000원/day for paid services; Gemini governor was set to 2,000원/day; AI Studio project monthly cap ₩20,000 (resets 1st, PT). Use the tighter of day and month (remaining month ÷ remaining days). Confirm the current number in memory before writing it.
+- Gemini spend governor (Devin-built tool): count cost locally per call from tokens **including thinking tokens**, keep sub-won decimals; ≥70% → cheaper Flash, ≥90% → mock/free only, 100% → block; log usage in the channel before calls. Don't scrape the AI Studio console (login + hours of delay).
+- PC doc `DEMO1-TEST-SPEND-CAP.md` may lag; queue a fix brief rather than trusting it.
+
+- **Update 2026-10-24 11:56 (OAuth-first + unlimited Devin):** Devin (`swe-2-max`) is unlimited — use it freely and aggressively in parallel (~10 file-disjoint sessions standing per user 2026-10-31, cap = dispatch.config.json maxConcurrent 20). For model/API quota, ALWAYS use OAuth (`chatgpt-oauth:*`, `gpt-5.6-luna`, Codex OAuth) first before any paid API.

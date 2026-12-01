@@ -92,7 +92,7 @@ test('input POST failure is not retried by reconnect or duplicate change', async
   assert.equal(f.calls.filter(r => r.route === 'input').length, 1); assert.equal(f.c.state.error.code, 'outcome-unknown'); assert.ok(!JSON.stringify(f.c.state).includes('private error')); f.c.dispose();
 });
 test('hung bootstrap has deadline and hidden page stops retry loop', async () => {
-  const f = fixture(() => new Promise(() => {})); f.c.start(); await f.run(4000);
+  const f = fixture(() => new Promise(() => {})); f.c.start(); await f.run(10000);
   assert.equal(f.c.state.connection, 'RECONNECTING'); f.c.pause(); assert.equal(f.timers.size, 0); f.c.dispose();
 });
 test('server preparing recovers automatically and rate retry is respected', async () => {
@@ -148,4 +148,67 @@ test('pause preserves a committed input and resume receives its card without rep
   f.c.start(); await flush(); await done;
   assert.equal(f.c.state.phase, 'RESULT'); assert.equal(f.c.state.result.answer, '합성 결과');
   assert.equal(f.calls.filter(r => r.route === 'input').length, 1); f.c.dispose();
+});
+
+
+test('ordinary poll still times out after four seconds and pause stops its retry', async () => {
+  const f = fixture(r => r.route === 'poll' ? new Promise(() => {}) : Promise.resolve(response(view())));
+  try {
+    f.c.start(); await flush(); await f.run(1000); await f.run(4000);
+    assert.equal(f.c.state.connection, 'RECONNECTING');
+    f.c.pause(); assert.equal(f.timers.size, 0);
+  } finally { f.c.dispose(); }
+});
+
+test('resume before input acceptance still recovers the committed result without replay', async () => {
+  let accept, answerReady = false;
+  const card = {requestId:id,text:'synthetic resumed answer',detailPages:['synthetic resumed answer'],sourceTitles:[],kind:'RAG'};
+  const f = fixture(r => r.route === 'input' ? new Promise(resolve => { accept = resolve; }) :
+    Promise.resolve(response(view(r.route === 'poll' ? {requestId:id,reason:answerReady?'RAG_ANSWER':'QUESTION',processing:!answerReady,card:answerReady?card:null} : {}))));
+  try {
+    f.c.start(); await flush(); f.c.setMessage('synthetic committed input'); const done = f.c.submit(); await flush();
+    f.c.pause(); f.c.start(); await flush(); assert.equal(f.c.state.phase, 'LOADING');
+    accept(response(view({requestId:id,reason:'QUESTION',processing:true}))); await flush();
+    answerReady = true; await f.run(1000);
+    assert.equal(f.c.state.phase, 'RESULT'); assert.equal(f.c.state.result.answer, 'synthetic resumed answer');
+    assert.equal(f.calls.filter(r => r.route === 'input').length, 1); await done;
+  } finally { f.c.dispose(); }
+});
+
+for (const mismatch of ['current-session','current-epoch','response-session','response-epoch','response-request']) {
+  test('paused input cannot retain a retired turn after ' + mismatch + ' changes', async () => {
+    const other = '22345678-1234-4234-8234-123456789abc'; let accept, changed = false;
+    const current = () => changed ? (mismatch === 'current-session' ? {assistId:other} : {epoch:2}) : {};
+    const f = fixture(r => r.route === 'input' ? new Promise(resolve => { accept = resolve; }) : Promise.resolve(response(view(current()))));
+    try {
+      f.c.start(); await flush(); f.c.setMessage('synthetic retired input'); const done = f.c.submit(); await flush(); f.c.pause();
+      if (mismatch.startsWith('current-')) { changed = true; await f.c.reconnect({preserveSession:false}); await flush(); }
+      const late = {requestId:id,reason:'QUESTION',processing:true};
+      if (mismatch === 'response-session') late.assistId = other;
+      if (mismatch === 'response-epoch') late.epoch = 2;
+      if (mismatch === 'response-request') late.requestId = other;
+      accept(response(view(late))); await flush(); f.c.start(); await flush(); f.c.setMessage('synthetic new draft');
+      assert.equal(f.c.canSubmit(), true, 'retired input must not hold a new draft');
+      assert.equal(f.c.state.result, null); assert.equal(f.calls.filter(r => r.route === 'input').length, 1); await done;
+    } finally { f.c.dispose(); }
+  });
+}
+
+test('late paused input cannot clear the next submitted turn or display its old answer', async () => {
+  const nextId = '22345678-1234-4234-8234-123456789abc'; let sequence = 0, answerReady = false;
+  const inputs = [], card = {requestId:nextId,text:'synthetic next answer',detailPages:['synthetic next answer'],sourceTitles:[],kind:'RAG'};
+  const f = fixture(r => r.route === 'input' ? new Promise(resolve => inputs.push({request:r.body,resolve})) :
+    Promise.resolve(response(view(r.route === 'poll' && answerReady ? {requestId:nextId,reason:'RAG_ANSWER',processing:false,card} : {}))),
+    {uuid:() => sequence++ < 2 ? id : nextId});
+  try {
+    f.c.start(); await flush(); f.c.setMessage('synthetic old input'); const oldDone = f.c.submit(); await flush();
+    f.c.pause(); f.c.clearDraft(); f.c.start(); await flush(); f.c.setMessage('synthetic next input'); const nextDone = f.c.submit(); await flush();
+    assert.equal(inputs.length, 2); assert.equal(inputs[0].request.requestId, id); assert.equal(inputs[1].request.requestId, nextId);
+    inputs[0].resolve(response(view({requestId:id,reason:'QUESTION',processing:true}))); await flush();
+    assert.equal(f.c.state.phase, 'LOADING'); assert.equal(f.c.state.result, null); assert.equal(f.c.canSubmit(), false);
+    inputs[1].resolve(response(view({requestId:nextId,reason:'QUESTION',processing:true}))); await flush();
+    answerReady = true; await f.run(1000); await nextDone; await oldDone;
+    assert.equal(f.c.state.phase, 'RESULT'); assert.equal(f.c.state.result.answer, 'synthetic next answer');
+    assert.equal(f.calls.filter(r => r.route === 'input').length, 2);
+  } finally { f.c.dispose(); }
 });

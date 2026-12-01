@@ -240,7 +240,7 @@ class ChatWorkflowAgentVisibleDebugEvidenceTest {
 
         assertTrue(predicate > 0, "stream/sync controller should reuse the direct debug predicate");
         assertTrue(firstPrefetch > predicate, "direct debug predicate should run before controller web prefetch");
-        assertTrue(source.contains("__finalUseWeb = __finalUseWeb && !__directDebugAnswer;"),
+        assertTrue(source.contains("__finalUseWeb = __finalUseWeb && !__localSocialReply && !__directDebugAnswer;"),
                 "direct debug/status questions should disable controller web prefetch");
         assertTrue(source.contains("&& !__directDebugAnswer"),
                 "direct debug/status questions should disable controller vector/RAG prefetch");

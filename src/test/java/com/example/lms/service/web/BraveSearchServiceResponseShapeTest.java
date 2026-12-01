@@ -334,6 +334,129 @@ class BraveSearchServiceResponseShapeTest {
         } finally { recorder.close(); }
     }
 
+
+    @Test
+    void nonemptyResultsWithoutUsableItemsFailAsParseErrorsWithReceiptPreserved() {
+        for (String results : java.util.List.of(
+                "[42]", "[null]", "[{}]", "[\"x\"]",
+                "[{\"title\":\" \",\"description\":\"\\t\",\"url\":\"\"}]",
+                "[{\"title\":\"\\u0000\",\"description\":\"\\u0000\"}]",
+                "[{\"title\":\"\\u0000\\u2002\\u0000\"}]",
+                "[{\"title\":null,\"description\":{},\"url\":[]}]",
+                "[{\"unmapped\":\"malformed-entry-sentinel\"}]", "[[],{},null]")) {
+            clearContext();
+            BraveSearchService service = enabledService();
+            RestTemplate restTemplate = (RestTemplate) ReflectionTestUtils.getField(service, "restTemplate");
+            MockRestServiceServer server = MockRestServiceServer.bindTo(restTemplate).build();
+            server.expect(request -> assertFalse(request.getURI().toString().isBlank()))
+                    .andRespond(withSuccess(
+                            "{\"type\":\"search\",\"query\":{},\"web\":{\"results\":" + results + "}}",
+                            MediaType.APPLICATION_JSON));
+
+            BraveSearchResult result = service.searchWithMeta("unusable result items fixture", 5);
+
+            server.verify();
+            assertEquals(BraveSearchResult.Status.EXCEPTION, result.status());
+            assertEquals(Integer.valueOf(200), result.httpStatus());
+            assertEquals(java.util.List.of(), result.snippets());
+            assertEquals("json-parse-error", result.message());
+            assertEquals("json-parse-error", TraceStore.getString("web.brave.failureReason"));
+            java.util.List<?> runs = (java.util.List<?>) TraceStore.get("web.brave.attempt.runs");
+            org.junit.jupiter.api.Assertions.assertNotNull(runs);
+            assertFalse(runs.isEmpty());
+            java.util.Map<?, ?> row = (java.util.Map<?, ?>) runs.get(runs.size() - 1);
+            assertEquals("brave", row.get("provider"));
+            assertEquals(Boolean.TRUE, row.get("providerReceiptObserved"));
+            assertEquals(200, ((Number) row.get("httpStatus")).intValue());
+            assertEquals("EXCEPTION", row.get("outcome"));
+            assertEquals("json-parse-error", row.get("failureReason"));
+            assertFalse(Boolean.TRUE.equals(TraceStore.get("web.brave.providerSuccess")));
+            assertFalse(String.valueOf(TraceStore.getAll()).contains("malformed-entry-sentinel"));
+        }
+    }
+
+    @Test
+    void usableMixedAndSparseResultItemsPreserveExistingSnippetMapping() {
+        java.util.Map<String, String> cases = new java.util.LinkedHashMap<>();
+        cases.put("[{\"title\":\"title only\"}]", "title only");
+        cases.put("[{\"description\":\"description only\"}]", "description only");
+        cases.put("[{\"url\":\"https://fixture.invalid/item\"}]", "URL: https://fixture.invalid/item");
+        cases.put("[42,null,{},\"x\",{\"description\":\"usable\"},{\"title\":\"unused\"}]", "usable");
+        cases.put("[{\"title\":42}]", "42");
+        cases.put("[{\"description\":true}]", "true");
+        cases.put("[{\"url\":\"\\u0000\"}]", "URL:");
+        for (var fixture : cases.entrySet()) {
+            clearContext();
+            BraveSearchService service = enabledService();
+            RestTemplate restTemplate = (RestTemplate) ReflectionTestUtils.getField(service, "restTemplate");
+            MockRestServiceServer server = MockRestServiceServer.bindTo(restTemplate).build();
+            server.expect(request -> assertFalse(request.getURI().toString().isBlank()))
+                    .andRespond(withSuccess(
+                            "{\"type\":\"search\",\"query\":{},\"web\":{\"results\":" + fixture.getKey() + "}}",
+                            MediaType.APPLICATION_JSON));
+
+            BraveSearchResult result = service.searchWithMeta("usable result items fixture", 1);
+
+            server.verify();
+            assertEquals(BraveSearchResult.Status.OK, result.status());
+            assertEquals(java.util.List.of(fixture.getValue()), result.snippets());
+            assertFalse(Boolean.TRUE.equals(TraceStore.get("web.brave.webAbsent")));
+        }
+    }
+
+    @Test
+    void malformedTwoHundredReceiptCannotRecoverPriorBraveFailure() {
+        int index = 0;
+        for (String results : java.util.List.of("[42]", "[null]", "[{}]")) {
+            clearContext();
+            var recorder = new ApiFailureRecorder(mock(DebugEventStore.class),
+                    temporary.resolve("malformed-receipt-" + index++ + ".json").toString());
+            try {
+                var failed = enabledService();
+                ReflectionTestUtils.setField(failed, "apiFailureRecorder", recorder);
+                var denied = MockRestServiceServer.bindTo(
+                        (RestTemplate) ReflectionTestUtils.getField(failed, "restTemplate")).build();
+                denied.expect(request -> {}).andRespond(withStatus(HttpStatus.UNAUTHORIZED).body("{}"));
+                assertEquals(BraveSearchResult.Status.HTTP_ERROR, failed.searchWithMeta("failed search fixture", 1).status());
+                denied.verify();
+                assertEquals(1, recorder.snapshot().size());
+                assertEquals(1L, recorder.snapshot().get(0).consecutive());
+                org.junit.jupiter.api.Assertions.assertNull(recorder.snapshot().get(0).recoveredAt());
+
+                clearContext();
+                var malformed = enabledService();
+                ReflectionTestUtils.setField(malformed, "apiFailureRecorder", recorder);
+                var response = MockRestServiceServer.bindTo(
+                        (RestTemplate) ReflectionTestUtils.getField(malformed, "restTemplate")).build();
+                response.expect(request -> {}).andRespond(withSuccess(
+                        "{\"type\":\"search\",\"query\":{},\"web\":{\"results\":" + results + "}}",
+                        MediaType.APPLICATION_JSON));
+                assertEquals(BraveSearchResult.Status.EXCEPTION,
+                        malformed.searchWithMeta("malformed receipt fixture", 1).status());
+                response.verify();
+                org.junit.jupiter.api.Assertions.assertTrue(recorder.snapshot().stream()
+                        .anyMatch(row -> "brave".equals(row.provider()) && Integer.valueOf(401).equals(row.httpStatus())));
+                for (var incident : recorder.snapshot()) {
+                    assertEquals("brave", incident.provider());
+                    assertEquals("search", incident.scope());
+                    org.junit.jupiter.api.Assertions.assertTrue(incident.consecutive() > 0);
+                    org.junit.jupiter.api.Assertions.assertNull(incident.recoveredAt());
+                    org.junit.jupiter.api.Assertions.assertNull(incident.lastSuccessAt());
+                }
+                java.util.List<?> runs = (java.util.List<?>) TraceStore.get("web.brave.attempt.runs");
+                org.junit.jupiter.api.Assertions.assertNotNull(runs);
+                assertFalse(runs.isEmpty());
+                java.util.Map<?, ?> row = (java.util.Map<?, ?>) runs.get(runs.size() - 1);
+                assertEquals(Boolean.TRUE, row.get("providerReceiptObserved"));
+                assertEquals("EXCEPTION", row.get("outcome"));
+                assertEquals("json-parse-error", row.get("failureReason"));
+                assertFalse(row.containsKey("recoveredAt"));
+            } finally {
+                recorder.close();
+            }
+        }
+    }
+
     private static BraveSearchService enabledService() {
         BraveSearchService service = new BraveSearchService(new BraveSearchProperties(
                 true,

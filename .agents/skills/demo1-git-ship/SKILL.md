@@ -1,11 +1,18 @@
 ---
 name: demo1-git-ship
-description: Use when the user explicitly asks to commit/push the demo-1 tree in chat ("커밋해줘"/"푸시해줘") — Git-Ship.bat drives the safe status/junk/scan/commit/push/verify lane; never for agent-owned path commits (agent_git_vibe_commit.py) or anything without --apply + approval env.
+redirect: demo1-git-vibe-workflow
+description: >-
+  Redirect alias → demo1-git-vibe-workflow — 커밋·git 정리 진입(git_ship_easy).
 ---
 
 # demo1-git-ship
 
 SSOT: `docs/agents-rules/demo1-git-ship.md` — read it before running.
+
+Agent entry: `python -B scripts/git_ship_easy.py <subcommand>`; usage:
+`docs/agent-tooling/git-tools-unified-ko.md`. Named `ship` delegates only to
+`agent_git_vibe_commit.py` and defaults to dry-run; `pr`/`ci` are read-only.
+The legacy BAT/menu examples below retain their existing user workflow.
 
 ```
 Git-Ship.bat status          # branch/upstream/staged/index.lock

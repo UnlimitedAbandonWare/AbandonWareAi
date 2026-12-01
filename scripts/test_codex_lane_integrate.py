@@ -92,12 +92,29 @@ class IntegrateGateTests(unittest.TestCase):
                             for r in row["reasons"]))
 
     def test_closed_lane_matching_sha_ready_with_command(self):
+        workspace = ROOT / "scratch"
+        workspace.mkdir(exist_ok=True)
+        plan_bytes = (self.root / PLAN_BASE / PLAN / "plan.json").read_bytes()
+        work = tempfile.TemporaryDirectory(prefix="awx-int-snapshot-", dir=workspace)
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        (self.root / JBASE).mkdir(parents=True)
+        (self.root / "scripts").mkdir()
+        plan_path = self.root / PLAN_BASE / PLAN / "plan.json"
+        plan_path.parent.mkdir(parents=True)
+        plan_path.write_bytes(plan_bytes)
         target = self.root / "scripts" / "a.py"
         target.write_text("print('a')\n", encoding="utf-8")
         sha = hashlib.sha256(target.read_bytes()).hexdigest()
         task = "lane-a-done-llmm"
         self.lane_journal(task, "A", status="closed",
                           tests=["gradlew test --tests com.example.FooTest"])
+        subprocess.run(
+            [sys.executable, "-B", str(ROOT / "scripts" / "foreign_hunk_preserve_check.py"),
+             "--root", str(self.root), "snapshot", "--out",
+             str(self.root / JBASE / task / "foreign-hunk-snapshot.json"),
+             "--path", "scripts/a.py"],
+            check=True, capture_output=True, timeout=30)
         self.seal(task, {"scripts/a.py": sha})
         proc, row = self.call("check", "--plan", PLAN, "--json")
         self.assertEqual(proc.returncode, 0, json.dumps(row)[:400])

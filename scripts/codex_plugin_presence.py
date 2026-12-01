@@ -28,7 +28,8 @@ SCHEMA = "awx.codex-plugin-presence.v1"
 PLUGIN_SECTION_RE = re.compile(r'^\s*\[\s*plugins\."([^"]+)"\s*\]\s*$')
 MCP_SECTION_RE = re.compile(
     r'^\s*\[\s*mcp_servers\.(?:"([^"]+)"|([\w.-]+?))(?:\.env)?\s*\]\s*$')
-ENABLED_RE = re.compile(r"^\s*enabled\s*=\s*(true|false)\s*$", re.IGNORECASE)
+ENABLED_RE = re.compile(r"^\s*enabled\s*=\s*(true|false)\s*(?:#.*)?$", re.IGNORECASE)
+COMMAND_RE = re.compile(r'^\s*command\s*=\s*"([^"]*)"\s*$')
 SKILL_LANE_RE = re.compile(r"^-\s+\*\*(.+?)\*\*")
 
 # lane -> cache/plugin id candidates (names only; never values)
@@ -60,10 +61,13 @@ LANE_MCP = {"GLM assist": ["glm_agent"],
 LANE_LABEL_ALIAS = {"web research": "exa"}
 
 
-def parse_config(config_path: Path) -> tuple[dict, set]:
-    """Return ({plugin_id@market: enabled}, {mcp_server_names}) — names only."""
+def parse_config(config_path: Path) -> tuple[dict, dict]:
+    """Return ({plugin_id@market: enabled}, {mcp_name: {enabled, command}}).
+
+    names+flags only — env values are never collected. The `.env`
+    sub-section is tracked so its keys are not mistaken for command lines."""
     plugins: dict[str, bool] = {}
-    mcps: set[str] = set()
+    mcps: dict[str, dict] = {}
     if not config_path.is_file():
         return plugins, mcps
     section = ""
@@ -75,8 +79,9 @@ def parse_config(config_path: Path) -> tuple[dict, set]:
         m = MCP_SECTION_RE.match(raw)
         if m:
             name = m.group(1) or m.group(2)
-            section = "mcp:" + name
-            mcps.add(name)
+            mcps.setdefault(name, {"enabled": True, "command": None})
+            section = ("mcp-env:" if raw.strip().rstrip("]").strip().endswith(".env")
+                       else "mcp:") + name
             continue
         if raw.strip().startswith("["):
             section = ""
@@ -85,7 +90,29 @@ def parse_config(config_path: Path) -> tuple[dict, set]:
             em = ENABLED_RE.match(raw)
             if em:
                 plugins[section[7:]] = em.group(1).lower() == "true"
+        elif section.startswith("mcp:"):
+            name = section[4:]
+            em = ENABLED_RE.match(raw)
+            if em:
+                mcps[name]["enabled"] = em.group(1).lower() == "true"
+            cm = COMMAND_RE.match(raw)
+            if cm:
+                mcps[name]["command"] = cm.group(1)
     return plugins, mcps
+
+
+def _mcp_usable(info: dict) -> bool:
+    """ENABLED로 보고하려면 enabled!=false 이고 command가 있어야 한다.
+    command가 로컬 경로 형태면 디스크 존재까지 확인한다 (F1)."""
+    if not info or info.get("enabled") is False:
+        return False
+    cmd = (info.get("command") or "").strip()
+    if not cmd:
+        return False
+    first = cmd.split()[0].strip("\"'")
+    if re.match(r"^[A-Za-z]:", first) or "/" in first or "\\" in first:
+        return Path(first).is_file()
+    return True
 
 
 def list_cache(codex_home: Path) -> set:
@@ -226,10 +253,13 @@ def build_report(root: Path, codex_home: Path, config: Path,
     for lane, ids in LANES:
         names = sess_ids | {i for i in sess_names}
         status, matched = lane_status(ids, plugins, cache, names)
-        # connector apps surface under appName, not plugin id
+        # connector apps surface under appName, not plugin id — require
+        # exact/full-id or lane-name match; a generic "app"/"dev" prefix
+        # segment must not mark the lane visible (F2)
         if status != "VISIBLE_IN_LAST_SESSION":
             app_hits = [a for a in sess["apps"]
-                        if any(pid.split("-")[0] in a.lower() or
+                        if any(pid.lower() in a.lower() or
+                               pid.lower() == a.lower() or
                                (lane.split()[0].lower() in a.lower())
                                for pid in ids)]
             if app_hits:
@@ -243,9 +273,12 @@ def build_report(root: Path, codex_home: Path, config: Path,
     for row in rows:
         for mcp_name in LANE_MCP.get(row["lane"], []):
             if mcp_name in mcps:
-                if row["status"] in ("UNKNOWN", "NOT_ENABLED"):
-                    row["status"] = "ENABLED"
-                row["cacheHit"].append(f"mcp:{mcp_name}")
+                if _mcp_usable(mcps[mcp_name]):
+                    if row["status"] in ("UNKNOWN", "NOT_ENABLED"):
+                        row["status"] = "ENABLED"
+                    row["cacheHit"].append(f"mcp:{mcp_name}")
+                else:
+                    row["cacheHit"].append(f"mcp:{mcp_name}(unusable)")
     declared = {l for l, _ in LANES}
     missing = []
     for s in skill_lanes(skill_path):

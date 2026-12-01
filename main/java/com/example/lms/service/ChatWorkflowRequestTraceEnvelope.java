@@ -70,7 +70,7 @@ final class ChatWorkflowRequestTraceEnvelope {
                 }
                 if (row.get("recoveredAt") instanceof String time) {
                     try { safe.put("recoveredAt", java.time.Instant.parse(time).toString()); }
-                    catch (RuntimeException invalidTime) { /* no unverified recovery timestamp */ }
+                    catch (RuntimeException invalidTime) { /* no unverified recovery timestamp */ System.getLogger(ChatWorkflowRequestTraceEnvelope.class.getName()).log(System.Logger.Level.DEBUG,"recoveredAt parse failed; timestamp omitted");}
                 }
                 accepted.add(Map.copyOf(safe));
             }

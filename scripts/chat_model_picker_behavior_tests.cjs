@@ -304,7 +304,7 @@ test("first-session list with no candidate keeps server default", async () => {
   }
 });
 
-test("first-session list survives factory preferences arriving before catalog", async () => {
+test("first-session list survives factory preferences arriving before catalog", async (t) => {
   const ui = firstSessionHarness();
   ui.select.dataset.firstSessionModel = "chatgpt-oauth:gpt-5.6-sol,chatgpt-oauth:gpt-5.5";
   Object.defineProperty(ui.select, "options", { get: () => walk(ui.select).filter(node => node.tag === "option") });
@@ -315,16 +315,23 @@ test("first-session list survives factory preferences arriving before catalog", 
   const rag = ui.doc.createElement("input"); rag.setAttribute("id", "useRagToggle");
   rag.type = "checkbox"; rag.checked = false;
   rag.addEventListener("change", ui.context.handleControlChange);
-  ui.doc.append(search, execution, rag);
+  const rescue = ui.doc.createElement("input"); rescue.setAttribute("id", "googleSearchRescueToggle");
+  rescue.type = "checkbox"; rescue.checked = false;
+  ui.doc.append(search, execution, rag, rescue);
+  assert.equal(ui.doc.getElementById("googleSearchRescueToggle"), rescue, "required bridge control must exist before installation");
   const picker = createPicker(ui.doc, { fetch: async () => jsonResponse([
     row(1, { id: "chatgpt-oauth:gpt-5.5" }), row(2), row(3, { id: "chatgpt-oauth:gpt-5.6-sol" })
   ]), storage: ui.storage, sessionStorage: ui.session, autostart: false });
+  let preferenceReads = 0;
   installBridge({ document: ui.doc, sessionStorage: ui.session, localStorage: ui.storage,
-    Event, CustomEvent, addEventListener() {}, fetch: async () => ({ ok: true, redirected: false,
+    Event, CustomEvent, addEventListener() {}, fetch: async () => (preferenceReads++, { ok: true, redirected: false,
       json: async () => ({ revision: 0, hash: null, defaultsVersion: "test", overrides: {},
         effective: { model: "chatgpt-oauth:gpt-5.5", modelSelectionMode: "preferred", useRag: true },
         factoryDefaults: {}, sources: { model: "FACTORY", modelSelectionMode: "FACTORY", useRag: "FACTORY" } }) }) });
+  assert.equal(ui.select.dataset.awxSettingsBridge, "bound", "bridge must install with all required controls");
   await new Promise(resolve => setImmediate(resolve));
+  assert.equal(preferenceReads, 1, "installed bridge must read the preference endpoint once");
+  t.diagnostic("B5 bridge installed and preference read completed: first-session list survives factory preferences arriving before catalog");
   await picker.refresh(false);
   assert.equal(ui.select.value, "chatgpt-oauth:gpt-5.6-sol");
   assert.equal(ui.mode.value, "preferred");
@@ -417,7 +424,7 @@ test("new chat keeps explicit selection through server preference reapplication"
   assert.equal(ui.mode.value, "strict");
 });
 
-test("stored user search OFF and RAG false survive late server defaults", async () => {
+test("stored user search OFF and RAG false survive late server defaults", async (t) => {
   const stored = { model: "id-2", modelSelectionMode: "strict", executionMode: "AUTO",
     searchMode: "OFF", useRag: false, source: "user" };
   const ui = firstSessionHarness(stored);
@@ -429,17 +436,24 @@ test("stored user search OFF and RAG false survive late server defaults", async 
   const execution = ui.doc.createElement("select"); execution.setAttribute("id", "executionModeSelect");
   execution.options = [{ value: "AUTO" }]; execution.value = "AUTO";
   const rag = ui.doc.createElement("input"); rag.setAttribute("id", "useRagToggle"); rag.type = "checkbox"; rag.checked = false;
-  ui.doc.append(search, execution, rag);
+  const rescue = ui.doc.createElement("input"); rescue.setAttribute("id", "googleSearchRescueToggle");
+  rescue.type = "checkbox"; rescue.checked = false;
+  ui.doc.append(search, execution, rag, rescue);
+  assert.equal(ui.doc.getElementById("googleSearchRescueToggle"), rescue, "required bridge control must exist before installation");
   const picker = createPicker(ui.doc, { fetch: async () => jsonResponse([row(1), row(2)]),
     storage: ui.storage, sessionStorage: ui.session, autostart: false });
   await picker.refresh(false);
+  let preferenceReads = 0;
   installBridge({ document: ui.doc, sessionStorage: ui.session, localStorage: ui.storage,
-    Event, CustomEvent, addEventListener() {}, fetch: async () => ({ ok: true, redirected: false,
+    Event, CustomEvent, addEventListener() {}, fetch: async () => (preferenceReads++, { ok: true, redirected: false,
       json: async () => ({ revision: 0, hash: null, defaultsVersion: "test", overrides: {},
         effective: { model: "id-1", modelSelectionMode: "preferred", executionMode: "AUTO", searchMode: "AUTO", useRag: true },
         factoryDefaults: {}, sources: {} }) }) });
   ui.doc.dispatchEvent({ type: "chat:model-catalog", detail: { ready: true } });
+  assert.equal(ui.select.dataset.awxSettingsBridge, "bound", "bridge must install with all required controls");
   await new Promise(resolve => setImmediate(resolve));
+  assert.equal(preferenceReads, 1, "installed bridge must read the preference endpoint once");
+  t.diagnostic("B5 bridge installed and preference read completed: stored user search OFF and RAG false survive late server defaults");
   assert.equal(ui.select.value, "id-2"); assert.equal(ui.mode.value, "strict");
   assert.equal(search.value, "OFF"); assert.equal(rag.checked, false);
   assert.equal(ui.select.dataset.awxSettingsReady, "ready");

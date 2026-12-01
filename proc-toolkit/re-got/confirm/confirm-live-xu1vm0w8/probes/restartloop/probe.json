@@ -1,0 +1,13 @@
+{
+  "probe": "restartloop",
+  "ok": true,
+  "error_class": "timeout",
+  "suspects": [],
+  "evidence": [
+    "probe deadline exceeded; no simulated delay performed"
+  ],
+  "meta": {
+    "elapsed_ms": 806,
+    "source": "live"
+  }
+}

@@ -2,6 +2,7 @@ package com.example.lms.llm.gateway;
 
 import ai.abandonware.nova.config.LlmRouterProperties;
 import com.example.lms.config.ConfigValueGuards;
+import com.example.lms.guard.KeyResolver;
 import com.example.lms.llm.ModelRuntimeHealthTracker;
 import com.example.lms.search.TraceStore;
 import com.example.lms.llm.spec.ModelSpecRegistry;
@@ -112,16 +113,37 @@ public class HybridLlmGatewayProbeService {
             if (StringUtils.hasText(safeCredentialEnv)) {
                 meta.put("credentialEnv", safeCredentialEnv);
             }
-            if (!hasUsableCredential(credentialEnv)) {
+            boolean providerAliases = switch (provider) {
+                case "groq", "cerebras", "openrouter", "opencode" -> true;
+                default -> false;
+            };
+            String credential = null;
+            String credentialReason = null;
+            if (providerAliases) {
+                // Builders use only these providers' established aliases. A custom
+                // env/account namespace cannot silently select a different key.
+                if (!credentialEnv(provider, null).equals(credentialEnv)) {
+                    credentialReason = "credential_source_mismatch";
+                } else {
+                    try {
+                        credential = resolveProviderApiKey(provider);
+                    } catch (IllegalStateException conflict) {
+                        credentialReason = "credential_alias_conflict";
+                    }
+                }
+            } else if (hasUsableCredential(credentialEnv)) {
+                credential = environment.getProperty(credentialEnv.trim());
+            }
+            if (ConfigValueGuards.isMissing(credential)) {
                 failures.add(LlmFailureClass.AUTH_MISSING);
-                meta.put("disabledReason", isEnvName(credentialEnv)
-                        ? "missing " + credentialEnv.trim()
+                meta.put("disabledReason", credentialReason != null ? credentialReason
+                        : isEnvName(credentialEnv) ? "missing " + credentialEnv.trim()
                         : "missing_provider_api_key");
             } else if ("groq".equals(provider)) {
                 // Match the mandatory wire-admission proof before advertising
                 // a cloud route. This read-only check never reserves quota.
                 String reason = groqFreeTierGuard == null ? "groq_free_guard_unavailable"
-                        : groqFreeTierGuard.disabledReason(model, environment.getProperty(credentialEnv.trim()));
+                        : groqFreeTierGuard.disabledReason(model, credential);
                 if (StringUtils.hasText(reason)) {
                     failures.add(LlmFailureClass.AUTH_MISSING);
                     meta.put("disabledReason", SafeRedactor.traceLabelOrFallback(reason, "groq_admission_unavailable"));
@@ -535,6 +557,18 @@ public class HybridLlmGatewayProbeService {
 
     private static boolean isLocalProvider(String provider) {
         return provider == null || provider.isBlank() || "local".equalsIgnoreCase(provider) || "ollama".equalsIgnoreCase(provider);
+    }
+
+    private String resolveProviderApiKey(String provider) {
+        if (environment == null) return null;
+        KeyResolver resolver = new KeyResolver(environment);
+        return switch (provider) {
+            case "groq" -> resolver.resolveGroqApiKeyStrict();
+            case "cerebras" -> resolver.resolveCerebrasApiKeyStrict();
+            case "openrouter" -> resolver.resolveOpenRouterApiKeyStrict();
+            case "opencode" -> resolver.resolveOpenCodeApiKeyStrict();
+            default -> null;
+        };
     }
 
     private boolean hasUsableCredential(String credentialEnv) {

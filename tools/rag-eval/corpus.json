@@ -1,0 +1,21 @@
+{
+  "datasetKind": "synthetic",
+  "documents": [
+    {
+      "id": "A_project_codename.md",
+      "path": "docs/demo/fixtures/interview-rag/A_project_codename.md",
+      "sha256": "20e9faf3758e784ed2bd6e973870f69c8d8bc4c86a51dd734d91c76479ca1ad0"
+    },
+    {
+      "id": "B_rag_policy.md",
+      "path": "docs/demo/fixtures/interview-rag/B_rag_policy.md",
+      "sha256": "14652c2e7bd2b8b50b43c2764a84384d52f35ca191c7224bee334af98969107b"
+    },
+    {
+      "id": "C_conflict.md",
+      "path": "docs/demo/fixtures/interview-rag/C_conflict.md",
+      "sha256": "412780878a2fe8725b239c19bfbbf687e7ec56735230a4791cdf1c9b8755e4a3"
+    }
+  ],
+  "corpusSha256": "bfab88c85660e658f9a983ef2a1058e1f883b4911aee212fa4546b4f8c8558c2"
+}

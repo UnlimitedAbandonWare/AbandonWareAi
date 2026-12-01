@@ -271,6 +271,7 @@
     }
   ],
   "hold": [
+    { "tech": "langchain4j-upgrade", "pattern": "dev\\.langchain4j[^\\n]*(?!1\\.0\\.1)\\d+\\.\\d+\\.\\d+", "pinned": true, "directConflict": true, "why": "1.0.1 의도적 고정(의존성 호환성). 2026-10-13 https://github.com/langchain4j/langchain4j/releases", "instead": "1.0.1 유지; 변경은 dependency-compat 지시서로만" },
     {
       "tech": "nestjs",
       "pattern": "(?<![A-Za-z0-9_])(?:nestjs|nest\\.js|nest)(?![A-Za-z0-9_])|@nestjs/|네스트\\s*(?:JS|제이\\s*에스)",
@@ -318,6 +319,12 @@
       "why": "Java Spring + Next BFF 역할을 중복하는 별도 제품 서버는 런타임/운영 비용을 추가한다.",
       "instead": "Spring @RestController 재사용 — main/java/com/example/lms/api/ChatApiController.java:96; Next POST route handler 재사용 — frontend/src/app/api/chat/sync/route.js:6",
       "serverOnly": false
+    },
+    {
+      "tech": "llm-only-snapshot-verdict",
+      "pattern": "(?<![A-Za-z0-9_])(?:llm[_-]?only[_-]?snapshot|snapshot[_-]?verdict[_-]?llm[_-]?only|black[_-]?photo[_-]?llm)(?![A-Za-z0-9_])",
+      "why": "검은/무정보 스냅샷 판정을 vision LLM에만 맡기면 지연·비용(마커 누락 재호출 ≤2회)이 든다. 픽셀 통계 fastpath가 앞단에서 모델 호출 없이 드롭한다.",
+      "instead": "픽셀 통계 fastpath 유지 — docs/architecture/decisions/ADR-0002-black-photo-fastpath.md; SnapshotImageGuard + display-snapshot.js 64px luma probe"
     },
     {
       "tech": "go-server",

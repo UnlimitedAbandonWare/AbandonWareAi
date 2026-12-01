@@ -910,21 +910,28 @@ def superseded_eval(ledger):
 
 # ---------------------------------------------------------------------------
 def _safe_console_streams():
-    """cp949 콘솔에서 도움말/출력의 비-CP949 문자(— 등)가 UnicodeEncodeError로
-    죽는 것을 막는다. 인코딩은 유지하고 대체 문자만 바꿔 출력한다."""
+    """cp949 콘솔 크래시와 파이프 캡처 mojibake를 함께 막는다.
+
+    파이프/파일 리다이렉션(에이전트·도구가 읽는 경로)은 UTF-8로 고정한다 —
+    읽는 쪽이 UTF-8 JSON을 기대하기 때문이다. 진짜 콘솔은 인코딩을 유지하고
+    errors="replace"만 바꿔 비-CP949 문자(—, ✖ 등)의 UnicodeEncodeError를
+    '?' 대체로 방어한다."""
     for stream in (sys.stdout, sys.stderr):
         try:
-            stream.reconfigure(errors="replace")
+            if not stream.isatty():
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            else:
+                stream.reconfigure(errors="replace")
         except (AttributeError, ValueError):
             pass
 
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    _safe_console_streams()
     if argv[:1] == ['autoflow']:
         import lease_conflict_autoflow
         return lease_conflict_autoflow.main(argv[1:])
-    _safe_console_streams()
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=
                                  argparse.RawDescriptionHelpFormatter)

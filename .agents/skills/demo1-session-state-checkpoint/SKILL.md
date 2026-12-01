@@ -1,6 +1,7 @@
 ---
 name: demo1-session-state-checkpoint
-description: Preserve current instructions and independently verified delivery obligations in the existing state.md at task start/resume, requirement changes, checkpoints, and final delivery
+description: "Use to preserve instructions and verified delivery obligations in state · 세션 체크포인트"
+# Use to preserve instructions and verified delivery obligations in state.
 ---
 
 # demo1 Session State Checkpoint

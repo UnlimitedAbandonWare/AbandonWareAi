@@ -3,8 +3,8 @@ const flush=()=>new Promise(setImmediate);
 function page(){
  const nodes={},events={},frames=new Map(),timers=new Map(),requests=[];let id=0,now=0;
  const doc={hidden:false,addEventListener(name,fn){events[name]=fn;},getElementById:name=>nodes[name]||null,querySelector:()=>nodes.stage,createElement:()=>node()};
- function node(){const n={textContent:'',hidden:false,children:[],style:{setProperty(){}},classList:{toggle(){}},ownerDocument:doc,clientHeight:260,
-  appendChild(child){child.parent=this;this.children.push(child);},remove(){this.parent.children.splice(this.parent.children.indexOf(this),1);}};
+ function node(){const n={textContent:'',hidden:false,children:[],dataset:{},attributes:{},style:{setProperty(){}},classList:{toggle(){}},ownerDocument:doc,clientHeight:260,
+  setAttribute(name,value){this.attributes[name]=String(value);},replaceChildren(...children){this.children=[];children.forEach(child=>this.appendChild(child));},appendChild(child){child.parent=this;this.children.push(child);},remove(){this.parent.children.splice(this.parent.children.indexOf(this),1);}};
   Object.defineProperty(n,'lastElementChild',{get:()=>n.children.at(-1)});Object.defineProperty(n,'scrollHeight',{get:()=>Math.max(1,Math.ceil(Array.from(n.textContent).length/12))*32.5});return n;}
  for(const name of ['stage','transcript','hint','status','nova-focus','nova-status','nova-draft','nova-answer'])nodes[name]=node();
  let reply={conversation:'계속 들어오는 전사',hint:''},failure=null,pending=null;
@@ -134,7 +134,7 @@ test('font settings freeze an in-flight answer and apply to the next answer with
 test('actual Fold app applies the delivered font before snapshotting a newly received answer',()=>{
  const Flow=require('../../../main/resources/static/assets/display/display-focus-flow.js'),nodes=new Map();let change;
  const doc={body:{hasAttribute:()=>true},visibilityState:'visible',addEventListener(){},getElementById:id=>get(id),createElement:()=>make()};
- const make=()=>({textContent:'',value:'0',hidden:false,disabled:false,files:[],children:[],style:{setProperty(k,v){this[k]=v;}},clientWidth:320,clientHeight:288,src:'about:blank',open:false,ownerDocument:doc,classList:{toggle(){}},setAttribute(){},removeAttribute(){},focus(){},add(){},addEventListener(){},replaceChildren(){},appendChild(c){this.children.push(c);},getClientRects:()=>[]});
+ const make=()=>({textContent:'',value:'0',hidden:false,disabled:false,files:[],children:[],dataset:{},style:{setProperty(k,v){this[k]=v;}},clientWidth:320,clientHeight:288,src:'about:blank',open:false,ownerDocument:doc,classList:{toggle(){}},setAttribute(){},removeAttribute(){},focus(){},add(){},addEventListener(){},replaceChildren(){},append(...children){children.forEach(child=>this.appendChild(child));},appendChild(c){this.children.push(c);},getClientRects:()=>[]});
  const get=id=>{if(!nodes.has(id))nodes.set(id,make());return nodes.get(id);};
  const client={state:{connection:'PREPARING',role:'STANDALONE',ready:false},storedLensLink:()=>null,start(){change(this.state);},hints:async()=>{},relaySettings:async()=>{},dispose(){},pause(){},acknowledge:async()=>{}};
  const host={DisplayCore:{},DisplayConversate:{createClient(o){change=o.onChange;return client;}},DisplayVoice:{createCapture:()=>({state:{},isActive:()=>false,stop(){}})},location:{href:'https://example.test/assets/display/index.html',search:''},addEventListener(){},requestAnimationFrame:()=>1,cancelAnimationFrame(){},getComputedStyle:el=>({fontSize:el.style.fontSize||el.style['--hint-font']||'26px',lineHeight:'32.5px'})};

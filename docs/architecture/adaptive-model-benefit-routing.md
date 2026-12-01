@@ -1,6 +1,7 @@
 # Adaptive main routing and reported OAuth benefit
 
 Verified against the local root source on 2026-10-01: Java 17.0.13, Spring Boot 3.3.4, LangChain4j 1.0.1. Active sourceSets are root main/java and main/resources; :app has empty sourceSets. Historical ZIP line numbers are reference only.
+> 2026-10-13: LangChain4j 1.0.1은 의존성 호환성 때문에 의도적으로 고정(pinned 1.0.1 on purpose due to dependency compatibility). dependency-compat 지시서 없이 업그레이드 금지(do not upgrade without a dependency-compat brief).
 
 ## Routing contract
 
@@ -26,7 +27,7 @@ The output budget is an admitted planning value, not a proven OAuth provider cei
 
 LlmResponseTerminalException.metadata is never null. Unknown usage, model, id and finish reason remain null. Failed/incomplete/cancelled OAuth SSE carries the usage/id/model actually present in that terminal response. Original status, provider code and reason remain failures; partial output is not promoted to a completed answer.
 
-A same-request fallback requires an existing pre-transport local admission reason: local_endpoint_open or local_backend_busy. HTTP errors, timeout, blank output and zero received tokens do not establish non-execution. Uncertain execution is non-replayable. Completed tools, partial output and cancellation keep their existing fences. FinalizedMemoryPersistence and attachment revision/deletion ownership were verified through their existing regression suites.
+A same-request fallback requires an existing pre-transport local admission reason: local_endpoint_open or local_backend_busy. HTTP errors, timeout, blank output and zero received tokens do not establish non-execution. Uncertain execution is non-replayable — restated as the 2026-11-03 user-ratified no-resend-after-dispatch rule (docs/agents-rules/DEMO1-NO-RESEND-AFTER-DISPATCH-20261103.md): after a dispatched/uncertain cloud failure no resend to the next cloud is allowed; only provably-not-sent failures (connect-level down, 401/403 gate refusal, confirmed 429) may continue the chain. Completed tools, partial output and cancellation keep their existing fences. FinalizedMemoryPersistence and attachment revision/deletion ownership were verified through their existing regression suites. (Rule first introduced 2026-10-04, 770b5072.)
 
 ## Benefit and billing
 

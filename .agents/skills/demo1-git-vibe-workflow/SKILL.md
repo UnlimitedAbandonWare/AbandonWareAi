@@ -69,3 +69,9 @@ maps to `commit --preserve-foreign-staged` (`--strict-staging` = exact-match).
 
 - `$demo1-conditional-local-git` — command gate + policy (`check`/`scan`/`commit`).
 - `$demo1-git-secret-guard` — secret scan internals and finding codes.
+
+## 병합 노트 (2026-10-11)
+
+`demo1-git-ship`은 이 스킬로 redirect 병합 — 진입 `python -B scripts/git_ship_easy.py <명령>`; `ship`은 agent_git_vibe_commit 위임·dry-run 기본·push는 신규 브랜치 한정.
+
+다음: demo1-conditional-local-git, demo1-git-commit-window

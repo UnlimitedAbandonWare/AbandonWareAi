@@ -3,7 +3,8 @@
 One command, one report. Prints JSON only. Every agent that touches files runs
 this first; every field is an observation (or a bounded probe), never a guess.
 Observed:
-  deviceBus   shared-resource registry probe (start is idempotent observation)
+  deviceBus   shared-resource registry probe (start by default; status only for
+              explicit --offline-readonly investigation)
   journals    active work journals (any agent's unfinished task stays visible)
   leases      source-edit lease status incl. expired leases pending owner evidence
   changePlane ChangeIntent board summary (read-only intents.json projection)
@@ -44,12 +45,29 @@ def run_json(argv, cwd, timeout=30):
                              timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as failure:
         return {"status": "unavailable", "reason": type(failure).__name__}
-    try:
-        data = json.loads(out.stdout.strip().splitlines()[-1]) if out.stdout.strip() else None
-    except (ValueError, IndexError):
-        data = None
-    return {"status": "ok" if out.returncode == 0 else "error",
-            "exitCode": out.returncode, "result": data}
+
+    def reject_constant(value):
+        raise ValueError("non-json-constant")
+
+    stdout = out.stdout.strip()
+    data, reason = None, None
+    if not stdout:
+        reason = "empty-json-output"
+    else:
+        try:
+            data = json.loads(stdout, parse_constant=reject_constant)
+        except ValueError:
+            try:
+                data = json.loads(stdout.splitlines()[-1], parse_constant=reject_constant)
+            except (ValueError, IndexError):
+                reason = "invalid-json-output"
+        if reason is None and not isinstance(data, dict):
+            data, reason = None, "json-object-required"
+    report = {"status": "ok" if out.returncode == 0 and reason is None else "error",
+              "exitCode": out.returncode, "result": data}
+    if reason:
+        report["reason"] = reason
+    return report
 
 
 LEASE_ACTIONS = (
@@ -315,13 +333,15 @@ def signals_field(root, py, agent, journals_field):
             "goalSwitch": goal_switch_field(root, py, agent)}
 
 
-def collect(root, agent=None):
+def collect(root, agent=None, offline_readonly=False):
     root = Path(root).resolve()
     py = sys.executable
-    report = {"schemaVersion": "awx.agent-preflight.v1", "root": str(root)}
+    report = {"schemaVersion": "awx.agent-preflight.v1", "root": str(root),
+              "mode": "offline-readonly" if offline_readonly else "standard"}
 
     report["deviceBus"] = run_json(
-        [py, "-B", "scripts/awx_device_bus.py", "start"], root, timeout=45)
+        [py, "-B", "scripts/awx_device_bus.py",
+         "status" if offline_readonly else "start"], root, timeout=45)
 
     report["journals"] = run_json(
         [py, "-B", "scripts/work_journal.py", "list", "--active"], root)
@@ -380,6 +400,21 @@ def collect(root, agent=None):
     else:
         report["projectRoot"] = {"status": "unavailable",
                                  "reason": "work-guard-missing"}
+    embed_guard = root / "scripts" / "embed_provider_order_guard.py"
+    if embed_guard.is_file():
+        # WARN mode (no --strict): a nonzero exit is a guard verdict
+        # (0 PASS / 1 FAIL / 2 WARN), never a preflight failure.
+        report["embedProviderOrder"] = run_json(
+            [py, "-B", str(embed_guard), "--root", str(root), "--json"],
+            root, timeout=30)
+    else:
+        report["embedProviderOrder"] = {"status": "unavailable",
+                                        "reason": "embed-guard-missing"}
+    doctor = root / "scripts" / "envboot" / "doctor.py"
+    report["envboot"] = {"mode": "WARN", **run_json(
+        [py, "-B", str(doctor), "check", "--root", str(root), "--fast", "--json"],
+        root, timeout=5)} if doctor.is_file() else {
+            "mode": "WARN", "status": "unavailable", "reason": "doctor-missing"}
     return report
 
 
@@ -390,9 +425,15 @@ def main(argv=None):
                         help="caller agent name; scopes signals "
                              "(releaseRequests for-me count, own vs peer "
                              "journals, goal-switch barrier check)")
+    parser.add_argument("--offline-readonly", action="store_true",
+                        help="explicit offline read-only investigation: observe "
+                             "device bus status without starting it; retain "
+                             "all other preflight checks")
     args = parser.parse_args(argv)
     try:
-        print(json.dumps(collect(args.root, agent=args.agent), ensure_ascii=True))
+        print(json.dumps(collect(args.root, agent=args.agent,
+                                 offline_readonly=args.offline_readonly),
+                         ensure_ascii=True))
         return 0
     except Exception as failure:  # report must always be printable
         print(json.dumps({"schemaVersion": "awx.agent-preflight.v1",

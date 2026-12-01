@@ -101,7 +101,8 @@ class HarmonyContractTest(unittest.TestCase):
     def test_s1_doc_work_allowed_product_work_denied(self):
         w = read(WRITER)
         self.assertIn("never edits product source", w)
-        self.assertIn("ONLY writes", w)
+        # [WHY 2026-10-25] 'ONLY writes' 문구가 6a8d0cd2(10-09)에서 재작성됨 — 새 쓰기제한 절을 그대로 검사.
+        self.assertIn("Artifact writes follow sender role", w)
         # 문서 작업 Devin 지시서는 실제 lint를 통과한다.
         self.assertEqual([], lint_fail_ids(PATHREF_BRIEF))
 
@@ -204,8 +205,8 @@ class HarmonyContractTest(unittest.TestCase):
             p = subprocess.run(
                 PY + [str(ROOT / "scripts" / "brief_save.py"), "save",
                       "--draft", str(draft), "--agent", "DEVIN",
-                      "--topic", "harmony-contract", "--date", "20261002",
-                      "--downloads-dir", dl, "--repo-root", str(repo)],
+                      "--topic", "harmony-contract", "--date", "20261002", "--repo-copy",
+                      "--downloads-dir", dl, "--repo-root", str(repo)],  # [WHY 2026-10-25] R6 이후 repo 사본은 opt-in — 플래그로 두 사본 동등 검사 유지
                 capture_output=True, text=True, encoding="utf-8", timeout=60)
             self.assertEqual(0, p.returncode, p.stderr[-400:] + p.stdout[-400:])
             dl_copy = Path(dl) / "PASTE_DEVIN_harmony-contract_20261002.txt"

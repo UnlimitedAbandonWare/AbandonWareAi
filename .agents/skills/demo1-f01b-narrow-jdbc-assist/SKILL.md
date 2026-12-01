@@ -1,7 +1,7 @@
 ---
 name: demo1-f01b-narrow-jdbc-assist
-description: >-
-  Use when assisting the Codex F01-B narrow JDBC UNDERSTANDING contract (DEMO1-CODEX-F01B-NARROW-JDBC-UNDERSTANDING-20260929) — Devin rails only: GATE-0 schema probe, evidence template, lease scope, FOR_CODEX handoff. Never product Java/UI.
+description: "Use when assisting the Codex F01-B narrow JDBC understanding contract · JDBC 어시스트"
+# Use when assisting the Codex F01-B narrow JDBC understanding contract.
 ---
 
 # demo1-f01b-narrow-jdbc-assist

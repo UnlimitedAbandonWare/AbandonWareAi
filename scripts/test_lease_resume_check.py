@@ -14,6 +14,14 @@ from datetime import datetime, timezone
 from unittest.mock import patch
 from pathlib import Path
 
+# [WHY 2026-10-25] `python -B -m unittest scripts.<name>` from the repo root
+# [WHY 2026-10-25] loads this file as a namespace-package member, so scripts/
+# [WHY 2026-10-25] never lands on sys.path; insert the script dir and repo root
+# [WHY 2026-10-25] from __file__ so sibling and scripts.* imports resolve under
+# [WHY 2026-10-25] every documented invocation (04a006d9 wave5 pattern).
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "lease_resume_check.py"
 SPEC = importlib.util.spec_from_file_location("lease_resume_check", SCRIPT)

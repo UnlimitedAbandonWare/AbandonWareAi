@@ -167,4 +167,23 @@ class FocusMemoryContractTest {
         assertThrows(IllegalArgumentException.class,()->memory.save(a,"c",request));
         assertEquals(1,memory.list(b,"c").size());
     }
+
+    @Test void memoryDefaultsMarkerIsAcceptedByBothDecodersWithoutWeakeningConfirmation() throws Exception{
+        String owner=UUID.randomUUID().toString();var initial=history.settings(owner,"marker").settings();assertTrue(initial.effectiveRememberFactsEnabled());
+        history.settings(owner,"marker",0,initial);
+        var scoped=memory.scope(owner,"marker");assertFalse(scoped.recallEnabled());assertEquals(1,scoped.consentRevision());
+        var valid=new FocusMemoryService.Edit(null,0,1,"synthetic selected fact",List.of(),"USER_REPORTED",null,true);
+        assertNotNull(memory.save(owner,"marker",valid));
+        assertThrows(IllegalArgumentException.class,()->memory.save(owner,"marker",new FocusMemoryService.Edit(null,0,1,"synthetic unconfirmed",List.of(),"USER_REPORTED",null,false)));
+        assertThrows(IllegalArgumentException.class,()->memory.save(owner,"marker",new FocusMemoryService.Edit(null,0,1,"synthetic unverified",List.of(),"VERIFIED",null,true)));
+        assertEquals(1,memory.list(owner,"marker").size());
+        var off=settings(false,false,new NovaFocusSettings.Memory(NovaFocusSettings.Memory.Mode.OFF,null,null,null,null));history.settings(owner,"marker",1,off);
+        assertFalse(history.settings(owner,"marker").settings().effectiveRememberFactsEnabled());assertEquals(FocusMemoryService.Status.OFF,memory.retrieve(memory.scope(owner,"marker"),"synthetic",()->true).status());
+        assertThrows(IllegalArgumentException.class,()->memory.save(owner,"marker",new FocusMemoryService.Edit(null,0,2,"synthetic late save",List.of(),"USER_REPORTED",null,true)));
+    }
+    @Test void memoryDefaultsMarkerDoesNotIgnoreUnrelatedUnknownSettingsProperties() throws Exception{
+        var mapper=new com.fasterxml.jackson.databind.ObjectMapper();var node=(com.fasterxml.jackson.databind.node.ObjectNode)mapper.valueToTree(NovaFocusSettings.defaults());
+        node.put("memoryDefaultsVersion",1);assertNotNull(mapper.treeToValue(node,NovaFocusSettings.class));
+        node.put("unrecognizedMemoryPolicy",true);assertThrows(com.fasterxml.jackson.databind.JsonMappingException.class,()->mapper.treeToValue(node,NovaFocusSettings.class));
+    }
 }

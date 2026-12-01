@@ -35,6 +35,7 @@ import dev.langchain4j.model.chat.request.json.JsonSchemaElement;
 import dev.langchain4j.model.chat.request.json.JsonStringSchema;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.model.chat.response.ChatResponseMetadata;
+import dev.langchain4j.model.output.FinishReason;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -897,8 +898,14 @@ public final class OllamaNativeChatModel implements NamedChatModel {
             if (observedModel != null && !observedModel.matches("[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,199}")) {
                 observedModel = null;
             }
+            // [WHY 2026-10-25] Ollama native done_reason을 명시 매핑 — length→LENGTH, stop은 toolCalls 유무로 STOP/TOOL_EXECUTION을 구분해 downstream이 truncation·tool 흐름을 정확히 판정한다.
+            FinishReason finishReason = switch (doneReason) {
+                case "length" -> FinishReason.LENGTH;
+                case "stop" -> toolCalls.isEmpty() ? FinishReason.STOP : FinishReason.TOOL_EXECUTION;
+                default -> null;
+            };
             return ChatResponse.builder().aiMessage(aiMessage.build())
-                    .metadata(ChatResponseMetadata.builder().modelName(observedModel).build())
+                    .metadata(ChatResponseMetadata.builder().modelName(observedModel).finishReason(finishReason).build())
                     .build();
         } catch (LlmGatewayException classifiedFailure) {
             throw classifiedFailure;

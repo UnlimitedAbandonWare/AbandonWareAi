@@ -34,6 +34,41 @@ import static org.mockito.Mockito.when;
 class FactVerifierDetailedOutcomeTest {
 
     @ParameterizedTest
+    @CsvSource({"PASS,false,false", "PASS,false,true", "PASS,true,false", "INSUFFICIENT,false,false"})
+    void identicalDraftEntitiesAreReusedWithoutSkippingClaimVerdicts(
+            String classifierStatus, boolean changedAnswer, boolean claimKnown) {
+        TraceStore.clear();
+        try {
+            String draft = "synthetic draft";
+            String claimAnswer = changedAnswer ? "synthetic changed answer" : draft;
+            ClaimVerifierService claims = mock(ClaimVerifierService.class);
+            when(claims.verifyClaims(anyString(), anyString(), anyString()))
+                    .thenReturn(new ClaimVerifierService.VerificationResult(
+                            claimAnswer, List.of(), claimKnown, claimKnown));
+            var verifier = service(claims, FactVerificationStatus.valueOf(classifierStatus));
+            var entities = mock(com.example.lms.service.ner.NamedEntityExtractor.class);
+            when(entities.extract(anyString())).thenReturn(List.of());
+            org.springframework.test.util.ReflectionTestUtils.setField(verifier, "entityExtractor", entities);
+
+            var result = verifier.verifyDetailed("question", "supporting official context ".repeat(8),
+                    "", draft, "model", false);
+
+            verify(entities, org.mockito.Mockito.times(1)).extract(draft);
+            if (changedAnswer) verify(entities, org.mockito.Mockito.times(1)).extract(claimAnswer);
+            org.mockito.Mockito.verifyNoMoreInteractions(entities);
+            verify(claims, org.mockito.Mockito.times(1)).verifyClaims(anyString(), org.mockito.ArgumentMatchers.eq(draft),
+                    org.mockito.ArgumentMatchers.eq("model"));
+            var classifier = (FactStatusClassifier) org.springframework.test.util.ReflectionTestUtils
+                    .getField(verifier, "classifier");
+            verify(classifier, org.mockito.Mockito.times(1)).classify("question", "supporting official context ".repeat(8), draft, "model");
+            assertEquals(claimAnswer, result.answer());
+            assertEquals(claimKnown ? "pass" : "unknown", result.status());
+            assertEquals(claimKnown, result.outcomeKnown());
+            assertEquals(claimKnown, result.acceptedForMemory());
+        } finally { TraceStore.clear(); }
+    }
+
+    @ParameterizedTest
     @CsvSource({"PASS,rejected", "INSUFFICIENT,insufficient"})
     void unavailableClaimJudgeCannotPromoteFallbackToKnownNegative(
             String classifierStatus, String rejectedStatus) {

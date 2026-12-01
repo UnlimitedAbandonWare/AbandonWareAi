@@ -1,9 +1,7 @@
 ---
 name: demo1-meta-display-db-export
-description: >-
-  Use when Grok/Devin/Codex/Cline need shared read-only Meta Display conversation
-  DB context under var/meta-display-db without opening the live H2 file while the
-  JVM holds it
+description: "Use for shared read-only Meta Display DB context (never live-JDBC H2) · DB 익스포트"
+# Use for shared read-only Meta Display DB context (never live-JDBC H2).
 ---
 
 # demo1-meta-display-db-export

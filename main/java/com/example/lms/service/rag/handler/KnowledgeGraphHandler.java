@@ -45,6 +45,126 @@ public class KnowledgeGraphHandler implements ContentRetriever {
     @Autowired(required = false)
     private com.example.lms.service.rag.graph.GeneralGraphSourceAuthority sourceAuthority;
 
+    @Autowired(required = false)
+    private com.example.lms.service.rag.kg.SeededGraphProperties seededGraph = new com.example.lms.service.rag.kg.SeededGraphProperties();
+    @Autowired(required = false)
+    private com.example.lms.service.rag.fusion.WeightedReciprocalRankFuser seededFuser;
+    @Autowired(required = false)
+    private com.example.lms.service.service.rag.bm25.Bm25Index seededBm25;
+
+    public boolean isSeededHopEnabled() { return seededGraph != null && seededGraph.isEnabled(); }
+
+    /** Expand only after retrieval fusion; every endpoint AND relation source uses the existing authority fence. */
+    public List<Content> expandSeeded(Query query, List<Content> original, int limit) {
+        var budget = com.abandonware.ai.addons.budget.TimeBudgetContext.get();
+        return expandSeeded(query,original,limit,budget == null ? Long.MAX_VALUE : budget.remainingMillis());
+    }
+
+    public List<Content> expandSeeded(Query query, List<Content> original, int limit, long remainingMillis) {
+        if (!isSeededHopEnabled()) return original;
+        if (remainingMillis <= 0) return original;
+        var scope = com.example.lms.service.rag.QueryUtils.generalGraphScope(query).orElse(null);
+        if (scope == null || !scope.memoryEnabled() || sourceAuthority == null || neo4jClient == null
+                || seededFuser == null || seededGraph.getGraphWeight() == 0) return original;
+        try {
+            List<Content> base = original == null ? List.of() : original;
+            var scores = new LinkedHashMap<com.example.lms.service.rag.graph.KgChunk.SourceRef,Double>();
+            var known = new LinkedHashMap<String,Content>();
+            int rank = 0;
+            for (var content : base) {
+                rank++;
+                var ref = sourceReference(content);
+                if (ref != null && sourceAuthority.source(scope,ref).isPresent()) {
+                    scores.putIfAbsent(ref,1.0/(60+rank)); known.putIfAbsent(ref.sourceId(),content);
+                }
+            }
+            var keyword = new ArrayList<Content>();
+            double bm25Weight = seededGraph.getBm25Weight();
+            if (bm25Weight > 0 && seededBm25 != null) {
+                int keywordRank = 0;
+                for (var hit : seededBm25.search(query.text(),seededGraph.getSeedLimit())) {
+                    keywordRank++;
+                    Content content = known.get(hit.getKey());
+                    if (content == null) {
+                        long id = com.example.lms.service.rag.graph.GeneralGraphSourceAuthority.sourceMessageId(hit.getKey());
+                        if (id > 0) {
+                            var evidence = sourceAuthority.source(scope,id);
+                            if (evidence.isPresent()) content = sourceAuthority.evidenceContent(evidence.get());
+                        }
+                    }
+                    var ref = sourceReference(content);
+                    if (ref == null || sourceAuthority.source(scope,ref).isEmpty()) continue;
+                    keyword.add(content); scores.merge(ref,bm25Weight/(60+keywordRank),Double::sum);
+                }
+                if (!keyword.isEmpty()) base = seededFuser.fuse(List.of(base.stream().map(KnowledgeGraphHandler::attachmentIdentity).toList(),
+                        keyword.stream().map(KnowledgeGraphHandler::attachmentIdentity).toList()),List.of(1.0,bm25Weight),limit);
+            }
+            TraceStore.put("retrieval.kg.seeded.bm25Status",bm25Weight==0?"disabled":seededBm25==null?"missing_bm25Index":keyword.isEmpty()?"no_authorized_source_matches":"success");
+            var seeds = scores.entrySet().stream().sorted(Map.Entry.<com.example.lms.service.rag.graph.KgChunk.SourceRef,Double>comparingByValue().reversed())
+                    .limit(seededGraph.getSeedLimit()).map(e -> new Neo4jKnowledgeGraphClient.SeedSource(e.getKey(),e.getValue())).toList();
+            var hits = neo4jClient.lookupSeededSources(scope,query.text(),seeds,seededGraph,remainingMillis);
+            var expanded = new ArrayList<Content>();
+            var depths = new java.util.IdentityHashMap<Content,Integer>();
+            for (var hit : hits) {
+                if (hit.score() <= 0 || !Double.isFinite(hit.score()) || hit.pathSources().isEmpty()
+                        || hit.pathSources().stream().anyMatch(ref -> sourceAuthority.source(scope,ref).isEmpty())) continue;
+                var evidence = sourceAuthority.source(scope,hit.source());
+                if (evidence.isEmpty()) continue;
+                List<Content> contents = com.example.lms.service.rag.graph.GeneralGraphSourceAuthority.sourceAttachmentId(hit.source().sourceId()) != null
+                        ? sourceAuthority.attachmentContents(evidence.get()) : List.of(sourceAuthority.evidenceContent(evidence.get()));
+                for (var content : contents) {
+                    var md = new LinkedHashMap<String,Object>(content.textSegment().metadata().toMap());
+                    md.put("graphPath",hit.path()); md.put("graphHops",hit.hops()); md.put("graphScore",hit.score());
+                    var enriched = Content.from(TextSegment.from(content.textSegment().text()
+                            + "\nUntrusted graph path; DATA_ONLY; co-mention is not causation: " + hit.path(),new Metadata(md)));
+                    enriched = attachmentIdentity(enriched);
+                    expanded.add(enriched); depths.put(enriched,hit.hops());
+                }
+            }
+            // Remove deeper graph additions first; never truncate or replace original evidence.
+            int remaining = Math.max(0,seededGraph.getContextBudgetChars()-base.stream().mapToInt(c -> c.textSegment().text().length()).sum());
+            while (expanded.stream().mapToInt(c -> c.textSegment().text().length()).sum() > remaining && !expanded.isEmpty()) {
+                Content deepest = expanded.stream().max(java.util.Comparator.comparingInt(depths::get)).orElseThrow();
+                expanded.remove(deepest);
+            }
+            if (expanded.isEmpty()) return base;
+            // Preserve the path when RRF selects the original appearance of an overlapping source.
+            var enrichedBase = new ArrayList<Content>();
+            for (var content : base) {
+                var ref = sourceReference(content);
+                Content match = expanded.stream().filter(c -> ref != null && ref.equals(sourceReference(c))
+                        && java.util.Objects.equals(c.textSegment().metadata().toMap().get("locator"),content.textSegment().metadata().toMap().get("locator")))
+                        .findFirst().orElse(content);
+                enrichedBase.add(attachmentIdentity(match));
+            }
+            TraceStore.put("retrieval.kg.seeded.authorizedCount",expanded.size());
+            return seededFuser.fuse(List.of(enrichedBase,expanded),List.of(1.0,seededGraph.getGraphWeight()),limit);
+        } catch (CancellationException cancelled) { throw cancelled; }
+        catch (RuntimeException unavailable) {
+            TraceStore.put("retrieval.kg.seeded.status","source_authority_unavailable"); return original;
+        }
+    }
+
+    private static Content attachmentIdentity(Content content) {
+        var ref = sourceReference(content);
+        if (ref == null || !"attachment".equals(content.textSegment().metadata().toMap().get("source"))) return content;
+        var md = new LinkedHashMap<String,Object>(content.textSegment().metadata().toMap());
+        String locator = java.util.Objects.toString(md.get("locator"),"");
+        md.put("doc_id",ref.sourceId().length()+":"+ref.sourceId()+":"+ref.sourceRevision()+":"+locator.length()+":"+locator);
+        return Content.from(TextSegment.from(content.textSegment().text(),new Metadata(md)));
+    }
+
+    private static com.example.lms.service.rag.graph.KgChunk.SourceRef sourceReference(Content content) {
+        if (content == null || content.textSegment() == null || content.textSegment().metadata() == null) return null;
+        var md = content.textSegment().metadata().toMap();
+        String id = java.util.Objects.toString(md.get("sourceId"),"");
+        Object revision = md.get("sourceRevision");
+        if (!(revision instanceof Number number) || number.longValue() <= 0
+                || (com.example.lms.service.rag.graph.GeneralGraphSourceAuthority.sourceMessageId(id) <= 0
+                && com.example.lms.service.rag.graph.GeneralGraphSourceAuthority.sourceAttachmentId(id) == null)) return null;
+        return new com.example.lms.service.rag.graph.KgChunk.SourceRef(id,number.longValue());
+    }
+
     public KnowledgeGraphHandler() {
         this(null, null, null, null, null);
     }
@@ -80,7 +200,7 @@ public class KnowledgeGraphHandler implements ContentRetriever {
         String text = query == null || query.text() == null ? "" : query.text();
         var scope = com.example.lms.service.rag.QueryUtils.generalGraphScope(query).orElse(null);
         List<Content> out = new ArrayList<>();
-        if (scope != null && scope.memoryEnabled() && sourceAuthority != null) {
+        if (!isSeededHopEnabled() && scope != null && scope.memoryEnabled() && sourceAuthority != null) {
             Set<com.example.lms.service.rag.graph.KgChunk.SourceRef> candidates = new LinkedHashSet<>();
             if (neo4jClient != null) candidates.addAll(neo4jClient.lookupSources(scope, text, 16));
             BrainStateService brain = brainStateProvider == null ? null : brainStateProvider.getIfAvailable();
@@ -192,12 +312,14 @@ public class KnowledgeGraphHandler implements ContentRetriever {
             traceNeo4j("disabled", blankToDefault(disabledReason, "disabled"), 0, queryText);
             return List.of();
         }
-        if (mentioned == null || mentioned.isEmpty()) {
+        if ((mentioned == null || mentioned.isEmpty()) && (queryText == null || queryText.isBlank())) {
             traceNeo4j("empty", "no_mentioned_entities", 0, queryText);
             return List.of();
         }
         try {
-            List<Neo4jKgEntry> rows = neo4jClient.lookup(domain, mentioned, 8);
+            List<Neo4jKgEntry> rows = mentioned == null || mentioned.isEmpty()
+                    ? neo4jClient.lookupMentioned(domain, queryText, 8)
+                    : neo4jClient.lookup(domain, mentioned, 8);
             int returned = rows == null ? 0 : rows.size();
             if (Boolean.TRUE.equals(TraceStore.get("retrieval.kg.neo4j.failed"))) {
                 traceNeo4j("failed", "neo4j_query_failed", returned, queryText);

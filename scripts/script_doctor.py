@@ -148,14 +148,33 @@ def secret_hits(root: Path, rels: list[str]) -> list[dict]:
     return hits
 
 
+def tracked_rels(root: Path) -> set[str] | None:
+    """Tracked relpaths from one git ls-files call; None when unavailable."""
+    try:
+        completed = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "ls-files"],
+            cwd=root, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=30, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if completed.returncode != 0:
+        return None
+    return {line for line in completed.stdout.splitlines() if line}
+
+
 def diagnose(root: Path | None = None) -> dict:
     root = (root or repo_root()).resolve()
+    tracked = tracked_rels(root)
     payload = collect(root)
     rels = [row["path"] for row in payload["files"]]
-    py_errors = python_syntax(root, rels)
-    ps1_rels = [rel for rel in rels if rel.endswith(".ps1")]
+    scan = rels if tracked is None else [
+        rel for rel in rels if rel in tracked or "/" not in rel
+    ]
+    py_errors = python_syntax(root, scan)
+    ps1_rels = [rel for rel in scan if rel.endswith(".ps1")]
     ps1_errors, ps1_skip = powershell_syntax(root, ps1_rels)
-    secrets = secret_hits(root, rels)
+    secrets = secret_hits(root, scan)
     hardcodes = hardcoded_project_roots(root)
     owned_syntax = [
         row for row in py_errors if row["path"] in OWNED

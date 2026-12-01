@@ -224,7 +224,7 @@ public class LocalLlmProcessManager implements BeanFactoryPostProcessor, SmartLi
                     : Binder.get(env).bind("llmrouter", LlmRouterProperties.class).orElse(null);
             if (LocalLlmGatewaySecurity.routePolicyFailure(routes, model, model, baseUrl) != null
                     || !isAvailable(baseUrl)) return null;
-        } catch (RuntimeException unavailable) { return null; }
+        } catch (RuntimeException unavailable) { TraceStore.put("localLlm.selectedModelLoad.unavailable", unavailable.getClass().getSimpleName()); return null; }
         String key = resolveServiceUrl(baseUrl) + "/" + model;
         CompletableFuture<Boolean> existing = selectedModelLoads.get(key);
         if (existing != null) return existing;
@@ -256,7 +256,7 @@ public class LocalLlmProcessManager implements BeanFactoryPostProcessor, SmartLi
                         try {
                             JsonNode response = startupRuntime.postJson(endpoint + "/api/chat", body, warmupTimeoutMs);
                             accepted.set(response != null && !response.has("error") && response.path("done").asBoolean());
-                        } catch (IOException unavailable) { /* best effort; never pull or retry */ }
+                        } catch (IOException unavailable) { /* best effort; never pull or retry */ System.getLogger(LocalLlmProcessManager.class.getName()).log(System.Logger.Level.DEBUG,"ollama warmup post failed; no retry",unavailable);}
                     });
                     ready = accepted.get();
                     log.info("[AWX][ollama][selected-warmup] status={} modelHash={} endpointHash={}",
@@ -1283,6 +1283,7 @@ public class LocalLlmProcessManager implements BeanFactoryPostProcessor, SmartLi
             if (failure == null) return false;
             reason = failure.reasonCode();
         } catch (RuntimeException invalidPolicy) {
+            TraceStore.put("localLlm.recovery.invalidPolicy", invalidPolicy.getClass().getSimpleName());
             reason = "route_mapping_unconfirmed";
         }
         observedProcessFailure.set(null);
@@ -2203,7 +2204,7 @@ public class LocalLlmProcessManager implements BeanFactoryPostProcessor, SmartLi
                             && descendants.contains(Long.parseLong(cells[1].trim()))) observed.add(cells[0].trim());
                 }
                 return Set.copyOf(observed);
-            } catch (Exception unavailable) { return Set.of(); }
+            } catch (Exception unavailable) { TraceStore.put("localLlm.lifecycle.unavailable", unavailable.getClass().getSimpleName()); return Set.of(); }
         }
         private final AtomicReference<Process> activeOutputProcess = new AtomicReference<>();
         private volatile java.util.function.Consumer<String> failureListener = ignored -> { };
@@ -2225,7 +2226,7 @@ public class LocalLlmProcessManager implements BeanFactoryPostProcessor, SmartLi
 
         @Override
         public void execute(Runnable work) {
-            try { executor.execute(work); } catch (RejectedExecutionException stopped) { }
+            try { executor.execute(work); } catch (RejectedExecutionException stopped) { System.getLogger(LocalLlmProcessManager.class.getName()).log(System.Logger.Level.DEBUG,"ollama lifecycle executor stopped; task dropped",stopped);}
         }
 
         @Override
@@ -2233,7 +2234,7 @@ public class LocalLlmProcessManager implements BeanFactoryPostProcessor, SmartLi
 
         @Override
         public void schedule(Runnable work, long delayMs) {
-            try { executor.schedule(work, delayMs, TimeUnit.MILLISECONDS); } catch (RejectedExecutionException stopped) { }
+            try { executor.schedule(work, delayMs, TimeUnit.MILLISECONDS); } catch (RejectedExecutionException stopped) { System.getLogger(LocalLlmProcessManager.class.getName()).log(System.Logger.Level.DEBUG,"ollama lifecycle scheduler stopped; task dropped",stopped);}
         }
 
         @Override
@@ -2383,7 +2384,7 @@ public class LocalLlmProcessManager implements BeanFactoryPostProcessor, SmartLi
                     TraceStore.put("localLlm.shutdown.transferRollback", "termination_error");
                 } catch (RuntimeException traceFailure) {
                     // Preserve the original ownership-transfer failure even if diagnostics fail.
-                }
+                System.getLogger(LocalLlmProcessManager.class.getName()).log(System.Logger.Level.DEBUG,"transfer rollback trace write failed; original failure preserved",traceFailure);}
                 transferFailure.addSuppressed(
                         new IllegalStateException("owned_process_transfer_rollback_failed"));
             }

@@ -7,6 +7,7 @@ never the real tree. Run: python -B -m unittest scripts.test_git_ship_easy -v
 """
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import os
@@ -26,15 +27,38 @@ EASY = SCRIPTS / "git_ship_easy.py"
 BAT = ROOT / "Git-Ship.bat"
 GIT = os.environ.get("AWX_GIT_EXE") or shutil.which("git") or r"F:\git\cmd\git.exe"
 
+# [WHY 2026-10-26] 속도 레인(wave34): cmd\git.exe는 wrapper라 호출마다
+# mingw64\bin\git.exe를 한 번 더 띄운다(스폰 2개/호출). 실체 바이너리로 바꾸고
+# PATH 맨 앞에 같은 dir을 넣어 git_staged_guard의 bare "git" 해석도 실체로
+# 향하게 한다. 동일 바이너리라 git 판정·출력은 그대로다.
+_inner_git = (Path(GIT).resolve().parent.parent / "mingw64" / "bin" / "git.exe")
+if Path(GIT).parent.name.lower() == "cmd" and _inner_git.is_file():
+    GIT = str(_inner_git)
+os.environ["PATH"] = str(Path(GIT).parent) + os.pathsep + os.environ.get(
+    "PATH", "")
+os.environ.setdefault("GIT_TERMINAL_PROMPT", "0")
+# 스폰마다 시스템/글로벌 gitconfig를 다시 읽는 비용 제거(결과와 무관).
+os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
+_gc_empty = Path(tempfile.gettempdir()) / "awx-test-gitconfig-empty"
+try:
+    _gc_empty.write_text("", encoding="ascii")
+    os.environ["GIT_CONFIG_GLOBAL"] = str(_gc_empty)
+except OSError:
+    pass
+
 sys.path.insert(0, str(ROOT))
 from scripts import git_ship  # noqa: E402
 from scripts import git_ship_easy as ge  # noqa: E402
+from scripts import git_staged_guard  # noqa: E402
 
 
 def git(repo, *args, check=True):
     proc = subprocess.run(
         [GIT, "--no-optional-locks", "-C", str(repo)] + list(args),
         capture_output=True, text=True, encoding="utf-8", errors="replace")
+    # 헬퍼 경로의 쓰기 명령도 _git_run_memo 가변 메모를 무효화한다.
+    if args:
+        _invalidate_memo(repo, args)
     if check and proc.returncode != 0:
         raise AssertionError(
             f"git {' '.join(args)} -> {proc.returncode}: {proc.stderr}")
@@ -53,19 +77,324 @@ def scripted(*answers):
     return fn
 
 
+def _make_repo_template(tmpdir):
+    """init+config+README 커밋까지 끝낸 템플릿 repo를 tmpdir/'repo'에 만든다."""
+    tpl = Path(tmpdir) / "repo"
+    tpl.mkdir()
+    git(tpl, "init", "-b", "main")
+    git(tpl, "config", "user.email", "t@example.invalid")
+    git(tpl, "config", "user.name", "sandbox")
+    (tpl / "README.md").write_text("hello\n", encoding="utf-8")
+    git(tpl, "add", "README.md")
+    git(tpl, "commit", "-m", "init")
+    return tpl
+
+
+_TPL = {}
+
+
+def _shared_tpl():
+    """[WHY 2026-10-25] ShipCase/MainReleaseCase 패턴(ba46d926/816a2f97):
+    클래스마다 git init/config/commit spawn을 반복하지 않고 프로세스당
+    repo+bare origin 템플릿을 1회 만들어 공유한다(atexit 정리)."""
+    if "repo" not in _TPL:
+        _TPL["tmp"] = Path(tempfile.mkdtemp(prefix="gitship-tpl-"))
+        _TPL["repo"] = _make_repo_template(_TPL["tmp"])
+        origin = _TPL["tmp"] / "origin.git"
+        origin.mkdir()
+        git(origin, "init", "--bare", "-b", "main")
+        _TPL["origin"] = origin
+        atexit.register(shutil.rmtree, str(_TPL["tmp"]),
+                        ignore_errors=True)
+    return _TPL
+
+
+def _inproc_staged_guard(root, git_exe=None):
+    """[WHY 2026-10-25] git_ship.run_staged_guard는 호출마다 sys.executable
+    자식 프로세스를 띄운다(이 파일 기준 47 spawn). git_staged_guard.scan()이
+    같은 verdict dict를 spawn 없이 계산하므로 테스트에서는 in-proc로 바꿔
+    붙인다. SAFE_ENV/PATH 주입과 GuardFailure -> {"ok": False, "reason"}
+    매핑은 subprocess 경로(git_staged_guard.main)와 동일하다."""
+    env = {"GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
+    exe = Path(git_exe or GIT)
+    if exe.is_absolute() and exe.is_file():
+        env["PATH"] = str(exe.parent) + os.pathsep + os.environ.get(
+            "PATH", "")
+    saved = {k: os.environ.get(k) for k in env}
+    os.environ.update(env)
+    try:
+        try:
+            return git_staged_guard.scan(str(root))
+        except git_staged_guard.GuardFailure as failure:
+            return {"ok": False, "reason": str(failure)}
+        except (OSError, ValueError):
+            return {"ok": False, "reason": "scan-input-unreadable"}
+    finally:
+        for key, val in saved.items():
+            if val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = val
+
+
+_GUARD_GIT_ORIG = git_staged_guard.git
+_GIT_RUN_ORIG = git_ship.Git.run
+_BATCH_PROCS = {}
+_REPO_MEMO = {}
+_GUARD_MEMO = {}  # guard git()은 bytes 반환 -- Git.run의 3-tuple과 키 공유 금지
+
+# 같은 repo 안에서는 절대 안 바뀌는 질의만 메모한다(b5454392 memoizer 패턴).
+# index/HEAD/ref/파일 상태처럼 테스트가 바꾸는 값은 절대 캐시하지 않는다.
+_IMMUTABLE_GIT_QUERIES = frozenset({
+    ("rev-parse", "--absolute-git-dir"),
+    ("rev-parse", "--show-toplevel"),
+    ("rev-parse", "--git-common-dir"),
+    ("rev-parse", "--path-format=absolute", "--git-common-dir"),
+})
+
+# repo 상태를 바꾸는 명령이 한 번이라도 지나가면 그 repo의 가변 메모를 버린다.
+# 그래서 읽기 전용 질의 결과도 캐시해도 실제 질의와 항상 같다(직후에 쓰기
+# 명령이 없으면 두 번째 같은 질의는 정의상 같은 값). 원격 상태 질의
+# (ls-remote/remote show)는 다른 repo가 origin을 바꿀 수 있어 제외한다.
+_GIT_READ_PREFIXES = (
+    ("diff",), ("ls-files",), ("ls-tree",), ("rev-list",),
+    ("rev-parse",), ("log",), ("show",), ("for-each-ref",), ("show-ref",),
+    ("merge-base",), ("cat-file",), ("check-ignore",), ("check-attr",),
+    ("describe",), ("name-rev",), ("count-objects",), ("var",),
+    ("verify-pack",), ("fsck",), ("blame",), ("annotate",),
+    ("whatchanged",), ("range-diff",), ("shortlog",),
+    ("remote", "get-url"), ("remote", "-v"),
+)
+_GIT_WRITE_VERBS = {
+    "add", "commit", "checkout", "switch", "restore", "reset", "rebase",
+    "merge", "cherry-pick", "revert", "stash", "push", "fetch", "pull",
+    "branch", "tag", "symbolic-ref", "update-ref", "read-tree", "write-tree",
+    "commit-tree", "update-index", "checkout-index", "mktree", "hash-object",
+    "rm", "mv", "am", "apply", "clean", "gc", "repack", "pack-refs",
+    "worktree", "init", "clone", "config", "reflog", "prune", "replace",
+    "notes", "sparse-checkout", "submodule", "stage", "filter-branch",
+    "index-pack", "pack-objects", "unpack-objects", "commit-graph",
+    "multi-pack-index", "maintenance", "format-patch", "mergetool",
+    "bisect", "receive-pack", "send-pack", "rerere", "update-server-info",
+    "bundle", "imap-send", "fast-import", "instaweb",
+}
+
+
+def _drop_memo(root):
+    """worktree를 직접 쓰는 테스트 헬퍼(w/unlink)도 git 쓰기와 같이 취급."""
+    base = str(Path(root).resolve())
+    for key in [k for k in _REPO_MEMO if k[0] == base and k[1] == "m"]:
+        _REPO_MEMO.pop(key, None)
+
+
+def _git_verb(t):
+    """argv가 `-c k=v` 설정 쌍으로 시작할 수 있어 실제 subcommand를 찾는다."""
+    i = 0
+    while i + 1 < len(t) and t[i] in ("-c", "--config", "--config-env"):
+        i += 2
+    return t[i:] if i < len(t) else t
+
+
+def _invalidate_memo(root, args):
+    sub = _git_verb(tuple(str(a) for a in args))
+    if not sub:
+        return
+    mutating = sub[0] in _GIT_WRITE_VERBS or (
+        sub[0] == "remote" and len(sub) > 1
+        and sub[1] not in ("get-url", "-v"))
+    if mutating:
+        _drop_memo(root)
+
+
+def _git_run_memo(self, args, timeout=git_ship.GIT_TIMEOUT, input_text=None):
+    _invalidate_memo(self.root, args)
+    key = None
+    if input_text is None:
+        t = tuple(str(a) for a in args)
+        root = str(Path(self.root).resolve())
+        if t in _IMMUTABLE_GIT_QUERIES or t[:1] == ("check-ref-format",):
+            key = (root, "i", t)
+        elif any(t[:len(p)] == p for p in _GIT_READ_PREFIXES):
+            key = (root, "m", t)
+    if key is not None and key in _REPO_MEMO:
+        return _REPO_MEMO[key]
+    res = _GIT_RUN_ORIG(self, args, timeout=timeout, input_text=input_text)
+    if key is not None:
+        _REPO_MEMO[key] = res
+    return res
+
+
+def _batch_proc(root):
+    """[WHY 2026-10-26] git_staged_guard.scan은 stage된 blob마다
+    `cat-file -s` + `cat-file blob` 스폰 2개를 쓴다(d8c566d9 persistent-host
+    패턴). repo당 `cat-file --batch` 자식 하나를 띄워 파이프로 재사용한다."""
+    key = str(Path(root).resolve())
+    proc = _BATCH_PROCS.get(key)
+    if proc is None or proc.poll() is not None:
+        proc = subprocess.Popen(
+            [GIT, "--no-optional-locks", "-C", key, "cat-file", "--batch"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        _BATCH_PROCS[key] = proc
+    return proc
+
+
+def _guard_git(root, *args):
+    """scan() 전용 git() 대체: cat-file 질의만 배치 프로세스로 돌리고 나머지
+    인수는 원래 git_staged_guard.git 그대로(real spawn, 결과 동일)."""
+    if args == ("rev-parse", "--show-toplevel"):
+        # repo 루트 경로는 불변 -- scan마다 반복 스폰하지 않는다.
+        key = str(Path(root).resolve())
+        if key not in _GUARD_MEMO:
+            _GUARD_MEMO[key] = _GUARD_GIT_ORIG(root, *args)
+        return _GUARD_MEMO[key]
+    if len(args) == 3 and args[0] == "cat-file" and args[1] in ("-s", "blob"):
+        proc = _batch_proc(root)
+        try:
+            proc.stdin.write((args[2] + "\n").encode("ascii"))
+            proc.stdin.flush()
+            header = proc.stdout.readline().decode("ascii", "replace")
+            parts = header.split()
+            if len(parts) < 3 or parts[1] == "missing":
+                raise git_staged_guard.GuardFailure("git-command-failed")
+            blob = proc.stdout.read(int(parts[2]))
+            proc.stdout.read(1)  # --batch trailing LF
+        except (OSError, ValueError):
+            _BATCH_PROCS.pop(str(Path(root).resolve()), None)
+            raise git_staged_guard.GuardFailure(
+                "git-unavailable-or-timeout") from None
+        if args[1] == "-s":
+            return (parts[2] + "\n").encode("ascii")
+        return blob
+    return _GUARD_GIT_ORIG(root, *args)
+
+
+def _rmtree_rw(path):
+    """Windows에서 git objects는 read-only라 rmtree가 PermissionError로 죽는다.
+    실패한 파일에 쓰기 권한을 주고 재시도한다."""
+    def _fix(func, p, _exc):
+        try:
+            os.chmod(p, 0o666)
+        except OSError:
+            pass
+        func(p)
+    shutil.rmtree(path, onerror=_fix)
+
+
+def _apply_unblock_seed(repo):
+    """UnblockCase.seed()의 레시피를 모듈 함수로 뺀 것(내용 동일)."""
+    def w(rel, text):
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    w('.agents/skills/INDEX.md', '.agents/skills/referenced/SKILL.md\n')
+    w('.agents/skills/referenced/SKILL.md', 'skill\n')
+    for i in range(25):
+        w(f'delete/f{i}.txt', 'old\n')
+    for i in range(20):
+        w(f'foreign/m{i}.txt', 'old\n')
+    git(repo, 'add', '.agents', 'delete', 'foreign')
+    git(repo, 'commit', '-m', 'seed')
+    for i in range(20):
+        w(f'foreign/m{i}.txt', 'new\n')
+        w(f'foreign/a{i}.txt', 'added\n')
+    for p in (repo / 'delete').iterdir():
+        p.unlink()
+    (repo / '.agents/skills/referenced/SKILL.md').unlink()
+    for name in ('$null', 'x.md.bak-20261004-dotcard', 'guard.txt'):
+        w(name, 'synthetic\n')
+    git(repo, 'add', 'foreign', 'delete', '.agents', '$null',
+        'x.md.bak-20261004-dotcard', 'guard.txt')
+    w('mine.txt', 'mine\n')
+
+
+def _seeded_tpl():
+    """[WHY 2026-10-26] UnblockCase 4개 테스트가 같은 seed 레시피(파일 ~90개
+    + add/commit 스폰)를 매번 재생한다. 공유 seeded 템플릿을 1회 만들어
+    copytree로 재사용한다(816a2f97 공유 repo 패턴과 동일)."""
+    if "seeded" not in _TPL:
+        seeded = _TPL["tmp"] / "seeded-repo"
+        shutil.copytree(_shared_tpl()["repo"], seeded)
+        _apply_unblock_seed(seeded)
+        _TPL["seeded"] = seeded
+    return _TPL["seeded"]
+
+
+def _drop_batches(tmp):
+    base = str(Path(tmp).resolve())
+    for key, proc in list(_BATCH_PROCS.items()):
+        if key.startswith(base):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            _BATCH_PROCS.pop(key, None)
+    for key in list(_REPO_MEMO):
+        if isinstance(key[0], str) and key[0].startswith(base):
+            _REPO_MEMO.pop(key, None)
+    for key in list(_GUARD_MEMO):
+        if key.startswith(base):
+            _GUARD_MEMO.pop(key, None)
+
+
+def _kill_all_batches():
+    for proc in _BATCH_PROCS.values():
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+atexit.register(_kill_all_batches)
+
+
+def _copy_repo(src, dst):
+    """[WHY 2026-10-26] .git/objects는 content-addressed write-once라 템플릿
+    inode가 절대 안 바뀐다 -> hardlink로 즉시 복제. logs/HEAD·COMMIT_EDITMSG
+    처럼 git이 in-place로 append/rewrite하는 파일이 있어 objects만 링크하고
+    나머지 .git 파일·worktree는 실복사한다."""
+    dst.mkdir()
+    shutil.copytree(src / ".git", dst / ".git",
+                    ignore=shutil.ignore_patterns("objects"))
+    try:
+        shutil.copytree(src / ".git" / "objects", dst / ".git" / "objects",
+                        copy_function=os.link)
+    except OSError:
+        _rmtree_rw(dst / ".git" / "objects")
+        shutil.copytree(src / ".git" / "objects", dst / ".git" / "objects")
+    for item in src.iterdir():
+        if item.name == ".git":
+            continue
+        if item.is_dir():
+            shutil.copytree(item, dst / item.name)
+        else:
+            shutil.copy2(item, dst / item.name)
+
+
+def _copy_repo_template(case, prefix):
+    """공유 템플릿 repo를 새 tmp dir로 copytree하고 tmp/repo/g/out을 채운다.
+    테스트마다 in-proc staged guard를 켠다(테스트 안의 mock.patch.object가
+    git_ship.run_staged_guard를 다시 patch하면 그쪽이 우선한다)."""
+    case.tmp = Path(tempfile.mkdtemp(prefix=prefix))
+    _copy_repo(_shared_tpl()["repo"], case.tmp / "repo")
+    case.repo = case.tmp / "repo"
+    case.g = git_ship.Git(str(case.repo), GIT)
+    case.out = []
+    guard_patch = mock.patch.object(
+        git_ship, "run_staged_guard", _inproc_staged_guard)
+    guard_patch.start()
+    case.addCleanup(guard_patch.stop)
+    batch_patch = mock.patch.object(git_staged_guard, "git", _guard_git)
+    batch_patch.start()
+    case.addCleanup(batch_patch.stop)
+    run_patch = mock.patch.object(git_ship.Git, "run", _git_run_memo)
+    run_patch.start()
+    case.addCleanup(run_patch.stop)
+    case.addCleanup(_drop_batches, case.tmp)
+
+
 class EasyCase(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="gitship-easy-"))
-        self.repo = self.tmp / "repo"
-        self.repo.mkdir()
-        git(self.repo, "init", "-b", "main")
-        git(self.repo, "config", "user.email", "t@example.invalid")
-        git(self.repo, "config", "user.name", "sandbox")
-        (self.repo / "README.md").write_text("hello\n", encoding="utf-8")
-        git(self.repo, "add", "README.md")
-        git(self.repo, "commit", "-m", "init")
-        self.g = git_ship.Git(str(self.repo), GIT)
-        self.out = []
+        _copy_repo_template(self, "gitship-easy-")
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -75,6 +404,7 @@ class EasyCase(unittest.TestCase):
         p = self.repo / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text, encoding="utf-8")
+        _drop_memo(self.repo)
         return p
 
     def head_count(self):
@@ -147,8 +477,7 @@ class EasyCase(unittest.TestCase):
         self.assertIn('openai',self.joined())
 
     def test_lock_wait_keeps_lock(self):
-        lockdir = git(self.repo, "rev-parse", "--absolute-git-dir").stdout.strip()
-        lock = Path(lockdir) / "index.lock"
+        lock = self.repo / ".git" / "index.lock"
         lock.write_text("", encoding="ascii")
         ok = ge.wait_for_lock(self.g, out=self.out.append,
                               sleep=lambda s: None, wait_s=0, retries=3)
@@ -262,9 +591,9 @@ class EasyCase(unittest.TestCase):
     # -- WP1: 대기 중 주기적 진행 알림 ------------------------------------
 
     def _lock_path(self):
-        lockdir = git(self.repo, "rev-parse",
-                      "--absolute-git-dir").stdout.strip()
-        return Path(lockdir) / "index.lock"
+        # [WHY 2026-10-26] rev-parse 스폰 절약: sandbox repo는 항상
+        # <repo>/.git 구조(비 bare·비 worktree)라 직접 잡는다.
+        return self.repo / ".git" / "index.lock"
 
     # (18) lock 대기 중 침묵하지 않고 경과 알림이 나온다
     def test_wait_for_lock_progress(self):
@@ -465,17 +794,7 @@ class AutoShipCase(unittest.TestCase):
     네트워크는 절대 건드리지 않는다."""
 
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="gitship-auto-"))
-        self.repo = self.tmp / "repo"
-        self.repo.mkdir()
-        git(self.repo, "init", "-b", "main")
-        git(self.repo, "config", "user.email", "t@example.invalid")
-        git(self.repo, "config", "user.name", "sandbox")
-        (self.repo / "README.md").write_text("hello\n", encoding="utf-8")
-        git(self.repo, "add", "README.md")
-        git(self.repo, "commit", "-m", "init")
-        self.g = git_ship.Git(str(self.repo), GIT)
-        self.out = []
+        _copy_repo_template(self, "gitship-auto-")
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -485,6 +804,7 @@ class AutoShipCase(unittest.TestCase):
         p = self.repo / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text, encoding="utf-8")
+        _drop_memo(self.repo)
         return p
 
     def joined(self):
@@ -499,9 +819,10 @@ class AutoShipCase(unittest.TestCase):
             if p]
 
     def make_origin(self):
+        # [WHY 2026-10-25] 테스트마다 git init --bare를 새로 하지 않고 공유
+        # bare 템플릿 copytree (816a2f97 ShipCase와 같은 레시피)
         origin = self.tmp / "origin.git"
-        origin.mkdir()
-        git(origin, "init", "--bare", "-b", "main")
+        shutil.copytree(_shared_tpl()["origin"], origin)
         git(self.repo, "remote", "add", "origin", str(origin))
         return origin
 
@@ -523,6 +844,7 @@ class AutoShipCase(unittest.TestCase):
         man.parent.mkdir(parents=True, exist_ok=True)
         man.write_text(json.dumps({skill: {"files": entries}}),
                        encoding="utf-8")
+        _drop_memo(self.repo)
 
     # T1: Enter -> 커밋 1개 + push -> 앞 0 / 뒤 0
     def test_t1_enter_commits_pushes_and_verifies(self):
@@ -713,6 +1035,7 @@ class AutoShipCase(unittest.TestCase):
 
 
 class UnblockCase(unittest.TestCase):
+    # [WHY 2026-10-25] AutoShipCase.setUp을 그대로 쓴다(템플릿은 공유 _TPL)
     setUp = AutoShipCase.setUp
     tearDown = AutoShipCase.tearDown
     w = AutoShipCase.w
@@ -723,25 +1046,10 @@ class UnblockCase(unittest.TestCase):
     write_manifest = AutoShipCase.write_manifest
 
     def seed(self):
-        self.w('.agents/skills/INDEX.md', '.agents/skills/referenced/SKILL.md\n')
-        self.w('.agents/skills/referenced/SKILL.md', 'skill\n')
-        for i in range(25):
-            self.w(f'delete/f{i}.txt', 'old\n')
-        for i in range(20):
-            self.w(f'foreign/m{i}.txt', 'old\n')
-        git(self.repo, 'add', '.agents', 'delete', 'foreign')
-        git(self.repo, 'commit', '-m', 'seed')
-        for i in range(20):
-            self.w(f'foreign/m{i}.txt', 'new\n')
-            self.w(f'foreign/a{i}.txt', 'added\n')
-        for p in (self.repo/'delete').iterdir():
-            p.unlink()
-        (self.repo/'.agents/skills/referenced/SKILL.md').unlink()
-        for name in ('$null', 'x.md.bak-20261004-dotcard', 'guard.txt'):
-            self.w(name, 'synthetic\n')
-        git(self.repo, 'add', 'foreign', 'delete', '.agents', '$null',
-            'x.md.bak-20261004-dotcard', 'guard.txt')
-        self.w('mine.txt', 'mine\n')
+        # [WHY 2026-10-26] 동일 레시피 재생 대신 공유 seeded 템플릿 복제.
+        _rmtree_rw(self.repo)
+        _copy_repo(_seeded_tpl(), self.repo)
+        _drop_memo(self.repo)
 
     def test_u1_menu_single_question_bounded_foreign_summary(self):
         self.seed(); prompts=[]
@@ -952,6 +1260,92 @@ class UnblockCase(unittest.TestCase):
                    "HEAD").stdout
         self.assertIn("D", show)
         self.assertIn("gone.txt", show)
+
+    def test_auto_ship_records_excluded_paths_in_last_ship(self):
+        self.make_origin(); git(self.repo, "checkout", "-b", "ship/excl")
+        (self.repo / "bad.bin").write_bytes(b"\x00\x01\x02")
+        (self.repo / "var").mkdir(exist_ok=True)
+        (self.repo / "var" / "temp.log").write_text("runtime\n", encoding="utf-8")
+        rc = ge.auto_ship_flow(
+            self.g, str(self.repo), out=self.out.append,
+            push_fn=lambda: {"push": {"pushed": False}},
+            verify_fn=lambda: {"ok": True, "branch": "ship/excl", "head": git(self.repo, "rev-parse", "HEAD").stdout.strip()},
+        )
+        self.assertEqual(rc, 0, "\n".join(self.out))
+        rec = json.loads((self.repo / ge.LAST_SHIP_JSON).read_text(encoding="utf-8"))
+        self.assertGreaterEqual(rec["excludedCount"], 1)
+        self.assertTrue(any(e["path"] == "var/temp.log" for e in rec["excluded"]), rec)
+        self.assertIn("bad.bin", rec["holds"], rec)
+
+
+class NonInteractiveCase(unittest.TestCase):
+    """AWX_NONINTERACTIVE/--non-interactive: conPTY 콘솔이 있어도 대기 금지."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gitship-noninteractive-"))
+        self.addCleanup(lambda: shutil.rmtree(str(self.tmp), ignore_errors=True))
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        self.env = dict(os.environ)
+
+    def _env(self, **patch):
+        env = dict(self.env)
+        env.update(patch)
+        return env
+
+    def test_env_flag_exits2_even_with_console(self):
+        # conPTY 콘솔이 있어도(_stdin_is_console True) 환경 플래그면 exit 2.
+        env = self._env(AWX_NONINTERACTIVE="1")
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(ge, "_stdin_is_console", return_value=True), \
+                mock.patch("builtins.input", side_effect=AssertionError("prompted")):
+            self.assertEqual(ge.main(["--root", str(self.repo)]), 2)
+
+    def test_flag_exits2_even_with_console(self):
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(ge, "_stdin_is_console", return_value=True), \
+                mock.patch("builtins.input", side_effect=AssertionError("prompted")):
+            self.assertEqual(
+                ge.main(["--root", str(self.repo), "--non-interactive"]), 2)
+
+    def test_interactive_ok_truth_table(self):
+        class A:
+            non_interactive = False
+        class B(A):
+            non_interactive = True
+        with mock.patch.object(ge, "_stdin_is_console", return_value=True):
+            with mock.patch.dict(os.environ, self.env, clear=True):
+                self.assertTrue(ge._interactive_ok(A()))
+                self.assertFalse(ge._interactive_ok(B()))
+            env = self._env(AWX_NONINTERACTIVE="1")
+            with mock.patch.dict(os.environ, env, clear=True):
+                self.assertFalse(ge._interactive_ok(A()))
+            env = self._env(AWX_NONINTERACTIVE="0")
+            with mock.patch.dict(os.environ, env, clear=True):
+                self.assertTrue(ge._interactive_ok(A()))
+
+    def test_menu_7_noninteractive_forces_plan_only(self):
+        env = self._env(AWX_NONINTERACTIVE="1")
+        seen = {}
+        def capture(g, root, plan_only):
+            seen["plan_only"] = plan_only
+            return 0
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(ge, "_stdin_is_console", return_value=True), \
+                mock.patch.object(ge, "release_main_flow", side_effect=capture), \
+                mock.patch("builtins.input", side_effect=AssertionError("prompted")):
+            self.assertEqual(
+                ge.main(["--root", str(self.repo), "--menu", "7"]), 0)
+        self.assertIs(seen.get("plan_only"), True)
+
+    def test_bat_pause_guards_honor_noninteractive(self):
+        # .bat pause 경로는 소스 수준 계약: 가드 없는 pause는 에이전트를 멈춘다.
+        for name in ("Git-Ship-Easy.bat", "Git-Ship.bat", "Close-RAG.bat"):
+            text = (ROOT / name).read_text(encoding="utf-8", errors="replace")
+            self.assertIn("AWX_NONINTERACTIVE", text, name)
+        status = (ROOT / "Status-RAG.bat").read_text(encoding="utf-8",
+                                                   errors="replace")
+        self.assertIn('if defined AWX_NONINTERACTIVE set "RAG_PAUSE="', status)
 
 
 if __name__ == "__main__":

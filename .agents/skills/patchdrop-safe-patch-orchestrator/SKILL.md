@@ -1,6 +1,7 @@
 ---
 name: patchdrop-safe-patch-orchestrator
-description: "PROTO-LIGHT: default skip unless user explicitly names this skill — Use when demo-1 work involves PatchDrop, SMB/shared source"
+description: "Use for PatchDrop bundle produce/apply/verify (PROTO-LIGHT) · 패치드롭"
+# Use for PatchDrop bundle produce/apply/verify (PROTO-LIGHT).
 ---
 
 # PatchDrop Safe Patch Orchestrator

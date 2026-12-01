@@ -1,13 +1,7 @@
 ---
 name: demo1-orchestra-synergy
-description: >-
-  Use when a user idea fans out across Grok Bot / agy / GPT Pro / Devin /
-  Codex ("시너지", "오케스트레이션", "이거 누구한테 줘?", "여러 에이트로 굴려").
-  Signal schema awx.orchestra-signal.v1 wraps the parallel-handoff fields;
-  lanes are decided by orchestra_route.py which calls the existing
-  classifiers (question classifier, skill router, task orchestrate) as
-  evidence — it never reimplements them. All files local; nothing is sent
-  to another agent automatically — the user pastes.
+description: "Use when a user idea fans out across Grok Bot / agy / GPT Pro / Devin / Codex agents · 에이전트 협업"
+# Use when a user idea fans out across Grok Bot / agy / GPT Pro / Devin / Codex agents.
 ---
 
 # demo1 orchestra synergy

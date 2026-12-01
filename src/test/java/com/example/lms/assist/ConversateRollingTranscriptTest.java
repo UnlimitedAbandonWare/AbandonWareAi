@@ -119,4 +119,56 @@ class ConversateRollingTranscriptTest {
             time.value+=1;s.maintain();waitForCalls(pipe,1);assertEquals(1,pipe.calls.get());
         }
     }
+    @Test void completedFinalUtterancesAreNotCountedAgainAfterHoldAndQuiet()throws Exception{
+        var time=new Time();var pipe=new Pipe();try(var s=new ConversateSessionService(time,pipe)){
+            ReflectionTestUtils.setField(s,"rollingEnabled",true);var x=s.startPublicDisplay(OWNER);
+            s.pollOutput(OWNER,x.assistId(),x.epoch(),CLIENT);s.maintain();
+            say(s,x,1,true,"가".repeat(60));say(s,x,2,true,"나".repeat(70));waitForCalls(pipe,1);waitForCard(s,x);
+            for(long now:new long[]{115000,117499,117500,120000}){
+                time.value=now;s.pollOutput(OWNER,x.assistId(),x.epoch(),CLIENT);s.maintain();
+                Thread.sleep(20);assertEquals(1,pipe.calls.get(),"unchanged transcript at "+now);
+            }
+            say(s,x,3,true,"다".repeat(120));waitForCalls(pipe,2);assertEquals(2,pipe.calls.get());
+        }
+    }
+    @Test void speechArrivingDuringGenerationRemainsTheNextDelta()throws Exception{
+        var time=new Time();var entered=new CountDownLatch(1);var release=new CountDownLatch(1);
+        var pipe=new Pipe(){@Override public Outcome answerPublicDisplay(String q,List<String> c,long now,String id){
+            if(calls.get()==0){entered.countDown();try{assertTrue(release.await(2,TimeUnit.SECONDS));}catch(InterruptedException e){Thread.currentThread().interrupt();throw new AssertionError(e);}}
+            return super.answerPublicDisplay(q,c,now,id);
+        }};
+        try(var s=new ConversateSessionService(time,pipe)){
+            ReflectionTestUtils.setField(s,"rollingEnabled",true);var x=s.startPublicDisplay(OWNER);
+            s.pollOutput(OWNER,x.assistId(),x.epoch(),CLIENT);s.maintain();
+            say(s,x,1,true,"가".repeat(120));assertTrue(entered.await(2,TimeUnit.SECONDS));
+            say(s,x,2,true,"나".repeat(120));release.countDown();waitForCalls(pipe,1);waitForCard(s,x);
+            time.value=115000;s.pollOutput(OWNER,x.assistId(),x.epoch(),CLIENT);s.maintain();
+            time.value=117500;s.pollOutput(OWNER,x.assistId(),x.epoch(),CLIENT);s.maintain();waitForCalls(pipe,2);
+            assertEquals(2,pipe.calls.get());
+        }finally{release.countDown();}
+    }
+    @Test void completedEmptyOutcomeIsNotEvaluatedAgainWithoutNewTranscript()throws Exception{
+        var time=new Time();var pipe=new Pipe(){
+            @Override public Outcome answerPublicDisplay(String q,List<String> c,long now,String id){
+                calls.incrementAndGet();called.countDown();return new Outcome("API_UNAVAILABLE",null,1,0,1);
+            }
+        };
+        try(var s=new ConversateSessionService(time,pipe)){
+            ReflectionTestUtils.setField(s,"rollingEnabled",true);var x=s.startPublicDisplay(OWNER);
+            s.pollOutput(OWNER,x.assistId(),x.epoch(),CLIENT);s.maintain();
+            say(s,x,1,true,"a".repeat(120));waitForCalls(pipe,1);
+            for(int i=0;i<200&&s.status(OWNER,x.assistId()).metrics().inFlight()>0;i++)Thread.sleep(10);
+            assertEquals(1,pipe.calls.get());assertEquals(1,s.status(OWNER,x.assistId()).metrics().generationAttempts());
+            assertNull(s.status(OWNER,x.assistId()).card());s.maintain();
+            for(long now:new long[]{110000,112500,120000}){
+                time.value=now;s.pollOutput(OWNER,x.assistId(),x.epoch(),CLIENT);s.maintain();
+                for(int i=0;i<200&&s.status(OWNER,x.assistId()).metrics().inFlight()>0;i++)Thread.sleep(10);
+                assertEquals(1,pipe.calls.get(),"unchanged transcript at "+now);
+                assertEquals(1,s.status(OWNER,x.assistId()).metrics().generationAttempts());assertNull(s.status(OWNER,x.assistId()).card());
+            }
+            say(s,x,2,true,"b".repeat(120));waitForCalls(pipe,2);
+            for(int i=0;i<200&&s.status(OWNER,x.assistId()).metrics().inFlight()>0;i++)Thread.sleep(10);
+            assertEquals(2,pipe.calls.get());assertEquals(2,s.status(OWNER,x.assistId()).metrics().generationAttempts());assertNull(s.status(OWNER,x.assistId()).card());
+        }
+    }
 }

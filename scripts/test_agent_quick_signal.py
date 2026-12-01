@@ -109,6 +109,24 @@ def main():
             (STORE / "archive" / (sid + ".json")).read_text(encoding="utf-8"))
         check("archive status done", arch["status"] == "done")
 
+        predecessor = run(["emit", "--from", "devin", "--to", "codex",
+                           "--summary", "active writer", "--kind", "devin-signal",
+                           "--files", "scripts/shared.py", "--no-classify"])
+        subprocess.run([sys.executable, "-B", str(ROOT / "scripts" / "orchestra_signal.py"),
+                        "--store", str(STORE), "move", "--id", predecessor["id"],
+                        "--to", "outbox/devin", "--status", "in-progress"],
+                       cwd=ROOT, capture_output=True, check=True)
+        before_handoffs = set(OUTDIR.iterdir())
+        held = run(["emit", "--from", "devin", "--to", "codex",
+                    "--summary", "competing writer", "--kind", "devin-signal",
+                    "--files", "scripts/shared.py", "--no-classify"])
+        check("held route creates no handoff",
+              held.get("status") == "held" and held["dispatchAllowed"] is False
+              and not held["pasteFile"] and set(OUTDIR.iterdir()) == before_handoffs)
+        held_signal = STORE / "inbox" / "codex" / (held["id"] + ".json")
+        check("held signal remains queued for later reconsideration",
+              json.loads(held_signal.read_text(encoding="utf-8"))["status"] == "new")
+
         print(f"\n{len(FAILS)} failures")
         return 1 if FAILS else 0
     finally:

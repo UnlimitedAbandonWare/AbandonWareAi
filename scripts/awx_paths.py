@@ -95,11 +95,20 @@ def _expand(p):
 
 def resolve(key, must_exist=False, registry=None):
     """Resolve a registry key to a Path. Emits alias log on stderr."""
-    reg = registry if registry is not None else load_registry()
-    entry = reg.get(key)
     if key == "repo.root":
         env = os.environ.get("AWX_ROOT")
         return Path(env) if env else ROOT
+    try:
+        reg = registry if registry is not None else load_registry()
+    except FileNotFoundError:
+        # Built-in Git discovery keeps recovery tools usable without the registry.
+        # Other registry keys and unreadable files retain their existing failures.
+        if key == "git.exe":
+            on_path = shutil.which("git")
+            if on_path:
+                return Path(on_path)
+        raise
+    entry = reg.get(key)
     if entry is None:
         raise KeyError(f"unknown path key: {key}")
     env_name = entry.get("env")

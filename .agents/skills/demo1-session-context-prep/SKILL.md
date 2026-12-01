@@ -1,6 +1,7 @@
 ---
 name: demo1-session-context-prep
-description: "use this when preparing offline session-jsonl fixtures, leak checks, or task-context contract evidence for the owning Codex session."
+description: "Use when preparing offline session-jsonl fixtures or leak checks · 세션 준비"
+# Use when preparing offline session-jsonl fixtures or leak checks.
 ---
 
 # Session context preparation

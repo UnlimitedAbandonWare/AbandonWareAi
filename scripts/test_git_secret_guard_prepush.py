@@ -1,7 +1,9 @@
 """Both pre-push gates use committed blobs and exact reviewed allowances."""
 import json
+import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -220,6 +222,87 @@ class PrePushAllowanceTests(unittest.TestCase):
         self.assertIn('-secret.txt', proc.stdout + proc.stderr)
         self.assertNotIn('ArgumentException', proc.stdout + proc.stderr)
         self.assertNotIn('unreadable-path', proc.stdout + proc.stderr)
+
+    def _guard_env(self, *path_dirs):
+        env = dict(os.environ)
+        env.pop("AWX_PYTHON", None)
+        keep = [str(d) for d in path_dirs]
+        keep.append(os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32"))
+        for exe in ("powershell", "git"):
+            found = shutil.which(exe)
+            self.assertIsNotNone(found, exe + " required on host PATH")
+            keep.append(str(Path(found).parent))
+        env["PATH"] = os.pathsep.join(keep)
+        return env
+
+    def _run_prepush_with_env(self, env):
+        tool = Path(__file__).resolve().with_name("git_secret_guard.ps1")
+        ps = shutil.which("powershell")
+        return subprocess.run([ps, "-NoProfile", "-ExecutionPolicy", "Bypass",
+                               "-File", str(tool), "-Mode", "pre-push"], cwd=self.repo,
+                              capture_output=True, text=True, timeout=120, env=env)
+
+    def test_windowsapps_stub_first_path_finds_working_python(self):
+        # Regression: PATH에서 WindowsApps stub이 먼저 잡혀도 진짜 python을 찾아야 한다.
+        self.secret_fixture()
+        stub_dir = self.tmp / "WindowsApps"
+        stub_dir.mkdir()
+        shutil.copy(Path(os.environ["SystemRoot"]) / "System32" / "where.exe",
+                    stub_dir / "python.exe")
+        env = self._guard_env(stub_dir, Path(sys.executable).parent)
+        proc = self._run_prepush_with_env(env)
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("allowed path=", out)
+        self.assertIn("findings=0", out)
+        self.assertNotIn(self.value, out)
+
+    def test_no_python_blocks_with_diagnostic_fields(self):
+        # python이 아예 없으면 여전히 차단돼야 하고 원인(exit/python)이 보여야 한다.
+        self.secret_fixture()
+        env = self._guard_env()
+        proc = self._run_prepush_with_env(env)
+        out = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0, out)
+        self.assertIn("allowance-check-unavailable", out)
+        self.assertIn("exit=", out)
+        self.assertIn("python=", out)
+        self.assertNotIn(self.value, out)
+
+    def test_allowlisted_fixture_allowed_with_resolved_python(self):
+        self.secret_fixture()
+        proc = self._run_prepush_with_env(self._guard_env(Path(sys.executable).parent))
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("allowed path=", out)
+        self.assertNotIn(self.value, out)
+
+    def test_unlisted_fake_key_still_blocked(self):
+        # 허용 목록에 없는 가짜 키는 resolver 도입 후에도 BLOCK돼야 한다.
+        self.value = "sk-" + "G" * 24
+        self.commit_file("scripts/test_unlisted.py", 'KEY = "' + self.value + '"\n')
+        proc = self._run_prepush_with_env(self._guard_env(Path(sys.executable).parent))
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, out)
+        self.assertIn("[BLOCK]", out)
+        self.assertIn("scripts/test_unlisted.py", out)
+        self.assertNotIn(self.value, out)
+
+    def test_empty_oid_and_new_rule_metadata_blocked_not_invalid(self):
+        # helper가 받는 metadata는 path/rule/oid 전부 문자열이어야 한다.
+        # <project-secrets> 유사항목(oid 빈값) + sensitive-assignment 신규 rule이
+        # 섞여도 invalid-allowance-metadata(exit 2)가 아니라 정당한 BLOCK이어야 한다.
+        self.commit_file(".secrets/token.txt", "x = 1\n")
+        self.value = "fX9qR2mL7pT4vB8nK3wZ6yJ5hG1dS0a"
+        self.commit_file("docs/app.properties", 'api_key = "' + self.value + '"\n')
+        proc = self._run_prepush_with_env(self._guard_env(Path(sys.executable).parent))
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, out)
+        self.assertIn("[BLOCK]", out)
+        self.assertIn("project-secrets-area", out)
+        self.assertIn("sensitive-assignment", out)
+        self.assertNotIn("allowance-check-unavailable", out)
+        self.assertNotIn(self.value, out)
 
     def test_git_quoted_nonascii_clean_path_scanned_not_skipped(self):
         # The decoded name must resolve to the real worktree file — clean

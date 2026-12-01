@@ -22,7 +22,7 @@ for(const boundary of ['complete','cancel','timeout','focus_close']) {
   const navigator={mediaDevices:{async getUserMedia(constraints){mediaCalls.push(constraints);return constraints.audio===false?videoStream:f.media;}}};
   f.env.navigator=navigator;
   const video={readyState:boundary==='complete'?2:0,videoWidth:640,videoHeight:480,play:async()=>{},srcObject:null};
-  const canvas={getContext:()=>({drawImage(){},getImageData:()=>({data:new Uint8ClampedArray(64).fill(64)})}),toDataURL:()=>'data:image/jpeg;base64,QUJD'};
+  const canvas={getContext:()=>({drawImage(){},getImageData:(x,y,w,h)=>({data:Uint8ClampedArray.from({length:Math.max(1,(w|0)*(h|0))*4},(_,i)=>((i>>2)&1)?40:120)})/*secondbot-1018: textured frame passes ADR-0002 mean>=18&&std>=6*/}),toDataURL:()=>'data:image/jpeg;base64,QUJD'};
   const snapshotter=createSnapshotter({navigator,document:{createElement:tag=>tag==='video'?video:canvas},setTimer(fn){const id={};cameraTimers.set(id,fn);return id;},clearTimer:id=>cameraTimers.delete(id)});
   const elements=new Map();const element=id=>{if(!elements.has(id))elements.set(id,{value:'',checked:false,disabled:false,hidden:true,append(){},replaceChildren(){},removeAttribute(){}});return elements.get(id);};
   const focusCalls=[];const controls=mount({host:{DisplaySnapshot:{createSnapshotter:()=>snapshotter},NovaFocus:{createProjection:()=>({update(){},dismiss(){},visibility(){},dispose(){},isActive:()=>false}),receiptSender:()=>()=>{}}},document:{getElementById:element,createElement:()=>({append(){}}),addEventListener(){},removeEventListener(){}},client:{async focusRequest(route){focusCalls.push(route);return {};}}});
@@ -185,6 +185,22 @@ test('control keeps the last hint and rolling text while waiting for the next hi
  next=make(2,{requestId:'hint-two',kind:'CUE',text:'힌트2'});await client.hints(true);assert.equal(client.state.hint.text,'힌트2');assert.equal([...timers.values()].filter(t=>t.ms===15000).length,0);client.dispose();assert.equal([...timers.values()].filter(t=>t.ms===15000).length,0);
 });
 
+test('expired hint projection hides stale hint and next request redisplays without clearing transcript',async()=>{
+ const timers=new Map();let n=0,next;
+ const caption={utteranceId:'retained-caption',revision:1,isFinal:true,text:'Retained synthetic transcript',rolling:true,expiresAt:Number.MAX_SAFE_INTEGER};
+ const make=(version,card,ttl)=>view({version,role:'STANDALONE',hintsEnabled:true,audioState:'STREAMING',caption,captionTtlMs:60000,cardTtlMs:ttl,card});
+ next=make(1,{requestId:'first-hint',kind:'CUE',text:'First synthetic hint'},2000);
+ const client=createClient({transcription:true,standalone:true,uuid:()=>id,setTimer(fn,ms){timers.set(++n,{fn,ms});return n;},clearTimer:k=>timers.delete(k),fetchImpl:async()=>({ok:true,headers:{get:()=>null},json:async()=>next})});
+ try{
+  client.start();await flush();assert.equal(client.state.hint.text,'First synthetic hint');
+  next=make(2,null,0);await client.hints(true);
+  assert.equal(client.state.hint,null,'accepted expired projection must withdraw the old hint');
+  assert.equal(client.state.caption,caption);assert.equal(client.state.audioState,'STREAMING');
+  next=make(3,{requestId:'next-hint',kind:'CUE',text:'Next synthetic hint'},2000);await client.hints(true);
+  assert.equal(client.state.hint.requestId,'next-hint');assert.equal(client.state.caption,caption);assert.equal(client.state.audioState,'STREAMING');
+ }finally{client.dispose();}
+});
+
 function respond(handler){
   const calls=[],timers=new Map();let n=0;
   const client=createClient({uuid:()=>id,setTimer(fn,ms){timers.set(++n,{fn,ms});return n;},clearTimer:k=>timers.delete(k),fetchImpl:async(url,options)=>{
@@ -279,11 +295,54 @@ test('a transient poll conflict during voice keeps the session and assistId',asy
   await fire();await fire();
   assert.equal(f.client.state.assistId,id);assert.equal(f.calls.filter(c=>c.route==='bootstrap').length,before);f.client.dispose();
 });
-test('quota limit suspends only provider traffic and keeps microphone until explicit stop',async()=>{
+// User contract (2026-10-18): terminal auth/quota/rate failures stop capture;
+// the earlier quota-only expectation of retaining the mic is intentionally replaced.
+test('quota limit stops capture and ignores subsequent PCM until an explicit restart',async()=>{
  let outbound=0;const f=fixture({options:{continuous:true},client:{state:{role:'STANDALONE',audioAvailable:true},async voiceChunk(){outbound++;throw Error('asr_quota_exceeded');}}});
- await f.capture.start();f.nodes[0].port.onmessage({data:{pcm:new ArrayBuffer(7680)}});await flush();assert.equal(f.stopped(),0);assert.equal(f.capture.state.phase,'LISTENING');assert.equal(f.capture.state.sttPausedReason,'asr_quota_exceeded');
- for(let i=0;i<100;i++)f.nodes[0].port.onmessage({data:{pcm:new ArrayBuffer(7680)}});await flush();assert.equal(outbound,1);assert.equal(f.capture.state.droppedAudioMs,24240);assert.equal(f.stopped(),0);await f.capture.stop();assert.equal(f.stopped(),1);
+ await f.capture.start();f.nodes[0].port.onmessage({data:{pcm:new ArrayBuffer(7680)}});await flush();assert.equal(f.stopped(),1);assert.equal(f.capture.state.phase,'ERROR');assert.equal(f.capture.state.sttPausedReason,'asr_quota_exceeded');
+ for(let i=0;i<100;i++)f.nodes[0].port.onmessage({data:{pcm:new ArrayBuffer(7680)}});await flush();assert.equal(outbound,1);assert.equal(f.capture.state.frames,1);assert.equal(f.capture.state.droppedAudioMs,240);assert.equal(f.stopped(),1);await f.capture.stop();assert.equal(f.stopped(),1);
 });
+
+for(const mode of ['start','chunk'])for(const code of ['asr_auth_failed','asr_quota_exceeded','asr_rate_limited']){
+ test(`terminal STT ${mode} ${code} stops before a delayed end response without retry`,async t=>{
+  let begins=0,chunks=0,ends=0,releaseEnd,timerId=0;const timers=new Map();
+  const f=fixture({options:{continuous:true,setTimer(fn,ms){const id=++timerId;timers.set(id,{fn,ms});return id;},clearTimer:id=>timers.delete(id)},
+   client:{state:{role:'STANDALONE',audioAvailable:true},async beginVoice(){begins++;if(mode==='start')throw Error(code);},
+    async voiceChunk(){chunks++;throw Error(code);},endVoice(){ends++;return ends===1?new Promise(resolve=>{releaseEnd=resolve;}):Promise.resolve();}}});
+  const starting=f.capture.start();
+  try{
+   if(mode==='chunk'){await starting;f.nodes[0].port.onmessage({data:{pcm:new ArrayBuffer(7680)}});}
+   await flush();assert.equal(typeof releaseEnd,'function');
+   const frames=f.capture.state.frames;
+   const pending={trackStops:f.stopped(),active:f.capture.isActive(),timers:timers.size,ends};
+   for(let i=0;i<4;i++)f.nodes[0].port.onmessage({data:{pcm:new ArrayBuffer(7680)}});
+   await flush();const extraFrames=f.capture.state.frames-frames;
+   releaseEnd();const started=await starting;await flush();
+   const observed={mode,code,pending,extraFrames,trackStops:f.stopped(),active:f.capture.isActive(),timers:timers.size,begins,chunks,ends,phase:f.capture.state.phase,errorCode:f.capture.state.errorCode};
+   t.diagnostic(JSON.stringify(observed));
+   assert.deepEqual(pending,{trackStops:1,active:false,timers:0,ends:1});
+   assert.equal(extraFrames,0);assert.equal(f.stopped(),1);assert.equal(f.capture.isActive(),false);assert.equal(timers.size,0);
+   assert.equal(begins,1);assert.equal(chunks,mode==='chunk'?1:0);assert.equal(ends,1);assert.equal(started,mode==='chunk');
+   assert.equal(f.capture.state.phase,'ERROR');assert.equal(f.capture.state.errorCode,code);assert.equal(f.capture.state.sttPausedReason,code);
+   await f.capture.stop();assert.equal(f.stopped(),1);assert.equal(ends,1);
+  }finally{releaseEnd?.();await starting;await f.capture.stop();}
+ });
+}
+
+for(const mode of ['start','chunk'])for(const code of ['asr_provider_error','asr_timeout']){
+ test(`provider recovery ${mode} ${code} retains microphone and bounded retry`,async t=>{
+  let begins=0,chunks=0,timerId=0;const timers=new Map();
+  const f=fixture({options:{continuous:true,setTimer(fn,ms){const id=++timerId;timers.set(id,{fn,ms});return id;},clearTimer:id=>timers.delete(id)},
+   client:{state:{role:'STANDALONE',audioAvailable:true},async beginVoice(){begins++;if(mode==='start')throw Error(code);},async voiceChunk(){chunks++;throw Error(code);}}});
+  try{
+   assert.equal(await f.capture.start(),true);if(mode==='chunk')f.nodes[0].port.onmessage({data:{pcm:new ArrayBuffer(7680)}});await flush();
+   const frames=f.capture.state.frames;for(let i=0;i<4;i++)f.nodes[0].port.onmessage({data:{pcm:new ArrayBuffer(7680)}});await flush();
+   t.diagnostic(JSON.stringify({mode,code,trackStops:f.stopped(),extraFrames:f.capture.state.frames-frames,phase:f.capture.state.phase,retryReserved:[...timers.values()].some(x=>x.ms>=1000&&x.ms<=1250)}));
+   assert.equal(f.stopped(),0);assert.equal(f.capture.isActive(),true);assert.equal(f.capture.state.phase,'WAITING');assert.equal(f.capture.state.frames-frames,4);
+   assert.ok([...timers.values()].some(x=>x.ms>=1000&&x.ms<=1250));assert.equal(begins,1);assert.equal(chunks,mode==='chunk'?1:0);
+  }finally{await f.capture.stop();assert.equal(f.stopped(),1);assert.equal(timers.size,0);}
+ });
+}
 
 test('start failures record which await stage threw so the surfaced code is actionable',async()=>{
  const missing=fixture({env:{navigator:{mediaDevices:{getUserMedia:async()=>{throw Object.assign(Error(),{name:'NotFoundError'});}}}}});
@@ -356,8 +415,8 @@ test('each voice start refetches status so a stale epoch is replaced before the 
 test('caption acknowledgements retry at most three times per rendered revision',async()=>{
  const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
  const nodes=new Map(),rafQ=[],acks=[];
- const el=()=>({value:'',hidden:true,checked:false,disabled:false,textContent:'',style:{setProperty(){}},classList:{toggle(){}},setAttribute(){},removeAttribute(){},addEventListener(){},focus(){},add(){},replaceChildren(){},querySelectorAll:()=>[]});
- const document={body:{hasAttribute:()=>true},visibilityState:'visible',hidden:false,addEventListener(){},getElementById:key=>{if(!nodes.has(key))nodes.set(key,el());return nodes.get(key);}};
+ const el=()=>({value:'',hidden:true,checked:false,disabled:false,textContent:'',dataset:{},style:{setProperty(){}},classList:{toggle(){}},setAttribute(){},removeAttribute(){},addEventListener(){},focus(){},add(){},append(){},replaceChildren(){},querySelectorAll:()=>[]});
+ const document={body:{hasAttribute:()=>true},visibilityState:'visible',hidden:false,addEventListener(){},createElement:el,getElementById:key=>{if(!nodes.has(key))nodes.set(key,el());return nodes.get(key);}};
  const state={assistId:id,epoch:2,version:5,connection:'READY',ready:true,role:'STANDALONE',audioAvailable:true,audioFinished:true,reconnects:0,
    caption:{utteranceId:'u1',revision:1,isFinal:true,text:'합성 전사 문장'},captionTtlMs:60000,cardTtlMs:14000,hintsEnabled:false};
  let onChange;const client={state,start(){onChange?.(state)},pause(){},dispose(){},storedLensLink:()=>null,relaySettings:async()=>{},

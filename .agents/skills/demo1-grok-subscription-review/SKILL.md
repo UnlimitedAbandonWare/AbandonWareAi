@@ -1,6 +1,7 @@
 ---
 name: demo1-grok-subscription-review
-description: Use when the user explicitly requests a Grok review or subscription check — grok_review_change status→review inside the acceptance window, never a CLI/API/BYOK fallback bypass.
+description: "Use when the user explicitly requests a Grok review · 그록 리뷰"
+# Use when the user explicitly requests a Grok review.
 ---
 
 # Grok subscription review

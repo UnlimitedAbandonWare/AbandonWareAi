@@ -1,6 +1,7 @@
 package com.example.lms.graphdb;
 
 import com.example.lms.file.FileIngestionService;
+import com.example.lms.service.AttachmentSourceStore;
 import com.example.lms.service.rag.graph.GraphRagChunkingService;
 import com.example.lms.service.rag.graph.Neo4jKgChunkWriter;
 import org.junit.jupiter.api.Test;
@@ -141,6 +142,11 @@ class GraphDbManualLearningContextTest {
         @Bean
         GraphRagChunkingService graphRagChunkingService() {
             return mock(GraphRagChunkingService.class);
+        }
+
+        @Bean
+        AttachmentSourceStore attachmentSourceStore() {
+            return mock(AttachmentSourceStore.class);
         }
 
         @Bean

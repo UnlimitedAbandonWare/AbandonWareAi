@@ -208,7 +208,7 @@ public class ConversateAsrBridge {
                 if(event.hasNonNull("confidence")){if(!event.path("confidence").isNumber())throw new IllegalArgumentException();confidence=event.path("confidence").asDouble();}
                 var accepted=new ConversateQuestionPolicy.Utterance(utterance,utterance,(int)revision,fin,text,confidence,words);
                 if(grouped){accepted=localUtterance(event,text,fin,(int)revision);if(accepted==null){duplicates++;metrics();return;}fin=accepted.isFinal();}
-                sessions.submit(owner,id,epoch,accepted,"phone_voice",null);
+                sessions.submit(owner,id,epoch,accepted,"phone_voice",null,this);
                 runtime.put("providerResponse","observed");
                 if(!fin&&partials==0&&firstAudioNanos>0)runtime.put("firstPartialMs",TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-firstAudioNanos));
                 if(fin&&finishing)runtime.put("finalAfterStopMs",TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-finishBegan));
@@ -292,7 +292,7 @@ public class ConversateAsrBridge {
             if("cuda".equals(node.path("device").asText())){String uuid=node.path("gpuUuid").asText();if(uuid.matches("GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")){runtime.put("gpu","RTX3060_"+uuid.substring(uuid.length()-8));boundedNumber(node,"vramFreeMiB",131072);boundedNumber(node,"vramObservedAt",4102444800000L);}}
             boundedNumber(node,"queueLength",2);boundedNumber(node,"errors",1000000);
         }
-        void metrics(){var safe=new LinkedHashMap<>(runtime);safe.put("cloudStatus",cloudStatus);sessions.audioMetrics(owner,id,epoch,new AudioMetrics(chunks,partials,finals,duplicates,lastAsrMs,finishing?(runtime.containsKey("stopReason")?"STOPPED":"FINISHING"):chunks>0?"CAPTURING":ready.isDone()?"READY":"STARTING",safe));}
+        void metrics(){var safe=new LinkedHashMap<>(runtime);safe.put("cloudStatus",cloudStatus);sessions.audioMetrics(owner,id,epoch,new AudioMetrics(chunks,partials,finals,duplicates,lastAsrMs,finishing?(runtime.containsKey("stopReason")?"STOPPED":"FINISHING"):chunks>0?"CAPTURING":ready.isDone()?"READY":"STARTING",safe),this);}
         String clientFailure(String fallback){String reason=Objects.toString(runtime.get("failureReason"),"");return Set.of("asr_auth_failed","asr_quota_exceeded","asr_rate_limited","asr_audio_format_invalid","asr_provider_failed","asr_provider_disconnected","asr_budget_unavailable","asr_budget_exhausted","asr_budget_invalid","asr_budget_busy","asr_budget_ledger_limit","asr_timeout","asr_no_fallback","asr_fallback_unavailable","asr_stream_failed","asr_stream_ended","asr_input_unavailable","asr_processing_failed").contains(reason)?reason:fallback;}
         void fail(String reason){
             if(reason!=null&&reason.matches("soniox:(auth_failed|quota_exceeded|rate_limited|audio_format_invalid|provider_error)"))reason="ASR_"+reason.substring(7).toUpperCase(Locale.ROOT).replace("PROVIDER_ERROR","PROVIDER_FAILED");
@@ -326,7 +326,7 @@ public class ConversateAsrBridge {
             process=builder.start();input=process.outputWriter(StandardCharsets.UTF_8);exited=process.onExit().thenApply(p->null);
             var reader=new Thread(null,()->{try(var output=process.inputReader(StandardCharsets.UTF_8)){String line;while((line=boundedLine(output))!=null){
                 var event=json.readTree(line);if("finished".equals(event.path("type").asText())){finished.complete(null);break;}events.accept(event);
-            }}catch(Exception ignored){}finally{if(!finished.isDone()){finished.completeExceptionally(new IOException("ASR_PROCESS_EXITED"));if(!closing.get())failure.accept("ASR_PROCESS_EXITED");}}},"assist-asr-protocol",0,false);reader.setDaemon(true);reader.start();
+            }}catch(Exception ignored){System.getLogger(ConversateAsrBridge.class.getName()).log(System.Logger.Level.DEBUG,"asr protocol reader ended",ignored);}finally{if(!finished.isDone()){finished.completeExceptionally(new IOException("ASR_PROCESS_EXITED"));if(!closing.get())failure.accept("ASR_PROCESS_EXITED");}}},"assist-asr-protocol",0,false);reader.setDaemon(true);reader.start();
         }
         private static String boundedLine(Reader reader)throws IOException{var line=new StringBuilder();int c;while((c=reader.read())!=-1&&c!='\n'){if(line.length()>=524288)throw new IOException("asr_protocol_limit");line.append((char)c);}return c==-1&&line.isEmpty()?null:line.toString();}
         public synchronized void send(String line)throws IOException{if(finishing||!process.isAlive())throw new IOException("asr_process_exited");input.write(line);input.newLine();input.flush();}

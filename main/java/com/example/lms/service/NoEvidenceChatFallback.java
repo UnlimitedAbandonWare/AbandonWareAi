@@ -436,7 +436,7 @@ public final class NoEvidenceChatFallback {
             }
         } catch (IllegalArgumentException ignored) {
             // Fail closed: malformed source metadata is not official-host evidence.
-        }
+        System.getLogger(NoEvidenceChatFallback.class.getName()).log(System.Logger.Level.DEBUG,"source host metadata malformed",ignored);}
     }
 
     private static List<String> missingExplicitOfficialDomains(String query, Collection<String> sourceHosts) {

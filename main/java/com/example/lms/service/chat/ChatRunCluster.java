@@ -112,7 +112,7 @@ public final class ChatRunCluster {
             valid=nonce!=null && nonce.matches("[a-f0-9-]{36}") && signature!=null && signature.length()==64
                     && stamp>=System.currentTimeMillis()-10_000 && stamp<=System.currentTimeMillis()+10_000
                     && MessageDigest.isEqual(mac(action,command,time,nonce),HexFormat.of().parseHex(signature));
-        } catch(RuntimeException invalid){ /* Fixed rejection below; no request material in diagnostics. */ }
+        } catch(RuntimeException invalid){ /* Fixed rejection below; no request material in diagnostics. */ System.getLogger(ChatRunCluster.class.getName()).log(System.Logger.Level.DEBUG,"peer auth header validation failed; fixed rejection path");}
         if(!valid)throw new ResponseStatusException(HttpStatus.FORBIDDEN,"peer_auth_required");
         synchronized(seenNonces) {
             long now=System.currentTimeMillis();seenNonces.values().removeIf(expiry->expiry<now);

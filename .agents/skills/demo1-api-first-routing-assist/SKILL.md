@@ -1,12 +1,7 @@
 ---
 name: demo1-api-first-routing-assist
-description: >-
-  Use when API-first chat routing, model-name-guess removal, non-waiting Ollama
-  fallback, or plan9 fallback rules need assist tooling or verification beside
-  the agent that owns the product patch. Prepares read-only scanners, order
-  previews, loopback mocks, a 25-call budget ledger, and dry-run verifiers.
-  Product Java/YAML/JS and tests stay owned by the patching session. A tool
-  PASS is not an application completion.
+description: "Use for API-first chat routing, model-name-guess removal, or Ollama fallback work · API 우선"
+# Use for API-first chat routing, model-name-guess removal, or Ollama fallback work.
 ---
 
 # demo1-api-first-routing-assist

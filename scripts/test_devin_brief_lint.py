@@ -174,5 +174,60 @@ class BriefLintTests(unittest.TestCase):
         self.assertIn("다시 묻지 않는다", blocks[0])
 
 
+# --- add-only: PASTE_GROK_* 분기 (grok-takeover-kit WP4) ---
+GROK_GOOD = GOOD.replace(
+    "push, commit, 전체 테스트, 비밀값, chat.js",
+    "push, commit, 전체 테스트, 비밀값, chat.js, .env·비밀 파일 열람",
+) + (
+    "\n공통 규칙\n"
+    "- 라이브 호출 상한: 외부 모델 호출 최대 20회.\n"
+    "- 같은 목표 PARTIAL 3회 연속이면 종료하고 티켓으로 넘긴다.\n"
+)
+
+
+class GrokBriefBranchTests(unittest.TestCase):
+    def test_grok_kind_detected_and_good(self):
+        result = lint.lint_text(GROK_GOOD, brief_name="PASTE_GROK_role-takeover_20261012.txt")
+        self.assertEqual(result["briefKind"], "grok")
+        self.assertEqual(result["fit"], "GOOD")
+        self.assertEqual(result["missing"], [])
+
+    def test_grok_missing_env_deny(self):
+        result = lint.lint_text(GOOD, brief_name="PASTE_GROK_noenv_20261012.txt")
+        self.assertIn("forbid_env_access", result["missing"])
+        self.assertEqual(result["fit"], "SPLIT")
+
+    def test_grok_missing_live_cap_and_partial3(self):
+        text = GOOD.replace(
+            "push, commit, 전체 테스트, 비밀값, chat.js",
+            "push, commit, 전체 테스트, 비밀값, chat.js, .env 읽기 금지")
+        result = lint.lint_text(text, brief_name="PASTE_GROK_nocap_20261012.txt")
+        self.assertIn("live_call_cap", result["missing"])
+        self.assertIn("partial3_exit", result["missing"])
+
+    def test_devin_kind_unchanged(self):
+        result = lint.lint_text(GOOD, brief_name="PASTE_DEVIN_example_20261012.txt")
+        self.assertEqual(result["briefKind"], "devin")
+        self.assertEqual(result["fit"], "GOOD")
+        self.assertEqual(result["missing"], [])
+
+    def test_generic_kind_when_no_prefix(self):
+        result = lint.lint_text(GOOD, brief_name="notes.txt")
+        self.assertEqual(result["briefKind"], "generic")
+        self.assertEqual(result["fit"], "GOOD")
+        result2 = lint.lint_text(GOOD)
+        self.assertEqual(result2["briefKind"], "generic")
+
+    def test_takeover_flip_line_warns(self):
+        text = GROK_GOOD + "\n전환: grok_takeover를 true로 바꾼다.\n"
+        result = lint.lint_text(text, brief_name="PASTE_GROK_flip_20261012.txt")
+        self.assertIn("GROK_TAKEOVER_FLAG_FLIP", result["warnings"])
+
+    def test_takeover_hold_line_no_warn(self):
+        text = GROK_GOOD + "\nHOLD\n- grok_takeover를 true로 바꾸는 일은 금지.\n"
+        result = lint.lint_text(text, brief_name="PASTE_GROK_hold_20261012.txt")
+        self.assertNotIn("GROK_TAKEOVER_FLAG_FLIP", result.get("warnings") or [])
+
+
 if __name__ == "__main__":
     unittest.main()

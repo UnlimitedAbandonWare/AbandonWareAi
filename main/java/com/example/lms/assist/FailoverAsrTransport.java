@@ -126,7 +126,7 @@ final class FailoverAsrTransport implements ConversateAsrBridge.Transport {
                 }
             }else{
                 if(transport==null)throw new IOException("asr_not_ready");
-                if(generation==0){try{var frame=json.readTree(line);if(frame.path("seq").isIntegralNumber())inFlight.add(frame.path("seq").asLong());}catch(IOException ignored){}}
+                if(generation==0){try{var frame=json.readTree(line);if(frame.path("seq").isIntegralNumber())inFlight.add(frame.path("seq").asLong());}catch(IOException ignored){System.getLogger(FailoverAsrTransport.class.getName()).log(System.Logger.Level.DEBUG,"asr seq probe unparsable",ignored);}}
                 current=transport;sendingGeneration=generation;
             }
         }

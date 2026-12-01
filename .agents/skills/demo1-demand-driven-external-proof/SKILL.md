@@ -1,6 +1,6 @@
 ---
 name: demo1-demand-driven-external-proof
-description: Use when demo-1 tasks mention Browser, Computer, Supabase, MCP auth
+description: "Use when demo-1 tasks mention Browser, Computer, Supabase, MCP auth · 외부 인증"
 ---
 
 # Demo1 Demand Driven External Proof

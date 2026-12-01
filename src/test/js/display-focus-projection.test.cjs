@@ -9,10 +9,13 @@ function groundingFixture(){
  const value={...base,renderTarget:'fold',grounding:{originalText:'원문'.repeat(5000),model:'gemini-fixture',metadata:{groundingChunks:[{web:{uri:'https://example.com/source',title:'Source'}}],groundingSupports:[{groundingChunkIndices:[0]}],searchEntryPoint:{renderedContent:html}}}};
  return {doc,answer,calls,projection,value,html};
 }
-test('phone presents original, related sources and intact Suggestions with one receipt pair',async()=>{
- const f=groundingFixture();f.projection.update(f.value);await new Promise(setImmediate);
- const block=f.answer.children[0];assert.equal(block.children[0].textContent,f.value.grounding.originalText);
- assert.equal(block.children[1].children[0].href,'https://example.com/source');assert.equal(block.children[2].shadow.innerHTML,f.html);
+test('phone shows core text while the exact original, sources and Suggestions remain in the model',async()=>{
+ const f=groundingFixture(),before=JSON.stringify(f.value),original=f.value.grounding.originalText;
+ f.projection.update(f.value);await new Promise(setImmediate);
+ const block=f.answer.children[0];assert.equal(block.children[0].textContent,f.value.answerText);assert.equal(block.children.length,1);
+ assert.equal(JSON.stringify(f.value),before);assert.equal(f.value.grounding.originalText,original);
+ assert.equal(f.value.grounding.metadata.groundingChunks[0].web.uri,'https://example.com/source');assert.equal(f.value.grounding.metadata.searchEntryPoint.renderedContent,f.html);
+ assert.equal(block.children.some(node=>node.shadow||node.tagName==='A'),false);
  assert.equal(f.answer.style.overflow,'auto');assert.deepEqual(f.calls,['first_visible','presentation_done']);
  f.projection.update({...f.value,stateVersion:2});await new Promise(setImmediate);assert.equal(f.calls.length,2);
  f.projection.update({...f.value,active:false,stateVersion:3});assert.equal(block.removed,true);
@@ -58,7 +61,7 @@ test('fold contract error retains panel and last draft then recovers on valid sn
 });
 test('fold unknown terminal code is safe and debug retention remains dismissible without reopening',()=>{
  const f=fixture('fold',{keepClosed:()=>true});f.projection.update(base);
- f.projection.update({...base,active:false,stateVersion:2,reason:'new_reason'});assert.match(f.status.textContent,/노바가 종료됐습니다.*new_reason/);
+ f.projection.update({...base,active:false,stateVersion:2,reason:'new_reason'});assert.match(f.status.textContent,/요청을 완료하지 못했습니다/);assert.doesNotMatch(f.status.textContent,/new_reason/);assert.ok(f.diagnostics.some(x=>x.detail.cause==='server_inactive:new_reason'));
  f.advance(10000);assert.equal(f.panel.hidden,false);f.projection.dismiss();assert.equal(f.panel.hidden,true);assert.equal(f.projection.isActive(),false);
  f.projection.update({...base,active:false,stateVersion:3,reason:'new_reason'});assert.equal(f.panel.hidden,true);
  f.projection.update({...base,activationId:'new',stateVersion:4});assert.equal(f.panel.hidden,false);
@@ -113,10 +116,35 @@ test('malformed poll pauses without retiring the current answer; valid retry res
 });
 
 
+test('AUTO without a requested model displays the answer and Korean fallback label',()=>{
+  const notice={hidden:true,textContent:''},f=fixture('fold',{fallbackStatus:notice});
+  const auto={...base,renderTarget:'fold',requestedSelectionMode:'AUTO',isFallback:true,effectiveRoute:'fixture-route',effectiveModel:'fixture-fallback',fallbackReasonCode:'backend_timeout'};
+  assert.doesNotThrow(()=>decode(auto));f.projection.update(auto);
+  assert.equal(f.panel.hidden,false);assert.equal(notice.hidden,false);
+  assert.match(notice.textContent,/자동 모델 선택 실패/);assert.match(notice.textContent,/대체 모델 fixture-fallback/);
+  assert.doesNotMatch(notice.textContent,/undefined|null|backend_timeout/);
+  f.projection.update({...auto,stateVersion:2,answerVersion:2,turnId:'normal',isFallback:false});assert.equal(notice.hidden,true);
+  f.projection.update(auto);assert.equal(notice.hidden,true,'retired AUTO response stays retired');
+});
+test('FIXED fallback retains the requested model label and rejects malformed selection metadata',()=>{
+  const notice={hidden:true,textContent:''},f=fixture('fold',{fallbackStatus:notice});
+  const fixed={...base,renderTarget:'fold',requestedSelectionMode:'FIXED',requestedModel:'fixture-primary',isFallback:true,effectiveModel:'fixture-fallback',fallbackReasonCode:'backend_timeout'};
+  f.projection.update(fixed);assert.equal(notice.hidden,false);assert.match(notice.textContent,/요청 모델 fixture-primary 실패/);
+  assert.throws(()=>decode({...fixed,requestedModel:undefined}),/invalid_focus/);
+  assert.throws(()=>decode({...fixed,requestedSelectionMode:'UNKNOWN'}),/invalid_focus/);
+  assert.throws(()=>decode({...fixed,requestedSelectionMode:'AUTO',requestedModel:undefined,effectiveRoute:undefined}),/invalid_focus/);
+  const lensNotice={hidden:true,textContent:''},lens=fixture('lens',{fallbackStatus:lensNotice});
+  lens.projection.update({...fixed,renderTarget:'lens'});assert.equal(lensNotice.hidden,true);
+});
 test('fallback banner is Fold-only, clears on normal success, and ignores a retired state',()=>{
  const notice={hidden:true,textContent:''},f=fixture('fold',{fallbackStatus:notice});
  const failed={...base,renderTarget:'fold',isFallback:true,requestedModel:'chatgpt-oauth:fixture',effectiveModel:'gemini-fixture',fallbackReasonCode:'backend_timeout',originalError:'ModelSelectionException'};
- f.projection.update(failed);assert.equal(notice.hidden,false);assert.match(notice.textContent,/backend_timeout/);assert.match(notice.textContent,/gemini-fixture/);
+ f.projection.update(failed);assert.equal(notice.hidden,false);
+ assert.equal(notice.textContent,'요청 모델 chatgpt-oauth:fixture 실패 (모델 응답 시간 초과) · 대체 모델 gemini-fixture로 응답했습니다.');
+ assert.equal(decode(failed).fallbackReasonCode,'backend_timeout','localization must preserve the structured wire reason');
+ assert.match(notice.textContent,/gemini-fixture/);
+ f.advance(1000);assert.equal(f.diagnostics.filter(e=>e.name==='presentation_done').length,1,'the notice must not stall answer presentation');
+ assert.equal(f.diagnostics.filter(e=>e.name==='focus_contract').length,0);
  const normal={...failed,stateVersion:2,answerVersion:2,turnId:'next',isFallback:false};
  f.projection.update(normal);assert.equal(notice.hidden,true);
  f.projection.update(failed);assert.equal(notice.hidden,true);
@@ -128,15 +156,18 @@ function receiptFixture(send){
  const projection=createProjection({host:{setTimeout(fn,ms){timers.set(++id,{fn,at:time+ms});return id;},clearTimeout:id=>timers.delete(id)},document:doc,target:'fold',panel,status,draft,requestFrame:fn=>{frames.set(++id,fn);return id;},cancelFrame:id=>frames.delete(id),fitsLine:()=>true,receipt});
  return {projection,calls,attempts,panel,status,draft,doc,advance(ms){for(let t=0;t<ms;t+=20){time+=20;for(const [key,timer] of timers)if(timer.at<=time){timers.delete(key);timer.fn();}const f=[...frames.values()];frames.clear();f.forEach(fn=>fn(time));}}};
 }
-test('an exhausted first_visible no longer blocks presentation_done on Fold',async()=>{
- const f=receiptFixture(name=>name!=='first_visible');
+test('an exhausted first_visible stays ordered and both receipts recover after the network returns',async()=>{
+ let online=false;const f=receiptFixture(name=>name!=='first_visible'||online);
  f.projection.update({...base,renderTarget:'fold',answerText:'유지'});f.advance(400);
  await new Promise(setImmediate);await new Promise(setImmediate);
  assert.equal(f.attempts.first_visible,1);assert.equal(f.attempts.presentation_done,0);
  f.projection.update({...base,renderTarget:'fold',answerText:'유지',stateVersion:2});
  await new Promise(setImmediate);await new Promise(setImmediate);
- assert.equal(f.attempts.first_visible,2);assert.equal(f.attempts.presentation_done,1);
- assert.deepEqual(f.calls,['presentation_done']);
+ assert.equal(f.attempts.first_visible,2);assert.equal(f.attempts.presentation_done,0);
+ assert.deepEqual(f.calls,[],'completion cannot overtake a failed first_visible ACK');
+ online=true;f.advance(600);await new Promise(setImmediate);await new Promise(setImmediate);
+ assert.equal(f.attempts.first_visible,3);assert.equal(f.attempts.presentation_done,1);
+ assert.deepEqual(f.calls,['first_visible','presentation_done']);f.projection.dispose();
 });
 test('a retryable first_visible still precedes presentation_done without overtaking',async()=>{
  const f=receiptFixture((name,detail,attempt)=>name!=='first_visible'||attempt>1);
@@ -166,4 +197,21 @@ test('a vacated snapshot inside the hold keeps the Fold answer while drafts pain
  assert.equal(text(),retainedText);
  projection.update({...base,active:false,phase:'ARMED',answerText:'',reason:'user_closed',stateVersion:4});
  assert.equal(text(),'');
+});
+
+test('grounded display removes web locators but retains the immutable grounding payload and safety',async()=>{
+ const f=groundingFixture();f.value.answerText='불확실한 정보입니다. https://example.invalid/source\n안전 수칙을 확인하세요. Δx Δp ≥ ħ/2.';
+ f.value.grounding.originalText=f.value.answerText;const before=JSON.stringify(f.value);
+ f.projection.update(f.value);await new Promise(setImmediate);
+ const block=f.answer.children[0];assert.equal(block.children[0].textContent,'불확실한 정보입니다. \n안전 수칙을 확인하세요. Δx Δp ≥ ħ/2.');
+ assert.equal(block.children.length,1);assert.equal(JSON.stringify(f.value),before);assert.deepEqual(f.calls,['first_visible','presentation_done']);
+});
+test('URL-only grounded result reports absent answer without a false render receipt',async()=>{
+ const f=groundingFixture();f.value.answerText=f.value.grounding.originalText='https://example.invalid/source';const before=JSON.stringify(f.value);
+ f.projection.update(f.value);await new Promise(setImmediate);
+ assert.equal(f.answer.children[0].children[0].textContent,'표시할 답변 본문이 없습니다.');assert.deepEqual(f.calls,[]);assert.equal(JSON.stringify(f.value),before);
+});
+test('unsafe source protocol still holds grounded output without receipts',async()=>{
+ const f=groundingFixture();f.value.grounding.metadata.groundingChunks[0].web.uri='javascript:synthetic';
+ f.projection.update(f.value);await new Promise(setImmediate);assert.equal(f.calls.length,0);assert.match(f.answer.textContent,/출처 표시/);
 });

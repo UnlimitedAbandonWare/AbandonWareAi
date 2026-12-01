@@ -1,3 +1,4 @@
+<!-- 진입 요약은 docs/agents-rules/DEMO1-ENTRY-CARD.md (2026-10-18 add-only pointer) -->
 <!-- moved-from: AGENTS.md L58-L66 sha256=61fe60ffc21c4f97abbd03a4375481e381d6c43aaad9caf04c6b0abb6f14b84f movedAt=2026-10-04T02:47:32.936911+00:00 -->
 <!-- BEGIN DEMO1-AGENT-GUARD-COMMON -->
 ## Common Guard Entry Points (Codex / Grok / Devin / Cline)

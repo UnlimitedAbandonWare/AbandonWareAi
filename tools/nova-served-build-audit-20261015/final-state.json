@@ -1,0 +1,351 @@
+{
+  "checkedAtUtc": "2026-10-15T02:28:15.932473+00:00",
+  "captureAtUtc": "2026-10-15T02:23:52.767893+00:00",
+  "sourceRows": [
+    {
+      "source": "main/resources/static/assets/display/app.js",
+      "sha256": "d342a8f1aa37d65b9e4e798f18562a969c160b340ba9cfad698f2d409ff8da70",
+      "capturedSha256": "d342a8f1aa37d65b9e4e798f18562a969c160b340ba9cfad698f2d409ff8da70",
+      "capturedServedSha256": "d342a8f1aa37d65b9e4e798f18562a969c160b340ba9cfad698f2d409ff8da70",
+      "sourceChangedSinceCapture": false,
+      "currentServedVerdict": "MATCH_AT_CAPTURE_ONLY",
+      "built": [
+        {
+          "path": "build/resources/main/static/assets/display/app.js",
+          "sha256": "d342a8f1aa37d65b9e4e798f18562a969c160b340ba9cfad698f2d409ff8da70",
+          "matchesCurrentSource": true,
+          "matchesCapturedServed": true
+        },
+        {
+          "path": "build/desktop/resources/main/static/assets/display/app.js",
+          "sha256": "d00e71b99a727ba4c7878c818d945ab45c1e93f7601714fe0d82f4ed9739db7a",
+          "matchesCurrentSource": false,
+          "matchesCapturedServed": false
+        }
+      ]
+    },
+    {
+      "source": "main/resources/static/assets/display/meta/receiver.js",
+      "sha256": "6998550410f3665df46a55a7d7b79d61ca5356589ede433a554e8f3f98b7df85",
+      "capturedSha256": "6998550410f3665df46a55a7d7b79d61ca5356589ede433a554e8f3f98b7df85",
+      "capturedServedSha256": "6998550410f3665df46a55a7d7b79d61ca5356589ede433a554e8f3f98b7df85",
+      "sourceChangedSinceCapture": false,
+      "currentServedVerdict": "MATCH_AT_CAPTURE_ONLY",
+      "built": [
+        {
+          "path": "build/resources/main/static/assets/display/meta/receiver.js",
+          "sha256": "6998550410f3665df46a55a7d7b79d61ca5356589ede433a554e8f3f98b7df85",
+          "matchesCurrentSource": true,
+          "matchesCapturedServed": true
+        },
+        {
+          "path": "build/desktop/resources/main/static/assets/display/meta/receiver.js",
+          "sha256": "2abe2275e9be7b0c888b1b88fd6aa6d8d3c5b4b235aa6669dcacd779fb94e6d3",
+          "matchesCurrentSource": false,
+          "matchesCapturedServed": false
+        }
+      ]
+    },
+    {
+      "source": "main/resources/static/assets/display/display-focus-controls.js",
+      "sha256": "6b6342857eb9a8303e1006f95b9c708844b21c81de040d4d58b81a4223db4337",
+      "capturedSha256": "6b6342857eb9a8303e1006f95b9c708844b21c81de040d4d58b81a4223db4337",
+      "capturedServedSha256": "6b6342857eb9a8303e1006f95b9c708844b21c81de040d4d58b81a4223db4337",
+      "sourceChangedSinceCapture": false,
+      "currentServedVerdict": "MATCH_AT_CAPTURE_ONLY",
+      "built": [
+        {
+          "path": "build/resources/main/static/assets/display/display-focus-controls.js",
+          "sha256": "6b6342857eb9a8303e1006f95b9c708844b21c81de040d4d58b81a4223db4337",
+          "matchesCurrentSource": true,
+          "matchesCapturedServed": true
+        },
+        {
+          "path": "build/desktop/resources/main/static/assets/display/display-focus-controls.js",
+          "sha256": "6df8554b3eedfec7036a1f8f7389b73ab5be1221e36d83c612c7d75ce347a067",
+          "matchesCurrentSource": false,
+          "matchesCapturedServed": false
+        }
+      ]
+    },
+    {
+      "source": "main/resources/static/assets/display/display-focus-flow.js",
+      "sha256": "c86375b09b55a917fc16f07c4197a9929fa83651683c34cfbb8114ede10acdc0",
+      "capturedSha256": "2f1225251d2fef5f4f5649eed93e4b045fd3433b3990c738598c786ca8ac7e1f",
+      "capturedServedSha256": "2f1225251d2fef5f4f5649eed93e4b045fd3433b3990c738598c786ca8ac7e1f",
+      "sourceChangedSinceCapture": true,
+      "currentServedVerdict": "STALE_NOT_REQUERIED",
+      "built": [
+        {
+          "path": "build/resources/main/static/assets/display/display-focus-flow.js",
+          "sha256": "2f1225251d2fef5f4f5649eed93e4b045fd3433b3990c738598c786ca8ac7e1f",
+          "matchesCurrentSource": false,
+          "matchesCapturedServed": true
+        },
+        {
+          "path": "build/desktop/resources/main/static/assets/display/display-focus-flow.js",
+          "sha256": "ab00477e45cebecd026d0937c666835880872f6cde991852ef4800b0b9c30224",
+          "matchesCurrentSource": false,
+          "matchesCapturedServed": false
+        }
+      ]
+    },
+    {
+      "source": "main/resources/static/assets/display/display-input-arbiter.js",
+      "sha256": "a4f3aee991d0c28176df6af64ae4f55cd5d0656ebd97b4d040a72a58bfd39710",
+      "capturedSha256": "a4f3aee991d0c28176df6af64ae4f55cd5d0656ebd97b4d040a72a58bfd39710",
+      "capturedServedSha256": "a4f3aee991d0c28176df6af64ae4f55cd5d0656ebd97b4d040a72a58bfd39710",
+      "sourceChangedSinceCapture": false,
+      "currentServedVerdict": "MATCH_AT_CAPTURE_ONLY",
+      "built": [
+        {
+          "path": "build/resources/main/static/assets/display/display-input-arbiter.js",
+          "sha256": "a4f3aee991d0c28176df6af64ae4f55cd5d0656ebd97b4d040a72a58bfd39710",
+          "matchesCurrentSource": true,
+          "matchesCapturedServed": true
+        },
+        {
+          "path": "build/desktop/resources/main/static/assets/display/display-input-arbiter.js",
+          "sha256": null,
+          "matchesCurrentSource": false,
+          "matchesCapturedServed": false
+        }
+      ]
+    },
+    {
+      "source": "main/resources/static/assets/display/display-conversate.js",
+      "sha256": "f6389a1553eda7957815be31dd1acdb48ce54f601c7bcaf7710671f5a855b9df",
+      "capturedSha256": "f6389a1553eda7957815be31dd1acdb48ce54f601c7bcaf7710671f5a855b9df",
+      "capturedServedSha256": "f6389a1553eda7957815be31dd1acdb48ce54f601c7bcaf7710671f5a855b9df",
+      "sourceChangedSinceCapture": false,
+      "currentServedVerdict": "MATCH_AT_CAPTURE_ONLY",
+      "built": [
+        {
+          "path": "build/resources/main/static/assets/display/display-conversate.js",
+          "sha256": "f6389a1553eda7957815be31dd1acdb48ce54f601c7bcaf7710671f5a855b9df",
+          "matchesCurrentSource": true,
+          "matchesCapturedServed": true
+        },
+        {
+          "path": "build/desktop/resources/main/static/assets/display/display-conversate.js",
+          "sha256": "ea6ebbca92d877111c0b9bb15159bfa4041ecabb37f5de5d82d207a3b1bb0aea",
+          "matchesCurrentSource": false,
+          "matchesCapturedServed": false
+        }
+      ]
+    },
+    {
+      "source": "main/resources/static/assets/display/display-snapshot.js",
+      "sha256": "448f75914028044d959f1a3ae75299505a1453f7e8553f2c442b0750e9a7c0d4",
+      "capturedSha256": "448f75914028044d959f1a3ae75299505a1453f7e8553f2c442b0750e9a7c0d4",
+      "capturedServedSha256": "448f75914028044d959f1a3ae75299505a1453f7e8553f2c442b0750e9a7c0d4",
+      "sourceChangedSinceCapture": false,
+      "currentServedVerdict": "MATCH_AT_CAPTURE_ONLY",
+      "built": [
+        {
+          "path": "build/resources/main/static/assets/display/display-snapshot.js",
+          "sha256": "448f75914028044d959f1a3ae75299505a1453f7e8553f2c442b0750e9a7c0d4",
+          "matchesCurrentSource": true,
+          "matchesCapturedServed": true
+        },
+        {
+          "path": "build/desktop/resources/main/static/assets/display/display-snapshot.js",
+          "sha256": "07bf32da25b8f06ca8c0e724ea1ab4615f4f24b86445c3e698a07110dfc6365d",
+          "matchesCurrentSource": false,
+          "matchesCapturedServed": false
+        }
+      ]
+    },
+    {
+      "source": "main/resources/static/assets/display/display-lens.js",
+      "sha256": "4d09d25dcef975374fa271391a20f2ad25f2ef38c76b07d55411893e6a007bb2",
+      "capturedSha256": "4d09d25dcef975374fa271391a20f2ad25f2ef38c76b07d55411893e6a007bb2",
+      "capturedServedSha256": "4d09d25dcef975374fa271391a20f2ad25f2ef38c76b07d55411893e6a007bb2",
+      "sourceChangedSinceCapture": false,
+      "currentServedVerdict": "MATCH_AT_CAPTURE_ONLY",
+      "built": [
+        {
+          "path": "build/resources/main/static/assets/display/display-lens.js",
+          "sha256": "4d09d25dcef975374fa271391a20f2ad25f2ef38c76b07d55411893e6a007bb2",
+          "matchesCurrentSource": true,
+          "matchesCapturedServed": true
+        },
+        {
+          "path": "build/desktop/resources/main/static/assets/display/display-lens.js",
+          "sha256": null,
+          "matchesCurrentSource": false,
+          "matchesCapturedServed": false
+        }
+      ]
+    },
+    {
+      "source": "main/resources/static/assets/display/index.html",
+      "sha256": "7f5879d1088cb983aa70e3a29c3cf34bca5068bc265a4a32ec1217f76a5bcf4b",
+      "capturedSha256": "7f5879d1088cb983aa70e3a29c3cf34bca5068bc265a4a32ec1217f76a5bcf4b",
+      "capturedServedSha256": "7f5879d1088cb983aa70e3a29c3cf34bca5068bc265a4a32ec1217f76a5bcf4b",
+      "sourceChangedSinceCapture": false,
+      "currentServedVerdict": "MATCH_AT_CAPTURE_ONLY",
+      "built": [
+        {
+          "path": "build/resources/main/static/assets/display/index.html",
+          "sha256": "7f5879d1088cb983aa70e3a29c3cf34bca5068bc265a4a32ec1217f76a5bcf4b",
+          "matchesCurrentSource": true,
+          "matchesCapturedServed": true
+        },
+        {
+          "path": "build/desktop/resources/main/static/assets/display/index.html",
+          "sha256": "147f800d77a131504a501ac90b8c78bf0e7a459c5f47d0160750d6ef43856e3a",
+          "matchesCurrentSource": false,
+          "matchesCapturedServed": false
+        }
+      ]
+    },
+    {
+      "source": "main/resources/static/assets/display/receiver.html",
+      "sha256": "64c64dc2868f0eb5929a366ac28c995f0965f1aa9fcab58f60169753ebe097c1",
+      "capturedSha256": "64c64dc2868f0eb5929a366ac28c995f0965f1aa9fcab58f60169753ebe097c1",
+      "capturedServedSha256": "64c64dc2868f0eb5929a366ac28c995f0965f1aa9fcab58f60169753ebe097c1",
+      "sourceChangedSinceCapture": false,
+      "currentServedVerdict": "MATCH_AT_CAPTURE_ONLY",
+      "built": [
+        {
+          "path": "build/resources/main/static/assets/display/receiver.html",
+          "sha256": "64c64dc2868f0eb5929a366ac28c995f0965f1aa9fcab58f60169753ebe097c1",
+          "matchesCurrentSource": true,
+          "matchesCapturedServed": true
+        },
+        {
+          "path": "build/desktop/resources/main/static/assets/display/receiver.html",
+          "sha256": "95f9be68288a920feb73a383cf19ee608fdd5c28f799925d91e21cc98ad488ba",
+          "matchesCurrentSource": false,
+          "matchesCapturedServed": false
+        }
+      ]
+    }
+  ],
+  "ownerManifests": [
+    {
+      "path": "var\\rag-launcher\\20261013-215752-5d7d5a81\\spring-owned.json",
+      "sha256": "f229716284243554325def9886020c84cd1845aa853da706efc066f9f312aef2",
+      "rootHashMatches": true,
+      "runIdHashMatches": true,
+      "runIdHash": "789ce186a1b5ea65ef1148cbccd952d953edab283d4b13ac8e1d34e242ddc70e",
+      "listenerPid": 1412,
+      "creationDate": "2026-10-13T12:59:28.2748240Z",
+      "ports": {
+        "server": 18180,
+        "management": 18181,
+        "netty": 18182
+      },
+      "startedAt": "2026-10-13T12:59:28.2748240+00:00",
+      "readyAt": "2026-10-13T12:59:58.2455555Z",
+      "sourceAssetHash": "d342a8f1aa37d65b9e4e798f18562a969c160b340ba9cfad698f2d409ff8da70",
+      "servedAssetHash": "d342a8f1aa37d65b9e4e798f18562a969c160b340ba9cfad698f2d409ff8da70"
+    },
+    {
+      "path": "var\\rag-launcher\\20261014-023541-fe4caece\\spring-owned.json",
+      "sha256": "874f081b582b84b7df83e25df561d4471498538c007f6c11d86427d48465e01d",
+      "rootHashMatches": true,
+      "runIdHashMatches": true,
+      "runIdHash": "6e01f782a3c2665b709002b0030f5cd57b31426a474f00b84b85c0918e4ae4c2",
+      "listenerPid": 12488,
+      "creationDate": "2026-10-13T17:37:39.5513100Z",
+      "ports": {
+        "server": 18180,
+        "management": 18181,
+        "netty": 18182
+      },
+      "startedAt": "2026-10-13T17:37:39.5513100+00:00",
+      "readyAt": "2026-10-13T17:38:08.8870457Z",
+      "sourceAssetHash": "d342a8f1aa37d65b9e4e798f18562a969c160b340ba9cfad698f2d409ff8da70",
+      "servedAssetHash": "d342a8f1aa37d65b9e4e798f18562a969c160b340ba9cfad698f2d409ff8da70"
+    }
+  ],
+  "runSourceBindings": [
+    {
+      "runId": "ce95af7b-594f-4aaf-9fe9-e65d9a2fd7b6",
+      "source": "tools\\nova-served-build-audit-20261015\\collect.py",
+      "matchesNow": true
+    },
+    {
+      "runId": "ce95af7b-594f-4aaf-9fe9-e65d9a2fd7b6",
+      "source": "scripts\\runtime_source_receipt.py",
+      "matchesNow": true
+    },
+    {
+      "runId": "ce95af7b-594f-4aaf-9fe9-e65d9a2fd7b6",
+      "source": "scripts\\runtime_launcher_classify.py",
+      "matchesNow": true
+    },
+    {
+      "runId": "ce95af7b-594f-4aaf-9fe9-e65d9a2fd7b6",
+      "source": "main\\resources\\static\\assets\\display\\meta\\receiver.js",
+      "matchesNow": true
+    },
+    {
+      "runId": "ce95af7b-594f-4aaf-9fe9-e65d9a2fd7b6",
+      "source": "main\\resources\\static\\assets\\display\\app.js",
+      "matchesNow": true
+    },
+    {
+      "runId": "ce95af7b-594f-4aaf-9fe9-e65d9a2fd7b6",
+      "source": "main\\resources\\static\\assets\\display\\display-focus-controls.js",
+      "matchesNow": true
+    },
+    {
+      "runId": "ce95af7b-594f-4aaf-9fe9-e65d9a2fd7b6",
+      "source": "main\\resources\\static\\assets\\display\\display-focus-flow.js",
+      "matchesNow": false
+    },
+    {
+      "runId": "ce95af7b-594f-4aaf-9fe9-e65d9a2fd7b6",
+      "source": "main\\resources\\static\\assets\\display\\display-input-arbiter.js",
+      "matchesNow": true
+    },
+    {
+      "runId": "ce95af7b-594f-4aaf-9fe9-e65d9a2fd7b6",
+      "source": "main\\resources\\static\\assets\\display\\display-conversate.js",
+      "matchesNow": true
+    },
+    {
+      "runId": "ce95af7b-594f-4aaf-9fe9-e65d9a2fd7b6",
+      "source": "main\\resources\\static\\assets\\display\\display-snapshot.js",
+      "matchesNow": true
+    },
+    {
+      "runId": "ce95af7b-594f-4aaf-9fe9-e65d9a2fd7b6",
+      "source": "main\\resources\\static\\assets\\display\\display-lens.js",
+      "matchesNow": true
+    },
+    {
+      "runId": "ce95af7b-594f-4aaf-9fe9-e65d9a2fd7b6",
+      "source": "main\\resources\\static\\assets\\display\\index.html",
+      "matchesNow": true
+    },
+    {
+      "runId": "ce95af7b-594f-4aaf-9fe9-e65d9a2fd7b6",
+      "source": "main\\resources\\static\\assets\\display\\receiver.html",
+      "matchesNow": true
+    },
+    {
+      "runId": "21d92d76-3aa6-42b5-a360-2e033653fbbe",
+      "source": "scripts\\runtime_source_receipt.py",
+      "matchesNow": true
+    },
+    {
+      "runId": "21d92d76-3aa6-42b5-a360-2e033653fbbe",
+      "source": "scripts\\test_runtime_source_receipt.py",
+      "matchesNow": true
+    },
+    {
+      "runId": "21d92d76-3aa6-42b5-a360-2e033653fbbe",
+      "source": "scripts\\runtime_launcher_classify.py",
+      "matchesNow": true
+    }
+  ],
+  "classPath": "UNKNOWN",
+  "httpAdditionalCalls": 0,
+  "readOnlyRuntimeMetadata": "netstat/Get-Process, no classpath query",
+  "guestState": "NOT_RUN",
+  "guestEnableOperations": 0
+}

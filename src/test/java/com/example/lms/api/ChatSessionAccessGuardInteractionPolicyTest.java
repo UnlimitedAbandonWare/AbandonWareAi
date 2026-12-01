@@ -321,9 +321,10 @@ class ChatSessionAccessGuardInteractionPolicyTest {
                     assertEquals("run_active", rejected.getBody().getContent());
                 } else {
                     var rejected = stream.apply("synthetic rejected overlap").get(5, java.util.concurrent.TimeUnit.SECONDS);
-                    assertEquals(1, rejected.size());
+                    assertEquals(2, rejected.size(), "rejected stream must emit exactly the guaranteed error+final pair");
                     assertEquals("error", rejected.get(0).data().type());
                     assertEquals("run_active", rejected.get(0).data().data());
+                    assertEquals("final", rejected.get(1).data().type());
                 }
                 assertEquals(originalToken, runs.currentRunToken(sessionId).orElseThrow());
                 assertTrue(runs.isRunning(sessionId));

@@ -102,6 +102,57 @@ class WorkCheckpointTest(unittest.TestCase):
         self.assertEqual(outputs[1]['approvalReasons'],outputs[0]['approvalReasons'])
         evidence.write_bytes(before)
 
+    def test_seal_unchanged_fast_path_and_quiet_one_line(self):
+        # 변경 0건 seal: diff 생성을 건너뛰는 빠른 경로 + --quiet 한 줄 판정.
+        self.start()
+        out = io.StringIO()
+        with patch.object(sys, 'argv', ['cp', 'seal', '--root', str(self.root),
+                                        '--run', self.run, '--quiet']), \
+                patch('sys.stdout', out):
+            self.assertEqual(0, CP.main())
+        lines = out.getvalue().strip().splitlines()
+        self.assertEqual(1, len(lines))
+        row = json.loads(lines[0])
+        self.assertEqual('sealed', row['status'])
+        self.assertTrue(row['unchanged'])
+        self.assertEqual([], row['changedTargets'])
+        self.assertNotIn('riskFactors', row)
+        self.assertNotIn('postimages', row)
+        state = json.loads((self.root / self.run / 'checkpoint.json').read_text())
+        self.assertTrue(state['unchanged'])
+        self.assertEqual([], state['changedTargets'])
+        # 빈 diff 계약 유지 — finish/restore 경로가 change.diff를 기대한다
+        self.assertEqual(b'', (self.root / self.run / 'change.diff').read_bytes())
+        verified = CP.finish(self.root, self.run, 0, 'unchanged-fast-path')
+        self.assertEqual('verified', verified['status'])
+
+    def test_seal_changed_targets_listed_and_diff_written(self):
+        self.start()
+        self.file.write_bytes(b'changed\n')
+        result = CP.seal(self.root, self.run)
+        self.assertFalse(result['unchanged'])
+        self.assertEqual(['docs/notes.md'], result['changedTargets'])
+        diff = (self.root / self.run / 'change.diff').read_text()
+        self.assertIn('+changed', diff)
+
+    def test_quiet_keeps_hold_blockers(self):
+        # --quiet도 차단 사유는 유지한다 (복구 단서를 숨기지 않는다)
+        self.start()
+        evidence = self.root / self.run / 'checkpoint.json'
+        state = json.loads(evidence.read_text())
+        state.update(status='hold', firstBlockingRule='owner-mismatch',
+                     holdScope='target', blockingEvidence='fixture',
+                     repositoryWideHold=False)
+        evidence.write_text(json.dumps(state), encoding='utf-8')
+        out = io.StringIO()
+        with patch.object(sys, 'argv', ['cp', 'status', '--root', str(self.root),
+                                        '--run', self.run, '--quiet']), \
+                patch('sys.stdout', out):
+            self.assertEqual(2, CP.main())
+        row = json.loads(out.getvalue())
+        self.assertEqual('hold', row['status'])
+        self.assertEqual('owner-mismatch', row['firstBlockingRule'])
+
     def test_config_bindings_are_references_but_literal_credentials_stay_blocked(self):
         for sentinel in ("ollama", "sk-local"):
             binding = "${llm.api-" + "key:${LLM_API_KEY:" + sentinel + "}}"

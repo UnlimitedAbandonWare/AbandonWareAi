@@ -11,7 +11,7 @@ Policy order (always):
 
 1. Prefer APIs already present in this environment (env / `.secrets/providers.json` / Spring props).
 2. Prefer **free / local** first, then **low-cost**, then **paid higher quality** only when needed.
-3. Prefer **Ollama** for chat / embed / vision when quality is acceptable.
+3. Prefer **Ollama** for chat / embed / vision when quality is acceptable. (embed 부분 폐기 2026-10-11 → API-first: `docs/agents-rules/DEMO1-EMBEDDING-API-FIRST.md`)
 4. Do **not** invent new providers or hardcode keys.
 5. On failure (0 calls, 401/403/404/429, quota, timeout), log **reason codes + status + provider + endpoint class** — never keys.
 
@@ -179,6 +179,8 @@ OpenAI-compat base: `http://127.0.0.1:<port>/v1` · Native embed: `http://127.0.
 
 ### 3) Embeddings / vector
 
+> 임베딩 provider 순서는 2026-10-11 SSOT로 대체(아래 표의 Priority 열은 전환 전 레거시 목록): `api-primary → api-secondary → ollama-local` — `docs/agents-rules/DEMO1-EMBEDDING-API-FIRST.md`.
+
 | Priority | Provider | Env / props | Endpoint | Fallback |
 |---|---|---|---|---|
 | 1 | Ollama embed | local | `11434`/`11435` `/api/embed` · model `qwen3-embedding:4b` (then `:latest`) | port failover 11435↔11434 |
@@ -199,9 +201,37 @@ OpenAI-compat base: `http://127.0.0.1:<port>/v1` · Native embed: `http://127.0.
 | 2 cheap cloud | Gemini | Gemini models | Google AI | `GEMINI_API_KEY` |
 | 2 cheap cloud | Z.ai / OpenCode | per store | provider docs | `ZAI_API_KEY` / `OPENCODE_API_KEY` |
 | 3 quality cloud | OpenAI | `OPENAI_API_MODEL` / gpt-* | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
-| 3 quality cloud | Anthropic | Claude | Anthropic API | `ANTHROPIC_API_KEY` (if env-loaded) |
+| 3 quality cloud | Anthropic | Claude | Anthropic API | `ANTHROPIC_API_KEY` (if env-loaded); native route unsupported — `unsupported_anthropic_native_route`, catalog/env-dependent only |
+| code-only | Mistral | route `mistral-medium` shipped, `enabled:false` default (`application-llm.yaml:558-567`); member of default api-first route-order (`:485`); env-dependent | `https://api.mistral.ai/v1` | `MISTRAL_API_KEY` (`HybridLlmGatewayProbeService.java:555`) |
+| code-only | Cerebras | no shipped llmrouter route — key resolve only (`LlmRouterAspect.java:2034-2035,2198-2199`); env-dependent | `api.cerebras.ai` | `CEREBRAS_API_KEY` (`HybridLlmGatewayProbeService.java:557`) |
+| code-only | OpenRouter | catalog-only `cloud-models.manifest.yaml:158-165` `openrouter-discovery` enabled=false (`LlmRouterAspect.java:2037-2038,2201-2202`); env-dependent | `openrouter.ai/api/v1` | `OPENROUTER_API_KEY` (`HybridLlmGatewayProbeService.java:558`) |
+| code-only | Vercel AI Gateway | provider branch `LlmRouterAspect.java:1443`; manifest `cloud-models.manifest.yaml:195+` entries enabled=false; env-dependent | `ai-gateway.vercel.sh/v1` | `AI_GATEWAY_API_KEY` (`HybridLlmGatewayProbeService.java:560`) |
 
-**Code seams:** `LlmRouterAspect`, `LlmRouterBandit`, `OpenAiChatModel`, `OllamaNativeChatModel`, `KeyResolver`, `ProviderGuardConfig`, `main/resources/application-llm.yaml`, `configs/models.manifest.yaml`.
+**Code seams:** `LlmRouterAspect`, `LlmRouterBandit`, `FallbackAwareChatModel` (same-request failover executor), `ChatFallbackPolicy` + `ApiRoutingPolicySnapshot` (provider-order gate from `configs/api-routing.yaml` `chat_fallback`), `OpenAiChatModel`, `OllamaNativeChatModel`, `ChatGptOAuthRegistration`, `KeyResolver`, `ProviderGuardConfig`, `main/resources/application-llm.yaml`, `configs/models.manifest.yaml`.
+> 2026-10-13 확인: 레거시 코드 기본값 `openai.chat.model.moe:gpt-4`(main/java/com/example/lms/config/LangChainConfig.java:194)·`openai.api.model:gpt-3.5-turbo`(main/java/com/example/lms/service/ChatOrchestrator.java:329)는 각각 2026-10-23 종료(권장 대체 gpt-5.6-sol / gpt-5.6-terra) - https://developers.openai.com/api/docs/deprecations . 값 변경은 Codex 검토 항목.
+> 2026-10-13 확인: `gemini-2.5-flash`/`gemini-2.5-pro`(application.yml:449-455 기본값)는 종료일 미발표(공식 표 "No shutdown date")이나 2026-09-18부터 과거 사용 프로젝트만 접근 - 신규는 3.5 Flash-Lite / 3.8 Flash 권장 https://ai.google.dev/gemini-api/docs/changelog , https://ai.google.dev/gemini-api/docs/deprecations .
+
+**Main-chat API-first mode (user decisions 2026-10-02/10-11; code-verified 2026-10-18):**
+when `llmrouter.api-first.enabled` (`LLMROUTER_API_FIRST`, default `true` in
+`application-llm.yaml:551`) is on — the main `/chat` posture — primary selection walks
+`llmrouter.api-first.route-order` (default `openai-economy,openai-balanced,openai-premium,mistral-medium,gemini-pro,api3`;
+`LlmRouterAspect.routeTier` ranks local providers `10000`, i.e. local is tried last and only
+when `localSlotSaturated`/`contextPreparationReady` gates pass). Same-request failover runs in
+`FallbackAwareChatModel` gated by the forward-only provider watermark `chat_fallback.order` =
+`openai → gemini → groq → ollama_3090` (unlisted providers may enter the chain without moving
+the watermark, so the terminal `ollama_3090` hop stays reachable; `FallbackAwareChatModel.java:325-399`).
+The owner lane `chatgpt_oauth` (`ChatGptOAuthRegistration.PROVIDER`) is a first-priority
+main-chat lane and a narrow owner fallback (`LlmRouterAspect.ownerOAuthFallback`); it is not a
+`chat_fallback.order` member. The free/local-first table above describes the non-api-first tier
+policy (`policy.order`) and the non-chat lanes only — under api-first it does not describe
+main-chat selection order. Failover class table: see `configs/api-routing.yaml`
+`chat_fallback.failure_policy`; note `PROVIDER_ERROR` is terminal under api-first (never fails
+over), and legacy mode fails over only on GPU_DEVICE_LOST / VRAM_OOM / MODEL_MISSING /
+local_backend_busy-429.
+The `code-only` rows above are env-dependent — no shipped llmrouter route or not in
+`chat_fallback.order` (unlisted = watermark rank MAX_VALUE, free to enter without moving it).
+`chatgpt_oauth` is likewise code-only/unlisted but stays prose-only as the owner lane above
+(audit: `data/agent-handoff/devin-gwfo-unlisted-audit-20261018/`).
 
 **Display cue exception:** the priority order above governs the general chat/RAG lanes. Meta Display cue/hint generation is a separate policy surface — `ConversateCueRoutingPolicy` selects only the configured cloud routes in `application-meta-display.yml` (`conversate.cue.routes.*`: gpt-5.6-luna/terra/sol, gemini-3.8-flash, gemini-3.5-flash-lite, guarded Groq fallbacks) and excludes `local()` candidates; the local model participates only via the explicit `conversate.cue.local-support-enabled` fallback. Both orders are intentional — do not merge them or "align" one to the other.
 

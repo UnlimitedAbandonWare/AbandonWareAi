@@ -760,10 +760,12 @@ def run_diag_step(name, argv, timeout=90):
 
 
 def diagnostic_bundle(with_server=False):
+    """No-server diagnostics are offline reads; server mode keeps initialization."""
     ps = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
     steps = [
         ("agent-preflight",
-         ["python", "-B", "scripts/agent_preflight.py", "--root", "."]),
+         ["python", "-B", "scripts/agent_preflight.py", "--root", "."]
+         + ([] if with_server else ["--offline-readonly"])),
         ("work-journal-active",
          ["python", "-B", "scripts/work_journal.py", "list", "--active"]),
         ("source-lease-status",

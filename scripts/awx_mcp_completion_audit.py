@@ -7759,10 +7759,28 @@ def completion_audit_next_action_details(root: Path, next_actions: list[str]) ->
     return details
 
 
+# Top-level bulk artifact/evidence trees that cannot host a Next.js pages/api
+# route; pruned only at depth 0 so nested source scanning is unchanged.
+WALK_TOP_LEVEL_SKIP = {
+    ".codex",
+    ".gradle-codex-autovoice-fit",
+    ".secrets",
+    "__patch_drop__",
+    "bin",
+    "data",
+    "output",
+    "scratch",
+    "var",
+    "w6f257",
+}
+
+
 def walk_paths(root: Path) -> list[Path]:
     found: list[Path] = []
+    top_level = os.fspath(root)
     for current, dirs, files in os.walk(root):
-        dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith("build-")]
+        skip_dirs = SKIP_DIRS | WALK_TOP_LEVEL_SKIP if current == top_level else SKIP_DIRS
+        dirs[:] = [d for d in dirs if d not in skip_dirs and not d.startswith("build-")]
         current_path = Path(current)
         for name in files:
             found.append(current_path / name)

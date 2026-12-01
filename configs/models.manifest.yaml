@@ -3,15 +3,19 @@ version: "2025-09-30"
 
 # Bindings used by the router / bridge
 bindings:
-  default: "gpt-4"
-  moe:     "anthropic/claude-3.5-sonnet"
+  # 2026-10-13 replaced: "gpt-4" shutdown 2026-10-23 https://developers.openai.com/api/docs/deprecations ; dormant-binding caveat: loaded at boot into ModelRegistry but NOT injected while ModelProperties.aDefault stays non-blank (gemma4:26b) - main/java/com/example/lms/manifest/ModelPropertiesBridge.java:33
+  default: "gpt-5.6-sol"
+  # 2026-10-13 replaced: "anthropic/claude-3.5-sonnet" retired 2025-10-28 https://docs.anthropic.com/en/docs/resources/model-deprecations ; Anthropic unused in this checkout -> repo-current OpenAI id; dormant-binding caveat identical to default above
+  moe:     "gpt-5.6-sol"
 
 aliases:
-  vision: "gpt-4"
+  # 2026-10-13 replaced: "gpt-4" shutdown 2026-10-23 https://developers.openai.com/api/docs/deprecations ; gpt-5.6-sol accepts image input per official model page
+  vision: "gpt-5.6-sol"
   cheap:  "deepseek/deepseek-chat"
 
 models:
-  - id: "gpt-4"
+  # 2026-10-13 replaced: id "gpt-4" shutdown 2026-10-23 https://developers.openai.com/api/docs/deprecations ; ctx/price still reflect legacy entry, treat as unverified
+  - id: "gpt-5.6-sol"
     provider: "openai"
     endpoint:
       type: "openai_compat"
@@ -22,7 +26,8 @@ models:
     price: {in: 0.0003, out: 0.0015}
     tags: [default, balanced]
 
-  - id: "anthropic/claude-3.5-sonnet"
+  # 2026-10-13 replaced: id "anthropic/claude-3.5-sonnet" retired 2025-10-28 https://docs.anthropic.com/en/docs/resources/model-deprecations ; Anthropic unused in this checkout -> repo-current OpenAI id
+  - id: "gpt-5.6-terra"
     # DUPFIX: commented duplicate key 'provider'
 #     provider: "anthropic"
     endpoint:

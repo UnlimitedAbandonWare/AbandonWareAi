@@ -175,6 +175,7 @@ public class LlmGatewayBreadcrumbPublisher {
             try {
                 TraceStore.put("llm.gateway.debugEvent.suppressed.stage", "debugEvent.emit");
             } catch (Exception ignore) {
+                log.debug("[llm-gateway] suppression trace write failed",ignore);
                 // fail-soft: suppression trace itself must never break callers
             }
             traceSuppressed("debugEvent.emit");

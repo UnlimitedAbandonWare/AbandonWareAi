@@ -1,8 +1,7 @@
 ---
 name: demo1-safe-cleanup
-description: >-
-  Use when demo-1 vibe-coding hits disk pressure or stale Gradle/log/pycache
-  residue is suspected; allowlisted WhatIf-first cleanup only
+description: "Use when vibe-coding hits disk pressure or stale Gradle/log residue · 정리해줘"
+# Use when vibe-coding hits disk pressure or stale Gradle/log residue.
 ---
 
 # demo1-safe-cleanup

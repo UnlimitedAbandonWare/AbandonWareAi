@@ -1,0 +1,23 @@
+{
+  "attempt": 0,
+  "expected_verdict": "RETRY",
+  "expected_exit": 2,
+  "agent_sessions": [
+    {
+      "id": "devin-c",
+      "pid": 200,
+      "started": "2026-11-09T11:00:00+09:00",
+      "report": null,
+      "alive": true,
+      "bound_min": 25
+    }
+  ],
+  "logs": [
+    "2026-11-09 14:59:00 WARN request to http://127.0.0.1:18180/api timed out after 30000 ms"
+  ],
+  "restarts": [],
+  "load": {
+    "cpu_pct": 95,
+    "ram_free_gb": 4
+  }
+}

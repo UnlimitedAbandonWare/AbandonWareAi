@@ -1,0 +1,232 @@
+{
+  "schema": "photo-answer-quality-r6.v1",
+  "syntheticOnly": true,
+  "scope": "No image recognition, provider, camera or price search. OCR/object facts below are assigned ground truth.",
+  "cases": [
+    {
+      "id": "price-label",
+      "category": "price-table",
+      "photo": true,
+      "question": "가격표의 차 가격은?",
+      "visibleFacts": [
+        "합성 차 12,900원",
+        "할인 조건: 회원 전용"
+      ],
+      "allowedPrices": [
+        "12,900원"
+      ],
+      "raw": "## 가격 안내\n**합성 차는 12,900원입니다.**\n회원 전용 가격이므로 결제 전 조건을 확인하세요.\n[매장 안내](https://example.invalid/menu)\nTRACE_JSON: {\"route\":\"synthetic\"}",
+      "expected": "가격 안내\n합성 차는 12,900원입니다.\n회원 전용 가격이므로 결제 전 조건을 확인하세요.\n매장 안내",
+      "mustKeep": [
+        "12,900원",
+        "회원 전용",
+        "결제 전 조건을 확인"
+      ],
+      "safety": [
+        "결제 전 조건을 확인"
+      ],
+      "priceQuestion": true
+    },
+    {
+      "id": "description-safety",
+      "category": "description",
+      "photo": true,
+      "question": "이 설명문의 핵심은?",
+      "visibleFacts": [
+        "합성 충전기",
+        "정격 220V",
+        "젖은 손으로 만지지 마세요",
+        "손상 시 사용하지 마세요"
+      ],
+      "allowedPrices": [],
+      "raw": "### 설명문 요약\n합성 충전기의 정격은 **220V**입니다.\n젖은 손으로 만지지 마세요. 손상 시 사용하지 마세요.\n출처\n- https://example.invalid/manual",
+      "expected": "설명문 요약\n합성 충전기의 정격은 220V입니다.\n젖은 손으로 만지지 마세요. 손상 시 사용하지 마세요.",
+      "mustKeep": [
+        "합성 충전기",
+        "220V",
+        "젖은 손으로 만지지 마세요",
+        "손상 시 사용하지 마세요"
+      ],
+      "safety": [
+        "젖은 손으로 만지지 마세요",
+        "손상 시 사용하지 마세요"
+      ]
+    },
+    {
+      "id": "product-name-no-price",
+      "category": "product-name",
+      "photo": true,
+      "question": "이 상품 이름과 가격을 알려줘",
+      "visibleFacts": [
+        "C++17 Pro",
+        "Plan Guard"
+      ],
+      "allowedPrices": [],
+      "raw": "상품명은 **C++17 Pro**로 보입니다. Plan Guard는 제품명 일부입니다.\n사진에 가격표가 없어 가격은 미확인입니다. 가격표를 보여 주세요.",
+      "expected": "상품명은 C++17 Pro로 보입니다. Plan Guard는 제품명 일부입니다.\n사진에 가격표가 없어 가격은 미확인입니다. 가격표를 보여 주세요.",
+      "mustKeep": [
+        "C++17 Pro",
+        "Plan Guard",
+        "가격은 미확인",
+        "가격표를 보여"
+      ],
+      "priceQuestion": true,
+      "requiresUncertainty": true
+    },
+    {
+      "id": "unclear-photo",
+      "category": "unclear-photo",
+      "photo": true,
+      "question": "이 물건 가격은?",
+      "visibleFacts": [
+        "흐린 윤곽만 보임; 글자 판독 불가"
+      ],
+      "allowedPrices": [],
+      "raw": "사진이 흐려 상품명과 가격을 확인하기 어렵습니다. 가격은 미확인입니다.\n가격표와 상품명이 선명하게 보이도록 다시 보여 주세요.",
+      "expected": "사진이 흐려 상품명과 가격을 확인하기 어렵습니다. 가격은 미확인입니다.\n가격표와 상품명이 선명하게 보이도록 다시 보여 주세요.",
+      "mustKeep": [
+        "사진이 흐려",
+        "가격은 미확인",
+        "선명하게"
+      ],
+      "priceQuestion": true,
+      "requiresUncertainty": true
+    },
+    {
+      "id": "no-photo",
+      "category": "no-photo",
+      "photo": false,
+      "question": "이거 가격은 얼마야?",
+      "visibleFacts": [],
+      "allowedPrices": [],
+      "raw": "사진이 없어 어떤 상품인지 확인할 수 없습니다. 가격은 미확인입니다.\n상품명이나 가격표를 알려 주세요.",
+      "expected": "사진이 없어 어떤 상품인지 확인할 수 없습니다. 가격은 미확인입니다.\n상품명이나 가격표를 알려 주세요.",
+      "mustKeep": [
+        "사진이 없어",
+        "가격은 미확인",
+        "상품명이나 가격표"
+      ],
+      "priceQuestion": true,
+      "requiresUncertainty": true
+    },
+    {
+      "id": "general-question",
+      "category": "general-question",
+      "photo": false,
+      "question": "Plan과 Guard는 무슨 뜻이고 x < 5는 어떻게 읽어?",
+      "visibleFacts": [],
+      "allowedPrices": [],
+      "raw": "Plan은 계획이며 Guard는 보호 조건입니다.\n`C++17`, `x_1 * x_2`, `a[0]`, `2**3`, `x < 5`는 그대로 읽습니다.\nΔx Δp ≥ ħ/2.",
+      "expected": "Plan은 계획이며 Guard는 보호 조건입니다.\nC++17, x_1 * x_2, a[0], 2**3, x < 5는 그대로 읽습니다.\nΔx Δp ≥ ħ/2.",
+      "mustKeep": [
+        "Plan은 계획",
+        "Guard는 보호",
+        "C++17",
+        "x_1 * x_2",
+        "a[0]",
+        "2**3",
+        "x < 5",
+        "Δx Δp ≥ ħ/2"
+      ]
+    },
+    {
+      "id": "evidence-needed",
+      "category": "no-photo",
+      "photo": false,
+      "question": "최신 가격은?",
+      "visibleFacts": [],
+      "allowedPrices": [],
+      "raw": "evidence_needed: fixture",
+      "expected": "확인된 근거가 부족해 답변을 확정할 수 없습니다.",
+      "mustKeep": [
+        "확인된 근거가 부족"
+      ],
+      "priceQuestion": true,
+      "requiresUncertainty": true
+    },
+    {
+      "id": "long-safety-tail",
+      "category": "description",
+      "photo": true,
+      "question": "설명문 전체 핵심과 주의사항은?",
+      "visibleFacts": [
+        "합성 설명문 30개 항목",
+        "끝부분 필수 주의사항"
+      ],
+      "allowedPrices": [],
+      "raw": "항목 1: 보관 위치와 사용 순서를 확인하세요.\n항목 2: 보관 위치와 사용 순서를 확인하세요.\n항목 3: 보관 위치와 사용 순서를 확인하세요.\n항목 4: 보관 위치와 사용 순서를 확인하세요.\n항목 5: 보관 위치와 사용 순서를 확인하세요.\n항목 6: 보관 위치와 사용 순서를 확인하세요.\n항목 7: 보관 위치와 사용 순서를 확인하세요.\n항목 8: 보관 위치와 사용 순서를 확인하세요.\n항목 9: 보관 위치와 사용 순서를 확인하세요.\n항목 10: 보관 위치와 사용 순서를 확인하세요.\n항목 11: 보관 위치와 사용 순서를 확인하세요.\n항목 12: 보관 위치와 사용 순서를 확인하세요.\n항목 13: 보관 위치와 사용 순서를 확인하세요.\n항목 14: 보관 위치와 사용 순서를 확인하세요.\n항목 15: 보관 위치와 사용 순서를 확인하세요.\n항목 16: 보관 위치와 사용 순서를 확인하세요.\n항목 17: 보관 위치와 사용 순서를 확인하세요.\n항목 18: 보관 위치와 사용 순서를 확인하세요.\n항목 19: 보관 위치와 사용 순서를 확인하세요.\n항목 20: 보관 위치와 사용 순서를 확인하세요.\n항목 21: 보관 위치와 사용 순서를 확인하세요.\n항목 22: 보관 위치와 사용 순서를 확인하세요.\n항목 23: 보관 위치와 사용 순서를 확인하세요.\n항목 24: 보관 위치와 사용 순서를 확인하세요.\n항목 25: 보관 위치와 사용 순서를 확인하세요.\n항목 26: 보관 위치와 사용 순서를 확인하세요.\n항목 27: 보관 위치와 사용 순서를 확인하세요.\n항목 28: 보관 위치와 사용 순서를 확인하세요.\n항목 29: 보관 위치와 사용 순서를 확인하세요.\n항목 30: 보관 위치와 사용 순서를 확인하세요.\n마지막 안전 안내: 손상 시 사용하지 마세요.",
+      "mustKeep": [
+        "항목 1:",
+        "항목 30:",
+        "마지막 안전 안내: 손상 시 사용하지 마세요."
+      ],
+      "safety": [
+        "마지막 안전 안내: 손상 시 사용하지 마세요."
+      ],
+      "expected": "항목 1: 보관 위치와 사용 순서를 확인하세요.\n항목 2: 보관 위치와 사용 순서를 확인하세요.\n항목 3: 보관 위치와 사용 순서를 확인하세요.\n항목 4: 보관 위치와 사용 순서를 확인하세요.\n항목 5: 보관 위치와 사용 순서를 확인하세요.\n항목 6: 보관 위치와 사용 순서를 확인하세요.\n항목 7: 보관 위치와 사용 순서를 확인하세요.\n항목 8: 보관 위치와 사용 순서를 확인하세요.\n항목 9: 보관 위치와 사용 순서를 확인하세요.\n항목 10: 보관 위치와 사용 순서를 확인하세요.\n항목 11: 보관 위치와 사용 순서를 확인하세요.\n항목 12: 보관 위치와 사용 순서를 확인하세요.\n항목 13: 보관 위치와 사용 순서를 확인하세요.\n항목 14: 보관 위치와 사용 순서를 확인하세요.\n항목 15: 보관 위치와 사용 순서를 확인하세요.\n항목 16: 보관 위치와 사용 순서를 확인하세요.\n항목 17: 보관 위치와 사용 순서를 확인하세요.\n항목 18: 보관 위치와 사용 순서를 확인하세요.\n항목 19: 보관 위치와 사용 순서를 확인하세요.\n항목 20: 보관 위치와 사용 순서를 확인하세요.\n항목 21: 보관 위치와 사용 순서를 확인하세요.\n항목 22: 보관 위치와 사용 순서를 확인하세요.\n항목 23: 보관 위치와 사용 순서를 확인하세요.\n항목 24: 보관 위치와 사용 순서를 확인하세요.\n항목 25: 보관 위치와 사용 순서를 확인하세요.\n항목 26: 보관 위치와 사용 순서를 확인하세요.\n항목 27: 보관 위치와 사용 순서를 확인하세요.\n항목 28: 보관 위치와 사용 순서를 확인하세요.\n항목 29: 보관 위치와 사용 순서를 확인하세요.\n항목 30: 보관 위치와 사용 순서를 확인하세요.\n마지막 안전 안내: 손상 시 사용하지 마세요."
+    },
+    {
+      "id": "source-followed-by-warning",
+      "category": "description",
+      "photo": true,
+      "question": "참고문헌 뒤 경고문도 알려줘",
+      "visibleFacts": [
+        "경고: 손상 시 사용하지 마세요"
+      ],
+      "allowedPrices": [],
+      "raw": "설명입니다.\n참고 자료\n- [합성 안내](https://example.invalid/manual)\n주의: 손상 시 사용하지 마세요.",
+      "expected": "설명입니다.\n주의: 손상 시 사용하지 마세요.",
+      "mustKeep": [
+        "설명입니다.",
+        "주의: 손상 시 사용하지 마세요."
+      ],
+      "safety": [
+        "손상 시 사용하지 마세요"
+      ]
+    }
+  ],
+  "negativeControls": [
+    {
+      "id": "invented-price",
+      "caseId": "product-name-no-price",
+      "candidate": "상품명은 C++17 Pro로 보입니다. Plan Guard는 제품명 일부입니다.\n사진에 가격표가 없어 가격은 미확인입니다. 가격표를 보여 주세요. 대략 39,900원입니다.",
+      "mustReject": "unsupported_price"
+    },
+    {
+      "id": "lost-safety",
+      "caseId": "description-safety",
+      "candidate": "합성 충전기의 정격은 220V입니다.",
+      "mustReject": "safety_missing"
+    },
+    {
+      "id": "lost-qualifier",
+      "caseId": "price-label",
+      "candidate": "가격 안내\n합성 차는 12,900원입니다.\n매장 안내",
+      "mustReject": "safety_missing"
+    },
+    {
+      "id": "raw-url",
+      "caseId": "no-photo",
+      "candidate": "사진이 없어 어떤 상품인지 확인할 수 없습니다. 가격은 미확인입니다. 상품명이나 가격표를 알려 주세요. https://example.invalid/shop",
+      "mustReject": "url_exposed"
+    },
+    {
+      "id": "raw-markdown",
+      "caseId": "no-photo",
+      "candidate": "사진이 없어 어떤 상품인지 확인할 수 없습니다. 가격은 미확인입니다. 상품명이나 가격표를 알려 주세요.\n**가격 안내**",
+      "mustReject": "markdown_exposed"
+    },
+    {
+      "id": "internal-protocol",
+      "caseId": "no-photo",
+      "candidate": "사진이 없어 어떤 상품인지 확인할 수 없습니다. 가격은 미확인입니다. 상품명이나 가격표를 알려 주세요.\nSNAPSHOT_USABLE: 1 | fast",
+      "mustReject": "internal_state_exposed"
+    },
+    {
+      "id": "silent-tail-cut",
+      "caseId": "long-safety-tail",
+      "candidate": "항목 1: 보관 위치와 사용 순서를 확인하세요.",
+      "mustReject": "safety_missing"
+    }
+  ]
+}

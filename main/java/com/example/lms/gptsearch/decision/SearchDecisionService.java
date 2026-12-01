@@ -63,6 +63,11 @@ public class SearchDecisionService {
                     + "current[\\t ]+(?:profile|account|settings|state|session|configuration|config|runtime)"
                     + "(?![\\p{L}\\p{N}\\p{M}\\p{Pc}])");
 
+    private static final Pattern ENGLISH_LOCAL_INTENT = Pattern.compile(
+            "(?<![\\p{L}\\p{N}\\p{M}\\p{Pc}])"
+                    + "(?:near me|best|recommend\\w*|price|review|opening hours)"
+                    + "(?![\\p{L}\\p{N}\\p{M}\\p{Pc}])");
+
     /**
      * Determine whether a web search should be executed.  When the mode is
      * OFF, searching is skipped entirely.  FORCE_LIGHT and FORCE_DEEP
@@ -148,6 +153,16 @@ public class SearchDecisionService {
                 } else if (SELF_CONTAINED_ARITHMETIC.matcher(q.strip()).matches()) {
                     return new SearchDecision(false, SearchDecision.Depth.LIGHT, providers, k,
                             "Self-contained arithmetic does not require web evidence");
+                } else if (hasLocalOrRecommendationIntent(q)) {
+                    // 로컬·추천·가격·영업시간 의도는 웹 근거가 필요하다. 단 세션 맥락
+                    // 후속 질문("방금 추천한 거")은 일반 질문 분기와 같은 억제를 적용한다.
+                    if (looksLikeSessionContextQuestion(q)) {
+                        TraceStore.put("search.decision.sessionContextSuppressed", true);
+                        return new SearchDecision(false, SearchDecision.Depth.LIGHT, providers, k,
+                                "Session-context follow-up does not need web evidence");
+                    }
+                    return new SearchDecision(true, SearchDecision.Depth.LIGHT, providers, k,
+                            "Local/recommendation intent triggers light search");
                 } else if (inferSearchFromGeneralQuestion
                         && (endsWithQuestion || q.contains("무엇") || q.contains("어떻게") || q.contains("왜"))) {
                     // 세션/대화 자체에 대한 후속 질문은 웹 근거가 아니라 대화 맥락으로
@@ -200,6 +215,14 @@ public class SearchDecisionService {
         return containsAny(q,
                 "최신", "최근", "업데이트", "패치", "출시", "발표", "뉴스", "근황", "현재", "지금", "오늘")
                 || ENGLISH_RECENCY_INTENT.matcher(q).find();
+    }
+
+    private static boolean hasLocalOrRecommendationIntent(String query) {
+        String q = query == null ? "" : query;
+        return containsAny(q,
+                "맛집", "추천", "근처", "가격", "얼마", "영업시간", "영업 시간",
+                "위치", "가는 법", "가는법", "후기", "리뷰", "예약")
+                || ENGLISH_LOCAL_INTENT.matcher(q).find();
     }
 
     /**

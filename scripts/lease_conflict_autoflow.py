@@ -35,6 +35,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -691,12 +692,62 @@ def journal_stale_reclaim(root: Path, task_id: str, reclaimed):
     return {"applied": noted > 0, "task": task_id, "notes": noted}
 
 
+COMPACT_MAX_LINES = 10
+COMPACT_MAX_FILES = 24
+
+
+def format_compact_scan(report: dict, max_lines: int = COMPACT_MAX_LINES) -> str:
+    # [WHY 2026-10-25] dot/Grok Bot이 scan의 수백 KB JSON을 통째로 읽으면
+    # 컨텍스트 창이 날아간다. --for-dot-compact는 <=max_lines줄의 결정적 요약
+    # (ACTIVE_CLAIMS/CONFLICTS/STALE/FILES + lease당 1줄)만 출력한다.
+    # 기본 JSON 한 줄 출력 계약은 그대로 유지한다.
+    lifecycle = (report.get("counts") or {}).get("lifecycle") or {}
+    leases = report.get("leases") or []
+    overlapping = report.get("overlappingLeases") or []
+    blocked = report.get("blockedTargets") or []
+    files = sorted({p for row in leases for p in (row.get("targetPaths") or [])}
+                   | set(blocked))
+    if len(files) > COMPACT_MAX_FILES:
+        files = files[:COMPACT_MAX_FILES] + [
+            "+%d-more" % (len(files) - COMPACT_MAX_FILES)]
+    lines = [
+        "AWX_LEASE_COMPACT schema=%s generatedAtUtc=%s"
+        % (report.get("schemaVersion"), report.get("generatedAtUtc")),
+        "ACTIVE_CLAIMS=%d CONFLICTS=%d STALE=%d ORPHAN=%d BLOCKED_TARGETS=%d "
+        "SESSION_OBSERVED=%s"
+        % (lifecycle.get("live", 0), len(overlapping),
+           lifecycle.get("stale", 0), lifecycle.get("orphan", 0), len(blocked),
+           str(bool(report.get("sessionStatusObserved"))).lower()),
+        "FILES=[%s]" % ",".join(files),
+    ]
+    budget = max_lines - len(lines)
+    rows = sorted(overlapping or leases, key=lambda r: str(r.get("topic") or ""))
+    shown = rows[:budget] if len(rows) <= budget else rows[:max(0, budget - 1)]
+    for row in shown:
+        owner = row.get("ownerTaskId") or ("topic:" + str(row.get("topic")))
+        hits = row.get("overlappingTargets") or []
+        lines.append(
+            "L %s %s owner=%s own=%s hb=%s blocked=%s"
+            % (row.get("topic"), row.get("lifecycle"), owner,
+               str(bool(row.get("ownLease"))).lower(),
+               row.get("heartbeatState") or "-",
+               ",".join(hits) if hits else "-"))
+    omitted = len(rows) - len(shown)
+    if omitted > 0 and len(lines) < max_lines:
+        lines.append("... +%d more lease(s) omitted" % omitted)
+    return "\n".join(lines[:max_lines])
+
+
 def cmd_scan(root: Path, args) -> int:
     targets = [scope.canon(t) for t in flatten(args.targets)]
     if len(targets) > MAX_TARGETS:
         raise AutoflowError("too-many-targets")
-    print(json.dumps(scan_report(root, targets, my_task=args.task),
-                     ensure_ascii=True))
+    report = scan_report(root, targets, my_task=args.task)
+    if getattr(args, "for_dot_compact", False):
+        # [WHY 2026-10-25] 위 format_compact_scan 참조 — 사람+에이전트용 요약.
+        print(format_compact_scan(report))
+    else:
+        print(json.dumps(report, ensure_ascii=True))
     return 0
 
 
@@ -862,6 +913,92 @@ def cmd_plan(root: Path, args) -> int:
     return 7 if blocked_pairs and not proceed else 0
 
 
+def _lease_owner_key(row: dict) -> str:
+    return row.get("ownerTaskId") or ("topic:" + row["topic"])
+
+
+def cmd_ensure(root: Path, args) -> int:
+    """scan -> stale 회수 -> request-release -> bounded wait -> 재판정을 한 호출로.
+
+    에이전트가 scan -> lease-wait -> scan을 손으로 묶던 경로를 대체한다.
+    verdict: CLEAR(전부 자유) / PARTIAL(일부 자유) / BLOCKED(전부 차단).
+    종료 코드는 plan과 같다: blocked만 있으면 7, 진행 가능 파일이 있으면 0.
+    live lease는 절대 강제 해제하지 않는다; 회수는 ownerState=dead인
+    만료 lease의 기존 native recovery 경로뿐이다.
+    """
+    targets = [scope.canon(t) for t in flatten(args.targets)]
+    if not targets or len(targets) > MAX_TARGETS:
+        raise AutoflowError("targets-required")
+    wait_budget = (args.wait_seconds if args.wait_seconds is not None
+                   else (60 if args.wait else 0))
+    wait_budget = max(0, wait_budget)
+    poll = max(1, args.poll_seconds)
+    deadline = utcnow() + timedelta(seconds=wait_budget)
+    started = time.monotonic()
+    rounds, reclaimed_all, requests = 0, [], []
+    while True:
+        rounds += 1
+        report = scan_report(root, targets, my_task=args.task)
+        stale_rows = [r for r in report["overlappingLeases"]
+                      if r.get("lifecycle") == "stale"]
+        if stale_rows:
+            reclaimed, _skipped = reclaim_leases(
+                root, report, stale_rows, grace_seconds=args.stale_grace,
+                include_orphan=False, execute=True, now=utcnow())
+            quarantined = [r for r in reclaimed if r.get("state") == "quarantined"]
+            if quarantined:
+                reclaimed_all.extend(quarantined)
+                journal_stale_reclaim(root, args.task, quarantined)
+                continue  # 회수 직후 재스캔이 다음 판정 재료다
+        if not report["blockedTargets"]:
+            break
+        if not requests:
+            for owner in sorted({_lease_owner_key(r)
+                                 for r in report["overlappingLeases"]}):
+                owner_leases = [r for r in report["overlappingLeases"]
+                                if _lease_owner_key(r) == owner]
+                files = sorted({p for r in owner_leases
+                                for p in r["overlappingTargets"]})
+                if args.no_request:
+                    requests.append({"task": owner, "applied": False,
+                                     "reason": "request-disabled"})
+                else:
+                    requests.append({"task": owner, **request_release(
+                        root, owner, files, requester=args.task,
+                        leases=owner_leases)})
+        remaining = (deadline - utcnow()).total_seconds()
+        if remaining <= 0:
+            break
+        time.sleep(min(poll, remaining))
+    blocked = sorted(report["blockedTargets"])
+    proceed = sorted(report["freeTargets"])
+    verdict = "CLEAR" if not blocked else ("PARTIAL" if proceed else "BLOCKED")
+    blocked_detail = [
+        {"topic": r["topic"], "leaseId": r.get("leaseId"),
+         "ownerTaskId": r.get("ownerTaskId"), "status": r["status"],
+         "lifecycle": r.get("lifecycle"), "expiresAtUtc": r.get("expiresAtUtc"),
+         "overlappingTargets": r["overlappingTargets"]}
+        for r in report["overlappingLeases"]]
+    print(json.dumps(
+        {"schemaVersion": SCHEMA, "action": "ensure",
+         "generatedAtUtc": iso(utcnow()), "targets": targets,
+         "verdict": verdict, "proceed": proceed, "blocked": blocked,
+         "blockedDetail": blocked_detail,
+         "waitEnabled": wait_budget > 0, "waitSeconds": wait_budget,
+         "waitedSeconds": round(time.monotonic() - started, 3),
+         "pollSeconds": poll, "rounds": rounds,
+         "reclaimedStale": reclaimed_all, "releaseRequests": requests,
+         "resumeWhen": [{"leaseId": d["leaseId"], "topic": d["topic"],
+                         "expiresAtUtc": d["expiresAtUtc"]}
+                        for d in sorted(blocked_detail,
+                                        key=lambda x: x.get("expiresAtUtc") or "")]
+                       if blocked else None,
+         "nextAction": "proceed" if not blocked
+                       else ("WAITING" if wait_budget else "WAIT")},
+        ensure_ascii=True))
+    return 7 if blocked and not proceed else 0
+
+
 def _claims_from_locks(root: Path, task_id: str):
     """scope-claim 없이 ps1 begin만으로 딴 lease의 대체 claim 목록.
     lease.json의 taskIdHash == sha256(taskId)이고 아직 만료 전인 것만."""
@@ -966,12 +1103,21 @@ def build_parser() -> argparse.ArgumentParser:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", default=str(DEFAULT_ROOT),
                         help="repo root (default: this checkout)")
+    # [WHY 2026-10-25] 최상위 플래그: `--for-dot-compact scan`처럼 서브커맨드
+    # 앞에 둬도 된다. 단 서브파서는 새 네임스페이스를 본 네임스페이스로 복사하므로
+    # scan 쪽 플래그에는 반드시 default=SUPPRESS를 둬 앞쪽 값을 지우지 않는다.
+    parser.add_argument("--for-dot-compact", action="store_true",
+                        help="compact <=10-line summary (currently affects scan)")
     sub = parser.add_subparsers(dest="action", required=True)
 
     p = sub.add_parser("scan", help="overlapping lease inventory for target paths")
     add_root(p)
     add_paths(p, "--targets")
     p.add_argument("--task", help="my taskId: its own leases are marked ownLease")
+    p.add_argument("--for-dot-compact", action="store_true",
+                   default=argparse.SUPPRESS,
+                   help="<=10줄 ACTIVE_CLAIMS/CONFLICTS/STALE/FILES 요약 출력 "
+                        "(dot/Grok 컨텍스트 예산용; 기본 JSON과 같은 내용의 축약)")
     p.set_defaults(func=cmd_scan)
 
     p = sub.add_parser("plan", help="reclaim stale + split blocked/proceed + once-only request")
@@ -1016,10 +1162,43 @@ def build_parser() -> argparse.ArgumentParser:
     add_paths(p, "--files")
     p.add_argument("--requester", help="requesting taskId recorded in the doc")
     p.set_defaults(func=cmd_request_release)
+
+    p = sub.add_parser("ensure",
+                       help="scan + stale 회수 + release 요청 + bounded wait + "
+                            "판정을 한 번 호출로 묶는다 (기존 하위 명령 유지)")
+    add_root(p)
+    add_paths(p, "--targets")
+    p.add_argument("--task", help="my taskId (own-lease 제외·journal·요청자 표시)")
+    p.add_argument("--wait", action="store_true",
+                   help="차단이 남으면 --wait-seconds(기본 60)까지 폴링 대기")
+    p.add_argument("--wait-seconds", type=int, default=None,
+                   help="대기 상한 초; 지정하면 --wait 없이도 대기")
+    p.add_argument("--poll-seconds", type=int, default=10)
+    p.add_argument("--stale-grace-seconds", dest="stale_grace", type=int,
+                   default=DEFAULT_STALE_GRACE_SECONDS)
+    p.add_argument("--no-request", action="store_true",
+                   help="차단 소유자에게 release 요청 문서를 두지 않는다")
+    p.set_defaults(func=cmd_ensure)
     return parser
 
 
+def _safe_console_streams():
+    """파이프 캡처는 UTF-8, 진짜 콘솔은 인코딩 유지 + errors=replace.
+
+    codex_auto_unblock.py autoflow 위임 경로와 같은 계약이다 — 양쪽이
+    같은 바이트를 내보내야 직접 호출과 위임 호출이 동등하다."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if not stream.isatty():
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            else:
+                stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+
 def main(argv=None) -> int:
+    _safe_console_streams()
     parser = build_parser()
     args = parser.parse_args(argv)
     root = Path(getattr(args, "root", None) or DEFAULT_ROOT).resolve()

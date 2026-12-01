@@ -1,6 +1,6 @@
 ---
 name: demo1-vibe-git-auto-continue
-description: Use when a demo-1 vibe Git/lease soft branch needs auto-continue
+description: "Use when a demo-1 vibe Git/lease soft branch needs auto-continue · git 이어서"
 ---
 
 # demo1-vibe-git-auto-continue

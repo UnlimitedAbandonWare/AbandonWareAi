@@ -146,7 +146,10 @@ class GraphDbActivePackageBoundaryTest {
                 || normalized.equals("main/java/com/example/lms/service/VectorStoreService.java")
                 || normalized.equals("main/java/com/example/lms/config/AppSecurityConfig.java")
                 || normalized.equals("main/java/com/example/lms/config/AdminTokenGuardWebMvcConfig.java")
-                || normalized.equals("main/java/com/example/lms/security/AdminTokenGuardFilter.java");
+                || normalized.equals("main/java/com/example/lms/security/AdminTokenGuardFilter.java")
+                || normalized.equals("main/java/com/example/lms/boot/RuntimeConfigGuard.java")
+                || normalized.equals("main/java/com/example/lms/service/rag/graph/GeneralGraphVectorGate.java")
+                || normalized.equals("main/java/com/example/lms/service/rag/kg/Neo4jKnowledgeGraphClient.java");
     }
 
     private static List<String> queryTimeCouplingTokens() {

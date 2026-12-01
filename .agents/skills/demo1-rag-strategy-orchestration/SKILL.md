@@ -1,6 +1,6 @@
 ---
 name: demo1-rag-strategy-orchestration
-description: "Use when designing or patching demo-1 RAG strategies: MoE, Self-Ask, Hypernova"
+description: "Use when designing or patching demo-1 RAG strategies: MoE, Self-Ask, Hypernova · RAG 전략"
 ---
 
 # Demo1 RAG Strategy Orchestration

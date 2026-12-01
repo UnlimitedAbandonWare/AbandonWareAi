@@ -97,7 +97,8 @@ def _session_hit(s, terms, now):
         (0.5, s.get("id")),
     ], terms)
     when = _to_dt(s.get("updated_at") or s.get("created_at"))
-    score += _recency_bonus(when, now)
+    if score > 0:
+        score += _recency_bonus(when, now)
     return {
         "kind": "session",
         "ref": s.get("id") or "",
@@ -110,7 +111,8 @@ def _session_hit(s, terms, now):
 def _prompt_hit(p, terms, now):
     score = _weighted_score([(2.0, p.get("prompt"))], terms)
     when = _to_dt(p.get("timestamp"))
-    score += _recency_bonus(when, now)
+    if score > 0:
+        score += _recency_bonus(when, now)
     return {
         "kind": "prompt",
         "ref": (p.get("session_id") or "")[:12],
@@ -126,7 +128,8 @@ def _brief_hit(b, terms, now):
         (1.0, b.get("agent")), (0.5, b.get("downloadsPath")),
     ], terms)
     when = _to_dt(b.get("atKst"))
-    score += _recency_bonus(when, now)
+    if score > 0:
+        score += _recency_bonus(when, now)
     return {
         "kind": "brief",
         "ref": b.get("downloadsPath") or b.get("repoPath") or "",

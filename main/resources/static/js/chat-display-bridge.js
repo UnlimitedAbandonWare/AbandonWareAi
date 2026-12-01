@@ -98,15 +98,15 @@
 
     const details = el('details', 'cdb');
     const summary = el('summary', 'cdb-summary');
-    summary.append(el('span', 'cdb-title', '디스플레이로 보내기'));
-    const stateTag = el('span', 'cdb-state', '로컬 도구');
+    summary.append(el('span', 'cdb-title', '로컬 출력 테스트'));
+    const stateTag = el('span', 'cdb-state', '테스트 도구');
     summary.append(stateTag);
     details.append(summary);
     const body = el('div', 'cdb-body');
     details.append(body);
     mountEl.appendChild ? mountEl.appendChild(details) : mountEl.append(details);
 
-    const note = el('p', 'cdb-note', '마지막 답변·힌트·직접 적은 문구를 출력 클라이언트로 보냅니다. 전송 전 내용을 확인하세요.');
+    const note = el('p', 'cdb-note', '답변·힌트·직접 적은 문구를 테스트 수신 화면으로 보냅니다. 전송 전 내용을 확인하세요. 수신 ACK는 이 클라이언트의 수신 확인이며, 실제 안경 표시 확인은 아닙니다.');
     body.append(note);
     const rowTake = el('div', 'cdb-row');
     const bAnswer = el('button', 'secondary', '마지막 답변 가져오기'); bAnswer.type = 'button';
@@ -127,14 +127,14 @@
     const rowSend = el('div', 'cdb-row');
     const count = el('span', 'cdb-count', '0 / 120');
     const bConnect = el('button', 'secondary', '연결 준비'); bConnect.type = 'button';
-    const bSend = el('button', 'primary', '디스플레이로 전송'); bSend.type = 'button'; bSend.disabled = true;
+    const bSend = el('button', 'primary', '테스트 화면으로 전송'); bSend.type = 'button'; bSend.disabled = true;
     const bStop = el('button', 'secondary', '연결 종료'); bStop.type = 'button'; bStop.disabled = true;
     rowSend.append(count, bConnect, bSend, bStop); body.append(rowSend);
     const delivery = el('div', 'cdb-delivery');
     const status = el('strong', 'cdb-status', '출력 연결을 준비하세요'); status.setAttribute && status.setAttribute('role', 'status');
     const cServer = el('span', 'cdb-check', '○ 서버 접수');
     const cAck = el('span', 'cdb-check', '○ 수신 ACK');
-    const link = el('a', 'cdb-receiver', '출력 클라이언트 열기 ↗'); link.hidden = true; link.target = '_blank'; link.rel = 'noopener noreferrer';
+    const link = el('a', 'cdb-receiver', '테스트 수신 화면 열기 ↗'); link.hidden = true; link.target = '_blank'; link.rel = 'noopener noreferrer';
     delivery.append(status, cServer, cAck, link); body.append(delivery);
     const detail = el('p', 'cdb-detail', ''); body.append(detail);
 

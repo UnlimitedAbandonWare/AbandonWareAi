@@ -1,6 +1,7 @@
 ---
 name: demo1-uaw-vibe-longrun
-description: Use when a demo-1 session runs a multi-hour/long-run autonomous vibe loop where a UAW/audit attachment mixes with product patches — delegates to one harmonizing live skill per phase; clones nothing
+description: "Use when a demo-1 session runs a multi-hour autonomous vibe loop · 장기 바이브"
+# Use when a demo-1 session runs a multi-hour autonomous vibe loop.
 ---
 
 # demo1 UAW Vibe Longrun

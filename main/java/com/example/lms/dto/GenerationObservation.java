@@ -5,6 +5,7 @@ import dev.langchain4j.model.chat.response.ChatResponse;
 import java.util.Map;
 
 /** Identity of a successful provider response; requested/configured models are never evidence. */
+@com.fasterxml.jackson.annotation.JsonIgnoreProperties(value = "providerUsed", allowGetters = true)
 public record GenerationObservation(String observedProvider, String observedModel, String routeId,
         Integer fallbackCount, String fallbackReason, String observedReason) {
     public static GenerationObservation capture(ChatResponse response, String provider, String route,
@@ -25,6 +26,17 @@ public record GenerationObservation(String observedProvider, String observedMode
                 : new GenerationObservation(null, null, null, null, null, "response_not_observed");
     }
     public void store() { TraceStore.putInternal("llm.call.observation", this); }
+    /**
+     * Wire alias of {@link #observedProvider()} so the final SSE event also
+     * exposes `providerUsed` (harvested by scripts/test_model_policy.py).
+     * Serialize-only: record deserialization keeps the canonical component
+     * contract; never filled from requested/configured identity.
+     */
+    @com.fasterxml.jackson.annotation.JsonGetter("providerUsed")
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    public String providerUsed() {
+        return observedProvider;
+    }
     public void publish() {
         TraceStore.put("observedProvider", observedProvider);
         TraceStore.put("observedModel", observedModel);

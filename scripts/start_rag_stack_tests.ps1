@@ -135,7 +135,7 @@ $script:httpsEnabled = $false
 $script:httpsStarts = 0
 $script:remotePage = '<html>current-display</html>'
 function Test-RagHttpsOptIn { return $script:httpsEnabled }
-function Invoke-RagHttpsStart { param($PublicUrl,$BackendPort) $script:httpsStarts++ }
+function Invoke-RagHttpsStart { param($PublicUrl,$BackendPort,$RunDirectory) $script:httpsStarts++ }
 function Get-RagHttp { param($Url,$Method='GET',$Body='',$Headers=@{})
     if ($Url.EndsWith('/relay/poll')) {
         if ($Headers.Origin -ne 'http://127.0.0.1:18180' -or $Headers['X-Display-Client'] -ne '1') { return @{status=403;content='{}'} }
@@ -157,6 +157,44 @@ $script:producerConnected = $true
 Assert-RagTest ((Get-RagDisplayBrowserUrl 'http://127.0.0.1:18180').EndsWith('/meta/index.html')) 'existing Fold6 producer keeps ownership'
 $script:producerConnected = $false
 Assert-RagTest ((Get-RagDisplayBrowserUrl 'http://127.0.0.1:18180').EndsWith('/display/index.html')) 'unclaimed control remains available'
+# HTTPS helper crash/timeout must fail soft (2026-10-12 pipe-inheritance stall);
+# the remote-page mismatch still fails hard above.
+$script:httpsThrow = $true
+function Invoke-RagHttpsStart { param($PublicUrl,$BackendPort,$RunDirectory) if ($script:httpsThrow) { throw 'optional-https-start-timeout' }; $script:httpsStarts++ }
+$script:remotePage = '<html>current-display</html>'
+Assert-RagTest ((Ensure-RagDisplayHttps 'https://display.test/assets/display/index.html' 18180 -RunDirectory 'unused') -eq 'https-helper-timeout-or-failed') 'HTTPS helper failure fails soft'
+Assert-RagTest ((Ensure-RagDisplayHttps 'https://display.test/assets/display/index.html' 18180 -CheckOnly -RunDirectory 'unused') -eq 'tls-and-current-page-verified') 'CheckOnly still verifies the page without the helper'
+$script:httpsThrow = $false
+# Stale launcher wrapper verdict: a healthy launcher refreshes launcher.log every
+# ~10s, so a quiet log past the thresholds marks a zombie (60s after a completed
+# result, 180s otherwise; wrapper start time when no log exists).
+$slFixture = Join-Path ([IO.Path]::GetTempPath()) ('rag-stale-test-' + [guid]::NewGuid().ToString('N'))
+$slRun = Join-Path $slFixture 'var\rag-launcher\20261012-050235-aaaaaaa1'
+New-Item -ItemType Directory -Path $slRun -Force | Out-Null
+try {
+    $now = Get-Date
+    @{status='listener-ready'} | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $slRun 'chat-ui-vibe-listener-18180.result.json') -Encoding UTF8
+    'done' | Set-Content -LiteralPath (Join-Path $slRun 'launcher.log') -Encoding UTF8
+    (Get-Item -LiteralPath (Join-Path $slRun 'launcher.log')).LastWriteTime = $now.AddSeconds(-65)
+    Assert-RagTest (Test-RagStaleLauncherRun -RunDirectory $slRun -ProcessStart $now.AddHours(-5) -Now $now) 'completed run with quiet log is stale'
+    (Get-Item -LiteralPath (Join-Path $slRun 'launcher.log')).LastWriteTime = $now.AddSeconds(-5)
+    Assert-RagTest (-not (Test-RagStaleLauncherRun -RunDirectory $slRun -ProcessStart $now.AddHours(-5) -Now $now)) '5s-fresh log keeps a live launcher safe'
+    Remove-Item -LiteralPath (Join-Path $slRun 'chat-ui-vibe-listener-18180.result.json') -Force
+    (Get-Item -LiteralPath (Join-Path $slRun 'launcher.log')).LastWriteTime = $now.AddSeconds(-30)
+    Assert-RagTest (-not (Test-RagStaleLauncherRun -RunDirectory $slRun -ProcessStart $now.AddHours(-5) -Now $now)) 'in-progress run under dead-quiet is protected'
+    (Get-Item -LiteralPath (Join-Path $slRun 'launcher.log')).LastWriteTime = $now.AddSeconds(-200)
+    Assert-RagTest (Test-RagStaleLauncherRun -RunDirectory $slRun -ProcessStart $now.AddHours(-5) -Now $now) 'log quiet beyond dead-quiet is stale without a result'
+    Remove-Item -LiteralPath (Join-Path $slRun 'launcher.log') -Force
+    Assert-RagTest (Test-RagStaleLauncherRun -RunDirectory $slRun -ProcessStart $now.AddSeconds(-200) -Now $now) 'logless wrapper aged past dead-quiet is stale'
+    Assert-RagTest (-not (Test-RagStaleLauncherRun -RunDirectory $slRun -ProcessStart $now.AddSeconds(-30) -Now $now)) 'fresh logless wrapper is protected'
+} finally {
+    Remove-Item -LiteralPath $slFixture -Recurse -Force -ErrorAction SilentlyContinue
+}
+# Parent filter: only a Start-*.bat cmd.exe wrapper may be reaped with the zombie.
+Assert-RagTest (Test-RagLauncherParentCmd -Name 'cmd.exe' -CommandLine 'cmd /c "C:\AbandonWare\demo-1\demo-1\src\Start-RAG.bat"') 'bat wrapper parent is reapable'
+Assert-RagTest (Test-RagLauncherParentCmd -Name 'cmd.exe' -CommandLine 'cmd /c "C:\AbandonWare\demo-1\demo-1\src\Start-Meta-Display.bat"') 'meta bat wrapper parent is reapable'
+Assert-RagTest (-not (Test-RagLauncherParentCmd -Name 'cmd.exe' -CommandLine 'cmd /c "C:\AbandonWare\demo-1\demo-1\src\Close-RAG.bat"')) 'unrelated bat is not reapable'
+Assert-RagTest (-not (Test-RagLauncherParentCmd -Name 'powershell.exe' -CommandLine 'cmd /c "C:\x\Start-RAG.bat"')) 'non-cmd parent is never reapable'
 # Execute the actual summary expressions. A parse-only check accepts "(if ...)"
 # as a command and misses its runtime CommandNotFoundException.
 $launcherAst = [System.Management.Automation.Language.Parser]::ParseFile($launcher, [ref]$null, [ref]$null)

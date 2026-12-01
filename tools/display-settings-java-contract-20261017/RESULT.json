@@ -1,0 +1,115 @@
+{
+  "taskId": "display-settings-java-contract-20261017-1210",
+  "status": "PARTIAL_NO_NEW_DEFECT",
+  "cycleStart": "2026-10-17T12:10:00+09:00",
+  "cycleDeadline": "2026-10-17T12:40:00+09:00",
+  "hypotheses": [
+    {
+      "id": "H1",
+      "name": "raw PATCH omission/null lost across save/read",
+      "result": "NO_NEW_DEFECT_EVIDENCE",
+      "source": [
+        "DisplayConversateController.java:91",
+        "DisplayConversateController.java:145",
+        "NovaFocusHistoryService.java:223",
+        "NovaFocusHistoryService.java:248",
+        "NovaFocusHistoryService.java:267",
+        "NovaFocusHistoryService.java:341"
+      ],
+      "existingTestAssertions": [
+        "NovaFocusHistoryTest.java:118",
+        "NovaFocusHistoryTest.java:527",
+        "NovaFocusHistoryTest.java:547",
+        "NovaFocusHistoryTest.java:554"
+      ]
+    },
+    {
+      "id": "H2",
+      "name": "explicit false changed by DTO serialization or READ",
+      "result": "NO_NEW_DEFECT_EVIDENCE",
+      "source": [
+        "NovaFocusHistoryService.java:115",
+        "NovaFocusHistoryService.java:175",
+        "NovaFocusService.java:169",
+        "NovaFocusService.java:179",
+        "AgentToolOpsConfig.java:64",
+        "VectorSidService.java:44"
+      ],
+      "existingTestAssertions": [
+        "DisplayConversateHttpTest.java:827",
+        "NovaFocusHistoryTest.java:365",
+        "NovaFocusHistoryTest.java:376",
+        "NovaFocusHistoryTest.java:388",
+        "NovaFocusHistoryTest.java:485"
+      ]
+    }
+  ],
+  "sourceEvidence": {
+    "observedAt": "2026-10-17T03:14:17.543816+00:00",
+    "readOnly": true,
+    "sourceSha256": {
+      "main/java/com/example/lms/assist/NovaFocusHistoryService.java": "c97d22582a34fef663597363df2ab8c68c4b78c7bbd34ed308b5bfd2cdb32c56",
+      "main/java/com/example/lms/assist/NovaFocusSettings.java": "3f98fa6926940c24f83bbbcafd346ccf526618ad098129e2dfdb08bfd56d3932",
+      "main/java/com/example/lms/assist/NovaFocusService.java": "9a039a4d47cb0f41cb300f5740ba8814c82a5b53422ebb735281c906b7d2497e",
+      "main/java/com/example/lms/assist/DisplayConversateController.java": "3ced9f83f264960b54c97cd5b2dffb62f92c1962f87e1c50be96c9c6d8f16379",
+      "src/test/java/com/example/lms/assist/NovaFocusHistoryTest.java": "d2aed6e8ce434376fdbc352acf9bf4fa810ed81b5de9a88de8811d31da19c0c8",
+      "src/test/java/com/example/lms/assist/DisplayConversateHttpTest.java": "742f4dbba25faa9558736c0cf9064a29c92645d759847f2e147f8701d569c002",
+      "src/test/java/com/example/lms/assist/NovaFocusIntegrationTest.java": "ec9ce4ba1eca94d989d0c6bcbc489495f49125f161a6a4148f91a20a64156eb7",
+      "build.gradle.kts": "88f747d8ea4d633d1e0ea9d6dc94cd23bcd0c7e0e1db177aaf6bb42eee3273ec",
+      "main/java/com/example/lms/config/AgentToolOpsConfig.java": "276d3c243d83c85efdd85812c3e49790f4f3e5a0ffad09755ab28dcfec6140ff",
+      "main/java/com/example/lms/service/vector/VectorSidService.java": "c80824980605e4630201913f8423424490c137c0fbd5b05c4971ebc4c96db2df"
+    },
+    "constraints": {
+      "productWrites": 0,
+      "testsRerun": 0,
+      "operationalDbAccess": 0,
+      "main18180": 0,
+      "apiCalls": 0
+    },
+    "rootAgentsRead": {
+      "result": "PermissionError",
+      "retries": 0,
+      "authority": "user-provided AGENTS instructions"
+    }
+  },
+  "productDiffFiles": [],
+  "javaExecution": {
+    "status": "NOT_RUN",
+    "runId": null,
+    "exitCode": null,
+    "reason": "Existing matching H2/JPA/Jackson tests read; no new discrepancy to justify re-running successful tests"
+  },
+  "repeatedPrior147": false,
+  "repeatedCameraVerification": false,
+  "metrics": {
+    "measuredImprovementMs": null,
+    "accuracyImprovement": null,
+    "resourceImprovement": null,
+    "actualApiCalls": 0,
+    "main18180Calls": 0,
+    "operationalDbAccess": 0,
+    "userProfileAccess": 0,
+    "verificationServersStarted": 0
+  },
+  "uncertainties": [
+    "Actual settings/read MVC response target-field presence/value not exercised",
+    "Runtime conditional mapper bean/external settings selection not queried",
+    "Grok ACK and current approved Devin executor availability not confirmed"
+  ],
+  "grokClaimNotice": {
+    "marker": "CLAIM SETTINGS_JAVA_CONTRACT_20261017_1210",
+    "line": 1252,
+    "prefixBytes": 289051,
+    "prefixSha256": "63987b35b4c009c70f978cb9d50db9129fe090a6643c8de74b49f0e74aaaa7ed",
+    "prefixPreserved": true,
+    "readbackMatch": true,
+    "observedAt": "2026-10-17T03:12:39.684599+00:00"
+  },
+  "grokAck": "NOT_CONFIRMED",
+  "devinAvailability": "NOT_CONFIRMED",
+  "devinDispatches": 0,
+  "sourceApplied": 0,
+  "served": "UNKNOWN",
+  "physicalDevice": "NOT_RUN",
+  "nextConditionalSeam": "NovaFocusIntegrationTest.java:164 MockMvc with test-only History; assert has/isBoolean/exact text and scripts only after concrete discrepancy"
+}

@@ -6,6 +6,7 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.example.lms.dto.RagEvidenceMetadata;
 import com.example.lms.service.AttachmentOwnerIdentity;
 import com.example.lms.trace.TraceSnapshotStore;
 import com.example.lms.trace.SafeRedactor;
@@ -174,6 +175,59 @@ class ChatConversationExportContractTest {
         assertEquals("conflicting_pointer",turns.get(0).path("reason").asText());
         assertEquals("legacy_unbound",turns.get(2).path("reason").asText());
         assertFalse(turns.get(0).has("assistantMessageId"));
+    }
+
+    @Test void durableEvidenceProjectsPublicWCitationsInStoredOrder() throws Exception {
+        message(1,1,"assistant","answer");
+        List<RagEvidenceMetadata> stored=List.of(
+            new RagEvidenceMetadata("W2","WEB","Alpha 문서","https://example.org/docs/alpha?id=42",null,null,null,2,null,null),
+            new RagEvidenceMetadata("V3","VECTOR","Vector only","https://example.org/v3",null,null,null,3,null,null),
+            new RagEvidenceMetadata("W6","WEB","Beta ownerKey=synthetic-value","https://mirror.example.net/a/b/c",null,null,null,6,null,null));
+        message(2,1,"system",pointer("snap_evidence",1,stored));
+        var captured=capture("1");
+        var evidence=context(captured).path("sessions").get(0).path("turns").get(0).path("evidence");
+        assertEquals("partial",evidence.path("status").asText());
+        assertEquals("saved_answer_sources_only_raw_retrieval_not_retained",evidence.path("reason").asText());
+        assertEquals("assistant_body",evidence.path("storageScope").asText());
+        assertFalse(evidence.path("historyComplete").asBoolean());
+        assertEquals("retained_public_evidence",evidence.path("citationReason").asText());
+        var citations=evidence.path("citations");
+        assertEquals(2,citations.size());
+        assertEquals("W2",citations.get(0).path("marker").asText());
+        assertEquals("https://example.org/docs/alpha?id=42",citations.get(0).path("url").asText());
+        assertEquals("Alpha 문서",citations.get(0).path("title").asText());
+        assertEquals("W6",citations.get(1).path("marker").asText());
+        assertEquals("https://mirror.example.net/a/b/c",citations.get(1).path("url").asText());
+        assertEquals("Beta ownerKey=[redacted]",citations.get(1).path("title").asText());
+        byte[] original=json(captured);
+        var zip=export.download(alice,captured.get("exportId").toString(),"zip");
+        Map<String,byte[]> files=new HashMap<>();
+        try (var stream=new ZipInputStream(new ByteArrayInputStream(zip.getBody()),StandardCharsets.UTF_8)) {
+            java.util.zip.ZipEntry entry; while((entry=stream.getNextEntry())!=null) files.put(entry.getName(),stream.readAllBytes());
+        }
+        assertArrayEquals(original,files.get("context.json"));
+    }
+
+    @Test void evidenceWithoutPublicCitationsDeclaresNotRetainedAndKeepsSourceFields() throws Exception {
+        message(1,1,"assistant","answer one");message(2,1,"system",pointer("snap_none",1));
+        message(3,1,"assistant","answer two");
+        message(4,1,"system",pointer("snap_rejected",3,List.of(
+            new RagEvidenceMetadata("W1","WEB","Userinfo url","https://user:pw@example.org/x",null,null,null,1,null,null),
+            new RagEvidenceMetadata("W5","WEB","Session query","https://example.org/x?session=abc",null,null,null,5,null,null),
+            new RagEvidenceMetadata("V2","VECTOR","Vector doc","https://example.org/v",null,null,null,2,null,null))));
+        var captured=capture("1");
+        var turns=context(captured).path("sessions").get(0).path("turns");
+        for(int i=0;i<2;i++){
+            var evidence=turns.get(i).path("evidence");
+            assertEquals("partial",evidence.path("status").asText());
+            assertEquals("saved_answer_sources_only_raw_retrieval_not_retained",evidence.path("reason").asText());
+            assertEquals("assistant_body",evidence.path("storageScope").asText());
+            assertFalse(evidence.path("historyComplete").asBoolean());
+            assertEquals(0,evidence.path("citations").size());
+            assertEquals("evidence_not_retained",evidence.path("citationReason").asText());
+        }
+        String body=new String(json(captured),StandardCharsets.UTF_8);
+        assertFalse(body.contains("user:pw"));assertFalse(body.contains("example.org/x?session"));
     }
 
     @Test void foreignSessionRingAndSameRequestHashEventsDoNotLeak() throws Exception {
@@ -416,6 +470,11 @@ class ChatConversationExportContractTest {
     }
     static String pointer(String snapshot,long assistant) {
         String fields="storageMode=durable_fallback\nreason=test\nmethod=POST\npathHash=none\nassistantMessageId="+assistant+"\n";
+        return "?TRACESNAP?"+snapshot+"|v3|"+Base64.getUrlEncoder().withoutPadding().encodeToString(fields.getBytes(StandardCharsets.UTF_8));
+    }
+    static String pointer(String snapshot,long assistant,List<RagEvidenceMetadata> evidence)throws Exception{
+        String fields="storageMode=durable_fallback\nreason=test\nmethod=POST\npathHash=none\nassistantMessageId="+assistant
+                +"\npublicEvidence="+Base64.getUrlEncoder().withoutPadding().encodeToString(new ObjectMapper().writeValueAsBytes(evidence))+"\n";
         return "?TRACESNAP?"+snapshot+"|v3|"+Base64.getUrlEncoder().withoutPadding().encodeToString(fields.getBytes(StandardCharsets.UTF_8));
     }
     static String sha(String text)throws Exception{return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8)));}

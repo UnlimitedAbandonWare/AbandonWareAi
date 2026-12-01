@@ -55,7 +55,7 @@ test('transcript keeps rolling while a hint expires and while the same hint repe
  assert.equal(f.receiver.state.conversation,'전사 2');assert.equal(f.receiver.state.hint,'');
  f.receiver.dispose();
 });
-test('transcript owns its configured TTL from first show; identical captions never extend it and expired text stays hidden',async()=>{
+test('transcript keeps its hold deadline from first show; identical captions never extend it and expiry never hides it',async()=>{
  const f=lensFixture();
  const A={conversation:'전사 내용',hint:'',display:{transcriptTtlMs:7000}};
  f.set(A);await f.poll();
@@ -63,10 +63,10 @@ test('transcript owns its configured TTL from first show; identical captions nev
  assert.equal(f.receiver.state.conversationExpiresAt,8000,'transcript hold anchors at first show + 7 s');
  for(let i=0;i<10;i++){await f.poll();assert.equal(f.receiver.state.conversationExpiresAt,8000,'identical re-polls never extend the transcript');}
  f.advance(7000);[...f.timers.values()].find(t=>t.ms===7000).fn();
- assert.equal(f.receiver.state.conversation,'','transcript expires on its own clock');
- for(let i=0;i<3;i++){f.set(A);await f.poll();assert.equal(f.receiver.state.conversation,'','expired caption stays hidden while identical');}
+ assert.equal(f.receiver.state.conversation,'전사 내용','transcript stays kept past its hold deadline');
+ for(let i=0;i<3;i++){f.set(A);await f.poll();assert.equal(f.receiver.state.conversation,'전사 내용','identical caption during silence keeps the same text');}
  f.set({conversation:'다음 전사',hint:'',display:{transcriptTtlMs:7000}});await f.poll();
- assert.equal(f.receiver.state.conversation,'다음 전사','new content re-anchors the clock');
+ assert.equal(f.receiver.state.conversation,'다음 전사','a different caption replaces the kept transcript');
  assert.equal(f.receiver.state.conversationExpiresAt,15000);
  f.receiver.dispose();
 });
@@ -75,7 +75,7 @@ test('server conversationExpiresAt caps the configured transcript hold',async()=
  f.set({conversation:'짧은 전사',hint:'',display:{transcriptTtlMs:90000},conversationExpiresAt:6000});await f.poll();
  assert.equal(f.receiver.state.conversationExpiresAt,6000,'server cap wins over a 90 s setting');
  f.advance(5000);[...f.timers.values()].find(t=>t.ms===5000).fn();
- assert.equal(f.receiver.state.conversation,'');
+ assert.equal(f.receiver.state.conversation,'짧은 전사','an elapsed server cap never hides the transcript');
  f.receiver.dispose();
 });
 test('normDisplay clamps transport values into the 1-100 s window and keeps auto-page 0 as off',()=>{
@@ -153,4 +153,40 @@ test('fitCaption keeps a fitting tail even when no sentence boundary exists',()=
  const out=fitCaption(el,'가'.repeat(120),13);
  assert.ok(el.scrollHeight<=el.clientHeight+0.75,'long unbroken token still fits');
  assert.ok(out.endsWith('가'));
+});
+
+
+test('continued partial text refreshes the transcript timer; duplicate polls do not and silence never hides the transcript',async()=>{
+ const diagnostics=[],f=lensFixture({diagnostic:(event,data)=>diagnostics.push({event,...data})});
+ const focus={active:true,phase:'LISTENING',activationId:'synthetic-focus',stateVersion:3};
+ const first={conversation:'partial one',hint:'',focus,conversationExpiresAt:8000,display:{transcriptTtlMs:7000}};
+ f.set(first);await f.poll();assert.equal(f.receiver.state.conversationExpiresAt,8000);
+ const retired=[...f.timers.values()].find(t=>t.ms===7000);
+ f.advance(6000);f.set({...first,conversation:'partial one continued',conversationExpiresAt:14000});await f.poll();
+ assert.equal(f.receiver.state.conversation,'partial one continued');
+ assert.equal(f.receiver.state.conversationExpiresAt,14000,'new speech at 7000 gets the selected 7 seconds');
+ assert.ok(![...f.timers.values()].includes(retired),'old expiry was cancelled');
+ f.advance(1000);retired.fn();assert.equal(f.receiver.state.conversation,'partial one continued','late retired timer cannot erase new speech');
+ await f.poll();assert.equal(f.receiver.state.conversationExpiresAt,14000,'same server snapshot does not restart silence time');
+ const current=[...f.timers.values()].find(t=>t.ms===7000);
+ f.advance(5999);current.fn();assert.equal(f.receiver.state.conversation,'partial one continued','still visible at deadline minus 1ms');
+ const reads=f.calls.length;f.advance(1);current.fn();
+ assert.equal(f.receiver.state.conversation,'partial one continued');assert.equal(f.receiver.state.conversationExpiresAt,14000);
+ assert.equal(f.receiver.state.focus,focus,'elapsed hold preserves the current Focus snapshot');
+ assert.equal(f.receiver.state.connection,'CONNECTED');assert.equal(f.calls.length,reads,'elapsed hold sends no stop, reset or memory request');
+ assert.equal(diagnostics.filter(row=>row.event==='transcript_hold_elapsed').at(-1).heldMs,7000);
+ await f.poll();assert.equal(f.receiver.state.conversation,'partial one continued','stale repeated snapshot keeps the kept transcript');
+ assert.ok(f.calls.every(call=>call.url==='/api/assist/display/lens/text'));
+ f.set({...first,conversation:'next speech',conversationExpiresAt:21000});await f.poll();
+ assert.equal(f.receiver.state.conversation,'next speech','next accepted speech appears in the same poll');
+ assert.equal(f.receiver.state.conversationExpiresAt,21000);f.receiver.dispose();
+});
+
+test('a new server utterance expiry re-displays the same spoken words after silence',async()=>{
+ const f=lensFixture();const value={conversation:'same words',hint:'',conversationExpiresAt:8000,display:{transcriptTtlMs:7000}};
+ f.set(value);await f.poll();f.advance(7000);[...f.timers.values()].find(t=>t.ms===7000).fn();
+ assert.equal(f.receiver.state.conversation,'same words','transcript stays kept after the hold elapses');
+ f.advance(1000);f.set({...value,conversationExpiresAt:16000});await f.poll();
+ assert.equal(f.receiver.state.conversation,'same words');assert.equal(f.receiver.state.conversationExpiresAt,16000);
+ f.receiver.dispose();
 });

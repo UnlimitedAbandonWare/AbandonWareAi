@@ -1,3 +1,9 @@
+---
+name: demo1-devin-local-pin
+description: "Use when a Devin session opens on Devin Cloud instead of Devin Local, or the pin needs healing · 로컬 고정"
+# Use when a Devin session opens on Devin Cloud instead of Devin Local, or the pin needs healing.
+---
+
 # demo1-devin-local-pin
 
 Use when a new Devin session opened from this checkout lands on Devin Cloud

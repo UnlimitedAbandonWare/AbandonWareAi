@@ -21,8 +21,8 @@ class RagEvidenceFailSoftBreadcrumbTest {
         String evidence = read("main/java/com/example/lms/service/rag/RagEvidenceAttributionService.java");
 
         assertStage(planner, "LogicRagPlanner", "plan");
-        assertStage(classifier, "ModelBasedQueryComplexityClassifier", "classify.predict");
-        assertStage(classifier, "ModelBasedQueryComplexityClassifier", "translator.processInput");
+        assertTrue(classifier.contains("reason=inference_not_implemented"),
+                () -> "missing ModelBasedQueryComplexityClassifier disabled reason");
         assertInvalidNumberStage(numbers, "SelfAskNumbers", "parseDouble");
         assertInvalidNumberStage(numbers, "SelfAskNumbers", "parseLong");
         assertStage(evidence, "RagEvidenceAttributionService", "promotion.gate");

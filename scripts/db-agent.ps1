@@ -48,7 +48,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('LockProbe', 'VerifyAdmin', 'UpsertAdmin', 'Query', 'TableExists', 'Count')]
+    [ValidateSet('LockProbe', 'VerifyAdmin', 'UpsertAdmin', 'Query', 'TableExists', 'Count', 'Preset')]
     [string]$Action,
 
     [ValidatePattern('^[A-Za-z0-9_.\-]{1,50}$')]
@@ -72,11 +72,21 @@ param(
     [string]$Sql,          # arbitrary read-only SELECT (denylist enforced)
     [string]$Table,        # table for Query/Count/TableExists
     [int]$MaxRows = 50,    # emitted-row cap for Query (hard cap 500)
-    [switch]$WhatIf        # UpsertAdmin -> --dry-run (plan only, no mutation)
+    [switch]$WhatIf,       # UpsertAdmin -> --dry-run (plan only, no mutation)
+
+    # Preset lane inputs (db_agent.py preset: SELECT-only summaries)
+    [ValidateSet('nova-focus', 'lens-settings', 'counts')]
+    [string]$Preset,       # preset name for -Action Preset
+    [switch]$IncludeTest,  # include test-* channels (excluded by default)
+    [string]$Out,          # also write the payload to this UTF-8 file
+    [switch]$Ascii,        # escape non-ASCII on stdout (cp949-safe)
+    [switch]$NoSave        # skip the default var/db-agent/runs record
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+# db_agent.py emits UTF-8 JSON (Korean values); decode stdout correctly.
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $script:RagRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 . (Join-Path $PSScriptRoot 'db\h2-common.ps1')
 
@@ -240,5 +250,18 @@ switch ($Action) {
         Out-AwxAgentResult -ActionName 'Query' `
             -Run (Invoke-DbAgent @('query', '--sql', $select, '--max-rows',
                                    ([string]([Math]::Min([Math]::Max(1, $MaxRows), 500)))))
+    }
+
+    'Preset' {
+        if ([string]::IsNullOrWhiteSpace($Preset)) {
+            Write-AwxResultAndExit @{ ok = $false; action = 'Preset'; stage = 'args';
+                reason = 'pass -Preset nova-focus|lens-settings|counts' } 2
+        }
+        $argvList = @('preset', $Preset)
+        if ($IncludeTest) { $argvList += '--include-test' }
+        if (-not [string]::IsNullOrWhiteSpace($Out)) { $argvList += @('--out', $Out) }
+        if ($Ascii) { $argvList += '--ascii' }
+        if ($NoSave) { $argvList += '--no-save' }
+        Out-AwxAgentResult -ActionName 'Preset' -Run (Invoke-DbAgent $argvList)
     }
 }

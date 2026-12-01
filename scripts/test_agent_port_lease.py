@@ -81,6 +81,26 @@ class AgentPortLeaseTest(unittest.TestCase):
 
         self.rt.kill_process = tracking
 
+    @unittest.skipUnless(os.name == "nt", "Windows process handles")
+    def test_windows_identity_excludes_exited_process_with_retained_handle(self):
+        for exit_code in (0, 259):
+            with self.subTest(exit_code=exit_code), subprocess.Popen(
+                [sys.executable, "-c", "raise SystemExit(%d)" % exit_code],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            ) as child:
+                self.assertEqual(child.wait(timeout=10), exit_code)
+                # Popen still holds the handle; creation time alone is not liveness.
+                self.assertIsNone(self.rt.process_identity(child.pid))
+
+    @unittest.skipUnless(os.name == "nt", "Windows process handles")
+    def test_windows_identity_accepts_running_process(self):
+        child = self.sleeper()
+        identity = self.rt.process_identity(child.pid)
+        self.assertIsNotNone(identity)
+        self.assertEqual(identity["pid"], child.pid)
+        self.assertGreater(identity["createTime"], 0)
+
     def server(self, code):
         return [sys.executable, "-u", "-c", code]
 

@@ -1,0 +1,79 @@
+{
+  "runId": "56a2aab7-bb71-4e92-8619-80109617f8b3",
+  "scope": "verification",
+  "startedAt": "2026-10-15T02:29:56.319513+00:00",
+  "status": "failed",
+  "executable": "node",
+  "argumentCount": 2,
+  "cwd": "C:\\AbandonWare\\demo-1\\demo-1\\src",
+  "commandArgv": [
+    "node",
+    "tools/nova-input-mount-audit-20261015/mount-audit.cjs",
+    "--assert-fixed"
+  ],
+  "commandSha256": "0247b5c52d37e220b5d475699f060912686540bf4c08880925b30605539e22d9",
+  "sourceIdentity": [
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\main\\resources\\static\\assets\\display",
+      "kind": "dir",
+      "fileCount": 36,
+      "bounded": false,
+      "manifestSha256": "9e8ddf739d271883f17c40eacfdcb87c29555e11606295fa772a9dd1fcc7a157"
+    },
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\tools\\nova-input-mount-audit-20261015\\mount-audit.cjs",
+      "kind": "file",
+      "sha256": "e02c30c926f6b613c337eaa9ecaa1c6254bde74e5427e5b21f309a025b1bf410",
+      "bytes": 18330
+    }
+  ],
+  "expectedSuites": [],
+  "exitCode": 1,
+  "verificationExitCode": 1,
+  "resultFiles": [],
+  "failures": [],
+  "log": "command.log",
+  "ownerRun": {
+    "runId": "56a2aab7-bb71-4e92-8619-80109617f8b3",
+    "tool": "run_verified_command",
+    "recorderPid": 47540,
+    "parentPid": 16800,
+    "agentHost": null,
+    "cwd": "C:\\AbandonWare\\demo-1\\demo-1\\src",
+    "commandId": null,
+    "contractPath": null,
+    "stageId": null,
+    "phase": null,
+    "startedAt": "2026-10-15T02:29:56.319513+00:00",
+    "declared": {
+      "sources": [
+        "main/resources/static/assets/display",
+        "tools/nova-input-mount-audit-20261015/mount-audit.cjs"
+      ],
+      "suites": [],
+      "expectedArtifacts": [
+        "run.json",
+        "command.log"
+      ]
+    }
+  },
+  "pid": 56644,
+  "endedAt": "2026-10-15T02:29:56.560777+00:00",
+  "elapsedMs": 209,
+  "totals": {
+    "tests": 0,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0
+  },
+  "servedReceipt": {
+    "servedFromRunId": "56a2aab7-bb71-4e92-8619-80109617f8b3",
+    "servedAt": "2026-10-15T02:29:56.560777+00:00",
+    "statusAtServe": "failed",
+    "phaseOutcomeAtServe": null,
+    "artifactSha256": {
+      "command.log": "48e6ad17b76a0db7e1cf7f46fb12ec005aa68ed0a9164621a70e874a28c514f6"
+    },
+    "servedSha256": "0304389c2261c187a6de1dd1533bd138a1b6e1b29b6c9c30f4b95c8199b78882"
+  }
+}

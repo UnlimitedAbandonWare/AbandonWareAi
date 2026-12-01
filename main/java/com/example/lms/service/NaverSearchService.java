@@ -349,7 +349,7 @@ public class NaverSearchService implements WebSearchProvider {
                 });
             } catch (RuntimeException unavailableTraceSink) {
                 // An immutable/closed observation sink must never replace the provider outcome.
-            }
+            System.getLogger(NaverSearchService.class.getName()).log(System.Logger.Level.DEBUG,"naver filter-runs trace append failed; provider outcome unchanged",unavailableTraceSink);}
         }
     }
 
@@ -1401,14 +1401,21 @@ public class NaverSearchService implements WebSearchProvider {
         if (override != null) {
             try {
                 long ms = override.toMillis();
-                if (ms > 0L) allowedMs = ms;
+                allowedMs = Math.min(allowedMs, Math.max(0L, ms));
             } catch (Throwable ignore) {
+                allowedMs = 0L;
                 NaverTraceSuppressions.traceSuppressed("syncBlockTimeout.override", ignore);
             }
         }
+        // Recheck the original root and current child; queued overrides may be stale.
+        long reserveMs = Math.max(0L, Math.min(5_000L, TraceStore.getLong("web.answerReserveMs")));
         TimeBudget budget = TimeBudgetContext.get();
         if (budget != null) allowedMs = budget.capWaitMillis(allowedMs);
-        allowedMs = Math.min(allowedMs, com.example.lms.trace.TraceContext.current().remainingMillis());
+        allowedMs = Math.min(allowedMs,
+                com.example.lms.trace.TraceContext.current().remainingMillis());
+        TimeBudget root = com.example.lms.service.chat.ChatRunExecutionContext.requestDeadline();
+        if (root != null) allowedMs = Math.max(0L,
+                Math.min(allowedMs, root.remainingMillis() - reserveMs));
         return Duration.ofMillis(allowedMs);
     }
 
@@ -3950,7 +3957,7 @@ public class NaverSearchService implements WebSearchProvider {
             TraceStore.put("web.naver.provider", useApiHub() ? "apihub" : "openapi");
         } catch (RuntimeException unavailableTraceSink) {
             // Provider admission must not depend on a mutable diagnostic context.
-        }
+        System.getLogger(NaverSearchService.class.getName()).log(System.Logger.Level.DEBUG,"naver provider trace write failed; provider admission unchanged",unavailableTraceSink);}
         boolean ok = validSearchProvider() && validSearchEndpoint() && (useApiHub() ? hasApiHubPair()
                 : naverKeys != null && !naverKeys.isEmpty()
                 && naverKeys.stream().anyMatch(k -> !ConfigValueGuards.isMissing(k.id())

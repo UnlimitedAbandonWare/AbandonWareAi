@@ -77,24 +77,14 @@ public class EvidenceGate {
             boolean isFollowUp,
             QueryDomain domain
     ) {
-        boolean base = hasSufficientCoverage(question, ragLines, memoryLines, kbLines, isFollowUp);
-        int evidenceCount = safeSize(ragLines) + safeSize(memoryLines) + safeSize(kbLines);
-
-        // 게임/서브컬처: 증거 2개 이상이면 무조건 통과
-        if (evidenceCount >= 2 &&
-                (domain == QueryDomain.GAME || domain == QueryDomain.SUBCULTURE)) {
-            return true;
-        }
-
-        // 학습/일반: 증거 3개 이상이면 base가 막아도 구제 (단, SENSITIVE는 제외)
-        if (!base && evidenceCount >= 3 &&
-                (domain == QueryDomain.STUDY || domain == QueryDomain.GENERAL)) {
-            return true;
-        }
-
-        return base;
+        // Domain alone cannot establish that a source supports the question.
+        return hasSufficientCoverage(question, ragLines, memoryLines, kbLines, isFollowUp);
     }
 
+/**
+ * Lexical retrieval eligibility, not verified answer support.
+ * Callers must retain the existing structured fact/claim verification stages.
+ */
 public boolean hasSufficientCoverage(String question,
                                      List<String> ragLines,
                                      List<String> memoryLines,
@@ -110,7 +100,8 @@ public boolean hasSufficientCoverage(String question,
     double ragCoverage = calculateCoverage(questionTokens, ragLines);
     double memoryCoverage = calculateCoverage(questionTokens, normalizeMemoryLines(memoryLines)) * memoryWeight;
     double kbCoverage = calculateCoverage(questionTokens, kbLines) * kbWeight;
-    double combinedCoverage = 1.0 - (1.0 - ragCoverage) * (1.0 - memoryCoverage) * (1.0 - kbCoverage);
+    // Do not treat repeated or split fragments across channels as independent support.
+    double combinedCoverage = Math.max(ragCoverage, Math.max(memoryCoverage, kbCoverage));
     int ragCount = safeSize(ragLines);
     int memCount = safeSize(memoryLines);
     int kbCount = safeSize(kbLines);
@@ -138,23 +129,7 @@ public boolean hasSufficientCoverage(String question,
     }
     // 3) PROFILE_MEMORY(기억저장 잼미니) → threshold 적용하되 soft-pass 관대하게
     double threshold = isFollowUp ? followupThreshold : defaultThreshold;
-    boolean ok = combinedCoverage >= threshold;
-    // Smart Pass: 점수 낮아도 증거 2개 이상이면 구제
-    if (!ok && totalEvidence >= 2 && combinedCoverage > 0.01) {
-        ok = true;
-        log.info("[EVIDENCE_GATE] Smart Pass: score={} evidences={}", combinedCoverage, totalEvidence);
-    }
-    // Force Pass: 웹 증거 4개 이상이면 무조건 통과
-    if (!ok && ragCount >= 4) {
-        ok = true;
-        log.info("[EVIDENCE_GATE] Force Pass: ragCount={}", ragCount);
-    }
-    // Ultra Pass: 증거 1개라도 + coverage > 0 이면 통과
-    if (!ok && combinedCoverage > 0.0) {
-        ok = true;
-        log.info("[EVIDENCE_GATE] Ultra Pass: coverage={} evidences={}", combinedCoverage, totalEvidence);
-    }
-    return ok;
+    return combinedCoverage > 0.0 && combinedCoverage >= threshold;
 }
 
 
@@ -312,41 +287,38 @@ private double calculateCoverage(String[] questionTokens, List<String> evidenceL
         return 0.0;
     }
 
-    int hits = 0;
-
-    for (String qToken : questionTokens) {
-        if (qToken == null || qToken.length() < 2) {
+    // A line is the smallest source span available in this List<String> contract.
+    // Require question anchors to co-occur there instead of pooling unrelated lines.
+    int requiredHits = Math.min(2, questionTokens.length);
+    int bestHits = 0;
+    for (String line : evidenceLines) {
+        if (line == null || line.isBlank()) {
             continue;
         }
-        boolean matched = false;
-        for (String line : evidenceLines) {
-            if (line == null || line.isEmpty()) {
-                continue;
-            }
-
-            String lowerLine = line.toLowerCase(Locale.ROOT);
-            if (lowerLine.contains(qToken)) {
-                matched = true;
-                break;
-            }
-
-            String[] docTokens = tokenize(line);
-            for (String docToken : docTokens) {
-                if (tokenMatch(qToken, docToken)) {
-                    matched = true;
-                    break;
+        // A locator identifies a source; its path/query is not source content.
+        String content = line.replaceAll("(?i)https?://\\S+", " ");
+        String lowerLine = content.toLowerCase(Locale.ROOT);
+        String[] docTokens = tokenize(content);
+        int hits = 0;
+        for (String qToken : questionTokens) {
+            boolean matched = lowerLine.contains(qToken);
+            if (!matched) {
+                for (String docToken : docTokens) {
+                    if (tokenMatch(qToken, docToken)) {
+                        matched = true;
+                        break;
+                    }
                 }
             }
             if (matched) {
-                break;
+                hits++;
             }
         }
-        if (matched) {
-            hits++;
+        if (hits >= requiredHits) {
+            bestHits = Math.max(bestHits, hits);
         }
     }
-
-    return (double) hits / questionTokens.length;
+    return (double) bestHits / questionTokens.length;
 }
 
     /**

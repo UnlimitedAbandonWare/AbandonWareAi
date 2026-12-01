@@ -1,6 +1,7 @@
 ---
 name: demo1-devin-task-fit
-description: "붙여 넣은 데빈 지시서를 SWE-2에 맞는지 나눠, 잘 맞으면 진행하고 애매한 설계는 넘길 문장만 남길 때. 보고서 회신 루프나 멀티 seam 실행 순서에는 쓰지 않음."
+redirect: demo1-devin-directive-loop
+description: "Redirect alias → demo1-devin-directive-loop — 데빈 지시서 분류·회신 루프."
 ---
 
 # Devin SWE-2 task fit

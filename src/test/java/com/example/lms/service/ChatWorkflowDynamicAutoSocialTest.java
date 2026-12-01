@@ -290,7 +290,7 @@ class ChatWorkflowDynamicAutoSocialTest {
         org.mockito.Mockito.when(brave.searchWithMeta(anyString(), org.mockito.ArgumentMatchers.anyInt())).thenAnswer(call -> {
             braveCalls.incrementAndGet(); return com.example.lms.service.web.BraveSearchResult.ok(List.of(), 1);
         });
-        org.mockito.Mockito.when(naver.searchWithTraceSync(anyString(), org.mockito.ArgumentMatchers.anyInt())).thenAnswer(call -> {
+        org.mockito.Mockito.when(naver.searchWithTraceSync(anyString(), org.mockito.ArgumentMatchers.anyInt(), org.mockito.ArgumentMatchers.any(java.time.Duration.class))).thenAnswer(call -> {
             naverCalls.incrementAndGet(); var trace = new NaverSearchService.SearchTrace();
             trace.outcomeClass = current.get()==5 ? "NONE" : "TRUE_ZERO";
             return new NaverSearchService.SearchResult(current.get()==5 ? List.of("fixture-A", "fixture-B") : List.of(), trace);

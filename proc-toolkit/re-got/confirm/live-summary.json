@@ -1,0 +1,29 @@
+{
+  "command": [
+    "C:\\Users\\nninn\\AppData\\Local\\hermes\\hermes-agent\\venv\\Scripts\\python.exe",
+    "-B",
+    "proc-toolkit/re-got/loop/re_got.py",
+    "--live",
+    "--run",
+    "confirm-live",
+    "--out",
+    "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\confirm\\confirm-live-xu1vm0w8"
+  ],
+  "execute": false,
+  "guard_check_exit": 0,
+  "process_exit": 4,
+  "run_json_exit": 4,
+  "verdict": "ABANDON",
+  "primary_class": "permission",
+  "output": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\confirm\\confirm-live-xu1vm0w8",
+  "probe_classes": {
+    "portscan": null,
+    "deadpid": "timeout",
+    "restartloop": "timeout",
+    "reportstate": "permission",
+    "logfail": null,
+    "load": "timeout"
+  },
+  "diagnostics": [],
+  "excluded_dispatch_state_read": true
+}

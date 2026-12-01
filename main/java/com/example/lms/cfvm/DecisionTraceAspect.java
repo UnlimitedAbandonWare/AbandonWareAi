@@ -145,7 +145,7 @@ public class DecisionTraceAspect {
 
     private void captureFinalDecision(ChatResult result) {
         List<Map<String, Object>> capturedLineage = captureLineage();
-        String requestIdHash = safeHash(TraceStore.get("requestId"));
+        String requestIdHash = decisionRequestIdHash(capturedLineage, TraceStore.get("requestId"));
         Set<String> optionsHashes = new LinkedHashSet<>();
         for (Map<String, Object> row : capturedLineage) {
             String optionsHash = text(row.get("optionsHash"));
@@ -206,6 +206,16 @@ public class DecisionTraceAspect {
         TraceStore.put(RECONSTRUCTION_PREFIX + "relationRowCount", relations.size());
         TraceStore.put(RECONSTRUCTION_PREFIX + "lineageRowCount", lineage.size());
         TraceStore.put(RECONSTRUCTION_PREFIX + "finalResponseRowCount", 0L);
+    }
+
+    static String decisionRequestIdHash(List<Map<String, Object>> capturedLineage, Object traceRequestId) {
+        for (Map<String, Object> row : capturedLineage) {
+            String value = text(row.get("requestIdHash"));
+            if (!value.isBlank()) {
+                return value;
+            }
+        }
+        return safeHash(traceRequestId);
     }
 
     private void capturePersistedFinalResponse(String content) {

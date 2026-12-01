@@ -12,7 +12,7 @@ function controlsFixture({fetchImpl,jev}={}){
   answerSelection:{mode:'FIXED',modelId:'fixture-primary',routing:{executionTarget:'API_ONLY',fallbackAllowed:true,allowedFallbackIds:['fixture-backup']}},
   recentContext:{enabled:true,maxAgeSeconds:90,maxUtterances:7,tokenBudget:1000}};
  const host={NovaFocus:{receiptSender:()=>()=>{},createProjection:()=>({update(){},visibility(){},dispose(){},isActive:()=>false})},
-  async fetch(url){gets.push(url);if(fetchImpl)return fetchImpl(url);return{ok:true,json:async()=>[{id:'fixture-primary',provider:'fixture',selectable:true},{id:'fixture-backup',provider:'fixture',selectable:true},{id:'a'.repeat(129)+'+variant',provider:'fixture',selectable:true},{id:'disabled-fixture',provider:'fixture',selectable:false}]};}};
+  async fetch(url){gets.push(url);if(fetchImpl)return fetchImpl(url);return{ok:true,json:async()=>[{id:'fixture-primary',provider:'fixture',modelId:'fixture-primary-m',selectable:true},{id:'fixture-backup',provider:'fixture',modelId:'fixture-backup-m',selectable:true},{id:'a'.repeat(129)+'+variant',provider:'fixture',modelId:'variant-m',selectable:true},{id:'disabled-fixture',provider:'fixture',modelId:'disabled-m',selectable:false}]};}};
  const client={async focusRequest(route,body){calls.push({route,body});if(route==='settings')settings=body.settings;return{settingsVersion:3,cacheScope:'a'.repeat(64),settings,jev};}};
  const document={getElementById:$,createElement:node,addEventListener(){},removeEventListener(){}};
  const controls=mount({host,document,client});controls.update({assistId:'synthetic',epoch:1,focusProducer:true,ready:true,connection:'READY'});
@@ -81,7 +81,7 @@ test('Jev reason status uses its own table and never the camera permission text'
 
 test('catalog reload fences an earlier delayed response and preserves current selection',async()=>{
  const pending=[],f=controlsFixture({fetchImpl:()=>new Promise(resolve=>pending.push(resolve))});
- const response=id=>({ok:true,json:async()=>[{id,provider:'fixture',selectable:true}]});
+ const response=id=>({ok:true,json:async()=>[{id,provider:'fixture',modelId:id,selectable:true}]});
  try{await flush();assert.equal(pending.length,1);
   await f.$('nf-reload').onclick();await flush();assert.equal(pending.length,2);
   pending[1](response('fresh-fixture'));await flush();

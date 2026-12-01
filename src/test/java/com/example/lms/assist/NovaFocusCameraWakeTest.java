@@ -30,7 +30,7 @@ class NovaFocusCameraWakeTest {
     @Test void previewRetainsItsWakeWordUntilActivationEnds() throws Exception {
         for(boolean camera:new boolean[]{false,true}){
             var s=state(false);String wake=camera?"데빈":"노바";
-            s.input(new ConversateQuestionPolicy.Utterance("a","a",0,false,wake+" 질문"),0);
+            if(camera){assertFalse(s.input(new ConversateQuestionPolicy.Utterance("a","a",0,false,wake+" 질문"),0));s.input(new ConversateQuestionPolicy.Utterance("a","a",0,true,wake+" 질문"),0);}else s.input(new ConversateQuestionPolicy.Utterance("a","a",0,false,wake+" 질문"),0);
             var activation=s.view(0).activationId();
             var tree=NovaFocusModelSelectionTest.JSON.valueToTree(settings(false,"FOLD_REAR",true));
             ((com.fasterxml.jackson.databind.node.ObjectNode)tree).put(camera?"cameraWakeWord":"wakeWord","사진봇");
@@ -68,8 +68,8 @@ class NovaFocusCameraWakeTest {
         s.input(u("a","데빈 질문"),0);assertNull(s.tick(1200));
         var cmd=s.pendingCommand(1200,1);assertNotNull(cmd);assertEquals("FOLD_REAR",cmd.source());
     }
-    // c) 데빈 활성화의 후속 질문 → 촬영 0
-    @Test void followupInCameraActivationDoesNotRecapture(){
+    // c) 데빈 세션의 후속 질문도 새 프레임 1장 — 재호출 불필요
+    @Test void followupInCameraActivationCapturesFreshFrameWithoutAnotherWake(){
         var s=state(false);s.input(u("a","데빈 첫 질문"),0);s.tick(1200);
         var cmd=s.pendingCommand(1200,1);
         s.claimSnapshot(cmd.requestId(),cmd.captureId(),1250);
@@ -78,13 +78,13 @@ class NovaFocusCameraWakeTest {
         s.accepted(first,"t1");s.answer(first,"t1","답변","tk",1400);
         s.receipt("server",first.activationId(),"t1",1,"tk","first_visible",1500);
         s.receipt("server",first.activationId(),"t1",1,"tk","presentation_done",1600);
-        // 같은 활성화의 후속 질문은 답변 유지시간(tailHold)이 끝난 뒤 사진 없이 발행된다.
+        // 같은 활성화의 후속 질문은 새 request/capture를 거쳐 최신 사진으로 발행된다.
         s.input(u("b","두 번째 질문"),1700);
         assertNull(s.tick(2899));assertNull(s.tick(2900,false));
-        var second=s.tick(2900,true);assertNotNull(second);assertNull(second.imageBase64());
+        assertNull(s.tick(2900,true));var next=s.pendingCommand(2900,1);assertNotNull(next);assertNotEquals(cmd.captureId(),next.captureId());assertNotEquals(cmd.requestId(),next.requestId());assertEquals(NovaFocusState.CLAIM_GRANTED,s.claimSnapshot(next.requestId(),next.captureId(),2910));assertEquals(NovaFocusState.SNAPSHOT_ACCEPTED,s.acceptSnapshot(next.requestId(),next.captureId(),"REVG","image/jpeg",2920));var second=s.tick(2920);assertNotNull(second);assertEquals("REVG",second.imageBase64());
         assertNull(s.tick(6600));assertTrue(s.accepts(second));
-        assertEquals(1L,((Number)s.diagnostics().get("captureAttempts")).longValue());
-        assertNull(s.pendingCommand(6600,1));assertEquals("none",s.diagnostics().get("snapshot.trigger"));
+        assertEquals(2L,((Number)s.diagnostics().get("captureAttempts")).longValue());
+        assertNull(s.pendingCommand(6600,1));assertEquals("camera_wake",s.diagnostics().get("snapshot.trigger"));
     }
     // d) cameraAllowed=false + 데빈 → 촬영 0, 정상 답변
     @Test void cameraDeniedSuppressesCameraWake(){
@@ -111,7 +111,7 @@ class NovaFocusCameraWakeTest {
         var s=state(false);assertFalse(s.input(u("a","어제 데빈한테 물어봤어"),0));
         assertFalse(s.active());assertEquals("ARMED",s.view(0).phase());
         // 단독 토큰으로 문장 중간에 오면 호출어로 인정되고 뒤 텍스트가 질문이다.
-        var s2=state(false);assertTrue(s2.input(u("a","어제 데빈 물어봤어"),0));
+        var mention=state(false);assertFalse(mention.input(u("mention","어제 데빈 물어봤어"),0));assertNull(mention.pendingCommand(20000,1));var s2=state(false);assertTrue(s2.input(u("a","어제. 데빈 물어봤어"),0));
         assertEquals("CAMERA",s2.diagnostics().get("wakeKind"));
         assertEquals("물어봤어",s2.view(0).draftText());
     }
@@ -129,9 +129,9 @@ class NovaFocusCameraWakeTest {
         assertThrows(IllegalArgumentException.class,()->new NovaFocusSettings(
             true,d.wakeWord(),1200,20000,8000,d.presentation(),false,false,null,"x".repeat(17)));
     }
-    // h) 자동 ON + 노바 → 기존처럼 1장 (불변)
-    @Test void novaWithAutoOnKeepsExistingSingleCapture(){
-        var s=state(true);s.input(u("a","노바 질문"),0);
+    // h) legacy open + 자동 ON → 기존처럼 1장. 명시적 음성 노바는 CameraModeTest에서 촬영 0을 검증한다.
+    @Test void legacyOpenWithAutoOnKeepsExistingSingleCapture(){
+        var s=state(true);s.open(0,"fold");s.input(u("a","질문"),0);
         assertNull(s.tick(1200));assertEquals("SNAPSHOT",s.view(1200).phase());
         var cmd=s.pendingCommand(1200,1);assertNotNull(cmd);assertEquals("FOLD_REAR",cmd.source());
         assertEquals("auto",s.diagnostics().get("snapshot.trigger"));
@@ -139,7 +139,7 @@ class NovaFocusCameraWakeTest {
     // cameraAllowed=false는 자동 촬영도 눌러야 한다
     @Test void cameraDeniedAlsoSuppressesAutoSnapshot(){
         var s=new NovaFocusState("server",settings(true,"FOLD_REAR",false));
-        s.input(u("a","노바 질문"),0);
+        s.open(0,"fold");s.input(u("a","질문"),0);
         var r=s.tick(1200);assertNotNull(r);assertNull(r.imageBase64());assertNull(s.pendingCommand(1200,1));
         assertEquals("auto",s.diagnostics().get("snapshot.trigger"));
     }

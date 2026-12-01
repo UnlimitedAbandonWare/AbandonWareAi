@@ -2,6 +2,7 @@
 
 package com.example.lms.service.verification;
 
+import ai.abandonware.nova.orch.aop.LlmRouterAspect;
 import ai.abandonware.nova.orch.llm.ExpectedFailureChatModel;
 import com.abandonware.ai.addons.budget.TimeBudget;
 import com.abandonware.ai.addons.budget.TimeBudgetContext;
@@ -10,7 +11,9 @@ import com.example.lms.llm.JudgeCallObservation;
 import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.data.message.UserMessage;
 import com.example.lms.search.TraceStore;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import com.example.lms.service.knowledge.KnowledgeBaseService;
 import com.example.lms.service.scoring.AdaptiveScoringService;
@@ -51,6 +54,18 @@ public class ClaimVerifierService {
     private final KnowledgeBaseService kb;
     private final TemporalConsistencyVerifier temporalVerifier;
 
+    /** Optional API-first lane for the bounded claim-judge aux calls; the local judgeChatModel remains the fallback. */
+    @Autowired(required = false)
+    private LlmRouterAspect llmRouterAspect;
+    @Value("${nova.orch.claim-verify.api-first.enabled:true}")
+    private boolean claimVerifyApiFirstEnabled = true;
+    @Value("${nova.orch.claim-verify.api-first.route:api3}")
+    private String claimVerifyApiRoute = "api3";
+    @Value("${nova.orch.claim-verify.api-first.timeout-ms:2500}")
+    private int claimVerifyApiTimeoutMs = 2500;
+    @Value("${nova.orch.claim-verify.api-first.max-tokens:512}")
+    private int claimVerifyApiMaxTokens = 512;
+
     public ClaimVerifierService(@Qualifier("judgeChatModel") ChatModel chatModel,
             AdaptiveScoringService scoring,
             KnowledgeBaseService kb,
@@ -66,7 +81,13 @@ public class ClaimVerifierService {
             String verifiedAnswer,
             List<String> unsupportedClaims,
             boolean outcomeKnown,
-            boolean acceptedForMemory) {
+            boolean acceptedForMemory,
+            boolean releaseBlocked) {
+
+        public VerificationResult(String verifiedAnswer, List<String> unsupportedClaims,
+                boolean outcomeKnown, boolean acceptedForMemory) {
+            this(verifiedAnswer, unsupportedClaims, outcomeKnown, acceptedForMemory, false);
+        }
 
         public VerificationResult(String verifiedAnswer, List<String> unsupportedClaims) {
             this(verifiedAnswer, unsupportedClaims, false, false);
@@ -93,7 +114,7 @@ public class ClaimVerifierService {
         try {
             ClaimExtraction extraction = extractClaimsDetailed(draftAnswer, model);
             if (!extraction.outcomeKnown()) {
-                return new VerificationResult(draftAnswer, List.of(), false, false);
+                return new VerificationResult(draftAnswer, List.of(), false, false, extraction.releaseBlocked());
             }
             List<String> claims = extraction.claims();
             List<Boolean> verdicts = List.of();
@@ -102,7 +123,8 @@ public class ClaimVerifierService {
             } else {
                 ClaimJudgment judgment = judgeClaimsDetailed(context, claims, model);
                 if (!judgment.outcomeKnown()) {
-                    return new VerificationResult(draftAnswer, List.of(), false, false);
+                    return new VerificationResult(draftAnswer, List.of(), false, false,
+                            !hasCompleteCoverage(draftAnswer, claims));
                 }
                 verdicts = judgment.verdicts();
             }
@@ -111,8 +133,9 @@ public class ClaimVerifierService {
             String filteredAnswer = rebuildAnswer(draftAnswer, claims, verdicts, unsupportedClaims);
 
             String finalAnswer = filteredAnswer.isBlank() ? "정보를 찾을 수 없습니다." : filteredAnswer;
-            boolean temporalOutcomeKnown = !claims.isEmpty();
-            boolean temporalAcceptedForMemory = !claims.isEmpty();
+            boolean temporalOutcomeKnown = hasCompleteCoverage(draftAnswer, claims);
+            boolean temporalAcceptedForMemory = temporalOutcomeKnown
+                    && verdicts.stream().allMatch(Boolean.TRUE::equals);
 
 // --- 시간 정합성 검증 (TemporalConsistencyVerifier) ---
 try {
@@ -144,7 +167,7 @@ try {
             // --- 암묵 피드백(시너지 확신도) 반영 ---
             try {
                 double conf = estimateSynergyConfidence(claims, verdicts);
-                if (conf > 0.0 && kb != null && scoring != null) {
+                if (temporalAcceptedForMemory && conf > 0.0 && kb != null && scoring != null) {
                     String domain = kb.inferDomain(draftAnswer);
                     var ents = kb.findMentionedEntities(domain, draftAnswer);
                     if (ents != null && ents.size() >= 2) {
@@ -166,7 +189,8 @@ try {
                     finalAnswer,
                     unsupportedClaims,
                     temporalOutcomeKnown,
-                    temporalOutcomeKnown && temporalAcceptedForMemory);
+                    temporalOutcomeKnown && temporalAcceptedForMemory,
+                    !claims.isEmpty() && !hasCompleteCoverage(draftAnswer, claims));
         } catch (Exception e) {
             TimedChatModelCaller.rethrowIfCancelledOrTerminal(e);
             log.error("Claim verification failed. errorHash={} errorLength={}",
@@ -178,24 +202,34 @@ try {
 
     private ClaimExtraction extractClaimsDetailed(String draft, String model) {
         // /* ... */ (내용 동일) /* ... */
+        List<String> sentences = sourceSentences(draft);
         String claimExtractionPrompt = """
-          Extract the core factual claims from the ANSWER as a JSON array of strings (max 8).
-          Keep each claim concise and self-contained. Output JSON only.
+          Select up to 8 factual SOURCE SENTENCES by their IDs (S0, S1, ...).
+          Return a JSON array of ID strings, e.g. ["S0", "S2"]. Output JSON only.
+          Select each ID at most once. Do not rewrite, paraphrase, or combine sentences.
+          The original selected sentences will be judged against the context.
 
-          ANSWER:
+          SOURCE SENTENCES:
           %s
-          """.formatted(draft);
+          """.formatted(java.util.stream.IntStream.range(0, sentences.size())
+                  .mapToObj(i -> "S" + i + ": " + sentences.get(i))
+                  .collect(Collectors.joining("\n")));
         // Use the ChatModel to execute the prompt directly.  Temperature and top-p
         // parameters cannot be tuned per call; the ChatModel bean should
         // already be configured with appropriate defaults.
         JudgeCallResult response = callChatModelDetailed(claimExtractionPrompt, "claim_extraction");
         ParsedStringArray parsed = parseJsonArray(response.text());
+        boolean sourceBindingInvalid = false;
+        if (parsed.valid()) {
+            parsed = bindSourceClaims(draft, parsed.values());
+            sourceBindingInvalid = !parsed.valid();
+        }
         if (response.outcomeKnown() && !parsed.valid()) {
             traceJudgeFailSoft("judge_malformed_response");
         }
         response.observation().finish(parsed.valid() ? "judge" : "none", response.outcomeKnown() && parsed.valid(),
                 response.outcomeKnown() && !parsed.valid() ? "judge_malformed_response" : null);
-        return new ClaimExtraction(parsed.values(), response.outcomeKnown() && parsed.valid());
+        return new ClaimExtraction(parsed.values(), response.outcomeKnown() && parsed.valid(), sourceBindingInvalid);
     }
 
     private ClaimJudgment judgeClaimsDetailed(String context, List<String> claims, String model) {
@@ -224,6 +258,48 @@ try {
                 response.outcomeKnown() && parsed.valid());
     }
 
+    private static List<String> sourceSentences(String draft) {
+        return Arrays.stream(SENTENCE_SPLIT.split(draft))
+                .map(String::trim)
+                .filter(sentence -> !sentence.isBlank())
+                .toList();
+    }
+
+    private static ParsedStringArray bindSourceClaims(String draft, List<String> selections) {
+        if (selections.size() > 8) {
+            return new ParsedStringArray(List.of(), false);
+        }
+        List<String> sentences = sourceSentences(draft);
+        List<String> bound = new ArrayList<>();
+        Set<Integer> selected = new HashSet<>();
+        for (String selection : selections) {
+            int index = -1;
+            for (int i = 0; i < sentences.size(); i++) {
+                if (("S" + i).equals(selection)) {
+                    index = i;
+                    break;
+                }
+            }
+            // Keep exact legacy quotations compatible; never guess a paraphrase's span.
+            if (index < 0) {
+                index = sentences.indexOf(selection);
+            }
+            if (index < 0 || !selected.add(index)
+                    || Collections.frequency(sentences, sentences.get(index)) != 1) {
+                return new ParsedStringArray(List.of(), false);
+            }
+            bound.add(sentences.get(index));
+        }
+        return new ParsedStringArray(List.copyOf(bound), true);
+    }
+
+    private static boolean hasCompleteCoverage(String draft, List<String> claims) {
+        List<String> sentences = sourceSentences(draft);
+        return !claims.isEmpty() && claims.size() == sentences.size()
+                && new HashSet<>(claims).size() == claims.size()
+                && claims.containsAll(sentences);
+    }
+
     private String rebuildAnswer(String draft, List<String> claims, List<Boolean> verdicts, List<String> unsupportedClaims) {
         Set<String> unsupported = new HashSet<>();
         for (int i = 0; i < claims.size(); i++) {
@@ -240,7 +316,7 @@ try {
         return Arrays.stream(SENTENCE_SPLIT.split(draft))
                 .map(String::trim)
                 .filter(sentence -> !sentence.isBlank())
-                .filter(sentence -> unsupported.stream().noneMatch(sentence::contains))
+                .filter(sentence -> !unsupported.contains(sentence))
                 .collect(Collectors.joining(" "))
                 .trim();
     }
@@ -288,8 +364,25 @@ try {
 
     // --- JSON Parsing Helper Methods ---
 
+    private static String unwrapJsonFence(String raw) {
+        if (raw == null) return null;
+        String t = raw.trim();
+        if (t.startsWith("```")) {
+            int nl = t.indexOf('\n');
+            if (nl > 0) {
+                t = t.substring(nl + 1);
+            }
+            if (t.endsWith("```")) {
+                t = t.substring(0, t.length() - 3);
+            }
+            t = t.trim();
+        }
+        return t;
+    }
+
     private ParsedStringArray parseJsonArray(String raw) {
         // /* ... */ (내용 동일) /* ... */
+        raw = unwrapJsonFence(raw);
         if (raw == null) return new ParsedStringArray(List.of(), false);
         try {
             JsonNode root = JSON_MAPPER.reader()
@@ -321,6 +414,7 @@ try {
 
     private ParsedBooleanArray parseJsonBooleans(String raw, int expectedSize) {
         // /* ... */ (내용 동일) /* ... */
+        raw = unwrapJsonFence(raw);
         if (raw == null || expectedSize < 0) {
             return new ParsedBooleanArray(List.of(), false);
         }
@@ -365,12 +459,6 @@ try {
     private JudgeCallResult callChatModelDetailed(String claimVerifierPrompt, String lane) {
         com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
         JudgeCallObservation observation = JudgeCallObservation.start(lane);
-        if (chatModel == null || chatModel instanceof ExpectedFailureChatModel) {
-            traceJudgeFailSoft("judge_model_unavailable");
-            observation.skipped("judge_model_unavailable");
-            observation.finish("none", false, "judge_model_unavailable");
-            return new JudgeCallResult("", false, observation);
-        }
         try {
             TimeBudget requestBudget = TimeBudgetContext.get();
             if (requestBudget != null && requestBudget.expired()) {
@@ -380,27 +468,61 @@ try {
                 return new JudgeCallResult("", false, observation);
             }
             var userMessage = UserMessage.from(claimVerifierPrompt);
-            dev.langchain4j.model.chat.response.ChatResponse response;
-            if (requestBudget == null) {
-                try (var judgeBinding = observation.bind()) {
-                    observation.invocationStarted();
-                    response = chatModel.chat(userMessage);
+            dev.langchain4j.model.chat.response.ChatResponse response = null;
+            if (claimVerifyApiFirstEnabled && llmRouterAspect != null) {
+                long apiWaitMs = claimVerifyApiTimeoutMs;
+                if (requestBudget != null) {
+                    apiWaitMs = Math.min(apiWaitMs, Math.max(1L, requestBudget.remainingMillis()));
                 }
-                observation.responseReceived(response);
-            } else {
-                long remainingMs = requestBudget.remainingMillis();
-                if (remainingMs <= 0L) {
-                    traceJudgeFailSoft("request_budget_exhausted");
-                observation.skipped("request_budget_exhausted");
-                observation.finish("none", false, "request_budget_exhausted");
+                try {
+                    response = llmRouterAspect
+                            .apiAttempt(claimVerifyApiRoute, (int) apiWaitMs, claimVerifyApiMaxTokens)
+                            .chat(List.of(userMessage));
+                    observation.responseReceived(response);
+                    try {
+                        TraceStore.put("claimVerifier.apiLane.used", Boolean.TRUE);
+                    } catch (RuntimeException traceFailure) {
+                        log.debug("[ClaimVerifier] fail-soft stage={}", "apiLane.trace");
+                    }
+                } catch (RuntimeException apiFailure) {
+                    TimedChatModelCaller.rethrowIfCancelledOrTerminal(apiFailure);
+                    try {
+                        TraceStore.put("claimVerifier.apiLane.failed", Boolean.TRUE);
+                        TraceStore.put("claimVerifier.apiLane.failed.reason",
+                                SafeRedactor.traceLabelOrFallback(apiFailure.getMessage(), "unknown"));
+                    } catch (RuntimeException traceFailure) {
+                        log.debug("[ClaimVerifier] fail-soft stage={}", "apiLane.trace");
+                    }
+                }
+            }
+            if (response == null) {
+                if (chatModel == null || chatModel instanceof ExpectedFailureChatModel) {
+                    traceJudgeFailSoft("judge_model_unavailable");
+                    observation.skipped("judge_model_unavailable");
+                    observation.finish("none", false, "judge_model_unavailable");
                     return new JudgeCallResult("", false, observation);
                 }
-                response = TimedChatModelCaller.chatResponse(
-                        chatModel,
-                        List.of(userMessage),
-                        Duration.ofMillis(remainingMs),
-                        "claim_verifier_judge",
-                        chatModel.getClass().getName(), observation);
+                if (requestBudget == null) {
+                    try (var judgeBinding = observation.bind()) {
+                        observation.invocationStarted();
+                        response = chatModel.chat(userMessage);
+                    }
+                    observation.responseReceived(response);
+                } else {
+                    long remainingMs = requestBudget.remainingMillis();
+                    if (remainingMs <= 0L) {
+                        traceJudgeFailSoft("request_budget_exhausted");
+                    observation.skipped("request_budget_exhausted");
+                    observation.finish("none", false, "request_budget_exhausted");
+                        return new JudgeCallResult("", false, observation);
+                    }
+                    response = TimedChatModelCaller.chatResponse(
+                            chatModel,
+                            List.of(userMessage),
+                            Duration.ofMillis(remainingMs),
+                            "claim_verifier_judge",
+                            chatModel.getClass().getName(), observation);
+                }
             }
             com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
             var ai = response == null ? null : response.aiMessage();
@@ -430,7 +552,7 @@ try {
     private record JudgeCallResult(String text, boolean outcomeKnown, JudgeCallObservation observation) {
     }
 
-    private record ClaimExtraction(List<String> claims, boolean outcomeKnown) {
+    private record ClaimExtraction(List<String> claims, boolean outcomeKnown, boolean releaseBlocked) {
     }
 
     private record ClaimJudgment(List<Boolean> verdicts, boolean outcomeKnown) {

@@ -1,0 +1,138 @@
+﻿# stale-proc-reaper 설정 (SSOT) — scripts\stale_proc_reaper.ps1 이 읽는다.
+# 지시서 v2 (20261011): 후보=현재 사용자 AND 시작시각 now-20h~now-10h AND 대상 이름
+# AND (고아|oneshot 명령줄) AND 유휴. 보호가 항상 이긴다.
+version: 1
+
+# --- 시간 구간 (W2b 사용자 IDEA) ---
+window_min_h: 10
+window_max_h: 20
+# 20h 초과 처리: include_if_idle = 유휴+비보호일 때만 함께 정리(Grok PLUS, 기본) | skip = 원안
+older_than_window: include_if_idle
+
+# --- 유휴 판정: count회 sample 간격 CPU 시간 증가 시 작업 중→제외 ---
+idle_sample_count: 2
+idle_sample_interval_sec: 300
+
+# --- 실행 ---
+max_kill_per_run: 40
+graceful_wait_sec: 30
+health_url: http://127.0.0.1:18180/chat
+health_timeout_sec: 10
+log_dir: var/stale-proc-reaper
+log_retention_days: 7
+degraded_flag_name: DEGRADED
+
+# --- 후보 이름 (소문자, .exe 제외) ---
+candidate_names:
+  - python
+  - pythonw
+  - node
+  - node_repl
+  - java
+  - javaw
+  - git
+  - bash
+  - pwsh
+  - powershell
+  - conhost
+  - cmd
+
+# --- 브라우저 계열: cmdline 이 아래 패턴일 때만 후보 ---
+browser_names:
+  - chrome
+  - chromium
+  - msedge
+  - msedgewebview2
+browser_candidate_cmd_patterns:
+  - playwright
+  - --remote-debugging-port
+  - --headless
+
+# --- 일회성 도구 명령줄 패턴(고아 아니어도 후보) ---
+oneshot_cmd_patterns:
+  - git_ship_easy
+  - playwright
+  - \bk6\b
+  - hyperfine
+  - GradleWorkerMain
+  - codex_work_checkpoint
+
+# --- 보호: LISTEN 중인 PID + 그 조상 전부 보호 ---
+protected_ports:
+  - 18180
+  - 7474
+  - 7687
+  - 11434
+  - 11435
+  - 443
+  - 80
+
+# --- 보호: 이름/경로/명령줄 매칭 → 그 PID + 후손 전부 보호 ---
+# (Grok Bot 커넥터 오사중지 사고 재발 방지: grok|grokbot|cursor 최우선)
+protected_match_patterns:
+  - grokbot
+  - grok
+  - cursor
+  - devin
+  - chatgpt
+  - openai\.codex
+  - openai[\\/._ -]codex
+  - \bcodex\.exe\b
+  - \bcode\.exe\b
+  - antigravity
+  - \bagy\b
+  - language_server
+  - caddy
+  - cloudflared
+  - ollama
+  - neo4j
+  - explorer
+
+# --- 보호: 명령줄 매칭 → 그 PID + 후손 보호 (라이브 서버·빌드 계통) ---
+protected_cmd_patterns:
+  - bootRun
+  - dev_reload_watch
+  - gradlew
+  - neo4j_local
+  - ollama.*serve
+  - caddy.*run
+  - cloudflared.*tunnel
+
+# --- 포트 lease 대역: live lease 포트의 LISTEN PID + 조상 보호 ---
+lease_port_min: 18190
+lease_port_max: 18199
+lease_dir: var/agent-port-lease/leases
+
+# --- 라이브 테스트 소유 PID 보호 ---
+live_test_flag: var/live-test/active.json
+
+# --- tick 모드 (30분 two-strike·포트 리포트·기본 DRY-RUN 게이트) ---
+# 후보 = 현재 사용자 AND 세션!=0 AND 나이>min_age_h AND 두 tick 연속 CPU/ESTABLISHED 0
+# AND 고아 AND 비보호 AND strike>=strikes_required. 보호가 항상 이긴다.
+tick_interval_min: 30
+tick_min_age_h: 6
+tick_max_gap_min: 45
+tick_strikes_required: 2
+tick_max_action_per_tick: 5
+tick_dryrun_ticks_before_apply: 4
+tick_apply_approved_flag: APPLY_APPROVED
+tick_kill_switch_flag: DISABLED
+tick_state_file: strikes.json
+
+# --- 기록 아카이브 (W3b): 삭제가 아니라 zip 이동 ---
+record_roots:
+  - var/rag-launcher
+  - var/grokbot-codex-runs
+  - var/live-test
+record_window_min_h: 10
+record_window_max_h: 20
+record_older: include
+archive_dir: var/_archive
+archive_retention_days: 7
+record_deny_patterns:
+  - active\.json$
+  - journal
+  - STATUS
+  - EVIDENCE
+  - lease
+  - \.secrets

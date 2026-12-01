@@ -1,6 +1,7 @@
 ---
 name: mgain-debug-trace-restore
-description: Use when restoring the /chat per-answer expandable debug trace UI (mgain directive 2026-09-26). One-line rule, pinned SSOT paths, blockers, and the read-only smoke script. The product seam may be leased by task mgain-trace-restore-0926 — check before editing.
+description: "Use when restoring the /chat per-answer expandable debug trace UI · 디버그 트레이스"
+# Use when restoring the /chat per-answer expandable debug trace UI.
 ---
 
 # mgain debug-trace restore (per-answer /chat panel)

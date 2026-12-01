@@ -155,6 +155,12 @@ public final class StageBoundaryBreadcrumbs {
         int returned = firstCount(meta, "webSearch.returnedCount", "web.returnedCount", "returnedCount", "outCount");
         int afterFilter = firstCount(meta, "webSearch.afterFilterCount", "web.afterFilterCount",
                 "afterFilterCount", "stageCountsSelectedFromOut");
+        // A budget-limited retrieval is not an observed empty provider response.
+        if (failureClass == null && returned == 0
+                && "timeout_or_budget".equals(meta.get("webSearch.failureClass"))) {
+            failureClass = "timeout";
+            reasonCode = "timeout_or_budget";
+        }
         if (failureClass == null && returned == 0 && hasAny(meta, "webSearch.returnedCount", "web.returnedCount",
                 "returnedCount", "outCount")) {
             failureClass = "zero-result";

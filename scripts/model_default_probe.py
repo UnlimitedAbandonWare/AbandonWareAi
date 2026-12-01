@@ -261,7 +261,7 @@ def static_chain(cfg, launcher):
 # saved profile (scripts/db_agent.py SELECT) + /api/chat/models selectable + focus_terminal events
 # + dev-reload last Spring restart vs source mtimes + luna preset order. Verdicts:
 # MODEL_NOT_SELECTABLE > STALE_RUNTIME > PRESET_WRITER_RISK > PROFILE_UNREAD > DEFAULT_SHADOWED_BY_PROFILE > OK
-import datetime as _dt_mod, hashlib, subprocess, pathlib, types
+import datetime as _dt_mod, hashlib, subprocess, pathlib, time, types
 KST = _dt_mod.timezone(_dt_mod.timedelta(hours=9))
 SECRETISH = re.compile(r'(sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{12,}|Bearer\s+\S+|(?i:api[_-]?key|token|secret|password)\s*[=:]\s*\S+)')
 WATCH_GLOBS = ['main/resources/application*.yml', 'main/java/com/example/lms/assist/NovaFocus*.java',
@@ -607,17 +607,30 @@ def _win():
     return os.name == 'nt'
 
 def mutex_held(root):
-    """True/False if the launcher's named mutex currently exists (some launcher is mid-run); None off-Windows."""
+    """True iff Local\\AWX-RAG-* is held right now (a launcher is mid-run); False when the
+    named mutex exists but is free; None off-Windows. A bare OpenMutexW only proves the
+    object exists — a completed wrapper that released it still reports True otherwise."""
     if not _win(): return None
     import ctypes
+    from ctypes import wintypes
     norm = str(pathlib.Path(root).resolve()).strip().rstrip('\\/').lower()
     name = 'Local\\AWX-RAG-' + hashlib.sha256(norm.encode('utf-8')).hexdigest()[:20]
     k = ctypes.windll.kernel32
-    k.OpenMutexW.restype = ctypes.c_void_p
-    h = k.OpenMutexW(0x00100000, False, name)  # SYNCHRONIZE only; never waits/acquires
-    if h:
-        k.CloseHandle(ctypes.c_void_p(h)); return True
-    return False
+    k.OpenMutexW.restype = wintypes.HANDLE
+    k.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    k.WaitForSingleObject.restype = wintypes.DWORD
+    k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k.ReleaseMutex.argtypes = [wintypes.HANDLE]
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    h = k.OpenMutexW(0x00100001, False, name)  # SYNCHRONIZE|MUTEX_MODIFY_STATE
+    if not h: return False
+    try:
+        r = k.WaitForSingleObject(h, 0)
+        if r == 0x102: return True                 # WAIT_TIMEOUT: another thread owns it
+        if r in (0x0, 0x80): k.ReleaseMutex(h)     # WAIT_OBJECT_0/WAIT_ABANDONED: release what we took
+        return False
+    finally:
+        k.CloseHandle(h)
 
 def pid_alive(pid):
     if not pid: return False
@@ -664,6 +677,13 @@ def runtime_state(root, probes=None):
     root = pathlib.Path(root)
     latest = _load_json(root / 'var' / 'rag-launcher' / 'LATEST.json') or {}
     owned = _load_json(pathlib.Path(latest.get('runDirectory') or (root / '_none')) / 'spring-owned.json') or {}
+    if not owned:
+        # LATEST.json missing or its run dir gone: newest recorded manifest still identifies the listener.
+        try:
+            manifests = sorted((root / 'var' / 'rag-launcher').glob('*/spring-owned.json'),
+                               key=lambda p: p.stat().st_mtime, reverse=True)
+            if manifests: owned = _load_json(manifests[0]) or {}
+        except OSError: pass
     listener = ((owned.get('listener') or {}).get('processId')) or latest.get('springPid')
     if pr['health'] is None:
         def _h():
@@ -677,6 +697,19 @@ def runtime_state(root, probes=None):
           'port18180Owner': pr['port'](18180)}
     st['listenerAlive'] = bool(listener) and pr['alive'](listener)
     st['leftoverLauncherWindows'] = pr['windows']()
+    st['staleLauncherWrapper'] = False
+    if st['launcherMutexHeld'] and st['health'] == 'UP':
+        # Zombie wrapper: newest listener run already reported listener-ready yet the
+        # mutex is still held — the wrapper is stuck (e.g. inherited pipe handle), not mid-run.
+        try:
+            results = sorted((root / 'var' / 'rag-launcher').glob('*/chat-ui-vibe-listener-*.result.json'),
+                             key=lambda p: p.stat().st_mtime, reverse=True)
+            if results:
+                status = (_load_json(results[0]) or {}).get('status')
+                log = results[0].parent / 'launcher.log'
+                quiet = time.time() - (log.stat().st_mtime if log.exists() else results[0].stat().st_mtime)
+                st['staleLauncherWrapper'] = bool(status == 'listener-ready' and quiet >= 60)
+        except OSError: pass
     if st['health'] != 'UP':
         st['state'] = 'LAUNCHER_BUSY' if st['launcherMutexHeld'] else 'RUNTIME_DOWN'
     elif st['launcherMutexHeld']:
@@ -798,6 +831,9 @@ def ready_ko(o):
     if v == 'RUNTIME_DOWN':
         return '서버가 꺼져 있거나 응답하지 않습니다(health≠UP). 아직 테스트하지 마세요.' + tail
     if v == 'LAUNCHER_BUSY':
+        if rt.get('staleLauncherWrapper'):
+            return ('서버는 정상이지만 이미 끝난 기동의 실행기 래퍼가 뮤텍스를 잡은 채 멈춰 있습니다(좀비). '
+                    '남은 실행기 창을 닫고 Start-RAG를 다시 실행하면 새 실행기가 자동으로 수거합니다.') + tail
         return '다른 실행기가 지금 서버를 (재)기동하는 중입니다. 방금 띄운 창은 닫고, 끝날 때까지 기다려 주세요(다시 실행하지 마세요).'
     if v == 'RUNTIME_RECORD_STALE':
         return f"응답하는 서버가 실행 기록(pid {pid})과 다릅니다. 확인 전에는 테스트하지 마세요." + tail

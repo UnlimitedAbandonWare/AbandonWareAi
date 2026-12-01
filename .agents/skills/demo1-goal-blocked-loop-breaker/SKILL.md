@@ -1,6 +1,7 @@
 ---
 name: demo1-goal-blocked-loop-breaker
-description: Use when a demo-1 Codex goal hits the same blocker twice, is marked blocked, or the user keeps typing 계속 without progress.
+description: "Use when a Codex goal hits the same blocker twice · 반복 차단"
+# Use when a Codex goal hits the same blocker twice.
 ---
 
 # Goal Blocked Loop Breaker

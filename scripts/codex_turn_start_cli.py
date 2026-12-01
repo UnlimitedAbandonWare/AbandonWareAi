@@ -1,0 +1,792 @@
+"""codex_turn_start_cli - one-call session-startup cockpit (stdlib only).
+
+Collapses the repeated session-start probes agents ran as 5+ separate
+shell calls (vibe_preflight, vibe_cockpit, agent_scope_lease who,
+dot_tool_pick, memsync/checkpoint probes) into one read-only report.
+Every check runs in-process where the underlying tool exposes a pure
+Python entry point, so a typical run finishes in about a second.
+
+Checks (all fail-soft; degraded data lands in fields, never exit codes):
+  preflight   vibe_preflight.collect: contextPack, memsync files, lease
+              locks, journals, liveState, codexSession, plus in-process
+              dot_tool_pick digest when --ask is given (same pick as the
+              dot_tool_pick.py CLI, no subprocess)
+  scopeLease  agent_scope_lease: fast_lease_summary counts + open
+              claims/journals; --target adds a fast_conflict_decision
+              overlap verdict (observation only - claim leases via
+              agent_scope_lease.py, never through this tool)
+  cockpit     vibe_cockpit.collect: /chat probe, devin queue states,
+              dispatch caps (its queue index write is the tool's own
+              runtime cache under grokbot-tools, never the repo), plus
+              devinModels (devin-dispatch/ratelimit-cooldown.json dual-
+              model headroom), ctxPack staleness and tokenDietHints
+  memsync     memsync heartbeat digest, in-process read-only
+              (--skip-memsync -> skipped)
+  checkpoint  opt-in --checkpoint: bounded checkpoint_doctor --latest
+              subprocess (read-only inspect of the newest cycle)
+  gitExperience  optional read-only recall for --ask or --target
+
+Exit 0 = report produced; argparse usage errors exit 2. Claiming a
+lease, writing a journal, and `memsync.py tick` stay separate explicit
+steps - this tool only observes.
+"""
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+
+if __package__:
+    from .codex_git_inspect import run_owned_capture
+else:
+    from codex_git_inspect import run_owned_capture
+
+KST = timezone(timedelta(hours=9))
+CAP = 140
+LIVE_URL = "http://127.0.0.1:18180/chat"
+HOOK_STDIN_MAX = 65536
+HOOK_CONTEXT_MAX_BYTES = 1100
+HOOK_STDOUT_MAX_BYTES = 1197  # Reserve the Windows stdout line ending.
+CODEMODE_MAX_BYTES = 900
+GIT_EXPERIENCE_MAX_BYTES = 900
+FIXED_CORE_LINES = (
+    r"AWX fixed-core v1|root=C:\AbandonWare\demo-1\demo-1\src|surface=/chat:18180",
+    "Rules: LIVE_STATE first; no secrets/git writes; lease+preimage before edit; 401/403/429 no-replay; verify claims.",
+    "Route: dot_tool_pick first; model from managed policy only; CONTEXT_PACK only when FRESH.",
+)
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+
+def _mod(name):
+    for cand in (name, "scripts." + name):
+        try:
+            return importlib.import_module(cand)
+        except ModuleNotFoundError:
+            continue
+    return None
+
+
+def _clip(text, cap=CAP):
+    s = " ".join(str(text or "").split())
+    return s if len(s) <= cap else s[:cap - 1] + "…"
+
+
+def _split_targets(values):
+    out = []
+    for raw in values or []:
+        out += [t.strip() for t in str(raw).split(",") if t.strip()]
+    return out
+
+
+def check_git_experience(root, ask, targets):
+    """Return the optional recall digest only when it fits the JSON budget."""
+    try:
+        mod = _mod("git_experience_recall")
+        if mod is None:
+            return None
+        digest = mod.recall(root, ask=ask, targets=targets, limit=3,
+                            max_bytes=GIT_EXPERIENCE_MAX_BYTES)
+        if isinstance(digest, dict) and digest:
+            encoded = json.dumps(digest, ensure_ascii=False).encode("utf-8")
+            if len(encoded) <= GIT_EXPERIENCE_MAX_BYTES:
+                return digest
+    except Exception:
+        pass  # Optional import, lookup, or serialization failure.
+    return None
+
+
+def check_preflight(root, codex_home, ask, for_agent, check_live, timeout,
+                    uaw_cached_only=True):
+    """vibe_preflight.collect digest; tool_pick comes back inside it."""
+    mod = _mod("vibe_preflight")
+    if mod is None:
+        return {"status": "skip", "reason": "vibe-preflight-module-absent"}
+    try:
+        rep = mod.collect(root, codex_home,
+                          live_url=LIVE_URL if check_live else None,
+                          live_timeout=timeout, tool_pick=ask,
+                          for_agent=for_agent,
+                          uaw_cached_only=uaw_cached_only)
+    except Exception as exc:
+        return {"status": "warn", "reason": type(exc).__name__}
+    checks = rep.get("checks") or {}
+    bad = [n for n, row in checks.items()
+           if isinstance(row, dict)
+           and row.get("status") not in (None, "ok", "skip")]
+    tp = checks.get("toolPick") or {}
+    return {"status": "warn" if bad else "ok",
+            "verdict": rep.get("verdict"), "warnChecks": bad,
+            "toolPick": {k: tp.get(k) for k in (
+                "status", "intent", "skill", "primaryCommand",
+                "routeMode", "executionStatus")}}
+
+
+def _target_decision(mod, root, targets, row):
+    try:
+        dec = mod.fast_conflict_decision(root, list(targets))
+    except Exception as exc:
+        return {"status": "warn", "reason": type(exc).__name__}
+    if not dec.get("allowed"):
+        row["status"] = "warn"
+        row["reason"] = dec.get("reason") or "target-blocked"
+    return {"allowed": bool(dec.get("allowed")),
+            "conflictingLeaseCount": dec.get("conflictingLeaseCount"),
+            "unknownScopeCount": dec.get("unknownScopeCount"),
+            "conflictingPaths": (dec.get("conflictingPaths") or [])[:6],
+            "reason": dec.get("reason") or ""}
+
+
+def check_scope_lease(root, targets):
+    """agent_scope_lease `who` counts + optional target overlap verdict."""
+    mod = _mod("agent_scope_lease")
+    if mod is None:
+        return {"status": "skip", "reason": "scope-lease-module-absent"}
+    try:
+        summary = mod.fast_lease_summary(root)
+        open_claims = sum(1 for c in mod.iter_claims(root)
+                          if not c.get("released"))
+        journals = sum(1 for _ in mod.iter_journals(root))
+    except Exception as exc:
+        return {"status": "warn", "reason": type(exc).__name__}
+    row = {"status": "ok",
+           "active": summary.get("sourceLeaseActiveCount", 0),
+           "expired": summary.get("sourceLeaseExpiredCount", 0),
+           "corrupt": summary.get("sourceLeaseCorruptCount", 0),
+           "blocking": summary.get("sourceLeaseBlockingCount", 0),
+           "openClaims": open_claims, "activeJournals": journals}
+    if row["corrupt"]:
+        row["status"], row["reason"] = "warn", "corrupt-leases"
+    if targets:
+        row["targetDecision"] = _target_decision(mod, root, targets, row)
+    return row
+
+
+DEVIN_MODEL_NAMES = ("swe-2-1-max", "swe-2-max", "swe-2-flash-max")
+
+
+def _devin_policy_window():
+    """Read shared SWE-2.1 Max promo window status & 24h warning cleanly."""
+    disp_dir = Path.home() / "grokbot-tools" / "devin-dispatch"
+    try:
+        if str(disp_dir) not in sys.path:
+            sys.path.insert(0, str(disp_dir))
+        import swe21_policy
+        return swe21_policy.check_free_window(write_alert=False)
+    except Exception:
+        return None
+
+
+def _clip_utf8_lines(lines, max_bytes, *, separator_bytes=1):
+    """Join lines strictly on UTF-8 byte boundaries."""
+    kept = []
+    used = 0
+    for raw in lines:
+        line = str(raw).replace("\r", " ").replace("\n", " ")
+        candidate = line.encode("utf-8")
+        sep = separator_bytes if kept else 0
+        if used + sep + len(candidate) <= max_bytes:
+            kept.append(line)
+            used += sep + len(candidate)
+            continue
+        rem = max_bytes - used - sep
+        if not kept and rem > 3:
+            trimmed = candidate[:rem - 1].decode("utf-8", errors="ignore") + "…"
+            while len(trimmed.encode("utf-8")) > rem and trimmed:
+                trimmed = trimmed[:-1]
+            kept.append(trimmed)
+        break
+    return "\n".join(kept)
+
+
+def _devin_models(cooldown_path, policy_window=None):
+    """ratelimit-cooldown.json digest: policy selection decoupled from cooldown."""
+    win = _devin_policy_window() if policy_window is None else policy_window
+    expired = bool(isinstance(win, dict) and win.get("expired"))
+    win_model = str(win.get("model") or "") if isinstance(win, dict) else ""
+    selected_model = win_model if (win_model and not expired) else None
+    selection_reason = (
+        "managed-policy-free-window" if selected_model
+        else ("managed-policy-expired" if expired else "managed-policy-unavailable")
+    )
+    policy_rev = (win.get("freeUntilKst") or win.get("policyVersion")) if isinstance(win, dict) else None
+    entitlement = {
+        "state": ("expired" if expired else ("verifiedFree" if selected_model else "unavailable")),
+        "billingStatus": (win.get("billingStatus") if isinstance(win, dict) else "UNAVAILABLE") or "UNAVAILABLE",
+        "freeUntilKst": win.get("freeUntilKst") if isinstance(win, dict) else None,
+        "expiringWithin24h": bool(isinstance(win, dict) and win.get("expiringWithin24h")),
+    }
+    base = {
+        "selectedModel": selected_model,
+        "picked": selected_model,
+        "selectionReason": selection_reason,
+        "policyRevision": policy_rev,
+        "entitlement": entitlement,
+        "observedExecution": "unknown",
+        "freeWindow": win,
+    }
+    try:
+        raw = Path(cooldown_path).read_text(
+            encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return {"status": "skip" if selected_model else "warn",
+                "reason": "cooldown-file-absent", **base,
+                "cooldown": {"selected": False, "globalActive": False}}
+    try:
+        doc = json.loads(raw)
+    except ValueError:
+        return {"status": "warn", "reason": "cooldown-file-bad-json", **base,
+                "cooldown": {"selected": False, "globalActive": False}}
+    if not isinstance(doc, dict):
+        return {"status": "warn", "reason": "cooldown-file-non-dict", **base,
+                "cooldown": {"selected": False, "globalActive": False}}
+    raw_models = doc.get("models")
+    models = {}
+    if isinstance(raw_models, dict):
+        for name in DEVIN_MODEL_NAMES:
+            m = raw_models.get(name)
+            if isinstance(m, dict):
+                hits = m.get("hitsInLookback")
+                models[name] = {
+                    "active": bool(m.get("active")),
+                    "hitsInLookback": hits if type(hits) is int else None,
+                    "cooldownUntilUtc": _clip(
+                        m.get("cooldownUntilUtc") or "-", 40)}
+    if not models and doc.get("model"):
+        hits = doc.get("hitsInLookback")
+        models[str(doc.get("model"))] = {
+            "active": bool(doc.get("active")),
+            "hitsInLookback": hits if type(hits) is int else None,
+            "cooldownUntilUtc": _clip(doc.get("cooldownUntilUtc")
+                                      or "-", 40)}
+    active = [n for n, m in models.items() if m.get("active")]
+    sel_cd = (models.get(selected_model) or {}) if selected_model else {}
+    warn_window = bool(isinstance(win, dict) and (win.get("expiringWithin24h") or win.get("expired")))
+    status = "warn" if (active or warn_window or not selected_model) else "ok"
+    reason = ("cooldown-active:" + ",".join(active) if active
+              else (str(win.get("billingStatus") or "") if warn_window
+                    else (selection_reason if not selected_model else "")))
+    return {"status": status,
+            "reason": reason,
+            **base,
+            "scanTargetModel": doc.get("model"),
+            "models": models,
+            "cooldown": {
+                "selected": bool(sel_cd.get("active")),
+                "globalActive": bool(doc.get("globalActive")),
+                "untilUtc": sel_cd.get("cooldownUntilUtc"),
+            },
+            "globalActive": bool(doc.get("globalActive")),
+            "checkedAtUtc": _clip(doc.get("checkedAtUtc") or "-", 40)}
+
+
+def _ctx_pack_stale(root, codex_home, ctx_row):
+    """Canonical CONTEXT_PACK staleness (startup_digest) with age fallback."""
+    mod = _mod("build_codex_context_pack")
+    if mod is not None:
+        try:
+            pack = (Path(root) / "data/agent-handoff"
+                    / "toolopt1101-context-pack" / "CONTEXT_PACK.md")
+            fn = getattr(mod, "startup_digest", mod.pack_digest)
+            digest = fn(Path(root), Path(codex_home) / "skills", pack)
+            return (digest.get("check") != "FRESH",
+                    digest.get("check"), digest.get("staleTop") or [])
+        except Exception:
+            pass
+    stale = not ctx_row.get("ok") or ctx_row.get("age_min") is None
+    return stale, "unknown", []
+
+
+def _token_diet_hints(cp):
+    """Concise diet hints (<=4) without inferring non-policy model switches."""
+    hints = []
+    dm = cp.get("devinModels") or {}
+    models = dm.get("models") or {}
+    cooled = sorted(n for n, m in models.items() if m.get("active"))
+    selected = dm.get("selectedModel") or dm.get("picked") or "swe-2-1-max"
+    if cooled:
+        until = models[cooled[0]].get("cooldownUntilUtc") or "-"
+        hints.append(
+            "%s cooldown until %s; keep managed policy %s (no automatic alternate)"
+            % ("/".join(cooled),
+               _clip(until, 20) if len(cooled) == 1 else "staggered",
+               selected))
+    states = ((cp.get("queue") or {}).get("states") or {})
+    live = sum(int(states.get(s) or 0)
+               for s in ("RUNNING", "DISPATCHING", "PENDING"))
+    if live or cooled:
+        hints.append("devin_sub_wait(run_ids=[...], wait_mode=\"all\") "
+                     "over serial waits")
+    pack = cp.get("ctxPack") or {}
+    if pack.get("stale"):
+        hints.append("CONTEXT_PACK stale -> python -B "
+                     "scripts/build_codex_context_pack.py --refresh-if-stale")
+    elif pack.get("check") == "FRESH":
+        hints.append("reuse CONTEXT_PACK.md (FRESH)")
+    hints.append("codex_batch_exec.py --slice/--max-bytes for "
+                 "multi-file reads")
+    return hints[:4]
+
+
+def check_cockpit(root, codex_home):
+    """vibe_cockpit.collect digest + devin model headroom + diet hints."""
+    mod = _mod("vibe_cockpit")
+    if mod is None:
+        return {"status": "skip", "reason": "vibe-cockpit-module-absent"}
+    try:
+        paths = mod.paths_default(str(root))
+        d = mod.collect(paths)
+    except Exception as exc:
+        return {"status": "warn", "reason": type(exc).__name__}
+    chat = d.get("chat") or {}
+    q, disp = d.get("queue") or {}, d.get("dispatch") or {}
+    ctx = d.get("ctx_pack") or {}
+    stale, ctx_check, stale_top = _ctx_pack_stale(root, codex_home, ctx)
+    row = {"status": "ok" if chat.get("ok") else "warn",
+           "reason": "" if chat.get("ok") else "chat-probe-down",
+           "chat": {k: chat.get(k) for k in ("ok", "code", "ms", "error")
+                    if chat.get(k) is not None},
+           "queue": {"total": q.get("total"), "recent": q.get("recent"),
+                     "states": q.get("states") or {}},
+           "dispatch": {"maxConcurrent": disp.get("maxConcurrent"),
+                        "minFreeRamGB": disp.get("minFreeRamGB"),
+                        "locks": disp.get("locks")},
+           "devinModels": _devin_models(
+               paths["dispatch"] / "ratelimit-cooldown.json"),
+           "ctxPack": {"ok": ctx.get("ok"), "ageMin": ctx.get("age_min"),
+                       "kb": ctx.get("kb"), "check": ctx_check,
+                       "stale": stale}}
+    if stale_top:
+        row["ctxPack"]["staleTop"] = stale_top[:3]
+    row["tokenDietHints"] = _token_diet_hints(row)
+    if row["devinModels"].get("status") == "warn":
+        row["status"] = "warn"
+        row["reason"] = (row["reason"] + ";" if row["reason"] else "") + (
+            row["devinModels"].get("reason") or "cooldown-active")
+    return row
+
+
+def check_memsync(skip):
+    """In-process memsync heartbeat digest - same fields as `status`."""
+    if skip:
+        return {"status": "skip", "reason": "--skip-memsync"}
+    mod = _mod("memsync")
+    if mod is None:
+        return {"status": "skip", "reason": "memsync-module-absent"}
+    try:
+        p = mod.P()
+        hb = mod.jload(p.heartbeat, {}) or {}
+        age = int(time.time() - hb.get("epoch", 0)) if hb else None
+        flag = os.path.exists(p.flag)
+        stale = age is None or age >= 900
+        reason = ("grok-session-changed" if flag
+                  else "heartbeat-stale" if stale else "")
+        return {"status": "warn" if reason else "ok", "reason": reason,
+                "entries": hb.get("entries"),
+                "tickCount": hb.get("tick_count"), "ageSec": age,
+                "grokFlag": flag, "hbTs": hb.get("ts")}
+    except Exception as exc:
+        return {"status": "warn", "reason": type(exc).__name__}
+
+
+def check_checkpoint(root, enabled, timeout):
+    """Opt-in bounded `checkpoint_doctor.py --latest` subprocess."""
+    if not enabled:
+        return {"status": "skip", "reason": "pass --checkpoint to run"}
+    script = root / "scripts" / "checkpoint_doctor.py"
+    if not script.is_file():
+        return {"status": "skip", "reason": "checkpoint-doctor-absent"}
+    try:
+        proc = run_owned_capture(
+            [sys.executable, "-B", str(script), "--latest", "--root",
+             str(root)],
+            timeout=timeout, cwd=str(root))
+    except subprocess.TimeoutExpired:
+        return {"status": "warn", "reason": "timeout-%ss" % timeout}
+    except OSError as exc:
+        return {"status": "warn", "reason": type(exc).__name__}
+    row = {"status": "ok" if proc.returncode == 0 else "warn",
+           "exit": proc.returncode}
+    try:
+        doc = json.loads(proc.stdout)
+    except (ValueError, TypeError):
+        return {**row, "status": "error", "reason": "non-json-output"}
+    if not isinstance(doc, dict):
+        return {**row, "status": "error", "reason": "invalid-checkpoint-shape"}
+    row["verdict"] = doc.get("status")
+    row["reason"] = doc.get("reason")
+    row["run"] = doc.get("run") or doc.get("runDir")
+    return row
+
+
+def collect_report(args):
+    root = Path(args.root).resolve() if args.root else _SCRIPT_DIR.parent
+    codex_home = (Path(args.codex_home) if args.codex_home
+                  else Path.home() / ".codex")
+    targets = _split_targets(args.target)
+    t0 = time.monotonic()
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        fut = {"preflight": pool.submit(
+                   check_preflight, root, codex_home, args.ask,
+                   args.for_agent, args.check_live, args.live_timeout,
+                   not args.uaw_refresh),
+               "scopeLease": pool.submit(check_scope_lease, root, targets),
+               "cockpit": pool.submit(check_cockpit, root, codex_home),
+               "memsync": pool.submit(check_memsync, args.skip_memsync),
+               "checkpoint": pool.submit(check_checkpoint, root,
+                                         args.checkpoint, args.timeout)}
+        recall = (pool.submit(check_git_experience, root, args.ask, targets)
+                  if args.ask or targets else None)
+        checks = {name: f.result() for name, f in fut.items()}
+        experience = recall.result() if recall else None
+    warns = [n for n, c in checks.items() if c.get("status") == "warn"]
+    return {"schemaVersion": "demo1.turn-start.v1",
+            "generatedAt": datetime.now(KST).strftime(
+                "%Y-%m-%d %H:%M:%S KST"),
+            "root": str(root), "ask": args.ask, "targets": targets,
+            "checks": checks, "warnChecks": warns,
+            **({"gitExperience": experience} if experience else {}),
+            "elapsedMs": round((time.monotonic() - t0) * 1000, 1)}
+
+
+def render_compact(rep):
+    """<=25-line session-start summary (the --compact contract)."""
+    c = rep["checks"]
+    pre, sl, cp, m, ck = (c[k] for k in
+                          ("preflight", "scopeLease", "cockpit",
+                           "memsync", "checkpoint"))
+    lines = ["turn-start %s | root=%s" % (rep["generatedAt"], rep["root"]),
+             "preflight   verdict=%s status=%s warns=%s" % (
+                 pre.get("verdict") or "?", pre.get("status"),
+                 ",".join(pre.get("warnChecks") or []) or "-")]
+    tp = pre.get("toolPick") or {}
+    lines.append("tool-pick   intent=%s skill=%s exec=%s | run: %s" % (
+        _clip(tp.get("intent") or "-", 24),
+        _clip(tp.get("skill") or "none", 40),
+        tp.get("executionStatus") or "-",
+        _clip(tp.get("primaryCommand") or "-", 120)))
+    lines.append("scope-lease status=%s active=%s expired=%s blocking=%s "
+                 "corrupt=%s | claims-open=%s journals=%s" % (
+                     sl.get("status"), sl.get("active", "-"),
+                     sl.get("expired", "-"), sl.get("blocking", "-"),
+                     sl.get("corrupt", "-"), sl.get("openClaims", "-"),
+                     sl.get("activeJournals", "-")))
+    td = sl.get("targetDecision")
+    if td:
+        lines.append("  target    allowed=%s conflicts=%s reason=%s "
+                     "paths=%s" % (
+                         td.get("allowed"),
+                         td.get("conflictingLeaseCount"),
+                         td.get("reason") or "-",
+                         _clip(",".join(td.get("conflictingPaths") or [])
+                               or "-", 80)))
+    chat = cp.get("chat") or {}
+    chatline = ("HTTP %s (%sms)" % (chat.get("code"), chat.get("ms"))
+                if chat.get("ok")
+                else "down %s" % _clip(chat.get("error") or "?", 60))
+    q = cp.get("queue") or {}
+    states = " ".join("%s=%s" % kv
+                      for kv in sorted((q.get("states") or {}).items())
+                      ) or "-"
+    d = cp.get("dispatch") or {}
+    lines.append("cockpit     status=%s chat=%s | queue total=%s "
+                 "recent=%s %s | dispatch max=%s minRAM=%sGB" % (
+                     cp.get("status"), chatline, q.get("total", "-"),
+                     q.get("recent", "-"), states,
+                     d.get("maxConcurrent", "-"),
+                     d.get("minFreeRamGB", "-")))
+    dm = cp.get("devinModels") or {}
+    if dm.get("status") == "skip":
+        lines.append("devin-model skipped (%s)" % dm.get("reason"))
+    else:
+        mstat = " ".join(
+            "%s=%s" % (n.replace("swe-2-", ""), "CD" if mm.get("active")
+                       else "ok")
+            for n, mm in sorted((dm.get("models") or {}).items())) or "-"
+        fw = dm.get("freeWindow") or {}
+        fw_tag = ""
+        if fw.get("expired"):
+            fw_tag = " window=EXPIRED(RECHECK)"
+        elif fw.get("expiringWithin24h"):
+            fw_tag = " window=EXPIRING_24H(%sh)" % fw.get("hoursRemaining", "?")
+        lines.append("devin-model %s picked=%s globalCD=%s%s" % (
+            mstat, dm.get("picked") or "-", dm.get("globalActive", "-"), fw_tag))
+    diet = cp.get("tokenDietHints") or []
+    if diet:
+        lines.append("token-diet  %s" % _clip("; ".join(diet), CAP))
+    if m.get("status") == "skip":
+        lines.append("memsync     skipped (%s)" % m.get("reason"))
+    else:
+        lines.append("memsync     status=%s entries=%s ticks=%s age=%ss "
+                     "flag=%s" % (m.get("status"), m.get("entries", "-"),
+                                  m.get("tickCount", "-"),
+                                  m.get("ageSec", "-"),
+                                  m.get("grokFlag", "-")))
+    lines.append("checkpoint  status=%s %s" % (
+        ck.get("status"), _clip(ck.get("verdict") or ck.get("reason")
+                                or "", 80)))
+    if rep["warnChecks"]:
+        lines.append("next        warn in %s -> inspect with --json"
+                     % ",".join(rep["warnChecks"]))
+    lines.append("elapsedMs=%s | exit=0 | read-only (leases/journals/"
+                 "memsync tick stay explicit steps)"
+                 % rep["elapsedMs"])
+    return "\n".join(lines)
+
+
+def render_for_codemode(rep, *, include_experience=True):
+    """<=900-byte ultra-dense startup digest for Code-Mode / Sol orchestration."""
+    # Budget for Windows stdout translating every LF, including the CLI terminator.
+    max_bytes = CODEMODE_MAX_BYTES - 2
+    c = rep["checks"]
+    pre, sl, cp, m, ck = (c[k] for k in ("preflight", "scopeLease", "cockpit", "memsync", "checkpoint"))
+    chat = cp.get("chat") or {}
+    chat_tag = f"http{chat.get('code', '?')}" if chat.get("ok") else "down"
+    q = cp.get("queue") or {}
+    st = q.get("states") or {}
+    tp = pre.get("toolPick") or {}
+    td = sl.get("targetDecision")
+    t_str = f" | tgt={'ALLOW' if td.get('allowed') else 'BLOCK'}({td.get('conflictingLeaseCount', 0)})" if td else ""
+    dm = cp.get("devinModels") or {}
+    dm_tag = "/".join(
+        "%s:%s" % (n.replace("swe-2-", ""), "CD" if mm.get("active")
+                   else "ok")
+        for n, mm in sorted((dm.get("models") or {}).items())) or "-"
+    fw = dm.get("freeWindow") or {}
+    fw_cm = " EXP24H" if fw.get("expiringWithin24h") else (" EXP_RECHECK" if fw.get("expired") else "")
+    diet = cp.get("tokenDietHints") or []
+    out = [
+        f"cm-start verdict={pre.get('verdict') or '?'} chat={chat_tag} q={q.get('total', '-')}(run={st.get('RUNNING', 0)},pend={st.get('PENDING', 0)}) leases={sl.get('blocking', '-')}/{sl.get('expired', '-')}{t_str} ms={rep['elapsedMs']}",
+        f"pick skill={_clip(tp.get('skill') or 'none', 32)} | cmd={_clip(tp.get('primaryCommand') or '-', 110)}",
+        f"sync age={m.get('ageSec', '-')}s flag={m.get('grokFlag', '-')} | ckpt={ck.get('status')}:{_clip(ck.get('verdict') or ck.get('reason') or '-', 40)}",
+        f"dvm={dm_tag} pick={dm.get('picked') or '-'}{fw_cm} diet={_clip('; '.join(diet), 150)}",
+    ]
+    if rep["warnChecks"]:
+        out.append("warns=" + ",".join(rep["warnChecks"]))
+    experience = rep.get("gitExperience") if include_experience else None
+    if isinstance(experience, dict):
+        entries = experience.get("entries")
+        if not isinstance(entries, list) or not entries:
+            entries = experience.get("matches")
+        if not isinstance(entries, list) or not entries:
+            return _clip_utf8_lines(out, max_bytes, separator_bytes=2)
+        line = f"exp={len(entries)}"
+        if experience.get("truncated"):
+            line += "+"
+        hit = entries[0]
+        if isinstance(hit, dict):
+            ref = str(hit["ref"])[:12] if hit.get("ref") else str(hit.get("commitSha") or "")
+            line += " [%s:%s] %s %s" % (
+                hit.get("source", "?"), hit.get("sourceFreshness", "?"),
+                ref, _clip(hit.get("summary") or hit.get("lesson"), 100),
+            )
+        elif isinstance(hit, str):
+            line += " " + _clip(hit, 100)
+        out.append(_clip_utf8_lines([line], 180))
+    return _clip_utf8_lines(out, max_bytes, separator_bytes=2)
+
+
+def _read_hook_stdin():
+    try:
+        buf_stream = getattr(sys.stdin, "buffer", None)
+        if buf_stream is not None:
+            buf = buf_stream.read(HOOK_STDIN_MAX + 1)
+            if not buf or len(buf) > HOOK_STDIN_MAX:
+                return {}
+            text = buf.decode("utf-8-sig", errors="replace")
+        else:
+            text = sys.stdin.read(HOOK_STDIN_MAX + 1)
+            if not text or len(text.encode("utf-8")) > HOOK_STDIN_MAX:
+                return {}
+    except Exception:
+        return {}
+    try:
+        obj = json.loads(text)
+        return obj if isinstance(obj, dict) else {}
+    except ValueError:
+        return {}
+
+
+def collect_hook_snapshot(root, codex_home, targets, hook_mode, ask=None, for_agent="codex"):
+    """Local-only startup/prompt snapshot (zero network, probe, or pack write)."""
+    cd_path = Path.home() / "grokbot-tools" / "devin-dispatch" / "ratelimit-cooldown.json"
+    dm = _devin_models(cd_path)
+    pack_path = Path(root) / "data/agent-handoff" / "toolopt1101-context-pack" / "CONTEXT_PACK.md"
+    pack_info = {"check": "UNKNOWN", "generation": "-", "ageMin": "-", "staleTop": [], "payloadSha256": "-"}
+    mod_pack = _mod("build_codex_context_pack")
+    if mod_pack is not None:
+        try:
+            fn = getattr(mod_pack, "startup_digest", mod_pack.pack_digest)
+            d = fn(Path(root), Path(codex_home) / "skills", pack_path)
+            pack_info = {
+                "check": d.get("check") or "UNKNOWN",
+                "generation": (d.get("generationSha256") or d.get("generation") or "-")[:12],
+                "ageMin": d.get("ageMin") if d.get("ageMin") is not None else "-",
+                "staleTop": (d.get("staleTop") or [])[:2],
+                "payloadSha256": (d.get("payloadSha256") or "-")[:12],
+            }
+        except Exception:
+            pass
+    sl = check_scope_lease(root, targets)
+    ms = check_memsync(False)
+    route = None
+    if hook_mode == "user-prompt" and ask:
+        mod_pick = _mod("dot_tool_pick")
+        if mod_pick is not None:
+            try:
+                pick = mod_pick.pick(Path(root), str(ask)[:512], for_agent=for_agent, uaw_cached_only=True)
+                route = {
+                    "intent": pick.get("intent") or "-",
+                    "skill": pick.get("skill") or "none",
+                }
+            except Exception:
+                route = None
+    return {"policy": dm, "pack": pack_info, "scopeLease": sl, "memsync": ms, "route": route}
+
+
+def render_hook_payload(hook_mode, snap):
+    """Build Fixed-Core + allowlisted Fluid-Digest JSON <=1200 UTF-8 bytes."""
+    event_name = "UserPromptSubmit" if hook_mode == "user-prompt" else "SessionStart"
+    dm = snap.get("policy") or {}
+    ent = dm.get("entitlement") or {}
+    cd = dm.get("cooldown") or {}
+    pk = snap.get("pack") or {}
+    sl = snap.get("scopeLease") or {}
+    ms = snap.get("memsync") or {}
+    stale_top = ",".join(pk.get("staleTop") or [])[:48] or "-"
+    pack_check = pk.get("check") or "UNKNOWN"
+    pack_hint = {"FRESH": "reuse CONTEXT_PACK.md", "STALE": "refresh-if-stale",
+                 "MISSING": "refresh-if-stale"}.get(pack_check, "-")
+    fluid = [
+        "policy: model=%s effort=max rev=%s ent=%s cd=%s/%s" % (
+            dm.get("selectedModel") or "NONE",
+            _clip(dm.get("policyRevision") or "-", 24),
+            ent.get("state") or "unknown",
+            "Y" if cd.get("selected") else "N",
+            "Y" if cd.get("globalActive") else "N",
+        ),
+        "pack: %s %s gen=%s age=%sm payload=%s top=%s" % (
+            pack_check, pack_hint,
+            pk.get("generation") or "-",
+            pk.get("ageMin", "-"),
+            pk.get("payloadSha256") or "-",
+            stale_top,
+        ),
+        "state: lease_blk=%s exp=%s sync_age=%ss flag=%s" % (
+            sl.get("blocking", "-"), sl.get("expired", "-"),
+            ms.get("ageSec", "-"), ms.get("grokFlag", "-"),
+        ),
+    ]
+    td = sl.get("targetDecision")
+    if isinstance(td, dict):
+        fluid.append("target: %s(%s)" % ("ALLOW" if td.get("allowed") else "BLOCK", td.get("conflictingLeaseCount", 0)))
+    rt = snap.get("route")
+    if isinstance(rt, dict) and hook_mode == "user-prompt":
+        fluid.append("route: intent=%s skill=%s" % (_clip(rt.get("intent") or "-", 24), _clip(rt.get("skill") or "none", 36)))
+
+    fixed_block = "\n".join(FIXED_CORE_LINES)
+    fixed_bytes = len(fixed_block.encode("utf-8"))
+    fluid_budget = max(0, HOOK_CONTEXT_MAX_BYTES - fixed_bytes - 2)
+    fluid_block = _clip_utf8_lines(fluid, fluid_budget)
+    ctx = _clip_utf8_lines([fixed_block, fluid_block] if fluid_block else [fixed_block], HOOK_CONTEXT_MAX_BYTES)
+    envelope = {"hookSpecificOutput": {"hookEventName": event_name, "additionalContext": ctx}}
+    raw = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
+    while len(raw.encode("utf-8")) > HOOK_STDOUT_MAX_BYTES and fluid:
+        fluid.pop()
+        fluid_block = _clip_utf8_lines(fluid, max(0, HOOK_CONTEXT_MAX_BYTES - fixed_bytes - 2))
+        ctx = _clip_utf8_lines([fixed_block, fluid_block] if fluid_block else [fixed_block], HOOK_CONTEXT_MAX_BYTES)
+        envelope["hookSpecificOutput"]["additionalContext"] = ctx
+        raw = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
+    if len(raw.encode("utf-8")) > HOOK_STDOUT_MAX_BYTES:
+        envelope["hookSpecificOutput"]["additionalContext"] = _clip_utf8_lines(FIXED_CORE_LINES, HOOK_STDOUT_MAX_BYTES - 96)
+        raw = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
+    return raw
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(
+        prog="codex_turn_start_cli.py",
+        description=__doc__.splitlines()[0])
+    ap.add_argument("--ask", metavar="ASK",
+                    help="task text for the in-process dot_tool_pick digest")
+    ap.add_argument("--target", action="append", metavar="PATH[,PATH..]",
+                    help="planned edit path(s); adds a scope-lease "
+                         "overlap verdict (observation only)")
+    ap.add_argument("--compact", action="store_true",
+                    help="<=25-line summary (this is the default output)")
+    ap.add_argument("--for-codemode", action="store_true",
+                    help="<=900B ultra-dense digest for Code-Mode / Sol")
+    ap.add_argument("--hook", choices=("session-start", "user-prompt"), default=None,
+                    help="emit <=1200B hookSpecificOutput JSON with Fixed-Core + Fluid-Digest")
+    ap.add_argument("--no-stdin", action="store_true",
+                    help="skip reading hook JSON from stdin when invoked directly")
+    ap.add_argument("--json", action="store_true",
+                    help="emit the full JSON report")
+    ap.add_argument("--skip-memsync", action="store_true",
+                    help="skip the memsync heartbeat digest")
+    ap.add_argument("--checkpoint", action="store_true",
+                    help="opt-in bounded checkpoint_doctor --latest probe")
+    ap.add_argument("--check-live", action="store_true",
+                    help="probe the live /chat URL inside preflight")
+    ap.add_argument("--live-timeout", type=float, default=1.5)
+    ap.add_argument("--for", dest="for_agent", default="codex",
+                    choices=["grok", "devin", "codex", "agy"],
+                    help="agent variant passed to the tool pick")
+    ap.add_argument("--uaw-refresh", dest="uaw_refresh", action="store_true",
+                    default=False,
+                    help="tool-pick UAW 가중치를 라이브 세션 스캔으로 갱신 "
+                         "(기본: 신선 캐시만 읽는 cached-only fast path — "
+                         "cold 스캔 ~10s 생략)")
+    ap.add_argument("--no-uaw-refresh", dest="uaw_refresh",
+                    action="store_false",
+                    help="cached-only UAW 읽기 강제 (기본 동작과 동일)")
+    ap.add_argument("--root", help="repo root (default: parent of scripts/)")
+    ap.add_argument("--codex-home", help="default: ~/.codex")
+    ap.add_argument("--timeout", type=float, default=4.0,
+                    help="subprocess budget for --checkpoint (seconds)")
+    return ap
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    if args.hook:
+        root = Path(args.root).resolve() if args.root else _SCRIPT_DIR.parent
+        codex_home = (Path(args.codex_home) if args.codex_home else Path.home() / ".codex")
+        event = _read_hook_stdin() if (not args.ask and not args.no_stdin and not sys.stdin.isatty()) else {}
+        ask = args.ask or event.get("prompt") or event.get("user_prompt") or ""
+        snap = collect_hook_snapshot(root, codex_home, _split_targets(args.target), args.hook, ask=ask, for_agent=args.for_agent)
+        out = render_hook_payload(args.hook, snap)
+    else:
+        report = collect_report(args)
+        if args.json:
+            out = json.dumps(report, ensure_ascii=False, indent=1)
+        elif args.for_codemode:
+            out = render_for_codemode(report)
+        else:
+            out = render_compact(report)
+    reconf = getattr(sys.stdout, "reconfigure", None)
+    if callable(reconf):
+        try:
+            reconf(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            pass
+    try:
+        sys.stdout.write(out + "\n")
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        sys.stdout.write(
+            out.encode(enc, "replace").decode(enc, "replace") + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

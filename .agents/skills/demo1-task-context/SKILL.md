@@ -1,6 +1,6 @@
 ---
 name: demo1-task-context
-description: Build or inspect offline task-scoped handoff context and recorded file-hash freshness.
+description: "Build or inspect offline task-scoped handoff context and recorded file-hash freshness · 태스크 컨텍스트"
 ---
 
 # Task context

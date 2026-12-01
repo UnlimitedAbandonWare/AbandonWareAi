@@ -113,6 +113,59 @@ class BatRunLedgerTest(unittest.TestCase):
         self.assertIn("runs=3", out)
         self.assertIn("total=3", out)  # begin phase excluded from run count
 
+    def test_should_run_unconfirmed_begin_without_end(self):
+        brl.append_record({"phase": "begin", "bat": "vErIfY-RAG.bat",
+                           "runKey": "pending-one", "caller": "test"})
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            rc = brl.main(["should-run", "Verify-RAG.bat"])
+        self.assertEqual(rc, 4)
+        self.assertIn("FIX_FIRST", buf.getvalue())
+        self.assertIn("unconfirmed", buf.getvalue())
+
+    def test_should_run_legacy_begin_without_end(self):
+        brl.append_record({"phase": "begin", "bat": "Verify-RAG.bat",
+                           "caller": "test"})
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            rc = brl.main(["should-run", "Verify-RAG.bat"])
+        self.assertEqual(rc, 4)
+        self.assertIn("FIX_FIRST", buf.getvalue())
+
+    def test_should_run_unconfirmed_begin_after_completed_run(self):
+        brl.append_record({"phase": "end", "bat": "Verify-RAG.bat",
+                           "runKey": "old-completed", "exit": 0,
+                           "head": "abc1234", "caller": "test"})
+        brl.append_record({"phase": "begin", "bat": "Verify-RAG.bat",
+                           "runKey": "new-pending", "caller": "test"})
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            rc = brl.main(["should-run", "Verify-RAG.bat"])
+        self.assertEqual(rc, 4)
+        self.assertIn("unconfirmed", buf.getvalue())
+
+    def test_should_run_matching_end_preserves_recent_ok(self):
+        brl.append_record({"phase": "begin", "bat": "Verify-RAG.bat",
+                           "runKey": "completed-one", "caller": "test"})
+        brl.append_record({"phase": "end", "bat": "Verify-RAG.bat",
+                           "runKey": "completed-one", "exit": 0,
+                           "head": "abc1234", "caller": "test"})
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            rc = brl.main(["should-run", "Verify-RAG.bat"])
+        self.assertEqual(rc, 3)
+        self.assertIn("SKIP_RECENT_OK", buf.getvalue())
+
+    def test_should_run_other_bat_begin_does_not_block(self):
+        brl.append_record({"phase": "begin", "bat": "Other.bat",
+                           "runKey": "other-pending", "caller": "test"})
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            rc = brl.main(["should-run", "Verify-RAG.bat"])
+        self.assertEqual(rc, 0)
+        self.assertIn("RUN:", buf.getvalue())
+
+
     def test_should_run_no_history(self):
         buf = io.StringIO()
         with mock.patch("sys.stdout", buf):

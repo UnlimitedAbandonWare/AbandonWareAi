@@ -26,7 +26,13 @@ public class NovaFocusHistoryService {
     public record Page(List<Pair> turns,Long beforeSequence) {}
     public record Context(List<Pair> recent,String summary,List<Pair> relevant,List<com.example.lms.service.ChatConversationContext.Transcript> transcript,
                           NovaFocusSettings.AnswerSelection answerSelection,long settingsVersion,Integer answerLengthChars,boolean quickAnswerEnabled,Boolean webSearchEnabled,NovaFocusSettings.ReasoningPreset reasoningPreset,
-                          String answerInstruction,NovaFocusSettings.AnswerPreset answerPreset) {
+                          String answerInstruction,NovaFocusSettings.AnswerPreset answerPreset,
+                          @com.fasterxml.jackson.annotation.JsonIgnore com.example.lms.service.AttachmentOwnerIdentity requestOwner) {
+        public Context(List<Pair> recent,String summary,List<Pair> relevant,List<com.example.lms.service.ChatConversationContext.Transcript> transcript,
+                       NovaFocusSettings.AnswerSelection selection,long version,Integer length,boolean quick,Boolean web,NovaFocusSettings.ReasoningPreset reasoning,
+                       String instruction,NovaFocusSettings.AnswerPreset preset){
+            this(recent,summary,relevant,transcript,selection,version,length,quick,web,reasoning,instruction,preset,null);
+        }
         public Context(List<Pair> recent,String summary,List<Pair> relevant,List<com.example.lms.service.ChatConversationContext.Transcript> transcript,NovaFocusSettings.AnswerSelection selection,long version,Integer length,boolean quick,Boolean web){
             this(recent,summary,relevant,transcript,selection,version,length,quick,web,NovaFocusSettings.ReasoningPreset.STANDARD,null,null);
         }
@@ -98,25 +104,32 @@ public class NovaFocusHistoryService {
         catch(RuntimeException race){if(!transaction(()->em.find(NovaFocusProfile.class,id)!=null))throw race;}
     }
     private static final int LEGACY_WAKE_LISTEN_MS=8000;
+    private static final String EXPLICIT_WAKE_LISTEN="wakeListenTimeoutExplicit";
     private NovaFocusSettings serverDefaults(){
         var d=NovaFocusSettings.defaults();
         var selection=new NovaFocusSettings.AnswerSelection(NovaFocusSettings.AnswerSelection.Mode.AUTO,null,
             new NovaFocusSettings.Routing(NovaFocusSettings.ExecutionTarget.AUTO,true,List.of("llmrouter.api3")));
         return new NovaFocusSettings(defaultEnabled,d.wakeWord(),d.utteranceQuietMs(),d.followupIdleMs(),
             d.wakeListenTimeoutMs(),d.presentation(),d.recallEnabled(),d.rememberFactsEnabled(),
-            d.snapshot(),selection,d.recentContext(),d.memory(),d.answerLengthChars(),d.quickAnswerEnabled(),d.webSearchEnabled(),d.effectiveReasoningPreset(),d.answerInstruction(),d.answerPreset(),d.cameraWakeWord());
+            d.snapshot(),selection,d.recentContext(),d.memory(),d.answerLengthChars(),d.quickAnswerEnabled(),d.webSearchEnabled(),d.effectiveReasoningPreset(),d.answerInstruction(),d.answerPreset(),d.cameraWakeWord(),null,false,true,null,List.of(),List.of());
     }
     /** Old-default rows upgrade to the walking-mode defaults on read; deliberate choices stay. */
-    private NovaFocusSettings migrateLegacyDefaults(NovaFocusSettings stored){
+    private NovaFocusSettings migrateLegacyDefaults(NovaFocusSettings stored){return migrateLegacyDefaults(stored,false);}
+    private NovaFocusSettings migrateLegacyDefaults(NovaFocusSettings stored,boolean explicitListen){
         var legacySelection=new NovaFocusSettings.AnswerSelection(NovaFocusSettings.AnswerSelection.Mode.FIXED,defaultDisplayModel,
             new NovaFocusSettings.Routing(NovaFocusSettings.ExecutionTarget.AUTO,false,List.of()));
         var selection=Objects.equals(stored.answerSelection(),legacySelection)?serverDefaults().answerSelection():stored.answerSelection();
-        int listen=stored.wakeListenTimeoutMs()==LEGACY_WAKE_LISTEN_MS?NovaFocusSettings.defaults().wakeListenTimeoutMs():stored.wakeListenTimeoutMs();
-        if(selection==stored.answerSelection()&&listen==stored.wakeListenTimeoutMs())return stored;
+        int listen=!explicitListen&&stored.wakeListenTimeoutMs()==LEGACY_WAKE_LISTEN_MS?NovaFocusSettings.defaults().wakeListenTimeoutMs():stored.wakeListenTimeoutMs();
+        Boolean luna=stored.lunaEnabled();String word=stored.lunaWordOrDefault();
+        // Unspecified stored profiles inherit ON; preserve explicit OFF and legacy command ownership.
+        if(luna==null&&!NovaFocusSettings.sameCommand(word,stored.wakeWord())
+            &&!NovaFocusSettings.sameCommand(word,stored.cameraWakeWordOrDefault())&&!NovaFocusSettings.sameCommand(word,stored.exitWordOrDefault())
+            &&(stored.cameraAliases()==null||stored.cameraAliases().stream().noneMatch(a->NovaFocusSettings.sameCommand(word,a))))luna=true;
+        if(selection==stored.answerSelection()&&listen==stored.wakeListenTimeoutMs()&&luna==stored.lunaEnabled())return stored;
         return new NovaFocusSettings(stored.enabled(),stored.wakeWord(),stored.utteranceQuietMs(),stored.followupIdleMs(),
             listen,stored.presentation(),stored.recallEnabled(),stored.rememberFactsEnabled(),stored.snapshot(),
             selection,stored.recentContext(),stored.memory(),stored.answerLengthChars(),stored.quickAnswerEnabled(),
-            stored.webSearchEnabled(),stored.reasoningPreset(),stored.answerInstruction(),stored.answerPreset(),stored.cameraWakeWord(),stored.exitWord());
+            stored.webSearchEnabled(),stored.reasoningPreset(),stored.answerInstruction(),stored.answerPreset(),stored.cameraWakeWord(),stored.exitWord(),stored.gestureTriggerEnabled(),luna,stored.lunaWord(),stored.lunaScripts(),stored.cameraAliases(),stored.lunaScriptIndex(),stored.transcriptCorrection(),stored.waitForUtteranceEnd(),stored.followupContextEnabled(),stored.wakeAliases());
     }
     private NovaFocusSettings decode(String json) {
         if(json==null)return serverDefaults();
@@ -138,7 +151,26 @@ public class NovaFocusHistoryService {
     private LensDisplayPrefs decodeLens(String json,int defaultHintTargetChars){
         var defaults=LensDisplayPrefs.defaults(defaultHintTargetChars);
         if(json==null)return defaults;
-        try{return defaults.patch(mapper.readValue(json,LensDisplayPrefs.Patch.class));}
+        try{
+            var raw=mapper.readTree(json);
+            LensDisplayPrefs.Patch patch;
+            try{patch=mapper.treeToValue(raw,LensDisplayPrefs.Patch.class);}
+            catch(Exception invalid){
+                // sttPolicy is a raw JsonNode and can never fail this decode. Any other top-level
+                // field that cannot decode alone (coerced legacy value, corrupt sub-object like
+                // autoVoiceTrigger) drops out so the rest still load on their Patch defaults.
+                if(!(raw instanceof com.fasterxml.jackson.databind.node.ObjectNode node))throw invalid;
+                var drop=new ArrayList<String>();
+                node.fields().forEachRemaining(entry->{
+                    var probe=mapper.createObjectNode();probe.set(entry.getKey(),entry.getValue());
+                    try{mapper.treeToValue(probe,LensDisplayPrefs.Patch.class);}
+                    catch(Exception bad){drop.add(entry.getKey());}
+                });
+                node.remove(drop);
+                patch=mapper.treeToValue(node,LensDisplayPrefs.Patch.class);
+            }
+            return defaults.fromStored(patch);
+        }
         catch(Exception failure){throw new IllegalStateException("lens_settings_unreadable");}
     }
     /** Presentation preferences reuse a separate purpose row; no Focus revision or conversation is written. */
@@ -152,52 +184,212 @@ public class NovaFocusHistoryService {
         return transaction(()->{var p=locked(owner,LENS_SETTINGS_CHANNEL);
             if(expectedVersion!=null&&p.getSettingsVersion()!=expectedVersion)throw new IllegalArgumentException("lens_settings_conflict");
             var current=decodeLens(p.getSettingsJson(),defaultHintTargetChars);
-            var applied=restoreDefaults?LensDisplayPrefs.defaults(defaultHintTargetChars):current.patch(patch);
+            var applied=restoreDefaults?current.restoredDefaults(defaultHintTargetChars):current.patch(patch);
             try{p.setSettingsJson(mapper.writeValueAsString(applied));}
             catch(Exception failure){throw new IllegalStateException("lens_settings_unwritable");}
             p.setSettingsVersion(p.getSettingsVersion()+1);return new LensSettings(p.getSettingsVersion(),applied);
         });
     }
+    private static final String MEMORY_DEFAULTS_VERSION="memoryDefaultsVersion";
+    private static final int MEMORY_DEFAULTS_CURRENT=1;
+    private com.fasterxml.jackson.databind.node.ObjectNode memoryDefaultsNode(String json) {
+        try {
+            var raw=mapper.readTree(json);
+            if(raw instanceof com.fasterxml.jackson.databind.node.ObjectNode node)return node;
+            throw new IllegalStateException("focus_settings_unreadable");
+        }catch(Exception invalid){throw new IllegalStateException("focus_settings_unreadable",invalid);}
+    }
+    private boolean memoryDefaultsMigrationNeeded(NovaFocusProfile profile) {
+        // No stored JSON already uses the new defaults, without creating a row or writing.
+        if(profile.getSettingsJson()==null)return false;
+        var node=memoryDefaultsNode(profile.getSettingsJson());
+        var marker=node.get(MEMORY_DEFAULTS_VERSION);
+        if(marker!=null&&!marker.isNull()){
+            if(!marker.isIntegralNumber()||!marker.canConvertToInt()||marker.intValue()<0)
+                throw new IllegalStateException("focus_settings_unreadable");
+            if(marker.intValue()>=MEMORY_DEFAULTS_CURRENT)return false;
+        }
+        var current=decode(profile.getSettingsJson());
+        return !current.rememberFactsEnabled()||!current.effectiveRememberFactsEnabled();
+    }
+    private void migrateMemoryDefaults(NovaFocusProfile profile) {
+        if(LENS_SETTINGS_CHANNEL.equals(profile.getChannel())||!memoryDefaultsMigrationNeeded(profile))return;
+        // A second first-reader may have seen the old row in this persistence context.
+        em.refresh(profile,LockModeType.PESSIMISTIC_WRITE);
+        if(!memoryDefaultsMigrationNeeded(profile))return;
+        var current=decode(profile.getSettingsJson());
+        var node=memoryDefaultsNode(profile.getSettingsJson());
+        node.put("rememberFactsEnabled",true);
+        var mode=current.memoryOrDefault().mode();
+        if(mode==NovaFocusSettings.Memory.Mode.OFF||mode==NovaFocusSettings.Memory.Mode.RECALL){
+            node.put("recallEnabled",current.effectiveRecallEnabled());
+            ((com.fasterxml.jackson.databind.node.ObjectNode)node.get("memory")).putNull("mode");
+        }
+        node.put(MEMORY_DEFAULTS_VERSION,MEMORY_DEFAULTS_CURRENT);
+        try{
+            // Validate before either entity field is changed; preserve all unrelated JSON fields.
+            mapper.treeToValue(node,NovaFocusSettings.class);
+            var json=mapper.writeValueAsString(node);
+            profile.setSettingsJson(json);profile.setSettingsVersion(profile.getSettingsVersion()+1);
+        }catch(Exception invalid){throw new IllegalStateException("focus_settings_unreadable",invalid);}
+    }
     public Settings settings(String owner,String channel) {
         return transaction(()->{var p=em.find(NovaFocusProfile.class,scope(owner,channel));
-            return p==null?new Settings(0,serverDefaults()):new Settings(p.getSettingsVersion(),migrateLegacyDefaults(decode(p.getSettingsJson())));});
+            if(p==null)return new Settings(0,serverDefaults());
+            migrateMemoryDefaults(p);
+            boolean explicitListen=p.getSettingsJson()!=null&&memoryDefaultsNode(p.getSettingsJson()).path(EXPLICIT_WAKE_LISTEN).asBoolean(false);
+            return new Settings(p.getSettingsVersion(),migrateLegacyDefaults(decode(p.getSettingsJson()),explicitListen));});
     }
     public Settings settings(String owner,String channel,long expected,NovaFocusSettings value) {
         Objects.requireNonNull(value);ensure(owner,channel);
-        return transaction(()->{var p=locked(owner,channel);
+        return transaction(()->{
+            var p=locked(owner,channel);
             if(p.getSettingsVersion()!=expected)throw new IllegalArgumentException("focus_settings_conflict");
-            var merged=value;
-            if(value.snapshot()==null||value.snapshot().cameraAllowed()==null||value.answerSelection()==null||value.answerSelection().routing()==null||value.recentContext()==null||value.memory()==null||value.answerLengthChars()==null||value.quickAnswerEnabled()==null||value.webSearchEnabled()==null||value.reasoningPreset()==null||value.answerInstruction()==null||value.answerPreset()==null||value.cameraWakeWord()==null||value.exitWord()==null){ // Omitted optional blocks preserve server-owned values.
-                var stored=decode(p.getSettingsJson());
-                var selection=value.answerSelection()==null?stored.answerSelection():value.answerSelection();
-                if(p.getSettingsJson()!=null&&value.answerSelection()!=null&&value.answerSelection().routing()==null&&stored.answerSelection()!=null)
-                    selection=new NovaFocusSettings.AnswerSelection(selection.mode(),selection.modelId(),stored.answerSelection().routing());
-                var snapshot=value.snapshot()==null?stored.snapshot():value.snapshot();
-                // 구 클라이언트가 cameraAllowed를 생략하면 저장값을 유지한다(자동 촬영 토글만내도 권한이 풀리지 않게).
-                if(value.snapshot()!=null&&value.snapshot().cameraAllowed()==null&&stored.snapshot()!=null&&stored.snapshot().cameraAllowed()!=null)
-                    snapshot=new NovaFocusSettings.Snapshot(snapshot.enabled(),snapshot.source(),stored.snapshot().cameraAllowed());
-                merged=new NovaFocusSettings(value.enabled(),value.wakeWord(),value.utteranceQuietMs(),value.followupIdleMs(),
-                    value.wakeListenTimeoutMs(),value.presentation(),value.recallEnabled(),value.rememberFactsEnabled(),
-                    snapshot,
-                    selection,value.recentContext()==null?stored.recentContext():value.recentContext(),
-                    value.memory()==null?stored.memory():value.memory(),
-                    value.answerLengthChars()==null?stored.answerLengthChars():value.answerLengthChars(),
-                    value.quickAnswerEnabled()==null?stored.quickAnswerEnabled():value.quickAnswerEnabled(),
-                    value.webSearchEnabled()==null?stored.webSearchEnabled():value.webSearchEnabled(),
-                    value.reasoningPreset()==null?stored.effectiveReasoningPreset():value.reasoningPreset(),
-                    value.answerInstruction()==null?stored.answerInstruction():value.answerInstruction(),
-                    value.answerPreset()==null?stored.answerPreset():value.answerPreset(),
-                    value.cameraWakeWord()==null?stored.cameraWakeWord():value.cameraWakeWord(),
-                    value.exitWord()==null?stored.exitWord():value.exitWord());
-            }
-            // Validate new saves with the actual matcher after legacy-field merge;
-            // decoding existing profiles retains its compatibility contract.
-            var sameWake=NovaWakeMatcher.find(merged.wakeWord(),merged.cameraWakeWordOrDefault());
-            if(sameWake.isPresent()&&sameWake.get().start()==0&&sameWake.get().end()==merged.wakeWord().length())throw new IllegalArgumentException("invalid_nova_settings");
-            try{p.setSettingsJson(mapper.writeValueAsString(merged));}catch(Exception e){throw new IllegalArgumentException("invalid_nova_settings");}
-            p.setSettingsVersion(expected+1);return new Settings(p.getSettingsVersion(),merged);});
+            return writeSettingsLocked(p,expected,value,true);
+        });
     }
-    /** Opening alone creates the unique durable room, never a user message. */
+    public Settings settingsPatch(String owner,String channel,long expected,com.fasterxml.jackson.databind.JsonNode patch){
+        if(patch==null||!patch.isObject())throw new IllegalArgumentException("invalid_nova_settings");
+        var reset=patch.get("resetWebSearchPolicy");
+        if(reset!=null&&!reset.isBoolean())throw new IllegalArgumentException("invalid_nova_settings");
+        boolean resetWeb=reset!=null&&reset.booleanValue();
+        if(resetWeb&&patch.hasNonNull("webSearchEnabled"))throw new IllegalArgumentException("invalid_nova_settings");
+        var changes=(com.fasterxml.jackson.databind.node.ObjectNode)patch.deepCopy();
+        changes.remove("resetWebSearchPolicy"); // One-shot action, never a persisted setting.
+        ensure(owner,channel);
+        return transaction(()->{
+            var p=locked(owner,channel);
+            if(p.getSettingsVersion()!=expected)throw new IllegalArgumentException("focus_settings_conflict");
+            var stored=decode(p.getSettingsJson());
+            var node=(com.fasterxml.jackson.databind.node.ObjectNode)mapper.valueToTree(stored);
+            mergeSettingsPatch(node,changes,"");
+            if(resetWeb)node.putNull("webSearchEnabled");
+            // A script-list edit without an explicit new index retains the nearest valid selection.
+            if(changes.path("lunaScripts").isArray()&&!changes.hasNonNull("lunaScriptIndex")){
+                var index=node.get("lunaScriptIndex");int last=Math.max(0,changes.path("lunaScripts").size()-1);
+                if(index!=null&&index.isIntegralNumber()&&index.intValue()>last)node.put("lunaScriptIndex",last);
+            }
+            NovaFocusSettings value;
+            try{
+                value=mapper.readerFor(NovaFocusSettings.class)
+                    .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+                    .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES)
+                    .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_NUMBERS_FOR_ENUMS)
+                    .readValue(node.traverse(mapper));
+            }catch(Exception invalid){throw new IllegalArgumentException("invalid_nova_settings");}
+            return writeSettingsLocked(p,expected,value,changes.has("wakeListenTimeoutMs"),resetWeb);
+        });
+    }
+    private void mergeSettingsPatch(com.fasterxml.jackson.databind.node.ObjectNode target,
+                                    com.fasterxml.jackson.databind.JsonNode patch,String path){
+        var fields=patch.fields();
+        while(fields.hasNext()){
+            var field=fields.next();String key=field.getKey(),child=path.isEmpty()?key:path+"."+key;
+            var value=field.getValue();
+            if(value.isNull()&&preserveSettingsNull(child))continue;
+            if(value.isObject()){
+                var existing=target.get(key);
+                com.fasterxml.jackson.databind.node.ObjectNode object;
+                if(existing!=null&&existing.isObject())object=(com.fasterxml.jackson.databind.node.ObjectNode)existing;
+                else{
+                    object=settingsBlockDefaults(child);
+                    target.set(key,object);
+                }
+                mergeSettingsPatch(object,value,child);
+            }else target.set(key,value.deepCopy());
+        }
+    }
+    private static boolean preserveSettingsNull(String path){
+        return Set.of("snapshot","answerSelection","recentContext","memory","answerLengthChars",
+            "quickAnswerEnabled","webSearchEnabled","reasoningPreset","answerInstruction","answerPreset",
+            "cameraWakeWord","exitWord","gestureTriggerEnabled","lunaEnabled","lunaWord","lunaScripts",
+            "cameraAliases","lunaScriptIndex","transcriptCorrection","waitForUtteranceEnd","followupContextEnabled","snapshot.cameraAllowed","answerSelection.routing","wakeAliases").contains(path);
+    }
+    private com.fasterxml.jackson.databind.node.ObjectNode settingsBlockDefaults(String path){
+        Object value=switch(path){
+            case "presentation"->NovaFocusSettings.Presentation.defaults();
+            case "snapshot"->NovaFocusSettings.Snapshot.defaults();
+            case "answerSelection"->NovaFocusSettings.AnswerSelection.defaults();
+            case "answerSelection.routing"->new NovaFocusSettings.Routing(NovaFocusSettings.ExecutionTarget.AUTO,false,List.of());
+            case "recentContext"->NovaFocusSettings.RecentContext.defaults();
+            case "memory"->NovaFocusSettings.Memory.defaults();
+            case "transcriptCorrection"->NovaFocusSettings.TranscriptCorrection.defaults();
+            default->null;
+        };
+        return value==null?mapper.createObjectNode():(com.fasterxml.jackson.databind.node.ObjectNode)mapper.valueToTree(value);
+    }
+    private Settings writeSettingsLocked(NovaFocusProfile p,long expected,NovaFocusSettings value,boolean explicitListen){
+        return writeSettingsLocked(p,expected,value,explicitListen,false);
+    }
+    private Settings writeSettingsLocked(NovaFocusProfile p,long expected,NovaFocusSettings value,boolean explicitListen,boolean clearWebSearchPolicy){
+        var merged=value;
+        if(value.snapshot()==null||value.snapshot().cameraAllowed()==null||value.answerSelection()==null||value.answerSelection().routing()==null||value.recentContext()==null||value.memory()==null||value.answerLengthChars()==null||value.quickAnswerEnabled()==null||value.webSearchEnabled()==null||value.reasoningPreset()==null||value.answerInstruction()==null||value.answerPreset()==null||value.cameraWakeWord()==null||value.exitWord()==null||value.gestureTriggerEnabled()==null||value.lunaEnabled()==null||value.lunaWord()==null||value.lunaScripts()==null||value.cameraAliases()==null||value.lunaScriptIndex()==null||value.transcriptCorrection()==null||value.waitForUtteranceEnd()==null||value.followupContextEnabled()==null||value.wakeAliases()==null){ // Omitted optional blocks preserve server-owned values.
+            var stored=decode(p.getSettingsJson());
+            var selection=value.answerSelection()==null?stored.answerSelection():value.answerSelection();
+            if(p.getSettingsJson()!=null&&value.answerSelection()!=null&&value.answerSelection().routing()==null&&stored.answerSelection()!=null)
+                selection=new NovaFocusSettings.AnswerSelection(selection.mode(),selection.modelId(),stored.answerSelection().routing());
+            var snapshot=value.snapshot()==null?stored.snapshot():value.snapshot();
+            // 구 클라이언트가 cameraAllowed를 생략하면 저장값을 유지한다(자동 촬영 토글만내도 권한이 풀리지 않게).
+            if(value.snapshot()!=null&&stored.snapshot()!=null
+                    &&value.snapshot().cameraAllowed()==null&&stored.snapshot().cameraAllowed()!=null)
+                snapshot=new NovaFocusSettings.Snapshot(snapshot.enabled(),snapshot.source(),
+                    value.snapshot().cameraAllowed()==null?stored.snapshot().cameraAllowed():value.snapshot().cameraAllowed(),
+                    value.snapshot().lensMode());
+            merged=new NovaFocusSettings(value.enabled(),value.wakeWord(),value.utteranceQuietMs(),value.followupIdleMs(),
+                value.wakeListenTimeoutMs(),value.presentation(),value.recallEnabled(),value.rememberFactsEnabled(),
+                snapshot,
+                selection,value.recentContext()==null?stored.recentContext():value.recentContext(),
+                value.memory()==null?stored.memory():value.memory(),
+                value.answerLengthChars()==null?stored.answerLengthChars():value.answerLengthChars(),
+                value.quickAnswerEnabled()==null?stored.quickAnswerEnabled():value.quickAnswerEnabled(),
+                clearWebSearchPolicy?null:(value.webSearchEnabled()==null?stored.webSearchEnabled():value.webSearchEnabled()),
+                value.reasoningPreset()==null?stored.effectiveReasoningPreset():value.reasoningPreset(),
+                value.answerInstruction()==null?stored.answerInstruction():value.answerInstruction(),
+                value.answerPreset()==null?stored.answerPreset():value.answerPreset(),
+                value.cameraWakeWord()==null?stored.cameraWakeWord():value.cameraWakeWord(),
+                value.exitWord()==null?stored.exitWord():value.exitWord(),
+                value.gestureTriggerEnabled()==null?stored.gestureTriggerEnabled():value.gestureTriggerEnabled(),
+                value.lunaEnabled()==null?stored.lunaEnabled():value.lunaEnabled(),
+                value.lunaWord()==null?stored.lunaWord():value.lunaWord(),
+                value.lunaScripts()==null?stored.lunaScripts():value.lunaScripts(),
+                value.cameraAliases()==null?stored.cameraAliases():value.cameraAliases(),
+                value.lunaScriptIndex()==null?stored.lunaScriptIndex():value.lunaScriptIndex(),
+                value.transcriptCorrection()==null?stored.transcriptCorrection():value.transcriptCorrection(),
+                value.waitForUtteranceEnd()==null?stored.waitForUtteranceEnd():value.waitForUtteranceEnd(),
+                value.followupContextEnabled()==null?stored.followupContextEnabled():value.followupContextEnabled(),
+                value.wakeAliases()==null?stored.wakeAliases():value.wakeAliases());
+        }
+        // Validate new saves with the actual matcher after legacy-field merge;
+        // decoding existing profiles retains its compatibility contract.
+        if(merged.lunaScriptIndex()!=null&&merged.lunaScriptIndex()>Math.max(0,merged.lunaScriptsOrDefault().size()-1)){
+            if(value.lunaScriptIndex()!=null)throw new IllegalArgumentException("invalid_nova_luna_script_index");
+            try{
+                var node=(com.fasterxml.jackson.databind.node.ObjectNode)mapper.valueToTree(merged);
+                node.put("lunaScriptIndex",Math.max(0,merged.lunaScriptsOrDefault().size()-1));
+                merged=mapper.treeToValue(node,NovaFocusSettings.class);
+            }catch(Exception invalid){throw new IllegalArgumentException("invalid_nova_luna_script_index");}
+        }
+
+        merged.validateCameraAliases();
+        merged.validateWakeAliases();
+        var sameWake=NovaWakeMatcher.find(merged.wakeWord(),merged.cameraWakeWordOrDefault());
+        if(sameWake.isPresent()&&sameWake.get().start()==0&&sameWake.get().end()==merged.wakeWord().length())throw new IllegalArgumentException("invalid_nova_settings");
+        try{
+            // Normalize only Luna using final merged commands; keep every other saved field intact.
+            if(merged.lunaEnabled()==null&&Boolean.TRUE.equals(migrateLegacyDefaults(merged).lunaEnabled())){
+                var node=(com.fasterxml.jackson.databind.node.ObjectNode)mapper.valueToTree(merged);node.put("lunaEnabled",true);
+                merged=mapper.treeToValue(node,NovaFocusSettings.class);
+            }
+            var settingsNode=(com.fasterxml.jackson.databind.node.ObjectNode)mapper.valueToTree(merged);
+            // A new explicit timeout must not be reclassified as the old 8000ms default on read.
+            if(explicitListen||p.getSettingsJson()!=null&&memoryDefaultsNode(p.getSettingsJson()).path(EXPLICIT_WAKE_LISTEN).asBoolean(false))
+                settingsNode.put(EXPLICIT_WAKE_LISTEN,true);
+            settingsNode.put(MEMORY_DEFAULTS_VERSION,MEMORY_DEFAULTS_CURRENT);
+            p.setSettingsJson(mapper.writeValueAsString(settingsNode));
+        }catch(Exception e){throw new IllegalArgumentException("invalid_nova_settings");}
+        p.setSettingsVersion(expected+1);return new Settings(p.getSettingsVersion(),merged);
+    }
+
     public Long open(String owner,String channel) {
         ensure(owner,channel);
         return transaction(()->room(locked(owner,channel)).getId());
@@ -252,7 +444,7 @@ public class NovaFocusHistoryService {
                 .setParameter("p",p.getId()).executeUpdate();return null;});
     }
     public boolean terminal(String owner,String channel,String id,String state,String answer) {
-        if(!Set.of("COMPLETED","CANCELLED","OUTCOME_UNKNOWN").contains(state))throw new IllegalArgumentException("invalid_focus_terminal");
+        if(!Set.of("COMPLETED","UNAVAILABLE","CANCELLED","OUTCOME_UNKNOWN").contains(state))throw new IllegalArgumentException("invalid_focus_terminal");
         return transaction(()->{
             var p=locked(owner,channel);
             var turn=em.find(NovaFocusAcceptance.class,id,LockModeType.PESSIMISTIC_WRITE);

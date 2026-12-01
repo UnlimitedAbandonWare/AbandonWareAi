@@ -320,11 +320,15 @@ class ChatApiControllerInputGuardTest {
                 .block();
 
         assertNotNull(events);
-        assertEquals(1, events.size());
+        assertEquals(2, events.size());
         ChatStreamEvent body = events.get(0).data();
         assertNotNull(body);
         assertEquals("error", body.type());
         assertEquals("bad_request", body.data());
+        ChatStreamEvent terminal = events.get(1).data();
+        assertNotNull(terminal);
+        assertEquals("final", terminal.type());
+        assertEquals("", terminal.data());
         verifyNoInteractions(historyService, chatService, settingsService, ownerKeyResolver);
     }
 
@@ -437,9 +441,11 @@ class ChatApiControllerInputGuardTest {
                 .block();
 
         assertNotNull(events);
-        assertEquals(1, events.size());
+        assertEquals(2, events.size());
         assertEquals("error", events.get(0).data().type());
         assertEquals("session_forbidden", events.get(0).data().data());
+        assertEquals("final", events.get(1).data().type());
+        assertEquals("", events.get(1).data().data());
         verifyNoInteractions(chatService);
     }
 
@@ -1313,15 +1319,19 @@ class ChatApiControllerInputGuardTest {
         assertNotNull(missingEvents);
         assertNotNull(foreignTokenlessEvents);
         assertNotNull(missingTokenlessEvents);
-        assertEquals(1, foreignEvents.size());
-        assertEquals(1, missingEvents.size());
-        assertEquals(1, foreignTokenlessEvents.size());
-        assertEquals(1, missingTokenlessEvents.size());
+        assertEquals(2, foreignEvents.size());
+        assertEquals(2, missingEvents.size());
+        assertEquals(2, foreignTokenlessEvents.size());
+        assertEquals(2, missingTokenlessEvents.size());
         assertEquals("run_not_found_or_replaced", foreignEvents.get(0).data().data());
         assertEquals(foreignEvents.get(0).data().data(), missingEvents.get(0).data().data());
         assertEquals("run_not_found_or_replaced", foreignTokenlessEvents.get(0).data().data());
         assertEquals(foreignTokenlessEvents.get(0).data().data(),
                 missingTokenlessEvents.get(0).data().data());
+        assertEquals("final", foreignEvents.get(1).data().type());
+        assertEquals(foreignEvents.get(1).data().data(), missingEvents.get(1).data().data());
+        assertEquals(foreignTokenlessEvents.get(1).data().data(),
+                missingTokenlessEvents.get(1).data().data());
         verifyNoInteractions(chatService);
     }
 
@@ -2184,8 +2194,9 @@ class ChatApiControllerInputGuardTest {
                 .collectList()
                 .block(Duration.ofSeconds(1));
 
-        assertEquals(1, events.size());
+        assertEquals(2, events.size());
         assertEquals("run_not_found_or_replaced", events.get(0).data().data());
+        assertEquals("final", events.get(1).data().type());
         assertTrue(runRegistry.isRunning(140L));
         verifyNoInteractions(chatService);
         runRegistry.cancelExact(140L, active.context().clientToken());

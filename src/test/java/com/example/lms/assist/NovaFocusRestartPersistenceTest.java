@@ -49,14 +49,16 @@ class NovaFocusRestartPersistenceTest {
             var focusJson=mapper.valueToTree(NovaFocusSettings.defaults());((com.fasterxml.jackson.databind.node.ObjectNode)focusJson).put("answerLengthChars",480);
             first.history().settings(focusOwner,channel,0,mapper.treeToValue(focusJson,NovaFocusSettings.class));
             var controller=display(first.history(),sessions,owners);var http=displayRequest(channel);
-            var view=controller.phoneTest(new DisplayConversateController.Connection(null,0,client),http).getBody();
+            var prepared=controller.phoneTest(new DisplayConversateController.Connection(null,0,client),http).getBody();
+            var view=controller.phoneTest(new DisplayConversateController.Connection(prepared.assistId(),prepared.epoch(),client,true,false),http).getBody();
             var json=mapper.valueToTree(Map.of("assistId",view.assistId(),"epoch",view.epoch(),"clientId",client,"display",Map.of("hintFontPx",36),"expectedSettingsVersion",0));
             var saved=controller.lensSettings(mapper.treeToValue(json,DisplayConversateController.LensSettings.class),http).getBody();
             assertEquals(36,((Map<?,?>)saved.testStatus().get("lensDisplay")).get("hintFontPx"));
         }
         try(var second=open(url);var sessions=new ConversateSessionService()){
             var controller=display(second.history(),sessions,owners);var http=displayRequest(channel);
-            var view=controller.phoneTest(new DisplayConversateController.Connection(null,0,client),http).getBody();
+            var prepared=controller.phoneTest(new DisplayConversateController.Connection(null,0,client),http).getBody();
+            var view=controller.phoneTest(new DisplayConversateController.Connection(prepared.assistId(),prepared.epoch(),client,true,false),http).getBody();
             assertEquals(36,((Map<?,?>)view.testStatus().get("lensDisplay")).get("hintFontPx"));
             assertEquals(1L,((Number)view.testStatus().get("lensSettingsVersion")).longValue());
             assertEquals(480,second.history().settings(focusOwner,channel).settings().effectiveAnswerLengthChars());

@@ -1,6 +1,7 @@
 ---
 name: demo1-codex-auth-model-browser-matrix
-description: Use after Codex patches /chat, streaming, error display or chat UI — open the browser and test across chatgpt-oauth models with varied prompts and symptom-driven gestures, then fix only failing cells.
+description: "Use after Codex patches /chat, streaming, or chat UI - browser matrix test · 브라우저 매트릭스"
+# Use after Codex patches /chat, streaming, or chat UI - browser matrix test.
 ---
 
 # demo1 Codex auth-model browser matrix

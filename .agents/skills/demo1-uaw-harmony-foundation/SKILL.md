@@ -1,13 +1,14 @@
 ---
 name: demo1-uaw-harmony-foundation
-description: Use when a demo-1 session must lay UAW/Abandon_X harmony foundation rails (spine probe, spine matrix, setup-order docs) before any product patch — read-only observation only; product code stays Codex-owned
+description: "Use when a demo-1 session must lay UAW/Abandon_X harmony foundation rails · UAW 레일"
+# Use when a demo-1 session must lay UAW/Abandon_X harmony foundation rails.
 ---
 
 # demo1 UAW Harmony Foundation
 
 UAW/Abandon_X 큰 그림과 live 스파인의 **조화 밑밥**을 만드는 진입 스킬.
 기능 로직 패치 전에 도구·탐침·지도를 정렬한다. 제품 코드(main/java, static,
-plans, application*)는 Codex MAX-PUSH/승인 소유 — 이 스킬은 읽기 전용 관측과
+plans, application*)는 Codex 승인 소유 — 이 스킬은 읽기 전용 관측과
 `docs/diagnostics/`·`scripts/`·`.agents/` 산출물만 만든다.
 
 ## Entry
@@ -41,7 +42,7 @@ plans, application*)는 Codex MAX-PUSH/승인 소유 — 이 스킬은 읽기 �
 - 제품 소스/JS/plans/설정 값 패치, `allow-bean-definition-overriding` 도입,
   dormant(`com.abandonware.*`, 루트 패키지)/zerobreak 계보 활성화, ABSENT
   이름(GRANDAS, JamminiMemory.atomic.yaml) 복제, 새 autoconfig 남발.
-- Codex MAX-PUSH lease와 겹치는 파일 수정(→ HOLD). commit/push.
+- Codex 세션의 live lease와 겹치는 파일 수정(→ HOLD). commit/push.
 - 포트폴리오 수치를 Done 근거로 사용. 스킬 남발(이 스킬이 유일 진입점).
 
 ## Verify / report

@@ -20,6 +20,7 @@ import com.example.lms.util.FutureTechDetector;
 import com.example.lms.util.QueryTypeHeuristics;
 import com.example.lms.domain.enums.VisionMode;
 import com.example.lms.guard.GuardProfileProps;
+import com.example.lms.service.rag.auth.DomainProfileLoader;
 
 import ai.abandonware.nova.orch.trace.OrchTrace;
 
@@ -41,6 +42,20 @@ public class EvidenceAwareGuard {
 
     @Autowired(required = false)
     private GuardProfileProps guardProfileProps;
+
+    @Autowired(required = false)
+    private DomainProfileLoader domainProfileLoader = DefaultDomainProfiles.INSTANCE;
+
+    // Standalone guard callers use the same built-in profiles as the injected loader.
+    private static final class DefaultDomainProfiles {
+        private static final DomainProfileLoader INSTANCE = load();
+
+        private static DomainProfileLoader load() {
+            DomainProfileLoader profiles = new DomainProfileLoader(null);
+            profiles.load();
+            return profiles;
+        }
+    }
 
     private static void traceBestEffortFailure(String key, Throwable ex) {
         try {
@@ -1250,7 +1265,7 @@ public class EvidenceAwareGuard {
         return new DegradedEvidenceIntent(official, changelog);
     }
 
-    private static java.util.List<EvidenceDoc> prioritizeDegradedEvidenceDocs(
+    private java.util.List<EvidenceDoc> prioritizeDegradedEvidenceDocs(
             java.util.List<EvidenceDoc> docs,
             DegradedEvidenceIntent intent) {
         if (docs == null || docs.size() < 2 || intent == null || !intent.officialOrChangelog()) {
@@ -1262,7 +1277,7 @@ public class EvidenceAwareGuard {
         return docs;
     }
 
-    private static int countPriorityEvidence(java.util.List<EvidenceDoc> docs, DegradedEvidenceIntent intent) {
+    private int countPriorityEvidence(java.util.List<EvidenceDoc> docs, DegradedEvidenceIntent intent) {
         if (docs == null || docs.isEmpty() || intent == null || !intent.officialOrChangelog()) {
             return 0;
         }
@@ -1275,12 +1290,15 @@ public class EvidenceAwareGuard {
         return count;
     }
 
-    private static int degradedEvidenceIntentScore(EvidenceDoc doc, DegradedEvidenceIntent intent) {
+    private int degradedEvidenceIntentScore(EvidenceDoc doc, DegradedEvidenceIntent intent) {
         if (doc == null || intent == null || !intent.officialOrChangelog()) {
             return 0;
         }
+        if (!hasOfficialDegradedSource(doc)) {
+            return 0;
+        }
         String text = searchableEvidenceText(
-                safeString(doc.id()) + " "
+                safeString(degradedSourceLocator(doc)) + " "
                         + safeString(doc.title()) + " "
                         + safeString(doc.snippet()));
         int score = 0;
@@ -1296,25 +1314,47 @@ public class EvidenceAwareGuard {
             }
         }
         if (intent.official()) {
-            if (degradedContainsAny(text,
-                    "official", "official docs", "official documentation", "documentation",
-                    "api reference", "developer", "developers", "docs.", "/docs",
-                    "platform.openai.com/docs", "developers.openai.com",
-                    "openai.com/changelog", "learn.microsoft.com", "developer.apple.com",
-                    "cloud.google.com", "docs.aws.amazon.com", "docs.github.com")) {
-                score += 6;
-            }
-            if (degradedContainsAny(text, "github.com/") && degradedContainsAny(text, "/releases", "release")) {
-                score += 4;
-            }
-        }
-        boolean communityOrPersonal = degradedContainsAny(text,
-                "reddit", "stackoverflow", "medium.com", "velog", "tistory",
-                "wikipedia", "community", "forum", "personal.", "개인 블로그");
-        if (communityOrPersonal) {
-            score = Math.min(score - 5, 0);
+            score += 6;
         }
         return score;
+    }
+
+    private static String degradedSourceLocator(EvidenceDoc doc) {
+        return doc.url() == null || doc.url().isBlank() ? doc.id() : doc.url();
+    }
+
+    private boolean hasOfficialDegradedSource(EvidenceDoc doc) {
+        String locator = degradedSourceLocator(doc);
+        if (locator == null || locator.isBlank()) {
+            return false;
+        }
+        try {
+            java.net.URI uri = java.net.URI.create(locator.strip());
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (!("https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme))
+                    || host == null || host.isBlank() || uri.getRawUserInfo() != null) {
+                return false;
+            }
+            // Source provenance comes from the actual host, never from a title or snippet.
+            // Keep community/personal origins excluded even under an official vendor suffix.
+            String origin = host.toLowerCase(Locale.ROOT);
+            for (String platform : List.of("reddit.com", "stackoverflow.com", "medium.com", "velog.io",
+                    "tistory.com", "wikipedia.org")) {
+                if (com.example.lms.service.rag.auth.DomainWhitelist.matchesAllowlistHost(origin, platform)) {
+                    return false;
+                }
+            }
+            for (String label : origin.split("\\.")) {
+                if (List.of("community", "forum", "forums", "personal").contains(label)) {
+                    return false;
+                }
+            }
+            return domainProfileLoader.isAllowedByProfile(uri.toASCIIString(), "official");
+        } catch (IllegalArgumentException ex) {
+            log.debug("[guard] invalid degraded evidence locator type={}", errorType(ex));
+            return false;
+        }
     }
 
     private static String searchableEvidenceText(String raw) {

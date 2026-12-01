@@ -50,7 +50,7 @@ public final class ContextPropagation {
         final GuardContext guardRef = capturedGuard;
 
         final Map<String, Object> capturedTrace = TraceStore.context();
-        final TimeBudget capturedBudget = TimeBudgetContext.get();
+        final TimeBudget capturedBudget = TimeBudgetContext.scopedBudget();
         final var capturedRun = com.example.lms.service.chat.ChatRunExecutionContext.current();
         final boolean acceptedExecution = com.example.lms.service.chat.ChatRunExecutionContext.isAcceptedExecution();
         final var capturedPurpose = com.example.lms.assist.JevDecisionScope.capture();
@@ -60,7 +60,7 @@ public final class ContextPropagation {
             final Map<String, String> prevMdc = MDC.getCopyOfContextMap();
             final GuardContext prevGuard = safeGetGuard();
             final Map<String, Object> prevTrace = TraceStore.context();
-            final TimeBudget prevBudget = TimeBudgetContext.get();
+            final TimeBudget prevBudget = TimeBudgetContext.scopedBudget();
             try (var runBinding = capturedRun != null ? com.example.lms.service.chat.ChatRunExecutionContext.bind(capturedRun)
                     : acceptedExecution ? com.example.lms.service.chat.ChatRunExecutionContext.bindAcceptedTask() : null;
                  var purposeBinding = capturedPurpose == null ? null : com.example.lms.assist.JevDecisionScope.bind(capturedPurpose);
@@ -103,7 +103,7 @@ public final class ContextPropagation {
         final GuardContext guardRef = capturedGuard;
 
         final Map<String, Object> capturedTrace = TraceStore.context();
-        final TimeBudget capturedBudget = TimeBudgetContext.get();
+        final TimeBudget capturedBudget = TimeBudgetContext.scopedBudget();
         final var capturedRun = com.example.lms.service.chat.ChatRunExecutionContext.current();
         final boolean acceptedExecution = com.example.lms.service.chat.ChatRunExecutionContext.isAcceptedExecution();
         final var capturedPurpose = com.example.lms.assist.JevDecisionScope.capture();
@@ -113,7 +113,7 @@ public final class ContextPropagation {
             final Map<String, String> prevMdc = MDC.getCopyOfContextMap();
             final GuardContext prevGuard = safeGetGuard();
             final Map<String, Object> prevTrace = TraceStore.context();
-            final TimeBudget prevBudget = TimeBudgetContext.get();
+            final TimeBudget prevBudget = TimeBudgetContext.scopedBudget();
             try (var runBinding = capturedRun != null ? com.example.lms.service.chat.ChatRunExecutionContext.bind(capturedRun)
                     : acceptedExecution ? com.example.lms.service.chat.ChatRunExecutionContext.bindAcceptedTask() : null;
                  var purposeBinding = capturedPurpose == null ? null : com.example.lms.assist.JevDecisionScope.bind(capturedPurpose);
@@ -145,7 +145,7 @@ public final class ContextPropagation {
         final GuardContext guardRef = capturedGuard;
 
         final Map<String, Object> capturedTrace = TraceStore.context();
-        final TimeBudget capturedBudget = TimeBudgetContext.get();
+        final TimeBudget capturedBudget = TimeBudgetContext.scopedBudget();
         final var capturedRun = com.example.lms.service.chat.ChatRunExecutionContext.current();
         final boolean acceptedExecution = com.example.lms.service.chat.ChatRunExecutionContext.isAcceptedExecution();
         final var capturedPurpose = com.example.lms.assist.JevDecisionScope.capture();
@@ -155,7 +155,7 @@ public final class ContextPropagation {
             final Map<String, String> prevMdc = MDC.getCopyOfContextMap();
             final GuardContext prevGuard = safeGetGuard();
             final Map<String, Object> prevTrace = TraceStore.context();
-            final TimeBudget prevBudget = TimeBudgetContext.get();
+            final TimeBudget prevBudget = TimeBudgetContext.scopedBudget();
             try (var runBinding = capturedRun != null ? com.example.lms.service.chat.ChatRunExecutionContext.bind(capturedRun)
                     : acceptedExecution ? com.example.lms.service.chat.ChatRunExecutionContext.bindAcceptedTask() : null;
                  var purposeBinding = capturedPurpose == null ? null : com.example.lms.assist.JevDecisionScope.bind(capturedPurpose);

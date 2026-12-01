@@ -7,6 +7,7 @@ import java.util.Locale
 
 plugins {
     java
+    jacoco
     id("org.springframework.boot") version "3.3.4"
 }
 
@@ -55,6 +56,11 @@ if (awxSplitBuildOutputs) {
 
 java {
     sourceCompatibility = JavaVersion.VERSION_17
+}
+
+// The optimized dev JVM's 48 MiB cache exhausted adapters during /chat RAG.
+tasks.withType<org.springframework.boot.gradle.tasks.run.BootRun>().configureEach {
+    jvmArgs("-XX:ReservedCodeCacheSize=128m")
 }
 
 // Preserve method parameter names in bytecode for stable reflection/AOP arg binding.
@@ -142,8 +148,57 @@ dependencies {
     runtimeOnly("com.h2database:h2")
 
     testImplementation("org.springframework.boot:spring-boot-starter-test")
+    testImplementation("com.tngtech.archunit:archunit:1.4.1")
     testCompileOnly("org.projectlombok:lombok:1.18.32")
     testAnnotationProcessor("org.projectlombok:lombok:1.18.32")
+}
+
+// Developer toolbelt reuses existing loopback provider contracts, without
+// compiling or running unrelated test suites. No runtime dependencies added.
+jacoco { toolVersion = "0.8.13" }
+tasks.withType<Test>().configureEach {
+    val instrumentThisTask = name == "toolbeltTest" && providers.gradleProperty("toolbelt.instrument").orElse("true").get() == "true"
+    extensions.configure<org.gradle.testing.jacoco.plugins.JacocoTaskExtension> {
+        isEnabled = instrumentThisTask
+    }
+}
+val toolbeltSources = sourceSets.create("toolbeltTest") {
+    java.srcDir("src/test/java")
+    java.include("com/example/lms/toolbelt/**", "com/example/lms/test/SecretFixtures.java",
+        "com/example/lms/service/web/SearchProviderHttpContractTest.java",
+        "ai/abandonware/nova/orch/llm/OpenAiResponsesChatModelTest.java",
+        "com/example/lms/learning/gemini/GeminiGatewayContractTest.java",
+        "com/example/lms/service/rag/BiEncoderRerankerApiFirstTest.java",
+        "com/example/lms/assist/FocusMemoryApiFallbackTest.java",
+        "com/example/lms/assist/NovaFocusHistoryTest.java",
+        "com/example/lms/assist/FocusMemoryContractTest.java")
+    compileClasspath += sourceSets["main"].output + configurations["testCompileClasspath"]
+    runtimeClasspath += output + compileClasspath + configurations["testRuntimeClasspath"]
+}
+configurations.named(toolbeltSources.implementationConfigurationName) {
+    extendsFrom(configurations["testImplementation"])
+}
+configurations.named(toolbeltSources.runtimeOnlyConfigurationName) {
+    extendsFrom(configurations["testRuntimeOnly"])
+}
+val toolbeltTest = tasks.register<Test>("toolbeltTest") {
+    description = "Offline architecture and existing provider HTTP contracts only"
+    testClassesDirs = toolbeltSources.output.classesDirs
+    classpath = toolbeltSources.runtimeClasspath
+    useJUnitPlatform()
+    maxParallelForks = 1
+    maxHeapSize = "1536m"
+    workingDir = projectDir
+    systemProperty("toolbelt.freezeBootstrap", providers.gradleProperty("toolbelt.freezeBootstrap").orElse("false").get())
+    systemProperty("toolbelt.baselinePath", providers.gradleProperty("toolbelt.baselinePath").orElse("tools/toolbelt/architecture-baseline.json").get())
+    systemProperty("toolbelt.mainClasses", sourceSets["main"].output.classesDirs.asPath)
+    shouldRunAfter(tasks.named("compileJava"))
+}
+tasks.register<JacocoReport>("toolbeltCoverage") {
+    dependsOn(toolbeltTest)
+    executionData(layout.buildDirectory.file("jacoco/toolbeltTest.exec"))
+    sourceSets(sourceSets["main"])
+    reports { xml.required.set(true); html.required.set(false); csv.required.set(false) }
 }
 
 // --- Version purity gate (required) ---

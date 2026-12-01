@@ -1,6 +1,6 @@
 ---
 name: demo1-agent-machine-context
-description: Use when Devin/Grok/Codex needs Project Root, install paths, env names, tool locations, or DB lane status in one shot.
+description: "Project Root·설치 경로·env 이름·도구 위치·DB 레인 상태를 한 번에 줄 때. 머신 컨텍스트"
 ---
 
 # demo1-agent-machine-context

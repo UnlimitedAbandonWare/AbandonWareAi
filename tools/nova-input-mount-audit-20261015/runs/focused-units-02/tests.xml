@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+	<testcase name="OFF: Enter/arrows keep the existing hint paging and never open the picker" time="0.012655" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-gesture-trigger.test.cjs"/>
+	<testcase name="OFF without any focus field is identical: Enter moves hints, no picker branch" time="0.002786" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-gesture-trigger.test.cjs"/>
+	<testcase name="OFF + focus active: Enter stays swallowed for focus, picker never opens" time="0.002686" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-gesture-trigger.test.cjs"/>
+	<testcase name="ON + focus idle: pinch opens the picker, Left/Right select, pinch sends exactly one relay pick" time="0.004070" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-gesture-trigger.test.cjs"/>
+	<testcase name="ON: five idle seconds or Up close the picker without any POST; reopening still works" time="0.002619" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-gesture-trigger.test.cjs"/>
+	<testcase name="ON + focus active: picker offers only close and sends it once" time="0.002339" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-gesture-trigger.test.cjs"/>
+	<testcase name="hand gesture ignored by default (neural_band_hand.enabled=false)" time="0.002034" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="hand gesture accepted only when explicitly enabled" time="0.000385" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="dedupe: same action from different device within 150ms fires once" time="0.000247" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="dedupe: same action after window accepted" time="0.000244" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="disabled device event ignored" time="0.000202" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="contradictory config: same key on two actions corrected at runtime only" time="0.000298" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="disabled device declared primary is corrected" time="0.000192" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="r1 enabled without Web Bluetooth -> runtime disabled + correction" time="0.000183" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="unknown event value ignored" time="0.000229" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="gesture mapping to unknown action dropped at validation" time="0.000322" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="invertSwipe: left hand auto-inverts swipe direction" time="0.000200" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="invertSwipe explicit false keeps direction" time="0.000180" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="LONG_ACTION always marks visible indicator" time="0.000280" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="diagnostics reports last action source id" time="0.000208" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="hub event values map per Even Hub doc; unmapped value ignored" time="0.000201" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="r1 byte parser: gesture/battery/state/unknown per protocol doc" time="0.001455" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<testcase name="embedded DEFAULT_CONFIG parity with configs/input-devices.yaml SSOT" time="0.001882" classname="test" file="C:\AbandonWare\demo-1\demo-1\src\src\test\js\display-input-arbiter.test.cjs"/>
+	<!-- tests 23 -->
+	<!-- suites 0 -->
+	<!-- pass 23 -->
+	<!-- fail 0 -->
+	<!-- cancelled 0 -->
+	<!-- skipped 0 -->
+	<!-- todo 0 -->
+	<!-- duration_ms 98.5295 -->
+</testsuites>

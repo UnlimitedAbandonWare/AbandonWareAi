@@ -64,6 +64,39 @@ def _hook_doc() -> dict:
     }
 
 
+
+def _command_matches(command: object) -> bool:
+    """Compare registered Windows argv and file identity without executing it."""
+    if not isinstance(command, str) or not command or "\x00" in command:
+        return False
+    if sys.platform != "win32":
+        return command == _command()
+
+    import ctypes
+
+    argc = ctypes.c_int()
+    parse = ctypes.windll.shell32.CommandLineToArgvW
+    parse.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int)]
+    parse.restype = ctypes.POINTER(ctypes.c_wchar_p)
+    argv = parse(command, ctypes.byref(argc))
+    if not argv:
+        return False
+    try:
+        args = [argv[i] for i in range(argc.value)]
+    finally:
+        free = ctypes.windll.kernel32.LocalFree
+        free.argtypes = [ctypes.c_void_p]
+        free.restype = ctypes.c_void_p
+        free(ctypes.cast(argv, ctypes.c_void_p))
+
+    try:
+        return (len(args) == 3 and args[1] == "-B"
+                and Path(args[0]).samefile(sys.executable)
+                and Path(args[2]).samefile(_hook_script()))
+    except (OSError, ValueError):
+        return False
+
+
 def _probe(script: Path) -> tuple[bool, str]:
     """실제 hook 프로세스를 띄워 block/allow 두 케이스를 확인."""
     miss = {"hookEventName": "stop", "reason": "end_turn",
@@ -117,7 +150,7 @@ def _check() -> int:
             groups = doc["hooks"]["Stop"]
             cmds = [h.get("command", "") for g in groups
                     for h in g.get("hooks", []) if isinstance(h, dict)]
-            if any(str(_hook_script()) in c for c in cmds):
+            if any(_command_matches(c) for c in cmds):
                 print("OK hook command -> grok_websearch_hook.py")
             else:
                 fails.append("hook-command-mismatch")

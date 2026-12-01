@@ -345,7 +345,7 @@ public class UawLearningAgentHandoffWriter {
                     }
                 } catch (OverlappingFileLockException busy) {
                     // A cooperating writer in this JVM owns the same OS lock.
-                }
+                System.getLogger(UawLearningAgentHandoffWriter.class.getName()).log(System.Logger.Level.DEBUG,"handoff lock held in-jvm",busy);}
                 long remaining = deadline - System.nanoTime();
                 if (remaining <= 0L) {
                     throw new WriteHoldException("lock_timeout", null);

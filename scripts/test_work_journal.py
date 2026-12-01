@@ -50,6 +50,59 @@ class WorkJournalTest(unittest.TestCase):
         self.assertEqual("partial", journal["result"])
         self.assertEqual("closed", journal["status"])
 
+    def journal_path(self, task_id="test-task-00000000"):
+        return self.root / WJ.BASE / task_id / "journal.json"
+
+    def test_missing_journal_reports_journal_missing(self):
+        with self.assertRaisesRegex(WJ.ck.CheckpointError, "journal-missing"):
+            WJ.load(self.root, "missing-task-000000", locked=False)
+
+    def test_oversize_journal_reports_journal_oversize(self):
+        self.journal_path().write_bytes(b" " * (257 * 1024))
+        with self.assertRaisesRegex(WJ.ck.CheckpointError, "journal-oversize"):
+            WJ.load(self.root, "test-task-00000000", locked=False)
+
+    def test_unparseable_journal_reports_journal_unparseable(self):
+        self.journal_path().write_bytes(b'\xef\xbb\xbf{"schemaVersion": "\xff\xfe broken')
+        with self.assertRaisesRegex(WJ.ck.CheckpointError, "journal-unparseable"):
+            WJ.load(self.root, "test-task-00000000", locked=False)
+
+    def test_utf8_bom_journal_still_loads(self):
+        path = self.journal_path()
+        path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
+        _, journal = WJ.load(self.root, "test-task-00000000", locked=False)
+        self.assertEqual("in_progress", journal["status"])
+
+    def test_non_ascii_text_roundtrips_utf8(self):
+        journal = WJ.add_note(self.root, "test-task-00000000", "change",
+                              "한글 본문 + emoji \U0001f600", [])
+        self.assertEqual("한글 본문 + emoji \U0001f600", journal["events"][-1]["text"])
+
+    def test_unlocked_load_creates_no_lock_file(self):
+        lock = self.journal_path().parent / "journal.lock"
+        lock.unlink()
+        _, journal = WJ.load(self.root, "test-task-00000000", locked=False)
+        self.assertEqual("in_progress", journal["status"])
+        self.assertFalse(lock.exists())
+
+    def test_note_on_closed_journal_carries_state_detail(self):
+        WJ.close_journal(self.root, "test-task-00000000", "partial", "wrapped",
+                         touch_status=False)
+        with self.assertRaises(WJ.ck.CheckpointError) as caught:
+            WJ.add_note(self.root, "test-task-00000000", "change", "late", [])
+        self.assertEqual("journal-closed", str(caught.exception))
+        self.assertEqual("closed", caught.exception.detail["journalStatus"])
+        self.assertEqual("partial", caught.exception.detail["journalResult"])
+
+    def test_close_on_closed_journal_carries_result_detail(self):
+        WJ.close_journal(self.root, "test-task-00000000", "verified", "wrapped",
+                         touch_status=False)
+        with self.assertRaises(WJ.ck.CheckpointError) as caught:
+            WJ.close_journal(self.root, "test-task-00000000", "verified", "retry",
+                             touch_status=False)
+        self.assertEqual("journal-already-closed", str(caught.exception))
+        self.assertEqual("verified", caught.exception.detail["journalResult"])
+
 
 class WorkJournalEvidenceTest(unittest.TestCase):
     task_id = "test-task-00000000"
@@ -215,6 +268,32 @@ class WorkJournalEvidenceTest(unittest.TestCase):
         self.assertEqual(journal, self.journal_bytes())
         self.assertEqual(source, (self.root / self.target).read_bytes())
 
+    def test_close_guard_subprocess_is_hidden_and_failure_trace_is_bounded(self):
+        self.cycle()
+        kwargs_seen = {}
+        fake = subprocess.CompletedProcess([], 5, stdout="{}", stderr="guard detail " * 200)
+        def capture(command, **kwargs):
+            kwargs_seen.update(kwargs)
+            return fake
+        with patch.object(WJ.subprocess, "run", side_effect=capture):
+            with self.assertRaises(WJ.ck.CheckpointError) as caught:
+                self.close()
+        self.assertEqual("journal-close-guard-rejected", str(caught.exception))
+        self.assertEqual(kwargs_seen.get("creationflags"),
+                         getattr(WJ.subprocess, "CREATE_NO_WINDOW", None))
+        guard = caught.exception.detail["guard"]
+        self.assertEqual(5, guard["exitCode"])
+        self.assertIn("guard detail", guard["stderrTail"])
+        self.assertLessEqual(len(guard["stderrTail"]), 400)
+
+    def test_close_guard_spawn_failure_carries_error_type(self):
+        self.cycle()
+        with patch.object(WJ.subprocess, "run", side_effect=OSError("spawn")):
+            with self.assertRaises(WJ.ck.CheckpointError) as caught:
+                self.close()
+        self.assertEqual("journal-close-guard-unavailable", str(caught.exception))
+        self.assertEqual("OSError", caught.exception.detail["guard"]["error"])
+
     def test_current_hash_rechecked_after_actual_guard(self):
         self.cycle()
         journal = self.journal_bytes()
@@ -320,6 +399,138 @@ class WorkJournalEvidenceTest(unittest.TestCase):
         self.assertEqual("verified", result["result"])
         with self.assertRaisesRegex(WJ.ck.CheckpointError, "journal-already-closed"):
             WJ.close_journal(self.root, self.task_id, "verified", "legacy retry", touch_status=False)
+
+
+class WorkJournalCliStartupTest(unittest.TestCase):
+    """pytk-D01: import stays light and read-only actions accept --json."""
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), *args],
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
+
+    def test_import_does_not_load_heavy_modules(self):
+        code = (
+            "import importlib.util, sys\n"
+            "spec = importlib.util.spec_from_file_location('wj_probe', r'{}')\n"
+            "module = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(module)\n"
+            "print(' '.join(sorted(n for n in ('codex_work_checkpoint', 'subprocess', 'argparse')\n"
+            "                      if n in sys.modules)))\n".format(SCRIPT))
+        probe = subprocess.run([sys.executable, "-B", "-c", code],
+                               capture_output=True, text=True)
+        self.assertEqual(0, probe.returncode, probe.stderr)
+        self.assertEqual("", probe.stdout.strip())
+
+    def test_list_json_flag_outputs_parseable_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / WJ.BASE).mkdir(parents=True)
+            result = self.run_cli("list", "--root", tmp, "--json")
+        self.assertEqual(0, result.returncode, result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertEqual("awx.work_journal.list.v1", payload["schemaVersion"])
+
+    def test_status_json_flag_outputs_parseable_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            WJ.open_journal(root, "cli-task-00000000", "test-agent", "synthetic purpose", [])
+            result = self.run_cli("status", "--root", tmp,
+                                  "--task", "cli-task-00000000", "--json")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual("cli-task-00000000", json.loads(result.stdout)["taskId"])
+
+    def test_compact_default_kept_and_json_flag_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            WJ.open_journal(root, "cli-task-00000000", "test-agent", "synthetic purpose", [])
+            compact = self.run_cli("list", "--root", tmp, "--compact", "--active")
+            forced = self.run_cli("list", "--root", tmp, "--compact", "--active", "--json")
+        self.assertEqual(0, compact.returncode, compact.stderr)
+        self.assertIn(" | ", compact.stdout.splitlines()[0])
+        with self.assertRaises(ValueError):
+            json.loads(compact.stdout)
+        self.assertEqual(0, forced.returncode, forced.stderr)
+        self.assertEqual("awx.work_journal.list.v1", json.loads(forced.stdout)["schemaVersion"])
+
+    def test_help_exits_zero_and_lists_actions(self):
+        result = self.run_cli("--help")
+        self.assertEqual(0, result.returncode, result.stderr)
+        for action in ("status", "list", "handoff"):
+            self.assertIn(action, result.stdout)
+
+    def test_unknown_action_hint_points_to_status(self):
+        result = self.run_cli("show")
+        self.assertEqual(2, result.returncode)
+        self.assertIn("hint", result.stderr)
+        self.assertIn("status", result.stderr)
+
+    def test_status_compact_prints_one_summary_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            WJ.open_journal(root, "cli-task-00000000", "test-agent", "synthetic purpose", [])
+            compact = self.run_cli("status", "--root", tmp,
+                                   "--task", "cli-task-00000000", "--compact")
+            forced = self.run_cli("status", "--root", tmp,
+                                  "--task", "cli-task-00000000", "--compact", "--json")
+        self.assertEqual(0, compact.returncode, compact.stderr)
+        lines = compact.stdout.splitlines()
+        self.assertEqual(1, len(lines))
+        self.assertIn("cli-task-00000000 | in_progress", lines[0])
+        with self.assertRaises(ValueError):
+            json.loads(compact.stdout)
+        self.assertEqual(0, forced.returncode, forced.stderr)
+        self.assertEqual("cli-task-00000000", json.loads(forced.stdout)["taskId"])
+
+    def test_status_read_does_not_create_lock_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            WJ.open_journal(root, "cli-task-00000000", "test-agent", "synthetic purpose", [])
+            lock = root / WJ.BASE / "cli-task-00000000" / "journal.lock"
+            lock.unlink()
+            result = self.run_cli("status", "--root", tmp, "--task", "cli-task-00000000")
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertFalse(lock.exists())
+
+    def test_missing_task_error_payload_names_task_and_action(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / WJ.BASE).mkdir(parents=True)
+            result = self.run_cli("status", "--root", tmp, "--task", "missing-task-000000")
+        self.assertEqual(2, result.returncode)
+        payload = json.loads(result.stdout)
+        self.assertEqual("error", payload["status"])
+        self.assertEqual("journal-missing", payload["reason"])
+        self.assertEqual("status", payload["action"])
+        self.assertEqual("missing-task-000000", payload["taskId"])
+
+    def test_close_twice_error_payload_carries_state_detail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            WJ.open_journal(root, "cli-task-00000000", "test-agent", "synthetic purpose", [])
+            first = self.run_cli("close", "--root", tmp, "--task", "cli-task-00000000",
+                                 "--result", "partial", "--summary", "wrapped",
+                                 "--no-status-doc")
+            second = self.run_cli("close", "--root", tmp, "--task", "cli-task-00000000",
+                                  "--result", "partial", "--summary", "retry",
+                                  "--no-status-doc")
+        self.assertEqual(0, first.returncode, first.stderr)
+        self.assertEqual(2, second.returncode)
+        payload = json.loads(second.stdout)
+        self.assertEqual("journal-already-closed", payload["reason"])
+        self.assertEqual("cli-task-00000000", payload["taskId"])
+        self.assertEqual("closed", payload["detail"]["journalStatus"])
+        self.assertEqual("partial", payload["detail"]["journalResult"])
+
+    def test_compact_list_handles_non_cp949_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            WJ.open_journal(root, "cli-task-00000000",
+                            "한국어-에이전트\U0001f600", "synthetic purpose", [])
+            result = self.run_cli("list", "--root", tmp, "--compact", "--active")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("cli-task-00000000", result.stdout)
+        self.assertIn("한국어-에이전트\U0001f600", result.stdout)
 
 
 if __name__ == "__main__":

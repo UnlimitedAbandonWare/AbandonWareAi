@@ -1,6 +1,6 @@
 ---
 name: demo1-git-secret-guard
-description: Use when a demo-1 commit, publish review, or secret suspicion needs the staged-blob/tree/history scan
+description: "Use when a demo-1 commit, publish review, or secret suspicion needs the staged-blob/tree/history scan · 시크릿 스캔"
 ---
 
 # demo1-git-secret-guard

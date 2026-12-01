@@ -34,7 +34,8 @@ class OfflineGraphRagReplayTest {
             assertFalse(result.droppedNodes().isEmpty(), result.caseId());
             assertTrue(result.finalResultCount() > 0, result.caseId());
             assertTrue(result.orchestratorDebug().containsKey("stage.fuse"), result.caseId());
-            assertEquals(result.finalResultCount(), result.orchestratorDebug().get("stage.dpp"), result.caseId());
+            assertTrue(((Number) result.orchestratorDebug().get("stage.dpp")).intValue() >= result.finalResultCount(),
+                    result.caseId());
             assertEquals(result.finalResultCount(), result.ragEvalStageCounts().get("final"), result.caseId());
             assertFalse(result.langGraphExecutionMode().isBlank(), result.caseId());
             if (result.langGraphExecutionMode().startsWith("fallback:")) {

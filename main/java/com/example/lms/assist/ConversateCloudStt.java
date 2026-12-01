@@ -150,7 +150,7 @@ public final class ConversateCloudStt {
     private static boolean retryable(Throwable error){
         if(error instanceof java.util.concurrent.TimeoutException)return true;
         String value=Objects.toString(error.getMessage(),"");
-        return value.matches("(deepgram|soniox):(http_(401|402|403|408|429|5[0-9]{2})|timeout|transport_error|auth_failed|quota_exceeded|rate_limited|provider_error|unexpected_close)");
+        return value.matches("(deepgram|soniox):(http_(402|408|5[0-9]{2})|timeout|transport_error|quota_exceeded|provider_error|unexpected_close)");
     }
     ConversateAsrBridge.Transport openStream(Consumer<JsonNode> events,Consumer<String> failure)throws IOException {
         return openStream(events,failure,null);
@@ -179,12 +179,11 @@ public final class ConversateCloudStt {
             Consumer<String> failed=why->{ticket.close();if(notified.compareAndSet(false,true))failure.accept(why);};
             // One retryable-failure retry on the same provider, then the configured alternate.
             // A retryable reason reaches the failover callback; anything else is terminal now.
-            java.util.function.UnaryOperator<Consumer<String>> gate=next->why->{if(streamRetryable(why))next.accept(why);else failed.accept(why);};
-            ConversateAsrBridge.Factory primary=(e,f)->openSelectedProvider(ticket,first,initial,e,gate.apply(f));
-            ConversateAsrBridge.Factory retry=(e,f)->{synchronized(ticket){return openSelectedProvider(ticket,first,ticket.attempt(first,streamSeconds()+1,true),e,gate.apply(f));}};
-            ConversateAsrBridge.Factory alternate=ticket.candidates.size()>1?(e,f)->{String name=ticket.candidates.get(1);synchronized(ticket){return openSelectedProvider(ticket,name,ticket.attempt(name,streamSeconds()+1,true),e,gate.apply(f));}}:null;
+            ConversateAsrBridge.Factory primary=(e,f)->openSelectedProvider(ticket,first,initial,e,f);
+            ConversateAsrBridge.Factory retry=(e,f)->{synchronized(ticket){return openSelectedProvider(ticket,first,ticket.attempt(first,streamSeconds()+1,true),e,f);}};
+            ConversateAsrBridge.Factory alternate=ticket.candidates.size()>1?(e,f)->{String name=ticket.candidates.get(1);synchronized(ticket){return openSelectedProvider(ticket,name,ticket.attempt(name,streamSeconds()+1,true),e,f);}}:null;
             ConversateAsrBridge.Transport transport=new FailoverAsrTransport(json,primary,
-                alternate==null?retry:(e,f)->new FailoverAsrTransport(json,retry,alternate,e,f),receive,failed);
+                alternate==null?retry:(e,f)->new FailoverAsrTransport(json,retry,alternate,e,f,ConversateCloudStt::streamRetryable),receive,failed,ConversateCloudStt::streamRetryable);
             var timer=Mono.delay(Duration.ofSeconds(streamSeconds())).subscribe(ignored->{if(!ticket.closed.get()){transport.close().whenComplete((v,e)->ticket.close());failed.accept("ASR_CAPTURE_LIMIT");}});
             return new ConversateAsrBridge.Transport(){
                 public void send(String line)throws IOException{transport.send(line);}
@@ -207,7 +206,7 @@ public final class ConversateCloudStt {
         },events,failure,why->"ASR_SIDECAR_FAILED".equals(why));
     }
     private static boolean streamRetryable(String reason){
-        return reason!=null&&(reason.matches("ASR_(FALLBACK_UNAVAILABLE|STREAM_FAILED|STREAM_ENDED|HTTP_(401|402|403|408|429|5[0-9]{2})|TIMEOUT|TRANSPORT_ERROR|AUTH_FAILED|QUOTA_EXCEEDED|RATE_LIMITED|PROVIDER_ERROR|UNEXPECTED_CLOSE)")||retryable(new IOException(reason)));
+        return reason!=null&&(reason.matches("ASR_(FALLBACK_UNAVAILABLE|STREAM_FAILED|STREAM_ENDED|HTTP_(402|408|5[0-9]{2})|TIMEOUT|TRANSPORT_ERROR|PROVIDER_ERROR|UNEXPECTED_CLOSE)")||retryable(new IOException(reason)));
     }
     private ConversateAsrBridge.Transport openProvider(String name,ConversateSttRouting.Attempt attempt,boolean nativeSoniox,Consumer<JsonNode> events,Consumer<String> failure,String language)throws IOException{
         try{
@@ -217,7 +216,7 @@ public final class ConversateCloudStt {
                     attempt.success();
                     if(apiFailureRecorder!=null)try{
                         apiFailureRecorder.recordSuccess(name,"soniox".equals(name)?(soniox!=null?soniox.model():"unconfirmed"):"nova-3");
-                    }catch(RuntimeException ignored){}
+                    }catch(RuntimeException ignored){System.getLogger(ConversateCloudStt.class.getName()).log(System.Logger.Level.DEBUG,"stt success record write failed",ignored);}
                 }
                 if(event instanceof com.fasterxml.jackson.databind.node.ObjectNode object)object.set("runtime",json.createObjectNode()
                     .put("provider",name).put("model",model(name)).put("modelEvidence","configured_provider_model")
@@ -266,7 +265,7 @@ public final class ConversateCloudStt {
             String name="gemini";com.example.lms.agent.GroqFreeTierGuard.Reservation reservation=null;
             if(groqGuard!=null&&groqGuard.speechVerified(groqKey())&&webClientBuilder!=null){
                 try{reservation=groqGuard.reserve("whisper-large-v3-turbo",groqKey(),0,(pcm.length+31999)/32000);name="groq";}
-                catch(IOException unavailable){/* No wire attempt occurred; select the existing paid fallback once. */}
+                catch(IOException unavailable){/* No wire attempt occurred; select the existing paid fallback once. */System.getLogger(ConversateCloudStt.class.getName()).log(System.Logger.Level.DEBUG,"groq reservation unavailable; paid fallback once",unavailable);}
             }
             try{
                 if(name.equals("gemini")){
@@ -283,7 +282,7 @@ public final class ConversateCloudStt {
                         if(apiFailureRecorder!=null)try{
                             apiFailureRecorder.recordSuccess(selected,
                                     selected.equals("groq")?"whisper-large-v3-turbo":com.example.lms.learning.gemini.GeminiGateway.SPEECH_MODEL);
-                        }catch(RuntimeException ignored){}})
+                        }catch(RuntimeException ignored){System.getLogger(ConversateCloudStt.class.getName()).log(System.Logger.Level.DEBUG,"conversate stt success record failed",ignored);}})
                     .doOnError(error->{attempt.failure("speech_failed");if(apiFailureRecorder!=null)apiFailureRecorder.recordSignal(selected,
                         selected.equals("groq")?"whisper-large-v3-turbo":com.example.lms.learning.gemini.GeminiGateway.SPEECH_MODEL,"speech_failed");})
                     .doFinally(signal->{Arrays.fill(wav,(byte)0);attempt.close();synchronized(this){busy=false;}});

@@ -1,0 +1,32 @@
+﻿{
+    "targets":  [
+                    {
+                        "sha256":  "d5111de94dfa1b55e23cdf63733ab197fbe47d53d93e6bcd9b64ceab8965cc55",
+                        "path":  "main/java/com/example/lms/service/ChatWorkflow.java"
+                    },
+                    {
+                        "sha256":  null,
+                        "path":  "main/java/com/example/lms/routing/domain/DomainRouter.java"
+                    },
+                    {
+                        "sha256":  null,
+                        "path":  "main/java/com/example/lms/routing/domain/DomainCentroidStore.java"
+                    },
+                    {
+                        "sha256":  null,
+                        "path":  "main/java/com/example/lms/routing/domain/DomainRouterProperties.java"
+                    },
+                    {
+                        "sha256":  null,
+                        "path":  "configs/domain-router.yaml"
+                    },
+                    {
+                        "sha256":  null,
+                        "path":  "scripts/domain_router_eval.py"
+                    },
+                    {
+                        "sha256":  null,
+                        "path":  "src/test/java/com/example/lms/routing/domain/DomainRouterTest.java"
+                    }
+                ]
+}

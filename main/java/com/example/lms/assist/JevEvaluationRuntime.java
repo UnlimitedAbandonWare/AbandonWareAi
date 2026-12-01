@@ -152,7 +152,7 @@ public final class JevEvaluationRuntime implements AutoCloseable {
                     httpStatus=res.httpStatus();
                     if(res.verdict()!=null){decision=res.verdict().name();reason="ok";}
                     else reason=res.failure()==null?"invalid_response":res.failure();
-                }catch(RuntimeException failure){/* reason stays transport_error */}
+                }catch(RuntimeException failure){/* reason stays transport_error */LOG.debug("[AWX][jev] shadow transport failed",failure);}
                 String observedBaseline=req.baseline().isEmpty()?"none":
                         Set.of("CUE","RAG_CUE","WEB","RECENT_ONLY").contains(req.baseline())?req.baseline():"other";
                 LOG.info("[AWX][jev] surface={} mode=shadow decision={} reasonCode={} latencyMs={} baseline={} httpStatus={}",

@@ -24,6 +24,26 @@ import static org.springframework.test.web.servlet.setup.MockMvcBuilders.standal
 class ChatUiViewConfigTest {
 
     @Test
+    void guestBannerDefaultOffRemovesMarkupAndScriptFromActualClasspathView() throws Exception {
+        var view=new ChatUiViewConfig().chatUiResourceViewResolver().resolveViewName("chat-ui",Locale.KOREA);
+        var response=new MockHttpServletResponse();view.render(Map.of(),new MockHttpServletRequest("GET","/chat"),response);
+        assertFalse(response.getContentAsString().contains("nova-guest-banner"));
+        assertFalse(response.getContentAsString().contains("/demo/nova/banner.js"));
+    }
+
+    @Test
+    void guestBannerEnabledIsScopedToItsResolverAndPreservesDismissibleEntry() throws Exception {
+        var config=new ChatUiViewConfig();org.springframework.test.util.ReflectionTestUtils.setField(config,"guestDemoEnabled",true);
+        var view=config.chatUiResourceViewResolver().resolveViewName("chat-ui",Locale.KOREA);
+        var response=new MockHttpServletResponse();view.render(Map.of(),new MockHttpServletRequest("GET","/chat"),response);
+        var document=Jsoup.parse(response.getContentAsString());
+        assertTrue(document.select("#nova-guest-banner[hidden] a[href='/demo/nova']").size()==1);
+        assertTrue(document.select("#nova-guest-banner-close").size()==1);
+        assertTrue(document.select("script[src='/demo/nova/banner.js']").size()==1);
+        guestBannerDefaultOffRemovesMarkupAndScriptFromActualClasspathView();
+    }
+
+    @Test
     void pipelineStatusAdminRouteRendersClasspathTemplateBeforeInternalForward() throws Exception {
         var result = standaloneSetup(new AgentPipelineStatusPageController())
                 .setViewResolvers(new ChatUiViewConfig().chatUiResourceViewResolver(),

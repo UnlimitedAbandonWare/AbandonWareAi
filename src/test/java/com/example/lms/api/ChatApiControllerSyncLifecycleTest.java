@@ -572,6 +572,8 @@ class ChatApiControllerSyncLifecycleTest {
         final AtomicBoolean deleted = new AtomicBoolean();
         final AtomicInteger appendAfterDelete = new AtomicInteger();
         final List<String> events = new CopyOnWriteArrayList<>();
+        final reactor.core.scheduler.Scheduler dedicatedScheduler =
+                reactor.core.scheduler.Schedulers.newSingle("sync-lifecycle-fixture");
         final ChatApiController controller;
 
         Fixture() {
@@ -591,6 +593,10 @@ class ChatApiControllerSyncLifecycleTest {
             controller = new ChatApiController(history, chat, null, settings, null,
                     null, null, null, null, null, null, null, null, null, null, null,
                     new com.fasterxml.jackson.databind.ObjectMapper(), null, registry, owners);
+            // Deterministic offload: never queue behind unrelated work on the global
+            // boundedElastic pool (union-run starvation caused the 5s block timeout).
+            ReflectionTestUtils.setField(controller, "chatBlockingScheduler", dedicatedScheduler);
+            ReflectionTestUtils.setField(controller, "chatStreamWorkerScheduler", dedicatedScheduler);
             ChatSession session = new ChatSession("lifecycle", owner, "ANON");
             session.setId(sessionId);
             when(history.getSessionWithMessages(sessionId)).thenAnswer(invocation -> deleted.get() ? null : session);
@@ -633,6 +639,7 @@ class ChatApiControllerSyncLifecycleTest {
 
         @Override public void close() {
             executor.shutdownNow();
+            dedicatedScheduler.dispose();
             if (ownsRegistry) ReflectionTestUtils.invokeMethod(registry, "shutdown");
         }
     }

@@ -41,7 +41,7 @@ public final class ChatRunClusterController {
             case "delete" -> { registry.cancelSessionForDeletion(command.sessionId()); yield true; }
             case "cancel" -> registry.cancelExact(command.sessionId(),command.runToken(),()->{
                 try { history.appendMessage(command.sessionId(),"assistant","Response stopped"); }
-                catch(RuntimeException ignored){ /* Same best-effort marker as the public cancel boundary. */ }
+                catch(RuntimeException ignored){ /* Same best-effort marker as the public cancel boundary. */ System.getLogger(ChatRunClusterController.class.getName()).log(System.Logger.Level.DEBUG,"chat-run cancel marker append failed",ignored); }
             });
             case "ready" -> registry.acknowledgeExact(command.sessionId(),command.runToken());
             case "final" -> registry.acknowledgeFinalDeliveryExact(command.sessionId(),command.runToken());

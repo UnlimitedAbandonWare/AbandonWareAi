@@ -1,6 +1,7 @@
 ---
 name: demo1-uaw-source-reconciliation
-description: Use when reconciling demo-1 UAW.txt feature descriptions against current source, equivalent implementations, wiring, tests and runtime evidence; Korean triggers include UAW 문서 교정 and UAW 기능별 대조.
+description: "Use when reconciling UAW.txt features against current source · UAW 대조"
+# Use when reconciling UAW.txt features against current source.
 ---
 
 # UAW Source Reconciliation

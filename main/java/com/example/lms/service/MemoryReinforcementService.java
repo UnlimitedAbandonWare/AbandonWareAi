@@ -174,9 +174,9 @@ public class MemoryReinforcementService {
         String session = (sid == null || sid.isBlank()) ? "__TRANSIENT__" : sid.trim();
         Map<String, Object> m = (meta == null) ? new HashMap<>() : new HashMap<>(meta);
         m.putIfAbsent(VectorMetaKeys.META_DOC_TYPE, "MEMORY");
-
-        if (vectorPoisonGuard != null) {
-            try {
+        Runnable enqueue = () -> {
+            if (vectorPoisonGuard != null) {
+                try {
                 VectorPoisonGuard.IngestDecision dec = vectorPoisonGuard.inspectIngest(session, text, m,
                         (stage == null ? "memory.reinforcement" : stage));
                 if (dec == null || !dec.allow()) {
@@ -188,16 +188,28 @@ public class MemoryReinforcementService {
                 Map<String, Object> mm = (dec.meta() == null) ? m : dec.meta();
                 vectorStoreService.enqueue(session, payload, mm);
                 return;
-            } catch (Throwable t) {
+                } catch (Throwable t) {
                 // Fail-safe: do not enqueue on guard error (better drop than poison)
                 log.warn("[MemoryReinforcement] guard error; skip enqueue stage={} sidHash={} : {}", stage,
                         com.example.lms.trace.SafeRedactor.hashValue(String.valueOf(session)),
                         errorSummary(t));
-                return;
+                    return;
+                }
             }
-        }
-
-        vectorStoreService.enqueue(session, text, m);
+            vectorStoreService.enqueue(session, text, m);
+        };
+        if (finalizedBatch.get() != null) {
+            // Preserve the existing best-effort vector queue, after SQL/receipt commit only.
+            org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                    new org.springframework.transaction.support.TransactionSynchronization() {
+                        @Override public void afterCommit() {
+                            try { enqueue.run(); }
+                            catch (Exception failure) {
+                                MemoryReinforcementTraceSuppressions.traceSuppressed("finalizedVector.afterCommit", failure);
+                            }
+                        }
+                    });
+        } else enqueue.run();
     }
 
     // ===== [볼츠만/담금질 상수] =====
@@ -256,6 +268,10 @@ public class MemoryReinforcementService {
     private final com.example.lms.service.config.HyperparameterService hp; // ★ NEW
 
     private LoadingCache<String, Boolean> recentSnippetCache;
+    private final ThreadLocal<FinalizedBatch> finalizedBatch = new ThreadLocal<>();
+    private record FinalizedBatch(
+            com.example.lms.service.understanding.DeferredUnderstandingTask.FinalizedMemoryTask task,
+            java.util.Set<String> remembered) { }
 
     // ▼▼ 신규 DI
     private final com.example.lms.strategy.StrategyPerformanceRepository perfRepo;
@@ -310,7 +326,7 @@ public class MemoryReinforcementService {
             String sourceTag,
             double score,
             String hash, boolean strict) {
-        if (!strict && skipReinforceForSensitive()) {
+        if (!strict && finalizedBatch.get() == null && skipReinforceForSensitive()) {
             log.debug("[MEMORY_GATE] sensitive/forceOff -> skip reinforcement");
             return;
         }
@@ -337,7 +353,8 @@ public class MemoryReinforcementService {
         try {
             memoryRepository.save(tm);
         } catch (Exception e) {
-            if (strict) throw new IllegalStateException("understanding_local_memory_failed", e);
+            if (strict || finalizedBatch.get() != null)
+                throw new IllegalStateException("understanding_local_memory_failed", e);
             log.warn("[MEMORY] Failed to save PENDING candidate: {}", errorSummary(e));
         }
     }
@@ -358,7 +375,7 @@ public class MemoryReinforcementService {
             String sourceTag,
             double score,
             String hash, boolean strict) {
-        if (!strict && skipReinforceForSensitive()) {
+        if (!strict && finalizedBatch.get() == null && skipReinforceForSensitive()) {
             log.debug("[MEMORY_GATE] sensitive/forceOff -> skip reinforcement");
             return;
         }
@@ -980,6 +997,47 @@ public class MemoryReinforcementService {
         return memoryEnabled && !skipReinforceForSensitive();
     }
 
+    /** Configuration veto for an already-approved background task, without request ThreadLocals. */
+    public boolean finalizedMemoryEnabled() { return memoryEnabled; }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void withFinalizedBatch(
+            com.example.lms.service.understanding.DeferredUnderstandingTask.FinalizedMemoryTask task, Runnable writes) {
+        if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive())
+            throw new IllegalStateException("finalized_memory_transaction_required");
+        if (!memoryEnabled || !task.memorySaveAllowed() || !task.sensitiveMemoryApproved()
+                || task.memoryMode() != MemoryMode.FULL || task.guardProfile() == GuardProfile.PROFILE_FREE
+                || task.guardProfile() == GuardProfile.WILD) throw new com.example.lms.jobs.JobService.DerivedRejected();
+        if (finalizedBatch.get() != null) throw new IllegalStateException("nested_finalized_memory_batch");
+        finalizedBatch.set(new FinalizedBatch(task, new java.util.HashSet<>()));
+        try { writes.run(); } finally { finalizedBatch.remove(); }
+    }
+
+    /** Keep the existing general-row policy; F01 localOnly and its body initialization are not reused. */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void reinforceFinalizedLocal(
+            com.example.lms.service.understanding.DeferredUnderstandingTask.FinalizedMemoryTask task,
+            String query, String snippet, String sourceTag, double score, MemoryGateProfile gate) {
+        if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()
+                || finalizedBatch.get() == null || finalizedBatch.get().task() != task)
+            throw new IllegalStateException("finalized_memory_batch_required");
+        if (!("ASSISTANT".equals(sourceTag) || "UNDERSTANDING".equals(sourceTag)))
+            throw new com.example.lms.jobs.JobService.DerivedRejected();
+        if (!StringUtils.hasText(snippet)) return;
+        String text = gate == null ? snippet : snippet.trim();
+        if (gate != null) {
+            if ("정보 없음".equals(text)) return;
+            boolean weak = com.example.lms.service.guard.EvidenceAwareGuard.looksWeak(text);
+            boolean template = com.example.lms.service.guard.EvidenceAwareGuard.looksNoEvidenceTemplate(text);
+            switch (gate) {
+                case HARD -> { if (weak || template || missingCitation(text)) return; }
+                case BALANCED -> { if (weak && missingCitation(text)) score *= 0.5; }
+                case RELAXED -> { if (isHighRiskContent(query, text)) return; if (weak) score *= 0.4; }
+            }
+        }
+        reinforceWithSnippetCore("chat-" + task.sessionId(), query, text, sourceTag, score, null, false);
+    }
+
     @Transactional
     public void reinforceWithSnippet(String sessionId,
             String query,
@@ -1003,6 +1061,7 @@ public class MemoryReinforcementService {
 
     private void reinforceWithSnippetCore(String sessionId, String query, String snippet, String sourceTag,
             double score, GuardProfile approvedProfile, boolean localOnly) {
+        FinalizedBatch batch = finalizedBatch.get();
         final boolean blockVectorStore = localOnly || ("ASSISTANT".equalsIgnoreCase(sourceTag) || "LLM".equalsIgnoreCase(sourceTag));
         // [Jammini No-Memory Guard]
         if (!memoryEnabled) {
@@ -1010,13 +1069,14 @@ public class MemoryReinforcementService {
             return;
         }
 
-        if (!localOnly && skipReinforceForSensitive()) {
+        if (!localOnly && batch == null && skipReinforceForSensitive()) {
             log.debug("[MEMORY_GATE] sensitive/forceOff -> skip reinforcement");
             return;
         }
 
         // 신규 GuardProfile 기반 메모리 비활성화 모드
-        GuardProfile profile = localOnly ? approvedProfile : guardProfileProps.currentProfile();
+        GuardProfile profile = localOnly ? approvedProfile
+                : batch != null ? batch.task().guardProfile() : guardProfileProps.currentProfile();
         if (profile == GuardProfile.PROFILE_FREE) {
             log.debug("[MEMORY_GATE] FREE profile → reinforcement disabled for sessionHash={}", com.example.lms.trace.SafeRedactor.hashValue(String.valueOf(sessionId)));
             return;
@@ -1166,7 +1226,7 @@ public class MemoryReinforcementService {
             String mode = (citationGateMode == null ? "SOFT" : citationGateMode);
 
             // 현재 GuardProfile 확인 (FREE 프로파일은 reinforceWithSnippet 초입에서 이미 차단)
-            GuardProfile profileForCitation = guardProfileProps.currentProfile();
+            GuardProfile profileForCitation = batch != null ? batch.task().guardProfile() : guardProfileProps.currentProfile();
             // 의료/공공/PII 질의 감지 (NaverSearchService 유틸과 동일 패턴)
             boolean strictDomain = query != null &&
                     query.toLowerCase().matches(".*(병원|의료|의사|전문의|교수|대학교|학과|연구실|공공기관|정부|학회).*");
@@ -1320,7 +1380,8 @@ public class MemoryReinforcementService {
                 MemoryReinforcementTraceSuppressions.traceSuppressed("recentSnippetCache.put", ignore);
             }
         };
-        if (localOnly) {
+        if (localOnly || batch != null) {
+            if (batch != null) batch.remembered().add(hash);
             org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
                     new org.springframework.transaction.support.TransactionSynchronization() {
                         @Override public void afterCommit() { remember.run(); }
@@ -1611,6 +1672,8 @@ public class MemoryReinforcementService {
             return false; // 너무 짧음 → 노이즈
         if (useRecentCache && recentSnippetCache != null) { // 최근 중복 방지(있으면)
             String h = storageHashFromSnippet(s);
+            FinalizedBatch batch = finalizedBatch.get();
+            if (batch != null && batch.remembered().contains(h)) return false;
             // 캐시에 "이미 본" 기록이 있을 때만 중복으로 간주
             if (Boolean.TRUE.equals(recentSnippetCache.getIfPresent(h)))
                 return false;

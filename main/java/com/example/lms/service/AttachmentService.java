@@ -64,7 +64,7 @@ public class AttachmentService {
                     byte[] bytes=input.readNBytes(Math.toIntExact(row.dto().size())+1);
                     if(bytes.length!=row.dto().size()||!row.contentSha256().equals(
                             org.apache.commons.codec.digest.DigestUtils.sha256Hex(bytes)))return false;
-                }catch(java.io.IOException unavailable){return false;}
+                }catch(java.io.IOException unavailable){traceSuppressed("attachment.contextSources.storedBytes",unavailable);return false;}
             }
             try{
                 var units=new com.fasterxml.jackson.databind.ObjectMapper().readTree(row.unitsJson());
@@ -76,7 +76,7 @@ public class AttachmentService {
                             &&span.excerpt().equals(text.substring(span.start(),span.end()))){found=true;break;}
                 }
                 if(!found)return false;
-            }catch(Exception invalid){return false;}
+            }catch(Exception invalid){traceSuppressed("attachment.contextSources.unitsJson",invalid);return false;}
         }
         return true;
     }
@@ -194,7 +194,7 @@ public class AttachmentService {
                     long retainedAtEpochMs = System.currentTimeMillis();
                     if(durableStore!=null&&ownerIdentity!=null)
                         durableStore.create(dto,ownerIdentity.hash(),sessionId,trustedDigest,retainedAtEpochMs,
-                            Math.addExact(retainedAtEpochMs,retentionTtlMs()));
+                            durableExpiresAtEpochMs(retainedAtEpochMs));
                     repo.put(id, dto);
                     if (trustedDigest != null) {
                         contentDigestById.put(id, trustedDigest);
@@ -916,7 +916,7 @@ public class AttachmentService {
                 Long retainedAtEpochMs = entry.getValue();
                 if (retainedAtEpochMs != null
                         && isExpired(nowEpochMs, retainedAtEpochMs, ttlMs)) {
-                    MetadataDeletion deletion = deleteMetadataLocked(entry.getKey());
+                    MetadataDeletion deletion = deleteMetadataLocked(entry.getKey(), false);
                     if (deletion.dto() != null) {
                         deletedDtos.add(deletion.dto());
                     }
@@ -958,6 +958,25 @@ public class AttachmentService {
         long configured = longProperty(
                 "attachments.retention.ttl-ms", DEFAULT_RETENTION_TTL_MS);
         return configured > 0L ? configured : DEFAULT_RETENTION_TTL_MS;
+    }
+
+    /**
+     * Durable attachment_source rows are the authority behind citations and derived
+     * indexes, so they must outlive the in-memory metadata TTL.  The separate
+     * optional {@code attachments.retention.durable-ttl-ms} bound defaults to
+     * non-positive = no durable expiry; an explicit delete remains the only way a
+     * durable row is tombstoned.
+     */
+    private long durableExpiresAtEpochMs(long retainedAtEpochMs) {
+        long configured = longProperty("attachments.retention.durable-ttl-ms", 0L);
+        if (configured <= 0L) {
+            return Long.MAX_VALUE;
+        }
+        try {
+            return Math.addExact(retainedAtEpochMs, configured);
+        } catch (ArithmeticException overflow) {
+            return Long.MAX_VALUE;
+        }
     }
 
     private static boolean isExpired(long nowEpochMs, long retainedAtEpochMs, long ttlMs) {
@@ -1081,9 +1100,13 @@ public class AttachmentService {
     }
 
     private MetadataDeletion deleteMetadataLocked(String id) {
+        return deleteMetadataLocked(id, true);
+    }
+
+    private MetadataDeletion deleteMetadataLocked(String id, boolean destroyDurable) {
         AttachmentDto existing = repo.get(id);
-        if(durableStore!=null)durableStore.tombstone(id);
-        if (existing != null) {
+        if(durableStore!=null&&destroyDurable)durableStore.tombstone(id);
+        if (existing != null && destroyDurable) {
             recordAttachmentLifecycle(
                     existing,
                     DurableLifecycleReceiptStore.State.DELETE_REQUESTED,

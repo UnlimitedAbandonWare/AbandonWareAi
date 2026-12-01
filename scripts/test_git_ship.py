@@ -7,6 +7,7 @@ Run: python -B scripts/test_git_ship.py -v  (this file only; never a suite)
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import shutil
@@ -40,20 +41,40 @@ def git(repo, *args, check=True):
 
 
 class ShipCase(unittest.TestCase):
+    # [WHY 2026-10-25] 테스트별 git init/config/bare origin/remote add/commit
+    # ~9 spawn 대신 프로세스당 템플릿 repo+origin 1회 + 테스트마다 copytree
+    # (test_git_ship_easy.py _copy_repo_template / MainReleaseCase 패턴).
+    # ShipCase 하위 클래스가 17개라 클래스당 템플릿은 이득이 없어 ShipCase
+    # 자체에 1회만 만들어 공유하고 atexit로 정리한다(템플릿은 읽기 전용 —
+    # 테스트는 사본만 고친다). origin URL만 사본으로 고친다.
+    @classmethod
+    def setUpClass(cls):
+        if "_tpl_repo" not in ShipCase.__dict__:
+            ShipCase._tpl_tmp = Path(tempfile.mkdtemp(prefix="gitship-tpl-"))
+            tpl_repo = ShipCase._tpl_tmp / "repo"
+            tpl_origin = ShipCase._tpl_tmp / "origin.git"
+            tpl_repo.mkdir()
+            git(tpl_repo, "init", "-b", "main")
+            git(tpl_repo, "config", "user.email", "t@example.invalid")
+            git(tpl_repo, "config", "user.name", "sandbox")
+            tpl_origin.mkdir()
+            git(tpl_origin, "init", "--bare", "-b", "main")
+            git(tpl_repo, "remote", "add", "origin", str(tpl_origin))
+            (tpl_repo / "README.md").write_text("hello\n", encoding="utf-8")
+            git(tpl_repo, "add", "README.md")
+            git(tpl_repo, "commit", "-m", "init")
+            ShipCase._tpl_repo = tpl_repo
+            ShipCase._tpl_origin = tpl_origin
+            atexit.register(shutil.rmtree, str(ShipCase._tpl_tmp),
+                            ignore_errors=True)
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="gitship-"))
         self.repo = self.tmp / "repo"
         self.origin = self.tmp / "origin.git"
-        self.repo.mkdir()
-        git(self.repo, "init", "-b", "main")
-        git(self.repo, "config", "user.email", "t@example.invalid")
-        git(self.repo, "config", "user.name", "sandbox")
-        self.origin.mkdir()
-        git(self.origin, "init", "--bare", "-b", "main")
-        git(self.repo, "remote", "add", "origin", str(self.origin))
-        (self.repo / "README.md").write_text("hello\n", encoding="utf-8")
-        git(self.repo, "add", "README.md")
-        git(self.repo, "commit", "-m", "init")
+        shutil.copytree(self._tpl_repo, self.repo)
+        shutil.copytree(self._tpl_origin, self.origin)
+        git(self.repo, "remote", "set-url", "origin", str(self.origin))
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -524,6 +545,59 @@ class PushFailureDetailCase(ShipCase):
         ge._fail_ship({},'push',error.exception,captured.append)
         self.assertIn('pre-push guard: openai=1','\n'.join(captured))
         self.assertNotIn(marker,'\n'.join(captured))
+
+
+# ----------------------------------------------------------------------
+# T15 lock budget aligned with git_ship_easy (3.0s x 30) and the
+# EASY_LOCK_WAIT_S/EASY_LOCK_RETRIES env vars feed the shared defaults
+# ----------------------------------------------------------------------
+
+class T15LockBudget(ShipCase):
+    def test_defaults_match_easy_lane(self):
+        from scripts import git_ship as gs, git_ship_easy as ge
+        from unittest import mock
+        import importlib
+        with mock.patch.dict(os.environ):
+            os.environ.pop("EASY_LOCK_WAIT_S", None)
+            os.environ.pop("EASY_LOCK_RETRIES", None)
+            reloaded = importlib.reload(gs)
+            self.addCleanup(importlib.reload, gs)
+            self.assertEqual(
+                (reloaded.DEFAULT_LOCK_WAIT_S, reloaded.DEFAULT_LOCK_RETRIES),
+                (ge.EASY_LOCK_WAIT_S, ge.EASY_LOCK_RETRIES))
+            self.assertEqual(reloaded.DEFAULT_LOCK_RETRIES, 30)
+
+    def test_env_vars_override_defaults(self):
+        from scripts import git_ship as gs
+        from unittest import mock
+        import importlib
+        with mock.patch.dict(os.environ,
+                             {"EASY_LOCK_WAIT_S": "0.5",
+                              "EASY_LOCK_RETRIES": "7"}):
+            reloaded = importlib.reload(gs)
+            self.addCleanup(importlib.reload, gs)
+            self.assertEqual(reloaded.DEFAULT_LOCK_WAIT_S, 0.5)
+            self.assertEqual(reloaded.DEFAULT_LOCK_RETRIES, 7)
+
+    def test_env_retries_zero_refuses_commit(self):
+        # env 기본값이 서브프로세스 경계까지 전달되는지 확인: retries=0이면
+        # lock이 없어도 한 번도 시도하지 않고 exit 3 (env 무시 시 커밋 성공).
+        self.w("a.txt", "a\n")
+        git(self.repo, "add", "a.txt")
+        r = self.ship("commit", "--message", "x", "--apply",
+                      env={"EASY_LOCK_RETRIES": "0"})
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertNotEqual(self.head(), "")
+
+    def test_verify_unreachable_remote_returns_nonzero(self):
+        self.make_feature()
+        git(self.repo, "remote", "set-url", "origin", str(self.tmp / "missing-remote.git"))
+        r = self.ship("verify", "--json")
+        self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+        data = json.loads(r.stdout)
+        self.assertFalse(data["ok"])
+        self.assertFalse(data["remoteReachable"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

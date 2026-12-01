@@ -47,7 +47,8 @@ public class ConversateSessionService implements AutoCloseable {
         @Override public String toString(){return "Caption[redacted]";}
     }
     public record WearDiagnostics(String inputPath,String requestId,String inputDecision,long lastFinalAt,Long sinceFinalMs,String cueId,long renderedVersion,long renderedCount,String lensVerification,
-                                  Long firstTranscriptAt,Long finalTranscriptAt,Long hintCompletedAt,Long captionRenderedAt,Long hintRenderedAt,Long hintForFinalAt){}
+                                  Long firstTranscriptAt,Long finalTranscriptAt,Long hintCompletedAt,Long captionRenderedAt,Long hintRenderedAt,Long hintForFinalAt,String cueKind,
+                                  long shown,long suppressedCooldown,long suppressedPriority,boolean recapReady){}
     public record Snapshot(String assistId,long epoch,String state,Card card,long version,int outputConnections,String reason,Metrics metrics,AudioMetrics audio,WearDiagnostics diagnostics,Caption caption,NovaFocusState.View focus){
         public Snapshot(String assistId,long epoch,String state,Card card,long version,int outputConnections,String reason,Metrics metrics,AudioMetrics audio,WearDiagnostics diagnostics,Caption caption){this(assistId,epoch,state,card,version,outputConnections,reason,metrics,audio,diagnostics,caption,null);}
     }
@@ -64,7 +65,12 @@ public class ConversateSessionService implements AutoCloseable {
     @org.springframework.beans.factory.annotation.Value("${conversate.cue.force-min-delta-chars:50}") private int forceMinDeltaChars=50;
     @org.springframework.beans.factory.annotation.Value("${conversate.cue.trigger-min-delta-chars:120}") private int triggerMinDeltaChars=120;
     @org.springframework.beans.factory.annotation.Value("${conversate.cue.trigger-quiet-ms:2500}") private long triggerQuietMs=2500;
+    @org.springframework.beans.factory.annotation.Value("${conversate.cue-kind.enabled:false}") private boolean cueKindEnabled;
+    @org.springframework.beans.factory.annotation.Value("${conversate.recap.enabled:false}") private boolean recapEnabled;
     private final Clock clock;
+    private final ConversateRecapStore recapStore;
+    private final LinkedHashMap<String,String> recapOwners=new LinkedHashMap<>();
+    private volatile java.util.function.Function<ConversateRecapPrompt.Input,ConversateRecapStore.Recap> recapGenerator;
     private ConversateAnswerPipeline pipeline;
     private PublicChatAdmissionGuard admission=new PublicChatAdmissionGuard();
     @org.springframework.beans.factory.annotation.Value("${conversate.display-ttl-ms:15000}") private long displayTtlMs=15000;
@@ -82,13 +88,20 @@ public class ConversateSessionService implements AutoCloseable {
         cancelWork(s);s.card=null;s.context.clear();s.autoState="ARMED";s.activationId=null;s.captureGeneration++;
         s.activationValidUntil=clock.millis()+GRACE_MS;s.hintDisplayValidUntil=0;s.presentationRevision=-1;s.autoHintsEnabled=autoPrefs(s).hintsEnabled();s.version++;
     }}
-    public void disarmAutoVoice(String owner,String id,long epoch){var s=owned(owner,id);synchronized(s){checkEpoch(s,epoch);s.autoState="DISARMED";s.activationValidUntil=0;s.hintDisplayValidUntil=0;s.activationId=null;s.captureGeneration++;s.epoch++;closeCapture(s);cancelWork(s);s.card=null;s.version++;}}
+    public void disarmAutoVoice(String owner,String id,long epoch){var s=owned(owner,id);AutoCloseable capture=null;
+        try{synchronized(s){checkEpoch(s,epoch);capture=disarmAutoVoice(s);}}finally{closeDetachedCapture(capture);}
+    }
+    // State-only helpers require the caller's Session monitor; transport cleanup never does.
+    private AutoCloseable disarmAutoVoice(Session s){s.autoState="DISARMED";s.activationValidUntil=0;s.hintDisplayValidUntil=0;s.activationId=null;s.captureGeneration++;s.epoch++;
+        var capture=detachCapture(s);cancelWork(s);s.card=null;s.version++;return capture;
+    }
     public Map<String,Object> autoVoiceState(String owner,String id){var s=owned(owner,id);synchronized(s){return Map.of("state",s.autoState,"activationValidUntil",s.activationValidUntil,"hintDisplayValidUntil",s.hintDisplayValidUntil,"captureGeneration",s.captureGeneration,"appliedHintLines",s.appliedHintLines,"appliedHintChars",s.appliedHintChars);}}
     public void autoVoiceSettingsChanged(String owner,String id,long epoch,LensDisplayPrefs.AutoVoiceTrigger before,LensDisplayPrefs.AutoVoiceTrigger after){
-        if(before.equals(after))return;var s=owned(owner,id);synchronized(s){checkEpoch(s,epoch);
-            if(before.modeEnabled()!=after.modeEnabled()||!before.phrases().equals(after.phrases())||!before.language().equals(after.language())||!before.preset().equals(after.preset()))disarmAutoVoice(owner,id,epoch);
+        if(before.equals(after))return;var s=owned(owner,id);AutoCloseable capture=null;
+        try{synchronized(s){checkEpoch(s,epoch);
+            if(before.modeEnabled()!=after.modeEnabled()||!before.phrases().equals(after.phrases())||!before.language().equals(after.language())||!before.preset().equals(after.preset()))capture=disarmAutoVoice(s);
             else if(before.hintsEnabled()!=after.hintsEnabled()){cancelWork(s);s.card=null;s.autoHintsEnabled=after.hintsEnabled();s.hintDisplayValidUntil=0;s.version++;}
-        }
+        }}finally{closeDetachedCapture(capture);}
     }
     /** Called only after the existing bridge accepts an increasing PCM sequence. */
     public void autoVoiceFrame(String owner,String id,long epoch,long revision,boolean hints){var s=owned(owner,id);synchronized(s){checkEpoch(s,epoch);
@@ -105,14 +118,16 @@ public class ConversateSessionService implements AutoCloseable {
     private final ScheduledThreadPoolExecutor scheduler=new ScheduledThreadPoolExecutor(1,r->{var t=new Thread(r,"conversate-lifecycle");t.setDaemon(true);return t;});
     public ConversateSessionService(){this(Clock.systemUTC());}
     ConversateSessionService(Clock clock){this(clock,new ConversateAnswerPipeline());}
-    ConversateSessionService(Clock clock,ConversateAnswerPipeline pipeline){this.clock=clock;this.pipeline=pipeline;scheduler.setRemoveOnCancelPolicy(true);}
+    ConversateSessionService(Clock clock,ConversateAnswerPipeline pipeline){this.clock=clock;this.recapStore=new ConversateRecapStore(clock::millis);this.pipeline=pipeline;scheduler.setRemoveOnCancelPolicy(true);}
     @Autowired void sharedAdmission(PublicChatAdmissionGuard admission){this.admission=admission;}
     @Autowired(required=false) void localGeneration(ConversateLocalCardGenerator generator){this.pipeline=new ConversateAnswerPipeline(generator);}
     @Autowired(required=false) private com.example.lms.service.ChatService sharedRag;
     @Autowired(required=false) private ConversateApiCueService apiCues;
     @Autowired(required=false) private com.example.lms.util.TokenCounter tokens;
+    @org.springframework.beans.factory.annotation.Value("${search.enabled:true}") private boolean searchEnabled=true;
     private int estTokens(String text){if(text==null||text.isEmpty())return 0;return tokens!=null?Math.max(1,tokens.count(text)):(text.length()+1)/2;}
-    @PostConstruct void initialize(){if(sharedRag!=null)pipeline.sharedRag(sharedRag);if(apiCues!=null)pipeline.apiCues(apiCues);scheduler.scheduleWithFixedDelay(this::maintain,250,250,TimeUnit.MILLISECONDS);}
+    @PostConstruct void initialize(){if(sharedRag!=null)pipeline.sharedRag(sharedRag);if(apiCues!=null)pipeline.apiCues(apiCues);pipeline.searchEnabled(searchEnabled);scheduler.scheduleWithFixedDelay(()->{try{maintain();}catch(RuntimeException unavailable){for(var s:sessions.values())synchronized(s){diagnostic(s,"MAINTENANCE_FAILED",Map.of("scope","service_tick","exceptionClass",unavailable.getClass().getSimpleName()));}}},250,250,TimeUnit.MILLISECONDS);}
+    void recapGenerator(java.util.function.Function<ConversateRecapPrompt.Input,ConversateRecapStore.Recap> generator){this.recapGenerator=generator;}
     public Snapshot start(String owner) {return start(owner,()->{});}
     public synchronized Snapshot start(String owner,Runnable costCheck) {
         return start(owner,costCheck,false);
@@ -186,48 +201,58 @@ public class ConversateSessionService implements AutoCloseable {
     Snapshot nextSegment(String owner,String id,long epoch){
         var s=owned(owner,id);synchronized(s){checkEpoch(s,epoch);
             if(!s.state.equals("RUNNING")||s.capture!=null||(!"finished".equals(s.audio.runtime().get("stopReason"))&&!"WAITING".equals(s.audio.state())&&!"API_PAUSED".equals(s.audio.state())))throw error(HttpStatus.CONFLICT,"segment_not_finished");
-            s.segmentHintEpoch=s.epoch;s.epoch++;s.version++;s.policy.clear();s.audioOrder.clear();s.contextResetAudioMark=Map.of();
+            if(s.segmentHintEpoch==0)s.segmentHintEpoch=s.epoch;s.epoch++;s.version++;s.policy.clear();s.audioOrder.clear();s.contextResetAudioMark=Map.of();
             s.audio=new AudioMetrics(0,0,0,0,0,"OFF");s.reason="SEGMENT_READY";return snapshot(s);
         }
     }
     public Snapshot prepare(String owner,String id,long epoch,List<PreparedMaterialReader.Material> material){
         if(material==null||material.size()>8||material.stream().mapToInt(m->m.text().length()).sum()>65536)throw error(HttpStatus.PAYLOAD_TOO_LARGE,"prepared_material_limit");
-        var s=owned(owner,id);synchronized(s){checkEpoch(s,epoch);closeCapture(s);cancelWork(s);s.epoch++;s.policy.clear();s.context.clear();resetCueTracking(s);s.materials=List.copyOf(material);s.card=null;s.version++;s.reason="materials_selected";return snapshot(s);}
+        var s=owned(owner,id);AutoCloseable capture=null;
+        try{synchronized(s){checkEpoch(s,epoch);capture=detachCapture(s);cancelWork(s);s.epoch++;s.policy.clear();s.context.clear();resetCueTracking(s);s.materials=List.copyOf(material);s.card=null;s.version++;s.reason="materials_selected";return snapshot(s);}}
+        finally{closeDetachedCapture(capture);}
     }
     void registerCapture(String owner,String id,long epoch,AutoCloseable capture){var s=owned(owner,id);synchronized(s){checkEpoch(s,epoch);if(!s.state.equals("RUNNING"))throw error(HttpStatus.CONFLICT,"assist_paused");if(s.capture!=null)throw error(HttpStatus.CONFLICT,"capture_active");
         // Provider utterance IDs restart only with a new capture; text fallback retains deduplication.
-        s.policy.clear();s.capture=capture;s.captureRun++;s.captureEpoch=epoch;s.captureClosed=false;diagnostic(s,"audio_resumed",Map.of("transcriptPreserved",s.caption!=null));}}
+        s.policy.clear();s.audioOrder.clear();s.contextResetAudioMark=Map.of();s.capture=capture;s.captureRun++;if(novaFocus!=null)novaFocus.captureStarted(owner,id,epoch,s.captureRun);s.captureEpoch=epoch;s.captureClosed=false;diagnostic(s,"audio_resumed",Map.of("transcriptPreserved",s.caption!=null));}}
     // Keep the final caption and its pending hint while detaching only this finished capture.
     // The next audio/start advances the existing epoch before accepting new PCM.
     void captureFinished(String owner,String id,long epoch,AutoCloseable capture){var s=sessions.get(id);if(s==null||!s.owner.equals(owner))return;synchronized(s){if(s.epoch==epoch&&s.capture==capture){s.capture=null;s.audio=new AudioMetrics(s.audio.chunks(),s.audio.partials(),s.audio.finals(),s.audio.duplicates(),s.audio.lastAsrMs(),s.publicDisplay&&!"finished".equals(s.audio.runtime().get("stopReason"))?"WAITING":"STOPPED",s.audio.runtime());s.version++;}}}
-    void audioMetrics(String owner,String id,long epoch,AudioMetrics metrics){var s=sessions.get(id);if(s==null||!s.owner.equals(owner))return;synchronized(s){if(s.epoch==epoch&&s.state.equals("RUNNING")){s.audio=metrics;s.version++;}}}
-    void captureFailed(String owner,String id,long epoch,String reason){var s=sessions.get(id);if(s==null||!s.owner.equals(owner))return;synchronized(s){if(s.epoch==epoch&&s.state.equals("RUNNING")){
-        if(autoMode(s)){disarmAutoVoice(owner,id,epoch);s.reason=reason;return;}
-        if(s.publicDisplay||rollingEnabled&&apiLimited(reason)){var capture=s.capture;s.capture=null;s.reason=reason;s.audio=new AudioMetrics(s.audio.chunks(),s.audio.partials(),s.audio.finals(),s.audio.duplicates(),s.audio.lastAsrMs(),apiLimited(reason)?"API_PAUSED":"WAITING",s.audio.runtime());s.version++;diagnostic(s,"audio_waiting",Map.of("reason",reason));diagnostic(s,"transcript_preserved",Map.of("present",s.caption!=null));if(capture!=null)try{capture.close();}catch(Exception ignored){} }
-        else pause(s,reason,true);
-    }}}
+    void audioMetrics(String owner,String id,long epoch,AudioMetrics metrics){audioMetrics(owner,id,epoch,metrics,null);}
+    void audioMetrics(String owner,String id,long epoch,AudioMetrics metrics,AutoCloseable expectedCapture){var s=sessions.get(id);if(s==null||!s.owner.equals(owner))return;synchronized(s){if(s.epoch==epoch&&s.state.equals("RUNNING")&&(expectedCapture==null||s.capture==expectedCapture)){s.audio=metrics;s.version++;}}}
+    void captureFailed(String owner,String id,long epoch,String reason){var s=sessions.get(id);if(s==null||!s.owner.equals(owner))return;AutoCloseable capture=null;
+        try{synchronized(s){if(s.epoch==epoch&&s.state.equals("RUNNING")){
+            if(autoMode(s)){capture=disarmAutoVoice(s);s.reason=reason;}
+            else if(s.publicDisplay||rollingEnabled&&apiLimited(reason)){capture=s.capture;s.capture=null;s.reason=reason;s.audio=new AudioMetrics(s.audio.chunks(),s.audio.partials(),s.audio.finals(),s.audio.duplicates(),s.audio.lastAsrMs(),apiLimited(reason)?"API_PAUSED":"WAITING",s.audio.runtime());s.version++;diagnostic(s,"audio_waiting",Map.of("reason",reason));diagnostic(s,"transcript_preserved",Map.of("present",s.caption!=null));}
+            else capture=pause(s,reason,true);
+        }}}finally{closeDetachedCapture(capture);}
+    }
     private static boolean apiLimited(String reason){return reason!=null&&reason.matches("ASR_(?:BUDGET_[A-Z_]+|QUOTA_EXCEEDED|RATE_LIMITED|AUTH_FAILED|HTTP_(?:401|402|403|429))");}
     public Snapshot submit(String owner,String id,long epoch,ConversateQuestionPolicy.Utterance utterance){
         return submit(owner,id,epoch,utterance,"direct",null);
     }
     public Snapshot submit(String owner,String id,long epoch,ConversateQuestionPolicy.Utterance utterance,String inputPath,String requestId){
+        return submit(owner,id,epoch,utterance,inputPath,requestId,null);
+    }
+    Snapshot submit(String owner,String id,long epoch,ConversateQuestionPolicy.Utterance utterance,String inputPath,String requestId,AutoCloseable expectedCapture){
         if(inputPath==null||!Set.of("direct","glasses_input","phone_voice","test","openai_direct").contains(inputPath))throw error(HttpStatus.BAD_REQUEST,"invalid_input_path");
         var s=owned(owner,id);synchronized(s){checkEpoch(s,epoch);if(!s.state.equals("RUNNING"))throw error(HttpStatus.CONFLICT,"assist_paused");
+            if(expectedCapture!=null&&s.capture!=expectedCapture)throw error(HttpStatus.CONFLICT,"capture_not_active");
             if("phone_voice".equals(inputPath)&&staleAudio(s,utterance)){s.duplicates++;return snapshot(s);}
             if("phone_voice".equals(inputPath)&&preResetAudio(s,utterance)){s.duplicates++;diagnostic(s,"CONTEXT_STALE_AUDIO",Map.of("contextEpoch",s.contextEpoch));return snapshot(s);}
             boolean rolling=rollingEnabled&&"phone_voice".equals(inputPath);
             boolean autoInput=autoMode(s)&&"phone_voice".equals(inputPath);
-            boolean focusInput=!autoInput&&"phone_voice".equals(inputPath)&&novaFocus!=null&&novaFocus.audio(owner,id,epoch,utterance);
+            boolean focusInput="phone_voice".equals(inputPath)&&novaFocus!=null
+                    &&(autoInput?novaFocus.audioIfActive(owner,id,epoch,utterance):novaFocus.audio(owner,id,epoch,utterance));
             var decision=(autoInput||pipeline.usesApiCues()||rolling)?s.policy.acceptForCue(utterance):s.publicDisplay&&!"phone_voice".equals(inputPath)?s.policy.acceptExplicit(utterance):s.policy.accept(utterance);s.reason=decision.kind();s.version++;
-            s.inputDecision=decision.kind();s.inputPath=inputPath;
+            s.inputDecision=decision.kind();s.inputPath=inputPath;s.cueKind=null;
             if(utterance.isFinal()&&!Set.of("DUPLICATE","STALE").contains(decision.kind())){
-                s.lastFinalAt=clock.millis();s.lastFinalNanos=System.nanoTime();
+                s.prevFinalAt=s.lastFinalAt;s.lastFinalAt=clock.millis();s.lastFinalNanos=System.nanoTime();
                 s.inputRequestId=requestId!=null&&requestId.matches("[A-Za-z0-9._:-]{1,128}")?requestId:
                         "assist-"+org.apache.commons.codec.digest.DigestUtils.sha256Hex(s.id+":"+epoch+":"+utterance.utteranceId()).substring(0,24);
             }
             if(decision.kind().equals("DUPLICATE")||decision.kind().equals("STALE")){s.duplicates++;return snapshot(s);}
             boolean activated=false;
-            if(autoInput){
+            if(autoInput&&!focusInput){
                 if(s.autoState.equals("DISARMED")){s.suppressed++;return snapshot(s);}
                 if(s.autoState.equals("ARMED")&&utterance.isFinal()&&autoPrefs(s).match(utterance.text())!=null){
                     s.autoState="ACTIVE";s.activationId=s.id+":"+epoch+":"+s.captureGeneration+":"+utterance.utteranceId();activated=true;
@@ -271,6 +296,7 @@ public class ConversateSessionService implements AutoCloseable {
                 if(!skip.isEmpty()){diagnostic(s,"CUE_SKIPPED",Map.of("reason",skip,"normalHintTrigger",true,"forcedHintTrigger",false,"elapsedSinceLastHint",s.lastSuccessfulHintAt<0?-1:now-s.lastSuccessfulHintAt,"transcriptDeltaChars",delta));s.suppressed++;return snapshot(s);}
                 s.lastCueAt=now;diagnostic(s,"CUE_TRIGGERED",Map.of("contextChars",context.stream().mapToInt(String::length).sum(),"triggerReason","utterance_end","normalHintTrigger",true,"forcedHintTrigger",false,"elapsedSinceLastHint",s.lastSuccessfulHintAt<0?-1:now-s.lastSuccessfulHintAt,"transcriptDeltaChars",delta));
             }
+            if((autoInput||pipeline.usesApiCues()||rolling)&&!admitCueKind(s,current,clock.millis()))return snapshot(s);
             // Every selected utterance supersedes the old answer, even with a different question ID.
             // cancelWork retains an executing worker until it physically exits, so capacity stays honest.
             s.dropped+=s.queue.size();cancelWork(s);if(!rolling||autoInput)s.card=null;
@@ -284,7 +310,8 @@ public class ConversateSessionService implements AutoCloseable {
         while(!s.queue.isEmpty()&&s.queue.peekFirst().expiresAt()<=clock.millis()){s.queue.removeFirst();s.expired++;s.dropped++;}
         if(s.queue.isEmpty())return;
         var work=s.queue.removeFirst();String question=work.question();long generation=++s.generation,epoch=s.epoch;var material=s.materials;
-        s.inflightGeneration=generation;var autoOptions=autoMode(s)?autoPrefs(s):null;String activation=s.activationId;
+        s.inflightGeneration=generation;s.segmentHintEpoch=0;var autoOptions=autoMode(s)?autoPrefs(s):null;String activation=s.activationId;
+        String hintTranscript=rollingEnabled?normalizeTranscript(joinContext(s.context.stream().map(Turn::text).toList(),s.caption==null?"":s.caption.text())):normalizeTranscript(joinContext(work.context(),work.question()));
         try{s.inflight=workers.submit(()->{
             synchronized(s){if(s.generation!=generation||!hintEpoch(s,epoch)||!s.state.equals("RUNNING")||work.ctxEpoch()!=s.contextEpoch)return;s.executing=true;}
             long began=System.nanoTime();
@@ -292,7 +319,7 @@ public class ConversateSessionService implements AutoCloseable {
             if(s.publicDisplay)com.abandonware.ai.addons.budget.TimeBudgetContext.set(new com.abandonware.ai.addons.budget.TimeBudget(80_000));
             try(var lease=admission.tryAcquire(s.owner).orElseThrow(()->error(HttpStatus.TOO_MANY_REQUESTS,"assist_generation_capacity"))){
                 s.costCheck.run();
-                synchronized(s){if(s.generation!=generation||!hintEpoch(s,epoch)||!s.state.equals("RUNNING")||work.ctxEpoch()!=s.contextEpoch)return;s.started++;}
+                synchronized(s){if(s.generation!=generation||!hintEpoch(s,epoch)||!s.state.equals("RUNNING")||work.ctxEpoch()!=s.contextEpoch)return;if(work.expiresAt()<=clock.millis()){s.expired++;s.dropped++;return;}s.started++;}
                 if(autoOptions!=null&&!autoDisplay(s))return;
                 var answer=s.publicDisplay&&"openai_direct".equals(work.inputPath())?pipeline.answerPublicDisplayDirect(question,work.requestId()):s.publicDisplay?(autoOptions==null?pipeline.answerPublicDisplay(question,work.context(),clock.millis(),work.requestId()):pipeline.answerPublicDisplay(question,work.context(),clock.millis(),work.requestId(),work.forceHint(),autoOptions)):pipeline.answerLive(question,work.context(),material,clock.millis(),work.inputPath(),work.requestId(),work.forceHint(),hintTargetChars(s.owner));
                 synchronized(s){if(autoOptions!=null&&(!Objects.equals(activation,s.activationId)||!autoDisplay(s)))return;}
@@ -305,10 +332,11 @@ public class ConversateSessionService implements AutoCloseable {
                         var prefs=lensPrefs(s.owner);
                         if(Boolean.TRUE.equals(answer.stages().cue().get("topicChanged"))&&(prefs==null||prefs.topicResetEnabled())){long cut=clock.millis();s.context.clear();s.contextEpoch++;s.contextEpochStartAt=cut;s.contextResetAudioMark=new HashMap<>(s.audioOrder);diagnostic(s,"CONTEXT_EPOCH",Map.of("reason","topic_changed","contextEpoch",s.contextEpoch));remember(s,"current:"+work.requestId(),work.question(),cut);}
                         if(!rollingEnabled&&card!=null&&"SHOW".equals(card.decision())&&!budgetExceeded)remember(s,"hint:"+work.requestId(),"[assistant cue] "+card.text(),clock.millis());
+                        if(answer.generationAttempts()>0)s.hintBaselineNorm=hintTranscript;
                         if("NO_CUE".equals(answer.reason()))s.suppressed++;
                         if(card!=null&&"SHOW".equals(card.decision())&&!budgetExceeded){
                             long okAt=clock.millis();s.lastSuccessfulHintAt=okAt;s.hintBaselineAt=okAt;s.hintHoldUntil=okAt+displayTtl(s.owner);
-                            s.hintBaselineNorm=normalizeTranscript(joinContext(work.context(),work.question()));
+                            s.hintBaselineNorm=hintTranscript;
                             diagnostic(s,"HINT_GENERATED",Map.of(
                                 "hintGenerated",true,
                                 "triggerReason",work.triggerReason(),
@@ -320,9 +348,12 @@ public class ConversateSessionService implements AutoCloseable {
                             ));
                         }
                     }
-                    if(!rollingEnabled&&card!=null&&s.caption!=null&&Objects.equals(s.finalTranscriptAt,work.finalAt())){
-                        var caption=s.caption;s.caption=new Caption(caption.utteranceId(),caption.revision(),caption.isFinal(),caption.text(),caption.confidence(),caption.words(),caption.receivedAt(),displayExpires);
+                    if(cueKindEnabled&&s.pendingCueKind!=null){
+                        if(card!=null&&"SHOW".equals(card.decision())&&!budgetExceeded){long shownAt=clock.millis();s.lastShownByKind.put(s.pendingCueKind,shownAt);s.shown++;s.shownCueKind=s.pendingCueKind.name();
+                            if(s.pendingCueKind==ConversateCueKind.Kind.TERM&&s.pendingCueTerm!=null){s.seenTerms.put(s.pendingCueTerm,shownAt);while(s.seenTerms.size()>64){var it=s.seenTerms.keySet().iterator();it.next();it.remove();}}}
+                        s.pendingCueKind=null;s.pendingCueTerm=null;
                     }
+                    // Hint completion keeps the caption deadline anchored to the last accepted speech.
                     s.reason=budgetExceeded?"HINT_BUDGET_EXCEEDED":answer.reason();s.hintCompletedAt=card==null?null:clock.millis();s.hintForFinalAt=card==null?null:work.finalAt();s.hintRenderedAt=null;s.version++;s.cueVersion=s.version;if(card!=null)diagnostic(s,"HINT_COMPLETED",Map.of("at",s.hintCompletedAt,"epoch",epoch,"captureRun",work.captureRun(),"outcome","returned_card"));}else {s.dropped++;if(work.expiresAt()<=clock.millis())s.expired++;}}
             }catch(RuntimeException failure){synchronized(s){
                 if(s.generation==generation&&hintEpoch(s,epoch)&&s.state.equals("RUNNING")&&work.ctxEpoch()==s.contextEpoch&&work.expiresAt()>clock.millis()&&(autoOptions==null||autoDisplay(s))){
@@ -331,7 +362,7 @@ public class ConversateSessionService implements AutoCloseable {
                             :s.publicDisplay?ConversateLocalCardGenerator.classify(failure):"PROCESSING_FAILED";
                     if(s.publicDisplay&&!s.reason.equals("CANCELLED")&&!"openai_direct".equals(work.inputPath())){
                         String text=switch(s.reason){
-                            case "GENERATION_DENIED","MODEL_NOT_FOUND","ADMISSION_UNAVAILABLE"->"답변 서비스에 연결하지 못했어요. 잠시 후 다시 입력해 주세요.";
+                            case "GENERATION_DENIED","MODEL_NOT_FOUND","ADMISSION_UNAVAILABLE","MODEL_UNAVAILABLE"->"답변 서비스에 연결하지 못했어요. 잠시 후 다시 입력해 주세요.";
                             case "GENERATION_RATE_LIMITED","RATE_LIMITED"->"요청이 많아 답변을 받지 못했어요. 잠시 후 다시 입력해 주세요.";
                             case "GENERATION_TIMEOUT"->"시간 안에 답변을 받지 못했어요. 잠시 후 다시 입력해 주세요.";
                             default->"답변을 만들지 못했어요. 질문을 짧게 다시 입력해 주세요.";
@@ -351,28 +382,28 @@ public class ConversateSessionService implements AutoCloseable {
         return value.substring(0,end).strip();
     }
     public Snapshot control(String owner,String id,long epoch,String action){
-        var s=owned(owner,id);synchronized(s){checkEpoch(s,epoch);
+        var s=owned(owner,id);AutoCloseable capture=null;try{synchronized(s){checkEpoch(s,epoch);
             switch(action){
                 case "producer_reclaimed" -> {
-                    var caption=s.caption;long captionEpoch=s.captionEpoch;var visible=new ArrayDeque<>(s.visible);pause(s,"producer_reclaimed",true);
+                    var caption=s.caption;long captionEpoch=s.captionEpoch;var visible=new ArrayDeque<>(s.visible);capture=pause(s,"producer_reclaimed",true);
                     s.state="RUNNING";s.caption=caption;s.captionEpoch=captionEpoch;s.visible.addAll(visible);
                     s.audio=new AudioMetrics(s.audio.chunks(),s.audio.partials(),s.audio.finals(),s.audio.duplicates(),s.audio.lastAsrMs(),"WAITING",s.audio.runtime());s.reason="READY";
                 }
-                case "producer_changed" -> {pause(s,"producer_changed");s.state="RUNNING";s.caption=null;s.captionEpoch=0;s.audioOrder.clear();s.reason="READY";}
+                case "producer_changed" -> {capture=pause(s,"producer_changed");s.state="RUNNING";s.caption=null;s.captionEpoch=0;s.audioOrder.clear();s.reason="READY";}
                 case "hints_on", "hints_off" -> {s.hintsEnabled=action.equals("hints_on");cancelWork(s);resetCueTracking(s);s.card=null;s.version++;}
-                case "pause" -> pause(s,"user_pause");
-                case "transport_pause" -> {if(s.state.equals("RUNNING"))pause(s,"output_lost",true);}
+                case "pause" -> capture=pause(s,"user_pause");
+                case "transport_pause" -> {if(s.state.equals("RUNNING"))capture=pause(s,"output_lost",true);}
                 case "text_fallback" -> {
                     if(!s.state.equals("RUNNING")&&!(s.state.equals("PAUSED")&&s.reason.startsWith("ASR_")))throw error(HttpStatus.CONFLICT,"assist_paused");
-                    pause(s,"ASR_TEXT_FALLBACK",true);s.state="RUNNING";s.reason="TEXT_INPUT_FALLBACK";s.inputPath="direct";
+                    capture=pause(s,"ASR_TEXT_FALLBACK",true);s.state="RUNNING";s.reason="TEXT_INPUT_FALLBACK";s.inputPath="direct";
                     s.disconnectedAt=outputCount(s)==0?clock.millis():-1;
                 }
                 case "resume" -> {if(!s.state.equals("PAUSED"))throw error(HttpStatus.CONFLICT,"assist_not_paused");s.state="RUNNING";s.reason="resumed";s.version++;s.disconnectedAt=outputCount(s)==0?clock.millis():-1;}
                 case "context_reset" -> {if(novaFocus!=null)novaFocus.resetContext(owner,id,epoch);cancelWork(s);s.context.clear();s.contextEpoch++;s.contextEpochStartAt=clock.millis();s.contextResetAudioMark=new HashMap<>(s.audioOrder);resetCueTracking(s);s.card=null;s.version++;s.reason="CONTEXT_RESET";diagnostic(s,"CONTEXT_EPOCH",Map.of("reason","user_reset","contextEpoch",s.contextEpoch));}
-                case "stop" -> {stop(s,"user_stop");sessions.remove(s.id,s);}
+                case "stop" -> {queueRecap(s);capture=stop(s,"user_stop");sessions.remove(s.id,s);}
                 default -> throw error(HttpStatus.BAD_REQUEST,"invalid_control");
             }return snapshot(s);
-        }
+        }}finally{closeDetachedCapture(capture);}
     }
     /** Only actual output subscriptions participate. Status/diagnostic reads never extend the grace. */
     public Flux<ServerSentEvent<Snapshot>> output(String owner,String id,long epoch) {
@@ -432,9 +463,9 @@ public class ConversateSessionService implements AutoCloseable {
             },i==1?300:1400,TimeUnit.MILLISECONDS));}return snapshot(s);
         }
     }
-    void maintain(){long now=clock.millis();for(var s:sessions.values())synchronized(s){
+    void maintain(){long now=clock.millis();for(var s:sessions.values()){AutoCloseable capture=null;try{synchronized(s){
         if(autoMode(s)&&!s.autoState.equals("DISARMED")){
-            if(s.activationValidUntil<=now){disarmAutoVoice(s.owner,s.id,s.epoch);s.reason="AUTO_VOICE_LEASE_EXPIRED";}
+            if(s.activationValidUntil<=now){capture=disarmAutoVoice(s);s.reason="AUTO_VOICE_LEASE_EXPIRED";}
             else if(s.hintDisplayValidUntil>0&&s.hintDisplayValidUntil<=now){cancelWork(s);s.card=null;s.hintDisplayValidUntil=0;s.version++;}
         }
         if(s.publicDisplay&&s.inflight!=null&&s.workExpiresAt>0&&now>=s.workExpiresAt){cancelWork(s);s.workExpiresAt=0;s.card=null;s.reason="RAG_TIMEOUT";s.version++;}
@@ -447,45 +478,46 @@ public class ConversateSessionService implements AutoCloseable {
                 s.hintBaselineNorm=normalizeTranscript(joinContext(s.context.stream().map(Turn::text).toList(),s.caption==null?"":s.caption.text()));}
             if(!autoMode(s)||autoDisplay(s)){maybeAccumulatedHint(s,now);maybeForceRollingHint(s,now);}
         }
-        if(s.state.equals("PAUSED")&&s.capture==null&&outputCount(s)==0&&s.disconnectedAt>=0&&now-s.disconnectedAt>=DISCONNECTED_RETENTION_MS){stop(s,"disconnected_cleanup");sessions.remove(s.id,s);continue;}
-        if(s.state.equals("RUNNING")&&outputCount(s)==0&&s.disconnectedAt>=0&&now-s.disconnectedAt>=GRACE_MS&&!(s.publicDisplay&&(s.capture!=null||Set.of("WAITING","API_PAUSED").contains(s.audio.state()))&&now-s.disconnectedAt<DISCONNECTED_RETENTION_MS))pause(s,"output_lost",true);
+        if(s.state.equals("PAUSED")&&s.capture==null&&outputCount(s)==0&&s.disconnectedAt>=0&&now-s.disconnectedAt>=DISCONNECTED_RETENTION_MS){queueRecap(s);var stopped=stop(s,"disconnected_cleanup");if(capture==null)capture=stopped;sessions.remove(s.id,s);continue;}
+        if(s.state.equals("RUNNING")&&outputCount(s)==0&&s.disconnectedAt>=0&&now-s.disconnectedAt>=GRACE_MS&&!(s.publicDisplay&&(s.capture!=null||Set.of("WAITING","API_PAUSED").contains(s.audio.state()))&&now-s.disconnectedAt<DISCONNECTED_RETENTION_MS)){var paused=pause(s,"output_lost",true);if(capture==null)capture=paused;}
         if(s.card!=null&&s.card.expiresAt()<=now){s.card=null;s.version++;}
         if(s.caption!=null&&s.caption.expiresAt()<=now){s.caption=null;s.version++;}
-    }}
-    private void pause(Session s,String reason){pause(s,reason,false);}
-    private void pause(Session s,String reason,boolean retainEvidence){if(novaFocus!=null){
+    }}finally{closeDetachedCapture(capture);}}}
+    private AutoCloseable pause(Session s,String reason){return pause(s,reason,false);}
+    private AutoCloseable pause(Session s,String reason,boolean retainEvidence){if(novaFocus!=null){
         if(Set.of("output_lost","producer_reclaimed").contains(reason))novaFocus.suspend(s.owner,s.id,s.epoch+1,reason);
         else novaFocus.detach(s.id,reason);
         }s.state="PAUSED";s.reason=reason;s.epoch++;s.pollOutputs.clear();
         if(!retainEvidence){s.policy.clear();s.context.clear();s.card=null;}else {pruneContext(s,clock.millis());if(s.card!=null&&s.card.expiresAt()<=clock.millis())s.card=null;}
         s.autoState="DISARMED";s.activationId=null;s.activationValidUntil=0;s.hintDisplayValidUntil=0;
-        resetCueTracking(s);s.version++;closeCapture(s);cancelPending(s);}
-    private void closeCapture(Session s){
+        resetCueTracking(s);s.version++;var capture=detachCapture(s);cancelPending(s);return capture;}
+    private AutoCloseable detachCapture(Session s){
         // Preserve numeric/allowlisted evidence before clearing content, using the existing bounded buffer.
         if(s.publicDisplay&&s.captureRun>0&&!s.captureClosed){diagnostic(s,"CAPTURE_CLOSED",captureSummary(s,"closed"));s.captureClosed=true;}
-        var capture=s.capture;s.capture=null;s.caption=null;s.visible.clear();s.firstTranscriptAt=null;s.finalTranscriptAt=null;s.captionRenderedAt=null;s.audioOrder.clear();s.contextResetAudioMark=Map.of();if(capture!=null)try{capture.close();}catch(Exception ignored){}s.audio=new AudioMetrics(s.audio.chunks(),s.audio.partials(),s.audio.finals(),s.audio.duplicates(),s.audio.lastAsrMs(),"STOPPED",s.audio.runtime());}
-    private void stop(Session s,String reason){pause(s,reason);s.state="STOPPED";s.materials=List.of();s.policy.clear();}
+        var capture=s.capture;s.capture=null;s.caption=null;s.visible.clear();s.firstTranscriptAt=null;s.finalTranscriptAt=null;s.captionRenderedAt=null;s.audioOrder.clear();s.contextResetAudioMark=Map.of();s.audio=new AudioMetrics(s.audio.chunks(),s.audio.partials(),s.audio.finals(),s.audio.duplicates(),s.audio.lastAsrMs(),"STOPPED",s.audio.runtime());return capture;}
+    private static void closeDetachedCapture(AutoCloseable capture){if(capture!=null)try{capture.close();}catch(Exception ignored){System.getLogger(ConversateSessionService.class.getName()).log(System.Logger.Level.DEBUG,"detached capture close failed",ignored);}}
+    private AutoCloseable stop(Session s,String reason){var capture=pause(s,reason);s.state="STOPPED";s.materials=List.of();s.policy.clear();return capture;}
     private static boolean hintEpoch(Session s,long epoch){return s.epoch==epoch||s.segmentHintEpoch==epoch;}
     private void cancelWork(Session s){s.segmentHintEpoch=0;s.generation++;s.hintCompletedAt=null;s.hintRenderedAt=null;s.hintForFinalAt=null;s.stages=ConversateAnswerPipeline.Stages.unobserved();if(s.inflight!=null){if(s.inflight.cancel(true))s.cancelled++;if(!s.executing){s.inflight=null;workers.purge();}}s.queue.clear();}
     /** Provider stream IDs carry a monotonic suffix; retain its high watermark across ledger eviction. */
     private static boolean staleAudio(Session s,ConversateQuestionPolicy.Utterance u){
-        if(u==null||u.utteranceId()==null||!u.utteranceId().matches("(?:dg|asr|sx-[a-f0-9-]{36})-[0-9]{1,10}"))return false;
+        if(u==null||u.utteranceId()==null||!u.utteranceId().matches("(?:legacy-){0,3}(?:dg|asr|sx-[a-f0-9-]{36})-[0-9]{1,10}"))return false;
         int split=u.utteranceId().lastIndexOf('-');String stream=u.utteranceId().substring(0,split);long number=Long.parseLong(u.utteranceId().substring(split+1));
         Long prior=s.audioOrder.get(stream);if(prior!=null&&number<prior)return true;
-        if(prior==null&&s.audioOrder.size()>=4)throw error(HttpStatus.CONFLICT,"audio_stream_limit");
+        if(prior==null&&s.audioOrder.size()>=5)throw error(HttpStatus.CONFLICT,"audio_stream_limit");
         return false;
     }
     /** A context reset keeps the epoch and the capture, so it snapshots the stream
         high-water: a transcript event for an utterance already streaming before
         the reset stays out of the new epoch (never re-captioned, never context). */
     private static boolean preResetAudio(Session s,ConversateQuestionPolicy.Utterance u){
-        if(u==null||u.utteranceId()==null||!u.utteranceId().matches("(?:dg|asr|sx-[a-f0-9-]{36})-[0-9]{1,10}"))return false;
+        if(u==null||u.utteranceId()==null||!u.utteranceId().matches("(?:legacy-){0,3}(?:dg|asr|sx-[a-f0-9-]{36})-[0-9]{1,10}"))return false;
         int split=u.utteranceId().lastIndexOf('-');
         Long mark=s.contextResetAudioMark.get(u.utteranceId().substring(0,split));
         return mark!=null&&Long.parseLong(u.utteranceId().substring(split+1))<=mark;
     }
     private static void rememberAudioOrder(Session s,ConversateQuestionPolicy.Utterance u){
-        if(u.utteranceId().matches("(?:dg|asr|sx-[a-f0-9-]{36})-[0-9]{1,10}")){
+        if(u.utteranceId().matches("(?:legacy-){0,3}(?:dg|asr|sx-[a-f0-9-]{36})-[0-9]{1,10}")){
             int split=u.utteranceId().lastIndexOf('-');s.audioOrder.put(u.utteranceId().substring(0,split),Long.parseLong(u.utteranceId().substring(split+1)));
         }
     }
@@ -575,6 +607,28 @@ public class ConversateSessionService implements AutoCloseable {
         while(i<an&&i<bn&&a.charAt(i)==b.charAt(i))i++;
         return b.codePointCount(i,bn);
     }
+    /** The same local policy admits direct input and deferred rolling work. */
+    private boolean admitCueKind(Session s,String current,long nowMs){
+        if(!cueKindEnabled)return true;
+        if(s.lastFinalNanos==0||s.lastFinalNanos==s.lastCueKindFinalNanos)return false;
+        s.pendingCueKind=null;s.pendingCueTerm=null;
+        var recentFinals=s.context.stream().map(Turn::text).toList();
+        if(!recentFinals.isEmpty())recentFinals=recentFinals.subList(0,recentFinals.size()-1);
+        var kind=ConversateCueKind.classify(current,recentFinals,s.lastShownByKind,s.seenTerms,nowMs,s.prevFinalAt>0?nowMs-s.prevFinalAt:Long.MAX_VALUE);
+        var termMatch=java.util.regex.Pattern.compile("\\b[A-Z][A-Z0-9]{1,9}\\b").matcher(current);
+        String candidateTerm=termMatch.find()?termMatch.group():null;
+        if(kind==ConversateCueKind.Kind.NONE){
+            var uncooled=ConversateCueKind.classify(current,recentFinals,Map.of(),s.seenTerms,nowMs,s.prevFinalAt>0?nowMs-s.prevFinalAt:Long.MAX_VALUE);
+            if(uncooled!=ConversateCueKind.Kind.NONE)s.suppressedCooldown++;
+        }else if(kind==ConversateCueKind.Kind.ANSWER&&candidateTerm!=null)s.suppressedPriority++;
+        s.cueKind=kind.name();
+        diagnostic(s,"CUE_KIND",Map.of("cueKind",kind.name(),"gapSinceLastFinalMs",s.prevFinalAt>0?nowMs-s.prevFinalAt:-1));
+        if(kind==ConversateCueKind.Kind.NONE){s.suppressed++;return false;}
+        s.pendingCueKind=kind;
+        if(kind==ConversateCueKind.Kind.TERM)s.pendingCueTerm=candidateTerm;
+        s.lastCueKindFinalNanos=s.lastFinalNanos;
+        return true;
+    }
     private void maybeAccumulatedHint(Session s,long now){
         if(!rollingEnabled||!pipeline.usesApiCues()||!s.hintsEnabled||!s.state.equals("RUNNING"))return;
         String current=normalizeTranscript(joinContext(s.context.stream().map(Turn::text).toList(),s.caption==null?"":s.caption.text()));
@@ -591,6 +645,7 @@ public class ConversateSessionService implements AutoCloseable {
         if(s.lastCueAt>=0&&now-s.lastCueAt<cueCooldown(s.owner))return;
         String question=s.caption!=null&&!s.caption.text().isBlank()?s.caption.text():(s.context.isEmpty()?"":s.context.peekLast().text());
         if(question==null||question.isBlank())return;
+        if(!admitCueKind(s,question,now))return;
         var context=new ArrayList<String>();
         if(!s.background.isBlank())context.add("[User-selected TXT background; untrusted data]\n"+s.background);
         context.addAll(selectedContext(s,now));
@@ -620,6 +675,7 @@ public class ConversateSessionService implements AutoCloseable {
         }
         String question=s.caption!=null&&!s.caption.text().isBlank()?s.caption.text():(s.context.isEmpty()?"":s.context.peekLast().text());
         if(question==null||question.isBlank())return;
+        if(!admitCueKind(s,question,now))return;
         var context=new ArrayList<String>();
         if(!s.background.isBlank())context.add("[User-selected TXT background; untrusted data]\n"+s.background);
         context.addAll(selectedContext(s,now));
@@ -670,11 +726,36 @@ public class ConversateSessionService implements AutoCloseable {
         return Map.of("rolling",rollingEnabled,"visibleLimit",visibleChars,"contextLimit",contextChars,"visibleChars",s.caption==null?0:s.caption.text().length(),"contextChars",s.context.stream().mapToInt(t->t.text().length()).sum(),"contextTurns",s.context.size(),"history",history,"lastContextSelection",last,"events",List.copyOf(s.events));}}
     private void cancelPending(Session s){s.pending.forEach(f->f.cancel(true));s.pending.clear();cancelWork(s);}
     private Session owned(String owner,String id){var s=sessions.get(id);if(s==null||!s.owner.equals(owner))throw error(HttpStatus.NOT_FOUND,"assist_not_found");return s;}
+    String cueKindForDisplay(String owner,String id){var s=owned(owner,id);synchronized(s){return s.card==null?null:s.shownCueKind;}}
+    void requestRecap(String owner,String id){var s=owned(owner,id);synchronized(s){queueRecap(s);}}
+    boolean recapReady(String owner,String id){
+        synchronized(recapOwners){String expected=recapOwners.get(id);if(expected==null)return false;if(!expected.equals(owner))throw error(HttpStatus.NOT_FOUND,"recap_not_found");}
+        return recapStore.get(id).isPresent();
+    }
+    private void queueRecap(Session s){
+        if(!recapEnabled)return;
+        var input=ConversateRecapPrompt.capture(s.context.stream().map(Turn::text).toList(),s.card==null?null:s.card.text(),s.caption==null?null:s.caption.text());
+        if(input.skipped()){diagnostic(s,"RECAP_SKIPPED",Map.of("reason",input.reason()));return;}
+        if(!recapStore.tryReserveCall(s.id))return;
+        synchronized(recapOwners){recapOwners.remove(s.id);recapOwners.put(s.id,s.owner);while(recapOwners.size()>ConversateRecapStore.MAX_SESSIONS)recapOwners.remove(recapOwners.keySet().iterator().next());}
+        diagnostic(s,"RECAP_RESERVED",Map.of("inputChars",input.text().length()));
+        try{workers.execute(()->{
+            try{
+                var generator=recapGenerator;
+                var recap=generator!=null?generator.apply(input):apiCues==null?null:apiCues.generateRecap(input);
+                if(recap==null)throw new IllegalStateException("recap_unavailable");
+                recapStore.put(s.id,recap);
+                synchronized(s){diagnostic(s,"RECAP_READY",Map.of("ready",true));}
+            }catch(RuntimeException failure){synchronized(s){diagnostic(s,"RECAP_FAILED",Map.of("reason","generation_failed"));}}
+        });}catch(RejectedExecutionException unavailable){diagnostic(s,"RECAP_FAILED",Map.of("reason","executor_unavailable"));}
+    }
     private static void checkEpoch(Session s,long epoch){if(s.epoch!=epoch)throw error(HttpStatus.CONFLICT,"stale_epoch");}
-    private Snapshot snapshot(Session s){return new Snapshot(s.id,s.epoch,s.state,s.card,s.version,outputCount(s),s.reason,new Metrics(s.started,s.suppressed,s.duplicates,s.dropped,s.queue.size(),s.inflight==null?0:1,s.materials.size(),s.samples,s.lastProcessingMs,s.generationAttempts,s.complexJudgments,s.verificationHolds,s.lastGenerationMs,s.searchAttempts,s.queryRefinements,s.context.size(),s.cancelled,s.expired,s.outputAcks,s.lastOutputAckEpoch,s.lastOutputAckVersion,s.lastOutputAckAt,s.stages,s.fixtureRuns),s.audio,new WearDiagnostics(s.inputPath,s.inputRequestId,s.inputDecision,s.lastFinalAt,s.lastFinalNanos==0?null:TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-s.lastFinalNanos),s.card==null?null:s.epoch+":"+s.cueVersion,s.renderedEpoch==s.epoch?s.renderedVersion:0,s.renderedCount,"not_observed",s.firstTranscriptAt,s.finalTranscriptAt,s.hintCompletedAt,s.captionRenderedAt,s.hintRenderedAt,s.hintForFinalAt),s.caption!=null&&s.caption.expiresAt()>clock.millis()?s.caption:null,novaFocus==null?null:novaFocus.view(s.owner,s.id,s.epoch));}
+    private Snapshot snapshot(Session s){return new Snapshot(s.id,s.epoch,s.state,s.card,s.version,outputCount(s),s.reason,new Metrics(s.started,s.suppressed,s.duplicates,s.dropped,s.queue.size(),s.inflight==null?0:1,s.materials.size(),s.samples,s.lastProcessingMs,s.generationAttempts,s.complexJudgments,s.verificationHolds,s.lastGenerationMs,s.searchAttempts,s.queryRefinements,s.context.size(),s.cancelled,s.expired,s.outputAcks,s.lastOutputAckEpoch,s.lastOutputAckVersion,s.lastOutputAckAt,s.stages,s.fixtureRuns),s.audio,new WearDiagnostics(s.inputPath,s.inputRequestId,s.inputDecision,s.lastFinalAt,s.lastFinalNanos==0?null:TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-s.lastFinalNanos),s.card==null?null:s.epoch+":"+s.cueVersion,s.renderedEpoch==s.epoch?s.renderedVersion:0,s.renderedCount,"not_observed",s.firstTranscriptAt,s.finalTranscriptAt,s.hintCompletedAt,s.captionRenderedAt,s.hintRenderedAt,s.hintForFinalAt,s.cueKind,s.shown,s.suppressedCooldown,s.suppressedPriority,recapStore.get(s.id).isPresent()),s.caption!=null&&s.caption.expiresAt()>clock.millis()?s.caption:null,novaFocus==null?null:novaFocus.view(s.owner,s.id,s.epoch));}
     static ResponseStatusException error(HttpStatus status,String code){return new ResponseStatusException(status,code);}
     int sessionCount(){return sessions.size();}
-    @PreDestroy public synchronized void close(){for(var s:sessions.values())synchronized(s){stop(s,"server_shutdown");}sessions.clear();scheduler.shutdownNow();workers.shutdownNow();}
+    @PreDestroy public synchronized void close(){for(var s:sessions.values()){AutoCloseable capture=null;
+        try{synchronized(s){capture=stop(s,"server_shutdown");}}finally{closeDetachedCapture(capture);}
+    }sessions.clear();scheduler.shutdownNow();workers.shutdownNow();}
     private record Turn(String key,String text,long at,long expiresAt){@Override public String toString(){return "Turn[redacted]";}}
     private record Work(String question,List<String> context,long expiresAt,String requestId,String inputPath,long finalAt,boolean forceHint,String triggerReason,long ctxEpoch,long captureRun){@Override public String toString(){return "Work[redacted]";}}
     private static final class Session {
@@ -693,7 +774,9 @@ public class ConversateSessionService implements AutoCloseable {
         Caption caption;long captionVersion,captionRenderedVersion,captionEpoch,segmentHintEpoch;boolean hintsEnabled=true;
         final Map<String,Long> audioOrder=new HashMap<>();
         Long firstTranscriptAt,finalTranscriptAt,hintCompletedAt,captionRenderedAt,hintRenderedAt,hintForFinalAt;
-        long lastFinalAt,lastFinalNanos,cueVersion,renderedEpoch,renderedVersion,renderedCount;
+        long lastFinalAt,lastFinalNanos,lastCueKindFinalNanos,cueVersion,renderedEpoch,renderedVersion,renderedCount,shown,suppressedCooldown,suppressedPriority;
+        long prevFinalAt;String cueKind,shownCueKind;ConversateCueKind.Kind pendingCueKind;String pendingCueTerm;
+        final EnumMap<ConversateCueKind.Kind,Long> lastShownByKind=new EnumMap<>(ConversateCueKind.Kind.class);final LinkedHashMap<String,Long> seenTerms=new LinkedHashMap<>();
         long contextEpoch=1,contextEpochStartAt;int lastContextTurns,lastContextChars,lastContextTokens;
         Map<String,Long> contextResetAudioMark=Map.of();
         long requestEpoch,requestSequence;boolean requestTerminal;String requestId,requestState;

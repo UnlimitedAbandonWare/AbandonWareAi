@@ -93,7 +93,7 @@ public class GeminiGateway {
         });
     }
     private static long speechRetryDelay(String value) {
-        try { double seconds=Double.parseDouble(value);if(Double.isFinite(seconds)&&seconds>=0)return Math.max(1000,Math.min(86400000,(long)Math.ceil(seconds*1000))); } catch(Exception ignored) {}
+        try { double seconds=Double.parseDouble(value);if(Double.isFinite(seconds)&&seconds>=0)return Math.max(1000,Math.min(86400000,(long)Math.ceil(seconds*1000))); } catch(Exception ignored) {System.getLogger(GeminiGateway.class.getName()).log(System.Logger.Level.DEBUG,"speech retry-delay header not numeric",ignored);}
         try {return Math.max(1000,Math.min(86400000,java.time.ZonedDateTime.parse(value,java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()-System.currentTimeMillis()));}catch(Exception ignored){return 60000;}
     }
     private static boolean validSpeechWav(byte[] wav) {
@@ -189,6 +189,34 @@ public class GeminiGateway {
                         result.quotaDecision(),
                         result.reason(),
                         result.errorClass()))));
+    }
+
+    /** Single-attempt transcript correction; every failure stays fail-soft and is never retried here. */
+    public Mono<GenerationResult> correctTranscript(String systemPrompt, String userText,
+            String model, long waitMs, String thinkingLevel) {
+        Purpose purpose = Purpose.TRANSCRIPT_CORRECTION;
+        var credential = credentialResolver.resolve(ProviderCredentialResolver.Provider.GEMINI);
+        String effectiveModel = model == null || model.isBlank() ? modelFor(purpose) : model.trim();
+        if (!enabled()) {
+            return Mono.just(disabled(purpose, effectiveModel, credential, "gateway-disabled"));
+        }
+        if (!purposeEnabled(purpose)) {
+            return Mono.just(disabled(purpose, effectiveModel, credential, "purpose-disabled"));
+        }
+        if (!credential.enabled() || credential.valueOrNull() == null) {
+            return Mono.just(disabled(purpose, effectiveModel, credential, credential.disabledReason()));
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("systemInstruction", Map.of("parts", List.of(Map.of("text", systemPrompt == null ? "" : systemPrompt))));
+        body.put("contents", List.of(Map.of("role", "user", "parts", List.of(Map.of("text", userText == null ? "" : userText)))));
+        var config = new LinkedHashMap<String, Object>();
+        config.put("maxOutputTokens", 1024);
+        if (thinkingLevel != null && focusReasoningSupported(effectiveModel)) {
+            config.put("thinkingConfig", Map.of("thinkingLevel", thinkingLevel));
+        }
+        body.put("generationConfig", config);
+        return executeGeneration(body, purpose, effectiveModel, credential.valueOrNull(),
+                false, Math.max(1L, waitMs), 1);
     }
 
     /** Request-owned auxiliary search; never supplies content to another model or learning memory. */
@@ -475,9 +503,10 @@ public class GeminiGateway {
                         if (statusCode == 429 || statusCode >= 500) {
                             return Mono.error(new RetryableHttpException(statusCode));
                         }
-                        return response.bodyToMono(GeminiResponse.class)
-                                .defaultIfEmpty(GeminiResponse.empty())
-                                .map(payload -> {
+                        return response.bodyToMono(com.fasterxml.jackson.databind.JsonNode.class)
+                                .defaultIfEmpty(com.fasterxml.jackson.databind.node.MissingNode.getInstance())
+                                .map(node -> {
+                                    var payload = GeminiResponse.from(node);
                                     if (webGrounding && response.statusCode().is2xxSuccessful()) recordGroundingSpend(model, payload, statusCode);
                                     return new GenerationResult(response.statusCode().is2xxSuccessful()?payload.firstText():"", status(
                                         purpose,
@@ -509,6 +538,7 @@ public class GeminiGateway {
                     Throwable root = unwrapRetry(failure);
                     boolean quotaDenied = root instanceof QuotaDeniedException;
                     boolean circuitOpen = root instanceof CallNotPermittedException;
+                    logProviderFailure(purpose, model, root);
                     return Mono.just(new GenerationResult("", status(
                             purpose,
                             model,
@@ -570,6 +600,28 @@ public class GeminiGateway {
 
     private static boolean retryable(Throwable failure) {
         return !(unwrapRetry(failure) instanceof QuotaDeniedException);
+    }
+
+    /** Codec/transport failures stay opaque in trace rows; log FQN + bounded head once for diagnosis. */
+    private static void logProviderFailure(Purpose purpose, String model, Throwable root) {
+        if (root == null) {
+            return;
+        }
+        String message = root.getMessage() == null ? "" : root.getMessage().replaceAll("\\s+", " ");
+        if (message.length() > 160) {
+            message = message.substring(0, 160);
+        }
+        var causes = new StringBuilder();
+        int depth = 0;
+        for (Throwable c = root.getCause(); c != null && depth < 3; c = c.getCause(), depth++) {
+            if (causes.length() > 0) {
+                causes.append("<-");
+            }
+            causes.append(c.getClass().getName());
+        }
+        System.getLogger(GeminiGateway.class.getName()).log(System.Logger.Level.WARNING,
+                "[gemini-gateway] purpose={0} model={1} errorType={2} causes={3} messageHead={4}",
+                purpose.id(), model, root.getClass().getName(), causes.toString(), message);
     }
 
     private static Throwable unwrapRetry(Throwable failure) {
@@ -761,7 +813,8 @@ public class GeminiGateway {
         KEYWORD_TRAINING("keyword-training"),
         CURATION("curation"),
         ROUTER("router"),
-        SPEECH("speech");
+        SPEECH("speech"),
+        TRANSCRIPT_CORRECTION("transcript-correction");
 
         private final String id;
 
@@ -918,8 +971,34 @@ public class GeminiGateway {
     public static final class GroundedChatMetadata extends dev.langchain4j.model.chat.response.ChatResponseMetadata {
         private final GroundedAnswer grounding;
         private GroundedChatMetadata(GenerationResult result){
-            super(dev.langchain4j.model.chat.response.ChatResponseMetadata.builder().modelName(result.responseModel()));
+            // [WHY 2026-10-25] Gemini native finishReason·usage를 LangChain4j metadata로 명시 승격 — grounding 진단(truncation·token floor)에 필요한 최소 정보만 넘기고 raw provider payload는 경계 안에 둔다.
+            super(dev.langchain4j.model.chat.response.ChatResponseMetadata.builder().modelName(result.responseModel())
+                    .finishReason(nativeFinishReason(result.completion())).tokenUsage(nativeUsage(result.completion())));
             grounding=new GroundedAnswer(result.text(),result.responseModel(),result.groundingMetadata(),result.publicParts(),result.searchToolAllowed(),result.status()==null?result.responseModel():result.status().model());
+        }
+        // [WHY 2026-10-25] MAX_TOKENS→LENGTH 등 native 종료 사유를 명시 매핑해야, thinking 예산이 display 예산을 소진해 grounding 없이 끝난 응답을 downstream이 식별할 수 있다.
+        private static dev.langchain4j.model.output.FinishReason nativeFinishReason(CompletionMetadata completion) {
+            if (completion == null) return null;
+            if (completion.safetyBlocked() || completion.promptBlockReason() != null
+                    && !completion.promptBlockReason().isBlank()
+                    && !"BLOCK_REASON_UNSPECIFIED".equals(completion.promptBlockReason()))
+                return dev.langchain4j.model.output.FinishReason.CONTENT_FILTER;
+            String reason = completion.finishReason();
+            if (reason == null || reason.isBlank() || "FINISH_REASON_UNSPECIFIED".equals(reason)) return null;
+            return switch (reason) {
+                case "STOP" -> dev.langchain4j.model.output.FinishReason.STOP;
+                case "MAX_TOKENS" -> dev.langchain4j.model.output.FinishReason.LENGTH;
+                case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY" ->
+                        dev.langchain4j.model.output.FinishReason.CONTENT_FILTER;
+                default -> dev.langchain4j.model.output.FinishReason.OTHER;
+            };
+        }
+        // [WHY 2026-10-25] provider token usage를 그대로 보존 — thought/candidates 카운트가 없으면 짧은 display 예산 소진 원인을 진단할 수 없다.
+        private static dev.langchain4j.model.output.TokenUsage nativeUsage(CompletionMetadata completion) {
+            var usage = completion == null ? null : completion.usage();
+            // Preserve provider counts, including an independently supplied total; do not invent unknown usage.
+            return usage == null ? null : new dev.langchain4j.model.output.TokenUsage(
+                    usage.promptTokenCount(), usage.candidatesTokenCount(), usage.totalTokenCount());
         }
         public GroundedAnswer grounding(){return grounding;}
         @Override public String toString(){return "GroundedChatMetadata[redacted]";}
@@ -1028,6 +1107,85 @@ public class GeminiGateway {
         private static GeminiResponse empty() {
             return new GeminiResponse(List.of(),null,null,null);
         }
+        /** Additive-field- and shape-tolerant mapping; provider may add unknown keys or omit any node. */
+        private static GeminiResponse from(com.fasterxml.jackson.databind.JsonNode root) {
+            if (root == null || !root.isObject()) return empty();
+            var out = new java.util.ArrayList<Candidate>();
+            var arr = root.path("candidates");
+            if (arr.isArray()) for (var c : arr) {
+                var node = c == null ? null : c;
+                out.add(new Candidate(content(node == null ? null : node.path("content")),
+                        grounding(node == null ? null : node.path("groundingMetadata")),
+                        textOrNull(node == null ? null : node.path("finishReason")),
+                        ratings(node == null ? null : node.path("safetyRatings"))));
+            }
+            return new GeminiResponse(out, textOrNull(root.path("modelVersion")),
+                    feedback(root.path("promptFeedback")), usage(root.path("usageMetadata")));
+        }
+        private static String textOrNull(com.fasterxml.jackson.databind.JsonNode n) {
+            return n != null && n.isTextual() ? n.asText() : null;
+        }
+        private static Integer intOrNull(com.fasterxml.jackson.databind.JsonNode n) {
+            return n != null && n.isIntegralNumber() ? n.intValue() : null;
+        }
+        private static Boolean boolOrNull(com.fasterxml.jackson.databind.JsonNode n) {
+            return n != null && n.isBoolean() ? n.asBoolean() : null;
+        }
+        private static Content content(com.fasterxml.jackson.databind.JsonNode n) {
+            if (n == null || !n.isObject()) return new Content(null);
+            var parts = new java.util.ArrayList<Part>();
+            var arr = n.path("parts");
+            if (arr.isArray()) for (var p : arr) {
+                parts.add(p == null ? null : new Part(textOrNull(p.path("text")), boolOrNull(p.path("thought"))));
+            }
+            return new Content(parts.isEmpty() ? null : parts);
+        }
+        private static List<SafetyRating> ratings(com.fasterxml.jackson.databind.JsonNode n) {
+            if (n == null || !n.isArray()) return null;
+            var out = new java.util.ArrayList<SafetyRating>();
+            for (var r : n) out.add(r == null ? null : new SafetyRating(boolOrNull(r.path("blocked"))));
+            return out;
+        }
+        private static PromptFeedback feedback(com.fasterxml.jackson.databind.JsonNode n) {
+            if (n == null || !n.isObject()) return null;
+            return new PromptFeedback(textOrNull(n.path("blockReason")), ratings(n.path("safetyRatings")));
+        }
+        private static UsageMetadata usage(com.fasterxml.jackson.databind.JsonNode n) {
+            if (n == null || !n.isObject()) return null;
+            return new UsageMetadata(intOrNull(n.path("promptTokenCount")), intOrNull(n.path("candidatesTokenCount")),
+                    intOrNull(n.path("totalTokenCount")), intOrNull(n.path("thoughtsTokenCount")),
+                    intOrNull(n.path("toolUsePromptTokenCount")));
+        }
+        private static GroundingMetadata grounding(com.fasterxml.jackson.databind.JsonNode n) {
+            if (n == null || !n.isObject()) return null;
+            var queries = new java.util.ArrayList<String>();
+            var q = n.path("webSearchQueries");
+            if (q.isArray()) for (var s : q) { String t = textOrNull(s); if (t != null) queries.add(t); }
+            var chunks = new java.util.ArrayList<GroundingChunk>();
+            var gc = n.path("groundingChunks");
+            if (gc.isArray()) for (var c : gc) {
+                var w = c == null ? null : c.path("web");
+                chunks.add(w == null || !w.isObject() ? null
+                        : new GroundingChunk(new WebSource(textOrNull(w.path("uri")), textOrNull(w.path("title")))));
+            }
+            var supports = new java.util.ArrayList<GroundingSupport>();
+            var gs = n.path("groundingSupports");
+            if (gs.isArray()) for (var s : gs) {
+                var seg = s == null ? null : s.path("segment");
+                var idx = new java.util.ArrayList<Integer>();
+                var gi = s == null ? null : s.path("groundingChunkIndices");
+                if (gi != null && gi.isArray()) for (var i : gi) { Integer v = intOrNull(i); if (v != null) idx.add(v); }
+                var conf = new java.util.ArrayList<Double>();
+                var cf = s == null ? null : s.path("confidenceScores");
+                if (cf != null && cf.isArray()) for (var i : cf) if (i != null && i.isNumber()) conf.add(i.doubleValue());
+                supports.add(seg == null || !seg.isObject() ? null : new GroundingSupport(
+                        new Segment(intOrNull(seg.path("partIndex")), intOrNull(seg.path("startIndex")),
+                                intOrNull(seg.path("endIndex")), textOrNull(seg.path("text"))), idx, conf));
+            }
+            var se = n.path("searchEntryPoint");
+            return new GroundingMetadata(queries, chunks, supports,
+                    se == null || !se.isObject() ? null : new SearchEntryPoint(textOrNull(se.path("renderedContent"))));
+        }
         private CompletionMetadata completion() {
             Candidate candidate = candidates == null || candidates.isEmpty() ? null : candidates.get(0);
             return new CompletionMetadata(candidate == null ? null : candidate.finishReason(),
@@ -1124,9 +1282,25 @@ public class GeminiGateway {
                 boolean allowed=groundingEnabled();
                 if(requireNativeGoogleSearch&&!allowed)
                     throw new com.example.lms.llm.ModelSelectionException("protocol_unsupported");
-                var result=executeGeneration(nativeChatBody(messages,focusSpec,allowed),Purpose.ROUTER,
+                var nativeBody=nativeChatBody(messages,focusSpec,allowed);
+                var result=executeGeneration(nativeBody,Purpose.ROUTER,
                     model,credential.valueOrNull(),allowed,focusSpec.timeout().toMillis(),
                     1+Math.max(0,focusSpec.maxRetries())).block();
+                if(result!=null){
+                    var completion=result.completion();
+                    var usage=completion==null?null:completion.usage();
+                    // Native failures otherwise lose their HTTP/completion evidence at the adapter boundary.
+                    // Never log prompt/response text, provider error messages, queries or source URLs.
+                    System.getLogger(GeminiGateway.class.getName()).log(
+                        result.text().isBlank()?System.Logger.Level.WARNING:System.Logger.Level.INFO,
+                        "[AWX][gemini-native] httpStatus={0} finishReason={1} outputTokens={2} thoughtTokens={3} searchObserved={4} maxOutputTokens={5} requestedTokens={6}",
+                        result.status()==null?null:result.status().statusCode(),
+                        completion==null?null:safeReason(completion.finishReason()),
+                        usage==null?null:usage.candidatesTokenCount(),
+                        usage==null?null:usage.thoughtsTokenCount(),result.searchObserved(),
+                        nativeBody.get("generationConfig") instanceof Map<?,?> config?config.get("maxOutputTokens"):null,
+                        focusSpec.maxTokens());
+                }
                 if(requireNativeGoogleSearch&&(result==null||result.text().isBlank())){
                     var status=result==null?null:result.status();Integer code=status==null?null:status.statusCode();
                     String reason=status==null?"":status.fallbackReason().toLowerCase(java.util.Locale.ROOT);
@@ -1190,7 +1364,10 @@ public class GeminiGateway {
         body.put("contents",contents);if(!system.isEmpty())body.put("systemInstruction",Map.of("parts",system));
         if(allowed)body.put("tools",List.of(Map.of("google_search",Map.of())));
         var config=new LinkedHashMap<String,Object>();
-        if(spec.maxTokens()!=null)config.put("maxOutputTokens",spec.maxTokens());
+        // Native maxOutputTokens includes thought/tool work; a display-sized cap can end
+        // at MAX_TOKENS before Google Search or any usable answer. Visible length stays in PromptBuilder.
+        if(spec.maxTokens()!=null)config.put("maxOutputTokens",allowed&&focusReasoningSupported(spec.model())
+            ?Math.max(4096,spec.maxTokens()):spec.maxTokens());
         boolean omitSampling=isGemini3Family(spec.model());
         if(!omitSampling&&spec.temperature()!=null)config.put("temperature",spec.temperature());
         if(!omitSampling&&spec.topP()!=null)config.put("topP",spec.topP());

@@ -1,12 +1,7 @@
 ---
 name: demo1-agy-cli-entry
-description: >-
-  Use when the Antigravity CLI (agy.exe, Start-Agy-CLI.bat) works inside the
-  demo-1 checkout: entry order (AGENTS.md Core Request Entry first, then
-  demo1_vibe_skill_router resolve), read-only --mode plan as the default,
-  user-requested edits only behind the existing lease/checkpoint gates, and
-  file:line + command + observed-output evidence reporting. Also covers the
-  tools/agents headless kit and the $0 skill-lint/doctor probes.
+description: "Use when the Antigravity CLI (agy.exe) works inside the demo-1 checkout · agy 진입"
+# Use when the Antigravity CLI (agy.exe) works inside the demo-1 checkout.
 ---
 
 # demo1 agy CLI entry
@@ -28,6 +23,7 @@ root `<repo>`.
    amplifier** (STRICT_ZERO): it reads, judges and designs directives — product
    source edits are delegated to Codex/Devin, never done in-session
    (`agy-korean-grokbot-role.md`).
+   SUPERSEDED(2026-10-12, `tools/agents/run-agent.mjs` R32): yolo/auto-approve는 기본 ON — `AWX_AGY_YOLO=0`이 끄는 스위치다. 위 "never attaches unless =1"은 R32 이전 기록.
 4. Edits only when the user asked for a change AND the demo-1 gates pass:
    work_journal + codex_work_checkpoint preimage + `__patch_drop__` lease for
    executable/source targets (`$demo1-work-ledger`). `.agents/skills/**.md` and

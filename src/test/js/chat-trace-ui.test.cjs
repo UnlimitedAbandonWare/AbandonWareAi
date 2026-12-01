@@ -724,3 +724,46 @@ test('two stalled fetches time out, free both slots, and require an explicit ret
   panels[2].listeners.toggle();
   assert.equal(h.fetchCalls.length, 3);
 });
+
+const vectorRow = (overrides = {}) => ({bindingVerified:true, executionId:'11111111-1111-1111-1111-111111111111', outcome:'OK', storeAttempts:1, storeResponses:1, rawMatchCount:3, keptCount:2, ...overrides});
+function vectorOverview(fields) {
+ const h=harness(); const panel=h.ui.upsertSummary(h.assistant(), fields);
+ return panel.parentElement.querySelector('.awx-trace-overview').textContent;
+}
+test('C14 actual vector receipt reaches the overview, never a checkbox or aggregate', () => {
+ assert.match(vectorOverview({vectorRetrievals:[vectorRow()]}), /RAG 실행: OK.*반환 3.*필터 후 2/);
+ for (const fields of [{ragRequested:true}, {ragRequested:false}, {vectorCount:0}, {vectorCount:8}])
+  assert.match(vectorOverview(fields), /RAG 실행: 미관측/);
+});
+test('C14 distinct vector outcomes and invalid receipts remain explicit', () => {
+ for (const [row,label] of [
+  [vectorRow({outcome:'ZERO',rawMatchCount:0,keptCount:0}), 'ZERO'],
+  [vectorRow({outcome:'FILTER_ZERO',keptCount:0}), 'FILTER_ZERO'],
+  [vectorRow({outcome:'ERROR',storeResponses:0,rawMatchCount:null,keptCount:null}), 'ERROR'],
+  [vectorRow({outcome:'NOT_RUN',storeAttempts:0,storeResponses:0,rawMatchCount:null,keptCount:null}), 'NOT_RUN'],
+  [vectorRow({outcome:'UNKNOWN',storeResponses:0}), 'UNKNOWN'],
+  [vectorRow({outcome:'OK',storeAttempts:0,storeResponses:0}), 'UNKNOWN'],
+  [vectorRow({executionId:'raw unsafe input'}), 'UNKNOWN'],
+  [vectorRow({outcome:'ZERO'}), 'UNKNOWN'],
+  [vectorRow({keptCount:9}), 'UNKNOWN']
+ ]) assert.match(vectorOverview({vectorRetrievals:[row]}), new RegExp('RAG 실행: '+label));
+ assert.match(vectorOverview({vectorRetrievals:[vectorRow(),vectorRow({executionId:'22222222-2222-2222-2222-222222222222'})]}), /MULTIPLE_EXECUTIONS\(2\)/);
+ assert.doesNotMatch(vectorOverview({vectorRetrievals:[vectorRow({outcome:'raw private error'})]}), /raw private error/);
+});
+test('C14 vector observations clear on identity rebinding', () => {
+ const h=harness(), a=h.assistant();
+ h.ui.restore(a,{snapshotId:'one',fields:{sessionId:'42',observedModel:'m',vectorRetrievals:[vectorRow()]}});
+ const p=h.ui.restore(a,{snapshotId:'two',fields:{sessionId:'43',observedModel:'m'}});
+ assert.match(p.parentElement.querySelector('.awx-trace-overview').textContent,/RAG 실행: 미관측/);
+});
+
+test('C14 R2 ERROR with a response is contradictory and stays UNKNOWN',()=>{
+ assert.match(vectorOverview({vectorRetrievals:[vectorRow({outcome:'ERROR',storeResponses:1,rawMatchCount:null,keptCount:null})]}),/RAG 실행: UNKNOWN/);
+});
+test('C14 R2 absent binding is UNKNOWN even with a valid execution UUID',()=>{
+ assert.match(vectorOverview({vectorRetrievals:[vectorRow({bindingVerified:undefined})]}),/RAG 실행: UNKNOWN/);
+});
+
+test('C14 R2 an explicitly rejected binding is UNKNOWN',()=>{
+ assert.match(vectorOverview({vectorRetrievals:[vectorRow({bindingVerified:false})]}),/RAG 실행: UNKNOWN/);
+});

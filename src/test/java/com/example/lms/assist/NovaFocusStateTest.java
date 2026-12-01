@@ -4,6 +4,8 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
 class NovaFocusStateTest {
+    /** Lifecycle fixtures acknowledge actual output before the next model turn. */
+    static void presented(NovaFocusState s,long now){var v=s.view(now);assertTrue(s.receipt(v.serverInstanceId(),v.activationId(),v.turnId(),v.answerVersion(),v.renderReceiptTicket(),"first_visible",now));assertTrue(s.receipt(v.serverInstanceId(),v.activationId(),v.turnId(),v.answerVersion(),v.renderReceiptTicket(),"presentation_done",now));}
     @Test void selectedThreeAndFiveSecondHoldRetainsAnswerWithoutDelayingQuietQuestions() {
         for(int hold: new int[]{3000,5000}){
             var s=heldState(hold,20000);s.open(0,"fold");s.input(u("first",0,true,"첫 질문"),0);
@@ -21,8 +23,8 @@ class NovaFocusStateTest {
             long deadline=1500+hold;assertNull(s.tick(deadline-1));
             assertEquals("읽는 답변",s.view(deadline-1).answerText());assertEquals(1,s.view(deadline-1).answerVersion());
             assertEquals(hold,s.view(deadline-1).presentation().tailHoldMs());assertTrue(s.accepts(next));
-            assertEquals("추가 질문",s.view(deadline-1).draftText());
-            s.accepted(next,"next-turn");s.answer(next,"next-turn","next-answer","next-ticket",deadline);
+            assertEquals("",s.view(deadline-1).draftText());assertEquals(1,s.diagnostics().get("bufferedQuestions"));
+            s.accepted(next,"next-turn");s.answer(next,"next-turn","next-answer","next-ticket",deadline);presented(s,deadline);
             var extra=s.tick(deadline+1);assertNotNull(extra);assertEquals("추가 질문",extra.question());
             assertNotEquals(next.requestId(),extra.requestId());assertFalse(s.accepts(next));
             s.accepted(extra,"extra-turn");s.answer(extra,"extra-turn","extra-answer","extra-ticket",deadline+1);
@@ -81,25 +83,46 @@ class NovaFocusStateTest {
             assertNull(s.tick(2802,false));assertFalse(s.inFlight());
             var manual=s.tick(2802,true);assertNotNull(manual);assertEquals("수동 질문",manual.question());
             assertEquals(NovaFocusState.typedRequestId("manual"),manual.requestId());assertNull(s.tick(2803));
-            s.accepted(manual,"manual-turn");s.answer(manual,"manual-turn","manual-answer","manual-ticket",2803);
+            s.accepted(manual,"manual-turn");s.answer(manual,"manual-turn","manual-answer","manual-ticket",2803);presented(s,2803);
             assertNull(s.tick(4000));var voice=s.tick(4001);assertNotNull(voice);assertEquals("합치면 안 되는 음성",voice.question());
             assertNotEquals(manual.requestId(),voice.requestId());assertFalse(s.accepts(manual));
             s.accepted(voice,"voice-turn");s.answer(voice,"voice-turn","voice-answer","voice-ticket",4002);
             assertNull(s.tick(4003));assertEquals(0,s.diagnostics().get("bufferedQuestions"));
         }
     }
-    @Test void fallbackOutcomeStaysWithAcceptedRequestAndOnlyFoldThenClearsOnNormalAnswer() {
+    @Test void autoSelectionMetadataStaysInternalAndBothPublicSurfacesStayCoreOnly() throws Exception {
+        var json=new com.fasterxml.jackson.databind.ObjectMapper();
+        var legacy=new NovaFocusAnswer.ModelOutcome("fixture-primary","fixture-route","fixture-model",false,"none",null);
+        assertEquals("fixture-primary",legacy.requestedModel());assertFalse(legacy.isFallback());
+        assertTrue(json.valueToTree(legacy).path("requestedSelectionMode").isMissingNode()||json.valueToTree(legacy).path("requestedSelectionMode").isNull());
+        var outcome=json.readValue("{\"requestedSelectionMode\":\"AUTO\",\"effectiveRoute\":\"fixture-route\",\"effectiveModel\":\"fixture-model\",\"isFallback\":true,\"reasonCode\":\"backend_timeout\"}",NovaFocusAnswer.ModelOutcome.class);
+        var s=state(true);s.open(0,"fold");s.input(u("auto",0,true,"합성 질문"),0);var request=s.tick(1200);s.accepted(request,"auto-turn");
+        String source="https://fixture.invalid/auto",original="합성 응답.\n출처:\n- "+source+"\nTRACE_JSON:{\"detail\":\"AUTO_INTERNAL_DIAGNOSTIC\"}";
+        s.answer(request,"auto-turn",original,"ticket",1300,null,outcome);
+        var internal=s.view(1300);assertSame(outcome,internal.modelOutcome());assertEquals("AUTO",internal.requestedSelectionMode());
+        assertEquals("fixture-route",internal.effectiveRoute());assertEquals("fixture-model",internal.effectiveModel());assertTrue(internal.isFallback());
+        assertEquals("backend_timeout",internal.fallbackReasonCode());assertEquals(original,internal.answerText());
+        assertMainEvidencePreserved("합성 응답.",source,null);
+        assertDisplayCoreOnly(internal,"합성 응답.","AUTO_INTERNAL_DIAGNOSTIC","fixture-route","fixture-model","backend_timeout");
+        s.close("user_closed");assertNull(s.view(1400).modelOutcome());assertDisplayCoreOnly(s.view(1400),"");
+    }
+
+    @Test void fallbackOutcomeStaysInternalAndStaleCompletionCannotRestoreIt() {
         var s=state(true);s.open(0,"fold");s.input(u("one",0,true,"첫 질문"),0);var first=s.tick(1200);s.accepted(first,"first");
         var outcome=new NovaFocusAnswer.ModelOutcome("fixture-primary","llmrouter.gemini-cue","gemini-3.5-flash-lite",true,"backend_timeout","ModelSelectionException");
-        s.answer(first,"first","대체 응답","ticket",1300,null,outcome);
-        var json=new com.fasterxml.jackson.databind.ObjectMapper();var fold=json.valueToTree(s.view(1300).forTarget("fold"));
-        assertTrue(fold.path("isFallback").asBoolean());assertEquals("backend_timeout",fold.path("fallbackReasonCode").asText());
-        assertFalse(json.valueToTree(s.view(1300).forTarget("lens")).has("isFallback"));
+        String source="https://fixture.invalid/fallback",original="대체 응답.\n출처:\n- "+source+"\nTRACE_JSON:{\"detail\":\"FALLBACK_INTERNAL_DIAGNOSTIC\"}";
+        s.answer(first,"first",original,"ticket",1300,null,outcome);
+        var internal=s.view(1300);assertSame(outcome,internal.modelOutcome());assertTrue(internal.isFallback());assertEquals("backend_timeout",internal.fallbackReasonCode());
+        assertEquals("ModelSelectionException",internal.originalError());assertEquals(original,internal.answerText());
+        assertMainEvidencePreserved("대체 응답.",source,null);
+        assertDisplayCoreOnly(internal,"대체 응답.","FALLBACK_INTERNAL_DIAGNOSTIC","backend_timeout","ModelSelectionException","llmrouter.gemini-cue");
         s.close("user_closed");s.open(2000,"fold");s.input(u("two",0,true,"다음 질문"),2000);var next=s.tick(3200);s.accepted(next,"next");
-        s.answer(first,"first","늦은 대체","old-ticket",3300,null,outcome);assertFalse(json.valueToTree(s.view(3300).forTarget("fold")).has("isFallback"));
-        s.answer(next,"next","정상 응답","new-ticket",3400,null,new NovaFocusAnswer.ModelOutcome("llmrouter.gemini-cue","llmrouter.gemini-cue","gemini-3.5-flash-lite",false,"none",null));
-        assertFalse(json.valueToTree(s.view(3400).forTarget("fold")).path("isFallback").asBoolean());
-        assertEquals("정상 응답",s.view(3400).answerText());
+        s.answer(first,"first","늦은 대체","old-ticket",3300,null,outcome);assertNull(s.view(3300).modelOutcome());assertEquals("",s.view(3300).answerText());
+        assertDisplayCoreOnly(s.view(3300),"");
+        var normal=new NovaFocusAnswer.ModelOutcome("llmrouter.gemini-cue","llmrouter.gemini-cue","gemini-3.5-flash-lite",false,"none",null);
+        s.answer(next,"next","정상 응답","new-ticket",3400,null,normal);
+        assertSame(normal,s.view(3400).modelOutcome());assertFalse(s.view(3400).isFallback());assertNull(s.view(3400).originalError());
+        assertEquals("정상 응답",s.view(3400).answerText());assertDisplayCoreOnly(s.view(3400),"정상 응답");
     }
 
     @Test void threeSecondShortQuestionUsesCorrectedFinalOnceWithoutEightSecondOrLengthMinimum() {
@@ -150,11 +173,12 @@ class NovaFocusStateTest {
         var s=new NovaFocusState("server",mapper.treeToValue(node,NovaFocusSettings.class));s.open(0,"lens");
         s.input(u("freeze",0,true,"질문"),0);assertNull(s.tick(1200,true,1));
         node.put("reasoningPreset","DEEP");s.configure(mapper.treeToValue(node,NovaFocusSettings.class),1201);
-        var frozen=s.tick(20000,true,2);
+        var firstPhoto=s.pendingCommand(1201,1);assertNotNull(firstPhoto);assertEquals(NovaFocusState.CLAIM_GRANTED,s.claimSnapshot(firstPhoto.requestId(),firstPhoto.captureId(),1300));assertEquals(NovaFocusState.SNAPSHOT_ACCEPTED,s.acceptSnapshot(firstPhoto.requestId(),firstPhoto.captureId(),"QUJD","image/jpeg",1400));
+        var frozen=s.tick(1500,true,2);assertNotNull(frozen);assertEquals("QUJD",frozen.imageBase64());
         assertEquals("FAST",mapper.valueToTree(frozen).path("reasoningPreset").asText());
         assertEquals(1,frozen.settingsVersion());
         s.close("user_closed");s.open(20001,"lens");s.input(u("next",0,true,"다음 질문"),20002);
-        assertNull(s.tick(21202,true,2));var next=s.tick(40000,true,2);
+        assertNull(s.tick(21202,true,2));var secondPhoto=s.pendingCommand(21202,2);assertNotNull(secondPhoto);assertEquals(NovaFocusState.CLAIM_GRANTED,s.claimSnapshot(secondPhoto.requestId(),secondPhoto.captureId(),21210));assertEquals(NovaFocusState.SNAPSHOT_ACCEPTED,s.acceptSnapshot(secondPhoto.requestId(),secondPhoto.captureId(),"REVG","image/jpeg",21220));var next=s.tick(21230,true,2);assertNotNull(next);assertEquals("REVG",next.imageBase64());
         assertEquals("DEEP",mapper.valueToTree(next).path("reasoningPreset").asText());
         assertEquals(frozen.answerSelection(),next.answerSelection());
     }
@@ -172,14 +196,13 @@ class NovaFocusStateTest {
         assertEquals(reserved,s.view(1400).answerVersion());
         assertEquals("첫 문장입니다. 다음 문장입니다.",s.view(1400).forTarget("lens").answerText());
     }
-    @Test void lensProjectsUsefulLabelsAndKeepsOriginalOnFold() {
+    @Test void bothPublicSurfacesProjectLabelsWhileInternalAndMainKeepSources() {
         var s=state(true);s.open(0,"lens");s.input(u("links",0,true,"노바 공식 사이트는?"),0);var r=s.tick(1200);s.accepted(r,"turn");
         String original="검색 중...\n공식 안내는 [스프링 문서](https://docs.spring.io/security)입니다.\n주소: https://example.org/help\n출처:\n- https://example.org/a\n- https://example.org/b";
         s.answer(r,"turn",original,"ticket",1300);
-        assertEquals(original,s.view(1300).forTarget("fold").answerText());
-        String lens=s.view(1300).forTarget("lens").answerText();
-        assertTrue(lens.contains("공식 안내는 스프링 문서입니다."));
-        assertFalse(lens.contains("https"));assertFalse(lens.contains("출처"));assertFalse(lens.contains("검색 중"));
+        assertEquals(original,s.view(1300).answerText());assertTrue(s.view(1300).answerText().contains("https://docs.spring.io/security"));
+        assertMainEvidencePreserved("공식 안내는 스프링 문서입니다.","https://docs.spring.io/security",null);
+        assertDisplayCoreOnly(s.view(1300),"공식 안내는 스프링 문서입니다.","출처","검색 중","docs.spring.io","example.org");
         assertEquals("ticket",s.view(1300).forTarget("lens").renderReceiptTicket());
     }
     @Test void splitLinkPartialNeverFlashesAndProjectionOnlyAppends() {
@@ -237,18 +260,46 @@ class NovaFocusStateTest {
         s.answer(r,"turn","late-answer","ticket",1600);assertEquals("",s.view(1600).answerText());
         s.input(u("after-stream-failure",0,true,"next question"),1601);assertNull(s.tick(2800));assertNotNull(s.tick(2801));
     }
-    @Test void groundedOriginalIsPhoneOnlyAndLateCompletionPublishesNeitherBodyNorMetadata(){
+    @Test void groundedOriginalStaysInternalAndMainWhileBothPublicSurfacesKeepCoreAndRejectLateCompletion(){
         var s=state(true);s.input(u("ground",0,true,"노바 질문"),0);var request=s.tick(1200);s.accepted(request,"turn");
-        String original="원문".repeat(5000);
+        String source="https://fixture.invalid/grounded",header="원문 핵심입니다.\n[공식 문서]("+source+")\n",tail="원문".repeat(5000),original=header+tail;
         var metadata=new com.example.lms.learning.gemini.GeminiGateway.GroundingMetadata(java.util.List.of("query"),java.util.List.of(),java.util.List.of(),
             new com.example.lms.learning.gemini.GeminiGateway.SearchEntryPoint("<div>Suggestions</div>"));
         var grounded=new com.example.lms.learning.gemini.GeminiGateway.GroundedAnswer(original,"gemini-fixture",metadata,java.util.List.of(original),true);
         s.answer(request,"turn",original,"receipt",1300,grounded);
-        var phone=s.view(1300).forTarget("fold");assertSame(grounded,phone.grounding());assertEquals(original,phone.grounding().originalText());
+        var internal=s.view(1300);assertSame(grounded,internal.grounding());assertEquals(original,internal.grounding().originalText());assertSame(metadata,internal.grounding().metadata());
+        assertEquals(original.substring(0,8000),internal.answerText());assertEquals(8000,internal.answerText().length());
+        assertMainEvidencePreserved("원문 핵심입니다.",source,grounded);
+        assertDisplayCoreOnly(internal,"원문 핵심입니다.\n공식 문서\n"+tail.substring(0,8000-header.length()),"Suggestions","gemini-fixture","fixture.invalid","query");
+        var phone=internal.forTarget("fold");assertTrue(phone.answerText().contains("원문 핵심입니다."));assertNull(phone.grounding());
         assertEquals("fold",phone.renderTarget());assertEquals("receipt",phone.renderReceiptTicket());
-        var lens=s.view(1300).forTarget("lens");assertNull(lens.grounding());assertNull(lens.renderReceiptTicket());assertFalse(lens.answerText().contains("원문"));
+        var lens=internal.forTarget("lens");assertNull(lens.grounding());assertNull(lens.renderReceiptTicket());assertEquals(phone.answerText(),lens.answerText());
         s.close("user_closed");s.answer(request,"turn",original,"late",1400,grounded);
-        assertNull(s.view(1400).grounding());assertEquals("",s.view(1400).answerText());assertFalse(s.active());
+        assertNull(s.view(1400).grounding());assertEquals("",s.view(1400).answerText());assertFalse(s.active());assertDisplayCoreOnly(s.view(1400),"");
+    }
+    private static void assertDisplayCoreOnly(NovaFocusState.View internal,String expected,String... privateValues){
+        var json=new com.fasterxml.jackson.databind.ObjectMapper();
+        var wires=new java.util.ArrayList<com.fasterxml.jackson.databind.JsonNode>();wires.add(json.valueToTree(internal));
+        for(String surface:java.util.List.of("fold","lens")){
+            var view=internal.forTarget(surface);assertEquals(expected,view.answerText(),surface);assertNull(view.grounding(),surface);assertNull(view.modelOutcome(),surface);
+            assertEquals(internal.activationId(),view.activationId());assertEquals(internal.turnId(),view.turnId());assertEquals(internal.answerVersion(),view.answerVersion());
+            wires.add(json.valueToTree(view));
+        }
+        for(var wire:wires){
+            assertEquals(expected,wire.path("answerText").asText());
+            for(String field:java.util.List.of("grounding","modelOutcome","requestedModel","requestedSelectionMode","effectiveModel","effectiveRoute","isFallback","fallbackReasonCode","originalError"))assertFalse(wire.has(field),field);
+            String visible=wire.toString();for(String forbidden:java.util.List.of("https://","http://","www.","TRACE_JSON","TRACE_HTML"))assertFalse(visible.contains(forbidden),forbidden);
+            for(String forbidden:privateValues)assertFalse(visible.contains(forbidden),forbidden);
+        }
+    }
+    private static void assertMainEvidencePreserved(String core,String source,com.example.lms.learning.gemini.GeminiGateway.GroundedAnswer grounding){
+        var citation=new com.example.lms.dto.RagEvidenceMetadata("W1","WEB","공식 문서",source,null,null,null,1,0.9,"fixture");
+        var main=new com.example.lms.service.ChatResult(core+"\n"+source,"fixture-main-model",true,java.util.Set.of(source),java.util.List.of(citation),grounding);
+        assertEquals(core+"\n"+source,main.content());assertEquals(java.util.Set.of(source),main.evidence());assertSame(citation,main.evidenceMetadata().get(0));assertSame(grounding,main.grounding());
+        var json=new com.fasterxml.jackson.databind.ObjectMapper();var wire=json.valueToTree(main);
+        assertTrue(wire.path("content").asText().contains(source));assertEquals(source,wire.path("evidenceMetadata").get(0).path("source").asText());assertEquals("fixture-main-model",wire.path("modelUsed").asText());
+        var token=com.example.lms.dto.ChatStreamEvent.token(main.content());assertEquals(main.content(),token.data());assertTrue(json.valueToTree(token).path("data").asText().contains(source));
+        var evidence=com.example.lms.dto.ChatStreamEvent.evidence(main.evidenceMetadata());assertEquals(source,json.valueToTree(evidence).path("evidence").get(0).path("source").asText());
     }
     @Test void acceptedQuestionFreezesSearchSettingUntilNextQuestion() throws Exception {
         var mapper=new com.fasterxml.jackson.databind.ObjectMapper();
@@ -283,6 +334,30 @@ class NovaFocusStateTest {
         assertNotNull(second);assertTrue(s.accepts(second));assertFalse(s.accepts(first));assertNotEquals(first.requestId(),second.requestId());
         assertNull(s.tick(deadline-1));assertEquals("answer",s.view(deadline-1).answerText());assertEquals("first",s.view(deadline-1).questionText());
         assertTrue(s.accepts(second));s.failed(first,"late_failure");assertTrue(s.accepts(second));
+    }
+    @Test void failedQuestionSurvivesNextConfirmationWithRetryAffordance(){
+        var s=state(true);var json=new com.fasterxml.jackson.databind.ObjectMapper();
+        s.input(u("a",0,true,"노바 실패한 질문"),0);var r=s.tick(1200);s.accepted(r,"turn");
+        s.failed(r,"focus_answer_unavailable");
+        var first=json.valueToTree(s.view(1300));
+        assertEquals("실패한 질문",first.path("questionText").asText());assertEquals("focus_answer_unavailable",first.path("reason").asText());
+        assertTrue(first.path("failedQuestionText").isMissingNode()||first.path("failedQuestionText").isNull());
+        s.input(u("b",0,true,"다음 질문"),1400);var next=s.tick(2600);
+        assertNotNull(next);assertEquals("다음 질문",next.question());
+        var view=json.valueToTree(s.view(2600));
+        assertEquals("다음 질문",view.path("questionText").asText());
+        assertEquals("실패한 질문",view.path("failedQuestionText").asText());
+        assertTrue(view.path("failedQuestionRetryable").asBoolean());
+        s.accepted(next,"next-turn");s.answer(next,"next-turn","답변","ticket",2700);
+        var done=json.valueToTree(s.view(2700));
+        assertTrue(done.path("failedQuestionText").isMissingNode()||done.path("failedQuestionText").isNull());
+        presented(s,2701);s.input(u("c",0,true,"셋째 질문"),2800);var third=s.tick(4000);s.accepted(third,"third-turn");
+        s.failed(third,"model_unavailable");
+        s.input(u("d",0,true,"넷째 질문"),4100);var fourth=s.tick(5300);
+        assertNotNull(fourth);
+        var again=json.valueToTree(s.view(5300));
+        assertEquals("셋째 질문",again.path("failedQuestionText").asText());
+        assertTrue(again.path("failedQuestionRetryable").asBoolean());
     }
     NovaFocusState state(boolean enabled){var d=NovaFocusSettings.defaults();return new NovaFocusState("server",new NovaFocusSettings(enabled,d.wakeWord(),d.utteranceQuietMs(),d.followupIdleMs(),d.wakeListenTimeoutMs(),d.presentation()));}
     ConversateQuestionPolicy.Utterance u(String id,int revision,boolean fin,String text){return new ConversateQuestionPolicy.Utterance(id,id,revision,fin,text);}
@@ -325,7 +400,7 @@ class NovaFocusStateTest {
         var s=state(true);s.input(u("a",0,true,"노바 질문"),0);var r=s.tick(1200);s.accepted(r,"turn");
         s.input(u("b",0,false,"질문"),1500);s.input(u("b",1,true,"질문"),1600);assertNull(s.tick(3000));
         s.answer(r,"turn","답변","ticket",3100);s.receipt("server",r.activationId(),"turn",1,"ticket","first_visible",3200);
-        assertNull(s.tick(3200,false));var next=s.tick(3200,true);assertNotNull(next);assertEquals("질문",next.question());
+        assertNull(s.tick(3200,false));assertNull(s.tick(3200,true),"first visible is not output complete");assertTrue(s.receipt("server",r.activationId(),"turn",1,"ticket","presentation_done",3201));var next=s.tick(3202,true);assertNotNull(next);assertEquals("질문",next.question());
         assertNotEquals(r.requestId(),next.requestId());assertFalse(s.accepts(r));
         assertFalse(s.receipt("server",r.activationId(),"turn",1,"ticket","presentation_done",4000));
         long deadline=4000+s.view(4000).presentation().tailHoldMs();assertNull(s.tick(deadline-1));
@@ -344,7 +419,7 @@ class NovaFocusStateTest {
         var full=assertThrows(IllegalArgumentException.class,()->s.typed("retry","next question",10));
         assertEquals("focus_next_question_full",full.getMessage());
         var first=s.tick(1200);assertEquals("first question",first.question());s.accepted(first,"turn");
-        s.typed("retry","next question",1300);assertEquals("next question",s.view(1300).draftText());
+        s.typed("retry","next question",1300);assertEquals("",s.view(1300).draftText());assertEquals(1,s.diagnostics().get("bufferedQuestions"));
         s.answer(first,"turn","answer","ticket",1400);
         s.receipt("server",first.activationId(),"turn",1,"ticket","first_visible",1500);
         s.receipt("server",first.activationId(),"turn",1,"ticket","presentation_done",2600);
@@ -353,8 +428,10 @@ class NovaFocusStateTest {
     @Test void threeCompletedQuestionsDrainOnceAndFourthIsExplicitlyDeferred(){
         var s=state(true);s.input(u("a",0,true,"노바 질문"),0);var r=s.tick(1200);s.accepted(r,"turn");
         s.input(u("b",0,true,"다음 질문"),1300);s.input(u("c",0,true,"추가 질문"),2600);
-        assertEquals("추가 질문",s.view(2600).draftText());assertEquals(2,s.diagnostics().get("bufferedQuestions"));
-        assertEquals(new java.util.HashSet<>(java.util.List.of("active","phase","stateVersion","answerVersion","bufferedQuestions","snapshotPending","captureAttempts","capturesCompleted","duplicateSuppressed","captureGrants","textFallbacks","wakeKind","snapshot.trigger","snapshot.outcome")),s.diagnostics().keySet());
+        assertEquals("",s.view(2600).draftText());assertEquals(2,s.diagnostics().get("bufferedQuestions"));
+        assertEquals(new java.util.HashSet<>(java.util.List.of("active","phase","stateVersion","answerVersion","bufferedQuestions","snapshotPending","captureAttempts","capturesCompleted","duplicateSuppressed","captureGrants","textFallbacks","wakeKind","snapshot.trigger","snapshot.outcome","snapshot.sources","snapshot.claimed","snapshot.accepted","snapshot.failed")),s.diagnostics().keySet());
+        for(String key:java.util.List.of("snapshot.sources","snapshot.claimed","snapshot.accepted","snapshot.failed"))
+            assertEquals(java.util.List.of(),s.diagnostics().get(key),"no snapshot source data in the text-only queue");
         s.answer(r,"turn","답변","ticket",2700);s.receipt("server",r.activationId(),"turn",1,"ticket","first_visible",2800);
         s.receipt("server",r.activationId(),"turn",1,"ticket","presentation_done",3000);
         s.input(u("d",0,true,"third queued"),3801);s.input(u("overflow",0,true,"fourth queued"),5002);
@@ -364,7 +441,7 @@ class NovaFocusStateTest {
         var ids=new java.util.HashSet<String>();String[] expected=new String[]{"다음 질문","추가 질문","third queued"};
         for(int index=0;index<expected.length;index++){
             var next=s.tick(deadline+index);assertNotNull(next);assertEquals(expected[index],next.question());assertTrue(ids.add(next.requestId()));
-            assertNull(s.tick(deadline+index));s.accepted(next,"queued-"+index);s.answer(next,"queued-"+index,"answer-"+index,"ticket-"+index,deadline+index);
+            assertNull(s.tick(deadline+index));s.accepted(next,"queued-"+index);s.answer(next,"queued-"+index,"answer-"+index,"ticket-"+index,deadline+index);presented(s,deadline+index);
         }
         assertEquals(3,ids.size());assertEquals(0,s.diagnostics().get("bufferedQuestions"));assertNull(s.tick(deadline+3));
         s.input(u("b",0,true,"다음 질문"),deadline+4);assertNull(s.tick(deadline+1204));

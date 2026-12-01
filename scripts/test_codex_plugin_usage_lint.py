@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -48,6 +49,13 @@ def run_lint(text: str | None = None, path: str | None = None):
 
 
 class PluginUsageLintTests(unittest.TestCase):
+
+    def test_help_is_utf8_before_argparse_under_cp949(self):
+        proc = subprocess.run([sys.executable,'-B',str(LINT),'--help'],
+                              capture_output=True,timeout=10,
+                              env=dict(os.environ,PYTHONIOENCODING='cp949'))
+        self.assertEqual(proc.returncode,0)
+        self.assertIn('validate the mandatory',proc.stdout.decode('utf-8'))
 
     def test_ok_minimal(self):
         code, res = run_lint(GOOD)

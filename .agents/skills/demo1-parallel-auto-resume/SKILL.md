@@ -1,6 +1,8 @@
 ---
 name: demo1-parallel-auto-resume
-description: "Use for overlapping source-edit contention: bounded WAITING rounds, immutable baseline, fresh own lease, reread/replan and the existing executable resume gate. Free never grants write authority."
+redirect: demo1-lease-conflict-autoflow
+description: >-
+  Redirect alias → demo1-lease-conflict-autoflow — 겹치는 리스 대기·자동 재개.
 ---
 
 # demo1 Parallel Auto-Resume
@@ -47,3 +49,4 @@ APPLY는 현재 RED, 이미 완료됨은 현재 GREEN과 쓰기 0을 요구한�
 - `demo1-lease-conflict-autoflow` — live/stale/orphan 분류와 stale 회수 계약
 - `demo1-codex-auto-decide` — 묻지 않고 AUTO로 진행하는 선택 기본표
 - `demo1-work-ledger` — journal/checkpoint 기록 절차
+- Devin 다중 세션(메인+서브 조수 분담)은 `demo1-parallel-devin-no-collision` 참고

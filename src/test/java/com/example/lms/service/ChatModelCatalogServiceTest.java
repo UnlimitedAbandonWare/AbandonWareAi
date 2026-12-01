@@ -76,7 +76,7 @@ class ChatModelCatalogServiceTest {
         var rows=catalog.choices();
         var json=new ObjectMapper().valueToTree(rows);
         assertThat(rows.stream().filter(c->json.get(rows.indexOf(c)).path("defaultChoice").asBoolean())
-            .map(ChatModelCatalogService.Choice::id)).containsExactly("llmrouter.api3");
+            .map(ChatModelCatalogService.Choice::id)).containsExactly("llmrouter.openai-economy");
         assertThat(json.get(0).has("capabilities")).isTrue();
     }
     @Test void exactRouteOptInDoesNotOpenOtherEligibleCloudModels() {
@@ -190,5 +190,48 @@ class ChatModelCatalogServiceTest {
         server.expect(anything()).andRespond(withServerError());
         assertThat(new ChatModelCatalogService(null, null, builder, "http://localhost:11434", false).choices()).isEmpty();
         server.verify();
+    }
+
+    @Test void exactGemini38ManifestBindsToTheConfiguredLogicalRouteWithoutOpeningDisabledRoutes() throws Exception {
+        String yaml = new org.springframework.core.io.ClassPathResource("application-llm.yaml")
+            .getContentAsString(java.nio.charset.StandardCharsets.UTF_8);
+        var configured = java.util.regex.Pattern.compile("(?m)^\\s*name:.*LLMROUTER_GEMINI_PRO_NAME:([^}]+)\\}").matcher(yaml);
+        assertThat(configured.find()).isTrue();
+        String actualModelId = configured.group(1);
+        assertThat(actualModelId).isEqualTo("gemini-3.8-flash");
+        assertThat(yaml).contains("enabled: " + "$" + "{LLMROUTER_GEMINI_PRO_ENABLED:false}");
+        String manifest = new org.springframework.core.io.ClassPathResource("configs/cloud-models.manifest.yaml")
+            .getContentAsString(java.nio.charset.StandardCharsets.UTF_8);
+        java.util.Map<?,?> parsedManifest = new org.yaml.snakeyaml.Yaml().load(manifest);
+        assertThat((java.util.Collection<?>) parsedManifest.get("models"))
+            .anyMatch(row -> row instanceof java.util.Map<?,?> model && "gemini-3.8-flash".equals(model.get("id")));
+
+        var config = new ai.abandonware.nova.config.LlmRouterProperties.ModelConfig();
+        config.setEnabled(true); config.setProvider("gemini"); config.setName(actualModelId);
+        config.setBaseUrl("https://generativelanguage.googleapis.com/v1beta/openai");
+        var props = new ai.abandonware.nova.config.LlmRouterProperties(); props.getModels().put("gemini-pro", config);
+        var loader = mock(com.example.lms.llm.spec.CloudModelCatalogLoader.class);
+        when(loader.loadDefaultCatalog()).thenReturn(List.of(com.example.lms.llm.spec.ModelSpecSnapshot.of(
+            "gemini", "gemini-3.8-flash", "generativelanguage.googleapis.com", 1048576, null,
+            List.of("chat", "reasoning"), java.util.Map.of("catalogTrust", "official_documentation", "enabled", true))));
+        var gate = mock(com.example.lms.llm.gateway.HybridLlmGatewayProbeService.class);
+        when(gate.evaluate(eq("gemini-pro"), same(config), eq("chat"))).thenAnswer(invocation -> config.isEnabled()
+            ? com.example.lms.llm.gateway.RoutingEligibility.eligible("gemini-pro", "gemini", config.getName(), "chat", 100, false, java.util.Map.of())
+            : com.example.lms.llm.gateway.RoutingEligibility.blocked("gemini-pro", "gemini", config.getName(), "chat", 0, false,
+                List.of(com.example.lms.llm.gateway.LlmFailureClass.DISABLED), java.util.Map.of("disabledReason", "route_disabled")));
+        var classifier = new CloudModelRouteClassifier(loader, props, gate);
+        var catalog = new ChatModelCatalogService(classifier, null, new RestTemplateBuilder(), "https://remote.invalid", false);
+        org.springframework.test.util.ReflectionTestUtils.setField(catalog, "remoteSelectionRoutes", "gemini-pro");
+        var selected = catalog.resolve("llmrouter.gemini-pro").orElseThrow();
+        assertThat(selected.selectable()).isTrue(); assertThat(selected.modelId()).isEqualTo("gemini-3.8-flash");
+        assertThat(selected.id()).isEqualTo("llmrouter.gemini-pro");
+        assertThat(new ObjectMapper().valueToTree(selected).path("modelId").asText()).isEqualTo("gemini-3.8-flash");
+        assertThat(catalog.resolve("gemini-3.8-flash")).isEmpty();
+
+        config.setEnabled(false);
+        var disabled = new ChatModelCatalogService(classifier, null, new RestTemplateBuilder(), "https://remote.invalid", false);
+        org.springframework.test.util.ReflectionTestUtils.setField(disabled, "remoteSelectionRoutes", "gemini-pro");
+        assertThat(disabled.resolve("llmrouter.gemini-pro").orElseThrow().selectable()).isFalse();
+        verify(gate, atLeastOnce()).evaluate(eq("gemini-pro"), same(config), eq("chat"));
     }
 }

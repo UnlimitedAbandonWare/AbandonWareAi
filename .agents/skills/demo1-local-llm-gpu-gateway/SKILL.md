@@ -1,6 +1,6 @@
 ---
 name: demo1-local-llm-gpu-gateway
-description: "Use when working on demo-1 local LLM, embedding"
+description: "Use when working on demo-1 local LLM, embedding · 로컬 LLM"
 ---
 
 # Demo1 Local LLM GPU Gateway

@@ -1,8 +1,9 @@
 ---
 name: demo1-conditional-local-git
-description: Use when demo-1 work needs conditional local Git staging, staged scan, one local commit
+description: "Use when demo-1 work needs conditional local Git staging, staged scan, one local commit · 로컬 커밋"
 ---
 
+> → 대표 스킬: `demo1-git-vibe-workflow` — '커밋해'/'git 정리' 요청의 진입 대표. (r3-overlap 통합안 2026-11-01; 이 파일은 게이트·정책 SSOT 고유 내용만 유지)
 # demo1-conditional-local-git
 
 Conditional local Git gate for THIS canonical root only

@@ -1,0 +1,45 @@
+id: system-out-candidate
+language: Java
+severity: warning
+message: Review direct stdout logging; use the existing logger if appropriate.
+rule:
+  pattern: System.out.$METHOD($$$ARGS)
+constraints:
+  METHOD:
+    regex: '^print(ln|f)?$'
+---
+id: swallowed-exception-candidate
+language: Java
+severity: warning
+message: Review empty catch(Exception); confirm the existing fail-soft contract.
+rule:
+  all:
+    - kind: catch_clause
+    - regex: '^catch\s*\(\s*Exception\s+\w+\s*\)\s*\{\s*\}$'
+---
+id: provider-url-candidate
+language: Java
+severity: hint
+message: Verify this provider URL against the existing configuration owner.
+rule:
+  all:
+    - kind: string_literal
+    - regex: '^"https?://(api\.openai\.com|generativelanguage\.googleapis\.com|api\.search\.brave\.com|openapi\.naver\.com)[^"]*"$'
+---
+id: model-id-candidate
+language: Java
+severity: hint
+message: Verify model literal against the active provider contract; do not replace automatically.
+rule:
+  all:
+    - kind: string_literal
+    - regex: '^"(gpt-[^"]+|gemini-[^"]+|text-embedding-[^"]+)"$'
+---
+id: manual-service-construction-candidate
+language: Java
+severity: hint
+message: Review service construction for bypass of an existing injected bean.
+rule:
+  all:
+    - kind: object_creation_expression
+    - regex: '^new\s+[A-Z]\w*Service\s*\('

@@ -1,0 +1,6 @@
+@skill devin-cli-headless-spec
+[ANTI-STOP]
+Read-only re-got analysis: permission.
+Evidence: C:\AbandonWare\demo-1\demo-1\src\proc-toolkit\re-got\confirm\confirm-live-xu1vm0w8\graph.json
+No process mutation or 401/403/429 retry.
+Acceptance: evidence-backed diagnosis; verify: SOL 6.1 CLI.

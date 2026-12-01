@@ -165,7 +165,7 @@ public class ImageJobDebugController {
         out.put("openai.image.enabled", imageEnabled);
         out.put("openai.image.sync.enabled", syncEnabled);
         out.put("imageServiceAvailable", serviceAvailable);
-        out.put("image.jobs.relay-delay-ms", longProperty("image.jobs.relay-delay-ms", 300_000L));
+        out.put("image.jobs.relay-delay-ms", longProperty("image.jobs.relay-delay-ms", 15_000L));
         out.put("image.jobs.debug.enabled", booleanProperty("image.jobs.debug.enabled", true));
         out.put("image.jobs.debug.session-ttl-ms", longProperty("image.jobs.debug.session-ttl-ms", 32_400_000L));
         out.put("image.jobs.debug.expected-ui-poll-ms", longProperty("image.jobs.debug.expected-ui-poll-ms", 120_000L));

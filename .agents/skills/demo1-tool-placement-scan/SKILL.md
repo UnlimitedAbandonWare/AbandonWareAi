@@ -1,6 +1,7 @@
 ---
 name: demo1-tool-placement-scan
-description: Advisory second opinion — ranks already-existing script/bat/skill calls for the current ask plus journal/lease/dirty state and flags known router misroutes; never a new router or executor
+description: "Advisory second opinion ranking existing tools for the current ask · 도구 추천 — advisory second opinion; primary routing stays demo1-vibe-skill-router"
+# Advisory second opinion ranking existing tools for the current ask.
 ---
 
 # demo1-tool-placement-scan

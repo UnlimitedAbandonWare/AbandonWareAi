@@ -1,10 +1,7 @@
 ---
 name: demo-1-external-plan-triage
-description: >-
-  Use this when the user pastes or attaches a GPT Pro answer, PLAN/P6/UAW
-  analysis, ZIP snapshot or another agent's design doc and wants a source brief:
-  verify each claim on the live tree, keep only real in-scope items, and say
-  what was dropped.
+description: "Use when the user pastes a GPT Pro/PLAN/UAW analysis or ZIP for a source brief · 외부 계획"
+# Use when the user pastes a GPT Pro/PLAN/UAW analysis or ZIP for a source brief.
 ---
 # demo-1 External Plan Triage
 ## When
@@ -13,7 +10,7 @@ description: >-
 1. Inputs table: name | bytes | sha12 | read fully Y/N. If a core file is truncated, say so and write no brief from partial input.
 2. Pull claims (defect, `file:line`, symbol, number, rule). Re-find each in the live tree by symbol/content, never by ZIP line number (`scripts/zip_path_to_sourceset.py`, `p6dbg_claim_drift.py`). Note HEAD and KST time.
 3. Tag each claim: LIVE / MOVED / ALREADY_DONE (REPORT/ledger) / STALE / UNVERIFIED.
-4. Policy filter: PROTO_OPEN / admin-hardening → HOLD (one question max). Pilot caps/budgets are proposals, not policy. Cost follows Codex credits → paid API → free → Ollama last, with a live-call cap.
+4. Policy filter: PROTO_OPEN / admin-hardening → HOLD (one question max). Pilot caps/budgets are proposals, not policy. Cost follows Codex credits → paid API → free → Ollama last, with a live-call cap. **[SUPERSEDED 2026-10-24 → agent-work 비용순서 현행: Devin(swe-2-max unlimited) → OAuth(chatgpt-oauth:* / gpt-5.6-luna / Codex OAuth 우선) → paid API → free → Ollama last (Codex credits=가끔); SSOT `docs/agents-rules/DEMO1-RULE-SUPERSEDE-LEDGER.md`]** <!-- SKILLOPT-1018 -->
 5. Scope: one theme, ≤5 WPs per round (else phases), RED→GREEN per item; files other sessions are editing = "남의 hunk 보존".
 6. Route: product source → Codex brief; checkers/tools → companion brief.
 ## Reply

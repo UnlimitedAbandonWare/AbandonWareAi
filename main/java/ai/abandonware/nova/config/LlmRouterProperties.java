@@ -31,6 +31,12 @@ public class LlmRouterProperties {
     /** Cooldown window (ms) after a model records a failure. */
     private long cooldownMs = 20_000L;
 
+    /**
+     * Demote window (ms) after a route answers 401/403 (auth/permission).
+     * Default 10 minutes; 0 disables the demote entirely.
+     */
+    private long authDemoteMs = 600_000L;
+
     /** Key -> ModelConfig. Keys are referenced via logical ids: {@code llmrouter.<key>}. */
     private Map<String, ModelConfig> models = new HashMap<>();
 
@@ -71,6 +77,14 @@ public class LlmRouterProperties {
 
     public void setCooldownMs(long cooldownMs) {
         this.cooldownMs = cooldownMs;
+    }
+
+    public long getAuthDemoteMs() {
+        return authDemoteMs;
+    }
+
+    public void setAuthDemoteMs(long authDemoteMs) {
+        this.authDemoteMs = authDemoteMs;
     }
 
     public Map<String, ModelConfig> getModels() {

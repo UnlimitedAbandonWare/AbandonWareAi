@@ -10,6 +10,10 @@ import io.opentelemetry.api.trace.Tracer;
 import java.util.Locale;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
+import java.util.function.Supplier;
+import io.opentelemetry.context.Context;
+import io.opentelemetry.context.Scope;
 
 public final class MlaOtelBridge {
 
@@ -28,6 +32,7 @@ public final class MlaOtelBridge {
             Tracer tracer = GlobalOpenTelemetry.get().getTracer("demo1-mla");
             Span span = tracer.spanBuilder(spanName(event)).startSpan();
             try {
+                span.setAttribute("mla.span.kind", "event");
                 applyAttributes(span, attributes(event));
                 if ("error".equalsIgnoreCase(String.valueOf(event.get("status")))) {
                     span.setStatus(StatusCode.ERROR);
@@ -38,6 +43,103 @@ public final class MlaOtelBridge {
         } catch (Throwable e) {
             traceSuppressed("emit", e);
             // Telemetry must never affect orchestration.
+        }
+    }
+
+
+    /** Capture the caller context now; create no span until the worker actually runs. */
+    public static GraphTask captureGraphTask() {
+        try {
+            if (!enabled()) return GraphTask.NOOP;
+            Map<String, Object> ids = new LinkedHashMap<>();
+            putHash(ids, "request.id.hash", TraceStore.get("requestId"));
+            putHash(ids, "trace.id.hash", TraceStore.get("traceId"));
+            return new GraphTask(Context.current(), ids);
+        } catch (Throwable error) {
+            traceSuppressed("task.capture", error);
+            return GraphTask.NOOP;
+        }
+    }
+
+    /** One execution, with cancellation observation independent of worker termination. */
+    public static final class GraphTask {
+        private static final GraphTask NOOP = new GraphTask(null, Map.of());
+        private final Context parent;
+        private final Map<String, Object> ids;
+        private volatile Span taskSpan;
+        private volatile boolean cancelRequested;
+        private volatile boolean cancelAccepted;
+
+        private GraphTask(Context parent, Map<String, Object> ids) {
+            this.parent = parent;
+            this.ids = ids;
+        }
+
+        public <T> T run(Supplier<T> work) {
+            if (parent == null) return work.get();
+            Span span = null;
+            Scope scope = null;
+            try {
+                span = GlobalOpenTelemetry.get().getTracer("demo1-mla")
+                        .spanBuilder("mla.rag.graph.task").setParent(parent).startSpan();
+                taskSpan = span;
+                span.setAttribute("mla.span.kind", "task");
+                applyAttributes(span, ids);
+                scope = parent.with(span).makeCurrent();
+            } catch (Throwable error) {
+                traceSuppressed("task.start", error);
+            }
+            String outcome = "ok";
+            try {
+                return work.get();
+            } catch (RuntimeException | Error error) {
+                outcome = error instanceof CancellationException ? "cancelled" : "error";
+                throw error;
+            } finally {
+                // Closing a scope restores the worker's previous context; ending is independent.
+                if (scope != null) {
+                    try { scope.close(); } catch (Throwable error) { traceSuppressed("task.scope", error); }
+                }
+                if (span != null) {
+                    try {
+                        span.setAttribute("mla.status", outcome);
+                        span.setAttribute("rag.cancel.requested", cancelRequested);
+                        span.setAttribute("rag.cancel.accepted", cancelAccepted);
+                        span.setAttribute("rag.worker.completed", true);
+                        if (!"ok".equals(outcome)) span.setStatus(StatusCode.ERROR);
+                    } catch (Throwable error) {
+                        traceSuppressed("task.attributes", error);
+                    } finally {
+                        try { span.end(); } catch (Throwable error) { traceSuppressed("task.end", error); }
+                    }
+                }
+            }
+        }
+
+        /** This is an instantaneous observation, never a claim that cancel(false) stopped work. */
+        public void observeCancellation(boolean requested, boolean accepted, boolean started, boolean finished) {
+            if (parent == null) return;
+            cancelRequested = requested;
+            cancelAccepted = accepted;
+            Span observation = null;
+            try {
+                Span task = taskSpan;
+                Context eventParent = task == null ? parent : parent.with(task);
+                observation = GlobalOpenTelemetry.get().getTracer("demo1-mla")
+                        .spanBuilder("mla.rag.graph.cancel").setParent(eventParent).startSpan();
+                observation.setAttribute("mla.span.kind", "event");
+                applyAttributes(observation, ids);
+                observation.setAttribute("rag.cancel.requested", requested);
+                observation.setAttribute("rag.cancel.accepted", accepted);
+                observation.setAttribute("rag.cancel.mode", "no_interrupt");
+                observation.setAttribute("rag.worker.observed", finished ? "finished" : started ? "running" : "not_started");
+            } catch (Throwable error) {
+                traceSuppressed("task.cancel", error);
+            } finally {
+                if (observation != null) {
+                    try { observation.end(); } catch (Throwable error) { traceSuppressed("task.cancel.end", error); }
+                }
+            }
         }
     }
 
@@ -151,7 +253,7 @@ public final class MlaOtelBridge {
         if (raw == null || raw.isBlank()) {
             return;
         }
-        String hash = raw.startsWith("hash:") ? raw.substring("hash:".length()) : SafeRedactor.hash12(raw);
+        String hash = raw.matches("hash:[0-9a-fA-F]{6,64}") ? raw.substring("hash:".length()) : SafeRedactor.hash12(raw);
         if (hash != null && !hash.isBlank()) {
             attrs.put(key, "hash:" + hash);
         }
@@ -238,6 +340,7 @@ public final class MlaOtelBridge {
     }
 
     private static void traceSuppressed(String stage, Throwable error) {
+        try {
         TraceStore.inc("mla.otel.suppressed.count");
         TraceStore.put("mla.otel.suppressed.stage", stage);
         String errorType = ("longValue".equals(stage) || "doubleValue".equals(stage))
@@ -245,6 +348,11 @@ public final class MlaOtelBridge {
                 : error == null ? "unknown" : error.getClass().getSimpleName();
         TraceStore.put("mla.otel.suppressed.errorType",
                 errorType);
+        } catch (Throwable ignored) {
+            // A diagnostic failure must not escape into the answer path.
+            System.getLogger(MlaOtelBridge.class.getName()).log(
+                    System.Logger.Level.DEBUG, "traceSuppressed swallowed", ignored);
+        }
     }
 
     private static String safeLabel(String value, String fallback) {

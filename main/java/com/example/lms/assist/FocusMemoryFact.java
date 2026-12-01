@@ -18,6 +18,8 @@ public class FocusMemoryFact {
     @Column(columnDefinition="TEXT") private String text;
     @Column(columnDefinition="TEXT") private String entitiesJson;
     @Column(length=32,nullable=false) private String assertionType;
+    /** Nullable for existing rows; null is interpreted as LOG. */
+    @Column(name="memory_tier",length=16) private String memoryTier;
     @Column(nullable=false) private Instant eventTime;
     @Column(nullable=false) private Instant recordedAt;
     private Instant validTo;

@@ -30,6 +30,7 @@ public final class ApiRoutingPolicySnapshot {
     private final Map<String, String> aliases;
     private final Map<String, Object> activation;
     private final Map<String, Object> spendPolicy;
+    private final List<String> chatFallbackProviderOrder;
     private final Map<String, String> hashes;
 
     public ApiRoutingPolicySnapshot(Environment environment) {
@@ -67,6 +68,10 @@ public final class ApiRoutingPolicySnapshot {
         aliases = Map.copyOf(aliasCopy);
         activation = map(documents.spend().get("activation"));
         spendPolicy = map(documents.spend().get("policy"));
+        Object chatFallback = documents.routing().get("chat_fallback");
+        chatFallbackProviderOrder = chatFallback instanceof Map<?, ?>
+                ? com.example.lms.llm.gateway.ChatFallbackPolicy.orderFrom(map(chatFallback))
+                : List.of();
         hashes = documents.hashes();
     }
 
@@ -106,6 +111,8 @@ public final class ApiRoutingPolicySnapshot {
                 .mapToInt(route -> order.indexOf(route.tier())).findFirst().orElse(Integer.MAX_VALUE);
     }
     public String tierName(int tier) { return tier >= 0 && tier < order.size() ? order.get(tier) : "unlisted"; }
+    /** chat_fallback.order provider chain (openai -> gemini -> groq -> ollama_3090); empty = unconstrained. */
+    public List<String> chatFallbackProviderOrder() { return chatFallbackProviderOrder; }
     public boolean automaticModelAllowed(String provider, String model, boolean local) {
         return automaticModelAllowed(provider, model, local, "chat");
     }

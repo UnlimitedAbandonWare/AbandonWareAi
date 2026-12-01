@@ -1,6 +1,7 @@
 ---
 name: demo1-vibe-skill-router
-description: Use when a demo-1 ask needs routing to exactly one primary skill (+<=1 optional) via .agents/skills-intent-index.yaml; default entry for demo-1 vibe asks
+description: "Use to route a demo-1 ask to one primary skill via intent index · 스킬 라우터 — not for picking the executing agent (demo1-agent-dispatch-router) or ranking tools (demo1-tool-placement-scan)"
+# Use to route a demo-1 ask to one primary skill via intent index.
 ---
 
 # demo1-vibe-skill-router

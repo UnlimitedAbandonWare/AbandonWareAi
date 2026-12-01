@@ -78,6 +78,19 @@ class ClaimVerifierOutcomeValidationTest {
     }
 
     @Test
+    void fencedJsonExtractionAndJudgmentParse() {
+        ClaimVerifierService service = service(
+                "```json\n[\"A factual claim.\"]\n```",
+                "```json\n[true]\n```");
+
+        ClaimVerifierService.VerificationResult result =
+                service.verifyClaims("A factual claim.", "A factual claim.", "model");
+
+        assertEquals("A factual claim.", result.verifiedAnswer());
+        assertTrue(result.outcomeKnown());
+    }
+
+    @Test
     void emptyClaimExtractionStillRunsTemporalGate() {
         TemporalConsistencyVerifier temporalVerifier = mock(TemporalConsistencyVerifier.class);
         when(temporalVerifier.verify(any(String.class), anyList(), any(LocalDate.class)))

@@ -80,18 +80,20 @@ def secret_free(text, where):
 
 
 def signal_id(payload):
-    """Content hash (12 hex): same logical signal -> same id -> dedupe."""
+    """Creation content hash (12 hex); link preserves the original parent input."""
     canon = json.dumps({
         "from": payload.get("from"),
         "kind": payload.get("kind"),
         "summary": payload.get("summary", ""),
         "files": sorted(payload.get("files") or []),
-        "parentId": payload.get("parentId"),
+        "parentId": payload.get("identityParentId", payload.get("parentId")),
     }, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(canon.encode("utf-8")).hexdigest()[:12]
 
 
 def validate_signal(sig):
+    if not isinstance(sig, dict):
+        return ["signal-not-object"]
     errs = []
     if sig.get("schemaVersion") != SCHEMA:
         errs.append("schemaVersion!=" + SCHEMA)
@@ -109,20 +111,34 @@ def validate_signal(sig):
         errs.append("status-unknown")
     if not isinstance(sig.get("files"), list):
         errs.append("files-not-list")
+    elif any(not isinstance(item, str) for item in sig["files"]):
+        errs.append("files-not-strings")
     budget = sig.get("budget")
     if not (isinstance(budget, dict) and isinstance(budget.get("liveCalls"), int)
             and isinstance(budget.get("restarts"), int)):
         errs.append("budget-missing")
-    if sig.get("parentId") is not None and not re.fullmatch(r"[0-9a-f]{12}", sig["parentId"]):
+    if sig.get("parentId") is not None and (not isinstance(sig["parentId"], str)
+            or not re.fullmatch(r"[0-9a-f]{12}", sig["parentId"])):
         errs.append("parentId-not-12hex")
-    if not re.fullmatch(r"[0-9a-f]{12}", sig.get("id", "")):
+    identity_parent = sig.get("identityParentId")
+    if identity_parent is not None and (not isinstance(identity_parent, str)
+            or not re.fullmatch(r"[0-9a-f]{12}", identity_parent)):
+        errs.append("identityParentId-not-12hex")
+    if not isinstance(sig.get("id"), str) or not re.fullmatch(r"[0-9a-f]{12}", sig["id"]):
         errs.append("id-not-12hex")
-    elif sig["id"] != signal_id(sig):
-        errs.append("id-content-hash-mismatch")
+    else:
+        try:
+            if sig["id"] != signal_id(sig):
+                errs.append("id-content-hash-mismatch")
+        except (TypeError, ValueError):
+            errs.append("canonical-content-invalid")
     for field in HANDOFF_FIELDS:
         if field not in sig:
             errs.append("handoff-field-missing:" + field)
     for text_field in ("summary", "notes"):
+        if sig.get(text_field) is not None and not isinstance(sig[text_field], str):
+            errs.append(text_field + "-not-string")
+            continue
         try:
             secret_free(sig.get(text_field), text_field)
         except SignalError as exc:
@@ -210,11 +226,30 @@ def cmd_new(args):
     errs = validate_signal(sig)
     if errs:
         raise SignalError("invalid:" + ",".join(errs))
-    # Dedupe: identical content already stored anywhere in the store.
+    # Current context must be unambiguous, valid, and match the requested parent.
+    matches = []
     for existing, path in iter_signals(args.store):
-        if existing.get("id") == sig["id"]:
-            return {"schemaVersion": SCHEMA, "action": "new", "stored": False,
-                    "duplicateOf": str(path), "id": sig["id"]}
+        if not isinstance(existing, dict):
+            continue
+        try:
+            current_id = signal_id(dict(existing, identityParentId=existing.get("parentId")))
+        except (TypeError, ValueError):
+            if existing.get("id") == sig["id"]:
+                raise SignalError("invalid-existing:canonical-content-invalid")
+            continue
+        if existing.get("id") == sig["id"] or current_id == sig["id"]:
+            errs = validate_signal(existing)
+            if errs:
+                raise SignalError("invalid-existing:" + ",".join(errs))
+            matches.append((existing, path, current_id))
+    if len(matches) > 1:
+        raise SignalError("ambiguous-signal-context:" + sig["id"])
+    if matches:
+        existing, path, current_id = matches[0]
+        if current_id != sig["id"]:
+            raise SignalError("identity-context-conflict:" + existing["id"])
+        return {"schemaVersion": SCHEMA, "action": "new", "stored": False,
+                "duplicateOf": str(path), "id": existing["id"]}
     path = write_signal(args.store, "inbox", args.to, sig)
     return {"schemaVersion": SCHEMA, "action": "new", "stored": True,
             "path": str(path), "id": sig["id"], "signal": sig}
@@ -230,8 +265,39 @@ def cmd_validate(args):
 def cmd_link(args):
     parent, ppath = load_signal(args.store, args.parent)
     child, cpath = load_signal(args.store, args.child)
+    for sig in (parent, child):
+        errs = validate_signal(sig)
+        if errs:
+            raise SignalError("invalid:" + ",".join(errs))
     if child["id"] == parent["id"]:
         raise SignalError("self-link")
+    ancestor, seen = parent, {child["id"]}
+    while ancestor:
+        if ancestor["id"] in seen:
+            raise SignalError("cycle-link")
+        seen.add(ancestor["id"])
+        if not ancestor.get("parentId"):
+            break
+        ancestor, _ = load_signal(args.store, ancestor["parentId"])
+    target_id = signal_id(dict(child, identityParentId=parent["id"]))
+    for existing, _ in iter_signals(args.store):
+        if not isinstance(existing, dict) or existing.get("id") == child["id"]:
+            continue
+        try:
+            current_id = signal_id(dict(existing, identityParentId=existing.get("parentId")))
+        except (TypeError, ValueError):
+            continue
+        if current_id == target_id:
+            raise SignalError("duplicate-link-target:" + existing["id"])
+    old_parent, old_path = None, None
+    if child.get("parentId") and child["parentId"] != parent["id"]:
+        old_parent, old_path = load_signal(args.store, child["parentId"])
+        errs = validate_signal(old_parent)
+        if errs:
+            raise SignalError("invalid:" + ",".join(errs))
+        old_parent["children"] = [sid for sid in old_parent.get("children", []) if sid != child["id"]]
+    # Freeze before changing the edge: IDs, paths and external receipts stay valid.
+    child.setdefault("identityParentId", child.get("parentId"))
     child["parentId"] = parent["id"]
     child["roundtrips"] = int(parent.get("roundtrips", 0)) + (
         1 if child.get("from") != parent.get("from") else 0)
@@ -239,6 +305,8 @@ def cmd_link(args):
         parent["children"].append(child["id"])
     cpath.write_text(json.dumps(child, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     ppath.write_text(json.dumps(parent, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if old_parent is not None:
+        old_path.write_text(json.dumps(old_parent, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return {"schemaVersion": SCHEMA, "action": "link", "parent": parent["id"],
             "child": child["id"], "childRoundtrips": child["roundtrips"]}
 

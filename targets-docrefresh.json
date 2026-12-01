@@ -1,0 +1,68 @@
+﻿{
+    "targets":  [
+                    {
+                        "sha256":  "a009051de46da8cb7138e8204105b65c3f184acee609e151e191cdd346972c20",
+                        "path":  "configs/models.manifest.yaml"
+                    },
+                    {
+                        "sha256":  "3c35f2ab1bc7030f822378adc269f40cb757273a346e4bc3f14b563d9d60ae31",
+                        "path":  "configs/decision-combo.yaml"
+                    },
+                    {
+                        "sha256":  "2fc6ff59ffe4bbe08e90ba165c7faedaef1af7b50d48997a60a8b10c120935c6",
+                        "path":  "configs/agent-api-spend-guard.yaml"
+                    },
+                    {
+                        "sha256":  "49ac645df1d3b6f86d1a0e55b6a6545293cd6f6cb07bbdb18d4dcfe53faf99e1",
+                        "path":  "AGENTS.md"
+                    },
+                    {
+                        "sha256":  "65bd92ea81d89452ebd7cf15d884d120aea1eee711a65a23318b454a02825206",
+                        "path":  "docs/architecture/runtime-contract.md"
+                    },
+                    {
+                        "sha256":  "f38c4eaa288d1a1013c7c9e17d33d697675ea4306fe9a935ab3d5175b3378b87",
+                        "path":  "docs/architecture/adaptive-model-benefit-routing.md"
+                    },
+                    {
+                        "sha256":  "20f774c0f6626135d8dcf6e084b7a34db7545cdacf02c70eef4279e6280152a0",
+                        "path":  "docs/architecture/ASTRA_REFACTOR_PHASE1.md"
+                    },
+                    {
+                        "sha256":  "51208e5e89d9782743458f137e24f50566c604c219dc9b2121b7a4c79c6560b2",
+                        "path":  "docs/architecture/nova-guest-demo.md"
+                    },
+                    {
+                        "sha256":  "a6acbd5fef9d841ab0ca5142063bc303af33d2a17868edb1d9da9fe81c2e0642",
+                        "path":  "docs/API_ROUTING_SPEC.md"
+                    },
+                    {
+                        "sha256":  null,
+                        "path":  "docs/agents-rules/DEMO1-ACTUAL-API-INVENTORY.md"
+                    },
+                    {
+                        "sha256":  null,
+                        "path":  "docs/agents-rules/DEMO1-MODEL-DEPRECATION-CALENDAR.md"
+                    },
+                    {
+                        "sha256":  null,
+                        "path":  "docs/agents-rules/DEMO1-API-ERROR-RETRY-TAXONOMY.md"
+                    },
+                    {
+                        "sha256":  null,
+                        "path":  "docs/agents-rules/DEMO1-PROVIDER-LIMITS-TABLE.md"
+                    },
+                    {
+                        "sha256":  null,
+                        "path":  "data/agent-handoff/devin-doc-refresh-api-gaps-692a7e8b/EVIDENCE.md"
+                    },
+                    {
+                        "sha256":  null,
+                        "path":  "data/agent-handoff/devin-doc-refresh-api-gaps-692a7e8b/STATUS.md"
+                    },
+                    {
+                        "sha256":  null,
+                        "path":  "data/agent-handoff/devin-doc-refresh-api-gaps-692a7e8b/FOR_CODEX.md"
+                    }
+                ]
+}

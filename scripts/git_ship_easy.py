@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import functools
 import hashlib
 import json
 import os
@@ -39,7 +40,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 if __package__:
-    from . import git_ship
+    from . import git_ship, git_tools_cli
     try:
         from .demo1_skill_quality_audit import CORE_KEEP_SKILLS
     except ImportError:
@@ -47,6 +48,7 @@ if __package__:
 else:  # python -B scripts\git_ship_easy.py 직접 실행
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import git_ship
+    import git_tools_cli
     try:
         from demo1_skill_quality_audit import CORE_KEEP_SKILLS
     except ImportError:
@@ -146,6 +148,96 @@ def _stdin_is_console():
             handle, ctypes.byref(mode)))
     except Exception:
         return sys.stdin.isatty()
+
+
+def _noninteractive_requested() -> bool:
+    """에이전트 세션 명시 플래그: conPTY 콘솔이 있어도 입력 대기를 금지한다.
+
+    콘솔 핸들은 있는데 사람이 없는 에이전트 환경(Devin/Codex 원격 PTY)에서
+    input()이 무한 대기하는 것을 막는다. AWX_NONINTERACTIVE=1로 설정한다."""
+    return os.environ.get("AWX_NONINTERACTIVE", "").strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+def _interactive_ok(args) -> bool:
+    return (not (_noninteractive_requested()
+                 or getattr(args, "non_interactive", False))
+            and _stdin_is_console())
+
+
+# --------------------------------------- per-call invariant read cache
+#
+# [WHY 2026-10-25] wave17 프로파일 실측: test_git_ship_easy 한 판에서
+# Git.run 1126 spawn(44.7s). 그 중 rev-parse --absolute-git-dir(100회),
+# --abbrev-ref HEAD(68회), --show-toplevel(30회), remote get-url(16회)처럼
+# 한 플로우 호출 안에서 답이 절대 안 바뀌는 읽기가 반복된다. 이 장식자는
+# "한 번의 플로우 호출" 범위 안에서만 그 불변 읽기 결과를 g 인스턴스에
+# 메모한다. HEAD sha(status/diff/ls-remote처럼 커밋·push·인덱스 쓰기 사이에
+# 바뀌는 값)는 캐시하지 않고, 호출이 끝나면 원래 g.run을 복원한다.
+# @{upstream}은 push -u가 바꿀 수 있지만 현재 모든 플로우는 push 전에만 읽고
+# push 후 같은 호출 범위에서 다시 읽지 않는다(검증: cmd_status/resolve_range_args
+# 모두 push 이전, cmd_verify는 upstream을 읽지 않음).
+
+_INV_EXACT = {
+    ("rev-parse", "--absolute-git-dir"),
+    ("rev-parse", "--show-toplevel"),
+    ("rev-parse", "--abbrev-ref", "HEAD"),
+    ("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"),
+    ("rev-parse", "--path-format=absolute", "--git-common-dir"),
+}
+_INV_PREFIX = (("remote", "get-url"), ("check-ref-format",))
+
+
+def _inv_key(args, input_text):
+    if input_text is not None:
+        return None
+    key = tuple(str(a) for a in args)
+    if key in _INV_EXACT or any(key[:len(p)] == p for p in _INV_PREFIX):
+        return key
+    return None
+
+
+def _inv_enter(g):
+    """이 호출 범위에서 쓸 불변 읽기 캐시를 g.run 위에 얹는다(중첩 허용)."""
+    st = getattr(g, "_easy_inv", None)
+    if st is not None:
+        st["depth"] += 1
+        return
+    orig = g.run
+    cache = {}
+
+    def run(args, timeout=git_ship.GIT_TIMEOUT, input_text=None):
+        key = _inv_key(args, input_text)
+        if key is None:
+            return orig(args, timeout=timeout, input_text=input_text)
+        if key not in cache:
+            cache[key] = orig(args, timeout=timeout, input_text=input_text)
+        return cache[key]
+
+    g.run = run
+    g._easy_inv = {"orig": orig, "depth": 1}
+
+
+def _inv_exit(g):
+    st = getattr(g, "_easy_inv", None)
+    if st is None:
+        return
+    st["depth"] -= 1
+    if st["depth"] <= 0:
+        g.run = st["orig"]
+        del g._easy_inv
+
+
+def _inv_cached(fn):
+    """첫 인자가 git_ship.Git인 플로우 진입점용. 호출 범위 안에서 불변 읽기만 재사용."""
+    @functools.wraps(fn)
+    def inner(g, *a, **kw):
+        _inv_enter(g)
+        try:
+            return fn(g, *a, **kw)
+        finally:
+            _inv_exit(g)
+    return inner
 
 
 # ------------------------------------------------------- lease / status
@@ -255,6 +347,7 @@ def _git_process_running():
         return None
 
 
+@_inv_cached
 def check_stale_lock(g, threshold_s=DEFAULT_STALE_LOCK_S, proc_check=None):
     """index.lock의 방치 상태와 고아(orphan) 여부를 돌려준다.
 
@@ -316,6 +409,7 @@ def _offer_break_orphan(g, info, input_fn, out, stale_threshold_s, proc_check):
     return True
 
 
+@_inv_cached
 def wait_for_lock(g, out=print, sleep=None, wait_s=None, retries=None,
                   notify_interval_s=6.0, input_fn=None,
                   stale_threshold_s=DEFAULT_STALE_LOCK_S, proc_check=None):
@@ -577,6 +671,7 @@ def _ab(n):
     return "?" if n is None else str(n)
 
 
+@_inv_cached
 def show_overview(g, root, out):
     st = git_ship.cmd_status(g, None)
     lease_paths, lease_state, lease_count = load_active_lease_paths(root)
@@ -682,6 +777,7 @@ def _print_verify(res, out):
 
 # ------------------------------------------------------------- actions
 
+@_inv_cached
 def status_flow(g, out):
     st = git_ship.cmd_status(g, None)
     out(f"브랜치: {st['branch']}  head: {st['head'][:12]}")
@@ -697,12 +793,14 @@ def status_flow(g, out):
     return 0
 
 
+@_inv_cached
 def verify_flow(g, out):
     res = git_ship.cmd_verify(g, SimpleNamespace(remote="origin"))
     _print_verify(res, out)
     return 0 if res["ok"] else git_ship.EXIT_VERIFY
 
 
+@_inv_cached
 def pending_main_flow(g, out=print):
     args = SimpleNamespace(source=git_ship.DEFAULT_MAIN_SOURCE, remote="origin")
     result = git_ship.cmd_pending_main(g, args)
@@ -715,6 +813,7 @@ def pending_main_flow(g, out=print):
     return result
 
 
+@_inv_cached
 def release_main_flow(g, root, input_fn=input, out=print, plan_only=False):
     if not plan_only and collect_changes(g):
         if _yes(_ask(input_fn, "커밋 안 된 변경이 있어요. 먼저 3번 커밋+push를 할까요? [y/N]> ") or ""):
@@ -805,8 +904,15 @@ def commit_flow(g, root, input_fn=input, out=print, push=False):
     try:
         return _commit_selection_flow(g, root, input_fn, out, push)
     except Exception as err:
-        result = {"holds": {}, "shipped": 0, "unstaged": [], "commitSha": None,
-                  "pushed": False, "verified": None}
+        existing_sha = None
+        last_file = Path(root) / LAST_SHIP_JSON
+        if last_file.is_file():
+            try:
+                existing_sha = json.loads(last_file.read_text(encoding="utf-8")).get("commitSha")
+            except (OSError, ValueError):
+                existing_sha = None
+        result = {"holds": {}, "excludedCount": 0, "excluded": [], "shipped": 0, "unstaged": [],
+                  "commitSha": existing_sha, "pushed": False, "verified": None}
         code = _fail_ship(result, "verify", err, out, root)
         _write_last_ship(root, result)
         return code
@@ -852,6 +958,7 @@ def _commit_selection_flow(g, root, input_fn=input, out=print, push=False):
     return auto_ship_flow(g, root, out=out, commit_only=not push, selected_paths=paths)
 
 
+@_inv_cached
 def unstage_flow(g, input_fn=input, out=print):
     """[5. 올라간 파일 내리기] stage만 취소한다. 작업 파일 내용은 그대로."""
     rows = git_ship.staged_name_status(g)
@@ -878,6 +985,7 @@ def unstage_flow(g, input_fn=input, out=print):
     return 0
 
 
+@_inv_cached
 def push_flow(g, input_fn=input, out=print, push_fn=None, verify_fn=None):
     """[3. 커밋+push] 의 push 부분. push_fn/verify_fn은 테스트용 주입점."""
     branch = git_ship.current_branch(g)
@@ -1012,10 +1120,12 @@ def _fail_ship(result, step, err, out, root=None):
     return err.code if isinstance(err, git_ship.ShipError) else git_ship.EXIT_ERROR
 
 
+@_inv_cached
 def auto_ship_flow(g, root, input_fn=input, out=print, push_fn=None,
                    verify_fn=None, commit_only=False, selected_paths=None):
     """Hold unsafe paths, commit selected bytes, and persist every exit."""
-    result = {"holds": {}, "shipped": 0, "stagedThenHeld": 0, "unstaged": [], "commitSha": None,
+    result = {"holds": {}, "excludedCount": 0, "excluded": [], "shipped": 0,
+              "stagedThenHeld": 0, "unstaged": [], "commitSha": None,
               "pushed": False, "verified": None, "failedStep": None, "error": ""}
     step = "verify"
     try:
@@ -1032,7 +1142,14 @@ def auto_ship_flow(g, root, input_fn=input, out=print, push_fn=None,
         if state == "error":
             raise git_ship.ShipError(git_ship.EXIT_POLICY, "lease 상태 확인 실패")
         step = "classify"
-        cand, _excl = classify_changes(g, root, entries, leases)
+        cand, excl = classify_changes(g, root, entries, leases)
+        result["excludedCount"] = len(excl)
+        result["excluded"] = [
+            {"path": item[0]["path"], "reason": item[1]}
+            for item in excl[:200]
+            if isinstance(item, tuple) and len(item) == 2
+            and isinstance(item[0], dict) and "path" in item[0]
+        ]
         step = "holds"
         holds = compute_auto_holds(root, g, cand, rows, leases)
         if selected_paths is not None:
@@ -1132,6 +1249,7 @@ def auto_ship_flow(g, root, input_fn=input, out=print, push_fn=None,
         _write_last_ship(root, result)
 
 
+@_inv_cached
 def run_menu_action(g, root, ans, input_fn=input, out=print):
     """메뉴 선택 하나 실행. 반환 'quit'이면 끝내기."""
     if ans == "1":
@@ -1195,6 +1313,10 @@ def build_arg_parser():
                    help="첫 화면과 기본 제외 목록만 출력하고 종료")
     p.add_argument("--auto", action="store_true", help="콘솔 없이 자동 올리기")
     p.add_argument("--menu", choices=("6", "7"), help="6 조회 / 7 반영 (비대화 환경에서는 계획만)")
+    p.add_argument("--non-interactive", "-NonInteractive", dest="non_interactive",
+                   action="store_true",
+                   help="입력 대기 없이 종료(exit 2) — AWX_NONINTERACTIVE=1과 동일")
+    git_tools_cli.add_subcommands(p)
     return p
 
 
@@ -1203,12 +1325,14 @@ def main(argv=None):
     _force_utf8()
     root = os.path.abspath(args.root)
     git_exe = resolve_git_exe(args.git_exe)
+    if args.command:
+        return git_tools_cli.dispatch(args, git_exe)
     if args.menu:
         g = git_ship.Git(root, git_exe)
         try:
             if args.menu == "6":
                 return 0 if pending_main_flow(g)["ok"] else git_ship.EXIT_POLICY
-            return release_main_flow(g, root, plan_only=args.plan_only or not _stdin_is_console())
+            return release_main_flow(g, root, plan_only=args.plan_only or not _interactive_ok(args))
         except git_ship.ShipError as e:
             print(f"main 반영 확인 실패: {e.message}")
             return e.code
@@ -1220,7 +1344,7 @@ def main(argv=None):
             return e.code
     if args.auto:
         return auto_ship_flow(git_ship.Git(root, git_exe), root, input_fn=lambda _p: "")
-    if not _stdin_is_console():
+    if not _interactive_ok(args):
         print(USAGE)
         return 2
     g = git_ship.Git(root, git_exe)

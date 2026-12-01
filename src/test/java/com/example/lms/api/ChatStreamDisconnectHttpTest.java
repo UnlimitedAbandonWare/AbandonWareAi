@@ -39,7 +39,7 @@ import static org.mockito.Mockito.*;
 
 class ChatStreamDisconnectHttpTest {
     @Test @Timeout(30)
-    void physicalDisconnectCancelsOnlyAAndLateAIsRejectedAfterBCompletes() throws Exception {
+    void physicalDisconnectPreservesRunAUntilExplicitStopThenLateAIsRejected() throws Exception {
         try (Fixture f = new Fixture()) {
             String hook = "strengthflow-worker-cleanup";
             Schedulers.onScheduleHook(hook, task -> () -> {
@@ -58,7 +58,17 @@ class ChatStreamDisconnectHttpTest {
                     assertTrue(f.started.await(5, TimeUnit.SECONDS));
                     socket.setSoLinger(true, 0); // Actual TCP reset, not a mocked Reactor cancellation.
                 }
-                assertTrue(f.cancelled.await(5, TimeUnit.SECONDS), "existing keepalive must expose a dead TCP peer");
+                // Detach preserves the accepted run (2026-10-03 contract change): a dead TCP peer
+                // frees the interactive subscriber but must not cancel the run. Explicit Stop owns cancellation.
+                assertFalse(f.cancelled.await(1500, TimeUnit.MILLISECONDS), "transport detach must preserve the accepted run");
+                assertFalse(f.firstRun.get().isCancellationRequested());
+                assertTrue(f.registry.isRunning(42L));
+                String rejected = f.post("normal fixture");
+                assertTrue(rejected.contains("run_active"), "a second owner must be rejected while A is preserved");
+                assertEquals(org.springframework.http.HttpStatus.OK,
+                        f.context.getBean(ChatApiController.class)
+                                .cancel(42L, null, f.registry.currentRunToken(42L).orElseThrow(), null).getStatusCode());
+                assertTrue(f.cancelled.await(5, TimeUnit.SECONDS), "explicit Stop owns cancellation");
                 assertTrue(f.interrupted.await(5, TimeUnit.SECONDS));
                 assertEquals(1, f.workerDone.getCount(), "dispose/interrupt does not mean an uncooperative child stopped");
                 assertTrue(f.firstRun.get().isCancellationRequested());
@@ -71,7 +81,7 @@ class ChatStreamDisconnectHttpTest {
                 verify(f.history, never()).appendMessageReturningId(42L, "assistant", "late A answer");
                 verify(f.history, times(1)).appendMessageReturningId(42L, "assistant", "fixture answer");
                 assertFalse(f.registry.isRunning(42L));
-                System.out.println("chatDisconnect tcpResetObserved=true cancelAccepted=true interrupted=true workerReturnObserved=true latePersist=0 replacementPersist=1");
+                System.out.println("chatDisconnect tcpResetObserved=true runPreserved=true runActiveRejected=true explicitCancelAccepted=true interrupted=true workerReturnObserved=true latePersist=0 replacementPersist=1");
             } finally { f.release.countDown(); Schedulers.resetOnScheduleHook(hook); }
         }
     }

@@ -1,3 +1,4 @@
+<!-- 진입 요약은 docs/agents-rules/DEMO1-ENTRY-CARD.md (2026-10-18 add-only pointer) -->
 <!-- moved-from: AGENTS.md L53-L57 sha256=85cea99faa792967195e2381a31a8924f99b6f365fa2cfea1221a9a0ee26cdf4 movedAt=2026-10-04T02:47:32.936911+00:00 -->
 <!-- BEGIN DEMO1-WORK-LEDGER -->
 ## Work Ledger: status, journal, per-change backup (Git-free)

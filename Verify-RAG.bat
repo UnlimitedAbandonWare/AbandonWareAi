@@ -24,9 +24,17 @@ if defined ANTIGRAVITY set "RAG_PAUSE="
 if defined AGY_SESSION set "RAG_PAUSE="
 if defined NONINTERACTIVE set "RAG_PAUSE="
 if defined RAG_PAUSE echo %cmdcmdline% | findstr /i /c:"/c " >nul && set "RAG_PAUSE="
+call "%~dp0scripts\bat_policy_preflight.cmd" pre "%~nx0"
 set "RAG_VRF_PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
 "%RAG_VRF_PS%" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\debug_rag_stack.ps1" -Role dev -Action verify -WithCompile %RAG_JSON_ARG% %*
 set "RAG_VRF_EXIT=%ERRORLEVEL%"
+rem Certificate failures affect verify only when HTTPS is opted in; WARN remains visible.
+if defined RAG_JSON_ARG (
+  "%RAG_VRF_PS%" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\domain_optional_https.ps1" -Mode status -CheckCertificate 1>&2
+) else (
+  "%RAG_VRF_PS%" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\domain_optional_https.ps1" -Mode status -CheckCertificate
+)
+if errorlevel 2 if "%RAG_VRF_EXIT%"=="0" set "RAG_VRF_EXIT=6"
 if defined RAG_JSON_ARG (
   if not "%RAG_VRF_EXIT%"=="0" echo [RESULT] RAG verify exit code: %RAG_VRF_EXIT% ^(0=verified, 3=not-running, 6=checks-failed, 1=tool error^). See var\debug\ logs. 1>&2
 ) else (
@@ -35,4 +43,5 @@ if defined RAG_JSON_ARG (
 )
 if exist "%~dp0scripts\bat_run_hook.cmd" call "%~dp0scripts\bat_run_hook.cmd" end "%~nx0" %RAG_VRF_EXIT%
 if defined RAG_PAUSE pause
+call "%~dp0scripts\bat_policy_preflight.cmd" post "%~nx0" %RAG_VRF_EXIT%
 exit /b %RAG_VRF_EXIT%

@@ -62,6 +62,31 @@ import java.util.regex.Pattern;
 @Component
 @Order(Ordered.HIGHEST_PRECEDENCE + 20)
 public class PublicRequestBudgetGuard extends OncePerRequestFilter {
+    @Value("${nova.guest-demo.max-questions:10}") private int maxGuestQuestions = 10;
+    @Autowired(required=false) private com.example.lms.assist.ConversateSttBudget guestMoneyLedger;
+    @Value("${nova.guest-demo.daily-ledger:}") private String guestDailyLedger="";
+    protected record GuestMaximumCost(java.math.BigDecimal krw,long maximumSeconds) { }
+    /** Admission requires a verified whole-wire maximum; a fixed reservation is not a bill ceiling. */
+    protected GuestMaximumCost verifiedGuestMaximumCost() { return null; }
+
+    public void validateGuestMoney(String requestHash) {
+        var maximum=verifiedGuestMaximumCost();
+        if(maximum==null||maximum.krw()==null||guestMoneyLedger==null)
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,"guest_cost_unverified");
+        try{guestMoneyLedger.reserveGuestDaily(java.nio.file.Path.of(guestDailyLedger),requestHash,maximum.krw(),maximum.maximumSeconds());}
+        catch(IOException|RuntimeException denied){
+            String reason=denied.getMessage();
+            boolean exhausted="guest_daily_budget_exhausted".equals(reason);
+            throw new ResponseStatusException(exhausted?HttpStatus.TOO_MANY_REQUESTS:HttpStatus.SERVICE_UNAVAILABLE,
+                    exhausted?reason:"guest_budget_unavailable");
+        }
+    }
+
+    /** Guest identity serializes reservations; this guard owns the server-side count ceiling. */
+    public void validateGuestQuestions(int reserved) {
+        if (reserved < 1 || reserved > Math.min(10, Math.max(1, maxGuestQuestions)))
+            throw new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS, "guest_quota");
+    }
 
     private static final Pattern DEEP_PROBE_PREFIX = Pattern.compile(
             "^\\s*DEEP\\s+검색\\s+점검\\s*:\\s*",
@@ -75,8 +100,8 @@ public class PublicRequestBudgetGuard extends OncePerRequestFilter {
 
     @Value("${public.request-budget.max-json-body-bytes:9437184}")
     private int maxJsonBodyBytes = 9 * 1024 * 1024;
-    @Value("${public.request-budget.max-time-budget-ms:300000}")
-    private long maxTimeBudgetMs = 300_000L;
+    @Value("${public.request-budget.max-time-budget-ms:600000}")
+    private long maxTimeBudgetMs = 600_000L;
     @Value("${addons.budget.default-ms:1500}")
     private long defaultTimeBudgetMs = 1_500L;
     @Value("${chat.run.max-duration-seconds:600}")
@@ -204,14 +229,19 @@ public class PublicRequestBudgetGuard extends OncePerRequestFilter {
     }
 
     private boolean isAssist(HttpServletRequest request) {
-        return conversateEnabled && publicPath(request).startsWith("/api/assist/");
+        return conversateEnabled && (publicPath(request).startsWith("/api/assist/")
+                || publicPath(request).startsWith("/demo/nova/"));
     }
 
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
         long started = System.nanoTime();
-        int assistLimit = "/api/assist/display/audio/chunk-batch".equals(publicPath(request)) ? 96 * 1024 : 16384;
+        int assistLimit = switch (publicPath(request)) {
+            case "/api/assist/display/audio/chunk-batch" -> 96 * 1024;
+            case "/api/assist/display/focus/snapshot/result" -> 768 * 1024;
+            default -> 16384;
+        };
         int bodyLimit = isAssist(request) ? Math.min(maxJsonBodyBytes, assistLimit) : maxJsonBodyBytes;
         if (publicPath(request).startsWith("/v1/tasks/")) bodyLimit = Math.min(bodyLimit, 1024 * 1024);
         traceStart("public_api", "raw_body");

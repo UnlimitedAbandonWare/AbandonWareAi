@@ -323,7 +323,8 @@ public class ChatServiceLegacy {
     // authentication.
     @Value("${openai.api.key:${OPENAI_API_KEY:}}")
     private String openaiApiKey;
-    @Value("${openai.api.model:gpt-3.5-turbo}")
+    // 2026-10-13 replaced: gpt-3.5-turbo shutdown 2026-10-23 -> gpt-5.6-terra https://developers.openai.com/api/docs/deprecations
+    @Value("${openai.api.model:gpt-5.6-terra}")
     private String defaultModel;
     @Value("${openai.fine-tuning.custom-model-id:}")
     private String tunedModelId;

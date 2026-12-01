@@ -4,9 +4,18 @@ import importlib
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest import mock
+
+# [WHY 2026-10-25] `python -B -m unittest <path>` from the repo root imports
+# [WHY 2026-10-25] this file as a namespace-package member, so the test's own
+# [WHY 2026-10-25] directory never lands on sys.path; insert it and the repo
+# [WHY 2026-10-25] root from __file__ so `import_module("task_context")` works
+# [WHY 2026-10-25] under every documented invocation (04a006d9 convention).
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # repo root
+sys.path.insert(0, str(Path(__file__).resolve().parent))      # sibling modules
 
 
 def digest(data):

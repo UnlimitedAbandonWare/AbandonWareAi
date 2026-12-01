@@ -100,6 +100,15 @@ def emit(args):
     if code != 0:
         return code, {"status": "error", "step": "route", "id": sid,
                       "detail": routed}
+    if routed.get("dispatchAllowed") is False:
+        return 0, {"schemaVersion": SCHEMA, "action": "emit", "status": "held",
+                   "id": sid, "stored": created.get("stored"), "from": args.sender,
+                   "to": args.to, "kind": kind, "lane": routed.get("lane"),
+                   "nextAgent": None, "dispatchAllowed": False,
+                   "reasons": routed.get("reasons") or [],
+                   "overlapWarnings": routed.get("overlapWarnings") or [],
+                   "pasteFile": None, "mallowLine": None, "clipboard": "skipped",
+                   "autoSent": False}
 
     agent = args.to if args.to in PASTE_AGENTS else \
         routed.get("nextAgent") if routed.get("nextAgent") in PASTE_AGENTS else "user"
@@ -294,9 +303,12 @@ def main():
               f"next={result['nextAgent']} stored={result['stored']}")
         for warn in result["overlapWarnings"]:
             print("overlap-warning: " + json.dumps(warn, ensure_ascii=False))
-        print("paste=" + str(result["pasteFile"]))
-        print(result["mallowLine"])
-        print("clipboard=" + result["clipboard"])
+        if result.get("status") == "held":
+            print("handoff=held reasons=" + ", ".join(result["reasons"]))
+        else:
+            print("paste=" + str(result["pasteFile"]))
+            print(result["mallowLine"])
+            print("clipboard=" + result["clipboard"])
     elif args.action == "inbox" and not args.json:
         print(f"inbox {result['agent']}: {result['count']} waiting")
         for row in result["signals"]:

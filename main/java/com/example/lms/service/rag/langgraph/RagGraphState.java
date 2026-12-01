@@ -28,13 +28,13 @@ public class RagGraphState extends AgentState {
 
     public static final Map<String, Channel<?>> SCHEMA = Map.ofEntries(
             Map.entry(QUERY, Channels.base(() -> "")),
-            Map.entry(PLAN_ID, Channels.base(() -> null)),
-            Map.entry(REQUEST, Channels.base(() -> null)),
-            Map.entry(TRACE, Channels.base(() -> null)),
-            Map.entry(RESPONSE, Channels.base(() -> null)),
+            Map.entry(PLAN_ID, Channels.base(null, null)),
+            Map.entry(REQUEST, Channels.base(null, null)),
+            Map.entry(TRACE, Channels.base(null, null)),
+            Map.entry(RESPONSE, Channels.base(null, null)),
             Map.entry(DEBUG, Channels.base((Supplier<Map<String, Object>>) LinkedHashMap::new)),
             Map.entry(FAILURE_REASON, Channels.base(() -> "")),
-            Map.entry(CONTROL_DECISION, Channels.base(() -> null)),
+            Map.entry(CONTROL_DECISION, Channels.base(null, null)),
             Map.entry(SAFETY_MODE, Channels.base(() -> "")),
             Map.entry(RETRIEVAL_POSTURE, Channels.base(() -> "")),
             Map.entry(FAILURE_ACTION, Channels.base(() -> "")),

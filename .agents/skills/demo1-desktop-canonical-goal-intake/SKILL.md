@@ -1,6 +1,6 @@
 ---
 name: demo1-desktop-canonical-goal-intake
-description: Use when a demo-1 Desktop task receives an exact implementation SourceDirective
+description: "Use when a demo-1 Desktop task receives an exact implementation SourceDirective · 지시서 실행"
 ---
 
 # Demo1 Desktop Canonical Goal Intake

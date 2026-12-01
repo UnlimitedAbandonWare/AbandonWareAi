@@ -1,0 +1,619 @@
+"""Antigravity-centered low-token Devin fleet orchestration MCP server (stdio)."""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import importlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial, wraps
+from typing import Any, Union
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = Path(__file__).resolve().parent
+COCKPIT_MAX_BYTES = 1400
+TOOLS_SUB = Path(os.environ.get("USERPROFILE", str(Path.home()))) / "grokbot-tools" / "devin-sub"
+
+for _p in (str(SCRIPTS_DIR), str(TOOLS_SUB)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import central_exec_coordinator as coord  # noqa: E402
+import devin_fleet_progress as progress  # noqa: E402
+import devin_fleet_rebalancer as rebalancer  # noqa: E402
+import devin_sol_evidence_packet as pkt  # noqa: E402
+if __package__:
+    from .codex_turn_start_cli import render_for_codemode
+else:
+    from codex_turn_start_cli import render_for_codemode
+
+_mcp_sdk_path = os.environ.get("AWX_MCP_SDK_V2_PATH")
+if _mcp_sdk_path:
+    # Only this bridge loads v2. Subprocesses still use the base Python environment.
+    sys.path.insert(0, _mcp_sdk_path)
+    from mcp.server.mcpserver import MCPServer as FastMCP
+else:
+    from mcp.server.fastmcp import FastMCP
+
+try:
+    import devin_sub as ds  # noqa: E402
+except ImportError:
+    ds = None  # type: ignore[assignment]
+
+mcp = FastMCP("agy_fleet")
+_MODULE_MTIMES: dict[str, int] = {}
+_tool_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="agy-mcp") if _mcp_sdk_path else None
+
+
+def _register_tool(handler):
+    if _tool_worker is None:
+        return mcp.tool()(handler)
+
+    @wraps(handler)
+    async def invoke(*args, **kwargs):
+        # One worker protects shared stdout and reload state without blocking MCP requests.
+        return await asyncio.get_running_loop().run_in_executor(_tool_worker, partial(handler, *args, **kwargs))
+
+    mcp.tool()(invoke)
+    return handler
+
+
+def _record_initial_mtimes() -> None:
+    """Capture import-time mtimes so edits before the first tool call trigger reload."""
+    for mod in (coord, progress, rebalancer, pkt):
+        path_str = getattr(mod, "__file__", None)
+        if not path_str:
+            continue
+        try:
+            _MODULE_MTIMES[path_str] = Path(path_str).stat().st_mtime_ns
+        except OSError:
+            continue
+
+
+_record_initial_mtimes()
+
+
+def _refresh_modules() -> None:
+    """Reload worker modules only when their underlying source file changed on disk."""
+    for mod in (coord, progress, rebalancer, pkt):
+        path_str = getattr(mod, "__file__", None)
+        if not path_str:
+            continue
+        try:
+            mtime = Path(path_str).stat().st_mtime_ns
+        except OSError:
+            continue
+        prev = _MODULE_MTIMES.get(path_str)
+        _MODULE_MTIMES[path_str] = mtime
+        if prev is not None and mtime != prev:
+            importlib.reload(mod)
+
+
+def _resolve_repo_path(raw: str) -> Path:
+    p = Path(str(raw).strip())
+    return p if p.is_absolute() else (ROOT / p)
+
+
+def _run_script(
+    script_name: str, args: list[str], *, timeout: int = 45, text_cap: int | None = None,
+) -> dict[str, Any]:
+    script_path = SCRIPTS_DIR / script_name
+    cmd = [sys.executable, "-B", str(script_path), *args]
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(ROOT),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": f"timeout:{script_name}:{timeout}s"}
+    except OSError as exc:
+        return {"ok": False, "error": f"spawn_failed:{type(exc).__name__}"}
+
+    out = (proc.stdout or "").strip()
+    err = (proc.stderr or "").strip()
+    if out:
+        try:
+            parsed = json.loads(out)
+            if isinstance(parsed, dict):
+                parsed.setdefault("ok", proc.returncode == 0)
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    result = {
+        "ok": proc.returncode == 0,
+        "rc": proc.returncode,
+        "text": out[:2200],
+        "stderr": err[:400] if err else "",
+    }
+    if text_cap is not None:
+        encoded = out.encode("utf-8")
+        result["text"] = encoded[:text_cap].decode("utf-8", errors="ignore")
+        result["outputTruncated"] = len(encoded) > text_cap
+    return result
+
+
+def _coord_summary() -> dict[str, Any]:
+    store = coord.Store(ROOT / "var" / "central-coord")
+    with store.mutex():
+        doc = store.load()
+        changed = coord.reap_stale(doc)
+        if changed.get("claimsReaped") or changed.get("portAuthReaped"):
+            store.save(doc)
+    claims = doc.get("claims") or []
+    vqueue = doc.get("verifyQueue") or []
+    pending_vq = [t for t in vqueue if t.get("state") == "pending"]
+    return {
+        "activeClaims": len(claims),
+        "claimWorkers": [c.get("worker") for c in claims[:8]],
+        "verifyQueue": len(pending_vq),
+        "verifyTotal": len(vqueue),
+        "portAuth": doc.get("portAuth"),
+    }
+
+
+def _wire_bytes(packet: dict[str, Any]) -> int:
+    # FastMCP also emits a formatted TextContent representation.
+    return len(json.dumps(packet, ensure_ascii=False, indent=2).encode("utf-8"))
+
+
+@_register_tool
+def agy_turn_cockpit(focus: str = "", target_paths: str = "", check_live: bool = False) -> dict[str, Any]:
+    """Return a <1.4KB cockpit packet including optional scoped Git experience."""
+    args = ["--for", "agy", "--json", "--skip-memsync"]
+    if focus.strip():
+        args.extend(["--ask", focus.strip()[:300]])
+    if target_paths.strip():
+        args.extend(["--target", target_paths.strip()[:300]])
+    if check_live:
+        args.append("--check-live")
+    cockpit = _run_script("codex_turn_start_cli.py", args, timeout=20)
+    with contextlib.redirect_stdout(io.StringIO()):
+        cs = _coord_summary()
+    if cockpit.get("schemaVersion") == "demo1.turn-start.v1":
+        digest = render_for_codemode(cockpit, include_experience=False)
+    else:
+        digest = cockpit.get("text") or json.dumps(cockpit, ensure_ascii=False)[:1100]
+    result = {"ok": bool(cockpit.get("ok", True)), "digest": digest, "coordinator": cs}
+    if _wire_bytes(result) >= COCKPIT_MAX_BYTES:
+        result["coordinator"] = {k: v for k, v in cs.items() if k not in {"claimWorkers", "portAuth"}}
+        while result["digest"] and _wire_bytes(result) >= COCKPIT_MAX_BYTES:
+            result["digest"] = result["digest"].rpartition("\n")[0]
+
+    experience = cockpit.get("gitExperience")
+    if (focus.strip() or target_paths.strip()) and isinstance(experience, dict) and experience:
+        result["gitExperience"] = dict(experience)
+        entries = experience.get("entries")
+        if isinstance(entries, list):
+            while entries and _wire_bytes(result) >= COCKPIT_MAX_BYTES:
+                entries = entries[:-1]
+                result["gitExperience"].update(entries=entries, truncated=True)
+        if _wire_bytes(result) >= COCKPIT_MAX_BYTES:
+            result.pop("gitExperience")
+    return result
+
+
+@_register_tool
+def agy_batch_slice(
+    slices: Union[list[str], str] = None,  # type: ignore[assignment]
+    exists: Union[list[str], str] = None,  # type: ignore[assignment]
+    hashes: Union[list[str], str] = None,  # type: ignore[assignment]
+    max_bytes: int = 2400,
+) -> dict[str, Any]:
+    """Batch multi-file slice/exists/hash checks via codex_batch_exec.py in one bounded call."""
+    def _to_list(val: Any) -> list[str]:
+        if val is None:
+            return []
+        if isinstance(val, str):
+            s = val.strip()
+            if s.startswith("["):
+                val = json.loads(s)
+            else:
+                return [s] if s else []
+        if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+            raise ValueError("Expected a list of strings")
+        return val
+
+    try:
+        budget = max(400, min(12000, int(max_bytes)))
+        sls, ex, hs = _to_list(slices)[:8], _to_list(exists)[:12], _to_list(hashes)[:12]
+    except (ValueError, TypeError):
+        return {"ok": False, "error": "invalid_batch_inputs"}
+    args = ["--max-bytes", str(budget), "--compact"]
+    for sl in sls:
+        args.extend(["--slice", sl])
+    if ex:
+        args.extend(["--exists", *ex])
+    if hs:
+        args.extend(["--hashes", *hs])
+    if len(args) <= 3:
+        return {"ok": False, "error": "provide_slices_exists_or_hashes"}
+    return _run_script("codex_batch_exec.py", args, timeout=20, text_cap=budget)
+
+
+@_register_tool
+def agy_fleet_validate(plan_path: str, auto_route: bool = True, max_workers: int = 20) -> dict[str, Any]:
+    """Validate a 20-worker Devin fleet plan for file disjointness, model routing, and coordinator claim collisions."""
+    p = _resolve_repo_path(plan_path)
+    args = ["validate", "--plan", str(p), "--max-workers", str(int(max_workers))]
+    if auto_route:
+        args.append("--auto-route")
+    res = _run_script("devin_fleet_orchestrate.py", args, timeout=25)
+    with contextlib.redirect_stdout(io.StringIO()):
+        res["coordinator"] = _coord_summary()
+    return res
+
+
+@_register_tool
+def agy_fleet_launch(
+    plan_path: str,
+    fleet_id: str = "",
+    manifest_path: str = "",
+    auto_route: bool = True,
+    dry_run: bool = False,
+    sequential: bool = True,
+    max_workers: int = 20,
+    instruction_ref: str = "",
+    sol_review_task: str = "",
+    handoff_only: bool = False,
+) -> dict[str, Any]:
+    """Claim non-overlapping edit scopes via central_exec_coordinator and enqueue up to 20 Devin workers once."""
+    _refresh_modules()
+    p = _resolve_repo_path(plan_path)
+    if progress.is_progress_path(manifest_path):
+        if dry_run or fleet_id:
+            return {"ok": False, "reason": "continuation-conflicting-options"}
+        manifest = _resolve_repo_path(manifest_path)
+        auto_handoff = progress.handoff_path(ROOT, manifest.resolve())
+        if auto_handoff and (manifest != manifest.resolve() or p.parent != manifest.parent
+                             or p != p.resolve() or not p.name.endswith(".plan.json")):
+            return {"ok": False, "reason": "codex-handoff-plan-scope"}
+        args = ["advance", "--plan", str(p), "--manifest", str(manifest), "--agy-intake"]
+        if handoff_only:
+            args.append("--handoff-only")
+        if not manifest.is_file() or max_workers != 20:
+            args.extend(["--slots", str(int(max_workers))])
+        if instruction_ref:
+            args.extend(["--instruction-ref", instruction_ref])
+        if sol_review_task:
+            args.extend(["--sol-review", sol_review_task])
+        result = _progress_digest(_run_script("devin_fleet_orchestrate.py", args, timeout=180))
+        if auto_handoff and result.get("ok") and result.get("status") == "CONTINUE":
+            try:
+                result["handoff"] = progress.start_handoff(ROOT, manifest)
+            except (OSError, ValueError):
+                result["handoff"] = "supervisor-start-unavailable"
+                if handoff_only:
+                    result["ok"] = False
+                    result["status"] = "HOLD"
+                    result["reason"] = "supervisor-start-unavailable"
+        return result
+    if instruction_ref or sol_review_task or handoff_only:
+        return {"ok": False, "reason": "context-recovery-requires-progress-manifest"}
+    args = ["launch", "--plan", str(p), "--max-workers", str(int(max_workers))]
+    if fleet_id.strip():
+        args.extend(["--fleet-id", fleet_id.strip()])
+    if manifest_path.strip():
+        args.extend(["--manifest", str(_resolve_repo_path(manifest_path))])
+    if auto_route:
+        args.append("--auto-route")
+    if sequential:
+        args.append("--sequential")
+    if dry_run:
+        args.append("--dry-run")
+    res = _run_script("devin_fleet_orchestrate.py", args, timeout=60)
+    if isinstance(res, dict) and isinstance(res.get("workers"), list) and len(res["workers"]) > 20:
+        res["workers"] = res["workers"][:20]
+    return res
+
+
+def _progress_digest(response: dict[str, Any]) -> dict[str, Any]:
+    jobs = response.get("jobs")
+    if not isinstance(jobs, dict):
+        return response
+    keep = ("ok", "status", "manifest", "plan", "executionOwner", "slots",
+            "detailedCounts", "supervisor", "solReview", "reviewReceiptGaps")
+    return {key: response[key] for key in keep if key in response} | {
+        "counts": dict(Counter(job["stage"] for job in jobs.values())),
+        "registered": sum(bool(job.get("run_id")) for job in jobs.values()),
+    }
+
+
+def _sniff_manifest_kind(m_path: Path) -> tuple[str, dict[str, Any] | None]:
+    try:
+        doc = json.loads(m_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, TypeError):
+        return ("invalid", None) if (progress.is_progress_path(m_path) or m_path.suffix.lower() == ".json") else ("legacy", None)
+    if not isinstance(doc, dict):
+        return ("unsupported", None) if progress.is_progress_path(m_path) or m_path.suffix.lower() == ".json" else ("legacy", None)
+    if doc.get("schema") == progress.SCHEMA:
+        return "progress", doc
+    if "jobs" in doc:
+        return "unsupported", None
+    if isinstance(doc.get("workers"), list) or isinstance(doc.get("runs"), list) or not doc:
+        return "legacy", doc
+    return "unsupported", None
+
+
+@_register_tool
+def agy_fleet_pulse(manifest_path: str, stall_sec: float = 300.0, compact: bool = True) -> dict[str, Any]:
+    """Report queue counts and ATIF triage from one managed status snapshot."""
+    _refresh_modules()
+    m_path = _resolve_repo_path(manifest_path)
+    if not m_path.is_file():
+        return {"ok": False, "error": f"manifest_not_found:{m_path}"}
+    kind, doc = _sniff_manifest_kind(m_path)
+    if kind == "invalid":
+        return {"ok": False, "reason": "progress-manifest-unreadable" if progress.is_progress_path(m_path) else "manifest-unreadable"}
+    if kind == "unsupported":
+        return {"ok": False, "reason": "progress-manifest-unreadable" if progress.is_progress_path(m_path) else "unsupported-manifest-schema"}
+    if kind == "progress" and isinstance(doc, dict):
+        try:
+            if doc.get("schema") != progress.SCHEMA:
+                raise ValueError("manifest-schema-mismatch")
+            return _progress_digest(progress.report(m_path, doc))
+        except (OSError, ValueError, KeyError, AttributeError, TypeError):
+            return {"ok": False, "reason": "progress-manifest-unreadable"}
+    with contextlib.redirect_stdout(io.StringIO()):
+        tri = rebalancer.inspect_fleet(m_path, stall_sec=float(stall_sec))
+    items = tri.get("items") or []
+    if compact:
+        items = [it for it in items if it.get("action") not in {"KEEP_ACCEPTED", "WAIT_IN_FLIGHT"}]
+    response = {
+        "ok": tri["ok"],
+        "reason": tri.get("reason"),
+        "fleetId": tri.get("fleetId"),
+        "counts": tri.get("counts", {}),
+        "allTerminal": tri["allTerminal"],
+        "actionCounts": tri.get("actionCounts", {}),
+        "attentionItems": items[:15],
+        "omittedAttentionItems": max(0, len(items) - 15),
+    }
+    if compact:
+        while response["attentionItems"] and len(json.dumps(response, ensure_ascii=False).encode("utf-8")) > 2400:
+            response["attentionItems"].pop()
+            response["omittedAttentionItems"] += 1
+    return response
+
+
+@_register_tool
+def agy_fleet_rebalance(
+    manifest_path: str,
+    apply: bool = False,
+    max_respawn: int = 5,
+    max_verify: int = 8,
+    stall_sec: float = 300.0,
+) -> dict[str, Any]:
+    """Verify unconfirmed DONE runs and compact+respawn context-polluted/stalled Devin workers (enforces 401/403/429 no-retry)."""
+    m_path = _resolve_repo_path(manifest_path)
+    if not m_path.is_file():
+        return {"ok": False, "error": f"manifest_not_found:{m_path}"}
+    with contextlib.redirect_stdout(io.StringIO()):
+        importlib.reload(rebalancer)
+        return rebalancer.rebalance_fleet(
+            m_path,
+            apply=bool(apply),
+            max_respawn=int(max_respawn),
+            max_verify=int(max_verify),
+            stall_sec=float(stall_sec),
+        )
+
+
+@_register_tool
+def agy_fleet_evidence(run_id_or_dir: str, cap_bytes: int = 2400) -> dict[str, Any]:
+    """Build a redacted <2.4KB SOL evidence packet (changedFiles, sha256 anchors, commands, bounded excerpt)."""
+    return _fleet_evidence(str(run_id_or_dir).strip(), cap_bytes)
+
+
+def _fleet_evidence(raw: str, cap_bytes: int, status_row=None) -> dict[str, Any]:
+    cap = max(800, min(3072, int(cap_bytes)))
+    cand = Path(raw)
+    telemetry_dir = run_id = None
+    row = {}
+    if status_row is not None or not cand.is_dir():
+        if ds is None:
+            return {"ok": False, "error": "devin_sub_unavailable_for_run_id_lookup"}
+        if status_row is None:
+            with contextlib.redirect_stdout(io.StringIO()):
+                st = ds.batch_status([raw])
+            rows = st.get("runs") or st.get("results") or []
+            status_row = next((r for r in rows if isinstance(r, dict) and r.get("run_id") == raw), {})
+        row = status_row
+        if not row or row.get("state") == "UNKNOWN":
+            return {"ok": False, "error": "exact_run_id_unobserved"}
+        run_id = raw
+        res_dir = str(row.get("result_dir") or "").strip()
+        run_dir = str(row.get("devin_run_dir") or "").strip()
+        rdir = res_dir if (res_dir and Path(res_dir).is_dir()) else (run_dir or res_dir)
+        if not rdir or not Path(rdir).is_dir():
+            error = {"ok": False, "error": f"run_dir_unavailable:{raw}", "status": row}
+            if _wire_bytes(error) > cap:
+                error.pop("status")
+            if _wire_bytes(error) > cap:
+                error["error"] = "run_dir_unavailable"
+            return error
+        cand = Path(rdir)
+        export = rebalancer._locate_via_devin_sub_ledger(raw) if progress.RUN_ID.fullmatch(raw) else None
+        telemetry_dir = export.parent if export else run_dir or None
+    with contextlib.redirect_stdout(io.StringIO()):
+        packet = pkt.build_packet(cand, ROOT, radius=2, cap=cap, telemetry_dir=telemetry_dir, run_id=run_id)
+    trace_info = None
+    disp_dir = Path(os.environ.get("USERPROFILE", str(Path.home()))) / "grokbot-tools" / "devin-dispatch"
+    if (disp_dir / "swe21_policy.py").is_file():
+        try:
+            if str(disp_dir) not in sys.path:
+                sys.path.insert(0, str(disp_dir))
+            import swe21_policy as _s21
+            trace_info = _s21.extract_atif_trace(
+                telemetry_dir or cand, requested_model=row.get("requestedModel") or "", sub_run_id=run_id or "",
+            )
+            if row.get("state"):
+                trace_info["status"] = row["state"]
+            if row.get("billing") and not trace_info["billing"]["evidenceSource"]:
+                trace_info["billing"] = row["billing"]
+        except Exception:
+            trace_info = None
+    result = {
+        "ok": True,
+        "packetVersion": packet.get("packetVersion"),
+        "runId": packet.get("runId"),
+        "status": packet.get("status"),
+        "summary": packet.get("summary", "")[:600],
+        "changedFiles": packet.get("changedFiles", [])[:6],
+        "receipts": packet.get("receipts", [])[:6],
+        "verification": packet.get("verification", {}),
+    }
+    if "atif" in packet:
+        result["atif"] = packet["atif"]
+    if trace_info:
+        result["trace"] = trace_info
+    result["resultAvailable"] = "note" not in result["verification"]
+    _fit_fleet_evidence(result, cap)
+    _retain_experience(result, packet, row, cand, cap)
+    return result
+
+
+def _fit_fleet_evidence(result, cap):
+    for key in ("trace", "atif", "summary", "receipts"):
+        if _wire_bytes(result) <= cap:
+            return
+        result.pop(key, None)
+    while result["changedFiles"] and _wire_bytes(result) > cap:
+        result["changedFiles"] = result["changedFiles"][:-1]
+    if _wire_bytes(result) > cap:
+        verification = result.get("verification", {})
+        result["verification"] = {key: verification[key] for key in
+                                  ("verificationStatus", "acceptanceBlocked") if key in verification}
+        if _wire_bytes(result) > cap:
+            result.pop("verification", None)
+
+
+def _retain_experience(result, packet, status_row, run_dir, cap):
+    keys = ("commitSha", "experienceLinks")
+    experience = {key: packet.get(key, status_row.get(key)) for key in keys}
+    if any(value is None for value in experience.values()):
+        # The packet builder projects the run result onto its own schema.
+        source = pkt.load_result(run_dir)
+        if isinstance(source, dict):
+            for key in keys:
+                if experience[key] is None:
+                    experience[key] = source.get(key)
+    for key, value in experience.items():
+        if value is None:
+            continue
+        try:
+            if pkt.SECRET_RE.search(json.dumps(value, ensure_ascii=False)):
+                continue
+            candidate = {**result, key: value}
+            if key == "commitSha":
+                _fit_fleet_evidence(candidate, cap)
+            if _wire_bytes(candidate) <= cap:
+                result.clear()
+                result.update(candidate)
+        except (TypeError, ValueError):
+            continue
+
+
+@_register_tool
+def agy_fleet_evidence_batch(run_ids: list[str], cap_bytes: int = 12000) -> dict[str, Any]:
+    """Read compact evidence for up to 20 distinct exact registration IDs."""
+    if not 1 <= len(run_ids) <= 20 or len(set(run_ids)) != len(run_ids) or any(
+        not progress.RUN_ID.fullmatch(run_id) for run_id in run_ids
+    ):
+        return {"ok": False, "error": "invalid_exact_run_ids"}
+    if ds is None:
+        return {"ok": False, "error": "devin_sub_unavailable_for_run_id_lookup"}
+    budget = max(800, min(12000, cap_bytes))
+    with contextlib.redirect_stdout(io.StringIO()):
+        status = ds.batch_status(run_ids)
+    rows = {row["run_id"]: row for row in status.get("runs", []) if row.get("run_id") in run_ids}
+    resume_rows = [
+        {"runId": rid, "state": rows.get(rid, {}).get("state", "UNKNOWN"),
+         "accepted": bool(rows.get(rid, {}).get("accepted"))}
+        for rid in run_ids
+    ]
+    resume_hash = hashlib.sha256(json.dumps(resume_rows, sort_keys=True).encode("utf-8")).hexdigest()
+    result = {"ok": all(row["state"] != "UNKNOWN" for row in resume_rows), "resumeHash": resume_hash,
+              "requested": len(run_ids), "packets": [], "omitted": len(run_ids)}
+
+    def over_budget():
+        return _wire_bytes(result) > budget
+
+    for row in resume_rows:
+        evidence = _fleet_evidence(row["runId"], 2200, rows.get(row["runId"], {}))
+        available = bool(evidence["ok"] and evidence.get("resultAvailable"))
+        minimal = {**row, "evidenceAvailable": available}
+        if available:
+            minimal["verification"] = evidence.get("verification", {})
+            minimal["summary"] = evidence.get("summary", "")
+        result["packets"].append(minimal)
+        if over_budget():
+            minimal.pop("summary", None)
+            minimal.pop("verification", None)
+            if over_budget():
+                result["packets"].pop()
+                break
+        result["omitted"] -= 1
+    return result
+
+
+@_register_tool
+def agy_fleet_sol_packet(run_ids: list[str], cap_bytes: int = 12000) -> dict[str, Any]:
+    """Return the exact-ID evidence packet for independent Sol review."""
+    return agy_fleet_evidence_batch(run_ids, cap_bytes)
+
+
+@_register_tool
+def agy_fleet_finalize(
+    manifest_path: str,
+    verify_chat: bool = False,
+    verify_target: str = "main",
+    dry_run: bool = False,
+    continuation_plan: str = "",
+) -> dict[str, Any]:
+    """Finalize a legacy or progress manifest or advance a pinned plan and collect its new receipts."""
+    _refresh_modules()
+    m_path = _resolve_repo_path(manifest_path)
+    if continuation_plan:
+        if verify_chat or dry_run:
+            return {"ok": False, "reason": "continuation-conflicting-options"}
+        plan = _resolve_repo_path(continuation_plan)
+        args = ["advance", "--plan", str(plan), "--manifest", str(m_path), "--agy-intake"]
+        return _progress_digest(_run_script("devin_fleet_orchestrate.py", args, timeout=180))
+    if not m_path.is_file():
+        return {"ok": False, "error": f"manifest_not_found:{m_path}"}
+    args = ["finalize", "--manifest", str(m_path), "--rollup"]
+    if verify_chat:
+        args.extend(["--verify-chat", "--verify-target", verify_target if verify_target in ("main", "dev") else "main"])
+    if dry_run:
+        args.append("--dry-run")
+    res = _run_script("devin_fleet_orchestrate.py", args, timeout=90 if verify_chat else 35)
+    with contextlib.redirect_stdout(io.StringIO()):
+        res["coordinator"] = _coord_summary()
+    return res
+
+
+def main() -> int:
+    try:
+        mcp.run(transport="stdio")
+    finally:
+        if _tool_worker is not None:
+            _tool_worker.shutdown(cancel_futures=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

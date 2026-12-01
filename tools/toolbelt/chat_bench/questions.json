@@ -1,0 +1,12 @@
+[
+  {"kind":"greeting","message":"안녕?"},
+  {"kind":"greeting","message":"좋은 아침이에요."},
+  {"kind":"general","message":"1 더하기 1은 무엇인가요?"},
+  {"kind":"general","message":"자바 리스트와 배열의 차이를 설명해 주세요."},
+  {"kind":"general","message":"HTTP 429의 의미는 무엇인가요?"},
+  {"kind":"rag","message":"Spring Security의 CSRF 처리 방법을 알려 주세요."},
+  {"kind":"rag","message":"Playwright의 브라우저 context 격리를 설명해 주세요."},
+  {"kind":"rag","message":"Java 17의 record를 설명해 주세요."},
+  {"kind":"attachment","message":"첨부 문서에 적힌 프로젝트 이름과 검증 횟수 두 가지만 알려 주세요.","attachment":{"name":"toolbelt-synthetic-note.txt","content":"합성 개발 검증 문서입니다. 프로젝트 이름은 Toolbelt Sample입니다. 검증 횟수는 17회입니다. 이 문서는 실제 사용자 자료를 포함하지 않습니다."}},
+  {"kind":"general","message":"타임아웃과 빈 검색 결과의 차이를 설명해 주세요."}
+]

@@ -66,7 +66,7 @@ class ChatApiControllerCancelTest {
     void streamTranscriptAndTraceWritesStayInsideTerminalSideEffectGate() throws IOException {
         String source = Files.readString(Path.of(
                 "main/java/com/example/lms/api/ChatApiController.java"));
-        int durableStart = source.indexOf("Runnable durablePersistence = () -> {");
+        int durableStart = source.indexOf("Runnable durablePersistence = () ->");
         int durableEnd = source.indexOf("boolean durablePersistenceAccepted;", durableStart);
         String durableBlock = source.substring(durableStart, durableEnd);
         int gatedInvocation = source.indexOf(

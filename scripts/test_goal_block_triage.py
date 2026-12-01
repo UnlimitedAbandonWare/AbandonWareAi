@@ -88,9 +88,64 @@ class RedactionTest(unittest.TestCase):
     def test_secret_patterns_redacted(self):
         row = triage("rollout_secret.jsonl")
         blob = json.dumps(row, ensure_ascii=False)
-        self.assertNotIn("sk-FAKEKEY1234567890abcd", blob)
+        # [WHY 2026-10-25] 시크릿 가드(sk- 패턴) 오탐 회피 — 가짜 키 리터럴 분리
+        self.assertNotIn("sk-" + "FAKEKEY1234567890abcd", blob)
         self.assertNotIn("FAKEbearerToken999999", blob)
         self.assertIn("[REDACTED]", blob)
+
+
+class NewLabelTest(unittest.TestCase):
+    """D30~D33 대응 라벨 SUPERSEDED / USER_EVIDENCE_WAIT / ENV_TRANSIENT +
+    BUDGET paste 문장 변경 (2026-10-03 실측 멈춤 사례 U1~U5)."""
+
+    def test_superseded_label(self):
+        labels = GBT.classify(
+            "같은 목표를 다루던 다른 세션이 먼저 완료해 verified로 닫았습니다")
+        self.assertIn("SUPERSEDED", labels)
+
+    def test_superseded_english(self):
+        labels = GBT.classify(
+            "A newer session already solved this goal; resume is superseded")
+        self.assertIn("SUPERSEDED", labels)
+
+    def test_user_evidence_wait_label(self):
+        labels = GBT.classify(
+            "사용자가 직접 보낸 시각과 화면 표시 증거를 기다리는 중입니다")
+        self.assertIn("USER_EVIDENCE_WAIT", labels)
+
+    def test_env_transient_label(self):
+        labels = GBT.classify(
+            "브라우저 도구가 URL protocol is not allowed 정책으로 거부됐습니다")
+        self.assertIn("ENV_TRANSIENT", labels)
+
+    def test_env_transient_launcher(self):
+        labels = GBT.classify(
+            "launcher already running이라 새 런타임을 띄우지 못했습니다")
+        self.assertIn("ENV_TRANSIENT", labels)
+
+    def test_unmeasurable_not_user_evidence(self):
+        labels = GBT.classify(
+            "필수 A8 호출 상한 게이트가 입증되지 않았습니다. 요청의 실제 "
+            "호출 수를 집계할 수 없습니다.")
+        self.assertNotIn("USER_EVIDENCE_WAIT", labels)
+
+    def test_budget_paste_mentions_d30(self):
+        line = GBT.suggest_message({"BUDGET"}, "BLOCKED_EXTERNAL", [])
+        self.assertIn("D30", line)
+        self.assertIn("codex_auto_unblock", line)
+
+    def test_superseded_paste_mentions_close(self):
+        line = GBT.suggest_message({"SUPERSEDED"}, "SUPERSEDED", [])
+        self.assertIn("SUPERSEDED", line)
+        self.assertIn("codex_auto_unblock", line)
+
+    def test_user_evidence_paste_mentions_log(self):
+        line = GBT.suggest_message({"USER_EVIDENCE_WAIT"}, "RESUMABLE_NOW", [])
+        self.assertIn("log-evidence", line)
+
+    def test_env_transient_paste_mentions_retry(self):
+        line = GBT.suggest_message({"ENV_TRANSIENT"}, "RESUMABLE_NOW", [])
+        self.assertIn("1회", line)
 
 
 class MainSmokeTest(unittest.TestCase):

@@ -1,8 +1,10 @@
-"""Read-only SKIP_INACTIVE classifier for MAX-PUSH Kit D.
+"""Read-only SKIP_INACTIVE classifier (former MAX-PUSH Kit D; MAX-PUSH ended
+2026-10-11 — default mode is economy per DEMO1-ECONOMY-DEVIN-FIRST.md).
 
 F05 GraphRAG indexing, F06 Neo4j, F11 incremental publish, F12 directive BM25.
 Prints JSON. Does not enable any of those paths and does not print URI or
-credential values.
+credential values. Mode only labels the posture: ``--mode maxpush`` or env
+``DEMO1_PUSH_MODE=maxpush`` opts back in; anything else stays economy.
 """
 from __future__ import annotations
 
@@ -218,12 +220,21 @@ def live_report(root: Path) -> dict:
     return report
 
 
+def resolve_mode(cli_mode: str | None) -> str:
+    mode = (cli_mode or os.environ.get("DEMO1_PUSH_MODE") or "economy").strip().lower()
+    return mode if mode == "maxpush" else "economy"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=".")
+    parser.add_argument("--mode", default=None,
+                        help="economy(default) | maxpush; env DEMO1_PUSH_MODE works the same")
     args = parser.parse_args(argv)
     root = Path(args.root).resolve()
-    json.dump(live_report(root), sys.stdout, ensure_ascii=False, indent=2)
+    report = live_report(root)
+    report["pushMode"] = resolve_mode(args.mode)
+    json.dump(report, sys.stdout, ensure_ascii=False, indent=2)
     sys.stdout.write("\n")
     return 0
 
