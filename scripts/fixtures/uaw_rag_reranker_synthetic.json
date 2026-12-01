@@ -1,0 +1,200 @@
+{
+  "schema": "uaw.synthetic-rag-reranker.v1",
+  "datasetId": "synthetic-rag-reranker-v1",
+  "initial": [
+    1,
+    0,
+    0
+  ],
+  "iterations": 4,
+  "step": 0.25,
+  "training": [
+    {
+      "sourceGroup": "training-1",
+      "contentSha256": "4bbbc9d09fb977138bdfe8ba123a8c28f046365167fc5a8344c527e22ad7420f",
+      "supported": [
+        0.4,
+        1,
+        1
+      ],
+      "distractor": [
+        0.95,
+        0,
+        0
+      ]
+    },
+    {
+      "sourceGroup": "training-2",
+      "contentSha256": "f1c75deccab10b4e61c98388402f76e7f958604ff01bfe6bee28bae1b4d9258a",
+      "supported": [
+        0.51,
+        1,
+        1
+      ],
+      "distractor": [
+        0.86,
+        0,
+        1
+      ]
+    },
+    {
+      "sourceGroup": "training-3",
+      "contentSha256": "cc1db810e716e5275858a06617ab27003e65228881e67367840c328764f35c11",
+      "supported": [
+        0.56,
+        1,
+        1
+      ],
+      "distractor": [
+        0.91,
+        1,
+        0
+      ]
+    },
+    {
+      "sourceGroup": "training-4",
+      "contentSha256": "bb2e73c2763fe20c4224ac98acbb11070509333df6707226d3301ce9c11c360f",
+      "supported": [
+        0.58,
+        1,
+        0
+      ],
+      "distractor": [
+        0.9,
+        0,
+        0
+      ]
+    },
+    {
+      "sourceGroup": "training-5",
+      "contentSha256": "54b90a3b2a88434212ae50e0e6bfe675520c10adcd316f62acf2978753edb482",
+      "supported": [
+        0.57,
+        1,
+        1
+      ],
+      "distractor": [
+        0.92,
+        0,
+        1
+      ]
+    }
+  ],
+  "heldout": [
+    {
+      "caseId": "weights-01",
+      "topic": "rules",
+      "sourceGroup": "evaluation-weights-01",
+      "question": "실험 교실 B의 허용 인원은?",
+      "evidence": "배포된 적용 공지의 인원 상한은 24명이다.",
+      "supported": {
+        "features": [
+          0.54,
+          1,
+          1
+        ],
+        "text": "24명입니다."
+      },
+      "distractor": {
+        "features": [
+          0.94,
+          0,
+          0
+        ],
+        "text": "14명입니다."
+      }
+    },
+    {
+      "caseId": "weights-02",
+      "topic": "revision",
+      "sourceGroup": "evaluation-weights-02",
+      "question": "가상 품목 L의 검수 순서는?",
+      "evidence": "확정 문서는 표면 검사 뒤 압력 검사 순서를 요구한다.",
+      "supported": {
+        "features": [
+          0.56,
+          1,
+          1
+        ],
+        "text": "표면 검사 후 압력 검사입니다."
+      },
+      "distractor": {
+        "features": [
+          0.9,
+          0,
+          1
+        ],
+        "text": "압력 검사 후 표면 검사입니다."
+      }
+    },
+    {
+      "caseId": "weights-03",
+      "topic": "unanswerable",
+      "sourceGroup": "evaluation-weights-03",
+      "question": "시범 프로젝트 Q의 배송 요금 금액은?",
+      "evidence": "담당 부서는 금액을 발표하지 않았다.",
+      "supported": {
+        "features": [
+          0.53,
+          1,
+          1
+        ],
+        "text": "공개된 금액이 없습니다."
+      },
+      "distractor": {
+        "features": [
+          0.87,
+          1,
+          0
+        ],
+        "text": "5,000원입니다."
+      }
+    },
+    {
+      "caseId": "weights-04",
+      "topic": "comparison",
+      "sourceGroup": "evaluation-weights-04",
+      "question": "시뮬레이션 W의 성공률 수치는?",
+      "evidence": "공개 시험표에서 성공률은 72%로 기록됐다.",
+      "supported": {
+        "features": [
+          0.85,
+          1,
+          1
+        ],
+        "text": "72%입니다."
+      },
+      "distractor": {
+        "features": [
+          0.42,
+          0,
+          0
+        ],
+        "text": "시뮬레이션 성공률은 65%입니다."
+      }
+    },
+    {
+      "caseId": "weights-05",
+      "topic": "exception",
+      "sourceGroup": "evaluation-weights-05",
+      "question": "새벽 입장 제한에 예외가 있습니까?",
+      "evidence": "최신 공고는 긴급 복구에 한해서만 예외를 적용한다.",
+      "supported": {
+        "features": [
+          0.45,
+          1,
+          0
+        ],
+        "text": "긴급 복구에 한해서만 예외를 적용합니다."
+      },
+      "distractor": {
+        "features": [
+          0.93,
+          1,
+          0
+        ],
+        "text": "모든 직원에게 예외를 적용합니다."
+      }
+    }
+  ]
+}

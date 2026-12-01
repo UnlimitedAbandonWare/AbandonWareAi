@@ -1,7 +1,7 @@
 ﻿<#
 NOTE 2026-10-18 (Grok Bot, MODEL-SELFHEAL): CANONICAL headless dispatcher = C:\Users\nninn\grokbot-tools\codex-dispatch\codex_dispatch.ps1
 (model check + auto-fix/retry + [MODEL-*] alerts). This repo copy is the stricter review-receipt variant (used by grokbot-tools\chain\chain.ps1);
-model/exe/effort defaults are aligned (gpt-6.1-sol, bundled codex.exe first, effort high) but it has NO self-heal. Backup: *.bak-selfheal-20261018.
+model/exe/effort defaults are aligned (gpt-6.2-sol, bundled codex.exe first, effort high) but it has NO self-heal. Backup: *.bak-selfheal-20261018.
 #>
 <#
 Grok Bot -> Codex dispatcher (2026-10-11 v2). Grok Bot writes a PASTE_CODEX_*.txt brief and runs:
@@ -20,7 +20,7 @@ v2 additions:
 param(
   [Parameter(Mandatory=$true)][string]$Brief,
   [ValidateSet('medium','high','ultra')][string]$Effort = 'high',   # 2026-10-18 ledger: default high (was medium)
-  [string]$Model = 'gpt-6.1-sol',   # MODEL-SELFHEAL-20261018: same default as canonical dispatcher; never 5.6 silently
+  [string]$Model = 'gpt-6.2-sol',   # MODEL-SELFHEAL-20261018: same default as canonical dispatcher; never 5.6 silently
   [string]$Tag = '',
   [string]$Root = 'C:\AbandonWare\demo-1\demo-1\src',
   [string]$Profile = '',

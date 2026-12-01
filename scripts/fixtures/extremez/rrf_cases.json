@@ -1,0 +1,36 @@
+{
+  "description": "Reciprocal Rank Fusion evaluation candidate sets",
+  "k": 60,
+  "rankedLists": [
+    {
+      "name": "vector_dense",
+      "weight": 1.0,
+      "items": [
+        "doc_spring_rag_01",
+        "doc_langchain4j_rrf_02",
+        "doc_extremez_burst_03",
+        "doc_trace_store_04"
+      ]
+    },
+    {
+      "name": "keyword_bm25",
+      "weight": 0.8,
+      "items": [
+        "doc_extremez_burst_03",
+        "doc_spring_rag_01",
+        "doc_prompt_builder_05",
+        "doc_langchain4j_rrf_02"
+      ]
+    },
+    {
+      "name": "web_grounding_burst",
+      "weight": 1.2,
+      "items": [
+        "doc_langchain4j_rrf_02",
+        "doc_spring_rag_01",
+        "doc_extremez_burst_03",
+        "doc_cancel_shield_06"
+      ]
+    }
+  ]
+}
