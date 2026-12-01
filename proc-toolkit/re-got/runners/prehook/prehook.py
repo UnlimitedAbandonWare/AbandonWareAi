@@ -22,7 +22,7 @@ _SECRET_LINE = re.compile(
 _LINE_END = re.compile(r"(\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029])\Z")
 _BLOCK_END = re.compile(r"(?m)^" + re.escape(END_MARKER) + r"(?:\r?\n|$)")
 _RUNNER_LINES = {
-    "codex": "Runner: codex; model=gpt-6.1-sol; effort=ultra; headless codex exec only.",
+    "codex": "Runner: codex; model=gpt-6.2-sol; effort=ultra; headless codex exec only.",
     "devin": (
         "Runner: devin; model=swe-2-max; accept-edits; use --prompt-file, no -p; "
         "cap=20 live devin roots; cap_full exits 2 without killing anything."

@@ -13,7 +13,7 @@ import tempfile
 import time
 from typing import Sequence
 
-MODEL = "gpt-6.1-sol"
+MODEL = "gpt-6.2-sol"
 EFFORT = "ultra"
 MARKER = "## re-got prehook"
 END_MARKER = "## end re-got prehook"

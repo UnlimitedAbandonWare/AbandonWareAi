@@ -6,12 +6,12 @@ Spec fields and result.json keys follow `_contract/CONTRACT.md`.
 Paths inside the spec resolve relative to its directory; use absolute paths for handoffs.
 Required fields: id, runner="codex", brief OR brief_path, workdir, timeout_s,
 dry_run (boolean), out_dir. cap is accepted (Codex has no Devin cap check).
-Optional model/effort must equal gpt-6.1-sol/ultra; other values are blocked.
+Optional model/effort must equal gpt-6.2-sol/ultra; other values are blocked.
 
 Artifacts in out_dir: result.json, result.md (<=30 lines), brief.txt, final.txt,
 command.json, and last_message.txt if a child produces it.
 The command uses the newest bundled LOCALAPPDATA/OpenAI/Codex/bin/*/codex.exe,
-exec --json -o last_message.txt -m gpt-6.1-sol -c model_reasoning_effort="ultra",
+exec --json -o last_message.txt -m gpt-6.2-sol -c model_reasoning_effort="ultra",
 -C workdir --ephemeral -, with final.txt supplied on stdin.
 dry_run writes the prehooked prompt and command and never starts a child.
 Exit codes: 0 ok/dry_run; 2 child failed/blocked; 3 timeout; 1 internal/input I/O.

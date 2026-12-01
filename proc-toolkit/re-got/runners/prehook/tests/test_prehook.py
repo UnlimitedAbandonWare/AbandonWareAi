@@ -51,7 +51,7 @@ class PrehookTests(unittest.TestCase):
 
     def test_codex_contract(self):
         result, _ = self.apply("Inspect fixture.")
-        self.assertIn("model=gpt-6.1-sol; effort=ultra", result)
+        self.assertIn("model=gpt-6.2-sol; effort=ultra", result)
         self.assertNotIn("model=swe-2-max", result)
         self.assertTrue(result.startswith("## re-got prehook\n"))
 
@@ -60,14 +60,14 @@ class PrehookTests(unittest.TestCase):
         self.assertIn("model=swe-2-max", result)
         self.assertIn("--prompt-file", result)
         self.assertIn("accept-edits", result)
-        self.assertNotIn("model=gpt-6.1-sol", result)
+        self.assertNotIn("model=gpt-6.2-sol", result)
 
     def test_switching_runner_replaces_generated_contract(self):
         first, _ = self.apply("Inspect fixture.", "codex")
         second, _ = self.apply(first, "devin")
         self.assertEqual(second.count("## re-got prehook"), 1)
         self.assertIn("model=swe-2-max", second)
-        self.assertNotIn("model=gpt-6.1-sol", second)
+        self.assertNotIn("model=gpt-6.2-sol", second)
 
     def test_mandatory_safety_and_result_contract(self):
         result, _ = self.apply("Inspect fixture.")

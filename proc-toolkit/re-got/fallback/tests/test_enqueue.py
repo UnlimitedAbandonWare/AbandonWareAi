@@ -1,6 +1,7 @@
 """Synthetic fallback acceptance checks; never inspect or launch live agents."""
 
 import contextlib
+from datetime import datetime, timedelta, timezone
 import importlib.util
 import io
 import json
@@ -28,6 +29,11 @@ class EnqueueTests(unittest.TestCase):
         self.graph = self.root / "graph.json"
         self.queue = self.root / "queue.md"
         self.outbox = self.root / "outbox"
+        self.dispatch = self.root / "dispatch"
+        self.dispatch.mkdir()
+        dispatcher = patch.object(enqueue, "DISPATCH_DIR", self.dispatch, create=True)
+        dispatcher.start()
+        self.addCleanup(dispatcher.stop)
         self.write_json(self.verdict, {
             "verdict": "PROMOTE", "score": 0.9, "primary_class": "crash",
             "reasons": ["Probe implicates a process"],
@@ -93,6 +99,7 @@ class EnqueueTests(unittest.TestCase):
         self.assertTrue(all("상태: QUEUED #50" in line for line in lines))
         for path, line in zip(result["briefs"], lines):
             self.assertIn(path, line)
+            self.assertIn("verify: SOL 6.2 CLI", line)
         self.assertFalse(any(json.loads(Path(p).read_text(encoding="utf-8"))["dry_run"]
                              for p in result["specs"]))
 
@@ -133,7 +140,8 @@ class EnqueueTests(unittest.TestCase):
             self.assertIn("Fixture process absent from snapshot", text)
             self.assertIn("SCOREBOARD.md:4", text)
             self.assertIn("result.json", text)
-            self.assertIn("verify: SOL 6.1 CLI", text)
+            self.assertIn("verify: SOL 6.2 CLI", text)
+            self.assertIn("gpt-6.2-sol", text)
         self.assertEqual([len(part) for part in partitions], [2, 2, 2])
         self.assertEqual(sorted(s["pid"] for part in partitions for s in part), list(range(100, 106)))
 
@@ -145,6 +153,76 @@ class EnqueueTests(unittest.TestCase):
         content = "\n".join(Path(p).read_text(encoding="utf-8") for p in result["briefs"])
         for pid in range(100, 106):
             self.assertIn(f'"pid": {pid}', content)
+
+    def test_canonical_account_and_model_cooldowns_prevent_enqueue(self):
+        deadline = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
+        for scopes, reason in (
+            ({"account": {"cooldownUntilUtc": deadline}}, "account_cooldown_wait"),
+            ({"models": {"swe-2-1-max": {"cooldownUntilUtc": deadline}}}, "model_cooldown_wait"),
+        ):
+            with self.subTest(reason=reason):
+                self.write_json(self.dispatch / "ratelimit-cooldown.json", {"scopeVersion": 1, **scopes})
+                code, result = self.invoke("--assume-no-slot", "--fanout", "3")
+                self.assertEqual((code, result["status"], result["reason"]), (2, "blocked", reason))
+                self.assertEqual(result["available"], 0)
+                self.assertEqual(result["alternate_order"], ["sol", "grok", "mcp_cli"])
+                self.assertFalse(self.queue.exists())
+                self.assertFalse(self.outbox.exists())
+
+    def test_expired_cooldown_holds_until_solo_recovery_is_proven(self):
+        deadline = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        entry = {"cooldownUntilUtc": deadline}
+        cooldown = self.dispatch / "ratelimit-cooldown.json"
+        drain = self.dispatch / "recovery-drain.json"
+        self.write_json(cooldown, {"scopeVersion": 1, "account": entry})
+        self.write_json(drain, {"active": False, "probe": {"generation": "probe-fixture"}})
+        held_code, held = self.invoke("--assume-no-slot")
+        self.assertEqual((held_code, held["reason"]), (2, "free_recovery_wait"))
+        self.assertFalse(self.queue.exists())
+        self.write_json(drain, {"active": False})
+        held_code, held = self.invoke("--assume-no-slot")
+        self.assertEqual((held_code, held["reason"]), (2, "free_recovery_wait"))
+        self.assertFalse(self.queue.exists())
+        entry["recoveredUntilUtc"] = deadline.replace("+00:00", "Z")
+        self.write_json(cooldown, {"scopeVersion": 1, "account": entry})
+        self.write_json(drain, {"ramp": {"stage": 2, "cap": 2}})
+        code, result = self.invoke("--assume-no-slot", "--fanout", "6", "--dry-run", live=1)
+        self.assertEqual((code, result["cap"], result["available"]), (0, 2, 1))
+        self.assertEqual(len(result["briefs"]), 1)
+
+    def test_malformed_canonical_state_holds_without_queue_writes(self):
+        (self.dispatch / "recovery-drain.json").write_text("{broken", encoding="utf-8")
+        code, result = self.invoke("--assume-no-slot")
+        self.assertEqual((code, result["status"], result["reason"]),
+                         (2, "blocked", "dispatch_state_unconfirmed"))
+        self.assertFalse(self.queue.exists())
+        self.assertFalse(self.outbox.exists())
+
+    def test_ramp_snapshot_must_belong_to_current_recovery_epoch(self):
+        self.write_json(self.dispatch / "ratelimit-cooldown.json",
+                        {"scopeVersion": 1, "rateEpoch": "current"})
+        drain = self.dispatch / "recovery-drain.json"
+        self.write_json(drain, {"ramp": {"epoch": "old", "stage": 20, "cap": 20}})
+        code, result = self.invoke("--assume-no-slot")
+        self.assertEqual((code, result["reason"]), (2, "dispatch_state_unconfirmed"))
+        self.assertFalse(self.outbox.exists())
+        self.assertFalse(self.queue.exists())
+
+        self.write_json(drain, {"ramp": {"epoch": "current", "stage": 4, "cap": 2}})
+        code, result = self.invoke("--assume-no-slot", "--dry-run", "--fanout", "5", live=1)
+        self.assertEqual((code, result["cap"], result["available"]), (0, 2, 1))
+        self.assertEqual(len(result["briefs"]), 1)
+
+    def test_permission_verdict_does_not_requeue_work(self):
+        self.write_json(self.verdict, {
+            "verdict": "ABANDON", "primary_class": "permission",
+            "next": {"executor": "human"},
+        })
+        code, result = self.invoke("--assume-no-slot")
+        self.assertEqual((code, result["status"], result["reason"], result["error_class"]),
+                         (2, "blocked", "permission_no_retry", "permission"))
+        self.assertFalse(self.queue.exists())
+        self.assertFalse(self.outbox.exists())
 
     def test_full_or_overfull_capacity_writes_nothing(self):
         for live in (20, 22):
@@ -291,7 +369,7 @@ class EnqueueTests(unittest.TestCase):
         self.assertTrue(enqueue.lint_brief("A short incomplete brief"))
         _, result = self.invoke("--assume-no-slot", "--dry-run")
         text = Path(result["briefs"][0]).read_text(encoding="utf-8")
-        for marker in ("[ANTI-STOP]", "@skill devin-cli-headless-spec", "verify: SOL 6.1 CLI", "result.json"):
+        for marker in ("[ANTI-STOP]", "@skill devin-cli-headless-spec", "verify: SOL 6.2 CLI", "result.json"):
             with self.subTest(marker=marker):
                 self.assertTrue(enqueue.lint_brief(text.replace(marker, "removed")))
 

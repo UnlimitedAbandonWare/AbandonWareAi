@@ -62,11 +62,11 @@ class RunnerTests(unittest.TestCase):
         self.assertIsNone(result["error_class"])
         self.assertIsNone(result["last_message_path"])
         self.assertFalse(marker.exists())
-        self.assertEqual(result["model"], "gpt-6.1-sol")
+        self.assertEqual(result["model"], "gpt-6.2-sol")
         self.assertEqual(result["effort"], "ultra")
         self.assertEqual(result["cmd"][4:], [
             "exec", "--json", "-o", str(self.out / "last_message.txt"),
-            "-m", "gpt-6.1-sol", "-c", 'model_reasoning_effort="ultra"',
+            "-m", "gpt-6.2-sol", "-c", 'model_reasoning_effort="ultra"',
             "-C", str(self.base), "--ephemeral", "-",
         ])
         self.assertEqual(json.loads((self.out / "command.json").read_text()), result["cmd"])
@@ -77,7 +77,7 @@ class RunnerTests(unittest.TestCase):
         self.assertNotIn(self.spec["brief"], result["cmd"])
 
     def test_wrong_model_blocked(self):
-        self.spec["model"] = "another-model"
+        self.spec["model"] = "gpt-6.1-sol"
         with mock.patch.object(runner, "apply_prehook") as prehook:
             self.spec_path.write_text(json.dumps(self.spec), encoding="utf-8")
             result, _ = runner.run(self.spec_path, sys.executable)

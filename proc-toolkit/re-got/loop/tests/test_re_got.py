@@ -174,7 +174,7 @@ class LoopContractTests(unittest.TestCase):
                 out=Path(s['out_dir']); out.mkdir(parents=True,exist_ok=True)
                 (out/'observed-spec.json').write_text(json.dumps(s),encoding='utf-8')
                 result={{'id':s['id'],'runner':'codex','status':{status!r},'exit_code':0,
-                         'model':'gpt-6.1-sol','effort':'ultra','cmd':[],
+                         'model':'gpt-6.2-sol','effort':'ultra','cmd':[],
                          'elapsed_ms':0,'error_class':None,'last_message_path':None}}
                 (out/'result.json').write_text(json.dumps(result),encoding='utf-8')
                 return 0

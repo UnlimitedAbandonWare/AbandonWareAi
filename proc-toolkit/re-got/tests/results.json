@@ -1,7 +1,7 @@
 {
-  "status": "PASS",
-  "started_utc": "2026-11-09T07:52:12.174605+00:00",
-  "artifacts": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb",
+  "status": "FAIL",
+  "started_utc": "2026-11-29T09:17:55.932016+00:00",
+  "artifacts": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab",
   "contract_sha256": "fbad3574d9627b04116d8c73cc9aac6a509bec017aaa1f5925858cb8dbcdb949",
   "suites": [
     {
@@ -18,9 +18,9 @@
       "process": {
         "exit": 0,
         "timed_out": false,
-        "elapsed_ms": 1406
+        "elapsed_ms": 1640
       },
-      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\suite-00",
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\suite-00",
       "status": "PASS"
     },
     {
@@ -37,9 +37,9 @@
       "process": {
         "exit": 0,
         "timed_out": false,
-        "elapsed_ms": 4812
+        "elapsed_ms": 5156
       },
-      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\suite-01",
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\suite-01",
       "status": "PASS"
     },
     {
@@ -56,9 +56,9 @@
       "process": {
         "exit": 0,
         "timed_out": false,
-        "elapsed_ms": 1843
+        "elapsed_ms": 1671
       },
-      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\suite-02",
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\suite-02",
       "status": "PASS"
     },
     {
@@ -80,9 +80,9 @@
       "process": {
         "exit": 0,
         "timed_out": false,
-        "elapsed_ms": 859
+        "elapsed_ms": 781
       },
-      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\suite-03",
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\suite-03",
       "status": "PASS"
     },
     {
@@ -99,9 +99,9 @@
       "process": {
         "exit": 0,
         "timed_out": false,
-        "elapsed_ms": 2969
+        "elapsed_ms": 2577
       },
-      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\suite-04",
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\suite-04",
       "status": "PASS"
     },
     {
@@ -118,9 +118,9 @@
       "process": {
         "exit": 0,
         "timed_out": false,
-        "elapsed_ms": 1311
+        "elapsed_ms": 1047
       },
-      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\suite-05",
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\suite-05",
       "status": "PASS"
     },
     {
@@ -137,9 +137,9 @@
       "process": {
         "exit": 0,
         "timed_out": false,
-        "elapsed_ms": 2000
+        "elapsed_ms": 1843
       },
-      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\suite-06",
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\suite-06",
       "status": "PASS"
     },
     {
@@ -156,9 +156,9 @@
       "process": {
         "exit": 0,
         "timed_out": false,
-        "elapsed_ms": 3360
+        "elapsed_ms": 2608
       },
-      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\suite-07",
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\suite-07",
       "status": "PASS"
     },
     {
@@ -175,9 +175,9 @@
       "process": {
         "exit": 0,
         "timed_out": false,
-        "elapsed_ms": 4437
+        "elapsed_ms": 4266
       },
-      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\suite-08",
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\suite-08",
       "status": "PASS"
     },
     {
@@ -194,9 +194,9 @@
       "process": {
         "exit": 0,
         "timed_out": false,
-        "elapsed_ms": 2360
+        "elapsed_ms": 2687
       },
-      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\suite-09",
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\suite-09",
       "status": "PASS"
     },
     {
@@ -213,9 +213,9 @@
       "process": {
         "exit": 0,
         "timed_out": false,
-        "elapsed_ms": 3125
+        "elapsed_ms": 3453
       },
-      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\suite-10",
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\suite-10",
       "status": "PASS"
     },
     {
@@ -232,9 +232,9 @@
       "process": {
         "exit": 0,
         "timed_out": false,
-        "elapsed_ms": 2530
+        "elapsed_ms": 2421
       },
-      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\suite-11",
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\suite-11",
       "status": "PASS"
     },
     {
@@ -251,28 +251,33 @@
       "process": {
         "exit": 0,
         "timed_out": false,
-        "elapsed_ms": 5703
+        "elapsed_ms": 5468
       },
-      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\suite-12",
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\suite-12",
       "status": "PASS"
     },
     {
       "tests_run": 18,
-      "passed": 18,
+      "passed": 17,
       "failed": 0,
       "failure_events": 0,
-      "skipped": 0,
+      "skipped": 1,
       "expected_failures": 0,
       "failures": [],
-      "skipped_details": [],
+      "skipped_details": [
+        {
+          "test": "test_symlink_files_and_directories_are_not_read (test_fetch.FetchTests.test_symlink_files_and_directories_are_not_read)",
+          "reason": "symlink creation unavailable on this host"
+        }
+      ],
       "all_passed": true,
       "folder": "rag/tests",
       "process": {
         "exit": 0,
         "timed_out": false,
-        "elapsed_ms": 1375
+        "elapsed_ms": 1328
       },
-      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\suite-13",
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\suite-13",
       "status": "PASS"
     },
     {
@@ -289,9 +294,9 @@
       "process": {
         "exit": 0,
         "timed_out": false,
-        "elapsed_ms": 6233
+        "elapsed_ms": 6125
       },
-      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\suite-14",
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\suite-14",
       "status": "PASS"
     },
     {
@@ -308,9 +313,9 @@
       "process": {
         "exit": 0,
         "timed_out": false,
-        "elapsed_ms": 2813
+        "elapsed_ms": 2844
       },
-      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\suite-15",
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\suite-15",
       "status": "PASS"
     },
     {
@@ -327,29 +332,38 @@
       "process": {
         "exit": 0,
         "timed_out": false,
-        "elapsed_ms": 1280
+        "elapsed_ms": 1655
       },
-      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\suite-16",
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\suite-16",
       "status": "PASS"
     },
     {
       "tests_run": 9,
-      "passed": 9,
-      "failed": 0,
-      "failure_events": 0,
+      "passed": 8,
+      "failed": 1,
+      "failure_events": 2,
       "skipped": 0,
       "expected_failures": 0,
-      "failures": [],
+      "failures": [
+        {
+          "test": "test_cli_synopses_are_verbatim_contract_interfaces (test_skills.SkillDraftTests.test_cli_synopses_are_verbatim_contract_interfaces) (skill='re-backtrack-got-sol61')",
+          "traceback": "Traceback (most recent call last):\n  File \"C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\skills\\tests\\test_skills.py\", line 112, in test_cli_synopses_are_verbatim_contract_interfaces\n    self.assertIn(\"`\" + codex_commands[0] + \"`\", self.contract)\nAssertionError: '`exec --json -o <last_message> -m gpt-6.2-sol -c model_reasoning_effort=\"ultra\" -C <workdir> -`' not found in '# re-got CONTRACT (read-only for all lanes; owner: Grok Bot)\\n\\nPurpose: reverse-engineering backtrack skill for demo-1 PC process/port problems.\\nGOT = judge node that DECIDES ONLY. Executors = Codex CLI (SOL 6.1 = gpt-6.1-sol, CLI-fixed), Devin CLI (swe-2-max), Grok CLI/agy optional.\\nRule: \uc8fc\ub825(fan-out) = Devin, \ud655\uc815(confirm) = SOL 6.1 CLI. Stateless per call: spec file in -> result file + exit code out. No chat.\\n\\nPython 3.11 stdlib only (psutil 7.2.2 is installed and MAY be used in --live only). No pip install. No new deps.\\nAll paths below are relative to `src\\\\proc-toolkit\\\\re-got\\\\`. Each lane writes ONLY inside its own folder.\\nNever read .env/.env.shared/.secrets/auth.json, never print secrets. Never kill/suspend/re-prioritize processes.\\nNo live model/API calls in tests (dry-run only). 401/403/429 -> no retry, classify `permission`.\\n\\n## Layout (folder = owning lane)\\n- `_contract/` Grok Bot (read-only). `_contract/fixtures/<case>.overlay.json`\\n- `got/graph/` lane judge-graph: `graph.py` build node graph JSON from probe results.\\n- `got/breakgate/` lane judge-breakgate: `judge.py` verdict + exit code.\\n- `runners/prehook/` lane prehook: `prehook.py` forced preamble injection.\\n- `runners/codex/` lane runner-codex: `run_codex.py` headless codex exec (gpt-6.1-sol fixed).\\n- `runners/devin/` lane runner-devin: `run_devin.py` headless devin CLI.\\n- `rag/` lane rag-fetch: `fetch.py` local BM25 over docs/ledgers/scoreboard.\\n- `breadcrumb/` lane breadcrumb: `compact.py`.\\n- `probes/portscan/`, `probes/deadpid/`, `probes/restartloop/`, `probes/reportstate/`, `probes/logfail/`, `probes/load/`: `probe.py` each, one lane each.\\n- `errnorm/` lane errnorm: `normalize.py` map raw text/exceptions to the 5 classes.\\n- `winners/` lane winners: `select.py` pick proc-toolkit winners from `proc-toolkit/scores/SCOREBOARD.md` (fallback: none -> adapters use own logic).\\n- `fallback/` lane fallback-enqueue: `enqueue.py` external-agent (Devin) fan-out spec + SOL 6.1 verify mark.\\n- `loop/` lane loop: `re_got.py` orchestrator (probes -> graph -> rag -> breadcrumb -> judge -> runner/fallback).\\n- `skills/` lane skills-doc: SKILL.md drafts `re-backtrack-got-sol61/SKILL.md`, `devin-cli-headless-spec/SKILL.md`.\\n- `tests/` lane integration: `run_all.py` (runs every `*/tests/test_*.py` + 5 fixture cases end-to-end).\\n- `confirm/` lane final-confirm: `CONFIRM.md`.\\nEvery lane: put unit tests in `<own folder>/tests/test_*.py` (unittest, stdlib) and a `README.md` (<=40 lines).\\n\\n## Fixtures\\nBase = `proc-toolkit/_shared/fixtures/<case>.json` (read-only, cases: crash, zombie, timeout, permission, schema).\\nOverlay = `_contract/fixtures/<case>.overlay.json` (agent_sessions, logs, load, expected_verdict, attempt).\\nLoad helper semantics: merged = base dict updated with overlay keys (overlay wins; `expected` keys merged).\\nReuse `proc-toolkit/_shared/schema.py` if helpful (read-only import).\\n\\n## Probe CLI (all probes)\\n`python -B probes/<name>/probe.py (--fixture <case.json> [--overlay <overlay.json>] | --live) --out <dir> [--timeout-ms 800]`\\nWrites `<dir>/probe.json`:\\n{\"probe\":\"<name>\",\"ok\":true,\"error_class\":null|\"crash\"|\"zombie\"|\"timeout\"|\"permission\"|\"schema\",\\n \"suspects\":[{\"pid\":int|null,\"port\":int|null,\"name\":str|null,\"score\":0..1,\"reason\":str}],\\n \"evidence\":[str], \"meta\":{\"elapsed_ms\":int,\"source\":\"fixture|live|winner:<tool>/<impl>\"}}\\nExit 0 when handled (errors detected are still exit 0). Exit 1 only if probe itself crashed. Must honor timeout (hang_ms > timeout -> emit timeout, never sleep hang_ms).\\nMalformed input -> error_class \"schema\", never a traceback.\\n--live is read-only (Get-NetTCPConnection / netstat -ano / Win32_Process / psutil) and NOT part of acceptance.\\n\\n## Graph JSON (got/graph)\\n`python -B got/graph/graph.py --probes <dir containing <probe>/probe.json> --out graph.json [--attempt N]`\\n{\"run_id\":str,\"attempt\":int,\"nodes\":[{\"id\":\"probe:<name>\",\"kind\":\"probe\",\"error_class\":...,\"suspects\":[...]},\\n  {\"id\":\"suspect:<pid|port>\",\"kind\":\"suspect\",\"score\":float}],\\n \"edges\":[{\"from\":\"probe:x\",\"to\":\"suspect:y\",\"rel\":\"implicates\"}], \"classes\":[unique error classes]}\\n\\n## Judge / break-gate (got/breakgate) \u2014 decides only, never executes\\n`python -B got/breakgate/judge.py --graph graph.json --out verdict.json [--max-retry 1]`\\nverdict.json: {\"verdict\":\"PASS|RETRY|PROMOTE|ABANDON\",\"score\":0..1,\"reasons\":[str],\"primary_class\":...,\\n \"next\":{\"executor\":\"none|codex-sol61|devin-fanout|human\",\"why\":str}}\\nExit codes: PASS 0, RETRY 2, PROMOTE 3, ABANDON 4, judge internal error 1.\\nPolicy (break-gate): no classes -> PASS; schema -> RETRY if attempt<max_retry else ABANDON;\\ntimeout -> RETRY if attempt<max_retry else PROMOTE; crash or zombie -> PROMOTE (codex-sol61 confirms);\\npermission -> ABANDON with next.executor \"human\" (no retry on 401/403/429/access denied).\\nPriority when several: permission > crash > zombie > timeout > schema.\\nScore = break-gate score: 1.0 PASS; else max suspect score weighted by class severity (crash .9, zombie .8, permission .7, timeout .5, schema .3).\\n\\n## Headless runners (stateless)\\nSpec in: `spec.json` = {\"id\":str,\"runner\":\"codex|devin\",\"brief\":str (text) or \"brief_path\":str,\"workdir\":str,\\n \"timeout_s\":int,\"dry_run\":bool,\"out_dir\":str,\"cap\":20}\\nOut: `<out_dir>/result.json` {\"id\",\"runner\",\"status\":\"ok|fail|timeout|dry_run|cap_full|blocked\",\"exit_code\":int,\\n \"model\":str,\"effort\":str,\"cmd\":[...] (no secrets),\"elapsed_ms\":int,\"error_class\":null|5 classes,\"last_message_path\":str|null}\\n and `<out_dir>/result.md` (<=30 lines). Exit: 0 ok/dry_run, 2 child failed/blocked/cap_full, 3 timeout, 1 internal.\\nPrehook is ALWAYS applied before the child sees the brief (runner calls `runners/prehook/prehook.py` as a module or CLI):\\n`python -B runners/prehook/prehook.py --in brief.txt --out final.txt --runner codex|devin` \u2014 prepends fixed preamble\\n(stateless, no-secrets, no-kill, exit/result contract, no 401/403/429 retry, `[AWX][api-spend]` tag line,\\nreuse text of `var/codex-opt-20261024/dispatch-preamble/PREAMBLE.txt` when present), idempotent (marker `## re-got prehook`).\\nCodex runner: model FIXED `gpt-6.1-sol`, effort `ultra`; reuse `C:\\\\Users\\\\nninn\\\\grokbot-tools\\\\codex-dispatch\\\\codex_dispatch.ps1 -Wait`\\nor bundled codex.exe `exec --json -o <last_message> -m gpt-6.1-sol -c model_reasoning_effort=\"ultra\" -C <workdir> -`. Never another model.\\nDevin runner: `devin.exe --prompt-file <final.txt>` with swe-2-max, accept-edits, no `-p`; before start count live devin.exe roots\\nwith `--prompt-file`; if >= cap -> status cap_full exit 2 (never kill anything). Tests: dry_run only.\\n\\n## RAG (rag/fetch.py)\\n`python -B rag/fetch.py --query \"<text>\" --k 5 [--roots r1;r2] --out rag.json` -> {\"query\",\"hits\":[{\"path\",\"line\",\"snippet\",\"score\"}]}\\nDefault roots: `docs/agents-rules`, `proc-toolkit/scores`, `proc-toolkit/_shared`, `var/re-store`. Stdlib BM25/TF-IDF; if an existing repo\\nretrieval helper is light and stdlib-only, reuse it (check `scripts/` first, read-only). Deny list: .env*, .secrets, auth.json, *.key, *.pem.\\nCap file size 512KB, total files 2000.\\n\\n## Breadcrumb (breadcrumb/compact.py)\\n`python -B breadcrumb/compact.py --run <run_id> --context <file> --budget-chars <int> [--store-root var/re-store] --out <dir>`\\nusage = len(context)/budget. If usage >= 0.80: copy raw to `<store-root>/<run_id>/raw/<n>.txt`, write `<out>/breadcrumb.md`\\n(<=40 lines: goal, decisions, verdicts, open suspects, pointers to raw files) and print JSON {\"compacted\":true,\"usage\":..}.\\nElse {\"compacted\":false}. Default store-root = `src/var/re-store`. Tests must use a temp store-root.\\n\\n## Fallback (fallback/enqueue.py)\\n`python -B fallback/enqueue.py --verdict verdict.json --graph graph.json --run <id> [--fanout N<=20] [--queue <path>] [--cap 20] [--dry-run]`\\nWhen no analyst slot (live devin roots >= cap, or --assume-no-slot): write Devin spec briefs `PASTE_DEVIN_re-got-<run>-<k>_<yyyymmdd>.txt`\\ninto `--outbox` (default `fallback/outbox/`), each with `[ANTI-STOP]`, `Acceptance`, an `@skill devin-cli-headless-spec` line, no secrets,\\nand `verify: SOL 6.1 CLI`. Append `\uc0c1\ud0dc: QUEUED #50` entries to the queue file ONLY without --dry-run. Default queue\\n`data/agent-queue/devin.md`. Never exceed cap, never kill sessions, never overwrite existing files (suffix -2, -3).\\nTests use temp queue/outbox only.\\n\\n## Orchestrator (loop/re_got.py)\\n`python -B loop/re_got.py (--case <name> | --fixture <f> [--overlay <o>] | --live) --run <id> --out <dir> [--attempt N] [--execute]`\\nSteps: run 6 probes -> graph -> rag(query from primary class + suspects) -> breadcrumb check (budget 60000 chars) -> judge ->\\nif PROMOTE: codex runner spec (dry_run unless --execute) ; if no slot / ABANDON human: fallback (dry-run unless --execute).\\nWrites `<out>/run.json` {run_id, verdict, exit, probes:{...}, rag_hits, breadcrumb, next_spec} and `<out>/report.md`. Exit = judge exit.\\nWithout --execute it NEVER launches codex/devin and NEVER writes the real queue.\\n\\n## Expected end-to-end verdicts (attempt 0, max_retry 1)\\ncrash -> PROMOTE(3); zombie -> PROMOTE(3); timeout -> RETRY(2); permission -> ABANDON(4); schema -> RETRY(2).\\n'\n"
+        },
+        {
+          "test": "test_cli_synopses_are_verbatim_contract_interfaces (test_skills.SkillDraftTests.test_cli_synopses_are_verbatim_contract_interfaces) (skill='devin-cli-headless-spec')",
+          "traceback": "Traceback (most recent call last):\n  File \"C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\skills\\tests\\test_skills.py\", line 112, in test_cli_synopses_are_verbatim_contract_interfaces\n    self.assertIn(\"`\" + codex_commands[0] + \"`\", self.contract)\nAssertionError: '`exec --json -o <last_message> -m gpt-6.2-sol -c model_reasoning_effort=\"ultra\" -C <workdir> -`' not found in '# re-got CONTRACT (read-only for all lanes; owner: Grok Bot)\\n\\nPurpose: reverse-engineering backtrack skill for demo-1 PC process/port problems.\\nGOT = judge node that DECIDES ONLY. Executors = Codex CLI (SOL 6.1 = gpt-6.1-sol, CLI-fixed), Devin CLI (swe-2-max), Grok CLI/agy optional.\\nRule: \uc8fc\ub825(fan-out) = Devin, \ud655\uc815(confirm) = SOL 6.1 CLI. Stateless per call: spec file in -> result file + exit code out. No chat.\\n\\nPython 3.11 stdlib only (psutil 7.2.2 is installed and MAY be used in --live only). No pip install. No new deps.\\nAll paths below are relative to `src\\\\proc-toolkit\\\\re-got\\\\`. Each lane writes ONLY inside its own folder.\\nNever read .env/.env.shared/.secrets/auth.json, never print secrets. Never kill/suspend/re-prioritize processes.\\nNo live model/API calls in tests (dry-run only). 401/403/429 -> no retry, classify `permission`.\\n\\n## Layout (folder = owning lane)\\n- `_contract/` Grok Bot (read-only). `_contract/fixtures/<case>.overlay.json`\\n- `got/graph/` lane judge-graph: `graph.py` build node graph JSON from probe results.\\n- `got/breakgate/` lane judge-breakgate: `judge.py` verdict + exit code.\\n- `runners/prehook/` lane prehook: `prehook.py` forced preamble injection.\\n- `runners/codex/` lane runner-codex: `run_codex.py` headless codex exec (gpt-6.1-sol fixed).\\n- `runners/devin/` lane runner-devin: `run_devin.py` headless devin CLI.\\n- `rag/` lane rag-fetch: `fetch.py` local BM25 over docs/ledgers/scoreboard.\\n- `breadcrumb/` lane breadcrumb: `compact.py`.\\n- `probes/portscan/`, `probes/deadpid/`, `probes/restartloop/`, `probes/reportstate/`, `probes/logfail/`, `probes/load/`: `probe.py` each, one lane each.\\n- `errnorm/` lane errnorm: `normalize.py` map raw text/exceptions to the 5 classes.\\n- `winners/` lane winners: `select.py` pick proc-toolkit winners from `proc-toolkit/scores/SCOREBOARD.md` (fallback: none -> adapters use own logic).\\n- `fallback/` lane fallback-enqueue: `enqueue.py` external-agent (Devin) fan-out spec + SOL 6.1 verify mark.\\n- `loop/` lane loop: `re_got.py` orchestrator (probes -> graph -> rag -> breadcrumb -> judge -> runner/fallback).\\n- `skills/` lane skills-doc: SKILL.md drafts `re-backtrack-got-sol61/SKILL.md`, `devin-cli-headless-spec/SKILL.md`.\\n- `tests/` lane integration: `run_all.py` (runs every `*/tests/test_*.py` + 5 fixture cases end-to-end).\\n- `confirm/` lane final-confirm: `CONFIRM.md`.\\nEvery lane: put unit tests in `<own folder>/tests/test_*.py` (unittest, stdlib) and a `README.md` (<=40 lines).\\n\\n## Fixtures\\nBase = `proc-toolkit/_shared/fixtures/<case>.json` (read-only, cases: crash, zombie, timeout, permission, schema).\\nOverlay = `_contract/fixtures/<case>.overlay.json` (agent_sessions, logs, load, expected_verdict, attempt).\\nLoad helper semantics: merged = base dict updated with overlay keys (overlay wins; `expected` keys merged).\\nReuse `proc-toolkit/_shared/schema.py` if helpful (read-only import).\\n\\n## Probe CLI (all probes)\\n`python -B probes/<name>/probe.py (--fixture <case.json> [--overlay <overlay.json>] | --live) --out <dir> [--timeout-ms 800]`\\nWrites `<dir>/probe.json`:\\n{\"probe\":\"<name>\",\"ok\":true,\"error_class\":null|\"crash\"|\"zombie\"|\"timeout\"|\"permission\"|\"schema\",\\n \"suspects\":[{\"pid\":int|null,\"port\":int|null,\"name\":str|null,\"score\":0..1,\"reason\":str}],\\n \"evidence\":[str], \"meta\":{\"elapsed_ms\":int,\"source\":\"fixture|live|winner:<tool>/<impl>\"}}\\nExit 0 when handled (errors detected are still exit 0). Exit 1 only if probe itself crashed. Must honor timeout (hang_ms > timeout -> emit timeout, never sleep hang_ms).\\nMalformed input -> error_class \"schema\", never a traceback.\\n--live is read-only (Get-NetTCPConnection / netstat -ano / Win32_Process / psutil) and NOT part of acceptance.\\n\\n## Graph JSON (got/graph)\\n`python -B got/graph/graph.py --probes <dir containing <probe>/probe.json> --out graph.json [--attempt N]`\\n{\"run_id\":str,\"attempt\":int,\"nodes\":[{\"id\":\"probe:<name>\",\"kind\":\"probe\",\"error_class\":...,\"suspects\":[...]},\\n  {\"id\":\"suspect:<pid|port>\",\"kind\":\"suspect\",\"score\":float}],\\n \"edges\":[{\"from\":\"probe:x\",\"to\":\"suspect:y\",\"rel\":\"implicates\"}], \"classes\":[unique error classes]}\\n\\n## Judge / break-gate (got/breakgate) \u2014 decides only, never executes\\n`python -B got/breakgate/judge.py --graph graph.json --out verdict.json [--max-retry 1]`\\nverdict.json: {\"verdict\":\"PASS|RETRY|PROMOTE|ABANDON\",\"score\":0..1,\"reasons\":[str],\"primary_class\":...,\\n \"next\":{\"executor\":\"none|codex-sol61|devin-fanout|human\",\"why\":str}}\\nExit codes: PASS 0, RETRY 2, PROMOTE 3, ABANDON 4, judge internal error 1.\\nPolicy (break-gate): no classes -> PASS; schema -> RETRY if attempt<max_retry else ABANDON;\\ntimeout -> RETRY if attempt<max_retry else PROMOTE; crash or zombie -> PROMOTE (codex-sol61 confirms);\\npermission -> ABANDON with next.executor \"human\" (no retry on 401/403/429/access denied).\\nPriority when several: permission > crash > zombie > timeout > schema.\\nScore = break-gate score: 1.0 PASS; else max suspect score weighted by class severity (crash .9, zombie .8, permission .7, timeout .5, schema .3).\\n\\n## Headless runners (stateless)\\nSpec in: `spec.json` = {\"id\":str,\"runner\":\"codex|devin\",\"brief\":str (text) or \"brief_path\":str,\"workdir\":str,\\n \"timeout_s\":int,\"dry_run\":bool,\"out_dir\":str,\"cap\":20}\\nOut: `<out_dir>/result.json` {\"id\",\"runner\",\"status\":\"ok|fail|timeout|dry_run|cap_full|blocked\",\"exit_code\":int,\\n \"model\":str,\"effort\":str,\"cmd\":[...] (no secrets),\"elapsed_ms\":int,\"error_class\":null|5 classes,\"last_message_path\":str|null}\\n and `<out_dir>/result.md` (<=30 lines). Exit: 0 ok/dry_run, 2 child failed/blocked/cap_full, 3 timeout, 1 internal.\\nPrehook is ALWAYS applied before the child sees the brief (runner calls `runners/prehook/prehook.py` as a module or CLI):\\n`python -B runners/prehook/prehook.py --in brief.txt --out final.txt --runner codex|devin` \u2014 prepends fixed preamble\\n(stateless, no-secrets, no-kill, exit/result contract, no 401/403/429 retry, `[AWX][api-spend]` tag line,\\nreuse text of `var/codex-opt-20261024/dispatch-preamble/PREAMBLE.txt` when present), idempotent (marker `## re-got prehook`).\\nCodex runner: model FIXED `gpt-6.1-sol`, effort `ultra`; reuse `C:\\\\Users\\\\nninn\\\\grokbot-tools\\\\codex-dispatch\\\\codex_dispatch.ps1 -Wait`\\nor bundled codex.exe `exec --json -o <last_message> -m gpt-6.1-sol -c model_reasoning_effort=\"ultra\" -C <workdir> -`. Never another model.\\nDevin runner: `devin.exe --prompt-file <final.txt>` with swe-2-max, accept-edits, no `-p`; before start count live devin.exe roots\\nwith `--prompt-file`; if >= cap -> status cap_full exit 2 (never kill anything). Tests: dry_run only.\\n\\n## RAG (rag/fetch.py)\\n`python -B rag/fetch.py --query \"<text>\" --k 5 [--roots r1;r2] --out rag.json` -> {\"query\",\"hits\":[{\"path\",\"line\",\"snippet\",\"score\"}]}\\nDefault roots: `docs/agents-rules`, `proc-toolkit/scores`, `proc-toolkit/_shared`, `var/re-store`. Stdlib BM25/TF-IDF; if an existing repo\\nretrieval helper is light and stdlib-only, reuse it (check `scripts/` first, read-only). Deny list: .env*, .secrets, auth.json, *.key, *.pem.\\nCap file size 512KB, total files 2000.\\n\\n## Breadcrumb (breadcrumb/compact.py)\\n`python -B breadcrumb/compact.py --run <run_id> --context <file> --budget-chars <int> [--store-root var/re-store] --out <dir>`\\nusage = len(context)/budget. If usage >= 0.80: copy raw to `<store-root>/<run_id>/raw/<n>.txt`, write `<out>/breadcrumb.md`\\n(<=40 lines: goal, decisions, verdicts, open suspects, pointers to raw files) and print JSON {\"compacted\":true,\"usage\":..}.\\nElse {\"compacted\":false}. Default store-root = `src/var/re-store`. Tests must use a temp store-root.\\n\\n## Fallback (fallback/enqueue.py)\\n`python -B fallback/enqueue.py --verdict verdict.json --graph graph.json --run <id> [--fanout N<=20] [--queue <path>] [--cap 20] [--dry-run]`\\nWhen no analyst slot (live devin roots >= cap, or --assume-no-slot): write Devin spec briefs `PASTE_DEVIN_re-got-<run>-<k>_<yyyymmdd>.txt`\\ninto `--outbox` (default `fallback/outbox/`), each with `[ANTI-STOP]`, `Acceptance`, an `@skill devin-cli-headless-spec` line, no secrets,\\nand `verify: SOL 6.1 CLI`. Append `\uc0c1\ud0dc: QUEUED #50` entries to the queue file ONLY without --dry-run. Default queue\\n`data/agent-queue/devin.md`. Never exceed cap, never kill sessions, never overwrite existing files (suffix -2, -3).\\nTests use temp queue/outbox only.\\n\\n## Orchestrator (loop/re_got.py)\\n`python -B loop/re_got.py (--case <name> | --fixture <f> [--overlay <o>] | --live) --run <id> --out <dir> [--attempt N] [--execute]`\\nSteps: run 6 probes -> graph -> rag(query from primary class + suspects) -> breadcrumb check (budget 60000 chars) -> judge ->\\nif PROMOTE: codex runner spec (dry_run unless --execute) ; if no slot / ABANDON human: fallback (dry-run unless --execute).\\nWrites `<out>/run.json` {run_id, verdict, exit, probes:{...}, rag_hits, breadcrumb, next_spec} and `<out>/report.md`. Exit = judge exit.\\nWithout --execute it NEVER launches codex/devin and NEVER writes the real queue.\\n\\n## Expected end-to-end verdicts (attempt 0, max_retry 1)\\ncrash -> PROMOTE(3); zombie -> PROMOTE(3); timeout -> RETRY(2); permission -> ABANDON(4); schema -> RETRY(2).\\n'\n"
+        }
+      ],
       "skipped_details": [],
-      "all_passed": true,
+      "all_passed": false,
       "folder": "skills/tests",
       "process": {
-        "exit": 0,
+        "exit": 1,
         "timed_out": false,
-        "elapsed_ms": 140
+        "elapsed_ms": 219
       },
-      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\suite-17",
-      "status": "PASS"
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\suite-17",
+      "status": "FAIL"
     },
     {
       "tests_run": 14,
@@ -365,9 +379,9 @@
       "process": {
         "exit": 0,
         "timed_out": false,
-        "elapsed_ms": 4329
+        "elapsed_ms": 6078
       },
-      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\suite-18",
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\suite-18",
       "status": "PASS"
     },
     {
@@ -384,9 +398,9 @@
       "process": {
         "exit": 0,
         "timed_out": false,
-        "elapsed_ms": 7390
+        "elapsed_ms": 7157
       },
-      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\suite-19",
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\suite-19",
       "status": "PASS"
     }
   ],
@@ -411,12 +425,12 @@
         "--run",
         "integration-crash",
         "--out",
-        "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\case-crash\\out",
+        "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\case-crash\\out",
         "--attempt",
         "0"
       ],
-      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\case-crash",
-      "elapsed_ms": 484
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\case-crash",
+      "elapsed_ms": 514
     },
     {
       "case": "zombie",
@@ -438,12 +452,12 @@
         "--run",
         "integration-zombie",
         "--out",
-        "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\case-zombie\\out",
+        "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\case-zombie\\out",
         "--attempt",
         "0"
       ],
-      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\case-zombie",
-      "elapsed_ms": 485
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\case-zombie",
+      "elapsed_ms": 547
     },
     {
       "case": "timeout",
@@ -465,12 +479,12 @@
         "--run",
         "integration-timeout",
         "--out",
-        "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\case-timeout\\out",
+        "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\case-timeout\\out",
         "--attempt",
         "0"
       ],
-      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\case-timeout",
-      "elapsed_ms": 468
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\case-timeout",
+      "elapsed_ms": 515
     },
     {
       "case": "permission",
@@ -492,12 +506,12 @@
         "--run",
         "integration-permission",
         "--out",
-        "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\case-permission\\out",
+        "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\case-permission\\out",
         "--attempt",
         "0"
       ],
-      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\case-permission",
-      "elapsed_ms": 500
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\case-permission",
+      "elapsed_ms": 578
     },
     {
       "case": "schema",
@@ -519,21 +533,34 @@
         "--run",
         "integration-schema",
         "--out",
-        "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\case-schema\\out",
+        "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\case-schema\\out",
         "--attempt",
         "0"
       ],
-      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-_zn932nb\\case-schema",
-      "elapsed_ms": 452
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-4mpch_ab\\case-schema",
+      "elapsed_ms": 516
     }
   ],
-  "fixes": [],
+  "fixes": [
+    {
+      "file_line": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\skills\\tests\\test_skills.py:112",
+      "test": "test_cli_synopses_are_verbatim_contract_interfaces (test_skills.SkillDraftTests.test_cli_synopses_are_verbatim_contract_interfaces) (skill='re-backtrack-got-sol61')",
+      "cause": "AssertionError: '`exec --json -o <last_message> -m gpt-6.2-sol -c model_reasoning_effort=\"ultra\" -C <workdir> -`' not found in '# re-got CONTRACT (read-only for all lanes; owner: Grok Bot)\\n\\nPurpose: reverse-engineering backtrack skill for demo-1 PC process/port problems.\\nGOT = judge node that DECIDES ONLY. Executors = Codex CLI (SOL 6.1 = gpt-6.1-sol, CLI-fixed), Devin CLI (swe-2-max), Grok CLI/agy optional.\\nRule: \uc8fc\ub825(fan-out) = Devin, \ud655\uc815(confirm) = SOL 6.1 CLI. Stateless per call: spec file in -> result file + exit code out. No chat.\\n\\nPython 3.11 stdlib only (psutil 7.2.2 is installed and MAY be used in --live only). No pip install. No new deps.\\nAll paths below are relative to `src\\\\proc-toolkit\\\\re-got\\\\`. Each lane writes ONLY inside its own folder.\\nNever read .env/.env.shared/.secrets/auth.json, never print secrets. Never kill/suspend/re-prioritize processes.\\nNo live model/API calls in tests (dry-run only). 401/403/429 -> no retry, classify `permission`.\\n\\n## Layout (folder = owning lane)\\n- `_contract/` Grok Bot (read-only). `_contract/fixtures/<case>.overlay.json`\\n- `got/graph/` lane judge-graph: `graph.py` build node graph JSON from probe results.\\n- `got/breakgate/` lane judge-breakgate: `judge.py` verdict + exit code.\\n- `runners/prehook/` lane prehook: `prehook.py` forced preamble injection.\\n- `runners/codex/` lane runner-codex: `run_codex.py` headless codex exec (gpt-6.1-sol fixed).\\n- `runners/devin/` lane runner-devin: `run_devin.py` headless devin CLI.\\n- `rag/` lane rag-fetch: `fetch.py` local BM25 over docs/ledgers/scoreboard.\\n- `breadcrumb/` lane breadcrumb: `compact.py`.\\n- `probes/portscan/`, `probes/deadpid/`, `probes/restartloop/`, `probes/reportstate/`, `probes/logfail/`, `probes/load/`: `probe.py` each, one lane each.\\n- `errnorm/` lane errnorm: `normalize.py` map raw text/exceptions to the 5 classes.\\n- `winners/` lane winners: `select.py` pick proc-toolkit winners from `proc-toolkit/scores/SCOREBOARD.md` (fallback: none -> adapters use own logic).\\n- `fallback/` lane fallback-enqueue: `enqueue.py` external-agent (Devin) fan-out spec + SOL 6.1 verify mark.\\n- `loop/` lane loop: `re_got.py` orchestrator (probes -> graph -> rag -> breadcrumb -> judge -> runner/fallback).\\n- `skills/` lane skills-doc: SKILL.md drafts `re-backtrack-got-sol61/SKILL.md`, `devin-cli-headless-spec/SKILL.md`.\\n- `tests/` lane integration: `run_all.py` (runs every `*/tests/test_*.py` + 5 fixture cases end-to-end).\\n- `confirm/` lane final-confirm: `CONFIRM.md`.\\nEvery lane: put unit tests in `<own folder>/tests/test_*.py` (unittest, stdlib) and a `README.md` (<=40 lines).\\n\\n## Fixtures\\nBase = `proc-toolkit/_shared/fixtures/<case>.json` (read-only, cases: crash, zombie, timeout, permission, schema).\\nOverlay = `_contract/fixtures/<case>.overlay.json` (agent_sessions, logs, load, expected_verdict, attempt).\\nLoad helper semantics: merged = base dict updated with overlay keys (overlay wins; `expected` keys merged).\\nReuse `proc-toolkit/_shared/schema.py` if helpful (read-only import).\\n\\n## Probe CLI (all probes)\\n`python -B probes/<name>/probe.py (--fixture <case.json> [--overlay <overlay.json>] | --live) --out <dir> [--timeout-ms 800]`\\nWrites `<dir>/probe.json`:\\n{\"probe\":\"<name>\",\"ok\":true,\"error_class\":null|\"crash\"|\"zombie\"|\"timeout\"|\"permission\"|\"schema\",\\n \"suspects\":[{\"pid\":int|null,\"port\":int|null,\"name\":str|null,\"score\":0..1,\"reason\":str}],\\n \"evidence\":[str], \"meta\":{\"elapsed_ms\":int,\"source\":\"fixture|live|winner:<tool>/<impl>\"}}\\nExit 0 when handled (errors detected are still exit 0). Exit 1 only if probe itself crashed. Must honor timeout (hang_ms > timeout -> emit timeout, never sleep hang_ms).\\nMalformed input -> error_class \"schema\", never a traceback.\\n--live is read-only (Get-NetTCPConnection / netstat -ano / Win32_Process / psutil) and NOT part of acceptance.\\n\\n## Graph JSON (got/graph)\\n`python -B got/graph/graph.py --probes <dir containing <probe>/probe.json> --out graph.json [--attempt N]`\\n{\"run_id\":str,\"attempt\":int,\"nodes\":[{\"id\":\"probe:<name>\",\"kind\":\"probe\",\"error_class\":...,\"suspects\":[...]},\\n  {\"id\":\"suspect:<pid|port>\",\"kind\":\"suspect\",\"score\":float}],\\n \"edges\":[{\"from\":\"probe:x\",\"to\":\"suspect:y\",\"rel\":\"implicates\"}], \"classes\":[unique error classes]}\\n\\n## Judge / break-gate (got/breakgate) \u2014 decides only, never executes\\n`python -B got/breakgate/judge.py --graph graph.json --out verdict.json [--max-retry 1]`\\nverdict.json: {\"verdict\":\"PASS|RETRY|PROMOTE|ABANDON\",\"score\":0..1,\"reasons\":[str],\"primary_class\":...,\\n \"next\":{\"executor\":\"none|codex-sol61|devin-fanout|human\",\"why\":str}}\\nExit codes: PASS 0, RETRY 2, PROMOTE 3, ABANDON 4, judge internal error 1.\\nPolicy (break-gate): no classes -> PASS; schema -> RETRY if attempt<max_retry else ABANDON;\\ntimeout -> RETRY if attempt<max_retry else PROMOTE; crash or zombie -> PROMOTE (codex-sol61 confirms);\\npermission -> ABANDON with next.executor \"human\" (no retry on 401/403/429/access denied).\\nPriority when several: permission > crash > zombie > timeout > schema.\\nScore = break-gate score: 1.0 PASS; else max suspect score weighted by class severity (crash .9, zombie .8, permission .7, timeout .5, schema .3).\\n\\n## Headless runners (stateless)\\nSpec in: `spec.json` = {\"id\":str,\"runner\":\"codex|devin\",\"brief\":str (text) or \"brief_path\":str,\"workdir\":str,\\n \"timeout_s\":int,\"dry_run\":bool,\"out_dir\":str,\"cap\":20}\\nOut: `<out_dir>/result.json` {\"id\",\"runner\",\"status\":\"ok|fail|timeout|dry_run|cap_full|blocked\",\"exit_code\":int,\\n \"model\":str,\"effort\":str,\"cmd\":[...] (no secrets),\"elapsed_ms\":int,\"error_class\":null|5 classes,\"last_message_path\":str|null}\\n and `<out_dir>/result.md` (<=30 lines). Exit: 0 ok/dry_run, 2 child failed/blocked/cap_full, 3 timeout, 1 internal.\\nPrehook is ALWAYS applied before the child sees the brief (runner calls `runners/prehook/prehook.py` as a module or CLI):\\n`python -B runners/prehook/prehook.py --in brief.txt --out final.txt --runner codex|devin` \u2014 prepends fixed preamble\\n(stateless, no-secrets, no-kill, exit/result contract, no 401/403/429 retry, `[AWX][api-spend]` tag line,\\nreuse text of `var/codex-opt-20261024/dispatch-preamble/PREAMBLE.txt` when present), idempotent (marker `## re-got prehook`).\\nCodex runner: model FIXED `gpt-6.1-sol`, effort `ultra`; reuse `C:\\\\Users\\\\nninn\\\\grokbot-tools\\\\codex-dispatch\\\\codex_dispatch.ps1 -Wait`\\nor bundled codex.exe `exec --json -o <last_message> -m gpt-6.1-sol -c model_reasoning_effort=\"ultra\" -C <workdir> -`. Never another model.\\nDevin runner: `devin.exe --prompt-file <final.txt>` with swe-2-max, accept-edits, no `-p`; before start count live devin.exe roots\\nwith `--prompt-file`; if >= cap -> status cap_full exit 2 (never kill anything). Tests: dry_run only.\\n\\n## RAG (rag/fetch.py)\\n`python -B rag/fetch.py --query \"<text>\" --k 5 [--roots r1;r2] --out rag.json` -> {\"query\",\"hits\":[{\"path\",\"line\",\"snippet\",\"score\"}]}\\nDefault roots: `docs/agents-rules`, `proc-toolkit/scores`, `proc-toolkit/_shared`, `var/re-store`. Stdlib BM25/TF-IDF; if an existing repo\\nretrieval helper is light and stdlib-only, reuse it (check `scripts/` first, read-only). Deny list: .env*, .secrets, auth.json, *.key, *.pem.\\nCap file size 512KB, total files 2000.\\n\\n## Breadcrumb (breadcrumb/compact.py)\\n`python -B breadcrumb/compact.py --run <run_id> --context <file> --budget-chars <int> [--store-root var/re-store] --out <dir>`\\nusage = len(context)/budget. If usage >= 0.80: copy raw to `<store-root>/<run_id>/raw/<n>.txt`, write `<out>/breadcrumb.md`\\n(<=40 lines: goal, decisions, verdicts, open suspects, pointers to raw files) and print JSON {\"compacted\":true,\"usage\":..}.\\nElse {\"compacted\":false}. Default store-root = `src/var/re-store`. Tests must use a temp store-root.\\n\\n## Fallback (fallback/enqueue.py)\\n`python -B fallback/enqueue.py --verdict verdict.json --graph graph.json --run <id> [--fanout N<=20] [--queue <path>] [--cap 20] [--dry-run]`\\nWhen no analyst slot (live devin roots >= cap, or --assume-no-slot): write Devin spec briefs `PASTE_DEVIN_re-got-<run>-<k>_<yyyymmdd>.txt`\\ninto `--outbox` (default `fallback/outbox/`), each with `[ANTI-STOP]`, `Acceptance`, an `@skill devin-cli-headless-spec` line, no secrets,\\nand `verify: SOL 6.1 CLI`. Append `\uc0c1\ud0dc: QUEUED #50` entries to the queue file ONLY without --dry-run. Default queue\\n`data/agent-queue/devin.md`. Never exceed cap, never kill sessions, never overwrite existing files (suffix -2, -3).\\nTests use temp queue/outbox only.\\n\\n## Orchestrator (loop/re_got.py)\\n`python -B loop/re_got.py (--case <name> | --fixture <f> [--overlay <o>] | --live) --run <id> --out <dir> [--attempt N] [--execute]`\\nSteps: run 6 probes -> graph -> rag(query from primary class + suspects) -> breadcrumb check (budget 60000 chars) -> judge ->\\nif PROMOTE: codex runner spec (dry_run unless --execute) ; if no slot / ABANDON human: fallback (dry-run unless --execute).\\nWrites `<out>/run.json` {run_id, verdict, exit, probes:{...}, rag_hits, breadcrumb, next_spec} and `<out>/report.md`. Exit = judge exit.\\nWithout --execute it NEVER launches codex/devin and NEVER writes the real queue.\\n\\n## Expected end-to-end verdicts (attempt 0, max_retry 1)\\ncrash -> PROMOTE(3); zombie -> PROMOTE(3); timeout -> RETRY(2); permission -> ABANDON(4); schema -> RETRY(2).\\n'",
+      "proposed_patch": "Repair the indicated owner's implementation to satisfy this assertion and its CONTRACT clause; retain the failing assertion as the regression check."
+    },
+    {
+      "file_line": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\skills\\tests\\test_skills.py:112",
+      "test": "test_cli_synopses_are_verbatim_contract_interfaces (test_skills.SkillDraftTests.test_cli_synopses_are_verbatim_contract_interfaces) (skill='devin-cli-headless-spec')",
+      "cause": "AssertionError: '`exec --json -o <last_message> -m gpt-6.2-sol -c model_reasoning_effort=\"ultra\" -C <workdir> -`' not found in '# re-got CONTRACT (read-only for all lanes; owner: Grok Bot)\\n\\nPurpose: reverse-engineering backtrack skill for demo-1 PC process/port problems.\\nGOT = judge node that DECIDES ONLY. Executors = Codex CLI (SOL 6.1 = gpt-6.1-sol, CLI-fixed), Devin CLI (swe-2-max), Grok CLI/agy optional.\\nRule: \uc8fc\ub825(fan-out) = Devin, \ud655\uc815(confirm) = SOL 6.1 CLI. Stateless per call: spec file in -> result file + exit code out. No chat.\\n\\nPython 3.11 stdlib only (psutil 7.2.2 is installed and MAY be used in --live only). No pip install. No new deps.\\nAll paths below are relative to `src\\\\proc-toolkit\\\\re-got\\\\`. Each lane writes ONLY inside its own folder.\\nNever read .env/.env.shared/.secrets/auth.json, never print secrets. Never kill/suspend/re-prioritize processes.\\nNo live model/API calls in tests (dry-run only). 401/403/429 -> no retry, classify `permission`.\\n\\n## Layout (folder = owning lane)\\n- `_contract/` Grok Bot (read-only). `_contract/fixtures/<case>.overlay.json`\\n- `got/graph/` lane judge-graph: `graph.py` build node graph JSON from probe results.\\n- `got/breakgate/` lane judge-breakgate: `judge.py` verdict + exit code.\\n- `runners/prehook/` lane prehook: `prehook.py` forced preamble injection.\\n- `runners/codex/` lane runner-codex: `run_codex.py` headless codex exec (gpt-6.1-sol fixed).\\n- `runners/devin/` lane runner-devin: `run_devin.py` headless devin CLI.\\n- `rag/` lane rag-fetch: `fetch.py` local BM25 over docs/ledgers/scoreboard.\\n- `breadcrumb/` lane breadcrumb: `compact.py`.\\n- `probes/portscan/`, `probes/deadpid/`, `probes/restartloop/`, `probes/reportstate/`, `probes/logfail/`, `probes/load/`: `probe.py` each, one lane each.\\n- `errnorm/` lane errnorm: `normalize.py` map raw text/exceptions to the 5 classes.\\n- `winners/` lane winners: `select.py` pick proc-toolkit winners from `proc-toolkit/scores/SCOREBOARD.md` (fallback: none -> adapters use own logic).\\n- `fallback/` lane fallback-enqueue: `enqueue.py` external-agent (Devin) fan-out spec + SOL 6.1 verify mark.\\n- `loop/` lane loop: `re_got.py` orchestrator (probes -> graph -> rag -> breadcrumb -> judge -> runner/fallback).\\n- `skills/` lane skills-doc: SKILL.md drafts `re-backtrack-got-sol61/SKILL.md`, `devin-cli-headless-spec/SKILL.md`.\\n- `tests/` lane integration: `run_all.py` (runs every `*/tests/test_*.py` + 5 fixture cases end-to-end).\\n- `confirm/` lane final-confirm: `CONFIRM.md`.\\nEvery lane: put unit tests in `<own folder>/tests/test_*.py` (unittest, stdlib) and a `README.md` (<=40 lines).\\n\\n## Fixtures\\nBase = `proc-toolkit/_shared/fixtures/<case>.json` (read-only, cases: crash, zombie, timeout, permission, schema).\\nOverlay = `_contract/fixtures/<case>.overlay.json` (agent_sessions, logs, load, expected_verdict, attempt).\\nLoad helper semantics: merged = base dict updated with overlay keys (overlay wins; `expected` keys merged).\\nReuse `proc-toolkit/_shared/schema.py` if helpful (read-only import).\\n\\n## Probe CLI (all probes)\\n`python -B probes/<name>/probe.py (--fixture <case.json> [--overlay <overlay.json>] | --live) --out <dir> [--timeout-ms 800]`\\nWrites `<dir>/probe.json`:\\n{\"probe\":\"<name>\",\"ok\":true,\"error_class\":null|\"crash\"|\"zombie\"|\"timeout\"|\"permission\"|\"schema\",\\n \"suspects\":[{\"pid\":int|null,\"port\":int|null,\"name\":str|null,\"score\":0..1,\"reason\":str}],\\n \"evidence\":[str], \"meta\":{\"elapsed_ms\":int,\"source\":\"fixture|live|winner:<tool>/<impl>\"}}\\nExit 0 when handled (errors detected are still exit 0). Exit 1 only if probe itself crashed. Must honor timeout (hang_ms > timeout -> emit timeout, never sleep hang_ms).\\nMalformed input -> error_class \"schema\", never a traceback.\\n--live is read-only (Get-NetTCPConnection / netstat -ano / Win32_Process / psutil) and NOT part of acceptance.\\n\\n## Graph JSON (got/graph)\\n`python -B got/graph/graph.py --probes <dir containing <probe>/probe.json> --out graph.json [--attempt N]`\\n{\"run_id\":str,\"attempt\":int,\"nodes\":[{\"id\":\"probe:<name>\",\"kind\":\"probe\",\"error_class\":...,\"suspects\":[...]},\\n  {\"id\":\"suspect:<pid|port>\",\"kind\":\"suspect\",\"score\":float}],\\n \"edges\":[{\"from\":\"probe:x\",\"to\":\"suspect:y\",\"rel\":\"implicates\"}], \"classes\":[unique error classes]}\\n\\n## Judge / break-gate (got/breakgate) \u2014 decides only, never executes\\n`python -B got/breakgate/judge.py --graph graph.json --out verdict.json [--max-retry 1]`\\nverdict.json: {\"verdict\":\"PASS|RETRY|PROMOTE|ABANDON\",\"score\":0..1,\"reasons\":[str],\"primary_class\":...,\\n \"next\":{\"executor\":\"none|codex-sol61|devin-fanout|human\",\"why\":str}}\\nExit codes: PASS 0, RETRY 2, PROMOTE 3, ABANDON 4, judge internal error 1.\\nPolicy (break-gate): no classes -> PASS; schema -> RETRY if attempt<max_retry else ABANDON;\\ntimeout -> RETRY if attempt<max_retry else PROMOTE; crash or zombie -> PROMOTE (codex-sol61 confirms);\\npermission -> ABANDON with next.executor \"human\" (no retry on 401/403/429/access denied).\\nPriority when several: permission > crash > zombie > timeout > schema.\\nScore = break-gate score: 1.0 PASS; else max suspect score weighted by class severity (crash .9, zombie .8, permission .7, timeout .5, schema .3).\\n\\n## Headless runners (stateless)\\nSpec in: `spec.json` = {\"id\":str,\"runner\":\"codex|devin\",\"brief\":str (text) or \"brief_path\":str,\"workdir\":str,\\n \"timeout_s\":int,\"dry_run\":bool,\"out_dir\":str,\"cap\":20}\\nOut: `<out_dir>/result.json` {\"id\",\"runner\",\"status\":\"ok|fail|timeout|dry_run|cap_full|blocked\",\"exit_code\":int,\\n \"model\":str,\"effort\":str,\"cmd\":[...] (no secrets),\"elapsed_ms\":int,\"error_class\":null|5 classes,\"last_message_path\":str|null}\\n and `<out_dir>/result.md` (<=30 lines). Exit: 0 ok/dry_run, 2 child failed/blocked/cap_full, 3 timeout, 1 internal.\\nPrehook is ALWAYS applied before the child sees the brief (runner calls `runners/prehook/prehook.py` as a module or CLI):\\n`python -B runners/prehook/prehook.py --in brief.txt --out final.txt --runner codex|devin` \u2014 prepends fixed preamble\\n(stateless, no-secrets, no-kill, exit/result contract, no 401/403/429 retry, `[AWX][api-spend]` tag line,\\nreuse text of `var/codex-opt-20261024/dispatch-preamble/PREAMBLE.txt` when present), idempotent (marker `## re-got prehook`).\\nCodex runner: model FIXED `gpt-6.1-sol`, effort `ultra`; reuse `C:\\\\Users\\\\nninn\\\\grokbot-tools\\\\codex-dispatch\\\\codex_dispatch.ps1 -Wait`\\nor bundled codex.exe `exec --json -o <last_message> -m gpt-6.1-sol -c model_reasoning_effort=\"ultra\" -C <workdir> -`. Never another model.\\nDevin runner: `devin.exe --prompt-file <final.txt>` with swe-2-max, accept-edits, no `-p`; before start count live devin.exe roots\\nwith `--prompt-file`; if >= cap -> status cap_full exit 2 (never kill anything). Tests: dry_run only.\\n\\n## RAG (rag/fetch.py)\\n`python -B rag/fetch.py --query \"<text>\" --k 5 [--roots r1;r2] --out rag.json` -> {\"query\",\"hits\":[{\"path\",\"line\",\"snippet\",\"score\"}]}\\nDefault roots: `docs/agents-rules`, `proc-toolkit/scores`, `proc-toolkit/_shared`, `var/re-store`. Stdlib BM25/TF-IDF; if an existing repo\\nretrieval helper is light and stdlib-only, reuse it (check `scripts/` first, read-only). Deny list: .env*, .secrets, auth.json, *.key, *.pem.\\nCap file size 512KB, total files 2000.\\n\\n## Breadcrumb (breadcrumb/compact.py)\\n`python -B breadcrumb/compact.py --run <run_id> --context <file> --budget-chars <int> [--store-root var/re-store] --out <dir>`\\nusage = len(context)/budget. If usage >= 0.80: copy raw to `<store-root>/<run_id>/raw/<n>.txt`, write `<out>/breadcrumb.md`\\n(<=40 lines: goal, decisions, verdicts, open suspects, pointers to raw files) and print JSON {\"compacted\":true,\"usage\":..}.\\nElse {\"compacted\":false}. Default store-root = `src/var/re-store`. Tests must use a temp store-root.\\n\\n## Fallback (fallback/enqueue.py)\\n`python -B fallback/enqueue.py --verdict verdict.json --graph graph.json --run <id> [--fanout N<=20] [--queue <path>] [--cap 20] [--dry-run]`\\nWhen no analyst slot (live devin roots >= cap, or --assume-no-slot): write Devin spec briefs `PASTE_DEVIN_re-got-<run>-<k>_<yyyymmdd>.txt`\\ninto `--outbox` (default `fallback/outbox/`), each with `[ANTI-STOP]`, `Acceptance`, an `@skill devin-cli-headless-spec` line, no secrets,\\nand `verify: SOL 6.1 CLI`. Append `\uc0c1\ud0dc: QUEUED #50` entries to the queue file ONLY without --dry-run. Default queue\\n`data/agent-queue/devin.md`. Never exceed cap, never kill sessions, never overwrite existing files (suffix -2, -3).\\nTests use temp queue/outbox only.\\n\\n## Orchestrator (loop/re_got.py)\\n`python -B loop/re_got.py (--case <name> | --fixture <f> [--overlay <o>] | --live) --run <id> --out <dir> [--attempt N] [--execute]`\\nSteps: run 6 probes -> graph -> rag(query from primary class + suspects) -> breadcrumb check (budget 60000 chars) -> judge ->\\nif PROMOTE: codex runner spec (dry_run unless --execute) ; if no slot / ABANDON human: fallback (dry-run unless --execute).\\nWrites `<out>/run.json` {run_id, verdict, exit, probes:{...}, rag_hits, breadcrumb, next_spec} and `<out>/report.md`. Exit = judge exit.\\nWithout --execute it NEVER launches codex/devin and NEVER writes the real queue.\\n\\n## Expected end-to-end verdicts (attempt 0, max_retry 1)\\ncrash -> PROMOTE(3); zombie -> PROMOTE(3); timeout -> RETRY(2); permission -> ABANDON(4); schema -> RETRY(2).\\n'",
+      "proposed_patch": "Repair the indicated owner's implementation to satisfy this assertion and its CONTRACT clause; retain the failing assertion as the regression check."
+    }
+  ],
   "contract_errors": [],
   "totals": {
     "tests_run": 467,
-    "passed": 466,
-    "failed": 0,
-    "skipped": 1,
+    "passed": 464,
+    "failed": 1,
+    "skipped": 2,
     "expected_failures": 0,
     "cases_passed": 5
   }

@@ -1,13 +1,13 @@
 ---
 name: re-backtrack-got-sol61
-description: "Backtrack process and port failures through the re-got decision graph; fan out with Devin and confirm with CLI-fixed SOL 6.1."
+description: "Backtrack process and port failures through the re-got decision graph; fan out with Devin and confirm with CLI-fixed SOL 6.2."
 ---
-# Backtrack with GOT and SOL 6.1
+# Backtrack with GOT and SOL 6.2
 
 Read `_contract/CONTRACT.md` as the interface SSOT. Resolve source paths below relative to `proc-toolkit/re-got`.
 Treat command lines below as CONTRACT synopses: choose one parenthesized alternative and omit unused bracketed options.
 Keep each call stateless: spec file in, result files and exit code out. Do not open a chat or reuse conversational state.
-Keep GOT as a judge that DECIDES ONLY; assign execution to runners. Use Devin fan-out as 주력 and SOL 6.1 CLI as 확정.
+Keep GOT as a judge that DECIDES ONLY; assign execution to runners. Use Devin fan-out as 주력 and SOL 6.2 CLI as 확정.
 Restrict writes to assigned, file-disjoint ownership. Allow at most 20 concurrent sessions; never reclaim a slot by killing a process.
 Never read .env/.env.shared/.secrets/auth.json or print secrets. Never kill, suspend, or re-prioritize processes. Install no dependencies.
 Use fixtures and dry-run only for verification; make no live model or paid API calls.
@@ -36,13 +36,13 @@ Use fixtures and dry-run only for verification; make no live model or paid API c
    Retry schema/timeout only while attempt < max_retry; otherwise ABANDON schema and PROMOTE timeout.
    PROMOTE crash/zombie for codex-sol61 confirmation; ABANDON permission with next.executor human. Never retry 401/403/429/access denied.
    Preserve score 1.0 for PASS; otherwise weight max suspect score by crash .9, zombie .8, permission .7, timeout .5, schema .3.
-6. Confirm through `runners/codex/run_codex.py`, fixed to gpt-6.1-sol and effort ultra; never substitute another model.
+6. Confirm through `runners/codex/run_codex.py`, fixed to gpt-6.2-sol and effort ultra; never substitute another model.
    Require the runner's forced `runners/prehook/prehook.py` injection before any child sees a brief.
-   Use the existing dispatcher with -Wait or bundled codex.exe with `exec --json -o <last_message> -m gpt-6.1-sol -c model_reasoning_effort="ultra" -C <workdir> -`.
+   Use the existing dispatcher with -Wait or bundled codex.exe with `exec --json -o <last_message> -m gpt-6.2-sol -c model_reasoning_effort="ultra" -C <workdir> -`.
    Keep Devin execution in `runners/devin/run_devin.py`; hand off spec files without inventing runner CLI flags absent from CONTRACT.
 7. When no analyst slot remains, stage an external-agent fallback with `python -B fallback/enqueue.py --verdict verdict.json --graph graph.json --run <id> [--fanout N<=20] [--queue <path>] [--cap 20] [--dry-run]`.
    Use --assume-no-slot for a synthetic no-slot check and temporary --queue/--outbox destinations in tests; include --dry-run.
-   Require [ANTI-STOP], Acceptance, @skill devin-cli-headless-spec, and verify: SOL 6.1 CLI in every staged brief.
+   Require [ANTI-STOP], Acceptance, @skill devin-cli-headless-spec, and verify: SOL 6.2 CLI in every staged brief.
    Keep fan-out <=20 and file-disjoint; preserve existing files with suffixes. Append the real queue only outside dry-run and with write authority.
 
 Drive the full chain with `python -B loop/re_got.py (--case <name> | --fixture <f> [--overlay <o>] | --live) --run <id> --out <dir> [--attempt N] [--execute]`.

@@ -447,7 +447,7 @@ def orchestrate(args, *, module_root=RE_GOT_ROOT, fixture_root=FIXTURE_ROOT, ove
         if result is None:
             status = "blocked" if args.execute else "dry_run"
             _write_json(result_path, {"id": args.run, "runner": "codex", "status": status,
-                                     "exit_code": 2 if args.execute else 0, "model": "gpt-6.1-sol",
+                                     "exit_code": 2 if args.execute else 0, "model": "gpt-6.2-sol",
                                      "effort": "ultra", "cmd": [], "elapsed_ms": 0,
                                      "error_class": "schema" if args.execute else None,
                                      "last_message_path": None})
