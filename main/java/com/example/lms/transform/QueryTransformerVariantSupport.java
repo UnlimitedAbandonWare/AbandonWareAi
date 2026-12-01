@@ -18,12 +18,14 @@ import java.util.Set;
 import java.util.function.BiFunction;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 final class QueryTransformerVariantSupport {
 
     private static final Pattern UNWANTED_WORD_PATTERN = Pattern.compile("(?i)(을지대학교|eulji)");
     private static final Pattern DOMAIN_SCOPE_PREFIX = Pattern.compile("(?i)^\\s*(site\\s+)?\\S+\\s+ac\\s+kr\\b");
     private static final Pattern NON_ALNUM = Pattern.compile("[^\\p{IsHangul}\\p{L}\\p{Nd}]+");
+    private static final double DUPLICATE_SIMILARITY = 0.86;
     private static final Map<String, Set<String>> PROTECTED_TERMS = Map.of(
             "원신", Set.of("원숭이", "monkey"));
 
@@ -159,17 +161,50 @@ final class QueryTransformerVariantSupport {
         return new ArrayList<>(out);
     }
 
-    static Set<String> tokens(String s) {
-        if (s == null) {
+    static Set<String> tokens(String value) {
+        if (value == null) {
             return Set.of();
         }
-        return Arrays.stream(
-                NON_ALNUM.matcher(s.toLowerCase(Locale.ROOT))
-                        .replaceAll(" ")
-                        .trim()
-                        .split("\\s+"))
+        return lexicalTokens(value)
                 .filter(t -> t.length() > 1)
                 .collect(Collectors.toSet());
+    }
+
+    static List<String> deduplicateBySimilarity(List<String> inputs) {
+        List<String> kept = new ArrayList<>();
+        List<Set<String>> keptTokens = new ArrayList<>();
+        for (String input : inputs) {
+            // Single-character tokens can distinguish variants even though subject matching ignores them.
+            Set<String> current = lexicalTokens(input).collect(Collectors.toSet());
+            boolean duplicate = keptTokens.stream()
+                    .anyMatch(previous -> jaccard(previous, current) >= DUPLICATE_SIMILARITY);
+            if (!duplicate) {
+                kept.add(input);
+                keptTokens.add(current);
+            }
+        }
+        return kept;
+    }
+
+    private static Stream<String> lexicalTokens(String value) {
+        if (value == null) {
+            return Stream.empty();
+        }
+        String normalized = NON_ALNUM.matcher(value.toLowerCase(Locale.ROOT)).replaceAll(" ").trim();
+        return Arrays.stream(normalized.split("\\s+")).filter(token -> !token.isBlank());
+    }
+
+    private static double jaccard(Set<String> left, Set<String> right) {
+        if (left.isEmpty() && right.isEmpty()) {
+            return 1.0;
+        }
+        int intersection = 0;
+        for (String token : left) {
+            if (right.contains(token)) {
+                intersection++;
+            }
+        }
+        return (double) intersection / (left.size() + right.size() - intersection);
     }
 
     static boolean hasDomainScopePrefix(String value) {

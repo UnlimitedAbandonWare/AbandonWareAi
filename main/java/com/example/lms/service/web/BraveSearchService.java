@@ -42,7 +42,6 @@ import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.TimeUnit;
-import com.google.common.util.concurrent.RateLimiter;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.HttpStatusCodeException;
 import java.util.regex.Pattern;
@@ -127,6 +126,65 @@ public class BraveSearchService implements WebSearchProvider {
 
     // [Patch] Brave API 문서 기준: count 파라미터 최대값 20 (Stuff 0, 1, 2, 4 통합 의견 반영)
     private static final int BRAVE_MAX_TOPK = 20;
+    private static final int MAX_SELECTED_EXTRA_PASSAGE_LENGTH = 325;
+    private static final int MIN_RICHER_PASSAGE_MARGIN = 30;
+    private static final Pattern DOCUMENTATION_OR_TECHNICAL_QUERY = Pattern.compile(
+            "(?iu)\\b(?:api|docs?|documentation|reference|spec(?:ification)?|guide|manual|jdk|jvm|java|openjdk|jep|spring|gradle|maven|python|javascript|typescript|sql|https?|rest|json|xml|class(?:es)?|interfaces?|records?|enums?|methods?|constructors?|fields?|variables?|modules?|packages?|exceptions?|threads?|concurrency|collections?|streams?|generics?|annotations?|lambdas?|serialization|runtime|compiler|framework|library|algorithm|inheritance|overrid(?:e|ing)|overload(?:ing)?|instanceof|patterns?|switch|sealed|primitive|javadoc|bytecode)\\b"
+                    + "|(?:문서|명세|사양|공식|기술|자바|클래스|인터페이스|레코드|열거|메서드|메소드|생성자|필드|변수|타입|모듈|패키지|예외|스레드|쓰레드|동시성|컬렉션|스트림|제네릭|애너테이션|어노테이션|람다|직렬화|컴파일러|런타임|프레임워크|라이브러리|알고리즘|상속|오버라이딩|오버로딩)");
+    private static final Pattern QUERY_TERM_TOKEN = Pattern.compile("[\\p{L}\\p{N}]+");
+    private static final java.util.Set<String> LOW_SIGNAL_QUERY_TERMS = java.util.Set.of(
+            "what", "is", "are", "was", "were", "do", "does", "did", "how", "why", "when", "where",
+            "which", "who", "whom", "can", "could", "should", "would", "the", "a", "an", "of", "in",
+            "on", "for", "to", "from", "with", "without", "and", "or", "vs", "versus", "java", "python",
+            "javascript", "typescript", "sql", "api", "doc", "docs", "documentation", "document", "reference",
+            "spec", "specification", "official", "guide", "manual", "feature", "features",
+            "chapter", "section", "using", "use", "used", "example", "examples", "explain", "meaning", "mean",
+            "means", "tell", "show", "give", "define", "definition", "difference", "different", "between", "compare",
+            "comparison", "please", "really", "actually", "say", "says", "state", "states", "describe", "describes",
+            "mention", "mentions", "according", "jep", "jdk", "about", "into", "무엇", "어떻게", "왜", "언제", "어디",
+            "어느", "공식", "문서", "명세", "사양", "자바", "기능", "설명", "예시", "사용", "의미", "대해",
+            "관련", "차이", "비교", "알려", "보여", "정의");
+    private static final java.util.Map<String, String> TECHNICAL_KOREAN_TERM_ALIASES = java.util.Map.ofEntries(
+            java.util.Map.entry("클래스", "class"),
+            java.util.Map.entry("인터페이스", "interface"),
+            java.util.Map.entry("레코드", "record"),
+            java.util.Map.entry("열거", "enum"),
+            java.util.Map.entry("열거형", "enum"),
+            java.util.Map.entry("타입", "type"),
+            java.util.Map.entry("메서드", "method"),
+            java.util.Map.entry("메소드", "method"),
+            java.util.Map.entry("생성자", "constructor"),
+            java.util.Map.entry("필드", "field"),
+            java.util.Map.entry("변수", "variable"),
+            java.util.Map.entry("모듈", "module"),
+            java.util.Map.entry("패키지", "package"),
+            java.util.Map.entry("예외", "exception"),
+            java.util.Map.entry("스레드", "thread"),
+            java.util.Map.entry("쓰레드", "thread"),
+            java.util.Map.entry("동시성", "concurrency"),
+            java.util.Map.entry("컬렉션", "collection"),
+            java.util.Map.entry("스트림", "stream"),
+            java.util.Map.entry("제네릭", "generic"),
+            java.util.Map.entry("애너테이션", "annotation"),
+            java.util.Map.entry("어노테이션", "annotation"),
+            java.util.Map.entry("람다", "lambda"),
+            java.util.Map.entry("직렬화", "serialization"),
+            java.util.Map.entry("컴파일러", "compiler"),
+            java.util.Map.entry("런타임", "runtime"),
+            java.util.Map.entry("프레임워크", "framework"),
+            java.util.Map.entry("라이브러리", "library"),
+            java.util.Map.entry("알고리즘", "algorithm"),
+            java.util.Map.entry("자료구조", "data structure"),
+            java.util.Map.entry("규칙", "rule"),
+            java.util.Map.entry("제한", "restriction"),
+            java.util.Map.entry("초기화", "initialization"),
+            java.util.Map.entry("선언", "declaration"),
+            java.util.Map.entry("정의", "definition"),
+            java.util.Map.entry("동작", "behavior"),
+            java.util.Map.entry("보장", "guarantee"));
+    private static final java.util.List<String> KOREAN_PARTICLE_SUFFIXES = java.util.List.of(
+            "에서는", "에서", "으로는", "으로", "부터", "까지", "처럼", "이라고", "라고", "은", "는", "이", "가",
+            "을", "를", "의", "에", "와", "과", "도", "만");
 
     @Value("${gpt-search.brave.api-key:${BRAVE_API_KEY:${GPT_SEARCH_BRAVE_API_KEY:}}}")
     private String apiKey;
@@ -166,7 +224,7 @@ public class BraveSearchService implements WebSearchProvider {
 
     private final RestTemplate restTemplate;
     private final BraveSearchProperties props;
-    private final RateLimiter rateLimiter;
+    private final BraveQpsLimiter rateLimiter;
     private final double effectiveQpsLimit;
     private final AtomicInteger monthlyRemaining;
     private volatile LocalDate lastResetDate = LocalDate.now();
@@ -306,7 +364,7 @@ public class BraveSearchService implements WebSearchProvider {
             log.info("[Brave] qpsLimit clamped from {} to {} to respect provider rate limits", configuredQps,
                     effectiveQps);
         }
-        this.rateLimiter = RateLimiter.create(effectiveQps);
+        this.rateLimiter = new BraveQpsLimiter(effectiveQps);
         this.effectiveQpsLimit = effectiveQps;
         this.monthlyRemaining = new AtomicInteger(props.monthlyQuota());
     }
@@ -401,7 +459,7 @@ public class BraveSearchService implements WebSearchProvider {
         return disabledReason;
     }
 
-    public RateLimiter rateLimiter() {
+    public BraveQpsLimiter rateLimiter() {
         return rateLimiter;
     }
 
@@ -1097,7 +1155,6 @@ public class BraveSearchService implements WebSearchProvider {
 
     private BraveSearchResult searchWithMetaSingle(String query, int limit, long t0Ns) {
         String safeQuery = sanitizeQuery(query);
-        if (!com.example.lms.service.rag.SelfAskSearchBudget.tryQueryAlias(query, safeQuery)) return requestBudgetExhaustedResult(safeQuery, Math.max(1, limit), t0Ns, "query_alias_denied");
         int requestedTopK = (limit > 0 ? limit : 5);
         int topK = Math.min(requestedTopK, BRAVE_MAX_TOPK);
         if (safeQuery.isBlank()) {
@@ -1108,6 +1165,7 @@ public class BraveSearchService implements WebSearchProvider {
             return new BraveSearchResult(java.util.List.of(), BraveSearchResult.Status.OK, 200, 0L, "blank query",
                     elapsedMs);
         }
+        if (!com.example.lms.service.rag.SelfAskSearchBudget.tryQueryAlias(query, safeQuery)) return requestBudgetExhaustedResult(safeQuery, Math.max(1, limit), t0Ns, "query_alias_denied");
 
         if (!enabled || (quotaExhausted && ConfigValueGuards.isMissing(apiKey))) {
             String safeDisabledReason = safeDisabledReason(disabledReason, "disabled");
@@ -1258,10 +1316,12 @@ public class BraveSearchService implements WebSearchProvider {
         BraveAttemptObservation attempt = null;
         boolean quotaSettled = false;
         try {
-            URI uri = UriComponentsBuilder.fromHttpUrl(baseUrl)
+            var javaScope = com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(query);
+            var uriBuilder = UriComponentsBuilder.fromHttpUrl(baseUrl)
                     .queryParam("q", safeQuery)
-                    .queryParam("count", topK)
-                    .build()
+                    .queryParam("count", topK);
+            if (shouldRequestExtraSnippets(query, javaScope)) uriBuilder.queryParam("extra_snippets", true);
+            URI uri = uriBuilder.build()
                     .encode(StandardCharsets.UTF_8)
                     .toUri();
 
@@ -1340,7 +1400,7 @@ public class BraveSearchService implements WebSearchProvider {
                 return observeBraveResult(attempt, BraveSearchResult.ok(java.util.List.of(), elapsedMs), "no-web-section");
             }
 
-            List<String> snippets = extractSnippetsFromJson(body, topK);
+            List<String> snippets = extractSnippetsFromJson(body, topK, javaScope, query);
             if (snippets == null) {
                 snippets = java.util.List.of();
             }
@@ -1944,7 +2004,8 @@ public class BraveSearchService implements WebSearchProvider {
      * This keeps raw JSON out of the LLM context and is resilient to minor schema
      * changes.
      */
-    private java.util.List<String> extractSnippetsFromJson(String json, int topK) {
+    private java.util.List<String> extractSnippetsFromJson(String json, int topK,
+            com.example.lms.util.QueryTypeHeuristics.JavaOfficialSource javaScope, String question) {
         java.util.List<String> snippets = new java.util.ArrayList<>();
 
         // Primary: Jackson parsing
@@ -1961,13 +2022,19 @@ public class BraveSearchService implements WebSearchProvider {
                     String title = node.path("title").asText("");
                     String desc = node.path("description").asText("");
                     String url = node.path("url").asText("");
+                    boolean boundAuthority = javaScope != null && javaScope.matches(url);
+                    String body = boundAuthority
+                            ? selectOfficialProviderPassage(node.path("extra_snippets"), desc, question)
+                            : selectQueryRelevantPassage(node.path("extra_snippets"), desc, question);
 
                     StringBuilder sb = new StringBuilder();
                     if (!title.isBlank()) {
-                        sb.append(title.trim()).append("\n");
+                        if (boundAuthority) sb.append("Title: ");
+                        sb.append(boundAuthority ? com.example.lms.util.HtmlTextUtil.stripAndCollapse(title) : title.trim())
+                                .append("\n");
                     }
-                    if (!desc.isBlank()) {
-                        sb.append(desc.trim()).append("\n");
+                    if (!body.isBlank()) {
+                        sb.append(body.trim()).append("\n");
                     }
                     if (!url.isBlank()) {
                         sb.append("URL: ").append(url.trim());
@@ -2156,6 +2223,179 @@ public class BraveSearchService implements WebSearchProvider {
             TraceStore.put("web.brave.suppressed.markQuotaTrace", true);
             // fail-soft telemetry only
         }
+    }
+
+    static String selectOfficialProviderPassage(com.fasterxml.jackson.databind.JsonNode excerpts, String description,
+            String question) {
+        if (com.example.lms.util.QueryTypeHeuristics.compactRecordConstructorQuestion(question)) {
+            String best = com.example.lms.util.HtmlTextUtil.stripAndCollapse(description);
+            int bestScore = compactConstructorPassageScore(best);
+            if (excerpts != null) {
+                for (int i = 0; i < Math.min(5, excerpts.size()); i++) {
+                    var candidate = excerpts.path(i);
+                    if (!candidate.isTextual()) continue;
+                    String text = com.example.lms.util.HtmlTextUtil.stripAndCollapse(candidate.textValue());
+                    int score = compactConstructorPassageScore(text);
+                    if (!text.isBlank() && text.length() <= MAX_SELECTED_EXTRA_PASSAGE_LENGTH
+                            && (best.length() > MAX_SELECTED_EXTRA_PASSAGE_LENGTH || score > bestScore)) {
+                        best = text;
+                        bestScore = score;
+                    }
+                }
+            }
+            return best;
+        }
+        return selectQueryRelevantPassage(excerpts, description, question);
+    }
+
+    static String selectQueryRelevantPassage(com.fasterxml.jackson.databind.JsonNode excerpts, String description,
+            String question) {
+        if (!documentationOrTechnicalQuestion(question) || excerpts == null || !excerpts.isArray()) return description;
+        java.util.List<String> queryTerms = relevantQueryTerms(question);
+        if (!enoughPassageSignal(queryTerms)) return description;
+
+        int queryTermCount = queryTerms.size();
+        String strippedDescription = com.example.lms.util.HtmlTextUtil.stripAndCollapse(description);
+        int descriptionMatchedCount = matchedQueryTermCount(strippedDescription, queryTerms);
+        double bestCoverage = queryTermCoverage(descriptionMatchedCount, queryTermCount);
+        String best = description;
+        boolean bestIsDescription = true;
+        for (int i = 0; i < Math.min(5, excerpts.size()); i++) {
+            var candidate = excerpts.path(i);
+            if (!candidate.isTextual()) continue;
+            String text = com.example.lms.util.HtmlTextUtil.stripAndCollapse(candidate.textValue());
+            if (text.isBlank() || text.length() > MAX_SELECTED_EXTRA_PASSAGE_LENGTH) continue;
+            int matchedCount = matchedQueryTermCount(text, queryTerms);
+            double coverage = queryTermCoverage(matchedCount, queryTermCount);
+            boolean richerSameCoverage = bestIsDescription
+                    && matchedCount == descriptionMatchedCount
+                    && Math.abs(coverage - bestCoverage) < 0.0001d
+                    && text.length() >= strippedDescription.length() + MIN_RICHER_PASSAGE_MARGIN;
+            if (sufficientQueryTermMatch(matchedCount, queryTermCount, coverage)
+                    && (coverage > bestCoverage || richerSameCoverage)) {
+                best = text;
+                bestCoverage = coverage;
+                bestIsDescription = false;
+            }
+        }
+        return best;
+    }
+
+    static boolean shouldRequestExtraSnippets(String query,
+            com.example.lms.util.QueryTypeHeuristics.JavaOfficialSource javaScope) {
+        return javaScope != null || documentationOrTechnicalQuestion(query);
+    }
+
+    private static boolean documentationOrTechnicalQuestion(String question) {
+        return question != null && DOCUMENTATION_OR_TECHNICAL_QUERY.matcher(question).find();
+    }
+
+    private static boolean enoughPassageSignal(java.util.List<String> queryTerms) {
+        if (queryTerms.size() >= 2) return true;
+        return queryTerms.size() == 1 && queryTerms.get(0).length() >= 8;
+    }
+
+    private static java.util.List<String> relevantQueryTerms(String question) {
+        if (question == null || question.isBlank()) return java.util.List.of();
+        java.util.LinkedHashSet<String> terms = new java.util.LinkedHashSet<>();
+        Matcher matcher = QUERY_TERM_TOKEN.matcher(normalizedTermText(question));
+        while (matcher.find()) {
+            String token = stripKoreanParticle(matcher.group());
+            String alias = TECHNICAL_KOREAN_TERM_ALIASES.getOrDefault(token, token);
+            for (String part : alias.split("\\s+")) {
+                String term = canonicalPassageTerm(part);
+                if (term.length() < 3 || term.matches("\\d+") || LOW_SIGNAL_QUERY_TERMS.contains(term)
+                        || LOW_SIGNAL_QUERY_TERMS.contains(token)) continue;
+                terms.add(term);
+            }
+        }
+        return java.util.List.copyOf(terms);
+    }
+
+    private static String stripKoreanParticle(String token) {
+        for (String suffix : KOREAN_PARTICLE_SUFFIXES) {
+            if (token.length() > suffix.length() + 1 && token.endsWith(suffix)) {
+                return token.substring(0, token.length() - suffix.length());
+            }
+        }
+        return token;
+    }
+
+    private static java.util.Set<String> canonicalizedPassageTerms(String passage) {
+        java.util.LinkedHashSet<String> terms = new java.util.LinkedHashSet<>();
+        Matcher matcher = QUERY_TERM_TOKEN.matcher(normalizedTermText(passage));
+        while (matcher.find()) {
+            String term = canonicalPassageTerm(matcher.group());
+            if (!term.isBlank()) terms.add(term);
+        }
+        return terms;
+    }
+
+    private static String normalizedTermText(String text) {
+        return java.text.Normalizer.normalize(text == null ? "" : text, java.text.Normalizer.Form.NFKC)
+                .toLowerCase(java.util.Locale.ROOT)
+                .replace("c++", "cplusplus")
+                .replace("c#", "csharp")
+                .replaceAll("(?<![\\p{L}\\p{N}])\\.net(?![\\p{L}\\p{N}])", "dotnet");
+    }
+
+    private static String canonicalPassageTerm(String token) {
+        String term = java.text.Normalizer.normalize(token == null ? "" : token, java.text.Normalizer.Form.NFKC)
+                .toLowerCase(java.util.Locale.ROOT);
+        if (term.length() > 4 && term.endsWith("ies")) return term.substring(0, term.length() - 3) + "y";
+        if (term.length() > 5 && term.endsWith("es")) {
+            String stem = term.substring(0, term.length() - 2);
+            if (stem.endsWith("s") || stem.endsWith("x") || stem.endsWith("z")
+                    || stem.endsWith("ch") || stem.endsWith("sh")) return stem;
+        }
+        if (term.length() > 3 && term.endsWith("s")) return term.substring(0, term.length() - 1);
+        return term;
+    }
+
+    private static int matchedQueryTermCount(String passage, java.util.List<String> queryTerms) {
+        if (passage == null || passage.isBlank() || queryTerms == null || queryTerms.isEmpty()) return 0;
+        java.util.Set<String> passageTerms = canonicalizedPassageTerms(passage);
+        int matched = 0;
+        for (String queryTerm : queryTerms) {
+            if (passageTermMatches(passageTerms, queryTerm)) matched++;
+        }
+        return matched;
+    }
+
+    private static boolean passageTermMatches(java.util.Set<String> passageTerms, String queryTerm) {
+        if (passageTerms.contains(queryTerm)) return true;
+        if (queryTerm.length() < 7) return false;
+        for (String passageTerm : passageTerms) {
+            if (passageTerm.length() >= 7 && sharedPrefixLength(queryTerm, passageTerm) >= 7) return true;
+        }
+        return false;
+    }
+
+    private static int sharedPrefixLength(String left, String right) {
+        int length = Math.min(left.length(), right.length());
+        int index = 0;
+        while (index < length && left.charAt(index) == right.charAt(index)) index++;
+        return index;
+    }
+
+    private static double queryTermCoverage(int matchedCount, int queryTermCount) {
+        return queryTermCount <= 0 ? 0.0d : matchedCount / (double) queryTermCount;
+    }
+
+    private static boolean sufficientQueryTermMatch(int matchedCount, int queryTermCount, double coverage) {
+        if (queryTermCount <= 0) return false;
+        if (queryTermCount <= 2) return matchedCount == queryTermCount;
+        int requiredCount = Math.max(2, (int) Math.ceil(queryTermCount * 0.5d));
+        return coverage >= 0.5d && matchedCount >= Math.min(queryTermCount, requiredCount);
+    }
+
+    private static int compactConstructorPassageScore(String passage) {
+        String normalized = passage.toLowerCase(java.util.Locale.ROOT);
+        int score = com.example.lms.util.QueryTypeHeuristics.compactRecordConstructorQuestion(normalized) ? 3 : 0;
+        for (String term : java.util.List.of("validat", "normaliz", "assign", "initializ", "component field", "at the end")) {
+            if (normalized.contains(term)) score++;
+        }
+        return score;
     }
 
     private static boolean isQuotaDisabledReason(String reason) {

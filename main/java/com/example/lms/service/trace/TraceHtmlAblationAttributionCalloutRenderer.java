@@ -11,6 +11,8 @@ final class TraceHtmlAblationAttributionCalloutRenderer {
     }
 
     static String renderSummary(java.util.Map<String, Object> summary) {
+        String unavailable = unavailableState(summary.get("taa.outcome"));
+        if (unavailable != null) return unavailable;
         if (!(summary.get("taa.version") instanceof String version)
                 || !(summary.get("taa.outcome") instanceof String outcome)
                 || !(summary.get("taa.outcome.risk") instanceof Number risk)
@@ -30,8 +32,13 @@ final class TraceHtmlAblationAttributionCalloutRenderer {
     }
 
     static String render(TraceAblationAttributionResult result) {
-        if (result == null || result.contributors() == null || result.contributors().isEmpty()) {
+        if (result == null) {
             return "";
+        }
+        String unavailable = unavailableState(result.outcome());
+        if (unavailable != null) return unavailable;
+        if (result.contributors().isEmpty()) {
+            return stateNotice("기여도를 계산할 관측 항목이 없습니다.");
         }
 
         StringBuilder sb = new StringBuilder();
@@ -46,11 +53,17 @@ final class TraceHtmlAblationAttributionCalloutRenderer {
 
         sb.append("<p class=\"small text-muted\">관측 근거로 계산한 휴리스틱 위험·기여도입니다. ")
                 .append("표시된 비율은 원인 확률이나 실제 재실행으로 측정한 품질 향상률이 아닙니다.</p>");
+        int limit = Math.min(6, result.contributors().size());
+        double displayedShare = result.contributors().subList(0, limit).stream()
+                .mapToDouble(TraceAblationAttributionResult.Contributor::contribution)
+                .sum();
+        sb.append("<p class=\"trace-ablation-share small text-muted\">전체 기여도 중 화면에 표시된 ")
+                .append(limit).append("개 합계 (반올림): ")
+                .append(String.format(java.util.Locale.ROOT, "%.1f%%", displayedShare * 100)).append("</p>");
         sb.append("<div style=\"font-size:13px;\">");
         sb.append("<details open><summary style=\"cursor:pointer;\"><b>Top contributors</b></summary>");
         sb.append("<ol style=\"margin:8px 0 0 18px; padding:0;\">");
 
-        int limit = Math.min(6, result.contributors().size());
         for (int i = 0; i < limit; i++) {
             appendContributor(sb, result.contributors().get(i));
         }
@@ -60,6 +73,21 @@ final class TraceHtmlAblationAttributionCalloutRenderer {
 
         sb.append("</div></div>");
         return sb.toString();
+    }
+
+    private static String unavailableState(Object outcome) {
+        if ("NO_TRACE".equals(outcome)) {
+            return stateNotice("NO_TRACE · 분석에 필요한 트레이스 없음");
+        }
+        if ("ERROR".equals(outcome)) {
+            return stateNotice("ERROR · 트레이스 기여도 계산 실패");
+        }
+        return null;
+    }
+
+    private static String stateNotice(String message) {
+        return "<div class=\"trace-ablation-summary\"><strong>Trace-Ablation Attribution</strong><p>"
+                + escape(message) + "</p></div>";
     }
 
     private static void appendContributor(StringBuilder sb, TraceAblationAttributionResult.Contributor contributor) {
@@ -129,10 +157,31 @@ final class TraceHtmlAblationAttributionCalloutRenderer {
         if (step == null) {
             return;
         }
+        String explanation = fixedBeamExplanation(step.question());
+        String question = explanation == null ? safeDiagnostic("selfAsk.question", step.question()) : step.question();
+        String answer = explanation == null ? safeDiagnostic("selfAsk.answer", step.answer()) : explanation;
         sb.append("<li>");
-        sb.append("<b>Q</b> ").append(escape(safeDiagnostic("selfAsk.question", step.question()))).append("<br/>");
-        sb.append("<b>A</b> ").append(escape(safeDiagnostic("selfAsk.answer", step.answer())));
+        sb.append("<b>Q</b> ").append(escape(question)).append("<br/>");
+        sb.append("<b>A</b> ").append(escape(answer));
         sb.append("</li>");
+    }
+
+    // These question labels are authored by TraceAblationAttributionService.
+    // Render fixed explanations because the original answers may interpolate trace values.
+    private static String fixedBeamExplanation(String question) {
+        if (question == null) return null;
+        return switch (question) {
+            case "왜 web이 failsoft로 떨어졌나?" -> "검색 결과 부족에 따른 완화 경로의 사용 흔적이 관측됐습니다.";
+            case "왜 Brave 결과가 skip 되었나?", "Tavily result await was skipped", "SerpApi result await was skipped"
+                    -> "해당 제공자의 결과를 기다리지 않은 기록이 있습니다.";
+            case "왜 keywordSelection이 fallback_blank가 되었나?" -> "키워드 선택 응답이 비어 대체 키워드를 사용한 흔적이 있습니다.";
+            case "왜 queryTransformer가 차단되었나?" -> "질의 변환 단계 차단 기록이 있습니다.";
+            case "왜 COMPRESSION 모드가 되었나?" -> "실행 상태의 이상 신호에 따라 압축 모드가 선택된 기록이 있습니다.";
+            case "왜 guard가 escalation 했나?" -> "응답 검증 단계의 상향 처리 신호가 기록됐습니다.";
+            case "왜 vector 결과가 노이즈인가?" -> "벡터 검색 후보에서 확인되지 않은 항목의 비중이 높게 관측됐습니다.";
+            case "왜 web 증거 다양성이 낮나?" -> "상위 웹 검색 결과가 일부 도메인이나 문서 유형에 집중됐습니다.";
+            default -> null;
+        };
     }
 
     private static String renderSimpleList(List<String> items) {

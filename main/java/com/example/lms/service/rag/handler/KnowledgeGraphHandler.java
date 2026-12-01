@@ -1,5 +1,7 @@
 package com.example.lms.service.rag.handler;
 
+import com.example.lms.nlp.KoreanQueryNormalizer;
+import com.example.lms.nlp.QueryIntentSignals;
 import com.example.lms.search.TraceStore;
 import com.example.lms.service.knowledge.KnowledgeBaseService;
 import com.example.lms.service.rag.graph.BrainStateService;
@@ -61,12 +63,15 @@ public class KnowledgeGraphHandler implements ContentRetriever {
     }
 
     public List<Content> expandSeeded(Query query, List<Content> original, int limit, long remainingMillis) {
-        if (!isSeededHopEnabled()) return original;
+        if (!isSeededHopEnabled() || !graphEnabled(query)) return original;
         if (remainingMillis <= 0) return original;
         var scope = com.example.lms.service.rag.QueryUtils.generalGraphScope(query).orElse(null);
         if (scope == null || !scope.memoryEnabled() || sourceAuthority == null || neo4jClient == null
                 || seededFuser == null || seededGraph.getGraphWeight() == 0) return original;
+        TraceStore.put("rag.dynamic.kgActivated", true);
+        TraceStore.put("rag.dynamic.kgReason", "seeded_graph_authorized");
         try {
+            String lookupText = KoreanQueryNormalizer.normalize(query.text()).normalized();
             List<Content> base = original == null ? List.of() : original;
             var scores = new LinkedHashMap<com.example.lms.service.rag.graph.KgChunk.SourceRef,Double>();
             var known = new LinkedHashMap<String,Content>();
@@ -82,7 +87,7 @@ public class KnowledgeGraphHandler implements ContentRetriever {
             double bm25Weight = seededGraph.getBm25Weight();
             if (bm25Weight > 0 && seededBm25 != null) {
                 int keywordRank = 0;
-                for (var hit : seededBm25.search(query.text(),seededGraph.getSeedLimit())) {
+                for (var hit : seededBm25.search(lookupText,seededGraph.getSeedLimit())) {
                     keywordRank++;
                     Content content = known.get(hit.getKey());
                     if (content == null) {
@@ -102,7 +107,7 @@ public class KnowledgeGraphHandler implements ContentRetriever {
             TraceStore.put("retrieval.kg.seeded.bm25Status",bm25Weight==0?"disabled":seededBm25==null?"missing_bm25Index":keyword.isEmpty()?"no_authorized_source_matches":"success");
             var seeds = scores.entrySet().stream().sorted(Map.Entry.<com.example.lms.service.rag.graph.KgChunk.SourceRef,Double>comparingByValue().reversed())
                     .limit(seededGraph.getSeedLimit()).map(e -> new Neo4jKnowledgeGraphClient.SeedSource(e.getKey(),e.getValue())).toList();
-            var hits = neo4jClient.lookupSeededSources(scope,query.text(),seeds,seededGraph,remainingMillis);
+            var hits = neo4jClient.lookupSeededSources(scope,lookupText,seeds,seededGraph,remainingMillis);
             var expanded = new ArrayList<Content>();
             var depths = new java.util.IdentityHashMap<Content,Integer>();
             for (var hit : hits) {
@@ -193,18 +198,25 @@ public class KnowledgeGraphHandler implements ContentRetriever {
 
     @Override
     public List<Content> retrieve(Query query) {
-        return retrieveAuthorizedSources(query);
+        return graphEnabled(query) ? retrieveAuthorizedSources(query) : List.of();
+    }
+
+    static boolean graphEnabled(Query query) {
+        return com.example.lms.strategy.RetrievalOrderService.graphEnabled(
+                com.example.lms.service.rag.QueryUtils.metadata(query));
     }
 
     private List<Content> retrieveAuthorizedSources(Query query) {
         String text = query == null || query.text() == null ? "" : query.text();
+        var intent = QueryIntentSignals.analyze(text);
+        String lookupText = intent.normalizedQuery();
         var scope = com.example.lms.service.rag.QueryUtils.generalGraphScope(query).orElse(null);
         List<Content> out = new ArrayList<>();
         if (!isSeededHopEnabled() && scope != null && scope.memoryEnabled() && sourceAuthority != null) {
             Set<com.example.lms.service.rag.graph.KgChunk.SourceRef> candidates = new LinkedHashSet<>();
-            if (neo4jClient != null) candidates.addAll(neo4jClient.lookupSources(scope, text, 16));
+            if (neo4jClient != null) candidates.addAll(neo4jClient.lookupSources(scope, lookupText, 16));
             BrainStateService brain = brainStateProvider == null ? null : brainStateProvider.getIfAvailable();
-            if (brain != null) candidates.addAll(brain.privateSources(scope, text, 16));
+            if (brain != null) candidates.addAll(brain.privateSources(scope, lookupText, 16));
             Set<String> seen = new LinkedHashSet<>();
             Set<String> selectedAttachments = new LinkedHashSet<>(sourceAuthority.selectedAttachmentIds(scope));
             for (var reference : candidates.stream().sorted(java.util.Comparator
@@ -235,8 +247,8 @@ public class KnowledgeGraphHandler implements ContentRetriever {
         boolean publicFailed = false;
         if (knowledgeBase != null) {
             try {
-                String domain = blankToDefault(knowledgeBase.inferDomain(text), "GENERAL");
-                out.addAll(retrieveNeo4j(domain, safeMentionedEntities(domain, text), text));
+                String domain = blankToDefault(knowledgeBase.inferDomain(lookupText), "GENERAL");
+                out.addAll(retrieveNeo4j(domain, publicLookupNames(domain, intent), lookupText));
             } catch (RuntimeException unavailable) {
                 publicFailed = true;
                 TraceStore.put("retrieval.kg.public.status", "unavailable");
@@ -297,6 +309,19 @@ public class KnowledgeGraphHandler implements ContentRetriever {
     private Set<String> safeMentionedEntities(String domain, String queryText) {
         Set<String> mentioned = knowledgeBase.findMentionedEntities(domain, queryText);
         return mentioned == null ? Set.of() : mentioned;
+    }
+
+    private Set<String> publicLookupNames(String domain, QueryIntentSignals.IntentSignalResult intent) {
+        if (!intent.comparisonOnly() || intent.hypotheticalOrQuoted() || intent.hasSpecialInput()
+                || intent.comparisonOperands().isEmpty()) {
+            return safeMentionedEntities(domain, intent.normalizedQuery());
+        }
+        // Exact lookup must include both operands even when the catalog recognizes only one.
+        var names = new LinkedHashSet<>(intent.comparisonOperands());
+        if (!intent.hasNegationOrException()) {
+            names.addAll(safeMentionedEntities(domain, intent.normalizedQuery()));
+        }
+        return names;
     }
 
     private List<Content> retrieveNeo4j(String domain, Set<String> mentioned, String queryText) {
@@ -561,10 +586,13 @@ public class KnowledgeGraphHandler implements ContentRetriever {
         Map<String, Object> meta = new LinkedHashMap<>();
         String hash = SafeRedactor.hash12(breadcrumb);
         meta.put("retrieval_source", "kg");
+        meta.put("source", "knowledge_graph");
+        meta.put("locator", "kg:relation:" + hash);
         meta.put("kg_provider", provider);
         meta.put("kg_mode", mode);
         meta.put("score", score);
         meta.put("kg_relation_breadcrumb", breadcrumb);
+        meta.put("graphPath", breadcrumb);
         meta.put("kg_relation_summary", breadcrumb);
         meta.put("kg_relation_kind", kind);
         meta.put("kg_relation_hash12", hash);

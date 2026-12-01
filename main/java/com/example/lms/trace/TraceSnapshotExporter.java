@@ -53,6 +53,7 @@ public class TraceSnapshotExporter {
             "specialMode.conflict.overdrive.suppressed",
             "extremeZ.cancelShieldWrapped",
             "extremeZ.timeBudgetConsumedMs",
+            "extremez.aop.observation",
             "hypernova.cvarPhi",
             "nova.hypernova.riskK.used",
             "nova.hypernova.riskK.candidateCount",

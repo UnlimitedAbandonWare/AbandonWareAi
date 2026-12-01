@@ -52,17 +52,22 @@ final class TraceHtmlOrchestrationModeCalloutRenderer {
         }
 
         String accent = "#4a90e2";
+        String stateClass = "";
         if (strike) {
             accent = "#d33";
+            stateClass = " trace-orch-strike";
         } else if (bypass) {
             accent = "#f90";
+            stateClass = " trace-orch-bypass";
         } else if (compression) {
             accent = "#c90";
+            stateClass = " trace-orch-compression";
         }
 
         StringBuilder sb = new StringBuilder();
         sb.append(
-                "<div class='trace-orch-callout' style='margin:10px 0;padding:10px;border:1px solid #ddd;border-left:6px solid ")
+                "<div class='trace-orch-callout").append(stateClass)
+                .append("' style='margin:10px 0;padding:10px;border:1px solid #ddd;border-left:6px solid ")
                 .append(accent)
                 .append(";background:#fafafa;'>");
         sb.append("<div><b>Mode</b>: ").append(escape(mode)).append("</div>");
@@ -109,8 +114,24 @@ final class TraceHtmlOrchestrationModeCalloutRenderer {
                     {"AOP base", "extremez.base.count"},
                     {"AOP extra", "extremez.extra.count"},
                     {"AOP merged", "extremez.merged.count"}}) {
-                sb.append("<div>").append(field[0]).append('=').append(escape(observed(extraMeta, field[1])))
-                        .append("</div>");
+                if (!(extraMeta.get("extremez.aop.observation") instanceof Map<?, ?>)
+                        || !field[0].startsWith("AOP ")) {
+                    appendObservation(sb, field[0], extraMeta, field[1]);
+                }
+            }
+            if (extraMeta.get("extremez.aop.observation") instanceof Map<?, ?> observation) {
+                for (String[] field : new String[][] {
+                        {"AOP sequential branches attempted", "branchesAttempted"},
+                        {"AOP branches completed", "branchesCompleted"},
+                        {"AOP branches failed", "branchesFailed"},
+                        {"AOP fetch elapsed (ms)", "fetchElapsedMs"},
+                        {"AOP fetch deadline reached", "deadlineReached"},
+                        {"AOP RRF applied", "rrfApplied"},
+                        {"AOP document growth", "documentGrowth"},
+                        {"AOP skip", "skipReason"}, {"AOP base", "baseCount"},
+                        {"AOP extra", "extraCount"}, {"AOP merged", "mergedCount"}}) {
+                    appendObservation(sb, field[0], observation, field[1]);
+                }
             }
             sb.append("<p>계획·trigger·handler 완료·AOP 문서 증가는 별도 관측입니다. ")
                     .append("서로 다른 producer의 값으로 실행 여부나 마지막 호출 순서를 추정하지 않습니다.</p></div>");
@@ -132,7 +153,11 @@ final class TraceHtmlOrchestrationModeCalloutRenderer {
                 + " / trigger=" + trigger + " / execute=" + observed(meta, "extremez.execute.activated");
     }
 
-    private static String observed(Map<String, Object> meta, String key) {
+    private static void appendObservation(StringBuilder sb, String label, Map<?, ?> meta, String key) {
+        sb.append("<div>").append(label).append('=').append(escape(observed(meta, key))).append("</div>");
+    }
+
+    private static String observed(Map<?, ?> meta, String key) {
         Object value = meta.get(key);
         if (value instanceof Boolean b) return b.toString();
         if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long) {

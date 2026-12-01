@@ -3,7 +3,9 @@ package com.example.lms.service.vector;
 import com.example.lms.config.ConfigValueGuards;
 import com.example.lms.config.PineconeProps;
 import com.example.lms.search.TraceStore;
+import com.example.lms.vector.EffectiveEmbeddingFingerprint;
 import com.example.lms.vector.EmbeddingFingerprint;
+import com.example.lms.vector.FingerprintedEmbedding;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.langchain4j.data.document.Metadata;
@@ -73,8 +75,26 @@ public final class PineconeVectorStoreAdapter implements EmbeddingStore<TextSegm
         }
     }
 
-    private void validate(Embedding embedding) {
-        if (embedding == null || embedding.vector().length != fingerprint.dimensions())
+    private EmbeddingFingerprint fingerprintFor(Embedding embedding) {
+        EmbeddingFingerprint producer = FingerprintedEmbedding.producerOf(embedding);
+        return producer != null ? producer : snapshotOf(fingerprint);
+    }
+
+    private static EmbeddingFingerprint snapshotOf(EmbeddingFingerprint value) {
+        return value instanceof EffectiveEmbeddingFingerprint effective ? effective.snapshot() : value;
+    }
+
+    private Set<String> acceptedFingerprintsFor(EmbeddingFingerprint queryFingerprint) {
+        Set<String> accepted = new LinkedHashSet<>(queryFingerprint.acceptedFingerprints());
+        EmbeddingFingerprint effective = snapshotOf(fingerprint);
+        if (Objects.equals(effective.fingerprint(), queryFingerprint.fingerprint())) {
+            accepted.addAll(fingerprint.acceptedFingerprints());
+        }
+        return accepted;
+    }
+
+    private void validate(Embedding embedding, EmbeddingFingerprint space) {
+        if (embedding == null || embedding.vector().length != space.dimensions())
             throw failure("query_dimension_mismatch");
         double norm = 0;
         for (float value : embedding.vector()) {
@@ -103,7 +123,8 @@ public final class PineconeVectorStoreAdapter implements EmbeddingStore<TextSegm
             throw failure("batch_size_mismatch");
         List<Map<String, Object>> vectors = new ArrayList<>();
         for (int i = 0; i < ids.size(); i++) {
-            validate(embeddings.get(i));
+            EmbeddingFingerprint writeFingerprint = fingerprintFor(embeddings.get(i));
+            validate(embeddings.get(i), writeFingerprint);
             if (ids.get(i) == null || ids.get(i).isBlank()) throw failure("invalid_id");
             Map<String, Object> metadata = new LinkedHashMap<>();
             if (segments != null && segments.get(i) != null) {
@@ -111,11 +132,12 @@ public final class PineconeVectorStoreAdapter implements EmbeddingStore<TextSegm
                 metadata.put("text_segment", segments.get(i).text());
             }
             Object originalFp = metadata.get(EmbeddingFingerprint.META_EMB_FP);
-            if (originalFp != null && !fingerprint.matches(String.valueOf(originalFp))) throw failure("fingerprint_mismatch");
-            metadata.put(EmbeddingFingerprint.META_EMB_FP, fingerprint.fingerprint());
-            metadata.put(EmbeddingFingerprint.META_EMB_PROVIDER, fingerprint.provider());
-            metadata.put(EmbeddingFingerprint.META_EMB_MODEL, fingerprint.model());
-            metadata.put(EmbeddingFingerprint.META_EMB_DIM, fingerprint.dimensions());
+            if (originalFp != null && !writeFingerprint.matches(String.valueOf(originalFp))) throw failure("fingerprint_mismatch");
+            metadata.put(EmbeddingFingerprint.META_EMB_FP, writeFingerprint.fingerprint());
+            metadata.put(EmbeddingFingerprint.META_EMB_ID, writeFingerprint.embId());
+            metadata.put(EmbeddingFingerprint.META_EMB_PROVIDER, writeFingerprint.provider());
+            metadata.put(EmbeddingFingerprint.META_EMB_MODEL, writeFingerprint.model());
+            metadata.put(EmbeddingFingerprint.META_EMB_DIM, writeFingerprint.dimensions());
             metadata.putIfAbsent("sid", "__PRIVATE__");
             metadata.values().removeIf(Objects::isNull);
             vectors.add(Map.of("id", ids.get(i), "values", embeddings.get(i).vectorAsList(), "metadata", metadata));
@@ -131,7 +153,9 @@ public final class PineconeVectorStoreAdapter implements EmbeddingStore<TextSegm
     }
 
     @Override public EmbeddingSearchResult<TextSegment> search(EmbeddingSearchRequest search) {
-        validate(search.queryEmbedding());
+        EmbeddingFingerprint queryFingerprint = fingerprintFor(search.queryEmbedding());
+        validate(search.queryEmbedding(), queryFingerprint);
+        Set<String> acceptedFingerprints = acceptedFingerprintsFor(queryFingerprint);
         // Enforce both space identity and the caller's ownership filter BEFORE top-K.
         Map<String, Object> caller = search.filter() == null ? comparison("sid", "$eq", "__PRIVATE__") : filter(search.filter(), false);
         Map<String, Object> body = new LinkedHashMap<>();
@@ -141,13 +165,13 @@ public final class PineconeVectorStoreAdapter implements EmbeddingStore<TextSegm
         body.put("includeMetadata", true);
         body.put("includeValues", false);
         body.put("filter", Map.of("$and", List.of(caller,
-                comparison("emb_fp", "$in", new ArrayList<>(fingerprint.acceptedFingerprints())))));
+                comparison("emb_fp", "$in", new ArrayList<>(acceptedFingerprints)))));
         JsonNode response = request(HttpMethod.POST, host() + "/query", body, "query");
         if (!response.path("matches").isArray()) throw failure("invalid_query_response");
         List<EmbeddingMatch<TextSegment>> matches = new ArrayList<>();
         for (JsonNode row : response.path("matches")) {
             JsonNode md = row.path("metadata");
-            if (!fingerprint.acceptsStored(md.path("emb_fp").asText())) continue;
+            if (!acceptedFingerprints.contains(md.path("emb_fp").asText().trim())) continue;
             String text = md.path("text_segment").asText(md.path("text").asText(""));
             if (text.isBlank() || !row.path("score").isNumber()) continue;
             Map<String, Object> map = JSON.convertValue(md, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {});

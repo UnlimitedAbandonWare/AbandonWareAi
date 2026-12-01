@@ -308,7 +308,7 @@ public class UnderstandingCommitService {
                 ? new com.example.lms.dto.learning.KnowledgeDelta(java.util.List.of(), java.util.List.of(),
                     java.util.List.of(), java.util.List.of(), java.util.List.of())
                 : finalizedLearning.prepareFinalized(task.learning(), "chat-" + task.sessionId(),
-                    task.question(pair.user().text()), task.memoryText(pair.assistant().text()));
+                    task.question(pair.user().text()), task.memoryText(pair.assistant().text()), task.ownerNamespace());
         return new DeferredUnderstandingTask.FinalizedPrepared(1, "FINALIZED_MEMORY_PREPARED", task.policyFingerprint(), delta);
     }
     @Transactional(propagation = Propagation.MANDATORY)

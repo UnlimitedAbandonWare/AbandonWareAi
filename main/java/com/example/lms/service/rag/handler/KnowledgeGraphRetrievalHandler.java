@@ -1,6 +1,7 @@
 package com.example.lms.service.rag.handler;
 
 import com.example.lms.search.TraceStore;
+import com.example.lms.strategy.RetrievalOrderService.Source;
 import com.example.lms.trace.SafeRedactor;
 import dev.langchain4j.rag.content.Content;
 import dev.langchain4j.rag.query.Query;
@@ -31,6 +32,13 @@ public final class KnowledgeGraphRetrievalHandler extends AbstractRetrievalHandl
         int before = accumulator == null ? -1 : accumulator.size();
         String queryHash12 = query == null ? "" : blankToDefault(SafeRedactor.hash12(query.text()), "");
         try {
+            if (!KnowledgeGraphHandler.graphEnabled(query)) {
+                TraceStore.put("rag.dynamic.kgActivated", false);
+                TraceStore.put("rag.dynamic.kgReason", "disabled_by_request");
+                recordKgFixedChain("skipped", false, 0, 0, "disabled_by_request", "",
+                        elapsedMs(started), queryHash12);
+                return true;
+            }
             if (delegate == null) {
                 recordKgFixedChain("skipped", false, 0, 0, "delegate_unavailable", "",
                         elapsedMs(started), queryHash12);
@@ -41,6 +49,9 @@ public final class KnowledgeGraphRetrievalHandler extends AbstractRetrievalHandl
                         elapsedMs(started), queryHash12);
                 return true;
             }
+            TraceStore.put("rag.dynamic.kgActivated", true);
+            TraceStore.put("rag.dynamic.kgReason", "fixed_chain_enabled");
+            RetrievalOrderExecutionTrace.fixedStart(Source.KG);
             List<Content> results = delegate.retrieve(query);
             int returnedCount = results == null ? 0 : results.size();
             int addedCount = 0;

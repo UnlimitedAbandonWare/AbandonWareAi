@@ -99,7 +99,11 @@ public class TraceHtmlBuilder {
                 safeExtraMeta, risk, webTraceUnavailable);
 
         StringBuilder sb = new StringBuilder();
-        sb.append("<details data-trace-redacted=\"1\" class=\"search-trace ").append(riskClass).append("\"");
+        sb.append("<details data-trace-redacted=\"1\" class=\"search-trace ").append(riskClass);
+        if (autoOpen) {
+            sb.append(" trace-open-suggested");
+        }
+        sb.append("\"");
         if (autoOpen) {
             sb.append(" open");
         }
@@ -718,8 +722,8 @@ public class TraceHtmlBuilder {
                 || truthy(extraMeta.get("orch.compression"))
                 || truthy(extraMeta.get("orch.webRateLimited"))
                 || truthy(extraMeta.get("orch.auxLlmDown"));
-        sb.append("<details class='trace-orch'").append(forceOpen ? " open" : "")
-                .append(">");
+        sb.append(forceOpen ? "<details class='trace-orch trace-open-suggested' open>"
+                : "<details class='trace-orch'>");
         sb.append("<summary>").append(escape(summary)).append("</summary>");
         sb.append(TraceHtmlOrchestrationModeCalloutRenderer.render(extraMeta));
         sb.append(TraceHtmlWebFailSoftRiskCalloutRenderer.render(extraMeta));
@@ -2077,7 +2081,13 @@ public class TraceHtmlBuilder {
     }
 
     private String pill(String text, String kind) {
-        String cls = "trace-pill" + (kind == null || kind.isBlank() ? "" : (" " + kind));
+        String cls = "trace-pill" + switch (kind == null ? "" : kind) {
+            case "info" -> " info trace-pill-info";
+            case "ok" -> " ok trace-pill-ok";
+            case "warn" -> " warn trace-pill-warn";
+            case "bad" -> " bad trace-pill-bad";
+            default -> "";
+        };
         return "<span class='" + cls + "'>" + escape(text) + "</span>";
     }
 

@@ -67,9 +67,11 @@ public class DeferredUnderstandingJobHandler implements JobService.DerivedJobHan
         var task = task(payload);
         var pair = commits.sourceForCompute(task);
         try {
-            // modelId pins the existing understanding configuration; provider routing stays with GeminiClient.
+            // The source authority has revalidated the persisted actor and both message revisions.
+            boolean chatOrigin = com.example.lms.service.rag.graph.GeneralGraphScope.CHANNEL.equals(task.channel());
+            if (chatOrigin) com.example.lms.llm.RequestedModelSelection.begin(null, task.ownerNamespace());
             var outcome = understanding.understandDerived(pair.assistant().text(), pair.user().text(),
-                    task.budgetMillis(), task.modelId());
+                    task.budgetMillis(), task.modelId(), chatOrigin);
             if (outcome == null || outcome.kind() == AnswerUnderstandingService.OutcomeKind.FAILURE)
                 throw new IllegalStateException("understanding_compute_failed");
             if (outcome.kind() == AnswerUnderstandingService.OutcomeKind.SKIPPED || outcome.value() == null)

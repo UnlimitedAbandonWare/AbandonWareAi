@@ -38,7 +38,9 @@ public class LocalFileStorageService implements FileStorageService {
     private long maxBytes;
 
     private static final Set<String> ALLOWED_EXTENSIONS = Set.of(
-            ".txt", ".md", ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".csv", ".json");
+            ".txt", ".md", ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp",
+            ".heic", ".heif", ".mp4", ".m4v", ".mov", ".webm", ".3gp", ".mp3", ".m4a",
+            ".csv", ".json");
     private final Set<String> issuedStoredPaths = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     @Override

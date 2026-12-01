@@ -38,6 +38,7 @@ public class SourceAnalyzerService {
     // --- 텍스트 단서 패턴 (두 버전의 키워드 통합 및 강화) ---
     private static final Pattern FAN_CUE = Pattern.compile(
             "(?i)(fan-?made|추측|루머|유출|소문|카더라|predicted|예상 스펙|추정|확정 아님|datamine|rumor|leak|unconfirmed|speculation)");
+    private static final Pattern SOURCE_URL = Pattern.compile("(https?://[\\w\\-._~:/?#\\[\\]@!$&'()*+,;=%]+)");
 
     // --- AuthorityScorer 가중치 임계값 ---
     private static final double OFFICIAL_THRESHOLD = 0.90;
@@ -60,12 +61,14 @@ public class SourceAnalyzerService {
         // 1. AuthorityScorer를 이용한 URL 기반 정밀 분석
         AuthorityScorer scorer = authorityScorerProvider.getIfAvailable();
         List<String> urls = extractUrls(context);
+        // A URL supplies provenance, while only the visible text can contain an assertion.
+        boolean hasFanCue = FAN_CUE.matcher(withoutSourceUrls(context)).find();
         if (scorer != null && !urls.isEmpty()) {
             try {
                 SourceCredibility judgedByScorer = judgeByWeightDistribution(scorer, urls);
                 // 명확한 판정이 나왔고, 내용에 루머 단서가 없다면 그 결과를 신뢰
                 // UNKNOWN is a valid weighted result; do not promote it via host heuristics.
-                if (!FAN_CUE.matcher(context).find()) {
+                if (!hasFanCue) {
                     return judgedByScorer;
                 }
             } catch (Exception e) {
@@ -75,7 +78,7 @@ public class SourceAnalyzerService {
         }
 
         // 2. 휴리스틱 폴백 분석
-        return judgeByHeuristics(context, urls);
+        return judgeByHeuristics(context, urls, hasFanCue);
     }
 
     private SourceCredibility judgeByWeightDistribution(AuthorityScorer scorer, List<String> urls) {
@@ -104,11 +107,10 @@ public class SourceAnalyzerService {
         return SourceCredibility.UNKNOWN;
     }
 
-    private SourceCredibility judgeByHeuristics(String context, List<String> urls) {
+    private SourceCredibility judgeByHeuristics(String context, List<String> urls, boolean hasFanCue) {
         HeuristicTally tally = tallyByHosts(urls);
 
         // 내용에 루머 키워드가 있거나, URL 대부분이 커뮤니티/블로그면 FAN_MADE_SPECULATION
-        boolean hasFanCue = FAN_CUE.matcher(context).find();
         if (hasFanCue) {
             // Authority and speculation describe source trust, not contradictory claims.
             return SourceCredibility.FAN_MADE_SPECULATION;
@@ -135,10 +137,32 @@ public class SourceAnalyzerService {
     }
 
     // --- Helper 메서드 ---
+    private static String withoutSourceUrls(String context) {
+        Matcher urls = SOURCE_URL.matcher(context);
+        StringBuilder visible = new StringBuilder(context.length());
+        while (urls.find()) {
+            String match = urls.group();
+            int depth = 0;
+            int end = 0;
+            for (; end < match.length(); end++) {
+                char character = match.charAt(end);
+                if (character == '(') {
+                    depth++;
+                } else if (character == ')') {
+                    if (depth == 0) break;
+                    depth--;
+                }
+            }
+            // The URL matcher also consumes Markdown's unmatched closing delimiter and adjacent text.
+            urls.appendReplacement(visible, Matcher.quoteReplacement(" " + match.substring(end)));
+        }
+        return urls.appendTail(visible).toString();
+    }
+
     private static List<String> extractUrls(String text) {
         if (text == null || text.isBlank()) return List.of();
         LinkedHashSet<String> out = new LinkedHashSet<>();
-        Matcher m = Pattern.compile("(https?://[\\w\\-._~:/?#\\[\\]@!$&'()*+,;=%]+)").matcher(text);
+        Matcher m = SOURCE_URL.matcher(text);
         while (m.find()) {
             out.add(m.group(1));
         }

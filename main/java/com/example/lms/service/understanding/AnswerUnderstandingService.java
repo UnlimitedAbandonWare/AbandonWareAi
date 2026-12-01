@@ -40,6 +40,8 @@ public class AnswerUnderstandingService {
 
     private final GeminiClient geminiClient;
     private final AnswerUnderstandingPromptBuilder promptBuilder;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.example.lms.llm.ChatGptOAuthRegistration chatGptOAuth;
     /** 관용 파서: LLM 산출물의 제어문자(개행 등) 허용 */
     private final ObjectMapper objectMapper = JsonMapper.builder()
             .enable(JsonReadFeature.ALLOW_UNESCAPED_CONTROL_CHARS)
@@ -68,10 +70,15 @@ public class AnswerUnderstandingService {
 
     /** Durable work carries its own approved budget/config; no origin request context is restored. */
     public Outcome understandDerived(String answer, String question, long approvedBudget, String approvedModel) {
+        return understandDerived(answer, question, approvedBudget, approvedModel, false);
+    }
+
+    public Outcome understandDerived(String answer, String question, long approvedBudget, String approvedModel,
+            boolean oauthOnly) {
         if (!understandingEnabled) return new Outcome(OutcomeKind.SKIPPED, null, "understanding_disabled");
         if (!java.util.Objects.equals(model, approvedModel))
             return new Outcome(OutcomeKind.SKIPPED, null, "understanding_config_changed");
-        try { return understandOutcome(answer, question, approvedBudget); }
+        try { return understandOutcome(answer, question, approvedBudget, oauthOnly); }
         catch (java.util.concurrent.CancellationException cancelled) { throw cancelled; }
         catch (RuntimeException failure) { return new Outcome(OutcomeKind.FAILURE, null, "understanding_failed"); }
     }
@@ -98,6 +105,11 @@ public class AnswerUnderstandingService {
     }
 
     public Outcome understandOutcome(String finalAnswer, String question, long remainingMillis) {
+        return understandOutcome(finalAnswer, question, remainingMillis,
+                com.example.lms.service.chat.ChatRunExecutionContext.requiresChatOAuth());
+    }
+
+    private Outcome understandOutcome(String finalAnswer, String question, long remainingMillis, boolean oauthOnly) {
         if (finalAnswer == null || finalAnswer.isBlank()) {
             return new Outcome(OutcomeKind.HEURISTIC_FALLBACK, fallback(finalAnswer), "empty_input");
         }
@@ -120,11 +132,18 @@ public class AnswerUnderstandingService {
             // call Gemini; generate() returns JSON wrapper { ok: true, data: "/* ... */" }
             String response;
             try (var call = com.example.lms.service.chat.ChatRunExecutionContext.interruptibleCall("http")) {
-                response = geminiClient.generate(answerUnderstandingPrompt)
-                        .block(Duration.ofMillis(waitMillis));
+                if (oauthOnly) {
+                    if (chatGptOAuth == null)
+                        throw com.example.lms.llm.ChatGptOAuthRegistration.unavailable("chatgpt_oauth_not_configured");
+                    response = chatGptOAuth.chatText(
+                            com.example.lms.service.chat.ChatRunExecutionContext.chatOAuthRequestedRoute(),
+                            answerUnderstandingPrompt, waitMillis, "answer_understanding");
+                } else {
+                    response = geminiClient.generate(answerUnderstandingPrompt).block(Duration.ofMillis(waitMillis));
+                }
             }
             if (response == null || response.isBlank()) {
-                throw new IllegalStateException("Empty response from Gemini");
+                throw new IllegalStateException("understanding_empty_provider_response");
             }
             // Extract the JSON payload.  The generate() helper returns a string
             // containing the JSON inside the "data" field if ok==true.  We

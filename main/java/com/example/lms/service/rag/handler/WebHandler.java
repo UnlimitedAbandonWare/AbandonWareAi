@@ -1,6 +1,7 @@
 package com.example.lms.service.rag.handler;
 
 import com.example.lms.service.rag.WebSearchRetriever;
+import com.example.lms.strategy.RetrievalOrderService.Source;
 import com.example.lms.trace.SafeRedactor;
 import dev.langchain4j.rag.content.Content;
 import dev.langchain4j.rag.query.Query;
@@ -29,6 +30,7 @@ public class WebHandler extends AbstractRetrievalHandler {
                 return true;
             }
 
+            RetrievalOrderExecutionTrace.fixedStart(Source.WEB);
             acc.addAll(retriever.retrieve(q));
             return true;
         } catch (Exception e) {

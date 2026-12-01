@@ -104,6 +104,7 @@ public final class AblationContributionTracker {
             ev.put("delta", rawScoreDelta);
             ev.put("rawScoreDelta", rawScoreDelta);
             ev.put("scoreDelta", scoreDelta);
+            ev.put("appliedScoreDrop", before - after);
             ev.put("dropRatio", dropRatio);
             ev.put("maxDrawdown", maxDrawdown);
             ev.put("expectedDelta", scoreDelta);
@@ -258,6 +259,9 @@ public final class AblationContributionTracker {
                 row.put("delta", eventRawScoreDelta(e));
                 row.put("rawScoreDelta", eventRawScoreDelta(e));
                 row.put("scoreDelta", round4(scoreDelta));
+                if (e.get("appliedScoreDrop") instanceof Number appliedDrop) {
+                    row.put("appliedScoreDrop", appliedDrop.doubleValue());
+                }
                 row.put("dropRatio", round4(asDouble(e.get("dropRatio"), 0.0)));
                 row.put("maxDrawdown", round4(asDouble(e.get("maxDrawdown"), maxDrawdown)));
                 row.put("expectedDelta", expectedDelta);
@@ -534,6 +538,9 @@ public final class AblationContributionTracker {
                 traceAnchor.put("delta", round4(rawScoreDelta));
                 traceAnchor.put("rawScoreDelta", round4(rawScoreDelta));
                 traceAnchor.put("scoreDelta", round4(delta));
+                if (e.get("appliedScoreDrop") instanceof Number appliedDrop) {
+                    traceAnchor.put("appliedScoreDrop", appliedDrop.doubleValue());
+                }
                 traceAnchor.put("dropRatio", round4(dropRatio));
                 traceAnchor.put("maxDrawdown", round4(maxDrawdown));
                 traceAnchor.put("p", round4(p));

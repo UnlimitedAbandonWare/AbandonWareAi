@@ -44,8 +44,8 @@ public class FactStatusClassifier {
     private LlmRouterAspect llmRouterAspect;
     @Value("${nova.orch.fact-status.api-first.enabled:true}")
     private boolean factStatusApiFirstEnabled = true;
-    @Value("${nova.orch.fact-status.api-first.route:api3}")
-    private String factStatusApiRoute = "api3";
+    @Value("${nova.orch.fact-status.api-first.route:chatgpt-oauth:auto}")
+    private String factStatusApiRoute = "chatgpt-oauth:auto";
     @Value("${nova.orch.fact-status.api-first.timeout-ms:2500}")
     private int factStatusApiTimeoutMs = 2500;
     @Value("${nova.orch.fact-status.api-first.max-tokens:512}")
@@ -57,8 +57,8 @@ public class FactStatusClassifier {
 
     private static final String CLASSIFICATION_TEMPLATE = """
         You are a classification model.
-        Read the Question, Context, and Draft Answer, then respond with exactly one token that best describes the situation:
-        PASS, CORRECTED, or INSUFFICIENT.
+        Read the Question, Context, and Draft Answer. Return only a JSON object with one string field "status".
+        Use PASS, CORRECTED, or INSUFFICIENT, for example {"status":"PASS"}.
 
         - PASS: The Draft is factually correct and fully supported by the Context.
         - CORRECTED: The Draft has factual errors, exaggerations, or omissions that need correction based on the Context.
@@ -97,7 +97,9 @@ public class FactStatusClassifier {
                 String factStatusClassificationPrompt = String.format(CLASSIFICATION_TEMPLATE, toNn(question), toNn(context), toNn(draft));
                 String rawResponse = callChatModel(llm, factStatusClassificationPrompt, observation);
                 if (isBlank(rawResponse)) {
-                    traceJudgeFailSoft("judge_empty_response");
+                    if (TraceStore.get("factStatusClassifier.judge.disabledReason") == null) {
+                        traceJudgeFailSoft("judge_empty_response");
+                    }
                     return heuristicStatus;
                 }
                 FactVerificationStatus llmStatus = parseLabel(rawResponse);
@@ -158,6 +160,7 @@ public class FactStatusClassifier {
      * LLM의 텍스트 응답을 FactVerificationStatus enum으로 파싱합니다.
      */
     private FactVerificationStatus parseLabel(String rawResponse) {
+        rawResponse = VerifierJsonReply.textOrLegacy(rawResponse, "status");
         if (rawResponse == null) return FactVerificationStatus.UNKNOWN;
 
         return switch (rawResponse.strip()) {
@@ -199,22 +202,28 @@ public class FactStatusClassifier {
             }
             var userMessage = UserMessage.from(factStatusClassificationPrompt);
             dev.langchain4j.model.chat.response.ChatResponse response = null;
-            if (factStatusApiFirstEnabled && llmRouterAspect != null) {
-                long apiWaitMs = factStatusApiTimeoutMs;
+            boolean authOnly = com.example.lms.service.chat.ChatRunExecutionContext.requiresChatOAuth();
+            if ((authOnly || factStatusApiFirstEnabled) && llmRouterAspect != null) {
+                long apiWaitMs = authOnly ? Math.max(12_000L, factStatusApiTimeoutMs) : factStatusApiTimeoutMs;
                 if (requestBudget != null) {
                     apiWaitMs = Math.min(apiWaitMs, Math.max(1L, requestBudget.remainingMillis()));
                 }
                 try {
-                    response = llmRouterAspect
-                            .apiAttempt(factStatusApiRoute, (int) apiWaitMs, factStatusApiMaxTokens)
-                            .chat(List.of(userMessage));
-                    observation.responseReceived(response);
+                    var apiModel = llmRouterAspect
+                            .apiAttempt(factStatusApiRoute, (int) apiWaitMs, factStatusApiMaxTokens);
+                    if (requestBudget == null) {
+                        response = apiModel.chat(List.of(userMessage));
+                        observation.responseReceived(response);
+                    } else {
+                        response = TimedChatModelCaller.chatResponse(apiModel, List.of(userMessage),
+                                Duration.ofMillis(apiWaitMs), "fact_status_classifier_api", factStatusApiRoute, observation);
+                    }
                     try {
                         TraceStore.put("factStatusClassifier.apiLane.used", Boolean.TRUE);
                     } catch (RuntimeException traceFailure) {
                         log.debug("[FactStatusClassifier] fail-soft stage={}", "apiLane.trace");
                     }
-                } catch (RuntimeException apiFailure) {
+                } catch (Exception apiFailure) {
                     TimedChatModelCaller.rethrowIfCancelledOrTerminal(apiFailure);
                     try {
                         TraceStore.put("factStatusClassifier.apiLane.failed", Boolean.TRUE);
@@ -222,6 +231,11 @@ public class FactStatusClassifier {
                                 SafeRedactor.traceLabelOrFallback(apiFailure.getMessage(), "unknown"));
                     } catch (RuntimeException traceFailure) {
                         log.debug("[FactStatusClassifier] fail-soft stage={}", "apiLane.trace");
+                    }
+                    if (authOnly) {
+                        traceJudgeFailSoft("chat_oauth_judge_unavailable");
+                        observation.finish("heuristic", false, "chat_oauth_judge_unavailable");
+                        return "";
                     }
                 }
             }

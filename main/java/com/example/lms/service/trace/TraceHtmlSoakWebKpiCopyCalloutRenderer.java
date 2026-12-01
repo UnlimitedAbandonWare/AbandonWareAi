@@ -57,7 +57,8 @@ final class TraceHtmlSoakWebKpiCopyCalloutRenderer {
                 "<div style='font-size:12px; color:#555; margin-bottom:8px;'>TraceStore keeps the latest 2-3 soak KPI lines for DC-0..DC-4 checks.</div>");
 
         sb.append("<div style='font-size:12px; color:#666; margin-bottom:8px;'>");
-        sb.append("Soak poll: <span class='mono'>/internal/probe/websoak-kpi/last?format=line</span> ");
+        sb.append("Local soak harness only (bootRun -PincludeSoakProbes=true): ");
+        sb.append("<span class='mono'>/internal/probe/websoak-kpi/last?format=line</span> ");
         sb.append("(<span class='mono'>X-Probe-Key</span> recommended; avoid <span class='mono'>?key=</span> in access logs) ");
         sb.append("- UI: <span class='mono'>/internal/probe/websoak-kpi/ui</span>");
         sb.append("</div>");

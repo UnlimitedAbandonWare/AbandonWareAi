@@ -28,6 +28,9 @@ public class RetrievalOrderService {
     private static final List<Source> VECTOR_KG_WEB = List.of(Source.VECTOR, Source.KG, Source.WEB);
     private static final List<Source> KG_FIRST = List.of(Source.KG, Source.WEB, Source.VECTOR);
     private static final double CFVM_MIN_DOMINANT_WEIGHT = 0.50d;
+    private static final String CFVM_RECOVERY_ORDER = "retrieval.order.cfvm.pending";
+
+    private record CfvmRecoveryOrder(List<Source> sources) {}
 
     private final Object failurePatterns;
 
@@ -51,6 +54,36 @@ public class RetrievalOrderService {
 
     private RetrievalOrderService(Object failurePatterns) {
         this.failurePatterns = failurePatterns;
+    }
+
+    public List<Source> decideOrder(String queryText, Map<String, Object> metadata) {
+        return switch (dynamicRoute(metadata)) {
+            case "DIRECT_ANSWER" -> publishOrder("DYNAMIC_RAG", List.of());
+            case "LIGHT", "LITE_RAG", "HYBRID_AGENTIC_RAG" ->
+                    publishOrder("DYNAMIC_RAG", VECTOR_KG_WEB);
+            case "GRAPH_RAG" -> publishOrder("DYNAMIC_RAG", KG_FIRST);
+            case "WEB_SEARCH_RAG" -> publishOrder("DYNAMIC_RAG", DEFAULT_ORDER);
+            default -> decideOrder(queryText);
+        };
+    }
+
+    public static String dynamicRoute(Map<String, Object> metadata) {
+        Object route = metadata == null ? null : metadata.get("rag.dynamic.route");
+        return route == null ? "" : String.valueOf(route).strip().toUpperCase(Locale.ROOT);
+    }
+
+    public static boolean graphEnabled(Map<String, Object> metadata) {
+        Object flag = metadata == null ? null : metadata.get("retrieval.kg.enabled");
+        if (flag != null) {
+            return switch (String.valueOf(flag).strip().toLowerCase(Locale.ROOT)) {
+                case "true", "1", "yes" -> true;
+                default -> false;
+            };
+        }
+        return switch (dynamicRoute(metadata)) {
+            case "DIRECT_ANSWER", "LIGHT", "LITE_RAG", "WEB_SEARCH_RAG" -> false;
+            default -> true;
+        };
     }
 
     public List<Source> decideOrder(String queryText) {
@@ -103,6 +136,12 @@ public class RetrievalOrderService {
             }
         }
 
+        if (TraceStore.get(CFVM_RECOVERY_ORDER) instanceof CfvmRecoveryOrder recovery) {
+            TraceStore.put("retrieval.order.cfvm.applied", Boolean.TRUE);
+            TraceStore.put("retrieval.order.cfvm.reason", "request_recovery_order_selected");
+            return publishOrder("CFVM", recovery.sources());
+        }
+
         List<Source> selected = strategyOrder(queryText);
         if (selected != null) {
             return selected;
@@ -140,6 +179,7 @@ public class RetrievalOrderService {
     }
 
     public boolean adjustFromCfvm(int activeTile, double[] weights) {
+        TraceStore.putInternal(CFVM_RECOVERY_ORDER, null);
         if (weights == null || weights.length == 0) {
             TraceStore.put("retrievalOrder.cfvmSnapshotFound", Boolean.FALSE);
             TraceStore.put("cfvm.retrievalOrderAdjusted", Boolean.FALSE);
@@ -169,22 +209,20 @@ public class RetrievalOrderService {
         }
         List<Source> recoveryPath;
         if (dominantSlot >= 6 || (vector > web && vector >= kg)) {
-            mode = "vector-first";
             recoveryPath = VECTOR_KG_WEB;
         } else if ((dominantSlot % 3) == 2 || (kg > web && kg > vector)) {
-            mode = "kg-first";
             recoveryPath = KG_FIRST;
         } else {
-            mode = "fixed";
             recoveryPath = DEFAULT_ORDER;
         }
+        // Keep the proposal on this request. A subsequent eligible decision owns publication.
+        TraceStore.putInternal(CFVM_RECOVERY_ORDER, new CfvmRecoveryOrder(recoveryPath));
         TraceStore.put("cfvm.retrievalOrderAdjusted", Boolean.TRUE);
         TraceStore.put("cfvm.retrievalOrderDisabledReason", "");
         TraceStore.put("retrievalOrder.cfvm.activeTile", activeTile);
         TraceStore.put("retrievalOrder.cfvm.dominantSlot", dominantSlot);
         TraceStore.put("cfvm.recoveryPath", recoveryPath.toString());
         TraceStore.put("cfvm.recoveryPathDisabledReason", "");
-        publishOrder("CFVM", recoveryPath);
         return true;
     }
 

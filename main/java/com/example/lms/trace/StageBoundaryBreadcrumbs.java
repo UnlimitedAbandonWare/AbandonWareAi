@@ -52,12 +52,23 @@ public final class StageBoundaryBreadcrumbs {
         List<BoundaryBreadcrumb> rows = new ArrayList<>();
         addIfPresent(rows, request(traceMeta, safePhase));
         addIfPresent(rows, orchestration(traceMeta, safePhase));
-        addIfPresent(rows, search(traceMeta, safePhase));
+        boolean webResultsReachedPrompt = "final".equals(safePhase)
+                && number(traceMeta.get("prompt.webCount"), 0) > 0;
+        if (webResultsReachedPrompt) {
+            TraceStore.put("mla.breadcrumb.step.search", null);
+        } else {
+            addIfPresent(rows, search(traceMeta, safePhase));
+        }
         addIfPresent(rows, prompt(traceMeta, safePhase));
         addIfPresent(rows, llm(traceMeta, safePhase));
         addIfPresent(rows, verification(traceMeta, safePhase));
         addIfPresent(rows, sse(traceMeta, safePhase));
         if (rows.isEmpty()) {
+            if (webResultsReachedPrompt) {
+                TraceStore.put("stageBoundary.count", 0);
+                TraceStore.put("stageBoundary.lastStage", null);
+                TraceStore.put("stageBoundary.lastFailureClass", null);
+            }
             return List.of();
         }
         sanitizeRiskyTraceKeys(traceMeta);

@@ -3,11 +3,14 @@ package com.example.lms.service.routing;
 import ai.abandonware.nova.orch.trace.OrchEventEmitter;
 import dev.langchain4j.model.chat.ChatModel;
 import com.example.lms.llm.DynamicChatModelFactory;
+import com.example.lms.llm.RequestedModelSelection;
 import com.example.lms.llm.RequestedModelTimeoutPolicy;
 import com.example.lms.debug.DebugEventStore;
 import com.example.lms.debug.DebugEventLevel;
 import com.example.lms.debug.DebugProbeType;
 import com.example.lms.search.TraceStore;
+import com.example.lms.routing.RoutingInvocation;
+import com.example.lms.routing.RoutingProfile.Role;
 import com.example.lms.trace.AblationContributionTracker;
 import com.example.lms.trace.SafeRedactor;
 import org.slf4j.Logger;
@@ -118,6 +121,10 @@ public class PolicyBasedModelRouter implements ModelRouter {
 
     @Override
     public ChatModel route(RouteSignal sig) {
+        return route(sig, false);
+    }
+
+    private ChatModel route(RouteSignal sig, boolean quietAvailability) {
         if (sig == null) {
             return defaultModel;
         }
@@ -156,7 +163,7 @@ public class PolicyBasedModelRouter implements ModelRouter {
 
         if (promote) {
             String highName = resolveModelName(highModel);
-            if (factory != null && !factory.canServe(highName)) {
+            if (factory != null && !canServe(highName, quietAvailability)) {
                 log.warn("[Router] promote blocked: highModelHash={} highModelLength={} reason=missing_credentials action=fastModel",
                         SafeRedactor.hashValue(highName), lengthOf(highName));
 
@@ -207,7 +214,7 @@ public class PolicyBasedModelRouter implements ModelRouter {
 
                 if (fastModel != null) {
                     String fastName = resolveModelName(fastModel);
-                    if (factory.canServe(fastName)) {
+                    if (canServe(fastName, quietAvailability)) {
                         try {
                             TraceStore.put("ml.router.promote.fallback", "fastModel");
                             TraceStore.put("ml.router.selectedHash", SafeRedactor.hashValue(fastName));
@@ -273,7 +280,15 @@ public class PolicyBasedModelRouter implements ModelRouter {
         String selectedKey;
         String reason = "existing_main";
         var mainRole = com.example.lms.routing.RoutingProfile.Role.MAIN_DEFAULT;
-        if (com.example.lms.llm.RequestedModelSelection.matches(requestedModel)) {
+        if (com.example.lms.service.chat.ChatRunExecutionContext.requiresChatOAuth()) {
+            if (toolsRequired)
+                throw new com.example.lms.llm.ModelSelectionException("responses_tools_unsupported");
+            if (factory == null)
+                throw com.example.lms.llm.ChatGptOAuthRegistration.unavailable("chatgpt_oauth_not_configured");
+            selectedKey = factory.requiredChatOAuthRoute(requestedModel);
+            selected = exactRequestedModel(selectedKey, targetMaxTokens);
+            reason = "chat_oauth_required";
+        } else if (com.example.lms.llm.RequestedModelSelection.matches(requestedModel)) {
             if (toolsRequired && com.example.lms.llm.ChatGptOAuthRegistration.isRoute(requestedModel))
                 throw new com.example.lms.llm.ModelSelectionException("responses_tools_unsupported");
             selected = exactRequestedModel(requestedModel, targetMaxTokens);
@@ -288,9 +303,20 @@ public class PolicyBasedModelRouter implements ModelRouter {
                 oauth = factory.automaticMainRoute();
             }
             if (oauth != null && factory.canServeQuietly(oauth)) {
-                selected = exactRequestedModel(oauth, targetMaxTokens);
-                selectedKey = oauth;
-                reason = "complex_main_oauth";
+                // A concrete catalog preference uses the ordinary non-strict factory path.
+                ChatModel preferred = apiFirstEnabled && requestedModel != null
+                        && requestedModel.startsWith("llmrouter.") && !"llmrouter.auto".equals(requestedModel)
+                        && RequestedModelSelection.prefersMainModel(requestedModel) && !hasBoundMainRoute()
+                        ? route(intent, riskLevel, verbosityHint, targetMaxTokens, requestedModel, true) : null;
+                if (preferred != null && preferred != fastModel && preferred != highModel && preferred != defaultModel) {
+                    selected = preferred;
+                    selectedKey = requestedModel;
+                    reason = "explicit_llmrouter_preferred";
+                } else {
+                    selected = exactRequestedModel(oauth, targetMaxTokens);
+                    selectedKey = oauth;
+                    reason = "complex_main_oauth";
+                }
             } else {
                 rememberLoadoutRouteRole(com.example.lms.routing.RoutingProfile.Role.MAIN_DEFAULT);
                 selected = route(intent, riskLevel, verbosityHint, targetMaxTokens, requestedModel);
@@ -324,8 +350,7 @@ public class PolicyBasedModelRouter implements ModelRouter {
                     if (factory == null) throw new IllegalStateException("routing_factory_unavailable");
                     // Explicit llmrouter.* preference stays the primary only when route()
                     // actually applied it (non-base bean); FallbackAware already wraps it,
-                    // so api-first fallback order is preserved. groq api3 must not shadow
-                    // a requested route as the default.
+                    // and preserves the API-first fallback order.
                     if (requestedModel != null && requestedModel.startsWith("llmrouter.")
                             && factory.canServeQuietly(requestedModel) && selected != null
                             && selected != fastModel && selected != highModel && selected != defaultModel) {
@@ -349,6 +374,12 @@ public class PolicyBasedModelRouter implements ModelRouter {
         } finally {
             com.example.lms.llm.RequestedModelSelection.mainConstructionModel(priorConstruction);
         }
+    }
+
+    private static boolean hasBoundMainRoute() {
+        return RoutingInvocation.current(Role.MAIN_DEFAULT).isPresent()
+                || RoutingInvocation.current(Role.MAIN_FAST).isPresent()
+                || RoutingInvocation.current(Role.MAIN_HIGH).isPresent();
     }
 
     @Override
@@ -417,7 +448,11 @@ public class PolicyBasedModelRouter implements ModelRouter {
 
     @Override
     public ChatModel route(String intent, String riskLevel, String verbosityHint, Integer targetMaxTokens) {
+        return route(intent, riskLevel, verbosityHint, targetMaxTokens, false);
+    }
 
+    private ChatModel route(String intent, String riskLevel, String verbosityHint,
+            Integer targetMaxTokens, boolean quietAvailability) {
         RouteSignal.Intent i = parseIntent(intent);
         RouteSignal.Verbosity v = parseVerbosity(verbosityHint);
         int maxTok = (targetMaxTokens != null && targetMaxTokens > 0) ? targetMaxTokens : 1024;
@@ -453,7 +488,7 @@ public class PolicyBasedModelRouter implements ModelRouter {
                 pref,
                 "mapped");
 
-        return route(sig);
+        return quietAvailability ? route(sig, true) : route(sig);
     }
 
     @Override
@@ -462,10 +497,16 @@ public class PolicyBasedModelRouter implements ModelRouter {
             String verbosityHint,
             Integer targetMaxTokens,
             String requestedModel) {
+        return route(intent, riskLevel, verbosityHint, targetMaxTokens, requestedModel, false);
+    }
+
+    private ChatModel route(String intent, String riskLevel, String verbosityHint,
+            Integer targetMaxTokens, String requestedModel, boolean quietAvailability) {
         if (com.example.lms.llm.RequestedModelSelection.matches(requestedModel)) {
             return exactRequestedModel(requestedModel, targetMaxTokens);
         }
-        ChatModel base = route(intent, riskLevel, verbosityHint, targetMaxTokens);
+        ChatModel base = quietAvailability ? route(intent, riskLevel, verbosityHint, targetMaxTokens, true)
+                : route(intent, riskLevel, verbosityHint, targetMaxTokens);
 
         String req = (requestedModel == null) ? null : requestedModel.trim();
         if (req == null || req.isBlank()) {
@@ -541,7 +582,7 @@ public class PolicyBasedModelRouter implements ModelRouter {
         }
 
         // RequestedModelGate: provider 미구성(OpenAI 키 없음 등)이면 요청 모델 무시
-        if (!factory.canServe(req)) {
+        if (!canServe(req, quietAvailability)) {
             String baseName = resolveModelName(base);
             log.warn("[Router] requestedModelHash={} requestedModelLength={} ignored_reason=provider_not_configured baseModelHash={} baseModelLength={} action=use_base_model",
                     SafeRedactor.hashValue(req), lengthOf(req), SafeRedactor.hashValue(baseName), lengthOf(baseName));
@@ -674,6 +715,10 @@ public class PolicyBasedModelRouter implements ModelRouter {
             }
             return base;
         }
+    }
+
+    private boolean canServe(String model, boolean quietAvailability) {
+        return quietAvailability ? factory.canServeQuietly(model) : factory.canServe(model);
     }
 
     private ChatModel exactRequestedModel(String requested, Integer maxTokens) {

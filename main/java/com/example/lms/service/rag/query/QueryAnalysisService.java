@@ -69,7 +69,7 @@ public class QueryAnalysisService {
     @Value("${query-analysis.api-first.enabled:true}")
     private boolean apiFirstEnabled;
 
-    @Value("${query-analysis.api-first.route:api3}")
+    @Value("${query-analysis.api-first.route:chatgpt-oauth:auto}")
     private String apiFirstRoute;
 
     @Value("${query-analysis.api-first.timeout-ms:1500}")

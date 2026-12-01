@@ -175,7 +175,15 @@ final class TraceHtmlWebAwaitEventsRenderer {
             detail = detail.substring(0, 240) + "...";
         }
 
-        sb.append("<tr data-ord='").append(globalIdx)
+        sb.append("<tr");
+        boolean timeout = timeoutFlags(event).any();
+        if (nonOkFlag || timeout) {
+            sb.append(" class='");
+            if (nonOkFlag) sb.append("trace-await-non-ok");
+            if (timeout) sb.append(nonOkFlag ? " trace-await-timeout" : "trace-await-timeout");
+            sb.append("'");
+        }
+        sb.append(" data-ord='").append(globalIdx)
                 .append("' data-stage='").append(escapeAttr(String.valueOf(stage).toLowerCase(Locale.ROOT)))
                 .append("' data-engine='").append(escapeAttr(engine))
                 .append("' data-cause='").append(escapeAttr(String.valueOf(cause).toLowerCase(Locale.ROOT)))
