@@ -70,7 +70,6 @@ FIX = {
     "jev": "https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Fapi-keys",
     "openai": "https://platform.openai.com/api-keys",
     "gemini": "https://aistudio.google.com/apikey",
-    "groq": "https://console.groq.com/keys",
     "anthropic": "https://console.anthropic.com/settings/keys",
     "mistral": "https://console.mistral.ai/api-keys",
     "openrouter": "https://openrouter.ai/settings/keys",
@@ -83,7 +82,6 @@ FIX = {
     "upstash_redis": "https://console.upstash.com",
     "serpapi": "https://serpapi.com/manage-api-key",
     "naver": "https://console.ncloud.com/",
-    "kakao": "https://developers.kakao.com",
     "brave": "https://api-dashboard.search.brave.com/app/keys",
     "tavily": "https://app.tavily.com",
     "ollama": "ollama serve / ollama ls (local)",
@@ -773,20 +771,6 @@ def check_naver(keyctx, http, _p):
     return naver.common.scrub_result(result, ki["value"])
 
 
-def check_kakao(keyctx, http, _p):
-    name, src, val = keyctx
-    row = _row("kakao", name, src, val)
-    if val is None:
-        return row
-    # Kakao Local is free-tier-only — 1-result keyword search, KakaoAK auth.
-    # https://developers.kakao.com/docs/latest/ko/local/dev-guide
-    r = http("GET", "https://dapi.kakao.com/v2/local/search/keyword.json?query=test&size=1",
-             {"Authorization": "KakaoAK " + val})
-    cls, detail = classify_generic(r)
-    return _finalize(row, [("ok" if cls == CLS_OK else "fail", cls, detail, r.latency_ms, {})],
-                     None)
-
-
 def check_upstash(keyctx, http, _p, provider, url_envs, tok_envs):
     uname, usrc, url = resolve_key(url_envs)
     tname, tsrc, tok = resolve_key(tok_envs)
@@ -829,9 +813,7 @@ PROVIDERS = [
     ("openai", ["OPENAI_API_KEY", "OPENAI_EMBED_FALLBACK_KEY"], check_openai),
     ("gemini", ["GEMINI_API_KEY", "GOOGLE_API_KEY"], check_gemini),
     ("ollama", [], check_ollama),
-    ("groq", ["GROQ_API_KEY"],
-     lambda k, h, p: _bearer_list_check(_row("groq", *k), k[2],
-                                        "https://api.groq.com/openai/v1/models", "groq", h)),
+
     ("anthropic", ["ANTHROPIC_API_KEY"], check_anthropic),
     ("mistral", ["MISTRAL_API_KEY"],
      lambda k, h, p: _bearer_list_check(_row("mistral", *k), k[2],
@@ -850,7 +832,6 @@ PROVIDERS = [
     ("pinecone", ["PINECONE_API_KEY"], check_pinecone),
     ("serpapi", ["SERPAPI_API_KEY"], check_serpapi),
     ("naver", [], check_naver),
-    ("kakao", ["KAKAO_REST_API_KEY"], check_kakao),
     ("upstash_vector", [],
      lambda k, h, p: check_upstash(k, h, p, "upstash_vector",
                                    ["UPSTASH_VECTOR_URL", "UPSTASH_VECTOR_REST_URL"],

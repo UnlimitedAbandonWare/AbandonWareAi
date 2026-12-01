@@ -32,7 +32,11 @@ WEBSEARCH_NAMES = frozenset({
     "google_search", "google_web_search", "web_search_query",
 })
 
-SKIP_MARKERS = ("[no-web]", "웹서치 없이", "웹 검색 없이", "웹검색 없이")
+SKIP_MARKERS = (
+    "[no-web]", "웹서치 없이", "웹 검색 없이", "웹검색 없이",
+    "do not web search", "don't web search", "do not search the web",
+    "don't search the web", "do not browse", "don't browse",
+)
 
 # --- Stop 인용 게이트 상수 ---
 # step.type 이 이 값이면 그 자체로 웹 조회가 일어난 증거(실측 transcript: SEARCH_WEB).
@@ -59,20 +63,22 @@ STOP_REASON = (
 STATE_MAX_AGE_S = 7 * 86400
 
 REMINDER = (
-    "[AWX] 이번 요청에 아직 웹서치를 안 했습니다. 답하기 전에 관련 공식 문서를 "
-    "웹서치로 최소 1회 확인하고, 답 끝에 출처: 줄을 다세요. "
-    "(사용자가 [no-web]이라고 하면 생략)"
+    "[AWX] 공개 웹 근거가 필요한 요청은 현재 저장소에 공통 명령이 있으면 "
+    "python -B scripts/devin_search_plugin.py research --host antigravity --query \"<다시 쓴 공개 질문>\"을 "
+    "먼저 사용하세요. 검색어는 공개 용어로 한정하고, 같은 질문은 영수증의 실행 ID를 "
+    "재사용하세요. 명령이 없거나 영수증이 폴백을 안내하면 네이티브 웹서치를 "
+    "한 번 사용하세요. 사용자의 웹 및 위임 제외 지시를 따르고 '출처:' 줄에 원문을 표시하세요."
 )
 
 OUT_INJECT = {"injectSteps": [{"ephemeralMessage": REMINDER}]}
 
 
-def _read_tail(path) -> str | None:
+def _read_tail(path, tail_bytes: int = TAIL_BYTES) -> str | None:
     try:
         size = os.stat(path).st_size
         with open(path, "rb") as fh:
-            if size > TAIL_BYTES:
-                fh.seek(size - TAIL_BYTES)
+            if size > tail_bytes:
+                fh.seek(size - tail_bytes)
             return fh.read().decode("utf-8", errors="replace")
     except (OSError, ValueError):
         return None
@@ -107,34 +113,25 @@ def decide(payload) -> str:
         text = _read_tail(transcript)
         if text is None:
             return "inject"
-        steps = []
-        for line in text.splitlines():
-            line = line.strip()
-            if not line:
-                continue
+        steps, last_user = _turn_state(text)
+        if last_user < 0:
+            # USER_INPUT이 꼬리 창 밖(transcript >TAIL_BYTES 또는 compacted):
+            # 파일 전체를 한 번 재스캔해 영구 false inject를 막는다.
             try:
-                step = json.loads(line)
-            except ValueError:
-                continue  # 마지막 잘린 줄 등
-            if isinstance(step, dict):
-                steps.append(step)
-        last_user = -1
-        for index, step in enumerate(steps):
-            if step.get("type") == "USER_INPUT":
-                last_user = index
+                size = os.stat(transcript).st_size
+            except (OSError, ValueError):
+                size = 0
+            if size > TAIL_BYTES:
+                wide = _read_tail(transcript, size)
+                if wide is not None:
+                    steps, last_user = _turn_state(wide)
         if last_user < 0:
             return "inject"
         markers = _user_text(steps[last_user]).lower()
         if any(marker in markers for marker in SKIP_MARKERS):
             return "skip_marker"
-        for step in steps[last_user + 1:]:
-            calls = step.get("tool_calls")
-            if not isinstance(calls, list):
-                continue
-            for call in calls:
-                if isinstance(call, dict) and str(
-                        call.get("name", "")).lower() in WEBSEARCH_NAMES:
-                    return "skip_searched"
+        if _web_done(steps, last_user):
+            return "skip_searched"
         return "inject"
     except Exception:
         return "inject"

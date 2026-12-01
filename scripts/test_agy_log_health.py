@@ -8,6 +8,7 @@ from scripts import agy_log_health as H
 
 _FAKE_KEY = "dead" + "beef" + "cafe" + "f00d" + "1234"
 _FAKE_TOKEN = "ya29." + "AAG" + "xyz789"
+_FAKE_SK = "sk-" + "a" * 32
 
 FIXTURE = "\n".join([
     'E1005 10:04:17.612222    1247 rules.go:459] Invalid rule trigger: CORTEX_MEMORY_TRIGGER_UNSPECIFIED',
@@ -63,6 +64,30 @@ class ScanLogTest(unittest.TestCase):
         self.assertEqual(report["agents_md_truncated_bytes"], 0)
         self.assertEqual(report["skill_parse_fail"]["files"], [])
 
+    def test_bounded_digest_on_large_log(self):
+        secret = "tok_" + "A1" * 40
+        lines = []
+        for i in range(300):
+            lines.append(
+                "E1005 10:04:11.809180     667 skills.go:241] Failed to parse skill file "
+                "C:\\proj\\.agents\\skills\\skill-%04d\\SKILL.md: bad frontmatter token=%s\n"
+                % (i, secret))
+        for i in range(300):
+            lines.append(
+                "E1002 14:53:46.885939     469 prehooks.go:43] failed to call custom "
+                "pre-invocation hook jsonhook__hook%04d_PreInvocation_0_0: JSON hook failed\n" % i)
+        report = H.scan_log(self._write("".join(lines)))
+        sp = report["skill_parse_fail"]
+        self.assertEqual(report["hook_fail"], 300)
+        self.assertEqual(sp["count"], 300)
+        self.assertEqual(sp["fileCount"], 300)
+        self.assertEqual(report["hook_fail_name_count"], 300)
+        self.assertLessEqual(len(sp["files"]), H.MAX_NAMES)
+        self.assertLessEqual(len(report["hook_fail_names"]), H.MAX_NAMES)
+        blob = json.dumps(report, ensure_ascii=False)
+        self.assertNotIn(secret, blob)
+        self.assertLess(len(blob), 60000)
+
     def test_newest_log_picks_latest_over_5kb(self):
         with tempfile.TemporaryDirectory() as td:
             small = os.path.join(td, "cli-20261005_999999.log")
@@ -85,6 +110,96 @@ class ScanLogTest(unittest.TestCase):
             self.assertEqual(H.newest_log(td), big_old)
             os.unlink(big_old)
             self.assertIsNone(H.newest_log(td))
+
+
+class TranscriptScanTest(unittest.TestCase):
+    def _write_tx(self, root, session, lines):
+        d = os.path.join(root, session, ".system_generated", "logs")
+        os.makedirs(d, exist_ok=True)
+        fp = os.path.join(d, "transcript.jsonl")
+        with open(fp, "w", encoding="utf-8") as fh:
+            for ln in lines:
+                fh.write(ln if ln.endswith("\n") else ln + "\n")
+        return fp
+
+    def _lines(self):
+        return [
+            json.dumps({"step_index": 1, "type": "GENERIC", "status": "DONE",
+                        "tool_calls": [{"name": "read_file", "args": {
+                            "Path": "\"C:\\\\proj\\\\scripts\\\\a.py\"",
+                            "StartLine": "1", "EndLine": "50"}}]}),
+            json.dumps({"step_index": 2, "type": "GENERIC", "status": "ERROR",
+                        "error": "file does not exist: C:\\miss.py "
+                                 "token=" + _FAKE_SK,
+                        "truncated_fields": ["content", "thinking"],
+                        "tool_calls": [{"name": "run_command", "args": {
+                            "CommandLine": "python x.py"}}]}),
+            json.dumps({"step_index": 3, "type": "GENERIC", "status": "DONE",
+                        "tool_calls": [{"name": "read_file", "args": {
+                            "Path": "C:/proj/scripts/a.py"}}]}),
+            json.dumps({"step_index": 4, "type": "GENERIC", "status": "DONE",
+                        "content": "RAW-PROSE-MARKER-123",
+                        "thinking": "THINK-MARKER-456"}),
+            "this is not json",
+        ]
+
+    def test_counts_and_schema(self):
+        with tempfile.TemporaryDirectory() as td:
+            self._write_tx(td, "sess-a", self._lines())
+            report = H.scan_transcripts(td, max_transcripts=5)
+        self.assertEqual(report["schemaVersion"], "awx.agy-transcript-health.v1")
+        self.assertEqual(report["transcriptCount"], 1)
+        self.assertEqual(report["transcriptsFound"], 1)
+        self.assertEqual(report["lines"], 5)
+        self.assertEqual(report["badLines"], 1)
+        self.assertEqual(report["toolCalls"],
+                         {"read_file": 2, "run_command": 1})
+        self.assertEqual(report["toolCallCount"], 3)
+        self.assertEqual(report["truncatedFields"],
+                         {"content": 1, "thinking": 1})
+        self.assertEqual(report["statusCounts"], {"DONE": 3, "ERROR": 1})
+        self.assertEqual(report["errorLines"], 1)
+        hot = {h["path"]: h for h in report["readHotspots"]}
+        self.assertEqual(hot["C:/proj/scripts/a.py"]["reads"], 2)
+        self.assertEqual(hot["C:/proj/scripts/a.py"]["sessions"], 1)
+        self.assertTrue(any("file does not exist" in k
+                            for k in report["errors"]))
+
+    def test_redaction_and_no_raw_prose(self):
+        with tempfile.TemporaryDirectory() as td:
+            self._write_tx(td, "sess-a", self._lines())
+            blob = json.dumps(H.scan_transcripts(td), ensure_ascii=False)
+        self.assertNotIn(_FAKE_SK, blob)
+        self.assertNotIn("RAW-PROSE-MARKER-123", blob)
+        self.assertNotIn("THINK-MARKER-456", blob)
+        self.assertNotIn("python x.py", blob)
+
+    def test_max_transcripts_picks_newest(self):
+        with tempfile.TemporaryDirectory() as td:
+            for i, sess in enumerate(("s-old", "s-mid", "s-new")):
+                fp = self._write_tx(td, sess, self._lines()[:1])
+                os.utime(fp, (1000 + i, 1000 + i))
+            report = H.scan_transcripts(td, max_transcripts=2)
+        self.assertEqual(report["transcriptsFound"], 3)
+        self.assertEqual(report["transcriptCount"], 2)
+        self.assertEqual([t["session"] for t in report["transcripts"]],
+                         ["s-new", "s-mid"])
+
+    def test_main_transcripts_mode(self):
+        with tempfile.TemporaryDirectory() as td:
+            self._write_tx(td, "sess-a", self._lines())
+            out = os.path.join(td, "out.json")
+            code = H.main(["--transcripts", "--brain-dir", td,
+                           "--max-transcripts", "5", "--out", out,
+                           "--quiet"])
+            self.assertEqual(code, 0)
+            with open(out, encoding="utf-8") as fh:
+                report = json.load(fh)
+            self.assertEqual(report["schemaVersion"],
+                             "awx.agy-transcript-health.v1")
+        with tempfile.TemporaryDirectory() as td:
+            code = H.main(["--transcripts", "--brain-dir", td, "--quiet"])
+            self.assertEqual(code, 2)
 
 
 if __name__ == "__main__":

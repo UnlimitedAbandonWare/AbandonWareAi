@@ -223,7 +223,7 @@ def main() -> int:
         try:
             if quota_hit_6h():
                 print("[Start-Agy-CLI] quota/429 hit in last 6h cli logs - "
-                      "close all agy windows and run: Agy-Auth.bat use <other-account>")
+                      "stop the affected request and hand off any outstanding work")
         except Exception:
             pass
         print("[Start-Agy-CLI] seed=var/agy-seed/latest.md")

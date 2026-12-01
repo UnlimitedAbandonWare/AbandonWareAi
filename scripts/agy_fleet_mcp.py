@@ -245,12 +245,14 @@ def agy_batch_slice(
 
 
 @_register_tool
-def agy_fleet_validate(plan_path: str, auto_route: bool = True, max_workers: int = 20) -> dict[str, Any]:
+def agy_fleet_validate(plan_path: str, auto_route: bool = True, max_workers: int = 20, worktree_root: str = "") -> dict[str, Any]:
     """Validate a 20-worker Devin fleet plan for file disjointness, model routing, and coordinator claim collisions."""
     p = _resolve_repo_path(plan_path)
     args = ["validate", "--plan", str(p), "--max-workers", str(int(max_workers))]
     if auto_route:
         args.append("--auto-route")
+    if worktree_root.strip():
+        args.extend(["--worktree-path", str(Path(worktree_root.strip()))])
     res = _run_script("devin_fleet_orchestrate.py", args, timeout=25)
     with contextlib.redirect_stdout(io.StringIO()):
         res["coordinator"] = _coord_summary()
@@ -269,6 +271,9 @@ def agy_fleet_launch(
     instruction_ref: str = "",
     sol_review_task: str = "",
     handoff_only: bool = False,
+    auto_sol_fallback: bool = False,
+    max_sol_fallback: int = 2,
+    worktree_root: str = "",
 ) -> dict[str, Any]:
     """Claim non-overlapping edit scopes via central_exec_coordinator and enqueue up to 20 Devin workers once."""
     _refresh_modules()
@@ -284,6 +289,8 @@ def agy_fleet_launch(
         args = ["advance", "--plan", str(p), "--manifest", str(manifest), "--agy-intake"]
         if handoff_only:
             args.append("--handoff-only")
+        if auto_sol_fallback:
+            args.extend(["--auto-sol-fallback", "--dynamic-sol-pool", "--max-sol-fallback", str(min(4, max(1, int(max_sol_fallback))))])
         if not manifest.is_file() or max_workers != 20:
             args.extend(["--slots", str(int(max_workers))])
         if instruction_ref:
@@ -314,6 +321,8 @@ def agy_fleet_launch(
         args.append("--sequential")
     if dry_run:
         args.append("--dry-run")
+    if worktree_root.strip():
+        args.extend(["--worktree-path", str(Path(worktree_root.strip()))])
     res = _run_script("devin_fleet_orchestrate.py", args, timeout=60)
     if isinstance(res, dict) and isinstance(res.get("workers"), list) and len(res["workers"]) > 20:
         res["workers"] = res["workers"][:20]
@@ -325,7 +334,9 @@ def _progress_digest(response: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(jobs, dict):
         return response
     keep = ("ok", "status", "manifest", "plan", "executionOwner", "slots",
-            "detailedCounts", "supervisor", "solReview", "reviewReceiptGaps")
+            "workspaceRoot", "hostBudget",
+            "detailedCounts", "supervisor", "solReview", "reviewReceiptGaps",
+            "devinRecoveryState", "solFallbackPolicy")
     return {key: response[key] for key in keep if key in response} | {
         "counts": dict(Counter(job["stage"] for job in jobs.values())),
         "registered": sum(bool(job.get("run_id")) for job in jobs.values()),
@@ -396,8 +407,10 @@ def agy_fleet_rebalance(
     max_respawn: int = 5,
     max_verify: int = 8,
     stall_sec: float = 300.0,
+    sol_fallback: bool = False,
+    max_sol_fallback: int = 2,
 ) -> dict[str, Any]:
-    """Verify unconfirmed DONE runs and compact+respawn context-polluted/stalled Devin workers (enforces 401/403/429 no-retry)."""
+    """Verify unconfirmed DONE runs, compact+respawn stalled Devin workers, and optionally execute SOL 6.2 fallback."""
     m_path = _resolve_repo_path(manifest_path)
     if not m_path.is_file():
         return {"ok": False, "error": f"manifest_not_found:{m_path}"}
@@ -409,6 +422,8 @@ def agy_fleet_rebalance(
             max_respawn=int(max_respawn),
             max_verify=int(max_verify),
             stall_sec=float(stall_sec),
+            sol_fallback=bool(sol_fallback),
+            max_sol_fallback=min(4, max(1, int(max_sol_fallback))),
         )
 
 

@@ -6,16 +6,16 @@ Covers D1-D4 of PASTE_DEVIN_AGY_ACCOUNT_SWITCH_RESILIENCE_20261005:
   - account masking + zero secret-like material in JSON artifacts
   - orchestra route-rules.json AGY_RESEARCH fallback
   - agy_session_seed.py --on-exit snapshot + --launcher resume line
-  - launcher/auth wiring present in Start-Agy-CLI.bat and agy_auth_switch.ps1
+  - retired launcher and auth stay detached from presence writes
 
-Runs fully offline: the presence state file is redirected to a temp file
-via AWX_AGY_PRESENCE_FILE; the only repo paths touched are the generated
-var/agy-seed/last_exit_context.json snapshot (a declared deliverable) and
-data/agent-handoff/agy-presence.json (restored at the end).
+Runs fully offline against temporary presence and seed files. Live presence
+and the desktop's resume checkpoint are independent of the test fixtures.
 
 Exits 0 with 'ALL PASS' on success, 1 otherwise.
 """
 
+import contextlib
+import io
 import json
 import os
 import re
@@ -24,15 +24,15 @@ import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
+
+import agy_session_seed as seed
 
 ROOT = Path(__file__).resolve().parent.parent
 PRESENCE_PY = ROOT / "scripts" / "agy_presence.py"
-SEED_PY = ROOT / "scripts" / "agy_session_seed.py"
 RULES = ROOT / "scripts" / "fixtures" / "orchestra" / "route-rules.json"
 BAT = ROOT / "Start-Agy-CLI.bat"
 PS1 = ROOT / "scripts" / "agy_auth_switch.ps1"
-SNAP = ROOT / "var" / "agy-seed" / "last_exit_context.json"
-REAL_PRESENCE = ROOT / "data" / "agent-handoff" / "agy-presence.json"
 KST = timezone(timedelta(hours=9))
 
 SECRETISH = re.compile(
@@ -55,9 +55,18 @@ def run_presence(*args, env=None):
                           capture_output=True, text=True, env=e, cwd=ROOT)
 
 
-def run_seed(*args):
-    return subprocess.run([sys.executable, "-B", str(SEED_PY), *args],
-                          capture_output=True, text=True, cwd=ROOT)
+def run_seed(root, snap, *args):
+    output = io.StringIO()
+    with patch.object(seed, "ROOT", root), patch.object(seed, "EXIT_SNAP", snap), \
+            patch.object(seed, "SEED", root / "latest.md"), \
+            patch.object(seed, "git", return_value=""), \
+            patch.object(seed, "recent_paste_files", return_value=[]), \
+            patch.object(seed, "recent_status_lines", return_value=["fixture handoff DONE"]), \
+            patch.object(seed, "quota_hit_6h", return_value=False), \
+            patch.object(sys, "argv", ["agy_session_seed.py", *args]), \
+            contextlib.redirect_stdout(output):
+        rc = seed.main()
+    return subprocess.CompletedProcess(args, rc, stdout=output.getvalue())
 
 
 def main() -> int:
@@ -152,44 +161,37 @@ def main() -> int:
               == "DEVIN_AUTONOMOUS_OR_CACHED_SEED")
 
         # --- T7 exit snapshot + resume line ---------------------------------
-        r = run_seed("--on-exit")
-        check("T7 --on-exit exit0", r.returncode == 0)
-        check("T7 snapshot written", SNAP.is_file())
-        snap = json.loads(SNAP.read_text(encoding="utf-8"))
-        check("T7 snapshot keys",
-              {"exitedAtKst", "lastWork"} <= set(snap))
-        blob = SNAP.read_text(encoding="utf-8")
-        check("T7 snapshot no secretish/email",
-              not SECRETISH.search(blob) and not EMAIL.search(blob))
-        r = run_seed("--launcher")
-        check("T7 launcher exit0", r.returncode == 0)
-        check("T7 resume line printed",
-              "[Start-Agy-CLI] resume:" in r.stdout)
+        with tempfile.TemporaryDirectory(prefix="agy-seed-") as directory:
+            seed_root = Path(directory)
+            snap_path = seed_root / "last_exit_context.json"
+            r = run_seed(seed_root, snap_path, "--on-exit")
+            check("T7 --on-exit exit0", r.returncode == 0)
+            check("T7 snapshot written", snap_path.is_file())
+            snap = json.loads(snap_path.read_text(encoding="utf-8"))
+            check("T7 snapshot keys", {"exitedAtKst", "lastWork"} <= set(snap))
+            blob = snap_path.read_text(encoding="utf-8")
+            check("T7 snapshot no secretish/email",
+                  not SECRETISH.search(blob) and not EMAIL.search(blob))
+            r = run_seed(seed_root, snap_path, "--launcher")
+            check("T7 launcher exit0", r.returncode == 0)
+            check("T7 resume line printed",
+                  "[Start-Agy-CLI] resume: fixture handoff DONE" in r.stdout)
 
-        # --- T8 launcher/auth wiring ----------------------------------------
+        # --- T8 retired entry points cannot write presence ----------------
         bat = BAT.read_text(encoding="utf-8")
-        check("T8 Start-Agy-CLI presence ONLINE",
-              "agy_presence" in bat and "ONLINE" in bat)
-        check("T8 Start-Agy-CLI presence OFFLINE+on-exit",
-              "OFFLINE" in bat and "--on-exit" in bat)
         ps1 = PS1.read_text(encoding="utf-8")
-        check("T8 agy_auth_switch presence wiring",
-              "agy_presence" in ps1 and "SWITCHING" in ps1)
+        reason = "antigravity_external_execution_disabled"
+        check("T8 CLI launcher retired without a presence writer",
+              reason in bat and "agy_presence" not in bat and "%*" not in bat)
+        check("T8 auth helper retired without a credential writer",
+              reason in ps1 and "agy_presence" not in ps1 and "CredWrite" not in ps1)
 
-        # --- leave the real SSOT reflecting the live agy.exe state --------
-        try:
-            tl = subprocess.run(["tasklist", "/FI", "IMAGENAME eq agy.exe",
-                                 "/FO", "CSV", "/NH"],
-                                capture_output=True, text=True).stdout
-            live = "agy.exe" in tl
-        except Exception:
-            live = False
-        real = "ONLINE" if live else "OFFLINE"
-        r = run_presence("set", "--status", real)
-        check(f"T9 real presence.json written ({real})",
-              r.returncode == 0 and REAL_PRESENCE.is_file())
-        blob = REAL_PRESENCE.read_text(encoding="utf-8")
-        check("T9 real presence no secretish/email",
+        # --- A fresh state remains readable after the simulated launcher exit. ---
+        r = run_presence("set", "--status", "OFFLINE", env=env)
+        check("T9 fixture presence written after exit", r.returncode == 0)
+        blob = Path(tmp.name).read_text(encoding="utf-8")
+        check("T9 fixture presence no secretish/email",
+              json.loads(blob)["status"] == "OFFLINE" and
               not SECRETISH.search(blob) and not EMAIL.search(blob))
     finally:
         try:

@@ -1,30 +1,4 @@
-﻿<#
-.SYNOPSIS
-  agy latest-model probe for Start-Agy-CLI.bat (Mode B, 2026-10-04).
-
-.DESCRIPTION
-  Runs `agy models` with a bounded timeout, reads the user's current model
-  override label from the newest cli.log line
-  `Propagating selected model override to backend: label="..."`, and prints
-  exactly one status line:
-
-    [agy-model] LATEST_OK <current-id> update=<OK|STALE|UNKNOWN>
-    [agy-model] NEWER_AVAILABLE <newer-id> (current: <label>) update=<...>
-    [agy-model] CHECK_SKIPPED <reason> update=<...>
-
-  Same family + same tier only: current gemini-X.Y-flash-high compares only
-  against other gemini-*.flash-high ids. Version compare is numeric
-  (3.10 > 3.9 > 3.8), never string sort.
-
-  Modes:
-    (default)  print the status line
-    -Pick      print ONLY the best same-family+tier id (for launcher capture);
-               empty output on any failure
-    -SelfTest  fixed-sample logic checks; exit 0 pass / 1 fail
-
-  Never blocks the launcher: every failure path prints CHECK_SKIPPED (or
-  nothing under -Pick) and exits 0.
-#>
+﻿# Offline model-list fixture self-test. Model lookup belongs to the official CLI.
 param(
     [switch]$Pick,
     [switch]$SelfTest,
@@ -33,15 +7,6 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-
-function Get-AgyExePath {
-    if ($env:AGY_EXE -and (Test-Path -LiteralPath $env:AGY_EXE -PathType Leaf)) { return $env:AGY_EXE }
-    $local = Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe'
-    if (Test-Path -LiteralPath $local -PathType Leaf) { return $local }
-    $cmd = Get-Command agy.exe -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
-    return $null
-}
 
 function Get-AgyUpdateState {
     # Built-in updater evidence -> OK | STALE | UNKNOWN (never throws).
@@ -69,53 +34,6 @@ function ConvertFrom-ModelListText {
         }
     }
     return ,$rows
-}
-
-function Get-ModelRows {
-    param([string]$Exe, [int]$TimeoutSec)
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $Exe
-    $psi.Arguments = 'models'
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $p = $null
-    try {
-        $p = [System.Diagnostics.Process]::Start($psi)
-        $outTask = $p.StandardOutput.ReadToEndAsync()
-        [void]$p.StandardError.ReadToEndAsync()   # drain stderr so agy never blocks
-        if (-not $p.WaitForExit($TimeoutSec * 1000)) {
-            try { $p.Kill() } catch {}
-            return $null
-        }
-        if ($p.ExitCode -ne 0) { return $null }
-        $rows = ConvertFrom-ModelListText -Text $outTask.Result
-        if ($rows.Count -eq 0) { return $null }
-        return ,$rows
-    } catch { return $null }
-    finally { if ($p) { $p.Dispose() } }
-}
-
-function Get-CurrentModelLabel {
-    # Last "selected model override" label from the newest cli log; $null = UNKNOWN.
-    try {
-        $base = Join-Path $env:USERPROFILE '.gemini\antigravity-cli'
-        $candidates = @()
-        $cli = Join-Path $base 'cli.log'
-        if (Test-Path -LiteralPath $cli -PathType Leaf) { $candidates += (Get-Item -LiteralPath $cli) }
-        $logDir = Join-Path $base 'log'
-        if (Test-Path -LiteralPath $logDir -PathType Container) {
-            $candidates += Get-ChildItem -LiteralPath $logDir -File -Filter '*.log' -ErrorAction SilentlyContinue
-        }
-        if ($candidates.Count -eq 0) { return $null }
-        $newest = $candidates | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-        $hit = Select-String -LiteralPath $newest.FullName `
-            -Pattern 'selected model override to backend: label="([^"]+)"' -ErrorAction SilentlyContinue |
-            Select-Object -Last 1
-        if ($hit -and $hit.Matches.Count -gt 0) { return $hit.Matches[0].Groups[1].Value }
-        return $null
-    } catch { return $null }
 }
 
 function ConvertTo-ModelInfo {
@@ -264,43 +182,5 @@ gpt-oss-120b-medium`tGPT-OSS 120B (Medium)
 
 if ($SelfTest) { Invoke-SelfTest }
 
-if ($FlashMaxEffort) {
-    # One word: the highest effort tier currently offered for gemini-*-flash
-    # (low|medium|high|xhigh|max). Falls back to 'high' on any failure so a
-    # launcher always has a safe Flash-valid value.
-    $exeFm = Get-AgyExePath
-    $rowsFm = $null
-    if ($exeFm) { $rowsFm = Get-ModelRows -Exe $exeFm -TimeoutSec $TimeoutSeconds }
-    $mxFm = $null
-    if ($rowsFm) { $mxFm = Get-MaxEffortForTier -Rows $rowsFm -TierPrefix 'flash' }
-    if (-not $mxFm) { $mxFm = 'high' }
-    Write-Output $mxFm
-    exit 0
-}
-
-$update = Get-AgyUpdateState
-$exe = Get-AgyExePath
-if (-not $exe) {
-    if (-not $Pick) { Write-Output "[agy-model] CHECK_SKIPPED agy.exe-not-found update=$update" }
-    exit 0
-}
-$rows = Get-ModelRows -Exe $exe -TimeoutSec $TimeoutSeconds
-if ($null -eq $rows) {
-    if (-not $Pick) { Write-Output "[agy-model] CHECK_SKIPPED agy-models-timeout-or-failed update=$update" }
-    exit 0
-}
-$label = Get-CurrentModelLabel
-$res = Resolve-ModelStatus -Rows $rows -CurrentLabel $label
-
-if ($Pick) {
-    if ($res.kind -ne 'CHECK_SKIPPED') { Write-Output $res.id }
-    exit 0
-}
-
-$curTag = [string]([char]0xD604) + [string]([char]0xC7AC)   # "현재"
-switch ($res.kind) {
-    'LATEST_OK'       { Write-Output "[agy-model] LATEST_OK $($res.id) update=$update" }
-    'NEWER_AVAILABLE' { Write-Output "[agy-model] NEWER_AVAILABLE $($res.id) ($curTag $($res.currentLabel)) update=$update" }
-    default           { Write-Output "[agy-model] CHECK_SKIPPED $($res.reason) update=$update" }
-}
-exit 0
+Write-Output '[agy-model] CHECK_SKIPPED antigravity_external_execution_disabled'
+exit 3

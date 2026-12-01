@@ -3,7 +3,15 @@
 """
 Apply build-fix actions to this repository. Idempotent and offline.
 """
-import os, re, sys, pathlib
+import argparse, fnmatch, os, re, sys, pathlib
+
+# [WHY 2026-11-09] cp949 콘솔에서 한글/em-dash 도움말 출력이 UnicodeEncodeError로
+# 죽지 않게 stdout/stderr을 UTF-8 replace로 고정한다.
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError):
+        pass
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -12,11 +20,21 @@ JAVA_RELEASE = os.environ.get("JAVA_RELEASE", "17")
 LOMBOK_VERSION = os.environ.get("LOMBOK_VERSION", "1.18.30")
 SPRING_BOOT_VERSION = os.environ.get("SPRING_BOOT_VERSION", "3.1.5")
 
-def find_files(glob_patterns):
-    for pat in glob_patterns:
-        for p in ROOT.rglob(pat):
-            if p.is_file():
-                yield p
+# [WHY 2026-11-09] build/.gradle/.git/bin (+node_modules/data/var, 빌드 스크립트가
+# 존재할 수 없는 대량 디렉터리)을 프루닝한다 — rglob 전체 순회는 dry-run 1초
+# 예산을 넘기고 산출물 속 .gradle.kts 까지 오인한다.
+SKIP_DIRS = {"build", ".gradle", ".git", "bin", "node_modules", "data", "var",
+             "scratch", "caches"}
+
+def find_files(glob_patterns, root=None):
+    root = pathlib.Path(root) if root else ROOT
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        for name in filenames:
+            if any(fnmatch.fnmatch(name, pat) for pat in glob_patterns):
+                p = pathlib.Path(dirpath) / name
+                if p.is_file():
+                    yield p
 
 def read(p): 
     return p.read_text(encoding="utf-8", errors="ignore")
@@ -87,9 +105,9 @@ tasks.withType(JavaCompile::class.java) {
 """
     return text + "\n" + snippet + "\n"
 
-def patch_gradle_kts_files():
+def patch_gradle_kts_files(root, apply):
     modified = []
-    for path in find_files(["*.gradle.kts"]):
+    for path in find_files(["*.gradle.kts"], root):
         txt = read(path)
         orig = txt
         txt = ensure_repo_maven_central_kts(txt)
@@ -99,38 +117,56 @@ def patch_gradle_kts_files():
             txt = ensure_spring_boot_plugin_kts(txt, SPRING_BOOT_VERSION)
         txt = ensure_encoding_kts(txt)
         if txt != orig:
-            write(path, txt)
-            modified.append(str(path.relative_to(ROOT)))
+            if apply:
+                write(path, txt)
+            modified.append(str(path.relative_to(root)))
     return modified
 
-def ensure_gradlew_script():
-    gradlew = ROOT / "gradlew"
+def ensure_gradlew_script(root, apply):
+    gradlew = pathlib.Path(root) / "gradlew"
     created = []
     if gradlew.exists():
         content = read(gradlew)
         if "exec ./gradlew-real" in content:
-            real = ROOT / "gradlew-real"
+            real = pathlib.Path(root) / "gradlew-real"
             script = """#!/usr/bin/env sh
 DIR="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
 JAVA="${JAVA_HOME:+$JAVA_HOME/bin/java}"
 JAVA="${JAVA:-java}"
 exec "$JAVA" -classpath "$DIR/gradle/wrapper/gradle-wrapper.jar" org.gradle.wrapper.GradleWrapperMain "$@"
 """
-            real.write_text(script, encoding="utf-8")
-            os.chmod(real, 0o755)
-            created.append(str(real.relative_to(ROOT)))
+            if apply:
+                real.write_text(script, encoding="utf-8")
+                os.chmod(real, 0o755)
+            created.append(str(real.relative_to(root)))
     return created
 
-def main():
-    modified = patch_gradle_kts_files()
-    created = ensure_gradlew_script()
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description="Apply Gradle build-fix actions to this repository. "
+                    "Idempotent and offline. 기본은 dry-run — 실제 쓰기는 --apply 필요.")
+    ap.add_argument("--apply", action="store_true",
+                    help="변경을 실제 파일에 적용")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="미리보기만 (기본 동작; --apply와 동시 지정 시 우선)")
+    ap.add_argument("--root", default=str(ROOT),
+                    help="대상 리포지토리 루트 (기본: 스크립트 상위)")
+    args = ap.parse_args(argv)
+    root = pathlib.Path(args.root).resolve()
+    apply = args.apply and not args.dry_run
+
+    modified = patch_gradle_kts_files(root, apply)
+    created = ensure_gradlew_script(root, apply)
     if modified:
-        print("[apply_matrix_fixes] Modified files:")
+        print("[apply_matrix_fixes] %s files:" % (
+            "Modified" if apply else "DRY-RUN would modify"))
         for m in modified: print(" -", m)
     if created:
-        print("[apply_matrix_fixes] Created:")
+        print("[apply_matrix_fixes] %s:" % (
+            "Created" if apply else "DRY-RUN would create"))
         for c in created: print(" -", c)
-    print("[apply_matrix_fixes] Done")
+    print("[apply_matrix_fixes] Done (%s)" % ("APPLY" if apply else "DRY-RUN"))
+    return 0
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
