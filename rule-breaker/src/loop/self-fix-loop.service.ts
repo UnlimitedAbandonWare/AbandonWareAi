@@ -1,0 +1,173 @@
+import { Injectable, Logger } from '@nestjs/common';
+import * as fs from 'fs';
+import * as path from 'path';
+import { Evidence, FileChange, IterationRecord, NegativeOut, RbTask, RunRecord } from '../contracts/types';
+import { compressIters, riskStates } from './ledger';
+import { RbConfigService } from '../config/rb-config.service';
+import { BranchesService } from '../branches/branches.service';
+import { ArbiterService } from '../arbiter/arbiter.service';
+import { SecretGateService } from '../policy/secret-gate.service';
+import { SandboxRunnerService } from '../tools/sandbox-runner.service';
+import { MetricsService } from '../metrics/metrics.service';
+import { GpuSamplerService } from '../metrics/gpu-sampler.service';
+
+/**
+ * Hermes self-fix loop: explore(+) -> implement(=) -> verify(tests) -> critique(-) -> arbitrate(evidence) -> analyze failure -> repeat.
+ * Verdicts accumulate in a ledger that every branch reads next iteration.
+ */
+@Injectable()
+export class SelfFixLoopService {
+  private readonly log = new Logger('SelfFixLoop');
+  constructor(private readonly cfg: RbConfigService, private readonly br: BranchesService, private readonly arb: ArbiterService,
+              private readonly gate: SecretGateService, private readonly sandbox: SandboxRunnerService,
+              private readonly metrics: MetricsService, private readonly gpu: GpuSamplerService) {}
+
+  persist(run: RunRecord): void {
+    fs.writeFileSync(this.cfg.dataPath('runs', `${run.runId}.json`), JSON.stringify(run, null, 1), 'utf8');
+  }
+
+  async execute(run: RunRecord): Promise<RunRecord> {
+    const task = run.task; const L = this.cfg.cfg.loop;
+    const maxIt = Math.min(task.maxIterations || L.maxIterations, 8);
+    const t0 = Date.now(); // ARCH-06: whole-run wall-clock budget (config loop.runBudgetMs, default 30 min)
+    const budgetMs = Number((L as { runBudgetMs?: number }).runBudgetMs) || 30 * 60 * 1000;
+    const deadline = t0 + budgetMs;
+    const applied = new Map<string, string>(); // ARCH-04: cumulative patch state carried across iterations
+    const tracker = this.gpu.track(2000);
+    run.status = 'running'; this.persist(run);
+    this.metrics.emit({ runId: run.runId, type: 'run_start', data: { source: task.source, mode: task.mode, hasTest: !!task.testCommand } });
+    try {
+      const g = this.gate.evaluate(task); run.gate = g;
+      this.metrics.emit({ runId: run.runId, type: 'gate', data: { sensitive: g.sensitive, allowed: g.allowed, needsUserOk: g.needsUserOk, reasons: g.reasons } });
+      if (!g.allowed) { run.status = 'blocked'; run.error = g.reasons.join('; '); return run; }
+      if (g.needsUserOk) { run.status = 'blocked'; run.error = `needs_user_ok: ${g.reasons.join('; ')}`; return run; }
+      if (g.sensitive) {
+        const op = await this.withBudget(() => this.br.localPermissionOpinion(g.redactedGoal), deadline);
+        this.metrics.emit({ runId: run.runId, type: 'gate', data: { localGatekeeper: op.allow, reason: op.reason.slice(0, 300) } });
+        if (!op.allow) { run.status = 'blocked'; run.error = `local_gatekeeper_denied: ${op.reason}`; return run; }
+      }
+      const goal = g.redactedGoal + (g.redactedContext ? `\n\nCONTEXT:\n${g.redactedContext}` : '');
+      let lastNeg: NegativeOut | null = null;
+      for (let n = 1; n <= maxIt; n++) {
+        if (Date.now() >= deadline) { run.status = 'escalated'; run.error = `run_budget_exceeded:${budgetMs}ms`; break; }
+        const it: IterationRecord = { n }; run.iterations.push(it);
+        const priors = compressIters(run.iterations.slice(0, -1)); // ARCH-05: bounded ledger view w/ risk-state line
+        // (+) positive explore — web search only with redacted text, never for sensitive tasks
+        const p = await this.withBudget(() => this.br.positive(task, goal, priors, !g.sensitive), deadline);
+        it.positive = p.out; this.emitBranch(run.runId, n, it.positive);
+        // (=) neutral implement — sees original files plus the cumulative patch state (ARCH-04)
+        const files = this.relevantFiles(task) + this.cumulativeBlock(applied);
+        it.neutral = await this.withBudget(() => this.br.neutral(task, goal, priors, p.out.parsed, lastNeg, files), deadline);
+        this.emitBranch(run.runId, n, it.neutral);
+        const neuParsed = it.neutral?.parsed ?? null;
+        // verify: execute
+        const evidence: Evidence[] = [];
+        let policyBlocked: string | undefined;
+        if (task.mode === 'live' && task.workdir && task.testCommand) {
+          const chk = this.gate.checkCommand(task.testCommand);
+          if (!chk.ok) policyBlocked = chk.reason;
+          else {
+            const dir = this.sandbox.prepare(run.runId, n, task.workdir);
+            for (const f of neuParsed?.files || []) applied.set(f.path, f.content); // next iteration builds on this one
+            const cumulative: FileChange[] = [...applied.entries()].map(([fp, c]) => ({ path: fp, content: c }));
+            const written = this.sandbox.apply(dir, cumulative);
+            evidence.push({ kind: 'static', ok: written.length > 0, summary: `applied ${written.length} file(s) cumulatively: ${written.join(', ')}` });
+            const remainSec = Math.max(1, Math.min(300, Math.floor((deadline - Date.now()) / 1000)));
+            evidence.push(await this.withBudget(() => this.sandbox.run(task.testCommand!, dir, remainSec), deadline));
+          }
+        } else {
+          evidence.push({ kind: 'static', ok: !!neuParsed, summary: neuParsed ? 'neutral output parsed' : `neutral parse error: ${it.neutral?.parseError}` });
+        }
+        // (-) negative critique with execution evidence
+        const evSum = evidence.map((e) => `${e.kind} ok=${e.ok} exit=${e.exitCode ?? '-'}\n${e.summary}`).join('\n---\n');
+        it.negative = await this.withBudget(() => this.br.negative(task, goal, priors, neuParsed, evSum, g.localOnly), deadline);
+        this.emitBranch(run.runId, n, it.negative); lastNeg = it.negative?.parsed || null;
+        // arbitrate
+        const parseErrors = [it.positive, it.neutral, it.negative].filter((b) => b && !b.parsed).map((b) => `${b!.branch}_parse:${b!.parseError}`);
+        it.verdict = this.arb.judge({ iteration: n, maxIterations: maxIt, acceptScore: L.acceptScore, pos: it.positive?.parsed || null, neu: neuParsed, neg: it.negative?.parsed || null, evidence, hasTest: !!(task.mode === 'live' && task.testCommand && task.workdir), policyBlocked, parseErrors });
+        this.metrics.emit({ runId: run.runId, type: 'verdict', data: { n, decision: it.verdict.decision, score: it.verdict.score, failureCauses: it.verdict.failureCauses, confirmed: it.verdict.confirmedRisks, discounted: it.verdict.discountedRisks, riskStates: riskStates(run.iterations).map((s) => `${s.id}:${s.state}`), elapsedMs: Date.now() - t0, budgetMs } });
+        this.persist(run);
+        if (it.verdict.decision === 'accept') { run.status = 'accepted'; break; }
+        if (it.verdict.decision === 'reject') { run.status = 'failed'; break; }
+        if (it.verdict.decision === 'escalate') { run.status = 'escalated'; break; }
+        const fa = await this.withBudget(() => this.br.failureAnalysis(goal, it), deadline);
+        it.failureAnalysis = fa.text;
+      }
+      // independent final verification by SOL (skipped for local-only/sensitive work)
+      const last = run.iterations[run.iterations.length - 1];
+      if (run.status === 'accepted' && L.finalVerifyWithSol && !g.localOnly && task.negativeProvider !== 'local') {
+        run.finalVerify = await this.withBudget(() => this.br.negative(task, goal, compressIters(run.iterations), last?.neutral?.parsed || null, 'final review of accepted solution', false, true), deadline);
+        if (!run.finalVerify.llm.ok || !run.finalVerify.parsed) {
+          run.status = 'escalated'; run.error = 'final_verify_unavailable';
+        } else {
+          const crit = run.finalVerify.parsed.risks.filter((r) => r.severity === 'critical' && r.evidence);
+          if (crit.length) { run.status = 'escalated'; run.error = `final_verify_critical:${crit.map((r) => r.id).join(',')}`; }
+        }
+      }
+      if (run.status === 'running') run.status = 'escalated';
+    } catch (e: any) {
+      run.status = e instanceof RunBudgetExceeded ? 'escalated' : 'error';
+      run.error = String(e?.message || e).slice(0, 500);
+    } finally {
+      run.gpuPeakMiB = await tracker.stop();
+      run.finishedAt = new Date().toISOString();
+      this.persist(run);
+      this.metrics.emit({ runId: run.runId, type: 'run_end', data: { status: run.status, iterations: run.iterations.length, gpuPeakMiB: run.gpuPeakMiB } });
+    }
+    return run;
+  }
+
+  /** Ends orchestration on expiry; it does not cancel an already-started provider operation. */
+  private async withBudget<T>(start: () => Promise<T>, deadline: number): Promise<T> {
+    const remain = deadline - Date.now();
+    if (remain <= 0) throw new RunBudgetExceeded();
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new RunBudgetExceeded()), remain); });
+    try {
+      const result = await Promise.race([start(), timeout]);
+      if (Date.now() >= deadline) throw new RunBudgetExceeded();
+      return result;
+    } finally { if (timer) clearTimeout(timer); }
+  }
+
+  /** Shows neutral the cumulative patch state already applied to the sandbox so it preserves earlier fixes (ARCH-04). */
+  private cumulativeBlock(applied: Map<string, string>): string {
+    if (!applied.size) return '';
+    const parts = ['\n\nCUMULATIVE PATCH STATE (already applied to the sandbox; keep these changes unless intentionally reverting):'];
+    let budget = 16000;
+    for (const [p, c] of applied) {
+      const s = c.slice(0, 6000);
+      if (budget - s.length < 0) break;
+      parts.push(`### ${p}\n${s}`); budget -= s.length;
+    }
+    return parts.join('\n');
+  }
+
+  private emitBranch(runId: string, n: number, b: { branch: string; llm: any; parsed: unknown; temperature: number }): void {
+    this.metrics.emit({ runId, type: 'branch', data: { n, branch: b.branch, provider: b.llm.provider, model: b.llm.model, ok: b.llm.ok, parsed: !!b.parsed, temperature: b.temperature, promptTokens: b.llm.usage.promptTokens, completionTokens: b.llm.usage.completionTokens, latencyMs: b.llm.latencyMs, error: b.llm.error } });
+  }
+
+  private relevantFiles(task: RbTask): string {
+    if (!task.workdir || !fs.existsSync(task.workdir)) return '';
+    const out: string[] = []; let budget = 24000;
+    const walk = (d: string, depth: number) => {
+      if (depth > 3 || budget <= 0) return;
+      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+        if (['node_modules', '.git', 'dist', 'var', 'build'].includes(e.name) || e.name.startsWith('.env')) continue;
+        const p = path.join(d, e.name);
+        if (e.isDirectory()) walk(p, depth + 1);
+        else if (/\.(ts|js|json|java|py|md)$/.test(e.name) && fs.statSync(p).size < 12000 && budget > 0) {
+          const rel = path.relative(task.workdir!, p); const c = fs.readFileSync(p, 'utf8');
+          const red = this.gate.redact(c).text; out.push(`### ${rel}\n${red}`); budget -= red.length;
+        }
+      }
+    };
+    walk(task.workdir, 0);
+    return out.join('\n\n');
+  }
+}
+
+/** Separates deadline expiry from policy denial and ordinary execution failures. */
+class RunBudgetExceeded extends Error {
+  constructor() { super('run_budget_exceeded'); }
+}
