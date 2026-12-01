@@ -16,4 +16,4 @@ Use the official GitHub app if available for the selected workspace and surface.
 
 > For UnlimitedAbandonWare/AbandonWareAi, use the URL and source SHA I supply. Read INDEX and LATEST or the exact-SHA fallback I supply. Return the source branch, the resolved commit SHA, one relevant changed symbol with its exact-SHA source link, and the observed test status. Say which items you could not verify.
 
-For a Codex handoff include the source branch and SHA, relevant exact links, observed test status, the desired outcome and a runnable acceptance check. Codex verifies the live branch and source before making a scoped change. See [operations](OPERATIONS.md) for the return path and skill selection.
+For Codex Desktop and a manually opened official Antigravity session, supply the same source branch, source SHA and immutable GitHub context commit link. Each session can use the GitHub files above and report the source SHA and context commit it read. Include the observed test status, desired outcome and a runnable acceptance check. See [operations](OPERATIONS.md) for the return path and skill selection.

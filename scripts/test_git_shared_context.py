@@ -222,9 +222,10 @@ public class Sample {
 
     def test_reconcile_last_unhandled_push_with_old_validator(self):
         published = self.push_and_publish()
-        self.write(self.file, "def scheduled():\n    return 2\n")
-        latest = self.commit("final event has no runner")
-        self.git("push", "origin", self.branch)
+        for revision in range(2, 7):
+            self.write(self.file, f"def scheduled():\n    return {revision}\n")
+            latest = self.commit(f"unhandled push {revision}")
+            self.git("push", "origin", self.branch)
         self.git("reset", "--hard", self.initial)
         with patch.object(context, "verify_checkout") as verify:
             receipt = self.publish(reconcile=True)
@@ -250,6 +251,35 @@ public class Sample {
         self.git("remote", "set-url", "origin", context.REPO)
         with self.assertRaisesRegex(context.ContextError, "fixture-origin-must-be-local"):
             self.publish()
+
+    def test_network_bootstrap_binds_approval_to_current_source_and_validator(self):
+        self.git("push", "origin", self.branch)
+        with patch.object(context, "approved_remote"), patch.object(context, "verify_hook"), patch.object(
+            context, "verify_checkout"
+        ), patch.dict(context.os.environ, {"AWX_PUBLISH_APPROVED": "1"}):
+            with self.assertRaisesRegex(context.ContextError, "context-seed-sha-mismatch"):
+                context.publish(self.root, self.branch, "origin", time.monotonic(), seed_sha="a" * 40)
+            self.write(self.file, "def concurrent():\n    pass\n")
+            current = self.commit("new source")
+            self.git("push", "origin", self.branch)
+            self.git("reset", "--hard", self.initial)
+            with self.assertRaisesRegex(context.ContextError, "context-seed-validator-mismatch"):
+                context.publish(self.root, self.branch, "origin", time.monotonic(),
+                                reconcile=True, seed_sha=current)
+            self.assertIsNone(context.remote_head(self.root, "origin", self.ref))
+            self.git("reset", "--hard", current)
+            with patch.dict(context.os.environ, {"AWX_PUBLISH_APPROVED": ""}):
+                with self.assertRaisesRegex(context.ContextError, "publication-approval-absent"):
+                    context.publish(self.root, self.branch, "origin", time.monotonic(), seed_sha=current)
+            seeded = context.publish(self.root, self.branch, "origin", time.monotonic(), seed_sha=current)
+        self.assertEqual(seeded["sourceSha"], current)
+        self.assertEqual(seeded["validatorSha"], current)
+        self.assertEqual(seeded["contextCommit"], context.remote_head(self.root, "origin", self.ref))
+        self.assertEqual(self.git("rev-list", "--count", seeded["contextCommit"]), "1")
+        with patch.object(context, "approved_remote"):
+            repeat = context.publish(self.root, self.branch, "origin", time.monotonic())
+        self.assertEqual(repeat["result"], "unchanged")
+        self.assertEqual(repeat["contextCommit"], seeded["contextCommit"])
 
     def test_network_publication_requires_approval_and_current_guard(self):
         self.push_and_publish()

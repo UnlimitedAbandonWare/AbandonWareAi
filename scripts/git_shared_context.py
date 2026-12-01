@@ -54,7 +54,9 @@ MAX_SOURCE_BYTES = 384 * 1024
 
 
 class ContextError(Exception):
-    pass
+    def __init__(self, reason, **receipt):
+        super().__init__(reason)
+        self.receipt = receipt
 
 
 def git(root, *args, data=None, check=True, env=None):
@@ -470,7 +472,8 @@ def verify_checkout(root):
     proc = subprocess.run(
         [sys.executable, "-B", "-m", "unittest", "discover", "-s", "scripts", "-p", f"{CHECK}.py"],
         cwd=root, capture_output=True, timeout=120,
-        env={key: value for key, value in os.environ.items() if key != "AWX_PUBLISH_APPROVED"},
+        env={key: value for key, value in os.environ.items()
+             if key not in ("AWX_PUBLISH_APPROVED", "AWX_CONTEXT_SEED_SHA")},
     )
     if proc.returncode or not re.search(rb"Ran [1-9]\d* tests?", proc.stderr):
         raise ContextError("focused-tests-failed-or-missing")
@@ -565,20 +568,28 @@ def prepare(root, branch, remote, output, started):
     return {"result": "prepared", **checkpoint}
 
 
-def publish(root, branch, remote, started, *, reconcile=False, fixture=False):
+def publish(root, branch, remote, started, *, reconcile=False, fixture=False,
+            seed_sha="", source_receipt=None):
     source_ref = f"refs/heads/{branch}"
     context_ref = f"refs/heads/ai-context/{branch}"
     approved_remote(root, remote, fixture=fixture)
     approved_remote(root, remote, push=True, fixture=fixture)
     sha = remote_head(root, remote, source_ref)
+    if source_receipt is not None:
+        source_receipt.update(status="observed" if sha else "ref-absent", sha=sha)
     if not sha:
-        return {"result": "source-ref-absent"}
+        raise ContextError("source-ref-absent")
     validator = resolve(root, "HEAD")
     if not reconcile and sha != validator:
         raise ContextError("checkout-must-match-current-remote-source")
     parent = remote_head(root, remote, context_ref)
     if not fixture and not parent:
-        raise ContextError("approved-context-seed-required")
+        if not seed_sha:
+            raise ContextError("approved-context-seed-required")
+        if seed_sha != sha:
+            raise ContextError("context-seed-sha-mismatch")
+        if validator != sha:
+            raise ContextError("context-seed-validator-mismatch")
     meta, index = {}, {}
     if parent:
         ensure_object(root, remote, parent, fetch=True)
@@ -627,12 +638,15 @@ def publish(root, branch, remote, started, *, reconcile=False, fixture=False):
         raise ContextError("remote-tip-changed-during-refresh")
     options = () if fixture else ("-c", "core.hooksPath=.githooks",
                                    "-c", f"publish.allowTarget={REPO.removeprefix('https://')}",
-                                   "-c", f"publish.allowRef={context_ref}")
+                                   "-c", f"publish.allowRef={context_ref}",
+                                   "-c", f"publish.contextParent={parent or '0' * 40}")
     git(root, *options, "push", remote, f"{tip}:{context_ref}")
     if remote_head(root, remote, context_ref) != tip:
         raise ContextError("publication-not-observed")
-    if remote_head(root, remote, source_ref) != sha:
-        raise ContextError("published-but-source-tip-advanced")
+    latest_sha = remote_head(root, remote, source_ref)
+    if latest_sha != sha:
+        raise ContextError("published-but-source-tip-advanced", contextCommit=tip,
+                           sourceSha=sha, currentSourceSha=latest_sha)
     return {"result": "published", "contextCommit": tip, **checkpoint}
 
 
@@ -644,6 +658,11 @@ def main():
     parser.add_argument("--remote", choices=("origin",), default="origin")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    receipt = {}
+    if args.mode in ("publish", "reconcile"):
+        trigger_sha = os.environ.get("GITHUB_SHA", "")
+        receipt["sourceCommit"] = {"branch": args.branch, "status": "not-observed",
+                                   "triggerSha": trigger_sha if SHA.fullmatch(trigger_sha) else None}
     try:
         if args.branch not in (WORK_BRANCH, VALIDATION_BRANCH):
             raise ContextError("branch-outside-context-scope")
@@ -661,13 +680,17 @@ def main():
             if os.environ.get("GITHUB_ACTIONS") != "true":
                 raise ContextError("publish-requires-context-workflow")
             result = publish(args.root, args.branch, args.remote, started,
-                             reconcile=args.mode == "reconcile")
-        print(json.dumps(result, sort_keys=True))
+                             reconcile=args.mode == "reconcile",
+                             seed_sha=os.environ.get("AWX_CONTEXT_SEED_SHA", ""),
+                             source_receipt=receipt["sourceCommit"])
+        print(json.dumps({**receipt, **result}, sort_keys=True))
     except ContextError as exc:
-        print(json.dumps({"result": "failed", "reason": str(exc)}), file=sys.stderr)
+        print(json.dumps({**receipt, "result": "failed", "reason": str(exc), **exc.receipt}),
+              file=sys.stderr)
         return 1
     except (OSError, UnicodeError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired):
-        print('{"result":"failed","reason":"context-io-or-format-error"}', file=sys.stderr)
+        print(json.dumps({**receipt, "result": "failed", "reason": "context-io-or-format-error"}),
+              file=sys.stderr)
         return 1
     return 0
 

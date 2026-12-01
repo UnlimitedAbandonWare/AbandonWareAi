@@ -25,6 +25,7 @@ fi
 
 ALLOW_TARGET="$(git config --get publish.allowTarget 2>/dev/null)"
 ALLOW_REF="$(git config --get publish.allowRef 2>/dev/null)"
+CONTEXT_PARENT="$(git config --get publish.contextParent 2>/dev/null)"
 PYBIN=""
 if command -v python >/dev/null 2>&1; then
   PYBIN="python"
@@ -48,7 +49,8 @@ GUARD_PID=$!
   $PYBIN -B "$ROOT/scripts/git_publish_review.py" \
     --root "$ROOT" --hook-stdin --remote "$REMOTE" \
     ${ALLOW_TARGET:+--allow-target "$ALLOW_TARGET"} \
-    ${ALLOW_REF:+--allow-ref "$ALLOW_REF"} ) <"$TMPD/stdin" >"$TMPD/review.out" 2>&1 &
+    ${ALLOW_REF:+--allow-ref "$ALLOW_REF"} \
+    ${CONTEXT_PARENT:+--expect-context-parent "$CONTEXT_PARENT"} ) <"$TMPD/stdin" >"$TMPD/review.out" 2>&1 &
 REVIEW_PID=$!
 GUARD_RC=0
 REVIEW_RC=0

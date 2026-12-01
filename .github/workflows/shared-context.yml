@@ -23,6 +23,8 @@ jobs:
     concurrency:
       group: shared-context-${{ github.ref_name == 'codex/git-shared-context-20261130' && github.ref_name || 'codex/owned-runtime-browser-restart' }}
       cancel-in-progress: false
+    env:
+      CONTEXT_SOURCE_BRANCH: ${{ github.ref_name == 'codex/git-shared-context-20261130' && github.ref_name || 'codex/owned-runtime-browser-restart' }}
     runs-on: ubuntu-latest
     timeout-minutes: 8
     permissions:
@@ -48,8 +50,15 @@ jobs:
       - name: Reconcile current branch and publish context
         shell: bash
         env:
-          CONTEXT_SOURCE_BRANCH: ${{ github.ref_name == 'codex/git-shared-context-20261130' && github.ref_name || 'codex/owned-runtime-browser-restart' }}
           AWX_PUBLISH_APPROVED: ${{ secrets.AWX_PUBLISH_APPROVED }}
+          WORK_SEED_SHA: ${{ vars.AWX_CONTEXT_WORK_SEED_SHA }}
+          VALIDATION_SEED_SHA: ${{ vars.AWX_CONTEXT_VALIDATION_SEED_SHA }}
         run: |
+          set -o pipefail
+          case "$CONTEXT_SOURCE_BRANCH" in
+            codex/owned-runtime-browser-restart) export AWX_CONTEXT_SEED_SHA="$WORK_SEED_SHA" ;;
+            codex/git-shared-context-20261130) export AWX_CONTEXT_SEED_SHA="$VALIDATION_SEED_SHA" ;;
+            *) exit 1 ;;
+          esac
           chmod u+x .githooks/pre-push
-          python3 -B scripts/git_shared_context.py reconcile --branch "$CONTEXT_SOURCE_BRANCH" >> "$GITHUB_STEP_SUMMARY"
+          python3 -B scripts/git_shared_context.py reconcile --branch "$CONTEXT_SOURCE_BRANCH" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
