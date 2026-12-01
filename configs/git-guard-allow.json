@@ -390,6 +390,60 @@
       "rule": "binary-scan-unavailable",
       "oid": "c520be7d3ff5f35a8eec232f9f5e70068020149d",
       "reason": "Verified static UI hero WebP image asset (45284 bytes)"
+    },
+    {
+      "path": "proc-toolkit/pex/redact/tests/test_redact.py",
+      "rule": "aws-access-key,github-token,slack-token,private-key",
+      "oid": "c34392f80e709347b2b5b96e521e8e8d2e0bd921",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: LF-normalized git index blob OID for audited synthetic redaction test"
+    },
+    {
+      "path": "rule-breaker/test/outbound-gate.test.js",
+      "rule": "provider-key",
+      "oid": "82ce9d38e48927daa6f3ff370c5680f3e3d3988f",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: LF-normalized git index blob OID for audited synthetic fixture"
+    },
+    {
+      "path": "rule-breaker/test/tasks.test.js",
+      "rule": "provider-key",
+      "oid": "17a98df3cf78f3afe85836fc11e4aeb224eb8230",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: LF-normalized git index blob OID for audited synthetic fixture"
+    },
+    {
+      "path": "scripts/rationale_hub/tests/test_commit_trailer_lint.py",
+      "rule": "aws-access-key",
+      "oid": "aa96e8403b533c635ca8c0d70cb1e0ffce5f53d0",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: LF-normalized git index blob OID for audited synthetic fixture"
+    },
+    {
+      "path": "scripts/test_agy_to_grok_bridge.py",
+      "rule": "provider-key",
+      "oid": "133b33519aa6f7f51e8e4f121318ac45d100ca67",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: LF-normalized git index blob OID for audited synthetic fixture"
+    },
+    {
+      "path": "scripts/test_grok_agy_intake.py",
+      "rule": "provider-key",
+      "oid": "f46459462d4334fbdc9352a7783c0fdca6777d6c",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: LF-normalized git index blob OID for audited synthetic fixture"
+    },
+    {
+      "path": "scripts/test_jev_payload_guard.py",
+      "rule": "provider-key",
+      "oid": "be1b3efd3c09025c1be7fa12504f48e719962ecf",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: LF-normalized git index blob OID for audited synthetic fixture"
+    },
+    {
+      "path": "scripts/tests/test_memsync_self_reflection.py",
+      "rule": "provider-key,sensitive-assignment",
+      "oid": "c6a76fffdb0a039aeb615fb50d2317ccb20d9531",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: LF-normalized git index blob OID for audited synthetic fixture"
+    },
+    {
+      "path": "tests/test_vibe_db_tool.py",
+      "rule": "provider-key",
+      "oid": "6bd05d0eea9f996abe8722ffec4609f6af3debee",
+      "reason": "SYNTHETIC_TEST_FALSE_POSITIVE: LF-normalized git index blob OID for audited synthetic fixture"
     }
   ]
 }
