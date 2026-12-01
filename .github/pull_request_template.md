@@ -1,31 +1,21 @@
-# PR Title: [merge16] Unified Orchestration + Observability & Guardrails
+## Change
 
-## 🔎 Summary
-- Introduces `UnifiedRagOrchestrator` (Web/Vector/KG/BM25 → Weighted‑RRF → Bi‑Encoder → ONNX).
-- Adds probe-friendly controller, Plan‑DSL hook, and JSON schema guardrail placeholder.
-- Expands configs for caching, hedging, rate limiting, and domain allowlists.
+- User-visible behavior and reason for the change
+- Owning source path and scope
+- Rollback or disable path, when applicable
 
-## ✅ Checklist (S/C/E/O/T — score presence 1/0)
-- [ ] **Source**: New/updated classes placed under `src/main/java/.../orchestrator/`
-- [ ] **Config**: `application.yml` keys added with sane defaults (toggle‑off by default)
-- [ ] **Endpoint**: `/api/rag/query`, `/api/rag/probe` documented in OpenAPI draft
-- [ ] **Obs/Resilience**: correlation‑id propagation, timeouts/hedging, cache, allowlist
-- [ ] **Test/Probe**: Smoke test + manual probe recipe in PR notes
+## Local verification
 
-> **Implementation Score** = (checked count / 5) × 20%
+- PR head SHA
+- Rulecheck result and evidence link
+- Focused check, exit code, and artifact SHA-256
+- For `/chat` changes, affected scenario and baseline/result on `127.0.0.1:18180` or a clearly labeled mock
 
-## 🔧 Risk & Rollout
-- Feature gated behind `rag.pipeline.*` toggles.
-- Backward compatible: no removal, only additive endpoints/classes.
-- Rollout plan: canary (10%), then progressive ramp.
+Use `UAW.txt` (`[uaw:strategy-selection]` and `[uaw:current-source-map]` §8) when recording a strategy change. Keep credentials, private prompts, and raw traces out of the PR.
 
-## 🧪 Manual Probe (curl)
-```bash
-curl -s -X POST http://localhost:8080/api/rag/probe \
-  -H "Content-Type: application/json" \
-  -d '{"q":"what is weighted rrf"}'
-```
+## Greptile second review
 
-## 📝 Notes
-- If ONNX not available, pipeline gracefully degrades to Bi‑Encoder / fusion only.
-- Planner & Self‑Ask are optional and no‑op without underlying implementations.
+- State: `NOT_RUN` / `SKIPPED_DOCS_ONLY` / `PENDING` / `UNAVAILABLE` / `REVIEWED`
+- For `REVIEWED`, record the Greptile review or check URL, verified App identity, reviewed head SHA, observed conclusion, and disposition of actionable findings.
+
+Do not request a review for docs-only changes. For the pilot, a maintainer may request one manual Base review after confirming the App has access to this repository, approved credits are available, automatic recharge is off, and the effective tier and add-ons will not raise the cost. A new head SHA makes the previous review stale. Local rulecheck remains required for source changes regardless of the remote state. A skipped, missing, stale, or failed check does not establish a successful second review.
