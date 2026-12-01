@@ -65,6 +65,39 @@ class CfvmRawTileBuilderTest {
     }
 
     @Test
+    void builderIntegratesJevObservationSignalIntoManifest() {
+        RawMatrixBuffer buffer = new RawMatrixBuffer();
+        buffer.add(0x12L, 3L, 4L);
+        TraceStore.put("cfvm.jev.reasonCode", "applied");
+        TraceStore.put("cfvm.jev.choiceCount", 4);
+
+        Map<String, Object> out = new CfvmRawTileBuilder().build("abc123", buffer);
+
+        assertEquals(Boolean.TRUE, out.get("jevSignalIntegrated"));
+        assertEquals("applied", out.get("jevReasonCode"));
+        assertEquals(4, out.get("jevChoiceCount"));
+        assertEquals(Boolean.FALSE, out.get("rawPayloadStored"));
+        assertEquals(Boolean.TRUE, TraceStore.get("cfvm.rawTile.jevSignalIntegrated"));
+        assertEquals("applied", TraceStore.get("cfvm.rawTile.jevReasonCode"));
+        assertEquals(4, TraceStore.get("cfvm.rawTile.jevChoiceCount"));
+        assertFalse(String.valueOf(TraceStore.getAll()).contains("Authorization"));
+    }
+
+    @Test
+    void builderMarksJevSignalAbsentWhenNoObservationExists() {
+        RawMatrixBuffer buffer = new RawMatrixBuffer();
+        buffer.add(0x12L, 3L, 4L);
+
+        Map<String, Object> out = new CfvmRawTileBuilder().build("abc123", buffer);
+
+        assertEquals(Boolean.FALSE, out.get("jevSignalIntegrated"));
+        assertFalse(out.containsKey("jevReasonCode"));
+        assertFalse(out.containsKey("jevChoiceCount"));
+        assertEquals(Boolean.FALSE, TraceStore.get("cfvm.rawTile.jevSignalIntegrated"));
+        assertNull(TraceStore.get("cfvm.rawTile.jevReasonCode"));
+    }
+
+    @Test
     void builderPreservesNineSlotPartitionAsCondensedDiagnostics() {
         RawMatrixBuffer buffer = new RawMatrixBuffer(9, 0.35d);
         for (int i = 0; i < 9; i++) {
