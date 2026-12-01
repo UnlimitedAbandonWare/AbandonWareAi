@@ -31,6 +31,8 @@ public class ProviderCredentialResolver {
             "OPENAI_EMBED_FALLBACK_KEY");
 
     private final Environment environment;
+    private final java.util.Set<String> loggedDuplicateAliasKeys =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     public ProviderCredentialResolver(Environment environment) {
         this.environment = environment;
@@ -44,6 +46,7 @@ public class ProviderCredentialResolver {
                     "GEMINI_API_KEY");
             case OPENAI -> resolveOpenAi();
             case BRAVE -> resolveBrave();
+            case EXA -> resolveExternal(provider, "EXA_API_KEY");
             case NAVER -> resolveNaver();
             case TAVILY -> resolveExternal(provider,
                     "tavily.api.key",
@@ -201,8 +204,11 @@ public class ProviderCredentialResolver {
         Candidate selected = configured.get(0);
         boolean duplicateAlias = configured.size() > 1;
         if (duplicateAlias) {
-            log.warn("[provider-credential] equal duplicate aliases provider={} aliasCount={}",
-                    provider.id(), configured.size());
+            String key = provider.id() + ":" + selected.name() + ":" + configured.size();
+            if (loggedDuplicateAliasKeys.add(key)) {
+                log.warn("[provider-credential] equal duplicate aliases provider={} aliasCount={}",
+                        provider.id(), configured.size());
+            }
         }
         return Resolution.enabled(provider, selected.value(), selected.name(), configured.size(), duplicateAlias);
     }
@@ -228,6 +234,7 @@ public class ProviderCredentialResolver {
         OPENAI("openai"),
         BRAVE("brave"),
         NAVER("naver"),
+        EXA("exa"),
         TAVILY("tavily"),
         SERPAPI("serpapi"),
         LOCAL_LLM("local_llm");

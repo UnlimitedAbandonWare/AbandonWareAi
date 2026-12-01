@@ -20,9 +20,41 @@ import java.security.MessageDigest;
  *
  * <p>Activation requires an admin token that must match the incoming token. If
  * a valid token is not provided, this evaluator returns an inactive context.</p>
+ *
+ * <p>Auto-activation: requests that carry a server-set sensitive-context
+ * attribute, an explicit sensitive/unauthorized signal header, or a 401/403
+ * servlet error status activate a bounded {@link RuleBreakPolicy#SAFE_EXPLORE}
+ * context without an admin token. Signal presence is the only input read; raw
+ * header values, keys and secrets are never recorded.</p>
  */
 @Component
 public class RuleBreakEvaluator {
+
+  /**
+   * Server-set request attributes that mark sensitive key/credential work.
+   */
+  private static final String[] SENSITIVE_ATTRIBUTES = {
+      "rulebreak.sensitive",
+      "rulebreak.unauthorized",
+      "security.sensitive_context"
+  };
+
+  /**
+   * Explicit signal headers that mark sensitive key/credential work.
+   */
+  private static final String[] SENSITIVE_HEADERS = {
+      "X-RuleBreak-Sensitive",
+      "X-Sensitive-Context",
+      "X-RuleBreak-Unauthorized"
+  };
+
+  /**
+   * Servlet error-status attribute names (Jakarta then legacy javax).
+   */
+  private static final String[] ERROR_STATUS_ATTRIBUTES = {
+      "jakarta.servlet.error.status_code",
+      "javax.servlet.error.status_code"
+  };
 
   @Value("${nova.rulebreak.admin-token:${tools.rulebreak.admin-token:}}")
   private String adminToken;
@@ -51,12 +83,55 @@ public class RuleBreakEvaluator {
    */
   public RuleBreakContext evaluateFromHeaders(HttpServletRequest req) {
     if (req == null) return RuleBreakContext.inactive();
+    RuleBreakContext auto = evaluateAutoActivation(req);
+    if (auto.isActive()) return auto;
     String ruleBreakToken = req.getHeader("X-RuleBreak-Token");
     String policyStr = req.getHeader("X-RuleBreak-Policy");
     int ttl = parseInt(req.getHeader("X-RuleBreak-TTL"), defaultTtl);
     String requestId = req.getHeader("X-Request-Id");
     String sessionId = req.getHeader("X-Session-Id");
     return validate(ruleBreakToken, policyStr, ttl, requestId, sessionId);
+  }
+
+  /**
+   * Auto-activation path for sensitive-context or unauthorized-key signals.
+   * Grants a bounded {@link RuleBreakPolicy#SAFE_EXPLORE} context so the
+   * request can be delegated to the local judge/verifier path instead of
+   * retrying an external provider with a bad or missing credential. No token
+   * is read and nothing secret is recorded.
+   */
+  public RuleBreakContext evaluateAutoActivation(HttpServletRequest req) {
+    if (req == null) return RuleBreakContext.inactive();
+    String reason = autoActivationReason(req);
+    if (reason == null) return RuleBreakContext.inactive();
+    String requestId = trimToNull(req.getHeader("X-Request-Id"));
+    String sessionId = trimToNull(req.getHeader("X-Session-Id"));
+    int ttl = parseInt(req.getHeader("X-RuleBreak-TTL"), defaultTtl);
+    RuleBreakPolicy policy = RuleBreakPolicy.SAFE_EXPLORE;
+    Instant expires = Instant.now().plusSeconds(Math.max(1, ttl > 0 ? ttl : defaultTtl));
+    traceDecision("auto_activated", reason, policy, requestId, sessionId, null);
+    return RuleBreakContext.active(policy, null, expires, requestId, sessionId);
+  }
+
+  /**
+   * Detect auto-activation signals on the request.
+   *
+   * <p>Returns {@code "auto_sensitive_key_operation"} when a sensitive-context
+   * attribute or signal header is present, {@code "auto_unauthorized_access"}
+   * when the servlet error status is 401 or 403, or {@code null} when no
+   * signal exists. Only signal presence is inspected — header values and
+   * attribute payloads are never read into trace data.</p>
+   */
+  public String autoActivationReason(HttpServletRequest req) {
+    if (req == null) return null;
+    if (hasAnyAttribute(req, SENSITIVE_ATTRIBUTES) || hasAnyHeader(req, SENSITIVE_HEADERS)) {
+      return "auto_sensitive_key_operation";
+    }
+    Integer status = errorStatus(req);
+    if (status != null && (status.intValue() == 401 || status.intValue() == 403)) {
+      return "auto_unauthorized_access";
+    }
+    return null;
   }
 
   /**
@@ -123,6 +198,48 @@ public class RuleBreakEvaluator {
         safeRequestId,
         safeSessionId
     );
+  }
+
+  private static boolean hasAnyAttribute(HttpServletRequest req, String[] names) {
+    for (String name : names) {
+      try {
+        if (req.getAttribute(name) != null) return true;
+      } catch (Throwable ignored) {
+        // A container that throws on attribute lookup must not break evaluation.
+      }
+    }
+    return false;
+  }
+
+  private static boolean hasAnyHeader(HttpServletRequest req, String[] names) {
+    for (String name : names) {
+      try {
+        String value = req.getHeader(name);
+        if (value != null && !value.isBlank()) return true;
+      } catch (Throwable ignored) {
+        // Fail soft: a broken container must not break evaluation.
+      }
+    }
+    return false;
+  }
+
+  private static Integer errorStatus(HttpServletRequest req) {
+    for (String name : ERROR_STATUS_ATTRIBUTES) {
+      Object value;
+      try {
+        value = req.getAttribute(name);
+      } catch (Throwable ignored) {
+        continue;
+      }
+      if (value == null) continue;
+      if (value instanceof Number) return Integer.valueOf(((Number) value).intValue());
+      try {
+        return Integer.valueOf(value.toString().trim());
+      } catch (NumberFormatException ignored) {
+        // Non-numeric status attribute is ignored, matching parseInt fail-soft.
+      }
+    }
+    return null;
   }
 
   /**

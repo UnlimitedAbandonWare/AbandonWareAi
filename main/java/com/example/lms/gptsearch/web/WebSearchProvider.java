@@ -6,13 +6,9 @@ import com.example.lms.gptsearch.web.dto.WebSearchResult;
 
 
 /**
- * A provider of live web search results.  Implementations of this
- * interface wrap external APIs such as Bing, Tavily or Google Custom
- * Search and return structured results containing snippets, titles and
- * metadata.  Providers may apply their own request/response limits and
- * should gracefully handle errors by returning empty results instead of
- * throwing exceptions.  When no API key is configured, the corresponding
- * provider should fall back to a {@link ProviderId#MOCK} implementation.
+ * A provider of structured web search results. Implementations may apply
+ * their own request and response limits. Unavailable credentials or a failed
+ * request should yield an empty result so the retrieval chain can continue.
  */
 public interface WebSearchProvider {
 

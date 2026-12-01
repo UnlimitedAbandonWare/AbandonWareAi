@@ -85,14 +85,16 @@ public class LlmHealthIndicator implements HealthIndicator {
         String model = env.getProperty(prefix + "name", "");
         String baseUrl = env.getProperty(prefix + "base-url", "");
         String provider = providerForBaseUrl(baseUrl);
-        boolean hasKey = routeHasKey(provider);
+        boolean retired = com.example.lms.llm.OpenAiCompatBaseUrl.isRetiredGroq(
+                key, env.getProperty(prefix + "provider"), baseUrl);
+        boolean hasKey = !retired && routeHasKey(provider);
         boolean hasOwnerToken = "local".equals(provider)
                 && LocalLlmGatewaySecurity.shouldAttachOwnerToken(baseUrl, env.getProperty("llm.provider-guard.allowed-hosts", ""))
                 && LocalLlmGatewaySecurity.hasUsableRemoteSecret(env.getProperty("llm.owner-token", ""));
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("routeKey", key);
-        out.put("enabled", enabled);
+        out.put("enabled", enabled && !retired);
         out.put("provider", provider);
         out.put("endpointHost", LocalLlmGatewaySecurity.endpointHost(baseUrl));
         out.put("nodeRole", env.getProperty(prefix + "node-role", ""));
@@ -100,7 +102,7 @@ public class LlmHealthIndicator implements HealthIndicator {
         out.put("workload", env.getProperty(prefix + "workload", ""));
         out.put("hasKey", hasKey);
         out.put("hasOwnerToken", hasOwnerToken);
-        out.put("disabledReason", disabledReason(enabled, model, baseUrl, provider, hasKey));
+        out.put("disabledReason", retired ? "provider_retired" : disabledReason(enabled, model, baseUrl, provider, hasKey));
         return out;
     }
 
@@ -114,7 +116,6 @@ public class LlmHealthIndicator implements HealthIndicator {
         if (!"local".equals(provider) && !hasKey) {
             return switch (provider) {
                 case "openai" -> "missing OPENAI_API_KEY";
-                case "groq" -> "missing GROQ_API_KEY";
                 case "cerebras" -> "missing CEREBRAS_API_KEY";
                 case "openrouter" -> "missing OPENROUTER_API_KEY";
                 case "opencode" -> "missing OPENCODE_API_KEY";
@@ -151,7 +152,6 @@ public class LlmHealthIndicator implements HealthIndicator {
     private boolean routeHasKey(String provider) {
         return switch (provider) {
             case "openai" -> hasAnyKey("llm.api-key-openai", "llm.openai.api-key", "OPENAI_API_KEY");
-            case "groq" -> hasAnyKey("llm.groq.api-key", "GROQ_API_KEY");
             case "cerebras" -> hasAnyKey("llm.cerebras.api-key", "CEREBRAS_API_KEY");
             case "openrouter" -> hasAnyKey("llm.openrouter.api-key", "OPENROUTER_API_KEY");
             case "opencode" -> hasAnyKey("llm.opencode.api-key", "OPENCODE_API_KEY");
@@ -181,7 +181,7 @@ public class LlmHealthIndicator implements HealthIndicator {
         if (u.contains("api.openai.com")) {
             return "openai";
         }
-        if (u.contains("api.groq.com")) {
+        if (com.example.lms.llm.OpenAiCompatBaseUrl.isRetiredGroq(null, null, baseUrl)) {
             return "groq";
         }
         if (u.contains("api.cerebras.ai")) {

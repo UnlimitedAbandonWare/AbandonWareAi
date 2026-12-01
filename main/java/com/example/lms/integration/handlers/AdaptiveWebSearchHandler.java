@@ -423,8 +423,8 @@ public class AdaptiveWebSearchHandler extends AbstractRetrievalHandler {
             }
         }
         if (desired == null || desired.isEmpty()) {
-            traceProviderSelection(java.util.Collections.emptyList(), registered, registered, java.util.Collections.emptyList());
-            return providers;
+            traceProviderSelection(List.of(), registered, List.of(), List.of());
+            return List.of();
         }
         List<WebSearchProvider> out = new ArrayList<>();
         List<String> requested = new ArrayList<>();

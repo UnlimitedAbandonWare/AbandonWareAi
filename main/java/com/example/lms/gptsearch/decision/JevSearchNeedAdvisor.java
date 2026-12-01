@@ -10,6 +10,11 @@ public final class JevSearchNeedAdvisor {
             boolean privacyAllowsPublicSearch, boolean priorWebDeny, boolean inferGeneralQuestions) {}
     private final Environment environment;
     public JevSearchNeedAdvisor(Environment environment) { this.environment = environment; }
+
+    public static boolean isHeuristicDecision(SearchDecision decision) {
+        return decision != null && ("Question detected triggers light search".equals(decision.reason())
+                || "No search needed (heuristic)".equals(decision.reason()));
+    }
     public SearchDecision apply(SearchDecision baseline, SearchMode requestedMode,
             ChoiceObservation observation, SearchPermission permission) {
         if (baseline == null || requestedMode != SearchMode.AUTO || permission == null
@@ -18,8 +23,7 @@ public final class JevSearchNeedAdvisor {
                 || !"on".equals(environment.getProperty("demo.jev.seams.search-need","off"))
                 || observation == null || !observation.schemaValid() || !observation.confidenceAccepted()
                 || observation.probability() == null || observation.probability().isEmpty()) return baseline;
-        if (!java.util.Set.of("Question detected triggers light search","No search needed (heuristic)")
-                .contains(baseline.reason() == null ? "" : baseline.reason())) return baseline;
+        if (!isHeuristicDecision(baseline)) return baseline;
         String choice = observation.choice();
         String suffix = switch (choice == null ? "" : choice) {
             case "NONE" -> "web-disable"; case "LIGHT" -> "web-light"; case "DEEP" -> "web-deep"; default -> null;
@@ -33,6 +37,8 @@ public final class JevSearchNeedAdvisor {
             if (!Double.isFinite(threshold) || threshold < 0 || threshold > 1
                     || !Double.isFinite(probability) || probability < threshold || probability > 1) return baseline;
         } catch (RuntimeException malformed) { return baseline; }
+        // 당면 과제 포커스 보존: 활성화 시 DEEP 잠재 확장은 더 높은 확률 바를 넘어야 한다.
+        if ("DEEP".equals(choice) && focusBalanceEnabled() && probability < expandThreshold()) return baseline;
         if ("NONE".equals(choice)) {
             return new SearchDecision(false, baseline.depth(), baseline.providers(), baseline.topK(), "Jev search-need NONE");
         }
@@ -40,5 +46,13 @@ public final class JevSearchNeedAdvisor {
                 || permission.priorWebDeny() || (!baseline.shouldSearch() && !permission.inferGeneralQuestions())) return baseline;
         return new SearchDecision(true, SearchDecision.Depth.valueOf(choice), baseline.providers(),
                 baseline.topK(), "Jev search-need " + choice);
+    }
+    private boolean focusBalanceEnabled() {
+        return "true".equalsIgnoreCase(environment.getProperty("demo.jev.focus-balance.enabled", "false"));
+    }
+    private double expandThreshold() {
+        try {
+            return Double.parseDouble(environment.getProperty("demo.jev.focus-balance.expand-threshold", "0.85"));
+        } catch (RuntimeException malformed) { return 1.0; }
     }
 }

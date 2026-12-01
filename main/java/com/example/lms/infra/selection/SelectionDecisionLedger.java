@@ -172,14 +172,14 @@ public final class SelectionDecisionLedger {
             throw new SelectionEntropyException(SelectionEntropyReason.DERIVATION_INVALID);
         }
         bytes.putInt(keys.size());
+        MessageDigest digest = sha256Digest();
         for (String key : keys) {
-            MessageDigest digest = sha256Digest();
             digest.update(CANDIDATE_KEY_LABEL);
             digest.update((byte) 0);
             digest.update(key.getBytes(StandardCharsets.UTF_8));
             bytes.put(digest.digest());
         }
-        return hex(sha256(bytes.array()));
+        return hex(digest.digest(bytes.array()));
     }
 
     private String canonicalDecisionDigest() {

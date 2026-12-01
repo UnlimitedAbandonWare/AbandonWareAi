@@ -39,6 +39,7 @@ public class GeminiGateway {
 
     private static final String DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com";
     private static final String DEFAULT_MODEL = "gemini-2.5-flash";
+    private static final String CHAT_SEARCH_MODEL = "gemini-3.8-flash";
 
     private final WebClient.Builder webClientBuilder;
     private final ProviderCredentialResolver credentialResolver;
@@ -47,6 +48,7 @@ public class GeminiGateway {
     private final CircuitBreaker circuitBreaker;
     private final ConcurrentHashMap<String, Mono<ModelPreflight>> modelPreflights = new ConcurrentHashMap<>();
     private final AtomicReference<ProviderStatus> latestStatus = new AtomicReference<>();
+    private final java.util.concurrent.atomic.AtomicLong searchRescueBlockedUntil = new java.util.concurrent.atomic.AtomicLong();
     private volatile long speechBlockedUntil;
     public static final String SPEECH_MODEL = "gemini-3.5-flash-lite";
 
@@ -95,6 +97,28 @@ public class GeminiGateway {
     private static long speechRetryDelay(String value) {
         try { double seconds=Double.parseDouble(value);if(Double.isFinite(seconds)&&seconds>=0)return Math.max(1000,Math.min(86400000,(long)Math.ceil(seconds*1000))); } catch(Exception ignored) {System.getLogger(GeminiGateway.class.getName()).log(System.Logger.Level.DEBUG,"speech retry-delay header not numeric",ignored);}
         try {return Math.max(1000,Math.min(86400000,java.time.ZonedDateTime.parse(value,java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()-System.currentTimeMillis()));}catch(Exception ignored){return 60000;}
+    }
+
+    static long retryAfterDeadline(String value, long now) {
+        if (value == null || value.isBlank()) return now + 60_000;
+        String header = value.strip();
+        if (header.matches("[0-9]+")) {
+            try {
+                long seconds = Long.parseLong(header);
+                if (seconds > (Long.MAX_VALUE - now) / 1_000) return Long.MAX_VALUE;
+                return now + Math.max(1_000, seconds * 1_000);
+            } catch (NumberFormatException largerThanLong) {
+                return Long.MAX_VALUE;
+            }
+        }
+        try {
+            var dates = new org.springframework.http.HttpHeaders();
+            // Pad the single-digit day in the obsolete asctime format for Spring's parser.
+            dates.set("Retry-After", header.replaceFirst("^([A-Za-z]{3} [A-Za-z]{3})  ([0-9]) ", "$1 0$2 "));
+            return Math.max(now + 1_000, dates.getFirstDate("Retry-After"));
+        } catch (IllegalArgumentException | ArithmeticException invalidDate) {
+            return now + 60_000;
+        }
     }
     private static boolean validSpeechWav(byte[] wav) {
         if(wav==null||wav.length<684||wav.length>512044||(wav.length-44)%640!=0)return false;
@@ -156,6 +180,9 @@ public class GeminiGateway {
      */
     public Mono<GenerationResult> generate(String prompt, Purpose purpose, boolean webGrounding) {
         Purpose effectivePurpose = purpose == null ? Purpose.UNDERSTANDING : purpose;
+        if (com.example.lms.service.chat.ChatRunExecutionContext.requiresChatOAuth()) {
+            return Mono.just(disabled(effectivePurpose, modelFor(effectivePurpose), null, "chat_oauth_only"));
+        }
         ProviderCredentialResolver.Resolution credential = credentialResolver
                 .resolve(ProviderCredentialResolver.Provider.GEMINI);
         String model = modelFor(effectivePurpose);
@@ -229,8 +256,8 @@ public class GeminiGateway {
         var credential = credentialResolver.resolve(ProviderCredentialResolver.Provider.GEMINI);
         if (!enabled() || !purposeEnabled(Purpose.SEARCH_RESCUE) || !groundingEnabled())
             return Mono.just(SearchRescueResult.skipped("PROVIDER_DISABLED", model));
-        if (!supportsNativeGoogleSearch(model))
-            return Mono.just(SearchRescueResult.skipped("SEARCH_CAPABILITY_UNKNOWN", model));
+        if (!CHAT_SEARCH_MODEL.equals(model))
+            return Mono.just(SearchRescueResult.skipped("SEARCH_MODEL_NOT_ALLOWED", model));
         if (!credential.enabled() || credential.valueOrNull() == null)
             return Mono.just(SearchRescueResult.skipped("MISSING_CREDENTIAL", model));
         // Public getAll() omits the internal shared HTTP budget.
@@ -248,6 +275,8 @@ public class GeminiGateway {
                 return Mono.just(SearchRescueResult.skipped("ALREADY_ATTEMPTED", model));
             if (Thread.currentThread().isInterrupted())
                 return Mono.just(SearchRescueResult.skipped("CANCELLED", model));
+            if (System.currentTimeMillis() < searchRescueBlockedUntil.get())
+                return Mono.just(SearchRescueResult.skipped("QUOTA_COOLDOWN", model));
             if (!com.example.lms.service.rag.SelfAskSearchBudget.tryReserveHttp(requestContext, finalQuery))
                 return Mono.just(SearchRescueResult.skipped("SEARCH_BUDGET", model));
             // No preflight cache, retries, or completed-result cache on this path.
@@ -292,7 +321,7 @@ public class GeminiGateway {
         return body;
     }
 
-    /** Performs the one permitted Gemini rewrite for a locally normalized empty-result query. */
+    /** Returns the legacy expansion status without issuing an ungrounded generation request. */
     public Mono<SearchExpansion> expandSearchQueryOnce(String locallyRewrittenQuery) {
         String source = boundedQuery(locallyRewrittenQuery);
         if (source.isBlank()) {
@@ -500,6 +529,11 @@ public class GeminiGateway {
                     .bodyValue(body)
                     .exchangeToMono(response -> {
                         int statusCode = response.statusCode().value();
+                        if (statusCode == 429 && purpose == Purpose.SEARCH_RESCUE) {
+                            String retryAfter = response.headers().asHttpHeaders().getFirst("Retry-After");
+                            searchRescueBlockedUntil.accumulateAndGet(
+                                    retryAfterDeadline(retryAfter, System.currentTimeMillis()), Math::max);
+                        }
                         if (statusCode == 429 || statusCode >= 500) {
                             return Mono.error(new RetryableHttpException(statusCode));
                         }
@@ -734,7 +768,8 @@ public class GeminiGateway {
     }
 
     private boolean purposeEnabled(Purpose purpose) {
-        boolean defaultValue = purpose == Purpose.SEARCH_EXPANSION || purpose == Purpose.SEARCH_RESCUE;
+        if (purpose == Purpose.SEARCH_EXPANSION) return false;
+        boolean defaultValue = purpose == Purpose.SEARCH_RESCUE;
         return environment.getProperty(
                 "gemini.gateway.purpose." + purpose.id() + ".enabled",
                 Boolean.class,
@@ -751,7 +786,7 @@ public class GeminiGateway {
     }
 
     private String modelFor(Purpose purpose) {
-        String fallback = purpose == Purpose.SEARCH_RESCUE ? "gemini-3.8-flash"
+        String fallback = purpose == Purpose.SEARCH_RESCUE ? CHAT_SEARCH_MODEL
                 : environment.getProperty("gemini.gateway.models.default", DEFAULT_MODEL);
         String model = environment.getProperty("gemini.gateway.models." + purpose.id(), fallback);
         return model == null || model.isBlank() ? DEFAULT_MODEL : model.trim();

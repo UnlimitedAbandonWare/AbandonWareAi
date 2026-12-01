@@ -863,7 +863,10 @@ public class NightmareBreaker {
                 return next.freeze();
             }
             next.resetAdverse();
-            if (cfg.tripOnSlowCall() && latencyMs >= cfg.slowCallThresholdMs()) {
+            if (cfg.tripOnSlowCall()
+                    && cfg.slowCallThresholdMs() > 0L
+                    && cfg.slowCallThreshold() > 0
+                    && latencyMs >= cfg.slowCallThresholdMs()) {
                 next.consecutiveSlowCalls++;
                 if (next.consecutiveSlowCalls >= cfg.slowCallThreshold()) {
                     next.open(cfg.openDuration(), FailureKind.REJECTED, now);
@@ -1707,6 +1710,7 @@ public class NightmareBreaker {
                 halfOpenSuccesses = 0;
                 halfOpenSealed = false;
                 halfOpenPolicy = null;
+                consecutiveSlowCalls = 0;
                 resetAdverse();
             }
 

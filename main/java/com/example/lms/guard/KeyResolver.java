@@ -119,23 +119,6 @@ public class KeyResolver {
     }
 
     /**
-     * Resolve Groq API key without falling back to generic local/OpenAI keys.
-     */
-    public String resolveGroqApiKeyStrict() {
-        String key = resolveStrict(
-                "Groq",
-                externalSrc("llm.groq.api-key", env.getProperty("llm.groq.api-key")),
-                externalSrc("GROQ_API_KEY", env.getProperty("GROQ_API_KEY")));
-        emitCredentialResolved(
-                "llm",
-                "groq",
-                "api.groq.com",
-                ApiRoutingDebug.keyPresent(key),
-                ApiRoutingDebug.keyPresent(env.getProperty("llm.groq.api-key")) ? "llm.groq.api-key" : "GROQ_API_KEY");
-        return key;
-    }
-
-    /**
      * Resolve Cerebras API key without falling back to generic local/OpenAI keys.
      */
     public String resolveCerebrasApiKeyStrict() {

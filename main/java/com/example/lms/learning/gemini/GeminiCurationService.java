@@ -57,10 +57,18 @@ public class GeminiCurationService {
     /** T2 compute only. The client returns empty delta for ordinary failures; only escaping exceptions reach worker retry. */
     public KnowledgeDelta prepareFinalized(LearningEvent event,
             com.example.lms.service.understanding.DeferredUnderstandingTask.CurationApproval approval) {
+        return prepareFinalized(event, approval, null);
+    }
+
+    public KnowledgeDelta prepareFinalized(LearningEvent event,
+            com.example.lms.service.understanding.DeferredUnderstandingTask.CurationApproval approval,
+            String verifiedChatOwner) {
         if (!enabled || approval == null || event == null) return emptyDelta();
         if (org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive())
             throw new IllegalStateException("curation_compute_in_transaction");
-        KnowledgeDelta delta = geminiClient.curate(event, approval.modelId(), Duration.ofSeconds(approval.timeoutSeconds()));
+        KnowledgeDelta delta = verifiedChatOwner == null
+                ? geminiClient.curate(event, approval.modelId(), Duration.ofSeconds(approval.timeoutSeconds()))
+                : geminiClient.curate(event, approval.modelId(), Duration.ofSeconds(approval.timeoutSeconds()), verifiedChatOwner);
         if (isEmpty(delta)) return emptyDelta();
         return acceptedFinalized(delta, approval);
     }
