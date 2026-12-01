@@ -13,10 +13,12 @@
     <link rel="stylesheet" href="/css/chat-workspace.css?v=chat-evidence-links-20261129">
     <link rel="stylesheet" href="/css/chat-signature-layer.css?v=chat-reading-20261128">
     <link rel="stylesheet" href="/css/chat-answer-visuals.css?v=20261128">
+    <link rel="stylesheet" href="/css/chat-orchestration.css?v=rag-cube-20261201">
     <script defer src="/js/fetch-wrapper.js"></script>
     <script defer src="/js/brain-state-ui.js"></script>
     <script defer src="/js/vendor/chat/marked-18.0.14.min.js"></script>
     <script defer src="/js/vendor/chat/dompurify-3.4.15.min.js"></script>
+    <script defer src="/js/chat-mechanism-projection.js?v=rag-cube-20261201"></script>
     <script defer src="/js/chat-trace-ui.js?v=chat-evidence-links-20261129"></script>
     <script defer src="/js/chat-trace-dock.js?v=trace-dock-r2-20260929"></script>
     <script defer src="/js/vendor/chat/katex-0.18.7.min.js"></script>
@@ -25,6 +27,7 @@
     <script defer src="/js/chat-evidence-graph.js?v=chat-evidence-links-20261129"></script>
   <script defer src="/js/chat-conversation-export.js?v=context-export-20261007"></script>
   <script defer src="/js/chat.js?v=chat-search-reading-20261129"></script>
+  <script defer src="/js/chat-mechanism-map.js?v=rag-cube-20261201"></script>
   <script defer src="/js/chat-progress-view.js?v=chat-evidence-links-20261129"></script>
   <script defer src="/assets/interview/interview-core.js?v=interview-absorb-20261001"></script>
   <script defer src="/js/chat-display-bridge.js?v=interview-absorb-20261001"></script>
@@ -414,9 +417,32 @@
         <div id="chatTurnStatus" class="sr-only" role="status" aria-atomic="true"></div>
         <div class="chat-transcript-region" data-workspace-transcript>
             <div id="chatEmptyState" class="chat-empty-state">
-                <div class="welcome-symbol"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 3 6 6 3-6 3-3 6-3-6-6-3 6-3z"/><path d="M12 9v6m-3-3h6"/></svg></div>
-                <h2>무엇을 알아볼까요?</h2>
-                <p class="welcome-guide">질문하고, 답변에서 연결된 출처를 확인하세요.</p>
+                <section class="rag-intro" data-rag-intro aria-label="동적 RAG 아키텍처 안내">
+                    <div class="rag-intro__copy">
+                        <span class="rag-intro__badge">구조 설명</span>
+                        <div class="welcome-symbol"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 3 6 6 3-6 3-3 6-3-6-6-3 6-3z"/><path d="M12 9v6m-3-3h6"/></svg></div>
+                        <h2>무엇을 알아볼까요?</h2>
+                        <p class="welcome-guide">질문에서 근거까지, 답변의 흐름을 보세요. 각 답변의 실행 여부는 답변 하단 실행 지도에서 구분해 확인할 수 있습니다.</p>
+                    </div>
+                    <div class="rag-intro__stage">
+                        <img class="rag-intro__visual" src="/assets/chat/rag-orchestration.svg?v=rag-cube-20261201" width="560" height="420" alt="" aria-hidden="true" decoding="async">
+                    </div>
+                    <ul class="rag-intro__flow" aria-label="핵심 처리 흐름">
+                        <li class="rag-intro__step"><strong>1. 질문·계획</strong><span>동적 라우팅 및 Self-Ask 계획 선택</span></li>
+                        <li class="rag-intro__step"><strong>2. 자료 탐색</strong><span>웹 · 벡터 · 그래프 선택적 탐색</span></li>
+                        <li class="rag-intro__step"><strong>3. 근거 정리</strong><span>가중 RRF 융합과 문맥 압축</span></li>
+                        <li class="rag-intro__step"><strong>4. 답변 구성</strong><span>OAuth/선택 모델 스트리밍 작성</span></li>
+                        <li class="rag-intro__step"><strong>5. 출처 확인</strong><span>공개 근거와 본문 인용 연결</span></li>
+                    </ul>
+                    <details class="rag-intro__details">
+                        <summary>구조 자세히 보기</summary>
+                        <div class="rag-intro__details-grid">
+                            <article class="rag-intro__card"><h3>질문 분해와 계획 (Self-Ask)</h3><p>질문 유형에 따라 배경(BQ)·관계(ER)·반례(RC) 보조 질의와 계획 선택(구 Rann DSL 표기)이 활성화될 수 있습니다.</p></article>
+                            <article class="rag-intro__card"><h3>다중 경로 검색과 융합</h3><p>웹(Web/Codex), 저장 벡터(DynamicContextCompressor), 그래프(KG) 결과를 가중 RRF·다양성(DPP) 기준으로 결합합니다.</p></article>
+                            <article class="rag-intro__card"><h3>게이트와 복구 경계</h3><p>FinalSigmoidGate는 내부 신호 게이트이며 정확도 백분율이 아닙니다. 시간·중단·복구(ARE) 상태와 출처 연결은 답변별로 별도 표기됩니다.</p></article>
+                        </div>
+                    </details>
+                </section>
                 <div class="quick-prompts" role="group" aria-label="질문 예시">
                     <button class="qa" type="button" data-testid="quick-prompt-operational-stability" data-q="어려운 개념을 쉬운 비유와 예시로 설명해줘. 먼저 내가 궁금한 개념을 물어봐." aria-label="개념을 쉽게 설명하는 질문 작성"><span aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 6v14M3 5c4-1 7 0 9 2 2-2 5-3 9-2v13c-4-1-7 0-9 2-2-2-5-3-9-2z"/></svg></span><strong>개념을 쉽게</strong><small>복잡한 이야기를 명료하게</small></button>
                     <button class="qa" type="button" data-testid="quick-prompt-compare-claims" data-q="합성 타임라인이야. 요청 시작 0.0초, 검색 완료 3.2초, 첫 응답 4.1초, 응답 완료 4.8초. 이 기록을 바탕으로 어디부터 조사할지 관측 사실, 추정, 다음 확인 항목으로 나눠 설명해 줘." aria-label="응답 지연 분석 예시 입력"><span aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18h6m-5 3h4M8 14a6 6 0 1 1 8 0c-1 1-1 2-1 2H9s0-1-1-2z"/></svg></span><strong>응답 지연 분석</strong><small>합성 타임라인에서 병목 찾기</small></button>
