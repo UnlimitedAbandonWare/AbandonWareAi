@@ -268,3 +268,41 @@ def test_real_socket_sdk_clients_preserve_request_isolation(tmp_path):
         thread.join(timeout=15)
         listener.close()
     assert not thread.is_alive()
+
+
+def test_reuse_stats_endpoint_requires_auth_and_reports_counters(harness):
+    settings, client = harness
+    assert client.get("/reuseStats").status_code == 401
+    response = client.get("/reuseStats", headers={"Authorization": "Bearer " + settings.api_key})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is True and body["service"] == "awx-stdio"
+    assert "cacheHits" in body["counts"]
+    assert "inProcessCalls" in body["counts"]
+    assert body["warmReuse"]["enabled"] is False
+
+
+def test_warm_reuse_runs_read_only_calls_in_resident_process(tmp_path):
+    remote = importlib.import_module("awx_mcp_http_server")
+    stdio = importlib.import_module("awx_mcp_stdio_server")
+    for store in (stdio._RESULT_CACHE, stdio._INFLIGHT, stdio._WARM_HANDLERS):
+        store.clear()
+    for key in stdio._REUSE_STATS:
+        stdio._REUSE_STATS[key] = 0
+    settings = remote.Settings(public_url="http://127.0.0.1:8765",
+        api_key=secrets.token_urlsafe(32), allowed_tools=("build_error_mine",),
+        warm_reuse=True)
+    with TestClient(remote.create_app(settings), base_url=settings.public_url) as client:
+        log = tmp_path / "warm-build.log"
+        log.write_text("error: cannot find symbol\n", encoding="utf-8")
+        params = {"name": "build_error_mine", "arguments": {"log_path": str(log)}}
+        first = result(rpc(client, settings.api_key, "tools/call", params))
+        second = result(rpc(client, settings.api_key, "tools/call", params, request_id=2))
+        assert first["result"]["isError"] is False
+        assert first["result"]["structuredContent"]["primaryClass"] == "cannot-find-symbol"
+        assert second["result"]["structuredContent"] == first["result"]["structuredContent"]
+        stats = client.get("/reuseStats",
+                           headers={"Authorization": "Bearer " + settings.api_key}).json()
+        assert stats["warmReuse"]["enabled"] is False  # per-request _meta, not env
+        assert stats["counts"]["inProcessCalls"] >= 1
+        assert stats["counts"]["cacheHits"] >= 1

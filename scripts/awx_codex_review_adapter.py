@@ -19,7 +19,14 @@ import tomllib
 PINNED_SHA256 = 'cbacbb9726262ef558b4af0438a1b2a5bba9076132401d947b5b4d2bf92ab0e4'
 PINNED_VERSION = '0.144.1'
 REVIEW_MODEL = 'gpt-5.5'
-REVIEW_PROFILES = {'quality': REVIEW_MODEL, 'economy': 'gpt-5.3-codex-spark'}
+REVIEW_PROFILES = {
+    'quality': REVIEW_MODEL,
+    'economy': 'gpt-5.3-codex-spark',
+    'selfask-positive': 'gpt-6-luna',
+    'selfask-negative': 'gpt-6.2-sol',
+    'selfask-counterexample': 'gpt-6.2-sol',
+}
+REVIEW_PROFILE_EFFORTS = {'selfask-positive': 'high', 'selfask-counterexample': 'high'}
 INPUT_FIELDS = {'mode', 'requestId', 'reviewReason', 'changeSummary', 'evidence', 'timeoutMs'}
 ID = re.compile(r'[A-Za-z0-9._-]{1,64}\Z')
 FEATURES = ('hooks', 'plugins', 'remote_plugin', 'apps', 'multi_agent', 'collab', 'multi_agent_v2',
@@ -357,7 +364,8 @@ class Adapter:
         locked, owner, stream = False, None, None
         try:
             args = validate_input(payload, allow_review_profile=True)
-            review_model = REVIEW_PROFILES[args.get('reviewProfile', 'quality')]
+            profile = args.get('reviewProfile', 'quality')
+            review_model = REVIEW_PROFILES[profile]
             result.update(requestId=args['requestId'], inputHash=digest(payload))
             context = _WORKER.get()
             if args['mode'] == 'review' and (context is None or os.environ.get('AWX_CODEX_REVIEW_DEPTH', '0') != '0'):
@@ -370,6 +378,10 @@ class Adapter:
             if deadline - time.monotonic() < .25:
                 raise Rejected('budget-exceeded')
             command, settings, config_hash = self.command_profile()
+            if profile in REVIEW_PROFILE_EFFORTS:
+                effort = REVIEW_PROFILE_EFFORTS[profile]
+                settings['model_reasoning_effort'] = effort
+                command += ['-c', 'model_reasoning_effort=' + json.dumps(effort)]
             with tempfile.TemporaryDirectory(prefix='awx-codex-review-') as work_root:
                 cwd = str(Path(work_root) / 'workspace')
                 Path(cwd).mkdir()

@@ -1218,7 +1218,12 @@ class RuntimeToolkit:
 def grok_review_change(payload: dict[str, Any]) -> dict[str, Any]:
     """Grok readiness only until isolation and included-only usage are proven."""
     from awx_grok_review_adapter import installed_adapter
-    return installed_adapter().run(payload)
+    result = installed_adapter().run(payload)
+    try:  # grokfallback-20261112: Devin -> Codex fallback when Grok is blocked; OFF unless configs/grok-review-fallback.json enabled
+        from awx_grok_review_fallback import apply as _grok_fallback
+    except ImportError:
+        return result
+    return _grok_fallback(payload, result, codex_review_change)
 
 
 def kimi_review_change(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1422,7 +1427,7 @@ def guard_status(payload: dict[str, Any]) -> dict[str, Any]:
     installed agent adapters, status-doc hash, common-guard tool presence."""
     root = resolve_path(payload.get("root") or ".")
     import agent_preflight
-    return agent_preflight.collect(root)
+    return agent_preflight.collect(root, offline_readonly=True, probe_budget_seconds=15)
 
 
 def session_evidence(payload: dict[str, Any]) -> dict[str, Any]:
@@ -3431,6 +3436,7 @@ def build_error_mine(payload: dict[str, Any]) -> dict[str, Any]:
     if not log_path.exists():
         return {
             "classes": {},
+            "primaryClass": "other",
             "outputCount": 0,
             "evidence_needed": f"{log_path.as_posix()} / provide build log",
             "decision": "log_missing",
@@ -10108,7 +10114,10 @@ def sha256_file(path: Path) -> str:
 
 def resolve_path(value: Any) -> Path:
     text = str(value)
-    return Path(text).expanduser().resolve()
+    path = Path(text).expanduser()
+    if not path.is_absolute():
+        path = _AWX_ROOT / path
+    return path.resolve()
 
 
 def safe_scalar(value: Any, limit: int) -> str:

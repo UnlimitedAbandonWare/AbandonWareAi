@@ -15,6 +15,10 @@ Input modes (mutually exclusive):
   --sse-file <path>        raw SSE capture ("event:"/"data:" lines; arrival
                            time from data.atMs or first column "ms|line")
 
+Repeat the capture flag once per request from the same comparison group.
+The receipt includes nearest-rank p50/p95 for valid samples and counts every
+invalid sample. The existing per-request metrics describe the first capture.
+
 Output: data/agent-handoff/devin/BENCHMARK_FOCUS_FOLD_LATENCY.json
 (override with --out). Exit 0 on success, 2 on parse/contract failure.
 
@@ -27,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from math import ceil, isfinite
 import sys
 import time
 from pathlib import Path
@@ -41,7 +46,8 @@ EV_FIRST_USEFUL = "first_useful"          # first complete sentence boundary
 EV_FIRST_VISIBLE = "first_visible"        # first painted unit on the surface
 EV_PRESENTATION_DONE = "presentation_done"  # display queue drained
 EV_TERMINAL = "terminal"                  # provider stream finished
-TERMINAL_ALIASES = {EV_TERMINAL, "done", "complete", "presentation_done"}
+TERMINAL_ALIASES = {EV_TERMINAL, "done", "complete"}
+REQUIRED_TIMINGS = ("firstProviderDeltaMs", "firstUsefulPublishedMs", "terminalMs")
 
 
 def load_events_file(path: Path) -> list[dict]:
@@ -61,22 +67,18 @@ def load_events_file(path: Path) -> list[dict]:
 def load_sse_file(path: Path) -> list[dict]:
     """Parse a raw SSE capture into the canonical event list.
 
-    Arrival time: `atMs`/`tMs` inside the JSON data payload, else a leading
-    `ms|` line prefix, else monotonically assigned 0 (only relative gaps
-    remain meaningful and are flagged).
+    Read arrival time from a leading `ms|` prefix or JSON `atMs`/`tMs`.
+    A missing time stays unknown for that event.
     """
     events: list[dict] = []
     pending_name = None
-    saw_timing = False
-    for lineno, raw in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
-        line = raw.rstrip("\n")
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
         if not line or line.startswith(":"):
             continue
         arrival = None
         if "|" in line and line.split("|", 1)[0].strip().isdigit():
             arrival_s, line = line.split("|", 1)
             arrival = int(arrival_s.strip())
-            saw_timing = True
         if line.startswith("event:"):
             pending_name = line[6:].strip()
             continue
@@ -92,17 +94,9 @@ def load_sse_file(path: Path) -> list[dict]:
                 row["text"] = payload
             if arrival is not None:
                 row["tMs"] = arrival
-            elif "tMs" in row:
-                saw_timing = True
-            elif "atMs" in row:
-                row["tMs"] = row["atMs"]
-                saw_timing = True
-            else:
-                row["tMs"] = 0
+            elif "tMs" not in row:
+                row["tMs"] = row.get("atMs")
             events.append(row)
-    if not saw_timing:
-        for row in events:
-            row["tMsEstimated"] = True
     return events
 
 
@@ -130,15 +124,19 @@ def synthetic_events() -> list[dict]:
 
 
 def compute_metrics(events: list[dict]) -> dict:
+    """Measure a single request, preserving unknown or out-of-order timing."""
     seen_delta_seqs: set = set()
     all_seqs: set = set()
     applied_text_len = 0
     dedupe_dropped = 0
-    ttft = useful = first_visible = terminal = presentation_done = None
+    first_times = {}
     provider_deltas = 0
     for e in events:
         name = e.get("event")
-        t = e.get("tMs", 0)
+        t = e.get("tMs")
+        if (e.get("tMsEstimated") or type(t) not in (int, float)
+                or t < 0 or (type(t) is float and not isfinite(t))):
+            t = None
         seq = e.get("seq")
         if seq is not None:
             all_seqs.add(seq)
@@ -150,26 +148,21 @@ def compute_metrics(events: list[dict]) -> dict:
                     continue
                 seen_delta_seqs.add(seq)
             applied_text_len += len(e.get("text") or "")
-            if ttft is None:
-                ttft = t
-        elif name == EV_FIRST_USEFUL and useful is None:
-            useful = t
-        elif name == EV_FIRST_VISIBLE and first_visible is None:
-            first_visible = t
+            first_times.setdefault(EV_PROVIDER_DELTA, t)
+        elif name in (EV_FIRST_USEFUL, EV_FIRST_VISIBLE, EV_PRESENTATION_DONE):
+            first_times.setdefault(name, t)
         elif name in TERMINAL_ALIASES:
-            if name == EV_PRESENTATION_DONE:
-                if presentation_done is None:
-                    presentation_done = t
-            elif terminal is None:
-                terminal = t
-    ordered = sorted(v for v in (ttft, useful, terminal) if v is not None)
-    monotonic = ordered == sorted((ttft or 0, useful or 0, terminal or 0))
+            first_times.setdefault(EV_TERMINAL, t)
+    ttft = first_times.get(EV_PROVIDER_DELTA)
+    useful = first_times.get(EV_FIRST_USEFUL)
+    terminal = first_times.get(EV_TERMINAL)
+    monotonic = None not in (ttft, useful, terminal) and ttft <= useful <= terminal
     return {
         "firstProviderDeltaMs": ttft,
         "firstUsefulPublishedMs": useful,
-        "firstVisibleMs": first_visible,
+        "firstVisibleMs": first_times.get(EV_FIRST_VISIBLE),
         "terminalMs": terminal,
-        "presentationDoneMs": presentation_done,
+        "presentationDoneMs": first_times.get(EV_PRESENTATION_DONE),
         "providerToUsefulMs": (useful - ttft) if ttft is not None and useful is not None else None,
         "usefulToTerminalMs": (terminal - useful) if useful is not None and terminal is not None else None,
         "providerDeltaCount": provider_deltas,
@@ -183,47 +176,72 @@ def compute_metrics(events: list[dict]) -> dict:
     }
 
 
+def _sample_summary(runs: list[dict]) -> dict:
+    valid = [run for run in runs if run["ordering"]["usefulBeforeTerminal"]]
+    summary = {"sampleCount": len(runs), "validCount": len(valid), "invalidCount": len(runs) - len(valid)}
+    for key in REQUIRED_TIMINGS:
+        values = sorted(run[key] for run in valid)
+        summary[key] = {
+            "p50": values[ceil(len(values) * 0.50) - 1] if values else None,
+            "p95": values[ceil(len(values) * 0.95) - 1] if values else None,
+        }
+    return summary
+
+
+def _file_identity(path: Path) -> tuple:
+    info = path.stat()
+    return (info.st_dev, info.st_ino) if info.st_ino else (path.resolve(),)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     src = ap.add_mutually_exclusive_group()
     src.add_argument("--dry-run", action="store_true", help="synthetic stream (default)")
     src.add_argument("--simulate", action="store_true", help="alias of --dry-run")
-    src.add_argument("--events", type=Path, help="JSON event array")
-    src.add_argument("--sse-file", type=Path, help="raw SSE capture")
+    src.add_argument("--events", type=Path, action="append", help="JSON event array, repeat once per request")
+    src.add_argument("--sse-file", type=Path, action="append", help="raw SSE capture, repeat once per request")
     ap.add_argument("--out", type=Path, default=Path(DEFAULT_OUT))
     ap.add_argument("--runs", type=int, default=1, help="dry-run repetitions")
     args = ap.parse_args()
 
-    mode = "synthetic"
-    if args.events:
-        events = load_events_file(args.events)
-        mode = "events-file"
-    elif args.sse_file:
-        events = load_sse_file(args.sse_file)
-        mode = "sse-capture"
+    paths = args.events or args.sse_file
+    if paths:
+        load_capture = load_events_file if args.events else load_sse_file
+        mode = "events-file" if args.events else "sse-capture"
+        try:
+            identities = {_file_identity(path) for path in paths}
+            if len(identities) != len(paths) or args.runs > 1:
+                ap.error("each capture must be supplied once; --runs is for synthetic data")
+            if args.out.exists() and _file_identity(args.out) in identities:
+                ap.error("the output must be distinct from each capture")
+            runs = []
+            event_count = 0
+            for path in paths:
+                capture = load_capture(path)
+                event_count += len(capture)
+                runs.append(compute_metrics(capture))
+        except (OSError, ValueError):
+            ap.error("a capture file is unreadable or invalid")
     else:
-        events = synthetic_events()
+        mode = "synthetic"
+        capture = synthetic_events()
+        event_count = len(capture)
+        runs = [compute_metrics(capture) for _ in range(max(1, args.runs))]
 
-    runs = []
-    for _ in range(max(1, args.runs)):
-        runs.append(compute_metrics(events))
-    metrics = runs[0]
-    if len(runs) > 1:
+    metrics = dict(runs[0])
+    if not paths and len(runs) > 1:
         metrics["runCount"] = len(runs)
         metrics["runsIdentical"] = all(r == runs[0] for r in runs)
 
-    ok = (
-        metrics["firstProviderDeltaMs"] is not None
-        and metrics["firstUsefulPublishedMs"] is not None
-        and metrics["terminalMs"] is not None
-        and metrics["ordering"]["usefulBeforeTerminal"]
-    )
+    summary = _sample_summary(runs)
+    ok = summary["invalidCount"] == 0
     receipt = {
         "schemaVersion": SCHEMA,
         "generatedAtUtc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "mode": mode,
-        "eventCount": len(events),
+        "eventCount": event_count,
         "metrics": metrics,
+        "sampleSummary": summary,
         "verdict": "PASS" if ok else "FAIL",
         "scope": {
             "paidApiCalls": 0,

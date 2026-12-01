@@ -17,6 +17,37 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import awx_mcp_stdio_server as server
 
 
+class GuardAndPathContractTest(unittest.TestCase):
+    def test_guard_uses_bounded_observation(self):
+        import agent_preflight
+        with patch.object(agent_preflight, 'collect', return_value={}) as collect:
+            server.toolbox.guard_status({'root': str(server.ROOT)})
+        collect.assert_called_once_with(server.ROOT.resolve(), offline_readonly=True,
+                                        probe_budget_seconds=15)
+
+    def test_relative_build_log_uses_repo_root_from_foreign_cwd(self):
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as cwd:
+            root = Path(directory)
+            log = root / 'var/compile.log'
+            log.parent.mkdir()
+            log.write_text('cannot find symbol\n' * 44, encoding='utf-8')
+            with patch.object(server.toolbox, '_AWX_ROOT', root), patch('os.getcwd', return_value=cwd):
+                out = server.call_tool({'name': 'build_error_mine',
+                                        'arguments': {'log_path': 'var/compile.log'}})
+                self.assertFalse(out['isError'])
+                self.assertEqual(out['structuredContent']['classes']['cannot-find-symbol'], 44)
+                self.assertEqual(server.toolbox.resolve_path(log), log.resolve())
+
+    def test_missing_build_log_satisfies_output_schema(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(server.toolbox, '_AWX_ROOT', Path(directory)):
+                out = server.call_tool({'name': 'build_error_mine',
+                                        'arguments': {'log_path': 'missing.log'}})
+            self.assertFalse(out['isError'])
+            self.assertEqual(out['structuredContent']['primaryClass'], 'other')
+            self.assertEqual(out['structuredContent']['decision'], 'log_missing')
+
+
 class CatalogContractTest(unittest.TestCase):
     def setUp(self):
         self.manifest = json.loads(server.MANIFEST_PATH.read_text(encoding="utf-8"))

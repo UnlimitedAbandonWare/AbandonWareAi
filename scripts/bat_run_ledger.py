@@ -3,12 +3,21 @@
 
 Appends one JSONL line per phase to var\\bat-runs\\YYYYMMDD.jsonl
 (schema awx.bat_run.v1): ts_kst, bat, args(masked), caller, cwd, head, exit,
-duration_s, runId, result_path, phase, runKey.
+duration_s, runId, result_path, phase, runKey. Optional additive fields:
+traceId, executionMode (headless|interactive|reused), workerReused, logPath,
+stderrPath, errorSummary (redacted, <=300 chars), failureSignature,
+approvalVerdict, alertWindowSpawned.
 
 Usage:
   bat_run_ledger.py newrun                              -> prints "<runKey> <epoch_ms>"
+  bat_run_ledger.py begin-hook --bat N [--args S]       -> one spawn: appends
+                           the hook begin record AND prints "<runKey> <epoch_ms>"
   bat_run_ledger.py append [--phase begin|end] --bat N [--args S] [--runkey K]
                            [--exit N] [--t0 MS] [--runid R] [--result PATH]
+                           [--trace-id S] [--execution-mode M] [--worker-reused [0|1]]
+                           [--log-path P] [--stderr-path P] [--error-summary S]
+                           [--failure-signature S] [--approval-verdict S]
+                           [--alert-window-spawned [0|1]]
   bat_run_ledger.py tail [--days N] [--bat NAME]
   bat_run_ledger.py summary --days N
   bat_run_ledger.py should-run <bat>     (advisory: RUN=0 / SKIP_RECENT_OK=3 / FIX_FIRST=4)
@@ -36,6 +45,10 @@ SECRET = re.compile(
     r"bearer|client_secret)\s*[=:]\s*)([^\s;,\"']+)")
 ENV_SECRET_NAME = re.compile(
     r"(?i)(token|key|secret|password|passwd|credential|bearer)")
+
+# W06: hook-spawned children must never flash a console window.
+_CREATE_NO_WINDOW = (getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                     if os.name == "nt" else 0)
 
 
 def _now_kst():
@@ -73,15 +86,22 @@ def detect_caller(env=None):
     return "user"
 
 
+def _nmb_note(func, exc):
+    print("[NMB] %s: %s: %s" % (func, type(exc).__name__, str(exc)[:80]),
+          file=sys.stderr)
+
+
 def git_head(root=ROOT):
     for git in (os.environ.get("AWX_GIT"), "F:\\git\\cmd\\git.exe", "git"):
         try:
             out = subprocess.run(
                 [git, "-C", root, "rev-parse", "--short", "HEAD"],
                 capture_output=True, text=True, timeout=10,
+                creationflags=_CREATE_NO_WINDOW,
                 env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
             if out.returncode == 0:
                 return out.stdout.strip()
+        # nmb1110: best-effort — try the next git candidate; total failure already surfaces as head=None
         except Exception:
             continue
     return None
@@ -94,10 +114,12 @@ def tree_dirty(root=ROOT):
             out = subprocess.run(
                 [git, "-C", root, "status", "--porcelain", "--untracked-files=no"],
                 capture_output=True, text=True, timeout=20,
+                creationflags=_CREATE_NO_WINDOW,
                 env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
             if out.returncode == 0:
                 return bool(out.stdout.strip())
             return None
+        # nmb1110: best-effort — try the next git candidate; failure surfaces as None -> callers print "tree check failed"
         except Exception:
             continue
     return None
@@ -155,9 +177,10 @@ def iter_records(days=3, *, strict=False):
                     if strict and not isinstance(row, dict):
                         raise ValueError("ledger-history-unconfirmed")
                     out.append(row)
-                except Exception:
+                except Exception as e:
                     if strict:
                         raise ValueError("ledger-history-unconfirmed") from None
+                    _nmb_note("iter_records", e)
                     continue
     out.sort(key=lambda r: r.get("ts_kst") or "")
     return out
@@ -184,8 +207,104 @@ def success(rec):
                                  "already-stopped", "completed")
 
 
+def _truthy(v):
+    if isinstance(v, bool):
+        return v
+    return str(v).strip().lower() in ("1", "true", "yes", "on")
+
+
+EXECUTION_MODES = ("headless", "interactive", "reused")
+
+
+def _apply_optional_fields(rec, a):
+    """Additive awx.bat_run.v1 fields (W06): optional, never fatal, bounded."""
+    get = lambda n: getattr(a, n, None)
+    trace = get("trace_id") or os.environ.get("AWX_TRACE_ID")
+    if trace:
+        rec.setdefault("traceId", str(trace)[:64])
+    mode = get("execution_mode") or os.environ.get("AWX_EXECUTION_MODE")
+    if mode in EXECUTION_MODES:
+        rec["executionMode"] = mode
+    wr = get("worker_reused")
+    if wr is None:
+        wr = os.environ.get("AWX_WORKER_REUSED") or None
+    if wr is not None:
+        rec["workerReused"] = _truthy(wr)
+    if get("log_path"):
+        rec["logPath"] = str(get("log_path"))[:500]
+    if get("stderr_path"):
+        rec["stderrPath"] = str(get("stderr_path"))[:500]
+    if get("error_summary"):
+        rec["errorSummary"] = SECRET.sub(
+            lambda m: m.group(1) + "[REDACTED]",
+            str(get("error_summary")))[:300]
+    if get("failure_signature"):
+        rec["failureSignature"] = str(get("failure_signature"))[:200]
+    if get("approval_verdict"):
+        rec["approvalVerdict"] = str(get("approval_verdict"))[:64]
+    aws = get("alert_window_spawned")
+    if aws is None:
+        aws = os.environ.get("AWX_ALERT_WINDOW_SPAWNED") or None
+    if aws is not None:
+        rec["alertWindowSpawned"] = _truthy(aws)
+    sig = failure_sig(rec)
+    if sig:
+        rec.setdefault("failureSignature", sig)
+
+
+def _add_optional_field_args(p):
+    p.add_argument("--trace-id", help="caller-supplied trace id (env AWX_TRACE_ID fallback)")
+    p.add_argument("--execution-mode",
+                   help="headless|interactive|reused (env AWX_EXECUTION_MODE fallback)")
+    p.add_argument("--worker-reused", nargs="?", const="1",
+                   help="1/0/true/false; bare flag means true")
+    p.add_argument("--log-path")
+    p.add_argument("--stderr-path")
+    p.add_argument("--error-summary", help="redacted to <=300 chars")
+    p.add_argument("--failure-signature", help="explicit signature; auto-derived from exit/status otherwise")
+    p.add_argument("--approval-verdict")
+    p.add_argument("--alert-window-spawned", nargs="?", const="1",
+                   help="1/0/true/false; bare flag means true")
+
+
 def cmd_newrun(_a):
     print("%s %d" % (uuid.uuid4().hex[:12], int(time.time() * 1000)))
+    return 0
+
+
+def cmd_begin_hook(a):
+    """One-spawn hook begin: mint runKey/t0, append the begin record, emit them."""
+    if not (a.bat or "").strip():
+        print("[BAT_RECEIPT] status=NOT_RUN reason=invalid_hook_arguments runtimeEvidence=UNKNOWN", file=sys.stderr)
+        return 2
+    run_key = uuid.uuid4().hex[:12]
+    t0 = int(time.time() * 1000)
+    rec = {
+        "phase": "begin",
+        "bat": a.bat,
+        "args": mask_args(a.args or ""),
+        "cwd": a.cwd or os.getcwd(),
+        "receiptScope": "bat_wrapper",
+        "runtimeEvidence": "UNKNOWN",
+        "callerEvidence": "environment_label",
+        "runKeyScope": "bat_invocation",
+        "runKey": run_key,
+        "invocationStartedAtMs": t0,
+    }
+    _apply_optional_fields(rec, a)
+    rec.setdefault("traceId", run_key)
+    try:
+        saved = append_record(rec, hook=True)
+    except PermissionError:
+        print("[BAT_RECEIPT] status=FAILED reason=ledger_access_denied runtimeEvidence=UNKNOWN", file=sys.stderr)
+        return 13
+    except OSError:
+        print("[BAT_RECEIPT] status=FAILED reason=ledger_write_failed runtimeEvidence=UNKNOWN", file=sys.stderr)
+        return 1
+    if saved is None:
+        print("[BAT_RECEIPT] status=NOT_RUN reason=begin_unconfirmed runtimeEvidence=UNKNOWN", file=sys.stderr)
+        return 3
+    print("%s %d" % (run_key, t0))
     return 0
 
 
@@ -224,12 +343,13 @@ def cmd_append(a):
     if a.t0:
         try:
             rec["duration_s"] = round((time.time() * 1000 - int(a.t0)) / 1000.0, 2)
-        except Exception:
-            pass
+        except Exception as e:
+            _nmb_note("cmd_append", e)
     if a.runid:
         rec["runId"] = a.runid
     if a.result:
         rec["result_path"] = a.result
+    _apply_optional_fields(rec, a)
     try:
         saved = append_record(rec, hook=getattr(a, "hook", False))
     except PermissionError:
@@ -271,6 +391,7 @@ OPEN_BEGIN_HOURS = 2
 def _parse_ts(rec):
     try:
         return datetime.fromisoformat(str(rec.get("ts_kst") or ""))
+    # nmb1110: best-effort — a bad ts_kst degrades the begin to ORPHAN, the more visible state, never a masked success
     except Exception:
         return None
 
@@ -404,7 +525,8 @@ def cmd_backfill(a):
                         rid = json.loads(line).get("runId")
                         if rid:
                             existing.add(rid)
-                    except Exception:
+                    except Exception as e:
+                        _nmb_note("backfill-dedup", e)
                         continue
     added = skipped = 0
     if not os.path.isdir(src):
@@ -417,7 +539,9 @@ def cmd_backfill(a):
             continue
         try:
             dt = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S").replace(tzinfo=KST)
-        except Exception:
+        except Exception as e:
+            _nmb_note("cmd_backfill", e)
+            skipped += 1
             continue
         if dt < since:
             continue
@@ -468,6 +592,14 @@ def main(argv=None):
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("newrun").set_defaults(fn=cmd_newrun)
+    s = sub.add_parser("begin-hook",
+                       help="one-spawn hook begin: mints runKey/t0, appends the "
+                            "begin record, prints '<runKey> <epoch_ms>'")
+    s.add_argument("--bat", required=True)
+    s.add_argument("--args", default="")
+    s.add_argument("--cwd")
+    _add_optional_field_args(s)
+    s.set_defaults(fn=cmd_begin_hook)
     s = sub.add_parser("append")
     s.add_argument("--phase", default="end", choices=["begin", "end"])
     s.add_argument("--bat", required=True)
@@ -479,6 +611,7 @@ def main(argv=None):
     s.add_argument("--result")
     s.add_argument("--cwd")
     s.add_argument("--hook", action="store_true", help="validate the BAT hook producer's receipt arguments")
+    _add_optional_field_args(s)
     s.set_defaults(fn=cmd_append)
     s = sub.add_parser("tail")
     s.add_argument("--days", type=int, default=3)

@@ -5,6 +5,7 @@ rem   call "%~dp0bat_run_hook.cmd" end   "%~nx0" <exitcode>
 rem Always exits 0 for caller compatibility; capture the CHILD exit before end.
 rem Receipt outcome is separate: AWX_BATRUN_HOOK_STATUS/REASON and bounded stderr.
 rem RECORDED means a BAT observation, never a verified runtime or actor.
+rem W06: begin is ONE python spawn (begin-hook mints runKey/t0 + writes record).
 set "AWX_BATRUN_HOOK_STATUS=NOT_RUN"
 set "AWX_BATRUN_HOOK_REASON=phase_invalid"
 set "AWX_BATRUN_HOOK_PHASE=unknown"
@@ -35,20 +36,18 @@ set "AWX_BATRUN_TMP=%TEMP%\awx-batrun-%RANDOM%-%RANDOM%.tmp"
 set "AWX_BATRUN_HOOK_REASON=receipt_temp_exists"
 if exist "%AWX_BATRUN_TMP%" goto :hook_notify
 rem Capture the real child exit before parsing stdout; FOR /F alone loses it.
-python -B "%AWX_HOOK_PY%" newrun >"%AWX_BATRUN_TMP%" 2>nul
+rem Single spawn: begin-hook mints runKey/t0 AND writes the begin record.
+python -B "%AWX_HOOK_PY%" begin-hook --bat "%AWX_BATRUN_BAT%" --args "%AWX_BATRUN_ARGS%" --execution-mode headless >"%AWX_BATRUN_TMP%" 2>nul
 set "AWX_BATRUN_RC=%ERRORLEVEL%"
-if not "%AWX_BATRUN_RC%"=="0" goto :hook_newrun_failed
+if not "%AWX_BATRUN_RC%"=="0" goto :hook_begin_failed
 for /f "usebackq tokens=1,2" %%a in ("%AWX_BATRUN_TMP%") do (
   set "AWX_BATRUN_ID=%%a"
   set "AWX_BATRUN_T0=%%b"
 )
 del /q "%AWX_BATRUN_TMP%" >nul 2>nul
 set "AWX_BATRUN_TMP="
-if not defined AWX_BATRUN_ID goto :hook_newrun_failed
-if not defined AWX_BATRUN_T0 goto :hook_newrun_failed
-python -B "%AWX_HOOK_PY%" append --hook --phase begin --bat "%AWX_BATRUN_BAT%" --runkey "%AWX_BATRUN_ID%" --t0 "%AWX_BATRUN_T0%" --args "%AWX_BATRUN_ARGS%" >nul 2>nul
-set "AWX_BATRUN_RC=%ERRORLEVEL%"
-if not "%AWX_BATRUN_RC%"=="0" goto :hook_append_failed
+if not defined AWX_BATRUN_ID goto :hook_begin_failed
+if not defined AWX_BATRUN_T0 goto :hook_begin_failed
 set "AWX_BATRUN_HOOK_STATUS=RECORDED"
 set "AWX_BATRUN_HOOK_REASON=none"
 exit /b 0
@@ -59,7 +58,7 @@ if "%~3"=="" goto :hook_notify
 set "AWX_BATRUN_HOOK_REASON=begin_unconfirmed"
 if not defined AWX_BATRUN_ID goto :hook_notify
 if not defined AWX_BATRUN_T0 goto :hook_notify
-python -B "%AWX_HOOK_PY%" append --hook --phase end --bat "%~2" --runkey "%AWX_BATRUN_ID%" --exit "%~3" --t0 "%AWX_BATRUN_T0%" >nul 2>nul
+python -B "%AWX_HOOK_PY%" append --hook --phase end --bat "%~2" --runkey "%AWX_BATRUN_ID%" --exit "%~3" --t0 "%AWX_BATRUN_T0%" --trace-id "%AWX_BATRUN_ID%" --execution-mode headless >nul 2>nul
 set "AWX_BATRUN_RC=%ERRORLEVEL%"
 if not "%AWX_BATRUN_RC%"=="0" goto :hook_append_failed
 set "AWX_BATRUN_HOOK_STATUS=RECORDED"
@@ -69,10 +68,12 @@ rem --hook validated this numeric child exit; never echo raw argument text.
 call :hook_clear
 exit /b 0
 
-:hook_newrun_failed
+:hook_begin_failed
 if defined AWX_BATRUN_TMP del /q "%AWX_BATRUN_TMP%" >nul 2>nul
 set "AWX_BATRUN_HOOK_STATUS=FAILED"
-set "AWX_BATRUN_HOOK_REASON=newrun_failed"
+set "AWX_BATRUN_HOOK_REASON=begin_hook_failed"
+if "%AWX_BATRUN_RC%"=="2" goto :hook_invalid_arguments
+if "%AWX_BATRUN_RC%"=="13" set "AWX_BATRUN_HOOK_REASON=ledger_access_denied"
 if "%AWX_BATRUN_RC%"=="9009" goto :hook_python_unavailable
 goto :hook_notify
 

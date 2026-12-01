@@ -260,6 +260,134 @@ class BatRunLedgerTest(unittest.TestCase):
                            capture_output=True, env=env)
         self.assertEqual(p.returncode, 0)
 
+    def test_begin_hook_single_call(self):
+        """begin-hook mints runKey/t0 AND writes the begin record in one call."""
+        buf = io.StringIO()
+        clean = {"AWX_TRACE_ID": "", "AWX_EXECUTION_MODE": "",
+                 "AWX_WORKER_REUSED": "", "AWX_ALERT_WINDOW_SPAWNED": ""}
+        with mock.patch.dict(os.environ, clean):
+            with mock.patch("sys.stdout", buf):
+                rc = brl.main(["begin-hook", "--bat", "Fake.bat",
+                               "--args", "--" + "token" + "=" + "abc123 -x"])
+        self.assertEqual(rc, 0)
+        key, t0 = buf.getvalue().split()
+        self.assertRegex(key, r"^[a-f0-9]{12}$")
+        self.assertRegex(t0, r"^[0-9]{1,16}$")
+        rows = _load(self.tmp)
+        self.assertEqual(len(rows), 1)
+        r = rows[0]
+        self.assertEqual(r["phase"], "begin")
+        self.assertEqual(r["bat"], "Fake.bat")
+        self.assertEqual(r["runKey"], key)
+        self.assertEqual(r["invocationStartedAtMs"], int(t0))
+        self.assertEqual(r["traceId"], key)  # default: runKey correlation
+        self.assertEqual(r["schemaVersion"], "awx.bat_run.v1")
+        self.assertNotIn("abc123", r["args"])
+
+    def test_begin_hook_rejects_blank_bat(self):
+        buf = io.StringIO()
+        with mock.patch("sys.stderr", buf):
+            rc = brl.main(["begin-hook", "--bat", "   "])
+        self.assertEqual(rc, 2)
+        self.assertIn("invalid_hook_arguments", buf.getvalue())
+
+    def test_begin_hook_trace_id_override(self):
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            rc = brl.main(["begin-hook", "--bat", "Fake.bat",
+                           "--trace-id", "caller-trace-9"])
+        self.assertEqual(rc, 0)
+        rows = _load(self.tmp)
+        self.assertEqual(rows[0]["traceId"], "caller-trace-9")
+
+    def test_optional_trace_error_fields(self):
+        rc = brl.main(["append", "--phase", "end", "--bat", "W.bat",
+                       "--exit", "5", "--trace-id", "trace-42",
+                       "--execution-mode", "headless",
+                       "--worker-reused", "1",
+                       "--log-path", "var\\logs\\w.log",
+                       "--stderr-path", "var\\logs\\w.err",
+                       "--error-summary",
+                       "boom " + "token" + "=" + "sekrit " + "x" * 400,
+                       "--approval-verdict", "approved",
+                       "--alert-window-spawned", "true"])
+        self.assertEqual(rc, 0)
+        r = _load(self.tmp)[0]
+        self.assertEqual(r["traceId"], "trace-42")
+        self.assertEqual(r["executionMode"], "headless")
+        self.assertIs(r["workerReused"], True)
+        self.assertEqual(r["logPath"], "var\\logs\\w.log")
+        self.assertEqual(r["stderrPath"], "var\\logs\\w.err")
+        self.assertNotIn("sekrit", r["errorSummary"])
+        self.assertIn("[REDACTED]", r["errorSummary"])
+        self.assertLessEqual(len(r["errorSummary"]), 300)
+        self.assertEqual(r["failureSignature"], "exit:5")  # auto-derived
+        self.assertEqual(r["approvalVerdict"], "approved")
+        self.assertIs(r["alertWindowSpawned"], True)
+
+    def test_optional_fields_absent_by_default(self):
+        clean = {"AWX_TRACE_ID": "", "AWX_EXECUTION_MODE": "",
+                 "AWX_WORKER_REUSED": "", "AWX_ALERT_WINDOW_SPAWNED": ""}
+        with mock.patch.dict(os.environ, clean):
+            rc = brl.main(["append", "--phase", "end", "--bat", "Plain.bat",
+                           "--exit", "0"])
+        self.assertEqual(rc, 0)
+        r = _load(self.tmp)[0]
+        for k in ("traceId", "executionMode", "workerReused", "logPath",
+                  "stderrPath", "errorSummary", "failureSignature",
+                  "approvalVerdict", "alertWindowSpawned"):
+            self.assertNotIn(k, r)
+
+    def test_legacy_newrun_append_begin_compat(self):
+        """Old two-spawn path (newrun + append --hook --phase begin) still works."""
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            self.assertEqual(brl.main(["newrun"]), 0)
+        key, t0 = buf.getvalue().split()
+        rc = brl.main(["append", "--hook", "--phase", "begin", "--bat", "X.bat",
+                       "--runkey", key, "--t0", t0, "--args", "a"])
+        self.assertEqual(rc, 0)
+        r = _load(self.tmp)[0]
+        self.assertEqual(r["phase"], "begin")
+        self.assertEqual(r["runKey"], key)
+        self.assertEqual(r["invocationStartedAtMs"], int(t0))
+
+    def test_hook_cmd_begin_single_python_spawn(self):
+        """Structural: the begin path of bat_run_hook.cmd spawns python once."""
+        hook = os.path.join(HERE, "bat_run_hook.cmd")
+        with io.open(hook, encoding="utf-8") as f:
+            src = f.read()
+        begin_block = src.split(":hook_begin_go", 1)[1].split(":hook_end", 1)[0]
+        self.assertEqual(begin_block.count("python -B"), 1)
+        self.assertIn("begin-hook", begin_block)
+        self.assertNotIn("newrun", begin_block)
+
+    def test_hook_begin_end_share_trace(self):
+        """End-to-end: one begin-hook spawn; begin/end share traceId + mode."""
+        hook = os.path.join(HERE, "bat_run_hook.cmd")
+        bat = os.path.join(self.tmp, "fake2.bat")
+        with io.open(bat, "w", newline="\r\n") as f:
+            f.write("@echo off\r\n"
+                    "call \"%s\" begin \"%%~nx0\"\r\n" % hook +
+                    "call \"%s\" end \"%%~nx0\" 0\r\n" % hook +
+                    "exit /b 0\r\n")
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("AWX_TRACE_ID", "AWX_EXECUTION_MODE",
+                            "AWX_WORKER_REUSED", "AWX_ALERT_WINDOW_SPAWNED")}
+        env.update(AWX_BATRUN_DIR=self.tmp, AWX_CALLER="test")
+        cmdexe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                              "System32", "cmd.exe")
+        p = subprocess.run([cmdexe, "/c", bat], capture_output=True, env=env)
+        self.assertEqual(p.returncode, 0)
+        rows = _load(self.tmp)
+        self.assertEqual(sorted(r["phase"] for r in rows), ["begin", "end"])
+        begin = [r for r in rows if r["phase"] == "begin"][0]
+        end = [r for r in rows if r["phase"] == "end"][0]
+        self.assertEqual(begin["runKey"], end["runKey"])
+        self.assertEqual(begin["traceId"], end["traceId"])
+        self.assertEqual(begin["executionMode"], "headless")
+        self.assertEqual(end["executionMode"], "headless")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

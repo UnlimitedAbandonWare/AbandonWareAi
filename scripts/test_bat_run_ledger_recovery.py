@@ -86,6 +86,60 @@ class BatLedgerRecoveryTest(unittest.TestCase):
         (self.ledger/(now.strftime('%Y%m%d')+'.jsonl')).write_text(json.dumps(record)+'\n',encoding='utf-8')
         self.assertIn('RUN:', self.cli('should-run', 'Fixture.bat'))
 
+    def test_begin_hook_cli_then_hook_end_closes_run(self):
+        """One-spawn begin-hook mints key/t0; hook end closes the run cleanly."""
+        out = self.cli('begin-hook', '--bat', 'Fixture.bat')
+        key, t0 = out.split()
+        self.assertRegex(key, r'^[a-f0-9]{12}$')
+        self.cli('append', '--phase', 'end', '--hook', '--bat', 'Fixture.bat',
+                 '--runkey', key, '--exit', '0', '--t0', t0)
+        self.assertIn('RUN:', self.cli('should-run', 'Fixture.bat'))
+        records = [json.loads(line)
+                   for line in self.cli('tail', '--bat', 'Fixture.bat').splitlines()]
+        self.assertEqual(len(records), 2)
+        self.assertNotIn('state', records[0])
+
+    def test_begin_hook_failed_end_still_requires_recovery(self):
+        out = self.cli('begin-hook', '--bat', 'Fixture2.bat')
+        key, t0 = out.split()
+        self.cli('append', '--phase', 'end', '--hook', '--bat', 'Fixture2.bat',
+                 '--runkey', key, '--exit', '9', '--t0', t0)
+        self.assertIn('RUN:', self.cli('should-run', 'Fixture2.bat'))
+
+    def test_begin_hook_blank_bat_is_not_run(self):
+        result = subprocess.run([sys.executable, '-B', str(self.script),
+                                 'begin-hook', '--bat', '   '],
+                                cwd=self.root, env=self.env, capture_output=True,
+                                text=True, encoding='utf-8', timeout=15)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('invalid_hook_arguments', result.stderr)
+
+    def test_begin_hook_optional_fields_written(self):
+        self.cli('begin-hook', '--bat', 'Fixture3.bat', '--trace-id', 'tr-1',
+                 '--execution-mode', 'reused', '--worker-reused', '1',
+                 '--stderr-path', 'err.log')
+        records = [json.loads(line)
+                   for line in self.cli('tail', '--bat', 'Fixture3.bat').splitlines()]
+        r = records[0]
+        self.assertEqual(r['traceId'], 'tr-1')
+        self.assertEqual(r['executionMode'], 'reused')
+        self.assertIs(r['workerReused'], True)
+        self.assertEqual(r['stderrPath'], 'err.log')
+        self.assertEqual(r['state'], 'RUNNING/ORPHAN')
+
+    def test_end_error_fields_and_signature_written(self):
+        out = self.cli('begin-hook', '--bat', 'Fixture4.bat')
+        key, t0 = out.split()
+        self.cli('append', '--phase', 'end', '--hook', '--bat', 'Fixture4.bat',
+                 '--runkey', key, '--exit', '3', '--t0', t0,
+                 '--error-summary', 'boom ' + 'key' + '=' + 'sekrit',
+                 '--failure-signature', 'stage:deploy')
+        records = [json.loads(line)
+                   for line in self.cli('tail', '--bat', 'Fixture4.bat').splitlines()]
+        end = [r for r in records if r['phase'] == 'end'][0]
+        self.assertNotIn('sekrit', end['errorSummary'])
+        self.assertEqual(end['failureSignature'], 'stage:deploy')
+
 
 if __name__ == '__main__':
     unittest.main()

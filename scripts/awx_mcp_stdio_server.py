@@ -20,6 +20,7 @@ from contextlib import redirect_stdout
 from collections import Counter
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +44,9 @@ PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "awx-control-tower"
 # Includes both text and structuredContent, measured after JSON escaping.
 MAX_TOOL_RESULT_BYTES = 32768
+# Headless-runner rule: every subprocess spawned by this resident runner passes
+# CREATE_NO_WINDOW on Windows, so no console window can flash while reusing it.
+_SUBPROCESS_CREATIONFLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 HANDLERS = {
     "device_work": toolbox.device_work,
@@ -82,6 +86,165 @@ HANDLERS = {
 # handler_entered lifecycle events belong to the worker subprocess only.
 _IN_TOOL_WORKER = False
 
+# ---- resident warm reuse + per-call trace telemetry ----------------------
+# Read-only tool calls may run inside this already-resident process instead
+# of spawning a fresh tool-worker Python console per call. Opt in per request
+# with _meta {"awx/warmReuse": true} or process-wide with AWX_WARM_REUSE=1;
+# mutable tools always keep the owned-worker subprocess path.
+_WARM_LOCK = threading.RLock()
+_WARM_HANDLERS: dict[str, Any] = {}               # warm module cache: tool name -> resolved callable
+_RESULT_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}  # short-TTL read-only result cache
+_INFLIGHT: dict[str, dict[str, Any]] = {}         # single-flight deduplication map
+_RESULT_CACHE_LIMIT = 64
+_REUSE_STATS = {"cacheHits": 0, "cacheMisses": 0, "singleFlightShared": 0,
+                "inProcessCalls": 0, "workerCalls": 0, "tracedCalls": 0, "traceErrors": 0}
+
+
+_WIN_SHIM_IMAGES = frozenset({"python.exe", "pythonw.exe", "cmd.exe", "powershell.exe",
+                              "pwsh.exe", "conhost.exe", "bash.exe", "sh.exe"})
+
+
+def _proc_ppid(pid: int) -> int | None:
+    """Linux-only parent lookup via /proc; None when unavailable."""
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as stream:
+            return int(stream.read().rsplit(b")", 1)[1].split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _posix_alive_fn():
+    try:
+        ppid = os.getppid()
+    except OSError:
+        return lambda: True
+    gppid = _proc_ppid(ppid)  # A surviving shim parent reparents on its own parent's death.
+
+    def alive():
+        try:
+            if os.getppid() != ppid:
+                return False
+        except OSError:
+            return True
+        return gppid is None or _proc_ppid(ppid) == gppid
+    return alive
+
+
+def _win_alive_fn():
+    """Alive while every shim-chain ancestor plus the client image exists.
+
+    A venv/shim python.exe survives its own parent, so checking only the
+    immediate parent leaves grandchildren orphaned. We hold a SYNCHRONIZE
+    handle for each python/shell ancestor plus the first real client image;
+    WaitForSingleObject is PID-reuse safe, and restarts above the client
+    (e.g. explorer.exe) cannot fire a false positive.
+    """
+    import ctypes
+    from ctypes import wintypes as w
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateToolhelp32Snapshot.argtypes = [w.DWORD, w.DWORD]
+    kernel.CreateToolhelp32Snapshot.restype = w.HANDLE
+    kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+    kernel.OpenProcess.restype = w.HANDLE
+    kernel.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
+    kernel.WaitForSingleObject.restype = w.DWORD
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [("dwSize", w.DWORD), ("cntUsage", w.DWORD), ("th32ProcessID", w.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_void_p), ("th32ModuleID", w.DWORD),
+                    ("cntThreads", w.DWORD), ("th32ParentProcessID", w.DWORD),
+                    ("pcPriClassBase", ctypes.c_long), ("dwFlags", w.DWORD),
+                    ("szExeFile", ctypes.c_wchar * 260)]
+
+    kernel.Process32FirstW.argtypes = [w.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel.Process32FirstW.restype = w.BOOL
+    kernel.Process32NextW.argtypes = [w.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel.Process32NextW.restype = w.BOOL
+    snapshot = kernel.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+    if not snapshot or snapshot == ctypes.c_void_p(-1).value:
+        return lambda: True
+    parents = {}
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(entry)
+        if kernel.Process32FirstW(snapshot, ctypes.byref(entry)):
+            while True:
+                parents[entry.th32ProcessID] = (entry.th32ParentProcessID, entry.szExeFile)
+                entry = PROCESSENTRY32W()
+                entry.dwSize = ctypes.sizeof(entry)
+                if not kernel.Process32NextW(snapshot, ctypes.byref(entry)):
+                    break
+    finally:
+        kernel.CloseHandle(snapshot)
+
+    node, seen, chain = os.getpid(), {os.getpid()}, []
+    for _ in range(32):
+        row = parents.get(node)
+        if row is None:
+            break
+        parent, image = row
+        if parent == 0 or parent == node or parent in seen:
+            break
+        seen.add(parent)
+        chain.append((parent, image))
+        node = parent
+        if image.lower() not in _WIN_SHIM_IMAGES:
+            break
+
+    handles, missing = [], False
+    for pid, _image in chain:
+        handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if handle:
+            handles.append(handle)
+        elif ctypes.get_last_error() == 87:
+            missing = True
+    if missing:
+        for handle in handles:
+            kernel.CloseHandle(handle)
+        return lambda: False
+    if not handles:
+        return lambda: True
+    return lambda: all(kernel.WaitForSingleObject(h, 0) == 0x00000102 for h in handles)
+
+
+def _parent_alive_fn():
+    """Liveness probe for the spawning chain; PID-reuse safe on Windows."""
+    return _win_alive_fn() if os.name == "nt" else _posix_alive_fn()
+
+
+def _parent_watch_seconds() -> float:
+    try:
+        return min(max(float(os.environ.get("AWX_PARENT_WATCH_SECONDS", "") or 30.0), 1.0), 600.0)
+    except ValueError:
+        return 30.0
+
+
+def _start_parent_watch(on_orphan) -> threading.Event | None:
+    """Daemon guard firing on_orphan(reason) once the spawning chain is broken.
+
+    A client may die while a sibling still holds our stdin pipe open, so EOF
+    alone cannot prove abandonment. Opt out with AWX_PARENT_WATCH=0; poll with
+    AWX_PARENT_WATCH_SECONDS (default 30, bounded 1..600).
+    """
+    if os.environ.get("AWX_PARENT_WATCH", "1").strip().lower() in ("0", "false", "off"):
+        return None
+    stop = threading.Event()
+    alive = _parent_alive_fn()
+    poll = _parent_watch_seconds()
+
+    def watch():
+        if not alive():
+            on_orphan("parent_missing_at_start")
+            return
+        while not stop.wait(poll):
+            if not alive():
+                on_orphan("parent_exited")
+                return
+
+    threading.Thread(target=watch, name="awx-parent-watch", daemon=True).start()
+    return stop
+
 
 def main() -> int:
     return tool_worker() if "--tool-worker" in sys.argv else StdioSession().run()
@@ -116,7 +279,10 @@ def tool_worker() -> int:
         reply = handle_request(request)
     if cancelled.is_set() or reply is None:
         return 0
-    print(json.dumps(reply, ensure_ascii=True, separators=(",", ":")), flush=True)
+    try:
+        print(json.dumps(reply, ensure_ascii=True, separators=(",", ":")), flush=True)
+    except (BrokenPipeError, OSError, ValueError):
+        pass  # The parent pipe is gone; nothing can read the reply anyway.
     return 0
 
 
@@ -130,7 +296,7 @@ class OwnedWorker:
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
                                         stderr=subprocess.PIPE if capture else subprocess.DEVNULL, text=not binary, encoding=None if binary else "utf-8", cwd=cwd, env=env,
                                         start_new_session=os.name != "nt",
-                                        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+                                        creationflags=_SUBPROCESS_CREATIONFLAGS)
         self.job = None
         try:
             if os.name == "nt":
@@ -196,15 +362,53 @@ class StdioSession:
         self.closing = threading.Event()
         self.worker = threading.Thread(target=self.work, name="awx-stdio-execution", daemon=True)
         self.current_owned = None
+        self.orphan_seen = threading.Event()
+
+    def _orphan_exit(self, reason):
+        """Last-resort self-termination once the client is gone for good.
+
+        The main loop may be parked on a stdin read that can never complete
+        (parent dead, sibling holding the pipe), so this cancels in-flight
+        work, kills the owned worker, and exits the process directly. Lock
+        acquisition is bounded: a peer blocked on a full pipe cannot stall
+        the exit, and the worker still dies via its job object/closed stdin.
+        """
+        if self.orphan_seen.is_set():
+            return
+        self.orphan_seen.set()
+        self.closing.set()
+        active, owned = -1, self.current_owned
+        if self.lock.acquire(timeout=2):
+            try:
+                for state in self.active.values():
+                    state["cancel"].set()
+                active = len(self.active)
+                owned = self.current_owned
+            finally:
+                self.lock.release()
+        if owned is not None:
+            try:
+                owned.close()
+            except Exception:
+                pass
+        lifecycle_event("orphan_detected", reason=reason, activeRequests=active)
+        os._exit(0)
 
     def emit(self, reply):
         if reply is not None:
             with self.output_lock:
-                sys.stdout.write(json.dumps(reply, ensure_ascii=True, separators=(",", ":")) + "\n")
-                sys.stdout.flush()
+                try:
+                    sys.stdout.write(json.dumps(reply, ensure_ascii=True, separators=(",", ":")) + "\n")
+                    sys.stdout.flush()
+                except (BrokenPipeError, OSError, ValueError):
+                    # Dead protocol stdout means no reader remains; the
+                    # session is orphaned even if stdin still looks open.
+                    self._orphan_exit("stdout_broken")
 
     def run(self):
         self.worker.start()
+        watch_stop = _start_parent_watch(self._orphan_exit)
+        lifecycle_event("session_started", serverName=SERVER_NAME, pid=os.getpid())
         try:
             for line in sys.stdin:
                 if not line.strip():
@@ -216,6 +420,8 @@ class StdioSession:
                     continue
                 self.receive(request)
         finally:
+            if watch_stop is not None:
+                watch_stop.set()
             # [WHY 2026-10-25] EOF: cancel in-flight (workerStarted) requests
             # before the drain join so a running tools/call emits no result
             # after parent EOF; queued requests must still drain.
@@ -277,7 +483,7 @@ class StdioSession:
                 return
             timeout = min(self.request_timeout, params.get("_meta", {}).get("awx/executionTimeoutMs", 600000) / 1000)
             state = {"request": request, "cancel": threading.Event(), "workerStarted": False, "workerExited": False,
-                     "timeout": timeout}
+                     "timeout": timeout, "reused": "none", "exitCode": -1, "errorMessage": "", "warmPath": False}
             self.active[key] = state
             self.queue.put_nowait((key, state))
 
@@ -301,6 +507,14 @@ class StdioSession:
                 reply = error_response(state["request"].get("id"), -32603, "worker_execution_failed")
                 outcome = "internal_error"
             finally:
+                if isinstance(reply, dict):
+                    error = reply.get("error")
+                    body = reply.get("result")
+                    content = body.get("structuredContent") if isinstance(body, dict) else None
+                    if isinstance(error, dict):
+                        state["errorMessage"] = str(error.get("message", ""))
+                    elif isinstance(body, dict) and body.get("isError") and isinstance(content, dict):
+                        state["errorMessage"] = str(content.get("reason", ""))
                 # Cancellation/completion have one linearization point. A late
                 # cancellation after removal cannot suppress an already sent result.
                 with self.lock:
@@ -310,10 +524,20 @@ class StdioSession:
                     if "id" in state["request"]:
                         self.emit(reply)
                 self.queue.task_done()
+                if not state["warmPath"]:
+                    params = state["request"].get("params")
+                    emit_call_trace(params.get("name") if isinstance(params, dict) else "",
+                                    state["reused"], int((time.monotonic() - started) * 1000),
+                                    state["exitCode"], state["errorMessage"], outcome)
                 lifecycle_event("request_finished", outcome=outcome, elapsedMs=int((time.monotonic()-started)*1000),
                                 workerStarted=state["workerStarted"], workerExited=state["workerExited"])
 
     def execute(self, state):
+        warm = _warm_eligible(state["request"].get("params"))
+        if warm is not None:
+            return self.execute_warm(state, *warm)
+        with _WARM_LOCK:
+            _REUSE_STATS["workerCalls"] += 1
         owned = OwnedWorker(self.worker_command)
         self.current_owned = owned
         state["workerStarted"] = True
@@ -367,6 +591,8 @@ class StdioSession:
                 time.sleep(.01)
         finally:
             state["workerExited"] = owned.close()
+            if isinstance(process.returncode, int):
+                state["exitCode"] = process.returncode
             self.current_owned = None
             for reader in readers:
                 reader.join(timeout=2)
@@ -385,12 +611,282 @@ class StdioSession:
             return error_response(state["request"].get("id"), -32603, "worker_execution_failed"), "internal_error"
         return json.loads(text) if text else None, outcome
 
+    def execute_warm(self, state, tool_name: str, arguments: dict[str, Any]):
+        """In-process execution for opted-in read-only diagnostics.
+
+        The call reuses the warm handler binding, the short-TTL result cache,
+        and the single-flight map; no new Python/PowerShell console is spawned.
+        Cooperative cancellation applies at the same linearization point as the
+        worker path, and an over-budget handler still maps to request_timeout.
+        """
+        state["warmPath"] = True
+        started = time.monotonic()
+        result, reused, exit_code, error = _warm_run(tool_name, arguments, state["timeout"])
+        state["reused"] = reused
+        state["exitCode"] = exit_code
+        request = state["request"]
+        if result is None:
+            if error == "single_flight_wait_timeout":
+                return error_response(request.get("id"), -32001, "request_timeout"), "timeout"
+            return error_response(request.get("id"), -32603, "worker_execution_failed"), "internal_error"
+        if reused == "none" and time.monotonic() - started > state["timeout"]:
+            return error_response(request.get("id"), -32001, "request_timeout"), "timeout"
+        reply = ok_response(request["id"], result, method="tools/call") if "id" in request else None
+        return reply, "completed"
+
 
 class ProtocolError(Exception):
     def __init__(self, code: int, reason: str):
         super().__init__(reason)
         self.code = code
         self.reason = reason
+
+
+def warm_reuse_enabled() -> bool:
+    return os.environ.get("AWX_WARM_REUSE", "").strip().lower() in ("1", "true", "on")
+
+
+def warm_cache_ttl_seconds() -> float:
+    try:
+        return min(max(float(os.environ.get("AWX_WARM_CACHE_TTL_MS", "") or 30000) / 1000.0, 0.0), 300.0)
+    except ValueError:
+        return 30.0
+
+
+def _warm_handler(tool_name: str):
+    """Warm module cache: reuse the resolved handler binding while it is current.
+
+    Entries resync by identity, so test patching (patch.dict on HANDLERS) and
+    future handler reloads still take effect. A missing name raises the same
+    KeyError a direct HANDLERS lookup would.
+    """
+    handler = HANDLERS[tool_name]
+    if _WARM_HANDLERS.get(tool_name) is not handler:
+        _WARM_HANDLERS[tool_name] = handler
+    return _WARM_HANDLERS[tool_name]
+
+
+def _warm_eligible(params: Any) -> tuple[str, dict[str, Any]] | None:
+    """Resolve (tool_name, arguments) for calls allowed to run warm in-process.
+
+    Only registered readOnly tools qualify, and only with an explicit opt-in:
+    _meta {"awx/warmReuse": true} on the request or AWX_WARM_REUSE=1 in the
+    environment. Everything else keeps the owned-worker subprocess path.
+    """
+    if not isinstance(params, dict):
+        return None
+    meta = params.get("_meta", {})
+    if not (warm_reuse_enabled() or (isinstance(meta, dict) and meta.get("awx/warmReuse") is True)):
+        return None
+    try:
+        tool_name, arguments = validate_tool_call(params)
+    except ProtocolError:
+        return None
+    registration = next((row for row in registry()["tools"] if row["name"] == tool_name), None)
+    if registration is None or registration.get("readOnly") is not True:
+        return None
+    if "root" in registration["input_schema"].get("properties", {}) and not arguments.get("root"):
+        arguments = {**arguments, "root": str(ROOT)}
+    return tool_name, arguments
+
+
+def _warm_key(tool_name: str, arguments: dict[str, Any]) -> str:
+    canonical = json.dumps({"tool": tool_name, "arguments": arguments},
+                           sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _trace_path() -> Path:
+    directory = os.environ.get("AWX_MCP_TRACE_DIR", "").strip()
+    base = Path(directory) if directory else ROOT / "var" / "mcp-traces"
+    return base / "calls.jsonl"
+
+
+def emit_call_trace(tool: str, reused: str, duration_ms: int, exit_code: int,
+                    error_message: str = "", outcome: str = "") -> None:
+    """Append one JSONL trace record per executed call; fixed fields, zero secrets."""
+    if os.environ.get("AWX_MCP_TRACE", "1").strip().lower() in ("0", "false", "off"):
+        return
+    try:
+        path = _trace_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        record = {"ts": int(time.time() * 1000), "service": "awx-stdio", "traceId": uuid.uuid4().hex,
+                  "tool": toolbox.safe_scalar(tool, 96), "reused": reused,
+                  "durationMs": int(duration_ms), "exitCode": int(exit_code),
+                  "errorMessage": toolbox.safe_message(error_message, 160), "outcome": outcome}
+        line = json.dumps(record, ensure_ascii=True, separators=(",", ":"))
+        with _WARM_LOCK:
+            _REUSE_STATS["tracedCalls"] += 1
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(line + "\n")
+    except Exception:
+        with _WARM_LOCK:
+            _REUSE_STATS["traceErrors"] += 1
+
+
+def _result_cache_get(key: str) -> dict[str, Any] | None:
+    with _WARM_LOCK:
+        entry = _RESULT_CACHE.get(key)
+        if entry is None:
+            return None
+        expires, result = entry
+        if time.monotonic() > expires:
+            _RESULT_CACHE.pop(key, None)
+            return None
+        # Copy through the wire form so callers can never mutate cached state.
+        return json.loads(json.dumps(result))
+
+
+def _result_cache_put(key: str, result: dict[str, Any], ttl_seconds: float) -> None:
+    if ttl_seconds <= 0:
+        return
+    with _WARM_LOCK:
+        while len(_RESULT_CACHE) >= _RESULT_CACHE_LIMIT:
+            _RESULT_CACHE.pop(next(iter(_RESULT_CACHE)))
+        _RESULT_CACHE[key] = (time.monotonic() + ttl_seconds, json.loads(json.dumps(result)))
+
+
+def _inflight_acquire(key: str) -> tuple[bool, dict[str, Any]]:
+    with _WARM_LOCK:
+        entry = _INFLIGHT.get(key)
+        if entry is not None:
+            return False, entry
+        entry = {"event": threading.Event(), "result": None, "error": ""}
+        _INFLIGHT[key] = entry
+        return True, entry
+
+
+def _inflight_finish(key: str, entry: dict[str, Any], result: Any, error: str) -> None:
+    entry["result"] = result
+    entry["error"] = error
+    # Pop before signalling: later arrivals take the TTL-cache hit instead of
+    # attaching to an entry whose result is already published.
+    with _WARM_LOCK:
+        _INFLIGHT.pop(key, None)
+    entry["event"].set()
+
+
+def _warm_failure_result(reason: str) -> dict[str, Any]:
+    payload = {"ok": False, "reason": reason}
+    return {"content": [{"type": "text", "text": json.dumps(payload, separators=(",", ":"))}],
+            "structuredContent": payload, "isError": True}
+
+
+def _warm_run(tool_name: str, arguments: dict[str, Any], timeout_seconds: float):
+    """Single-flight, TTL-cached in-process call. Returns (result, reused, exitCode, errorMessage).
+
+    Never raises: handler failures are already isolated inside call_tool, and
+    any plumbing failure is converted into a closed isError result.
+    """
+    started = time.monotonic()
+    key = _warm_key(tool_name, arguments)
+    result, reused, error = None, "none", ""
+    cached = _result_cache_get(key)
+    if cached is not None:
+        with _WARM_LOCK:
+            _REUSE_STATS["cacheHits"] += 1
+        result, reused = cached, "ttl_cache"
+    else:
+        owner, entry = _inflight_acquire(key)
+        if not owner:
+            remaining = timeout_seconds - (time.monotonic() - started)
+            if remaining > 0 and entry["event"].wait(remaining):
+                with _WARM_LOCK:
+                    _REUSE_STATS["singleFlightShared"] += 1
+                if entry["result"] is not None:
+                    result, reused, error = entry["result"], "single_flight", entry["error"]
+                else:
+                    error = entry["error"] or "warm_call_failed"
+            else:
+                error = "single_flight_wait_timeout"
+        else:
+            with _WARM_LOCK:
+                _REUSE_STATS["cacheMisses"] += 1
+                _REUSE_STATS["inProcessCalls"] += 1
+            try:
+                result = call_tool({"name": tool_name, "arguments": arguments})
+            except Exception:
+                # call_tool isolates handler errors; this covers plumbing only.
+                error = "tool_execution_failed"
+                result = _warm_failure_result(error)
+            if not result.get("isError"):
+                _result_cache_put(key, result, warm_cache_ttl_seconds())
+            _inflight_finish(key, entry, result, error)
+    if not error and isinstance(result, dict) and result.get("isError"):
+        content = result.get("structuredContent")
+        if isinstance(content, dict):
+            error = str(content.get("reason", "tool_error"))
+    exit_code = -1 if result is None else (1 if result.get("isError") else 0)
+    outcome = "completed" if result is not None else (
+        "timeout" if error == "single_flight_wait_timeout" else "internal_error")
+    emit_call_trace(tool_name, reused, int((time.monotonic() - started) * 1000),
+                    exit_code, error, outcome)
+    return result, reused, exit_code, error
+
+
+def reuse_stats() -> dict[str, Any]:
+    """Resident-reuse diagnostic counters; counts and flags only, zero secrets."""
+    manifest = registry()
+    read_only = sum(1 for row in manifest["tools"] if row.get("readOnly") is True)
+    with _WARM_LOCK:
+        counts = dict(_REUSE_STATS)
+        counts.update({"warmHandlers": len(_WARM_HANDLERS), "cacheEntries": len(_RESULT_CACHE),
+                       "inFlight": len(_INFLIGHT)})
+    return {"ok": True, "service": "awx-stdio", "pid": os.getpid(),
+            "warmReuse": {"enabled": warm_reuse_enabled(), "perRequestMeta": "awx/warmReuse",
+                          "ttlMs": int(warm_cache_ttl_seconds() * 1000),
+                          "maxEntries": _RESULT_CACHE_LIMIT},
+            "counts": counts,
+            "tools": {"registered": len(manifest["tools"]), "readOnly": read_only},
+            "traceFile": str(_trace_path())}
+
+
+def warm_tool_batch(params: dict[str, Any]) -> dict[str, Any]:
+    """Run a bounded batch of read-only diagnostics inside this resident process.
+
+    Each call reuses the warm handler module, the single-flight map, and the
+    short-TTL result cache, so repeated repo diagnostics never spawn a new
+    Python/PowerShell console. Batch size and serialized output stay bounded.
+    """
+    calls = params.get("calls")
+    if not isinstance(calls, list) or not 1 <= len(calls) <= 8:
+        raise ProtocolError(-32602, "invalid_warm_batch")
+    results = []
+    budget = MAX_TOOL_RESULT_BYTES
+    for index, item in enumerate(calls):
+        started = time.monotonic()
+        if not isinstance(item, dict):
+            row = {"index": index, "isError": True, "reused": "none", "durationMs": 0,
+                   "structuredContent": {"ok": False, "reason": "invalid_batch_entry"}}
+        else:
+            entry_params = {"name": item.get("name"), "arguments": item.get("arguments", {}),
+                            "_meta": {"awx/warmReuse": True}}
+            name_label = toolbox.safe_scalar(item.get("name", ""), 96)
+            try:
+                tool_name, arguments = validate_tool_call(entry_params)
+                registration = next((row for row in registry()["tools"] if row["name"] == tool_name), None)
+                if registration is None or registration.get("readOnly") is not True:
+                    raise ProtocolError(-32602, "warm_batch_requires_read_only_tool")
+                if "root" in registration["input_schema"].get("properties", {}) and not arguments.get("root"):
+                    arguments = {**arguments, "root": str(ROOT)}
+                result, reused, _code, _err = _warm_run(tool_name, arguments, 60.0)
+                row = {"index": index, "name": tool_name, "isError": bool(result.get("isError")),
+                       "reused": reused, "durationMs": int((time.monotonic() - started) * 1000),
+                       "structuredContent": result.get("structuredContent")}
+            except ProtocolError as exc:
+                row = {"index": index, "name": name_label, "isError": True, "reused": "none",
+                       "durationMs": int((time.monotonic() - started) * 1000),
+                       "structuredContent": {"ok": False, "reason": exc.reason}}
+        row_bytes = len(json.dumps(row, ensure_ascii=True, separators=(",", ":"),
+                                   default=str).encode("utf-8"))
+        if row_bytes > budget:
+            row = {"index": index, "isError": True, "reused": "none",
+                   "durationMs": row["durationMs"],
+                   "structuredContent": {"ok": False, "reason": "batch_output_budget"}}
+            row_bytes = len(json.dumps(row, separators=(",", ":")).encode("utf-8"))
+        budget -= row_bytes
+        results.append(row)
+    return {"ok": True, "callCount": len(results), "results": results}
 
 
 def finite_number(value: Any) -> bool:
@@ -425,6 +921,7 @@ def handle_request(request: Any) -> dict[str, Any] | None:
 def dispatch(method: str, params: Any) -> dict[str, Any]:
     methods = {"initialize", "ping", "tools/list", "tools/call", "resources/list",
                "resources/read", "prompts/list", "prompts/get", "awx/catalog",
+               "awx/reuseStats", "awx/warmToolBatch",
                "notifications/initialized", "notifications/cancelled"}
     if method not in methods:
         raise ProtocolError(-32601, "unknown_method")
@@ -443,6 +940,10 @@ def dispatch(method: str, params: Any) -> dict[str, Any]:
         return {}
     if method == "awx/catalog":
         return registry()["health"]
+    if method == "awx/reuseStats":
+        return reuse_stats()
+    if method == "awx/warmToolBatch":
+        return warm_tool_batch(params)
     if method == "tools/list":
         return {"tools": list_tools()}
     if method == "tools/call":
@@ -711,7 +1212,7 @@ def call_tool(params: dict[str, Any]) -> dict[str, Any]:
     try:
         if _IN_TOOL_WORKER:
             lifecycle_event("handler_entered")
-        raw = HANDLERS[tool_name](arguments)
+        raw = _warm_handler(tool_name)(arguments)
         if (not isinstance(raw, dict) or ("ok" in raw and type(raw["ok"]) is not bool)
                 or ((raw.get("ok") is not False or tool_name in ("codex_review_change", "grok_review_change", "kimi_review_change")) and output_schema is not None and not schema_matches(raw, output_schema))):
             raise OutputSchemaError()

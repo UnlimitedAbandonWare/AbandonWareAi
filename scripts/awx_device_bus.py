@@ -3,10 +3,12 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import hashlib
+import heapq
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import uuid
 
@@ -24,6 +26,7 @@ except ModuleNotFoundError:
 EVENTS = {'task_started', 'patch_verified', 'verification_failed', 'proposal_created', 'acknowledged'}
 STATUSES = {'started', 'verified', 'failed', 'proposed', 'acknowledged'}
 BASE = 'data/device-resources'
+REGISTRY_SAMPLE_SIZE = 32
 
 
 def require_device(root, device):
@@ -99,6 +102,33 @@ def records(root, kind, device):
     return result
 
 
+def recent_registry_records(root, device, limit):
+    directory = plain_path(Path(root) / BASE / 'registry' / device)
+    seen = 0
+
+    def candidates(entries):
+        nonlocal seen
+        for entry in entries:
+            if not entry.name.endswith('.json'):
+                continue
+            try:
+                identifier(entry.name[:-5])
+                info = entry.stat(follow_symlinks=False)
+            except (Conflict, OSError):
+                continue
+            if not stat.S_ISREG(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
+                continue
+            seen += 1
+            yield info.st_mtime_ns, entry.name
+
+    try:
+        with os.scandir(directory) as entries:
+            newest = heapq.nlargest(limit, candidates(entries))
+    except FileNotFoundError:
+        return [], False
+    return [directory / name for _, name in newest], seen > limit
+
+
 def render_result(action, result):
     if action == 'hook':
         # Follow the existing Codex hook contract; never echo hook stdin.
@@ -107,7 +137,7 @@ def render_result(action, result):
     return json.dumps(result, ensure_ascii=True)
 
 
-def registry_status(root):
+def registry_status(root, *, recent_limit=None):
     """Reference-only view of the latest valid observation per device.
 
     Peers control their documents: report freshness, not authority/authentication.
@@ -117,8 +147,15 @@ def registry_status(root):
     result = {'status': 'observed', 'devices': {}, 'remoteUsability': 'not_attested'}
     for device in sorted(DEVICES):
         selected = None
-        for path in records(root, 'registry', device):
+        truncated = False
+        if recent_limit is None:
+            paths = records(root, 'registry', device)
+        else:
+            paths, truncated = recent_registry_records(root, device, recent_limit)
+        for path in paths:
             try:
+                if recent_limit is not None:
+                    plain_path(path)
                 if path.stat().st_size > 262144:
                     continue
                 data = json.loads(path.read_text(encoding='utf-8'))
@@ -135,6 +172,8 @@ def registry_status(root):
             except (OSError, ValueError, TypeError, KeyError, AttributeError):
                 continue
         row = {'freshness': 'not_observed', 'registryRef': None}
+        if recent_limit is not None:
+            row['coverage'] = 'recent_sample' if truncated else 'all_candidates'
         if selected:
             stamp, path, ttl = selected
             age = int((now-stamp).total_seconds())
@@ -238,6 +277,8 @@ def main():
     parser.add_argument('action', choices=['start', 'sync', 'inbox', 'emit', 'hook', 'status'])
     parser.add_argument('--root', default=str(Path(__file__).absolute().parents[1]))
     parser.add_argument('--device', choices=sorted(DEVICES))
+    parser.add_argument('--recent-registry', action='store_true',
+                        help='sample recent local registry files for bounded status')
     parser.add_argument('--target', choices=sorted(DEVICES), default='desktop')
     parser.add_argument('--task-id')
     parser.add_argument('--event-type', choices=sorted(EVENTS), default='proposal_created')
@@ -247,7 +288,8 @@ def main():
     try:
         root = plain_path(Path(args.root))
         if args.action == 'status':
-            print(render_result(args.action, registry_status(root)))
+            recent_limit = REGISTRY_SAMPLE_SIZE if args.recent_registry else None
+            print(render_result(args.action, registry_status(root, recent_limit=recent_limit)))
             return 0
         device = args.device or host_facts(root)['role']
         require_device(root, device)

@@ -101,18 +101,29 @@ class DefaultBatNoGpu(unittest.TestCase):
         self.assertIn("-MetaDisplay", calls[0])
         return calls[0]
 
-    def test_dev_headless_defaults_to_no_gpu(self):
+    def test_main_headless_uses_managed_no_gpu_start(self):
         args = self.assert_default("Start-RAG.bat")
-        self.assertIn("-ForceRestart", args)
-        self.assertNotIn("-OpenBrowser", args)
+        self.assertIn("-ManagedMain", args)
+        self.assertFalse({"-ForceRestart", "-DevWatch", "-Preload", "-OpenBrowser"} & set(args))
 
-    def test_dev_interactive_defaults_to_no_gpu(self):
+    def test_main_interactive_uses_managed_no_gpu_start(self):
         args = self.assert_default("Start-RAG.bat", interactive=True)
+        self.assertIn("-ManagedMain", args)
         self.assertIn("-OpenBrowser", args)
 
     def test_wear_defaults_to_no_gpu(self):
         args = self.assert_default("Start-Meta-Display.bat")
         self.assertIn("-Wear", args)
+        self.assertNotIn("-ManagedMain", args)
+
+    def test_explicit_wear_and_check_only_route_correctly(self):
+        for option, managed in (("-Wear", False), ("-CheckOnly", True)):
+            with self.subTest(option=option):
+                calls, exits = recorded_invocation("Start-RAG.bat", [option])
+                self.assertEqual(exits, [0])
+                self.assertIn(option, calls[0])
+                self.assertEqual("-ManagedMain" in calls[0], managed)
+                self.assertNotIn("-ForceRestart", calls[0])
 
     def test_repeated_default_invocations_keep_no_gpu(self):
         calls, exits = recorded_invocation("Start-RAG.bat", repeats=2)
