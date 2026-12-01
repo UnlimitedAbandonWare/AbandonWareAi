@@ -5,16 +5,26 @@ import io
 import hashlib
 import pathlib
 import random
+import sys
 import tempfile
 import unittest
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 MODULE_PATH = ROOT / "tools" / "build_error_miner.py"
+SCRIPTS_MODULE_PATH = ROOT / "scripts" / "build_error_miner.py"
 
 
 def load_module():
     spec = importlib.util.spec_from_file_location("build_error_miner", MODULE_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def load_scripts_module():
+    spec = importlib.util.spec_from_file_location(
+        "scripts_build_error_miner", SCRIPTS_MODULE_PATH)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -107,6 +117,51 @@ symbol: class MissingThing
                     self.assertEqual("", stdout.getvalue())
                     for suffix in (".json", ".csv", ".ndjson", ".md"):
                         self.assertFalse(pathlib.Path(str(output_base) + suffix).exists())
+
+
+class ScriptsMinerImportSafetyTest(unittest.TestCase):
+    """Regression: import-time sys.stdout rebinding crashed pytest capture.
+
+    scripts/build_error_miner.py used to wrap sys.stdout.buffer in a new
+    TextIOWrapper at module import. Under pytest that detached the shared
+    capture buffer and teardown died with ValueError: I/O operation on
+    closed file.
+    """
+
+    def test_import_does_not_rebind_or_reconfigure_streams(self):
+        # A stream exposing .buffer is what the old code rebinding attacked;
+        # StringIO alone would not have tripped it.
+        sentinel_out = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        sentinel_err = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        old_out, old_err = sys.stdout, sys.stderr
+        try:
+            sys.stdout, sys.stderr = sentinel_out, sentinel_err
+            load_scripts_module()
+            self.assertIs(sys.stdout, sentinel_out)
+            self.assertIs(sys.stderr, sentinel_err)
+            sentinel_out.write("capture-still-usable")
+            sentinel_out.flush()
+        finally:
+            sys.stdout, sys.stderr = old_out, old_err
+
+    def test_import_is_safe_inside_redirected_streams(self):
+        old_out, old_err = sys.stdout, sys.stderr
+        try:
+            sys.stdout = io.StringIO()
+            sys.stderr = io.StringIO()
+            load_scripts_module()
+            self.assertIsInstance(sys.stdout, io.StringIO)
+        finally:
+            sys.stdout, sys.stderr = old_out, old_err
+
+    def test_main_classifies_text_and_leaves_capture_intact(self):
+        miner = load_scripts_module()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = miner.main(["--text",
+                               "Foo.java:3: error: cannot find symbol"])
+        self.assertEqual(0, code)
+        self.assertIn("COMPILE_ERROR", buf.getvalue())
 
 
 if __name__ == "__main__":

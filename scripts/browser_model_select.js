@@ -45,6 +45,18 @@ async function selectModel(page, catalogId, { timeout = 15000 } = {}) {
   const select = await firstMatch(page, SELECT_SELECTORS);
   if (!select) throw new Error('model select not found');
   if (!(await select.isVisible())) {
+    const catalog = page.locator('#modelBrowser');
+    if (await catalog.count()) {
+      if (!(await catalog.isVisible())) await page.locator('#modelBrowserTrigger').click({ timeout });
+      await catalog.locator('[data-model-search]').fill(bareModelId(catalogId), { timeout });
+      await catalog.locator('.model-choice-select[data-model-id=' + JSON.stringify(catalogId) + ']')
+        .click({ timeout });
+      const selectedValue = await select.inputValue({ timeout });
+      if (selectedValue !== catalogId) throw new Error('catalog model selection did not apply');
+      const status = await firstMatch(page, STATUS_SELECTORS);
+      const statusText = status ? (await status.innerText({ timeout }).catch(() => '')).trim() : '';
+      return { selectedValue, statusText, applied: true };
+    }
     const settings = page.locator('[data-testid="chat-response-settings"] > summary');
     if (await settings.count()) await settings.click();
   }

@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from brief_lint import _write_utf8  # noqa: E402
 
 DEFAULT_MANIFEST = Path("data/agent-handoff/p6-rounds/rounds.json")
-STATUS_RE = re.compile(r"\b(PASS|FAIL|NOT_RUN|PENDING|BLOCKED|HOLD|NOT_REPRODUCED)\b")
+STATUS_RE = re.compile(r"\b(PASS|FAIL|NOT_RUN|PENDING|BLOCKED|HOLD|NOT_REPRODUCED|RUNNING|PARTIAL|UNKNOWN)\b")
 ID_IN_LINE = re.compile(r"\b([A-Z]\d{1,2})\b")
 
 

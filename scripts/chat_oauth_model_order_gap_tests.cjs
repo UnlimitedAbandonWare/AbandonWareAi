@@ -153,7 +153,8 @@ function pack(rows) {
 
 const local = { id: "local:0", modelId: "local:0", provider: "Ollama", endpointId: "local-default", selectable: true, status: "installed", defaultChoice: true };
 const api = { id: "llmrouter.fixture-api", modelId: "gpt-5.6-luna", provider: "OpenAI", endpointId: "fixture-api", evidence: "server_catalog", selectable: true, status: "configured" };
-const sol = { id: "chatgpt-oauth:gpt-5.6-sol", modelId: "gpt-5.6-sol", provider: "chatgpt_oauth", endpointId: "chatgpt-oauth", selectable: true, status: "configured" };
+const sol = { id: "chatgpt-oauth:gpt-6.2-sol", modelId: "gpt-6.2-sol", provider: "chatgpt_oauth", endpointId: "chatgpt-oauth", selectable: true, status: "configured" };
+const sol61 = { id: "chatgpt-oauth:gpt-6.1-sol", modelId: "gpt-6.1-sol", provider: "chatgpt_oauth", endpointId: "chatgpt-oauth", selectable: true, status: "configured" };
 const luna = { id: "chatgpt-oauth:gpt-5.6-luna", modelId: "gpt-5.6-luna", provider: "chatgpt_oauth", endpointId: "chatgpt-oauth", selectable: true, status: "configured" };
 const unknown = { id: "fixture:unknown", modelId: "Luna5.6", provider: "Unknown", selectable: true, status: "configured" };
 const bareRoute = { id: "llmrouter.bare", modelId: "gpt-5.6-luna", provider: "OpenAI", endpointId: "bare", selectable: true, status: "configured" };
@@ -165,16 +166,16 @@ function ids(select) {
   return select.options.filter(function (option) { return !option.disabled; }).map(function (option) { return option.value; });
 }
 
-test("fresh first-session default stays sol while Luna is only displayed first", async function () {
+test("fresh first-session defaults to Sol 6.2 and displays it first", async function () {
   const h = harness();
-  h.select.dataset.firstSessionModel = "chatgpt-oauth:gpt-5.6-sol,chatgpt-oauth:gpt-5.5";
+  h.select.dataset.firstSessionModel = sol.id;
   const rows = [local, api, unknown, sol, luna];
   const before = JSON.stringify(rows);
   const started = h.picker.refresh(false);
   h.pending[0](pack(rows));
   await started;
   assert.deepEqual(labels(h.select), [OAUTH, API, OTHER, LOCAL]);
-  assert.equal(ids(h.select)[0], luna.id);
+  assert.equal(ids(h.select)[0], sol.id);
   assert.equal(h.select.value, sol.id);
   assert.equal(JSON.stringify(rows), before);
   assert.deepEqual(h.writes.filter(function (key) { return key !== "chat.recentModels"; }), []);
@@ -191,14 +192,14 @@ test("server default stays local when no HTML first-session id matches", async f
 
 test("a touched API choice stays selected across the OAuth display order", async function () {
   const h = harness();
-  h.select.dataset.firstSessionModel = "chatgpt-oauth:gpt-5.6-sol,chatgpt-oauth:gpt-5.5";
+  h.select.dataset.firstSessionModel = sol.id;
   h.select.value = api.id;
   h.select.dispatchEvent({ type: "change" });
   const started = h.picker.refresh(false);
   h.pending[0](pack([local, api, sol, luna]));
   await started;
   assert.equal(h.select.value, api.id);
-  assert.equal(ids(h.select)[0], luna.id);
+  assert.equal(ids(h.select)[0], sol.id);
   assert.equal(h.writes.includes("chat.controlSettings"), false);
 });
 
@@ -225,6 +226,54 @@ test("a late older catalog cannot replace the newest list or the exact choice", 
   h.pending[0](pack([Object.assign({}, local, { id: "local:old", modelId: "old-marker" })]));
   await first;
   assert.equal(h.select.value, sol.id);
-  assert.equal(ids(h.select)[0], luna.id);
+  assert.equal(ids(h.select)[0], sol.id);
   assert.equal(ids(h.select).includes("local:old"), false);
+});
+
+test("the exact Sol chain defaults to 6.2 and displays it before 6.1 regardless of catalog order", async function () {
+  const h = harness();
+  h.select.dataset.firstSessionModel = "chatgpt-oauth:gpt-6.2-sol,chatgpt-oauth:gpt-6.1-sol";
+  const started = h.picker.refresh(false);
+  h.pending[0](pack([local, api, sol61, sol]));
+  await started;
+  assert.deepEqual(ids(h.select).slice(0, 2), [sol.id, sol61.id]);
+  assert.equal(h.select.value, sol.id);
+  assert.deepEqual(h.writes.filter(function (key) { return key !== "chat.recentModels"; }), []);
+});
+
+test("the exact Sol chain falls back to Sol 6.1 when 6.2 is missing or not selectable", async function () {
+  const catalogs = [
+    [local, api, sol61],
+    [local, api, Object.assign({}, sol, { selectable: false }), sol61]
+  ];
+  for (const rows of catalogs) {
+    const h = harness();
+    h.select.dataset.firstSessionModel = "chatgpt-oauth:gpt-6.2-sol,chatgpt-oauth:gpt-6.1-sol";
+    const started = h.picker.refresh(false);
+    h.pending[0](pack(rows));
+    await started;
+    assert.equal(h.select.value, sol61.id);
+    assert.equal(ids(h.select)[0], sol61.id);
+  }
+});
+
+test("the exact Sol chain keeps the server default when neither Sol id is in the catalog", async function () {
+  const h = harness();
+  h.select.dataset.firstSessionModel = "chatgpt-oauth:gpt-6.2-sol,chatgpt-oauth:gpt-6.1-sol";
+  const started = h.picker.refresh(false);
+  h.pending[0](pack([local, api, luna]));
+  await started;
+  assert.equal(h.select.value, local.id);
+  assert.equal(ids(h.select)[0], luna.id);
+});
+
+test("a near-exact OAuth route id neither claims the default nor outranks exact Sol 6.1", async function () {
+  const lookalike = { id: "chatgpt-oauth:gpt-6.2-sol-preview", modelId: "gpt-6.2-sol-preview", provider: "chatgpt_oauth", endpointId: "chatgpt-oauth", selectable: true, status: "configured" };
+  const h = harness();
+  h.select.dataset.firstSessionModel = "chatgpt-oauth:gpt-6.2-sol,chatgpt-oauth:gpt-6.1-sol";
+  const started = h.picker.refresh(false);
+  h.pending[0](pack([lookalike, local, sol61]));
+  await started;
+  assert.equal(h.select.value, sol61.id);
+  assert.deepEqual(ids(h.select).slice(0, 2), [sol61.id, lookalike.id]);
 });
