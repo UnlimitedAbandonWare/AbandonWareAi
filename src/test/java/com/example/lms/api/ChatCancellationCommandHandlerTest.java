@@ -104,4 +104,27 @@ class ChatCancellationCommandHandlerTest {
         assertEquals("cancel_failed", result.reason());
         assertEquals(0, markerCalls.get());
     }
+
+    @Test
+    void acceptedApplicationStopSurvivesDerivedStoreFailure() {
+        ChatRunRegistry registry = mock(ChatRunRegistry.class);
+        when(registry.cancelExact(eq(42L), eq("run"), any(Runnable.class))).thenReturn(true);
+
+        var result = handler.cancel(42L, "run", () -> true, registry, () -> {}, () -> {
+            throw new IllegalStateException("fixture store unavailable");
+        });
+
+        assertTrue(result.cancelled());
+        assertEquals("cancelled", result.reason());
+    }
+
+    @Test
+    void storeFailureWithoutAcceptedApplicationStopRemainsExplicit() {
+        var result = handler.cancel(42L, "run", () -> true, null, () -> {}, () -> {
+            throw new IllegalStateException("fixture store unavailable");
+        });
+
+        assertFalse(result.cancelled());
+        assertEquals("cancel_failed", result.reason());
+    }
 }
