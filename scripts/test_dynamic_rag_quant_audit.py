@@ -1647,6 +1647,31 @@ def aggregate_wave_history(
 
 
 class DynamicRagQuantAuditTest(unittest.TestCase):
+    def test_compiler_manifest_counts_only_retained_inputs_and_rejects_invalid_owners(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            retained = "main/java/example/Compiled.java"
+            excluded = "main/java/example/Excluded.java"
+            inactive = "app/src/main/java_clean/example/Reference.java"
+            for relative in (retained, excluded, inactive):
+                source = root / relative
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_text("class Example {}\n", encoding="utf-8")
+            manifest = root / "compiler-inputs.json"
+            manifest.write_text(json.dumps({"root": [retained], "app": []}), encoding="utf-8")
+
+            rows = audit._scan_active_java(root, audit.ACTIVE_JAVA_ROOTS, manifest)
+
+            self.assertEqual([retained], [row["path"] for row in rows])
+            self.assertEqual("rootMain", rows[0]["activeSourceSet"])
+            self.assertEqual(3, len(audit._scan_active_java(root, audit.ACTIVE_JAVA_ROOTS)))
+            manifest.write_text(json.dumps({"root": [retained], "app": [inactive]}), encoding="utf-8")
+            self.assert_reason("required-input-malformed", audit._scan_active_java,
+                               root, audit.ACTIVE_JAVA_ROOTS, manifest)
+            manifest.write_text(json.dumps({"root": [retained, retained], "app": []}), encoding="utf-8")
+            self.assert_reason("path-case-collision", audit._scan_active_java,
+                               root, audit.ACTIVE_JAVA_ROOTS, manifest)
+
     def setUp(self) -> None:
         source_design = mock.patch.object(
             audit,

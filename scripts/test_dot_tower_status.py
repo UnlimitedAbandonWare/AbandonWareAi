@@ -1,12 +1,15 @@
 """Regression tests for scripts/dot_tower_status.py (stdlib unittest, offline)."""
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dot_tower_status as dts  # noqa: E402
@@ -141,6 +144,64 @@ class TowerStatusTest(unittest.TestCase):
             code = dts.main(["--root", str(self.root), "--downloads", str(gone),
                              "--documents", str(gone / "c"), "--json"])
         self.assertEqual(code, 4)
+
+    def test_fresh_import_avoids_heavy_modules(self):
+        probe = (
+            "import sys;sys.path.insert(0,%r);import dot_tower_status;"
+            "print([m for m in ('argparse','hashlib','subprocess','log_redact',"
+            "'build_error_miner') if m in sys.modules])"
+        ) % str(Path(__file__).resolve().parent)
+        out = subprocess.run([sys.executable, "-B", "-c", probe],
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.strip(), "[]")
+
+    def test_help_subprocess_clean(self):
+        script = Path(__file__).resolve().parent / "dot_tower_status.py"
+        out = subprocess.run([sys.executable, "-B", str(script), "--help"],
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0)
+        self.assertIn("usage", out.stdout.lower())
+
+    def test_json_flag_output_parses(self):
+        self.journal("json-task-1", "closed")
+        code, out = self.run_cli()
+        self.assertEqual(code, 0)
+        doc = json.loads(out)
+        self.assertEqual(doc["schemaVersion"], dts.SCHEMA)
+        self.assertEqual(doc["journals"][0]["taskId"], "json-task-1")
+
+    def test_embedded_clone_journals_pruned(self):
+        self.journal("real-task-abc123", "in_progress")
+        self.write(
+            self.root,
+            "data/agent-handoff/lane-x/task-y/pytest-tmp/data/agent-handoff/"
+            "codex-autonomy/fake/journal.json",
+            json.dumps({"taskId": "fixture-fake", "status": "in_progress"}))
+        code, out = self.run_cli()
+        self.assertEqual(code, 0)
+        ids = [j["taskId"] for j in json.loads(out)["journals"]]
+        self.assertIn("real-task-abc123", ids)
+        self.assertNotIn("fixture-fake", ids)
+
+    def test_unreadable_subdir_does_not_crash(self):
+        self.journal("kept-task-xyz789", "in_progress")
+        bad = (self.root / "data" / "agent-handoff" / "lane-bad" / "broken")
+        bad.mkdir(parents=True)
+        self.write(bad, "journal.json",
+                   json.dumps({"taskId": "lost-task", "status": "in_progress"}))
+        real_scandir = os.scandir
+
+        def flaky(path):
+            if os.fspath(path).endswith("broken"):
+                raise FileNotFoundError("simulated-gone")
+            return real_scandir(path)
+
+        with mock.patch("os.scandir", side_effect=flaky):
+            code, out = self.run_cli()
+        self.assertEqual(code, 0)
+        ids = [j["taskId"] for j in json.loads(out)["journals"]]
+        self.assertIn("kept-task-xyz789", ids)
 
 
 if __name__ == "__main__":

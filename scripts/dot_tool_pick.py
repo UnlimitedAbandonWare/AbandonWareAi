@@ -6,7 +6,7 @@ CLI 구문을 얻는다. `--help` 탐침과 SKILL.md 재독을 없애는 것이 
 
 Usage:
     python -B scripts/dot_tool_pick.py "<task or symptom>"   # JSON pick
-    python -B scripts/dot_tool_pick.py --task "<ask>"        # positional 과 동일
+    python -B scripts/dot_tool_pick.py --ask "<ask>"         # --task 또는 positional 과 동일
     python -B scripts/dot_tool_pick.py "<ask>" --text        # 한 줄 모드
     python -B scripts/dot_tool_pick.py --table               # 마크다운 트리거 표
     python -B scripts/dot_tool_pick.py --verify              # 매핑된 파일/스킬 존재 검증
@@ -84,6 +84,29 @@ COMMIT_CMD = ('[IO.File]::WriteAllText("<msg-file>", '
               'python -B scripts/conditional_local_git.py commit --repo . '
               '--message-file <msg-file> --path <p> [--path <p2>] '
               '--preserve-foreign-staged')
+
+SPRING_TRIAGE = "scripts/codex_triage_cli.py"
+SPRING_COMMANDS = {
+    "plan": "--paths <changed-paths>",
+    "freshness": "--port <leased-port> --check-live-info",
+    "port-owner": "--port <leased-port>",
+    "diagnose": "--log-file <log-file>",
+    "cycle-dry-run": "--paths <changed-paths> --port <leased-port>",
+}
+SPRING_HINT = ("Use codex_triage_cli.py over raw rg/PowerShell to avoid cp949 errors and timeouts. "
+               "Run script tests with PYTHONPATH=scripts. --warn-only exit 0 != freshness PASS.")
+_SPRING_CONTEXT_RE = re.compile(
+    r"\b(?:spring|gradle|gradlew|jar|bootjar|compilejava|ports?|reload\w*|freshness)\b"
+    r"|\bbuild[- ]freshness\b|스프링|포트|리로드|재기동|빌드\s*신선도",
+    re.IGNORECASE,
+)
+_SPRING_PATH_RE = re.compile(r"(?:^|/)(?:main/(?:java|resources)(?:/|$)|build\.gradle(?:\.kts)?$)",
+                             re.IGNORECASE)
+
+
+def _spring_command(action: str) -> str:
+    return f"python -B {SPRING_TRIAGE} spring {action} {SPRING_COMMANDS[action]} --json"
+
 
 # --- 트리거 표: keywords는 소문자 substring 매치, "re:" 접두사는 regex ---------
 # check: 존재 검증 대상 경로 (root 상대 또는 절대). skill: .agents/skills/<n>/SKILL.md
@@ -726,68 +749,94 @@ TRIGGERS = [
     },
     {
         "id": "spring-build-diagnosis",
-        "springCycle": True,
+        "springAction": "diagnose",
         "keywords": [r"re:\b(?:gradle|spring|bootjar|compilejava)\b.{0,40}\b(?:error|fail\w*|diagnos\w*)\b",
                      r"re:\b(?:error|fail\w*|diagnos\w*)\b.{0,40}\b(?:gradle|spring|bootjar|compilejava)\b",
                      "build_error_mitigator", "빌드 실패 진단", "빌드 오류 진단", "빌드 실패 원인"],
         "intent": "spring-build-diagnosis",
         "skill": None,
-        "primary": "python -B scripts/build_error_mitigator.py --diagnose --log-file <log-file> --json",
-        "fallbacks": ["Get-Content -LiteralPath <log-file> | python -B scripts/build_error_mitigator.py --diagnose --json"],
-        "check": ["scripts/build_error_mitigator.py"],
-        "syntax": "build_error_mitigator.py --diagnose [--log-file <log-file>] [--exit-code <code>] --json",
+        "primary": _spring_command("diagnose"),
+        "fallbacks": ["python -B scripts/build_error_mitigator.py --diagnose --log-file <log-file> --json",
+                      "Get-Content -LiteralPath <log-file> | python -B scripts/build_error_mitigator.py --diagnose --json"],
+        "check": [SPRING_TRIAGE, "scripts/build_error_mitigator.py"],
+        "syntax": SPRING_HINT,
     },
     {
         "id": "leased-port-stop",
-        "springCycle": True,
+        "springAction": "port-owner",
         "keywords": [r"re:\b(?:stop|stopping)\b.{0,40}\b(?:leased port|port lease|owned port)\b",
                      r"re:\b(?:leased port|port lease|owned port)\b.{0,30}\b(?:stop|stopping)\b",
                      "safe port stop", "safely stop port", "stop-owned", "--allow-leased-port",
                      "리스 포트 종료", "포트 안전 종료"],
         "intent": "leased-port-stop",
         "skill": None,
-        "primary": "python -B scripts/safe_service_port_ctl.py stop-owned --port <leased-port> --owner <owner> --allow-leased-port --dry-run --json",
-        "fallbacks": ["python -B scripts/agent_port_lease.py owner-of --port <leased-port> --json"],
-        "check": ["scripts/safe_service_port_ctl.py"],
-        "syntax": "safe_service_port_ctl.py stop-owned --port <leased-port> --owner <owner> --allow-leased-port [--dry-run] --json",
+        "primary": _spring_command("port-owner"),
+        "fallbacks": ["python -B scripts/safe_service_port_ctl.py stop-owned --port <leased-port> --owner <owner> --allow-leased-port --dry-run --json",
+                      "python -B scripts/agent_port_lease.py owner-of --port <leased-port> --json"],
+        "check": [SPRING_TRIAGE, "scripts/safe_service_port_ctl.py"],
+        "syntax": SPRING_HINT,
     },
     {
         "id": "isolated-jar-smoke",
-        "springCycle": True,
+        "springAction": "cycle-dry-run",
         "keywords": ["isolated jar smoke", "jar smoke", "smoke_isolated_jar", "격리 jar 스모크",
+                     "isolated verification", "격리 검증", "cycle-dry-run", "dev reload",
+                     r"re:^reload$",
+                     r"re:\b(?:spring|gradle|jar|port|server)\b.{0,32}\breload\w*\b",
+                     r"re:\breload\w*\b.{0,32}\b(?:spring|gradle|jar|port|server)\b",
+                     r"re:(?:spring|스프링|서버|jar|포트).{0,24}(?:리로드|재기동)",
                      r"re:\bsmoke\b.{0,30}\b(?:isolated|ephemeral)\b.{0,15}\bjar\b"],
         "intent": "isolated-jar-smoke",
         "skill": None,
-        "primary": "python -B scripts/smoke_isolated_jar.py --jar <jar> --binding-file <binding-file> --output <output-dir> --health-static-only",
-        "fallbacks": [],
-        "check": ["scripts/smoke_isolated_jar.py"],
-        "syntax": "smoke_isolated_jar.py --jar <jar> --binding-file <binding-file> --output <output-dir> --health-static-only",
+        "primary": _spring_command("cycle-dry-run"),
+        "fallbacks": ["python -B scripts/smoke_isolated_jar.py --jar <jar> --binding-file <binding-file> --output <output-dir> --health-static-only"],
+        "check": [SPRING_TRIAGE, "scripts/smoke_isolated_jar.py"],
+        "syntax": SPRING_HINT,
     },
     {
         "id": "port-lease-owner",
-        "springCycle": True,
+        "springAction": "port-owner",
         "keywords": ["port lease ownership", "port lease owner", "owns the port lease", "leased port owner",
-                     "agent_port_lease", "owner-of", "포트 리스 소유", "리스 포트 소유"],
+                     "port-owner", "port-lease",
+                     "port lease", "port owner", "agent_port_lease", "owner-of",
+                     "포트 리스", "포트 소유", "리스 포트 소유"],
         "intent": "port-lease-owner",
         "skill": None,
-        "primary": "python -B scripts/agent_port_lease.py owner-of --port <port> --json",
-        "fallbacks": [],
-        "check": ["scripts/agent_port_lease.py"],
-        "syntax": "agent_port_lease.py owner-of --port <port> [--store-dir <dir>] --json",
+        "primary": _spring_command("port-owner"),
+        "fallbacks": ["python -B scripts/agent_port_lease.py owner-of --port <port> --json"],
+        "check": [SPRING_TRIAGE, "scripts/agent_port_lease.py"],
+        "syntax": SPRING_HINT,
     },
     {
         "id": "build-freshness",
-        "springCycle": True,
+        "springAction": "freshness",
         "keywords": ["build freshness", "stale jar", "stale jvm", "빌드 신선도",
-                     "build_freshness", "freshness probe", "jar 신선도"],
+                     "build-freshness", "build_freshness", "freshness probe", "jar freshness",
+                     "artifact freshness", "jar 신선도", r"re:^(?:check )?freshness$",
+                     r"re:\b(?:spring|gradle|jar)\b.{0,32}\bfreshness\b",
+                     r"re:\bfreshness\b.{0,32}\b(?:spring|gradle|jar)\b"],
         "intent": "build-freshness",
         "skill": None,
-        "primary": "python -B scripts/build_freshness_probe.py --port <leased-port> --json --warn-only --check-live-info",
+        "primary": _spring_command("freshness"),
         "fallbacks": [
+            "python -B scripts/build_freshness_probe.py --port <leased-port> --json --warn-only --check-live-info",
             "python -B scripts/build_freshness_probe.py --port <leased-port> --json --warn-only",
         ],
-        "check": ["scripts/build_freshness_probe.py"],
-        "syntax": "build_freshness_probe.py --port <leased-port> [--check-live-info] [--json] [--warn-only|--exit-zero]",
+        "check": [SPRING_TRIAGE, "scripts/build_freshness_probe.py"],
+        "syntax": SPRING_HINT,
+    },
+    {
+        "id": "spring-build-plan",
+        "springAction": "plan",
+        "keywords": ["spring dev cycle", "spring 개발", "spring 빌드", "스프링 빌드",
+                     r"re:\bspring\b.{0,32}\b(?:build|gradle|compile|bootjar)\w*\b",
+                     r"re:\b(?:build|gradle|compile|bootjar)\w*\b.{0,32}\bspring\b"],
+        "intent": "spring-build-plan",
+        "skill": None,
+        "primary": _spring_command("plan"),
+        "fallbacks": [".\\gradlew.bat compileJava"],
+        "check": [SPRING_TRIAGE, "gradlew.bat"],
+        "syntax": SPRING_HINT,
     },
     {
         "id": "skill-doctor",
@@ -3101,6 +3150,18 @@ def _match_count(keywords, text: str) -> int:
     return count
 
 
+def spring_cycle_command(ask: str | None, targets=()) -> str | None:
+    """Return a static command template for a Spring-related turn."""
+    query = _norm(ask)
+    for entry in TRIGGERS:
+        if entry.get("springAction") and _match_count(_entry_matchers(entry), query):
+            return entry["primary"]
+    if any(_SPRING_CONTEXT_RE.search(value) or _SPRING_PATH_RE.search(value.replace("\\", "/"))
+           for value in (query, *targets)):
+        return _spring_command("plan")
+    return None
+
+
 def _resolve_path(root: Path, p: str) -> Path:
     cand = Path(p)
     return cand if cand.is_absolute() else root / p
@@ -3334,7 +3395,7 @@ def pick(root: Path, ask: str, for_agent: Optional[str] = None,
     # [WHY 2026-11-11] uaw-dynamic-skill-bridge: 정적 점수에 볼츠만 동적
     # 가중치를 결합한다. 브릿지 실패 시 uaw_dyn=None 으로 정적 순위 그대로.
     # Exact Spring-cycle actions outrank generic build/port routes and preserve their safety flags.
-    spring_entry = min((item for item in scored if item[2].get("springCycle")),
+    spring_entry = min((item for item in scored if item[2].get("springAction")),
                        key=lambda item: item[1], default=None)
     scored, uaw_dyn = _uaw_reweight(root, scored, cached_only=uaw_cached_only)
     entry = (spring_entry or scored[0])[2]
@@ -3497,7 +3558,7 @@ def main(argv=None) -> int:
     # [WHY 2026-10-25] --task 는 positional ask 의 정확한 별칭이다: Grok Bot
     # 기억·루틴·dot 지시서가 이미 `--task "<keywords>"` 형태를 출력하므로
     # 문서화된 호출이 exit 2(unrecognized)로 죽지 않게 그대로 받아들인다.
-    ap.add_argument("--task", metavar="ASK", default=None,
+    ap.add_argument("--task", "--ask", metavar="ASK", default=None,
                     help="positional ask 의 정확한 별칭 (동시 지정 불가)")
     ap.add_argument("--text", action="store_true", help="한 줄 출력")
     ap.add_argument("--table", action="store_true", help="마크다운 트리거 표")

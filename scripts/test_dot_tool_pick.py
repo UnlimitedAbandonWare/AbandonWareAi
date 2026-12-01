@@ -1,24 +1,45 @@
 import json
 import io
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, redirect_stderr
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "dot_tool_pick.py"
 sys.path.insert(0, str(SCRIPT.parent))
 import dot_tool_pick as picker
 
+# [WHY 2026-11-25] Hermetic speed: every pick() consults
+# uaw_dynamic_skill_bridge.rank_skills, which on a cold cache rescans up to
+# 60 rollout files under ~/.codex/sessions (~5s; FallbackPreflightTest's
+# tempdir roots can never hit the real cache => ~35s of suite time).
+# UAW_SESSIONS_DIR is the bridge's documented isolation knob — an empty dir
+# fails soft to neutral weights, which is all the routing contract needs.
+os.environ["UAW_SESSIONS_DIR"] = str(
+    ROOT / "data/agent-handoff/devin-sub/"
+         "20261125-153359-devin20-w11-skill-router-and-too-204c0f"
+         "/empty-sessions")
 
+
+# [WHY 2026-11-25] Suite speed: ~200 run() calls each spawned a fresh
+# interpreter (~0.35s each => ~89s suite). picker.main(argv) exercises the
+# same argparse -> JSON/text contract in-process; the real argv/env
+# subprocess boundary stays covered by _run_cv06 (cp949/UTF-8) and
+# FallbackPreflightTest.test_text_cli_discloses_unavailable_and_not_run.
 def run(*args):
-    argv = [sys.executable, "-B", str(SCRIPT), *args, "--root", str(ROOT)]
-    proc = subprocess.run(argv, capture_output=True, text=True,
-                          encoding="utf-8", errors="replace", timeout=60)
-    return proc.returncode, proc.stdout.strip()
+    buf, err = io.StringIO(), io.StringIO()
+    code = 0
+    try:
+        with redirect_stdout(buf), redirect_stderr(err):
+            code = picker.main([*map(str, args), "--root", str(ROOT)])
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 2
+    return code, buf.getvalue().strip()
 
 
 def pick(ask):
@@ -55,23 +76,22 @@ class DotToolPickTest(unittest.TestCase):
 
     def test_devin_dispatch(self):
         self._expect("queue a devin offload PASTE_DEVIN brief",
-                     "devin-dispatch", "devin_dispatch.ps1 -Brief",
-                     skill="demo1-devin-directive-loop")
+                     "devin-dispatch", "devin_runner.py dispatch")
 
     def test_meta_display_restart(self):
         out = self._expect("restart meta display 18180 and verify",
-                           "meta-display-restart", "Start-Meta-Display.bat",
-                           skill="demo1-dev-reload")
-        self.assertIn("Close-Meta-Display.bat", out["primaryCommand"])
-        self.assertIn("Verify-Meta-Display.bat", out["primaryCommand"])
+                           "meta-display-restart",
+                           "python -B scripts/chat_patch_verify_cycle.py --target main --skip-build-if-unchanged")
+        self.assertTrue(any("safe_service_port_ctl.py" in f
+                            for f in out["fallbacks"]))
 
     def test_focus_smoke(self):
         self._expect("run focus gemini live smoke", "focus-live-smoke",
-                     "run-smoke-gemini2.ps1", skill="demo1-nova-focus")
+                     "DEMO1-NOVA-FOCUS.md")
 
     def test_lease(self):
         out = self._expect("claim a file scope lease", "lease-scope",
-                           "agent_scope_lease.py", skill="agent-scope-lease")
+                           "agent_scope_lease.py")
         self.assertIn("claim", out["syntaxHint"])
 
     def test_coop_verify(self):
@@ -97,8 +117,7 @@ class DotToolPickTest(unittest.TestCase):
 
     def test_notepad_pipeline(self):
         out = self._expect("notepad pipeline guide for agent queue",
-                           "notepad-db-pipeline", "NOTEPAD_DB_PIPELINE.md")
-        self.assertTrue(any("db_agent.py" in f for f in out["fallbacks"]))
+                           "notepad-db-pipeline", "db_agent.py tables")
         self.assertTrue(any("chan.py" in f for f in out["fallbacks"]))
         self.assertIn("메모장", out["syntaxHint"])
 
@@ -120,9 +139,9 @@ class DotToolPickTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("db_agent.py", out)
         self.assertIn("chan.py", out)
-        self.assertIn("devin_dispatch.ps1", out)
-        self.assertIn("Start-Meta-Display.bat", out)
-        self.assertIn("run-smoke-gemini2.ps1", out)
+        self.assertIn("devin_runner.py", out)
+        self.assertIn("dot_bat_run.py", out)
+        self.assertIn("DEMO1-NOVA-FOCUS.md", out)
 
     def test_text_mode_one_line(self):
         code, out = run("check db tables", "--text")
@@ -271,8 +290,14 @@ class GuidanceBoundaryTest(unittest.TestCase):
                 run.assert_not_called()
             self.assertEqual(len(primary_probes), 2)  # once per independent CLI rendering
         doc, text = json.loads(json_output.getvalue()), text_output.getvalue().strip()
-        self.assertEqual(doc["primaryCommand"], picker.ROUTER_FALLBACK)
-        self.assertEqual(doc["preflight"]["nextCommand"], command)
+        # [WHY 2026-11-26] e05: emitted commands substitute the real ask for the
+        # '<ask>' template token, so expected strings are the resolved forms.
+        resolved_command = (picker._resolve_ask_cmd(command, self.ASK)
+                            if command else None)
+        self.assertEqual(
+            doc["primaryCommand"],
+            picker._resolve_ask_cmd(picker.ROUTER_FALLBACK, self.ASK))
+        self.assertEqual(doc["preflight"]["nextCommand"], resolved_command)
         self.assertEqual(doc["preflight"]["nextAction"], action)
         self.assertEqual(doc["executionStatus"], "NOT_RUN")
         self.assertIn("execution=NOT_RUN", text)
@@ -280,8 +305,8 @@ class GuidanceBoundaryTest(unittest.TestCase):
         self.assertEqual(len(text.splitlines()), 1)
         self.assertNotIn("synthetic private error detail", json_output.getvalue() + text)
         with self.subTest(boundary="text"):
-            if command:
-                self.assertIn("run: " + command, text)
+            if resolved_command:
+                self.assertIn("run: " + resolved_command, text)
                 if action == "use-available-fallback":
                     self.assertNotIn("demo1_vibe_skill_router.py", text)
             else:
@@ -292,7 +317,7 @@ class GuidanceBoundaryTest(unittest.TestCase):
             if action == "run-primary-command":
                 self.assertIn("router", doc["syntaxHint"])
             else:
-                self.assertEqual(doc["syntaxHint"], command or action)
+                self.assertEqual(doc["syntaxHint"], resolved_command or action)
 
 
 class RecipeTest(unittest.TestCase):
@@ -308,8 +333,8 @@ class RecipeTest(unittest.TestCase):
     )
     MARKERS = {
         "compile": "gradlew.bat compileJava",
-        "deploy-18180": "Start-Meta-Display.bat",
-        "smoke-focus": "run-smoke-gemini2.ps1",
+        "deploy-18180": "dot_bat_run.py meta-restart",
+        "smoke-focus": "DEMO1-NOVA-FOCUS.md",
         "smoke-chat": "Verify-Chat-Fast.bat",
         "git-commit": "agent_git_vibe_commit.py",
         "db-query": "db_agent.py preset counts",
@@ -353,10 +378,10 @@ class RecipeTest(unittest.TestCase):
         self.assertIn("gradlew.bat", out)
         code, out = run("--recipe", "deploy_18180")
         self.assertEqual(code, 0, out)
-        self.assertIn("Start-Meta-Display.bat", out)
+        self.assertIn("dot_bat_run.py meta-restart", out)
         code, out = run("--recipe", "Restart 18180")
         self.assertEqual(code, 0, out)
-        self.assertIn("Start-Meta-Display.bat", out)
+        self.assertIn("dot_bat_run.py meta-restart", out)
 
     def test_recipe_list_covers_all_ids(self):
         code, out = run("--recipe", "list")
@@ -510,7 +535,7 @@ class DotTopTwentyCoverageTest(unittest.TestCase):
         ("compile java sources", "gradle-build",
          "gradlew.bat compileJava"),
         ("restart server 18180", "meta-display-restart",
-         "Start-Meta-Display.bat"),
+         "chat_patch_verify_cycle.py --target main --skip-build-if-unchanged"),
         ("verify live 18180 health", "verify-live",
          "Verify-Meta-Display.bat"),
         ("lease scan before edits", "lease-scan",
@@ -542,8 +567,8 @@ class DotTopTwentyCoverageTest(unittest.TestCase):
          "model_default_probe.py"),
         ("server trace digest", "trace-digest",
          "server_trace_digest.py"),
-        ("docopt search inventory", "docopt-inventory",
-         "search_inventory.py"),
+        ("memsync tick", "memsync",
+         "memsync.py"),
     )
 
     def test_twenty_tasks_route_to_right_tool(self):
@@ -3100,6 +3125,469 @@ class Wave36RecipeAdditionTest(unittest.TestCase):
         rid, entry = picker.recipe_lookup(
             "git ship release main fast w35")
         self.assertEqual(rid, "git-ship-release-main-fast-w35")
+
+
+def _run_cv06(args, env=None):
+    merged = dict(os.environ)
+    if env:
+        merged.update(env)
+    return subprocess.run(
+        [sys.executable, "-B", str(SCRIPT)] + list(args),
+        cwd=str(ROOT), env=merged,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+
+
+class TestVerifyCv06(unittest.TestCase):
+    def test_verify_all_ok_exit0(self):
+        cp = _run_cv06(["--verify"])
+        self.assertEqual(0, cp.returncode,
+                         cp.stderr.decode("utf-8", "replace"))
+        out = json.loads(cp.stdout.decode("utf-8"))
+        self.assertTrue(out["allOk"])
+        missing = [r for r in out["checks"]
+                   if r.get("exists") is False and not r.get("retired")]
+        self.assertEqual([], missing)
+
+    def test_verify_marks_retired_docopt(self):
+        cp = _run_cv06(["--verify"])
+        out = json.loads(cp.stdout.decode("utf-8"))
+        rows = [r for r in out["checks"]
+                if r.get("trigger") == "docopt-inventory"]
+        self.assertTrue(rows, "docopt-inventory 행이 없다")
+        self.assertTrue(all(r.get("retired") for r in rows))
+        self.assertTrue(all("exists" not in r for r in rows))
+
+
+class TestPickKoreanUtf8Cv06(unittest.TestCase):
+    def test_korean_ask_json(self):
+        cp = _run_cv06(["메모리 회상"])
+        self.assertEqual(0, cp.returncode,
+                         cp.stderr.decode("utf-8", "replace"))
+        out = json.loads(cp.stdout.decode("utf-8"))
+        self.assertEqual("dot-memory-recall", out["intent"])
+        self.assertEqual("NOT_RUN", out["executionStatus"])
+
+    def test_korean_ask_text_mode(self):
+        cp = _run_cv06(["메모리 회상", "--text"])
+        self.assertEqual(0, cp.returncode,
+                         cp.stderr.decode("utf-8", "replace"))
+        line = cp.stdout.decode("utf-8")
+        self.assertIn("intent=dot-memory-recall", line)
+
+    def test_pick_callable_direct(self):
+        out = picker.pick(ROOT, "메모리 회상")
+        self.assertEqual("dot-memory-recall", out["intent"])
+
+    def test_retired_trigger_not_picked(self):
+        cp = _run_cv06(["docopt search sources"])
+        self.assertEqual(0, cp.returncode,
+                         cp.stderr.decode("utf-8", "replace"))
+        out = json.loads(cp.stdout.decode("utf-8"))
+        self.assertNotEqual("docopt-inventory", out.get("intent"))
+        self.assertNotEqual("docopt-inventory", out.get("triggerId"))
+
+    def test_skill_fields_point_at_live_skills_or_none(self):
+        cp = _run_cv06(["lease scan"])
+        self.assertEqual(0, cp.returncode,
+                         cp.stderr.decode("utf-8", "replace"))
+        out = json.loads(cp.stdout.decode("utf-8"))
+        self.assertEqual("lease-scan", out["intent"])
+        self.assertTrue(out["skill"]["frontmatterOk"])
+
+
+class TestCp949SafetyCv06(unittest.TestCase):
+    CP949_ENV = {"PYTHONIOENCODING": "cp949"}
+
+    def test_table_output_is_utf8_under_cp949_env(self):
+        cp = _run_cv06(["--table"], env=dict(self.CP949_ENV))
+        self.assertEqual(0, cp.returncode,
+                         cp.stderr.decode("utf-8", "replace"))
+        text = cp.stdout.decode("utf-8")
+        self.assertIn("intent", text)
+        self.assertIn("DB 테이블/행 확인", text)
+        self.assertIn("(retired)", text)
+
+    def test_text_mode_survives_non_cp949_chars(self):
+        cp = _run_cv06(["nova focus", "--text"], env=dict(self.CP949_ENV))
+        self.assertEqual(0, cp.returncode,
+                         cp.stderr.decode("utf-8", "replace"))
+        self.assertNotIn("UnicodeEncodeError",
+                         cp.stderr.decode("utf-8", "replace"))
+        line = cp.stdout.decode("utf-8")
+        self.assertIn("intent=focus-live-smoke", line)
+        self.assertIn("—", line)
+
+    def test_verify_json_ascii_safe(self):
+        cp = _run_cv06(["--verify"], env=dict(self.CP949_ENV))
+        self.assertEqual(0, cp.returncode,
+                         cp.stderr.decode("utf-8", "replace"))
+        cp.stdout.decode("ascii")
+
+
+class TestForceUtf8StdioCv06(unittest.TestCase):
+    def test_reconfigure_applied_on_import(self):
+        enc = (getattr(sys.stdout, "encoding", None) or "").lower()
+        if hasattr(sys.stdout, "reconfigure"):
+            self.assertIn("utf-8", enc.replace("utf8", "utf-8"))
+
+    def test_stdio_env_defaults_set(self):
+        self.assertEqual("1", picker.os.environ.get("PYTHONUTF8"))
+        self.assertEqual("utf-8", picker.os.environ.get("PYTHONIOENCODING"))
+
+
+class SolVerify2RoutingRegressionTest(unittest.TestCase):
+    def test_aux_battery_snapshot_never_routes_to_bat_run_when_circuit_open(self):
+        from unittest import mock
+        import dot_tool_pick as mod
+        import uaw_dynamic_skill_bridge as uaw
+
+        def fake_rank(keys, root=None):
+            return {
+                "temperature": 1.0,
+                "gear": "normal",
+                "circuitStatus": "open",
+                "openSkills": ["aux-battery"],
+                "scores": {
+                    k: {
+                        "p": 0.1 if k == "aux-battery" else 0.9,
+                        "circuitOpen": (k == "aux-battery"),
+                    }
+                    for k in keys
+                },
+                "rankedSkills": list(keys),
+            }
+
+        with mock.patch.object(uaw, "rank_skills", side_effect=fake_rank):
+            picked = mod.pick(mod.DEFAULT_ROOT, "aux battery snapshot",
+                              uaw_cached_only=False)
+        self.assertEqual(picked.get("intent"), "aux-battery")
+        self.assertNotEqual(picked.get("intent"), "bat-run")
+
+    def test_grok_memory_beats_dot_memory_even_when_uaw_favors_dot(self):
+        from unittest import mock
+        import dot_tool_pick as mod
+        import uaw_dynamic_skill_bridge as uaw
+
+        def fake_rank(keys, root=None):
+            return {
+                "temperature": 1.0,
+                "gear": "normal",
+                "circuitStatus": "closed",
+                "openSkills": [],
+                "scores": {
+                    k: {"p": 0.99 if k == "dot-memory-recall" else 0.01}
+                    for k in keys
+                },
+                "rankedSkills": list(keys),
+            }
+
+        with mock.patch.object(uaw, "rank_skills", side_effect=fake_rank):
+            for ask in ("그록 메모리", "grok memory"):
+                picked = mod.pick(mod.DEFAULT_ROOT, ask,
+                                  uaw_cached_only=False)
+                self.assertEqual(picked.get("triggerId"), "grok-memory-recall")
+
+
+class D20NewSkillWireupTest(unittest.TestCase):
+    """[WHY 2026-11-25] d20-20-skill-router-tool-pick-wireup: 모듈식 신규
+    Codex Desktop 스킬 6종(demo1-chat-deploy-verify,
+    demo1-devin-offload-orchestrator, demo1-session-preflight-cockpit,
+    demo1-safe-search-triage, demo1-session-friction-audit,
+    demo1-git-readonly-safe)과 진입 CLI 가 트리거·레시피·스킬 라우터
+    세 경로에서 정답으로 라우팅되는지 고정한다. chat_patch_verify_cycle.py 와
+    devin_fleet_orchestrate.py 는 형제 레인 착륙 대기 — primary/레시피는 live
+    진입점만 검증한다."""
+
+    CASES = (
+        ("/chat 검증+재시작 자동화", "chat-deploy-verify",
+         "chat_patch_verify_cycle.py --target main", "demo1-chat-deploy-verify"),
+        ("데빈 20기 오케스트레이션", "devin-offload-orchestrate",
+         "devin_offload_cli.py", "demo1-devin-offload-orchestrator"),
+        ("세션 시작 프리플라이트", "session-preflight-cockpit",
+         "codex_turn_start_cli.py", "demo1-session-preflight-cockpit"),
+        ("안전 검색", "safe-search-triage",
+         "codex_triage_cli.py", "demo1-safe-search-triage"),
+        ("세션 마찰 분석", "session-friction-audit",
+         "codex_efficiency_audit.py", "demo1-session-friction-audit"),
+        ("안전 git 조회", "git-readonly-safe",
+         "codex_git_inspect.py", "demo1-git-readonly-safe"),
+    )
+
+    def test_new_skill_triggers_route_to_cli_and_skill(self):
+        for ask, intent, marker, skill in self.CASES:
+            with self.subTest(ask=ask):
+                code, out = pick(ask)
+                self.assertEqual(code, 0, out)
+                self.assertEqual(out["intent"], intent, out)
+                self.assertIn(marker, out["primaryCommand"])
+                self.assertEqual(out["skill"]["name"], skill)
+                self.assertTrue(out["skill"]["exists"], out)
+                self.assertTrue(out["skill"]["frontmatterOk"], out)
+                self.assertTrue(out["verifiedExisting"], out)
+                self.assertEqual(out["executionStatus"], "NOT_RUN")
+
+    def test_korean_asks_reach_new_triggers(self):
+        for ask, intent in (
+                ("abandonwareai.kro.kr/chat 브라우저 검증과 포트 재시작 자동화",
+                 "chat-deploy-verify"),
+                ("/chat 검증+재시작", "chat-deploy-verify"),
+                ("데빈 20기 오케스트레이션", "devin-offload-orchestrate"),
+                ("세션 마찰 분석", "session-friction-audit"),
+                ("안전 검색", "safe-search-triage"),
+                ("세션 시작 프리플라이트", "session-preflight-cockpit"),
+                ("안전 git 조회", "git-readonly-safe")):
+            with self.subTest(ask=ask):
+                code, out = pick(ask)
+                self.assertEqual(code, 0, out)
+                self.assertEqual(out["intent"], intent, out)
+
+    def test_new_recipes_emit_live_one_line_clis(self):
+        for rid, marker in (
+                ("chat-deploy-cycle", "chat_patch_verify_cycle.py"),
+                ("devin-offload", "devin_offload_cli.py"),
+                ("turn-start", "codex_turn_start_cli.py"),
+                ("safe-search", "codex_triage_cli.py"),
+                ("friction-audit", "codex_efficiency_audit.py"),
+                ("git-inspect", "codex_git_inspect.py")):
+            with self.subTest(recipe=rid):
+                code, out = run("--recipe", rid)
+                self.assertEqual(code, 0, out)
+                self.assertEqual(len(out.splitlines()), 1, out)
+                self.assertIn(marker, out)
+                rid2, entry = picker.recipe_lookup(rid)
+                self.assertEqual(rid2, rid)
+                self.assertIsNotNone(entry)
+
+    def test_vibe_skill_router_routes_new_skills(self):
+        script = ROOT / "scripts" / "demo1_vibe_skill_router.py"
+        for ask, expected in (
+                ("abandonwareai.kro.kr/chat 브라우저 검증과 포트 재시작 자동화",
+                 "demo1-chat-deploy-verify"),
+                ("/chat 검증+재시작", "demo1-chat-deploy-verify"),
+                ("데빈 20기 오케스트레이션",
+                 "demo1-devin-offload-orchestrator"),
+                ("세션 마찰 분석", "demo1-session-friction-audit"),
+                ("안전 검색", "demo1-safe-search-triage"),
+                ("세션 시작 프리플라이트",
+                 "demo1-session-preflight-cockpit"),
+                ("안전 git 조회", "demo1-git-readonly-safe")):
+            with self.subTest(ask=ask):
+                cp = subprocess.run(
+                    [sys.executable, "-B", str(script), "resolve", ask],
+                    cwd=str(ROOT), stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, timeout=60)
+                self.assertEqual(0, cp.returncode,
+                                 cp.stderr.decode("utf-8", "replace"))
+                doc = json.loads(cp.stdout.decode("utf-8"))
+                self.assertEqual(expected, doc.get("primary"), doc)
+
+
+class E05FallbackSubstRecipeRouteTest(unittest.TestCase):
+    """[WHY 2026-11-26] e05-fix-dot-tool-pick-fallback-s: D14 감사로 확인된
+    UX/지연 버그 수정을 고정한다 — (1) ROUTER/SCAN_FALLBACK '<ask>' 실치환,
+    (2) unknown --recipe difflib 제안, (3) --for agy remap 플레이스홀더 보존
+    + web-search 트리거 + routeMode 분류, (4) cockpit cached-only UAW 경로."""
+
+    def test_no_match_emits_resolved_ask_not_literal(self):
+        code, out = pick("zzzq unmapped frobnicate")
+        self.assertEqual(code, 0, out)
+        blob = json.dumps(out, ensure_ascii=True)
+        self.assertNotIn("<ask>", blob)
+        self.assertIn('resolve "zzzq unmapped frobnicate"',
+                      out["primaryCommand"])
+        self.assertIn('"zzzq unmapped frobnicate"', out["fallbacks"][0])
+        self.assertIn('"zzzq unmapped frobnicate"',
+                      out["preflight"]["nextCommand"])
+
+    def test_ask_quotes_and_space_are_sanitized(self):
+        cmd = picker._resolve_ask_cmd(picker.ROUTER_FALLBACK,
+                                      'a  "quoted"   ask')
+        self.assertIn("a 'quoted' ask", cmd)
+        self.assertNotIn('"quoted"', cmd.split("resolve", 1)[1])
+
+    def test_empty_ask_keeps_documented_template(self):
+        self.assertEqual(picker.ROUTER_FALLBACK,
+                         picker._resolve_ask_cmd(picker.ROUTER_FALLBACK, ""))
+
+    def test_unknown_recipe_json_offers_closest_suggestion(self):
+        code, out = run("--recipe", "compil", "--json")
+        self.assertEqual(code, 2, out)
+        doc = json.loads(out)
+        self.assertEqual(doc["error"], "unknown-recipe")
+        self.assertIn("compile", doc["suggestions"])
+
+    def test_unknown_recipe_text_stderr_hints_closest(self):
+        buf, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(buf), redirect_stderr(err):
+            code = picker.main(["--recipe", "compil", "--root", str(ROOT)])
+        self.assertEqual(code, 2)
+        self.assertIn("did you mean:", err.getvalue())
+        self.assertIn("compile", err.getvalue())
+
+    def test_agy_remap_preserves_placeholder_args(self):
+        # mrbd-visual-gate 의 agy 변형이 --label <topic> 인자를 버리면 안 된다.
+        out = picker.pick(ROOT, "mrbd gate", for_agent="agy")
+        self.assertEqual(out["intent"], "mrbd-visual-gate", out)
+        self.assertIn("mrbd_visual_gate.py", out["primaryCommand"])
+        self.assertIn("--label <topic>", out["primaryCommand"])
+
+    def test_merge_agent_cmd_keeps_missing_flag_placeholder(self):
+        merged = picker._merge_agent_cmd(
+            "python -B scripts/mrbd_visual_gate.py",
+            "python -B scripts/mrbd_visual_gate.py --label <topic>")
+        self.assertIn("--label <topic>", merged)
+        # variant 에 이미 있는 플레이스홀더는 중복 추가하지 않는다.
+        merged = picker._merge_agent_cmd(
+            "python -B scripts/x.py --task <taskId> --dry-run",
+            "python -B scripts/x.py --task <taskId> --mode auto")
+        self.assertEqual(
+            "python -B scripts/x.py --task <taskId> --dry-run", merged)
+
+    def test_web_search_ask_routes_to_web_search_trigger(self):
+        code, out = pick("web search for langchain4j maxOutputTokens")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["intent"], "web-search", out)
+        self.assertEqual(out["routeMode"], "devin")
+        self.assertIn('devin_search_plugin.py research --query "<public question>"',
+                      out["primaryCommand"])
+        self.assertNotIn("langchain4j maxOutputTokens", out["primaryCommand"])
+
+    def test_antigravity_web_search_keeps_public_query_placeholder(self):
+        code, raw = run("web search for langchain4j maxOutputTokens", "--for", "agy")
+        out = json.loads(raw)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["intent"], "web-search", out)
+        self.assertIn('research --host antigravity --query "<public question>"',
+                      out["primaryCommand"])
+        self.assertNotIn("langchain4j maxOutputTokens", out["primaryCommand"])
+
+    def test_explicit_web_probe_keeps_local_planner(self):
+        code, out = pick("web probe for langchain4j maxOutputTokens")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["intent"], "web-search-probe", out)
+        self.assertEqual(out["routeMode"], "web-mcp")
+        self.assertIn("web_search_probe_optimizer.py probe",
+                      out["primaryCommand"])
+        self.assertIn("langchain4j maxOutputTokens", out["primaryCommand"])
+        self.assertNotIn("<ask>", out["primaryCommand"])
+
+    def test_routemode_values_and_schema(self):
+        code, out = pick("check db tables and rows in lmsdb")
+        self.assertEqual(code, 0, out)
+        self.assertIn(out["routeMode"], picker.ROUTE_MODES)
+        code, out = pick("build the project after edits")
+        self.assertEqual(out["routeMode"], "devin")
+        code, out = pick("zzzq unmapped frobnicate")
+        self.assertEqual(out["routeMode"], "script")
+
+    def _tie_uaw_triggers(self):
+        return [
+            {"id": "alpha-route", "keywords": ["zztie"],
+             "intent": "alpha-route", "skill": None,
+             "primary": "python -B scripts/alpha.py", "check": [],
+             "fallbacks": [], "syntax": "alpha"},
+            {"id": "beta-route", "keywords": ["zztie"],
+             "intent": "beta-route", "skill": None,
+             "primary": "python -B scripts/beta.py", "check": [],
+             "fallbacks": [], "syntax": "beta"},
+        ]
+
+    def test_uaw_cached_only_never_scans_sessions(self):
+        import uaw_dynamic_skill_bridge as uaw
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(uaw, "observe_sessions",
+                                  return_value={"sessions": []}) as observe:
+            out = picker.pick(Path(directory), "zzzq unmapped",
+                              uaw_cached_only=True)
+            self.assertIsNone(out["intent"])
+            self.assertNotIn("uawDynamic", out)
+        observe.assert_not_called()
+
+    def test_uaw_cached_only_is_default_for_interactive_cli(self):
+        import uaw_dynamic_skill_bridge as uaw
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(uaw, "observe_sessions",
+                                  return_value={"sessions": []}) as observe:
+            buf, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(buf), redirect_stderr(err):
+                code = picker.main(["zzzq unmapped", "--root", directory])
+            self.assertEqual(code, 0, err.getvalue())
+            out = json.loads(buf.getvalue())
+            self.assertIsNone(out["intent"])
+            self.assertNotIn("uawDynamic", out)
+        observe.assert_not_called()
+
+    def test_uaw_refresh_opt_in_allows_session_scan(self):
+        import uaw_dynamic_skill_bridge as uaw
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(
+                    uaw, "observe_sessions",
+                    return_value={"files": 0, "sessions": [],
+                                  "errors": []}) as observe:
+            buf, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(buf), redirect_stderr(err):
+                code = picker.main(["zzzq unmapped", "--uaw-refresh",
+                                    "--root", directory])
+            self.assertEqual(code, 0, err.getvalue())
+            json.loads(buf.getvalue())
+        self.assertTrue(observe.called)
+
+    def test_uaw_missing_or_stale_cache_falls_back_deterministically(self):
+        import time
+        import uaw_dynamic_skill_bridge as uaw
+        triggers = self._tie_uaw_triggers()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with mock.patch.object(picker, "TRIGGERS", triggers), \
+                    mock.patch.object(uaw, "observe_sessions",
+                                      return_value={"sessions": []}) as observe:
+                missing = picker.pick(root, "zztie")
+                cache = root / "data" / "agent-handoff" / "uaw_skill_cache.json"
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                payload = {"schema": uaw.SCHEMA,
+                           "generatedEpoch": time.time() - uaw.CACHE_TTL_S - 1,
+                           "skills": {}}
+                cache.write_text(json.dumps(payload), encoding="utf-8")
+                stale = picker.pick(root, "zztie")
+            observe.assert_not_called()
+        self.assertEqual(missing["intent"], "alpha-route")
+        self.assertEqual(stale["intent"], missing["intent"])
+        self.assertNotIn("uawDynamic", missing)
+        self.assertNotIn("uawDynamic", stale)
+
+    def test_uaw_warm_cache_and_cold_scan_rank_equivalently(self):
+        from collections import Counter
+        import uaw_dynamic_skill_bridge as uaw
+        triggers = self._tie_uaw_triggers()
+        obs = {"files": 1,
+               "sessions": [{"mentions": Counter({"beta-route": 20,
+                                                  "alpha-route": 1}),
+                             "friction": 0, "refused": 0, "tokens": 0,
+                             "jb": 0, "cb": 0}],
+               "errors": [], "namesSource": "explicit"}
+        names = ["alpha-route", "beta-route"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            agg = uaw.aggregate(obs, skill_names=names)
+            uaw._write_cache(root, agg)
+            with mock.patch.object(picker, "TRIGGERS", triggers), \
+                    mock.patch.object(uaw, "observe_sessions",
+                                      return_value=obs) as warm_scan:
+                warm = picker.pick(root, "zztie")
+            warm_scan.assert_not_called()
+            cache = root / "data" / "agent-handoff" / "uaw_skill_cache.json"
+            cache.unlink()
+            with mock.patch.object(picker, "TRIGGERS", triggers), \
+                    mock.patch.object(uaw, "observe_sessions",
+                                      return_value=obs) as cold_scan:
+                cold = picker.pick(root, "zztie", uaw_cached_only=False)
+            self.assertEqual(cold_scan.call_count, 1)
+        self.assertEqual(warm["intent"], "beta-route")
+        self.assertEqual(cold["intent"], warm["intent"])
+        self.assertEqual(cold["uawDynamic"]["scores"],
+                         warm["uawDynamic"]["scores"])
+        self.assertEqual(cold["uawDynamic"]["rankedSkills"],
+                         warm["uawDynamic"]["rankedSkills"])
 
 
 if __name__ == "__main__":

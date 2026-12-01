@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """dot_tower_status.py - read-only status board for dot (ChatGPT control tower) briefs.
 
+Usage: python -B scripts/dot_tower_status.py --root . [--json] [--since-hours 24]
+
 Collects (all local, 0 writes, 0 network):
  1. PASTE_CODEX_<UPPER_SNAKE>_<YYYYMMDD>.md files under --downloads and
     --documents (Documents/Codex/<date>/task-*), with name, size, sha12,
     mtime in KST.
- 2. Journals under data/agent-handoff/**/journal.json and source-edit
-    leases under __patch_drop__/source-edit-locks/*.lock/lease.json.
+ 2. Journals under data/agent-handoff/**/journal.json (embedded checkouts
+    skipped) and source-edit leases under
+    __patch_drop__/source-edit-locks/*.lock/lease.json.
  3. Per-brief ledger match by UPPER_SNAKE tokens -> RUNNING / CLOSED /
     NOT_STARTED / UNKNOWN.
  4. configs/dot-tower-ratchet.json invariant states via behavior_ratchet.py
@@ -15,27 +18,37 @@ Collects (all local, 0 writes, 0 network):
 Exit codes: 0 ok / 3 lease conflict (same file under >=2 live leases) /
 4 input path missing / 1 unexpected error.
 """
-import argparse
-import hashlib
+import functools
 import json
+import os
 import re
-import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-try:
-    from log_redact import redact_text
-except ImportError:
-    try:
-        from build_error_miner import SECRET_FRAGMENT_RE
 
-        def redact_text(text):
-            return SECRET_FRAGMENT_RE.sub("[redacted]", text), {}
+
+def _load_redact():
+    """Resolve ``redact_text`` lazily: log_redact -> build_error_miner -> identity."""
+    try:
+        from log_redact import redact_text
+        return redact_text
     except ImportError:
-        def redact_text(text):
-            return text, {}
+        try:
+            from build_error_miner import SECRET_FRAGMENT_RE
+
+            def redact_text(text):
+                return SECRET_FRAGMENT_RE.sub("[redacted]", text), {}
+
+            return redact_text
+        except ImportError:
+            return lambda text: (text, {})
+
+
+def redact_text(text):
+    """Compatibility shim; the real redactor is resolved on first call."""
+    return _load_redact()(text)
 
 SCHEMA = "awx.dot_tower_status.v1"
 KST = timezone(timedelta(hours=9))
@@ -46,11 +59,14 @@ HANDOFF = "data/agent-handoff"
 LOCKS = "__patch_drop__/source-edit-locks"
 RATCHET_CFG = "configs/dot-tower-ratchet.json"
 RATCHET_LOCK = "configs/dot-tower-ratchet.lock.json"
+# >=50% of a brief's topic tokens must hit a ledger/lease name to count as a
+# strong match; below that the match is weak and the brief stays UNKNOWN.
 MATCH_STRONG = 0.5
 EXIT_OK, EXIT_ERR, EXIT_CONFLICT, EXIT_MISSING = 0, 1, 3, 4
 
 
 def read_json(path):
+    """Parse a JSON text file (utf-8-sig tolerant); ``None`` on read/parse failure."""
     try:
         return json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))
     except (OSError, ValueError):
@@ -58,6 +74,8 @@ def read_json(path):
 
 
 def sha12(path):
+    """Return the first 12 hex chars of the file's SHA-256; ``None`` when unreadable."""
+    import hashlib
     try:
         return hashlib.sha256(path.read_bytes()).hexdigest()[:12]
     except OSError:
@@ -65,10 +83,16 @@ def sha12(path):
 
 
 def kst(ts):
+    """Format an epoch timestamp as a KST ISO-8601 string (second precision)."""
     return datetime.fromtimestamp(ts, KST).isoformat(timespec="seconds")
 
 
 def brief_meta(path):
+    """Parse a ``PASTE_CODEX_<TOPIC>_<YYYYMMDD>.md`` file into metadata.
+
+    Returns None for non-matching names or unstatable files; otherwise a
+    dict with name/dir/topic/date/tokens/size/sha12/mtimeKst.
+    """
     m = BRIEF_RE.match(path.name)
     if not m:
         return None
@@ -83,6 +107,11 @@ def brief_meta(path):
 
 
 def collect_briefs(downloads, documents, since_hours):
+    """Collect PASTE_CODEX_*.md briefs modified within ``since_hours``, newest first.
+
+    Searches Downloads top level plus Documents/Codex task folders; same-name
+    duplicates keep the newest mtime.
+    """
     cutoff = datetime.now(KST) - timedelta(hours=since_hours)
     found = {}
     roots = []
@@ -106,22 +135,114 @@ def collect_briefs(downloads, documents, since_hours):
     return sorted(found.values(), key=lambda b: b["mtimeKst"], reverse=True)
 
 
+@functools.lru_cache(maxsize=512)
+def _word_re(token_lower):
+    """Compiled whole-word pattern for a lowercased brief token."""
+    return re.compile(r"\b" + re.escape(token_lower) + r"\b")
+
+
 def token_hits(tokens, name):
+    """Return which brief tokens appear as whole words in ``name``.
+
+    A trailing-``s`` token also matches its singular form (e.g. ``rules``
+    hits ``rule``); matching is case-insensitive and word-boundaried.
+    """
     nl = name.lower()
     hits = []
     for tok in tokens:
         tl = tok.lower()
         cands = [tl] + ([tl[:-1]] if tl.endswith("s") and len(tl) > 3 else [])
-        if any(re.search(r"\b" + re.escape(c) + r"\b", nl) for c in cands if c):
+        if any(_word_re(c).search(nl) for c in cands if c):
             hits.append(tok)
     return hits
 
 
+# Journals deeper than this many directory levels below agent-handoff are
+# never live task journals; the live layout is <lane>/<task>[/<sub>]/
+# journal.json. Anything below sits inside fixture or checkpoint trees.
+MAX_JOURNAL_DIR_DEPTH = 5
+
+
+def _is_embedded_clone_dir(path):
+    """True for ``<dir>/data`` dirs that themselves contain ``agent-handoff``.
+
+    Such a directory marks an embedded checkout (pytest sandboxes, neo4j
+    fixture trees); its journals are copies, not live task journals.
+    """
+    p = Path(path)
+    return p.name.lower() == "data" and (p / "agent-handoff").is_dir()
+
+
+def _iter_journal_files(handoff):
+    """Return ``journal.json`` paths under ``handoff``, sorted like ``rglob``.
+
+    The scan enumerates ``<lane>/<task>`` directories as independent roots
+    and walks each in parallel with two prunes: embedded clone directories
+    (``_is_embedded_clone_dir``) are never descended, and directories deeper
+    than ``MAX_JOURNAL_DIR_DEPTH`` below ``handoff`` are not entered.
+    Directories that fail to scan (too-long paths, gone entries) are skipped
+    rather than aborting the whole scan (os.walk ignores per-directory
+    OSError by default).
+    """
+    hs = str(handoff)
+
+    def scan(top):
+        files = []
+        for dirpath, dirnames, filenames in os.walk(top):
+            rel = os.path.relpath(dirpath, hs)
+            depth = 0 if rel == "." else len(rel.split(os.sep))
+            if depth >= MAX_JOURNAL_DIR_DEPTH:
+                dirnames[:] = []
+            else:
+                dirnames[:] = [d for d in dirnames
+                               if not _is_embedded_clone_dir(Path(dirpath) / d)]
+            files += [Path(dirpath) / name for name in filenames
+                      if name.lower() == JOURNAL_GLOB]
+        return files
+
+    files, roots = [], []
+    try:
+        top_entries = list(os.scandir(hs))
+    except OSError:
+        top_entries = []
+    for entry in top_entries:
+        if not entry.is_dir():
+            if entry.name.lower() == JOURNAL_GLOB:
+                files.append(Path(entry.path))
+            continue
+        if _is_embedded_clone_dir(entry.path):
+            continue
+        try:
+            subs = list(os.scandir(entry.path))
+        except OSError:
+            continue
+        for s in subs:
+            if s.is_dir():
+                if not _is_embedded_clone_dir(s.path):
+                    roots.append(s.path)
+            elif s.name.lower() == JOURNAL_GLOB:
+                files.append(Path(s.path))
+    if len(roots) < 8:
+        for r in roots:
+            files += scan(r)
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            for part in ex.map(scan, roots):
+                files += part
+    return sorted(files)
+
+
 def collect_ledgers(root):
+    """Collect handoff journals and source-edit leases with live/closed state.
+
+    Journals map status to running/closed/other; a lease is live when
+    mutationAllowed or its expiry is unreadable or still in the future.
+    """
     journals, leases = [], []
     handoff = root / HANDOFF
     if handoff.is_dir():
-        for jf in sorted(handoff.rglob(JOURNAL_GLOB)):
+        for jf in _iter_journal_files(handoff):
             doc = read_json(jf)
             if not isinstance(doc, dict):
                 continue
@@ -158,6 +279,7 @@ def collect_ledgers(root):
 
 
 def lease_conflicts(leases):
+    """Return files claimed by two or more live leases (drives exit code 3)."""
     owners = {}
     for le in leases:
         if not le["live"]:
@@ -169,6 +291,11 @@ def lease_conflicts(leases):
 
 
 def classify_brief(meta, journals, leases):
+    """Classify a brief as RUNNING / CLOSED / NOT_STARTED / UNKNOWN.
+
+    Strong ledger/lease matches (>= ``MATCH_STRONG`` of topic tokens)
+    decide RUNNING vs CLOSED; only weak matches yield UNKNOWN.
+    """
     tokens = meta.get("tokens") or []
     if not tokens:
         return "UNKNOWN", []
@@ -190,9 +317,14 @@ def classify_brief(meta, journals, leases):
 
 
 def ratchet_summary(root):
+    """Run ``behavior_ratchet.py check --json`` (read-only) and summarize verdict/counts.
+
+    Missing config returns ``config-missing`` and is not an error.
+    """
     cfg = root / RATCHET_CFG
     if not cfg.is_file():
         return {"status": "config-missing", "config": RATCHET_CFG}
+    import subprocess
     argv = [sys.executable, "-B", str(root / "scripts" / "behavior_ratchet.py"),
             "--root", str(root), "--config", RATCHET_CFG,
             "--lock", RATCHET_LOCK, "check", "--json"]
@@ -214,6 +346,7 @@ def ratchet_summary(root):
 
 
 def build_doc(root, downloads, documents, since_hours):
+    """Assemble the status document: briefs, journals, leases, conflicts, ratchet, summary."""
     briefs = collect_briefs(downloads, documents, since_hours)
     journals, leases = collect_ledgers(root)
     conflicts = lease_conflicts(leases)
@@ -237,6 +370,7 @@ def build_doc(root, downloads, documents, since_hours):
 
 
 def render_md(doc):
+    """Render the status document as a compact markdown table plus summary line."""
     lines = ["# dot tower status (%s)" % doc["generatedAtKst"], "",
              "| brief | status | matched |", "|---|---|---|"]
     for b in doc["briefs"]:
@@ -256,12 +390,14 @@ def render_md(doc):
 
 
 def main(argv=None):
+    """Parse args, build the status doc, redact, print; return an EXIT_* code."""
     for s in (sys.stdout, sys.stderr):
         if hasattr(s, "reconfigure"):
             try:
                 s.reconfigure(encoding="utf-8", errors="replace")
             except (OSError, ValueError):
                 pass
+    import argparse
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--root", default=".")
     ap.add_argument("--since-hours", type=int, default=24)

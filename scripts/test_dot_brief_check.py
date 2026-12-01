@@ -402,6 +402,28 @@ class BriefCase(unittest.TestCase):
         payload = json.loads(r.stdout)
         self.assertFalse(payload["adminCheckUnderVibeOpen"])
 
+    # --- add-only: pytk D13 lazy import + --json parse (2026-11-10) ---
+
+    def test_module_load_keeps_heavy_deps_lazy(self):
+        # 모듈 exec(메인 미실행) 후 무거운 의존이 sys.modules에 없어야 한다.
+        code = (
+            "import importlib.util,sys;"
+            "s=importlib.util.spec_from_file_location('dbc_probe',r'%s');"
+            "m=importlib.util.module_from_spec(s);s.loader.exec_module(m);"
+            "print(sorted(n for n in ('argparse','json','log_redact','subprocess')"
+            " if n in sys.modules))"
+        ) % str(SCRIPT).replace("\\", "\\\\")
+        r = subprocess.run([sys.executable, "-B", "-c", code],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual("[]", r.stdout.strip())
+
+    def test_json_output_parses(self):
+        r = self.run_check(GOOD_BRIEF, "--no-lease", "--json")
+        self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+        payload = json.loads(r.stdout)
+        self.assertIn("verdict", payload)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

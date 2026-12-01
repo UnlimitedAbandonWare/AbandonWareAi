@@ -485,6 +485,7 @@ class AuditInputs:
     closure_wave_registry: Path
     git_skip_worktree_input: Path | None = None
     candidate_cap: int = DEFAULT_CANDIDATE_CAP
+    retained_java_manifest: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -1702,9 +1703,29 @@ def _retired_duplicate_fqcn_payload() -> dict[str, Any]:
     return payload
 
 
+def _retained_java_paths(manifest: Path) -> tuple[str, ...]:
+    payload = _read_required_bytes(manifest)
+    try:
+        owners = json.loads(payload)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise AuditContractError("required-input-malformed") from exc
+    if not isinstance(owners, dict) or owners.keys() != {"root", "app"} or owners["app"] != []:
+        raise AuditContractError("required-input-malformed")
+    paths = owners["root"]
+    if not isinstance(paths, list):
+        raise AuditContractError("required-input-malformed")
+    normalized_paths = tuple(_normalize_repo_path(path) for path in paths)
+    if any(not path.startswith("main/java/") or not path.endswith(".java") for path in normalized_paths):
+        raise AuditContractError("required-input-malformed")
+    if len(normalized_paths) != len({path.casefold() for path in normalized_paths}):
+        raise AuditContractError("path-case-collision")
+    return normalized_paths
+
+
 def _scan_active_java(
     root: Path,
     active_roots: Sequence[str],
+    retained_manifest: Path | None = None,
 ) -> tuple[dict[str, Any], ...]:
     normalized_inputs = tuple(_normalize_repo_path(value) for value in active_roots)
     if len(normalized_inputs) != len(set(value.casefold() for value in normalized_inputs)):
@@ -1715,15 +1736,18 @@ def _scan_active_java(
         raise AuditContractError("active-root-missing")
 
     root_resolved = Path(root).resolve(strict=True)
+    retained_paths = _retained_java_paths(retained_manifest) if retained_manifest is not None else None
     records: list[dict[str, Any]] = []
     seen_paths: dict[str, str] = {}
-    for relative_root in ACTIVE_JAVA_ROOTS:
+    scan_roots = ACTIVE_JAVA_ROOTS if retained_paths is None else ("main/java",)
+    for relative_root in scan_roots:
         source_set = ACTIVE_SOURCE_SET_BY_ROOT[relative_root]
         source_root = _safe_resolved_child(root_resolved, relative_root, require_exists=True)
         if not source_root.is_dir():
             raise AuditContractError("active-root-missing")
         try:
-            candidates = list(source_root.rglob("*.java"))
+            candidates = (list(source_root.rglob("*.java")) if retained_paths is None
+                          else [root_resolved.joinpath(*PurePosixPath(path).parts) for path in retained_paths])
         except OSError as exc:
             raise AuditContractError("active-root-missing") from exc
         for candidate in candidates:
@@ -2518,7 +2542,7 @@ def build_audit(inputs: AuditInputs, now: datetime) -> AuditBundle:
         if not any(row["path"].casefold().startswith(prefix) for prefix in INACTIVE_JAVA_PREFIXES)
     )
     manifest = _public_manifest_rows(manifest)
-    java_records = _scan_active_java(root, inputs.active_java_roots)
+    java_records = _scan_active_java(root, inputs.active_java_roots, inputs.retained_java_manifest)
 
     harmony_payload = load_required_input(Path(inputs.harmony_input), now)
     test_tree_payload = load_required_input(Path(inputs.test_tree_input), now)
@@ -5229,6 +5253,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = _RedactedArgumentParser(description="Generate the structural design audit bundle")
     parser.add_argument("--root", required=True)
     parser.add_argument("--active-java-root", action="append", required=True)
+    parser.add_argument("--retained-java-manifest")
     parser.add_argument("--git-head-input", required=True)
     parser.add_argument("--git-branch-input", required=True)
     parser.add_argument("--git-paths-input", required=True)
@@ -5269,6 +5294,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.closure_wave_registry,
             ),
             candidate_cap=args.candidate_cap,
+            retained_java_manifest=(
+                _argument_path(root, args.retained_java_manifest) if args.retained_java_manifest else None
+            ),
         )
         outputs = AuditOutputs(
             metrics_output=_fixed_output_argument_path(

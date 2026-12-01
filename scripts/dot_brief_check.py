@@ -30,20 +30,21 @@ exit: 0 PASS / 1 WARN / 2 FAIL / 3 사용·IO 오류
 """
 from __future__ import annotations
 
-import argparse
-import json
 import os
 import re
-import subprocess
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-try:
-    from log_redact import redact_text
-except ImportError:
-    def redact_text(text):
+
+
+def redact_text(text):
+    """log_redact는 첫 호출 시에만 로드한다(--help·import 경로 경량화)."""
+    try:
+        from log_redact import redact_text as _impl
+    except ImportError:
         return text, {}
+    return _impl(text)
 
 EXIT_PASS, EXIT_WARN, EXIT_FAIL, EXIT_IO = 0, 1, 2, 3
 
@@ -241,6 +242,8 @@ def lease_scan(root: Path, paths):
     tool = root / "scripts" / "lease_conflict_autoflow.py"
     if not tool.is_file():
         return {"status": "skipped", "reason": "tool-missing", "blocked": []}
+    import json
+    import subprocess
     try:
         proc = subprocess.run(
             [sys.executable, "-B", str(tool), "scan", "--targets", *paths],
@@ -329,6 +332,7 @@ def execution_contract_check(text: str) -> dict:
     if len(blocks) != 1:
         errors.append("EXECUTION_CONTRACT_MISSING" if not blocks else "EXECUTION_CONTRACT_INVALID")
     else:
+        import json
         try:
             contract = json.loads(blocks[0])
         except ValueError:
@@ -505,6 +509,7 @@ def check_brief(text: str, root: Path, do_lease: bool):
 
 
 def main(argv=None) -> int:
+    import argparse
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except (AttributeError, ValueError):
@@ -526,6 +531,7 @@ def main(argv=None) -> int:
     result = check_brief(text, root, not args.no_lease)
 
     if args.json:
+        import json
         print(json.dumps({"schemaVersion": "awx.dot-brief-check.v1",
                           "brief": str(brief), **result}, ensure_ascii=True))
     else:

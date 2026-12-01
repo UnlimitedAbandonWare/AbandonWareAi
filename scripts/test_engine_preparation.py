@@ -23,7 +23,7 @@ def fixture():
     request = {"tool": "oauth-check", "provider": "chatgpt_oauth",
                "account": "a" * 64, "session": "b" * 64,
                "generation": generation(), "scopes": ["resource.invoke"],
-               "model": "gpt-6.1-sol", "mode": "chat"}
+               "model": "gpt-6.2-sol", "mode": "chat"}
     proof = {"binding": copy.deepcopy(request), "status": "valid",
              "proofKind": "session_validated", "checkedAt": NOW - 10,
              "expiresAt": NOW + 3600, "httpStatus": None}
