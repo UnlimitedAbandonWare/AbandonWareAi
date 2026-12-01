@@ -52,12 +52,13 @@ public class ChatPreferencesController {
         @SuppressWarnings("unchecked") Map<String, Object> set = (Map<String, Object>) body.getOrDefault("set", Map.of());
         @SuppressWarnings("unchecked") List<String> unset = (List<String>) body.getOrDefault("unset", List.of());
         String scope = owner(); // Body, query and public owner headers never select the persistence target.
-        if (set.containsKey("chatTraceEnabled") || unset.contains("chatTraceEnabled")) {
+        if (body.containsKey("expectedOwnerScopeId")
+                || set.containsKey("chatTraceEnabled") || unset.contains("chatTraceEnabled")) {
             Object expectedScope = body.get("expectedOwnerScopeId");
             if (!(expectedScope instanceof String text && text.matches("[0-9a-f]{64}")))
                 throw new IllegalArgumentException("expected_owner_scope_required");
             // Equality only: this value cannot select another owner's persistence target.
-            if (!scope.equals(expectedScope)) throw new ChatPreferenceService.Conflict();
+            if (!scope.equals(text)) throw new ChatPreferenceService.Conflict();
         }
         var saved = service.patch(scope, set, unset, revision.longValue(), (String) hash);
         var observed = service.read(scope);

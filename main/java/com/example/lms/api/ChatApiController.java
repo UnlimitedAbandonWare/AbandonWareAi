@@ -3,12 +3,16 @@ package com.example.lms.api;
 import java.util.Optional;
 
 import com.example.lms.assist.JevDecisionAdvisor;
+import com.example.lms.service.NoEvidenceChatFallback;
 import com.example.lms.domain.ChatSession;
 import com.example.lms.dto.ChatRequestDto;
 import com.example.lms.dto.ChatResponseDto;
 import com.example.lms.dto.ChatStreamEvent;
+import com.example.lms.dto.AnswerExecutionTrace;
 import com.example.lms.dto.LearningContextMetadata;
+import com.example.lms.dto.RagEvidenceMetadata;
 import com.example.lms.gptsearch.decision.SearchDecision;
+import com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute;
 import com.example.lms.gptsearch.decision.SearchDecisionService;
 import com.example.lms.gptsearch.dto.SearchMode;
 import com.example.lms.infra.selection.SelectionDecisionLedger;
@@ -22,6 +26,7 @@ import com.example.lms.llm.ModelRuntimeHealthTracker;
 import com.example.lms.orchestration.control.RagControlPresentationBoundary;
 import com.example.lms.service.chat.ChatStreamEmitter;
 import com.example.lms.service.chat.ChatRunExecutionContext;
+import com.example.lms.llm.ChatGptOAuthRegistration;
 import com.example.lms.service.chat.ChatRunRegistry;
 import com.example.lms.service.rag.chain.impl.ChainRunner;
 import com.example.lms.service.AdaptiveTranslationService;
@@ -29,6 +34,7 @@ import com.example.lms.service.ChatHistoryService;
 import com.example.lms.service.ChatResult;
 import com.example.lms.service.ChatService;
 import com.example.lms.service.ChatWorkflow;
+import com.example.lms.service.FollowUpTopicCarryoverHelper;
 import com.example.lms.service.AgentVisibleDebugEvidenceBuilder;
 import com.example.lms.service.NaverSearchService;
 import com.example.lms.service.guard.GuardContext;
@@ -67,6 +73,7 @@ import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.context.request.async.AsyncRequestNotUsableException;
+import org.springframework.web.server.ResponseStatusException;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
@@ -118,6 +125,18 @@ public class ChatApiController {
     private static final java.util.regex.Pattern SEARCH_PROBE_OUTPUT_INSTRUCTION = java.util.regex.Pattern.compile(
             "\\s*(?:을|를)\\s+(?:한|두)\\s*(?:문장|줄)으로.*$",
             java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.UNICODE_CASE);
+    private static final java.util.regex.Pattern PYTHON_RELEASE_SOURCE = java.util.regex.Pattern.compile(
+            "(?i)\\bpython\\s+(?:official\\s+release\\s+page|공식\\s*(?:릴리스|출시)\\s*페이지)");
+    private static final java.util.regex.Pattern PYTHON_PEP_REFERENCE = java.util.regex.Pattern.compile(
+            "(?i)\\bpep[\\s-]+([0-9]{1,4})(?![0-9])");
+    private static final java.util.regex.Pattern JAVA_RELEASE_TOPIC = java.util.regex.Pattern.compile(
+            "(?<![a-z0-9])(?:java|jdk)(?![a-z0-9])|자바(?!스크립트)");
+    private static final java.util.regex.Pattern MEMO_BLOCK_LABEL = java.util.regex.Pattern.compile(
+            "(?i)(?:^|[.!?\\n]\\s*)(?:메모|노트|notes?|memo)\\s*[:：]");
+    private static final java.util.regex.Pattern MEMO_ONLY_INSTRUCTION = java.util.regex.Pattern.compile(
+            "(?i)(?:메모|노트)\\s*만(?:으로|을|\\s*(?:사용|참고|근거|바탕|토대))"
+                    + "|\\b(?:use|using|based\\s+on)\\s+only\\s+(?:(?:the|these)\\s+)?"
+                    + "(?:(?:provided|given|following)\\s+)?(?:notes|memo)\\b");
 
     // ??? 嶺뚮∥?? ?熬곣뱿遊????츩(?筌뤾쑬????????
     private static final java.util.regex.Pattern EXPLICIT_EVIDENCE_DOMAIN = java.util.regex.Pattern.compile(
@@ -160,6 +179,9 @@ public class ChatApiController {
     @ExceptionHandler(com.example.lms.llm.ModelSelectionException.class)
     public ResponseEntity<Map<String, Object>> modelSelectionUnavailable(
             com.example.lms.llm.ModelSelectionException failure) {
+        log.warn("[AWX][chat] model-selection-unavailable reasonCode={} requestId={} appFrame={}",
+                failure.code(), SafeRedactor.traceLabelOrFallback(MDC.get("x-request-id"), "not_observed"),
+                streamFailureAppFrame(failure));
         return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(Map.of("status", HttpStatus.SERVICE_UNAVAILABLE.value(),
@@ -226,10 +248,18 @@ public class ChatApiController {
             case OFF -> false;
             case FORCE_LIGHT, FORCE_DEEP -> true;
             case AUTO -> {
+                if (memoOnlyInstruction(query)) {
+                    TraceStore.put("chat.search.autoDecision.memoOnly", true);
+                    yield false;
+                }
                 var requestBudget = com.example.lms.service.rag.SelfAskSearchBudget.current();
                 if (requestBudget != null
                         && requestBudget.requested() == com.example.lms.domain.enums.ExecutionMode.SELF_ASK) {
                     TraceStore.put("chat.search.autoDecision.executionMode", "user-self-ask");
+                    yield true;
+                }
+                if (com.example.lms.util.QueryTypeHeuristics.scopedEntityQuestion(query) != null) {
+                    TraceStore.put("chat.search.autoDecision.scopedEntity", true);
                     yield true;
                 }
                 if (looksLikeDomainEvidenceSearchIntent(query)) {
@@ -249,6 +279,63 @@ public class ChatApiController {
                 }
             }
         };
+    }
+
+    private static final String OFFICIAL_FACET =
+            "(?:문서|문헌|자료|출처|사양|규격|호환성|기록|발표|일정|이력|보고서|활동|음반|작품|간행물|통계)";
+    private static final java.util.regex.Pattern OFFICIAL_FACET_ELABORATION = java.util.regex.Pattern.compile(
+            "공식\\s+" + OFFICIAL_FACET + "(?:(?:이나|나|과|와|\\s+(?:및|또는))\\s+"
+                    + OFFICIAL_FACET + ")?(?:을|를)\\s*(?:조금|좀)?\\s*더\\s*"
+                    + "(?:(?:자세히|상세히|구체적으로)\\s*)?"
+                    + "(?:설명해|알려|말해)(?:\\s*(?:줘|주세요))?[.!?。！？]*");
+
+    private static final java.util.regex.Pattern ANCHORED_RELATION_FOLLOW_UP = java.util.regex.Pattern.compile(
+            "(?iu)(?:(?:인물|등장인물|캐릭터|조직|개념|요소|구성요소|모듈)(?:들)?\\s*"
+                    + "(?:간(?:의)?|사이의)\\s*(?:관계|연결|상호작용|의존성)(?:을|를)\\s*"
+                    + "(?:더\\s+)?(?:설명|분석|정리)해\\s*(?:줘|주세요)"
+                    + "|(?:explain|analy[sz]e|describe)\\s+(?:the\\s+)?(?:relationships?|interactions?|dependencies)"
+                    + "\\s+(?:between|among)\\s+(?:these|those)\\s+"
+                    + "(?:people|characters|organizations|concepts|components|modules))[.!?？！]*");
+    private static final java.util.regex.Pattern BARE_COMPARISON_FOLLOW_UP = java.util.regex.Pattern.compile(
+            "(?:다른|기존)\\s+(?:캐릭터|인물|제품|모델|구현|방식|방법)(?:와|과)(?:의)?\\s+"
+                    + "(?:차이(?:점)?를\\s*)?비교해\\s*(?:줘|주세요)[.!?？！]*");
+
+    private static boolean isAnchoredRelationFollowUp(String query) {
+        return query != null && ANCHORED_RELATION_FOLLOW_UP.matcher(query.strip()).matches();
+    }
+
+    static boolean shouldUseWebForTurn(String query, String topicAnchor, SearchMode mode,
+            boolean webAllowed, boolean normallySearch) {
+        if (FollowUpTopicCarryoverHelper.isSessionAliasDeclaration(query)) return false;
+        if (FollowUpTopicCarryoverHelper.isSessionAliasReference(query)
+                && (topicAnchor == null || topicAnchor.isBlank())) return false;
+        if (normallySearch) return true;
+        if (topicAnchor != null && !topicAnchor.isBlank()
+                && mayRecoverFollowUpSearch(query, mode, webAllowed, true)) {
+            TraceStore.put("chat.search.autoDecision.reason", FollowUpTopicCarryoverHelper.isPureElaboration(query)
+                    ? "followup_prior_evidence_unavailable" : "followup_supplemental_source_search");
+            return true;
+        }
+        return false;
+    }
+
+    static boolean mayRecoverFollowUpSearch(String query, SearchMode mode, boolean webAllowed,
+            boolean allowOfficialFacet) {
+        return webAllowed && (mode == null || mode == SearchMode.AUTO)
+                && (FollowUpTopicCarryoverHelper.isPureElaboration(query)
+                        || (allowOfficialFacet && query != null
+                                && (OFFICIAL_FACET_ELABORATION.matcher(query.strip()).matches()
+                                        || isAnchoredRelationFollowUp(query)
+                                        || com.example.lms.nlp.QueryIntentSignals.analyze(query).hasPriorEntityAttributeCue())));
+    }
+
+    private static boolean memoOnlyInstruction(String query) {
+        if (query == null || query.isBlank()) {
+            return false;
+        }
+        var label = MEMO_BLOCK_LABEL.matcher(query);
+        String instructions = label.find() ? query.substring(0, label.start()) : query;
+        return MEMO_ONLY_INSTRUCTION.matcher(instructions).find();
     }
 
     /**
@@ -324,17 +411,55 @@ public class ChatApiController {
                 || q.contains("official/external")
                 || q.contains("official evidence")
                 || q.contains("\uACF5\uC2DD \uBB38\uC11C")
+                || namesPythonReleaseAndPep(q)
                 || looksLikeNamedOfficialSourceDomainProbe(q)
                 || looksLikeNamedOfficialFreshnessProbe(q);
     }
 
     static String domainEvidenceSearchQuery(String query) {
         String raw = query == null ? "" : query;
-        if (!looksLikeDomainEvidenceSearchIntent(raw)) {
-            return raw;
+        var javaSource = com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(raw);
+        if (javaSource != null && !raw.toLowerCase(java.util.Locale.ROOT).contains("site:")) {
+            TraceStore.put("chat.search.providerQuery.siteFilter", true);
+            String searchable = raw;
+            if (com.example.lms.util.QueryTypeHeuristics.compactRecordConstructorQuestion(raw)) {
+                String lower = raw.toLowerCase(java.util.Locale.ROOT);
+                if ("openjdk.org".equals(javaSource.host()) && "/jeps/395".equals(javaSource.path())
+                        && (lower.contains("validat") || lower.contains("normaliz") || lower.contains("normalis")
+                                || lower.contains("검증") || lower.contains("정규화"))) {
+                    // Target the publisher's paragraph covering both parameter handling and automatic assignment.
+                    return siteFilterQuery(List.of(javaSource.searchScope()),
+                            "OpenJDK JEP 395 compact constructor \"validating and normalizing parameters\"");
+                }
+                searchable = "Java records compact constructor component fields ";
+                searchable += "openjdk.org".equals(javaSource.host())
+                        ? "OpenJDK JEP " + javaSource.path().substring("/jeps/".length())
+                                + " validation normalization implicitly initialized end of constructor body"
+                        : "Java SE " + javaSource.path().replaceFirst("^/javase/specs/jls/se([0-9]{1,3})/.*$", "$1")
+                                + " language specification assignment to a component field compile-time error";
+            }
+            return siteFilterQuery(List.of(javaSource.searchScope()), searchable);
         }
         String q = raw.toLowerCase(java.util.Locale.ROOT);
         if (q.contains("site:")) {
+            return raw;
+        }
+        // Use the original search slot for explicit technical citation requests. Keep the
+        // user's constraints and source selectors, and leave proof of authority to evidence admission.
+        if (!hasExplicitEvidenceDomain(q) && !q.contains("http://") && !q.contains("https://")
+                && namedOfficialEvidenceDomains(raw).isEmpty()
+                && (q.contains("공식 문서") || q.contains("공식 출처")
+                        || q.contains("official doc") || q.contains("official source"))) {
+            if (q.contains("postgresql") && q.contains("mvcc")) {
+                return raw + " PostgreSQL MVCC concurrency control official documentation";
+            }
+            if (JAVA_RELEASE_TOPIC.matcher(q).find()
+                    && (q.contains("최신") || q.contains("latest"))
+                    && (q.contains("릴리스") || q.contains("출시") || q.contains("release"))) {
+                return raw + " Java JDK general availability feature release official notes";
+            }
+        }
+        if (!looksLikeDomainEvidenceSearchIntent(raw)) {
             return raw;
         }
         List<String> explicitDomains = explicitEvidenceDomains(q);
@@ -357,8 +482,30 @@ public class ChatApiController {
 
     static String providerSearchQuery(String query) {
         String raw = query == null ? "" : query;
+        TraceStore.put("chat.search.providerQuery.identityLookup", null);
+        TraceStore.putInternal("web.publicLight.identityAnchor", null);
         java.util.regex.Matcher prefix = SEARCH_PROBE_PREFIX.matcher(raw);
         if (!prefix.find()) {
+            var correction = com.example.lms.util.QueryTypeHeuristics.explicitSubjectCorrection(raw);
+            if (correction != null) return correction.searchTerms();
+            var entity = com.example.lms.util.QueryTypeHeuristics.scopedEntityQuestion(raw);
+            if (entity != null) {
+                String officialHost = scopedEntityOfficialHost(entity);
+                return officialHost == null
+                        ? entity.searchTerms()
+                        : siteFilterQuery(List.of(officialHost), entity.searchTerms());
+            }
+            var recommendation = com.example.lms.util.QueryTypeHeuristics.recommendationEntityQuestion(raw);
+            if (recommendation != null) {
+                return recommendation.searchTerms();
+            }
+            String name = com.example.lms.util.QueryTypeHeuristics.unqualifiedDefinitionName(raw);
+            if (name != null && com.example.lms.util.QueryTypeHeuristics.isAmbiguousOrNamedEntityDefinition(raw)) {
+                // Preserve the original question for the answer and use a single locale-aware lookup.
+                TraceStore.put("chat.search.providerQuery.identityLookup", true);
+                TraceStore.putInternal("web.publicLight.identityAnchor", name);
+                return name + " 소개";
+            }
             return domainEvidenceSearchQuery(raw);
         }
         String probeBody = prefix.replaceFirst("").trim();
@@ -371,6 +518,76 @@ public class ChatApiController {
         TraceStore.put("chat.search.providerQuery.probeQueryHash", SafeRedactor.hashValue(factualQuery));
         TraceStore.put("chat.search.providerQuery.probeQueryLength", factualQuery.length());
         return domainEvidenceSearchQuery(factualQuery);
+    }
+
+    static String prefetchProviderSearchQuery(String original, String anchored) {
+        TraceStore.put("chat.search.providerQuery.identityLookup", null);
+        TraceStore.putInternal("web.publicLight.identityAnchor", null);
+        String transformed = providerSearchQuery(anchored);
+        TraceStore.put("chat.search.originalQueryHash", SafeRedactor.hashValue(original));
+        TraceStore.put("chat.search.originalQueryLen", original == null ? 0 : original.length());
+        TraceStore.put("chat.search.transformedQueryHash", SafeRedactor.hashValue(transformed));
+        TraceStore.put("chat.search.transformedQueryLen", transformed.length());
+        boolean identityLookup = Boolean.TRUE.equals(TraceStore.get("chat.search.providerQuery.identityLookup"));
+        TraceStore.put("chat.search.transformReason", identityLookup ? "entity_identity_lookup"
+                : Objects.equals(original, transformed) ? "unchanged" : "query_rewrite");
+        return transformed;
+    }
+
+    static boolean prefersAutomaticIdentityPlan(ChatRequestDto request, AnswerMode answerMode,
+            boolean hasAttachments, String explicitPlan, String explicitGuard) {
+        String query = request.getMessage();
+        SearchMode searchMode = request.getSearchMode();
+        return answerMode == AnswerMode.ALL_ROUNDER && !hasAttachments
+                && !org.springframework.util.StringUtils.hasText(request.getImageBase64())
+                && (request.getImages() == null || request.getImages().isEmpty())
+                && (explicitPlan == null || explicitPlan.isBlank())
+                && (explicitGuard == null || explicitGuard.isBlank())
+                && request.isUseWebSearch()
+                && (searchMode == SearchMode.AUTO || searchMode == SearchMode.FORCE_LIGHT)
+                && (request.getExecutionMode() == null
+                        || request.getExecutionMode() == com.example.lms.domain.enums.ExecutionMode.AUTO)
+                && !request.isUseVerification() && !Boolean.TRUE.equals(request.getOfficialSourcesOnly())
+                && !Boolean.TRUE.equals(request.getPrecisionSearch())
+                && (request.getDomainProfile() == null || request.getDomainProfile().isBlank())
+                && (request.getRoleScope() == null || request.getRoleScope().isEmpty())
+                && (request.getSearchScopes() == null || request.getSearchScopes().isEmpty()
+                        || request.getSearchScopes().contains("web"))
+                && !"evidence_only".equalsIgnoreCase(
+                        java.util.Objects.toString(request.getRagAnswerPolicy(), "").strip())
+                && com.example.lms.util.QueryTypeHeuristics.isAmbiguousOrNamedEntityDefinition(query)
+                && !ChatAttachmentQuestionDetector.looksLikeAttachmentQuestion(query)
+                && !com.example.lms.search.SearchQueryConstraints.hasConstraints(query)
+                && !SensitiveTopicDetector.isSensitiveText(query)
+                && !ChatWorkflow.isHighRiskQueryText(query)
+                && com.example.lms.service.rag.detector.QueryRiskClassifier.classify(query, null)
+                        != com.example.lms.service.rag.detector.RiskBand.HIGH;
+    }
+
+    private static String scopedEntityOfficialHost(com.example.lms.util.QueryTypeHeuristics.ScopedEntity entity) {
+        // The publisher's Genshin site is already recognized by the official source profile.
+        return entity.scope().equals("원신") || entity.scope().equalsIgnoreCase("Genshin")
+                ? "genshin.hoyoverse.com" : null;
+    }
+
+    static String scopedWebQuery(String request, String rewritten) {
+        if (rewritten == null || rewritten.isBlank()
+                || com.example.lms.util.QueryTypeHeuristics.scopedEntityQuestion(request) != null
+                || com.example.lms.util.QueryTypeHeuristics.explicitSubjectCorrection(request) != null
+                || com.example.lms.util.QueryTypeHeuristics.recommendationEntityQuestion(request) != null) {
+            return request;
+        }
+        List<String> requestedDomains = requestedEvidenceDomains(request);
+        if (requestedDomains.isEmpty()) {
+            return rewritten;
+        }
+        List<String> rewrittenDomains = requestedEvidenceDomains(rewritten);
+        if (rewrittenDomains.size() != requestedDomains.size()
+                || !rewrittenDomains.containsAll(requestedDomains)
+                || !com.example.lms.search.SearchQueryConstraints.preserves(request, rewritten)) {
+            return request;
+        }
+        return rewritten;
     }
 
     static SearchMode effectiveSearchMode(String query, SearchMode requested) {
@@ -410,20 +627,46 @@ public class ChatApiController {
         if (snippets == null || snippets.isEmpty()) {
             return snippets == null ? List.of() : snippets;
         }
-        List<String> domains = requestedEvidenceDomains(query);
+        var javaSource = com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(query);
+        if (javaSource != null) {
+            List<String> matching = snippets.stream().filter(snippet -> javaSource.matches(snippetSourceUrl(snippet))).toList();
+            TraceStore.put("chat.search.providerQuery.namedOfficialFiltered", true);
+            TraceStore.put("chat.search.providerQuery.namedOfficialFilteredCount", matching.size());
+            return matching;
+        }
+        var recommendation = com.example.lms.util.QueryTypeHeuristics.recommendationEntityQuestion(query);
+        if (recommendation != null) {
+            var subject = recommendation.subject();
+            var matched = snippets.stream().filter(snippet -> subject.isMentionedIn(
+                    com.example.lms.util.HtmlTextUtil.stripAndCollapse(snippet))).toList();
+            TraceStore.put("chat.search.light.subjectMatches", matched.size());
+            return matched;
+        }
+        var entity = com.example.lms.util.QueryTypeHeuristics.scopedEntityQuestion(query);
+        String officialHost = entity == null ? null : scopedEntityOfficialHost(entity);
+        if (entity != null) {
+            snippets = snippets.stream()
+                    .filter(snippet -> entity.isMentionedIn(com.example.lms.util.HtmlTextUtil.stripAndCollapse(snippet)))
+                    .toList();
+        } else {
+            snippets = filterBareIdentityBoundarySnippets(query, snippets);
+        }
+        List<String> domains = officialHost == null ? requestedEvidenceDomains(query) : List.of(officialHost);
         if (domains.isEmpty()) {
             return snippets;
         }
+        boolean strict = strictNamedOfficialEvidenceProbe(query);
+        String pepPath = strict ? requestedOfficialPepPath(query) : null;
         List<String> matching = new ArrayList<>();
         List<String> remainder = new ArrayList<>();
         for (String snippet : snippets) {
-            if (snippetSourceUrlMatchesAnyDomain(snippet, domains)) {
+            if (snippetSourceUrlMatchesAnyDomain(snippet, domains, pepPath)) {
                 matching.add(snippet);
             } else {
                 remainder.add(snippet);
             }
         }
-        if (strictNamedOfficialEvidenceProbe(query)) {
+        if (strict) {
             TraceStore.put("chat.search.providerQuery.namedOfficialFiltered", true);
             TraceStore.put("chat.search.providerQuery.namedOfficialFilteredCount", matching.size());
             return matching;
@@ -452,12 +695,18 @@ public class ChatApiController {
             return current;
         }
 
+        String pepPath = requestedOfficialPepPath(query);
+        if (pepPath != null && domains.size() == 2
+                && domains.stream().noneMatch(domain -> snippetListContainsDomain(current, domain, pepPath))) {
+            // Let the ordinary fallback obtain the first source before rescuing a missing one.
+            return current;
+        }
         List<String> merged = new ArrayList<>(current);
         int attempts = 0;
         int added = 0;
         int failures = 0;
         for (String domain : domains) {
-            if (snippetListContainsDomain(merged, domain)) {
+            if (snippetListContainsDomain(merged, domain, pepPath)) {
                 continue;
             }
             attempts++;
@@ -467,7 +716,7 @@ public class ChatApiController {
                     continue;
                 }
                 for (String snippet : rescueSnippets) {
-                    if (snippetSourceUrlMatchesDomain(snippet, domain) && !merged.contains(snippet)) {
+                    if (snippetMatchesRequestedSource(snippet, domain, pepPath) && !merged.contains(snippet)) {
                         merged.add(snippet);
                         added++;
                     }
@@ -489,7 +738,12 @@ public class ChatApiController {
     private static String namedOfficialRescueQueryForDomain(String query, String domain) {
         String focused = query == null ? "" : query.trim();
         String normalizedDomain = domain == null ? "" : domain.toLowerCase(java.util.Locale.ROOT);
-        if (normalizedDomain.contains("supabase.com")) {
+        if ("peps.python.org".equals(normalizedDomain)) {
+            var pep = PYTHON_PEP_REFERENCE.matcher(focused);
+            if (pep.find()) {
+                return siteFilterQuery(List.of(domain), "PEP " + pep.group(1));
+            }
+        } else if (normalizedDomain.contains("supabase.com")) {
             focused = removeProviderNoise(focused,
                     "\\bopenai\\b",
                     "responses\\s+api",
@@ -549,17 +803,117 @@ public class ChatApiController {
         if (raw.isBlank() || provider.isBlank() || raw.equals(provider)) {
             return null;
         }
+        var entity = com.example.lms.util.QueryTypeHeuristics.scopedEntityQuestion(raw);
+        if (entity != null && scopedEntityOfficialHost(entity) != null
+                && provider.toLowerCase(java.util.Locale.ROOT).startsWith("site:")
+                && (snippets == null || snippets.isEmpty())) {
+            TraceStore.put("chat.search.providerQuery.siteFilterFallback", true);
+            return entity.searchTerms();
+        }
+        if (snippets != null && !snippets.isEmpty()) {
+            return null;
+        }
+        String bareFallback = bareIdentityFallbackQuery(raw, provider);
+        if (bareFallback != null) {
+            return bareFallback;
+        }
         if (!looksLikeDomainEvidenceSearchIntent(raw)) {
             return null;
         }
         if (!provider.toLowerCase(java.util.Locale.ROOT).startsWith("site:")) {
             return null;
         }
-        if (snippets != null && !snippets.isEmpty()) {
-            return null;
-        }
         TraceStore.put("chat.search.providerQuery.siteFilterFallback", true);
         return raw;
+    }
+
+    private static List<String> filterBareIdentityBoundarySnippets(String query, List<String> snippets) {
+        if (snippets == null || snippets.isEmpty()
+                || !com.example.lms.util.QueryTypeHeuristics.isAmbiguousOrNamedEntityDefinition(query)) {
+            return snippets;
+        }
+        String unqualifiedName = com.example.lms.util.QueryTypeHeuristics.unqualifiedDefinitionName(query);
+        if (unqualifiedName == null) {
+            return snippets;
+        }
+        var bareSubject = new com.example.lms.util.QueryTypeHeuristics.ScopedEntity("", unqualifiedName);
+        List<String> matched = snippets.stream()
+                .filter(snippet -> bareSubject.isMentionedIn(com.example.lms.util.HtmlTextUtil.stripAndCollapse(snippet)))
+                .toList();
+        TraceStore.put("chat.search.providerQuery.identityBoundaryMatches", matched.size());
+        if (matched.isEmpty() && Boolean.TRUE.equals(TraceStore.get("web.codex.searchCallObserved"))) {
+            return snippets;
+        }
+        return matched;
+    }
+
+    private static String bareIdentityFallbackQuery(String raw, String provider) {
+        if (!com.example.lms.util.QueryTypeHeuristics.isAmbiguousOrNamedEntityDefinition(raw)) {
+            return null;
+        }
+        String bareAnchor = com.example.lms.util.QueryTypeHeuristics.unqualifiedDefinitionName(raw);
+        if (bareAnchor == null || !provider.equals(bareAnchor + " 소개") || !canRunBareIdentityFallback(bareAnchor)) {
+            return null;
+        }
+        TraceStore.put("chat.search.providerQuery.identityBareFallback", true);
+        return bareAnchor;
+    }
+
+    private static final java.util.Set<String> TERMINAL_SEARCH_FAILURE_TOKENS = java.util.Set.of(
+            "AUTH_OR_QUOTA_LIMITED", "AUTH_OR_CONFIG", "RATE_LIMIT", "HTTP_429", "RATE_LIMIT_LOCAL",
+            "TIMEOUT_OR_BUDGET", "TIMEOUT", "BUDGET_EXHAUSTED", "CLIENT_CANCELLED", "CANCELLED",
+            "BREAKER_OR_COOLDOWN", "COOLDOWN", "401", "403", "408", "429");
+
+    private static boolean isTerminalSearchFailureToken(Object raw) {
+        if (raw == null) {
+            return false;
+        }
+        String normalized = raw.toString().strip().toUpperCase(java.util.Locale.ROOT);
+        return !normalized.isEmpty() && TERMINAL_SEARCH_FAILURE_TOKENS.contains(normalized);
+    }
+
+    private static boolean canRunBareIdentityFallback(String bareAnchor) {
+        String lightReason = java.util.Objects.toString(TraceStore.get("chat.search.light.reason"), "")
+                .toLowerCase(java.util.Locale.ROOT);
+        if (lightReason.contains("privacy") || lightReason.contains("blocked") || lightReason.contains("timeout")
+                || lightReason.contains("budget") || lightReason.contains("cancel")
+                || lightReason.contains("rate") || lightReason.contains("auth") || lightReason.contains("cooldown")) {
+            return false;
+        }
+        if (isTerminalSearchFailureToken(TraceStore.get("chat.subsystem.legacyWebState"))
+                || isTerminalSearchFailureToken(TraceStore.get("webSearch.failureClass"))) {
+            return false;
+        }
+        boolean sawAttempt = false;
+        boolean sawHealthyZeroOrHit = false;
+        var healthyReasons = java.util.Set.of("NONE", "TRUE_ZERO", "FILTER_ZERO");
+        for (String key : List.of("web.brave.attempt.runs", "web.naver.filter.runs", "web.exa.runs")) {
+            if (!(TraceStore.get(key) instanceof List<?> rows)) continue;
+            for (Object row : rows) {
+                if (!(row instanceof java.util.Map<?, ?> map)) continue;
+                sawAttempt = true;
+                if (isTerminalSearchFailureToken(map.get("failureReason"))
+                        || isTerminalSearchFailureToken(map.get("outcome"))) {
+                    return false;
+                }
+                String outcome = java.util.Objects.toString(map.get("outcome"), "");
+                if (healthyReasons.contains(java.util.Objects.toString(map.get("failureReason"), ""))
+                        || healthyReasons.contains(java.util.Objects.toString(map.get("failureClass"), ""))
+                        || "OK".equalsIgnoreCase(outcome)
+                        || "CACHE_HIT".equalsIgnoreCase(outcome)) {
+                    sawHealthyZeroOrHit = true;
+                }
+            }
+        }
+        if (sawAttempt && !sawHealthyZeroOrHit) {
+            return false;
+        }
+        var timeBudget = com.abandonware.ai.addons.budget.TimeBudgetContext.get();
+        if (timeBudget != null && timeBudget.remainingMillis() < 800L) {
+            return false;
+        }
+        var searchBudget = com.example.lms.service.rag.SelfAskSearchBudget.current();
+        return searchBudget == null || (searchBudget.allowExpansion("evidence-gap") && searchBudget.tryQuery(bareAnchor));
     }
 
     static List<String> acceptDomainEvidenceFallbackSnippets(
@@ -580,7 +934,7 @@ public class ChatApiController {
         }
         List<String> prioritized = prioritizeDomainEvidenceSnippets(query, fallback);
         boolean hasRequestedSource = prioritized.stream()
-                .anyMatch(snippet -> snippetSourceUrlMatchesAnyDomain(snippet, domains));
+                .anyMatch(snippet -> snippetSourceUrlMatchesAnyDomain(snippet, domains, null));
         if (hasRequestedSource) {
             return prioritized;
         }
@@ -589,12 +943,12 @@ public class ChatApiController {
         return current;
     }
 
-    private static boolean snippetListContainsDomain(List<String> snippets, String domain) {
+    private static boolean snippetListContainsDomain(List<String> snippets, String domain, String pepPath) {
         if (snippets == null || snippets.isEmpty()) {
             return false;
         }
         for (String snippet : snippets) {
-            if (snippetSourceUrlMatchesDomain(snippet, domain)) {
+            if (snippetMatchesRequestedSource(snippet, domain, pepPath)) {
                 return true;
             }
         }
@@ -626,6 +980,453 @@ public class ChatApiController {
                 .prefetchQueryFingerprint12(requestedProviderQuery);
         if (fingerprint != null) {
             TraceStore.put("chatApi.web.prefetch.queryFingerprint12", fingerprint);
+        }
+    }
+
+    // ===== Multi-turn prefetch anchor =====
+    // A follow-up question that carries no topic of its own must not drive the
+    // pre-LLM web prefetch with its raw text: the bare follow-up yields
+    // unrelated snippets and the supplier identity check then reuses them
+    // verbatim, corrupting the turn context. Resolve the most recent session
+    // topic once per turn so the prefetch query and the lazy supplier share
+    // the same anchored identity. The carry semantics mirror
+    // ChatWorkflow.resolveCarriedSessionSubject (KB entity -> resolver
+    // heuristic -> first-token guess) with Korean particle stripping, kept
+    // controller-local because the identity check runs before the workflow's
+    // own carry is applied.
+    private static final int PREFETCH_ANCHOR_HISTORY_TURNS = 12;
+    private static final int PREFETCH_ANCHOR_MAX_LENGTH = 40;
+    private static final java.util.regex.Pattern PREFETCH_ANCHOR_QUOTED_PATTERN =
+            java.util.regex.Pattern.compile("[\"\u201c\u201d'\u2019`](.+?)[\"\u201c\u201d'\u2019`]");
+    private static final java.util.regex.Pattern PREFETCH_ANCHOR_COMPOUND_PATTERN =
+            java.util.regex.Pattern.compile(
+                    "(?i)\\b([a-z]{1,4}\\d+[a-z]*|\\d+[a-z]{1,4}|[\uac00-\ud7a3A-Za-z]{2,20}\ud559\uc6d0|\uc544\uce74\ub370\ubbf8|Academy)(?=\\b|[\uc740\ub294]\\b)");
+    private static final java.util.regex.Pattern PREFETCH_ANCHOR_ACRONYM_PATTERN =
+            java.util.regex.Pattern.compile("\\b[A-Z]{2,5}\\b");
+    private static final java.util.regex.Pattern PREFETCH_ANCHOR_TOKEN_KEEP_PATTERN =
+            java.util.regex.Pattern.compile("[^\\p{IsHangul}A-Za-z0-9\u00b7]");
+    private static final java.util.regex.Pattern PREFETCH_OWN_SCOPE_PATTERN =
+            java.util.regex.Pattern.compile("^([\\p{L}\\p{N}\u00b7]{2,30}?)(?:\uc5d0\uc11c|\uc5d0)\\s");
+    private static final java.util.regex.Pattern PREFETCH_SCOPE_REFERENT_PATTERN =
+            java.util.regex.Pattern.compile(
+                    "(?:(?:\uc774|\uc6b0\ub9ac|\uc9c0\ub09c|\uc774\uc804|\uc55e\uc120|\ud604\uc7ac)?"
+                            + "(?:\ub300\ud654|\ucc44\ud305|\ubb38\uc7a5|\ubcf8\ubb38|\ubb38\uc11c|\ucca8\ubd80)(?:\ub0b4\uc6a9)?"
+                            + "|\uc5ec\uae30|\uac70\uae30|\uc704|\uc544\ub798|\uc774\uacf3)");
+    private static final java.util.regex.Pattern KOREAN_PARTICLE_SUFFIX_PATTERN =
+            java.util.regex.Pattern.compile(
+                    "(?:\uc5d0\uc11c|\uc5d0\uac8c|\ud55c\ud14c|\uaed8\uc11c|\uc73c\ub85c\uc11c|\uc73c\ub85c\uc368|\uc774\ub791|\ud558\uace0|\ucc98\ub7fc|\ubcf4\ub2e4|\ubd80\ud130|\uae4c\uc9c0|\uc870\ucc28|\ub9c8\uc800|\ubc16\uc5d0|\ub300\ub85c|\ub9c8\ub0e5"
+                            + "|\uc740|\ub294|\uc774|\uac00|\uc744|\ub97c|\uc758|\uc5d0|\uaed8|\ub3c4|\ub9cc|\uc73c\ub85c|\ub85c|\uc640|\uacfc|\ub791)$");
+    private static final java.util.Set<String> PREFETCH_ANCHOR_STOP_TOKENS = java.util.Set.of(
+            "\uadf8\ub7f0\ub370", "\uadf8\ub7fc", "\uadf8\ub798\uc11c", "\uadf8\ub7ec\ub2c8\uae4c", "\uadf8\ub798\ub3c4", "\uadfc\ub370", "\ud639\uc2dc", "\uc544\ub2c8",
+            "\uc751", "\ub124", "\uc544", "\uc5b4", "\uc74c", "\uc800\uae30", "\uc5ec\ubcf4\uc138\uc694", "\uadf8\uac70", "\uc774\uac70", "\uc800\uac70",
+            "\uadf8\uac8c", "\uc774\uac8c", "\uc800\uac8c", "\uadf8\uac83", "\uc774\uac83", "\uc800\uac83", "\uadf8\ub9ac\uace0", "\ub610", "\ucd94\uac00\ub85c",
+            "\ubc29\uae08", "\uc544\uae4c", "\uc774\uc804", "\uc9c1\uc804", "\uc704\uc758", "\uc55e\uc758", "\uc544\ub798\uc758", "\ub0b4", "\ub098", "\ub0b4\uac00",
+            "\ub098\ub3c4", "\uc6b0\ub9ac", "\ub108", "\ub108\ub3c4", "\uc81c\ubc1c", "\uc88b", "\uc9c4\uc9dc", "\uc815\ub9d0", "\uadf8\ub0e5", "\ub2e4\uc2dc",
+            "\uacc4\uc18d", "\uadf8\ub798", "\ub9de\uc544", "\ubb50", "\ubb54", "\ubb54\uac00", "\ubb50\uc57c", "\ubb50\ub0d0", "\ubb50\uc608\uc694", "\ubb50\uc5d0\uc694",
+            "\ub204\uad6c", "\ub204\uac00", "\ub204\uad6c\ub0d0", "\ub204\uad6c\uc57c", "\ub204\uad6c\uc608\uc694", "\uc5b4\ub5a4", "\uc5b4\ub5bb\uac8c", "\uc5b4\ub514",
+            "\uc5b4\ub514\uc11c", "\uc5b8\uc81c", "\uc65c", "\uc5b4\ub518\uc11c", "\uba87", "\uc5bc\ub9c8", "\uc5bc\ub9c8\ub098", "\uc5b4\ub290", "\ubb34\uc5c7",
+            "\ubb34\uc2a8", "\uc5b4\ub54c", "\uc5b4\ub54c\uc694", "\uc5b4\ub5a4\uac00\uc694", "\uc54c\ub824\uc918", "\uc54c\ub824\uc8fc\uc138\uc694", "\uc54c\ub824\uc918\ub798",
+            "\uc124\uba85\ud574\uc918", "\uc124\uba85", "\ucd94\ucc9c\ud574\uc918", "\ucd94\ucc9c", "\ube44\uad50\ud574\uc918", "\ube44\uad50", "\uc815\ub9ac\ud574\uc918", "\uc815\ub9ac",
+            "\uc694\uc57d\ud574\uc918", "\uc694\uc57d", "\uad81\uae08", "\uad81\uae08\ud574", "\uc788\uc5b4", "\uc788\ub098", "\uc788\ub098\uc694", "\uc788\uc5b4\uc694",
+            "\uc778\uac00\uc694", "\uc608\uc694", "\uc774\uc608\uc694", "\uc774\uc57c", "\uc778\uc9c0", "\uc9c0", "\uac8c", "\uac74\uac00", "\uac70\uc57c",
+            "\uac74\uac00\uc694", "\ud574\uc918", "\ud574\uc8fc\uc138\uc694", "\ud574\uc694", "\ub418\ub098", "\ub418\ub098\uc694", "\ub418\uc694", "\ub3fc\uc694",
+            "\ubcf4\uc5ec\uc918", "\uad00\ub828", "\ub300\ud574", "\ub300\ud574\uc11c", "\uc9c8\ubb38", "\ub2f5\ubcc0", "\ub300\ub2f5", "\uc815\ubcf4", "\ub0b4\uc6a9",
+            "\uacf5\uc2dd", "\ud648\ud398\uc774\uc9c0", "\uc0ac\uc774\ud2b8", "\ud6c4\uae30", "\ub9ac\ubdf0", "\uac00\uaca9", "\ubc29\ubc95", "\ud558\ub294\ubc95");
+    private static final java.util.Set<String> PREFETCH_ANCHOR_STOP_TOKENS_EN = java.util.Set.of(
+            "what", "who", "why", "when", "where", "how", "is", "are", "was", "were", "the", "a", "an", "and",
+            "or", "of", "in", "on", "at", "to", "for", "about", "tell", "me", "please", "can", "could", "would",
+            "should", "do", "does", "did", "my", "your", "that", "this", "these", "those", "it", "its", "ok",
+            "okay", "hi", "hello", "thanks", "thank", "you", "i", "we", "they", "he", "she", "them", "us",
+            "some", "any", "more", "again", "also", "just", "now", "then", "so", "very", "really");
+
+    /**
+     * 현재 발화가 자체 주제 없이는 모호한 비앵커 후속 질문인지 판정한다.
+     * 명시적 스코프/엔티티/인용/약어 주제가 있는 독립 질문은 false를 반환해
+     * 새 주제 질문의 프리페치를 그대로 둔다.
+     */
+    static boolean isNonAnchoredFollowUpQuery(
+            String query,
+            com.example.lms.service.subject.SubjectResolver subjectResolver) {
+        if (query == null || query.isBlank()) {
+            return false;
+        }
+        String q = query.strip();
+        if (FollowUpTopicCarryoverHelper.isPureElaboration(q)) {
+            return true;
+        }
+        if (FollowUpTopicCarryoverHelper.hasExplicitTopicShift(q, null)) {
+            return false;
+        }
+        if (com.example.lms.util.QueryTypeHeuristics.scopedEntityQuestion(q) != null
+                || com.example.lms.util.QueryTypeHeuristics.explicitSubjectCorrection(q) != null
+                || com.example.lms.util.QueryTypeHeuristics.recommendationEntityQuestion(q) != null) {
+            return false;
+        }
+        java.util.regex.Matcher ownScope = PREFETCH_OWN_SCOPE_PATTERN.matcher(q);
+        if (ownScope.find()
+                && !PREFETCH_SCOPE_REFERENT_PATTERN.matcher(ownScope.group(1)).matches()) {
+            return false;
+        }
+        if (PREFETCH_ANCHOR_QUOTED_PATTERN.matcher(q).find()
+                || PREFETCH_ANCHOR_ACRONYM_PATTERN.matcher(q).find()
+                || PREFETCH_ANCHOR_COMPOUND_PATTERN.matcher(q).find()) {
+            return false;
+        }
+        if (subjectResolver != null) {
+            try {
+                java.util.List<String> entities = subjectResolver.resolveMultipleEntities(q);
+                if (entities != null && !entities.isEmpty()) {
+                    return false;
+                }
+            } catch (Exception ignore) {
+                logSuppressed("prefetchAnchor.ownEntity");
+            }
+        }
+        return true;
+    }
+
+    /**
+     * 최근 대화 이력에서 현재 후속 질문에 붙일 직전 주제를 결정한다. user 발화만
+     * 최신->과거 순으로 스캔하고 현재 발화 에코와 meta/sentinel 라인은 건너뛴다.
+     * 추출 불가면 null.
+     */
+    static String resolvePrefetchAnchorSubject(
+            java.util.List<ChatHistoryService.RecentHistoryTurn> historyWindow,
+            String currentQuery,
+            com.example.lms.service.subject.SubjectResolver subjectResolver,
+            boolean relationFollowUp) {
+        if (historyWindow == null || historyWindow.isEmpty()
+                || currentQuery == null || currentQuery.isBlank()
+                || FollowUpTopicCarryoverHelper.startsNewTopic(currentQuery)) {
+            return null;
+        }
+        for (int index = historyWindow.size() - 1; index >= 0; index--) {
+            var turn = historyWindow.get(index);
+            if (turn != null && "user".equalsIgnoreCase(turn.role())
+                    && FollowUpTopicCarryoverHelper.startsNewTopic(turn.content())) {
+                historyWindow = historyWindow.subList(index, historyWindow.size());
+                break;
+            }
+        }
+        String current = normalizePrefetchHistoryCompare(currentQuery);
+        var currentRecommendation = com.example.lms.util.QueryTypeHeuristics.recommendationEntityQuestion(currentQuery);
+        boolean inheritScope = !relationFollowUp && currentRecommendation != null
+                && currentRecommendation.subject().scope().isBlank();
+        if (!relationFollowUp) {
+            var userLines = historyWindow.stream()
+                    .skip(Math.max(0, historyWindow.size() - FollowUpTopicCarryoverHelper.SUBJECT_HISTORY_MESSAGE_LIMIT))
+                    .filter(java.util.Objects::nonNull)
+                    .filter(turn -> turn.role() == null || "user".equalsIgnoreCase(turn.role().trim()))
+                    .map(turn -> "User: " + java.util.Objects.toString(turn.content(), "")).toList();
+            if (FollowUpTopicCarryoverHelper.isSessionAliasReference(currentQuery)) {
+                return FollowUpTopicCarryoverHelper.resolveSessionAlias(userLines, currentQuery);
+            }
+            if (!inheritScope) {
+                String correction = FollowUpTopicCarryoverHelper.recentUserCorrection(userLines, currentQuery);
+                if (correction != null) return correction;
+            }
+        }
+        for (int i = historyWindow.size() - 1; i >= 0; i--) {
+            ChatHistoryService.RecentHistoryTurn turn = historyWindow.get(i);
+            if (turn == null) {
+                continue;
+            }
+            String role = turn.role() == null ? "user" : turn.role().trim();
+            if (!"user".equalsIgnoreCase(role)) {
+                continue;
+            }
+            String content = turn.content() == null ? "" : turn.content().strip();
+            if (content.isBlank() || isPrefetchAnchorSentinel(content)
+                    || isPrefetchAnchorRecallTurn(content)
+                    || FollowUpTopicCarryoverHelper.isPureElaboration(content)) {
+                continue;
+            }
+            if (!current.isBlank() && normalizePrefetchHistoryCompare(content).equals(current)) {
+                continue;
+            }
+            if (inheritScope) {
+                // Carry a domain only from the preceding substantive user turn with the same named subject.
+                var prior = com.example.lms.util.QueryTypeHeuristics.recommendationEntityQuestion(content);
+                var priorSubject = prior == null
+                        ? com.example.lms.util.QueryTypeHeuristics.scopedEntityQuestion(content) : prior.subject();
+                return priorSubject != null && !priorSubject.scope().isBlank()
+                        && priorSubject.name().equalsIgnoreCase(currentRecommendation.subject().name())
+                        ? priorSubject.scope() : null;
+            }
+            if (relationFollowUp) {
+                if (isAnchoredRelationFollowUp(content) || BARE_COMPARISON_FOLLOW_UP.matcher(content).matches()) {
+                    continue;
+                }
+                if (FollowUpTopicCarryoverHelper.hasExplicitTopicShift(content, null)) return null;
+                var scoped = com.example.lms.util.QueryTypeHeuristics.scopedEntityQuestion(content);
+                return scoped == null ? null : scoped.searchTerms();
+            }
+            String subject = extractPrefetchAnchorSubject(content, current, subjectResolver);
+            if (subject != null && !subject.isBlank()) {
+                String bareDefSubject = com.example.lms.util.QueryTypeHeuristics.unqualifiedDefinitionName(currentQuery);
+                if (!relationFollowUp && !inheritScope
+                        && bareDefSubject != null
+                        && !FollowUpTopicCarryoverHelper.isNonTopicToken(bareDefSubject)
+                        && FollowUpTopicCarryoverHelper.hasExplicitTopicShift(currentQuery, subject)) {
+                    return null;
+                }
+                return subject;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 이력 발화 한 줄에서 주제 토큰 하나를 뽑는다. scoped 질문은 scope+name
+     * 검색어를, KB 엔티티/인용/합성어/약어를 우선하고, 없으면 조사를 제거한 첫
+     * 유효 토큰을 쓴다.
+     */
+    private static String extractPrefetchAnchorSubject(
+            String content,
+            String normalizedFollowUp,
+            com.example.lms.service.subject.SubjectResolver subjectResolver) {
+        if (content == null || content.isBlank()) {
+            return null;
+        }
+        String text = content.strip();
+        var correction = com.example.lms.util.QueryTypeHeuristics.explicitSubjectCorrection(text);
+        if (correction != null) return correction.subject();
+        var recommendation = com.example.lms.util.QueryTypeHeuristics.recommendationEntityQuestion(text);
+        if (recommendation != null) return recommendation.subject().searchTerms();
+        var scoped = com.example.lms.util.QueryTypeHeuristics.scopedEntityQuestion(text);
+        if (scoped != null) {
+            boolean nameAlreadyPresent = scoped.isMentionedIn(normalizedFollowUp);
+            return nameAlreadyPresent ? scoped.scope() : scoped.searchTerms();
+        }
+        String subject = null;
+        if (subjectResolver != null) {
+            try {
+                java.util.List<String> entities = subjectResolver.resolveMultipleEntities(text);
+                if (entities != null && !entities.isEmpty()
+                        && entities.get(0) != null && !entities.get(0).isBlank()) {
+                    subject = entities.get(0).trim();
+                }
+            } catch (Exception ignore) {
+                logSuppressed("prefetchAnchor.entityScan");
+            }
+            if (subject == null) {
+                try {
+                    var hit = subjectResolver.resolve(text, null);
+                    if (hit.isPresent() && !hit.get().isBlank()) {
+                        subject = hit.get().trim();
+                    }
+                } catch (Exception ignore) {
+                    logSuppressed("prefetchAnchor.resolve");
+                }
+            }
+        }
+        if (subject == null) {
+            subject = lightweightPrefetchSubjectGuess(text);
+        }
+        return subject == null ? null : stripKoreanParticleSuffix(subject);
+    }
+
+    /**
+     * 경량 주제 추정: 인용 -> 합성어 -> 약어 -> 첫 유효 토큰(조사 제거 + 잡음
+     * 토큰 필터) 순으로 결정론적으로 하나를 고른다.
+     */
+    static String lightweightPrefetchSubjectGuess(String content) {
+        if (content == null || content.isBlank()) {
+            return null;
+        }
+        java.util.regex.Matcher quoted = PREFETCH_ANCHOR_QUOTED_PATTERN.matcher(content);
+        if (quoted.find()) {
+            String inside = quoted.group(1) == null ? "" : quoted.group(1).trim();
+            if (!inside.isBlank()) {
+                return inside;
+            }
+        }
+        java.util.regex.Matcher compound = PREFETCH_ANCHOR_COMPOUND_PATTERN.matcher(content);
+        if (compound.find()) {
+            String token = compound.group(0) == null ? "" : compound.group(0).trim();
+            if (!token.isBlank()) {
+                return token;
+            }
+        }
+        java.util.regex.Matcher acronym = PREFETCH_ANCHOR_ACRONYM_PATTERN.matcher(content);
+        if (acronym.find()) {
+            String token = acronym.group(0) == null ? "" : acronym.group(0).trim();
+            if (!token.isBlank()) {
+                return token;
+            }
+        }
+        String cleaned = PREFETCH_ANCHOR_TOKEN_KEEP_PATTERN.matcher(content).replaceAll(" ");
+        for (String token : cleaned.split("\\s+")) {
+            String stem = stripKoreanParticleSuffix(token);
+            if (isPrefetchAnchorCandidateToken(stem)) {
+                return stem;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 토큰 끝의 흔한 한국어 조사를 한 번 벗긴다. 벗긴 뒤 어간이 2자 미만이면
+     * 원형을 유지해 시계->시 같은 오분할을 막는다.
+     */
+    static String stripKoreanParticleSuffix(String token) {
+        if (token == null) {
+            return null;
+        }
+        String trimmed = token.strip();
+        if (trimmed.length() < 3) {
+            return trimmed;
+        }
+        java.util.regex.Matcher suffix = KOREAN_PARTICLE_SUFFIX_PATTERN.matcher(trimmed);
+        if (suffix.find()) {
+            String stem = trimmed.substring(0, suffix.start());
+            if (stem.length() >= 2) {
+                return stem;
+            }
+        }
+        return trimmed;
+    }
+
+    static boolean isPrefetchAnchorCandidateToken(String token) {
+        if (token == null) {
+            return false;
+        }
+        String t = token.strip();
+        if (t.length() < 2 || t.length() > PREFETCH_ANCHOR_MAX_LENGTH
+                || !t.matches(".*[\\p{IsHangul}\\p{L}].*") || t.matches("\\d+")) {
+            return false;
+        }
+        if (PREFETCH_ANCHOR_STOP_TOKENS.contains(t)) {
+            return false;
+        }
+        return !PREFETCH_ANCHOR_STOP_TOKENS_EN.contains(t.toLowerCase(java.util.Locale.ROOT));
+    }
+
+    /**
+     * meta/sentinel 발화는 다음 턴 주제로 재추출되지 않게 한다. user 역할 외
+     * 라인은 이미 스캔 대상이 아니지만, 비정상 이력 구현체가 센티넬을 섞어
+     * 돌려줄 경우를 대비한 방어선이다.
+     */
+    static boolean isPrefetchAnchorSentinel(String content) {
+        if (content == null) {
+            return false;
+        }
+        String text = content.strip();
+        if (text.isEmpty()
+                || com.example.lms.service.postprocess.OutputSanitizer.isMissingBodyNotice(text)) {
+            return true;
+        }
+        return text.startsWith(MODEL_META_PREFIX)
+                || text.startsWith("[MODEL] ")
+                || text.startsWith("\u2394TRACE\u2394")
+                || text.startsWith("\u2394TRACE64\u2394")
+                || text.startsWith("?TRACE?")
+                || text.startsWith("?TRACESNAP?")
+                || text.startsWith("\u2394USUM\u2394")
+                || text.startsWith("\u2394RSUM\u2394");
+    }
+
+    /**
+     * 회상/재확인 발화("방금 뭐라고 했지?", "what did I say")는 주제 후보가
+     * 아니다. 지시 표지와 회상 동작 표지가 함께 있을 때만 건너뛰어 단순
+     * "이전 버전" 같은 정상 발화는 유지한다.
+     */
+    static boolean isPrefetchAnchorRecallTurn(String content) {
+        String t = content == null ? "" : content.toLowerCase(java.util.Locale.ROOT);
+        if (t.isBlank()) {
+            return false;
+        }
+        boolean subjectMarker = t.contains("\ubc29\uae08") || t.contains("\uc544\uae4c")
+                || t.contains("\uc9c1\uc804") || t.contains("\uc774\uc804")
+                || t.contains("\uc9c0\ub09c \ud134") || t.contains("\uc55e\uc11c")
+                || t.contains("previous") || t.contains("last message")
+                || t.contains("what did i");
+        if (!subjectMarker) {
+            return false;
+        }
+        return t.contains("\ub0b4\uac00") || t.contains("\ubcf4\ub0b8") || t.contains("\ub9d0")
+                || t.contains("\uc9c8\ubb38") || t.contains("\uae30\uc5b5") || t.contains("\ubb50")
+                || t.contains("what") || t.contains("said") || t.contains("mention");
+    }
+
+    private static String normalizePrefetchHistoryCompare(String text) {
+        if (text == null) {
+            return "";
+        }
+        return text.trim().replaceAll("\\s+", " ").toLowerCase(java.util.Locale.ROOT);
+    }
+
+    /**
+     * 직전 주제를 현재 follow-up 질문 앞에 붙인 앵커 검색어를 만든다. 앵커가
+     * 없거나 이미 질문 안에 있으면 원문을 그대로 반환한다.
+     */
+    static String anchoredPrefetchQuery(String message, String anchorSubject) {
+        if (message == null || message.isBlank()
+                || anchorSubject == null || anchorSubject.isBlank()) {
+            return message;
+        }
+        String anchor = anchorSubject.strip();
+        var recommendation = com.example.lms.util.QueryTypeHeuristics.recommendationEntityQuestion(message);
+        if (recommendation != null && recommendation.subject().scope().isBlank()) {
+            return new com.example.lms.util.QueryTypeHeuristics.RecommendationQuestion(
+                    new com.example.lms.util.QueryTypeHeuristics.ScopedEntity(anchor, recommendation.subject().name()),
+                    recommendation.facet()).searchTerms();
+        }
+        if (FollowUpTopicCarryoverHelper.isSessionAliasReference(message)) {
+            return FollowUpTopicCarryoverHelper.sessionAliasSearchQuery(message, anchor);
+        }
+        if (anchor.isEmpty() || message.contains(anchor)) {
+            return message;
+        }
+        return anchor + " " + message.strip();
+    }
+
+    /**
+     * 지연 web supplier 의 요청 쿼리를 결정한다. 워크플로가 넘긴 rewrite 가
+     * 여전히 비앵커 원문이면, 이미 앵커가 붙은 프리페치와 동일한 identity 를
+     * 가지도록 앵커 쿼리로 되돌린다. 워크플로가 만든 다른 rewrite 는 그대로 둔다.
+     */
+    static String effectiveSupplierRequestedQuery(
+            String requestMessage,
+            String rewrittenQuery,
+            String anchorSubject,
+            String anchoredMessage) {
+        String requested = scopedWebQuery(requestMessage, rewrittenQuery);
+        if (anchorSubject != null && !anchorSubject.isBlank()
+                && anchoredMessage != null && !anchoredMessage.isBlank()
+                && java.util.Objects.equals(requested, requestMessage)) {
+            return anchoredMessage;
+        }
+        return requested;
+    }
+
+    /**
+     * 컨트롤러 프리페치 앵커 해석기: 비앵커 후속 질문이면 세션 이력에서 직전
+     * 주제를 꺼내고, 아니면 null. 실패는 전부 fail-soft.
+     */
+    String resolveTurnPrefetchAnchorSubject(ChatSession session, String message, boolean relationRecoveryAllowed) {
+        try {
+            if (session == null || session.getId() == null || message == null || message.isBlank()
+                    || FollowUpTopicCarryoverHelper.startsNewTopic(message)) {
+                return null;
+            }
+            boolean relationFollowUp = relationRecoveryAllowed && isAnchoredRelationFollowUp(message);
+            var recommendation = com.example.lms.util.QueryTypeHeuristics.recommendationEntityQuestion(message);
+            boolean needsRecommendationScope = recommendation != null && recommendation.subject().scope().isBlank();
+            if (!relationFollowUp && !FollowUpTopicCarryoverHelper.isSessionAliasReference(message)
+                    && !needsRecommendationScope && !isNonAnchoredFollowUpQuery(message, subjectResolver)) {
+                return null;
+            }
+            var window = historyService == null
+                    ? java.util.Optional.<java.util.List<ChatHistoryService.RecentHistoryTurn>>empty()
+                    : historyService.getRecentHistoryWindow(session.getId(), PREFETCH_ANCHOR_HISTORY_TURNS);
+            return resolvePrefetchAnchorSubject(
+                    window == null ? java.util.List.of() : window.orElseGet(java.util.List::of),
+                    message,
+                    subjectResolver, relationFollowUp);
+        } catch (Exception ignore) {
+            logSuppressed("prefetchAnchor.turn");
+            return null;
         }
     }
 
@@ -843,7 +1644,23 @@ public class ChatApiController {
         if (q.contains("supabase")) {
             addDomain(domains, "supabase.com");
         }
+        if (namesPythonReleaseAndPep(q)) {
+            addDomain(domains, "www.python.org");
+            addDomain(domains, "peps.python.org");
+        }
         return domains;
+    }
+
+    private static boolean namesPythonReleaseAndPep(String query) {
+        return PYTHON_RELEASE_SOURCE.matcher(query).find()
+                && PYTHON_PEP_REFERENCE.matcher(query).find();
+    }
+
+    private static String requestedOfficialPepPath(String query) {
+        var pep = PYTHON_PEP_REFERENCE.matcher(query);
+        return PYTHON_RELEASE_SOURCE.matcher(query).find() && pep.find()
+                ? String.format(java.util.Locale.ROOT, "/pep-%04d", Integer.parseInt(pep.group(1)))
+                : null;
     }
 
     private static boolean strictNamedOfficialEvidenceProbe(String query) {
@@ -855,6 +1672,7 @@ public class ChatApiController {
                 || q.contains("official/external")
                 || q.contains("official evidence")
                 || q.contains("official sources")
+                || namesPythonReleaseAndPep(q)
                 || looksLikeNamedOfficialFreshnessProbe(q)
                 || looksLikeNamedOfficialSourceDomainProbe(q));
     }
@@ -866,16 +1684,23 @@ public class ChatApiController {
      */
     static int maxWebSearchCallsPerPhase(String query) {
         String raw = query == null ? "" : query.trim();
-        int rescueDomains = strictNamedOfficialEvidenceProbe(raw)
-                && namedOfficialEvidenceDomains(raw).size() >= 2
-                ? namedOfficialEvidenceDomains(raw).size()
-                : 0;
+        var entity = com.example.lms.util.QueryTypeHeuristics.scopedEntityQuestion(raw);
+        if (entity != null && scopedEntityOfficialHost(entity) != null) {
+            return 2;
+        }
+        List<String> namedDomains = namedOfficialEvidenceDomains(raw);
+        int rescueDomains = strictNamedOfficialEvidenceProbe(raw) && namedDomains.size() >= 2
+                ? namedDomains.size() : 0;
+        if (rescueDomains == 2 && namesPythonReleaseAndPep(raw)) {
+            // Initial search, optional empty-result fallback, and at most one rescue.
+            return 3;
+        }
         String lower = raw.toLowerCase(java.util.Locale.ROOT);
         boolean generatedSiteFilter = !raw.isBlank()
                 && looksLikeDomainEvidenceSearchIntent(raw)
                 && !lower.contains("site:")
                 && (!explicitEvidenceDomains(lower).isEmpty()
-                    || !namedOfficialEvidenceDomains(raw).isEmpty());
+                    || !namedDomains.isEmpty());
         return 1 + (2 * rescueDomains) + (generatedSiteFilter ? 1 : 0);
     }
 
@@ -965,12 +1790,43 @@ public class ChatApiController {
         return !sawUrl && snippetMatchesDomain(snippet, normalizedDomain);
     }
 
-    private static boolean snippetSourceUrlMatchesAnyDomain(String snippet, List<String> domains) {
+    private static String snippetSourceUrl(String snippet) {
+        if (snippet == null || snippet.isBlank()) return null;
+        String text = snippet.stripLeading();
+        int tagEnd = text.indexOf(']');
+        if (tagEnd >= 0 && (text.startsWith("[WEB:") || text.startsWith("[WS:") || text.startsWith("[web:"))) {
+            text = text.substring(tagEnd + 1).stripLeading();
+        }
+        return text.startsWith("- <a href=\"")
+                ? com.example.lms.util.HtmlTextUtil.extractFirstHref(text)
+                : com.example.lms.util.HtmlTextUtil.extractSearchSourceUrl(text);
+    }
+
+    private static boolean snippetMatchesRequestedSource(String snippet, String domain, String pepPath) {
+        if (pepPath == null || !"peps.python.org".equals(domain)) {
+            return snippetSourceUrlMatchesDomain(snippet, domain);
+        }
+        String source = snippetSourceUrl(snippet);
+        if (source == null) {
+            return false;
+        }
+        try {
+            java.net.URI uri = java.net.URI.create(source);
+            String path = uri.getRawPath();
+            return "https".equalsIgnoreCase(uri.getScheme()) && domain.equalsIgnoreCase(uri.getHost())
+                    && uri.getRawUserInfo() == null && (uri.getPort() == -1 || uri.getPort() == 443)
+                    && (pepPath.equals(path) || (pepPath + "/").equals(path));
+        } catch (IllegalArgumentException invalidSource) {
+            return false;
+        }
+    }
+
+    private static boolean snippetSourceUrlMatchesAnyDomain(String snippet, List<String> domains, String pepPath) {
         if (domains == null || domains.isEmpty()) {
             return false;
         }
         for (String domain : domains) {
-            if (snippetSourceUrlMatchesDomain(snippet, domain)) {
+            if (snippetMatchesRequestedSource(snippet, domain, pepPath)) {
                 return true;
             }
         }
@@ -1029,11 +1885,17 @@ public class ChatApiController {
     @Autowired(required = false)
     private com.example.lms.debug.ai.DebugAiMetricsService debugAiMetricsService;
 
+    private static final SearchDecisionService DEFAULT_SEARCH_DECISION_SERVICE = new SearchDecisionService();
+
     @Autowired(required = false)
     private SearchDecisionService searchDecisionService;
 
     @Autowired(required = false)
     private JevDecisionAdvisor jevDecisionAdvisor;
+
+
+    @Autowired
+    private org.springframework.core.env.Environment searchEnvironment;
 
     @Autowired(required = false)
     private com.example.lms.service.MemoryReinforcementService memoryReinforcementService;
@@ -1053,6 +1915,12 @@ public class ChatApiController {
 
     @Autowired(required = false)
     private com.example.lms.orchestration.control.RagControlPresentationBoundary ragControlPresentationBoundary;
+
+    // Lightweight subject resolver for multi-turn prefetch anchoring. Optional so
+    // minimal builds/tests keep working without the KB-backed component; the
+    // detector then falls back to the deterministic token guess.
+    @Autowired(required = false)
+    private com.example.lms.service.subject.SubjectResolver subjectResolver;
 
     @Autowired(required = false)
     private PublicRequestBudgetGuard publicRequestBudgetGuard = new PublicRequestBudgetGuard();
@@ -1185,7 +2053,7 @@ public class ChatApiController {
      */
     @PostMapping("/cancel")
     public ResponseEntity<Map<String, Object>> cancel(
-                                       @RequestParam(required = false) Long sessionId,
+                                       @RequestParam(name = "sessionId", required = false) Long sessionId,
                                        @RequestBody(required = false) Map<String, Object> body,
                                        @RequestHeader(name = "X-Chat-Run-Token", required = false) String runToken,
                                        Authentication authentication) {
@@ -1234,7 +2102,7 @@ public class ChatApiController {
 
     @PostMapping("/ack")
     public ResponseEntity<Map<String, Object>> acknowledgeRun(
-            @RequestParam(required = false) Long sessionId,
+            @RequestParam(name = "sessionId", required = false) Long sessionId,
             @RequestBody(required = false) Map<String, Object> body,
             @RequestHeader(name = "X-Chat-Run-Token", required = false) String runToken,
             Authentication authentication) {
@@ -1291,7 +2159,7 @@ public class ChatApiController {
      * @return a JSON map containing running/modelUsed/lastAssistant/traceHtml
      */
     @GetMapping("/state")
-    public ResponseEntity<java.util.Map<String, Object>> state(@RequestParam Long sessionId,
+    public ResponseEntity<java.util.Map<String, Object>> state(@RequestParam(name = "sessionId") Long sessionId,
             @RequestParam(name = "debug", defaultValue = "false") boolean debug,
             @RequestHeader(name = "X-Chat-Run-Token", required = false) String runToken,
             Authentication authentication) {
@@ -1344,9 +2212,19 @@ public class ChatApiController {
                 .map(view -> view.current() && view.outcome() != null && view.outcome().persisted())
                 .orElse(false);
         boolean noExactRunRequested = runToken == null || runToken.isBlank();
+        var answerReceipt = exactRunCanRestorePersistedAnswer
+                ? exactRun.get().answerReceipt() : null;
         var last = (session == null || (!noExactRunRequested && !exactRunCanRestorePersistedAnswer))
                 ? null
-                : historyService.getLastAssistantMessage(sessionId).orElse(null);
+                : answerReceipt == null ? historyService.getLastAssistantMessage(sessionId).orElse(null)
+                    : persistedAnswerText(session, answerReceipt.messageId());
+        if (answerReceipt != null && last == null) {
+            try {
+                last = persistedAnswerText(historyService.getSessionWithMessages(sessionId), answerReceipt.messageId());
+            } catch (Exception ignore) {
+                logSuppressed("state.persistedAnswerLookup");
+            }
+        }
         // Extract model and trace metadata from the session history
         String modelUsed = null;
         String traceHtml = null;
@@ -1384,6 +2262,10 @@ public class ChatApiController {
         out.put("running", running);
         out.put("modelUsed", modelUsed);
         out.put("lastAssistant", last);
+        if (answerReceipt != null && last != null) {
+            out.put("assistantMessageId", answerReceipt.messageId());
+            if (!answerReceipt.planStages().isEmpty()) out.put("planStages", answerReceipt.planStages());
+        }
         out.put("traceHtml", exposeTrace
                 ? "traceHtml=" + SafeRedactor.diagnosticText("traceHtml", traceHtml, 12000)
                 : null);
@@ -1396,6 +2278,14 @@ public class ChatApiController {
         if (recoveredToken != null) out.put("runToken", recoveredToken);
         putRunOutcome(out, outcome);
         return ResponseEntity.ok(out);
+    }
+
+    private static String persistedAnswerText(ChatSession session, Long messageId) {
+        if (session == null || session.getMessages() == null || messageId == null) return null;
+        return session.getMessages().stream()
+                .filter(message -> messageId.equals(message.getId()) && "assistant".equals(message.getRole()))
+                .map(com.example.lms.domain.ChatMessage::getContent)
+                .filter(java.util.Objects::nonNull).findFirst().orElse(null);
     }
 
     private static String requestReceiptKeyHash(HttpServletRequest request) {
@@ -1469,6 +2359,24 @@ public class ChatApiController {
     }
 
     // === sync chat (blocking) ===
+    static String resolveCodexWebSearchControl(HttpServletRequest request) {
+        String header = request.getHeader("X-Awx-Codex-Web-Search");
+        return switch (header == null ? "" : header.strip().toLowerCase(Locale.ROOT)) {
+            case "live", "1", "true" -> "live";
+            case "indexed" -> "indexed";
+            case "off", "0", "false" -> "off";
+            case "only" -> "only";
+            default -> "auto";
+        };
+    }
+
+    static String resolveCodexWebSearchControl(HttpServletRequest request, ChatRequestDto dto) {
+        if (dto != null && (Boolean.FALSE.equals(dto.getUseWebSearch()) || dto.getSearchMode() == SearchMode.OFF)) {
+            return "off";
+        }
+        return resolveCodexWebSearchControl(request);
+    }
+
     @PostMapping("/sync")
     public ResponseEntity<ChatResponseDto> chatSync(@RequestBody @Valid ChatRequestDto dto,
             @AuthenticationPrincipal UserDetails principal,
@@ -1476,15 +2384,21 @@ public class ChatApiController {
         if (dto == null) {
             return ResponseEntity.badRequest().body(new ChatResponseDto("bad_request", null, "bad_request", false));
         }
+        String clientOwnerKey;
         String ownerKey;
-        String username;
+        String admissionUser = (principal != null) ? principal.getUsername() : "anonymousUser";
+        boolean preview = G2BrowserPreviewScope.requested(request, "/api/chat/sync");
+        String username = preview ? "anonymousUser" : admissionUser;
         boolean neverDispatched = false;
         try {
             publicRequestBudgetGuard.validateChat(dto);
-            ownerKey = ownerKeyResolver.ownerKey();
-            captureChatSettings(dto, ownerKey);
-            validateEffectiveBudgetEarly(dto);
-            username = (principal != null) ? principal.getUsername() : "anonymousUser";
+            clientOwnerKey = ownerKeyResolver.ownerKey();
+            ownerKey = preview ? G2BrowserPreviewScope.ownerKey(clientOwnerKey) : clientOwnerKey;
+            if (preview) dto.setUseRag(false);
+            if (com.example.lms.api.even.G2OwnerTokenIngress.verifiedCredentialId(request) == null) {
+                captureChatSettings(dto, ownerKey);
+                validateEffectiveBudgetEarly(dto, !preview);
+            }
             ResponseEntity<ChatResponseDto> denied = ChatSessionAccessGuard.authorize(
                     historyService, dto.getSessionId(), username, ownerKey, log);
             if (denied != null) {
@@ -1502,10 +2416,22 @@ public class ChatApiController {
         final String jamminiMode = resolveJamminiMode(
                 request.getHeader("X-Jammini-Mode"), request.getHeader("X-Brave-Mode"));
         final String guardLevel = request.getHeader("X-Guard-Level");
-        try (PublicChatAdmissionGuard.Lease ignored = requireChatAdmission(username, ownerKey)) {
-            ChatResponseDto body = handleChat(
+        boolean nativeResponse = NativeSyncChatRepresentation.requested(request);
+        final String codexWebSearchControl = resolveCodexWebSearchControl(request, dto);
+        final boolean codexRouteAdmitted = !preview && !nativeResponse
+                && (isPublicChatBrowser(request) || ChatGptOAuthRegistration.isRoute(dto.getModel()));
+        TraceStore.put("web.codex.control", codexWebSearchControl);
+        try (PublicChatAdmissionGuard.Lease ignored = requireChatAdmission(admissionUser, clientOwnerKey)) {
+            ChatResponseDto body = NativeSyncChatRepresentation.grounded(
+                    request, dto, username, ownerKey);
+            if (body == null) body = handleChat(
                     dto, username, null, ownerKey, jamminiMode, guardLevel,
-                    java.util.UUID.randomUUID().toString(), "display");
+                    java.util.UUID.randomUUID().toString(), "display", nativeResponse,
+                    codexWebSearchControl, codexRouteAdmitted);
+            if (nativeResponse && !(body instanceof NativeSyncChatRepresentation.Completion)) {
+                return ResponseEntity.status(HttpStatus.BAD_GATEWAY)
+                        .body(new ChatResponseDto("native_completion_unavailable", null, null, false));
+            }
             ResponseEntity.BodyBuilder ok = ResponseEntity.ok();
             String modelHdr = (body.getModelUsed() != null && !body.getModelUsed().isBlank())
                     ? body.getModelUsed()
@@ -1590,7 +2516,9 @@ public class ChatApiController {
                 requireChatAdmission(username, preResolvedOwnerKey);
 
         if (req.isUseAdaptive()) {
-            return Mono.defer(() -> adaptiveService.translate(req.getMessage(), "ko", "en"))
+            String ownerHash = AttachmentOwnerIdentity.forActor(username, preResolvedOwnerKey).hash();
+            return Mono.defer(() -> adaptiveService.translatePublicChat(
+                            req.getMessage(), "ko", "en", ownerHash, req.getModel()))
                     .map(t -> new ChatResponseDto(t, null, "Adaptive-Translator", false))
                     .map(body -> ResponseEntity.ok()
                             .header("X-Model-Used", "Adaptive-Translator")
@@ -1607,8 +2535,12 @@ public class ChatApiController {
         final String _guardLevel = guardLevel;
         final String _applicationRequestId = firstNonBlank(
                 requestIdHeader, MDC.get("x-request-id"), java.util.UUID.randomUUID().toString());
+        final String codexWebSearchControl = resolveCodexWebSearchControl(request, req);
+        TraceStore.put("web.codex.control", codexWebSearchControl);
+        TraceStore.putIfAbsent("requestId", SafeRedactor.hashValueOrPreserve(_applicationRequestId));
         Mono<ResponseEntity<ChatResponseDto>> mono = Mono.fromCallable(
                 com.example.lms.infra.exec.ContextPropagation.wrapCallable(() -> {
+            TraceStore.putIfAbsent("requestId", SafeRedactor.hashValueOrPreserve(_applicationRequestId));
             if (!admissionLease.startWork()) {
                 throw new java.util.concurrent.CancellationException("request_cancelled");
             }
@@ -1623,7 +2555,7 @@ public class ChatApiController {
                     _applicationRequestId,
                     new SelectionReplayRequestResolver.Resolved(
                             selectionEntropy, selectionDecisionLedger),
-                    "chat");
+                    "chat", false, codexWebSearchControl, true);
 
             // ???? ???揶??筌뤾쑬??嶺뚮씞?뗩뇡?????
             ResponseEntity.BodyBuilder ok = ResponseEntity.ok();
@@ -1699,42 +2631,58 @@ public class ChatApiController {
             @RequestParam(name = "debug", required = false, defaultValue = "false") boolean debug,
             @AuthenticationPrincipal UserDetails principal,
             HttpServletRequest request) {
+        final long controllerStartedNs = System.nanoTime();
+        var requestAttrs = org.springframework.web.context.request.RequestContextHolder.getRequestAttributes();
+        if (requestAttrs instanceof org.springframework.web.context.request.ServletRequestAttributes sra
+                && sra.getResponse() != null) {
+            sra.getResponse().setHeader("X-Accel-Buffering", "no");
+            sra.getResponse().setHeader("Cache-Control", "no-cache, no-transform");
+        }
         if (req == null) {
             return errorFinalFlux("bad_request", null);
         }
+        boolean preview = G2BrowserPreviewScope.requested(request, "/api/chat/stream");
         // Capture authority on the request thread. Generation and replay may run on
         // other threads, where SecurityContextHolder is not the subscriber's context.
-        final boolean agentWebAuthority = isAdmin(
+        final boolean agentWebAuthority = !preview && isAdmin(
                 org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication());
         final boolean agentWebRequest = agentWebRequestAuthorized(agentWebAuthority);
-        final boolean mayReadTraceHtml = isAdmin(
+        final boolean automaticPublicSearch = !preview && !agentWebRequest && isPublicChatBrowser(request);
+        final boolean identityDiscoveryAllowed = !preview && !agentWebRequest;
+        final boolean observeRag = !preview && "true".equalsIgnoreCase(request.getHeader("X-Awx-Rag-Inspector"));
+        final boolean mayReadTraceHtml = !preview && isAdmin(
                 org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication())
                 && (debug || exposeTrace);
         SelectionReplayRequestResolver.Resolved selectionState =
-                resolveSelectionReplayRequest(request);
+                preview ? SelectionReplayRequestResolver.Resolved.standard() : resolveSelectionReplayRequest(request);
         final SelectionEntropy selectionEntropy = selectionState.entropy();
         final SelectionDecisionLedger selectionDecisionLedger = selectionState.ledger();
+        final String clientOwnerKey;
         final String preResolvedOwnerKey;
         final String jamminiMode;
         final String guardLevel;
         try {
             publicRequestBudgetGuard.validateChatForStream(req, attach);
-            preResolvedOwnerKey = ownerKeyResolver.ownerKey();
+            clientOwnerKey = ownerKeyResolver.ownerKey();
+            preResolvedOwnerKey = preview ? G2BrowserPreviewScope.ownerKey(clientOwnerKey) : clientOwnerKey;
+            if (preview) req.setUseRag(false);
             if (!attach) {
                 captureChatSettings(req, preResolvedOwnerKey);
-                validateEffectiveBudgetEarly(req);
+                validateEffectiveBudgetEarly(req, !preview, automaticPublicSearch);
             }
             jamminiMode = resolveJamminiMode(
                     request.getHeader("X-Jammini-Mode"), request.getHeader("X-Brave-Mode"));
             guardLevel = request.getHeader("X-Guard-Level");
             if (!attach) {
-                validateProjectedBudgetBeforeStream(req, jamminiMode, guardLevel);
+                validateProjectedBudgetBeforeStream(req, jamminiMode, guardLevel, !preview, identityDiscoveryAllowed,
+                        automaticPublicSearch);
             }
         } catch (PublicRequestBudgetGuard.Rejection rejection) {
             request.setAttribute("chat.admission.neverDispatched", Boolean.TRUE);
             throw rejection;
         }
-        String username = (principal != null) ? principal.getUsername() : "anonymousUser";
+        String admissionUser = (principal != null) ? principal.getUsername() : "anonymousUser";
+        String username = preview ? "anonymousUser" : admissionUser;
         // Capture the client IP early to avoid IllegalStateException when running on
         // non-request threads. Prefer the X-Forwarded-For header when present.
         String clientIp;
@@ -1786,7 +2734,7 @@ public class ChatApiController {
                     .orElseGet(() -> errorFinalFlux("run_not_found_or_replaced", req.getSessionId()));
         }
         final PublicChatAdmissionGuard.Lease admissionLease =
-                requireChatAdmission(username, preResolvedOwnerKey);
+                requireChatAdmission(admissionUser, clientOwnerKey);
         final AtomicBoolean admissionTransferredToWorker = new AtomicBoolean(false);
         final AtomicReference<ChatRunRegistry.WorkerLifecycle> pendingWorkerLifecycle = new AtomicReference<>();
         final AtomicBoolean workerSubscriptionTerminated = new AtomicBoolean(false);
@@ -1801,12 +2749,19 @@ public class ChatApiController {
         final String receiptOwnerHash = AttachmentOwnerIdentity.forActor(username, preResolvedOwnerKey).hash();
         final AtomicReference<ChatRunRegistry.BeginResult> initialRun = new AtomicReference<>();
         if (req.getSessionId() != null && runRegistry != null) {
-            ChatRunRegistry.BeginResult started = runRegistry.beginOrJoin(req.getSessionId());
+            ChatRunRegistry.BeginResult started;
+            try {
+                started = runRegistry.beginOrJoin(req.getSessionId());
+            } catch (ResponseStatusException failure) {
+                if (failure.getStatusCode().value() != HttpStatus.CONFLICT.value()
+                        || !"run_active".equals(failure.getReason())) {
+                    throw failure;
+                }
+                return rejectActiveStreamBeforeDispatch(request, req.getSessionId());
+            }
             if (!started.owner()) {
-                // 종료 쌍 보장: sink 생성 전이라 가드를 쓸 수 없어 error -> final 2건을 직접 낸다.
-                return Flux.just(sse(ChatStreamEvent.error("run_active")),
-                        sse(ChatStreamEvent.doneWithAnswer("", null, false, req.getSessionId(),
-                                null, null, LearningContextMetadata.empty(), List.of(), null)));
+                return started.retryableConflict() ? rejectActiveStreamBeforeDispatch(request, req.getSessionId())
+                        : errorFinalFlux("run_active", req.getSessionId());
             }
             if (receiptKeyHash != null) runRegistry.bindRequestReceipt(started.context(), receiptOwnerHash, receiptKeyHash);
             initialRun.set(started);
@@ -1872,6 +2827,10 @@ public class ChatApiController {
         final String _guardLevel = guardLevel;
 
         // Capture correlation identifiers from the request thread.
+        final String __codexWebSearchControl = resolveCodexWebSearchControl(request, req);
+        final boolean codexRouteAdmitted = isRealAdmin(principal)
+                || ChatGptOAuthRegistration.isRoute(req.getModel()) || automaticPublicSearch;
+        TraceStore.put("web.codex.control", __codexWebSearchControl);
         final String __capturedSid = firstNonBlank(MDC.get("sid"), MDC.get("sessionId"), sessionIdHeader, conversationIdHeader);
         String __tmpTrace = firstNonBlank(MDC.get("traceId"), MDC.get("trace"), requestIdHeader);
         if (__tmpTrace == null || __tmpTrace.isBlank()) {
@@ -1960,6 +2919,7 @@ public class ChatApiController {
                 }
 
                 traceClear("stream.trace.clear");
+                TraceStore.put("web.codex.control", __codexWebSearchControl);
                 log.info("[plan9-request-phase] phase=controller count=1 requestHash={} atEpochMs={}",
                         SafeRedactor.hashValueOrPreserve(__capturedRequestId), System.currentTimeMillis());
 
@@ -1968,6 +2928,7 @@ public class ChatApiController {
                 }
                 // Rehydrate a minimal envelope so background breadcrumbs can be correlated.
                 tracePutIfAbsent("trace.id", SafeRedactor.hashValue(__capturedTrace));
+                tracePutIfAbsent("requestId", SafeRedactor.hashValueOrPreserve(__capturedRequestId));
                 if (__capturedSid != null && !__capturedSid.isBlank()) tracePutIfAbsent("sid", SafeRedactor.hashValue(__capturedSid));
                 if (__httpMethod != null && !__httpMethod.isBlank()) tracePutIfAbsent("http.method", __httpMethod);
                 if (__httpPath != null && !__httpPath.isBlank()) tracePutIfAbsent("http.path", SafeRedactor.diagnosticValue("http.path", __httpPath));
@@ -2012,12 +2973,15 @@ public class ChatApiController {
                 java.util.Map<String, Object> sessionMeta = (priorSession == null)
                         ? null
                         : mergeSessionMetaIntoRequest(priorSession, req);
-                ChatRequestDto dto = mergeWithSettings(req);
+                ChatRequestDto dto = mergeForStream(req, automaticPublicSearch);
+                propagateAlwaysSearchNaverBrave(dto, gctx);
                 com.example.lms.service.rag.SelfAskSearchBudget.beginRequest(dto.getExecutionMode());
                 publicRequestBudgetGuard.validateChatEffective(dto);
                 final boolean __hasAttachments = hasAttachments(dto);
                 final boolean __localSocialReply = com.example.lms.service.NoEvidenceChatFallback.isLocalSocialReplyRequest(dto);
-                final boolean __reusePriorWeb = !priorWebEvidence.isEmpty() && priorSession != null && ChatWorkflow.isPriorWebComparisonRequest(dto);
+                final boolean __localPriorWebRecap = ChatWorkflow.isLocalPriorWebEvidenceRequest(dto);
+                final boolean __reusePriorWeb = ChatWorkflow.hasReusablePriorWebEvidence(priorWebEvidence, dto) && priorSession != null
+                        && ChatWorkflow.isPriorWebEvidenceRequest(dto);
                 final boolean __looksLikeAttachmentQ =
                         ChatAttachmentQuestionDetector.looksLikeAttachmentQuestion(dto.getMessage());
 
@@ -2038,7 +3002,15 @@ public class ChatApiController {
                     AnswerMode __am = AnswerMode.fromString(dto.getMode());
                     QueryDomain __qd = (gctx != null && gctx.isSensitiveTopic()) ? QueryDomain.SENSITIVE : QueryDomain.GENERAL;
                     if (workflowOrchestrator != null && !__localSocialReply) {
-                        workflowOrchestrator.ensurePlanSelected(gctx, __am, __qd, dto.getMessage(), __hasAttachments);
+                        boolean autoDefaultPlan = (_jamminiMode == null || _jamminiMode.isBlank()
+                                || "S1".equalsIgnoreCase(_jamminiMode))
+                                && !Boolean.TRUE.equals(dto.getOfficialSourcesOnly())
+                                && !org.springframework.util.StringUtils.hasText(dto.getDomainProfile());
+                        TraceStore.putInternal("chat.plan.autoSelectedDefault", autoDefaultPlan);
+                        boolean identityDiscovery = identityDiscoveryAllowed
+                                && prefersAutomaticIdentityPlan(dto, __am, __hasAttachments, _jamminiMode, _guardLevel);
+                        workflowOrchestrator.ensurePlanSelected(
+                                gctx, __am, __qd, dto.getMessage(), __hasAttachments, identityDiscovery);
                     }
                     if (!__localSocialReply && planHintApplier != null && gctx != null && gctx.getPlanId() != null) {
                         __planHints = planHintApplier.load(gctx.getPlanId());
@@ -2075,12 +3047,20 @@ public class ChatApiController {
                 final boolean __directSupabaseOperationalJudgment =
                         ChatWorkflow.isSupabaseOperationalJudgmentRequest(dto.getMessage());
                 boolean __finalUseWeb = (__hasAttachments && __looksLikeAttachmentQ) ? false : __reqUseWeb;
-                __finalUseWeb = __finalUseWeb && !__localSocialReply && !__directDebugAnswer;
+                __finalUseWeb = __finalUseWeb && (!__localSocialReply || automaticPublicSearch) && !__directDebugAnswer;
                 __finalUseWeb = __finalUseWeb && !__directLiteralAnswer;
                 __finalUseWeb = __finalUseWeb && !__directUiModeStatusAnswer;
                 __finalUseWeb = __finalUseWeb && !__directSupabaseOperationalJudgment;
                 // Plan cap: allowWeb/allowRag (applied before prefetch/search)
                 __finalUseWeb = __finalUseWeb && __allowWebCap;
+                if (priorSession != null && ChatWorkflow.isSessionMaterialRecall(req)
+                        && ChatWorkflow.isSessionMaterialRecall(dto)) {
+                    __finalUseWeb = false;
+                    TraceStore.putInternal("retrieval.ownedSessionMaterialRecall", priorSession.getId());
+                }
+                if (automaticPublicSearch) {
+                    __finalUseWeb = __finalUseWeb && publicWebAllowed(dto, gctx);
+                }
                 final boolean __finalUseRag = !__localSocialReply && __allowRagCap
                         && Boolean.TRUE.equals(dto.isUseRag())
                         && !__directDebugAnswer
@@ -2103,7 +3083,7 @@ public class ChatApiController {
                         ? historyService
                                 .startNewSession(dto.getMessage(), _username, _clientIp, preResolvedOwnerKey,
                                         dto.getMemoryProfile())
-                                .orElseThrow(() -> new IllegalStateException("?筌뤾쑬????諛댁뎽 ???덉넮"))
+                                .orElseThrow(() -> new IllegalStateException("session creation failed"))
                         : priorSession;
                 if (session == null && req.getSessionId() != null) {
                     traceSessionNotFound(req.getSessionId());
@@ -2114,8 +3094,8 @@ public class ChatApiController {
                     sessionCreated = true;
                 }
                 if (sessionMeta == null) {
-                    // session created/recovered in this request: collect request fields for persist
-                    sessionMeta = mergeSessionMetaIntoRequest(session, dto);
+                    // Session metadata records explicit choices, leaving omitted settings inheritable.
+                    sessionMeta = mergeSessionMetaIntoRequest(session, req);
                 }
                 try {
                     session.setSessionMeta(objectMapper.writeValueAsString(sessionMeta));
@@ -2210,7 +3190,17 @@ public class ChatApiController {
                     if (workerHandle != null) {
                         runContext.registerCancellationHandle(workerHandle);
                     }
+                    runContext.requireChatOAuth(
+                            AttachmentOwnerIdentity.forActor(_username, preResolvedOwnerKey).hash(), req.getModel());
+                    runContext.setCodexWebSearchControl(__codexWebSearchControl);
+                    if (!preview && !"off".equals(__codexWebSearchControl) && codexRouteAdmitted) {
+                        runContext.allowCodexSearch(code -> sink.tryEmitNext(sse(ChatStreamEvent.status(
+                                ChatStreamEvent.StatusSignal.of("web", code, code, null, null, false)))));
+                    }
                     runScope = ChatRunExecutionContext.bind(runContext);
+                    if (observeRag) {
+                        runContext.observeRagStages(signal -> emitObservedRagStage(sink, signal));
+                    }
                     interactiveClient.bind(runContext);
                     if (runContext.isCancellationRequested()) {
                         emitPreAcknowledgementCancellation(
@@ -2333,7 +3323,7 @@ public class ChatApiController {
                 // Run lightweight chain (location intercept / attachment context / image
                 // grounding)
                 try {
-                    String userId = (principal != null ? principal.getUsername() : "anonymous");
+                    String userId = !preview && principal != null ? principal.getUsername() : "anonymous";
                     // Execute the lightweight pre-processing chain. Use the injected
                     // ChatStreamEmitter rather than an undefined variable. Any
                     // exceptions are swallowed to avoid blocking the primary chat flow.
@@ -2350,46 +3340,97 @@ public class ChatApiController {
                 // Emit an initial thought event so the client knows the agent has started
                 // processing.
                 if (debug) {
-                    sink.tryEmitNext(sse(ChatStreamEvent.thought("嶺뚳퐣瑗?怨?ご???戮곗굚??紐껊퉵??* ... *&#47;")));
+                    sink.tryEmitNext(sse(ChatStreamEvent.thought("Preparing response...")));
                 }
 
-                // 3) ??⑤객臾?
+                // 3) Status and thought events
                 // Broadcast both status and thought updates so that the UI can display the
                 // same message in the status line and the thought process panel. Each
                 // call to status() is immediately followed by a corresponding call to
                 // thought() with the same message to satisfy the requirement of
-                // streaming thought events for every step of the agent???work.
+                // streaming thought events for every step of the agent work.
                 if (debug) {
-                    sink.tryEmitNext(sse(ChatStreamEvent.status("?臾믩닑???釉뚯뫒??繞?* ... *&#47;")));
+                    sink.tryEmitNext(sse(ChatStreamEvent.status("Searching knowledge base...")));
                 }
                 if (debug) {
-                    sink.tryEmitNext(sse(ChatStreamEvent.thought("?臾믩닑???釉뚯뫒??繞?* ... *&#47;")));
+                    sink.tryEmitNext(sse(ChatStreamEvent.thought("Searching knowledge base...")));
                 }
                 if (debug) {
-                    sink.tryEmitNext(sse(ChatStreamEvent.status("????瑜곷턄??곗뒧????롪틵???繞벿뮻??* ... *&#47;")));
+                    sink.tryEmitNext(sse(ChatStreamEvent.status("Searching external web...")));
                 }
                 if (debug) {
-                    sink.tryEmitNext(sse(ChatStreamEvent.thought("????瑜곷턄??곗뒧????롪틵???繞벿뮻??* ... *&#47;")));
+                    sink.tryEmitNext(sse(ChatStreamEvent.thought("Searching external web...")));
                 }
 
-                // 4) ???롪틵????怨뺣뾼??
+                // 4) web search decision
                 // ???롪틵???? 嶺뚣끉裕뉏펺?useWebSearch ????뗥윜?__finalUseWeb)?띠럾? true???굿??롪틵???嶺뚮ㅄ維獄?쑚泥? OFF?띠럾? ?熬곣뫀鍮????異???臾먮뺄??類ｋ펲.
                 // 嶺뚳퐘維? 嶺뚯쉶?꾣룇???롪퍔???__finalUseWeb??false???????롪틵?????節띉????紐꾩끋??類ｋ펲.
-                final boolean __reusePriorWebForCall = __reusePriorWeb && initialRun.get() != null
-                        && initialRun.get().context().belongsToSession(session.getId());
-                int topKParam = (dto.getWebTopK() == null || dto.getWebTopK() <= 0) ? 5 : dto.getWebTopK();
+                final var currentPriorWebEvidence = __reusePriorWeb && (__localPriorWebRecap
+                        ? __allowWebCap && publicWebContentAllowed(dto, gctx) : __finalUseWeb)
+                        && initialRun.get() != null
+                        && initialRun.get().context().belongsToSession(session.getId())
+                        ? runRegistry.priorWebEvidence(initialRun.get().context(),
+                                AttachmentOwnerIdentity.forActor(_username, preResolvedOwnerKey).hash())
+                        : java.util.List.<dev.langchain4j.rag.content.Content>of();
+                final boolean __reusePriorWebForCall = currentPriorWebEvidence != null
+                        && ChatWorkflow.hasReusablePriorWebEvidence(currentPriorWebEvidence, dto);
+                int requestedTopK = (dto.getWebTopK() == null || dto.getWebTopK() <= 0) ? 5 : dto.getWebTopK();
                 com.example.lms.gptsearch.dto.SearchMode sm = dto.getSearchMode();
                 // treat null as AUTO for compatibility
                 if (sm == null)
                     sm = com.example.lms.gptsearch.dto.SearchMode.AUTO;
+                if (automaticPublicSearch) {
+                    ChatRunExecutionContext.reportRagStage("question_analysis_started", "question analysis started");
+                }
+                if (__finalUseWeb) {
+                    ChatRunExecutionContext.reportRagStage("search_strategy_started", "search strategy started");
+                }
                 final com.example.lms.gptsearch.dto.SearchMode effectiveSearchMode =
                         effectiveSearchMode(dto.getMessage(), sm);
+                final int topKParam = automaticPublicSearch && effectiveSearchMode == SearchMode.AUTO
+                        ? new SearchDecisionService().decide(dto.getMessage(), effectiveSearchMode, null, requestedTopK).topK()
+                        : requestedTopK;
                 recordSearchModeRewriteHint(effectiveSearchMode);
-                final boolean allowWeb = !__localSocialReply && (__reusePriorWebForCall && __finalUseWeb || shouldUseWebForSearchMode(
-                        dto.getMessage(), effectiveSearchMode, __finalUseWeb, __finalUseRag, searchDecisionService, topKParam,
-                        jevDecisionAdvisor));
                 markCheapSearchMode(gctx, effectiveSearchMode, "stream.preSearch");
-                final String __providerSearchQuery = providerSearchQuery(dto.getMessage());
+                // Multi-turn anchor: a follow-up that carries no topic of its own must
+                // not drive the prefetch with its raw text. Carry the most recent
+                // session topic so this prefetch and the lazy supplier reuse check
+                // share the same anchored identity.
+                final boolean normallySearch = (!__localSocialReply || automaticPublicSearch)
+                        && !__reusePriorWebForCall
+                        && (automaticPublicSearch
+                                ? decidePublicWebSearch(dto, effectiveSearchMode, __finalUseWeb, topKParam)
+                                : shouldUseWebForSearchMode(dto.getMessage(), effectiveSearchMode, __finalUseWeb,
+                                        __finalUseRag, searchDecisionService, topKParam, jevDecisionAdvisor));
+                final String __prefetchAnchorSubject = (!agentWebRequest && !__reusePriorWebForCall
+                        && ChatWorkflow.canReadPreviousTurn(dto)
+                        && (normallySearch || mayRecoverFollowUpSearch(
+                                dto.getMessage(), effectiveSearchMode, __finalUseWeb, true)))
+                        ? resolveTurnPrefetchAnchorSubject(session, dto.getMessage(), !normallySearch)
+                        : null;
+                final String __anchoredPrefetchMessage = anchoredPrefetchQuery(
+                        dto.getMessage(), __prefetchAnchorSubject);
+                if (__prefetchAnchorSubject != null) {
+                    TraceStore.put("chatApi.web.prefetch.topicAnchor", true);
+                    TraceStore.put("chatApi.web.prefetch.topicAnchorHash",
+                            SafeRedactor.hash12(__prefetchAnchorSubject));
+                }
+                final String __providerSearchQuery = prefetchProviderSearchQuery(dto.getMessage(), __anchoredPrefetchMessage);
+                final boolean explicitNoAdditionalSearch = NoEvidenceChatFallback.isExplicitNoAdditionalSearch(dto.getMessage());
+                final boolean outboundAllowed = !explicitNoAdditionalSearch && (!automaticPublicSearch
+                        || ((gctx == null || !gctx.isSensitiveTopic())
+                            && !com.example.lms.service.guard.PIISanitizer.containsPrivateData(__providerSearchQuery)));
+                final boolean allowWeb = (!__localSocialReply || automaticPublicSearch)
+                        && !explicitNoAdditionalSearch
+                        && (__reusePriorWebForCall || (outboundAllowed && shouldUseWebForTurn(dto.getMessage(),
+                                __prefetchAnchorSubject, effectiveSearchMode, __finalUseWeb, normallySearch)));
+                if (automaticPublicSearch) {
+                    TraceStore.putInternal("web.publicAdaptive", true);
+                    TraceStore.put("chat.search.autoDecision.initialWeb", allowWeb && !__reusePriorWebForCall);
+                    if (!outboundAllowed && !explicitNoAdditionalSearch) {
+                        TraceStore.put("chat.search.light.reason", "private_outgoing_query");
+                    }
+                }
                 NaverSearchService.SearchResult sr;
                 NaverSearchService.SearchTrace rawTrace = null;
                 List<String> rawSnips = java.util.Collections.emptyList();
@@ -2398,8 +3439,16 @@ public class ChatApiController {
                 final var controllerPrefetchContext = TraceStore.searchContext(controllerPrefetchParent, "retrievalExecutionId");
                 final String controllerPrefetchExecutionId = (String) controllerPrefetchContext.get("retrievalExecutionId");
                 final long controllerPrefetchStartedAtEpochMs = System.currentTimeMillis();
+                final boolean reservePrefetchAnswerTime = allowWeb && !agentWebRequest && !__reusePriorWebForCall
+                        && (com.abandonware.ai.addons.budget.TimeBudgetContext.get() != null
+                                || ChatRunExecutionContext.requestDeadline() != null);
+                final Object previousAnswerReserve = reservePrefetchAnswerTime
+                        ? TraceStore.get("web.answerReserveMs") : null;
                 try {
                     TraceStore.installContext(controllerPrefetchContext);
+                    if (reservePrefetchAnswerTime) {
+                        TraceStore.putInternal("web.answerReserveMs", 5_000L);
+                    }
                 if (allowWeb && !agentWebRequest && !__reusePriorWebForCall) {
                     try {
                         Long remainingMs = __capturedBudget == null ? null : __capturedBudget.remainingMillis();
@@ -2416,7 +3465,8 @@ public class ChatApiController {
                     }
                     // Execute live search with trace enabled (Hybrid provider handles fallback
                     // internally)
-                    sr = webSearchProvider.searchWithTrace(__providerSearchQuery, topKParam);
+                    sr = searchPrefetch(__providerSearchQuery, topKParam,
+                            automaticPublicSearch, __prefetchAnchorSubject != null);
 
                     rawTrace = sr.trace();
                     rawSnips = prioritizeDomainEvidenceSnippets(
@@ -2435,8 +3485,10 @@ public class ChatApiController {
                     String __domainFallbackQuery = domainEvidenceFallbackSearchQuery(
                             dto.getMessage(), __providerSearchQuery, rawSnips);
                     if (__domainFallbackQuery != null) {
-                        NaverSearchService.SearchResult fallbackSr =
-                                webSearchProvider.searchWithTrace(__domainFallbackQuery, topKParam);
+                        NaverSearchService.SearchResult fallbackSr = automaticPublicSearch
+                                && Boolean.TRUE.equals(TraceStore.get("chat.search.providerQuery.identityBareFallback"))
+                                ? searchPrefetch(__domainFallbackQuery, topKParam, true, false)
+                                : webSearchProvider.searchWithTrace(__domainFallbackQuery, topKParam);
                         if (fallbackSr != null && fallbackSr.snippets() != null && !fallbackSr.snippets().isEmpty()) {
                             List<String> acceptedFallback = acceptDomainEvidenceFallbackSnippets(
                                     dto.getMessage(),
@@ -2450,17 +3502,17 @@ public class ChatApiController {
                                 rawSnips = acceptedFallback;
                             }
                         }
+                        rawSnips = completeNamedOfficialCoverageSnippets(
+                                dto.getMessage(),
+                                rawSnips,
+                                rescueQuery -> {
+                                    NaverSearchService.SearchResult rescueSr =
+                                            webSearchProvider.searchWithTrace(rescueQuery, topKParam);
+                                    return rescueSr == null || rescueSr.snippets() == null
+                                            ? java.util.Collections.emptyList()
+                                            : rescueSr.snippets();
+                                });
                     }
-                    rawSnips = completeNamedOfficialCoverageSnippets(
-                            dto.getMessage(),
-                            rawSnips,
-                            rescueQuery -> {
-                                NaverSearchService.SearchResult rescueSr =
-                                        webSearchProvider.searchWithTrace(rescueQuery, topKParam);
-                                return rescueSr == null || rescueSr.snippets() == null
-                                        ? java.util.Collections.emptyList()
-                                        : rescueSr.snippets();
-                            });
                     sr = new NaverSearchService.SearchResult(rawSnips, rawTrace);
 
                     if (sr.snippets() == null || sr.snippets().isEmpty()) {
@@ -2491,6 +3543,10 @@ public class ChatApiController {
                     }
                 }
                 } finally {
+                    // The search context forwards scalar writes to its parent.
+                    if (reservePrefetchAnswerTime) {
+                        TraceStore.putInternal("web.answerReserveMs", previousAnswerReserve);
+                    }
                     TraceStore.installContext(controllerPrefetchParent);
                 }
                 recordWebPrefetchTrace(
@@ -2512,7 +3568,9 @@ public class ChatApiController {
                 if (debug) {
                     sink.tryEmitNext(sse(ChatStreamEvent.thought("??瑜곷턄??곗뒧????롪틵?????????????쳜????덈콦 ??뚮봽??* ... *&#47;")));
                 }
-                ChatRequestDto dtoForCall = dto.toBuilder()
+                ChatRequestDto scopedAnswerRequest = scopedEntityAnswerRequest(dto, __workflowUseWebForCall);
+                boolean scopedEntityDefault = scopedAnswerRequest != dto;
+                ChatRequestDto dtoForCall = scopedAnswerRequest.toBuilder()
                         .sessionId(session.getId())
                         .useRag(__workflowUseRag)
                         // Override useWebSearch based on attachment heuristic + plan cap
@@ -2537,11 +3595,14 @@ public class ChatApiController {
                         new java.util.concurrent.atomic.AtomicBoolean(false);
 
                 final String agentEvidenceSession = String.valueOf(session.getId());
-                java.util.function.Function<String, java.util.List<String>> __webSupplier = __reusePriorWebForCall
-                        ? ChatWorkflow.priorWebEvidenceSupplier(priorWebEvidence) : agentWebRequest
+                java.util.function.Function<String, java.util.List<String>> __webSupplier = agentWebRequest
                         ? (com.example.lms.service.ChatWorkflow.WebEvidenceSupplier)
-                            q -> agentPromptSearch(q, topKParam, agentEvidenceSession, allowWeb, agentWebAuthority)
+                            q -> agentPromptSearch(q, topKParam, agentEvidenceSession,
+                                    allowWeb && (!__reusePriorWebForCall
+                                            || !com.example.lms.service.guard.PIISanitizer.containsPrivateData(q)),
+                                    agentWebAuthority)
                         : (q) -> {
+                    TraceStore.put("web.codex.control", __codexWebSearchControl);
                     GuardContext __ctx;
                     try {
                         __ctx = GuardContextHolder.get();
@@ -2553,15 +3614,23 @@ public class ChatApiController {
                     boolean __nowOfficial = (__ctx != null) ? __ctx.isOfficialOnly() : __prefetchOfficial;
                     String __nowDomainProfile = (__ctx != null) ? __ctx.getDomainProfile() : __prefetchDomainProfile;
                     Integer __nowMinCitations = (__ctx != null) ? __ctx.getMinCitations() : __prefetchMinCitations;
-                    String __requestedQuery = q == null || q.isBlank() ? dto.getMessage() : q;
+                    // A non-anchored follow-up whose rewritten request still resolves to
+                    // the bare message must reuse the anchored prefetch identity rather
+                    // than re-search the bare follow-up.
+                    String __requestedQuery = effectiveSupplierRequestedQuery(
+                            dto.getMessage(), q, __prefetchAnchorSubject, __anchoredPrefetchMessage);
                     String __requestedProviderQuery = providerSearchQuery(__requestedQuery);
+                    if ((__reusePriorWebForCall || automaticPublicSearch)
+                            && com.example.lms.service.guard.PIISanitizer.containsPrivateData(__requestedProviderQuery)) {
+                        return java.util.List.of();
+                    }
                     boolean __prefetchQueryMatches = prefetchQueryIdentityMatches(
                             __providerSearchQuery, __requestedProviderQuery);
                     boolean __prefetchScopeMatches = __nowOfficial == __prefetchOfficial
                             && java.util.Objects.equals(__nowDomainProfile, __prefetchDomainProfile)
                             && java.util.Objects.equals(__nowMinCitations, __prefetchMinCitations);
 
-                    if (__prefetchQueryMatches && __prefetchScopeMatches) {
+                    if (!__reusePriorWebForCall && __prefetchQueryMatches && __prefetchScopeMatches) {
                         recordPrefetchIdentityDecision(
                                 __providerSearchQuery, __requestedProviderQuery, true, true, "reuse");
                         emitStreamQueryRewriteTransformer(
@@ -2582,34 +3651,46 @@ public class ChatApiController {
 
                     try {
                         String providerQuery = __requestedProviderQuery;
+                        Integer minCitations = GuardContextHolder.getOrDefault().getMinCitations();
+                        int admittedFloor = minCitations != null && minCitations > 0 ? Math.min(10, minCitations) : 0;
+                        int effectiveTopK = Math.max(topKParam, admittedFloor);
+                        boolean stillAnchored = __prefetchAnchorSubject != null
+                                && new com.example.lms.util.QueryTypeHeuristics.ScopedEntity("", __prefetchAnchorSubject)
+                                        .isMentionedIn(providerQuery);
+                        List<String> resolvedSnippets = automaticPublicSearch
+                                ? searchPrefetch(providerQuery, effectiveTopK, true, stillAnchored).snippets()
+                                : webSearchProvider.search(providerQuery, effectiveTopK);
                         List<String> snippets = prioritizeDomainEvidenceSnippets(
-                                __requestedQuery,
-                                webSearchProvider.search(providerQuery, topKParam));
+                                __requestedQuery, resolvedSnippets);
                         snippets = completeNamedOfficialCoverageSnippets(
                                 __requestedQuery,
                                 snippets,
-                                rescueQuery -> webSearchProvider.search(rescueQuery, topKParam));
+                                rescueQuery -> webSearchProvider.search(rescueQuery, effectiveTopK));
                         String fallbackQuery = domainEvidenceFallbackSearchQuery(
                                 __requestedQuery, providerQuery, snippets);
-                        snippets = fallbackQuery == null
-                                ? snippets
-                                : acceptDomainEvidenceFallbackSnippets(
-                                        __requestedQuery,
-                                        prioritizeDomainEvidenceSnippets(
-                                                __requestedQuery,
-                                                webSearchProvider.search(fallbackQuery, topKParam)),
-                                        snippets);
-                        snippets = completeNamedOfficialCoverageSnippets(
-                                __requestedQuery,
-                                snippets,
-                                rescueQuery -> webSearchProvider.search(rescueQuery, topKParam));
+                        if (fallbackQuery != null) {
+                            List<String> fallbackRaw = automaticPublicSearch
+                                    && Boolean.TRUE.equals(TraceStore.get("chat.search.providerQuery.identityBareFallback"))
+                                    ? searchPrefetch(fallbackQuery, effectiveTopK, true, false).snippets()
+                                    : webSearchProvider.search(fallbackQuery, effectiveTopK);
+                            snippets = acceptDomainEvidenceFallbackSnippets(
+                                    __requestedQuery,
+                                    prioritizeDomainEvidenceSnippets(
+                                            __requestedQuery,
+                                            fallbackRaw),
+                                    snippets);
+                            snippets = completeNamedOfficialCoverageSnippets(
+                                    __requestedQuery,
+                                    snippets,
+                                    rescueQuery -> webSearchProvider.search(rescueQuery, effectiveTopK));
+                        }
                         recordWebPrefetchTrace(
                                 "stream.retry",
                                 true,
                                 true,
                                 __workflowUseRag,
                                 effectiveSearchMode,
-                                topKParam,
+                                effectiveTopK,
                                 providerQuery,
                                 snippets);
                         emitStreamQueryRewriteTransformer(
@@ -2660,14 +3741,38 @@ public class ChatApiController {
                 dtoForCall.bindVerifiedRequestOwner(AttachmentOwnerIdentity.forActor(_username, preResolvedOwnerKey));
                 bindGeneralGraphScope(dtoForCall, session, _username, preResolvedOwnerKey);
                 ChatWorkflow.captureControllerSearchReceipts(dtoForCall, controllerPrefetchStartedAtEpochMs, controllerPrefetchExecutionId);
-                ChatResult result = chatService.continueChat(dtoForCall, __webSupplier);
+                final java.util.concurrent.atomic.AtomicReference<Long> liveControllerFirstBodyMs =
+                        new java.util.concurrent.atomic.AtomicReference<>(null);
+                ChatRunExecutionContext liveStreamRun = runContextRef.get();
+                if (liveStreamRun != null) {
+                    liveStreamRun.installPublicStreamDeltaEmitter(delta -> {
+                        if (delta == null || delta.isEmpty() || isStreamRunCancelled(liveStreamRun, currentSessionId.get())) {
+                            return false;
+                        }
+                        Sinks.EmitResult liveEmit = emitTokenStreamEvent(sink, sse(ChatStreamEvent.token(delta)));
+                        if (liveEmit.isSuccess()) {
+                            long firstMs = Math.max(0L, (System.nanoTime() - controllerStartedNs) / 1_000_000L);
+                            if (liveControllerFirstBodyMs.compareAndSet(null, firstMs)) {
+                                log.info("[plan9-request-phase] phase=sse_first_token count=1 requestHash={} atEpochMs={}",
+                                        SafeRedactor.hashValueOrPreserve(__capturedRequestId), System.currentTimeMillis());
+                            }
+                            return true;
+                        }
+                        return false;
+                    });
+                }
+                ChatResult result = chatService.continueChat(dtoForCall, __reusePriorWebForCall
+                        ? ChatWorkflow.priorWebEvidenceSupplier(currentPriorWebEvidence, outboundAllowed ? __webSupplier : null)
+                        : explicitNoAdditionalSearch ? null : __webSupplier);
                 emitFallbackSwitchNotice(sink, __capturedBudget, __streamStartedNs);
                 boolean finalAnswerMemorySaveAllowed =
                         !Boolean.FALSE.equals(TraceStore.get("finalAnswer.memorySaveAllowed"));
                 ChatRunExecutionContext generatedRun = runContextRef.get();
                 if (generatedRun != null) {
                     generatedRun.markGenerationSucceeded();
-                    runRegistry.stageWebEvidence(generatedRun, dtoForCall.getVerifiedRequestOwnerHash(), result.retainedWebEvidence());
+                    runRegistry.stageWebEvidence(generatedRun, dtoForCall.getVerifiedRequestOwnerHash(),
+                            result.retainedWebEvidence(), result.reusedPriorWebEvidence(),
+                            result.newlyVerifiedNormativeEvidence());
                 }
                 String semanticFinalText = result.content();
                 String modelUsedFinal = ChatModelMetaSupport.resolveModelUsed(
@@ -2697,32 +3802,50 @@ public class ChatApiController {
                 // Defensive: never stream an empty answer (would render as a blank bubble in the UI).
                 // Even if upstream LLM fails or a post-processor trims everything, ensure the client
                 // receives a user-visible fallback.
-                if (semanticFinalText == null || semanticFinalText.isBlank()) {
+                boolean missingFinalBody = semanticFinalText == null || semanticFinalText.isBlank();
+                if (missingFinalBody) {
                     tracePut("chatApi.emptyFinalText", true);
                     semanticFinalText = emptyFinalTextFallback(dto.getMessage());
                 }
                 semanticFinalText = ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(
-                        TraceStore.getAll(), dtoForCall.getMessage(), semanticFinalText);
-                RagControlPresentationBoundary.Projection streamRagControlProjection = projectRagControlForUser(
-                        semanticFinalText, __workflowUseWebForCall || __workflowUseRag);
+                        TraceStore.getAll(), dtoForCall.getMessage(), semanticFinalText, result.evidenceMetadata());
+                PublicAnswerSnapshot publicAnswer = freezePublicAnswer(result, semanticFinalText, missingFinalBody,
+                        compactScopedEntityAnswer(
+                        scopedEntityDefault, result, projectRagControlForUser(
+                                semanticFinalText, __workflowUseWebForCall || __workflowUseRag)));
+                var streamRagControlProjection = publicAnswer.presentation();
+                var finalPublicEvidence = publicAnswer.evidence();
+                recordFinalPresentation(streamRagControlProjection);
+                boolean scopedEntityFallback = Boolean.TRUE.equals(TraceStore.get("chat.answer.scopedEntityCompactFallback"));
                 String visibleFinalText = streamRagControlProjection.visibleAnswer();
                 String persistableFinalText = streamRagControlProjection.persistableAnswer();
 
-                if (result.evidenceMetadata() != null && !result.evidenceMetadata().isEmpty()) {
-                    sink.tryEmitNext(sse(ChatStreamEvent.evidence(result.evidenceMetadata())));
+                if (!finalPublicEvidence.isEmpty()) {
+                    sink.tryEmitNext(sse(ChatStreamEvent.evidence(finalPublicEvidence)));
                 }
 
                 boolean cancelledBeforePersist = false;
-                boolean firstVisibleToken = true;
-                for (String c : chunk(visibleFinalText, 60)) {
+                Long controllerFirstBodyMs = liveControllerFirstBodyMs.get();
+                String streamedPrefix = generatedRun == null ? "" : generatedRun.publicPublishedPrefix();
+                String unstreamedRemainder;
+                if (streamedPrefix.isEmpty()) {
+                    unstreamedRemainder = visibleFinalText;
+                } else if (visibleFinalText != null && visibleFinalText.startsWith(streamedPrefix)) {
+                    unstreamedRemainder = visibleFinalText.substring(streamedPrefix.length());
+                } else if (visibleFinalText != null && visibleFinalText.stripLeading().startsWith(streamedPrefix)) {
+                    unstreamedRemainder = visibleFinalText.stripLeading().substring(streamedPrefix.length());
+                } else {
+                    unstreamedRemainder = "";
+                }
+                for (String c : chunk(unstreamedRemainder, 60)) {
                     if (isStreamRunCancelled(runContextRef.get(), finalSessionId)) {
                         cancelledBeforePersist = true;
                         break;
                     }
                     Sinks.EmitResult tokenEmitResult = emitTokenStreamEvent(
                             sink, sse(ChatStreamEvent.token(c)));
-                    if (firstVisibleToken && tokenEmitResult.isSuccess()) {
-                        firstVisibleToken = false;
+                    if (controllerFirstBodyMs == null && tokenEmitResult.isSuccess()) {
+                        controllerFirstBodyMs = Math.max(0L, (System.nanoTime() - controllerStartedNs) / 1_000_000L);
                         log.info("[plan9-request-phase] phase=sse_first_token count=1 requestHash={} atEpochMs={}",
                                 SafeRedactor.hashValueOrPreserve(__capturedRequestId), System.currentTimeMillis());
                     }
@@ -2730,6 +3853,9 @@ public class ChatApiController {
                         TraceStore.put("chat.stream.outcome.tokenEmitFailureReason",
                                 tokenEmitResult.name().toLowerCase(java.util.Locale.ROOT));
                     }
+                }
+                if (controllerFirstBodyMs != null) {
+                    TraceStore.put("rag.stream.firstSseTokenSentMs", controllerFirstBodyMs);
                 }
 
                 if (!cancelledBeforePersist
@@ -2790,7 +3916,7 @@ public class ChatApiController {
                         logSuppressed("stream.failureTags");
                     }
                     ChatHarmonyTracePostprocessor.enrich(extraMeta, persistableFinalText, answerModeFinal);
-                    if (!isStreamRunCancelled(runContextRef.get(), finalSessionId)
+                    if (!scopedEntityFallback && !isStreamRunCancelled(runContextRef.get(), finalSessionId)
                             && !streamRagControlProjection.held()) {
                         clearLocalLlmOperatorActionAfterVisibleSuccess(extraMeta, persistableFinalText, modelUsedFinal);
                     }
@@ -2916,7 +4042,19 @@ public class ChatApiController {
                 Long persistenceSessionId = session.getId();
                 String persistenceAnswerMode = answerModeFinal;
                 var persistenceGraphScope = dtoForCall.getGeneralGraphScope();
-                java.util.Map<String, Object> persistenceTraceMeta = traceMetaForSnapshot;
+                java.util.Map<String, Object> persistenceTraceMeta = new java.util.LinkedHashMap<>(traceMetaForSnapshot);
+                var observedTrace = new java.util.LinkedHashMap<String, Object>();
+                if (!preview) {
+                    observedTrace.putAll(finalTransformerMeta);
+                    observedTrace.putAll(runContextRef.get().chatOAuthTrace());
+                }
+                String requestedModel = preview ? null
+                        : traceRequestedModel(req.getModel(), dtoForCall.getVerifiedRequestOwnerHash());
+                var executionTrace = capturePublicAnswerTrace(observedTrace, finalPublicEvidence, requestedModel,
+                        result.ragUsed(), Math.max(0L, (System.nanoTime() - __streamStartedNs) / 1_000_000L),
+                        controllerFirstBodyMs);
+                persistenceTraceMeta.put("finalAnswer.publicEvidenceCount", finalPublicEvidence.size());
+                persistenceTraceMeta.put(AnswerExecutionTrace.KEY, executionTrace);
                 String persistenceTraceHtml = traceHtmlForSnapshot;
                 ChatStreamEvent.PipelineSnapshot pipelineSnapshotBeforePersistence = finalPipelineSnapshot;
                 AtomicReference<Long> traceTurnIdRef = new AtomicReference<>();
@@ -2928,7 +4066,9 @@ public class ChatApiController {
                     Long assistantMessageId = deferredService == null ? historyService.appendMessageReturningId(
                             persistenceSessionId, "assistant", persistableFinalText)
                             : deferredService.persistOrigin(committingRun, persistenceSessionId, persistableFinalText, understandingPlan);
-                    if (assistantMessageId != null && committingRun != null && !committingRun.markPersisted()) {
+                    if (assistantMessageId != null && committingRun != null && !committingRun.markPersisted(
+                            assistantMessageId, pipelineSnapshotBeforePersistence == null
+                                    ? null : pipelineSnapshotBeforePersistence.planStages())) {
                         throw new IllegalStateException("exact transcript persistence outcome rejected");
                     }
                     persistedAssistantMessageIdRef.set(assistantMessageId);
@@ -2949,7 +4089,7 @@ public class ChatApiController {
                             persistenceTraceHtml,
                             traceSnapshotStore,
                             historyService,
-                            log, debug || exposeTrace, result.evidenceMetadata());
+                            log, debug || exposeTrace, finalPublicEvidence);
                     traceTurnIdRef.set(persistedTraceTurnId);
                     persistedPipelineSnapshotRef.set(ChatStreamSignalBuilder.withTraceTurnId(
                             pipelineSnapshotBeforePersistence,
@@ -3021,8 +4161,8 @@ public class ChatApiController {
                                 answerModeFinal,
                                 traceTurnId,
                                 learningContextMeta,
-                                result.evidenceMetadata(),
-                                finalPipelineSnapshot).withGoogleSearchRescue(result.googleSearchRescue()).withObservation(traceMetaForSnapshot);
+                                finalPublicEvidence,
+                                finalPipelineSnapshot).withGoogleSearchRescue(result.googleSearchRescue()).withObservation(persistenceTraceMeta);
                 requestCompletion.accept(completedRequestEvent);
                 terminalEmitted.set(true);
                 Sinks.EmitResult finalEmitResult = emitFinalStreamEvent(
@@ -3043,7 +4183,8 @@ public class ChatApiController {
                                         : ModelRuntimeHealthTracker.SemanticTerminalState.FAILED,
                         true,
                         false,
-                        streamRagControlProjection.held());
+                        streamRagControlProjection.held(),
+                        scopedEntityFallback);
                 recordModelRequestTerminal(
                         cancelledAfterFinalEmit
                                 ? "cancelled"
@@ -3058,7 +4199,8 @@ public class ChatApiController {
                 Runnable postFinalSessionMemory = () -> {
                     captureFinalizedGraph(dtoForCall, persistenceGraphScope, persistedUserMessageId,
                             postFinalAssistantMessageId, streamRagControlProjection.held());
-                    if (!streamRagControlProjection.held() && finalAnswerMemorySaveAllowed) {
+                    if (!streamRagControlProjection.held() && finalAnswerMemorySaveAllowed
+                            && !scopedEntityFallback) {
                         updateRollingSummaryAndMaybePromote(
                                 persistenceSessionId, postFinalAssistantMessageId, req);
                     }
@@ -3530,6 +4672,13 @@ public class ChatApiController {
         return ServerSentEvent.<ChatStreamEvent>builder(e).event(e.type()).build();
     }
 
+    private static Flux<ServerSentEvent<ChatStreamEvent>> rejectActiveStreamBeforeDispatch(
+            HttpServletRequest request, Long sessionId) {
+        String reason = ChatGenerationAdmissionFilter.retireBeforeDispatch(request)
+                ? "run_active_before_dispatch" : "run_active";
+        return errorFinalFlux(reason, sessionId);
+    }
+
     // 종료 쌍 보장: sink 생성 전 조기 반환도 BB와 같은 error -> final 2건을 낸다.
     private static Flux<ServerSentEvent<ChatStreamEvent>> errorFinalFlux(String reasonCode, Long sessionId) {
         return Flux.just(sse(ChatStreamEvent.error(reasonCode)),
@@ -3540,7 +4689,8 @@ public class ChatApiController {
     private static ServerSentEvent<ChatStreamEvent> projectTraceForSubscriber(
             ServerSentEvent<ChatStreamEvent> event, boolean mayReadTraceHtml) {
         ChatStreamEvent data = event == null ? null : event.data();
-        if (mayReadTraceHtml || data == null || data.html() == null) {
+        if (mayReadTraceHtml || data == null || (data.html() == null && data.debugFxSignal() == null
+                && (data.transformerBlocks() == null || data.transformerBlocks().isEmpty()))) {
             return event;
         }
         ChatStreamEvent projected = new ChatStreamEvent(
@@ -3548,7 +4698,7 @@ public class ChatApiController {
                 data.sessionId(), data.answerMode(), data.traceTurnId(),
                 data.learningContext(), data.evidence(), data.statusSignal(),
                 data.traceSignal(), data.scoreDelta(), data.pipelineSnapshot(),
-                data.debugFxSignal(), data.transformerBlocks(), data.selectionEntropySignal(),
+                null, List.of(), data.selectionEntropySignal(),
                 data.generationTermination(), data.observation(), data.evidenceHint(), data.googleSearchRescue());
         return ServerSentEvent.<ChatStreamEvent>builder(projected)
                 .event(event.event()).id(event.id()).retry(event.retry())
@@ -3756,7 +4906,8 @@ public class ChatApiController {
             ModelRuntimeHealthTracker.SemanticTerminalState terminalState,
             boolean persistenceAccepted,
             boolean deliveryAccepted,
-            boolean ragControlHeld) {
+            boolean ragControlHeld,
+            boolean localFallback) {
         if (modelRuntimeHealthTracker == null) {
             return;
         }
@@ -3773,7 +4924,7 @@ public class ChatApiController {
                     timelineId,
                     modelUsed,
                     new ModelRuntimeHealthTracker.SemanticOutcome(
-                            isEligibleSemanticModelAnswer(answer, modelUsed),
+                            !localFallback && isEligibleSemanticModelAnswer(answer, modelUsed),
                             terminalState,
                             verificationPolicy,
                             verifierAccepted,
@@ -3894,6 +5045,7 @@ public class ChatApiController {
         for (int i = causes.size() - 1; i >= 0; i--) {
             for (StackTraceElement frame : causes.get(i).getStackTrace()) {
                 if (frame.getClassName().startsWith("com.example.")
+                        || frame.getClassName().startsWith("ai.abandonware.")
                         || frame.getClassName().startsWith("com.abandonware.")) {
                     return frame.getClassName() + "#" + frame.getMethodName() + ":" + frame.getLineNumber();
                 }
@@ -4185,6 +5337,26 @@ public class ChatApiController {
         return java.util.Map.of();
     }
 
+    private static void emitObservedRagStage(Sinks.Many<ServerSentEvent<ChatStreamEvent>> sink,
+                                             ChatStreamEvent.StatusSignal signal) {
+        switch (signal.code()) {
+            case "question_analysis_started", "search_strategy_started", "source_search_started",
+                    "search_expansion_started", "search_verification_started", "answer_generation_started" ->
+                    emitPublicProgress(sink, signal, signal.code());
+            case "prompt_complete" -> {
+                sink.tryEmitNext(sse(ChatStreamEvent.status(signal)));
+                emitPublicProgress(sink, signal, "answer_preparation_ready");
+            }
+            default -> sink.tryEmitNext(sse(ChatStreamEvent.status(signal)));
+        }
+    }
+
+    private static void emitPublicProgress(Sinks.Many<ServerSentEvent<ChatStreamEvent>> sink,
+                                           ChatStreamEvent.StatusSignal source, String code) {
+        sink.tryEmitNext(sse(ChatStreamEvent.status(ChatStreamEvent.StatusSignal.of(
+                "progress", code, code, source.remainingMs(), source.tookMs(), false))));
+    }
+
     private static void emitDefaultModelWaitStatus(
             Sinks.Many<ServerSentEvent<ChatStreamEvent>> sink,
             com.abandonware.ai.addons.budget.TimeBudget budget,
@@ -4316,12 +5488,18 @@ public class ChatApiController {
     }
 
     private static List<String> chunk(String s, int size) {
-        if (s == null)
+        if (s == null || s.isEmpty())
             return List.of();
         int n = Math.max(1, size);
         List<String> out = new ArrayList<>();
-        for (int i = 0; i < s.length(); i += n) {
-            out.add(s.substring(i, Math.min(s.length(), i + n)));
+        int i = 0;
+        while (i < s.length()) {
+            int end = Math.min(s.length(), i + n);
+            if (end < s.length() && end > i + 1 && Character.isHighSurrogate(s.charAt(end - 1))) {
+                end--;
+            }
+            out.add(s.substring(i, end));
+            i = end;
         }
         return out;
     }
@@ -4474,7 +5652,10 @@ public class ChatApiController {
             String jamminiMode,
             String guardLevel,
             String applicationRequestId,
-            String surface) {
+            String surface,
+            boolean nativeResponse,
+            String codexWebSearchControl,
+            boolean codexRouteAdmitted) {
         return handleChat(
                 uiReq,
                 username,
@@ -4484,7 +5665,7 @@ public class ChatApiController {
                 guardLevel,
                 applicationRequestId,
                 SelectionReplayRequestResolver.Resolved.standard(),
-                surface);
+                surface, nativeResponse, codexWebSearchControl, codexRouteAdmitted);
     }
 
     private ChatResponseDto handleChat(ChatRequestDto uiReq,
@@ -4495,7 +5676,11 @@ public class ChatApiController {
             String guardLevel,
             String applicationRequestId,
             SelectionReplayRequestResolver.Resolved selectionState,
-            String surface) {
+            String surface,
+            boolean nativeResponse,
+            String codexWebSearchControl,
+            boolean codexRouteAdmitted) {
+        TraceStore.put("web.codex.control", codexWebSearchControl);
         bindAttachmentOwnerIfPresent(uiReq, username, preResolvedOwnerKey);
         SelectionEntropy selectionEntropy =
                 Objects.requireNonNull(selectionState, "selectionState").entropy();
@@ -4545,7 +5730,7 @@ public class ChatApiController {
                     applicationRequestId,
                     selectionEntropy,
                     selectionDecisionLedger,
-                    surface);
+                    surface, nativeResponse, codexWebSearchControl, codexRouteAdmitted);
         } finally {
             GuardContextHolder.clear();
         }
@@ -4555,7 +5740,10 @@ public class ChatApiController {
             String preResolvedOwnerKey, String applicationRequestId,
             SelectionEntropy selectionEntropy,
             SelectionDecisionLedger selectionDecisionLedger,
-            String surface) {
+            String surface,
+            boolean nativeResponse,
+            String codexWebSearchControl,
+            boolean codexRouteAdmitted) {
         com.example.lms.debug.DebugEventTracePromotionService.seedRequestedExternalEvidenceLanes(
                 uiReq == null ? null : uiReq.getMessage());
         // 0) ?熬곣뫚????쒖굣???LLM ?筌뤾쑵????怨몄쓧???브퀗?쀧뵳???얜Ŧ堉?嶺뚳퐣瑗???類ｋ펲. ?띠룆흮????롪퍔???
@@ -4594,6 +5782,7 @@ public class ChatApiController {
                 ? null
                 : mergeSessionMetaIntoRequest(priorSession, uiReq);
         ChatRequestDto dto = mergeWithSettings(uiReq);
+        propagateAlwaysSearchNaverBrave(dto, GuardContextHolder.get());
         com.example.lms.service.rag.SelfAskSearchBudget.beginRequest(dto.getExecutionMode());
         publicRequestBudgetGuard.validateChatEffective(dto);
         final boolean __hasAttachments = hasAttachments(dto);
@@ -4653,6 +5842,10 @@ public class ChatApiController {
         __finalUseWeb = __finalUseWeb && !__directSupabaseOperationalJudgment;
         // Plan cap: allowWeb/allowRag
         __finalUseWeb = __finalUseWeb && __allowWebCap;
+        if (priorSession != null && ChatWorkflow.isSessionMaterialRecall(dto)) {
+            __finalUseWeb = false;
+            TraceStore.putInternal("retrieval.ownedSessionMaterialRecall", priorSession.getId());
+        }
         final boolean __finalUseRag = !__localSocialReply && __allowRagCap
                 && Boolean.TRUE.equals(dto.isUseRag())
                 && !__directDebugAnswer
@@ -4696,6 +5889,15 @@ public class ChatApiController {
             throw new java.util.concurrent.CancellationException("run_active");
         }
         ChatRunExecutionContext syncRun = syncStarted.context();
+        syncRun.setCodexWebSearchControl(codexWebSearchControl);
+        if (codexRouteAdmitted) {
+            syncRun.requireChatOAuth(
+                    AttachmentOwnerIdentity.forActor(username, preResolvedOwnerKey).hash(), dto.getModel());
+            if (!"off".equals(codexWebSearchControl)) {
+                syncRun.allowCodexSearch(code -> {});
+            }
+        }
+        if (nativeResponse) syncRun.requireProviderOriginalText();
         // P01_SYNC_ENTER_BEGIN
         final ChatRunRegistry.WorkerLifecycle syncWorkerLifecycle = runRegistry.workerLifecycle(syncRun);
         if (syncWorkerLifecycle != null && !syncWorkerLifecycle.enter()) {
@@ -4705,7 +5907,11 @@ public class ChatApiController {
         // P01_SYNC_ENTER_END
         final var priorWebEvidence = java.util.Optional.ofNullable(runRegistry.priorWebEvidence(syncRun,
                 AttachmentOwnerIdentity.forActor(username, preResolvedOwnerKey).hash())).orElseGet(java.util.List::of);
-        final boolean __reusePriorWeb = !priorWebEvidence.isEmpty() && ChatWorkflow.isPriorWebComparisonRequest(dto);
+        final boolean explicitNoAdditionalSearch = NoEvidenceChatFallback.isExplicitNoAdditionalSearch(dto.getMessage());
+        final boolean __reusePriorWeb = (ChatWorkflow.isLocalPriorWebEvidenceRequest(dto)
+                ? __allowWebCap && publicWebContentAllowed(dto, __budgetContext) : __finalUseWeb)
+                && ChatWorkflow.hasReusablePriorWebEvidence(priorWebEvidence, dto)
+                && ChatWorkflow.isPriorWebEvidenceRequest(dto);
         // 세션 디버그 증거: 어느 종료 경로든 한 번만 기록한다.
         final AtomicBoolean syncTraceOnce = new AtomicBoolean(false);
         final AtomicReference<java.util.Map<String, Object>> syncTraceMetaRef = new AtomicReference<>();
@@ -4734,8 +5940,8 @@ public class ChatApiController {
         }
         // [Jammini Memory Hook] session metadata merge/persist
         if (sessionMeta == null) {
-            // session created/recovered in this request: collect request fields for persist
-            sessionMeta = mergeSessionMetaIntoRequest(session, dto);
+            // Keep the same explicit settings contract as the streaming entry point.
+            sessionMeta = mergeSessionMetaIntoRequest(session, uiReq);
         }
         try {
             session.setSessionMeta(objectMapper.writeValueAsString(sessionMeta));
@@ -4774,15 +5980,32 @@ public class ChatApiController {
             sm = com.example.lms.gptsearch.dto.SearchMode.AUTO;
         final com.example.lms.gptsearch.dto.SearchMode effectiveSearchMode =
                 effectiveSearchMode(dto.getMessage(), sm);
-        boolean performSearch = !__localSocialReply && (__reusePriorWeb && __finalUseWeb || shouldUseWebForSearchMode(
-                dto.getMessage(), effectiveSearchMode, __finalUseWeb, __finalUseRag, searchDecisionService, topKParam,
-                jevDecisionAdvisor));
-        final boolean agentWebAuthority = isAdmin(
+        final boolean agentWebAuthority = !G2BrowserPreviewScope.owns(preResolvedOwnerKey) && isAdmin(
                 org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication());
         final boolean agentWebRequest = agentWebRequestAuthorized(agentWebAuthority);
         GuardContext __preSearchCtx = GuardContextHolder.get();
         markCheapSearchMode(__preSearchCtx, effectiveSearchMode, "sync.preSearch");
-        final String __providerSearchQuery = providerSearchQuery(dto.getMessage());
+        // Multi-turn anchor: same carry contract as the streaming path so a
+        // non-anchored follow-up never drives the prefetch with its raw text.
+        final boolean normallySearch = !__localSocialReply && !__reusePriorWeb
+                && shouldUseWebForSearchMode(dto.getMessage(), effectiveSearchMode, __finalUseWeb,
+                        __finalUseRag, searchDecisionService, topKParam, jevDecisionAdvisor);
+        final String __prefetchAnchorSubject = (!agentWebRequest && !__reusePriorWeb
+                && ChatWorkflow.canReadPreviousTurn(dto)
+                && (normallySearch || mayRecoverFollowUpSearch(
+                        dto.getMessage(), effectiveSearchMode, __finalUseWeb, !nativeResponse)))
+                ? resolveTurnPrefetchAnchorSubject(session, dto.getMessage(), !normallySearch)
+                : null;
+        final boolean performSearch = !__localSocialReply && !explicitNoAdditionalSearch && (__reusePriorWeb || shouldUseWebForTurn(
+                dto.getMessage(), __prefetchAnchorSubject, effectiveSearchMode, __finalUseWeb, normallySearch));
+        final String __anchoredPrefetchMessage = anchoredPrefetchQuery(
+                dto.getMessage(), __prefetchAnchorSubject);
+        if (__prefetchAnchorSubject != null) {
+            TraceStore.put("chatApi.web.prefetch.topicAnchor", true);
+            TraceStore.put("chatApi.web.prefetch.topicAnchorHash",
+                    SafeRedactor.hash12(__prefetchAnchorSubject));
+        }
+        final String __providerSearchQuery = prefetchProviderSearchQuery(dto.getMessage(), __anchoredPrefetchMessage);
         final var controllerPrefetchParent = TraceStore.context();
         final var controllerPrefetchContext = TraceStore.searchContext(controllerPrefetchParent, "retrievalExecutionId");
         final String controllerPrefetchExecutionId = (String) controllerPrefetchContext.get("retrievalExecutionId");
@@ -4825,17 +6048,17 @@ public class ChatApiController {
                         rawSnips = acceptedFallback;
                     }
                 }
+                rawSnips = completeNamedOfficialCoverageSnippets(
+                        dto.getMessage(),
+                        rawSnips,
+                        rescueQuery -> {
+                            NaverSearchService.SearchResult rescueSr =
+                                    webSearchProvider.searchWithTrace(rescueQuery, topKParam);
+                            return rescueSr == null || rescueSr.snippets() == null
+                                    ? java.util.Collections.emptyList()
+                                    : rescueSr.snippets();
+                        });
             }
-            rawSnips = completeNamedOfficialCoverageSnippets(
-                    dto.getMessage(),
-                    rawSnips,
-                    rescueQuery -> {
-                        NaverSearchService.SearchResult rescueSr =
-                                webSearchProvider.searchWithTrace(rescueQuery, topKParam);
-                        return rescueSr == null || rescueSr.snippets() == null
-                                ? java.util.Collections.emptyList()
-                                : rescueSr.snippets();
-                    });
             sr = new NaverSearchService.SearchResult(
                     rawSnips,
                     sr.trace());
@@ -4855,7 +6078,9 @@ public class ChatApiController {
 
         // 4) LLM ?筌뤾쑵??
         final boolean __workflowUseWebForCall = __directUiModeStatusAnswer ? __workflowUseWeb : performSearch;
-        ChatRequestDto dtoForCall = dto.toBuilder()
+        ChatRequestDto scopedAnswerRequest = scopedEntityAnswerRequest(dto, __workflowUseWebForCall);
+        boolean scopedEntityDefault = scopedAnswerRequest != dto;
+        ChatRequestDto dtoForCall = scopedAnswerRequest.toBuilder()
                 .sessionId(session.getId())
                 .useRag(__workflowUseRag)
                 // Override useWebSearch with the final value after attachment heuristic + plan cap
@@ -4880,11 +6105,14 @@ public class ChatApiController {
         final Integer __prefetchMinCitations = (__prefetchCtx == null ? null : __prefetchCtx.getMinCitations());
 
         final String agentEvidenceSession = String.valueOf(session.getId());
-        java.util.function.Function<String, java.util.List<String>> __webSupplier = __reusePriorWeb
-                ? ChatWorkflow.priorWebEvidenceSupplier(priorWebEvidence) : agentWebRequest
+        java.util.function.Function<String, java.util.List<String>> __webSupplier = agentWebRequest
                 ? (com.example.lms.service.ChatWorkflow.WebEvidenceSupplier)
-                    q -> agentPromptSearch(q, topKParam, agentEvidenceSession, performSearch, agentWebAuthority)
+                    q -> agentPromptSearch(q, topKParam, agentEvidenceSession,
+                            performSearch && (!__reusePriorWeb
+                                    || !com.example.lms.service.guard.PIISanitizer.containsPrivateData(q)),
+                            agentWebAuthority)
                 : (q) -> {
+            TraceStore.put("web.codex.control", syncRun.codexWebSearchControl());
             GuardContext __ctx;
             try {
                 __ctx = GuardContextHolder.get();
@@ -4895,15 +6123,22 @@ public class ChatApiController {
             boolean __nowOfficial = (__ctx != null) ? __ctx.isOfficialOnly() : __prefetchOfficial;
             String __nowDomainProfile = (__ctx != null) ? __ctx.getDomainProfile() : __prefetchDomainProfile;
             Integer __nowMinCitations = (__ctx != null) ? __ctx.getMinCitations() : __prefetchMinCitations;
-            String __requestedQuery = q == null || q.isBlank() ? dto.getMessage() : q;
+            // Same non-anchored follow-up contract as the streaming supplier:
+            // re-anchor a request that still resolves to the bare message.
+            String __requestedQuery = effectiveSupplierRequestedQuery(
+                    dto.getMessage(), q, __prefetchAnchorSubject, __anchoredPrefetchMessage);
             String __requestedProviderQuery = providerSearchQuery(__requestedQuery);
+            if (__reusePriorWeb
+                    && com.example.lms.service.guard.PIISanitizer.containsPrivateData(__requestedProviderQuery)) {
+                return java.util.List.of();
+            }
             boolean __prefetchQueryMatches = prefetchQueryIdentityMatches(
                     __providerSearchQuery, __requestedProviderQuery);
             boolean __prefetchScopeMatches = __nowOfficial == __prefetchOfficial
                     && java.util.Objects.equals(__nowDomainProfile, __prefetchDomainProfile)
                     && java.util.Objects.equals(__nowMinCitations, __prefetchMinCitations);
 
-            if (__prefetchQueryMatches && __prefetchScopeMatches) {
+            if (!__reusePriorWeb && __prefetchQueryMatches && __prefetchScopeMatches) {
                 recordPrefetchIdentityDecision(
                         __providerSearchQuery, __requestedProviderQuery, true, true, "reuse");
                 return __prefetched;
@@ -4918,34 +6153,38 @@ public class ChatApiController {
 
             try {
                 String providerQuery = __requestedProviderQuery;
+                int admittedFloor = __nowMinCitations != null && __nowMinCitations > 0
+                        ? Math.min(10, __nowMinCitations)
+                        : 0;
+                int effectiveTopK = Math.max(topKParam, admittedFloor);
                 List<String> snippets = prioritizeDomainEvidenceSnippets(
                         __requestedQuery,
-                        webSearchProvider.search(providerQuery, topKParam));
+                        webSearchProvider.search(providerQuery, effectiveTopK));
                 snippets = completeNamedOfficialCoverageSnippets(
                         __requestedQuery,
                         snippets,
-                        rescueQuery -> webSearchProvider.search(rescueQuery, topKParam));
+                        rescueQuery -> webSearchProvider.search(rescueQuery, effectiveTopK));
                 String fallbackQuery = domainEvidenceFallbackSearchQuery(
                         __requestedQuery, providerQuery, snippets);
-                snippets = fallbackQuery == null
-                        ? snippets
-                        : acceptDomainEvidenceFallbackSnippets(
-                                __requestedQuery,
-                                prioritizeDomainEvidenceSnippets(
-                                        __requestedQuery,
-                                        webSearchProvider.search(fallbackQuery, topKParam)),
-                                snippets);
-                snippets = completeNamedOfficialCoverageSnippets(
-                        __requestedQuery,
-                        snippets,
-                        rescueQuery -> webSearchProvider.search(rescueQuery, topKParam));
+                if (fallbackQuery != null) {
+                    snippets = acceptDomainEvidenceFallbackSnippets(
+                            __requestedQuery,
+                            prioritizeDomainEvidenceSnippets(
+                                    __requestedQuery,
+                                    webSearchProvider.search(fallbackQuery, effectiveTopK)),
+                            snippets);
+                    snippets = completeNamedOfficialCoverageSnippets(
+                            __requestedQuery,
+                            snippets,
+                            rescueQuery -> webSearchProvider.search(rescueQuery, effectiveTopK));
+                }
                 recordWebPrefetchTrace(
                         "sync.retry",
                         true,
                         true,
                         __workflowUseRag,
                         effectiveSearchMode,
-                        topKParam,
+                        effectiveTopK,
                         providerQuery,
                         snippets);
                 return snippets == null ? java.util.List.of() : snippets;
@@ -4975,15 +6214,28 @@ public class ChatApiController {
         dtoForCall.bindVerifiedRequestOwner(AttachmentOwnerIdentity.forActor(username, preResolvedOwnerKey));
         bindGeneralGraphScope(dtoForCall, session, username, preResolvedOwnerKey);
         ChatWorkflow.captureControllerSearchReceipts(dtoForCall, controllerPrefetchStartedAtEpochMs, controllerPrefetchExecutionId);
-        ChatResult result = chatService.continueChat(dtoForCall, __webSupplier);
-        runRegistry.stageWebEvidence(syncRun, dtoForCall.getVerifiedRequestOwnerHash(), result.retainedWebEvidence());
+        var syncDelivery = chatService.acceptedSyncDelivery(preResolvedOwnerKey, "display".equals(surface), chatBlockingScheduler);
+        ChatResult result = chatService.continueChat(dtoForCall, __reusePriorWeb
+                ? ChatWorkflow.priorWebEvidenceSupplier(priorWebEvidence,
+                        explicitNoAdditionalSearch || com.example.lms.service.guard.PIISanitizer.containsPrivateData(__providerSearchQuery)
+                                ? null : __webSupplier)
+                : explicitNoAdditionalSearch ? null : __webSupplier);
+        runRegistry.stageWebEvidence(syncRun, dtoForCall.getVerifiedRequestOwnerHash(),
+                result.retainedWebEvidence(), result.reusedPriorWebEvidence(),
+                result.newlyVerifiedNormativeEvidence());
         boolean finalAnswerMemorySaveAllowed =
                 !Boolean.FALSE.equals(TraceStore.get("finalAnswer.memorySaveAllowed"));
         String semanticFinalContent = result.content();
         semanticFinalContent = ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(
-                TraceStore.getAll(), dtoForCall.getMessage(), semanticFinalContent);
-        RagControlPresentationBoundary.Projection syncRagControlProjection = projectRagControlForUser(
-                semanticFinalContent, __workflowUseWebForCall || __workflowUseRag);
+                TraceStore.getAll(), dtoForCall.getMessage(), semanticFinalContent, result.evidenceMetadata());
+        PublicAnswerSnapshot publicAnswer = freezePublicAnswer(result, semanticFinalContent,
+                semanticFinalContent == null || semanticFinalContent.isBlank(), compactScopedEntityAnswer(
+                scopedEntityDefault, result, projectRagControlForUser(
+                        semanticFinalContent, __workflowUseWebForCall || __workflowUseRag)));
+        var syncRagControlProjection = publicAnswer.presentation();
+        var finalPublicEvidence = publicAnswer.evidence();
+        recordFinalPresentation(syncRagControlProjection);
+        boolean scopedEntityFallback = Boolean.TRUE.equals(TraceStore.get("chat.answer.scopedEntityCompactFallback"));
         String visibleFinalContent = syncRagControlProjection.visibleAnswer();
         String persistableFinalContent = syncRagControlProjection.persistableAnswer();
         try {
@@ -5009,7 +6261,7 @@ public class ChatApiController {
                 : deferredService.persistOrigin(syncRun, completedSession.getId(), persistableFinalContent, understandingPlan);
         boolean syncPersistenceAccepted = assistantMessageId != null;
         if (syncPersistenceAccepted) {
-            syncRun.markPersisted();
+            syncRun.markPersisted(assistantMessageId, null);
         }
         emitFinalizedUnderstanding(understandingPlan, syncRun, assistantMessageId);
         captureFinalizedGraph(dtoForCall, dtoForCall.getGeneralGraphScope(), persistedUserMessageId,
@@ -5017,7 +6269,8 @@ public class ChatApiController {
 
         String modelUsedFinal = ChatModelMetaSupport.resolveModelUsed(result.modelUsed(), dto.getModel(), FALLBACK_MODEL);
         syncModelRef.set(modelUsedFinal);
-        if (!syncRagControlProjection.held() && finalAnswerMemorySaveAllowed) {
+        if (!syncRagControlProjection.held() && finalAnswerMemorySaveAllowed
+                && !scopedEntityFallback) {
             updateRollingSummaryAndMaybePromote(completedSession.getId(), assistantMessageId, dtoForCall);
         }
 
@@ -5039,7 +6292,8 @@ public class ChatApiController {
                 syncSelectionEntropy = writeSelectionEntropyProjection(
                         selectionEntropy, selectionDecisionLedger, true);
             }
-            extraMeta = TraceStore.getAll();
+            extraMeta = new java.util.LinkedHashMap<>(TraceStore.getAll());
+            extraMeta.putAll(syncRun.chatOAuthTrace());
             syncTraceMetaRef.set(extraMeta);
             attachModelRequestAttemptSummary(modelRuntimeHealthTracker, extraMeta, requestTimelineId);
             promoteStageBoundaryDebugEvents("final", extraMeta, "ChatApiController.sync.final");
@@ -5071,7 +6325,7 @@ public class ChatApiController {
                 logSuppressed("sync.failureTags");
             }
             ChatHarmonyTracePostprocessor.enrich(extraMeta, persistableFinalContent, answerModeFinal);
-            if (!syncRagControlProjection.held()) {
+            if (!syncRagControlProjection.held() && !scopedEntityFallback) {
                 clearLocalLlmOperatorActionAfterVisibleSuccess(extraMeta, persistableFinalContent, modelUsedFinal);
             }
             promoteDebugEvents("final", extraMeta, "ChatApiController.sync.final");
@@ -5113,6 +6367,14 @@ public class ChatApiController {
             }
         }
 
+        var persistenceTraceMeta = new java.util.LinkedHashMap<>(extraMeta);
+        var syncExecutionTrace = capturePublicAnswerTrace(persistenceTraceMeta, finalPublicEvidence,
+                traceRequestedModel(dto.getModel(), dtoForCall.getVerifiedRequestOwnerHash()), result.ragUsed(),
+                Math.max(0L, System.currentTimeMillis() - controllerPrefetchStartedAtEpochMs), null);
+        persistenceTraceMeta.put("finalAnswer.publicEvidenceCount", finalPublicEvidence.size());
+        persistenceTraceMeta.put(AnswerExecutionTrace.KEY, syncExecutionTrace);
+        extraMeta = persistenceTraceMeta;
+
         Long traceTurnId = ChatTraceSnapshotPointerPersister.persist(
                 completedSession.getId(),
                 assistantMessageId,
@@ -5123,7 +6385,7 @@ public class ChatApiController {
                 traceHtmlForSnapshot,
                 traceSnapshotStore,
                 historyService,
-                log, exposeTrace, result.evidenceMetadata());
+                log, exposeTrace, finalPublicEvidence);
 
         // Persist answer.mode + traceTurnId snapshot for cross-device badges and deterministic trace open.
         try {
@@ -5175,8 +6437,11 @@ public class ChatApiController {
         }
 
         ChatResponseDto response = new ChatResponseDto(visibleFinalContent, completedSession.getId(), modelUsedFinal, result.ragUsed(),
-                answerModeFinal, traceTurnId, learningContextMeta, result.evidenceMetadata(),
-                syncPipelineSnapshot, syncSelectionEntropy, extraMeta).withGoogleSearchRescue(result.googleSearchRescue());
+                answerModeFinal, traceTurnId, learningContextMeta, finalPublicEvidence,
+                syncPipelineSnapshot, syncSelectionEntropy, extraMeta)
+                .withGoogleSearchRescue(result.googleSearchRescue())
+                .withExecutionTrace(syncExecutionTrace)
+                .withAnswerHeld(syncRagControlProjection.held());
         // A synchronous endpoint has no post-return client ACK. Its bounded
         // delivery-acceptance boundary is successful response construction at
         // the immediate Spring MVC handoff; the stream path never uses this rule.
@@ -5189,15 +6454,24 @@ public class ChatApiController {
                 ModelRuntimeHealthTracker.SemanticTerminalState.COMPLETED,
                 syncPersistenceAccepted,
                 syncResponseHandoffAccepted,
-                syncRagControlProjection.held());
+                syncRagControlProjection.held(),
+                scopedEntityFallback);
         recordModelRequestTerminal("success", requestTimelineId, modelUsedFinal);
         syncRun.recordTerminalWithoutFinal("completed");
         syncOutcomeRef.compareAndSet(null, "completed");
+        if (syncDelivery != null) syncDelivery.capture(response, result.providerCompletion(), requestTimelineId,
+                syncPersistenceAccepted && !syncRagControlProjection.held());
+        if (nativeResponse && syncPersistenceAccepted && !syncRagControlProjection.held()
+                && Objects.equals(visibleFinalContent, result.content())) {
+            response = NativeSyncChatRepresentation.completed(response, result.providerCompletion());
+        }
         completedResponse.set(response);
         });
         if (!durableAccepted) {
             throw new java.util.concurrent.CancellationException("request_cancelled");
         }
+        if (syncDelivery != null) syncDelivery.deliver(durableAccepted,
+                NativeSyncChatRepresentation.acceptedEventId(completedResponse.get(), nativeResponse, requestTimelineId));
         return completedResponse.get();
         } catch (java.util.concurrent.CancellationException cancelled) {
             writeSelectionEntropyProjection(
@@ -5259,6 +6533,81 @@ public class ChatApiController {
     }
 
         // "lc:OpenAiChatModel:..." ?筌먐븍Ф ?꾩렮維쀥젆?
+    static ChatRequestDto scopedEntityAnswerRequest(ChatRequestDto request, boolean webEnabled) {
+        if (!webEnabled || ChatRunExecutionContext.isProviderOriginalTextRequired()
+                || org.springframework.util.StringUtils.hasText(request.getMode())
+                || org.springframework.util.StringUtils.hasText(request.getImageBase64())
+                || (request.getAttachmentIds() != null && !request.getAttachmentIds().isEmpty())
+                || com.example.lms.util.QueryTypeHeuristics.scopedEntityQuestion(request.getMessage()) == null) {
+            return request;
+        }
+        var scoped = request.toBuilder().mode("FACT");
+        if (request.getPolish() == null && "brief".equalsIgnoreCase(request.getResponseLength())) {
+            scoped.polish(false);
+        }
+        return scoped.build();
+    }
+
+    static RagControlPresentationBoundary.Projection compactScopedEntityAnswer(
+            boolean scopedEntityDefault, ChatResult result, RagControlPresentationBoundary.Projection projection) {
+        if (!scopedEntityDefault || projection.held() || result.providerCompletion() != null
+                || !projection.visibleAnswer().startsWith("## 검색 결과 요약")
+                || !"DEGRADE_EVIDENCE_LIST".equals(TraceStore.get("guard.final.action"))) {
+            return projection;
+        }
+        String message = "관련 자료를 찾았지만, 확인된 내용으로 답변을 정리하지 못했어요.";
+        TraceStore.put("chat.answer.scopedEntityCompactFallback", true);
+        return new RagControlPresentationBoundary.Projection(message, message, false, projection.plan());
+    }
+
+    record PublicAnswerSnapshot(RagControlPresentationBoundary.Projection presentation, List<RagEvidenceMetadata> evidence) {}
+
+    static PublicAnswerSnapshot freezePublicAnswer(ChatResult result, String semanticAnswer, boolean missingBody,
+            RagControlPresentationBoundary.Projection presentation) {
+        if (missingBody || presentation.held() || !java.util.Objects.equals(semanticAnswer, presentation.persistableAnswer())) {
+            return new PublicAnswerSnapshot(presentation, List.of());
+        }
+        // ChatResult already owns an immutable list. Verify the entire pair can
+        // be restored before making it visible on either transport.
+        var evidence = result.evidenceMetadata();
+        if (ChatTraceMetaMessageRestorer.encodePublicEvidence(evidence) == null) {
+            TraceStore.put("chatApi.publicEvidenceNotPersistable", true);
+            return new PublicAnswerSnapshot(RagControlPresentationBoundary.Projection.failClosed(null), List.of());
+        }
+        return new PublicAnswerSnapshot(presentation, evidence);
+    }
+
+    static AnswerExecutionTrace capturePublicAnswerTrace(java.util.Map<String, Object> base,
+            List<RagEvidenceMetadata> finalPublicEvidence, String requestedModel, boolean ragUsed,
+            long elapsedMs, Long controllerFirstBodyMs) {
+        var observedTrace = new java.util.LinkedHashMap<>(base);
+        for (String key : List.of("finalAnswer.evidenceReleaseState", "finalAnswer.presentationReason",
+                "rag.evidence.promotion.disabledReason")) {
+            if (TraceStore.get(key) instanceof String value) observedTrace.put(key, value);
+        }
+        observedTrace.put("finalAnswer.publicEvidenceCount", finalPublicEvidence.size());
+        if (controllerFirstBodyMs != null) {
+            var stages = new java.util.ArrayList<>();
+            stages.add(java.util.Map.of("seq", 0L, "stage", "stream_delivery", "step", "controller_first_body",
+                    "component", "ChatApiController", "status", "ok", "durationMs", controllerFirstBodyMs));
+            if (observedTrace.get("orch.events.v1") instanceof List<?> events) stages.addAll(events);
+            observedTrace.put("orch.events.v1", stages);
+        }
+        return AnswerExecutionTrace.capture(observedTrace, requestedModel, ragUsed, elapsedMs);
+    }
+
+    private static void recordFinalPresentation(RagControlPresentationBoundary.Projection projection) {
+        TraceStore.put("finalAnswer.presentationHeld", projection.held());
+        if (projection.plan() != null) {
+            TraceStore.put("finalAnswer.presentationReason", projection.plan().reasonCode());
+        }
+        if (projection.held() && TraceStore.get("finalAnswer.originalReleaseReason") != null) {
+            TraceStore.put("finalAnswer.releaseStatus", "HOLD");
+            TraceStore.put("finalAnswer.releaseAllowed", false);
+            TraceStore.put("finalAnswer.releaseReason", "provisional_presentation_withheld");
+        }
+    }
+
     private RagControlPresentationBoundary.Projection projectRagControlForUser(
             String semanticAnswer,
             boolean ragRequested) {
@@ -5281,6 +6630,131 @@ public class ChatApiController {
     }
 
     // ===== settings merge =====
+    private boolean publicWebAllowed(ChatRequestDto dto, GuardContext guard) {
+        return dto.getSearchMode() != SearchMode.OFF
+                && !NoEvidenceChatFallback.isExplicitNoAdditionalSearch(dto.getMessage())
+                && publicWebContentAllowed(dto, guard);
+    }
+
+    private boolean publicWebContentAllowed(ChatRequestDto dto, GuardContext guard) {
+        return !com.example.lms.service.guard.PIISanitizer.containsPrivateData(dto.getMessage())
+                && !SensitiveTopicDetector.isSensitiveText(dto.getMessage())
+                && !memoOnlyInstruction(dto.getMessage())
+                && (dto.getSearchScopes() == null || dto.getSearchScopes().isEmpty()
+                        || dto.getSearchScopes().contains("web"))
+                && (guard == null || (!guard.isSensitiveTopic()
+                        && !guard.planBool("privacy.boundary.block-web-search", false)))
+                && (searchEnvironment == null
+                        || !searchEnvironment.getProperty("privacy.boundary.block-web-search", Boolean.class, false));
+    }
+
+    NaverSearchService.SearchResult searchPrefetch(String query, int topK, boolean publicSearch,
+            boolean confirmedSubject) {
+        if (!publicSearch) {
+            try {
+                return webSearchProvider.searchWithTrace(query, topK);
+            } finally {
+                TraceStore.putInternal("web.publicLight.identityAnchor", null);
+            }
+        }
+        TraceStore.inc("rag.dynamic.searchCalls");
+        TraceStore.putInternal("web.publicLight", true);
+        TraceStore.putInternal("web.publicLight.confirmedSubject", confirmedSubject);
+        try {
+            return webSearchProvider.searchWithTrace(query, topK);
+        } finally {
+            TraceStore.putInternal("web.publicLight.identityAnchor", null);
+            TraceStore.putInternal("web.publicLight.confirmedSubject", null);
+            TraceStore.putInternal("web.publicLight", null);
+        }
+    }
+
+    boolean decidePublicWebSearch(ChatRequestDto dto, SearchMode mode, boolean webAllowed, int topK) {
+        if (!webAllowed || mode == SearchMode.OFF) {
+            TraceStore.put("chat.search.light.reason", "request_or_policy_blocked");
+            return false;
+        }
+
+        var decisions = searchDecisionService == null ? DEFAULT_SEARCH_DECISION_SERVICE : searchDecisionService;
+        String query = dto.getMessage();
+        var guard = GuardContextHolder.get();
+        if ((guard != null && guard.isSensitiveTopic())
+                || com.example.lms.service.guard.PIISanitizer.containsPrivateData(query)) {
+            TraceStore.put("chat.search.light.reason", "private_or_sensitive_query");
+            return false;
+        }
+        boolean automatic = mode == null || mode == SearchMode.AUTO;
+        boolean explicitVerificationOrStrict = "FACT".equalsIgnoreCase(dto.getMode())
+                || "STRICT".equalsIgnoreCase(dto.getMode())
+                || NoEvidenceChatFallback.hasExplicitUseVerification(dto)
+                || (query != null && query.stripLeading().regionMatches(true, 0, "/strict", 0, 7));
+        if (automatic && !explicitVerificationOrStrict && (NoEvidenceChatFallback.isCasualGreetingOnly(query)
+                || NoEvidenceChatFallback.isLocalSocialReplyRequest(dto)
+                || FollowUpTopicCarryoverHelper.isSessionAliasDeclaration(query))) {
+            TraceStore.put("chat.search.light.reason", "self_contained_chat_task");
+            return false;
+        }
+        var decision = decisions.decide(query, mode, null, topK);
+        boolean evidenceRequired = automatic && !NoEvidenceChatFallback.permitsDynamicDirectAnswer(dto);
+        if (!decision.shouldSearch() && !evidenceRequired) {
+            TraceStore.put("chat.search.light.reason", decision.reason());
+            TraceStore.put("rag.dynamic.route", decision.route().name());
+            TraceStore.put("rag.dynamic.routeReason", decision.reason());
+            return false;
+        }
+        TraceStore.put("chat.search.autoDecision.depth", decision.depth().name());
+        TraceStore.putInternal("web.codex.deepRequested", decision.depth() == SearchDecision.Depth.DEEP);
+        TraceStore.put("chat.search.autoDecision.source", "policy");
+        TraceStore.put("chat.search.light.requested", true);
+        return true;
+    }
+
+    static boolean isPublicChatBrowser(HttpServletRequest request) {
+        if ("chat".equals(request.getHeader("X-Awx-Chat-Surface"))) {
+            return true;
+        }
+        if (!"same-origin".equals(request.getHeader("Sec-Fetch-Site"))) {
+            return false;
+        }
+        String referer = request.getHeader("Referer");
+        if (referer == null) {
+            return false;
+        }
+        try {
+            return "/chat".equals(java.net.URI.create(referer).getPath());
+        } catch (IllegalArgumentException malformed) {
+            return false;
+        }
+    }
+
+    static ChatRequestDto applyAutomaticSearch(ChatRequestDto dto) {
+        var intent = dto.getRetrievalRequestIntent();
+        var snapshot = dto.getChatSettingsSnapshot();
+
+        var requestedMode = dto.getSearchMode();
+        boolean explicitOff = snapshot != null
+                ? Boolean.FALSE.equals(snapshot.request().get("useWebSearch"))
+                        || "OFF".equalsIgnoreCase(java.util.Objects.toString(snapshot.request().get("searchMode"), ""))
+                : (dto.getMessage() != null && requestedMode == SearchMode.OFF)
+                    || (Boolean.TRUE.equals(dto.getWebSearchExplicit()) && Boolean.FALSE.equals(dto.getUseWebSearch()));
+        var mode = explicitOff ? SearchMode.OFF : effectiveSearchMode(dto.getMessage(),
+                requestedMode == SearchMode.OFF ? SearchMode.AUTO : requestedMode);
+        var decision = DEFAULT_SEARCH_DECISION_SERVICE.decide(dto.getMessage(), mode, null, dto.getWebTopK());
+        boolean direct = decision.route() == DynamicRagRoute.DIRECT_ANSWER
+                && NoEvidenceChatFallback.permitsDynamicDirectAnswer(dto);
+        boolean alwaysSearch = !explicitOff && !direct && decision.route() != DynamicRagRoute.LITE_RAG;
+        return dto.toBuilder().searchMode(mode).useWebSearch(!explicitOff && !direct)
+                .alwaysSearchNaverBrave(alwaysSearch).googleSearchRescueEnabled(false)
+                .retrievalRequestIntent(new ChatRequestDto.RetrievalRequestIntent(explicitOff ? false : null,
+                        intent == null ? dto.getUseRag() : intent.rag()))
+                .build();
+    }
+
+    private ChatRequestDto mergeForStream(ChatRequestDto request, boolean automaticPublicSearch) {
+        ChatRequestDto resolved = mergeWithSettings(request);
+        return automaticPublicSearch ? applyAutomaticSearch(resolved) : resolved;
+    }
+
     private ChatRequestDto mergeWithSettings(ChatRequestDto ui) {
         if (chatDefaultsProperties == null) // Direct legacy fixtures do not create a Spring properties bean.
             return ChatRequestSettingsMerger.merge(ui, settingsService.getAllSettings(), defaultUseRag, log);
@@ -5292,6 +6766,34 @@ public class ChatApiController {
         return resolved.request();
     }
 
+    /**
+     * Propagate the effective always-search flag into the guard context so
+     * pre-workflow plan selection and budget projection observe the same value
+     * ChatWorkflow re-derives at generation time. Resolution order mirrors the
+     * workflow precedence (request flag, then the bound settings snapshot
+     * user > admin > factory); an unresolved flag leaves the context untouched
+     * instead of clobbering an existing binding.
+     */
+    static void propagateAlwaysSearchNaverBrave(ChatRequestDto dto, GuardContext context) {
+        if (dto == null || context == null) {
+            return;
+        }
+        Boolean flag = dto.getAlwaysSearchNaverBrave();
+        var snapshot = dto.getChatSettingsSnapshot();
+        if (flag == null && snapshot != null) {
+            for (Map<String, Object> tier : Arrays.asList(
+                    snapshot.user(), snapshot.admin(), snapshot.factory())) {
+                if (tier != null && tier.get("alwaysSearchNaverBrave") instanceof Boolean resolved) {
+                    flag = resolved;
+                    break;
+                }
+            }
+        }
+        if (flag != null) {
+            context.setAlwaysSearchNaverBrave(flag);
+        }
+    }
+
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.example.lms.service.rag.graph.GeneralGraphSourceAuthority generalGraphSourceAuthority;
 
@@ -5299,12 +6801,28 @@ public class ChatApiController {
     private com.example.lms.service.rag.graph.BrainStateChatWorkflowAspect generalGraphCapture;
 
     private void restoreAttachmentSelection(ChatRequestDto request,ChatSession session,String username,String ownerKey){
-        if(request==null||session==null||hasAttachments(request)||generalGraphSourceAuthority==null
-                ||!ChatAttachmentQuestionDetector.looksLikeAttachmentQuestion(request.getMessage()))return;
+        if(request==null||session==null||hasAttachments(request)||generalGraphSourceAuthority==null)return;
+        if (explicitNamedWebDocument(request.getMessage())
+                || FollowUpTopicCarryoverHelper.hasExplicitTopicShift(request.getMessage(), null)) return;
+        boolean literal = ChatAttachmentQuestionDetector.looksLikeAttachmentQuestion(request.getMessage());
+        if (!literal && (!ChatWorkflow.canReadPreviousTurn(request)
+                || !ChatWorkflow.isAttachmentFieldRecallQuestion(request.getMessage()))) return;
         try{
             com.example.lms.service.rag.graph.GeneralGraphScope.authorize(session,username,ownerKey)
-                .ifPresent(scope->request.setAttachmentIds(generalGraphSourceAuthority.selectedAttachmentIds(scope)));
+                .ifPresent(scope -> {
+                    if (!literal && historyService.getRecentHistoryWindow(session.getId(), 7)
+                            .map(turns -> ChatWorkflow.previousAttachmentFieldRequest(request.getMessage(), turns))
+                            .isEmpty()) return;
+                    var selected = generalGraphSourceAuthority.selectedAttachmentIds(scope);
+                    if (selected.isEmpty() || (!literal && selected.size() != 1)) return;
+                    request.setAttachmentIds(selected);
+                    bindAttachmentOwnerIfPresent(request, username, ownerKey);
+                });
         }catch(RuntimeException unavailable){TraceStore.put("attachment.selection.restore","unavailable");}
+    }
+
+    static boolean explicitNamedWebDocument(String message) {
+        return com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(message) != null;
     }
 
     private void captureFinalizedGraph(ChatRequestDto request, com.example.lms.service.rag.graph.GeneralGraphScope scope,
@@ -5365,9 +6883,18 @@ public class ChatApiController {
     }
 
     private void validateEffectiveBudgetEarly(ChatRequestDto request) {
-        applyStoredSessionMetaForProjection(request);
+        validateEffectiveBudgetEarly(request, true);
+    }
+
+    private void validateEffectiveBudgetEarly(ChatRequestDto request, boolean includeStoredSession) {
+        validateEffectiveBudgetEarly(request, includeStoredSession, false);
+    }
+
+    private void validateEffectiveBudgetEarly(ChatRequestDto request, boolean includeStoredSession,
+                                             boolean automaticPublicSearch) {
+        if (includeStoredSession) applyStoredSessionMetaForProjection(request);
         try {
-            publicRequestBudgetGuard.validateChatEffective(mergeWithSettings(request));
+            publicRequestBudgetGuard.validateChatEffective(mergeForStream(request, automaticPublicSearch));
         } catch (PublicRequestBudgetGuard.Rejection rejection) {
             throw rejection;
         } catch (RuntimeException deferredSettingsFailure) {
@@ -5378,11 +6905,15 @@ public class ChatApiController {
 
     private void validateProjectedBudgetBeforeStream(ChatRequestDto request,
                                                      String jamminiMode,
-                                                     String guardLevel) {
-        applyStoredSessionMetaForProjection(request);
-        ChatRequestDto dto = mergeWithSettings(request);
+                                                     String guardLevel,
+                                                     boolean includeStoredSession,
+                                                     boolean identityDiscoveryAllowed,
+                                                     boolean automaticPublicSearch) {
+        if (includeStoredSession) applyStoredSessionMetaForProjection(request);
+        ChatRequestDto dto = mergeForStream(request, automaticPublicSearch);
         com.example.lms.service.rag.SelfAskSearchBudget.beginRequest(dto.getExecutionMode());
         GuardContext context = GuardContext.defaultContext();
+        propagateAlwaysSearchNaverBrave(dto, context);
         if (jamminiMode != null && !jamminiMode.isBlank()) {
             context.setHeaderMode(jamminiMode);
             context.setMode(jamminiMode);
@@ -5422,8 +6953,15 @@ public class ChatApiController {
             AnswerMode answerMode = AnswerMode.fromString(dto.getMode());
             QueryDomain queryDomain = context.isSensitiveTopic() ? QueryDomain.SENSITIVE : QueryDomain.GENERAL;
             if (workflowOrchestrator != null && !localSocialReply) {
+                boolean autoDefaultPlan = (jamminiMode == null || jamminiMode.isBlank()
+                        || "S1".equalsIgnoreCase(jamminiMode))
+                        && !Boolean.TRUE.equals(dto.getOfficialSourcesOnly())
+                        && !org.springframework.util.StringUtils.hasText(dto.getDomainProfile());
+                TraceStore.putInternal("chat.plan.autoSelectedDefault", autoDefaultPlan);
+                boolean identityDiscovery = identityDiscoveryAllowed
+                        && prefersAutomaticIdentityPlan(dto, answerMode, hasAttachments, jamminiMode, guardLevel);
                 workflowOrchestrator.ensurePlanSelected(
-                        context, answerMode, queryDomain, dto.getMessage(), hasAttachments);
+                        context, answerMode, queryDomain, dto.getMessage(), hasAttachments, identityDiscovery);
             }
             if (!localSocialReply && planHintApplier != null && context.getPlanId() != null) {
                 planHints = planHintApplier.load(context.getPlanId());
@@ -5442,13 +6980,14 @@ public class ChatApiController {
         boolean directLiteral = ChatWorkflow.isDirectLiteralAnswerRequest(dto.getMessage());
         boolean directModeStatus = ChatWorkflow.isCurrentModeStatusRequest(dto.getMessage());
         boolean directSupabase = ChatWorkflow.isSupabaseOperationalJudgmentRequest(dto.getMessage());
-        boolean finalWeb = !localSocialReply && !(hasAttachments && attachmentQuestion)
+        boolean finalWeb = (!localSocialReply || automaticPublicSearch) && !(hasAttachments && attachmentQuestion)
                 && requestedWeb
                 && !directDebug
                 && !directLiteral
                 && !directModeStatus
                 && !directSupabase
-                && allowWeb;
+                && allowWeb
+                && (!automaticPublicSearch || publicWebAllowed(dto, context));
         boolean finalRag = !localSocialReply && allowRag
                 && Boolean.TRUE.equals(dto.isUseRag())
                 && !directDebug
@@ -5657,6 +7196,7 @@ public class ChatApiController {
                 objectMapper,
                 settingsService.getAllSettings(),
                 isAdmin && traceOwner && (debug || exposeTrace),
+                traceOwner,
                 log);
     }
 
@@ -5689,11 +7229,14 @@ public class ChatApiController {
             }
             if (jsonPointer == null || jsonPointer.assistantMessageId() == null) return ResponseEntity.notFound().build();
             Long assistant = jsonPointer.assistantMessageId();
-            if (session.getMessages().stream().noneMatch(m -> "assistant".equals(m.getRole()) && assistant.equals(m.getId())))
+            String pointerSnapshotId = jsonPointer.snapshotId();
+            var authorizedTraces = detail.turnTraces().stream()
+                    .filter(trace -> pointerSnapshotId.equals(trace.snapshotId())).toList();
+            if (authorizedTraces.size() != 1 || !assistant.equals(authorizedTraces.get(0).turnId()))
                 return ResponseEntity.notFound().build();
             return ResponseEntity.ok().header("Cache-Control", "no-store").body(
                     Map.of("traceTurnId", pointerMessageId, "assistantMessageId", assistant,
-                            "snapshotId", jsonPointer.snapshotId(), "diagnostics", jsonPointer.diagnostics()));
+                            "snapshotId", pointerSnapshotId, "diagnostics", jsonPointer.diagnostics()));
         }
         var matches = detail.turnTraces().stream().filter(t -> snapshotId.equals(t.snapshotId())).toList();
         if (matches.size() != 1) return ResponseEntity.notFound().build();
@@ -5798,6 +7341,17 @@ public class ChatApiController {
                 message == null ? 0 : message.length());
     }
 
+    private String traceRequestedModel(String requestedId, String ownerHash) {
+        if (requestedId == null || modelCatalog == null) return null;
+        try {
+            if (modelCatalog.isRegisteredOAuthModel(requestedId, ownerHash)) return requestedId;
+            return modelCatalog.observedServerChoices().stream().anyMatch(choice -> requestedId.equals(choice.id()))
+                    ? requestedId : null;
+        } catch (RuntimeException unreadableCatalog) {
+            return null;
+        }
+    }
+
     private static String safeTraceStage(String stage) {
         String label = SafeRedactor.traceLabel(stage);
         return (label == null || label.isBlank()) ? "unknown" : label;
@@ -5807,8 +7361,20 @@ public class ChatApiController {
     public record MessageDto(Long turnId, String role, String content, LocalDateTime timestamp,
             @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
             ChatStreamEvent.ExecutionModeSnapshot executionMode,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+            List<com.example.lms.dto.RagEvidenceMetadata> evidence,
             @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_EMPTY)
-            List<com.example.lms.dto.RagEvidenceMetadata> evidence) {
+            List<ChatStreamEvent.PlanStageSnapshot> planStages,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+            Boolean legacyTrace,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+            com.example.lms.dto.AnswerExecutionTrace executionTrace) {
+        public MessageDto(Long turnId, String role, String content, LocalDateTime timestamp,
+                          ChatStreamEvent.ExecutionModeSnapshot executionMode,
+                          List<com.example.lms.dto.RagEvidenceMetadata> evidence,
+                          List<ChatStreamEvent.PlanStageSnapshot> planStages, Boolean legacyTrace) {
+            this(turnId, role, content, timestamp, executionMode, evidence, planStages, legacyTrace, null);
+        }
         public MessageDto(Long turnId, String role, String content, LocalDateTime timestamp) {
             this(turnId, role, content, timestamp, null, null);
         }
@@ -5816,11 +7382,18 @@ public class ChatApiController {
                           ChatStreamEvent.ExecutionModeSnapshot executionMode) {
             this(turnId, role, content, timestamp, executionMode, null);
         }
+        public MessageDto(Long turnId, String role, String content, LocalDateTime timestamp,
+                          ChatStreamEvent.ExecutionModeSnapshot executionMode,
+                          List<com.example.lms.dto.RagEvidenceMetadata> evidence) {
+            this(turnId, role, content, timestamp, executionMode, evidence, null, null);
+        }
         public MessageDto {
-            if (!"assistant".equals(role) || turnId == null || turnId <= 0L
-                    || executionMode == null || executionMode.requested() == null) executionMode = null;
-            evidence = "assistant".equals(role) && turnId != null && turnId > 0L && evidence != null
-                    ? List.copyOf(evidence) : null;
+            boolean assistant = "assistant".equals(role) && turnId != null && turnId > 0L;
+            if (!assistant || executionMode == null || executionMode.requested() == null) executionMode = null;
+            evidence = assistant && evidence != null ? List.copyOf(evidence) : null;
+            planStages = assistant && planStages != null ? List.copyOf(planStages) : null;
+            legacyTrace = assistant && Boolean.TRUE.equals(legacyTrace) ? true : null;
+            if (!assistant) executionTrace = null;
         }
     }
 
@@ -5837,15 +7410,27 @@ public class ChatApiController {
      */
     private void captureChatSettings(ChatRequestDto request, String ownerKey) {
         if (chatPreferenceService == null || chatDefaultsProperties == null || request.getChatSettingsSnapshot() != null) return;
+        Map<String, Object> requestValues = new LinkedHashMap<>(ChatRequestSettingsMerger.requestValues(request));
+        if (request.getUseVerification() != null) {
+            requestValues.put("useVerification", request.getUseVerification());
+        }
+        if (G2BrowserPreviewScope.owns(ownerKey)) {
+            request.bindChatSettingsSnapshot(new ChatRequestDto.ChatSettingsSnapshot(Map.of(), Map.of(),
+                    Map.copyOf(requestValues), chatDefaultsProperties.values(), null));
+            return;
+        }
         String cookieOwner = com.example.lms.web.OwnerKeyBootstrapFilter.usableOwnerKey(ownerKey);
+        String ownerMemoryScope = cookieOwner == null ? null : AttachmentOwnerIdentity.forAnonymous(cookieOwner).hash();
         Map<String, Object> preferences = cookieOwner == null ? Map.of()
-                : chatPreferenceService.read(AttachmentOwnerIdentity.forAnonymous(cookieOwner).hash()).overrides();
+                : chatPreferenceService.read(ownerMemoryScope).overrides();
         var auth = org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
         String actor = auth == null || !auth.isAuthenticated() ? null : auth.getName();
-        var factory = modelCatalog == null || cookieOwner == null ? chatDefaultsProperties.values()
+        var factory = modelCatalog == null || cookieOwner == null || request.getSessionId() != null
+                ? chatDefaultsProperties.values()
                 : modelCatalog.firstSessionDefaults(chatDefaultsProperties.values(), AttachmentOwnerIdentity.forActor(actor, cookieOwner).hash());
         request.bindChatSettingsSnapshot(new ChatRequestDto.ChatSettingsSnapshot(preferences,
-                settingsService.getChatAdminOverrides(), ChatRequestSettingsMerger.requestValues(request), factory));
+                settingsService.getChatAdminOverrides(), Map.copyOf(requestValues), factory,
+                ownerMemoryScope));
     }
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)

@@ -1,6 +1,7 @@
 package com.example.lms.api;
 
 import com.example.lms.dto.ChatRequestDto;
+import com.example.lms.llm.ChatGptOAuthRegistration;
 import com.example.lms.llm.ModelCapabilities;
 import com.example.lms.service.SettingsService;
 import com.example.lms.trace.SafeRedactor;
@@ -21,8 +22,9 @@ public final class ChatRequestSettingsMerger {
         Map<String, Object> input = requestValues(ui);
         Map<String, Object> original = ui.getChatSettingsSnapshot() == null ? input : ui.getChatSettingsSnapshot().request();
         var snapshot = ui.getChatSettingsSnapshot();
-        Map<String, Object> values = new java.util.LinkedHashMap<>(
-                snapshot == null || snapshot.factory() == null ? factory.values() : snapshot.factory());
+        Map<String, Object> factoryValues =
+                snapshot == null || snapshot.factory() == null ? factory.values() : snapshot.factory();
+        Map<String, Object> values = new java.util.LinkedHashMap<>(factoryValues);
         Map<String, String> sources = new java.util.LinkedHashMap<>();
         values.keySet().forEach(key -> sources.put(key, "FACTORY"));
         for (var tier : java.util.List.of(admin, user)) {
@@ -47,6 +49,27 @@ public final class ChatRequestSettingsMerger {
         }
         normalizePairs(values, pairIntent, sources, original.containsKey("model") || original.containsKey("modelSelectionMode")
                 ? "REQUEST" : "SESSION");
+        String modelSelectionMode = String.valueOf(values.get("modelSelectionMode"));
+        boolean pinnedExplicitOauthRequest = "oauth_api".equals(modelSelectionMode)
+                && "REQUEST".equals(sources.get("model"));
+        if (!"strict".equals(modelSelectionMode) && !pinnedExplicitOauthRequest
+                && values.get("model") instanceof String model) {
+            // Non-strict retirement fallback: retired 5.6 slugs inherited from stored tiers resolve
+            // to the admitted Sol ladder, while explicit REQUEST oauth_api selections remain pinned.
+            String sol = ChatGptOAuthRegistration.DEFAULT_MAIN_MODEL;
+            String preferredOauthRoute = factoryValues.get("model") instanceof String factoryModel
+                    && ChatGptOAuthRegistration.isRoute(factoryModel)
+                    ? factoryModel
+                    : ChatGptOAuthRegistration.route(sol);
+            values.put("model", switch (model) {
+                case "chatgpt-oauth:gpt-5.6-luna", "chatgpt-oauth:gpt-5.6-sol" ->
+                        "oauth_api".equals(modelSelectionMode) ? ChatGptOAuthRegistration.route(sol)
+                                : preferredOauthRoute;
+                case "gpt-5.6-luna", "gpt-5.6-sol" -> sol;
+                case "openai:gpt-5.6-luna", "openai:gpt-5.6-sol" -> "openai:" + sol;
+                default -> model;
+            });
+        }
         Map<String, Object> valid = com.example.lms.service.ChatPreferenceService.validate(values);
         ChatRequestDto normalized = ui.toBuilder().model((String) valid.get("model"))
                 .modelSelectionMode((String) valid.get("modelSelectionMode"))
@@ -59,6 +82,7 @@ public final class ChatRequestSettingsMerger {
                 .maxTokens(((Number) valid.get("maxTokens")).intValue())
                 .useRag((Boolean) valid.get("useRag")).useWebSearch((Boolean) valid.get("useWebSearch"))
                 .googleSearchRescueEnabled((Boolean) valid.get("googleSearchRescueEnabled"))
+                .alwaysSearchNaverBrave((Boolean) valid.get("alwaysSearchNaverBrave"))
                 .searchMode(com.example.lms.gptsearch.dto.SearchMode.valueOf((String) valid.get("searchMode")))
                 .ragAnswerPolicy((String) valid.get("ragAnswerPolicy"))
                 .customInstructions((String) valid.get("customInstructions"))
@@ -111,6 +135,7 @@ public final class ChatRequestSettingsMerger {
         put(values, "maxTokens", ui.getMaxTokens()); put(values, "useRag", ui.getUseRag());
         put(values, "useWebSearch", ui.getUseWebSearch());
         put(values, "googleSearchRescueEnabled", ui.getGoogleSearchRescueEnabled());
+        put(values, "alwaysSearchNaverBrave", ui.getAlwaysSearchNaverBrave());
         if (ui.isSearchModeExplicit()) values.put("searchMode", ui.getSearchMode().name());
         put(values, "ragAnswerPolicy", ui.getRagAnswerPolicy());
         // An explicit empty instruction clears the session value rather than inheriting it.

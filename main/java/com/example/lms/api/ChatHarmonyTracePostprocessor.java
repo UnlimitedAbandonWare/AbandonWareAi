@@ -1,14 +1,19 @@
 package com.example.lms.api;
 
+import com.example.lms.dto.RagEvidenceMetadata;
 import com.example.lms.search.TraceStore;
+import com.example.lms.service.rag.RagEvidenceAttributionService;
+import com.example.lms.service.verbosity.VerbosityDetector;
 import com.example.lms.trace.SafeRedactor;
 
-import java.util.Collection;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -17,6 +22,35 @@ final class ChatHarmonyTracePostprocessor {
     private static final Pattern USER_TOKEN = Pattern.compile("[\\p{L}\\p{Nd}]{2,}");
     private static final Pattern PUBLIC_CITATION_MARKER =
             Pattern.compile("(?<![A-Za-z0-9])\\[(?:W|V|D)\\d{1,3}](?![A-Za-z0-9])");
+    private static final String CITATION_HTTP_DESTINATION = "\\((https?://[^\\s)]+)\\)";
+    private static final String CITATION_MARKER_NAME = "[WVD]\\d{1,3}";
+    private static final Pattern CITATION_FENCE_OPEN = Pattern.compile(
+            "[ ]{0,3}(?:(~{3,})(?!~)[^\\r\\n]*|(`{3,})(?!`)[^`\\r\\n]*)");
+    private static final Pattern CITATION_FENCE_CLOSE = Pattern.compile("[ ]{0,3}(~{3,}|`{3,})[ \\t]*");
+    private static final Pattern CITATION_ATX_HEADING = Pattern.compile("[ ]{0,3}#{1,6}(?:[ \\t]+.*|[ \\t]*)");
+    private static final Pattern CITATION_SETEXT_UNDERLINE = Pattern.compile("[ ]{0,3}(?:=+|-+)[ \\t]*");
+    private static final Pattern CITATION_THEMATIC_BREAK = Pattern.compile(
+            "[ ]{0,3}(?:(?:\\*[ \\t]*){3,}|(?:-[ \\t]*){3,}|(?:_[ \\t]*){3,})");
+    private static final Pattern CITATION_LIST_ITEM = Pattern.compile(
+            "[ ]{0,3}(?:[-+*]|\\d{1,9}[.)])(?:[ \\t]+.*|[ \\t]*)");
+    private static final Pattern CITATION_INTERRUPTING_LIST_ITEM = Pattern.compile("[ ]{0,3}(?:[-+*]|1[.)])[ \\t]+\\S");
+    private static final String CITATION_REFERENCE_SUFFIX =
+            "[ \\t]*\\[(?!" + CITATION_MARKER_NAME + "])(?<reference>[^]\\r\\n]*)]";
+    private static final Pattern CITATION_REFERENCE_LINK = Pattern.compile(
+            CITATION_REFERENCE_SUFFIX, Pattern.CASE_INSENSITIVE);
+    private static final Pattern PUBLIC_CITATION_LINK = Pattern.compile(
+            "(?<!\\\\)\\[(?<marker>" + CITATION_MARKER_NAME + ")]"
+                    + "(?:\\((?<destination>(?:[^()\\r\\n]|\\([^()\\r\\n]*\\))*)\\)"
+                    + "|" + CITATION_REFERENCE_SUFFIX + ")?",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern CITATION_REFERENCE_DEFINITION_LINE = Pattern.compile(
+            "(?:\\A|(?<=[\\r\\n]))[ \\t>]*(?:(?:[-+*]|\\d+[.)])[ \\t]+[ \\t>]*)*"
+                    + "\\[(?<label>[^]\\r\\n]+)]:[ \\t]*[^\\r\\n]*");
+    private static final Pattern MARKDOWN_DESTINATION = Pattern.compile(
+            "(?:<(?<angle>[^<>\\s]+)>|(?<plain>[^\\s]+?))"
+                    + "(?:[ \\t]+(?:\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|\\([^()\\r\\n]*\\)))?");
+    private static final Pattern PUBLIC_CITATION_SUFFIX =
+            Pattern.compile(PUBLIC_CITATION_MARKER.pattern() + "(?:" + CITATION_HTTP_DESTINATION + ")?");
     private static final Pattern DIRECT_CONDITIONAL_HOLD_REQUEST = Pattern.compile(
             "\\bif\\b(?=[^\\r\\n]{0,200}\\bofficial\\b)"
                     + "(?=[^\\r\\n]{0,200}\\b(?:evidence|source|verification)\\b)"
@@ -44,6 +78,19 @@ final class ChatHarmonyTracePostprocessor {
                     + "|한\\s*문단(?:으로)?\\s*(?:요약|정리|설명|작성)\\s*(?:해\\s*(?:줘|주세요)|하(?:라|세요))[^\\r\\n]{0,240}(?:마지막|끝)에[^.!?\\r\\n]{0,120}한\\s*줄"
                     + "|(?:각\\s*(?:항목|결과|사례)(?:에(?:는)?|마다|별로)|(?:항목|결과|사례)(?:마다|별로))(?:(?!(?:전체|최종|종합)\\s*(?:결론|답변?|요약))[^,，;；.!?]){0,48}한\\s*줄(?:로|씩)?"
                     + "|(?:한|두)\\s*문장(?:으로|만)?\\s*(?:답하지|말하지)\\s*말)",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern DIAGNOSTIC_HEADING = Pattern.compile(
+            "^(?:#{1,6}\\s+|\\*\\*)?(?:진단|orchestration auto report|auto report \\(orch\\.autoReport\\.text\\)"
+                    + "|fix hints(?: \\(auto\\))?|tracestore keys \\(selected\\))(?:\\*\\*)?\\s*:?$",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern DIAGNOSTIC_FIELD = Pattern.compile(
+            "^(?:[-*]\\s+)?(?:rid|sessionId|guard\\.[\\w.]+|orch\\.[\\w.]+|plan\\.[\\w.]+"
+                    + "|aux\\.[\\w.]+|web\\.failsoft\\.[\\w.]+)\\s*[:=].*$"
+                    + "|^reason\\s*=\\s*weak_draft_high_evidence\\b.*$"
+                    + "|^\\[?(?:SRC:WEB|WEB:NOFILTER_SAFE)]?$",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern REPORT_FIELD = Pattern.compile(
+            "^(?:[-*]\\s+)?(?:plan|mode|aux|guard|webfailsoft|missing)\\s*[:=].*$",
             Pattern.CASE_INSENSITIVE);
     private static final String NO_RELEVANT_EVIDENCE_ANSWER =
             "검색 결과가 질문과 충분히 맞지 않아 답변을 구성하기 어렵습니다.";
@@ -77,11 +124,29 @@ final class ChatHarmonyTracePostprocessor {
     }
 
     static String shapeAnswerForUserInstruction(Map<String, Object> meta, String userQuery, String answer) {
+        return shapeAnswerForUserInstruction(meta, userQuery, answer, List.of());
+    }
+
+    static String shapeAnswerForUserInstruction(Map<String, Object> meta, String userQuery, String answer,
+                                                List<RagEvidenceMetadata> finalEvidence) {
+        String cleanedAnswer = exactOutputContractApplies(meta, userQuery, answer)
+                ? answer
+                : removeUnboundCitationLinks(answer, finalEvidence);
+        if (answer != null && !answer.isBlank() && cleanedAnswer.isBlank()) {
+            return NO_RELEVANT_EVIDENCE_ANSWER;
+        }
+        answer = cleanedAnswer;
         String text = answer == null ? "" : answer.trim();
         if (text.isBlank()) {
             return answer;
         }
         if (meta != null && Boolean.FALSE.equals(meta.get("finalAnswer.releaseAllowed"))) {
+            String visible = stripInternalDiagnostics(text);
+            return visible.equals(text) ? answer : visible.isBlank() ? NO_RELEVANT_EVIDENCE_ANSWER : visible;
+        }
+        if (exactHistoryFallback(meta)
+                && "exact_remembered_values".equals(meta.get("chat.historyFallback.answerKind"))
+                && SafeRedactor.hash12(text).equals(meta.get("chat.historyFallback.valueHash"))) {
             return answer;
         }
         if (exactRequestedOutputAlreadySatisfied(userQuery, text)) {
@@ -129,12 +194,16 @@ final class ChatHarmonyTracePostprocessor {
                     text.length(), text.length(), originalSentenceCount, originalSentenceCount);
             return answer;
         }
-        if (internalDiagnosticOnlyAnswer(text)) {
-            int originalSentenceCount = sentenceCount(text);
-            traceShape(meta, true, "internal_diagnostic_answer_suppressed",
-                    text.length(), NO_RELEVANT_EVIDENCE_ANSWER.length(),
-                    originalSentenceCount, sentenceCount(NO_RELEVANT_EVIDENCE_ANSWER));
-            return NO_RELEVANT_EVIDENCE_ANSWER;
+        String visible = stripInternalDiagnostics(text);
+        if (!visible.equals(text)) {
+            if (visible.isBlank()) {
+                visible = NO_RELEVANT_EVIDENCE_ANSWER;
+            }
+            traceShape(meta, true, visible.equals(NO_RELEVANT_EVIDENCE_ANSWER)
+                            ? "internal_diagnostic_answer_suppressed" : "internal_diagnostics_removed",
+                    text.length(), visible.length(), sentenceCount(text), sentenceCount(visible));
+            text = visible;
+            answer = visible;
         }
         String citationCleaned = stripUnsupportedCitationMarkers(meta, text);
         if (!citationCleaned.equals(text)) {
@@ -306,19 +375,425 @@ final class ChatHarmonyTracePostprocessor {
                 && lower.contains("request-local evidence");
     }
 
+    private static boolean exactOutputContractApplies(Map<String, Object> meta, String userQuery, String answer) {
+        String text = answer == null ? "" : answer.trim();
+        if (text.isBlank()) {
+            return false;
+        }
+        if (exactHistoryFallback(meta)
+                && "exact_remembered_values".equals(meta.get("chat.historyFallback.answerKind"))
+                && SafeRedactor.hash12(text).equals(meta.get("chat.historyFallback.valueHash"))) {
+            return true;
+        }
+        if (exactRequestedOutputAlreadySatisfied(userQuery, text)) {
+            return true;
+        }
+        String exactOutput = exactRequestedOutput(userQuery, text);
+        if (evidenceNeededExactCandidate(exactOutput)) {
+            exactOutput = null;
+        }
+        if (exactOutput != null) {
+            return true;
+        }
+        String exactOneWordOutput = exactOneWordRequestedOutput(userQuery, text);
+        if (evidenceNeededExactCandidate(exactOneWordOutput)) {
+            exactOneWordOutput = null;
+        }
+        return exactOneWordOutput != null;
+    }
+
+    private static String removeUnboundCitationLinks(String answer, List<RagEvidenceMetadata> finalEvidence) {
+        if (answer == null || answer.isBlank()) return answer;
+        String source = removeCitationReferenceDefinitionLines(answer, Set.of(), true);
+        boolean citationRemoved = !source.equals(answer);
+        List<CitationSpan> literals = citationLiteralSpans(source);
+        boolean referenceDefinitions = !citationReferenceDefinitions(source, literals).isEmpty();
+        Matcher link = PUBLIC_CITATION_LINK.matcher(source).useTransparentBounds(true);
+        Set<String> removedReferenceLabels = new HashSet<>();
+        StringBuilder cleaned = new StringBuilder(source.length());
+        int position = 0;
+        for (CitationSpan prose : citationProseSpans(source, literals)) {
+            link.region(prose.start(), prose.end());
+            while (link.find()) {
+                String replacement = citationLinkReplacement(
+                        source, link, finalEvidence, referenceDefinitions, removedReferenceLabels);
+                citationRemoved |= replacement.isEmpty();
+                cleaned.append(source, position, link.start()).append(replacement);
+                position = link.end();
+            }
+        }
+        String result = cleaned.append(source, position, source.length()).toString();
+        result = removeCitationReferenceDefinitionLines(result, removedReferenceLabels, false);
+        return citationRemoved ? cleanupCitationRemovalWhitespace(result) : result;
+    }
+
+    private static String citationLinkReplacement(String answer, Matcher link, List<RagEvidenceMetadata> finalEvidence,
+                                                  boolean referenceDefinitions, Set<String> removedReferenceLabels) {
+        String marker = link.group("marker");
+        String reference = link.group("reference");
+        if (isWebCitationMarker(marker)) {
+            if (reference != null && !reference.isBlank()) {
+                removedReferenceLabels.add(reference.strip().toLowerCase(Locale.ROOT));
+            }
+            return webCitationReplacement(answer, link, marker, finalEvidence);
+        }
+        String rawDestination = link.group("destination");
+        if (rawDestination != null) {
+            String url = citationDestinationUrl(rawDestination);
+            boolean bound = url != null && finalEvidence != null && finalEvidence.stream().anyMatch(evidence ->
+                    evidence != null && marker.equals(evidence.marker()) && url.equals(evidence.source()));
+            return bound ? "[" + marker + "](" + url + ")" : "";
+        }
+        if (reference != null) {
+            return referenceDefinitions ? "" : link.group();
+        }
+        return referenceDefinitions || citationLinkSyntaxFollows(answer, link.end())
+                ? "\\[" + marker + "]" : link.group();
+    }
+
+    private static String webCitationReplacement(String answer, Matcher link, String marker,
+                                                 List<RagEvidenceMetadata> finalEvidence) {
+        RagEvidenceMetadata binding = uniqueFinalWebEvidence(finalEvidence, marker);
+        if (binding == null) {
+            return "";
+        }
+        String rawDestination = link.group("destination");
+        if (rawDestination != null) {
+            String url = citationDestinationUrl(rawDestination);
+            return url != null && url.equals(binding.source()) ? "[" + marker + "](" + url + ")" : "";
+        }
+        if (link.group("reference") != null) {
+            return "";
+        }
+        if (citationLinkSyntaxFollows(answer, link.end())) {
+            return "\\[" + marker + "]";
+        }
+        return link.group();
+    }
+
+    private static boolean citationLinkSyntaxFollows(String value, int markerEnd) {
+        int suffix = markerEnd;
+        while (suffix < value.length() && Character.isWhitespace(value.charAt(suffix))) suffix++;
+        if (suffix == value.length()) return false;
+        // A link can still wrap an inline literal beyond the prose match.
+        return value.charAt(suffix) == '(' || (value.charAt(suffix) == '['
+                && CITATION_REFERENCE_LINK.matcher(value).region(markerEnd, value.length()).lookingAt());
+    }
+
+    private static String removeCitationReferenceDefinitionLines(String value, Set<String> labels,
+                                                                 boolean webMarkerLabels) {
+        if (value == null || value.isBlank()
+                || (!webMarkerLabels && (labels == null || labels.isEmpty()))) {
+            return value;
+        }
+        int position = 0;
+        StringBuilder visible = new StringBuilder(value.length());
+        for (CitationReferenceDefinition definition : citationReferenceDefinitions(value, citationLiteralSpans(value))) {
+            String label = definition.label();
+            if ((webMarkerLabels && isWebCitationMarker(label))
+                    || (labels != null && labels.contains(label.strip().toLowerCase(Locale.ROOT)))) {
+                visible.append(value, position, definition.start());
+                position = citationLineEnd(value, definition.contentEnd());
+            }
+        }
+        return position == 0 ? value : visible.append(value, position, value.length()).toString();
+    }
+
+    private static List<CitationReferenceDefinition> citationReferenceDefinitions(String value, List<CitationSpan> literals) {
+        List<CitationReferenceDefinition> definitions = new ArrayList<>();
+        Matcher definition = CITATION_REFERENCE_DEFINITION_LINE.matcher(value);
+        int literalIndex = 0;
+        while (definition.find()) {
+            while (literalIndex < literals.size() && literals.get(literalIndex).end() <= definition.start()) {
+                literalIndex++;
+            }
+            if (literalIndex == literals.size() || definition.start() < literals.get(literalIndex).start()) {
+                definitions.add(new CitationReferenceDefinition(definition.start(), definition.end(),
+                        definition.group("label")));
+            }
+        }
+        return definitions;
+    }
+
+    private static boolean isWebCitationMarker(String marker) {
+        return marker != null && !marker.isEmpty()
+                && (marker.charAt(0) == 'W' || marker.charAt(0) == 'w');
+    }
+
+    private static RagEvidenceMetadata uniqueFinalWebEvidence(List<RagEvidenceMetadata> finalEvidence, String marker) {
+        if (finalEvidence == null || finalEvidence.isEmpty() || marker == null) {
+            return null;
+        }
+        RagEvidenceMetadata candidate = null;
+        int matches = 0;
+        for (RagEvidenceMetadata source : finalEvidence) {
+            if (source != null && marker.equals(source.marker())) {
+                matches++;
+                candidate = source;
+            }
+        }
+        if (matches != 1 || candidate == null || !"WEB".equalsIgnoreCase(candidate.kind())) {
+            return null;
+        }
+        return safePublicEvidenceUrl(candidate.source()) ? candidate : null;
+    }
+
+    private static boolean safePublicEvidenceUrl(String url) {
+        return url != null && !url.isBlank()
+                && RagEvidenceAttributionService.sanitizePublicUrl(url) != null;
+    }
+
+    private static String citationDestinationUrl(String rawDestination) {
+        if (rawDestination == null || rawDestination.isBlank()) {
+            return null;
+        }
+        Matcher destination = MARKDOWN_DESTINATION.matcher(rawDestination.strip());
+        if (!destination.matches()) {
+            return null;
+        }
+        return destination.group("angle") != null ? destination.group("angle") : destination.group("plain");
+    }
+
+    private static String cleanupCitationRemovalWhitespace(String value) {
+        if (value == null || value.isBlank()) {
+            return value;
+        }
+        return transformCitationProse(value, ChatHarmonyTracePostprocessor::cleanCitationWhitespaceSegment);
+    }
+
+    private static String cleanCitationWhitespaceSegment(String value) {
+        return value
+                .replaceAll("[ \\t]{2,}", " ")
+                .replaceAll("[ \\t]+([.,!?;:，。！？])", "$1")
+                .replaceAll("(?m)^[ \\t]+$", "");
+    }
+
+    private static String removeCitationMarkersOutsideLiterals(String answer) {
+        return transformCitationProse(answer, prose -> PUBLIC_CITATION_LINK.matcher(prose).replaceAll(""));
+    }
+
+    private static String stripEmphasisOutsideCitationLiterals(String value) {
+        if (value == null || value.isBlank()) {
+            return value == null ? "" : value;
+        }
+        return transformCitationProse(value, ChatHarmonyTracePostprocessor::stripMarkdownEmphasisArtifacts);
+    }
+
+    private static String transformCitationProse(String value, UnaryOperator<String> transform) {
+        StringBuilder cleaned = new StringBuilder(value.length());
+        int position = 0;
+        for (CitationSpan literal : citationLiteralSpans(value)) {
+            cleaned.append(transform.apply(value.substring(position, literal.start())));
+            cleaned.append(value, literal.start(), literal.end());
+            position = literal.end();
+        }
+        cleaned.append(transform.apply(value.substring(position)));
+        return cleaned.toString();
+    }
+
+    private record CitationSpan(int start, int end) {}
+
+    private record CitationReferenceDefinition(int start, int contentEnd, String label) {}
+
+    private record CitationQuotePrefix(int depth, int contentStart) {}
+
+    private record CitationFence(int start, int quoteDepth, String delimiter) {}
+
+    private static List<CitationSpan> citationLiteralSpans(String text) {
+        List<CitationSpan> literals = new ArrayList<>();
+        CitationProse prose = new CitationProse(text, literals);
+        CitationFence fence = null;
+        for (int lineStart = 0; lineStart < text.length();) {
+            int contentEnd = citationLineContentEnd(text, lineStart);
+            int lineEnd = citationLineEnd(text, contentEnd);
+            CitationQuotePrefix quote = citationQuotePrefix(text, lineStart, contentEnd);
+            String content = text.substring(quote.contentStart(), contentEnd);
+            if (fence != null && quote.depth() < fence.quoteDepth()) {
+                literals.add(new CitationSpan(fence.start(), lineStart));
+                fence = null;
+            }
+            if (fence != null) {
+                if (quote.depth() == fence.quoteDepth() && closesCitationFence(content, fence.delimiter())) {
+                    literals.add(new CitationSpan(fence.start(), lineEnd));
+                    fence = null;
+                }
+            } else if (content.strip().isEmpty()) {
+                prose.flushProse(lineStart);
+            } else {
+                fence = openingCitationFence(content, lineStart, quote.depth());
+                if (fence != null) {
+                    prose.flushProse(lineStart);
+                } else {
+                    prose.acceptLine(content, quote.depth(), lineStart, lineEnd);
+                }
+            }
+            lineStart = lineEnd;
+        }
+        if (fence != null) {
+            literals.add(new CitationSpan(fence.start(), text.length()));
+        } else {
+            prose.flushProse(text.length());
+        }
+        return literals;
+    }
+
+    private static final class CitationProse {
+        private final String text;
+        private final List<CitationSpan> literals;
+        private boolean proseOpen;
+        private int proseStart;
+        private int proseDepth;
+        private boolean inListItem;
+
+        private CitationProse(String text, List<CitationSpan> literals) {
+            this.text = text;
+            this.literals = literals;
+        }
+
+        private void acceptLine(String content, int depth, int lineStart, int lineEnd) {
+            if (CITATION_ATX_HEADING.matcher(content).matches()) {
+                flushProse(lineStart);
+                addCitationInlineSpans(text, lineStart, lineEnd, literals);
+                return;
+            }
+            boolean setextUnderline = proseOpen && depth == proseDepth
+                    && CITATION_SETEXT_UNDERLINE.matcher(content).matches();
+            if (setextUnderline || CITATION_THEMATIC_BREAK.matcher(content).matches()) {
+                flushProse(lineStart);
+                return;
+            }
+            if (proseOpen && (depth > proseDepth || isInterruptingListItem(content, inListItem))) {
+                flushProse(lineStart);
+            }
+            if (!proseOpen) {
+                proseOpen = true;
+                proseStart = lineStart;
+                inListItem = isAnyListItem(content);
+                proseDepth = depth;
+            }
+        }
+
+        private void flushProse(int end) {
+            if (proseOpen) {
+                addCitationInlineSpans(text, proseStart, end, literals);
+            }
+            proseOpen = false;
+            inListItem = false;
+        }
+    }
+
+    private static boolean isAnyListItem(String content) {
+        return CITATION_LIST_ITEM.matcher(content).matches();
+    }
+
+    private static boolean isInterruptingListItem(String content, boolean inListItem) {
+        return inListItem ? isAnyListItem(content) : CITATION_INTERRUPTING_LIST_ITEM.matcher(content).lookingAt();
+    }
+
+    private static int citationLineContentEnd(String text, int lineStart) {
+        int end = lineStart;
+        while (end < text.length() && text.charAt(end) != '\r' && text.charAt(end) != '\n') end++;
+        return end;
+    }
+
+    private static int citationLineEnd(String text, int contentEnd) {
+        if (contentEnd == text.length()) return contentEnd;
+        return text.charAt(contentEnd) == '\r' && contentEnd + 1 < text.length()
+                && text.charAt(contentEnd + 1) == '\n' ? contentEnd + 2 : contentEnd + 1;
+    }
+
+    private static CitationQuotePrefix citationQuotePrefix(String text, int lineStart, int contentEnd) {
+        int contentStart = lineStart;
+        int depth = 0;
+        while (contentStart < contentEnd) {
+            int marker = contentStart;
+            while (marker < contentEnd && isHorizontalSpace(text.charAt(marker))) marker++;
+            if (marker == contentEnd || text.charAt(marker) != '>') break;
+            depth++;
+            contentStart = marker + 1;
+            if (contentStart < contentEnd && isHorizontalSpace(text.charAt(contentStart))) contentStart++;
+        }
+        return new CitationQuotePrefix(depth, contentStart);
+    }
+
+    private static boolean isHorizontalSpace(char c) {
+        return c == ' ' || c == '\t';
+    }
+
+    private static CitationFence openingCitationFence(String content, int lineStart, int quoteDepth) {
+        Matcher open = CITATION_FENCE_OPEN.matcher(content);
+        if (!open.matches()) return null;
+        return new CitationFence(lineStart, quoteDepth, open.group(1) != null ? open.group(1) : open.group(2));
+    }
+
+    private static boolean closesCitationFence(String content, String delimiter) {
+        Matcher close = CITATION_FENCE_CLOSE.matcher(content);
+        return close.matches() && close.group(1).startsWith(delimiter);
+    }
+
+    private static void addCitationInlineSpans(String text, int start, int end, List<CitationSpan> literals) {
+        for (int i = start; i < end;) {
+            char current = text.charAt(i);
+            if (current == '\\' && i + 1 < end && isMarkdownAsciiPunctuation(text.charAt(i + 1))) {
+                i += 2;
+                continue;
+            }
+            if (current != '`') {
+                i++;
+                continue;
+            }
+            int openStart = i;
+            i = citationBacktickRunEnd(text, i, end);
+            int tickLen = i - openStart;
+            for (int j = i; j < end;) {
+                if (text.charAt(j) != '`') {
+                    j++;
+                    continue;
+                }
+                // Backslashes are literal while looking for the closing run.
+                int closeEnd = citationBacktickRunEnd(text, j, end);
+                if (closeEnd - j == tickLen) {
+                    literals.add(new CitationSpan(openStart, closeEnd));
+                    i = closeEnd;
+                    break;
+                }
+                j = closeEnd;
+            }
+        }
+    }
+
+    private static int citationBacktickRunEnd(String text, int start, int end) {
+        int next = start + 1;
+        while (next < end && text.charAt(next) == '`') {
+            next++;
+        }
+        return next;
+    }
+
+    private static boolean isMarkdownAsciiPunctuation(char value) {
+        return "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~".indexOf(value) >= 0;
+    }
+
+    private static List<CitationSpan> citationProseSpans(String text, List<CitationSpan> literals) {
+        List<CitationSpan> prose = new ArrayList<>();
+        int position = 0;
+        for (CitationSpan literal : literals) {
+            if (position < literal.start()) prose.add(new CitationSpan(position, literal.start()));
+            position = literal.end();
+        }
+        if (position < text.length()) prose.add(new CitationSpan(position, text.length()));
+        return prose;
+    }
+
     private static String stripUnsupportedCitationMarkers(Map<String, Object> meta, String answer) {
         if (answer == null || answer.isBlank() || !citationMarkersUnsupported(meta)) {
             return answer == null ? "" : answer;
         }
-        String cleaned = PUBLIC_CITATION_MARKER.matcher(answer).replaceAll("");
+        String cleaned = removeCitationMarkersOutsideLiterals(answer);
         if (cleaned.equals(answer)) {
             return answer;
         }
-        return stripMarkdownEmphasisArtifacts(cleaned)
-                .replaceAll("[ \\t]{2,}", " ")
-                .replaceAll("\\s+([.,!?;:])", "$1")
-                .replaceAll("(?m)^\\s+$", "")
-                .trim();
+        return cleanupCitationRemovalWhitespace(stripEmphasisOutsideCitationLiterals(cleaned)).trim();
     }
 
     private static boolean citationMarkersUnsupported(Map<String, Object> meta) {
@@ -352,36 +827,28 @@ final class ChatHarmonyTracePostprocessor {
                 .replaceAll("(?<!\\*)\\*\\*(?!\\*)", "");
     }
 
-    private static boolean explicitOneSentenceRequest(String query) {
-        if (query == null || query.isBlank()) {
-            return false;
-        }
-        String lower = query.toLowerCase(Locale.ROOT);
-        if (CONFLICTING_SENTENCE_LIMIT.matcher(lower).find()) {
-            return false;
-        }
+    private static boolean explicitOneSentenceRequest(String lower) {
         return lower.contains("one sentence")
                 || lower.contains("single sentence")
                 || lower.contains("one-line")
                 || lower.contains("one line")
-                || lower.contains("briefly")
-                || lower.contains("concise")
                 || containsStandaloneKoreanPhrase(lower, "\ud55c \ubb38\uc7a5")
                 || containsStandaloneKoreanPhrase(lower, "\ud55c\ubb38\uc7a5")
                 || containsStandaloneKoreanPhrase(lower, "\ud55c \uc904")
-                || containsStandaloneKoreanPhrase(lower, "\ud55c\uc904")
-                || lower.contains("\uac04\uacb0")
-                || lower.contains("\uc9e7\uac8c");
+                || containsStandaloneKoreanPhrase(lower, "\ud55c\uc904");
     }
 
     private static int requestedSentenceCount(String query) {
-        if (explicitOneSentenceRequest(query)) {
-            return 1;
-        }
-        if (query == null || query.isBlank()) {
+        if (query == null || query.isBlank() || VerbosityDetector.suppressesGlobalSentenceLimit(query)) {
             return 0;
         }
         String lower = query.toLowerCase(Locale.ROOT);
+        if (CONFLICTING_SENTENCE_LIMIT.matcher(lower).find()) {
+            return 0;
+        }
+        if (explicitOneSentenceRequest(lower)) {
+            return 1;
+        }
         int english = englishSentenceLimit(lower);
         if (english > 0) {
             return english;
@@ -914,16 +1381,82 @@ final class ChatHarmonyTracePostprocessor {
         return firstCloseAfterOpen >= offset;
     }
 
-    private static boolean internalDiagnosticOnlyAnswer(String text) {
-        if (text == null || text.isBlank() || evidenceFallbackDiagnosticAnswer(text)) {
-            return false;
+    private static String stripInternalDiagnostics(String text) {
+        List<String> visible = new ArrayList<>();
+        String fence = "";
+        boolean hiddenFence = false;
+        boolean report = false;
+        boolean reportCodeExpected = false;
+        boolean fixHints = false;
+        boolean reportHasFields = false;
+        boolean removed = false;
+        String[] lines = text.split("\\R", -1);
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i];
+            String trimmed = line.strip();
+            if (!fence.isEmpty()) {
+                if (!hiddenFence) visible.add(line);
+                if (closesFence(trimmed, fence)) {
+                    fence = "";
+                    if (hiddenFence) {
+                        report = false;
+                        reportCodeExpected = false;
+                    }
+                }
+                continue;
+            }
+            if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+                int length = 3;
+                while (length < trimmed.length() && trimmed.charAt(length) == trimmed.charAt(0)) length++;
+                fence = trimmed.substring(0, length);
+                hiddenFence = reportCodeExpected && !reportHasFields;
+                if (!hiddenFence) visible.add(line);
+                continue;
+            }
+            boolean genericDiagnosticHeading = trimmed.matches("^#{1,6}\\s+진단$");
+            if (DIAGNOSTIC_HEADING.matcher(trimmed).matches()
+                    && (!genericDiagnosticHeading || nextLineIsDiagnostic(lines, i))) {
+                report = true;
+                reportHasFields = false;
+                String name = trimmed.toLowerCase(Locale.ROOT);
+                fixHints = name.contains("fix hints");
+                reportCodeExpected = name.contains("auto report") || name.contains("tracestore keys");
+                removed = true;
+                continue;
+            }
+            if (DIAGNOSTIC_FIELD.matcher(trimmed).matches()
+                    || (report && REPORT_FIELD.matcher(trimmed).matches())
+                    || (fixHints && (trimmed.startsWith("- ") || trimmed.startsWith("* ")))
+                    || trimmed.equals("<!-- NOVA_TRACE_INJECTED -->")) {
+                reportHasFields = true;
+                removed = true;
+                continue;
+            }
+            if (!trimmed.isBlank() || reportHasFields) {
+                report = false;
+                reportCodeExpected = false;
+                fixHints = false;
+            }
+            visible.add(line);
         }
-        String lower = text.toLowerCase(Locale.ROOT).trim();
-        return lower.startsWith("reason=weak_draft_high_evidence")
-                || lower.startsWith("guard.degrade.reason=")
-                || lower.contains("guard.degrade.reason=weak_draft_high_evidence")
-                || lower.contains("compression/answersynthesizer")
-                || lower.contains("evidence injection/요약");
+        return removed ? String.join("\n", visible).strip() : text;
+    }
+
+    private static boolean closesFence(String line, String fence) {
+        if (!line.startsWith(fence)) return false;
+        int end = fence.length();
+        while (end < line.length() && line.charAt(end) == fence.charAt(0)) end++;
+        return line.substring(end).isBlank();
+    }
+
+    private static boolean nextLineIsDiagnostic(String[] lines, int heading) {
+        for (int i = heading + 1; i < lines.length; i++) {
+            String line = lines[i].strip();
+            if (!line.isEmpty()) {
+                return DIAGNOSTIC_FIELD.matcher(line).matches() || REPORT_FIELD.matcher(line).matches();
+            }
+        }
+        return false;
     }
 
     private static List<String> userQueryKeywords(String userQuery) {
@@ -985,15 +1518,39 @@ final class ChatHarmonyTracePostprocessor {
         }
         java.util.ArrayList<String> out = new java.util.ArrayList<>();
         StringBuilder current = new StringBuilder();
+        Matcher citations = PUBLIC_CITATION_SUFFIX.matcher(text);
         for (int i = 0; i < text.length(); i++) {
             char c = text.charAt(i);
             current.append(c);
             if (isSentenceBoundary(text, i)) {
+                if (c != '\n') {
+                    int end = sentenceSuffixEnd(text, i + 1, citations);
+                    current.append(text, i + 1, end);
+                    i = end - 1;
+                }
                 addSentenceSegment(out, current);
             }
         }
         addSentenceSegment(out, current);
         return out;
+    }
+
+    private static int sentenceSuffixEnd(String text, int end, Matcher citations) {
+        while (end < text.length() && "\"'”’」』".indexOf(text.charAt(end)) >= 0) {
+            end++;
+        }
+        int next = end;
+        while (next < text.length()) {
+            char c = text.charAt(next);
+            if (c == ' ' || c == '\t') {
+                next++;
+            } else if (citations.region(next, text.length()).lookingAt()) {
+                end = next = citations.end();
+            } else {
+                break;
+            }
+        }
+        return end;
     }
 
     private static void addSentenceSegment(List<String> out, StringBuilder current) {

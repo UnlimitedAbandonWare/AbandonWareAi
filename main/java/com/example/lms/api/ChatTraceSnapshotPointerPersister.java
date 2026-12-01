@@ -48,15 +48,22 @@ final class ChatTraceSnapshotPointerPersister {
             Map<String, Object> traceMeta, String traceHtml, TraceSnapshotStore traceSnapshotStore,
             ChatHistoryService historyService, Logger log, boolean renderHtml,
             java.util.List<com.example.lms.dto.RagEvidenceMetadata> evidence) {
-        if (sessionId == null || assistantMessageId == null || assistantMessageId <= 0L
-                || traceSnapshotStore == null) {
+        if (sessionId == null || assistantMessageId == null || assistantMessageId <= 0L) {
             return null;
         }
+        boolean hasExecution = traceMeta != null
+                && traceMeta.get(com.example.lms.dto.AnswerExecutionTrace.KEY)
+                instanceof com.example.lms.dto.AnswerExecutionTrace;
+        if (traceSnapshotStore == null && !hasExecution) return null;
         boolean missingTraceHtml = traceHtml == null || traceHtml.isBlank();
-        boolean durableProjection = (!renderHtml && traceMeta != null && !traceMeta.isEmpty())
-                || (missingTraceHtml && evidence != null && !evidence.isEmpty());
+        String publicPlanStages = ChatPlanSignalProjection.encodeStages(
+                traceMeta == null ? null : traceMeta.get("plan.stageLedger"));
         boolean metadataOnlyTraceMemory = renderHtml && isTraceMemorySnapshot(traceMeta) && missingTraceHtml;
         boolean metadataOnlyHarmony = renderHtml && isAgentVisibleHarmony(traceMeta) && missingTraceHtml;
+        boolean durableProjection = (missingTraceHtml && hasExecution && !metadataOnlyTraceMemory && !metadataOnlyHarmony)
+                || (!renderHtml && traceMeta != null && !traceMeta.isEmpty())
+                || (missingTraceHtml && evidence != null && !evidence.isEmpty())
+                || (missingTraceHtml && !metadataOnlyTraceMemory && !metadataOnlyHarmony && publicPlanStages != null);
         String snapshotHtml = metadataOnlyTraceMemory
                 ? metadataOnlyTraceMemoryTraceHtml(traceMeta)
                 : (metadataOnlyHarmony ? metadataOnlyHarmonyTraceHtml(traceMeta) : traceHtml);
@@ -75,16 +82,26 @@ final class ChatTraceSnapshotPointerPersister {
             if (metadataOnlyTraceMemory || metadataOnlyHarmony) {
                 snapMeta.putIfAbsent("ui.traceHtml.synthetic", true);
             }
-            String snapshotId = durableProjection
-                    ? traceSnapshotStore.captureCustom(reason, method, path, null, null, snapMeta, null, false)
-                    : traceSnapshotStore.captureCustom(reason, method, path, null, null, snapMeta, snapshotHtml);
+            String snapshotId = null;
+            if (traceSnapshotStore != null) {
+                try {
+                    snapshotId = durableProjection
+                            ? traceSnapshotStore.captureCustom(reason, method, path, null, null, snapMeta, null, false)
+                            : traceSnapshotStore.captureCustom(reason, method, path, null, null, snapMeta, snapshotHtml);
+                } catch (RuntimeException ringFailure) {
+                    if (!hasExecution) throw ringFailure;
+                    log.debug("[AWX][trace] ring capture unavailable errorType={}", errorType(ringFailure));
+                }
+            }
             if (!ChatTraceMetaMessageRestorer.isSafeTraceSnapshotId(snapshotId)) {
-                return null;
+                if (!hasExecution) return null;
+                snapshotId = java.util.UUID.randomUUID().toString();
             }
             return historyService.appendMessageReturningId(
                     sessionId,
                     "system",
-                    durablePointer(snapshotId, assistantMessageId, reason, method, path, snapMeta, evidence));
+                    durablePointer(snapshotId, assistantMessageId, reason, method, path, snapMeta, evidence,
+                            publicPlanStages));
         } catch (Exception e) {
             String safeErrorType = errorType(e);
             TraceStore.put("chat.traceSnapshotPointer.suppressed.stage", "persist");
@@ -111,7 +128,7 @@ final class ChatTraceSnapshotPointerPersister {
             String method,
             String path,
             Map<String, Object> traceMeta,
-            java.util.List<com.example.lms.dto.RagEvidenceMetadata> evidence) {
+            java.util.List<com.example.lms.dto.RagEvidenceMetadata> evidence, String publicPlanStages) {
         StringBuilder projection = new StringBuilder(512);
         appendProjection(projection, "storageMode", "durable_fallback");
         if (assistantMessageId != null && assistantMessageId > 0L) {
@@ -137,12 +154,18 @@ final class ChatTraceSnapshotPointerPersister {
 
         Map<String, String> diagnostics = ChatTraceMetaMessageRestorer.projectDiagnostics(traceMeta);
         String publicEvidence = ChatTraceMetaMessageRestorer.encodePublicEvidence(evidence);
-        boolean detail = !diagnostics.isEmpty() || publicEvidence != null;
+        boolean detail = !diagnostics.isEmpty() || publicEvidence != null || publicPlanStages != null;
         String version = detail ? "v3" : DURABLE_ENVELOPE_VERSION;
         if (publicEvidence != null) appendProjection(projection, "publicEvidence", publicEvidence);
+        // Preserve the existing answer-scoped execution receipt before sizing optional stage rows.
         diagnostics.forEach((key, value) -> {
+            if (key.startsWith("diag.executionMode.")) appendProjection(projection, key, value);
+        });
+        appendPublicPlanStages(projection, publicPlanStages);
+        diagnostics.forEach((key, value) -> {
+            if (key.startsWith("diag.executionMode.")) return;
             String field = key + "=" + value + "\n";
-            if (publicEvidence == null || (projection.toString() + field).getBytes(StandardCharsets.UTF_8).length
+            if ((projection.toString() + field).getBytes(StandardCharsets.UTF_8).length
                     <= ChatTraceMetaMessageRestorer.MAX_DETAIL_BYTES) projection.append(field);
         });
         byte[] bytes = projection.toString().getBytes(StandardCharsets.UTF_8);
@@ -157,8 +180,30 @@ final class ChatTraceSnapshotPointerPersister {
                     + "pathHash=" + safeHash(path) + "\n";
             bytes = minimal.getBytes(StandardCharsets.UTF_8);
         }
+        if (traceMeta != null && traceMeta.get(com.example.lms.dto.AnswerExecutionTrace.KEY)
+                instanceof com.example.lms.dto.AnswerExecutionTrace executionTrace) {
+            String encodedExecution = executionTrace.encode();
+            if (encodedExecution != null) {
+                byte[] extended = (new String(bytes, StandardCharsets.UTF_8)
+                        + "publicExecution=" + encodedExecution + "\n").getBytes(StandardCharsets.UTF_8);
+                if (extended.length <= ChatTraceMetaMessageRestorer.MAX_EXECUTION_ENVELOPE_BYTES) {
+                    bytes = extended;
+                    version = ChatTraceMetaMessageRestorer.DURABLE_ENVELOPE_VERSION_V4;
+                }
+            }
+        }
         String encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
         return TRACE_SNAPSHOT_META_PREFIX + snapshotId + "|" + version + "|" + encoded;
+    }
+
+    private static void appendPublicPlanStages(StringBuilder projection, String stages) {
+        if (stages == null) return;
+        String key = "publicPlanStages";
+        int remaining = ChatTraceMetaMessageRestorer.MAX_DETAIL_BYTES
+                - projection.toString().getBytes(StandardCharsets.UTF_8).length - key.length() - 2;
+        if (remaining <= 0) return;
+        int end = stages.length() <= remaining ? stages.length() : stages.lastIndexOf(';', remaining);
+        if (end > 0) appendProjection(projection, key, stages.substring(0, end));
     }
 
     private static void appendProjection(StringBuilder out, String key, Object value) {

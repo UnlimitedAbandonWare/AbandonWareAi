@@ -2,11 +2,12 @@ package com.example.lms.api;
 
 import com.example.lms.routing.*;
 import com.fasterxml.jackson.databind.JsonNode;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import java.util.*;
 
-/** Three POST operations inherit the existing /api/settings ADMIN boundary and CSRF handling. */
+/** Operations inherit the existing /api/settings ADMIN boundary. */
 @RestController
 @RequestMapping("/api/settings/routing")
 public class RoutingSettingsController {
@@ -25,9 +26,11 @@ public class RoutingSettingsController {
         return respond(()->{
             var request=RoutingProfile.object(body==null?"{}":body);
             RoutingProfile.fields(request,Set.of("sessionId","runToken"));
-            var state=service.read();var view=new LinkedHashMap<String,Object>();
+            var operations = service.readForOperations();
+            var state=operations.current();var view=new LinkedHashMap<String,Object>();
             view.put("profileRevision",state.profileRevision());view.put("profileHash",state.profileHash());
             view.put("profile",state.profile());view.put("profileEnabled",state.profile().enabled());
+            view.put("latestChange", operations.latestChange());
             view.put("runtimeEnabled",resolver.runtimeEnabled());view.put("runtimeSupported",resolver.runtimeSupported());
             view.put("candidates",resolver.observedCandidates());
             view.put("settingsView",capabilities==null?List.of():capabilities.project(Map.of()));
@@ -50,6 +53,9 @@ public class RoutingSettingsController {
             var profile=RoutingProfile.parse(node.path("profile").toString());
             var view=new LinkedHashMap<String,Object>();
             view.put("effectiveBindings",resolver.validate(profile));view.put("externalCalls",0);view.put("writes",0);
+            var current = service.read();
+            view.put("before", current);
+            view.put("proposedProfile", profile.atRevision(current.profileRevision()));
             view.put("runtimeEnabled",resolver.runtimeEnabled());view.put("responseModelId",null);view.put("costEstimateUsd",null);
             return view;
         });
@@ -57,14 +63,39 @@ public class RoutingSettingsController {
     @PostMapping("/save")
     public ResponseEntity<?> save(@RequestBody String body){
         return respond(()->{
-            var node=RoutingProfile.object(body);RoutingProfile.fields(node,Set.of("expectedRevision","expectedProfileHash","profile"));
-            long revision=RoutingProfile.integer(node.get("expectedRevision"),Long.MAX_VALUE-1);
-            if(node.hasNonNull("expectedProfileHash") && !node.get("expectedProfileHash").isTextual())throw new IllegalArgumentException();
-            String hash=node.hasNonNull("expectedProfileHash")?node.get("expectedProfileHash").textValue():null;
-            if(hash!=null && !hash.matches("[a-f0-9]{64}"))throw new IllegalArgumentException();
+            var node = RoutingProfile.object(body);
+            RoutingProfile.fields(node, Set.of("expectedRevision", "expectedProfileHash", "profile", "reason"));
+            var expected = expectedState(node);
+            var reason = node.has("reason") ? readReason(node.get("reason"))
+                    : RoutingSettingsService.ChangeReason.OPERATOR_UPDATE;
             var profile=RoutingProfile.parse(node.path("profile").toString());resolver.validate(profile);
-            return service.save(profile,revision,hash);
+            return service.save(profile, expected.revision(), expected.hash(), reason);
         });
+    }
+
+    @PostMapping(value = "/rollback", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<?> rollback(@RequestBody String body) {
+        return respond(() -> {
+            var node = RoutingProfile.object(body);
+            RoutingProfile.fields(node, Set.of("expectedRevision", "expectedProfileHash"));
+            var expected = expectedState(node);
+            return service.rollback(expected.revision(), expected.hash(), resolver::validate);
+        });
+    }
+
+    private record ExpectedState(long revision, String hash) {}
+
+    private static ExpectedState expectedState(JsonNode node) {
+        long revision = RoutingProfile.integer(node.get("expectedRevision"), Long.MAX_VALUE - 1);
+        JsonNode value = node.get("expectedProfileHash");
+        if (value == null || value.isNull()) return new ExpectedState(revision, null);
+        if (!value.isTextual() || !value.textValue().matches("[a-f0-9]{64}")) throw new IllegalArgumentException();
+        return new ExpectedState(revision, value.textValue());
+    }
+
+    private static RoutingSettingsService.ChangeReason readReason(JsonNode value) {
+        if (!value.isTextual()) throw new IllegalArgumentException();
+        return RoutingSettingsService.ChangeReason.valueOf(value.textValue());
     }
     private ResponseEntity<?> respond(java.util.function.Supplier<Object> action){
         try{return ResponseEntity.ok(action.get());}

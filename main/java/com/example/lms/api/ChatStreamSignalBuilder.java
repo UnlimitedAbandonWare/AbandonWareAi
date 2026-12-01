@@ -17,20 +17,6 @@ final class ChatStreamSignalBuilder {
     private static final long SLOW_MODEL_TOOK_MS = 60_000L;
     static final String REQUEST_ATTEMPT_SUMMARY_KEY = "llm.requestAttempt.summary.v1";
     private static final int REQUEST_ATTEMPT_SUMMARY_CAPACITY = 8;
-    private static final Set<String> PLAN_STAGES = Set.of(
-            "analyze.selfAsk", "expand.queryBurst", "expand.extremeZ",
-            "narrow.overdrive.anchor", "retrieve.dynamicChain", "fuse.rrf.weighted",
-            "rerank.biEncoder", "rerank.crossEncoder.onnx", "diversity.dpp",
-            "prompt.build", "answer.generate");
-    private static final Set<String> PLAN_STATUSES = Set.of(
-            "executed", "enabled", "declared", "skipped_flag_off",
-            "skipped_when_inactive", "skipped_dependency", "skipped_duplicate",
-            "failed", "unavailable", "delegated");
-    private static final Set<String> PLAN_REASONS = Set.of(
-            "duplicate_stage", "no_binding", "caller_owned", "when_not_true",
-            "planner_absent", "marker", "no_marker", "selfask_off",
-            "no_retrieval_marker", "no_fusion_marker", "biencoder_off",
-            "onnx_off", "diversity_off", "stage_error");
 
     private static final System.Logger LOG = System.getLogger(ChatStreamSignalBuilder.class.getName());
 
@@ -166,14 +152,16 @@ final class ChatStreamSignalBuilder {
                 disabledReason,
                 finalContextCountSource,
                 safeMeta.get("plan.when.present") instanceof Boolean present ? present : null,
-                planWhenState(safeMeta.get("plan.when")),
-                planWhenState(safeMeta.get("plan.when.post")),
+                ChatPlanSignalProjection.whenState(safeMeta.get("plan.when")),
+                ChatPlanSignalProjection.whenState(safeMeta.get("plan.when.post")),
                 safeMeta.get("plan.when.lateActivation") instanceof Boolean late ? late : null,
-                planStages(safeMeta),
+                ChatPlanSignalProjection.stages(safeMeta.get("plan.stageLedger")),
                 agentWebSearchSnapshot(safeMeta),
                 contextUsageSnapshot(safeMeta),
                 executionModeSnapshot(safeMeta),
-                vectorRetrievalSnapshots(safeMeta));
+                vectorRetrievalSnapshots(safeMeta),
+                retrievalFusionSnapshot(safeMeta),
+                oauthOptionsSnapshot(safeMeta));
         return isEmptyPipelineSnapshot(snapshot) ? null : snapshot;
     }
 
@@ -211,9 +199,36 @@ final class ChatStreamSignalBuilder {
             snapshots.add(new ChatStreamEvent.VectorRetrievalSnapshot(
                     row.get("executionId") instanceof String id ? id : null,
                     row.get("outcome") instanceof String outcome ? outcome : null,
-                    counts[0], counts[1], counts[2], counts[3], bound));
+                    counts[0], counts[1], counts[2], counts[3], bound, safeString(row.get("skipReason"))));
         }
         return snapshots.isEmpty() ? null : List.copyOf(snapshots);
+    }
+
+    private static ChatStreamEvent.RetrievalFusionSnapshot retrievalFusionSnapshot(Map<String, Object> meta) {
+        if (!(meta.get("retrieval.fusion.completed.v1") instanceof Map<?, ?> row)
+                || !(row.get("method") instanceof String method)
+                || !java.util.Set.of("RRF", "WEIGHTED_RRF", "SOFTMAX", "FLATTEN_FALLBACK").contains(method)
+                || !(row.get("nonemptyInputs") instanceof Integer inputs) || inputs < 0 || inputs > 1_000_000
+                || !(row.get("outputCount") instanceof Integer outputs) || outputs < 0 || outputs > 1_000_000
+                || (inputs == 0 && outputs > 0)) return null;
+        var breakdown = (method.equals("RRF") || method.equals("WEIGHTED_RRF"))
+                && row.get("scoreBreakdown") instanceof com.example.lms.service.rag.fusion.RrfScoreBreakdown observed
+                && !observed.rows().isEmpty() ? observed.rows() : null;
+        return new ChatStreamEvent.RetrievalFusionSnapshot(method, inputs, outputs, breakdown);
+    }
+
+    private static ChatStreamEvent.OAuthOptionsSnapshot oauthOptionsSnapshot(Map<String, Object> meta) {
+        if (!Boolean.TRUE.equals(meta.get("chatgpt.oauth.options.completed"))) return null;
+        String effort = safeString(meta.get("chatgpt.oauth.options.effortSent"));
+        String verbosity = safeString(meta.get("chatgpt.oauth.options.verbositySent"));
+        String dropped = safeString(meta.get("chatgpt.oauth.options.dropped"));
+        if (effort == null || !java.util.Set.of("low", "medium").contains(effort)) effort = null;
+        if (verbosity == null || !java.util.Set.of("low", "medium", "high").contains(verbosity)) verbosity = null;
+        if (dropped == null || !java.util.Set.of("reasoning", "text").contains(dropped)) dropped = null;
+        if (effort == null && verbosity == null && dropped == null) return null;
+        return new ChatStreamEvent.OAuthOptionsSnapshot(effort, verbosity,
+                effort != null && Boolean.TRUE.equals(meta.get("chatgpt.oauth.options.effortEchoed")),
+                verbosity != null && Boolean.TRUE.equals(meta.get("chatgpt.oauth.options.verbosityEchoed")), dropped);
     }
 
     static ChatStreamEvent.ExecutionModeSnapshot executionModeSnapshot(Map<String, Object> meta) {
@@ -261,12 +276,14 @@ final class ChatStreamSignalBuilder {
 
     private static List<ChatStreamEvent.SearchProviderSnapshot> searchProviderSnapshots(Map<String, Object> meta) {
         List<ChatStreamEvent.SearchProviderSnapshot> out = new ArrayList<>();
-        List<String> providers = List.of("naver", "brave", "serpapi", "tavily");
+        List<String> providers = List.of("naver", "brave", "serpapi", "tavily", "exa");
+        boolean useLegacyExa = !meta.containsKey("web.exa.attempt.runs");
         List<List<?>> runs = new ArrayList<>();
         int[] next = new int[providers.size()];
         for (int i = 0; i < providers.size(); i++) {
             String provider = providers.get(i);
             String key = "web." + provider + (provider.equals("naver") ? ".filter.runs" : ".attempt.runs");
+            if (useLegacyExa && provider.equals("exa")) key = "web.exa.runs";
             List<?> rows = meta.get(key) instanceof List<?> values ? values : List.of();
             runs.add(rows);
             next[i] = rows.size() - 1;
@@ -275,6 +292,7 @@ final class ChatStreamSignalBuilder {
         for (int turn = 0, idleTurns = 0; out.size() < 32 && idleTurns < providers.size(); turn++) {
             int providerIndex = turn % providers.size();
             String provider = providers.get(providerIndex);
+            boolean legacyExa = useLegacyExa && provider.equals("exa");
             List<?> rows = runs.get(providerIndex);
             int previousSize = out.size();
             for (int rowIndex = next[providerIndex]; rowIndex >= 0; rowIndex--) {
@@ -290,6 +308,7 @@ final class ChatStreamSignalBuilder {
                 boolean cache = Boolean.TRUE.equals(row.get("cacheHit"))
                         || (!attempted && Boolean.TRUE.equals(meta.get("web." + provider + ".cacheOnly.hit")));
                 String failure = safeString(firstNonNull(row.get("failureReason"), row.get("failureClass")));
+                if (legacyExa && "NONE".equals(failure)) failure = null;
                 String raw = safeString(firstNonNull(row.get("outcome"), row.get("failureClass")));
                 if ("EMPTY".equals(raw)) {
                     raw = "after-filter-starvation".equals(failure) ? "FILTER_ZERO"
@@ -300,8 +319,12 @@ final class ChatStreamSignalBuilder {
                         ? raw : Set.of("DISABLED", "COOLDOWN", "RATE_LIMIT_LOCAL").contains(raw == null ? "" : raw)
                         ? "SKIPPED" : "unknown".equalsIgnoreCase(raw) || raw == null ? "UNKNOWN" : "FAIL_SOFT";
                 if (cache) outcome = "CACHE_HIT";
-                else if (!attempted) outcome = "UNKNOWN";
-                else if (!receipt && Set.of("OK", "TRUE_ZERO", "FILTER_ZERO").contains(outcome)) outcome = "UNKNOWN";
+                else if (!attempted) {
+                    boolean skipped = provider.equals("exa") && !receipt && ("SKIPPED".equals(raw)
+                            || (legacyExa && Boolean.FALSE.equals(row.get("clientAttemptObserved"))
+                            && Set.of("FAIL_SOFT", "SKIPPED").contains(outcome)));
+                    outcome = skipped ? "SKIPPED" : "UNKNOWN";
+                } else if (!receipt && Set.of("OK", "TRUE_ZERO", "FILTER_ZERO").contains(outcome)) outcome = "UNKNOWN";
                 String freshness = "not_observed";
                 if (row.get("finishedAtEpochMs") instanceof Number time) {
                     long age = System.currentTimeMillis() - time.longValue();
@@ -321,56 +344,29 @@ final class ChatStreamSignalBuilder {
                         }
                     }
                 }
+                Integer returnedCount = countValue(firstNonNull(row.get("returnedCount"), row.get("rawSize")));
+                Integer afterFilterCount = countValue(row.get("afterFilterCount"));
+                if (legacyExa) {
+                    if (returnedCount == null) returnedCount = countValue(row.get("resultCount"));
+                    if (afterFilterCount == null && Set.of("TRUE_ZERO", "FILTER_ZERO").contains(outcome)) {
+                        afterFilterCount = 0;
+                    }
+                }
                 out.add(new ChatStreamEvent.SearchProviderSnapshot(provider, outcome, failure,
                         countValue(row.get("httpStatus")),
                         row.get("clientAttemptObserved") instanceof Boolean value ? value : null,
                         row.get("providerReceiptObserved") instanceof Boolean value ? value : null,
-                        countValue(firstNonNull(row.get("returnedCount"), row.get("rawSize"))),
-                        countValue(row.get("afterFilterCount")),
+                        returnedCount, afterFilterCount,
                         cache ? true : row.get("cacheHit") instanceof Boolean value ? value : null,
                         maskedBy,
                         attempted && receipt && Set.of("OK", "TRUE_ZERO", "FILTER_ZERO").contains(outcome)
-                                ? safeString(row.get("recoveredAt")) : null, freshness));
+                                ? safeString(row.get("recoveredAt")) : null, freshness,
+                        attempted && !cache && row.get("providerAttemptId") instanceof String id ? id : null));
                 break;
             }
             idleTurns = out.size() == previousSize ? idleTurns + 1 : 0;
         }
         return List.copyOf(out);
-    }
-
-    private static String planWhenState(Object value) {
-        return value instanceof String state && Set.of("true", "false", "unknown").contains(state)
-                ? state : null;
-    }
-
-    private static List<ChatStreamEvent.PlanStageSnapshot> planStages(Map<String, Object> meta) {
-        if (!(meta.get("plan.stageLedger") instanceof List<?> rows)) {
-            return null;
-        }
-        if (rows.isEmpty()) {
-            return List.of();
-        }
-        List<ChatStreamEvent.PlanStageSnapshot> projected = new ArrayList<>();
-        for (Object item : rows) {
-            if (projected.size() >= 32) break;
-            if (!(item instanceof Map<?, ?> row)) continue;
-            Object rawStage = row.get("stage"), rawStatus = row.get("status");
-            if (!(rawStage instanceof String stage) || !PLAN_STAGES.contains(stage)
-                    || !(rawStatus instanceof String status) || !PLAN_STATUSES.contains(status)) continue;
-            String reason = null;
-            Object rawReason = row.get("detail");
-            if (rawReason instanceof String detail) {
-                reason = PLAN_REASONS.contains(detail) ? detail
-                        : detail.startsWith("skipped:") || detail.startsWith("disabled:")
-                        ? "dependency_skipped" : null;
-            }
-            Integer count = row.get("count") instanceof Number n
-                    ? Math.max(0, Math.min(1_000_000, n.intValue())) : null;
-            Long durationMs = row.get("durationMs") instanceof Number n
-                    ? Math.max(0L, Math.min(3_600_000L, n.longValue())) : null;
-            projected.add(new ChatStreamEvent.PlanStageSnapshot(stage, status, count, durationMs, reason));
-        }
-        return projected.isEmpty() ? null : List.copyOf(projected);
     }
 
     static ChatStreamEvent.DebugFxSignal buildDebugFxSignal(
@@ -534,6 +530,7 @@ final class ChatStreamSignalBuilder {
                 pipelineSnapshot == null ? null : pipelineSnapshot.failureClass());
         String disabledReason = pipelineSnapshot == null ? null : pipelineSnapshot.disabledReason();
         String debugReason = debugFxSignal == null ? null : debugFxSignal.code();
+        if ("ok".equalsIgnoreCase(debugReason)) debugReason = null;
         String copilotReason = debugCopilotReason(meta);
         String failureTag = firstFailureTag(meta);
         String boundaryFailure = firstBoundaryFailure(meta);
@@ -1685,7 +1682,10 @@ final class ChatStreamSignalBuilder {
                 snapshot.planStages(),
                 snapshot.agentWebSearch(),
                 snapshot.contextUsage(),
-                snapshot.executionMode());
+                snapshot.executionMode(),
+                snapshot.vectorRetrievals(),
+                snapshot.retrievalFusion(),
+                snapshot.oauthOptions());
     }
 
     @SuppressWarnings("unchecked")
@@ -1712,7 +1712,9 @@ final class ChatStreamSignalBuilder {
             expectedDelta = asDouble(meta.get("ablation.expectedDelta.max"), null);
         }
         Double rawScoreDelta = doubleFromMap(row, "rawScoreDelta", "delta");
-        if (scoreDelta == null && dropRatio == null && expectedDelta == null && rawScoreDelta == null) {
+        Double appliedScoreDrop = doubleFromMap(row, "appliedScoreDrop");
+        if (scoreDelta == null && dropRatio == null && expectedDelta == null && rawScoreDelta == null
+                && appliedScoreDrop == null) {
             return null;
         }
         return new ChatStreamEvent.ScoreDeltaSignal(
@@ -1724,7 +1726,8 @@ final class ChatStreamSignalBuilder {
                 safeString(row.get("clampName")),
                 firstNonBlank(safeString(row.get("stage")), safeString(row.get("step"))),
                 safeString(row.get("guard")),
-                asLong(row.get("eventId")));
+                asLong(row.get("eventId")),
+                appliedScoreDrop);
     }
 
     private static boolean isEmptyPipelineSnapshot(ChatStreamEvent.PipelineSnapshot snapshot) {
@@ -1746,7 +1749,9 @@ final class ChatStreamSignalBuilder {
                 && snapshot.agentWebSearch() == null
                 && snapshot.contextUsage() == null
                 && snapshot.executionMode() == null
-                && snapshot.vectorRetrievals() == null);
+                && snapshot.vectorRetrievals() == null
+                && snapshot.retrievalFusion() == null
+                && snapshot.oauthOptions() == null);
     }
 
     private static ChatStreamEvent.TransformerBlockSignal block(

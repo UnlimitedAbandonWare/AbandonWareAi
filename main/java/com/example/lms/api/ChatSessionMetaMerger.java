@@ -18,6 +18,24 @@ final class ChatSessionMetaMerger {
     private ChatSessionMetaMerger() {
     }
 
+    private static void pinNewOAuthDefault(Map<String, Object> meta, ChatRequestDto request) {
+        var snapshot = request.getChatSettingsSnapshot();
+        if (request.getSessionId() != null || request.getModel() != null
+                || request.getModelSelectionMode() != null || request.getStrictModelSelection() != null
+                || snapshot == null || snapshot.factory() == null || meta.containsKey("model")
+                || overridesModel(snapshot.user()) || overridesModel(snapshot.admin())) return;
+        Object model = snapshot.factory().get("model");
+        if ("strict".equals(snapshot.factory().get("modelSelectionMode")) && model instanceof String route
+                && com.example.lms.llm.ChatGptOAuthRegistration.isRoute(route)) {
+            meta.put("model", route);
+            meta.put("modelSelectionMode", "strict");
+        }
+    }
+
+    private static boolean overridesModel(Map<String, Object> tier) {
+        return tier != null && (tier.containsKey("model") || tier.containsKey("modelSelectionMode"));
+    }
+
     @SuppressWarnings("unchecked")
     static Map<String, Object> merge(
             ObjectMapper objectMapper,
@@ -64,18 +82,30 @@ final class ChatSessionMetaMerger {
         else if (meta.get("ragAnswerPolicy") instanceof String value
                 && java.util.Set.of("adaptive", "evidence_only").contains(value)) uiReq.setRagAnswerPolicy(value);
 
+        pinNewOAuthDefault(meta, uiReq);
         if (uiReq.getModelSelectionMode() != null) meta.put("modelSelectionMode", uiReq.getModelSelectionMode());
         else if (uiReq.getStrictModelSelection() != null) meta.put("modelSelectionMode", uiReq.isStrictModelSelection() ? "strict" : "preferred");
         else if (uiReq.getModel() == null && meta.get("modelSelectionMode") instanceof String value
-                && java.util.Set.of("preferred", "strict", "auto").contains(value)) {
+                && java.util.Set.of("preferred", "strict", "auto", "oauth_api").contains(value)) {
             uiReq.setModelSelectionMode(value);
-            uiReq.setStrictModelSelection("strict".equals(value));
+            uiReq.setStrictModelSelection("strict".equals(value) || "oauth_api".equals(value));
         }
 
         if (uiReq.getModel() != null && !uiReq.getModel().isBlank()) {
             meta.put("model", uiReq.getModel());
-        } else if (meta.containsKey("model")) {
-            uiReq.setModel(String.valueOf(meta.get("model")));
+        } else if (meta.get("model") instanceof String storedModel) {
+            try {
+                // Validate saved data with the same contract as a current request;
+                // retired 5.6-family defaults restore as their admitted Sol successor.
+                com.example.lms.service.ChatPreferenceService.validate(Map.of("model", storedModel));
+                String restoredModel = com.example.lms.service.SettingsService
+                        .normalizeRetiredDefaultModel(storedModel, null);
+                uiReq.setModel(restoredModel);
+                if (!restoredModel.equals(storedModel)) meta.put("model", restoredModel);
+            } catch (IllegalArgumentException invalid) {
+                meta.remove("model");
+                traceSuppressedMergeSkipped(log, "model_restore", session, invalid);
+            }
         }
 
         if (uiReq.isSearchModeExplicit()) {
@@ -91,52 +121,23 @@ final class ChatSessionMetaMerger {
             }
         }
 
-        if (uiReq.getUseRag() != null) {
-            meta.put("useRag", uiReq.getUseRag());
-        } else if (meta.containsKey("useRag")) {
-            Object v = meta.get("useRag");
-            if (v instanceof Boolean b) {
-                uiReq.setUseRag(b);
-            } else if (v != null) {
-                uiReq.setUseRag(Boolean.parseBoolean(String.valueOf(v)));
-            }
-        }
-
-        if (uiReq.getUseWebSearch() != null) {
-            meta.put("useWebSearch", uiReq.getUseWebSearch());
-        } else if (meta.containsKey("useWebSearch")) {
-            Object v = meta.get("useWebSearch");
-            if (v instanceof Boolean b) {
-                uiReq.setUseWebSearch(b);
-            } else if (v != null) {
-                uiReq.setUseWebSearch(Boolean.parseBoolean(String.valueOf(v)));
-            }
-        }
-
-        if (uiReq.getGoogleSearchRescueEnabled() != null) {
-            meta.put("googleSearchRescueEnabled", uiReq.getGoogleSearchRescueEnabled());
-        } else if (meta.get("googleSearchRescueEnabled") instanceof Boolean enabled) {
-            uiReq.setGoogleSearchRescueEnabled(enabled);
-        }
-
-        if (uiReq.getPrecisionSearch() != null) {
-            meta.put("precisionSearch", uiReq.getPrecisionSearch());
-        } else if (meta.containsKey("precisionSearch")) {
-            Object v = meta.get("precisionSearch");
-            if (v instanceof Boolean b) {
-                uiReq.setPrecisionSearch(b);
-            } else if (v != null) {
-                uiReq.setPrecisionSearch(Boolean.parseBoolean(String.valueOf(v)));
-            }
-        }
+        inheritBoolean(meta, "useRag", uiReq.getUseRag(), uiReq::setUseRag);
+        inheritBoolean(meta, "useWebSearch", uiReq.getUseWebSearch(), uiReq::setUseWebSearch);
+        inheritBoolean(meta, "googleSearchRescueEnabled",
+                uiReq.getGoogleSearchRescueEnabled(), uiReq::setGoogleSearchRescueEnabled);
+        inheritBoolean(meta, "alwaysSearchNaverBrave",
+                uiReq.getAlwaysSearchNaverBrave(), uiReq::setAlwaysSearchNaverBrave);
+        inheritBoolean(meta, "precisionSearch", uiReq.getPrecisionSearch(), uiReq::setPrecisionSearch);
 
         if (uiReq.getSearchScopes() != null && !uiReq.getSearchScopes().isEmpty()) {
             meta.put("searchScopes", uiReq.getSearchScopes());
         } else if (meta.containsKey("searchScopes")) {
-            try {
-                uiReq.setSearchScopes((List<String>) meta.get("searchScopes"));
-            } catch (Exception error) {
-                traceSuppressedMergeSkipped(log, "search_scopes_restore", session, error);
+            Object stored = meta.get("searchScopes");
+            if (stored instanceof List<?> scopes && scopes.stream().allMatch(String.class::isInstance)) {
+                uiReq.setSearchScopes(scopes.stream().map(String.class::cast).toList());
+            } else if (stored != null) {
+                traceSuppressedMergeSkipped(log, "search_scopes_restore", session,
+                        new IllegalArgumentException("search_scopes_not_string_list"));
             }
         }
 
@@ -175,6 +176,22 @@ final class ChatSessionMetaMerger {
         if (request != null) meta.put(key, request);
         else if (meta.get(key) instanceof Number number && Double.isFinite(number.doubleValue()))
             restore.accept(number.doubleValue());
+    }
+
+    private static void inheritBoolean(Map<String, Object> meta, String key, Boolean request,
+            java.util.function.Consumer<Boolean> restore) {
+        if (request != null) {
+            meta.put(key, request);
+            return;
+        }
+        Object candidate = meta.get(key);
+        if (candidate instanceof Boolean b) {
+            restore.accept(b);
+        } else if (candidate instanceof String text
+                && ("true".equalsIgnoreCase(text.trim()) || "false".equalsIgnoreCase(text.trim()))) {
+            restore.accept(Boolean.parseBoolean(text.trim()));
+        }
+        // Other scalar shapes stay unrestored; parseBoolean would read them as false.
     }
 
     private static void traceSuppressedMergeSkipped(Logger log, String stage, ChatSession session, Exception error) {

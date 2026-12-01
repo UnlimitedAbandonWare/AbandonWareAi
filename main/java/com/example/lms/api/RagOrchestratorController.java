@@ -30,6 +30,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 @RestController
+@org.springframework.context.annotation.Profile("!llm-serving")
 @RequestMapping("/api/rag")
 public class RagOrchestratorController {
 

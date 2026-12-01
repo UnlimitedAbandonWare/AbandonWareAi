@@ -71,7 +71,7 @@ public class IntegrationController {
         }
 // Test LLM chat using ChatModel.chat(UserMessage) (LangChain4j 1.0.1)
         try {
-            // 사용자 우선순위: 1) chatgpt-oauth 2) paid API 3) Gemini; groq는 마지막. 로컬 @Primary 빈은 최종 폴백.
+            // 사용자 우선순위: 1) ChatGPT OAuth 2) paid API 3) Gemini. 로컬 @Primary 빈은 최종 폴백.
             java.util.List<String> lanes = new java.util.ArrayList<>();
             var oauth = oauthProvider.getIfAvailable();
             if (oauth != null) {
@@ -81,7 +81,6 @@ public class IntegrationController {
             }
             lanes.add("llmrouter.openai-economy");
             lanes.add("llmrouter.gemini-cue");
-            lanes.add("llmrouter.api3");
             boolean ok = false;
             for (String lane : lanes) {
                 try {

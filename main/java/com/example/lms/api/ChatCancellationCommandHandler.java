@@ -1,6 +1,8 @@
 package com.example.lms.api;
 
 import com.example.lms.service.chat.ChatRunRegistry;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import java.util.Map;
@@ -10,6 +12,8 @@ import java.util.function.BooleanSupplier;
 /** Owns the bounded outcome policy for one exact chat-run cancellation. */
 @Component
 public final class ChatCancellationCommandHandler {
+    private static final Logger log = LoggerFactory.getLogger(ChatCancellationCommandHandler.class);
+
 
     public Result cancel(
             Long sessionId,
@@ -37,17 +41,21 @@ public final class ChatCancellationCommandHandler {
         } catch (RuntimeException authorizationFailure) {
             return Result.notCancelled("run_not_found_or_not_cancellable");
         }
+        boolean cancelled = false;
         try {
-            boolean cancelled = runRegistry != null
+            cancelled = runRegistry != null
                     && runRegistry.cancelExact(sessionId, runToken, stoppedMarker);
             // Durable owner/session/run lookup also works after the origin run's registry TTL or a restart.
             boolean derivedCancelled = cancelDerivedExact.getAsBoolean();
-            return cancelled || derivedCancelled
-                    ? new Result(true, "cancelled")
-                    : Result.notCancelled("run_not_found_or_not_cancellable");
+            cancelled = cancelled || derivedCancelled;
         } catch (Exception cancellationFailure) {
-            return Result.notCancelled("cancel_failed");
+            if (!cancelled) {
+                return Result.notCancelled("cancel_failed");
+            }
+            log.warn("[AWX][chat-cancel] derived cancellation failed after exact stop type={}",
+                    cancellationFailure.getClass().getSimpleName());
         }
+        return cancelled ? new Result(true, "cancelled") : Result.notCancelled("run_not_found_or_not_cancellable");
     }
 
     public record Result(boolean cancelled, String reason) {

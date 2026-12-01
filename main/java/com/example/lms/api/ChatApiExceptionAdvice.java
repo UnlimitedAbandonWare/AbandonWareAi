@@ -22,6 +22,12 @@ import java.util.Map;
 @Order(Ordered.HIGHEST_PRECEDENCE)
 final class ChatApiExceptionAdvice {
 
+    @ExceptionHandler(NativeSyncChatRepresentation.NativeRejection.class)
+    ResponseEntity<Map<String, Object>> nativeSyncRejected(NativeSyncChatRepresentation.NativeRejection failure) {
+        return ResponseEntity.status(failure.getStatusCode()).contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("status", failure.getStatusCode().value(), "reasonCode", failure.getReason()));
+    }
+
     @ExceptionHandler(RuntimeException.class)
     ResponseEntity<Map<String, Object>> chatApiInternalError(RuntimeException ignored) {
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
