@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -20,7 +21,7 @@ from awx_paths import resolve as _awx_resolve
 
 CANONICAL = _awx_resolve("repo.root")
 POLICY_REL = Path(".grok/rules/demo1-conditional-local-git.md")
-MAX_BLOB = 1_000_000
+MAX_BLOB = 2 * 1024 * 1024
 MAX_COMMIT_PATHS = 40
 MAX_COMMIT_DELETIONS = 15
 INTENDED_REMOTE = "AbandonWareAi"
@@ -598,6 +599,29 @@ def git_stderr_tail(data: bytes, limit: int = 240) -> str:
     return redact_snippet(data[-4096:] if data else b"", limit)
 
 
+def _safe_exists(path: Path) -> bool:
+    try:
+        return path.exists()
+    except PermissionError:
+        return False
+
+
+def _safe_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except PermissionError:
+        return False
+
+
+def _safe_inside_repo(repo: Path, target: Path) -> bool:
+    try:
+        return target.resolve().is_relative_to(repo)
+    except PermissionError:
+        repo_norm = os.path.normcase(os.path.normpath(str(repo)))
+        target_norm = os.path.normcase(os.path.normpath(str(target)))
+        return target_norm == repo_norm or target_norm.startswith(repo_norm + os.sep)
+
+
 def commit_selected(repo: Path, message_file: Path, paths: list[str], *,
                     allow_noop: bool = False,
                     untrack_ignored: bool = False) -> dict:
@@ -609,7 +633,6 @@ def commit_selected(repo: Path, message_file: Path, paths: list[str], *,
     in HEAD (or already be absent); every declared path counts against the
     deletion cap and worktree bytes are never touched.
     """
-    import os
     import tempfile
     import time
     import uuid
@@ -656,12 +679,12 @@ def commit_selected(repo: Path, message_file: Path, paths: list[str], *,
                     if untrack_ignored else path_forbidden(name))
         if (bad_path or "\\" in name or ":" in name or p.as_posix() != name
                 or any(x in ("", ".", "..") for x in name.split("/"))
-                or (repo / p).is_dir() or not (repo / p).resolve().is_relative_to(repo)):
+                or _safe_is_dir(repo / p) or not _safe_inside_repo(repo, repo / p)):
             return fail("invalid-selected-path", 2)
     candidate_paths = sorted(wanted)
     candidate_deletions = (len(candidate_paths) if untrack_ignored
                            else sum(1 for name in candidate_paths
-                                    if not (repo / name).exists()))
+                                    if not _safe_exists(repo / name)))
     blast = {"candidatePathCount": len(candidate_paths),
              "candidateDeletionCount": candidate_deletions,
              "worktreeCounts": worktree_counts(repo)}

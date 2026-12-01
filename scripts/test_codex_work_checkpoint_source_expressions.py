@@ -324,6 +324,32 @@ class SourceExpressionCheckpointTest(unittest.TestCase):
         self.assertEqual("rolled_back", result["status"])
         self.assertEqual(1, result["verificationExitCode"])
 
+    def test_java_runtime_getter_choice_can_be_checkpointed_and_restored(self):
+        statement = "String " + self.statement("enabled ? custom.read() : defaults.read();")
+        delimiter = 'String delimiter = "' + r'\u0060' + '"; '
+        before = "class Example { " + delimiter + "void before() { " + statement + " } }\n"
+        result = self.checkpoint(before, after=before.replace("void before()", "void after()"))
+        self.assertEqual("rolled_back", result["status"])
+
+    def test_java_runtime_getter_choice_keeps_literals_and_noncode_protected(self):
+        statement = "String " + self.statement("enabled ? custom.read() : defaults.read();")
+        for candidate, path in (
+            (statement, "docs/synthetic.md"),
+            ("// " + statement, "main/java/Example.java"),
+            ('"""\n' + statement + '\n"""', "main/java/Example.java"),
+            ("String " + self.statement('enabled ? custom.read() : "synthetic-value";'), "main/java/Example.java"),
+            ("String " + self.statement('enabled ? custom.read("synthetic") : defaults.read();'),
+             "main/java/Example.java"),
+            (statement + " " + self.statement('"synthetic-value";'), "main/java/Example.java"),
+            ("\\u0022 " + statement, "main/java/Example.java"),
+            ("\\u000a " + statement, "main/java/Example.java"),
+            ("\\u005c " + statement, "main/java/Example.java"),
+            ("\\u0060 " + statement, "main/java/Example.java"),
+            ('/* ' + r'\u0060' + ' */ ' + statement, "main/java/Example.java"),
+        ):
+            with self.subTest(path=path, size=len(candidate)), self.assertRaisesRegex(CP.CheckpointError, "secret-pattern"):
+                self.checkpoint(candidate, name=path)
+
     def test_other_file_types_and_missing_language_context_remain_strict(self):
         for name in ("docs/notes.md", "scripts/example.py", "config/example.txt"):
             with self.subTest(name=name), self.assertRaisesRegex(CP.CheckpointError, "secret-pattern"):

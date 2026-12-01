@@ -9,6 +9,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from scripts import cycle_metrics
 
@@ -52,6 +53,21 @@ def _mk_fixtures(tmp: Path):
 
 
 class CycleMetricsFixtureTest(unittest.TestCase):
+    def test_codex_sessions_use_the_report_window(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runs, queue, locks, config = _mk_fixtures(root)
+            sessions = root / "sessions"
+            sessions.mkdir()
+            for clock in ("10-59-59", "12-00-00", "13-00-01"):
+                (sessions / f"rollout-2026-11-01T{clock}-fixture.jsonl").write_text(
+                    "{}\n", encoding="utf-8")
+            report = cycle_metrics.collect(str(runs), str(queue), str(locks), str(config),
+                                          sessions_dir=str(sessions), now=NOW, hours=2.0,
+                                          task_xml=cycle_metrics.SCHTASKS_XML_5M)
+            self.assertEqual(report["codex_sessions"]["status"], "ok")
+            self.assertEqual(report["codex_sessions"]["sessions"], 1)
+
     def test_fixture_metrics(self):
         with tempfile.TemporaryDirectory() as td:
             runs, queue, locks, config = _mk_fixtures(Path(td))
@@ -80,6 +96,20 @@ class CycleMetricsFixtureTest(unittest.TestCase):
             self.assertEqual(res["codex_sessions"]["status"], "NOT_AVAILABLE")
             self.assertEqual(res["reload_and_smoke"]["status"], "NOT_AVAILABLE")
 
+
+    def test_collect_uses_one_lock_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runs,queue,locks,config=_mk_fixtures(Path(directory))
+            config.write_text(json.dumps({"maxConcurrent": 5}), encoding="utf-8-sig")
+            first=[str(locks/'a.json'),str(locks/'b.json')]
+            with patch.object(cycle_metrics.glob,'glob',side_effect=[first,first[:1]]) as enumerate_locks, patch.object(cycle_metrics.pulse,'compute',wraps=cycle_metrics.pulse.compute) as compute:
+                result=cycle_metrics.collect(str(runs),str(queue),str(locks),str(config),sessions_dir=None,now=NOW,hours=24.0,task_xml=cycle_metrics.SCHTASKS_XML_5M)
+            self.assertEqual(result['queue']['active_locks'],compute.call_args.args[3],'sections must share the same lock observation')
+            enumerate_locks.assert_called_once()
+            self.assertEqual(result['queue']['active_locks'],2)
+            self.assertEqual(result['queue']['max_concurrent'],5)
+            self.assertEqual(result['queue']['free_slots'],3)
+            self.assertEqual(result['runs']['total'],3)
 
 if __name__ == "__main__":
     unittest.main()

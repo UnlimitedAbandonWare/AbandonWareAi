@@ -66,7 +66,7 @@ def _watch_metrics(task_xml):
     return out
 
 
-def _queue_metrics(queue_file, locks_dir, config_path):
+def _queue_metrics(queue_file, locks, config_path):
     open_n = claimed_n = done_n = 0
     try:
         lines, _nl, start = dq.load(__import__("pathlib").Path(queue_file))
@@ -79,11 +79,9 @@ def _queue_metrics(queue_file, locks_dir, config_path):
                 done_n += 1
     except OSError:
         return {"status": "NOT_AVAILABLE"}
-    locks = (len(glob.glob(os.path.join(locks_dir, "*.json")))
-             if os.path.isdir(locks_dir) else 0)
     max_conc = None
     try:
-        with open(config_path, encoding="utf-8") as f:
+        with open(config_path, encoding="utf-8-sig") as f:
             max_conc = json.load(f).get("maxConcurrent")
     except (OSError, ValueError):
         pass
@@ -93,12 +91,12 @@ def _queue_metrics(queue_file, locks_dir, config_path):
             if isinstance(max_conc, int) else None}
 
 
-def _codex_session_metrics(sessions_dir, hours):
+def _codex_session_metrics(sessions_dir, since, now, hours):
     if not sessions_dir or cstats is None or not os.path.isdir(sessions_dir):
         return {"status": "NOT_AVAILABLE",
                 "reason": "sessions dir missing or stats module unavailable"}
     days = max(1, int(-(-hours // 24)))
-    res = cstats.scan([sessions_dir], days)
+    res = cstats.scan([sessions_dir], days, since_ts=since.timestamp(), until_ts=now.timestamp())
     t = res["totals"]
     return {"status": "ok", "sessions": t["sessions"],
             "input_tokens": t["input_tokens"],
@@ -160,8 +158,8 @@ def collect(runs_dir, queue_file, locks_dir, config_path=None,
                  "under_1m": sum(1 for r in live
                                  if 0 <= (r["t1"] - r["t0"]).total_seconds() < 60),
                  "reruns": p["reruns"], "verdicts": p["verdicts"]},
-        "queue": _queue_metrics(queue_file, locks_dir, config_path),
-        "codex_sessions": _codex_session_metrics(sessions_dir, hours),
+        "queue": _queue_metrics(queue_file, locks, config_path),
+        "codex_sessions": _codex_session_metrics(sessions_dir, since, now, hours),
         "reload_and_smoke": (_reload_metrics(reload_dir) if reload_dir
                              else {"status": "NOT_AVAILABLE"}),
         "dispatch_watch": _watch_metrics(task_xml),

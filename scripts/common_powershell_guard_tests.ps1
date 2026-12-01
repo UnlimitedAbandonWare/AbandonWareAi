@@ -7,6 +7,9 @@ $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'common_powershell_guard.ps1')
 
+# Signal-window helpers must never open real UI in the test run.
+$env:AWX_SUPPRESS_UI_ALERTS = '1'
+
 $pass = 0; $fail = 0; $results = @()
 function Add-Result([string]$Name, [bool]$Ok, [string]$Note) {
     $script:results += [pscustomobject]@{ test = $Name; result = ($(if ($Ok) { 'PASS' } else { 'FAIL' })); note = $Note }
@@ -75,6 +78,164 @@ try {
 # --- V6: AllowedExitCodes honours non-zero success codes ---
 $v = Invoke-VerifiedNativeCommand $cmd @('/c', 'exit 5') -AllowedExitCodes @(0, 5)
 Add-Result 'V6-allowed-codes' ($v.ok -and $v.exitCode -eq 5 -and $v.error -eq '') "exit=$($v.exitCode)"
+
+# --- H1: .bat child gets forced AWX_RAG_NO_PAUSE/AWX_NONINTERACTIVE, exit 0 ---
+$hBat = Join-Path $env:TEMP ('awx-hs-env-' + [guid]::NewGuid().ToString('N') + '.bat')
+try {
+    Set-Content -LiteralPath $hBat -Encoding ASCII -Value @('@echo off', 'echo NO_PAUSE=%AWX_RAG_NO_PAUSE% NONINT=%AWX_NONINTERACTIVE%')
+    $h = Invoke-HeadlessScript -Path $hBat -TimeoutMs 20000
+    Add-Result 'H1-bat-env-exit0' ($h.ok -and $h.exitCode -eq 0 -and ($h.stdout -match 'NO_PAUSE=1') -and ($h.stdout -match 'NONINT=1') -and ($h.traceId -ne '') -and ($h.durationMs -ge 0)) "exit=$($h.exitCode) out=$($h.stdout.Trim())"
+} finally {
+    Remove-Item -LiteralPath $hBat -Force -ErrorAction SilentlyContinue
+}
+
+# --- H2: .bat exit /b 4 -> exact exitCode, explicit errorMessage ---
+$hBat = Join-Path $env:TEMP ('awx-hs-fail-' + [guid]::NewGuid().ToString('N') + '.bat')
+try {
+    Set-Content -LiteralPath $hBat -Encoding ASCII -Value @('@echo off', 'exit /b 4')
+    $h = Invoke-HeadlessScript -Path $hBat -TimeoutMs 20000
+    Add-Result 'H2-bat-exit4' ((-not $h.ok) -and $h.exitCode -eq 4 -and ($h.errorMessage -ne '')) "exit=$($h.exitCode) err=$($h.errorMessage)"
+} finally {
+    Remove-Item -LiteralPath $hBat -Force -ErrorAction SilentlyContinue
+}
+
+# --- H3: .ps1 runs hidden, exit 0, captured stdout ---
+$hPs = Join-Path $env:TEMP ('awx-hs-ok-' + [guid]::NewGuid().ToString('N') + '.ps1')
+try {
+    Set-Content -LiteralPath $hPs -Encoding ASCII -Value "Write-Output 'hs-ps-ok'; exit 0"
+    $h = Invoke-HeadlessScript -Path $hPs -TimeoutMs 30000
+    Add-Result 'H3-ps1-exit0' ($h.ok -and $h.exitCode -eq 0 -and ($h.stdout -match 'hs-ps-ok')) "exit=$($h.exitCode) err=$($h.errorMessage)"
+} finally {
+    Remove-Item -LiteralPath $hPs -Force -ErrorAction SilentlyContinue
+}
+
+# --- H4: missing script -> explicit not-found, never silent ---
+$h = Invoke-HeadlessScript -Path (Join-Path $env:TEMP 'awx-no-such-script-9c1f.bat')
+Add-Result 'H4-missing-script' ((-not $h.ok) -and ($h.errorMessage -match 'not-found')) "err=$($h.errorMessage)"
+
+# --- H5: -LogPath tees stdout/stderr to a UTF-8 file ---
+$hBat = Join-Path $env:TEMP ('awx-hs-tee-' + [guid]::NewGuid().ToString('N') + '.bat')
+$hLog = Join-Path $env:TEMP ('awx-hs-tee-' + [guid]::NewGuid().ToString('N') + '.log')
+try {
+    Set-Content -LiteralPath $hBat -Encoding ASCII -Value @('@echo off', 'echo tee-marker-77')
+    $h = Invoke-HeadlessScript -Path $hBat -LogPath $hLog -TimeoutMs 20000
+    $logText = if (Test-Path -LiteralPath $hLog) { [IO.File]::ReadAllText($hLog) } else { '' }
+    Add-Result 'H5-log-tee' ($h.ok -and ($h.logPath -eq (Normalize-SafePath $hLog)) -and ($logText -match 'tee-marker-77')) "logPath=$($h.logPath)"
+} finally {
+    Remove-Item -LiteralPath $hBat, $hLog -Force -ErrorAction SilentlyContinue
+}
+
+# --- H6: -TracePath appends one NDJSON row with traceId/exitCode ---
+$hBat = Join-Path $env:TEMP ('awx-hs-tr-' + [guid]::NewGuid().ToString('N') + '.bat')
+$hTr = Join-Path $env:TEMP ('awx-hs-tr-' + [guid]::NewGuid().ToString('N') + '.ndjson')
+try {
+    Set-Content -LiteralPath $hBat -Encoding ASCII -Value @('@echo off', 'exit /b 0')
+    $h = Invoke-HeadlessScript -Path $hBat -TracePath $hTr -TraceId 'tid-unit-001' -TimeoutMs 20000
+    $line = Get-Content -LiteralPath $hTr -TotalCount 1 -ErrorAction SilentlyContinue
+    $row = if ($line) { $line | ConvertFrom-Json } else { $null }
+    Add-Result 'H6-trace-ndjson' ($h.ok -and $row -and ($row.traceId -eq 'tid-unit-001') -and ($row.exitCode -eq 0) -and ($row.ok -eq $true) -and ($row.kind -eq 'Invoke-HeadlessScript')) "traceId=$($row.traceId)"
+} finally {
+    Remove-Item -LiteralPath $hBat, $hTr -Force -ErrorAction SilentlyContinue
+}
+
+# --- H7: errorMessage is secret-redacted ---
+$hBat = Join-Path $env:TEMP ('awx-hs-red-' + [guid]::NewGuid().ToString('N') + '.bat')
+try {
+    Set-Content -LiteralPath $hBat -Encoding ASCII -Value @('@echo off', 'echo token=secretval9 1>&2', 'exit /b 9')
+    $h = Invoke-HeadlessScript -Path $hBat -TimeoutMs 20000
+    Add-Result 'H7-redacted-error' ((-not $h.ok) -and ($h.errorMessage -match '<redacted>') -and ($h.errorMessage -notmatch 'secretval9')) "err=$($h.errorMessage)"
+} finally {
+    Remove-Item -LiteralPath $hBat -Force -ErrorAction SilentlyContinue
+}
+
+# --- H8: .py runs via python -B (skipped pass when python absent) ---
+$pyProbe = Get-Command python -ErrorAction SilentlyContinue
+if ($pyProbe) {
+    $hPy = Join-Path $env:TEMP ('awx-hs-py-' + [guid]::NewGuid().ToString('N') + '.py')
+    try {
+        Set-Content -LiteralPath $hPy -Encoding ASCII -Value "import sys`nprint('hs-py-ok')`nsys.exit(0)"
+        $h = Invoke-HeadlessScript -Path $hPy -TimeoutMs 30000
+        Add-Result 'H8-py-exit0' ($h.ok -and $h.exitCode -eq 0 -and ($h.stdout -match 'hs-py-ok')) "exit=$($h.exitCode) err=$($h.errorMessage)"
+    } finally {
+        Remove-Item -LiteralPath $hPy -Force -ErrorAction SilentlyContinue
+    }
+} else {
+    Add-Result 'H8-py-exit0' $true 'skipped-no-python-on-path'
+}
+
+# --- H9: .ps1 arg with space arrives as ONE literal argument ---
+$hPs = Join-Path $env:TEMP ('awx-hs-arg-' + [guid]::NewGuid().ToString('N') + '.ps1')
+try {
+    Set-Content -LiteralPath $hPs -Encoding ASCII -Value "if (`$args.Count -eq 1 -and `$args[0] -eq 'two words') { exit 0 } else { exit 7 }"
+    $h = Invoke-HeadlessScript -Path $hPs -ArgumentList @('two words') -TimeoutMs 30000
+    Add-Result 'H9-ps1-arg-space' ($h.ok -and $h.exitCode -eq 0) "exit=$($h.exitCode) err=$($h.errorMessage)"
+} finally {
+    Remove-Item -LiteralPath $hPs -Force -ErrorAction SilentlyContinue
+}
+
+# --- H10: unsupported extension -> explicit error, never silent ---
+$hTxt = Join-Path $env:TEMP ('awx-hs-txt-' + [guid]::NewGuid().ToString('N') + '.txt')
+try {
+    Set-Content -LiteralPath $hTxt -Encoding ASCII -Value 'not runnable'
+    $h = Invoke-HeadlessScript -Path $hTxt
+    Add-Result 'H10-unsupported-ext' ((-not $h.ok) -and ($h.errorMessage -match 'unsupported-extension')) "err=$($h.errorMessage)"
+} finally {
+    Remove-Item -LiteralPath $hTxt -Force -ErrorAction SilentlyContinue
+}
+
+# --- S1: env suppression -> shown=false ---
+$s = Show-AwxSignalWindow -Kind Error -Message 'unit-test'
+Add-Result 'S1-env-suppress' ((-not $s.shown) -and ($s.reason -eq 'suppressed')) "reason=$($s.reason)"
+
+# --- S2: -SuppressAlert switch -> shown=false ---
+$s = Show-AwxSignalWindow -Kind Hold -SuppressAlert
+Add-Result 'S2-switch-suppress' ((-not $s.shown) -and ($s.reason -eq 'suppressed')) "reason=$($s.reason)"
+
+# --- S3: normal success (ExitCode 0) never opens a window ---
+$s = Show-AwxSignalWindow -Kind Error -ExitCode 0
+Add-Result 'S3-success-no-alert' ((-not $s.shown) -and ($s.reason -eq 'success-no-alert')) "reason=$($s.reason)"
+
+# --- R1: free TCP port -> reusable=false ---
+$l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+$l.Start()
+$freePort = ([System.Net.IPEndPoint]$l.LocalEndpoint).Port
+$l.Stop()
+$r = Get-ReusableNamedProcess -Name 'awx-unit-free' -Port $freePort
+Add-Result 'R1-free-port' ((-not $r.reusable) -and ($r.via -eq 'none')) "via=$($r.via) detail=$($r.detail)"
+
+# --- R2: held named mutex -> reusable=true via mutex ---
+$mxName = 'Local\awx.test.' + [guid]::NewGuid().ToString('N')
+$mx = [System.Threading.Mutex]::new($false, $mxName)
+try {
+    $r = Get-ReusableNamedProcess -Name 'watcher' -MutexName $mxName
+    Add-Result 'R2-mutex-hit' ($r.reusable -and ($r.via -eq 'mutex')) "via=$($r.via) detail=$($r.detail)"
+} finally {
+    $mx.Dispose()
+}
+
+# --- R3: live TCP listener -> reusable=true via port ---
+$l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+$l.Start()
+try {
+    $usedPort = ([System.Net.IPEndPoint]$l.LocalEndpoint).Port
+    $r = Get-ReusableNamedProcess -Name 'watcher' -Port $usedPort
+    Add-Result 'R3-port-hit' ($r.reusable -and ($r.via -eq 'port')) "via=$($r.via) detail=$($r.detail)"
+} finally {
+    $l.Stop()
+}
+
+# --- R4: live pid from pidfile -> reusable=true; absent file -> false ---
+$pidFile = Join-Path $env:TEMP ('awx-pid-' + [guid]::NewGuid().ToString('N') + '.txt')
+try {
+    Set-Content -LiteralPath $pidFile -Encoding ASCII -Value "$PID"
+    $r = Get-ReusableNamedProcess -Name 'watcher' -PidFile $pidFile
+    $hit = $r.reusable -and ($r.via -eq 'pidfile') -and ($r.pid -eq $PID)
+    Remove-Item -LiteralPath $pidFile -Force -ErrorAction SilentlyContinue
+    $r2 = Get-ReusableNamedProcess -Name 'watcher' -PidFile $pidFile
+    Add-Result 'R4-pidfile' ($hit -and (-not $r2.reusable)) "hit=$hit via2=$($r2.via) detail=$($r2.detail)"
+} finally {
+    Remove-Item -LiteralPath $pidFile -Force -ErrorAction SilentlyContinue
+}
 
 $results | Format-Table -AutoSize
 "RESULT: $pass/$($pass + $fail) PASS"

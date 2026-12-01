@@ -29,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from build_error_miner import PATTERNS, SECRET_FRAGMENT_RE
 import lease_lifetime
+from checkpoint_python_labels import declaration_labels
 
 MAX_BYTES = 2 * 1024 * 1024
 FOCUS_SETTING_READBACK_SYNTHETIC_FRAGMENT = (
@@ -38,6 +39,234 @@ FOCUS_SETTING_READBACK_SYNTHETIC_FRAGMENT = (
 GATES = {"bulkDelete", "unrecoverableOverwrite", "credentialChange", "externalRealData",
          "paidBulkCalls", "productionMutation", "permissionChange", "irreversibleLoss"}
 FACTORS = {"recovery", "blastRadius", "regression", "uncertainty", "cost"}
+
+# Per-file scanner patterns compiled once at import: every secret_free call used
+# to rebuild these through re.compile, and the placeholder/lexer patterns were
+# the most expensive to compile. Pattern strings are unchanged from the inline
+# versions they replace.
+_IDENT = r"[A-Za-z_$][A-Za-z0-9_$]*"
+_SAFE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}")
+_INVALID_PATH_CHAR_RE = re.compile(r'[<>:"|?*\x00-\x1f]')
+_JS_REGEX_LITERAL = (
+    r'(?:(?<=[(=,:;!&|?{}\[\]>])|(?<=\breturn)|(?<=\bthrow))\s*'
+    r'/(?![/*])(?:\\.|\[(?:\\.|[^\]\\\r\n])*\]|[^/\\[\r\n])+/'
+    r'[dgimsuvy]*')
+_JS_PROTECTED_RE = re.compile(
+    _JS_REGEX_LITERAL + r'|//[^\r\n]*|/\*.*?(?:\*/|\Z)|'
+    r'`(?:\\.|[^`\\])*(?:`|\Z)|'
+    r'"(?:\\.|[^"\\])*(?:"|\Z)|\'(?:\\.|[^\'\\])*(?:\'|\Z)', re.S)
+_QUOTED_RE = re.compile(
+    r'//[^\r\n]*|/\*.*?(?:\*/|\Z)|`(?:\\.|[^`\\])*(?:`|\Z)|'
+    r'"(?:\\.|[^"\\])*(?:"|\Z)|\'(?:\\.|[^\'\\])*(?:\'|\Z)', re.S)
+_UI_ARGS = _IDENT + r"(?:\s*,\s*" + _IDENT + r")*"
+_UI_CALL = _IDENT + r"\(" + _UI_ARGS + r"\)"
+_UI_MEMBER_CALL = _IDENT + r"\(" + _IDENT + r"(?:(?:\?\.|\.)" + _IDENT + r")+\)"
+_UI_EMPTY_STRING = r'''(?:""|'')'''
+_UI_STRING_CALL = (r"String\(" + _IDENT + r"\s*\?\?\s*" + _UI_EMPTY_STRING
+                   + r"\)\.trim\(\)")
+_JS_UI_EXEMPTION_RES = [re.compile(pattern) for pattern in (
+    # An arrow parameter is syntax, not a credential assignment.
+    r"(?m)^\s*(?:const|let|var)\s+" + _IDENT + r"\s*=\s*(token)\s*=>",
+    # A named function reference is syntax. Mask only its declaration name;
+    # arguments and body bytes remain subject to the full credential scan.
+    r"(?m)^\s*(?:const|let|var)\s+(token)\s*=\s*\(" + _UI_ARGS
+    + r"\)\s*=>\s*" + _IDENT + r"(?:\." + _IDENT + r")*\(",
+    # A dotted runtime member is a source reference, never a literal value.
+    r"(?m)^\s*(?:const|let|var)\s+(token)\s*=\s*" + _IDENT
+    + r"(?:\." + _IDENT + r")+\s*;",
+    # A numeric math-placeholder index reads runtime data. The fixed DOM
+    # attribute is the only string allowed; arbitrary indexed RHS stays strict.
+    r'(?m)^\s*(?:const|let|var)\s+(token)\s*=\s*' + _IDENT
+    + r'\[Number\(' + _IDENT + r'\.getAttribute\("data-chat-math"\)\)\];',
+    r"(?m)^\s*(?:const|let|var)\s+(token)\s*=\s*(?:" + _UI_CALL + "|"
+    + _UI_MEMBER_CALL + "|" + _UI_STRING_CALL + r");",
+    # Exact optional DOM meta read contains no literal credential. Mask only
+    # the declaration label; all neighbouring bytes remain scanned.
+    r'''(?m)^\s*const\s+(token)\s*=\s*document\.querySelector\('meta\[name="_csrf"\]'\)\?\.content\s*;''',
+    # A CSRF meta element is read at runtime; both fallback strings are empty.
+    r"(?m)^\s*const\s+(token)\s*=\s*tokenMeta\s*\?\s*String\(tokenMeta\.content"
+    + r"\s*\|\|\s*" + _UI_EMPTY_STRING + r"\)\s*:\s*" + _UI_EMPTY_STRING + r";",
+    r"\?\s*(token)\s*:\s*null\b",
+    r"(?m)^\s*" + _IDENT + r"\.(password)\s*=\s*" + _UI_EMPTY_STRING + r";",
+    # The fixed CSRF meta selector is a DOM read, not a stored token.
+    r'''(?m)^\s*(token):\s*document\.querySelector\('meta\[name="_csrf"\]'\)\?\.content\s*\|\|\s*"",''')]
+_JS_PASSWORD_CLEAR_RE = re.compile(
+    r"(?m)(?:^|(?<=[;{}]))\s*" + _IDENT + r"\.(password)\s*=\s*" + _UI_EMPTY_STRING + r"\s*;")
+_JAVA_TYPED_NAMES = r"(?i:password|passwd|pwd|clientSecret|client_secret|apiKey|api_key|token)"
+_JAVA_UI_EXEMPTION_RES = [re.compile(pattern) for pattern in (
+    r'(?m)^\s*if\s*\((apiKey)\s*==\s*null\b',
+    r'(?m)^\s*String\s+(apiKey)\s*=\s*resolveOpenAiApiKey\(\);',
+    r'(?m)^\s*String\s+(apiKey)\s*=\s*resolveApiKeyForBaseUrl\(' + _IDENT + r'\);',
+    r'(?m)^\s*String\s+(token)\s*=\s*' + _IDENT
+    + r'\s*==\s*null\s*\?\s*""\s*:\s*stringValue\('
+    + _IDENT + r'\.getToken\(\)\);',
+    # A typed Java declaration whose RHS is a lambda assigns a functional
+    # reference, not a credential value; a string-literal body stays strict.
+    r"(?m)^\s*(?:(?:public|private|protected|static|final|volatile|transient)\s+)*"
+    + _IDENT + r"(?:\." + _IDENT + r")*(?:<[^;{}\r\n=]*>)?(?:\[\])*\s+("
+    + _JAVA_TYPED_NAMES + r")\s*=\s*(?:\([^()\r\n]*\)|" + _IDENT + r")\s*->(?!\s*[\"'])")]
+_SLASH_RE = re.compile("/")
+_HUNK_HEADER_RE = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_DISPLAY_CONTINUITY_RE = re.compile(
+    r"\b" + "to" + r"ken:(?:'b'|\(\+\+issued===1\?'a':'b'\))\.repeat\(64\)")
+_PS1_FIXTURE_URL = "'https://example.com/?" + "to" + "ken=synthetic'"
+_PS1_FIXTURE_HEADER = ("foreach ($invalid in @('http://example.com',"
+                       "'https://user:synthetic@example.com'," + _PS1_FIXTURE_URL
+                       + ",'https://example.com/#synthetic')) {")
+_PS1_FIXTURE_RE = re.compile(
+    r"(?m)^[ \t]*" + re.escape(_PS1_FIXTURE_HEADER) + r"[ \t]*\r?$")
+_SYNTHETIC_LINE_RE = re.compile(r"^[ \t]*SYNTHETIC\b")
+_PROPS_EMPTY_VALUE_RE = re.compile(r"(?m)^([A-Za-z_][A-Za-z0-9_.-]*)[ \t]*=[ \t]*\r?$")
+# Require the exact list opening too: a preceding-line Java concatenation must
+# not turn this fixed input into another value.
+_LOCATOR_FIXTURE_RE = re.compile(
+    r'(?m)^([ \t]*'
+    + re.escape('for(String url:List.of("https://user@example.org/profile?id=alpha",')
+    + r'\r?\n[ \t]*)'
+    + re.escape('"https://example.org/profile?id=alpha&to' + 'ken=synthetic"')
+    + r'([ \t]*,[ \t]*\r?)$')
+_JAVA_STRING_LITERAL_RE = re.compile(r'"(?:\\.|[^"\\])*"')
+# Unresolved Spring/environment bindings name settings; they contain no values.
+# Accept only identifiers, the fixed __MISSING__ sentinel (코드베이스 결측
+# 센티널 — 자격 증명 바이트를 가질 수 없음), and empty/nested fallbacks;
+# other literal defaults stay blocked.
+_UNRESOLVED_PLACEHOLDER = r"\$\{[A-Za-z_][A-Za-z0-9_.-]*(?::(?:__MISSING__)?)?\}"
+for _ in range(4):
+    _UNRESOLVED_PLACEHOLDER = (r"\$\{[A-Za-z_][A-Za-z0-9_.-]*(?::(?:__MISSING__|"
+                               + _UNRESOLVED_PLACEHOLDER + r")?)?\}")
+_UNRESOLVED_PLACEHOLDER_RE = re.compile(_UNRESOLVED_PLACEHOLDER)
+del _UNRESOLVED_PLACEHOLDER
+_JAVA_ESCAPES_RE = re.compile(r"\\u+[0-9a-fA-F]{4}")
+_JAVA_NON_CODE_RE = re.compile(
+    r'//[^\r\n]*|/\*.*?(?:\*/|\Z)|"""(?:\\.|(?!""").)*(?:"""|\Z)|'
+    r'"(?:\\.|[^"\\])*(?:"|\Z)|\'(?:\\.|[^\'\\])*(?:\'|\Z)', re.S)
+_MARKER_TAIL_RE = re.compile(
+    r'\s*\+\s*"Bearer "\s*\+\s*"raw-owner-token-123456(?:\\"})?"\s*;')
+_AUTH_LABEL_RE = re.compile(r'\b(Authorization)\s*:\s*"$', re.I)
+_NEWLINE_RE = re.compile(r"[\r\n]")
+_JAVA_CALL_RE = re.compile(
+    r"(?:password|passwd|pwd|clientSecret|apiKey|token)\s*=\s*"
+    r"[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+\([^;]*\);", re.I)
+_COOKIE_CALL_RE = re.compile(
+    r"\b(cookie)\s*=\s*" + r"[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+\([^;]*\);")
+_COOKIE_REFERENCE_RE = re.compile(r"\b(Cookie)::getValue\b")
+_COOKIE_NULL_RE = re.compile(r"\b(cookie)\s*(?:==|!=)\s*null\b")
+_LABEL_PREDICATE_RE = re.compile(
+    r'\b[A-Za-z_$][A-Za-z0-9_$]*\.contains\("((?:token|api_key|apikey|password)(?==)|authorization(?=:))[=:]"\)')
+_MEMBER_COPY_RE = re.compile(r"\bthis\.(token)\s*=\s*\1\s*;")
+_JSON_RUN_REFERENCE_RE = re.compile(
+    r'\bString\s+(token)\s*=\s*' + _IDENT
+    + r'\.(?:path|get)\("(?:runToken|token)"\)\.textValue\(\);')
+_LEXICAL_NORMALIZER_RES = [re.compile(expression) for expression in (
+    r"\bString\s+(token)\s*=\s*normalizeAnchorToken\(" + _IDENT + r"\);",
+    r"\bString\s+(token)\s*=\s*normalizeUserQueryKeyword\(" + _IDENT + r"\.group\(\)\);",
+    r"\bString\s+(token)\s*=\s*" + _IDENT + r"\.replaceAll\("
+    + re.escape(r'"[^\\p{IsHangul}\\p{L}\\p{Nd}_-]+", ""') + r"\)\.strip\(\);",
+    r"\?\s*(token)\s*:\s*token\.toLowerCase\(Locale\.ROOT\);",
+    # 상수명 라벨만 마스킹 — 고정 정규식 리터럴 인자의 Pattern.compile 선언.
+    r"\bPattern\s+(TOKEN)\s*=\s*Pattern\.compile\("
+    + re.escape(r'"[\\p{L}\\p{Nd}]{2,}"') + r"\);")]
+_SSE_FIXTURE_RE = re.compile(
+    r'\bServerSentEvent<ChatStreamEvent>\s+(token)\s*=\s*ServerSentEvent\s*'
+    r'\.<ChatStreamEvent>builder\(ChatStreamEvent\.token\("synthetic token"\)\)\s*'
+    r'\.event\("token"\)\.build\(\);')
+_SECRET_NAMES = r"(?:password|passwd|pwd|clientSecret|apiKey|token)"
+_JAVA_NOARG = _IDENT + r"(?:\." + _IDENT + r")+\(\)"
+_CONDITIONAL_RE = re.compile(
+    r"\b(" + _SECRET_NAMES + r")\s*=\s*" + _IDENT
+    + r"\s*\?\s*" + _JAVA_NOARG + r"\s*:\s*" + _JAVA_NOARG + r"\s*;", re.I)
+_COMPARISON_RE = re.compile(r"\b(" + _SECRET_NAMES + r")\s*==(?!=)", re.I)
+_ITERATION_RE = re.compile(
+    r"\bfor\s*\(\s*(?:java\.lang\.)?String\s+(token)\s*:\s*"
+    + r"(?:" + _IDENT + r"(?=\s*[.)])|"
+    + _IDENT + r"\(\s*" + _IDENT + r"\s*\)(?=\s*\))|new\s+String\s*\[\]\s*\{)")
+_JSON_CURSOR_RE = re.compile(
+    r"\bwhile\s*\(\s*\(\s*(token)\s*=\s*" + _IDENT
+    + r"\.nextToken\(\)\s*\)\s*!=\s*null\s*\)")
+_JSON_FIELD_RE = re.compile(
+    r"\b(" + _SECRET_NAMES + r")\s*=\s*" + _IDENT
+    + r"\.(?:path|get)\(\s*\"[A-Za-z0-9_.-]+\"\s*\)"
+    + r"\.as(?:Text|Long|Int|Boolean|Number|Double)\(\)\s*;", re.I)
+_ENCODING_RE = re.compile(
+    r"\b(?:password|passwd|pwd|clientSecret|apiKey|token)\s*=\s*HexFormat\.of\(\)\.formatHex\([A-Za-z_$][A-Za-z0-9_$]*\);", re.I)
+_DECISION_CALL_RE = re.compile(
+    r"\bAuthorizationDecision\s+(authorization)\s*=\s*ensureScopes\("
+    + _IDENT + r"\s*,\s*" + _IDENT + r"\s*,\s*" + _IDENT
+    + r"\s*,\s*" + _IDENT + r"\);")
+_ENV_OR_PROP = r"[A-Z][A-Z0-9_]*|[a-z][a-z0-9_-]*(?:\.[a-zA-Z0-9_-]+)+"
+_PROVIDER_CALL_RE = re.compile(
+    r"\b(apiKey)\s*=\s*resolveApiKeyForBaseUrl\("
+    + _IDENT + r"\s*,\s*" + _IDENT + r"\.getProvider\(\)\);", re.I)
+_BARE_CALL_RE = re.compile(
+    r"\b((?i:password|passwd|pwd|clientSecret|apiKey|token))\s*=\s*"
+    + _IDENT + r"\((?:\s*\"(?:" + _ENV_OR_PROP + r")\"\s*,?)+\)\s*;")
+_JAVA_RESERVED = frozenset((
+    "abstract assert boolean break byte case catch char class const "
+    "continue default do double else enum extends final finally float "
+    "for goto if implements import instanceof int interface long "
+    "native new package private protected public return short static "
+    "strictfp super switch synchronized this throw throws transient "
+    "try void volatile while _ true false null yield").split())
+_JAVA_SPACE = r"[ \t\r\n\f]*"
+_JAVA_REFERENCE = _IDENT + r"(?:\." + _IDENT + r")*"
+_RUNTIME_CALL_RE = re.compile(
+    r"(?<![\w$])((?i:" + _SECRET_NAMES + r"))" + _JAVA_SPACE + "="
+    + _JAVA_SPACE + "(" + _IDENT + ")" + _JAVA_SPACE + r"\("
+    + _JAVA_SPACE + "(" + _JAVA_REFERENCE
+    + "(?:" + _JAVA_SPACE + "," + _JAVA_SPACE + _JAVA_REFERENCE + ")+)")
+_RUNTIME_END_RE = re.compile(
+    _JAVA_SPACE + r"\)" + _JAVA_SPACE + r";(?=[ \t\f]*(?:[\r\n}]|\Z))")
+_ZERO_LOOP_RE = re.compile(r"\bfor\s*\(\s*int\s+(token)\s*=\s*0\s*;")
+_DIAGNOSTIC_RE = re.compile(r'\b(token):\s*"\s*\+\s*token\b')
+_JS_LINE_NON_CODE_RE = re.compile(
+    r'//[^\r\n]*|/\*.*?(?:\*/|\Z)|"(?:\\.|[^"\\])*(?:"|\Z)|\'(?:\\.|[^\'\\])*(?:\'|\Z)', re.S)
+_JS_AMBIGUOUS_RE = re.compile(r"`|\\u(?:[0-9a-fA-F]{4}|\{)")
+_JS_MEMBER_RE = re.compile(
+    r"(?:(?:password|passwd|pwd|clientSecret|apiKey|token)\s*:\s*[A-Za-z_$][A-Za-z0-9_$]*"
+    r"(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+|token\s*:\s*[A-Za-z_$][A-Za-z0-9_$]*)(?=\s*[,}])", re.I)
+_LEXICAL_COUNTER_RE = re.compile(
+    r"\b(?:const|let)\s+(token)\s*=\s*\+\+[A-Za-z_$][A-Za-z0-9_$]*\s*;")
+_OPTIONAL_EQUALITY_RE = re.compile(
+    r"\?\.\s*(token)\s*===\s*[A-Za-z_$][A-Za-z0-9_$]*\b")
+_JS_TEST_FIXTURE_RE = re.compile(r"""\b(token)\s*:\s*(['"])a\2\.repeat\(64\)(?=\s*[,}])""")
+_REF_NAME = r"(?:password|passwd|pwd|client[-_.]?secret|api[-_.]?key|token)"
+_REF_UNRESOLVED_RE = re.compile(
+    _REF_NAME + r"\s*[:=]\s*[\"']?<unresolved-setting>[\"']?", re.I)
+_REF_PY_COMPARE_RE = re.compile(
+    _REF_NAME + r"\s*[:=]\s*=+[A-Za-z0-9_$]*", re.I)
+_REF_JAVA_QUOTE_LABEL_RE = re.compile(_REF_NAME + r"\s*=\s*\"", re.I)
+_REF_JAVA_TAIL_RE = re.compile(
+    r'\s*\+\s*[A-Za-z_$][A-Za-z0-9_$]*\s*(?:[,;)]|'
+    r'\+\s*"[ \t]+:[ \t]*"\s*\+\s*"Bearer "\s*\+\s*'
+    r'"raw-owner-token-123456(?:\\"})?"\s*;)')
+_REF_JAVA_CALL_RE = re.compile(
+    _REF_NAME + r"\s*=\s*"
+    r"([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*){2,})\s*\(", re.I)
+_REF_JAVA_ENV_CALL_RE = re.compile(
+    r"(?:[A-Za-z_][A-Za-z0-9_]*\.)*(?:getenv|getProperty|getProperties)", re.I)
+_REF_PS1_PWD_RE = re.compile(
+    r"pwd\s*[:=]\s*(?:\$PWD(?:\.[A-Za-z_][A-Za-z0-9_]*)*"
+    r"|\$\(\s*\$PWD(?:\.[A-Za-z_][A-Za-z0-9_]*)*\s*\)"
+    r"|(?:\(\s*Get-Location\s*\)|Get-Location)(?:\.Path)?)", re.I)
+_REF_PY_LITERAL_RE = re.compile(
+    _REF_NAME + r"\s*[:=]\s*(?:None|True|False)[^A-Za-z0-9_]*", re.I)
+_REF_PY_CALL_RE = re.compile(
+    _REF_NAME + r"\s*[:=]\s*"
+    r"([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*\(", re.I)
+_REF_PY_ENV_CALL_RE = re.compile(
+    r"(?:[A-Za-z_][A-Za-z0-9_]*\.)*(?:getenvb?|environ"
+    r"(?:\.get|\.pop|\.setdefault|\.clear)?)", re.I)
+_REF_PY_AUDIT_RE = re.compile(
+    _REF_NAME + r"\s*[:=]\s*"
+    r"(?:[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*(?:\[[^\]]*\])?|"
+    r"=+\s*[\"']{0,2})", re.I)
+_REF_PY_ANNOTATION_RE = re.compile(
+    _REF_NAME + r"\s*:\s*[A-Za-z_][A-Za-z0-9_]*\)?", re.I)
+_REF_PY_QUOTE_RE = re.compile(_REF_NAME + r"\s*[:=]\s*[\"']", re.I)
+_REF_JS_TAIL_RE = re.compile(
+    _REF_NAME + r"\s*[:=]\s*/[gimsuvy]+(?:\.[A-Za-z_][A-Za-z0-9_]*)*\s*\(?", re.I)
+_PRIV_KEY_RE = re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")
+_LEASE_ID_RE = re.compile(r"[0-9a-f]{32}")
 
 
 class CheckpointError(ValueError):
@@ -56,7 +285,7 @@ def digest(data):
 
 
 def safe_id(value):
-    require(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}", value),
+    require(isinstance(value, str) and _SAFE_ID_RE.fullmatch(value),
             "invalid-evidence-id")
     return value
 
@@ -70,7 +299,10 @@ def assess(decision):
             "risk-factors-required")
     require(set(gates) == GATES and all(type(v) is bool for v in gates.values()), "gate-evidence-required")
     score = 5 * sum(risk.values())
-    return {"status": "approval_required" if any(gates.values()) else "autonomous",
+    gated = any(gates.values())
+    return {"status": "approval_required" if gated else "autonomous",
+            "nextAction": "resolve-listed-approvalReasons-then-retry" if gated
+            else "proceed-begin-with-declared-targets",
             "riskScore": score, "riskFactors": risk,
             "approvalReasons": sorted(k for k, v in gates.items() if v),
             "verificationDepth": "focused" if score < 25 else "affected-boundaries" if score < 60
@@ -130,7 +362,7 @@ def relative_path(root, text):
     require(isinstance(text, str) and text and "\\" not in text, "relative-path-required")
     parts = text.split("/")
     require(all(p and p not in (".", "..") and not p.endswith((".", " ")) and
-                not re.search(r'[<>:"|?*\x00-\x1f]', p) for p in parts), "invalid-target-path")
+                not _INVALID_PATH_CHAR_RE.search(p) for p in parts), "invalid-target-path")
     require(all(p.casefold() != ".git" for p in parts), "git-metadata-protected")
     path = root.joinpath(*parts)
     require(path.is_relative_to(root), "path-outside-root")
@@ -149,15 +381,7 @@ def contents(path):
 def javascript_protected_spans(text):
     # Recognize regex literals before their quotes or escaped slash pairs can be
     # mistaken for strings/comments. These spans never grant an exemption.
-    regex_literal = (
-        r'(?:(?<=[(=,:;!&|?{}\[\]>])|(?<=\breturn)|(?<=\bthrow))\s*'
-        r'/(?![/*])(?:\\.|\[(?:\\.|[^\]\\\r\n])*\]|[^/\\[\r\n])+/'
-        r'[dgimsuvy]*')
-    non_code = re.compile(
-        regex_literal + r'|//[^\r\n]*|/\*.*?(?:\*/|\Z)|'
-        r'`(?:\\.|[^`\\])*(?:`|\Z)|'
-        r'"(?:\\.|[^"\\])*(?:"|\Z)|\'(?:\\.|[^\'\\])*(?:\'|\Z)', re.S)
-    return [match.span() for match in non_code.finditer(text)]
+    return [match.span() for match in _JS_PROTECTED_RE.finditer(text)]
 
 def nonliteral_ui_expressions(text, source_path):
     """Recognize bounded UI runtime expressions, never literal credentials.
@@ -195,72 +419,22 @@ def nonliteral_ui_expressions(text, source_path):
         return text
     if not source_path.endswith((".java", ".js", ".cjs", ".mjs")):
         return text
-    quoted = re.compile(
-        r'//[^\r\n]*|/\*.*?(?:\*/|\Z)|`(?:\\.|[^`\\])*(?:`|\Z)|'
-        r'"(?:\\.|[^"\\])*(?:"|\Z)|\'(?:\\.|[^\'\\])*(?:\'|\Z)', re.S)
     protected = (javascript_protected_spans(text) if source_path.endswith((".js", ".cjs", ".mjs"))
-                 else [m.span() for m in quoted.finditer(text)])
-    ident = r"[A-Za-z_$][A-Za-z0-9_$]*"
-    patterns = []
+                 else [m.span() for m in _QUOTED_RE.finditer(text)])
     if source_path.endswith((".js", ".cjs", ".mjs")):
-        args = ident + r"(?:\s*,\s*" + ident + r")*"
-        call = ident + r"\(" + args + r"\)"
-        member_call = ident + r"\(" + ident + r"(?:(?:\?\.|\.)" + ident + r")+\)"
-        empty_string = r'''(?:""|'')'''
-        string_call = r"String\(" + ident + r"\s*\?\?\s*" + empty_string + r"\)\.trim\(\)"
-        patterns.extend([
-            # An arrow parameter is syntax, not a credential assignment.
-            r"(?m)^\s*(?:const|let|var)\s+" + ident + r"\s*=\s*(token)\s*=>",
-            # A named function reference is syntax. Mask only its declaration name;
-            # arguments and body bytes remain subject to the full credential scan.
-            r"(?m)^\s*(?:const|let|var)\s+(token)\s*=\s*\(" + args
-            + r"\)\s*=>\s*" + ident + r"(?:\." + ident + r")*\(",
-            # A dotted runtime member is a source reference, never a literal value.
-            r"(?m)^\s*(?:const|let|var)\s+(token)\s*=\s*" + ident
-            + r"(?:\." + ident + r")+\s*;",
-            # A numeric math-placeholder index reads runtime data. The fixed DOM
-            # attribute is the only string allowed; arbitrary indexed RHS stays strict.
-            r'(?m)^\s*(?:const|let|var)\s+(token)\s*=\s*' + ident
-            + r'\[Number\(' + ident + r'\.getAttribute\("data-chat-math"\)\)\];',
-            r"(?m)^\s*(?:const|let|var)\s+(token)\s*=\s*(?:" + call + "|" + member_call + "|" + string_call + r");",
-            # Exact optional DOM meta read contains no literal credential. Mask only
-            # the declaration label; all neighbouring bytes remain scanned.
-            r'''(?m)^\s*const\s+(token)\s*=\s*document\.querySelector\('meta\[name="_csrf"\]'\)\?\.content\s*;''',
-            # A CSRF meta element is read at runtime; both fallback strings are empty.
-            r"(?m)^\s*const\s+(token)\s*=\s*tokenMeta\s*\?\s*String\(tokenMeta\.content"
-            + r"\s*\|\|\s*" + empty_string + r"\)\s*:\s*" + empty_string + r";",
-            r"\?\s*(token)\s*:\s*null\b",
-            r"(?m)^\s*" + ident + r"\.(password)\s*=\s*" + empty_string + r";",
-            # The fixed CSRF meta selector is a DOM read, not a stored token.
-            r'''(?m)^\s*(token):\s*document\.querySelector\('meta\[name="_csrf"\]'\)\?\.content\s*\|\|\s*"",'''
-        ])
+        patterns = list(_JS_UI_EXEMPTION_RES)
         # Expand empty clearing only when every slash has a known lexical span.
         # Unknown division/regex contexts stay strict; the line-start rule above
         # is unchanged. Mask only the label, leaving all value bytes scanned.
         # Backtick depth is unknown to this lexer; retain the old strict rule.
         if "`" not in text and all(any(a <= slash.start() < b for a, b in protected)
-               for slash in re.finditer("/", text)):
-            patterns.append(r"(?m)(?:^|(?<=[;{}]))\s*" + ident
-                            + r"\.(password)\s*=\s*" + empty_string + r"\s*;")
+               for slash in _SLASH_RE.finditer(text)):
+            patterns.append(_JS_PASSWORD_CLEAR_RE)
     else:
-        patterns.extend([
-            r'(?m)^\s*if\s*\((apiKey)\s*==\s*null\b',
-            r'(?m)^\s*String\s+(apiKey)\s*=\s*resolveOpenAiApiKey\(\);',
-            r'(?m)^\s*String\s+(apiKey)\s*=\s*resolveApiKeyForBaseUrl\(' + ident + r'\);'
-        ])
-        patterns.append(r'(?m)^\s*String\s+(token)\s*=\s*' + ident
-                        + r'\s*==\s*null\s*\?\s*""\s*:\s*stringValue\('
-                        + ident + r'\.getToken\(\)\);')
-        # A typed Java declaration whose RHS is a lambda assigns a functional
-        # reference, not a credential value; a string-literal body stays strict.
-        java_names = r"(?i:password|passwd|pwd|clientSecret|client_secret|apiKey|api_key|token)"
-        patterns.append(
-            r"(?m)^\s*(?:(?:public|private|protected|static|final|volatile|transient)\s+)*"
-            + ident + r"(?:\." + ident + r")*(?:<[^;{}\r\n=]*>)?(?:\[\])*\s+("
-            + java_names + r")\s*=\s*(?:\([^()\r\n]*\)|" + ident + r")\s*->(?!\s*[\"'])")
+        patterns = _JAVA_UI_EXEMPTION_RES
     chars = list(text)
     for pattern in patterns:
-        for match in re.finditer(pattern, text):
+        for match in pattern.finditer(text):
             start, end = match.span(1)
             if not any(a < end and start < b for a, b in protected):
                 chars[start:end] = " " * (end - start)
@@ -300,7 +474,7 @@ def secret_free_owned_diff(text):
         before, after, hunks = [], [], 0
         index += 2
         while index < len(lines) and not lines[index].startswith("--- "):
-            header = re.fullmatch(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", lines[index])
+            header = _HUNK_HEADER_RE.fullmatch(lines[index])
             require(header is not None, "invalid-owned-diff")
             left_old = int(header.group(2)) if header.group(2) is not None else 1
             left_new = int(header.group(4)) if header.group(4) is not None else 1
@@ -347,7 +521,26 @@ def _python_declaration_labels(text, source_path):
                 plain_type(node.left) or plain_type(node.right))
         return False
 
-    labels = []
+    labels = declaration_labels(tree, text, source_path)
+    # This closed AST and literal fingerprint is the router's public detector.
+    # Mask only its header label; changed syntax, values and neighbours stay strict.
+    if source_path == "auto-route/auto_route.py":
+        for node in tree.body:
+            if digest(ast.dump(node, include_attributes=False).encode("utf-8")) != (
+                    "3a09810b39d4648762911ef472d4f01e9afa34c66f6de8f4f4f9f137a5caa0d1"):
+                continue
+            literal = node.value.args[0]
+            segment = ast.get_source_segment(text, literal)
+            if segment is None or digest(segment.replace("\r\n", "\n").encode("utf-8")) != (
+                    "085e7b7670810c6a11d273f6fffe8733f6dbed5a8a645a6b0cc5ea63e4657753"):
+                continue
+            for offset, line in enumerate(segment.splitlines(keepends=True)):
+                column = line.find("authorization")
+                if column >= 0:
+                    byte_column = len(line[:column].encode("utf-8"))
+                    if offset == 0:
+                        byte_column += literal.col_offset
+                    labels.append((literal.lineno + offset, byte_column, "authorization"))
     cookie_paths = {"tools/guest-demo-probe/guest_demo_probe.py",
                     "tools/guest-demo-probe/test_guest_demo_probe.py"}
     for node in ast.walk(tree):
@@ -477,9 +670,18 @@ def _python_redaction_fixtures(text, source_path):
 def secret_free(data, source_path=""):
     if data is None:
         return  # A new target has no preimage bytes to scan.
-    text = (data or b"").decode("utf-8", errors="ignore")
+    try:
+        text = data.decode("utf-8")
+        strict_utf8 = True
+    except UnicodeDecodeError:
+        text = (data or b"").decode("utf-8", errors="ignore")
+        strict_utf8 = False
+    # Binary bytes cannot establish a source fixture, AST or lexer context.
+    # They skip the masking stages below but still face the fragment and
+    # private-key detectors with no reference exemptions.
+    binary = b"\x00" in data
     # Invalid UTF-8 cannot establish a Python declaration context.
-    if text.encode("utf-8") == (data or b""):
+    if strict_utf8:
         text = _python_redaction_fixtures(text, source_path)
         text = _python_declaration_labels(text, source_path)
     if source_path.startswith("data/agent-handoff/") and source_path.endswith(".diff"):
@@ -761,17 +963,28 @@ def secret_free(data, source_path=""):
         text = text.replace('listKey + "\\u0000" + stableKey',
                             'listKey + "<nul-separator>" + stableKey')
     java_escapes = list(re.finditer(r"\\u+[0-9a-fA-F]{4}", text))
-    if source_path.endswith(".java") and all(
-            int(m.group()[-4:], 16) >= 0xA0 and int(m.group()[-4:], 16) not in (0x2028, 0x2029)
-            for m in java_escapes):
-        # Only a literal-free, qualified call in Java code is exempt. Arguments
-        # may contain names and nested calls; any string/char literal inside
-        # overlaps a protected span below and keeps the assignment flagged.
-        # Strings, comments, text blocks and ambiguous Unicode escapes stay strict.
+    java_source = source_path.endswith(".java")
+    grave_accent_spans = []
+    if java_source:
         non_code = re.compile(
             r'//[^\r\n]*|/\*.*?(?:\*/|\Z)|"""(?:\\.|(?!""").)*(?:"""|\Z)|'
             r'"(?:\\.|[^"\\])*(?:"|\Z)|\'(?:\\.|[^\'\\])*(?:\'|\Z)', re.S)
-        protected = [m.span() for m in non_code.finditer(text)]
+        protected_matches = list(non_code.finditer(text))
+        protected = [m.span() for m in protected_matches]
+        # A grave accent inside a complete ordinary string leaves Java's token boundaries intact.
+        grave_accent_spans = [m.span() for m in protected_matches
+                if not m.group().startswith('"""') and "\r" not in m.group() and "\n" not in m.group()
+                and _JAVA_STRING_LITERAL_RE.fullmatch(m.group())]
+
+    def preserves_java_boundaries(escape):
+        code_point = int(escape.group()[-4:], 16)
+        if code_point == 0x60:
+            return any(start < escape.start() and escape.end() < end for start, end in grave_accent_spans)
+        return code_point >= 0xA0 and code_point not in (0x2028, 0x2029)
+
+    if java_source and all(preserves_java_boundaries(escape) for escape in java_escapes):
+        # Protected spans still cover strings, comments and text blocks. The
+        # credential scan below still sees their original content.
         if source_path.startswith("src/test/java/") and not java_escapes:
             # This public redaction-test marker is not an opaque credential.
             # Mask only its empty header label; scan every surrounding byte.
@@ -790,6 +1003,21 @@ def secret_free(data, source_path=""):
             r"(?:password|passwd|pwd|clientSecret|apiKey|token)\s*=\s*"
             r"[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+\([^;]*\);", re.I)
         chars = list(text)
+        # Mask the assignment label of a Matcher.group(0) result with an empty
+        # default. The full RHS remains subject to credential scanning.
+        matcher_group = re.compile(
+            r'\b(token)[ \t]*=[ \t]*([A-Za-z_$][A-Za-z0-9_$]*)\.group\(0\)'
+            r'[ \t]*==[ \t]*null[ \t]*\?[ \t]*""[ \t]*:[ \t]*\2\.group\(0\)\.trim\(\)[ \t]*;')
+        for match in matcher_group.finditer(text):
+            if not any(a <= match.start(1) < b for a, b in protected):
+                chars[match.start(1):match.end(1)] = " " * len(match.group(1))
+        if source_path.casefold() == "main/java/com/example/lms/api/chatharmonytracepostprocessor.java":
+            # The numeric parser slices response text. Mask only the local declaration's label.
+            response_slice = re.compile(
+                r"(?m)^[ \t]*String (token) = text\.substring\(start, index \+ 1\);[ \t]*\r?$")
+            for match in response_slice.finditer(text):
+                if not any(a <= match.start(1) < b for a, b in protected):
+                    chars[match.start(1):match.end(1)] = " " * len(match.group(1))
         cookie_call = re.compile(r"\b(cookie)\s*=\s*" + r"[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+\([^;]*\);")
         for match in cookie_call.finditer(text):
             if not any(a < match.end() and match.start() < b for a, b in protected):
@@ -934,6 +1162,41 @@ def secret_free(data, source_path=""):
         for match in bare_call.finditer(text):
             if not any(start <= match.start(1) < end for start, end in protected):
                 chars[match.start(1):match.end(1)] = " " * (match.end(1) - match.start(1))
+        # A conservative bare-call subset: at least two reference/boolean
+        # atoms, with at least one reference. Single-argument calls keep their
+        # existing HOLD contract. String/char/number literals, operators, nested
+        # calls, comments and Unicode escapes stay strict. This is lexical
+        # recognition, not dataflow analysis or proof of a callee's behavior.
+        # Only the assignment label is masked; all RHS bytes remain scanned.
+        if not java_escapes:
+            java_reserved = set((
+                "abstract assert boolean break byte case catch char class const "
+                "continue default do double else enum extends final finally float "
+                "for goto if implements import instanceof int interface long "
+                "native new package private protected public return short static "
+                "strictfp super switch synchronized this throw throws transient "
+                "try void volatile while _ true false null yield").split())
+            java_space = r"[ \t\r\n\f]*"
+            reference = ident + r"(?:\." + ident + r")*"
+            runtime_call = re.compile(
+                r"(?<![\w$])((?i:" + names + r"))" + java_space + "="
+                + java_space + "(" + ident + ")" + java_space + r"\("
+                + java_space + "(" + reference
+                + "(?:" + java_space + "," + java_space + reference + ")+)")
+            runtime_end = re.compile(java_space + r"\)" + java_space
+                                     + r";(?=[ \t\f]*(?:[\r\n}]|\Z))")
+            for match in runtime_call.finditer(text):
+                end = runtime_end.match(text, match.end())
+                if (not end or match.group(2) in java_reserved
+                        or any(a < end.end() and match.start() < b
+                               for a, b in protected)):
+                    continue
+                args = [arg.strip(" \t\r\n\f") for arg in match.group(3).split(",")]
+                references = [arg for arg in args if arg not in ("true", "false")]
+                if (not references or any(part in java_reserved
+                        for arg in references for part in arg.split("."))):
+                    continue
+                chars[match.start(1):match.end(1)] = " " * len(match.group(1))
         # A zero-initialized Java int loop counter contains no credential value.
         zero_loop = re.compile(r"\bfor\s*\(\s*int\s+(token)\s*=\s*0\s*;")
         for loop in zero_loop.finditer(text):
@@ -1191,7 +1454,10 @@ def lease_check(root, manifest, allow_released=False):
                            for p in renewed.get("targetPaths", []))
                 == sorted(ref.get("targetPaths") or []))
         require(same, "source-lease-drift")
-    lease = json.loads(data)
+    try:
+        lease = json.loads(data)
+    except ValueError:
+        raise CheckpointError("source-lease-invalid") from None
     lifetime = lease_lifetime.lifetime(
         root / "__patch_drop__" / "source-edit-heartbeats", lease, data)
     effective = lifetime["effective"]
@@ -1206,6 +1472,34 @@ def lease_check(root, manifest, allow_released=False):
             "source-lease-invalid")
     paths = {str(p).replace("\\", "/").casefold() for p in lease.get("targetPaths", [])}
     require({t["path"].casefold() for t in manifest["targets"]} <= paths, "source-lease-scope")
+
+
+@contextmanager
+def rollback_coordination(root, manifest):
+    if os.name != "nt" or not manifest.get("lease"):
+        yield
+        return
+
+    import _winapi
+
+    lock_path = root / "__patch_drop__" / ".promotion.lock"
+    no_links(lock_path)
+    # Match Open-AwxCoordinationHandle: open or create with sharing disabled.
+    open_always = 4
+    regular_no_reparse = 0x00200080
+    try:
+        handle = _winapi.CreateFile(
+            str(lock_path), _winapi.GENERIC_READ | _winapi.GENERIC_WRITE,
+            0, 0, open_always, regular_no_reparse, 0)
+    except OSError as error:
+        if error.winerror in (32, 33):
+            raise CheckpointError("promotion-lock-busy") from error
+        raise
+    try:
+        no_links(lock_path)
+        yield
+    finally:
+        _winapi.CloseHandle(handle)
 
 
 def overlap_warnings(root, targets, own_lease=None):
@@ -1495,7 +1789,10 @@ def restore(root, run_relative, only=(), staging=None):
             if unchanged:
                 report["unchanged"].append(name)
             else:
+                lease_check(root, manifest)
                 if before is None:
+                    lease_check(root, manifest)
+                    require(digest(contents(path)) == expected_post, "postimage-drift")
                     path.unlink()
                 else:
                     temp = path.with_name(path.name + "." + uuid.uuid4().hex + ".restore")
@@ -1504,6 +1801,8 @@ def restore(root, run_relative, only=(), staging=None):
                             stream.write(before)
                             stream.flush()
                             os.fsync(stream.fileno())
+                        lease_check(root, manifest)
+                        require(digest(contents(path)) == expected_post, "postimage-drift")
                         os.replace(temp, path)
                     finally:
                         if temp.exists():
@@ -1528,9 +1827,22 @@ def restore(root, run_relative, only=(), staging=None):
                 "conflicts": report["conflicts"], "staged": report["staged"]}
 
 
+PASS_LOG_BLOCKERS = (
+    ("unittest-failures", r"FAILED \(failures=[1-9]"),
+    ("gradle-failing-tests", r"There were failing tests"),
+    ("surefire-failures", r"FAILURES!!!"),
+    ("junit-failure-count", r"Tests run:[^\n]*\bFailures: [1-9]"),
+    ("gradle-build-failed", r"BUILD FAILED"),
+    ("maven-build-failure", r"\[ERROR\] BUILD FAILURE"),
+)
+
+
 def classify(log, exit_code):
     if exit_code == 0:
-        return "none", {}
+        # exit 0인데 로그에 실패 마커가 있으면 부분/기존 실패 삼킴 — PASS 불가.
+        blockers = {code: len(re.findall(pattern, log)) for code, pattern in PASS_LOG_BLOCKERS
+                    if re.search(pattern, log)}
+        return ("none", {}) if not blockers else ("failure-markers-in-passing-log", blockers)
     counts = {code: len(re.findall(pattern, log)) for code, pattern in PATTERNS if re.search(pattern, log)}
     for pattern, category in (
         (r"AssertionError|AssertionFailed|FAILED \(failures=|There were failing tests|FAILURES!!!", "test_assertion"),
@@ -1553,7 +1865,7 @@ def finish(root, run_relative, exit_code, command_id, log=""):
         category, counts = classify(log, exit_code)
         state.update(verificationExitCode=exit_code, commandId=command_id, failureClass=category,
                      failureCounts=counts, verificationEvidenceMode="caller-observed",
-                     logSha256=digest(log.encode("utf-8")), restoredCount=0)
+                     logSha256=digest(log.encode("utf-8", errors="replace")), restoredCount=0)
         try:
             lease_check(root, manifest, allow_released=True)
             restore = []
@@ -1568,28 +1880,41 @@ def finish(root, run_relative, exit_code, command_id, log=""):
                 state.update(status="restoring", nextAction="finish-owned-rollback")
                 save(run, state)
                 for path, target, before in restore:
-                    lease_check(root, manifest, allow_released=True)
+                    # A release record can support verification, but it grants no rollback write.
+                    lease_check(root, manifest)
                     require(digest(contents(path)) == state["postimages"][target["path"]], "postimage-drift")
                     if digest(before) == state["postimages"][target["path"]]:
                         continue
-                    if before is None:
-                        path.unlink()  # Only a declared task-created file with an unchanged postimage.
-                    else:
-                        temp = path.with_name(path.name + "." + uuid.uuid4().hex + ".restore")
-                        try:
+                    temp = None
+                    try:
+                        if before is not None:
+                            temp = path.with_name(path.name + "." + uuid.uuid4().hex + ".restore")
                             with temp.open("xb") as stream:
                                 stream.write(before)
                                 stream.flush()
                                 os.fsync(stream.fileno())
+                        with rollback_coordination(root, manifest):
                             require(digest(contents(path)) == state["postimages"][target["path"]], "postimage-drift")
-                            os.replace(temp, path)
-                        finally:
-                            if temp.exists():
-                                temp.unlink()
+                            lease_check(root, manifest)
+                            if temp is None:
+                                path.unlink()  # Only a task-created file with an unchanged postimage.
+                            else:
+                                os.replace(temp, path)
+                    finally:
+                        if temp is not None and temp.exists():
+                            temp.unlink()
                     require(digest(contents(path)) == target["preimageSha256"], "rollback-verification-failed")
                     state["restoredCount"] += 1
                     save(run, state)
                 state.update(status="rolled_back", nextAction="classify-repair-or-continue-independent-work")
+            elif category != "none":
+                # exit 0과 로그 실패 마커가 모순 — 패치는 보존하고 verified 보고는 보류한다.
+                state.update(status="hold", holdScope="checkpoint-declared-targets",
+                             firstBlockingRule="verification-exit-zero-log-failures",
+                             blockingEvidence="passing-exit-log-contains-failure-markers",
+                             independentWorkCompleted="verification-result-recorded",
+                             repositoryWideHold=False,
+                             nextAction="inspect-verification-log-before-marking-complete")
             else:
                 state.update(status="verified", nextAction="continue-next-goal-step")
         except (CheckpointError, OSError, ValueError, KeyError) as error:
@@ -1639,7 +1964,7 @@ def completion_cleanup(root, run, manifest, state):
         from checkpoint_doctor import check_continuity, CONTRACT_PREFIX, state_write_lock
         task_state = root / "data/agent-handoff/codex-autonomy" / request["taskId"] / "state.md"
         task_aware = any(key in request for key in ("instructionRef", "taskRevision", "environment"))
-        state_text = task_state.read_text(encoding="utf-8-sig") if task_state.exists() else ""
+        state_text = task_state.read_text(encoding="utf-8-sig", errors="replace") if task_state.exists() else ""
         if task_aware or any(line.startswith(CONTRACT_PREFIX) for line in state_text.splitlines()):
             if task_state.exists():
                 continuity_lock.enter_context(state_write_lock(task_state))
@@ -1671,7 +1996,7 @@ def completion_cleanup(root, run, manifest, state):
         if continuity_bytes is not None:
             require(contents(task_state) == continuity_bytes, "cleanup-continuity-state-changed")
         require(len(result.stdout) <= MAX_BYTES, "cleanup-result-too-large")
-        output = json.loads(result.stdout.decode("utf-8-sig"))
+        output = json.loads(result.stdout.decode("utf-8-sig", errors="replace"))
         require(output.get("schemaVersion") == "awx.completed-task-cleanup.result.v1" and
                 output.get("requestSha256") == digest(raw), "cleanup-result-unbound")
         keys = ("status", "reason", "taskStatus", "cleanupState", "deletedCount", "heldCount", "alreadyAbsentCount",
@@ -1708,13 +2033,76 @@ def lease_conflict_autoflow(root, targets, run=None):
         if len(parts) >= 2 and "codex-autonomy" in parts[:-1]:
             cmd += ["--task", parts[-2]]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        proc = subprocess.run(cmd, capture_output=True, encoding="utf-8",
+                              errors="replace", timeout=60)
     except (OSError, subprocess.TimeoutExpired):
         return None
     try:
         return json.loads(proc.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError, AttributeError):
         return None
+
+
+def _utf8_stdio():
+    """Reconfigure console streams to UTF-8/replace so any diagnostic text
+    (Korean, surrogate bytes, provider output) can never kill the CLI on a
+    cp949/mbcs locale. The JSON contract stays ensure_ascii; this only guards
+    the stream itself. Streams without reconfigure (StringIO in tests) skip."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
+# firstBlockingRule -> the single next step. Lease conflicts were the top
+# repeat-call driver: each name now carries its recovery path in the first
+# response, so callers do not re-run status just to learn what to do next.
+BLOCKING_NEXT_ACTIONS = {
+    "source-owner-lease-required":
+        "acquire-a-target-scoped-source-lease-then-retry-begin (leaseConflictAutoflow lists live owners)",
+    "source-lease-expired":
+        "renew-heartbeat-or-reacquire-the-lease-then-retry",
+    "source-lease-drift":
+        "inspect-the-live-lease-owner-wait-for-release-or-split-unowned-targets",
+    "source-lease-scope":
+        "add-every-target-to-the-lease-targetPaths-or-drop-the-unleased-ones",
+    "source-lease-invalid":
+        "fix-lease-fields-mutationAllowed-coordinationMode-ownerId-root-then-reacquire",
+    "source-lease-path":
+        "use-a-lease-under-__patch_drop__/source-edit-locks/<name>.lock/lease.json",
+    "checkpoint-operation-active":
+        "wait-for-the-active-operation-or-finish-it; stale-lock-clears-when-the-holder-pid-exits",
+    "promotion-lock-busy":
+        "retry-after-the-promotion-coordination-lock-is-released",
+    "checkpoint-already-exists":
+        "pick-a-unique-run-path-or-run-status-on-the-existing-checkpoint",
+    "checkpoint-missing":
+        "begin-a-checkpoint-first-or-verify-the-run-path",
+    "checkpoint-not-prepared":
+        "this-run-moved-past-prepare-run-status-then-restore-or-begin-a-new-cycle",
+    "checkpoint-not-sealed":
+        "seal-the-checkpoint-before-finish",
+    "decision-required":
+        "pass-a-decision-json-with-goalId-reasonCode-risk-and-gates",
+    "apply-precondition-conflict":
+        "target-changed-since-preimage-inspect-then-begin-a-fresh-cycle",
+    "invalid-or-unavailable-local-evidence":
+        "check-paths-and-json-inputs-then-retry",
+}
+
+
+def _hold_next_action(reason):
+    text = str(reason)
+    if text in BLOCKING_NEXT_ACTIONS:
+        return BLOCKING_NEXT_ACTIONS[text]
+    if "lease" in text:
+        return "resolve-the-named-lease-conflict-then-retry (leaseConflictAutoflow lists live/stale owners)"
+    if text.startswith("secret-pattern"):
+        return "remove-or-reference-the-flagged-literal-then-retry"
+    return "inspect-firstBlockingRule-and-evidenceRef-then-retry-or-narrow-targets"
 
 
 def output_view(result, verbose=False, quiet=False):
@@ -1754,11 +2142,12 @@ def main():
                         help="Print the complete legacy JSON schema (default: compact JSON view)")
     parser.add_argument("--quiet", "-q", action="store_true",
                         help="Print a one-line minimal JSON verdict")
+    _utf8_stdio()
     args = parser.parse_args()
     try:
         if args.action in ("assess", "begin"):
             require(bool(args.decision), "decision-required")
-            decision = json.loads(Path(args.decision).read_text(encoding="utf-8-sig"))
+            decision = json.loads(Path(args.decision).read_text(encoding="utf-8-sig", errors="replace"))
         if args.action == "assess":
             result = assess(decision)
         elif args.action == "begin":
@@ -1778,13 +2167,16 @@ def main():
         else:
             root = root_path(args.root)
             run_path(root, args.run)
-            result = json.loads(contents(relative_path(root, args.run + "/checkpoint.json")))
+            raw = contents(relative_path(root, args.run + "/checkpoint.json"))
+            require(raw is not None, "checkpoint-missing")
+            result = json.loads(raw)
         print(json.dumps(output_view(result, args.verbose, args.quiet), ensure_ascii=True))
         return 0 if result["status"] in ("autonomous", "prepared", "sealed", "verified",
                                          "applied", "restored", "restore_staged") else 2
     except (CheckpointError, OSError, ValueError, KeyError, TypeError) as error:
         reason = str(error) if isinstance(error, CheckpointError) else "invalid-or-unavailable-local-evidence"
         hold = {"status": "hold", "firstBlockingRule": reason,
+                "nextAction": _hold_next_action(reason),
                 "holdScope": "checkpoint", "blockingEvidence": "local-validation-failed",
                 "independentWorkCompleted": "no-source-authority-granted", "repositoryWideHold": False}
         detail = getattr(error, "detail", None)

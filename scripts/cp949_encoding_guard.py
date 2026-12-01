@@ -11,8 +11,10 @@ Commands:
 """
 import argparse
 import bisect
+import fnmatch
 import io
 import json
+import os
 import sys
 import tokenize
 from pathlib import Path
@@ -30,14 +32,76 @@ DEFAULT_REPLACEMENTS = {
 MAX_FINDINGS_PER_FILE = 20
 
 
+def _is_capture_stream(stream):
+    """pytest capture objects and StringIO stand-ins must be left alone.
+
+    Rebinding or reconfiguring pytest's EncodedFile/CaptureIO detaches the
+    shared capture buffer and crashes teardown with ValueError: I/O operation
+    on closed file.
+    """
+    if isinstance(stream, io.StringIO):
+        return True
+    if type(stream).__module__.split(".")[0] in ("_pytest", "py"):
+        return True
+    buffer = getattr(stream, "buffer", None)
+    return (buffer is not None
+            and type(buffer).__module__.split(".")[0] in ("_pytest", "py"))
+
+
 def ensure_utf8_streams():
-    """Reconfigure console streams so this tool never dies on cp949."""
+    """Reconfigure real console streams in-place so tools never die on cp949.
+
+    Only streams exposing reconfigure() are mutated, and never pytest capture
+    or StringIO stand-ins. Call from main()/CLI entry points, not at import.
+    """
     for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
+        if not hasattr(stream, "reconfigure") or _is_capture_stream(stream):
+            continue
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
+def long_path(path):
+    """Return a Windows extended-length (\\\\?\\) path string for deep trees.
+
+    Non-Windows inputs and already-prefixed paths pass through unchanged so
+    callers can wrap every filesystem call uniformly.
+    """
+    text = os.fspath(path)
+    if os.name != "nt" or text.startswith("\\\\?\\"):
+        return text
+    absolute = os.path.abspath(text)
+    if absolute.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + absolute.lstrip("\\")
+    return "\\\\?\\" + absolute
+
+
+def safe_walk(root, pattern="*"):
+    """Yield Paths under root like Path.rglob, immune to MAX_PATH (WinError 3).
+
+    os.scandir on the extended-length form enumerates past 260 chars; a branch
+    that raises OSError is skipped instead of aborting the whole walk.
+    """
+    stack = [Path(root)]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(long_path(str(current))) as scan:
+                entries = sorted(scan, key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in entries:
+            child = current / entry.name
             try:
-                stream.reconfigure(encoding="utf-8", errors="replace")
-            except Exception:
-                pass
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                is_dir = False
+            if fnmatch.fnmatch(entry.name, pattern):
+                yield child
+            if is_dir:
+                stack.append(child)
 
 
 def non_cp949_positions(text):

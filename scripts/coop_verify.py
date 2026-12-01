@@ -39,13 +39,8 @@ import sys
 import time
 import uuid
 
-for _stream in (sys.stdout, sys.stderr):
-    try:
-        _stream.reconfigure(encoding="utf-8", errors="replace")
-    except (AttributeError, ValueError, OSError):
-        pass
-
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cp949_encoding_guard as _cp949_guard
 import codex_work_checkpoint as ck
 import run_verified_command as verified_runner
 
@@ -67,6 +62,12 @@ TICKET_OPEN = {"DEFERRED", "QUIESCING", "WAITING_FOR_RUNNER"}
 TICKET_INFLIGHT = {"VERIFYING"}
 TICKET_CLOSED = {"VERIFIED_PASS", "FAILED", "INVALIDATED", "ENVIRONMENT_ERROR",
                  "TIMEOUT", "SUPERSEDED", "BLOCKED_UNKNOWN_OWNER"}
+
+JOURNAL_LIVE_STATES = {"in_progress", "editing", "checkpoint", "active", "open"}
+JOURNAL_RELEASED_STATES = {"closed", "released"}
+FOREIGN_PRODUCT_NAMES = {"chatworkflow.java", "chat.js"}
+SKIP_FOREIGN_JOURNAL = "SKIP_FOREIGN_JOURNAL"
+PROCEED = "PROCEED"
 
 EXIT_PASS = 0
 EXIT_DEFERRED = 10
@@ -250,24 +251,92 @@ def scope_overlaps(writer_paths, scope) -> bool:
     return any(paths_overlap(w, s) for w in writer_paths or [] for s in scope or [])
 
 
+def _journal_released(journal: dict) -> bool:
+    """Released marker without a live signal. Unknown status stays live."""
+    signals = {str(journal.get(key) or "").strip().casefold()
+               for key in ("status", "state")}
+    signals.discard("")
+    if signals & JOURNAL_LIVE_STATES:
+        return False
+    return bool(signals & JOURNAL_RELEASED_STATES) or bool(journal.get("endedAtUtc"))
+
+
+def foreign_product_journal(journals) -> str:
+    """Pure pre-flight gate over work_journal records — no I/O, no Gradle.
+
+    A not-released journal whose plannedScope names ChatWorkflow.java or
+    chat.js means that product surface is mid-edit under another lane, so a
+    verify run now would collide. Reports SKIP_FOREIGN_JOURNAL so the caller
+    defers; never mutates state, never emits a verdict.
+    """
+    for journal in journals or []:
+        if not isinstance(journal, dict) or _journal_released(journal):
+            continue
+        scope = journal.get("plannedScope") or []
+        if isinstance(scope, str):
+            scope = [scope]
+        names = {str(item).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+                 .casefold() for item in scope}
+        if names & FOREIGN_PRODUCT_NAMES:
+            return SKIP_FOREIGN_JOURNAL
+    return PROCEED
+
+
+def _scope_is_high_risk(scope) -> bool:
+    try:
+        import risk_tier_oracle
+    except ImportError:
+        from scripts import risk_tier_oracle  # type: ignore
+    return risk_tier_oracle.is_high_risk_scope(scope)
+
+
+def _writer_affects_ticket(writer: dict, scope, high_risk: bool) -> bool:
+    if high_risk or not scope:
+        return True
+    changed = writer.get("changedPaths") or []
+    if not changed:
+        return True
+    return scope_overlaps(changed, scope)
+
+
 def refresh_ticket_states(state: dict, now: datetime, cfg: dict):
     """Recompute every open ticket's derived state. Never emits PASS."""
     active, suspect, blocked = classify_writers(state, now, cfg)
     quiet_ok = quiet_satisfied(state, now, cfg)
     has_runner = runner_alive(state, now, cfg)
+    all_writers = active + suspect + blocked
+    writer_high_risk = any(
+        _scope_is_high_risk(w.get("changedPaths") or []) for w in all_writers
+    )
     for ticket in state["tickets"].values():
         if ticket.get("state") not in TICKET_OPEN:
             continue
-        if active or suspect:
+        scope = ticket.get("scope") or []
+        high_risk = bool(
+            ticket.get("compileProduce")
+            or ticket.get("compileReuse")
+            or _scope_is_high_risk(scope)
+            or writer_high_risk
+        )
+        ticket["riskTier"] = "HIGH" if high_risk else "MEDIUM"
+        rel_active = [w for w in active + suspect if _writer_affects_ticket(w, scope, high_risk)]
+        rel_blocked = [w for w in blocked if _writer_affects_ticket(w, scope, high_risk)]
+        last_paths = state.get("lastSourcePaths")
+        ticket_quiet_ok = quiet_ok or (
+            not high_risk
+            and bool(scope)
+            and bool(last_paths)
+            and not scope_overlaps(last_paths, scope)
+        )
+        if rel_active:
             ticket["state"] = "DEFERRED"
             ticket["deferReason"] = "writers-active"
-            ticket["waitingOn"] = sorted(
-                w["editBatchId"] for w in active + suspect)
-        elif blocked:
+            ticket["waitingOn"] = sorted(w["editBatchId"] for w in rel_active)
+        elif rel_blocked:
             ticket["state"] = "DEFERRED"
             ticket["deferReason"] = "blocked-unknown-owner"
-            ticket["waitingOn"] = sorted(w["editBatchId"] for w in blocked)
-        elif not quiet_ok:
+            ticket["waitingOn"] = sorted(w["editBatchId"] for w in rel_blocked)
+        elif not ticket_quiet_ok:
             ticket["state"] = "QUIESCING"
             ticket["deferReason"] = "source-quiet-window"
             ticket["waitingOn"] = []
@@ -563,6 +632,7 @@ def cmd_writer_heartbeat(root, directory, args, cfg) -> int:
         if args.source_changed:
             writer["lastSourceChangeAtUtc"] = now.isoformat()
             state["lastSourceChangeAtUtc"] = now.isoformat()
+            state["lastSourcePaths"] = list(writer.get("changedPaths") or [])
             _note_verification_interference(state, writer)
         save_state(directory, state)
     return emit({"schemaVersion": SCHEMA, "action": "writer-heartbeat",
@@ -600,6 +670,7 @@ def cmd_writer_end(root, directory, args, cfg) -> int:
         writer["heartbeatAtUtc"] = now.isoformat()
         writer["lastSourceChangeAtUtc"] = now.isoformat()
         state["lastSourceChangeAtUtc"] = now.isoformat()
+        state["lastSourcePaths"] = list(writer.get("changedPaths") or [])
         _note_verification_interference(state, writer)
         refresh_ticket_states(state, now, cfg)
         save_state(directory, state)
@@ -1502,6 +1573,9 @@ def load_config(args) -> dict:
 
 
 def main(argv=None) -> int:
+    # UTF-8 console setup lives here, never at import: mutating pytest capture
+    # streams crashes teardown (ValueError: I/O operation on closed file).
+    _cp949_guard.ensure_utf8_streams()
     args = build_parser().parse_args(argv)
     root = Path(args.root).resolve()
     ck.require(root.is_dir() and not str(root).startswith("\\\\"), "local-root-required")

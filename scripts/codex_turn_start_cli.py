@@ -25,6 +25,8 @@ Checks (all fail-soft; degraded data lands in fields, never exit codes):
   checkpoint  opt-in --checkpoint: bounded checkpoint_doctor --latest
               subprocess (read-only inspect of the newest cycle)
   gitExperience  optional read-only recall for --ask or --target
+  gitCycle       bounded local Git health and latest daily receipt
+  springCycle    optional Spring triage recommendation for --ask or --target
 
 Exit 0 = report produced; argparse usage errors exit 2. Claiming a
 lease, writing a journal, and `memsync.py tick` stay separate explicit
@@ -37,6 +39,7 @@ import importlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -102,6 +105,53 @@ def check_git_experience(root, ask, targets):
                 return digest
     except Exception:
         pass  # Optional import, lookup, or serialization failure.
+    return None
+
+
+def check_git_cycle(root, ask, targets):
+    """Read the local health fields without probing the scheduler or ownership."""
+    try:
+        request = " ".join([ask or "", *targets]).casefold()
+        if not ((root / "var/git-autocommit/daily").is_dir()
+                or re.search(r"\b(?:git|auto[-_ ]?commit)\b|git_(?:cycle|backlog)", request)):
+            return None
+        import git_cycle_health as health
+        directory = health.gate.git_dir(root)
+        if directory is None or not health.exact_root(root):
+            return None
+        head = health.git_text(root, "rev-parse", "--verify", "HEAD")
+        daily = health.latest_daily(root)
+        if daily:
+            daily = {key: daily.get(key) for key in (
+                "outcome", "dryRun", "finishedAtUtc", "committedCount", "deferredCount")}
+        return {"head": head[:12] or None, "indexLocked": (directory / "index.lock").exists(),
+                "userCommitWindowOpen": health.gate.user_commit_window_open(root) is not None,
+                "latestDaily": daily}
+    except Exception:
+        return None  # Missing local Git evidence never blocks startup.
+
+
+def git_cycle_line(cycle):
+    daily = cycle.get("latestDaily") or {}
+    return "git=%s index=%s window=%s daily=%s%s(%s/%s)" % (
+        cycle.get("head") or "-", "locked" if cycle["indexLocked"] else "free",
+        "open" if cycle["userCommitWindowOpen"] else "closed",
+        _clip(daily.get("outcome") or "-", 25), "[dry]" if daily.get("dryRun") else "",
+        daily.get("committedCount") if daily.get("committedCount") is not None else "-",
+        daily.get("deferredCount") if daily.get("deferredCount") is not None else "-")
+
+
+def check_spring_cycle(ask, targets):
+    """Recommend a command without running Spring tools or probing a port."""
+    if not ask and not targets:
+        return None
+    try:
+        from dot_tool_pick import SPRING_HINT, spring_cycle_command
+        command = spring_cycle_command(ask, targets)
+        if command:
+            return {"recommendedCmd": command, "hint": SPRING_HINT}
+    except Exception:
+        pass  # A recommendation must never block turn startup.
     return None
 
 
@@ -446,15 +496,20 @@ def collect_report(args):
                                          args.checkpoint, args.timeout)}
         recall = (pool.submit(check_git_experience, root, args.ask, targets)
                   if args.ask or targets else None)
+        cycle = pool.submit(check_git_cycle, root, args.ask, targets)
         checks = {name: f.result() for name, f in fut.items()}
         experience = recall.result() if recall else None
+        git_cycle = cycle.result()
     warns = [n for n, c in checks.items() if c.get("status") == "warn"]
+    spring_cycle = check_spring_cycle(args.ask, targets)
     return {"schemaVersion": "demo1.turn-start.v1",
             "generatedAt": datetime.now(KST).strftime(
                 "%Y-%m-%d %H:%M:%S KST"),
             "root": str(root), "ask": args.ask, "targets": targets,
             "checks": checks, "warnChecks": warns,
             **({"gitExperience": experience} if experience else {}),
+            **({"gitCycle": git_cycle} if git_cycle else {}),
+            **({"springCycle": spring_cycle} if spring_cycle else {}),
             "elapsedMs": round((time.monotonic() - t0) * 1000, 1)}
 
 
@@ -534,6 +589,8 @@ def render_compact(rep):
     lines.append("checkpoint  status=%s %s" % (
         ck.get("status"), _clip(ck.get("verdict") or ck.get("reason")
                                 or "", 80)))
+    if rep.get("gitCycle"):
+        lines.append(git_cycle_line(rep["gitCycle"]))
     if rep["warnChecks"]:
         lines.append("next        warn in %s -> inspect with --json"
                      % ",".join(rep["warnChecks"]))
@@ -570,15 +627,23 @@ def render_for_codemode(rep, *, include_experience=True):
         f"sync age={m.get('ageSec', '-')}s flag={m.get('grokFlag', '-')} | ckpt={ck.get('status')}:{_clip(ck.get('verdict') or ck.get('reason') or '-', 40)}",
         f"dvm={dm_tag} pick={dm.get('picked') or '-'}{fw_cm} diet={_clip('; '.join(diet), 150)}",
     ]
+    if rep.get("gitCycle"):
+        out.append(git_cycle_line(rep["gitCycle"]))
     if rep["warnChecks"]:
         out.append("warns=" + ",".join(rep["warnChecks"]))
+    spring_cmd = (rep.get("springCycle") or {}).get("recommendedCmd")
+    if spring_cmd:
+        spring_line = "spring=" + spring_cmd
+        if len(spring_line.encode("utf-8")) < 120:
+            out.append(spring_line)
     experience = rep.get("gitExperience") if include_experience else None
     if isinstance(experience, dict):
         entries = experience.get("entries")
         if not isinstance(entries, list) or not entries:
             entries = experience.get("matches")
-        if not isinstance(entries, list) or not entries:
-            return _clip_utf8_lines(out, max_bytes, separator_bytes=2)
+    else:
+        entries = None
+    if isinstance(entries, list) and entries:
         line = f"exp={len(entries)}"
         if experience.get("truncated"):
             line += "+"
