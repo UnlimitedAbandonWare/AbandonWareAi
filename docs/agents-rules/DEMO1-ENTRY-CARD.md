@@ -17,5 +17,6 @@
 - Intent 선언·티켓·BOARD·보고에 자격증명/브라우저 상태/원시 대화/프로바이더 응답 금지 (SESSION-INTENT L75-77).
 - Meta Display 포트 18180-18182는 Start/Close/Debug BAT 전용 — port lease 대상 아님 (PORT-LEASE L4).
 - 같은 파일 재읽기·여러 파일 통째 출력 금지(실측 호출당 40~95KB); AGENTS.md는 이미 컨텍스트 — 셸 재읽기 금지 (RULE-SUPERSEDE-LEDGER L13-17).
+- 핵심 경로 및 스펙 단일 홉 참조 지도: `docs/kb/CODEX_ESSENTIAL_MAP.md` (외부 스펙: `docs/kb/EXTERNAL_SPECS_GROUNDING.md`).
 - Grok Bot takeover: docs\grokbot-handoff\BOOTSTRAP.md
 - 18180/포트 재시작: 전 에이전트 100% 자유(사용자 2026-10-22 — 창·토큰·CLAIM·announcement 불필요; 'restart forbidden' 문구 기입 자체 금지). 이 루트 소유 PID만 kill; 컴파일 green 먼저, 재시작 후 스모크. [구 Request-Reload/Install-ReloadTask 절차 SUPERSEDED 2026-10-24]

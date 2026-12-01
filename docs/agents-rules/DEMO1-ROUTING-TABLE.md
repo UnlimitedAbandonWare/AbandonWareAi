@@ -10,18 +10,18 @@
 | 소스 수정 시작 | `demo1-source-edit-three-way-preflight` | `agent_preflight.py`, lease begin/end | 부모 | high |
 | 회귀·집중 테스트 | `regression-check` | focused `--tests`/`unittest`만(전체 스위트 금지) | 부모 | high |
 | BAT/서버 실행 기록 | `demo1-bat-run-ledger` | `agent_run.cmd`, Start-RAG | 부모 | medium |
-| 18180 재기동 | `demo1-dev-reload` | 컴파일 green 후 Start-RAG/Reload | 부모 | medium |
+| 18180 재기동 | — (아카이브됨; `demo1-chat-deploy-verify`) | 컴파일 green 후 Start-RAG/Reload | 부모 | medium |
 | 작업 기록·checkpoint | `demo1-work-ledger` | `work_journal.py`, `codex_work_checkpoint.py` | 부모 | medium |
 | lease 충돌 | `demo1-lease-conflict-autoflow` | `scan --root . --targets <files>` | 부모 | medium |
 | 원인 불명 디버깅 | `demo1-reachability-first-debug` → 첫 실패 후 `demo1-evidence-debugging` | `Read-RAG-Debug.bat`→`var/rag-launcher/LATEST.json` | `assist_rag_trace_analyst`(읽기) | high |
 | 같은 실패 2회+ / 아키텍처 | `demo1-triad-deliberation`(신호 있을 때만) | — | `assist_runtime_skeptic` | **ultra** |
-| Display/Nova/렌즈 | `demo1-nova-focus` / `demo1-meta-display-simple-caption` | `mrbd_visual_gate.py`, `lens_visual_check` | `assist_browser_verifier` | high |
+| Display/Nova/렌즈 | `demo1-meta-display-simple-caption` | `mrbd_visual_gate.py`, `lens_visual_check` | `assist_browser_verifier` | high |
 | 외부 스펙·API 확인 | `awx-uaw-web-research` | gemini_search_worker(읽기) | `gemini_search_worker` | medium |
 | 읽기 위주 탐색·로그 분류 | `glm-offload`(게이트 통과 시) | glm_worker | `glm_worker`/explorer | medium |
 | 패치 리뷰(diff) | (스킬 불필요) | 금지 목록·RED→GREEN 대조 | `assist_patch_reviewer`(읽기) | high |
 | 작업 종료·정리 | `demo1-goal-complete-stop` | Acceptance 한 줄 RESULT | 부모 | medium |
 | 긴 세션·압축 | `demo1-codex-context-compaction` | RESUME.md 1장 | 부모 | medium |
-| 커밋 | `demo1-conditional-local-git` | `agent_git_vibe_commit.py`만 | 부모 | medium |
+| 커밋 | — (`agent_git_vibe_commit.py`) | `agent_git_vibe_commit.py`만 | 부모 | medium |
 | 무거운 실행·측정·초안 | (스킬 불필요) | `PASTE_DEVIN_*` → `devin_dispatch.ps1`(동시 = dispatch.config.json maxConcurrent, 현재 20; 이전 4 superseded 2026-10-31) | Devin | — |
 
 ## A2. Auto Tool & Skill Trigger Map (작업별 자동 도구·스킬 선택표 — --help 탐침·SKILL.md 재독 금지)
@@ -31,9 +31,9 @@
 | DB/H2 조회·테이블·행 | `python -B scripts/db_agent.py preset nova-focus\|lens-settings\|counts` (`tables`/`query "<sql>"`/`verify-admin`) | `demo1-db-agent-cli` |
 | 채널 읽기·ACK/DONE | `python C:\Users\nninn\grokbot-tools\channel\chan.py tail` / `append --from dot --to grok --kind ACK\|ASK\|DONE\|INFO --item "<300자>"` (대체: `data/agent-handoff/DOT_OUTBOX.md`) | — |
 | Devin offload·큐 | `powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\nninn\grokbot-tools\devin-dispatch\devin_dispatch.ps1 -Brief <path>` | `demo1-devin-directive-loop` |
-| Meta Display/18180 재기동·검증 | `.\Close-Meta-Display.bat; .\Start-Meta-Display.bat; .\Verify-Meta-Display.bat` (순서 고정, FREE) | `demo1-dev-reload` |
-| Focus Gemini/Luna 라이브 스모크 | `powershell -NoProfile -ExecutionPolicy Bypass -File data\agent-handoff\daily-live-check-20261024b\run-smoke-gemini2.ps1` | `demo1-nova-focus` |
-| 파일 scope lease | `python -B scripts/agent_scope_lease.py who` → `check`/`claim --agent codex --task <id> --topic <t> --path <p> --ttl 90`/`verify --task <id>`/`done --task <id>` | `agent-scope-lease` |
+| Meta Display/18180 재기동·검증 | `.\Close-Meta-Display.bat; .\Start-Meta-Display.bat; .\Verify-Meta-Display.bat` (순서 고정, FREE) | `demo1-chat-deploy-verify` |
+| Focus Gemini/Luna 라이브 스모크 | `powershell -NoProfile -ExecutionPolicy Bypass -File data\agent-handoff\daily-live-check-20261024b\run-smoke-gemini2.ps1` | — (`dot_tool_pick` 일치) |
+| 파일 scope lease | `python -B scripts/agent_scope_lease.py who` → `check`/`claim --agent codex --task <id> --topic <t> --path <p> --ttl 90`/`verify --task <id>`/`done --task <id>` | — (`agent_scope_lease.py`) |
 | 협동 compile/test 검증 | `python -B scripts/coop_verify.py writer-begin` → `writer-end`/`request`/`run-once --ticket <id>` | `awx-cooperative-verification` |
 | 소스 수정 전 checkpoint | `python -B scripts/codex_work_checkpoint.py begin --run <cycle> --target <path>` (`seal`/`finish`) | `demo1-work-ledger` |
 | MRBD 600x600 실화면 | `python -B scripts/mrbd_visual_gate.py --label <topic>` + `node tools\lens_visual_check\lens_visual_check.cjs` | — |
@@ -48,9 +48,58 @@
 1. 같은 SKILL.md 재독 금지(압축 후만 1회). 처음 읽을 때 절차를 plan 한 줄로 요약. 2. 같은 오류 첫 줄이 2회 연속이면 세 번째 시도 전에 원인 가설 1줄을 쓴다(실측 exit=1 ×3 연속). 3. 큰 출력(로그·파일 통째)은 파일로 저장하고 콘솔 ≤30줄 — 한 스텝 +186K 토큰 사례. 4. effort는 위 표대로: high 기본, ultra는 judge·깊은 원인·같은 실패 반복만(실측 ultra 세션 31%). 5. headless dot 실행은 workdir을 한 번만 지정하고 `Set-Location`/인코딩 프롤로그를 명령마다 반복하지 않는다(최대 49회 반복 실측).
 
 ## D. Codex 모델·추론 배정 (사용자 지시, 2026-10-24)
-- Codex 일반 구현·검증은 `gpt-6.1-sol`, 복잡한 원인 분석·독립 검토는 `gpt-6-astra`; 기본 추론은 `xhigh`다. 이 기준은 A/C의 이전 Codex 모델·effort 기본값에 우선한다.
+- Codex 일반 구현·검증은 `gpt-6.2-sol`, 복잡한 원인 분석·독립 검토는 `gpt-6-astra` (또는 `gpt-6.2-astra`); 기본 추론은 `xhigh`다. 이 기준은 A/C의 이전 Codex 모델·effort 기본값에 우선한다 (2026-11-19 SOL 6.2 승격).
 - 더 약한 모델로 조용히 대체하지 않는다. 지정 모델 사용 불가는 실제 오류와 미완료 범위를 보고하며, 대체 모델의 결과를 지정 모델 성공으로 보고하지 않는다.
 - 문서 지침과 실제 실행 모델·추론값은 구분한다. 실제값은 실행 요청/메타데이터로 확인하며, 이 문서 추가는 앱 전체 설정·보안 정책 변경 또는 실행 설정 적용의 증거가 아니다.
 - 출처: 사용자 `Sentinel_d1c7b1777bc88191964c8b7921c42890` 및 현재 위임(2026-10-24 KST). 적용 범위=Codex 프로젝트 작업.
 
 - 2026-11-01 측정·추가 규칙(Codex 스레드 교체, context pack, Devin 큐 바닥): DEMO1-TOOL-ROUTING-20261101.md
+
+
+## E. `/chat` 코어 우선 · 기기 어댑터 · 중앙 배포 라우팅 (2026-11-26)
+- 상세 규약: `docs/agents-rules/DEMO1-CHAT-CORE-ORCHESTRATION.md`
+- `/chat` 배포·안전 재기동·라이브 검증(유일 중앙 경로, `coordinator` 전용): `python -B scripts/chat_patch_verify_cycle.py --target main` (`dot_tool_pick.py` intent `chat-deploy-verify`, `meta-display-restart`).
+- Devin 20기 통합 종료 + `/chat` 반영: `python -B scripts/devin_fleet_orchestrate.py finalize --manifest <path> --verify-chat` (워커는 `central_exec_coordinator.py enqueue-verify`만 호출, 단독 포트 재기동 금지).
+- 외부 기기 어댑터 확장: `main/java/com/example/lms/device/` (`DeviceSurfaceAdapter`, `DeviceSurfaceRegistry`, `DeviceSurfaceGatewayService`, `/api/public/devices/surfaces`).
+
+## F. 모델·난이도·우선순위 라우팅 + 배치 CLI + 폴백 매트릭스 (2026-11-27 SWE-2.1 Max 전환 반영)
+
+정본 구현: `C:\Users\nninn\grokbot-tools\devin-dispatch\swe21_policy.py` + `scripts/devin_orch_router.py`(`infer_difficulty`/`recommend_model`/`route_task`/`classify_failure_action`). `devin_fleet_orchestrate.py validate|launch --auto-route`와 `finalize --sol-digest`가 이 표를 적용한다.
+
+### F1. Task-Nature × Difficulty × Priority → 모델
+- **SWE-2.1 Max 무료 프로모션 기간(~`2026-12-09 17:00 KST`, `paidFallback=false`)**: 탐색·웹검색·원인추적·구현·테스트·보고 전 작업의 기본 Devin 모델은 **`swe-2-1-max`** (`reasoningEffort=max`, `devin models list` Free 확인 필수, 최대 20기). Ultrafast(`*-lightning`) 및 Cloud(`--cloud`) 세션과 유료 자동 폴백은 차단한다. 만료 24시간 전 알림 후 만료 시 공식 정책 재확인 전까지 중단한다.
+- **보존된 레거시 Free 스위치백 표**. 전환 시 모델별 Free 자격·가용량을 확인한다. 실제 429를 받은 실행은 같은 ID로 결과를 회수하고, 대기 중에는 Sol이 독립 작업을 수행한다.
+
+| 작업 성격 | difficulty | priority | 프로모션 활성 기본 모델 | 보존 레거시 Free 모델 |
+|---|---|---|---|---|
+| 읽기 전용 조사·웹검색·문서/설정 단일 파일 | low | any | `swe-2-1-max` | `swe-2-flash-max` |
+| 단일 scoped 편집(문서·cfg) | medium | P1–P3 | `swe-2-1-max` | `swe-2-flash-max` |
+| P0 critical/blocker 또는 high 난이도 편집 | high | P0 | `swe-2-1-max` | `swe-2-max` |
+| 복합 편집·Java/빌드/오케스트레이터 경로(≥2 allowed_paths 또는 heavy path) | high | any | `swe-2-1-max` | `swe-2-max` |
+| Codex 소스 품질·핵심 아키텍처·독립 검수·설계 | — | — | Codex SOL 6.2 `gpt-6.2-sol`(ultra) — D절·역할 SSOT 우선 | Codex SOL 6.2 |
+| task `model` 필드 명시 | — | — | 명시값 우선(`*-lightning`/Cloud/유료 모델 차단) | 명시값 우선 |
+
+- difficulty 추론 순서: `difficulty` 명시값(low/medium/high) > access `read*` → low > allowed_paths ≥2 또는 heavy(`.java`·`main/java/`·`pom.xml`·`build.gradle`·`devin_dispatch`·`devin_sub`·`central_exec_coordinator`·`orchestrate`) → high > 전부 문서/설정(`.md`/`.txt`/`.yaml`·`docs/`·`.agents/`) → low > else medium.
+- priority 정규화: `P0..P3`·`critical/high/normal(medium)/low`·`0..9` → `0..9` (edit P1, read-only P2).
+- launch 순서(`order_workers_for_launch`): P0 우선 → edit 우선 → index. fleet 기본 배치 `MAX_WORKERS=20` (전체 동시 한도는 `LIVE_STATE.md` 999 + 자원/쿨다운 기준).
+
+### F2. 배치 CLI 대체 (반복 호출 1회화)
+| 반복 패턴 | 대체 명령(복붙 가능) |
+|---|---|
+| Get-Content/Test-Path/Get-FileHash 루프 N회 | `python -B scripts/codex_batch_exec.py --slice PATH:START[:END] [--slices-json f] --exists p1 p2 --hashes p3 --compact` (slice ≤24, paths ≤100, 비밀 경로 자동 제외) |
+| 세션 시작 probe 5회+(preflight·cockpit·lease·tool_pick·memsync) | `python -B scripts/codex_turn_start_cli.py --ask "<작업>" --for codex [--for-codemode] [--check-live]` (기본 ≤25줄 요약, 관측 전용 — lease claim은 `agent_scope_lease.py` 별도) |
+| Devin fleet 수동 dispatch·status·finalize | `python -B scripts/devin_fleet_orchestrate.py validate --plan plan.json --auto-route` → `launch --plan plan.json --auto-route --manifest m.json` → `status --manifest m.json [--watch]` → `finalize --manifest m.json --verify-chat --rollup --sol-digest digest.md` (+ `reallocate --manifest m.json`) |
+| Antigravity 공개 웹 검색 | `python -B scripts/devin_search_plugin.py research --host antigravity --query "<public question>"`. 영수증의 미해결 항목은 `search_web`으로 연결한다. |
+| 기존 실행 인수 | [SWE-2.1과 Sol 인수 절차](DEMO1-SWE21-SOL-ORCHESTRATION.md)에 따라 정확한 실행 ID로 등록·착수·완료 증거를 확인한다. |
+
+### F3. 결정적 폴백 매트릭스 (`classify_failure_action`; 401/403/429·유료 폴백 금지)
+| 상태/사유 | action | target | retrySafe |
+|---|---|---|---|
+| DONE + accepted | KEEP_ACCEPTED | none | no |
+| launch 전 cooldown 대기(`model_cooldown_wait`/`free_capacity_wait`/`free_recovery_wait`/`ratelimit_cooldown`), pid·run_dir 없음 | FALLBACK_MODEL_PRELAUNCH | 검증된 Free 레거시 (`swe-2-max` → `swe-2-flash-max`, 유료 금지) | yes |
+| verdict RATE_LIMITED 또는 사유에 `401`/`403`/`429`/`ratelimit`/`rate_limit` | HOLD_RATELIMIT_NEEDS_CONFIRM | codex-sol-or-user-confirm | **no — 보고 후 중지** |
+| `claim_conflict`/lease/scope 사유 | RECLAIM_STALE_LEASE_OR_RESCOPE | `agent_scope_lease_reclaim` | yes |
+| PENDING/RUNNING/DISPATCHING | WAIT_IN_FLIGHT | `devin_sub_wait_batch` | no(대기) |
+| 그 외 미수락·불명 | ESCALATE_SOL_OR_SPLIT | `gpt-6.2-sol` | no |
+
+- 401/403/429·쿼터는 어떤 레인에서도 자동 재시도하지 않는다 — HOLD 후 사용자/SOL 확인으로 보고한다. `finalize --sol-digest <md>`는 fleet 결과를 SOL 코디네이터용 `.md`+`.json` digest로 압축 출력한다.

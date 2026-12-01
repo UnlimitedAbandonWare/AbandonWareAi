@@ -199,8 +199,8 @@ recovery, live model/billing and actual approved-session coverage are NOT_RUN.
 - `awx_session_evidence.py` is metadata discovery/search with raw snippets, not
   the normalized event parser; the nightly runner does not invoke it.
 - `agy_cli.py` and `agy_command_runner.ps1` do not exist in the live checkout.
-  Existing `agy_deep.ps1` and `agy_depth_bench.py` have live-call/raw-output or
-  write-isolation gaps and are not connected to this runner.
+  The legacy Antigravity worker is retired. The depth benchmark is offline-only.
+  Nightly review uses its existing managed review lanes.
 - `chat_session_debug_export.py` remains a product diagnostic exporter; product
   traces do not become Codex sessions. The quarantine extractor is not imported.
 - Java 17, Spring Boot 3.3.4 and LangChain4j 1.0.1 are confirmed in live Gradle.

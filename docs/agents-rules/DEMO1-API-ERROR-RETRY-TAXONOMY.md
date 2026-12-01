@@ -1,5 +1,7 @@
 # DEMO1-API-ERROR-RETRY-TAXONOMY — 실사용 provider 에러·재시도 분류표
 
+> 에이전트의 현재 실행 계약은 `401/403/429`에서 `STOP_NO_REPLAY`다. 아래 표의 제품·공급자별 이전 재시도 설명은 에이전트 재호출 권한을 부여하지 않는다. 제품 Java JEV 기본 인증 환경 변수는 `AI_GATEWAY_API_KEY`다. [현재 API 색인](../kb/api/API_INDEX.md)
+
 대상 태그: [Codex] [GrokBot] [GrokCLI] [Devin] [Antigravity] · 확인일: 2026-10-13 (Asia/Seoul) · 주요 출처: https://developers.openai.com/api/docs/guides/error-codes , https://ai.google.dev/gemini-api/docs/troubleshooting , https://ai.google.dev/gemini-api/docs/rate-limits , https://console.groq.com/docs/models , https://vercel.com/docs/ai-gateway/observability/errors , https://developers.openai.com/api/docs/deprecations
 
 범위: `DEMO1-ACTUAL-API-INVENTORY.md`의 live/후보 provider만(OpenAI Responses, Gemini OpenAI-호환, Groq, Vercel AI Gateway, Cohere Rerank, Ollama). `확인 필요` = 공식 문서 미확인.
@@ -38,14 +40,9 @@
 | 404/"no longer available"(종료·미지원 모델 문자열) | `stale-model` — DEMO1-MODEL-DEPRECATION-CALENDAR 대조 | 재시도 무의미 — 모델 교체. 접근 제한된 2.5 계열은 신규 프로젝트에서 실패 가능(2026-09-18~) |
 | 3.x deprecated alias(3.5-flash→3.6, 3.7-flash→3.8) | 에러 아님 — 공급자 측 자동 라우팅 | https://ai.google.dev/gemini-api/docs/changelog |
 
-## 3. Groq — `api.groq.com/openai/v1` (live, 가드된 fallback)
+## 3. Groq API (퇴역)
 
-| code | 분류 | 재시도 |
-|---|---|---|
-| 429 | `rate_limited` — gpt-oss-120b/20b 기준 TPM 250K·RPM 1K 한도(https://console.groq.com/docs/models) | 백오프 후 재시도 |
-| 401/403 | auth_invalid / permission_denied | 확인 필요(Groq 공식 에러 표 미확인 — https://console.groq.com/docs/error-codes 404) |
-| 402/5xx | billing / upstream | 확인 필요(동일 페이지 미확인) |
-| 404 model | `stale-model` 가능성 — Groq 모델 표 대조 | 확인 필요 |
+Groq API는 등록, 테스트, 요청 라우팅과 폴백에서 사용하지 않는다. xAI Grok CLI 예약 실행은 별도 계약을 따른다.
 
 ## 4. Vercel AI Gateway — Jev `ai-gateway.vercel.sh/v1/evaluate`, Embed 후보 `/v1/embeddings`
 

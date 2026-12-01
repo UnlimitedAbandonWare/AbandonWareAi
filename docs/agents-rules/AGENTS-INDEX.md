@@ -16,8 +16,8 @@
 - DEMO1-DEVIN-MULTI-SESSION: 다중 Devin 세션 격리·3분류
 - DEMO1-AGENT-PORT-LEASE: 동적 포트 lease
 - DEMO1-GIT-LOCAL-FIRST: 조건부 로컬 Git 허용·금지
-- Git 에이전트 진입점: `python -B scripts/git_ship_easy.py <명령>` — `docs/agent-tooling/git-tools-unified-ko.md` (기존 메뉴·직접 호출 호환 유지).
-- DEMO1-GIT-REMOTE-SOLE: 단일 유효 원격·브랜치 → `docs/agents-rules/DEMO1-GIT-BRANCH-TOPOLOGY.md`
+- Git 에이전트 진입점: `python -B scripts/git_ship_easy.py <명령>` — `docs/agents-rules/demo1-git-ship.md` (Git-Ship·Git-Ship-Easy SSOT; 기존 메뉴·직접 호출 호환 유지).
+- DEMO1-GIT-REMOTE-SOLE: 단일 유효 원격·브랜치 (별도 문서 없음) → `docs/agents-rules/DEMO1-GIT-BRANCH-TOPOLOGY.md`
 - DEMO1-VIBE-GIT-AUTO-CONTINUE: 소프트 브랜치 자동 계속
 - DEMO1-CODEX-PARALLEL-LANES: 다중 채팅 레인·쿼터·게이트
 <!-- END DEMO1-RULES-ENTRY -->
@@ -43,6 +43,7 @@
 - DEMO1-DEVIN-SOURCE-ORCHESTRATOR: 멀티심 지시서 단계 분해
 - DEMO1-DEVIN-DIRECTIVE-LOOP: 보고 회신/지시서 DRAFT/REVIEW/CLOSE
 - DEMO1-DEVIN-ONE-TURN-CYCLE: 한 턴=사이클 완주
+- DEMO1-DEVIN-7ROLE-STABLE-CYCLE: Devin 7역할 비겹침 편제·도구개량·침범타점해소·5대축 조화
 - DEMO1-GROKBOT-ROLE: 점/Codex 채팅 Grok Bot 대타
 <!-- END DEMO1-RULES-ROUTING -->
 <!-- BEGIN DEMO1-RULES-RUNTIME -->
@@ -57,7 +58,7 @@
 - DEMO1-ASSET-PRESERVATION: 자산 보존 인벤토리
 - DEMO1-COOP-VERIFY-RAILS: 협동 검증 — DEFERRED≠PASS
 - DEMO1-P6-RESILIENCE-RULES: P6 복원력·정합성 지침
-- DEMO1-PC-AUDIT-JANITOR: PC 감사·정리·타이머 — `docs/runbooks/DEMO1-PC-AUDIT-JANITOR.md`
+- DEMO1-PC-AUDIT-JANITOR: PC 감사·정리·타이머 — `scripts/pc_audit/` (janitor.py·install_pc_audit.ps1·test_pc_audit.py; 전용 runbook 문서 없음)
 <!-- END DEMO1-RULES-RUNTIME -->
 <!-- BEGIN DEMO1-RULES-PRODUCT -->
 ## Product & auth
@@ -68,13 +69,14 @@
 - DEMO1-TRI-SYSTEM-SEAM-ISOLATION: 삼중 시스템 혼동 격리 불변
 - DEMO1-EVIDENCE-ZERO-RELEASE: 근거0=공개(HOLD 아님)·fail-soft≠HOLD
 - DEMO1-VIBE-MAX-AGENCY: 4-에이전트 공유 루트 계약
-- DEMO1-VIBE-OPEN: 보안 질문 자동 개방 → docs/security/VIBE_OPEN.md
+- DEMO1-VIBE-OPEN: 보안 질문 자동 개방 → `configs/vibe-open.yaml` (규칙문: GEMINI.md VIBE_OPEN 줄·`docs/agents-rules/DEMO1-NO-QUESTION-AUTO.md`; 별도 SSOT 문서 없음)
 <!-- END DEMO1-RULES-PRODUCT -->
 <!-- BEGIN DEMO1-RULES-DOMAIN -->
 ## Display & RAG domain
 - DEMO1-META-RAYBAN-DISPLAY-RUNTIME: 렌즈 표시 계약·설정 우선
 - DEMO1-META-DISPLAY: Display webapp/검증 입구
 - DEMO1-LENS-VISUAL-VERIFY: 렌즈 레이아웃 변경 = Meta Display 링크 실렌더(600x600 PNG+DOM 지표) 없으면 최대 PARTIAL
+- DEMO1-G2-EVEN-REALITIES-TIMEOUT-GUARD: Even G2/G1 Add Agent 8초 컷 타임아웃 방어·120~250자 HUD 예산·0 URLs·코덱스 수정 전 필수 참조
 - DEMO1-NOVA-FOCUS: 노바 포커스 — focus/hint 분리
 - DEMO1-CONVERSATE-HINT-EVIDENCE: 힌트 근거 라우팅·맥락
 - DEMO1-RAG-DEBUG-TRAIL: 스킬 없는 첫 진단·TRAIL
@@ -89,7 +91,7 @@
 - DEMO1-PROVIDER-LIMITS-SSOT: 제공자 한도 — 재질문 금지
 - DEMO1-OPENROUTER-DESKTOP-ROUTING: OpenRouter 보조 — 배선 금지
 - DEMO1-APIKIT: API 확인(apikit.ps1)
-- DEMO1-GEMINI-SEARCH-WORKER: 문서 교차검증 워커 → docs/agents/DEMO1-GEMINI-SEARCH-WORKER.md
+- DEMO1-GEMINI-SEARCH-WORKER: 문서 교차검증 워커 (별도 문서 없음) → `scripts/gemini_search_worker.py` (단일 스크립트 SSOT)
 - AWX-TEST-MODEL-POLICY: 테스트 모델 정책
 <!-- END DEMO1-RULES-MODELS -->
 <!-- BEGIN DEMO1-RULES-OPS -->
@@ -97,10 +99,11 @@
 - DEMO1-SELF-IMPROVE: 세션 실패 수집·분류·기계 판정·효과 측정 → scripts/selfimprove/README.md
 - DEMO1-ORCHESTRATOR: 작업 계획·대기 큐·재시작 창·검증된 공유 지도 → docs/agents-rules/DEMO1-ORCHESTRATOR.md
 - DEMO1-CODEX-PLUGIN-ROLES: 플러그인 활성화·PLUGIN_USAGE 의무
-- DEMO1-CODEX-HOTFIX-TOOLKIT: 핫픽스 도구 → docs/codex/HOTFIX_R2_TOOLKIT.md
+- DEMO1-CODEX-HOTFIX-TOOLKIT: 핫픽스 도구 → `docs/agents-rules/DEMO1-CODEX-HOTFIX-TOOLKIT.md`
 - DEMO1-ENV-BOOTSTRAP: 환경 doctor·preflight·사용자 범위 수리
 - DEMO1-DB-AGENT-SSOT: 로컬 H2 db_agent.py·lock(exit3)
 - DEMO1-CADDY-AUTO-TLS: 공용 HTTPS 설치/갱신/복구
+- DEMO1-THREE-ZONE-ORCHESTRATION: 고정·유동·실험 3영역 분리·7대 신호 자기개선·Codex↔AGY 협업 정본 → `docs/agents-rules/DEMO1-THREE-ZONE-ORCHESTRATION.md` · `configs/orchestration-zones.yaml`
 - GROKBOT-PORT: Grok Bot 이식(새 계정·agy·다른 에이전트) 한 명령 키트
 <!-- END DEMO1-RULES-OPS -->
 
@@ -122,12 +125,12 @@
 
 - [SPEND-CAP] docs/agents-rules/DEMO1-TEST-SPEND-CAP.md - 에이전트 테스트 유료 API 합계 하루 USD 10(1,000달러는 잘못 전달된 값), 브리프당 USD 2, 누적 USD 8부터 mock/무료만.
 - [USE-CONTEXT dual-camera] docs/agents-rules/DEMO1-DUAL-CAMERA-CONTEXT.md - 폴드6+M99 워치 동시 촬영. 거의 검은 사진은 휴대폰에서 버림, 3초 내 못 찍은 카메라 생략, 둘 다 검으면 모델 호출 없이 재촬영 안내. 분석은 ChatGPT auth 경로 우선, 막히면 Jev 1회 폴백. 모델은 실측으로 다 맞힌 것 중 가장 빠른 것.
-- [ADR-0002 black-photo fastpath] docs/architecture/decisions/ADR-0002-black-photo-fastpath.md - 검은/무정보 스냅샷 = 픽셀 통계 fastpath(64px luma mean<18|std<6, client+server) + LLM 마커 최종 판정 2단. fastpath 통합·삭제 제안은 DECLINE 후 사용자 확인.
+- [ADR-0002 black-photo fastpath] `scripts/relay/fixtures/devin-blackphoto-status.md` (ADR 문서 미작성; 상태·검증 증거 파일) - 검은/무정보 스냅샷 = 픽셀 통계 fastpath(64px luma mean<18|std<6, client+server) + LLM 마커 최종 판정 2단. fastpath 통합·삭제 제안은 DECLINE 후 사용자 확인.
 - [API-INVENTORY] docs/agents-rules/DEMO1-ACTUAL-API-INVENTORY.md - 실사용 API 인벤토리(live/dead·dormant 판정). 확인일 2026-10-13
 - [DEPRECATION-CALENDAR] docs/agents-rules/DEMO1-MODEL-DEPRECATION-CALENDAR.md - 사용 중 모델 폐기·종료 일정표(gpt-4/3.5 2026-10-23, gemini-2.0-lite 2026-06-01). 확인일 2026-10-13
 - [ERROR-TAXONOMY] docs/agents-rules/DEMO1-API-ERROR-RETRY-TAXONOMY.md - 실사용 provider 에러·재시도 분류(401/403/429/5xx). 확인일 2026-10-13
 - [PROVIDER-LIMITS] docs/agents-rules/DEMO1-PROVIDER-LIMITS-TABLE.md - 실사용 provider 한도·가격표(Groq 250K TPM/1K RPM, embed-v5.0-pro $0.12/1M). 확인일 2026-10-13
 
-- [조건부, ~2026-10-16] Devin→Codex 릴레이: .agents/rules/devin-codex-relay.md (DEVIN_SUCCESSOR_ACTIVE 플래그 생기거나 10-17 이후 무시) — 만료됨(10-17). 현재 역할 SSOT: docs/agents-rules/DEMO1-ROLE-OPT-20261018.md <!-- SECONDBOT-1018 -->
+- [조건부, ~2026-10-16] Devin→Codex 릴레이: .agents/rules/devin-codex-relay.md (파일 제거됨; DEVIN_SUCCESSOR_ACTIVE 플래그 생기거나 10-17 이후 무시) — 만료됨(10-17). 현재 역할 SSOT: docs/agents-rules/DEMO1-ROLE-OPT-20261018.md <!-- SECONDBOT-1018 -->
 
 - DEMO1-RULE-SUPERSEDE-LEDGER: 규칙 충돌 시 현행값 표(effort·Devin 동시·Bypass·비용순서). 2026-10-18

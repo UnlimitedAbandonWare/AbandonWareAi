@@ -1,3 +1,5 @@
+> **[HISTORICAL / ARCHIVE — DEPRECATE_ARCHIVE]** 2026-10-05~24 과도기 규칙 기록. 현행 다중 에이전트 역할·대기열 정본: `docs/agents-rules/DEMO1-ROLE-DEVIN-API-LOCAL-HARNESS-SOL61.md`, `data/agent-handoff/LIVE_STATE.md`.
+
 # DEMO1-DOT-CONTROL-TOWER — dot = 지시서 작성·Downloads 배달 (아침 페이스) [SUPERSEDED 2026-10-24 -> Devin 실행 / dot 판정+중작업 / Grok 오케스트레이터]
 
 > 2026-10-05 사용자 재지정(아침 페이스 복구). dot(ChatGPT "UnlimitedAbandon")은
@@ -118,7 +120,7 @@ c. **하위 에이전트 연동** — 공식 기능 우선(Codex 내장 서브�
    CLI에 붙이는 방식 금지**. 짧은 읽기 전용 작업부터 비교 후 확대.
 d. **Codex 사용 경계 (ECONOMY, 2026-10-11)** — 동시 Codex 세션 ≤2개, 용도는
    Devin이 막힌 깊은 Java 원인 추적 1건씩. 새 세션 금지, 끝난 세션 재사용. [SUPERSEDED 2026-11-01 → Codex 쓰기 3 + 판정 1 상시, 새 세션 rotation 허용; ledger CODEX-ROTATION]
-   SSOT: `docs/agents-rules/DEMO1-ECONOMY-DEVIN-FIRST.md` §2~3.
+   SSOT: `docs/agents-rules/DEMO1-ECONOMY-DEVIN-FIRST.md` §2~3. 상한 숫자(세션 수 등)는 역사 기록 — 정본은 `data/agent-handoff/LIVE_STATE.md` §0~2 라이브 값, 충돌 시 `data/agent-handoff/LIVE_STATE_CONFLICTS.md`.
 
 이 3개의 **소스·설정 반영은 dot→Codex lane**. 이 문서는 "정책이 이렇다"만 적는다.
 

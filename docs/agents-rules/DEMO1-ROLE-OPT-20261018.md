@@ -21,14 +21,14 @@
 ## 2. 새 역할표 (2026-11-30까지)
 | 역할 | 담당 | 하는 일 | 안 하는 일 |
 |---|---|---|---|
-| **Executor (주 실행)** | Devin SWE-2 Max (무료~11/30) | 1~3파일·file:line 고정 수정, 테스트 추가, 도구/스크립트 수정, RED→GREEN + 채널 DONE 1줄 | 설계 결정, receiver.js(HOLD), 다른 CLAIM 파일, git |
+| **Executor (주 실행)** | Devin SWE-2.1 Max (무료 프로모션 ~2026-12-09 17:00 KST, 레거시 SWE-2 Max 스위치백 보존) | 1~3파일·file:line 고정 수정, 탐색·웹검색·디버깅·테스트, 도구/스크립트 수정, RED→GREEN + 채널 DONE 1줄 | 설계 결정, receiver.js(HOLD), 다른 CLAIM 파일, git, 유료/Ultrafast(`*-lightning`)/Cloud(`--cloud`) 실행 |
 | **Judge (판정) + Heavy** | dot / Codex | ① 판정 큐 처리(VERIFIED/BLOCKED/DECIDE 한 줄씩) ② 서버+클라 얽힘·설계·무거운 원인 ③ 사용자 직접 배정 작업(있으면 시작 전 채널 CLAIM) | Devin과 같은 파일 동시 쓰기, 무변화 정기 보고 |
 | **Orchestrator + Verifier** | Grok Bot | 다음 일 선택·브리프 작성(lint PASS)·디스패치·1차 검수(재실행+diff)·가벼운 직접 수정·판정 큐 관리·사용자 보고 | 자기 작성 브리프의 최종 VERIFIED 선언(1차 검수만), 제품 설계 결정 |
 | **사용자** | bandonWare A | 우선순위, 실기기, 되돌릴 수 없는 일 승인 | — |
 
 ## 3. 규칙 (구체)
 R1 **다음 일 선택 = Grok Bot.** 순서: (a) 판정 BLOCKED 수정 → (b) dot PLAN 순위 → (c) R1 테스터/CrossCheck 결함 → (d) HANDOFF 남은 일 → (e) 새 브리프. 이미 DONE·폐기된 브리프·Codex/Astra 완료 범위는 재배정 금지(HANDOFF "완료된 일" 표 준수).
-R2 **Devin 준비 큐 2개.** 항상 lint PASS된 다음 브리프 2개를 미리 작성(`PASTE_DEVIN_<topic>_<date>.txt`, 첫 줄 `QUEUED #n`). 큐가 비면 Devin 유휴는 "결함 없음"일 때만 허용하고 그 사실을 1줄 기록.
+R2 **Devin 준비 큐 2개.** 항상 lint PASS된 다음 브리프 2개를 미리 작성(`PASTE_DEVIN_<topic>_<date>.txt`, 첫 줄 `QUEUED #n`). 큐가 비면 Devin 유휴는 "결함 없음"일 때만 허용하고 그 사실을 1줄 기록. [SUPERSEDED 2026-11-16 → Devin 큐 = devin_dispatch.ps1 단일 관리형 대기열, 같은 요청 한 번만 등록; AGENTS.md LIVESYNC-20261116·ledger]
 R3 **이벤트 구동 디스패치(PLUS, 되돌릴 수 있음).** Devin run이 끝나면 다음 큐를 ≤5분 안에 시작(목표 가동률 29% → 60% 이상, 간격 중앙 18분 → 5분 이하). 방법: dispatcher `-Watch`를 실행 주체(사용자 승인 경로)로 돌리거나 Grok 루프 tick을 Devin run 길이에 맞춤(중앙 7분 → 10분 tick). `-Watch` 예약작업 설치는 실행 경로 정책 확인 후(§6 충돌 1).
 R4 **병렬 한도.** [SUPERSEDED 2026-11-01 → Codex 쓰기 3 + 판정 1, ledger CODEX-ROTATION] Devin 1개, Codex 쓰기 세션 1개(+읽기 전용 판정 1개), Grok 직접 수정 1개. 같은 hot file(app.js, index.html, ConversateSessionService.java, ConversateCloudStt.java, receiver.js)은 창마다 writer 1명. Devin 브리프는 열린 CLAIM/scope-claim/lease와 파일이 겹치면 발행하지 않는다. **[→ §8 갱신: Devin 동시 최대 3 (사용자 13:05 KST). SSOT DEMO1-RULE-SUPERSEDE-LEDGER.md]** [SUPERSEDED by §8] <!-- SKILLOPT-1018 -->
 R5 **Codex가 일을 받는 길은 하나.** Grok Bot은 판정·heavy 요청을 채널 ASK가 아니라 `Downloads\PASTE_CODEX_role-opt-judge_<date>.txt` 판정 큐 파일에 모으고, 사용자에게 붙여넣기 한 줄만 준다. Codex는 사용자/부모 직접 배정을 받으면 **쓰기 전에** 채널 CLAIM 1줄(파일 목록)을 남긴다 → Grok는 그 파일의 Devin 브리프를 즉시 RETIRE.
@@ -76,8 +76,8 @@ R11 **세션 인계(LATER_DISCUSSION 1·2 채택분).** 세션이 바뀌면 채�
 
 ## 8. 사용자 결정 반영 (2026-10-18, SecondBot 14:12 KST, add-only) <!-- SECONDBOT-1018-ADDENDUM -->
 - §6-1 해소: 사용자 12:48 KST에 Devin 자동 실행(`DevinDispatchWatch`, `powershell -NoProfile -ExecutionPolicy Bypass`) 승인. "자동 dispatch 중지" 기본값은 폐기. 근거: 채널 2026-10-18 12:51 DECISION 줄.
-- R4 수정: Devin 동시 실행 **최대 3**(파일 겹침 없는 브리프만, run별 lock `devin-dispatch\locks\*.json`). 사용자 13:05 KST 결정. Codex 쓰기 1·Grok 직접 수정 1은 그대로. 근거: 채널 13:07 DECISION 줄. [SUPERSEDED 2026-10-24 -> Devin 동시 실행 최대 4 (user 10/22); ledger]
-- R2 수정: 준비 큐는 **빈 slot 수 이상(최대 3)**. 실제 결함이 없으면 유휴 허용 + 1줄 기록(변경 없음).
+- R4 수정: Devin 동시 실행 **최대 3**(파일 겹침 없는 브리프만, run별 lock `devin-dispatch\locks\*.json`). 사용자 13:05 KST 결정. Codex 쓰기 1·Grok 직접 수정 1은 그대로. 근거: 채널 13:07 DECISION 줄. [SUPERSEDED 2026-10-24 -> Devin 동시 실행 최대 4 (user 10/22); ledger] [SUPERSEDED 2026-11-16/18 → 동시 최대 999 무제한 (실질 게이트 여유 RAM≥4GB+쿨다운; dispatch.config.json maxConcurrent=999); ledger]
+- R2 수정: 준비 큐는 **빈 slot 수 이상(최대 3)**. 실제 결함이 없으면 유휴 허용 + 1줄 기록(변경 없음). [SUPERSEDED 2026-11-16 → devin_dispatch.ps1 단일 관리형 대기열; ledger]
 - R3 상태: `-Watch` 예약작업 설치 완료(5분 주기). "Grok 루프 tick 맞춤" 대안은 불필요.
 - 같은 PC에 Grok Bot 세션이 2개 이상일 수 있음(10/18 14:08 같은 dispatcher 교체를 두 세션이 1분 차로 수행). 공유 도구 파일(devin_dispatch.ps1·chan.py·crosscheck.py)을 바꾸기 전에 채널 CLAIM 1줄 + 최근 10분 mtime 확인.
 - 되돌리기: 이 §8과 머리 갱신 줄 삭제(백업 `DEMO1-ROLE-OPT-20261018.md.bak-secondbot-20261018`).
