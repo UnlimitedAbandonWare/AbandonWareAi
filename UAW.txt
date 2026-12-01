@@ -128,7 +128,7 @@ UAW_DRIFT|core|main/java/com/example/lms/api/ChatApiController.java|/stream|0ddf
 UAW_DRIFT|core|main/java/com/example/lms/service/ChatService.java|workflow.continueChat(|dfedbe3371a63d42b7103a57e5bc44c9ff38a483dd7380c981a0f0a62464dbca|ChatWorkflow consumer
 UAW_DRIFT|core|main/java/com/example/lms/service/ChatWorkflow.java|promptBuilder.build(ctx)|69e9e33f1ecb51e47ca5cb0af43bf23a7b31c85f06b7968bdb7d7773a6ad6011|retrieval, compression, model and release integration
 UAW_DRIFT|search|main/java/com/example/lms/search/policy/SearchPolicyEngine.java|SearchPolicyDecision decide(|d3dd651d4ff39509c7cac1834caa8cd139e8c1592651db7daf53f5d3cb8bf224|scope and policy negative cases
-UAW_DRIFT|search|main/java/com/example/lms/search/provider/HybridWebSearchProvider.java|searchPublicLight(|b6020a51e906588441e781bcc3c4dc34c60e7a6cb20ad3b1a08d57ae30dd22bb|HybridWebSearchProviderBoundedFallbackTest
+UAW_DRIFT|search|main/java/com/example/lms/search/provider/HybridWebSearchProvider.java|searchPublicLight(|d2256d2246665383575b9891307ee0a958de526a6bfcc766d11a9f96459b0179|HybridWebSearchProviderBoundedFallbackTest
 UAW_DRIFT|retrieval|main/java/com/example/lms/service/rag/HybridRetriever.java|fuseWithSoftmax(|7bdfd9a4b01d09d4adf629592ff670bbb981788fd48a6b03ec33e24a2e8dea65|standard vs conditional fusion and retained evidence
 UAW_DRIFT|retrieval|main/java/com/example/lms/service/ChatRerankStep.java|class ChatRerankStep|eda209a934b6c4149951ad6356aa08e3f7d9ca697a3b2003ffc1699bba07293c|ChatRerankStepTest
 UAW_DRIFT|retrieval|main/resources/application.properties|retrieval.fusion.mode=|266e53465777d9ddeb5794b631b49b5ee3bf2f8d5929fc49f3cac08c4d0f093d|fusion effective config
@@ -139,7 +139,7 @@ UAW_DRIFT|context|main/resources/application.yml|probe-mode:|3e3fb5f8a755eaea48a
 UAW_DRIFT|context|main/java/com/example/lms/prompt/StandardPromptBuilder.java|public String build(|51becab7456e5b04a3a40f122a26f2aea5159f39fef7b9c8d2510d01267c9b67|StandardPromptBuilderMultiTurnTest and EvidenceTest
 UAW_DRIFT|verification|main/java/com/example/lms/service/FactVerifierService.java|class FactVerifierService|76b823c907d06e6595216860fdb66abfe6945ae95f37378358f894c7357be95b|FactVerifierFollowUpRecoveryTest
 UAW_DRIFT|trace|main/java/com/example/lms/service/ChatWorkflowRequestTraceEnvelope.java|ChatWorkflowRequestTraceEnvelope|97b76aa56df1bf3581883a5c1a64f173298df3002fd3f3d3c9f55eed012ef8d4|request-bound trace and actual HTTP counts
-UAW_DRIFT|trace|main/resources/static/js/chat-trace-ui.js|chat|54d2774bee15bd2c822368b0567a63e594013bca72ed3f418ce460e781831cd9|owner-only trace and history
+UAW_DRIFT|trace|main/resources/static/js/chat-trace-ui.js|chat|40c5c48727fafea0538e02ccb59c0d80b5e0c9158ba86ae690a3f1578eb3b7e7|owner-only trace and history
 UAW_DRIFT|runtime|scripts/chat_patch_verify_cycle.py|--expected-build-id|0d4a839425b379a97485a80037e85d282dcaef51cd28f1df908a8d64bbdebef7|focused main release verification
 UAW_DRIFT|runtime|scripts/chat_public_browser_verify.mjs|runtimeRelease|e506141432b2739274ef98c7314da6a5f84bb8b62002580be3973c5478291a51|browser heartbeat and semantic smoke boundary
 UAW_DRIFT|orchestration|configs/orchestration-zones.yaml|fixed_core|b139c48eeb8a7cd9fbf3b3ddb88e9c1d81e5d7feb912fa5e522a0ea9367b79c4|ownership and sandbox eligibility
@@ -163,7 +163,7 @@ UAW_DRIFT|search|main/java/com/example/lms/service/ChatWebRetrievalStep.java|cla
 UAW_DRIFT|search|main/java/com/example/lms/search/provider/ExaWebSearchService.java|class ExaWebSearchService|d1e75e3bd94b0da7f69a5a523474dc6043f6183a6480b6d2f09e32031b33a56f|free-credit-only fail-soft guard
 UAW_DRIFT|context|main/java/com/example/lms/service/web/WebResultCache.java|interface WebResultCache|b3585dabba2155b0e3a47a1640fda7f8e4924e65d4df62266d964038da3958b4|owner/session/graphScope/docVersion cache isolation
 UAW_DRIFT|core|main/java/com/example/lms/service/chat/ChatRunExecutionContext.java|installPublicStreamDeltaConsumer|f3fda1aad97fa03e0014896087152701c39e1b2bdc56bc6fb5cadada9edeab15|isolated public live delta stream and surrogate/cancel fence
-UAW_DRIFT|search|main/java/com/example/lms/gptsearch/decision/SearchVolatilityClassifier.java|class SearchVolatilityClassifier|370d518146cedefdcc1a11e5a89ed327f0aa989c1b573df312e5461c522b774a|stable vs periodic vs volatile classification and greeting/conflict guards
+UAW_DRIFT|search|main/java/com/example/lms/gptsearch/decision/SearchVolatilityClassifier.java|class SearchVolatilityClassifier|8a1c31e31fa7866da1286069ea78f6a48c1311b133229aeb7e3c5d41c7b0085e|stable vs periodic vs volatile classification and greeting/conflict guards
 UAW_DRIFT|search|main/java/com/example/lms/search/policy/FreshnessVolatilityPolicy.java|class FreshnessVolatilityPolicy|e69ed19a37a777fb3f880f9448798d003ac11f1b52139df70d5bec023880e5f4|volatility cache bypass and multi-source conflict policy
 [uaw:archive-index] 보존 원문 열기
 docs/archive/UAW-20261129-precompact.txt에는 이전 UAW 전체와 과거 도식, 날짜별 판단, 긴 실행 기록이 원문 바이트로 있다. 근거가 있는 결과는 해당 표면과 시점에서만 적용한다.

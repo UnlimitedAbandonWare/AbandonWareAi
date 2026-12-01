@@ -396,3 +396,4 @@ docs/reports/agent-reviews/**/binary/
 # Codex desktop media attachments and split Gradle var build artifacts
 /.codex-attachments/
 /app/var/
+!/scripts/build_error_mitigator.py
