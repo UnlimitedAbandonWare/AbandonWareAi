@@ -164,6 +164,12 @@ public class LlmRouterBandit {
             return;
         }
         LlmFailureClass safeFailureClass = failureClass == null ? LlmFailureClass.UNKNOWN : failureClass;
+        if (!success && safeFailureClass == LlmFailureClass.CANCELLED_NEUTRAL) {
+            if (log.isDebugEnabled()) {
+                log.debug("[llmrouter] cancelled-neutral key={} latencyMs={}", key, latencyMs);
+            }
+            return;
+        }
         Arm arm = arms.computeIfAbsent(key, k -> new Arm());
         if (!success && safeFailureClass == LlmFailureClass.RATE_LIMIT_COOLDOWN && retryAfterMs > 0L) {
             long now = System.currentTimeMillis();
@@ -222,6 +228,17 @@ public class LlmRouterBandit {
         if (key == null || key.isBlank()) return false;
         Arm arm = arms.get(key);
         return arm != null && arm.serverCooldownUntil.get() > System.currentTimeMillis();
+    }
+
+    public long[] armSnapshot(String key) {
+        if (key == null || key.isBlank()) {
+            return new long[]{0L, 0L, 0L};
+        }
+        Arm arm = arms.get(key);
+        if (arm == null) {
+            return new long[]{0L, 0L, 0L};
+        }
+        return new long[]{arm.pulls.get(), arm.successes.get(), arm.lastFailAt.get()};
     }
 
     /** True while the route stays inside its 401/403 demote window. */

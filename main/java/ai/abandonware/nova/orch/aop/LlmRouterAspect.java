@@ -26,6 +26,7 @@ import ai.abandonware.nova.orch.router.LocalModelAdmission;
 import com.example.lms.llm.LocalLlmGatewaySecurity;
 import com.example.lms.llm.ModelCapabilities;
 import com.example.lms.llm.OpenAiTokenParamCompat;
+import com.example.lms.llm.gateway.ChatFallbackPolicy;
 import com.example.lms.llm.gateway.FallbackAwareChatModel;
 import com.example.lms.llm.gateway.HybridLlmGatewayProbeService;
 import com.example.lms.llm.gateway.LlmGatewayBreadcrumbPublisher;
@@ -54,6 +55,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
@@ -71,6 +73,11 @@ import java.util.function.Consumer;
 public class LlmRouterAspect {
 
     private static final Logger log = LoggerFactory.getLogger(LlmRouterAspect.class);
+    private static final String CHAT_SOL_API_FALLBACK = "openai-chat-sol-fallback";
+    private static final java.util.Set<String> AUX_SPRING_BEAN_METHODS =
+            java.util.Set.of("fastChatModel", "exploreChatModel", "judgeChatModel");
+    private static final long DEFAULT_ROUTE_RATE_LIMIT_COOLDOWN_MS = 30_000L;
+    private static final long DEFAULT_AUTH_COOLDOWN_MS = 600_000L;
 
     private final Environment env;
     private final com.example.lms.routing.ApiRoutingPolicySnapshot routingPolicy;
@@ -142,6 +149,7 @@ public class LlmRouterAspect {
 
     @Around("execution(* com.example.lms.llm.DynamicChatModelFactory.lcWithTimeout(..))")
     public Object aroundLcWithTimeout(ProceedingJoinPoint pjp) throws Throwable {
+        if (com.example.lms.service.chat.ChatRunExecutionContext.requiresChatOAuth()) return pjp.proceed();
         Object[] originalArgs = pjp.getArgs();
         com.example.lms.routing.RoutingInvocation roleInvocation = originalArgs != null && originalArgs.length == 10
                 && originalArgs[9] instanceof com.example.lms.routing.RoutingInvocation invocation ? invocation : null;
@@ -172,11 +180,19 @@ public class LlmRouterAspect {
             return new FallbackAwareChatModel(primary,
                     (failure, used) -> {
                         var considered = new java.util.LinkedHashSet<String>(used);
-                        if (props != null) props.getModels().forEach((key, cfg) -> {
-                            if (isLocalEligibilityProvider(cfg.getProvider())
-                                    || com.example.lms.llm.LocalLlmGatewaySecurity.isLoopbackBaseUrl(cfg.getBaseUrl()))
-                                considered.add(key);
-                        });
+                        if (props != null) {
+                            var attemptedProviders = new java.util.HashSet<String>();
+                            for (String key : used) {
+                                var config = props.getModels().get(key);
+                                if (config != null) attemptedProviders.add(ChatFallbackPolicy.normalizeProvider(config.getProvider()));
+                            }
+                            props.getModels().forEach((key, cfg) -> {
+                                if (isLocalEligibilityProvider(cfg.getProvider())
+                                        || com.example.lms.llm.LocalLlmGatewaySecurity.isLoopbackBaseUrl(cfg.getBaseUrl())
+                                        || attemptedProviders.contains(ChatFallbackPolicy.normalizeProvider(cfg.getProvider())))
+                                    considered.add(key);
+                            });
+                        }
                         for (int i = 0; props != null && i < props.getModels().size(); i++) {
                             var candidate = nextEligibleSelection(null, ca, considered, true);
                             if (candidate == null) return null;
@@ -185,14 +201,17 @@ public class LlmRouterAspect {
                             if (isLocalEligibilityProvider(provider)
                                     || com.example.lms.llm.ChatGptOAuthRegistration.PROVIDER.equals(provider)
                                     || "chatgpt-oauth".equals(provider)) continue;
-                            ChatModel api = apiAttempt(candidate.key(),
-                                    (int) Math.min(Integer.MAX_VALUE, ca.timeoutMs),
-                                    ca.maxTokens == null ? 1024 : ca.maxTokens, null, false);
+                            ChatModel api = new ChatModel() {
+                                @Override public ChatResponse doChat(ChatRequest request) {
+                                    return apiAttempt(candidate.key(), (int) Math.min(Integer.MAX_VALUE, ca.timeoutMs),
+                                            ca.maxTokens == null ? 1024 : ca.maxTokens, null, false).chat(request);
+                                }
+                            };
                             return new FallbackAwareChatModel.ResolvedFallback(api, candidate.key(), null);
                         }
                         return null;
                     }, gatewayFailureClassifier, gatewayBreadcrumbPublisher, requested,
-                    modelRuntimeHealthTracker, null, null, 1)
+                    modelRuntimeHealthTracker, null, null, 2)
                     .withOAuthApiOnlyPolicy().withFallbackGate(this::chatFallbackEnabled)
                     .withMaskedFallbackReporter(this::reportMaskedFallback);
         }
@@ -344,41 +363,213 @@ public class LlmRouterAspect {
         return apiAttempt(routeKey, timeoutMs, maxTokens, cueJsonSchema, true);
     }
 
-    /** One normal-chat API attempt; no route fallback, local provider or same-route retry. */
+    /** One normal-chat API attempt; fails over across eligible non-cooling cloud routes in API-first mode, never local. */
     public ChatModel apiAttempt(String routeKey, int timeoutMs, int maxTokens,
             dev.langchain4j.model.chat.request.json.JsonSchema cueJsonSchema, boolean cueJson) {
-        if (com.example.lms.llm.ChatGptOAuthRegistration.isRoute(routeKey)) {
+        if (com.example.lms.service.chat.ChatRunExecutionContext.requiresChatOAuth()) {
+            return requiredChatOAuth(routeKey, timeoutMs);
+        }
+        String normalizedRouteKey = routeKey == null ? "" : routeKey.trim();
+        if (com.example.lms.llm.OpenAiCompatBaseUrl.isRetiredGroq(normalizedRouteKey, null, null))
+            throw new IllegalArgumentException("provider_retired");
+        if (normalizedRouteKey.startsWith("llmrouter.")) {
+            normalizedRouteKey = normalizedRouteKey.substring("llmrouter.".length());
+        }
+        if (normalizedRouteKey.contains(",")) {
+            // Ordered aux lane candidates: OAuth
+            // routes resolve first, then eligible cloud routes; the first
+            // resolvable lane wins. Never enters local/auto fallback.
+            RuntimeException lastUnavailable = null;
+            for (String rawCandidate : normalizedRouteKey.split(",")) {
+                String candidate = rawCandidate.trim();
+                if (candidate.startsWith("llmrouter.")) {
+                    candidate = candidate.substring("llmrouter.".length());
+                }
+                if (candidate.isEmpty()) {
+                    continue;
+                }
+                try {
+                    return apiAttempt(candidate, timeoutMs, maxTokens, cueJsonSchema, cueJson);
+                } catch (RuntimeException unavailable) {
+                    if (LlmGatewayFailureClassifier.isCancellation(unavailable)) {
+                        throw unavailable;
+                    }
+                    lastUnavailable = unavailable;
+                }
+            }
+            if (lastUnavailable != null) {
+                throw lastUnavailable;
+            }
+            throw new IllegalArgumentException("api_route_required");
+        }
+        if (com.example.lms.llm.ChatGptOAuthRegistration.isRoute(normalizedRouteKey)) {
             if (chatGptOAuth == null)
+                throw com.example.lms.llm.ChatGptOAuthRegistration.unavailable("chatgpt_oauth_not_configured");
+            String resolvedRoute = "auto".equals(com.example.lms.llm.ChatGptOAuthRegistration.model(normalizedRouteKey))
+                    ? chatGptOAuth.automaticMainRoute()
+                    : normalizedRouteKey;
+            if (resolvedRoute == null)
                 throw com.example.lms.llm.ChatGptOAuthRegistration.unavailable("chatgpt_oauth_not_configured");
             var budget = com.abandonware.ai.addons.budget.TimeBudgetContext.get();
             long remaining = budget == null ? timeoutMs : Math.min(timeoutMs, budget.remainingMillis());
-            return chatGptOAuth.modelFor(routeKey, remaining);
+            return chatGptOAuth.modelFor(resolvedRoute, remaining);
         }
-        var cfg = props.getModels().get(routeKey);
+        var cfg = (props == null || props.getModels() == null) ? null : props.getModels().get(normalizedRouteKey);
         if (cfg == null || !cfg.isEnabled() || !StringUtils.hasText(cfg.getProvider())
                 || isLocalEligibilityProvider(cfg.getProvider())) {
             throw new IllegalArgumentException("api_route_required");
         }
-        // A 401/403 parks this route for llmrouter.auth-demote-ms; bounded callers
-        // (cue gate/hint/direct, SelfAsk, verifiers) skip it without a wire attempt.
-        if (bandit != null && bandit.isAuthDemoted(routeKey)) {
-            throw new IllegalStateException("api_route_auth_demoted", new com.example.lms.llm.ModelSelectionException("provider_unauthorized"));
+        // A 401/403 or quota/rate-limit cooldown parks this route; fail over to another eligible
+        // cloud API route if configured, otherwise fail-fast without hitting the wire.
+        boolean authDemoted = bandit != null && bandit.isAuthDemoted(normalizedRouteKey);
+        boolean serverCooldown = bandit != null && bandit.isServerCoolingDown(normalizedRouteKey);
+        Optional<ModelRuntimeHealthTracker.CooldownSnapshot> providerCooldown = activeRouteProviderCooldown(cfg);
+        RoutingEligibility primaryEligibility = gatewayProbeService == null
+                ? null
+                : gatewayProbeService.evaluate(normalizedRouteKey, cfg, "chat");
+        boolean probeEligible = primaryEligibility != null && primaryEligibility.eligible();
+
+        LlmRouterBandit.Selected chosen;
+        if (authDemoted || serverCooldown || providerCooldown.isPresent() || !probeEligible) {
+            boolean skipSameProvider = authDemoted || serverCooldown || providerCooldown.isPresent();
+            chosen = selectAlternativeApiAttemptRoute(normalizedRouteKey, cfg, skipSameProvider);
+            if (chosen == null) {
+                if (authDemoted || (providerCooldown.isPresent()
+                        && providerCooldown.get().failureClass() == LlmFailureClass.AUTH_MISSING)) {
+                    throw new IllegalStateException("api_route_auth_demoted",
+                            new com.example.lms.llm.ModelSelectionException("provider_unauthorized"));
+                }
+                if (serverCooldown || providerCooldown.isPresent()) {
+                    long remainingMs = providerCooldown
+                            .map(cd -> cd.remainingMs(System.currentTimeMillis()))
+                            .orElse(DEFAULT_ROUTE_RATE_LIMIT_COOLDOWN_MS);
+                    LlmFailureClass failureClass = providerCooldown
+                            .map(ModelRuntimeHealthTracker.CooldownSnapshot::failureClass)
+                            .orElse(LlmFailureClass.RATE_LIMIT_COOLDOWN);
+                    throw new LlmGatewayException("Route is waiting for Retry-After",
+                            failureClass, "retry_after_cooldown", Math.max(1_000L, remainingMs));
+                }
+                throw new IllegalStateException("api_route_unavailable");
+            }
+            try {
+                TraceStore.put("llmrouter.apiAttempt.failoverFrom",
+                        SafeRedactor.traceLabelOrFallback(normalizedRouteKey, "api"));
+                TraceStore.put("llmrouter.apiAttempt.failoverTo",
+                        SafeRedactor.traceLabelOrFallback(chosen.key(), "api"));
+            } catch (RuntimeException ignored) {
+                traceSuppressed("apiAttempt.failoverTrace", ignored);
+            }
+            log.debug("[llmrouter] apiAttempt failover from={} to={}",
+                    SafeRedactor.traceLabelOrFallback(normalizedRouteKey, "api"),
+                    SafeRedactor.traceLabelOrFallback(chosen.key(), "api"));
+        } else {
+            chosen = new LlmRouterBandit.Selected(normalizedRouteKey, cfg);
         }
-        if (bandit != null && bandit.isServerCoolingDown(routeKey)) {
-            throw new LlmGatewayException("Route is waiting for Retry-After", LlmFailureClass.RATE_LIMIT_COOLDOWN, "retry_after_cooldown");
-        }
-        if (gatewayProbeService == null
-                || !gatewayProbeService.evaluate(routeKey, cfg, "chat").eligible()) {
-            throw new IllegalStateException("api_route_unavailable");
-        }
-        var args = new CallArgs("llmrouter." + routeKey, 0.0, null, null, null,
+        var requestBudget = com.abandonware.ai.addons.budget.TimeBudgetContext.get();
+        int boundedTimeoutMs = requestBudget == null ? timeoutMs
+                : (int) Math.max(1L, Math.min((long) timeoutMs, requestBudget.remainingMillis()));
+        var args = new CallArgs("llmrouter." + chosen.key(), 0.0, null, null, null,
                 cueJson ? Math.max(64, Math.min(1024, maxTokens)) : Math.max(1, maxTokens),
-                Math.max(1, (timeoutMs + 999) / 1000), 0);
+                Math.max(1, (boundedTimeoutMs + 999) / 1000), 0);
         args.cueJson = cueJson;
         args.cueJsonSchema = cueJsonSchema;
-        args.cueTimeoutMs = Math.max(1, timeoutMs);
-        return recordOutcomes(buildRoutedModel(new LlmRouterBandit.Selected(routeKey, cfg), args,
-                false, ignored -> {}, "primary"), routeKey);
+        args.cueTimeoutMs = Math.max(1, boundedTimeoutMs);
+        return recordOutcomes(buildRoutedModel(chosen, args, false, ignored -> {}, "primary"), chosen.key());
+    }
+
+    private ChatModel requiredChatOAuth(String requestedRoute, long timeoutMs) {
+        if (chatGptOAuth == null)
+            throw com.example.lms.llm.ChatGptOAuthRegistration.unavailable("chatgpt_oauth_not_configured");
+        String preferred = com.example.lms.llm.ChatGptOAuthRegistration.isRoute(requestedRoute)
+                && !requestedRoute.contains(",") && !"chatgpt-oauth:auto".equals(requestedRoute)
+                ? requestedRoute : com.example.lms.service.chat.ChatRunExecutionContext.chatOAuthRequestedRoute();
+        return chatGptOAuth.modelFor(chatGptOAuth.requiredChatRoute(preferred),
+                com.example.lms.service.chat.ChatRunExecutionContext.capRequestWait(timeoutMs));
+    }
+
+    private static String normalizedCloudProvider(LlmRouterProperties.ModelConfig cfg) {
+        if (cfg == null) {
+            return null;
+        }
+        String rawProvider = firstNonBlank(cfg.getProvider(), providerForBaseUrl(cfg.getBaseUrl()));
+        if (!StringUtils.hasText(rawProvider) || isLocalEligibilityProvider(rawProvider)) {
+            return null;
+        }
+        return ChatFallbackPolicy.normalizeProvider(rawProvider);
+    }
+
+    private Optional<ModelRuntimeHealthTracker.CooldownSnapshot> activeRouteProviderCooldown(
+            LlmRouterProperties.ModelConfig cfg) {
+        return activeRouteProviderCooldown(modelRuntimeHealthTracker, cfg);
+    }
+
+    private static Optional<ModelRuntimeHealthTracker.CooldownSnapshot> activeRouteProviderCooldown(
+            ModelRuntimeHealthTracker tracker,
+            LlmRouterProperties.ModelConfig cfg) {
+        if (tracker == null || cfg == null) {
+            return Optional.empty();
+        }
+        String provider = normalizedCloudProvider(cfg);
+        if (provider == null) {
+            return Optional.empty();
+        }
+        return tracker.activeProviderCooldown(provider, cfg.getName());
+    }
+
+    private boolean isRouteProviderCoolingDown(LlmRouterProperties.ModelConfig cfg) {
+        return activeRouteProviderCooldown(cfg).isPresent();
+    }
+
+    private LlmRouterBandit.Selected selectAlternativeApiAttemptRoute(
+            String excludedKey,
+            LlmRouterProperties.ModelConfig excludedCfg,
+            boolean skipSameProvider) {
+        if (!apiFirstEnabled() || props == null || props.getModels() == null || gatewayProbeService == null) {
+            return null;
+        }
+        String excludedProvider = skipSameProvider ? normalizedCloudProvider(excludedCfg) : null;
+        java.util.LinkedHashSet<String> orderedKeys = new java.util.LinkedHashSet<>();
+        String rawOrder = firstNonBlank(get("llmrouter.api-first.route-order"), "");
+        for (String item : rawOrder.split(",")) {
+            String trimmed = item.trim();
+            if (!trimmed.isEmpty() && props.getModels().containsKey(trimmed)) {
+                orderedKeys.add(trimmed);
+            }
+        }
+        props.getModels().keySet().stream().sorted().forEach(orderedKeys::add);
+        for (String altKey : orderedKeys) {
+            if (altKey == null || altKey.equals(excludedKey) || CHAT_SOL_API_FALLBACK.equals(altKey)) {
+                continue;
+            }
+            LlmRouterProperties.ModelConfig altCfg = props.getModels().get(altKey);
+            if (altCfg == null || !altCfg.isEnabled() || !StringUtils.hasText(altCfg.getProvider())) {
+                continue;
+            }
+            if (isLocalEligibilityProvider(altCfg.getProvider())
+                    || com.example.lms.llm.ChatGptOAuthRegistration.PROVIDER.equals(altCfg.getProvider())
+                    || "chatgpt-oauth".equals(altCfg.getProvider())) {
+                continue;
+            }
+            if (!automaticRouteAllowed(altCfg)) {
+                continue;
+            }
+            if (excludedProvider != null && excludedProvider.equals(normalizedCloudProvider(altCfg))) {
+                continue;
+            }
+            if (bandit != null && (bandit.isAuthDemoted(altKey) || bandit.isServerCoolingDown(altKey))) {
+                continue;
+            }
+            if (isRouteProviderCoolingDown(altCfg)) {
+                continue;
+            }
+            String altStage = trimToNull(altCfg.getStage());
+            RoutingEligibility eligibility = gatewayProbeService.evaluate(
+                    altKey, altCfg, altStage == null ? "chat" : altStage);
+            if (eligibility != null && eligibility.eligible()) {
+                return new LlmRouterBandit.Selected(altKey, altCfg);
+            }
+        }
+        return null;
     }
 
     private ChatModel routeWithGateway(LlmRouterBandit.Selected sel, CallArgs ca) {
@@ -817,16 +1008,18 @@ public class LlmRouterAspect {
     private String ownerOAuthRoute(LlmRouterProperties.ModelConfig cfg, CallArgs ca) {
         var role = com.example.lms.llm.RequestedModelSelection.mainRole();
         String main = ca.mainConstructionModel;
+        String owner = com.example.lms.llm.RequestedModelSelection.ownerHash();
         if (!preferCloudOnLocalFailure() || ca.routingInvocation != null || chatGptOAuth == null
                 || !isLocalEligibilityProvider(cfg.getProvider()) || hasCapabilityRequirements(cfg)
                 || com.example.lms.llm.RequestedModelSelection.matches(ca.requestedModelId)
                 || main == null || role != null && role.auxiliary()
                 || !(main.equals(ca.requestedModelId) || main.equals(cfg.getName()))
-                || !chatGptOAuth.isRegisteredOwner(com.example.lms.llm.RequestedModelSelection.ownerHash())) return null;
+                || !chatGptOAuth.isRegisteredOwner(owner)) return null;
+        var models = chatGptOAuth.models(owner);
         String slug = trimToNull(get("chatgpt.oauth.main-model"));
-        if (slug == null) return null;
-        String route = com.example.lms.llm.ChatGptOAuthRegistration.route(slug);
-        return chatGptOAuth.available(route) ? route : null;
+        if (slug == null) slug = com.example.lms.llm.ChatGptOAuthRegistration.preferredSolModel(models);
+        return slug != null && models.contains(slug)
+                ? com.example.lms.llm.ChatGptOAuthRegistration.route(slug) : null;
     }
 
     private FallbackAwareChatModel.ResolvedFallback ownerOAuthFallback(LlmRouterBandit.Selected sel, CallArgs ca) {
@@ -881,7 +1074,8 @@ public class LlmRouterAspect {
     }
 
     private boolean roleCandidateAllowed(CallArgs ca,String key,LlmRouterProperties.ModelConfig cfg) {
-        if (bandit != null && bandit.isServerCoolingDown(key)) return false;
+        if (bandit != null && (bandit.isServerCoolingDown(key) || bandit.isAuthDemoted(key))) return false;
+        if (isRouteProviderCoolingDown(cfg)) return false;
         if(ca==null || ca.routingInvocation==null)return true;
         return cfg!=null && cfg.isEnabled() && ca.routingInvocation.matches("llmrouter."+key,cfg.getName(),
                 firstNonBlank(cfg.getProvider(),providerForBaseUrl(cfg.getBaseUrl())))
@@ -1038,6 +1232,9 @@ public class LlmRouterAspect {
             java.util.Map<String, LlmFailureClass> providerLastFailure) {
         if (gatewayProbeService == null || (cloudOnly && !apiFirstEnabled() && !gatewayProbeService.cloudFallbackEnabled())
                 || props == null || props.getModels() == null) return null;
+        boolean solApiOnly = ca != null && com.example.lms.llm.ChatGptOAuthRegistration
+                .route(com.example.lms.llm.ChatGptOAuthRegistration.DEFAULT_MAIN_MODEL).equals(ca.requestedModelId)
+                && com.example.lms.llm.RequestedModelSelection.oauthApiOnly(ca.requestedModelId);
         java.util.LinkedHashSet<String> ordered = new java.util.LinkedHashSet<>();
         if(ca!=null && ca.routingInvocation!=null){
             if(!ca.routingInvocation.extraAvailable())return null;
@@ -1064,12 +1261,16 @@ public class LlmRouterAspect {
             }
         }
         for (String key : ca!=null && ca.routingInvocation!=null ? ordered : ordered.stream()
-                .sorted(java.util.Comparator.comparingInt(k -> routeTier(props.getModels().get(k)))).toList()) {
+                .sorted(java.util.Comparator.comparingInt(k -> solApiOnly && CHAT_SOL_API_FALLBACK.equals(k)
+                        ? -1 : routeTier(props.getModels().get(k)))).toList()) {
             var cfg = props.getModels().get(key);
+            if (CHAT_SOL_API_FALLBACK.equals(key) && !solApiOnly
+                    || solApiOnly && cfg != null && "gpt-5.6-luna".equalsIgnoreCase(cfg.getName())) continue;
             String skipReason = !roleCandidateAllowed(ca,key,cfg) ? "role_or_cooldown"
                     : !automaticRouteAllowed(cfg) ? "policy_gate"
                     : usedRoutes.contains(key) ? "route_cycle"
                     : (bandit != null && bandit.isAuthDemoted(key)) ? "auth_demoted"
+                    : isRouteProviderCoolingDown(cfg) ? "provider_cooldown"
                     : usedEndpoints.contains(endpointModelIdentity(cfg)) ? "endpoint_dupe" : null;
             if (skipReason != null) { noteLegSkipped(key, cfg == null ? null
                     : com.example.lms.llm.gateway.ChatFallbackPolicy.normalizeProvider(
@@ -1174,8 +1375,9 @@ public class LlmRouterAspect {
         if (model instanceof RecordingChatModel) {
             return model;
         }
-        RecordingChatModel recording = new RecordingChatModel(model, bandit, key, gatewayFailureClassifier);
-        var config = props.getModels() == null ? null : props.getModels().get(key);
+        var config = props == null || props.getModels() == null ? null : props.getModels().get(key);
+        RecordingChatModel recording = new RecordingChatModel(
+                model, bandit, key, gatewayFailureClassifier, modelRuntimeHealthTracker, config);
         if (apiFailureRecorder != null && config != null) {
             String provider = firstNonBlank(config.getProvider(), providerForBaseUrl(config.getBaseUrl()));
             recording.incidentReporter = (success, failureClass) -> {
@@ -1531,13 +1733,44 @@ public class LlmRouterAspect {
                 : "local_openai_compatible";
         Object[] beanArgs = pjp.getArgs();
         String configuredModel = stringArg(beanArgs, 2);
-        return modelRuntimeHealthTracker.decorateRequestAttempt(
-                model,
+        ChatModel guardedModel = AUX_SPRING_BEAN_METHODS.contains(beanMethod)
+                ? new AuxBeanCooldownGuardChatModel(
+                        model,
+                        modelRuntimeHealthTracker,
+                        gatewayFailureClassifier == null
+                                ? new LlmGatewayFailureClassifier()
+                                : gatewayFailureClassifier,
+                        beanMethod,
+                        beanProvider,
+                        configuredModel)
+                : model;
+        ChatModel observedModel = modelRuntimeHealthTracker.decorateRequestAttempt(
+                guardedModel,
                 "primary",
                 modelRuntimeHealthTracker.redactedRequestAttemptRoute(
                         "spring_bean", configuredModel, null, beanProtocol),
                 springBeanOptionEnvelope(
                         beanMethod, beanProvider, configuredModel, beanProtocol, beanArgs));
+        Object timeout = arg(beanArgs, "judgeChatModel".equals(beanMethod) ? 3 : 4);
+        long timeoutMs = timeout instanceof Number seconds ? Math.max(1L, seconds.longValue()) * 1_000L : 8_000L;
+        return new ChatModel() {
+            @Override
+            public ChatResponse doChat(ChatRequest request) {
+                if (com.example.lms.service.chat.ChatRunExecutionContext.requiresChatOAuth())
+                    return requiredChatOAuth(null, timeoutMs).chat(request);
+                return observedModel.chat(request);
+            }
+
+            @Override
+            public dev.langchain4j.model.chat.request.ChatRequestParameters defaultRequestParameters() {
+                return observedModel.defaultRequestParameters();
+            }
+
+            @Override
+            public java.util.Set<dev.langchain4j.model.chat.Capability> supportedCapabilities() {
+                return observedModel.supportedCapabilities();
+            }
+        };
     }
 
     private static Map<String, Object> springBeanOptionEnvelope(
@@ -1635,21 +1868,24 @@ public class LlmRouterAspect {
             ca = withoutLibraryRetries(ca);
         }
 
-        // Model-guard: prevent Responses-only models from hitting /v1/chat/completions.
-        if (modelGuardProps != null && modelGuardProps.isEnabled()
+        // Use the Responses API for the exact Sol fallback and keep the existing model guard for other routes.
+        boolean solResponses = CHAT_SOL_API_FALLBACK.equals(key)
+                && com.example.lms.llm.OpenAiSamplingContract.isOfficialEndpoint(baseUrl);
+        if (solResponses || (modelGuardProps != null && modelGuardProps.isEnabled()
                 && ModelGuardSupport.isResponsesOnlyModel(modelName, modelGuardProps.getResponsesOnlyPrefixes())
-                && (!modelGuardProps.isOpenAiBaseOnly() || ModelGuardSupport.looksLikeOpenAiBaseUrl(baseUrl))) {
+                && (!modelGuardProps.isOpenAiBaseOnly() || ModelGuardSupport.looksLikeOpenAiBaseUrl(baseUrl)))) {
+            var endpointMode = solResponses ? NovaModelGuardProperties.Mode.ROUTE_RESPONSES : modelGuardProps.getMode();
 
             try {
                 String canonicalModel = ModelGuardSupport.canonicalModelName(modelName);
                 TraceStore.put("llm.modelGuard.requestedModelHash", SafeRedactor.hashValue(canonicalModel));
                 TraceStore.put("llm.modelGuard.requestedModelLength", canonicalModel == null ? 0 : canonicalModel.length());
-                TraceStore.put("llm.modelGuard.mode", modelGuardProps.getMode().name());
+                TraceStore.put("llm.modelGuard.mode", endpointMode.name());
             } catch (Exception ignore) {
                 traceSuppressed("modelGuard.requestedModel", ignore);
             }
 
-            switch (modelGuardProps.getMode()) {
+            switch (endpointMode) {
                 case FAIL_FAST:
                     return expectedFailure(
                             modelName,
@@ -2198,8 +2434,8 @@ public class LlmRouterAspect {
     private String resolveApiKeyForBaseUrl(String baseUrl, String registeredProvider) {
         String provider = StringUtils.hasText(registeredProvider)
                 ? registeredProvider.toLowerCase(Locale.ROOT) : providerForBaseUrl(baseUrl);
-        if ("groq".equals(provider)) {
-            return requireProviderKey(provider, resolveGroqApiKey(), "missing GROQ_API_KEY", baseUrl);
+        if (com.example.lms.llm.OpenAiCompatBaseUrl.isRetiredGroq(null, provider, baseUrl)) {
+            return failUnsupportedProvider("groq", "provider_retired", baseUrl);
         }
         if ("mistral".equals(provider)) {
             return requireProviderKey(provider, resolveMistralApiKey(), "missing MISTRAL_API_KEY", baseUrl);
@@ -2221,14 +2457,6 @@ public class LlmRouterAspect {
         }
         // Otherwise, use local/generic API key.
         return resolveLocalApiKey();
-    }
-
-    private String resolveGroqApiKey() {
-        KeyResolver kr = keyResolverProvider.getIfAvailable();
-        if (kr == null) {
-            return firstNonBlank(get("llm.groq.api-key"), get("GROQ_API_KEY"), System.getenv("GROQ_API_KEY"));
-        }
-        return kr.resolveGroqApiKeyStrict();
     }
 
     private String resolveMistralApiKey() {
@@ -2610,18 +2838,40 @@ public class LlmRouterAspect {
         private final LlmRouterBandit bandit;
         private final String key;
         private final LlmGatewayFailureClassifier failureClassifier;
+        private final ModelRuntimeHealthTracker healthTracker;
+        private final LlmRouterProperties.ModelConfig routeConfig;
 
         RecordingChatModel(
                 ChatModel delegate,
                 LlmRouterBandit bandit,
                 String key,
                 LlmGatewayFailureClassifier failureClassifier) {
+            this(delegate, bandit, key, failureClassifier, null, null);
+        }
+
+        RecordingChatModel(
+                ChatModel delegate,
+                LlmRouterBandit bandit,
+                String key,
+                LlmGatewayFailureClassifier failureClassifier,
+                ModelRuntimeHealthTracker healthTracker,
+                LlmRouterProperties.ModelConfig routeConfig) {
             this.delegate = delegate;
             this.bandit = bandit;
             this.key = key;
             this.failureClassifier = failureClassifier == null
                     ? new LlmGatewayFailureClassifier()
                     : failureClassifier;
+            this.healthTracker = healthTracker;
+            this.routeConfig = routeConfig;
+        }
+
+        void setOnFailure(Consumer<LlmFailureClass> onFailure) {
+            this.onFailure = onFailure == null ? ignored -> { } : onFailure;
+        }
+
+        void setIncidentReporter(java.util.function.BiConsumer<Boolean, LlmFailureClass> incidentReporter) {
+            this.incidentReporter = incidentReporter == null ? (s, f) -> { } : incidentReporter;
         }
 
         @Override
@@ -2630,13 +2880,31 @@ public class LlmRouterAspect {
         }
 
         private ChatResponse doChat(List<ChatMessage> messages, ChatRequest request) {
+            if (bandit != null && bandit.isAuthDemoted(key)) {
+                throw new IllegalStateException("api_route_auth_demoted",
+                        new com.example.lms.llm.ModelSelectionException("provider_unauthorized"));
+            }
+            Optional<ModelRuntimeHealthTracker.CooldownSnapshot> providerCooldown =
+                    activeRouteProviderCooldown(healthTracker, routeConfig);
+            if (providerCooldown.isPresent()) {
+                ModelRuntimeHealthTracker.CooldownSnapshot cd = providerCooldown.get();
+                if (cd.failureClass() == LlmFailureClass.AUTH_MISSING) {
+                    throw new IllegalStateException("api_route_auth_demoted",
+                            new com.example.lms.llm.ModelSelectionException("provider_unauthorized"));
+                }
+                throw new LlmGatewayException("Route is waiting for Retry-After",
+                        cd.failureClass(), "retry_after_cooldown",
+                        Math.max(1_000L, cd.remainingMs(System.currentTimeMillis())));
+            }
             if (bandit != null && bandit.isServerCoolingDown(key)) {
-                throw new LlmGatewayException("Route is waiting for Retry-After", LlmFailureClass.RATE_LIMIT_COOLDOWN, "retry_after_cooldown");
+                throw new LlmGatewayException("Route is waiting for Retry-After",
+                        LlmFailureClass.RATE_LIMIT_COOLDOWN, "retry_after_cooldown",
+                        DEFAULT_ROUTE_RATE_LIMIT_COOLDOWN_MS);
             }
             long started = System.nanoTime();
             try {
                 ChatResponse response = invokeDelegate(delegate, messages, request);
-                boolean success = responseHasText(response) && !(delegate instanceof ExpectedFailureChatModel);
+                boolean success = responseHasOutput(response) && !(delegate instanceof ExpectedFailureChatModel);
                 record(success, success ? LlmFailureClass.NONE : LlmFailureClass.UNKNOWN, started);
                 return response;
             } catch (com.example.lms.llm.gateway.LlmResponseTerminalException terminal) {
@@ -2671,16 +2939,32 @@ public class LlmRouterAspect {
         private void record(boolean success, LlmFailureClass failureClass, long startedNanos, Throwable failure) {
             long latencyMs = Math.max(0L, (System.nanoTime() - startedNanos) / 1_000_000L);
             LlmFailureClass safeFailureClass = failureClass == null ? LlmFailureClass.UNKNOWN : failureClass;
-            if (!success) onFailure.accept(safeFailureClass);
-            try { incidentReporter.accept(success, safeFailureClass); }
-            catch (RuntimeException ignored) { traceSuppressed("incident.record", ignored); }
+            boolean cancelledNeutral = !success && safeFailureClass == LlmFailureClass.CANCELLED_NEUTRAL;
+            if (!success && !cancelledNeutral) onFailure.accept(safeFailureClass);
+            if (!cancelledNeutral) {
+                try { incidentReporter.accept(success, safeFailureClass); }
+                catch (RuntimeException ignored) { traceSuppressed("incident.record", ignored); }
+            }
+            String cloudProvider = normalizedCloudProvider(routeConfig);
+            long retryAfterMs = 0L;
+            if (!success && safeFailureClass == LlmFailureClass.RATE_LIMIT_COOLDOWN) {
+                retryAfterMs = resolveRateLimitCooldownMs(failure, cloudProvider != null);
+            }
             if (bandit != null) {
-                long retryAfterMs = 0L;
-                if (!success && safeFailureClass == LlmFailureClass.RATE_LIMIT_COOLDOWN && failure != null) {
-                    try { retryAfterMs = com.example.lms.llm.gateway.ChatFallbackPolicy.retryAfterDelayMs(failure, Long.MAX_VALUE); }
-                    catch (RuntimeException ignored) { traceSuppressed("retryAfter.record", ignored); }
-                }
                 bandit.recordOutcome(key, success, latencyMs, safeFailureClass, retryAfterMs);
+            }
+            if (healthTracker != null && cloudProvider != null && routeConfig != null) {
+                if (success) {
+                    healthTracker.clearProviderCooldown(cloudProvider, routeConfig.getName());
+                } else if (safeFailureClass == LlmFailureClass.RATE_LIMIT_COOLDOWN) {
+                    healthTracker.recordProviderCooldown(
+                            cloudProvider, routeConfig.getName(), safeFailureClass,
+                            rateLimitReasonCode(failure), retryAfterMs);
+                } else if (safeFailureClass == LlmFailureClass.AUTH_MISSING) {
+                    healthTracker.recordProviderCooldown(
+                            cloudProvider, "*", LlmFailureClass.AUTH_MISSING,
+                            "auth_missing", DEFAULT_AUTH_COOLDOWN_MS);
+                }
             }
             try {
                 TraceStore.put("llmrouter.bandit.rewardRecorded", true);
@@ -2696,6 +2980,68 @@ public class LlmRouterAspect {
             }
         }
 
+        private static long resolveRateLimitCooldownMs(Throwable failure, boolean cloudRoute) {
+            long explicitGatewayMs = explicitGatewayRetryAfterMs(failure);
+            if (explicitGatewayMs >= 0L) {
+                return cloudRoute ? Math.max(5_000L, explicitGatewayMs) : explicitGatewayMs;
+            }
+            if (failure != null) {
+                try {
+                    long parsed = com.example.lms.llm.gateway.ChatFallbackPolicy.retryAfterDelayMs(
+                            failure, Long.MAX_VALUE);
+                    if (cloudRoute) {
+                        return Math.max(DEFAULT_ROUTE_RATE_LIMIT_COOLDOWN_MS, parsed);
+                    }
+                    return parsed;
+                } catch (RuntimeException ignored) {
+                    traceSuppressed("retryAfter.record", ignored);
+                }
+            }
+            return cloudRoute ? DEFAULT_ROUTE_RATE_LIMIT_COOLDOWN_MS : 0L;
+        }
+
+        private static long explicitGatewayRetryAfterMs(Throwable failure) {
+            Throwable current = failure;
+            int depth = 0;
+            while (current != null && depth++ < 20) {
+                if (current instanceof LlmGatewayException gateway && gateway.retryAfterMs() >= 0L) {
+                    return gateway.retryAfterMs();
+                }
+                Throwable next = current.getCause();
+                if (next == current) {
+                    break;
+                }
+                current = next;
+            }
+            return -1L;
+        }
+
+        private static String rateLimitReasonCode(Throwable failure) {
+            Throwable current = failure;
+            int depth = 0;
+            while (current != null && depth++ < 20) {
+                if (current instanceof LlmGatewayException gateway && StringUtils.hasText(gateway.reasonCode())) {
+                    return gateway.reasonCode();
+                }
+                Throwable next = current.getCause();
+                if (next == current) {
+                    break;
+                }
+                current = next;
+            }
+            return "rate_limit_cooldown";
+        }
+
+        private static boolean responseHasOutput(ChatResponse response) {
+            return responseHasText(response) || responseHasToolCalls(response);
+        }
+
+        private static boolean responseHasToolCalls(ChatResponse response) {
+            return response != null
+                    && response.aiMessage() != null
+                    && response.aiMessage().hasToolExecutionRequests();
+        }
+
         private static boolean responseHasText(ChatResponse response) {
             return StringUtils.hasText(responseText(response));
         }
@@ -2706,6 +3052,83 @@ public class LlmRouterAspect {
                     : response.aiMessage().text();
         }
 
+    }
+
+    static final class AuxBeanCooldownGuardChatModel implements com.example.lms.llm.NamedChatModel {
+        private final ChatModel delegate;
+        private final ModelRuntimeHealthTracker healthTracker;
+        private final LlmGatewayFailureClassifier failureClassifier;
+        private final String beanName;
+        private final String provider;
+        private final String configuredModel;
+
+        AuxBeanCooldownGuardChatModel(
+                ChatModel delegate,
+                ModelRuntimeHealthTracker healthTracker,
+                LlmGatewayFailureClassifier failureClassifier,
+                String beanName,
+                String provider,
+                String configuredModel) {
+            this.delegate = delegate;
+            this.healthTracker = healthTracker;
+            this.failureClassifier = failureClassifier == null
+                    ? new LlmGatewayFailureClassifier()
+                    : failureClassifier;
+            this.beanName = beanName;
+            this.provider = provider;
+            this.configuredModel = configuredModel;
+        }
+
+        @Override
+        public String resolvedModelName() {
+            String resolved = com.example.lms.llm.NamedChatModel.resolve(delegate);
+            return StringUtils.hasText(resolved) ? resolved : configuredModel;
+        }
+
+        @Override
+        public ChatResponse doChat(ChatRequest request) {
+            if (healthTracker != null) {
+                Optional<ModelRuntimeHealthTracker.CooldownSnapshot> cooldown =
+                        healthTracker.activeAuxBeanCooldown(beanName, provider, configuredModel);
+                if (cooldown.isPresent()) {
+                    ModelRuntimeHealthTracker.CooldownSnapshot cd = cooldown.get();
+                    long remainingMs = Math.max(1_000L, cd.remainingMs(System.currentTimeMillis()));
+                    try {
+                        TraceStore.put("llm.auxBean.cooldownSkipped", true);
+                        TraceStore.put("llm.auxBean.cooldownReason",
+                                SafeRedactor.traceLabelOrFallback(cd.reason(), "cooldown"));
+                    } catch (RuntimeException ignored) {
+                        traceSuppressed("auxBean.cooldownTrace", ignored);
+                    }
+                    throw new LlmGatewayException("Aux model in cooldown",
+                            cd.failureClass(), "local_aux_cooldown", remainingMs);
+                }
+            }
+            try {
+                List<ChatMessage> messages = request == null ? List.of() : request.messages();
+                ChatResponse response = invokeDelegate(delegate, messages, request);
+                if (healthTracker != null
+                        && response != null
+                        && response.aiMessage() != null
+                        && (StringUtils.hasText(response.aiMessage().text())
+                                || response.aiMessage().hasToolExecutionRequests())) {
+                    healthTracker.recordAuxBeanOutcome(
+                            beanName, provider, configuredModel, true, LlmFailureClass.NONE);
+                }
+                return response;
+            } catch (RuntimeException failure) {
+                if (LlmGatewayFailureClassifier.isCancellation(failure)) {
+                    throw failure;
+                }
+                if (healthTracker != null) {
+                    LlmFailureClass fc = failure instanceof LlmGatewayException gatewayFailure
+                            ? gatewayFailure.failureClass()
+                            : failureClassifier.classify(failure);
+                    healthTracker.recordAuxBeanOutcome(beanName, provider, configuredModel, false, fc);
+                }
+                throw failure;
+            }
+        }
     }
 
     static final class ResponseModelVerifyingChatModel implements ChatModel {
