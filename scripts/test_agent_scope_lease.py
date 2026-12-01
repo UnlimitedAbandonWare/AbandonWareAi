@@ -97,8 +97,9 @@ class AgentScopeLeaseTests(unittest.TestCase):
         # live git.exe is otherwise a writer hazard for every root.
         stub = self.root / "session_stub.ps1"
         stub.write_text(
+            "param([switch]$Json)\n"
             "function Get-CimInstance { @() }\n"
-            f"& '{ROOT / '__patch_drop__' / 'source_edit_session.ps1'}' @args\n"
+            f"& '{ROOT / '__patch_drop__' / 'source_edit_session.ps1'}' @args -Json:$Json\n"
             "exit $LASTEXITCODE\n",
             encoding="utf-8")
         self.env = {**os.environ, "AWX_SCOPE_SESSION_PS1": str(stub)}
@@ -135,7 +136,7 @@ class AgentScopeLeaseTests(unittest.TestCase):
 
     def _run_ps(self, root, action, topic=None, owner=None, manifest=None,
                 fingerprint=None, ttl=None, task_id=None, want_json=False,
-                timeout=75, recovery_lock=None):
+                timeout=75, recovery_lock=None, acquisition_id=None, release_disposition=None):
         # In-proc twin of _scope.run_ps: identical session-file/env/argv
         # contract, but the action runs in a nested runspace inside one
         # per-test pwsh host instead of a fresh `pwsh -File` process.
@@ -156,6 +157,10 @@ class AgentScopeLeaseTests(unittest.TestCase):
             cmd += ["-LeaseFingerprint", str(fingerprint)]
         if recovery_lock:
             cmd += ["-RecoveryLockName", str(recovery_lock)]
+        if acquisition_id:
+            cmd += ["-GuardedAcquisitionId", str(acquisition_id)]
+        if release_disposition:
+            cmd += ["-ReleaseDisposition", release_disposition]
         if ttl:
             cmd += ["-TtlMinutes", str(int(ttl))]
         if task_id:
@@ -396,6 +401,38 @@ class AgentScopeLeaseTests(unittest.TestCase):
         _, after = self.call("check", "--path", "target.txt", expect=0)
         self.assertTrue(after["allowed"])
 
+    def test_claim_with_missing_acquisition_receipt_releases_its_native_lock(self):
+        actual_run = self._run_ps
+
+        def drop_receipt(root, action, *args, **kwargs):
+            completed = actual_run(root, action, *args, **kwargs)
+            if action == "begin" and completed.returncode == 0:
+                completed.stdout = ""
+            return completed
+
+        with mock.patch.object(self, "_run_ps", side_effect=drop_receipt):
+            self.call("claim", "--agent", "devin", "--topic", "lost-receipt", "--path", "target.txt", expect=6)
+        self.assertFalse((self.root / "__patch_drop__/source-edit-locks/lost-receipt.lock").exists())
+
+    def test_claim_with_failed_claim_save_releases_its_native_lock(self):
+        with mock.patch.object(_scope, "save_claim", side_effect=OSError("fixture save failure")):
+            self.call("claim", "--agent", "devin", "--topic", "lost-save", "--path", "target.txt", expect=6)
+        self.assertFalse((self.root / "__patch_drop__/source-edit-locks/lost-save.lock").exists())
+
+    def test_claim_with_abnormal_native_exit_releases_its_published_lock(self):
+        native = self._run_ps
+
+        def terminate_after_publication(root, action, **kwargs):
+            completed = native(root, action, **kwargs)
+            if action == "begin" and completed.returncode == 0:
+                completed.returncode = 9
+                completed.stdout = ""
+            return completed
+
+        with mock.patch.object(self, "_run_ps", side_effect=terminate_after_publication):
+            self.call("claim", "--agent", "devin", "--topic", "lost-child", "--path", "target.txt", expect=9)
+        self.assertFalse((self.root / "__patch_drop__/source-edit-locks/lost-child.lock").exists())
+
     def test_second_writer_claim_on_same_path_is_rejected(self):
         self.claim(agent="codex")
         proc, row = self.call("claim", "--agent", "devin", "--path", "target.txt")
@@ -453,6 +490,69 @@ class AgentScopeLeaseTests(unittest.TestCase):
         mine = next(c for c in who["claims"] if c["taskId"] == claimed["taskId"])
         self.assertEqual(mine["leaseLifecycle"], "live")
         self.call("done", "--task", claimed["taskId"], expect=0)
+
+    def test_who_compact_folds_stale_leases_and_released_claims(self):
+        # 기본 who는 compact: stale lease/released claim은 row 대신 개수로 접힌다.
+        for i in range(30):
+            self.foreign_lease(f"stale-{i:02d}", [f"stale/{i}.txt"])
+        claimed = self.claim()
+        _, who = self.call("who", expect=0)
+        self.assertEqual(who["view"], "compact")
+        self.assertEqual(who["leaseLifecycleCounts"]["stale"], 30)
+        self.assertEqual(who["leaseLifecycleCounts"]["live"], 1)
+        self.assertEqual([l["topic"] for l in who["leases"]], [claimed["topic"]])
+        self.assertEqual(who["leasesOmitted"], 30)
+        self.assertEqual(who["claimCounts"], {"open": 1, "released": 0, "total": 1})
+        self.assertEqual(who["claimsOmitted"], 0)
+        self.call("done", "--task", claimed["taskId"], expect=0)
+        _, who = self.call("who", expect=0)
+        self.assertEqual(who["claims"], [])
+        self.assertEqual(who["claimsOmitted"], 1)
+        self.assertEqual(who["claimCounts"], {"open": 0, "released": 1, "total": 1})
+        self.assertEqual(who["leasesOmitted"], 30)
+
+    def test_who_all_emits_every_row(self):
+        for i in range(30):
+            self.foreign_lease(f"stale-{i:02d}", [f"stale/{i}.txt"])
+        claimed = self.claim()
+        _, who = self.call("who", "--all", expect=0)
+        self.assertEqual(who["view"], "all")
+        self.assertEqual(len(who["leases"]), 31)
+        self.assertEqual(who["leasesOmitted"], 0)
+        self.assertEqual(sum(1 for l in who["leases"]
+                             if l["lifecycle"] == "stale"), 30)
+        self.call("done", "--task", claimed["taskId"], expect=0)
+
+    def test_who_limit_caps_compact_rows(self):
+        for i in range(5):
+            self.foreign_lease(f"fresh-{i}", [f"fresh/{i}.txt"], expired=False)
+        for i in range(30):
+            self.foreign_lease(f"stale-{i:02d}", [f"stale/{i}.txt"])
+        _, who = self.call("who", "--limit", "3", expect=0)
+        self.assertEqual(len(who["leases"]), 3)
+        self.assertTrue(all(l["lifecycle"] != "stale" for l in who["leases"]))
+        self.assertEqual(who["leasesOmitted"], 32)
+        self.assertEqual(who["limit"], 3)
+        _, who = self.call("who", "--limit", "0", expect=0)
+        self.assertEqual(who["leases"], [])
+        self.assertEqual(who["leaseLifecycleCounts"]["stale"], 30)
+
+    def test_usage_error_prints_examples_and_keeps_stdout_clean(self):
+        proc = self._invoke_tool(
+            lambda: _scope.main(["--root", str(self.root), "verify"]), self.env)
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("error: the following arguments are required", proc.stderr)
+        self.assertIn("examples:", proc.stderr)
+        self.assertIn("agent_scope_lease.py done --task", proc.stderr)
+        self.assertLess(len(proc.stderr.splitlines()), 15)
+        proc = self._invoke_tool(
+            lambda: _scope.main(["--root", str(self.root), "who",
+                                 "--limit", "abc"]), self.env)
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("invalid int value", proc.stderr)
+        self.assertIn("examples:", proc.stderr)
 
     def test_claim_recovers_stale_lease_and_acquires(self):
         # A 세션이 end 없이 끝나 만료된 잔류 lease -> claim이 회수 후 begin 재시도.
@@ -753,7 +853,261 @@ class AgentScopeLeaseTests(unittest.TestCase):
         self.assertEqual(sorted(row["targets"]),
                          ["other.txt", "sub/dir", "target.txt"])
         skipped = {s["topic"]: s["reason"] for s in row["skipped"]}
-        self.assertEqual(skipped.get("stale-targets"), "owner-state-unverifiable")
+        # cv20-08: expired pid=0 leases within the 24h conservative floor hold here
+        self.assertEqual(skipped.get("stale-targets"),
+                         "unbound-within-conservative-grace")
+
+    def test_run_ps_hides_console_window_and_devnull_stdin(self):
+        # W14: every helper child (pwsh/python) must not pop a console window
+        # and must not inherit the caller's stdin on Windows.
+        captured = {}
+
+        def spy(cmd, **kwargs):
+            captured.update(kwargs)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(_scope.subprocess, "run", side_effect=spy):
+            _scope.run_ps(self.root, "status", want_json=True)
+        if os.name == "nt":
+            self.assertEqual(captured.get("creationflags"),
+                             _scope.subprocess.CREATE_NO_WINDOW)
+            self.assertEqual(captured.get("stdin"), _scope.subprocess.DEVNULL)
+        else:
+            self.assertNotIn("creationflags", captured)
+
+    def test_run_journal_also_hides_console_window(self):
+        captured = {}
+
+        def spy(cmd, **kwargs):
+            captured.update(kwargs)
+            return SimpleNamespace(returncode=0, stdout="{}", stderr="")
+
+        with mock.patch.object(_scope.subprocess, "run", side_effect=spy):
+            _scope.run_journal(self.root, "list")
+        if os.name == "nt":
+            self.assertEqual(captured.get("creationflags"),
+                             _scope.subprocess.CREATE_NO_WINDOW)
+            self.assertEqual(captured.get("stdin"), _scope.subprocess.DEVNULL)
+
+    def _counting_summary_rows(self):
+        calls = []
+        real = _scope._summary_rows
+
+        def counting(root):
+            calls.append(1)
+            return real(root)
+
+        return calls, counting
+
+    def test_who_serves_second_call_from_snapshot(self):
+        # W14: unchanged lockDir fingerprint -> second who reuses the snapshot
+        # (no _summary_rows rescan) and emits identical rows.
+        self.foreign_lease("snap-stale", ["stale/x.txt"])
+        _, first = self.call("who", "--all", expect=0)
+        calls, counting = self._counting_summary_rows()
+        with mock.patch.object(_scope, "_summary_rows", side_effect=counting):
+            _, second = self.call("who", "--all", expect=0)
+        self.assertEqual(calls, [])
+        self.assertEqual(first, second)
+
+    def test_snapshot_invalidates_when_lockdir_changes(self):
+        self.call("who", expect=0)  # writes the empty snapshot
+        self.foreign_lease("snap-new", ["fresh/y.txt"])
+        calls, counting = self._counting_summary_rows()
+        with mock.patch.object(_scope, "_summary_rows", side_effect=counting):
+            _, who = self.call("who", "--all", expect=0)
+        self.assertTrue(calls)  # new lock dir -> fingerprint mismatch -> rescan
+        self.assertIn("snap-new", [l["topic"] for l in who["leases"]])
+
+    def test_who_no_cache_bypasses_snapshot(self):
+        self.call("who", expect=0)
+        calls, counting = self._counting_summary_rows()
+        with mock.patch.object(_scope, "_summary_rows", side_effect=counting):
+            self.call("who", "--no-cache", expect=0)
+        self.assertTrue(calls)
+
+    def test_check_conflict_verdict_served_from_snapshot(self):
+        self.foreign_lease("live-block", ["target.txt"], expired=False)
+        self.call("who", expect=0)  # warms the snapshot with the live lease
+        calls, counting = self._counting_summary_rows()
+        with mock.patch.object(_scope, "_summary_rows", side_effect=counting):
+            proc, row = self.call("check", "--path", "target.txt")
+        self.assertEqual(proc.returncode, 7)
+        self.assertFalse(row["allowed"])
+        self.assertEqual(calls, [])
+
+    def test_snapshot_refresh_recomputes_time_varying_fields(self):
+        llt = _scope._lease_lifetime_mod()
+        if llt is None:
+            self.skipTest("lease_lifetime module required")
+        now = datetime.now(timezone.utc)
+        past = (now - timedelta(minutes=5)).isoformat()
+        future = (now + timedelta(minutes=5)).isoformat()
+        rows = _scope._snapshot_refresh_rows(
+            [{"topic": "t", "status": "active", "expiresAtUtc": past}],
+            None, now, llt)
+        self.assertEqual(rows[0]["status"], "expired")
+        rows = _scope._snapshot_refresh_rows(
+            [{"topic": "t", "status": "expired", "expiresAtUtc": future}],
+            None, now, llt)
+        self.assertEqual(rows[0]["status"], "active")
+
+    def test_snapshot_refresh_reprobes_alive_owner(self):
+        if os.name != "nt":
+            self.skipTest("process probe is Windows-only")
+        llt = _scope._lease_lifetime_mod()
+        if llt is None:
+            self.skipTest("lease_lifetime module required")
+        now = datetime.now(timezone.utc)
+        # live pid + fake 2000 start ticks -> same verdict _owner_lifetime_fields
+        # would give on a fresh scan (owner-pid-reused).
+        rows = _scope._snapshot_refresh_rows(
+            [{"topic": "t", "status": "active",
+              "expiresAtUtc": (now + timedelta(hours=1)).isoformat(),
+              "ownerState": "alive", "recoveryReason": "owner-alive",
+              "ownerProcessId": os.getpid(),
+              "ownerProcessStartedAtUtc": "2000-01-01T00:00:00+00:00"}],
+            None, now, llt)
+        self.assertEqual(rows[0]["ownerState"], "dead")
+        self.assertEqual(rows[0]["recoveryReason"], "owner-pid-reused")
+        # provably absent pid -> owner-process-exited.
+        rows = _scope._snapshot_refresh_rows(
+            [{"topic": "t", "status": "active",
+              "expiresAtUtc": (now + timedelta(hours=1)).isoformat(),
+              "ownerState": "alive", "recoveryReason": "owner-alive",
+              "ownerProcessId": 2147483647,
+              "ownerProcessStartedAtUtc": "2000-01-01T00:00:00+00:00"}],
+            None, now, llt)
+        self.assertEqual(rows[0]["ownerState"], "dead")
+        self.assertEqual(rows[0]["recoveryReason"], "owner-process-exited")
+
+    def test_trace_jsonl_records_call_and_keeps_stdout_json(self):
+        self.call("who", expect=0)
+        trace_path = self.root / "var" / "agent-leases" / "trace.jsonl"
+        self.assertTrue(trace_path.is_file())
+        rows = [json.loads(line) for line in
+                trace_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()]
+        calls = [r for r in rows
+                 if r.get("event") == "call" and r.get("action") == "who"]
+        self.assertTrue(calls)
+        last = calls[-1]
+        self.assertEqual(last["exitCode"], 0)
+        self.assertIsInstance(last["durationMs"], int)
+        self.assertIn("ts", last)
+        # stdout stayed pure JSON: self.call already json-parsed it.
+
+    def test_trace_records_nonzero_exit_and_error(self):
+        self.foreign_lease("trace-live", ["target.txt"], expired=False)
+        proc, _ = self.call("check", "--path", "target.txt")
+        self.assertEqual(proc.returncode, 7)
+        rows = [json.loads(line) for line in
+                (self.root / "var" / "agent-leases" / "trace.jsonl")
+                .read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertTrue(any(
+            r.get("event") == "call" and r.get("action") == "check"
+            and r.get("exitCode") == 7 for r in rows), rows)
+        proc = self._invoke_tool(
+            lambda: _scope.main(["--root", str(self.root), "show",
+                                 "--task", "missing-task"]), self.env)
+        self.assertEqual(proc.returncode, 6)
+        rows = [json.loads(line) for line in
+                (self.root / "var" / "agent-leases" / "trace.jsonl")
+                .read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertTrue(any(
+            r.get("event") == "call" and r.get("action") == "show"
+            and r.get("exitCode") == 6 for r in rows), rows)
+
+
+class AgentScopeLeaseStartupTests(unittest.TestCase):
+    def test_native_transport_forwards_only_an_explicit_owner_pid(self):
+        with mock.patch.object(subprocess, "run") as native:
+            _scope.run_ps(ROOT, "begin", owner_process_id=12345)
+            argv = native.call_args.args[0]
+            self.assertEqual(argv[argv.index("-OwnerProcessId") + 1], "12345")
+            _scope.run_ps(ROOT, "begin")
+            self.assertNotIn("-OwnerProcessId", native.call_args.args[0])
+
+    def test_import_keeps_path_setup_lexical(self):
+        probe = (
+            "import importlib.util,json,pathlib,sys\n"
+            "def unexpected_path_io(*args, **kwargs):\n"
+            "    raise AssertionError('filesystem path lookup during import')\n"
+            "pathlib.Path.resolve = unexpected_path_io\n"
+            "pathlib.Path.stat = unexpected_path_io\n"
+            "pathlib.Path.lstat = unexpected_path_io\n"
+            "spec=importlib.util.spec_from_file_location('scope_probe',sys.argv[1])\n"
+            "module=importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(module)\n"
+            "print(json.dumps([str(module.DEFAULT_ROOT),str(module.SESSION_PS1),"
+            "str(module.JOURNAL_PY),str(module.AUTOFLOW_PY)]))"
+        )
+        proc = subprocess.run([sys.executable, "-B", "-c", probe, str(TOOL)],
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout),
+                         [str(ROOT), str(ROOT / "__patch_drop__" / "source_edit_session.ps1"),
+                          str(ROOT / "scripts" / "work_journal.py"),
+                          str(ROOT / "scripts" / "lease_conflict_autoflow.py")])
+
+    def test_import_defers_command_specific_modules(self):
+        probe = (
+            "import importlib.util,json,sys; "
+            "before=set(sys.modules); "
+            "spec=importlib.util.spec_from_file_location('scope_probe',sys.argv[1]); "
+            "module=importlib.util.module_from_spec(spec); "
+            "spec.loader.exec_module(module); "
+            "print(json.dumps(sorted((set(sys.modules)-before) & "
+            "{'argparse','hashlib','tempfile','datetime'})))"
+        )
+        proc = subprocess.run([sys.executable, "-B", "-c", probe, str(TOOL)],
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout), [])
+
+    def test_help_does_not_load_hashing_or_tempfile(self):
+        probe = (
+            "import importlib.util,sys; "
+            "spec=importlib.util.spec_from_file_location('scope_probe',sys.argv[1]); "
+            "module=importlib.util.module_from_spec(spec); "
+            "spec.loader.exec_module(module); "
+            "module.main(['--help'])"
+        )
+        proc = subprocess.run([sys.executable, "-B", "-X", "importtime", "-c",
+                               probe, str(TOOL)], capture_output=True,
+                              text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        imported = {line.rsplit("|", 1)[-1].strip()
+                    for line in proc.stderr.splitlines() if "|" in line}
+        self.assertTrue({"hashlib", "tempfile", "datetime"}.isdisjoint(imported), imported)
+
+    def test_read_commands_json_flag_preserves_output_and_exit(self):
+        journal = {"taskId": "sample", "status": "open", "events": []}
+        with tempfile.TemporaryDirectory(prefix="awx-scope-json-") as folder, \
+                contextlib.ExitStack() as stack:
+            for name, value in (("lease_summary", {}), ("iter_claims", []),
+                                ("iter_journals", []), ("task_claims", []),
+                                ("iter_task_docs", [journal]), ("advisories_for", [])):
+                stack.enter_context(mock.patch.object(_scope, name, return_value=value))
+            stack.enter_context(mock.patch.object(
+                subprocess, "run", side_effect=AssertionError("unexpected child")))
+            stack.enter_context(mock.patch.object(
+                Path, "write_text", side_effect=AssertionError("unexpected write")))
+            for command in (["who"], ["check", "--feature", "sample"],
+                            ["show", "--task", "sample"],
+                            ["check"], ["show", "--task", "missing"]):
+                results = []
+                for args in (command, ["--json", *command], [*command, "--json"]):
+                    stdout = io.StringIO()
+                    with contextlib.redirect_stdout(stdout):
+                        rc = _scope.main(["--root", folder, *args])
+                    payload = json.loads(stdout.getvalue())
+                    self.assertEqual(payload["schemaVersion"], _scope.SCHEMA)
+                    results.append((rc, payload))
+                self.assertEqual(results[0], results[1], command)
+                self.assertEqual(results[0], results[2], command)
+
 
 if __name__ == "__main__":
     unittest.main()

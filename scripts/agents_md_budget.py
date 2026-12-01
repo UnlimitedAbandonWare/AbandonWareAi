@@ -320,6 +320,47 @@ def check_file(path: Path) -> tuple[int, list[str]]:
     return (1 if failures else 0), failures
 
 
+MD_LINK = re.compile(r"\]\(([^)\s]+)")
+BACKTICK = re.compile(r"`([^`\n]+)`")
+PATH_TOKEN = re.compile(
+    r"(?:\.agents|\.windsurf|\.codex|\.devin|agent-prompts|app|backups|configs|data|docs|main|scratch|scripts|tools|var)/[^\s`'\"]+"
+)
+SKIP_LINK = re.compile(r"[<>*$%{}]")
+
+
+def dead_doc_links(path: Path) -> list[tuple[int, str]]:
+    """Repo-relative doc paths referenced by the file that no longer exist.
+
+    Warn-level evidence for check/report: markdown links and backticked
+    repo-relative paths (first-token stripped of trailing punctuation and
+    fragments). Templates (<...>), globs, env vars and URLs are skipped.
+    """
+    dead = []
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return dead
+    seen = set()
+    for i, line in enumerate(text.splitlines(), 1):
+        for m in MD_LINK.finditer(line):
+            t = m.group(1).split()[0]
+            if re.match(r"[a-z]+:", t) or t.startswith("#") or SKIP_LINK.search(t):
+                continue
+            t = t.split("#", 1)[0].rstrip(".,;:)/")
+            if t and (i, t) not in seen and not (path.parent / t).exists():
+                seen.add((i, t))
+                dead.append((i, t))
+        for m in BACKTICK.finditer(line):
+            for t in PATH_TOKEN.findall(m.group(1)):
+                t = t.rstrip(".,;:)")
+                if (i, t) in seen or SKIP_LINK.search(t):
+                    continue
+                seen.add((i, t))
+                if not (path.parent / t).exists():
+                    dead.append((i, t))
+    return dead
+
+
 def slugify(title: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", title.casefold()).strip("-")
 
@@ -609,6 +650,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "report":
         rep = build_report(path)
+        rep["deadLinks"] = [{"line": i, "target": t} for i, t in dead_doc_links(path)]
         if args.json:
             print(json.dumps(rep, ensure_ascii=False, indent=2))
         else:
@@ -624,15 +666,22 @@ def main(argv: list[str] | None = None) -> int:
             print("  top blocks:")
             for t in rep["topBlocks"]:
                 print(f"    {t['bytes']:>6}  {t['id']}  L{t['lines'][0]}-{t['lines'][1]}")
+            for d in rep["deadLinks"]:
+                print(f"  WARN LINK_DEAD {path.name}:{d['line']} {d['target']}")
         return 0
 
     if args.cmd == "check":
         code, failures = check_file(path)
+        dead = dead_doc_links(path)
         if args.json:
-            print(json.dumps({"ok": code == 0, "failures": failures}, ensure_ascii=False))
+            print(json.dumps({"ok": code == 0, "failures": failures,
+                              "deadLinks": [{"line": i, "target": t} for i, t in dead]},
+                             ensure_ascii=False))
         else:
             for f in failures:
                 print(f"FAIL {f}")
+            for i, t in dead:
+                print(f"WARN LINK_DEAD {path.name}:{i} {t}")
             if code == 0:
                 print(f"check ok: {path.name} within budgets")
         return code

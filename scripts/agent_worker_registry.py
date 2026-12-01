@@ -14,8 +14,8 @@ Store: <root>/data/agent-handoff/workers/registry.json (atomic rewrite;
 short .registry.lock OS-handle mutex, 5s bounded wait).
 
 Actions:
-  register  --id W --role R [--task T] [--agent A] [--ttl-sec N] [--note S]
-  heartbeat --id W
+  register  --id W --role R [--task T] [--agent A] [--ttl-sec N] [--pid N] [--note S]
+  heartbeat --id W [--pid N]
   instruct  --id W --text S          # orchestrator -> worker directive event
   report    --id W --text S          # worker -> orchestrator report event
   classify  --id W --state blocked|error --cause CODE [--note S]
@@ -24,23 +24,28 @@ Actions:
   close     --id W [--result done|aborted]
   sweep [--mark]                     # detect heartbeat-expired workers;
                                      # --mark classifies them blocked/no-response
+  sweep --sweep-dead-workers         # OS live-PID check on non-terminal workers
+      [--dry-run]                    # that recorded --pid; closes the gone ones
+                                     # as result=aborted cause=pid-gone
   status [--id W] / list             # JSON inventory with computed liveness
+  --json                             # indented JSON stdout (compact is default)
 
 Cause codes (required on blocked/error, recorded forever):
-  lease-conflict | no-response | context-overflow | tool-failure | unknown
+  lease-conflict | no-response | context-overflow | tool-failure | pid-gone | unknown
 
 Exit codes: 0 ok, 2 usage/io error, 3 not-found, 4 policy-refused.
 Raw prompt/report text is truncated to 200 chars; never store secrets.
 """
 from __future__ import annotations
 
-import argparse
-from datetime import datetime, timezone
-import json
 import os
 from pathlib import Path
 import sys
 import time
+
+# 시작 비용 절감: argparse/datetime/json은 쓰는 함수 안으로 지연 import.
+# (os/time/pathlib/re는 인터프리터 부팅 때 이미 sys.modules에 올라와 있어
+#  모듈 상단 유지가 공짜다 — 2026-11-10 pytk 계측 확인)
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -51,19 +56,22 @@ except (AttributeError, OSError):
 SCHEMA = "awx.agent-worker-registry.v1"
 DEFAULT_TTL_SEC = 600
 MAX_RETRIES = 1
-NOTE_MAX = 200
-HISTORY_MAX = 50
+NOTE_MAX = 200  # truncate stored note/text so registry.json stays small and secret-free
+HISTORY_MAX = 50  # bound per-worker event history for the same reason
 CAUSES = ("lease-conflict", "no-response", "context-overflow",
-          "tool-failure", "unknown")
+          "tool-failure", "pid-gone", "unknown")
 TERMINAL = ("done", "aborted")
 ACTIVE_STATES = ("registered", "active")
 
 
 def utcnow() -> str:
+    """Return the current UTC time as ``YYYY-MM-DDTHH:MM:SS.mmmZ``."""
+    from datetime import datetime, timezone
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
 def registry_path(root: Path) -> Path:
+    """Return the registry.json location under ``root`` (does not create it)."""
     return root / "data" / "agent-handoff" / "workers" / "registry.json"
 
 
@@ -72,9 +80,15 @@ def _empty() -> dict:
 
 
 def load(root: Path) -> dict:
+    """Load the registry, or return an empty registry document on any read/parse failure.
+
+    Fail-soft by design: a missing or corrupt registry must not block worker
+    actions; the next ``save`` rewrites a clean document.
+    """
     path = registry_path(root)
     if not path.is_file():
         return _empty()
+    import json
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
@@ -85,6 +99,13 @@ def load(root: Path) -> dict:
 
 
 def save(root: Path, data: dict) -> None:
+    """Atomically rewrite registry.json under a short bounded-wait lock file.
+
+    Writes a sibling ``.tmp`` then ``os.replace``; raises
+    ``TimeoutError('registry-lock-timeout')`` after ~5s waiting on the lock.
+    Falls back to lock-free write on filesystems without ``O_EXCL``.
+    """
+    import json
     path = registry_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
     lock = path.with_suffix(".lock")
@@ -132,8 +153,14 @@ def _event(worker: dict, kind: str, **fields) -> None:
 
 
 def liveness(worker: dict, now: float | None = None) -> str:
+    """Classify a worker record as ``closed``/``fresh``/``stale``/``unknown``.
+
+    ``stale`` means the last heartbeat (or registration) is older than the
+    worker's ``heartbeatTtlSec``; unparseable timestamps yield ``unknown``.
+    """
     if worker.get("status") in TERMINAL or worker.get("status") == "closed":
         return "closed"
+    from datetime import datetime, timezone
     last = worker.get("lastHeartbeatAt") or worker.get("registeredAt")
     ttl = int(worker.get("heartbeatTtlSec") or DEFAULT_TTL_SEC)
     try:
@@ -148,14 +175,15 @@ def liveness(worker: dict, now: float | None = None) -> str:
 def _public(worker: dict, now: float | None = None) -> dict:
     out = {key: worker.get(key) for key in
            ("workerId", "role", "taskId", "agent", "status", "causeCode",
-            "retries", "registeredAt", "lastHeartbeatAt", "heartbeatTtlSec",
-            "closedAt", "result")}
+            "pid", "retries", "registeredAt", "lastHeartbeatAt",
+            "heartbeatTtlSec", "closedAt", "result")}
     out["liveness"] = liveness(worker, now)
     out["historyCount"] = len(worker.get("history") or [])
     return out
 
 
 def cmd_register(reg, args) -> dict:
+    """Register or refresh a worker's role/task/ttl; refuses closed workers."""
     worker = _worker(reg, args.id) or {
         "workerId": args.id, "retries": 0, "history": [],
     }
@@ -172,16 +200,21 @@ def cmd_register(reg, args) -> dict:
         "lastHeartbeatAt": utcnow(),
         "heartbeatTtlSec": int(args.ttl_sec or DEFAULT_TTL_SEC),
     })
+    if args.pid is not None:
+        worker["pid"] = int(args.pid)
     _event(worker, "register", role=_clip(args.role), note=_clip(args.note))
     reg["workers"][args.id] = worker
     return {"ok": True, "worker": _public(worker)}
 
 
 def cmd_heartbeat(reg, args) -> dict:
+    """Record a heartbeat; promotes a merely-registered worker to ``active``."""
     worker = _worker(reg, args.id)
     if not worker:
         return {"ok": False, "error": "worker-not-found", "workerId": args.id}
     worker["lastHeartbeatAt"] = utcnow()
+    if args.pid is not None:
+        worker["pid"] = int(args.pid)
     if worker.get("status") == "registered":
         worker["status"] = "active"
     _event(worker, "heartbeat")
@@ -199,6 +232,7 @@ def _cmd_note(reg, args, kind) -> dict:
 
 
 def cmd_classify(reg, args) -> dict:
+    """Set a blocked/error state with a mandatory cause code; returns the retry policy."""
     worker = _worker(reg, args.id)
     if not worker:
         return {"ok": False, "error": "worker-not-found", "workerId": args.id}
@@ -226,6 +260,12 @@ def _same_cause_streak(worker: dict) -> int:
 
 
 def retry_decision(worker: dict) -> dict:
+    """Apply the shared retry policy.
+
+    Returns ``retry`` only on a first blocked/error failure: retries are capped
+    at MAX_RETRIES and a same-cause classify streak of 2+ forces
+    ``abort-report`` so a stuck worker cannot loop forever.
+    """
     status = worker.get("status")
     if status not in ("blocked", "error"):
         return {"decision": "not-applicable", "reason": "not-blocked-or-error"}
@@ -241,6 +281,7 @@ def retry_decision(worker: dict) -> dict:
 
 
 def cmd_retry(reg, args) -> tuple[dict, int]:
+    """Apply a retry when policy allows it; returns ``(payload, exit_code)``."""
     worker = _worker(reg, args.id)
     if not worker:
         return {"ok": False, "error": "worker-not-found",
@@ -257,6 +298,7 @@ def cmd_retry(reg, args) -> tuple[dict, int]:
 
 
 def cmd_close(reg, args) -> dict:
+    """Close a worker with a terminal ``result`` (done/aborted)."""
     worker = _worker(reg, args.id)
     if not worker:
         return {"ok": False, "error": "worker-not-found", "workerId": args.id}
@@ -267,7 +309,75 @@ def cmd_close(reg, args) -> dict:
     return {"ok": True, "worker": _public(worker)}
 
 
+def pid_alive(pid) -> bool:
+    """Return True when the OS still reports ``pid`` as a live process.
+
+    Windows uses ``OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)``: a failed
+    open means dead only on ``ERROR_INVALID_PARAMETER`` (87); access-denied
+    means the process exists but is protected, so it counts as alive.
+    POSIX uses ``os.kill(pid, 0)`` (signal 0 never reaches the process there).
+    """
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER
+        try:
+            code = ctypes.c_ulong(0)
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return True
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def cmd_sweep_dead(reg, args) -> dict:
+    """Close non-terminal workers whose recorded OS pid is gone.
+
+    ``--dry-run`` reports without mutating; workers with no recorded ``pid``
+    are skipped (heartbeat staleness stays the plain ``sweep`` job).
+    """
+    dead = []
+    for wid, worker in reg["workers"].items():
+        if not isinstance(worker, dict):
+            continue
+        if worker.get("status") in TERMINAL or worker.get("status") == "closed":
+            continue
+        pid = worker.get("pid")
+        if pid is None or pid_alive(pid):
+            continue
+        entry = {"workerId": wid, "status": worker.get("status"),
+                 "pid": pid}
+        if not args.dry_run:
+            worker["status"] = "closed"
+            worker["result"] = "aborted"
+            worker["causeCode"] = "pid-gone"
+            worker["causeAt"] = utcnow()
+            worker["closedAt"] = utcnow()
+            _event(worker, "sweep-dead", pid=pid, cause="pid-gone")
+            entry["marked"] = "closed/aborted pid-gone"
+        dead.append(entry)
+    return {"ok": True, "deadWorkers": dead, "marked": not args.dry_run}
+
+
 def cmd_sweep(reg, args, now: float) -> dict:
+    """List heartbeat-expired workers; ``--mark`` also classifies them blocked/no-response."""
+    if getattr(args, "sweep_dead_workers", False):
+        return cmd_sweep_dead(reg, args)
     stale = []
     for wid, worker in reg["workers"].items():
         if not isinstance(worker, dict):
@@ -288,6 +398,11 @@ def cmd_sweep(reg, args, now: float) -> dict:
 
 
 def cmd_list(reg, args, now: float) -> dict:
+    """Return the status/list inventory with computed liveness.
+
+    With ``--id`` returns one worker's detail including full history and the
+    current retry-policy verdict; otherwise a count summary plus all workers.
+    """
     workers = [_public(w, now) for w in reg["workers"].values()
                if isinstance(w, dict)]
     workers.sort(key=lambda w: str(w.get("registeredAt") or ""))
@@ -307,8 +422,23 @@ def cmd_list(reg, args, now: float) -> dict:
             "workers": workers}
 
 
+def _emit(payload: dict, args) -> None:
+    """Print the JSON result; ``--json`` indents, default stays one line."""
+    import json
+    indent = 2 if getattr(args, "json_out", False) else None
+    print(json.dumps(payload, ensure_ascii=True, indent=indent))
+
+
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    """CLI entry point; validates required args then dispatches the action.
+
+    The registry is saved only after a mutating action that succeeded.
+    Exit codes: 0 ok, 2 usage/io error, 3 not-found, 4 policy-refused.
+    """
+    import argparse
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("action", choices=(
         "register", "heartbeat", "instruct", "report", "classify",
         "retry-decision", "retry", "close", "sweep", "status", "list"))
@@ -325,6 +455,12 @@ def main(argv=None) -> int:
     parser.add_argument("--result", default="done",
                         choices=("done", "aborted"))
     parser.add_argument("--mark", action="store_true")
+    parser.add_argument("--pid", type=int, default=None)
+    parser.add_argument("--sweep-dead-workers", dest="sweep_dead_workers",
+                        action="store_true")
+    parser.add_argument("--dry-run", dest="dry_run", action="store_true")
+    parser.add_argument("--json", dest="json_out", action="store_true",
+                        help="emit indented JSON (stdout is JSON either way)")
     args = parser.parse_args(argv)
 
     root = Path(args.root).resolve() if args.root else \
@@ -335,16 +471,16 @@ def main(argv=None) -> int:
     needs_id = ("heartbeat", "instruct", "report", "classify",
                 "retry-decision", "retry", "close")
     if args.action in needs_id and not args.id:
-        print(json.dumps({"ok": False, "error": "id-required"}))
+        _emit({"ok": False, "error": "id-required"}, args)
         return 2
     if args.action == "register" and (not args.id or not args.role):
-        print(json.dumps({"ok": False, "error": "id-and-role-required"}))
+        _emit({"ok": False, "error": "id-and-role-required"}, args)
         return 2
     if args.action == "classify" and (not args.state or not args.cause):
         # cause code is mandatory: directive P1 requires 100% recorded causes
-        print(json.dumps({"ok": False,
-                          "error": "state-and-cause-required",
-                          "causes": list(CAUSES)}))
+        _emit({"ok": False,
+               "error": "state-and-cause-required",
+               "causes": list(CAUSES)}, args)
         return 2
 
     exit_code = 0
@@ -359,8 +495,8 @@ def main(argv=None) -> int:
     elif args.action == "retry-decision":
         worker = _worker(reg, args.id)
         if not worker:
-            print(json.dumps({"ok": False, "error": "worker-not-found",
-                              "workerId": args.id}))
+            _emit({"ok": False, "error": "worker-not-found",
+                   "workerId": args.id}, args)
             return 3
         result = {"ok": True, "policy": retry_decision(worker)}
     elif args.action == "retry":
@@ -379,7 +515,8 @@ def main(argv=None) -> int:
         except (OSError, TimeoutError) as error:
             result = {"ok": False, "error": str(error)}
             exit_code = 2
-    elif args.action == "sweep" and args.mark and result.get("ok"):
+    elif args.action == "sweep" and result.get("ok") and (
+            args.mark or (args.sweep_dead_workers and not args.dry_run)):
         try:
             save(root, reg)
         except (OSError, TimeoutError) as error:
@@ -388,7 +525,7 @@ def main(argv=None) -> int:
     if not result.get("ok") and exit_code == 0:
         exit_code = 3 if "not-found" in str(result.get("error")) else 2
     result["schemaVersion"] = SCHEMA
-    print(json.dumps(result, ensure_ascii=True))
+    _emit(result, args)
     return exit_code
 
 

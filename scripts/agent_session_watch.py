@@ -93,7 +93,7 @@ try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 except (AttributeError, OSError):
-    pass
+    pass  # nmb1110: best-effort — reconfigure missing on some redirected std
 
 ROOT = Path(__file__).resolve().parents[1]
 USER_HOME = Path(os.environ.get("USERPROFILE") or str(Path.home()))
@@ -177,6 +177,16 @@ def norm_path(p: str) -> str:
     return p
 
 
+def _nmb_log(func: str, exc: BaseException) -> None:
+    """nmb1110: a swallowed failure path still gets one stderr line.
+    No env values, no tokens; exception text truncated to 80 chars."""
+    try:
+        print("[NMB] %s: %s: %s" % (func, type(exc).__name__,
+                                    str(exc)[:80]), file=sys.stderr)
+    except Exception:
+        pass  # nmb1110: stderr itself broken — nowhere left to report
+
+
 def is_codex_rollout(path: Path) -> bool:
     return path.name.startswith("rollout-") and path.suffix.lower() == ".jsonl"
 
@@ -229,13 +239,24 @@ def count_devin_locks(home: Path) -> int:
         for path in directory.iterdir():
             if path.is_file() and path.suffix.lower() == ".lock":
                 count += 1
-    except OSError:
+    except OSError as e:
+        # nmb1110: -1 = enumeration failed; the finding layer must report it
+        _nmb_log("count_devin_locks", e)
         return -1
     return count
 
 
 def devin_lock_pileup_finding(count: int):
     """P15. Brief text said P14; live P14 is child-stale-no-evidence."""
+    if count is not None and count < 0:
+        # nmb1110: negative count = lock dir unreadable, not "no pileup"
+        return {
+            "pattern": "P15",
+            "name": "devin-lock-pileup",
+            "severity": "warn",
+            "summary": "devin session lock dir unreadable (count failed)",
+            "evidence": {"lockFiles": count, "unreadable": True},
+        }
     if count is None or count <= 20:
         return None
     severity = "auto" if count > 100 else "warn"
@@ -272,7 +293,11 @@ def clean_devin_locks(home: Path, stale_hours: float,
         try:
             if p.stat().st_mtime >= cutoff:
                 continue
-        except OSError:
+        except OSError as e:
+            # nmb1110: unstatable lock file is a cleanup failure — record it
+            # like unlink failures instead of silently skipping it
+            _nmb_log("clean_devin_locks", e)
+            out["errors"].append("%s:%s" % (p.name[:60], type(e).__name__))
             continue
         out["stale"] += 1
         if len(out["removedNames"]) < 20:
@@ -336,7 +361,7 @@ def discover_stores() -> list:
                     try:
                         newest = max(newest, p.stat().st_mtime)
                     except OSError:
-                        pass
+                        pass  # nmb1110: best-effort — file may vanish mid-scan
         except OSError as e:
             row["notes"].append("enum-error:%s" % type(e).__name__)
         if newest:
@@ -410,6 +435,7 @@ def scan_codex(path: Path, stale_ms: int, max_lines: int) -> dict:
             "%Y-%m-%dT%H:%M:%SZ", time.gmtime(path.stat().st_mtime))
         mtime_ms = path.stat().st_mtime * 1000
     except OSError:
+        # nmb1110: best-effort — missing mtime stays visible as null fields
         mtime_ms = 0
     with path.open("r", encoding="utf-8", errors="replace") as f:
         for i, line in enumerate(f):
@@ -420,7 +446,7 @@ def scan_codex(path: Path, stale_ms: int, max_lines: int) -> dict:
             try:
                 rec = json.loads(line)
             except Exception:
-                continue
+                continue  # nmb1110: best-effort — jsonl tolerates bad lines
             t = rec.get("type")
             pl = rec.get("payload") or {}
             if t == "compacted":
@@ -465,6 +491,8 @@ def scan_codex(path: Path, stale_ms: int, max_lines: int) -> dict:
                         try:
                             cmd = json.loads('"' + m.group(1) + '"')
                         except Exception:
+                            # nmb1110: best-effort — raw regex group is a
+                            # valid fallback, not data loss
                             cmd = m.group(1)
                     if tool == "apply_patch" or "*** End Patch" in inp:
                         for tgt in PATCH_TARGET_RE.findall(inp):
@@ -566,6 +594,7 @@ def scan_codex(path: Path, stale_ms: int, max_lines: int) -> dict:
     try:
         size_mb = path.stat().st_size / 1048576
     except OSError:
+        # nmb1110: best-effort — P5 still fires on compacted/taskStarted
         size_mb = 0
     if stats["compacted"] >= 10 or size_mb >= 50 or stats["taskStarted"] >= 50:
         add("P5", "context-compaction-heavy", "warn",
@@ -651,6 +680,7 @@ def scan_generic(path: Path, agent: str, stale_ms: int, max_lines: int) -> dict:
             "%Y-%m-%dT%H:%M:%SZ", time.gmtime(path.stat().st_mtime))
         mtime_ms = path.stat().st_mtime * 1000
     except OSError:
+        # nmb1110: best-effort — missing mtime stays visible as null fields
         mtime_ms = 0
     with path.open("r", encoding="utf-8", errors="replace") as f:
         for i, line in enumerate(f):
@@ -661,6 +691,7 @@ def scan_generic(path: Path, agent: str, stale_ms: int, max_lines: int) -> dict:
             try:
                 rec = json.loads(line)
             except Exception:
+                # nmb1110: best-effort — .md transcripts use MSG_HDR_RE below
                 m = MSG_HDR_RE.match(line.strip())
                 if m:
                     types["msg:" + m.group(1)] = \
@@ -729,7 +760,12 @@ def gather_files(agent: str, homes: dict, since_ms: float, max_files: int,
         for p in it:
             try:
                 st = p.stat()
-            except OSError:
+            except OSError as e:
+                # nmb1110: matched-but-unreadable file = coverage gap; record
+                # it in skipped so P13 reports it instead of losing it
+                _nmb_log("gather_files", e)
+                skipped.append({"file": str(p), "agent": a,
+                                "reason": "stat-error"})
                 continue
             if st.st_mtime * 1000 < since_ms:
                 continue
@@ -828,13 +864,17 @@ def cmd_scan(a) -> int:
             counts[lock_finding["severity"]] = counts.get(
                 lock_finding["severity"], 0) + 1
     if skipped:
+        # nmb1110: summary must not call stat-error drops "oversized"
+        oversize_n = sum(1 for s in skipped if s.get("reason") == "oversize")
+        stat_err_n = len(skipped) - oversize_n
         sessions.append({
             "file": None, "agent": a.agent, "meta": {}, "stats": empty_stats(),
             "findings": [{"pattern": "P13", "name": "scan-coverage-gap",
                           "severity": "warn",
                           "summary": "%d oversized session file(s) still scanned "
-                                     "(max_lines bound); hook does not re-read them"
-                                     % len(skipped),
+                                     "(max_lines bound); %d file(s) dropped "
+                                     "unreadable (stat-error); hook does not "
+                                     "re-read them" % (oversize_n, stat_err_n),
                           "evidence": {"skipped": skipped[:20],
                                        "maxFileMB": a.max_file_mb}}]})
         counts["warn"] = counts.get("warn", 0) + 1
@@ -912,7 +952,14 @@ def omni_summary(a) -> dict:
             try:
                 row = scan_codex(p, stale_ms, a.max_lines) if ag == "codex" \
                     else scan_generic(p, ag, stale_ms, a.max_lines)
-            except OSError:
+            except OSError as e:
+                # nmb1110: mirror cmd_scan's E0 row — a failed scan must show
+                # in anomalies, not vanish from filesScanned silently
+                _nmb_log("omni_summary", e)
+                anomalies.append({"agent": ag, "file": str(p),
+                                  "pattern": "E0", "severity": "warn",
+                                  "summary": "scan-error:%s"
+                                             % type(e).__name__})
                 continue
             files_scanned += 1
             for name, n in (row["stats"].get("tools") or {}).items():

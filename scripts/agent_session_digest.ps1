@@ -38,7 +38,7 @@ function Write-Digest($agent, $id, $when, $lines, $verdict, $title) {
   return $p
 }
 if (-not (Test-Path $Index)) { [IO.File]::WriteAllText($Index, "# Agent session digest index (append-only)`r`n| when(KST) | agent | verdict | id | task | digest |`r`n|---|---|---|---|---|---|`r`n", $utf8) }
-$written = @()
+$written = @(); $writtenSrc = @()
 
 # ---------------- REJUDGE (stale UNKNOWN/RUNNING? last rows; append-only, sources re-located ignoring -Since) ----------------
 if ($Rejudge) {
@@ -221,7 +221,7 @@ if (-not $Rejudge -and ($Agent -in 'all','codex')) {
     $L += "- final: $fin"
     $L += "- source: $($f.FullName)"
     $p = Write-Digest 'codex' $short $t0 $L $verdict $userMsg
-    if ($p) { $written += $p }
+    if ($p) { $written += $p; $writtenSrc += "codex`t$($f.FullName)" }
   }
 }
 
@@ -269,7 +269,7 @@ if (-not $Rejudge -and ($Agent -in 'all','devin')) {
     if ($summary) { $L += "- report head: $summary" }
     $L += "- source: $($d.FullName)"
     $p = Write-Digest 'devin' $id $t0 $L $verdict $id
-    if ($p) { $written += $p }
+    if ($p) { $written += $p; $writtenSrc += "devin`t$($d.FullName)" }
   }
 }
 # ---------------- DEVIN RUNS (real dispatcher output) ----------------
@@ -311,8 +311,28 @@ if (-not $Rejudge -and ($Agent -in 'all','devin')) {
       "- head: $(Trunc (($out -split "`n" | Where-Object { $_.Trim() } | Select-Object -First 1) -join '') 240)",
       "- source: $($r.FullName)")
     $pp = Write-Digest 'devinrun' $id $t0 $L $verdict $brief
-    if ($pp) { $written += $pp }
+    if ($pp) { $written += $pp; $writtenSrc += "devin`t$($r.FullName)" }
   }
 }
 Write-Output ("digest: {0} new file(s); index: {1}" -f $written.Count, $Index)
 $written | Select-Object -Last 10 | ForEach-Object { Write-Output "  $_" }
+
+# ---------------- MEO completion hook (auto post-completion verify; default ON) ----------------
+# For each new digest, scripts\meo_completion_hook.py runs MEO decide -> (required only) verify.
+# Disable: set MEO_COMPLETION_HOOK=0. MEO_HOOK_DEPTH set (or inputs under var/meo-orchestrator)
+# blocks recursion inside the hook too. A hook failure never flips the digest result above.
+if (-not $Rejudge -and $env:MEO_COMPLETION_HOOK -ne '0' -and -not $env:MEO_HOOK_DEPTH) {
+  $hookPy = Join-Path $Root 'scripts\meo_completion_hook.py'
+  if (Test-Path $hookPy) {
+    for ($i = 0; $i -lt $written.Count; $i++) {
+      $w = $written[$i]; $ag = 'unknown'; $src = ''
+      if ($i -lt $writtenSrc.Count -and $writtenSrc[$i] -match "^([^\t]+)\t(.+)$") { $ag = $Matches[1]; $src = $Matches[2] }
+      try {
+        $argv = @('-B', $hookPy, '--report', $w, '--agent', $ag)
+        if ($src) { $argv += @('--run-dir', $src) }
+        $hj = & python @argv 2>&1 | Select-Object -Last 1
+        Write-Output ("meo-hook[{0}]: {1}" -f $ag, $hj)
+      } catch { Write-Output ("meo-hook[{0}]: error {1}" -f $ag, $_.Exception.Message) }
+    }
+  }
+}

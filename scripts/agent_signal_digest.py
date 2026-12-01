@@ -48,12 +48,19 @@ def kst(iso_text: str, fmt: str = "%m-%d %H:%M") -> str:
         t = iso_text.replace("Z", "+00:00")
         return datetime.fromisoformat(t).astimezone(KST).strftime(fmt)
     except (ValueError, TypeError):
+        # nmb1110: best-effort — display helper fallback documented in docstring
         return (iso_text or "")[:16]
 
 
 def trunc(text: str, n: int) -> str:
     text = " ".join(str(text or "").split())
     return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def _nmb_warn(func: str, e: BaseException) -> None:
+    """nmb1110: surface a swallowed failure — one stderr line, never silent."""
+    print(f"[NMB] {func}: {type(e).__name__}: {str(e)[:80]}",
+          file=sys.stderr, flush=True)
 
 
 def collect_leases_journals(root: Path) -> dict:
@@ -105,6 +112,7 @@ def collect_handoffs(root: Path, hours: int) -> dict:
         return out
     cutoff = time.time() - hours * 3600
     rows = []
+    notes = []
     try:
         entries = list(os.scandir(base))
     except OSError as e:
@@ -115,7 +123,9 @@ def collect_handoffs(root: Path, hours: int) -> dict:
             continue
         try:
             mt = e.stat().st_mtime
-        except OSError:
+        except OSError as ex:
+            _nmb_warn("collect_handoffs", ex)
+            notes.append(f"stat {e.name}: {type(ex).__name__}")
             continue
         if mt < cutoff:
             continue
@@ -125,16 +135,22 @@ def collect_handoffs(root: Path, hours: int) -> dict:
                 if f.is_file():
                     try:
                         files.append((f.stat().st_mtime, f.name))
-                    except OSError:
+                    except OSError as ex:
+                        _nmb_warn("collect_handoffs", ex)
+                        notes.append(
+                            f"stat {e.name}/{f.name}: {type(ex).__name__}")
                         continue
-        except OSError:
-            pass
+        except OSError as ex:
+            _nmb_warn("collect_handoffs", ex)
+            notes.append(f"scan {e.name}: {type(ex).__name__}")
         files.sort(reverse=True)
         rows.append({"dir": e.name, "modifiedUtc": iso_utc(mt),
                      "files": [n for _, n in files[:3]]})
     rows.sort(key=lambda r: r["modifiedUtc"], reverse=True)
     out["recent"] = rows[:3]
     out["totalInWindow"] = len(rows)
+    if notes:
+        out["error"] = "; ".join(notes)[:200]
     return out
 
 
@@ -165,12 +181,23 @@ def collect_git(root: Path) -> dict:
             capture_output=True, text=True, timeout=8)
         if head.returncode == 0:
             out["head"] = head.stdout.strip()
+        else:
+            _nmb_warn("collect_git", subprocess.CalledProcessError(
+                head.returncode, "rev-parse"))
+            out["error"] = (f"rev-parse exit {head.returncode}: "
+                            f"{trunc(head.stderr, 100)}")
         log = subprocess.run(
             [git, "-C", str(root), "log", "-n", "2", "--oneline"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=8)
         if log.returncode == 0:
             out["log"] = [trunc(l, 90) for l in log.stdout.splitlines() if l.strip()][:2]
+        else:
+            _nmb_warn("collect_git", subprocess.CalledProcessError(
+                log.returncode, "log"))
+            prev = f"{out['error']}; " if out.get("error") else ""
+            out["error"] = (f"{prev}log exit {log.returncode}: "
+                            f"{trunc(log.stderr, 100)}")
         out["ok"] = True
     except (OSError, subprocess.TimeoutExpired) as e:
         out["error"] = str(e)[:200]
@@ -207,7 +234,13 @@ def collect_events(root: Path, hours: int) -> dict:
     cutoff = time.time() - hours * 3600
     newest_mt, newest_rel = -1.0, None
     scanned = 0
-    for dirpath, _dirs, files in os.walk(base):
+    notes = []
+
+    def _walk_err(ex):
+        _nmb_warn("collect_events", ex)
+        notes.append(f"walk: {type(ex).__name__}")
+
+    for dirpath, _dirs, files in os.walk(base, onerror=_walk_err):
         for name in files:
             scanned += 1
             if scanned > 5000:
@@ -215,7 +248,9 @@ def collect_events(root: Path, hours: int) -> dict:
             p = Path(dirpath) / name
             try:
                 mt = p.stat().st_mtime
-            except OSError:
+            except OSError as ex:
+                _nmb_warn("collect_events", ex)
+                notes.append(f"stat {name}: {type(ex).__name__}")
                 continue
             if mt >= cutoff:
                 out["filesInWindow"] += 1
@@ -226,6 +261,8 @@ def collect_events(root: Path, hours: int) -> dict:
     if newest_rel:
         out["newest"] = newest_rel.replace("\\", "/")
         out["newestAgeMinutes"] = round((time.time() - newest_mt) / 60)
+    if notes:
+        out["error"] = "; ".join(notes)[:200]
     return out
 
 
@@ -285,6 +322,7 @@ def main() -> int:
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
         except (AttributeError, OSError):
+            # nmb1110: best-effort — encoding setup; default encoding still works
             pass
     ap = argparse.ArgumentParser(description="Agent signal digest ($0, read-only)")
     ap.add_argument("--json", action="store_true", help="emit structured JSON")
@@ -302,7 +340,27 @@ def main() -> int:
         f_git = pool.submit(collect_git, root)
         f_grok = pool.submit(collect_grok, root)
         f_ev = pool.submit(collect_events, root, args.hours)
-        lj, ho, git, grok, events = (f.result() for f in (f_lj, f_ho, f_git, f_grok, f_ev))
+        def _res(name, fut, fallback):
+            # nmb1110: unexpected collector exception -> errors[], not a bare crash
+            try:
+                return fut.result()
+            except Exception as ex:
+                _nmb_warn(f"collector:{name}", ex)
+                fb = dict(fallback)
+                fb["error"] = f"{type(ex).__name__}: {ex}"[:200]
+                return fb
+
+        lj = _res("leases", f_lj,
+                  {"counts": None, "active": [], "journals": [], "error": None})
+        ho = _res("handoffs", f_ho,
+                  {"recent": [], "totalInWindow": 0, "error": None})
+        git = _res("git", f_git,
+                   {"ok": False, "head": None, "dirtyCount": 0, "byKind": {},
+                    "statusSample": [], "log": [], "error": None})
+        grok = _res("grok", f_grok, {"prompts": [], "error": None})
+        events = _res("events", f_ev,
+                      {"newest": None, "newestAgeMinutes": None,
+                       "filesInWindow": 0, "error": None})
 
     errors = [f"{k}: {v['error']}" for k, v in
               (("leases", lj), ("handoffs", ho), ("git", git),

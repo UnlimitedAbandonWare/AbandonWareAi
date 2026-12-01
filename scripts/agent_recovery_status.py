@@ -29,6 +29,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+# nmb1110: best-effort — reconfigure 실패해도 JSON 출력 경로는 그대로 동작
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
@@ -136,6 +137,8 @@ def _unavailable(error):
 
 
 def _run(cmd, timeout=60, allowed_exit_codes=(0,)):
+    # nmb1110: best-effort — spawn/실행 예외는 (None, 사유코드) 로 변환되어
+    # _unavailable 을 통해 출력 JSON 으로 표면화됨 (삼킴 아님)
     try:
         proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True,
                               text=True, timeout=timeout)
@@ -150,6 +153,8 @@ def _run(cmd, timeout=60, allowed_exit_codes=(0,)):
     if proc.returncode not in allowed_exit_codes:
         # Only explicit structured failure reasons are classified; exit 2 alone
         # is not proof of bad arguments, and stderr is never echoed.
+        # nmb1110: best-effort — 비JSON 이면 구조화 사유 탐색을 건너뛰고
+        # 아래 subprocess-error(exit=N) 로 실패가 그대로 보고됨
         try:
             data = _strict_json(proc.stdout.strip())
         except ValueError:
@@ -161,6 +166,7 @@ def _run(cmd, timeout=60, allowed_exit_codes=(0,)):
         return None, f"subprocess-error(exit={proc.returncode})"
     if not proc.stdout.strip():
         return None, f"empty-output(exit={proc.returncode})"
+    # nmb1110: surfaced — 비JSON 출력은 사유코드로 반환되어 표면화됨 (삼킴 아님)
     try:
         data = _strict_json(proc.stdout.strip())
     except ValueError:
@@ -190,8 +196,9 @@ def _journal_summary(root):
             stamp = datetime.fromisoformat(
                 str(task.get("updatedAtUtc", "")).replace("Z", "+00:00"))
             age_h = round((now - stamp).total_seconds() / 3600, 1)
-        except ValueError:
-            pass
+        except (ValueError, TypeError) as exc:
+            print(f"[NMB] _journal_summary: {type(exc).__name__}: "
+                  f"{str(exc)[:80]}", file=sys.stderr)
         rows.append({
             "taskId": task.get("taskId"),
             "agent": task.get("agent"),
@@ -201,7 +208,9 @@ def _journal_summary(root):
             "suggestion": ("stale-candidate: 진행 여부 미확인 — 소유자 확인 또는 "
                            "정리 제안" if age_h is not None
                            and age_h > STALE_JOURNAL_HOURS
-                           else "recent"),
+                           else "recent" if age_h is not None
+                           else "timestamp-unparseable: updatedAtUtc 해석 "
+                                "실패 — 소유자 확인"),
         })
     return {"status": "ok", "inProgressCount": len(rows), "journals": rows}
 
@@ -326,6 +335,8 @@ def cmd_observe_run(args) -> dict:
     out = {"schemaVersion": SCHEMA, "evidenceSource": "caller-supplied-observation",
            "executionVerified": False, "automaticRetry": False,
            "reportedRunState": "UNKNOWN", "nextAction": "inspect-native-run-status"}
+    # nmb1110: best-effort — UNKNOWN+stderr="" 은 테스트된 무결 축약 계약
+    # (test_agent_recovery_observations.py:268); 파싱 실패는 UNKNOWN 으로 보고
     try:
         text = sys.stdin.read(65537)
         data = _strict_json(text) if len(text) <= 65536 else None

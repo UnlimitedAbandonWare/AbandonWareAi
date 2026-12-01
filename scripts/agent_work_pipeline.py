@@ -46,6 +46,7 @@ SCRIPTS = Path(__file__).resolve().parent
 ROOT = SCRIPTS.parent
 sys.path.insert(0, str(SCRIPTS))
 import devin_task_orchestrate as orch  # noqa: E402
+import stack_evolution_advisor  # noqa: E402
 
 SCHEMA = "awx.agent-work-pipeline.v1"
 BASE_TURNS = 2
@@ -91,11 +92,24 @@ def build_plan(brief: str) -> dict:
             "stop": phase.get("stop"),
             "dependsOn": phase.get("dependsOn", [phases[-1]["id"]] if phases else []),
         })
+    execution_lanes = doc.get("executionLanes") or []
+    stack_fit = doc.get("stackFit")
+    adoption_checks = doc.get("adoptionChecks") or {}
     return {
         "schemaVersion": SCHEMA,
         "generatedAtUtc": datetime.now(timezone.utc).isoformat(),
         "matchedPlaybooks": doc.get("matchedPlaybooks"),
         "forbidden": doc.get("forbidden"),
+        "stackFit": stack_fit,
+        "executionScopeStatus": doc.get("executionScopeStatus"),
+        "executionLanes": execution_lanes,
+        "adoptionChecks": adoption_checks,
+        "stackAdvisory": stack_evolution_advisor.advise(
+            brief,
+            stack_fit=stack_fit,
+            execution_lanes=execution_lanes,
+            root=ROOT,
+        ),
         "phases": phases,
         "totalBudgetTurns": sum(p["budgetTurns"] for p in phases),
         "humanSummary": _summary(phases),
@@ -319,7 +333,7 @@ def cmd_update(args) -> tuple[dict, int]:
                                 "totalCount": len(phases)}
     next_phase = (next((p for p in remaining if p["id"] in schedule["readyPhaseIds"]), None)
                   if schedule else remaining[0] if remaining else None)
-    return {
+    result = {
         "schemaVersion": SCHEMA,
         "done": sorted(done),
         "remaining": [p["id"] for p in remaining],
@@ -333,7 +347,11 @@ def cmd_update(args) -> tuple[dict, int]:
         "implementationComplete": bool(not remaining and all(stages[name]["status"] == "PASS" for name in
                                        ("authorCheck", "independentAcceptance", "sourceApplication", "runtimeVerification"))),
         **schedule,
-    }, 0
+    }
+    for key in ("stackFit", "executionScopeStatus", "executionLanes", "adoptionChecks", "stackAdvisory"):
+        if key in doc:
+            result[key] = doc[key]
+    return result, 0
 
 
 def cmd_done_check(args) -> tuple[dict, int]:

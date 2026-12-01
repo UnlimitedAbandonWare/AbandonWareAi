@@ -14,10 +14,10 @@ spec.loader.exec_module(bench)
 
 
 class TestKeys(unittest.TestCase):
-    def test_key_e_finds_default_lines(self):
+    def test_key_e_finds_launcher_retirement_reason(self):
         k = bench.key_e()
-        self.assertTrue(k["lines"], "no AWX_AGY_EFFORT default line found")
-        self.assertEqual(k["value"], "high")
+        self.assertTrue(k["lines"], "launcher policy reason missing")
+        self.assertEqual(k["value"], "antigravity_external_execution_disabled")
 
     def test_key_m_finds_picker(self):
         k = bench.key_m()
@@ -41,10 +41,10 @@ class TestGrading(unittest.TestCase):
 
     def test_e_full(self):
         line = bench.KEYS["E"]["lines"][0]
-        self.assertEqual(bench.grade("E", {"line": line, "value": "high"}), 1.0)
+        self.assertEqual(bench.grade("E", {"line": line, "value": bench.KEYS["E"]["value"]}), 1.0)
 
     def test_e_partial(self):
-        self.assertEqual(bench.grade("E", {"line": 1, "value": "high"}), 0.5)
+        self.assertEqual(bench.grade("E", {"line": 1, "value": bench.KEYS["E"]["value"]}), 0.5)
 
     def test_m_full(self):
         k = bench.KEYS["M"]
