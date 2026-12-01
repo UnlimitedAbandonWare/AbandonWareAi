@@ -30,8 +30,6 @@ EXPIRED = "EXPIRED"
 MISSING = "MISSING_DATES"
 
 KEYWORDS = {
-    "groq-limits": ["Groq API rate limits console.groq.com docs"],
-    "groq-free-limits": ["Groq API rate limits console.groq.com docs"],
     "gemini-limits": ["Gemini API rate limits ai.google.dev", "Gemini API billing ai.google.dev"],
     "openai-api-limits": ["OpenAI API rate limits developers.openai.com", "OpenAI API models pricing"],
     "brave-search-limits": ["Brave Search API pricing brave.com/search/api", "Brave Search API rate limits"],
@@ -173,6 +171,12 @@ def _print_text(report):
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "official-changes":
+        from provider_api_change_watch import main as watch_main
+
+        return watch_main(argv[1:])
+
     ap = argparse.ArgumentParser(description="provider-limits 90-day freshness checker")
     ap.add_argument("--check", action="store_true", default=True,
                     help="list expired docs, sourceUrls, suggested web-search keywords (exit 0)")

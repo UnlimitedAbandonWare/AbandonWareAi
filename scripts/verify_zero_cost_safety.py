@@ -92,14 +92,14 @@ def mode_display_asr(rep: Report):
     if policy is None:
         rep.add("d2.policy", "static_source", "not_observed", "ConversateCueRoutingPolicy.java missing")
     else:
-        groq_gate = re.search(r"if\s*\(groq\s*&&\s*!groqGuard\.eligible", policy)
+        groq_gate = "OpenAiCompatBaseUrl.isRetiredGroq" in policy and "provider_retired" in policy
         enforce_read = re.search(r'conversate\.cost\.enforce-limits"', policy)
         charged_gate = re.search(r"enforceCost&&\(charged > demand\.remainingUsd", policy)
         rep.add(
-            "d2.groq_free_gate", "static_source",
+            "d2.groq_retired", "static_source",
             "pass" if groq_gate else "fail",
-            "groq candidates require groqGuard.eligible regardless of enforce-limits"
-            if groq_gate else "groq free-tier gate missing or moved",
+            "retired provider candidates are denied regardless of enforce-limits"
+            if groq_gate else "retired provider admission guard missing",
             ["ConversateCueRoutingPolicy.java:~78"])
         gemini_optin = re.search(r'gemini\.gateway\.purpose\.router\.enabled".*?false', policy, re.S)
         rep.add(
@@ -132,7 +132,7 @@ def mode_display_asr(rep: Report):
             "d5.paid_admission_model", "synthetic_eval", verdict,
             f"enforce-limits={enforce}, gemini router opt-in(profile)={gemini_router_on}: "
             f"paid providers admitted without budget exclusion={unmanaged or '[]'}; "
-            "groq stays free-gated by GroqFreeTierGuard in all modes",
+            "Groq is retired in all modes",
             ["application-meta-display.yml:18,216-222", "ConversateCueRoutingPolicy.java:78-114"])
 
     if stt is None:
@@ -143,27 +143,26 @@ def mode_display_asr(rep: Report):
         body = eco.group(1) if eco else ""
         leaks = [p for p in ("SonioxAsrTransport", "DeepgramAsrTransport", "openStream")
                  if p in body]
-        groq_first = "groqGuard.reserve(\"whisper-large-v3-turbo\"" in body
-        gemini_fallback = "gemini.transcribeAudio" in body and "budget.reserve(30)" in body
+        gemini_budgeted = "gemini.transcribeAudio" in body and "budget.reserve(30)" in body
         degrade = "stt_economy_unavailable" in body
         rep.add(
             "d6.asr_stream_leak", "static_source",
             "pass" if (eco and not leaks) else ("fail" if leaks else "not_observed"),
-            "economy utterance path dispatches only groq/gemini; Soniox/Deepgram WebSocket "
+            "economy utterance path dispatches only Gemini; Soniox/Deepgram WebSocket "
             f"unreachable{'' if not leaks else ' — FOUND: ' + ','.join(leaks)}",
             ["ConversateCloudStt.java:255-286"])
         rep.add(
-            "d7.asr_paid_fallback", "static_source",
-            "gap" if gemini_fallback else "pass",
-            "groq reserve failure selects gemini.transcribeAudio + budget.reserve(30)~$0.004 — "
-            "designed paid fallback; STRICT_ZERO callers must gate it"
-            if gemini_fallback else "no paid fallback found in economy path",
+            "d7.asr_paid_route", "static_source",
+            "gap" if gemini_budgeted else "pass",
+            "economy mode calls Gemini with the existing budget reservation — "
+            "paid route; STRICT_ZERO callers must gate it"
+            if gemini_budgeted else "no budgeted Gemini route found in economy path",
             ["ConversateCloudStt.java:260-275"])
         rep.add(
             "d8.asr_degrade", "static_source",
-            "pass" if (groq_first and degrade) else "fail",
-            "groq reservation precedes wire; gemini unconfigured -> stt_economy_unavailable "
-            "(no wire call)" if (groq_first and degrade)
+            "pass" if (gemini_budgeted and degrade) else "fail",
+            "Gemini reservation precedes wire; Gemini unconfigured -> stt_economy_unavailable "
+            "(no wire call)" if (gemini_budgeted and degrade)
             else "economy degrade path not proven",
             ["ConversateCloudStt.java:261-267"])
 

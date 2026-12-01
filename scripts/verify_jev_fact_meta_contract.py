@@ -21,7 +21,9 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_FIXTURES = ROOT / "data/agent-handoff/codex-jev-assist/jev_fact_meta_fixtures.json"
+_CANONICAL_FIXTURES = ROOT / "scripts/fixtures/jev/jev_fact_meta_fixtures.json"
+_LEGACY_FIXTURES = ROOT / "data/agent-handoff/codex-jev-assist/jev_fact_meta_fixtures.json"
+DEFAULT_FIXTURES = _CANONICAL_FIXTURES if _CANONICAL_FIXTURES.is_file() else _LEGACY_FIXTURES
 LABELS = {"CONSISTENT", "MISMATCH", "INSUFFICIENT"}
 FACT_META_ID = "factMeta"
 EPSILON = 1e-6

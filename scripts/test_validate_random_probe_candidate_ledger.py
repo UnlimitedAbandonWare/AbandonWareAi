@@ -1,6 +1,7 @@
 import copy
 import importlib.util
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -203,6 +204,54 @@ class ValidateRandomProbeCandidateLedgerTest(unittest.TestCase):
             self.assertEqual(2, result["primaryCandidateTableRowCount"])
             self.assertTrue(result["historicalSectionAmbiguity"])
             self.assertNotEqual("VALID", result["verdict"])
+
+
+class StartupAndJsonCliTest(unittest.TestCase):
+    SCRIPT = Path(__file__).with_name("validate_random_probe_candidate_ledger.py")
+
+    def test_module_import_leaves_heavy_stdlib_unloaded(self) -> None:
+        probe = (
+            "import importlib.util,sys;"
+            "spec=importlib.util.spec_from_file_location('probe_validator', r'%s');"
+            "mod=importlib.util.module_from_spec(spec);"
+            "spec.loader.exec_module(mod);"
+            "print(sorted(m for m in ('tempfile','hashlib','subprocess','datetime','typing') if m in sys.modules))"
+        ) % self.SCRIPT
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", probe],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertEqual("[]", proc.stdout.strip())
+
+    def test_json_flag_emits_ok_errors_envelope(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root)
+            output, manifest_path, _rows, _manifest = valid_fixture(root)
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(self.SCRIPT),
+                    "--input",
+                    str(output),
+                    "--manifest",
+                    str(manifest_path),
+                    "--expected-max-records",
+                    "1000",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(0, proc.returncode, proc.stderr)
+            envelope = json.loads(proc.stdout)
+            self.assertTrue(envelope["ok"])
+            self.assertEqual([], envelope["errors"])
+            self.assertEqual("VALID", envelope["verdict"])
 
 
 if __name__ == "__main__":
