@@ -23,18 +23,20 @@ public final class PlannerNode {
     /** Create two bounded, independently owned contexts for the explicit subagent flow. */
     public List<SubagentTask> subagentTasks(String requestId, Map<String, Object> input) {
         String question = question(input);
+        Object costPolicy = input == null ? null : input.get("costPolicy");
         return List.of(
                 task(requestId, 0, "analysis", question,
-                        "Analyze the request and produce a concise evidence-grounded answer."),
+                        "Analyze the request and produce a concise evidence-grounded answer.", costPolicy),
                 task(requestId, 1, "verification", question,
-                        "Independently verify the request, identify unsupported claims, and return a concise check."));
+                        "Independently verify the request, identify unsupported claims, and return a concise check.", costPolicy));
     }
 
     private static SubagentTask task(String requestId,
                                      int ordinal,
                                      String role,
                                      String question,
-                                     String instruction) {
+                                     String instruction,
+                                     Object costPolicy) {
         String taskId = "task-" + (ordinal + 1);
         Map<String, Object> context = new LinkedHashMap<>();
         context.put("requestId", requestId);
@@ -42,6 +44,9 @@ public final class PlannerNode {
         context.put("role", role);
         context.put("questionHash", SafeRedactor.hashValue(question));
         context.put("questionLength", question.length());
+        if (costPolicy != null) {
+            context.put("costPolicy", costPolicy);
+        }
         String prompt = instruction + "\n\nRequest:\n" + question;
         return new SubagentTask(requestId, ordinal, taskId, role, prompt, context);
     }

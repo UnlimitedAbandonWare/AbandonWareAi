@@ -408,6 +408,14 @@ public class AgentToolInvoker {
         TraceStore.put("tool.invoke.status", SafeRedactor.traceLabelOrFallback(status, "unknown"));
         TraceStore.put("tool.invoke.durationMs", Math.max(0L, elapsedMs));
         TraceStore.put("tool.invoke.scopesPassed", scopesSatisfied);
+        var receipt = new java.util.LinkedHashMap<String, Object>();
+        receipt.put("tool", SafeRedactor.traceLabelOrFallback(toolId, "unknown"));
+        receipt.put("status", SafeRedactor.traceLabelOrFallback(status, "unknown"));
+        receipt.put("durationMs", Math.max(0L, elapsedMs));
+        if (failReason != null && !failReason.isBlank()) {
+            receipt.put("reason", SafeRedactor.traceLabelOrFallback(failReason, "unknown"));
+        }
+        TraceStore.append("tool.invoke.receipts", receipt);
         if (failReason == null || failReason.isBlank()) {
             TraceStore.put("tool.invoke.failReason", null);
             TraceStore.put("tool.invoke.failMsgHash", null);

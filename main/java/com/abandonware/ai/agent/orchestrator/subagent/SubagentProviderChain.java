@@ -30,6 +30,8 @@ public final class SubagentProviderChain {
     private static final long DEFAULT_RETRY_BACKOFF_MS = 50L;
     private static final Pattern TRANSIENT_5XX = Pattern.compile(
             "(?i)(?:http(?:status|_status)?|status)[\\s:=_-]*5\\d\\d");
+    private static final Set<String> KNOWN_COST_POLICIES = Set.of("subscription_only", "configured");
+    private static final String SUBSCRIPTION_ONLY_COST_POLICY = "subscription_only";
 
     private final List<SubagentProvider> providers;
     private final LlmGatewayFailureClassifier classifier;
@@ -123,6 +125,21 @@ public final class SubagentProviderChain {
                     LlmFailureClass.CANCELLED_NEUTRAL, attempts, started);
         }
 
+        Object costPolicyValue = task.context().get("costPolicy");
+        String costPolicy = costPolicyValue instanceof String text ? text : null;
+        boolean invalidPolicy = costPolicyValue != null
+                && (costPolicy == null || !KNOWN_COST_POLICIES.contains(costPolicy));
+        if (invalidPolicy) {
+            recordPolicySkips(attempts, safeObserver, "invalid_cost_policy");
+            return result(task, SubagentResult.Status.FAILED, null, "none",
+                    LlmFailureClass.DISABLED, attempts, started);
+        }
+        if (SUBSCRIPTION_ONLY_COST_POLICY.equals(costPolicy) && !hasSubscriptionOnlyProvider()) {
+            recordPolicySkips(attempts, safeObserver, "cost_policy_excluded");
+            return result(task, SubagentResult.Status.FAILED, null, "none",
+                    LlmFailureClass.DISABLED, attempts, started);
+        }
+
         for (int index = 0; index < providers.size(); index++) {
             SubagentProvider provider = providers.get(index);
             String providerId = safeProviderId(provider.id());
@@ -137,14 +154,10 @@ public final class SubagentProviderChain {
                         LlmFailureClass.TIMEOUT_SOFT, attempts, started);
             }
 
-            Object costPolicy = task.context().get("costPolicy");
-            boolean invalidPolicy = costPolicy != null
-                    && !"subscription_only".equals(costPolicy) && !"configured".equals(costPolicy);
-            if (invalidPolicy || ("subscription_only".equals(costPolicy)
-                    && !provider.supportsSubscriptionOnly())) {
+            if (SUBSCRIPTION_ONLY_COST_POLICY.equals(costPolicy) && !supportsSubscriptionOnly(provider)) {
                 record(attempts, safeObserver, attempt(providerId,
                         SubagentResult.AttemptOutcome.SKIPPED, LlmFailureClass.DISABLED,
-                        0L, fallback, invalidPolicy ? "invalid_cost_policy" : "cost_policy_excluded"));
+                        0L, fallback, "cost_policy_excluded"));
                 if (lastFailure == null) lastFailure = LlmFailureClass.DISABLED;
                 continue;
             }
@@ -349,6 +362,34 @@ public final class SubagentProviderChain {
 
         return result(task, SubagentResult.Status.FAILED, null, "none",
                 lastFailure == null ? LlmFailureClass.DISABLED : lastFailure, attempts, started);
+    }
+
+    private boolean hasSubscriptionOnlyProvider() {
+        for (SubagentProvider provider : providers) {
+            if (supportsSubscriptionOnly(provider)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void recordPolicySkips(List<SubagentResult.Attempt> attempts,
+                                   Consumer<SubagentResult.Attempt> observer,
+                                   String reasonCode) {
+        for (int index = 0; index < providers.size(); index++) {
+            SubagentProvider provider = providers.get(index);
+            record(attempts, observer, attempt(safeProviderId(provider.id()),
+                    SubagentResult.AttemptOutcome.SKIPPED, LlmFailureClass.DISABLED,
+                    0L, index > 0, reasonCode));
+        }
+    }
+
+    private static boolean supportsSubscriptionOnly(SubagentProvider provider) {
+        try {
+            return provider != null && provider.supportsSubscriptionOnly();
+        } catch (RuntimeException ignored) {
+            return false;
+        }
     }
 
     private static boolean attemptAllowed(Predicate<String> policy, String providerId) {

@@ -6,7 +6,7 @@ import com.example.lms.service.guard.GuardContext;
 import com.example.lms.service.guard.GuardContextHolder;
 import com.example.lms.service.web.BraveSearchService;
 import com.example.lms.trace.SafeRedactor;
-import com.google.common.util.concurrent.RateLimiter;
+import com.example.lms.service.web.BraveQpsLimiter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpHeaders;
@@ -46,7 +46,7 @@ public class BraveAdaptiveQpsRestTemplateInterceptor implements ClientHttpReques
     private static final Logger log = LoggerFactory.getLogger(BraveAdaptiveQpsRestTemplateInterceptor.class);
 
     private final NovaBraveAdaptiveQpsProperties props;
-    private final RateLimiter rateLimiter; // may be null (fail-soft)
+    private final BraveQpsLimiter rateLimiter; // may be null (fail-soft)
     private final AtomicLong cooldownUntilEpochMs; // may be null
     private final AtomicInteger monthlyRemaining; // may be null
     private final BraveSearchService brave;
@@ -70,7 +70,7 @@ public class BraveAdaptiveQpsRestTemplateInterceptor implements ClientHttpReques
 
     public BraveAdaptiveQpsRestTemplateInterceptor(
             NovaBraveAdaptiveQpsProperties props,
-            RateLimiter rateLimiter,
+            BraveQpsLimiter rateLimiter,
             AtomicLong cooldownUntilEpochMs,
             AtomicInteger monthlyRemaining,
             BraveSearchService brave,
@@ -551,7 +551,7 @@ public class BraveAdaptiveQpsRestTemplateInterceptor implements ClientHttpReques
         return rawResetSeconds;
     }
 
-    private static double safeGetRate(RateLimiter rl) {
+    private static double safeGetRate(BraveQpsLimiter rl) {
         if (rl == null) {
             return -1d;
         }

@@ -112,28 +112,33 @@ public class KAllocator {
         int[] ks = { webK, vectorK, kgK };
         double[] risks = { safe.webRisk, safe.vectorRisk, safe.kgRisk };
         double[] tails = { safe.webTailSignal, safe.vectorTailSignal, safe.kgTailSignal };
-        enforceMin(ks);
-        applyRiskAndTail(ks, risks, tails);
-        normalizeToBudget(ks);
-        capSourceShare(ks);
-        normalizeToBudget(ks);
-        return new KPlan(ks[0], ks[1], ks[2], settings.maxTotalK);
+        int budget = Math.max(0, settings.maxTotalK);
+        int minimum = Math.min(Math.max(0, settings.minPerSource), budget / ks.length);
+        for (int i = 0; i < ks.length; i++) {
+            ks[i] = Math.max(ks[i], minimum);
+        }
+        applyRiskAndTail(ks, risks, tails, minimum);
+        while (sum(ks) > budget) {
+            ks[largest(ks)]--;
+        }
+        capSourceShare(ks, minimum);
+        return new KPlan(ks[0], ks[1], ks[2], budget);
     }
 
-    private void applyRiskAndTail(int[] ks, double[] risks, double[] tails) {
+    private void applyRiskAndTail(int[] ks, double[] risks, double[] tails, int minimum) {
         int step = Math.max(1, settings.kStep);
         for (int i = 0; i < ks.length; i++) {
-            if (risks[i] >= 0.70d && ks[i] > settings.minPerSource) {
-                int delta = Math.min(step, ks[i] - settings.minPerSource);
+            if (risks[i] >= 0.70d && ks[i] > minimum) {
+                int delta = Math.min(step, ks[i] - minimum);
                 ks[i] -= delta;
                 ks[bestRecipient(risks, tails, i)] += delta;
             }
         }
         int bestTail = bestTailOpportunity(risks, tails);
         if (bestTail >= 0 && tails[bestTail] >= 0.70d && risks[bestTail] <= 0.35d) {
-            int donor = highestRiskOrLargest(risks, bestTail, ks);
-            if (donor >= 0 && ks[donor] > settings.minPerSource) {
-                int delta = Math.min(step, ks[donor] - settings.minPerSource);
+            int donor = highestRiskOrLargest(risks, bestTail, ks, minimum);
+            if (donor >= 0) {
+                int delta = Math.min(step, ks[donor] - minimum);
                 ks[donor] -= delta;
                 ks[bestTail] += delta;
             }
@@ -169,11 +174,11 @@ public class KAllocator {
         return best;
     }
 
-    private int highestRiskOrLargest(double[] risks, int excluded, int[] ks) {
+    private int highestRiskOrLargest(double[] risks, int excluded, int[] ks, int minimum) {
         int best = -1;
         double bestScore = Double.NEGATIVE_INFINITY;
         for (int i = 0; i < risks.length; i++) {
-            if (i == excluded || ks[i] <= settings.minPerSource) {
+            if (i == excluded || ks[i] <= minimum) {
                 continue;
             }
             double score = risks[i] + (ks[i] / Math.max(1.0d, settings.maxTotalK));
@@ -185,60 +190,29 @@ public class KAllocator {
         return best;
     }
 
-    private void capSourceShare(int[] ks) {
-        int total = sum(ks);
-        int max = Math.max(settings.minPerSource, (int) Math.floor(total * clamp(settings.maxSourceShare, 0.34d, 1.0d)));
-        boolean changed;
-        do {
-            changed = false;
-            for (int i = 0; i < ks.length; i++) {
-                if (ks[i] > max) {
-                    int extra = ks[i] - max;
-                    ks[i] = max;
-                    distribute(ks, extra, i);
-                    changed = true;
-                }
+    private void capSourceShare(int[] ks, int minimum) {
+        long total = sum(ks);
+        int shareCap = (int) Math.floor(total * clamp(settings.maxSourceShare, 0.34d, 1.0d));
+        int feasibleCap = (int) ((total + ks.length - 1) / ks.length);
+        int max = Math.max(minimum, Math.max(shareCap, feasibleCap));
+        int excess = 0;
+        for (int i = 0; i < ks.length; i++) {
+            if (ks[i] > max) {
+                excess += ks[i] - max;
+                ks[i] = max;
             }
-        } while (changed);
-    }
-
-    private void distribute(int[] ks, int extra, int excluded) {
-        int idx = 0;
-        while (extra > 0) {
-            int target = idx % ks.length;
-            if (target != excluded) {
-                ks[target]++;
-                extra--;
-            }
-            idx++;
         }
-    }
-
-    private void normalizeToBudget(int[] ks) {
-        enforceMin(ks);
-        int maxTotal = Math.max(settings.minPerSource * ks.length, settings.maxTotalK);
-        while (sum(ks) > maxTotal) {
-            int largest = largestAboveMin(ks);
-            if (largest < 0) {
-                break;
-            }
-            ks[largest]--;
-        }
-        while (sum(ks) < maxTotal) {
+        // The feasible per-source cap guarantees room and each pass places one slot.
+        while (excess > 0) {
             ks[smallest(ks)]++;
+            excess--;
         }
     }
 
-    private void enforceMin(int[] ks) {
-        for (int i = 0; i < ks.length; i++) {
-            ks[i] = Math.max(ks[i], Math.max(0, settings.minPerSource));
-        }
-    }
-
-    private int largestAboveMin(int[] ks) {
-        int best = -1;
-        for (int i = 0; i < ks.length; i++) {
-            if (ks[i] > settings.minPerSource && (best < 0 || ks[i] > ks[best])) {
+    private static int largest(int[] ks) {
+        int best = 0;
+        for (int i = 1; i < ks.length; i++) {
+            if (ks[i] >= ks[best]) {
                 best = i;
             }
         }
@@ -255,8 +229,8 @@ public class KAllocator {
         return best;
     }
 
-    private static int sum(int[] ks) {
-        int total = 0;
+    private static long sum(int[] ks) {
+        long total = 0;
         for (int k : ks) {
             total += k;
         }

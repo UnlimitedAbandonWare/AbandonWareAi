@@ -8,6 +8,8 @@ import com.example.lms.cfvm.RawSlotExtractor;
 import com.example.lms.debug.DebugEventLevel;
 import com.example.lms.debug.DebugEventStore;
 import com.example.lms.debug.DebugProbeType;
+import com.example.lms.orchestration.GachaBurstRunner;
+import com.example.lms.orchestration.GoldenRatioProfile;
 import com.example.lms.prompt.PromptContext;
 import com.example.lms.resilience.RagFailureBlackboxService;
 import com.example.lms.search.TraceStore;
@@ -56,6 +58,8 @@ import java.util.Set;
 public class ExtremeZBurstAspect {
 
     private static final Logger log = LoggerFactory.getLogger(ExtremeZBurstAspect.class);
+    private static final int MAX_QUERY_VARIANT_LENGTH = 120;
+    private static final int GACHA_SUFFIX_SPACE = 24;
 
     private final ObjectProvider<AnalyzeWebSearchRetriever> analyzeWebSearchRetrieverProvider;
     private final AnchorNarrower anchorNarrower;
@@ -65,6 +69,7 @@ public class ExtremeZBurstAspect {
     private final ObjectProvider<RagFailureBlackboxService> blackboxProvider;
     private final ObjectProvider<RetrievalBudgetGovernor> budgetGovernorProvider;
     private final ObjectProvider<CfvmFailureRecorder> cfvmFailureRecorderProvider;
+    private final GachaBurstRunner gachaBurstRunner = new GachaBurstRunner(GoldenRatioProfile.defaults());
 
     private final ThreadLocal<Boolean> reentryGuard = ThreadLocal.withInitial(() -> Boolean.FALSE);
 
@@ -124,6 +129,7 @@ public class ExtremeZBurstAspect {
     public Object aroundHybridRetrieve(ProceedingJoinPoint pjp) throws Throwable {
         // If a pipeline already executed, avoid double-expansion.
         if (TraceStore.get("orch.pipeline.executed") != null) {
+            traceAopSkip("pipeline_already_ran");
             return pjp.proceed();
         }
         // The canonical burst handler performs its own web/vector expansion. If it
@@ -189,11 +195,15 @@ public class ExtremeZBurstAspect {
         reentryGuard.set(Boolean.TRUE);
         try {
             baseObj = pjp.proceed();
+        } catch (Throwable error) {
+            trace("extremez.aop.observation", Map.of("skipReason", "base_retrieval_failed"));
+            throw error;
         } finally {
             reentryGuard.set(Boolean.FALSE);
         }
 
         if (!(baseObj instanceof List<?> rawList)) {
+            traceAopSkip("unexpected_base_result");
             return baseObj;
         }
 
@@ -208,6 +218,12 @@ public class ExtremeZBurstAspect {
         trace("extremez.minBaseDocs", minBaseDocs);
 
         Query originalQuery = extractQueryArg(pjp.getArgs());
+        Map<String, Object> metadata = QueryUtils.metadata(originalQuery);
+        if (deniesWeb(metadata.get("allowWeb")) || deniesWeb(metadata.get("useWebSearch"))
+                || deniesWeb(metadata.get("retrieval.web.enabled"))) {
+            traceSkip("request_web_disabled", baseSize, 0);
+            return baseObj;
+        }
         String qText = originalQuery == null ? "" : safeText(originalQuery.text());
         if (!qText.isBlank()) {
             trace("extremez.query.hash", safeHash(qText));
@@ -288,9 +304,13 @@ public class ExtremeZBurstAspect {
         List<Content> extra = new ArrayList<>();
         int failures = 0;
         int branches = 0;
+        int completed = 0;
+        boolean deadlineReached = false;
+        long fetchStartedNanos = System.nanoTime();
 
         for (String v : variants) {
             if (System.currentTimeMillis() > deadline) {
+                deadlineReached = true;
                 trace("extremez.deadline.hit", true);
                 break;
             }
@@ -301,6 +321,7 @@ public class ExtremeZBurstAspect {
                 if (r != null && !r.isEmpty()) {
                     extra.addAll(r);
                 }
+                completed++;
             } catch (Exception e) {
                 // fail-soft: ignore and keep going
                 failures++;
@@ -310,10 +331,23 @@ public class ExtremeZBurstAspect {
         }
         trace("extremez.extra.count", extra.size());
         trace("extremez.variant.failures", failures);
+        // Compatibility: this legacy key counted branches even for the serial AOP loop.
         trace("extremez.parallelBranchCount", branches);
+        Map<String, Object> observation = new LinkedHashMap<>();
+        observation.put("branchesAttempted", branches);
+        observation.put("branchesCompleted", completed);
+        observation.put("branchesFailed", failures);
+        observation.put("fetchElapsedMs", java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(
+                System.nanoTime() - fetchStartedNanos));
+        observation.put("deadlineReached", deadlineReached || System.currentTimeMillis() > deadline);
+        observation.put("baseCount", baseSize);
+        observation.put("extraCount", extra.size());
+        observation.put("rrfApplied", false);
 
         if (extra.isEmpty()) {
             traceSkip("extra_empty", baseSize, 0);
+            observation.put("skipReason", "extra_empty");
+            trace("extremez.aop.observation", observation);
             return baseObj;
         }
 
@@ -328,6 +362,9 @@ public class ExtremeZBurstAspect {
         }
 
         List<Content> merged = mergeAndDedupe(baseDocs, extra, maxMergedDocs);
+        observation.put("mergedCount", merged.size());
+        observation.put("documentGrowth", merged.size() > baseSize);
+        trace("extremez.aop.observation", observation);
         trace("extremez.merged.count", merged.size());
         trace("extremez.mergedDocCount", merged.size());
         trace("extremez.rrfApplied", false);
@@ -348,9 +385,11 @@ public class ExtremeZBurstAspect {
         if (a0 instanceof Query q) {
             return q;
         }
+        // The four-argument HybridRetriever overloads carry request hints in the final argument.
+        Map<String, Object> metadata = args.length == 4 ? QueryUtils.metadata(args[3]) : Map.of();
         if (a0 instanceof String s) {
             try {
-                return QueryUtils.buildQuery(s, Collections.emptyMap());
+                return QueryUtils.buildQuery(s, metadata);
             } catch (Exception e) {
                 traceFailure("extractQuery.string", e);
                 return null;
@@ -358,7 +397,7 @@ public class ExtremeZBurstAspect {
         }
         if (a0 instanceof List<?> list && !list.isEmpty() && list.get(0) instanceof String s0) {
             try {
-                return QueryUtils.buildQuery(s0, Collections.emptyMap());
+                return QueryUtils.buildQuery(s0, metadata);
             } catch (Exception e) {
                 traceFailure("extractQuery.list", e);
                 return null;
@@ -376,6 +415,16 @@ public class ExtremeZBurstAspect {
             }
         }
         return null;
+    }
+
+    private static boolean deniesWeb(Object value) {
+        if (value == null) {
+            return false;
+        }
+        return switch (value.toString().strip().toLowerCase(Locale.ROOT)) {
+            case "false", "0", "no" -> true;
+            default -> false;
+        };
     }
 
     private Integer extractLimitArg(Object[] args) {
@@ -466,6 +515,14 @@ public class ExtremeZBurstAspect {
                 "extremeZ.gachaVariants",
                 "queryBurst.gachaVariants",
                 "dualGear.gachaVariants");
+        String original = safeQueryVariant(originalQuery);
+        // The plan applier shares one generated list across its aliases. Keep explicit overrides.
+        if (raw == gctx.getPlanOverride("dualGear.gachaVariants") && raw instanceof List<?> generated
+                && "GACHA_BURST".equals(gctx.getPlanOverride("dualGear.mode"))) {
+            int end = Math.min(original.length(), MAX_QUERY_VARIANT_LENGTH - GACHA_SUFFIX_SPACE);
+            if (end > 0 && Character.isHighSurrogate(original.charAt(end - 1))) end--;
+            raw = gachaBurstRunner.variants(original.substring(0, end), Math.min(max, generated.size()));
+        }
         if (!(raw instanceof Iterable<?> iterable)) {
             trace("extremez.gachaVariants.plan.count", 0);
             return;
@@ -473,7 +530,6 @@ public class ExtremeZBurstAspect {
 
         List<String> hashes = new ArrayList<>();
         int added = 0;
-        String original = safeQueryVariant(originalQuery);
         for (Object item : iterable) {
             if (added >= max) {
                 break;
@@ -658,8 +714,8 @@ public class ExtremeZBurstAspect {
             return "";
         }
         v = v.replaceAll("\\s+", " ").trim();
-        if (v.length() > 120) {
-            v = v.substring(0, 120);
+        if (v.length() > MAX_QUERY_VARIANT_LENGTH) {
+            v = v.substring(0, MAX_QUERY_VARIANT_LENGTH);
         }
         return v;
     }
@@ -1248,12 +1304,21 @@ public class ExtremeZBurstAspect {
     }
 
     private void traceSkip(String reason, int baseCount, int extraCount) {
+        if (!"extra_empty".equals(reason)) {
+            traceAopSkip(reason);
+        }
         trace("extremez.skipReason", reason);
         trace("extremez.bypassReason", reason);
         trace("extremez.activation.reason", reason);
         trace("extremez.base.count", baseCount);
         trace("extremez.extra.count", extraCount);
         trace("extremez.activated", false);
+    }
+
+    private void traceAopSkip(String reason) {
+        if (!Boolean.TRUE.equals(reentryGuard.get())) {
+            trace("extremez.aop.observation", Map.of("skipReason", reason));
+        }
     }
 
     private static void traceFailure(String stage, Throwable e) {

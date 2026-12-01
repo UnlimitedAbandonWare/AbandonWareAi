@@ -13,6 +13,7 @@ import com.example.lms.config.ConfigValueGuards;
 import com.example.lms.llm.ModelRuntimeHealthTracker;
 import com.example.lms.llm.OpenAiCompatBaseUrl;
 import com.example.lms.llm.OpenAiEndpointCompatibility;
+import com.example.lms.llm.gateway.ChatFallbackPolicy;
 import com.example.lms.llm.gateway.LlmGatewayException;
 import com.example.lms.llm.gateway.LlmResponseTerminalException;
 import com.example.lms.llm.gateway.LlmGatewayFailureClassifier;
@@ -29,6 +30,7 @@ import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.data.message.SystemMessage;
 import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.data.message.TextContent;
+import dev.langchain4j.data.message.ImageContent;
 import dev.langchain4j.data.message.ToolExecutionResultMessage;
 import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.chat.request.ChatRequest;
@@ -77,6 +79,7 @@ public final class OpenAiResponsesChatModel implements ChatModel {
     private final ModelRuntimeHealthTracker.RequestAttemptRoute requestAttemptRoute;
     private final boolean typedRouterFailures;
     private final String reasoningEffort;
+    private String oauthResponseLength;
     private final Integer maxOutputTokens;
     private final Supplier<String> oauthAccessToken;
     private java.util.function.Consumer<LlmResponseTerminalException> oauthTerminalObserver = failure -> {};
@@ -84,8 +87,15 @@ public final class OpenAiResponsesChatModel implements ChatModel {
     public OpenAiResponsesChatModel(String baseUrl, String modelName, long timeoutMs,
             Supplier<String> oauthAccessToken,
             java.util.function.Consumer<LlmResponseTerminalException> terminalObserver) {
+        this(baseUrl, modelName, timeoutMs, oauthAccessToken, terminalObserver, null);
+    }
+
+    public OpenAiResponsesChatModel(String baseUrl, String modelName, long timeoutMs,
+            Supplier<String> oauthAccessToken,
+            java.util.function.Consumer<LlmResponseTerminalException> terminalObserver, String responseLength) {
         this(baseUrl, modelName, timeoutMs, oauthAccessToken);
         this.oauthTerminalObserver = java.util.Objects.requireNonNull(terminalObserver);
+        this.oauthResponseLength = responseLength;
     }
 
     /** OAuth transport; callers must supply a validated account binding. Bearers are never logged or cached. */
@@ -197,6 +207,7 @@ public final class OpenAiResponsesChatModel implements ChatModel {
 
     private ChatResponse chat(List<ChatMessage> messages, Integer requestMaxOutputTokens) {
         if (oauthAccessToken != null) return chatOAuth(messages);
+        ChatRunExecutionContext.rejectNonOAuthInference();
         SafeChatMessageLog.Summary messageSummary = SafeChatMessageLog.summarize(messages);
         if (messageSummary.imagePresent()) {
             String reasonCode = "vision_model_unavailable";
@@ -263,9 +274,10 @@ public final class OpenAiResponsesChatModel implements ChatModel {
             String out = extractAssistantText(json);
             boolean usable = StringUtils.hasText(out);
             ResponseState state = responseState(json, usable);
-            ChatResponseMetadata metadata = ChatResponseMetadata.builder()
-                    .id(responseId(json)).modelName(extractModelName(json))
-                    .tokenUsage(extractTokenUsage(json)).finishReason(state.finishReason()).build();
+            String observedModel = extractModelName(json);
+            var metadata = ChatResponseMetadata.builder()
+                    .id(responseId(json)).modelName(observedModel)
+                    .tokenUsage(extractTokenUsage(json)).finishReason(state.finishReason());
             boolean completed = state.reason() == null;
             recordRequestHttpExchange(
                     messages,
@@ -281,11 +293,11 @@ public final class OpenAiResponsesChatModel implements ChatModel {
                     elapsedMs(startedNanos));
             if (!completed) {
                 throw new LlmResponseTerminalException(state.reason(), state.failureClass(),
-                        usable ? out : null, metadata, state.status(), state.incompleteReason(), state.providerCode());
+                        usable ? out : null, metadata.build(), state.status(), state.incompleteReason(), state.providerCode());
             }
             return ChatResponse.builder()
                     .aiMessage(AiMessage.from(out))
-                    .metadata(metadata)
+                    .metadata(completionMetadata(metadata, state, observedModel))
                     .build();
 
         } catch (LlmGatewayException typedFailure) {
@@ -307,10 +319,13 @@ public final class OpenAiResponsesChatModel implements ChatModel {
             log.warn("OpenAI /responses failed: status={} modelHash={}",
                     wcre.getRawStatusCode(), com.example.lms.trace.SafeRedactor.hashValue(modelName));
             if (typedRouterFailures) {
-                throw typedProviderFailure(
-                        LlmGatewayFailureClassifier.hasNonReplayableReason(wcre)
-                                ? "insufficient_quota" : httpReasonCode(wcre.getRawStatusCode()),
-                        failureClass);
+                String reason = LlmGatewayFailureClassifier.hasNonReplayableReason(wcre)
+                        ? "insufficient_quota" : httpReasonCode(wcre.getRawStatusCode());
+                if ("responses_http_429".equals(reason)) {
+                    throw new LlmGatewayException("OpenAI Responses rate limited", failureClass, reason,
+                            ChatFallbackPolicy.retryAfterDelayMs(wcre, Long.MAX_VALUE));
+                }
+                throw typedProviderFailure(reason, failureClass);
             }
             String msg = ModelGuardSupport.buildExpectedFailureMessage(modelName, "/v1/responses", "ROUTE_RESPONSES")
                     + "httpStatus: " + wcre.getRawStatusCode() + "\n";
@@ -345,6 +360,9 @@ public final class OpenAiResponsesChatModel implements ChatModel {
                     "responses-route-error",
                     com.example.lms.trace.SafeRedactor.traceLabelOrFallback(e.getClass().getSimpleName(), "unknown"));
             if (typedRouterFailures) {
+                if (LlmGatewayFailureClassifier.isProvenConnectFailure(e)) {
+                    throw typedProviderFailure("responses_connect_rejected", LlmFailureClass.HEALTH_DOWN);
+                }
                 throw typedProviderFailure("responses_route_failure", failureClass);
             }
             String msg = ModelGuardSupport.buildExpectedFailureMessage(modelName, "/v1/responses", "ROUTE_RESPONSES")
@@ -383,7 +401,8 @@ public final class OpenAiResponsesChatModel implements ChatModel {
         try (var wait = ChatRunExecutionContext.interruptibleCall("jdk_http")) {
             if (timeoutMs <= 0) throw oauthFailure("chatgpt_oauth_deadline_exhausted", LlmFailureClass.TIMEOUT_SOFT, null);
             List<Map<String, Object>> input = responsesInput(messages);
-            Map<String, Object> payload = OpenAiEndpointCompatibility.chatGptResponsesPayload(modelName, input);
+            Map<String, Object> payload = OpenAiEndpointCompatibility.chatGptResponsesPayload(
+                    modelName, input, oauthResponseLength);
             String access = oauthAccessToken.get();
             if (ConfigValueGuards.isMissing(access))
                 throw oauthFailure("chatgpt_oauth_credential_unavailable", LlmFailureClass.AUTH_MISSING, null);
@@ -391,32 +410,22 @@ public final class OpenAiResponsesChatModel implements ChatModel {
             if (!acceptedRun && remainingMs <= 0)
                 throw oauthFailure("chatgpt_oauth_deadline_exhausted", LlmFailureClass.TIMEOUT_SOFT, null);
             OAuthStream stream = new OAuthStream();
-            phase.mark("http_start");
-            client.post().uri(responsesUrl).header(HttpHeaders.AUTHORIZATION, "Bearer " + access)
-                    .accept(MediaType.TEXT_EVENT_STREAM).bodyValue(payload)
-                    .exchangeToFlux(response -> {
-                        phase.httpStatus = response.statusCode().value();
-                        String rawType = response.headers().asHttpHeaders().getFirst(HttpHeaders.CONTENT_TYPE);
-                        phase.contentType = safeOAuthContentType(rawType);
-                        phase.mark("http_headers");
-                        if (response.statusCode().isError()) return response.createException().flatMapMany(reactor.core.publisher.Flux::error);
-                        var observed = response.mutate().body(bytes -> bytes.doOnNext(buffer -> {
-                            if (phase.firstByte.compareAndSet(false, true)) phase.mark("http_first_byte");
-                        })).build();
-                        MediaType type;
-                        try { type = rawType == null ? MediaType.APPLICATION_OCTET_STREAM : MediaType.parseMediaType(rawType); }
-                        catch (IllegalArgumentException invalid) {
-                            return oauthUnexpectedBody(observed);
-                        }
-                        if (MediaType.TEXT_EVENT_STREAM.isCompatibleWith(type))
-                            return observed.bodyToFlux(new ParameterizedTypeReference<ServerSentEvent<String>>() {});
-                        boolean json = "application".equals(type.getType())
-                                && ("json".equals(type.getSubtype()) || type.getSubtype().endsWith("+json"));
-                        if (json) return oauthJsonBody(observed.bodyToFlux(org.springframework.core.io.buffer.DataBuffer.class), stream, phase);
-                        if (rawType == null || MediaType.TEXT_PLAIN.isCompatibleWith(type)
-                                || MediaType.APPLICATION_OCTET_STREAM.isCompatibleWith(type))
-                            return oauthSniffedBody(observed, stream, phase);
-                        return oauthUnexpectedBody(observed);
+            var applied = new java.util.concurrent.atomic.AtomicReference<>(payload);
+            var requestBudget = com.abandonware.ai.addons.budget.TimeBudgetContext.get();
+            oauthEvents(access, payload, stream, phase)
+                    .onErrorResume(WebClientResponseException.class, failure -> {
+                        String option = rejectedOAuthOption(failure, payload);
+                        if (option == null || phase.firstByte.get() || phase.firstEvent.get()
+                                || (requestBudget != null && (requestBudget.cancelled() || requestBudget.remainingMillis() <= 0)))
+                            return reactor.core.publisher.Flux.error(failure);
+                        var retry = new java.util.LinkedHashMap<>(payload);
+                        retry.remove(option);
+                        applied.set(retry);
+                        phase.rejectedOption = option;
+                        phase.mark("option_rejected");
+                        phase.httpStatus = 0;
+                        phase.contentType = null;
+                        return oauthEvents(access, retry, stream, phase);
                     })
                     .doOnNext(event -> {
                         if (phase.firstEvent.compareAndSet(false, true)) phase.mark("sse_first_event");
@@ -428,35 +437,62 @@ public final class OpenAiResponsesChatModel implements ChatModel {
                             : completion.timeout(Duration.ofMillis(remainingMs))).block();
             if (!stream.terminal)
                 throw oauthFailure("chatgpt_oauth_stream_interrupted", LlmFailureClass.PROVIDER_ERROR, null);
-            return oauthResponse(stream.completedJson);
+            var response = oauthResponse(stream.completedJson);
+            phase.recordUsage(response.tokenUsage());
+            recordOAuthOptions(applied.get(), stream.completedJson, phase.rejectedOption);
+            return response;
         } catch (LlmResponseTerminalException terminal) {
-            observeOauthTerminal(terminal);
+            if (terminal.metadata() != null) phase.recordUsage(terminal.metadata().tokenUsage());
+            observeOauthTerminal(terminal, terminal.getCause());
             throw terminal;
         } catch (WebClientResponseException http) {
             String code = null;
             try { code = safeProviderCode(mapper.readTree(http.getResponseBodyAsString()).path("error")); }
-            catch (Exception ignored) { /* Admission may have a detail-only or non-JSON body. */ }
+            catch (Exception ignored) { /* Admission may have a detail-only or non-JSON body. */
+                log.debug("oauth http error body not JSON; status-only reason kept", ignored); }
             var terminal = oauthFailure("chatgpt_oauth_http_" + http.getStatusCode().value(), FAILURE_CLASSIFIER.classify(http), code);
-            observeOauthTerminal(terminal);
+            observeOauthTerminal(terminal, http);
             throw terminal;
         } catch (Exception error) {
             if (error instanceof InterruptedException || Thread.currentThread().isInterrupted()) Thread.currentThread().interrupt();
             Throwable cause = error;
             boolean deadline = false;
             boolean readStall = false;
-            for (int i = 0; cause != null && i < 8; i++, cause = cause.getCause()) {
-                if (cause instanceof io.netty.handler.timeout.ReadTimeoutException) { readStall = true; break; }
-                if (cause instanceof java.util.concurrent.TimeoutException) { deadline = true; break; }
+            WebClientResponseException upstreamHttp = null;
+            for (int i = 0; cause != null && i < 8; i++) {
+                if (cause instanceof WebClientResponseException wcre && upstreamHttp == null) upstreamHttp = wcre;
+                if (cause instanceof io.netty.handler.timeout.ReadTimeoutException) readStall = true;
+                if (cause instanceof java.util.concurrent.TimeoutException) deadline = true;
+                Throwable next = cause.getCause();
+                if (next == cause) break;
+                cause = next;
             }
+            if (upstreamHttp != null) {
+                phase.httpStatus = upstreamHttp.getStatusCode().value();
+                String code = null;
+                try { code = safeProviderCode(mapper.readTree(upstreamHttp.getResponseBodyAsString()).path("error")); }
+                catch (Exception ignored) { /* Detail-only or non-JSON error bodies keep the status-only reason. */
+                    log.debug("upstream http error body not JSON; status-only reason kept", ignored); }
+                phase.mark("upstream_http_error");
+                var terminal = oauthFailure("chatgpt_oauth_http_" + upstreamHttp.getStatusCode().value(),
+                        FAILURE_CLASSIFIER.classify(upstreamHttp), code);
+                observeOauthTerminal(terminal, error);
+                throw terminal;
+            }
+            boolean connectRejected = !readStall && !deadline && phase.httpStatus <= 0 && !phase.firstByte.get()
+                    && LlmGatewayFailureClassifier.isProvenConnectFailure(error);
             String reason = readStall ? "chatgpt_oauth_read_stall"
+                    : connectRejected ? "chatgpt_oauth_connect_rejected"
                     : deadline ? "chatgpt_oauth_deadline_exhausted" : "chatgpt_oauth_request_failed";
             phase.mark(readStall ? phase.httpStatus > 0 ? "read_stall" : "before_headers_timeout"
                     : deadline ? phase.httpStatus > 0 ? "awaiting_terminal_timeout" : "before_headers_timeout" : "transport_error");
             if (readStall) {
                 TraceStore.put("chatgpt.oauth.timeoutSource", "OpenAiResponsesChatModel.responseTimeout");
             }
-            var terminal = oauthFailure(reason, (deadline || readStall) ? LlmFailureClass.TIMEOUT_SOFT : FAILURE_CLASSIFIER.classify(error), null);
-            observeOauthTerminal(terminal);
+            LlmFailureClass failureClass = connectRejected ? LlmFailureClass.HEALTH_DOWN
+                    : (deadline || readStall) ? LlmFailureClass.TIMEOUT_SOFT : FAILURE_CLASSIFIER.classify(error);
+            var terminal = oauthFailure(reason, failureClass, null);
+            observeOauthTerminal(terminal, error);
             throw terminal;
         } finally {
             TraceStore.put("chatgpt.oauth.phase", phase.last);
@@ -464,21 +500,126 @@ public final class OpenAiResponsesChatModel implements ChatModel {
             TraceStore.put("chatgpt.oauth.firstByteObserved", phase.firstByte.get());
             TraceStore.put("chatgpt.oauth.firstEventObserved", phase.firstEvent.get());
             TraceStore.put("chatgpt.oauth.firstDeltaObserved", phase.firstDelta.get());
+            if (phase.rejectedOption != null) {
+                TraceStore.put("chatgpt.oauth.options.dropped", phase.rejectedOption);
+                com.example.lms.search.RequestTrace.emit("oauth.options", "option_fallback",
+                        "rejectedStatus=400;dropped=" + phase.rejectedOption + ";terminalHttpStatus=" + phase.httpStatus);
+            }
         }
+    }
+
+    private reactor.core.publisher.Flux<ServerSentEvent<String>> oauthEvents(String access, Map<String, Object> payload,
+            OAuthStream stream, OAuthPhase phase) {
+        phase.mark("http_start");
+        return client.post().uri(responsesUrl).header(HttpHeaders.AUTHORIZATION, "Bearer " + access)
+                .httpRequest(request -> phase.transportStarted())
+                .accept(MediaType.TEXT_EVENT_STREAM).bodyValue(payload)
+                .exchangeToFlux(response -> {
+                    if (phase.transport != null) phase.transport.responseReceived();
+                    phase.httpStatus = response.statusCode().value();
+                    String rawType = response.headers().asHttpHeaders().getFirst(HttpHeaders.CONTENT_TYPE);
+                    phase.contentType = safeOAuthContentType(rawType);
+                    phase.mark("http_headers");
+                    if (response.statusCode().isError())
+                        return response.createException().flatMapMany(reactor.core.publisher.Flux::error);
+                    var observed = response.mutate().body(bytes -> bytes.doOnNext(buffer -> {
+                        if (phase.firstByte.compareAndSet(false, true)) phase.mark("http_first_byte");
+                    })).build();
+                    MediaType type;
+                    try { type = rawType == null ? MediaType.APPLICATION_OCTET_STREAM : MediaType.parseMediaType(rawType); }
+                    catch (IllegalArgumentException invalid) { return oauthUnexpectedBody(observed); }
+                    if (MediaType.TEXT_EVENT_STREAM.isCompatibleWith(type))
+                        return observed.bodyToFlux(new ParameterizedTypeReference<ServerSentEvent<String>>() {});
+                    boolean json = "application".equals(type.getType())
+                            && ("json".equals(type.getSubtype()) || type.getSubtype().endsWith("+json"));
+                    if (json) return oauthJsonBody(observed.bodyToFlux(org.springframework.core.io.buffer.DataBuffer.class), stream, phase);
+                    if (rawType == null || MediaType.TEXT_PLAIN.isCompatibleWith(type)
+                            || MediaType.APPLICATION_OCTET_STREAM.isCompatibleWith(type))
+                        return oauthSniffedBody(observed, stream, phase);
+                    return oauthUnexpectedBody(observed);
+                });
+    }
+
+    private String rejectedOAuthOption(WebClientResponseException failure, Map<String, Object> payload) {
+        if (failure.getStatusCode().value() != 400 || !(payload.containsKey("reasoning") || payload.containsKey("text")))
+            return null;
+        try {
+            var error = mapper.readTree(failure.getResponseBodyAsString()).path("error");
+            if (!java.util.Set.of("unsupported_parameter", "unsupported_value", "unknown_parameter").contains(
+                    error.path("code").asText(""))) return null;
+            String option = switch (error.path("param").asText("")) {
+                case "reasoning", "reasoning.effort" -> "reasoning";
+                case "text.verbosity" -> "text";
+                default -> null;
+            };
+            return option != null && payload.containsKey(option) ? option : null;
+        } catch (java.io.IOException invalid) {
+            return null;
+        }
+    }
+
+    private void recordOAuthOptions(Map<String, Object> sent, String completedJson, String dropped) {
+        if (!(sent.containsKey("reasoning") || sent.containsKey("text") || dropped != null)) return;
+        var options = mapper.valueToTree(sent);
+        String effort = options.path("reasoning").path("effort").asText("none_sent");
+        String verbosity = options.path("text").path("verbosity").asText("none_sent");
+        boolean observedEffort = false;
+        boolean observedVerbosity = false;
+        try {
+            var response = mapper.readTree(completedJson);
+            observedEffort = effort.equals(response.path("reasoning").path("effort").asText(""));
+            observedVerbosity = verbosity.equals(response.path("text").path("verbosity").asText(""));
+        } catch (java.io.IOException ignored) {
+            // Completion can succeed without an echoed option.
+        }
+        TraceStore.put("chatgpt.oauth.options.effortSent", effort);
+        TraceStore.put("chatgpt.oauth.options.verbositySent", verbosity);
+        TraceStore.put("chatgpt.oauth.options.effortEchoed", observedEffort);
+        TraceStore.put("chatgpt.oauth.options.verbosityEchoed", observedVerbosity);
+        TraceStore.put("chatgpt.oauth.options.completed", true);
+        com.example.lms.search.RequestTrace.emit("oauth.options", "accepted",
+                "effort=" + effort + ";verbosity=" + verbosity + ";effortEchoed=" + observedEffort
+                        + ";verbosityEchoed=" + observedVerbosity + ";fallback=" + (dropped == null ? "none" : dropped));
     }
 
     private ChatResponse oauthResponse(String json) {
         String text = extractAssistantText(json);
         ResponseState state = responseState(json, StringUtils.hasText(text));
-        ChatResponseMetadata metadata = ChatResponseMetadata.builder().id(responseId(json))
-                .modelName(extractModelName(json)).tokenUsage(extractTokenUsage(json)).finishReason(state.finishReason()).build();
+        String observedModel = extractModelName(json);
+        var metadata = ChatResponseMetadata.builder().id(responseId(json))
+                .modelName(observedModel).tokenUsage(extractTokenUsage(json)).finishReason(state.finishReason());
         if (state.reason() != null)
-            throw new LlmResponseTerminalException(state.reason(), state.failureClass(), null, metadata,
+            throw new LlmResponseTerminalException(state.reason(), state.failureClass(),
+                    "max_output_tokens".equals(state.incompleteReason()) ? text : null, metadata.build(),
                     state.status(), state.incompleteReason(), state.providerCode());
-        ChatResponse observed = ChatResponse.builder().aiMessage(AiMessage.from(text)).metadata(metadata).build();
+        ChatResponse observed = ChatResponse.builder().aiMessage(AiMessage.from(text))
+                .metadata(completionMetadata(metadata, state, observedModel)).build();
         com.example.lms.dto.GenerationObservation.capture(observed, "chatgpt_oauth",
                 com.example.lms.trace.SafeRedactor.hashValue(responsesUrl), 0, null).store();
         return observed;
+    }
+
+    private static ChatResponseMetadata completionMetadata(ChatResponseMetadata.Builder<?> metadata,
+            ResponseState state, String observedModel) {
+        if (state.verifiedCompletionEnvelope() && StringUtils.hasText(observedModel)
+                && !"unknown".equalsIgnoreCase(observedModel)) {
+            return new VerifiedCompletionMetadata(metadata);
+        }
+        return metadata.build();
+    }
+
+    /** Proof of a single validated Responses completion, carried with its own metadata. */
+    public static boolean hasVerifiedTextCompletion(ChatResponse response) {
+        return response != null && response.metadata() instanceof VerifiedCompletionMetadata
+                && response.finishReason() == FinishReason.STOP
+                && response.aiMessage() != null && !response.aiMessage().hasToolExecutionRequests()
+                && StringUtils.hasText(response.aiMessage().text());
+    }
+
+    private static final class VerifiedCompletionMetadata extends ChatResponseMetadata {
+        private VerifiedCompletionMetadata(Builder<?> builder) {
+            super(builder);
+        }
     }
 
     private static String safeOAuthContentType(String rawType) {
@@ -533,7 +674,7 @@ public final class OpenAiResponsesChatModel implements ChatModel {
                 prefix.append((char) (value & 0xff));
             }
             String lead = prefix.toString().stripLeading();
-            return lead.startsWith("{") || lead.startsWith("event:") || lead.startsWith("data:")
+            return lead.startsWith("{") || lead.startsWith(":") || lead.startsWith("event:") || lead.startsWith("data:")
                     || prefix.length() == 64
                     || !("event:".startsWith(lead) || "data:".startsWith(lead));
         }).switchOnFirst((signal, chunks) -> {
@@ -544,38 +685,76 @@ public final class OpenAiResponsesChatModel implements ChatModel {
             var body = chunks.concatMapIterable(group -> group)
                     .<org.springframework.core.io.buffer.DataBuffer>map(bytes -> org.springframework.core.io.buffer.DefaultDataBufferFactory.sharedInstance.wrap(bytes));
             if (lead.startsWith("{")) return oauthJsonBody(body, stream, phase);
-            if (lead.startsWith("event:") || lead.startsWith("data:"))
+            if (lead.startsWith(":") || lead.startsWith("event:") || lead.startsWith("data:"))
                 return response.mutate().headers(headers -> headers.setContentType(MediaType.TEXT_EVENT_STREAM))
-                        .body(body).build().bodyToFlux(new ParameterizedTypeReference<ServerSentEvent<String>>() {});
+                        .body(ignored -> body).build().bodyToFlux(new ParameterizedTypeReference<ServerSentEvent<String>>() {});
             return reactor.core.publisher.Flux.error(
                     oauthFailure("chatgpt_oauth_unexpected_content_type", LlmFailureClass.PROVIDER_ERROR, null));
         });
     }
 
     private static final class OAuthPhase {
+        volatile String rejectedOption;
+        private final ChatRunExecutionContext.OAuthTransportObservation transport = ChatRunExecutionContext.observeOAuthTransport();
         private final long started;
         private final String requestHash;
         private final java.util.concurrent.atomic.AtomicBoolean firstByte = new java.util.concurrent.atomic.AtomicBoolean();
         private final java.util.concurrent.atomic.AtomicBoolean firstEvent = new java.util.concurrent.atomic.AtomicBoolean();
         private final java.util.concurrent.atomic.AtomicBoolean firstDelta = new java.util.concurrent.atomic.AtomicBoolean();
         private volatile int httpStatus;
+        private volatile int transportSequence;
+        private volatile long transportStartedNs;
         private String contentType = "absent";
         private volatile String last = "adapter_entry";
         OAuthPhase(long started, String requestHash) { this.started = started; this.requestHash = requestHash; }
+        void transportStarted() {
+            if (transport == null) return;
+            transportStartedNs = System.nanoTime();
+            transportSequence = transport.started();
+            mark("send_observed");
+        }
+        void recordUsage(TokenUsage usage) {
+            if (transportSequence == 0 || usage == null) return;
+            log.info("[chat-oauth-usage] requestHash={} sequence={} purpose={} elapsedMs={} inputTokens={} outputTokens={} totalTokens={}",
+                    requestHash, transportSequence, transport.purpose(),
+                    java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - transportStartedNs),
+                    usage.inputTokenCount(), usage.outputTokenCount(), usage.totalTokenCount());
+        }
         void mark(String stage) {
             last = stage;
-            log.info("[plan9-oauth-phase] phase={} count=1 requestHash={} atEpochMs={} elapsedMs={} httpStatus={}{}",
-                    stage, requestHash, System.currentTimeMillis(), (System.nanoTime()-started)/1_000_000L, httpStatus,
-                    "http_headers".equals(stage) ? " contentType=" + contentType : "");
+            long now = System.nanoTime();
+            int sequence = "http_start".equals(stage) ? 0 : transportSequence;
+            long wireElapsedMs = sequence == 0 ? -1 : (now - transportStartedNs) / 1_000_000L;
+            log.info("[plan9-oauth-phase] phase={} count=1 requestHash={} atEpochMs={} elapsedMs={} httpStatus={}{} sequence={} purpose={} wireElapsedMs={}",
+                    stage, requestHash, System.currentTimeMillis(), (now-started)/1_000_000L, httpStatus,
+                    "http_headers".equals(stage) ? " contentType=" + contentType : "", sequence,
+                    transport == null ? "outside_owned_chat" : transport.purpose(), wireElapsedMs);
         }
     }
 
-    private void observeOauthTerminal(LlmResponseTerminalException terminal) {
+    private void observeOauthTerminal(LlmResponseTerminalException terminal, Throwable upstream) {
         ChatRunExecutionContext run = ChatRunExecutionContext.current();
-        log.info("[AWX] timeoutSource=OpenAiResponsesChatModel.chatOAuth phase=provider_terminal runHash={} requestHash={} reasonCode={} failureClass={} action=no_replay",
+        int upstreamStatus = -1;
+        Throwable root = upstream;
+        Throwable probe = upstream;
+        for (int i = 0; probe != null && i < 8; i++) {
+            if (probe instanceof WebClientResponseException httpError) upstreamStatus = httpError.getStatusCode().value();
+            root = probe;
+            Throwable next = probe.getCause();
+            if (next == probe) break;
+            probe = next;
+        }
+        String rootCause = root == null ? "none"
+                : SafeRedactor.traceLabelOrFallback(root.getClass().getSimpleName(), "unknown");
+        String rootMessage = root == null || root.getMessage() == null ? "none"
+                : SafeRedactor.safeMessage(root.getMessage(), 120);
+        if (upstreamStatus > 0) TraceStore.put("chatgpt.oauth.upstreamHttpStatus", upstreamStatus);
+        TraceStore.put("chatgpt.oauth.rootCause", rootCause);
+        log.info("[AWX] timeoutSource=OpenAiResponsesChatModel.chatOAuth phase=provider_terminal runHash={} requestHash={} reasonCode={} failureClass={} upstreamHttpStatus={} rootCause={} rootMessage={} action=no_replay",
                 run == null ? "not_observed" : run.redactedRunIdentity(),
                 SafeRedactor.hashValueOrPreserve(org.slf4j.MDC.get("x-request-id")),
-                terminal.reasonCode(), terminal.failureClass().name());
+                terminal.reasonCode(), terminal.failureClass().name(),
+                upstreamStatus > 0 ? upstreamStatus : "none", rootCause, rootMessage);
         try { oauthTerminalObserver.accept(terminal); }
         catch (RuntimeException unavailable) {
             TraceStore.put("chatgpt.oauth.terminalObserver", "evidence_needed");
@@ -586,6 +765,8 @@ public final class OpenAiResponsesChatModel implements ChatModel {
         private static final int MAX_CHARS = 2_000_000;
         private int chars, events;
         private final StringBuilder deltas = new StringBuilder();
+        private final ChatRunExecutionContext.ProviderStreamObservation displayText = ChatRunExecutionContext.providerStreamObservation();
+        private long lastTextSequence = -1;
         private boolean terminal;
         private String completedJson;
 
@@ -601,14 +782,24 @@ public final class OpenAiResponsesChatModel implements ChatModel {
                     throw oauthFailure("chatgpt_oauth_invalid_event", LlmFailureClass.PROVIDER_ERROR, null);
                 switch (type) {
                     case "response.output_text.delta" -> {
+                        if (node.has("sequence_number")) {
+                            var sequence = node.path("sequence_number");
+                            if (!sequence.isIntegralNumber() || !sequence.canConvertToLong() || sequence.asLong() < 0)
+                                throw oauthFailure("chatgpt_oauth_invalid_event", LlmFailureClass.PROVIDER_ERROR, null);
+                            if (sequence.asLong() <= lastTextSequence) return;
+                            lastTextSequence = sequence.asLong();
+                        }
                         if (!node.path("delta").isTextual())
                             throw oauthFailure("chatgpt_oauth_invalid_event", LlmFailureClass.PROVIDER_ERROR, null);
-                        deltas.append(node.path("delta").asText());
+                        String delta = node.path("delta").asText();
+                        deltas.append(delta);
+                        if (displayText != null) displayText.accept(delta);
                     }
                     case "response.completed" -> {
                         var response = node.path("response");
                         if (!response.isObject() || !"completed".equals(response.path("status").asText()))
                             throw oauthFailure("chatgpt_oauth_invalid_completion", LlmFailureClass.PROVIDER_ERROR, null);
+                        if (displayText != null) displayText.completeEventReceived();
                         var copy = ((com.fasterxml.jackson.databind.node.ObjectNode) response).deepCopy();
                         if (!StringUtils.hasText(extractAssistantText(copy.toString())) && !deltas.isEmpty())
                             copy.put("output_text", deltas.toString());
@@ -625,13 +816,16 @@ public final class OpenAiResponsesChatModel implements ChatModel {
                                 .id(responseId(json)).modelName(extractModelName(json))
                                 .tokenUsage(extractTokenUsage(json))
                                 .finishReason(responseState(json, false).finishReason()).build();
+                        String partial = "max_output_tokens".equals(incomplete) ? extractAssistantText(json) : null;
+                        if ("max_output_tokens".equals(incomplete) && !StringUtils.hasText(partial) && !deltas.isEmpty()) partial = deltas.toString();
                         throw new LlmResponseTerminalException("chatgpt_oauth_" + type.replace('.', '_'),
                                 "response.cancelled".equals(type) ? LlmFailureClass.CANCELLED_NEUTRAL : LlmFailureClass.PROVIDER_ERROR,
-                                null, metadata, status, incomplete, code);
+                                partial, metadata, status, incomplete, code);
                     }
                     default -> { /* Forward-compatible nonterminal lifecycle events. */ }
                 }
-            } catch (LlmResponseTerminalException terminal) { throw terminal; }
+            } catch (java.util.concurrent.CancellationException cancelled) { throw cancelled; }
+            catch (LlmResponseTerminalException terminal) { throw terminal; }
             catch (Exception malformed) {
                 throw oauthFailure("chatgpt_oauth_invalid_event", LlmFailureClass.PROVIDER_ERROR, null);
             }
@@ -674,13 +868,21 @@ public final class OpenAiResponsesChatModel implements ChatModel {
                 item.put("role", "user");
                 List<Map<String, Object>> content = new java.util.ArrayList<>();
                 for (var part : user.contents()) {
-                    if (!(part instanceof TextContent text)) {
+                    if (part instanceof TextContent text) {
+                        Map<String, Object> textPart = new LinkedHashMap<>();
+                        textPart.put("type", "input_text");
+                        textPart.put("text", text.text());
+                        content.add(textPart);
+                    } else if (part instanceof ImageContent image
+                            && StringUtils.hasText(image.image().base64Data())
+                            && image.image().mimeType() != null
+                            && java.util.Set.of("image/jpeg", "image/png", "image/webp", "image/gif")
+                                    .contains(image.image().mimeType())) {
+                        content.add(Map.of("type", "input_image", "image_url",
+                                "data:" + image.image().mimeType() + ";base64," + image.image().base64Data()));
+                    } else {
                         throw unsupportedInput("responses_content_unsupported");
                     }
-                    Map<String, Object> textPart = new LinkedHashMap<>();
-                    textPart.put("type", "input_text");
-                    textPart.put("text", text.text());
-                    content.add(textPart);
                 }
                 item.put("content", content);
             } else {
@@ -692,7 +894,8 @@ public final class OpenAiResponsesChatModel implements ChatModel {
     }
 
     private record ResponseState(String status, String reason, FinishReason finishReason,
-            LlmFailureClass failureClass, String incompleteReason, String providerCode) {}
+            LlmFailureClass failureClass, String incompleteReason, String providerCode,
+            boolean verifiedCompletionEnvelope) {}
 
     private ResponseState responseState(String json, boolean hasText) {
         try {
@@ -724,7 +927,7 @@ public final class OpenAiResponsesChatModel implements ChatModel {
                 for (var item : root.path("output")) {
                     if ("function_call".equals(item.path("type").asText())) {
                         return new ResponseState(status, "responses_tools_unsupported", null,
-                                LlmFailureClass.BAD_REQUEST, incomplete, null);
+                                LlmFailureClass.BAD_REQUEST, incomplete, null, false);
                     }
                     for (var content : item.path("content")) {
                         if ("refusal".equals(content.path("type").asText())) {
@@ -736,7 +939,9 @@ public final class OpenAiResponsesChatModel implements ChatModel {
             if (reason == null && !hasText) return contractError();
             String code = root.path("error").path("code").asText(null);
             if (code != null && !code.matches("[a-z0-9_]{1,64}")) code = null;
-            return new ResponseState(status, reason, finish, failure, incomplete, code);
+            boolean verifiedCompletionEnvelope = reason == null && finish == FinishReason.STOP
+                    && !root.hasNonNull("error") && !root.hasNonNull("incomplete_details");
+            return new ResponseState(status, reason, finish, failure, incomplete, code, verifiedCompletionEnvelope);
         } catch (Exception invalid) {
             return contractError();
         }
@@ -744,7 +949,7 @@ public final class OpenAiResponsesChatModel implements ChatModel {
 
     private static ResponseState contractError() {
         return new ResponseState("unknown", "responses_contract_error", null,
-                LlmFailureClass.PROVIDER_ERROR, null, null);
+                LlmFailureClass.PROVIDER_ERROR, null, null, false);
     }
 
     private String responseId(String json) {

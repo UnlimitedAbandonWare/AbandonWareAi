@@ -2045,7 +2045,7 @@ public class LlmRouterAspect {
         }
 
         String routeCredential = resolveRouteCredentialEnv(cfg);
-        String apiKey = routeCredential != null
+        String apiKey = (routeCredential != null)
                 ? routeCredential
                 : resolveApiKeyForBaseUrl(baseUrl, cfg.getProvider());
         boolean localGatewayRoute = isLocalEligibilityProvider(cfg.getProvider());
@@ -2950,7 +2950,7 @@ public class LlmRouterAspect {
             if (!success && safeFailureClass == LlmFailureClass.RATE_LIMIT_COOLDOWN) {
                 retryAfterMs = resolveRateLimitCooldownMs(failure, cloudProvider != null);
             }
-            if (bandit != null) {
+            if (bandit != null && !cancelledNeutral) {
                 bandit.recordOutcome(key, success, latencyMs, safeFailureClass, retryAfterMs);
             }
             if (healthTracker != null && cloudProvider != null && routeConfig != null) {
@@ -2967,8 +2967,8 @@ public class LlmRouterAspect {
                 }
             }
             try {
-                TraceStore.put("llmrouter.bandit.rewardRecorded", true);
-                TraceStore.put("llmrouter.bandit.reward", success ? "success" : "fail");
+                TraceStore.put("llmrouter.bandit.rewardRecorded", !cancelledNeutral);
+                TraceStore.put("llmrouter.bandit.reward", cancelledNeutral ? "neutral" : success ? "success" : "fail");
                 TraceStore.put("llmrouter.bandit.failureClass",
                         safeFailureClass.name().toLowerCase(Locale.ROOT));
                 TraceStore.put("llmrouter.bandit.latencyMs", latencyMs);

@@ -213,12 +213,14 @@ public final class FailurePatternOrchestrator {
                 if (rf.tsEpochMillis < sinceEpochMillis) {
                     continue;
                 }
-                if (sid != null && rf.sid != null && !sid.equals(rf.sid)) {
+                boolean callerHasSid = sid != null && !sid.isBlank();
+                boolean eventHasSid = rf.sid != null && !rf.sid.isBlank();
+                if (callerHasSid) {
+                    if (!eventHasSid || !sid.equals(rf.sid)) {
+                        continue;
+                    }
+                } else if (eventHasSid) {
                     continue;
-                }
-                // If sid is provided but the event has no sid, include it (best-effort).
-                if (sid != null && rf.sid == null) {
-                    // keep
                 }
                 out.add(rf.match);
             }

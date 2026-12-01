@@ -1,5 +1,10 @@
 package ai.abandonware.nova.orch.aop;
 
+import static ai.abandonware.nova.orch.aop.WebFailSoftTraceValues.castList;
+import static ai.abandonware.nova.orch.aop.WebFailSoftTraceValues.firstNonNull;
+import static ai.abandonware.nova.orch.aop.WebFailSoftTraceValues.stringOrNull;
+import static ai.abandonware.nova.orch.aop.WebFailSoftTraceValues.toLong;
+
 import ai.abandonware.nova.config.NovaWebFailSoftProperties;
 import ai.abandonware.nova.orch.ecosystem.EcosystemBufferPool;
 import ai.abandonware.nova.orch.web.RateLimitBackoffCoordinator;
@@ -24,6 +29,7 @@ import com.example.lms.service.NaverSearchService;
 import com.example.lms.service.guard.GuardContext;
 import com.example.lms.service.guard.GuardContextHolder;
 import com.example.lms.service.soak.metrics.SoakWebKpiMinuteSummaryLogger;
+import com.example.lms.service.rag.SelfAskSearchBudget;
 import com.example.lms.service.rag.auth.AuthorityScorer;
 import com.example.lms.service.rag.auth.DomainProfileLoader;
 import com.example.lms.domain.enums.RerankSourceCredibility;
@@ -211,8 +217,7 @@ public class WebFailSoftSearchAspect {
             raw = castList(pjp.proceed(new Object[] { canonical, topK }));
         } catch (RuntimeException e) {
             WebFailSoftFailureTrace.recordInitialHybridFailure("search", e, canonical);
-            summarizeAwaitEventsForTrace();
-            maybeApplyProviderBackoffFromAwaitSummary();
+            SearchAwaitBackoffPolicy.publish(backoffCoordinatorProvider);
             return List.of();
         }
         List<String> staged = applyStages(raw, ctx, aug, topK, canonical);
@@ -227,8 +232,7 @@ public class WebFailSoftSearchAspect {
             } catch (Exception ignore) {
                 WebFailSoftTraceSuppressions.trace("boundedRoute.extraCallsTrace", ignore);
             }
-            summarizeAwaitEventsForTrace();
-            maybeApplyProviderBackoffFromAwaitSummary();
+            SearchAwaitBackoffPolicy.publish(backoffCoordinatorProvider);
             return staged == null ? List.of() : staged;
         }
 
@@ -638,8 +642,7 @@ public class WebFailSoftSearchAspect {
             // we start
             // extra calls, so we don't loop on the same timebox failures inside one
             // request.
-            summarizeAwaitEventsForTrace();
-            maybeApplyProviderBackoffFromAwaitSummary();
+            SearchAwaitBackoffPolicy.publish(backoffCoordinatorProvider);
 
             for (String q2 : aug.queries()) {
                 if (q2 == null || q2.isBlank())
@@ -657,8 +660,7 @@ public class WebFailSoftSearchAspect {
                     // subsequent extra calls
                     // can skip the repeatedly timing-out provider instead of looping on timebox
                     // failures.
-                    summarizeAwaitEventsForTrace();
-                    maybeApplyProviderBackoffFromAwaitSummary();
+                    SearchAwaitBackoffPolicy.publish(backoffCoordinatorProvider);
 
                     if (staged2 != null && !staged2.isEmpty()) {
                         TraceStore.put("web.failsoft.extraQuery", SafeRedactor.diagnosticValue("web.failsoft.extraQuery", q2, 240));
@@ -681,8 +683,7 @@ public class WebFailSoftSearchAspect {
             }
         }
 
-        summarizeAwaitEventsForTrace();
-        maybeApplyProviderBackoffFromAwaitSummary();
+        SearchAwaitBackoffPolicy.publish(backoffCoordinatorProvider);
         return staged;
     }
 
@@ -746,8 +747,7 @@ public class WebFailSoftSearchAspect {
             obj = pjp.proceed(new Object[] { canonical, topK });
         } catch (RuntimeException e) {
             WebFailSoftFailureTrace.recordInitialHybridFailure("searchWithTrace", e, canonical);
-            summarizeAwaitEventsForTrace();
-            maybeApplyProviderBackoffFromAwaitSummary();
+            SearchAwaitBackoffPolicy.publish(backoffCoordinatorProvider);
             return new NaverSearchService.SearchResult(List.of(), null);
         }
         if (!(obj instanceof NaverSearchService.SearchResult res)) {
@@ -762,8 +762,7 @@ public class WebFailSoftSearchAspect {
             } catch (Exception ignore) {
                 WebFailSoftTraceSuppressions.trace("boundedRoute.traceExtraCallsTrace", ignore);
             }
-            summarizeAwaitEventsForTrace();
-            maybeApplyProviderBackoffFromAwaitSummary();
+            SearchAwaitBackoffPolicy.publish(backoffCoordinatorProvider);
             return new NaverSearchService.SearchResult(staged == null ? List.of() : staged, res.trace());
         }
         staged = rescueQualityGateForSearchWithTrace(pjp, staged, ctx, aug, topK, canonical,
@@ -778,8 +777,7 @@ public class WebFailSoftSearchAspect {
                 res.trace().suffixApplied = "failsoft-stage:" + String.join(",", props.getStageOrder());
             } catch (Exception ignore) { WebFailSoftTraceSuppressions.trace("searchResult.traceMeta", ignore); }
         }
-        summarizeAwaitEventsForTrace();
-        maybeApplyProviderBackoffFromAwaitSummary();
+        SearchAwaitBackoffPolicy.publish(backoffCoordinatorProvider);
         return new NaverSearchService.SearchResult(staged, res.trace());
     }
 
@@ -1281,6 +1279,15 @@ public class WebFailSoftSearchAspect {
         boolean preserveCueDocuments = !officialOnly && !highRisk
                 && truthyTraceFlag(TraceStore.get("conversate.web.singleCycle"))
                 && truthyTraceFlag(TraceStore.get("web.boundedRoute"));
+        if (!officialOnly && !highRisk && !preserveCueDocuments && desiredHosts > 1
+                && truthyTraceFlag(TraceStore.get("web.boundedRoute"))) {
+            // This search has finished. Prefer diversity among the eligible hosts actually available.
+            long availableHosts = order.stream().flatMap(stage -> buckets.get(stage).stream()
+                    .filter(candidate -> countsTowardMinCitations(stage, candidate.decision.credibility)))
+                    .map(candidate -> candidate.sn.host()).filter(host -> host != null && !host.isBlank())
+                    .map(host -> host.toLowerCase(Locale.ROOT)).distinct().limit(desiredHosts).count();
+            desiredHosts = (int) availableHosts;
+        }
 
         // Citeable count is more stable than out.size() because non-citeable stages
         // (e.g., PROFILEBOOST) can fill slots and mask citation starvation.
@@ -2756,6 +2763,11 @@ public class WebFailSoftSearchAspect {
         }
 
         EcosystemBufferPool poolForRecirculation = ecosystemBufferPool;
+        if (poolForRecirculation != null && Boolean.TRUE.equals(TraceStore.get("web.publicAdaptive"))) {
+            // Keep retries within the same question, including across a workflow trace reset.
+            var request = SelfAskSearchBudget.current();
+            poolForRecirculation = request == null ? null : request.recirculationBuffer(poolForRecirculation);
+        }
         if (out.isEmpty() && poolForRecirculation != null) {
             int maxItems = Math.max(1,
                     Math.min(Math.max(1, targetCount), poolForRecirculation.defaultRecirculateMax()));
@@ -2772,12 +2784,15 @@ public class WebFailSoftSearchAspect {
                     if (key == null || key.isBlank() || seenKeys.contains(key)) {
                         continue;
                     }
+                    String recycled = formatRecirculatedSnippet(snippet.raw(), tagSnippetBody);
+                    if (recycled.isBlank()) {
+                        continue;
+                    }
                     seenKeys.add(key);
                     if (snippet.host() != null && !snippet.host().isBlank()) {
                         seenHosts.add(snippet.host().toLowerCase(Locale.ROOT));
                     }
-                    out.add(formatSnippet(snippet.raw(), WebFailSoftStage.NOFILTER_SAFE,
-                            RerankSourceCredibility.UNVERIFIED, tagSnippetBody));
+                    out.add(recycled);
                     selectedCounts.merge(WebFailSoftStage.NOFILTER_SAFE, 1, Integer::sum);
                     if (++added >= targetCount) {
                         break;
@@ -2944,9 +2959,8 @@ public class WebFailSoftSearchAspect {
         recordSoakKpiMinuteSummary(runId, out);
         emitSoakKpiJson(runId, stageCountsSelectedFromOut, out);
 
-        EcosystemBufferPool poolForCharge = ecosystemBufferPool;
-        if (poolForCharge != null) {
-            poolForCharge.chargeRawAndTrace(String.valueOf(runId), out);
+        if (poolForRecirculation != null) {
+            poolForRecirculation.chargeRawAndTrace(String.valueOf(runId), out);
         }
 
         return out;
@@ -3391,6 +3405,15 @@ public class WebFailSoftSearchAspect {
             WebFailSoftTraceSuppressions.trace("credibility.authorityLookup", e);
             return RerankSourceCredibility.UNVERIFIED;
         }
+    }
+
+    private static String formatRecirculatedSnippet(String raw, boolean tagSnippetBody) {
+        String body = raw;
+        // A cached stage describes an earlier search and expires on recirculation.
+        while (parseDeclaredHeader(body) != null) {
+            body = body.substring(body.indexOf(']') + 1).stripLeading();
+        }
+        return tagSnippetBody && !body.isBlank() ? "[WEB:NOFILTER_SAFE|CRED:UNVERIFIED] " + body : body;
     }
 
     private static String formatSnippet(String raw,
@@ -4115,356 +4138,6 @@ public class WebFailSoftSearchAspect {
 
         List<WebFailSoftStage> out = new java.util.ArrayList<>(uniq);
         return out.isEmpty() ? def : out;
-    }
-
-    @SuppressWarnings("unchecked")
-    private static <T> List<T> castList(Object o) {
-        return (List<T>) o;
-    }
-
-    /**
-     * Normalize {@code web.await.events} into a string-friendly summary.
-     *
-     * <p>
-     * Some renderers/diagnostic tables only display {@code List<String>} cleanly.
-     * HybridWebSearchProvider stores await events as {@code List<Map<..>>} for rich
-     * HTML trace output; this helper keeps a compact projection in trace keys so
-     * merge-boundary failures (timeouts / missing_future / budget_exhausted) remain
-     * visible even when the UI cannot render Map payloads.
-     * </p>
-     */
-
-    /**
-     * Operational normalization: reclassify scheduler/intentional-cancel await
-     * events as SOFT.
-     *
-     * <p>
-     * In production traces we often see a mix of real provider failures (timeouts)
-     * and
-     * orchestration-side decisions (budget exhaustion) or cancellations
-     * (interrupt/cancel).
-     * Those should not be treated as <em>hard</em> provider failures; otherwise
-     * breaker/fail-soft
-     * logic gets noisy and can cascade.
-     * </p>
-     *
-     * <p>
-     * This method only mutates trace events (no behavior changes). Fail-soft by
-     * design.
-     * </p>
-     */
-    private static void normalizeAwaitEventsForOps(@Nullable List<Map<String, Object>> list) {
-        if (list == null || list.isEmpty()) {
-            return;
-        }
-        for (Map<String, Object> ev : list) {
-            if (ev == null) {
-                continue;
-            }
-
-            String stageS = stringOrNull(firstNonNull(ev.get("stage"), ev.get("kind")));
-            String causeS = stringOrNull(firstNonNull(ev.get("cause"), ev.get("reason"), ev.get("status")));
-            String errS = stringOrNull(ev.get("err"));
-
-            if (causeS == null) {
-                causeS = "";
-            }
-            String causeLower = causeS.trim().toLowerCase(Locale.ROOT);
-            if (causeLower.startsWith("skip_")) {
-                // Already classified as an intentional skip.
-                continue;
-            }
-
-            String errLower = (errS == null) ? "" : errS.trim().toLowerCase(Locale.ROOT);
-
-            boolean isBudgetExhausted = "budget_exhausted".equals(causeLower);
-            boolean isInterrupted = "interrupted".equals(causeLower) || errLower.contains("interrupted");
-            boolean isCanceled = causeLower.contains("cancel") || errLower.contains("cancel");
-            boolean isIntentionalCancel = isInterrupted || isCanceled;
-
-            // Reclassify only when the original stage is hard (or missing). Do not touch
-            // soft.
-            boolean wasHard = (stageS == null || stageS.isBlank() || "hard".equalsIgnoreCase(stageS));
-
-            if (wasHard && (isBudgetExhausted || isIntentionalCancel)) {
-                try {
-                    ev.put("stage", "soft");
-                    // These are not provider faults; avoid inflating nonOk counts.
-                    ev.put("nonOk", false);
-                    // Ensure skip is false so the UI still shows them (some renderers hide skip).
-                    ev.put("skip", false);
-
-                    if (isBudgetExhausted) {
-                        // Keep cause as-is.
-                        TraceStore.inc("web.await.reclassify.budget_exhausted.soft");
-                    } else {
-                        // Preserve the original cause for debugging.
-                        if (!causeLower.equals("intentional_cancel")) {
-                            ev.putIfAbsent("causeRaw", causeS);
-                        }
-                        ev.put("cause", "intentional_cancel");
-                        TraceStore.inc("web.await.reclassify.intentional_cancel.soft");
-                    }
-                } catch (Exception ignore) {
-                    WebFailSoftTraceSuppressions.trace("awaitEvents.normalizeEvent", ignore);
-                }
-            }
-        }
-    }
-
-    private static void summarizeAwaitEventsForTrace() {
-        try {
-            List<Map<String, Object>> list = null;
-            try {
-                Object raw = TraceStore.get("web.await.events");
-                list = castList(raw);
-            } catch (Exception ignore) {
-                WebFailSoftTraceSuppressions.trace("awaitEvents.castList", ignore);
-                list = null;
-            }
-
-            try {
-                normalizeAwaitEventsForOps(list);
-            } catch (Exception ignore) {
-                WebFailSoftTraceSuppressions.trace("awaitEvents.normalizeOps", ignore);
-            }
-
-            Map<String, Object> skippedCtx = new LinkedHashMap<>();
-            Map<String, Object> ctx = null;
-            try {
-                ctx = TraceStore.context();
-            } catch (Throwable ignore) {
-                WebFailSoftTraceSuppressions.trace("awaitEvents.contextRead", ignore);
-                ctx = null;
-            }
-            if (ctx != null && !ctx.isEmpty()) {
-                for (Map.Entry<String, Object> e : ctx.entrySet()) {
-                    if (e == null || e.getKey() == null) {
-                        continue;
-                    }
-                    String key = e.getKey();
-                    if (key.startsWith("web.await.skipped.")
-                            && (key.endsWith(".count")
-                                    || key.endsWith(".last")
-                                    || key.endsWith(".last.engine")
-                                    || key.endsWith(".last.reason")
-                                    || key.endsWith(".last.step"))) {
-                        skippedCtx.put(key, e.getValue());
-                    }
-                    if ("web.await.skipped.last".equals(key)
-                            || "web.await.skipped.last.engine".equals(key)
-                            || "web.await.skipped.last.reason".equals(key)
-                            || "web.await.skipped.last.step".equals(key)) {
-                        skippedCtx.put(key, e.getValue());
-                    }
-                }
-            }
-
-            Map<String, Object> summary = WebAwaitEventsSummary.buildTraceEntries(list, skippedCtx);
-            for (Map.Entry<String, Object> e : summary.entrySet()) {
-                if (e != null && e.getKey() != null) {
-                    TraceStore.put(e.getKey(), e.getValue());
-                }
-            }
-        } catch (Throwable ignore) {
-            WebFailSoftTraceSuppressions.trace("webFailSoft.preflightBraveBackoff", ignore);
-        }
-    }
-
-    /**
-     * Ops stabilization: when Hybrid join emits repeated hard timeouts (typically
-     * Naver),
-     * apply a small provider-level cooldown so follow-up web-failsoft extra calls
-     * don't
-     * repeatedly starve the budget and force the other provider into timeoutMs=0.
-     *
-     * <p>
-     * Important: we treat budget_exhausted as a budget signal (not provider
-     * health),
-     * so we do NOT push Brave into cooldown when we only observe budget exhaustion.
-     */
-    private void maybeApplyProviderBackoffFromAwaitSummary() {
-        RateLimitBackoffCoordinator backoff = null;
-        try {
-            backoff = (backoffCoordinatorProvider == null) ? null : backoffCoordinatorProvider.getIfAvailable();
-        } catch (Throwable ignore) {
-            WebFailSoftTraceSuppressions.trace("providerBackoff.providerLookup", ignore);
-            backoff = null;
-        }
-        if (backoff == null) {
-            return;
-        }
-
-        try {
-            long naverAwaitTimeout = getAnyLong(
-                    "web.await.events.summary.engine.Naver.cause.await_timeout.count",
-                    "web.await.events.summary.engine.Naver.cause.awaitTimeout.count");
-
-            long braveAwaitTimeout = getAnyLong(
-                    "web.await.events.summary.engine.Brave.cause.await_timeout.count",
-                    "web.await.events.summary.engine.Brave.cause.awaitTimeout.count");
-
-            long naverAwaitDetected = 0L;
-            try {
-                naverAwaitDetected = toLong(TraceStore.get("web.failsoft.rateLimitBackoff.naver.awaitTimeoutDetected"));
-            } catch (Throwable ignore) {
-                WebFailSoftTraceSuppressions.trace("providerBackoff.naverAwaitDetected", ignore);
-                naverAwaitDetected = 0L;
-            }
-
-            try {
-                TraceStore.put("web.failsoft.rateLimitBackoff.naver.awaitTimeoutReconciledApplyTimes", 0);
-            } catch (Throwable ignore) {
-                WebFailSoftTraceSuppressions.trace("providerBackoff.naverResetTrace", ignore);
-            }
-
-            if (naverAwaitTimeout > 0L && naverAwaitDetected < naverAwaitTimeout) {
-                // await_timeout is a timebox/await-stage outcome (budget governance), not a
-                // provider-level hard timeout. Keep the backoff shallow to avoid 10s-level
-                // skip cascades.
-                long delta = naverAwaitTimeout - naverAwaitDetected;
-                int applyTimes = (int) Math.min(delta, 4L);
-                for (int i = 0; i < applyTimes; i++) {
-                    backoff.recordFailure(
-                            RateLimitBackoffCoordinator.PROVIDER_NAVER,
-                            RateLimitBackoffCoordinator.FailureKind.AWAIT_TIMEOUT,
-                            "await_timeout",
-                            "await_summary_delta=" + delta + ", i=" + i);
-                }
-                try {
-                    TraceStore.put("web.failsoft.rateLimitBackoff.naver.awaitTimeoutDetected", naverAwaitTimeout);
-                    TraceStore.put("web.failsoft.rateLimitBackoff.naver.awaitTimeoutApplied", true);
-                    TraceStore.put("web.failsoft.rateLimitBackoff.naver.awaitTimeoutReconciledDelta", delta);
-                    TraceStore.put("web.failsoft.rateLimitBackoff.naver.awaitTimeoutReconciledApplyTimes", applyTimes);
-                } catch (Throwable ignore) {
-                    WebFailSoftTraceSuppressions.trace("providerBackoff.naverAwaitReconcileTrace", ignore);
-                }
-            }
-
-            long braveAwaitDetected = 0L;
-            try {
-                braveAwaitDetected = toLong(TraceStore.get("web.failsoft.rateLimitBackoff.brave.awaitTimeoutDetected"));
-            } catch (Throwable ignore) {
-                WebFailSoftTraceSuppressions.trace("providerBackoff.braveAwaitDetected", ignore);
-                braveAwaitDetected = 0L;
-            }
-
-            try {
-                TraceStore.put("web.failsoft.rateLimitBackoff.brave.awaitTimeoutReconciledApplyTimes", 0);
-            } catch (Throwable ignore) {
-                WebFailSoftTraceSuppressions.trace("providerBackoff.braveResetTrace", ignore);
-            }
-
-            if (braveAwaitTimeout > 0L && braveAwaitDetected < braveAwaitTimeout) {
-                long delta = braveAwaitTimeout - braveAwaitDetected;
-                int applyTimes = (int) Math.min(delta, 4L);
-                for (int i = 0; i < applyTimes; i++) {
-                    backoff.recordFailure(
-                            RateLimitBackoffCoordinator.PROVIDER_BRAVE,
-                            RateLimitBackoffCoordinator.FailureKind.AWAIT_TIMEOUT,
-                            "await_timeout",
-                            "await_summary_delta=" + delta + ", i=" + i);
-                }
-                try {
-                    TraceStore.put("web.failsoft.rateLimitBackoff.brave.awaitTimeoutDetected", braveAwaitTimeout);
-                    TraceStore.put("web.failsoft.rateLimitBackoff.brave.awaitTimeoutApplied", true);
-                    TraceStore.put("web.failsoft.rateLimitBackoff.brave.awaitTimeoutReconciledDelta", delta);
-                    TraceStore.put("web.failsoft.rateLimitBackoff.brave.awaitTimeoutReconciledApplyTimes", applyTimes);
-                } catch (Throwable ignore) {
-                    WebFailSoftTraceSuppressions.trace("providerBackoff.braveAwaitReconcileTrace", ignore);
-                }
-            }
-
-            // Cancellation / interrupt residue → keep it shallow to avoid poison cascades.
-            for (String[] providerSpec : List.of(new String[] { "SerpApi", "serpapi" },
-                    new String[] { "Tavily", "tavily" })) {
-                String engine = providerSpec[0];
-                String provider = providerSpec[1];
-                long awaitTimeout = getAnyLong(
-                        "web.await.events.summary.engine." + engine + ".cause.await_timeout.count",
-                        "web.await.events.summary.engine." + engine + ".cause.awaitTimeout.count");
-                long detected = 0L;
-                try {
-                    detected = toLong(TraceStore.get("web.failsoft.rateLimitBackoff." + provider + ".awaitTimeoutDetected"));
-                } catch (Throwable ignore) {
-                    WebFailSoftTraceSuppressions.trace("providerBackoff." + provider + "AwaitDetected", ignore);
-                    detected = 0L;
-                }
-
-                try {
-                    TraceStore.put("web.failsoft.rateLimitBackoff." + provider + ".awaitTimeoutReconciledApplyTimes", 0);
-                } catch (Throwable ignore) {
-                    WebFailSoftTraceSuppressions.trace("providerBackoff." + provider + "ResetTrace", ignore);
-                }
-
-                if (awaitTimeout > 0L && detected < awaitTimeout) {
-                    long delta = awaitTimeout - detected;
-                    int applyTimes = (int) Math.min(delta, 4L);
-                    for (int i = 0; i < applyTimes; i++) {
-                        backoff.recordFailure(
-                                provider,
-                                RateLimitBackoffCoordinator.FailureKind.AWAIT_TIMEOUT,
-                                "await_timeout",
-                                "await_summary_delta=" + delta + ", i=" + i);
-                    }
-                    try {
-                        TraceStore.put("web.failsoft.rateLimitBackoff." + provider + ".awaitTimeoutDetected", awaitTimeout);
-                        TraceStore.put("web.failsoft.rateLimitBackoff." + provider + ".awaitTimeoutApplied", true);
-                        TraceStore.put("web.failsoft.rateLimitBackoff." + provider + ".awaitTimeoutReconciledDelta", delta);
-                        TraceStore.put("web.failsoft.rateLimitBackoff." + provider + ".awaitTimeoutReconciledApplyTimes", applyTimes);
-                    } catch (Throwable ignore) {
-                        WebFailSoftTraceSuppressions.trace("providerBackoff." + provider + "AwaitReconcileTrace", ignore);
-                    }
-                }
-            }
-
-            String waited0Engines = stringOrNull(
-                    TraceStore.get("web.await.events.summary.intentional_cancel.waitedMs0.engines"));
-            markAwaitCancelledNoBreaker(waited0Engines, "Naver", RateLimitBackoffCoordinator.PROVIDER_NAVER);
-            markAwaitCancelledNoBreaker(waited0Engines, "Brave", RateLimitBackoffCoordinator.PROVIDER_BRAVE);
-        } catch (Throwable ignore) {
-            WebFailSoftTraceSuppressions.trace("providerBackoff.applySummary", ignore);
-        }
-    }
-
-    private static void markAwaitCancelledNoBreaker(String waited0Engines, String engineLabel, String provider) {
-        if (waited0Engines == null || engineLabel == null || provider == null
-                || !waited0Engines.contains(engineLabel)) {
-            return;
-        }
-        String p = provider.trim().toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9_.-]+", "_");
-        try {
-            TraceStore.inc("web.failsoft.cancelled." + p + ".count");
-            TraceStore.put("web.failsoft.cancelled." + p + ".lastType", "await_summary");
-            TraceStore.put("web.failsoft.cancelled." + p + ".source", "await_summary");
-            TraceStore.put("web.failsoft.rateLimitBackoff." + p + ".last.kind", "CANCELLED_NO_BREAKER");
-            TraceStore.put("web.failsoft.rateLimitBackoff." + p + ".last.provider", p);
-            TraceStore.put("web.failsoft.rateLimitBackoff." + p + ".last.cancelled", true);
-            TraceStore.put("web.failsoft.rateLimitBackoff." + p + ".last.source", "await_summary");
-            TraceStore.put("web.failsoft.rateLimitBackoff." + p + ".last.tsMs", System.currentTimeMillis());
-        } catch (Throwable ignore) {
-            WebFailSoftTraceSuppressions.trace("providerBackoff.cancelledTrace", ignore);
-        }
-    }
-
-    private static long getAnyLong(String... keys) {
-        if (keys == null) {
-            return 0L;
-        }
-        for (String k : keys) {
-            if (k == null || k.isBlank()) {
-                continue;
-            }
-            try {
-                long v = toLong(TraceStore.get(k));
-                if (v > 0L) {
-                    return v;
-                }
-            } catch (Throwable ignore) {
-                WebFailSoftTraceSuppressions.trace("providerBackoff.getAnyLong", ignore);
-            }
-        }
-        return 0L;
     }
 
     /**
@@ -5822,16 +5495,6 @@ public class WebFailSoftSearchAspect {
         return new ArrayList<>(list.subList(0, max));
     }
 
-    private static Object firstNonNull(Object... values) {
-        if (values == null)
-            return null;
-        for (Object v : values) {
-            if (v != null)
-                return v;
-        }
-        return null;
-    }
-
     private static boolean isTruthy(Object o) {
         if (o == null)
             return false;
@@ -5841,19 +5504,6 @@ public class WebFailSoftSearchAspect {
             return ((Number) o).intValue() != 0;
         String s = String.valueOf(o).trim().toLowerCase(Locale.ROOT);
         return s.equals("true") || s.equals("1") || s.equals("yes") || s.equals("y");
-    }
-
-    private static long toLong(Object o) {
-        if (o == null)
-            return 0L;
-        if (o instanceof Number)
-            return ((Number) o).longValue();
-        try {
-            return Long.parseLong(String.valueOf(o).trim());
-        } catch (NumberFormatException ignore) {
-            WebFailSoftTraceSuppressions.trace("soakKpiJson.toLong", ignore);
-            return 0L;
-        }
     }
 
     /**
@@ -5884,10 +5534,4 @@ public class WebFailSoftSearchAspect {
         return out;
     }
 
-    private static String stringOrNull(Object o) {
-        if (o == null)
-            return null;
-        String s = String.valueOf(o).trim();
-        return s.isBlank() ? null : s;
-    }
 }

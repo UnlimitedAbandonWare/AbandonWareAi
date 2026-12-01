@@ -3,7 +3,7 @@ package ai.abandonware.nova.orch.web.brave;
 import ai.abandonware.nova.config.NovaBraveAdaptiveQpsProperties;
 import com.example.lms.service.web.BraveSearchService;
 import com.example.lms.trace.SafeRedactor;
-import com.google.common.util.concurrent.RateLimiter;
+import com.example.lms.service.web.BraveQpsLimiter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.BeansException;
@@ -61,7 +61,7 @@ public class BraveAdaptiveQpsInstaller implements BeanPostProcessor, Ordered {
                 return bean;
             }
 
-            RateLimiter rateLimiter = brave.rateLimiter();
+            BraveQpsLimiter rateLimiter = brave.rateLimiter();
             AtomicLong cooldownUntilEpochMs = brave.cooldownUntilEpochMs();
             AtomicInteger monthlyRemaining = brave.monthlyRemaining();
 

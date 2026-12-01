@@ -66,12 +66,9 @@ import ai.abandonware.nova.orch.adapters.NovaAnalyzeWebSearchRetriever;
 
 import ai.abandonware.nova.orch.uaw.InternalDatasetApiController;
 
-import com.example.lms.search.provider.HybridWebSearchProvider;
 
-import ai.abandonware.nova.orch.probe.WebSoakKpiProbeService;
 import ai.abandonware.nova.orch.probe.WebSoakKpiLastStore;
 
-import ai.abandonware.nova.orch.probe.WebSoakKpiProbeController;
 
 import com.example.lms.guard.KeyResolver;
 import com.example.lms.llm.ModelRuntimeHealthTracker;
@@ -782,17 +779,6 @@ public class NovaOrchestrationAutoConfiguration {
     }
 
 
-    // ---- WebSoak KPI probe (opt-in) ----
-
-    @Bean
-    @ConditionalOnProperty(prefix = "probe.websoak-kpi", name = "enabled", havingValue = "true", matchIfMissing = false)
-    public WebSoakKpiProbeService webSoakKpiProbeService(
-            HybridWebSearchProvider hybridWebSearchProvider,
-            Environment env,
-            ObjectMapper objectMapper) {
-        return new WebSoakKpiProbeService(hybridWebSearchProvider, env, objectMapper);
-    }
-
     @Bean
     @ConditionalOnProperty(prefix = "probe.websoak-kpi", name = "enabled", havingValue = "true", matchIfMissing = false)
     public WebSoakKpiLastStore webSoakKpiLastStore(Environment env) {
@@ -807,14 +793,6 @@ public class NovaOrchestrationAutoConfiguration {
             maxRecent = WebSoakKpiLastStore.DEFAULT_MAX_RECENT;
         }
         return new WebSoakKpiLastStore(maxRecent);
-    }
-
-    @Bean
-    @ConditionalOnProperty(prefix = "probe.websoak-kpi", name = "enabled", havingValue = "true", matchIfMissing = false)
-    public WebSoakKpiProbeController webSoakKpiProbeController(
-            WebSoakKpiProbeService probeService,
-            Environment env) {
-        return new WebSoakKpiProbeController(probeService, env);
     }
 
     private static void traceWebSoakMaxRecentParseFallback(Throwable error) {

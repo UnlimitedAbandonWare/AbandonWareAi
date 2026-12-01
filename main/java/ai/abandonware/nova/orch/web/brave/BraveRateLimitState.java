@@ -121,10 +121,9 @@ public class BraveRateLimitState {
         }
         long nowSec = Math.max(0L, nowEpochMs / 1000L);
 
-        // Heuristic:
-        // - If value is far in the future relative to now, treat it as epoch-seconds.
-        // - Else treat it as delta-seconds.
-        boolean looksLikeEpochSeconds = resetValueSeconds > (nowSec + 60L);
+        // Epoch seconds since 2001 exceed the second/month delta windows by orders
+        // of magnitude. A near-term epoch must not become a decades-long cooldown.
+        boolean looksLikeEpochSeconds = resetValueSeconds >= 1_000_000_000L;
 
         long targetSec = looksLikeEpochSeconds ? resetValueSeconds : (nowSec + resetValueSeconds);
         if (targetSec <= 0L) {

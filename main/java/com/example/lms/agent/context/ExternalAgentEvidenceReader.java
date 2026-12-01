@@ -11,8 +11,6 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.time.Duration;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -28,6 +26,8 @@ final class ExternalAgentEvidenceReader {
     private static final Pattern ENV_NAME = Pattern.compile("[A-Za-z][A-Za-z0-9_]{1,63}");
     private static final List<String> EXTERNAL_EVIDENCE_LANES =
             List.of("supabase", "superpowers", "computer-use", "browser");
+    private static final ExternalEvidenceFreshnessPolicy EXTERNAL_EVIDENCE_FRESHNESS =
+            new ExternalEvidenceFreshnessPolicy();
 
     private ExternalAgentEvidenceReader() {
     }
@@ -55,10 +55,19 @@ final class ExternalAgentEvidenceReader {
             JsonNode externalApply = root.path("externalApply");
             String decision = label(root.path("decision").asText("evidence_needed"), null);
             String failureClass = label(root.path("failureClassification").asText(decision), null);
-            row.put("status", ok ? OK : WARN);
-            row.put("decision", decision == null ? "evidence_needed" : decision);
-            row.put("evidenceNeeded", ok ? null : firstNonBlank(failureClass, "evidence_needed"));
-            row.put("nextAction", firstNonBlank(action(root.path("firstAction").asText("")), ok ? "none" : "inspect_goal_next_auto"));
+            ExternalEvidenceFreshnessPolicy.Freshness freshness = EXTERNAL_EVIDENCE_FRESHNESS.evaluate(root);
+            boolean freshnessUnknown = freshness.unknown();
+            String baseEvidenceNeeded = ok ? null : firstNonBlank(failureClass, "evidence_needed");
+            String freshnessEvidenceNeeded = freshnessUnknown ? "goal_next_auto_freshness_unknown" : null;
+            boolean evidenceNeeded = baseEvidenceNeeded != null || freshnessEvidenceNeeded != null;
+            row.put("status", evidenceNeeded ? WARN : OK);
+            row.put("decision", evidenceNeeded ? "evidence_needed" : (decision == null ? "evidence_needed" : decision));
+            row.put("evidenceNeeded", firstNonBlank(baseEvidenceNeeded, freshnessEvidenceNeeded));
+            row.put("freshnessEvidenceNeeded", freshnessEvidenceNeeded);
+            String fallbackNextAction = baseEvidenceNeeded != null
+                    ? "inspect_goal_next_auto"
+                    : (freshnessUnknown ? "rerun_goal_next_auto" : "none");
+            row.put("nextAction", firstNonBlank(action(root.path("firstAction").asText("")), fallbackNextAction));
             row.put("nextActionSource", firstNonBlank(action(root.path("firstActionSource").asText("")), "goal_next_auto"));
             row.put("nextActionCount", Math.max(0, root.path("nextActionCount").asInt(0)));
             row.put("nextActionSources", firstNonBlank(jsonLabelList(root.path("nextActionSources")), "none"));
@@ -66,12 +75,13 @@ final class ExternalAgentEvidenceReader {
             row.put("externalInputGateStatus", firstNonBlank(label(gate.path("status").asText(""), null), "unknown"));
             row.put("externalInputMutationAllowed", gate.path("mutationAllowed").asBoolean(false));
             String generatedAt = firstNonBlank(action(root.path("generatedAt").asText("")), "unknown");
-            int ageMinutes = ageMinutes(generatedAt);
             row.put("generatedAt", generatedAt);
             row.put("summaryGeneratedAt", generatedAt);
-            row.put("ageMinutes", ageMinutes);
-            row.put("staleAfterMinutes", 60);
-            row.put("stale", ageMinutes >= 60);
+            row.put("ageMinutes", freshness.ageMinutes());
+            row.put("staleAfterMinutes", freshness.staleAfterMinutes());
+            row.put("stale", freshness.stale());
+            row.put("freshnessStatus", freshness.status().name());
+            row.put("freshnessReason", freshness.reason());
             String summaryPathText = summaryPath.toAbsolutePath().normalize().toString();
             row.put("summaryPathHash", SafeRedactor.hashValue(summaryPathText));
             row.put("summaryPathLength", summaryPathText.length());
@@ -308,16 +318,6 @@ final class ExternalAgentEvidenceReader {
         row.put("requiredResultNames", "none");
     }
 
-    private static int ageMinutes(String generatedAt) {
-        try {
-            Instant then = Instant.parse(generatedAt);
-            long minutes = Duration.between(then, Instant.now()).toMinutes();
-            return (int) Math.min(Integer.MAX_VALUE, Math.max(0L, minutes));
-        } catch (RuntimeException ex) {
-            traceSuppressed("goal_next_auto_generated_at", ex);
-            return 0;
-        }
-    }
 
     private static String text(JsonNode root, String field) {
         JsonNode value = root == null ? null : root.get(field);
