@@ -1,120 +1,183 @@
 package com.example.lms.web;
 
-import jakarta.servlet.FilterChain;
 import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import org.junit.jupiter.api.Test;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 
+import java.util.Collection;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class OwnerKeyBootstrapFilterTest {
-    private static final String OWNER_UUID = "22222222-2222-4222-8222-222222222222";
+
+    private final OwnerKeyBootstrapFilter filter =
+            new OwnerKeyBootstrapFilter(new TrustedProxyPolicy(""));
 
     @Test
-    void newOwnerCookieEmitsSingleSetCookieHeader() throws Exception {
-        OwnerKeyBootstrapFilter filter = new OwnerKeyBootstrapFilter();
-        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/chat-ui.html");
-        MockHttpServletResponse response = new MockHttpServletResponse();
-        FilterChain chain = (req, res) -> { };
-
-        filter.doFilter(request, response, chain);
-
-        var headers = response.getHeaders("Set-Cookie");
-        assertEquals(1, headers.size());
-        String header = headers.get(0);
-        assertTrue(header.contains(OwnerKeyBootstrapFilter.OWNER_KEY + "="));
-        assertTrue(header.contains("HttpOnly"));
-        assertTrue(header.contains("SameSite=Lax"));
-    }
-
-    @Test
-    void existingOwnerCookieRefreshEmitsSingleSetCookieHeader() throws Exception {
-        OwnerKeyBootstrapFilter filter = new OwnerKeyBootstrapFilter();
-        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/chat-ui.html");
-        request.setCookies(new Cookie(OwnerKeyBootstrapFilter.OWNER_KEY, OWNER_UUID));
-        MockHttpServletResponse response = new MockHttpServletResponse();
-        FilterChain chain = (req, res) -> { };
-
-        filter.doFilter(request, response, chain);
-
-        var headers = response.getHeaders("Set-Cookie");
-        assertEquals(1, headers.size());
-        assertTrue(headers.get(0).contains(OwnerKeyBootstrapFilter.OWNER_KEY + "=" + OWNER_UUID));
-    }
-
-    @Test
-    void cookieLessRequestUsesTheSameOwnerEmittedByTheFilter() throws Exception {
-        OwnerKeyBootstrapFilter filter = new OwnerKeyBootstrapFilter();
-        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/api/chat/sessions");
-        request.setRemoteAddr("203.0.113.10");
-        request.addHeader("User-Agent", "owner-continuity-test");
-        MockHttpServletResponse response = new MockHttpServletResponse();
-        AtomicReference<String> resolvedInsideChain = new AtomicReference<>();
-        FilterChain chain = (req, res) -> resolvedInsideChain.set(
-                new ClientOwnerKeyResolver((HttpServletRequest) req).ownerKey());
-
-        filter.doFilter(request, response, chain);
-
-        String emittedOwner = cookieValue(response.getHeader("Set-Cookie"));
-        assertEquals(emittedOwner, resolvedInsideChain.get());
-    }
-
-    @Test
-    void rawForwardedHttpsDoesNotMarkOwnerCookieSecure() throws Exception {
-        OwnerKeyBootstrapFilter filter = new OwnerKeyBootstrapFilter();
-        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/chat-ui.html");
+    void marksCookieSecureBehindSameHostTlsTermination() throws Exception {
+        var request = httpRequestFromPeer("127.0.0.1");
         request.addHeader("X-Forwarded-Proto", "https");
-        MockHttpServletResponse response = new MockHttpServletResponse();
-        FilterChain chain = (req, res) -> { };
+        var response = new MockHttpServletResponse();
 
-        filter.doFilter(request, response, chain);
+        filter.doFilter(request, response, (req, res) -> { });
 
-        var headers = response.getHeaders("Set-Cookie");
-        assertEquals(1, headers.size());
-        assertFalse(headers.get(0).contains("; Secure"));
+        assertEquals(1, response.getHeaders("Set-Cookie").size(),
+                "exactly one Set-Cookie header must be emitted");
+        String setCookie = ownerCookieHeader(response);
+        assertNotNull(setCookie, "ownerKey Set-Cookie must be emitted");
+        assertTrue(setCookie.contains("Secure"),
+                "ownerKey cookie must carry Secure behind trusted TLS termination: " + setCookie);
+        assertTrue(setCookie.contains("HttpOnly"));
+        assertTrue(setCookie.contains("SameSite=Lax"));
     }
 
     @Test
-    void containerSecurityStateMarksOwnerCookieSecure() throws Exception {
-        OwnerKeyBootstrapFilter filter = new OwnerKeyBootstrapFilter();
-        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/chat-ui.html");
+    void marksCookieSecureForRfc7239ForwardedProto() throws Exception {
+        var request = httpRequestFromPeer("::1");
+        request.addHeader("Forwarded", "for=\"203.0.113.9\";proto=https");
+        var response = new MockHttpServletResponse();
+
+        filter.doFilter(request, response, (req, res) -> { });
+
+        String setCookie = ownerCookieHeader(response);
+        assertNotNull(setCookie);
+        assertTrue(setCookie.contains("Secure"), setCookie);
+    }
+
+    @Test
+    void ignoresForwardedProtoFromUntrustedPeer() throws Exception {
+        var request = httpRequestFromPeer("203.0.113.9");
+        request.addHeader("X-Forwarded-Proto", "https");
+        var response = new MockHttpServletResponse();
+
+        filter.doFilter(request, response, (req, res) -> { });
+
+        String setCookie = ownerCookieHeader(response);
+        assertNotNull(setCookie);
+        assertFalse(setCookie.contains("Secure"),
+                "spoofed X-Forwarded-Proto from an untrusted peer must not mark the cookie: " + setCookie);
+    }
+
+    @Test
+    void honorsConfiguredTrustedProxyList() throws Exception {
+        var proxyAware = new OwnerKeyBootstrapFilter(new TrustedProxyPolicy("203.0.113.0/24"));
+        var request = httpRequestFromPeer("203.0.113.9");
+        request.addHeader("X-Forwarded-Proto", "https");
+        var response = new MockHttpServletResponse();
+
+        proxyAware.doFilter(request, response, (req, res) -> { });
+
+        String setCookie = ownerCookieHeader(response);
+        assertNotNull(setCookie);
+        assertTrue(setCookie.contains("Secure"), setCookie);
+    }
+
+    @Test
+    void keepsCookiePlainWhenProxyDeclaresHttp() throws Exception {
+        var request = httpRequestFromPeer("127.0.0.1");
+        request.addHeader("X-Forwarded-Proto", "http");
+        var response = new MockHttpServletResponse();
+
+        filter.doFilter(request, response, (req, res) -> { });
+
+        String setCookie = ownerCookieHeader(response);
+        assertNotNull(setCookie);
+        assertFalse(setCookie.contains("Secure"), setCookie);
+    }
+
+    @Test
+    void keepsSecureFlagOnDirectSecureRequest() throws Exception {
+        var request = httpRequestFromPeer("203.0.113.9");
         request.setSecure(true);
-        MockHttpServletResponse response = new MockHttpServletResponse();
-        FilterChain chain = (req, res) -> { };
+        var response = new MockHttpServletResponse();
 
-        filter.doFilter(request, response, chain);
+        filter.doFilter(request, response, (req, res) -> { });
 
-        assertTrue(response.getHeader("Set-Cookie").contains("; Secure"));
+        String setCookie = ownerCookieHeader(response);
+        assertNotNull(setCookie);
+        assertTrue(setCookie.contains("Secure"), setCookie);
     }
 
     @Test
-    void unsafeOwnerCookieIsRotated() throws Exception {
-        OwnerKeyBootstrapFilter filter = new OwnerKeyBootstrapFilter();
-        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/chat-ui.html");
-        request.setCookies(new Cookie(OwnerKeyBootstrapFilter.OWNER_KEY, "existing-owner"));
-        MockHttpServletResponse response = new MockHttpServletResponse();
-        FilterChain chain = (req, res) -> { };
+    void reusesValidOwnerCookieAcrossRequests() throws Exception {
+        String existing = UUID.randomUUID().toString();
+        var request = httpRequestFromPeer("127.0.0.1");
+        request.addHeader("X-Forwarded-Proto", "https");
+        request.setCookies(new Cookie(OwnerKeyBootstrapFilter.OWNER_KEY, existing));
+        var response = new MockHttpServletResponse();
 
-        filter.doFilter(request, response, chain);
+        filter.doFilter(request, response, (req, res) -> { });
 
-        var headers = response.getHeaders("Set-Cookie");
-        assertEquals(1, headers.size());
-        String header = headers.get(0);
-        assertTrue(header.contains(OwnerKeyBootstrapFilter.OWNER_KEY + "="));
-        assertTrue(header.matches(".*" + OwnerKeyBootstrapFilter.OWNER_KEY
-                + "=[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}.*"));
-        assertTrue(!header.contains("existing-owner"));
+        assertEquals(existing,
+                request.getAttribute(OwnerKeyBootstrapFilter.OWNER_KEY_REQUEST_ATTRIBUTE));
+        String setCookie = ownerCookieHeader(response);
+        assertNotNull(setCookie);
+        assertTrue(setCookie.contains(OwnerKeyBootstrapFilter.OWNER_KEY + "=" + existing),
+                "existing owner identity must be re-emitted unchanged: " + setCookie);
     }
 
-    private static String cookieValue(String setCookie) {
-        int equals = setCookie.indexOf('=');
-        int separator = setCookie.indexOf(';', equals + 1);
-        return setCookie.substring(equals + 1, separator < 0 ? setCookie.length() : separator);
+    @Test
+    void replacesMalformedOwnerCookie() throws Exception {
+        var request = httpRequestFromPeer("127.0.0.1");
+        request.setCookies(new Cookie(OwnerKeyBootstrapFilter.OWNER_KEY, "not-a-uuid"));
+        var response = new MockHttpServletResponse();
+
+        filter.doFilter(request, response, (req, res) -> { });
+
+        Object assigned = request.getAttribute(OwnerKeyBootstrapFilter.OWNER_KEY_REQUEST_ATTRIBUTE);
+        assertNotNull(assigned);
+        assertNotNull(UUID.fromString(assigned.toString()));
+        String setCookie = ownerCookieHeader(response);
+        assertNotNull(setCookie);
+        assertTrue(setCookie.contains(OwnerKeyBootstrapFilter.OWNER_KEY + "=" + assigned),
+                "renewed ownerKey must match the request attribute: " + setCookie);
+    }
+
+    @Test
+    void resolverReadsSameIdentityTheFilterPersists() throws Exception {
+        var request = httpRequestFromPeer("127.0.0.1");
+        request.addHeader("X-Forwarded-Proto", "https");
+        var response = new MockHttpServletResponse();
+        var resolvedInsideChain = new AtomicReference<String>();
+
+        filter.doFilter(request, response, (req, res) ->
+                resolvedInsideChain.set(
+                        new ClientOwnerKeyResolver((HttpServletRequest) req).ownerKey()));
+
+        Object attribute = request.getAttribute(OwnerKeyBootstrapFilter.OWNER_KEY_REQUEST_ATTRIBUTE);
+        assertNotNull(attribute);
+        assertEquals(attribute, resolvedInsideChain.get(),
+                "downstream owner resolution must equal the identity written to the cookie");
+        String setCookie = ownerCookieHeader(response);
+        assertNotNull(setCookie);
+        assertTrue(setCookie.contains(OwnerKeyBootstrapFilter.OWNER_KEY + "=" + attribute),
+                "persisted cookie must carry the same ownerKey: " + setCookie);
+    }
+
+    private static MockHttpServletRequest httpRequestFromPeer(String remoteAddr) {
+        var request = new MockHttpServletRequest("GET", "/chat");
+        request.setScheme("http");
+        request.setSecure(false);
+        request.setServerName("localhost");
+        request.setServerPort(18180);
+        request.setRemoteAddr(remoteAddr);
+        return request;
+    }
+
+    private static String ownerCookieHeader(MockHttpServletResponse response) {
+        Collection<String> headers = response.getHeaders("Set-Cookie");
+        for (String header : headers) {
+            if (header != null && header.startsWith(OwnerKeyBootstrapFilter.OWNER_KEY + "=")) {
+                return header;
+            }
+        }
+        return null;
     }
 }
