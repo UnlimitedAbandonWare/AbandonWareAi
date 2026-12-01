@@ -1,6 +1,7 @@
 package com.example.lms.service;
 
 import com.example.lms.entity.CurrentModel;
+import com.example.lms.llm.ChatGptOAuthRegistration;
 import com.example.lms.llm.ConfiguredLocalChatModels;
 import com.example.lms.llm.ModelCapabilities;
 import com.example.lms.llm.OpenAiModelSelectionPolicy;
@@ -16,7 +17,9 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 
 @Service
@@ -26,6 +29,8 @@ public class ModelSettingsService {
 
     private final ModelEntityRepository modelRepo;
     private final CurrentModelRepository currentRepo;
+    private final SettingsService settingsService;
+    private final ChatGptOAuthRegistration oauth;
 
     @Value("${llm.openai.endpoint-compat.save-guard.mode:${nova.llm.endpoint-compat.save-guard.mode:BLOCK}}")
     private String endpointCompatSaveGuardMode;
@@ -45,6 +50,18 @@ public class ModelSettingsService {
     @Value("${app.ai.local-chat-models:${llm.local-chat-models:gemma4:26b,smtek/Qwen3.8-27B:Q3_K_XL,qwen3-vl:8b,qwen3.5:9b,gemma4:12b}}")
     private String localChatModels;
 
+    public List<String> globalOAuthModels() {
+        // A global model must be available to users who have no registered owner binding.
+        return oauth.models(null).stream().filter(model -> !"gpt-5.6-luna".equals(model))
+                .map(ChatGptOAuthRegistration::route).toList();
+    }
+
+    /** Retired luna remaps to the admitted Sol ladder (6.2, then 6.1); null when none is admitted. */
+    private String preferredGlobalSolRoute() {
+        String slug = ChatGptOAuthRegistration.preferredSolModel(oauth.models(null));
+        return slug == null ? null : ChatGptOAuthRegistration.route(slug);
+    }
+
     @Transactional
     public void changeCurrentModel(String modelId) {
         if (!StringUtils.hasText(modelId)) {
@@ -52,6 +69,15 @@ public class ModelSettingsService {
         }
 
         String trimmedModelId = modelId.trim();
+        if (ChatGptOAuthRegistration.isRoute(trimmedModelId)) {
+            String model = "chatgpt-oauth:gpt-5.6-luna".equals(trimmedModelId)
+                    ? preferredGlobalSolRoute() : trimmedModelId;
+            if (model == null || !globalOAuthModels().contains(model)) {
+                throw new IllegalArgumentException("Selected model is unavailable as a global default.");
+            }
+            persistCurrentModel(model);
+            return;
+        }
         String lower = trimmedModelId.toLowerCase(Locale.ROOT);
         String modelHash = SafeRedactor.hashValue(trimmedModelId);
         int modelLength = trimmedModelId.length();
@@ -100,21 +126,26 @@ public class ModelSettingsService {
             throw new IllegalArgumentException("Selected model is not registered.");
         }
 
+        persistCurrentModel(trimmedModelId);
+        log.info("[ModelSettings] default model changed modelHash={} modelLength={}", modelHash, modelLength);
+    }
+
+    private void persistCurrentModel(String modelId) {
         Optional<CurrentModel> optionalCurrentModel = currentRepo.findById(1L);
         optionalCurrentModel.ifPresentOrElse(
                 currentModel -> {
-                    currentModel.setModelId(trimmedModelId);
+                    currentModel.setModelId(modelId);
                     currentRepo.save(currentModel);
                 },
                 () -> {
                     CurrentModel newCurrentModel = new CurrentModel();
                     newCurrentModel.setId(1L);
-                    newCurrentModel.setModelId(trimmedModelId);
+                    newCurrentModel.setModelId(modelId);
                     currentRepo.save(newCurrentModel);
                 }
         );
 
-        log.info("[ModelSettings] default model changed modelHash={} modelLength={}", modelHash, modelLength);
+        settingsService.saveAllSettings(Map.of(SettingsService.KEY_OPENAI_MODEL, modelId));
     }
 
     private boolean isLocalProvider() {

@@ -1,6 +1,9 @@
 package com.example.lms.service;
 
+import com.example.lms.dto.ChatRequestDto;
+
 import dev.langchain4j.data.document.Document;
+import dev.langchain4j.rag.content.Content;
 
 import com.example.lms.dto.RagEvidenceMetadata;
 import java.util.Collection;
@@ -9,11 +12,19 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 import com.example.lms.search.TraceStore;
+import com.example.lms.service.rag.RagEvidenceAttributionService;
 import com.example.lms.trace.SafeRedactor;
 
 public final class NoEvidenceChatFallback {
+
+    static final String PROVISIONAL_ANSWER_REASON = "verification_provisional_answer";
+    private static final String PROVISIONAL_KO = "[잠정 답변 · 검증 미완료]";
+    private static final String PROVISIONAL_EN = "[Provisional answer · verification incomplete]";
+    private static final Pattern TEAM_COMPOSITION = Pattern.compile(
+            "(?iu)조합|파티|궁합|시너지|팀\\s*편성|\\b(?:team|party|team comp|synergy|pairing)\\b");
 
     private static final String LOCAL_FALLBACK_NOTICE =
             "\uAE30\uBCF8 \uBAA8\uB378 \uC751\uB2F5\uC774 \uC9C0\uAE08 "
@@ -22,8 +33,34 @@ public final class NoEvidenceChatFallback {
                     + "\uBA3C\uC800 \uC548\uB0B4\uB4DC\uB9BD\uB2C8\uB2E4.";
     private static final String OFFICIAL_EVIDENCE_NEEDED_NOTICE =
             "evidence_needed: official/changelog evidence is missing from the current runtime answer path.";
+    private static final String RELEASE_NAME = "[\\p{L}\\p{N}][\\p{L}\\p{N}.+_#-]*"
+            + "(?:[ \\t]+[\\p{L}\\p{N}][\\p{L}\\p{N}.+_#-]*){0,4}?";
+    private static final String CURRENT_RELEASE = "(?:latest|current|newest)\\s+";
+    private static final String VERSION_QUESTION_END = "(?=\\s*(?:today\\b|right\\s+now\\b|as\\s+of\\b|[?.,;]|$))";
+    private static final Pattern CURRENT_RELEASE_QUESTION = Pattern.compile("(?iu)^\\s*(?:\\[devin-test\\]\\s*)?(?:"
+            + "(?:(?:what|which)\\s+(?<tense>is|was)\\s+(?:the\\s+)?)?"
+            + CURRENT_RELEASE + "(?<stable>stable\\s+)?(?:(?:version|release)\\s+of\\s+(?<after>" + RELEASE_NAME
+            + ")|(?<before>" + RELEASE_NAME + ")\\s+(?:version|release)\\b)" + VERSION_QUESTION_END
+            + "|(?<ko>" + RELEASE_NAME + ")(?:의|은|는)?\\s+(?:현재\\s+)?최신\\s*(?:안정\\s*)?"
+            + "(?:버전|릴리스|릴리즈))");
 
     private NoEvidenceChatFallback() {
+    }
+
+    static String provisionalTeamGuidance(String query, String subject) {
+        if (!TEAM_COMPOSITION.matcher(query).find()) return "";
+        if (query.matches("(?s).*[가-힣].*")) {
+            return PROVISIONAL_KO + " " + (subject == null ? "" : "‘" + subject + "’의 ")
+                    + "역할과 시너지가 확인되지 않았으니, 직접 싸우는 역할이라면 교대 후에도 효과가 남는 동료를, "
+                    + "지원 역할이라면 그 효과를 활용할 주력 캐릭터를 먼저 비교해 보세요. 게임 내 표기나 스킬을 알려 주실 수 있나요?";
+        }
+        return PROVISIONAL_EN + " With " + (subject == null ? "their" : subject + "'s")
+                + " role unverified, try lasting buffs if they fight on field or a compatible damage dealer if they support. "
+                + "Can you share their in-game name or a skill?";
+    }
+
+    static boolean isProvisionalAnswer(String text) {
+        return text != null && (text.startsWith(PROVISIONAL_KO) || text.startsWith(PROVISIONAL_EN));
     }
 
     static boolean isSessionMemoryOnly(String query) {
@@ -76,13 +113,43 @@ public final class NoEvidenceChatFallback {
         return true;
     }
 
-    static boolean isExplicitNoAdditionalSearch(String query) {
+    public static boolean hasExplicitUseVerification(ChatRequestDto request) {
+        var snapshot = request.getChatSettingsSnapshot();
+        if (snapshot == null) {
+            return Boolean.TRUE.equals(request.getUseVerification());
+        }
+        return java.util.stream.Stream.of(snapshot.request(), snapshot.user(), snapshot.admin())
+                .filter(Objects::nonNull)
+                .anyMatch(tier -> Boolean.TRUE.equals(tier.get("useVerification")));
+    }
+
+    public static boolean permitsDynamicDirectAnswer(ChatRequestDto request) {
+        if (request == null || request.getMessage() == null) return false;
+        var mode = request.getSearchMode();
+        return (mode == null || mode == com.example.lms.gptsearch.dto.SearchMode.AUTO)
+                && !"FACT".equalsIgnoreCase(request.getMode())
+                && !"STRICT".equalsIgnoreCase(request.getMode())
+                && !hasExplicitUseVerification(request)
+                && !request.getMessage().stripLeading().regionMatches(true, 0, "/strict", 0, 7)
+                && (request.getAttachmentIds() == null || request.getAttachmentIds().isEmpty())
+                && !org.springframework.util.StringUtils.hasText(request.getImageBase64())
+                && !"image".equalsIgnoreCase(request.getInputType())
+                && !"evidence_only".equalsIgnoreCase(request.getRagAnswerPolicy())
+                && !Boolean.TRUE.equals(request.getOfficialSourcesOnly())
+                && !org.springframework.util.StringUtils.hasText(request.getDomainProfile())
+                && (request.getSearchScopes() == null || request.getSearchScopes().isEmpty())
+                && !request.getMessage().stripLeading().regionMatches(true, 0, "evidence_needed:", 0, 16);
+    }
+
+    public static boolean isExplicitNoAdditionalSearch(String query) {
         return query != null
                 && !java.util.regex.Pattern.compile("(?:검색|찾아)(?:\\s*해)?\\s*(?:줘|주세요)")
                         .matcher(query).find()
                 && java.util.regex.Pattern.compile(
-                        "(?iu)^\\s*(?:추가|외부|새(?:로운)?)\\s*검색(?:은|을)?\\s*"
-                                + "(?:없이|하지\\s*말(?:고|아|아줘|아주세요))(?=\\s|$|[,.!?])")
+                        "(?iu)(?:^\\s*(?:\\[devin-test\\]\\s*)?|[,.!?，。！？\\r\\n]\\s*(?:but\\s+)?)(?:(?:(?:추가|외부|웹|새(?:로운)?)\\s*)?검색(?:은|을)?\\s*"
+                                + "(?:없이|하지\\s*(?:말(?:고|아|아줘|아주세요)|마(?:요|세요)?))(?=\\s|$|[,.!?。？！])"
+                                + "|(?:do not|don't|without)\\s+(?:brows(?:e|ing)|search(?:ing)?)"
+                                + "(?:\\s+(?:the\\s+web|online|externally))?(?=\\s|$|[,.!?]))")
                         .matcher(query).find();
     }
 
@@ -218,7 +285,8 @@ public final class NoEvidenceChatFallback {
             Collection<RagEvidenceMetadata> evidenceMetadata,
             String sessionContext) {
         List<RagEvidenceMetadata> safeMetadata = safeEvidenceMetadata(evidenceMetadata);
-        if (officialEvidenceNeededIntent(query)) {
+        boolean officialSourceRequired = officialEvidenceNeededIntent(query);
+        if (officialSourceRequired) {
             Set<String> officialSourceHosts = officialEvidenceSourceHosts(safeMetadata);
             List<String> missingExplicitDomains = missingExplicitOfficialDomains(
                     query,
@@ -232,6 +300,23 @@ public final class NoEvidenceChatFallback {
                         modelUsed + ":fallback:local-lite",
                         false);
             }
+        }
+        var releaseQuestion = CURRENT_RELEASE_QUESTION.matcher(query == null ? "" : query);
+        if (releaseQuestion.find()) {
+            String suffix = query.substring(releaseQuestion.end()).stripLeading()
+                    .replaceAll("\\s+", " ").toLowerCase(Locale.ROOT);
+            if ("was".equalsIgnoreCase(releaseQuestion.group("tense"))
+                    || (suffix.startsWith("as of ") && !suffix.matches("as of (?:today|now)\\b.*"))) {
+                TraceStore.put("chat.llmFallback.mode", "historical_release_unconfirmed");
+                return ChatResult.of("I couldn't verify the release as of the requested date.",
+                        modelUsed + ":fallback:local-lite", false);
+            }
+            String subject = releaseQuestion.group("after");
+            if (subject == null) subject = releaseQuestion.group("before");
+            if (subject == null) subject = releaseQuestion.group("ko");
+            return currentReleaseFallback(subject.strip(), releaseQuestion.group("ko") != null,
+                    releaseQuestion.group("stable") != null || releaseQuestion.group().contains("안정"),
+                    modelUsed, ragUsed, topDocs, safeMetadata, officialSourceRequired ? query : null);
         }
         if (hasNoAnswerEvidence(topDocs, vectorDocs, localDocs) && safeMetadata.isEmpty()) {
             TraceStore.put("chat.llmFallback.mode", "local_lite_no_evidence");
@@ -279,6 +364,62 @@ public final class NoEvidenceChatFallback {
                 ragUsed,
                 fallbackEvidenceKinds(topDocs, vectorDocs, localDocs, safeMetadata),
                 safeMetadata);
+    }
+
+    private static ChatResult currentReleaseFallback(String subject, boolean korean, boolean stable, String modelUsed,
+            boolean ragUsed, Collection<?> webDocs, List<RagEvidenceMetadata> metadata, String officialQuery) {
+        String name = Pattern.quote(subject);
+        String englishLead = CURRENT_RELEASE + (stable ? "stable\\s+" : "(?:stable\\s+)?");
+        String koreanLead = "(?:현재\\s+)?최신\\s*" + (stable ? "안정\\s*" : "(?:안정\\s*)?");
+        Pattern directVersion = Pattern.compile("(?iu)^(?:(?:the\\s+)?" + englishLead
+                + "(?:version|release)\\s+of\\s+" + name + "\\s+(?:is|:)\\s*"
+                + "|" + name + "(?:의)?\\s+(?:" + englishLead + "(?:version|release)\\s*(?::|is)\\s*"
+                + "|" + koreanLead + "(?:버전|릴리스|릴리즈)\\s*(?::|은|는)\\s*))"
+                + "v?(\\d{1,6}(?:\\.\\d{1,6}){1,3})(?:입니다|이다)?[.!。]?$");
+        String version = null;
+        RagEvidenceMetadata citation = null;
+        if (webDocs != null) {
+            for (Object item : webDocs) {
+                if (!(item instanceof Content doc)) continue;
+                String url = RagEvidenceAttributionService.publicContentSourceUrl(doc);
+                if (url == null || url.matches(".*[\\s<>()].*")) continue;
+                if (officialQuery != null) {
+                    Set<String> sourceHost = new LinkedHashSet<>();
+                    addOfficialEvidenceSourceHost(sourceHost, url);
+                    if (!hasRequestedOfficialEvidence(officialQuery, sourceHost,
+                            missingExplicitOfficialDomains(officialQuery, sourceHost))) continue;
+                }
+                var locators = metadata.stream()
+                        .filter(source -> "WEB".equals(source.kind()) && url.equals(source.source())
+                                && source.marker() != null && source.marker().matches("W[1-9]\\d{0,3}"))
+                        .limit(2).toList();
+                if (locators.size() != 1) continue;
+                for (String sentence : Objects.toString(evidenceText(doc), "").split("\\R|(?<=[.!?。])\\s+")) {
+                    var assertion = directVersion.matcher(sentence.strip());
+                    if (!assertion.matches()) continue;
+                    String asserted = assertion.group(1);
+                    if (version != null && !version.equals(asserted)) {
+                        return currentReleaseUnconfirmed(korean, modelUsed);
+                    }
+                    version = asserted;
+                    citation = locators.get(0);
+                }
+            }
+        }
+        if (citation == null) return currentReleaseUnconfirmed(korean, modelUsed);
+        TraceStore.put("chat.llmFallback.mode", "current_release_source_bound");
+        String answer = korean
+                ? "검색한 출처는 " + subject + "의 최신 버전을 **" + version + "**로 안내합니다."
+                : "The retrieved source lists **" + subject + " " + version + "** as the current release.";
+        return ChatResult.of(answer + " [" + citation.marker() + "](" + citation.source() + ")",
+                modelUsed + ":fallback:evidence", ragUsed, Set.of("WEB"), List.of(citation));
+    }
+
+    private static ChatResult currentReleaseUnconfirmed(boolean korean, String modelUsed) {
+        TraceStore.put("chat.llmFallback.mode", "current_release_unconfirmed");
+        return ChatResult.of(korean ? "검색 결과에서 현재 최신 버전을 확인하지 못했습니다."
+                : "I couldn't verify the current release from the available sources.",
+                modelUsed + ":fallback:local-lite", false);
     }
 
     // 세션 히스토리 마지막 비어있지 않은 라인을 한 줄 맥락으로 변환한다.
@@ -699,7 +840,10 @@ public final class NoEvidenceChatFallback {
      * "안녕, 오늘 주가 어때?"처럼 인사 뒤에 실제 질의가 붙은 입력은
      * casual 스킵 대상이 아니다 — 그런 질의는 정상 검색/검증 경로를 탄다.
      */
-    static boolean isCasualGreetingOnly(String query) {
+    public static boolean isCasualGreetingOnly(String query) {
+        if (com.example.lms.gptsearch.decision.SearchVolatilityClassifier.isSocialGreetingOrWellWish(query)) {
+            return true;
+        }
         if (!isGreeting(query)) {
             return false;
         }
@@ -718,6 +862,15 @@ public final class NoEvidenceChatFallback {
         return remainder.isEmpty();
     }
 
+    private static final java.util.regex.Pattern ASSISTANT_CAPABILITY_QUESTION = java.util.regex.Pattern.compile(
+            "(?iu)^(?:(?:안녕(?:하세요)?|하이)[\\s,.!]+)?(?:너는?|당신은?)?\\s*"
+                    + "(?:뭐|무엇을|어떤\\s+일을)\\s+(?:할|도와줄)\\s*수\\s*있(?:어(?:요)?|나요|습니까|니)[?!.？。！]*$"
+                    + "|^(?:(?:hi|hello|hey)[\\s,.!]+)?what\\s+can\\s+you\\s+(?:do|help\\s+with)[?!.]*$");
+
+    static boolean isAssistantCapabilityQuestion(String query) {
+        return query != null && query.length() <= 100 && ASSISTANT_CAPABILITY_QUESTION.matcher(query.strip()).matches();
+    }
+
     /** Shared whole-request gate for local replies, before retrieval or auxiliary models. */
     public static boolean isLocalSocialReplyRequest(com.example.lms.dto.ChatRequestDto req) {
         if (req == null || req.isStrictModelSelection()
@@ -733,7 +886,13 @@ public final class NoEvidenceChatFallback {
                 || req.isUseAdaptive() || req.isAutoTranslate()) {
             return false;
         }
-        return isCasualGreetingOnly(req.getMessage()) || isThanksOnly(req.getMessage());
+        if (isCasualGreetingOnly(req.getMessage()) || isThanksOnly(req.getMessage())) {
+            return true;
+        }
+        return !req.isUseVerification() && !Boolean.TRUE.equals(req.getOfficialSourcesOnly())
+                && (req.getDomainProfile() == null || req.getDomainProfile().isBlank())
+                && (req.getSearchScopes() == null || req.getSearchScopes().isEmpty())
+                && FollowUpTopicCarryoverHelper.isUnderstandingAcknowledgementOnly(req.getMessage());
     }
 
     static boolean isThanksOnly(String query) {
@@ -742,6 +901,9 @@ public final class NoEvidenceChatFallback {
     }
 
     static String localSocialReply(String query) {
+        if (FollowUpTopicCarryoverHelper.isUnderstandingAcknowledgementOnly(query)) {
+            return "네.";
+        }
         return isThanksOnly(query)
                 ? "천만에요! 더 필요한 것이 있으면 말씀해 주세요."
                 : "안녕하세요! 무엇을 도와드릴까요?";

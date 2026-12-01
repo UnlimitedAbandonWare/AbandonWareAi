@@ -70,6 +70,11 @@ public final class InfoFailurePatterns {
             return false;
         }
 
+        // Substantive multi-sentence answers with a brief opening scope caveat are not short refusals.
+        if (normalized.length() > 140) {
+            return false;
+        }
+
         boolean hasSubstantialContent = normalized.length() > 80;
         boolean markerAtFront = (earliestIndex != null && earliestIndex < 60);
 

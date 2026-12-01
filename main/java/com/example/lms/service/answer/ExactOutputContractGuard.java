@@ -31,6 +31,12 @@ public final class ExactOutputContractGuard {
                     + "|\\b(one|single)\\s+word\\b|\\byes\\s+or\\s+no\\b|\\byes/no\\b"
                     + "|정답만|결과만\\s*(출력|답|말)|답만\\s*(출력|말|적어))",
             Pattern.CASE_INSENSITIVE);
+    private static final Pattern ATOMIC_DRAFT = Pattern.compile(
+            "(?iu)(?!(?:unknown|모름|불명)[.!?]?$)[\\p{L}\\p{N}]+[.!?]?");
+    private static final Pattern AFFIRMATIVE_ONE_WORD_REQUEST = Pattern.compile(
+            "(?iu)(?:(?:한\\s*단어|단어\\s*하나)로(?:만)?\\s*대?답(?:변)?해(?:\\s*(?:줘|주세요|주십시오))?"
+                    + "|(?:^|[.!?]\\s+)(?:please\\s+)?(?:answer|reply|respond)\\s+(?:in|with)\\s+"
+                    + "(?:one|a\\s+single)\\s+word)[.!?]?\\s*$");
 
     // "reply with X only", "정확히 X만 출력" 류
     private static final Pattern EXACT_REPLY = Pattern.compile(
@@ -45,6 +51,11 @@ public final class ExactOutputContractGuard {
                     + "|\\bjson\\s*only\\b|\\bonly\\s+json\\b|\\bin\\s+json\\b|\\bas\\s+json\\b"
                     + "|코드만\\s*(출력|작성|적어)|\\bcode\\s+only\\b|\\bonly\\s+(the\\s+)?code\\b)",
             Pattern.CASE_INSENSITIVE);
+
+    public static boolean matchesAtomicReply(String userQuery, String draft) {
+        return userQuery != null && draft != null && AFFIRMATIVE_ONE_WORD_REQUEST.matcher(userQuery.strip()).find()
+                && ATOMIC_DRAFT.matcher(draft.strip()).matches();
+    }
 
     /**
      * 원자적/정확 출력 계약이 선언된 요청이면 선택적 확장을 건너뛴다.

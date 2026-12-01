@@ -16,6 +16,8 @@ import com.example.lms.debug.DebugEventStore;
 import com.example.lms.debug.DebugProbeType;
 import com.example.lms.debug.DebugEventLevel;
 
+import com.example.lms.nlp.KoreanQueryNormalizer;
+import com.example.lms.nlp.QueryIntentSignals;
 import com.example.lms.service.correction.DomainTermDictionary;
 import com.example.lms.service.llm.LlmClient;
 import com.example.lms.search.NoiseClipper;
@@ -81,7 +83,7 @@ public class QueryDisambiguationService {
     @Value("${nova.orch.disambiguation.api-first.enabled:true}")
     private boolean disambigApiFirstEnabled;
 
-    @Value("${nova.orch.disambiguation.api-first.route:api3}")
+    @Value("${nova.orch.disambiguation.api-first.route:chatgpt-oauth:auto}")
     private String disambigApiRoute;
 
     @Value("${nova.orch.disambiguation.api-first.timeout-ms:2500}")
@@ -101,6 +103,17 @@ public class QueryDisambiguationService {
 
     @Value("${nova.orch.query-transformer.enabled:true}")
     private boolean novaOrchQueryTransformerEnabled;
+
+    // Field initializer keeps plain-constructor unit tests on the legacy path;
+    // Spring overrides this with local-llm.enabled (YAML default true).
+    @Value("${local-llm.enabled:true}")
+    private boolean localLlmEnabled = true;
+
+    @Value("${llm.fast.base-url:${llm.base-url:}}")
+    private String auxLocalFastBaseUrl = "";
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.example.lms.config.LocalLlmProcessManager localLlmProcessManager;
 
     private static double boundedDoubleProperty(String key, double fallback, String stage) {
         String raw = System.getProperty(key);
@@ -137,7 +150,7 @@ public class QueryDisambiguationService {
      */
     public DisambiguationResult clarify(String query, List<String> history) {
         if (query == null || query.isBlank()) {
-            return fallback("");
+            return fallback("", history);
         }
         final String queryHash = SafeRedactor.hashValue(query);
         final int queryLength = query.length();
@@ -173,11 +186,12 @@ public class QueryDisambiguationService {
         // Query hygiene: definitional/meaning questions should not pay an extra LLM round-trip.
         // This reduces blank-response fallbacks and improves latency/stability.
         if (shouldSkipLlmForDefinitionalQuery(query, history)) {
-            return (seed != null) ? seed : fallback(query);
+            traceDisambiguationSkip("definitional_short", query);
+            return (seed != null) ? seed : fallback(query, history);
         }
         if (shouldSkipLlmForDiagnosticSmokeQuery(query, history)) {
             traceDisambiguationSkip("diagnostic_smoke", query);
-            return (seed != null) ? seed : fallback(query);
+            return (seed != null) ? seed : fallback(query, history);
         }
 
         // UAW: Request-scoped aux degradation flags should block additional disambiguation LLM calls.
@@ -229,7 +243,7 @@ public class QueryDisambiguationService {
                     } catch (Throwable ignore) { DisambiguationTraceSuppressions.trace("auxBlocked.trace", ignore); log.debug("[Disambig] fail-soft stage={}", "auxBlocked.trace"); }
                     log.debug("[Disambig] blocked by request-scoped signal ({}), using deterministic path. queryHash={} queryLength={}",
                             reason.code(), queryHash, queryLength);
-                    return seed != null ? seed : fallback(query);
+                    return seed != null ? seed : fallback(query, history);
                 }
 
                 // Noise escape breadcrumbs (best-effort)
@@ -297,7 +311,7 @@ public class QueryDisambiguationService {
                 }
                 log.warn("[Disambig] aux-down detected, returning fallback immediately. queryHash={} queryLength={}",
                         queryHash, queryLength);
-                return seed != null ? seed : fallback(query);
+                return seed != null ? seed : fallback(query, history);
             }
         }
 
@@ -326,7 +340,7 @@ public class QueryDisambiguationService {
                                     null);
                         } catch (Throwable ignore) { DisambiguationTraceSuppressions.trace("cooldown.debugEvent", ignore); log.debug("[Disambig] fail-soft stage={}", "cooldown.debugEvent"); }
                     }
-                    return (seed != null) ? seed : fallback(query);
+                    return (seed != null) ? seed : fallback(query, history);
                 }
             } catch (Exception ignore) {
                 DisambiguationTraceSuppressions.trace("cooldown.outer", ignore);
@@ -372,7 +386,7 @@ public class QueryDisambiguationService {
                                 oce);
                     } catch (Throwable ignore) { DisambiguationTraceSuppressions.trace("breakerOpen.debugEvent", ignore); log.debug("[Disambig] fail-soft stage={}", "breakerOpen.debugEvent"); }
                 }
-                return fallback(query);
+                return (seed != null) ? seed : fallback(query, history);
             }
         }
 
@@ -414,7 +428,7 @@ public class QueryDisambiguationService {
 
                 // If we have a deterministic seed (protected terms), prefer it over a weak fallback.
                 traceQueryRewriteFallback(query, "disambiguation-blank-fallback");
-                return (seed != null) ? seed : fallback(query);
+                return (seed != null) ? seed : fallback(query, history);
             }
 
             if (FriendShieldPatternDetector.looksLikeSilentFailure(raw)) {
@@ -424,7 +438,7 @@ public class QueryDisambiguationService {
                 }
                 AuxDownTracker.markSoft("disambiguation", "friendshield");
                 traceQueryRewriteFallback(query, "disambiguation-friendshield-fallback");
-                return (seed != null) ? seed : fallback(query);
+                return (seed != null) ? seed : fallback(query, history);
             }
 
             String cleaned = sanitizeJson(raw);
@@ -437,7 +451,7 @@ public class QueryDisambiguationService {
                 }
                 log.warn("[Disambig] ObjectMapper produced null result, falling back. queryHash={} queryLength={}",
                         queryHash, queryLength);
-                return fallback(query);
+                return (seed != null) ? seed : fallback(query, history);
             }
 
             // 5) 필드 보정 및 기본값 설정
@@ -484,7 +498,7 @@ public class QueryDisambiguationService {
 			} catch (Throwable ignore) { DisambiguationTraceSuppressions.trace("exception.auxDownSoft", ignore); log.debug("[Disambig] fail-soft stage={}", "exception.auxDownSoft"); }
 
             traceQueryRewriteFallback(query, "disambiguation-exception-fallback");
-            return fallback(query);
+            return (seed != null) ? seed : fallback(query, history);
         }
     }
 
@@ -553,9 +567,11 @@ public class QueryDisambiguationService {
 
         boolean definitional =
                 lower.contains("뭐냐") || lower.contains("뭐야") || lower.contains("뭔데")
+                        || lower.contains("누구냐") || lower.contains("누구야") || lower.contains("누군가")
                         || lower.contains("뜻") || lower.contains("의미") || lower.contains("정의")
                         || lower.contains("무슨 뜻") || lower.contains("무슨 의미")
                         || lower.startsWith("what is ") || lower.startsWith("what's ")
+                        || lower.startsWith("who is ") || lower.startsWith("who's ")
                         || lower.contains(" definition") || lower.contains(" meaning")
                         // 제품/스펙/가격류(특히 한글) → disambiguation LLM이 빈 응답/타임아웃을 유발하는 케이스가 있어 skip 대상에 포함
                         || lower.contains("사양") || lower.contains("스펙") || lower.contains("spec") || lower.contains("specs")
@@ -661,21 +677,56 @@ public class QueryDisambiguationService {
                 }
             }
         }
+        if (!localAuxLaneUsable()) {
+            try {
+                TraceStore.put("disambig.localLane.skipped", true);
+                TraceStore.put("disambig.localLane.skipReason",
+                        localLlmEnabled ? "local_unavailable" : "local_disabled");
+            } catch (RuntimeException traceFailure) {
+                traceSuppressed("localLane.skipTrace", traceFailure);
+            }
+            return "";
+        }
         return permit == null
                 ? llmClient.complete(prompt)
                 : llmClient.completeWithPermit(permit, "disambiguation", prompt);
     }
 
+    /**
+     * Local fast-lane gate: when the managed local LLM is disabled or not READY,
+     * auxiliary calls fail fast to the existing heuristic fallback (blank result)
+     * instead of blocking on the fastChatModel connect/read timeout (0 local calls).
+     */
+    private boolean localAuxLaneUsable() {
+        if (!localLlmEnabled) {
+            return false;
+        }
+        com.example.lms.config.LocalLlmProcessManager manager = localLlmProcessManager;
+        if (manager == null) {
+            return true;
+        }
+        try {
+            return manager.isAvailable(auxLocalFastBaseUrl);
+        } catch (RuntimeException probeFailure) {
+            traceSuppressed("localLane.availability", probeFailure);
+            return true;
+        }
+    }
+
 	private DisambiguationResult fallback(String query) {
         // Backward-compatible alias for the all-rounder fallback.
-        return fallbackAllRounder(query);
+        return fallbackAllRounder(query, List.of());
+    }
+
+    private DisambiguationResult fallback(String query, List<String> history) {
+        return fallbackAllRounder(query, history);
     }
 
     /**
      * Fail-soft fallback used when the LLM disambiguation step returns blank or throws.
-     * Goal: keep tile/domain signals stable so downstream routing (search, alias, sections) doesn't collapse.
+     * Goal: keep tile/domain signals and multi-turn prior topic stable across all domains.
      */
-    private DisambiguationResult fallbackAllRounder(String userQuery) {
+    private DisambiguationResult fallbackAllRounder(String userQuery, List<String> history) {
         String q = userQuery == null ? "" : userQuery;
         String cleaned = q;
         try {
@@ -689,51 +740,175 @@ public class QueryDisambiguationService {
         }
         cleaned = cleaned == null ? "" : cleaned.trim();
 
-        String lower = cleaned.toLowerCase(Locale.ROOT);
+        String carriedTopic = com.example.lms.service.FollowUpTopicCarryoverHelper.resolveEffectiveCarrySubject(
+                cleaned, null, history, null);
+        String effectiveQuery = (carriedTopic != null && !carriedTopic.isBlank())
+                ? com.example.lms.service.FollowUpTopicCarryoverHelper.anchorFollowUpQuery(
+                        cleaned.isBlank() ? q : cleaned, carriedTopic)
+                : (cleaned.isBlank() ? q : cleaned);
+        if (effectiveQuery.contains("마키바") && !effectiveQuery.contains("마비카")) {
+            effectiveQuery = effectiveQuery.replace("마키바", "마비카");
+        }
+        QueryIntentSignals.IntentSignalResult intentSignals = analyzeIntentSignals(effectiveQuery);
+        String lower = analysisText(effectiveQuery, intentSignals).toLowerCase(Locale.ROOT);
+        String carriedLower = carriedTopic == null ? "" : analysisText(carriedTopic, null).toLowerCase(Locale.ROOT);
 
         // 1) 기관/지원금/훈련 관련
         if (containsOrgKeywords(lower)) {
-            String target = pickFirstPresent(cleaned, List.of("메이크인", "makein", "국민취업지원", "국취제", "고용센터"));
-            if (target.isBlank()) target = cleaned;
+            String target = pickFirstPresent(effectiveQuery, List.of("메이크인", "makein", "국민취업지원제도", "국민취업지원", "국취제", "고용센터"));
+            if (target.isBlank()) target = (carriedTopic != null && !carriedTopic.isBlank()) ? carriedTopic : effectiveQuery;
             DisambiguationResult r = new DisambiguationResult();
-            r.setRewrittenQuery(cleaned.isBlank() ? q : cleaned);
+            r.setRewrittenQuery(effectiveQuery);
             r.setDetectedCategory("EDUCATION");
-            r.setConfidence(cleaned.isBlank() ? "low" : "medium");
+            r.setConfidence(effectiveQuery.isBlank() ? "low" : "medium");
             r.setScore(0.6);
             r.setTargetObject(target);
-            r.setAttributes(Map.of("fallback", "true", "org.hint", "true"));
+            r.setAttributes(carriedTopic != null && !carriedTopic.isBlank()
+                    ? Map.of("fallback", "true", "org.hint", "true", "carriedTopic", carriedTopic)
+                    : Map.of("fallback", "true", "org.hint", "true"));
             return r;
         }
 
         // 2) 게임/원신 관련
-        if (containsGameKeywords(lower)) {
+        if (containsGameKeywords(lower) || containsGameKeywords(carriedLower)
+                || effectiveQuery.contains("베스나") || carriedLower.contains("vesna")) {
             // MERGE_HOOK:PROJ_AGENT::DISAMBIG_ALIAS_MAKIBA_V1
             // Canonicalize known alias/typo: 마키바 -> 마비카 (Genshin: Mavuika)
-            if (cleaned.contains("마키바") && !cleaned.contains("마비카")) {
-                cleaned = cleaned.replace("마키바", "마비카");
-                lower = cleaned.toLowerCase(java.util.Locale.ROOT);
-            }
-            String target = pickFirstPresent(cleaned, List.of("원신", "genshin", "스커크", "skirk", "마비카", "마키바", "mavuika"));
-            if (target.isBlank()) target = cleaned;
+            String target = selectGameTarget(effectiveQuery, intentSignals);
+            if (target.isBlank()) target = (carriedTopic != null && !carriedTopic.isBlank()) ? carriedTopic : effectiveQuery;
             DisambiguationResult r = new DisambiguationResult();
-            r.setRewrittenQuery(cleaned.isBlank() ? q : cleaned);
+            r.setRewrittenQuery(effectiveQuery);
             r.setDetectedCategory("GAME");
-            r.setConfidence(cleaned.isBlank() ? "low" : "medium");
+            r.setConfidence(effectiveQuery.isBlank() ? "low" : "medium");
             r.setScore(0.6);
             r.setTargetObject(target);
-            r.setAttributes(Map.of("fallback", "true", "game.hint", "true"));
+            r.setAttributes(carriedTopic != null && !carriedTopic.isBlank()
+                    ? Map.of("fallback", "true", "game.hint", "true", "carriedTopic", carriedTopic)
+                    : Map.of("fallback", "true", "game.hint", "true"));
             return r;
         }
 
-        // 3) 기본 폴백 (GENERAL)
+        // 3) 개발/프로그래밍 관련 (Spring/Java/Python 등)
+        if (containsCodingKeywords(lower)) {
+            String target = (carriedTopic != null && !carriedTopic.isBlank()) ? carriedTopic : effectiveQuery;
+            DisambiguationResult r = new DisambiguationResult();
+            r.setRewrittenQuery(effectiveQuery);
+            r.setDetectedCategory("DEV_TOPIC");
+            r.setConfidence(effectiveQuery.isBlank() ? "low" : "medium");
+            r.setScore(0.55);
+            r.setTargetObject(target);
+            r.setAttributes(carriedTopic != null && !carriedTopic.isBlank()
+                    ? Map.of("fallback", "true", "coding.hint", "true", "carriedTopic", carriedTopic)
+                    : Map.of("fallback", "true", "coding.hint", "true"));
+            return r;
+        }
+
+        // 4) 하드웨어/전자제품 관련 (RTX/GPU/CPU 등)
+        if (containsElectronicsKeywords(lower)) {
+            String target = (carriedTopic != null && !carriedTopic.isBlank()) ? carriedTopic : effectiveQuery;
+            DisambiguationResult r = new DisambiguationResult();
+            r.setRewrittenQuery(effectiveQuery);
+            r.setDetectedCategory("ELECTRONICS");
+            r.setConfidence(effectiveQuery.isBlank() ? "low" : "medium");
+            r.setScore(0.55);
+            r.setTargetObject(target);
+            r.setAttributes(carriedTopic != null && !carriedTopic.isBlank()
+                    ? Map.of("fallback", "true", "electronics.hint", "true", "carriedTopic", carriedTopic)
+                    : Map.of("fallback", "true", "electronics.hint", "true"));
+            return r;
+        }
+
+        // 5) 기본 폴백 (GENERAL, 이력 주제 인계 포함)
+        String bareName = (carriedTopic == null || carriedTopic.isBlank())
+                ? com.example.lms.util.QueryTypeHeuristics.unqualifiedDefinitionName(q) : null;
         DisambiguationResult r = new DisambiguationResult();
-        r.setRewrittenQuery(cleaned.isBlank() ? q : cleaned);
+        r.setRewrittenQuery(effectiveQuery);
         r.setDetectedCategory("GENERAL");
-        r.setConfidence(cleaned.isBlank() ? "low" : "low");
-        r.setScore(cleaned.isBlank() ? 0.0 : 0.4);
-        r.setTargetObject(cleaned.isBlank() ? q : cleaned);
-        r.setAttributes(Map.of("fallback", "true"));
+        r.setConfidence(carriedTopic != null && !carriedTopic.isBlank() ? "medium" : "low");
+        r.setScore(carriedTopic != null && !carriedTopic.isBlank() ? 0.55 : (effectiveQuery.isBlank() ? 0.0 : 0.4));
+        r.setTargetObject(carriedTopic != null && !carriedTopic.isBlank()
+                ? carriedTopic : (bareName != null ? bareName : effectiveQuery));
+        r.setAttributes(carriedTopic != null && !carriedTopic.isBlank()
+                ? Map.of("fallback", "true", "carriedTopic", carriedTopic)
+                : (bareName != null
+                        ? Map.of("fallback", "true", "skipReason", "definitional_short", "unresolvedIdentity", "true")
+                        : Map.of("fallback", "true")));
         return r;
+    }
+
+    private static QueryIntentSignals.IntentSignalResult analyzeIntentSignals(String query) {
+        if (query == null || query.isBlank()) {
+            return null;
+        }
+        try {
+            return QueryIntentSignals.analyze(query);
+        } catch (RuntimeException failure) {
+            traceSuppressed("fallbackAllRounder.intentSignals", failure);
+            return null;
+        }
+    }
+
+    private static String analysisText(String query, QueryIntentSignals.IntentSignalResult signals) {
+        String normalized = null;
+        if (signals != null && signals.normalizedQuery() != null && !signals.normalizedQuery().isBlank()) {
+            normalized = signals.normalizedQuery();
+        } else if (query != null && !query.isBlank()) {
+            try {
+                normalized = KoreanQueryNormalizer.normalize(query).normalized();
+            } catch (RuntimeException failure) {
+                traceSuppressed("fallbackAllRounder.normalize", failure);
+            }
+        }
+        if (normalized == null || normalized.isBlank()) {
+            normalized = query == null ? "" : query;
+        }
+        StringBuilder text = new StringBuilder(normalized);
+        if (signals != null) {
+            appendSignal(text, signals.domain());
+            for (String entity : signals.entities()) {
+                appendSignal(text, entity);
+            }
+            for (String axis : signals.comparisonAxes()) {
+                appendSignal(text, axis);
+            }
+        }
+        return text.toString();
+    }
+
+    private static void appendSignal(StringBuilder text, String value) {
+        if (value != null && !value.isBlank()) {
+            text.append('\n').append(value);
+        }
+    }
+
+    private static String selectGameTarget(
+            String effectiveQuery,
+            QueryIntentSignals.IntentSignalResult intentSignals) {
+        String firstOperand = firstComparisonOperand(intentSignals);
+        if (!firstOperand.isBlank()) {
+            return firstOperand;
+        }
+        String target = pickFirstPresent(effectiveQuery, List.of(
+                "베스나", "vesna", "스커크", "skirk", "마비카", "마키바", "mavuika", "원신", "genshin"));
+        if (!target.isBlank()) {
+            return target;
+        }
+        if (intentSignals != null) {
+            for (String entity : intentSignals.entities()) {
+                if (entity != null && containsGameKeywords(entity.toLowerCase(Locale.ROOT))) {
+                    return entity;
+                }
+            }
+        }
+        return "";
+    }
+
+    private static String firstComparisonOperand(QueryIntentSignals.IntentSignalResult intentSignals) {
+        if (intentSignals == null || intentSignals.entities().isEmpty()) {
+            return "";
+        }
+        String first = intentSignals.entities().get(0);
+        return first == null ? "" : first.trim();
     }
 
     private static boolean containsOrgKeywords(String lower) {
@@ -756,6 +931,8 @@ public class QueryDisambiguationService {
         if (lower == null || lower.isBlank()) return false;
         return lower.contains("원신")
                 || lower.contains("genshin")
+                || lower.contains("베스나")
+                || lower.contains("vesna")
                 || lower.contains("스커크")
                 || lower.contains("skirk")
                 || lower.contains("마비카")
@@ -767,11 +944,44 @@ public class QueryDisambiguationService {
                 || lower.contains("공략");
     }
 
+    private static boolean containsCodingKeywords(String lower) {
+        if (lower == null || lower.isBlank()) return false;
+        return lower.contains("spring")
+                || lower.contains("스프링")
+                || lower.contains("@transactional")
+                || lower.contains("transactional")
+                || lower.contains("트랜잭션")
+                || lower.contains("java")
+                || lower.contains("jpa")
+                || lower.contains("python")
+                || lower.contains("파이썬")
+                || lower.contains("react")
+                || lower.contains("docker")
+                || lower.contains("propagation")
+                || lower.contains("rollbackfor");
+    }
+
+    private static boolean containsElectronicsKeywords(String lower) {
+        if (lower == null || lower.isBlank()) return false;
+        return lower.contains("rtx")
+                || lower.contains("gtx")
+                || lower.contains("gpu")
+                || lower.contains("cpu")
+                || lower.contains("3090")
+                || lower.contains("3080")
+                || lower.contains("4090")
+                || lower.contains("그래픽카드")
+                || lower.contains("tdp")
+                || lower.contains("vram");
+    }
+
     private static String pickFirstPresent(String query, List<String> candidates) {
         if (query == null || candidates == null) return "";
+        String lowerQuery = query.toLowerCase(Locale.ROOT);
         for (String c : candidates) {
             if (c == null || c.isBlank()) continue;
-            if (query.contains(c)) return c;
+            int index = lowerQuery.indexOf(c.toLowerCase(Locale.ROOT));
+            if (index >= 0) return query.substring(index, index + c.length());
         }
         return "";
     }

@@ -9,6 +9,8 @@ import com.example.lms.domain.ChatMessage;
 import com.example.lms.entity.TranslationMemory;
 import com.example.lms.repository.ChatMessageRepository;
 import com.example.lms.repository.TranslationMemoryRepository;
+import com.example.lms.nlp.QueryDomainClassifier;
+import com.example.lms.rag.model.QueryDomain;
 import com.example.lms.service.reinforcement.RewardScoringEngine;
 import com.example.lms.service.reinforcement.SnippetPruner;
 import com.github.benmanes.caffeine.cache.Caffeine;
@@ -1122,15 +1124,6 @@ public class MemoryReinforcementService {
             log.debug("[MEMORY_MODE] skip search-summary/evidence-list style snippet");
             return;
         }
-        // [SOFTENED POLICY]
-        // looksWeak() is now advisory only. We log a warning but proceed with storage.
-        // Rationale: In practice, many valid game/subculture answers (e.g., "Furina is
-        // a 5-star...")
-        // were incorrectly classified as weak, causing memory loss and repeated "no
-        // information" loops.
-        //
-        // Future improvement: Add domain-specific weak detection (medical/legal vs. pop
-        // culture).
         boolean weak = com.example.lms.service.guard.EvidenceAwareGuard.looksWeak(trimmedSnippet);
         // [ADD] Force Save: 점수 0.9+ 고신뢰 응답은 weak 여부 상관없이 저장
         boolean isHighConfidence = (score >= 0.90);
@@ -1154,9 +1147,11 @@ public class MemoryReinforcementService {
             return; // 이후 로직 스킵
         }
 
-        boolean isSubculture = trimmedSnippet.toLowerCase(java.util.Locale.ROOT)
-                .matches(".*(원신|genshin|마비카|푸리나|게임|애니|만화|캐릭터).*");
-        if (weak && !isSubculture) {
+        boolean isGameSnippet = lowerSnippet.matches(".*(원신|genshin|마비카|푸리나|게임).*")
+                || (lowerSnippet.matches(".*캐릭터.*")
+                        && new QueryDomainClassifier().classify(query) == QueryDomain.GAME);
+        boolean isGameSource = sourceTag != null && sourceTag.toLowerCase(Locale.ROOT).contains("game");
+        if (weak && !isGameSnippet) {
             if (saveWeakAsPending && score >= pendingMinScore) {
                 String sid = org.springframework.util.StringUtils.hasText(sessionId) ? sessionId : "__TRANSIENT__";
                 String safePayload = trimmedSnippet == null ? "" : trimmedSnippet.trim();
@@ -1170,9 +1165,8 @@ public class MemoryReinforcementService {
             }
             return;
         }
-        if (weak && isSubculture) {
-            // 서브컬처/게임 도메인은 weak도 허용
-            log.debug("[MEMORY] Subculture domain: storing WEAK snippet (relaxed policy)");
+        if (weak && isGameSnippet) {
+            log.debug("[MEMORY] Game snippet: storing WEAK snippet (relaxed policy)");
         }
         // ═══════════════════════════════════════════════════════════
         // GATE 1: Negative Answer Filter (부정 응답 차단)
@@ -1241,13 +1235,8 @@ public class MemoryReinforcementService {
                 }
                 log.info("[MEMORY_GATE] citation signal detected (STRICT mode) → allowing reinforcement");
             } else {
-                // 서브컬처/게임 도메인 감지 (sourceTag 또는 snippet 내용 기반)
-                // [FIX] 변수명 충돌 해결: GATE 1의 isSubculture 와 구분하기 위해 로컬 변수 이름 변경
-                boolean isSubcultureInGate = (sourceTag != null && sourceTag.toLowerCase(Locale.ROOT).contains("game"))
-                        || trimmedSnippet.toLowerCase(Locale.ROOT).matches(".*(원신|genshin|마비카|푸리나|캐릭터|게임|애니|만화).*");
-
-                // HARD 모드: 일반 도메인에만 적용, 서브컬처는 완화
-                if (!hasCitationSignal && !isSubcultureInGate) {
+                boolean isGameEvidence = isGameSource || isGameSnippet;
+                if (!hasCitationSignal && !isGameEvidence) {
                     if (progressiveMemoryMode) {
                         // Progressive + PROFILE_MEMORY: citation 없더라도 페널티만 주고 저장
                         log.info(
@@ -1256,9 +1245,9 @@ public class MemoryReinforcementService {
                         log.info("[MEMORY_GATE] HARD mode: missing explicit citation → skip reinforcement");
                         return;
                     }
-                } else if (!hasCitationSignal && isSubcultureInGate) {
+                } else if (!hasCitationSignal && isGameEvidence) {
                     log.info(
-                            "[MEMORY_GATE] Subculture domain: allowing reinforcement without citation (relaxed policy)");
+                            "[MEMORY_GATE] Game evidence: allowing reinforcement without citation (relaxed policy)");
                     // 점수 감쇠 없이 그대로 진행
                 } else {
                     log.info("[MEMORY_GATE] HARD/SOFT mode: citation signal detected → normal scoring");
@@ -1270,19 +1259,16 @@ public class MemoryReinforcementService {
         // GATE 3: Score Threshold (모드 기반 조정)
         // - CONSERVATIVE: 기존 로직 유지
         // - EXPLORE:
-        // * 서브컬처/게임/위키 스타일 질의 → 점수와 citation 부족에 관계없이 대부분 저장
+        // * 게임/위키 스타일 질의 → 점수와 citation 부족에 관계없이 대부분 저장
         // * 일반 도메인 → score >= lowScoreCutoff 일 때만 저장
         // ═══════════════════════════════════════════════════════════
         String modeForReinforce = reinforcementMode == null ? "CONSERVATIVE" : reinforcementMode;
         boolean exploreMode = "EXPLORE".equalsIgnoreCase(modeForReinforce);
 
-        boolean isSubcultureDomain = (sourceTag != null && sourceTag.toLowerCase(Locale.ROOT).contains("game")) ||
-                trimmedSnippet.toLowerCase(Locale.ROOT).matches(
-                        ".*(원신|genshin|마비카|푸리나|캐릭터|게임|애니|만화|위키|나무위키|" +
-                                "hoyo|hoyoverse|스냅드래곤|chipset|리뷰|벤치마크|블로그).*");
+        boolean hasRelaxedScoreCutoff = isGameSource || isGameSnippet || lowerSnippet.matches(
+                ".*(위키|hoyo|스냅드래곤|chipset|리뷰|벤치마크|블로그).*");
         if (!exploreMode) {
-            // 🔥 서브컬처도 낮은 컷오프 적용
-            double effectiveCutoff = isSubcultureDomain
+            double effectiveCutoff = hasRelaxedScoreCutoff
                     ? Math.min(lowScoreCutoff, 0.15) // 🔥 0.3 → 0.15
                     : lowScoreCutoff;
 
@@ -1292,21 +1278,21 @@ public class MemoryReinforcementService {
                 return;
             }
         } else {
-            if (!isSubcultureDomain) {
+            if (!hasRelaxedScoreCutoff) {
                 if (score < lowScoreCutoff || !shouldStore(snippet, !localOnly)) {
                     log.debug(
-                            "[Reinforce][EXPLORE] skip store (non-subculture, score < cutoff or bad snippet). score={}, cutoff={}",
+                            "[Reinforce][EXPLORE] skip store (score < cutoff or bad snippet). score={}, cutoff={}",
                             score, lowScoreCutoff);
                     return;
                 }
             } else {
-                // EXPLORE + Subculture: 길이가 너무 짧은 경우만 차단하고 나머지는 저장
+                // 완화된 기준에서도 너무 짧은 답변은 저장하지 않는다.
                 if (trimmedSnippet.length() < Math.max(10, minContentLength / 2)) {
-                    log.debug("[Reinforce][EXPLORE] skip very short subculture snippet. len={}, minLen={}",
+                    log.debug("[Reinforce][EXPLORE] skip very short snippet. len={}, minLen={}",
                             trimmedSnippet.length(), minContentLength);
                     return;
                 }
-                log.info("[Reinforce][EXPLORE] subculture snippet accepted even with low score. score={}, cutoff={}",
+                log.info("[Reinforce][EXPLORE] snippet accepted with relaxed cutoff. score={}, cutoff={}",
                         score, lowScoreCutoff);
             }
         }
@@ -1891,22 +1877,5 @@ public class MemoryReinforcementService {
         stats.put("saveWeakAsPending", saveWeakAsPending);
         stats.put("pendingMinScore", pendingMinScore);
         return stats;
-    }
-    /*
-     * =========================================================
-     * 이하, 기존 서비스 내부 유틸/메서드 유지
-     * - normalizeSessionId(...)
-     * - isStableSid(...)
-     * - storageHashFromSnippet(...)
-     * - upsertViaRepository(...)
-     * - reward(...)
-     * - etc.
-     * =========================================================
-     */
-
-    private boolean isSubcultureContent(String query, String content) {
-        String s = ((query == null ? "" : query) + " " + (content == null ? "" : content))
-                .toLowerCase(java.util.Locale.ROOT);
-        return s.matches(".*(원신|genshin|마비카|푸리나|스타레일|붕괴|게임|애니|만화|캐릭터|공략).*");
     }
 }

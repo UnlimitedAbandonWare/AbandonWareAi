@@ -470,6 +470,9 @@ public class NaverSearchService implements WebSearchProvider {
      * is unavailable or not configured.
      */
     private final com.example.lms.service.redis.RedisCooldownService cooldownService;
+    private final AtomicLong redisCooldownBackoffUntilMs = new AtomicLong(0L);
+    @Value("${naver.search.redis-cooldown.backoff-ms:30000}")
+    private long redisCooldownBackoffMs = 30_000L;
 
     /* === Configuration properties === */
     // (client-id / client-secret 개별 프로퍼티는 더 이상 사용하지 않는다)
@@ -2299,16 +2302,30 @@ public class NaverSearchService implements WebSearchProvider {
                                                        long timeoutMs,
                                                        Map<String, Object> callerTraceContext) {
         final String cacheKey = cacheKeyFor(query, policy, outboundDisplay);
-        return Mono.defer(() -> {
-                    java.util.concurrent.CompletableFuture<List<String>> resultFuture =
-                            withTraceContext(callerTraceContext, () -> cache.get(cacheKey));
+        return Mono.defer(() -> withTraceContext(callerTraceContext, () -> {
+                    // The cache loader sends this canonical form of the same logical query.
+                    com.example.lms.service.rag.SelfAskSearchBudget.tryQueryAlias(query, queryFromCacheKey(cacheKey));
+                    long cacheLookupStarted = System.currentTimeMillis();
+                    var prior = cache.asMap().get(cacheKey);
+                    boolean complete = prior != null && prior.isDone();
+                    var resultFuture = cache.get(cacheKey);
                     resultFuture.whenComplete((snippets, error) -> {
                         if (error == null && (snippets == null || snippets.isEmpty())) {
                             cache.asMap().remove(cacheKey, resultFuture);
                         }
                     });
-                    return awaitCacheFuture(resultFuture);
-                })
+                    if (prior != resultFuture) return awaitCacheFuture(resultFuture);
+                    return awaitCacheFuture(resultFuture).doOnNext(snippets -> {
+                        if (!snippets.isEmpty()) {
+                            try {
+                                recordNaverCacheReuse(query, callerTraceContext, snippets.size(),
+                                        cacheLookupStarted, complete);
+                            } catch (RuntimeException unavailableTrace) {
+                                NaverTraceSuppressions.traceSuppressed("cache.reuse", unavailableTrace);
+                            }
+                        }
+                    });
+                }))
                 .subscribeOn(ioScheduler())
                 .timeout(Duration.ofMillis(timeoutMs))
                 .map(NaverAttemptOutcome::fromSnippets)
@@ -2330,6 +2347,28 @@ public class NaverSearchService implements WebSearchProvider {
                     }
                     return Mono.just(NaverAttemptOutcome.failure(failureClass));
                 });
+    }
+
+    private static void recordNaverCacheReuse(String query, Map<String, Object> context, int count,
+                                             long startedAt, boolean complete) {
+        var ids = TraceStore.searchCorrelation(TraceStore.searchContext(context, "providerAttemptId"));
+        if (!ids.containsKey("searchExecutionId") || !ids.containsKey("retrievalExecutionId")) return;
+        long finishedAt = Math.max(startedAt, System.currentTimeMillis());
+        var row = new java.util.LinkedHashMap<String, Object>(ids);
+        row.put("provider", "naver");
+        row.put("queryHash", SafeRedactor.hashValue(query));
+        row.put("resultCount", count);
+        row.put("cacheHit", true);
+        row.put("outcome", complete ? "CACHE_HIT" : "CACHE_SHARED_IN_FLIGHT");
+        row.put("clientAttemptObserved", false);
+        row.put("providerReceiptObserved", false);
+        row.put("startedAtEpochMs", startedAt);
+        row.put("finishedAtEpochMs", finishedAt);
+        row.put("latencyMs", finishedAt - startedAt);
+        withTraceContext(context, () -> {
+            TraceStore.append("web.naver.filter.runs", Map.copyOf(row));
+            return null;
+        });
     }
 
     private AdaptiveSearchQueryVariants.Plan planNaverVariants(String originalQuery,
@@ -2560,20 +2599,12 @@ public class NaverSearchService implements WebSearchProvider {
         // derived from the query to avoid locking unrelated requests. A TTL
         // of one second prevents thundering herd retries while allowing
         // subsequent calls to proceed quickly after the lock expires.
-        if (cooldownService != null) {
-            try {
-                String lockKey = "naver:api:" + org.apache.commons.codec.digest.DigestUtils.md5Hex(apiQuery);
-                boolean acquired = cooldownService.setNxEx(lockKey, "1", 1);
-                if (!acquired) {
-                    log.debug("[AWX2AF2][search][naver] cooldown active queryHash={} queryLength={} -> skipping API call",
-                            SafeRedactor.hashValue(apiQuery),
-                            apiQuery == null ? 0 : apiQuery.length());
-                    traceNaverClassifiedOutcome("BREAKER_OR_COOLDOWN", false, true);
-                    return Mono.error(new NaverClassifiedFailure("BREAKER_OR_COOLDOWN"));
-                }
-            } catch (Exception ignore) {
-                NaverTraceSuppressions.traceSuppressed("cooldown.lock", ignore);
-            }
+        if (cooldownService != null && !acquireRedisCooldownLock(apiQuery)) {
+            log.debug("[AWX2AF2][search][naver] cooldown active queryHash={} queryLength={} -> skipping API call",
+                    SafeRedactor.hashValue(apiQuery),
+                    apiQuery == null ? 0 : apiQuery.length());
+            traceNaverClassifiedOutcome("BREAKER_OR_COOLDOWN", false, true);
+            return Mono.error(new NaverClassifiedFailure("BREAKER_OR_COOLDOWN"));
         }
 
         URI uri = buildWebkrUri(apiQuery, fetch);
@@ -5159,6 +5190,36 @@ public class NaverSearchService implements WebSearchProvider {
         } catch (Throwable ignore) {
             NaverTraceSuppressions.traceSuppressed("traceFlag.parse", ignore);
             return false;
+        }
+    }
+
+    boolean acquireRedisCooldownLock(String apiQuery) {
+        if (cooldownService == null) {
+            return true;
+        }
+        long nowMs = System.currentTimeMillis();
+        long skipUntil = redisCooldownBackoffUntilMs.get();
+        if (skipUntil > nowMs) {
+            TraceStore.put("naver.redis.cooldown.backoffActive", true);
+            return true;
+        }
+        String queryText = apiQuery == null ? "" : apiQuery;
+        String lockKey = "naver:api:" + org.apache.commons.codec.digest.DigestUtils.md5Hex(queryText);
+        try {
+            boolean acquired = cooldownService.setNxEx(lockKey, "1", 1);
+            if (skipUntil != 0L) {
+                redisCooldownBackoffUntilMs.compareAndSet(skipUntil, 0L);
+            }
+            TraceStore.put("naver.redis.cooldown.backoffActive", false);
+            return acquired;
+        } catch (Exception ignore) {
+            long backoffMs = Math.max(1_000L, redisCooldownBackoffMs);
+            boolean trippedNow = redisCooldownBackoffUntilMs.compareAndSet(skipUntil, nowMs + backoffMs);
+            TraceStore.put("naver.redis.cooldown.backoffActive", true);
+            if (trippedNow) {
+                NaverTraceSuppressions.traceSuppressed("cooldown.lock", ignore);
+            }
+            return true;
         }
     }
 

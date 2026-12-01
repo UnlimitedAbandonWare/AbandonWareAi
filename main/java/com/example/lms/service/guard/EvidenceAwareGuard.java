@@ -16,6 +16,8 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import com.example.lms.guard.GuardProfile;
 import com.example.lms.guard.InteractionEvidencePolicy;
+import com.example.lms.nlp.QueryDomainClassifier;
+import com.example.lms.rag.model.QueryDomain;
 import com.example.lms.util.FutureTechDetector;
 import com.example.lms.util.QueryTypeHeuristics;
 import com.example.lms.domain.enums.VisionMode;
@@ -114,13 +116,18 @@ public class EvidenceAwareGuard {
         private static final java.util.Set<String> QUESTION_WORDS = java.util.Set.of(
                 "뭐야", "뭐냐", "뭐지", "뭔가", "뭘까",
                 "누구야", "누구냐", "누구지", "누군가",
-                "무엇", "무엇이야", "어떤", "어떤거야", "어디");
+                "무엇", "무엇이야", "어떤", "어떤거야", "어디",
+                "어떻게", "어때", "어떠냐", "달라져", "달라지나",
+                "되나요", "되나", "될까", "있어", "있나", "있나요",
+                "좋을까", "좋은", "필요해");
 
-        // 조사 패턴 (suffix removal)
+        // 조사 패턴 (suffix removal, longest-first; exclude bare "나" to protect names like "베스나")
         private static final java.util.List<String> JOSA_SUFFIXES = java.util.List.of(
+                "에서는", "에서도", "으로는", "으로도", "으로서", "까지도", "부터는",
                 "에서", "에게", "으로", "로서", "라고", "이라고",
+                "까지", "부터", "이나", "하고", "이랑", "처럼", "마다", "보다", "별로",
                 "은", "는", "이", "가", "을", "를",
-                "과", "와", "도", "만", "부터", "까지",
+                "과", "와", "도", "만",
                 "의", "에", "께서");
 
         /**
@@ -132,8 +139,8 @@ public class EvidenceAwareGuard {
                 return java.util.Collections.emptyList();
             }
 
-            // 1) 기본 전처리: 공백 정규화, 문장부호 제거
-            String cleaned = query.replaceAll("[?!.,;:]", " ")
+            // 1) 기본 전처리: 공백 정규화, 구두점/괄호/기호 제거 ("[Spring]", "@Transactional" 등 분리)
+            String cleaned = query.replaceAll("[?!.,;:\\[\\]()\\{\\}<>\"'`~|/\\\\·•—–@#\\*]+", " ")
                     .replaceAll("\\s+", " ")
                     .trim();
             if (cleaned.isEmpty()) {
@@ -184,10 +191,20 @@ public class EvidenceAwareGuard {
     public static class Result {
         public final String answer;
         public final boolean escalated;
+        private final boolean weakDraftDeferred;
 
         public Result(String answer, boolean escalated) {
+            this(answer, escalated, false);
+        }
+
+        private Result(String answer, boolean escalated, boolean weakDraftDeferred) {
             this.answer = answer;
             this.escalated = escalated;
+            this.weakDraftDeferred = weakDraftDeferred;
+        }
+
+        public boolean weakDraftDeferred() {
+            return weakDraftDeferred;
         }
 
         // 👇 [변경] ChatService에서 호출할 접근자 메서드 추가
@@ -240,6 +257,16 @@ public class EvidenceAwareGuard {
             java.util.function.Function<RouteSignal, ChatModel> escalateFn,
             RouteSignal signal,
             int minEntitiesCovered) {
+        return ensureCoverage(draft, topDocs, escalateFn, signal, minEntitiesCovered, false);
+    }
+
+    public Result ensureCoverage(
+            String draft,
+            List<EvidenceDoc> topDocs,
+            java.util.function.Function<RouteSignal, ChatModel> escalateFn,
+            RouteSignal signal,
+            int minEntitiesCovered,
+            boolean deferWeakDraftDegradation) {
 
         List<EvidenceDoc> safeEvidence = (topDocs == null) ? Collections.emptyList() : topDocs;
 
@@ -268,7 +295,13 @@ public class EvidenceAwareGuard {
             log.debug("[guard] fail-soft stage={}", "definitionalProbe.context");
         }
         boolean isDefinitional = definitionalProbe.matches("(?i).*(뭐야|뭐냐|누구야|누구냐|무엇|what\\s+is|who\\s+is).*");
-        int threshold = isDefinitional
+        boolean substantiveGroundedDraft = !infoNone
+                && !looksStructurallyEmpty(draft)
+                && !looksNoEvidenceTemplate(draft)
+                && draft.strip().length() >= 50
+                && hasEvidence
+                && coverage >= 1;
+        int threshold = (isDefinitional || substantiveGroundedDraft)
                 ? Math.max(1, minEntitiesCovered / 2)
                 : minEntitiesCovered;
 
@@ -446,6 +479,10 @@ public class EvidenceAwareGuard {
                 && !forceEscalateOverDegrade
                 && degradeWeakDraftInsteadOfEscalate
                 && evidenceQuality >= Math.max(0.0, Math.min(1.0, degradeWeakDraftMinEvidenceQuality))) {
+            if (deferWeakDraftDegradation) {
+                TraceStore.put("guard.coverage.recoveryReason", "weak_draft_high_evidence");
+                return new Result(draft, false, true);
+            }
             try {
                 TraceStore.put("guard.escalation.suppressed", true);
                 TraceStore.put("guard.escalation.suppressed.reason", "weakDraft_highEvidence");
@@ -1687,12 +1724,12 @@ public class EvidenceAwareGuard {
             return false;
         }
 
-        // 3) [SUBCULTURE 도메인 감지] 게임/서브컬처 응답은 Balanced 모드에서 완화
+        // 3) BALANCED에서 게임 답변의 짧은 문체를 허용한다.
         String lower = draft.toLowerCase(java.util.Locale.ROOT);
-        boolean isSubculture = lower.matches(
-                ".*(원신|genshin|마비카|푸리나|게임|애니|만화|캐릭터|hoyo|fandom|나무위키).*");
-        if (isSubculture && "BALANCED".equalsIgnoreCase(ctx.profile())) {
-            // 서브컬처 + Balanced 모드 → 내용이 극단적으로 짧지만 않으면 허용
+        boolean isGameDraft = lower.matches(".*(원신|genshin|마비카|푸리나|게임|hoyo).*")
+                || (lower.matches(".*(캐릭터|fandom|나무위키).*")
+                        && new QueryDomainClassifier().classify(ctx.getUserQuery()) == QueryDomain.GAME);
+        if (isGameDraft && "BALANCED".equalsIgnoreCase(ctx.profile())) {
             return draft.trim().length() < 20;
         }
 
@@ -1716,35 +1753,42 @@ public class EvidenceAwareGuard {
                 continue;
             }
 
-            // [Fix] Use snippet as fallback when title is generic/too short.
-            // Guard coverage should not collapse to 0 just because the title is
-            // "web"/"rag".
-            String basis = d.title();
-            if (basis == null
-                    || basis.isBlank()
-                    || basis.equalsIgnoreCase("web")
-                    || basis.equalsIgnoreCase("rag")
-                    || basis.length() < 6) {
-                basis = d.snippet();
-            }
-            if (basis == null || basis.isBlank()) {
-                continue;
-            }
-
-            // 제목/스니펫을 정규화하여 순수 키워드 추출
-            java.util.List<String> titleKeywords = KoreanQueryNormalizer.normalize(basis);
+            String title = d.title();
+            boolean genericTitle = title == null
+                    || title.isBlank()
+                    || title.equalsIgnoreCase("web")
+                    || title.equalsIgnoreCase("rag")
+                    || title.length() < 6;
 
             boolean matched = false;
-            for (String keyword : titleKeywords) {
-                if (keyword.length() < 2) {
-                    continue;
+            if (!genericTitle) {
+                java.util.List<String> titleKeywords = KoreanQueryNormalizer.normalize(title);
+                for (String keyword : titleKeywords) {
+                    if (keyword.length() < 2) {
+                        continue;
+                    }
+                    if (draftLower.contains(keyword.toLowerCase())) {
+                        matched = true;
+                        break;
+                    }
                 }
+            }
 
-                // 부분 일치 허용 (substring match)
-                // "푸리나는", "푸리나가", "푸리나" 모두 "푸리나" 키워드와 매칭됨
-                if (draftLower.contains(keyword.toLowerCase())) {
-                    matched = true;
-                    break;
+            if (!matched && d.snippet() != null && !d.snippet().isBlank()) {
+                java.util.List<String> snippetKeywords = KoreanQueryNormalizer.normalize(d.snippet());
+                int requiredHits = genericTitle || snippetKeywords.size() <= 2 ? 1 : 2;
+                int hits = 0;
+                for (String keyword : snippetKeywords) {
+                    if (keyword.length() < 2) {
+                        continue;
+                    }
+                    if (draftLower.contains(keyword.toLowerCase())) {
+                        hits++;
+                        if (hits >= requiredHits) {
+                            matched = true;
+                            break;
+                        }
+                    }
                 }
             }
 
@@ -2118,6 +2162,8 @@ public class EvidenceAwareGuard {
             int actual = safeEvidence.size();
             TraceStore.put("guard.minCitations.required", minCitations);
             TraceStore.put("guard.minCitations.actual", actual);
+            TraceStore.put("guard.citationApproval", false);
+            TraceStore.put("guard.partialProseRelease", false);
 
             // [WP3 dynamic guardrail] 저위험 질의에서 부분 근거(1건 이상)가 있고 초안이
             // 회피/구조적 빈약 템플릿이 아니면 evidence-list degrade 대신 원문을
@@ -2128,6 +2174,7 @@ public class EvidenceAwareGuard {
                 TraceStore.put("guard.final.action", "ALLOW_PARTIAL_CITATIONS");
                 TraceStore.put("guard.final.action.reason", "unverified_citation");
                 TraceStore.put("guard.degradedToEvidence", false);
+                TraceStore.put("guard.partialProseRelease", true);
                 return new GuardDecision(
                         draft,
                         false,

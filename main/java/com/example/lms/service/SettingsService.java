@@ -48,6 +48,7 @@ public class SettingsService {
             boolean textSetting = "model".equals(key) || "executionMode".equals(key);
             if (!textSetting && numericValidationError(Map.of(row.getSettingKey(), row.getSettingValue())) != null) continue;
             Object value = textSetting ? row.getSettingValue() : Double.valueOf(row.getSettingValue());
+            if ("model".equals(key)) value = normalizeRetiredDefaultModel((String) value, factoryChatModel());
             try { result.putAll(ChatPreferenceService.validate(Map.of(key, value))); }
             catch (IllegalArgumentException invalid) { log.warn("Stored chat default invalid key={}; inherited", key); }
         }
@@ -63,6 +64,10 @@ public class SettingsService {
     public static final String KEY_OPENAI_MODEL       = "OPENAI_MODEL";
     public static final String KEY_FINE_TUNED_MODEL   = "FINE_TUNED_MODEL";
     public static final String KEY_EXECUTION_MODE    = "chat.defaults.executionMode";
+
+    /** Retired 5.6-family default slugs; stored values resolve to the admitted Sol default. */
+    private static final java.util.Set<String> RETIRED_DEFAULT_MODEL_SLUGS =
+            java.util.Set.of("gpt-5.6-luna", "gpt-5.6-sol");
 
     /* ?????????? 疫꿸퀡??첎?(application.properties ?癒?퐣 雅뚯눘?? ?????????? */
     @Value("${gpt.system.prompt.default:You are a helpful assistant.}")
@@ -122,6 +127,41 @@ public class SettingsService {
 
         settingRepo.saveAll(entities);
         log.debug("??⑦겣 ?????袁⑥┷ ??{}", kv.keySet());
+    }
+
+    /**
+     * A stored 5.6-family default id resolves to the admitted Sol default so a stale
+     * admin/session value cannot pin chat to a retired route. "chatgpt-oauth:" follows
+     * the configured factory model when one is given, "openai:" keeps its provider
+     * prefix; non-retired ids are returned unchanged.
+     */
+    public static String normalizeRetiredDefaultModel(String model, String factoryModel) {
+        if (model == null) {
+            return null;
+        }
+        String value = model.trim();
+        String prefix = "";
+        String slug = value;
+        int colon = value.indexOf(':');
+        if (colon > 0) {
+            String scheme = value.substring(0, colon);
+            if ("chatgpt-oauth".equals(scheme) || "openai".equals(scheme)) {
+                prefix = scheme + ":";
+                slug = value.substring(colon + 1);
+            }
+        }
+        if (!RETIRED_DEFAULT_MODEL_SLUGS.contains(slug.toLowerCase(java.util.Locale.ROOT))) {
+            return model;
+        }
+        String sol = com.example.lms.llm.ChatGptOAuthRegistration.DEFAULT_MAIN_MODEL;
+        if ("chatgpt-oauth:".equals(prefix)) {
+            return factoryModel != null && !factoryModel.isBlank() ? factoryModel : prefix + sol;
+        }
+        return "openai:".equals(prefix) ? prefix + sol : sol;
+    }
+
+    private String factoryChatModel() {
+        return chatDefaults != null ? chatDefaults.getModel() : defaultModel;
     }
 
     public record InvalidNumericSetting(String key, String reason) {}
@@ -201,6 +241,8 @@ public class SettingsService {
             defaults.put(KEY_PRESENCE_PENALTY, String.valueOf(chatDefaults.getPresencePenalty()));
         }
         defaults.putAll(db);
+        String mergedModel = normalizeRetiredDefaultModel(defaults.get(KEY_OPENAI_MODEL), factoryChatModel());
+        if (mergedModel != null) defaults.put(KEY_OPENAI_MODEL, mergedModel);
         return defaults;
     }
 }

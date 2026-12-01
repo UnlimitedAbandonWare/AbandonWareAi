@@ -32,10 +32,16 @@ import java.util.regex.Pattern;
 @Service
 public class AnswerExpanderService {
     private static final Logger log = LoggerFactory.getLogger(AnswerExpanderService.class);
+    private static final long MIN_EXPANSION_BUDGET_MS = 1_500L;
+    private static final long MAX_EXPANSION_TIMEOUT_MS = 10_000L;
     private static final Pattern RESTRUCTURED_HEADING =
-            Pattern.compile("(?im)^\\s*#{1,6}\\s*RESTRUCTURED\\s*$");
+            Pattern.compile("(?im)^\\s*(?:#{1,6}\\s*|\\*{2}|\\[)?RESTRUCTURED(?:\\*{2}|\\])?\\s*:?\\s*$");
     private static final Pattern LEADING_DRAFT_HEADING =
-            Pattern.compile("(?i)\\A\\s*#{1,6}\\s*DRAFT\\s*(?:\\R|$)");
+            Pattern.compile("(?i)\\A\\s*(?:#{1,6}\\s*|\\*{2}|\\[)?DRAFT(?:\\*{2}|\\])?\\s*:?\\s*(?:\\R|$)");
+    private static final Pattern LEADING_HR_LINE =
+            Pattern.compile("\\A\\s*-{3,}\\s*(?:\\R|$)");
+    private static final Pattern OUTER_MARKDOWN_FENCE =
+            Pattern.compile("(?s)\\A\\s*```(?:markdown|md|text)?\\s*\\R(.*?)\\R```\\s*\\z");
     private static final Pattern NUMBER_TOKEN = Pattern.compile(
             "[+-]?(?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?");
 
@@ -59,9 +65,10 @@ public class AnswerExpanderService {
 
 
     private static String buildExpandPrompt(String draft, VerbosityProfile vp, List<String> evidenceSnippets) {
-    String sections = (vp.sections() == null || vp.sections().isEmpty())
+    List<String> vpSections = vp == null ? null : vp.sections();
+    String sections = (vpSections == null || vpSections.isEmpty())
             ? ""
-            : "- Use these section headers (Korean): " + String.join(", ", vp.sections()) + "\n";
+            : "- Use these section headers (Korean): " + String.join(", ", vpSections) + "\n";
 
     String evidenceBlock = "";
     List<String> safeEvidenceSnippets = safeEvidenceSnippets(evidenceSnippets);
@@ -82,6 +89,7 @@ public class AnswerExpanderService {
            - Prefer EVIDENCE when present; do not invent facts beyond DRAFT/EVIDENCE.
            """;
 
+    int minWords = vp == null ? 1 : Math.max(1, vp.minWordCount());
     return """
            You are a Korean technical editor that ONLY restructures existing content.
 
@@ -99,7 +107,7 @@ public class AnswerExpanderService {
 
            ## DRAFT
            %s
-           """.formatted(noEvidenceRule, evidenceBlock, Math.max(1, vp.minWordCount()), draft);
+           """.formatted(noEvidenceRule, evidenceBlock + sections, minWords, draft);
 }
 
     private static List<String> safeEvidenceSnippets(List<String> evidenceSnippets) {
@@ -122,13 +130,37 @@ public class AnswerExpanderService {
                 : chatUsageLedger.beginExpansion();
         ChatUsageLedger.ModelAttempt modelAttempt = null;
         try {
-            TimeBudget requestBudget = TimeBudgetContext.get();
-            if (requestBudget != null && requestBudget.expired()) {
-                TraceStore.put("answer.expansion.skipped", "request_budget_exhausted");
+            if (draft == null || draft.isBlank() || model == null) {
+                TraceStore.put("answer.expansion.skipped", draft == null || draft.isBlank() ? "blank_draft" : "model_unavailable");
                 if (expansionAttempt != null) {
                     expansionAttempt.skippedBeforeModel();
                 }
                 return null;
+            }
+            if (vp != null && "brief".equals(vp.hint())) {
+                TraceStore.put("answer.expansion.skipped", "brief_profile");
+                if (expansionAttempt != null) {
+                    expansionAttempt.skippedBeforeModel();
+                }
+                return null;
+            }
+            TimeBudget requestBudget = TimeBudgetContext.get();
+            if (requestBudget != null) {
+                long precheckRemainingMs = requestBudget.remainingMillis();
+                if (requestBudget.expired() || precheckRemainingMs <= 0L) {
+                    TraceStore.put("answer.expansion.skipped", "request_budget_exhausted");
+                    if (expansionAttempt != null) {
+                        expansionAttempt.skippedBeforeModel();
+                    }
+                    return null;
+                }
+                if (precheckRemainingMs < MIN_EXPANSION_BUDGET_MS) {
+                    TraceStore.put("answer.expansion.skipped", "insufficient_budget");
+                    if (expansionAttempt != null) {
+                        expansionAttempt.skippedBeforeModel();
+                    }
+                    return null;
+                }
             }
             PromptContext ctx = PromptContext.builder()
                     .systemInstruction("You are a cautious Korean editor. Restructure only; never invent.")
@@ -146,7 +178,11 @@ public class AnswerExpanderService {
                 if (expansionAttempt != null) {
                     modelAttempt = expansionAttempt.beginModelInvocation(configuredCap);
                 }
-                ChatResponse response = model.chat(msgs);
+                ChatResponse response;
+                try (var stage = com.example.lms.service.chat.ChatRunExecutionContext
+                        .bindProviderTextStage("answer_expansion")) {
+                    response = model.chat(msgs);
+                }
                 if (modelAttempt != null) {
                     modelAttempt.responseReceived(response == null ? null : response.tokenUsage());
                 }
@@ -161,20 +197,22 @@ public class AnswerExpanderService {
                 }
             } else {
                 long remainingMs = requestBudget.remainingMillis();
-                if (remainingMs <= 0L) {
-                    TraceStore.put("answer.expansion.skipped", "request_budget_exhausted");
+                if (remainingMs < MIN_EXPANSION_BUDGET_MS) {
+                    TraceStore.put("answer.expansion.skipped",
+                            remainingMs <= 0L ? "request_budget_exhausted" : "insufficient_budget");
                     if (expansionAttempt != null) {
                         expansionAttempt.skippedBeforeModel();
                     }
                     return null;
                 }
+                long expansionTimeoutMs = Math.min(remainingMs, MAX_EXPANSION_TIMEOUT_MS);
                 if (expansionAttempt != null) {
                     modelAttempt = expansionAttempt.beginModelInvocation(configuredCap);
                 }
                 var ai = TimedChatModelCaller.chat(
                         model,
                         msgs,
-                        Duration.ofMillis(remainingMs),
+                        Duration.ofMillis(expansionTimeoutMs),
                         "answer_expansion",
                         model.getClass().getName(),
                         modelAttempt);
@@ -277,12 +315,23 @@ public class AnswerExpanderService {
         if (result == null || result.isBlank()) {
             return result;
         }
-        Matcher marker = RESTRUCTURED_HEADING.matcher(result);
+        String cleaned = result.strip();
+        Matcher outerFence = OUTER_MARKDOWN_FENCE.matcher(cleaned);
+        if (outerFence.matches()) {
+            String inner = outerFence.group(1);
+            if (inner != null && !inner.contains("```")) {
+                cleaned = inner.strip();
+            }
+        }
+        Matcher marker = RESTRUCTURED_HEADING.matcher(cleaned);
         int lastMarkerEnd = -1;
         while (marker.find()) {
             lastMarkerEnd = marker.end();
         }
-        String cleaned = lastMarkerEnd >= 0 ? result.substring(lastMarkerEnd) : result;
+        if (lastMarkerEnd >= 0) {
+            cleaned = cleaned.substring(lastMarkerEnd);
+            cleaned = LEADING_HR_LINE.matcher(cleaned).replaceFirst("");
+        }
         cleaned = LEADING_DRAFT_HEADING.matcher(cleaned).replaceFirst("");
         return cleaned.strip();
     }

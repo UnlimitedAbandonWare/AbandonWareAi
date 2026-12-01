@@ -3,12 +3,16 @@ package com.example.lms.service.correction;
 import org.springframework.context.annotation.Primary;
 import org.springframework.stereotype.Service;
 import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 
 
 @Service("defaultDomainTermDictionary")
 @Primary
 public class DefaultDomainTermDictionary implements DomainTermDictionary {
+
+    private static final Pattern TECHNICAL_TOKEN = Pattern.compile("[\\p{L}\\p{N}]+(?:[._+/@:-][\\p{L}\\p{N}]+)*");
 
 	    private static final Map<String, Set<String>> DICTIONARY = Map.of(
 	            // 원신 관련 보호어(교정 단계에서 보존)
@@ -35,6 +39,57 @@ public class DefaultDomainTermDictionary implements DomainTermDictionary {
                 if (lower.contains(t.toLowerCase(Locale.ROOT))) found.add(t);
             }
         }
+        Matcher tokens = TECHNICAL_TOKEN.matcher(text);
+        while (tokens.find()) {
+            String token = tokens.group();
+            if (isHighIntegrityIdentifier(token)) found.add(token);
+        }
         return found;
+    }
+
+    static boolean isHighIntegrityIdentifier(String token) {
+        if (token == null || token.isBlank()) return false;
+        boolean letter = false, digit = false, hangul = false, nonHangulLetter = false, separator = false;
+        boolean lowerToUpper = false;
+        int upper = 0, lower = 0;
+        char previous = 0;
+        for (int i = 0; i < token.length(); i++) {
+            char c = token.charAt(i);
+            boolean hg = isHangul(c);
+            if (Character.isLetter(c)) {
+                letter = true;
+                if (hg) hangul = true; else nonHangulLetter = true;
+                if (!hg && Character.isUpperCase(c)) {
+                    upper++;
+                    if (i > 0 && Character.isLowerCase(previous)) lowerToUpper = true;
+                }
+                if (!hg && Character.isLowerCase(c)) lower++;
+            } else if (Character.isDigit(c)) {
+                digit = true;
+            } else if (isJoiner(c)) {
+                separator = true;
+            }
+            previous = c;
+        }
+        boolean mixedScript = hangul && nonHangulLetter;
+        boolean camelCase = lowerToUpper;
+        boolean acronym = upper >= 2 && lower == 0;
+        boolean structured = separator && (digit || nonHangulLetter);
+        return (letter && digit) || mixedScript || camelCase || acronym || structured;
+    }
+
+    private static boolean isHangul(char c) {
+        return (c >= 0xAC00 && c <= 0xD7A3) || (c >= 0x1100 && c <= 0x11FF) || (c >= 0x3130 && c <= 0x318F);
+    }
+
+    private static boolean isJoiner(char c) {
+        return c == '-' || c == '_' || c == '.' || c == '+' || c == '/' || c == '@' || c == ':';
+    }
+
+    @Override
+    public Set<String> allTerms() {
+        Set<String> all = new LinkedHashSet<>();
+        for (Set<String> terms : DICTIONARY.values()) all.addAll(terms);
+        return Collections.unmodifiableSet(all);
     }
 }

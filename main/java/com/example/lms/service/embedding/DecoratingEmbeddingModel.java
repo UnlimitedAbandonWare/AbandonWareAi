@@ -57,18 +57,22 @@ public final class DecoratingEmbeddingModel implements EmbeddingModel {
     @Override
     public Response<Embedding> embed(String text) {
         if (text == null) return Response.from(Embedding.from(new float[0]));
-        String key = cacheKeyForQuery(text);
-        AtomicReference<EmbeddingFingerprint> producedBy = new AtomicReference<>();
-        float[] vec = getCachedVector(key, () -> delegate.embed(text), "query", null, null, producedBy);
+        EmbeddingFingerprint expectedFp = callFp();
+        String expectedIdentity = cacheIdentity(expectedFp);
+        String key = cacheKeyForQuery(text, expectedFp, expectedIdentity);
+        AtomicReference<EmbeddingFingerprint> producedBy = new AtomicReference<>(expectedFp);
+        float[] vec = getCachedVector(key, () -> delegate.embed(text), "query", null, expectedIdentity, expectedFp, producedBy);
         return Response.from(tag(vec, producedBy.get()));
     }
 
     @Override
     public Response<Embedding> embed(TextSegment textSegment) {
         if (textSegment == null) return Response.from(Embedding.from(new float[0]));
-        String key = cacheKeyFor(textSegment);
-        AtomicReference<EmbeddingFingerprint> producedBy = new AtomicReference<>();
-        float[] vec = getCachedVector(key, () -> delegate.embed(textSegment), "segment", null, null, producedBy);
+        EmbeddingFingerprint expectedFp = callFp();
+        String expectedIdentity = cacheIdentity(expectedFp);
+        String key = cacheKeyFor(textSegment, expectedFp, expectedIdentity);
+        AtomicReference<EmbeddingFingerprint> producedBy = new AtomicReference<>(expectedFp);
+        float[] vec = getCachedVector(key, () -> delegate.embed(textSegment), "segment", null, expectedIdentity, expectedFp, producedBy);
         return Response.from(tag(vec, producedBy.get()));
     }
 
@@ -84,8 +88,8 @@ public final class DecoratingEmbeddingModel implements EmbeddingModel {
             return Response.from(List.of());
         }
         long batchDeadlineNanos = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(batchWaitMillis());
-        String expectedIdentity = cacheIdentity();
         EmbeddingFingerprint callFp = callFp();
+        String expectedIdentity = cacheIdentity(callFp);
         java.util.Map<String, EmbeddingFingerprint> fpByKey = new java.util.HashMap<>();
         List<Embedding> out = new ArrayList<>(java.util.Collections.nCopies(textSegments.size(), null));
         java.util.Map<String, TextSegment> unique = new java.util.LinkedHashMap<>();
@@ -93,7 +97,7 @@ public final class DecoratingEmbeddingModel implements EmbeddingModel {
         for (int i = 0; i < textSegments.size(); i++) {
             TextSegment segment = textSegments.get(i);
             if (segment == null) { out.set(i, Embedding.from(new float[0])); continue; }
-            String key = cacheKeyFor(segment);
+            String key = cacheKeyFor(segment, callFp, expectedIdentity);
             unique.putIfAbsent(key, segment);
             positions.computeIfAbsent(key, ignored -> new ArrayList<>()).add(i);
         }
@@ -127,6 +131,7 @@ public final class DecoratingEmbeddingModel implements EmbeddingModel {
                 Embedding own = ownedResults.get(entry.getKey());
                 float[] vector = own == null ? claim.await(remainingBatchMillis(batchDeadlineNanos)) : own.vector();
                 EmbeddingFingerprint fp = fpByKey.get(entry.getKey());
+                if (fp == null) fp = callFp;
                 for (int position : entry.getValue()) out.set(position,
                         fp != null ? new FingerprintedEmbedding(vector.clone(), fp) : Embedding.from(vector.clone()));
             }
@@ -214,7 +219,7 @@ public final class DecoratingEmbeddingModel implements EmbeddingModel {
                         singleComputeUnavailable.set(true);
                         throw failure;
                     }
-                }, "segment", owners.get(i), expectedIdentity, producedBy);
+                }, "segment", owners.get(i), expectedIdentity, callFp, producedBy);
                 EmbeddingFingerprint itemFp = producedBy.get();
                 if (fpByKey != null) fpByKey.put(key, itemFp != null ? itemFp : callFp);
                 fallback.add(itemFp != null ? new FingerprintedEmbedding(vec, itemFp) : Embedding.from(vec));
@@ -260,9 +265,10 @@ public final class DecoratingEmbeddingModel implements EmbeddingModel {
                 vector = new float[0];
                 TraceStore.inc("embed.batch.invalidVector.count");
             }
-            boolean cacheable = !failoverUsed && Objects.equals(expectedIdentity, cacheIdentity());
-            vector = owners.get(i).complete(vector, ttl, cacheable);
             EmbeddingFingerprint p = FingerprintedEmbedding.producerOf(e);
+            boolean cacheable = !failoverUsed && producerMatchesExpected(p, callFp)
+                    && Objects.equals(expectedIdentity, cacheIdentity());
+            vector = owners.get(i).complete(vector, ttl, cacheable);
             if (fpByKey != null) fpByKey.put(key, p != null ? p : callFp);
             out.add(Embedding.from(vector));
         }
@@ -293,20 +299,22 @@ public final class DecoratingEmbeddingModel implements EmbeddingModel {
     }
 
     private float[] getCachedVector(String key, Supplier<Response<Embedding>> compute, String kind) {
-        return getCachedVector(key, compute, kind, null, null, null);
+        EmbeddingFingerprint expectedFp = callFp();
+        return getCachedVector(key, compute, kind, null, cacheIdentity(expectedFp), expectedFp, null);
     }
 
     private float[] getCachedVector(String key, Supplier<Response<Embedding>> compute, String kind,
             EmbeddingCache.Reservation owner, String expectedIdentity) {
-        return getCachedVector(key, compute, kind, owner, expectedIdentity, null);
+        return getCachedVector(key, compute, kind, owner, expectedIdentity, callFp(), null);
     }
 
     private float[] getCachedVector(String key, Supplier<Response<Embedding>> compute, String kind,
-            EmbeddingCache.Reservation owner, String expectedIdentity,
+            EmbeddingCache.Reservation owner, String expectedIdentity, EmbeddingFingerprint expectedFp,
             AtomicReference<EmbeddingFingerprint> producedBy) {
         boolean dbg = isDbgSearch();
         AtomicBoolean computed = new AtomicBoolean(false);
         AtomicBoolean failoverUsed = new AtomicBoolean(false);
+        AtomicBoolean producerMismatch = new AtomicBoolean(false);
         AtomicReference<String> failoverStage = new AtomicReference<>("");
 
         Supplier<float[]> loader = () -> {
@@ -336,8 +344,10 @@ public final class DecoratingEmbeddingModel implements EmbeddingModel {
                 return new float[0];
             }
 
+            EmbeddingFingerprint producer = FingerprintedEmbedding.producerOf(r == null ? null : r.content());
+            producerMismatch.set(!producerMatchesExpected(producer, expectedFp));
             if (producedBy != null) {
-                producedBy.set(FingerprintedEmbedding.producerOf(r == null ? null : r.content()));
+                producedBy.set(producer != null ? producer : expectedFp);
             }
             float[] v = (r == null || r.content() == null) ? new float[0] : r.content().vector();
 
@@ -360,12 +370,25 @@ public final class DecoratingEmbeddingModel implements EmbeddingModel {
         };
         float[] vec;
         if (owner == null) {
-            vec = cache.getOrCompute(key, loader, ttl, batchWaitMillis());
+            java.util.Map<String, EmbeddingCache.Reservation> claims =
+                    cache.reserveBatch(java.util.List.of(key), batchWaitMillis());
+            EmbeddingCache.Reservation claim = claims == null ? null : claims.get(key);
+            try {
+                if (claim != null && claim.state() == EmbeddingCache.ReservationState.OWNER) {
+                    float[] loaded = loader.get();
+                    vec = claim.complete(loaded, ttl,
+                            cacheableAfterCompute(expectedIdentity, failoverUsed, producerMismatch));
+                } else {
+                    vec = claim == null ? new float[0] : claim.await(batchWaitMillis());
+                }
+            } finally {
+                if (claim != null) claim.close();
+            }
         } else {
             // Reserved fallback computes directly; never joins its own cache flight.
             float[] loaded = loader.get();
             vec = owner.complete(loaded, ttl,
-                    !failoverUsed.get() && Objects.equals(expectedIdentity, cacheIdentity()));
+                    cacheableAfterCompute(expectedIdentity, failoverUsed, producerMismatch));
         }
 
         if (dbg) {
@@ -411,6 +434,15 @@ public final class DecoratingEmbeddingModel implements EmbeddingModel {
         return (vec == null) ? new float[0] : vec;
     }
 
+    private boolean cacheableAfterCompute(String expectedIdentity, AtomicBoolean failoverUsed, AtomicBoolean producerMismatch) {
+        return !failoverUsed.get() && !producerMismatch.get() && Objects.equals(expectedIdentity, cacheIdentity());
+    }
+
+    private static boolean producerMatchesExpected(EmbeddingFingerprint producer, EmbeddingFingerprint expected) {
+        return producer == null || expected == null
+                || Objects.equals(producer.fingerprint(), expected.fingerprint());
+    }
+
     /** The fingerprint effective for this call, resolved once (lane view while serving, else fallback). */
     private EmbeddingFingerprint callFp() {
         EmbeddingFingerprint f = fingerprint;
@@ -421,27 +453,27 @@ public final class DecoratingEmbeddingModel implements EmbeddingModel {
         return producer != null ? new FingerprintedEmbedding(vec, producer) : Embedding.from(vec);
     }
 
-    private String cacheKeyForQuery(String text) {
+    private String cacheKeyForQuery(String text, EmbeddingFingerprint fp, String identity) {
         // Prefer v2 key when we know the embedder identity.
-        if (fingerprint != null) {
+        if (fp != null) {
             return EmbeddingCache.keyForV2(
-                    fingerprint.provider(),
-                    cacheIdentity(),
-                    fingerprint.dimensions(),
+                    fp.provider(),
+                    identity,
+                    fp.dimensions(),
                     "query",
                     "q",
                     com.example.lms.trace.SafeRedactor.hashValue(text)
             );
         }
-        return EmbeddingCache.keyFor(cacheIdentity() + "|" + com.example.lms.trace.SafeRedactor.hashValue(text));
+        return EmbeddingCache.keyFor(identity + "|" + com.example.lms.trace.SafeRedactor.hashValue(text));
     }
 
-    private String cacheKeyFor(TextSegment ts) {
+    private String cacheKeyFor(TextSegment ts, EmbeddingFingerprint fp, String identity) {
         if (ts == null) return "nil";
         String text = ts.text();
 
         // Prefer v2 key when we know the embedder identity.
-        if (fingerprint != null) {
+        if (fp != null) {
             String domain = "";
             String docId = "";
             try {
@@ -454,22 +486,26 @@ public final class DecoratingEmbeddingModel implements EmbeddingModel {
                 }
             } catch (Exception ignore) { EmbeddingTraceSuppressions.trace("decorator.cacheKeyMetadataTrace", ignore); log.debug("[Embedding] fail-soft stage={}", "decorator.cacheKeyMetadataTrace"); }
             return EmbeddingCache.keyForV2(
-                    fingerprint.provider(),
-                    cacheIdentity(),
-                    fingerprint.dimensions(),
+                    fp.provider(),
+                    identity,
+                    fp.dimensions(),
                     domain,
                     docId,
                     com.example.lms.trace.SafeRedactor.hashValue(text)
             );
         }
 
-        return EmbeddingCache.keyFor(cacheIdentity() + "|" + com.example.lms.trace.SafeRedactor.hashValue(text));
+        return EmbeddingCache.keyFor(identity + "|" + com.example.lms.trace.SafeRedactor.hashValue(text));
     }
 
     private String cacheIdentity() {
+        return cacheIdentity(fingerprint);
+    }
+
+    private String cacheIdentity(EmbeddingFingerprint fp) {
         String runtime = delegate instanceof OllamaEmbeddingModel ollama ? ollama.cacheIdentity() : "configured";
         return com.example.lms.trace.SafeRedactor.hashValue(
-                (fingerprint == null ? "unknown" : fingerprint.fingerprint()) + "|" + runtime);
+                (fp == null ? "unknown" : fp.fingerprint()) + "|" + runtime);
     }
 
     private static boolean isDbgSearch() {
