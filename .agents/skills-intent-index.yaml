@@ -294,8 +294,8 @@ intents:
       - re:지시서(?:만|를)?\s*(?:써\s*(?:주|줘)|작성)
       - re:(?:codex|코덱스).*(?:devin|데빈).*(?:겹치지|분담|나눌|나눠)
       - re:(?:겹치지|분담|나눌|나눠).*지시서
-    primary_skill: demo1-agy-directive-writer
-    optional_skill: demo1-devin-directive-loop
+    primary_skill: demo1-devin-directive-loop
+    optional_skill: null
     forbid_families: []
     notes: 사용자/GPT Pro 출력을 검증하여 Korean paste-ready 지시서(PASTE_*.txt)를 Downloads에 작성; 한국어 직접 지시 우선 매칭(U-2a)
 
@@ -374,7 +374,7 @@ intents:
       - autonomous vibe
       - 장기 자율
       - 자율 바이브
-    primary_skill: demo1-uaw-vibe-longrun
+    primary_skill: demo1-staged-method
     optional_skill: null
     forbid_families: []
     notes: 수 시간~장기 자동 바이브 + UAW/감사 첨부 혼합; 위임형 메타 루프 — 스킬 복제·@폭주 금지, phase당 delegate 1개
@@ -494,8 +494,8 @@ intents:
       - fold6
       - 캡션
       - caption
-    primary_skill: demo1-meta-display-simple-caption
-    optional_skill: demo1-meta-display-webapp
+    primary_skill: demo1-meta-display-webapp
+    optional_skill: demo1-meta-display-verification
     forbid_families: []
     notes: lens text/caption/표시 설정; webapp·sync·verification 역할은 demo1-core-request-router phase 분류 경유
 
@@ -511,7 +511,7 @@ intents:
       - gpt pro
       - gpt-pro
     primary_skill: demo1-core-request-router
-    optional_skill: demo1-api-routing-inventory
+    optional_skill: demo1-codex-oauth-route-assist
     forbid_families: []
     notes: /chat exact-model 핸드오프/팩토리 작업; core-request-router가 phase skill로 위임
 
@@ -622,7 +622,7 @@ intents:
       - 재기동
       - 재시작
       - reload
-    primary_skill: demo1-dev-reload
+    primary_skill: demo1-meta-display-verification
     optional_skill: null
     forbid_families: []
     notes: Java/Spring/Display 소스 변경 시 compile+ForceRestart live 반영 절차
@@ -665,6 +665,15 @@ intents:
     optional_skill: null
     forbid_families: []
     notes: 외부 에이전트 보고서 답변/지시서 초안; DRAFT·REVIEW·CLOSE 한 번 분류. 보고서 문맥 지시서는 agy-directive-writer보다 우선(explicit+다중 히트)
+
+  - intent: swe21-sol-orchestration
+    match:
+      - swe21 sol orchestration
+      - swe-2.1 max sol 6.2 fleet
+    primary_skill: demo1-swe21-sol-orchestrator
+    optional_skill: null
+    forbid_families: []
+    notes: Recover exact run IDs, lead integration and independently verify the current postimage.
 
   - intent: multi-seam-brief
     match:
@@ -918,10 +927,10 @@ intents:
       - agy 작업
       - agy 도구
       - start-agy
-    primary_skill: demo1-agy-cli-entry
+    primary_skill: agy-light-work
     optional_skill: null
     forbid_families: []
-    notes: Antigravity CLI(agy) 자체의 demo-1 진입 절차·tools/agents 키트·비용 규칙 전용; 제품 소스 의도에는 라우팅하지 않음
+    notes: 사용자가 연 공식 세션과 Orchestra 산출물 인계 전용. 외부 에이전트에서 CLI를 시작하거나 계정을 전환하지 않는다.
 
   - intent: p6-r2-debug-kit
     explicit: true
@@ -947,7 +956,7 @@ intents:
       - goal complete
       - 목표 완료
     primary_skill: demo1-goal-complete-stop
-    optional_skill: demo1-completed-directive-cleanup
+    optional_skill: demo1-safe-cleanup
     forbid_families: []
     notes: 완료 판정+종료 게이트; 검증된 작업의 클린업 훅과 쌍
 
@@ -1493,7 +1502,7 @@ intents:
       - judge 판정
       - 보고서 리뷰
     primary_skill: demo1-agy-report-review
-    optional_skill: demo1-agy-grokbot-mode
+    optional_skill: null
     forbid_families: []
     notes: 에이전트 보고서/초안 판정·답장·재개 문장 (agy Grok Bot 모드); grokbot-current/demo1-agent-report-review.md 기반
 
@@ -1801,8 +1810,8 @@ intents:
     notes: 공지 중엔 로컬 GPU 금지, API 우선
   - intent: attachment-latency-hold
     match: ['첨부', 'hold', '지연', 'latency', 'p50', '느려', '78초']
-    primary_skill: demo1-reachability-first-debug
-    optional_skill: demo1-evidence-debugging
+    primary_skill: demo1-evidence-debugging
+    optional_skill: null
     forbid_families: []
     notes: 단계별 시간(파싱·임베딩·검색·생성·verifier) 최대 구간부터
   - intent: web-search-provider
@@ -2075,6 +2084,51 @@ intents:
     optional_skill: demo1-agent-dispatch-router
     forbid_families: []
     notes: grok_takeover=true일 때만 활성인 Grok CLI 실행자; PASTE_GROK_* 지시서·이관 준비 키트 라우팅 (devin-grok-takeover-kit 2026-10-12, flag 기본 OFF)
+
+  # --- 2026-11-25 d20-20: 모듈식 Codex Desktop 신규 스킬 6종 라우팅 wireup ---
+  #     (chat_patch_verify_cycle.py·devin_fleet_orchestrate.py 는 형제 d05-d19
+  #     레인 착륙 대기 — 스킬 라우팅은 live 파일 기준으로 여기서 고정)
+  - intent: chat-deploy-verify
+    match: ['abandonwareai.kro.kr', 'kro.kr/chat', '포트 재시작', '/chat 검증', '배포 검증', '배포-검증', 'deploy-verify', 'deploy verify', 'chat deploy', 'chat_patch_verify', 'chat_public_browser', 'safe_service_port', '포트 소유주 재기동', '라이브 브라우저 검증', '공개 /chat', '재시작']
+    primary_skill: demo1-chat-deploy-verify
+    optional_skill: demo1-test-model-policy
+    forbid_families: []
+    notes: /chat 배포-검증 사이클(chat_patch_verify_cycle→safe_service_port_ctl→actuator health→chat_public_browser_verify); 18180 포트 소유주 검증 재기동 포함, bare '서버 재시작'은 start-rag tie 우선 유지
+
+  - intent: devin-offload-orchestrate
+    match: ['devin_offload', 'devin-offload', 'devin offload', 'devin offload cli', 'plan-check', 'batch-status', 'collect-results', 'devin fleet', 'devin_fleet', 'fleet orchestrate', 'devin orchestrate', 'central_exec_coordinator', 'central exec', '데빈 위임', '데빈 20기', '데빈 오케스트레이션', '오케스트레이션', '데빈 워커']
+    primary_skill: demo1-devin-offload-orchestrator
+    optional_skill: demo1-devin-directive-loop
+    forbid_families: []
+    notes: devin_sub.py 브리지(devin_offload_cli.py)로 scope-disjoint Devin 워커 위임 — plan-check→delegate→batch-status→collect-results; 중앙 조정 central_exec_coordinator.py, devin_fleet_orchestrate.py는 형제 레인 착륙 대기
+
+  - intent: session-preflight-cockpit
+    match: ['세션 시작', '세션 프리플라이트', '통합 프리플라이트', 'turn start', 'turn-start', 'codex_turn_start', 'preflight cockpit', '세션 코크핏', 'turn start cli', '세션 시작 점검', '프리플라이트']
+    primary_skill: demo1-session-preflight-cockpit
+    optional_skill: demo1-source-edit-three-way-preflight
+    forbid_families: []
+    notes: 세션/태스크 시작 5종 점검(vibe_preflight+lease who+tool pick+cockpit+memsync) 통합 1회 읽기 전용 호출 codex_turn_start_cli.py; bare '프리플라이트'는 three-way-preflight tie 우선 유지
+
+  - intent: safe-search-triage
+    match: ['안전 검색', 'safe search', 'safe-search', 'codex_safe_search', 'codex_triage', 'triage cli', 'search triage', '트리아지', 'vibe_test_sieve', 'sieve', '검색 트리아지', '슬라이스 검색']
+    primary_skill: demo1-safe-search-triage
+    optional_skill: null
+    forbid_families: []
+    notes: 안전 검색/트리아지 통합 CLI codex_triage_cli.py — search·slice·sieve·ports·bat 4개 가드 도구 단일 래퍼(codex_safe_search.py 등), 출력 상한·시크릿 차단·타임아웃 강제
+
+  - intent: session-friction-audit
+    match: ['세션 마찰', '마찰 분석', 'session friction', 'codex_efficiency', 'efficiency audit', '세션 효율', '마찰 감사', 'read stats', 'codex_session_friction', 'codex_session_read_stats', '문서 읽기 통계', '세션 읽기 통계', 'friction audit']
+    primary_skill: demo1-session-friction-audit
+    optional_skill: session-evidence-analysis
+    forbid_families: []
+    notes: 세션 friction·efficiency·read 지표 요청 시 codex_efficiency_audit.py 등 1회 bounded 감사 — 반복 루프·폴링 금지, 집계 수치만 보고
+
+  - intent: git-readonly-safe
+    match: ['안전 git', 'git 조회', 'codex_git_inspect', 'git readonly', 'git read-only', '깃 조회', 'diff-names', 'head-rev', 'git 상태 조회', 'repo state', '읽기 전용 git', '변경 파일 목록']
+    primary_skill: demo1-git-readonly-safe
+    optional_skill: null
+    forbid_families: []
+    notes: raw git status 대체 codex_git_inspect.py bounded read-only 조회(--no-optional-locks, timeout 10s, 2/3 재시도 금지); 커밋은 명시 요청 시 agent_git_vibe_commit.py 단일 경로
 
 fallback:
   primary_skill: demo1-vibe-max-agency

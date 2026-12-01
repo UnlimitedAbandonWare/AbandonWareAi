@@ -1,0 +1,39 @@
+{
+  "demo1-desktop-workflow": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python -B ../scripts/agy_fleet_hook.py --managed-pre",
+        "timeout": 5
+      }
+    ]
+  },
+  "demo1-night-learning-registration": {
+    "enabled": true,
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python -B D:/auto/auto-reinforce/register_agy_night_session.py",
+        "timeout": 5
+      }
+    ]
+  },
+  "demo1-task-completion": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python -B ../scripts/task_completion_gate.py agy-intake",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python -B ../scripts/task_completion_gate.py hook agy",
+        "timeout": 10
+      }
+    ]
+  }
+}
