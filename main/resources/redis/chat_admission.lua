@@ -1,35 +1,39 @@
 -- KEYS share a cluster hash tag. Only hashes, counters and an opaque claim token are stored.
--- ARGV: userCapacity,userRatePerSecond,ipCapacity,ipRatePerSecond,fingerprint,claim,useIdempotency,ttlMs
-if ARGV[7] == '1' then
-    local prior = redis.call('HGET', KEYS[3], 'fingerprint')
+-- KEYS: idempotency, then one key per applicable bucket.
+-- ARGV: fingerprint, claim, useIdempotency, claimTtlMs, then capacity/refillMillis pairs.
+-- Reply: outcome, retryMillis, limiting bucket index (1-based, without the idempotency key).
+if ARGV[3] == '1' then
+    local prior = redis.call('HGET', KEYS[1], 'fingerprint')
     if prior then
-        if prior == ARGV[5] then return {2, 0} else return {3, 0} end
+        if prior == ARGV[1] then return {2, 0, 0} else return {3, 0, 0} end
     end
 end
 local stamp = redis.call('TIME')
 local now = tonumber(stamp[1]) * 1000 + math.floor(tonumber(stamp[2]) / 1000)
-local available = {}
-local rates = {tonumber(ARGV[2]), tonumber(ARGV[4])}
-local capacities = {tonumber(ARGV[1]), tonumber(ARGV[3])}
-local retry = 0
-for i = 1, 2 do
+local buckets = {}
+local retry, scope = 0, 0
+for i = 2, #KEYS do
+    local capacity = tonumber(ARGV[i * 2 + 1])
+    local refill_ms = tonumber(ARGV[i * 2 + 2])
     local row = redis.call('HMGET', KEYS[i], 'tokens', 'at')
-    local tokens = tonumber(row[1]) or capacities[i]
+    local tokens = tonumber(row[1]) or capacity
     local at = tonumber(row[2]) or now
-    tokens = math.min(capacities[i], tokens + math.max(0, now - at) * rates[i] / 1000)
-    available[i] = tokens
-    if tokens < 1 then retry = math.max(retry, math.ceil((1 - tokens) * 1000 / rates[i])) end
+    tokens = math.min(capacity, tokens + math.max(0, now - at) / refill_ms)
+    buckets[i] = {tokens = tokens, at = math.max(now, at), ttl = math.ceil(capacity * refill_ms) + 1000}
+    if tokens < 1 then
+        local wait = math.ceil((1 - tokens) * refill_ms) + math.max(0, at - now)
+        if wait > retry then retry, scope = wait, i - 1 end
+    end
 end
--- Check every bucket before decrementing any; a denied IP does not consume user capacity.
-for i = 1, 2 do
-    local remaining = available[i]
-    if retry == 0 then remaining = remaining - 1 end
-    redis.call('HSET', KEYS[i], 'tokens', tostring(remaining), 'at', tostring(now))
-    redis.call('PEXPIRE', KEYS[i], math.ceil(capacities[i] * 1000 / rates[i]) + 1000)
+-- Refused work changes neither quotas nor replay state.
+if retry > 0 then return {0, retry, scope} end
+for i = 2, #KEYS do
+    local bucket = buckets[i]
+    redis.call('HSET', KEYS[i], 'tokens', tostring(bucket.tokens - 1), 'at', tostring(bucket.at))
+    redis.call('PEXPIRE', KEYS[i], bucket.ttl)
 end
-if retry > 0 then return {0, retry} end
-if ARGV[7] == '1' then
-    redis.call('HSET', KEYS[3], 'fingerprint', ARGV[5], 'claim', ARGV[6])
-    redis.call('PEXPIRE', KEYS[3], ARGV[8])
+if ARGV[3] == '1' then
+    redis.call('HSET', KEYS[1], 'fingerprint', ARGV[1], 'claim', ARGV[2])
+    redis.call('PEXPIRE', KEYS[1], ARGV[4])
 end
-return {1, 0}
+return {1, 0, 0}

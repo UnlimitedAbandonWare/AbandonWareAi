@@ -4,6 +4,8 @@
 # SoT inventory: live `ollama ls` on DESKTOP-M5NOV6K 2026-09-18 KST
 version: "2026-09-18"
 policy:
+  # Public /chat generation and auxiliary inference are server-bound to ChatGPT OAuth
+  # before retrieval. The generic provider order and fallback below apply elsewhere.
   order: [free_local, low_cost, paid_quality]
   never_log_secrets: true
   prefer_existing_env: true
@@ -22,7 +24,7 @@ policy:
 chat_fallback:
   enabled_env: AWX_CHAT_FALLBACK_ENABLED   # unset/anything-not-false => on; 0/false/off => zero transitions
   enabled_prop: awx.chat-fallback.enabled
-  order: [openai, gemini, groq, ollama_3090]
+  order: [openai, gemini, ollama_3090]
   failure_policy:
     auth_401_403:          {class: AUTH_MISSING,           same_route_retries: 0, action: next_provider}
     model_gone_404:        {class: MODEL_MISSING,          same_route_retries: 0, action: next_provider, log: "[AWX][fallback][MODEL_GONE]", level: error}
@@ -149,10 +151,6 @@ routes:
       tier: free_local
       env: [LLM_VISION_BASE_URL, LLM_VISION_MODEL]
       model_pref: ["qwen3-vl:8b"]
-    - id: groq
-      tier: low_cost
-      env: [GROQ_API_KEY]
-      base_url: "https://api.groq.com/openai/v1"
     - id: gemini
       tier: low_cost
       env: [GEMINI_API_KEY]

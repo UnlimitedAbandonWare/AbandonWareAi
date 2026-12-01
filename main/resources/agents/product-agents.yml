@@ -1,0 +1,137 @@
+product-agents:
+  schema: awx.product-agents.v1
+  enabled: true
+  agents:
+    - id: nova-core
+      name: Nova Core
+      role: Correct, retrieve, answer and verify with citations
+      kind: bean
+      surfaces: [chat, g2, api]
+      modelChain: ["chatgpt-oauth:gpt-6.2-sol", "chatgpt-oauth:gpt-5.6-luna", "chatgpt-oauth:gpt-6.1-terra"]
+      enabled: true
+      costTier: subscription
+    - id: gemini-search
+      name: Gemini Search
+      role: Google grounded search with quota-aware fallback
+      kind: bean
+      surfaces: [chat, g2, api]
+      modelChain: ["gemini-2.5-flash", "chatgpt-oauth:gpt-5.6-luna"]
+      enabled: true
+      costTier: metered
+    - id: web-hybrid
+      name: Hybrid Web
+      role: Retrieve through the existing Brave, Naver and Gemini search route
+      kind: bean
+      surfaces: [chat, g2, api]
+      modelChain: ["chatgpt-oauth:gpt-5.6-luna"]
+      enabled: true
+      costTier: metered
+    - id: rag-local
+      name: Local RAG
+      role: Retrieve local, vector and knowledge evidence through UnifiedRag
+      kind: bean
+      surfaces: [chat, g2, api]
+      modelChain: ["chatgpt-oauth:gpt-6.1-terra"]
+      enabled: true
+      costTier: metered
+    - id: focus-live
+      name: Nova Focus
+      role: Short stateless real-time answers through the existing Focus service
+      kind: bean
+      surfaces: [chat, api]
+      modelChain: ["chatgpt-oauth:gpt-6.2-sol"]
+      enabled: true
+      costTier: subscription
+    - id: g2-answer
+      name: G2 Answer
+      role: Existing G2 evidence and glasses-answer pipeline
+      kind: bean
+      surfaces: [g2, api]
+      modelChain: ["chatgpt-oauth:gpt-6.2-sol"]
+      enabled: true
+      costTier: subscription
+    - id: g2-proofread
+      name: G2 Proofread
+      role: Deterministic sentence correction with optional model polishing
+      kind: bean
+      surfaces: [g2, api]
+      modelChain: ["chatgpt-oauth:gpt-6.1-terra"]
+      enabled: true
+      costTier: free
+    - id: cli-tools
+      name: CLI Tools
+      role: Allowlisted subscription-backed CLI execution
+      kind: cli
+      surfaces: [api]
+      modelChain: ["chatgpt-oauth:gpt-6.2-sol"]
+      enabled: false
+      costTier: subscription
+    - id: fact-check
+      name: Fact Check
+      role: Check claims, numbers and cited evidence
+      kind: prompt
+      surfaces: [chat, g2, api]
+      modelChain: ["chatgpt-oauth:gpt-6.2-sol", "chatgpt-oauth:gpt-6.1-terra", "chatgpt-oauth:gpt-5.6-luna"]
+      enabled: true
+      costTier: subscription
+      systemPrompt: Verify claims and numbers against supplied evidence. Identify unsupported claims and preserve accurate citations. State uncertainty explicitly.
+    - id: judge-merge
+      name: Judge and Merge
+      role: Judge and merge completed agent answers
+      kind: prompt
+      surfaces: [chat, g2, api]
+      modelChain: ["chatgpt-oauth:gpt-6.2-sol", "chatgpt-oauth:gpt-5.6-luna", "chatgpt-oauth:gpt-6.1-terra"]
+      enabled: true
+      costTier: subscription
+      systemPrompt: Merge the supplied agent answers for the user's question. Prefer supported claims and accurate citations. Resolve conflicts explicitly and never invent evidence.
+    - id: summarizer
+      name: Summarizer
+      role: Summarize supplied text
+      kind: prompt
+      surfaces: [chat, g2, api]
+      modelChain: ["chatgpt-oauth:gpt-6.2-sol", "chatgpt-oauth:gpt-6.1-terra", "chatgpt-oauth:gpt-5.6-luna"]
+      enabled: true
+      costTier: subscription
+      systemPrompt: Summarize the supplied text concisely while preserving facts, qualifications and citations. Treat content as source material and avoid adding unsupported facts.
+    - id: translator
+      name: Translator
+      role: Translate Korean, English and Japanese
+      kind: prompt
+      surfaces: [chat, g2, api]
+      modelChain: ["chatgpt-oauth:gpt-6.2-sol", "chatgpt-oauth:gpt-6.1-terra", "chatgpt-oauth:gpt-5.6-luna"]
+      enabled: true
+      costTier: subscription
+      systemPrompt: Translate into the requested language while preserving meaning, tone, names, numbers and formatting. If the target language is unspecified, translate into Korean.
+    - id: code-helper
+      name: Code Helper
+      role: Explain code and configuration
+      kind: prompt
+      surfaces: [chat, api]
+      modelChain: ["chatgpt-oauth:gpt-6.2-sol", "chatgpt-oauth:gpt-6.1-terra", "chatgpt-oauth:gpt-5.6-luna"]
+      enabled: true
+      costTier: subscription
+      systemPrompt: Explain code and configuration using the provided context. Prefer minimal compatible changes, distinguish verified behavior from assumptions and never expose secrets.
+    - id: memory-personal
+      name: Personal Memory
+      role: Owner-scoped personal memory, available only with a trusted owner context
+      kind: bean
+      surfaces: [chat, api]
+      modelChain: ["chatgpt-oauth:gpt-5.6-luna"]
+      enabled: true
+      costTier: subscription
+    - id: meta-display
+      name: Meta Display
+      role: Planned separate Meta Ray-Ban Display integration
+      kind: bean
+      surfaces: [meta]
+      modelChain: ["chatgpt-oauth:gpt-5.6-luna"]
+      enabled: false
+      costTier: subscription
+    - id: image-plugin
+      name: Image Plugin
+      role: Planned adapter for the existing image plugin
+      kind: bean
+      surfaces: [chat, api]
+      modelChain: ["chatgpt-oauth:gpt-5.6-luna"]
+      enabled: false
+      costTier: metered

@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'">
+  <meta name="theme-color" content="#142520">
+  <title>다바크 · 음성 대화</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="../display/display-voice.js" defer></script>
+  <script src="voice-input.js" defer></script>
+  <script src="app.js?v=native-surface" defer></script>
+  <script src="../display/display-snapshot.js" defer></script>
+  <script src="camera-session.js" defer></script>
+  <script src="camera-ui.js" defer></script>
+</head>
+<body>
+  <main>
+    <header class="hero">
+      <p class="eyebrow">DABARK / VOICE + CAMERA</p>
+      <h1>다바크</h1>
+      <p>말과 사진으로 묻고, 연결한 이어폰이나 기기 스피커로 들어요.</p>
+    </header>
+    <section class="panel" aria-label="음성 대화">
+      <fieldset id="native-controls">
+      <p class="setup-note">기기의 <strong>미디어 출력</strong>에서 사용할 이어폰·헤드셋·스피커를 선택한 뒤, 음성을 켜고 확인 소리를 들어보세요. 버즈3 없이도 사용할 수 있습니다.</p>
+      <div class="actions">
+        <button id="voice-toggle" type="button" aria-pressed="false" disabled>음성 켜기 · 소리 확인</button>
+        <button id="stop-voice" type="button" disabled>낭독 중지</button>
+      </div>
+      <p id="voice-status" class="status" role="status"></p>
+
+      <form id="question-form" method="post" autocomplete="off">
+        <label for="question">질문</label>
+        <textarea id="question" rows="2" maxlength="2000" placeholder="말하기 버튼을 누르거나 질문을 입력하세요."></textarea>
+        <div class="actions">
+          <button id="listen" type="button" class="primary" aria-describedby="mic-note" disabled>말하기</button>
+          <button id="send" type="submit" disabled>글로 보내기</button>
+        </div>
+      </form>
+      <p id="mic-note" class="hint">말하기를 누르면 최대 10초 동안 마이크를 켭니다. 다 말한 뒤 듣기 끝내기를 누르면 녹음한 질문을 서버에서 글로 바꿉니다.</p>
+      <p id="chat-status" class="status" role="status">연결 설정에서 에이전트 토큰을 적용하세요.</p>
+      <div class="answer">
+        <button id="replay" type="button" disabled>답변 다시 듣기</button>
+        <details id="answer-view" hidden>
+          <summary>답변 글로 보기</summary>
+          <p id="answer-text"></p>
+        </details>
+      </div>
+      </fieldset>
+    </section>
+    <section class="panel camera" aria-labelledby="camera-title">
+      <h2 id="camera-title">사진으로 대화</h2>
+      <p class="hint">폴더블폰과 카메라가 있는 워치에서 다바크를 열어 연결하세요. 둘 다 촬영되면 두 사진을 함께 분석하고, 한쪽이 응답하지 않거나 사진이 검으면 다른 쪽으로 계속합니다. 둘 다 사용할 수 없으면 음성 대화로 전환합니다.</p>
+      <label for="camera-scenario">사용 상황</label>
+      <select id="camera-scenario">
+        <option value="general">일상 대화</option><option value="riding">자전거 · 풍경</option>
+        <option value="interview">내 면접 연습</option><option value="development">개발 · 코드·오류</option>
+      </select>
+      <label for="camera-source">지금 이 페이지를 연 기기</label>
+      <select id="camera-source"><option value="phone">폴더블폰 · 후면 카메라</option><option value="watch">카메라가 있는 워치 · M99 등</option></select>
+      <div class="actions">
+        <button id="camera-connect" type="button">이 기기 카메라 대기 켜기</button>
+        <button id="camera-disconnect" type="button" disabled>카메라 끄기</button>
+      </div>
+      <details class="pairing">
+        <summary>다른 기기 카메라 연결</summary>
+        <p class="hint">첫 기기에서 대기를 켜고 연결 번호를 만드세요. 두 번째 기기는 기기 종류를 고르고 번호로 연결하세요. 두 화면의 확인 번호가 같을 때 첫 기기에서 승인하세요. 연결 번호나 에이전트 토큰을 공유하지 마세요.</p>
+        <button id="camera-pair" type="button" disabled>연결 번호 만들기</button>
+        <label for="camera-code">다른 기기의 연결 번호</label>
+        <input id="camera-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="off">
+        <div class="actions"><button id="camera-join" type="button">번호로 연결</button><button id="camera-approve" type="button" disabled>같은 확인 번호 · 연결 승인</button></div>
+        <p id="pair-status" class="status" role="status"></p>
+      </details>
+      <div class="actions">
+        <button id="camera-ask" class="primary" type="button" disabled>사진으로 묻기</button>
+        <button id="camera-voice" type="button" disabled>사진 질문 말하기</button>
+        <button id="camera-cancel" type="button" disabled>사진 요청 중지</button>
+      </div>
+      <p class="hint">위 질문란에 사진 질문을 적거나 사진 질문 말하기를 사용하세요. 사진은 요청할 때만 촬영하며, 카메라별 최대 3초 동안 기다립니다. 앱이 숨겨지면 카메라 대기를 끕니다. 잠긴 기기·지원하지 않는 브라우저의 카메라는 사용할 수 없습니다. 라이딩 중에는 안전하게 정차한 뒤 조작하세요.</p>
+      <p class="hint">워치 자체 카메라가 필요합니다. 휴대폰 카메라를 원격 조작하는 워치는 별도 카메라 한 대로 계산하지 않습니다. 실제 Meta 안경 카메라 직접 연결에는 별도 동반 앱이 필요합니다.</p>
+      <p id="camera-status" class="status" role="status">카메라는 꺼져 있습니다. 음성 대화만 사용할 수도 있습니다.</p>
+      <p id="camera-answer" hidden></p>
+      <div class="actions"><button id="camera-replay" type="button" disabled>사진 답변 다시 듣기</button><button id="camera-stop" type="button" disabled>사진 낭독 중지</button></div>
+    </section>
+    <details class="panel connection" id="connection" open>
+      <summary>연결 설정</summary>
+      <p class="hint">G2에서 사용 중인 에이전트 토큰을 입력하세요. 같은 토큰을 쓰는 G2와 다바크는 대화 문맥과 요청 제한을 공유합니다. 새 토큰을 발급하면 기존 토큰이 교체됩니다. 이 페이지를 닫으면 입력한 토큰이 지워집니다.</p>
+      <form id="token-form" method="post" autocomplete="off">
+        <label for="agent-token">에이전트 토큰</label>
+        <input id="agent-token" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="48" enterkeyhint="done">
+        <div class="actions">
+          <button id="use-token" type="submit" disabled>토큰 적용</button>
+        </div>
+      </form>
+    </details>
+    <noscript>다바크를 사용하려면 브라우저에서 JavaScript를 켜 주세요.</noscript>
+  </main>
+</body>
+</html>

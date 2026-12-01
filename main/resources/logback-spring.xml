@@ -1,10 +1,13 @@
 <configuration>
+  <!-- [AWX][dbgiso-A] Build tag converter for %awxBuild (multi-agent debug isolation) -->
+  <conversionRule conversionWord="awxBuild" converterClass="com.example.lms.debug.buildinfo.AwxBuildTagConverter"/>
+
   <!-- Search debug log level (overridable via application properties/env) -->
   <springProperty scope="context" name="LMS_SEARCH_LOG_LEVEL" source="lms.debug.search.log-level" defaultValue="INFO"/>
 
   <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
     <encoder>
-      <pattern>%d{yyyy-MM-dd'T'HH:mm:ss.SSSZ} %-5level [%X{sid} %X{trace}] %logger{36} - %msg%n</pattern>
+      <pattern>%d{yyyy-MM-dd'T'HH:mm:ss.SSSZ} %-5level [build=%awxBuild] [%X{sid} %X{trace}] %logger{36} - %msg%n</pattern>
     </encoder>
   </appender>
 

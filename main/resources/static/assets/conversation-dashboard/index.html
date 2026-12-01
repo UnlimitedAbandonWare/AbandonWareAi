@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>안경 대화 기록 · demo-1</title>
+  <link rel="stylesheet" href="dashboard.css">
+  <script src="/js/chat-conversation-export.js" defer></script>
+  <script src="dashboard.js" defer></script>
+</head>
+<body>
+  <header class="page-heading">
+    <div><p class="eyebrow">DEMO-1 · CONVERSATIONS</p><h1>안경 대화 기록</h1></div>
+    <a class="back-link" href="/chat">채팅으로 돌아가기</a>
+  </header>
+  <main>
+    <section class="intro" aria-label="기록 범위">
+      <span class="device-badge">기기 미확인</span>
+      <p>메시지별 기기는 확인되지 않았습니다. 앞으로 기록된 앱 신고 출처만 필터로 볼 수 있으며, 출처 없는 과거 대화를 Ray-Ban Meta Display나 Even G2로 추정하지 않습니다.</p>
+      <p class="muted">G2 신고 요청 포함은 해당 세션에 G2 화면이 보낸 라벨이 있다는 뜻입니다. 이전 메시지나 실제 안경 사용을 증명하지 않습니다.</p>
+      <p class="muted">현재 브라우저나 로그인 계정이 소유한 기록만 선택할 수 있습니다. 과거 Focus·Conversate 본문을 복원하는 기능은 아닙니다.</p>
+    </section>
+    <div class="dashboard-grid">
+      <aside>
+        <details data-conversation-export open>
+          <summary>저장된 본인 대화 선택</summary>
+          <p class="muted">최대 10개를 골라 열어 보세요.</p>
+          <div data-export-options class="selection-list"></div>
+          <button type="button" data-export-more hidden>이전 대화 더 불러오기</button>
+          <div class="selection-actions">
+            <button type="button" data-export-format="json" class="primary" disabled>선택 대화 열람</button>
+            <button type="button" data-export-fresh disabled>새 캡처 준비</button>
+          </div>
+          <p data-export-status class="status" role="status" aria-live="polite">본인 대화 목록을 확인합니다.</p>
+        </details>
+        <p class="privacy-note">표시 자료는 이 페이지 메모리에만 유지됩니다. JSON 저장을 누르면 같은 캡처 파일을 직접 보관할 수 있습니다. 서버의 내보내기 캡처는 5분 후 만료될 수 있습니다.</p>
+      </aside>
+      <section class="viewer" aria-label="선택한 대화">
+        <div class="viewer-toolbar">
+          <label class="search-label" for="history-search">열어 둔 대화 검색</label>
+          <input id="history-search" data-dashboard-search type="search" placeholder="질문이나 답변 검색" autocomplete="off" disabled>
+          <label class="search-label" for="surface-filter">신고 출처</label>
+          <select id="surface-filter" data-dashboard-surface disabled>
+            <option value="all">전체 대화</option>
+            <option value="declared-g2">G2 신고 요청 포함</option>
+            <option value="unmarked">출처 기록 없음</option>
+          </select>
+          <p class="muted">필터는 화면만 좁히며 JSON에는 선택한 캡처 전체가 포함됩니다.</p>
+          <div class="viewer-actions">
+            <button type="button" data-dashboard-save disabled>선택 캡처 JSON 저장</button>
+            <button type="button" data-dashboard-clear>화면 비우기</button>
+          </div>
+        </div>
+        <p data-dashboard-summary class="capture-summary" aria-live="polite">아직 연 대화가 없습니다.</p>
+        <p data-dashboard-empty class="empty-state">왼쪽 목록에서 본인 대화를 선택한 뒤 선택 대화 열람을 누르세요.</p>
+        <div data-dashboard-records></div>
+      </section>
+    </div>
+  </main>
+  <footer>기록이 없는 경우에는 생성하거나 추정하지 않습니다. 화면 비우기는 저장된 대화를 삭제하지 않습니다.</footer>
+</body>
+</html>

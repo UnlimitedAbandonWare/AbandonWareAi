@@ -1,8 +1,10 @@
-﻿# AWX model-defaults remapped 2026-09-17: legacy ollama names -> installed (3090 chat/judge/coder, 3060 fast/vision).
+﻿﻿# AWX model-defaults remapped 2026-09-17: legacy ollama names -> installed (3090 chat/judge/coder, 3060 fast/vision).
 # [PATCH] Port 443 baseline moved to SERVER_PORT / SERVER_SSL_* env inputs.
 spring:
   profiles:
     default: ${SPRING_PROFILES_DEFAULT:local}
+  lifecycle:
+    timeout-per-shutdown-phase: ${SPRING_LIFECYCLE_SHUTDOWN_TIMEOUT:20s}
   config:
     import: ${APP_CONFIG_IMPORT:optional:application-proj-override.yml,optional:openai-model-param-matrix.yaml,optional:orchestration-stage-policy.yml,optional:classpath:application-llm.yaml,optional:classpath:application-deepgram-local.yml,optional:classpath:configs/vision-fast.yaml}
 
@@ -23,6 +25,7 @@ server:
   port: ${SERVER_PORT:8080}
   https-port: ${SERVER_HTTPS_PORT:443}
   http-port: ${SERVER_HTTP_PORT:80}
+  shutdown: ${SERVER_SHUTDOWN:graceful}
   forward-headers-strategy: ${SERVER_FORWARD_HEADERS_STRATEGY:framework}
   ssl:
     enabled: ${SERVER_SSL_ENABLED:false}
@@ -71,7 +74,10 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,info,loggers
+  info:
+    git:
+      mode: full
   health:
     neo4j:
       enabled: ${MANAGEMENT_HEALTH_NEO4J_ENABLED:false}
@@ -108,6 +114,8 @@ retrieval:
   implicit-consistency:
     persist-enabled: ${RETRIEVAL_IMPLICIT_CONSISTENCY_PERSIST_ENABLED:false}
   kg:
+    # Preserves the existing RAG-only hybrid default. AUTO routes admit KG per request.
+    rag-only-hybrid-enabled: ${RETRIEVAL_KG_RAG_ONLY_HYBRID_ENABLED:true}
     neo4j:
       enabled: ${RETRIEVAL_KG_NEO4J_ENABLED:false}
       uri: ${RETRIEVAL_KG_NEO4J_URI:${NEO4J_URI:}}
@@ -305,8 +313,9 @@ nightmare:
     interrupt-threshold: 2
     trip-on-blank: true
     blank-threshold: 2
-    # Slow-call breaker: trip only after repeated slow calls.
-    slow-call-threshold-ms: 2500
+    # Slow-call breaker: trip only after repeated slow calls; keep global floor safe for LLM completions.
+    trip-on-slow-call: true
+    slow-call-threshold-ms: 45000
     slow-call-threshold: 3
     trip-on-silent-failure: true
     silent-failure-threshold: 2
@@ -317,14 +326,23 @@ nightmare:
     max-context-chars: 240
     log-stack-trace: false
 
-    # Key-specific override policies for optional/auxiliary stages.
+    # Key-specific override policies for primary generative and auxiliary stages.
     key-overrides:
+      - pattern: "chat:*"
+        trip-on-slow-call: false
+      - pattern: "chat-draft:*"
+        trip-on-slow-call: false
+      - pattern: "chat-draft"
+        trip-on-slow-call: false
+
       - pattern: "query-transformer:*"
         weight: 0.5
         open-duration: 5s
+        slow-call-threshold-ms: 10000
       - pattern: "disambiguation:*"
         weight: 0.7
         open-duration: 5s
+        slow-call-threshold-ms: 10000
 
       - pattern: "keyword-selection:*"
         weight: 0.8
@@ -337,6 +355,7 @@ nightmare:
       # Websearch preset: short OPEN windows and separate timeout/rate-limit handling reduce merged=0 starvation.
       - pattern: "websearch:*"  # preset: balanced (recommended default)
         open-duration: 3s
+        slow-call-threshold-ms: 15000
         failure-threshold: 6
         timeout-threshold: 4
         rate-limit-threshold: 2
@@ -653,9 +672,8 @@ rag:
         apply-threshold: 0.65
         require-current-signal: true
 
-# API-first rerank option (opt-in): when enabled with a non-dummy key and model,
-# BiEncoderReranker calls the provider /v2/rerank first, then falls back to the
-# local bi-encoder embedding path. Index/vector embeddings stay local Ollama.
+# API-first reranking is enabled by default and requires a usable key and model.
+# BiEncoderReranker falls back to the local bi-encoder path if the API is unavailable.
 rerank:
   api:
     enabled: ${RERANK_API_ENABLED:true}
@@ -879,7 +897,7 @@ ensemble:
   sampling:
     enabled: false
     model: ${llm.fast.model:${llm.chat-model:qwen3.5:9b}}
-    judge-model: ${llm.judge.model:${LLM_JUDGE_MODEL:smtek/Qwen3.8-27B:Q3_K_XL}}
+    judge-model: ${llm.judge.model:${LLM_JUDGE_MODEL:smtek/Qwen3.8-27B:IQ2_XXS}}
     timeout-seconds: 30
     citation-gate:
       min-score: 0.5
@@ -913,3 +931,14 @@ ensemble:
 #         - "{entity} documentation"
 #         - "{canonical} official docs"
 #         - "{canonical} site:github.com {entity}"
+
+---
+spring:
+  config:
+    activate:
+      on-profile: local
+nova:
+  retrieval:
+    vector:
+      # The Pinecone round trip on this profile can exceed the 800 ms default.
+      budget-ms: 2000

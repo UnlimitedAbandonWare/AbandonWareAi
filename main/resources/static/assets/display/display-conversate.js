@@ -49,7 +49,7 @@
         headers:{'Content-Type':'application/json','X-Display-Client':'1','X-Display-Runtime':clientId,...(options.testChannel?{'X-Display-Test-Channel':options.testChannel}:{})},body:JSON.stringify(payload)});}catch{}
       finally{clearTimer(timeout);requests.delete(controller);}
     }
-    let voice = null, voiceStopping = false, seenVersion = -1;
+    let voice = null, voiceStarting = null, voiceStopping = false, seenVersion = -1;
     let shownHintKey='',shownCaptionKey='',captionTimer=null, hintTimer=null, resultTimer=null, joinRequest=null, errors=0;
     let presentationRevision=0,localAutoHints=null,autoGrantTimer=null,errorScope=null;
     const retiredAutoHints=new Set(),retiredCaptions=new Set();
@@ -58,7 +58,7 @@
     state.clientId=clientId;state.caption=null;state.hint=null;state.role='DISPLAY';state.linked=false;state.linkPending=false;state.reconnects=0;
     function recordEvent(event) { events.push(event); if (events.length > 12) events.shift(); }
     function setMessage(value) { if (String(value) !== state.message) { revision++; state.message = String(value); } notify(); }
-    function canSubmit() { return !flight && !voice && !voiceStopping && now() >= reconnectAt && state.message.trim().length > 0 && state.message.length <= 2000 && revision !== submittedRevision; }
+    function canSubmit() { return !flight && !voice && !voiceStarting && !voiceStopping && now() >= reconnectAt && state.message.trim().length > 0 && state.message.length <= 2000 && revision !== submittedRevision; }
     function finish() { if (flight) { clearTimer(flight.timer); flight.resolve(true); flight = null; } }
     function fail(code, message) { state.phase = 'ERROR'; state.error = { code, message }; errorScope='turn'; finish(); notify(); }
     async function post(route, body, opts) {
@@ -112,7 +112,7 @@
       if (session?.assistId === view.assistId && session.epoch === view.epoch && Number.isSafeInteger(view.version) && view.version < seenVersion) return;
       const currentLens=state.testStatus,incomingLens=view.testStatus;
       const preserveLens=session?.assistId===view.assistId&&session?.epoch===view.epoch&&currentLens?.lensSettingsScope!=null&&currentLens.lensSettingsScope===incomingLens?.lensSettingsScope&&Number.isSafeInteger(currentLens.lensSettingsVersion)&&Number.isSafeInteger(incomingLens.lensSettingsVersion)&&incomingLens.lensSettingsVersion<currentLens.lensSettingsVersion;
-      if (session?.assistId !== view.assistId || session.epoch !== view.epoch) seenVersion = -1;
+      if (session?.assistId !== view.assistId || session.epoch !== view.epoch) { seenVersion = -1; retiredCaptions.clear(); }
       if (Number.isSafeInteger(view.version)) seenVersion = view.version;
       session = { assistId: view.assistId, epoch: view.epoch };
       state.assistId=view.assistId;
@@ -121,6 +121,8 @@
       state.audioState = view.audioState;
       state.audioFinished = view.audioFinished === true;state.audioRenewAfterMs=view.audioRenewAfterMs;
       state.testStatus = preserveLens?{...incomingLens,lensDisplay:currentLens.lensDisplay,lensSettingsVersion:currentLens.lensSettingsVersion,lensSettingsScope:currentLens.lensSettingsScope}:view.testStatus || null;
+      // 서버 acked view 의 토글 값을 모든 클라이언트 상태에 반영 — 필드가 없는(lens) view 는 덮지 않는다.
+      if(typeof view.hintsEnabled==='boolean')state.hintsEnabled=view.hintsEnabled;
       state.focusProducer = view.focusProducer === true;
       // 생산자 폴링 응답에만 담기는 단발 촬영 명령 — 비생산자/구독자에게는 서버가 null을 돌려준다.
       state.focusControl = view.focusControl || null;
@@ -135,19 +137,21 @@
       applyFocus(view.focus||null);
       if(transcription){
         errors=0;state.reason=view.reason;state.role=view.role;state.linked=view.linked;state.linkPending=view.linkPending;state.confirmation=view.confirmation;
-        state.epoch=view.epoch;state.version=view.version;state.hintsEnabled=view.hintsEnabled;
+        state.epoch=view.epoch;state.version=view.version;
         state.roundTripMs=view.roundTripMs;state.ready=view.ready;
         const captionLife=Math.min(120000,Math.max(0,view.captionTtlMs-view.roundTripMs));
         // 캡션 TTL은 첫 표시 시점에만 건다 — 같은 캡션 재폴링은 연장하지 않고, rolling은 서버 계약상 만료가 없다.
         const captionNext=view.caption;
         if(view.ready&&captionNext?.text?.trim()&&(captionNext.rolling===true||captionLife>0)){
-          const captionKey=(captionNext.utteranceId||'')+'|'+String(captionNext.revision);
+          const captionKey=(captionNext.utteranceId||'')+'|'+String(captionNext.revision)+'|'+captionNext.text;
           if(captionKey!==shownCaptionKey&&!retiredCaptions.has(captionKey)){
             if(shownCaptionKey)retiredCaptions.add(shownCaptionKey);
             shownCaptionKey=captionKey;state.caption=captionNext;clearTimer(captionTimer);
             if(captionNext.rolling!==true)captionTimer=setTimer(()=>{retiredCaptions.add(captionKey);if(shownCaptionKey===captionKey){state.caption=null;notify();}},captionLife);
           }
         }
+        // 서버가 캡션을 내리면(만료·포커스·producer 교체로 null) 로컬 잔여 TTL/rolling 잔상과 무관하게 지운다.
+        else if(view.ready&&captionNext==null){shownCaptionKey='';clearTimer(captionTimer);state.caption=null;}
         const hintLife=Math.min(120000,Math.max(0,view.cardTtlMs-view.roundTripMs));
         const candidate=view.ready&&(options.lens===true||view.hintsEnabled)&&hintLife>0&&autoGrantLife>0&&['ANSWER','SUGGESTION','TERM','PERSON','CONCEPT','BIO','FACT','RAG','CUE','RAG_CUE','API_DIRECT'].includes(view.card?.kind)?view.card:null;
         const cuePrefix={ANSWER:'답 · ',TERM:'용어 · ',NEXT:'다음 · '}[view.cueKind]||'';
@@ -161,7 +165,8 @@
           // TTL? ? ????? ?? ? ?? ?? ???? ???? ??, ??? ?? ???? ???.
           if(key!==shownHintKey&&!retiredAutoHints.has(key)){if(shownHintKey)retiredAutoHints.add(shownHintKey);shownHintKey=key;clearTimer(hintTimer);state.hint=presented;hintTimer=setTimer(()=>{retiredAutoHints.add(key);if(shownHintKey===key){state.hint=null;notify();}},hintLife);}
         }
-        else if(!view.ready||!(hintLife>0)||view.card!=null){clearTimer(hintTimer);shownHintKey='';state.hint=null;}
+        // 후보 카드가 없는 모든 acked view(만료·drop·lens 의 card:null)는 잔상 힌트를 지운다.
+        else{clearTimer(hintTimer);shownHintKey='';state.hint=null;}
         // transport 에러는 폴링이 살아난 이 apply에서만 회복한다 — 턴 에러는 그 턴의 성공 응답(RESULT/카드)만 지운다.
         if(errorScope==='poll'){state.error=null;errorScope=null;}
         if(flight&&view.requestId===flight.id&&!view.processing&&/^OPENAI_DIRECT_(OK|ERROR)$/.test(view.reason)){
@@ -266,9 +271,9 @@
     const TURN_ROUTES = new Set(['poll', 'input', 'transcription', 'bootstrap', 'phone-test']);
     function cancel() { if (!flight) return; generation++; for (const [request, route] of requests) if (TURN_ROUTES.has(route)) request.abort(); fail('outcome-unknown','대기를 끝냈습니다. 같은 질문은 다시 보내지 않았습니다.'); schedule(1000); }
     async function beginVoice({continuation=false,sttPolicy=null,autoVoiceConsent=false}={}) {
-      if (flight || voice || voiceStopping) throw Error('display-busy');
+      if (flight || voice || voiceStarting || voiceStopping) throw Error('display-busy');
       const policy=sttPolicy?{...sttPolicy,allowedFallbacks:[...(sttPolicy.allowedFallbacks||[])]}:null;
-      const mode = { ready: false }; voice = mode; state.voiceActive = true; restored = false; notify();
+      const mode = { ready: false }; voice = voiceStarting = mode; state.voiceActive = true; restored = false; notify();
       try{
         const previousAssist=session?.assistId;const auto=state.autoVoiceSettings?.modeEnabled;
         const ready = await connect(); if (voice !== mode) throw Error('voice-cancelled');
@@ -278,50 +283,56 @@
         if (!ready.audioAvailable || !ready.ready) throw Error('audio-unavailable');
         // A lost first request leaves the server OFF; no segment exists to renew.
         mode.bound=connection();
-        const view = await post('audio/start', {...mode.bound,continuation:continuation&&ready.audioState!=='OFF',...(policy?{sttPolicy:policy}:{}),...(state.autoVoiceSettings?.modeEnabled?{autoVoiceConsent:!!autoVoiceConsent}:{})});
-        if (voice !== mode) throw Error('voice-cancelled');
+        const requested=mode.bound;
+        const view = await post('audio/start', {...requested,continuation:continuation&&ready.audioState!=='OFF',...(policy?{sttPolicy:policy}:{}),...(state.autoVoiceSettings?.modeEnabled?{autoVoiceConsent:!!autoVoiceConsent}:{})});
+        if(view.assistId!==mode.bound.assistId||view.epoch<mode.bound.epoch)throw Error('display-contract');
         mode.bound={assistId:view.assistId,epoch:view.epoch,clientId};
+        mode.accepted=true;
+        if (voice !== mode||session?.assistId!==requested.assistId||
+            ![requested.epoch,view.epoch].includes(session?.epoch)) throw Error('voice-cancelled');
         if (!view.ready || !['READY','STREAMING'].includes(view.audioState)) throw Error('audio-not-ready');
         mode.epoch = view.epoch; mode.ready = true; apply(view); schedule(1000);
       }catch(error){
         // Roll back only this attempt. A late failure must never clear its successor.
-        if(voice===mode){
-          if(mode.bound)await post('audio/stop',{...mode.bound,finish:true}).catch(()=>{});
-          if(voice===mode){voice=null;state.voiceActive=false;notify();}
-        }
+        if(mode.bound&&(voice===mode||mode.accepted))await post('audio/stop',{...mode.bound,finish:true}).catch(()=>{});
+        if(voice===mode){voice=null;state.voiceActive=false;notify();}
         throw error;
-      }
+      }finally{if(voiceStarting===mode){voiceStarting=null;notify();}}
+    }
+    function voiceConnection(mode){
+      const bound=mode.bound;
+      if(!bound||session?.assistId!==bound.assistId||session?.epoch!==bound.epoch)throw Error('audio-stopped');
+      return bound;
     }
     async function voiceChunk(sequence, pcm) {
       const mode = voice;if (!mode?.ready) throw Error('audio-not-ready');
-      const view = await post('audio/chunk', { ...connection(), epoch: mode.epoch, sequence, pcm,...autoVoicePresentation() });
-      if (voice !== mode) return;
-      apply(view);
+      const bound = voiceConnection(mode);
+      const view = await post('audio/chunk', { ...bound, epoch: mode.epoch, sequence, pcm,...autoVoicePresentation() });
+      if(view.assistId!==bound.assistId)throw Error('display-contract');
+      if (voice !== mode || (session?.assistId !== bound.assistId && view.assistId === bound.assistId)) return;
+      if (session?.assistId !== view.assistId || view.epoch >= session.epoch) apply(view);
       if (view.epoch !== mode.epoch || !view.ready) throw Error('audio-stopped');
     }
     async function voiceBatch(frames){
       const mode=voice;if(!mode?.ready)throw Error('audio-not-ready');
       if(!Array.isArray(frames)||frames.length<1||frames.length>8||frames.some((f,i)=>
         !Number.isSafeInteger(f?.sequence)||f.sequence<0||f.sequence!==frames[0].sequence+i||typeof f.pcm!=='string'||f.pcm.length>10240))throw Error('invalid_audio_batch');
-      const ack=await post('audio/chunk-batch',{...connection(),epoch:mode.epoch,frames,...autoVoicePresentation()});
-      if(voice!==mode)return;apply(ack.view);
+      const bound=voiceConnection(mode);
+      const ack=await post('audio/chunk-batch',{...bound,epoch:mode.epoch,frames,...autoVoicePresentation()});
+      if(ack.view.assistId!==bound.assistId)throw Error('display-contract');
+      if(voice!==mode)return;if(session?.assistId!==bound.assistId&&ack.view.assistId===bound.assistId)return ack;if(session?.assistId!==ack.view.assistId||ack.view.epoch>=session.epoch)apply(ack.view);
       if(ack.view.epoch!==mode.epoch||!ack.view.ready)throw Error('audio-stopped');
       return ack;
     }
     async function endVoice({finish:drain=false,autoVoiceStop=false}={}) {
-      if (!voice) return; const bound = connection(); voice = null; voiceStopping = true; state.voiceActive = false;
+      if (!voice) return; const bound = voice.bound; voice = null; voiceStopping = true; state.voiceActive = false;
       const stamp = ++generation, pollStamp = ++pollGeneration; notify();
       if(autoVoiceStop&&state.autoVoiceSettings?.modeEnabled){state.autoVoiceRuntime={state:'DISARMED'};state.hint=null;state.result=null;notify();}
-      try { const view = await post('audio/stop', {...bound,...(drain?{finish:true}:{}),...(autoVoiceStop?{autoVoiceStop:true}:{})}); if (stamp === generation && pollStamp === pollGeneration) apply(view); return view; }
+      const ownsConnection=()=>session?.assistId===bound?.assistId&&session?.epoch===bound?.epoch;
+      try { if(!bound)return;const view = await post('audio/stop', {...bound,...(drain?{finish:true}:{}),...(autoVoiceStop?{autoVoiceStop:true}:{})}); if (stamp === generation && pollStamp === pollGeneration&&ownsConnection()&&view.assistId===bound.assistId) apply(view); return view; }
       catch (error) {
         if (stamp !== generation || pollStamp !== pollGeneration) throw error;
-        if (['stale_epoch','assist_paused'].includes(error.message)) {
-          try { const ready = await connect();
-            if (stamp !== generation || pollStamp !== pollGeneration) throw error;
-            session = { assistId: ready.assistId, epoch: ready.epoch };
-            const view = await post('audio/stop', {...connection(),...(drain?{finish:true}:{}),...(autoVoiceStop?{autoVoiceStop:true}:{})});
-            if (stamp === generation && pollStamp === pollGeneration) apply(view); return view; } catch {}
-        }
+        // Local cleanup owns one accepted epoch; explicit remote stopAudio refreshes separately.
         if (stamp === generation && pollStamp === pollGeneration) state.connection = 'RECONNECTING'; throw error; }
       finally { voiceStopping = false; notify(); if (stamp === generation && pollStamp === pollGeneration) schedule(1000); }
     }
@@ -378,11 +389,17 @@
     /** patch: LensDisplayPrefs fields; restoreDefaults=true resets the owner's settings server-side. */
     async function lensSettings(patch,restoreDefaults){
       const bound=connection(),scope=state.testStatus?.lensSettingsScope;
-      const view=await post('relay/lens-settings',{...bound,...(restoreDefaults===true?{restoreDefaults:true}:{display:patch}),expectedSettingsVersion:state.testStatus?.lensSettingsVersion??null});
-      if(session?.assistId!==bound.assistId||session?.epoch!==bound.epoch||state.testStatus?.lensSettingsScope!==scope)throw Error('lens_settings_stale');
-      const currentVersion=state.testStatus?.lensSettingsVersion,responseVersion=view.testStatus?.lensSettingsVersion;
-      if(Number.isSafeInteger(currentVersion)&&Number.isSafeInteger(responseVersion)&&responseVersion<currentVersion)throw Error('lens_settings_stale');
-      apply(view);return view;
+      try{
+        const view=await post('relay/lens-settings',{...bound,...(restoreDefaults===true?{restoreDefaults:true}:{display:patch}),expectedSettingsVersion:state.testStatus?.lensSettingsVersion??null});
+        if(session?.assistId!==bound.assistId||session?.epoch!==bound.epoch||state.testStatus?.lensSettingsScope!==scope)throw Error('lens_settings_stale');
+        const currentVersion=state.testStatus?.lensSettingsVersion,responseVersion=view.testStatus?.lensSettingsVersion;
+        if(Number.isSafeInteger(currentVersion)&&Number.isSafeInteger(responseVersion)&&responseVersion<currentVersion)throw Error('lens_settings_stale');
+        apply(view);return view;
+      }catch(error){
+        // 서버 409(설정 충돌)에는 최신 설정 뷰를 다시 읽어 반영한다 — 낡은 버전으로 재저장하는 루프를 끊고, 원래 오류는 호출자에게 그대로 전달한다.
+        if(error?.status===409){try{apply(await connect());}catch{}}
+        throw error;
+      }
     }
     function relayTest(number=1,fromFold=true){return action('relay/test',{number,fromFold});}
     function applyFocus(value){

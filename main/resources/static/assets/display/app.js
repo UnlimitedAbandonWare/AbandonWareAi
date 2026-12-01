@@ -82,14 +82,19 @@
   }
   const settingsKey='awx.display.settings.'+(testChannel||'live');let settings={},settingsApplied=false,segmentDirty=false,segmentHydrated=null,segmentIntentRevision=0;
   try{const saved=JSON.parse(localStorage.getItem(settingsKey)||'{}');if(saved&&typeof saved==='object'&&!Array.isArray(saved))settings=saved;}catch{}
-  function saveSetting(key,value){settings[key]=value;try{localStorage.setItem(settingsKey,JSON.stringify(settings));}catch{}}
+  function pruneSettings(){if(settings.sttPolicy&&!validStt(settings.sttPolicy))delete settings.sttPolicy;if('segment' in settings&&!validSegment(settings.segment))delete settings.segment;if('lensDisplay' in settings&&!(settings.lensDisplay&&typeof settings.lensDisplay==='object'&&!Array.isArray(settings.lensDisplay)))delete settings.lensDisplay;}
+  // 다른 탭이 서버에 인정받은 최신 캐시를 보존한다: 쓰기 직전 스토리지를 다시 읽어 그 스냅샷 위에 바뀐 키만 덮어쓴다.
+  // 최신 스토리지에 없는 키는 다른 탭이 지운 상태다 — 이 탭의 오래된 메모리로 되살리지 않는다.
+  function saveSetting(key,value){
+    try{const saved=JSON.parse(localStorage.getItem(settingsKey)||'{}');if(saved&&typeof saved==='object'&&!Array.isArray(saved)){settings={...saved};pruneSettings();}}catch{}
+    if(value===undefined)delete settings[key];else settings[key]=value;
+    try{localStorage.setItem(settingsKey,JSON.stringify(settings));}catch{}
+  }
   const sttEngine=$('stt-engine'),sttFallback=$('stt-fallback'),sttBackup=$('stt-backup'),sttApply=$('stt-apply');
   let sttDirty=false,sttServerSeen=false,sttSeenAssist='';
   function validStt(value){return value&&['auto','local','soniox','deepgram'].includes(value.engine)&&typeof value.fallbackAllowed==='boolean'&&Array.isArray(value.allowedFallbacks)&&value.allowedFallbacks.length<=2&&new Set(value.allowedFallbacks).size===value.allowedFallbacks.length&&value.allowedFallbacks.every(x=>['soniox','deepgram'].includes(x))&&(value.fallbackAllowed||!value.allowedFallbacks.length)&&(value.engine!=='local'||!value.fallbackAllowed&&!value.allowedFallbacks.length);}
   const validSegment=v=>v===0||(Number.isInteger(v)&&v>=5&&v<=60);
-  if(settings.sttPolicy&&!validStt(settings.sttPolicy))delete settings.sttPolicy;
-  if('segment' in settings&&!validSegment(settings.segment))delete settings.segment;
-  if('lensDisplay' in settings&&!(settings.lensDisplay&&typeof settings.lensDisplay==='object'&&!Array.isArray(settings.lensDisplay)))delete settings.lensDisplay;
+  pruneSettings();
   function refreshStt(){const disabled=!sttEngine.value||sttEngine.value==='local';sttFallback.disabled=disabled;if(disabled)sttFallback.checked=false;sttBackup.disabled=disabled||!sttFallback.checked;}
   function hydrateStt(policy){if(!sttEngine||!sttFallback||!sttBackup)return;sttEngine.value=policy?.engine||'';sttFallback.checked=!!policy?.fallbackAllowed;sttBackup.value=policy?.allowedFallbacks?.[0]||'';refreshStt();}
   function sameStt(a,b){return JSON.stringify([a?.engine,a?.fallbackAllowed,a?.allowedFallbacks])===JSON.stringify([b?.engine,b?.fallbackAllowed,b?.allowedFallbacks]);}
@@ -119,6 +124,7 @@
     });
   }
   function showLensLink(link){
+    if(!$('lens-address'))return;
     if(!link||!/^[a-f0-9]{64}$/.test(link.token||'')){
       $('lens-address').value='';$('lens-address').hidden=true;$('copy-lens').hidden=true;
       $('add-lens').hidden=true;$('add-lens').removeAttribute('href');
@@ -314,7 +320,10 @@
       const displayEvidence=(receiverObserved?'수신 화면 접속 관측':'수신 화면 접속 미확인')+' · 전송: '+(sentObserved?'응답 기록 있음':'미확인')+' · 수신: '+(receivedObserved?'현재 이벤트 확인':'미확인')+' · DOM 렌더: 미확인 · 실제 착용: 미관측';
       $('display-status').textContent=(diagnosticsEnabled?'Display: '+(receiverObserved?'CONNECTED ('+relay.subscribers+')':'접속 대기')+' · 수신 ACK: '+(relay?.lastAckEventId||'미확인')+' · ':'')+displayEvidence;
       $('broadcast').textContent=relay?.enabled===false?'Display 송출 꺼짐':'Display 송출 켜짐';$('broadcast').setAttribute('aria-pressed',String(relay?.enabled!==false));
-      for(const id of ['broadcast','segment-apply','hints','context-file','clear-context','ld-apply','ld-reset','hc-apply','hc-reset'])$(id).disabled=!owned;
+      for(const id of ['broadcast','segment-apply','hints','context-file','clear-context','ld-reset','hc-reset'])$(id).disabled=!owned;
+      // 표시·맥락 적용 버튼은 서버 저장(충돌은 서버가 버전으로 판정)이므로, 값을 바꾼 뒤에는 소유권이 없어도 활성화한다.
+      $('ld-apply').disabled=!owned&&!lensFieldIds.some(id=>lensDirty.has(id));
+      $('hc-apply').disabled=!owned&&!contextFieldIds.some(id=>lensDirty.has(id));
       $('segment-status').textContent=(relay?.segmentSeconds??0)===0?'연속 수음 · 발화가 끝나면 힌트 처리':relay.segmentSeconds+'초 단위 · 다음 수음부터 적용';
       if(s.ready)hydrateSegmentSelect(relay?.segmentSeconds);
       if(voice?.isActive()&&relay&&!owned)void voice.stop('다른 Fold6가 이벤트 권한을 가져갔습니다. 이 기기는 읽기 전용입니다.');

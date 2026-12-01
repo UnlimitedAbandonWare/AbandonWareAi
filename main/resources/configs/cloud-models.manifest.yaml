@@ -41,25 +41,6 @@ models:
     catalogCapturedAt: "2026-07-01"
     catalogTrust: "attachment_unverified"
 
-  - id: "openai/gpt-oss-120b"
-    provider: "groq"
-    enabled: true
-    endpoint:
-      type: "openai_compat"
-      base_url: "https://api.groq.com/openai/v1"
-      key_env: "GROQ_API_KEY"
-    credentialEnv: "GROQ_API_KEY"
-    apiSurface: "openai_compatible_chat"
-    ctx: 131072
-    maxOutputTokens: 65536
-    capabilities: [chat, reasoning, code, tools, agentic]
-    costTier: "fast_low_cost"
-    latencyTier: "low"
-    routingDecision: "existing_api3_direct_and_fallback"
-    sourceDocUrl: "https://console.groq.com/docs/model/openai/gpt-oss-120b"
-    catalogCapturedAt: "2026-07-21"
-    catalogTrust: "attachment_unverified"
-
   - id: "gemini-2.5-pro"
     provider: "gemini"
     enabled: false
