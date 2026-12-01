@@ -1,5 +1,7 @@
 """Synthetic, offline contracts for the operational failure loop."""
 import hashlib
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -20,9 +22,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))      # sibling modules
 
 from selfimprove.collect import collect, extract
 from selfimprove.classify import classify, catalog
+from selfimprove.common import output_lock, utc
 from selfimprove.prescribe import prescribe
 from selfimprove.verdict import adjudicate, verdict
 from selfimprove.measure import measure
+from selfimprove.run import main
 
 NOW = datetime(2026, 10, 11, 3, tzinfo=timezone.utc)
 
@@ -395,7 +399,6 @@ class LoopTest(unittest.TestCase):
         self.assertNotIn("decision",result)
 
     def test_concurrent_artifact_writer_is_reported_without_mutation(self):
-        from selfimprove.common import output_lock
         cli = Path(__file__).resolve().parent/"selfimprove/run.py"
         with output_lock(self.out):
             process = subprocess.run([sys.executable,"-B",str(cli),"collect",
@@ -404,6 +407,95 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(2,process.returncode)
         self.assertEqual(json.loads(process.stdout.decode("utf-8"))["reason"],"analysis-busy")
         self.assertFalse((self.out/"cursor.json").exists())
+
+    def scheduled_report(self, hours, *options):
+        stdout = io.StringIO()
+        args = ["scheduled-report", "--root", str(self.root),
+                "--sessions-dir", str(self.sessions), "--hours", str(hours), *options]
+        with redirect_stdout(stdout), patch("selfimprove.run.utc", side_effect=lambda value=None: utc(value or NOW)):
+            code = main(args)
+        return code, json.loads(stdout.getvalue())
+
+    def test_scheduled_report_bounds_and_redacts_structured_incidents(self):
+        start = NOW - timedelta(hours=1)
+        older = start - timedelta(seconds=1)
+        day_start = NOW - timedelta(hours=24)
+        private_marker = "private-dialogue-marker"
+        self.write_session([
+            record("UnicodeEncodeError " + private_marker, ts=day_start - timedelta(seconds=1)),
+            record("UnicodeEncodeError " + private_marker, ts=older),
+            record("UnicodeEncodeError " + private_marker, ts=start),
+            record("UnicodeEncodeError " + private_marker, ts=NOW),
+            record("UnicodeEncodeError " + private_marker, ts=NOW + timedelta(seconds=1)),
+            record("AssertionError " + private_marker, ts=NOW),
+            record("AssertionError " + private_marker, code=0, ts=NOW),
+        ])
+        for hours, first, count in ((1, start, 2), (24, older, 3)):
+            with self.subTest(hours=hours):
+                code, report = self.scheduled_report(hours)
+                self.assertEqual(code, 0)
+                self.assertEqual(report, {
+                    "schemaVersion": "awx.session-report.v1", "status": "PASS", "files": 1,
+                    "windowStart": (NOW - timedelta(hours=hours)).isoformat(),
+                    "windowEnd": NOW.isoformat(),
+                    "incidents": [
+                        {"type": "ENC_WINDOWS_OUTPUT", "count": count,
+                         "firstAt": first.isoformat(), "lastAt": NOW.isoformat()},
+                        {"type": "VERIFICATION_FAIL", "count": 1,
+                         "firstAt": NOW.isoformat(), "lastAt": NOW.isoformat()},
+                    ],
+                })
+
+    def test_scheduled_report_caps_types_and_preserves_analysis_artifacts(self):
+        old = NOW - timedelta(hours=2)
+        self.write_session([record(message, ts=NOW) for message in (
+            "AssertionError", "SSE capture failed", "UnicodeEncodeError", "FileNotFoundError",
+            "ConnectionRefusedError", "TimeoutError", "unexpected fixture failure",
+        )] + [record("UnicodeEncodeError", ts=old)])
+        collect(self.root, self.sessions, self.out, now=NOW)
+        (self.out / "queue.json").write_bytes(b"synthetic publication sentinel")
+        before = {p.name: p.read_bytes() for p in self.out.iterdir()}
+        with patch("selfimprove.run.assist_unknown") as provider, patch("selfimprove.run.prescribe") as publish:
+            code, report = self.scheduled_report(1)
+        provider.assert_not_called()
+        publish.assert_not_called()
+        self.assertEqual(code, 0)
+        self.assertEqual([row["type"] for row in report["incidents"]], [
+            "BACKEND_UNAVAILABLE", "COMMAND_TIMEOUT", "ENC_WINDOWS_OUTPUT", "IO_PATH_FAIL", "SSE_CAPTURE_FAIL",
+        ])
+        self.assertEqual({p.name: p.read_bytes() for p in self.out.iterdir() if p.name != "analysis.lock"}, before)
+
+    def test_scheduled_report_busy_and_empty_cli(self):
+        cli = Path(__file__).resolve().parent / "selfimprove/run.py"
+        args = [sys.executable, "-B", str(cli), "scheduled-report", "--root", str(self.root),
+                "--sessions-dir", str(self.sessions), "--hours", "1"]
+        with output_lock(self.out):
+            busy = subprocess.run(args, capture_output=True, timeout=10)
+        empty = subprocess.run(args, capture_output=True, timeout=10)
+        for process, status, code in ((busy, "WARN", 2), (empty, "PASS", 0)):
+            self.assertEqual(process.returncode, code)
+            report = json.loads(process.stdout)
+            self.assertEqual(set(report), {"schemaVersion", "status", "files", "windowStart", "windowEnd", "incidents"})
+            self.assertEqual(report["status"], status)
+            self.assertEqual((report["files"], report["incidents"]), (0, []))
+        self.assertEqual({p.name for p in self.out.iterdir()}, {"analysis.lock"})
+
+    def test_scheduled_report_warns_on_incomplete_evidence(self):
+        self.assertEqual(self.scheduled_report(1, "--max-seconds", "1e-12")[0], 0)
+        path = self.write_session([record("UnicodeEncodeError")])
+        with path.open("ab") as stream:
+            stream.write(b'{"pending-private-record":')
+        code, report = self.scheduled_report(1)
+        self.assertEqual((code, report["status"], report["files"]), (2, "WARN", 1))
+        self.assertEqual(report["incidents"][0]["count"], 1)
+        self.assertNotIn("pending-private-record", json.dumps(report))
+        with path.open("ab") as stream:
+            stream.write(b'\n')
+        self.assertEqual(self.scheduled_report(1)[0], 2)  # malformed complete line
+        self.assertEqual(self.scheduled_report(1, "--max-seconds", "1e-12")[0], 2)
+        self.sessions = self.root / "missing"
+        code, report = self.scheduled_report(1)
+        self.assertEqual((code, report["status"], report["files"], report["incidents"]), (2, "WARN", 0, []))
 
     def test_successful_sessions_are_counted_as_measurement_exposure(self):
         self.write_session([record("OK",0)])
@@ -451,6 +543,31 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(classify("wrapper exit 1 but tests passed"), "WRAPPER_RELPATH_EXIT1")
         self.assertEqual(classify("unrecognized arguments"), "CLI_CONTRACT_FAIL")
         self.assertEqual(classify("opaque unexplained failure"), "UNCLASSIFIED")
+
+    def test_provider_http_codes_require_response_context(self):
+        for status in (401, 403, 429):
+            for text, expected in (
+                (f"pytest failed: {status} tests collected", "VERIFICATION_FAIL"),
+                (f"failed to process {status} records", "UNCLASSIFIED"),
+                (f"HTTP/1.1 {status}", "PROVIDER_AUTH_FAIL"),
+                (f"provider failed: HTTP status {status}", "PROVIDER_AUTH_FAIL"),
+                (json.dumps({"exitCode": 1, "reasonCode": str(status)}), "PROVIDER_AUTH_FAIL"),
+                (json.dumps({"exitCode": 1, "httpStatus": status}), "PROVIDER_AUTH_FAIL"),
+                (json.dumps({"isError": True, "http_status": str(status)}), "PROVIDER_AUTH_FAIL"),
+                (f"HTTP {status}.5", "UNCLASSIFIED"),
+                (f"HTTP request\n{status} records", "UNCLASSIFIED"),
+            ):
+                with self.subTest(text=text):
+                    self.assertEqual(classify(text), expected)
+        for payload, expected in (
+            ({"isError": True, "reasonCode": "operator_input", "httpStatus": 403,
+              "stderr": "HTTP 403"}, "UNCLASSIFIED"),
+            ({"isError": True, "httpStatus": 429,
+              "stderr": "TimeoutError: waited 429 ms"}, "COMMAND_TIMEOUT"),
+            ({"exitCode": 0, "httpStatus": 403}, "UNCLASSIFIED"),
+        ):
+            with self.subTest(payload=payload):
+                self.assertEqual(classify(json.dumps(payload)), expected)
 
     def test_receipt_stale_hash_and_exit_contradiction(self):
         source = self.root / "sample.py"
@@ -541,6 +658,270 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         json.loads(result.stdout.decode("utf-8").splitlines()[0])
         self.assertIn("분류", result.stderr.decode("utf-8"))
+
+    def test_config_validation_rejects_unknown_keys_and_unauthorized_promotion(self):
+        cli = Path(__file__).parent / "selfimprove/run.py"
+        (self.root / "configs").mkdir(exist_ok=True)
+        (self.root / "configs/selfimprove.yaml").write_text(json.dumps({"unknownKey": True}))
+        r1 = subprocess.run([sys.executable, "-B", str(cli), "collect", "--root", str(self.root), "--sessions-dir", str(self.sessions)], capture_output=True, text=True)
+        self.assertEqual(r1.returncode, 1)
+        (self.root / "configs/selfimprove.yaml").write_text(json.dumps({"promotionEnabled": True}))
+        r2 = subprocess.run([sys.executable, "-B", str(cli), "collect", "--root", str(self.root), "--sessions-dir", str(self.sessions)], capture_output=True, text=True)
+        self.assertEqual(r2.returncode, 1)
+
+    def test_toggle_compaction_archives_compacts_under_64kb_and_measures_compatibly(self):
+        from selfimprove.run import compact_toggles
+        self.out.mkdir(parents=True, exist_ok=True)
+        big_ids = [f"id-{i}" for i in range(600)]
+        toggles = {f"KIND_{k}": {"enabled": (k != 0), "status": "REVERTED" if k == 0 else "BASELINE",
+                                "baseline_ids": big_ids, "baseline_sessions": ["s1", "s2"],
+                                "baseline_count": 3, "baseline_last": NOW.isoformat(), "baseline_projection": 0}
+                   for k in range(17)}
+        (self.out / "toggles.json").write_text(json.dumps(toggles), encoding="utf-8")
+        before_bytes = (self.out / "toggles.json").stat().st_size
+        self.assertGreater(before_bytes, 65536)
+        res = compact_toggles(self.out)
+        self.assertEqual(res["status"], "PASS")
+        self.assertTrue(res["restoreVerified"])
+        self.assertLess(res["afterBytes"], 65536)
+        self.assertEqual(compact_toggles(self.out)["status"], "UNCHANGED")
+        compacted = json.loads((self.out / "toggles.json").read_text(encoding="utf-8"))
+        self.assertFalse(compacted["KIND_0"]["enabled"])
+        m = measure([], self.out)
+        self.assertEqual(len(m["metrics"]), 17)
+
+    def test_end_hook_passes_within_budget_and_scheduled_loop_gates_promotion_and_rollback(self):
+        from selfimprove.run import run_scheduled_loop
+        self.write_session([record("UnicodeEncodeError cp949", ts=utc())])
+        cli = Path(__file__).parent / "selfimprove/run.py"
+        p = subprocess.run([sys.executable, "-B", str(cli), "end-hook", "--hook-stop",
+                            "--root", str(self.root), "--sessions-dir", str(self.sessions), "--session-id", "sess-1"],
+                           capture_output=True, timeout=10)
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(json.loads(p.stdout.decode("utf-8")), {})
+        hook_doc = json.loads((self.out / "hook.json").read_text(encoding="utf-8"))
+        self.assertEqual(hook_doc["status"], "PASS")
+        self.assertIn("artifactHealth", hook_doc)
+
+        # Scheduled loop keeps candidate advisory when promotionEnabled is False and rolls back on harm
+        (self.out / "active_trials.json").write_text(json.dumps({"note.trial": {"txId": "tx-old"}}), encoding="utf-8")
+        harm_events = []
+        for host in ("codex", "agy"):
+            for i in range(6):
+                mid = f"m-{host}-{i}"
+                harm_events.extend([
+                    {"schemaVersion": "awx.selfimprove-signal.v1", "eventId": f"c-{mid}", "signalId": "task_outcome", "arm": "control",
+                     "match": {"matchId": mid, "host": host, "taskClass": "orch", "workloadHash": "w", "policyHash": "p"},
+                     "metrics": {"admitted": 1, "terminal": 1, "outcome": "PASS", "receiptBacked": True}},
+                    {"schemaVersion": "awx.selfimprove-signal.v1", "eventId": f"t-{mid}", "signalId": "task_outcome", "arm": "treatment",
+                     "match": {"matchId": mid, "host": host, "taskClass": "orch", "workloadHash": "w", "policyHash": "p"},
+                     "metrics": {"admitted": 1, "terminal": 1, "outcome": "FAIL", "receiptBacked": False}},
+                ])
+        loop_res = run_scheduled_loop(self.root, self.out, {"promotionEnabled": False, "rollbackOnGuardFail": True}, signal_events=harm_events)
+        self.assertEqual(loop_res["measureVerdict"], "HARM_DETECTED")
+        self.assertTrue(any(a["action"] == "ROLLED_BACK" for a in loop_res["actions"]))
+        self.assertEqual(json.loads((self.out / "active_trials.json").read_text(encoding="utf-8")), {})
+
+    def test_scheduled_loop_collect_live_ingests_seven_signals(self):
+        cli = Path(__file__).parent / "selfimprove/run.py"
+        (self.root / "data/agent-handoff").mkdir(parents=True, exist_ok=True)
+        (self.root / "data/agent-handoff/LIVE_STATE.md").write_text("swe-2-1-max", encoding="utf-8")
+        live_p = subprocess.run(
+            [sys.executable, "-B", str(cli), "scheduled-loop", "--collect-live", "--root", str(self.root)],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(live_p.returncode, 0, live_p.stderr)
+        live_doc = json.loads(live_p.stdout)
+        self.assertEqual(live_doc["status"], "PASS")
+        self.assertEqual(live_doc["scheduledLoop"]["signalsAdded"], 7)
+
+    def test_friction_attribution_is_rule_bound_and_never_exports_raw_prompts(self):
+        from selfimprove.signals import RULE_INDUCED_FRICTION_TYPES, attribute_friction_signals, validate
+        marker = "private-dialogue-example"
+        rows = []
+        for index, friction in enumerate(RULE_INDUCED_FRICTION_TYPES):
+            rows.append({
+                "frictionType": friction,
+                "ruleId": "DEMO1-TEST-RULE",
+                "ruleRevision": index + 1,
+                "ruleTier": "T1",
+                "count": index + 2,
+                "raw_prompt": marker,
+                "api_key": "sk-" + ("a" * 24),
+            })
+        events = attribute_friction_signals(rows, match={"matchId": "friction-match", "host": "codex"})
+        self.assertEqual(len(events), len(RULE_INDUCED_FRICTION_TYPES))
+        self.assertEqual([e["attribution"]["frictionType"] for e in events], list(RULE_INDUCED_FRICTION_TYPES))
+        self.assertEqual(events[0]["attribution"]["ruleId"], "DEMO1-TEST-RULE")
+        self.assertEqual(events[0]["attribution"]["ruleRevision"], 1)
+        self.assertEqual(events[0]["attribution"]["ruleTier"], "T1")
+        exported = json.dumps(events)
+        self.assertNotIn(marker, exported)
+        self.assertNotIn("sk-", exported)
+        direct = validate({"signalId": "correction_pattern", "metrics": dict(rows[0]),
+                           "match": {"matchId": "friction-direct"}})
+        self.assertEqual(direct["attribution"]["frictionType"], "duplicate_verify")
+        self.assertNotIn(marker, json.dumps(direct))
+        with self.assertRaises(ValueError):
+            attribute_friction_signals([dict(rows[0], ruleId="private prose " + marker)])
+        with self.assertRaises(ValueError):
+            attribute_friction_signals([dict(rows[0], frictionType="unknown_friction")])
+
+    def write_trial_fixture(self, name="fluid-knobs.json", text='{"readyBatchLimit":4,"briefProfile":"standard"}\n'):
+        rel = "sandbox/selfimprove/" + name
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode("utf-8"))
+        return rel, path
+
+    def trial_spec(self, target_id, rel, after, *, generation=0, ttl=120):
+        return {"targetId": target_id, "kind": "fluid_parameter", "path": rel,
+                "afterContent": after, "generation": generation, "ttlSeconds": ttl}
+
+    def test_cas_prepare_denies_fixed_core_non_fluid_and_non_sandbox_paths(self):
+        from selfimprove.run import cas_prepare
+        rel, path = self.write_trial_fixture()
+        before = path.read_bytes()
+        fixed = cas_prepare(self.root, self.out, self.trial_spec(
+            "fixed_core:hooks", rel, {"readyBatchLimit": 8}), owner="codex-sub", now=NOW)
+        self.assertEqual((fixed["status"], fixed["reason"]), ("CONFLICT", "fixed_core_denied"))
+        note = cas_prepare(self.root, self.out, self.trial_spec(
+            "note.shared", rel, {"readyBatchLimit": 8}), owner="codex-sub", now=NOW)
+        self.assertEqual((note["status"], note["reason"]), ("CONFLICT", "zone_not_trial_eligible"))
+        outside = dict(self.trial_spec("fluid.batch_and_compact", "var/not-a-trial.json", {"readyBatchLimit": 8}))
+        denied = cas_prepare(self.root, self.out, outside, owner="codex-sub", now=NOW)
+        self.assertEqual((denied["status"], denied["reason"]), ("CONFLICT", "path_not_allowlisted"))
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse((self.out / "cas_trials").exists())
+
+    def test_cas_prepare_commit_and_deterministic_rollback_verify_hashes_and_generation(self):
+        from selfimprove.run import cas_commit, cas_prepare, cas_rollback
+        before_text = '{"readyBatchLimit":4,"briefProfile":"standard"}\n'
+        rel, path = self.write_trial_fixture(text=before_text)
+        after = {"briefProfile": "compact", "contextWeights": {"fixed": 35, "fluid": 45, "exp": 20}, "readyBatchLimit": 8}
+        prep = cas_prepare(self.root, self.out, self.trial_spec(
+            "fluid.batch_and_compact", rel, after), owner="codex-sub", now=NOW)
+        self.assertEqual(prep["status"], "PREPARED")
+        self.assertEqual(prep["zone"], "fluid_strategy")
+        self.assertEqual(path.read_bytes(), before_text.encode("utf-8"))
+        commit = cas_commit(self.root, self.out, prep["txId"], owner="codex-sub", now=NOW + timedelta(seconds=1))
+        self.assertEqual(commit["status"], "COMMITTED")
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), after)
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), prep["afterSha256"])
+        generations = json.loads((self.out / "cas_generations.json").read_text(encoding="utf-8"))
+        self.assertEqual(generations["fluid.batch_and_compact"], 1)
+        rollback = cas_rollback(self.root, self.out, prep["txId"], owner="codex-sub", now=NOW + timedelta(seconds=2))
+        self.assertEqual(rollback["status"], "ROLLED_BACK")
+        self.assertTrue(rollback["deterministic"])
+        self.assertEqual(path.read_bytes(), before_text.encode("utf-8"))
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), prep["beforeSha256"])
+        generations = json.loads((self.out / "cas_generations.json").read_text(encoding="utf-8"))
+        self.assertEqual(generations["fluid.batch_and_compact"], 2)
+
+    def test_cas_commit_rejects_forged_owner_guard_stale_ttl_and_hash_drift_without_mutation(self):
+        from selfimprove.run import cas_commit, cas_prepare, cas_rollback
+        cases = (
+            ("forge", "fluid.case_forge"),
+            ("guard", "fluid.case_guard"),
+            ("stale", "fluid.case_stale"),
+            ("drift", "fluid.case_drift"),
+        )
+        for name, target in cases:
+            rel, path = self.write_trial_fixture(name + ".json")
+            before = path.read_bytes()
+            prep = cas_prepare(self.root, self.out, self.trial_spec(
+                target, rel, {"readyBatchLimit": 8}, ttl=5), owner="codex-sub", now=NOW)
+            self.assertEqual(prep["status"], "PREPARED")
+            if name == "forge":
+                result = cas_commit(self.root, self.out, prep["txId"], owner="mallory", now=NOW + timedelta(seconds=1))
+                self.assertEqual((result["status"], result["reason"]), ("CONFLICT", "forged_owner"))
+                forged_rb = cas_rollback(self.root, self.out, prep["txId"], owner="mallory", now=NOW + timedelta(seconds=1))
+                self.assertEqual((forged_rb["status"], forged_rb["reason"]), ("CONFLICT", "forged_owner"))
+            elif name == "guard":
+                result = cas_commit(self.root, self.out, prep["txId"], owner="codex-sub",
+                                    guard_breaches=["completion_rate_regression"], now=NOW + timedelta(seconds=1))
+                self.assertEqual((result["status"], result["reason"]), ("BLOCKED", "guard_breach"))
+            elif name == "stale":
+                result = cas_commit(self.root, self.out, prep["txId"], owner="codex-sub", now=NOW + timedelta(seconds=6))
+                self.assertEqual((result["status"], result["reason"]), ("EXPIRED", "stale_ttl"))
+            else:
+                path.write_text('{"readyBatchLimit":6}\n', encoding="utf-8")
+                result = cas_commit(self.root, self.out, prep["txId"], owner="codex-sub", now=NOW + timedelta(seconds=1))
+                self.assertEqual((result["status"], result["reason"]), ("CONFLICT", "hash_drift"))
+                self.assertNotEqual(path.read_bytes(), before)
+                continue
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_cas_rollback_rejects_postimage_drift_and_generation_drift_without_mutation(self):
+        from selfimprove.run import cas_commit, cas_prepare, cas_rollback
+        rel, path = self.write_trial_fixture("rollback-drift.json")
+        prep = cas_prepare(self.root, self.out, self.trial_spec(
+            "fluid.rollback_drift", rel, {"readyBatchLimit": 8}), owner="codex-sub", now=NOW)
+        commit = cas_commit(self.root, self.out, prep["txId"], owner="codex-sub", now=NOW + timedelta(seconds=1))
+        self.assertEqual(commit["status"], "COMMITTED")
+        drifted = b'{"readyBatchLimit":9}\n'
+        path.write_bytes(drifted)
+        conflict = cas_rollback(self.root, self.out, prep["txId"], owner="codex-sub", now=NOW + timedelta(seconds=2))
+        self.assertEqual((conflict["status"], conflict["reason"]), ("CONFLICT", "hash_drift"))
+        self.assertEqual(path.read_bytes(), drifted)
+
+        rel2, path2 = self.write_trial_fixture("generation-drift.json")
+        first = cas_prepare(self.root, self.out, self.trial_spec(
+            "fluid.generation_drift", rel2, {"readyBatchLimit": 8}, generation=0), owner="codex-sub", now=NOW)
+        self.assertEqual(cas_commit(self.root, self.out, first["txId"], owner="codex-sub", now=NOW + timedelta(seconds=1))["status"], "COMMITTED")
+        second = cas_prepare(self.root, self.out, self.trial_spec(
+            "fluid.generation_drift", rel2, {"readyBatchLimit": 10}, generation=1), owner="codex-sub", now=NOW + timedelta(seconds=2))
+        self.assertEqual(cas_commit(self.root, self.out, second["txId"], owner="codex-sub", now=NOW + timedelta(seconds=3))["status"], "COMMITTED")
+        final_bytes = path2.read_bytes()
+        stale_rb = cas_rollback(self.root, self.out, first["txId"], owner="codex-sub", now=NOW + timedelta(seconds=4))
+        self.assertEqual((stale_rb["status"], stale_rb["reason"]), ("CONFLICT", "generation_drift"))
+        self.assertEqual(path2.read_bytes(), final_bytes)
+
+    def paired_outcome_events(self, control_pass, treatment_pass, prefix):
+        rows = []
+        for index in range(3):
+            mid = f"{prefix}-{index}"
+            for arm, passed in (("control", control_pass), ("treatment", treatment_pass)):
+                rows.append({"schemaVersion": "awx.selfimprove-signal.v1", "eventId": f"{arm}-{mid}",
+                             "signalId": "task_outcome", "arm": arm,
+                             "match": {"matchId": mid, "host": "codex", "taskClass": "orch", "workloadHash": "w", "policyHash": "p"},
+                             "metrics": {"admitted": 1, "terminal": 1, "outcome": "PASS" if passed else "FAIL", "receiptBacked": passed}})
+        return rows
+
+    def test_scheduled_loop_commits_fluid_ab_trial_and_guard_breach_rolls_it_back(self):
+        from selfimprove.run import run_scheduled_loop
+        proposal = {"targetId": "fluid.batch_and_compact", "kind": "fluid_parameter", "beforeRevision": 1,
+                    "proposal": {"briefProfile": "compact", "readyBatchLimit": 8,
+                                 "contextWeights": {"fixed": 35, "fluid": 45, "exp": 20}},
+                    "evidenceIds": ["e1", "e2", "e3"], "sessionIds": ["s1", "s2"],
+                    "controlHash": "ctrl", "canaryHash": "canary", "score": 2.0}
+        fixed = dict(proposal, targetId="fixed_core:hooks")
+        cfg = {"promotionEnabled": True, "authorizedSinks": ["fluid.batch_and_compact"], "rollbackOnGuardFail": True}
+        improved = run_scheduled_loop(self.root, self.out, cfg, signal_events=self.paired_outcome_events(False, True, "imp"),
+                                      proposals=[proposal, fixed], min_pairs=3, min_pairs_per_stratum=1)
+        self.assertEqual(improved["measureVerdict"], "IMPROVED")
+        committed = next(row for row in improved["actions"] if row["action"] == "CAS_COMMITTED")
+        self.assertEqual(committed["zone"], "fluid_strategy")
+        self.assertTrue(committed["txId"].startswith("cas-"))
+        self.assertGreaterEqual(improved["zoneGating"]["fixedCoreDenied"], 1)
+        trial_path = self.root / committed["path"]
+        self.assertEqual(json.loads(trial_path.read_text(encoding="utf-8"))["readyBatchLimit"], 8)
+        active = json.loads((self.out / "active_trials.json").read_text(encoding="utf-8"))
+        self.assertEqual(active["fluid.batch_and_compact"]["txId"], committed["txId"])
+        baseline_bytes = trial_path.read_bytes()
+
+        # Baseline capture is internal to CAS; rewriting the postimage here proves the rollback is byte deterministic.
+        preimage = self.out / "cas_trials" / "preimages" / (committed["txId"] + ".txt")
+        self.assertTrue(preimage.is_file())
+        (self.out / "signals.jsonl").unlink()
+        harmed = run_scheduled_loop(self.root, self.out, cfg, signal_events=self.paired_outcome_events(True, False, "harm"),
+                                    proposals=[], min_pairs=3, min_pairs_per_stratum=1)
+        self.assertEqual(harmed["measureVerdict"], "HARM_DETECTED")
+        rolled = next(row for row in harmed["actions"] if row["action"] == "ROLLED_BACK")
+        self.assertEqual(rolled["rollbackStatus"], "ROLLED_BACK")
+        self.assertEqual(trial_path.read_bytes(), preimage.read_bytes())
+        self.assertNotEqual(trial_path.read_bytes(), baseline_bytes)
+        self.assertEqual(json.loads((self.out / "active_trials.json").read_text(encoding="utf-8")), {})
 
 
 if __name__ == "__main__":

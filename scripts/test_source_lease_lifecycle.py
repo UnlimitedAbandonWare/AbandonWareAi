@@ -129,6 +129,17 @@ class LeaseLifecycleTests(unittest.TestCase):
             child.wait(timeout=10)
             child.stdin.close()
             child.stdout.close()
+        other_file = self.root / 'unrelated.txt'
+        other_file.write_text('unrelated', encoding='utf-8')
+        other_manifest = self.root / 'unrelated-targets.json'
+        other_manifest.write_text(json.dumps({'targets': [{
+            'path': 'unrelated.txt',
+            'sha256': hashlib.sha256(other_file.read_bytes()).hexdigest(),
+        }]}), encoding='utf-8')
+        disjoint = self.session(topic='unrelated', extra=f'-TargetManifest {ps_quote(other_manifest)}')
+        self.assertEqual(disjoint.returncode, 0, disjoint.stdout + disjoint.stderr)
+        self.assertTrue(path.is_file(), 'disjoint acquisition must leave the dead lease to its own scope')
+        self.assertEqual(path.read_bytes(), before)
         self.begin()
         self.assertNotEqual(path.read_bytes(), before)
         archives = list((self.root / '__patch_drop__/source-edit-quarantine').glob('*/lease/lease.json'))
@@ -144,6 +155,10 @@ class LeaseLifecycleTests(unittest.TestCase):
             result = self.session(extra=f'-TargetManifest {ps_quote(self.manifest)} -OwnerProcessId {child.pid}')
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(self.lease_path().exists())
+            candidate = self.begin(f'-OwnerProcessCandidateId {child.pid}')
+            record = json.loads(candidate.read_text(encoding='utf-8-sig'))
+            self.assertEqual(record['ownerProcessId'], 0)
+            self.assertEqual(record['ownerProcessStartedAtUtc'], '')
         finally:
             child.terminate()
             child.wait(timeout=10)

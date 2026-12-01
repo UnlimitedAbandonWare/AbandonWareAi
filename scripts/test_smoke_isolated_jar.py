@@ -30,7 +30,7 @@ class LoopbackJarFixtureTest(unittest.TestCase):
 
     def test_failure_mode_requires_different_model_for_fallback_success(self):
         self.fixture.mode = "failure"
-        self.assertEqual(503, self.request("/v1/chat/completions", "fixture-primary")[0])
+        self.assertEqual(404, self.request("/v1/chat/completions", "fixture-primary")[0])
         self.assertEqual(200, self.request("/v1/chat/completions", "fixture-fallback")[0])
         self.assertNotEqual(self.fixture.rows[0]["modelHash"], self.fixture.rows[1]["modelHash"])
 
@@ -94,13 +94,28 @@ class RuntimeEvidenceValidatorTest(unittest.TestCase):
     def test_fallback_requires_role_order_and_different_received_model(self):
         case = dict(mode='failure', requestHash='hash:request', httpStatus=200, fixtureAnswerObserved=True)
         rows = [dict(kind='model', harnessCaseRequestHash='hash:request', status=status, modelHash=model, ordinal=n)
-                for n, status, model in [(1,503,'primary'),(2,200,'fallback')]]
+                for n, status, model in [(1,404,'primary'),(2,200,'fallback')]]
         proof = dict(lifecycle=[dict(requestHash='hash:request',event='http_client_started')], attempts=[])
         self.assertFalse(smoke.validate_case(case, rows, proof))
-        proof['attempts'] = [dict(requestHash='hash:request',role=role,outcome=outcome,sequence=str(n))
-                             for n,role,outcome in [(1,'primary','failed'),(2,'fallback','success')]]
+        proof['attempts'] = [dict(requestHash='hash:request',role=role,outcome=outcome,sequence=str(n),
+                                  failureClass=failure)
+                             for n,role,outcome,failure in [(1,'primary','failed','model_missing'),
+                                                           (2,'fallback','success','none')]]
         self.assertTrue(smoke.validate_case(case, rows, proof))
         proof['attempts'][1]['sequence'] = '0'
+        self.assertFalse(smoke.validate_case(case, rows, proof))
+
+    def test_ambiguous_provider_response_has_one_failed_attempt_and_no_fallback(self):
+        case = dict(mode='ambiguous', requestHash='hash:request', httpStatus=200)
+        rows = [dict(kind='model', harnessCaseRequestHash='hash:request', status=503)]
+        proof = dict(lifecycle=[dict(requestHash='hash:request',event='http_client_started')],
+                     attempts=[dict(requestHash='hash:request',role='primary',outcome='failed',
+                                    failureClass='health_down')])
+        self.assertTrue(smoke.validate_case(case, rows, proof))
+        rows.append(dict(kind='model', harnessCaseRequestHash='hash:request', status=503))
+        self.assertFalse(smoke.validate_case(case, rows, proof))
+        rows.pop()
+        proof['attempts'].append(dict(requestHash='hash:request',role='fallback',outcome='success'))
         self.assertFalse(smoke.validate_case(case, rows, proof))
 
     def test_provider_zero_without_same_request_final_zero_cannot_pass(self):
@@ -266,6 +281,8 @@ class HealthStaticModeTest(unittest.TestCase):
             root = Path(td); jar = root / "app.jar"; jar.write_bytes(b"jar")
             binding = {"jarSha256": __import__("hashlib").sha256(b"jar").hexdigest(), "classCount": 1, "assetCount": 1,
                        "assets": [{"url": "/view.js", "sha256": __import__("hashlib").sha256(b"view").hexdigest()}]}
+            binding["executionBinding"] = {"mode": "packaged_jar", "artifactPath": str(jar),
+                                           "artifactSha256": binding["jarSha256"]}
             backend = SimpleNamespace(process_identity=lambda pid: {"pid": pid, "createTime": 1}, listen_owner=lambda port: netty_owner if port == 18193 else Process.pid, port_bindable=lambda port: netty_bindable)
             with patch.object(smoke.socket, "socket", return_value=Probe()), patch.object(smoke, "Fixture", Fixture), \
                  patch.object(smoke.subprocess, "Popen", return_value=Process()), patch.object(smoke, "AgentPortLease", return_value=backend), \

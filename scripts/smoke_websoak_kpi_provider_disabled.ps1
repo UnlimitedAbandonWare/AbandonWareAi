@@ -276,7 +276,7 @@ try {
         }
         $outLog = Join-Path (Split-Path -Parent $ReportPath) "$SmokeName.out.log"
         $errLog = Join-Path (Split-Path -Parent $ReportPath) "$SmokeName.err.log"
-        $gradleArgs = @("bootRun", "--no-daemon", "-x", "test", "--project-cache-dir", $ProjectCacheDir, "--args=--netty.port=$NettyPort")
+        $gradleArgs = @("bootRun", "-PincludeSoakProbes=true", "--no-daemon", "-x", "test", "--project-cache-dir", $ProjectCacheDir, "--args=--netty.port=$NettyPort")
         $proc = Start-Process -FilePath $Gradle `
             -ArgumentList $gradleArgs `
             -WorkingDirectory $Root `

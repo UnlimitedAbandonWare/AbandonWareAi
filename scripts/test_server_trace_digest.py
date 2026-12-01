@@ -50,6 +50,20 @@ def copy_fixture(tmpdir):
     return dst
 
 
+def install_boot_noise_rules(root):
+    """Keep synthetic DDL cases independent of the checkout's noise policy."""
+    configs = root / "configs"
+    configs.mkdir(exist_ok=True)
+    rule = {
+        "id": "boot_ddl",
+        "sourceKinds": ["console"],
+        "pattern": r"GenerationTarget encountered exception accepting command",
+    }
+    (configs / "server-trace-noise.json").write_text(
+        json.dumps({"rules": [rule]}), encoding="utf-8",
+    )
+
+
 def make_run_repo(tmpdir, out_log_body, run_id="20261005-030000-cccc0003"):
     root = Path(tmpdir)
     rd = root / "var" / "rag-launcher" / run_id
@@ -65,6 +79,7 @@ class FixtureRepoTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="std_fx_")
         self.repo = copy_fixture(self.tmp)
+        install_boot_noise_rules(self.repo)
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -224,6 +239,7 @@ class SyntheticRepoTest(unittest.TestCase):
             'org.h2.jdbc.JdbcSQLSyntaxErrorException: Index "IDX_X" '
             'already exists; SQL statement:\n'
             '\tat org.h2.X.y(X.java:1)\n'))
+        install_boot_noise_rules(noise_only)
         code, out = run_digest(["--root", str(noise_only),
                                 "--json", "--no-write"])
         self.assertEqual(code, 0)
@@ -235,6 +251,19 @@ class SyntheticRepoTest(unittest.TestCase):
         code, out = run_digest(["--root", str(err_repo), "--json", "--no-write"])
         self.assertEqual(code, 4)
         self.assertEqual(json.loads(out)["verdict"], "error")
+
+    def test_jvm_crash_file_respects_analysis_window(self):
+        root = make_run_repo(Path(self.tmp), "")
+        crash = root / "hs_err_pid123.log"
+        crash.write_text("synthetic JVM crash\n", encoding="utf-8")
+        since = "2026-10-05T03:00:00+09:00"
+        cutoff = datetime.fromisoformat(since).timestamp()
+        for offset, expected in ((-1, False), (0, True), (60, True)):
+            with self.subTest(offset=offset):
+                os.utime(crash, (cutoff + offset, cutoff + offset))
+                code, doc = digest_json(root, ["--since", since])
+                self.assertEqual("jvm_crash_file" in signal_names(doc), expected)
+                self.assertEqual(code, 4 if expected else 0)
 
     def test_13_write_integrity(self):
         """latest.* atomic (no .tmp residue), history rotates to <=20 files."""
@@ -253,6 +282,45 @@ class SyntheticRepoTest(unittest.TestCase):
             (repo / "var" / "agent-trace" / "latest.json").read_text("utf-8"))
         self.assertEqual(latest["runId"], "20261005-010000-aaaa0001")
         self.assertTrue((repo / "var" / "agent-trace" / "latest.md").is_file())
+
+    def test_15_stack_block_overflow_bounded(self):
+        """Stack block > BLOCK_STORE_MAX: deepest Caused-by/topFrame kept,
+        stored lines capped, dropped lines reported in coverage."""
+        deep = "Caused by: com.example.lms.DeepException: boom 999\n"
+        body = ('2026-10-05T03:00:05.100+0900 ERROR [ ] c.e.lms.X - outer fail\n'
+                + ''.join(f'\tat com.example.lms.fake.Frame{i}.run(F.java:{i})\n'
+                          for i in range(std.BLOCK_STORE_MAX + 50))
+                + deep
+                + '\tat com.example.lms.deeper.Y.y(Y.java:1)\n')
+        repo = make_run_repo(Path(self.tmp) / "ovf", body)
+        code, out = run_digest(["--root", str(repo), "--json", "--no-write"])
+        doc = json.loads(out)
+        self.assertEqual(code, 4)
+        excs = [e for e in doc["top"] if e["kind"] == "exception"]
+        self.assertTrue(excs)
+        self.assertEqual(excs[0]["rootCause"], "com.example.lms.DeepException")
+        self.assertEqual(excs[0]["topFrame"], "com.example.lms.fake.Frame0.run")
+        self.assertGreaterEqual(excs[0].get("stackDropped", 0), 1)
+        self.assertGreaterEqual(
+            doc["coverage"].get("consoleStackLinesDropped", 0), 1)
+
+    def test_16_event_store_cap_preserves_verdict(self):
+        """Past MAX_EVENTS, events are counted not stored; ERROR verdict kept."""
+        body = ''.join(
+            f'2026-10-05T03:00:{i:02d}.100+0900 ERROR [ ] c.e.lms.X - '
+            f'boom {i}\n' for i in range(10))
+        repo = make_run_repo(Path(self.tmp) / "cap", body)
+        old = std.MAX_EVENTS
+        std.MAX_EVENTS = 3
+        try:
+            code, out = run_digest(["--root", str(repo),
+                                    "--json", "--no-write"])
+        finally:
+            std.MAX_EVENTS = old
+        doc = json.loads(out)
+        self.assertEqual(code, 4)
+        self.assertIn("event_store_capped", signal_names(doc))
+        self.assertGreaterEqual(doc["coverage"]["eventsDropped"], 1)
 
     def test_14_disk_report_no_mutation(self):
         """--disk-report is read-only: identical dir listing before/after."""

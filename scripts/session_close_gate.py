@@ -70,18 +70,25 @@ def _load_leases(locks_dir: Path | None = None) -> list[dict]:
     leases = []
     if not locks_dir.is_dir():
         return leases
-    for lease_file in sorted(locks_dir.glob("*.lock/lease.json")):
+    for lock_dir in sorted(locks_dir.glob("*.lock")):
+        lease_file = lock_dir / "lease.json"
         try:
-            data = json.loads(lease_file.read_bytes() or b"{}")
-        except (OSError, ValueError):
-            data = {"topic": lease_file.parent.name, "_unreadable": True}
+            data = json.loads(lease_file.read_bytes())
+            if (not isinstance(data, dict) or not isinstance(data.get("targetPaths"), list)
+                    or not all(isinstance(p, str) for p in data["targetPaths"])):
+                raise ValueError("lease-targets-invalid")
+        except (OSError, ValueError) as exc:
+            data = {"topic": lease_file.parent.name, "_unreadable": True,
+                    "_reason": "lease-read-failed:" + type(exc).__name__}
         data["_file"] = lease_file
         data["_topic"] = str(data.get("topic") or lease_file.parent.name)
         try:
             exp = datetime.fromisoformat(str(data.get("expiresAtUtc", "")).replace("Z", "+00:00"))
             data["_expired"] = exp <= datetime.now(timezone.utc)
-        except ValueError:
+        except (ValueError, TypeError):
             data["_expired"] = False
+            data["_unreadable"] = True
+            data.setdefault("_reason", "lease-expiry-invalid")
         data["_targetPaths"] = [str(p).replace("\\", "/").casefold()
                               for p in (data.get("targetPaths") or [])]
         leases.append(data)
@@ -133,20 +140,35 @@ def _manifest_paths(manifest: Path) -> list[str]:
     text = manifest.read_bytes().decode("utf-8-sig", errors="replace")
     try:
         data = json.loads(text)
-        targets = data.get("targets", [])
-        return [str(t.get("path")).replace("\\", "/") for t in targets if isinstance(t, dict)]
+        if not isinstance(data, dict) or not isinstance(data.get("targets"), list):
+            raise ValueError("target-manifest-shape-invalid")
+        targets = data["targets"]
+        if any(not isinstance(t, dict) or not isinstance(t.get("path"), str)
+               or not t["path"].strip() for t in targets):
+            raise ValueError("target-path-invalid")
+        return [t["path"].replace("\\", "/") for t in targets]
     except ValueError:
+        # Broken JSON cannot be reinterpreted as a harmless non-hot filename.
+        if text.lstrip().startswith(("{", "[")):
+            raise ValueError("target-manifest-invalid-json") from None
         return [ln.strip().replace("\\", "/") for ln in text.splitlines() if ln.strip()]
 
 
 def check_start(targets_file: Path, task_id: str | None) -> tuple[str, int, dict]:
-    paths = _manifest_paths(targets_file)
+    try:
+        paths = _manifest_paths(targets_file)
+    except (OSError, ValueError) as exc:
+        reason = "target-manifest-unavailable:" + type(exc).__name__
+        return "HOLD:" + reason, 1, {"declaredHotPaths": [], "blockers": [reason]}
     hot = set(_load_hot_paths())
     leases = _load_leases()
     own_hash = _sha256_text(task_id) if task_id else ""
 
     declared_hot = sorted(p.casefold() for p in paths if p.casefold() in hot)
-    blockers = []
+    blockers = ["lease-evidence-unavailable:" + str(l.get("_topic"))
+                for l in leases if l.get("_unreadable")]
+    if not paths:
+        blockers.append("targets-missing")
     if declared_hot:
         hits = _overlapping(set(declared_hot), leases, own_hash)
         if hits:
@@ -257,7 +279,8 @@ def _acceptance_details(report: Path, required: list[str] | None = None) -> dict
         return {**empty, "blocked": ["acceptance-section-missing"]}
     verdicts, reasons = {}, {}
     rank = {"PASS": 0, "NOT_RUN": 1, "HOLD": 2, "PENDING": 3,
-            "NOT_REPRODUCED": 3, "BLOCKED": 3, "FAIL": 4, None: 4}
+            "NOT_REPRODUCED": 3, "BLOCKED": 3, "RUNNING": 3,
+            "PARTIAL": 3, "UNKNOWN": 3, "FAIL": 4, None: 4}
     for ln in lines[start:]:
         heading = re.match(r"^\s{0,3}(#{1,6})\s+", ln)
         if heading and len(heading.group(1)) <= level:
@@ -474,7 +497,7 @@ def close_gate(task_id: str, *, root: Path = ROOT, golden: list[str] | None = No
             gr = _run_golden(root, base, golden, sends_cap, model, runner=runner)
             payload = gr.get("payload") or {}
             results = payload.get("results") or []
-            mismatched = [r for r in results if r.get("modelMatched") is False]
+            mismatched = [r for r in results if r.get("modelMatched") is not True]
             failed = [r for r in results if r.get("verdict") not in ("PASS",)]
             missing = sorted(set(golden) - {r.get("id") for r in results})
             if not payload:
@@ -499,7 +522,11 @@ def close_gate(task_id: str, *, root: Path = ROOT, golden: list[str] | None = No
             checks["3_golden"]["goldenRc"] = gr.get("returncode")
 
     # ④ 다른 세션 lease 경로 무변경
-    if changed is None:
+    if any(lease.get("_unreadable") for lease in leases):
+        checks["4_foreign_lease"] = {"status": "FAIL", "reason": "lease-evidence-unavailable",
+            "unknownLeases": [{"topic": l.get("_topic"), "reason": l.get("_reason")}
+                              for l in leases if l.get("_unreadable")]}
+    elif changed is None:
         checks["4_foreign_lease"] = {"status": "FAIL", "reason": "git-diff-unavailable"}
     else:
         foreign_paths: dict[str, str] = {}
@@ -530,7 +557,8 @@ def close_gate(task_id: str, *, root: Path = ROOT, golden: list[str] | None = No
 
     # ⑤ journal close + lease end
     j_status = (journal or {}).get("status")
-    own = _own_lease(task_id, leases)
+    # Expiry is not evidence that the owner ended the lease.
+    own = next((l for l in leases if l.get("taskIdHash") == own_hash), None)
     ok5 = (journal is not None and j_status == "closed" and own is None)
     checks["5_journal_lease"] = {"status": "PASS" if ok5 else "FAIL",
                                  "journalStatus": j_status,

@@ -130,7 +130,9 @@ class HarmonyContractTest(unittest.TestCase):
 
     # ---------- S4: Markdown / 실행 파일의 서로 다른 lease 요건 ----------
     def test_s4_lease_requirements_differ_by_file_kind(self):
-        ledger = read(LEDGER)
+        self.assertIn("references/procedures-detail.md", read(LEDGER))
+        ledger = section(read(LEDGER.parent / "references" / "procedures-detail.md"),
+                         r"^## 2\.", r"^##\s")
         self.assertIn("Source/executable targets need the existing lease", ledger)
         self.assertIn(".agents/skills/**.md", ledger)
         intake = read(INTAKE)

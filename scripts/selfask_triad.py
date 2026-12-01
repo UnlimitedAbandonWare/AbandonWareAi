@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""selfask_triad.py — offline packet/judge for the Codex Self-Ask triad.
+"""selfask_triad.py — selective query construction and Codex Self-Ask.
 
 Contract DEMO1-DEVIN-CODEX-SELFASK-TRIAD-20261001 / skill
-`.agents/skills/demo1-codex-selfask-triad/SKILL.md`. No model calls: `packet`
+`.agents/skills/demo1-codex-selfask-triad/SKILL.md`. Offline `packet`
 builds the three delegation prompts (definer/aliaser/challenger) with a
 non-sensitive `deliveryMarker`; `judge` validates the three recorded answers
 and emits one AUTO/ASK_ONCE/HOLD verdict — the same enum and exit codes as
@@ -15,38 +15,47 @@ Subcommands:
 
   judge <definer.md> <aliaser.md> <challenger.md> [--root .] [--marker M]
         [--task ID] [--json]
-      Literal `NOT_RUN` or a missing file = branch NOT_RUN (execution budget
-      burned out — no retry, per Zero-100 rotation). Validation per branch:
+      Literal `NOT_RUN` skips a branch. An unreadable or malformed answer is
+      invalid. Validation per branch:
       `task_received=` echo, the four sections (finding / evidence /
       uncertainty / recommended next check), `stance:` SUPPORT|OPPOSE|UNSURE,
       `evidence_tier:` T1..T4, and every `file:line` citation must resolve
       under --root with the line in range. Verdict precedence mirrors the
       NEUTRAL JUDGE: HOLD > ASK_ONCE > AUTO.
 
-  rewrite --question "..." [--trigger T] [--paths "a,b"] [--json]
-      UAW analyze.selfAsk query rewrite (expand.selfAsk.count: 3), fully
-      offline/deterministic. FinalSigmoidGate-style strong-evidence bypass:
-      with no --trigger and at least one --paths entry that exists on disk,
-      returns bypass="strong_evidence", rewritten=false, verdict="AUTO" so a
-      vibe-coding step proceeds without an approval quiz. With an explicit
-      trigger (zero_hit | unexpected_red | ambiguous_goal | multi_hop |
-      force) — or no trigger and no existing path (auto=ambiguous_goal) —
-      emits three rewritten subqueries, one per axis (definer/aliaser/
-      challenger). Always exit 0 on success.
+  rewrite --question "..." [--mode OFF|AUTO|ON] [--trigger T] [--paths "a,b"]
+      Offline query construction. AUTO requires an explicit risk trigger
+      (zero_hit | unexpected_red | ambiguous_goal | multi_hop | force).
+      OFF always bypasses. ON defaults to force when no trigger is supplied.
+
+  run --question "..." [--mode OFF|AUTO|ON] [--trigger T] [--paths "a,b"]
+      [--root .] [--evidence relative/path.py:1 ...]
+      Eligible requests can send verified local source lines to up to three
+      isolated OAuth reviews. The local judge may return one corroborated
+      answer with citations. Supply only public or synthetic question text
+      and source lines.
 """
 from __future__ import annotations
 
 import argparse
 import datetime as dt
 import hashlib
+from itertools import islice
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import subprocess
 import sys
+import time
+from uuid import uuid4
 
 SCHEMA = "awx.selfask-triad.v1"
 BRANCHES = ("definer", "aliaser", "challenger")
+PERSPECTIVES = {
+    "definer": ("positive", "Find the strongest supported interpretation."),
+    "aliaser": ("negative", "Find evidence against that interpretation, including alternate owners and aliases."),
+    "challenger": ("counterexample", "Find a concrete counterexample and the smallest check that would falsify it."),
+}
 ROLES = {
     "definer": (
         "selfask_definer",
@@ -77,9 +86,12 @@ STANCE_RE = re.compile(r"(?im)^\s*stance\s*:\s*(SUPPORT|OPPOSE|UNSURE)\b")
 TIER_RE = re.compile(r"(?im)^\s*evidence_tier\s*:\s*(T[1-4])\b")
 DISAGREE_RE = re.compile(r"(?im)^\s*disagrees_with\s*:\s*(\w+)\s*$")
 CITE_RE = re.compile(
-    r"((?:[A-Za-z]:)?[\w.\-]+(?:[./\\][\w.\-]+)+\."
+    r"(?<![\w./\\:-])((?:[A-Za-z]:)?[/\\]?(?:[\w.\-]+[/\\])*[\w.\-]+\."
     r"(?:java|md|yml|yaml|toml|py|js|ts|cjs|mjs|properties|xml|gradle|kts|"
     r"txt|json|ps1|bat|html|css)):(\d+)")
+PRIVATE_PATHS = {".git", ".codex", ".aws", ".secrets", "secrets", "auth.json"}
+PRIVATE_EVIDENCE_PATHS = {"apikey.txt", "apikey.ps1", "credentials", "opnessl", "openssl"}
+PRIVATE_EVIDENCE_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".jks"}
 
 
 def utcnow() -> str:
@@ -173,38 +185,59 @@ def _sections(text: str) -> list[str]:
             for m in SECTION_RE.finditer(text)]
 
 
-def _citations(root: Path, text: str) -> tuple[list[dict], list[dict]]:
+def _source_line(root: Path, raw: str, line: int, *, outbound: bool = False) -> tuple[str, str]:
+    requested = Path(raw.replace("\\", "/"))
+    relative = requested.relative_to(root) if requested.is_absolute() else requested
+    if PureWindowsPath(raw).drive and not requested.is_absolute():
+        raise ValueError("citation-outside-root")
+    if ".." in relative.parts or _private_path(relative, outbound=outbound):
+        raise ValueError("citation-outside-scope")
+    fp = (root / relative).resolve(strict=True)
+    relative = fp.relative_to(root)
+    if _private_path(relative, outbound=outbound):
+        raise ValueError("citation-outside-scope")
+    if outbound and fp.stat().st_nlink != 1:
+        raise ValueError("citation-hardlink")
+    if not fp.is_file() or not 1 <= line <= 1_000_000:
+        raise ValueError("invalid-source-line")
+    with fp.open(encoding="utf-8") as source:
+        quote = next(islice(source, line - 1, line), None)
+    if quote is None:
+        raise ValueError("line-out-of-range")
+    return relative.as_posix(), quote.rstrip("\r\n")
+
+
+def _private_path(path: Path, *, outbound: bool = False) -> bool:
+    private = PRIVATE_PATHS | PRIVATE_EVIDENCE_PATHS if outbound else PRIVATE_PATHS
+    return any(part.lower() in private or part.lower().startswith(".env") for part in path.parts) or (
+        outbound and path.suffix.lower() in PRIVATE_EVIDENCE_SUFFIXES)
+
+
+def _citations(root: Path, text: str,
+               evidence_ranges: list[tuple[int, int]]) -> tuple[list[dict], list[dict]]:
     ok, bad = [], []
     for m in CITE_RE.finditer(text):
         raw, line = m.group(1), int(m.group(2))
-        rel = raw.replace("\\", "/")
-        if ":" in rel.split("/", 1)[0]:  # strip windows drive letter
-            rel = rel.split(":", 1)[1]
-        rel = rel.lstrip("/").lstrip(".")
-        fp = (root / rel)
-        entry = {"cite": f"{rel}:{line}", "ok": True}
         try:
-            if not fp.is_file():
-                entry["ok"] = False
-                entry["reason"] = "missing-file"
-            else:
-                n = sum(1 for _ in fp.open("r", encoding="utf-8",
-                                           errors="replace"))
-                if not 1 <= line <= n:
-                    entry["ok"] = False
-                    entry["reason"] = f"line-out-of-range(1..{n})"
-        except OSError as exc:
-            entry["ok"] = False
-            entry["reason"] = type(exc).__name__
-        (ok if entry["ok"] else bad).append(entry)
+            path, _ = _source_line(root, raw, line)
+        except (OSError, ValueError, RuntimeError) as exc:
+            bad.append({"cite": f"{raw}:{line}", "ok": False, "reason": type(exc).__name__})
+        else:
+            if not any(start <= m.start() < end for start, end in evidence_ranges):
+                continue
+            ok.append({"cite": f"{path}:{line}", "ok": True})
     return ok, bad
+
+
+def _branch(role: str, status: str = "OK") -> dict:
+    return {"role": role, "status": status, "stance": None, "tier": None,
+            "weight": 0, "missing": [], "citation_failures": [],
+            "citations": [], "disagrees_with": []}
 
 
 def _judge_branch(root: Path, role: str, arg: str,
                   want_marker: str | None) -> dict:
-    res = {"role": role, "status": "OK", "stance": None, "tier": None,
-           "weight": 0, "missing": [], "citation_failures": [],
-           "citations": [], "disagrees_with": []}
+    res = _branch(role)
     if arg.strip().upper() == NOT_RUN:
         res["status"] = NOT_RUN
         return res
@@ -212,11 +245,15 @@ def _judge_branch(root: Path, role: str, arg: str,
     if not fp.is_file():
         cand = root / arg
         fp = cand if cand.is_file() else fp
-    if not fp.is_file():
+    try:
+        resolved = fp.resolve(strict=True)
+        if _private_path(fp) or _private_path(resolved) or not resolved.is_file():
+            raise ValueError("answer-path-unavailable")
+        text = resolved.read_text(encoding="utf-8-sig", errors="replace")
+    except (OSError, ValueError, RuntimeError):
         res["status"] = "INVALID"
-        res["missing"].append(f"file-not-found:{arg}")
+        res["missing"].append("answer-file-unavailable")
         return res
-    text = fp.read_text(encoding="utf-8-sig", errors="replace")
     mark = MARKER_RE.search(text)
     if not mark:
         res["missing"].append("task_received marker")
@@ -240,10 +277,18 @@ def _judge_branch(root: Path, role: str, arg: str,
     else:
         res["tier"] = ti.group(1)
         res["weight"] = TIER_WEIGHT[res["tier"]]
-    ok_cites, bad_cites = _citations(root, text)
+    headings = list(SECTION_RE.finditer(text))
+    evidence_ranges = []
+    for index, heading in enumerate(headings):
+        if heading.group(1).lower() == "evidence":
+            end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
+            evidence_ranges.append((heading.end(), end))
+    ok_cites, bad_cites = _citations(root, text, evidence_ranges)
     res["citations"] = ok_cites
     res["citation_failures"] = bad_cites
     res["disagrees_with"] = [d.lower() for d in DISAGREE_RE.findall(text)]
+    if not ok_cites:
+        res["missing"].append("verified evidence citation")
     if res["missing"] or bad_cites:
         res["status"] = "INVALID"
     return res
@@ -316,6 +361,12 @@ def decide(branches: list[dict]) -> dict:
 # --- rewrite (UAW analyze.selfAsk, expand.selfAsk.count: 3) ------------------
 REWRITE_TRIGGERS = ("zero_hit", "unexpected_red", "ambiguous_goal",
                     "multi_hop", "force")
+MAX_EVIDENCE = 8  # Codex review adapter input contract.
+MAX_EVIDENCE_SCAN = 4 * MAX_EVIDENCE  # Bound local reads for unusable or aliased citations.
+RUN_BUDGET_SECONDS = 90
+ROLE_TIMEOUT_MS = 25_000
+ROLE_PROFILES = {"definer": "selfask-positive", "aliaser": "selfask-negative",
+                 "challenger": "selfask-counterexample"}
 
 REWRITE_FOCUS = {
     "zero_hit": {
@@ -400,31 +451,190 @@ def rewrite_subqueries(trigger: str, question: str,
             for role in BRANCHES]
 
 
-def cmd_rewrite(args) -> int:
+def rewrite_payload(args) -> dict:
     paths = [p.strip() for p in args.paths.split(",") if p.strip()]
-    existing = [p for p in paths if Path(p).is_file()]
-    trigger = args.trigger
+    existing = [p for p in paths if not _private_path(Path(p)) and Path(p).is_file()]
+    trigger = args.trigger if args.mode != "OFF" else None
     trigger_src = "explicit" if trigger else None
-    subqueries: list[dict] = []
     bypass = None
-    if trigger is None and existing:
-        bypass = "strong_evidence"
-    else:
-        if trigger is None:
-            trigger = "ambiguous_goal"
-            trigger_src = "auto"
-        subqueries = rewrite_subqueries(trigger, args.question, paths)
-    payload = {"schemaVersion": SCHEMA, "action": "rewrite",
-               "generatedAtUtc": utcnow(), "question": args.question,
-               "paths": paths, "existingPaths": existing,
-               "trigger": trigger, "triggerSource": trigger_src,
-               "bypass": bypass, "rewritten": bool(subqueries),
-               "verdict": "AUTO",
-               "selfAskCount": len(subqueries),
-               "subqueries": subqueries,
-               "note": ("strong_evidence bypass — proceed without quiz"
-                        if bypass else
-                        "feed subqueries to packet/spawn or inline triad")}
+    if args.mode == "OFF":
+        bypass = "mode_off"
+    elif trigger is None and args.mode == "ON":
+        trigger, trigger_src = "force", "mode_on"
+    elif trigger is None:
+        # Preserve the legacy reason for callers that pass an existing path.
+        bypass = "strong_evidence" if existing else "low_risk"
+    subqueries = rewrite_subqueries(trigger, args.question, paths) if trigger else []
+    return {"schemaVersion": SCHEMA, "action": "rewrite",
+            "generatedAtUtc": utcnow(), "question": args.question,
+            "query": args.question, "mode": args.mode,
+            "paths": paths, "existingPaths": existing,
+            "trigger": trigger, "triggerSource": trigger_src,
+            "bypass": bypass, "rewritten": bool(subqueries), "verdict": "AUTO",
+            "selfAskCount": len(subqueries), "subqueries": subqueries,
+            "note": ("use original query" if bypass else "offline role queries")}
+
+
+def cmd_rewrite(args) -> int:
+    print(json.dumps(rewrite_payload(args), ensure_ascii=False))
+    return 0
+
+
+def _outbound_citation(root: Path, anchor: str) -> tuple[str, int, str] | None:
+    match = CITE_RE.fullmatch(anchor)
+    if not match:
+        return None
+    try:
+        line = int(match[2])
+        path, quote = _source_line(root, match[1], line, outbound=True)
+    except (OSError, ValueError, RuntimeError):
+        return None
+    if not quote.strip() or len(quote.encode("utf-8")) > 2048:
+        return None
+    return path, line, quote
+
+
+def _source_evidence(root: Path, anchors: list[str]) -> list[dict]:
+    evidence = {}
+    for anchor in islice(dict.fromkeys(anchors), MAX_EVIDENCE_SCAN):
+        resolved = _outbound_citation(root, anchor)
+        if resolved is None:
+            continue
+        path, line, quote = resolved
+        cite = f"{path}:{line}"
+        if cite not in evidence:
+            evidence[cite] = {"evidenceId": f"line-{len(evidence) + 1}",
+                              "relativePath": path, "excerpt": quote, "cite": cite,
+                              "anchor": anchor, "line": line}
+            if len(evidence) == MAX_EVIDENCE:
+                break
+    return list(evidence.values())
+
+
+def _role_branch(role: str, result: dict, evidence: list[dict]) -> dict:
+    branch = _branch(role, NOT_RUN)
+    if result.get("ok") is not True or result.get("status") != "completed":
+        return branch
+    stance = {"supported": "SUPPORT", "needs_changes": "OPPOSE"}.get(result.get("verdict"))
+    findings = result.get("findings", [])
+    if not stance or not findings:
+        return branch
+    # Every finding must be backed by an input line that is still current.
+    by_id = {item["evidenceId"]: item["cite"] for item in evidence}
+    refs = [finding.get("evidenceIds", []) for finding in findings]
+    if any(not ids or any(eid not in by_id for eid in ids) for ids in refs):
+        return branch
+    cites = sorted({by_id[eid] for ids in refs for eid in ids})
+    branch.update(status="OK", stance=stance, tier="T2", weight=TIER_WEIGHT["T2"],
+                  citations=[{"cite": cite, "ok": True} for cite in cites])
+    return branch
+
+
+def _corroborated_answer(results: dict, evidence: list[dict]) -> dict | None:
+    citations = {item["evidenceId"]: item["cite"] for item in evidence}
+    support = {}
+    for role in BRANCHES:
+        for finding in results[role]["findings"]:
+            claim = finding.get("claim")
+            if not isinstance(claim, str) or not claim.strip():
+                continue
+            cited = tuple(sorted({citations[eid] for eid in finding["evidenceIds"]}))
+            support.setdefault((claim.strip(), cited), set()).add(role)
+    agreed = [candidate for candidate, roles in support.items() if len(roles) >= 2]
+    if len(agreed) != 1:
+        return None
+    claim, cited = agreed[0]
+    return {"text": claim, "citations": list(cited)}
+
+
+def run_roles(payload: dict, root: Path, anchors: list[str]) -> dict:
+    payload.update(action="run", dispatchCount=0, roles=[], judge=None,
+                   fallbackReason=None, selectedQuery=payload["question"], selectedAnswer=None)
+    if payload["bypass"]:
+        return payload
+
+    # Reuse the local adapter's owned, ephemeral, tool-free ChatGPT reviews.
+    from awx_codex_review_adapter import (
+        REVIEW_PROFILES, REVIEW_PROFILE_EFFORTS, SETTINGS, installed_adapter, owned_worker,
+    )
+
+    verified = _source_evidence(root, anchors)
+    deadline = time.monotonic() + RUN_BUDGET_SECONDS
+    request_id = uuid4().hex
+    queries = rewrite_subqueries(payload["trigger"], payload["question"], [])
+    adapter = None
+    stop_reason = None if verified else "no_verified_evidence"
+    results = {}
+    for subquery in queries:
+        role = subquery["axis"]
+        perspective, brief = PERSPECTIVES[role]
+        profile = ROLE_PROFILES[role]
+        model = REVIEW_PROFILES[profile]
+        effort = REVIEW_PROFILE_EFFORTS.get(profile, SETTINGS["model_reasoning_effort"])
+        receipt = {"role": role, "perspective": perspective, "status": NOT_RUN,
+                   "requestedModel": model, "requestedEffort": effort,
+                   "observedModel": None, "observedEffort": None, "attemptCount": 0}
+        payload["roles"].append(receipt)
+        if stop_reason:
+            receipt["reason"] = stop_reason
+            continue
+        if adapter is None:
+            try:
+                adapter = installed_adapter()
+            except (OSError, ImportError):
+                stop_reason = receipt["reason"] = "adapter_unavailable"
+                continue
+        review = {"mode": "review", "requestId": f"{request_id}-{role}",
+                  "reviewProfile": profile, "timeoutMs": ROLE_TIMEOUT_MS,
+                  "reviewReason": brief,
+                  "changeSummary": subquery["query"],
+                  "evidence": [{key: row[key] for key in ("evidenceId", "relativePath", "excerpt")}
+                               for row in verified]}
+        with owned_worker(adapter.status_factory, deadline):
+            result = adapter.run(review)
+        results[role] = result
+        attempts = result.get("attemptCount", 0)
+        payload["dispatchCount"] += attempts
+        observed_model = result.get("model")
+        receipt.update(attemptCount=attempts, observedModel=observed_model,
+                       observedEffort=effort if observed_model == model else None)
+        # Retain the original IDs and stop sending evidence that this run has invalidated.
+        verified = [
+            row for row in verified if _outbound_citation(root, row["anchor"])
+            == (row["relativePath"], row["line"], row["excerpt"])
+        ]
+        if result.get("ok") is not True:
+            # The adapter does not expose all terminal HTTP codes. Stop the
+            # whole fan-out on transport/auth failure, without a retry/fallback.
+            stop_reason = receipt["reason"] = result["reason"]
+        elif not verified:
+            stop_reason = "source_evidence_invalidated"
+
+    branches = []
+    for receipt in payload["roles"]:
+        role = receipt["role"]
+        branch = _role_branch(role, results.get(role, {}), verified)
+        receipt["status"] = branch["status"]
+        if branch["status"] == NOT_RUN:
+            receipt.setdefault("reason", "no_verified_findings")
+        branches.append(branch)
+    payload["roles"].append({"role": "neutral", "perspective": "neutral",
+                             "status": "LOCAL", "attemptCount": 0})
+    verified_branches = [branch for branch in branches if branch["status"] == "OK"]
+    judgment = decide(branches)
+    payload["judge"] = {"verifiedBranches": verified_branches, **judgment}
+    if judgment["verdict"] == "AUTO" and all(
+            branch["status"] == "OK" and branch["stance"] == "SUPPORT" for branch in branches):
+        payload["selectedAnswer"] = _corroborated_answer(results, verified)
+    if payload["selectedAnswer"] is None:
+        payload["verdict"] = "HOLD"
+        payload["fallbackReason"] = stop_reason or (
+            "no_corroborated_answer" if verified_branches else "no_verified_findings")
+    return payload
+
+
+def cmd_run(args) -> int:
+    payload = run_roles(rewrite_payload(args), Path(args.root).resolve(), args.evidence)
     print(json.dumps(payload, ensure_ascii=False))
     return 0
 
@@ -482,14 +692,19 @@ def main(argv=None) -> int:
     jd.add_argument("--task")
     jd.add_argument("--slug")
     jd.set_defaults(fn=cmd_judge)
-    rw = sub.add_parser(
-        "rewrite", help="UAW 3-axis query rewrite + strong-evidence bypass")
-    rw.add_argument("--question", required=True)
-    rw.add_argument("--trigger", choices=REWRITE_TRIGGERS)
-    rw.add_argument("--paths", default="")
-    rw.add_argument("--json", action="store_true",
-                    help="accepted for CLI symmetry; output is always JSON")
-    rw.set_defaults(fn=cmd_rewrite)
+    for name, command, help_text in (
+            ("rewrite", cmd_rewrite, "construct role queries offline"),
+            ("run", cmd_run, "run bounded OAuth roles on verified source lines")):
+        parser = sub.add_parser(name, help=help_text)
+        parser.add_argument("--question", required=True)
+        parser.add_argument("--mode", type=str.upper, choices=("OFF", "AUTO", "ON"), default="AUTO")
+        parser.add_argument("--trigger", choices=REWRITE_TRIGGERS)
+        parser.add_argument("--paths", default="")
+        parser.add_argument("--json", action="store_true", help="output is always JSON")
+        parser.set_defaults(fn=command)
+        if name == "run":
+            parser.add_argument("--root", default=".")
+            parser.add_argument("--evidence", action="append", default=[], metavar="PATH:LINE")
     args = ap.parse_args(argv)
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")

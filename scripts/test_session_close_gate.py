@@ -247,6 +247,23 @@ class AcceptanceTest(GateFixture):
         self.assertEqual(self.parse("## Acceptance\n| A1 | previous FAIL repaired | PASS |"), (["A1"], []))
         self.assertEqual(self.parse("## Acceptance\n| A1 | condition | NOT_RUN | server unavailable |"), (["A1"], []))
 
+    def test_worker_lifecycle_status_cannot_be_replaced_by_pass_evidence(self):
+        from brief_round_gate import parse_verdicts
+
+        for status in ("RUNNING", "PARTIAL", "UNKNOWN"):
+            with self.subTest(status=status):
+                body = f"## Acceptance\n| A1 | {status} | PASS |\n"
+                self.assertEqual(self.parse(body, ["A1"]), (["A1"], [f"A1({status})"]))
+                self.assertEqual(parse_verdicts(body, ["A1"])["A1"]["status"], status)
+
+    def test_duplicate_worker_lifecycle_status_survives_pass_in_either_order(self):
+        for status in ("RUNNING", "PARTIAL", "UNKNOWN"):
+            rows = (f"| A1 | {status} |", "| A1 | PASS |")
+            for ordered in (rows, rows[::-1]):
+                with self.subTest(status=status, rows=ordered):
+                    body = "## Acceptance\n" + "\n".join(ordered)
+                    self.assertEqual(self.parse(body, ["A1"]), (["A1"], [f"A1({status})"]))
+
     def test_unbounded_lines_and_heading_boundary(self):
         body = "A1 FAIL outside\n## Acceptance\n- A1 PASS\n" + "context\n" * 70
         body += "### Details\n| A2 | PASS |\n## Other\n- A3 FAIL\n"

@@ -18,9 +18,12 @@ Interpreter: $env:AWX_PYTHON if set, else PATH python; stdlib only.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import io
 import json
 import os
+import stat
 import re
 import sys
 import time
@@ -77,6 +80,14 @@ FAIL_TAG_RE = re.compile(r"\b(FAIL|FAILED|ERROR|TIMEOUT)\b")
 
 LEVELS = ("TRACE", "DEBUG", "INFO", "WARN", "ERROR")
 LEVEL_RANK = {n: i for i, n in enumerate(LEVELS)}
+
+# Memory bounds for large logs: a console stack block keeps only its first
+# BLOCK_STORE_MAX lines in memory; overflow lines are still scanned
+# incrementally for Caused-by/frames/exceptions/noise, so rootCause and
+# topFrame stay exact. ctx.events is capped at MAX_EVENTS (excess events are
+# still counted and still feed the error/warn verdict via dropped_* flags).
+BLOCK_STORE_MAX = 400
+MAX_EVENTS = 200_000
 
 
 # ---------------------------------------------------------------- time utils
@@ -135,20 +146,34 @@ def parse_since(value, default):
 
 
 # ---------------------------------------------------------------- io helpers
-def read_tail(path, max_bytes):
-    """Shared-read tail of a file; returns (text, truncated, total_bytes)."""
+def iter_tail_lines(path, max_bytes):
+    """Streaming tail reader: (line_iter, truncated, total_bytes).
+
+    line_iter lazily decodes the last max_bytes of the file in buffered
+    chunks (TextIOWrapper) and yields the same lines that a full
+    tail-read .splitlines() would produce, without holding the whole
+    tail or the line list in memory. The generator owns the file handle:
+    exhaust it or close() it (contextlib.closing) to release the handle.
+    """
     p = Path(path)
     size = p.stat().st_size
     truncated = size > max_bytes
-    with open(p, "rb") as fh:                       # shared read; never locked
-        if truncated:
-            fh.seek(-max_bytes, os.SEEK_END)
-        raw = fh.read()
-    text = raw.decode("utf-8", errors="replace")
-    if truncated:
-        nl = text.find("\n")
-        text = text[nl + 1:] if nl >= 0 else ""     # drop partial first line
-    return text, truncated, size
+
+    def _gen():
+        with open(p, "rb") as raw:
+            if truncated:
+                raw.seek(-max_bytes, os.SEEK_END)
+            fh = io.TextIOWrapper(raw, encoding="utf-8", errors="replace",
+                                  newline="\n")
+            if truncated:
+                first = fh.readline()              # drop partial first line
+                if "\n" not in first:
+                    return                          # no full line in window
+            for raw_line in fh:
+                for piece in raw_line.splitlines():
+                    yield piece
+
+    return _gen(), truncated, size
 
 
 def rel_path(path, root):
@@ -206,6 +231,11 @@ class Ctx:
         self.dbg_json_dup = 0
         self.request_ids_parsed = 0
         self.request_ids_total = 0
+        self.stack_lines_dropped = 0
+        self.events_dropped = 0
+        self.dropped_err = False
+        self.dropped_warn = False
+        self.cap_signaled = False
         self.deadline = time.monotonic() + args.max_seconds
         self.stopped_early = False
         self.file_ts = None
@@ -223,11 +253,29 @@ class Ctx:
     def emit(self, ev):
         ent = dict(ev)
         ent.setdefault("noise", None)
-        if ent.get("sample"):
-            red = redact(ent["sample"])
-            ent["sample"] = red[:300] if red else None
-        elif ent.get("sample") is not None:
-            ent["sample"] = None
+        # exit events stay stored (correlate_exits needs them); everything
+        # else past the cap is counted but not kept, and its level still
+        # feeds the verdict through dropped_err / dropped_warn.
+        if len(self.events) < MAX_EVENTS or ent["kind"] == "exit":
+            if ent.get("sample"):
+                red = redact(ent["sample"])
+                ent["sample"] = red[:300] if red else None
+            elif ent.get("sample") is not None:
+                ent["sample"] = None
+            self.events.append(ent)
+        else:
+            self.events_dropped += 1
+            if not ent["noise"]:
+                if ent["level"] == "ERROR" or \
+                        ent["kind"] in ("exception", "stage_fail"):
+                    self.dropped_err = True
+                elif ent["level"] == "WARN" or \
+                        ent["kind"] in ("warn", "lease_fail"):
+                    self.dropped_warn = True
+            if not self.cap_signaled:
+                self.cap_signaled = True
+                self.signal("event_store_capped", limit=MAX_EVENTS,
+                            detail="events counted but not stored beyond cap")
         self.counts["bySource"][ent["source"]] = \
             self.counts["bySource"].get(ent["source"], 0) + 1
         self.counts["byKind"][ent["kind"]] = \
@@ -235,7 +283,6 @@ class Ctx:
         if ent["noise"]:
             self.counts["noise"][ent["noise"]] = \
                 self.counts["noise"].get(ent["noise"], 0) + 1
-        self.events.append(ent)
 
     def signal(self, name, **kw):
         sig = {"signal": name}
@@ -273,7 +320,7 @@ def classify_noise(rules, source, text):
 
 
 # ------------------------------------------------------------------ parsers
-def _block_event(ctx, src, m, block, line_no, noise_rules):
+def _block_event(ctx, src, m, block, line_no, noise_rules, aux=None):
     level = m.group(2)
     sid = trace = None
     parts = [t for t in m.group(3).split(" ") if t != ""]
@@ -284,31 +331,69 @@ def _block_event(ctx, src, m, block, line_no, noise_rules):
             trace = parts[0]
         else:
             sid = parts[0]
+    aux = aux or {}
     body = "\n".join([m.group(5)] + block)
     caused = CAUSED_RE.findall(body)
-    exc_class = caused[0] if caused else None
+    exc_class = caused[0] if caused else aux.get("firstCaused")
     if exc_class is None:
         exm = EXC_RE.search(body)
-        exc_class = exm.group(1) if exm else None
-    frames = APP_FRAME_RE.findall(body) or ANY_FRAME_RE.findall(body)
-    top_frame = frames[0] if frames else None
-    has_stack = bool(block) or bool(EXC_RE.search(body))
+        exc_class = exm.group(1) if exm else aux.get("excClass")
+    frames = APP_FRAME_RE.findall(body)
+    top_frame = frames[0] if frames else aux.get("appFrame")
+    if top_frame is None:
+        frames = ANY_FRAME_RE.findall(body)
+        top_frame = frames[0] if frames else aux.get("anyFrame")
+    has_stack = bool(block) or bool(aux.get("dropped")) or \
+        bool(EXC_RE.search(body)) or bool(aux.get("sawExc"))
     if level == "ERROR":
         kind = "exception" if has_stack else "error"
     elif has_stack:
         kind = "exception"
     else:
         kind = "warn" if level == "WARN" else "info"
-    return {"ts": iso_kst(parse_ts_logback(m.group(1))), "source": src,
-            "level": level, "kind": kind,
-            "fingerprint": fingerprint(exc_class, top_frame, body),
-            "logger": m.group(4), "exceptionClass": exc_class,
-            "rootCause": caused[-1] if caused else None,
-            "topFrame": top_frame, "sid": sid, "traceId": trace,
-            "requestId": None,
-            "noise": classify_noise(noise_rules, src, body),
-            "sample": "\n".join([m.group(5)] + block[:3])[:300],
-            "at": f"{ctx.cur_path}:{line_no}", "tzAssumed": None}
+    ev = {"ts": iso_kst(parse_ts_logback(m.group(1))), "source": src,
+          "level": level, "kind": kind,
+          "fingerprint": fingerprint(exc_class, top_frame, body),
+          "logger": m.group(4), "exceptionClass": exc_class,
+          "rootCause": aux.get("lastCaused") or (caused[-1] if caused else None),
+          "topFrame": top_frame, "sid": sid, "traceId": trace,
+          "requestId": None,
+          "noise": classify_noise(noise_rules, src, body) or aux.get("noise"),
+          "sample": "\n".join([m.group(5)] + block[:3])[:300],
+          "at": f"{ctx.cur_path}:{line_no}", "tzAssumed": None}
+    if aux.get("dropped"):
+        ev["stackDropped"] = aux["dropped"]
+    return ev
+
+
+def _scan_stack_overflow(ctx, aux, line, src, noise_rules):
+    """Fold one non-stored stack line into aux (first/last Caused-by, first
+    app/any frame, exception marker, noise via a 2-line rolling window)."""
+    aux["dropped"] += 1
+    ctx.stack_lines_dropped += 1
+    for cm in CAUSED_RE.finditer(line):
+        if aux["firstCaused"] is None:
+            aux["firstCaused"] = cm.group(1)
+        aux["lastCaused"] = cm.group(1)
+    if aux["appFrame"] is None:
+        fm = APP_FRAME_RE.search(line)
+        if fm:
+            aux["appFrame"] = fm.group(1)
+    if aux["anyFrame"] is None:
+        fm = ANY_FRAME_RE.search(line)
+        if fm:
+            aux["anyFrame"] = fm.group(1)
+    if not aux["sawExc"]:
+        exm = EXC_RE.search(line)
+        if exm:
+            aux["sawExc"] = True
+            if aux["excClass"] is None:
+                aux["excClass"] = exm.group(1)
+    if aux["noise"] is None:
+        hit = classify_noise(noise_rules, src, aux["prev"] + "\n" + line)
+        if hit:
+            aux["noise"] = hit
+    aux["prev"] = line
 
 
 def parse_console(ctx, path, src, noise_rules):
@@ -317,44 +402,57 @@ def parse_console(ctx, path, src, noise_rules):
         return
     ctx.cur_path = ent["path"]
     try:
-        text, truncated, _size = read_tail(path, ctx.args.max_bytes)
+        lines, truncated, _size = iter_tail_lines(path, ctx.args.max_bytes)
     except OSError as exc:
         ent["parseErrors"] += 1
         ctx.signal("source_unreadable", source=src, detail=str(exc)[:120])
         return
     ent["truncated"] = truncated
     ctx.file_ts = ent["mtime"]
-    cur_m, block, block_no = None, [], 0
+    cur_m, block, block_no, aux = None, [], 0, None
 
     def flush():
-        nonlocal cur_m, block, block_no
+        nonlocal cur_m, block, block_no, aux
         if cur_m is None:
             return
-        ev = _block_event(ctx, src, cur_m, block, block_no, noise_rules)
+        ev = _block_event(ctx, src, cur_m, block, block_no, noise_rules, aux)
         ctx.level(cur_m.group(2))
         if ev["kind"] != "info" or ev["level"] in ("WARN", "ERROR"):
             ctx.emit(ev)
-        cur_m, block = None, []
+        cur_m, block, aux = None, [], None
 
-    for i, line in enumerate(text.splitlines(), 1):
-        if ctx.over_budget():
-            ent["truncated"] = True
-            break
-        ent["linesRead"] += 1
-        if line.startswith('{"ts"'):
-            ctx.dbg_json_dup += 1
-            continue
-        m = LOGBACK_RE.match(line)
-        if m:
-            flush()
-            cur_m, block, block_no = m, [], i
-            continue
-        if GRADLE_RE.match(line):
-            flush()
-            emit_gradle_line(ctx, line, ent["path"], i)
-            continue
-        if cur_m is not None and STACK_LINE_RE.match(line):
-            block.append(line)
+    def aux_state():
+        nonlocal aux
+        if aux is None:
+            aux = {"dropped": 0, "firstCaused": None, "lastCaused": None,
+                   "appFrame": None, "anyFrame": None, "sawExc": False,
+                   "excClass": None, "noise": None, "prev": ""}
+        return aux
+
+    with contextlib.closing(lines):
+        for i, line in enumerate(lines, 1):
+            if ctx.over_budget():
+                ent["truncated"] = True
+                break
+            ent["linesRead"] += 1
+            if line.startswith('{"ts"'):
+                ctx.dbg_json_dup += 1
+                continue
+            m = LOGBACK_RE.match(line)
+            if m:
+                flush()
+                cur_m, block, block_no, aux = m, [], i, None
+                continue
+            if GRADLE_RE.match(line):
+                flush()
+                emit_gradle_line(ctx, line, ent["path"], i)
+                continue
+            if cur_m is not None and STACK_LINE_RE.match(line):
+                if len(block) < BLOCK_STORE_MAX:
+                    block.append(line)
+                else:
+                    _scan_stack_overflow(ctx, aux_state(), line, src,
+                                         noise_rules)
     flush()
 
 
@@ -382,16 +480,17 @@ def parse_err_log(ctx, path, noise_rules):
     if not ent["exists"]:
         return
     try:
-        text, truncated, _ = read_tail(path, ctx.args.max_bytes)
+        lines, truncated, _ = iter_tail_lines(path, ctx.args.max_bytes)
     except OSError:
         ent["parseErrors"] += 1
         return
     ent["truncated"] = truncated
     ctx.file_ts = ent["mtime"]
-    for i, line in enumerate(text.splitlines(), 1):
-        ent["linesRead"] += 1
-        if GRADLE_RE.match(line) or EXIT_RE.search(line):
-            emit_gradle_line(ctx, line, ent["path"], i)
+    with contextlib.closing(lines):
+        for i, line in enumerate(lines, 1):
+            ent["linesRead"] += 1
+            if GRADLE_RE.match(line) or EXIT_RE.search(line):
+                emit_gradle_line(ctx, line, ent["path"], i)
 
 
 def parse_jsonl_file(ctx, path, src, noise_rules, row_fn, levels=("WARN", "ERROR")):
@@ -399,26 +498,27 @@ def parse_jsonl_file(ctx, path, src, noise_rules, row_fn, levels=("WARN", "ERROR
     if not ent["exists"]:
         return
     try:
-        text, truncated, _ = read_tail(path, ctx.args.max_bytes)
+        lines, truncated, _ = iter_tail_lines(path, ctx.args.max_bytes)
     except OSError:
         ent["parseErrors"] += 1
         return
     ent["truncated"] = truncated
-    lines = text.splitlines()
-    ent["linesRead"] = len(lines)
-    for i, line in enumerate(lines, 1):
-        if ctx.over_budget():
-            ent["truncated"] = True
-            break
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError:
-            ent["parseErrors"] += 1
-            continue
-        row_fn(row, i, ent)
+    i = 0
+    with contextlib.closing(lines):
+        for i, line in enumerate(lines, 1):
+            if ctx.over_budget():
+                ent["truncated"] = True
+                break
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                ent["parseErrors"] += 1
+                continue
+            row_fn(row, i, ent)
+    ent["linesRead"] = i
 
 
 def parse_debug_events(ctx, root, noise_rules):
@@ -507,28 +607,29 @@ def parse_dev_reload(ctx, root):
     if not ent["exists"]:
         return
     try:
-        text, truncated, _ = read_tail(log, ctx.args.max_bytes)
+        lines, truncated, _ = iter_tail_lines(log, ctx.args.max_bytes)
     except OSError:
         ent["parseErrors"] += 1
         return
     ent["truncated"] = truncated
-    for i, line in enumerate(text.splitlines(), 1):
-        ent["linesRead"] += 1
-        m = DEVRELOAD_RE.match(line)
-        if not m:
-            continue
-        dt = parse_ts_naive_kst(m.group(1))
-        rest = m.group(2)
-        if "Spring restart" in rest:
-            kind = "restart"
-            ctx.emit({"ts": iso_kst(dt), "source": "dev_reload",
-                      "level": "INFO", "kind": kind,
-                      "fingerprint": fingerprint(None, None, "spring restart"),
-                      "logger": "dev-reload", "exceptionClass": None,
-                      "rootCause": None, "topFrame": None, "sid": None,
-                      "traceId": None, "requestId": None, "noise": None,
-                      "sample": rest[:300], "at": f"{ent['path']}:{i}",
-                      "tzAssumed": "KST"})
+    with contextlib.closing(lines):
+        for i, line in enumerate(lines, 1):
+            ent["linesRead"] += 1
+            m = DEVRELOAD_RE.match(line)
+            if not m:
+                continue
+            dt = parse_ts_naive_kst(m.group(1))
+            rest = m.group(2)
+            if "Spring restart" in rest:
+                kind = "restart"
+                ctx.emit({"ts": iso_kst(dt), "source": "dev_reload",
+                          "level": "INFO", "kind": kind,
+                          "fingerprint": fingerprint(None, None, "spring restart"),
+                          "logger": "dev-reload", "exceptionClass": None,
+                          "rootCause": None, "topFrame": None, "sid": None,
+                          "traceId": None, "requestId": None, "noise": None,
+                          "sample": rest[:300], "at": f"{ent['path']}:{i}",
+                          "tzAssumed": "KST"})
 
 
 def parse_launcher(ctx, path, run_id, stops, restarts, tag="launcher"):
@@ -536,51 +637,54 @@ def parse_launcher(ctx, path, run_id, stops, restarts, tag="launcher"):
     if not ent["exists"]:
         return
     try:
-        text, truncated, _ = read_tail(path, ctx.args.max_bytes)
+        lines, truncated, _ = iter_tail_lines(path, ctx.args.max_bytes)
     except OSError:
         ent["parseErrors"] += 1
         return
     ent["truncated"] = truncated
-    lines = text.splitlines()
-    ent["linesRead"] = len(lines)
-    for i, line in enumerate(lines, 1):
-        m = LAUNCHER_RE.match(line)
-        if not m:
-            continue
-        dt = parse_ts_naive_kst(m.group(1))
-        stage, tagv, rest = m.group(2), m.group(3), m.group(4)
-        sm = STOP_REST_RE.match(rest) if tagv == "STOP" else None
-        if sm:
-            stops.append({"pid": int(sm.group(1)), "ts": dt,
-                          "run": run_id, "line": i, "how": sm.group(4)})
-            ctx.emit({"ts": iso_kst(dt), "source": "launcher", "level": "INFO",
-                      "kind": "stop",
-                      "fingerprint": fingerprint(None, None, f"stop {sm.group(2)}"),
-                      "logger": stage, "exceptionClass": None, "rootCause": None,
-                      "topFrame": None, "sid": None, "traceId": None,
-                      "requestId": None, "noise": None, "sample": line[:300],
-                      "at": f"{ent['path']}:{i}", "tzAssumed": "KST"})
-            ctx.signal("spring_stop", pid=int(sm.group(1)), ts=iso_kst(dt),
-                       how=sm.group(4) or None, run=run_id)
-        elif tagv == "RESTART":
-            restarts.append({"ts": dt, "run": run_id})
-            ctx.emit({"ts": iso_kst(dt), "source": "launcher", "level": "INFO",
-                      "kind": "restart",
-                      "fingerprint": fingerprint(None, None, "launcher restart"),
-                      "logger": stage, "exceptionClass": None, "rootCause": None,
-                      "topFrame": None, "sid": None, "traceId": None,
-                      "requestId": None, "noise": None, "sample": line[:300],
-                      "at": f"{ent['path']}:{i}", "tzAssumed": "KST"})
-            ctx.signal("spring_restart", ts=iso_kst(dt), run=run_id)
-        elif FAIL_TAG_RE.search(tagv) or FAIL_TAG_RE.search(rest or ""):
-            ctx.emit({"ts": iso_kst(dt), "source": "launcher", "level": "ERROR",
-                      "kind": "stage_fail",
-                      "fingerprint": fingerprint(None, None, rest[:120]),
-                      "logger": stage, "exceptionClass": None, "rootCause": None,
-                      "topFrame": None, "sid": None, "traceId": None,
-                      "requestId": None, "noise": None, "sample": line[:300],
-                      "at": f"{ent['path']}:{i}", "tzAssumed": "KST"})
-    ent["_last_line"] = lines[-1] if lines else ""
+    i = 0
+    last = ""
+    with contextlib.closing(lines):
+        for i, line in enumerate(lines, 1):
+            last = line
+            m = LAUNCHER_RE.match(line)
+            if not m:
+                continue
+            dt = parse_ts_naive_kst(m.group(1))
+            stage, tagv, rest = m.group(2), m.group(3), m.group(4)
+            sm = STOP_REST_RE.match(rest) if tagv == "STOP" else None
+            if sm:
+                stops.append({"pid": int(sm.group(1)), "ts": dt,
+                              "run": run_id, "line": i, "how": sm.group(4)})
+                ctx.emit({"ts": iso_kst(dt), "source": "launcher", "level": "INFO",
+                          "kind": "stop",
+                          "fingerprint": fingerprint(None, None, f"stop {sm.group(2)}"),
+                          "logger": stage, "exceptionClass": None, "rootCause": None,
+                          "topFrame": None, "sid": None, "traceId": None,
+                          "requestId": None, "noise": None, "sample": line[:300],
+                          "at": f"{ent['path']}:{i}", "tzAssumed": "KST"})
+                ctx.signal("spring_stop", pid=int(sm.group(1)), ts=iso_kst(dt),
+                           how=sm.group(4) or None, run=run_id)
+            elif tagv == "RESTART":
+                restarts.append({"ts": dt, "run": run_id})
+                ctx.emit({"ts": iso_kst(dt), "source": "launcher", "level": "INFO",
+                          "kind": "restart",
+                          "fingerprint": fingerprint(None, None, "launcher restart"),
+                          "logger": stage, "exceptionClass": None, "rootCause": None,
+                          "topFrame": None, "sid": None, "traceId": None,
+                          "requestId": None, "noise": None, "sample": line[:300],
+                          "at": f"{ent['path']}:{i}", "tzAssumed": "KST"})
+                ctx.signal("spring_restart", ts=iso_kst(dt), run=run_id)
+            elif FAIL_TAG_RE.search(tagv) or FAIL_TAG_RE.search(rest or ""):
+                ctx.emit({"ts": iso_kst(dt), "source": "launcher", "level": "ERROR",
+                          "kind": "stage_fail",
+                          "fingerprint": fingerprint(None, None, rest[:120]),
+                          "logger": stage, "exceptionClass": None, "rootCause": None,
+                          "topFrame": None, "sid": None, "traceId": None,
+                          "requestId": None, "noise": None, "sample": line[:300],
+                          "at": f"{ent['path']}:{i}", "tzAssumed": "KST"})
+    ent["linesRead"] = i
+    ent["_last_line"] = last
 
 
 def parse_port_lease(ctx, root, noise_rules):
@@ -609,6 +713,21 @@ def parse_port_lease(ctx, root, noise_rules):
 
 
 # -------------------------------------------------------------- run/select
+def scan_jvm_crash_files(ctx, root):
+    since = ctx.since.timestamp()
+    until = time.time()
+    for path in Path(root).glob("hs_err_pid*.log"):
+        if ctx.over_budget():
+            return
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode) and since <= info.st_mtime <= until:
+            ctx.signal("jvm_crash_file", detail="hs_err_pid*.log within analysis window")
+            return
+
+
 def list_run_dirs(root):
     base = Path(root) / "var" / "rag-launcher"
     try:
@@ -948,8 +1067,7 @@ def main(argv=None):
         parse_failure_pattern(ctx, root, noise_rules, ctx.since)
         parse_dev_reload(ctx, root)
         parse_port_lease(ctx, root, noise_rules)
-        if list(Path(root).glob("hs_err_pid*.log")):
-            ctx.signal("jvm_crash_file", detail="hs_err_pid*.log present in root")
+        scan_jvm_crash_files(ctx, root)
         correlate_exits(ctx)
         digest = assemble(ctx, args, root, t0)
         if args.disk_report:
@@ -989,13 +1107,15 @@ def assemble(ctx, args, root, t0):
     top = aggregate([e for e in events if not e["noise"]])
     if args.include_noise:
         top = aggregate(events)
-    has_error = any(e["level"] == "ERROR" or
-                    (e["kind"] == "exception" and not e["noise"]) or
-                    (e["kind"] == "exit" and e.get("reason") == "unexpected_exit") or
-                    e["kind"] == "stage_fail"
-                    for e in events if not e["noise"])
-    has_warn = any(e["level"] == "WARN" or e["kind"] in ("warn", "lease_fail")
-                   for e in events if not e["noise"])
+    has_error = ctx.dropped_err or any(
+        e["level"] == "ERROR" or
+        (e["kind"] == "exception" and not e["noise"]) or
+        (e["kind"] == "exit" and e.get("reason") == "unexpected_exit") or
+        e["kind"] == "stage_fail"
+        for e in events if not e["noise"])
+    has_warn = ctx.dropped_warn or any(
+        e["level"] == "WARN" or e["kind"] in ("warn", "lease_fail")
+        for e in events if not e["noise"])
     if any(s["signal"] == "jvm_crash_file" for s in ctx.signals):
         has_error = True
     if not events and not ctx.signals:
@@ -1019,7 +1139,9 @@ def assemble(ctx, args, root, t0):
     coverage = {"requestIdInConsole": False,
                 "requestIdInDebugEvents":
                     f"{ctx.request_ids_parsed}/{ctx.request_ids_total}",
-                "consoleDebugJsonDupes": ctx.dbg_json_dup}
+                "consoleDebugJsonDupes": ctx.dbg_json_dup,
+                "consoleStackLinesDropped": ctx.stack_lines_dropped,
+                "eventsDropped": ctx.events_dropped}
     if ctx.args.request and not coverage["requestIdInConsole"]:
         coverage["note"] = ("console has no requestId MDC slot "
                             "(logback-spring.xml:7); see FOR_CODEX F-1")

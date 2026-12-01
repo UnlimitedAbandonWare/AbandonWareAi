@@ -286,12 +286,14 @@ def self_test():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_address[1]}"
     try:
-        ns = argparse.Namespace(purpose=DEFAULT_PURPOSE, model=None, no_send=False,
-                                deadline_ms=DEFAULT_DEADLINE_MS, usage_log=None,
-                                agent="self-test", run=None)
-        ok_run = run(base, ns)
-        Stub.held = True
-        held_run = run(base, ns)
+        with tempfile.TemporaryDirectory(prefix="fast-lane-self-test-") as scratch:
+            ns = argparse.Namespace(purpose=DEFAULT_PURPOSE, model=None, no_send=False,
+                                    deadline_ms=DEFAULT_DEADLINE_MS,
+                                    usage_log=Path(scratch) / "usage.jsonl",
+                                    agent="self-test", run=None)
+            ok_run = run(base, ns)
+            Stub.held = True
+            held_run = run(base, ns)
         checks = {
             "ok_run_pass": ok_run["verdict"] == "PASS",
             "held_run_fail": held_run["verdict"] == "FAIL",
