@@ -1,0 +1,317 @@
+{
+  "tool": "proctree",
+  "impl": "impl-4",
+  "passed": 5,
+  "total": 5,
+  "elapsed_ms": 938,
+  "peak_mb": 13.367,
+  "cases": [
+    {
+      "tool": "proctree",
+      "impl": "impl-4",
+      "case": "crash",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 208,
+      "peak_mb": 13.367,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "proctree",
+        "impl": "impl-4",
+        "case": "crash",
+        "ok": true,
+        "error_class": "crash",
+        "message": "2 detected issue(s); 1 finding(s)",
+        "pid": null,
+        "port": null,
+        "uid": null,
+        "findings": [
+          {
+            "pid": 100,
+            "ppid": 4,
+            "name": "good.exe",
+            "priority": 8,
+            "thread_count": 3,
+            "uid": "S-1-5-21-100",
+            "residual_count": 0,
+            "in_cycle": false,
+            "alive": true
+          }
+        ],
+        "errors": [
+          {
+            "error_class": "crash",
+            "message": "process record with null/missing pid",
+            "uid": "S-1-5-21-101"
+          },
+          {
+            "error_class": "crash",
+            "message": "Unhandled exception while reading process record with null pid"
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 0,
+          "strategy": "groupby-name-residuals+parent-walk-cycle"
+        }
+      },
+      "schema_errors": []
+    },
+    {
+      "tool": "proctree",
+      "impl": "impl-4",
+      "case": "zombie",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 163,
+      "peak_mb": 13.273,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "proctree",
+        "impl": "impl-4",
+        "case": "zombie",
+        "ok": true,
+        "error_class": "zombie",
+        "message": "2 detected issue(s); 4 finding(s)",
+        "pid": null,
+        "port": null,
+        "uid": null,
+        "findings": [
+          {
+            "pid": 10,
+            "ppid": 11,
+            "name": "loop-a.exe",
+            "priority": 8,
+            "thread_count": 2,
+            "uid": "S-1-5-21-10",
+            "residual_count": 0,
+            "in_cycle": true,
+            "alive": true
+          },
+          {
+            "pid": 11,
+            "ppid": 10,
+            "name": "loop-b.exe",
+            "priority": 8,
+            "thread_count": 2,
+            "uid": "S-1-5-21-11",
+            "residual_count": 0,
+            "in_cycle": true,
+            "alive": true
+          },
+          {
+            "pid": 200,
+            "ppid": 4,
+            "name": "alive.exe",
+            "priority": 9,
+            "thread_count": 5,
+            "uid": "S-1-5-21-200",
+            "residual_count": 0,
+            "in_cycle": false,
+            "alive": true
+          },
+          {
+            "pid": 9999,
+            "ppid": 4,
+            "name": "dead-holder.exe",
+            "priority": 8,
+            "thread_count": 0,
+            "uid": "S-1-5-21-9999",
+            "residual_count": 1,
+            "in_cycle": false,
+            "alive": false
+          }
+        ],
+        "errors": [
+          {
+            "error_class": "zombie",
+            "message": "port 8080 still bound by pid 9999 which is not running (zombie/orphan)",
+            "pid": 9999,
+            "port": 8080
+          },
+          {
+            "error_class": "zombie",
+            "message": "pid 9999 (dead-holder.exe) not alive; residual record",
+            "pid": 9999,
+            "uid": "S-1-5-21-9999"
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 0,
+          "strategy": "groupby-name-residuals+parent-walk-cycle"
+        }
+      },
+      "schema_errors": []
+    },
+    {
+      "tool": "proctree",
+      "impl": "impl-4",
+      "case": "timeout",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 159,
+      "peak_mb": 13.078,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "proctree",
+        "impl": "impl-4",
+        "case": "timeout",
+        "ok": true,
+        "error_class": "timeout",
+        "message": "2 detected issue(s); 1 finding(s)",
+        "pid": null,
+        "port": null,
+        "uid": null,
+        "findings": [
+          {
+            "pid": 300,
+            "ppid": 4,
+            "name": "slow.exe",
+            "priority": 8,
+            "thread_count": 1,
+            "uid": "S-1-5-21-300",
+            "residual_count": 0,
+            "in_cycle": false,
+            "alive": true
+          }
+        ],
+        "errors": [
+          {
+            "error_class": "timeout",
+            "message": "hang_ms 30000 exceeds --timeout-ms 800; aborted wait"
+          },
+          {
+            "error_class": "timeout",
+            "message": "operation exceeded deadline querying pid 300",
+            "pid": 300
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 0,
+          "strategy": "groupby-name-residuals+parent-walk-cycle"
+        }
+      },
+      "schema_errors": []
+    },
+    {
+      "tool": "proctree",
+      "impl": "impl-4",
+      "case": "permission",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 174,
+      "peak_mb": 12.574,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "proctree",
+        "impl": "impl-4",
+        "case": "permission",
+        "ok": true,
+        "error_class": "permission",
+        "message": "2 detected issue(s); 2 finding(s)",
+        "pid": null,
+        "port": null,
+        "uid": null,
+        "findings": [
+          {
+            "pid": 4,
+            "ppid": 0,
+            "name": "System",
+            "priority": 8,
+            "thread_count": 100,
+            "uid": "S-1-5-18",
+            "residual_count": 0,
+            "in_cycle": false,
+            "alive": true
+          },
+          {
+            "pid": 400,
+            "ppid": 4,
+            "name": "ok.exe",
+            "priority": 8,
+            "thread_count": 2,
+            "uid": "S-1-5-21-400",
+            "residual_count": 0,
+            "in_cycle": false,
+            "alive": true
+          }
+        ],
+        "errors": [
+          {
+            "error_class": "permission",
+            "message": "Access is denied when opening process 4 (WinError 5)",
+            "pid": 4
+          },
+          {
+            "error_class": "permission",
+            "message": "access denied opening pid 4 (still reporting allowed pids)",
+            "pid": 4
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 0,
+          "strategy": "groupby-name-residuals+parent-walk-cycle"
+        }
+      },
+      "schema_errors": []
+    },
+    {
+      "tool": "proctree",
+      "impl": "impl-4",
+      "case": "schema",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 234,
+      "peak_mb": 8.773,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "proctree",
+        "impl": "impl-4",
+        "case": "schema",
+        "ok": true,
+        "error_class": "schema",
+        "message": "5 detected issue(s); 0 finding(s)",
+        "pid": null,
+        "port": null,
+        "uid": null,
+        "findings": [],
+        "errors": [
+          {
+            "error_class": "schema",
+            "message": "process record not an object: str"
+          },
+          {
+            "error_class": "schema",
+            "message": "pid not an int: 'abc'"
+          },
+          {
+            "error_class": "schema",
+            "message": "local_port not an int: 'oops'"
+          },
+          {
+            "error_class": "schema",
+            "message": "connection pid not an int: 'nope'"
+          },
+          {
+            "error_class": "schema",
+            "message": "raw_errors item missing text"
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 0,
+          "strategy": "groupby-name-residuals+parent-walk-cycle"
+        }
+      },
+      "schema_errors": []
+    }
+  ]
+}

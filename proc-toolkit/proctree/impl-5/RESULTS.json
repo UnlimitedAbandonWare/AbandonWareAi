@@ -1,0 +1,347 @@
+{
+  "tool": "proctree",
+  "impl": "impl-5",
+  "passed": 5,
+  "total": 5,
+  "elapsed_ms": 686,
+  "peak_mb": 13.461,
+  "cases": [
+    {
+      "tool": "proctree",
+      "impl": "impl-5",
+      "case": "crash",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 143,
+      "peak_mb": 8.07,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "proctree",
+        "impl": "impl-5",
+        "case": "crash",
+        "ok": true,
+        "error_class": "crash",
+        "message": "3 issue(s), 1 finding(s)",
+        "pid": null,
+        "port": null,
+        "uid": null,
+        "findings": [
+          {
+            "pid": 100,
+            "ppid": 4,
+            "name": "good.exe",
+            "priority": 8,
+            "thread_count": 3,
+            "uid": "S-1-5-21-100",
+            "residual_count": 0,
+            "in_cycle": false
+          }
+        ],
+        "errors": [
+          {
+            "error_class": "crash",
+            "message": "process record missing/null keys: pid,name",
+            "pid": null,
+            "port": null,
+            "uid": null
+          },
+          {
+            "error_class": "crash",
+            "message": "connection record has null pid",
+            "pid": null,
+            "port": null,
+            "uid": null
+          },
+          {
+            "error_class": "crash",
+            "message": "Unhandled exception while reading process record with null pid",
+            "pid": null,
+            "port": null,
+            "uid": null
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 0,
+          "strategy": "parent-walk+pid-reuse-cycle+residual-by-name"
+        }
+      },
+      "schema_errors": []
+    },
+    {
+      "tool": "proctree",
+      "impl": "impl-5",
+      "case": "zombie",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 127,
+      "peak_mb": 11.043,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "proctree",
+        "impl": "impl-5",
+        "case": "zombie",
+        "ok": true,
+        "error_class": "zombie",
+        "message": "3 issue(s), 4 finding(s)",
+        "pid": null,
+        "port": null,
+        "uid": null,
+        "findings": [
+          {
+            "pid": 10,
+            "ppid": 11,
+            "name": "loop-a.exe",
+            "priority": 8,
+            "thread_count": 2,
+            "uid": "S-1-5-21-10",
+            "residual_count": 0,
+            "in_cycle": true
+          },
+          {
+            "pid": 11,
+            "ppid": 10,
+            "name": "loop-b.exe",
+            "priority": 8,
+            "thread_count": 2,
+            "uid": "S-1-5-21-11",
+            "residual_count": 0,
+            "in_cycle": true
+          },
+          {
+            "pid": 200,
+            "ppid": 4,
+            "name": "alive.exe",
+            "priority": 9,
+            "thread_count": 5,
+            "uid": "S-1-5-21-200",
+            "residual_count": 0,
+            "in_cycle": false
+          },
+          {
+            "pid": 9999,
+            "ppid": 4,
+            "name": "dead-holder.exe",
+            "priority": 8,
+            "thread_count": 0,
+            "uid": "S-1-5-21-9999",
+            "residual_count": 1,
+            "in_cycle": false
+          }
+        ],
+        "errors": [
+          {
+            "error_class": "zombie",
+            "message": "pid 9999 holds a port but is not alive",
+            "pid": 9999,
+            "port": null,
+            "uid": null
+          },
+          {
+            "error_class": "zombie",
+            "message": "pid 9999 (dead-holder.exe) is a leftover/orphan process",
+            "pid": 9999,
+            "port": null,
+            "uid": "S-1-5-21-9999"
+          },
+          {
+            "error_class": "zombie",
+            "message": "port 8080 still bound by pid 9999 which is not running (zombie/orphan)",
+            "pid": 9999,
+            "port": 8080,
+            "uid": null
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 0,
+          "strategy": "parent-walk+pid-reuse-cycle+residual-by-name"
+        }
+      },
+      "schema_errors": []
+    },
+    {
+      "tool": "proctree",
+      "impl": "impl-5",
+      "case": "timeout",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 129,
+      "peak_mb": 13.188,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "proctree",
+        "impl": "impl-5",
+        "case": "timeout",
+        "ok": true,
+        "error_class": "timeout",
+        "message": "2 issue(s), 1 finding(s)",
+        "pid": null,
+        "port": null,
+        "uid": null,
+        "findings": [
+          {
+            "pid": 300,
+            "ppid": 4,
+            "name": "slow.exe",
+            "priority": 8,
+            "thread_count": 1,
+            "uid": "S-1-5-21-300",
+            "residual_count": 0,
+            "in_cycle": false
+          }
+        ],
+        "errors": [
+          {
+            "error_class": "timeout",
+            "message": "fixture hang_ms=30000 exceeds timeout-ms=800; not waiting",
+            "pid": null,
+            "port": null,
+            "uid": null
+          },
+          {
+            "error_class": "timeout",
+            "message": "operation exceeded deadline querying pid 300",
+            "pid": 300,
+            "port": null,
+            "uid": null
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 1,
+          "strategy": "parent-walk+pid-reuse-cycle+residual-by-name"
+        }
+      },
+      "schema_errors": []
+    },
+    {
+      "tool": "proctree",
+      "impl": "impl-5",
+      "case": "permission",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 131,
+      "peak_mb": 13.461,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "proctree",
+        "impl": "impl-5",
+        "case": "permission",
+        "ok": true,
+        "error_class": "permission",
+        "message": "2 issue(s), 2 finding(s)",
+        "pid": null,
+        "port": null,
+        "uid": null,
+        "findings": [
+          {
+            "pid": 4,
+            "ppid": 0,
+            "name": "System",
+            "priority": 8,
+            "thread_count": 100,
+            "uid": "S-1-5-18",
+            "residual_count": 0,
+            "in_cycle": false
+          },
+          {
+            "pid": 400,
+            "ppid": 4,
+            "name": "ok.exe",
+            "priority": 8,
+            "thread_count": 2,
+            "uid": "S-1-5-21-400",
+            "residual_count": 0,
+            "in_cycle": false
+          }
+        ],
+        "errors": [
+          {
+            "error_class": "permission",
+            "message": "access denied opening pid 4",
+            "pid": 4,
+            "port": null,
+            "uid": null
+          },
+          {
+            "error_class": "permission",
+            "message": "Access is denied when opening process 4 (WinError 5)",
+            "pid": 4,
+            "port": null,
+            "uid": null
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 0,
+          "strategy": "parent-walk+pid-reuse-cycle+residual-by-name"
+        }
+      },
+      "schema_errors": []
+    },
+    {
+      "tool": "proctree",
+      "impl": "impl-5",
+      "case": "schema",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 156,
+      "peak_mb": 8.07,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "proctree",
+        "impl": "impl-5",
+        "case": "schema",
+        "ok": true,
+        "error_class": "schema",
+        "message": "4 issue(s), 0 finding(s)",
+        "pid": null,
+        "port": null,
+        "uid": null,
+        "findings": [],
+        "errors": [
+          {
+            "error_class": "schema",
+            "message": "process record is not an object: str",
+            "pid": null,
+            "port": null,
+            "uid": null
+          },
+          {
+            "error_class": "schema",
+            "message": "process record has wrong field types (pid/ppid/name)",
+            "pid": null,
+            "port": null,
+            "uid": null
+          },
+          {
+            "error_class": "schema",
+            "message": "connection record has wrong types (pid/local_port)",
+            "pid": null,
+            "port": null,
+            "uid": null
+          },
+          {
+            "error_class": "schema",
+            "message": "raw_errors record malformed",
+            "pid": null,
+            "port": null,
+            "uid": null
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 0,
+          "strategy": "parent-walk+pid-reuse-cycle+residual-by-name"
+        }
+      },
+      "schema_errors": []
+    }
+  ]
+}

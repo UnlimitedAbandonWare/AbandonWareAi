@@ -93,7 +93,7 @@ class ContractCLI(unittest.TestCase):
             result = self.read(destination / "codex/result.json")
             self.assertEqual(set(result), RUNNER_KEYS)
             self.assertEqual((result["status"], result["exit_code"]), ("dry_run", 0))
-            self.assertEqual((result["model"], result["effort"]), ("gpt-6.1-sol", "ultra"))
+            self.assertEqual((result["model"], result["effort"]), ("gpt-6.2-sol", "ultra"))
             self.assertTrue(run["next_spec"]["dry_run"])
         elif verdict == "ABANDON":
             self.assertEqual(decision["next"]["executor"], "human")

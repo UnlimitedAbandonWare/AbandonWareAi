@@ -1,0 +1,22 @@
+{
+  "tool": "proctree",
+  "impl": "impl-4",
+  "verdict": "DONE",
+  "verified_at_kst": "2026-11-09 16:29",
+  "command": "python -B proc-toolkit\\_shared\\harness.py --tool proctree --impl impl-4",
+  "passed": 5,
+  "total": 5,
+  "elapsed_ms": 938,
+  "peak_mb": 13.367,
+  "cases": {
+    "crash": {"passed": true, "exit_code": 0, "reason": "ok"},
+    "zombie": {"passed": true, "exit_code": 0, "reason": "ok"},
+    "timeout": {"passed": true, "exit_code": 0, "reason": "ok"},
+    "permission": {"passed": true, "exit_code": 0, "reason": "ok"},
+    "schema": {"passed": true, "exit_code": 0, "reason": "ok"}
+  },
+  "evidence": [
+    "proc-toolkit/proctree/impl-4/HARNESS.json",
+    "proc-toolkit/proctree/impl-4/out/<case>/result.json"
+  ]
+}

@@ -1,0 +1,42 @@
+{
+    "tool":  "portscan",
+    "total":  5,
+    "passed":  5,
+    "command":  "python -B proc-toolkit\\_shared\\harness.py --tool portscan --impl impl-3",
+    "verified_at": "2026-11-09 16:10 KST",
+    "elapsed_ms":  971,
+    "peak_mb":  13.809,
+    "impl":  "impl-3",
+    "cases":  [
+                  {
+                      "exit_code":  0,
+                      "case":  "crash",
+                      "reason":  "ok",
+                      "passed":  true
+                  },
+                  {
+                      "exit_code":  0,
+                      "case":  "zombie",
+                      "reason":  "ok",
+                      "passed":  true
+                  },
+                  {
+                      "exit_code":  0,
+                      "case":  "timeout",
+                      "reason":  "ok",
+                      "passed":  true
+                  },
+                  {
+                      "exit_code":  0,
+                      "case":  "permission",
+                      "reason":  "ok",
+                      "passed":  true
+                  },
+                  {
+                      "exit_code":  0,
+                      "case":  "schema",
+                      "reason":  "ok",
+                      "passed":  true
+                  }
+              ]
+}

@@ -1,7 +1,7 @@
 """Prepare bounded Devin fan-out briefs; this module never starts an agent."""
 
 import argparse
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -15,6 +15,12 @@ MAX_CAP = 20
 ERROR_CLASSES = {"crash", "zombie", "timeout", "permission", "schema"}
 DEFAULT_QUEUE = PROJECT_ROOT / "data/agent-queue/devin.md"
 DEFAULT_OUTBOX = Path(__file__).resolve().parent / "outbox"
+DISPATCH_DIR = Path(os.environ.get("USERPROFILE", str(Path.home()))) / "grokbot-tools" / "devin-dispatch"
+MANAGED_MODEL = "swe-2-1-max"
+FREE_MODELS = {MANAGED_MODEL, "swe-2-max", "swe-2-flash-max"}
+SOL_MODEL = "gpt-6.2-sol"
+VERIFY_MARKER = "verify: SOL 6.2 CLI"
+ALTERNATE_ORDER = ("sol", "grok", "mcp_cli")
 
 
 class InvalidInput(ValueError):
@@ -73,6 +79,86 @@ def load_object(path):
     if not isinstance(value, dict):
         raise InvalidInput("expected_object")
     return value
+
+
+def dispatcher_object(filename):
+    try:
+        return load_object(DISPATCH_DIR / filename)
+    except FileNotFoundError:
+        return {}
+
+
+def dispatch_timestamp(value):
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise InvalidInput("invalid_dispatch_timestamp")
+    stamp = datetime.fromisoformat(value)
+    if stamp.tzinfo is None:
+        raise InvalidInput("invalid_dispatch_timestamp")
+    return stamp
+
+
+def cooldown_hold(entry, now, reason):
+    deadline = dispatch_timestamp(entry.get("cooldownUntilUtc"))
+    if deadline is None:
+        return reason if entry.get("active") is True else None
+    if deadline > now:
+        return reason
+    if dispatch_timestamp(entry.get("recoveredUntilUtc")) != deadline:
+        return "free_recovery_wait"
+    return None
+
+
+def dispatcher_hint(requested_cap):
+    """Project current managed admission state without advancing it."""
+    try:
+        config = dispatcher_object("dispatch.config.json")
+        state = dispatcher_object("ratelimit-cooldown.json")
+        drain = dispatcher_object("recovery-drain.json")
+        if state.get("stateUnconfirmed") or drain.get("invalid"):
+            return "dispatch_state_unconfirmed", 0
+        if state.get("authHold"):
+            return "permission_no_retry", 0
+        now = datetime.now(timezone.utc)
+        model = (config.get("managedLocalModel") or {}).get("model", MANAGED_MODEL)
+        if model not in FREE_MODELS:
+            return "dispatch_state_unconfirmed", 0
+        if state.get("scopeVersion") == 1:
+            account = state.get("account") or {}
+            selected = (state.get("models") or {}).get(model) or {}
+        else:
+            account = {"cooldownUntilUtc": state.get("globalCooldownUntilUtc") or
+                       state.get("cooldownUntilUtc"), "active": state.get("active"),
+                       "recoveredUntilUtc": state.get("recoveredUntilUtc")}
+            selected = {}
+        holds = (cooldown_hold(account, now, "account_cooldown_wait"),
+                 cooldown_hold(selected, now, "model_cooldown_wait"))
+        for reason in ("account_cooldown_wait", "model_cooldown_wait"):
+            if reason in holds:
+                return reason, 0
+        if ("free_recovery_wait" in holds or drain.get("probe") or drain.get("probePending")
+                or (state.get("recovery") or {}).get("probePending") is True):
+            return "free_recovery_wait", 0
+        if drain.get("active") is True:
+            expiry = dispatch_timestamp(drain.get("expiresAtUtc"))
+            if expiry is None or expiry > now:
+                return "recovery_probe_drain_wait", 0
+        ramp = drain.get("ramp") or state.get("ramp") or {}
+        epoch = state.get("rateEpoch") or "initial"
+        if (ramp.get("epoch") or "initial") != epoch:
+            return "dispatch_state_unconfirmed", 0
+        caps = [requested_cap, *(config.get(key, MAX_CAP) for key in (
+            "maxConcurrent", "freeMaxConcurrent", "hardCapAbsolute", "softCap",
+        ))]
+        if ramp or config:
+            stage = ramp.get("stage", config.get("freeInitialConcurrent", 2))
+            caps.extend((stage, ramp.get("cap", stage)))
+        if any(type(cap) is not int or cap < 0 for cap in caps):
+            return "dispatch_state_unconfirmed", 0
+        return None, min(caps)
+    except (AttributeError, ValueError, OSError, TypeError):
+        return "dispatch_state_unconfirmed", 0
 
 
 def safe_text(value, limit=1600):
@@ -208,12 +294,13 @@ def render_brief(run_id, part, suspects, evidence, pointers, verdict, result_dir
         f"# PASTE_DEVIN re-got {run_id} / {part}\n"
         "@skill devin-cli-headless-spec\n"
         "[ANTI-STOP] Finish this bounded analysis without questions; write result.json and exit.\n"
-        "[AWX][api-spend] Subscription-only Devin swe-2-max; no paid API or live model calls.\n\n"
+        f"[AWX][api-spend] Subscription-only managed Devin ({MANAGED_MODEL} by default); "
+        "no paid API or nested live model calls.\n\n"
         f"## Goal\n{goal}\n\n"
         "## Scope and safety\nRead-only analysis of the supplied suspects and pointers. No source edits.\n"
         "Never read .env/.env.shared/.secrets/auth.json; never print credentials or raw private prompts.\n"
         "Never kill, suspend, re-prioritize, or restart processes. No pip install or Git writes.\n"
-        "401/403/429/access denied: classify permission, do not retry.\n"
+        "401/403/429/access denied: classify permission, do not retry or requeue the attempt.\n"
         "Write only result.json and result.md under the output directory below.\n\n"
         f"## Suspects\n{json.dumps(suspects, ensure_ascii=True, indent=2)}\n\n"
         "## Probe evidence\n" + "\n".join(f"- {item}" for item in evidence or ["No probe evidence supplied; report evidence_needed."]) + "\n\n"
@@ -222,7 +309,7 @@ def render_brief(run_id, part, suspects, evidence, pointers, verdict, result_dir
         f"Output directory: {result_dir}\n"
         "Spec in -> result.json + exit; no interactive chat. Write result.md (<=30 lines).\n"
         "result.json keys: id, runner, status, exit_code, model, effort, cmd, elapsed_ms, error_class, last_message_path.\n"
-        "runner=devin; model=swe-2-max; status=ok|fail|timeout|dry_run|cap_full|blocked.\n"
+        f"runner=devin; default model={MANAGED_MODEL}; status=ok|fail|timeout|dry_run|cap_full|blocked.\n"
         "error_class=null|crash|zombie|timeout|permission|schema; cmd must contain no secrets.\n"
         "Exit: 0 ok/dry_run; 2 failed/blocked/cap_full; 3 timeout; 1 internal error.\n"
         "Never launch another agent. Honor dry_run and timeout_s from the spec; missing proof is NOT_RUN.\n\n"
@@ -230,7 +317,7 @@ def render_brief(run_id, part, suspects, evidence, pointers, verdict, result_dir
         "- Return one falsifiable cause hypothesis and the smallest read-only verification action.\n"
         "- Write valid result.json and result.md, then exit with the documented code.\n"
         "- Record blockers as blocked/evidence_needed; never invent successful verification.\n"
-        "verify: SOL 6.1 CLI\n"
+        f"{VERIFY_MARKER} ({SOL_MODEL})\n"
     )
 
 
@@ -239,7 +326,7 @@ def lint_brief(text):
     required = ("[ANTI-STOP]", "@skill devin-cli-headless-spec", "[AWX][api-spend]",
                 "## Goal", "## Suspects", "## Probe evidence", "## RAG pointers",
                 "## Headless contract", "## Acceptance", "result.json", "exit",
-                "verify: SOL 6.1 CLI", "401/403/429", "no paid API")
+                VERIFY_MARKER, "401/403/429", "no paid API")
     return [f"missing:{marker}" for marker in required if marker not in text]
 
 
@@ -278,7 +365,7 @@ def append_queue(queue, paths):
             stream.seek(-1, os.SEEK_END)
             if stream.read(1) != b"\n":
                 separator = b"\n"
-        lines = "".join(f"- 상태: QUEUED #50 | brief: {path} | verify: SOL 6.1 CLI\n" for path in paths)
+        lines = "".join(f"- 상태: QUEUED #50 | brief: {path} | {VERIFY_MARKER}\n" for path in paths)
         stream.write(separator + lines.encode("utf-8"))
         stream.flush()
 
@@ -296,14 +383,26 @@ def main(argv=None):
         verdict, graph = load_object(args.verdict), load_object(args.graph)
         suspects, evidence, pointers = collect_context(graph, verdict, args.graph)
         outbox, queue = checked_path(args.outbox), checked_path(args.queue)
-        # Even --assume-no-slot must respect the current live-agent ceiling.
+        # Permission verdicts stay with the human lane. Do not convert a terminal
+        # provider failure into a fresh Devin queue entry.
+        reason, cap = ("permission_no_retry", 0) if verdict.get("primary_class") == "permission" else dispatcher_hint(args.cap)
+        result["cap"] = cap
+        if reason:
+            result.update(reason=reason, available=0)
+            if reason == "permission_no_retry":
+                result["error_class"] = "permission"
+            else:
+                result["alternate_order"] = ALTERNATE_ORDER
+            print(json.dumps(result, ensure_ascii=True, allow_nan=False))
+            return code
+        # This census bounds staging only. The dispatcher owns native admission.
         live = count_live_devin_roots()
         if not isinstance(live, int) or isinstance(live, bool) or live < 0:
             raise OSError("invalid_census")
-        available = max(0, args.cap - live)
+        available = max(0, cap - live)
         result.update(live=live, available=available)
         if not available:
-            result.update(status="cap_full", reason="no_capacity")
+            result.update(status="cap_full", reason="no_capacity", alternate_order=ALTERNATE_ORDER)
         elif not args.assume_no_slot:
             result.update(status="slot_available", reason="fallback_not_needed")
             code = 0
@@ -323,7 +422,7 @@ def main(argv=None):
                     raise RuntimeError("generated_brief_invalid")
                 spec = {"id": brief.stem, "runner": "devin", "brief_path": str(brief),
                         "workdir": str(PROJECT_ROOT), "timeout_s": 300,
-                        "dry_run": args.dry_run, "out_dir": str(result_dir), "cap": args.cap}
+                        "dry_run": args.dry_run, "out_dir": str(result_dir), "cap": cap}
                 brief.write_text(text, encoding="utf-8")
                 spec_path.write_text(json.dumps(spec, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
             if not args.dry_run:
