@@ -113,6 +113,11 @@ public class SearchDecisionService {
                     + "|(?:가격\\s*탄력성|동적\\s*가격\\s*책정|공공\\s*정책|이용\\s*약관|개인정보\\s*처리\\s*방침)"
                     + "(?:이|가|은|는)?\\s*(?:의\\s*(?:개념|뜻|의미)|뭐야|뭐예요|무엇인가요|설명해\\s*(?:줘|주세요)))"
                     + "[\\s?!.？！。]*$");
+    private static final Pattern TECHNICAL_ARTIFACT_TOKEN = Pattern.compile(
+            "(?:\\b[A-Z][A-Za-z0-9.+-]{1,23}\\b|\\b[a-z][a-z0-9_-]*[._][a-z0-9_.-]+\\b)");
+    private static final Pattern TECHNICAL_CONFIG_OR_SPEC_CUE = Pattern.compile(
+            "(?iu)(?:설정|옵션|파라미터|플래그|매개변수|속성|프로퍼티|레퍼런스|구문|설정값|"
+                    + "\\b(?:config|configuration|options?|settings?|flags?|parameters?|propert(?:y|ies)|cli|sdk)\\b)");
     private static final Pattern SELF_CONTAINED_GREETING = Pattern.compile(
             "(?iu)^(?:hi|hello|hey|greetings|how\\h+are\\h+you|good\\h+(?:morning|afternoon|evening|night)"
                     + "|(?:hi|hello|hey)\\h+(?:there|everyone)|안녕(?:하세요|하십니까)?|반갑습니다)[\\s?!.？！。]*$");
@@ -263,7 +268,8 @@ public class SearchDecisionService {
                                 ? Freshness.STABLE_KNOWLEDGE : Freshness.UNSPECIFIED;
                 boolean namedSubject = QueryTypeHeuristics.recommendationEntityQuestion(query) != null
                         || QueryTypeHeuristics.scopedEntityQuestion(query) != null
-                        || (admitBareEntity && isBareEnglishEntity(query));
+                        || (admitBareEntity && isBareEnglishEntity(query))
+                        || (!selfContained && !stableConcept && hasExternalTechnicalDocIntent(query, q));
                 boolean publicEvidence = PUBLIC_EVIDENCE_INTENT.matcher(q).find();
                 var selection = DynamicRagRoutePolicy.select(intent, freshness, definition,
                         hasExplicitWebLookupIntent(q), hasFactVerificationIntent(q) || publicEvidence,
@@ -417,6 +423,23 @@ public class SearchDecisionService {
                 "뭐라고", "뭐라 했", "말했", "물어봤", "질문", "얘기", "말한",
                 "did i say", "did i ask", "what i said", "what did i");
         return followUp || recall;
+    }
+
+    private static boolean hasExternalTechnicalDocIntent(String query, String normalizedLower) {
+        if (query == null || query.isBlank() || normalizedLower == null
+                || KOREAN_SEARCH_PROHIBITION.matcher(normalizedLower).find()
+                || LOCAL_DEFINITION_PREFIX.matcher(query.strip()).find()
+                || normalizedLower.contains("로컬에서")
+                || LOCAL_UPDATE_COMMAND.matcher(normalizedLower).find()
+                || POSSESSIVE_UPDATE_CONTEXT.matcher(normalizedLower).find()
+                || NOUN_UPDATE_COMMAND.matcher(normalizedLower).find()
+                || LOCAL_STATE_CONTEXT.matcher(normalizedLower).find()
+                || CURRENT_LOCAL_STATE_CONTEXT.matcher(normalizedLower).find()
+                || com.example.lms.service.guard.PIISanitizer.containsPrivateData(query)) {
+            return false;
+        }
+        return TECHNICAL_ARTIFACT_TOKEN.matcher(query).find()
+                && TECHNICAL_CONFIG_OR_SPEC_CUE.matcher(normalizedLower).find();
     }
 
     private static boolean containsAny(String query, String... markers) {
