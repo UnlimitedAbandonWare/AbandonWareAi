@@ -5,6 +5,61 @@ const id = '12345678-1234-4234-8234-123456789abc';
 const view = (extra = {}) => ({ assistId: id, epoch: 1, ready: true, state: 'RUNNING', reason: 'started', card: null, ...extra });
 const response = (body, status = 200, retry = null) => ({ ok: status === 200, status, headers: { get: () => retry }, json: async () => body });
 const flush = () => new Promise(setImmediate);
+
+const audioView = (extra = {}) => view({version:1,captionTtlMs:0,cardTtlMs:0,
+  role:'STANDALONE',audioAvailable:true,audioState:'READY',audioFinished:true,...extra});
+
+for (const transport of ['chunk','batch']) test('voice '+transport+' never sends old PCM to a reconnected assist', async () => {
+  const other='22345678-1234-4234-8234-123456789abc'; let selected=id;
+  const f=fixture(r=>Promise.resolve(response(audioView({assistId:selected,
+    audioState:r.route==='start'?'STREAMING':'READY'}))),{transcription:true,standalone:true});
+  try {
+    f.c.start();await flush();await f.c.beginVoice();
+    selected=other;await f.c.reconnect({preserveSession:true});
+    await assert.rejects(transport==='chunk'?f.c.voiceChunk(0,'AAAA'):
+      f.c.voiceBatch([{sequence:0,pcm:'AAAA'}]),/audio-stopped/);
+    assert.equal(f.calls.filter(r=>r.route==='chunk'||r.route==='chunk-batch').length,0,
+      'identity is checked before microphone data leaves the browser');
+  } finally {f.c.dispose();}
+});
+
+test('local voice stop keeps its accepted assist and cannot replace the new connection', async () => {
+  const other='22345678-1234-4234-8234-123456789abc'; let selected=id;
+  const f=fixture(r=>Promise.resolve(response(audioView({assistId:r.route==='stop'?r.body.assistId:selected,
+    audioState:r.route==='stop'?'OFF':'READY'}))),{transcription:true,standalone:true});
+  try {
+    f.c.start();await flush();await f.c.beginVoice();
+    selected=other;await f.c.reconnect({preserveSession:true});await f.c.endVoice();
+    const stops=f.calls.filter(r=>r.route==='stop');
+    assert.equal(stops.length,1);assert.equal(stops[0].body.assistId,id);
+    assert.equal(f.c.state.assistId,other,'old cleanup must not restore an obsolete session');
+  } finally {f.c.dispose();}
+});
+
+test('cancelled pending voice start is fenced until exact accepted cleanup completes', async () => {
+  let acceptStart,serverActive=false,starts=0;
+  const f=fixture(r=>{
+    if(r.route==='start'){
+      if(++starts>1)return Promise.resolve(response(audioView({epoch:3,audioState:'STREAMING'})));
+      return new Promise(resolve=>{acceptStart=()=>{
+        serverActive=true;resolve(response(audioView({epoch:2,audioState:'STREAMING'})));
+      };});
+    }
+    if(r.route==='stop'){serverActive=false;return Promise.resolve(response(audioView({epoch:r.body.epoch,audioState:'OFF'})));}
+    return Promise.resolve(response(audioView()));
+  },{transcription:true,standalone:true});
+  try {
+    f.c.start();await flush();const beginning=f.c.beginVoice();await flush();
+    await f.c.endVoice();
+    const overlapping=f.c.beginVoice().then(()=> 'started',error=>error.message);
+    await flush();acceptStart();await assert.rejects(beginning,/voice-cancelled/);
+    assert.equal(await overlapping,'display-busy');
+    assert.equal(serverActive,false);assert.equal(f.c.state.voiceActive,false);
+    const stops=f.calls.filter(r=>r.route==='stop');
+    assert.equal(stops.length,2);assert.equal(stops.at(-1).body.assistId,id);
+    assert.equal(stops.at(-1).body.epoch,2,'cleanup uses the accepted epoch, not the cancelled request epoch');
+  } finally {f.c.dispose();}
+});
 test('normal cue disappears after 15 seconds without starting a new conversation', async () => {
   let req;
   const f=fixture(r=>{if(r.route==='input')req=r.body.requestId;return Promise.resolve(response(view(req?{requestId:req,cardTtlMs:15000,card:{requestId:req,text:'짧은 힌트',sourceTitles:[]}}:{})));});

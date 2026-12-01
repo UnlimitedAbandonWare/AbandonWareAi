@@ -3,9 +3,12 @@ or network access. Run: python -B scripts/test_model_deprecation_check.py"""
 from __future__ import annotations
 
 import importlib.util
+import io
+import json
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import date
 from pathlib import Path
 
@@ -150,6 +153,74 @@ class MainExitTest(unittest.TestCase):
     def test_missing_registry_exit_2(self):
         code = mdc.main(["scan", "--config", "nonexistent-dir/none.yaml"])
         self.assertEqual(code, 2)
+
+
+class ImpactTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.pricing = dict(confirmed=True, provider="gemini", kind="pricing",
+                            subject="gemini-2.5-flash", source="https://ai.google.dev/gemini-api/docs/pricing",
+                            effective="2026-12-01", replacement="gemini-3.5-flash-lite")
+        self.structure = dict(confirmed=True, provider="openai", kind="structure",
+                              subject="/v1/chat/completions", source="https://developers.openai.com/api/docs/deprecations/")
+
+    def test_runtime_matches_only_and_duplicate_signal_is_collapsed(self):
+        write(self.root, "main/resources/application.yml", "model: ${MODEL:gemini-2.5-flash}\n"
+              "# model: gemini-2.5-flash\npreview: gemini-2.5-flash-preview\n")
+        write(self.root, "main/resources/application-secrets.yml", "model: gemini-2.5-flash\n")
+        write(self.root, "docs/history.yml", "model: gemini-2.5-flash\n")
+        unused = dict(self.structure, kind="retirement", subject="gpt-3.5-turbo")
+        records = mdc.source_impact(self.root, [self.pricing, self.pricing, unused])
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["locations"], [{"file": "main/resources/application.yml", "line": 1}])
+        self.assertEqual(records[0]["effective"], "2026-12-01")
+        self.assertEqual(records[0]["replacement"], "gemini-3.5-flash-lite")
+        self.assertIn("budget", records[0]["action"])
+
+    def test_endpoint_urls_match_in_java_and_python_but_not_in_comments(self):
+        write(self.root, "main/java/Client.java", '// "/v1/chat/completions"\n'
+              'String endpoint = "https://api.openai.com/v1/chat/completions";\n')
+        write(self.root, "scripts/apikit/providers/openai.py", '# path = "/v1/chat/completions"\n'
+              'url = "https://api.openai.com/v1/chat/completions"\n')
+        self.assertEqual(mdc.source_impact(self.root, [self.structure])[0]["locations"], [
+            {"file": "main/java/Client.java", "line": 2},
+            {"file": "scripts/apikit/providers/openai.py", "line": 2},
+        ])
+
+    def test_openai_api_policy_ignores_oauth_without_hiding_direct_or_retirement(self):
+        path = "main/resources/agents/products.yml"
+        write(self.root, path, "oauth: chatgpt-oauth:gpt-6.1-sol\n"
+              "mixed: [chatgpt-oauth:gpt-6.1-sol, gpt-6.1-sol]\n"
+              "other: gpt-6.1-sol-preview\n")
+        change = dict(self.structure, subject="gpt-6.1-sol")
+        for kind, lines in (("pricing", [2]), ("limits", [2]), ("retirement", [1, 2])):
+            with self.subTest(kind=kind):
+                impacts = mdc.source_impact(self.root, [dict(change, kind=kind)])
+                self.assertEqual(impacts[0]["locations"], [
+                    {"file": path, "line": line} for line in lines
+                ])
+
+    def test_unconfirmed_changes_do_not_scan(self):
+        self.assertEqual(mdc.source_impact(self.root, [dict(self.pricing, confirmed=False)]), [])
+
+    def test_wrong_domain_invalid_date_and_non_boolean_confirmation_fail_closed(self):
+        for change in (dict(self.pricing, source="https://ai.google.dev.invalid/pricing"),
+                       dict(self.pricing, effective="2026-02-30"), dict(self.pricing, confirmed="true")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                mdc.source_impact(self.root, [change])
+
+    def test_command_operates_independently_of_legacy_registry(self):
+        data = write(self.root, "changes.json", json.dumps([dict(self.pricing, confirmed=False)]))
+        args = ["impact", "--root", str(self.root), "--input", str(data)]
+        with redirect_stdout(io.StringIO()) as stdout:
+            self.assertEqual(mdc.main(args), 0)
+        self.assertEqual(json.loads(stdout.getvalue()), {"impacts": []})
+        data.write_text("not json", encoding="utf-8")
+        with redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(mdc.main(args), 2)
+        self.assertEqual(json.loads(stderr.getvalue())["error"], "provider_impact_input_or_scan_failed")
 
 
 if __name__ == "__main__":

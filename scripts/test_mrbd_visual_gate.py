@@ -130,5 +130,57 @@ class StaticRootOverlayTests(unittest.TestCase):
         self.assertTrue(all(c.get('overlay') for c in cases))
 
 
+class CliFastPathTests(unittest.TestCase):
+    SCRIPT = os.path.join(ROOT, 'scripts', 'mrbd_visual_gate.py')
+
+    def _run(self, *args):
+        import subprocess
+        return subprocess.run([sys.executable, '-B', self.SCRIPT, *args],
+                              capture_output=True, text=True, encoding='utf-8',
+                              errors='replace', timeout=60)
+
+    def test_module_import_loads_no_heavy_modules(self):
+        # module exec must not pull argparse/subprocess/tempfile/shutil/hashlib
+        probe = ("import importlib.util,sys;"
+                 "s=importlib.util.spec_from_file_location('g',r'%s');"
+                 "m=importlib.util.module_from_spec(s);s.loader.exec_module(m);"
+                 "print([x for x in ('argparse','subprocess','tempfile','shutil','hashlib')"
+                 "      if x in sys.modules])" % self.SCRIPT)
+        import subprocess
+        r = subprocess.run([sys.executable, '-B', '-c', probe],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), '[]')
+
+    def test_dry_run_json_is_machine_readable(self):
+        import json as _json
+        r = self._run('--dry-run', '--json')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        conf = _json.loads(r.stdout)
+        self.assertTrue(conf['dryRun'])
+        self.assertIsInstance(conf['cases'], int)
+        self.assertIsInstance(conf['caseIds'], list)
+        self.assertFalse(os.path.exists(conf['out']),
+                         'dry-run must not create the out dir')
+
+    def test_dry_run_quick_matches_quick_matrix(self):
+        import json as _json
+        r = self._run('--quick', '--dry-run', '--json')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        conf = _json.loads(r.stdout)
+        self.assertEqual(conf['cases'], len(g.build_cases(True)))
+
+    def test_dry_run_text_default_unchanged(self):
+        # --dry-run without --json keeps human-readable stdout
+        r = self._run('--dry-run')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.startswith('mrbd_visual_gate dry-run'))
+
+    def test_help_still_works(self):
+        r = self._run('--help')
+        self.assertEqual(r.returncode, 0)
+        self.assertIn('--receiver', r.stdout)
+
+
 if __name__ == '__main__':
     unittest.main()

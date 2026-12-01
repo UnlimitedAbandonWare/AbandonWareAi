@@ -112,7 +112,11 @@ def main() -> int:
     ap.add_argument("--glob", action="append", default=[],
                     help="basename glob filter, repeatable")
     ap.add_argument("--json", action="store_true", help="JSON output")
+    ap.add_argument("--max-mb", type=int, default=4,
+                    help="per-file size cap in MB (default 4)")
     a = ap.parse_args()
+    global MAX_FILE_BYTES
+    MAX_FILE_BYTES = a.max_mb * 1024 * 1024
 
     all_hits, scanned, skipped = [], 0, 0
     for f in iter_files(a.paths):

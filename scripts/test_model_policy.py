@@ -18,13 +18,10 @@ object on stdout.
 """
 from __future__ import annotations
 
-import argparse
 import json
 import os
-import socket
 import sys
 import urllib.error
-import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -35,6 +32,17 @@ KST = timezone(timedelta(hours=9), "KST")
 OK_STATUSES = {"configured", "installed"}
 AUTH_OR_QUOTA_CODES = {"401", "403", "429"}
 TEST_MESSAGE = "[devin-test] model-policy probe — reply with the single word OK."
+
+# "chat-verify" proves the /chat path answers through the ChatGPT OAuth lane.
+# When the catalog carries no chatgpt-oauth row at all, that lane is absent
+# rather than merely unselectable: resolve reports reason=isolated_oauth_absent
+# and a groq route is never selected as the substitute (the isolated candidate
+# in desktop session 01a2129e had no selectable OAuth path). OAuth rows that
+# are present but not selectable keep the previous resolution result, and so
+# does every other purpose.
+CHAT_VERIFY_PURPOSES = frozenset({"chat-verify"})
+CHAT_VERIFY_PREFER = ["chatgpt-oauth:gpt-6.2-sol", "chatgpt-oauth:gpt-5.6-terra",
+                      "chatgpt-oauth:gpt-5.5", "llmrouter.gemini-cue"]
 
 
 # ---------- strict-subset YAML reader (see header note in the policy file) --
@@ -108,6 +116,9 @@ def load_policy(path=None):
 # ---------- catalog / time / lane helpers ----------------------------------
 
 def fetch_catalog(base=DEFAULT_BASE, timeout=15):
+    # Fixture-backed resolution does not need the HTTP/SSL import tree.
+    import urllib.request
+
     url = base.rstrip("/") + "/api/chat/models"
     req = urllib.request.Request(url, method="GET",
                                  headers={"User-Agent": "devin-test-model-policy/1.0"})
@@ -140,6 +151,50 @@ def lane_of(model_id, policy):
         if str(model_id).startswith(p):
             return "api"
     return "local"
+
+
+def _is_retired_groq(model_id, row):
+    row = row or {}
+    route = str(model_id or "").strip().lower().removeprefix("llmrouter.")
+    return route in {"api3", "groq-gate", "groq"} or str(row.get("provider") or "").strip().lower() == "groq"
+
+
+def _catalog_has_oauth_row(catalog):
+    for row in catalog or []:
+        if not isinstance(row, dict):
+            continue
+        blob = " ".join(str(row.get(k) or "") for k in ("id", "provider")).lower()
+        if "chatgpt-oauth" in blob:
+            return True
+    return False
+
+
+def _apply_isolated_oauth_gap(purpose, catalog, result):
+    """chat-verify with no oauth catalog row must not select groq.
+
+    CHAT_VERIFY_PREFER is the documented oauth order. An oauth row that is
+    present, even if it is not selectable, keeps the caller's result.
+    """
+    if purpose not in CHAT_VERIFY_PURPOSES or _catalog_has_oauth_row(catalog):
+        return result
+    _ = CHAT_VERIFY_PREFER
+    candidates = result.get("candidates") or []
+    selected = next((c["id"] for c in candidates if c.get("available")), None)
+    for cand in candidates:
+        cand["chosen"] = cand.get("id") == selected
+    out = dict(result)
+    out["reason"] = "isolated_oauth_absent"
+    out["selected"] = selected
+    if selected is None:
+        if out.get("verdict") == "RESOLVED":
+            out["verdict"] = ("BLOCKED_API" if out.get("mode") == "api_first"
+                              else "NO_CANDIDATE")
+        out.pop("alternates", None)
+        return out
+    out["verdict"] = "RESOLVED"
+    out["alternates"] = [c["id"] for c in candidates
+                         if c.get("available") and c["id"] != selected]
+    return out
 
 
 def remote_prefix_stripped(model_id):
@@ -257,6 +312,10 @@ def resolve(purpose, *, catalog=None, policy=None, now=None, usage_log=None):
 
     candidates = []
     for rank, mid in enumerate(order):
+        if _is_retired_groq(mid, rows.get(mid)):
+            candidates.append({"rank": rank, "id": mid, "lane": lane_of(mid, policy),
+                               "available": False, "excluded": "provider_retired"})
+            continue
         if mid in never:
             candidates.append({"rank": rank, "id": mid, "lane": lane_of(mid, policy),
                                "available": False, "excluded": "never_select"})
@@ -285,15 +344,17 @@ def resolve(purpose, *, catalog=None, policy=None, now=None, usage_log=None):
     if selected is not None:
         for c in candidates:
             c["chosen"] = (c["id"] == selected)
-        return {"verdict": "RESOLVED", "mode": mode, "purpose": purpose,
-                "selected": selected,
-                "alternates": [c["id"] for c in candidates
-                               if c["available"] and c["id"] != selected],
-                "candidates": candidates}
-    verdict = "BLOCKED_API" if (mode == "api_first" and purpose != "local_fallback") \
-        else "NO_CANDIDATE"
-    return {"verdict": verdict, "mode": mode, "purpose": purpose,
-            "selected": None, "candidates": candidates}
+        result = {"verdict": "RESOLVED", "mode": mode, "purpose": purpose,
+                  "selected": selected,
+                  "alternates": [c["id"] for c in candidates
+                                 if c["available"] and c["id"] != selected],
+                  "candidates": candidates}
+    else:
+        verdict = "BLOCKED_API" if (mode == "api_first" and purpose != "local_fallback") \
+            else "NO_CANDIDATE"
+        result = {"verdict": verdict, "mode": mode, "purpose": purpose,
+                  "selected": None, "candidates": candidates}
+    return _apply_isolated_oauth_gap(purpose, catalog, result)
 
 
 def canonical_id(model_id, policy=None, catalog=None, provider=None):
@@ -479,6 +540,9 @@ def model_policy_step(target, origin, purpose, *, catalog_path=None,
     }).encode("utf-8")
     url = origin.rstrip("/") + "/api/chat/sync"
     code, wire_observed, wire_provider = None, None, None
+    import socket
+    import urllib.request
+
     req = urllib.request.Request(url, data=body, method="POST", headers={
         "Content-Type": "application/json", "Accept": "application/json",
         "User-Agent": "devin-test-model-policy/1.0"})
@@ -529,6 +593,8 @@ def _emit(payload):
 
 
 def main(argv=None):
+    import argparse
+
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("resolve")

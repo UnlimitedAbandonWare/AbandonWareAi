@@ -9,6 +9,8 @@ $start = $ast.Find({ param($node) $node -is [Management.Automation.Language.Func
 # This is a command-construction fixture: do not load live credentials.
 $keyLoad = ". (Join-Path `$PSScriptRoot 'use_project_keys.ps1') -Root `$root -Runtime | Out-Null"
 if (-not $start.Extent.Text.Contains($keyLoad)) { throw 'launch-key-boundary-changed' }
+# Match the listener bootstrap default when testing its extracted function.
+$script:ListenerNoGpu = $false
 Invoke-Expression ($start.Extent.Text.Replace($keyLoad, '$null = $null'))
 $fixture = Join-Path ([IO.Path]::GetTempPath()) ('awx-display-launch-' + [guid]::NewGuid().ToString('N'))
 function Start-Process {

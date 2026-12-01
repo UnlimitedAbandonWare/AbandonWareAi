@@ -13,9 +13,10 @@ clipped text, stage overflow, lost transcript tail) exists.
   python -B scripts/mrbd_visual_gate.py --static-root DIR --label copy   # render + hash from DIR tree
   python -B scripts/mrbd_visual_gate.py --overlays --label overlay-live  # Luna/Nova overlay cases
   python -B scripts/mrbd_visual_gate.py --quick               # 12 worst cases only
+  python -B scripts/mrbd_visual_gate.py --dry-run --json      # resolved config, no browser, no artifacts
 Exit: 0 PASS/WARN only, 1 FAIL, 2 setup error.
 """
-import argparse, json, os, re, shutil, subprocess, sys, tempfile, time, hashlib
+import os, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -45,6 +46,7 @@ def disp(tf, hf, tl, hl, **kw):
 
 
 def case(cid, group, desc, display, conversation='', hint='', **extra):
+    import re
     conv = conversation
     c = {'id': cid, 'group': group, 'desc': desc,
          'payload': {'conversation': conv, 'hint': hint, 'hintId': ('h-' + cid) if hint else None,
@@ -104,6 +106,7 @@ def build_cases(quick=False):
 
 def apply_unified(src_text, patch_text):
     """Minimal unified-diff applier for a single file (context must match exactly)."""
+    import re
     lines = src_text.split('\n')
     out, i = [], 0
     hunks = re.split(r'^(?=@@ )', patch_text, flags=re.M)[1:]
@@ -142,6 +145,7 @@ def find_node_pw():
 
 
 def sha12(p):
+    import hashlib
     return hashlib.sha256(open(p, 'rb').read()).hexdigest()[:12].upper()
 
 
@@ -154,6 +158,7 @@ def hash_source_paths(static_root, receiver_override):
 
 
 def parse_args(argv):
+    import argparse
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--receiver', help='render this receiver.js copy instead of the tree file')
     ap.add_argument('--patch', help='unified diff to apply to --base (or tree receiver.js) in a temp copy')
@@ -163,11 +168,29 @@ def parse_args(argv):
     ap.add_argument('--label', default='tree')
     ap.add_argument('--out', help='output dir (default var/diagnostics/mrbd-visual/<ts>-<label>)')
     ap.add_argument('--quick', action='store_true')
+    ap.add_argument('--dry-run', action='store_true',
+                    help='print the resolved gate config and exit 0 (no browser, no artifacts)')
+    ap.add_argument('--json', action='store_true',
+                    help='emit machine-readable JSON on stdout (dry-run config or run verdict)')
     return ap.parse_args(argv)
+
+
+def dry_run_conf(a, static_root, ts, out):
+    """Resolve the gate config without writing artifacts or launching the browser."""
+    import shutil
+    pw, chrome = find_node_pw()
+    cases = load_cases(a)
+    return {'gate': 'mrbd-visual', 'dryRun': True, 'label': a.label, 'ts': ts, 'out': out,
+            'staticRoot': static_root,
+            'receiverOverride': os.path.abspath(a.receiver) if a.receiver else None,
+            'patch': a.patch, 'base': a.base, 'overlays': bool(a.overlays), 'quick': bool(a.quick),
+            'chrome': chrome, 'playwrightCandidates': pw, 'node': shutil.which('node'),
+            'cases': len(cases), 'caseIds': [c['id'] for c in cases]}
 
 
 def load_cases(a):
     if a.overlays:
+        import json
         cases = json.load(open(OVERLAY_CASES, encoding='utf-8'))
         for c in cases:
             c['overlay'] = True
@@ -176,11 +199,27 @@ def load_cases(a):
 
 
 def main(argv=None):
+    import json, time
     a = parse_args(argv)
     static_root = os.path.abspath(a.static_root) if a.static_root else STATIC
     ts = time.strftime('%Y%m%d-%H%M%S')
     out = os.path.abspath(a.out or os.path.join(ROOT, 'var', 'diagnostics', 'mrbd-visual', f'{ts}-{a.label}'))
+    if a.dry_run:
+        conf = dry_run_conf(a, static_root, ts, out)
+        if a.json:
+            print(json.dumps(conf, ensure_ascii=False))
+        else:
+            print(f"mrbd_visual_gate dry-run label={a.label} cases={conf['cases']}"
+                  f" overlays={conf['overlays']} quick={conf['quick']}")
+            print('out: ' + conf['out'])
+            print('staticRoot: ' + conf['staticRoot'])
+            print('node: ' + str(conf['node']) + ' chrome: ' + (conf['chrome'] or '(none)'))
+            print('playwright: ' + (', '.join(conf['playwrightCandidates']) or '(none)'))
+            if conf['receiverOverride']:
+                print('receiverOverride: ' + conf['receiverOverride'])
+        return 0
     os.makedirs(out, exist_ok=True)
+    import shutil, subprocess
     recv = a.receiver
     if a.patch:
         base = a.base or os.path.join(static_root, 'assets', 'display', 'meta', 'receiver.js')
@@ -225,8 +264,11 @@ def main(argv=None):
     for x in res:
         md.append(f"| {x['id']} | {x['verdict']} | {'; '.join(f['rule'] + ' ' + f['detail'] for f in x['findings'])[:220]} | {x['shot']} |")
     open(os.path.join(out, 'SUMMARY.md'), 'w', encoding='utf-8').write('\n'.join(md) + '\n')
-    print(f"mrbd_visual_gate: {verdict['result']} label={a.label} cases={len(res)} PASS={counts['PASS']} WARN={counts['WARN']} FAIL={counts['FAIL']} rules={rules}")
-    print('artifact: ' + out)
+    if a.json:
+        print(json.dumps(verdict, ensure_ascii=False))
+    else:
+        print(f"mrbd_visual_gate: {verdict['result']} label={a.label} cases={len(res)} PASS={counts['PASS']} WARN={counts['WARN']} FAIL={counts['FAIL']} rules={rules}")
+        print('artifact: ' + out)
     return 1 if counts['FAIL'] else 0
 
 

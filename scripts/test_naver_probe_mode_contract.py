@@ -12,14 +12,16 @@ LEGACY = {"NAVER_CLIENT_ID": "synthetic-legacy-client-id", "NAVER_CLIENT_SECRET"
 
 
 class NaverProbeModeContract(unittest.TestCase):
-    def exercise(self, adapter, values, *, user=None, machine=None, status=200):
+    def exercise(self, adapter, values, *, user=None, machine=None, status=200,
+                 error_code="SE01", response_text=None):
         calls = []
         def wire(method, url, headers=None, *args, **kwargs):
             calls.append((method, url, dict(headers or {})))
-            body = {"total": 1, "items": [{"title": "synthetic observation"}]} if status == 200 else {"errorCode": "SE01"}
+            body = {"total": 1, "items": [{"title": "synthetic observation"}]} if status == 200 else {"errorCode": error_code}
+            text = json.dumps(body) if response_text is None else response_text
             if adapter == "apikit":
-                return {"status": status, "headers": {}, "text": json.dumps(body), "ms": 1, "error": None, "error_kind": None}
-            return health.Resp(status, {}, json.dumps(body).encode(), 1)
+                return {"status": status, "headers": {}, "text": text, "ms": 1, "error": None, "error_kind": None}
+            return health.Resp(status, {}, text.encode(), 1)
         with patch.dict(os.environ, values, clear=True):
             if adapter == "apikit":
                 ctx = {"secrets": {}, "scopes": {"Process": values, "User": user or {}, "Machine": machine or {}}, "timeout": 1, "paid": False}
@@ -165,6 +167,42 @@ class NaverProbeModeContract(unittest.TestCase):
                 with self.subTest(status=status, adapter=adapter):
                     self.assertEqual(1, len(calls))
                     self.assertNotEqual("OK", row.get("cls", row.get("classification")))
+
+    def test_official_query_and_sort_errors_are_request_shape_failures(self):
+        # NAVER webkr official contract: SE01=query, SE04=sort; neither is a credential/quota error.
+        for values in (HUB, LEGACY):
+            for code in ("SE01", "SE02", "SE03", "SE04", "SE05", "SE06"):
+                with self.subTest(mode="apihub" if values is HUB else "openapi", code=code):
+                    row, calls = self.exercise("apikit", values, status=404 if code == "SE05" else 400,
+                                               error_code=code)
+                    self.assertEqual(naver.common.BAD_SHAPE, row["cls"])
+                    self.assertEqual(code, row["code"])
+                    self.assertEqual(1, len(calls), "contract errors must not retry")
+
+    def test_malformed_or_unobserved_success_schema_is_not_healthy(self):
+        cases = [("not json", "invalid-search-json"), ("[]", "invalid-search-root"),
+                 ('{"items":{}}', "invalid-search-items"),
+                 ('{"items":[false]}', "invalid-search-items"),
+                 ("{}", "search-schema-unknown"),
+                 ('{"total":0}', "search-schema-unknown"),
+                 ('{"errorCode":"FUTURE_CODE"}', "search-schema-unknown")]
+        for body, reason in cases:
+            with self.subTest(reason=reason, body=body):
+                row, calls = self.exercise("apikit", HUB, response_text=body)
+                self.assertEqual(naver.common.UNKNOWN if reason == "search-schema-unknown"
+                                 else naver.common.BAD_SHAPE, row["cls"])
+                self.assertEqual(reason, row["detail"])
+                self.assertEqual(1, len(calls))
+
+    def test_valid_empty_and_additive_fields_remain_healthy(self):
+        for body in ('{"total":0,"items":[],"future":{}}',
+                     '{"total":1,"items":[{"title":"synthetic","future":1}],"future":true}',
+                     '{"total":"private body marker","items":[]}'):
+            with self.subTest(body=body):
+                row, calls = self.exercise("apikit", HUB, response_text=body)
+                self.assertEqual(naver.common.OK, row["cls"])
+                self.assertEqual(1, len(calls))
+                self.assertNotIn("private body marker", json.dumps(row))
 
     def test_invalid_endpoint_is_not_called(self):
         for _, (row, calls) in self.both(HUB | {"NAVER_APIHUB_BASE_URL": "https://example.org?invalid=value"}):
