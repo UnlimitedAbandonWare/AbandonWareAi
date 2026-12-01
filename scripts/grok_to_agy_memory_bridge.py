@@ -9,11 +9,13 @@ Generates:
   - data/agent-handoff/grokbot/sessions_index.json (structured registry for machine lookup)
 """
 import argparse
+from collections import deque
 import glob
 import json
 import os
 import re
 import sys
+import tempfile
 import time
 from datetime import datetime
 from urllib.parse import quote
@@ -35,10 +37,15 @@ def get_demo1_session_dir():
     for p in patterns:
         matches = glob.glob(p)
         if matches:
-            return matches[0]
+            return sorted(matches)[0]
     return os.path.join(SESSIONS_BASE, _ROOT_SESSION_KEY)
 
-def extract_chat_excerpts(session_dir, max_lines=500):
+def _err(errors, key, n=1):
+    if errors is not None:
+        errors[key] = errors.get(key, 0) + n
+
+
+def extract_chat_excerpts(session_dir, max_lines=500, errors=None):
     chat_file = os.path.join(session_dir, "chat_history.jsonl")
     first_prompt = ""
     last_user_prompt = ""
@@ -46,6 +53,7 @@ def extract_chat_excerpts(session_dir, max_lines=500):
     turns_count = 0
 
     if not os.path.exists(chat_file):
+        _err(errors, "chatHistoryMissing")
         return {"first_prompt": "", "last_user_prompt": "", "last_assistant_resp": "", "turn_count": 0}
 
     try:
@@ -71,9 +79,10 @@ def extract_chat_excerpts(session_dir, max_lines=500):
                     elif role in ("assistant", "model", "grok"):
                         last_assistant_resp = content_str[:250].replace("\n", " ")
                 except Exception:
+                    _err(errors, "chatHistoryBadJsonLines")
                     continue
     except Exception:
-        pass
+        _err(errors, "chatHistoryReadErrors")
 
     return {
         "first_prompt": first_prompt,
@@ -91,28 +100,37 @@ def _iso_to_epoch(value):
         return 0.0
 
 
-def _session_src_mtime(d):
+def _session_src_mtime(d, errors=None):
     """Newest mtime among the session dir and its source files."""
-    mtimes = [os.path.getmtime(d)]
+    mtimes = []
+    try:
+        mtimes.append(os.path.getmtime(d))
+    except OSError:
+        _err(errors, "sessionDirStatErrors")
     for name in ("summary.json", "chat_history.jsonl"):
         p = os.path.join(d, name)
-        if os.path.exists(p):
+        try:
             mtimes.append(os.path.getmtime(p))
-    return max(mtimes)
+        except OSError:
+            pass
+    return max(mtimes) if mtimes else 0.0
 
 
-def collect_sessions(prev_index=None, recent_window_sec=0.0):
+def collect_sessions(prev_index=None, recent_window_sec=0.0, errors=None):
     """Collect session metadata.
 
     With `prev_index` (a prior sessions_index.json dict) unchanged sessions —
     source mtime <= prev generatedAtUtc AND outside the recent window — reuse
     their stored entry instead of re-scanning chat_history.jsonl.
+    `errors`, when a dict is passed, accumulates per-source parse/omission
+    counters (only sessions actually re-scanned contribute).
     Returns (sessions, stats{"changed","reused"}).
     """
     session_root = get_demo1_session_dir()
     sessions = []
     stats = {"changed": 0, "reused": 0}
     if not os.path.exists(session_root):
+        _err(errors, "sessionsRootMissing")
         return sessions, stats
 
     prev_map = {}
@@ -128,7 +146,7 @@ def collect_sessions(prev_index=None, recent_window_sec=0.0):
         if not os.path.isdir(d):
             continue
         session_id = os.path.basename(d)
-        src_mtime = _session_src_mtime(d)
+        src_mtime = _session_src_mtime(d, errors)
         old = prev_map.get(session_id)
         if old is not None and src_mtime <= prev_epoch and src_mtime < recent_after:
             sessions.append(old)
@@ -159,6 +177,8 @@ def collect_sessions(prev_index=None, recent_window_sec=0.0):
             try:
                 with open(summary_path, "r", encoding="utf-8", errors="ignore") as f:
                     sdata = json.load(f)
+                    if not isinstance(sdata, dict):
+                        raise ValueError("summary_not_object")
                     meta["title"] = sdata.get("generated_title") or sdata.get("session_summary") or session_id
                     meta["summary"] = sdata.get("session_summary") or ""
                     meta["last_turn_summary"] = sdata.get("last_turn_summary") or ""
@@ -171,9 +191,11 @@ def collect_sessions(prev_index=None, recent_window_sec=0.0):
                     meta["head_commit"] = sdata.get("head_commit") or ""
                     meta["model"] = sdata.get("current_model_id") or ""
             except Exception:
-                pass
+                _err(errors, "summaryParseErrors")
+        else:
+            _err(errors, "summaryMissing")
 
-        excerpts = extract_chat_excerpts(d)
+        excerpts = extract_chat_excerpts(d, errors=errors)
         meta["first_prompt"] = excerpts["first_prompt"]
         meta["last_user_prompt"] = excerpts["last_user_prompt"]
         meta["last_assistant_resp"] = excerpts["last_assistant_resp"]
@@ -187,7 +209,7 @@ def collect_sessions(prev_index=None, recent_window_sec=0.0):
     sessions.sort(key=lambda x: x["updated_at"] or x["created_at"] or "", reverse=True)
     return sessions, stats
 
-def collect_memory_topics():
+def collect_memory_topics(errors=None):
     topics = []
     # Primary workspace only — workspaces of other/older roots are not read.
     primary_ws = os.path.join(MEMORY_BASE, "abandonwareai-b3bbd780", "topics")
@@ -195,6 +217,7 @@ def collect_memory_topics():
     seen = set()
     for ws_path, ws_type in [(primary_ws, "active")]:
         if not os.path.exists(ws_path):
+            _err(errors, "topicsWorkspaceMissing")
             continue
         for f in glob.glob(os.path.join(ws_path, "*.md")):
             name = os.path.basename(f)
@@ -214,22 +237,23 @@ def collect_memory_topics():
                     "content": content,
                 })
             except Exception:
-                pass
+                _err(errors, "topicReadErrors")
 
     return topics
 
-def collect_recent_prompts(limit=25):
+def collect_recent_prompts(limit=25, errors=None):
     """Read prompt_history.jsonl in the demo-1 session store.
 
     Each line is {"timestamp","session_id","prompt","is_bash"} — the raw user
     asks GrokBot received. First line only, truncated; these are excerpts, never
-    full paste bodies.
+    full paste bodies. Only the newest `limit` rows are retained in memory.
     """
     session_root = get_demo1_session_dir()
     ph = os.path.join(session_root, "prompt_history.jsonl")
-    rows = []
+    rows = deque(maxlen=limit if limit and limit > 0 else None)
     if not os.path.exists(ph):
-        return rows
+        _err(errors, "promptHistoryMissing")
+        return []
     try:
         with open(ph, "r", encoding="utf-8", errors="ignore") as f:
             for line in f:
@@ -239,6 +263,7 @@ def collect_recent_prompts(limit=25):
                 try:
                     row = json.loads(line)
                 except Exception:
+                    _err(errors, "promptHistoryBadJsonLines")
                     continue
                 if row.get("is_bash"):
                     continue
@@ -252,11 +277,11 @@ def collect_recent_prompts(limit=25):
                     "prompt": first_line[:200],
                 })
     except Exception:
-        pass
-    return rows[-limit:] if limit and len(rows) > limit else rows
+        _err(errors, "promptHistoryReadErrors")
+    return list(rows)
 
 
-def collect_observations():
+def collect_observations(errors=None):
     obs = []
     inbox = os.path.join(MEMORY_BASE, "abandonwareai-b3bbd780", "observations", "_inbox")
     if os.path.exists(inbox):
@@ -270,10 +295,35 @@ def collect_observations():
                     "content": content.strip()
                 })
             except Exception:
-                pass
+                _err(errors, "observationReadErrors")
+    else:
+        _err(errors, "observationsInboxMissing")
     return obs
 
-def build_sessions_index_json(sessions, topics, obs, prompts):
+def _write_text_atomic(path, text):
+    """Write `text` to `path` via a same-dir temp file + os.replace so readers
+    never observe a partially written index/doc/rule."""
+    directory = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".bridge-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        for attempt in range(2):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt:
+                    raise
+                time.sleep(.05)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def build_sessions_index_json(sessions, topics, obs, prompts, diagnostics=None):
     return {
         "schemaVersion": "awx.grok-agy-memory-bridge.v1",
         "generatedAtUtc": datetime.utcnow().isoformat() + "Z",
@@ -281,6 +331,9 @@ def build_sessions_index_json(sessions, topics, obs, prompts):
         "totalTopics": len(topics),
         "totalObservations": len(obs),
         "totalPromptsIndexed": len(prompts),
+        "latestSessionUpdatedAt": max((s.get("updated_at") or "" for s in sessions), default="") or None,
+        "latestSessionCreatedAt": max((s.get("created_at") or "" for s in sessions), default="") or None,
+        "diagnostics": diagnostics or {},
         "sessions": sessions,
         "topics": [{k: v for k, v in t.items() if k != "content"} for t in topics],
         "observations": obs,
@@ -302,7 +355,7 @@ def build_memory_index_doc(sessions, topics, obs, prompts):
         "## 2. Active Standing Facts & Rules (from Grok standing contract)",
         f"- **Project Root**: `{ROOT}`",
         "- **Sole Remote**: `AbandonWareAi` (sole origin; no other remote is used).",
-        "- **RTX 3090 Power Issue**: **RESOLVED 2026-09-24** → Local GPU lane is preferred first choice.",
+        "- **RTX 3090 Hardware Power**: **RESOLVED 2026-09-24** → Heavy local harness/Ollama work may use GPU; product/model routing follows LIVE_STATE (AUTH > API > local fallback).",
         "- **Prototype Light**: Anonymous-first vibe coding (`demo.interview.enabled=false`), no auth friction.",
         "- **Conditional Local Git**: `status`/`diff`, selective `add` of owned paths, staged-blob scan, one local commit. Never unguided push/clean.",
         "- **Multi-Session Coexistence**: Only one live RAG/ForceRestart owner; shared work uses `agent_scope_lease.py` and `work_journal.py`.",
@@ -381,6 +434,7 @@ def build_rule_content(sessions, topics, obs, prompts):
         "<!-- BEGIN GROKBOT-SESSION-MEMORY-FOR-AGY -->",
         "# GrokBot Session Memory Bridge for Antigravity CLI",
         f"<!-- Synced: {now_str} | Sessions: {len(sessions)} | Topics: {len(topics)} -->",
+        "> Recall-only snapshot (never current truth); re-verify live files & `data/agent-handoff/LIVE_STATE.md` before acting.",
         "",
         "## GrokBot Standing Context & Shared Memory",
         f"- GrokBot and Antigravity CLI share the Project Root: `{ROOT}`.",
@@ -394,23 +448,31 @@ def build_rule_content(sessions, topics, obs, prompts):
         "- **ma312in / Adaptive Wait**: ChatWorkflow & timeout layers split; Codex owns product Java; Grok/agy assists via diagnostic probes.",
         "- **Clean MAX-PUSH Dynamic Rail** (2026-10-11 종료): Tools-only dynamic push rail; product Java stays with Codex.",
         "- **Agent Port Lease**: Dynamic port acquire/release (`demo1-agent-port-lease`).",
-        "- **RTX 3090**: Hardware power resolved 2026-09-24. Local Ollama GPU lane is primary.",
+        "- **RTX 3090**: Hardware resolved 2026-09-24. Local GPU lane available for heavy local runs; model priority stays AUTH > API > local fallback (`LIVE_STATE.md`).",
         "",
         "## GrokBot Recent High-Impact Sessions",
     ]
 
-    for s in sessions[:8]:
+    kept_sessions = []
+    for s in sessions:
+        title = (s.get("title") or "").strip()
+        summary = (s.get("last_turn_summary") or s.get("summary") or "").strip()
+        is_uuid_title = (len(title) == 36 and title.count("-") == 4
+                         and all(ch in "0123456789abcdefABCDEF-" for ch in title))
+        if (not title or is_uuid_title) and not summary:
+            continue
+        kept_sessions.append((s, summary[:80]))
+        if len(kept_sessions) >= 6:
+            break
+    for s, summary in kept_sessions:
         updated = s["updated_at"][:10] if s["updated_at"] else ""
-        lines.append(f"- `[{updated}]` **{s['title']}** (`{s['id']}`): {s['last_turn_summary'] or s['summary'][:80]}")
+        lines.append(f"- `[{updated}]` **{s['title']}** (`{s['id']}`): {summary}")
 
     if prompts:
         lines.extend([
             "",
-            "## Latest user asks to GrokBot (excerpts)",
+            f"- Prompt history excerpts ({len(prompts)} indexed) live on-demand in `docs/GROKBOT_MEMORY_INDEX.md` (`grok_to_agy_memory_bridge.py prompts`).",
         ])
-        for p in prompts[-5:]:
-            ts = p["timestamp"][:10] if p["timestamp"] else ""
-            lines.append(f"- `[{ts}]` {p['prompt'][:80]} (`{p['session_id'][:12]}...`)")
 
     lines.extend([
         "",
@@ -433,22 +495,35 @@ def run_sync(incremental=False, window_hours=24):
     print("[bridge] Collecting GrokBot sessions...")
     t0 = time.time()
     stats = {"mode": "full", "changed": None, "reused": 0}
+    errors = {}
     prev_index = None
+    if os.path.exists(OUTPUT_JSON):
+        try:
+            with open(OUTPUT_JSON, "r", encoding="utf-8") as f:
+                prev_index = json.load(f)
+        except Exception:
+            prev_index = None
+            _err(errors, "previousIndexUnreadable")
+    sessions_root = get_demo1_session_dir()
+    if not os.path.exists(sessions_root) and (prev_index or {}).get("sessions"):
+        print(f"[bridge] sessions root unavailable: {sessions_root}")
+        print("[bridge] preserving existing index/doc/rule (not overwritten)")
+        stats["indexPreserved"] = True
+        stats["elapsedSeconds"] = round(time.time() - t0, 3)
+        return (prev_index.get("sessions") or [],
+                prev_index.get("topics") or [],
+                prev_index.get("observations") or [],
+                stats)
     if incremental:
         stats["mode"] = "incremental"
         stats["windowHours"] = window_hours
-        if os.path.exists(OUTPUT_JSON):
-            try:
-                with open(OUTPUT_JSON, "r", encoding="utf-8") as f:
-                    prev_index = json.load(f)
-            except Exception:
-                prev_index = None
         if not (prev_index or {}).get("sessions"):
             prev_index = None
             print("[bridge] no usable previous index -> full collect")
     sessions, cstats = collect_sessions(
         prev_index=prev_index,
-        recent_window_sec=window_hours * 3600 if incremental else 0.0)
+        recent_window_sec=window_hours * 3600 if incremental else 0.0,
+        errors=errors)
     stats.update(cstats)
     stats["elapsedSeconds"] = round(time.time() - t0, 3)
     if incremental and prev_index is not None:
@@ -457,30 +532,38 @@ def run_sync(incremental=False, window_hours=24):
     print(f"[bridge] Found {len(sessions)} sessions.")
 
     print("[bridge] Collecting GrokBot memory topics & observations...")
-    topics = collect_memory_topics()
-    obs = collect_observations()
-    prompts = collect_recent_prompts()
+    topics = collect_memory_topics(errors=errors)
+    obs = collect_observations(errors=errors)
+    prompts = collect_recent_prompts(errors=errors)
     print(f"[bridge] Found {len(topics)} topics, {len(obs)} observations, {len(prompts)} recent prompts.")
+
+    diagnostics = dict(errors)
+    diagnostics["sessionsRoot"] = sessions_root
+    diagnostics["errorTotal"] = sum(v for v in errors.values() if isinstance(v, int))
+    stats["diagnostics"] = diagnostics
+    if diagnostics["errorTotal"]:
+        detail = ", ".join(f"{k}={v}" for k, v in sorted(errors.items()))
+        print(f"[bridge] diagnostics: {diagnostics['errorTotal']} issue(s): {detail}")
+    else:
+        print("[bridge] diagnostics: 0 parse errors/omissions")
 
     # 1. JSON
     os.makedirs(os.path.dirname(OUTPUT_JSON), exist_ok=True)
-    data = build_sessions_index_json(sessions, topics, obs, prompts)
-    with open(OUTPUT_JSON, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
+    data = build_sessions_index_json(sessions, topics, obs, prompts,
+                                     diagnostics=diagnostics)
+    _write_text_atomic(OUTPUT_JSON, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
     print(f"[bridge] Wrote JSON index: {OUTPUT_JSON}")
 
     # 2. DOC
     os.makedirs(os.path.dirname(OUTPUT_DOC), exist_ok=True)
     doc_text = build_memory_index_doc(sessions, topics, obs, prompts)
-    with open(OUTPUT_DOC, "w", encoding="utf-8") as f:
-        f.write(doc_text)
+    _write_text_atomic(OUTPUT_DOC, doc_text)
     print(f"[bridge] Wrote Memory Doc: {OUTPUT_DOC}")
 
     # 3. RULE for agy
     os.makedirs(os.path.dirname(OUTPUT_RULE), exist_ok=True)
     rule_text = build_rule_content(sessions, topics, obs, prompts)
-    with open(OUTPUT_RULE, "w", encoding="utf-8") as f:
-        f.write(rule_text)
+    _write_text_atomic(OUTPUT_RULE, rule_text)
     print(f"[bridge] Wrote Antigravity CLI Rule: {OUTPUT_RULE}")
 
     return sessions, topics, obs, stats

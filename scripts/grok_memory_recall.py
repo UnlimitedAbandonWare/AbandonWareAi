@@ -13,7 +13,6 @@ keyword score with a small recency bonus.
 Usage:
   python -B scripts/grok_memory_recall.py "<keyword>" [--limit 3] [--json]
 """
-import argparse
 import json
 import os
 import re
@@ -23,6 +22,21 @@ from datetime import datetime, timezone
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 SESSIONS_INDEX = os.path.join(ROOT, "data", "agent-handoff", "grokbot", "sessions_index.json")
 BRIEFS_JSONL = os.path.join(ROOT, "data", "agent-handoff", "brief-registry", "briefs.jsonl")
+
+_WS_RE = re.compile(r"\s+")          # _oneline / query split 공용
+
+_USAGE = """usage: grok_memory_recall.py [-h] <query> [--limit N] [--json]
+
+GrokBot episodic recall engine (read-only, $0 local): sessions_index.json
++ brief-registry/briefs.jsonl 키워드 검색, 가중 점수 + recency 순위.
+
+positional arguments:
+  query       keyword(s) to recall
+
+options:
+  -h, --help  show this help message and exit
+  --limit N   max hits (default 3)
+  --json      emit hits as a JSON array"""
 
 
 def _read_json(path):
@@ -57,7 +71,7 @@ def _to_dt(value):
 
 
 def _oneline(text, n=90):
-    text = re.sub(r"\s+", " ", str(text or "")).strip()
+    text = _WS_RE.sub(" ", str(text or "")).strip()
     return text if len(text) <= n else text[: n - 1].rstrip() + "~"
 
 
@@ -145,7 +159,7 @@ def recall(query, limit=3, root=ROOT, now=None):
     Returns a list of dicts: {kind, ref, when, line, score}. Empty query or
     no matches -> []. Never raises on missing index files.
     """
-    terms = [t for t in re.split(r"\s+", str(query or "").lower()) if t]
+    terms = [t for t in _WS_RE.split(str(query or "").lower()) if t]
     if not terms:
         return []
     base = os.path.join(root, "data", "agent-handoff")
@@ -173,6 +187,11 @@ def main(argv=None):
             stream.reconfigure(errors="replace")
         except Exception:
             pass
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv in (["-h"], ["--help"]):
+        print(_USAGE)
+        return 0
+    import argparse
     parser = argparse.ArgumentParser(description="GrokBot episodic recall")
     parser.add_argument("query", help="keyword(s) to recall")
     parser.add_argument("--limit", type=int, default=3)

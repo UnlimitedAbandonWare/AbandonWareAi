@@ -294,7 +294,7 @@ def build_primer(fmt="markdown", max_chars=DEFAULT_MAX_CHARS):
                       "activeLeases": sum(l["status"] == "active" for l in t1["leases"]),
                       "journals": len(t1["journals"]), "gitDirty": t1["gitDirty"]}
         data["t2"] = dict(episodic_counts, omitted=True)
-        data["t3"] = {"omitted": True}
+        data["t3"] = {"projectRoot": data["t3"]["projectRoot"], "omitted": True}
         out = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
         if len(out) > max_chars:
             out = json.dumps({"maxChars": max_chars, "truncated": True}, separators=(",", ":"))

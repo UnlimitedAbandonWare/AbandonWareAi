@@ -10,6 +10,7 @@ const failureLine = text => {
     .find(l => l.includes('source-edit-child-'));
   return line ? tail(line.trim(), 600) : '';
 };
+const transientTransport = error => ['ECONNRESET', 'EPIPE', 'ETIMEDOUT'].includes(error?.code);
 function canonical(value) {
   const p = String(value).replace(/\\/g, '/');
   if (!p || p.startsWith('/') || p.includes(':') || p.split('/').some(x => !x || x === '.' || x === '..'))
@@ -26,6 +27,13 @@ function patchPaths(patch) {
 }
 function command(options, action, fingerprint, expectedInputDigest) {
   const script = options.root.replace(/\\/g, '/') + '/__patch_drop__/source_edit_session.ps1';
+  const ownerPid = action === 'begin' ? options.ownerProcessId : undefined;
+  const candidatePid = action === 'begin' && ownerPid == null ? options.ownerProcessCandidateId : undefined;
+  for (const pid of [ownerPid, candidatePid]) {
+    if (pid != null && (!Number.isInteger(pid) || pid < 1 || pid > 2147483647)) {
+      throw new Error('invalid-owner-process-id');
+    }
+  }
   const resume = options.resume;
   const resumeChild = action === 'resume-check' ? '& python -B '
     + quote(options.root.replace(/\\/g,'/') + '/scripts/lease_resume_check.py')
@@ -42,7 +50,11 @@ function command(options, action, fingerprint, expectedInputDigest) {
     + ' -Role desktop -Topic ' + quote(options.topic) + ' -OwnerId ' + quote(options.owner)
     + ' -TargetManifest ' + quote(options.manifest)
     + (options.task ? ' -TaskId ' + quote(options.task) : '')
+    + (ownerPid == null ? '' : ' -OwnerProcessId ' + ownerPid)
+    + (candidatePid == null ? '' : ' -OwnerProcessCandidateId ' + candidatePid)
     + (fingerprint ? ' -LeaseFingerprint ' + quote(fingerprint) : '')
+    + (options.acquisitionId && (action === 'begin' || (action === 'end' && !fingerprint))
+      ? ' -GuardedAcquisitionId ' + quote(options.acquisitionId) : '')
     + (action === 'verify' ? ' -RequireAbsentTargets' : '')
     + (action === 'begin' ? ' -Json' : '') + '; exit $LASTEXITCODE';
   // Read the actual child Process.ExitCode, never an inherited LASTEXITCODE in
@@ -83,6 +95,11 @@ try {
 }
 async function guardedSourceEdit(tools, options) {
   options = {...options, resume: options.resume && JSON.parse(JSON.stringify(options.resume))};
+  if (options.ownerProcessId == null && typeof process !== 'undefined' && process.versions?.node) {
+    // A local adapter may spawn the shell itself. The native lease checks that
+    // ancestry, so a bridge process on a different execution path stays unbound.
+    options.ownerProcessCandidateId = process.pid;
+  }
   const root = String(options.root || '').replace(/\\/g,'/').replace(/\/+$/,'');
   if (!/^[a-zA-Z0-9_.-]+$/.test(options.topic) || !options.owner || !options.manifest
     || !/^[a-zA-Z]:\//.test(root)
@@ -96,7 +113,7 @@ async function guardedSourceEdit(tools, options) {
     result.reason = 'resume-baseline-required';
     return result;
   }
-  let receipt;
+  let receipt, acquisitionUncertain = false;
   let renewalTimer, renewalInFlight, stopped = false, renewalPaused = false, renewalFailure = null, renewalCount = 0;
   const interval = options.renewIntervalMs ?? 30000;
   if (!Number.isFinite(interval) || interval < 10) throw new Error('invalid-renewal-interval');
@@ -167,27 +184,44 @@ async function guardedSourceEdit(tools, options) {
   let chunks = [];
   try {
     if (!writable()) return result;
-    // Keep all chunks including output before an asynchronous yield.
-    let begun = await run('begin');
-    chunks.push(begun.output || '');
-    while (begun.session_id && begun.exit_code == null) {
-      begun = await tools.write_stdin({session_id: begun.session_id, chars: '', yield_time_ms: 1000, max_output_tokens: 2000});
-      chunks.push(begun.output || '');
+    // Pick the cleanup identity before the subprocess can publish a lease.
+    if (typeof process !== 'undefined' && process.versions?.node) {
+      options.acquisitionId = require('node:crypto').randomUUID().replace(/-/g, '');
+    } else {
+      const id = await tools.exec_command({cmd: "[guid]::NewGuid().ToString('N')", workdir: root,
+        yield_time_ms: 10000, max_output_tokens: 100});
+      options.acquisitionId = id.exit_code === 0 ? (id.output || '').trim() : '';
+    }
+    if (!/^[a-f0-9]{32}$/.test(options.acquisitionId)) {
+      result.reason = 'acquisition-identity-unavailable';
+      return result;
+    }
+    if (!writable()) return result;
+    let begun;
+    try {
+      begun = await completed('begin');
+    } catch (error) {
+      if (!transientTransport(error)) throw error;
+      acquisitionUncertain = true;
+      result.reason = 'acquisition-transport-unconfirmed';
+      return result;
     }
     result.beginExitCode = begun.exit_code ?? null;
     if (begun.exit_code !== 0) {
       result.timedOut = begun.exit_code === 124;
+      acquisitionUncertain = result.timedOut;
       result.outputTail = tail(chunks.join(''));
       result.failureLine = failureLine(chunks.join(''));
       return result;
     }
-    const row = chunks.join('').split(/\r?\n/).find(line => line.startsWith('{') && line.includes('awx.source-edit-acquired.v1'));
-    receipt = row ? JSON.parse(row) : null;
+    const row = begun.output.split(/\r?\n/).find(line => line.startsWith('{') && line.includes('awx.source-edit-acquired.v1'));
+    try { receipt = row ? JSON.parse(row) : null; } catch { receipt = null; }
     if (!receipt || receipt.acquired !== true || receipt.topic !== options.topic
       || !/^[a-f0-9]{32}$/.test(receipt.leaseId)
       || String(receipt.root || '').replace(/\\/g,'/').replace(/\/+$/,'').toLowerCase()
         !== options.root.replace(/\\/g,'/').replace(/\/+$/,'').toLowerCase()
       || receipt.taskId !== (options.task || '')
+      || !Array.isArray(receipt.writePaths)
       || !/^[a-f0-9]{64}$/.test(receipt.fingerprint) || !/^[a-f0-9]{64}$/.test(receipt.manifestHash)) {
       receipt = null;
       result.reason = 'fresh-acquisition-receipt-missing';
@@ -281,10 +315,20 @@ async function guardedSourceEdit(tools, options) {
     clearTimeout(renewalTimer);
     if (renewalInFlight) await renewalInFlight;
     if (result.editCompleted && !writable()) result.status = 'hold';
-    if (receipt) {
-      const ended = await completed('end', receipt.fingerprint);
-      result.releaseExitCode = ended.exit_code ?? null;
-      result.released = ended.exit_code === 0;
+    if (receipt || acquisitionUncertain || result.beginExitCode === 0) {
+      const end = () => completed('end', receipt?.fingerprint);
+      let ended;
+      try {
+        try { ended = await end(); }
+        catch (error) {
+          if (!transientTransport(error)) throw error;
+          ended = await end();
+        }
+      } catch { result.releaseReason = 'release-transport-unconfirmed'; }
+      result.releaseExitCode = ended?.exit_code ?? null;
+      // For an unsettled begin, absence during cleanup cannot exclude a late begin.
+      result.released = ended?.exit_code === 0 && (!acquisitionUncertain
+        || ended.output.includes('source-edit-locks=0'));
       if (!result.released) result.status = 'hold';
     }
   }

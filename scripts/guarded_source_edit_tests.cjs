@@ -15,6 +15,13 @@ test('pre-edit verify uses strict absent target checks',()=>{
   assert.match(command(options,'verify','a'.repeat(64)),/ -RequireAbsentTargets/);
   assert.doesNotMatch(command(options,'end','a'.repeat(64)),/ -RequireAbsentTargets/);
 });
+test('a supplied durable owner PID is forwarded only on begin',()=>{
+  const bound = {...options,ownerProcessId:12345};
+  assert.match(command(bound,'begin'),/ -OwnerProcessId 12345(?: |;)/);
+  assert.doesNotMatch(command(bound,'verify'),/ -OwnerProcessId/);
+  assert.doesNotMatch(command(options,'begin'),/ -OwnerProcessId/);
+  assert.throws(()=>command({...bound,ownerProcessId:'1; exit'},'begin'),/invalid-owner-process-id/);
+});
 for(const root of ['.','C:/fixture/../fixture'])
   test(`noncanonical root ${root} is rejected before acquisition`,async()=>{
     let commands=0,edits=0;
@@ -41,13 +48,36 @@ test('real scoped lease: one edit, normal release, foreign lease unchanged',asyn
   const tools={exec_command:async(args)=>{
     const r=spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',args.cmd],{cwd:dir,encoding:'utf8',timeout:35000});
     assert.ifError(r.error);return {exit_code:r.status,output:r.stdout};
-  },apply_patch:async()=>{calls++;fs.writeFileSync(file,'new');return {exit_code:0}}};
+  },apply_patch:async()=>{
+    calls++;
+    const recordPath=path.join(dir,'__patch_drop__','source-edit-locks','fixture.lock','lease.json');
+    const record=JSON.parse(fs.readFileSync(recordPath,'utf8').replace(/^\uFEFF/,''));
+    assert.equal(record.ownerProcessId,process.pid);
+    assert.ok(record.ownerProcessStartedAtUtc);
+    fs.writeFileSync(file,'new');
+    return {exit_code:0};
+  }};
   try {
     const passed=await guardedSourceEdit(tools,{...options,root:dir,manifest});
     assert.equal(passed.status,'applied',JSON.stringify(passed));assert.equal(calls,1);assert.equal(passed.released,true);
     assert.equal(fs.existsSync(path.join(dir,'__patch_drop__','source-edit-locks','fixture.lock')),false);
     fs.writeFileSync(file,'old');
     calls=0;
+    const localLock=path.join(dir,'__patch_drop__','source-edit-locks','fixture.lock');
+    const localOptions={...options,root:dir,manifest,owner:'소유자'};
+    for (const output of ['', '{"schema":"awx.source-edit-acquired.v1",']) {
+      const lost=await guardedSourceEdit({...tools,exec_command:async args=>{
+        const reply=await tools.exec_command(args);
+        if (!args.cmd.includes(' -Action begin ') || reply.exit_code!==0) return reply;
+        assert.ok(fs.existsSync(localLock));
+        return {...reply,output};
+      }},localOptions);
+      assert.equal(lost.reason,'fresh-acquisition-receipt-missing');
+      assert.equal(lost.released,true,JSON.stringify(lost));
+      assert.equal(fs.existsSync(localLock),false);
+      assert.equal(calls,0);
+    }
+    assert.equal(fs.readFileSync(file,'utf8'),'old');
     const wrongOwnerTools={...tools,exec_command:async(args)=>tools.exec_command({
       ...args,cmd:args.cmd.includes(' -Action verify ')?command({...options,root:dir,manifest,owner:'wrong-owner'},'verify'):args.cmd
     })};
@@ -63,6 +93,26 @@ test('real scoped lease: one edit, normal release, foreign lease unchanged',asyn
     assert.deepEqual(fs.readFileSync(lease),before);
     const row=JSON.parse(foreign.output.trim());
     assert.equal((await tools.exec_command({cmd:command({...options,root:dir,manifest,topic:'foreign',owner:'other-owner'},'end',row.fingerprint)})).exit_code,0);
+    const currentOptions={...options,root:dir,manifest,acquisitionId:'4'.repeat(32)};
+    const current=await tools.exec_command({cmd:command(currentOptions,'begin')});
+    assert.equal(current.exit_code,0);
+    const leaseRecord=path.join(localLock,'lease.json');
+    const currentBytes=fs.readFileSync(leaseRecord);
+    const delayed=await tools.exec_command({cmd:command({...currentOptions,acquisitionId:'5'.repeat(32)},'end')});
+    assert.equal(delayed.exit_code,3);
+    assert.deepEqual(fs.readFileSync(leaseRecord),currentBytes);
+    assert.equal((await tools.exec_command({cmd:command(currentOptions,'end') })).exit_code,0);
+    const events=path.join(dir,'__patch_drop__','source-edit-events');
+    fs.renameSync(events,events+'.fixture-backup');
+    fs.writeFileSync(events,'file obscures event directory');
+    try {
+      const incomplete=await tools.exec_command({cmd:command(currentOptions,'begin')});
+      assert.notEqual(incomplete.exit_code,0);
+      assert.equal(fs.existsSync(localLock),false,'failed acquisition must not leave a live generation');
+    } finally {
+      fs.unlinkSync(events);
+      fs.renameSync(events+'.fixture-backup',events);
+    }
     const created = path.join(dir,'new.txt');
     fs.writeFileSync(manifest,JSON.stringify({targets:[{path:'new.txt',sha256:null}]}));
     calls=0;
@@ -90,22 +140,42 @@ async function scenario(codes, output=receipt, opts={}) {
 }
 for (const [label,code] of [['exit 7',7],['timeout',124],['owner mismatch',3],['unknown exit',undefined]]) {
   test(`failed acquisition ${label}: edit tool never invoked`,async()=>{
-    const r=await scenario([code]);assert.equal(r.calls,0);assert.equal(r.text,'old');assert.equal(r.commands,1);
+    const r=await scenario([code]);assert.equal(r.calls,0);assert.equal(r.text,'old');
+    assert.equal(r.commands,code===124?2:1);
+    assert.equal(r.result.released,false);
   });
 }
-test('zero exit without fresh acquisition receipt cannot edit or release an unknown lease',async()=>{
-  const r=await scenario([0],'');assert.equal(r.calls,0);assert.equal(r.commands,1);assert.equal(r.text,'old');
+test('zero exit without fresh acquisition receipt only attempts bound cleanup',async()=>{
+  const r=await scenario([0,3],'');
+  assert.equal(r.calls,0);assert.equal(r.commands,2);assert.equal(r.text,'old');
+  assert.equal(r.result.released,false);
 });
 for(const mismatch of [{root:'C:/other'},{taskId:'older-task'},{leaseId:''}])
   test(`receipt identity mismatch ${Object.keys(mismatch)[0]} never edits`,async()=>{
     const r=await scenario([0,0,0],JSON.stringify({...JSON.parse(receipt),...mismatch}));
-    assert.equal(r.calls,0);assert.equal(r.text,'old');assert.equal(r.commands,1);
+    assert.equal(r.calls,0);assert.equal(r.text,'old');assert.equal(r.commands,2);
   });
 for (const code of [7,124,3]) test(`failed immediate verification ${code} blocks edit and releases only bound lease`,async()=>{
   const r=await scenario([0,code,0]);assert.equal(r.calls,0);assert.equal(r.text,'old');assert.equal(r.commands,3);assert.equal(r.result.released,true);
 });
 test('valid current lease edits once then releases',async()=>{
   const r=await scenario([0,0,0]);assert.equal(r.calls,1);assert.equal(r.text,'new');assert.equal(r.result.released,true);
+});
+test('transient end transport failure retries the exact fingerprint and preserves the edit error',async()=>{
+  const editFailure=new Error('write refused');
+  const ends=[];
+  await assert.rejects(()=>guardedSourceEdit({
+    exec_command:async({cmd})=>{
+      if (cmd.includes(' -Action end ')) {
+        ends.push(cmd);
+        if (ends.length===1) throw Object.assign(new Error('transport reset'),{code:'ECONNRESET'});
+      }
+      return {exit_code:0,output:cmd.includes(' -Action begin ')?receipt:''};
+    },
+    apply_patch:async()=>{throw editFailure;}
+  },options),error=>error===editFailure && error.editResult.released===true);
+  assert.equal(ends.length,2);
+  assert.equal(ends[0],ends[1]);
 });
 test('waited resume without an immutable baseline cannot acquire or edit',async()=>{
   const r=await scenario([0,0,0],receipt,{waited:true});

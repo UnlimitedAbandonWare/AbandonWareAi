@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import re
@@ -542,6 +543,71 @@ def emit(text):
     sys.stdout.write(redact(text) + "\n")
 
 
+# ---------- 에러 핑거프린트·중복 압축 ----------
+
+ERROR_RE = re.compile(
+    r"(traceback|exception|error|errno|failed|failure|fatal|caused by"
+    r"|stack ?trace|at\s+[\w.$]+\(|panic:|unhandled)", re.I)
+_UUID_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}"
+    r"-[0-9a-fA-F]{12}\b")
+_TS_RE = re.compile(
+    r"\b\d{4}[-/]\d{2}[-/]\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?"
+    r"(Z|[+-]\d{2}:?\d{2})?)?\b")
+_WINPATH_RE = re.compile(r"\b[A-Za-z]:\\[^\s'\"]+")
+_UNIXPATH_RE = re.compile(r"(?<![\w.])(?:/[\w.\-~]+){2,}/?")
+_HEXADDR_RE = re.compile(r"\b0x[0-9a-fA-F]+\b")
+_LONGHEX_RE = re.compile(r"\b[0-9a-fA-F]{16,}\b")
+_QUOTED_RE = re.compile(r"(['\"])(?:(?!\1).){0,80}?\1")
+_NUM_RE = re.compile(r"\b\d+\b")
+_WS_RE = re.compile(r"\s+")
+
+
+def normalize_trace(text) -> str:
+    """에러/스택트레이스 정규화 — 변동부 마스킹 후 소문자 한 줄.
+
+    UUID·시각·경로·16진을 숫자보다 먼저 지워야 남은 자릿수만 `#`으로
+    뭉개진다. 인용 문자열은 `'?'`/`"?"`로 통일해 값 차이를 지운다.
+    """
+    s = _WS_RE.sub(" ", str(text or "")).strip()
+    s = _UUID_RE.sub("<uuid>", s)
+    s = _TS_RE.sub("<ts>", s)
+    s = _WINPATH_RE.sub("<path>", s)
+    s = _UNIXPATH_RE.sub("<path>", s)
+    s = _HEXADDR_RE.sub("0x#", s)
+    s = _LONGHEX_RE.sub("<hex>", s)
+    s = _QUOTED_RE.sub(lambda m: m.group(1) + "?" + m.group(1), s)
+    s = _NUM_RE.sub("#", s)
+    return s.lower()
+
+
+def trace_fingerprint(text) -> str:
+    """정규화 트레이스의 sha256 앞 12hex — 중복 에러 그룹 키."""
+    return hashlib.sha256(
+        normalize_trace(text).encode("utf-8")).hexdigest()[:12]
+
+
+def is_errorish(r) -> bool:
+    """레코드(title+thumb)가 에러·예외 흔적인지 휴리스틱 판정."""
+    return bool(ERROR_RE.search(
+        (r.get("title") or "") + " " + (r.get("thumb") or "")))
+
+
+def compress_errors(items, key=None):
+    """항목 목록 → 핑거프린트 그룹 [{fingerprint,count,items}] (첫 등장 순)."""
+    keyfn = key or (lambda x: x)
+    groups, seq = {}, []
+    for it in items:
+        fp = trace_fingerprint(keyfn(it))
+        g = groups.get(fp)
+        if g is None:
+            g = groups[fp] = {"fingerprint": fp, "count": 0, "items": []}
+            seq.append(fp)
+        g["count"] += 1
+        g["items"].append(it)
+    return [groups[fp] for fp in seq]
+
+
 def _stats_default():
     return {"appBlobs": 0, "skippedUndecodable": 0, "skippedNonAllowlist": 0,
             "ioErrors": 0, "parseErrors": 0, "appDirErrors": 0,
@@ -673,6 +739,38 @@ def cmd_devin_pack(args):
     return 0
 
 
+def cmd_errors(args):
+    """에러성 레코드만 골라 핑거프린트별로 중복 압축해 보고."""
+    roots = default_roots(args.root)
+    stats = _stats_default()
+    records = collect(roots, source="all",
+                      no_app_cache=args.no_app_cache, stats=stats)
+    errs = [r for r in records if is_errorish(r)]
+    groups = compress_errors(
+        errs, key=lambda r: (r["title"] or "") + " | " + (r["thumb"] or ""))
+    groups.sort(key=lambda g: (-g["count"], g["fingerprint"]))
+    if args.json:
+        payload = {"schemaVersion": SCHEMA, "errors": len(errs),
+                   "unique": len(groups),
+                   "groups": [{"fingerprint": g["fingerprint"],
+                               "count": g["count"],
+                               "ids": [x["id"] for x in g["items"][:8]],
+                               "sample": redact(thumb(
+                                   g["items"][0]["title"] + " | "
+                                   + g["items"][0]["thumb"], 200))}
+                              for g in groups[: args.limit]]}
+        emit(json.dumps(payload, ensure_ascii=False, indent=1))
+        return 0
+    for g in groups[: args.limit]:
+        top = g["items"][0]
+        emit(f"[{g['fingerprint']}] x{g['count']} "
+             f"[{top['source']}/{top['kind']}] {top['title']} "
+             f"| {top['thumb']}")
+    emit(f"-- errors={len(errs)} unique={len(groups)} "
+         f"records={len(records)}")
+    return 0
+
+
 def main(argv=None):
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -705,6 +803,12 @@ def main(argv=None):
     d.add_argument("--no-app-cache", action="store_true")
     d.add_argument("--out", default=None)
     d.set_defaults(fn=cmd_devin_pack)
+
+    e = sub.add_parser("errors", help="에러 핑거프린트 중복 압축 표")
+    e.add_argument("--limit", type=int, default=20)
+    e.add_argument("--no-app-cache", action="store_true")
+    e.add_argument("--json", action="store_true")
+    e.set_defaults(fn=cmd_errors)
 
     args = ap.parse_args(argv)
     return args.fn(args)

@@ -1,4 +1,16 @@
-"""Pure, redacted Java catch classification shared by Harmony consumers."""
+"""Pure, redacted Java catch-block classification shared by Harmony consumers.
+
+Classifies each ``catch`` in a Java source string by reason code
+(LOCAL_BREADCRUMB, EMPTY_POLL_TIMEOUT, TERMINAL_FAILURE_CLOSE,
+NAMED_BOUNDED_CONTRACT, DEFERRED_RETHROW, NO_LOCAL_BREADCRUMB) with no
+I/O, network, or writes; evidence rows carry file/line/type only, never
+source text.
+
+Usage (library; the CLI consumer is harmony_pressure_report.py):
+    from harmony_catch_contract import classify_java_catches, summarize_catches
+
+Output: tuple[CatchEvidence] plus aggregated summary counts.
+"""
 
 from __future__ import annotations
 
@@ -8,6 +20,9 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 
+# Named whitelist for NAMED_BOUNDED_CONTRACT: (repo-relative file, method name)
+# -> (catch-header exception regex, catch-body regex). Empty body regex means
+# the body must be empty.
 HARMONY_BOUNDED_CATCH_CONTRACTS: dict[tuple[str, str], tuple[str, str]] = {
     (
         "main/java/com/abandonware/ai/agent/orchestrator/subagent/GlmActivationStateMachine.java",
@@ -128,6 +143,9 @@ HARMONY_BOUNDED_CATCH_CONTRACTS: dict[tuple[str, str], tuple[str, str]] = {
     ),
 }
 
+# Any of these tokens inside a catch body counts as a "local breadcrumb":
+# logging/tracing calls, counters, suppression recording, interrupt restore,
+# rethrow helpers, or explicit error-path recording.
 _LOCAL_BREADCRUMB_RE = re.compile(
     r"TraceStore|DebugEventStore|log\.|logger\.|LOG\.|System\.err|console\.debug|throw\s+|checkpoint|AWX|"
     r"Thread\.currentThread\s*\(\s*\)\.interrupt\s*\(|outcomes\.put\s*\(|diagnostics\.add\s*\(|"
@@ -163,6 +181,8 @@ _LOCAL_BREADCRUMB_RE = re.compile(
     r"(?:ParsedIntegral|BoundedJson)\.invalid\s*\("
 )
 
+# Block comments, line comments, text blocks, and string/char literals so
+# catch scanning never matches commented-out or literal text.
 _JAVA_NON_CODE_RE = re.compile(
     r'/\*.*?\*/|//[^\n\r]*|""".*?"""|"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])+\'',
     re.DOTALL,
@@ -171,6 +191,8 @@ _JAVA_NON_CODE_RE = re.compile(
 
 @dataclass(frozen=True)
 class CatchEvidence:
+    """One classified catch block: file, 1-based line, caught-type class, reason code."""
+
     path: str
     line: int
     caught_type_class: str
@@ -178,6 +200,7 @@ class CatchEvidence:
 
 
 def strip_java_comments_and_strings_preserve_lines(text: str) -> str:
+    """Blank out Java comments and string literals while preserving line offsets."""
     def blank(match: re.Match[str]) -> str:
         return "".join("\n" if char == "\n" else " " for char in match.group(0))
 
@@ -185,6 +208,7 @@ def strip_java_comments_and_strings_preserve_lines(text: str) -> str:
 
 
 def iter_java_catch_blocks(scan_text: str) -> Iterable[tuple[int, str, str]]:
+    """Yield ``(offset, catch_header, body)`` for each ``catch (...) {`` block in stripped text."""
     for match in re.finditer(r"\bcatch\s*\(([^)]*)\)\s*\{", scan_text or ""):
         body_open = match.end() - 1
         body_close = java_matching_brace_end(scan_text, body_open)
@@ -193,6 +217,13 @@ def iter_java_catch_blocks(scan_text: str) -> Iterable[tuple[int, str, str]]:
 
 
 def classify_java_catches(*, path: Path, root: Path, text: str) -> tuple[CatchEvidence, ...]:
+    """Classify every catch block in a Java source string by breadcrumb reason code.
+
+    Reason precedence: LOCAL_BREADCRUMB, EMPTY_POLL_TIMEOUT,
+    TERMINAL_FAILURE_CLOSE, NAMED_BOUNDED_CONTRACT, DEFERRED_RETHROW,
+    else NO_LOCAL_BREADCRUMB. Line numbers are computed on the original
+    ``text`` while matching runs on the comment/string-stripped copy.
+    """
     relative_path = _strict_relative_path(path, root)
     scan_text = strip_java_comments_and_strings_preserve_lines(text)
     rows: list[CatchEvidence] = []
@@ -219,6 +250,7 @@ def classify_java_catches(*, path: Path, root: Path, text: str) -> tuple[CatchEv
 
 
 def summarize_catches(rows: Sequence[CatchEvidence]) -> dict[str, int]:
+    """Aggregate evidence into total / without-breadcrumb / broad-type counts."""
     broad = {"EXCEPTION", "RUNTIME_EXCEPTION", "THROWABLE"}
     return {
         "catchBlockCount": len(rows),
@@ -235,6 +267,7 @@ def summarize_catches(rows: Sequence[CatchEvidence]) -> dict[str, int]:
 
 
 def is_expected_empty_poll_timeout_catch(scan_text: str, catch_start: int, body: str) -> bool:
+    """Match the known intentionally-empty ``catch (TimeoutException pollTimeout) {}``."""
     if body.strip():
         return False
     catch_header = re.match(r"catch\s*\(([^)]*)\)\s*\{", scan_text[catch_start:])
@@ -247,6 +280,7 @@ def is_expected_empty_poll_timeout_catch(scan_text: str, catch_start: int, body:
 
 
 def is_expected_terminal_failure_close_catch(scan_text: str, catch_start: int, body: str) -> bool:
+    """Match ``catch (RuntimeException terminalFailure) { close(); }`` exactly."""
     catch_header = re.match(r"catch\s*\(([^)]*)\)\s*\{", scan_text[catch_start:])
     if not catch_header:
         return False
@@ -264,6 +298,7 @@ def is_known_bounded_catch_contract(
         scan_text: str,
         catch_start: int,
         body: str) -> bool:
+    """Match a catch against ``HARMONY_BOUNDED_CATCH_CONTRACTS`` for its file+method."""
     relative_path = _strict_relative_path(path, root)
     candidates = [
         (method_name, contract)
@@ -288,6 +323,7 @@ def is_known_bounded_catch_contract(
 
 
 def java_catch_is_inside_named_method(scan_text: str, catch_start: int, method_name: str) -> bool:
+    """Return True when the catch at ``catch_start`` lies inside ``method_name``'s body."""
     method_pattern = re.compile(
         rf"\b{re.escape(method_name)}\s*\([^;{{}}]*\)\s*"
         rf"(?:throws\s+[^{{}}]+)?\{{"
@@ -301,6 +337,7 @@ def java_catch_is_inside_named_method(scan_text: str, catch_start: int, method_n
 
 
 def java_matching_brace_end(scan_text: str, body_open: int) -> int:
+    """Return the offset of the ``}`` matching the ``{`` at ``body_open``, or -1."""
     if body_open < 0 or body_open >= len(scan_text) or scan_text[body_open] != "{":
         return -1
     depth = 1
@@ -315,6 +352,7 @@ def java_matching_brace_end(scan_text: str, body_open: int) -> int:
 
 
 def has_deferred_exception_rethrow(scan_text: str, catch_start: int, body: str) -> bool:
+    """Detect a caught exception stored in a variable and rethrown later in its scope."""
     catch_header = re.match(r"catch\s*\(([^)]*)\)\s*\{", scan_text[catch_start:])
     if not catch_header:
         return False
@@ -340,6 +378,11 @@ def has_deferred_exception_rethrow(scan_text: str, catch_start: int, body: str) 
 
 
 def java_local_scope_end(scan_text: str, target_name: str, before: int) -> int:
+    """Return the end offset of the block scope declaring ``target_name`` before ``before``.
+
+    Falls back to ``before`` when the variable is declared at class level or
+    its declaration cannot be found.
+    """
     declaration_pattern = re.compile(
         rf"\b(?:final\s+)?[A-Za-z_$][A-Za-z0-9_$.<>,?\[\]]*\s+"
         rf"{re.escape(target_name)}\s*(?:=|;)"

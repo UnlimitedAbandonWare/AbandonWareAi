@@ -172,6 +172,32 @@ class ThumbTests(unittest.TestCase):
         self.assertIn("***REDACTED***", line)
         self.assertNotIn("sk-abc1234567890defgh", line)
 
+    def test_g_trace_fingerprint_dedup(self):
+        # 경로·라인·16진 주소가 달라도 같은 에러면 동일 핑거프린트
+        t1 = ('Traceback (most recent call last): File "C:\\app\\run.py", '
+              'line 42, in <module> ValueError: bad id 0x1af3')
+        t2 = ('Traceback (most recent call last): File "D:\\x\\run.py", '
+              'line 99, in <module> ValueError: bad id 0x77cc')
+        t3 = "TypeError: totally different failure"
+        self.assertRegex(g.trace_fingerprint(t1), r"^[0-9a-f]{12}$")
+        self.assertEqual(g.trace_fingerprint(t1), g.trace_fingerprint(t2))
+        self.assertNotEqual(g.trace_fingerprint(t1), g.trace_fingerprint(t3))
+        groups = g.compress_errors([t1, t2, t3, t2])
+        self.assertEqual(len(groups), 2)
+        self.assertEqual(groups[0]["count"], 3)
+        self.assertEqual(groups[0]["fingerprint"], g.trace_fingerprint(t1))
+
+    def test_h_is_errorish_and_record_group(self):
+        ok = g.rec("cli", "cli-session", "s1", "정상 세션", "썸네일")
+        bad = g.rec("cli", "cli-session", "s2", "세션",
+                    "Traceback: ValueError at foo.py line 9")
+        self.assertFalse(g.is_errorish(ok))
+        self.assertTrue(g.is_errorish(bad))
+        groups = g.compress_errors(
+            [bad, bad], key=lambda r: r["title"] + " | " + r["thumb"])
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["count"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

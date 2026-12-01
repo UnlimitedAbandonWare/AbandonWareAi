@@ -23,10 +23,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
+from pathlib import Path
 import re
+import stat
 import sys
+import tempfile
 import zipfile
 from datetime import datetime, timedelta, timezone
 
@@ -64,6 +68,195 @@ POINTER_LINES = [
 
 AGY_RULE_FRONTMATTER = "---\ntrigger: always_on\n---\n\n"
 POINTER_TEXT = AGY_RULE_FRONTMATTER + "\n".join(POINTER_LINES) + "\n"
+
+CLI_CONTEXT_BASE = Path("var/grokbot-cli-context")
+CLI_CONTEXT_FILES = {
+    "memory/README.md", "memory/shared_profile.md", "memory/shared_journal.md",
+    "memory/memory_all.md", "memory/MEMORY_FACTS_DEDUPED.md", "memory/MEMORY_PROFILE.md",
+    "memory/MEMORY_LOG.md", "memory/RULES.md", "session/SESSION_SUMMARY_KO.md",
+    "session/TRANSCRIPT_NOTE.md", "status/BOT_STATUS.md", "status/NOW.md",
+    "routines/ROUTINES.md", "routines/PAUSED_DO_NOT_RECREATE.md",
+    "routines/ROUTINES_NOT_READ.md", "ROUTINES.md",
+    "MEMORY_FULL.md", "base/handoff-pack-20261109/memory.md",
+}
+CLI_CONTEXT_ALIASES = {"memory.md": "memory/handoff.md"}
+CLI_SKILL_FILE = re.compile(r"skills/[a-z0-9][a-z0-9-]{0,79}/SKILL\.md")
+ZIP_PART = re.compile(r"[\w .()@,+~-]+")
+WINDOWS_DEVICE = re.compile(r"(?i)(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)")
+EXTRA_SECRET = re.compile(
+    r"(?i)\b(?:xai-|github_pat_|gh[ousr]_|cog_|apk_)[a-z0-9_-]{12,}"
+    r"|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+    r"|^\s*(?:authorization|cookie|set-cookie)\s*:"
+    r"|(?i:[\"']?(?:api[_ -]?key|token|secret|password)[\"']?\s*[:=]\s*[\"'][^\"']{8,})"
+)
+PRIVATE_KEY_BLOCK = re.compile(
+    r"-----BEGIN [^-\r\n]*PRIVATE KEY-----.*?(?:-----END [^-\r\n]*PRIVATE KEY-----|\Z)", re.S
+)
+
+
+def checked_local_path(root: Path, relative: Path) -> Path:
+    """Reject links and reparse points in repository-owned output paths."""
+    current = root
+    for part in relative.parts:
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            continue
+        if (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400):
+            raise ValueError("reparse_path")
+    return current
+
+
+def cli_members(bundle: zipfile.ZipFile):
+    entries = bundle.infolist()
+    if not 1 <= len(entries) <= 4096:
+        raise ValueError("archive_entry_limit")
+    seen = {}
+    directories = {}
+    for entry in entries:
+        name = entry.filename.removesuffix("/")
+        parts = name.split("/")
+        mode = stat.S_IFMT(entry.external_attr >> 16)
+        if (entry.orig_filename != entry.filename
+                or any(not ZIP_PART.fullmatch(p) or p.rstrip(" .") != p
+                       or WINDOWS_DEVICE.match(p) for p in parts)
+                or mode not in (0, stat.S_IFREG, stat.S_IFDIR)
+                or (entry.external_attr & 0x400 and entry.create_system == 0)
+                or entry.flag_bits & 1):
+            raise ValueError("unsafe_archive_member")
+        key = name.casefold()
+        if key in seen:
+            raise ValueError("duplicate_archive_member")
+        seen[key] = entry.is_dir()
+        for index in range(1, len(parts) + int(entry.is_dir())):
+            parent = "/".join(parts[:index])
+            previous = directories.setdefault(parent.casefold(), parent)
+            if previous != parent:
+                raise ValueError("ambiguous_archive_directory")
+    if any(key in seen and not seen[key] for key in directories):
+        raise ValueError("archive_file_directory_collision")
+    return [entry for entry in entries if not entry.is_dir()]
+
+
+def read_cli_context(bundle: zipfile.ZipFile):
+    entries = cli_members(bundle)
+    roots = {entry.filename.split("/", 1)[0] for entry in entries}
+    prefix = next(iter(roots)) + "/" if len(roots) == 1 and all(
+        "/" in entry.filename for entry in entries
+    ) and not roots.intersection({"memory", "skills", "status", "session", "routines"}) else ""
+    files = {}
+    redacted = total = 0
+    for entry in entries:
+        archive_name = entry.filename[len(prefix):]
+        name = CLI_CONTEXT_ALIASES.get(archive_name, archive_name)
+        if not is_cli_context_file(name):
+            continue
+        if name in files:
+            raise ValueError("ambiguous_context_member")
+        total += entry.file_size
+        if entry.file_size > 512 * 1024 or total > 4 * 1024 * 1024:
+            raise ValueError("context_size_limit")
+        original = bundle.read(entry).decode("utf-8-sig")
+        if "\0" in original:
+            raise ValueError("invalid_context_text")
+        original, blocks = PRIVATE_KEY_BLOCK.subn("[REDACTED]", original)
+        redacted += blocks
+        lines = []
+        for line in original.splitlines():
+            line, masked = redact_line(line)
+            if EXTRA_SECRET.search(line):
+                line, masked = "[REDACTED]", True
+            redacted += masked
+            lines.append(line)
+        files[name] = ("\n".join(lines) + "\n").encode("utf-8")
+    if not any(name.startswith(("memory/", "session/", "status/")) or name == "MEMORY_FULL.md" for name in files):
+        raise ValueError("no_portable_context")
+    return files, redacted, len(entries) - len(files)
+
+
+def is_cli_context_file(name: str) -> bool:
+    return name in CLI_CONTEXT_FILES or name in CLI_CONTEXT_ALIASES.values() or bool(CLI_SKILL_FILE.fullmatch(name))
+
+
+def verify_cli_snapshot(directory: Path, digests: dict, manifest_digest: str) -> None:
+    expected = dict(digests, **{"manifest.json": manifest_digest})
+    directories = {parent.as_posix() for name in expected for parent in Path(name).parents}
+    remaining = set(expected)
+    pending = [directory]
+    while pending:
+        for candidate in pending.pop().iterdir():
+            relative = candidate.relative_to(directory)
+            name = relative.as_posix()
+            path = checked_local_path(directory, relative)
+            if path.is_dir() and name in directories:
+                pending.append(path)
+                continue
+            if (name not in remaining or not path.is_file() or path.stat().st_size > 512 * 1024
+                    or hashlib.sha256(path.read_bytes()).hexdigest() != expected[name]):
+                raise ValueError("context_conflict")
+            remaining.remove(name)
+    if remaining:
+        raise ValueError("context_conflict")
+
+
+def publish_cli_context(root: Path, relative: Path, files: dict) -> bool:
+    """Publish a complete immutable snapshot; report whether it already existed."""
+    dest = checked_local_path(root, relative)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    def verify_existing():
+        digests = {name: hashlib.sha256(content).hexdigest() for name, content in files.items()}
+        verify_cli_snapshot(dest, digests, digests["manifest.json"])
+        return True
+
+    if dest.exists():
+        return verify_existing()
+    with tempfile.TemporaryDirectory(prefix=".stage-", dir=dest.parent) as temporary:
+        stage = Path(temporary) / "context"
+        for name, content in files.items():
+            path = stage / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        try:
+            stage.rename(dest)
+        except OSError:
+            if not dest.exists():
+                raise
+            return verify_existing()
+    return False
+
+
+def cli_context(src: Path, root: Path, apply: bool) -> int:
+    try:
+        if src.suffix.casefold() != ".zip" or not src.is_file():
+            raise ValueError("zip_source_required")
+        with src.open("rb") as stream:
+            raw = stream.read(32 * 1024 * 1024 + 1)
+        if len(raw) > 32 * 1024 * 1024:
+            raise ValueError("archive_size_limit")
+        digest = hashlib.sha256(raw).hexdigest()
+        with zipfile.ZipFile(io.BytesIO(raw)) as bundle:
+            files, redacted, excluded = read_cli_context(bundle)
+        relative = CLI_CONTEXT_BASE / digest
+        manifest = {
+            "schema": "awx.grokbot-cli-context.v1", "archiveSha256": digest,
+            "files": {name: hashlib.sha256(content).hexdigest() for name, content in sorted(files.items())},
+        }
+        summary = {
+            "ok": True, "mode": "apply" if apply else "dry-run",
+            "contextDir": relative.as_posix(), "archiveSha256": digest,
+            "files": len(files), "redactedLines": redacted, "excludedEntries": excluded,
+        }
+        if apply:
+            files["manifest.json"] = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode("utf-8")
+            summary["reused"] = publish_cli_context(root, relative, files)
+    except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as exc:
+        reason = exc.args[0] if type(exc) is ValueError else "archive_or_context_unavailable"
+        print(json.dumps({"ok": False, "reason": reason}))
+        return 2
+    print(json.dumps(summary))
+    return 0
 
 
 def sha12(data: bytes) -> str:
@@ -326,11 +519,15 @@ def main(argv=None, root=None) -> int:
                         help="override the 출처 label in the rules doc header")
     parser.add_argument("--head-note", action="append", default=None,
                         help="extra '- <note>' line in the rules doc header")
+    parser.add_argument("--grok-cli", action="store_true",
+                        help="publish selected ZIP text as project-scoped Grok CLI reference context")
     args = parser.parse_args(argv)
 
     root = root or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     out_root = args.out_root or root
     src = args.src if os.path.isabs(args.src) else os.path.join(root, args.src)
+    if args.grok_cli:
+        return cli_context(Path(src), Path(out_root).resolve(), args.apply)
 
     try:
         files, manifest = read_export(src)

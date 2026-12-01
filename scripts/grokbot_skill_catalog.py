@@ -3,10 +3,13 @@
 """
 GrokBot recipe / skill catalog (read-only, $0 local).
 
-Indexes the live GrokBot handover pack under
+Indexes the live GrokBot handover pack (HANDOVER.md + recipe files) so an
+agent can pull just the one recipe that matches an intent instead of
+loading the whole pack. The pack location resolves through
+PACK_DIR_CANDIDATES — first existing directory wins; live home is
+`agent-prompts/devin-agy-grokbot-upgrade-20261002/handover` (the legacy
 `.agents/skills/demo1-agy-directive-writer/references/grokbot-current/`
-(HANDOVER.md + recipe files) so an agent can pull just the one recipe that
-matches an intent instead of loading the whole pack.
+pack was retired 2026-11).
 
 Usage:
   python -B scripts/grokbot_skill_catalog.py list            # table of recipes
@@ -21,9 +24,44 @@ import re
 import sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-PACK_DIR = os.path.join(ROOT, ".agents", "skills", "demo1-agy-directive-writer",
-                        "references", "grokbot-current")
+# [WHY 2026-11-26] 레거시 grokbot-current 팩 폐기(archive) — 라이브 팩은
+# agent-prompts/devin-agy-grokbot-upgrade-20261002/handover 이다.
+# 후보를 순서대로 확인해 첫 존재 dir를 쓰고, 모두 없으면 첫 후보를 돌려줘
+# 빈 카탈로그로 fail-soft 한다.
+PACK_DIR_CANDIDATES = (
+    os.path.join(ROOT, "agent-prompts", "devin-agy-grokbot-upgrade-20261002",
+                 "handover"),
+    os.path.join(ROOT, ".agents", "skills", "demo1-agy-directive-writer",
+                 "references", "grokbot-current"),
+    os.path.join(ROOT, ".agents", "skills", "demo1-agy-directive-writer",
+                 "references"),
+)
+
+
+def _resolve_pack_dir(candidates=PACK_DIR_CANDIDATES):
+    for cand in candidates:
+        if os.path.isdir(cand):
+            return cand
+    return candidates[0]
+
+
+PACK_DIR = _resolve_pack_dir()
 HANDOVER = os.path.join(PACK_DIR, "HANDOVER.md")
+# [WHY 2026-11-11] uaw-dynamic-skill-bridge: 레시피 정적 점수에 볼츠만 동적
+# 가중치를 결합하는 계수 (p * 후보수 * 계수 → 균등 분포 시 계수만큼 가산).
+UAW_BLEND = 3.0
+
+
+def _uaw_weights(names):
+    """UAW 브릿지에서 스킬/레시피별 볼츠만 확률을 가져온다 (fail-soft -> {})."""
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import uaw_dynamic_skill_bridge as uaw
+        r = uaw.rank_skills(list(names), root=ROOT)
+        return {n: (v or {}).get("p", 0.0)
+                for n, v in (r.get("scores") or {}).items()}
+    except Exception:
+        return {}
 
 
 def _read(path):
@@ -116,25 +154,49 @@ def parse_recipe(path, triggers=None):
 
 
 def load_catalog(pack_dir=None):
-    """Load every recipe (*.md except HANDOVER.md) in the pack; >=4 expected."""
+    """Load every recipe (*.md except HANDOVER.md) in the pack.
+
+    Recipes the HANDOVER.md routing table still points at but whose files
+    are absent are kept as `missing` stubs so match()/list can report
+    "retired" instead of hiding the route."""
     pack = pack_dir or PACK_DIR
     triggers = _triggers(_read(os.path.join(pack, "HANDOVER.md")))
     recipes = []
     if not os.path.isdir(pack):
         return recipes
+    seen = set()
     for fname in sorted(os.listdir(pack)):
         if not fname.endswith(".md") or fname == "HANDOVER.md":
             continue
         rec = parse_recipe(os.path.join(pack, fname), triggers)
         if rec:
+            seen.add(fname)
             recipes.append(rec)
+    for fname in sorted(set(triggers) - seen - {"HANDOVER.md"}):
+        recipes.append({
+            "name": fname[:-3] if fname.endswith(".md") else fname,
+            "file": fname,
+            "path": os.path.join(pack, fname),
+            "title": "(retired — HANDOVER.md routing table references it, "
+                     "but the file is absent from the pack)",
+            "description": "",
+            "triggers": triggers.get(fname, []),
+            "sections": [],
+            "missing": True,
+        })
     return recipes
 
 
 def match(query, catalog=None, limit=1):
     """Score recipes for a free-text intent; returns ranked list (best first)."""
-    catalog = catalog if catalog is not None else load_catalog()
+    catalog = list(catalog) if catalog is not None else load_catalog()
     q_terms = [t for t in re.split(r"\s+", (query or "").lower()) if t]
+    # Shared descriptions list supported agents/CLIs, not distinct task intent.
+    # Keep distinctive description keywords and existing title/trigger evidence.
+    description_matches = {
+        t: sum(t in rec["description"].lower() for rec in catalog)
+        for t in set(q_terms)
+    }
     scored = []
     for rec in catalog:
         hay_name = (rec["name"] + " " + rec["title"]).lower()
@@ -150,12 +212,19 @@ def match(query, catalog=None, limit=1):
                 score += 3
             if t in hay_trig:
                 score += 2
-            if t in hay_desc:
+            if t in hay_desc and description_matches[t] == 1:
                 score += 2
             if t in hay_head:
                 score += 1
         if score:
             scored.append((score, rec))
+    # [WHY 2026-11-11] 세션 안정성·성공 확률이 높은 스킬 레시피 우선 랭킹:
+    # UAW 볼츠만 동적 가중치를 정적 점수에 결합한다 (fail-soft 시 정적만).
+    weights = _uaw_weights([r["name"] for _, r in scored])
+    if weights:
+        n = len(scored)
+        scored = [(s + weights.get(r["name"], 0.0) * n * UAW_BLEND, r)
+                  for s, r in scored]
     scored.sort(key=lambda x: (-x[0], x[1]["name"]))
     return [r for _, r in scored[:limit]]
 
@@ -187,14 +256,25 @@ def main(argv=None):
 
     catalog = load_catalog()
     if args.command == "list":
+        # [WHY 2026-11-11] UAW 동적 가중치로 세션 안정성 높은 레시피를 위로.
+        weights = _uaw_weights([r["name"] for r in catalog])
+        if weights:
+            for r in catalog:
+                r["uawScore"] = weights.get(r["name"], 0.0)
+            catalog = sorted(catalog, key=lambda r: (-r["uawScore"], r["name"]))
         if args.as_json:
-            print(json.dumps([{k: r[k] for k in ("name", "file", "title", "triggers")}
+            print(json.dumps([{**{k: r[k] for k in ("name", "file", "title", "triggers")},
+                               **({"uawScore": r["uawScore"]} if "uawScore" in r else {}),
+                               **({"missing": True} if r.get("missing") else {})}
                               for r in catalog], ensure_ascii=False, indent=1))
             return 0
-        print(f"# GrokBot recipe catalog ({len(catalog)} recipes)")
+        retired = sum(1 for r in catalog if r.get("missing"))
+        suffix = f", {retired} retired/absent" if retired else ""
+        print(f"# GrokBot recipe catalog ({len(catalog)} recipes{suffix})")
         for r in catalog:
             trig = r["triggers"][0][:42] if r["triggers"] else ""
-            print(f"- {r['name']:<32} {trig:<44} {r['file']}")
+            mark = " [retired]" if r.get("missing") else ""
+            print(f"- {r['name']:<32} {trig:<44} {r['file']}{mark}")
         return 0
 
     if args.command == "match":

@@ -235,5 +235,79 @@ class ImportV2Test(unittest.TestCase):
                 self.assertEqual(len(fh.read().splitlines()), 3)
 
 
+class GrokCliContextTest(unittest.TestCase):
+    def test_only_curated_context_is_published_and_reapply_is_idempotent(self):
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            archive = root / "move.zip"
+            with zipfile.ZipFile(archive, "w") as bundle:
+                bundle.writestr("memory/shared_profile.md", "Durable fixture\n")
+                bundle.writestr("status/NOW.md", "Checkpoint fixture\n")
+                bundle.writestr("skills/agent-route/SKILL.md", "Route description\n")
+                bundle.writestr("routines/ROUTINES.md", "Routine description\n")
+                bundle.writestr("workspace/.grok/hooks/bad.json", "do not publish")
+                bundle.writestr("transcripts_recent/private.md", "do not publish")
+            args = ["--grok-cli", "--src", str(archive), "--out-root", str(root)]
+            code, preview = run_plan(args)
+            self.assertEqual(code, 0)
+            self.assertFalse((root / preview["contextDir"]).exists())
+            code, first = run_plan(args + ["--apply"])
+            self.assertEqual(code, 0)
+            code, second = run_plan(args + ["--apply"])
+            self.assertEqual(code, 0)
+            self.assertTrue(second["reused"])
+            self.assertEqual(first["archiveSha256"], second["archiveSha256"])
+            dest = root / first["contextDir"]
+            paths = {path.relative_to(dest).as_posix() for path in dest.rglob("*") if path.is_file()}
+            self.assertEqual(paths, {"manifest.json", "memory/shared_profile.md", "status/NOW.md",
+                                     "skills/agent-route/SKILL.md", "routines/ROUTINES.md"})
+            extra = dest / "skills/unverified/SKILL.md"
+            extra.parent.mkdir()
+            extra.write_text("Unexpected text", encoding="utf-8")
+            code, result = run_plan(args + ["--apply"])
+            self.assertNotEqual(code, 0)
+            self.assertEqual(result["reason"], "context_conflict")
+            extra.unlink()
+            extra.parent.rmdir()
+            (dest / "memory/shared_profile.md").write_text("different", encoding="utf-8")
+            code, result = run_plan(args + ["--apply"])
+            self.assertNotEqual(code, 0)
+            self.assertEqual(result["reason"], "context_conflict")
+
+    def test_rejects_path_traversal_alias_and_duplicate_members(self):
+        import zipfile
+
+        for name in ("../escape.md", "memory/SHARED_PROFILE.md", "memory/bad.md:stream",
+                     "memory/../shared_profile.md", "memory/CON.md"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                archive = root / "move.zip"
+                with zipfile.ZipFile(archive, "w") as bundle:
+                    bundle.writestr("memory/shared_profile.md", "fixture")
+                    bundle.writestr(name, "bad")
+                code, _ = run_plan(["--grok-cli", "--src", str(archive), "--out-root", tmp, "--apply"])
+                self.assertNotEqual(code, 0)
+                self.assertFalse((root / "var/grokbot-cli-context").exists())
+
+    def test_redacts_secret_lines_and_never_publishes_raw_json(self):
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            archive = root / "move.zip"
+            value = "xai-" + "z" * 40
+            with zipfile.ZipFile(archive, "w") as bundle:
+                bundle.writestr("session/SESSION_SUMMARY_KO.md", f"fixture\n{value}\n")
+                bundle.writestr("memory/shared_facts_raw.json", '{"value":"private"}')
+            code, result = run_plan(["--grok-cli", "--src", str(archive), "--out-root", tmp, "--apply"])
+            self.assertEqual(code, 0)
+            dest = root / result["contextDir"]
+            self.assertEqual(result["redactedLines"], 1)
+            self.assertIn("[REDACTED]", (dest / "session/SESSION_SUMMARY_KO.md").read_text(encoding="utf-8"))
+            self.assertFalse((dest / "memory/shared_facts_raw.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

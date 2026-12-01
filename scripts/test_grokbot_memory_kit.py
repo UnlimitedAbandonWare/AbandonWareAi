@@ -12,10 +12,13 @@ Run:  python -B scripts/test_grokbot_memory_kit.py   (exit 0 = all PASS)
 """
 import json
 import os
+from pathlib import Path
+import re
 import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import grok_to_agy_memory_bridge as bridge  # noqa: E402
@@ -27,6 +30,26 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 
 class PrimerTests(unittest.TestCase):
+    def test_json_compaction_preserves_project_root(self):
+        inventory = {'leases': [], 'journals': [{'task': 'synthetic-' + str(i),
+                      'purpose': 'x' * 200} for i in range(30)], 'gitDirty': 0}
+        with patch.object(primer, 'tier1_working', return_value=inventory), \
+             patch.object(primer, 'tier2_episodic', return_value={'briefs': [], 'sessions': []}):
+            out = primer.build_primer(fmt='json')
+        self.assertLessEqual(len(out), primer.DEFAULT_MAX_CHARS)
+        data = json.loads(out)
+        self.assertTrue(data['truncated'])
+        self.assertEqual(data['t1']['journals'], 30)
+        self.assertIn('projectRoot', data['t3'])
+        self.assertEqual(data['t3']['projectRoot'], primer.ROOT)
+        with patch.object(primer, 'tier1_working', return_value=inventory), \
+             patch.object(primer, 'tier2_episodic', return_value={'briefs': [], 'sessions': []}):
+            for budget in (2, 15, 25, 50, 100):
+                with self.subTest(budget=budget):
+                    compact = primer.build_primer(fmt='json', max_chars=budget)
+                    self.assertLessEqual(len(compact), budget)
+                    self.assertIsInstance(json.loads(compact), dict)
+
     def test_size_and_marker(self):
         out = primer.build_primer()
         self.assertLessEqual(len(out), 2500)
@@ -66,6 +89,36 @@ class PrimerTests(unittest.TestCase):
 
 
 class CatalogTests(unittest.TestCase):
+    def test_shared_description_terms_do_not_imply_brief_intent(self):
+        for query in ('Grok', 'CLI', 'Grok CLI', '옛 Grok 대화에서 근거 찾기',
+                      'CLI 계약 조사와 스킬 참조 점검을 병렬로'):
+            with self.subTest(query=query):
+                self.assertEqual(catalog.match(query), [])
+        for query, expected in (
+                ('Grok CLI 지시서 써줘', 'demo1-agent-brief-writer'),
+                ('CLI multi-agent handoff', 'demo1-multi-agent-handoff'),
+                ('Grok report review', 'demo1-agent-report-review')):
+            with self.subTest(query=query):
+                hits = catalog.match(query)
+                self.assertTrue(hits)
+                self.assertEqual(hits[0]['name'], expected)
+
+    def test_unique_description_keyword_still_selects_recipe(self):
+        hits = catalog.match('broadcast')
+        self.assertTrue(hits)
+        self.assertEqual(hits[0]['name'], 'demo1-multi-agent-handoff')
+
+    def test_primary_skill_recipe_references_match_catalog_pack(self):
+        skill = Path(ROOT, '.agents/skills/demo1-grokbot-role/SKILL.md').read_text(encoding='utf-8')
+        read_order = skill.split('## Source of truth (read order)', 1)[1].split('## 요청 → 레시피', 1)[0]
+        base = re.search(r'2\. 요청.*?`([^`]+/)`', read_order, re.S)
+        self.assertIsNotNone(base, 'primary skill must declare its recipe base')
+        recipe_base = Path(ROOT, base.group(1)).resolve()
+        self.assertEqual(recipe_base, Path(catalog.PACK_DIR).resolve())
+        for recipe in catalog.load_catalog():
+            with self.subTest(recipe=recipe['file']):
+                self.assertTrue((recipe_base / recipe['file']).is_file())
+
     def test_load_catalog_min_four(self):
         cat = catalog.load_catalog()
         self.assertGreaterEqual(len(cat), 4)
