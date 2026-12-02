@@ -399,6 +399,12 @@ class CanonicalAdmissionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root, _bridge = self._host(td, snap, {"freeMaxConcurrent": 99})
             cap = sup_helper.read_live_dispatcher_capacity(root / "devin-dispatch")
+            dispatch = root / "devin-dispatch"
+            (dispatch / "dispatch.config.json").write_text(json.dumps({"freeMaxConcurrent": 20, "managedLocalModel": {
+                "model": "swe-2-1-max", "paidFallback": False, "freeUntilExclusive": "2020-01-01T00:00:00Z",
+            }}), encoding="utf-8")
+            expired = sup_helper.read_live_dispatcher_capacity(dispatch)
+            self.assertEqual((expired["effectiveModelCap"], expired["reason"]), (0, "free_window_expired_recheck_required"))
         self.assertEqual(cap["ceiling"], 20)
         self.assertEqual(cap["configuredCap"], 20)
         self.assertEqual(cap["effectiveModelCap"], 7)

@@ -11,6 +11,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from devin_free_model_policy import managed_model_settings
+
 
 TERMINAL_STATES = frozenset({"DONE", "FAILED", "BLOCKED", "CANCELLED", "SKIPPED"})
 TERMINAL_VERDICTS = frozenset({"PASS", "FAIL", "CANCELLED"})
@@ -481,7 +483,9 @@ def read_live_dispatcher_capacity(dispatch_dir: Path | None = None, model: str =
     """Read canonical cooldown/ramp admission capacity; the dispatcher owns cap math."""
     base = Path(dispatch_dir) if dispatch_dir else DISPATCH_DIR_DEFAULT
     cd_path = base / "ratelimit-cooldown.json"
-    cfg = _json_object_file(base / "dispatch.config.json")
+    config_path = base / "dispatch.config.json"
+    cfg = _json_object_file(config_path)
+    managed_model, free_until = managed_model_settings(config_path)
     cd = _json_object_file(cd_path)
     ceiling = canonical_free_ceiling(cfg)
     now = datetime.now(timezone.utc)
@@ -499,6 +503,8 @@ def read_live_dispatcher_capacity(dispatch_dir: Path | None = None, model: str =
         eff_cap, reason = 0, "state_unconfirmed"
     elif admission.get("authHold"):
         eff_cap, reason = 0, "auth_hold"
+    elif model == managed_model and free_until is not None and now >= free_until:
+        eff_cap, reason = 0, "free_window_expired_recheck_required"
     elif any(state.endswith("cooldown_wait") for state in states):
         eff_cap = 0
         reason = "account_cooldown_wait" if states[0].endswith("cooldown_wait") else "model_cooldown_wait"
