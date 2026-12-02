@@ -1,0 +1,93 @@
+{
+  "case": "zombie",
+  "processes": [
+    {
+      "pid": 10,
+      "ppid": 11,
+      "name": "loop-a.exe",
+      "priority": 8,
+      "thread_count": 2,
+      "uid": "S-1-5-21-10",
+      "alive": true
+    },
+    {
+      "pid": 11,
+      "ppid": 10,
+      "name": "loop-b.exe",
+      "priority": 8,
+      "thread_count": 2,
+      "uid": "S-1-5-21-11",
+      "alive": true
+    },
+    {
+      "pid": 200,
+      "ppid": 4,
+      "name": "alive.exe",
+      "priority": 9,
+      "thread_count": 5,
+      "uid": "S-1-5-21-200",
+      "alive": true
+    }
+  ],
+  "connections": [
+    {
+      "proto": "tcp",
+      "local_addr": "127.0.0.1",
+      "local_port": 8080,
+      "remote_addr": "0.0.0.0",
+      "remote_port": 0,
+      "state": "Listen",
+      "pid": 9999
+    },
+    {
+      "proto": "tcp",
+      "local_addr": "127.0.0.1",
+      "local_port": 8081,
+      "remote_addr": "10.0.0.2",
+      "remote_port": 443,
+      "state": "Established",
+      "pid": 200
+    }
+  ],
+  "orphans": [
+    {
+      "pid": 9999,
+      "ppid": 4,
+      "name": "dead-holder.exe",
+      "priority": 8,
+      "thread_count": 0,
+      "uid": "S-1-5-21-9999",
+      "alive": false
+    }
+  ],
+  "raw_errors": [
+    {
+      "text": "port 8080 still bound by pid 9999 which is not running (zombie/orphan)",
+      "pid": 9999,
+      "port": 8080
+    }
+  ],
+  "hang_ms": 0,
+  "access_denied_pids": [],
+  "parse_query": {
+    "grep": "8080",
+    "sort_by": "pid"
+  },
+  "snapshot_a": "snapshot_a.tsv",
+  "snapshot_b": "snapshot_b.tsv",
+  "expected": {
+    "must_error_classes": [
+      "zombie"
+    ],
+    "leftover_pids": [
+      9999
+    ],
+    "leftover_ports": [
+      8080
+    ],
+    "cycle_pids": [
+      10,
+      11
+    ]
+  }
+}

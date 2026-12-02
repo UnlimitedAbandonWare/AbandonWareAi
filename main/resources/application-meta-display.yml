@@ -1,17 +1,37 @@
 # Opt-in only: the integrated launcher activates local,meta-display.
 # CLI port arguments also pin these values against development environment overrides.
 spring:
+  lifecycle:
+    timeout-per-shutdown-phase: ${SPRING_LIFECYCLE_SHUTDOWN_TIMEOUT:20s}
   datasource:
     # Reuse the existing ChatSession/ChatMessage store across local server restarts.
     # An explicitly configured LMS_DB_URL continues to take precedence.
     url: ${LMS_DB_URL:jdbc:h2:file:./var/meta-display-db/lmsdb;MODE=MariaDB;DATABASE_TO_UPPER=false}
 server:
   port: 18180
+  shutdown: ${SERVER_SHUTDOWN:graceful}
+  compression:
+    enabled: true
+    mime-types: application/javascript,text/javascript,text/css
+    min-response-size: 2KB
 management:
   server:
     port: 18181
+    address: 127.0.0.1
+  # [grok-loggers 2026-11-12] application-llm.yaml (imported by application.yml) re-sets exposure to health,info;
+  # the profile file wins over imports, so pin the debug-isolation set here (management port is loopback-only).
+  endpoints:
+    web:
+      exposure:
+        include: health,info,loggers
 netty:
   port: 18182
+chat:
+  search:
+    codex:
+      enabled: ${CHAT_SEARCH_CODEX_ENABLED:true}
+      default-mode: ${CHAT_SEARCH_CODEX_DEFAULT_MODE:live}
+      timeout-ms: ${CHAT_SEARCH_CODEX_TIMEOUT_MS:28000}
 conversate:
   cost:
     # Fold6 testing: keep usage estimates, never require dollar-budget approvals.
@@ -20,6 +40,9 @@ conversate:
     cloud:
       # Complete local-fallback utterances only; Soniox/Deepgram continuous streaming is unchanged.
       utterance-provider: ${CONVERSATE_STT_UTTERANCE_PROVIDER:economy}
+      # auto orders the configured providers by cost/circuit (soniox first, deepgram
+      # fallback) for requests without a client sttPolicy; an explicit policy still wins.
+      routing: ${CONVERSATE_ASR_CLOUD_ROUTING:auto}
       # Renew only the provider stream before this bound; microphone session has no timer.
       stream-seconds: 75
   transcript:
@@ -46,23 +69,21 @@ conversate:
     past-max-chars: ${CONVERSATE_CUE_PAST_MAX_CHARS:1600}
     max-output-tokens: ${CONVERSATE_CUE_MAX_OUTPUT_TOKENS:1536}
     max-request-usd: ${CONVERSATE_MAX_REQUEST_USD:0.50}
-    local-support-enabled: true
+    # Explicit opt-in only: real-time lens cues never wait on a slow local model.
+    local-support-enabled: ${CONVERSATE_CUE_LOCAL_SUPPORT_ENABLED:false}
+    # Operator preference tier: eligible candidates from this provider sort first.
+    preferred-provider: ${CONVERSATE_CUE_PREFERRED_PROVIDER:gemini}
     # Process-local spending ceilings. A fresh, externally verified snapshot may
     # supply verified-balance-usd / verified-requests-remaining; absence is unknown.
     accounts:
       openai:
-        daily-budget-usd: ${CONVERSATE_OPENAI_DAILY_USD:0.50}
+        daily-budget-usd: ${CONVERSATE_OPENAI_DAILY_USD:5.00}
         observed-at-ms: ${CONVERSATE_OPENAI_QUOTA_OBSERVED_AT_MS:0}
         verified-free-requests-remaining: ${CONVERSATE_OPENAI_VERIFIED_FREE_REMAINING:0}
       gemini:
         daily-budget-usd: ${CONVERSATE_GEMINI_DAILY_USD:0.50}
         observed-at-ms: ${CONVERSATE_GEMINI_QUOTA_OBSERVED_AT_MS:0}
         verified-free-requests-remaining: ${CONVERSATE_GEMINI_VERIFIED_FREE_REMAINING:0}
-      groq:
-        # Paid Groq fallback is prohibited, regardless of cost.enforce-limits.
-        daily-budget-usd: 0
-        observed-at-ms: ${CONVERSATE_GROQ_QUOTA_OBSERVED_AT_MS:0}
-        verified-free-requests-remaining: ${CONVERSATE_GROQ_VERIFIED_FREE_REMAINING:0}
     # Official standard USD / 1M tokens, checked 2026-09-16. Never assume a cache hit.
     # A model-name override also needs a matching priced-model and verified prices.
     routes:
@@ -104,22 +125,6 @@ conversate:
         output-usd-per-million: 3.75
         expected-latency-ms: 1800
         daily-request-limit: ${CONVERSATE_GEMINI_PRO_DAILY_REQUEST_LIMIT:100}
-      api3:
-        gate: false
-        quality: 3
-        priced-model: openai/gpt-oss-120b
-        input-usd-per-million: 0.15
-        output-usd-per-million: 0.60
-        expected-latency-ms: 800
-        daily-request-limit: ${CONVERSATE_GROQ_DAILY_REQUEST_LIMIT:500}
-      groq-gate:
-        gate: true
-        quality: 1
-        priced-model: openai/gpt-oss-20b
-        input-usd-per-million: 0.075
-        output-usd-per-million: 0.30
-        expected-latency-ms: 800
-        daily-request-limit: ${CONVERSATE_GROQ_DAILY_REQUEST_LIMIT:500}
   display:
     enabled: true
     segment-seconds: ${CONVERSATE_DISPLAY_SEGMENT_SECONDS:0}
@@ -129,17 +134,93 @@ conversate:
     phone-test-enabled: ${CONVERSATE_DISPLAY_PHONE_TEST_ENABLED:true}
     audio:
       enabled: ${CONVERSATE_DISPLAY_AUDIO_ENABLED:true}
+  focus:
+    # Nova Focus (노바 wake-word). Owners without stored settings start armed on
+    # this profile; an explicit per-owner toggle still wins over this default.
+    default-enabled: ${CONVERSATE_FOCUS_DEFAULT_ENABLED:true}
+    # Evidence-sensitive web policy: aggressive AUTO infers search for
+    # knowledge/recency questions; arithmetic/session-context/casual stay local.
+    web-aggressive-enabled: ${CONVERSATE_FOCUS_WEB_AGGRESSIVE:true}
+    unknown-web-enabled: true
+    unknown-web-scoped-enabled: ${CONVERSATE_FOCUS_UNKNOWN_WEB_SCOPED:true}
+    # Lens-facing web answers are compacted to this code-point budget.
+    lens-answer-chars: ${CONVERSATE_FOCUS_LENS_ANSWER_CHARS:280}
+    lens-source-suffix: ${CONVERSATE_FOCUS_LENS_SOURCE_SUFFIX:true}
+    # Soft preference for web-grounded Focus answers; existing catalog admission applies.
+    web-model: ${CONVERSATE_FOCUS_WEB_MODEL:chatgpt-oauth:gpt-6.2-sol}
+    # Soft default for AUTO-routing focus answers: must resolve to an existing
+    # selectable catalog route, otherwise the local default keeps its place.
+    default-model: ${CONVERSATE_FOCUS_DEFAULT_MODEL:chatgpt-oauth:gpt-6.2-sol}
+    # Shared budget for queueing and generation, capped at 30 seconds in Nova Focus.
+    timeout-ms: ${CONVERSATE_FOCUS_TIMEOUT_MS:24000}
+nova:
+  guest-demo:
+    # Public guest demo: signed 2h cookie sessions, 5 concurrent, 10 questions each.
+    # Reservations use a conservative per-question KRW ceiling; the durable ledger
+    # still bounds the day at this cap and marks the monetary basis UNKNOWN.
+    enabled: ${NOVA_GUEST_DEMO_ENABLED:false}
+    daily-budget-krw: ${NOVA_GUEST_DEMO_DAILY_BUDGET_KRW:10000}
+    daily-ledger: ${NOVA_GUEST_DEMO_DAILY_LEDGER:C:/AbandonWare/demo-1/demo-1/src/var/nova-guest-daily-budget.jsonl}
 demo:
   interview:
     # Conversate uses the existing authenticated owner and generation boundary.
     enabled: false
     # Trust this explicit HTTPS origin only through the existing loopback/host guard.
     fixed-public-origin: ${APP_PUBLIC_BASE_URL:https://abandonwareai.kro.kr}
+  auth:
+    # PROTO: prototype-open auth (docs/PROTOTYPE_AUTH.md). Never enable on public/prod deploys.
+    proto-open: ${DEMO_AUTH_PROTO_OPEN:true}
+  # Jev (typesafe-ai/jev) fast decision signal on Vercel AI Gateway native /v1/evaluate.
+  # Lifecycle: off -> mock -> shadow(log only, routing untouched) -> on(restricted).
+  # 401 means an invalid/expired key; a ZDR-related 403 can be a plan gate. Keep mode off
+  # until a verified smoke and explicit paid/budget admission. Fail-open: every gap
+  # defers to the deterministic local rules path. Never on PCM/beginVoice/reconnect.
+  # Surface overrides (focus/cue/main): set via env/-D only — never a ${X:} default,
+  # which resolves to "" and forces that surface off. Rollout order: focus -> cue -> main.
+  jev:
+    mode: ${DEMO_JEV_MODE:off}
+    endpoint: ${AWX_JEV_ENDPOINT:https://ai-gateway.vercel.sh/v1/evaluate}
+    model: ${AWX_JEV_MODEL:typesafe-ai/jev}
+    credential-env: AI_GATEWAY_API_KEY
+    connect-timeout-ms: ${DEMO_JEV_CONNECT_TIMEOUT_MS:250}
+    request-timeout-ms: ${DEMO_JEV_REQUEST_TIMEOUT_MS:800}
+    decision-wait-ms: ${DEMO_JEV_DECISION_WAIT_MS:150}
+    max-in-flight: ${DEMO_JEV_MAX_IN_FLIGHT:2}
+    max-state-bytes: ${DEMO_JEV_MAX_STATE_BYTES:8192}
+    max-response-bytes: ${DEMO_JEV_MAX_RESPONSE_BYTES:65536}
+    # Free promo ended ~2026-09-25; unknown budget skips the call. allow-paid is the
+    # explicit paid opt-in; free-only=false also admits (operator-owned budget).
+    # Jev charges Vercel AI Gateway (AI_GATEWAY_API_KEY) credits independently
+    # of the ChatGPT OAuth plan/credits; DEMO_JEV_* env still overrides.
+    free-only: ${DEMO_JEV_FREE_ONLY:false}
+    allow-paid: ${DEMO_JEV_ALLOW_PAID:true}
+    free-window-end: ${DEMO_JEV_FREE_WINDOW_END:2026-09-26T00:00:00Z}
+
+# Pro/Enterprise only; enabling this on Hobby can return HTTP 403 plan_gate.
+jev:
+  gateway:
+    zero-data-retention: ${DEMO_JEV_ZDR:false}
+
+# Focus web answers may select Gemini Flash through the existing route
+# allowlist; the global allow-remote-model-selection flag stays false.
+app:
+  ai:
+    remote-model-selection-routes: ${CHAT_REMOTE_MODEL_SELECTION_ROUTES:gemini-pro,gemini-cue}
 
 # Existing routes remain fallback-only for unrelated llmrouter.auto consumers.
 # Conversate explicitly selects these API roles after credential/health checks.
 llmrouter:
   models:
+    openai-chat-sol-fallback:
+      enabled: true
+      provider: openai
+      stage: chat
+      fallback-only: true
+      response-model-verification-required: true
+      name: gpt-6.2-sol
+      base-url: https://api.openai.com/v1
+      credential-env: OPENAI_API_KEY
+      weight: 0.0
     openai-economy:
       enabled: ${LLMROUTER_OPENAI_ECONOMY_ENABLED:true}
       provider: openai
@@ -158,17 +239,6 @@ llmrouter:
     gemini-pro:
       enabled: ${LLMROUTER_GEMINI_PRO_ENABLED:true}
       name: ${LLMROUTER_GEMINI_PRO_NAME:gemini-3.8-flash}
-    api3:
-      credential-env: GROQ_API_KEY
-    groq-gate:
-      enabled: true
-      provider: groq
-      stage: chat
-      fallback-only: true
-      name: openai/gpt-oss-20b
-      base-url: https://api.groq.com/openai/v1
-      credential-env: GROQ_API_KEY
-      weight: 0.0
     gemini-cue:
       enabled: ${LLMROUTER_GEMINI_CUE_ENABLED:true}
       provider: gemini
@@ -184,17 +254,14 @@ gemini:
   gateway:
     speech:
       enabled: ${GEMINI_GATEWAY_SPEECH_ENABLED:true}
+    # Google Search Grounding stays a per-call opt-in on the native surface;
+    # this flag is only the gateway-side kill switch.
+    grounding:
+      enabled: ${GEMINI_GATEWAY_GROUNDING_ENABLED:true}
     purpose:
       router:
         enabled: ${GEMINI_GATEWAY_ROUTER_ENABLED:true}
 
-# Official and account Limits checked 2026-09-16; fresh account evidence is mandatory.
-# All devices using this organization must point to the same ledger. It is not a balance API.
-groq:
-  free-tier:
-    safety-margin: ${GROQ_FREE_SAFETY_MARGIN:0.10}
-    evidence: ${GROQ_FREE_EVIDENCE:data/usage/groq-free-plan.json}
-    ledger: ${GROQ_FREE_LEDGER:data/usage/groq-free-reservations.jsonl}
 
 # Local/display-only opt-in for the read-only agent DB context surface
 # (/agent/db-context/*). The public default stays disabled; kill switch:
@@ -202,3 +269,21 @@ groq:
 agent:
   db-context:
     enabled: true
+
+# ChatGPT OAuth ("Sign in with ChatGPT") foundation. Token values live only in
+# the gitignored .secrets store; this file carries paths/endpoints/policy only.
+# Runtime harness: scripts/chatgpt_oauth_flow.py (login|status|refresh|
+# get-token|sync-models|test-smoke). Java contract:
+# data/agent-handoff/chatgpt-oauth/CONTRACT.md
+chatgpt:
+  oauth:
+    enabled: ${CHATGPT_OAUTH_ENABLED:true}
+    credentials-file: ${CHATGPT_OAUTH_CREDENTIALS:.secrets/chatgpt_oauth_credentials.json}
+    models-file: ${CHATGPT_OAUTH_MODELS:data/agent-handoff/chatgpt-oauth/models.json}
+    token-endpoint: https://auth.openai.com/api/accounts/oauth/token
+    refresh-buffer-seconds: 300
+    # User report only; remaining balance and exact expiry remain unobserved.
+    benefit:
+      reported-grant-credits: 62500
+      reported-expires-on: "2026-12-31"
+      operational-cutoff: ${CHATGPT_OAUTH_BENEFIT_OPERATIONAL_CUTOFF:}

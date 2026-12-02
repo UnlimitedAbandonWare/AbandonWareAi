@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="ko">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>수면 리듬 | AbandonWare AI</title>
+    <link rel="stylesheet" href="./swim.css">
+    <script type="module" src="./app.mjs"></script>
+</head>
+<body>
+<main class="layout">
+    <a class="back" href="/chat">← 채팅으로</a>
+    <header class="intro">
+        <p class="eyebrow">25 M POOL</p>
+        <h1>수면 리듬</h1>
+        <p>잠수하면 속도가 빨라지고, 수면에 올라오면 호흡이 회복됩니다.</p>
+    </header>
+
+    <section class="panel" aria-label="수영 시뮬레이션">
+        <div id="pool" class="pool" aria-hidden="true">
+            <div class="lane lane-top"></div><div class="lane lane-bottom"></div>
+            <div class="finish"></div><div id="swimmer" class="swimmer"></div>
+        </div>
+        <div class="readouts">
+            <div><label for="distance">거리 <span id="distance-value" aria-hidden="true">0.0 / 25 m</span></label><progress id="distance" max="25" value="0"></progress></div>
+            <div><label for="air">호흡 <span id="air-value" aria-hidden="true">100%</span></label><progress id="air" max="100" value="100"></progress></div>
+            <div><label for="water">물 유입 <span id="water-value" aria-hidden="true">0%</span></label><progress id="water" max="100" value="0"></progress></div>
+        </div>
+        <p id="status" class="status" role="status">모드를 고르고 재생을 누르세요.</p>
+        <div class="controls">
+            <label class="mode">모드
+                <select id="mode">
+                    <option value="free">직접 조절</option>
+                    <option value="assist">수면 복귀 보조</option>
+                </select>
+            </label>
+            <button id="play" class="primary" type="button">재생</button>
+            <button id="depth" type="button" disabled>잠수 (↓)</button>
+            <button id="restart" type="button" disabled>다시 시도</button>
+        </div>
+        <p class="keys">↑ 수면 · ↓ 잠수. 호흡이 낮을 때 물이 들어오면 속도가 줄어듭니다.</p>
+    </section>
+
+    <section class="results" aria-labelledby="results-title">
+        <h2 id="results-title">모드별 최근 기록</h2>
+        <div class="result-grid">
+            <div><h3>직접 조절</h3><p id="free-result">기록 없음</p></div>
+            <div><h3>수면 복귀 보조</h3><p id="assist-result">기록 없음</p></div>
+        </div>
+    </section>
+</main>
+</body>
+</html>

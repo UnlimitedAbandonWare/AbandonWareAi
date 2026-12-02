@@ -1,0 +1,64 @@
+{
+  "answer-hold-probe": {
+    "id": "answer-hold-probe",
+    "skill": "demo1-evidence-debugging",
+    "tools": [
+      "python -B agent-prompts/devin-20260924-answer-hold-assist/probe_answer_hold.py"
+    ],
+    "skip": ["supabase", "raise-timeout-first", "plan-the-private-instruction"],
+    "write": [],
+    "stop": "Probe JSON read. leaseBlocks not edited. ZIP line numbers discarded in favor of anchors.line."
+  },
+  "answer-hold-release": {
+    "id": "answer-hold-release",
+    "skill": "safe-source-edit",
+    "guard": "demo1-invisible-eye",
+    "tools": [
+      "python -B agent-prompts/devin-20260924-answer-hold-assist/probe_answer_hold.py"
+    ],
+    "skip": ["delete-held-notice", "force-verification-true", "new-greeting-class"],
+    "write": [
+      "main/java/com/example/lms/service/ChatWorkflow.java",
+      "main/java/com/example/lms/orchestration/control/RagControlRuntimeAdapter.java",
+      "main/java/com/example/lms/orchestration/control/RagControlPresentationBoundary.java"
+    ],
+    "stop": "NOT_REQUIRED is not a hold. prior fallback does not lock release by itself. Explicit search off stays off. Focused test added under src/test/java."
+  },
+  "answer-hold-ui": {
+    "id": "answer-hold-ui",
+    "skill": "safe-source-edit",
+    "tools": [
+      "python -B agent-prompts/devin-20260924-answer-hold-assist/probe_answer_hold.py"
+    ],
+    "skip": ["src-src-only"],
+    "write": [
+      "main/resources/static/js/chat.js"
+    ],
+    "stop": "Selection replay stays hidden in default chat unless the user turned diagnostics on."
+  },
+  "answer-hold-admin": {
+    "id": "answer-hold-admin",
+    "skill": "safe-source-edit",
+    "tools": [
+      "python -B agent-prompts/devin-20260924-answer-hold-assist/probe_answer_hold.py"
+    ],
+    "skip": ["hardcode-admin-secret", "new-users-table", "disable-csrf", "permit-all-security-chain", "edit-leased-guard"],
+    "write": [
+      "main/java/com/example/lms/boot/RuntimeConfigGuard.java",
+      "main/java/com/example/lms/config/AppSecurityConfig.java",
+      "main/java/com/example/lms/config/CustomSecurityConfig.java"
+    ],
+    "stop": "Bootstrap secret is required only while bootstrap is enabled. Remember-me follows the checkbox in both security configs. Leased guard files stay untouched."
+  },
+  "answer-hold-verify": {
+    "id": "answer-hold-verify",
+    "skill": "demo1-toolchain-auto-select",
+    "tools": [
+      ".\\gradlew.bat :compileJava :processResources -x test",
+      "python -B agent-prompts/devin-20260924-answer-hold-assist/probe_answer_hold.py --fail-on-open"
+    ],
+    "skip": ["compile-equals-done", "saved-auth-state-as-login-proof"],
+    "write": [],
+    "stop": "Gradle exit code recorded separately from the probe. Browser checks greeting body and rejected bad login in a fresh context."
+  }
+}

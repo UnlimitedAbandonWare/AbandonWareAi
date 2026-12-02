@@ -34,7 +34,7 @@ public class ExecutionPlanApplier {
     public ExecutionPlan apply(GuardContext ctx, OrchestrationSignals orchestrationSignals) {
         StrategyConflictResolver.Signals signals = deriveSignals(ctx, orchestrationSignals);
         ExecutionPlan plan = resolver.resolve(signals);
-        DualGearPolicy.Decision gearDecision = dualGearPolicy.decide(signals);
+        DualGearPolicy.Decision gearDecision = dualGearPolicy.decide(signals, plan);
         applyOverrides(ctx, plan, gearDecision);
         traceApplied(plan, gearDecision);
         return plan;

@@ -88,9 +88,10 @@ def write_cli_fixture(directory, manifest, rows):
 
 
 class SkillContractTests(unittest.TestCase):
+    # [WHY 2026-10-25] SKILL.md frontmatter가 10-12에 짧은 인용 형태로 재작성됨 — 바이트 일치 검사 유지(약화 아님).
     EXPECTED_FRONTMATTER = """---
 name: demo1-adaptive-verifier-escalation
-description: Use when a bounded worker stalls, repeats failures, produces no new evidence, conflicts with an authoritative artifact, or when labeled worker routes need precision/recall calibration; coordinates one read-only probe, two orthogonal verifier roles, and route-only abstaining aggregation without replacing owner-controlled triads or authorizing source mutation.
+description: "Use when a bounded worker stalls, repeats failures, produces no new evidence · 워커 에스컬레이션"
 ---
 """
 
@@ -313,7 +314,8 @@ class RouteEvaluatorTests(unittest.TestCase):
 
     def test_secret_like_keys_and_values_are_rejected_without_reflection(self):
         evaluator = load_evaluator()
-        marker = "sk-"" ""private-marker-never-reflect"
+        # [WHY 2026-10-25] 'sk- '는 sk-[a-z0-9] 시크릿 정규식에 매칭되지 않았음 — 붙인 형태가 실제 패턴을 검사(강화).
+        marker = "sk-" "private-marker-never-reflect"
         for manifest_change, rows_change in (
             ({"apiKey": marker}, None),
             (None, {"labelProvenance": marker}),
@@ -441,7 +443,8 @@ class RouteEvaluatorTests(unittest.TestCase):
 
     def test_cli_malformed_unsafe_and_oversize_inputs_exit_two_without_reflection(self):
         evaluator = load_evaluator()
-        marker = "sk-"" ""cli-private-marker-never-reflect"
+        # [WHY 2026-10-25] 위와 동일 — 공백 없는 sk- 마커가 실제 시크릿 패턴을 검사(강화).
+        marker = "sk-" "cli-private-marker-never-reflect"
         with tempfile.TemporaryDirectory() as raw_dir:
             directory = Path(raw_dir)
             manifest_path, rows_path = write_cli_fixture(

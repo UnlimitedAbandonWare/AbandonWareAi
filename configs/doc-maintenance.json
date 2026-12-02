@@ -1,0 +1,40 @@
+{
+  "minimumAgeDays": 30,
+  "maximumFilesPerRun": 20,
+  "maximumBytesPerRun": 20971520,
+  "devinCutoffKst": "2026-12-01",
+  "enableFreeDevinReview": true,
+  "archiveRoot": "D:/auto/doc-maintenance",
+  "residueScans": [
+    {
+      "id": "root-residue",
+      "dir": ".",
+      "maxDepth": 0,
+      "minAgeDays": 7,
+      "names": ["*.args", "*.bak", "*.bak-*", "*.tmp", "*.temp", "*.orig", "*.old", "*.pend", "*.partial", "*.preimage.md"],
+      "includeZeroByte": true,
+      "maxScan": 2000
+    },
+    {
+      "id": "docs-reports-stale",
+      "dir": "docs/reports",
+      "maxDepth": 8,
+      "minAgeDays": 30,
+      "maxScan": 20000
+    },
+    {
+      "id": "playwright-cli-stale",
+      "dir": ".playwright-cli",
+      "maxDepth": 6,
+      "minAgeDays": 14,
+      "maxScan": 20000
+    },
+    {
+      "id": "scratch-expired",
+      "dir": "scratch",
+      "maxDepth": 8,
+      "minAgeDays": 30,
+      "maxScan": 30000
+    }
+  ]
+}

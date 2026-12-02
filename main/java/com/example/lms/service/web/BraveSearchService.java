@@ -42,7 +42,6 @@ import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.TimeUnit;
-import com.google.common.util.concurrent.RateLimiter;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.HttpStatusCodeException;
 import java.util.regex.Pattern;
@@ -127,6 +126,65 @@ public class BraveSearchService implements WebSearchProvider {
 
     // [Patch] Brave API 문서 기준: count 파라미터 최대값 20 (Stuff 0, 1, 2, 4 통합 의견 반영)
     private static final int BRAVE_MAX_TOPK = 20;
+    private static final int MAX_SELECTED_EXTRA_PASSAGE_LENGTH = 325;
+    private static final int MIN_RICHER_PASSAGE_MARGIN = 30;
+    private static final Pattern DOCUMENTATION_OR_TECHNICAL_QUERY = Pattern.compile(
+            "(?iu)\\b(?:api|docs?|documentation|reference|spec(?:ification)?|guide|manual|jdk|jvm|java|openjdk|jep|spring|gradle|maven|python|javascript|typescript|sql|https?|rest|json|xml|class(?:es)?|interfaces?|records?|enums?|methods?|constructors?|fields?|variables?|modules?|packages?|exceptions?|threads?|concurrency|collections?|streams?|generics?|annotations?|lambdas?|serialization|runtime|compiler|framework|library|algorithm|inheritance|overrid(?:e|ing)|overload(?:ing)?|instanceof|patterns?|switch|sealed|primitive|javadoc|bytecode)\\b"
+                    + "|(?:문서|명세|사양|공식|기술|자바|클래스|인터페이스|레코드|열거|메서드|메소드|생성자|필드|변수|타입|모듈|패키지|예외|스레드|쓰레드|동시성|컬렉션|스트림|제네릭|애너테이션|어노테이션|람다|직렬화|컴파일러|런타임|프레임워크|라이브러리|알고리즘|상속|오버라이딩|오버로딩)");
+    private static final Pattern QUERY_TERM_TOKEN = Pattern.compile("[\\p{L}\\p{N}]+");
+    private static final java.util.Set<String> LOW_SIGNAL_QUERY_TERMS = java.util.Set.of(
+            "what", "is", "are", "was", "were", "do", "does", "did", "how", "why", "when", "where",
+            "which", "who", "whom", "can", "could", "should", "would", "the", "a", "an", "of", "in",
+            "on", "for", "to", "from", "with", "without", "and", "or", "vs", "versus", "java", "python",
+            "javascript", "typescript", "sql", "api", "doc", "docs", "documentation", "document", "reference",
+            "spec", "specification", "official", "guide", "manual", "feature", "features",
+            "chapter", "section", "using", "use", "used", "example", "examples", "explain", "meaning", "mean",
+            "means", "tell", "show", "give", "define", "definition", "difference", "different", "between", "compare",
+            "comparison", "please", "really", "actually", "say", "says", "state", "states", "describe", "describes",
+            "mention", "mentions", "according", "jep", "jdk", "about", "into", "무엇", "어떻게", "왜", "언제", "어디",
+            "어느", "공식", "문서", "명세", "사양", "자바", "기능", "설명", "예시", "사용", "의미", "대해",
+            "관련", "차이", "비교", "알려", "보여", "정의");
+    private static final java.util.Map<String, String> TECHNICAL_KOREAN_TERM_ALIASES = java.util.Map.ofEntries(
+            java.util.Map.entry("클래스", "class"),
+            java.util.Map.entry("인터페이스", "interface"),
+            java.util.Map.entry("레코드", "record"),
+            java.util.Map.entry("열거", "enum"),
+            java.util.Map.entry("열거형", "enum"),
+            java.util.Map.entry("타입", "type"),
+            java.util.Map.entry("메서드", "method"),
+            java.util.Map.entry("메소드", "method"),
+            java.util.Map.entry("생성자", "constructor"),
+            java.util.Map.entry("필드", "field"),
+            java.util.Map.entry("변수", "variable"),
+            java.util.Map.entry("모듈", "module"),
+            java.util.Map.entry("패키지", "package"),
+            java.util.Map.entry("예외", "exception"),
+            java.util.Map.entry("스레드", "thread"),
+            java.util.Map.entry("쓰레드", "thread"),
+            java.util.Map.entry("동시성", "concurrency"),
+            java.util.Map.entry("컬렉션", "collection"),
+            java.util.Map.entry("스트림", "stream"),
+            java.util.Map.entry("제네릭", "generic"),
+            java.util.Map.entry("애너테이션", "annotation"),
+            java.util.Map.entry("어노테이션", "annotation"),
+            java.util.Map.entry("람다", "lambda"),
+            java.util.Map.entry("직렬화", "serialization"),
+            java.util.Map.entry("컴파일러", "compiler"),
+            java.util.Map.entry("런타임", "runtime"),
+            java.util.Map.entry("프레임워크", "framework"),
+            java.util.Map.entry("라이브러리", "library"),
+            java.util.Map.entry("알고리즘", "algorithm"),
+            java.util.Map.entry("자료구조", "data structure"),
+            java.util.Map.entry("규칙", "rule"),
+            java.util.Map.entry("제한", "restriction"),
+            java.util.Map.entry("초기화", "initialization"),
+            java.util.Map.entry("선언", "declaration"),
+            java.util.Map.entry("정의", "definition"),
+            java.util.Map.entry("동작", "behavior"),
+            java.util.Map.entry("보장", "guarantee"));
+    private static final java.util.List<String> KOREAN_PARTICLE_SUFFIXES = java.util.List.of(
+            "에서는", "에서", "으로는", "으로", "부터", "까지", "처럼", "이라고", "라고", "은", "는", "이", "가",
+            "을", "를", "의", "에", "와", "과", "도", "만");
 
     @Value("${gpt-search.brave.api-key:${BRAVE_API_KEY:${GPT_SEARCH_BRAVE_API_KEY:}}}")
     private String apiKey;
@@ -166,11 +224,65 @@ public class BraveSearchService implements WebSearchProvider {
 
     private final RestTemplate restTemplate;
     private final BraveSearchProperties props;
-    private final RateLimiter rateLimiter;
+    private final BraveQpsLimiter rateLimiter;
     private final double effectiveQpsLimit;
     private final AtomicInteger monthlyRemaining;
     private volatile LocalDate lastResetDate = LocalDate.now();
     private volatile boolean quotaExhausted = false;
+    private volatile ai.abandonware.nova.orch.web.brave.BraveRateLimitState laneRateLimits =
+            new ai.abandonware.nova.orch.web.brave.BraveRateLimitState();
+
+    public void bindLaneRateLimitState(ai.abandonware.nova.orch.web.brave.BraveRateLimitState state) {
+        laneRateLimits = java.util.Objects.requireNonNull(state);
+    }
+
+    public boolean hasIndependentKeyLanes() {
+        return freeLaneConfigured && !ConfigValueGuards.isMissing(apiKey)
+                && !java.util.Objects.equals(apiKeyFree, apiKey);
+    }
+
+    /** Identity is resolved from the token pinned before dispatch, never from current quota. */
+    public String requestKeyLane(String token) {
+        if (!hasIndependentKeyLanes()) return "legacy";
+        if (java.util.Objects.equals(token, apiKeyFree)) return "free";
+        if (java.util.Objects.equals(token, apiKey)) return "base";
+        return "unknown";
+    }
+
+    private boolean baseLaneAvailable() {
+        return hasIndependentKeyLanes()
+                && !laneRateLimits.forLane("base").isBlocked(System.currentTimeMillis());
+    }
+
+    public boolean hasUsableIndependentLane() {
+        return configEnabled && hasIndependentKeyLanes() && (freeLaneActive() || baseLaneAvailable());
+    }
+
+    public String selectedKeyLane() {
+        return !hasIndependentKeyLanes() ? "legacy" : freeLaneActive() ? "free" : "base";
+    }
+
+    public void recordLaneQuotaExhausted(String lane, long resetAtEpochMs) {
+        laneRateLimits.forLane(lane).latchQuotaUntil(resetAtEpochMs);
+        if ("free".equals(lane) || "legacy".equals(lane)) markQuotaExhausted();
+        if (!hasUsableIndependentLane()) setOperationallyDisabled("quota_exhausted");
+        TraceStore.put("web.brave.providerDisabled", !isEnabled());
+    }
+
+    public void recordLaneCooldown(String lane, long untilEpochMs) {
+        if (hasIndependentKeyLanes() && ("free".equals(lane) || "base".equals(lane))) {
+            laneRateLimits.forLane(lane).cooldownUntilEpochMs().accumulateAndGet(untilEpochMs, Math::max);
+        } else {
+            cooldownUntilEpochMs.accumulateAndGet(untilEpochMs, Math::max);
+        }
+    }
+
+    private long startCooldown(LaneReservation lane, long waitMs) {
+        if (!hasIndependentKeyLanes()) return startCooldown(waitMs);
+        long duration = Math.min(MAX_429_COOLDOWN_MS, Math.max(0L, waitMs));
+        recordLaneCooldown(requestKeyLane(lane.token()), System.currentTimeMillis() + duration);
+        return duration;
+    }
     // Provider-evidence exhaustion (X-RateLimit-Remaining: 0 on a response, or
     // the external interceptor latch) is distinct from local reservation
     // accounting: a late slot release must not unlatch it.
@@ -252,7 +364,7 @@ public class BraveSearchService implements WebSearchProvider {
             log.info("[Brave] qpsLimit clamped from {} to {} to respect provider rate limits", configuredQps,
                     effectiveQps);
         }
-        this.rateLimiter = RateLimiter.create(effectiveQps);
+        this.rateLimiter = new BraveQpsLimiter(effectiveQps);
         this.effectiveQpsLimit = effectiveQps;
         this.monthlyRemaining = new AtomicInteger(props.monthlyQuota());
     }
@@ -347,7 +459,7 @@ public class BraveSearchService implements WebSearchProvider {
         return disabledReason;
     }
 
-    public RateLimiter rateLimiter() {
+    public BraveQpsLimiter rateLimiter() {
         return rateLimiter;
     }
 
@@ -373,6 +485,7 @@ public class BraveSearchService implements WebSearchProvider {
         quotaExhausted = false;
         providerReportedExhausted = false;
         lastResetDate = effectiveToday;
+        laneRateLimits.clearLaneLimits();
         clearOperationalDisableIfQuota();
     }
 
@@ -564,15 +677,19 @@ public class BraveSearchService implements WebSearchProvider {
     }
 
     private BraveSearchResult requestBudgetExhaustedResult(String query, int requestedCount, long t0Ns) {
+        return requestBudgetExhaustedResult(query, requestedCount, t0Ns, "request_budget_exhausted");
+    }
+
+    private BraveSearchResult requestBudgetExhaustedResult(String query, int requestedCount, long t0Ns, String reason) {
         long elapsedMs = Math.max(0L, (System.nanoTime() - t0Ns) / 1_000_000L);
-        TraceStore.put("web.brave.requestBudgetExhausted", true);
-        traceBraveFailure(query, requestedCount, -1, "request_budget_exhausted", false, true, null, elapsedMs);
+        if ("request_budget_exhausted".equals(reason)) TraceStore.put("web.brave.requestBudgetExhausted", true);
+        traceBraveFailure(query, requestedCount, -1, reason, false, false, null, elapsedMs);
         return new BraveSearchResult(
                 java.util.List.of(),
                 BraveSearchResult.Status.EXCEPTION,
                 null,
                 0L,
-                "request_budget_exhausted",
+                reason,
                 elapsedMs);
     }
 
@@ -597,12 +714,24 @@ public class BraveSearchService implements WebSearchProvider {
      * skip scheduling Brave calls entirely to reduce thread & connection churn.
      */
     public boolean isCoolingDown() {
+        if (hasIndependentKeyLanes()) return cooldownRemainingMs() > 0L;
         long now = System.currentTimeMillis();
         return now < cooldownUntilEpochMs.get();
     }
 
     /** Remaining cooldown time (ms). Returns 0 if not cooling down. */
     public long cooldownRemainingMs() {
+        if (hasIndependentKeyLanes()) {
+            long now = System.currentTimeMillis();
+            if (hasUsableIndependentLane()) return 0L;
+            long free = quotaExhausted ? Long.MAX_VALUE
+                    : Math.max(0L, laneRateLimits.forLane("free").cooldownUntilEpochMs().get() - now);
+            long base = laneRateLimits.forLane("base").quotaExhaustedUntilEpochMs() > now
+                    ? Long.MAX_VALUE
+                    : Math.max(0L, laneRateLimits.forLane("base").cooldownUntilEpochMs().get() - now);
+            long remaining = Math.min(free, base);
+            return remaining == Long.MAX_VALUE ? 0L : remaining;
+        }
         long now = System.currentTimeMillis();
         long until = cooldownUntilEpochMs.get();
         long remaining = Math.max(0L, until - now);
@@ -937,8 +1066,11 @@ public class BraveSearchService implements WebSearchProvider {
         private final java.util.Map<String, Object> parent;
         private final java.util.Map<String, Object> row = new java.util.LinkedHashMap<>();
         private final long startedNs = System.nanoTime();
+        private final com.example.lms.debug.ApiFailureRecorder recorder;
+        private String errorBody;
 
-        private BraveAttemptObservation(String query) {
+        private BraveAttemptObservation(String query, com.example.lms.debug.ApiFailureRecorder recorder) {
+            this.recorder = recorder;
             parent = TraceStore.context();
             java.util.Map<String, Object> attemptContext = TraceStore.searchContext(parent, "providerAttemptId");
             row.putAll(TraceStore.searchCorrelation(attemptContext));
@@ -954,17 +1086,23 @@ public class BraveSearchService implements WebSearchProvider {
             TraceStore.installContext(attemptContext);
         }
 
-        private static BraveAttemptObservation start(String query) {
-            try { return new BraveAttemptObservation(query); }
-            catch (RuntimeException unavailableContext) { return null; }
+        private static BraveAttemptObservation start(String query, com.example.lms.debug.ApiFailureRecorder recorder) {
+            try { return new BraveAttemptObservation(query, recorder); }
+            catch (RuntimeException unavailableContext) { TraceStore.put("web.brave.attemptContext.unavailable", unavailableContext.getClass().getSimpleName()); return null; }
         }
 
-        private void received(int httpStatus) { row.put("httpStatus", httpStatus); }
+        private void received(int httpStatus) {
+            row.put("httpStatus", httpStatus);
+            row.put("providerReceiptObserved", true);
+        }
 
         private void completed(BraveSearchResult result, String failureReason) {
             row.put("outcome", result.status().name());
             row.put("failureReason", failureReason);
-            if ("unknown".equals(row.get("httpStatus")) && result.httpStatus() != null) row.put("httpStatus", result.httpStatus());
+            if (result.httpStatus() != null) {
+                if ("unknown".equals(row.get("httpStatus"))) row.put("httpStatus", result.httpStatus());
+                row.put("providerReceiptObserved", true);
+            }
             if (result.status() == BraveSearchResult.Status.OK) {
                 int count = result.snippets() == null ? 0 : result.snippets().size();
                 row.put("returnedCount", count);
@@ -974,10 +1112,34 @@ public class BraveSearchService implements WebSearchProvider {
 
         private void close() {
             try {
+                if (recorder != null) {
+                    String reason = java.util.Objects.toString(row.get("failureReason"), "unknown");
+                    String terminalReason = "OK".equals(row.get("outcome")) ? "NONE" : switch (reason) {
+                        case "timeout" -> "TIMEOUT_OR_BUDGET";
+                        case "json-parse-error", "blank-response" -> "PARSE_ERROR";
+                        case "cancelled" -> "CANCELLED_NEUTRAL";
+                        case "transport-error" -> "TRANSPORT_ERROR";
+                        case "unknown" -> "UNKNOWN";
+                        default -> "PROVIDER_ERROR";
+                    };
+                    var terminal = recorder.recordSearchTerminal("brave", "web",
+                            java.util.Objects.toString(row.get("providerAttemptId"), null),
+                            row.get("httpStatus") instanceof Number value ? value.intValue() : 0,
+                            terminalReason, errorBody, true, Boolean.TRUE.equals(row.get("providerReceiptObserved")));
+                    if (terminal.recoveredAt() != null) row.put("recoveredAt", terminal.recoveredAt());
+                }
+            } catch (RuntimeException unavailableIncidentSink) {
+                log.warn("[Brave API] terminal incident recording unavailable errorType={}",
+                        unavailableIncidentSink.getClass().getSimpleName());
+            } finally {
+                errorBody = null;
+            }
+            try {
                 row.put("finishedAtEpochMs", System.currentTimeMillis());
                 row.put("elapsedMs", Math.max(0L, (System.nanoTime() - startedNs) / 1_000_000L));
                 TraceStore.append("web.brave.attempt.runs", java.util.Map.copyOf(row));
             } catch (RuntimeException unavailableTraceSink) {
+                TraceStore.put("web.brave.traceSink.unavailable", unavailableTraceSink.getClass().getSimpleName());
                 // A closed observation sink must never replace the provider outcome.
                 return;
             } finally {
@@ -1003,6 +1165,7 @@ public class BraveSearchService implements WebSearchProvider {
             return new BraveSearchResult(java.util.List.of(), BraveSearchResult.Status.OK, 200, 0L, "blank query",
                     elapsedMs);
         }
+        if (!com.example.lms.service.rag.SelfAskSearchBudget.tryQueryAlias(query, safeQuery)) return requestBudgetExhaustedResult(safeQuery, Math.max(1, limit), t0Ns, "query_alias_denied");
 
         if (!enabled || (quotaExhausted && ConfigValueGuards.isMissing(apiKey))) {
             String safeDisabledReason = safeDisabledReason(disabledReason, "disabled");
@@ -1056,7 +1219,7 @@ public class BraveSearchService implements WebSearchProvider {
 
         // Gate 2: 로컬 월 쿼터
         if (props.monthlyQuota() > 0 && monthlyRemaining.get() <= 0) {
-            if (freeLaneConfigured && !ConfigValueGuards.isMissing(apiKey)) {
+            if (baseLaneAvailable()) {
                 quotaExhausted = true;
                 TraceStore.put("web.brave.keyLane", "base");
                 TraceStore.put("web.brave.failoverReason", "quota_exhausted");
@@ -1095,10 +1258,9 @@ public class BraveSearchService implements WebSearchProvider {
             if (admissionBudget != null && admissionBudget.expired()) {
                 return requestBudgetExhaustedResult(safeQuery, topK, t0Ns);
             }
-            // IMPORTANT: cooldownMs must be >0 to avoid tight loops:
-            // "skip -> immediate retry -> rate_limit_local" in the same session.
+            // Advise this caller to back off without poisoning the singleton provider health.
+            // The shared QPS limiter still paces subsequent callers; no wire was attempted here.
             long cdMs = localCooldownMsFor(effectiveQpsLimit);
-            startCooldown(cdMs);
             try {
                 TraceStore.put("web.brave.rate_limit_local", true);
                 TraceStore.inc("web.brave.rate_limit_local.count");
@@ -1154,10 +1316,12 @@ public class BraveSearchService implements WebSearchProvider {
         BraveAttemptObservation attempt = null;
         boolean quotaSettled = false;
         try {
-            URI uri = UriComponentsBuilder.fromHttpUrl(baseUrl)
+            var javaScope = com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(query);
+            var uriBuilder = UriComponentsBuilder.fromHttpUrl(baseUrl)
                     .queryParam("q", safeQuery)
-                    .queryParam("count", topK)
-                    .build()
+                    .queryParam("count", topK);
+            if (shouldRequestExtraSnippets(query, javaScope)) uriBuilder.queryParam("extra_snippets", true);
+            URI uri = uriBuilder.build()
                     .encode(StandardCharsets.UTF_8)
                     .toUri();
 
@@ -1179,7 +1343,13 @@ public class BraveSearchService implements WebSearchProvider {
                 return requestBudgetExhaustedResult(safeQuery, topK, t0Ns);
             }
 
-            attempt = BraveAttemptObservation.start(safeQuery);
+            if (!com.example.lms.service.rag.SelfAskSearchBudget.tryReserveHttp(TraceStore.context(), safeQuery)) {
+                releaseFreeTierQuota(quotaReservation);
+                quotaSettled = true;
+                if (permit != null) { permit.completeAbandoned("wire", "request_search_budget"); permit = null; }
+                return requestBudgetExhaustedResult(safeQuery, topK, t0Ns);
+            }
+            attempt = BraveAttemptObservation.start(safeQuery, apiFailureRecorder);
             ResponseEntity<String> res = requestTemplate.exchange(uri, HttpMethod.GET, entity, String.class);
             if (attempt != null) attempt.received(res.getStatusCode().value());
             String body = res.getBody();
@@ -1230,7 +1400,7 @@ public class BraveSearchService implements WebSearchProvider {
                 return observeBraveResult(attempt, BraveSearchResult.ok(java.util.List.of(), elapsedMs), "no-web-section");
             }
 
-            List<String> snippets = extractSnippetsFromJson(body, topK);
+            List<String> snippets = extractSnippetsFromJson(body, topK, javaScope, query);
             if (snippets == null) {
                 snippets = java.util.List.of();
             }
@@ -1254,11 +1424,11 @@ public class BraveSearchService implements WebSearchProvider {
             return observeBraveResult(attempt, BraveSearchResult.ok(snippets, elapsedMs), snippets.isEmpty() ? "true_zero" : "none");
 
         } catch (HttpClientErrorException.TooManyRequests e) {
-            if (apiFailureRecorder != null) apiFailureRecorder.recordException(baseUrl, "web", e);
+            if (attempt != null) attempt.errorBody = e.getResponseBodyAsString();
             TraceStore.put("web.brave.suppressed.http429", true);
             long retryAfterMs = rateLimitRetryAfterToMs(e.getResponseHeaders());
             long requestedCooldownMs = Math.max(Math.max(0L, props.cooldownMs()), retryAfterMs);
-            long cooldownMs = startCooldown(requestedCooldownMs);
+            long cooldownMs = startCooldown(laneReservation, requestedCooldownMs);
             traceRemoteCooldown("rate-limit", retryAfterMs, cooldownMs);
             completeFreeTierQuota(quotaReservation, e.getResponseHeaders(), false);
             if (permit != null) {
@@ -1273,7 +1443,7 @@ public class BraveSearchService implements WebSearchProvider {
             return observeBraveResult(attempt, new BraveSearchResult(java.util.List.of(), BraveSearchResult.Status.HTTP_429, 429, cooldownMs,
                     msg, elapsedMs), "rate-limit");
         } catch (HttpStatusCodeException e) {
-            if (apiFailureRecorder != null) apiFailureRecorder.recordException(baseUrl, "web", e);
+            if (attempt != null) attempt.errorBody = e.getResponseBodyAsString();
             TraceStore.put("web.brave.suppressed.httpStatus", true);
             int code = (e.getStatusCode() != null) ? e.getStatusCode().value() : -1;
             long retryAfterMs = retryAfterToMs(e.getResponseHeaders());
@@ -1287,7 +1457,7 @@ public class BraveSearchService implements WebSearchProvider {
                 long defaultCd = Math.min(base, 5000L);
                 long requestedCooldownMs = Math.max(retryAfterMs, defaultCd);
 
-                long cooldownMs = requestedCooldownMs > 0 ? startCooldown(requestedCooldownMs) : 0L;
+                long cooldownMs = requestedCooldownMs > 0 ? startCooldown(laneReservation, requestedCooldownMs) : 0L;
                 traceRemoteCooldown("http-503", retryAfterMs, cooldownMs);
                 completeFreeTierQuota(quotaReservation, e.getResponseHeaders(), false);
                 if (permit != null) {
@@ -1317,7 +1487,6 @@ public class BraveSearchService implements WebSearchProvider {
                     (code > 0 ? code : null), 0L, "http-error", elapsedMs), "http-error");
         } catch (Exception e) {
             boolean resourceAccess = e instanceof ResourceAccessException;
-            if (apiFailureRecorder != null && !isCancellationFailure(e)) apiFailureRecorder.recordException(baseUrl, "web", e);
             TraceStore.put(resourceAccess ? "web.brave.suppressed.resourceAccess"
                     : "web.brave.suppressed.exception", true);
             long elapsedMs = (System.nanoTime() - t0Ns) / 1_000_000L;
@@ -1368,7 +1537,9 @@ public class BraveSearchService implements WebSearchProvider {
 
     private static boolean isBoundedHybridRoute() {
         Object marker = TraceStore.get("web.boundedRoute");
-        return Boolean.TRUE.equals(marker) || "true".equalsIgnoreCase(String.valueOf(marker));
+        var budget = com.example.lms.service.rag.SelfAskSearchBudget.current();
+        return (budget != null && !budget.expansionAllowed())
+                || Boolean.TRUE.equals(marker) || "true".equalsIgnoreCase(String.valueOf(marker));
     }
 
     private boolean waitForBraveAdaptivePermitWindow(long lastCallNs, long deadlineNs) {
@@ -1760,8 +1931,27 @@ public class BraveSearchService implements WebSearchProvider {
                         && root.path("query").isObject();
                 return braveEnvelope ? BraveResponseShape.VALID_NO_WEB : BraveResponseShape.INVALID;
             }
-            return web.isObject() && web.path("results").isArray()
-                    ? BraveResponseShape.VALID : BraveResponseShape.INVALID;
+            if (!web.isObject()) {
+                return BraveResponseShape.INVALID;
+            }
+            com.fasterxml.jackson.databind.JsonNode results = web.path("results");
+            if (!results.isArray()) {
+                return BraveResponseShape.INVALID;
+            }
+            if (results.size() == 0) {
+                return BraveResponseShape.VALID;
+            }
+            // A nonempty array must contain at least one item the existing mapper
+            // can use. Title/description are trimmed; URL contributes a prefix.
+            for (com.fasterxml.jackson.databind.JsonNode result : results) {
+                if (result.isObject()
+                        && (!result.path("title").asText("").trim().isBlank()
+                                || !result.path("description").asText("").trim().isBlank()
+                                || !result.path("url").asText("").isBlank())) {
+                    return BraveResponseShape.VALID;
+                }
+            }
+            return BraveResponseShape.INVALID;
         } catch (Exception ignored) {
             TraceStore.put("web.brave.responseShapeFallbackReason", "invalid_json_shape");
             TraceStore.inc("web.brave.responseShapeFallbackCount");
@@ -1814,7 +2004,8 @@ public class BraveSearchService implements WebSearchProvider {
      * This keeps raw JSON out of the LLM context and is resilient to minor schema
      * changes.
      */
-    private java.util.List<String> extractSnippetsFromJson(String json, int topK) {
+    private java.util.List<String> extractSnippetsFromJson(String json, int topK,
+            com.example.lms.util.QueryTypeHeuristics.JavaOfficialSource javaScope, String question) {
         java.util.List<String> snippets = new java.util.ArrayList<>();
 
         // Primary: Jackson parsing
@@ -1831,13 +2022,19 @@ public class BraveSearchService implements WebSearchProvider {
                     String title = node.path("title").asText("");
                     String desc = node.path("description").asText("");
                     String url = node.path("url").asText("");
+                    boolean boundAuthority = javaScope != null && javaScope.matches(url);
+                    String body = boundAuthority
+                            ? selectOfficialProviderPassage(node.path("extra_snippets"), desc, question)
+                            : selectQueryRelevantPassage(node.path("extra_snippets"), desc, question);
 
                     StringBuilder sb = new StringBuilder();
                     if (!title.isBlank()) {
-                        sb.append(title.trim()).append("\n");
+                        if (boundAuthority) sb.append("Title: ");
+                        sb.append(boundAuthority ? com.example.lms.util.HtmlTextUtil.stripAndCollapse(title) : title.trim())
+                                .append("\n");
                     }
-                    if (!desc.isBlank()) {
-                        sb.append(desc.trim()).append("\n");
+                    if (!body.isBlank()) {
+                        sb.append(body.trim()).append("\n");
                     }
                     if (!url.isBlank()) {
                         sb.append("URL: ").append(url.trim());
@@ -1978,7 +2175,8 @@ public class BraveSearchService implements WebSearchProvider {
     // ---------------------------------------------------------------------
     boolean freeLaneActive() {
         return freeLaneConfigured && !quotaExhausted
-                && monthlyRemaining.get() > 0
+                && (props.monthlyQuota() <= 0 || monthlyRemaining.get() > 0)
+                && !laneRateLimits.forLane("free").isBlocked(System.currentTimeMillis())
                 && !ConfigValueGuards.isMissing(apiKeyFree);
     }
 
@@ -2006,24 +2204,198 @@ public class BraveSearchService implements WebSearchProvider {
     private void markQuotaExhaustedAndDisable(String reason) {
         quotaExhausted = true;
         monthlyRemaining.updateAndGet(v -> Math.max(0, v));
-        if (!(freeLaneConfigured && !ConfigValueGuards.isMissing(apiKey))) {
+        boolean providerDisabled = !baseLaneAvailable();
+        if (providerDisabled) {
             setOperationallyDisabled(reason == null || reason.isBlank() ? "quota_exhausted" : reason);
         }
-        long cdMs = Math.min(MAX_429_COOLDOWN_MS, Math.max(5000L, props.cooldownMs()));
-        startCooldown(cdMs);
+        long cdMs = providerDisabled ? Math.min(MAX_429_COOLDOWN_MS, Math.max(5000L, props.cooldownMs())) : 0L;
+        if (providerDisabled) startCooldown(cdMs);
         traceFreeTierQuota(monthlyRemaining.get(), true, disabledReason);
         try {
             String safeDisabledReason = safeDisabledReason(disabledReason, "quota_exhausted");
             TraceStore.put("web.brave.quota.exhausted", true);
             TraceStore.put("web.brave.quota.cooldownMs", cdMs);
             TraceStore.put("web.brave.cooldown.reason", "quota_exhausted");
-            TraceStore.put("web.brave.providerDisabled", true);
+            TraceStore.put("web.brave.providerDisabled", providerDisabled);
             TraceStore.put("web.brave.disabledReason", safeDisabledReason);
             TraceStore.put("web.brave.disabledReasonCanonical", safeDisabledReason);
         } catch (Exception ignore) {
             TraceStore.put("web.brave.suppressed.markQuotaTrace", true);
             // fail-soft telemetry only
         }
+    }
+
+    static String selectOfficialProviderPassage(com.fasterxml.jackson.databind.JsonNode excerpts, String description,
+            String question) {
+        if (com.example.lms.util.QueryTypeHeuristics.compactRecordConstructorQuestion(question)) {
+            String best = com.example.lms.util.HtmlTextUtil.stripAndCollapse(description);
+            int bestScore = compactConstructorPassageScore(best);
+            if (excerpts != null) {
+                for (int i = 0; i < Math.min(5, excerpts.size()); i++) {
+                    var candidate = excerpts.path(i);
+                    if (!candidate.isTextual()) continue;
+                    String text = com.example.lms.util.HtmlTextUtil.stripAndCollapse(candidate.textValue());
+                    int score = compactConstructorPassageScore(text);
+                    if (!text.isBlank() && text.length() <= MAX_SELECTED_EXTRA_PASSAGE_LENGTH
+                            && (best.length() > MAX_SELECTED_EXTRA_PASSAGE_LENGTH || score > bestScore)) {
+                        best = text;
+                        bestScore = score;
+                    }
+                }
+            }
+            return best;
+        }
+        return selectQueryRelevantPassage(excerpts, description, question);
+    }
+
+    static String selectQueryRelevantPassage(com.fasterxml.jackson.databind.JsonNode excerpts, String description,
+            String question) {
+        if (!documentationOrTechnicalQuestion(question) || excerpts == null || !excerpts.isArray()) return description;
+        java.util.List<String> queryTerms = relevantQueryTerms(question);
+        if (!enoughPassageSignal(queryTerms)) return description;
+
+        int queryTermCount = queryTerms.size();
+        String strippedDescription = com.example.lms.util.HtmlTextUtil.stripAndCollapse(description);
+        int descriptionMatchedCount = matchedQueryTermCount(strippedDescription, queryTerms);
+        double bestCoverage = queryTermCoverage(descriptionMatchedCount, queryTermCount);
+        String best = description;
+        boolean bestIsDescription = true;
+        for (int i = 0; i < Math.min(5, excerpts.size()); i++) {
+            var candidate = excerpts.path(i);
+            if (!candidate.isTextual()) continue;
+            String text = com.example.lms.util.HtmlTextUtil.stripAndCollapse(candidate.textValue());
+            if (text.isBlank() || text.length() > MAX_SELECTED_EXTRA_PASSAGE_LENGTH) continue;
+            int matchedCount = matchedQueryTermCount(text, queryTerms);
+            double coverage = queryTermCoverage(matchedCount, queryTermCount);
+            boolean richerSameCoverage = bestIsDescription
+                    && matchedCount == descriptionMatchedCount
+                    && Math.abs(coverage - bestCoverage) < 0.0001d
+                    && text.length() >= strippedDescription.length() + MIN_RICHER_PASSAGE_MARGIN;
+            if (sufficientQueryTermMatch(matchedCount, queryTermCount, coverage)
+                    && (coverage > bestCoverage || richerSameCoverage)) {
+                best = text;
+                bestCoverage = coverage;
+                bestIsDescription = false;
+            }
+        }
+        return best;
+    }
+
+    static boolean shouldRequestExtraSnippets(String query,
+            com.example.lms.util.QueryTypeHeuristics.JavaOfficialSource javaScope) {
+        return javaScope != null || documentationOrTechnicalQuestion(query);
+    }
+
+    private static boolean documentationOrTechnicalQuestion(String question) {
+        return question != null && DOCUMENTATION_OR_TECHNICAL_QUERY.matcher(question).find();
+    }
+
+    private static boolean enoughPassageSignal(java.util.List<String> queryTerms) {
+        if (queryTerms.size() >= 2) return true;
+        return queryTerms.size() == 1 && queryTerms.get(0).length() >= 8;
+    }
+
+    private static java.util.List<String> relevantQueryTerms(String question) {
+        if (question == null || question.isBlank()) return java.util.List.of();
+        java.util.LinkedHashSet<String> terms = new java.util.LinkedHashSet<>();
+        Matcher matcher = QUERY_TERM_TOKEN.matcher(normalizedTermText(question));
+        while (matcher.find()) {
+            String token = stripKoreanParticle(matcher.group());
+            String alias = TECHNICAL_KOREAN_TERM_ALIASES.getOrDefault(token, token);
+            for (String part : alias.split("\\s+")) {
+                String term = canonicalPassageTerm(part);
+                if (term.length() < 3 || term.matches("\\d+") || LOW_SIGNAL_QUERY_TERMS.contains(term)
+                        || LOW_SIGNAL_QUERY_TERMS.contains(token)) continue;
+                terms.add(term);
+            }
+        }
+        return java.util.List.copyOf(terms);
+    }
+
+    private static String stripKoreanParticle(String token) {
+        for (String suffix : KOREAN_PARTICLE_SUFFIXES) {
+            if (token.length() > suffix.length() + 1 && token.endsWith(suffix)) {
+                return token.substring(0, token.length() - suffix.length());
+            }
+        }
+        return token;
+    }
+
+    private static java.util.Set<String> canonicalizedPassageTerms(String passage) {
+        java.util.LinkedHashSet<String> terms = new java.util.LinkedHashSet<>();
+        Matcher matcher = QUERY_TERM_TOKEN.matcher(normalizedTermText(passage));
+        while (matcher.find()) {
+            String term = canonicalPassageTerm(matcher.group());
+            if (!term.isBlank()) terms.add(term);
+        }
+        return terms;
+    }
+
+    private static String normalizedTermText(String text) {
+        return java.text.Normalizer.normalize(text == null ? "" : text, java.text.Normalizer.Form.NFKC)
+                .toLowerCase(java.util.Locale.ROOT)
+                .replace("c++", "cplusplus")
+                .replace("c#", "csharp")
+                .replaceAll("(?<![\\p{L}\\p{N}])\\.net(?![\\p{L}\\p{N}])", "dotnet");
+    }
+
+    private static String canonicalPassageTerm(String token) {
+        String term = java.text.Normalizer.normalize(token == null ? "" : token, java.text.Normalizer.Form.NFKC)
+                .toLowerCase(java.util.Locale.ROOT);
+        if (term.length() > 4 && term.endsWith("ies")) return term.substring(0, term.length() - 3) + "y";
+        if (term.length() > 5 && term.endsWith("es")) {
+            String stem = term.substring(0, term.length() - 2);
+            if (stem.endsWith("s") || stem.endsWith("x") || stem.endsWith("z")
+                    || stem.endsWith("ch") || stem.endsWith("sh")) return stem;
+        }
+        if (term.length() > 3 && term.endsWith("s")) return term.substring(0, term.length() - 1);
+        return term;
+    }
+
+    private static int matchedQueryTermCount(String passage, java.util.List<String> queryTerms) {
+        if (passage == null || passage.isBlank() || queryTerms == null || queryTerms.isEmpty()) return 0;
+        java.util.Set<String> passageTerms = canonicalizedPassageTerms(passage);
+        int matched = 0;
+        for (String queryTerm : queryTerms) {
+            if (passageTermMatches(passageTerms, queryTerm)) matched++;
+        }
+        return matched;
+    }
+
+    private static boolean passageTermMatches(java.util.Set<String> passageTerms, String queryTerm) {
+        if (passageTerms.contains(queryTerm)) return true;
+        if (queryTerm.length() < 7) return false;
+        for (String passageTerm : passageTerms) {
+            if (passageTerm.length() >= 7 && sharedPrefixLength(queryTerm, passageTerm) >= 7) return true;
+        }
+        return false;
+    }
+
+    private static int sharedPrefixLength(String left, String right) {
+        int length = Math.min(left.length(), right.length());
+        int index = 0;
+        while (index < length && left.charAt(index) == right.charAt(index)) index++;
+        return index;
+    }
+
+    private static double queryTermCoverage(int matchedCount, int queryTermCount) {
+        return queryTermCount <= 0 ? 0.0d : matchedCount / (double) queryTermCount;
+    }
+
+    private static boolean sufficientQueryTermMatch(int matchedCount, int queryTermCount, double coverage) {
+        if (queryTermCount <= 0) return false;
+        if (queryTermCount <= 2) return matchedCount == queryTermCount;
+        int requiredCount = Math.max(2, (int) Math.ceil(queryTermCount * 0.5d));
+        return coverage >= 0.5d && matchedCount >= Math.min(queryTermCount, requiredCount);
+    }
+
+    private static int compactConstructorPassageScore(String passage) {
+        String normalized = passage.toLowerCase(java.util.Locale.ROOT);
+        int score = com.example.lms.util.QueryTypeHeuristics.compactRecordConstructorQuestion(normalized) ? 3 : 0;
+        for (String term : java.util.List.of("validat", "normaliz", "assign", "initializ", "component field", "at the end")) {
+            if (normalized.contains(term)) score++;
+        }
+        return score;
     }
 
     private static boolean isQuotaDisabledReason(String reason) {
@@ -2047,6 +2419,11 @@ public class BraveSearchService implements WebSearchProvider {
     private Integer parseMonthlyRemainingHeader(HttpHeaders headers, String context) {
         if (headers == null) {
             return null;
+        }
+        String limit = headers.getFirst("X-RateLimit-Limit");
+        if (limit != null) {
+            String[] windows = limit.split(",");
+            if (windows.length > 1 && "0".equals(windows[windows.length - 1].trim())) return null;
         }
         String remainingHeader = headers.getFirst("X-RateLimit-Remaining");
         if (remainingHeader == null || remainingHeader.isBlank()) {
@@ -2138,7 +2515,7 @@ public class BraveSearchService implements WebSearchProvider {
                 }
             } catch (NumberFormatException ignored) {
                 // Malformed optional hints retain the existing conservative fallback.
-            }
+            System.getLogger(BraveSearchService.class.getName()).log(System.Logger.Level.DEBUG,"brave rate-limit hint unparsable",ignored);}
         }
         return waitMs > 0L ? waitMs : DEFAULT_429_COOLDOWN_MS;
     }

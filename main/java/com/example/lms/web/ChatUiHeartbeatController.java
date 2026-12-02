@@ -117,7 +117,7 @@ public class ChatUiHeartbeatController {
                     pipelineHealthControllerProvider.getIfAvailable();
             if (pipelineHealthController == null) {
                 return ChatUiHeartbeatPayload.from(ChatUiCoreHeartbeatProbe.snapshot(
-                        "agent_db_context_disabled",
+                        agentDbContextFallbackReason(),
                         applicationContextProvider,
                         promptBuilderProvider,
                         queryTransformerProvider,
@@ -135,6 +135,19 @@ public class ChatUiHeartbeatController {
                     "heartbeat_unavailable",
                     ex.getClass().getSimpleName());
             return ChatUiHeartbeatPayload.disabled("heartbeat_unavailable");
+        }
+    }
+
+    // 컨트롤러 빈 부재의 원인을 플래그로 구분한다: enabled=false는 진짜 DISABLED지만,
+    // enabled=true인데 빈이 없으면 프로브 불능이므로 "disabled"로 위장하면 안 된다.
+    private String agentDbContextFallbackReason() {
+        try {
+            ApplicationContext context = applicationContextProvider.getIfAvailable();
+            boolean enabled = context != null && "true".equalsIgnoreCase(String.valueOf(
+                    context.getEnvironment().getProperty("agent.db-context.enabled", "false")));
+            return enabled ? "agent_db_context_probe_unavailable" : "agent_db_context_disabled";
+        } catch (RuntimeException ex) {
+            return "agent_db_context_probe_unavailable";
         }
     }
 

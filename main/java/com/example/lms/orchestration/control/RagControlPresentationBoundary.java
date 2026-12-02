@@ -16,6 +16,14 @@ import java.util.Objects;
 @Component
 public final class RagControlPresentationBoundary {
 
+    static final String CONTROL_FAILURE_NOTICE =
+            "응답 처리 상태를 확인할 수 없어 답변 표시를 일시 중단했습니다. 잠시 후 다시 시도해 주세요.";
+    static final String MODEL_FAILURE_NOTICE =
+            "모델 응답을 생성하지 못했습니다. 잠시 후 다시 시도해 주세요.";
+    private static final String CLAIM_SOURCE_HOLD_NOTICE = "ragControl.claimSourceHoldNotice.internal";
+    private static final java.util.regex.Pattern HOLD_SUBJECT =
+            java.util.regex.Pattern.compile("[\\p{L}\\p{N}][\\p{L}\\p{M}\\p{N} .·_+#-]{0,63}");
+
     private final RagControlCoordinator coordinator;
     private final RagControlRuntimeAdapter runtimeAdapter;
     private final RagControlProjectionRenderer renderer;
@@ -51,16 +59,39 @@ public final class RagControlPresentationBoundary {
         return projectResult(semanticAnswer, ragRequested).visibleAnswer();
     }
 
+    public static String claimSourceHoldNotice(String subject) {
+        if (subject == null || !HOLD_SUBJECT.matcher(subject).matches()) return null;
+        return "‘" + subject + "’에 대한 추천은 원문 근거로 확인하지 못했어요.";
+    }
+
+    public static boolean isClaimSourceHoldNotice(String text) {
+        if (text == null || !text.startsWith("‘")) return false;
+        int subjectEnd = text.indexOf('’', 1);
+        return subjectEnd > 1 && text.equals(claimSourceHoldNotice(text.substring(1, subjectEnd)));
+    }
+
+    public static void captureClaimSourceHoldNotice(String subject) {
+        TraceStore.putInternal(CLAIM_SOURCE_HOLD_NOTICE, claimSourceHoldNotice(subject));
+    }
+
     public Projection projectResult(String semanticAnswer, boolean ragRequested) {
-        if (!ragRequested) {
+        com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
+        RagControlRuntimeAdapter.RuntimeInput input = RagControlRuntimeAdapter.currentPresentationInput();
+        if (!ragRequested || (input != null && !input.ragRequested())) {
+            if (RagControlRuntimeAdapter.finalBodyMissing(input)) {
+                String notice = com.example.lms.service.postprocess.OutputSanitizer.MISSING_BODY_NOTICE;
+                return new Projection(notice, notice, true, null);
+            }
             return Projection.passThrough(semanticAnswer);
         }
         long startedNanos = System.nanoTime();
-        RagControlRuntimeAdapter.RuntimeInput input =
-                RagControlRuntimeAdapter.currentPresentationInput();
         try {
-            if (input == null || !input.ragRequested()) {
-                input = RagControlRuntimeAdapter.RuntimeInput.evidenceNeeded(true);
+            if (input == null) {
+                // 워크플로 입력 미수집은 제어-계층 갭 — 근거 부족 상태로 위장하지 않는다.
+                input = RagControlRuntimeAdapter.RuntimeInput.controlGap();
+            }
+            if (input.hasNonModelRelease() && !input.matchesNonModelBody(semanticAnswer)) {
+                input = input.withHardGuardHeld();
             }
             List<RagControlFinding> findings = runtimeAdapter.collect(input, runtimeHealthTracker);
             return coordinator.applyCurrentPlan(findings, false, plan -> {
@@ -68,7 +99,7 @@ public final class RagControlPresentationBoundary {
                 String visible = renderer.append(rendererInput, true, plan);
                 boolean hardGuardInversion = plan.hardGuardLocked() && !plan.shouldStop();
                 boolean disclosureLeak = plan.shouldStop()
-                        && !safeHeldProjection(visible);
+                        && !safeHeldProjection(visible, plan);
                 coordinator.observe(
                         plan,
                         System.nanoTime() - startedNanos,
@@ -76,6 +107,13 @@ public final class RagControlPresentationBoundary {
                         disclosureLeak);
                 if (hardGuardInversion || disclosureLeak) {
                     return Projection.failClosed(plan);
+                }
+                if (plan.shouldStop() && plan.hardGuardLocked()
+                        && "existing_release_guard_hold".equals(plan.reasonCode())
+                        && "claim_source_binding_unresolved".equals(TraceStore.get("finalAnswer.releaseReason"))
+                        && TraceStore.get(CLAIM_SOURCE_HOLD_NOTICE) instanceof String notice
+                        && notice.equals(semanticAnswer)) {
+                    return new Projection(notice, notice, true, plan);
                 }
                 return Projection.from(semanticAnswer, plan);
             });
@@ -85,11 +123,15 @@ public final class RagControlPresentationBoundary {
                     failure.getClass().getSimpleName(), "runtime_exception"));
             RagActionPlan failSafe = coordinator.failSafePlan(input != null && input.hardGuardHeld());
             coordinator.observeFailure(failSafe, System.nanoTime() - startedNanos, false, false);
-            return Projection.failClosed(failSafe);
+            return new Projection(CONTROL_FAILURE_NOTICE, CONTROL_FAILURE_NOTICE, true, failSafe);
         }
     }
 
     static boolean safeHeldProjection(String visible) {
+        return safeHeldProjection(visible, null);
+    }
+
+    static boolean safeHeldProjection(String visible, RagActionPlan plan) {
         if (visible == null) {
             return false;
         }
@@ -98,7 +140,8 @@ public final class RagControlPresentationBoundary {
             return false;
         }
         String normalizedPreamble = normalizeDisclosureText(visible.substring(0, marker));
-        String normalizedNotice = normalizeDisclosureText(RagControlProjectionRenderer.heldNotice());
+        String normalizedNotice = normalizeDisclosureText(plan == null
+                ? RagControlProjectionRenderer.heldNotice() : RagControlProjectionRenderer.heldNoticeFor(plan));
         return !normalizedPreamble.isBlank() && normalizedPreamble.equals(normalizedNotice);
     }
 
@@ -129,8 +172,8 @@ public final class RagControlPresentationBoundary {
         }
 
         public static Projection failClosed(RagActionPlan plan) {
-            String notice = RagControlProjectionRenderer.heldNotice();
             RagActionPlan safePlan = stoppingPlanOrEnforcedHold(plan);
+            String notice = heldNoticeFor(safePlan);
             return new Projection(notice, notice, true, safePlan);
         }
 
@@ -156,11 +199,19 @@ public final class RagControlPresentationBoundary {
                 String semanticAnswer,
                 RagActionPlan plan) {
             if (plan != null && plan.shouldStop()) {
-                String notice = RagControlProjectionRenderer.heldNotice();
+                String notice = heldNoticeFor(plan);
                 return new Projection(notice, notice, true, plan);
             }
             // Keep the checked plan for diagnostics; never append its internal table to the answer.
             return new Projection(semanticAnswer, semanticAnswer, false, plan);
+        }
+
+        /**
+         * 보류 사유 구분: 제어-계층 장애(입력 미수집·투영 실패·관측 갭)는 근거 부족과
+         * 다른 문구로 보여 사용자가 원인을 구별할 수 있게 한다.
+         */
+        static String heldNoticeFor(RagActionPlan plan) {
+            return RagControlProjectionRenderer.heldNoticeFor(plan);
         }
     }
 }

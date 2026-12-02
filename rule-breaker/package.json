@@ -1,0 +1,40 @@
+{
+  "name": "rule-breaker",
+  "version": "0.1.0",
+  "description": "Rule Breaker Three-Way Long-Tail Query Branch: Hermes-orchestrated positive/negative/neutral self-fix loop",
+  "private": true,
+  "license": "UNLICENSED",
+  "bin": { "rb": "dist/cli/rb.js" },
+  "engines": { "node": ">=18.17.0" },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.build.json --noEmit",
+    "watch": "tsc -p tsconfig.build.json -w",
+    "start": "node dist/main.js",
+    "start:dev": "tsc -p tsconfig.build.json && node dist/main.js",
+    "rb": "node dist/cli/rb.js",
+    "test": "tsc -p tsconfig.build.json && node --test test/core.test.js",
+    "test:all": "tsc -p tsconfig.build.json && node --test test/",
+    "smoke": "node dist/cli/rb.js smoke",
+    "bench": "powershell -NoProfile -ExecutionPolicy Bypass -File ops/bench-suite.ps1"
+  },
+  "dependencies": {
+    "@nestjs/common": "^11.0.0",
+    "@nestjs/config": "^4.0.0",
+    "@nestjs/core": "^11.0.0",
+    "@nestjs/platform-express": "^11.0.0",
+    "@nestjs/swagger": "^11.0.0",
+    "class-transformer": "^0.5.1",
+    "class-validator": "^0.14.1",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.1",
+    "swagger-ui-express": "^5.0.1"
+  },
+  "devDependencies": {
+    "@nestjs/cli": "^11.0.0",
+    "@nestjs/testing": "^11.0.0",
+    "@types/node": "^22.0.0",
+    "@types/swagger-ui-express": "^4.1.6",
+    "typescript": "^5.6.0"
+  }
+}

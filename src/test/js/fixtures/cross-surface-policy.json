@@ -1,0 +1,25 @@
+{
+  "schemaVersion": "demo1.cross-surface-policy.fixture.v1",
+  "synthetic": true,
+  "core": "Check the train time. Leave ten minutes early.",
+  "sourceUrl": "https://example.invalid/policy-test?q=fixture",
+  "safeDiagnostic": "reason_code: provider_timeout",
+  "snippetMarker": "SYNTHETIC_SEARCH_SNIPPET_7391",
+  "reasoningMarker": "SYNTHETIC_PRIVATE_REASONING_7391",
+  "answer": "Check the train time. Leave ten minutes early.\nhttps://example.invalid/policy-test?q=fixture\nreason_code: provider_timeout\nTRACE_JSON: {\"searchSnippet\":\"SYNTHETIC_SEARCH_SNIPPET_7391\"}",
+  "earlyAnswer": "Check the train time. ",
+  "presentation": {
+    "sequentialTextEnabled": false,
+    "charIntervalMs": 80,
+    "maxVisibleLines": 6,
+    "autoFadeEnabled": false,
+    "tailHoldMs": 5000,
+    "fadeMs": 400
+  },
+  "pendingIntegration": {
+    "providerStreaming": "S2/S3 must supply provider delta -> cumulative snapshot adapter; renderer-only evidence does not prove provider streaming.",
+    "serverIsolation": "S5 must supply actual main/display settings persistence interfaces; independent JS flow instances do not prove DB isolation.",
+    "utteranceWait": "S6 must bind ASR final/quiet admission before the first provider call; presentation may start only after an admitted question.",
+    "globalSecrecy": "S2/S4 must supply the server publication boundary that removes credentials and private reasoning from both products. Synthetic renderer tests are not a global secrecy proof."
+  }
+}

@@ -27,7 +27,8 @@
 - Fold 안경 표시 설정 timings (transcript/hint hold, page interval, **and** cue/generation cycle) follow persisted settings. YAML 20s / 2.5s / 10s / 180s are defaults. See AGENTS.md `DEMO1-META-RAYBAN-DISPLAY-RUNTIME` — do not treat those seconds as frozen.
 
 ## Model / cost
-- Keep the configured free model (Kimi K3). No BYOK/paid-model switch, no auto top-up. If the free tier ends or the same call keeps failing, stop and report — no same-way retry loops.
+- Agent-side spend/model order is the `$demo1-agent-api-spend-guard` SSOT (`configs/agent-api-spend-guard.yaml`): `codex_credits → external_paid_api → free_tier → local_ollama` — paid ON by default, `AWX_AGENT_ALLOW_PAID_MODELS=0` is the kill switch. The 62,500-credit figure is a user-reported allocation (as of 2026-10-03), not an observed balance.
+- Keep the configured Cline account model (Kimi K3) — no BYOK/paid-model switch in the account, no auto top-up. If the same call keeps failing, stop and report — no same-way retry loops.
 - `.mcp.json` (supabase) is not wired into Cline in this setup; do not auto-enable extra MCP servers or hooks.
 
 ## Vibe-Max-Agency

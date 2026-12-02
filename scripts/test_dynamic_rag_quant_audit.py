@@ -1647,6 +1647,31 @@ def aggregate_wave_history(
 
 
 class DynamicRagQuantAuditTest(unittest.TestCase):
+    def test_compiler_manifest_counts_only_retained_inputs_and_rejects_invalid_owners(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            retained = "main/java/example/Compiled.java"
+            excluded = "main/java/example/Excluded.java"
+            inactive = "app/src/main/java_clean/example/Reference.java"
+            for relative in (retained, excluded, inactive):
+                source = root / relative
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_text("class Example {}\n", encoding="utf-8")
+            manifest = root / "compiler-inputs.json"
+            manifest.write_text(json.dumps({"root": [retained], "app": []}), encoding="utf-8")
+
+            rows = audit._scan_active_java(root, audit.ACTIVE_JAVA_ROOTS, manifest)
+
+            self.assertEqual([retained], [row["path"] for row in rows])
+            self.assertEqual("rootMain", rows[0]["activeSourceSet"])
+            self.assertEqual(3, len(audit._scan_active_java(root, audit.ACTIVE_JAVA_ROOTS)))
+            manifest.write_text(json.dumps({"root": [retained], "app": [inactive]}), encoding="utf-8")
+            self.assert_reason("required-input-malformed", audit._scan_active_java,
+                               root, audit.ACTIVE_JAVA_ROOTS, manifest)
+            manifest.write_text(json.dumps({"root": [retained, retained], "app": []}), encoding="utf-8")
+            self.assert_reason("path-case-collision", audit._scan_active_java,
+                               root, audit.ACTIVE_JAVA_ROOTS, manifest)
+
     def setUp(self) -> None:
         source_design = mock.patch.object(
             audit,
@@ -4538,7 +4563,7 @@ class DynamicRagQuantAuditTest(unittest.TestCase):
         self.assertIn("val structuralRepairWaveFourJournal =", gradle)
         self.assertIn("val structuralRepairWaveFourFixedInputs = files(", gradle)
         declarations_start = gradle.index("val structuralRepairWaveFourJournal =")
-        declarations_end = gradle.index("val appDupFqcnEvidence", declarations_start)
+        declarations_end = gradle.index('tasks.register<Exec>("dynamicRagQuantAudit")', declarations_start)
         wave_four_declarations = gradle[declarations_start:declarations_end]
         for relative in wave_four_fixed_inputs:
             self.assertEqual(1, wave_four_declarations.count(f'"{relative}"'))
@@ -4581,10 +4606,7 @@ class DynamicRagQuantAuditTest(unittest.TestCase):
             audit_task.index('"harmonyPressureReport"'),
             audit_task.index('"testTreeContaminationReport"'),
         )
-        self.assertLess(
-            audit_task.index('"testTreeContaminationReport"'),
-            audit_task.index('":app:generateDupFqcnExcludes"'),
-        )
+        self.assertNotIn(":app:generateDupFqcnExcludes", audit_task)
         self.assertLess(
             audit_task.index("outputs.file(structuralAuditMetrics)"),
             audit_task.index("outputs.file(structuralAuditBaseline)"),

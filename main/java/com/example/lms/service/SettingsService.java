@@ -32,6 +32,29 @@ public class SettingsService {
 
     private final ConfigurationSettingRepository settingRepo;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.example.lms.config.ChatDefaultsProperties chatDefaults;
+
+    /** Only persisted administrator values; configured factory fallbacks are not DB overrides. */
+    @Transactional(readOnly = true)
+    public Map<String, Object> getChatAdminOverrides() {
+        Map<String, Object> result = new java.util.LinkedHashMap<>();
+        Map<String, String> names = Map.of(KEY_OPENAI_MODEL, "model", KEY_TEMPERATURE, "temperature",
+                KEY_TOP_P, "topP", KEY_FREQUENCY_PENALTY, "frequencyPenalty", KEY_PRESENCE_PENALTY, "presencePenalty",
+                KEY_EXECUTION_MODE, "executionMode");
+        for (var row : settingRepo.findAll()) {
+            String key = names.get(row.getSettingKey());
+            if (key == null || row.getSettingValue() == null) continue;
+            boolean textSetting = "model".equals(key) || "executionMode".equals(key);
+            if (!textSetting && numericValidationError(Map.of(row.getSettingKey(), row.getSettingValue())) != null) continue;
+            Object value = textSetting ? row.getSettingValue() : Double.valueOf(row.getSettingValue());
+            if ("model".equals(key)) value = normalizeRetiredDefaultModel((String) value, factoryChatModel());
+            try { result.putAll(ChatPreferenceService.validate(Map.of(key, value))); }
+            catch (IllegalArgumentException invalid) { log.warn("Stored chat default invalid key={}; inherited", key); }
+        }
+        return Map.copyOf(result);
+    }
+
     /* ?????????? Key ?怨몃땾 (?뚢뫂?껅에?살쑎?癒?퐣 域밸챶?嚥????? ?????????? */
     public static final String KEY_SYSTEM_PROMPT      = "SYSTEM_PROMPT";
     public static final String KEY_TEMPERATURE        = "TEMPERATURE";
@@ -40,6 +63,11 @@ public class SettingsService {
     public static final String KEY_PRESENCE_PENALTY   = "PRESENCE_PENALTY";
     public static final String KEY_OPENAI_MODEL       = "OPENAI_MODEL";
     public static final String KEY_FINE_TUNED_MODEL   = "FINE_TUNED_MODEL";
+    public static final String KEY_EXECUTION_MODE    = "chat.defaults.executionMode";
+
+    /** Retired 5.6-family default slugs; stored values resolve to the admitted Sol default. */
+    private static final java.util.Set<String> RETIRED_DEFAULT_MODEL_SLUGS =
+            java.util.Set.of("gpt-5.6-luna", "gpt-5.6-sol");
 
     /* ?????????? 疫꿸퀡??첎?(application.properties ?癒?퐣 雅뚯눘?? ?????????? */
     @Value("${gpt.system.prompt.default:You are a helpful assistant.}")
@@ -66,6 +94,7 @@ public class SettingsService {
 @CacheEvict(cacheNames = "settings", allEntries = true)
     @Transactional
     public void save(String key, String value) {
+        if (key != null) validateNumericSettings(java.util.Collections.singletonMap(key, value));
         if (key == null || value == null) return;
         ConfigurationSetting entity = settingRepo.findById(key)
                 .orElse(new ConfigurationSetting(key, null));
@@ -87,6 +116,7 @@ public class SettingsService {
     @Transactional
     public void saveAllSettings(Map<String, String> kv) {
         if (kv == null || kv.isEmpty()) return;
+        validateNumericSettings(kv);
 
         List<ConfigurationSetting> entities = kv.entrySet().stream()
                 .filter(e -> e.getValue() != null)
@@ -97,6 +127,72 @@ public class SettingsService {
 
         settingRepo.saveAll(entities);
         log.debug("??⑦겣 ?????袁⑥┷ ??{}", kv.keySet());
+    }
+
+    /**
+     * A stored 5.6-family default id resolves to the admitted Sol default so a stale
+     * admin/session value cannot pin chat to a retired route. "chatgpt-oauth:" follows
+     * the configured factory model when one is given, "openai:" keeps its provider
+     * prefix; non-retired ids are returned unchanged.
+     */
+    public static String normalizeRetiredDefaultModel(String model, String factoryModel) {
+        if (model == null) {
+            return null;
+        }
+        String value = model.trim();
+        String prefix = "";
+        String slug = value;
+        int colon = value.indexOf(':');
+        if (colon > 0) {
+            String scheme = value.substring(0, colon);
+            if ("chatgpt-oauth".equals(scheme) || "openai".equals(scheme)) {
+                prefix = scheme + ":";
+                slug = value.substring(colon + 1);
+            }
+        }
+        if (!RETIRED_DEFAULT_MODEL_SLUGS.contains(slug.toLowerCase(java.util.Locale.ROOT))) {
+            return model;
+        }
+        String sol = com.example.lms.llm.ChatGptOAuthRegistration.DEFAULT_MAIN_MODEL;
+        if ("chatgpt-oauth:".equals(prefix)) {
+            return factoryModel != null && !factoryModel.isBlank() ? factoryModel : prefix + sol;
+        }
+        return "openai:".equals(prefix) ? prefix + sol : sol;
+    }
+
+    private String factoryChatModel() {
+        return chatDefaults != null ? chatDefaults.getModel() : defaultModel;
+    }
+
+    public record InvalidNumericSetting(String key, String reason) {}
+
+    public static InvalidNumericSetting numericValidationError(Map<String, String> settings) {
+        for (Map.Entry<String, String> entry : settings.entrySet()) {
+            String key = entry.getKey();
+            double min;
+            double max;
+            if (KEY_TEMPERATURE.equals(key)) { min = 0; max = 2; }
+            else if (KEY_TOP_P.equals(key)) { min = 0; max = 1; }
+            else if (KEY_FREQUENCY_PENALTY.equals(key) || KEY_PRESENCE_PENALTY.equals(key)) {
+                min = -2; max = 2;
+            } else continue;
+            double number;
+            try {
+                number = Double.parseDouble(entry.getValue().trim());
+            } catch (RuntimeException invalid) {
+                return new InvalidNumericSetting(key, "malformed_numeric");
+            }
+            if (!Double.isFinite(number)) return new InvalidNumericSetting(key, "non_finite");
+            if (number < min || number > max) return new InvalidNumericSetting(key, "out_of_range");
+        }
+        return null;
+    }
+
+    private static void validateNumericSettings(Map<String, String> settings) {
+        if (settings != null && settings.containsKey(KEY_EXECUTION_MODE))
+            ChatPreferenceService.validate(java.util.Collections.singletonMap("executionMode", settings.get(KEY_EXECUTION_MODE)));
+        InvalidNumericSetting invalid = numericValidationError(settings);
+        if (invalid != null) throw new IllegalArgumentException(invalid.key() + ":" + invalid.reason());
     }
 
     /** ??μ뵬 鈺곌퀬??(??곸몵筌?null) */
@@ -136,7 +232,17 @@ public class SettingsService {
         defaults.put(KEY_FINE_TUNED_MODEL,  "");
 
         // 3) 癰귣쵑鍮
+        if (chatDefaults != null) {
+            defaults.put(KEY_OPENAI_MODEL, chatDefaults.getModel());
+            defaults.put(KEY_EXECUTION_MODE, chatDefaults.getExecutionMode().name());
+            defaults.put(KEY_TEMPERATURE, String.valueOf(chatDefaults.getTemperature()));
+            defaults.put(KEY_TOP_P, String.valueOf(chatDefaults.getTopP()));
+            defaults.put(KEY_FREQUENCY_PENALTY, String.valueOf(chatDefaults.getFrequencyPenalty()));
+            defaults.put(KEY_PRESENCE_PENALTY, String.valueOf(chatDefaults.getPresencePenalty()));
+        }
         defaults.putAll(db);
+        String mergedModel = normalizeRetiredDefaultModel(defaults.get(KEY_OPENAI_MODEL), factoryChatModel());
+        if (mergedModel != null) defaults.put(KEY_OPENAI_MODEL, mergedModel);
         return defaults;
     }
 }

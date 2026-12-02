@@ -102,7 +102,6 @@ public class RuntimeConfigGuard implements EnvironmentPostProcessor, Ordered {
                 "abandonware.reranker.onnx.runtime-enabled",
                 "llm.gateway.probe.enabled",
                 "llm.gateway.local-device-failover.enabled",
-                "llmrouter.models.api3.enabled",
                 "llmrouter.models.openai-premium.enabled",
                 "llmrouter.models.openai-balanced.enabled",
                 "llmrouter.models.gemini-pro.enabled",
@@ -377,7 +376,14 @@ public class RuntimeConfigGuard implements EnvironmentPostProcessor, Ordered {
         requirePresent(env, findings, "domain.allowlist.admin-token", "admin_token_missing");
         requirePresent(env, findings, "security.admin-secret", "admin_secret_missing");
         requirePresent(env, findings, "security.remember-me-key", "remember_me_key_missing");
-        requirePresent(env, findings, "security.bootstrap-admin.password", "bootstrap_admin_password_missing");
+        // 부트스트랩 비밀은 일회성 관리자 생성 작업이 요청된 경우에만 필수다.
+        // security.bootstrap-admin.enabled=true 로 명시하거나 비밀이 주입된 경우만
+        // 검사하고, 계정 생성 후 비밀을 제거한 정상 운영 기동은 막지 않는다.
+        boolean bootstrapRequested = bool(env, "security.bootstrap-admin.enabled", false)
+                || !ConfigValueGuards.isMissing(prop(env, "security.bootstrap-admin.password", ""));
+        if (bootstrapRequested) {
+            requirePresent(env, findings, "security.bootstrap-admin.password", "bootstrap_admin_password_missing");
+        }
         if (bool(env, "probe.search.enabled", false)) {
             requirePresent(env, findings, "probe.admin-token", "probe_admin_token_missing");
         }

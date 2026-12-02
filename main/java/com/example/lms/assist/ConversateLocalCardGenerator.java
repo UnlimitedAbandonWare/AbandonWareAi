@@ -80,6 +80,13 @@ public class ConversateLocalCardGenerator {
         int depth=0;
         for(Throwable cause=failure;cause!=null&&depth++<20;cause=cause.getCause()){
             if(cause instanceof LlmGatewayException gateway&&"blank_response".equals(gateway.reasonCode()))return "GENERATION_EMPTY";
+            if(cause instanceof com.example.lms.llm.ModelSelectionException selection)return switch(selection.code()){
+                case "rate_limited","quota_exceeded"->"GENERATION_RATE_LIMITED";
+                case "provider_unauthorized"->"GENERATION_DENIED";
+                case "backend_timeout"->"GENERATION_TIMEOUT";
+                case "request_cancelled"->"CANCELLED";
+                default->"MODEL_UNAVAILABLE";
+            };
         }
         return switch(new LlmGatewayFailureClassifier().classify(failure)){
             case CANCELLED_NEUTRAL->"CANCELLED";

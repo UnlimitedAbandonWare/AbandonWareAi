@@ -63,6 +63,12 @@ public class UnifiedRagOrchestrator {
     private static final long SELFASK_PLANNER_MAX_MS = 4_000L;
     private static final int SELFASK_MAX_SUBQUERIES = 3;
     private static final int SELFASK_LEG_TOPK = 6;
+    // Context-slim budget: bound injected chunk payloads so oversized pages and
+    // overlap-window shared prefixes cannot flood the prompt/history path.
+    private static final int CONTEXT_SLIM_MAX_TOKENS = 512;
+    private static final int CONTEXT_SLIM_PREFIX_MIN_CHARS = 120;
+    private static final int CONTEXT_SLIM_PREFIX_MAX_CHARS = 480;
+    private static final int CONTEXT_SLIM_MIN_BODY_CHARS = 80;
     private static final Consumer<String> INVALID_NUMBER_SUPPRESSOR = stage -> {
         switch (stage) {
             case "toDouble" -> {
@@ -114,6 +120,9 @@ public class UnifiedRagOrchestrator {
     // Initialized with defaults to keep non-Spring smoke tests compiling/running.
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private RagProperties ragProperties = new RagProperties();
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.example.lms.util.TokenCounter tokenCounter;
 
     public static class QueryRequest implements Serializable {
         private static final long serialVersionUID = 1L;
@@ -360,14 +369,15 @@ public class UnifiedRagOrchestrator {
                 req.enableSelfAsk = true;
             }
 
-            // plan.when gate: the plan's own activation condition is evaluated
-            // against observable request scope. A conclusively FALSE verdict
-            // suppresses plan-driven expansion (caller-set flags are kept);
-            // UNKNOWN never fabricates metric evidence and preserves selection.
+            // Plan expansion requires an observed TRUE condition. Caller-set
+            // flags stay intact when the verdict is FALSE or UNKNOWN.
             com.example.lms.plan.PlanExecutionSpec execSpec = planHintApplier.loadExecutionSpec(requestedPlan);
             com.example.lms.plan.PlanExecutionSpec.WhenVerdict whenVerdict =
                     execSpec.evaluateWhen(planRequestScope(req));
             dbg.put("plan.when", whenVerdict.state().name().toLowerCase(Locale.ROOT));
+            dbg.put("plan.when.present", execSpec.whenPresent());
+            TraceStore.put("plan.when", whenVerdict.state().name().toLowerCase(Locale.ROOT));
+            TraceStore.put("plan.when.present", execSpec.whenPresent());
             dbg.put("plan.when.conditions", whenVerdict.debugView());
             if (!execSpec.pipeline().isEmpty()) {
                 dbg.put("plan.pipeline.declared", execSpec.pipeline());
@@ -376,12 +386,14 @@ public class UnifiedRagOrchestrator {
                 dbg.put("plan.spec.diagnostics", execSpec.diagnostics());
             }
             if (!callerEnableSelfAsk && req.enableSelfAsk
-                    && whenVerdict.state() == com.example.lms.plan.PlanExecutionSpec.TriState.FALSE
+                    && whenVerdict.state() != com.example.lms.plan.PlanExecutionSpec.TriState.TRUE
                     && execSpec.declaresExpansion()) {
                 req.enableSelfAsk = false;
-                dbg.put("plan.selfAsk.gated", "when_false");
-                TraceStore.put("plan.selfAsk.gated", "when_false");
-                com.example.lms.search.RequestTrace.emit("rag.selfask", "gated", "reason=when_false");
+                String gateReason = whenVerdict.state() == com.example.lms.plan.PlanExecutionSpec.TriState.FALSE
+                        ? "when_false" : "when_unknown";
+                dbg.put("plan.selfAsk.gated", gateReason);
+                TraceStore.put("plan.selfAsk.gated", gateReason);
+                com.example.lms.search.RequestTrace.emit("rag.selfask", "gated", "reason=" + gateReason);
             }
 
             List<String> planDslUnwiredKeys = PlanHintApplier.dslUnwiredKeys(plan);
@@ -1050,6 +1062,10 @@ public class UnifiedRagOrchestrator {
         com.example.lms.search.RequestTrace.emit("rag.final", "cut",
                 "in=" + preFinal + ";topK=" + req.topK + ";out=" + fused.size());
 
+        // Bound injected chunk payloads and remove shared leading-block
+        // duplication on the window that actually reaches the prompt/history.
+        slimFinalContext(fused, dbg);
+
         // Finalize ranks
         stageStartedNs = System.nanoTime();
         for (int i = 0; i < fused.size(); i++) {
@@ -1251,11 +1267,13 @@ public class UnifiedRagOrchestrator {
             postScope.putAll(planObservedMetrics(debug));
             com.example.lms.plan.PlanExecutionSpec.WhenVerdict postWhen = planSpec.evaluateWhen(postScope);
             debug.put("plan.when.post", postWhen.state().name().toLowerCase(Locale.ROOT));
+            TraceStore.put("plan.when.post", postWhen.state().name().toLowerCase(Locale.ROOT));
             Object preWhen = debug.get("plan.when");
             if ("unknown".equals(preWhen) && postWhen.state() == com.example.lms.plan.PlanExecutionSpec.TriState.TRUE) {
                 debug.put("plan.when.lateActivation", true);
+                TraceStore.put("plan.when.lateActivation", true);
             }
-            boolean expansionEligible = !"false".equals(String.valueOf(preWhen));
+            boolean expansionEligible = "true".equals(String.valueOf(preWhen));
             com.example.lms.plan.PlanExecutionSpec.StageFlags stageFlags =
                     new com.example.lms.plan.PlanExecutionSpec.StageFlags(
                             req != null && req.enableSelfAsk,
@@ -2889,13 +2907,17 @@ public class UnifiedRagOrchestrator {
         if (req.useBm25 && bm25Index != null) {
             stageStartedNs = System.nanoTime();
             com.example.lms.search.RequestTrace.emit("leg.bm25", "call", "k=" + req.topK);
-            java.util.List<Doc> bm25Docs = toDocsOrEmpty(bm25Index, req.query, req.topK, "BM25");
-            com.example.lms.search.RequestTrace.emit("leg.bm25", "result", "count=" + bm25Docs.size());
+            Bm25Retrieval bm25Result = retrieveBm25(bm25Index, req.query, req.topK, "BM25");
+            java.util.List<Doc> bm25Docs = bm25Result.docs();
+            com.example.lms.search.RequestTrace.emit("leg.bm25", "result",
+                    bm25Result.failureType().isEmpty() ? "count=" + bm25Docs.size() : "state=failed");
             recordStageMs(stageMs, "bm25", stageStartedNs);
             if (trace != null) {
                 trace.bm25 = snapshotDocs(bm25Docs);
             }
-            if (bm25Docs.isEmpty()) {
+            if (!bm25Result.failureType().isEmpty()) {
+                dbg.put("stage.bm25", "failed:" + bm25Result.failureType());
+            } else if (bm25Docs.isEmpty()) {
                 dbg.put("stage.bm25", "empty");
             } else {
                 dbg.put("stage.bm25", "ok:" + bm25Docs.size());
@@ -3092,7 +3114,7 @@ public class UnifiedRagOrchestrator {
                     contentFolded++;
                 }
             }
-            if (!seenInList.add(listKey + " " + stableKey)) {
+            if (!seenInList.add(listKey + "\u0000" + stableKey)) {
                 continue;
             }
             double w = switch (src) {
@@ -4495,7 +4517,178 @@ public class UnifiedRagOrchestrator {
                 }
             }
         }
-        return text;
+        return slimChunkForPrompt(text);
+    }
+
+    /**
+     * Estimated token count for a chunk. Uses the CL100K TokenCounter bean
+     * when present; otherwise falls back to the in-tree chars/4 convention
+     * (TokenCounter.approxForLocal, ChatWorkflow.estimateTokensFromChars).
+     */
+    private int estTokens(String text) {
+        if (text == null || text.isEmpty()) {
+            return 0;
+        }
+        com.example.lms.util.TokenCounter counter = tokenCounter;
+        if (counter != null) {
+            try {
+                int counted = counter.count(text);
+                if (counted > 0) {
+                    return counted;
+                }
+            } catch (Exception ignore) {
+            }
+        }
+        return (text.length() + 3) / 4;
+    }
+
+    /**
+     * Bound one context chunk to the slim token budget. The trailing
+     * "\nURL: ..." provenance line appended by buildSnippet survives the cut.
+     */
+    private String slimChunkForPrompt(String text) {
+        if (text == null || text.isEmpty() || estTokens(text) <= CONTEXT_SLIM_MAX_TOKENS) {
+            return text == null ? "" : text;
+        }
+        String body = text;
+        String trailer = "";
+        int urlIdx = text.lastIndexOf("\nURL:");
+        if (urlIdx > 0 && text.indexOf('\n', urlIdx + 1) < 0) {
+            trailer = text.substring(urlIdx);
+            body = text.substring(0, urlIdx);
+        }
+        int budget = Math.max(64, CONTEXT_SLIM_MAX_TOKENS - estTokens(trailer) - 1);
+        String slimmed = truncateToTokenBudget(body, budget);
+        if (slimmed.length() < body.length() && !slimmed.endsWith("…")) {
+            slimmed = slimmed + " …";
+        }
+        return slimmed + trailer;
+    }
+
+    private String truncateToTokenBudget(String text, int maxTokens) {
+        int cut = Math.min(text.length(), maxTokens * 4);
+        int newline = text.lastIndexOf('\n', cut - 1);
+        if (newline >= maxTokens * 2) {
+            cut = newline;
+        }
+        String candidate = text.substring(0, cut).stripTrailing();
+        while (candidate.length() > 64 && estTokens(candidate) > maxTokens) {
+            candidate = candidate.substring(0, candidate.length() / 2).stripTrailing();
+        }
+        return candidate;
+    }
+
+    /**
+     * Final-pass context slim on the public result window: bound each snippet
+     * and remove a leading block repeated verbatim across lower-ranked docs,
+     * so the same prefix is not injected into the prompt/history twice.
+     */
+    private void slimFinalContext(List<Doc> docs, Map<String, Object> dbg) {
+        if (docs == null || docs.isEmpty()) {
+            return;
+        }
+        int oversized = 0;
+        int prefixDeduped = 0;
+        long charsBefore = 0L;
+        long charsAfter = 0L;
+        List<String> leadingKeys = new ArrayList<>(docs.size());
+        for (Doc d : docs) {
+            if (d == null) {
+                leadingKeys.add("");
+                continue;
+            }
+            charsBefore += d.snippet == null ? 0 : d.snippet.length();
+            String slimmed = slimChunkForPrompt(d.snippet);
+            if (!slimmed.equals(d.snippet)) {
+                oversized++;
+            }
+            d.snippet = slimmed;
+            leadingKeys.add(leadingBlockKey(slimmed));
+        }
+        Map<String, Integer> firstIndexByKey = new HashMap<>();
+        for (int i = 0; i < docs.size(); i++) {
+            String key = leadingKeys.get(i);
+            if (key.isEmpty()) {
+                continue;
+            }
+            Integer first = firstIndexByKey.putIfAbsent(key, i);
+            if (first == null) {
+                continue;
+            }
+            Doc current = docs.get(i);
+            Doc reference = docs.get(first);
+            if (current == null || reference == null) {
+                continue;
+            }
+            String stripped = stripSharedLeadingBlock(current.snippet, reference.snippet);
+            if (stripped != null && !stripped.equals(current.snippet)) {
+                current.snippet = stripped;
+                prefixDeduped++;
+            }
+        }
+        for (Doc d : docs) {
+            charsAfter += d == null || d.snippet == null ? 0 : d.snippet.length();
+        }
+        TraceStore.put("rag.contextSlim.docs", docs.size());
+        TraceStore.put("rag.contextSlim.oversizedChunks", oversized);
+        TraceStore.put("rag.contextSlim.prefixDedupedDocs", prefixDeduped);
+        TraceStore.put("rag.contextSlim.charsBefore", charsBefore);
+        TraceStore.put("rag.contextSlim.charsAfter", charsAfter);
+        if (dbg != null) {
+            dbg.put("context.slim.oversizedChunks", oversized);
+            dbg.put("context.slim.prefixDedupedDocs", prefixDeduped);
+            dbg.put("context.slim.charsBefore", charsBefore);
+            dbg.put("context.slim.charsAfter", charsAfter);
+        }
+    }
+
+    /**
+     * Normalized leading-block key: the first substantial line, else the first
+     * 160 normalized chars. Empty for short snippets so small docs are never
+     * prefix-deduped.
+     */
+    private static String leadingBlockKey(String snippet) {
+        if (snippet == null || snippet.length() < CONTEXT_SLIM_PREFIX_MIN_CHARS * 2) {
+            return "";
+        }
+        String head = snippet.substring(0, Math.min(snippet.length(), CONTEXT_SLIM_PREFIX_MAX_CHARS));
+        int newline = head.indexOf('\n');
+        String block = newline >= CONTEXT_SLIM_PREFIX_MIN_CHARS
+                ? head.substring(0, newline)
+                : head.substring(0, Math.min(head.length(), 160));
+        String normalized = block.toLowerCase(Locale.ROOT).replaceAll("\\s+", " ").trim();
+        return normalized.length() >= CONTEXT_SLIM_PREFIX_MIN_CHARS ? normalized : "";
+    }
+
+    /**
+     * Remove the leading block {@code current} shares verbatim with
+     * {@code reference} (exact char LCP, rolled back to a line/space
+     * boundary). Returns null when the shared part is trivial or the
+     * remainder is too small to stand alone — fail-closed so no evidence is
+     * silently dropped.
+     */
+    private static String stripSharedLeadingBlock(String current, String reference) {
+        if (current == null || reference == null) {
+            return null;
+        }
+        int max = Math.min(current.length(), Math.min(reference.length(), CONTEXT_SLIM_PREFIX_MAX_CHARS));
+        int lcp = 0;
+        while (lcp < max && current.charAt(lcp) == reference.charAt(lcp)) {
+            lcp++;
+        }
+        int cut = lcp;
+        int boundary = Math.max(current.lastIndexOf('\n', lcp), current.lastIndexOf(' ', lcp));
+        if (boundary >= CONTEXT_SLIM_PREFIX_MIN_CHARS) {
+            cut = boundary;
+        }
+        if (cut < CONTEXT_SLIM_PREFIX_MIN_CHARS) {
+            return null;
+        }
+        String rest = current.substring(cut).strip();
+        if (rest.length() < CONTEXT_SLIM_MIN_BODY_CHARS) {
+            return null;
+        }
+        return "… " + rest;
     }
 
     private Map<String, Object> extractMetadata(Content c) {
@@ -4680,8 +4873,17 @@ public class UnifiedRagOrchestrator {
                                              String query,
                                              int topK,
                                              String sourceTag) {
+        return retrieveBm25(index, query, topK, sourceTag).docs();
+    }
+
+    private record Bm25Retrieval(java.util.List<Doc> docs, String failureType) {}
+
+    private Bm25Retrieval retrieveBm25(com.example.lms.service.service.rag.bm25.Bm25Index index,
+                                      String query,
+                                      int topK,
+                                      String sourceTag) {
         if (index == null) {
-            return java.util.List.of();
+            return new Bm25Retrieval(java.util.List.of(), "");
         }
         try {
             java.util.List<java.util.Map.Entry<String, Double>> hits = index.search(query, Math.max(1, topK));
@@ -4703,10 +4905,11 @@ public class UnifiedRagOrchestrator {
                     break;
                 }
             }
-            return docs;
+            return new Bm25Retrieval(docs, "");
         } catch (Exception e) {
             log.warn("[AWX][rag][orchestrator] source retrieval failed failureReason={} errorType={} sourceTag={} queryHash12={} queryLength={}", "source-retrieval-error", com.example.lms.trace.SafeRedactor.traceLabelOrFallback(e.getClass().getSimpleName(), "unknown"), com.example.lms.trace.SafeRedactor.traceLabelOrFallback(String.valueOf(sourceTag), "unknown"), com.example.lms.trace.SafeRedactor.hash12(query), query == null ? 0 : query.length());
-            return java.util.List.of();
+            return new Bm25Retrieval(java.util.List.of(),
+                    com.example.lms.trace.SafeRedactor.traceLabelOrFallback(e.getClass().getSimpleName(), "unknown"));
         }
     }
 

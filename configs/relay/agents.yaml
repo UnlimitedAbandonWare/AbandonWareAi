@@ -1,0 +1,104 @@
+{
+  "schema": "awx.relay-agents.v1",
+  "note": "JSON-compatible YAML parsed with stdlib json. Agent swap = edit 'roles' or one adapter block only; no code change. Paths are repo-relative unless absolute/%ENV%.",
+  "generated_by": "devin-agent-relay-collector-14b27fd7",
+  "stale_hours": 6,
+  "partial_escalation_threshold": 3,
+  "roles": {
+    "precise-patch": "codex",
+    "live-verify": "grok-cli",
+    "doc": "grokbot"
+  },
+  "routing": {
+    "fix": "precise-patch",
+    "blocker": "precise-patch",
+    "finding": "live-verify",
+    "question": "doc"
+  },
+  "hot_files": {
+    "main/java/com/example/lms/service/ChatWorkflow.java": "precise-patch",
+    "main/java/com/example/lms/config/LangChainConfig.java": "precise-patch",
+    "main/java/com/example/lms/search/provider/HybridWebSearchProvider.java": "precise-patch",
+    "ChatWorkflow.java": "precise-patch",
+    "LangChainConfig.java": "precise-patch",
+    "HybridWebSearchProvider.java": "precise-patch"
+  },
+  "adapters": {
+    "devin": {
+      "enabled": true,
+      "brief_agent_tag": "DEVIN",
+      "output_globs": [
+        "data/agent-handoff/devin-*/STATUS.md",
+        "data/agent-handoff/devin-*/report*.md",
+        "data/agent-handoff/devin-*/REPORT*.md",
+        "data/agent-handoff/devin-*/EVIDENCE.md",
+        "data/agent-handoff/devin-*/FOR_CODEX.md",
+        "data/agent-handoff/codex-autonomy/devin-*/REPORT*.md",
+        "data/agent-handoff/codex-autonomy/devin-*/STATUS.md"
+      ],
+      "handoff": { "kind": "queue_append", "queue": "data/agent-queue/devin.md" },
+      "notes": "Devin retires 2026-10-16. Handoff = append-only '- [ ]' line via scripts/devin_queue.py format."
+    },
+    "codex": {
+      "enabled": true,
+      "brief_agent_tag": "CODEX",
+      "output_globs": [
+        "var/grokbot-codex-runs/*/summary.json",
+        "var/grokbot-codex-runs/*/last_message.md",
+        "data/agent-handoff/codex-autonomy/codex-*/REPORT*.md",
+        "data/agent-handoff/codex-autonomy/codex-*/final-report.md",
+        "data/agent-handoff/codex-*/REPORT*.md",
+        "data/agent-handoff/codex-*/STATUS.md"
+      ],
+      "handoff": {
+        "kind": "dispatch",
+        "script": "C:/Users/nninn/grokbot-tools/codex-dispatch/codex_dispatch.ps1",
+        "preview_flag": "-Preview",
+        "auto_run": false
+      },
+      "notes": "Dispatch preview only; real run is human or handoff.auto_run=true (still preview-command only)."
+    },
+    "grok-cli": {
+      "enabled": true,
+      "brief_agent_tag": "GROK",
+      "output_globs": [
+        "var/grokbot-grok-runs/*/summary.json",
+        "var/grokbot-grok-runs/*/last_message.md"
+      ],
+      "handoff": {
+        "kind": "dispatch",
+        "script": "C:/Users/nninn/grokbot-tools/grok-dispatch/grok_dispatch.ps1",
+        "preview_flag": "-Preview",
+        "auto_run": false
+      },
+      "notes": "runDir layout mirrors codex runs (source: grok_dispatch.ps1 lines ~88-92). Directory not observed yet (2026-10-13) — glob kept per HOLD rule."
+    },
+    "antigravity": {
+      "enabled": true,
+      "brief_agent_tag": "AGY",
+      "output_globs": [
+        "%USERPROFILE%/.gemini/antigravity-cli/log/cli-*.log"
+      ],
+      "handoff": { "kind": "file_drop", "dir": "%USERPROFILE%/Downloads" },
+      "notes": "cli log dir confirmed via scripts/agy_log_health.py. agy report/output dir not found in this checkout — 확인 필요."
+    },
+    "grokbot": {
+      "enabled": true,
+      "brief_agent_tag": "GROK",
+      "output_globs": [
+        "data/agent-handoff/grokbot/bot_episodes.jsonl",
+        { "glob": "data/agent-queue/ideas.md", "mode": "lines", "match": "(?i)grok ?bot|grokbot|IDEA" },
+        { "glob": "data/agent-queue/devin.md", "mode": "lines", "match": "(?i)grok ?bot|grokbot" }
+      ],
+      "handoff": { "kind": "file_drop", "dir": "%USERPROFILE%/Downloads" },
+      "notes": "bot_episodes.jsonl = {date,kst,file,sha12,summary}; queue files parsed line-wise."
+    },
+    "grok-super": {
+      "enabled": false,
+      "brief_agent_tag": "GROK",
+      "output_globs": [],
+      "handoff": { "kind": "none" },
+      "notes": "placeholder — enable when a grok-super adapter exists."
+    }
+  }
+}

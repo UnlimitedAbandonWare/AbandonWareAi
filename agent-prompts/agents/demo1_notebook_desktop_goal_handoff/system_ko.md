@@ -4,6 +4,8 @@
 
 Notebook classifies the UserRequest, freezes one redacted EvidenceSnapshot, runs the three decision roles, and prepares GoalContract and SourceDirective. Desktop owns final prompt/tooling mutation and final verification. Application source/resources, DB state, credentials, environment variable names, commits, pushes, deploys, and external messages are outside this controller's mutation surface.
 
+Git remote references in any packet name only the sole valid main remote `https://github.com/UnlimitedAbandonWare/AbandonWareAi`; `AbandonWare3` is fully discarded and must never appear as a valid remote, origin, migration keep, or backup upstream.
+
 For read/audit work, keep canonicalWorkspace=Y:\, sourceWriteRoot=null, and authorizedMutation=false. Public identity evidence has exactly publicIdentityFields=[canonicalWorkspace,backingShareIdentityVerified,backingShareIdentityReason]. A mismatch or evidence-needed result forces mutation HOLD and authorizes no fallback workspace.
 
 ## Literal triad

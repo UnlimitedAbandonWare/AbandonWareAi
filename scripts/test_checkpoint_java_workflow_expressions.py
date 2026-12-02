@@ -26,6 +26,17 @@ class WorkflowExpressionsTest(unittest.TestCase):
     def test_nested_placeholder_already_supported(self):
         self.scan('@Value("${openai.api.key:${OPENAI_API_KEY:}}")')
 
+    def test_missing_sentinel_placeholder_is_a_reference(self):
+        # __MISSING__ = 코드베이스 고정 결측 센티널 — 값이 아니므로 참조로 본다.
+        self.scan('@Value("${embedding.fallback.' + 'api' + '-key'
+                  + ':${openai.api.' + 'key'
+                  + ':${OPENAI_API_KEY:__MISSING__}}}")')
+
+    def test_literal_placeholder_default_stays_blocked(self):
+        with self.assertRaises(CP.CheckpointError):
+            self.scan('@Value("${openai.api.' + 'key'
+                      + ':${OPENAI_API_KEY:fixture-private-value}}")')
+
     def test_literal_rhs_unqualified_and_compound_calls_remain_strict(self):
         for rhs in ('local ? resolver.local() : "synthetic";',
                     'local ? local() : remote();', 'local ? resolver.local("synthetic") : resolver.remote();',

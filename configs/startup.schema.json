@@ -1,0 +1,216 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://abandonware.local/schemas/post-boot-startup-manifest.schema.json",
+  "title": "Post-boot startup manifest",
+  "description": "Schema for configs/startup.json and drop-in descriptors under configs/startup.d/*.json. The loader validates the canonical phase order, active-service dependency DAG, unique active numeric port ownership, retry bounds, and condition flag types. Excluded or disabled services remain documented but are not executable nodes.",
+  "type": "object",
+  "anyOf": [
+    { "$ref": "#/$defs/masterManifest" },
+    { "$ref": "#/$defs/dropInManifest" },
+    { "$ref": "#/$defs/service" }
+  ],
+  "$defs": {
+    "masterManifest": {
+      "type": "object",
+      "required": ["schema", "services"],
+      "properties": {
+        "schema": { "const": "post-boot-startup-manifest/v1" },
+        "version": { "type": "string" },
+        "phases": {
+          "type": "array",
+          "prefixItems": [
+            { "const": "boot_id" },
+            { "const": "env" },
+            { "const": "network_auth" },
+            { "const": "locks_ports" },
+            { "const": "services" },
+            { "const": "bridges" },
+            { "const": "health" },
+            { "const": "resume" }
+          ],
+          "minItems": 8,
+          "maxItems": 8
+        },
+        "services": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/service" },
+          "default": []
+        },
+        "notes": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "dropInManifest": {
+      "type": "object",
+      "required": ["schema", "services"],
+      "properties": {
+        "schema": { "const": "post-boot-startup-dropin/v1" },
+        "id": { "$ref": "#/$defs/serviceId" },
+        "services": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/service" },
+          "minItems": 1
+        },
+        "notes": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "service": {
+      "type": "object",
+      "required": ["id", "tier"],
+      "properties": {
+        "id": { "$ref": "#/$defs/serviceId" },
+        "tier": { "$ref": "#/$defs/tier" },
+        "phase": { "$ref": "#/$defs/phase" },
+        "enabled": { "type": "boolean", "default": true },
+        "description": { "type": "string" },
+        "dependsOn": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/serviceId" },
+          "uniqueItems": true,
+          "default": []
+        },
+        "ports": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/port" },
+          "default": []
+        },
+        "retry": { "$ref": "#/$defs/retry" },
+        "conditions": { "$ref": "#/$defs/conditions" },
+        "command": {
+          "anyOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ]
+        },
+        "launcher": { "type": "object" },
+        "health": { "type": "object" },
+        "env": { "type": "object" },
+        "workingDirectory": { "type": "string" },
+        "notes": { "type": "string" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "tier": { "const": "excluded" }
+            }
+          },
+          "else": {
+            "required": ["phase"]
+          }
+        }
+      ],
+      "additionalProperties": true
+    },
+    "serviceId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+    },
+    "tier": {
+      "enum": [
+        "tier1_critical",
+        "tier2_high",
+        "tier3_on_demand",
+        "tier4_on_task",
+        "excluded"
+      ]
+    },
+    "phase": {
+      "enum": [
+        "boot_id",
+        "env",
+        "network_auth",
+        "locks_ports",
+        "services",
+        "bridges",
+        "health",
+        "resume"
+      ]
+    },
+    "port": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        {
+          "type": "object",
+          "required": ["port"],
+          "properties": {
+            "port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "protocol": {
+              "enum": ["tcp", "udp"],
+              "default": "tcp"
+            },
+            "required": {
+              "type": "boolean",
+              "default": true
+            },
+            "role": { "type": "string" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "retry": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxAttempts": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10,
+          "default": 3
+        },
+        "initialDelaySeconds": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 60,
+          "default": 1
+        },
+        "maxDelaySeconds": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 300,
+          "default": 30
+        },
+        "backoffMultiplier": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 5,
+          "default": 2
+        },
+        "jitter": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "default": {}
+    },
+    "conditions": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "requiresNetwork": {
+          "type": "boolean",
+          "default": false
+        },
+        "requiresAuth": {
+          "type": "boolean",
+          "default": false
+        },
+        "windowless": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "default": {}
+    }
+  }
+}

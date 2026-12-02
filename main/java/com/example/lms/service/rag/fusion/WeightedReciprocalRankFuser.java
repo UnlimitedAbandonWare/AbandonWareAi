@@ -88,7 +88,6 @@ public class WeightedReciprocalRankFuser {
         if (weightKeys != null && !weightKeys.isBlank()) {
             this.configuredKeys = Arrays.stream(weightKeys.split(","))
                     .map(String::trim)
-                    .filter(s -> !s.isEmpty())
                     .collect(Collectors.toList());
         } else {
             this.configuredKeys = Collections.emptyList();
@@ -100,8 +99,8 @@ public class WeightedReciprocalRankFuser {
      * score for each document is computed as the sum across source lists of
      * {@code w_i / (k + rank_i)}.  Documents not present in a particular
      * source list do not contribute a term for that list.  A document that
-     * appears in multiple lists will accumulate contributions from each
-     * occurrence.
+     * appears in multiple lists will accumulate one contribution per list.
+     * Repeated identities within a list retain their rank slots but add no vote.
      *
      * @param sourceLists the lists of documents produced by different retrieval
      *                    strategies.  Each sublist must be sorted in
@@ -114,9 +113,15 @@ public class WeightedReciprocalRankFuser {
      *                    hyperparameter service.
      * @param topK        the maximum number of results to return.  Negative or
      *                    zero values default to 1.
-     * @return a list of fused content ordered by decreasing weighted score.
+     * @return fused content ordered by weighted score or by the fusion service
+     *         when it returns a valid reranking.
      */
     public List<Content> fuse(@Nullable List<List<Content>> sourceLists, @Nullable List<Double> weights, int topK) {
+        return fuse(sourceLists, weights, topK, null);
+    }
+
+    public List<Content> fuse(@Nullable List<List<Content>> sourceLists, @Nullable List<Double> weights, int topK,
+                              java.util.function.Consumer<RrfScoreBreakdown> onScoreBreakdown) {
         int inputCount = countInputContents(sourceLists);
         if (sourceLists == null || sourceLists.isEmpty()) {
             traceRrf(inputCount, 0, "empty_input");
@@ -134,27 +139,33 @@ public class WeightedReciprocalRankFuser {
             }
             w[i] = (weight > 0.0) ? weight : 1.0;
         }
-        Map<String, Double> scores = new HashMap<>();
+        Map<String, Double> scores = new LinkedHashMap<>();
         Map<String, Content> firstAppearance = new LinkedHashMap<>();
         Map<String, List<Double>> sourceContributions = new LinkedHashMap<>();
         Map<String, Integer> firstRank = new HashMap<>();
         Map<String, String> sourceLabels = new HashMap<>();
+        RrfScoreBreakdown.Capture<String> capture =
+                onScoreBreakdown != null && sourceLists.size() <= RrfScoreBreakdown.MAX_INPUT_LISTS
+                        ? new RrfScoreBreakdown.Capture<>() : null;
         String queryLang = safeQueryLang();
         for (int i = 0; i < sourceLists.size(); i++) {
             List<Content> list = sourceLists.get(i);
             if (list == null) continue;
             int rank = 0;
             double weight = w[i];
+            Set<String> seenInSource = new HashSet<>();
             for (Content content : list) {
                 if (content == null) continue;
                 rank++;
                 String key = keyOf(content);
+                if (!seenInSource.add(key)) continue;
                 firstAppearance.putIfAbsent(key, content);
                 firstRank.merge(key, rank, Math::min);
                 sourceLabels.putIfAbsent(key, safeSourceLabel(content, i));
-                double term = (weight / (k + rank)) * (1.0d + langAlignBonus(safeSourceLang(content), queryLang));
+                double term = (weight / ((double) k + rank)) * (1.0d + langAlignBonus(safeSourceLang(content), queryLang));
                 scores.merge(key, term, Double::sum);
                 sourceContributions.computeIfAbsent(key, ignored -> new ArrayList<>()).add(term);
+                if (capture != null) capture.add(key, i + 1, rank, term);
             }
         }
         if (scores.isEmpty()) {
@@ -170,6 +181,7 @@ public class WeightedReciprocalRankFuser {
                 .map(e -> firstAppearance.get(e.getKey()))
                 .collect(Collectors.toList());
         traceRrf(inputCount, fused.size(), fused.isEmpty() ? "empty_output" : "");
+        if (capture != null) onScoreBreakdown.accept(capture.finish(scores, ranked));
         return fused;
     }
 
@@ -236,27 +248,24 @@ public class WeightedReciprocalRankFuser {
                 request.add(sr);
             }
             List<NovaNextFusionService.ScoredResult> fused = novaNextFusionService.fuse(request);
-            if (fused == null || fused.isEmpty()) {
+            if (fused == null || fused.size() != ranked.size()) {
                 return ranked;
             }
-            Map<String, NovaNextFusionService.ScoredResult> byId = new HashMap<>();
+            Set<String> remainingIds = new HashSet<>();
+            for (Map.Entry<String, Double> entry : ranked) {
+                remainingIds.add(entry.getKey());
+            }
             for (NovaNextFusionService.ScoredResult sr : fused) {
-                if (sr != null && sr.getId() != null) {
-                    byId.put(sr.getId(), sr);
+                if (sr == null || !Double.isFinite(sr.getAdjustedScore()) || !remainingIds.remove(sr.getId())) {
+                    return ranked;
                 }
             }
             List<Map.Entry<String, Double>> out = new ArrayList<>(ranked.size());
-            for (Map.Entry<String, Double> entry : ranked) {
-                NovaNextFusionService.ScoredResult sr = byId.get(entry.getKey());
-                if (sr == null) {
-                    out.add(entry);
-                    continue;
-                }
-                Content original = firstAppearance.get(entry.getKey());
-                firstAppearance.put(entry.getKey(), markGrandas(original, sr));
-                out.add(new AbstractMap.SimpleImmutableEntry<>(entry.getKey(), sr.getAdjustedScore()));
+            for (NovaNextFusionService.ScoredResult sr : fused) {
+                String id = sr.getId();
+                firstAppearance.put(id, markGrandas(firstAppearance.get(id), sr));
+                out.add(new AbstractMap.SimpleImmutableEntry<>(id, sr.getAdjustedScore()));
             }
-            out.sort(Map.Entry.comparingByValue(Comparator.reverseOrder()));
             return out;
         } catch (Exception e) {
             traceGrandasSkipped(e);
@@ -336,7 +345,8 @@ public class WeightedReciprocalRankFuser {
 
     /**
      * Generate a stable key for de-duplication. Prefer source metadata first
-     * so the same URL across Self-Ask/Web/Vector lanes fuses together, then
+     * so authorized graph sources retain their revision and the same URL
+     * across Self-Ask/Web/Vector lanes fuses together, then
      * fall back to a SHA-256 of normalized text.
      *
      * @param content the content object
@@ -347,15 +357,34 @@ public class WeightedReciprocalRankFuser {
             TextSegment segment = content.textSegment();
             if (segment != null && segment.metadata() != null) {
                 java.util.Map<String, Object> md = segment.metadata().toMap();
+                if ("attachment".equals(md.get("source"))
+                        && md.get("sourceId") instanceof String sourceId && !sourceId.isBlank()
+                        && md.get("sourceRevision") instanceof Number revision && revision.longValue() > 0
+                        && md.get("locator") instanceof String locator && !locator.isBlank()) {
+                    // The category is shared by all attachments; preserve exact unit boundaries.
+                    return "attachment_unit:" + sha256(sourceId.length() + ":" + sourceId + ":"
+                            + revision.longValue() + ":" + locator.length() + ":" + locator);
+                }
+                // Authority rehydrates graph/vector hits to source-level evidence;
+                // its shared source label is a category, not a document/chunk ID.
+                if ("general_graph_evidence".equals(md.get("source"))) {
+                    String sourceId = Objects.toString(md.get("sourceId"), "").trim();
+                    String revision = Objects.toString(md.get("sourceRevision"), "").trim();
+                    if (!sourceId.isBlank() && !revision.isBlank()) {
+                        return "graph_source:" + sha256(sourceId.length() + ":" + sourceId
+                                + ":" + revision.length() + ":" + revision);
+                    }
+                }
                 for (String key : java.util.List.of(
                         "url", "uri", "source_url", "sourceUrl", "link", "href", "canonical", "permalink",
-                        "doc_id", "docId", "source")) {
+                        "doc_id", "docId", "ocr_id", "source")) {
                     Object value = md.get(key);
                     if (value != null) {
                         String s = String.valueOf(value).trim();
                         if (!s.isBlank()) {
                             if ("source".equals(key)
-                                    && ("web".equalsIgnoreCase(s) || s.toLowerCase(java.util.Locale.ROOT).startsWith("web:"))) {
+                                    && ("general_graph_evidence".equals(s) || "ocr".equalsIgnoreCase(s) || "web".equalsIgnoreCase(s)
+                                    || s.toLowerCase(java.util.Locale.ROOT).startsWith("web:"))) {
                                 continue;
                             }
                             return canonicalMetadataPrefix(key) + ":" + canonicalMetadataValue(key, s);
@@ -380,7 +409,7 @@ public class WeightedReciprocalRankFuser {
             String canonical = RerankCanonicalizer.canonicalKey(normalized);
             return canonical == null || canonical.isBlank() ? normalized : canonical;
         }
-        return normalized.toLowerCase(java.util.Locale.ROOT);
+        return "ocr_id".equals(key) ? normalized : normalized.toLowerCase(java.util.Locale.ROOT);
     }
 
     private static boolean isUrlMetadataKey(String key) {

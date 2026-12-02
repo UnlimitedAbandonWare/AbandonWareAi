@@ -5,6 +5,8 @@ import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.security.authentication.AnonymousAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseCookie;
@@ -78,8 +80,28 @@ public class AdminTokenGuardInterceptor implements HandlerInterceptor {
     @Value("${domain.allowlist.admin-session.max-active:${DOMAIN_ALLOWLIST_ADMIN_SESSION_MAX_ACTIVE:1024}}")
     private int maxActiveSessions = 1024;
 
+    /**
+     * Prototype-open mode (docs/PROTOTYPE_AUTH.md): every guard question is
+     * answered "authorized". Must never be enabled on public/prod deployments.
+     */
+    @Value("${demo.auth.proto-open:${DEMO_AUTH_PROTO_OPEN:false}}")
+    private boolean protoOpen;
+
+    public boolean isProtoOpen() {
+        return protoOpen;
+    }
+
     @Override
     public boolean preHandle(HttpServletRequest req, HttpServletResponse res, Object handler) throws Exception {
+        // The sole anonymous write exception uses server-issued owner identity in its controller.
+        if ("PATCH".equals(req.getMethod()) && "/api/settings/preferences".equals(safePath(req))) return true;
+        if (protoOpen) {
+            return true;
+        }
+        // 폼로그인으로 승인된 관리자 세션은 토큰 게이트와 별도로 인정한다.
+        if (isAuthenticatedAdminSession()) {
+            return true;
+        }
         boolean strict = tokenRequired || hasProductionProfile(activeProfiles);
         List<String> expected = configuredTokens();
         if (expected.isEmpty()) {
@@ -106,6 +128,14 @@ public class AdminTokenGuardInterceptor implements HandlerInterceptor {
         clearSessionCookieIfPresent(req, res, strict);
         deny(req, res);
         return false;
+    }
+
+    private static boolean isAuthenticatedAdminSession() {
+        var auth = SecurityContextHolder.getContext().getAuthentication();
+        return auth != null && auth.isAuthenticated()
+                && !(auth instanceof AnonymousAuthenticationToken)
+                && auth.getAuthorities().stream()
+                        .anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()));
     }
 
     private static String extractPresentedHeaderToken(HttpServletRequest req) {
@@ -370,10 +400,13 @@ public class AdminTokenGuardInterceptor implements HandlerInterceptor {
     }
 
     public boolean hasConfiguredToken() {
-        return !configuredTokens().isEmpty();
+        return protoOpen || !configuredTokens().isEmpty();
     }
 
     public boolean isPresentedTokenAuthorized(HttpServletRequest req) {
+        if (protoOpen) {
+            return true;
+        }
         List<String> expected = configuredTokens();
         return matchingExpectedToken(expected, extractPresentedHeaderToken(req)) != null
                 || (isCookieCapableRequest(req)

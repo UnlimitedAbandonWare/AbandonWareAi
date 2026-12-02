@@ -1,0 +1,387 @@
+// Fixture test for chat_public_browser_verify.mjs. Starts a local Node
+// http.Server on 127.0.0.1:<ephemeral> and verifies both PASS detection and
+// FAIL detection (stale asset sha, console/page errors, same-origin 4xx,
+// missing DOM). Boot-jar path is exercised via a synthetic stored-ZIP built
+// in-process (crc32 + local headers + central directory + EOCD).
+// Run: node scripts/test_chat_public_browser_verify.mjs  -> exit 0 on all PASS.
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
+import { test as nodeTest } from 'node:test';
+import {
+  ROOT, validateTarget, validateOutPath, parseArgs, sha256,
+  readZipEntries, zipEntryBytes, expectedAssetsFromJar, verifyChatPage,
+  compareServedAssetSha, finalTraceSignals, traceDefaultOpenExpected,
+} from './chat_public_browser_verify.mjs';
+
+const SELF_TEST_DIR = path.join('var', 'chat-browser-verify', 'self-test');
+const JS_BYTES = Buffer.from('/* fixture chat.js v1 */\nwindow.__fixtureChat = 1;\n');
+const CSS_BYTES = Buffer.from('/* fixture chat-style.css */\n.composer{display:flex}\n');
+const OTHER_JS = Buffer.from('/* fixture extra.js */\nwindow.__fixtureExtra = 1;\n');
+
+const results = [];
+async function test(name, fn) {
+  try { await fn(); results.push(['PASS', name, '']); }
+  catch (e) { results.push(['FAIL', name, String(e && e.message || e).slice(0, 160)]); }
+}
+
+function chatHtml({ extraHead = '', inline = '' } = {}) {
+  return `<!doctype html><html><head><meta charset="utf-8"><title>fixture</title>
+<link rel="stylesheet" href="/css/chat-style.css?v=fixture">
+<script defer src="/js/chat.js?v=fixture"></script>${extraHead}</head><body>
+<div id="chatWindow" role="log" aria-live="polite"></div>
+<form id="chatForm" class="composer" method="post" action="/api/chat">
+<textarea id="messageInput" name="message" rows="1"></textarea>
+<div class="composer-submit"><button id="sendBtn" class="primary" type="button">send</button></div>
+</form>${inline}</body></html>`;
+}
+
+const FAVICON = Buffer.from([0, 0, 1, 0, 0, 0]);
+
+function startFixture(routes) {
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const p = url.pathname;
+    const hit = p === '/favicon.ico' && routes[p] == null ? FAVICON : routes[p + url.search] ?? routes[p];
+    if (hit == null) { res.writeHead(404); res.end('nf'); return; }
+    res.writeHead(200, { 'content-type': p === '/chat' ? 'text/html' : p.endsWith('.css') ? 'text/css' : 'application/javascript' });
+    res.end(hit);
+  });
+  return new Promise(resolve => server.listen(0, '127.0.0.1',
+    () => resolve({ server, base: `http://127.0.0.1:${server.address().port}/chat` })));
+}
+
+// Stored-method ZIP writer (no compression) for boot-jar fixtures.
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? (0xedb88320 ^ (c >>> 1)) : c >>> 1;
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (const b of buf) c = CRC_TABLE[(c ^ b) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+function makeZip(entries) {
+  const locals = [], centrals = [];
+  let offset = 0;
+  for (const [name, data] of entries) {
+    const nb = Buffer.from(name, 'utf8'), crc = crc32(data);
+    const lh = Buffer.alloc(30);
+    lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4); lh.writeUInt16LE(0, 8);
+    lh.writeUInt32LE(crc, 14); lh.writeUInt32LE(data.length, 18); lh.writeUInt32LE(data.length, 22);
+    lh.writeUInt16LE(nb.length, 26);
+    locals.push(lh, nb, data);
+    const ch = Buffer.alloc(46);
+    ch.writeUInt32LE(0x02014b50, 0); ch.writeUInt16LE(20, 4); ch.writeUInt16LE(20, 6);
+    ch.writeUInt32LE(crc, 16); ch.writeUInt32LE(data.length, 20); ch.writeUInt32LE(data.length, 24);
+    ch.writeUInt16LE(nb.length, 28); ch.writeUInt32LE(offset, 42);
+    centrals.push(ch, nb);
+    offset += 30 + nb.length + data.length;
+  }
+  const cdir = Buffer.concat(centrals), eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10); eocd.writeUInt32LE(cdir.length, 12); eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, cdir, eocd]);
+}
+
+function optsFor(base, extra = {}) {
+  return { target: validateTarget(base), outPath: validateOutPath(path.join(SELF_TEST_DIR, 'report.json')),
+    screenshot: false, chatSmoke: false, timeoutMs: 20000, smokeTimeoutMs: 30000, ...extra };
+}
+
+await test('live trace opens for observed search failures and still opens for holds', async () => {
+  assert.equal(traceDefaultOpenExpected({ facts: {}, searches: [{ outcome: 'HTTP_503' }] }), true);
+  assert.equal(traceDefaultOpenExpected({ facts: {}, searches: [{ status: 'TIMEOUT' }] }), true);
+  for (const outcome of ['ZERO', 'NOT_RUN', 'DISABLED', 'HTTP_200', 'HTTP_503_DETAIL']) {
+    assert.equal(traceDefaultOpenExpected({ facts: {}, searches: [{ outcome }] }), false, outcome);
+  }
+  assert.equal(traceDefaultOpenExpected({ facts: { 'finalAnswer.presentationHeld': true } }), true);
+});
+
+await test('live trace checks only complete final frames and records no answer fields', async () => {
+  const data = JSON.stringify({
+    type: 'final', data: 'answer body', executionTrace: { facts: { ragUsed: false } }
+  });
+  const tick = 'event: token\r\ndata: ' + data + '\r\n\r\n';
+  const final = 'event:final\r\ndata: ' + data + '\r\n\r\n';
+  assert.deepEqual(finalTraceSignals(tick + final), {
+    finalEvents: 1, executionTrace: true, facts: true, observedFact: true
+  });
+  assert.equal(finalTraceSignals(tick + final.trimEnd()).finalEvents, 0);
+  assert.equal(finalTraceSignals(final + final).finalEvents, 2);
+  assert.equal(finalTraceSignals(
+    'event: final\ndata: {"type":"final","executionTrace":{"facts":{"serverElapsedMs":"1"}}}\n\n'
+  ).observedFact, false);
+});
+
+await test('trace gate preserves two disclosures at desktop and mobile widths', async () => {
+  const traceAssets = ['/js/chat-trace-ui.js', '/js/chat-progress-view.js'];
+  const routes = Object.fromEntries(traceAssets.map(asset => [
+    asset, fs.readFileSync(path.join(ROOT, 'main/resources/static', asset.slice(1)))
+  ]));
+  const { server, base } = await startFixture({
+    ...routes,
+    '/chat': chatHtml({ extraHead: traceAssets.map(asset => '<script defer src="' + asset + '"></script>').join('') }),
+    '/js/chat.js': JS_BYTES,
+    '/css/chat-style.css': CSS_BYTES
+  });
+  try {
+    const report = await verifyChatPage(optsFor(base, { requireExecutionTrace: true }));
+    assert.equal(report.executionTrace.syntheticDisclosure, 'PASS');
+    assert.equal(report.verdict, 'PASS');
+  } finally { server.close(); }
+});
+
+await test('live trace blocks model sends when the build matches but trace CSS is stale', async () => {
+  const traceJs = ['/js/chat-trace-ui.js', '/js/chat-progress-view.js'];
+  const routes = Object.fromEntries(traceJs.map(asset => [
+    asset, fs.readFileSync(path.join(ROOT, 'main/resources/static', asset.slice(1)))
+  ]));
+  const stylesheet = '/css/chat-trace.css';
+  const buildId = 'trace-fixture-build';
+  const { server, base } = await startFixture({
+    ...routes,
+    '/chat': chatHtml({ extraHead: '<link rel="stylesheet" href="' + stylesheet + '">' +
+      traceJs.map(asset => '<script defer src="' + asset + '"></script>').join('') }),
+    '/js/chat.js': JS_BYTES,
+    '/css/chat-style.css': CSS_BYTES,
+    [stylesheet]: CSS_BYTES,
+    '/api/chat/ui-heartbeat': JSON.stringify({ statusBand: 'OK', runtimeRelease: { buildId } })
+  });
+  try {
+    const report = await verifyChatPage(optsFor(base, {
+      requireExecutionTrace: true,
+      traceLiveModel: 'chatgpt-oauth:fixture-model',
+      expectedBuildId: buildId,
+      expectedJsSha: sha256(JS_BYTES),
+      expectedCssSha: sha256(CSS_BYTES),
+      expectedAssetShas: {
+        ...Object.fromEntries(traceJs.map(asset => [asset, sha256(routes[asset])])),
+        [stylesheet]: sha256(Buffer.from('different trace stylesheet'))
+      }
+    }));
+    assert.equal(report.heartbeat.match, true);
+    assert.equal(report.executionTrace.syntheticDisclosure, 'PASS');
+    assert.equal(report.executionTrace.live.status, 'NOT_RUN');
+    assert.equal(report.executionTrace.live.sent, 0);
+    assert.ok(report.errors.includes('execution_trace_live:release_verification_failed'));
+    assert.equal(report.verdict, 'FAIL');
+  } finally { server.close(); }
+});
+
+await test('trace gate fails when disclosure assets disappear', async () => {
+  const { server, base } = await startFixture({
+    '/chat': chatHtml(), '/js/chat.js': JS_BYTES, '/css/chat-style.css': CSS_BYTES
+  });
+  try {
+    const report = await verifyChatPage(optsFor(base, { requireExecutionTrace: true }));
+    assert.equal(report.verdict, 'FAIL');
+    assert.ok(report.errors.includes('execution_trace_disclosure_failed'));
+  } finally { server.close(); }
+});
+
+await test('url-scope: accepts public https + loopback http /chat, rejects others', async () => {
+  assert.equal(validateTarget('https://abandonwareai.kro.kr/chat').scope, 'public');
+  assert.equal(validateTarget('http://127.0.0.1:18180/chat').scope, 'loopback');
+  assert.equal(validateTarget('http://localhost:18190/chat').scope, 'loopback');
+  for (const bad of ['http://abandonwareai.kro.kr/chat', 'https://example.com/chat',
+    'https://abandonwareai.kro.kr/admin', 'http://127.0.0.1:8080/other',
+    'http://user:pw@127.0.0.1/chat', 'ftp://127.0.0.1/chat'])
+    assert.throws(() => validateTarget(bad), /url_scope_invalid/, bad);
+});
+
+await test('arg-scope: --out must stay under var/chat-browser-verify as .json', async () => {
+  assert.ok(parseArgs(['--url', 'http://127.0.0.1:1/chat', '--out', 'var/chat-browser-verify/x/report.json']));
+  assert.throws(() => parseArgs(['--url', 'http://127.0.0.1:1/chat', '--out', 'data/x.json']), /out_scope_invalid/);
+  assert.throws(() => parseArgs(['--url', 'http://127.0.0.1:1/chat', '--out', 'var/chat-browser-verify/x/r.txt']), /out_scope_invalid/);
+  assert.throws(() => parseArgs(['--url', 'https://abandonwareai.kro.kr/chat', '--out', 'var/chat-browser-verify/x/r.json', '--expected-js-sha', 'zz']), /invalid_--expected-js-sha/);
+  assert.throws(() => parseArgs(['--url', 'http://127.0.0.1:1/chat', '--out',
+    'var/chat-browser-verify/x/report.json', '--with-chat-smoke', '--trace-live-model', 'chatgpt-oauth:fixture-model']),
+  /conflicting_chat_verification_modes/);
+});
+
+await test('zip: stored-zip roundtrip + expectedAssetsFromJar maps BOOT-INF static assets', async () => {
+  const jarDir = path.join(ROOT, SELF_TEST_DIR);
+  fs.mkdirSync(jarDir, { recursive: true });
+  const jarPath = path.join(jarDir, 'fixture.jar');
+  fs.writeFileSync(jarPath, makeZip([
+    ['BOOT-INF/classes/static/js/chat.js', JS_BYTES],
+    ['BOOT-INF/classes/static/css/chat-style.css', CSS_BYTES],
+    ['BOOT-INF/classes/application.properties', Buffer.from('x=1\n')],
+    ['META-INF/MANIFEST.MF', Buffer.from('Manifest-Version: 1.0\n')],
+  ]));
+  const zip = readZipEntries(fs.readFileSync(jarPath));
+  assert.deepEqual(zipEntryBytes(zip, 'BOOT-INF/classes/static/js/chat.js'), JS_BYTES);
+  const map = expectedAssetsFromJar(jarPath);
+  assert.equal(map.get('/js/chat.js'), sha256(JS_BYTES));
+  assert.equal(map.get('/css/chat-style.css'), sha256(CSS_BYTES));
+  assert.equal(map.size, 2);
+});
+
+await test('browser PASS: clean page + matching --expected-js-sha -> verdict PASS', async () => {
+  const { server, base } = await startFixture({
+    '/chat': chatHtml(), '/js/chat.js': JS_BYTES, '/css/chat-style.css': CSS_BYTES });
+  try {
+    const r = await verifyChatPage(optsFor(base, { expectedJsSha: sha256(JS_BYTES) }));
+    assert.equal(r.verdict, 'PASS', JSON.stringify(r));
+    assert.equal(r.exitCode, 0);
+    assert.equal(r.navigation.httpStatus, 200);
+    assert.equal(r.navigation.htmlSha256, sha256(Buffer.from(chatHtml())));
+    assert.equal(r.operatorAuth.status, 'NOT_RUN');
+    assert.equal(r.console.errors.length, 0);
+    assert.equal(r.assets.failedCount, 0);
+    assert.deepEqual([r.dom.chatForm, r.dom.composerInput, r.dom.sendButton], [true, true, true]);
+    const chatRow = r.freshness.probed.find(x => x.path === '/js/chat.js');
+    assert.equal(chatRow.result, 'FRESH');
+    assert.equal(chatRow.sha256, sha256(JS_BYTES));
+    assert.equal(r.freshness.fresh, true);
+  } finally { server.close(); }
+});
+
+await test('browser FAIL: stale script loaded by the document cannot be masked by a clean refetch', async () => {
+  const stale = Buffer.from('/* stale fixture */\n');
+  const { server, base } = await startFixture({
+    '/chat': chatHtml(), '/js/chat.js': JS_BYTES, '/js/chat.js?v=fixture': stale,
+    '/css/chat-style.css': CSS_BYTES,
+  });
+  try {
+    const r = await verifyChatPage(optsFor(base, { expectedJsSha: sha256(JS_BYTES) }));
+    assert.equal(r.verdict, 'FAIL');
+    const chatRow = r.freshness.probed.find(x => x.path === '/js/chat.js');
+    assert.equal(chatRow.result, 'STALE');
+    assert.equal(chatRow.sha256, sha256(stale));
+  } finally { server.close(); }
+});
+
+await test('browser FAIL: required assets must be loaded by the chat page', async () => {
+  const pageWithoutChatScript = chatHtml().replace('<script defer src="/js/chat.js?v=fixture"></script>', '');
+  const { server, base } = await startFixture({
+    '/chat': pageWithoutChatScript, '/js/chat.js': JS_BYTES, '/css/chat-style.css': CSS_BYTES,
+  });
+  try {
+    const r = await verifyChatPage(optsFor(base, { expectedJsSha: sha256(JS_BYTES) }));
+    assert.equal(r.verdict, 'FAIL');
+  } finally { server.close(); }
+});
+
+await test('browser FAIL: explicitly requested send is blocked', async () => {
+  const disabled = chatHtml().replace('id="sendBtn"', 'id="sendBtn" disabled');
+  const { server, base } = await startFixture({
+    '/chat': disabled, '/js/chat.js': JS_BYTES, '/css/chat-style.css': CSS_BYTES,
+  });
+  try {
+    const r = await verifyChatPage(optsFor(base, { chatSmoke: true }));
+    assert.equal(r.chatSmoke.reason, 'send-disabled');
+    assert.equal(r.verdict, 'FAIL');
+  } finally { server.close(); }
+});
+
+await test('browser FAIL: stale --expected-js-sha -> STALE + verdict FAIL', async () => {
+  const { server, base } = await startFixture({
+    '/chat': chatHtml(), '/js/chat.js': JS_BYTES, '/css/chat-style.css': CSS_BYTES });
+  try {
+    const r = await verifyChatPage(optsFor(base, { expectedJsSha: sha256(Buffer.from('older bytes')) }));
+    assert.equal(r.verdict, 'FAIL');
+    assert.equal(r.exitCode, 3);
+    assert.equal(r.freshness.probed.find(x => x.path === '/js/chat.js').result, 'STALE');
+    assert.equal(r.freshness.fresh, false);
+  } finally { server.close(); }
+});
+
+await test('browser FAIL: console.error + pageerror -> verdict FAIL', async () => {
+  const bad = chatHtml({ inline: '<script>console.error("fixture-console-boom");setTimeout(()=>{throw new Error("fixture-page-boom")},0)</script>' });
+  const { server, base } = await startFixture({
+    '/chat': bad, '/js/chat.js': JS_BYTES, '/css/chat-style.css': CSS_BYTES });
+  try {
+    const r = await verifyChatPage(optsFor(base, { expectedJsSha: sha256(JS_BYTES) }));
+    assert.equal(r.verdict, 'FAIL');
+    assert.ok(r.console.errorCount >= 1, JSON.stringify(r.console));
+    assert.ok(r.console.errors.some(e => e.includes('fixture-console-boom')));
+  } finally { server.close(); }
+});
+
+await test('browser FAIL: same-origin 404 asset -> failedCount>=1 + verdict FAIL', async () => {
+  const bad = chatHtml({ extraHead: '<script defer src="/js/missing.js"></script>' });
+  const { server, base } = await startFixture({
+    '/chat': bad, '/js/chat.js': JS_BYTES, '/css/chat-style.css': CSS_BYTES });
+  try {
+    const r = await verifyChatPage(optsFor(base, { expectedJsSha: sha256(JS_BYTES) }));
+    assert.equal(r.verdict, 'FAIL');
+    assert.ok(r.assets.failed.some(x => x.path === '/js/missing.js' && x.status === 404), JSON.stringify(r.assets));
+  } finally { server.close(); }
+});
+
+await test('browser FAIL: missing #sendBtn -> dom gate + verdict FAIL', async () => {
+  const noBtn = chatHtml().replace('<button id="sendBtn" class="primary" type="button">send</button>', '');
+  const { server, base } = await startFixture({
+    '/chat': noBtn, '/js/chat.js': JS_BYTES, '/css/chat-style.css': CSS_BYTES });
+  try {
+    const r = await verifyChatPage(optsFor(base, { expectedJsSha: sha256(JS_BYTES) }));
+    assert.equal(r.verdict, 'FAIL');
+    assert.equal(r.dom.sendButton, false);
+  } finally { server.close(); }
+});
+
+await test('browser PASS via --boot-jar: jar entries prove freshness end-to-end', async () => {
+  const jarDir = path.join(ROOT, SELF_TEST_DIR);
+  fs.mkdirSync(jarDir, { recursive: true });
+  const jarPath = path.join(jarDir, 'fixture-boot.jar');
+  fs.writeFileSync(jarPath, makeZip([
+    ['BOOT-INF/classes/static/js/chat.js', JS_BYTES],
+    ['BOOT-INF/classes/static/css/chat-style.css', CSS_BYTES],
+  ]));
+  const { server, base } = await startFixture({
+    '/chat': chatHtml(), '/js/chat.js': JS_BYTES, '/css/chat-style.css': CSS_BYTES });
+  try {
+    const r = await verifyChatPage(optsFor(base, { bootJarPath: jarPath }));
+    assert.equal(r.freshness.mode, 'boot-jar');
+    assert.equal(r.verdict, 'PASS', JSON.stringify(r.freshness.probed));
+    assert.equal(r.freshness.probed.find(x => x.path === '/css/chat-style.css').result, 'FRESH');
+  } finally { server.close(); }
+});
+
+await test('heartbeat buildId: match PASS and mismatch FAIL', async () => {
+  const hb = Buffer.from(JSON.stringify({
+    statusBand: 'OK',
+    runtimeRelease: { buildId: '37de9511-chat1126-prod', tag: '37de9511-dirty', classpathKind: 'jar' },
+  }));
+  const { server, base } = await startFixture({
+    '/chat': chatHtml(), '/js/chat.js': JS_BYTES, '/css/chat-style.css': CSS_BYTES,
+    '/api/chat/ui-heartbeat': hb,
+  });
+  try {
+    const passRep = await verifyChatPage(optsFor(base, {
+      expectedJsSha: sha256(JS_BYTES), expectedBuildId: '37de9511-chat1126-prod',
+    }));
+    assert.equal(passRep.verdict, 'PASS', JSON.stringify(passRep.errors));
+    assert.equal(passRep.heartbeat.match, true);
+    const failRep = await verifyChatPage(optsFor(base, {
+      expectedJsSha: sha256(JS_BYTES), expectedBuildId: 'different-build-999',
+    }));
+    assert.equal(failRep.verdict, 'FAIL');
+    assert.equal(failRep.heartbeat.match, false);
+  } finally { server.close(); }
+});
+
+// Pure compare coverage: no Playwright, no URL — runs under `node --test` too.
+nodeTest('asset sha compare: FRESH/STALE/NO_EXPECTATION without browser or URL', () => {
+  const live = sha256(JS_BYTES);
+  assert.equal(compareServedAssetSha(live, live), 'FRESH');
+  assert.equal(compareServedAssetSha(live, sha256(CSS_BYTES)), 'STALE');
+  assert.equal(compareServedAssetSha(live, sha256(Buffer.from('older bytes'))), 'STALE');
+  assert.equal(compareServedAssetSha(live, null), 'NO_EXPECTATION');
+  assert.equal(compareServedAssetSha(live, undefined), 'NO_EXPECTATION');
+  assert.equal(compareServedAssetSha(live, ''), 'NO_EXPECTATION');
+});
+
+const failed = results.filter(r => r[0] === 'FAIL');
+for (const [v, name, detail] of results) console.log(`${v} ${name}${detail ? ' :: ' + detail : ''}`);
+console.log(`${results.length - failed.length}/${results.length} tests passed`);
+process.exitCode = failed.length ? 1 : 0;

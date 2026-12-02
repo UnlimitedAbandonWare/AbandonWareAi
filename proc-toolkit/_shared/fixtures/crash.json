@@ -1,0 +1,57 @@
+{
+  "case": "crash",
+  "processes": [
+    {
+      "pid": 100,
+      "ppid": 4,
+      "name": "good.exe",
+      "priority": 8,
+      "thread_count": 3,
+      "uid": "S-1-5-21-100",
+      "alive": true
+    },
+    {
+      "pid": null,
+      "ppid": 4,
+      "thread_count": 1,
+      "uid": "S-1-5-21-101"
+    }
+  ],
+  "connections": [
+    {
+      "proto": "tcp",
+      "local_addr": "127.0.0.1",
+      "local_port": 7000,
+      "remote_addr": "0.0.0.0",
+      "remote_port": 0,
+      "state": "Listen",
+      "pid": 100
+    },
+    {
+      "proto": "tcp",
+      "local_addr": "127.0.0.1",
+      "local_port": 7001,
+      "remote_addr": "0.0.0.0",
+      "remote_port": 0,
+      "state": "Listen",
+      "pid": null
+    }
+  ],
+  "raw_errors": [
+    {
+      "text": "Unhandled exception while reading process record with null pid",
+      "pid": null
+    }
+  ],
+  "tsv_extra_lines": [
+    "this line is not tsv and must not crash the parser"
+  ],
+  "hang_ms": 0,
+  "access_denied_pids": [],
+  "expected": {
+    "must_error_classes": [
+      "crash"
+    ],
+    "impl_must_exit_0": true
+  }
+}

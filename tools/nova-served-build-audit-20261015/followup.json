@@ -1,0 +1,184 @@
+{
+  "checkedAtUtc": "2026-10-15T02:26:52.6987130Z",
+  "hashMethod": "Get-FileHash SHA256",
+  "hashes": [
+    {
+      "path": "main/resources/static/assets/display/app.js",
+      "exists": true,
+      "sha256": "d342a8f1aa37d65b9e4e798f18562a969c160b340ba9cfad698f2d409ff8da70"
+    },
+    {
+      "path": "build/resources/main/static/assets/display/app.js",
+      "exists": true,
+      "sha256": "d342a8f1aa37d65b9e4e798f18562a969c160b340ba9cfad698f2d409ff8da70"
+    },
+    {
+      "path": "build/desktop/resources/main/static/assets/display/app.js",
+      "exists": true,
+      "sha256": "d00e71b99a727ba4c7878c818d945ab45c1e93f7601714fe0d82f4ed9739db7a"
+    },
+    {
+      "path": "main/resources/static/assets/display/meta/receiver.js",
+      "exists": true,
+      "sha256": "6998550410f3665df46a55a7d7b79d61ca5356589ede433a554e8f3f98b7df85"
+    },
+    {
+      "path": "build/resources/main/static/assets/display/meta/receiver.js",
+      "exists": true,
+      "sha256": "6998550410f3665df46a55a7d7b79d61ca5356589ede433a554e8f3f98b7df85"
+    },
+    {
+      "path": "build/desktop/resources/main/static/assets/display/meta/receiver.js",
+      "exists": true,
+      "sha256": "2abe2275e9be7b0c888b1b88fd6aa6d8d3c5b4b235aa6669dcacd779fb94e6d3"
+    },
+    {
+      "path": "main/resources/static/assets/display/display-focus-controls.js",
+      "exists": true,
+      "sha256": "6b6342857eb9a8303e1006f95b9c708844b21c81de040d4d58b81a4223db4337"
+    },
+    {
+      "path": "build/resources/main/static/assets/display/display-focus-controls.js",
+      "exists": true,
+      "sha256": "6b6342857eb9a8303e1006f95b9c708844b21c81de040d4d58b81a4223db4337"
+    },
+    {
+      "path": "build/desktop/resources/main/static/assets/display/display-focus-controls.js",
+      "exists": true,
+      "sha256": "6df8554b3eedfec7036a1f8f7389b73ab5be1221e36d83c612c7d75ce347a067"
+    },
+    {
+      "path": "main/resources/static/assets/display/display-focus-flow.js",
+      "exists": true,
+      "sha256": "c86375b09b55a917fc16f07c4197a9929fa83651683c34cfbb8114ede10acdc0"
+    },
+    {
+      "path": "build/resources/main/static/assets/display/display-focus-flow.js",
+      "exists": true,
+      "sha256": "2f1225251d2fef5f4f5649eed93e4b045fd3433b3990c738598c786ca8ac7e1f"
+    },
+    {
+      "path": "build/desktop/resources/main/static/assets/display/display-focus-flow.js",
+      "exists": true,
+      "sha256": "ab00477e45cebecd026d0937c666835880872f6cde991852ef4800b0b9c30224"
+    },
+    {
+      "path": "main/resources/static/assets/display/display-input-arbiter.js",
+      "exists": true,
+      "sha256": "a4f3aee991d0c28176df6af64ae4f55cd5d0656ebd97b4d040a72a58bfd39710"
+    },
+    {
+      "path": "build/resources/main/static/assets/display/display-input-arbiter.js",
+      "exists": true,
+      "sha256": "a4f3aee991d0c28176df6af64ae4f55cd5d0656ebd97b4d040a72a58bfd39710"
+    },
+    {
+      "path": "build/desktop/resources/main/static/assets/display/display-input-arbiter.js",
+      "exists": false,
+      "sha256": null
+    },
+    {
+      "path": "main/resources/static/assets/display/display-conversate.js",
+      "exists": true,
+      "sha256": "f6389a1553eda7957815be31dd1acdb48ce54f601c7bcaf7710671f5a855b9df"
+    },
+    {
+      "path": "build/resources/main/static/assets/display/display-conversate.js",
+      "exists": true,
+      "sha256": "f6389a1553eda7957815be31dd1acdb48ce54f601c7bcaf7710671f5a855b9df"
+    },
+    {
+      "path": "build/desktop/resources/main/static/assets/display/display-conversate.js",
+      "exists": true,
+      "sha256": "ea6ebbca92d877111c0b9bb15159bfa4041ecabb37f5de5d82d207a3b1bb0aea"
+    },
+    {
+      "path": "main/resources/static/assets/display/display-snapshot.js",
+      "exists": true,
+      "sha256": "448f75914028044d959f1a3ae75299505a1453f7e8553f2c442b0750e9a7c0d4"
+    },
+    {
+      "path": "build/resources/main/static/assets/display/display-snapshot.js",
+      "exists": true,
+      "sha256": "448f75914028044d959f1a3ae75299505a1453f7e8553f2c442b0750e9a7c0d4"
+    },
+    {
+      "path": "build/desktop/resources/main/static/assets/display/display-snapshot.js",
+      "exists": true,
+      "sha256": "07bf32da25b8f06ca8c0e724ea1ab4615f4f24b86445c3e698a07110dfc6365d"
+    },
+    {
+      "path": "main/resources/static/assets/display/display-lens.js",
+      "exists": true,
+      "sha256": "4d09d25dcef975374fa271391a20f2ad25f2ef38c76b07d55411893e6a007bb2"
+    },
+    {
+      "path": "build/resources/main/static/assets/display/display-lens.js",
+      "exists": true,
+      "sha256": "4d09d25dcef975374fa271391a20f2ad25f2ef38c76b07d55411893e6a007bb2"
+    },
+    {
+      "path": "build/desktop/resources/main/static/assets/display/display-lens.js",
+      "exists": false,
+      "sha256": null
+    },
+    {
+      "path": "main/resources/static/assets/display/index.html",
+      "exists": true,
+      "sha256": "7f5879d1088cb983aa70e3a29c3cf34bca5068bc265a4a32ec1217f76a5bcf4b"
+    },
+    {
+      "path": "build/resources/main/static/assets/display/index.html",
+      "exists": true,
+      "sha256": "7f5879d1088cb983aa70e3a29c3cf34bca5068bc265a4a32ec1217f76a5bcf4b"
+    },
+    {
+      "path": "build/desktop/resources/main/static/assets/display/index.html",
+      "exists": true,
+      "sha256": "147f800d77a131504a501ac90b8c78bf0e7a459c5f47d0160750d6ef43856e3a"
+    },
+    {
+      "path": "main/resources/static/assets/display/receiver.html",
+      "exists": true,
+      "sha256": "64c64dc2868f0eb5929a366ac28c995f0965f1aa9fcab58f60169753ebe097c1"
+    },
+    {
+      "path": "build/resources/main/static/assets/display/receiver.html",
+      "exists": true,
+      "sha256": "64c64dc2868f0eb5929a366ac28c995f0965f1aa9fcab58f60169753ebe097c1"
+    },
+    {
+      "path": "build/desktop/resources/main/static/assets/display/receiver.html",
+      "exists": true,
+      "sha256": "95f9be68288a920feb73a383cf19ee608fdd5c28f799925d91e21cc98ad488ba"
+    }
+  ],
+  "listeners": [
+    {
+      "pid": 12488,
+      "name": "java",
+      "startedAtUtc": "2026-10-13T17:37:39.5513109Z"
+    }
+  ],
+  "ownerManifestInventory": [
+    {
+      "path": "var\\rag-launcher\\20261013-215752-5d7d5a81\\spring-owned.json",
+      "sha256": "f229716284243554325def9886020c84cd1845aa853da706efc066f9f312aef2"
+    },
+    {
+      "path": "var\\rag-launcher\\20261014-023541-fe4caece\\spring-owned.json",
+      "sha256": "874f081b582b84b7df83e25df561d4471498538c007f6c11d86427d48465e01d"
+    }
+  ],
+  "ownerManifestScope": "var/rag-launcher/**/spring-owned.json",
+  "processClasspath": "UNKNOWN",
+  "serverOwnerRun": "UNKNOWN",
+  "verifierOwnerRun": "live-run/run.json ownerRun identifies recorder, not server",
+  "httpAdditionalCalls": 0,
+  "sourceChangedSinceCapture": [
+    "main/resources/static/assets/display/display-focus-flow.js"
+  ],
+  "guestState": "NOT_RUN",
+  "guestEnableOperations": 0,
+  "note": "comparison.json limits.guestEnabled=false is a declared no-enable operation constraint, not a measured runtime guest state"
+}

@@ -1,0 +1,19 @@
+# AWX vision fast-path -- direct lightweight-API call for glasses display.
+# Used by FastVisionService; variables per DEVIN directive 20261013.
+vision:
+  mode: fast            # fast = direct API path (default) | tool = legacy model/tool chain
+  fast:
+    maxEdge: 768        # client resize: longest side px (directive W1 var)
+    quality: 0.7        # client JPEG quality (directive W1 var)
+    targetBytes: 153600 # 150 KiB payload goal (directive W1 var)
+    primary: ${LLM_VISION_FAST_MODEL:gemini-3.5-flash-lite}
+    fallback: ${LLM_VISION_FAST_FALLBACK:gemini-3.8-flash}
+    timeout-ms: 4000
+    max-tokens: 512
+    base-url: https://generativelanguage.googleapis.com/v1beta/openai
+    credential-env: GEMINI_API_KEY
+    prompt: "첫 줄 = 15자 내외 핵심, 다음 2~3줄 = 무엇이 어디 있는지 설명, 글자 보이면 그대로. 렌즈 지시가 있으면 그 지시를 우선한다"
+
+# DEVIN 20261013 W5: master search switch; per-user override via NovaFocusSettings.webSearchEnabled
+search:
+  enabled: true

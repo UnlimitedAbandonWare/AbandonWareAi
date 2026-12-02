@@ -18,6 +18,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -25,6 +26,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.LongSupplier;
 
 
@@ -56,7 +58,11 @@ public class ChatRunRegistry {
     public enum Status { RUNNING, COMMITTING, CANCELLING, DONE, CANCELLED }
 
     /** Result of atomically starting a run or joining the current in-flight run. */
-    public record BeginResult(ChatRunExecutionContext context, boolean owner) { }
+    public record BeginResult(ChatRunExecutionContext context, boolean owner, boolean retryableConflict) {
+        public BeginResult(ChatRunExecutionContext context, boolean owner) {
+            this(context, owner, false);
+        }
+    }
 
     /** Fixed, redacted failure when a session deletion fence cannot complete safely. */
     public static final class SessionDeletionFenceException extends RuntimeException {
@@ -103,23 +109,62 @@ public class ChatRunRegistry {
             int terminalEventCount,
             long elapsedMs) { }
 
-    public record RunView(Status status, boolean current, RunOutcomeView outcome) {
+    public record PersistedAnswerReceipt(Long messageId, java.util.List<ChatStreamEvent.PlanStageSnapshot> planStages) {
+        public PersistedAnswerReceipt {
+            planStages = planStages == null ? java.util.List.of() : java.util.List.copyOf(planStages);
+        }
+    }
+
+    public record RunView(Status status, boolean current, RunOutcomeView outcome, PersistedAnswerReceipt answerReceipt) {
         public boolean terminal() {
             return status == Status.DONE || status == Status.CANCELLED;
         }
     }
+
+    private record DetachedGuard(long detachedAtEpochMs) { }
 
     /** Holder for per-session run state. */
     static final class Run {
         final Long sessionId;
         final String runId = UUID.randomUUID().toString();
         volatile long ownerLeaseDeadlineNanos = Long.MAX_VALUE;
+        volatile boolean ownerLeaseConfirmed = true;
         volatile boolean clusterFinalized;
+        volatile boolean workerStopped;
+        boolean durableDrainUnknown;
+        final CompletableFuture<Void> workerExited = new CompletableFuture<>();
+        final CompletableFuture<Void> effectsDrained = new CompletableFuture<>();
+        ChatRunOwnerDirectory.TerminationEvidence clusterTermination;
+        WorkerLifecycle workerLifecycle;
+        String verifiedOwnerHash;
+        String requestReceiptKeyHash;
+        com.example.lms.service.web.WebResultCache.Scope priorEvidenceScope;
+        com.example.lms.service.web.WebResultCache.Scope finalEvidenceScope;
+        Long priorEvidenceUserMessageId;
+        Long finalEvidenceUserMessageId;
+        List<dev.langchain4j.rag.content.Content> finalWebEvidence = List.of();
+        List<dev.langchain4j.rag.content.Content> priorWebEvidence = List.of();
+        long priorEvidenceExpiresAtMillis;
+        long finalEvidenceExpiresAtMillis;
         final Object gate = new Object();
+        final ReentrantLock terminalWriteLock = new ReentrantLock();
+        volatile boolean terminalWriteInProgress;
+        boolean cancellationCallbacksComplete;
+        List<ServerSentEvent<ChatStreamEvent>> cancellationTerminalEvidence = List.of();
         final Object commitLease = new Object();
+        final AtomicBoolean codexSearchClaimed = new AtomicBoolean();
+        final com.abandonware.ai.addons.budget.TimeBudget totalExecutionDeadline;
+        final Object routingState = new Object();
+        volatile com.example.lms.routing.RunRoutingSnapshot routingSnapshot;
+        volatile com.example.lms.api.SettingsPlanProjection.View routingPlan;
+        final Map<com.example.lms.routing.RoutingProfile.Role,com.example.lms.routing.RoutingInvocation> routingInvocations = new java.util.EnumMap<>(com.example.lms.routing.RoutingProfile.Role.class);
+        com.example.lms.ensemble.PreparedContextPacket contextPreparation;
+        Long persistedUserMessageId;
+        com.example.lms.service.understanding.UnderstandingCommitService.Intent understandingIntent;
         final Sinks.Many<ServerSentEvent<ChatStreamEvent>> sink;
         volatile Status status = Status.RUNNING;
         long lastProgressMillis;
+        boolean idleDiagnosticRecorded;
         Sinks.Many<ServerSentEvent<ChatStreamEvent>> producerSink;
         Disposable cancellationHandle;
         boolean terminalEvictionScheduled;
@@ -127,6 +172,8 @@ public class ChatRunRegistry {
         boolean transcriptCommitClaimed;
         boolean clientAcknowledged;
         int interactiveSubscribers;
+        DetachedGuard detachedGuard;
+        ScheduledFuture<?> detachedGuardTask;
         final long outcomeStartedNanos = System.nanoTime();
         String generationOutcome = "pending";
         boolean generationSucceeded;
@@ -134,6 +181,7 @@ public class ChatRunRegistry {
         boolean commitAccepted;
         boolean commitRejected;
         boolean persisted;
+        PersistedAnswerReceipt answerReceipt;
         int persistenceCount;
         boolean terminalEventClaimed;
         String finalEmitResult = "not_attempted";
@@ -148,6 +196,12 @@ public class ChatRunRegistry {
         final Map<String, java.util.function.LongConsumer> cancellationObservers = new java.util.LinkedHashMap<>();
 
         Run(Long sessionId, Sinks.Many<ServerSentEvent<ChatStreamEvent>> sink, long startedMillis) {
+            this(sessionId, sink, startedMillis, null);
+        }
+
+        Run(Long sessionId, Sinks.Many<ServerSentEvent<ChatStreamEvent>> sink, long startedMillis,
+                com.abandonware.ai.addons.budget.TimeBudget totalExecutionDeadline) {
+            this.totalExecutionDeadline = totalExecutionDeadline;
             this.sessionId = sessionId;
             this.sink = sink;
             this.lastProgressMillis = startedMillis;
@@ -165,36 +219,102 @@ public class ChatRunRegistry {
     private volatile ScheduledFuture<?> staleSweep;
     private volatile ScheduledFuture<?> ownerSweep;
     private ChatRunCluster cluster;
+    private ChatRunOwnerDirectory ownerDirectory;
+    private com.example.lms.routing.RoutingProfileResolver routingProfileResolver;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
-    public void setCluster(ChatRunCluster cluster) { this.cluster = cluster; }
+    public void setRoutingProfileResolver(com.example.lms.routing.RoutingProfileResolver resolver) {
+        this.routingProfileResolver = resolver;
+    }
+
+    private com.example.lms.routing.RunRoutingSnapshot captureRouting(Run run) {
+        synchronized (run.routingState) {
+            if (run.routingSnapshot == null) {
+                try {
+                    run.routingSnapshot = routingProfileResolver == null
+                            ? com.example.lms.routing.RunRoutingSnapshot.disabled() : routingProfileResolver.capture();
+                } catch (com.example.lms.routing.RoutingProfileResolver.Unavailable unavailable) {
+                    run.routingSnapshot = com.example.lms.routing.RunRoutingSnapshot.unavailable();
+                }
+            }
+            return run.routingSnapshot;
+        }
+    }
+
+    com.example.lms.routing.RunRoutingSnapshot routingSnapshot(ChatRunExecutionContext context) {
+        Run run = exactRun(context);
+        if (run == null) throw new com.example.lms.routing.RoutingProfileResolver.Unavailable();
+        return captureRouting(run);
+    }
+
+    Optional<com.example.lms.routing.RoutingInvocation> routingInvocation(ChatRunExecutionContext context,com.example.lms.routing.RoutingProfile.Role role) {
+        Run run=exactRun(context);
+        if(run==null)throw new com.example.lms.routing.RoutingProfileResolver.Unavailable();
+        synchronized(run.routingState){
+            return captureRouting(run).binding(role).map(binding->run.routingInvocations.computeIfAbsent(role,
+                    ignored->new com.example.lms.routing.RoutingInvocation(binding)));
+        }
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setCluster(ChatRunCluster cluster) {
+        this.cluster = cluster;
+        this.ownerDirectory = cluster == null ? null : cluster.directory();
+    }
 
     /** Local monotonic deadline is conservative relative to the DB lease. */
     private boolean leaseValid(Run run) {
-        return cluster == null || System.nanoTime() < run.ownerLeaseDeadlineNanos;
+        return !run.workerStopped && (ownerDirectory == null
+                || (run.ownerLeaseConfirmed && System.nanoTime() < run.ownerLeaseDeadlineNanos));
     }
 
     void renewOwnerLeases() {
-        if (cluster == null) return;
+        if (ownerDirectory == null) return;
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(ChatRunOwnerDirectory.LEASE_MILLIS);
-        var active = runsByToken.values().stream().filter(r -> isInFlight(r.status)).toList();
+        var active = runsByToken.values().stream()
+                .filter(r -> isInFlight(r.status) || r.terminalWriteInProgress
+                        || (r.clusterTermination != null && !r.workerStopped)).toList();
         java.util.Set<String> renewed;
         try {
-            renewed = cluster.directory().renew(active.stream().map(r -> r.runId).collect(java.util.stream.Collectors.toSet()));
-        } catch (RuntimeException unavailable) { renewed = java.util.Set.of(); }
+            renewed = ownerDirectory.renew(active.stream().map(r -> r.runId).collect(java.util.stream.Collectors.toSet()));
+        } catch (RuntimeException unavailable) {
+            active.forEach(run -> run.ownerLeaseConfirmed = false);
+            log.warn("[AWX][chat-run] owner renewal unavailable; ownership=unknown action=retain_run_and_fence_authority");
+            return;
+        }
         for (Run run : active) {
-            if (renewed.contains(run.runId)) run.ownerLeaseDeadlineNanos = deadline;
-            else cancelRun(run, () -> { }, false, true);
+            if (renewed.contains(run.runId)) {
+                run.ownerLeaseDeadlineNanos = deadline;
+                run.ownerLeaseConfirmed = true;
+            } else {
+                run.ownerLeaseConfirmed = false;
+                // Missing renewal or elapsed lease is not proof that the worker died.
+                // Retain the run; leaseValid still fences new calls and durable effects.
+                try {
+                    if (ownerDirectory.currentToken(run.sessionId)
+                            .filter(token -> !token.equals(run.runId)).isPresent()) {
+                        cancelRun(run, () -> { }, false, true);
+                    }
+                } catch (RuntimeException unavailable) {
+                    log.warn("[AWX][chat-run] owner lookup unavailable; ownership=unknown action=retain_run_and_fence_authority");
+                }
+            }
         }
         for (Run run : runsByToken.values()) {
-            if (isTerminal(run.status) && !run.clusterFinalized) finishClusterOwner(run);
+            if (isTerminal(run.status) && !run.clusterFinalized) scheduleTerminalEvictionOnce(run);
         }
-        try { cluster.directory().prune(); } catch (RuntimeException unavailable) { /* Retry on next bounded sweep. */ }
+        try { ownerDirectory.prune(); } catch (RuntimeException unavailable) { /* Retry on next bounded sweep. */ System.getLogger(ChatRunRegistry.class.getName()).log(System.Logger.Level.DEBUG,"owner directory prune failed; retried on next bounded sweep",unavailable);}
     }
 
     private void finishClusterOwner(Run run) {
-        if (cluster == null || run.clusterFinalized) return;
-        try { run.clusterFinalized = cluster.directory().finish(run.sessionId, run.runId, ttlSeconds); }
+        if (ownerDirectory == null || run.clusterFinalized || run.clusterTermination == null
+                || !run.workerExited.isDone() || !run.effectsDrained.isDone()) return;
+        try {
+            boolean finalized = ownerDirectory.finish(run.sessionId, run.runId, ttlSeconds)
+                    || ownerDirectory.recoverAfterTermination(run.clusterTermination, ttlSeconds);
+            // Concurrent sweeps must never overwrite a successful finalization with false.
+            if (finalized) run.clusterFinalized = true;
+        }
         catch (RuntimeException unavailable) {
             log.warn("[AWX][chat-run] owner release unavailable; no automatic takeover");
         }
@@ -208,13 +328,20 @@ public class ChatRunRegistry {
     @Value("${chat.resume.ttl-seconds:300}")
     int ttlSeconds;
 
-    /** Maximum idle time for a nonterminal exact run before timeout terminalization. */
+    /** Compatibility key: diagnostic idle age, never a nonterminal run deadline. */
     @Value("${chat.resume.inflight-idle-timeout-seconds:1800}")
     int inflightIdleTimeoutSeconds = DEFAULT_INFLIGHT_IDLE_TIMEOUT_SECONDS;
 
     /** Maximum wait for an already-running exact cancellation before delete retries. */
     @Value("${chat.resume.deletion-cancel-wait-millis:5000}")
     long deletionCancelWaitMillis = DEFAULT_DELETION_CANCEL_WAIT_MILLIS;
+
+    /** Opt-in total from run admission, not an ingress or per-call timeout. Zero preserves long answers. */
+    @Value("${chat.run.total-timeout-millis:0}")
+    long acceptedRunTotalTimeoutMillis;
+
+    @Value("${chat.resume.detached-guard-millis:10000}")
+    long detachedGuardMillis = 10_000L;
 
     public ChatRunRegistry() {
         this(Executors.newSingleThreadScheduledExecutor(r -> {
@@ -229,9 +356,16 @@ public class ChatRunRegistry {
     }
 
     ChatRunRegistry(ScheduledExecutorService evictor, LongSupplier clock, boolean ownsEvictor) {
+        this(evictor, clock, ownsEvictor, null);
+    }
+
+    /** Isolated-store constructor; production still receives its directory through setCluster. */
+    ChatRunRegistry(ScheduledExecutorService evictor, LongSupplier clock, boolean ownsEvictor,
+                    ChatRunOwnerDirectory ownerDirectory) {
         this.evictor = Objects.requireNonNull(evictor, "evictor");
         this.clock = Objects.requireNonNull(clock, "clock");
         this.ownsEvictor = ownsEvictor;
+        this.ownerDirectory = ownerDirectory;
     }
 
     @PostConstruct
@@ -239,7 +373,7 @@ public class ChatRunRegistry {
         if (!staleSweepStarted.compareAndSet(false, true)) {
             return;
         }
-        if (cluster != null) ownerSweep = evictor.scheduleWithFixedDelay(this::renewOwnerLeases, 2, 2, TimeUnit.SECONDS);
+        if (ownerDirectory != null) ownerSweep = evictor.scheduleWithFixedDelay(this::renewOwnerLeases, 2, 2, TimeUnit.SECONDS);
         long intervalSeconds = staleSweepIntervalSeconds();
         staleSweep = evictor.scheduleWithFixedDelay(
                 this::runStaleSweepSafely,
@@ -295,61 +429,17 @@ public class ChatRunRegistry {
     }
 
     private void timeoutIfStale(Run expectedRun, long nowMillis, long idleTimeoutMillis) {
-        if (expectedRun == null) {
-            return;
-        }
-        AtomicReference<Disposable> cancellationHandle = new AtomicReference<>();
-        AtomicBoolean terminalized = new AtomicBoolean();
+        if (expectedRun == null) return;
         synchronized (expectedRun.gate) {
             if (runs.get(expectedRun.sessionId) != expectedRun
                     || runsByToken.get(expectedRun.runId) != expectedRun
                     || isTerminal(expectedRun.status)
-                    || idleAgeMillis(nowMillis, expectedRun.lastProgressMillis) < idleTimeoutMillis) {
-                return;
-            }
-
-            expectedRun.status = Status.CANCELLED;
-            expectedRun.clientAcknowledgement.countDown();
-            cancellationHandle.set(expectedRun.cancellationHandle);
-            expectedRun.cancellationHandle = null;
-
-            Sinks.Many<ServerSentEvent<ChatStreamEvent>> producerSink = expectedRun.producerSink;
-            expectedRun.producerSink = null;
-            expectedRun.generationOutcome = "timed_out";
-            expectedRun.finalDeliveryFailureReason = "stale_timeout";
-            expectedRun.terminalReason = "stale_timeout";
-
-            if (!expectedRun.terminalEventClaimed) {
-                expectedRun.terminalEventClaimed = true;
-                ChatStreamEvent.StatusSignal timeoutSignal = ChatStreamEvent.StatusSignal.of(
-                        "stream", "stale_timeout", "stream timed out", null, null, true);
-                ChatStreamEvent timeoutPayload = ChatStreamEvent.status(timeoutSignal);
-                ServerSentEvent<ChatStreamEvent> timeoutEvent =
-                        ServerSentEvent.<ChatStreamEvent>builder(timeoutPayload)
-                                .event(timeoutPayload.type())
-                                .build();
-                if (expectedRun.sink.tryEmitNext(timeoutEvent).isSuccess()) {
-                    expectedRun.terminalEventCount = 1;
-                }
-            } else {
-                expectedRun.duplicateSuppressed++;
-            }
-
-            if (producerSink != null) {
-                producerSink.tryEmitComplete();
-            }
-            expectedRun.sink.tryEmitComplete();
-            terminalized.set(true);
+                    || expectedRun.idleDiagnosticRecorded
+                    || idleAgeMillis(nowMillis, expectedRun.lastProgressMillis) < idleTimeoutMillis) return;
+            expectedRun.idleDiagnosticRecorded = true;
+            log.info("[AWX] timeoutSource=ChatRunRegistry.idleDiagnostic phase=run_liveness runHash={} action=retain_run workerExit=not_observed",
+                    SafeRedactor.hashValue(expectedRun.runId));
         }
-
-        if (!terminalized.get()) {
-            return;
-        }
-        Disposable detachedHandle = cancellationHandle.get();
-        if (detachedHandle != null) {
-            disposeSafely(detachedHandle, "stale-timeout");
-        }
-        scheduleTerminalEvictionOnce(expectedRun);
     }
 
     /**
@@ -361,20 +451,281 @@ public class ChatRunRegistry {
             throw new IllegalArgumentException("sessionId is required");
         }
         AtomicBoolean owner = new AtomicBoolean(false);
+        AtomicBoolean retryableConflict = new AtomicBoolean(false);
         Run run = runs.compute(sessionId, (id, existing) -> {
             if (existing == null || (isTerminal(existing.status) && !existing.deletionFence)) {
-                Run created = new Run(id, Sinks.many().replay().limit(replayCapacity), clock.getAsLong());
-                if (cluster != null) {
+                Run created = new Run(id, Sinks.many().replay().limit(replayCapacity), clock.getAsLong(), newAcceptedRunBudget());
+                created.workerLifecycle = new WorkerLifecycle(created);
+                if (existing != null) {
+                    synchronized (existing.gate) {
+                        if (existing.status == Status.DONE && !existing.deletionFence
+                                && existing.generationSucceeded && existing.persisted
+                                && existing.finalDeliveryAccepted && "delivered".equals(existing.terminalReason)
+                                && "ok".equals(existing.finalEmitResult) && existing.terminalEventCount == 1
+                                && !existing.finalWebEvidence.isEmpty()
+                                && clock.getAsLong() < existing.finalEvidenceExpiresAtMillis) {
+                            created.priorWebEvidence = existing.finalWebEvidence;
+                            created.priorEvidenceScope = existing.finalEvidenceScope;
+                            created.priorEvidenceUserMessageId = existing.finalEvidenceUserMessageId;
+                            created.priorEvidenceExpiresAtMillis = existing.finalEvidenceExpiresAtMillis;
+                        }
+                    }
+                }
+                if (ownerDirectory != null) {
                     created.ownerLeaseDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(ChatRunOwnerDirectory.LEASE_MILLIS);
-                    cluster.directory().claim(id, created.runId);
+                    ownerDirectory.claim(id, created.runId);
+                    created.clusterTermination = ownerDirectory.trackTermination(id, created.runId,
+                            created.workerExited, created.effectsDrained).orElseThrow(ChatRunOwnerDirectory::unavailable);
                 }
                 owner.set(true);
                 runsByToken.put(created.runId, created);
                 return created;
             }
+            retryableConflict.set(!existing.deletionFence);
             return existing;
         });
-        return new BeginResult(contextFor(run, owner.get()), owner.get());
+        captureRouting(run); // Outside the commit/cancellation gate and map mutation.
+        return new BeginResult(contextFor(run, owner.get()), owner.get(), retryableConflict.get());
+    }
+
+    /** Opaque exact-run handle. Controller owners must wire the actual worker boundary before integration. */
+    public WorkerLifecycle workerLifecycle(ChatRunExecutionContext ownerContext) {
+        Run run = exactRun(ownerContext);
+        if (!isOwner(run, ownerContext) || run.workerLifecycle == null)
+            throw new IllegalArgumentException("run_worker_owner_required");
+        return run.workerLifecycle;
+    }
+
+    public final class WorkerLifecycle {
+        private final Run run;
+        private int state; // 0 NEW, 1 ENTERED, 2 EXITED, 3 NEVER_STARTED
+        private Thread workerThread;
+        private WorkerLifecycle(Run run) { this.run = run; }
+
+        /** Called by the actual worker immediately before this run's body. False forbids body entry. */
+        public boolean enter() {
+            synchronized (run.gate) {
+                if (state != 0) return false;
+                state = 1;
+                workerThread = Thread.currentThread();
+                return true;
+            }
+        }
+
+        /** Called only in the entered worker's outermost finally, after actual run-owned work returns. */
+        public boolean exited() {
+            synchronized (run.gate) {
+                if (workerThread != Thread.currentThread() || (state != 1 && state != 2)) return false;
+                state = 2;
+                run.workerStopped = true;
+            }
+            run.workerExited.complete(null);
+            completeWorkerDrain(run);
+            return true;
+        }
+
+        /** Atomic zero-work proof. A racing/late worker must honor enter()==false and skip the body. */
+        public boolean cancelBeforeStart() {
+            synchronized (run.gate) {
+                if (state != 0 && state != 3) return false;
+                state = 3;
+                run.workerStopped = true;
+            }
+            run.workerExited.complete(null);
+            completeWorkerDrain(run);
+            return true;
+        }
+    }
+
+    private void completeWorkerDrain(Run run) {
+        if (!run.workerStopped) return;
+        // markDone does not create a worker receipt. Here the independent body/zero-work receipt already exists.
+        boolean finalizePending;
+        synchronized (run.gate) {
+            finalizePending = isInFlight(run.status) && !run.terminalWriteInProgress;
+        }
+        if (finalizePending) {
+            markDone(contextFor(run, true));
+        }
+        synchronized (run.gate) {
+            if (run.terminalWriteInProgress || run.durableDrainUnknown || !isTerminal(run.status)) return;
+            // workerStopped fences new admissions; an already-admitted synchronous action has returned.
+            run.effectsDrained.complete(null);
+        }
+        scheduleTerminalEvictionOnce(run);
+    }
+
+    private static boolean validOwnerHash(String hash) {
+        return hash != null && hash.matches("[a-f0-9]{64}");
+    }
+
+    /** Bind only the execution owner; this receipt never identifies another run by session alone. */
+    public boolean bindRequestReceipt(ChatRunExecutionContext context, String ownerHash, String keyHash) {
+        Run run = exactRun(context);
+        if (!isOwner(run, context) || !validOwnerHash(ownerHash) || !validOwnerHash(keyHash)) return false;
+        synchronized (run.gate) {
+            if (runs.get(run.sessionId) != run || !isInFlight(run.status) || run.deletionFence || !leaseValid(run)
+                    || (run.verifiedOwnerHash != null && !ownerHash.equals(run.verifiedOwnerHash))) return false;
+            if (run.requestReceiptKeyHash != null) return keyHash.equals(run.requestReceiptKeyHash);
+            run.verifiedOwnerHash = ownerHash;
+            run.requestReceiptKeyHash = keyHash;
+            return true;
+        }
+    }
+
+    /** A miss (including eviction/restart/another node) is unknown, never a terminal receipt. */
+    public Optional<String> tokenForRequestReceipt(Long sessionId, String ownerHash, String keyHash) {
+        if (sessionId == null || !validOwnerHash(ownerHash) || !validOwnerHash(keyHash)) return Optional.empty();
+        String found = null;
+        for (Run run : runsByToken.values()) {
+            synchronized (run.gate) {
+                if (!sessionId.equals(run.sessionId) || !ownerHash.equals(run.verifiedOwnerHash)
+                        || !keyHash.equals(run.requestReceiptKeyHash)) continue;
+                if (found != null) return Optional.empty(); // Ambiguous receipts fail closed.
+                found = run.runId;
+            }
+        }
+        return Optional.ofNullable(found);
+    }
+
+    /** Private process-local carry; only the new exact execution owner can read it. */
+    public List<dev.langchain4j.rag.content.Content> priorWebEvidence(ChatRunExecutionContext context, String ownerHash) {
+        return priorWebEvidenceSnapshot(context, ownerHash).documents();
+    }
+
+    public record PriorWebEvidence(List<dev.langchain4j.rag.content.Content> documents, Long originUserMessageId) {
+        public static final PriorWebEvidence EMPTY = new PriorWebEvidence(List.of(), null);
+    }
+
+    PriorWebEvidence priorWebEvidenceSnapshot(ChatRunExecutionContext context, String ownerHash) {
+        return context == null || !validOwnerHash(ownerHash) ? PriorWebEvidence.EMPTY
+                : priorWebEvidenceSnapshot(context,
+                        com.example.lms.service.web.WebResultCache.Scope.publicWeb(ownerHash, context.sessionId()), false);
+    }
+
+    public PriorWebEvidence priorWebEvidenceSnapshot(ChatRunExecutionContext context,
+            com.example.lms.service.web.WebResultCache.Scope scope, boolean requireFresh) {
+        if (requireFresh || scope == null || context == null || !context.belongsToSession(scope.sessionId())) {
+            return PriorWebEvidence.EMPTY;
+        }
+        String ownerHash = scope.ownerHash();
+        Run run = exactRun(context);
+        if (!isOwner(run, context)) return PriorWebEvidence.EMPTY;
+        synchronized (run.gate) {
+            if (runs.get(run.sessionId) != run || !isInFlight(run.status) || run.deletionFence || !leaseValid(run)
+                    || !validOwnerHash(ownerHash)) return PriorWebEvidence.EMPTY;
+            if (run.verifiedOwnerHash == null) run.verifiedOwnerHash = ownerHash;
+            return ownerHash.equals(run.verifiedOwnerHash) && scope.equals(run.priorEvidenceScope)
+                    && clock.getAsLong() < run.priorEvidenceExpiresAtMillis
+                    ? new PriorWebEvidence(run.priorWebEvidence, run.priorEvidenceUserMessageId) : PriorWebEvidence.EMPTY;
+        }
+    }
+
+    /** Stage final citable passages; they cannot be reused before normal final delivery. */
+    public boolean stageWebEvidence(ChatRunExecutionContext context, String ownerHash,
+            List<dev.langchain4j.rag.content.Content> documents, boolean reusedPriorEvidence) {
+        return stageWebEvidence(context, ownerHash, documents, reusedPriorEvidence, false);
+    }
+
+    public boolean stageWebEvidence(ChatRunExecutionContext context, String ownerHash,
+            List<dev.langchain4j.rag.content.Content> documents, boolean reusedPriorEvidence,
+            boolean newlyVerifiedNormativeEvidence) {
+        return context != null && validOwnerHash(ownerHash) && stageWebEvidence(context,
+                com.example.lms.service.web.WebResultCache.Scope.publicWeb(ownerHash, context.sessionId()),
+                documents, reusedPriorEvidence, newlyVerifiedNormativeEvidence);
+    }
+
+    public boolean stageWebEvidence(ChatRunExecutionContext context,
+            com.example.lms.service.web.WebResultCache.Scope scope,
+            List<dev.langchain4j.rag.content.Content> documents, boolean reusedPriorEvidence,
+            boolean newlyVerifiedNormativeEvidence) {
+        if (scope == null || context == null || !context.belongsToSession(scope.sessionId())) return false;
+        String ownerHash = scope.ownerHash();
+        Run run = exactRun(context);
+        if (!isOwner(run, context)) return false;
+        var bounded = new java.util.ArrayList<dev.langchain4j.rag.content.Content>();
+        int chars = 0;
+        for (var doc : documents == null ? List.<dev.langchain4j.rag.content.Content>of() : documents) {
+            if (doc == null || doc.textSegment() == null || bounded.size() == 8) continue;
+            var original = doc.textSegment().metadata().toMap();
+            String body = doc.textSegment().text();
+            String url = doc.textSegment().metadata().getString("url");
+            if (body == null || body.isBlank() || body.length() > 8000 || chars + body.length() > 48000
+                    || com.example.lms.service.rag.RagEvidenceAttributionService.sanitizePublicUrl(url) == null
+                    || !matchesEvidenceScope(original, scope)) continue;
+            var metadata = new java.util.LinkedHashMap<>(Map.of("url", url, "kind", "WEB"));
+            if (!scope.equals(com.example.lms.service.web.WebResultCache.Scope.publicWeb(ownerHash, scope.sessionId()))) {
+                metadata.put("graphScope", scope.graphScope());
+                metadata.put("docVersion", scope.docVersion());
+            }
+            for (String key : List.of("title", "provider", "source")) {
+                Object raw = doc.textSegment().metadata().toMap().get(key);
+                if (raw instanceof String value && !value.isBlank() && value.length() <= 1_000) metadata.put(key, value);
+            }
+            for (String key : List.of("verifiedNormative", "verifiedOfficial")) {
+                if ("true".equals(doc.textSegment().metadata().getString(key))) metadata.put(key, "true");
+            }
+            bounded.add(dev.langchain4j.rag.content.Content.from(dev.langchain4j.data.segment.TextSegment.from(body,
+                    dev.langchain4j.data.document.Metadata.from(metadata))));
+            chars += body.length();
+        }
+        synchronized (run.gate) {
+            if (runs.get(run.sessionId) != run || !isInFlight(run.status) || run.deletionFence || !leaseValid(run)
+                    || !validOwnerHash(ownerHash) || !ownerHash.equals(run.verifiedOwnerHash)) return false;
+            boolean priorValid = scope.equals(run.priorEvidenceScope)
+                    && clock.getAsLong() < run.priorEvidenceExpiresAtMillis;
+            boolean newlyVerifiedSingleton = newlyVerifiedNormativeEvidence && !reusedPriorEvidence
+                    && run.persistedUserMessageId != null && bounded.size() == 1
+                    && "true".equals(bounded.get(0).textSegment().metadata().getString("verifiedNormative"));
+            java.util.function.Predicate<dev.langchain4j.rag.content.Content> wasPrior =
+                    candidate -> run.priorWebEvidence.stream()
+                            .anyMatch(prior -> prior.textSegment().equals(candidate.textSegment()));
+            if (reusedPriorEvidence) {
+                if (!priorValid) bounded.clear();
+                else bounded.removeIf(wasPrior.negate());
+            } else if (!priorValid && !newlyVerifiedSingleton) {
+                bounded.removeIf(wasPrior);
+            }
+            run.finalWebEvidence = List.copyOf(bounded);
+            run.finalEvidenceScope = bounded.isEmpty() ? null : scope;
+            boolean retainsPrior = priorValid && bounded.stream().anyMatch(wasPrior);
+            run.finalEvidenceUserMessageId = null;
+            boolean priorOfficialPair = reusedPriorEvidence && isVerifiedOfficialPair(run.priorWebEvidence);
+            if (bounded.size() == 1 && !priorOfficialPair) {
+                run.finalEvidenceUserMessageId = retainsPrior && !newlyVerifiedSingleton
+                        ? run.priorEvidenceUserMessageId : run.persistedUserMessageId;
+            } else if (isVerifiedOfficialPair(bounded)) {
+                if (priorOfficialPair && priorValid) {
+                    run.finalEvidenceUserMessageId = run.priorEvidenceUserMessageId;
+                } else if (!reusedPriorEvidence && !retainsPrior) {
+                    run.finalEvidenceUserMessageId = run.persistedUserMessageId;
+                }
+            }
+            // A mixed set inherits the older deadline so a new search never renews an old passage.
+            run.finalEvidenceExpiresAtMillis = retainsPrior ? run.priorEvidenceExpiresAtMillis : 0;
+            return true;
+        }
+    }
+
+    private static boolean matchesEvidenceScope(Map<String, Object> metadata,
+            com.example.lms.service.web.WebResultCache.Scope scope) {
+        return !"attachment".equals(metadata.get("source"))
+                && !com.example.lms.service.rag.RagEvidenceAttributionService.isGraphEvidence(metadata)
+                && matchesDeclaredPartition(metadata.get("ownerHash"), scope.ownerHash())
+                && matchesDeclaredPartition(metadata.get("sessionId"), Long.toString(scope.sessionId()))
+                && matchesDeclaredPartition(metadata.get("graphScope"), scope.graphScope())
+                && matchesDeclaredPartition(metadata.get("docVersion"), scope.docVersion());
+    }
+
+    private static boolean matchesDeclaredPartition(Object declared, String verified) {
+        return declared == null || verified.equals(String.valueOf(declared));
+    }
+
+    private static boolean isVerifiedOfficialPair(List<dev.langchain4j.rag.content.Content> documents) {
+        return documents.size() == 2 && documents.stream().allMatch(document ->
+                "true".equals(document.textSegment().metadata().getString("verifiedOfficial")))
+                && documents.stream().map(com.example.lms.service.rag.RagEvidenceAttributionService::publicWebLocatorKey)
+                        .filter(Objects::nonNull).distinct().count() == 2;
     }
 
     /** Attach to one current in-flight run using one map snapshot. */
@@ -429,7 +780,10 @@ public class ChatRunRegistry {
                 if (next == null || next == attached) return;
                 previous = attached;
                 attached = next;
-                synchronized (next.gate) { next.interactiveSubscribers++; }
+                synchronized (next.gate) {
+                    next.interactiveSubscribers++;
+                    clearDetachedGuard(next);
+                }
                 releaseImmediately = closed;
                 cancel = disconnected;
             }
@@ -450,10 +804,38 @@ public class ChatRunRegistry {
             if (run != null) release(run, cancel);
         }
 
-        private void release(Run run, boolean cancel) {
-            synchronized (run.gate) { run.interactiveSubscribers--; }
-            // The zero-consumer condition is rechecked in the same lock as the state transition.
-            if (cancel) cancelRun(run, () -> { }, false, false, List.of(), true);
+        private void release(Run run, boolean disconnected) {
+            synchronized (run.gate) {
+                run.interactiveSubscribers--;
+                if (disconnected && run.interactiveSubscribers == 0 && run.status == Status.RUNNING
+                        && !run.clientAcknowledged && !"ok".equals(run.finalEmitResult)) {
+                    armDetachedGuard(run);
+                }
+            }
+        }
+    }
+
+    // Call with run.gate held. The same guard identity must still be present at expiry.
+    private void armDetachedGuard(Run run) {
+        DetachedGuard guard = new DetachedGuard(clock.getAsLong());
+        run.detachedGuard = guard;
+        try {
+            run.detachedGuardTask = evictor.schedule(() -> {
+                cancelRun(run, () -> log.info("[LLM_SSE_DETACHED_GUARD] runHash={} detachedAtEpochMs={}",
+                                SafeRedactor.hashValue(run.runId), guard.detachedAtEpochMs()),
+                        true, false, List.of(), guard);
+            }, Math.max(1L, detachedGuardMillis), TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.RejectedExecutionException shuttingDown) {
+            clearDetachedGuard(run);
+            log.debug("[LLM_SSE_DETACHED_GUARD] scheduler unavailable");
+        }
+    }
+
+    private static void clearDetachedGuard(Run run) {
+        run.detachedGuard = null;
+        if (run.detachedGuardTask != null) {
+            run.detachedGuardTask.cancel(false);
+            run.detachedGuardTask = null;
         }
     }
 
@@ -479,6 +861,8 @@ public class ChatRunRegistry {
             }
             boolean emitted = run.sink.tryEmitNext(event).isSuccess();
             if (emitted) {
+                if(event.data()!=null && event.data().pipelineSnapshot()!=null)
+                    run.routingPlan=com.example.lms.api.SettingsPlanProjection.fromPipeline(event.data().pipelineSnapshot());
                 touchProgress(run);
             }
             return emitted;
@@ -510,6 +894,8 @@ public class ChatRunRegistry {
         if (sessionId == null) {
             throw new IllegalArgumentException("sessionId is required");
         }
+        long deadlineNanos = System.nanoTime()
+                + TimeUnit.MILLISECONDS.toNanos(boundedDeletionCancelWaitMillis());
         if (cluster != null) cluster.fenceDeletion(sessionId);
         AtomicReference<Run> selected = new AtomicReference<>();
         runs.compute(sessionId, (id, existing) -> {
@@ -529,9 +915,7 @@ public class ChatRunRegistry {
         });
 
         Run run = selected.get();
-        if (cancelRun(run, () -> { }, false, true)) {
-            return;
-        }
+        cancelRun(run, () -> { }, false, true);
 
         boolean cancellationInProgress;
         synchronized (run.gate) {
@@ -542,9 +926,8 @@ public class ChatRunRegistry {
         }
         if (cancellationInProgress) {
             try {
-                boolean completed = run.cancellationComplete.await(
-                        boundedDeletionCancelWaitMillis(),
-                        TimeUnit.MILLISECONDS);
+                long remaining = Math.max(0L, deadlineNanos - System.nanoTime());
+                boolean completed = run.cancellationComplete.await(remaining, TimeUnit.NANOSECONDS);
                 if (!completed) {
                     throw SessionDeletionFenceException.waitTimedOut();
                 }
@@ -659,10 +1042,14 @@ public class ChatRunRegistry {
             return false;
         }
         synchronized (run.gate) {
-            if (!isInFlight(run.status)) {
+            if (!isInFlight(run.status) || run.terminalWriteInProgress) {
                 return false;
             }
+            if (!run.finalWebEvidence.isEmpty() && run.finalEvidenceExpiresAtMillis == 0) {
+                run.finalEvidenceExpiresAtMillis = clock.getAsLong() + Math.max(0L, ttlSeconds) * 1000L;
+            }
             run.status = Status.DONE;
+            clearDetachedGuard(run);
             run.clientAcknowledgement.countDown();
             run.sink.tryEmitComplete();
             run.cancellationHandle = null;
@@ -721,7 +1108,7 @@ public class ChatRunRegistry {
         }
     }
 
-    boolean markPersisted(ChatRunExecutionContext context) {
+    boolean markPersisted(ChatRunExecutionContext context, PersistedAnswerReceipt answerReceipt) {
         Run run = exactRun(context);
         if (!isOwner(run, context)) return false;
         synchronized (run.gate) {
@@ -733,6 +1120,7 @@ public class ChatRunRegistry {
                 return false;
             }
             run.persisted = true;
+            run.answerReceipt = answerReceipt;
             run.persistenceCount = 1;
             touchProgress(run);
             return true;
@@ -797,8 +1185,8 @@ public class ChatRunRegistry {
 
     /**
      * Linearize one already-admitted durable terminal side effect with session
-     * deletion. The action either completes before deletion obtains the run gate,
-     * or it is not invoked.
+     * deletion. Writes are serialized independently of the control gate; deletion
+     * fences new writes and waits for an admitted write to drain before finishing.
      */
     boolean runTerminalSideEffect(ChatRunExecutionContext context, Runnable action) {
         Run run = exactRun(context);
@@ -806,18 +1194,58 @@ public class ChatRunRegistry {
             return false;
         }
         synchronized (run.gate) {
-            if (run.status != Status.COMMITTING || !leaseValid(run)) {
+            if (run.status != Status.COMMITTING || run.deletionFence || !leaseValid(run)) {
                 return false;
             }
-            action.run();
-            touchProgress(run);
-            return true;
+        }
+        run.terminalWriteLock.lock();
+        try {
+            synchronized (run.gate) {
+                if (exactRun(context) != run || runs.get(run.sessionId) != run
+                        || run.status != Status.COMMITTING || run.deletionFence
+                        || !leaseValid(run) || run.terminalWriteInProgress) return false;
+                run.terminalWriteInProgress = true;
+            }
+            try {
+                action.run();
+                return true;
+            } catch (RuntimeException | Error failure) {
+                // A failed synchronous write can have an unknown durable outcome; return is not settlement proof.
+                synchronized (run.gate) { run.durableDrainUnknown = true; }
+                throw failure;
+            } finally {
+                synchronized (run.gate) {
+                    run.terminalWriteInProgress = false;
+                    touchProgress(run);
+                }
+            }
+        } finally {
+            run.terminalWriteLock.unlock();
+            finishCancellation(run);
+            completeWorkerDrain(run);
         }
     }
 
     boolean isCancellationRequested(ChatRunExecutionContext context) {
         Run run = exactRun(context);
-        return run == null || !isInFlight(run.status) || !leaseValid(run);
+        return run == null || !isInFlight(run.status);
+    }
+
+    java.util.Optional<com.example.lms.ensemble.PreparedContextPacket> cachedContextPreparation(
+            ChatRunExecutionContext context,String identity){
+        Run run=exactRun(context);
+        if(run==null)return java.util.Optional.empty();
+        synchronized(run.gate){
+            if(!isOwner(run,context)||!isInFlight(run.status)||!leaseValid(run)||run.deletionFence)return java.util.Optional.empty();
+            return java.util.Optional.ofNullable(run.contextPreparation).filter(p->p.identity().equals(identity));
+        }
+    }
+    void rememberContextPreparation(ChatRunExecutionContext context,com.example.lms.ensemble.PreparedContextPacket packet){
+        Run run=exactRun(context);if(run==null||packet==null)return;
+        synchronized(run.gate){
+            if(isOwner(run,context)&&isInFlight(run.status)&&leaseValid(run)&&!run.deletionFence)
+                run.contextPreparation=packet;
+        }
     }
 
     boolean admitCall(ChatRunExecutionContext context, Runnable onAdmitted) {
@@ -831,6 +1259,47 @@ public class ChatRunRegistry {
             }
             onAdmitted.run();
             return true;
+        }
+    }
+
+    boolean bindPersistedUserMessage(ChatRunExecutionContext context, Long id) {
+        Run run = exactRun(context);
+        if (run == null || id == null || id <= 0) return false;
+        synchronized (run.gate) {
+            if (!isOwner(run, context) || !isInFlight(run.status) || !leaseValid(run) || run.deletionFence
+                    || (run.persistedUserMessageId != null && !run.persistedUserMessageId.equals(id))) return false;
+            run.persistedUserMessageId = id;
+            return true;
+        }
+    }
+    Long persistedUserMessageId(ChatRunExecutionContext context) {
+        Run run = exactRun(context);
+        if (run == null) return null;
+        synchronized (run.gate) {
+            return isOwner(run, context) && isInFlight(run.status) && leaseValid(run) && !run.deletionFence
+                    ? run.persistedUserMessageId : null;
+        }
+    }
+    boolean rememberUnderstandingIntent(ChatRunExecutionContext context,
+            com.example.lms.service.understanding.UnderstandingCommitService.Intent intent) {
+        Run run = exactRun(context);
+        if (run == null || intent == null) return false;
+        synchronized (run.gate) {
+            if (!isOwner(run, context) || !isInFlight(run.status) || !leaseValid(run) || run.deletionFence
+                    || !run.runId.equals(intent.originalRunId()) || !intent.scope().matchesSession(run.sessionId)
+                    || !java.util.Objects.equals(run.persistedUserMessageId, intent.userId())
+                    || (run.understandingIntent != null && !run.understandingIntent.equals(intent))) return false;
+            run.understandingIntent = intent;
+            return true;
+        }
+    }
+    java.util.Optional<com.example.lms.service.understanding.UnderstandingCommitService.Intent> understandingIntent(
+            ChatRunExecutionContext context) {
+        Run run = exactRun(context);
+        if (run == null) return java.util.Optional.empty();
+        synchronized (run.gate) {
+            return isOwner(run, context) && isInFlight(run.status) && leaseValid(run) && !run.deletionFence
+                    ? java.util.Optional.ofNullable(run.understandingIntent) : java.util.Optional.empty();
         }
     }
 
@@ -863,12 +1332,18 @@ public class ChatRunRegistry {
     private static void notifyCancellationObserver(java.util.function.LongConsumer observer, long at) {
         try { observer.accept(at); } catch (RuntimeException ignored) {
             // Observation cannot prevent exact-run cancellation.
-        }
+        System.getLogger(ChatRunRegistry.class.getName()).log(System.Logger.Level.DEBUG,"cancellation observer notify failed; exact-run cancellation unchanged",ignored);}
     }
 
     boolean permitsEmission(ChatRunExecutionContext context) {
         Run run = exactRun(context);
         return run != null && isInFlight(run.status) && leaseValid(run);
+    }
+
+    boolean claimCodexSearch(ChatRunExecutionContext context) {
+        Run run = exactRun(context);
+        return isOwner(run, context) && isInFlight(run.status) && leaseValid(run)
+                && run.codexSearchClaimed.compareAndSet(false, true);
     }
 
     boolean registerProducerSink(ChatRunExecutionContext context,
@@ -986,11 +1461,29 @@ public class ChatRunRegistry {
         if (run == null) {
             return Optional.empty();
         }
+        boolean current = cluster == null ? runs.get(sessionId) == run
+                : cluster.directory().currentToken(sessionId).map(run.runId::equals).orElse(false);
         synchronized (run.gate) {
-            boolean current = cluster == null ? runs.get(sessionId) == run
-                    : cluster.directory().currentToken(sessionId).map(run.runId::equals).orElse(false);
-            return Optional.of(new RunView(run.status, current, outcomeView(run)));
+            return Optional.of(new RunView(run.status, current, outcomeView(run), current ? run.answerReceipt : null));
         }
+    }
+
+    public record RoutingView(com.example.lms.routing.RunRoutingSnapshot snapshot,
+            List<com.example.lms.routing.RoutingInvocation.Observation> observations,RunOutcomeView outcome,
+            com.example.lms.api.SettingsPlanProjection.View pipelineView) {}
+
+    /** Caller must have passed the existing exact-run owner gate; never joins or captures a new policy. */
+    public Optional<RoutingView> routingViewForAuthorizedExact(Long sessionId,String runToken) {
+        Run run=exactRun(sessionId,runToken);
+        if(run==null)return Optional.empty();
+        com.example.lms.routing.RunRoutingSnapshot snapshot;
+        List<com.example.lms.routing.RoutingInvocation.Observation> observations;
+        synchronized(run.routingState){
+            snapshot=run.routingSnapshot;
+            if(snapshot==null)return Optional.empty();
+            observations=run.routingInvocations.values().stream().map(com.example.lms.routing.RoutingInvocation::observation).toList();
+        }
+        synchronized(run.gate){return Optional.of(new RoutingView(snapshot,observations,outcomeView(run),run.routingPlan));}
     }
 
     /**
@@ -1021,37 +1514,43 @@ public class ChatRunRegistry {
             boolean requireUnacknowledged,
             boolean allowCommitting,
             List<ServerSentEvent<ChatStreamEvent>> terminalEvidence) {
-        return cancelRun(run, beforeTerminal, requireUnacknowledged, allowCommitting, terminalEvidence, false);
+        return cancelRun(run, beforeTerminal, requireUnacknowledged, allowCommitting, terminalEvidence, null);
     }
 
     private boolean cancelRun(
             Run run, Runnable beforeTerminal, boolean requireUnacknowledged,
             boolean allowCommitting, List<ServerSentEvent<ChatStreamEvent>> terminalEvidence,
-            boolean requireNoInteractiveSubscribers) {
+            DetachedGuard detachedGuard) {
         if (run == null) {
             return false;
         }
         Disposable cancellationHandle;
+        List<java.util.function.LongConsumer> cancellationObservers;
         synchronized (run.gate) {
             boolean cancellable = run.status == Status.RUNNING
                     || (allowCommitting && run.status == Status.COMMITTING);
-            if (!cancellable || (requireUnacknowledged && run.clientAcknowledged)
-                    || (requireNoInteractiveSubscribers && run.interactiveSubscribers != 0)) {
+            boolean detachInvalid = detachedGuard != null && (run.detachedGuard != detachedGuard
+                    || run.interactiveSubscribers != 0 || run.terminalEventClaimed
+                    || "ok".equals(run.finalEmitResult));
+            if (!cancellable || (requireUnacknowledged && run.clientAcknowledged) || detachInvalid) {
                 return false;
             }
             run.status = Status.CANCELLING;
+            clearDetachedGuard(run);
             run.cancellationAcceptedAtEpochMs = System.currentTimeMillis();
             log.info("[LLM_CANCEL_ACCEPTED] runHash={} observedAtEpochMs={} boundary=application_cancellation",
                     SafeRedactor.hashValue(run.runId), run.cancellationAcceptedAtEpochMs);
-            run.cancellationObservers.values().forEach(observer ->
-                    notifyCancellationObserver(observer, run.cancellationAcceptedAtEpochMs));
+            cancellationObservers = List.copyOf(run.cancellationObservers.values());
             run.cancellationObservers.clear();
+            run.cancellationTerminalEvidence = terminalEvidence;
             touchProgress(run);
             run.clientAcknowledgement.countDown();
             cancellationHandle = run.cancellationHandle;
             run.cancellationHandle = null;
         }
         try {
+            cancellationObservers.forEach(observer ->
+                    notifyCancellationObserver(observer, run.cancellationAcceptedAtEpochMs));
             if (cancellationHandle != null) {
                 disposeSafely(cancellationHandle, "exact-cancel");
             }
@@ -1059,15 +1558,27 @@ public class ChatRunRegistry {
                 try {
                     beforeTerminal.run();
                 } catch (Throwable failure) {
+                    synchronized (run.gate) { run.durableDrainUnknown = true; }
                     log.warn("[AWX][chat-run] cancellation terminal action failed type={}",
                             failure.getClass().getSimpleName());
                 }
             }
             synchronized (run.gate) {
-                if (run.status != Status.CANCELLING) {
-                    return false;
-                }
-                run.status = Status.CANCELLED;
+                return run.status == Status.CANCELLING;
+            }
+        } finally {
+            synchronized (run.gate) { run.cancellationCallbacksComplete = true; }
+            finishCancellation(run);
+        }
+    }
+
+    private void finishCancellation(Run run) {
+        synchronized (run.gate) {
+            if (run.status != Status.CANCELLING || run.terminalWriteInProgress
+                    || !run.cancellationCallbacksComplete) return;
+            List<ServerSentEvent<ChatStreamEvent>> terminalEvidence = run.cancellationTerminalEvidence;
+            run.cancellationTerminalEvidence = List.of();
+            run.status = Status.CANCELLED;
                 if (!run.terminalEventClaimed) {
                     run.terminalEventClaimed = true;
                     boolean terminalEvidenceEmitted = false;
@@ -1095,12 +1606,10 @@ public class ChatRunRegistry {
                 }
                 run.terminalReason = run.deletionFence ? "session_deleted" : "cancelled";
                 run.sink.tryEmitComplete();
-            }
-        } finally {
-            run.cancellationComplete.countDown();
-            scheduleTerminalEvictionOnce(run);
         }
-        return true;
+        run.cancellationComplete.countDown();
+        scheduleTerminalEvictionOnce(run);
+        completeWorkerDrain(run);
     }
 
     private boolean isOwner(Run run, ChatRunExecutionContext context) {
@@ -1116,12 +1625,19 @@ public class ChatRunRegistry {
         }
     }
 
+    private com.abandonware.ai.addons.budget.TimeBudget newAcceptedRunBudget() {
+        if (acceptedRunTotalTimeoutMillis < 0L)
+            throw new IllegalArgumentException("chat.run.total-timeout-millis must be nonnegative");
+        return acceptedRunTotalTimeoutMillis == 0L ? null
+                : new com.abandonware.ai.addons.budget.TimeBudget(acceptedRunTotalTimeoutMillis);
+    }
+
     private ChatRunExecutionContext contextFor(Run run, boolean owner) {
         return new ChatRunExecutionContext(
                 this,
                 run.sessionId,
                 run.runId,
-                owner ? run.commitLease : null);
+                owner ? run.commitLease : null, run.totalExecutionDeadline);
     }
 
     private Run exactRun(ChatRunExecutionContext context) {
@@ -1193,12 +1709,18 @@ public class ChatRunRegistry {
             return;
         }
         synchronized (expectedRun.gate) {
-            if (!isTerminal(expectedRun.status) || expectedRun.terminalEvictionScheduled) {
+            if (!isTerminal(expectedRun.status) || expectedRun.terminalWriteInProgress
+                    || expectedRun.terminalEvictionScheduled) {
                 return;
             }
-            expectedRun.terminalEvictionScheduled = true;
         }
         finishClusterOwner(expectedRun);
+        synchronized (expectedRun.gate) {
+            if (expectedRun.terminalEvictionScheduled) return;
+            // Retain exact receipts until durable owner finalization; TTL alone cannot erase uncertainty.
+            if (expectedRun.clusterTermination != null && !expectedRun.clusterFinalized) return;
+            expectedRun.terminalEvictionScheduled = true;
+        }
         long delaySeconds = expectedRun.deletionFence
                 ? Math.max(1, ttlSeconds)
                 : Math.max(0, ttlSeconds);

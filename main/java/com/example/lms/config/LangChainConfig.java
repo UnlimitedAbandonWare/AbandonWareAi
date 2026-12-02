@@ -45,6 +45,9 @@ import com.example.lms.service.vector.UpstashVectorStoreAdapter;
 import com.example.lms.service.vector.VectorIngestProtectionService;
 import com.example.lms.service.soak.metrics.SoakMetricRegistry;
 import com.example.lms.search.TraceStore;
+import com.example.lms.vector.EffectiveEmbeddingFingerprint;
+import com.example.lms.vector.EmbeddingFingerprint;
+import com.example.lms.vector.FingerprintedEmbedding;
 import org.springframework.web.reactive.function.client.WebClient;
 import dev.langchain4j.data.embedding.Embedding;
 import dev.langchain4j.store.embedding.EmbeddingSearchResult;
@@ -63,11 +66,14 @@ import dev.langchain4j.store.embedding.inmemory.InMemoryEmbeddingStore; // fallb
 @EnableConfigurationProperties(PineconeProps.class)
 public class LangChainConfig {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.example.lms.vector.InMemoryVectorSnapshots inMemoryVectorSnapshots;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
     private ModelRuntimeHealthTracker apiFailureHealthTracker;
 
-    private dev.langchain4j.http.client.HttpClientBuilder apiObservedHttpClientBuilder() {
+    private dev.langchain4j.http.client.HttpClientBuilder apiObservedHttpClientBuilder(String role) {
         return apiFailureHealthTracker == null ? dev.langchain4j.http.client.HttpClientBuilderLoader.loadHttpClientBuilder()
-                : apiFailureHealthTracker.observedHttpClientBuilder("primary");
+                : apiFailureHealthTracker.observedHttpClientBuilder(role);
     }
     private static final Logger log = LoggerFactory.getLogger(LangChainConfig.class);
 
@@ -125,8 +131,39 @@ public class LangChainConfig {
     @Value("${embedding.dimensions:1536}")
     private int embeddingDimensions;
 
+    @Value("${embedding.gateway.base-url:${EMBED_GATEWAY_BASE_URL:https://ai-gateway.vercel.sh/v1}}")
+    private String embeddingGatewayBaseUrl;
+
+    @Value("${embedding.gateway.api-key:${AI_GATEWAY_API_KEY:}}")
+    private String embeddingGatewayApiKey;
+
+
     @Value("${embedding.timeout-seconds:30}")
     private long embeddingTimeoutSec;
+
+    /* API-first lane for the query-time embedding (default on;
+     * rollback: EMBED_API_LANE_ENABLED=false).
+     * SSOT: docs/agents-rules/DEMO1-EMBEDDING-API-FIRST.md — activates only when
+     * embedding.api-lane.dimensions == embedding.dimensions (index dim lock). */
+    @Value("${embedding.api-lane.enabled:true}")
+    private boolean embeddingApiLaneEnabled;
+    @Value("${embedding.api-lane.base-url:https://api.openai.com/v1}")
+    private String embeddingApiLaneBaseUrl;
+    @Value("${embedding.api-lane.api-key:${OPENAI_API_KEY:}}")
+    private String embeddingApiLaneApiKey;
+    @Value("${embedding.api-lane.model:text-embedding-3-small}")
+    private String embeddingApiLaneModel;
+    @Value("${embedding.api-lane.dimensions:${embedding.dimensions:1536}}")
+    private int embeddingApiLaneDimensions;
+    @Value("${embedding.api-lane.timeout-seconds:${embedding.timeout-seconds:30}}")
+    private long embeddingApiLaneTimeoutSec;
+    @Value("${embedding.api-lane.provider:openai}")
+    private String embeddingApiLaneProvider;
+
+    /** Set when the query-embed API lane actually wraps the local delegate. */
+    private final java.util.concurrent.atomic.AtomicReference<com.example.lms.service.embedding.ApiLaneEmbeddingModel> queryEmbedApiLaneRef =
+            new java.util.concurrent.atomic.AtomicReference<>();
+    private volatile com.example.lms.vector.EmbeddingFingerprint apiLaneFingerprintView;
 
     /**
      * Determines whether the application should fail fast if the vector store
@@ -183,8 +220,8 @@ public class LangChainConfig {
     @Bean("moeChatModel")
     @ConditionalOnMissingBean(ChatModel.class)
     public ChatModel moeChatModel(
-            // Default to gpt-4 for the MOE recommender model
-            @Value("${openai.chat.model.moe:gpt-4}") String moeModel,
+            // 2026-10-13 replaced: gpt-4 shutdown 2026-10-23 -> gpt-5.6-sol https://developers.openai.com/api/docs/deprecations
+            @Value("${openai.chat.model.moe:gpt-5.6-sol}") String moeModel,
             @Value("${openai.chat.temperature.recommender:0.2}") double recTemp,
             ModelRuntimeHealthTracker modelRuntimeHealthTracker) {
         String key = usableOpenAiKey();
@@ -196,7 +233,7 @@ public class LangChainConfig {
                     modelRuntimeHealthTracker);
         }
         return OpenAiChatModel.builder()
-                .httpClientBuilder(apiObservedHttpClientBuilder())
+                .httpClientBuilder(apiObservedHttpClientBuilder("primary"))
                 .apiKey(key)
                 .modelName(moeModel)
                 .temperature(recTemp)
@@ -208,6 +245,11 @@ public class LangChainConfig {
     @Primary
     public EmbeddingModel embeddingModel(OllamaEmbeddingModel ollamaEmbeddingModel,
             com.example.lms.vector.EmbeddingFingerprint embeddingFingerprint) {
+
+        final com.example.lms.vector.EmbeddingFingerprint effectiveFingerprint =
+                embeddingFingerprint == null ? null
+                        : new com.example.lms.vector.EffectiveEmbeddingFingerprint(
+                                embeddingFingerprint, () -> effectiveEmbeddingFingerprint(embeddingFingerprint));
 
         String provider = com.example.lms.vector.EmbeddingFingerprint.resolveProvider(
                 embeddingProvider, legacyEmbeddingProvider);
@@ -222,8 +264,29 @@ public class LangChainConfig {
                             "[AWX][embedding][openai] disabled reason=missing_openai_api_key");
                 }
                 delegate = OpenAiEmbeddingModel.builder()
-                        .httpClientBuilder(apiObservedHttpClientBuilder())
+                        .httpClientBuilder(apiObservedHttpClientBuilder("embedding"))
                         .apiKey(key)
+                        .modelName(embeddingModelName)
+                        .dimensions(embeddingDimensions)
+                        .timeout(Duration.ofSeconds(openAiTimeoutSec))
+                        .build();
+                break;
+
+            case "gateway":
+                // OpenAI-compatible /v1/embeddings on Vercel AI Gateway (e.g. cohere/embed-v5.0-pro, E2 winner).
+                // No new dependency; default provider stays ollama. Vector space differs: use a shadow index first.
+                if (embeddingGatewayApiKey == null || embeddingGatewayApiKey.isBlank()) {
+                    throw new IllegalStateException(
+                            "[AWX][embedding][gateway] disabled reason=missing_ai_gateway_api_key");
+                }
+                if (embeddingModelName == null || !embeddingModelName.contains("/")) {
+                    throw new IllegalStateException(
+                            "[AWX][embedding][gateway] disabled reason=gateway_model_requires_vendor_prefix");
+                }
+                delegate = OpenAiEmbeddingModel.builder()
+                        .httpClientBuilder(apiObservedHttpClientBuilder("embedding"))
+                        .baseUrl(embeddingGatewayBaseUrl)
+                        .apiKey(embeddingGatewayApiKey)
                         .modelName(embeddingModelName)
                         .dimensions(embeddingDimensions)
                         .timeout(Duration.ofSeconds(openAiTimeoutSec))
@@ -246,12 +309,82 @@ public class LangChainConfig {
                 throw new IllegalArgumentException("embedding_provider_unknown");
         }
 
+        delegate = wrapWithQueryEmbedApiLane(delegate, provider, embeddingFingerprint);
+
         // Shared embedding cache/decorator layer.
         return new DecoratingEmbeddingModel(
                 delegate,
                 null,
                 java.time.Duration.ofMinutes(15),
-                embeddingFingerprint);
+                effectiveFingerprint);
+    }
+
+    /**
+     * API-first query-embed lane (default on). Fronts the local delegate with
+     * one API attempt per call and falls back to local on any error (no retry on
+     * 401/403/429). Refuses to activate unless the configured API output
+     * dimension equals the vector index dimension (embedding.dimensions).
+     */
+    private EmbeddingModel wrapWithQueryEmbedApiLane(EmbeddingModel delegate, String provider,
+            com.example.lms.vector.EmbeddingFingerprint localFp) {
+        if (!embeddingApiLaneEnabled) {
+            return delegate;
+        }
+        if (!"ollama".equals(provider)) {
+            return delegate;
+        }
+        String key = embeddingApiLaneApiKey == null ? "" : embeddingApiLaneApiKey.trim();
+        if (key.isEmpty()) {
+            log.warn("[AWX][embed-api-lane] refused lane=query-embed-api reason=missing_key");
+            return delegate;
+        }
+        if (embeddingApiLaneDimensions != embeddingDimensions) {
+            log.warn("[AWX][embed-api-lane] refused lane=query-embed-api reason=dim_mismatch apiDim={} indexDim={}",
+                    embeddingApiLaneDimensions, embeddingDimensions);
+            return delegate;
+        }
+        EmbeddingModel api = OpenAiEmbeddingModel.builder()
+                .httpClientBuilder(apiObservedHttpClientBuilder("embedding"))
+                .baseUrl(embeddingApiLaneBaseUrl)
+                .apiKey(key)
+                .modelName(embeddingApiLaneModel)
+                .dimensions(embeddingApiLaneDimensions)
+                .timeout(Duration.ofSeconds(embeddingApiLaneTimeoutSec))
+                .build();
+        log.info("[AWX][embed-api-lane] active lane=query-embed-api model={} dims={}",
+                embeddingApiLaneModel, embeddingApiLaneDimensions);
+        // One lane-view instance doubles as the effective-fp supplier result and
+        // the producer tag for embeddings the API lane actually serves.
+        com.example.lms.vector.EmbeddingFingerprint laneView = com.example.lms.vector.EmbeddingFingerprint.laneView(
+                embeddingApiLaneProvider, embeddingApiLaneModel, embeddingApiLaneDimensions, localFp);
+        apiLaneFingerprintView = laneView;
+        com.example.lms.service.embedding.ApiLaneEmbeddingModel lane =
+                new com.example.lms.service.embedding.ApiLaneEmbeddingModel("query-embed-api", api, delegate,
+                        laneView, localFp);
+        queryEmbedApiLaneRef.set(lane);
+        return lane;
+    }
+
+    /**
+     * Fingerprint of the embedding model actually producing vectors: the API
+     * lane view while the lane serves; the configured local fingerprint when
+     * the lane is absent (refused at wiring) or tripped (401/403/429). Keeps
+     * the write stamp and the search filter aligned with the serving vector
+     * space.
+     */
+    private com.example.lms.vector.EmbeddingFingerprint effectiveEmbeddingFingerprint(
+            com.example.lms.vector.EmbeddingFingerprint local) {
+        com.example.lms.service.embedding.ApiLaneEmbeddingModel lane = queryEmbedApiLaneRef.get();
+        if (local == null || lane == null || lane.isLaneDown()) {
+            return local;
+        }
+        com.example.lms.vector.EmbeddingFingerprint view = apiLaneFingerprintView;
+        if (view == null) {
+            view = com.example.lms.vector.EmbeddingFingerprint.laneView(
+                    embeddingApiLaneProvider, embeddingApiLaneModel, embeddingApiLaneDimensions, local);
+            apiLaneFingerprintView = view;
+        }
+        return view;
     }
 
     // LangChainConfig.java
@@ -270,18 +403,27 @@ public class LangChainConfig {
             com.example.lms.vector.EmbeddingFingerprint embeddingFingerprint,
             @Qualifier("defaultWebClient") WebClient webClient,
             @Value("${pinecone.timeout-ms:3000}") long timeoutMs) {
+        final com.example.lms.vector.EmbeddingFingerprint effectiveFingerprint =
+                embeddingFingerprint == null ? null
+                        : new com.example.lms.vector.EffectiveEmbeddingFingerprint(
+                                embeddingFingerprint, () -> effectiveEmbeddingFingerprint(embeddingFingerprint));
         EmbeddingStore<TextSegment> base = new com.example.lms.service.vector.PineconeVectorStoreAdapter(
-                webClient, p, embeddingFingerprint, Duration.ofMillis(Math.max(100, Math.min(10000, timeoutMs))));
+                webClient, p, effectiveFingerprint, Duration.ofMillis(Math.max(100, Math.min(10000, timeoutMs))));
 
         // Prevent cross-embedding-model contamination by stamping and filtering using
         // the current embedding fingerprint.
-        return new com.example.lms.vector.FingerprintAwareEmbeddingStore(base, embeddingFingerprint);
+        return new com.example.lms.vector.FingerprintAwareEmbeddingStore(base, effectiveFingerprint);
     }
 
     @Bean
     @ConditionalOnMissingBean(EmbeddingStore.class)
     public EmbeddingStore<TextSegment> inMemoryEmbeddingStore() {
-        return new InMemoryEmbeddingStore<>();
+        return restoreLocalWriter("standalone", new InMemoryEmbeddingStore<>());
+    }
+
+    private InMemoryEmbeddingStore<TextSegment> restoreLocalWriter(
+            String scope, InMemoryEmbeddingStore<TextSegment> fallback) {
+        return inMemoryVectorSnapshots == null ? fallback : inMemoryVectorSnapshots.open(scope, fallback);
     }
 
     /*
@@ -316,18 +458,29 @@ public class LangChainConfig {
             com.example.lms.vector.EmbeddingFingerprint embeddingFingerprint,
             SoakMetricRegistry metricRegistry,
             @Value("${vector.store:memory}") String vectorStoreChoice) {
-        return new EmbeddingStore<>() {
-            private final EmbeddingStore<TextSegment> pineconeOrMemory = pineconeProvider
-                    .getIfAvailable(() -> new InMemoryEmbeddingStore<>());
+        final EffectiveEmbeddingFingerprint effectiveFingerprint =
+                embeddingFingerprint == null ? null
+                        : new EffectiveEmbeddingFingerprint(
+                                embeddingFingerprint, () -> effectiveEmbeddingFingerprint(embeddingFingerprint));
+        class RoutedEmbeddingStore implements EmbeddingStore<TextSegment>, com.example.lms.vector.FederatedEmbeddingStore.ReceiptWriter {
+            private final EmbeddingStore<TextSegment> writer = selectWriter();
 
-            private final EmbeddingStore<TextSegment> writer = chooseWriter(pineconeOrMemory);
+            private EmbeddingStore<TextSegment> selectWriter() {
+                EmbeddingStore<TextSegment> pinecone = pineconeProvider.getIfAvailable();
+                if (pinecone != null) {
+                    return chooseWriter(pinecone);
+                }
+                var fallback = new InMemoryEmbeddingStore<TextSegment>();
+                var selected = chooseWriter(fallback);
+                return selected == fallback ? restoreLocalWriter("routed", fallback) : selected;
+            }
 
             private final EmbeddingStore<TextSegment> guardedWriter = new com.example.lms.vector.FingerprintAwareEmbeddingStore(
-                    writer, embeddingFingerprint);
+                    writer, effectiveFingerprint);
 
             private final EmbeddingStore<TextSegment> reader = new com.example.lms.vector.FingerprintAwareEmbeddingStore(
                     (upstash != null && upstash.isConfigured()) ? upstash : writer,
-                    embeddingFingerprint,
+                    effectiveFingerprint,
                     writer,
                     metricRegistry);
 
@@ -380,23 +533,23 @@ public class LangChainConfig {
                 return candidate;
             }
 
-            private TextSegment stampForWriter(TextSegment embedded) {
+            private TextSegment stampForWriter(Embedding embedding, TextSegment embedded) {
                 if (embedded == null)
                     return null;
-                if (embeddingFingerprint == null)
-                    return embedded;
                 try {
+                    EmbeddingFingerprint fingerprint = FingerprintedEmbedding.producerOf(embedding);
+                    if (fingerprint == null) {
+                        if (effectiveFingerprint == null) return embedded;
+                        fingerprint = effectiveFingerprint.snapshot();
+                    }
                     java.util.Map<String, Object> base = new java.util.LinkedHashMap<>();
                     if (embedded.metadata() != null)
                         base.putAll(embedded.metadata().toMap());
-                    base.put(com.example.lms.vector.EmbeddingFingerprint.META_EMB_FP,
-                            embeddingFingerprint.fingerprint());
-                    base.put(com.example.lms.vector.EmbeddingFingerprint.META_EMB_ID, embeddingFingerprint.embId());
-                    base.put(com.example.lms.vector.EmbeddingFingerprint.META_EMB_PROVIDER,
-                            embeddingFingerprint.provider());
-                    base.put(com.example.lms.vector.EmbeddingFingerprint.META_EMB_MODEL, embeddingFingerprint.model());
-                    base.put(com.example.lms.vector.EmbeddingFingerprint.META_EMB_DIM,
-                            embeddingFingerprint.dimensions());
+                    base.put(EmbeddingFingerprint.META_EMB_FP, fingerprint.fingerprint());
+                    base.put(EmbeddingFingerprint.META_EMB_ID, fingerprint.embId());
+                    base.put(EmbeddingFingerprint.META_EMB_PROVIDER, fingerprint.provider());
+                    base.put(EmbeddingFingerprint.META_EMB_MODEL, fingerprint.model());
+                    base.put(EmbeddingFingerprint.META_EMB_DIM, fingerprint.dimensions());
                     return TextSegment.from(embedded.text(), dev.langchain4j.data.document.Metadata.from(base));
                 } catch (Exception ignore) {
                     traceSuppressed("vector.stampForWriter");
@@ -513,7 +666,7 @@ public class LangChainConfig {
 
             @Override
             public String add(Embedding embedding, TextSegment embedded) {
-                TextSegment stamped = stampForWriter(embedded);
+                TextSegment stamped = stampForWriter(embedding, embedded);
                 String id = writer.add(embedding, stamped);
                 // Upstash???筌?fail-soft??雅?퍔瑗띰㎖??壤?(???獄??
                 mirrorToUpstashFailSoft(id, embedding, stamped);
@@ -604,8 +757,8 @@ public class LangChainConfig {
                     }
 
                     java.util.List<TextSegment> stamped = new java.util.ArrayList<>(segOk.size());
-                    for (TextSegment s : segOk) {
-                        stamped.add(stampForWriter(s));
+                    for (int i = 0; i < segOk.size(); i++) {
+                        stamped.add(stampForWriter(embOk.get(i), segOk.get(i)));
                     }
 
                     java.util.List<String> ids = writer.addAll(embOk, stamped);
@@ -645,16 +798,23 @@ public class LangChainConfig {
 
             @Override
             public void addAll(List<String> ids, List<Embedding> embeddings, List<TextSegment> segments) {
+                addAllWithReceipt(ids, embeddings, segments);
+            }
+
+            @Override
+            public List<com.example.lms.vector.FederatedEmbeddingStore.WriteTarget> addAllWithReceipt(
+                    List<String> ids, List<Embedding> embeddings, List<TextSegment> segments) {
+                List<com.example.lms.vector.FederatedEmbeddingStore.WriteTarget> targets = List.of();
                 try {
                     if (ids == null || embeddings == null)
-                        return;
+                        return List.of();
 
                     boolean segmentsEmpty = (segments == null || segments.isEmpty());
 
                     int n0 = Math.min(ids.size(), embeddings.size());
                     int n = segmentsEmpty ? n0 : Math.min(n0, segments.size());
                     if (n <= 0)
-                        return;
+                        return List.of();
 
                     // Filter invalid ids / empty vectors to avoid vector-store validation failures.
                     java.util.List<String> idOk = new java.util.ArrayList<>(n);
@@ -697,23 +857,24 @@ public class LangChainConfig {
                     }
 
                     if (idOk.isEmpty() || embOk.isEmpty())
-                        return;
+                        return List.of();
 
                     // Allow stores that can handle null/empty segments (some callers may only
                     // persist vectors).
                     if (segmentsEmpty) {
                         writer.addAll(idOk, embOk, segments);
-                        return;
+                        return com.example.lms.vector.FederatedEmbeddingStore.primaryTargets(writer, idOk, idOk);
                     }
 
                     java.util.List<TextSegment> stamped = new java.util.ArrayList<>(segOk.size());
-                    for (TextSegment s : segOk) {
-                        stamped.add(stampForWriter(s));
+                    for (int i = 0; i < segOk.size(); i++) {
+                        stamped.add(stampForWriter(embOk.get(i), segOk.get(i)));
                     }
 
                     try {
                         // Primary write path with stable ids.
                         writer.addAll(idOk, embOk, stamped);
+                        targets = com.example.lms.vector.FederatedEmbeddingStore.primaryTargets(writer, idOk, idOk);
 
                         // Upstash mirror (fail-soft, opt-in).
                         if (upstash != null && upstash.isWriteEnabled()) {
@@ -727,6 +888,7 @@ public class LangChainConfig {
                         log.warn("vector upsert degraded: writer does not support addAll(ids,...); falling back");
 
                         java.util.List<String> genIds = writer.addAll(embOk, stamped);
+                        targets = com.example.lms.vector.FederatedEmbeddingStore.primaryTargets(writer, idOk, genIds);
                         if (genIds != null && !genIds.isEmpty() && upstash != null && upstash.isWriteEnabled()) {
                             int m = Math.min(genIds.size(), Math.min(embOk.size(), stamped.size()));
                             for (int i = 0; i < m; i++) {
@@ -754,6 +916,7 @@ public class LangChainConfig {
                     log.warn("vector upsert degraded (stable-ids). errorHash={} errorLength={}",
                             SafeRedactor.hashValue(messageOf(e)), messageLength(e));
                 }
+                return targets;
             }
 
             @Override
@@ -780,6 +943,7 @@ public class LangChainConfig {
 
                     return result;
                 } catch (Exception e) {
+                    com.example.lms.vector.FederatedEmbeddingStore.markSearchFailure(request);
                     // Fail-soft: log the error and delegate to Pinecone
                     log.warn("vector query degraded. errorHash={} errorLength={}",
                             SafeRedactor.hashValue(messageOf(e)), messageLength(e));
@@ -819,7 +983,8 @@ public class LangChainConfig {
                     return false;
                 }
             }
-        };
+        }
+        return new RoutedEmbeddingStore();
     }
 
     /* ??誘딆궠已??誘딆궠已??誘딆궠已??誘딆궠已??2. ???살씁?????ャ뀖????誘딆궠已??誘딆궠已??誘딆궠已??誘딆궠已??*/
@@ -865,7 +1030,7 @@ public class LangChainConfig {
                     modelRuntimeHealthTracker);
         }
         return OpenAiChatModel.builder()
-                .httpClientBuilder(apiObservedHttpClientBuilder())
+                .httpClientBuilder(apiObservedHttpClientBuilder("primary"))
                 .apiKey(key)
                 .modelName(chatModelName)
                 .temperature(useRagDefault ? chatTemperature : 0.0)

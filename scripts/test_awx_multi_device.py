@@ -10,6 +10,7 @@ import tempfile
 import unittest
 import shutil
 import shlex
+import re
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -298,6 +299,35 @@ class SharedStateTest(unittest.TestCase):
             (root/'scripts/tool.py').write_bytes(b'personal')
             with self.assertRaises(m.Conflict):m.install(kit,root,base/'state','notebook')
             self.assertEqual((root/'scripts/tool.py').read_bytes(),b'personal')
+
+    # [WHY 2026-10-25] wave9: consumer kit lacks toolbox lazy-import deps (grok/kimi/session/preflight)
+    def test_producer_kit_ships_local_import_closure(self):
+        m=self.module('awx_mcp_toolbox')
+        local={p.stem for p in (ROOT/'scripts').glob('*.py')}
+        shipped={p for p in m.PRODUCER_KIT_FILES if p.startswith('scripts/') and p.endswith('.py')}
+        pat=re.compile(r'^[ \t]*(?:import|from)[ \t]+([a-zA-Z_][a-zA-Z0-9_]*)',re.M)
+        intentional={'awx_paths'}  # ImportError-guarded "producer-kit copy without the registry" fallback
+        missing=set()
+        for rel in sorted(shipped):
+            for name in pat.findall((ROOT/rel).read_text(encoding='utf-8')):
+                if name in local-intentional and f'scripts/{name}.py' not in shipped:
+                    missing.add(rel+'->'+name)
+        self.assertFalse(missing,'consumer kit lacks lazy/runtime deps: '+str(sorted(missing)))
+
+    def test_producer_kit_ships_http_adapter_files(self):
+        m=self.module('awx_mcp_toolbox')
+        required={
+            'scripts/awx_mcp_http_server.py',
+            'scripts/awx_mcp_http_auth.py',
+            'scripts/awx_mcp_oauth_store.py',
+            'scripts/start_awx_mcp_http.ps1',
+            'scripts/verify_awx_mcp_http_auth.ps1',
+            'scripts/test_awx_mcp_http_server.py',
+            'scripts/requirements-awx-mcp-http.txt',
+            'docs/awx-mcp-remote.md',
+        }
+        missing=required-set(m.PRODUCER_KIT_FILES)
+        self.assertFalse(missing,'consumer kit lacks HTTP adapter files: '+str(sorted(missing)))
 
 
 if __name__=='__main__':unittest.main()

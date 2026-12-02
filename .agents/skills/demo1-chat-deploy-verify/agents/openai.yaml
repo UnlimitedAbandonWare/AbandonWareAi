@@ -1,0 +1,6 @@
+interface:
+  display_name: "Demo1 Chat Deploy Verify"
+  short_description: "Build, safely restart, health-check and browser-verify /chat"
+  default_prompt: "Use $demo1-chat-deploy-verify to run the end-to-end /chat deploy verification cycle: focused build, safe port-owner restart on 18180, loopback actuator health, then live public browser check."
+policy:
+  allow_implicit_invocation: true

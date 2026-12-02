@@ -1,0 +1,219 @@
+{
+  "requestContract": {
+    "model": "typesafe-ai/jev",
+    "assumedThresholds": {
+      "CONSISTENT": 0.70,
+      "MISMATCH": 0.75,
+      "INSUFFICIENT": 0.60
+    },
+    "question": {
+      "labels": ["CONSISTENT", "MISMATCH", "INSUFFICIENT"]
+    }
+  },
+  "fixtures": [
+    {
+      "id": "f1_consistent_pass",
+      "httpStatus": 200,
+      "body": {
+        "model": "typesafe-ai/jev",
+        "answers": {
+          "factMeta": {
+            "type": "choice",
+            "choice": "CONSISTENT",
+            "probability": 0.85,
+            "probabilities": {
+              "CONSISTENT": 0.85,
+              "MISMATCH": 0.10,
+              "INSUFFICIENT": 0.05
+            }
+          }
+        },
+        "providerMetadata": {
+          "gateway": {
+            "cost": "0.00010"
+          }
+        }
+      },
+      "expect": {
+        "verdict": "CONSISTENT",
+        "reasonCode": "ok",
+        "schemaValid": true,
+        "confidenceAccepted": true,
+        "billedUsd": "0.00010",
+        "fallbackToBaseline": false
+      }
+    },
+    {
+      "id": "f2_mismatch_pass",
+      "httpStatus": 200,
+      "body": {
+        "model": "typesafe-ai/jev",
+        "answers": {
+          "factMeta": {
+            "type": "choice",
+            "choice": "MISMATCH",
+            "probability": 0.80,
+            "probabilities": {
+              "CONSISTENT": 0.10,
+              "MISMATCH": 0.80,
+              "INSUFFICIENT": 0.10
+            }
+          }
+        },
+        "providerMetadata": {
+          "gateway": {
+            "cost": "0.00010"
+          }
+        }
+      },
+      "expect": {
+        "verdict": "MISMATCH",
+        "reasonCode": "ok",
+        "schemaValid": true,
+        "confidenceAccepted": true,
+        "billedUsd": "0.00010",
+        "fallbackToBaseline": false
+      }
+    },
+    {
+      "id": "f3_insufficient_pass",
+      "httpStatus": 200,
+      "body": {
+        "model": "typesafe-ai/jev",
+        "answers": {
+          "factMeta": {
+            "type": "choice",
+            "choice": "INSUFFICIENT",
+            "probability": 0.70,
+            "probabilities": {
+              "CONSISTENT": 0.15,
+              "MISMATCH": 0.15,
+              "INSUFFICIENT": 0.70
+            }
+          }
+        },
+        "providerMetadata": {
+          "gateway": {
+            "cost": "0.00010"
+          }
+        }
+      },
+      "expect": {
+        "verdict": "INSUFFICIENT",
+        "reasonCode": "ok",
+        "schemaValid": true,
+        "confidenceAccepted": true,
+        "billedUsd": "0.00010",
+        "fallbackToBaseline": false
+      }
+    },
+    {
+      "id": "f4_low_confidence_fallback",
+      "httpStatus": 200,
+      "body": {
+        "model": "typesafe-ai/jev",
+        "answers": {
+          "factMeta": {
+            "type": "choice",
+            "choice": "CONSISTENT",
+            "probability": 0.50,
+            "probabilities": {
+              "CONSISTENT": 0.50,
+              "MISMATCH": 0.25,
+              "INSUFFICIENT": 0.25
+            }
+          }
+        },
+        "providerMetadata": {
+          "gateway": {
+            "cost": "0.00010"
+          }
+        }
+      },
+      "expect": {
+        "verdict": null,
+        "reasonCode": "ok",
+        "schemaValid": true,
+        "confidenceAccepted": false,
+        "billedUsd": "0.00010",
+        "fallbackToBaseline": true
+      }
+    },
+    {
+      "id": "f5_wrong_model",
+      "httpStatus": 200,
+      "body": {
+        "model": "other-vendor/model",
+        "answers": {
+          "factMeta": {
+            "choice": "CONSISTENT"
+          }
+        }
+      },
+      "expect": {
+        "verdict": null,
+        "reasonCode": "wrong_model",
+        "schemaValid": false,
+        "confidenceAccepted": false,
+        "fallbackToBaseline": true
+      }
+    },
+    {
+      "id": "f6_403_plan_gate",
+      "httpStatus": 403,
+      "body": {
+        "error": {
+          "message": "Zero Data Retention requires Pro plan"
+        }
+      },
+      "expect": {
+        "verdict": null,
+        "reasonCode": "plan_gate",
+        "fallbackToBaseline": true
+      }
+    },
+    {
+      "id": "f7_429_rate_limited",
+      "httpStatus": 429,
+      "headers": {
+        "Retry-After": "60"
+      },
+      "body": {
+        "error": "rate limited"
+      },
+      "expect": {
+        "verdict": null,
+        "reasonCode": "rate_limited",
+        "retryAfterMs": 60000,
+        "fallbackToBaseline": true
+      }
+    },
+    {
+      "id": "f8_missing_cost",
+      "httpStatus": 200,
+      "body": {
+        "model": "typesafe-ai/jev",
+        "answers": {
+          "factMeta": {
+            "type": "choice",
+            "choice": "CONSISTENT",
+            "probability": 0.90,
+            "probabilities": {
+              "CONSISTENT": 0.90,
+              "MISMATCH": 0.05,
+              "INSUFFICIENT": 0.05
+            }
+          }
+        }
+      },
+      "expect": {
+        "verdict": "CONSISTENT",
+        "reasonCode": "ok",
+        "schemaValid": true,
+        "confidenceAccepted": true,
+        "billedUsd": null,
+        "fallbackToBaseline": false
+      }
+    }
+  ]
+}

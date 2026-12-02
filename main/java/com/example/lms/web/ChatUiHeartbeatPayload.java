@@ -1,7 +1,9 @@
 package com.example.lms.web;
 
+import com.example.lms.debug.buildinfo.AwxBuildTag;
 import com.example.lms.trace.SafeRedactor;
 
+import java.net.URL;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -24,6 +26,7 @@ final class ChatUiHeartbeatPayload {
             "reason",
             "nextAction");
     private static final int MAX_OPTIONAL_LANES = 8;
+    private static final Map<String, Object> RUNTIME_RELEASE = buildRuntimeRelease();
     private static final List<String> TRACE_MEMORY_FIELDS = List.of(
             "status",
             "latestStage",
@@ -123,7 +126,35 @@ final class ChatUiHeartbeatPayload {
         if (optionalLanes != null && !optionalLanes.isEmpty()) {
             out.put("optionalLanes", optionalLanes);
         }
+        out.put("runtimeRelease", RUNTIME_RELEASE);
         return Collections.unmodifiableMap(out);
+    }
+
+    private static Map<String, Object> buildRuntimeRelease() {
+        URL self = AwxBuildTag.class.getResource("AwxBuildTag.class");
+        String classpathKind = self != null && "jar".equals(self.getProtocol()) ? "jar" : "classes-dir";
+        Map<String, Object> release = new LinkedHashMap<>();
+        release.put("buildId", safeReleaseScalar(AwxBuildTag.buildId()));
+        release.put("tag", safeReleaseScalar(AwxBuildTag.tag()));
+        release.put("worktree", safeReleaseScalar(AwxBuildTag.get("awx.worktree", "unknown")));
+        release.put("agent", safeReleaseScalar(AwxBuildTag.get("awx.agent", "main")));
+        release.put("classpathKind", classpathKind);
+        return Collections.unmodifiableMap(release);
+    }
+
+    private static String safeReleaseScalar(String raw) {
+        if (raw == null) {
+            return "unknown";
+        }
+        String clean = raw.trim().replaceAll("[\\r\\n\\t]+", " ");
+        if (clean.isBlank() || clean.length() > 128) {
+            return "unknown";
+        }
+        String low = clean.toLowerCase(java.util.Locale.ROOT);
+        if (low.contains("secret") || low.contains("token") || low.contains("password") || low.contains("apikey")) {
+            return SafeRedactor.traceLabel(clean);
+        }
+        return clean.matches("[A-Za-z0-9._:= /-]+") ? clean : SafeRedactor.traceLabel(clean);
     }
 
     /**

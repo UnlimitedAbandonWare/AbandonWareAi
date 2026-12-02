@@ -189,7 +189,7 @@ public class TraceSnapshotStore {
             Integer status,
             Throwable error
     ) {
-        return captureInternal(reason, method, path, status, error, null, null);
+        return captureInternal(reason, method, path, status, error, null, null, true);
     }
 
     /** Capture a snapshot with an explicit trace map and/or pre-rendered HTML. */
@@ -202,7 +202,14 @@ public class TraceSnapshotStore {
             Map<String, Object> traceOverride,
             String htmlOverride
     ) {
-        return captureInternal(reason, method, path, status, error, traceOverride, htmlOverride);
+        return captureInternal(reason, method, path, status, error, traceOverride, htmlOverride, true);
+    }
+
+    /** Explicit lazy view: keep the same capture/redaction policy without HTML allocation. */
+    public String captureCustom(
+            String reason, String method, String path, Integer status, Throwable error,
+            Map<String, Object> traceOverride, String htmlOverride, boolean renderHtml) {
+        return captureInternal(reason, method, path, status, error, traceOverride, htmlOverride, renderHtml);
     }
 
     private String captureInternal(
@@ -212,7 +219,8 @@ public class TraceSnapshotStore {
             Integer status,
             Throwable error,
             Map<String, Object> traceOverride,
-            String htmlOverride
+            String htmlOverride,
+            boolean renderHtml
     ) {
         if (!enabled) {
             traceCaptureSkipped(reason, "disabled");
@@ -287,7 +295,7 @@ public class TraceSnapshotStore {
             // Optional: store an HTML diagnostics view (useful for web-based inspection).
             String html = null;
             boolean htmlTruncated = false;
-            if (htmlOverride != null && !htmlOverride.isBlank()) {
+            if (renderHtml && htmlOverride != null && !htmlOverride.isBlank()) {
                 String trimmedOverride = htmlOverride.trim();
                 boolean trustedGeneratedHtml =
                         (trimmedOverride.startsWith("<!doctype html><html data-trace-redacted=\"1\"")
@@ -306,7 +314,7 @@ public class TraceSnapshotStore {
                                 + htmlEscape(String.valueOf(SafeRedactor.diagnosticValue("query", htmlOverride, 2000)))
                                 + "</pre>";
                 html = wrapHtmlIfNeeded(overrideHtml, id, tsIso, sid, traceId, requestId, snapshotReason, safe(method), snapshotPath, status, err);
-            } else if (htmlEnabled) {
+            } else if (renderHtml && htmlEnabled) {
                 try {
                     html = buildHtmlSnapshot(id, tsIso, sid, traceId, requestId, snapshotReason, safe(method), snapshotPath, status, err, mdc, trace);
                 } catch (Throwable ignore) {
@@ -317,7 +325,8 @@ public class TraceSnapshotStore {
                 }
             }
             if (html != null && html.length() > Math.max(1024, htmlMaxLen)) {
-                html = html.substring(0, Math.max(1024, htmlMaxLen)) + "\n<!-- truncated -->";
+                String marker = "\n<!-- truncated -->";
+                html = html.substring(0, Math.max(1024, htmlMaxLen) - marker.length()) + marker;
                 htmlTruncated = true;
             }
 
@@ -591,30 +600,10 @@ public class TraceSnapshotStore {
         if (value == null) {
             return null;
         }
-        if (isEventLabelKey(key)) {
+        if (SafeRedactor.isStandardEventLabelKey(key)) {
             return SafeRedactor.traceLabelOrFallback(value, "unknown");
         }
         return SafeRedactor.diagnosticValue("orch.events.v1." + key, value, maxValueLen);
-    }
-
-    private static boolean isEventLabelKey(String key) {
-        if (key == null || key.isBlank()) {
-            return false;
-        }
-        String k = key.toLowerCase(Locale.ROOT);
-        return k.equals("kind")
-                || k.equals("phase")
-                || k.equals("stage")
-                || k.equals("step")
-                || k.equals("component")
-                || k.equals("status")
-                || k.endsWith(".mode")
-                || k.endsWith(".planid")
-                || k.endsWith(".reasoncode")
-                || k.endsWith(".failureclass")
-                || k.endsWith(".exceptiontype")
-                || k.endsWith(".action")
-                || k.endsWith(".breadcrumbid");
     }
 
     private List<Map<String, Object>> buildTimeline(List<Map<String, Object>> events) {
@@ -953,6 +942,19 @@ public class TraceSnapshotStore {
                 "llm.request.lifecycle",
                 "llm.request.lifecycleDropped",
                 "llm.request.clientStartCoverage",
+                "factVerifier.input.evidenceChars",
+                "factVerifier.input.memoryChars",
+                "factVerifier.meta.status",
+                "factVerifier.meta.reused",
+                "factVerifier.classifier.status",
+                "factVerifier.terminalStage",
+                "factVerifier.terminalReason",
+                "factVerifier.corrective.attempts",
+                "factVerifier.corrective.firstStage",
+                "factVerifier.corrective.firstReason",
+                "factVerifier.corrective.stopReason",
+                "claimVerifier.sourceCoverage",
+                "claimVerifier.judge.disabledReason",
                 SelectionEntropyTraceSupport.SCHEMA,
                 SelectionEntropyTraceSupport.MODE,
                 SelectionEntropyTraceSupport.ALGORITHM_VERSION,
@@ -1033,7 +1035,46 @@ public class TraceSnapshotStore {
                 "llm.call.timeout.cancelMayInterruptIfRunning",
                 "llm.call.timeout.cancelAccepted",
                 "llm.call.timeout.futureCancelledState",
-                "llm.call.timeout.workerTerminationEvidence");
+                "llm.call.timeout.workerTerminationEvidence",
+                "chat.harmony.postprocess.decision",
+                "chat.harmony.postprocess.reason",
+                "chat.harmony.postprocess.degraded",
+                "chat.harmony.postprocess.weightedScore",
+                "chat.harmony.postprocess.evidenceCount",
+                "chat.harmony.postprocess.answerLength",
+                "chat.harmony.postprocess.sentenceCount",
+                "chat.harmony.postprocess.agentVisible",
+                "debug.ai.metrics.nextAction",
+                "debug.ai.metrics.nextReason",
+                "traceMemory.fingerprint.current",
+                "traceMemory.triggered",
+                "traceMemory.checkpoint.stage",
+                "traceMemory.checkpoint.phase",
+                "traceMemory.checkpoint.source",
+                "traceMemory.virtualCheckpoint.latestKey",
+                "traceMemory.virtualCheckpoint.latestStage",
+                "traceMemory.virtualCheckpoint.latestPhase",
+                "traceMemory.checkpoint.historySize",
+                "traceMemory.delta.changed",
+                "traceMemory.delta.changedCount",
+                "traceMemory.delta.droppedBreadcrumbCount",
+                "traceMemory.trigger.reason",
+                "traceMemory.recovery.action",
+                "traceMemory.recovery.route",
+                "traceMemory.recovery.routeDecision",
+                "traceMemory.recovery.policy.maxRounds",
+                "traceMemory.recovery.policy.minCitations",
+                "traceMemory.recovery.failureClass",
+                "traceMemory.recovery.quarantine",
+                "traceMemory.recovery.failSoft",
+                "traceMemory.recovery.retry",
+                "traceMemory.suspectPayload.isolated",
+                "traceMemory.suspectPayload.stage",
+                "traceMemory.suspectPayload.route",
+                "traceMemory.errorBreak.risk",
+                "traceMemory.cfvm.offered",
+                "traceMemory.cfvm.patternId",
+                "traceMemory.rawSnapshot.supabaseShadowCount");
     }
 
     private static String safeTraceKey(String key) {

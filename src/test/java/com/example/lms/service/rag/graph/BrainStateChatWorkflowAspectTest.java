@@ -22,7 +22,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -32,9 +33,77 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class BrainStateChatWorkflowAspectTest {
+    @Test void attachmentCaptureUsesExplicitFinalizedReferencesAndHonorsLateBudgetCancellation() throws Exception{
+        for(boolean cancelled:java.util.List.of(false,true)){
+            TraceStore.clear();TraceStore.put("finalAnswer.memorySaveAllowed",true);
+            var budget=new com.abandonware.ai.addons.budget.TimeBudget(10000);
+            com.abandonware.ai.addons.budget.TimeBudgetContext.set(budget);
+            try{
+                var graph=mock(GraphRagChunkingService.class);var authority=mock(GeneralGraphSourceAuthority.class);
+                when(authority.authorizeAttachmentCollection(any(),any(),anyLong(),org.mockito.ArgumentMatchers.eq(true))).thenReturn(true);
+                AtomicReference<Runnable> queued=new AtomicReference<>();
+                var aspect=new BrainStateChatWorkflowAspect(new BrainStateProperties(),graph,queued::set);
+                org.springframework.test.util.ReflectionTestUtils.setField(aspect,"sourceAuthority",authority);
+                var scope=scope(7);
+                var ref=new KgChunk.SourceRef("attachment:33333333-3333-3333-3333-333333333333",2);
+                var method=BrainStateChatWorkflowAspect.class.getMethod("captureFinalized",GeneralGraphScope.class,Long.class,Long.class,java.util.List.class);
+                method.invoke(aspect,scope,1L,2L,java.util.List.of(ref));
+                verify(graph,never()).ingestAttachmentSource(any(),any());
+                if(cancelled)budget.cancel();
+                queued.get().run();
+                verify(graph,times(cancelled?0:1)).ingestAttachmentSource(scope,ref);
+                if(cancelled)org.mockito.Mockito.verifyNoInteractions(authority);
+            }finally{com.abandonware.ai.addons.budget.TimeBudgetContext.clear();TraceStore.clear();}
+        }
+    }
+    private static GeneralGraphScope scope(long id) {
+        var session = new com.example.lms.domain.ChatSession("synthetic", "owner", "ANON");
+        session.setId(id);
+        return GeneralGraphScope.authorize(session, null, "owner").orElseThrow().withPolicy(1, true);
+    }
+
+    private static GraphRagChunkingService.IngestReport captureReport(String status, java.util.Map<String, Object> backend) {
+        return new GraphRagChunkingService.IngestReport(!"disabled".equals(status), "7", status,
+                1, 2, 1, 0, "", "", backend);
+    }
 
     @Test
-    void proceedsOnceAndCapturesReturnedAnswer() throws Throwable {
+    void nonThrowingReportsDoNotCertifyUnfinishedIndexing() {
+        var service = mock(GraphRagChunkingService.class);
+        var aspect = new BrainStateChatWorkflowAspect(new BrainStateProperties(), service, Runnable::run);
+        for (String outcome : java.util.List.of("failed", "disabled", "skipped", "partial_indexed")) {
+            TraceStore.clear();
+            when(service.ingestFinalizedTurn(any(), anyLong())).thenReturn(captureReport(outcome, java.util.Map.of()));
+            aspect.capture(scope(7), 11L);
+            assertEquals(outcome, TraceStore.get("retrieval.kg.brainState.capture.outcome"));
+            assertEquals(1L, TraceStore.getLong("retrieval.kg.brainState.capture.completionCount"));
+        }
+        TraceStore.clear();
+        when(service.ingestFinalizedTurn(any(), anyLong())).thenReturn(null);
+        aspect.capture(scope(7), 11L);
+        assertEquals("failed", TraceStore.get("retrieval.kg.brainState.capture.outcome"));
+        TraceStore.clear();
+    }
+
+    @Test
+    void mergedConversationReportPreservesPartialAndQueuedOutcomes() {
+        var queued = captureReport("indexed", java.util.Map.of("vectorStatus", "queued", "brainStateStatus", "recorded", "neo4jStatus", "written"));
+        var failed = captureReport("failed", java.util.Map.of());
+        var partial = captureReport("indexed", java.util.Map.of("vectorStatus", "queued", "neo4jStatus", "failed"));
+        assertEquals("queued", queued.captureOutcome());
+        assertEquals("partial_indexed", partial.captureOutcome());
+        for (String backendState : java.util.List.of("disabled", "unavailable", "no_report")) {
+            assertEquals("partial_indexed", captureReport("indexed", java.util.Map.of("brainStateStatus", "recorded", "neo4jStatus", backendState)).captureOutcome());
+        }
+        assertEquals("failed", GraphRagChunkingService.IngestReport.merge("7", "chat-workflow", java.util.List.of(failed, failed)).captureOutcome());
+        assertEquals("queued", GraphRagChunkingService.IngestReport.merge("7", "chat-workflow", java.util.List.of(queued, queued)).captureOutcome());
+        assertEquals("partial_indexed", GraphRagChunkingService.IngestReport.merge("7", "chat-workflow", java.util.List.of(queued, failed)).captureOutcome());
+        assertEquals("partial_indexed", GraphRagChunkingService.IngestReport.merge("7", "chat-workflow", java.util.List.of(partial, queued)).captureOutcome());
+        assertEquals("skipped", GraphRagChunkingService.IngestReport.merge("7", "chat-workflow", java.util.List.of()).captureOutcome());
+    }
+
+    @Test
+    void proceedsOnceAndCapturesOnlyAfterTranscriptCommit() throws Throwable {
         TraceStore.clear();
         GuardContextHolder.clear();
         TraceStore.put("finalAnswer.memorySaveAllowed", true);
@@ -52,8 +121,8 @@ class BrainStateChatWorkflowAspectTest {
             seenTrace.set(TraceStore.get("brain.test.contextHash"));
             seenGuard.set(GuardContextHolder.get());
             captured.countDown();
-            return null;
-        }).when(service).ingestConversationTurn("7", "hello", "answer");
+            return captureReport("indexed", java.util.Map.of("brainStateStatus", "recorded", "neo4jStatus", "written"));
+        }).when(service).ingestFinalizedTurn(any(), anyLong());
         Executor cleanWorker = command -> new Thread(() -> {
             try {
                 command.run();
@@ -69,6 +138,8 @@ class BrainStateChatWorkflowAspectTest {
         when(pjp.proceed()).thenReturn(result);
 
         Object out = aspect.captureConversationTurn(pjp);
+        org.mockito.Mockito.verifyNoInteractions(service);
+        aspect.captureFinalized(scope(7), 11L);
 
         assertSame(result, out);
         verify(pjp, times(1)).proceed();
@@ -117,7 +188,7 @@ class BrainStateChatWorkflowAspectTest {
                 observedTrace.set(TraceStore.get("brain.test.contextHash"));
                 observedGuard.set(GuardContextHolder.get());
                 throw new IllegalStateException("synthetic-brain-capture-failure");
-            }).when(service).ingestConversationTurn("73", "synthetic-user-capture", "synthetic-answer-capture");
+            }).when(service).ingestFinalizedTurn(any(), anyLong());
             BrainStateChatWorkflowAspect aspect = new BrainStateChatWorkflowAspect(
                     new BrainStateProperties(), service, controlledWorker);
             ProceedingJoinPoint pjp = mock(ProceedingJoinPoint.class);
@@ -127,6 +198,7 @@ class BrainStateChatWorkflowAspectTest {
             when(pjp.proceed()).thenReturn(result);
 
             assertSame(result, aspect.captureConversationTurn(pjp));
+            aspect.captureFinalized(scope(73), 11L);
             assertTrue(taskCompleted.await(5, TimeUnit.SECONDS), "async failure did not reach terminal completion");
             assertSame(ownedThread.get(), observedThread.get());
             assertFalse(Thread.currentThread() == observedThread.get());
@@ -148,10 +220,11 @@ class BrainStateChatWorkflowAspectTest {
             TraceStore.clear();
             TraceStore.put("finalAnswer.memorySaveAllowed", true);
             assertSame(result, aspect.captureConversationTurn(pjp));
+            aspect.captureFinalized(scope(73), 11L);
             assertEquals("rejected", TraceStore.get("retrieval.kg.brainState.capture.outcome"));
             assertEquals(1L, TraceStore.getLong("retrieval.kg.brainState.capture.completionCount"));
             verify(pjp, times(2)).proceed();
-            verify(service, times(1)).ingestConversationTurn("73", "synthetic-user-capture", "synthetic-answer-capture");
+            verify(service, times(1)).ingestFinalizedTurn(any(), anyLong());
         } finally {
             ownedExecutor.shutdownNow();
             try {
@@ -175,14 +248,13 @@ class BrainStateChatWorkflowAspectTest {
         when(pjp.proceed()).thenReturn(ChatResult.of("fallback answer", "model", true));
 
         aspect.captureConversationTurn(pjp);
+        aspect.captureFinalized(scope(7), 11L);
         TraceStore.put("finalAnswer.memorySaveAllowed", false);
         aspect.captureConversationTurn(pjp);
+        aspect.captureFinalized(scope(7), 11L);
 
         verify(pjp, times(2)).proceed();
-        verify(service, never()).ingestConversationTurn(
-                org.mockito.ArgumentMatchers.any(),
-                org.mockito.ArgumentMatchers.any(),
-                org.mockito.ArgumentMatchers.any());
+        verify(service, never()).ingestFinalizedTurn(any(), anyLong());
         TraceStore.clear();
     }
 
@@ -197,8 +269,9 @@ class BrainStateChatWorkflowAspectTest {
         when(pjp.proceed()).thenReturn(ChatResult.of("answer", "model", true));
 
         aspect.captureConversationTurn(pjp);
+        aspect.captureFinalized(scope(7), 11L);
 
-        verify(service, never()).ingestConversationTurn(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+        verify(service, never()).ingestFinalizedTurn(any(), anyLong());
     }
 
     @Test
@@ -215,10 +288,10 @@ class BrainStateChatWorkflowAspectTest {
         BrainStateProperties props = new BrainStateProperties();
         GraphRagChunkingService service = mock(GraphRagChunkingService.class);
         doThrow(new IllegalStateException("ownerToken=raw-brain-capture"))
-                .when(service).ingestConversationTurn(anyString(), anyString(), anyString());
+                .when(service).ingestFinalizedTurn(any(), anyLong());
         BrainStateChatWorkflowAspect aspect = new BrainStateChatWorkflowAspect(props, service, Runnable::run);
 
-        aspect.capture("session ownerToken=raw-session", "private user text", "private assistant text");
+        aspect.capture(scope(7), 11L);
 
         assertEquals("failed", TraceStore.get("retrieval.kg.brainState.capture.outcome"));
         assertEquals(Boolean.TRUE, TraceStore.get("retrieval.kg.brainState.capture.failed"));
@@ -237,10 +310,10 @@ class BrainStateChatWorkflowAspectTest {
         BrainStateProperties props = new BrainStateProperties();
         GraphRagChunkingService service = mock(GraphRagChunkingService.class);
         doThrow(new CancellationException("ownerToken=raw-cancelled-capture"))
-                .when(service).ingestConversationTurn(anyString(), anyString(), anyString());
+                .when(service).ingestFinalizedTurn(any(), anyLong());
         BrainStateChatWorkflowAspect aspect = new BrainStateChatWorkflowAspect(props, service, Runnable::run);
 
-        aspect.capture("session ownerToken=raw-session", "private user text", "private assistant text");
+        aspect.capture(scope(7), 11L);
 
         assertEquals("cancelled", TraceStore.get("retrieval.kg.brainState.capture.outcome"));
         assertEquals(1L, TraceStore.getLong("retrieval.kg.brainState.capture.completionCount"));
@@ -265,10 +338,11 @@ class BrainStateChatWorkflowAspectTest {
         when(pjp.proceed()).thenReturn(ChatResult.of("private assistant text", "model", true));
 
         aspect.captureConversationTurn(pjp);
+        aspect.captureFinalized(scope(7), 11L);
 
         assertEquals("rejected", TraceStore.get("retrieval.kg.brainState.capture.outcome"));
         assertEquals(1L, TraceStore.getLong("retrieval.kg.brainState.capture.completionCount"));
-        verify(service, never()).ingestConversationTurn(anyString(), anyString(), anyString());
+        verify(service, never()).ingestFinalizedTurn(any(), anyLong());
         assertFalse(String.valueOf(TraceStore.getAll()).contains("raw-rejection"));
         assertFalse(String.valueOf(TraceStore.getAll()).contains("private user text"));
         assertFalse(String.valueOf(TraceStore.getAll()).contains("private assistant text"));
@@ -294,11 +368,12 @@ class BrainStateChatWorkflowAspectTest {
         Thread.currentThread().interrupt();
         try {
             assertSame(result, aspect.captureConversationTurn(pjp));
+            aspect.captureFinalized(scope(73), 11L);
             assertTrue(Thread.currentThread().isInterrupted());
             assertEquals(0, submissions.get());
             assertEquals("cancelled", TraceStore.get("retrieval.kg.brainState.capture.outcome"));
             assertEquals(1L, TraceStore.getLong("retrieval.kg.brainState.capture.completionCount"));
-            verify(service, never()).ingestConversationTurn(anyString(), anyString(), anyString());
+            verify(service, never()).ingestFinalizedTurn(any(), anyLong());
         } finally {
             Thread.interrupted();
             TraceStore.clear();

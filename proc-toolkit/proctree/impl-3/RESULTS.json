@@ -1,0 +1,20 @@
+{
+  "tool": "proctree",
+  "impl": "impl-3",
+  "verdict": "GREEN",
+  "command": "python -B proc-toolkit\\_shared\\harness.py --tool proctree --impl impl-3",
+  "harness_exit": 0,
+  "passed": 5,
+  "total": 5,
+  "elapsed_ms": 633,
+  "peak_mb": 13.566,
+  "cases": {
+    "crash": "pass",
+    "zombie": "pass",
+    "timeout": "pass",
+    "permission": "pass",
+    "schema": "pass"
+  },
+  "strategy": "kahn-topo+residual",
+  "note": "cycle_pids 10,11 in_cycle=true; leftover 9999 residual_count=1 + zombie errors; hang_ms 30000 > 800 emitted timeout without waiting"
+}

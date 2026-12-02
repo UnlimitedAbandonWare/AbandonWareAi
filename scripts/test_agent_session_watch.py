@@ -2,6 +2,8 @@
 """test_agent_session_watch.py — synthetic-fixture tests for the shared
 agent session watchdog. No real session stores are read; every case builds a
 temp rollout file."""
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -9,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_session_watch as w  # noqa: E402
@@ -272,7 +275,7 @@ class Discovery(unittest.TestCase):
     def test_stores_shape(self):
         stores = w.discover_stores()
         agents = {s["agent"] for s in stores}
-        self.assertEqual(agents, {"codex", "grok", "devin", "cline"})
+        self.assertEqual(agents, {"codex", "grok", "devin", "agy", "cline"})
         for s in stores:
             self.assertIn("present", s)
             self.assertIn("sessionFiles", s)
@@ -322,6 +325,125 @@ class Advise(unittest.TestCase):
     def test_advise_auto_skips_without_auto(self):
         out = w.advise_auto_findings({"sessions": [{"findings": []}]})
         self.assertEqual("skipped", out["status"])
+
+
+
+
+class DevinStoreFixes(unittest.TestCase):
+    def test_devin_sessions_db_root_or_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            self.assertFalse(w.devin_sessions_db_present(home))
+            self.assertEqual(
+                "sessions_db=%s" % w.devin_sessions_db_present(home),
+                "sessions_db=False")
+            cli = home / "cli"
+            cli.mkdir()
+            (cli / "sessions.db").write_bytes(b"")
+            self.assertTrue(w.devin_sessions_db_present(home))
+            self.assertEqual(
+                "sessions_db=%s" % w.devin_sessions_db_present(home),
+                "sessions_db=True")
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "sessions.db").write_bytes(b"")
+            self.assertTrue(w.devin_sessions_db_present(home))
+            self.assertEqual(
+                "sessions_db=%s" % w.devin_sessions_db_present(home),
+                "sessions_db=True")
+
+    def test_iter_devin_includes_cli_summaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "cli" / "summaries").mkdir(parents=True)
+            (home / "summaries").mkdir()
+            (home / "cli" / "transcripts").mkdir(parents=True)
+            (home / "cli" / "summaries" / "cli-note.md").write_text("a", encoding="utf-8")
+            (home / "summaries" / "root-note.md").write_text("b", encoding="utf-8")
+            (home / "cli" / "transcripts" / "turn.jsonl").write_text("{}", encoding="utf-8")
+            names = {path.name for path in w.iter_generic_files(home, "devin")}
+            self.assertIn("cli-note.md", names)
+            self.assertIn("root-note.md", names)
+            self.assertIn("turn.jsonl", names)
+
+    def test_devin_lock_pileup_thresholds(self):
+        self.assertIsNone(w.devin_lock_pileup_finding(0))
+        self.assertIsNone(w.devin_lock_pileup_finding(20))
+        warn = w.devin_lock_pileup_finding(21)
+        self.assertEqual(warn["pattern"], "P15")
+        self.assertEqual(warn["name"], "devin-lock-pileup")
+        self.assertEqual(warn["severity"], "warn")
+        self.assertEqual(w.devin_lock_pileup_finding(100)["severity"], "warn")
+        auto = w.devin_lock_pileup_finding(101)
+        self.assertEqual(auto["severity"], "auto")
+        self.assertEqual(auto["name"], "devin-lock-pileup")
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            lock_dir = home / "cli" / "session_locks"
+            lock_dir.mkdir(parents=True)
+            for i in range(21):
+                (lock_dir / ("s%d.lock" % i)).write_text("1", encoding="ascii")
+            (lock_dir / "note.txt").write_text("x", encoding="ascii")
+            self.assertEqual(w.count_devin_locks(home), 21)
+            found = w.devin_lock_pileup_finding(w.count_devin_locks(home))
+            self.assertEqual(found["severity"], "warn")
+            self.assertEqual(found["evidence"]["lockFiles"], 21)
+
+
+class OmniWatch(unittest.TestCase):
+    def test_scan_generic_skips_non_dict_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = write(tmp, "transcript.jsonl",
+                      ['"just a string"',
+                       '{"type":"PLANNER_RESPONSE","tool_calls":'
+                       '[{"name":"view_file"},{"name":"run_command"}]}',
+                       '123',
+                       '[1, 2]'])
+            r = w.scan_generic(p, "agy", 0, 400000)
+            self.assertEqual(r["stats"]["lines"], 4)
+            self.assertEqual(r["findings"], [])
+            self.assertEqual(r["stats"]["toolCalls"], 2)
+            self.assertEqual(r["stats"]["tools"],
+                             {"view_file": 1, "run_command": 1})
+            self.assertEqual(r["stats"]["toolKind"], "tools")
+
+    def test_scan_generic_devin_md_roles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = write(tmp, "history_x.md",
+                      ["=== MESSAGE 0 - System ===", "body",
+                       "=== MESSAGE 1 - User ===", "body",
+                       "=== MESSAGE 2 - Tool ===", "body",
+                       "=== MESSAGE 3 - Tool ===", "body"])
+            r = w.scan_generic(p, "devin", 0, 400000)
+            self.assertEqual(r["findings"], [])
+            self.assertEqual(r["stats"]["tools"]["msg:Tool"], 2)
+            self.assertEqual(r["stats"]["toolKind"], "types")
+
+    def test_discover_stores_includes_agy(self):
+        stores = w.discover_stores()
+        agy = [s for s in stores if s["agent"] == "agy"]
+        self.assertEqual(len(agy), 1)
+        self.assertIn("present", agy[0])
+        self.assertIn("sessionFiles", agy[0])
+        self.assertTrue(any("summaries_db" in n or "history" in n
+                            for n in agy[0]["notes"]))
+
+    def test_omni_summary_contract(self):
+        argv = ["agent_session_watch.py", "summary", "--json",
+                "--since-hours", "24", "--max-files", "2",
+                "--max-file-mb", "1", "--max-lines", "5000"]
+        buf = io.StringIO()
+        with patch.object(sys, "argv", argv):
+            with contextlib.redirect_stdout(buf):
+                rc = w.main()
+        self.assertEqual(rc, 0)
+        report = json.loads(buf.getvalue())
+        for key in ("stores", "topToolsOverall", "toolsByAgent",
+                    "anomalies", "filesScanned"):
+            self.assertIn(key, report)
+        for agent in ("codex", "agy", "devin"):
+            self.assertIn(agent, report["stores"])
+            self.assertIn(agent, report["toolsByAgent"])
 
 
 if __name__ == "__main__":

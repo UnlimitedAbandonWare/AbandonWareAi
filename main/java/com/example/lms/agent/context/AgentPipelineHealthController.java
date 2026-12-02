@@ -155,11 +155,17 @@ public class AgentPipelineHealthController {
         List<Map<String, Object>> externalEvidence = externalEvidence();
 
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("capturedAt", LocalDateTime.now().toString());
-        out.put("memoryGate", memoryGate);
-        out.put("debugOverview", debugOverview(memoryGate, laneStates, debugEventHealth, debugAiMetrics,
+        List<Map<String, Object>> overview = debugOverview(memoryGate, laneStates, debugEventHealth, debugAiMetrics,
                 modelRuntime, answerOutput, traceSnapshotHealth, providerStates, providerRuntime, failSoftLadder,
-                externalEvidence));
+                externalEvidence);
+        String topStatus = overview.isEmpty() ? OK : statusValue(overview.get(0).get("status"));
+        String topReason = overview.isEmpty() ? "healthy"
+                : firstNonBlank(stringValue(overview.get(0).get("reason")), "healthy");
+        out.put("capturedAt", LocalDateTime.now().toString());
+        out.put("status", topStatus);
+        out.put("reason", topReason);
+        out.put("memoryGate", memoryGate);
+        out.put("debugOverview", overview);
         out.put("lanes", laneStates);
         out.put("debugEventHealth", debugEventHealth);
         out.put("debugAiMetrics", debugAiMetrics);
@@ -1415,6 +1421,7 @@ public class AgentPipelineHealthController {
             int ageMinutes = freshness.ageMinutes();
             int staleAfterMinutes = freshness.staleAfterMinutes();
             boolean stale = freshness.stale();
+            boolean freshnessUnknown = freshness.unknown();
             boolean storesRawAppNames = root.path("storesRawAppNames").asBoolean(false);
             boolean storesAppNames = root.path("storesAppNames").asBoolean(storesRawAppNames);
             boolean storesWindowTitles = root.path("storesWindowTitles").asBoolean(false);
@@ -1424,7 +1431,7 @@ public class AgentPipelineHealthController {
             int secretHits = countValue(root.path("secretHits"))
                     + countValue(root.path("rawSecretPatternHits"));
             String evidenceNeeded = computerUseEvidenceNeeded(ok, reachable, guiOnly, noTerminalAutomation,
-                    supportingOnly, stale, countOnly, secretHits);
+                    supportingOnly, stale, freshnessUnknown, countOnly, secretHits);
             row.put("status", evidenceNeeded == null ? OK : WARN);
             row.put("reachable", reachable);
             row.put("guiOnly", guiOnly);
@@ -1435,6 +1442,8 @@ public class AgentPipelineHealthController {
             row.put("generatedAt", generatedAtOrCheckedAt(root));
             row.put("ageMinutes", ageMinutes);
             row.put("staleAfterMinutes", staleAfterMinutes);
+            row.put("freshnessStatus", freshness.status().name());
+            row.put("freshnessReason", freshness.reason());
             row.put("countOnly", countOnly);
             row.put("storesAppNames", storesAppNames);
             row.put("storesRawAppNames", storesRawAppNames);
@@ -1463,6 +1472,7 @@ public class AgentPipelineHealthController {
                                                     boolean noTerminalAutomation,
                                                     boolean supportingOnly,
                                                     boolean stale,
+                                                    boolean freshnessUnknown,
                                                     boolean countOnly,
                                                     int secretHits) {
         if (secretHits > 0) {
@@ -1479,6 +1489,9 @@ public class AgentPipelineHealthController {
         }
         if (!countOnly) {
             return "computer_use_privacy_boundary_incomplete";
+        }
+        if (freshnessUnknown) {
+            return "computer_use_freshness_unknown";
         }
         if (stale) {
             return "computer_use_smoke_stale";
@@ -1525,6 +1538,7 @@ public class AgentPipelineHealthController {
             int ageMinutes = freshness.ageMinutes();
             int staleAfterMinutes = freshness.staleAfterMinutes();
             boolean stale = freshness.stale();
+            boolean freshnessUnknown = freshness.unknown();
             String statusClass = firstNonBlank(safeTraceLabel(root.path("statusClass").asText("")),
                     proofStripReady ? "proof_strip_visible" : "unknown");
             String errorClass = firstNonBlank(safeTraceLabel(root.path("errorClass").asText("")), "none");
@@ -1536,7 +1550,7 @@ public class AgentPipelineHealthController {
             boolean publicListenerUnreachable = browserPublicListenerUnreachable(publicDomain, localhost, reachable,
                     statusClass, root.path("evidenceNeeded").asText(""));
             String evidenceNeeded = browserEvidenceNeeded(ok, reachable, targetAccepted, screenshotCaptured, stale,
-                    secretHits, root.path("evidenceNeeded").asText(""), publicListenerUnreachable);
+                    freshnessUnknown, secretHits, root.path("evidenceNeeded").asText(""), publicListenerUnreachable);
             row.put("evidenceScope", browserEvidenceScope(publicDomain, localhost));
             row.put("status", evidenceNeeded == null ? OK : WARN);
             row.put("reachable", reachable);
@@ -1553,6 +1567,8 @@ public class AgentPipelineHealthController {
             row.put("ageMinutes", ageMinutes);
             row.put("staleAfterMinutes", staleAfterMinutes);
             row.put("stale", stale);
+            row.put("freshnessStatus", freshness.status().name());
+            row.put("freshnessReason", freshness.reason());
             row.put("secretHits", secretHits);
             row.put("evidenceNeeded", evidenceNeeded);
             String recommendedNextAction = evidenceNeeded == null
@@ -1584,6 +1600,7 @@ public class AgentPipelineHealthController {
                                                 boolean targetAccepted,
                                                 boolean screenshotCaptured,
                                                 boolean stale,
+                                                boolean freshnessUnknown,
                                                 int secretHits,
                                                 String reportedEvidenceNeeded,
                                                 boolean publicListenerUnreachable) {
@@ -1595,6 +1612,9 @@ public class AgentPipelineHealthController {
         }
         if (!ok) {
             return firstNonBlank(safeTraceLabel(reportedEvidenceNeeded), "browser_session_evidence_needed");
+        }
+        if (freshnessUnknown) {
+            return "browser_ui_freshness_unknown";
         }
         if (stale) {
             return "browser_ui_smoke_stale";

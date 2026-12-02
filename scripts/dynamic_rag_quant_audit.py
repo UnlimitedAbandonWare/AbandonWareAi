@@ -481,10 +481,11 @@ class AuditInputs:
     git_status_input: Path
     harmony_input: Path
     test_tree_input: Path
-    dup_fqcn_input: Path
+    dup_fqcn_input: Path | None
     closure_wave_registry: Path
     git_skip_worktree_input: Path | None = None
     candidate_cap: int = DEFAULT_CANDIDATE_CAP
+    retained_java_manifest: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -1681,9 +1682,50 @@ def _validate_duplicate_input(payload: dict[str, Any]) -> dict[str, Any]:
     return normalized_payload
 
 
+def _retired_duplicate_fqcn_payload() -> dict[str, Any]:
+    """Zero-collision payload used when the :app exclusion generator no longer
+    runs (java_clean holds no compiled sources)."""
+    payload: dict[str, Any] = {
+        "schemaVersion": DUP_FQCN_SCHEMA,
+        "status": "current",
+        "generatedAt": "1970-01-01T00:00:00Z",
+        "mode": "retired",
+        "filter": "none",
+        "action": "none",
+        "duplicateFqcnSourceCollisionCount": 0,
+        "duplicateFqcnGeneratedExcludeCount": 0,
+        "duplicateFqcnHardExcludeCount": 0,
+        "duplicateFqcnPackagedActiveCount": 0,
+        "duplicateFqcnActiveCount": 0,
+        "collisions": [],
+    }
+    payload["semanticHash"] = _duplicate_semantic_hash(payload)
+    return payload
+
+
+def _retained_java_paths(manifest: Path) -> tuple[str, ...]:
+    payload = _read_required_bytes(manifest)
+    try:
+        owners = json.loads(payload)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise AuditContractError("required-input-malformed") from exc
+    if not isinstance(owners, dict) or owners.keys() != {"root", "app"} or owners["app"] != []:
+        raise AuditContractError("required-input-malformed")
+    paths = owners["root"]
+    if not isinstance(paths, list):
+        raise AuditContractError("required-input-malformed")
+    normalized_paths = tuple(_normalize_repo_path(path) for path in paths)
+    if any(not path.startswith("main/java/") or not path.endswith(".java") for path in normalized_paths):
+        raise AuditContractError("required-input-malformed")
+    if len(normalized_paths) != len({path.casefold() for path in normalized_paths}):
+        raise AuditContractError("path-case-collision")
+    return normalized_paths
+
+
 def _scan_active_java(
     root: Path,
     active_roots: Sequence[str],
+    retained_manifest: Path | None = None,
 ) -> tuple[dict[str, Any], ...]:
     normalized_inputs = tuple(_normalize_repo_path(value) for value in active_roots)
     if len(normalized_inputs) != len(set(value.casefold() for value in normalized_inputs)):
@@ -1694,15 +1736,18 @@ def _scan_active_java(
         raise AuditContractError("active-root-missing")
 
     root_resolved = Path(root).resolve(strict=True)
+    retained_paths = _retained_java_paths(retained_manifest) if retained_manifest is not None else None
     records: list[dict[str, Any]] = []
     seen_paths: dict[str, str] = {}
-    for relative_root in ACTIVE_JAVA_ROOTS:
+    scan_roots = ACTIVE_JAVA_ROOTS if retained_paths is None else ("main/java",)
+    for relative_root in scan_roots:
         source_set = ACTIVE_SOURCE_SET_BY_ROOT[relative_root]
         source_root = _safe_resolved_child(root_resolved, relative_root, require_exists=True)
         if not source_root.is_dir():
             raise AuditContractError("active-root-missing")
         try:
-            candidates = list(source_root.rglob("*.java"))
+            candidates = (list(source_root.rglob("*.java")) if retained_paths is None
+                          else [root_resolved.joinpath(*PurePosixPath(path).parts) for path in retained_paths])
         except OSError as exc:
             raise AuditContractError("active-root-missing") from exc
         for candidate in candidates:
@@ -2497,16 +2542,22 @@ def build_audit(inputs: AuditInputs, now: datetime) -> AuditBundle:
         if not any(row["path"].casefold().startswith(prefix) for prefix in INACTIVE_JAVA_PREFIXES)
     )
     manifest = _public_manifest_rows(manifest)
-    java_records = _scan_active_java(root, inputs.active_java_roots)
+    java_records = _scan_active_java(root, inputs.active_java_roots, inputs.retained_java_manifest)
 
     harmony_payload = load_required_input(Path(inputs.harmony_input), now)
     test_tree_payload = load_required_input(Path(inputs.test_tree_input), now)
-    duplicate_payload = load_required_input(
-        Path(inputs.dup_fqcn_input), now, require_freshness=False
-    )
+    if inputs.dup_fqcn_input is None:
+        # :app no longer compiles java_clean; the duplicate-FQCN exclusion
+        # machinery was retired, so the evidence input is a synthesized
+        # zero-collision payload rather than a generated file.
+        duplicates = _retired_duplicate_fqcn_payload()
+    else:
+        duplicate_payload = load_required_input(
+            Path(inputs.dup_fqcn_input), now, require_freshness=False
+        )
+        duplicates = _validate_duplicate_input(duplicate_payload)
     harmony = _validate_harmony_input(harmony_payload)
     test_tree = _validate_test_tree_input(test_tree_payload)
-    duplicates = _validate_duplicate_input(duplicate_payload)
 
     source_set_hash = _source_set_configuration_hash()
     baseline_id = _compute_baseline_id(
@@ -5202,6 +5253,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = _RedactedArgumentParser(description="Generate the structural design audit bundle")
     parser.add_argument("--root", required=True)
     parser.add_argument("--active-java-root", action="append", required=True)
+    parser.add_argument("--retained-java-manifest")
     parser.add_argument("--git-head-input", required=True)
     parser.add_argument("--git-branch-input", required=True)
     parser.add_argument("--git-paths-input", required=True)
@@ -5209,7 +5261,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--git-skip-worktree-input", required=True)
     parser.add_argument("--harmony-input", required=True)
     parser.add_argument("--test-tree-input", required=True)
-    parser.add_argument("--dup-fqcn-input", required=True)
+    parser.add_argument("--dup-fqcn-input", default=None)
     parser.add_argument("--closure-wave-registry", required=True)
     parser.add_argument("--metrics-output", required=True)
     parser.add_argument("--baseline-output", required=True)
@@ -5232,12 +5284,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             git_skip_worktree_input=_argument_path(root, args.git_skip_worktree_input),
             harmony_input=_argument_path(root, args.harmony_input),
             test_tree_input=_argument_path(root, args.test_tree_input),
-            dup_fqcn_input=_argument_path(root, args.dup_fqcn_input),
+            dup_fqcn_input=(
+                _argument_path(root, args.dup_fqcn_input)
+                if args.dup_fqcn_input
+                else None
+            ),
             closure_wave_registry=_fixed_registry_argument_path(
                 root,
                 args.closure_wave_registry,
             ),
             candidate_cap=args.candidate_cap,
+            retained_java_manifest=(
+                _argument_path(root, args.retained_java_manifest) if args.retained_java_manifest else None
+            ),
         )
         outputs = AuditOutputs(
             metrics_output=_fixed_output_argument_path(

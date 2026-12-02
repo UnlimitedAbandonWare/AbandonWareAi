@@ -43,6 +43,15 @@ UPLIFT_THRESHOLDS = {
 _HASH = re.compile(r"^sha256:[0-9a-f]{64}$")
 _SECRET_KEY = re.compile(r"(?:api[_-]?key|token|secret|authorization|password|credential)", re.I)
 _SECRET_VALUE = re.compile(r"(?:sk-[a-z0-9_-]{8,}|bearer\s+\S+|-----begin\s+(?:rsa |ec )?private key-----)", re.I)
+_WHITESPACE_RUN = re.compile(r"\s+")
+
+
+def _secret_value_hit(value: str) -> bool:
+    """Also flag token-shaped secrets split by inserted whitespace."""
+    if _SECRET_VALUE.search(value):
+        return True
+    compact = _WHITESPACE_RUN.sub("", value)
+    return compact != value and _SECRET_VALUE.search(compact) is not None
 _SUPABASE_SCOPE_FIELDS = frozenset({
     "evidenceId", "directness", "authority", "freshness", "independenceGroup",
     "verificationAction", "projectRefHash", "readOnly", "observedAt", "toolTraceRef",
@@ -181,7 +190,7 @@ def _secret_scan_reason(value: Any) -> str | None:
             return "secret-pattern-risk"
         if _SECRET_KEY.search(key) and key not in {"evidenceSnapshotHash", "fixtureDeckHash"}:
             return "secret-like-content"
-        if isinstance(current, str) and _SECRET_VALUE.search(current):
+        if isinstance(current, str) and _secret_value_hit(current):
             return "secret-like-content"
         if isinstance(current, dict):
             queue.extend((item, str(item_key), depth + 1) for item_key, item in current.items())
@@ -194,7 +203,7 @@ def _unsafe_secret_reason(payload: dict[str, Any]) -> str | None:
     """Check output-reflected identifiers before a bounded generic traversal."""
     for name in ("rubricVersion", "fixtureDeckHash"):
         value = payload.get(name)
-        if isinstance(value, str) and _SECRET_VALUE.search(value):
+        if isinstance(value, str) and _secret_value_hit(value):
             return "secret-like-content"
     return _secret_scan_reason(payload)
 

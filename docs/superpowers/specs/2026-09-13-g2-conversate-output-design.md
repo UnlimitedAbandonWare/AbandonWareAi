@@ -1,4 +1,5 @@
 # G2 Conversate 출력 연결
+> DOC-TIER: T3 · device=even-g2 · MRBD 범위 밖(geometry/hardware 적용 금지, MRBD=600x600) · SSOT docs/agents-rules/DEMO1-DOC-TIER.md
 
 상태: 진행하지 않음. 2026-09-13 사용자가 대상은 G2가 아니라 Meta Ray-Ban Display이며, G2 Conversate는 참고할 기능이라고 정정했다. G2 SDK·Simulator 설치나 G2 소스 구현은 승인되지 않았고 수행하지 않았다. 아래 내용은 채택되지 않은 제안 기록으로만 보존한다. 현재 실행 대상은 기존 Meta Conversate 앱과 그 기기 설치 경로다.
 

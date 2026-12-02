@@ -1,6 +1,6 @@
 ---
-name: verify_boot
-description: Use when deriving or running Desktop/Mac mini/Notebook boot
+name: verify-boot
+description: "Use when deriving or running Desktop/Mac mini/Notebook boot · 부팅 검증"
 ---
 
 # Verify Boot
@@ -12,7 +12,7 @@ Run through the launcher:
 ```powershell
 @{
   nodeRole = "desktop"
-  root = "C:\AbandonWare\demo-1\demo-1\src"
+  root = "<repo>"
   audit_log = "logs\awx-mcp-audit.ndjson"
 } | ConvertTo-Json -Depth 20 -Compress |
   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\awx_mcp_toolbox.ps1 -Tool verify_boot

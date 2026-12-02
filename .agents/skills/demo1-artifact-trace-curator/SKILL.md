@@ -1,6 +1,6 @@
 ---
 name: demo1-artifact-trace-curator
-description: "Use when files remain under an explicit demo-1 data/agent-handoff"
+description: "Use when files remain under an explicit demo-1 data/agent-handoff · 산출물 정리"
 ---
 
 # Demo1 Artifact Trace Curator

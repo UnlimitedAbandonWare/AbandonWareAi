@@ -36,6 +36,9 @@ public class ConversateAnswerPipeline {
     private final ConversateLocalCardGenerator generator;
     private com.example.lms.service.ChatService sharedRag;
     private ConversateApiCueService cues;
+    private volatile boolean searchEnabled=true;
+    /** DEVIN 20261013 W5: search.enabled=false means zero web-search decisions/calls. */
+    void searchEnabled(boolean enabled){this.searchEnabled=enabled;}
     void apiCues(ConversateApiCueService cues){this.cues=cues;}
     boolean usesApiCues(){return cues!=null;}
     void sharedRag(com.example.lms.service.ChatService service){this.sharedRag=service;}
@@ -48,6 +51,10 @@ public class ConversateAnswerPipeline {
     /** Server-selected public entry: no private vector corpus or prepared materials. */
     public Outcome answerPublicDisplay(String question,List<String> context,long now,String requestId){
         return answerLive(question,context,List.of(),now,"glasses_input",requestId,true,false);
+    }
+    public Outcome answerPublicDisplay(String question,List<String> context,long now,String requestId,boolean forceHint,LensDisplayPrefs.AutoVoiceTrigger options){
+        if(cues!=null)return cues.answer(question,context,List.of(),true,forceHint,options.hintChars(),null,options);
+        return answerLive(question,context,List.of(),now,"glasses_input",requestId,true,forceHint,options.hintChars());
     }
     public Outcome answerPublicDisplayDirect(String question,String requestId){
         return cues==null?new Outcome("OPENAI_DIRECT_ERROR",null):cues.answerDirectOpenAi(question,requestId);
@@ -72,8 +79,8 @@ public class ConversateAnswerPipeline {
                 .memoryMode("ephemeral").sessionId(null).understandingEnabled(false).useRag(true)
                 .history(context.stream().limit(4).map(text->new com.example.lms.dto.ChatRequestDto.Message("user",text)).toList()).build();
         if(publicDisplay){
-            boolean web=SOURCE_REQUEST.matcher(question).find()
-                    ||SEARCH_DECISIONS.decide(question,SearchMode.AUTO,null,3,false).shouldSearch();
+            boolean web=searchEnabled&&(SOURCE_REQUEST.matcher(question).find()
+                    ||SEARCH_DECISIONS.decide(question,SearchMode.AUTO,null,3,false).shouldSearch());
             request.setUseRag(false);request.setUseWebSearch(web);request.setMaxTokens(192);
             request.setSearchMode(web?SearchMode.AUTO:SearchMode.OFF);
         }
@@ -84,7 +91,7 @@ public class ConversateAnswerPipeline {
         if(result==null||result.content()==null||result.content().isBlank())return ask("RAG_EMPTY","답변이 비어 있습니다. 다시 확인해 주세요.",System.currentTimeMillis());
         String text=result.content().replace("<!-- rag-control-projection:v1 -->","").strip();
         if(text.codePointCount(0,text.length())>15360)return ask("RAG_TOO_LONG","응답이 표시 한도를 넘었습니다. 질문 범위를 좁혀 주세요.",System.currentTimeMillis());
-        var pages=new ArrayList<String>();for(int from=0;from<text.length();){int end=text.offsetByCodePoints(from,Math.min(120,text.codePointCount(from,text.length())));pages.add(text.substring(from,end));from=end;}
+        var pages=detailPages(text);
         var ids=new ArrayList<String>();var titles=new ArrayList<String>();
         for(var evidence:result.evidenceMetadata()){
             if(ids.size()==4)break;
@@ -184,6 +191,11 @@ public class ConversateAnswerPipeline {
             if(count==1){tokens[token]=only;return String.join(" ",tokens);}
         }
         return query;
+    }
+    /** Lens card paging contract: <=128 pages, each <=120 code points, head first (Card.detailPages). */
+    static List<String> detailPages(String text){
+        var pages=new ArrayList<String>();for(int from=0;from<text.length();){int end=text.offsetByCodePoints(from,Math.min(120,text.codePointCount(from,text.length())));pages.add(text.substring(from,end));from=end;}
+        return pages;
     }
     private static Outcome ask(String reason,String text,long now){return new Outcome(reason,new ConversateSessionService.Card(text.isEmpty()?"HOLD":"ASK","CLARIFICATION",text,List.of(),now+20_000));}
     private static long elapsed(long began){return java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-began);}

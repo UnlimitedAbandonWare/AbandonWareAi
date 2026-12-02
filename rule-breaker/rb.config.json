@@ -1,0 +1,63 @@
+{
+  "name": "Rule Breaker Three-Way Long-Tail Query Branch",
+  "port": 18290,
+  "dataDir": "var",
+  "loop": {
+    "maxIterations": 4,
+    "acceptScore": 0.75,
+    "finalVerifyWithSol": true,
+    "positiveCandidates": 3
+  },
+  "agents": {
+    "positive": {
+      "role": "bold explorer + local secret gatekeeper",
+      "gpu": "RTX 3060 (index 0, display attached)",
+      "provider": "ollama",
+      "baseUrl": "http://127.0.0.1:11437",
+      "model": "qwen3.5:9b",
+      "temperature": 1.05,
+      "topP": 0.95,
+      "numCtx": 16384,
+      "explorationStrength": "high",
+      "webSearch": true,
+      "persona": "personas/positive.md",
+      "vramBudgetMiB": 9500
+    },
+    "negative": {
+      "role": "counterexample / failure / security / structural-risk verifier (evidence required)",
+      "provider": "codex-oauth",
+      "model": "gpt-6.2-sol",
+      "reasoningEffort": "ultra",
+      "temperature": 0.2,
+      "persona": "personas/negative.md",
+      "fallbacks": [
+        { "provider": "openai-api", "model": "gpt-6.2-sol", "keyEnv": "OPENAI_API_KEY", "baseUrl": "https://api.openai.com/v1" },
+        { "provider": "gemini-api", "model": "gemini-3-pro", "keyEnv": "GEMINI_API_KEY", "baseUrl": "https://generativelanguage.googleapis.com/v1beta/openai" }
+      ],
+      "neverUse": ["groq"]
+    },
+    "neutral": {
+      "role": "integration judge, coder, test-based arbiter, self-fix reviewer (Hermes main model)",
+      "gpu": "RTX 3090 (index 1)",
+      "provider": "ollama",
+      "baseUrl": "http://127.0.0.1:11438",
+      "model": "hermes4:14b-q5",
+      "keepAlive": -1,
+      "temperature": 0.25,
+      "topP": 0.9,
+      "numCtx": 32768,
+      "persona": "personas/neutral.md",
+      "vramBudgetMiB": 18000
+    }
+  },
+  "policy": {
+    "hardDeny": ["git push", "git add -A", "git reset --hard", "git clean", "rm -rf /", "Remove-Item -Recurse C:\\", "DROP DATABASE", "DROP TABLE", "TRUNCATE", "format ", "Stop-Process", "taskkill"],
+    "needsUserOk": ["DELETE FROM", "ALTER TABLE", "schtasks", "Restart-Service", "npm publish"],
+    "secretEnvNames": ["DB_PASSWORD", "SPRING_DATASOURCE_PASSWORD", "OPENAI_API_KEY", "GEMINI_API_KEY", "NEO4J_PASSWORD"]
+  },
+  "codex": {
+    "bin": "codex",
+    "gateScript": "C:\\Users\\nninn\\grokbot-tools\\agent-pool\\pc_codex_gate.ps1",
+    "timeoutSec": 900
+  }
+}

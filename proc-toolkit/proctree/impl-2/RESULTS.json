@@ -1,0 +1,42 @@
+{
+    "tool":  "proctree",
+    "impl":  "impl-2",
+    "passed":  5,
+    "total":  5,
+    "elapsed_ms":  739,
+    "peak_mb":  13.355,
+    "verdict":  "GREEN",
+    "cases":  [
+                  {
+                      "case":  "crash",
+                      "passed":  true,
+                      "exit_code":  0,
+                      "reason":  "ok"
+                  },
+                  {
+                      "case":  "zombie",
+                      "passed":  true,
+                      "exit_code":  0,
+                      "reason":  "ok"
+                  },
+                  {
+                      "case":  "timeout",
+                      "passed":  true,
+                      "exit_code":  0,
+                      "reason":  "ok"
+                  },
+                  {
+                      "case":  "permission",
+                      "passed":  true,
+                      "exit_code":  0,
+                      "reason":  "ok"
+                  },
+                  {
+                      "case":  "schema",
+                      "passed":  true,
+                      "exit_code":  0,
+                      "reason":  "ok"
+                  }
+              ],
+    "verify_cmd":  "python -B proc-toolkit\\_shared\\harness.py --tool proctree --impl impl-2"
+}

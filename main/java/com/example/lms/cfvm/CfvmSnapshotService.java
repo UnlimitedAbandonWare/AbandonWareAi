@@ -7,20 +7,31 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 @Service
 public class CfvmSnapshotService {
     private static final Logger log = LoggerFactory.getLogger(CfvmSnapshotService.class);
+    private static final int DEFAULT_MAX_RETAINED = 200;
+    private static final int MAX_PRUNE_PASSES = 8;
 
     private final ObjectMapper mapper;
     private final ObjectProvider<RawMatrixBuffer> bufferProvider;
     private final ObjectProvider<CfvmSnapshotRepository> repositoryProvider;
+
+    @Value("${cfvm.snapshot.max-retained:200}")
+    private int maxRetained = DEFAULT_MAX_RETAINED;
 
     @Autowired
     public CfvmSnapshotService(ObjectProvider<RawMatrixBuffer> bufferProvider,
@@ -96,7 +107,9 @@ public class CfvmSnapshotService {
             snapshot.setDominantSlot(dominantSlot(weights));
             snapshot.setSessionHash(SafeRedactor.hashValue(sessionId));
             repository.save(snapshot);
+            int prunedCount = pruneExcessSnapshots(repository);
             TraceStore.put("cfvm.snapshot.saved", true);
+            TraceStore.put("cfvm.snapshot.prunedCount", prunedCount);
             TraceStore.put("cfvm.snapshot.dominantSlot", snapshot.getDominantSlot());
             TraceStore.put("cfvm.snapshot.vectorWrite.enabled", false);
             TraceStore.put("cfvm.snapshot.vectorWrite.skipped", "jpa_snapshot_only");
@@ -107,6 +120,48 @@ public class CfvmSnapshotService {
             TraceStore.put("cfvm.snapshot.save.error", e.getClass().getSimpleName());
             log.debug("[AWX][cfvm] snapshot save failed type={}", e.getClass().getSimpleName());
         }
+    }
+
+    void setMaxRetained(int maxRetained) {
+        this.maxRetained = Math.max(1, maxRetained);
+    }
+
+    private int pruneExcessSnapshots(CfvmSnapshotRepository repository) {
+        int retainLimit = Math.max(1, maxRetained);
+        int pruned = 0;
+        Set<Long> seenIds = new HashSet<>();
+        try {
+            for (int pass = 0; pass < MAX_PRUNE_PASSES; pass++) {
+                List<CfvmSnapshot> overflow = repository.findAllByOrderByCreatedAtDescIdDesc(
+                        PageRequest.of(1, retainLimit));
+                if (overflow == null || overflow.isEmpty()) {
+                    break;
+                }
+                List<CfvmSnapshot> batch = new ArrayList<>(overflow.size());
+                for (CfvmSnapshot candidate : overflow) {
+                    if (candidate == null) {
+                        continue;
+                    }
+                    Long id = candidate.getId();
+                    if (id == null || seenIds.add(id)) {
+                        batch.add(candidate);
+                    }
+                }
+                if (batch.isEmpty()) {
+                    break;
+                }
+                repository.deleteAllInBatch(batch);
+                pruned += batch.size();
+                if (overflow.size() < retainLimit) {
+                    break;
+                }
+            }
+        } catch (RuntimeException pruneFailure) {
+            TraceStore.put("cfvm.snapshot.prune.error",
+                    SafeRedactor.traceLabelOrFallback(pruneFailure.getClass().getSimpleName(), "unknown"));
+            log.debug("[AWX][cfvm] snapshot prune skipped type={}", pruneFailure.getClass().getSimpleName());
+        }
+        return pruned;
     }
 
     private static int dominantSlot(double[] weights) {

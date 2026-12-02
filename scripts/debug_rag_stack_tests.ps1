@@ -47,8 +47,9 @@ $fixture = Join-Path ([IO.Path]::GetTempPath()) ('awx-debug-test-' + [guid]::New
 New-Item -ItemType Directory -Path $fixture | Out-Null
 try {
     $log = Join-Path $fixture 'out.log'
-    $ts = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ss.fff') + '+0900'
-    $old = (Get-Date).AddHours(-5).ToString('yyyy-MM-ddTHH:mm:ss.fff') + '+0900'
+    $fixtureNow = [DateTimeOffset]::Now.ToOffset([TimeSpan]::FromHours(9))
+    $ts = $fixtureNow.ToString('yyyy-MM-ddTHH:mm:ss.fff') + '+0900'
+    $old = $fixtureNow.AddHours(-5).ToString('yyyy-MM-ddTHH:mm:ss.fff') + '+0900'
     @(
         "$old INFO  [ sid ] c.e.l.a.DisplayConversateController - display.conversate inputPath=glasses_input decision=x"
         "$ts INFO  [ sid ] c.e.l.a.DisplayConversateController - display.conversate state=RUNNING reason=started"
@@ -169,6 +170,13 @@ try {
     Assert-DbgTest (@($script:Report.verify.failedChecks) -contains 'config') 'config check follows log evidence'
     Assert-DbgTest ($script:Report.verify.hint -match 'out-log|log') 'verify emits actionable hint'
 
+    # A lazy class-loading failure must fail verify even while HTTP still works.
+    $linkageLog = Join-Path $fixture 'verify-linkage.log'
+    @("$ts ERROR java.lang.NoClassDefFoundError: example/LazyType") | Set-Content -LiteralPath $linkageLog -Encoding UTF8
+    function Get-DebugLogPath { param($RuntimeRow) return @{ path = $linkageLog; source = 'fixture' } }
+    $code = Invoke-DebugVerify
+    Assert-DbgTest ($code -eq 6 -and $script:Report.verify.firstFailure -eq 'exceptions') 'runtime classpath loss is a hard failure despite healthy HTTP'
+
     # C) no runtime -> exit 3
     function Get-DebugRuntimes { return @() }
     $code = Invoke-DebugVerify
@@ -206,6 +214,23 @@ try {
     Assert-DbgTest ($script:Report.verify.verdict.fullVerification -eq $false) 'fullVerification is never claimed by this action'
     Assert-DbgTest ($script:Report.verify.verdict.target -eq 'verified') 'fully observed green run -> target verified'
 
+    # A freshly armed watcher has no completed tier yet.
+    function Get-DebugWatcherRows { return [pscustomobject]@{ watchers = @(); state = [pscustomobject]@{ status = 'ready'; updatedAt = 'legacy'; failStreak = 0 }; logTail = @() } }
+    $code = Invoke-DebugVerify
+    $watchEvidenceRow = @($script:Report.verify.checks | Where-Object { $_.name -eq 'devwatch' })[0]
+    Assert-DbgTest ($code -eq 0) 'partial watcher state does not abort verify'
+    Assert-DbgTest ($watchEvidenceRow.evidence.tier -eq '') 'missing watcher tier remains unobserved'
+
+    # A watcher armed before its first reload writes state without lastTier;
+    # under strict mode a direct property read once crashed -Action status.
+    function Get-DebugRuntimes { return @() }
+    function Get-DebugWatcherRows { return [pscustomobject]@{ watchers = @(); state = [pscustomobject]@{ status = 'armed'; updatedAt = '2026-09-26T20:27:34+09:00'; pid = 1 }; logTail = @() } }
+    $script:DbgRole = 'dev'
+    $code = Invoke-DebugStatus
+    Assert-DbgTest ($code -eq 3 -and $script:Report.status -eq 'not-running') 'status exits 3 with armed watcher state lacking lastTier'
+    Assert-DbgTest ($script:Report.devWatch.status -eq 'armed' -and $script:Report.devWatch.tier -eq '') 'missing watcher tier renders empty in status, not fatal'
+    function Get-DebugRuntimes { return @($fakeRt) }
+
     # G) auth-blocked probes: 401/403 is access denial, not DOWN evidence.
     function Get-RagHttp { param($Url, $Method = 'GET', $Body = '', $Headers = @{}) return @{ status = 401; content = ''; contentType = 'text/html' } }
     $code = Invoke-DebugVerify
@@ -224,7 +249,7 @@ try {
 
     # I) -JsonStdout process boundary: exactly one JSON document on stdout.
     $psExe = (Get-Process -Id $PID).Path
-    $jsonOut = & $psExe -NoProfile -ExecutionPolicy Bypass -File $dbg -Role dev -Action verify -JsonStdout 2>$null
+    $jsonOut = & $psExe -NoProfile -File $dbg -Role dev -Action verify -JsonStdout 2>$null
     $jsonExit = $LASTEXITCODE
     Assert-DbgTest ($jsonExit -in @(0, 3, 6)) 'verify -JsonStdout preserves exit code'
     $doc = $null; $parseOk = $false

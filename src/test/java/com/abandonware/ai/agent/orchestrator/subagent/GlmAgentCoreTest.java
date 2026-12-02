@@ -29,7 +29,7 @@ class GlmAgentCoreTest {
         String rawPrompt = "RAW_CORE_TIMELINE_PROMPT_SENTINEL";
         String rawResponse = "RAW_CORE_TIMELINE_RESPONSE_SENTINEL";
         String credentialMarker = "unit-credential-" + "x".repeat(24);
-        byte[] responseBody = ("{\"output_text\":\"" + rawResponse + "\"}")
+        byte[] responseBody = ("{\"status\":\"completed\",\"output_text\":\"" + rawResponse + "\"}")
                 .getBytes(StandardCharsets.UTF_8);
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/v1/responses", exchange -> {

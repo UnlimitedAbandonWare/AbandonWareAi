@@ -8,6 +8,10 @@ import com.example.lms.search.TraceStore;
 import com.example.lms.trace.SafeRedactor;
 import org.slf4j.Marker;
 import java.io.IOException;
+import java.util.Collections;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
+import java.util.Set;
 
 /**
  * Drops known noisy logs that are expected during fail-soft degradation.
@@ -33,8 +37,8 @@ public class NovaNoiseTurboFilter extends TurboFilter {
 
         // 1.5) OllamaEmbeddingModel "dimension mismatch" warnings: often a Matryoshka slice
         // (actual vector larger than configured target). It's not a fatal mismatch; downstream
-        // can safely truncate/pad. We suppress the misleading WARN and let the embedding
-        // normalizer emit a single INFO "matryoshka slice" marker.
+        // can safely truncate/pad. The dim-guard surfaces the first WARN per (actual,configured)
+        // signature and suppresses only repeats, so a real model/index drift is never hidden.
         if (level == Level.WARN && name != null && name.endsWith("OllamaEmbeddingModel")) {
             if (format != null && format.contains("dimension mismatch in embedding vector")) {
                 try {
@@ -42,7 +46,7 @@ public class NovaNoiseTurboFilter extends TurboFilter {
                         int actual = safeInt(params[0], -1);
                         int configured = safeInt(params[1], -1);
                         if (actual > 0 && configured > 0 && actual > configured) {
-                            return FilterReply.DENY;
+                            return guardDimensionMismatch(actual, configured);
                         }
                     }
                 } catch (RuntimeException parseError) {
@@ -65,6 +69,33 @@ public class NovaNoiseTurboFilter extends TurboFilter {
         }
 
         return FilterReply.NEUTRAL;
+    }
+
+    // 차원 가드: 같은 (actual,configured) 시그니처의 첫 WARN만 노출하고 반복을 억제한다.
+    private static final int DIM_MISMATCH_SEEN_LIMIT = 64;
+    private static final Set<String> DIM_MISMATCH_SEEN =
+            Collections.synchronizedSet(new LinkedHashSet<String>());
+
+    private static FilterReply guardDimensionMismatch(int actual, int configured) {
+        String signature = actual + ">" + configured;
+        TraceStore.inc("nova.embed.dimMismatch.count");
+        TraceStore.put("nova.embed.dimMismatch.last", signature);
+        boolean first;
+        synchronized (DIM_MISMATCH_SEEN) {
+            first = DIM_MISMATCH_SEEN.add(signature);
+            if (DIM_MISMATCH_SEEN.size() > DIM_MISMATCH_SEEN_LIMIT) {
+                Iterator<String> it = DIM_MISMATCH_SEEN.iterator();
+                if (it.hasNext()) {
+                    it.next();
+                    it.remove();
+                }
+            }
+        }
+        if (first) {
+            TraceStore.inc("nova.embed.dimMismatch.surfaced.count");
+            return FilterReply.NEUTRAL;
+        }
+        return FilterReply.DENY;
     }
 
     private static int safeInt(Object o, int def) {

@@ -1,0 +1,89 @@
+{
+  "provenance": {
+    "datasetKind": "synthetic",
+    "surface": "declared-ranking-replay-not-retriever",
+    "capturedAt": "2026-10-11 KST",
+    "corpusSha256": "bfab88c85660e658f9a983ef2a1058e1f883b4911aee212fa4546b4f8c8558c2",
+    "sourceSha256": "3362b60084451f1a1e3dcfb910e1e52952aa79f0e627c5e99f4ef0105b0ad793"
+  },
+  "runs": [
+    {
+      "id": "q1",
+      "dense": [
+        "B_rag_policy.md",
+        "C_conflict.md",
+        "A_project_codename.md"
+      ],
+      "bm25": [
+        "A_project_codename.md",
+        "B_rag_policy.md",
+        "C_conflict.md"
+      ]
+    },
+    {
+      "id": "q2",
+      "dense": [
+        "A_project_codename.md",
+        "B_rag_policy.md",
+        "C_conflict.md"
+      ],
+      "bm25": [
+        "B_rag_policy.md",
+        "C_conflict.md",
+        "A_project_codename.md"
+      ]
+    },
+    {
+      "id": "q3",
+      "dense": [
+        "A_project_codename.md",
+        "C_conflict.md",
+        "B_rag_policy.md"
+      ],
+      "bm25": [
+        "C_conflict.md",
+        "B_rag_policy.md",
+        "A_project_codename.md"
+      ]
+    },
+    {
+      "id": "q4",
+      "dense": [
+        "A_project_codename.md",
+        "C_conflict.md",
+        "B_rag_policy.md"
+      ],
+      "bm25": [
+        "B_rag_policy.md",
+        "A_project_codename.md",
+        "C_conflict.md"
+      ]
+    },
+    {
+      "id": "q5",
+      "dense": [
+        "C_conflict.md",
+        "A_project_codename.md",
+        "B_rag_policy.md"
+      ],
+      "bm25": [
+        "B_rag_policy.md",
+        "A_project_codename.md",
+        "C_conflict.md"
+      ]
+    },
+    {
+      "id": "q6",
+      "dense": [
+        "A_project_codename.md",
+        "B_rag_policy.md",
+        "C_conflict.md"
+      ],
+      "bm25": [
+        "C_conflict.md",
+        "B_rag_policy.md",
+        "A_project_codename.md"
+      ]
+    }
+  ]
+}

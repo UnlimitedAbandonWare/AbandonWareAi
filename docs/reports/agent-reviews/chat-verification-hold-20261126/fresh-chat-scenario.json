@@ -1,0 +1,28 @@
+{
+  "status": "PASS",
+  "selected": "chatgpt-oauth:gpt-5.6-sol",
+  "sent": 1,
+  "scenario": "hebi-fresh-chat",
+  "elapsedMs": 26321,
+  "observedAt": "2026-11-26T01:40:05.848Z",
+  "request": {
+    "exactQuestion": true,
+    "model": "chatgpt-oauth:gpt-5.6-sol",
+    "rag": true,
+    "web": true,
+    "searchMode": "FORCE_LIGHT",
+    "strict": true
+  },
+  "http": 200,
+  "finalEvents": 1,
+  "modelUsed": "gpt-5.6-sol",
+  "reportedModel": "gpt-5.6-sol",
+  "provider": "chatgpt_oauth",
+  "evidenceCount": 0,
+  "traceHash": "hash:da4da809fe2b",
+  "bodyClass": "answer_body",
+  "policyVerdict": "OK",
+  "cycleBuild": "chat-hold-20261126",
+  "runtimeBuild": "37de9511-dirty-20261126-103519",
+  "visibleAssistantNonempty": true
+}

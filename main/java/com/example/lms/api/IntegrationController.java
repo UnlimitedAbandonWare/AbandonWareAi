@@ -37,6 +37,8 @@ public class IntegrationController {
     private final MediaWikiClient wiki;
     private final EmbeddingStore<TextSegment> embeddingStore;
     private final ChatModel chatModel;
+    private final com.example.lms.llm.DynamicChatModelFactory chatModelFactory;
+    private final org.springframework.beans.factory.ObjectProvider<com.example.lms.llm.ChatGptOAuthRegistration> oauthProvider;
 
     @GetMapping("/api/integrations/check")
     public ResponseEntity<Map<String, Object>> integrations() {
@@ -69,11 +71,39 @@ public class IntegrationController {
         }
 // Test LLM chat using ChatModel.chat(UserMessage) (LangChain4j 1.0.1)
         try {
-            // --- 이 블록 전체가 변경됨 ---
-            var resp = chatModel.chat(UserMessage.from("ping"));
-            var ai = (resp != null) ? resp.aiMessage() : null;
-            var text = (ai != null) ? ai.text() : null; // 1.0.1: AiMessage#text()
-            boolean ok = (text != null && !text.isBlank());
+            // 사용자 우선순위: 1) ChatGPT OAuth 2) paid API 3) Gemini. 로컬 @Primary 빈은 최종 폴백.
+            java.util.List<String> lanes = new java.util.ArrayList<>();
+            var oauth = oauthProvider.getIfAvailable();
+            if (oauth != null) {
+                try { oauth.models().stream().limit(2)
+                        .forEach(slug -> lanes.add("chatgpt-oauth:" + slug)); }
+                catch (Exception ignored) { }
+            }
+            lanes.add("llmrouter.openai-economy");
+            lanes.add("llmrouter.gemini-cue");
+            boolean ok = false;
+            for (String lane : lanes) {
+                try {
+                    var resp = chatModelFactory.lcWithTimeout(lane, 0.2, 1.0, 16, 10)
+                            .chat(UserMessage.from("ping"));
+                    var ai = (resp != null) ? resp.aiMessage() : null;
+                    var text = (ai != null) ? ai.text() : null;
+                    ok = (text != null && !text.isBlank());
+                    r.put("llm.probe." + lane, ok ? "ok" : "blank");
+                    if (ok) { r.put("llm.lane", lane); break; }
+                } catch (Exception laneFailure) {
+                    traceSuppressed("integration.llm." + lane, laneFailure);
+                    r.put("llm.probe." + lane, publicIntegrationError(laneFailure));
+                }
+            }
+            if (!ok) {
+                var resp = chatModel.chat(UserMessage.from("ping"));
+                var ai = (resp != null) ? resp.aiMessage() : null;
+                var text = (ai != null) ? ai.text() : null;
+                ok = (text != null && !text.isBlank());
+                r.put("llm.probe.local-default", ok ? "ok" : "blank");
+                if (ok) r.put("llm.lane", "local-default");
+            }
             r.put("llm.ok", ok);
         } catch (Exception e) {
             traceSuppressed("integration.llm", e);

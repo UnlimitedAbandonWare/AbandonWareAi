@@ -1,0 +1,8 @@
+{
+  "targets": [
+    {
+      "path": "main/java/com/example/lms/orchestration/control/RagControlProjectionRenderer.java",
+      "sha256": "3ddab1a525d2dbd25b2aef70e253ea6effbaa9ec092186344947c027825f652f"
+    }
+  ]
+}

@@ -5,6 +5,7 @@ import java.util.Set;
 import java.util.Objects;
 
 import com.example.lms.llm.ModelRuntimeHealthTracker;
+import com.example.lms.llm.NamedChatModel;
 import com.example.lms.llm.gateway.LlmGatewayException;
 import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.ChatMessage;
@@ -23,7 +24,7 @@ import dev.langchain4j.model.chat.response.StreamingChatResponseHandler;
  *
  * <p>Used to keep UX non-blank in "expected failure" scenarios.</p>
  */
-public final class ExpectedFailureChatModel implements ChatModel, StreamingChatModel {
+public final class ExpectedFailureChatModel implements NamedChatModel, StreamingChatModel {
 
     private final String message;
     private final String nameForDebug;
@@ -110,6 +111,12 @@ public final class ExpectedFailureChatModel implements ChatModel, StreamingChatM
     @Override
     public Set<Capability> supportedCapabilities() {
         return Set.of();
+    }
+
+    @Override
+    public String resolvedModelName() {
+        // 라우팅/브레이커 식별은 디버그 이름(빈/경로 ID)으로 분리한다.
+        return nameForDebug;
     }
 
     @Override

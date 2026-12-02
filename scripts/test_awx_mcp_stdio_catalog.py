@@ -7,7 +7,45 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+# [WHY 2026-10-25] `python -m unittest <path>` loads this file as a
+# [WHY 2026-10-25] namespace-package member, so neither the checkout root nor
+# [WHY 2026-10-25] scripts/ lands on sys.path; insert both so `scripts.*` and
+# [WHY 2026-10-25] sibling imports resolve under every documented invocation.
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import awx_mcp_stdio_server as server
+
+
+class GuardAndPathContractTest(unittest.TestCase):
+    def test_guard_uses_bounded_observation(self):
+        import agent_preflight
+        with patch.object(agent_preflight, 'collect', return_value={}) as collect:
+            server.toolbox.guard_status({'root': str(server.ROOT)})
+        collect.assert_called_once_with(server.ROOT.resolve(), offline_readonly=True,
+                                        probe_budget_seconds=15)
+
+    def test_relative_build_log_uses_repo_root_from_foreign_cwd(self):
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as cwd:
+            root = Path(directory)
+            log = root / 'var/compile.log'
+            log.parent.mkdir()
+            log.write_text('cannot find symbol\n' * 44, encoding='utf-8')
+            with patch.object(server.toolbox, '_AWX_ROOT', root), patch('os.getcwd', return_value=cwd):
+                out = server.call_tool({'name': 'build_error_mine',
+                                        'arguments': {'log_path': 'var/compile.log'}})
+                self.assertFalse(out['isError'])
+                self.assertEqual(out['structuredContent']['classes']['cannot-find-symbol'], 44)
+                self.assertEqual(server.toolbox.resolve_path(log), log.resolve())
+
+    def test_missing_build_log_satisfies_output_schema(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(server.toolbox, '_AWX_ROOT', Path(directory)):
+                out = server.call_tool({'name': 'build_error_mine',
+                                        'arguments': {'log_path': 'missing.log'}})
+            self.assertFalse(out['isError'])
+            self.assertEqual(out['structuredContent']['primaryClass'], 'other')
+            self.assertEqual(out['structuredContent']['decision'], 'log_missing')
 
 
 class CatalogContractTest(unittest.TestCase):
@@ -17,13 +55,13 @@ class CatalogContractTest(unittest.TestCase):
 
     def test_subscription_review_adds_one_tool_and_preserves_all_existing_contracts(self):
         tools = self.manifest['tools']
-        self.assertEqual(30, len(tools))
+        self.assertEqual(31, len(tools))
         before_grok = [row for row in tools if row['name'] not in {'grok_review_change', 'kimi_review_change', 'device_work'}]
         preserved = json.dumps(before_grok, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
-        self.assertEqual('696b68f29ea7e73c2f06409decb474f44bf41f6e1317b4cb1ccf19390a76ac4f', hashlib.sha256(preserved).hexdigest())
+        self.assertEqual('0f7e4dc37f53892a0b53f992cb4dfe93ff73a96cc8ee07f8326930a11e5d9309', hashlib.sha256(preserved).hexdigest())
         previous = [row for row in before_grok if row['name'] != 'codex_review_change']
         encoded = json.dumps(previous, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
-        self.assertEqual('802d7156186cec250d9c28fea6c2514c754b693b03cbf830d6c0084eff1aa307', hashlib.sha256(encoded).hexdigest())
+        self.assertEqual('a6a3d920d96a8539829dcffb4bf6d91aaedf6cb2ecbb046befc972e9816a3d6a', hashlib.sha256(encoded).hexdigest())
         review = next(row for row in tools if row['name'] == 'codex_review_change')
         self.assertFalse(review['input_schema']['additionalProperties'])
         self.assertFalse(review['output_schema']['additionalProperties'])

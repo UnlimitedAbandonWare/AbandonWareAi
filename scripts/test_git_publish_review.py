@@ -221,6 +221,46 @@ class PublishReviewTests(unittest.TestCase):
                           env_extra={"AWX_PUBLISH_APPROVED": "yes"})
         self.assertNotIn("approval-env-absent", res2["data"]["reasons"])
 
+    def test_context_root_checks_full_history_and_parent_at_transport(self):
+        import git_shared_context as context
+
+        git(self.repo, "remote", "add", "origin", GOOD_URL)
+        manifest = {"sourceSha": self.base, "validatorSha": self.base,
+                    "branch": context.WORK_BRANCH, "state": "published"}
+        for name in context.GENERATED_FILES:
+            (self.repo / name).write_text(
+                json.dumps(manifest) if name == "CHECKPOINT.json" else "{}", encoding="utf-8")
+            git(self.repo, "add", name)
+        git(self.repo, "rm", "--cached", "ok.txt")
+        tree = git(self.repo, "write-tree").stdout.strip()
+        root = git(self.repo, "commit-tree", tree, "-m", "context root").stdout.strip()
+        ref = f"refs/heads/ai-context/{context.WORK_BRANCH}"
+
+        def review(candidate, remote_oid, expected, target_ref=ref, approval="1", seed_sha=self.base):
+            return run_review(self.repo, "--hook-stdin", "--remote", "origin",
+                              "--allow-target", GOOD_TARGET, "--allow-ref", target_ref,
+                              "--expect-context-parent", expected,
+                              stdin=f"{candidate} {candidate} {target_ref} {remote_oid}\n",
+                              env_extra={"AWX_PUBLISH_APPROVED": approval,
+                                         "AWX_CONTEXT_SEED_SHA": seed_sha, "GITHUB_ACTIONS": "true"})
+
+        accepted = review(root, gpr.ZERO_OID, gpr.ZERO_OID)
+        self.assertEqual(accepted["code"], 0, accepted)
+        self.assertEqual(accepted["data"]["historyScan"]["commitCount"], 1)
+        self.assertGreater(accepted["data"]["historyScan"]["scannedBlobCount"], 0)
+        child = git(self.repo, "commit-tree", tree, "-p", root, "-m", "context advance").stdout.strip()
+        self.assertEqual(review(child, root, root)["code"], 0)
+        self.assertIn("context-parent-changed",
+                      review(child, gpr.ZERO_OID, root)["data"]["reasons"])
+        self.assertIn("context-parent-mismatch",
+                      review(child, gpr.ZERO_OID, gpr.ZERO_OID)["data"]["reasons"])
+        self.assertIn("context-new-ref-outside-generated-scope",
+                      review(self.base, gpr.ZERO_OID, gpr.ZERO_OID)["data"]["reasons"])
+        self.assertNotEqual(review(root, gpr.ZERO_OID, gpr.ZERO_OID, "refs/heads/ordinary")["code"], 0)
+        self.assertNotEqual(review(root, gpr.ZERO_OID, gpr.ZERO_OID, approval="0")["code"], 0)
+        self.assertIn("context-seed-approval-mismatch",
+                      review(root, gpr.ZERO_OID, gpr.ZERO_OID, seed_sha="")["data"]["reasons"])
+
     def test_remote_oid_not_in_object_store_is_unknown(self):
         mine = head(self.repo)
         stdin = f"refs/heads/main {mine} refs/heads/main {'9'*40}\n"

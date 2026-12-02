@@ -1,0 +1,29 @@
+{
+  "probe": "logfail",
+  "ok": true,
+  "error_class": "permission",
+  "suspects": [
+    {
+      "pid": 4,
+      "port": null,
+      "name": null,
+      "score": 0.95,
+      "reason": "class=permission pattern=access_denied count=2"
+    },
+    {
+      "pid": null,
+      "port": null,
+      "name": null,
+      "score": 0.95,
+      "reason": "class=permission pattern=http_permission count=1"
+    }
+  ],
+  "evidence": [
+    "pattern=access_denied class=permission count=2",
+    "pattern=http_permission class=permission count=1"
+  ],
+  "meta": {
+    "elapsed_ms": 15,
+    "source": "fixture"
+  }
+}

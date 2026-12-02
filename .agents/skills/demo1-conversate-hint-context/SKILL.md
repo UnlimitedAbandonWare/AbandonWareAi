@@ -1,6 +1,7 @@
 ---
 name: demo1-conversate-hint-context
-description: Use when Fold/Conversate hints drag in old topics and the user wants a settings-driven past-context window, new-context button, and late-response discard without wiping stored transcripts
+description: "Use when Conversate hints drag in old topics (settings-driven window) · 힌트 문맥"
+# Use when Conversate hints drag in old topics (settings-driven window).
 ---
 
 # Conversate hint input context

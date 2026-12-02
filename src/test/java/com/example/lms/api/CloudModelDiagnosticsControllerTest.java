@@ -36,7 +36,7 @@ class CloudModelDiagnosticsControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.schemaVersion").value("awx.llm.cloud_models.v1"))
                 .andExpect(jsonPath("$.stage").value("chat"))
-                .andExpect(jsonPath("$.count").value(7))
+                .andExpect(jsonPath("$.count").value(8))
                 .andExpect(jsonPath("$.eligibleCount").value(0))
                 .andExpect(jsonPath("$.rows[2].provider").value("groq"))
                 .andExpect(jsonPath("$.rows[2].modelId").value("openai/gpt-oss-120b"))

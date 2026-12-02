@@ -45,6 +45,10 @@ public final class AgentVisibleDebugEvidenceBuilder {
     };
     private static final Pattern DIRECT_DEBUG_UI_TOKEN_PATTERN =
             Pattern.compile("(?<![\\p{L}\\p{N}_])ui(?![\\p{L}\\p{N}_])");
+    private static final Pattern HYPOTHETICAL_INCIDENT_LEAD_PATTERN = Pattern.compile(
+            "^(?:\\[[^\\]\\r\\n]{1,40}\\]\\s*)?"
+                    + "(?:(?:(?:in|for) this |consider (?:this |the following )?)?(?:hypothetical|simulated) incident\\b"
+                    + "|(?:(?:\uB2E4\uC74C|\uC544\uB798)\\s+)?\uAC00\uC0C1\\s+\uC7A5\uC560)");
     private static final String[] DIRECT_CHAT_STATUS_PHRASES = {
             "chatbot status", "chat status", "chatbot state", "chat state",
             "chatbot health", "chat health", "chatbot current status", "chat current status",
@@ -502,13 +506,18 @@ public final class AgentVisibleDebugEvidenceBuilder {
     }
 
     private static void ensureVirtualCheckpointFromExistingTrace() {
-        String stage = SafeRedactor.traceLabelOrFallback(TraceStore.get("traceMemory.checkpoint.stage"), "load");
+        // stage 키 부재 시 합성 "load"를 유지하되, 관측 여부를 별도 키로 기록해
+        // 이전 턴 로드 관측과 요청 범위 합성을 구분 가능하게 한다.
+        Object rawStage = TraceStore.get("traceMemory.checkpoint.stage");
+        boolean stageObserved = rawStage != null;
+        String stage = SafeRedactor.traceLabelOrFallback(rawStage, "load");
         String phase = SafeRedactor.traceLabelOrFallback(TraceStore.get("traceMemory.checkpoint.phase"),
                 "agent_visible_debug_evidence");
         String baseKey = "traceMemory.virtualCheckpoint." + stage;
         TraceStore.put("traceMemory.virtualCheckpoint.latestKey", baseKey);
         TraceStore.put("traceMemory.virtualCheckpoint.latestStage", stage);
         TraceStore.put("traceMemory.virtualCheckpoint.latestPhase", phase);
+        TraceStore.put("traceMemory.virtualCheckpoint.stageObserved", stageObserved);
         TraceStore.putIfAbsent(baseKey + ".stage", stage);
         TraceStore.putIfAbsent(baseKey + ".phase", phase);
         TraceStore.putIfAbsent(baseKey + ".fingerprint", TraceStore.get("traceMemory.fingerprint.current"));
@@ -719,6 +728,16 @@ public final class AgentVisibleDebugEvidenceBuilder {
                     firstNonBlank(label(TraceStore.get("agent.dbContext.prompt.reason")),
                             "db_context_snapshot_unavailable"));
             putEvidenceScalar(out, "nextAction", "inspect_agent_db_context_prompt_injector");
+            return out;
+        }
+        Object promptAttempted = TraceStore.get("agent.dbContext.prompt.attempted");
+        if (Boolean.TRUE.equals(promptAttempted) || "true".equalsIgnoreCase(String.valueOf(promptAttempted))) {
+            // 주입은 시도됐으나 주입할 요약이 없었던 정상 경로도 관측 가능하게 남긴다.
+            putEvidenceScalar(out, "status", "OK");
+            putEvidenceScalar(out, "reason",
+                    firstNonBlank(label(TraceStore.get("agent.dbContext.prompt.reason")),
+                            "db_context_no_injectable_summary"));
+            putEvidenceScalar(out, "nextAction", "none_for_empty_db_context");
         }
         return out;
     }
@@ -844,12 +863,15 @@ public final class AgentVisibleDebugEvidenceBuilder {
         putEvidenceScalar(out, "cfvmPatternId", TraceStore.get("traceMemory.cfvm.patternId"));
         putEvidenceScalar(out, "checkpointStage", TraceStore.get("traceMemory.checkpoint.stage"));
         putEvidenceScalar(out, "checkpointPhase", TraceStore.get("traceMemory.checkpoint.phase"));
+        putEvidenceScalar(out, "checkpointSource", TraceStore.get("traceMemory.checkpoint.source"));
         putEvidenceScalar(out, "checkpointIndex", TraceStore.get("traceMemory.checkpoint.index"));
         putEvidenceScalar(out, "checkpointHistorySize", TraceStore.get("traceMemory.checkpoint.historySize"));
         putEvidenceScalar(out, "checkpointJsonRoute", DebugAiMetricsService.TRACE_MEMORY_CHECKPOINTS_ROUTE);
         putEvidenceScalar(out, "virtualCheckpointLatestKey", TraceStore.get("traceMemory.virtualCheckpoint.latestKey"));
         putEvidenceScalar(out, "virtualCheckpointLatestStage", TraceStore.get("traceMemory.virtualCheckpoint.latestStage"));
         putEvidenceScalar(out, "virtualCheckpointLatestPhase", TraceStore.get("traceMemory.virtualCheckpoint.latestPhase"));
+        putEvidenceScalar(out, "virtualCheckpointStageObserved",
+                TraceStore.get("traceMemory.virtualCheckpoint.stageObserved"));
         putEvidenceScalar(out, "changed", TraceStore.get("traceMemory.delta.changed"));
         putEvidenceScalar(out, "changedCount", TraceStore.get("traceMemory.delta.changedCount"));
         putEvidenceScalar(out, "droppedBreadcrumbCount", TraceStore.get("traceMemory.delta.droppedBreadcrumbCount"));
@@ -1384,6 +1406,7 @@ public final class AgentVisibleDebugEvidenceBuilder {
                 "현재 수파베이스", "현재 슈파베이스");
         return !containsAny(text, DIRECT_DEBUG_OUTPUT_SUPPRESSION_MARKERS)
                 && !containsAny(text, DIRECT_DEBUG_CITATION_OUTPUT_MARKERS)
+                && !asksHypotheticalIncidentAnalysis(text)
                 && hasDirectDebugSubject(text)
                 && statusIntent;
     }
@@ -1393,8 +1416,14 @@ public final class AgentVisibleDebugEvidenceBuilder {
         return !containsAny(text, DIRECT_DEBUG_OUTPUT_SUPPRESSION_MARKERS)
                 && !asksBodyOutputInsteadOfDebugStatus(text)
                 && !asksRetrievalQualityProbeInsteadOfDebugStatus(text)
+                && !asksHypotheticalIncidentAnalysis(text)
                 && hasDirectDebugSubject(text)
                 && containsAny(text, DIRECT_DEBUG_STATUS_MARKERS);
+    }
+
+    private static boolean asksHypotheticalIncidentAnalysis(String text) {
+        return HYPOTHETICAL_INCIDENT_LEAD_PATTERN.matcher(text.stripLeading()).find()
+                && containsAny(text, "debugging steps", "reproduce", "reproduction", "\uB514\uBC84\uAE45 \uB2E8\uACC4", "\uC7AC\uD604");
     }
 
     private static boolean hasDirectDebugSubject(String text) {

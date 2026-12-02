@@ -1,0 +1,95 @@
+{
+  "runId": "961e1e51-985d-4285-831f-1d1f33ceb310",
+  "scope": "verification",
+  "startedAt": "2026-10-15T02:28:24.610882+00:00",
+  "status": "failed",
+  "executable": "node",
+  "argumentCount": 5,
+  "cwd": "C:\\AbandonWare\\demo-1\\demo-1\\src",
+  "commandArgv": [
+    "node",
+    "--test",
+    "--test-reporter=junit",
+    "--test-reporter-destination=tools/nova-input-mount-audit-20261015/runs/focused-units-01/tests.xml",
+    "src/test/js/display-input-arbiter.test.cjs",
+    "src/test/js/display-gesture-trigger.test.cjs"
+  ],
+  "commandSha256": "64b67676d0a5115dbf19f2ab0971c77e996d4a937d0f02fb7e183a3dea7b7a0e",
+  "sourceIdentity": [
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\main\\resources\\static\\assets\\display\\display-input-arbiter.js",
+      "kind": "file",
+      "sha256": "a4f3aee991d0c28176df6af64ae4f55cd5d0656ebd97b4d040a72a58bfd39710",
+      "bytes": 14926
+    },
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\main\\resources\\static\\assets\\display\\meta\\receiver.js",
+      "kind": "file",
+      "sha256": "6998550410f3665df46a55a7d7b79d61ca5356589ede433a554e8f3f98b7df85",
+      "bytes": 44690
+    },
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\src\\test\\js\\display-input-arbiter.test.cjs",
+      "kind": "file",
+      "sha256": "4205dccaff351aa43e72125f2f93c3306ecefa69ff43b26a370cd17e08cd1682",
+      "bytes": 9193
+    },
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\src\\test\\js\\display-gesture-trigger.test.cjs",
+      "kind": "file",
+      "sha256": "73f947c7c56dd90eedf4a4999b1b6108615f72df238c0801d71470fa182e7eb3",
+      "bytes": 7941
+    }
+  ],
+  "expectedSuites": [],
+  "exitCode": 1,
+  "verificationExitCode": 1,
+  "resultFiles": [],
+  "failures": [],
+  "log": "command.log",
+  "ownerRun": {
+    "runId": "961e1e51-985d-4285-831f-1d1f33ceb310",
+    "tool": "run_verified_command",
+    "recorderPid": 56944,
+    "parentPid": 53276,
+    "agentHost": null,
+    "cwd": "C:\\AbandonWare\\demo-1\\demo-1\\src",
+    "commandId": null,
+    "contractPath": null,
+    "stageId": null,
+    "phase": null,
+    "startedAt": "2026-10-15T02:28:24.610882+00:00",
+    "declared": {
+      "sources": [
+        "main/resources/static/assets/display/display-input-arbiter.js",
+        "main/resources/static/assets/display/meta/receiver.js",
+        "src/test/js/display-input-arbiter.test.cjs",
+        "src/test/js/display-gesture-trigger.test.cjs"
+      ],
+      "suites": [],
+      "expectedArtifacts": [
+        "run.json",
+        "command.log"
+      ]
+    }
+  },
+  "pid": 38092,
+  "endedAt": "2026-10-15T02:28:24.795566+00:00",
+  "elapsedMs": 164,
+  "totals": {
+    "tests": 0,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0
+  },
+  "servedReceipt": {
+    "servedFromRunId": "961e1e51-985d-4285-831f-1d1f33ceb310",
+    "servedAt": "2026-10-15T02:28:24.795566+00:00",
+    "statusAtServe": "failed",
+    "phaseOutcomeAtServe": null,
+    "artifactSha256": {
+      "command.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "servedSha256": "3e4c51c9a89150e26b93a3fda1ab69b08af0d44301b26d964f2d5a7af383b5c9"
+  }
+}

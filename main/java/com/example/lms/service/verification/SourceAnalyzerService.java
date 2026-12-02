@@ -3,6 +3,7 @@ package com.example.lms.service.verification;
 import com.example.lms.domain.enums.SourceCredibility;
 import com.example.lms.search.TraceStore;
 import com.example.lms.service.rag.auth.AuthorityScorer;
+import com.example.lms.service.rag.auth.DomainWhitelist;
 import com.example.lms.trace.SafeRedactor;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.ObjectProvider;
@@ -22,7 +23,6 @@ import org.slf4j.Logger;
  *
  * <p>분석은 다음 우선순위로 진행됩니다:
  * <ol>
- * <li><b>명시적 텍스트 단서:</b> 내용에 '모순', '상충' 등 명백한 충돌 키워드가 있으면 즉시 {@code CONFLICTING}으로 판정합니다.</li>
  * <li><b>URL 기반 정밀 분석 (AuthorityScorer):</b> 출처 URL의 가중치를 정밀하게 평가하여 {@code OFFICIAL}, {@code RELIABLE} 등으로 판정합니다. ({@code AuthorityScorer} Bean이 있는 경우)</li>
  * <li><b>휴리스틱 폴백:</b> 위 방법이 불가능할 경우, URL의 도메인 종류와 '루머', '추측' 같은 키워드를 종합해 신뢰도를 추정합니다.</li>
  * </ol>
@@ -36,16 +36,14 @@ public class SourceAnalyzerService {
     private final ObjectProvider<AuthorityScorer> authorityScorerProvider;
 
     // --- 텍스트 단서 패턴 (두 버전의 키워드 통합 및 강화) ---
-    private static final Pattern CONFLICT_TXT = Pattern.compile(
-            "(?i)(상반|엇갈|모순|상충|논란|서로\\s*다르|반박|conflict|contradict)");
     private static final Pattern FAN_CUE = Pattern.compile(
             "(?i)(fan-?made|추측|루머|유출|소문|카더라|predicted|예상 스펙|추정|확정 아님|datamine|rumor|leak|unconfirmed|speculation)");
+    private static final Pattern SOURCE_URL = Pattern.compile("(https?://[\\w\\-._~:/?#\\[\\]@!$&'()*+,;=%]+)");
 
     // --- AuthorityScorer 가중치 임계값 ---
     private static final double OFFICIAL_THRESHOLD = 0.90;
     private static final double RELIABLE_THRESHOLD = 0.70;
     private static final double COMMUNITY_THRESHOLD = 0.40;
-    private static final double CONFLICT_MIN_RATIO = 0.25;
 
     /**
      * 질문과 컨텍스트를 기반으로 출처의 신뢰도를 분석합니다.
@@ -59,19 +57,18 @@ public class SourceAnalyzerService {
             return SourceCredibility.INSUFFICIENT;
         }
 
-        // 1. 텍스트에서 명백한 충돌 단서 확인
-        if (CONFLICT_TXT.matcher(context).find()) {
-            return SourceCredibility.CONFLICTING;
-        }
-
-        // 2. AuthorityScorer를 이용한 URL 기반 정밀 분석
+        // 충돌 단어만으로 모순을 확정하지 않는다. 구조화된 검증은 FactVerifierService에서 수행한다.
+        // 1. AuthorityScorer를 이용한 URL 기반 정밀 분석
         AuthorityScorer scorer = authorityScorerProvider.getIfAvailable();
         List<String> urls = extractUrls(context);
+        // A URL supplies provenance, while only the visible text can contain an assertion.
+        boolean hasFanCue = FAN_CUE.matcher(withoutSourceUrls(context)).find();
         if (scorer != null && !urls.isEmpty()) {
             try {
                 SourceCredibility judgedByScorer = judgeByWeightDistribution(scorer, urls);
                 // 명확한 판정이 나왔고, 내용에 루머 단서가 없다면 그 결과를 신뢰
-                if (judgedByScorer != SourceCredibility.UNKNOWN && !FAN_CUE.matcher(context).find()) {
+                // UNKNOWN is a valid weighted result; do not promote it via host heuristics.
+                if (!hasFanCue) {
                     return judgedByScorer;
                 }
             } catch (Exception e) {
@@ -80,8 +77,8 @@ public class SourceAnalyzerService {
             }
         }
 
-        // 3. 휴리스틱 폴백 분석
-        return judgeByHeuristics(context, urls);
+        // 2. 휴리스틱 폴백 분석
+        return judgeByHeuristics(context, urls, hasFanCue);
     }
 
     private SourceCredibility judgeByWeightDistribution(AuthorityScorer scorer, List<String> urls) {
@@ -101,8 +98,7 @@ public class SourceAnalyzerService {
         double reliableRatio = (double) reliableCount / total;
         double communityRatio = (double) communityCount / total;
 
-        boolean isConflicting = (officialRatio >= CONFLICT_MIN_RATIO) && (communityRatio >= CONFLICT_MIN_RATIO);
-        if (isConflicting) return SourceCredibility.CONFLICTING;
+        // Mixed authority levels do not establish contradictory claims.
 
         if (officialRatio >= 0.5) return SourceCredibility.OFFICIAL;
         if (reliableRatio >= 0.5 && officialRatio < 0.2) return SourceCredibility.RELIABLE;
@@ -111,14 +107,12 @@ public class SourceAnalyzerService {
         return SourceCredibility.UNKNOWN;
     }
 
-    private SourceCredibility judgeByHeuristics(String context, List<String> urls) {
+    private SourceCredibility judgeByHeuristics(String context, List<String> urls, boolean hasFanCue) {
         HeuristicTally tally = tallyByHosts(urls);
 
         // 내용에 루머 키워드가 있거나, URL 대부분이 커뮤니티/블로그면 FAN_MADE_SPECULATION
-        boolean hasFanCue = FAN_CUE.matcher(context).find();
         if (hasFanCue) {
-            // 단, 공식 출처가 명확히 있으면 충돌로 판단
-            if (tally.official > 0) return SourceCredibility.CONFLICTING;
+            // Authority and speculation describe source trust, not contradictory claims.
             return SourceCredibility.FAN_MADE_SPECULATION;
         }
 
@@ -143,10 +137,32 @@ public class SourceAnalyzerService {
     }
 
     // --- Helper 메서드 ---
+    private static String withoutSourceUrls(String context) {
+        Matcher urls = SOURCE_URL.matcher(context);
+        StringBuilder visible = new StringBuilder(context.length());
+        while (urls.find()) {
+            String match = urls.group();
+            int depth = 0;
+            int end = 0;
+            for (; end < match.length(); end++) {
+                char character = match.charAt(end);
+                if (character == '(') {
+                    depth++;
+                } else if (character == ')') {
+                    if (depth == 0) break;
+                    depth--;
+                }
+            }
+            // The URL matcher also consumes Markdown's unmatched closing delimiter and adjacent text.
+            urls.appendReplacement(visible, Matcher.quoteReplacement(" " + match.substring(end)));
+        }
+        return urls.appendTail(visible).toString();
+    }
+
     private static List<String> extractUrls(String text) {
         if (text == null || text.isBlank()) return List.of();
         LinkedHashSet<String> out = new LinkedHashSet<>();
-        Matcher m = Pattern.compile("(https?://[\\w\\-._~:/?#\\[\\]@!$&'()*+,;=%]+)").matcher(text);
+        Matcher m = SOURCE_URL.matcher(text);
         while (m.find()) {
             out.add(m.group(1));
         }
@@ -181,12 +197,13 @@ public class SourceAnalyzerService {
 
     // 도메인 분류 헬퍼 (V1, V2 목록 통합)
     private static boolean isOfficial(String h) {
-        return h.endsWith(".go.kr") || h.endsWith(".ac.kr") || h.contains(".gov") || h.contains(".edu")
+        return h.endsWith(".go.kr") || h.endsWith(".ac.kr") || h.endsWith(".gov") || h.endsWith(".edu")
                 // [FUTURE_TECH FIX] 제조사 공식
-                || h.contains("samsung.com") || h.contains("news.samsung.com")
-                || h.contains("apple.com") || h.contains("support.apple.com")
+                || DomainWhitelist.matchesAllowlistHost(h, "samsung.com")
+                || DomainWhitelist.matchesAllowlistHost(h, "apple.com")
                 // 기존 게임 도메인
-                || h.contains("hoyoverse.com") || h.contains("hoyolab.com");
+                || DomainWhitelist.matchesAllowlistHost(h, "hoyoverse.com")
+                || DomainWhitelist.matchesAllowlistHost(h, "hoyolab.com");
     }
 
     private static boolean isReliable(String h) {

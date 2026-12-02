@@ -109,6 +109,7 @@ public class GuardContext {
     private volatile boolean bypassMode;
     private volatile boolean webRateLimited;
     private volatile boolean cheapSearchMode;
+    private volatile Boolean alwaysSearchNaverBrave;
     private volatile String bypassReason;
 
     // ── Nova overlay: userQuery + aux LLM health flags ─────────────────────
@@ -479,6 +480,18 @@ public Double planDouble(String key) {
         this.cheapSearchMode = cheapSearchMode;
     }
 
+    public boolean isAlwaysSearchNaverBrave() {
+        return Boolean.TRUE.equals(alwaysSearchNaverBrave);
+    }
+
+    public Boolean getAlwaysSearchNaverBrave() {
+        return alwaysSearchNaverBrave;
+    }
+
+    public void setAlwaysSearchNaverBrave(boolean alwaysSearchNaverBrave) {
+        this.alwaysSearchNaverBrave = alwaysSearchNaverBrave;
+    }
+
     public String getBypassReason() {
         return bypassReason;
     }
@@ -708,6 +721,7 @@ public Double planDouble(String key) {
         c.bypassMode = this.bypassMode;
         c.webRateLimited = this.webRateLimited;
         c.cheapSearchMode = this.cheapSearchMode;
+        c.alwaysSearchNaverBrave = this.alwaysSearchNaverBrave;
         c.bypassReason = this.bypassReason;
         c.userQuery = this.userQuery;
         c.interactionPolicyDecision = this.getInteractionPolicyDecision();

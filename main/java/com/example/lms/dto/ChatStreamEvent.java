@@ -1,6 +1,7 @@
 package com.example.lms.dto;
 
 import com.example.lms.trace.SafeRedactor;
+import com.example.lms.service.rag.fusion.RrfScoreBreakdown;
 
 import java.util.List;
 import java.util.Map;
@@ -34,8 +35,54 @@ public record ChatStreamEvent(
         List<TransformerBlockSignal> transformerBlocks,
         SelectionEntropySignal selectionEntropySignal,
         @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
-        ChatResponseDto.GenerationTermination generationTermination
+        ChatResponseDto.GenerationTermination generationTermination,
+        @com.fasterxml.jackson.annotation.JsonUnwrapped GenerationObservation observation,
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        String evidenceHint,
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        com.example.lms.learning.gemini.GeminiGateway.SearchRescueResult googleSearchRescue
 ) {
+        public ChatStreamEvent(String type, String data, String html, String modelUsed, Boolean ragUsed,
+                Long sessionId, String answerMode, Long traceTurnId, LearningContextMetadata learningContext,
+                List<RagEvidenceMetadata> evidence, StatusSignal statusSignal, TraceSignal traceSignal,
+                ScoreDeltaSignal scoreDelta, PipelineSnapshot pipelineSnapshot, DebugFxSignal debugFxSignal,
+                List<TransformerBlockSignal> transformerBlocks, SelectionEntropySignal selectionEntropySignal,
+                ChatResponseDto.GenerationTermination generationTermination, GenerationObservation observation, String evidenceHint) {
+                this(type, data, html, modelUsed, ragUsed, sessionId, answerMode, traceTurnId, learningContext,
+                        evidence, statusSignal, traceSignal, scoreDelta, pipelineSnapshot, debugFxSignal,
+                        transformerBlocks, selectionEntropySignal, generationTermination, observation, evidenceHint, null);
+        }
+        public ChatStreamEvent withGoogleSearchRescue(com.example.lms.learning.gemini.GeminiGateway.SearchRescueResult result) {
+                return new ChatStreamEvent(type, data, html, modelUsed, ragUsed, sessionId, answerMode, traceTurnId,
+                        learningContext, evidence, statusSignal, traceSignal, scoreDelta, pipelineSnapshot,
+                        debugFxSignal, transformerBlocks, selectionEntropySignal, generationTermination, observation, evidenceHint, result);
+        }
+        public ChatStreamEvent(String type, String data, String html, String modelUsed, Boolean ragUsed,
+                Long sessionId, String answerMode, Long traceTurnId, LearningContextMetadata learningContext,
+                List<RagEvidenceMetadata> evidence, StatusSignal statusSignal, TraceSignal traceSignal,
+                ScoreDeltaSignal scoreDelta, PipelineSnapshot pipelineSnapshot, DebugFxSignal debugFxSignal,
+                List<TransformerBlockSignal> transformerBlocks, SelectionEntropySignal selectionEntropySignal,
+                ChatResponseDto.GenerationTermination generationTermination, GenerationObservation observation) {
+                this(type, data, html, modelUsed, ragUsed, sessionId, answerMode, traceTurnId, learningContext,
+                        evidence, statusSignal, traceSignal, scoreDelta, pipelineSnapshot, debugFxSignal,
+                        transformerBlocks, selectionEntropySignal, generationTermination, observation, null);
+        }
+        public ChatStreamEvent(String type, String data, String html, String modelUsed, Boolean ragUsed,
+                Long sessionId, String answerMode, Long traceTurnId, LearningContextMetadata learningContext,
+                List<RagEvidenceMetadata> evidence, StatusSignal statusSignal, TraceSignal traceSignal,
+                ScoreDeltaSignal scoreDelta, PipelineSnapshot pipelineSnapshot, DebugFxSignal debugFxSignal,
+                List<TransformerBlockSignal> transformerBlocks, SelectionEntropySignal selectionEntropySignal,
+                ChatResponseDto.GenerationTermination generationTermination) {
+                this(type, data, html, modelUsed, ragUsed, sessionId, answerMode, traceTurnId, learningContext,
+                        evidence, statusSignal, traceSignal, scoreDelta, pipelineSnapshot, debugFxSignal,
+                        transformerBlocks, selectionEntropySignal, generationTermination, null);
+        }
+        public ChatStreamEvent withObservation(Map<String, Object> trace) {
+                return new ChatStreamEvent(type, data, html, modelUsed, ragUsed, sessionId, answerMode, traceTurnId,
+                        learningContext, evidence, statusSignal, traceSignal, scoreDelta, pipelineSnapshot,
+                        debugFxSignal, transformerBlocks, selectionEntropySignal, generationTermination,
+                        GenerationObservation.from(trace), ChatResponseDto.evidenceHintFrom(trace), googleSearchRescue);
+        }
         public ChatStreamEvent(String type, String data, String html, String modelUsed, Boolean ragUsed,
                 Long sessionId, String answerMode, Long traceTurnId, LearningContextMetadata learningContext,
                 List<RagEvidenceMetadata> evidence, StatusSignal statusSignal, TraceSignal traceSignal,
@@ -50,7 +97,8 @@ public record ChatStreamEvent(
                 return new ChatStreamEvent("final", response.getContent(), null, response.getModelUsed(),
                         response.isRagUsed(), response.getSessionId(), null, null,
                         response.getLearningContext(), response.getEvidence(), null, null, null, null,
-                        null, List.of(), null, response.getGenerationTermination());
+                        null, List.of(), null, response.getGenerationTermination(), response.getObservation(),
+                        response.getEvidenceHint());
         }
         public ChatStreamEvent(
                 String type,
@@ -75,6 +123,7 @@ public record ChatStreamEvent(
         }
 
         public ChatStreamEvent {
+                evidenceHint = "근거 없음".equals(evidenceHint) ? "근거 없음" : null;
                 learningContext = learningContext == null ? LearningContextMetadata.empty() : learningContext;
                 evidence = evidence == null ? List.of() : List.copyOf(evidence);
                 transformerBlocks = transformerBlocks == null ? List.of() : List.copyOf(transformerBlocks);
@@ -149,8 +198,12 @@ public record ChatStreamEvent(
          * Existing clients safely ignore the additive data field.
          */
         public static ChatStreamEvent sessionReady(Long sessionId, String runToken) {
+                return sessionReady(sessionId, runToken, null);
+        }
+
+        public static ChatStreamEvent sessionReady(Long sessionId, String runToken, TraceSignal traceSignal) {
                 return new ChatStreamEvent("session", runToken, null, null, null, sessionId, null, null,
-                        LearningContextMetadata.empty(), List.of(), null, null, null, null, null, List.of());
+                        LearningContextMetadata.empty(), List.of(), null, traceSignal, null, null, null, List.of());
         }
 
         public static ChatStreamEvent done(String modelUsed, boolean ragUsed, Long sessionId) {
@@ -321,7 +374,7 @@ public record ChatStreamEvent(
          * Score drawdown signal for orchestration score cards.
          *
          * <p>Units: ratios. Ranges: scoreDelta, dropRatio, maxDrawdown,
-         * expectedDelta, and rawScoreDelta are clamped to [0,1]. Security:
+         * expectedDelta, rawScoreDelta and appliedScoreDrop are clamped to [0,1]. Security:
          * stage/guard/clamp labels are redacted/truncated. UI owner: the
          * scoreDelta/dropRatio/maxDrawdown/expectedDelta cards.</p>
          */
@@ -334,14 +387,24 @@ public record ChatStreamEvent(
                 String clampName,
                 String stage,
                 String guard,
-                Long eventId
+                Long eventId,
+                @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                Double appliedScoreDrop
         ) {
+                public ScoreDeltaSignal(Double scoreDelta, Double dropRatio, Double maxDrawdown,
+                                        Double expectedDelta, Double rawScoreDelta, String clampName,
+                                        String stage, String guard, Long eventId) {
+                        this(scoreDelta, dropRatio, maxDrawdown, expectedDelta, rawScoreDelta,
+                                clampName, stage, guard, eventId, null);
+                }
+
                 public ScoreDeltaSignal {
                         scoreDelta = clamp01(scoreDelta);
                         dropRatio = clamp01(dropRatio);
                         maxDrawdown = clamp01(maxDrawdown);
                         expectedDelta = clamp01(expectedDelta);
                         rawScoreDelta = clamp01(rawScoreDelta);
+                        appliedScoreDrop = clamp01(appliedScoreDrop);
                         clampName = cleanSignal(clampName);
                         stage = cleanSignal(stage);
                         guard = cleanSignal(guard);
@@ -414,8 +477,95 @@ public record ChatStreamEvent(
                 Double citationCoverage,
                 Double finalSigmoid,
                 String failureClass,
-                String disabledReason
+                String disabledReason,
+                String finalContextCountSource,
+                Boolean planWhenPresent,
+                String planWhen,
+                String planWhenPost,
+                Boolean planLateActivation,
+                List<PlanStageSnapshot> planStages,
+                AgentWebSearchSnapshot agentWebSearch,
+                ContextUsageSnapshot contextUsage,
+                ExecutionModeSnapshot executionMode,
+                List<VectorRetrievalSnapshot> vectorRetrievals,
+                RetrievalFusionSnapshot retrievalFusion,
+                OAuthOptionsSnapshot oauthOptions
         ) {
+                public PipelineSnapshot(String planId, String route, String answerMode,
+                                        Long traceTurnId, Integer webCount, Integer vectorCount,
+                                        Integer finalContextCount, Double citationCoverage,
+                                        Double finalSigmoid, String failureClass, String disabledReason,
+                                        String finalContextCountSource, Boolean planWhenPresent,
+                                        String planWhen, String planWhenPost, Boolean planLateActivation,
+                                        List<PlanStageSnapshot> planStages, AgentWebSearchSnapshot agentWebSearch,
+                                        ContextUsageSnapshot contextUsage, ExecutionModeSnapshot executionMode,
+                                        List<VectorRetrievalSnapshot> vectorRetrievals) {
+                        this(planId, route, answerMode, traceTurnId, webCount, vectorCount,
+                                finalContextCount, citationCoverage, finalSigmoid, failureClass, disabledReason,
+                                finalContextCountSource, planWhenPresent, planWhen, planWhenPost,
+                                planLateActivation, planStages, agentWebSearch, contextUsage, executionMode,
+                                vectorRetrievals, null, null);
+                }
+                public PipelineSnapshot(String planId, String route, String answerMode,
+                                        Long traceTurnId, Integer webCount, Integer vectorCount,
+                                        Integer finalContextCount, Double citationCoverage,
+                                        Double finalSigmoid, String failureClass, String disabledReason,
+                                        String finalContextCountSource, Boolean planWhenPresent,
+                                        String planWhen, String planWhenPost, Boolean planLateActivation,
+                                        List<PlanStageSnapshot> planStages, AgentWebSearchSnapshot agentWebSearch,
+                                        ContextUsageSnapshot contextUsage, ExecutionModeSnapshot executionMode) {
+                        this(planId, route, answerMode, traceTurnId, webCount, vectorCount,
+                                finalContextCount, citationCoverage, finalSigmoid, failureClass, disabledReason,
+                                finalContextCountSource, planWhenPresent, planWhen, planWhenPost,
+                                planLateActivation, planStages, agentWebSearch, contextUsage, executionMode, null);
+                }
+                public PipelineSnapshot(String planId, String route, String answerMode,
+                                        Long traceTurnId, Integer webCount, Integer vectorCount,
+                                        Integer finalContextCount, Double citationCoverage,
+                                        Double finalSigmoid, String failureClass, String disabledReason,
+                                        String finalContextCountSource, Boolean planWhenPresent,
+                                        String planWhen, String planWhenPost, Boolean planLateActivation,
+                                        List<PlanStageSnapshot> planStages, AgentWebSearchSnapshot agentWebSearch,
+                                        ContextUsageSnapshot contextUsage) {
+                        this(planId, route, answerMode, traceTurnId, webCount, vectorCount,
+                                finalContextCount, citationCoverage, finalSigmoid, failureClass, disabledReason,
+                                finalContextCountSource, planWhenPresent, planWhen, planWhenPost,
+                                planLateActivation, planStages, agentWebSearch, contextUsage, null);
+                }
+                public PipelineSnapshot(String planId, String route, String answerMode,
+                                        Long traceTurnId, Integer webCount, Integer vectorCount,
+                                        Integer finalContextCount, Double citationCoverage,
+                                        Double finalSigmoid, String failureClass, String disabledReason,
+                                        String finalContextCountSource, Boolean planWhenPresent,
+                                        String planWhen, String planWhenPost, Boolean planLateActivation,
+                                        List<PlanStageSnapshot> planStages, AgentWebSearchSnapshot agentWebSearch) {
+                        this(planId, route, answerMode, traceTurnId, webCount, vectorCount,
+                                finalContextCount, citationCoverage, finalSigmoid, failureClass,
+                                disabledReason, finalContextCountSource, planWhenPresent, planWhen,
+                                planWhenPost, planLateActivation, planStages, agentWebSearch, null);
+                }
+                public PipelineSnapshot(String planId, String route, String answerMode,
+                                        Long traceTurnId, Integer webCount, Integer vectorCount,
+                                        Integer finalContextCount, Double citationCoverage,
+                                        Double finalSigmoid, String failureClass, String disabledReason,
+                                        String finalContextCountSource, Boolean planWhenPresent,
+                                        String planWhen, String planWhenPost, Boolean planLateActivation,
+                                        List<PlanStageSnapshot> planStages) {
+                        this(planId, route, answerMode, traceTurnId, webCount, vectorCount,
+                                finalContextCount, citationCoverage, finalSigmoid, failureClass,
+                                disabledReason, finalContextCountSource, planWhenPresent, planWhen,
+                                planWhenPost, planLateActivation, planStages, null);
+                }
+
+                public PipelineSnapshot(String planId, String route, String answerMode,
+                                        Long traceTurnId, Integer webCount, Integer vectorCount,
+                                        Integer finalContextCount, Double citationCoverage,
+                                        Double finalSigmoid, String failureClass, String disabledReason) {
+                        this(planId, route, answerMode, traceTurnId, webCount, vectorCount,
+                                finalContextCount, citationCoverage, finalSigmoid, failureClass,
+                                disabledReason, null, null, null, null, null, null);
+                }
+
                 public PipelineSnapshot {
                         planId = cleanSignal(planId);
                         route = cleanSignal(route);
@@ -428,7 +578,161 @@ public record ChatStreamEvent(
                         finalSigmoid = clamp01(finalSigmoid);
                         failureClass = cleanSignal(failureClass);
                         disabledReason = cleanReason(disabledReason);
+                        finalContextCountSource = "reported".equals(finalContextCountSource)
+                                || "web_vector_estimate".equals(finalContextCountSource)
+                                ? finalContextCountSource : null;
+                        planWhen = cleanPlanWhen(planWhen);
+                        planWhenPost = cleanPlanWhen(planWhenPost);
+                        planStages = planStages == null ? null : List.copyOf(planStages);
+                        vectorRetrievals = vectorRetrievals == null ? null : List.copyOf(vectorRetrievals);
                 }
+        }
+
+        /** Store boundary observations only; request flags and aggregate counts are not receipts. */
+        public record VectorRetrievalSnapshot(String executionId, String outcome, Integer storeAttempts,
+                                              Integer storeResponses, Integer rawMatchCount, Integer keptCount,
+                                              Boolean bindingVerified, String skipReason) {
+                public VectorRetrievalSnapshot(String executionId, String outcome, Integer storeAttempts,
+                                               Integer storeResponses, Integer rawMatchCount, Integer keptCount,
+                                               Boolean bindingVerified) {
+                        this(executionId, outcome, storeAttempts, storeResponses, rawMatchCount, keptCount,
+                                bindingVerified, null);
+                }
+                public VectorRetrievalSnapshot(String executionId, String outcome, Integer storeAttempts,
+                                               Integer storeResponses, Integer rawMatchCount, Integer keptCount) {
+                        this(executionId, outcome, storeAttempts, storeResponses, rawMatchCount, keptCount, false);
+                }
+                public VectorRetrievalSnapshot {
+                        bindingVerified = Boolean.TRUE.equals(bindingVerified);
+                        boolean identity = executionId != null && executionId.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
+                        if (!identity) executionId = null;
+                        outcome = java.util.Set.of("OK", "ZERO", "FILTER_ZERO", "ERROR", "NOT_RUN", "UNKNOWN")
+                                .contains(outcome == null ? "" : outcome) ? outcome : "UNKNOWN";
+                        boolean counts = storeAttempts != null && storeResponses != null
+                                && storeAttempts >= 0 && storeAttempts <= 1000000
+                                && storeResponses >= 0 && storeResponses <= storeAttempts;
+                        boolean results = rawMatchCount != null && keptCount != null && rawMatchCount >= 0
+                                && rawMatchCount <= 1000000 && keptCount >= 0 && keptCount <= rawMatchCount;
+                        if (!identity || !counts || !bindingVerified
+                                || (java.util.Set.of("OK", "ZERO", "FILTER_ZERO").contains(outcome)
+                                    && (!results || storeResponses == 0 || !storeResponses.equals(storeAttempts)))
+                                || ("OK".equals(outcome) && keptCount <= 0)
+                                || ("ZERO".equals(outcome) && (rawMatchCount != 0 || keptCount != 0))
+                                || ("FILTER_ZERO".equals(outcome) && (rawMatchCount <= 0 || keptCount != 0))
+                                || ("NOT_RUN".equals(outcome) && storeAttempts != 0)
+                                || ("ERROR".equals(outcome) && (storeAttempts == 0 || storeResponses != 0))) outcome = "UNKNOWN";
+                        if (!counts) { storeAttempts = null; storeResponses = null; }
+                        if (!java.util.Set.of("OK", "ZERO", "FILTER_ZERO").contains(outcome)) {
+                                rawMatchCount = null; keptCount = null;
+                        }
+                        if (!"NOT_RUN".equals(outcome) || skipReason == null
+                                || !java.util.Set.of("rag_disabled", "request_budget_low", "web_evidence_ready")
+                                        .contains(skipReason)) skipReason = null;
+                }
+        }
+
+        /** Observed result of the request's hybrid query-list merge. */
+        public record RetrievalFusionSnapshot(String method, int nonemptyInputs, int outputCount,
+                @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                List<RrfScoreBreakdown.Row> scoreBreakdown) {
+            public RetrievalFusionSnapshot(String method, int nonemptyInputs, int outputCount) {
+                this(method, nonemptyInputs, outputCount, null);
+            }
+        }
+
+        /** Allowed option values from the direct OAuth request plus the provider's echo. */
+        public record OAuthOptionsSnapshot(String effortSent, String verbositySent,
+                                           boolean effortEchoed, boolean verbosityEchoed, String droppedOption) {}
+
+        public record ExecutionModeSnapshot(String requested, String effective, String reason,
+                                            Integer queryCount, Integer httpAttempts, Boolean expanded) {
+                public ExecutionModeSnapshot {
+                        requested = java.util.Set.of("AUTO", "STRIKE", "SELF_ASK").contains(requested == null ? "" : requested) ? requested : null;
+                        effective = java.util.Set.of("AUTO", "STRIKE", "SELF_ASK").contains(effective == null ? "" : effective) ? effective : null;
+                        reason = java.util.Set.of("base-retrieval", "user-strike", "user-self-ask", "evidence-gap",
+                                "safety-gate", "search-off", "deadline-or-cancel", "evidence-sufficient",
+                                "simple-query", "global-disabled", "cheap-search-mode", "search-budget")
+                                .contains(reason == null ? "" : reason) ? reason : null;
+                        queryCount = queryCount != null && queryCount >= 0 && queryCount <= 3 ? queryCount : null;
+                        httpAttempts = httpAttempts != null && httpAttempts >= 0 && httpAttempts <= 6 ? httpAttempts : null;
+                }
+        }
+
+        /** Numeric request-local projection; memory text and model metadata remain private. */
+        public record ContextUsageSnapshot(Integer inputTokens, Integer contextLimitTokens,
+                                           String countMethod, String limitSource,
+                                           Integer memoryBeforeChars, Integer memoryAfterChars,
+                                           Boolean memoryCompressionActivated, String memoryCompressionReason,
+                                           Boolean memoryIncluded) {
+                public ContextUsageSnapshot {
+                        inputTokens = inputTokens != null && inputTokens >= 0 ? inputTokens : null;
+                        countMethod = inputTokens != null && "char_estimate".equals(countMethod) ? countMethod : null;
+                        contextLimitTokens = contextLimitTokens != null && contextLimitTokens > 0
+                                && "model_spec_snapshot".equals(limitSource) ? contextLimitTokens : null;
+                        limitSource = contextLimitTokens != null ? "model_spec_snapshot" : null;
+                        memoryBeforeChars = memoryBeforeChars != null && memoryBeforeChars >= 0 ? memoryBeforeChars : null;
+                        memoryAfterChars = memoryAfterChars != null && memoryAfterChars >= 0 ? memoryAfterChars : null;
+                        memoryCompressionReason = java.util.Set.of("disabled", "empty_input", "below_threshold",
+                                "all_lines_dropped", "exception_original_returned", "overflow",
+                                "history_context_contamination", "overflow_and_contamination")
+                                .contains(memoryCompressionReason == null ? "" : memoryCompressionReason)
+                                ? memoryCompressionReason : null;
+                }
+        }
+
+        /** Request-local outcome only; provider text and evidence never enter this projection. */
+        public record AgentWebSearchSnapshot(String status, String reasonCode, Integer returnedCount,
+                                             List<SearchProviderSnapshot> providers) {
+                public AgentWebSearchSnapshot(String status, String reasonCode, Integer returnedCount) {
+                        this(status, reasonCode, returnedCount, List.of());
+                }
+                public AgentWebSearchSnapshot {
+                        status = "OK".equals(status) || "FAIL_SOFT".equals(status) || "SKIPPED".equals(status)
+                                ? status : null;
+                        reasonCode = "OK".equals(status) ? null : cleanReason(reasonCode);
+                        returnedCount = nonNegative(returnedCount);
+                        providers = providers == null ? List.of() : providers.stream().limit(32).toList();
+                }
+        }
+
+        /** Allowlisted receipt fields only; no request body, query, credential or raw error. */
+        public record SearchProviderSnapshot(String provider, String outcome, String failureReason,
+                Integer httpStatus, Boolean clientAttemptObserved, Boolean providerReceiptObserved,
+                Integer returnedCount, Integer afterFilterCount, Boolean cacheHit,
+                String maskedBy, String recoveredAt, String freshness, String providerAttemptId) {
+                public SearchProviderSnapshot {
+                        provider = provider != null && List.of("naver", "brave", "serpapi", "tavily", "exa").contains(provider) ? provider : "unknown";
+                        outcome = outcome != null && List.of("OK", "TRUE_ZERO", "FILTER_ZERO", "FAIL_SOFT", "SKIPPED", "CACHE_HIT", "UNKNOWN")
+                                .contains(outcome) ? outcome : "UNKNOWN";
+                        failureReason = cleanReason(failureReason);
+                        httpStatus = Boolean.TRUE.equals(providerReceiptObserved) && httpStatus != null
+                                && httpStatus >= 100 && httpStatus <= 599 ? httpStatus : null;
+                        returnedCount = nonNegative(returnedCount);
+                        afterFilterCount = nonNegative(afterFilterCount);
+                        maskedBy = maskedBy != null && List.of("naver", "brave", "serpapi", "tavily", "exa").contains(maskedBy) ? maskedBy : null;
+                        try { recoveredAt = recoveredAt == null ? null : java.time.Instant.parse(recoveredAt).toString(); }
+                        catch (RuntimeException invalidTime) { recoveredAt = null; }
+                        freshness = freshness != null && List.of("recent", "stale", "not_observed").contains(freshness) ? freshness : "not_observed";
+                        providerAttemptId = Boolean.TRUE.equals(clientAttemptObserved) && !Boolean.TRUE.equals(cacheHit)
+                                && providerAttemptId != null && providerAttemptId.matches("hash:[a-f0-9]{12}")
+                                ? providerAttemptId : null;
+                }
+        }
+
+        public record PlanStageSnapshot(String stage, String status, Integer count,
+                                        Long durationMs, String reason) {
+                public PlanStageSnapshot {
+                        stage = cleanSignal(stage);
+                        status = cleanSignal(status);
+                        count = nonNegative(count);
+                        durationMs = nonNegative(durationMs);
+                        reason = cleanReason(reason);
+                }
+        }
+
+        private static String cleanPlanWhen(String value) {
+                return "true".equals(value) || "false".equals(value) || "unknown".equals(value)
+                        ? value : null;
         }
 
         private static Integer nonNegative(Integer value) {

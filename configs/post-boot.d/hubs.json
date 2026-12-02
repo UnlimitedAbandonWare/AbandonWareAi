@@ -1,0 +1,136 @@
+{
+  "schema": "post-boot-hubs-owner/v1",
+  "version": "2026-11-27",
+  "projectRoot": "C:\\AbandonWare\\demo-1\\demo-1\\src",
+  "owner": {
+    "script": "scripts\\post_boot_hubs_ctl.ps1",
+    "restartGuardScript": "scripts\\post_boot_restart_guard.py",
+    "restartGuardState": "var\\post-boot-restart-guard\\state.json",
+    "stateRoot": "var\\post-boot-hubs",
+    "backupRoot": "var\\post-boot-hubs\\backups",
+    "windowless": true,
+    "retriggerError": {
+      "decimal": 2147946720,
+      "hex": "0x800710E0",
+      "prevention": "one delayed logon trigger per hub, no boot/time trigger overlap, health-first attach, bounded owner supervision"
+    }
+  },
+  "restartGuard": {
+    "maxAttempts": 3,
+    "windowMinutes": 30,
+    "healthyClearMinutes": 10,
+    "pollSeconds": 15,
+    "fatalAuthCodes": [401, 403, 429],
+    "preserveFatalHoldsAcrossBoots": true
+  },
+  "healthPolicy": {
+    "attachWhenHealthy": true,
+    "attachWhenLauncherAlreadyStarting": true,
+    "requireDependenciesHealthy": true,
+    "verifyTimeoutSeconds": 30,
+    "verifyIntervalSeconds": 2
+  },
+  "replacementContract": {
+    "singleLogonTriggerOnly": true,
+    "forbiddenTriggerTypes": ["BootTrigger", "TimeTrigger"],
+    "forbiddenLogonTypes": ["S4U"],
+    "principalLogonType": "InteractiveToken",
+    "runLevel": "LeastPrivilege",
+    "multipleInstancesPolicy": "IgnoreNew",
+    "restartOnFailureCount": 0,
+    "hidden": true,
+    "startWhenAvailable": true,
+    "executionTimeLimit": "PT0S"
+  },
+  "hubs": [
+    {
+      "name": "MemHub",
+      "taskName": "MemHub",
+      "dependsOn": [],
+      "health": {
+        "kind": "http",
+        "url": "http://127.0.0.1:18790/health",
+        "expectedStatus": 200,
+        "timeoutSeconds": 3,
+        "required": true
+      },
+      "launcher": {
+        "execute": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        "arguments": "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"C:\\Users\\nninn\\grokbot-tools\\memhub\\scripts\\supervisor.ps1\"",
+        "workingDirectory": "C:\\Users\\nninn\\grokbot-tools\\memhub",
+        "processMatchAny": ["memhub\\scripts\\supervisor.ps1"]
+      },
+      "schedule": {
+        "replaceTask": true,
+        "trigger": "logon",
+        "logonDelay": "PT30S",
+        "restartOnFailureCount": 0
+      },
+      "legacyObservation": {
+        "lastResult": 2147946720,
+        "restartCount": 999,
+        "overlappingTriggers": ["BootTrigger", "LogonTrigger"],
+        "logonType": "S4U"
+      }
+    },
+    {
+      "name": "MemHubWaveRunner",
+      "taskName": "MemHubWaveRunner",
+      "dependsOn": ["MemHub"],
+      "health": {
+        "kind": "process",
+        "processName": "powershell.exe",
+        "commandLineContains": "var\\memhub\\scripts\\wave-runner.ps1",
+        "required": true
+      },
+      "launcher": {
+        "execute": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        "arguments": "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"C:\\AbandonWare\\demo-1\\demo-1\\src\\var\\memhub\\scripts\\wave-runner.ps1\"",
+        "workingDirectory": "C:\\AbandonWare\\demo-1\\demo-1\\src\\var\\memhub",
+        "processMatchAny": ["var\\memhub\\scripts\\wave-runner.ps1"]
+      },
+      "schedule": {
+        "replaceTask": true,
+        "trigger": "logon",
+        "logonDelay": "PT2M",
+        "restartOnFailureCount": 0
+      },
+      "legacyObservation": {
+        "lastResult": 2147946720,
+        "restartCount": 999,
+        "overlappingTriggers": ["BootTrigger", "LogonTrigger"],
+        "logonType": "S4U"
+      }
+    },
+    {
+      "name": "GrokBot-RationaleHub",
+      "taskName": "GrokBot-RationaleHub",
+      "dependsOn": [],
+      "health": {
+        "kind": "http",
+        "url": "http://127.0.0.1:18310/healthz",
+        "expectedStatus": 200,
+        "timeoutSeconds": 3,
+        "required": true
+      },
+      "launcher": {
+        "execute": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        "arguments": "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\rationale_hub\\run_hub.ps1\"",
+        "workingDirectory": "C:\\AbandonWare\\demo-1\\demo-1\\src",
+        "processMatchAny": ["scripts\\rationale_hub\\run_hub.ps1", "scripts\\rationale_hub\\hub_server.py"]
+      },
+      "schedule": {
+        "replaceTask": true,
+        "trigger": "logon",
+        "logonDelay": "PT45S",
+        "restartOnFailureCount": 0
+      },
+      "legacyObservation": {
+        "lastResult": 2147946720,
+        "restartCount": 999,
+        "overlappingTriggers": ["LogonTrigger", "TimeTrigger"],
+        "logonType": "InteractiveToken"
+      }
+    }
+  ]
+}

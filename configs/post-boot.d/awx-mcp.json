@@ -1,0 +1,99 @@
+{
+  "schema": "post-boot-startup-dropin/v1",
+  "version": "2026-11-27",
+  "services": [
+    {
+      "id": "awx-mcp-http",
+      "name": "AWX MCP HTTP",
+      "tier": "tier3_on_demand",
+      "phase": "services",
+      "order": 360,
+      "enabled": true,
+      "startPolicy": "on-demand",
+      "description": "Authenticated AWX MCP HTTP adapter on dedicated loopback port 8765; port 80 remains Caddy-owned and is never claimed.",
+      "dependsOn": [],
+      "ports": [
+        8765
+      ],
+      "retry": {
+        "maxAttempts": 2,
+        "initialDelaySeconds": 10,
+        "maxDelaySeconds": 60,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "conditions": {
+        "requiresNetwork": false,
+        "requiresAuth": false,
+        "windowless": true
+      },
+      "command": [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        "scripts/start_awx_mcp_http.ps1",
+        "-Action",
+        "Start",
+        "-Port",
+        "8765",
+        "-Headless"
+      ],
+      "workingDirectory": "${projectRoot}",
+      "launcher": {
+        "kind": "powershell-hidden",
+        "script": "scripts/start_awx_mcp_http.ps1",
+        "arguments": [
+          "-NoProfile",
+          "-NonInteractive",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-WindowStyle",
+          "Hidden",
+          "-File",
+          "scripts/start_awx_mcp_http.ps1",
+          "-Action",
+          "Start",
+          "-Port",
+          "8765",
+          "-Headless"
+        ],
+        "workingDirectory": "${projectRoot}",
+        "windowStyle": "hidden",
+        "dryRunSupported": false
+      },
+      "health": {
+        "kind": "tcp",
+        "host": "127.0.0.1",
+        "port": 8765,
+        "timeoutSeconds": 3,
+        "requiredWhenActive": true
+      },
+      "singleInstance": {
+        "mutex": "Local\\AwxMcpHttp-Port8765",
+        "neverKillOrModifyExistingProcess": true,
+        "reuseListenerOnConfiguredPort": true
+      },
+      "replaces": [
+        {
+          "type": "startupShortcut",
+          "name": "AWX MCP HTTP.lnk",
+          "action": "quarantine-after-cutover",
+          "reason": "legacy logon shortcut inherited the old script's hardcoded port 80 path and collided with Caddy"
+        }
+      ],
+      "safetyInvariants": [
+        "never claim or probe port 80 as the AWX MCP HTTP default; Caddy owns ports 80 and 443",
+        "bind only the configured loopback port, default 8765",
+        "never kill, stop, or rewrite a pre-existing listener process",
+        "reuse or hold when the configured port is already owned instead of spawning a duplicate",
+        "do not use cmd.exe or a visible console window",
+        "never print owner keys, OAuth state, or other secrets"
+      ]
+    }
+  ]
+}

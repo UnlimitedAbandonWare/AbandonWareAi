@@ -1,6 +1,7 @@
 ---
 name: demo1-superpowers-repo-evidence-guard
-description: Use when demo-1 Safe Patch work explicitly mentions Superpowers, brainstorming, TDD
+description: "Use when Safe Patch work mentions Superpowers/ brainstorm/ TDD · TDD 방식"
+# Use when Safe Patch work mentions Superpowers/ brainstorm/ TDD.
 ---
 
 # Demo1 Superpowers Repo Evidence Guard

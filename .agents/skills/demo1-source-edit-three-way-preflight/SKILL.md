@@ -1,6 +1,6 @@
 ---
 name: demo1-source-edit-three-way-preflight
-description: "Use before any Desktop demo-1 source write: three-way preflight gate"
+description: "Use before any Desktop demo-1 source write: three-way preflight gate · 소스 쓰기 전"
 ---
 
 # Demo1 Source-Edit Three-Way Preflight
@@ -8,6 +8,15 @@ description: "Use before any Desktop demo-1 source write: three-way preflight ga
 Freeze one redacted EvidenceSnapshot and create exactly three logical review
 packets before application-source mutation. The default process mode is
 `single-agent-logical-roles`; do not spawn mandatory subagents.
+
+## Fast-Path Exemptions (Skip Gate Completely)
+
+Do NOT run this three-way preflight for:
+1. **Read-only / Verification**: Analysis, log review, testing, status probes, and report generation.
+2. **Non-Product / Documentation / Scripts**: Edits to Markdown (`*.md`), scripts (`scripts/*`, `tools/*`), configuration fixtures, or test assets outside production Java roots.
+3. **Simple Local Quick Tasks**: Single reversible non-product files per `DEMO1-LOCAL-QUICK-TASKS.md`.
+4. **Isolated Test Harnesses**: Focused unit tests or mock fixtures with dedicated target leases.
+When exempt, proceed directly to target lease/preimage verification and execute with integer 0 exit.
 
 ## Fixed workflow
 
@@ -57,7 +66,15 @@ an index-dependent operation with `index-lock-present`, `snapshot-unfrozen`, `sc
 `tri-preflight-timeout` after `preflightWallClockMaxSeconds=120`. Reject on
 redaction failure or undeclared source write.
 
-For an index-independent edit or a prior GPU HOLD, use `scoped-blocker-recovery`
-to establish the operation scope. A lock observation alone does not fail this
+For an index-independent edit or a prior GPU HOLD, verify the declared file target
+manifest directly (`__patch_drop__/source_edit_session.ps1 -Action status -TargetManifest <file>`)
+without invoking external deprecated skills. A lock observation alone does not fail this
 preflight: require the existing scoped lease, writer, target-manifest and immediate
 preimage checks. This changes no query count, score, order-stability, or authority gate.
+
+
+Inspect the returned scoped lease/preimage verification before the next separate tool call.
+Required precheck actual exit must be integer 0 with complete success; `isError`,
+nonzero, missing/null exit or UNKNOWN stops dependent apply/seal/finish. A stable
+APPLY packet alone is not the source-owner gate. Preserve the failed receipt and
+any later attempt's distinct runId; do not chain a write after an uninspected result.

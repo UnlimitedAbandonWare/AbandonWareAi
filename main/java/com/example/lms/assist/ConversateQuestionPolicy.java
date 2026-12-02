@@ -26,8 +26,9 @@ public final class ConversateQuestionPolicy {
     private static final Pattern MONEY=Pattern.compile("[+-]?\\d+(?:[,.]\\d+)*\\s*(?:조원|억원|만원|천원|원)");
     private static final Pattern DURATION=Pattern.compile("[+-]?\\d+(?:[,.]\\d+)*\\s*(?:개월|시간|년|월|주|일|분|초)");
     private static final Pattern NUMBER=Pattern.compile("[+-]?\\d+(?:[,.]\\d+)*");
-    private static final Pattern BACKCHANNEL=Pattern.compile("^(아[ ,]*)?(네|예|응|그렇군요|알겠습니다|고마워요|감사합니다)[.! ,]*$");
-    private static final Pattern QUESTION=Pattern.compile("[?？]|얼마|언제|어디|누가|무엇|왜|어떻게|몇|인가요|되나요|나요|까요|습니까|다음 질문|대화 제안|(?:뜻|의미|개념|용어).*(?:설명|알려)");
+    static final Pattern BACKCHANNEL=Pattern.compile("^(아[ ,]*)?(네|예|응|그렇군요|알겠습니다|고마워요|감사합니다)[.! ,]*$");
+    static final Pattern QUESTION=Pattern.compile("[?？]|얼마|언제|어디|누가|무엇|왜|어떻게|몇|인가요|되나요|나요|까요|습니까|다음 질문|대화 제안|(?:뜻|의미|개념|용어).*(?:설명|알려)");
+    static final Pattern ACKNOWLEDGEMENT=Pattern.compile("(?iu)^(?:(?:아|네|예|응|어|음|알겠어요|알겠습니다|그렇군요|고마워요|감사합니다|안녕|안녕하세요|좋아요|okay|ok|thanks|thank you)[\\s,.!。]*)+$");
     public Decision accept(Utterance input){
         return accept(input,false);
     }
@@ -44,7 +45,7 @@ public final class ConversateQuestionPolicy {
                 .reduce((first,last)->last).orElse("");
         boolean pendingQuestion=!recent.isEmpty()&&recent.get(recent.size()-1).startsWith("[assistant cue]")
                 &&recent.get(recent.size()-1).matches("(?s).*[?？].*");
-        boolean acknowledgement=text.matches("(?iu)^(?:(?:아|네|예|응|어|음|알겠어요|알겠습니다|그렇군요|고마워요|감사합니다|안녕|안녕하세요|좋아요|okay|ok|thanks|thank you)[\\s,.!。]*)+$");
+        boolean acknowledgement=ACKNOWLEDGEMENT.matcher(text).matches();
         boolean resolved=text.matches("(?s)^(?:네[, ]*)?(?:이제|잘|완전히)?\\s*(?:이해했어요|이해했습니다|알겠어요|해결됐어요|해결됐습니다)[.!。 ]*$");
         boolean followup=!recent.isEmpty()&&(text.matches("(?s)^(?:그럼|그러면|그건|그게|그거|그것|그 내용|그 원리|이거|이것|아니|정정|다시).*" )
                 ||text.matches(".{1,20}(?:은|는|도)(?:요)?[?？.!。 ]*"));

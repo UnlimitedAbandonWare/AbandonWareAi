@@ -60,6 +60,38 @@ class RagControlPresentationBoundaryTest {
     }
 
     @Test
+    void greetingWithoutVerificationRequirementPassesThroughDespiteMissingLineage() {
+        // "안녕?" 시나리오: RAG 토글은 켜져 있지만 검증 불필요 응답은
+        // runtime lineage 갭만으로 본문이 보류되지 않아야 한다.
+        RagControlRuntimeAdapter.capturePresentationInput(new RagControlRuntimeAdapter.RuntimeInput(
+                true, 0, 0, false, false, false, false, true, false));
+
+        String greeting = "안녕하세요. 무엇을 도와드릴까요?";
+        RagControlPresentationBoundary.Projection projection =
+                boundary().projectResult(greeting, true);
+
+        assertFalse(projection.held());
+        assertEquals(greeting, projection.visibleAnswer());
+        assertEquals(greeting, projection.persistableAnswer());
+        assertFalse(projection.visibleAnswer().contains(RagControlProjectionRenderer.TABLE_MARKER));
+    }
+
+    @Test
+    void verificationRequiredStillHoldsOnMissingLineage() {
+        // 대조군: 검증이 필요한 응답은 lineage 누락 시 기존처럼 보류된다.
+        RagControlRuntimeAdapter.capturePresentationInput(new RagControlRuntimeAdapter.RuntimeInput(
+                true, 0, 0, false, false, false, false, true, true));
+
+        RagControlPresentationBoundary.Projection projection =
+                boundary().projectResult("unverified evidence claim", true);
+
+        // SHADOW 모드에서는 관측만 하고 본문은 유지된다.
+        assertFalse(projection.held());
+        assertTrue(projection.plan() != null
+                && projection.plan().action() == RagActionPlan.Action.HOLD);
+    }
+
+    @Test
     void enforcedHoldNeverReturnsSemanticTextAsPersistableState() {
         String sentinel = "PRIVATE_LINEAGE_GAP_DRAFT";
         RagControlRolloutState rollout = new RagControlRolloutState(
@@ -94,9 +126,10 @@ class RagControlPresentationBoundaryTest {
         assertTrue(projection.held());
         assertFalse(projection.visibleAnswer().contains(sentinel));
         assertFalse(projection.persistableAnswer().contains(sentinel));
-        assertEquals(RagControlProjectionRenderer.heldNotice(), projection.visibleAnswer());
+        // 어댑터 실패는 근거 부족이 아니라 제어-계층 장애 — 구분된 안전 문구를 기대한다.
+        assertEquals(RagControlPresentationBoundary.CONTROL_FAILURE_NOTICE, projection.visibleAnswer());
         assertEquals(7, stageRowCount(RagControlProjectionRenderer.renderProjection("", projection.plan())));
-        assertEquals(RagControlProjectionRenderer.heldNotice(), projection.persistableAnswer());
+        assertEquals(RagControlPresentationBoundary.CONTROL_FAILURE_NOTICE, projection.persistableAnswer());
         assertFalse(String.valueOf(TraceStore.getAll()).contains("private-control-detail"));
     }
 
@@ -112,12 +145,13 @@ class RagControlPresentationBoundaryTest {
         assertTrue(projection.plan().enforced());
         assertEquals("control_projection_failed", projection.plan().reasonCode());
         assertFalse(projection.visibleAnswer().contains(sentinel));
-        assertEquals(RagControlProjectionRenderer.heldNotice(), projection.visibleAnswer());
+        // null plan fail-closed도 제어-계층 장애 문구로 근거 부족과 구분한다.
+        assertEquals(RagControlPresentationBoundary.CONTROL_FAILURE_NOTICE, projection.visibleAnswer());
         assertEquals(7, stageRowCount(RagControlProjectionRenderer.renderProjection("", projection.plan())));
         assertEquals(7, occurrences(
                 RagControlProjectionRenderer.renderProjection("", projection.plan()),
                 "| EVIDENCE_NEEDED | OBSERVABILITY_GAP |"));
-        assertEquals(RagControlProjectionRenderer.heldNotice(), projection.persistableAnswer());
+        assertEquals(RagControlPresentationBoundary.CONTROL_FAILURE_NOTICE, projection.persistableAnswer());
     }
 
     @Test

@@ -132,6 +132,31 @@ public final class HtmlTextUtil {
         return url;
     }
 
+    /** Source field emitted by Brave; Naver's leading source anchor stays authoritative. */
+    public static String extractSearchSourceUrl(String snippet) {
+        if (snippet == null) {
+            return null;
+        }
+        String text = snippet.trim();
+        if (text.startsWith("- <a href=\"")) {
+            return null;
+        }
+        int lineStart = text.lastIndexOf('\n') + 1;
+        return text.startsWith("URL: ", lineStart)
+                ? normalizeUrl(text.substring(lineStart + 5)) : null;
+    }
+
+    public static String extractSearchSourceTitle(String snippet) {
+        if (snippet == null) return null;
+        String text = snippet.strip();
+        if (text.startsWith("- <a href=\"")) return extractAnchorText(text);
+        int firstLine = text.indexOf('\n');
+        if (firstLine <= 0 || extractSearchSourceUrl(text) == null) return null;
+        String first = text.substring(0, firstLine);
+        if (first.startsWith("Title: ")) return stripAndCollapse(first.substring(7));
+        return text.indexOf('\n', firstLine + 1) > firstLine ? stripAndCollapse(first) : null;
+    }
+
     private static void traceSkipped(String stage, Exception error) {
         LOG.log(System.Logger.Level.DEBUG,
                 "HTML text utility parse skipped stage=" + stage + " errorType=" + errorType(error));

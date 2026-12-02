@@ -2,100 +2,181 @@
 <html lang="ko" xmlns:th="http://www.thymeleaf.org">
 <head>
     <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+    <meta name="chat-request-budget-ms" th:content="${chatRequestBudgetMs}">
     <meta name="_csrf" th:if="${_csrf != null}" th:content="${_csrf.token}">
     <meta name="_csrf_header" th:if="${_csrf != null}" th:content="${_csrf.headerName}">
     <title>AbandonWare AI</title>
-    <link rel="stylesheet" href="/css/chat-style.css?v=conversation-20260923-document-1">
+    <link rel="stylesheet" href="/css/chat-style.css?v=chat-style-20261019b">
+    <link rel="stylesheet" href="/css/chat-trace.css?v=selective-trace-20261127">
+    <link rel="stylesheet" href="/css/chat-display-bridge.css?v=interview-absorb-20261001">
+    <link rel="stylesheet" href="/css/chat-workspace.css?v=chat-evidence-links-20261129">
+    <link rel="stylesheet" href="/css/chat-signature-layer.css?v=chat-reading-20261128">
+    <link rel="stylesheet" href="/css/chat-answer-visuals.css?v=20261128">
+    <link rel="stylesheet" href="/css/chat-orchestration.css?v=rag-cube-20261201">
     <script defer src="/js/fetch-wrapper.js"></script>
     <script defer src="/js/brain-state-ui.js"></script>
     <script defer src="/js/vendor/chat/marked-18.0.14.min.js"></script>
     <script defer src="/js/vendor/chat/dompurify-3.4.15.min.js"></script>
+    <script defer src="/js/chat-mechanism-projection.js?v=rag-cube-20261201"></script>
+    <script defer src="/js/chat-trace-ui.js?v=chat-evidence-links-20261129"></script>
+    <script defer src="/js/chat-trace-dock.js?v=trace-dock-r2-20260929"></script>
     <script defer src="/js/vendor/chat/katex-0.18.7.min.js"></script>
-    <script defer src="/js/chat-answer-renderer.js?v=20260923-document-1"></script>
-  <script defer src="/js/chat.js?v=chat-conversation-20260923-v15"></script>
-  <script defer src="/js/chat-model-picker.js?v=20260923-dialog-1"></script>
+    <script defer src="/js/chat-answer-renderer.js?v=chat-reading-density-20261128"></script>
+    <script defer src="/js/chat-signature-fx.js?v=20261128"></script>
+    <script defer src="/js/chat-evidence-graph.js?v=chat-evidence-links-20261129"></script>
+  <script defer src="/js/chat-conversation-export.js?v=context-export-20261007"></script>
+  <script defer src="/js/chat.js?v=chat-send-fix-20261202"></script>
+  <script defer src="/js/chat-mechanism-map.js?v=chat-send-fix-20261202"></script>
+  <script defer src="/js/chat-progress-view.js?v=chat-send-fix-20261202"></script>
+  <script defer src="/assets/interview/interview-core.js?v=interview-absorb-20261001"></script>
+  <script defer src="/js/chat-display-bridge.js?v=interview-absorb-20261001"></script>
+  <script defer src="/js/chat-model-picker.js?v=chat-send-fix-20261202"></script>
+  <script defer src="/js/chat-mobile-continuity.js?v=chat-send-fix-20261202"></script>
 </head>
-<body class="chat-app" data-auth-mode="form-login" data-vibe-feature-pool="open" data-feature-pool="open" th:attr="data-chat-surface=${chatSurface}">
+<body class="chat-app chat-workspace" data-auth-mode="form-login" data-vibe-feature-pool="open" data-feature-pool="open" th:attr="data-chat-surface=${chatSurface}">
+<aside id="nova-guest-banner" hidden style="padding:8px 16px;background:#172b43;color:#e9edf4" aria-label="Nova 게스트 체험 안내">
+    <a href="/demo/nova" style="color:inherit">Meta Ray-Ban Display용 AI 비서 Nova 체험하기 (GraphRAG·기억·음성 전사 연동)</a>
+    <button id="nova-guest-banner-close" type="button" aria-label="Nova 체험 배너 닫기">닫기</button>
+</aside>
+<script defer src="/demo/nova/banner.js"></script>
 <span hidden data-testid="feature-pool" data-vibe-feature-pool-state="open">open</span>
 <header class="top-utility-bar">
-    <a class="brand-mark" href="/chat" aria-label="AbandonWare AI"><span class="brand-symbol" aria-hidden="true">a<span>•</span></span>AbandonWare <span class="brand-ai">AI</span></a>
-    <nav class="app-menu-bar" aria-label="Primary">
-        <details class="admin-tools">
-            <summary>운영 도구</summary>
+    <button id="historyTrigger" class="workspace-icon" type="button" aria-label="대화 기록" aria-haspopup="dialog" aria-controls="historyPanel"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16m-3-11h.1m-.1 4h.1"/></svg></button>
+    <a class="brand-mark" href="/chat" aria-label="AbandonWare AI"><span class="brand-symbol"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 3 6 6 3-6 3-3 6-3-6-6-3 6-3z"/><path d="M12 9v6m-3-3h6"/></svg></span><span class="brand-name">AbandonWare <b>AI</b></span></a>
+    <span id="chatSessionTitle" class="workspace-session-title" hidden></span>
+    <button id="modelBrowserTrigger" class="model-browser-trigger" type="button" aria-haspopup="dialog" aria-controls="modelBrowser" aria-labelledby="chatModelLabel chatRequestedModel"><span id="chatModelLabel" class="sr-only">요청 모델 선택</span><span id="chatRequestedModel" data-current-model th:text="${currentModel}">모델 선택</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></button>
+    <nav class="app-menu-bar" aria-label="채팅 메뉴">
+        <details class="admin-tools workspace-menu">
+            <summary class="workspace-icon" aria-label="더보기"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></summary>
             <div class="admin-tools-menu">
-                <a href="/admin/brain-state" data-menu-action="open-brain-state" data-admin-surface="protected" aria-label="Open protected Brain state console" title="Open protected Brain state console">Brain</a>
-                <a href="/admin/pipeline-status" data-menu-action="open-pipeline-status" data-admin-surface="protected" aria-label="Open protected Pipeline status console" title="Open protected Pipeline status console"><span>Pipeline Status</span></a>
-                <a href="/admin/rag-ops-cockpit" data-menu-action="open-rag-ops" data-admin-surface="protected" aria-label="Open protected RAG operations console" title="Open protected RAG operations console">RAG Ops</a>
-                <a href="/admin/vector-diagnostics" data-menu-action="open-vector-diagnostics" data-admin-surface="protected" aria-label="Open protected Vector diagnostics console" title="Open protected Vector diagnostics console">Vector</a>
-                <a href="/model-settings" data-menu-action="open-model-settings" data-admin-surface="protected" aria-label="Open protected Model settings console" title="Open protected Model settings console">Models</a>
+                <a href="/settings" data-menu-action="open-settings">운영 설정 · 로그인</a>
+                <a href="/settings#chatgpt-connection" target="_blank" rel="noopener">ChatGPT 연결 관리</a>
+                <a href="/assets/swimming/index.html" target="_blank" rel="noopener">수영 시안 (새 탭)</a>
+                <a href="/assets/chat-lab/observatory/index.html" target="_blank" rel="noopener">Observatory 실험 UI</a>
+                <button id="inspectorTrigger" type="button" aria-haspopup="dialog" aria-controls="chatInspector">운영 진단 <kbd>Ctrl+Shift+D</kbd></button>
+                <a href="/admin/brain-state" data-menu-action="open-brain-state" data-admin-surface="protected" data-admin-diagnostics aria-label="Open protected Brain state console" title="Open protected Brain state console">Brain</a>
+                <a href="/admin/pipeline-status" data-menu-action="open-pipeline-status" data-admin-surface="protected" data-admin-diagnostics aria-label="Open protected Pipeline status console" title="Open protected Pipeline status console"><span>Pipeline Status</span></a>
+                <a href="/admin/rag-ops-cockpit" data-menu-action="open-rag-ops" data-admin-surface="protected" data-admin-diagnostics aria-label="Open protected RAG operations console" title="Open protected RAG operations console">RAG Ops</a>
+                <a href="/admin/vector-diagnostics" data-menu-action="open-vector-diagnostics" data-admin-surface="protected" data-admin-diagnostics aria-label="Open protected Vector diagnostics console" title="Open protected Vector diagnostics console">Vector</a>
+                <a href="/model-settings" data-menu-action="open-model-settings" data-admin-surface="protected" data-admin-diagnostics aria-label="Open protected Model settings console" title="Open protected Model settings console">Models</a>
+                <div id="chatOpsMenuStatus" role="status" data-admin-diagnostics></div>
+                <a class="sign-in-link" href="/login" hidden>운영자 로그인</a>
+                <a href="/assets/g2-display/index.html?mode=browser">G2 미리보기 · 대화 기록</a>
             </div>
         </details>
-        <a class="sign-in-link" href="/login">운영자 로그인</a>
     </nav>
-    <strong data-current-model th:text="${currentModel}">모델 확인 중</strong>
 </header>
+<dialog id="historyPanel" class="chat-drawer history-drawer" aria-labelledby="chatHistoryTitle">
+    <header class="chat-drawer-heading"><h2 id="chatHistoryTitle">대화 기록</h2><form method="dialog"><button class="workspace-icon" aria-label="닫기" autofocus><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></form></header>
+    <div class="sidebar-body">
+        <button id="newChatBtn" class="new-chat-action" type="button" data-testid="chat-new-chat-button"><span aria-hidden="true">＋</span> 새 대화</button>
+        <div class="session-mode-list" data-session-mode-list aria-label="내 대화 기록" aria-live="polite"></div>
+    </div>
+</dialog>
 <main class="chat-layout">
-    <details class="conversation-sidebar" id="historyPanel" open>
-        <summary aria-label="대화 기록 접기 또는 펼치기"><span aria-hidden="true">☰</span><span class="history-label">대화 기록</span></summary>
-        <div class="sidebar-body">
-            <button id="newChatBtn" class="new-chat-action" type="button" title="새 대화" data-testid="chat-new-chat-button"><span aria-hidden="true">＋</span> 새 대화</button>
-            <p class="sidebar-label">최근 대화</p>
-            <div class="session-mode-list" data-session-mode-list aria-label="내 대화 기록" aria-live="polite"></div>
-            <p class="sidebar-note">생각의 흐름을 이어가세요.<br>답변과 근거는 대화에 함께 남습니다.</p>
-        </div>
-    </details>
-    <section class="chat-area-wrapper" aria-label="Chat">
-        <header class="conversation-header">
-            <div class="conversation-copy"><h1>대화</h1><span class="workspace-caption">생각을 이어가는 공간</span></div>
-            <details class="answer-tools">
-                <summary>이번 답변 진단 <span aria-hidden="true">↗</span></summary>
-                <div class="answer-tools-panel">
-                    <p class="panel-heading">이번 답변의 진행 상태</p>
-<div class="status-rail" id="coreStatusRail" data-core-status="idle" data-testid="chat-core-status-rail" >
-            <div class="status-pill" aria-label="Route: idle" title="Route: idle"><strong>Route</strong> <span id="streamStatus" data-orch-field="route" data-testid="chat-stream-status">idle</span></div>
-            <div class="status-pill" aria-label="Model: gemma4:26b" title="Model: gemma4:26b"><strong>Model</strong> <span id="modelStatus" data-testid="chat-model-status" th:text="${currentModel} ?: 'gemma4:26b'">gemma4:26b</span></div>
-            <div class="status-pill" aria-label="Context: AUTO" title="Context: AUTO"><strong>Context</strong> <span id="searchStatus" data-orch-field="contextCounts" data-testid="chat-search-status">AUTO</span></div>
-            <div class="status-pill" aria-label="RAG: OFF" title="RAG: OFF"><strong>RAG</strong> <span id="ragStatus" data-orch-field="rag" data-testid="chat-rag-status">OFF</span></div>
-            <div class="status-pill" aria-label="Trace: ready" title="Trace: ready"><strong>Trace</strong> <span id="traceStatus" data-orch-field="traceTurn" data-testid="chat-trace-status">ready</span></div>
-            <div class="status-pill" aria-label="Quality: not assessed" title="Quality: not assessed"><strong>Quality</strong> <span id="qualityStatus" data-orch-field="quality" data-testid="chat-quality-status">미평가</span></div>
-            <div class="status-pill" data-health-pill role="status" aria-live="polite" aria-atomic="true" aria-label="Health: checking" title="Health: checking"><strong>Health</strong> <span id="healthStatus" data-orch-field="health" data-status="warn" data-testid="chat-health-status">checking</span></div>
-            <div id="decisionRibbon"
-                 class="decision-ribbon"
-                 data-testid="chat-decision-ribbon"
-                 aria-label="Observed decision: state not observed">
-                <strong class="decision-ribbon__title">Decision</strong>
-                <ol class="decision-ribbon__stages">
-                    <li data-decision-stage="route" data-state="not-observed" aria-label="Route: state not observed">
-                        <span class="decision-ribbon__stage">Route</span>
-                        <span data-decision-state-label>Not observed</span>
-                    </li>
-                    <li data-decision-stage="context" data-state="not-observed" aria-label="Context: state not observed">
-                        <span class="decision-ribbon__stage">Context</span>
-                        <span data-decision-state-label>Not observed</span>
-                    </li>
-                    <li data-decision-stage="retrieve" data-state="not-observed" aria-label="Retrieve: state not observed">
-                        <span class="decision-ribbon__stage">Retrieve</span>
-                        <span data-decision-state-label>Not observed</span>
-                    </li>
-                    <li data-decision-stage="evidence" data-state="not-observed" aria-label="Evidence: state not observed">
-                        <span class="decision-ribbon__stage">Evidence</span>
-                        <span data-decision-state-label>Not observed</span>
-                    </li>
-                    <li data-decision-stage="answer" data-state="not-observed" aria-label="Answer: state not observed">
-                        <span class="decision-ribbon__stage">Answer</span>
-                        <span data-decision-state-label>Not observed</span>
-                    </li>
-                    <li data-decision-stage="recover" data-state="not-observed" aria-label="Recover: state not observed">
-                        <span class="decision-ribbon__stage">Recover</span>
-                        <span data-decision-state-label>Not observed</span>
-                    </li>
-                </ol>
+    <section class="chat-area-wrapper" aria-label="채팅">
+        <h1 class="sr-only">AbandonWare AI 대화</h1>
+        <select hidden id="modelSelect" name="model" aria-label="Model" data-testid="chat-model-select" data-first-session-model="chatgpt-oauth:gpt-6-luna,chatgpt-oauth:gpt-6.2-sol,chatgpt-oauth:gpt-6.1-sol">
+                        <option th:if="${models == null || #lists.isEmpty(models)}"
+                                th:value="${currentModel} ?: 'gemma4:26b'"
+                                th:text="${currentModel} ?: 'gemma4:26b'"
+                                selected>gemma4:26b</option>
+                        <option th:each="model : ${models}"
+                                th:value="${model.modelId}"
+                                th:text="${model.modelId}"
+                                th:selected="${model.modelId == currentModel}">model</option>
+                    </select>
+                <dialog id="modelBrowser" class="model-browser" aria-labelledby="modelBrowserTitle" aria-modal="true">
+                    <div class="model-browser-panel">
+                        <header class="model-browser-heading"><h2 id="modelBrowserTitle">다음 질문에 사용할 모델</h2><button type="button" data-model-close aria-label="모델 탐색 닫기" class="workspace-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></header>
+                        <div class="model-provider-filters" role="group" aria-label="모델 연결 방식">
+                            <button type="button" data-model-provider="" aria-pressed="true">전체</button>
+                            <button type="button" data-model-provider="0" aria-pressed="false">OAuth</button>
+                            <button type="button" data-model-provider="1" aria-pressed="false">API</button>
+                            <button type="button" data-model-provider="3" aria-pressed="false">로컬</button>
+                        </div>
+                        <div data-model-catalog-view>
+                        <input type="search" data-model-search aria-label="모델 또는 제공업체 검색" placeholder="모델 또는 제공업체 검색">
+                        <div class="model-browser-filters">
+                            <select data-model-filter aria-label="모델 목록 필터">
+                                <option value="available">선택 가능</option><option value="all">전체 카탈로그</option>
+                                <option value="unavailable">연결 필요</option><option value="favorites">즐겨찾기</option><option value="recent">최근 선택</option>
+                            </select>
+                            <button type="button" data-model-refresh>다시 확인</button>
+                        </div>
+                        <p data-model-catalog-status role="status">모델 상태 확인 중</p>
+                        <p data-model-count role="status" tabindex="-1"></p>
+                        <div class="model-browser-results" data-model-results></div>
+                        <button type="button" data-model-more hidden>모델 더 보기</button>
+                        </div>
+                        <section class="model-strategy" data-testid="chat-response-settings">
+                            <button id="chatStrategyTrigger" type="button" aria-expanded="false" aria-controls="chatStrategyPanel"><span>응답 설정</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+                            <div id="chatStrategyPanel" hidden>
+                            <div class="control-panel" aria-label="Chat controls">
+                <label><span>모델 사용 방식</span>
+                    <select id="modelSelectionMode" aria-label="모델 사용 방식">
+                        <option value="preferred" selected>우선 사용 · 자동 전환</option>
+                        <option value="strict">선택 모델만 사용</option>
+                        <option value="oauth_api">OAuth 또는 API만</option>
+                        <option value="auto">자동 선택</option>
+                    </select>
+                </label>
+                <label><span>실행 전략</span>
+                    <select id="executionModeSelect" aria-label="실행 전략" aria-describedby="execution-mode-help">
+                        <option value="AUTO" selected>자동</option>
+                        <option value="STRIKE">빠르게</option>
+                        <option value="SELF_ASK">추가 검색</option>
+                    </select>
+                </label>
+                <small id="execution-mode-help">자동은 필요에 따라 근거를 보완합니다. 추가 검색은 시간이 더 걸릴 수 있습니다.</small>
+                <label class="toggle-row"><input id="useRagToggle" type="checkbox" checked data-testid="chat-rag-toggle"><span>지식 자료 활용 (RAG)</span></label>
+                <label class="toggle-row"><input id="understandingToggle" type="checkbox"><span>이해 요약 표시/저장</span></label>
+                <span id="googleSearchRescueToggle" data-owner-scope-only hidden></span>
             </div>
-        </div>
-<details class="diagnostics-disclosure" data-testid="chat-diagnostics" data-admin-diagnostics th:if="${chatDiagnosticsEnabled}">
+            <div class="help"><button type="button" id="chat-save-defaults" disabled>현재 선택을 개인 기본값으로 저장</button><span id="chat-defaults-status" role="status" aria-live="polite">개인 설정 확인 중</span></div>
+            <span id="responseSettingsSummary" class="sr-only">설정 확인 중</span>
+                            </div>
+                        </section>
+                    </div>
+                </dialog>
+        <dialog id="chatInspector" class="chat-drawer inspector-drawer" aria-labelledby="chatInspectorTitle">
+        <header class="chat-drawer-heading"><h2 id="chatInspectorTitle">운영 진단</h2><form method="dialog"><button class="workspace-icon" aria-label="닫기" autofocus><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></form></header>
+        <div class="inspector-body">
+            <details class="answer-tools">
+                <summary>답변별 디버깅 <span aria-hidden="true">↗</span></summary>
+                <div class="answer-tools-panel">
+                    <!-- B2_CHAT_DEVELOPMENT_BOUNDARY_BEGIN -->
+                    <details class="diagnostics-disclosure" data-chat-development-boundary>
+                        <summary>코드 수정 요청 안내</summary>
+                        <p>대화로 코드를 분석하고 수정안 초안을 작성할 수 있습니다. 실제 파일 적용은 대상 파일의 변경 결과가 확인되어야 합니다.</p>
+                        <p>웹 검색·이미지 기능의 실행 여부는 각 요청 결과에서 확인하세요. 검색·이미지 결과만으로 저장소 파일이 수정되지는 않습니다.</p>
+                        <dl aria-label="코드 수정 단계의 확인 기준">
+                            <dt data-development-stage-definition="proposal">분석·수정안</dt>
+                            <dd>설명과 패치 초안이며, 실제 파일 변경과 별도입니다.</dd>
+                            <dt data-development-stage-definition="applied">APPLIED · 파일 적용</dt>
+                            <dd>대상 파일과 실제 변경 결과 확인이 필요합니다.</dd>
+                            <dt data-development-stage-definition="verified">VERIFIED · 검증</dt>
+                            <dd>적용된 파일에 대한 검사 결과 확인이 필요합니다.</dd>
+                            <dt data-development-stage-definition="deployed">DEPLOYED · 실행본 반영</dt>
+                            <dd>현재 실행본이 검증한 변경과 일치하는지 확인이 필요합니다.</dd>
+                        </dl>
+                        <p data-development-execution-state="not-observed" data-capability-reason="source_execution_not_observed">파일 수정 실행 연결: 미확인. 이 안내만으로 적용·검증·배포 완료를 확인할 수 없습니다.</p>
+                        <p>실행자에게 전달할 초안에는 대상 파일, 변경안, 확인 방법을 함께 준비하세요.</p>
+                    </details>
+                    <!-- B2_CHAT_DEVELOPMENT_BOUNDARY_END -->
+                    <div data-admin-diagnostics th:if="${chatDiagnosticsEnabled}">
+                    <p class="panel-heading">답변별 디버깅 표시</p>
+                    <label class="chat-trace-toggle"><input id="chatTraceToggle" type="checkbox" data-chat-trace-toggle> 각 답변의 디버깅 트레이스 표시</label>
+<details class="diagnostics-disclosure" data-testid="chat-diagnostics">
             <summary id="diagnosticsSummaryControl" aria-label="Diagnostics: Checking signals"><span>Diagnostics</span><span id="diagnosticsSummary" data-status="WARN">Checking signals</span></summary>
             <div class="diagnostics-stack">
+                <div class="orch-signal-badges" aria-label="Core status">
+                    <span data-orch-badge="model" data-status="warn">Model</span>
+                    <span data-orch-badge="dpp" data-status="warn">DPP</span>
+                    <span data-orch-badge="cfvm" data-status="warn">CFVM</span>
+                    <span data-orch-badge="supabase" data-status="warn">Supabase</span>
+                </div>
                 <section aria-label="Runtime toolkit">
                     <div id="runtimeToolkitStatus" role="status" data-status="WARN">런타임 검증 대기</div>
                     <pre id="runtimeToolkitServices" style="white-space:pre-wrap;overflow-wrap:anywhere">현재 런타임 증거가 없습니다.</pre>
@@ -247,82 +328,156 @@
             <div data-brain-list="anchor-map"></div>
             <div data-brain-list="query-time"></div>
         </div>
+        <nav class="diagnostics-nav" aria-label="Diagnostics pages" hidden>
+            <a href="/admin/trace-snapshots" th:href="@{/admin/trace-snapshots}" target="_blank" rel="noopener noreferrer">Trace Snapshots</a>
+            <a href="/admin/debug-events" th:href="@{/admin/debug-events}" target="_blank" rel="noopener noreferrer">Debug Events</a>
+        </nav>
             </div>
         </details>
+                    </div>
+        <details id="contextSummary" class="context-summary" data-testid="chat-context-summary" open>
+            <summary>대화 상태 · 컨텍스트</summary>
+            <div class="context-summary__body" aria-live="polite">
+                <div id="contextGauge" class="context-gauge" role="progressbar" aria-label="컨텍스트 한도 확인 안 됨" aria-valuemin="0" aria-valuemax="100"><span id="contextPercent">?</span></div>
+                <div>
+                    <p id="contextUsageText">컨텍스트 관측 대기 · 한도 확인 안 됨</p>
+                    <p id="memoryCompressionText">기억 압축 관측 대기</p>
+                    <p id="contextEvidenceText">근거 수 관측 대기</p>
+                    <small>입력 토큰은 텍스트 길이 기반 추정이며, 압축 길이는 UTF-16 문자 수입니다.</small>
+                </div>
+            </div>
+        </details>
+        <aside class="trace-dock" data-trace-dock data-diagnostics-read="false" data-testid="trace-dock" aria-label="진단 창">
+            <button type="button" class="trace-dock-toggle" data-testid="trace-dock-toggle" aria-expanded="false" aria-controls="traceDockBody">진단</button>
+            <div id="traceDockBody" class="trace-dock-body" hidden>
+                <p id="chatRagProgress" role="status" data-testid="chat-rag-progress">질문 · 대기 / 벡터 검색 · 대기 / 프롬프트 · 대기 / 응답 · 대기</p>
+                <section class="trace-dock-current" data-testid="trace-dock-current" aria-live="polite" aria-label="현재 요청 진단"></section>
+                <section class="trace-dock-history" data-testid="trace-dock-history" aria-label="최근 진단 기록"></section>
+                <p class="trace-dock-status" role="status" data-testid="trace-dock-status">진단 대기</p>
+            </div>
+        </aside>
                 </div>
             </details>
-        </header>
-        <div class="response-settings" data-testid="chat-response-settings">
-            <div class="control-panel" aria-label="Chat controls">
-                <label class="model-control"><span>모델</span>
-<select id="modelSelect" name="model" aria-label="Model" data-testid="chat-model-select">
-                        <option th:if="${models == null || #lists.isEmpty(models)}"
-                                th:value="${currentModel} ?: 'gemma4:26b'"
-                                th:text="${currentModel} ?: 'gemma4:26b'"
-                                selected>gemma4:26b</option>
-                        <option th:each="model : ${models}"
-                                th:value="${model.modelId}"
-                                th:text="${model.modelId}"
-                                th:selected="${model.modelId == currentModel}">model</option>
-                    </select>
-                
-                </label>
-                <button id="modelBrowserTrigger" class="model-browser-trigger" type="button" aria-haspopup="dialog" aria-controls="modelBrowser">모델 탐색 ⌄</button>
-                <dialog id="modelBrowser" class="model-browser" aria-labelledby="modelBrowserTitle" aria-modal="true">
-                    <div class="model-browser-panel">
-                        <header class="model-browser-heading"><h2 id="modelBrowserTitle">다음 질문에 사용할 모델</h2><button type="button" data-model-close aria-label="모델 탐색 닫기">닫기</button></header>
-                        <input type="search" data-model-search aria-label="모델 또는 제공업체 검색" placeholder="모델 또는 제공업체 검색">
-                        <div class="model-browser-filters">
-                            <select data-model-filter aria-label="모델 목록 필터">
-                                <option value="available">선택 가능</option><option value="all">전체 카탈로그</option>
-                                <option value="unavailable">연결 필요</option><option value="favorites">즐겨찾기</option><option value="recent">최근 선택</option>
-                            </select>
-                            <button type="button" data-model-refresh>다시 확인</button>
-                        </div>
-                        <p data-model-catalog-status role="status">모델 상태 확인 중</p>
-                        <p data-model-count role="status" tabindex="-1"></p>
-                        <div class="model-browser-results" data-model-results></div>
-                        <button type="button" data-model-more hidden>모델 더 보기</button>
-                    </div>
-                </dialog>
-                <label><span>검색</span>
-                    <select id="searchModeSelect" name="searchMode" aria-label="Search" data-testid="chat-search-mode-select">
-                        <option value="AUTO">자동 검색</option>
-                        <option value="OFF" selected>검색 끔</option>
-                        <option value="FORCE_LIGHT">빠른 검색</option>
-                        <option value="FORCE_DEEP">깊이 검색</option>
-                    </select>
-                </label>
-                <label class="toggle-row"><input id="useRagToggle" type="checkbox" aria-label="Use RAG context" data-testid="chat-rag-toggle"><span>RAG</span></label>
+            <div class="status-rail" id="coreStatusRail" data-core-status="idle" data-testid="chat-core-status-rail" >
+                <div class="status-pill" aria-label="Route: idle" title="Route: idle"><strong>Route</strong> <span id="streamStatus" data-orch-field="route" data-testid="chat-stream-status">idle</span></div>
+                <div class="status-pill" aria-label="Model: gemma4:26b" title="Model: gemma4:26b"><strong>Model</strong> <span id="modelStatus" data-testid="chat-model-status" th:text="${currentModel} ?: 'gemma4:26b'">gemma4:26b</span></div>
+                <div class="status-pill" aria-label="Context: AUTO" title="Context: AUTO"><strong>Context</strong> <span id="searchStatus" data-orch-field="contextCounts" data-testid="chat-search-status">AUTO</span></div>
+                <div class="status-pill" aria-label="RAG: ON" title="RAG: ON"><strong>RAG</strong> <span id="ragStatus" data-orch-field="rag" data-testid="chat-rag-status">ON</span></div>
+                <div class="status-pill" aria-label="Trace: ready" title="Trace: ready"><strong>Trace</strong> <span id="traceStatus" data-orch-field="traceTurn" data-testid="chat-trace-status">ready</span></div>
+                <div class="status-pill" aria-label="Quality: not assessed" title="Quality: not assessed"><strong>Quality</strong> <span id="qualityStatus" data-orch-field="quality" data-testid="chat-quality-status">미평가</span></div>
+                <div class="status-pill" data-health-pill role="status" aria-live="polite" aria-atomic="true" aria-label="Health: checking" title="Health: checking"><strong>Health</strong> <span id="healthStatus" data-orch-field="health" data-status="warn" data-testid="chat-health-status">checking</span></div>
             </div>
-            <span id="responseSettingsSummary" class="sr-only">설정 확인 중</span>
-        </div>
-        <div id="chatAccessNotice" class="chat-access-notice" role="status" hidden></div>
-        <div class="chat-transcript-region">
-            <div id="chatEmptyState" class="chat-empty-state">
-                <div class="welcome-symbol" aria-hidden="true">✦</div>
-                <p class="eyebrow">당신의 다음 생각</p>
-                <h2>무엇을 함께 생각해 볼까요?</h2>
-                <p>궁금한 것을 묻고, 아이디어를 넓히고, 근거를 확인하세요.</p>
-                <div class="quick-prompts" aria-label="Quick prompts">
-                    <button class="qa" type="button" data-testid="quick-prompt-operational-stability" data-q="어려운 개념을 쉬운 비유와 예시로 설명해줘. 먼저 내가 궁금한 개념을 물어봐." aria-label="개념을 쉽게 설명하는 질문 작성"><span aria-hidden="true">◎</span><strong>개념을 쉽게</strong><small>복잡한 이야기를 명료하게</small></button>
-                    <button class="qa" type="button" data-testid="quick-prompt-compare-claims" data-q="내 아이디어의 장점과 반례를 함께 검토해줘. 먼저 아이디어를 물어봐." aria-label="아이디어를 검토하는 질문 작성"><span aria-hidden="true">◇</span><strong>아이디어 넓히기</strong><small>다른 관점과 가능성 찾기</small></button>
-                    <button class="qa" type="button" data-testid="quick-prompt-verify-facts" data-q="이 질문의 사실관계를 증거에 따라 확인해줘. 확인 가능한 출처와 반례를 함께 제시하고, 근거가 부족하면 불확실하다고 알려줘." aria-label="근거를 확인하는 질문 작성"><span aria-hidden="true">⌕</span><strong>근거 확인하기</strong><small>주장과 사실을 구분하기</small></button>
+            <details class="answer-tools" data-conversation-export>
+                <summary>전체 대화 진단 다운로드</summary>
+                <div class="answer-tools-panel">
+                    <p>현재 대화와 이전 본인 대화의 보존 자료를 함께 내려받습니다. 최대 10개 대화.</p>
+                    <div data-export-options aria-label="내보낼 본인 대화"></div>
+                    <button type="button" data-export-more hidden>이전 대화 더 불러오기</button>
+                    <p data-export-status role="status" aria-live="polite">저장된 대화를 선택하세요.</p>
+                    <button type="button" data-export-format="json">JSON 다운로드</button>
+                    <button type="button" data-export-format="zip">ZIP 다운로드</button>
+                    <button type="button" data-export-fresh>새로 캡처</button>
+                <div id="decisionRibbon"
+                     class="decision-ribbon"
+                     data-testid="chat-decision-ribbon"
+                     aria-label="Observed decision: state not observed">
+                    <strong class="decision-ribbon__title">Decision</strong>
+                    <ol class="decision-ribbon__stages">
+                        <li data-decision-stage="route" data-state="not-observed" aria-label="Route: state not observed">
+                            <span class="decision-ribbon__stage">Route</span>
+                            <span data-decision-state-label>Not observed</span>
+                        </li>
+                        <li data-decision-stage="context" data-state="not-observed" aria-label="Context: state not observed">
+                            <span class="decision-ribbon__stage">Context</span>
+                            <span data-decision-state-label>Not observed</span>
+                        </li>
+                        <li data-decision-stage="retrieve" data-state="not-observed" aria-label="Retrieve: state not observed">
+                            <span class="decision-ribbon__stage">Retrieve</span>
+                            <span data-decision-state-label>Not observed</span>
+                        </li>
+                        <li data-decision-stage="evidence" data-state="not-observed" aria-label="Evidence: state not observed">
+                            <span class="decision-ribbon__stage">Evidence</span>
+                            <span data-decision-state-label>Not observed</span>
+                        </li>
+                        <li data-decision-stage="answer" data-state="not-observed" aria-label="Answer: state not observed">
+                            <span class="decision-ribbon__stage">Answer</span>
+                            <span data-decision-state-label>Not observed</span>
+                        </li>
+                        <li data-decision-stage="recover" data-state="not-observed" aria-label="Recover: state not observed">
+                            <span class="decision-ribbon__stage">Recover</span>
+                            <span data-decision-state-label>Not observed</span>
+                        </li>
+                    </ol>
                 </div>
-                <p class="empty-note">예시를 누르면 입력창에 채워집니다. 전송하기 전까지 보내지 않습니다.</p>
+                </div>
+            </details>
+        </div>
+    </dialog>
+        <div id="chatAccessNotice" class="chat-access-notice" role="status" hidden></div>
+        <div id="chatTurnStatus" class="sr-only" role="status" aria-atomic="true"></div>
+        <div class="chat-transcript-region" data-workspace-transcript>
+            <div id="chatEmptyState" class="chat-empty-state">
+                <section class="rag-intro" data-rag-intro aria-label="동적 RAG 아키텍처 안내">
+                    <div class="rag-intro__copy">
+                        <span class="rag-intro__badge">구조 설명</span>
+                        <div class="welcome-symbol"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 3 6 6 3-6 3-3 6-3-6-6-3 6-3z"/><path d="M12 9v6m-3-3h6"/></svg></div>
+                        <h2>무엇을 알아볼까요?</h2>
+                        <p class="welcome-guide">질문에서 근거까지, 답변의 흐름을 보세요. 각 답변의 실행 여부는 답변 하단 실행 지도에서 구분해 확인할 수 있습니다.</p>
+                    </div>
+                    <div class="rag-intro__stage">
+                        <img class="rag-intro__visual" src="/assets/chat/rag-orchestration.svg?v=rag-cube-20261201" width="560" height="420" alt="" aria-hidden="true" decoding="async">
+                    </div>
+                    <ul class="rag-intro__flow" aria-label="핵심 처리 흐름">
+                        <li class="rag-intro__step"><strong>1. 질문·계획</strong><span>질문에 따라 계획 선택 및 Self-Ask 적용 가능</span></li>
+                        <li class="rag-intro__step"><strong>2. 자료 탐색</strong><span>필요 시 웹 · 벡터 · 그래프 중 선택 경로 탐색</span></li>
+                        <li class="rag-intro__step"><strong>3. 근거 정리</strong><span>조건부 가중 RRF 융합과 문맥 압축 가능</span></li>
+                        <li class="rag-intro__step"><strong>4. 답변 구성</strong><span>OAuth/선택 모델 스트리밍 작성</span></li>
+                        <li class="rag-intro__step"><strong>5. 출처 확인</strong><span>공개 근거와 본문 인용 연결</span></li>
+                    </ul>
+                    <details class="rag-intro__details">
+                        <summary>구조 자세히 보기</summary>
+                        <div class="rag-intro__details-grid">
+                            <article class="rag-intro__card"><h3>질문 분해와 계획 선택 (Self-Ask)</h3><p>질문 유형에 따라 배경(BQ)·관계(ER)·반례(RC) 보조 질의와 계획 선택이 조건부로 활성화될 수 있습니다.</p></article>
+                            <article class="rag-intro__card"><h3>다중 경로 검색과 조건부 융합·압축</h3><p>웹(Web/Codex), 저장 벡터 검색, 그래프(KG)는 필요 시 선택 실행되며, 동적 문맥 압축(DynamicContextCompressor)과 가중 RRF·다양성(DPP) 결합이 조건부로 동작할 수 있습니다.</p></article>
+                            <article class="rag-intro__card"><h3>게이트와 복구 경계</h3><p>FinalSigmoidGate는 내부 신호 게이트이며 정확도 백분율이 아닙니다. 시간·중단·복구(ARE) 상태와 출처 연결은 각 답변에서 별도 확인합니다.</p></article>
+                        </div>
+                    </details>
+                </section>
+                <div class="quick-prompts" role="group" aria-label="질문 예시">
+                    <button class="qa" type="button" data-testid="quick-prompt-operational-stability" data-q="어려운 개념을 쉬운 비유와 예시로 설명해줘. 먼저 내가 궁금한 개념을 물어봐." aria-label="개념을 쉽게 설명하는 질문 작성"><span aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 6v14M3 5c4-1 7 0 9 2 2-2 5-3 9-2v13c-4-1-7 0-9 2-2-2-5-3-9-2z"/></svg></span><strong>개념을 쉽게</strong><small>복잡한 이야기를 명료하게</small></button>
+                    <button class="qa" type="button" data-testid="quick-prompt-compare-claims" data-q="합성 타임라인이야. 요청 시작 0.0초, 검색 완료 3.2초, 첫 응답 4.1초, 응답 완료 4.8초. 이 기록을 바탕으로 어디부터 조사할지 관측 사실, 추정, 다음 확인 항목으로 나눠 설명해 줘." aria-label="응답 지연 분석 예시 입력"><span aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18h6m-5 3h4M8 14a6 6 0 1 1 8 0c-1 1-1 2-1 2H9s0-1-1-2z"/></svg></span><strong>응답 지연 분석</strong><small>합성 타임라인에서 병목 찾기</small></button>
+                    <button class="qa" type="button" data-testid="quick-prompt-verify-facts" data-q="RAG에서 키워드 검색(BM25)과 벡터 검색을 함께 쓰면 각각 어떤 검색 실패를 줄일 수 있어? 짧은 예시와 확인 가능한 출처를 제시하고, 효과가 제한되는 경우도 설명해 줘." aria-label="RAG 검색 비교 예시 입력"><span aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 12 2 2 4-4m5 2c0 5-4 8-8 9-4-1-8-4-8-9V6l8-3 8 3z"/></svg></span><strong>RAG 검색 비교</strong><small>키워드와 벡터 검색의 근거</small></button>
+                    <button class="qa" type="button" data-testid="quick-prompt-draft" data-q="내 메모를 읽고 핵심 내용과 다음 행동을 정리해줘. 먼저 메모를 붙여 넣을 수 있도록 안내해 줘." aria-label="메모를 정리하는 질문 작성"><span aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h10M5 12h14M5 17h8m5 2 3-3-3-3"/></svg></span><strong>메모 정리</strong><small>핵심부터 다음 행동까지</small></button>
+                </div>
             </div>
             <div id="chatWindow" role="log" aria-live="polite" aria-label="대화 내용"></div>
         </div>
         <div class="composer-dock">
+            <button id="chatJumpLatest" type="button" hidden>최신 답변 보기 <span aria-hidden="true">↓</span></button>
             <form id="chatForm" class="composer" method="post" action="/api/chat" data-testid="chat-composer">
-                <textarea id="messageInput" name="message" rows="2" autocomplete="off" placeholder="질문이나 떠오른 생각을 적어 주세요…" aria-label="Message" data-testid="chat-message-input"></textarea>
+                <input id="attachInput" type="file" multiple hidden data-testid="chat-attach-input" aria-label="첨부할 파일 선택">
+                <div class="composer-input">
+                    <ul id="attachList" class="attach-chips" hidden aria-label="첨부된 파일 목록" aria-live="polite"></ul>
+                    <label id="attachmentGraphConsentLabel" hidden><input id="attachmentGraphConsent" type="checkbox"> 이번 첨부를 이 대화의 검색 기억에 저장</label>
+                    <label id="contextPreparationLabel" hidden><input id="contextPreparationRequested" type="checkbox"> 이번 첨부 비교를 위해 근거 정리 요청</label>
+                    <textarea id="messageInput" name="message" rows="1" autocomplete="off" enterkeyhint="send" placeholder="질문을 입력하세요…" aria-label="질문 입력" data-testid="chat-message-input"></textarea>
+                </div>
+                <div class="composer-toolbar">
+                <button id="attachBtn" class="icon" type="button" title="파일 첨부" data-testid="chat-attach-button" aria-label="파일 첨부"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 13 6-6a2 2 0 0 1 3 3l-8 8a4 4 0 1 1-6-6l9-9"/></svg><span class="composer-control-label">첨부</span></button>
+                <button id="micBtn" class="icon" type="button" title="말해서 입력" data-testid="chat-mic-button" aria-label="음성 입력" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3m-3 0h6"/></svg></button>
+                <div class="composer-submit">
                 <button id="sendBtn" class="primary" type="button" title="전송" data-testid="chat-send-button" aria-label="질문 전송">↑</button>
-                <button id="stopBtn" class="ghost" type="button" title="중지" data-testid="chat-stop-button" disabled hidden>중지</button>
+                <button id="stopBtn" class="ghost" type="button" title="응답 중지" aria-label="응답 중지" data-testid="chat-stop-button" disabled hidden>■</button>
+                </div>
+                </div>
             </form>
-            <p class="composer-note"><span>Enter로 전송 · Shift+Enter로 줄바꿈</span><span>답변의 중요한 정보는 근거를 확인하세요.</span></p>
+            <div id="display-bridge-mount"></div>
+            <p class="composer-note"><span>Enter로 전송 · Shift+Enter로 줄바꿈</span></p>
         </div>
     </section>
 </main>
 <!-- === Scripts -->
+
+<script defer src="/js/chat-settings-bridge.js?v=chat-send-fix-20261202"></script>
 </body>
 </html>

@@ -628,15 +628,44 @@
   const API = '/agent/db-context/pipeline-health';
   const DEBUG_FP_API = '/api/diagnostics/debug/fingerprints?limit=5';
   const LOCAL_LLM_SMOKE_API = '/api/diagnostics/local-llm/smoke-history?limit=12';
+  let healthAccessBlocked = false;
   let autoRefresh = false;
   let autoTimer = null;
 
   const byId = (id) => document.getElementById(id);
 
   async function fetchJson(url) {
-    const response = await fetch(url, { headers: { 'Accept': 'application/json' } });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return response.json();
+    const prefix = url === API ? 'pipeline_health' : 'diagnostics';
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const response = await fetch(url, { headers: { 'Accept': 'application/json' }, signal: controller.signal });
+      if (response.status !== 200) {
+        const error = new Error('unexpected_status');
+        error.status = response.status;
+        throw error;
+      }
+      if (!(response.headers.get('content-type') || '').toLowerCase().includes('json')) throw new Error(`${prefix}_non_json`);
+      let data;
+      try { data = await response.json(); }
+      catch (cause) { if (cause?.name === 'AbortError') throw cause; throw new Error(`${prefix}_invalid_json`); }
+      if (url === API && (!data || typeof data !== 'object' || Array.isArray(data)
+        || !data.memoryGate || typeof data.memoryGate !== 'object' || Array.isArray(data.memoryGate)
+        || !Array.isArray(data.lanes))) throw new Error(`${prefix}_invalid_payload`);
+      return data;
+    } catch (cause) {
+      if (cause?.message?.startsWith(`${prefix}_`)) throw cause;
+      const status = cause?.status;
+      const reason = status === 401 ? 'login_required' : status === 403 ? 'permission_denied'
+        : status === 404 ? 'route_unavailable' : status === 429 ? 'rate_limited'
+        : status >= 500 ? 'server_error' : status ? 'unexpected_status'
+        : cause?.name === 'AbortError' ? 'timeout' : 'network_unavailable';
+      const error = new Error(`${prefix}_${reason}`);
+      error.status = status;
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   function textEl(tag, className, text) {
@@ -803,7 +832,7 @@
     const localLlmOk = localLlmResult && localLlmResult.status === 'fulfilled';
     const autoState = autoRefresh ? 'auto:on interval:30s' : 'auto:off';
     const rows = [
-      ['Pipeline health', healthOk ? 'OK' : 'WARN', healthOk ? 'fetch_ok' : 'pipeline_health_unavailable', API],
+      ['Pipeline health', healthOk ? 'OK' : 'WARN', healthOk ? 'fetch_ok' : (healthResult?.reason?.message || 'pipeline_health_unavailable'), API],
       ['Debug fingerprints', debugOk ? 'OK' : 'WARN', debugOk ? 'fetch_ok' : 'debug_fingerprints_unavailable', DEBUG_FP_API],
       ['Local LLM smoke', localLlmOk ? 'OK' : 'WARN', localLlmOk ? 'fetch_ok' : 'local_llm_smoke_unavailable', LOCAL_LLM_SMOKE_API],
       ['Last refresh', 'OK', lastRefreshAt || '-', autoState],
@@ -1338,6 +1367,7 @@
   }
 
   async function load() {
+    if (healthAccessBlocked) return;
     const errorBanner = byId('errorBanner');
     try {
       errorBanner.style.display = 'none';
@@ -1356,7 +1386,10 @@
       );
       const healthResult = results[0];
       renderUiFetchStatus(healthResult, debugResult, localLlmResult, lastRefreshAt);
-      if (healthResult.status === 'rejected') throw healthResult.reason;
+      if (healthResult.status === 'rejected') {
+        renderOpsControlStrip(null, healthResult, debugResult, localLlmResult);
+        throw healthResult.reason;
+      }
       const data = healthResult.value;
       byId('capturedAt').textContent = `capturedAt ${data.capturedAt || '-'}`;
       renderOpsControlStrip(data, healthResult, debugResult, localLlmResult);
@@ -1378,12 +1411,48 @@
       renderStrategy(data.strategyPerformances);
       renderHotspots(data.hotspotDistribution, data.recentFailures);
     } catch (error) {
-      errorBanner.textContent = `Pipeline health fetch failed: ${error.message || error}`;
+      const reason = error?.message?.startsWith('pipeline_health_') ? error.message : 'pipeline_health_unavailable';
+      byId('capturedAt').textContent = 'capturedAt UNKNOWN';
+      // Discard stale full-pipeline values; missing measurements are never zero/OK.
+      ['debugRollupStrip', 'externalRollupStrip', 'debugOverviewGrid', 'debugEventHealthGrid',
+        'debugAiMetricsGrid', 'memGrid', 'laneGrid', 'modelRuntimeGrid', 'localLlmSmokeGrid',
+        'answerOutputGrid', 'traceSnapshotGrid', 'providerRuntimeGrid', 'failSoftLadderGrid',
+        'providerGrid', 'externalGrid', 'stratBody', 'hotspotList'].forEach(id => {
+        byId(id).replaceChildren(textEl('div', 'empty', `UNKNOWN: ${reason} (full pipeline not observed)`));
+      });
+      errorBanner.textContent = `Full pipeline UNKNOWN: ${reason}`;
       errorBanner.style.display = 'block';
+      if ([401, 403, 429].includes(error?.status)) {
+        healthAccessBlocked = true;
+        autoRefresh = false;
+        if (autoTimer) clearInterval(autoTimer);
+        autoTimer = null;
+        byId('btnAutoRefresh').textContent = 'Auto Refresh OFF';
+      } else if (error?.status === 404) {
+        try {
+          const core = await fetchJson('/api/chat/ui-heartbeat');
+          if (core && ['OK', 'WARN'].includes(core.statusBand)) {
+            const lane = Array.isArray(core.optionalLanes) ? core.optionalLanes.find(item => item?.lane === 'agentDbContext') : null;
+            const laneReason = ['agent_db_context_disabled', 'agent_db_context_unavailable'].includes(lane?.reason)
+              ? lane.reason : 'agent_db_context_unknown';
+            errorBanner.textContent += `; Limited core status: ${core.statusBand}; ${laneReason}`;
+          }
+        } catch (coreError) {
+          // A missing projection does not establish why the full route is absent.
+          if ([401, 403, 429].includes(coreError?.status)) {
+            healthAccessBlocked = true;
+            autoRefresh = false;
+            if (autoTimer) clearInterval(autoTimer);
+            autoTimer = null;
+            byId('btnAutoRefresh').textContent = 'Auto Refresh OFF';
+          }
+        }
+      }
     }
   }
 
   function toggleAuto() {
+    if (healthAccessBlocked) return;
     autoRefresh = !autoRefresh;
     byId('btnAutoRefresh').textContent = autoRefresh ? 'Auto Refresh ON' : 'Auto Refresh OFF';
     if (autoTimer) {

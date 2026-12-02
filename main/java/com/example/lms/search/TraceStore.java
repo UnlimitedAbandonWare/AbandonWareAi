@@ -39,7 +39,7 @@ public final class TraceStore {
      */
     private static final String SEQ_PREFIX = "__seq.";
 
-    private static final Set<String> INTERNAL_ONLY_KEYS = Set.of("selectedTerms");
+    private static final Set<String> INTERNAL_ONLY_KEYS = Set.of("selectedTerms", "llm.call.cancellationSnapshot");
     private static final List<String> INTERNAL_ONLY_PREFIXES = List.of(
             "web.failsoft.hybridEmptyFallback.result.");
     private static final String INTERNAL_DYNAMIC_KEYS = "__trace.internal.keys";
@@ -102,12 +102,37 @@ public final class TraceStore {
     }
 
     public static Map<String, Object> searchCorrelation(Map<String, Object> context) {
+        if (context == null) return Map.of();
         Map<String, Object> ids = new HashMap<>();
         for (String key : SEARCH_CORRELATION_KEYS) {
             Object value = context.get(key);
             if (value instanceof String id && id.matches("hash:[a-f0-9]{12}")) ids.put(key, id);
         }
+        String requestId = resolveRequestHash(context);
+        if (requestId != null) ids.put("requestId", requestId);
         return Map.copyOf(ids);
+    }
+
+    private static String resolveRequestHash(Map<String, Object> context) {
+        for (String key : List.of("requestId", "x-request-id", "trace.id")) {
+            Object raw = context.get(key);
+            if (raw instanceof String value && !value.isBlank()) {
+                String hashed = SafeRedactor.hashValueOrPreserve(value);
+                if (hashed != null && hashed.matches("hash:[a-f0-9]{12}")) return hashed;
+            }
+        }
+        if (context.isEmpty()) {
+            try {
+                String mdc = org.slf4j.MDC.get("x-request-id");
+                if (mdc != null && !mdc.isBlank()) {
+                    String hashed = SafeRedactor.hashValueOrPreserve(mdc);
+                    if (hashed != null && hashed.matches("hash:[a-f0-9]{12}")) return hashed;
+                }
+            } catch (RuntimeException ignore) {
+                // MDC lookup is optional inside detached workers.
+            }
+        }
+        return null;
     }
 
     public static void put(String key, Object value) {

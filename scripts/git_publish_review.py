@@ -25,7 +25,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from git_staged_guard import MAX_BYTES, PATTERNS, path_rule  # noqa: E402
+from git_staged_guard import MAX_BYTES, PATTERNS, _small_report_image, path_rule  # noqa: E402
 from git_guard_fast import load_allow, is_allowed  # noqa: E402
 
 SCHEMA = "awx.publish-review.v1"
@@ -191,7 +191,7 @@ def scan_blob(reader: CatFileBatch, oid: str, path: str, findings: list,
                          "rule": "blob-size-limit"})
         return 0
     rules = [name for name, pattern in PATTERNS if re.search(pattern, blob)]
-    if b"\0" in blob:
+    if b"\0" in blob and not _small_report_image(path, size):
         rules.append("binary-scan-unavailable")
     if rules:
         record(",".join(rules))
@@ -263,11 +263,11 @@ def scan_tree(root: Path, candidate: str,
             "findings": findings, "allowed": allowed, "ok": not findings}
 
 
-def scan_history(root: Path, base: str, candidate: str,
+def scan_history(root: Path, base: str | None, candidate: str,
                  allow_entries: list | None = None) -> dict:
     """Scan each outgoing commit's added and changed file versions."""
     commits = git(root, "rev-list", f"--max-count={HISTORY_COMMIT_LIMIT + 1}",
-                  f"{base}..{candidate}").decode().splitlines()
+                  f"{base}..{candidate}" if base else candidate).decode().splitlines()
     truncated = len(commits) > HISTORY_COMMIT_LIMIT
     commits = commits[:HISTORY_COMMIT_LIMIT]
     findings: list = []
@@ -382,6 +382,41 @@ def review_refs(root: Path, lines: list[str], allow_ref: str) -> dict:
             "ok": not reasons}
 
 
+def review_context_parent(root: Path, args, fields: list[str], candidate: str) -> bool:
+    from git_shared_context import ContextError, REPO, SHA, VALIDATION_BRANCH, WORK_BRANCH, metadata_tree
+
+    expected = args.expect_context_parent
+    allowed_refs = {f"refs/heads/ai-context/{branch}" for branch in (WORK_BRANCH, VALIDATION_BRANCH)}
+    if (not args.hook_stdin or len(fields) != 4 or not SHA.fullmatch(expected)
+            or args.allow_ref not in allowed_refs or args.allow_target != REPO.removeprefix("https://")
+            or fields[2] != args.allow_ref or args.remote != "origin"):
+        raise ReviewError("context-push-outside-approved-target")
+    if os.environ.get("AWX_PUBLISH_APPROVED") != "1":
+        raise ReviewError("approval-env-absent")
+    if fields[3] != expected:
+        raise ReviewError("context-parent-changed")
+    parents = git(root, "rev-list", "--parents", "-n", "1", candidate).decode().split()[1:]
+    seed = expected == ZERO_OID
+    if args.base != (None if seed else expected) or parents != ([] if seed else [expected]):
+        raise ReviewError("context-parent-mismatch")
+    if seed:
+        try:
+            metadata_tree(root, candidate)
+        except ContextError:
+            raise ReviewError("context-new-ref-outside-generated-scope") from None
+        source_sha = os.environ.get("AWX_CONTEXT_SEED_SHA", "")
+        validator = git(root, "rev-parse", "--verify", "HEAD").decode().strip()
+        checkpoint = json.loads(git(root, "show", f"{candidate}:CHECKPOINT.json"))
+        if (os.environ.get("GITHUB_ACTIONS") != "true" or not SHA.fullmatch(source_sha)
+                or source_sha != validator or not isinstance(checkpoint, dict)
+                or checkpoint.get("branch") != args.allow_ref.removeprefix("refs/heads/ai-context/")
+                or checkpoint.get("sourceSha") != source_sha
+                or checkpoint.get("validatorSha") != validator
+                or checkpoint.get("state") != "published"):
+            raise ReviewError("context-seed-approval-mismatch")
+    return seed
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=".")
@@ -396,6 +431,8 @@ def main() -> int:
     parser.add_argument("--hook-stdin", action="store_true",
                         help="read pre-push stdin ref lines and evaluate them")
     parser.add_argument("--approval-env", default="AWX_PUBLISH_APPROVED")
+    parser.add_argument("--expect-context-parent",
+                        help="require the expected remote OID for a shared context push")
     parser.add_argument("--allowlist-file", default=None,
                         help="manual-only explicit allowlist JSON; requires "
                              "--allowlist-sha256 and is rejected with "
@@ -420,6 +457,7 @@ def main() -> int:
             root, args.allowlist_file, args.allowlist_sha256)
         result["allowlist"] = allow_source
         stdin_lines: list[str] = []
+        fields: list[str] = []
         if args.hook_stdin:
             stdin_lines = [ln for ln in sys.stdin.read().splitlines() if ln.strip()]
             fields = stdin_lines[0].split() if len(stdin_lines) == 1 else []
@@ -432,10 +470,16 @@ def main() -> int:
         candidate_oid = git(root, "rev-parse", "--verify",
                             f"{args.candidate}^{{commit}}").decode().strip()
         result["candidateOid"] = candidate_oid
+        seed = args.expect_context_parent is not None and review_context_parent(
+            root, args, fields, candidate_oid)
         result["treeScan"] = scan_tree(root, candidate_oid, allow_entries)
         if not result["treeScan"]["ok"]:
             result["reasons"].append("tree-secret-or-path-finding")
-        if args.base:
+        if seed:
+            result["historyScan"] = scan_history(root, None, candidate_oid, allow_entries)
+            if not result["historyScan"]["ok"]:
+                result["reasons"].append("history-secret-or-truncated")
+        elif args.base:
             if subprocess.run(["git", "--no-optional-locks", "cat-file", "-e",
                                args.base], cwd=root, capture_output=True).returncode:
                 result["historyScan"] = {"status": "not-run",

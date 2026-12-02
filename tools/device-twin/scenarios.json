@@ -1,0 +1,1074 @@
+{
+  "version": 1,
+  "note": "Scenarios run on a shared test-<hex> channel. fold = Fold6 test page (standalone producer), lens = glasses 600x600 receiver. wav fixtures are replayed via the browser fake mic.",
+  "scenarios": [
+    {
+      "id": "s00_wake_probe",
+      "title": "[probe] ASR tuning - which utterance lands as the nova token",
+      "priority": 9,
+      "probe": true,
+      "fold": {
+        "mode": "phone-test",
+        "audioWav": "wake-probe.wav"
+      },
+      "steps": [
+        {
+          "do": "openFold"
+        },
+        {
+          "do": "micReady",
+          "timeoutMs": 60000,
+          "retryMs": 90000
+        },
+        {
+          "do": "micOn",
+          "timeoutMs": 45000
+        },
+        {
+          "do": "waitMs",
+          "ms": 90000
+        },
+        {
+          "do": "dom",
+          "name": "captionText",
+          "page": "fold",
+          "sel": "#caption-text"
+        },
+        {
+          "do": "dom",
+          "name": "micStatus",
+          "page": "fold",
+          "sel": "#microphone-status"
+        },
+        {
+          "do": "shot",
+          "name": "s00-fold",
+          "page": "fold"
+        }
+      ],
+      "verdict": {
+        "expect": [],
+        "dom": [
+          {
+            "name": "captionText",
+            "nonEmpty": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "s01_boot_pair",
+      "title": "Boot pair - fold standalone + lens receiver on same test channel",
+      "priority": 1,
+      "fold": {
+        "mode": "phone-test",
+        "audioWav": "silence.wav"
+      },
+      "steps": [
+        {
+          "do": "openLens"
+        },
+        {
+          "do": "openFold"
+        },
+        {
+          "do": "micReady",
+          "timeoutMs": 60000,
+          "retryMs": 90000
+        },
+        {
+          "do": "waitMs",
+          "ms": 4000
+        },
+        {
+          "do": "dom",
+          "name": "micEnabled",
+          "page": "fold",
+          "sel": "#microphone",
+          "attr": "prop:disabled"
+        },
+        {
+          "do": "dom",
+          "name": "micStatus",
+          "page": "fold",
+          "sel": "#microphone-status"
+        },
+        {
+          "do": "dom",
+          "name": "lensStatus",
+          "page": "lens",
+          "sel": "#status"
+        },
+        {
+          "do": "shot",
+          "name": "s01-lens",
+          "page": "lens"
+        }
+      ],
+      "verdict": {
+        "expect": [],
+        "dom": [
+          {
+            "name": "micEnabled",
+            "equals": "false"
+          },
+          {
+            "name": "micStatus",
+            "nonEmpty": true
+          },
+          {
+            "name": "lensStatus",
+            "nonEmpty": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "s02_nova_wake_turn",
+      "title": "Nova wake turn - wake+question utterance, focus chain + lens answer DOM",
+      "priority": 1,
+      "fold": {
+        "mode": "phone-test",
+        "audioWav": "nova-q.wav"
+      },
+      "steps": [
+        {
+          "do": "openLens"
+        },
+        {
+          "do": "openFold"
+        },
+        {
+          "do": "micReady",
+          "timeoutMs": 60000,
+          "retryMs": 90000
+        },
+        {
+          "do": "micOn",
+          "timeoutMs": 45000
+        },
+        {
+          "do": "waitEvent",
+          "match": {
+            "stage": "focus_question_confirmed"
+          },
+          "timeoutMs": 60000,
+          "required": false
+        },
+        {
+          "do": "micCycle",
+          "ifPrevFailed": true,
+          "keepLastStepFailed": true
+        },
+        {
+          "do": "waitEvent",
+          "match": {
+            "stage": "focus_question_confirmed"
+          },
+          "timeoutMs": 60000,
+          "ifPrevFailed": true
+        },
+        {
+          "do": "waitEvent",
+          "match": {
+            "stage": "focus_terminal"
+          },
+          "timeoutMs": 150000
+        },
+        {
+          "do": "waitMs",
+          "ms": 3000
+        },
+        {
+          "do": "waitDom",
+          "page": "lens",
+          "sel": "#nova-answer",
+          "nonEmpty": true,
+          "timeoutMs": 30000,
+          "required": false
+        },
+        {
+          "do": "dom",
+          "name": "lensAnswer",
+          "page": "lens",
+          "sel": "#nova-answer"
+        },
+        {
+          "do": "dom",
+          "name": "lensQuestion",
+          "page": "lens",
+          "sel": "#nova-question"
+        },
+        {
+          "do": "dom",
+          "name": "foldAnswer",
+          "page": "fold",
+          "sel": "#nova-fold-answer"
+        },
+        {
+          "do": "dom",
+          "name": "lensNovaStatus",
+          "page": "lens",
+          "sel": "#nova-status"
+        },
+        {
+          "do": "shot",
+          "name": "s02-lens-answer",
+          "page": "lens"
+        },
+        {
+          "do": "shot",
+          "name": "s02-fold",
+          "page": "fold"
+        }
+      ],
+      "verdict": {
+        "expect": [
+          {
+            "stage": "focus_question_confirmed",
+            "withinMs": 120000
+          },
+          {
+            "stage": "focus_generation_started"
+          },
+          {
+            "stage": "focus_model_attempt"
+          },
+          {
+            "stage": "focus_terminal",
+            "outcome": "success",
+            "withinMs": 120000
+          },
+          {
+            "stage": "focus_first_visible"
+          },
+          {
+            "stage": "focus_presentation_done"
+          }
+        ],
+        "forbid": [
+          {
+            "reasonCode": "capture_not_active",
+            "maxCount": 2
+          }
+        ],
+        "dom": [
+          {
+            "name": "lensAnswer",
+            "nonEmpty": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "s03_refresh_recapture",
+      "title": "Refresh mid-capture - reconnect + recapture without capture_not_active loop",
+      "priority": 1,
+      "fold": {
+        "mode": "phone-test",
+        "audioWav": "silence.wav"
+      },
+      "steps": [
+        {
+          "do": "openFold"
+        },
+        {
+          "do": "micReady",
+          "timeoutMs": 60000,
+          "retryMs": 90000
+        },
+        {
+          "do": "micOn",
+          "timeoutMs": 45000
+        },
+        {
+          "do": "waitMs",
+          "ms": 5000
+        },
+        {
+          "do": "reloadFold"
+        },
+        {
+          "do": "micReady",
+          "timeoutMs": 60000,
+          "retryMs": 90000
+        },
+        {
+          "do": "micOn",
+          "timeoutMs": 45000
+        },
+        {
+          "do": "dom",
+          "name": "micPressedAfterReload",
+          "page": "fold",
+          "sel": "#microphone",
+          "attr": "aria-pressed"
+        },
+        {
+          "do": "dom",
+          "name": "micStatusAfter",
+          "page": "fold",
+          "sel": "#microphone-status"
+        },
+        {
+          "do": "shot",
+          "name": "s03-fold",
+          "page": "fold"
+        }
+      ],
+      "verdict": {
+        "expect": [],
+        "forbid": [
+          {
+            "reasonCode": "capture_not_active",
+            "maxCount": 2
+          }
+        ],
+        "dom": [
+          {
+            "name": "micPressedAfterReload",
+            "equals": "true"
+          },
+          {
+            "name": "micStatusAfter",
+            "nonEmpty": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "s04_lens_hidden_10m",
+      "title": "Lens hidden 10m - transcript resumes on lens after frozen fastForward",
+      "priority": 1,
+      "fold": {
+        "mode": "phone-test",
+        "audioWav": "talk.wav"
+      },
+      "steps": [
+        {
+          "do": "openLens"
+        },
+        {
+          "do": "waitMs",
+          "ms": 3000
+        },
+        {
+          "do": "freeze",
+          "ms": 600000
+        },
+        {
+          "do": "openFold"
+        },
+        {
+          "do": "micReady",
+          "timeoutMs": 60000,
+          "retryMs": 90000
+        },
+        {
+          "do": "micOn",
+          "timeoutMs": 45000
+        },
+        {
+          "do": "waitDom",
+          "page": "lens",
+          "sel": "#transcript",
+          "nonEmpty": true,
+          "timeoutMs": 60000,
+          "required": false
+        },
+        {
+          "do": "micCycle",
+          "ifPrevFailed": true,
+          "keepLastStepFailed": true
+        },
+        {
+          "do": "waitDom",
+          "page": "lens",
+          "sel": "#transcript",
+          "nonEmpty": true,
+          "timeoutMs": 60000,
+          "required": false,
+          "ifPrevFailed": true
+        },
+        {
+          "do": "dom",
+          "name": "lensTranscript",
+          "page": "lens",
+          "sel": "#transcript"
+        },
+        {
+          "do": "dom",
+          "name": "lensStatus",
+          "page": "lens",
+          "sel": "#status"
+        },
+        {
+          "do": "dom",
+          "name": "lensProducer",
+          "page": "lens",
+          "sel": "#status"
+        },
+        {
+          "do": "shot",
+          "name": "s04-lens",
+          "page": "lens"
+        }
+      ],
+      "verdict": {
+        "expect": [],
+        "dom": [
+          {
+            "name": "lensTranscript",
+            "nonEmpty": true
+          },
+          {
+            "name": "lensStatus",
+            "notContains": "Connecting"
+          },
+          {
+            "name": "lensProducer",
+            "notContains": "Fold6 producer"
+          }
+        ]
+      }
+    },
+    {
+      "id": "s05_manual_stop",
+      "title": "Manual stop - #stop ends capture only, no auto-restart",
+      "priority": 1,
+      "fold": {
+        "mode": "phone-test",
+        "audioWav": "silence.wav"
+      },
+      "steps": [
+        {
+          "do": "openFold"
+        },
+        {
+          "do": "micReady",
+          "timeoutMs": 60000,
+          "retryMs": 90000
+        },
+        {
+          "do": "micOn",
+          "timeoutMs": 45000
+        },
+        {
+          "do": "dom",
+          "name": "micPressedBeforeStop",
+          "page": "fold",
+          "sel": "#microphone",
+          "attr": "aria-pressed"
+        },
+        {
+          "do": "openDetails",
+          "sel": "#advanced-settings"
+        },
+        {
+          "do": "click",
+          "page": "fold",
+          "sel": "#stop"
+        },
+        {
+          "do": "waitDom",
+          "page": "fold",
+          "sel": "#microphone",
+          "pressed": false,
+          "timeoutMs": 15000
+        },
+        {
+          "do": "waitMs",
+          "ms": 12000
+        },
+        {
+          "do": "dom",
+          "name": "micPressedAfterStop",
+          "page": "fold",
+          "sel": "#microphone",
+          "attr": "aria-pressed"
+        },
+        {
+          "do": "dom",
+          "name": "micStatusAfter",
+          "page": "fold",
+          "sel": "#microphone-status"
+        },
+        {
+          "do": "shot",
+          "name": "s05-fold",
+          "page": "fold"
+        }
+      ],
+      "verdict": {
+        "expect": [],
+        "dom": [
+          {
+            "name": "micPressedBeforeStop",
+            "equals": "true"
+          },
+          {
+            "name": "micPressedAfterStop",
+            "equals": "false"
+          }
+        ]
+      }
+    },
+    {
+      "id": "s06_devin_camera_deny",
+      "title": "Devin wake + camera deny - snapshot failure handled, focus closes",
+      "priority": 2,
+      "fold": {
+        "mode": "phone-test",
+        "audioWav": "devin.wav"
+      },
+      "steps": [
+        {
+          "do": "openLens"
+        },
+        {
+          "do": "openFold"
+        },
+        {
+          "do": "micReady",
+          "timeoutMs": 60000,
+          "retryMs": 90000
+        },
+        {
+          "do": "camPermission",
+          "setting": "denied"
+        },
+        {
+          "do": "micOn",
+          "timeoutMs": 45000
+        },
+        {
+          "do": "waitEvent",
+          "match": {
+            "stage": "focus_terminal"
+          },
+          "timeoutMs": 90000,
+          "required": false
+        },
+        {
+          "do": "micCycle",
+          "ifPrevFailed": true,
+          "keepLastStepFailed": true
+        },
+        {
+          "do": "waitEvent",
+          "match": {
+            "stage": "focus_terminal"
+          },
+          "timeoutMs": 90000,
+          "ifPrevFailed": true
+        },
+        {
+          "do": "dom",
+          "name": "foldNovaStatus",
+          "page": "fold",
+          "sel": "#nova-fold-status"
+        },
+        {
+          "do": "dom",
+          "name": "lensNovaStatus",
+          "page": "lens",
+          "sel": "#nova-status"
+        },
+        {
+          "do": "dom",
+          "name": "asrDraft",
+          "page": "fold",
+          "sel": "#nova-fold-draft"
+        },
+        {
+          "do": "dom",
+          "name": "asrCaption",
+          "page": "fold",
+          "sel": "#caption-text"
+        },
+        {
+          "do": "shot",
+          "name": "s06-lens",
+          "page": "lens"
+        }
+      ],
+      "verdict": {
+        "expect": [
+          {
+            "stage": "focus_terminal",
+            "withinMs": 150000
+          }
+        ],
+        "dom": []
+      }
+    },
+    {
+      "id": "s07_devin_camera_delay",
+      "title": "Devin wake + camera permission delay 20s - capture deadline handled",
+      "priority": 2,
+      "fold": {
+        "mode": "phone-test",
+        "audioWav": "devin.wav",
+        "gumDelayMs": 20000
+      },
+      "steps": [
+        {
+          "do": "openLens"
+        },
+        {
+          "do": "openFold"
+        },
+        {
+          "do": "micReady",
+          "timeoutMs": 60000,
+          "retryMs": 90000
+        },
+        {
+          "do": "micOn",
+          "timeoutMs": 45000
+        },
+        {
+          "do": "waitEvent",
+          "match": {
+            "stage": "focus_terminal"
+          },
+          "timeoutMs": 90000,
+          "required": false
+        },
+        {
+          "do": "micCycle",
+          "ifPrevFailed": true,
+          "keepLastStepFailed": true
+        },
+        {
+          "do": "waitEvent",
+          "match": {
+            "stage": "focus_terminal"
+          },
+          "timeoutMs": 90000,
+          "ifPrevFailed": true
+        },
+        {
+          "do": "dom",
+          "name": "foldNovaStatus",
+          "page": "fold",
+          "sel": "#nova-fold-status"
+        },
+        {
+          "do": "dom",
+          "name": "lensNovaStatus",
+          "page": "lens",
+          "sel": "#nova-status"
+        },
+        {
+          "do": "dom",
+          "name": "asrDraft",
+          "page": "fold",
+          "sel": "#nova-fold-draft"
+        },
+        {
+          "do": "dom",
+          "name": "asrCaption",
+          "page": "fold",
+          "sel": "#caption-text"
+        },
+        {
+          "do": "shot",
+          "name": "s07-lens",
+          "page": "lens"
+        }
+      ],
+      "verdict": {
+        "expect": [
+          {
+            "stage": "focus_terminal",
+            "withinMs": 150000
+          }
+        ],
+        "dom": []
+      }
+    },
+    {
+      "id": "s08_clean_exit",
+      "title": "Clean exit - utterance ends focus, lifecycle_closed emitted",
+      "priority": 2,
+      "fold": {
+        "mode": "phone-test",
+        "audioWav": "nova-clean.wav"
+      },
+      "steps": [
+        {
+          "do": "openLens"
+        },
+        {
+          "do": "openFold"
+        },
+        {
+          "do": "micReady",
+          "timeoutMs": 60000,
+          "retryMs": 90000
+        },
+        {
+          "do": "micOn",
+          "timeoutMs": 45000
+        },
+        {
+          "do": "waitEvent",
+          "match": {
+            "stage": "focus_question_confirmed"
+          },
+          "timeoutMs": 60000,
+          "required": false
+        },
+        {
+          "do": "micCycle",
+          "ifPrevFailed": true,
+          "keepLastStepFailed": true
+        },
+        {
+          "do": "waitEvent",
+          "match": {
+            "stage": "focus_question_confirmed"
+          },
+          "timeoutMs": 60000,
+          "ifPrevFailed": true
+        },
+        {
+          "do": "waitEvent",
+          "match": {
+            "stage": "focus_terminal"
+          },
+          "timeoutMs": 150000
+        },
+        {
+          "do": "waitEvent",
+          "match": {
+            "stage": "focus_lifecycle_closed"
+          },
+          "timeoutMs": 90000
+        },
+        {
+          "do": "dom",
+          "name": "lensNovaStatus",
+          "page": "lens",
+          "sel": "#nova-status"
+        },
+        {
+          "do": "shot",
+          "name": "s08-lens",
+          "page": "lens"
+        }
+      ],
+      "verdict": {
+        "expect": [
+          {
+            "stage": "focus_question_confirmed",
+            "withinMs": 120000
+          },
+          {
+            "stage": "focus_terminal"
+          },
+          {
+            "stage": "focus_lifecycle_closed",
+            "withinMs": 120000
+          }
+        ],
+        "dom": []
+      }
+    },
+    {
+      "id": "s09_luna_only",
+      "title": "Luna-only wake - luna teleprompter panel shows (hint if 0 scripts)",
+      "priority": 2,
+      "fold": {
+        "mode": "phone-test",
+        "audioWav": "luna.wav"
+      },
+      "steps": [
+        {
+          "do": "openLens"
+        },
+        {
+          "do": "openFold"
+        },
+        {
+          "do": "micReady",
+          "timeoutMs": 60000,
+          "retryMs": 90000
+        },
+        {
+          "do": "micOn",
+          "timeoutMs": 45000
+        },
+        {
+          "do": "openDetails",
+          "sel": "#advanced-settings"
+        },
+        {
+          "do": "click",
+          "page": "fold",
+          "sel": "#nova-settings > summary"
+        },
+        {
+          "do": "openDetails",
+          "sel": "#nova-settings"
+        },
+        {
+          "do": "waitDom",
+          "page": "fold",
+          "sel": "#nf-luna-enabled",
+          "timeoutMs": 15000,
+          "visible": true
+        },
+        {
+          "do": "click",
+          "page": "fold",
+          "sel": "#nf-luna-enabled"
+        },
+        {
+          "do": "waitDom",
+          "page": "fold",
+          "sel": "#nf-save",
+          "enabled": true,
+          "timeoutMs": 15000
+        },
+        {
+          "do": "click",
+          "page": "fold",
+          "sel": "#nf-save"
+        },
+        {
+          "do": "waitMs",
+          "ms": 2500
+        },
+        {
+          "do": "dom",
+          "name": "saveStatus",
+          "page": "fold",
+          "sel": "#nf-status"
+        },
+        {
+          "do": "waitMs",
+          "ms": 4000
+        },
+        {
+          "do": "waitDom",
+          "page": "lens",
+          "sel": "#luna-tp",
+          "visible": true,
+          "timeoutMs": 45000,
+          "required": false
+        },
+        {
+          "do": "micCycle",
+          "ifPrevFailed": true,
+          "keepLastStepFailed": true
+        },
+        {
+          "do": "waitEvent",
+          "match": {
+            "stage": "focus_question_confirmed"
+          },
+          "timeoutMs": 60000,
+          "required": false,
+          "ifPrevFailed": true
+        },
+        {
+          "do": "waitDom",
+          "page": "lens",
+          "sel": "#luna-tp",
+          "visible": true,
+          "timeoutMs": 45000,
+          "required": false,
+          "ifPrevFailed": true
+        },
+        {
+          "do": "waitMs",
+          "ms": 3000
+        },
+        {
+          "do": "dom",
+          "name": "lunaPanel",
+          "page": "lens",
+          "sel": "#luna-tp"
+        },
+        {
+          "do": "dom",
+          "name": "lunaTitle",
+          "page": "lens",
+          "sel": "#luna-title"
+        },
+        {
+          "do": "dom",
+          "name": "lunaBody",
+          "page": "lens",
+          "sel": "#luna-body"
+        },
+        {
+          "do": "shot",
+          "name": "s09-lens-luna",
+          "page": "lens"
+        }
+      ],
+      "verdict": {
+        "expect": [],
+        "dom": [
+          {
+            "name": "lunaPanel",
+            "visible": true
+          },
+          {
+            "name": "lunaTitle",
+            "nonEmpty": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "s10_gesture_picker",
+      "title": "Gesture picker - OFF Enter no-op / ON saved Enter opens picker",
+      "priority": 2,
+      "fold": {
+        "mode": "phone-test",
+        "audioWav": "silence.wav"
+      },
+      "steps": [
+        {
+          "do": "openFold"
+        },
+        {
+          "do": "openLens"
+        },
+        {
+          "do": "micReady",
+          "timeoutMs": 60000,
+          "retryMs": 90000
+        },
+        {
+          "do": "micOn",
+          "timeoutMs": 45000
+        },
+        {
+          "do": "waitMs",
+          "ms": 5000
+        },
+        {
+          "do": "key",
+          "page": "lens",
+          "key": "Enter"
+        },
+        {
+          "do": "waitMs",
+          "ms": 1200
+        },
+        {
+          "do": "dom",
+          "name": "pickOff",
+          "page": "lens",
+          "sel": "#gesture-pick"
+        },
+        {
+          "do": "openDetails",
+          "sel": "#advanced-settings"
+        },
+        {
+          "do": "click",
+          "page": "fold",
+          "sel": "#nova-settings > summary"
+        },
+        {
+          "do": "openDetails",
+          "sel": "#nova-settings"
+        },
+        {
+          "do": "waitDom",
+          "page": "fold",
+          "sel": "#nf-gesture-trigger",
+          "timeoutMs": 15000,
+          "visible": true
+        },
+        {
+          "do": "click",
+          "page": "fold",
+          "sel": "#nf-gesture-trigger"
+        },
+        {
+          "do": "waitDom",
+          "page": "fold",
+          "sel": "#nf-save",
+          "enabled": true,
+          "timeoutMs": 15000
+        },
+        {
+          "do": "click",
+          "page": "fold",
+          "sel": "#nf-save"
+        },
+        {
+          "do": "waitMs",
+          "ms": 2500
+        },
+        {
+          "do": "dom",
+          "name": "saveStatus",
+          "page": "fold",
+          "sel": "#nf-status"
+        },
+        {
+          "do": "waitDom",
+          "page": "fold",
+          "sel": "#nf-save",
+          "disabled": true,
+          "timeoutMs": 15000,
+          "required": false
+        },
+        {
+          "do": "waitMs",
+          "ms": 6000
+        },
+        {
+          "do": "key",
+          "page": "lens",
+          "key": "Enter"
+        },
+        {
+          "do": "waitMs",
+          "ms": 1500
+        },
+        {
+          "do": "dom",
+          "name": "pickOn",
+          "page": "lens",
+          "sel": "#gesture-pick"
+        },
+        {
+          "do": "key",
+          "page": "lens",
+          "key": "Enter"
+        },
+        {
+          "do": "waitMs",
+          "ms": 3000
+        },
+        {
+          "do": "shot",
+          "name": "s10-lens-picker",
+          "page": "lens"
+        }
+      ],
+      "verdict": {
+        "expect": [],
+        "dom": [
+          {
+            "name": "pickOff",
+            "visible": false
+          },
+          {
+            "name": "pickOn",
+            "visible": true
+          }
+        ]
+      }
+    }
+  ]
+}

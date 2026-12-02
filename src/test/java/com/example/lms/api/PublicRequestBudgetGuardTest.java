@@ -129,6 +129,32 @@ class PublicRequestBudgetGuardTest {
     }
 
     @Test
+    void chatEndpointAdmitsRequestedBudgetUpToChatRunCap() {
+        PublicRequestBudgetGuard guard = new PublicRequestBudgetGuard();
+        guard.setMaxTimeBudgetMs(600_000L);
+
+        MockHttpServletRequest chat = new MockHttpServletRequest("POST", "/api/chat");
+        chat.addHeader("X-Budget-Ms", "600000");
+        Long admitted = ReflectionTestUtils.invokeMethod(guard, "validateTimeBudgetHeader",
+                chat, new MockHttpServletResponse(), 0L);
+        assertEquals(600_000L, admitted);
+        assertEquals(600_000L, TraceStore.get("public.request.budget.timeBudgetMs"));
+
+        MockHttpServletResponse overResponse = new MockHttpServletResponse();
+        MockHttpServletRequest over = new MockHttpServletRequest("POST", "/api/chat");
+        over.addHeader("X-Budget-Ms", "600001");
+        assertNull(ReflectionTestUtils.invokeMethod(guard, "validateTimeBudgetHeader",
+                over, overResponse, 0L));
+        assertEquals(HttpStatus.BAD_REQUEST.value(), overResponse.getStatus());
+        assertEquals("public_time_budget_invalid", TraceStore.get("public.request.budget.rejectReason"));
+
+        MockHttpServletRequest noHeader = new MockHttpServletRequest("POST", "/api/chat");
+        Long defaulted = ReflectionTestUtils.invokeMethod(guard, "validateTimeBudgetHeader",
+                noHeader, new MockHttpServletResponse(), 0L);
+        assertEquals(1_500L, defaulted);
+    }
+
+    @Test
     void chatRejectsNonFiniteOutOfRangeAndAggregateModelBudgets() {
         PublicRequestBudgetGuard guard = new PublicRequestBudgetGuard();
 
@@ -364,19 +390,19 @@ class PublicRequestBudgetGuardTest {
         assertDoesNotThrow(() -> guard.validateChatEffective(request));
         assertDoesNotThrow(() -> guard.validateChatProjected(
                 request, applier.load("brave.v1"), true, false));
-        assertEquals(432L, TraceStore.get("public.request.budget.retrievalWork"));
-        assertEquals(24L, TraceStore.get("public.request.budget.branchCount"));
+        assertEquals(54L, TraceStore.get("public.request.budget.retrievalWork"));
+        assertEquals(3L, TraceStore.get("public.request.budget.branchCount"));
         assertEquals(18, TraceStore.get("public.request.budget.effectiveTopK"));
-        assertEquals(2_592L, TraceStore.get("public.request.budget.providerWork"));
+        assertEquals(324L, TraceStore.get("public.request.budget.providerWork"));
 
-        guard.setMaxRetrievalWork(431);
+        guard.setMaxRetrievalWork(53);
         assertRejection(HttpStatus.TOO_MANY_REQUESTS, "chat_retrieval_budget_exceeded",
                 () -> guard.validateChatProjected(request, applier.load("brave.v1"), true, false));
     }
 
     @org.junit.jupiter.params.ParameterizedTest(name = "burst offset={0} projectedWork={2}")
-    @org.junit.jupiter.params.provider.CsvSource({"-1,22,396,2376,true", "0,24,432,2592,true",
-            "1,26,468,2808,false"})
+    @org.junit.jupiter.params.provider.CsvSource({"-1,17,166,324,true", "0,18,174,324,true",
+            "1,19,182,324,true"})
     void shippedQueryBurstCountChangesActualProjectedAdmission(int offset, long expectedBranches,
             long expectedWork, long expectedProviderWork, boolean acceptedAtShippedBudget) throws Exception {
         var mapper = new com.fasterxml.jackson.databind.ObjectMapper(
@@ -413,23 +439,23 @@ class PublicRequestBudgetGuardTest {
         ReflectionTestUtils.setField(guard, "planHintApplier", applier);
         guard.setMaxProviderWork(10_000);
         ChatRequestDto request = ChatRequestDto.builder()
-                .message("recall this topic with bounded evidence").useRag(false).useWebSearch(true)
+                .message("recall this topic with bounded evidence").useRag(true).useWebSearch(true)
                 .webTopK(8).searchQueries(0).searchMode(SearchMode.AUTO).build();
         guard.setMaxRetrievalWork((int) expectedWork);
-        assertDoesNotThrow(() -> guard.validateChatProjected(request, plan, true, false));
+        assertDoesNotThrow(() -> guard.validateChatProjected(request, plan, true, true));
         assertEquals(expectedBranches, TraceStore.get("public.request.budget.branchCount"));
         assertEquals(expectedWork, TraceStore.get("public.request.budget.retrievalWork"));
         assertEquals(expectedProviderWork, TraceStore.get("public.request.budget.providerWork"));
         assertEquals(18, TraceStore.get("public.request.budget.effectiveTopK"));
         guard.setMaxRetrievalWork((int) expectedWork - 1);
         assertRejection(HttpStatus.TOO_MANY_REQUESTS, "chat_retrieval_budget_exceeded",
-                () -> guard.validateChatProjected(request, plan, true, false));
+                () -> guard.validateChatProjected(request, plan, true, true));
         guard.setMaxRetrievalWork(432);
         if (acceptedAtShippedBudget) {
-            assertDoesNotThrow(() -> guard.validateChatProjected(request, plan, true, false));
+            assertDoesNotThrow(() -> guard.validateChatProjected(request, plan, true, true));
         } else {
             assertRejection(HttpStatus.TOO_MANY_REQUESTS, "chat_retrieval_budget_exceeded",
-                    () -> guard.validateChatProjected(request, plan, true, false));
+                    () -> guard.validateChatProjected(request, plan, true, true));
         }
         System.out.printf("TBL07_COUNT count=%d branches=%d retrievalWork=%d providerWork=%d acceptedAtShippedBudget=%s%n",
                 selectedCount, expectedBranches, expectedWork, expectedProviderWork, acceptedAtShippedBudget);
@@ -482,7 +508,7 @@ class PublicRequestBudgetGuardTest {
                 .searchMode(SearchMode.AUTO)
                 .build();
         guard.validateChatProjected(english, null, true, false);
-        assertEquals(480L, TraceStore.get("public.request.budget.providerWork"));
+        assertEquals(144L, TraceStore.get("public.request.budget.providerWork"));
 
         ChatRequestDto korean = english.toBuilder()
                 .message("일반적인 근거 검색 요청을 충분히 긴 문장으로 작성합니다")
@@ -508,7 +534,7 @@ class PublicRequestBudgetGuardTest {
 
         assertRejection(HttpStatus.TOO_MANY_REQUESTS, "chat_retrieval_budget_exceeded",
                 () -> guard.validateChatProjected(request, null, false, false));
-        assertEquals(80L, TraceStore.get("public.request.budget.retrievalWork"));
+        assertEquals(24L, TraceStore.get("public.request.budget.retrievalWork"));
     }
 
     @Test
@@ -815,7 +841,7 @@ class PublicRequestBudgetGuardTest {
         PublicRequestBudgetGuard guard = new PublicRequestBudgetGuard();
         PlanHintApplier applier = new PlanHintApplier(new DefaultResourceLoader());
         ReflectionTestUtils.setField(guard, "planHintApplier", applier);
-        guard.setMaxRetrievalWork(431);
+        guard.setMaxRetrievalWork(107);
         guard.setMaxProviderWork(10_000);
         SettingsService settings = mock(SettingsService.class);
         ClientOwnerKeyResolver owner = mock(ClientOwnerKeyResolver.class);
@@ -836,25 +862,34 @@ class PublicRequestBudgetGuardTest {
                 .useWebSearch(true)
                 .useRag(false)
                 .webTopK(8)
+                // Shared web3 * tuned topK18 * accumulation2 = 108 > 107.
+                .accumulation(true)
                 .searchMode(SearchMode.AUTO)
                 .build();
 
         assertRejection(HttpStatus.TOO_MANY_REQUESTS, "chat_retrieval_budget_exceeded",
                 () -> controller.chatStream(request, false, false, null, http));
-        verifyNoInteractions(owner, history, runs);
+        verify(owner).ownerKey();
+        org.mockito.Mockito.verifyNoMoreInteractions(owner);
+        verifyNoInteractions(history, runs);
     }
 
     @Test
-    void allThreeChatGenerationEndpointsRejectInvalidEffectiveSettingsBeforeOwnerWork() {
+    void allThreeChatGenerationEndpointsRejectInvalidEffectiveSettingsBeforeRunOrHistoryWork() {
         PublicRequestBudgetGuard guard = new PublicRequestBudgetGuard();
         SettingsService settings = mock(SettingsService.class);
         ClientOwnerKeyResolver owner = mock(ClientOwnerKeyResolver.class);
+        ChatHistoryService history = mock(ChatHistoryService.class);
+        com.example.lms.service.chat.ChatRunRegistry runs =
+                mock(com.example.lms.service.chat.ChatRunRegistry.class);
         when(settings.getAllSettings()).thenReturn(Map.of(
                 SettingsService.KEY_OPENAI_MODEL, "m".repeat(257)));
         ChatApiController controller = mock(ChatApiController.class, Answers.CALLS_REAL_METHODS);
         ReflectionTestUtils.setField(controller, "publicRequestBudgetGuard", guard);
         ReflectionTestUtils.setField(controller, "settingsService", settings);
         ReflectionTestUtils.setField(controller, "ownerKeyResolver", owner);
+        ReflectionTestUtils.setField(controller, "historyService", history);
+        ReflectionTestUtils.setField(controller, "runRegistry", runs);
         ChatRequestDto request = ChatRequestDto.builder().message("valid raw message").build();
 
         assertRejection(HttpStatus.PAYLOAD_TOO_LARGE, "chat_model_too_large",
@@ -863,45 +898,27 @@ class PublicRequestBudgetGuardTest {
                 () -> controller.chat(request, null, new MockHttpServletRequest()));
         assertRejection(HttpStatus.PAYLOAD_TOO_LARGE, "chat_model_too_large",
                 () -> controller.chatStream(request, false, false, null, new MockHttpServletRequest()));
-        verifyNoInteractions(owner);
+        verify(owner, org.mockito.Mockito.times(3)).ownerKey();
+        org.mockito.Mockito.verifyNoMoreInteractions(owner);
+        verifyNoInteractions(history, runs);
     }
 
     @Test
-    void sessionAttachmentExpansionUsesOnlyOneItemOfLookaheadBeforeRejecting() {
-        PublicRequestBudgetGuard guard = new PublicRequestBudgetGuard();
-        guard.setMaxAttachmentIds(2);
-        SettingsService settings = mock(SettingsService.class);
-        ClientOwnerKeyResolver owner = mock(ClientOwnerKeyResolver.class);
-        ChatHistoryService history = mock(ChatHistoryService.class);
-        ChatService chat = mock(ChatService.class);
-        AttachmentService attachments = mock(AttachmentService.class);
-        when(settings.getAllSettings()).thenReturn(Map.of());
-        when(owner.ownerKey()).thenReturn("owner-a");
-        when(attachments.findIdsBySession(
-                org.mockito.ArgumentMatchers.eq("7"),
-                org.mockito.ArgumentMatchers.eq(3),
-                org.mockito.ArgumentMatchers.any(com.example.lms.service.AttachmentOwnerIdentity.class)))
-                .thenReturn(List.of("a", "b", "c"));
-        ChatApiController controller = mock(ChatApiController.class, Answers.CALLS_REAL_METHODS);
-        ReflectionTestUtils.setField(controller, "publicRequestBudgetGuard", guard);
-        ReflectionTestUtils.setField(controller, "settingsService", settings);
-        ReflectionTestUtils.setField(controller, "ownerKeyResolver", owner);
-        ReflectionTestUtils.setField(controller, "historyService", history);
-        ReflectionTestUtils.setField(controller, "chatService", chat);
-        ReflectionTestUtils.setField(controller, "attachmentService", attachments);
-        ChatRequestDto request = ChatRequestDto.builder()
-                .message("summarize the uploaded file")
-                .sessionId(7L)
-                .build();
-
-        assertRejection(HttpStatus.PAYLOAD_TOO_LARGE, "chat_attachment_count_exceeded",
-                () -> controller.chat(request, null, new MockHttpServletRequest()));
-
-        verify(attachments).findIdsBySession(
-                org.mockito.ArgumentMatchers.eq("7"),
-                org.mockito.ArgumentMatchers.eq(3),
-                org.mockito.ArgumentMatchers.any(com.example.lms.service.AttachmentOwnerIdentity.class));
-        verifyNoInteractions(chat);
+    void restoredApprovedAttachmentSelectionStillHonorsPublicCountBudget() {
+        PublicRequestBudgetGuard guard=new PublicRequestBudgetGuard();guard.setMaxAttachmentIds(2);
+        var authority=mock(com.example.lms.service.rag.graph.GeneralGraphSourceAuthority.class);
+        when(authority.selectedAttachmentIds(org.mockito.ArgumentMatchers.any())).thenReturn(List.of("a","b","c"));
+        AttachmentService attachments=mock(AttachmentService.class);
+        var controller=mock(ChatApiController.class,Answers.CALLS_REAL_METHODS);
+        ReflectionTestUtils.setField(controller,"generalGraphSourceAuthority",authority);
+        ReflectionTestUtils.setField(controller,"attachmentService",attachments);
+        var session=new com.example.lms.domain.ChatSession("fixture","owner-a","ANON");session.setId(7L);
+        var request=ChatRequestDto.builder().message("그 보고서를 다시 비교해줘").sessionId(7L).build();
+        ReflectionTestUtils.invokeMethod(controller,"restoreAttachmentSelection",request,session,null,"owner-a");
+        assertRejection(HttpStatus.PAYLOAD_TOO_LARGE,"chat_attachment_count_exceeded",
+            ()->guard.validateChatEffective(request));
+        verify(authority).selectedAttachmentIds(org.mockito.ArgumentMatchers.any());
+        verifyNoInteractions(attachments);
     }
 
     @Test
@@ -1045,6 +1062,40 @@ class PublicRequestBudgetGuardTest {
     }
 
     @Test
+    void ordinaryChatCapsConfiguredAndRequestedBudgetWithoutExpandingShorterLimits() throws Exception {
+        var guard = new PublicRequestBudgetGuard();
+        ReflectionTestUtils.setField(guard, "defaultTimeBudgetMs", 240_000L);
+        guard.setMaxTimeBudgetMs(600_000L);
+        for (String path : List.of("/api/chat", "/api/chat/sync", "/api/chat/stream")) {
+            for (String header : List.of("absent", "240000", "540000", "600000", "1500")) {
+                var request = new MockHttpServletRequest("POST", path);
+                if (!header.equals("absent")) request.addHeader("X-Budget-Ms", header);
+                request.setContentType(MediaType.APPLICATION_JSON_VALUE);
+                request.setContent("{}".getBytes(StandardCharsets.UTF_8));
+                var response = new MockHttpServletResponse();
+                var remaining = new java.util.concurrent.atomic.AtomicLong(-1);
+                guard.doFilter(request, response, (req, res) -> remaining.set(TimeBudgetContext.get().remainingMillis()));
+                long expected = header.equals("1500") ? 1500L
+                        : header.equals("absent") ? 240_000L : Long.parseLong(header);
+                assertEquals(200, response.getStatus());
+                assertTrue(remaining.get() > 0 && remaining.get() <= expected, path + "/" + header);
+                assertEquals(expected, TraceStore.get("public.request.budget.timeBudgetMs"));
+            }
+        }
+    }
+
+    @Test
+    void separateTaskBudgetIsNotSilentlyReclassifiedAsOrdinaryChat() throws Exception {
+        var guard = new PublicRequestBudgetGuard();
+        var request = new MockHttpServletRequest("POST", "/v1/tasks/ask");
+        request.addHeader("X-Budget-Ms", "240000");
+        request.setContentType(MediaType.APPLICATION_JSON_VALUE);
+        request.setContent("{}".getBytes(StandardCharsets.UTF_8));
+        guard.doFilter(request, new MockHttpServletResponse(), new MockFilterChain());
+        assertEquals(240000L, TraceStore.get("public.request.budget.timeBudgetMs"));
+    }
+
+    @Test
     void publicBudgetHeaderCannotExtendOrOverflowServerDeadline() throws Exception {
         PublicRequestBudgetGuard guard = new PublicRequestBudgetGuard();
         guard.setMaxTimeBudgetMs(120L);
@@ -1108,7 +1159,7 @@ class PublicRequestBudgetGuardTest {
     }
 
     @Test
-    void downstreamTimeBudgetFilterReusesTheSameAbsoluteDeadline() throws Exception {
+    void downstreamFilterDoesNotReturn408AfterCompleteBodyReception() throws Exception {
         PublicRequestBudgetGuard guard = new PublicRequestBudgetGuard();
         guard.setMaxTimeBudgetMs(40L);
         com.abandonware.ai.addons.config.AddonsProperties props =
@@ -1137,9 +1188,8 @@ class PublicRequestBudgetGuardTest {
         });
 
         assertTrue(beforeDelay.get() != null);
-        assertFalse(nestedCalled.get(), "an expired absolute deadline must not be resurrected downstream");
-        assertEquals(408, response.getStatus());
-        assertTrue(response.getContentAsString().contains("request_deadline_exhausted"));
+        assertTrue(nestedCalled.get(), "fully received requests must reach acceptance even after the ingress budget expires");
+        assertEquals(200, response.getStatus());
         assertEquals(null, TimeBudgetContext.get());
     }
 

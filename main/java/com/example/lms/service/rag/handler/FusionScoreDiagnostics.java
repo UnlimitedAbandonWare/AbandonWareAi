@@ -19,36 +19,35 @@ final class FusionScoreDiagnostics {
         if (scorecard == null) {
             return;
         }
-        scorecard.put("webScoreMean", round4(sourceScoreMean(web, "score", "web_score", "webScore")));
-        scorecard.put("vectorScoreMean", round4(sourceScoreMean(vector,
-                "vector_score", "vectorScore", "similarityScore", "score")));
-        scorecard.put("kgScoreMean", round4(sourceScoreMean(kg,
-                "kg_score", "kgScore", "graph_score", "graphScore", "kg_path_score", "kgPathScore", "score")));
+        putSourceMean(scorecard, "web", web, "score", "web_score", "webScore");
+        putSourceMean(scorecard, "vector", vector, "vector_score", "vectorScore", "similarityScore", "score");
+        putSourceMean(scorecard, "kg", kg,
+                "kg_score", "kgScore", "graph_score", "graphScore", "kg_path_score", "kgPathScore", "score");
     }
 
     static void traceScoreMeans(Map<String, Object> scorecard) {
         if (scorecard == null) {
             return;
         }
-        TraceStore.put("rag.fusion.score.mean.web", numberOrZero(scorecard.get("webScoreMean")));
-        TraceStore.put("rag.fusion.score.mean.vector", numberOrZero(scorecard.get("vectorScoreMean")));
-        TraceStore.put("rag.fusion.score.mean.kg", numberOrZero(scorecard.get("kgScoreMean")));
+        for (String source : List.of("web", "vector", "kg")) {
+            TraceStore.put("rag.fusion.score.mean." + source, numberOrZero(scorecard.get(source + "ScoreMean")));
+            TraceStore.put("rag.fusion.score.observedCount." + source, scorecard.get(source + "ScoreObservedCount"));
+        }
     }
 
-    private static double sourceScoreMean(List<Content> contents, String... keys) {
-        if (contents == null || contents.isEmpty()) {
-            return 0.0d;
-        }
+    private static void putSourceMean(Map<String, Object> scorecard, String source, List<Content> contents,
+                                      String... keys) {
         double sum = 0.0d;
         int count = 0;
-        for (Content content : contents) {
+        for (Content content : contents == null ? List.<Content>of() : contents) {
             double score = contentScore(content, keys);
             if (Double.isFinite(score)) {
                 sum += score;
                 count++;
             }
         }
-        return count == 0 ? 0.0d : sum / count;
+        scorecard.put(source + "ScoreMean", count == 0 ? 0.0d : round4(sum / count));
+        scorecard.put(source + "ScoreObservedCount", count);
     }
 
     private static double contentScore(Content content, String... keys) {

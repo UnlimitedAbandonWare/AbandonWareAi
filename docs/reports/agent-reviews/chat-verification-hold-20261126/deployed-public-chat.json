@@ -1,0 +1,24 @@
+{
+  "observedAt": "2026-11-26T10:41:37.7962014+09:00",
+  "jarSha256": "e6a1632cbe36409c20cafed925af27aad2a84c1db3e68229444e3c8273d011b7",
+  "tests": 200,
+  "bootRelease": "boot-e6a1632cbe36409c20ca",
+  "scheduledCheck": "NO_CHANGE",
+  "status": "PASS",
+  "runtimeBuild": "37de9511-dirty-20261126-103519",
+  "cycleBuild": "chat-hold-20261126",
+  "cycleReceiptSha256": "dcd52f9224e6dbac4445bdf19e2a5e8d0e01739650bcdb3afeb376084858ae1d",
+  "cycleReceipt": "var/chat-vibe-refresh/cycles/chat-hold-20261126/receipt.json",
+  "publicBrowserConsoleErrors": 0,
+  "browserReceipt": "var/chat-browser-verify/chat-hold-20261126.json",
+  "publicBrowserAssets": 20,
+  "browserReceiptSha256": "34a9fa1d4a2c1bda0dbbd43b787a9e6b3a7d95dfde6631b7eea090cea2ef10c1",
+  "publicBrowserFresh": true,
+  "runtimePid": 51092,
+  "finalRuntimeCheck": {
+    "publicBuild": "37de9511-dirty-20261126-103519",
+    "publicBand": "WARN",
+    "verifiedAt": "2026-11-26T02:05:47.6113815+00:00",
+    "localHealth": "UP"
+  }
+}

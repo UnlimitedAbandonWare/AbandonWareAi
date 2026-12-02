@@ -8,6 +8,13 @@ from unittest.mock import patch
 import urllib.error
 import uuid
 
+# [WHY 2026-10-25] `python -m unittest <path>` loads this file as a
+# [WHY 2026-10-25] namespace-package member, so neither the checkout root nor
+# [WHY 2026-10-25] scripts/ lands on sys.path; insert both so `scripts.*` and
+# [WHY 2026-10-25] sibling imports resolve under every documented invocation.
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from scripts.awx_project_secrets import SecretStore, Conflict, catalog, runtime_environment
 from scripts.awx_device_bus import emit, publish, checkpoint_event, task_start, records, render_result
 from scripts.awx_device_capabilities import http_probe, probe, mcp_probe

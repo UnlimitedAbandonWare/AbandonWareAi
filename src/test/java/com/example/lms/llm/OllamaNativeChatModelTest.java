@@ -47,6 +47,28 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class OllamaNativeChatModelTest {
 
+    @ParameterizedTest
+    @CsvSource({"stop,STOP", "length,LENGTH", "unknown,", ","})
+    void nativeFinishReasonPreservesTruncationWithoutInventingMissingReasons(
+            String wireReason, String expectedReason) throws Exception {
+        String reasonField = wireReason == null ? "" : ",\"done_reason\":\"" + wireReason + "\"";
+        HttpServer server = startServer(new AtomicReference<>(""),
+                "{\"model\":\"synthetic-native\",\"done\":true,\"message\":{\"role\":\"assistant\","
+                        + "\"content\":\"Synthetic answer prefix\"}" + reasonField + "}");
+        try {
+            OllamaNativeChatModel model = new OllamaNativeChatModel(
+                    "http://127.0.0.1:" + server.getAddress().getPort() + "/v1",
+                    "synthetic-native", Duration.ofSeconds(2), 32, 0.1d);
+            ChatResponse response = model.chat(List.of(UserMessage.from("synthetic finish receipt")));
+            assertEquals(expectedReason == null ? null
+                    : dev.langchain4j.model.output.FinishReason.valueOf(expectedReason), response.finishReason());
+            assertEquals("Synthetic answer prefix", response.aiMessage().text());
+            assertEquals("synthetic-native", response.metadata().modelName());
+        } finally {
+            server.stop(0);
+        }
+    }
+
     @AfterEach
     void clearTrace() {
         TraceStore.clear();
@@ -626,12 +648,21 @@ class OllamaNativeChatModelTest {
     @Test
     void malformedReceiptEndpointFailsClosedWithOnlyRedactedBreadcrumb() {
         String rawEndpointMarker = "receipt-endpoint-private-marker";
+        String malformedEndpoint = "http://[" + rawEndpointMarker + "/v1";
+        IllegalArgumentException rejected = assertThrows(IllegalArgumentException.class,
+                () -> new OllamaNativeChatModel(
+                        malformedEndpoint, "qwen3:8b", Duration.ofSeconds(2), 32, 0.1d));
+        assertFalse(rejected.toString().contains(rawEndpointMarker));
+        assertEquals(null, rejected.getCause());
+
         OllamaNativeChatModel model = new OllamaNativeChatModel(
-                "http://[" + rawEndpointMarker + "/v1",
+                "http://127.0.0.1:11434/v1",
                 "qwen3:8b",
                 Duration.ofSeconds(2),
                 32,
                 0.1d);
+        // Exercise receipt defense after the constructor's URL validation boundary.
+        ReflectionTestUtils.setField(model, "chatUrl", malformedEndpoint);
 
         Boolean eligible = ReflectionTestUtils.invokeMethod(
                 model, "isExactControlledLoopbackEndpoint");
@@ -934,6 +965,7 @@ class OllamaNativeChatModelTest {
             ChatResponse response = model.chat(List.of(UserMessage.from("use the tool")));
 
             assertTrue(response.aiMessage().hasToolExecutionRequests());
+            assertEquals(dev.langchain4j.model.output.FinishReason.TOOL_EXECUTION, response.finishReason());
             var request = response.aiMessage().toolExecutionRequests().get(0);
             assertEquals("lookup", request.name());
             assertTrue(request.arguments().contains("\"q\":\"synthetic\""), request.arguments());
@@ -1077,12 +1109,58 @@ class OllamaNativeChatModelTest {
         assertTrue(prompt.contains("second"), prompt);
     }
 
+    @Test
+    void nativeResponsePreservesWireModelInsteadOfRequestedModel() throws Exception {
+        AtomicReference<String> requestBody = new AtomicReference<>("");
+        HttpServer server = startServer(requestBody,
+                "{\"model\":\"synthetic-actual:latest\",\"message\":{\"content\":\"OK\"},\"done_reason\":\"stop\"}");
+        try {
+            OllamaNativeChatModel model = new OllamaNativeChatModel(
+                    "http://127.0.0.1:" + server.getAddress().getPort() + "/v1",
+                    "synthetic-requested:latest", Duration.ofSeconds(2), 32, 0.1d);
+            ChatResponse response = model.chat(List.of(UserMessage.from("synthetic model receipt")));
+            assertEquals("OK", response.aiMessage().text());
+            assertEquals("synthetic-actual:latest", response.metadata().modelName());
+            assertEquals("synthetic-actual:latest",
+                    com.example.lms.dto.GenerationObservation.capture(response, "ollama", "native", 0, null).observedModel());
+            assertTrue(requestBody.get().contains("\"model\":\"synthetic-requested:latest\""));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void nativeMissingOrInvalidWireModelStaysUnobserved() throws Exception {
+        for (String field : List.of("", "\"model\":null,", "\"model\":\"\",",
+                "\"model\":42,", "\"model\":{},", "\"model\":\"invalid model\",",
+                "\"model\":\"" + "x".repeat(201) + "\",")) {
+            HttpServer server = startServer(new AtomicReference<>(""),
+                    "{" + field + "\"message\":{\"content\":\"OK\"},\"done_reason\":\"stop\"}");
+            try {
+                OllamaNativeChatModel model = new OllamaNativeChatModel(
+                        "http://127.0.0.1:" + server.getAddress().getPort() + "/v1",
+                        "synthetic-requested:latest", Duration.ofSeconds(2), 32, 0.1d);
+                ChatResponse response = model.chat(List.of(UserMessage.from("synthetic model receipt")));
+                var observation = com.example.lms.dto.GenerationObservation.capture(response, "ollama", "native", 0, null);
+                assertEquals("OK", response.aiMessage().text());
+                assertEquals(null, observation.observedModel());
+                assertEquals("response_model_missing", observation.observedReason());
+            } finally {
+                server.stop(0);
+            }
+        }
+    }
+
     private static HttpServer startServer(AtomicReference<String> requestBody) throws IOException {
+        return startServer(requestBody, "{\"message\":{\"content\":\"OK\"},\"done_reason\":\"stop\"}");
+    }
+
+    private static HttpServer startServer(AtomicReference<String> requestBody, String responseBody) throws IOException {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/api/chat", exchange -> {
             byte[] bytes = exchange.getRequestBody().readAllBytes();
             requestBody.set(new String(bytes, StandardCharsets.UTF_8));
-            byte[] response = "{\"message\":{\"content\":\"OK\"},\"done_reason\":\"stop\"}".getBytes(StandardCharsets.UTF_8);
+            byte[] response = responseBody.getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().add("Content-Type", "application/json");
             exchange.sendResponseHeaders(200, response.length);
             exchange.getResponseBody().write(response);

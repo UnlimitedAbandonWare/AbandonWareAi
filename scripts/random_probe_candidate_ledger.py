@@ -1,20 +1,36 @@
 #!/usr/bin/env python3
-"""Build a deterministic, non-authoritative active-source probe inventory."""
+"""Build a deterministic, non-authoritative active-source probe inventory.
+
+Scans CANDIDATE_ROOTS for .java files, pairs each file with static probe
+families (regex observations plus broad-catch-without-breadcrumb), and emits
+ranked candidate rows plus a manifest. Ranking is deterministic:
+sha256(seed || NUL || lower-repo-path || NUL || probe-family). The tool is
+read-only for application sources: files that are not clean-tracked are kept
+in the ledger marked ``excluded_dirty``, and rows never claim runtime
+evidence.
+
+Usage:
+    python -B scripts/random_probe_candidate_ledger.py --root . --seed S \
+        --max-records 50 --output <path>.ndjson --manifest-output <path>.json
+    python -B scripts/random_probe_candidate_ledger.py --root . --seed S \
+        --max-records 50 --stdout
+
+Output: NDJSON row ledger (``awx.random-probe-candidate-row.v1``) plus a
+manifest, ``<output>.sha256`` and ``<output>.ready`` marker; ``--stdout``
+writes NDJSON to stdout and a summary JSON to stderr. Exit codes: 0 = ledger
+built, 2 = contract rejection (JSON ``reasonCode`` on stderr). Output paths
+under .git/build/main/app/src/main/src/test/scripts are refused.
+"""
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
-import subprocess
 import sys
-import tempfile
 from collections import Counter
-from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Iterable
 
 
 ROW_SCHEMA = "awx.random-probe-candidate-row.v1"
@@ -27,9 +43,12 @@ ACTIVE_ROOTS = (
     "app/src/main/resources",
 )
 CANDIDATE_ROOTS = ("main/java", "app/src/main/java_clean")
-MAX_LINE_HINTS = 8
+MAX_LINE_HINTS = 8  # cap per-family line hints so a hot file cannot bloat a row
 SEED_RE = re.compile(r"[A-Za-z0-9._-]{1,64}\Z")
 HEX64_RE = re.compile(r"[0-9a-f]{64}\Z")
+PUBLIC_ANSWER_STATUSES = frozenset({"NOT_RUN"})
+PUBLIC_ANSWER_NOT_RUN_REASONS = frozenset({"PUBLIC_ASSET_STALE"})
+PUBLIC_ANSWER_FIELDS = frozenset({"answer", "reason", "status"})
 
 PROBE_PATTERNS = {
     "locale_sensitive_case_normalization": re.compile(
@@ -62,16 +81,31 @@ FORBIDDEN_OUTPUT_PREFIXES = (
 
 
 class LedgerContractError(ValueError):
+    """Contract rejection carrying a machine-readable ``reason_code``.
+
+    ``main`` catches this and prints ``{"reasonCode": ..., "status": "REJECT"}``
+    on stderr with exit code 2.
+    """
+
     def __init__(self, reason_code: str) -> None:
         super().__init__(reason_code)
         self.reason_code = reason_code
 
 
 def sha256_hex(payload: bytes) -> str:
+    """Return the lowercase hex SHA-256 digest of ``payload``."""
+    import hashlib
+
     return hashlib.sha256(payload).hexdigest()
 
 
 def canonical_json_bytes(value: object) -> bytes:
+    """Serialize ``value`` as canonical JSON bytes.
+
+    Sorted keys and compact separators make the bytes deterministic, which is
+    required because emitted bytes feed content hashes the independent
+    validator recomputes.
+    """
     return json.dumps(
         value,
         ensure_ascii=False,
@@ -81,12 +115,18 @@ def canonical_json_bytes(value: object) -> bytes:
 
 
 def canonical_ndjson_bytes(rows: list[dict]) -> bytes:
+    """Serialize ``rows`` as canonical NDJSON (one JSON object per line, trailing newline)."""
     if not rows:
         return b""
     return b"\n".join(canonical_json_bytes(row) for row in rows) + b"\n"
 
 
 def normalize_repo_path(path: str) -> str:
+    """Normalize a repo-relative path to POSIX form or raise ``path-invalid``.
+
+    Rejects empty/absolute paths, drive letters, URLs, and ``.``/``..``
+    segments so ledger rows can only name files inside the repository.
+    """
     if not isinstance(path, str) or not path.strip():
         raise LedgerContractError("path-invalid")
     candidate = path.replace("\\", "/")
@@ -101,6 +141,7 @@ def normalize_repo_path(path: str) -> str:
 
 
 def identity_path(repo_path: str) -> str:
+    """Return the lowercase normalized form used for hashing, sorting and dedup."""
     return normalize_repo_path(repo_path).lower()
 
 
@@ -113,6 +154,10 @@ def _tracking_state(code: str) -> str:
 
 
 def parse_porcelain(status_text: str) -> dict[str, str]:
+    """Parse ``git status --porcelain=v1`` output into identity-path -> tracking state.
+
+    Rename entries keep the post-rename path; quoted paths are JSON-decoded.
+    """
     states: dict[str, str] = {}
     for raw_line in status_text.splitlines():
         if len(raw_line) < 4:
@@ -139,7 +184,7 @@ def _is_within(path: Path, parent: Path) -> bool:
         return False
 
 
-def _iter_files(root: Path, relative_root: str, suffix: str | None = None) -> Iterable[Path]:
+def _iter_files(root: Path, relative_root: str, suffix: str | None = None) -> tuple[Path, ...]:
     base = (root / relative_root).resolve()
     if not base.is_dir() or not _is_within(base, root.resolve()):
         return ()
@@ -156,6 +201,7 @@ def _iter_files(root: Path, relative_root: str, suffix: str | None = None) -> It
 
 
 def discover_active_java(root: Path) -> list[tuple[str, str]]:
+    """Return sorted ``(repo_path, source_root)`` pairs for .java files under CANDIDATE_ROOTS."""
     resolved_root = root.resolve()
     found: list[tuple[str, str]] = []
     for source_root in CANDIDATE_ROOTS:
@@ -182,6 +228,11 @@ def _broad_catch_without_breadcrumb(lines: list[str]) -> list[int]:
 
 
 def probe_java(text: str) -> list[tuple[str, list[int], int]]:
+    """Scan Java source text and return ``(probe_family, line_hints, match_count)`` observations.
+
+    Line hints are capped at MAX_LINE_HINTS. A file matching nothing emits a
+    single ``no_static_pattern`` observation so every input still produces a row.
+    """
     lines = text.splitlines()
     observations: list[tuple[str, list[int], int]] = []
     broad = _broad_catch_without_breadcrumb(lines)
@@ -226,6 +277,19 @@ def build_ledger(
     max_records: int,
     status_text: str,
 ) -> tuple[list[dict], dict]:
+    """Build candidate rows and the manifest for one seeded inventory run.
+
+    Reads every discovered .java file, computes content/identity/rank hashes,
+    marks non-clean tracking states ``excluded_dirty``, sorts by rankKey and
+    truncates to ``max_records``. Pure with respect to outputs: nothing is
+    written here; ``publish_artifacts`` owns all file emission.
+
+    Raises:
+        LedgerContractError: on contract rejection (``root-invalid``,
+            ``path-invalid``, ``seed-invalid``, ``max-records-invalid``).
+    """
+    from datetime import datetime, timezone
+
     _validate_contract(seed, max_records)
     resolved_root = Path(root).resolve()
     if not resolved_root.is_dir():
@@ -341,7 +405,49 @@ def build_ledger(
     return rows, manifest
 
 
+def validate_public_answer(value: object) -> dict:
+    """Validate a ``publicAnswer`` object and return a normalized copy.
+
+    Fail-closed: the only storable claim is ``status: "NOT_RUN"`` with a known
+    reason and an empty ``answer`` body. This tool never runs a live public
+    probe, so stored answer text or any richer status is a contract breach.
+    """
+    if not isinstance(value, dict) or set(value) != PUBLIC_ANSWER_FIELDS:
+        raise LedgerContractError("public-answer-invalid")
+    if value["status"] not in PUBLIC_ANSWER_STATUSES:
+        raise LedgerContractError("public-answer-status-invalid")
+    if value["reason"] not in PUBLIC_ANSWER_NOT_RUN_REASONS:
+        raise LedgerContractError("public-answer-reason-invalid")
+    if value["answer"] != "":
+        raise LedgerContractError("public-answer-body-invalid")
+    return {"answer": "", "reason": value["reason"], "status": "NOT_RUN"}
+
+
+def public_answer_not_run(reason: str = "PUBLIC_ASSET_STALE") -> dict:
+    """Return the canonical ``publicAnswer`` marker for a probe that was not run.
+
+    ``answer`` is always the empty string: callers record NOT_RUN with a
+    reason (for example ``PUBLIC_ASSET_STALE`` when the public asset still
+    served the previous release) instead of inventing answer text.
+    """
+    return validate_public_answer({"answer": "", "reason": reason, "status": "NOT_RUN"})
+
+
+def set_public_answer(row: dict, public_answer: dict) -> dict:
+    """Attach a validated ``publicAnswer`` object to an in-memory ledger row.
+
+    Optional post-build triage annotation only: the published v1 row field set
+    is unchanged, and ``public_answer`` is stored only after
+    ``validate_public_answer`` accepts it.
+    """
+    if not isinstance(row, dict):
+        raise LedgerContractError("row-invalid")
+    row["publicAnswer"] = validate_public_answer(public_answer)
+    return row
+
+
 def validate_output_path(root: Path, output: Path) -> Path:
+    """Resolve ``output`` under ``root`` and refuse paths outside it or under FORBIDDEN_OUTPUT_PREFIXES."""
     resolved_root = Path(root).resolve()
     resolved_output = Path(output).resolve()
     if not _is_within(resolved_output, resolved_root):
@@ -361,6 +467,8 @@ def _infer_root(output: Path) -> Path:
 
 
 def _atomic_publish_bytes(destination: Path, payload: bytes) -> None:
+    import tempfile
+
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
         raise LedgerContractError("output-exists")
@@ -392,6 +500,12 @@ def publish_artifacts(
     manifest: dict,
     root: Path | None = None,
 ) -> None:
+    """Atomically publish the NDJSON ledger, manifest, ``.sha256`` and ``.ready`` marker.
+
+    All four destinations must be absent (fail-closed ``output-exists`` on any
+    overwrite) and inside the repository outside FORBIDDEN_OUTPUT_PREFIXES.
+    ``root`` is inferred from the output path when not given.
+    """
     resolved_output = Path(output).resolve()
     resolved_manifest = Path(manifest_output).resolve()
     resolved_root = Path(root).resolve() if root is not None else _infer_root(resolved_output)
@@ -431,8 +545,10 @@ def publish_artifacts(
 
 
 def _git_status(root: Path) -> str:
+    import subprocess
+
     result = subprocess.run(
-        ["git", "status", "--porcelain=v1", "--untracked-files=all"],
+        ["git", "--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"],
         cwd=root,
         check=False,
         capture_output=True,
@@ -459,6 +575,12 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI entry point.
+
+    Returns:
+        0 on success, 2 with a JSON ``{"reasonCode": ..., "status": "REJECT"}``
+        on stderr for contract rejections.
+    """
     parser = _build_parser()
     args = parser.parse_args(argv)
     try:

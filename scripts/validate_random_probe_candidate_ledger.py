@@ -1,15 +1,34 @@
 #!/usr/bin/env python3
-"""Independently validate random-probe v1 ledgers or inspect legacy Markdown."""
+"""Independently validate random-probe v1 ledgers or inspect legacy Markdown.
+
+Recomputes every hash and count in a ``random_probe_candidate_ledger.py``
+artifact pair (NDJSON + manifest) and rejects on the first contract breach.
+Secret-looking material is counted and refused, never stored or echoed. A
+second mode performs a read-only structural inspection of legacy Markdown
+candidate tables.
+
+Usage:
+    python -B scripts/validate_random_probe_candidate_ledger.py \
+        --input <ledger>.ndjson --manifest <manifest>.json \
+        --expected-max-records 50 [--output <result>.json]
+    python -B scripts/validate_random_probe_candidate_ledger.py \
+        --legacy-markdown <file>.md
+
+Output: one-line JSON verdict (``awx.random-probe-candidate-validation.v1``,
+``verdict: VALID``, or ``awx.random-probe-legacy-inspection.v1``) on stdout
+and optionally to ``--output`` (atomic, never overwrites, refuses protected
+prefixes). ``--json`` wraps the verdict in an ``{"ok": bool, "errors": [...]}``
+envelope (``ok`` is true only for ``VALID``). Exit codes: 0 = verdict
+emitted, 2 = rejected/invalid input (JSON ``reasonCode`` on stderr).
+"""
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
 import sys
-import tempfile
 from collections import Counter
 from pathlib import Path, PurePosixPath
 
@@ -103,7 +122,7 @@ SOURCE_SNAPSHOT_FIELDS = {
 }
 ROOT_INVENTORY_FIELDS = {"fileCount", "javaFileCount"}
 
-SECRET_PATTERNS = (
+SECRET_PATTERNS = (  # fail-closed on secret-looking content; hits are counted only, never echoed
     re.compile(r"sk-[A-Za-z0-9_-]{20,}"),
     re.compile(r"AIza[0-9A-Za-z_-]{20,}"),
     re.compile(r"gsk_[A-Za-z0-9_-]{20,}"),
@@ -116,6 +135,12 @@ SECRET_PATTERNS = (
 
 
 class LedgerValidationError(ValueError):
+    """Validation rejection carrying ``reason_code`` and a secret-hit count.
+
+    ``main`` catches this and prints the JSON ``verdict: REJECT`` payload on
+    stderr with exit code 2. ``secret_pattern_hits`` stays a count only.
+    """
+
     def __init__(self, reason_code: str, *, secret_pattern_hits: int = 0) -> None:
         super().__init__(reason_code)
         self.reason_code = reason_code
@@ -123,10 +148,17 @@ class LedgerValidationError(ValueError):
 
 
 def sha256_hex(payload: bytes) -> str:
+    """Return the lowercase hex SHA-256 digest of ``payload``."""
+    import hashlib
+
     return hashlib.sha256(payload).hexdigest()
 
 
 def canonical_json_bytes(value: object) -> bytes:
+    """Serialize ``value`` as canonical JSON bytes (sorted keys, compact separators).
+
+    Must match the producer's encoding byte-for-byte so hashes verify.
+    """
     return json.dumps(
         value,
         ensure_ascii=False,
@@ -136,6 +168,7 @@ def canonical_json_bytes(value: object) -> bytes:
 
 
 def normalize_repo_path(path: str) -> str:
+    """Normalize a repo-relative path to POSIX form or raise ``path-invalid``."""
     if not isinstance(path, str) or not path.strip():
         raise LedgerValidationError("path-invalid")
     candidate = path.replace("\\", "/")
@@ -148,6 +181,7 @@ def normalize_repo_path(path: str) -> str:
 
 
 def identity_path(path: str) -> str:
+    """Return the lowercase normalized path used to recompute identity hashes."""
     return normalize_repo_path(path).lower()
 
 
@@ -171,6 +205,11 @@ def _secret_hits(payload: bytes) -> int:
 
 
 def read_ndjson(path: Path) -> tuple[list[dict], bytes]:
+    """Read a ledger NDJSON file into ``(rows, raw_payload)``.
+
+    Rejects blank lines and non-object rows; the raw payload is returned so
+    callers can re-hash exactly the bytes that were validated.
+    """
     try:
         payload = Path(path).read_bytes()
         text = payload.decode("utf-8")
@@ -378,6 +417,14 @@ def validate_v1(
     manifest_path: Path,
     expected_max_records: int,
 ) -> dict:
+    """Fully re-validate a v1 NDJSON + manifest pair and return the VALID verdict dict.
+
+    The secret scan runs before structural checks so leaked material is
+    rejected before it can flow into an error report.
+
+    Raises:
+        LedgerValidationError: on the first contract breach.
+    """
     rows, ndjson_payload = read_ndjson(Path(ndjson_path))
     manifest, manifest_payload = _read_manifest(Path(manifest_path))
     secret_pattern_hits = _secret_hits(ndjson_payload) + _secret_hits(manifest_payload)
@@ -404,6 +451,12 @@ def validate_v1(
 
 
 def inspect_legacy_markdown(path: Path) -> dict:
+    """Inspect a legacy Markdown report's ``Candidate Rows`` table and return counts.
+
+    Heuristic and read-only: extracts primary candidate ids, flags duplicates
+    and historical-ambiguity wording. The verdict is always
+    ``EVIDENCE_NEEDED`` because Markdown cannot prove the v1 contract.
+    """
     try:
         text = Path(path).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
@@ -442,6 +495,8 @@ def inspect_legacy_markdown(path: Path) -> dict:
 
 
 def _atomic_publish(destination: Path, payload: bytes) -> None:
+    import tempfile
+
     destination = destination.resolve()
     relative = normalize_repo_path(destination.relative_to(Path.cwd().resolve()).as_posix())
     lowered = relative.lower()
@@ -482,10 +537,16 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--manifest")
     parser.add_argument("--expected-max-records", type=int)
     parser.add_argument("--output")
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="wrap the verdict in an {ok, errors[]} JSON envelope",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI entry point. Returns 0 after printing the verdict JSON; 2 on rejection."""
     args = _build_parser().parse_args(argv)
     try:
         if args.input:
@@ -500,22 +561,22 @@ def main(argv: list[str] | None = None) -> int:
             if args.manifest or args.expected_max_records is not None:
                 raise LedgerValidationError("legacy-arguments-invalid")
             result = inspect_legacy_markdown(Path(args.legacy_markdown))
+        if args.json:
+            result = {**result, "errors": [], "ok": result["verdict"] == "VALID"}
         payload = canonical_json_bytes(result) + b"\n"
         if args.output:
             _atomic_publish(Path(args.output), payload)
         sys.stdout.buffer.write(payload)
         return 0
     except LedgerValidationError as exc:
-        sys.stderr.write(
-            canonical_json_bytes(
-                {
-                    "reasonCode": exc.reason_code,
-                    "secretPatternHits": exc.secret_pattern_hits,
-                    "verdict": "REJECT",
-                }
-            ).decode("utf-8")
-            + "\n"
-        )
+        payload = {
+            "reasonCode": exc.reason_code,
+            "secretPatternHits": exc.secret_pattern_hits,
+            "verdict": "REJECT",
+        }
+        if args.json:
+            payload.update({"errors": [exc.reason_code], "ok": False})
+        sys.stderr.write(canonical_json_bytes(payload).decode("utf-8") + "\n")
         return 2
 
 

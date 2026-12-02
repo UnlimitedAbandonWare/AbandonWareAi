@@ -12,6 +12,15 @@ import static org.mockito.Mockito.*;
 class SonioxAsrTransportTest {
     final ObjectMapper json=new ObjectMapper();
     SonioxSttService service(){var service=mock(SonioxSttService.class);when(service.isConfigured()).thenReturn(true);return service;}
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints={401,403,429})
+    void terminalHttpStatusSurvivesTheTransportBoundary(int status)throws Exception{
+        var s=service();var errors=new ArrayList<String>();var events=new ArrayList<JsonNode>();
+        when(s.transcribePcm16Mono(any(),any())).thenReturn(Flux.error(new RuntimeException("soniox:http_"+status)));
+        var transport=new SonioxAsrTransport(json,s,events::add,errors::add);
+        assertEquals(List.of("soniox:http_"+status),errors);assertFalse(transport.alive());assertTrue(events.isEmpty());
+        verify(s,times(1)).transcribePcm16Mono(any(),any());
+    }
     @Test void readinessWaitsForHandshakeAndCloseCancelsTheOwnedWire()throws Exception{
         var s=service();var ready=new AtomicReference<Runnable>();var cancelled=new AtomicBoolean();var events=new ArrayList<JsonNode>();
         when(s.transcribePcm16Mono(any(),any())).thenAnswer(call->{ready.set(call.getArgument(1));return Flux.<SonioxSttService.Transcript>never().doOnCancel(()->cancelled.set(true));});

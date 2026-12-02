@@ -1,0 +1,101 @@
+{
+  "schema": "post-boot-startup-dropin/v1",
+  "version": "2026-11-27",
+  "services": [
+    {
+      "id": "hermes-gateway",
+      "name": "Hermes Gateway",
+      "tier": "tier3_on_demand",
+      "phase": "bridges",
+      "order": 30,
+      "enabled": true,
+      "description": "Windowless Hermes messaging gateway replacing the legacy cmd.exe-wrapped Hermes_Gateway task action.",
+      "dependsOn": [],
+      "ports": [],
+      "retry": {
+        "maxAttempts": 2,
+        "initialDelaySeconds": 5,
+        "maxDelaySeconds": 30,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "conditions": {
+        "requiresNetwork": true,
+        "requiresAuth": false,
+        "windowless": true
+      },
+      "command": [
+        "%LOCALAPPDATA%\\hermes\\hermes-agent\\venv\\Scripts\\pythonw.exe",
+        "-m",
+        "hermes_cli.main",
+        "gateway",
+        "run"
+      ],
+      "workingDirectory": "%LOCALAPPDATA%\\hermes\\hermes-agent",
+      "env": {
+        "HERMES_HOME": "%LOCALAPPDATA%\\hermes",
+        "PYTHONIOENCODING": "utf-8",
+        "HERMES_GATEWAY_DETACHED": "1",
+        "VIRTUAL_ENV": "%LOCALAPPDATA%\\hermes\\hermes-agent\\venv"
+      },
+      "launcher": {
+        "kind": "windows-process",
+        "script": "scripts/post_boot_hermes_launch.ps1",
+        "executable": "%LOCALAPPDATA%\\hermes\\hermes-agent\\venv\\Scripts\\pythonw.exe",
+        "arguments": [
+          "-m",
+          "hermes_cli.main",
+          "gateway",
+          "run"
+        ],
+        "workingDirectory": "%LOCALAPPDATA%\\hermes\\hermes-agent",
+        "environment": {
+          "HERMES_HOME": "%LOCALAPPDATA%\\hermes",
+          "PYTHONIOENCODING": "utf-8",
+          "HERMES_GATEWAY_DETACHED": "1",
+          "VIRTUAL_ENV": "%LOCALAPPDATA%\\hermes\\hermes-agent\\venv"
+        },
+        "windowStyle": "hidden",
+        "dryRunSupported": true
+      },
+      "singleInstance": {
+        "pidFile": "%LOCALAPPDATA%\\hermes\\gateway.pid",
+        "pidFileJsonPidField": "pid",
+        "commandLineMustInclude": [
+          "hermes_cli.main",
+          "gateway",
+          "run"
+        ],
+        "reuseLiveMatchingPid": true,
+        "neverKillOrModifyExistingProcess": true
+      },
+      "health": {
+        "kind": "pidFileAndCommandLine",
+        "pidFile": "%LOCALAPPDATA%\\hermes\\gateway.pid",
+        "commandLineMustInclude": [
+          "hermes_cli.main",
+          "gateway",
+          "run"
+        ],
+        "runtimeStateFile": "%LOCALAPPDATA%\\hermes\\gateway_state.json"
+      },
+      "scheduledTask": {
+        "name": "Hermes_Gateway",
+        "replaceWrapper": "%LOCALAPPDATA%\\hermes\\gateway-service\\Hermes_Gateway.cmd",
+        "action": {
+          "execute": "%LOCALAPPDATA%\\hermes\\hermes-agent\\venv\\Scripts\\pythonw.exe",
+          "arguments": "-m hermes_cli.main gateway run",
+          "workingDirectory": "%LOCALAPPDATA%\\hermes\\hermes-agent"
+        },
+        "multipleInstances": "IgnoreNew",
+        "hidden": true
+      },
+      "safetyInvariants": [
+        "never kill, stop, or rewrite a pre-existing Hermes gateway process",
+        "reuse only a live pidFile PID whose command line contains hermes_cli.main, gateway, and run",
+        "hold instead of spawning when a live PID cannot be command-line verified",
+        "do not use cmd.exe or a visible console window"
+      ]
+    }
+  ]
+}

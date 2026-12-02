@@ -15,6 +15,7 @@ import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.security.authentication.AnonymousAuthenticationToken;
+import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
@@ -33,12 +34,15 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class ChatGenerationAdmissionFilter extends OncePerRequestFilter {
     private static final long RETENTION_MS = Duration.ofHours(24).toMillis();
     private static final Set<String> GENERATION = Set.of("/api/chat", "/api/chat/sync", "/api/chat/stream");
+    private static final Set<String> PROTECTED_RAG = Set.of("/api/rag/query", "/api/rag/probe");
+    private static final String REDIS_PREFIX = "chat:{admission}:";
     private final UpstashRedisClient redis;
     private final JdbcTemplate jdbc;
     private final org.springframework.transaction.support.TransactionTemplate transactions;
     @org.springframework.beans.factory.annotation.Autowired
     private com.fasterxml.jackson.databind.ObjectMapper json = new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules();
     private static final String COMPLETION_ATTRIBUTE = ChatGenerationAdmissionFilter.class.getName()+".completion";
+    private static final String RETIREMENT_ATTRIBUTE = ChatGenerationAdmissionFilter.class.getName()+".retireBeforeDispatch";
     private final ClientOwnerKeyResolver owners;
     private final String script;
     @Value("${demo.mode:${DEMO_MODE:false}}") private boolean demoMode;
@@ -56,9 +60,28 @@ public final class ChatGenerationAdmissionFilter extends OncePerRequestFilter {
         @Override public void run() { /* Explicit local/demo cost approval. */ }
     }
     @Value("${chat.admission.user-capacity:20}") private int userCapacity = 20;
-    @Value("${chat.admission.user-per-minute:20}") private int userPerMinute = 20;
+    @Value("${chat.admission.user-per-minute:2}") private int userPerMinute = 2;
     @Value("${chat.admission.ip-capacity:60}") private int ipCapacity = 60;
-    @Value("${chat.admission.ip-per-minute:60}") private int ipPerMinute = 60;
+    @Value("${chat.admission.ip-per-minute:12}") private int ipPerMinute = 12;
+    @Value("${chat.admission.service-capacity:60}") private int serviceCapacity = 60;
+    @Value("${chat.admission.service-refill-seconds:360}") private int serviceRefillSeconds = 360;
+    @Value("${chat.admission.protected-capacity:8}") private int protectedCapacity = 8;
+    @Value("${chat.admission.protected-refill-seconds:150}") private int protectedRefillSeconds = 150;
+    // Retain explicit demo rolling-window overrides alongside the token buckets.
+    @Value("${chat.admission.turn-window.per-minute:0}") private int turnPerMinute;
+    @Value("${chat.admission.private-development:false}") private boolean privateDevelopment;
+    @Value("${chat.admission.turn-window.hourly-enabled:false}") private boolean turnHourlyEnabled;
+    @Value("${chat.admission.turn-window.per-hour:10}") private int turnPerHour = 10;
+    @Value("${chat.admission.turn-window.max-keys:8192}") private int turnMaxKeys = 8192;
+    private java.util.function.LongSupplier turnClock = System::currentTimeMillis;
+    private volatile RollingTurnWindow turnWindow;
+    private record RateDecision(long code, long retryMs, String scope) {}
+    private synchronized RollingTurnWindow turnWindow() {
+        if (turnWindow == null) turnWindow = new RollingTurnWindow(turnMaxKeys, turnClock);
+        return turnWindow;
+    }
+    public long getEvictedTurnWindowKeys() { return turnWindow == null ? 0 : turnWindow.evictedKeys(); }
+    public long getEvictedTurnReplayKeys() { return turnWindow == null ? 0 : turnWindow.evictedReplayKeys(); }
 
     public ChatGenerationAdmissionFilter(UpstashRedisClient redis, DataSource dataSource, ClientOwnerKeyResolver owners) {
         this.redis = redis; this.owners = owners; this.jdbc = new JdbcTemplate(dataSource);
@@ -69,38 +92,86 @@ public final class ChatGenerationAdmissionFilter extends OncePerRequestFilter {
         catch (IOException failure) { throw new IllegalStateException("chat_admission_script_missing"); }
     }
     @jakarta.annotation.PostConstruct void validate() {
-        if (userCapacity < 1 || userPerMinute < 1 || ipCapacity < 1 || ipPerMinute < 1
-                || userCapacity > 100_000 || userPerMinute > 100_000 || ipCapacity > 100_000 || ipPerMinute > 100_000)
+        if (java.util.stream.IntStream.of(userCapacity, userPerMinute, ipCapacity, ipPerMinute,
+                serviceCapacity, serviceRefillSeconds, protectedCapacity, protectedRefillSeconds,
+                turnPerHour, turnMaxKeys).anyMatch(value -> value < 1 || value > 100_000)
+                || turnPerMinute < 0 || turnPerMinute > 100_000)
             throw new IllegalStateException("chat_admission_invalid_limits");
+        if (privateDevelopment && (environment == null
+                || !environment.acceptsProfiles(org.springframework.core.env.Profiles.of("local & !prod"))
+                || !"18190".equals(environment.getProperty("server.port"))
+                || !Set.of("127.0.0.1", "::1").contains(environment.getProperty("server.address", "")))) {
+            throw new IllegalStateException("chat_admission_private_development_requires_local_18190");
+        }
     }
     @Override protected boolean shouldNotFilter(HttpServletRequest request) {
         String path = path(request);
-        return !"POST".equals(request.getMethod()) || !GENERATION.contains(path)
+        return !"POST".equals(request.getMethod()) || !(GENERATION.contains(path) || PROTECTED_RAG.contains(path))
                 || ("/api/chat/stream".equals(path) && Boolean.parseBoolean(request.getParameter("attach")));
     }
     @Override protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
+        if (PROTECTED_RAG.contains(path(request))) {
+            try {
+                reserveProtected(ownerHash(SecurityContextHolder.getContext().getAuthentication()), clientIp(request));
+            } catch (RateRejection limited) {
+                rejectRate(response, limited.scope, limited.retryMs);
+                return;
+            } catch (RuntimeException unavailable) {
+                reject(response, 503, "chat_admission_unavailable", 1000);
+                return;
+            }
+            chain.doFilter(request, response);
+            return;
+        }
         String key = request.getHeader("Idempotency-Key");
         if (key != null && !key.matches("[A-Za-z0-9._:-]{1,128}")) {
             reject(response, 400, "invalid_idempotency_key", 0); return;
         }
         if (demoAdmission()) {
+            response.setHeader("X-Admission-Mode", "demo-memory-rolling");
+            RollingTurnWindow window;
+            RollingTurnWindow.Result stamp;
+            try {
+                window = turnWindow();
+                var auth = SecurityContextHolder.getContext().getAuthentication();
+                String owner = ownerHash(auth);
+                String ip = clientIp(request);
+                String replay = key == null ? null : DigestUtils.sha256Hex(owner + "\n" + path(request) + "\n" + key);
+                String fingerprint = null;
+                if (key != null) {
+                    Object bodyHash = request.getAttribute("chat.admission.bodySha256");
+                    if (!(bodyHash instanceof String hash) || !hash.matches("[a-fA-F0-9]{64}"))
+                        throw new IllegalStateException("bounded_body_required");
+                    String canonicalHash = Objects.toString(request.getAttribute("chat.admission.semanticSha256"), hash);
+                    fingerprint = SemanticRequestFingerprint.request(request, path(request), canonicalHash);
+                }
+                stamp = window.tryAcquire(replay, fingerprint, rollingRules(owner), bucketRules(owner, ip, false));
+            } catch (RuntimeException unavailable) {
+                reject(response, 503, "chat_admission_unavailable", 1000); return;
+            }
+            if (stamp.rejectionReason() != null) {
+                reject(response, 409, stamp.rejectionReason(), 0); return;
+            }
+            if (!stamp.accepted()) {
+                rejectRate(response, stamp.scope(), stamp.retryAfterMs());
+                return;
+            }
+            request.setAttribute("chat.admission.turnStamp", stamp);
             var permit = new DemoPermit();
             request.setAttribute("chat.admission.demoPermit", permit);
             request.setAttribute(COMPLETION_ATTRIBUTE, permit);
-            response.setHeader("X-Admission-Mode", "demo-memory");
-            org.slf4j.LoggerFactory.getLogger(ChatGenerationAdmissionFilter.class)
-                    .debug("interview.admission mode=demo-memory accepted=true");
-            chain.doFilter(request, response);
+            try { chain.doFilter(request, response); }
+            finally {
+                if (Boolean.TRUE.equals(request.getAttribute("chat.admission.neverDispatched"))) window.release(stamp);
+            }
             return;
         }
         Claim claim = null;
         try {
             var auth = SecurityContextHolder.getContext().getAuthentication();
-            String owner = DigestUtils.sha256Hex(auth != null && auth.isAuthenticated() && !(auth instanceof AnonymousAuthenticationToken)
-                    ? "user:" + auth.getName() : "owner:" + owners.ownerKey());
-            String ip = owners.clientIpHash(request);
-            if (ip == null) throw new IllegalStateException("ip_identity_unavailable");
+            String owner = ownerHash(auth);
+            String ip = clientIp(request);
             Object bodyHash = request.getAttribute("chat.admission.bodySha256");
             if (!(bodyHash instanceof String hash) || !hash.matches("[a-fA-F0-9]{64}"))
                 throw new IllegalStateException("bounded_body_required");
@@ -117,18 +188,11 @@ public final class ChatGenerationAdmissionFilter extends OncePerRequestFilter {
                 String legacyFingerprint = DigestUtils.sha256Hex(request.getMethod()+"\n"+path(request)+"\n"+Objects.toString(request.getQueryString(),"")+"\n"+bodyHash);
                 if (rejectExisting(response, legacyKey, legacyFingerprint)) return;
             }
-            if (!redis.enabled()) throw new IllegalStateException("redis_unavailable");
-            List<Long> result = redis.eval(script,
-                    List.of("chat:{admission}:user:" + owner, "chat:{admission}:ip:" + ip, "chat:{admission}:key:" + keyHash),
-                    List.of(Integer.toString(userCapacity), Double.toString(userPerMinute / 60.0),
-                            Integer.toString(ipCapacity), Double.toString(ipPerMinute / 60.0), fingerprint, token,
-                            key == null ? "0" : "1", Long.toString(RETENTION_MS)))
-                    .block(Duration.ofSeconds(2));
-            if (result == null || result.size() != 2) throw new IllegalStateException("invalid_admission_reply");
-            if (result.get(0) == 0L) { reject(response, 429, "chat_rate_limited", result.get(1)); return; }
-            if (result.get(0) == 2L) { reject(response, 409, "idempotency_duplicate", 0); return; }
-            if (result.get(0) == 3L) { reject(response, 409, "idempotency_payload_mismatch", 0); return; }
-            if (result.get(0) != 1L) throw new IllegalStateException("invalid_admission_reply");
+            var decision = distributedAdmission(bucketRules(owner, ip, false), keyHash, fingerprint, token, key != null);
+            if (decision.code() == 0) { rejectRate(response, decision.scope(), decision.retryMs()); return; }
+            if (decision.code() == 2) { reject(response, 409, "idempotency_duplicate", 0); return; }
+            if (decision.code() == 3) { reject(response, 409, "idempotency_payload_mismatch", 0); return; }
+            if (decision.code() != 1) throw admissionUnavailable();
             if (key != null) {
                 try {
                     jdbc.update("INSERT INTO awx_chat_requests(key_hash,owner_hash,fingerprint,claim_token,state,created_at) VALUES(?,?,?,?,'IN_PROGRESS',?)",
@@ -139,6 +203,7 @@ public final class ChatGenerationAdmissionFilter extends OncePerRequestFilter {
                 }
                 claim = new Claim(keyHash, token, "/api/chat/stream".equals(path(request)));
                 request.setAttribute(COMPLETION_ATTRIBUTE, (java.util.function.Consumer<Object>) claim::complete);
+                request.setAttribute(RETIREMENT_ATTRIBUTE, (java.util.function.BooleanSupplier) claim::retireBeforeDispatch);
             }
         } catch (RuntimeException unavailable) {
             reject(response, 503, "chat_admission_unavailable", 1000); return;
@@ -155,6 +220,57 @@ public final class ChatGenerationAdmissionFilter extends OncePerRequestFilter {
             if (claim != null) claim.finish(false);
             throw failed;
         }
+    }
+    private String ownerHash(Authentication auth) {
+        boolean realUser = auth != null && auth.isAuthenticated() && !(auth instanceof AnonymousAuthenticationToken)
+                && !Set.of("proto-open", "admin-token").contains(auth.getName());
+        return DigestUtils.sha256Hex(realUser ? "user:" + auth.getName() : "owner:" + owners.ownerKey());
+    }
+    private String clientIp(HttpServletRequest request) {
+        String ip = owners.clientIpHash(request);
+        if (ip == null || !ip.matches("[a-fA-F0-9]{64}")) throw admissionUnavailable();
+        return ip;
+    }
+    private List<RollingTurnWindow.Rule> rollingRules(String owner) {
+        if (privateDevelopment) return List.of();
+        int retained = Math.max(turnPerMinute * 60, turnPerHour);
+        var rules = new ArrayList<RollingTurnWindow.Rule>(2);
+        if (turnPerMinute > 0)
+            rules.add(new RollingTurnWindow.Rule("owner:" + owner, turnPerMinute, 60_000, retained, "minute"));
+        if (turnHourlyEnabled)
+            rules.add(new RollingTurnWindow.Rule("owner:" + owner, turnPerHour, 3_600_000, retained, "hour"));
+        return rules;
+    }
+    private List<RollingTurnWindow.BucketRule> bucketRules(String owner, String ip, boolean protectedWork) {
+        if (privateDevelopment) return List.of();
+        var buckets = new ArrayList<RollingTurnWindow.BucketRule>(protectedWork ? 4 : 3);
+        buckets.add(new RollingTurnWindow.BucketRule("user:" + owner, userCapacity, 60_000.0 / userPerMinute, "user", false));
+        buckets.add(new RollingTurnWindow.BucketRule("ip:" + ip, ipCapacity, 60_000.0 / ipPerMinute, "ip", false));
+        buckets.add(new RollingTurnWindow.BucketRule("service", serviceCapacity, serviceRefillSeconds * 1000.0, "service", true));
+        if (protectedWork) {
+            buckets.add(new RollingTurnWindow.BucketRule("protected", protectedCapacity,
+                    protectedRefillSeconds * 1000.0, "protected", true));
+        }
+        return buckets;
+    }
+    private RateDecision distributedAdmission(List<RollingTurnWindow.BucketRule> buckets, String keyHash,
+                                              String fingerprint, String token, boolean idempotent) {
+        if (!redis.enabled()) throw admissionUnavailable();
+        var keys = new ArrayList<String>();
+        keys.add(REDIS_PREFIX + "key:" + keyHash);
+        var args = new ArrayList<>(List.of(fingerprint, token, idempotent ? "1" : "0", Long.toString(RETENTION_MS)));
+        for (var bucket : buckets) {
+            keys.add(REDIS_PREFIX + bucket.key());
+            args.add(Integer.toString(bucket.capacity()));
+            args.add(Double.toString(bucket.refillMillis()));
+        }
+        List<Long> reply = redis.eval(script, keys, args).block(Duration.ofSeconds(2));
+        if (reply == null || reply.size() != 3) throw admissionUnavailable();
+        long index = reply.get(2);
+        if (reply.get(0) == 0 && (index < 1 || index > buckets.size() || reply.get(1) < 1)) {
+            throw admissionUnavailable();
+        }
+        return new RateDecision(reply.get(0), reply.get(1), index > 0 ? buckets.get((int) index - 1).scope() : null);
     }
     private boolean rejectExisting(HttpServletResponse response, String key, String fingerprint) throws IOException {
         var rows = jdbc.query("SELECT r.fingerprint,r.state,x.result_json,x.content_type FROM awx_chat_requests r LEFT JOIN awx_chat_request_results x ON x.key_hash=r.key_hash WHERE r.key_hash=?",
@@ -173,31 +289,31 @@ public final class ChatGenerationAdmissionFilter extends OncePerRequestFilter {
     }
     /** Capture only hashes; the returned function never retains a servlet request or live content. */
     public Runnable costCheck(HttpServletRequest request) {
-        if (demoAdmission()) return new DemoPermit();
         var auth = SecurityContextHolder.getContext().getAuthentication();
-        if (auth == null || !auth.isAuthenticated() || auth instanceof AnonymousAuthenticationToken)
+        if (!demoAdmission() && (auth == null || !auth.isAuthenticated() || auth instanceof AnonymousAuthenticationToken))
             throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.UNAUTHORIZED, "authentication_required");
-        String owner = DigestUtils.sha256Hex("user:" + auth.getName());
-        String ip = owners.clientIpHash(request);
-        if (ip == null || !ip.matches("[a-fA-F0-9]{64}")) throw admissionUnavailable();
-        return () -> checkCost(owner, ip);
+        String owner = ownerHash(auth);
+        String ip = clientIp(request);
+        return () -> reserveProtected(owner, ip);
     }
     public Runnable costCheckCurrentRequest() {
-        if (demoAdmission()) return new DemoPermit();
         var attributes = org.springframework.web.context.request.RequestContextHolder.getRequestAttributes();
-        if (!(attributes instanceof org.springframework.web.context.request.ServletRequestAttributes servlet)) throw admissionUnavailable();
-        return costCheck(servlet.getRequest());
+        if (attributes instanceof org.springframework.web.context.request.ServletRequestAttributes servlet)
+            return costCheck(servlet.getRequest());
+        if (demoAdmission()) return new DemoPermit();
+        throw admissionUnavailable();
     }
-    private void checkCost(String owner, String ip) {
+    private void reserveProtected(String owner, String ip) {
         try {
-            if (!redis.enabled()) throw admissionUnavailable();
-            var result = redis.eval(script, List.of("chat:{admission}:user:"+owner,"chat:{admission}:ip:"+ip,"chat:{admission}:key:unused"),
-                    List.of(Integer.toString(userCapacity),Double.toString(userPerMinute/60.0),Integer.toString(ipCapacity),Double.toString(ipPerMinute/60.0),"unused","unused","0",Long.toString(RETENTION_MS))).block(Duration.ofSeconds(2));
-            if (result == null || result.size()!=2) throw admissionUnavailable();
-            if (result.get(0)==0L) {
-                throw new RateRejection(result.get(1));
+            var buckets = bucketRules(owner, ip, true);
+            if (demoAdmission()) {
+                var decision = turnWindow().tryAcquire(null, null, rollingRules(owner), buckets);
+                if (!decision.accepted()) throw new RateRejection(decision.scope(), decision.retryAfterMs());
+            } else {
+                var decision = distributedAdmission(buckets, "unused", "unused", "unused", false);
+                if (decision.code() == 0) throw new RateRejection(decision.scope(), decision.retryMs());
+                if (decision.code() != 1) throw admissionUnavailable();
             }
-            if (result.get(0)!=1L) throw admissionUnavailable();
         } catch (org.springframework.web.server.ResponseStatusException classified) { throw classified; }
         catch (RuntimeException unavailable) { throw admissionUnavailable(); }
     }
@@ -206,8 +322,13 @@ public final class ChatGenerationAdmissionFilter extends OncePerRequestFilter {
     }
     private static final class RateRejection extends org.springframework.web.server.ResponseStatusException {
         private final org.springframework.http.HttpHeaders headers = new org.springframework.http.HttpHeaders();
-        RateRejection(long retryMs) {
+        private final String scope;
+        private final long retryMs;
+        RateRejection(String scope, long retryMs) {
             super(org.springframework.http.HttpStatus.TOO_MANY_REQUESTS,"chat_rate_limited");
+            this.scope = scope;
+            this.retryMs = retryMs;
+            headers.set("X-RateLimit-Scope", scope);
             headers.set("Retry-After",Long.toString(Math.max(1,(retryMs+999)/1000)));
         }
         @Override public org.springframework.http.HttpHeaders getHeaders() {return headers;}
@@ -215,7 +336,7 @@ public final class ChatGenerationAdmissionFilter extends OncePerRequestFilter {
     @Scheduled(fixedDelay = 60_000) public void purgeExpired() {
         if (demoAdmission()) return;
         try { jdbc.update("DELETE FROM awx_chat_requests WHERE expires_at<=? LIMIT 1000", System.currentTimeMillis()); }
-        catch (RuntimeException unavailable) { /* Admission itself fails closed; preserve unknown claims. */ }
+        catch (RuntimeException unavailable) { /* Admission itself fails closed; preserve unknown claims. */ System.getLogger(ChatGenerationAdmissionFilter.class.getName()).log(System.Logger.Level.DEBUG,"admission purge failed; claims preserved",unavailable);}
     }
     private final class Claim implements AsyncListener {
         private final String key, token;
@@ -227,7 +348,11 @@ public final class ChatGenerationAdmissionFilter extends OncePerRequestFilter {
                     : result instanceof com.example.lms.dto.ChatResponseDto;
             if (!valid || !finished.compareAndSet(false,true)) return;
             try {
-                byte[] encoded=json.writeValueAsBytes(result);
+                // Google grounded output is for this live request only. Preserve the main replay contract.
+                com.fasterxml.jackson.databind.JsonNode persisted=json.valueToTree(result);
+                if(persisted instanceof com.fasterxml.jackson.databind.node.ObjectNode object)
+                    object.remove("googleSearchRescue");
+                byte[] encoded=json.writeValueAsBytes(persisted);
                 if(encoded.length>2*1024*1024)throw new IllegalStateException("result_limit");
                 String body=new String(encoded,StandardCharsets.UTF_8);long now=System.currentTimeMillis();
                 transactions.executeWithoutResult(status->{
@@ -236,6 +361,18 @@ public final class ChatGenerationAdmissionFilter extends OncePerRequestFilter {
                 });
             } catch(Exception unavailable) { markUnknown(); }
         }
+        boolean retireBeforeDispatch() {
+            if (!finished.compareAndSet(false, true)) return false;
+            long now = System.currentTimeMillis();
+            try {
+                return jdbc.update("UPDATE awx_chat_requests SET state='REJECTED_BEFORE_DISPATCH',completed_at=?,expires_at=? "
+                                + "WHERE key_hash=? AND claim_token=? AND state='IN_PROGRESS'",
+                        now, now + RETENTION_MS, key, token) == 1;
+            } catch (RuntimeException unavailable) {
+                markUnknown();
+                return false;
+            }
+        }
         void finish(boolean completed) {
             if (!finished.compareAndSet(false, true)) return;
             // HTTP/SSE termination alone does not certify an exact semantic result.
@@ -243,13 +380,22 @@ public final class ChatGenerationAdmissionFilter extends OncePerRequestFilter {
         }
         private void markUnknown() {
             try { jdbc.update("UPDATE awx_chat_requests SET state='OUTCOME_UNKNOWN',completed_at=NULL,expires_at=NULL WHERE key_hash=? AND claim_token=? AND state='IN_PROGRESS'",key,token); }
-            catch (RuntimeException unavailable) { /* Keep the non-expiring fence; never retry inference. */ }
+            catch (RuntimeException unavailable) { /* Keep the non-expiring fence; never retry inference. */ System.getLogger(ChatGenerationAdmissionFilter.class.getName()).log(System.Logger.Level.DEBUG,"admission outcome fence update failed; non-expiring fence kept",unavailable);}
         }
         public void onComplete(AsyncEvent event) { finish(((HttpServletResponse) event.getAsyncContext().getResponse()).getStatus() < 500); }
         public void onTimeout(AsyncEvent event) { finish(false); }
         public void onError(AsyncEvent event) { finish(false); }
         public void onStartAsync(AsyncEvent event) { event.getAsyncContext().addListener(this); }
     }
+    // Called before a rejected stream can subscribe or dispatch a generation worker.
+    static boolean retireBeforeDispatch(HttpServletRequest request) {
+        if (request == null) return false;
+        request.setAttribute("chat.admission.neverDispatched", Boolean.TRUE);
+        Object retirement = request.getAttribute(RETIREMENT_ATTRIBUTE);
+        return retirement instanceof java.util.function.BooleanSupplier claim
+                ? claim.getAsBoolean() : request.getAttribute("chat.admission.demoPermit") instanceof DemoPermit;
+    }
+
     @SuppressWarnings("unchecked")
     public static java.util.function.Consumer<Object> completion(HttpServletRequest request) {
         Object receipt=request==null?null:request.getAttribute(COMPLETION_ATTRIBUTE);
@@ -258,6 +404,10 @@ public final class ChatGenerationAdmissionFilter extends OncePerRequestFilter {
     private static String path(HttpServletRequest request) {
         String servlet = request.getServletPath();
         return servlet == null || servlet.isEmpty() ? request.getRequestURI().substring(request.getContextPath().length()) : servlet;
+    }
+    private static void rejectRate(HttpServletResponse response, String scope, long retryMs) throws IOException {
+        response.setHeader("X-RateLimit-Scope", scope);
+        reject(response, 429, "chat_rate_limited", retryMs);
     }
     private static void reject(HttpServletResponse response, int status, String reason, long retryMs) throws IOException {
         response.setStatus(status); response.setContentType("application/json");

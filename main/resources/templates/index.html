@@ -147,10 +147,15 @@
     <div class="brand">RAG Dev Ops</div>
     <nav class="nav" aria-label="Primary navigation">
       <a class="active" th:href="@{/}" href="/">Ops Gateway</a>
+      <!-- vibe/proto-open: 디버그 1순위는 /chat + Read-RAG-Debug.bat(var/rag-launcher/LATEST.json). 아래 /admin/** 링크는 proto-open에서 토큰 없이 열리는 선택 표면 -->
       <a th:href="@{/admin/dashboard}" href="/admin/dashboard">Development Ops Center</a>
       <a th:href="@{/admin/learning-data}" href="/admin/learning-data">Development Data Review</a>
       <a th:href="@{/chat-ui}" href="/chat-ui">Chat UI</a>
       <a href="/api/diagnostics/rag/learning-ops/metrics/prometheus">Prometheus Metrics</a>
+      <form method="post" action="/logout">
+        <!-- CSRF_INPUT -->
+        <button type="submit">Sign out</button>
+      </form>
     </nav>
   </aside>
 
@@ -223,6 +228,10 @@
           <span id="diagnosticBadge" class="badge">loading</span>
         </div>
         <div class="links">
+          <a class="link-card" th:href="@{/chat}" href="/chat">
+            <strong>Chat (vibe primary)</strong>
+            <span>First stop for questions and debug handoff; pair with Read-RAG-Debug.bat / var/rag-launcher/LATEST.json.</span>
+          </a>
           <a class="link-card" th:href="@{/admin/dashboard}" href="/admin/dashboard">
             <strong>Development Ops Center</strong>
             <span>Samples, failures, model cards, 9-Matrix, quarantine.</span>

@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Focused tests for scripts/risk_tier_oracle.py and Workstream 3 integrations."""
+import json
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+import agent_work_guard as awg
+import codex_question_classifier as cqc
+import coop_verify as cv
+import devin_pre_edit_guard as dpeg
+import risk_tier_oracle as rto
+import vibe_preflight as vp
+
+
+class RiskTierOracleTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        (self.root / "data" / "agent-handoff" / "reports").mkdir(parents=True)
+        (self.root / "data" / "agent-handoff" / "reports" / "notes.md").write_text("# ok\n", encoding="utf-8")
+        (self.root / "scripts").mkdir(parents=True)
+        (self.root / "scripts" / "foo.py").write_text("print(1)\n", encoding="utf-8")
+        (self.root / "scripts" / "bar.py").write_text("print(2)\n", encoding="utf-8")
+        (self.root / "main" / "java" / "com" / "example").mkdir(parents=True)
+        (self.root / "main" / "java" / "com" / "example" / "App.java").write_text("class App {}\n", encoding="utf-8")
+
+    def test_classify_path_tiers(self):
+        self.assertEqual(rto.classify_path_risk(self.root, "data/agent-handoff/reports/notes.md")["tier"], rto.LOW)
+        self.assertEqual(rto.classify_path_risk(self.root, "scripts/foo.py")["tier"], rto.MEDIUM)
+        self.assertEqual(rto.classify_path_risk(self.root, "main/java/com/example/App.java")["tier"], rto.HIGH)
+        self.assertEqual(rto.classify_path_risk(self.root, ".env.local")["tier"], rto.HIGH)
+        self.assertEqual(rto.classify_path_risk(self.root, "AGENTS.md")["tier"], rto.HIGH)
+        outside = rto.classify_path_risk(self.root, "C:/Windows/System32/drivers/etc/hosts")
+        self.assertEqual(outside["tier"], rto.HIGH)
+        self.assertEqual(outside["reason"], "outside-root")
+
+    def test_secret_edit_blocked_even_on_direct_write(self):
+        err = dpeg.evaluate_targets(self.root, [("create", "write", ".env")])
+        self.assertIsNotNone(err)
+        self.assertIn("protected-secret-path", err)
+
+    def test_heartbeat_extended_lease_unifies_preflight_and_pre_edit(self):
+        import hashlib
+        now = datetime.now(timezone.utc)
+        past = (now - timedelta(hours=1)).isoformat()
+        future = (now + timedelta(minutes=30)).isoformat()
+        lease_id = "11" * 16
+        lock_dir = self.root / "__patch_drop__" / "source-edit-locks" / "foreign.lock"
+        lock_dir.mkdir(parents=True)
+        lease_bytes = json.dumps({
+            "schemaVersion": "awx.source_edit_session.lease.v1",
+            "topic": "foreign",
+            "leaseId": lease_id,
+            "targetPaths": ["scripts/foo.py"],
+            "expiresAtUtc": past,
+        }).encode("utf-8")
+        (lock_dir / "lease.json").write_bytes(lease_bytes)
+        hb_dir = self.root / "__patch_drop__" / "source-edit-heartbeats"
+        hb_dir.mkdir(parents=True)
+        (hb_dir / f"{lease_id}.json").write_text(
+            json.dumps({
+                "leaseId": lease_id,
+                "leaseFingerprint": hashlib.sha256(lease_bytes).hexdigest(),
+                "renewedAtUtc": now.isoformat(),
+                "expiresAtUtc": future,
+            }),
+            encoding="utf-8",
+        )
+        leases = vp.check_leases(self.root)
+        self.assertEqual(leases["active"], 1)
+        self.assertEqual(leases["expired"], 0)
+        conflict = dpeg.evaluate_targets(self.root, [("modify", "edit", "scripts/foo.py")])
+        self.assertIsNotNone(conflict)
+        self.assertIn("source-target-overlap", conflict)
+
+    def test_disjoint_medium_writers_allow_parallel_coop_verify(self):
+        store = self.root / "coop-store"
+        cfg = dict(cv.DEFAULTS)
+        cfg["source_quiet_seconds"] = 900
+        state = cv.empty_state()
+        now = datetime.now(timezone.utc)
+        state["writers"]["w1"] = {
+            "editBatchId": "w1",
+            "agent": "devin",
+            "state": "EDITING",
+            "begunAtUtc": now.isoformat(),
+            "heartbeatAtUtc": now.isoformat(),
+            "changedPaths": ["scripts/foo.py"],
+        }
+        state["lastSourceChangeAtUtc"] = now.isoformat()
+        state["lastSourcePaths"] = ["scripts/foo.py"]
+        state["tickets"]["t-medium"] = {
+            "ticketId": "t-medium",
+            "state": "WAITING_FOR_RUNNER",
+            "scope": ["scripts/bar.py"],
+            "requestedAtUtc": now.isoformat(),
+        }
+        state["tickets"]["t-high"] = {
+            "ticketId": "t-high",
+            "state": "WAITING_FOR_RUNNER",
+            "scope": ["main/java/com/example/App.java"],
+            "requestedAtUtc": now.isoformat(),
+        }
+        state["runners"]["r1"] = {
+            "runnerId": "r1",
+            "pid": __import__("os").getpid(),
+            "heartbeatAtUtc": now.isoformat(),
+        }
+        cv.refresh_ticket_states(state, now, cfg)
+        self.assertEqual(state["tickets"]["t-medium"]["deferReason"], "eligible-queued")
+        self.assertEqual(state["tickets"]["t-medium"]["riskTier"], "MEDIUM")
+        self.assertEqual(state["tickets"]["t-high"]["state"], "DEFERRED")
+        self.assertEqual(state["tickets"]["t-high"]["deferReason"], "writers-active")
+        self.assertEqual(state["tickets"]["t-high"]["riskTier"], "HIGH")
+        self.assertEqual(store.exists(), False)
+
+    def test_work_guard_low_fast_path_and_high_invariant(self):
+        ledger = str(self.root / "ledger.json")
+        for i in range(3):
+            awg.record(self.root, "data/agent-handoff/reports/notes.md", "fail", "parser", ledger,
+                       agent="codex", actor="root", call_id=f"c{i}")
+        low_v = awg.verdict_for_cmd(
+            self.root, "Get-Content data/agent-handoff/reports/notes.md",
+            ledger, agent="codex", actor="root"
+        )
+        self.assertEqual(low_v["decision"], "allow")
+        self.assertEqual(low_v["riskTier"], "LOW")
+        self.assertTrue(low_v["fastPath"])
+
+        for i in range(3):
+            awg.record(self.root, "main/java/com/example/App.java", "fail", "parser", ledger,
+                       agent="codex", actor="root", call_id=f"h{i}")
+        high_v = awg.verdict_for_cmd(
+            self.root, "Get-Content main/java/com/example/App.java",
+            ledger, agent="codex", actor="root"
+        )
+        self.assertEqual(high_v["decision"], "block")
+        self.assertEqual(high_v["riskTier"], "HIGH")
+
+    def test_vibe_preflight_low_skips_live_probe(self):
+        rep = vp.collect(
+            self.root, self.root / "home",
+            live_url="http://127.0.0.1:18180/chat",
+            risk_tier="LOW",
+        )
+        self.assertEqual(rep["riskTier"], "LOW")
+        self.assertIn("live18180", rep["skippedChecks"])
+        self.assertEqual(rep["checks"]["live18180"]["status"], "skip")
+
+    def test_classifier_annotates_risk_tier(self):
+        low_base = cqc.classify("문서의 라인 번호가 실제 트리와 다른데 어느 쪽을 따를까요?")
+        self.assertEqual(set(low_base.keys()), {"verdict", "rule", "default_answer", "log_line"})
+        low = cqc.classify_with_risk("문서의 라인 번호가 실제 트리와 다른데 어느 쪽을 따를까요?")
+        med = cqc.classify_with_risk("routing.enabled 기본값 true로 바꿀까요?")
+        high = cqc.classify_with_risk("git push 할까요?")
+        self.assertEqual(low["riskTier"], "LOW")
+        self.assertEqual(med["riskTier"], "MEDIUM")
+        self.assertEqual(high["riskTier"], "HIGH")
+
+
+if __name__ == "__main__":
+    unittest.main()

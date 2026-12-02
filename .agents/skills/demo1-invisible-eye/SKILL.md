@@ -1,6 +1,6 @@
 ---
 name: demo1-invisible-eye
-description: Use when demo-1 Desktop coding or debugging involves hidden conditions
+description: "Use when demo-1 Desktop coding or debugging involves hidden conditions · 숨은 조건"
 ---
 
 # Demo1 Invisible Eye — Desktop 자동 조사

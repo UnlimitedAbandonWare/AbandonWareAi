@@ -1,9 +1,7 @@
 ---
 name: demo1-meta-display-db-export
-description: >-
-  Use when Grok/Devin/Codex/Cline need shared read-only Meta Display conversation
-  DB context under var/meta-display-db without opening the live H2 file while the
-  JVM holds it
+description: "Use for shared read-only Meta Display DB context (never live-JDBC H2) · DB 익스포트"
+# Use for shared read-only Meta Display DB context (never live-JDBC H2).
 ---
 
 # demo1-meta-display-db-export
@@ -25,7 +23,7 @@ Shared agent context for Display state is a **read-only** surface, not live
 mutators.
 
 ## Do
-1. Project root: `C:\AbandonWare\demo-1\demo-1\src`
+1. Project root: `<repo>`
 2. Status / offline snapshot:
 ```powershell
 python -B scripts/meta_display_db_export.py status
@@ -52,7 +50,20 @@ python -B scripts/meta_display_db_export.py live export   # pull tables over HTT
    Auth: existing admin guard on `/api/internal/**` — header `X-Admin-Token`
    (or `X-Owner-Token`); the script auto-reads `var/dev-admin-token.txt` or
    env `META_DB_ADMIN_TOKEN`/`DOMAIN_ALLOWLIST_ADMIN_TOKEN`, or pass `--token`.
-   `403` = auth-blocked (fix token), not a DB outage.
+   `403` = auth-blocked (local endpoint token missing — fix token), not a DB
+   outage. That is the **local server** verdict; provider-API 401/403 classify
+   per `docs/API_ROUTING_SPEC.md` §External API failure classification.
+   **Proto-open note** (AGENTS.md `DEMO1-PROTOTYPE-AUTH-LIGHT`, vibe default
+   `demo.auth.proto-open=true` in `local,meta-display`): `/api/internal/**` answers
+   `200` with **no token at all**, so a missing `X-Admin-Token` is not a blocker and
+   a `403` is not a vibe defect — fall back to the offline `snapshot` / `export`
+   lane. Never add a second admin/token gate, an extra role check, or a fail-closed
+   matcher here to "make the endpoint work"; harden only when the user asks.
+   proto-open (`demo.auth.proto-open=true`, vibe default): the guard grants
+   access without a token, so `200` with no header is the intended result —
+   a missing token is not a blocker to "fix", and do not harden the guard to
+   force `403`; on the harden path (`proto-open=false`) `403` remains the
+   auth-blocked signal above.
 5. Cross-agent handoff: point teammates at `export/<runId>/` (manifest hashes)
    or the live endpoint — never at the live `lmsdb.mv.db`.
 

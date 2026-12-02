@@ -1,0 +1,1766 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""memsync - Grok, Devin, and Codex shared progress (stdlib only).
+
+SSOT  : data/agent-handoff/shared-memory/journal.jsonl  (append-only, 1 entry per line)
+View  : data/agent-handoff/SHARED_MEMORY.md            (regenerated: summary + recent journal)
+Digest: MEMORY_FOR_GROK.md / MEMORY_FOR_DOT.md / MEMORY_FOR_DEVIN.md (<=150 lines)
+
+Commands
+  tick   [--agent AGENT|auto] [--session TAG] [--print]   merge sources and record read receipts
+  note   --agent AGENT --kind KIND --text "..." [--session TAG]
+  ack    --agent AGENT --id ID[,ID] [--session TAG] --verdict agree|disagree|question
+  print  --agent AGENT [--session TAG]    show peer progress and unread entries
+  progress --agent AGENT --session TAG --task TAG --event TAG --if-version N --text "..."
+  status                           heartbeat + counts (json)
+AGENT is grok, devin, dot, or codex (an alias for dot).
+Sources merged each tick (byte-offset tail, dedupe by hash):
+  DOT_OUTBOX.md (dot), GROK_INBOX_FOR_DOT.md (grok), FOR_GROK.md (devin/ops),
+  ~/Downloads/GROK_DOT_CHANNEL.md (only grok/dot/codex lines, devin noise skipped)
+Grok session change: --session TAG change | 'sess=TAG' in a GrokBot channel line |
+  Grok Bot desktop restart (~/.grokbot/local-exec-daemon.json pid/startedAt, no secrets) |
+  Grok local-exec activity resume after idle gap (%TEMP%/ps-script-*.ps1 mtime, weak).
+Env overrides: MEMSYNC_REPO, MEMSYNC_CHANNEL, MEMSYNC_HOME, MEMSYNC_TEMP, MEMSYNC_NO_CHANNEL=1
+"""
+import argparse, datetime as dt, errno, glob, hashlib, json, os, random, re, subprocess, sys, tempfile, time
+
+VERSION = "1.1.1"
+KST = dt.timezone(dt.timedelta(hours=9))
+HERE = os.path.dirname(os.path.abspath(__file__))
+PRODUCTION_REPO = r"C:\AbandonWare\demo-1\demo-1\src"
+AGENTS = ("grok", "dot", "devin")
+
+
+def _default_repo():
+    env = os.environ.get("MEMSYNC_REPO")
+    if env:
+        return env
+    # scripts/memsync.py inside repo -> repo root
+    cand = os.path.dirname(HERE)
+    if os.path.isdir(os.path.join(cand, "data", "agent-handoff")):
+        return cand
+    return PRODUCTION_REPO
+
+
+class P:
+    def __init__(self):
+        self.repo = _default_repo()
+        self.home = os.environ.get("MEMSYNC_HOME") or os.path.expanduser("~")
+        self.h = os.path.join(self.repo, "data", "agent-handoff")
+        self.dir = os.path.join(self.h, "shared-memory")
+        self.journal = os.path.join(self.dir, "journal.jsonl")
+        self.promotions = os.path.join(self.dir, "promotions.json")
+        self.state = os.path.join(self.dir, "state.json")
+        self.heartbeat = os.path.join(self.dir, "heartbeat.json")
+        self.log = os.path.join(self.dir, "memsync.log")
+        self.lock = os.path.join(self.dir, "memsync.lock")
+        self.shared = os.path.join(self.h, "SHARED_MEMORY.md")
+        self.dig = {"grok": os.path.join(self.h, "MEMORY_FOR_GROK.md"),
+                    "dot": os.path.join(self.h, "MEMORY_FOR_DOT.md"),
+                    "devin": os.path.join(self.h, "MEMORY_FOR_DEVIN.md")}
+        self.flag = os.path.join(self.h, "GROK_SESSION_CHANGED.flag")
+        self.outbox = os.path.join(self.h, "DOT_OUTBOX.md")
+        self.inbox = os.path.join(self.h, "GROK_INBOX_FOR_DOT.md")
+        self.for_grok = os.path.join(self.h, "FOR_GROK.md")
+        self.pack = os.path.join(self.h, "DOT_MEMORY_PACK.md")
+        self.api_fail_feed = os.path.join(self.h, "API_FAIL_FOR_DOT.jsonl")
+        self.channel = os.environ.get("MEMSYNC_CHANNEL") or os.path.join(self.home, "Downloads", "GROK_DOT_CHANNEL.md")
+        self.chan_py = os.path.join(self.home, "grokbot-tools", "channel", "chan.py")
+        self.daemon = os.path.join(self.home, ".grokbot", "local-exec-daemon.json")
+        self.temp = os.environ.get("MEMSYNC_TEMP") or os.environ.get("TEMP") or "/tmp"
+
+
+def now():
+    return dt.datetime.now(KST)
+
+
+def ts(d=None):
+    return (d or now()).strftime("%Y-%m-%d %H:%M KST")
+
+
+def rd(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def _fsync_dir(d):
+    if os.name == "nt":
+        return
+    try:
+        fd = os.open(d, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _stale_tmp_sweep(d, basename, older=None):
+    """Drop '<basename>.*.tmp' orphans left by crashed writers. Age-gated so a live
+    writer's fresh tmp is never touched; entirely best-effort."""
+    older = float(older if older is not None else os.environ.get("MEMSYNC_TMP_AGE", "600"))
+    cutoff = time.time() - older
+    try:
+        for f in glob.glob(os.path.join(d, basename + ".*.tmp")):
+            try:
+                if os.path.getmtime(f) < cutoff:
+                    os.unlink(f)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def wr_atomic(path, text):
+    d = os.path.dirname(path)
+    os.makedirs(d, exist_ok=True)
+    _stale_tmp_sweep(d, os.path.basename(path))
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".tmp", dir=d)
+    try:
+        try:
+            f = os.fdopen(fd, "wb")
+        except Exception:
+            os.close(fd)  # fdopen failed -> fd still ours; do not leak it
+            raise
+        with f:
+            f.write(text.encode("utf-8"))
+            f.flush()
+            os.fsync(f.fileno())
+        # Windows sharing violations (editor/AV/indexer) are transient; bounded retry with jitter
+        deadline = time.monotonic() + float(os.environ.get("MEMSYNC_WR_WAIT", "10"))
+        delay = 0.05
+        while True:
+            try:
+                os.replace(tmp, path)
+                _fsync_dir(d)
+                return
+            except OSError as ex:
+                remaining = deadline - time.monotonic()
+                if not _contended(ex) or remaining <= 0:
+                    raise
+                time.sleep(min(remaining, delay + random.uniform(0, delay)))
+                delay = min(delay * 1.6, 0.5)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def jload(path, default):
+    try:
+        with open(path, "rb") as f:
+            return json.loads(f.read().decode("utf-8"))
+    except Exception:
+        return default
+
+
+def log(p, msg):
+    try:
+        os.makedirs(p.dir, exist_ok=True)
+        try:
+            if os.path.exists(p.log) and os.path.getsize(p.log) > 512 * 1024:
+                os.replace(p.log, p.log + ".1")
+        except OSError:
+            pass  # rotation lost a race; still append below rather than drop the line
+        line = ("[%s] %s\n" % (ts(), msg)).encode("utf-8")
+        for i in range(6):  # transient share-violation retry so a contended line is not dropped
+            try:
+                with open(p.log, "ab") as f:
+                    f.write(line)
+                return
+            except OSError:
+                if i == 5:
+                    raise
+                time.sleep(0.05 * (i + 1) + random.uniform(0, 0.05))
+    except OSError:
+        pass
+
+
+def _pid_alive(pid):
+    """Best-effort holder liveness for diagnostics only; None when undecidable."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    if os.name == "nt":
+        try:
+            import ctypes
+            h = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if h:
+                ctypes.windll.kernel32.CloseHandle(h)
+                return True
+            return ctypes.GetLastError() == 5  # ERROR_ACCESS_DENIED: alive but protected
+        except Exception:
+            return None
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _lock_meta(path):
+    """Holder metadata at bytes 1..N of the lock file (byte 0 is the locked region)."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(1)
+            return json.loads(f.read(4096).decode("utf-8", "replace"))
+    except Exception:
+        return None
+
+
+def _contended(ex: OSError, locking: bool = False) -> bool:
+    """Retry sharing failures. Windows byte-lock acquisition can report bare EACCES."""
+    winerror = getattr(ex, "winerror", None)
+    if winerror is not None:
+        return winerror in (32, 33, 170)
+    return ex.errno in (errno.EAGAIN, errno.EBUSY, errno.EDEADLK) or (
+        locking and os.name == "nt" and ex.errno == errno.EACCES
+    )
+
+
+class LockBusy(SystemExit):
+    """The OS lock is still contended after its bounded wait."""
+
+
+class Lock:
+    """OS-held lock (msvcrt on Windows, flock elsewhere): released when the handle/process dies.
+    Byte 0 is the locked region; bytes 1+ carry JSON holder metadata so a timed-out
+    waiter can report which pid/command held the lock and whether it still lives."""
+
+    def __init__(self, path, wait=None):
+        self.path = path
+        self.wait = float(wait if wait is not None else os.environ.get("MEMSYNC_LOCK_WAIT", "30"))
+        self.f = None
+        self.waited = 0.0
+
+    def _close(self):
+        try:
+            if self.f is not None:
+                self.f.close()
+        except Exception:
+            pass
+        self.f = None
+
+    def __enter__(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        t0 = time.monotonic()
+        end = t0 + self.wait
+        delay = 0.05
+        err = None
+        while True:
+            locking = False
+            try:
+                if self.f is None:
+                    self.f = open(self.path, "a+b")  # open itself can hit transient share violations
+                locking = True
+                if os.name == "nt":
+                    import msvcrt
+                    self.f.seek(0)
+                    msvcrt.locking(self.f.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(self.f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.waited = time.monotonic() - t0
+                self._write_meta()
+                return self
+            except OSError as ex:
+                err = ex
+                if not _contended(ex, locking):
+                    self._close()
+                    raise
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    self._close()
+                    raise LockBusy("memsync: lock busy %s (waited %.0fs, pid %d; holder %s; last %r)" % (
+                        self.path, self.wait, os.getpid(), self._holder_desc(), err))
+                time.sleep(min(remaining, delay + random.uniform(0, delay)))
+                delay = min(delay * 1.6, 0.5)
+
+    def _write_meta(self):
+        try:
+            command = sys.argv[1] if len(sys.argv) > 1 else None
+            meta = {"pid": os.getpid(), "ts": ts(), "cmd": command if command in {
+                "tick", "note", "ack", "print", "progress", "status", "promote", "supersede", "promotions"
+            } else "-"}
+            with open(self.path, "r+b") as mf:
+                mf.seek(1)
+                mf.write(json.dumps(meta, ensure_ascii=False).encode("utf-8"))
+                mf.truncate()
+                mf.flush()
+                os.fsync(mf.fileno())
+        except OSError:
+            pass  # metadata is diagnostic-only; never block the lock on it
+
+    def _holder_desc(self):
+        m = _lock_meta(self.path)
+        if not m:
+            return "unknown (no readable meta)"
+        st = {True: "alive", False: "dead/stale", None: "?"}[_pid_alive(m.get("pid"))]
+        return "meta pid=%s %s since %s cmd=%s" % (m.get("pid"), st, m.get("ts"), m.get("cmd") or "-")
+
+    def __exit__(self, *a):
+        if self.f is not None:
+            try:
+                with open(self.path, "r+b") as mf:  # drop holder meta while still owning byte 0
+                    mf.truncate(1)
+            except OSError:
+                pass
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    self.f.seek(0)
+                    msvcrt.locking(self.f.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(self.f.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+        self._close()
+
+
+def out(text):
+    sys.stdout.buffer.write((text + "\n").encode("utf-8"))
+    sys.stdout.buffer.flush()
+
+
+def norm(s):
+    return re.sub(r"\s+", " ", s or "").strip()
+
+
+def eid(agent, kind, text, session=None, *, experience=None):
+    fields = (agent, kind.upper(), norm(text))
+    if experience:
+        tags = {key: sorted(value.casefold() for value in values)
+                for key, values in experience.items()}
+        payload = json.dumps((session, *fields, tags), sort_keys=True)
+    else:
+        payload = json.dumps((session, *fields)) if session else "|".join(fields)
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16 if session else 8]
+
+
+SECRET_RE = re.compile(r"(?i)(authorization\s*[:=]\s*\S+(?:\s+\S+)?|bearer\s+[A-Za-z0-9._\-]{8,}|\b(?:sk|pk|rk|xai|ghp|gho|github_pat|AKIA)[-_][A-Za-z0-9_\-]{12,}|\b[\w\-]*(?:api[_-]?key|secret|token|password|passwd)\b\s*[:=]\s*\S+|-----BEGIN [A-Z ]*PRIVATE KEY-----)")
+JSON_KEY = re.compile(r'("(?:[^"\\]|\\.)*")\s*:\s*')
+SECRET_KEY = re.compile(r"(?:apikeys?|secrets?|tokens?|passwords?|passwds?|authorizations?|cookies?|privatekeys?|credentials?)$")
+TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+COMMIT_SHA = re.compile(r"[0-9a-fA-F]{7,64}")
+EXPERIENCE_SECRET = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"
+    r"|\b(?:set-cookie|cookie)[ \t]*[:=][^\r\n]*"
+    r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
+    re.IGNORECASE,
+)
+QUOTED_SECRET_ASSIGNMENT = re.compile(
+    r"\b[\w-]*(?:api[_-]?key|secret|token|password|passwd|credential|private[_-]?key|authorization)s?"
+    r"""\b[ \t]*[:=][ \t]*(?:"(?:\\[\s\S]|[^"\\])*(?:"|\Z)|'(?:\\[\s\S]|[^'\\])*(?:'|\Z))""",
+    re.IGNORECASE,
+)
+EXPERIENCE_TEXT_LIMIT = 200
+EXPERIENCE_DUPLICATION_LINE = re.compile(
+    r"(?im)(?:^\s*|(?:Pattern|Pitfall|Failed-Approach|Follow-Up)\s*:\s*|(?<=[\s(\[{\"'`,;]))"
+    r"(?:diff --git |@@ |--- [ab]/|\+\+\+ [ab]/|index [0-9a-f]{7,}\.\."
+    r"|(?:Changed-Files|Files|Modified-Files)\s*:)"
+)
+
+
+def redact(s: str) -> str:
+    """Remove credential assignments and entire sensitive JSON values at any depth."""
+    s = s or ""
+    parts, end = [], 0
+    decoder = json.JSONDecoder()
+    for match in JSON_KEY.finditer(s):
+        if match.start() < end:
+            continue
+        try:
+            key = json.loads(match[1])
+        except ValueError:
+            continue
+        if not SECRET_KEY.search(re.sub(r"[\s_.-]+", "", key).casefold()):
+            continue
+        try:
+            _, value_end = decoder.raw_decode(s, match.end())
+        except (ValueError, RecursionError):
+            # A sensitive key with a malformed value has no safe closing boundary.
+            value_end = len(s)
+        parts.extend((s[end:match.end()], '"[REDACTED]"'))
+        end = value_end
+    parts.append(s[end:])
+    return SECRET_RE.sub("[REDACTED]", "".join(parts))
+
+
+def _safe_tag(value: str) -> str:
+    if not TAG.fullmatch(value) or redact(value) != value:
+        raise argparse.ArgumentTypeError("use a non-secret label of 1–64 letters, digits, dots, dashes or underscores")
+    return value
+
+
+def clip(s, n=300):
+    s = norm(s)
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def _safe_commit(value: str) -> str:
+    if not COMMIT_SHA.fullmatch(value):
+        raise argparse.ArgumentTypeError("use a commit SHA of 7–64 hex digits")
+    return value.lower()
+
+
+def _experience_text(value: str) -> str:
+    value = "\n".join(value.splitlines())
+    block = EXPERIENCE_DUPLICATION_LINE.search(value)
+    if block:
+        value = value[:block.start()]
+    value = EXPERIENCE_SECRET.sub("[REDACTED]", value)
+    return redact(QUOTED_SECRET_ASSIGNMENT.sub("[REDACTED]", value))
+
+
+def _experience_fields(commits=None, patterns=None, pitfalls=None):
+    experience = {}
+    for field, values in (("commits", commits), ("patterns", patterns), ("pitfalls", pitfalls)):
+        if not isinstance(values, list):
+            continue
+        unique = {}
+        for value in values:
+            if not isinstance(value, str):
+                continue
+            if field == "commits":
+                if not COMMIT_SHA.fullmatch(value):
+                    continue
+                clean = value.lower()
+            else:
+                clean = clip(_experience_text(value), EXPERIENCE_TEXT_LIMIT)
+            if clean:
+                unique.setdefault(clean.casefold(), clean)
+        if unique:
+            experience[field] = list(unique.values())
+    return experience
+
+
+ANY_TS = re.compile(r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(?::\d{2}(?:\.\d+)?)?\s*(Z|[+-]\d{2}:?\d{2}|KST)?")
+
+
+def parse_ts(s):
+    """First timestamp in s -> 'YYYY-MM-DD HH:MM KST' (Z/+00:00 converted), else None."""
+    m = ANY_TS.search(s or "")
+    if not m:
+        return None
+    try:
+        d = dt.datetime.strptime(m.group(1) + " " + m.group(2), "%Y-%m-%d %H:%M")
+    except ValueError:
+        return None
+    z = m.group(3)
+    if z and z != "KST":
+        if z == "Z":
+            off = dt.timedelta(0)
+        else:
+            z = z.replace(":", "")
+            off = dt.timedelta(hours=int(z[1:3]), minutes=int(z[3:5])) * (1 if z[0] == "+" else -1)
+        try:
+            d = d.replace(tzinfo=dt.timezone(off)).astimezone(KST)
+        except (ValueError, OverflowError):
+            return None
+    return d.strftime("%Y-%m-%d %H:%M KST")
+
+
+# ---------------------------------------------------------------- journal
+class Journal:
+    def __init__(self, p):
+        self.p = p
+        self.entries = []
+        self.ids = set()
+        self.session_ids = set()
+        self.corrupt = False
+        try:
+            with open(p.journal, "rb") as f:
+                lines = f.read().split(b"\n")
+        except FileNotFoundError:
+            lines = []
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                e = json.loads(line)
+                if not isinstance(e, dict) or not all(isinstance(e.get(k), str)
+                    for k in ("id", "agent", "kind", "ts", "text")):
+                    raise ValueError("invalid entry shape")
+            except (ValueError, RecursionError):
+                self.corrupt = True
+                continue
+            self.entries.append(e)
+            self.ids.add(e["id"])
+            if isinstance(e.get("session"), str):
+                self.session_ids.add((e["session"], e["id"]))
+        self.new = []
+
+    def add(self, agent, kind, text, src, ref=None, session=None, force_id=None, at=None, *, experience=None):
+        text = norm(_experience_text(text) if (experience is not None or src == "note") else redact(text))
+        if not text:
+            return None
+        session = clip(redact(session), 64) if session else None
+        i = force_id or eid(agent, kind, text, session, experience=experience)
+        if session and not force_id and not experience and (session, eid(agent, kind, text)) in self.session_ids:
+            return None  # A pre-upgrade record already represents this session's retry.
+        if i in self.ids:
+            return None
+        e = {"id": i, "ts": at or ts(), "agent": agent, "kind": kind.upper(), "text": clip(text), "src": src}
+        if experience:
+            e.update(experience)
+        if ref:
+            e["ref"] = ref
+        if session:
+            e["session"] = session
+            self.session_ids.add((session, i))
+        self.entries.append(e)
+        self.ids.add(i)
+        self.new.append(e)
+        return e
+
+    def flush(self):
+        if not self.new:
+            return
+        os.makedirs(self.p.dir, exist_ok=True)
+        with open(self.p.journal, "a+b", buffering=0) as f:
+            f.seek(0, os.SEEK_END)
+            buf = b""
+            start = f.tell()
+            if start:
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    buf += b"\n"  # isolate a torn final record
+            for e in self.new:
+                buf += (json.dumps(e, ensure_ascii=False) + "\n").encode("utf-8")
+            try:
+                if f.write(buf) != len(buf):
+                    raise OSError(errno.EIO, "short journal append")
+                os.fsync(f.fileno())
+            except OSError:
+                try:
+                    os.ftruncate(f.fileno(), start)
+                    os.fsync(f.fileno())
+                except OSError as rollback:
+                    raise CommitUncertain from rollback
+                raise
+        self.new = []
+
+    def confirm_durable(self) -> None:
+        """Re-establish durability for a visible record left by an uncertain append."""
+        try:
+            with open(self.p.journal, "r+b") as f:
+                os.fsync(f.fileno())
+        except OSError as ex:
+            raise CommitUncertain from ex
+
+
+class CommitUncertain(Exception):
+    """An append failed and the original journal length could not be made durable."""
+
+
+# ---------------------------------------------------------------- sources
+BACKFILL = 48 * 1024
+
+
+def tail_new(path, st, key):
+    """Return new complete text since last offset; first run backfills last BACKFILL bytes.
+    A source smaller than its stored offset was truncated/rotated: re-baseline at byte 0
+    and reread it whole (entry-hash dedupe makes already-journaled lines harmless), so no
+    line is skipped. A UTF-8 BOM at byte 0 is stripped from the decoded text."""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return ""
+    off = st["offsets"].get(key)
+    first_partial = False
+    if off is None:
+        off = max(0, size - BACKFILL)
+        first_partial = off > 0
+    elif off > size:
+        off = 0  # truncated/rotated: persist baseline 0 even if currently empty
+        st["offsets"][key] = 0
+    if off == size:
+        return ""
+    with open(path, "rb") as f:
+        if os.fstat(f.fileno()).st_size < off:
+            st["offsets"][key] = 0
+            return ""  # file shrank/rotated between stat and open; stored offset re-baselines next call
+        f.seek(off)
+        data = f.read()
+    cut = data.rfind(b"\n")
+    if cut < 0:
+        return ""  # wait for a complete line
+    data = data[: cut + 1]
+    st["offsets"][key] = off + len(data)
+    text = data.decode("utf-8", "replace")
+    if off == 0 and text.startswith("\ufeff"):
+        text = text[1:]
+    if first_partial:
+        text = text.split("\n", 1)[1] if "\n" in text else ""
+    return text
+
+
+R9 = re.compile(r"^\s*(?:\[[^\]]*\]\s*)?(?:\S+\s+)?([A-Za-z][\w\-\.]*)\s*->\s*([\w\-\.]+)\s*\|\s*([A-Z][A-Z_\-]*)\s*\|\s*(.*)$")
+CHAN_TS = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}) KST\]")
+GROK_NAMES = {"grok", "grokbot", "newbot", "abara", "grok-external", "grok-local"}
+DOT_NAMES = {"dot", "codex", "codex-dot"}
+SESS_RE = re.compile(r"\bsess(?:ion)?[=:]\s*([A-Za-z0-9_\-\.]{2,64})")
+
+
+def who(name):
+    n = (name or "").lower()
+    if n in DOT_NAMES or n.startswith("dot"):
+        return "dot"
+    if n in GROK_NAMES or n.startswith("grok"):
+        return "grok"
+    return None
+
+
+# 'ts | agent | KIND | item | files | evidence' — the documented outbox/inbox line
+PIPE_LINE = re.compile(r"^\s*\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?\s*(?:Z|KST|[+-]\d{2}:?\d{2})?\s*\|\s*([\w\-\.]+)\s*\|\s*([A-Z][A-Z_\-]*)\s*\|\s*(.*)$")
+# '- 2026-11-13T02:10Z KIND item' bullet variant seen in DOT_OUTBOX.md
+ISO_LINE = re.compile(r"^\s*\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z?\s+([A-Z][A-Z_\-]*)\s+(.*)$")
+
+
+def merge_outbox(p, st, j):
+    n = 0
+    for line in tail_new(p.outbox, st, "outbox").splitlines():
+        s = line.strip().lstrip("\ufeff")
+        if not s or s.startswith("#") or s.startswith("```"):
+            continue
+        m = R9.match(s)
+        if m:
+            kind, body = m.group(3), m.group(4)
+        else:
+            t = s.lstrip("-* \t")
+            m2 = PIPE_LINE.match(t)
+            if m2:
+                kind, body = m2.group(2), m2.group(3)
+            else:
+                m2 = ISO_LINE.match(t)
+                kind, body = (m2.group(1), m2.group(2)) if m2 else ("NOTE", s)
+        if j.add("dot", kind, body, "DOT_OUTBOX.md", at=parse_ts(s[:40])):
+            n += 1
+    return n
+
+
+INBOX_HDR = re.compile(r"^##\s*\[([^\]]*)\]\s*(?:(\S+(?:\s+\S+?)*)\s*->\s*(\S+)\s*[:|]?\s*)?(.*)$")
+INBOX_KIND = re.compile(r"^([A-Z][A-Z_\-]{1,19})(?:\s*\|\s*|\s+|$)(.*)$")
+
+
+def _session_tag(tag):
+    """First non-timestamp token of an inbox '[...]' tag, else None (a date is not a session)."""
+    for t in ANY_TS.sub(" ", tag or "").split():
+        if t[0].isalpha() and t.upper() not in ("KST", "Z"):
+            return t
+    return None
+
+
+def merge_inbox(p, st, j):
+    n, cur = 0, None
+    blocks = []
+    for line in tail_new(p.inbox, st, "inbox").splitlines():
+        s = line.strip().lstrip("\ufeff")
+        m = INBOX_HDR.match(s)
+        if m:
+            rest = (m.group(4) or "").strip()
+            km = INBOX_KIND.match(rest)
+            cur = {"tag": m.group(1), "from": m.group(2) or "grok",
+                   "kind": km.group(1) if km else "INFO",
+                   "title": (km.group(2).strip() if km and km.group(2).strip() else rest) or "-",
+                   "body": []}
+            blocks.append(cur)
+            continue
+        m2 = PIPE_LINE.match(s)
+        if m2:
+            if j.add(who(m2.group(1)) or "grok", m2.group(2), m2.group(3),
+                     "GROK_INBOX_FOR_DOT.md", at=parse_ts(s[:40])):
+                n += 1
+        elif cur is not None and s.startswith("-") and len(cur["body"]) < 3:
+            cur["body"].append(s.lstrip("- ").strip())
+    for b in blocks:
+        agent = who(b["from"]) or "grok"
+        txt = b["title"] + (" — " + " / ".join(b["body"]) if b["body"] else "")
+        if j.add(agent, b["kind"], txt, "GROK_INBOX_FOR_DOT.md", session=_session_tag(b["tag"]), at=parse_ts(b["tag"])):
+            n += 1
+    return n
+
+
+def merge_channel(p, st, j, sessions):
+    n = 0
+    for line in tail_new(p.channel, st, "channel").splitlines():
+        s = line.strip()
+        m = R9.match(s)
+        if not m:
+            continue
+        frm, to, kind, rest = m.group(1), m.group(2), m.group(3), m.group(4)
+        if frm.lower() == "memsync":
+            continue
+        agent = who(frm)
+        if agent is None:
+            continue  # devin-dispatch / CrossCheck / keepalive noise
+        tm = CHAN_TS.match(s)
+        at = (tm.group(1) + " KST") if tm else None
+        entry = j.add(agent, kind, "%s -> %s | %s" % (frm, to, rest), "GROK_DOT_CHANNEL.md", at=at)
+        if entry:
+            n += 1
+        if agent == "grok":
+            sm = SESS_RE.search(rest)
+            if sm:
+                sessions.append((sm.group(1), at, bool(entry)))
+    return n
+
+
+def merge_api_fail(p, st, j):
+    """API_FAIL feed (dot_api_fail_reporter.py / Java appendApiFailDotFeed) -> journal
+    entries agent='api' kind='API_FAIL' so dot sees every provider failure at tick."""
+    n = 0
+    for line in tail_new(p.api_fail_feed, st, "api_fail").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            e = json.loads(s)
+            text = "⚠️ API 호출 실패: [%s/%s] %s (status: %s)" % (
+                e.get("provider") or "unknown", e.get("name") or "unnamed",
+                e.get("reason") or "unknown_error", e.get("status") or "unknown_status")
+            ms = e.get("tsEpochMillis")
+            at = (dt.datetime.fromtimestamp(int(ms) / 1000, KST).strftime("%Y-%m-%d %H:%M KST")
+                  if isinstance(ms, (int, float)) else None)
+        except ValueError:
+            text, at = "⚠️ API 호출 실패: " + s, None
+        if j.add("api", "API_FAIL", text, "API_FAIL_FOR_DOT.jsonl", at=at):
+            n += 1
+    return n
+
+
+def merge_for_grok(p, st, j):
+    t = rd(p.for_grok).strip()
+    if not t:
+        return 0
+    h = hashlib.sha1(t.encode("utf-8")).hexdigest()[:12]
+    if st.get("for_grok_hash") == h:
+        return 0
+    st["for_grok_hash"] = h
+    lines = [l.strip() for l in t.splitlines() if l.strip()][:3]
+    return 1 if j.add("ops", "INFO", "FOR_GROK.md: " + " / ".join(lines), "FOR_GROK.md") else 0
+
+
+# ---------------------------------------------------------------- grok session detection
+def detect_grok(p, st, j, sessions, explicit=None, deferred=None):
+    g = st.setdefault("grok", {})
+    signals = []
+    src = "explicit" if explicit else "channel"
+    if explicit:
+        sessions = [(explicit, ts(), True)]
+    for tag, at, journaled in sessions:
+        observed_at = g.get("session_observed_at") or g.get("session_at") or ""
+        if src == "channel":
+            # Backfill can present historical rows that have never been journaled.
+            if at:
+                if at < observed_at or (at == observed_at and not journaled):
+                    continue
+            elif observed_at or not journaled:
+                continue
+        if at:
+            g["session_observed_at"] = at
+        if tag and tag != g.get("session"):
+            signals.append((src, g.get("session"), tag, True))
+            g["session"], g["session_at"], g["session_src"] = tag, ts(), src
+    # Grok Bot desktop app restart (pid/startedAt only; no secret fields read)
+    d = jload(p.daemon, None)
+    if isinstance(d, dict) and d.get("pid"):
+        mark = "%s@%s" % (d.get("pid"), d.get("startedAt"))
+        if g.get("app_mark") and g["app_mark"] != mark:
+            signals.append(("app-restart", g["app_mark"], mark, True))
+        g["app_mark"] = mark
+    # local-exec activity resume after idle gap (weak heuristic)
+    newest = 0.0
+    for f in glob.glob(os.path.join(p.temp, "ps-script-*.ps1")):
+        try:
+            newest = max(newest, os.path.getmtime(f))
+        except OSError:
+            pass
+    if newest and os.environ.get("MEMSYNC_ACTIVITY_SIGNAL") == "1":
+        prev = g.get("activity_mtime", 0.0)
+        gap = int(os.environ.get("MEMSYNC_IDLE_GAP_MIN", "30")) * 60
+        if prev and newest > prev and newest - prev > gap:
+            signals.append(("activity-resume", dt.datetime.fromtimestamp(prev, KST).strftime("%H:%M"),
+                            dt.datetime.fromtimestamp(newest, KST).strftime("%H:%M"), False))
+        g["activity_mtime"] = newest
+    fired = []
+    last = st.get("last_signal_epoch", 0)
+    for src, old, new, strong in signals:
+        if not strong and time.time() - last < 600:
+            continue
+        tag = "DEMO1-SIGNAL-GROK-SESSION-" + now().strftime("%Y%m%d-%H%M")
+        txt = "[%s] grok session change (%s): %s -> %s" % (tag, src, old or "-", new)
+        e = j.add("system", "SIGNAL", txt, "memsync", force_id=hashlib.sha1(("%d|%s" % (len(j.entries), txt)).encode()).hexdigest()[:8])
+        if e:
+            fired.append(e)
+            last = time.time()
+            wr_atomic(p.flag, json.dumps({"tag": tag, "source": src, "old": old, "new": new, "at": ts(),
+                                          "read": "MEMORY_FOR_GROK.md"}, ensure_ascii=False, indent=1) + "\n")
+            c = ("dot", "INFO", txt, "data/agent-handoff/MEMORY_FOR_GROK.md,SHARED_MEMORY.md", "memsync tick")
+            deferred.append(c) if deferred is not None else chan(p, *c)
+    st["last_signal_epoch"] = last
+    return fired
+
+
+def refresh_live_state(p):
+    if os.path.normcase(os.path.realpath(p.repo)) != os.path.normcase(os.path.realpath(PRODUCTION_REPO)):
+        return  # A fixture can contain its own copy of memsync.py.
+    switch_ps1 = os.path.join(p.home, "grokbot-tools", "live-state", "Invoke-SessionSwitch.ps1")
+    if not os.path.isfile(switch_ps1):
+        return
+    try:
+        subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", switch_ps1, "-Owner", "grokbot"],
+            capture_output=True, timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError) as ex:
+        log(p, "Invoke-SessionSwitch auto-trigger error: %s" % type(ex).__name__)
+
+
+def chan(p, to, kind, item, files, evidence):
+    if os.environ.get("MEMSYNC_NO_CHANNEL") == "1" or not os.path.exists(p.chan_py):
+        return False
+    try:
+        r = subprocess.run([sys.executable.replace("pythonw.exe", "python.exe"), "-B", p.chan_py, "append",
+                            "--from", "memsync", "--to", to, "--kind", kind, "--item", item[:180],
+                            "--files", files, "--evidence", evidence, "--channel", p.channel],
+                           capture_output=True, timeout=30,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return r.returncode == 0
+    except Exception as ex:  # never fail a tick on channel I/O
+        log(p, "chan append failed: %r" % ex)
+        return False
+
+
+# ---------------------------------------------------------------- ACK (맞장구)
+def other(agent):
+    return "dot" if agent == "grok" else "grok"
+
+
+def _reader(agent, session):
+    return f"{agent}:{session}" if session else agent
+
+
+def unacked(st, j, agent, session=None):
+    """Find peer entries using the reader's journal receipts and legacy cursor."""
+    seen = set(st.get("acked", {}).get(_reader(agent, session), []))
+    for e in j.entries:
+        # The untagged digest keeps the historical agent-wide view.
+        if (e["agent"] == agent and (not session or e.get("session") == session)
+                and e["kind"] in ("ACK", "AGREE", "DISAGREE", "QUESTION")):
+            seen.update(e.get("ref") or [])
+    peers = set(AGENTS) - {agent}
+    peers.update({"grok": ("ops",), "dot": ("api",)}.get(agent, ()))
+    pend = [e for e in j.entries if e["kind"] != "ACK" and e["id"] not in seen and (
+        e["agent"] in peers or (session and e["agent"] == agent and e.get("session")
+                                and e["session"] != session)
+    )]
+    # Sort chronologically (Timsort preserves insertion order on equal timestamps)
+    # so historical channel backfills never starve current entries.
+    pend.sort(key=lambda e: (e.get("ts") or "")[:16])
+    return pend
+
+
+def do_ack_seen(p, st, j, agent, session):
+    pend = unacked(st, j, agent, session)[-25:]  # same batch the digest shows
+    if not pend:
+        return None
+    ids = [e["id"] for e in pend]
+    head = " ".join("#" + i for i in ids[:12]) + (" +%d" % (len(ids) - 12) if len(ids) > 12 else "")
+    e = j.add(agent, "ACK", f"Read receipt for {len(ids)} peer entries: {head}",
+              "memsync", ref=ids, session=session,
+              force_id=eid(agent, "ACK", ",".join(ids), session))
+    _save_receipts(st, agent, session, ids)
+    return e
+
+
+def _save_receipts(st, agent, session, ids):
+    cursor = _reader(agent, session)
+    prior = st["acked"].get(cursor, [])
+    st["acked"][cursor] = list(dict.fromkeys(prior + ids))[-6000:]
+
+
+# ---------------------------------------------------------------- rendering
+OPEN = {"ASK", "HOLD", "BLOCKED", "WAITING"}
+DECIDE = {"DECISION", "STEER", "AGREE", "DISAGREE", "DEFAULT_APPLIED"}
+GOAL = {"GOAL", "PLAN"}
+
+
+def recall_entries(p: P, query: str, limit: int = 5) -> list[dict]:
+    """Return matching decision and experience entries in newest append order."""
+    terms = norm(query).casefold().split()
+    if not terms or limit <= 0:
+        return []
+    matches = []
+    for entry in reversed(Journal(p).entries):
+        experience = _experience_fields(entry.get("commits"), entry.get("patterns"), entry.get("pitfalls"))
+        if entry["kind"] not in DECIDE and not experience:
+            continue
+        text = clip(_experience_text(entry["text"]))
+        searchable = " ".join([text, *(value for values in experience.values() for value in values)]).casefold()
+        if not all(term in searchable for term in terms):
+            continue
+        record = {key: clip(_experience_text(entry[key]), 64)
+                  for key in ("id", "ts", "agent", "kind", "src", "session")
+                  if isinstance(entry.get(key), str)}
+        matches.append({**record, "text": text, **experience})
+        if len(matches) == limit:
+            break
+    return matches
+
+
+def _print_recall(entries, as_json):
+    if as_json:
+        out(json.dumps(entries, ensure_ascii=False))
+        return
+    lines = []
+    for entry in entries:
+        lines.append(fmt(entry, width=300))
+        for key in ("commits", "patterns", "pitfalls"):
+            lines.extend(f"  {key}: {value}" for value in entry.get(key, []))
+    out("\n".join(lines) if lines else "No matching experience.")
+
+
+def fmt(e, width=240):
+    ref = (" ->#" + ",#".join(e["ref"][:3])) if e.get("ref") and e["kind"] in ("AGREE", "DISAGREE", "QUESTION") else ""
+    producer = e["agent"]
+    if e.get("session"):
+        producer += "/" + clip(redact(e["session"]), 64)
+    if e.get("src") == "progress":
+        producer += " task=%s rev=%s" % (e.get("task", "?"), e.get("revision", "?"))
+    return "- [%s] #%s %s | %s%s | %s" % (e["ts"][5:16], e["id"], producer, e["kind"], ref, clip(redact(e["text"]), width))
+
+
+def summary_lines(st, j):
+    E = j.entries
+    out = []
+    g, d = st.get("grok", {}), st.get("agents", {})
+    out.append("## 마지막 접속 (last-seen)")
+    for a in AGENTS:
+        info = d.get(a, {})
+        out.append("- %s: %s session=%s" % (a, info.get("ts", "-"), info.get("session", "-")))
+    recent = {key: value["ts"] for key, value in d.items() if ":" in key and "ts" in value}
+    for e in E[-300:]:
+        if e["agent"] in AGENTS and e.get("session"):
+            key = _reader(e["agent"], clip(redact(e["session"]), 64))
+            recent[key] = max(recent.get(key, ""), e["ts"])
+    for key, seen_at in sorted(recent.items(), key=lambda item: item[1], reverse=True)[:12]:
+        out.append(f"- {key}: {seen_at}")
+    out.append("- grok session (detected): %s via %s at %s" % (g.get("session", "-"), g.get("session_src", "-"), g.get("session_at", "-")))
+    for title, kinds, k in (("## 현재 목표 (GOAL/PLAN)", GOAL, 6), ("## 결정 (DECISION/STEER/AGREE)", DECIDE, 10),
+                            ("## 열린 질문/막힘 (ASK/HOLD/BLOCKED)", OPEN, 8)):
+        out.append(title)
+        sel = [e for e in E if e["kind"] in kinds][-k:]
+        out += [fmt(e, 200) for e in reversed(sel)] or ["- (없음)"]
+    return out
+
+
+def pack_headlines(p, n=14):
+    t = rd(p.pack)
+    out, on = [], False
+    for line in t.splitlines():
+        if line.startswith("## TIER 1"):
+            on = True
+            continue
+        if on and line.startswith("## "):
+            break
+        if on and line.startswith("- "):
+            out.append(clip(line, 200))
+    return out[:n]
+
+
+def _stamp(j):
+    return [len(j.entries), j.entries[-1]["id"] if j.entries else None]
+
+
+DIGEST_MAX_BYTES = 8192
+MOJIBAKE_COMPAT_RE = re.compile(r"[\uf900-\ufaff\ufffd\x80-\x9f]")
+
+
+def _digest_clean(entries):
+    """Filter undecoded legacy CP949 mojibake entries out of digest views."""
+    clean = [e for e in entries if not MOJIBAKE_COMPAT_RE.search(e.get("text") or "")]
+    return clean if clean else entries
+
+
+def _fit_digest_budget(lines, max_lines=150, max_bytes=DIGEST_MAX_BYTES):
+    """Pack digest lines up to line and UTF-8 byte caps without mid-line corruption."""
+    selected = []
+    used = 0
+    for ln in lines[:max_lines]:
+        cost = len((ln + "\n").encode("utf-8"))
+        if used + cost > max_bytes and len(selected) >= 4:
+            continue
+        selected.append(ln)
+        used += cost
+    return "\n".join(selected) + "\n"
+
+
+def _digest(p, st, j, agent, session=None, projection="current"):
+    entries = _digest_clean(j.entries)
+    pend = unacked(st, j, agent, session)
+    lines = ["# MEMORY_FOR_%s — 세션 시작 시 이 파일 먼저 읽기 (자동 생성)" % agent.upper(), "",
+             f"> journal={_stamp(j)[0]} | projection={projection} | reader={_reader(agent, session)} | unread={len(pend)}",
+             "> Read receipt: `python -B scripts/memsync.py tick --agent %s [--session TAG] --print`" % agent, ""]
+    if agent == "grok" and os.path.exists(p.flag):
+        lines.append("## ⚑ GROK_SESSION_CHANGED: " + clip(redact(rd(p.flag)), 220))
+    promo = build_promotion_projection(j)
+    if promo["active"]:
+        lines.append("## 검증된 공유 승격 (Active Promotions)")
+        for tid in sorted(promo["active"])[:6]:
+            item = promo["active"][tid]
+            lines.append("- `%s` rev=%s (%s): %s" % (tid, item["revision"], item["txId"], clip(item["text"], 140)))
+    if agent == "dot":
+        fails = [e for e in entries if e["kind"] == "API_FAIL"][-5:]
+        lines.append("## ⚠️ 최근 API 실패 (API_FAIL, 최신 5)")
+        lines += [fmt(e, 200) for e in reversed(fails)] or ["- (없음)"]
+    lines.append("## Peer unread (latest 25)")
+    pend_clean = _digest_clean(pend)
+    lines += [fmt(e, 180) for e in reversed(pend_clean[-25:])] or ["- (없음 — 모두 읽음)"]
+    if agent == "grok":
+        handoff_card = os.path.join(p.h, "GROKBOT_HANDOFF_CARD.md")
+        if os.path.exists(handoff_card):
+            lines.append("## ⚡ 최신 세션 전도 카드 (Genshin Reset Protocol)")
+            for hline in rd(handoff_card).splitlines()[:20]:
+                if hline.strip():
+                    lines.append(clip(hline, 200))
+        lines.append("## dot T1 기억 (DOT_MEMORY_PACK.md TIER 1 헤드라인)")
+        lines += pack_headlines(p) or ["- (DOT_MEMORY_PACK.md 없음)"]
+    elif agent == "dot":
+        acks = [e for e in entries if e["agent"] == "grok" and e["kind"] in ("ACK", "AGREE", "DISAGREE")][-3:]
+        lines.append("## grok의 최근 맞장구(ACK/AGREE)")
+        lines += [fmt(e, 180) for e in reversed(acks)] or ["- (없음)"]
+    lines += summary_lines(st, j)
+    lines.append("## 최근 사실 (모든 에이전트, 최신 20)")
+    lines += [fmt(e, 180) for e in reversed([e for e in entries if e["kind"] != "ACK"][-20:])]
+    return _fit_digest_budget(lines)
+
+
+def render(p, st, j):
+    E = j.entries
+    promo = build_promotion_projection(j)
+    hb = "생성 %s | memsync v%s | entries %d" % (ts(), VERSION, len(E))
+    lines = ["# SHARED_MEMORY — Grok, Devin, Codex (자동 생성, 직접 편집 금지)",
+             "", "> " + hb,
+             "> 쓰기: dot → `DOT_OUTBOX.md`에 한 줄 append 또는 `python -B scripts/memsync.py note --agent dot --kind DECISION --text \"...\"`",
+             "> 맞장구: `python -B scripts/memsync.py ack --agent dot --id <id> --verdict agree|disagree --text \"이유\"`",
+             "> SSOT: `data/agent-handoff/shared-memory/journal.jsonl` (append-only). 이 파일은 매 tick 재생성.", "",
+             "<!-- BEGIN SUMMARY (regenerated) -->"]
+    lines += summary_lines(st, j)
+    if promo["active"] or promo["historyCount"]:
+        lines.append("## 검증된 공유 승격 (Active Promotions)")
+        if promo["active"]:
+            for tid in sorted(promo["active"]):
+                item = promo["active"][tid]
+                lines.append("- `%s` rev=%s tx=%s candidate=%s: %s" % (
+                    tid, item["revision"], item["txId"], item["candidateId"], clip(item["text"], 180)))
+        else:
+            lines.append("- (활성 승격 없음; 이력=%d건)" % promo["historyCount"])
+    lines += ["<!-- END SUMMARY -->", "", "## 최근 저널 (최신 300, 최신이 위)"]
+    lines += [fmt(e, 300) for e in reversed(E[-300:])]
+    wr_atomic(p.shared, "\n".join(lines) + "\n")
+    wr_atomic(p.promotions, json.dumps(promo, ensure_ascii=False, indent=1) + "\n")
+    for agent in AGENTS:
+        wr_atomic(p.dig[agent], _digest(p, st, j, agent))
+
+
+def _materialize(p, st, j):
+    render(p, st, j)
+    stamp = _stamp(j)
+    st["projection"] = stamp
+    st["promoProjection"] = stamp
+    wr_atomic(p.state, json.dumps(st, ensure_ascii=False, indent=1))
+
+
+# ---------------------------------------------------------------- commands
+def load_state(p):
+    st = jload(p.state, {})
+    if not isinstance(st, dict):
+        st = {}
+    for key in ("offsets", "acked", "agents"):
+        if not isinstance(st.get(key), dict):
+            st[key] = {}
+    return st
+
+
+PROGRESS_ATTEMPTS = 4
+PROGRESS_LOCK_WAIT = 0.2
+
+
+class JournalCorrupt(Exception):
+    """The journal cannot establish a trustworthy revision."""
+
+
+def _progress_index(j, st):
+    stamp = st.get("projection")
+    if j.corrupt or (isinstance(stamp, list) and len(stamp) == 2 and type(stamp[0]) is int
+                     and (stamp[0] > len(j.entries) or (
+                         stamp[0] > 0 and j.entries[stamp[0] - 1]["id"] != stamp[1]
+                     ))):
+        raise JournalCorrupt
+    revisions, events = {}, {}
+    for e in j.entries:
+        if e.get("src") != "progress":
+            continue
+        try:
+            key = (e["task"], e["agent"], e["session"])
+            event, revision, payload = e["event"], e["revision"], e["payloadHash"]
+            if (not all(isinstance(v, str) and TAG.fullmatch(v) for v in (*key, event))
+                    or e["agent"] not in AGENTS or event in events
+                    or type(revision) is not int or revision != revisions.get(key, 0) + 1
+                    or not isinstance(payload, str) or not re.fullmatch(r"[0-9a-f]{64}", payload)):
+                raise JournalCorrupt
+        except KeyError as ex:
+            raise JournalCorrupt from ex
+        revisions[key] = revision
+        events[event] = e
+    return revisions, events
+
+
+def _progress_result(ns, expected, current, reason, attempt, *, status="conflict"):
+    return {"status": status, "reason": reason,
+            "committed": None if reason == "commit_uncertain" else False, "materialized": False,
+            "pending": True, "event": ns.event, "expectedVersion": expected,
+            "currentVersion": current, "attempts": attempt,
+            "recovery_required": reason in ("journal_corrupt", "commit_uncertain")}
+
+
+def _projection_current(p, st, j):
+    return not j.corrupt and st.get("projection") == _stamp(j) and all(
+        os.path.isfile(path) for path in (p.shared, p.promotions, *p.dig.values())
+    )
+
+
+PROMO_KINDS = ("shared_memory_note", "fluid_parameter", "skill_health_advisory")
+PROMO_END_ACTIONS = ("SUPERSEDED", "ROLLED_BACK", "EXPIRED")
+PROMO_LOCK_WAIT = PROGRESS_LOCK_WAIT
+
+
+def _iso_utc(raw):
+    text = str(raw or "").strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    parsed = dt.datetime.fromisoformat(text)
+    if parsed.tzinfo is None:
+        raise ValueError("timezone-required")
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def _promo_redact(value):
+    if isinstance(value, str):
+        return clip(redact(value), 512)
+    if isinstance(value, list):
+        return [_promo_redact(v) for v in value[:16]]
+    if isinstance(value, dict):
+        return {str(k)[:64]: _promo_redact(v) for k, v in sorted(value.items())[:32]}
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return clip(redact(str(value)), 256)
+
+
+def _promo_proposal_hash(op, target_id, promo_kind, candidate_id, text, payload, evidence_ids, expires_at, target_tx_id, restore_tx_id, end_status, receipt_ref):
+    canonical = {
+        "op": op,
+        "targetId": target_id,
+        "promoKind": promo_kind,
+        "candidateId": candidate_id,
+        "text": text,
+        "payload": payload,
+        "evidenceIds": list(evidence_ids),
+        "expiresAtUtc": expires_at,
+        "targetTxId": target_tx_id,
+        "restoreTxId": restore_tx_id,
+        "endStatus": end_status if op == "supersede" else None,
+        "receiptRef": receipt_ref,
+    }
+    return hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _promo_index(j, st):
+    stamp = st.get("promoProjection")
+    if j.corrupt or (isinstance(stamp, list) and len(stamp) == 2 and type(stamp[0]) is int
+                     and (stamp[0] > len(j.entries) or (
+                         stamp[0] > 0 and j.entries[stamp[0] - 1]["id"] != stamp[1]
+                     ))):
+        raise JournalCorrupt
+    revisions, prepared, finalized, by_target = {}, {}, {}, {}
+    for e in j.entries:
+        if e.get("src") != "promo":
+            continue
+        try:
+            tx_id = e["txId"]
+            target_id = e["targetId"]
+            action = e["action"]
+            proposal_hash = e["proposalHash"]
+            before_rev = e["beforeRevision"]
+            rev = e["revision"]
+            if (not TAG.fullmatch(tx_id) or not TAG.fullmatch(target_id)
+                    or action not in ("PREPARED", "COMMITTED", *PROMO_END_ACTIONS)
+                    or not isinstance(proposal_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", proposal_hash)
+                    or type(before_rev) is not int or before_rev < 0
+                    or type(rev) is not int or rev < 0):
+                raise JournalCorrupt
+        except (KeyError, TypeError) as ex:
+            raise JournalCorrupt from ex
+        if action == "PREPARED":
+            if tx_id in prepared:
+                raise JournalCorrupt
+            prepared[tx_id] = e
+        else:
+            current_rev = revisions.get(target_id, 0)
+            if tx_id in finalized or before_rev != current_rev or rev != current_rev + 1:
+                raise JournalCorrupt
+            revisions[target_id] = rev
+            finalized[tx_id] = e
+            by_target.setdefault(target_id, []).append(e)
+    return revisions, prepared, finalized, by_target
+
+
+def build_promotion_projection(j, now_utc=None):
+    now_dt = now_utc or dt.datetime.now(dt.timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=dt.timezone.utc)
+    prepared_txs, finalized_txs = set(), set()
+    committed_by_tx, active_raw, history = {}, {}, []
+    for e in j.entries:
+        if e.get("src") != "promo":
+            continue
+        action = e.get("action")
+        tx_id = e.get("txId")
+        target_id = e.get("targetId")
+        if action == "PREPARED":
+            if tx_id:
+                prepared_txs.add(tx_id)
+            continue
+        if action not in ("COMMITTED", *PROMO_END_ACTIONS) or not tx_id or not target_id:
+            continue
+        finalized_txs.add(tx_id)
+        item = {
+            "txId": tx_id,
+            "targetId": target_id,
+            "action": action,
+            "promoKind": e.get("promoKind"),
+            "candidateId": e.get("candidateId"),
+            "revision": e.get("revision"),
+            "beforeRevision": e.get("beforeRevision"),
+            "proposalHash": e.get("proposalHash"),
+            "text": e.get("text", ""),
+            "payload": e.get("payload"),
+            "evidenceIds": e.get("evidenceIds") or [],
+            "expiresAtUtc": e.get("expiresAtUtc"),
+            "targetTxId": e.get("targetTxId"),
+            "restoreTxId": e.get("restoreTxId"),
+            "receiptRef": e.get("receiptRef"),
+            "committedAt": e.get("ts"),
+        }
+        history.append(item)
+        if action == "COMMITTED":
+            committed_by_tx[tx_id] = item
+            active_raw[target_id] = dict(item)
+        else:
+            restore_id = e.get("restoreTxId")
+            prior = committed_by_tx.get(restore_id) if restore_id else None
+            if prior and prior.get("targetId") == target_id:
+                restored = dict(prior)
+                restored["revision"] = e.get("revision")
+                restored["restoredFromTxId"] = restore_id
+                restored["restoredByTxId"] = tx_id
+                active_raw[target_id] = restored
+            else:
+                active_raw[target_id] = None
+    active, expired, revisions = {}, [], {}
+    for row in history:
+        revisions[row["targetId"]] = max(revisions.get(row["targetId"], 0), int(row.get("revision") or 0))
+    for target_id, item in sorted(active_raw.items()):
+        if not item:
+            continue
+        exp_str = item.get("expiresAtUtc")
+        if exp_str:
+            try:
+                if _iso_utc(exp_str) <= now_dt:
+                    exp_copy = dict(item)
+                    exp_copy["expiredAtUtc"] = now_dt.isoformat()
+                    expired.append(exp_copy)
+                    continue
+            except ValueError:
+                pass
+        active[target_id] = item
+    return {
+        "schemaVersion": "awx.memsync-promotions.v1",
+        "stamp": _stamp(j),
+        "evaluatedAtUtc": now_dt.isoformat(),
+        "revisions": revisions,
+        "active": active,
+        "expired": expired,
+        "pendingPrepared": sorted(prepared_txs - finalized_txs),
+        "historyCount": len(history),
+        "history": history[-50:],
+    }
+
+
+def _promo_result(tx_id, target_id, status, reason="", *, prepared=False, committed=False, materialized=False, replayed=False, revision=None, current_revision=None, receipt=None, projection=None):
+    return {
+        "status": status,
+        "reason": reason,
+        "txId": tx_id,
+        "targetId": target_id,
+        "prepared": prepared,
+        "committed": committed,
+        "materialized": materialized,
+        "replayed": replayed,
+        "recovery_required": reason in ("journal_corrupt", "commit_uncertain") or (committed is True and not materialized),
+        "revision": revision,
+        "currentRevision": current_revision,
+        "receipt": receipt,
+        "projection": projection,
+    }
+
+
+def _promo_tx(p, *, agent, op, tx_id, target_id, promo_kind, candidate_id, if_revision, text, payload=None, evidence_ids=(), expires_at=None, target_tx_id=None, restore_tx_id=None, end_status="SUPERSEDED", receipt_ref=None, phase="auto", now_utc=None):
+    if (agent not in AGENTS or not TAG.fullmatch(str(tx_id or "")) or not TAG.fullmatch(str(target_id or ""))
+            or promo_kind not in PROMO_KINDS or not TAG.fullmatch(str(candidate_id or ""))
+            or type(if_revision) is not int or if_revision < 0
+            or phase not in ("auto", "prepare", "commit")
+            or (op == "supersede" and end_status not in PROMO_END_ACTIONS)):
+        return 2, _promo_result(str(tx_id or ""), str(target_id or ""), "error", "invalid_packet")
+    if expires_at is not None:
+        try:
+            expires_at = _iso_utc(expires_at).isoformat()
+        except ValueError:
+            return 2, _promo_result(tx_id, target_id, "error", "invalid_packet")
+    for opt_tag in (target_tx_id, restore_tx_id):
+        if opt_tag is not None and not TAG.fullmatch(str(opt_tag)):
+            return 2, _promo_result(tx_id, target_id, "error", "invalid_packet")
+    clean_text = norm(redact(text))
+    if not clean_text or len(clean_text) > 1024:
+        return 2, _promo_result(tx_id, target_id, "error", "invalid_packet")
+    clean_payload = _promo_redact(payload) if payload is not None else None
+    clean_ev = [clip(redact(str(ev)), 128) for ev in (evidence_ids or ()) if str(ev).strip()][:16]
+    clean_ref = clip(redact(str(receipt_ref)), 256) if receipt_ref else None
+    proposal_hash = _promo_proposal_hash(
+        op, target_id, promo_kind, candidate_id, clean_text, clean_payload,
+        clean_ev, expires_at, target_tx_id, restore_tx_id, end_status, clean_ref,
+    )
+    try:
+        with Lock(p.lock, wait=PROMO_LOCK_WAIT):
+            j, st = Journal(p), load_state(p)
+            _progress_index(j, st)
+            revisions, prepared, finalized, _ = _promo_index(j, st)
+            current_rev = revisions.get(target_id, 0)
+            prev_final = finalized.get(tx_id)
+            if prev_final:
+                if (prev_final["targetId"] != target_id or prev_final["proposalHash"] != proposal_hash):
+                    return 4, _promo_result(tx_id, target_id, "conflict", "tx_conflict", prepared=True, committed=False, current_revision=current_rev)
+                try:
+                    j.confirm_durable()
+                except CommitUncertain:
+                    return 5, _promo_result(tx_id, target_id, "error", "commit_uncertain", prepared=True, committed=None, current_revision=current_rev)
+                materialized = True
+                try:
+                    if not _projection_current(p, st, j):
+                        _materialize(p, st, j)
+                except Exception:
+                    materialized = False
+                proj = build_promotion_projection(j, now_utc=now_utc)
+                return 0, _promo_result(
+                    tx_id, target_id, "committed", "", prepared=True, committed=True,
+                    materialized=materialized, replayed=True, revision=prev_final["revision"],
+                    current_revision=current_rev, receipt={k: prev_final.get(k) for k in ("id", "txId", "targetId", "action", "revision", "proposalHash", "ts")},
+                    projection=proj,
+                )
+            prev_prep = prepared.get(tx_id)
+            if prev_prep:
+                if prev_prep["targetId"] != target_id or prev_prep["proposalHash"] != proposal_hash:
+                    return 4, _promo_result(tx_id, target_id, "conflict", "tx_conflict", prepared=True, committed=False, current_revision=current_rev)
+                if phase == "prepare":
+                    try:
+                        j.confirm_durable()
+                    except CommitUncertain:
+                        return 5, _promo_result(tx_id, target_id, "error", "commit_uncertain", prepared=True, committed=None, current_revision=current_rev)
+                    return 0, _promo_result(tx_id, target_id, "prepared", "", prepared=True, committed=False, materialized=False, replayed=True, revision=prev_prep["revision"], current_revision=current_rev, receipt={k: prev_prep.get(k) for k in ("id", "txId", "targetId", "action", "beforeRevision", "proposalHash", "ts")})
+            if if_revision != current_rev:
+                return 4, _promo_result(tx_id, target_id, "conflict", "revision_conflict", prepared=bool(prev_prep), committed=False, current_revision=current_rev)
+            if op == "supersede":
+                t_entry = finalized.get(target_tx_id) if target_tx_id else None
+                if not t_entry or t_entry.get("targetId") != target_id or t_entry.get("action") != "COMMITTED":
+                    return 2, _promo_result(tx_id, target_id, "error", "unknown_target_tx", current_revision=current_rev)
+                if restore_tx_id:
+                    r_entry = finalized.get(restore_tx_id)
+                    if not r_entry or r_entry.get("targetId") != target_id or r_entry.get("action") != "COMMITTED":
+                        return 2, _promo_result(tx_id, target_id, "error", "unknown_restore_tx", current_revision=current_rev)
+            if not prev_prep:
+                prep_id = eid(agent, "PROMO_PREP", tx_id, target_id)
+                prep_e = j.add(agent, "PROMOTE_PREPARE", "%s %s (%s): %s" % (op, target_id, tx_id, clean_text), "promo", force_id="prep-" + prep_id)
+                if prep_e is None:
+                    return 4, _promo_result(tx_id, target_id, "conflict", "record_id_collision", current_revision=current_rev)
+                prep_e.update(
+                    txId=tx_id, targetId=target_id, action="PREPARED", promoKind=promo_kind,
+                    candidateId=candidate_id, beforeRevision=current_rev, revision=current_rev,
+                    proposalHash=proposal_hash, evidenceIds=clean_ev, expiresAtUtc=expires_at,
+                    targetTxId=target_tx_id, restoreTxId=restore_tx_id, receiptRef=clean_ref,
+                )
+                if clean_payload is not None:
+                    prep_e["payload"] = clean_payload
+                try:
+                    j.flush()
+                except CommitUncertain:
+                    return 5, _promo_result(tx_id, target_id, "error", "commit_uncertain", prepared=None, committed=False, current_revision=current_rev)
+                prev_prep = prep_e
+            if phase == "prepare":
+                return 0, _promo_result(
+                    tx_id, target_id, "prepared", "", prepared=True, committed=False,
+                    materialized=False, replayed=False, revision=current_rev,
+                    current_revision=current_rev, receipt={k: prev_prep.get(k) for k in ("id", "txId", "targetId", "action", "beforeRevision", "proposalHash", "ts")},
+                )
+            next_rev = current_rev + 1
+            commit_action = "COMMITTED" if op == "promote" else end_status
+            kind_lbl = "PROMOTE_COMMIT" if op == "promote" else "PROMOTE_SUPERSEDE"
+            commit_id = eid(agent, "PROMO_COMMIT", tx_id, target_id)
+            commit_e = j.add(agent, kind_lbl, "%s %s rev=%d (%s): %s" % (commit_action, target_id, next_rev, tx_id, clean_text), "promo", force_id="comm-" + commit_id)
+            if commit_e is None:
+                return 4, _promo_result(tx_id, target_id, "conflict", "record_id_collision", prepared=True, current_revision=current_rev)
+            commit_e.update(
+                txId=tx_id, targetId=target_id, action=commit_action, promoKind=promo_kind,
+                candidateId=candidate_id, beforeRevision=current_rev, revision=next_rev,
+                proposalHash=proposal_hash, text=clean_text, evidenceIds=clean_ev,
+                expiresAtUtc=expires_at, targetTxId=target_tx_id, restoreTxId=restore_tx_id,
+                receiptRef=clean_ref,
+            )
+            if clean_payload is not None:
+                commit_e["payload"] = clean_payload
+            try:
+                j.flush()
+            except CommitUncertain:
+                return 5, _promo_result(tx_id, target_id, "error", "commit_uncertain", prepared=True, committed=None, current_revision=current_rev)
+            materialized = True
+            try:
+                if not _projection_current(p, st, j):
+                    _materialize(p, st, j)
+            except Exception:
+                materialized = False
+            proj = build_promotion_projection(j, now_utc=now_utc)
+            return 0, _promo_result(
+                tx_id, target_id, "committed", "", prepared=True, committed=True,
+                materialized=materialized, replayed=False, revision=next_rev,
+                current_revision=next_rev, receipt={k: commit_e.get(k) for k in ("id", "txId", "targetId", "action", "revision", "proposalHash", "ts")},
+                projection=proj,
+            )
+    except JournalCorrupt:
+        return 5, _promo_result(tx_id, target_id, "error", "journal_corrupt")
+    except (LockBusy, OSError) as ex:
+        retryable = isinstance(ex, LockBusy) or _contended(ex)
+        reason = "storage_busy" if retryable else {errno.EACCES: "access_denied", errno.EPERM: "access_denied", errno.ENOSPC: "disk_full"}.get(ex.errno, "storage_io")
+        return 5, _promo_result(tx_id, target_id, "error", reason)
+
+
+def _progress_once(p, ns, text, payload, expected, attempt):
+    with Lock(p.lock, wait=PROGRESS_LOCK_WAIT):
+        j, st = Journal(p), load_state(p)
+        revisions, events = _progress_index(j, st)
+        key = (ns.task, ns.agent, ns.session)
+        current = revisions.get(key, 0)
+        previous = events.get(ns.event)
+        if previous:
+            same_key = (previous["task"], previous["agent"], previous["session"]) == key
+            if not same_key or previous["payloadHash"] != payload:
+                return _progress_result(ns, expected, current, "event_conflict", attempt)
+            entry = previous
+        else:
+            if expected != current:
+                return _progress_result(ns, expected, current, "version_conflict", attempt)
+            record_id = eid(ns.agent, "PROGRESS", ns.event, ns.session)
+            entry = j.add(ns.agent, "PROGRESS", text, "progress", session=ns.session, force_id=record_id)
+            if entry is None:
+                return _progress_result(ns, expected, current, "record_id_collision", attempt)
+            entry.update(task=ns.task, event=ns.event, revision=current + 1, payloadHash=payload)
+        receipt = {k: entry[k] for k in ("id", "event", "task", "agent", "session", "revision", "ts")}
+        try:
+            if previous:
+                j.confirm_durable()
+            else:
+                j.flush()
+        except CommitUncertain:
+            result = _progress_result(ns, expected, current, "commit_uncertain", attempt, status="error")
+            return {**result, "receipt": receipt}
+        # Journal fsync is the commit point. Everything below can be replayed.
+        materialized = True
+        try:
+            if not _projection_current(p, st, j):
+                _materialize(p, st, j)
+        except Exception:
+            # Projection failure cannot undo a durable append or change its receipt.
+            materialized = False
+        return {"status": "committed", "committed": True, "materialized": materialized,
+                "recovery_required": not materialized, "replayed": previous is not None,
+                "receipt": receipt, "attempts": attempt}
+
+
+def _progress(p, ns):
+    if len(ns.text) > 4096 or ns.if_version < 0:
+        return 2, _progress_result(ns, ns.if_version, None, "invalid_packet", 0, status="error")
+    text = norm(redact(ns.text))
+    if not text:
+        return 2, _progress_result(ns, ns.if_version, None, "invalid_packet", 0, status="error")
+    payload = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    expected = ns.if_version
+    for attempt in range(1, PROGRESS_ATTEMPTS + 1):
+        try:
+            result = _progress_once(p, ns, text, payload, expected, attempt)
+            if result["committed"]:
+                return 0, result
+            if result["reason"] == "commit_uncertain":
+                return 5, result
+            current = result["currentVersion"]
+            if not (result["reason"] == "version_conflict" and ns.on_conflict == "rebase-append"
+                    and current > expected and attempt < PROGRESS_ATTEMPTS):
+                return 4, result
+            expected = current  # Safe only for explicitly opted-in append-only progress.
+        except JournalCorrupt:
+            return 5, _progress_result(ns, expected, None, "journal_corrupt", attempt, status="error")
+        except (LockBusy, OSError) as ex:
+            retryable = isinstance(ex, LockBusy) or _contended(ex)
+            if not retryable or attempt == PROGRESS_ATTEMPTS:
+                reason = "storage_busy" if retryable else {
+                    errno.EACCES: "access_denied", errno.EPERM: "access_denied", errno.ENOSPC: "disk_full",
+                }.get(ex.errno, "storage_io")
+                return 5, _progress_result(ns, expected, None, reason, attempt, status="error")
+        delay = 0.025 * 2 ** (attempt - 1)
+        time.sleep(delay + random.uniform(0, delay))
+
+
+def tick(p, agent="auto", session=None, quiet=False, print_digest=False):
+    t0 = time.time()
+    digest_text = None
+    deferred = []
+    with Lock(p.lock) as lk:
+        st = load_state(p)
+        first = not os.path.exists(p.journal)
+        j = Journal(p)
+        _progress_index(j, st)  # Keep the last-good projection if the journal regressed.
+        sessions = []
+        counts = {"outbox": merge_outbox(p, st, j), "inbox": merge_inbox(p, st, j),
+                  "channel": merge_channel(p, st, j, sessions), "for_grok": merge_for_grok(p, st, j),
+                  "api_fail": merge_api_fail(p, st, j)}
+        if first:  # The legacy readers preserve their original bootstrap behavior.
+            for a in ("grok", "dot"):
+                st["acked"][a] = [e["id"] for e in j.entries][-6000:]
+        sig = detect_grok(p, st, j, sessions, session if agent == "grok" else None, deferred)
+        ack = None
+        if agent in AGENTS:
+            info = {"ts": ts(), "session": session or st["agents"].get(agent, {}).get("session", "-")}
+            st["agents"][agent] = info
+            if session:
+                st["agents"][_reader(agent, session)] = info
+            if print_digest:  # capture what the agent is about to ACK (before marking read); printed after tick completes
+                projection = "current" if _projection_current(p, st, j) else "stale"
+                digest_text = _digest(p, st, j, agent, session, projection)
+            ack = do_ack_seen(p, st, j, agent, session)
+            if agent == "dot" and os.path.exists(p.flag):
+                try:
+                    os.replace(p.flag, p.flag + ".seen")
+                except OSError:
+                    pass
+            if ack and not session and agent in ("grok", "dot"):
+                deferred.append((other(agent), "ACK", ack["text"], "data/agent-handoff/SHARED_MEMORY.md", "memsync #" + ack["id"]))
+        j.flush()
+        _materialize(p, st, j)
+        hb = {"ts": ts(), "epoch": int(time.time()), "pid": os.getpid(), "version": VERSION, "agent": agent,
+              "merged": counts, "signals": [e["text"] for e in sig], "ack": ack["id"] if ack else None,
+              "entries": len(j.entries), "ms": int((time.time() - t0) * 1000),
+              "lock_ms": int(lk.waited * 1000),
+              "tick_count": jload(p.heartbeat, {}).get("tick_count", 0) + 1}
+        wr_atomic(p.heartbeat, json.dumps(hb, ensure_ascii=False, indent=1))
+        hb["_digest"] = digest_text
+        log(p, "tick agent=%s merged=%s signals=%d ack=%s entries=%d ms=%d lock_ms=%d" % (
+            agent, counts, len(sig), hb["ack"], hb["entries"], hb["ms"], hb["lock_ms"]))
+    if sig:
+        refresh_live_state(p)
+    for c in deferred:
+        chan(p, *c)
+    return hb
+
+
+class _ProgressParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse includes the rejected value in some messages.
+        super().error("invalid progress arguments; see progress --help")
+
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else argv
+    parser = _ProgressParser if args and args[0] == "progress" else argparse.ArgumentParser
+    ap = parser(prog="memsync")
+    sub = ap.add_subparsers(dest="cmd")
+    agents = (*AGENTS, "codex")
+    a = sub.add_parser("tick"); a.add_argument("--agent", default="auto", choices=("auto", *agents))
+    a.add_argument("--session", type=_safe_tag); a.add_argument("--print", action="store_true"); a.add_argument("--quiet", action="store_true")
+    a = sub.add_parser("note"); a.add_argument("--agent", required=True, choices=agents)
+    a.add_argument("--kind", default="NOTE", type=_safe_tag); a.add_argument("--text", required=True)
+    a.add_argument("--session", type=_safe_tag)
+    a.add_argument("--commit", action="append", type=_safe_commit, help="Reported commit SHA (repeatable)")
+    a.add_argument("--pattern", action="append", help="Reusable pattern (repeatable)")
+    a.add_argument("--pitfall", action="append", help="Failed approach to avoid (repeatable)")
+    a = sub.add_parser("recall", help="Read matching decisions and experience from the journal")
+    a.add_argument("--query", required=True, help="Case-insensitive terms matched across text and experience")
+    a.add_argument("--limit", type=int, default=5, help="Maximum entries to return (default: 5)")
+    a.add_argument("--json", action="store_true", help="Print a JSON array")
+    a = sub.add_parser("ack"); a.add_argument("--agent", required=True, choices=agents)
+    a.add_argument("--id", required=True); a.add_argument("--verdict", default="agree", choices=["agree", "disagree", "question"])
+    a.add_argument("--text", default=""); a.add_argument("--session", type=_safe_tag)
+    a = sub.add_parser("print"); a.add_argument("--agent", default="grok", choices=agents)
+    a.add_argument("--session", type=_safe_tag)
+    a = sub.add_parser("progress"); a.add_argument("--agent", required=True, choices=agents)
+    for name in ("session", "task", "event"):
+        a.add_argument("--" + name, type=_safe_tag, required=True)
+    a.add_argument("--if-version", type=int, required=True)
+    a.add_argument("--text", required=True)
+    a.add_argument("--on-conflict", choices=("reject", "rebase-append"), default="reject")
+    a = sub.add_parser("promote"); a.add_argument("--agent", required=True, choices=agents)
+    a.add_argument("--tx-id", type=_safe_tag, required=True)
+    a.add_argument("--target-id", type=_safe_tag, required=True)
+    a.add_argument("--kind", default="shared_memory_note", choices=PROMO_KINDS)
+    a.add_argument("--candidate-id", type=_safe_tag, required=True)
+    a.add_argument("--if-revision", type=int, required=True)
+    a.add_argument("--text", required=True)
+    a.add_argument("--payload-json", default=None)
+    a.add_argument("--evidence", action="append", default=[])
+    a.add_argument("--expires-at", default=None)
+    a.add_argument("--phase", default="auto", choices=("auto", "prepare", "commit"))
+    a = sub.add_parser("supersede"); a.add_argument("--agent", required=True, choices=agents)
+    a.add_argument("--tx-id", type=_safe_tag, required=True)
+    a.add_argument("--target-id", type=_safe_tag, required=True)
+    a.add_argument("--target-tx-id", type=_safe_tag, required=True)
+    a.add_argument("--restore-tx-id", type=_safe_tag, default=None)
+    a.add_argument("--status", default="SUPERSEDED", choices=PROMO_END_ACTIONS)
+    a.add_argument("--kind", default="shared_memory_note", choices=PROMO_KINDS)
+    a.add_argument("--candidate-id", type=_safe_tag, required=True)
+    a.add_argument("--if-revision", type=int, required=True)
+    a.add_argument("--reason", required=True)
+    a.add_argument("--receipt-ref", default=None)
+    a.add_argument("--phase", default="auto", choices=("auto", "prepare", "commit"))
+    a = sub.add_parser("promotions"); a.add_argument("--json", action="store_true")
+    sub.add_parser("status")
+    ns = ap.parse_args(args)
+    if getattr(ns, "agent", None) == "codex":
+        ns.agent = "dot"
+    p = P()
+    if ns.cmd == "recall":
+        if ns.limit < 0:
+            ap.error("--limit must be nonnegative")
+        _print_recall(recall_entries(p, ns.query, ns.limit), ns.json)
+        return 0
+    if ns.cmd == "promote":
+        payload_obj = None
+        if ns.payload_json is not None:
+            try:
+                payload_obj = json.loads(ns.payload_json)
+            except ValueError:
+                out(json.dumps(_promo_result(ns.tx_id, ns.target_id, "error", "invalid_packet"), ensure_ascii=False))
+                return 2
+        ev = [x.strip() for part in ns.evidence for x in part.split(",") if x.strip()]
+        rc, result = _promo_tx(p, agent=ns.agent, op="promote", tx_id=ns.tx_id, target_id=ns.target_id,
+                               promo_kind=ns.kind, candidate_id=ns.candidate_id, if_revision=ns.if_revision,
+                               text=ns.text, payload=payload_obj, evidence_ids=ev, expires_at=ns.expires_at,
+                               phase=ns.phase)
+        out(json.dumps(result, ensure_ascii=False))
+        return rc
+    if ns.cmd == "supersede":
+        rc, result = _promo_tx(p, agent=ns.agent, op="supersede", tx_id=ns.tx_id, target_id=ns.target_id,
+                               promo_kind=ns.kind, candidate_id=ns.candidate_id, if_revision=ns.if_revision,
+                               text=ns.reason, target_tx_id=ns.target_tx_id, restore_tx_id=ns.restore_tx_id,
+                               end_status=ns.status, receipt_ref=ns.receipt_ref, phase=ns.phase)
+        out(json.dumps(result, ensure_ascii=False))
+        return rc
+    if ns.cmd == "promotions":
+        try:
+            with Lock(p.lock, wait=PROMO_LOCK_WAIT):
+                j, st = Journal(p), load_state(p)
+                _progress_index(j, st)
+                _promo_index(j, st)
+                proj = build_promotion_projection(j)
+            out(json.dumps(proj, ensure_ascii=False, indent=1))
+            return 0
+        except JournalCorrupt:
+            out(json.dumps({"status": "error", "reason": "journal_corrupt"}, ensure_ascii=False))
+            return 5
+        except (LockBusy, OSError) as ex:
+            out(json.dumps({"status": "error", "reason": "storage_busy" if isinstance(ex, LockBusy) else "storage_io"}, ensure_ascii=False))
+            return 5
+    if ns.cmd == "progress":
+        rc, result = _progress(p, ns)
+        out(json.dumps(result, ensure_ascii=False))
+        return rc
+    if ns.cmd in (None, "tick"):
+        agent = getattr(ns, "agent", "auto")
+        try:
+            hb = tick(p, agent, getattr(ns, "session", None), print_digest=getattr(ns, "print", False))
+        except SystemExit:
+            raise
+        except Exception as ex:
+            log(p, "tick ERROR %r" % ex)
+            raise
+        dig = hb.pop("_digest", None)
+        try:
+            if dig is not None:
+                sys.stdout.buffer.write(dig.encode("utf-8"))
+            elif not getattr(ns, "quiet", False):
+                sys.stdout.buffer.write((json.dumps(hb, ensure_ascii=False) + "\n").encode("utf-8"))
+            sys.stdout.buffer.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            pass  # reader closed the pipe early (e.g. | Select -First); state is already saved
+        return 0
+    if ns.cmd in ("note", "ack"):
+        with Lock(p.lock):
+            j = Journal(p)
+            st = load_state(p)
+            _progress_index(j, st)
+            if ns.cmd == "note":
+                experience = None
+                if ns.commit or ns.pattern or ns.pitfall:
+                    experience = _experience_fields(ns.commit, ns.pattern, ns.pitfall)
+                e = j.add(ns.agent, ns.kind, ns.text, "note", session=ns.session, experience=experience)
+            else:
+                ids = [x.strip().lstrip("#") for x in ns.id.split(",") if x.strip()]
+                known = {x["id"] for x in j.entries}
+                miss = [i for i in ids if i not in known]
+                if miss:
+                    print("unknown entry id", file=sys.stderr)
+                    return 2
+                e = j.add(ns.agent, ns.verdict.upper(), "%s %s #%s %s" % (ns.agent, ns.verdict, ",#".join(ids), ns.text),
+                          "ack", ref=ids, session=ns.session)
+                _save_receipts(st, ns.agent, ns.session, ids)
+            j.flush()
+            _materialize(p, st, j)
+        out(json.dumps(e or {"dup": True}, ensure_ascii=False))
+        if e and ns.cmd == "ack" and not ns.session and ns.agent in ("grok", "dot"):
+            chan(p, other(ns.agent), "ACK" if ns.verdict == "agree" else "INFO", e["text"], "data/agent-handoff/SHARED_MEMORY.md", "memsync #" + e["id"])
+        return 0
+    if ns.cmd == "print":
+        with Lock(p.lock):
+            j, st = Journal(p), load_state(p)
+            projection = "current" if _projection_current(p, st, j) else "stale"
+            digest = (rd(p.dig[ns.agent]) if not ns.session and projection == "current"
+                      else _digest(p, st, j, ns.agent, ns.session, projection))
+        sys.stdout.buffer.write(digest.encode("utf-8"))
+        return 0
+    if ns.cmd == "status":
+        hb = jload(p.heartbeat, {})
+        hb["age_sec"] = int(time.time() - hb.get("epoch", 0)) if hb else None
+        hb["flag"] = os.path.exists(p.flag)
+        out(json.dumps(hb, ensure_ascii=False, indent=1))
+        return 0 if hb.get("age_sec") is not None and hb["age_sec"] < 900 else 3
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

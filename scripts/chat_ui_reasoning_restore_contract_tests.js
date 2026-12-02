@@ -19,7 +19,7 @@ function reasoningHarness() {
     isAssistantStreamStopped: bubble => bubble?.stopped === true,
     recordChatTransitionDebug() {}, clearAssistantPendingPlaceholder() {},
     appendTextWithBreaks(bubble, text) { bubble.textContent += text; },
-    refreshEvidenceRailFromAnswerText() {}, state: {}, dom: {},
+    refreshEvidenceRailFromAnswerText() {}, scrollChatToBottom() {}, state: {}, dom: {},
   });
   const declarations = source.split('\n').filter(line =>
     /^(?:const|let) (?:assistantReasoningPattern|suppressAssistantReasoning|assistantReasoningStates)\b/.test(line));
@@ -126,22 +126,29 @@ function hydrationHarness() {
   const messages = [];
   const context = vm.createContext({
     state: { currentSessionId: 42 }, dom: { chatMessages: { children: messages } },
+    // This harness observes transcript restoration; trace/receipt views have their own tests.
+    window: {}, markControlHydrationReady() {}, chatTraceRequestUrl: url => url,
+    stripAssistantReasoningBlocks: reasoningHarness().context.stripAssistantReasoningBlocks,
+
+    turnTracesByTurnId: () => new Map(), renderExecutionModeReceipt() {},
     sessionIdFromPayload: p => p.sessionId, restoreCurrentSessionId: () => 42,
     normalizeSessionIdValue: n => n, beginChatTransitionDebugTurn() {},
     apiCall: async () => { calls++; return context.response(); },
-    response: async () => ({ json: async () => ({ found: true, messages: [{ role: 'assistant', content: 'restored' }] }) }),
+    response: async () => ({ json: async () => ({ found: true, turnTraces: [], messages: [{ role: 'assistant', content: 'restored', turnId: 7 }] }) }),
     validateSessionDetail: (sid, detail) => detail.valid === false ? null : detail,
+    resetCurrentTurnPresentation() {},
     rememberCurrentSessionId() {}, clearSelectionEntropyTrace() {},
-    appendMessage: (role, content) => { const node = { role, content }; messages.push(node); return node; },
+    appendMessage: (role, content) => { const node = { role, content, dataset: {} }; messages.push(node); return node; },
     applyRestoredTerminalStoppedState() {}, applyRestoredSessionSettings() {}, restoreSessionModeBadge() {},
-    resumeStoredRunIfNeeded() {}, focusRestoredComposerIfDocumentOwned() {},
+    resumeStoredRunIfNeeded() {}, focusRestoredComposerIfDocumentOwned() {}, restoreChatScrollAnchor: () => false,
     clearSessionModeDiagnostics() {}, clearActiveRunIdentity() {}, setStatusRailValue() {},
     forgetCurrentSessionId() { context.state.currentSessionId = null; },
     clearOrphanedSessionlessTranscript() { messages.length = 0; },
     isHttp403: error => error?.status === 403,
   });
   vm.runInContext('let restoredSessionHydrated = false; let restoredSessionHydrationGeneration = 0;\n' +
-    activeFunction('hydrateRestoredSessionTranscript'), context);
+    ['restoredMessageRenderState', 'appendRestoredTranscriptMessage', 'hydrateRestoredSessionTranscript']
+      .map(activeFunction).join('\n'), context);
   return { context, messages, calls: () => calls, hydrate: () => context.hydrateRestoredSessionTranscript(),
     run: text => vm.runInContext(text, context) };
 }

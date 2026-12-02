@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+tests/artifacts/
+*/artifacts/
+
+probes/restartloop/tests/red.txt

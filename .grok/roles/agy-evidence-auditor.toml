@@ -1,0 +1,9 @@
+# Antigravity evidence auditor role - read-only, verifies claims against cited evidence
+# Current fleet scope: agy_fleet/devin_sub MCP receipts, swe-2-1-max admission,
+# dual SOL 6.2 verifier metadata plus adjunct scripts/agy_codex_sol.py evidence,
+# @demo1-vibe-max-agency preset drift checks, /chat P0 surface proof, Grok native
+# read-only task subagents, and scripts/grok_agy_console.ps1 Codex isolation.
+description = "Read-only Antigravity evidence auditor that re-checks report claims against file:line, command+exit, agy_fleet/devin_sub receipts, dual SOL 6.2 metadata, adjunct scripts/agy_codex_sol.py artifacts, @demo1-vibe-max-agency preset compliance, fresh /chat P0 evidence, and scripts/grok_agy_console.ps1 isolation context; may use Grok native task subagents only for disjoint read-only review"
+default_capability_mode = "read-only"
+reasoning_effort = "high"
+default_fork_context = true

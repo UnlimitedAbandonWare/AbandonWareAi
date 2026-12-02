@@ -1,3 +1,9 @@
+---
+name: demo1-agent-change-plane
+description: "Use before a source write that could overlap a parallel agent session · 변경 평면"
+# Use before a source write that could overlap a parallel agent session.
+---
+
 # demo1 Agent Change Plane
 
 Cross-agent (Devin / Grok / Codex / Cline) ChangeIntent board layered on top of
@@ -41,18 +47,31 @@ fingerprint. It never locks or unlocks anything itself -
    `data/agent-handoff/change-plane/release-requests/`) plus one event.
    Repeat calls on the same conflict fingerprint are suppressed.
 7. `expired_*` in `status` means the TTL lapsed while the lease still occupies
-   its scope - keep treating it as blocking; only the owner (or proven-dead
-   recovery via the PS1 contract) ends it.
+   its scope - keep treating it as blocking until the owner ends it or it is
+   proven stale: `lease_conflict_autoflow.py reclaim` quarantines
+   TTL/heartbeat-expired leases whose owner is not proven alive (live
+   heartbeat or proven-alive owner = live = never reclaim), and the PS1
+   `recover` covers proven same-host dead owners.
 8. Journal: propose/admit/end drop best-effort notes into *your own* task
    journal. Pair with `agent_preflight.py` (`changePlane` field) at entry.
+
+   `reconcile [--dry-run]` clears ghost `blocked` rows: with no live
+   overlapping lease row or surface holder, the intent goes back to
+   `proposed` when its owner journal is in_progress, else to terminal
+   `superseded` (history kept; the same owner may re-propose it). `status`,
+   `admit` and `plan` run it automatically — the board is derived state and
+   never a gate by itself; the PS1 leases stay the only lock authority.
 
 ## Don't
 
 - Never delete or hand-edit `__patch_drop__/source-edit-locks/*`, never invent
   PS1 action names (`open` does not exist; valid: `begin|end|status|verify|
   bind-scope|heartbeat|recover`).
-- Never force-release a foreign lease and never close another task's journal.
-  Expired-TTL is not owner-death proof.
+- Never force-release a **live** foreign lease and never close another task's
+  journal. Expired-TTL alone is not owner-death proof, but an expired lease
+  with no live heartbeat and no alive-owner evidence is `stale` — route it
+  through `lease_conflict_autoflow.py reclaim`, not your hands and not the
+  user's.
 - Do not write lease/lock files directly - `admit` is the only write path and
   it always goes through the PS1 `begin`.
 - Do not take `runtime` or `build` surface work while `status` shows a live

@@ -1,14 +1,40 @@
 """Bounded composition contracts; use a real owned STDIO pipe, mocked HTTP only."""
+import io
 import json
 import os
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+# [WHY 2026-10-25] `python -m unittest <path>` loads this file as a
+# [WHY 2026-10-25] namespace-package member, so neither the checkout root nor
+# [WHY 2026-10-25] scripts/ lands on sys.path; insert both so `scripts.*` and
+# [WHY 2026-10-25] sibling imports resolve under every documented invocation.
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import awx_mcp_toolbox as toolbox
 import awx_mcp_stdio_server as bridge
+import awx_host_runtime as runtime
+
+# [WHY 2026-10-26] transport_smoke sends a hardcoded 3s/6s execution budget in
+# [WHY 2026-10-26] _meta; the assertions only need the server-enforced deadline
+# [WHY 2026-10-26] to fire, not its full duration. Clamping at the existing
+# [WHY 2026-10-26] send_rpc seam keeps every assertion against a real
+# [WHY 2026-10-26] request_timeout while saving ~1.5s per uncached smoke.
+_PROBE_BUDGET_MS = 1500
+
+
+def _bounded_probe_budget(params):
+    if isinstance(params, dict) and isinstance(params.get("_meta"), dict):
+        meta = dict(params["_meta"])
+        if type(meta.get("awx/executionTimeoutMs")) is int:
+            meta["awx/executionTimeoutMs"] = min(meta["awx/executionTimeoutMs"], _PROBE_BUDGET_MS)
+            params = dict(params, _meta=meta)
+    return params
 
 
 class RuntimeToolkitTest(unittest.TestCase):
@@ -180,6 +206,10 @@ class RuntimeToolkitTest(unittest.TestCase):
         client = toolbox.RuntimeToolkit()
         client.http_snapshot = Mock(return_value={"springPid": 1, "FULL_LOAD_READY": False, "requiredTotal": 3, "requiredReady": 1})
         client.publish = Mock(return_value=True)
+        send_rpc = client.send_rpc
+        def bounded_send(method, params=None):
+            return send_rpc(method, _bounded_probe_budget(params))
+        client.send_rpc = bounded_send
         self.addCleanup(client.stop)
         return client
 
@@ -401,6 +431,115 @@ class RuntimeToolkitTest(unittest.TestCase):
         job.close.assert_called_once()
         self.assertIsNone(client.spring_job)
         client.spring_state = None
+
+
+class HostRuntimeSupervisionTest(unittest.TestCase):
+    """Windows CREATE_NO_WINDOW flags and runtime-trace recording in awx_host_runtime."""
+
+    def _fake_process(self, pid=4321, returncode=0):
+        process = Mock()
+        process.pid = pid
+        process.poll.return_value = returncode
+        process.returncode = returncode
+        process.stdout.readline.return_value = b""
+        process.stderr.readline.return_value = b""
+        return process
+
+    def _supervise(self, process, **kwargs):
+        with patch.object(runtime.subprocess, "Popen", return_value=process) as popen, \
+             patch.object(sys, "stdin", io.BytesIO(b"")):
+            code = runtime.supervise_stdio(["child"], heartbeat=120.0, **kwargs)
+        return code, popen
+
+    def test_child_creationflags_no_window_without_detach(self):
+        self.assertEqual(0x08000000, runtime._child_creationflags("nt"))
+        self.assertFalse(runtime._child_creationflags("nt") & 0x00000008, "DETACHED_PROCESS breaks inherited pipes")
+        self.assertEqual(0, runtime._child_creationflags("posix"))
+        self.assertEqual(runtime._child_creationflags(), 0x08000000 if os.name == "nt" else 0)
+
+    def test_supervise_stdio_no_window_flag_and_runtime_trace_recorded(self):
+        process = self._fake_process()
+        with tempfile.TemporaryDirectory() as directory:
+            code, popen = self._supervise(process, state=directory, runtime="control-tower")
+            code2, _ = self._supervise(self._fake_process(pid=4322), state=directory, runtime="control-tower")
+            self.assertEqual(0, code)
+            self.assertEqual(0, code2)
+            expected = 0x08000000 if os.name == "nt" else 0
+            self.assertEqual(expected, popen.call_args.kwargs["creationflags"])
+            self.assertFalse(popen.call_args.kwargs["creationflags"] & 0x00000008)
+            lines = (Path(directory) / "runtime-trace.jsonl").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(2, len(lines), "each supervised run appends one trace line")
+            row = json.loads(lines[0])
+            self.assertEqual(os.getpid(), row["pid"])
+            self.assertEqual(process.pid, row["childPid"])
+            self.assertEqual("control-tower", row["runtime"])
+            self.assertEqual(0, row["exitCode"])
+            self.assertIsNone(row["errorMessage"])
+            self.assertIsInstance(row["durationMs"], int)
+            self.assertGreaterEqual(row["durationMs"], 0)
+            self.assertTrue(row["startedAt"].endswith("Z"))
+            self.assertNotIn("command", row, "trace stays secret-free: never the command line")
+            self.assertEqual(4322, json.loads(lines[1])["childPid"])
+
+    def test_supervise_stdio_orphan_reason_lands_in_trace_error_message(self):
+        process = self._fake_process(returncode=None)
+        process.poll.side_effect = [None, 0, 0, 0, 0]
+        orphaned = threading.Event()
+        orphaned.set()
+        with tempfile.TemporaryDirectory() as directory:
+            code, _ = self._supervise(process, state=directory, runtime="glm", orphaned=orphaned)
+            self.assertEqual(0, code)
+            row = json.loads((Path(directory) / "runtime-trace.jsonl").read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual("parent_exited", row["errorMessage"])
+            self.assertEqual("glm", row["runtime"])
+            self.assertEqual(0, row["exitCode"])
+
+    def test_supervise_stdio_falls_back_to_cwd_state_root_for_trace(self):
+        process = self._fake_process()
+        with tempfile.TemporaryDirectory() as directory:
+            code, _ = self._supervise(process, cwd=directory, runtime="toolkit")
+            self.assertEqual(0, code)
+            row = json.loads((Path(directory) / "runtime-trace.jsonl").read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual("toolkit", row["runtime"])
+            self.assertEqual(process.pid, row["childPid"])
+
+    def test_supervise_stdio_without_state_or_cwd_skips_trace_write(self):
+        process = self._fake_process()
+        with patch.object(runtime, "_record_runtime_trace", wraps=runtime._record_runtime_trace) as trace:
+            code, _ = self._supervise(process)
+        self.assertEqual(0, code)
+        trace.assert_called_once()
+        self.assertIsNone(trace.call_args.args[0])
+
+    def test_runtime_trace_failure_never_raises(self):
+        with tempfile.TemporaryDirectory() as directory:
+            blocker = Path(directory) / "blocked"
+            blocker.write_text("x")
+            self.assertIsNone(runtime._record_runtime_trace(blocker / "sub", pid=os.getpid()))
+            self.assertIsNone(runtime._record_runtime_trace(None, pid=os.getpid()))
+
+    def test_main_unsupervised_spawn_uses_no_window_flag_and_writes_trace(self):
+        process = self._fake_process(pid=777)
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(runtime.subprocess, "Popen", return_value=process) as popen, \
+             patch.object(runtime, "local_state_root", return_value=Path(directory)), \
+             patch.object(runtime, "child_environment", return_value={}), \
+             patch.object(runtime, "runtime_command", return_value=["fake"]), \
+             patch.object(runtime, "_start_parent_watch", return_value=None), \
+             patch.object(sys, "argv", ["awx_host_runtime.py", "run", "--runtime", "glm",
+                                        "--root", directory, "--state-root", directory]):
+            code = runtime.main()
+            lines = (Path(directory) / "runtime-trace.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(0, code)
+        expected = 0x08000000 if os.name == "nt" else 0
+        self.assertEqual(expected, popen.call_args.kwargs["creationflags"])
+        self.assertFalse(popen.call_args.kwargs["creationflags"] & 0x00000008)
+        self.assertEqual(1, len(lines))
+        row = json.loads(lines[0])
+        self.assertEqual("glm", row["runtime"])
+        self.assertEqual(777, row["childPid"])
+        self.assertEqual(0, row["exitCode"])
+        self.assertIsNone(row["errorMessage"])
 
 
 if __name__ == "__main__":

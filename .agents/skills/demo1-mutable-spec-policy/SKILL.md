@@ -1,6 +1,7 @@
 ---
 name: demo1-mutable-spec-policy
-description: Use before demo-1 API/model/Display/routing/port implementation or patches — mutable spec values are re-read from SSOT; only hard constraints are constants
+description: "Use before API/model/Display/routing patches - specs are re-read variables · 스펙 재확인"
+# Use before API/model/Display/routing patches - specs are re-read variables.
 ---
 
 # Demo1 Mutable Spec Policy

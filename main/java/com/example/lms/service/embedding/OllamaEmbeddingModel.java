@@ -53,14 +53,63 @@ import java.util.concurrent.atomic.AtomicReference;
 @RequiredArgsConstructor
 public class OllamaEmbeddingModel implements EmbeddingModel, MatryoshkaAware {
 
-    /** Scoped private memory uses the configured Ollama space with no backup provider/health warmup. */
+    private record PrivateSpace(String model, String url) {}
+    private volatile PrivateSpace privateSpace;
+
+    /** Private Focus uses the existing routing inventory, independently of global OpenAI embeddings. */
+    private PrivateSpace privateSpace() {
+        var selected = privateSpace;
+        if (selected != null) return selected;
+        synchronized (this) {
+            if (privateSpace != null) return privateSpace;
+            var file = new org.springframework.core.io.FileSystemResource("configs/api-routing.yaml");
+            org.springframework.core.io.Resource resource = file.exists() ? file
+                    : new org.springframework.core.io.ClassPathResource("configs/api-routing.yaml");
+            var yaml = new org.springframework.beans.factory.config.YamlPropertiesFactoryBean();
+            yaml.setResources(resource);
+            var properties = yaml.getObject();
+            if (properties == null) throw new IllegalStateException("private_embedding_route_missing");
+            String selectedModel = properties.getProperty("ollama.installed_models.embed[0]", "");
+            String host = properties.getProperty("ollama.default_hosts[0]", "");
+            String path = properties.getProperty("ollama.native_embed_path", "");
+            if (selectedModel.isBlank() || !"/api/embed".equals(path))
+                throw new IllegalStateException("private_embedding_route_invalid");
+            String url = "http://" + host + path;
+            requirePrivateLoopback(url);
+            return privateSpace = new PrivateSpace(selectedModel, url);
+        }
+    }
+
+    private static void requirePrivateLoopback(String url) {
+        var uri = java.net.URI.create(url);
+        if (!"http".equals(uri.getScheme()) || !java.util.Set.of("localhost", "127.0.0.1", "[::1]", "::1").contains(java.util.Objects.toString(uri.getHost(), ""))
+                || uri.getUserInfo() != null || uri.getQuery() != null || uri.getFragment() != null
+                || !"/api/embed".equals(uri.getPath()))
+            throw new IllegalStateException("private_embedding_loopback_required");
+    }
+
+    public String privateFingerprint() {
+        return "ollama|" + privateSpace().model() + "|" + privateDimensions() + "|" + effectiveNormalizationMode();
+    }
+    public int privateDimensions() { return configuredIndexDimensions(); }
+
+    /** One loopback request only: never global provider, backup model, remote fallback, or health warmup. */
     public Embedding embedPrivate(String text) {
-        if (!isOllamaProvider() || text == null || text.isBlank()) throw new IllegalArgumentException("private_embedding_disabled");
-        com.example.lms.service.chat.ChatRunExecutionContext.capRequestWait(800);
-        JsonNode response = postEmbedWithFallback(text, dimensions > 0 ? dimensions : null, null, timeoutSec);
-        float[] raw = parseFloatArray(response.path("embeddings").path(0));
-        if (raw.length == 0) throw new IllegalStateException("private_embedding_empty");
-        return Embedding.from(normalizeEmbedding(raw, "private"));
+        if (text == null || text.isBlank()) throw new IllegalArgumentException("private_embedding_disabled");
+        var space = privateSpace();
+        String url = localLlmProcessManager == null ? space.url() : localLlmProcessManager.resolveServiceUrl(space.url());
+        requirePrivateLoopback(url);
+        long wait = com.example.lms.service.chat.ChatRunExecutionContext.capRequestWait(800);
+        try (var cancellation = com.example.lms.service.chat.ChatRunExecutionContext.interruptibleCall("focus_embedding")) {
+            String json = applyGatewayHeaders(webClient.post().uri(url), url)
+                    .bodyValue(java.util.Map.of("model", space.model(), "input", text, "keep_alive", "10m"))
+                    .retrieve().bodyToMono(String.class).timeout(java.time.Duration.ofMillis(wait)).block();
+            float[] raw = parseFloatArray(mapper.readTree(json).path("embeddings").path(0));
+            if (raw.length < privateDimensions()) throw new IllegalStateException("private_embedding_dimension_underflow");
+            return Embedding.from(normalizeEmbedding(raw, "private"));
+        } catch (java.io.IOException invalid) {
+            throw new IllegalStateException("private_embedding_response_invalid");
+        }
     }
 
     private static final Logger log = LoggerFactory.getLogger(OllamaEmbeddingModel.class);
@@ -1658,9 +1707,8 @@ try {
             return sliceVector(raw, target);
         }
 
-        // Local warn-only compatibility path. Strict/non-local under-dim cases are rejected in resolveTargetDim.
-        recordDimensionTrace(actual, target, tag,
-                allowZeroPad ? "pad_to_configured_dim_allowed" : "pad_to_configured_dim_warn_only", false);
+        // Zero-padding is explicit opt-in; otherwise resolveTargetDim rejects underflow.
+        recordDimensionTrace(actual, target, tag, "pad_to_configured_dim_allowed", false);
         float[] out = new float[target];
         System.arraycopy(raw, 0, out, 0, actual);
         return out;
@@ -1676,9 +1724,9 @@ try {
             throw new IllegalStateException("Embedding dimension " + kind + ": expected " + configuredDim + ", got "
                     + actualDim + " (" + tag + ")");
         }
-        if (actualDim > 0 && actualDim < configuredDim && !allowZeroPad && !isLocalEmbeddingProvider()) {
+        if (actualDim > 0 && actualDim < configuredDim && !allowZeroPad) {
             throw new IllegalStateException("Embedding dimension underflow: expected " + configuredDim + ", got "
-                    + actualDim + " (" + tag + ", provider=" + safeProviderName() + ")");
+                    + actualDim);
         }
 
         // WARN_ONLY: warn once

@@ -1,0 +1,257 @@
+{
+  "updatedAt": "2026-11-26T03:46:20.136Z",
+  "original": {
+    "ok": true,
+    "counts": {
+      "requested": 20,
+      "registered": 20,
+      "queued": 6,
+      "started": 13,
+      "terminal": 13,
+      "returned": 13,
+      "accepted": 13
+    },
+    "runs": [
+      {
+        "run_id": "20261126-115948-hebi-zero-trace-record-identity-10ac6d",
+        "state": "DONE",
+        "accepted": true,
+        "acceptanceStatus": "PASS",
+        "verdict": "DONE",
+        "modelArg": "swe-2-max",
+        "modelSeen": "SWE-2 Max (conversation.export)",
+        "modelSwitches": 0
+      },
+      {
+        "run_id": "20261126-115949-hebi-zero-attachment-trace-check-263738",
+        "state": "DONE",
+        "accepted": true,
+        "acceptanceStatus": "PASS",
+        "verdict": "DONE",
+        "modelArg": "swe-2-max",
+        "modelSeen": "SWE-2 Max (conversation.export)",
+        "modelSwitches": 0
+      },
+      {
+        "run_id": "20261126-115950-hebi-zero-query-intent-routing-d4c9f5",
+        "state": "DONE",
+        "accepted": true,
+        "acceptanceStatus": "PASS",
+        "verdict": "DONE",
+        "modelArg": "swe-2-max",
+        "modelSeen": "SWE-2 Max (conversation.export)",
+        "modelSwitches": 0
+      },
+      {
+        "run_id": "20261126-115950-hebi-zero-search-mode-execution-512428",
+        "state": "DONE",
+        "accepted": true,
+        "acceptanceStatus": "PASS",
+        "verdict": "DONE",
+        "modelArg": "swe-2-max",
+        "modelSeen": "SWE-2 Max (conversation.export)",
+        "modelSwitches": 0
+      },
+      {
+        "run_id": "20261126-115951-hebi-zero-provider-result-accoun-219a7d",
+        "state": "DONE",
+        "accepted": true,
+        "acceptanceStatus": "PASS",
+        "verdict": "DONE",
+        "modelArg": "swe-2-max",
+        "modelSeen": "SWE-2 Max (conversation.export)",
+        "modelSwitches": 0
+      },
+      {
+        "run_id": "20261126-115952-hebi-zero-source-fetch-hydration-d1893a",
+        "state": "DONE",
+        "accepted": true,
+        "acceptanceStatus": "PASS",
+        "verdict": "DONE",
+        "modelArg": "swe-2-max",
+        "modelSeen": "SWE-2 Max (conversation.export)",
+        "modelSwitches": 0
+      },
+      {
+        "run_id": "20261126-115952-hebi-zero-prompt-evidence-promot-a7fa4f",
+        "state": "DONE",
+        "accepted": true,
+        "acceptanceStatus": "PASS",
+        "verdict": "DONE",
+        "modelArg": "swe-2-max",
+        "modelSeen": "SWE-2 Max (conversation.export)",
+        "modelSwitches": 0
+      },
+      {
+        "run_id": "20261126-115953-hebi-zero-web-evidence-order-bdee20",
+        "state": "DONE",
+        "accepted": true,
+        "acceptanceStatus": "PASS",
+        "verdict": "DONE",
+        "modelArg": "swe-2-max",
+        "modelSeen": "SWE-2 Max (conversation.export)",
+        "modelSwitches": 0
+      },
+      {
+        "run_id": "20261126-115954-hebi-zero-required-evidence-poli-bd1c02",
+        "state": "DONE",
+        "accepted": true,
+        "acceptanceStatus": "PASS",
+        "verdict": "DONE",
+        "modelArg": "swe-2-max",
+        "modelSeen": "SWE-2 Max (conversation.export)",
+        "modelSwitches": 0
+      },
+      {
+        "run_id": "20261126-115955-hebi-zero-verifier-input-correla-a14c6f",
+        "state": "DONE",
+        "accepted": true,
+        "acceptanceStatus": "PASS",
+        "verdict": "DONE",
+        "modelArg": "swe-2-max",
+        "modelSeen": "SWE-2 Max (conversation.export)",
+        "modelSwitches": 0
+      },
+      {
+        "run_id": "20261126-120001-hebi-zero-meta-insufficient-boun-68181f",
+        "state": "DONE",
+        "accepted": true,
+        "acceptanceStatus": "PASS",
+        "verdict": "DONE",
+        "modelArg": "swe-2-max",
+        "modelSeen": "SWE-2 Max (conversation.export)",
+        "modelSwitches": 0
+      },
+      {
+        "run_id": "20261126-120002-hebi-zero-claim-partial-release-50d026",
+        "state": "DONE",
+        "accepted": true,
+        "acceptanceStatus": "PASS",
+        "verdict": "DONE",
+        "modelArg": "swe-2-max",
+        "modelSeen": "SWE-2 Max (conversation.export)",
+        "modelSwitches": 0
+      },
+      {
+        "run_id": "20261126-120003-hebi-zero-judge-timeout-boundary-2d166d",
+        "state": "DONE",
+        "accepted": true,
+        "acceptanceStatus": "PASS",
+        "verdict": "DONE",
+        "modelArg": "swe-2-max",
+        "modelSeen": "SWE-2 Max (conversation.export)",
+        "modelSwitches": 0
+      },
+      {
+        "run_id": "20261126-120004-hebi-zero-hold-citations-semanti-4f16a6",
+        "state": "PENDING",
+        "accepted": false,
+        "acceptanceStatus": "UNKNOWN",
+        "verdict": "",
+        "modelSeen": "",
+        "modelSwitches": 0
+      },
+      {
+        "run_id": "20261126-120004-hebi-zero-generic-excerpt-contra-d3f7de",
+        "state": "DELIVERY_UNKNOWN",
+        "accepted": false,
+        "acceptanceStatus": "UNKNOWN",
+        "verdict": "",
+        "modelSeen": "",
+        "modelSwitches": 0
+      },
+      {
+        "run_id": "20261126-120005-hebi-zero-sse-evidence-serializa-3bfba7",
+        "state": "PENDING",
+        "accepted": false,
+        "acceptanceStatus": "UNKNOWN",
+        "verdict": "",
+        "modelSeen": "",
+        "modelSwitches": 0
+      },
+      {
+        "run_id": "20261126-120006-hebi-zero-browser-evidence-rende-c85b5c",
+        "state": "PENDING",
+        "accepted": false,
+        "acceptanceStatus": "UNKNOWN",
+        "verdict": "",
+        "modelSeen": "",
+        "modelSwitches": 0
+      },
+      {
+        "run_id": "20261126-120007-hebi-zero-restore-evidence-linea-bb46c9",
+        "state": "PENDING",
+        "accepted": false,
+        "acceptanceStatus": "UNKNOWN",
+        "verdict": "",
+        "modelSeen": "",
+        "modelSwitches": 0
+      },
+      {
+        "run_id": "20261126-120007-hebi-zero-runtime-acceptance-reu-918900",
+        "state": "PENDING",
+        "accepted": false,
+        "acceptanceStatus": "UNKNOWN",
+        "verdict": "",
+        "modelSeen": "",
+        "modelSwitches": 0
+      },
+      {
+        "run_id": "20261126-120008-hebi-zero-focused-test-selection-a5578e",
+        "state": "PENDING",
+        "accepted": false,
+        "acceptanceStatus": "UNKNOWN",
+        "verdict": "",
+        "modelSeen": "",
+        "modelSwitches": 0
+      }
+    ]
+  },
+  "replacement": {
+    "run_id": "20261126-124406-hebi-zero-replacement-release-un-10206e",
+    "state": "PENDING"
+  },
+  "unknownOriginal": {
+    "run_id": "20261126-120004-hebi-zero-generic-excerpt-contra-d3f7de",
+    "reason": "sub_registration_owner_exited",
+    "processPresent": false,
+    "dispatcherReceiptPresent": false
+  },
+  "pending": [
+    {
+      "run_id": "20261126-120004-hebi-zero-hold-citations-semanti-4f16a6",
+      "state": "PENDING",
+      "reason": ""
+    },
+    {
+      "run_id": "20261126-120004-hebi-zero-generic-excerpt-contra-d3f7de",
+      "state": "DELIVERY_UNKNOWN",
+      "reason": "sub_registration_owner_exited"
+    },
+    {
+      "run_id": "20261126-120005-hebi-zero-sse-evidence-serializa-3bfba7",
+      "state": "PENDING",
+      "reason": ""
+    },
+    {
+      "run_id": "20261126-120006-hebi-zero-browser-evidence-rende-c85b5c",
+      "state": "PENDING",
+      "reason": ""
+    },
+    {
+      "run_id": "20261126-120007-hebi-zero-restore-evidence-linea-bb46c9",
+      "state": "PENDING",
+      "reason": ""
+    },
+    {
+      "run_id": "20261126-120007-hebi-zero-runtime-acceptance-reu-918900",
+      "state": "PENDING",
+      "reason": ""
+    },
+    {
+      "run_id": "20261126-120008-hebi-zero-focused-test-selection-a5578e",
+      "state": "PENDING",
+      "reason": ""
+    }
+  ]
+}

@@ -77,4 +77,4 @@ Disable watcher-only by running without -DevWatch, or stop the watcher PowerShel
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start_rag_stack.ps1 -MetaDisplay -CheckOnly
 ```
 
-Codex/AGENTS: see `DEMO1-SPRING-VIBE-RELOAD` in `AGENTS.md` and skill `demo1-dev-reload` (compile before claiming Java edits are live).
+Codex/AGENTS: see `DEMO1-SPRING-VIBE-RELOAD` in `AGENTS.md`; post-edit proof is `Verify-RAG.bat` (Gradle compile + runtime/freshness checks) — compile before claiming Java edits are live, no skill needed.

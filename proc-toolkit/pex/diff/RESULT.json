@@ -1,0 +1,9 @@
+{"lane": "diff", "status": "DONE", "tests_run": 17, "tests_failed": 0,
+ "public_api": ["diff", "render_md", "validate"],
+ "notes": [
+  "diff keyed by uid; restarted pid = exited+started",
+  "changed: cpu_pct>cpu_delta, rss_mb>rss_delta_mb, status, threads/handles +-50%",
+  "ports LISTEN-only default keyed (pid,proto,lport,raddr,rport,state); --all-conns for all",
+  "CLI diff.py A B [--md] exit 0; malformed -> exit 2 schema; unreadable -> exit 1",
+  "fixtures snap_a->snap_b summary '+3 -2 ~1 ports +3 -2' verified",
+  "README 37 lines; tests: Ran 17 tests OK exit 0"]}

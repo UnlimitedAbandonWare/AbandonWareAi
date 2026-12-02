@@ -22,33 +22,18 @@ $script:StopGrace = [int]$GraceSeconds
 . (Join-Path $PSScriptRoot 'start_rag_stack.ps1')
 $script:StopStage = 'PREFLIGHT'
 
-function Get-StopWatchTargets {
-    $prefix = $script:RagRoot.TrimEnd('\').Replace('/','\') + '\'
-    foreach ($process in @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue)) {
-        $command = [string]$process.CommandLine
-        if ([string]::IsNullOrWhiteSpace($command)) { continue }
-        $normalized = $command.Replace('/','\')
-        if ($normalized.IndexOf('dev_reload_watch.ps1', [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
-        if ($normalized.IndexOf($prefix, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
-        $identity = Get-AwxProcessIdentity -ProcessId ([int]$process.ProcessId)
-        if ($null -eq $identity) { continue }
-        [pscustomobject]@{
-            processId = [int]$identity.processId
-            creationDate = [string]$identity.creationDate
-            metaDisplay = ($command -match '(?:^|\s)-MetaDisplay(?:\s|$)')
-        }
-    }
-}
-
 function Test-StopProcessAlive {
-    param([int]$ProcessId, [string]$CreationDate)
+    param([int]$ProcessId, [string]$CreationDate, [string]$CommandHash = '', [string]$ProcessName = '')
     $live = Get-AwxProcessIdentity -ProcessId $ProcessId
-    return ($null -ne $live -and (Test-AwxSameCreationDate -Left $CreationDate -Right ([string]$live.creationDate)))
+    return ($null -ne $live -and (Test-AwxSameCreationDate -Left $CreationDate -Right ([string]$live.creationDate)) -and
+        (-not $CommandHash -or $CommandHash -ceq [string]$live.commandHash) -and
+        (-not $ProcessName -or $ProcessName -ceq [string]$live.processName))
 }
 
 function Invoke-StopGracefulWindow {
-    param([int]$ProcessId, [string]$CreationDate)
-    if (-not (Test-StopProcessAlive -ProcessId $ProcessId -CreationDate $CreationDate)) { return 'already-exited' }
+    param([int]$ProcessId, [string]$CreationDate, [string]$CommandHash, [string]$ProcessName)
+    if (-not $CommandHash -or -not $ProcessName) { return 'identity-unproven' }
+    if (-not (Test-StopProcessAlive -ProcessId $ProcessId -CreationDate $CreationDate -CommandHash $CommandHash -ProcessName $ProcessName)) { return 'already-exited' }
     try {
         $proc = Get-Process -Id $ProcessId -ErrorAction Stop
         if ($proc.CloseMainWindow()) { return 'close-requested' }
@@ -67,15 +52,73 @@ function Wait-StopProcessExit {
 }
 
 function Stop-VerifiedProcessForce {
-    param([int]$ProcessId, [string]$CreationDate)
-    if (-not (Test-StopProcessAlive -ProcessId $ProcessId -CreationDate $CreationDate)) { return $false }
+    param([int]$ProcessId, [string]$CreationDate, [string]$CommandHash, [string]$ProcessName)
+    if (-not $CommandHash -or -not $ProcessName -or $ProcessId -le 4 -or $ProcessId -eq $PID) { return $false }
+    if (-not (Test-StopProcessAlive -ProcessId $ProcessId -CreationDate $CreationDate -CommandHash $CommandHash -ProcessName $ProcessName)) { return $false }
     try { Stop-Process -Id $ProcessId -Force -ErrorAction Stop; return $true } catch { return $false }
 }
 
+function Stop-StopOrphanTargets {
+    # Detached JVMs must prove both this project and this exact run. A port
+    # match alone is never authority to stop a process.
+    param(
+        [int[]]$Ports,
+        [string]$RunId,
+        [switch]$PortOwnersOnly
+    )
+    $stopped = 0; $skipped = 0
+    $candidates = @{}
+    $allowed = @('java.exe', 'java', 'javaw.exe', 'javaw')
+    if ([string]::IsNullOrWhiteSpace($RunId)) { return [pscustomobject]@{stopped=0;skipped=1} }
+    $prefix = $script:RagRoot.TrimEnd('\').Replace('/', '\') + '\'
+    $runPattern = '(?:^|[\s"])--awx\.runtime\.run-id=' + [regex]::Escape($RunId) + '(?=[\s"]|$)'
+    if (-not $PortOwnersOnly) {
+        foreach ($process in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) {
+            if ($allowed -notcontains ([string]$process.Name).ToLowerInvariant()) { continue }
+            $procId = [int]$process.ProcessId
+            if ($procId -le 4 -or $procId -eq $PID) { continue }
+            $command = [string]$process.CommandLine
+            if ([string]::IsNullOrWhiteSpace($command)) { continue }
+            if ($command -cmatch $runPattern) {
+                $candidates[$procId] = 'runid'
+            }
+        }
+    }
+    $positivePorts = @($Ports | Where-Object { $_ -gt 0 } | Select-Object -Unique)
+    if ($positivePorts.Count -gt 0) {
+        foreach ($conn in @(Get-NetTCPConnection -State Listen -LocalPort $positivePorts -ErrorAction SilentlyContinue)) {
+            $ownerPid = [int]$conn.OwningProcess
+            if ($ownerPid -le 4 -or $ownerPid -eq $PID -or $candidates.ContainsKey($ownerPid)) { continue }
+            $candidates[$ownerPid] = 'port-owner'
+        }
+    }
+    foreach ($procId in @($candidates.Keys)) {
+        $process = Get-CimInstance Win32_Process -Filter "ProcessId=$procId" -ErrorAction SilentlyContinue
+        if ($null -eq $process -or $allowed -notcontains ([string]$process.Name).ToLowerInvariant()) { $skipped++; continue }
+        $command = [string]$process.CommandLine
+        $normalized = $command.Replace('/', '\')
+        if ($command -cnotmatch $runPattern -or $normalized.IndexOf($prefix, [StringComparison]::OrdinalIgnoreCase) -lt 0) { $skipped++; continue }
+        $isMeta = $normalized.IndexOf('meta-display', [StringComparison]::OrdinalIgnoreCase) -ge 0
+        if ($isMeta -ne [bool]$script:StopMetaDisplay) { $skipped++; continue }
+        $identity = Get-AwxProcessIdentity -ProcessId $procId
+        if ($null -eq $identity) { continue }
+        $commandHash = Get-AwxSha256Hex -Bytes ([Text.Encoding]::UTF8.GetBytes($command))
+        if ($commandHash -cne [string]$identity.commandHash -or
+            -not (Test-AwxSameCreationDate -Left (ConvertTo-AwxUtcIso8601 -Value $process.CreationDate) -Right $identity.creationDate)) { $skipped++; continue }
+        $role = Get-RagProcessRole -ProcessId $procId
+        $expectedRole = if ($script:StopWear) { 'wear' } else { 'dev' }
+        if ($role -ne $expectedRole) { $skipped++; continue }
+        Write-RagStage 'SPRING' 'STOP' "pid=$procId via=$($candidates[$procId]) orphan-reap"
+        if (-not (Stop-VerifiedProcessForce -ProcessId $procId -CreationDate $identity.creationDate -CommandHash $identity.commandHash -ProcessName $identity.processName)) { $skipped++; continue }
+        Start-Sleep -Milliseconds 150
+        if (Test-StopProcessAlive -ProcessId $procId -CreationDate ([string]$identity.creationDate)) { $skipped++ } else { $stopped++ }
+    }
+    return [pscustomobject]@{ stopped = $stopped; skipped = $skipped }
+}
+
 function Stop-OwnedTreeFallback {
-    # Bounded force-stop for survivors after a partial graceful exit, when the
-    # full manifest re-validation can no longer pass. Kills only manifest pids
-    # and java/javaw descendants carrying this run's runId token.
+    # A graceful exit may invalidate the full tree proof. Revalidate each
+    # surviving manifest identity; detached JVMs still require root + runId.
     param(
         [object]$Manifest,
         [int]$LauncherPid,
@@ -84,33 +127,38 @@ function Stop-OwnedTreeFallback {
         [int]$TimeoutSeconds
     )
     $runId = [string](Get-AwxObjectProperty $Manifest 'runId')
-    $manifestIds = @{}
-    foreach ($pid in @($LauncherPid, $ListenerPid)) { if ($pid -gt 0) { $manifestIds[$pid] = $true } }
-    $allowed = @('java.exe', 'java', 'javaw.exe', 'javaw')
-    $rows = @(Get-AwxDescendantProcessRows -RootProcessId $LauncherPid)
-    $stopped = 0; $skipped = 0; $remaining = 0
-    foreach ($row in $rows) {
-        $procId = [int]$row.processId
-        if (-not (Test-StopProcessAlive -ProcessId $procId -CreationDate ([string]$row.creationDate))) { continue }
-        $killable = $manifestIds.ContainsKey($procId)
-        if (-not $killable) {
-            $live = Get-AwxProcessIdentity -ProcessId $procId
-            if ($null -ne $live -and $allowed -contains ([string]$live.processName).ToLowerInvariant()) {
-                $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$procId" -ErrorAction SilentlyContinue
-                $killable = ($null -ne $proc -and -not [string]::IsNullOrWhiteSpace([string]$proc.CommandLine) -and
-                    ([string]$proc.CommandLine).IndexOf($runId, [StringComparison]::Ordinal) -ge 0)
-            }
-        }
-        if (-not $killable) { $skipped++; continue }
-        if (Stop-VerifiedProcessForce -ProcessId $procId -CreationDate ([string]$row.creationDate)) { $stopped++ }
+    $stopped = 0; $skipped = 0
+    $expectedRows = @()
+    foreach ($roleName in @('launcher','listener')) {
+        $expected = Get-AwxObjectProperty $Manifest $roleName
+        if ($null -eq $expected) { $skipped++; continue }
+        $expectedPid = [int](Get-AwxObjectProperty $expected 'processId')
+        $requestedPid = if ($roleName -eq 'launcher') { $LauncherPid } else { $ListenerPid }
+        if ($expectedPid -ne $requestedPid -or $expectedPid -le 4) { $skipped++; continue }
+        $expectedRows += $expected
+        if (Stop-VerifiedProcessForce -ProcessId $expectedPid -CreationDate ([string]$expected.creationDate) -CommandHash ([string]$expected.commandHash) -ProcessName ([string]$expected.processName)) {
+            $stopped++
+        } else { $skipped++ }
     }
+    # No taskkill /T: a child PID alone does not establish run ownership.
+    $sweep = Stop-StopOrphanTargets -Ports $Ports -RunId $runId
+    $stopped += [int]$sweep.stopped
+    $skipped += [int]$sweep.skipped
     $deadline = (Get-Date).AddSeconds([Math]::Max(1, $TimeoutSeconds))
     do {
-        $remaining = @($rows | Where-Object { Test-StopProcessAlive -ProcessId ([int]$_.processId) -CreationDate ([string]$_.creationDate) }).Count
+        $remaining = @($expectedRows | Where-Object {
+            Test-StopProcessAlive -ProcessId ([int]$_.processId) -CreationDate ([string]$_.creationDate) -CommandHash ([string]$_.commandHash) -ProcessName ([string]$_.processName)
+        }).Count
         if ($remaining -eq 0) { break }
         Start-Sleep -Milliseconds 150
     } while ((Get-Date) -lt $deadline)
     $portsFree = Wait-AwxPortsReleased -Ports $Ports -TimeoutSeconds ([Math]::Min(10, $TimeoutSeconds))
+    if (-not $portsFree) {
+        $residual = Stop-StopOrphanTargets -Ports $Ports -RunId $runId -PortOwnersOnly
+        $stopped += [int]$residual.stopped
+        $skipped += [int]$residual.skipped
+        $portsFree = Wait-AwxPortsReleased -Ports $Ports -TimeoutSeconds 5
+    }
     return [pscustomobject]@{ stopped = $stopped; skipped = $skipped; remaining = $remaining; portsFree = $portsFree }
 }
 
@@ -133,12 +181,23 @@ function Invoke-RagRuntimeStop {
     }
     try {
         try { $acquired = $mutex.WaitOne(20000) } catch [Threading.AbandonedMutexException] { $acquired = $true }
+        if (-not $acquired -and -not $DryRun) {
+            # A completed/hung wrapper can still own the mutex; reap it and retry once.
+            $null = Clear-StaleRagLauncher
+            try { $acquired = $mutex.WaitOne(5000) } catch [Threading.AbandonedMutexException] { $acquired = $true }
+        }
         if (-not $acquired) { throw 'launcher-busy' }
         Write-RagStage 'PREFLIGHT' 'START' "role=$targetRole meta=$([bool]$MetaDisplay) dryRun=$([bool]$DryRun) logs=$runDirectory"
+        $null = Invoke-RagCoordStopGate -CheckOnly:$CheckOnly -DryRun:$DryRun -UserRequestedRestart:$UserRequestedRestart
 
         # 1) Restart watchers first: they would relaunch a runtime on the port.
         foreach ($watcher in @(Get-StopWatchTargets)) {
             $watcherPid = [int]$watcher.processId
+            # DevWatch's producer restarts dev, never wear; keep other surfaces.
+            if ($Wear -or [bool]$watcher.metaDisplay -ne [bool]$MetaDisplay) {
+                $report.kept += [pscustomobject]@{processId=$watcherPid;reason='watcher-outside-stop-scope'}
+                continue
+            }
             $entry = [ordered]@{ processId = $watcherPid; metaDisplay = [bool]$watcher.metaDisplay; result = '' }
             if ($DryRun) {
                 $entry.result = 'dry-run'
@@ -146,11 +205,11 @@ function Invoke-RagRuntimeStop {
                 Write-RagStage 'DEV-RELOAD' 'DRYRUN' "pid=$watcherPid meta=$([bool]$watcher.metaDisplay) would stop restart watcher"
                 continue
             }
-            $grace = Invoke-StopGracefulWindow -ProcessId $watcherPid -CreationDate $watcher.creationDate
+            $grace = Invoke-StopGracefulWindow -ProcessId $watcherPid -CreationDate $watcher.creationDate -CommandHash $watcher.commandHash -ProcessName $watcher.processName
             if (Wait-StopProcessExit -ProcessId $watcherPid -CreationDate $watcher.creationDate -Seconds $GraceSeconds) {
                 $entry.result = 'stopped-graceful'
                 Write-RagStage 'DEV-RELOAD' 'STOP' "pid=$watcherPid meta=$([bool]$watcher.metaDisplay) graceful"
-            } elseif (Stop-VerifiedProcessForce -ProcessId $watcherPid -CreationDate $watcher.creationDate) {
+            } elseif (Stop-VerifiedProcessForce -ProcessId $watcherPid -CreationDate $watcher.creationDate -CommandHash $watcher.commandHash -ProcessName $watcher.processName) {
                 [void](Wait-StopProcessExit -ProcessId $watcherPid -CreationDate $watcher.creationDate -Seconds 10)
                 $entry.result = 'stopped-forced'
                 Write-RagStage 'DEV-RELOAD' 'STOP' "pid=$watcherPid meta=$([bool]$watcher.metaDisplay) forced"
@@ -206,7 +265,9 @@ function Invoke-RagRuntimeStop {
             $tree = @(Get-AwxDescendantProcessRows -RootProcessId $launcherPid)
             $gracefulExited = 0
             foreach ($row in $tree) {
-                if ((Invoke-StopGracefulWindow -ProcessId ([int]$row.processId) -CreationDate ([string]$row.creationDate)) -eq 'close-requested') {
+                if ([int]$row.processId -notin @($launcherPid,$listenerPid)) { continue }
+                $expected = if ([int]$row.processId -eq $listenerPid) { $manifest.listener } else { $manifest.launcher }
+                if ((Invoke-StopGracefulWindow -ProcessId ([int]$row.processId) -CreationDate ([string]$expected.creationDate) -CommandHash ([string]$expected.commandHash) -ProcessName ([string]$expected.processName)) -eq 'close-requested') {
                     if (Wait-StopProcessExit -ProcessId ([int]$row.processId) -CreationDate ([string]$row.creationDate) -Seconds $GraceSeconds) { $gracefulExited++ }
                 }
             }
@@ -272,7 +333,7 @@ function Invoke-RagRuntimeStop {
         }
 
         $watchersLeft = @()
-        if (-not $DryRun) { $watchersLeft = @(Get-StopWatchTargets) }
+        if (-not $DryRun -and -not $Wear) { $watchersLeft = @(Get-StopWatchTargets | Where-Object { [bool]$_.metaDisplay -eq [bool]$MetaDisplay }) }
         # Success requires: no failures, nothing target-scoped still running
         # (covers skipped-unproven leftovers), and no restart watcher alive.
         $ok = ($report.failed.Count -eq 0 -and $post.Count -eq 0 -and $watchersLeft.Count -eq 0)

@@ -1,0 +1,30 @@
+{
+  "case": "schema",
+  "processes": [
+    "not-an-object",
+    {
+      "pid": "abc",
+      "ppid": 4,
+      "name": 12345
+    }
+  ],
+  "connections": [
+    {
+      "proto": "tcp",
+      "local_port": "oops",
+      "pid": "nope"
+    }
+  ],
+  "raw_errors": [
+    {
+      "unexpected": true
+    }
+  ],
+  "hang_ms": 0,
+  "access_denied_pids": [],
+  "expected": {
+    "must_error_classes": [
+      "schema"
+    ]
+  }
+}

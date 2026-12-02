@@ -1,0 +1,41 @@
+# demo-1 agent role switchboard — conditional executor routing SSOT.
+# Created by devin-grok-takeover-kit (WP6, 2026-10-12). Add-only file.
+#
+# grok_takeover is the ONLY switch that moves Devin-owned roles to the Grok
+# executor. It is OFF by default and flips only on explicit user instruction
+# after the Grok Bot super-sale is confirmed (HOLD — see GROK-TAKEOVER-RUNBOOK).
+schemaVersion: 1
+executor_primary: devin          # default executor per DEMO1-ECONOMY-DEVIN-FIRST
+grok_takeover: false             # HOLD: flip to true only on user instruction
+grok_takeover_scope:             # Devin roles eligible for Grok when flag=true
+  - freeform_investigation       # T1
+  - live_verification            # T2
+  - env_required_run             # T3 (via PC-side env-injection wrapper only)
+not_transferred:                 # stay with Devin even when flag=true
+  - main18180_restart            # directive-only path, never agent-decided
+  - secret_handling              # .env/.secrets reads stay policy-bound
+notes:
+  role_ssot: docs/agents-rules/DEMO1-ECONOMY-DEVIN-FIRST.md
+  gap_table: docs/agents-rules/GROK-TAKEOVER-GAP.md
+  runbook: docs/agents-rules/GROK-TAKEOVER-RUNBOOK.md
+  dispatcher: C:\Users\nninn\grokbot-tools\grok-dispatch\grok_dispatch.ps1
+
+# Opt in to Junie Lite recommendations with a healthy free-tier provider.
+junie_lite_enabled: true
+junie_lite_max_concurrent: 3
+junie_lite_billing_guard: free_jetbrains_account_only
+junie_lite_policy_recheck_kst: '2026-12-31T23:59:59+09:00'
+junie_lite_scope: [simple_edit, unit_test, bug_fix, ui_tweak, read_audit, bounded_refactor]
+junie_lite_fallback_on_devin_pressure: true
+
+# Grok CLI 1.0.92 subagent integration (grok.com OAuth subscription pool; Groq API permanently forbidden).
+grok_subagent_enabled: true
+grok_subagent_max_concurrent: 2
+grok_subagent_allow_edit: true
+grok_subagent_allow_xai_api_key: false
+grok_subagent_groq_api_blocked: true
+grok_subagent_default_model: grok-4.7
+grok_subagent_fallback_on_devin_pressure: true
+grok_subagent_auto_disable_after_kst: '2026-12-13T00:00:00+09:00'
+grok_subagent_sunset_override: false
+grok_subagent_replacement_order: [gemini_flash, devin, codex]

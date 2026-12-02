@@ -1,5 +1,8 @@
 package com.example.lms.service.agent;
 
+import com.example.lms.artplate.ArtPlateRegistry;
+import com.example.lms.artplate.NineArtPlateGate;
+import com.example.lms.artplate.PlateContext;
 import com.example.lms.cfvm.RawMatrixBuffer;
 import com.example.lms.debug.DebugEventLevel;
 import com.example.lms.debug.DebugEventStore;
@@ -108,6 +111,21 @@ class ReportSnapshotServiceTest {
         assertFalse(status.toString().contains("ownerToken"));
         assertFalse(status.toString().contains("secret"));
         assertTrue(status.toString().contains("hash:"));
+    }
+
+    @Test
+    void artplateStatusNeverBorrowsPreviousRequestsGlobalSelection() {
+        NineArtPlateGate gate = new NineArtPlateGate(new ArtPlateRegistry());
+        gate.decide(new PlateContext(false, true, 0, 0, 0.5d, false,
+                0.3d, 0.4d, 0.1d, 0.2d));
+        TraceStore.clear();
+        ReportSnapshotService service = new ReportSnapshotService(
+                new DebugEventStore(), new RawMatrixBuffer(), null, gate,
+                null, null, null, null, 0.35d, 24, 2, true);
+
+        assertEquals("not_observed", service.artplateStatus().get("selectedPlate"));
+        TraceStore.put("artplate.selector.selected", "AP3_VEC_DENSE");
+        assertEquals("AP3_VEC_DENSE", service.artplateStatus().get("selectedPlate"));
     }
 
     @Test

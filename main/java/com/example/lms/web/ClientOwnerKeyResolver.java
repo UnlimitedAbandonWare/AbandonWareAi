@@ -2,6 +2,7 @@ package com.example.lms.web;
 
 import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletRequestWrapper;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import java.nio.charset.StandardCharsets;
@@ -17,6 +18,7 @@ public class ClientOwnerKeyResolver {
 
     private static final System.Logger LOG = System.getLogger(ClientOwnerKeyResolver.class.getName());
     private static final String NO_REQUEST_OWNER_KEY = "system:no-request";
+    private static final TrustedProxyPolicy LOCAL_ADMISSION_PROXY = new TrustedProxyPolicy("127.0.0.1,::1");
 
     private final HttpServletRequest request;
     private final TrustedProxyPolicy trustedProxyPolicy;
@@ -93,14 +95,24 @@ public class ClientOwnerKeyResolver {
         return null;
     }
 
-    /** Shared rate-limit identity uses the same trusted-proxy boundary as ownership. */
+    /** Base admission identity on the wire peer before Spring normalizes forwarded headers. */
     public String clientIpHash(HttpServletRequest currentRequest) {
-        return sha256(Optional.ofNullable(firstForwardedIpOrRemoteAddr(currentRequest)).orElse("unknown"));
+        HttpServletRequest transport = currentRequest;
+        while (transport instanceof HttpServletRequestWrapper wrapper
+                && wrapper.getRequest() instanceof HttpServletRequest previous) {
+            transport = previous;
+        }
+        return sha256(Optional.ofNullable(firstForwardedIpOrRemoteAddr(transport, true)).orElse("unknown"));
     }
 
     private String firstForwardedIpOrRemoteAddr(HttpServletRequest request) {
+        return firstForwardedIpOrRemoteAddr(request, false);
+    }
+
+    private String firstForwardedIpOrRemoteAddr(HttpServletRequest request, boolean admission) {
         String remoteAddr = trimToNull(request.getRemoteAddr());
-        if (!trustedProxyPolicy.trusts(remoteAddr)) {
+        // The same-host Caddy listener sanitizes X-Forwarded-For before reaching the app.
+        if (!trustedProxyPolicy.trusts(remoteAddr) && !(admission && LOCAL_ADMISSION_PROXY.trusts(remoteAddr))) {
             return remoteAddr;
         }
         String forwardedFor = trimToNull(request.getHeader("X-Forwarded-For"));

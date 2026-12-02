@@ -1,0 +1,717 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AbandonWareAi internal synthetic wire fixture subset",
+  "description": "A developer reference to selected wire fields, not a vendor OpenAPI contract or full operation validator.",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "examples"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "examples": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/exchange"
+      }
+    }
+  },
+  "$defs": {
+    "exchange": {
+      "type": "object",
+      "required": [
+        "profile",
+        "method",
+        "path",
+        "contract",
+        "request",
+        "success",
+        "error"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "profile": {
+          "enum": [
+            "exa-search",
+            "brave-web",
+            "naver-web",
+            "tavily-search",
+            "serpapi-google",
+            "openai-chat",
+            "openai-responses",
+            "gemini-generate",
+            "gemini-grounding",
+            "openai-embedding",
+            "ollama-embedding",
+            "cohere-rerank",
+            "pinecone-vector",
+            "upstash-vector",
+            "openai-image",
+            "jev-gateway-evaluate",
+            "mcp-awx-stdio",
+            "naver-apihub",
+            "mediawiki",
+            "soniox-stt",
+            "deepgram-stt",
+            "jev-gateway-decisions"
+          ]
+        },
+        "method": {
+          "enum": [
+            "GET",
+            "POST",
+            "STDIO",
+            "WSS"
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "contract": {
+          "enum": [
+            "vendor",
+            "project"
+          ]
+        },
+        "request": {
+          "type": "object"
+        },
+        "success": {
+          "type": "object"
+        },
+        "error": {
+          "type": "object",
+          "required": [
+            "status",
+            "body"
+          ],
+          "properties": {
+            "status": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 400,
+              "maximum": 599
+            },
+            "body": {
+              "type": [
+                "object",
+                "null"
+              ]
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "profile": {
+                "const": "exa-search"
+              }
+            },
+            "required": [
+              "profile"
+            ]
+          },
+          "then": {
+            "properties": {
+              "request": {
+                "required": [
+                  "query"
+                ]
+              },
+              "success": {
+                "required": [
+                  "results"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "profile": {
+                "const": "brave-web"
+              }
+            },
+            "required": [
+              "profile"
+            ]
+          },
+          "then": {
+            "properties": {
+              "request": {
+                "required": [
+                  "q"
+                ]
+              },
+              "success": {
+                "required": [
+                  "web"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "profile": {
+                "const": "naver-web"
+              }
+            },
+            "required": [
+              "profile"
+            ]
+          },
+          "then": {
+            "properties": {
+              "request": {
+                "required": [
+                  "query"
+                ]
+              },
+              "success": {
+                "required": [
+                  "items"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "profile": {
+                "const": "tavily-search"
+              }
+            },
+            "required": [
+              "profile"
+            ]
+          },
+          "then": {
+            "properties": {
+              "request": {
+                "required": [
+                  "query"
+                ]
+              },
+              "success": {
+                "required": [
+                  "results"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "profile": {
+                "const": "serpapi-google"
+              }
+            },
+            "required": [
+              "profile"
+            ]
+          },
+          "then": {
+            "properties": {
+              "request": {
+                "required": [
+                  "engine",
+                  "q"
+                ]
+              },
+              "success": {
+                "required": [
+                  "organic_results"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "profile": {
+                "const": "openai-chat"
+              }
+            },
+            "required": [
+              "profile"
+            ]
+          },
+          "then": {
+            "properties": {
+              "request": {
+                "required": [
+                  "model",
+                  "messages"
+                ]
+              },
+              "success": {
+                "required": [
+                  "choices"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "profile": {
+                "const": "openai-responses"
+              }
+            },
+            "required": [
+              "profile"
+            ]
+          },
+          "then": {
+            "properties": {
+              "request": {
+                "required": [
+                  "model",
+                  "input"
+                ]
+              },
+              "success": {
+                "required": [
+                  "output"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "profile": {
+                "const": "gemini-generate"
+              }
+            },
+            "required": [
+              "profile"
+            ]
+          },
+          "then": {
+            "properties": {
+              "request": {
+                "required": [
+                  "contents"
+                ]
+              },
+              "success": {
+                "required": [
+                  "candidates"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "profile": {
+                "const": "gemini-grounding"
+              }
+            },
+            "required": [
+              "profile"
+            ]
+          },
+          "then": {
+            "properties": {
+              "request": {
+                "required": [
+                  "contents",
+                  "tools"
+                ]
+              },
+              "success": {
+                "required": [
+                  "candidates"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "profile": {
+                "const": "openai-embedding"
+              }
+            },
+            "required": [
+              "profile"
+            ]
+          },
+          "then": {
+            "properties": {
+              "request": {
+                "required": [
+                  "model",
+                  "input"
+                ]
+              },
+              "success": {
+                "required": [
+                  "data"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "profile": {
+                "const": "ollama-embedding"
+              }
+            },
+            "required": [
+              "profile"
+            ]
+          },
+          "then": {
+            "properties": {
+              "request": {
+                "required": [
+                  "model",
+                  "input"
+                ]
+              },
+              "success": {
+                "required": [
+                  "embeddings"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "profile": {
+                "const": "cohere-rerank"
+              }
+            },
+            "required": [
+              "profile"
+            ]
+          },
+          "then": {
+            "properties": {
+              "request": {
+                "required": [
+                  "model",
+                  "query",
+                  "documents"
+                ]
+              },
+              "success": {
+                "required": [
+                  "results"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "profile": {
+                "const": "pinecone-vector"
+              }
+            },
+            "required": [
+              "profile"
+            ]
+          },
+          "then": {
+            "properties": {
+              "request": {
+                "required": [
+                  "vector",
+                  "topK"
+                ]
+              },
+              "success": {
+                "required": [
+                  "matches"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "profile": {
+                "const": "upstash-vector"
+              }
+            },
+            "required": [
+              "profile"
+            ]
+          },
+          "then": {
+            "properties": {
+              "request": {
+                "required": [
+                  "vector",
+                  "topK"
+                ]
+              },
+              "success": {
+                "required": [
+                  "result"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "profile": {
+                "const": "openai-image"
+              }
+            },
+            "required": [
+              "profile"
+            ]
+          },
+          "then": {
+            "properties": {
+              "request": {
+                "required": [
+                  "model",
+                  "prompt"
+                ]
+              },
+              "success": {
+                "required": [
+                  "data"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "profile": {
+                "const": "jev-gateway-evaluate"
+              }
+            },
+            "required": [
+              "profile"
+            ]
+          },
+          "then": {
+            "properties": {
+              "request": {
+                "required": [
+                  "model",
+                  "state",
+                  "questions",
+                  "providerOptions"
+                ]
+              },
+              "success": {
+                "required": [
+                  "model",
+                  "answers"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "profile": {
+                "const": "mcp-awx-stdio"
+              }
+            },
+            "required": [
+              "profile"
+            ]
+          },
+          "then": {
+            "properties": {
+              "request": {
+                "required": [
+                  "jsonrpc",
+                  "id",
+                  "method"
+                ]
+              },
+              "success": {
+                "required": [
+                  "jsonrpc",
+                  "id",
+                  "result"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "profile": {
+                "const": "naver-apihub"
+              }
+            },
+            "required": [
+              "profile"
+            ]
+          },
+          "then": {
+            "properties": {
+              "request": {
+                "required": [
+                  "query"
+                ]
+              },
+              "success": {
+                "required": [
+                  "items"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "profile": {
+                "const": "mediawiki"
+              }
+            },
+            "required": [
+              "profile"
+            ]
+          },
+          "then": {
+            "properties": {
+              "request": {
+                "required": [
+                  "action",
+                  "list",
+                  "srsearch"
+                ]
+              },
+              "success": {
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "profile": {
+                "const": "soniox-stt"
+              }
+            },
+            "required": [
+              "profile"
+            ]
+          },
+          "then": {
+            "properties": {
+              "request": {
+                "required": [
+                  "model",
+                  "audio_format",
+                  "sample_rate",
+                  "num_channels"
+                ]
+              },
+              "success": {
+                "required": [
+                  "tokens"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "profile": {
+                "const": "deepgram-stt"
+              }
+            },
+            "required": [
+              "profile"
+            ]
+          },
+          "then": {
+            "properties": {
+              "request": {
+                "required": [
+                  "model",
+                  "encoding",
+                  "sample_rate",
+                  "channels"
+                ]
+              },
+              "success": {
+                "required": [
+                  "type",
+                  "channel"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "profile": {
+                "const": "jev-gateway-decisions"
+              }
+            },
+            "required": [
+              "profile"
+            ]
+          },
+          "then": {
+            "properties": {
+              "request": {
+                "required": [
+                  "model",
+                  "input",
+                  "questions"
+                ]
+              },
+              "success": {
+                "required": [
+                  "model",
+                  "answers"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

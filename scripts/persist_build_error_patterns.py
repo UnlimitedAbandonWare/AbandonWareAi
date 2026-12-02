@@ -27,6 +27,7 @@ LOG_PATTERNS = {
 }
 
 SAFE_SOURCE_REFERENCE = re.compile(r"source_sha256:[0-9a-f]{64}")
+SAFE_CONTENT_SHA256 = re.compile(r"[0-9a-f]{64}")
 SAFE_EXAMPLE_REFERENCE = re.compile(
     r"(?:source_sha256:[0-9a-f]{64}:matched|legacy_example_sha256:[0-9a-f]{64})"
 )
@@ -70,6 +71,13 @@ def _safe_source_reference(value) -> str:
         return text
     return f"source_sha256:{_digest(text)}"
 
+def _safe_content_sha256(value) -> str:
+    if isinstance(value, str):
+        candidate = value.strip().lower()
+        if SAFE_CONTENT_SHA256.fullmatch(candidate):
+            return candidate
+    return ""
+
 def _safe_example_reference(value) -> str:
     text = str(value)
     if SAFE_EXAMPLE_REFERENCE.fullmatch(text):
@@ -84,7 +92,51 @@ def _nonnegative_int_count(value) -> int:
         return 0
     return value
 
-def scan_logs(root: Path):
+def _scan_single_file(root: Path, f: Path):
+    text = read_text(f)
+    source_reference = _source_reference(root, f)
+    agg = {k: 0 for k in LOG_PATTERNS.keys()}
+    examples = {k: [] for k in LOG_PATTERNS.keys()}
+    structured_counts = None
+    if f.suffix.lower() == ".json":
+        try:
+            data = json.loads(text)
+            pats = data.get("patterns") if isinstance(data, dict) else None
+            if isinstance(pats, dict):
+                parsed_counts = {}
+                recognized_pattern = False
+                for k in agg.keys():
+                    alternate_key = k.replace(".", "_")
+                    if k in pats:
+                        v = pats[k]
+                    elif alternate_key in pats:
+                        v = pats[alternate_key]
+                    else:
+                        continue
+                    recognized_pattern = True
+                    if not isinstance(v, dict) or "count" not in v:
+                        raise ValueError("invalid structured pattern record")
+                    count = v["count"]
+                    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+                        raise ValueError("invalid structured pattern count")
+                    parsed_counts[k] = count
+                if recognized_pattern:
+                    structured_counts = parsed_counts
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
+    if structured_counts is not None:
+        for k, count in structured_counts.items():
+            agg[k] += count
+    else:
+        for k, rx in LOG_PATTERNS.items():
+            matches = list(rx.finditer(text))
+            agg[k] += len(matches)
+            if matches and len(examples[k]) < 5:
+                for _ in matches[:5 - len(examples[k])]:
+                    examples[k].append(f"{source_reference}:matched")
+    return source_reference, _digest(text), agg, examples
+
+def scan_logs_with_details(root: Path):
     candidates = []
     logs_dir = root / "build-logs"
     if logs_dir.exists():
@@ -99,55 +151,35 @@ def scan_logs(root: Path):
 
     agg = {k: 0 for k in LOG_PATTERNS.keys()}
     examples = {k: [] for k in LOG_PATTERNS.keys()}
+    sources = []
+    source_contributions = {}
     for f in candidates:
-        text = read_text(f)
-        source_reference = _source_reference(root, f)
-        structured_counts = None
-        if f.suffix.lower() == ".json":
-            try:
-                data = json.loads(text)
-                pats = data.get("patterns") if isinstance(data, dict) else None
-                if isinstance(pats, dict):
-                    parsed_counts = {}
-                    recognized_pattern = False
-                    for k in agg.keys():
-                        alternate_key = k.replace(".", "_")
-                        if k in pats:
-                            v = pats[k]
-                        elif alternate_key in pats:
-                            v = pats[alternate_key]
-                        else:
-                            continue
-                        recognized_pattern = True
-                        if not isinstance(v, dict) or "count" not in v:
-                            raise ValueError("invalid structured pattern record")
-                        count = v["count"]
-                        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-                            raise ValueError("invalid structured pattern count")
-                        parsed_counts[k] = count
-                    if recognized_pattern:
-                        structured_counts = parsed_counts
-            except (json.JSONDecodeError, TypeError, ValueError):
-                pass
-        if structured_counts is not None:
-            for k, count in structured_counts.items():
-                agg[k] += count
-            continue
-        for k, rx in LOG_PATTERNS.items():
-            matches = list(rx.finditer(text))
-            agg[k] += len(matches)
-            if matches and len(examples[k]) < 5:
-                for _ in matches[:5-len(examples[k])]:
-                    examples[k].append(f"{source_reference}:matched")
-    return agg, examples, [_source_reference(root, p) for p in candidates]
+        source_reference, content_sha, file_counts, file_examples = _scan_single_file(root, f)
+        sources.append(source_reference)
+        for k, val in file_counts.items():
+            agg[k] += val
+        for k, arr in file_examples.items():
+            for ex_item in arr:
+                if len(examples[k]) < 5:
+                    examples[k].append(ex_item)
+        source_contributions[source_reference] = {
+            "content_sha256": content_sha,
+            "counts": file_counts,
+        }
+    return agg, examples, sources, source_contributions
 
-def merge_db(existing: dict, delta_counts: dict, examples: dict, sources: list):
+def scan_logs(root: Path):
+    agg, examples, sources, _ = scan_logs_with_details(root)
+    return agg, examples, sources
+
+def merge_db(existing: dict, delta_counts: dict, examples: dict, sources: list, source_contributions: dict | None = None):
     existing = existing if isinstance(existing, dict) else {}
     out = {"generated_at": datetime.datetime.utcnow().isoformat()+"Z"}
     existing_sources = existing.get("sources_scanned", [])
     if not isinstance(existing_sources, list):
         existing_sources = []
-    src = {_safe_source_reference(source) for source in existing_sources}
+    prior_source_ids = {_safe_source_reference(source) for source in existing_sources}
+    src = set(prior_source_ids)
     src.update(_safe_source_reference(source) for source in sources)
     out["sources_scanned"] = sorted(src)
     existing_counts = existing.get("aggregated_counts") or {}
@@ -156,13 +188,74 @@ def merge_db(existing: dict, delta_counts: dict, examples: dict, sources: list):
     agg = {}
     for k in LOG_PATTERNS:
         agg[k] = _nonnegative_int_count(existing_counts.get(k, 0))
-    if not isinstance(delta_counts, dict):
-        delta_counts = {}
-    for k, v in delta_counts.items():
-        if k not in LOG_PATTERNS:
+    stored_contribs = existing.get("source_contributions") or {}
+    if not isinstance(stored_contribs, dict):
+        stored_contribs = {}
+    sanitized_contribs = {}
+    for raw_sid, raw_entry in stored_contribs.items():
+        if not isinstance(raw_entry, dict):
             continue
-        agg[k] = agg.get(k, 0) + _nonnegative_int_count(v)
+        safe_sid = _safe_source_reference(raw_sid)
+        raw_counts = raw_entry.get("counts") or {}
+        if not isinstance(raw_counts, dict):
+            raw_counts = {}
+        sanitized_contribs[safe_sid] = {
+            "content_sha256": _safe_content_sha256(raw_entry.get("content_sha256")),
+            "counts": {k: _nonnegative_int_count(raw_counts.get(k, 0)) for k in LOG_PATTERNS},
+        }
+    if isinstance(source_contributions, dict):
+        known_v2_before = {
+            k: sum(entry["counts"].get(k, 0) for entry in sanitized_contribs.values())
+            for k in LOG_PATTERNS
+        }
+        legacy_unattributed_before = {
+            k: max(0, agg.get(k, 0) - known_v2_before.get(k, 0))
+            for k in LOG_PATTERNS
+        }
+        upgrading_v1_totals = {k: 0 for k in LOG_PATTERNS}
+        upgraded_legacy_now = False
+        for raw_sid, raw_entry in source_contributions.items():
+            if not isinstance(raw_entry, dict):
+                continue
+            safe_sid = _safe_source_reference(raw_sid)
+            raw_counts = raw_entry.get("counts") or {}
+            if not isinstance(raw_counts, dict):
+                raw_counts = {}
+            new_counts = {k: _nonnegative_int_count(raw_counts.get(k, 0)) for k in LOG_PATTERNS}
+            if safe_sid in sanitized_contribs:
+                old_counts = sanitized_contribs[safe_sid]["counts"]
+                for k in LOG_PATTERNS:
+                    agg[k] = max(0, agg.get(k, 0) - old_counts.get(k, 0) + new_counts.get(k, 0))
+            elif safe_sid not in prior_source_ids:
+                for k in LOG_PATTERNS:
+                    agg[k] = agg.get(k, 0) + new_counts.get(k, 0)
+            else:
+                upgraded_legacy_now = True
+                for k in LOG_PATTERNS:
+                    upgrading_v1_totals[k] += new_counts.get(k, 0)
+            sanitized_contribs[safe_sid] = {
+                "content_sha256": _safe_content_sha256(raw_entry.get("content_sha256")),
+                "counts": new_counts,
+            }
+        unattributed_prior = prior_source_ids - set(sanitized_contribs.keys())
+        if upgraded_legacy_now and not unattributed_prior:
+            for k in LOG_PATTERNS:
+                agg[k] = sum(entry["counts"].get(k, 0) for entry in sanitized_contribs.values())
+        else:
+            for k in LOG_PATTERNS:
+                extra_legacy = upgrading_v1_totals[k] - legacy_unattributed_before[k]
+                if extra_legacy > 0:
+                    agg[k] = agg.get(k, 0) + extra_legacy
+    else:
+        if not isinstance(delta_counts, dict):
+            delta_counts = {}
+        for k, v in delta_counts.items():
+            if k not in LOG_PATTERNS:
+                continue
+            agg[k] = agg.get(k, 0) + _nonnegative_int_count(v)
     out["aggregated_counts"] = agg
+    if sanitized_contribs:
+        out["source_contributions"] = {k: sanitized_contribs[k] for k in sorted(sanitized_contribs)}
     existing_examples = existing.get("examples") or {}
     if not isinstance(existing_examples, dict):
         existing_examples = {}
@@ -244,7 +337,7 @@ def main():
         except Exception:
             existing = {}
 
-    counts, examples, sources = scan_logs(root)
+    counts, examples, sources, source_contributions = scan_logs_with_details(root)
     seen_scan_roots = {root}
     for ingest_record in ingest_paths:
         ingest_path = require_unchanged_ingest_path(ingest_record)
@@ -254,7 +347,7 @@ def main():
         if scan_root in seen_scan_roots:
             continue
         seen_scan_roots.add(scan_root)
-        c, ex, srcs = scan_logs(scan_root)
+        c, ex, srcs, s_contribs = scan_logs_with_details(scan_root)
         for k, v in c.items():
             counts[k] = counts.get(k, 0) + v
         for k, arr in ex.items():
@@ -263,11 +356,12 @@ def main():
                 if e not in examples[k] and len(examples[k]) < 10:
                     examples[k].append(e)
         sources.extend(srcs)
+        source_contributions.update(s_contribs)
 
     for ingest_record in ingest_paths:
         require_unchanged_ingest_path(ingest_record)
 
-    merged = merge_db(existing, counts, examples, sources)
+    merged = merge_db(existing, counts, examples, sources, source_contributions=source_contributions)
     root.joinpath(".build").mkdir(parents=True, exist_ok=True)
     _atomic_write_text(db_path, json.dumps(merged, ensure_ascii=False, indent=2))
 

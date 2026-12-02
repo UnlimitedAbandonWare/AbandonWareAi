@@ -1,0 +1,40 @@
+{
+  "tests": 31,
+  "failures": 0,
+  "errors": 0,
+  "skipped": 0,
+  "boundedCoverageCases": [
+    {
+      "name": "[1] spanCount=9, invalidId=true, completeVerdicts=true",
+      "failed": false
+    },
+    {
+      "name": "[2] spanCount=16, invalidId=true, completeVerdicts=true",
+      "failed": false
+    },
+    {
+      "name": "[3] spanCount=17, invalidId=true, completeVerdicts=true",
+      "failed": false
+    },
+    {
+      "name": "[4] spanCount=3, invalidId=false, completeVerdicts=true",
+      "failed": false
+    },
+    {
+      "name": "[5] spanCount=9, invalidId=false, completeVerdicts=true",
+      "failed": false
+    },
+    {
+      "name": "[6] spanCount=16, invalidId=false, completeVerdicts=true",
+      "failed": false
+    },
+    {
+      "name": "[7] spanCount=17, invalidId=false, completeVerdicts=true",
+      "failed": false
+    },
+    {
+      "name": "[8] spanCount=3, invalidId=false, completeVerdicts=false",
+      "failed": false
+    }
+  ]
+}

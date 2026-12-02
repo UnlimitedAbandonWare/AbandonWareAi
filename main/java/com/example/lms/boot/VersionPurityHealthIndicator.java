@@ -27,6 +27,7 @@ public class VersionPurityHealthIndicator implements HealthIndicator {
         String cp = System.getProperty("java.class.path", "");
         Set<String> versions = new TreeSet<>();
         List<String> artifacts = new ArrayList<>();
+        boolean mismatch = false;
 
         for (String entry : cp.split(Pattern.quote(File.pathSeparator))) {
             if (entry == null || entry.isBlank()) {
@@ -47,9 +48,13 @@ public class VersionPurityHealthIndicator implements HealthIndicator {
             String version = matcher.group(2);
             versions.add(version);
             artifacts.add(artifact + ":" + version);
+            // Build purity also accepts core-version qualifiers for embedding artifacts.
+            boolean embeddingArtifact = artifact.equals("langchain4j-embeddings")
+                    || artifact.startsWith("langchain4j-embeddings-");
+            boolean compatibleEmbedding = embeddingArtifact && version.startsWith(EXPECTED_VERSION + "-");
+            mismatch |= !EXPECTED_VERSION.equals(version) && !compatibleEmbedding;
         }
 
-        boolean mismatch = versions.stream().anyMatch(v -> !EXPECTED_VERSION.equals(v));
         Health.Builder builder = mismatch ? Health.down() : Health.up();
         builder.withDetail("expectedLangChain4jVersion", EXPECTED_VERSION)
                 .withDetail("langchain4jVersions", versions)

@@ -1,0 +1,20 @@
+F
+======================================================================
+FAIL: test_silent_prehook_cannot_reuse_a_stale_guarded_prompt (test_run_devin.RunnerTests.test_silent_prehook_cannot_reuse_a_stale_guarded_prompt)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\AbandonWare\demo-1\demo-1\src\proc-toolkit\re-got\runners\devin\tests\test_run_devin.py", line 250, in test_silent_prehook_cannot_reuse_a_stale_guarded_prompt
+    self.assertEqual((code, result["status"], result["error_class"]), (2, "blocked", "schema"))
+AssertionError: Tuples differ: (0, 'dry_run', None) != (2, 'blocked', 'schema')
+
+First differing element 0:
+0
+2
+
+- (0, 'dry_run', None)
++ (2, 'blocked', 'schema')
+
+----------------------------------------------------------------------
+Ran 1 test in 0.013s
+
+FAILED (failures=1)

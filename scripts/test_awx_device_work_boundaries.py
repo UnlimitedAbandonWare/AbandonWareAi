@@ -113,8 +113,19 @@ class WorkBoundaryTest(unittest.TestCase):
 @unittest.skipUnless(os.name=='nt','Windows source-guard integration')
 class ExistingSourceGuardTest(unittest.TestCase):
     git=guards.ScopedBlockerTests.git
-    ps=guards.ScopedBlockerTests.ps
     session=guards.ScopedBlockerTests.session
+    _drain_ps=guards.ScopedBlockerTests._drain_ps
+    _stop_ps_host=guards.ScopedBlockerTests._stop_ps_host
+
+    def ps(self, code):
+        # The borrowed fixture clears PSModulePath and creates a new runspace
+        # per call. Match WorkQueue._ps's native bootstrap so the real source
+        # guard can resolve Get-FileHash without weakening its preimage check.
+        bootstrap = (
+            "Import-Module (Join-Path $PSHOME "
+            "'Modules/Microsoft.PowerShell.Utility/Microsoft.PowerShell.Utility.psd1') -Force; "
+        )
+        return guards.ScopedBlockerTests.ps(self, bootstrap + code)
 
     def setUp(self):
         guards.ScopedBlockerTests.setUp(self)

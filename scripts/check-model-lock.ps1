@@ -7,27 +7,32 @@
 $ErrorActionPreference = 'Continue'
 $Root = if ($PSScriptRoot) {
   (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+} elseif ($env:AWX_ROOT) {
+  $env:AWX_ROOT
 } else {
-  'C:\AbandonWare\demo-1\demo-1\src'
+  try {
+    . (Join-Path (Get-Location) 'scripts\AwxPaths.ps1')
+    Resolve-AwxPath -Key 'repo.root'
+  } catch { (Get-Location).Path }
 }
 if (-not (Test-Path -LiteralPath (Join-Path $Root 'AGENTS.md'))) {
-  $cand = 'C:\AbandonWare\demo-1\demo-1\src'
-  if (Test-Path -LiteralPath (Join-Path $cand 'AGENTS.md')) { $Root = $cand }
+  $cand = if ($env:AWX_ROOT) { $env:AWX_ROOT } else { $null }
+  if (-not $cand -and $PSScriptRoot) {
+    try { . (Join-Path $PSScriptRoot 'AwxPaths.ps1'); $cand = Resolve-AwxPath -Key 'repo.root' } catch {}
+  }
+  if ($cand -and (Test-Path -LiteralPath (Join-Path $cand 'AGENTS.md'))) { $Root = $cand }
 }
 
+# Allowed = models expected live on this host (`ollama ls`, default 11434).
+# Synced to live inventory 2026-11-09: heavy 14GB quant removed -> IQ2_XXS(9GB);
+# gemma4:31b, qwen3.6:27b, nomic-embed-text, qwen3-embedding:latest, bge-m3,
+# qwen2.5:32b, qwen2.5:14b no longer installed on this host.
 $Allowed = @(
-  'smtek/Qwen3.8-27B:Q3_K_XL',
+  'smtek/Qwen3.8-27B:IQ2_XXS',
   'qwen3-embedding:4b',
-  'qwen3.8:27b',
-  'gemma4:31b',
-  'qwen3.6:27b',
   'gemma4:12b',
   'qwen3.5:9b',
-  'gemma4:latest',
   'gemma4:26b',
-  'nomic-embed-text:latest',
-  'qwen3-embedding:latest',
-  'bge-m3:latest',
   'qwen3-vl:8b'
 )
 
@@ -44,8 +49,8 @@ $BannedDefaults = @(
 $RoleExpect = @{
   fast   = 'qwen3.5:9b'
   chat   = 'gemma4:26b'
-  judge  = 'smtek/Qwen3.8-27B:Q3_K_XL'
-  coder  = 'smtek/Qwen3.8-27B:Q3_K_XL'
+  judge  = 'smtek/Qwen3.8-27B:IQ2_XXS'
+  coder  = 'smtek/Qwen3.8-27B:IQ2_XXS'
   vision = 'qwen3-vl:8b'
   embed  = 'qwen3-embedding:4b'
 }
@@ -153,19 +158,19 @@ foreach ($f in $scanFiles) {
   if ($rel -match 'application-llm\.yaml') {
     foreach ($pair in @(
       @{k='fast'; v='qwen3.5:9b'},
-      @{k='judge'; v='smtek/Qwen3.8-27B:Q3_K_XL'},
-      @{k='coder'; v='smtek/Qwen3.8-27B:Q3_K_XL'},
+      @{k='judge'; v='smtek/Qwen3.8-27B:IQ2_XXS'},
+      @{k='coder'; v='smtek/Qwen3.8-27B:IQ2_XXS'},
       @{k='chat'; v='gemma4:26b'},
       @{k='vision'; v='qwen3-vl:8b'}
     )) {
       if ($pair.k -eq 'fast' -and $text -notmatch [regex]::Escape('LLM_FAST_MODEL:qwen3.5:9b')) {
         Fail "$rel missing LLM_FAST_MODEL:qwen3.5:9b"
       }
-      if ($pair.k -eq 'judge' -and $text -notmatch [regex]::Escape('LLM_JUDGE_MODEL:smtek/Qwen3.8-27B:Q3_K_XL')) {
-        Fail "$rel missing LLM_JUDGE_MODEL:smtek/Qwen3.8-27B:Q3_K_XL"
+      if ($pair.k -eq 'judge' -and $text -notmatch [regex]::Escape('LLM_JUDGE_MODEL:smtek/Qwen3.8-27B:IQ2_XXS')) {
+        Fail "$rel missing LLM_JUDGE_MODEL:smtek/Qwen3.8-27B:IQ2_XXS"
       }
-      if ($pair.k -eq 'coder' -and $text -notmatch [regex]::Escape('LLM_CODER_MODEL:smtek/Qwen3.8-27B:Q3_K_XL')) {
-        Fail "$rel missing LLM_CODER_MODEL:smtek/Qwen3.8-27B:Q3_K_XL"
+      if ($pair.k -eq 'coder' -and $text -notmatch [regex]::Escape('LLM_CODER_MODEL:smtek/Qwen3.8-27B:IQ2_XXS')) {
+        Fail "$rel missing LLM_CODER_MODEL:smtek/Qwen3.8-27B:IQ2_XXS"
       }
       if ($pair.k -eq 'chat' -and $text -notmatch [regex]::Escape('LLM_CHAT_MODEL:gemma4:26b') -and $text -notmatch [regex]::Escape('chat-model: ${LLM_CHAT_MODEL:gemma4:26b}')) {
         # soft: chat often already gemma4:26b
@@ -179,23 +184,28 @@ foreach ($f in $scanFiles) {
   }
 
   if ($rel -match 'api-routing\.yaml') {
-    if ($text -notmatch [regex]::Escape('smtek/Qwen3.8-27B:Q3_K_XL')) {
-      Fail "$rel missing Q3_K_XL"
+    if ($text -notmatch [regex]::Escape('smtek/Qwen3.8-27B:IQ2_XXS')) {
+      Fail "$rel missing IQ2_XXS"
     } else {
-      Ok "$rel contains Q3_K_XL"
+      Ok "$rel contains IQ2_XXS"
     }
   }
 }
 
-# 4) AGENTS lock marker
-$agents = Join-Path $Root 'AGENTS.md'
-if (Test-Path -LiteralPath $agents) {
-  $at = Get-Content -LiteralPath $agents -Raw
-  if ($at -match 'DEMO1-OLLAMA-MODEL-LOCK') { Ok 'AGENTS.md has DEMO1-OLLAMA-MODEL-LOCK' }
-  else { Fail 'AGENTS.md missing DEMO1-OLLAMA-MODEL-LOCK section' }
-} else {
-  Fail 'AGENTS.md not found'
+# 4) Ollama lock marker — section moved AGENTS.md -> docs/agents-rules (MAP.md 2026-10-04)
+$lockDocs = @(
+  (Join-Path $Root 'docs\agents-rules\DEMO1-OLLAMA-MODEL-LOCK.md'),
+  (Join-Path $Root 'AGENTS.md')
+)
+$markerFound = $false
+foreach ($ld in $lockDocs) {
+  if (Test-Path -LiteralPath $ld) {
+    $lt = Get-Content -LiteralPath $ld -Raw
+    if ($lt -match 'DEMO1-OLLAMA-MODEL-LOCK') { $markerFound = $true; break }
+  }
 }
+if ($markerFound) { Ok 'DEMO1-OLLAMA-MODEL-LOCK section present' }
+else { Fail 'DEMO1-OLLAMA-MODEL-LOCK section missing (docs/agents-rules + AGENTS.md)' }
 
 if ($fail -eq 0) {
   Write-Host "RESULT=PASS" -ForegroundColor Green

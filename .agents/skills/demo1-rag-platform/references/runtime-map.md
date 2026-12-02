@@ -2,8 +2,8 @@
 
 ## Verified In This Checkout
 
-- CWD: `C:\AbandonWare\demo-1\demo-1\src`
-- Existing repo-local skills: `.agents/skills/context-purity-vector-memory`, `.agents/skills/judge-recovery`
+- CWD: `<repo>`
+- Existing repo-local skills: `.agents/skills/context-purity-vector-memory` (REMOVED/not installed 2026-11-02 audit), `.agents/skills/judge-recovery` (REMOVED/not installed 2026-11-02 audit)
 - Root build files: `settings.gradle`, `settings.gradle.kts`, `build.gradle.kts`, `app/build.gradle.kts`
 - Root `settings.gradle` includes `:app`; `:demo-1` and `:lms-core` are gated by `includeLegacyModules`.
 - Root `build.gradle.kts` sets Java 17, Spring Boot 3.3.4, and `dev.langchain4j:langchain4j` plus `langchain4j-open-ai` at `1.0.1`.
@@ -11,7 +11,7 @@
   - main Java: `main/java`
   - main resources: `main/resources`
   - tests: `src/test/java`, `src/test/resources`
-- `app/build.gradle.kts` compiles `app/src/main/java_clean` and resources from `app/src/main/resources`.
+- `app/build.gradle.kts:44–56` explicitly empties app main/test Java and resources. Legacy app files are reference-only; `:app:classes`/`:app:test NO-SOURCE` do not verify the root runtime.
 - `gradlew`, `gradlew-real`, `verify_boot.sh`, `verify_boot_plus.sh`, `tools/run_build_error_miner.sh`, and `tools/build_error_miner.py` exist.
 - No `*.zip` was present at the repo root during the skill creation pass.
 - No `package.json` or `next.config.*` was found inside this `src` checkout during the skill creation pass.
@@ -29,12 +29,11 @@ evidence_needed: orchestration/run_pipeline.sh / verify with Test-Path orchestra
 
 ## Useful Verification Commands
 
-Run from `C:\AbandonWare\demo-1\demo-1\src` unless a command proves another root:
+Run from `<repo>` unless a command proves another root:
 
 ```powershell
 .\gradlew.bat projects --no-daemon
 .\gradlew.bat compileJava --no-daemon -x test
-.\gradlew.bat :app:classes --no-daemon -x test
 .\gradlew.bat bootJar --no-daemon -x test
 bash verify_boot.sh
 bash verify_boot_plus.sh
@@ -55,7 +54,7 @@ If `bash` is unavailable, report it as environment evidence and use Gradle comma
 
 - Naver: `main/java/com/example/lms/service/NaverSearchService.java`
 - Brave: `main/java/com/example/lms/service/web/BraveSearchService.java`
-- Web fusion/orchestration: `main/java/com/example/lms/service/rag/orchestrator/UnifiedRagOrchestrator.java`
+- Main retrieval: `ChatWorkflow` → `main/java/com/example/lms/service/rag/HybridRetriever.java` → fixed/dynamic handler chain. `main/java/com/example/lms/service/rag/orchestrator/UnifiedRagOrchestrator.java` is a separate orchestration surface; its fixture/probe success is not main wiring proof.
 - Debug/trace: `main/java/com/example/lms/debug/DebugEventStore.java`, `main/java/com/example/lms/search/TraceStore.java`
 
 Patch missing-key behavior as provider disabled with reason. Never turn blank, dummy, `sk-local`, `test`, `changeme`, or unresolved `${...}` into a successful external credential.

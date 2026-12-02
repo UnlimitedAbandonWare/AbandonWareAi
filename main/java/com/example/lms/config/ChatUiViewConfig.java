@@ -15,6 +15,7 @@ import org.springframework.web.servlet.ViewResolver;
 import org.springframework.web.util.HtmlUtils;
 
 import org.jsoup.Jsoup;
+import org.jsoup.nodes.Document;
 import org.jsoup.nodes.Element;
 
 import java.nio.charset.StandardCharsets;
@@ -27,27 +28,42 @@ import java.util.regex.Matcher;
 
 @Configuration
 public class ChatUiViewConfig {
+    @org.springframework.beans.factory.annotation.Value("${nova.guest-demo.enabled:false}")
+    private boolean guestDemoEnabled;
 
     @Bean
     public ViewResolver chatUiResourceViewResolver() {
-        return new ChatUiResourceViewResolver();
+        return new ChatUiResourceViewResolver(guestDemoEnabled);
     }
 
     private static final class ChatUiResourceViewResolver implements ViewResolver, Ordered {
-        private static final View CHAT_UI = new ClasspathHtmlView("templates/chat-ui.html");
+        private final View CHAT_UI;
+        private ChatUiResourceViewResolver(boolean guestDemoEnabled) {
+            CHAT_UI = new ClasspathHtmlView("templates/chat-ui.html", guestDemoEnabled);
+        }
+        private static final View SETTINGS = new ClasspathHtmlView("templates/settings.html");
+        private static final View MODEL_SETTINGS = new ClasspathHtmlView("templates/model-settings.html");
         private static final View LOGIN = new ClasspathHtmlView("templates/login.html");
         private static final View INDEX = new ClasspathHtmlView("templates/index.html");
+        private static final View DASHBOARD = new ClasspathHtmlView("templates/dashboard.html");
         private static final View HARMONY_DASHBOARD = new ClasspathHtmlView("templates/harmony-dashboard.html");
         private static final View DEBUG_EVENTS = new ClasspathHtmlView("templates/debug-events.html");
+        private static final View TRACE_SNAPSHOTS = new ClasspathHtmlView("templates/trace-snapshots.html");
+        private static final View PIPELINE_STATUS = new ClasspathHtmlView("templates/pipeline-status.html");
 
         @Override
         public View resolveViewName(String viewName, Locale locale) {
             return switch (viewName) {
                 case "chat-ui" -> CHAT_UI;
+                case "settings" -> SETTINGS;
+                case "model-settings" -> MODEL_SETTINGS;
                 case "login" -> LOGIN;
                 case "index" -> INDEX;
+                case "dashboard" -> DASHBOARD;
                 case "harmony-dashboard" -> HARMONY_DASHBOARD;
                 case "debug-events" -> DEBUG_EVENTS;
+                case "trace-snapshots" -> TRACE_SNAPSHOTS;
+                case "pipeline-status" -> PIPELINE_STATUS;
                 default -> null;
             };
         }
@@ -61,10 +77,16 @@ public class ChatUiViewConfig {
     private static final class ClasspathHtmlView implements View {
         private final String path;
         private final ClassPathResource resource;
+        private final boolean guestDemoEnabled;
 
         private ClasspathHtmlView(String path) {
+            this(path, false);
+        }
+
+        private ClasspathHtmlView(String path, boolean guestDemoEnabled) {
             this.path = path;
             this.resource = new ClassPathResource(path);
+            this.guestDemoEnabled = guestDemoEnabled;
         }
 
         @Override
@@ -84,10 +106,14 @@ public class ChatUiViewConfig {
             response.setContentType(MediaType.TEXT_HTML_VALUE);
             String html = StreamUtils.copyToString(resource.getInputStream(), StandardCharsets.UTF_8);
             if ("templates/chat-ui.html".equals(path)) {
-                html = renderChatUiHtml(html, model, request);
+                html = renderChatUiHtml(html, model, request, guestDemoEnabled);
             } else if ("templates/login.html".equals(path)) {
                 html = renderLoginHtml(html, model, request);
-            } else if ("templates/debug-events.html".equals(path)) {
+            } else if ("templates/model-settings.html".equals(path)) {
+                html = renderModelSettingsHtml(html, model, request);
+            } else if ("templates/index.html".equals(path) || "templates/dashboard.html".equals(path)) {
+                html = html.replace("        <!-- CSRF_INPUT -->", csrfHiddenInput(model, request));
+            } else if ("templates/debug-events.html".equals(path) || "templates/settings.html".equals(path)) {
                 html = renderCsrfMeta(html, model, request);
             }
             response.getWriter().write(html);
@@ -96,19 +122,48 @@ public class ChatUiViewConfig {
         private static String renderChatUiHtml(
                 String html,
                 Map<String, ?> model,
-                HttpServletRequest request) {
+                HttpServletRequest request,
+                boolean guestDemoEnabled) {
             // This application deliberately uses classpath views (no Thymeleaf runtime).
             // Project the few server-owned values through an HTML parser, not regex conditions.
             var document = Jsoup.parse(html);
             document.outputSettings().prettyPrint(false);
+            if (!guestDemoEnabled) document.select("#nova-guest-banner, script[src='/demo/nova/banner.js']").remove();
+            Object requestBudget = model.get("chatRequestBudgetMs");
+            if (requestBudget instanceof Number budget && budget.longValue() > 0) {
+                document.select("meta[name=chat-request-budget-ms]")
+                        .attr("content", Long.toString(budget.longValue()));
+            }
             String surface = "compact".equals(model.get("chatSurface")) ? "compact" : "web";
             document.body().attr("data-chat-surface", surface);
             if (!Boolean.TRUE.equals(model.get("chatDiagnosticsEnabled"))) {
                 document.select("[data-admin-diagnostics]").remove();
             }
+            if (Boolean.FALSE.equals(model.get("chatTraceDockShell"))) {
+                document.select("[data-trace-dock]").remove();
+            } else {
+                document.select("[data-trace-dock]").attr("data-diagnostics-read",
+                        Boolean.TRUE.equals(model.get("chatDiagnosticsReadAllowed")) ? "true" : "false");
+            }
             if ("compact".equals(surface)) document.select(".conversation-sidebar").remove();
             String selected = currentModel(model);
-            document.select("[data-current-model], #modelStatus").forEach(element -> element.text(selected));
+            String selectedLabel = "chatgpt-oauth:gpt-6.2-sol".equals(selected)
+                    ? "GPT-6.2 Sol · OAuth" : selected;
+            document.select("[data-current-model], #modelStatus")
+                    .forEach(element -> element.attr("data-model-id", selected).text(selectedLabel));
+            renderModelSelect(document, model, selected);
+            // No inert template expressions may survive the explicit projection.
+            for (Element element : document.getAllElements()) {
+                for (var attribute : new ArrayList<>(element.attributes().asList())) {
+                    if (attribute.getKey().startsWith("th:") || attribute.getKey().equals("xmlns:th")) {
+                        element.removeAttr(attribute.getKey());
+                    }
+                }
+            }
+            return renderCsrfMeta(document.outerHtml(), model, request);
+        }
+
+        private static void renderModelSelect(Document document, Map<String, ?> model, String selected) {
             Element select = document.getElementById("modelSelect");
             if (select != null) {
                 select.empty();
@@ -119,15 +174,33 @@ public class ChatUiViewConfig {
                     if (id.equals(selected)) option.attr("selected", "");
                 }
             }
-            // No inert template expressions may survive the explicit projection.
-            for (Element element : document.getAllElements()) {
-                for (var attribute : new ArrayList<>(element.attributes().asList())) {
-                    if (attribute.getKey().startsWith("th:") || attribute.getKey().equals("xmlns:th")) {
-                        element.removeAttr(attribute.getKey());
-                    }
-                }
+        }
+
+        private static String renderModelSettingsHtml(String html, Map<String, ?> model, HttpServletRequest request) {
+            Document document = Jsoup.parse(html);
+            document.outputSettings().prettyPrint(false);
+            String selected = stringValue(model.get("currentModel"));
+            var choices = new LinkedHashSet<>(modelIds(model.get("oauthModels")));
+            choices.addAll(modelIds(model.get("models")));
+            Element select = document.getElementById("defaultModel");
+            if (choices.isEmpty()) {
+                select.appendElement("option").attr("disabled", "").text("No models available");
+                document.select("button[type=submit]").attr("disabled", "");
             }
-            return renderCsrfMeta(document.outerHtml(), model, request);
+            for (String id : choices) {
+                Element option = select.appendElement("option").attr("value", id).text(id);
+                if (id.equals(selected)) option.attr("selected", "");
+            }
+            document.selectFirst("[data-active-model-text]").text(selected);
+            document.selectFirst("[data-default-model-text]").text(stringValue(model.get("defaultModel")));
+            document.selectFirst("[data-llm-provider-text]").text(stringValue(model.get("llmProvider")));
+            document.selectFirst("[data-remote-model-selection-text]").text(
+                    Boolean.TRUE.equals(model.get("allowRemoteModelSelection")) ? "enabled" : "disabled");
+            String success = stringValue(model.get("successMessage"));
+            String error = stringValue(model.get("errorMessage"));
+            if (!success.isEmpty()) document.selectFirst(".alert-success").removeAttr("hidden").text(success);
+            if (!error.isEmpty()) document.selectFirst(".alert-danger").removeAttr("hidden").text(error);
+            return document.outerHtml().replace("<!-- CSRF_INPUT -->", csrfHiddenInput(model, request));
         }
 
         private static String renderLoginHtml(String html,

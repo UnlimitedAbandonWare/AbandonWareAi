@@ -37,6 +37,44 @@ class NovaNoiseTurboFilterTest {
     }
 
     @Test
+    void surfacesFirstDimensionMismatchThenSuppressesRepeats() {
+        LoggerContext context = new LoggerContext();
+        try {
+            Logger logger = context.getLogger("com.example.lms.service.embedding.OllamaEmbeddingModel");
+            NovaNoiseTurboFilter filter = new NovaNoiseTurboFilter();
+            Object[] params = new Object[] { 4096, 1536 };
+
+            FilterReply first = filter.decide(null, logger, Level.WARN,
+                    "dimension mismatch in embedding vector: expected {} got {}", params, null);
+            FilterReply second = filter.decide(null, logger, Level.WARN,
+                    "dimension mismatch in embedding vector: expected {} got {}", params, null);
+
+            assertEquals(FilterReply.NEUTRAL, first);
+            assertEquals(FilterReply.DENY, second);
+            assertEquals("4096>1536", TraceStore.get("nova.embed.dimMismatch.last"));
+        } finally {
+            context.stop();
+        }
+    }
+
+    @Test
+    void keepsSmallerActualDimensionMismatchVisible() {
+        LoggerContext context = new LoggerContext();
+        try {
+            Logger logger = context.getLogger("com.example.lms.service.embedding.OllamaEmbeddingModel");
+            NovaNoiseTurboFilter filter = new NovaNoiseTurboFilter();
+            Object[] params = new Object[] { 256, 1536 };
+
+            FilterReply reply = filter.decide(null, logger, Level.WARN,
+                    "dimension mismatch in embedding vector: expected {} got {}", params, null);
+
+            assertEquals(FilterReply.NEUTRAL, reply);
+        } finally {
+            context.stop();
+        }
+    }
+
+    @Test
     void deniesTomcatDispatcherServletSseClientDisconnectError() {
         LoggerContext context = new LoggerContext();
         try {

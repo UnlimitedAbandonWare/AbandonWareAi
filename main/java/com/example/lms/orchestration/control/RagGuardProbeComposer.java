@@ -39,12 +39,44 @@ public final class RagGuardProbeComposer {
         if (hard != null) {
             return plan(hard.proposedAction(), true, lineageComplete, hard.reasonCode(), findings);
         }
+        RagControlFinding nonModelRelease = trustedNonModelRelease(findings);
+        if (nonModelRelease != null && lineage != LineageAssessment.CONFLICT) {
+            return plan(RagActionPlan.Action.DEGRADE, false, false,
+                    nonModelRelease.reasonCode(), findings);
+        }
         if (!lineageComplete) {
-            return plan(RagActionPlan.Action.HOLD, false, false,
-                    lineage == LineageAssessment.CONFLICT
-                            ? "runtime_lineage_conflict"
-                            : "runtime_lineage_missing",
-                    findings);
+            // lineage 충돌은 언제나 fail-closed. lineage 누락은 검증이 필요한 응답에서만
+            // 보류한다 — 검증 불필요 응답(인사·일반 대화)의 lineage 갭은 관측 한계일 뿐
+            // 답변 보류 사유가 아니다.
+            boolean verificationNotRequired = findings.stream().anyMatch(finding ->
+                    finding.stage() == RagControlFinding.Stage.VERIFICATION
+                            && "verification_not_required".equals(finding.reasonCode()));
+            if (lineage == LineageAssessment.CONFLICT || !verificationNotRequired) {
+                return plan(RagActionPlan.Action.HOLD, false, false,
+                        lineage == LineageAssessment.CONFLICT
+                                ? "runtime_lineage_conflict"
+                                : "runtime_lineage_missing",
+                        findings);
+            }
+            RagControlFinding selectedInGap = selectByAuthority(findings);
+            if (selectedInGap == null) {
+                return plan(RagActionPlan.Action.DEGRADE, false, false,
+                        "runtime_lineage_missing", findings);
+            }
+            RagActionPlan.Action proposed = selectedInGap.proposedAction();
+            if (proposed == RagActionPlan.Action.BLOCK || proposed == RagActionPlan.Action.HOLD) {
+                return plan(proposed, false, false, selectedInGap.reasonCode(), findings);
+            }
+            RiskBenefitExceptionGate.Decision gapDecision = riskBenefitExceptionGate.evaluate(
+                    proposed,
+                    selectedInGap.riskBenefitContext());
+            return plan(
+                    gapDecision.selectedAction(),
+                    false,
+                    false,
+                    "runtime_lineage_missing",
+                    findings,
+                    gapDecision);
         }
 
         RagControlFinding selected = selectByAuthority(findings);
@@ -62,6 +94,47 @@ public final class RagGuardProbeComposer {
                 selected.reasonCode(),
                 findings,
                 decision);
+    }
+
+    private RagControlFinding trustedNonModelRelease(List<RagControlFinding> findings) {
+        if (findings.stream().anyMatch(finding ->
+                finding.proposedAction() == RagActionPlan.Action.HOLD
+                        || finding.proposedAction() == RagActionPlan.Action.BLOCK)) return null;
+        long completeKeys = findings.stream()
+                .filter(finding -> finding.lineageStatus() == RagControlFinding.LineageStatus.COMPLETE)
+                .map(RagControlFinding::lineageKey).distinct().count();
+        if (completeKeys > 1) return null;
+        RagControlFinding approval = findings.stream()
+                .filter(finding -> finding.stage() == RagControlFinding.Stage.VERIFICATION)
+                .filter(this::isBoundNonModelFinding).findFirst().orElse(null);
+        if (approval == null) return null;
+        return findings.stream().anyMatch(finding ->
+                finding.stage() == RagControlFinding.Stage.LLM
+                        && isBoundNonModelFinding(finding)
+                        && approval.reasonCode().equals(finding.reasonCode())
+                        // Verification may carry additional terminal diagnostics. Compare the
+                        // body/request binding, rather than requiring identical diagnostic maps.
+                        && List.of("nonModelReleaseKind", "nonModelReleaseBodyHash",
+                                "nonModelReleaseRequestHash", "nonModelReleaseBound").stream()
+                                .allMatch(key -> java.util.Objects.equals(
+                                        approval.evidence().get(key), finding.evidence().get(key)))) ? approval : null;
+    }
+
+    private boolean isBoundNonModelFinding(RagControlFinding finding) {
+        var kind = RagControlRuntimeAdapter.NonModelRelease.fromReason(finding.reasonCode());
+        return kind != RagControlRuntimeAdapter.NonModelRelease.NONE
+                && "chat-workflow-runtime".equals(finding.sourceId())
+                && finding.authority() == RagControlFinding.Authority.VERIFICATION
+                && finding.evidenceStatus() == RagControlFinding.EvidenceStatus.OBSERVED
+                && finding.failureClass() == RagControlFinding.FailureClass.OBSERVABILITY_GAP
+                && finding.proposedAction() == RagActionPlan.Action.DEGRADE
+                && finding.lineageStatus() == RagControlFinding.LineageStatus.MISSING
+                && kind.name().equals(finding.evidence().get("nonModelReleaseKind"))
+                && Boolean.TRUE.equals(finding.evidence().get("nonModelReleaseBound"))
+                && String.valueOf(finding.evidence().get("nonModelReleaseBodyHash"))
+                        .matches("hash:[a-f0-9]{12}")
+                && String.valueOf(finding.evidence().get("nonModelReleaseRequestHash"))
+                        .matches("hash:[a-f0-9]{12}");
     }
 
     private RagActionPlan plan(

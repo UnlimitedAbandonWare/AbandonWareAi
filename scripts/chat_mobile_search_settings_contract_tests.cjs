@@ -1,0 +1,422 @@
+// Contract tests for the mobile continuity + search settings surfaces:
+//   - chat-workspace.css .composer-search full hit area and user-select:none
+//   - chat-ui.html / settings.html / settings-page.js template contracts
+//   - +new chat rescue-owner state retention (chat-settings-bridge.js + chat.js contract)
+//   - chat-mobile-continuity.js re-anchoring after owner re-verification
+// Run: node --test scripts/chat_mobile_search_settings_contract_tests.cjs
+const assert = require("node:assert/strict");
+const test = require("node:test");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const SRC = path.join(__dirname, "..");
+const RES = path.join(SRC, "main", "resources");
+const readSrc = (rel) => fs.readFileSync(path.join(SRC, ...rel.split("/")), "utf8");
+const readRes = (rel) => fs.readFileSync(path.join(RES, ...rel.split("/")), "utf8");
+
+const css = readRes("static/css/chat-workspace.css");
+const chatUi = readRes("templates/chat-ui.html");
+const settingsHtml = readRes("templates/settings.html");
+const settingsPage = readRes("static/js/settings-page.js");
+const chatSource = readRes("static/js/chat.js");
+const bridgeSource = readRes("static/js/chat-settings-bridge.js");
+const { installBridge } = require(path.join(RES, "static/js/chat-settings-bridge.js"));
+const { createChatMobileContinuity } = require(path.join(RES, "static/js/chat-mobile-continuity.js"));
+
+const OWNED_KEY = "chat.lastOwnedSession.v1";
+const CURRENT_KEY = "chat.currentSessionId";
+
+function cssDecls(selector) {
+  const needle = selector + " {";
+  const start = css.indexOf(needle);
+  assert.notEqual(start, -1, selector + " rule must exist in chat-workspace.css");
+  const close = css.indexOf("}", start);
+  assert.ok(close > start, selector + " must open a rule block");
+  return css.slice(start + needle.length, close);
+}
+
+test("the composer-search rescue chip keeps its full hit area and user-select:none", () => {
+  const chip = cssDecls(".chat-workspace .composer-search");
+  assert.match(chip, /position:\s*relative/, "chip anchors the covering input");
+  assert.match(chip, /min-height:\s*44px/, "chip keeps the 44px touch floor");
+  assert.match(chip, /min-width:\s*44px/, "chip keeps the 44px touch floor");
+  assert.match(chip, /user-select:\s*none/, "long-press must not start text selection");
+  assert.match(chip, /-webkit-user-select:\s*none/, "iOS long-press must not start text selection");
+  assert.match(chip, /touch-action:\s*manipulation/, "tap reaches the input, not the gesture layer");
+  const input = cssDecls(".chat-workspace .composer-search > input");
+  assert.match(input, /position:\s*absolute/, "the real checkbox covers the chip");
+  assert.match(input, /inset:\s*0/, "the checkbox covers the full chip box");
+  assert.match(input, /width:\s*100%/, "the checkbox covers the full chip width");
+  assert.match(input, /height:\s*100%/, "the checkbox covers the full chip height");
+  assert.match(input, /margin:\s*0/);
+  assert.match(input, /opacity:\s*0/, "the covering input stays invisible");
+  assert.match(input, /z-index:\s*1/, "the input wins the hit test inside the label");
+  assert.match(input, /cursor:\s*pointer/);
+  assert.ok(css.includes(".composer-search > input:checked + span"),
+    "checked styling stays bound to the covering input");
+  assert.ok(css.includes(".composer-search > input:focus-visible + span"),
+    "the focus ring stays bound to the covering input");
+});
+
+test("the composer icon buttons keep their 44px mobile hit area", () => {
+  const icon = cssDecls(".chat-app.chat-workspace .composer .icon");
+  assert.match(icon, /width:\s*44px/);
+  assert.match(icon, /height:\s*44px/);
+  assert.match(icon, /min-height:\s*44px/);
+});
+
+test("chat-ui keeps owner scope without exposing a search preference", () => {
+  assert.ok(chatUi.includes('<span id="googleSearchRescueToggle" data-owner-scope-only hidden></span>'));
+  assert.doesNotMatch(chatUi, /<input[^>]*id="googleSearchRescueToggle"|class="composer-search"/);
+});
+
+test("chat-ui loads the modules and anchors for the settings/continuity contract", () => {
+  for (const src of ["/js/chat.js", "/js/chat-model-picker.js",
+    "/js/chat-mobile-continuity.js", "/js/chat-settings-bridge.js"]) {
+    assert.ok(chatUi.includes(`src="${src}`), `chat-ui.html must load ${src}`);
+  }
+  for (const anchor of ['id="modelSelect"', 'id="modelSelectionMode"', 'id="executionModeSelect"',
+    'id="useRagToggle"', 'id="googleSearchRescueToggle"', 'id="newChatBtn"', 'id="chatRequestedModel"',
+    'data-current-model', 'data-session-mode-list', 'id="messageInput"', 'id="sendBtn"',
+    'id="chat-save-defaults"', 'id="modelBrowser"', 'id="modelBrowserTrigger"', 'id="historyPanel"']) {
+    assert.ok(chatUi.includes(anchor), `missing chat-ui anchor ${anchor}`);
+  }
+  assert.match(chatUi, /data-first-session-model="[^"]*chatgpt-oauth:gpt-6\.2-sol/,
+    "Sol 6.2 stays in the first-session candidate list");
+  assert.ok(!chatUi.includes("groq"), "Groq must never surface on the chat defaults");
+});
+
+test("settings page omits manual web search preferences", () => {
+  assert.doesNotMatch(settingsHtml, /data-preference="(?:searchMode|googleSearchRescueEnabled|alwaysSearchNaverBrave)"/);
+  assert.match(settingsHtml, /data-preference="useRag"/);
+  assert.ok(settingsHtml.includes('src="/js/settings-page.js'));
+});
+
+test("settings-page coerces rescue and Naver·Brave drafts to booleans and names them", () => {
+  assert.match(settingsPage, /googleSearchRescueEnabled:'[^']+'/, "names entry for the rescue key");
+  assert.match(settingsPage, /alwaysSearchNaverBrave:'[^']+'/, "names entry for the Naver·Brave key");
+  const booleans = settingsPage.match(/\[([^\]]*)\]\.includes\(key\)\)\s*return value === 'true'/);
+  assert.ok(booleans, "fieldValue must keep a boolean coercion list");
+  for (const key of ["'googleSearchRescueEnabled'", "'alwaysSearchNaverBrave'"]) {
+    assert.ok(booleans[1].includes(key), `fieldValue must coerce ${key} to a real boolean`);
+  }
+});
+
+test("the server contract accepts and defaults the alwaysSearchNaverBrave key", () => {
+  const service = readSrc("main/java/com/example/lms/service/ChatPreferenceService.java");
+  const defaults = readSrc("main/java/com/example/lms/config/ChatDefaultsProperties.java");
+  const dto = readSrc("main/java/com/example/lms/dto/ChatRequestDto.java");
+  const guard = readSrc("main/java/com/example/lms/service/guard/GuardContext.java");
+  const controller = readSrc("main/java/com/example/lms/api/ChatPreferencesController.java");
+  assert.match(service, /"alwaysSearchNaverBrave"/, "server preference keys accept the flag");
+  assert.match(service, /case "useRag", "useWebSearch", "googleSearchRescueEnabled", "chatTraceEnabled", "alwaysSearchNaverBrave"/,
+    "the flag validates as a boolean preference");
+  assert.match(defaults, /private Boolean alwaysSearchNaverBrave/, "server factory default declares the flag");
+  assert.match(defaults, /values\.put\("alwaysSearchNaverBrave"/, "factory defaults ship the flag to clients");
+  assert.match(dto, /alwaysSearchNaverBrave/, "the request DTO carries the flag");
+  assert.match(guard, /setAlwaysSearchNaverBrave/, "the guard context applies the flag");
+  assert.match(controller, /result\.put\("effective"/);
+  assert.match(controller, /result\.put\("factoryDefaults"/);
+});
+
+test("chat.js and the bridge keep the rescue owner contract anchors", () => {
+  for (const anchor of ["googleSearchRescueOwnerScopeId", "googleSearchRescueSessionId",
+    "rescueExplicit", "awx:rescue-owner-verified", "defaultChecked === true",
+    "persistControlSettings(storedControlSettings()?.source)"]) {
+    assert.ok(chatSource.includes(anchor), `chat.js must keep the ${anchor} contract`);
+  }
+  for (const anchor of ["rescueOwnerScopeId", "rescueInherited", "rescueExplicit",
+    "awx:rescue-owner-verified", "brain-state:session", "googleSearchRescueEnabled"]) {
+    assert.ok(bridgeSource.includes(anchor), `chat-settings-bridge.js must keep the ${anchor} contract`);
+  }
+});
+
+// ---- Functional harness ----------------------------------------------------
+
+function camel(name) {
+  return name.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+}
+
+function matches(el, sel) {
+  if (!el) return false;
+  if (sel === "*") return true;
+  const id = sel.match(/^#([\w-]+)$/);
+  if (id) return el.id === id[1];
+  const attr = sel.match(/^\[data-([\w-]+)(?:="([^"]*)")?\]$/);
+  if (attr) {
+    const key = camel(attr[1]);
+    return Object.hasOwn(el.dataset || {}, key)
+      && (attr[2] === undefined || String(el.dataset[key]) === attr[2]);
+  }
+  const cls = sel.match(/^\.([\w-]+)$/);
+  if (cls) return String(el.className || "").split(/\s+/).includes(cls[1]);
+  return el.tag === sel || el.tagName === sel.toUpperCase();
+}
+
+function query(root, sel, out = []) {
+  for (const child of root.children || []) {
+    if (matches(child, sel)) out.push(child);
+    query(child, sel, out);
+  }
+  return out;
+}
+
+function emit(node, event) {
+  const ev = typeof event === "string" ? { type: event } : event;
+  if (!ev.target) ev.target = node;
+  for (const fn of node.listeners?.[ev.type] || []) fn(ev);
+  if (ev.bubbles && node.parent) emit(node.parent, ev);
+}
+
+function node(tag) {
+  const el = {
+    tag,
+    tagName: String(tag).toUpperCase(),
+    id: "",
+    children: [],
+    parent: null,
+    parentElement: null,
+    attrs: {},
+    dataset: {},
+    listeners: {},
+    className: "",
+    value: "",
+    checked: false,
+    defaultChecked: false,
+    disabled: false,
+    hidden: false,
+    textContent: "",
+    title: "",
+    type: "",
+    options: null
+  };
+  el.setAttribute = (key, value) => { el.attrs[key] = String(value); };
+  el.getAttribute = (key) => (Object.hasOwn(el.attrs, key) ? el.attrs[key] : null);
+  el.addEventListener = (type, fn) => { (el.listeners[type] ||= []).push(fn); };
+  el.removeEventListener = (type, fn) => {
+    el.listeners[type] = (el.listeners[type] || []).filter(f => f !== fn);
+  };
+  el.dispatchEvent = (event) => { emit(el, event); return true; };
+  el.appendChild = (kid) => { kid.parent = el; kid.parentElement = el; el.children.push(kid); return kid; };
+  el.closest = (sel) => {
+    for (let n = el; n; n = n.parent) if (matches(n, sel)) return n;
+    return null;
+  };
+  el.querySelector = (sel) => query(el, sel)[0] || null;
+  el.querySelectorAll = (sel) => query(el, sel);
+  el.focus = () => {};
+  return el;
+}
+
+function document_() {
+  const doc = node("document");
+  doc.visibilityState = "visible";
+  doc.getElementById = (id) => query(doc, "*").find(n => n.id === id)
+    || query(doc, "*").find(n => n.attrs?.id === id) || null;
+  doc.createElement = (tag) => node(tag);
+  return doc;
+}
+
+function storage() {
+  const map = new Map();
+  return {
+    getItem: key => (map.has(key) ? map.get(key) : null),
+    setItem: (key, value) => map.set(key, String(value)),
+    removeItem: key => map.delete(key)
+  };
+}
+
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+function bridgeHarness({ effective, scope, sessionEntries = {}, ownerScopeOnly = false }) {
+  const doc = document_();
+  const place = (tag, id, init = {}) => {
+    const el = node(tag);
+    el.id = id;
+    Object.assign(el, init);
+    doc.appendChild(el);
+    return el;
+  };
+  const model = place("select", "modelSelect");
+  model.dataset.awxModelCatalogHydrated = "true";
+  const mode = place("select", "modelSelectionMode");
+  const exec = place("select", "executionModeSelect");
+  const search = place("select", "searchModeSelect");
+  const rag = place("input", "useRagToggle", { type: "checkbox", checked: true });
+  const rescue = ownerScopeOnly
+    ? place("span", "googleSearchRescueToggle", { dataset: { ownerScopeOnly: "" } })
+    : place("input", "googleSearchRescueToggle", { type: "checkbox" });
+  // chat-ui.html ships this toggle; the bridge must bind whether or not it manages it yet.
+  const naverBrave = place("input", "alwaysSearchNaverBraveToggle", { type: "checkbox" });
+  const save = place("button", "chat-save-defaults");
+  const statusEl = place("p", "chat-defaults-status");
+  const send = place("button", "sendBtn");
+  const input = place("textarea", "messageInput", { value: "draft" });
+  model.options = [{ value: "id-2" }, { value: "id-9" }];
+  mode.options = ["preferred", "strict", "auto", "oauth_api"].map(value => ({ value }));
+  exec.options = ["AUTO", "STRIKE", "SELF_ASK"].map(value => ({ value }));
+  search.options = ["AUTO", "OFF", "FORCE_LIGHT", "FORCE_DEEP"].map(value => ({ value }));
+  const sessionStorage = storage();
+  const localStorage = storage();
+  for (const [key, value] of Object.entries(sessionEntries)) sessionStorage.setItem(key, value);
+  const calls = [];
+  const snapshot = {
+    revision: 0, hash: "a".repeat(64), defaultsVersion: "test", overrides: {},
+    effective, factoryDefaults: effective,
+    sources: Object.fromEntries(Object.keys(effective).map(key => [key, "FACTORY"])),
+    ownerScopeId: scope
+  };
+  const win = {
+    document: doc, sessionStorage, localStorage, Event, CustomEvent,
+    addEventListener() {}, removeEventListener() {},
+    fetch: async (url, options = {}) => {
+      calls.push({ url, method: options.method || "GET" });
+      return { ok: true, redirected: false, json: async () => snapshot };
+    }
+  };
+  return { doc, win, model, mode, exec, search, rag, rescue, naverBrave,
+    save, statusEl, send, input, sessionStorage, localStorage, calls };
+}
+
+function continuityHarness({ ownerScope = "scope-1", sessionId = null, record = null } = {}) {
+  const doc = document_();
+  const win = node("window");
+  const localStorage = storage();
+  const sessionStorage = storage();
+  const rescue = doc.appendChild(node("input"));
+  rescue.id = "googleSearchRescueToggle";
+  if (ownerScope) rescue.dataset.rescueOwnerScopeId = ownerScope;
+  const modelSelect = doc.appendChild(node("select"));
+  modelSelect.id = "modelSelect";
+  modelSelect.value = "chatgpt-oauth:gpt-6.2-sol";
+  const badge = doc.appendChild(node("span"));
+  badge.id = "chatRequestedModel";
+  const status = doc.appendChild(node("span"));
+  status.id = "modelStatus";
+  const newChat = doc.appendChild(node("button"));
+  newChat.id = "newChatBtn";
+  const list = doc.appendChild(node("div"));
+  list.dataset.sessionModeList = "true";
+  if (sessionId) sessionStorage.setItem(CURRENT_KEY, String(sessionId));
+  if (record) localStorage.setItem(OWNED_KEY, JSON.stringify(record));
+  const calls = { refresh: [], select: [] };
+  win.refreshSessionList = async (reason) => { calls.refresh.push(reason); return true; };
+  win.selectSessionCandidate = async (id) => {
+    calls.select.push(id);
+    sessionStorage.setItem(CURRENT_KEY, String(id));
+    return true;
+  };
+  const instance = createChatMobileContinuity({
+    window: win, document: doc, localStorage, sessionStorage,
+    setTimeout: (fn) => { fn(); return 0; },
+    setInterval: () => 0, clearInterval: () => {},
+    queueMicrotask: (fn) => fn()
+  });
+  return { instance, doc, win, localStorage, sessionStorage,
+    rescue, modelSelect, badge, newChat, list, calls };
+}
+
+// ---- Functional contract ----------------------------------------------------
+
+test("public session events use the hidden owner scope without repeating a verified preference read", async () => {
+  const scope = "d".repeat(64);
+  const effective = { model: "id-2", modelSelectionMode: "preferred", executionMode: "AUTO",
+    useRag: true, googleSearchRescueEnabled: false };
+  const h = bridgeHarness({ effective, scope, ownerScopeOnly: true });
+  installBridge(h.win);
+  await tick();
+  assert.equal(h.rescue.dataset.rescueOwnerScopeId, scope);
+  const initialReads = h.calls.filter(call => call.method === "GET").length;
+  h.sessionStorage.setItem("chat.currentSessionId", "42");
+  h.doc.dispatchEvent({ type: "brain-state:session", detail: { sessionId: 42 } });
+  await tick();
+  assert.equal(h.calls.filter(call => call.method === "GET").length, initialReads);
+
+  delete h.rescue.dataset.rescueOwnerScopeId;
+  h.doc.dispatchEvent({ type: "brain-state:session", detail: { sessionId: 42 } });
+  await tick();
+  assert.equal(h.calls.filter(call => call.method === "GET").length, initialReads + 1);
+  assert.equal(h.rescue.dataset.rescueOwnerScopeId, scope);
+});
+
+test("a new chat keeps the verified rescue owner state through the bridge re-read", async () => {
+  const scope = "f".repeat(64);
+  const effective = { model: "id-2", modelSelectionMode: "preferred", executionMode: "AUTO",
+    searchMode: "AUTO", useRag: true, googleSearchRescueEnabled: true };
+  const h = bridgeHarness({ effective, scope });
+  let verifyEvents = 0;
+  h.doc.addEventListener("awx:rescue-owner-verified", () => { verifyEvents += 1; });
+  installBridge(h.win);
+  await tick();
+  assert.equal(h.calls.length, 1, "bridge reads the preference endpoint once");
+  assert.equal(h.model.dataset.awxSettingsBridge, "bound");
+  assert.equal(h.model.dataset.awxSettingsStatus, "server-applied");
+  assert.equal(h.model.dataset.awxSettingsReady, "ready");
+  assert.equal(h.rescue.checked, true, "server effective rescue preference is applied");
+  assert.equal(h.rescue.dataset.rescueOwnerScopeId, scope);
+  assert.equal(h.rescue.dataset.rescueInherited, "true");
+  assert.equal(verifyEvents, 1);
+  assert.equal(h.naverBrave.checked, false, "an unmanaged toggle is left untouched");
+
+  // chat.js startNewChatSession() resets the chip and drops the owner scope (chat.js:1664-1667)
+  h.rescue.checked = false;
+  delete h.rescue.dataset.rescueExplicit;
+  delete h.rescue.dataset.rescueOwnerScopeId;
+  h.sessionStorage.removeItem("chat.controlSettings");
+  h.doc.dispatchEvent({ type: "brain-state:session", detail: {} });
+  await tick();
+  assert.equal(h.calls.length, 2, "a new conversation re-reads the verified preferences");
+  assert.equal(h.rescue.dataset.rescueOwnerScopeId, scope, "owner scope is re-verified");
+  assert.equal(h.rescue.dataset.rescueInherited, "true");
+  assert.equal(h.rescue.checked, true,
+    "+새 대화 keeps the verified rescue state instead of a cleared chip");
+  assert.equal(verifyEvents, 2, "the bridge re-broadcasts owner verification for continuity");
+});
+
+test("a scoped rescue draft restores inside the same session after a reload", async () => {
+  const scope = "e".repeat(64);
+  const effective = { model: "id-2", modelSelectionMode: "preferred", executionMode: "AUTO",
+    searchMode: "AUTO", useRag: true, googleSearchRescueEnabled: true };
+  const h = bridgeHarness({ effective, scope, sessionEntries: {
+    "chat.currentSessionId": "s-9",
+    "chat.controlSettings": JSON.stringify({ model: "id-9", modelSelectionMode: "strict",
+      source: "user", googleSearchRescueEnabled: false,
+      googleSearchRescueOwnerScopeId: scope, googleSearchRescueSessionId: "s-9" })
+  } });
+  h.rescue.checked = true;
+  h.rescue.defaultChecked = true;
+  installBridge(h.win);
+  await tick();
+  assert.equal(h.rescue.checked, false, "the scoped draft wins over the server effective inside the session");
+  assert.equal(h.rescue.dataset.rescueExplicit, "true");
+  assert.equal(h.rescue.dataset.rescueOwnerScopeId, scope);
+  assert.equal(h.model.dataset.awxSettingsStatus, "session-preserved",
+    "the conversation keeps its explicit choice instead of a defaults replay");
+});
+
+test("a new chat clears the durable pointer but the re-verified owner re-anchors continuity", () => {
+  const h = continuityHarness({ sessionId: 42 });
+  h.instance.start();
+  let stored = JSON.parse(h.localStorage.getItem(OWNED_KEY));
+  assert.equal(stored.sessionId, "42");
+  assert.equal(stored.ownerScopeId, "scope-1");
+  assert.equal(h.badge.textContent, "chatgpt-oauth:gpt-6.2-sol",
+    "the requested-model badge keeps the pinned next-request model");
+
+  h.doc.dispatchEvent({ type: "click", target: h.newChat });
+  assert.equal(h.localStorage.getItem(OWNED_KEY), null, "new chat invalidates the durable pointer");
+
+  // chat.js clears the owner scope until the bridge re-verifies it (chat.js:1667).
+  delete h.rescue.dataset.rescueOwnerScopeId;
+  h.sessionStorage.setItem(CURRENT_KEY, "43");
+  assert.equal(h.instance.syncOwnedSession(), false,
+    "no durable write while the rescue owner is unverified");
+  assert.equal(h.localStorage.getItem(OWNED_KEY), null);
+
+  h.rescue.dataset.rescueOwnerScopeId = "scope-1";
+  h.doc.dispatchEvent({ type: "awx:rescue-owner-verified" });
+  stored = JSON.parse(h.localStorage.getItem(OWNED_KEY));
+  assert.equal(stored.sessionId, "43");
+  assert.equal(stored.ownerScopeId, "scope-1",
+    "the surviving rescue owner state re-anchors continuity for the new session");
+});

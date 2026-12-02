@@ -20,6 +20,7 @@ function Get-RagHttp { param($Url, $Method = 'GET', $Body = '')
     if ($Url.EndsWith('/api/version')) { return @{status=200;content='{"version":"0.32.13"}';contentType='application/json'} }
     if ($Url.EndsWith('/api/tags')) { return @{status=200;content='{"models":[]}';contentType='application/json'} }
     if ($Url.EndsWith('/chat-ui')) { return @{status=200;content=$script:page;contentType='text/html'} }
+    if ($Url.EndsWith('/chat')) { return @{status=200;content='<script src="/js/chat.js"></script>';contentType='text/html'} }
     return @{status=$script:validationStatus;content='{}';contentType='application/json'}
 }
 $script:owner = @{processId=42;processName='ollama.exe'}
@@ -133,9 +134,14 @@ Start-Sleep -Seconds 30
 # HTTPS remains opt-in, validates the served page, and CheckOnly never starts it.
 $script:httpsEnabled = $false
 $script:httpsStarts = 0
+$script:httpsListenerPresent = $false
+function Get-NetTCPConnection {
+    param($State, $LocalPort, $ErrorAction)
+    if ($script:httpsListenerPresent) { return [pscustomobject]@{LocalPort=$LocalPort} }
+}
 $script:remotePage = '<html>current-display</html>'
 function Test-RagHttpsOptIn { return $script:httpsEnabled }
-function Invoke-RagHttpsStart { param($PublicUrl,$BackendPort) $script:httpsStarts++ }
+function Invoke-RagHttpsStart { param($PublicUrl,$BackendPort,$RunDirectory) $script:httpsStarts++ }
 function Get-RagHttp { param($Url,$Method='GET',$Body='',$Headers=@{})
     if ($Url.EndsWith('/relay/poll')) {
         if ($Headers.Origin -ne 'http://127.0.0.1:18180' -or $Headers['X-Display-Client'] -ne '1') { return @{status=403;content='{}'} }
@@ -157,4 +163,235 @@ $script:producerConnected = $true
 Assert-RagTest ((Get-RagDisplayBrowserUrl 'http://127.0.0.1:18180').EndsWith('/meta/index.html')) 'existing Fold6 producer keeps ownership'
 $script:producerConnected = $false
 Assert-RagTest ((Get-RagDisplayBrowserUrl 'http://127.0.0.1:18180').EndsWith('/display/index.html')) 'unclaimed control remains available'
+# HTTPS helper crash/timeout must fail soft (2026-10-12 pipe-inheritance stall);
+# the remote-page mismatch still fails hard above.
+$script:httpsThrow = $true
+function Invoke-RagHttpsStart { param($PublicUrl,$BackendPort,$RunDirectory) if ($script:httpsThrow) { throw 'optional-https-start-timeout' }; $script:httpsStarts++ }
+$script:remotePage = '<html>current-display</html>'
+Assert-RagTest ((Ensure-RagDisplayHttps 'https://display.test/assets/display/index.html' 18180 -RunDirectory 'unused') -eq 'https-helper-timeout-or-failed') 'HTTPS helper failure fails soft'
+Assert-RagTest ((Ensure-RagDisplayHttps 'https://display.test/assets/display/index.html' 18180 -CheckOnly -RunDirectory 'unused') -eq 'tls-and-current-page-verified') 'CheckOnly still verifies the page without the helper'
+$script:httpsListenerPresent = $true
+Assert-RagTest ((Ensure-RagDisplayHttps 'https://display.test/assets/display/index.html' 18180 -RunDirectory 'unused') -eq 'tls-and-current-page-verified') 'helper warning still probes an existing HTTPS listener'
+$script:httpsThrow = $false
+# Stale launcher wrapper verdict: a healthy launcher refreshes launcher.log every
+# ~10s, so a quiet log past the thresholds marks a zombie (60s after a completed
+# result, 180s otherwise; wrapper start time when no log exists).
+$slFixture = Join-Path ([IO.Path]::GetTempPath()) ('rag-stale-test-' + [guid]::NewGuid().ToString('N'))
+$slRun = Join-Path $slFixture 'var\rag-launcher\20261012-050235-aaaaaaa1'
+New-Item -ItemType Directory -Path $slRun -Force | Out-Null
+try {
+    $now = Get-Date
+    @{status='listener-ready'} | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $slRun 'chat-ui-vibe-listener-18180.result.json') -Encoding UTF8
+    'done' | Set-Content -LiteralPath (Join-Path $slRun 'launcher.log') -Encoding UTF8
+    (Get-Item -LiteralPath (Join-Path $slRun 'launcher.log')).LastWriteTime = $now.AddSeconds(-65)
+    Assert-RagTest (Test-RagStaleLauncherRun -RunDirectory $slRun -ProcessStart $now.AddHours(-5) -Now $now) 'completed run with quiet log is stale'
+    (Get-Item -LiteralPath (Join-Path $slRun 'launcher.log')).LastWriteTime = $now.AddSeconds(-5)
+    Assert-RagTest (-not (Test-RagStaleLauncherRun -RunDirectory $slRun -ProcessStart $now.AddHours(-5) -Now $now)) '5s-fresh log keeps a live launcher safe'
+    Remove-Item -LiteralPath (Join-Path $slRun 'chat-ui-vibe-listener-18180.result.json') -Force
+    (Get-Item -LiteralPath (Join-Path $slRun 'launcher.log')).LastWriteTime = $now.AddSeconds(-30)
+    Assert-RagTest (-not (Test-RagStaleLauncherRun -RunDirectory $slRun -ProcessStart $now.AddHours(-5) -Now $now)) 'in-progress run under dead-quiet is protected'
+    (Get-Item -LiteralPath (Join-Path $slRun 'launcher.log')).LastWriteTime = $now.AddSeconds(-200)
+    Assert-RagTest (Test-RagStaleLauncherRun -RunDirectory $slRun -ProcessStart $now.AddHours(-5) -Now $now) 'log quiet beyond dead-quiet is stale without a result'
+    Remove-Item -LiteralPath (Join-Path $slRun 'launcher.log') -Force
+    Assert-RagTest (Test-RagStaleLauncherRun -RunDirectory $slRun -ProcessStart $now.AddSeconds(-200) -Now $now) 'logless wrapper aged past dead-quiet is stale'
+    Assert-RagTest (-not (Test-RagStaleLauncherRun -RunDirectory $slRun -ProcessStart $now.AddSeconds(-30) -Now $now)) 'fresh logless wrapper is protected'
+} finally {
+    Remove-Item -LiteralPath $slFixture -Recurse -Force -ErrorAction SilentlyContinue
+}
+# Parent filter: only a Start-*.bat cmd.exe wrapper may be reaped with the zombie.
+Assert-RagTest (Test-RagLauncherParentCmd -Name 'cmd.exe' -CommandLine 'cmd /c "C:\AbandonWare\demo-1\demo-1\src\Start-RAG.bat"') 'bat wrapper parent is reapable'
+Assert-RagTest (Test-RagLauncherParentCmd -Name 'cmd.exe' -CommandLine 'cmd /c "C:\AbandonWare\demo-1\demo-1\src\Start-Meta-Display.bat"') 'meta bat wrapper parent is reapable'
+Assert-RagTest (-not (Test-RagLauncherParentCmd -Name 'cmd.exe' -CommandLine 'cmd /c "C:\AbandonWare\demo-1\demo-1\src\Close-RAG.bat"')) 'unrelated bat is not reapable'
+Assert-RagTest (-not (Test-RagLauncherParentCmd -Name 'powershell.exe' -CommandLine 'cmd /c "C:\x\Start-RAG.bat"')) 'non-cmd parent is never reapable'
+# Execute the actual summary expressions. A parse-only check accepts "(if ...)"
+# as a command and misses its runtime CommandNotFoundException.
+$launcherAst = [System.Management.Automation.Language.Parser]::ParseFile($launcher, [ref]$null, [ref]$null)
+$summaryAssignment = $launcherAst.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+        $node.Left.Extent.Text -eq '$summary' -and $node.Right.Extent.Text.Contains('awx.rag_launcher_result.v1')
+}, $true) | Select-Object -First 1
+Assert-RagTest ($null -ne $summaryAssignment) 'ready summary expression found'
+function Get-RagEvidencePaths { param($RunDirectory) return @() }
+$caller = 'test'
+$runDirectory = 'C:\synthetic\run'
+$spring = @{processId=1;reuse=$false;port=18180}
+ $base = 'http://127.0.0.1:18180'
+ $managementUrl = 'http://127.0.0.1:18181/actuator/health'
+$chosenOllamaPort = 11434
+foreach ($case in @(@{wear=$false;meta=$true;role='dev';management=18181},
+        @{wear=$true;meta=$true;role='wear';management=18181},
+        @{wear=$false;meta=$false;role='rag';management=0})) {
+    $Wear=$case.wear; $MetaDisplay=$case.meta
+    . ([scriptblock]::Create($summaryAssignment.Extent.Text))
+    Assert-RagTest ($summary.role -eq $case.role) "ready summary role $($case.role)"
+    Assert-RagTest ($summary.ports.management -eq $case.management) "ready summary ports $($case.role)"
+}
+# Live-test marker gate: active marker holds launchers, expired/absent restores.
+$ltwFixture = Join-Path ([IO.Path]::GetTempPath()) ('rag-ltw-test-' + [guid]::NewGuid().ToString('N'))
+$ltwMarkerDir = Join-Path $ltwFixture 'var\live-test'
+New-Item -ItemType Directory -Path $ltwMarkerDir -Force | Out-Null
+$ltwMarker = Join-Path $ltwMarkerDir 'active.json'
+$priorLtwRoot = $script:RagRoot
+$script:RagRoot = $ltwFixture
+try {
+    Assert-RagTest (-not (Test-RagLiveTestWindow)) 'no live-test marker lets the launcher run'
+    @{untilKst=(Get-Date).AddHours(1).ToUniversalTime().ToString('o')} | ConvertTo-Json -Compress | Set-Content -LiteralPath $ltwMarker -Encoding UTF8
+    Assert-RagTest (Test-RagLiveTestWindow) 'active live-test marker holds the launcher'
+    @{untilKst=(Get-Date).AddMinutes(-1).ToUniversalTime().ToString('o')} | ConvertTo-Json -Compress | Set-Content -LiteralPath $ltwMarker -Encoding UTF8
+    Assert-RagTest (-not (Test-RagLiveTestWindow)) 'expired marker restores the launcher'
+    '{not json' | Set-Content -LiteralPath $ltwMarker -Encoding UTF8
+    Assert-RagTest (Test-RagLiveTestWindow) 'fresh corrupt marker errs on protecting a live test'
+    (Get-Item -LiteralPath $ltwMarker).LastWriteTime = (Get-Date).AddHours(-25)
+    Assert-RagTest (-not (Test-RagLiveTestWindow)) 'stale corrupt marker cannot block forever'
+} finally {
+    $script:RagRoot = $priorLtwRoot
+    Remove-Item -LiteralPath $ltwFixture -Recurse -Force -ErrorAction SilentlyContinue
+}
+$managedTokens = $null
+$managedParseErrors = $null
+$managedAst = [System.Management.Automation.Language.Parser]::ParseFile($launcher, [ref]$managedTokens, [ref]$managedParseErrors)
+Assert-RagTest ($managedParseErrors.Count -eq 0) 'managed-main launcher parse clean'
+$managedParam = $managedAst.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.ParameterAst] -and
+        $node.Name.VariablePath.UserPath -eq 'ManagedMain'
+}, $true) | Select-Object -First 1
+$managedHelperFunction = $managedAst.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-RagManagedMain'
+}, $true) | Select-Object -First 1
+$managedLauncherFunction = $managedAst.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-RagLauncher'
+}, $true) | Select-Object -First 1
+Assert-RagTest ($null -ne $managedParam) 'managed-main parameter exposed'
+Assert-RagTest ($null -ne $managedHelperFunction) 'managed-main helper present'
+Assert-RagTest ($null -ne $managedLauncherFunction) 'launcher function present for managed-main route'
+$managedBranch = $managedLauncherFunction.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.IfStatementAst] -and
+        $node.Clauses.Count -gt 0 -and
+        $node.Clauses[0].Item1.Extent.Text -match '\$ManagedMain'
+}, $true) | Select-Object -First 1
+Assert-RagTest ($null -ne $managedBranch) 'managed-main route branch present'
+$managedCondition = [string]$managedBranch.Clauses[0].Item1.Extent.Text
+Assert-RagTest ($managedCondition -match '\$ManagedMain' -and $managedCondition -match '(?:-not\s+\$Wear|!\s*\$Wear)') 'managed-main route excludes wear'
+Assert-RagTest ([string]$managedBranch.Clauses[0].Item2.Extent.Text -match 'Invoke-RagManagedMain') 'managed-main branch invokes helper'
+$managedLauncherBody = [string]$managedLauncherFunction.Body.Extent.Text
+$managedCallIndex = $managedLauncherBody.IndexOf('Invoke-RagManagedMain')
+$legacyServicesIndex = $managedLauncherBody.IndexOf('Invoke-RagServices')
+Assert-RagTest ($managedCallIndex -ge 0 -and $legacyServicesIndex -ge 0 -and $managedCallIndex -lt $legacyServicesIndex) 'managed launch branches before legacy startup'
+
+$managedFixture = Join-Path ([IO.Path]::GetTempPath()) ('rag-managed-route-test-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $managedFixture -Force | Out-Null
+try {
+    $script:RagRoot = $managedFixture
+    $script:RagTraceLog = Join-Path $managedFixture 'launcher-trace.jsonl'
+    $script:managedCalls = [Collections.Generic.List[object]]::new()
+    $script:managedLegacyEvents = [Collections.Generic.List[string]]::new()
+    $script:managedHelperExitCode = 0
+    function Invoke-RagManagedMain {
+        param([switch]$CheckOnly, [switch]$OpenBrowser)
+        $script:managedCalls.Add([pscustomobject]@{checkOnly=[bool]$CheckOnly;openBrowser=[bool]$OpenBrowser})
+        return $script:managedHelperExitCode
+    }
+    function Invoke-RagServices {
+        param($RequestedPort,$OllamaPort,$RunDirectory,$TimeoutSeconds,[switch]$CheckOnly,[switch]$MetaDisplay,[switch]$ForceRestart,[switch]$Wear,[switch]$Preload,[switch]$NoGpu,[switch]$NoReapConflicts)
+        $script:managedLegacyEvents.Add('invoke-rag-services')
+        throw 'managed-legacy-fallthrough'
+    }
+    function Get-Command {
+        param($Name,$ErrorAction)
+        $script:managedLegacyEvents.Add('get-command')
+        throw 'managed-legacy-fallthrough'
+    }
+    function Start-Process {
+        $script:managedLegacyEvents.Add('start-process')
+        throw 'managed-process-start-blocked'
+    }
+    function Stop-Process {
+        param($Id,[switch]$Force,$ErrorAction)
+        $script:managedLegacyEvents.Add('stop-process')
+        throw 'managed-process-stop-blocked'
+    }
+    function Start-RagOllama {
+        param($Port,$RunDirectory,$TimeoutSeconds)
+        $script:managedLegacyEvents.Add('start-rag-ollama')
+        throw 'managed-legacy-fallthrough'
+    }
+    function Start-RagSpring {
+        param($Port,$RunDirectory,$TimeoutSeconds)
+        $script:managedLegacyEvents.Add('start-rag-spring')
+        throw 'managed-legacy-fallthrough'
+    }
+    function Start-RagDevWatch {
+        param([switch]$MetaDisplay,$Port)
+        $script:managedLegacyEvents.Add('start-rag-devwatch')
+        throw 'managed-legacy-fallthrough'
+    }
+    function Clear-StaleRagLauncher {
+        $script:managedLegacyEvents.Add('clear-stale-launcher')
+        throw 'managed-legacy-fallthrough'
+    }
+    function Get-CimInstance { param($ClassName,$Filter,$ErrorAction) return $null }
+    function Set-RagManagedRouteState {
+        param([bool]$WearValue, [bool]$CheckOnlyValue, [bool]$OpenBrowserValue)
+        $script:ManagedMain = $true
+        $script:Wear = $WearValue
+        $script:CheckOnly = $CheckOnlyValue
+        $script:OpenBrowser = $OpenBrowserValue
+    }
+    $script:Port = 0
+    $script:OllamaPort = 0
+    $script:DevWatch = $false
+    $script:Preload = $false
+    $script:ForceRestart = $false
+    $script:MetaDisplay = $false
+    $script:NoGpu = $false
+    $script:UserRequestedRestart = $false
+    $script:NoReapConflicts = $false
+
+    Set-RagManagedRouteState -WearValue $false -CheckOnlyValue $false -OpenBrowserValue $false
+    $managedOut = @(Invoke-RagLauncher)
+    Assert-RagTest ($managedOut.Count -eq 1 -and [int]$managedOut[0] -eq 0) 'managed launch returns helper success'
+    Assert-RagTest ($script:managedCalls.Count -eq 1) 'managed launch selects helper once'
+    Assert-RagTest ($script:managedLegacyEvents.Count -eq 0) 'managed launch has no legacy fallthrough'
+    Assert-RagTest (-not (Test-Path -LiteralPath (Join-Path $managedFixture 'var\rag-launcher'))) 'managed launch skips legacy run directory creation'
+
+    $script:managedCalls.Clear()
+    $script:managedLegacyEvents.Clear()
+    Set-RagManagedRouteState -WearValue $false -CheckOnlyValue $true -OpenBrowserValue $true
+    $managedOut = @(Invoke-RagLauncher)
+    Assert-RagTest ($managedOut.Count -eq 1 -and [int]$managedOut[0] -eq 0) 'managed CheckOnly launch returns helper success'
+    Assert-RagTest ($script:managedCalls.Count -eq 1 -and $script:managedCalls[0].checkOnly) 'CheckOnly reaches the managed helper with its flag'
+    Assert-RagTest ($script:managedCalls[0].openBrowser) 'OpenBrowser reaches the managed helper with its flag'
+    Assert-RagTest ($script:managedLegacyEvents.Count -eq 0) 'managed CheckOnly launch has no legacy fallthrough'
+
+    $script:managedCalls.Clear()
+    $script:managedLegacyEvents.Clear()
+    $script:managedHelperExitCode = 23
+    Set-RagManagedRouteState -WearValue $false -CheckOnlyValue $false -OpenBrowserValue $false
+    $managedOut = @(Invoke-RagLauncher)
+    Assert-RagTest ($managedOut.Count -eq 1 -and [int]$managedOut[0] -eq 23) 'managed failure returns the helper exit code'
+    Assert-RagTest ($script:managedCalls.Count -eq 1) 'managed failure still selects helper once'
+    Assert-RagTest ($script:managedLegacyEvents.Count -eq 0) 'managed failure has no legacy fallthrough'
+
+    $script:managedCalls.Clear()
+    $script:managedLegacyEvents.Clear()
+    $script:managedHelperExitCode = 0
+    Set-RagManagedRouteState -WearValue $true -CheckOnlyValue $true -OpenBrowserValue $false
+    $managedOut = @(Invoke-RagLauncher)
+    Assert-RagTest ($script:managedCalls.Count -eq 0) 'wear launch does not select managed helper'
+    Assert-RagTest ($script:managedLegacyEvents -contains 'get-command') 'wear launch remains on legacy route'
+    Assert-RagTest ($managedOut.Count -eq 1 -and [int]$managedOut[0] -eq 1) 'blocked legacy probe returns launcher failure without process mutation'
+} finally {
+    $managedFixtureItem = Get-Item -LiteralPath $managedFixture -ErrorAction SilentlyContinue
+    $managedTempRoot = (Get-Item -LiteralPath ([IO.Path]::GetTempPath())).FullName
+    if ($managedFixtureItem -and $managedFixtureItem.Parent.FullName -ieq $managedTempRoot -and
+        $managedFixtureItem.Name -match '^rag-managed-route-test-[a-f0-9]{32}$' -and
+        -not ($managedFixtureItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Remove-Item -LiteralPath $managedFixtureItem.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
 Write-Output "PASS: $script:passed launcher behavior checks"

@@ -11,6 +11,11 @@ import com.example.lms.domain.enums.MemoryProfile;
 
 public interface ChatHistoryService {
 
+    /** Internal B boundary; callers own the enclosing origin/intent or USUM/receipt transaction. */
+    default Long appendMessageStrictReturningId(Long sessionId, String role, String content) {
+        throw new UnsupportedOperationException("strict_chat_persistence_required");
+    }
+
     int DEFAULT_SESSION_LIST_LIMIT = 50;
     int MAX_SESSION_LIST_LIMIT = 100;
     int DEFAULT_SESSION_DETAIL_LIMIT = 200;
@@ -142,6 +147,9 @@ public interface ChatHistoryService {
 
     ChatSession getSessionWithMessages(Long id);
 
+    /** Internal request settings/owner lookup; does not hydrate or modify messages. */
+    ChatSession getSessionForRequest(Long id);
+
     default ChatSession getSessionWithMessages(Long id, int requestedLimit) {
         ChatSession session = getSessionWithMessages(id);
         if (session == null || session.getMessages() == null) {
@@ -159,6 +167,32 @@ public interface ChatHistoryService {
     void deleteSession(Long id);
 
     List<String> getFormattedRecentHistory(Long sessionId, int limit);
+
+    /** Internal filtered history window; empty Optional means identity is unsupported. */
+    default Optional<List<RecentHistoryTurn>> getRecentHistoryWindow(Long sessionId, int limit) {
+        return Optional.empty();
+    }
+
+    /** Caller must admit the current session and message ID before reading private user rows. */
+    default Optional<UserHistoryWindow> getUserHistoryBefore(Long sessionId, Long messageId, int limit) {
+        return Optional.empty();
+    }
+
+    record UserHistoryWindow(List<RecentHistoryTurn> turns, boolean complete) {}
+
+    /** Service-only row identity, never a public response payload. */
+    record RecentHistoryTurn(Long messageId, String role, String content, int order) {
+        String formattedLine() {
+            String rawRole = role == null ? "user" : role;
+            String label = switch (rawRole.trim().toLowerCase(java.util.Locale.ROOT)) {
+                case "user" -> "User";
+                case "assistant" -> "Assistant";
+                case "system" -> "System";
+                default -> rawRole;
+            };
+            return label + ": " + (content == null ? "" : content.replaceAll("\\R", " "));
+        }
+    }
 
     Optional<String> getRollingSummary(Long sessionId);
 

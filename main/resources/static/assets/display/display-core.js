@@ -71,6 +71,8 @@
     429: ['rate-limited', '요청이 많습니다. 잠시 기다린 뒤 다른 질문을 보내 주세요.'],
     503: ['admission-unavailable', '현재 답변 서버를 사용할 수 없습니다. 서버 연결을 확인해 주세요.']
   };
+  const serverError = ['server-error', '답변을 가져오지 못했습니다. 잠시 후 서버 상태를 확인해 주세요.'];
+  const modelUnavailable = ['model-unavailable', '현재 답변 모델을 사용할 수 없습니다. 잠시 후 다시 시도해 주세요.'];
   function createClient(options = {}) {
     const fetchImpl = options.fetchImpl || globalThis.fetch.bind(globalThis);
     const setTimer = options.setTimer || setTimeout;
@@ -121,7 +123,7 @@
           const requestId = typeof requestHeader === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(requestHeader) ? requestHeader : id;
           state.metrics = { roundTripMs: Math.round(now() - started), httpStatus: res.status, requestId, sourceCount: 0 };
           if (!res.ok) {
-            const [code, message] = errors[res.status] || ['server-error', '답변을 가져오지 못했습니다. 잠시 후 서버 상태를 확인해 주세요.'];
+            let [code, message] = errors[res.status] || serverError;
             const retry = res.headers.get('Retry-After');
             const dateDelay = retry ? Math.ceil((Date.parse(retry) - Date.now()) / 1000) : NaN;
             const seconds = /^\d{1,5}$/.test(retry || '') ? Number(retry) : (Number.isFinite(dateDelay) && dateDelay > 0 ? dateDelay : null);
@@ -131,10 +133,26 @@
               cooldownTimer = setTimer(notify, Math.min(seconds * 1000 + 1, 2147483647));
               cooldownTimer?.unref?.();
             }
-            state.error = { code, message, retryAfterSeconds: seconds }; state.phase = 'ERROR'; return;
+            let reasonCode = null;
+            if (res.status === 503) {
+              try { const errBody = await res.json(); reasonCode = typeof errBody?.reasonCode === 'string' ? errBody.reasonCode : null; } catch (_) { reasonCode = null; }
+              if (seq !== generation) return;
+              if (reasonCode === 'model_unavailable' || reasonCode === 'provider_not_configured') [code, message] = modelUnavailable;
+            }
+            state.error = { code, message, retryAfterSeconds: seconds, ...(reasonCode ? { reasonCode } : {}) }; state.phase = 'ERROR'; return;
           }
           const dto = await res.json();
           if (seq !== generation) return;
+          const termination = dto && dto.generationTermination ? dto.generationTermination : null;
+          if (termination) {
+            let partial = null;
+            try { partial = (options.projectResponse || projectResponse)(dto); } catch (_) { partial = null; }
+            if (partial) { partial.incomplete = true; if (partial.sessionId !== null) state.sessionId = partial.sessionId; }
+            state.result = partial;
+            state.metrics.roundTripMs = Math.round(now() - started); state.metrics.sourceCount = partial ? partial.sources.length : 0;
+            const reason = typeof termination.reason === 'string' && termination.reason ? termination.reason : 'terminated';
+            state.error = { code: serverError[0], message: serverError[1], reasonCode: reason }; state.phase = 'ERROR'; return;
+          }
           const result = (options.projectResponse || projectResponse)(dto);
           state.result = result; if (result.sessionId !== null) state.sessionId = result.sessionId;
           state.metrics.roundTripMs = Math.round(now() - started); state.metrics.sourceCount = result.sources.length; state.phase = 'RESULT';

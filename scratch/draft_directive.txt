@@ -1,0 +1,110 @@
+@demo1-toolchain-auto-select
+# [ANTI-STOP] 이 지시서는 읽고 멈추지 마세요. 아래 작업을 실제로 수행하고 검증 결과를 도출해야 합니다.
+[DEVIN 지시서] 코덱스 세션 3대 병목 해소를 위한 고속 서브 배치(Sub-Tool.bat) 및 에이전트 쾌속 도구체인 구축 — 2026-10-04 23:55 KST
+파일 ID: PASTE_DEVIN_QUICK_SUB_TOOLING_20261004
+Project Root: C:\AbandonWare\demo-1\demo-1\src
+
+## 한 줄 목표
+코덱스 최근 세션의 3대 병목(명령 오타 P11, 좀비 저널/리스 충돌 P7, 패치 문맥 미스 P1)을 해소하고, 에이전트가 1초 내에 호출할 수 있는 원스톱 서브 배치(Sub-Tool.bat), Python 3.11 초경량 백엔드(scripts/agent_quick_subtool.py), Node.js v24 대용량 로그 스트리밍 스캐너(scripts/agent_fast_scan.mjs), 및 단위 테스트를 구축한다.
+
+## 사실 (2026-10-04 23:50 KST 확인)
+1. 최근 7일 179개 코덱스 세션 분석(verify_codex_recent_hotspots.py) 결과: 에이전트의 주 병목은 긴 명령어 작성 오타 P11, 미정리 저널/리스 충돌 P7(현재 stale journal 4개, expired lease 1개 방치), 패치 문맥 미스 P1임.
+2. 현재 BAT 생태계는 기동(Start-*.bat), 종합검증(Verify-*.bat), 진단(Doctor-*.bat) 중심이며, 단일 테스트·린트·해시·리스정리를 1초 내 수행하는 서브 도구 배치(Sub-*.bat)가 부재함.
+3. 런타임 환경: Python 3.11.15 및 Node.js v24.13.0 설치 확인 (Python stdlib 및 Node 24 ESM/스트리밍/util.parseArgs 즉시 활용 가능).
+4. 기준 파일 SHA12:
+   - `Verify-Codex-Hotspots.bat` (609 B, 61B7ED7450D2, 참고)
+   - `scripts/verify_codex_recent_hotspots.py` (11,947 B, EBBBD3B27042, 참고)
+   - `scripts/agent_scope_lease.py` (22,960 B, A940020B0BEF, 연동)
+   - `scripts/agent_signal_digest.py` (13,808 B, 7EBC9DF3A9E8, 연동)
+
+## 공통 규칙
+1. 작업 시작 전 반드시 `Set-Location C:\AbandonWare\demo-1\demo-1\src`를 실행한다.
+2. 제품 소스(Java/Spring/UI) 수정 금지 (STRICT_ZERO). 레포 루트 Sub-Tool.bat 및 scripts/ 신규 도구만 작성한다.
+3. Git 불허: push, add -A, add ., commit, remote 추가 불허. 파일과 테스트 결과로 검증한다.
+4. 보안: 환경변수 및 비밀값(Secret/Key/Token)을 노출하지 않는다.
+5. 인증: PROTO_OPEN 원칙 준수, 신규 권한 게이트를 만들지 않는다.
+6. lease: 작업 전 `agent_scope_lease.py check --path Sub-Tool.bat` 확인 후 진행.
+
+## DV1: 신규 서브 배치 파일 Sub-Tool.bat 작성
+- 대상: `Sub-Tool.bat` (레포지토리 루트 생성)
+- 내용:
+  1. 표준 Windows 배치: `@echo off`, `setlocal`, `cd /d "%~dp0"`.
+  2. 에이전트 모드 감지: `AWX_AGENT` 또는 `CI` 정의 시 `--json` 인자 자동 추가.
+  3. 대화형 제어: 인자가 있거나 에이전트 모드일 경우 pause 생략.
+  4. 인자 포워딩: `%*`를 `python -B "%~dp0scripts\agent_quick_subtool.py"`로 전달.
+  5. 무인자 호출 시 에이전트 퀵 헬프 출력 후 exit 0:
+     - `Sub-Tool.bat hash <files...>` : 파일 크기 및 SHA12 표 출력
+     - `Sub-Tool.bat lint <files...>` : Python/JSON/YAML/JS 즉시 구문 검사
+     - `Sub-Tool.bat test <fqcn_or_file>` : Java 단일 테스트 or Python 테스트 고속 실행
+     - `Sub-Tool.bat precheck <files...>` : 파일 상태/해시 프리체크 (P1 방어)
+     - `Sub-Tool.bat clean-stale` : 만료 리스/좀비 저널 안전 정리 (P7 방어)
+     - `Sub-Tool.bat scan-log <log>` : Node.js 고속 스트림 에러/경고 요약 (P11 방어)
+
+## DV2: Python 3.11 기반 초경량 백엔드 scripts/agent_quick_subtool.py 구현
+- 대상: `scripts/agent_quick_subtool.py` (신규 생성)
+- 내용:
+  1. 순수 파이썬 표준 라이브러리(argparse, hashlib, json, subprocess, py_compile, pathlib, sys).
+  2. 서브커맨드 구현:
+     - `hash`: 파일 존재여부, 크기(bytes), 줄 수, SHA12를 표 또는 JSON으로 0.05초 만에 출력.
+     - `lint`: `.py` (py_compile), `.json` (json.loads), `.yaml`/`.yml` (구문 검사), `.js`/`.mjs` (node -c if available). 에러 시 파일·라인·메시지 1줄 출력 및 exit 1.
+     - `test`: Java FQCN/.java는 `.\gradlew.bat :test --tests <FQCN> --no-daemon --console=plain` 실행 후 결과 요약 출력; `.py`는 `python -B -m unittest <file>` 실행.
+     - `precheck`: 대상 파일 SHA12, 라인 수 확인하여 `apply_patch` 전 문맥 불일치(P1) 예방.
+     - `clean-stale`: `agent_scope_lease.py reclaim-stale` 및 `work_journal.py close` 호출 연동 (P7 방어).
+     - `scan-log`: `agent_fast_scan.mjs`가 있으면 Node.js로 위임, 부재 시 Python 제너레이터 실행 (P11 방어).
+
+## DV3: Node.js v24 초고속 스트리밍 로그 스캐너 scripts/agent_fast_scan.mjs 구현
+- 대상: `scripts/agent_fast_scan.mjs` (신규 생성)
+- 내용:
+  1. Node.js v24 ESM 표준(readline, fs.createReadStream, util.parseArgs).
+  2. 대용량 세션 로그/JSONL(수십 MB) 파일에서 메모리 폭주 없이 스트리밍 파싱.
+  3. P11(명령 실패: `Cannot find path`, `Command failed`), P7(`goal-conflict`), `Exception`, `Error` 패턴 필터링하여 상위 10개 라인과 통계 0.1초 내 반환.
+  4. 독립 실행 지원: `node scripts/agent_fast_scan.mjs --file <경로> [--limit 10] [--json]`.
+
+## DV4: 단위 테스트 scripts/test_agent_quick_subtool.py 구현 및 전건 검증
+- 대상: `scripts/test_agent_quick_subtool.py` (신규 생성)
+- 내용:
+  1. `unittest.TestCase` 기반 격리 테스트:
+     - `test_hash_action`: 임시 파일 SHA12/바이트 계산 정합성 검증.
+     - `test_lint_python_and_json`: 정상 코드 PASS 및 문법 오류 코드 검출 검증.
+     - `test_precheck_metadata`: 임시 파일 메타데이터 정합성 검증.
+  2. 오프라인 실행 검증:
+     - `python -B scripts/test_agent_quick_subtool.py; "exit=$LASTEXITCODE"` (전체 PASS).
+     - `.\Sub-Tool.bat` 도움말 출력 확인.
+     - `.\Sub-Tool.bat hash scripts/agent_quick_subtool.py` 정상 실행 확인.
+     - `.\Sub-Tool.bat lint scripts/agent_quick_subtool.py` 정상 검증 확인.
+     - `node scripts/agent_fast_scan.mjs --help` 정상 동작 확인.
+
+## HOLD 조건
+1. 기존 Verify-Codex-Hotspots.bat 또는 Verify-RAG.bat과 이름/동작 간섭 시 HOLD.
+2. Sub-Tool.bat 실행 시 30초 이상 블로킹 발생 시 HOLD.
+3. Node.js 미지원 환경 시 Python 폴백 작동 확인 후 HOLD 해제.
+
+## ASK_ONCE
+1. Sub-Tool.bat 기본 출력을 대화형 시 텍스트 표, AWX_AGENT=1 또는 --json 시 JSON으로 둘 것인가?
+   - 권장 기본값: 대화형 시 간결한 텍스트 표, AWX_AGENT=1 지정 시 JSON.
+
+## 절대 금지
+1. 제품 소스(Java/Kotlin/UI) 수정 금지.
+2. Git 변경: push, add -A, add ., commit, remote 추가 금지.
+3. 세션 파일 및 DB 강제 삭제 금지 (읽기/안전 정리 API만 사용).
+4. 토큰, API 키 등 비밀값 노출 금지.
+5. PROTO_OPEN 규칙 임의 변경 금지.
+
+## Acceptance (수용 기준)
+1. 실행 못 한 항목은 NOT_RUN + 이유, PASS로 바꾸지 않는다.
+2. [PASS] `python -B scripts/test_agent_quick_subtool.py` 신규 테스트 전건 성공(exit 0).
+3. [PASS] `.\Sub-Tool.bat` 실행 시 도움말 정상 출력(exit 0).
+4. [PASS] `.\Sub-Tool.bat hash scripts/agent_quick_subtool.py` 12자리 해시/바이트 정상 출력.
+5. [PASS] `.\Sub-Tool.bat lint scripts/agent_quick_subtool.py` 구문 검사 성공.
+6. [PASS] `node scripts/agent_fast_scan.mjs --help` 정상 출력.
+7. [PASS] `scripts/agent_scope_lease.py check` 소스 리스 충돌 없이 작업 완료 및 해제.
+
+## 보고 형식
+외부 API: 0건 (로컬 Python/Node/Batch 전용)
+1. 수행 결과 요약 (DV1 ~ DV4 달성 상태)
+2. 신규 파일 목록 및 SHA12 해시 표
+3. test_agent_quick_subtool.py 테스트 실행 결과 로그
+4. Sub-Tool.bat hash 및 lint 실제 출력 스니펫
+5. 종료 상태 (DONE_OFFLINE)
+
+# [ANTI-STOP] 이 지시서는 읽고 멈추지 마세요. 위 작업을 실제로 수행하고 검증 결과를 도출해야 합니다.

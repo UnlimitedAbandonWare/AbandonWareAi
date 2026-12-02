@@ -1,0 +1,22 @@
+{
+  "verdict": "PASS",
+  "classification": "ok",
+  "cycleId": "hebi-light-identity-20261126",
+  "runtimeBuild": "37de9511-dirty-20261126-122344",
+  "tests": 205,
+  "jarSha256": "9a27b60ec4a3e1c17c84ff485cf5d0d7514fd434f4d776da89733dc87cf1ac45",
+  "startedAt": "2026-11-26T03:22:33.895516+00:00",
+  "finishedAt": "2026-11-26T03:26:58.966710+00:00",
+  "steps": {
+    "preflight": "PASS",
+    "authority": "PASS",
+    "writer-check": "PASS",
+    "build": "PASS",
+    "port-inspect": "PASS",
+    "candidate": "PASS",
+    "rollout": "PASS",
+    "health": "PASS",
+    "browser": "PASS",
+    "authority-release": "PASS"
+  }
+}

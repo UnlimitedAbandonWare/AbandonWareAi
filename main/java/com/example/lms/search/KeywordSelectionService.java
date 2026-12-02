@@ -1,5 +1,7 @@
 package com.example.lms.search;
 
+import java.util.regex.Pattern;
+
 import com.example.lms.infra.resilience.FriendShieldPatternDetector;
 import com.example.lms.infra.resilience.IrregularityProfiler;
 import com.example.lms.infra.resilience.AuxDownTracker;
@@ -79,6 +81,32 @@ public class KeywordSelectionService {
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private QueryTransformer queryTransformer;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ai.abandonware.nova.orch.aop.LlmRouterAspect llmRouterAspect;
+
+    @org.springframework.beans.factory.annotation.Value("${keyword-selection.api-first.enabled:true}")
+    private boolean apiFirstEnabled;
+
+    @org.springframework.beans.factory.annotation.Value("${keyword-selection.api-first.route:chatgpt-oauth:auto}")
+    private String apiFirstRoute;
+
+    @org.springframework.beans.factory.annotation.Value("${keyword-selection.api-first.timeout-ms:2500}")
+    private int apiFirstTimeoutMs;
+
+    @org.springframework.beans.factory.annotation.Value("${keyword-selection.api-first.max-tokens:512}")
+    private int apiFirstMaxTokens;
+
+    // Field initializer keeps plain-constructor unit tests on the legacy path;
+    // Spring overrides this with local-llm.enabled (YAML default true).
+    @org.springframework.beans.factory.annotation.Value("${local-llm.enabled:true}")
+    private boolean localLlmEnabled = true;
+
+    @org.springframework.beans.factory.annotation.Value("${llm.fast.base-url:${llm.base-url:}}")
+    private String auxLocalFastBaseUrl = "";
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.example.lms.config.LocalLlmProcessManager localLlmProcessManager;
 
     /**
      * Strip enclosing triple backtick code fences from a JSON string. LLMs
@@ -182,6 +210,103 @@ public class KeywordSelectionService {
             TraceStore.put("aux.keywordSelection.skipConversationLength", conversation == null ? 0 : conversation.length());
         } catch (Throwable suppressed) {
             traceSuppressed("diagnosticSmoke.skipTrace", suppressed);
+        }
+    }
+
+    /**
+     * API-first lane for the keyword-selection LLM call: one bounded registered
+     * cloud route via {@link ai.abandonware.nova.orch.aop.LlmRouterAspect#apiAttempt}
+     * (never enters local/auto fallback), then the local fast lane as the last
+     * resort. A blank API reply still degrades to the local lane; the existing
+     * blank/heuristic fallback below stays unchanged.
+     */
+    private String callKeywordSelectionModel(String prompt) {
+        ChatModel apiLane = apiLaneOrNull();
+        if (apiLane != null) {
+            long apiStarted = System.nanoTime();
+            try {
+                var apiResp = apiLane.chat(java.util.List.of(UserMessage.from(prompt)));
+                String out = apiResp == null || apiResp.aiMessage() == null
+                        || apiResp.aiMessage().text() == null ? "" : apiResp.aiMessage().text();
+                if (!out.isBlank()) {
+                    try {
+                        TraceStore.put("keywordSelection.apiLane.used", true);
+                        TraceStore.put("keywordSelection.apiLane.route",
+                                SafeRedactor.traceLabelOrFallback(apiFirstRoute, "api"));
+                        TraceStore.put("keywordSelection.apiLane.latencyMs",
+                                Math.max(0L, (System.nanoTime() - apiStarted) / 1_000_000L));
+                    } catch (RuntimeException traceFailure) {
+                        traceSuppressed("apiLane.trace", traceFailure);
+                    }
+                    return out;
+                }
+            } catch (RuntimeException apiFailure) {
+                try {
+                    TraceStore.put("keywordSelection.apiLane.failed", true);
+                    TraceStore.put("keywordSelection.apiLane.errorType", errorType(apiFailure));
+                } catch (RuntimeException traceFailure) {
+                    traceSuppressed("apiLane.failTrace", traceFailure);
+                }
+            }
+        }
+        if (!localAuxLaneUsable()) {
+            try {
+                TraceStore.put("keywordSelection.localLane.skipped", true);
+                TraceStore.put("keywordSelection.localLane.skipReason",
+                        localLlmEnabled ? "local_unavailable" : "local_disabled");
+            } catch (RuntimeException traceFailure) {
+                traceSuppressed("localLane.skipTrace", traceFailure);
+            }
+            return "";
+        }
+        return chatModel
+                .chat(java.util.List.of(UserMessage.from(prompt)))
+                .aiMessage()
+                .text();
+    }
+
+    /**
+     * Local fast-lane gate: when the managed local LLM is disabled or not READY,
+     * auxiliary calls fail fast to the existing heuristic fallback (blank result)
+     * instead of blocking on the fastChatModel connect/read timeout (0 local calls).
+     */
+    private boolean localAuxLaneUsable() {
+        if (!localLlmEnabled) {
+            return false;
+        }
+        com.example.lms.config.LocalLlmProcessManager manager = localLlmProcessManager;
+        if (manager == null) {
+            return true;
+        }
+        try {
+            return manager.isAvailable(auxLocalFastBaseUrl);
+        } catch (RuntimeException probeFailure) {
+            traceSuppressed("localLane.availability", probeFailure);
+            return true;
+        }
+    }
+
+    private ChatModel apiLaneOrNull() {
+        if (!apiFirstEnabled || llmRouterAspect == null) {
+            return null;
+        }
+        String key = apiFirstRoute == null ? "" : apiFirstRoute.trim();
+        if (key.startsWith("llmrouter.")) {
+            key = key.substring("llmrouter.".length());
+        }
+        if (key.isEmpty()) {
+            return null;
+        }
+        try {
+            return llmRouterAspect.apiAttempt(key, apiFirstTimeoutMs, apiFirstMaxTokens);
+        } catch (RuntimeException unavailable) {
+            try {
+                TraceStore.inc("keywordSelection.apiLane.unavailable");
+                TraceStore.putIfAbsent("keywordSelection.apiLane.unavailableType", errorType(unavailable));
+            } catch (RuntimeException traceFailure) {
+                traceSuppressed("apiLane.unavailableTrace", traceFailure);
+            }
+            return null;
         }
     }
 
@@ -628,10 +753,7 @@ public class KeywordSelectionService {
                 }
             }
             modelStarted = System.nanoTime();
-            json = chatModel
-                    .chat(java.util.List.of(UserMessage.from(selectedTermsPrompt)))
-                    .aiMessage()
-                    .text();
+            json = callKeywordSelectionModel(selectedTermsPrompt);
             modelResponseReceived = true;
             boolean friendShieldResponse = FriendShieldPatternDetector.looksLikeSilentFailure(json);
             if (friendShieldResponse && permit != null) {
@@ -858,7 +980,7 @@ public class KeywordSelectionService {
             }
             traceRule("keywordSelection.mode=fallback_exception");
             if (irregularityProfiler != null) {
-                irregularityProfiler.markHighRisk(GuardContextHolder.getOrDefault(), "keyword_failed");
+                irregularityProfiler.bump(GuardContextHolder.getOrDefault(), 0.25, "keyword_failed");
             }
             if (cached != null) {
                 try {
@@ -1051,6 +1173,10 @@ public class KeywordSelectionService {
             String domainProfile,
             int minMust,
             String reason) {
+        // A minimum token count cannot turn alternative spellings into a conjunction.
+        SelectedTerms alternatives = fallbackAlternativeTerms(
+                safeSelectionSeed(extractLikelyUserQuery(conversation), 160), domainProfile, conversation);
+        if (alternatives != null) return alternatives;
         int min = Math.max(0, minMust);
         if (min <= 0) {
             return in;
@@ -1200,6 +1326,34 @@ public class KeywordSelectionService {
         GENERAL
     }
 
+    private static final Pattern UNCERTAIN_SPELLINGS = Pattern.compile(
+            "(?<![\\p{L}\\p{N}])([가-힣]{2,20})인가\\s*([가-힣]{2,20})인가(?=\\s|[?？]|$)");
+    private static final Pattern ALTERNATIVE_DOMAIN = Pattern.compile(
+            "^([\\p{L}\\p{N}·]{2,30}?)(?:에서|에)\\s+");
+
+    private static SelectedTerms fallbackAlternativeTerms(String query, String domainProfile, String conversation) {
+        // Selection seeds are bounded; explicit constraints must be checked before truncation.
+        var context = GuardContextHolder.getOrDefault();
+        if (query == null || SearchQueryConstraints.hasConstraints(query)
+                || SearchQueryConstraints.hasConstraints(conversation)
+                || SearchQueryConstraints.hasConstraints(context == null ? null : context.getUserQuery())) return null;
+        var spellings = UNCERTAIN_SPELLINGS.matcher(query);
+        if (!spellings.find() || query.split("인가", -1).length != 3) return null;
+        String first = spellings.group(1), second = spellings.group(2);
+        if (first.equals(second)) return null;
+        var domain = ALTERNATIVE_DOMAIN.matcher(query.strip());
+        SelectedTerms terms = new SelectedTerms();
+        terms.setMust(domain.find() ? List.of(domain.group(1)) : List.of());
+        terms.setShould(List.of("(" + first + " OR " + second + ")"));
+        terms.setExact(List.of());
+        terms.setNegative(List.of());
+        terms.setAliases(List.of());
+        terms.setDomainProfile(Objects.toString(domainProfile, "general"));
+        TraceStore.put("keywordSelection.fallback.alternatives.count", 2);
+        TraceStore.put("keywordSelection.fallback.alternatives.confirmed", false);
+        return terms;
+    }
+
     private static final Set<String> FALLBACK_STOPWORDS = Set.of(
             "추천", "알려줘", "알려주세요", "알려", "뭐야", "뭔가", "무엇", "어떻게", "방법", "정리",
             "설명", "해줘", "해주세요", "좀", "그리고", "근데", "가능", "가능해", "가능한", "있어",
@@ -1265,6 +1419,9 @@ public class KeywordSelectionService {
                 anchorCandidate = alt;
             }
         }
+
+        SelectedTerms alternatives = fallbackAlternativeTerms(anchorCandidate, dp, conversation);
+        if (alternatives != null) return alternatives;
 
         String anchor = pickAnchor(anchorCandidate);
         if (anchor.isBlank()) {

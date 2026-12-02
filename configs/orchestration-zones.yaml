@@ -1,0 +1,97 @@
+# Three-zone orchestration architecture (Fixed Core / Fluid Adaptive / Experimental Sandbox)
+schemaVersion: awx.orchestration-zones.v1
+updatedKst: "2026-11-28"
+architectureSource: data/agent-handoff/orch-stabilize-20261127/SOL1_MASTER_DESIGN.md
+
+zones:
+  fixed_core:
+    mutability: locked_invariant
+    requiresForAnyChange:
+      - explicit_user_or_sol_architect_scope
+      - scoped_lease_and_preimage_sha256
+      - safe_edit_for_protected_structured_configs
+      - sol_2_independent_verification_and_rollback
+    protectedPaths:
+      - .codex/hooks.json
+      - .codex/hooks/project_capabilities_hook.ps1
+      - tools/skill_absorb/safe_edit.py
+      - tools/skill_absorb/hooks/structured_file_guard.py
+      - scripts/task_completion_gate.py
+      - scripts/devin_pre_edit_guard.py
+      - scripts/devin_fleet_orchestrate.py
+      - scripts/devin_fleet_rebalancer.py
+      - scripts/central_exec_coordinator.py
+      - scripts/vibe_chat_refresh.py
+      - scripts/codex_turn_start_cli.py
+      - scripts/build_codex_context_pack.py
+      - scripts/agy_fleet_mcp.py
+      - scripts/agy_fleet_hook.py
+      - C:/Users/nninn/grokbot-tools/devin-dispatch/swe21_policy.py
+    invariants:
+      - startup_resume_compact_deterministic_hooks
+      - allowlisted_cockpit_digest_no_raw_prompts_or_secrets
+      - single_flight_exact_id_recovery
+      - no_replay_on_401_403_429
+      - free_promo_only_no_lightning_no_cloud_no_paid_fallback
+      - no_git_mutations_and_no_secret_reads
+      - foreign_live_lease_and_rag_finish_protection
+      - receipt_backed_completion_and_cas_rollback
+
+  fluid_adaptive:
+    mutability: autonomous_bounded
+    registryFiles:
+      - scripts/dot_tool_pick.py
+      - docs/agents-rules/DEMO1-ROUTING-TABLE.md
+      - data/agent-handoff/toolopt1101-context-pack/CONTEXT_PACK.md
+      - AGENTS.md
+      - GEMINI.md
+    tunableParameters:
+      readyBatchLimit:
+        type: int
+        min: 1
+        max: 20
+      briefProfile:
+        type: enum
+        values: [compact, standard]
+      contextWeights:
+        type: weighted_map_sum_100
+        minPerSection: 0
+        maxPerSection: 100
+    forbiddenInFluidTuning:
+      - alter_model_billing_or_cooldown_policy
+      - raise_global_cap_or_bypass_admission_headroom
+      - weaken_hooks_leases_or_completion_gates
+      - rewrite_product_source_or_user_fixed_rules
+
+  experimental_sandbox:
+    mutability: isolated_trial_and_canary
+    storeDir: var/selfimprove
+    engineFiles:
+      - scripts/selfimprove/signals.py
+      - scripts/selfimprove/measure.py
+      - scripts/selfimprove/prescribe.py
+      - scripts/selfimprove/run.py
+      - scripts/memsync.py
+      - scripts/codex_efficiency_audit.py
+      - scripts/codex_skills_sync.py
+    baselineControl: data/agent-handoff/orch-stabilize-20261127/baseline_efficiency_3d_12f.json
+    sevenSignals:
+      - task_outcome
+      - devin_lifecycle
+      - tool_skill_roi
+      - correction_pattern
+      - context_regression
+      - handoff_synergy
+      - patch_effect
+    promotionGates:
+      minIndependentReceipts: 3
+      minDistinctSessions: 2
+      minMatchedPairs: 12
+      minPairsPerStratum: 3
+      minPrimaryImprovementPct: 10.0
+      minPrimaryRateLiftPp: 5.0
+      maxGuardDegradationPct: 5.0
+      bootstrapResamples: 2000
+      requireSol2CanaryAndRollbackPass: true
+      singleActiveTrialPerTarget: true
+      maxCandidatesPerRun: 5

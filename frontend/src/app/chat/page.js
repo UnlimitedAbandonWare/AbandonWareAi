@@ -1,21 +1,43 @@
 "use client";
 
+/**
+ * Main chat console page (client component).
+ *
+ * Sends drafts to the same-origin BFF route `/api/chat/stream` and renders
+ * the SSE reply (token/status/session/evidence/debug_fx/final/error events);
+ * Stop calls `/api/chat/cancel`; the rail lists `/api/chat/sessions`; the
+ * side panel probes `/api/rag/query` or `/api/rag/probe`. All routes relay
+ * to the Spring backend via `src/lib/bff.js`.
+ */
+
 import { useEffect, useMemo, useRef, useState } from "react";
 import { debugSignalMessagePatch } from "@/lib/chat-debug-signal";
 import { readJsonOrText } from "@/lib/http-result";
 
+/** Answer-mode choices offered by the toolbar segmented control. */
 const MODES = ["balanced", "fact", "creative"];
 
+/** Client correlation id: `crypto.randomUUID` with a `req-` random fallback. */
 function requestId() {
   if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
   return `req-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
+/**
+ * Splits a raw SSE buffer at `\n\n` boundaries.
+ * @returns {{complete:string[], rest:string}} finished frames plus the
+ *   incomplete tail that must stay buffered for the next chunk.
+ */
 function parseSseFrames(buffer) {
   const frames = buffer.split("\n\n");
   return { complete: frames.slice(0, -1), rest: frames.at(-1) || "" };
 }
 
+/**
+ * Parses one SSE frame into `{type, data}`: `data:` lines join with `\n`;
+ * a JSON payload is spread into the result and its own `type` field wins
+ * over the `event:` line. Non-JSON data returns the raw text.
+ */
 function eventFromFrame(frame) {
   let eventType = "message";
   const data = [];
@@ -33,6 +55,13 @@ function eventFromFrame(frame) {
   }
 }
 
+/**
+ * Chat console component (App Router page; no props, state-driven).
+ * State groups: transcript `messages`; composer `draft`/`mode`/`useRag`/
+ * `useWebSearch`; stream lifecycle `status`/`sessionId`/`request`/
+ * `controllerRef`; answer metadata `modelUsed`/`ragUsed`/`evidence`;
+ * session rail `sessions`; RAG panel `ragQuery`/`ragMode`/`ragResult`.
+ */
 export default function ChatPage() {
   const [messages, setMessages] = useState([]);
   const [draft, setDraft] = useState("");
@@ -58,6 +87,7 @@ export default function ChatPage() {
     void refreshSessions();
   }, []);
 
+  /** Refetches the newest 12 sessions for the rail; fails soft to []. */
   async function refreshSessions() {
     try {
       const response = await fetch("/api/chat/sessions", { cache: "no-store" });
@@ -69,6 +99,13 @@ export default function ChatPage() {
     }
   }
 
+  /**
+   * Applies one parsed SSE event to React state for the pending assistant
+   * bubble `assistantId`: token/message appends content; status/session/
+   * evidence update their fields; debug_fx|trace|scoreDelta merge through
+   * `debugSignalMessagePatch`; final marks done and stores metadata; error
+   * surfaces its payload as the status text.
+   */
   function applyStreamEvent(event, assistantId) {
     if (event.type === "token" || event.type === "message") {
       setMessages((items) => items.map((item) => (
@@ -97,6 +134,13 @@ export default function ChatPage() {
     }
   }
 
+  /**
+   * Composer submit: POSTs the draft to `/api/chat/stream` with
+   * `accept: text/event-stream`, appends the user + empty assistant
+   * messages, then feeds every decoded SSE frame to `applyStreamEvent`.
+   * AbortError maps to status `stopped`; other failures surface their
+   * message as the status text.
+   */
   async function sendMessage(formEvent) {
     formEvent?.preventDefault();
     if (!canSend) return;
@@ -165,6 +209,12 @@ export default function ChatPage() {
     }
   }
 
+  /**
+   * Stop button: aborts the local fetch, then best-effort POSTs
+   * `/api/chat/cancel` so the backend run stops too. Without a sessionId
+   * only the local abort happens (`stopped`); a failed cancel reports
+   * `local_stop`.
+   */
   async function stopStream() {
     controllerRef.current?.abort();
     if (!sessionId) {
@@ -183,6 +233,12 @@ export default function ChatPage() {
     }
   }
 
+  /**
+   * RAG side-panel submit: `probe` mode POSTs `{q}` to `/api/rag/probe`,
+   * `query` mode POSTs `{query, enableSelfAsk:true}` to `/api/rag/query`.
+   * The result is status-tagged (`ok`/`non_json`/`http_<n>`/error message)
+   * for the raw JSON display.
+   */
   async function runRagProbe(event) {
     event.preventDefault();
     if (!ragQuery.trim()) return;

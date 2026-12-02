@@ -1,0 +1,61 @@
+# Start in a dedicated working directory with local,standalone-rag.
+# The BM25 index is relative to the process working directory.
+# Enable the llm-serving profile on the public chat process when routing these endpoints separately.
+server:
+  address: 127.0.0.1
+  port: 18193
+
+management:
+  server:
+    address: 127.0.0.1
+    port: 18194
+
+netty:
+  port: 18195
+
+spring:
+  datasource:
+    url: "jdbc:h2:file:./var/rag-standalone/queries;MODE=MariaDB;DATABASE_TO_UPPER=false"
+    driver-class-name: org.h2.Driver
+    username: sa
+    password: ""
+
+local-llm:
+  enabled: false
+  autostart: false
+
+pinecone:
+  namespace: ${RAG_STANDALONE_PINECONE_NAMESPACE:demo1-standalone-rag}
+
+upstash:
+  vector:
+    namespace: ${RAG_STANDALONE_UPSTASH_VECTOR_NAMESPACE:demo1-standalone-rag}
+  redis:
+    rest-url: ${RAG_STANDALONE_REDIS_REST_URL:}
+    rest-token: ${RAG_STANDALONE_REDIS_REST_TOKEN:}
+
+vector:
+  upstash:
+    write-enabled: false
+
+vectorstore:
+  flush:
+    scheduler:
+      enabled: false
+
+retrieval:
+  kg:
+    neo4j:
+      enabled: false
+
+graphdb:
+  manual-learning:
+    enabled: false
+    neo4j-enabled: false
+
+autolearn:
+  enabled: false
+
+uaw:
+  autolearn:
+    enabled: false

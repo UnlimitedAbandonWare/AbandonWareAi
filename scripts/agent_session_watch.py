@@ -12,7 +12,12 @@ Session stores discovered (no writes, ever):
                                      + archived_sessions/, state_*.sqlite presence
   grok  : ~/.grok/sessions/<enc-cwd>/<id>/{chat_history,events}.jsonl
                                      + session_search.sqlite, active_sessions.json
-  devin : %APPDATA%/devin             cli/transcripts, summaries/, sessions.db
+  devin : %APPDATA%/devin             cli/transcripts, summaries/, cli/summaries/,
+                                     cli/sessions.db (root sessions.db still accepted)
+  agy   : $AGY_HOME or ~/.gemini/antigravity-cli
+                                     history.jsonl (session index),
+                                     conversations/*.json,
+                                     brain/**/transcript.jsonl
   cline : ~/Documents/Cline           rules-only; no local session store expected
 
 Patterns (severity auto = safe to auto-diagnose; warn/info = report only):
@@ -30,6 +35,11 @@ Patterns (severity auto = safe to auto-diagnose; warn/info = report only):
   P8  edit-outside-cwd           warn  patch targets outside the session cwd root
   P9  stale-incomplete-session   warn  task_started>task_complete and file idle
                                        longer than --stale-hours
+  P14 child-stale-no-evidence    warn  child session (parent_thread_id) with
+                                       incomplete tasks and zero tool-call
+                                       evidence, idle past --stale-hours —
+                                       the quarantine-9only class; fires info
+                                       early while the file is still fresh
   P10 subagent-fanout            info  spawn_agent/followup_task volume >=20
   P11 in-output-command-failure  auto  Script completed but output has
                                        Cannot-find-path / CreateProcess-Rejected
@@ -37,6 +47,9 @@ Patterns (severity auto = safe to auto-diagnose; warn/info = report only):
   P12 same-target-retry          auto  same relative file in >=3 failed
                                        exec_command calls (mutated one-liners)
   P13 scan-coverage-gap          warn  home discovery skipped oversized jsonl
+  P15 devin-lock-pileup          auto  devin cli/session_locks/*.lock >20 warn,
+                                       >100 auto. Live P14 stays
+                                       child-stale-no-evidence.
 
 Non-Codex stores (grok events/chat_history, devin transcripts) get generic
 marker counts only — warn-level, never auto-diagnose.
@@ -46,11 +59,21 @@ Actions:
   stores                     list discovered session stores
   patterns                   list the pattern table
   scan [--file F|--dir D|--agent A|--since-hours H|--max-files N|
-        --max-file-mb M|--stale-hours H|--out DIR]
+        --max-file-mb M|--stale-hours H|--out DIR|
+        --clean-stale-locks [--lock-stale-hours H] [--dry-run]]
+                             e.g. scan --agent grok --since-hours 72
+                             (Grok store; default agent is codex).
+                             --clean-stale-locks reclaims devin
+                             cli/session_locks *.lock older than
+                             --lock-stale-hours (default 24h).
   diagnose                   run the bounded diagnostic bundle (read-only)
   watch                      scan, then on 'auto' findings run diagnostics
                              PLUS agent_work_guard advise (records missing /
                              retry paths so the next exec PreToolUse blocks)
+  summary [--since-hours H|--json]
+                             cross-agent roll-up for codex / agy / devin:
+                             per-store session counts + last activity, top-10
+                             tools overall, top-5 per agent, recent anomalies
 
 Exit codes: 0 clean, 3 warnings only, 4 auto-severity findings, 2 usage, 1 error.
 Raw prompts/messages are never copied into output — counts, paths, hashes and
@@ -70,7 +93,7 @@ try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 except (AttributeError, OSError):
-    pass
+    pass  # nmb1110: best-effort — reconfigure missing on some redirected std
 
 ROOT = Path(__file__).resolve().parents[1]
 USER_HOME = Path(os.environ.get("USERPROFILE") or str(Path.home()))
@@ -89,6 +112,7 @@ FILE_IN_CMD_RE = re.compile(
 NF_PATH_RE = re.compile(
     r"(?i)Cannot find path '([^']+)'|Could not find a part of the path '([^']+)'"
 )
+MSG_HDR_RE = re.compile(r"^=== MESSAGE \d+ - (\w+) ===\s*$")
 
 FAIL_MARKERS = ("Script failed", "Script error", "Exit code: 1", "Exit code: 2",
                 "Exit code: 3", "ParserError")
@@ -117,6 +141,9 @@ PATTERNS = [
     ("P8", "edit-outside-cwd", "warn", "patch target outside the session cwd root"),
     ("P9", "stale-incomplete-session", "warn",
      "task_started>task_complete and mtime older than --stale-hours"),
+    ("P14", "child-stale-no-evidence", "warn",
+     "child session + incomplete tasks + zero tool evidence; info while fresh,"
+     " warn once idle past --stale-hours"),
     ("P10", "subagent-fanout", "info", "spawn_agent+followup_task >=20"),
     ("P11", "in-output-command-failure", "auto",
      "Script completed with Cannot-find-path / CreateProcess-Rejected "
@@ -125,6 +152,9 @@ PATTERNS = [
      "same relative file in >=3 failed exec_command calls"),
     ("P13", "scan-coverage-gap", "warn",
      "home discovery skipped oversized session jsonl"),
+    ("P15", "devin-lock-pileup", "auto",
+     "devin cli/session_locks/*.lock count >20 warn, >100 auto "
+     "(P14 remains child-stale-no-evidence)"),
     ("G1", "generic-error-markers", "warn",
      "non-codex jsonl: >=3 error markers (isError/error/failed)"),
 ]
@@ -145,6 +175,16 @@ def norm_path(p: str) -> str:
     while p.endswith("\\"):
         p = p[:-1]
     return p
+
+
+def _nmb_log(func: str, exc: BaseException) -> None:
+    """nmb1110: a swallowed failure path still gets one stderr line.
+    No env values, no tokens; exception text truncated to 80 chars."""
+    try:
+        print("[NMB] %s: %s: %s" % (func, type(exc).__name__,
+                                    str(exc)[:80]), file=sys.stderr)
+    except Exception:
+        pass  # nmb1110: stderr itself broken — nowhere left to report
 
 
 def is_codex_rollout(path: Path) -> bool:
@@ -169,9 +209,108 @@ def agent_homes() -> dict:
         "codex": Path(os.environ.get("CODEX_HOME", str(USER_HOME / ".codex"))),
         "grok": Path(os.environ.get("GROK_HOME", str(USER_HOME / ".grok"))),
         "devin": Path(os.environ.get("DEVIN_HOME", str(Path(appdata) / "devin"))),
+        "agy": Path(os.environ.get(
+            "AGY_HOME", str(USER_HOME / ".gemini" / "antigravity-cli"))),
         "cline": Path(os.environ.get("CLINE_HOME",
                                      str(USER_HOME / "Documents" / "Cline"))),
     }
+
+
+def devin_sessions_db_present(home: Path) -> bool:
+    """True when sessions.db is at the Devin home or under home/cli.
+
+    The formatting call site must parenthesize this whole expression. `%`
+    binds tighter than `or`, so an unparenthesized cli-only file used to
+    render as sessions_db=False.
+    """
+    return (home / "sessions.db").exists() or (home / "cli" / "sessions.db").exists()
+
+
+def devin_lock_dir(home: Path) -> Path:
+    return home / "cli" / "session_locks"
+
+
+def count_devin_locks(home: Path) -> int:
+    directory = devin_lock_dir(home)
+    if not directory.is_dir():
+        return 0
+    count = 0
+    try:
+        for path in directory.iterdir():
+            if path.is_file() and path.suffix.lower() == ".lock":
+                count += 1
+    except OSError as e:
+        # nmb1110: -1 = enumeration failed; the finding layer must report it
+        _nmb_log("count_devin_locks", e)
+        return -1
+    return count
+
+
+def devin_lock_pileup_finding(count: int):
+    """P15. Brief text said P14; live P14 is child-stale-no-evidence."""
+    if count is not None and count < 0:
+        # nmb1110: negative count = lock dir unreadable, not "no pileup"
+        return {
+            "pattern": "P15",
+            "name": "devin-lock-pileup",
+            "severity": "warn",
+            "summary": "devin session lock dir unreadable (count failed)",
+            "evidence": {"lockFiles": count, "unreadable": True},
+        }
+    if count is None or count <= 20:
+        return None
+    severity = "auto" if count > 100 else "warn"
+    return {
+        "pattern": "P15",
+        "name": "devin-lock-pileup",
+        "severity": severity,
+        "summary": "devin session lock files=%d (warn>20, auto>100)" % count,
+        "evidence": {"lockFiles": count, "warnAbove": 20, "autoAbove": 100},
+    }
+
+
+def clean_devin_locks(home: Path, stale_hours: float,
+                      dry_run: bool = False) -> dict:
+    """Reclaim .lock files under devin cli/session_locks older than
+    stale_hours (mtime basis). Flat dir only, .lock suffix only; lock file
+    contents are never read or printed. Counts and names are the report."""
+    directory = devin_lock_dir(home)
+    out = {"requested": True, "dryRun": bool(dry_run),
+           "thresholdHours": stale_hours, "dirPresent": directory.is_dir(),
+           "before": 0, "stale": 0, "removed": 0, "remaining": None,
+           "removedNames": [], "errors": []}
+    if not directory.is_dir():
+        return out
+    cutoff = time.time() - stale_hours * 3600
+    try:
+        entries = [p for p in directory.iterdir()
+                   if p.is_file() and p.suffix.lower() == ".lock"]
+    except OSError as e:
+        out["errors"].append(type(e).__name__)
+        return out
+    out["before"] = len(entries)
+    for p in entries:
+        try:
+            if p.stat().st_mtime >= cutoff:
+                continue
+        except OSError as e:
+            # nmb1110: unstatable lock file is a cleanup failure — record it
+            # like unlink failures instead of silently skipping it
+            _nmb_log("clean_devin_locks", e)
+            out["errors"].append("%s:%s" % (p.name[:60], type(e).__name__))
+            continue
+        out["stale"] += 1
+        if len(out["removedNames"]) < 20:
+            out["removedNames"].append(p.name[:80])
+        if dry_run:
+            continue
+        try:
+            p.unlink()
+            out["removed"] += 1
+        except OSError as e:
+            out["errors"].append("%s:%s" % (p.name[:60], type(e).__name__))
+    out["remaining"] = count_devin_locks(home) if not dry_run else None
+    return out
 
 
 def discover_stores() -> list:
@@ -196,10 +335,18 @@ def discover_stores() -> list:
                 row["notes"].append(
                     "index_db=%s" % (home / "sessions" / "session_search.sqlite").exists())
             elif agent == "devin":
-                pats = ["cli/transcripts/**/*", "summaries/*.md"]
+                pats = ["cli/transcripts/**/*", "summaries/*.md",
+                        "cli/summaries/*.md"]
                 row["notes"].append(
-                    "sessions_db=%s" % (home / "sessions.db").exists()
-                    or (home / "cli" / "sessions.db").exists())
+                    "sessions_db=%s" % devin_sessions_db_present(home))
+            elif agent == "agy":
+                pats = ["history.jsonl", "conversations/*.json",
+                        "brain/**/transcript.jsonl"]
+                row["notes"].append(
+                    "history=%s" % (home / "history.jsonl").exists())
+                row["notes"].append(
+                    "summaries_db=%s"
+                    % (home / "conversation_summaries.db").exists())
             else:  # cline
                 pats = ["**/*.json", "**/*.jsonl", "tasks/**/*"]
                 row["notes"].append("rules-only store expected")
@@ -214,7 +361,7 @@ def discover_stores() -> list:
                     try:
                         newest = max(newest, p.stat().st_mtime)
                     except OSError:
-                        pass
+                        pass  # nmb1110: best-effort — file may vanish mid-scan
         except OSError as e:
             row["notes"].append("enum-error:%s" % type(e).__name__)
         if newest:
@@ -239,8 +386,14 @@ def iter_generic_files(home: Path, agent: str):
             yield from sorted(root.glob("*/*/events.jsonl"))
     elif agent == "devin":
         for pat in ("cli/transcripts/**/*.jsonl", "cli/transcripts/**/*.json",
-                    "summaries/*.md"):
+                    "summaries/*.md", "cli/summaries/*.md"):
             yield from sorted(home.glob(pat))
+    elif agent == "agy":
+        hist = home / "history.jsonl"
+        if hist.is_file():
+            yield hist
+        yield from sorted(home.glob("conversations/*.json"))
+        yield from sorted(home.glob("brain/**/transcript.jsonl"))
     elif agent == "cline":
         for pat in ("**/tasks/**/*.jsonl", "**/tasks/**/*.json"):
             yield from sorted(home.glob(pat))
@@ -282,6 +435,7 @@ def scan_codex(path: Path, stale_ms: int, max_lines: int) -> dict:
             "%Y-%m-%dT%H:%M:%SZ", time.gmtime(path.stat().st_mtime))
         mtime_ms = path.stat().st_mtime * 1000
     except OSError:
+        # nmb1110: best-effort — missing mtime stays visible as null fields
         mtime_ms = 0
     with path.open("r", encoding="utf-8", errors="replace") as f:
         for i, line in enumerate(f):
@@ -292,7 +446,7 @@ def scan_codex(path: Path, stale_ms: int, max_lines: int) -> dict:
             try:
                 rec = json.loads(line)
             except Exception:
-                continue
+                continue  # nmb1110: best-effort — jsonl tolerates bad lines
             t = rec.get("type")
             pl = rec.get("payload") or {}
             if t == "compacted":
@@ -337,6 +491,8 @@ def scan_codex(path: Path, stale_ms: int, max_lines: int) -> dict:
                         try:
                             cmd = json.loads('"' + m.group(1) + '"')
                         except Exception:
+                            # nmb1110: best-effort — raw regex group is a
+                            # valid fallback, not data loss
                             cmd = m.group(1)
                     if tool == "apply_patch" or "*** End Patch" in inp:
                         for tgt in PATCH_TARGET_RE.findall(inp):
@@ -371,7 +527,7 @@ def scan_codex(path: Path, stale_ms: int, max_lines: int) -> dict:
                             "apply_patch verification failed" in s:
                         patch_malformed += 1
                         ok = False
-                    if "unfinished goal" in s:
+                    if "unfinished goal" in s or "has an active goal" in s:
                         goal_conflicts += 1
                         ok = False
                     if soft_fail_hit(s):
@@ -438,6 +594,7 @@ def scan_codex(path: Path, stale_ms: int, max_lines: int) -> dict:
     try:
         size_mb = path.stat().st_size / 1048576
     except OSError:
+        # nmb1110: best-effort — P5 still fires on compacted/taskStarted
         size_mb = 0
     if stats["compacted"] >= 10 or size_mb >= 50 or stats["taskStarted"] >= 50:
         add("P5", "context-compaction-heavy", "warn",
@@ -452,7 +609,11 @@ def scan_codex(path: Path, stale_ms: int, max_lines: int) -> dict:
     if goal_conflicts:
         add("P7", "goal-conflict", "warn",
             "create_goal rejected: unfinished goal still open",
-            {"count": goal_conflicts})
+            {"count": goal_conflicts,
+             "next_action": "Call update_goal or close previous active goal "
+                            "first, never retry create_goal",
+             "remedy_cmd": "python -B scripts/"
+                           "demo1_goal_switch_barrier.py check-goal"})
     if outside_edits:
         add("P8", "edit-outside-cwd", "warn",
             "patch targets outside the session cwd root",
@@ -468,6 +629,25 @@ def scan_codex(path: Path, stale_ms: int, max_lines: int) -> dict:
         add("P10", "subagent-fanout", "info",
             "high subagent fan-out — stale-child cleanup candidates",
             {"spawnCalls": fanout})
+    is_child = bool(meta.get("parent"))
+    if (is_child and stats["taskStarted"] > stats["taskComplete"]
+            and stats["toolCalls"] == 0):
+        if mtime_ms and mtime_ms < stale_ms:
+            add("P14", "child-stale-no-evidence", "warn",
+                "child session idle past stale window with zero tool-call "
+                "evidence (quarantine-9only class)",
+                {"parent": meta.get("parent"),
+                 "taskStarted": stats["taskStarted"],
+                 "taskComplete": stats["taskComplete"],
+                 "mtimeUtc": stats["mtimeUtc"]})
+        else:
+            add("P14", "child-no-evidence-early", "info",
+                "child session incomplete with no tool-call evidence yet — "
+                "early child-stale-no-evidence watch",
+                {"parent": meta.get("parent"),
+                 "taskStarted": stats["taskStarted"],
+                 "taskComplete": stats["taskComplete"],
+                 "mtimeUtc": stats["mtimeUtc"]})
     if soft_fail_n >= 3:
         add("P11", "in-output-command-failure", "auto",
             "command output reported path-not-found or CreateProcess reject "
@@ -493,12 +673,14 @@ def scan_generic(path: Path, agent: str, stale_ms: int, max_lines: int) -> dict:
     stats = empty_stats()
     error_hits = 0
     types = {}
+    tool_names = {}
     first_ts = last_ts = None
     try:
         stats["mtimeUtc"] = time.strftime(
             "%Y-%m-%dT%H:%M:%SZ", time.gmtime(path.stat().st_mtime))
         mtime_ms = path.stat().st_mtime * 1000
     except OSError:
+        # nmb1110: best-effort — missing mtime stays visible as null fields
         mtime_ms = 0
     with path.open("r", encoding="utf-8", errors="replace") as f:
         for i, line in enumerate(f):
@@ -509,10 +691,21 @@ def scan_generic(path: Path, agent: str, stale_ms: int, max_lines: int) -> dict:
             try:
                 rec = json.loads(line)
             except Exception:
+                # nmb1110: best-effort — .md transcripts use MSG_HDR_RE below
+                m = MSG_HDR_RE.match(line.strip())
+                if m:
+                    types["msg:" + m.group(1)] = \
+                        types.get("msg:" + m.group(1), 0) + 1
+                continue
+            if not isinstance(rec, dict):
                 continue
             t = rec.get("type") or rec.get("role") or "?"
             types[t] = types.get(t, 0) + 1
-            ts = rec.get("ts") or rec.get("timestamp")
+            for tc in rec.get("tool_calls") or []:
+                if isinstance(tc, dict) and tc.get("name"):
+                    tool_names[tc["name"]] = tool_names.get(tc["name"], 0) + 1
+                    stats["toolCalls"] += 1
+            ts = rec.get("ts") or rec.get("timestamp") or rec.get("created_at")
             if ts:
                 if first_ts is None:
                     first_ts = ts
@@ -532,7 +725,10 @@ def scan_generic(path: Path, agent: str, stale_ms: int, max_lines: int) -> dict:
             "evidence": {"errorMarkers": error_hits}})
     if stats["lines"] and first_ts and last_ts:
         stats["firstTs"], stats["lastTs"] = first_ts, last_ts
-    stats["tools"] = dict(sorted(types.items(), key=lambda x: -x[1])[:10])
+    # tool_calls names win over the type histogram when the format exposes them
+    merged = tool_names if tool_names else types
+    stats["toolKind"] = "tools" if tool_names else "types"
+    stats["tools"] = dict(sorted(merged.items(), key=lambda x: -x[1])[:10])
     return {"file": str(path), "agent": agent, "meta": {},
             "stats": stats, "findings": findings}
 
@@ -564,7 +760,12 @@ def gather_files(agent: str, homes: dict, since_ms: float, max_files: int,
         for p in it:
             try:
                 st = p.stat()
-            except OSError:
+            except OSError as e:
+                # nmb1110: matched-but-unreadable file = coverage gap; record
+                # it in skipped so P13 reports it instead of losing it
+                _nmb_log("gather_files", e)
+                skipped.append({"file": str(p), "agent": a,
+                                "reason": "stat-error"})
                 continue
             if st.st_mtime * 1000 < since_ms:
                 continue
@@ -595,15 +796,19 @@ def run_diag_step(name, argv, timeout=90):
 
 
 def diagnostic_bundle(with_server=False):
+    """No-server diagnostics are offline reads; server mode keeps initialization."""
     ps = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
     steps = [
         ("agent-preflight",
-         ["python", "-B", "scripts/agent_preflight.py", "--root", "."]),
+         ["python", "-B", "scripts/agent_preflight.py", "--root", "."]
+         + ([] if with_server else ["--offline-readonly"])),
         ("work-journal-active",
          ["python", "-B", "scripts/work_journal.py", "list", "--active"]),
         ("source-lease-status",
          ps + ["__patch_drop__/source_edit_session.ps1", "-Action", "status",
                "-Json"]),
+        ("lease-lifecycle-scan",
+         ["python", "-B", "scripts/lease_conflict_autoflow.py", "scan"]),
         ("work-guard-root",
          ["python", "-B", "scripts/agent_work_guard.py", "root", "--root", "."]),
     ]
@@ -637,14 +842,39 @@ def cmd_scan(a) -> int:
         for f_ in row["findings"]:
             counts[f_["severity"]] = counts.get(f_["severity"], 0) + 1
         sessions.append(row)
+    scanned_files = len(sessions)
+    lock_cleanup = None
+    if a.agent in ("devin", "all"):
+        home = homes.get("devin")
+        if a.clean_stale_locks and home is not None:
+            lock_cleanup = clean_devin_locks(home, a.lock_stale_hours,
+                                             dry_run=a.dry_run)
+        lock_finding = devin_lock_pileup_finding(
+            count_devin_locks(home) if home is not None else 0)
+        if lock_finding:
+            if lock_cleanup:
+                lock_finding["evidence"]["cleanup"] = {
+                    "before": lock_cleanup["before"],
+                    "stale": lock_cleanup["stale"],
+                    "removed": lock_cleanup["removed"],
+                    "dryRun": lock_cleanup["dryRun"]}
+            sessions.append({
+                "file": None, "agent": "devin", "meta": {},
+                "stats": empty_stats(), "findings": [lock_finding]})
+            counts[lock_finding["severity"]] = counts.get(
+                lock_finding["severity"], 0) + 1
     if skipped:
+        # nmb1110: summary must not call stat-error drops "oversized"
+        oversize_n = sum(1 for s in skipped if s.get("reason") == "oversize")
+        stat_err_n = len(skipped) - oversize_n
         sessions.append({
             "file": None, "agent": a.agent, "meta": {}, "stats": empty_stats(),
             "findings": [{"pattern": "P13", "name": "scan-coverage-gap",
                           "severity": "warn",
                           "summary": "%d oversized session file(s) still scanned "
-                                     "(max_lines bound); hook does not re-read them"
-                                     % len(skipped),
+                                     "(max_lines bound); %d file(s) dropped "
+                                     "unreadable (stat-error); hook does not "
+                                     "re-read them" % (oversize_n, stat_err_n),
                           "evidence": {"skipped": skipped[:20],
                                        "maxFileMB": a.max_file_mb}}]})
         counts["warn"] = counts.get("warn", 0) + 1
@@ -653,9 +883,11 @@ def cmd_scan(a) -> int:
                          "maxFiles": a.max_files, "maxFileMB": a.max_file_mb,
                          "maxLines": a.max_lines, "enumBounded": bounded,
                          "skippedOversize": len(skipped)},
-              "filesScanned": len(sessions) - (1 if skipped else 0),
+              "filesScanned": scanned_files,
               "severityCounts": counts,
               "sessions": sessions}
+    if lock_cleanup is not None:
+        report["lockCleanup"] = lock_cleanup
     if a.out:
         outdir = Path(a.out)
         outdir.mkdir(parents=True, exist_ok=True)
@@ -687,13 +919,126 @@ def advise_auto_findings(report) -> dict:
         return {"status": "unavailable", "reason": type(exc).__name__}
 
 
+SUMMARY_AGENTS = ("codex", "agy", "devin")
+
+
+def omni_summary(a) -> dict:
+    """Bounded cross-agent roll-up for the three active session stores."""
+    homes = agent_homes()
+    agents = [x for x in SUMMARY_AGENTS if x in homes]
+    since_ms = time.time() * 1000 - a.since_hours * 3600_000
+    stale_ms = time.time() * 1000 - a.stale_hours * 3600_000
+    since_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                              time.gmtime(since_ms / 1000))
+    stores = {}
+    for row in discover_stores():
+        if row["agent"] not in agents:
+            continue
+        stores[row["agent"]] = {
+            "present": row["present"],
+            "sessionFiles": row["sessionFiles"],
+            "newestUtc": row["newestUtc"],
+            "active": bool(row["newestUtc"] and row["newestUtc"] >= since_utc),
+            "notes": row["notes"][:4]}
+    tools_by_agent = {}
+    overall = {}
+    anomalies = []
+    files_scanned = 0
+    for agent in agents:
+        per = {}
+        files, _bounded, _skipped = gather_files(
+            agent, homes, since_ms, a.max_files, a.max_file_mb)
+        for ag, p in files:
+            try:
+                row = scan_codex(p, stale_ms, a.max_lines) if ag == "codex" \
+                    else scan_generic(p, ag, stale_ms, a.max_lines)
+            except OSError as e:
+                # nmb1110: mirror cmd_scan's E0 row — a failed scan must show
+                # in anomalies, not vanish from filesScanned silently
+                _nmb_log("omni_summary", e)
+                anomalies.append({"agent": ag, "file": str(p),
+                                  "pattern": "E0", "severity": "warn",
+                                  "summary": "scan-error:%s"
+                                             % type(e).__name__})
+                continue
+            files_scanned += 1
+            for name, n in (row["stats"].get("tools") or {}).items():
+                per[name] = per.get(name, 0) + n
+                overall[name] = overall.get(name, 0) + n
+            for f in row["findings"]:
+                anomalies.append({"agent": ag, "file": str(p),
+                                  "pattern": f["pattern"],
+                                  "severity": f["severity"],
+                                  "summary": f["summary"]})
+        tools_by_agent[agent] = dict(
+            sorted(per.items(), key=lambda x: -x[1])[:5])
+    sev_rank = {"auto": 0, "warn": 1, "info": 2}
+    anomalies.sort(key=lambda x: sev_rank.get(x["severity"], 3))
+    return {"schemaVersion": "awx.agent-session-omni.v1",
+            "generatedAt": utcnow(),
+            "bounds": {"sinceHours": a.since_hours,
+                       "maxFilesPerAgent": a.max_files,
+                       "maxFileMB": a.max_file_mb,
+                       "agents": agents},
+            "filesScanned": files_scanned,
+            "stores": stores,
+            "topToolsOverall": dict(
+                sorted(overall.items(), key=lambda x: -x[1])[:10]),
+            "toolsByAgent": tools_by_agent,
+            "anomalies": anomalies[:30],
+            "anomalyCounts": {sev: sum(1 for x in anomalies
+                                      if x["severity"] == sev)
+                              for sev in ("auto", "warn", "info")}}
+
+
+def cmd_summary(a) -> int:
+    report = omni_summary(a)
+    if a.json:
+        print(json.dumps(report, ensure_ascii=False, indent=1))
+        return 0
+    lines = ["# Agent session omni summary",
+             "generated %s - window last %sh" % (report["generatedAt"],
+                                                report["bounds"]["sinceHours"]),
+             "",
+             "| agent | present | sessions | last activity (UTC) | active |",
+             "|---|---|---|---|---|"]
+    for agent in SUMMARY_AGENTS:
+        s = report["stores"].get(agent) or {}
+        lines.append("| %s | %s | %s | %s | %s |" % (
+            agent, s.get("present"), s.get("sessionFiles", 0),
+            s.get("newestUtc") or "-", s.get("active")))
+    lines += ["", "## Top tools (all agents, top 10)", ""]
+    if report["topToolsOverall"]:
+        for name, n in report["topToolsOverall"].items():
+            lines.append("- `%s` x%d" % (name, n))
+    else:
+        lines.append("- (none observed)")
+    lines += ["", "## Top tools by agent (top 5)", ""]
+    for agent in SUMMARY_AGENTS:
+        tools = report["toolsByAgent"].get(agent) or {}
+        body = ", ".join("`%s`x%d" % (k, v) for k, v in tools.items()) or "-"
+        lines.append("- **%s**: %s" % (agent, body))
+    lines += ["", "## Anomalies", ""]
+    counts = report["anomalyCounts"]
+    lines.append("auto=%d warn=%d info=%d" % (counts["auto"], counts["warn"],
+                                              counts["info"]))
+    if report["anomalies"]:
+        for x in report["anomalies"][:15]:
+            lines.append("- `%s` [%s/%s] %s" % (x["pattern"], x["agent"],
+                                                x["severity"], x["summary"]))
+    else:
+        lines.append("- none")
+    print("\n".join(lines))
+    return 0
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("action", choices=("stores", "patterns", "scan", "diagnose",
-                                      "watch"))
+                                      "watch", "summary"))
     p.add_argument("--agent", default="codex",
-                   choices=("codex", "grok", "devin", "cline", "all"))
+                   choices=("codex", "grok", "devin", "cline", "agy", "all"))
     p.add_argument("--file")
     p.add_argument("--dir")
     p.add_argument("--since-hours", type=float, default=72)
@@ -703,7 +1048,17 @@ def main() -> int:
     p.add_argument("--max-lines", type=int, default=400000)
     p.add_argument("--with-server", action="store_true",
                    help="diagnose/watch: include debug_rag_stack status")
+    p.add_argument("--json", action="store_true",
+                   help="summary: emit JSON instead of the markdown table")
     p.add_argument("--out", help="write full report JSON into this directory")
+    p.add_argument("--clean-stale-locks", action="store_true",
+                   help="scan/watch on devin|all: unlink cli/session_locks "
+                        "*.lock older than --lock-stale-hours (U-1: 24h)")
+    p.add_argument("--lock-stale-hours", type=float, default=24.0,
+                   help="age threshold for --clean-stale-locks")
+    p.add_argument("--dry-run", action="store_true",
+                   help="with --clean-stale-locks: count stale locks, "
+                        "unlink nothing")
     a = p.parse_args()
 
     if a.action == "patterns":
@@ -716,6 +1071,8 @@ def main() -> int:
                           "stores": discover_stores()},
                          ensure_ascii=False, indent=1))
         return 0
+    if a.action == "summary":
+        return cmd_summary(a)
     if a.action == "diagnose":
         print(json.dumps({"schemaVersion": SCHEMA, "generatedAt": utcnow(),
                           "diagnostics": diagnostic_bundle(a.with_server)},

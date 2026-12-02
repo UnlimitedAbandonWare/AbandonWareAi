@@ -50,6 +50,9 @@ function assertGeometry(measurement) {
     if (measurement.documentScrollWidth > measurement.viewportWidth + 1) {
         failures.push("document overflows horizontally");
     }
+    if (measurement.ragIntroRect && (measurement.ragIntroRect.left < -1 || measurement.ragIntroRect.right > measurement.viewportWidth + 1)) {
+        failures.push("[data-rag-intro] clips outside the viewport");
+    }
     if (!measurement.inputHitTestable) {
         failures.push("input center is not hit-testable");
     }
@@ -221,6 +224,20 @@ function assertSelectionEntropyGeometry(measurement) {
     }
 }
 
+function assertMechanismGeometry(measurementsList) {
+    for (const m of measurementsList) {
+        const failures = [];
+        if (!m?.panelRect) failures.push("mechanism panel is not measurable");
+        if (m?.documentScrollWidth > m?.viewportWidth + 1) failures.push("open mechanism map overflows horizontally");
+        if (m?.nodeCount !== 7) failures.push(`expected 7 mechanism nodes, got ${m?.nodeCount}`);
+        if (m?.minNodeHeight < 43.5) failures.push(`mechanism node below 44px touch target (${m.minNodeHeight.toFixed(1)}px)`);
+        if (m?.clippedNodes > 0) failures.push(`${m.clippedNodes} mechanism nodes clip outside viewport`);
+        if (failures.length > 0) {
+            throw new Error(`${m.viewportWidth}x${m.viewportHeight} mechanism-map: ${failures.join(", ")}`);
+        }
+    }
+}
+
 const viewports = [
     { width: 320, height: 760 },
     { width: 375, height: 900 },
@@ -236,6 +253,7 @@ const openDiagnosticsMeasurements = [];
 let stoppedTerminalMeasurement = null;
 let zoomEquivalentMeasurement = null;
 let selectionEntropyMeasurement = null;
+const mechanismMeasurements = [];
 
 try {
     cli("open", baseUrl);
@@ -251,7 +269,7 @@ try {
         ));
         const composer = parseEval(cli("eval", "JSON.stringify(document.querySelector('.composer').getBoundingClientRect().toJSON())"));
         const input = parseEval(cli("eval", "JSON.stringify(document.querySelector('#messageInput').getBoundingClientRect().toJSON())"));
-        const page = parseEval(cli("eval", "JSON.stringify({viewportWidth:innerWidth,viewportHeight:innerHeight,documentScrollWidth:document.documentElement.scrollWidth,scrollY:window.scrollY})"));
+        const page = parseEval(cli("eval", "JSON.stringify({viewportWidth:innerWidth,viewportHeight:innerHeight,documentScrollWidth:document.documentElement.scrollWidth,scrollY:window.scrollY,ragIntroRect:document.querySelector('[data-rag-intro]')?.getBoundingClientRect().toJSON()||null})"));
         const inputHitTestable = parseEval(cli("eval", "JSON.stringify((() => { const i=document.querySelector('#messageInput'); const r=i.getBoundingClientRect(); const h=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2); return h===i||i.contains(h); })())"));
         const wrapperOverflowY = parseEval(cli("eval", "JSON.stringify(getComputedStyle(document.querySelector('.chat-area-wrapper')).overflowY)"));
         const chatWindowOverflowY = parseEval(cli("eval", "JSON.stringify(getComputedStyle(document.querySelector('#chatWindow')).overflowY)"));
@@ -422,6 +440,28 @@ try {
         "})())"
     ));
     process.stdout.write(`${JSON.stringify(selectionEntropyMeasurement)}\n`);
+    for (const mv of [{ width: 390, height: 700 }, { width: 320, height: 760 }]) {
+        cli("resize", String(mv.width), String(mv.height));
+        const mechMeasure = parseEval(cli(
+            "eval",
+            "JSON.stringify((() => {" +
+                "const chatWindow=document.querySelector('#chatWindow');" +
+                "const bubble=document.createElement('article');" +
+                "bubble.className='message assistant';bubble.dataset.state='ready';bubble.textContent='Answer';" +
+                "chatWindow.replaceChildren(bubble);" +
+                "const proj=window.AwxChatMechanismProjection?.buildMechanismProjection?.(null,{},{executionTrace:{facts:{'rag.dynamic.route':'WEB_SEARCH_RAG',observedModel:'gpt-6.2-sol'}}});" +
+                "window.AwxChatProgressView?.restore?.(bubble,{observedModel:'gpt-6.2-sol',mechanismProjection:proj},false);" +
+                "const panel=document.querySelector('[data-chat-mechanism]');" +
+                "if(panel) panel.open=true;" +
+                "const nodes=Array.from(panel?.querySelectorAll('.chat-mechanism-node')||[]);" +
+                "const heights=nodes.map((n)=>n.getBoundingClientRect().height);" +
+                "const clippedNodes=nodes.filter((n)=>{const r=n.getBoundingClientRect();return r.left<-1||r.right>innerWidth+1;}).length;" +
+                "return {scenario:'mechanism-map',viewportWidth:innerWidth,viewportHeight:innerHeight,documentScrollWidth:document.documentElement.scrollWidth,panelRect:panel?.getBoundingClientRect().toJSON()||null,nodeCount:nodes.length,minNodeHeight:heights.length?Math.min(...heights):0,clippedNodes};" +
+            "})())"
+        ));
+        mechanismMeasurements.push(mechMeasure);
+        process.stdout.write(`${JSON.stringify(mechMeasure)}\n`);
+    }
 } finally {
     try {
         cli("close");
@@ -436,8 +476,10 @@ for (const measurement of measurements) {
 assertStoppedTerminalGeometry(stoppedTerminalMeasurement);
 assertZoomEquivalentGeometry(zoomEquivalentMeasurement);
 assertSelectionEntropyGeometry(selectionEntropyMeasurement);
+assertMechanismGeometry(mechanismMeasurements);
 process.stdout.write("chat-ui stopped-terminal geometry contract passed (390x700)\n");
 process.stdout.write("chat-ui zoom-equivalent geometry contract passed (640x450)\n");
 process.stdout.write("chat-ui selection-replay geometry contract passed (390x700)\n");
+process.stdout.write(`chat-ui mechanism-map geometry contracts passed (${mechanismMeasurements.length})\n`);
 process.stdout.write(`chat-ui open-Diagnostics geometry contracts passed (${openDiagnosticsMeasurements.length}/${viewports.length})\n`);
 process.stdout.write(`chat-ui geometry contracts passed (${measurements.length}/${viewports.length})\n`);

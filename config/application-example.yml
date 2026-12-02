@@ -37,11 +37,11 @@ upstash:
   cache:
     ttl-seconds: 3600
 llm:
-  base-url: https://api.groq.com/openai/v1
+  base-url: http://localhost:11434/v1
   api-key: ${LLM_API_KEY:dummy}
   chat-model: gpt-4
 
-  provider: groq
+  provider: local
   # MERGED_DUP llm.base-url :: base-url: http://localhost:11434/v1   # 3090-only endpoint
   # MERGED_DUP llm.provider :: provider: local
 

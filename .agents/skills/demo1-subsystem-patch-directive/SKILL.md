@@ -1,6 +1,6 @@
 ---
 name: demo1-subsystem-patch-directive
-description: "Use when modifying demo-1 subsystems: Overdrive, CFVM, MoE, ExtremeZ"
+description: "Use when modifying demo-1 subsystems: Overdrive, CFVM, MoE, ExtremeZ · 서브시스템 패치"
 ---
 
 # Demo1 Subsystem Patch Directive

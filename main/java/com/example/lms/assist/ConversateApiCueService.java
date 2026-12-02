@@ -5,6 +5,7 @@ import ai.abandonware.nova.orch.aop.LlmRouterAspect;
 import com.abandonware.ai.addons.budget.TimeBudget;
 import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import com.example.lms.llm.gateway.HybridLlmGatewayProbeService;
+import com.example.lms.llm.ChatGptOAuthRegistration;
 import com.example.lms.service.rag.orchestrator.UnifiedRagOrchestrator;
 import com.example.lms.service.rag.retriever.LocalBm25Retriever;
 import com.example.lms.search.TraceStore;
@@ -29,6 +30,7 @@ public class ConversateApiCueService {
     private static final double SINGLE_SEARCH_RESERVATION_USD=.01;
     private static final class RequestCost {
         double remaining;int attempts;long generationDeadline;
+        boolean oauthRequired, oauthTerminal;
         RequestCost(double remaining){this.remaining=remaining;}
     }
     private final LlmRouterProperties routes;
@@ -38,7 +40,10 @@ public class ConversateApiCueService {
     private final Environment env;
     private final Clock clock;
     private final ConversateCueRoutingPolicy policy;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    void setChatGptOAuthRegistration(ChatGptOAuthRegistration registration) { policy.setChatGptOAuth(registration); }
     @org.springframework.beans.factory.annotation.Autowired(required=false) private ConversateLocalCardGenerator localSupport;
+    @org.springframework.beans.factory.annotation.Autowired(required=false) private JevDecisionAdvisor jevAdvisor;
     @org.springframework.beans.factory.annotation.Autowired(required=false) private com.example.lms.debug.ApiFailureRecorder failureRecorder;
     @org.springframework.beans.factory.annotation.Autowired
     public ConversateApiCueService(LlmRouterProperties routes,HybridLlmGatewayProbeService eligibility,
@@ -61,6 +66,9 @@ public class ConversateApiCueService {
         return answer(question,recent,materials,publicDisplay,forceHint,hintTargetChars,null);
     }
     public ConversateAnswerPipeline.Outcome answer(String question,List<String> recent,List<PreparedMaterialReader.Material> materials,boolean publicDisplay,boolean forceHint,int hintTargetChars,LensDisplayPrefs displayPrefs){
+        return answer(question,recent,materials,publicDisplay,forceHint,hintTargetChars,displayPrefs,null);
+    }
+    public ConversateAnswerPipeline.Outcome answer(String question,List<String> recent,List<PreparedMaterialReader.Material> materials,boolean publicDisplay,boolean forceHint,int hintTargetChars,LensDisplayPrefs displayPrefs,LensDisplayPrefs.AutoVoiceTrigger autoVoice){
         int targetChars=hintTargetChars>0?Math.min(hintTargetChars,LensDisplayPrefs.MAX_TARGET_CHARS):limit("hint-target-chars",540,LensDisplayPrefs.MIN_TARGET_CHARS,LensDisplayPrefs.MAX_TARGET_CHARS);
         long began=System.nanoTime();var prior=TimeBudgetContext.get();
         long budget=prior==null?limit("total-timeout-ms",12000,2000,20000):prior.capWaitMillis(limit("total-timeout-ms",12000,2000,20000));
@@ -72,6 +80,9 @@ public class ConversateApiCueService {
         debug.put("selectedProvider","none");debug.put("selectedModel","none");debug.put("hintHash","none");
         debug.put("retrievalMs",0L);debug.put("compressionMs",0L);debug.put("refinementMs",0L);debug.put("hintGenerationMs",0L);
         int attempts=0;boolean complex=false;int searchAttempts=0;var cost=new RequestCost(requestCostLimit());
+        // Reserved: no product caller sets oauthRequired=true; this cue lane is reached only by tests.
+        // Activating it requires a separate directive; classifier/Display retain their existing lane.
+        cost.oauthRequired = false;
         debug.put("maxRequestUsd",cost.remaining);debug.put("retrievalEstimatedCostUsd",0d);debug.put("billedCostUsd","not_observed");
         try{
             var window=ConversateHintInputWindow.select(boundedContext(recent),question,
@@ -91,6 +102,22 @@ public class ConversateApiCueService {
             debug.put("cueDecision",cueDecision);debug.put("decisionSource","local_rules");debug.put("hintGenerated",false);
             debug.put("topicChanged",gate.topicChanged());debug.put("complex",complex);
             debug.put("requiredQuality",gate.quality());
+            // Jev signal: one bounded evaluate per confirmed question; local_rules stays the
+            // deterministic fallback. A NO_CUE is never revived; verdicts only adjust retrieval.
+            var jev=jevAdvisor==null?JevDecisionAdvisor.Advice.off()
+                    :"NO_CUE".equals(cueDecision)?JevDecisionAdvisor.Advice.defer("no_cue",jevAdvisor.mode())
+                    :jevAdvisor.advise("cue",question,cueDecision);
+            debug.put("jevMode",jev.mode());debug.put("jevDecision",jev.decision());debug.put("jevReasonCode",jev.reasonCode());
+            debug.put("jevApplied",false);
+            if(jev.latencyMs()>=0)debug.put("jevLatencyMs",jev.latencyMs());
+            if(jev.usable()&&!"NO_CUE".equals(cueDecision)){
+                String revised=switch(jev.verdict()){
+                    case WEB,HYBRID,SCOPED_RAG->"RAG_CUE";
+                    case RECENT_ONLY->"CUE";
+                    case CLARIFY->cueDecision;};
+                if(!revised.equals(cueDecision)){cueDecision=revised;debug.put("cueDecision",cueDecision);debug.put("decisionSource","jev");debug.put("jevApplied",true);}
+            }
+            var mode=UnknownAnswerPolicy.mode(jev);
             if(gate.topicChanged()||!gate.contextRelevant())selected=List.of();
             debug.put("contextUsed",selected.size());debug.put("ragNeeded",cueDecision.equals("RAG_CUE"));
             debug.put("hintPath",cueDecision.equals("RAG_CUE")?"RAG":"FAST");
@@ -114,11 +141,15 @@ public class ConversateApiCueService {
                 long retrievalBegan=System.nanoTime();
                 // Local BM25 selects from caller-authorized prepared material, never a global/private corpus.
                 var index=new LocalBm25Retriever();var prepared=new LinkedHashMap<String,PreparedMaterialReader.Material>();
-                if(!publicDisplay)for(var material:materials){String id="p"+prepared.size();prepared.put(id,material);index.add(new LocalBm25Retriever.Doc(id,material.text()));}
+                if(!publicDisplay&&mode!=UnknownAnswerPolicy.Mode.WEB)for(var material:materials){String id="p"+prepared.size();prepared.put(id,material);index.add(new LocalBm25Retriever.Doc(id,material.text()));}
                 for(var match:index.topK(query,3)){var material=prepared.get(match.id);addEvidence(evidence,titles,material.text(),material.sourceId());}
-                if(evidence.isEmpty()&&retrieval!=null&&!cancelled()&&costLimitsEnforced()&&cost.remaining<SINGLE_SEARCH_RESERVATION_USD)
+                // SCOPED_RAG는 명시 플래그 없이 웹 확장을 하지 않는다 — 우선순위는 UnknownAnswerPolicy가 고정한다.
+                boolean webExpansion=searchEnabled()&&UnknownAnswerPolicy.defaultWebAllowed(mode,scopedWebEnabled());
+                if(evidence.isEmpty()&&retrieval!=null&&!cancelled()&&!webExpansion)
+                    debug.put("retrievalSkipped",mode.name()+"_PRECEDENCE");
+                if(evidence.isEmpty()&&retrieval!=null&&!cancelled()&&webExpansion&&costLimitsEnforced()&&cost.remaining<SINGLE_SEARCH_RESERVATION_USD)
                     debug.put("retrievalFailure","SEARCH_COST_BUDGET_EXHAUSTED");
-                if(evidence.isEmpty()&&retrieval!=null&&!cancelled()&&(!costLimitsEnforced()||cost.remaining>=SINGLE_SEARCH_RESERVATION_USD)){
+                if(evidence.isEmpty()&&retrieval!=null&&!cancelled()&&webExpansion&&(!costLimitsEnforced()||cost.remaining>=SINGLE_SEARCH_RESERVATION_USD)){
                     cost.remaining-=SINGLE_SEARCH_RESERVATION_USD;
                     debug.put("retrievalEstimatedCostUsd",SINGLE_SEARCH_RESERVATION_USD);
                     debug.put("searchNeeded",true);
@@ -139,10 +170,10 @@ public class ConversateApiCueService {
             debug.put("evidenceChars",evidence.stream().mapToInt(e->e.text().length()).sum());
             captureEvidenceDigests(debug,evidence);
             var finalContext=selected;var finalEvidence=List.copyOf(evidence);
-            var hint=callGroundedHint(question,finalContext,finalEvidence,cueDecision.equals("RAG_CUE"),gate.quality(),cost,targetChars);
+            var hint=callGroundedHint(question,finalContext,finalEvidence,cueDecision.equals("RAG_CUE"),gate.quality(),cost,targetChars,autoVoice);
             attempts+=hint.attempts();long generationMs=hint.elapsedMs();
             var hintDiagnostics=new ArrayList<Map<String,Object>>(hint.diagnostics());
-            if(hint.value()!=null&&hint.value().insufficient()&&canSupplement(retrievalTrace)&&!cancelled()
+            if(searchEnabled()&&!cost.oauthRequired&&hint.value()!=null&&hint.value().insufficient()&&canSupplement(retrievalTrace)&&!cancelled()
                     &&cost.attempts<limit("max-attempts-per-stage",3,1,3)
                     &&(!costLimitsEnforced()||cost.remaining>0)
                     &&cost.generationDeadline-System.nanoTime()>1_500_000_000L){
@@ -166,7 +197,7 @@ public class ConversateApiCueService {
                     var supplemented=List.copyOf(evidence);
                     int usableCount=usableEvidence(supplemented).size();
                     debug.put("usableEvidenceCount",usableCount);debug.put("evidenceStatus",usableCount==0?"FRAGMENTED":"AVAILABLE");
-                    var enriched=callGroundedHint(question,finalContext,supplemented,true,gate.quality(),cost,targetChars);
+                    var enriched=callGroundedHint(question,finalContext,supplemented,true,gate.quality(),cost,targetChars,autoVoice);
                     attempts+=enriched.attempts();generationMs+=enriched.elapsedMs();hintDiagnostics.addAll(enriched.diagnostics());
                     if(enriched.value()!=null&&!enriched.value().insufficient()){
                         hint=enriched;debug.put("supplementStatus","GROUNDED");debug.put("evidenceStatus","AVAILABLE");
@@ -176,10 +207,55 @@ public class ConversateApiCueService {
                     }
                 }
             }
+            // 모름 신호(insufficient·빈 답·no-evidence 템플릿): 기존 보강이 못 붙은 경우에만,
+            // 요청당 한 번의 유한 웹 검색으로 증거를 보충한다. NO_CUE 게이트는 건드리지 않는다.
+            var unknownTrigger=hint.value()==null?null
+                    :hint.value().insufficient()?UnknownAnswerPolicy.Trigger.INSUFFICIENT_EVIDENCE
+                    :UnknownAnswerPolicy.classify(hint.value().text());
+            boolean webAttempted=searchAttempts>0||retrievalTrace.containsKey("conversate.web.singleCycle");
+            var unknown=UnknownAnswerPolicy.decide(mode,false,scopedWebEnabled(),unknownWebEnabled(),webAttempted,unknownTrigger);
+            debug.put("unknownTrigger",unknownTrigger==null?"none":unknownTrigger.name());
+            debug.put("unknownWebMode",mode.name());debug.put("unknownWeb",unknown.reason());
+            if(searchEnabled()&&!cost.oauthRequired&&unknown.webAllowed()&&retrieval!=null&&!cancelled()
+                    &&cost.attempts<limit("max-attempts-per-stage",3,1,3)
+                    &&(!costLimitsEnforced()||cost.remaining>=SINGLE_SEARCH_RESERVATION_USD)
+                    &&cost.generationDeadline-System.nanoTime()>1_500_000_000L){
+                if(costLimitsEnforced())cost.remaining-=SINGLE_SEARCH_RESERVATION_USD;
+                retrievalTrace.put("conversate.web.unknownSupplement",true);searchAttempts++;
+                long supplementBegan=System.nanoTime();
+                var additional=retrieve(query,retrievalTrace,debug,
+                        Math.min(3000,Math.max(0,(cost.generationDeadline-System.nanoTime())/1_000_000-1500)));
+                debug.put("retrievalMs",((Number)debug.get("retrievalMs")).longValue()+elapsed(supplementBegan));
+                boolean added=false;
+                for(var doc:additional){
+                    if(doc==null||doc.snippet==null)continue;
+                    String text=compress(doc.snippet);
+                    if(text.isBlank()||evidence.stream().anyMatch(e->e.text().equals(text)))continue;
+                    if(!added&&evidence.size()==3)evidence.remove(2);
+                    if(evidence.size()==3)break;
+                    addEvidence(evidence,titles,text,doc.title);added=true;
+                }
+                debug.put("ragDocuments",evidence.size());debug.put("evidenceChars",evidence.stream().mapToInt(e->e.text().length()).sum());
+                if(added){
+                    captureEvidenceDigests(debug,evidence);
+                    var supplemented=List.copyOf(evidence);
+                    int usableCount=usableEvidence(supplemented).size();
+                    debug.put("usableEvidenceCount",usableCount);debug.put("evidenceStatus",usableCount==0?"FRAGMENTED":"AVAILABLE");
+                    var enriched=callGroundedHint(question,finalContext,supplemented,true,gate.quality(),cost,targetChars,autoVoice);
+                    attempts+=enriched.attempts();generationMs+=enriched.elapsedMs();hintDiagnostics.addAll(enriched.diagnostics());
+                    if(enriched.value()!=null&&!enriched.value().insufficient()&&UnknownAnswerPolicy.classify(enriched.value().text())==null){
+                        hint=enriched;debug.put("supplementStatus","GROUNDED_UNKNOWN_WEB");debug.put("evidenceStatus","AVAILABLE");
+                    }else{
+                        debug.put("supplementStatus","RETAINED_UNKNOWN_HINT");
+                        debug.put("supplementFailure",enriched.value()==null?enriched.failure():"EVIDENCE_INSUFFICIENT");
+                    }
+                }else debug.put("unknownWebOutcome","no_new_evidence");
+            }
             debug.put("selectedProvider",hint.provider());debug.put("selectedModel",hint.model());debug.put("hintGenerationMs",generationMs);
             debug.put("hintAttempts",List.copyOf(hintDiagnostics));
+            if(cost.oauthRequired)debug.put("billingSource",ChatGptOAuthRegistration.BILLING_SOURCE);
             debug.put("fallback",Boolean.TRUE.equals(debug.get("fallback"))||hint.attempts()>1||hint.value()==null);
-            if(hint.value()==null)return supportFallback(hint.failure(),question,selected,attempts,complex?1:0,searchAttempts,debug,began,true);
+            if(hint.value()==null)return supportFallback(hint.failure(),question,selected,attempts,complex?1:0,searchAttempts,debug,began,true,cost);
             if(cancelled())return outcome("CANCELLED",null,attempts,complex?1:0,searchAttempts,debug,began);
             var value=hint.value();debug.put("hintHash",org.apache.commons.codec.digest.DigestUtils.sha256Hex(value.text()));
             debug.put("evidenceInsufficient",value.insufficient());
@@ -190,7 +266,8 @@ public class ConversateApiCueService {
             }
             debug.put("citedEvidenceIds",value.ids());
             debug.put("hintTextChars",value.text().codePointCount(0,value.text().length()));
-            var card=new ConversateSessionService.Card("SHOW",gate.decision(),value.text(),value.ids(),clock.millis()+15000);
+            var pages=ConversateAnswerPipeline.detailPages(value.text());
+            var card=new ConversateSessionService.Card("SHOW",gate.decision(),pages.get(0),value.ids(),clock.millis()+15000,null,null,pages);
             debug.put("cardTextChars",card.text().codePointCount(0,card.text().length()));
             debug.put("hintGenerated",card!=null);if(debug.get("selectedModel")==null)debug.put("selectedModel","unobserved");return outcome(value.insufficient()?"CUE_EVIDENCE_INSUFFICIENT":"API_CUE",card,attempts,complex?1:0,searchAttempts,debug,began);
         }finally{if(prior==null)TimeBudgetContext.clear();else TimeBudgetContext.set(prior);}
@@ -219,7 +296,8 @@ public class ConversateApiCueService {
             if(result.value()!=null){
                 String text=result.value().text();debug.put("hintHash",org.apache.commons.codec.digest.DigestUtils.sha256Hex(text));
                 debug.put("hintTextChars",text.codePointCount(0,text.length()));
-                card=new ConversateSessionService.Card("SHOW","API_DIRECT",text,List.of(),clock.millis()+15000);
+                var pages=ConversateAnswerPipeline.detailPages(text);
+                card=new ConversateSessionService.Card("SHOW","API_DIRECT",pages.get(0),List.of(),clock.millis()+15000,requestId,null,pages);
             }
             return outcome(card==null?"OPENAI_DIRECT_ERROR":"OPENAI_DIRECT_OK",card,result.attempts(),0,0,debug,began);
         }finally{if(prior==null)TimeBudgetContext.clear();else TimeBudgetContext.set(prior);}
@@ -313,7 +391,7 @@ public class ConversateApiCueService {
                 // Request/auth/quota/timeout failures are incidents; honest zero-result reasons are not.
                 if(recorder!=null&&row.get("failureReason") instanceof String reason)try{
                     recorder.recordSearch(provider.toLowerCase(Locale.ROOT),"not_applicable",reason);
-                }catch(RuntimeException ignored){}
+                }catch(RuntimeException ignored){LOG.debug("conversate cue search-incident record failed",ignored);}
                 debug.put("search."+provider,Map.copyOf(safe));observed++;
             }
         }
@@ -342,7 +420,7 @@ public class ConversateApiCueService {
         double reserved=((Number)debug.getOrDefault("retrievalEstimatedCostUsd",0d)).doubleValue();
         long inputTokens=0,outputTokens=0,reasoningTokens=0;int observed=0,tracked=0,reasoningObserved=0;
         double usageEstimate=0;int costObserved=0;
-        for(String stage:List.of("gateAttempts","hintAttempts"))
+        for(String stage:List.of("gateAttempts","hintAttempts","apiSupportAttempts"))
             if(debug.get(stage) instanceof List<?> rows)for(Object row:rows)
                 if(row instanceof Map<?,?> values){
                     if("routeSelection".equals(values.get("rowKind")))continue;
@@ -365,19 +443,41 @@ public class ConversateApiCueService {
         debug.put("stageCalls",Map.of("cueAdmission",0,"retrieval",search,"finalGeneration",attempts,"transcriptPostprocess",0));
         debug.put("costLimitsEnforced",costLimitsEnforced());debug.put("currency","USD");
         debug.put("requestReservedUsd",reserved);
+        if(ChatGptOAuthRegistration.BILLING_SOURCE.equals(debug.get("billingSource"))){
+            debug.put("usageEstimatedCostUsd","not_applicable");debug.put("requestReservedUsd","not_applicable");
+            debug.put("usageCostCoverage","not_applicable");debug.put("currency","not_applicable");
+            debug.put("costEvidence","subscription_usage_not_invoice");
+        }
         debug.put("totalLatencyMs",elapsed(began));debug.put("status",reason);debug.put("apiAttempts",attempts);
         LOG.info("conversate.cue {}",debug);
         return new ConversateAnswerPipeline.Outcome(reason,card,attempts,complex,((Number)debug.get("hintGenerationMs")).longValue(),search,0)
                 .observed(new ConversateAnswerPipeline.Stages(null,((Number)debug.get("ragDocuments")).intValue(),null,null,null,
                         ((Number)debug.get("retrievalMs")).longValue(),null,null,Map.copyOf(debug)));
     }
+    ConversateRecapStore.Recap generateRecap(ConversateRecapPrompt.Input input){
+        var prior=TimeBudgetContext.get();
+        if(prior==null)TimeBudgetContext.set(new TimeBudget(limit("hint-timeout-ms",6500,500,10000)));
+        try{
+            var result=call(ConversateRecapPrompt.request(input),false,1,new RequestCost(requestCostLimit()),node->{
+                var validated=ConversateRecapPrompt.validate(node==null?null:node.toString());
+                if(!validated.ok())throw new IllegalArgumentException("recap_invalid_output");
+                return new ConversateRecapStore.Recap(validated.overview(),validated.conclusion(),validated.nextSteps());
+            },false,1);
+            return result.value();
+        }finally{TimeBudgetContext.set(prior);}
+    }
     private <T> CallResult<T> call(ConversateCardPrompt.Request request,boolean gate,int quality,RequestCost cost,Function<JsonNode,T> parse){
-        return call(request,gate,quality,cost,parse,false);
+        return call(request,gate,quality,cost,parse,false,0);
     }
     private <T> CallResult<T> call(ConversateCardPrompt.Request request,boolean gate,int quality,RequestCost cost,Function<JsonNode,T> parse,boolean direct){
+        return call(request,gate,quality,cost,parse,direct,0);
+    }
+    private <T> CallResult<T> call(ConversateCardPrompt.Request request,boolean gate,int quality,RequestCost cost,Function<JsonNode,T> parse,boolean direct,int attemptLimit){
         long began=System.nanoTime();String failure="API_UNAVAILABLE",provider="none",model="none";int attempts=0;
         var diagnostics=new ArrayList<Map<String,Object>>();
+        if(cost.oauthTerminal)return new CallResult<>(null,"chatgpt_oauth","none",0,"CHATGPT_OAUTH_TERMINAL",0,List.of());
         long stageMs=Math.min(TimeBudgetContext.get().remainingMillis(),direct?12000:limit(gate?"gate-timeout-ms":"hint-timeout-ms",gate?3000:6500,500,10000));
+        if(cost.oauthRequired)stageMs=Math.min(stageMs,3000);
         if(cost.generationDeadline==0)cost.generationDeadline=System.nanoTime()+Math.max(0,stageMs)*1_000_000;
         long deadline=cost.generationDeadline;var used=new HashSet<String>();
         var failedRoutes=new ArrayList<String[]>();
@@ -385,7 +485,8 @@ public class ConversateApiCueService {
             if(!"openai".equalsIgnoreCase(cfg.getProvider())||cfg.getBaseUrl()==null||
                     !cfg.getBaseUrl().matches("https://api\\.openai\\.com(?::443)?/v1/?"))used.add(key);
         });
-        int maxAttempts=Math.max(0,(direct?1:limit("max-attempts-per-stage",3,1,3))-cost.attempts);
+        int configuredAttempts=direct?1:limit("max-attempts-per-stage",3,1,3);
+        int maxAttempts=Math.max(0,(attemptLimit>0?Math.min(attemptLimit,configuredAttempts):configuredAttempts)-cost.attempts);
         // UTF-8 bytes plus message framing are a conservative bound, not a claim of provider tokenization.
         int inputTokens=request.messages().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8).length+64;
         int outputTokens=limit("max-output-tokens",1024,128,2048);
@@ -395,12 +496,18 @@ public class ConversateApiCueService {
             long remaining=(deadline-System.nanoTime())/1_000_000;
             var demand=new ConversateCueRoutingPolicy.Demand(gate,quality,inputTokens,outputTokens,remaining,cost.remaining);
             skippedRoutes.clear();
-            var reservation=policy.reserve(demand,used,skippedRoutes);if(reservation==null)break;
+            var reservation=policy.reserve(demand,used,skippedRoutes,cost.oauthRequired);
+            if(reservation==null){
+                if(cost.oauthRequired){cost.oauthTerminal=true;failure="CHATGPT_OAUTH_UNAVAILABLE";}
+                break;
+            }
             var choice=reservation.choice();String key=choice.key();used.add(key);var cfg=routes.getModels().get(key);
-            cost.remaining=Math.max(0,cost.remaining-reservation.reservedUsd());
-            provider=safeLabel(cfg.getProvider());model=safeLabel(cfg.getName());attempts++;cost.attempts++;
+            boolean oauth=ChatGptOAuthRegistration.isRoute(key);
+            if(!oauth)cost.remaining=Math.max(0,cost.remaining-reservation.reservedUsd());
+            provider=oauth?ChatGptOAuthRegistration.PROVIDER:safeLabel(cfg.getProvider());
+            model=oauth?ChatGptOAuthRegistration.model(key):safeLabel(cfg.getName());attempts++;cost.attempts++;
             long started=System.nanoTime();var inherited=TimeBudgetContext.get();
-            boolean alternative=attempts<maxAttempts
+            boolean alternative=!oauth&&attempts<maxAttempts
                     &&!policy.candidates(new ConversateCueRoutingPolicy.Demand(gate,quality,inputTokens,outputTokens,remaining,cost.remaining),used).isEmpty();
             // Reserve fallback time only when another eligible route can actually use it.
             long attemptMs=!alternative?remaining:gate?Math.max(1,remaining/2):
@@ -414,13 +521,19 @@ public class ConversateApiCueService {
             attempt.put("recentSuccessRate",choice.successRate());attempt.put("serviceTier","standard");
             attempt.put("fallbackReason",attempts==1?"none":failure);
             attempt.put("structuredOutput",Set.of("openai","gemini").contains(provider.toLowerCase(Locale.ROOT))?"json_schema":"json_object");
+            if(oauth){
+                attempt.put("billingSource",ChatGptOAuthRegistration.BILLING_SOURCE);
+                attempt.put("estimatedCost","not_applicable");attempt.put("reservedCostUsd","not_applicable");
+                attempt.put("usageEstimatedCostUsd","not_applicable");attempt.put("currency","not_applicable");
+                attempt.put("structuredOutput","prompt_only");attempt.put("serviceTier","subscription");
+            }
             attempt.put("routesSkipped",List.copyOf(skippedRoutes));
             attempt.put("escalationReason",gate||quality<=2?"none":quality==4?"EXPERT_DIFFICULTY":"REASONING_DIFFICULTY");
             dev.langchain4j.model.output.TokenUsage usage=null;T value=null;boolean success=false;String attemptFailure="none";
             try{
                 var response=router.apiAttempt(key,(int)Math.max(1,attemptMs),outputTokens,cueJsonSchema).chat(request.messages());
                 usage=response==null?null:response.tokenUsage();recordUsage(attempt,usage);
-                if(attempt.get("actualTokens") instanceof Map<?,?>)
+                if(!oauth&&attempt.get("actualTokens") instanceof Map<?,?>)
                     attempt.put("usageEstimatedCostUsd",policy.estimate(key,usage.inputTokenCount(),usage.outputTokenCount()));
                 if(Thread.currentThread().isInterrupted())throw new java.util.concurrent.CancellationException();
                 // A completed valid response may outlive its advisory slice but never the stage/request deadline.
@@ -449,6 +562,12 @@ public class ConversateApiCueService {
                         quotaExhausted(error)?"API_QUOTA_EXHAUSTED":attempt.containsKey("outputChars")?"GENERATION_INVALID_OUTPUT":
                         error instanceof RuntimeException r?ConversateLocalCardGenerator.classify(r):"GENERATION_INPUT_REJECTED";
                 attemptFailure=failure;attempt.put("errorType",error.getClass().getSimpleName());attempt.put("status",failure);
+                if(oauth){
+                    cost.oauthTerminal=true;
+                    if(error instanceof com.example.lms.llm.gateway.LlmGatewayException gateway)
+                        attempt.put("oauthReason",gateway.reasonCode());
+                    failure="CHATGPT_OAUTH_TERMINAL";
+                }
                 if("GENERATION_INVALID_OUTPUT".equals(failure))attempt.put("outputValidation",outputValidation(error));
                 // A later fallback may serve the user; the original failure still goes on record here.
                 if(!"CANCELLED".equals(failure))failedRoutes.add(new String[]{provider,model});
@@ -459,7 +578,7 @@ public class ConversateApiCueService {
                     else if(error instanceof com.example.lms.llm.gateway.LlmGatewayException gateway)
                         failureRecorder.recordFailureClass(provider,model,gateway.failureClass().name());
                     else failureRecorder.record(provider,model,0,null,error);
-                }catch(RuntimeException ignored){}
+                }catch(RuntimeException ignored){LOG.debug("conversate cue failure-record write failed",ignored);}
             }finally{
                 long latency=elapsed(started);attempt.put("latencyMs",latency);
                 policy.complete(reservation,success,latency,attemptFailure,usage);
@@ -472,14 +591,17 @@ public class ConversateApiCueService {
                     for(String[] failed:failedRoutes)
                         if(!(failed[0].equals(provider)&&failed[1].equals(model)))
                             failureRecorder.markMasked(failed[0],failed[1],provider,model);
-                }catch(RuntimeException ignored){}
+                }catch(RuntimeException ignored){LOG.debug("conversate cue mask/success record write failed",ignored);}
                 return new CallResult<>(value,provider,model,attempts,"none",elapsed(began),List.copyOf(diagnostics));
             }
-            if("CANCELLED".equals(failure))break;
+            if(cost.oauthTerminal||"CANCELLED".equals(failure))break;
         }
         // With zero attempts the skip reasons are the only evidence of why no route was tried.
         if(diagnostics.isEmpty()&&!skippedRoutes.isEmpty())
             diagnostics.add(Map.of("rowKind","routeSelection","status",failure,"routesSkipped",List.copyOf(skippedRoutes)));
+        if(cost.oauthRequired&&!failure.startsWith("CHATGPT_OAUTH_")){
+            cost.oauthTerminal=true;failure="CHATGPT_OAUTH_UNAVAILABLE";
+        }
         return new CallResult<>(null,provider,model,attempts,failure,elapsed(began),List.copyOf(diagnostics));
     }
     /** Current cue-route health for the diagnostics view; configured provider/model names only, no secrets. */
@@ -515,28 +637,57 @@ public class ConversateApiCueService {
                 String body=http.getMessage();if(body==null||body.length()>16384)continue;
                 try{String code=JSON.readTree(body).path("error").path("code").asText();
                     if(QUOTA_ERROR_CODES.contains(code))return true;
-                }catch(Exception ignored){/* Malformed body is never retained or logged. */}
+                }catch(Exception ignored){LOG.debug("quota scan: provider error body not JSON");/* Malformed body is never retained or logged. */}
             }
         }return false;
     }
-    private ConversateAnswerPipeline.Outcome supportFallback(String reason,String question,List<String> context,int attempts,int complex,int search,Map<String,Object> debug,long began,boolean useful){
+    private ConversateAnswerPipeline.Outcome supportFallback(String reason,String question,List<String> context,int attempts,int complex,int search,Map<String,Object> debug,long began,boolean useful,RequestCost cost){
         debug.put("fallbackReason",reason);
-        if(useful&&localSupport!=null&&!cancelled()&&env.getProperty("conversate.cue.local-support-enabled",Boolean.class,true)){
-            var bounded=boundedContext(context,8,4096);
-            var result=localSupport.suggestSupport(question,bounded,clock.millis());
-            debug.put("localSupportAttempts",result.attempts());debug.put("localSupportReason",result.reason());
-            if(result.attempts()>0)debug.put("localSupportCall",Map.of("selectedModel",safeLabel(env.getProperty("conversate.generation.model","local-support")),
-                    "estimatedCost",0,"actualTokens","not_observed","cacheHit","not_observed","fallbackReason",reason,
-                    "latencyMs",result.elapsedMs(),"escalationReason","LOCAL_SUPPORT_ONLY"));
-            if(result.card()!=null&&"SHOW".equals(result.card().decision())){
-                debug.put("fallback",true);debug.put("decisionSource","local_support");
-                debug.put("selectedProvider","local");debug.put("selectedModel",safeLabel(env.getProperty("conversate.generation.model","local-support")));
-                return outcome("LOCAL_SUPPORT_FALLBACK",result.card(),attempts,complex,search,debug,began);
+        if(reason.startsWith("CHATGPT_OAUTH_"))return outcome(reason,null,attempts,complex,search,debug,began);
+        // A light gate-tier route can still pick a fixed suggestion within the remaining
+        // budget when the hint-quality ladder made real attempts and failed; a request
+        // that could afford zero attempts stays silent. Local support stays explicit opt-in.
+        if(useful&&attempts>0&&!cancelled()){
+            ConversateCardPrompt.Request support=null;
+            try{support=ConversateCardPrompt.suggestion(question,boundedContext(context,4,2048));}catch(IllegalArgumentException ignored){System.getLogger(ConversateApiCueService.class.getName()).log(System.Logger.Level.DEBUG,"conversate support suggestion request rejected",ignored);}
+            if(support!=null){
+                var supportCost=new RequestCost(costLimitsEnforced()&&cost!=null?cost.remaining:requestCostLimit());
+                if(cost!=null){supportCost.oauthRequired=cost.oauthRequired;supportCost.oauthTerminal=cost.oauthTerminal;}
+                var fast=call(support,true,1,supportCost,node->ConversateCardVerifier.verifySuggestion(node==null?null:node.toString(),clock.millis()));
+                attempts+=fast.attempts();
+                if(!fast.diagnostics().isEmpty())debug.put("apiSupportAttempts",fast.diagnostics());
+                if(fast.value()!=null&&fast.value().card()!=null&&"SHOW".equals(fast.value().card().decision())){
+                    debug.put("fallback",true);debug.put("decisionSource","api_support");
+                    debug.put("selectedProvider",fast.provider());debug.put("selectedModel",fast.model());
+                    return outcome("API_SUPPORT_FALLBACK",fast.value().card(),attempts,complex,search,debug,began);
+                }
+                debug.put("apiSupportFailure",fast.failure());
+            }
+        }
+        if(useful&&localSupport!=null&&!cancelled()){
+            // Unset property keeps the legacy opt-in contract (offline/test standby);
+            // only an explicit value can pin local support on or off.
+            String localFlag=env.getProperty("conversate.cue.local-support-enabled");
+            if(localFlag==null||Boolean.parseBoolean(localFlag.strip())){
+                var bounded=boundedContext(context,8,4096);
+                var result=localSupport.suggestSupport(question,bounded,clock.millis());
+                debug.put("localSupportAttempts",result.attempts());debug.put("localSupportReason",result.reason());
+                if(result.attempts()>0)debug.put("localSupportCall",Map.of("selectedModel",safeLabel(env.getProperty("conversate.generation.model","local-support")),
+                        "estimatedCost",0,"actualTokens","not_observed","cacheHit","not_observed","fallbackReason",reason,
+                        "latencyMs",result.elapsedMs(),"escalationReason","LOCAL_SUPPORT_ONLY"));
+                if(result.card()!=null&&"SHOW".equals(result.card().decision())){
+                    debug.put("fallback",true);debug.put("decisionSource","local_support");
+                    debug.put("selectedProvider","local");debug.put("selectedModel",safeLabel(env.getProperty("conversate.generation.model","local-support")));
+                    return outcome("LOCAL_SUPPORT_FALLBACK",result.card(),attempts,complex,search,debug,began);
+                }
             }
         }
         return outcome(reason,null,attempts,complex,search,debug,began);
     }
     private boolean costLimitsEnforced(){return env.getProperty("conversate.cost.enforce-limits",Boolean.class,true);}
+    private boolean searchEnabled(){return env.getProperty("search.enabled",Boolean.class,true);}
+    private boolean unknownWebEnabled(){return env.getProperty("conversate.cue.unknown-web-enabled",Boolean.class,true);}
+    private boolean scopedWebEnabled(){return env.getProperty("conversate.cue.scoped-web-enabled",Boolean.class,false);}
     private double requestCostLimit(){if(!costLimitsEnforced())return 0;Double value=env.getProperty("conversate.cue.max-request-usd",Double.class,.50);return value!=null&&Double.isFinite(value)&&value>=0?Math.min(value,.50):0;}
     private int limit(String field,int fallback,int min,int max){return Math.max(min,Math.min(max,env.getProperty("conversate.cue."+field,Integer.class,fallback)));}
     private static List<String> boundedContext(List<String> context){return boundedContext(context,12,8192);}
@@ -590,11 +741,11 @@ public class ConversateApiCueService {
         return evidence.stream().filter(e->!e.text().startsWith("[WEB:")
                 ||java.util.regex.Pattern.compile("\\.{3,}|…").matcher(e.text()).results().limit(2).count()<2).toList();
     }
-    private CallResult<Hint> callGroundedHint(String question,List<String> context,List<ConversateCardPrompt.Evidence> evidence,boolean rag,int quality,RequestCost cost,int targetChars){
+    private CallResult<Hint> callGroundedHint(String question,List<String> context,List<ConversateCardPrompt.Evidence> evidence,boolean rag,int quality,RequestCost cost,int targetChars,LensDisplayPrefs.AutoVoiceTrigger autoVoice){
         // Fragmented search snippets cannot support exact claims, but must not
         // suppress a useful general cue or restart the shared generation budget.
         var usable=rag?usableEvidence(evidence):evidence;
-        return call(ConversateCardPrompt.cueHint(question,context,usable,rag,targetChars),false,quality,cost,node->parseHint(node,usable,rag));
+        return call(ConversateCardPrompt.cueHint(question,context,usable,rag,targetChars,autoVoice),false,quality,cost,node->parseHint(node,usable,rag));
     }
     static List<UnifiedRagOrchestrator.Doc> selectCueDocuments(String query,List<UnifiedRagOrchestrator.Doc> docs){
         if(docs==null)return List.of();
@@ -621,4 +772,3 @@ public class ConversateApiCueService {
     private static boolean cancelled(){return Thread.currentThread().isInterrupted()||TimeBudgetContext.get()!=null&&TimeBudgetContext.get().expired();}
     private static long elapsed(long start){return Math.max(0,(System.nanoTime()-start)/1_000_000);}
 }
-

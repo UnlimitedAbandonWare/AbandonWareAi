@@ -1,0 +1,17 @@
+{
+  "attempt": 0,
+  "expected_verdict": "RETRY",
+  "expected_exit": 2,
+  "agent_sessions": "not-a-list",
+  "logs": [
+    12345,
+    null,
+    "ok line"
+  ],
+  "restarts": [
+    {
+      "parent_pid": "abc"
+    }
+  ],
+  "load": "??"
+}

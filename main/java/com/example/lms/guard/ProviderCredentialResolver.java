@@ -31,6 +31,8 @@ public class ProviderCredentialResolver {
             "OPENAI_EMBED_FALLBACK_KEY");
 
     private final Environment environment;
+    private final java.util.Set<String> loggedDuplicateAliasKeys =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     public ProviderCredentialResolver(Environment environment) {
         this.environment = environment;
@@ -44,6 +46,7 @@ public class ProviderCredentialResolver {
                     "GEMINI_API_KEY");
             case OPENAI -> resolveOpenAi();
             case BRAVE -> resolveBrave();
+            case EXA -> resolveExternal(provider, "EXA_API_KEY");
             case NAVER -> resolveNaver();
             case TAVILY -> resolveExternal(provider,
                     "tavily.api.key",
@@ -121,6 +124,31 @@ public class ProviderCredentialResolver {
 
     private Resolution resolveNaver() {
         List<Candidate> configured = new ArrayList<>();
+        // Keep the canonical property's precedence; standalone lookups use its existing ENV alias.
+        String providerMode = environment.getProperty("naver.search.provider");
+        if (providerMode == null) providerMode = environment.getProperty("NAVER_SEARCH_PROVIDER", "auto");
+        providerMode = providerMode.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!java.util.Set.of("auto", "openapi", "apihub").contains(providerMode)) {
+            return Resolution.disabled(Provider.NAVER, false, "none", 0, "invalid_naver_search_provider");
+        }
+        // Complete API HUB pair wins in auto; forced modes never cross namespaces.
+        if (!"openapi".equalsIgnoreCase(providerMode)) {
+            String hubPropertyId = externalValue("naver.apihub.client-id");
+            String hubPropertySecret = externalValue("naver.apihub.client-secret");
+            String hubEnvironmentId = externalValue("NAVER_APIHUB_CLIENT_ID");
+            String hubEnvironmentSecret = externalValue("NAVER_APIHUB_CLIENT_SECRET");
+            if (hubPropertyId != null && hubPropertySecret != null) {
+                configured.add(new Candidate("naver.apihub.client-pair",
+                        hubPropertyId + ":" + hubPropertySecret));
+            }
+            if (hubEnvironmentId != null && hubEnvironmentSecret != null) {
+                configured.add(new Candidate("NAVER_APIHUB_CLIENT_PAIR",
+                        hubEnvironmentId + ":" + hubEnvironmentSecret));
+            }
+            if (!configured.isEmpty() || "apihub".equalsIgnoreCase(providerMode)) {
+                return finish(Provider.NAVER, configured);
+            }
+        }
         addExternalCandidate(configured, "naver.keys", environment.getProperty("naver.keys"));
         addExternalCandidate(configured, "NAVER_KEYS", environment.getProperty("NAVER_KEYS"));
 
@@ -176,8 +204,11 @@ public class ProviderCredentialResolver {
         Candidate selected = configured.get(0);
         boolean duplicateAlias = configured.size() > 1;
         if (duplicateAlias) {
-            log.warn("[provider-credential] equal duplicate aliases provider={} aliasCount={}",
-                    provider.id(), configured.size());
+            String key = provider.id() + ":" + selected.name() + ":" + configured.size();
+            if (loggedDuplicateAliasKeys.add(key)) {
+                log.warn("[provider-credential] equal duplicate aliases provider={} aliasCount={}",
+                        provider.id(), configured.size());
+            }
         }
         return Resolution.enabled(provider, selected.value(), selected.name(), configured.size(), duplicateAlias);
     }
@@ -203,6 +234,7 @@ public class ProviderCredentialResolver {
         OPENAI("openai"),
         BRAVE("brave"),
         NAVER("naver"),
+        EXA("exa"),
         TAVILY("tavily"),
         SERPAPI("serpapi"),
         LOCAL_LLM("local_llm");

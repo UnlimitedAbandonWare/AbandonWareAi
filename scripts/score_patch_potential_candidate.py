@@ -569,6 +569,22 @@ def grade_candidates(
     return result
 
 
+def candidate_release_score(receipt: object) -> str:
+    """Score the observed release state; a missing public field is not a failure.
+
+    Returns 'READY' when candidatePassed and publicMatch are both true,
+    'CANDIDATE_ONLY' when the candidate passed but the public asset does not
+    match, and 'NOT_OBSERVED' when the public field is missing or either side
+    was never observed."""
+    if not isinstance(receipt, dict) or receipt.get("candidatePassed") is not True:
+        return "NOT_OBSERVED"
+    if receipt.get("publicMatch") is True:
+        return "READY"
+    if receipt.get("publicMatch") is False:
+        return "CANDIDATE_ONLY"
+    return "NOT_OBSERVED"
+
+
 def _validated_cli_paths(
     input_value: str,
     output_value: str | None,

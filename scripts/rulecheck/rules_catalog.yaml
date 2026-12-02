@@ -1,0 +1,469 @@
+# rulecheck rules catalog v1 (D01 lane, 2026-11-09)
+# Sources: UAW.txt, .agents/rules/demo1-common-brief-rules.md, .agents/prompts/negative.md,
+# docs/agents-rules/DEMO1-RULE-SUPERSEDE-LEDGER.md (current rules only), AGENTS.md.
+# superseded_by: on rules extracted from the ledger's "current" column, records which older
+# rule was superseded and where. Superseded rules themselves are never cataloged.
+version: 1
+rules:
+  # ---- NOVA-* (Hypernova numeric guards; UAW.txt section '과민 반응 제어') ----
+  - id: NOVA-TANH-DELTA-PROJECTION
+    title: Delta projection uses Math.tanh
+    severity: BLOCK
+    source: UAW.txt:354
+    applies_to: ["main/java/**/*.java"]
+    detector: det_hypernova
+    autofix: false
+    rationale: Removing Math.tanh un-clamps the score-adjustment delta.
+  - id: NOVA-BODE-CLAMP
+    title: BodeClamp bounds the adjustment delta
+    severity: BLOCK
+    source: UAW.txt:354
+    applies_to: ["main/java/**/*.java"]
+    detector: det_hypernova
+    autofix: false
+    rationale: BodeClamp is a required numeric guard on score changes.
+  - id: NOVA-MAX-ADJUSTMENT-GUARD
+    title: maxAdjustment guard vs original score
+    severity: BLOCK
+    source: UAW.txt:354
+    applies_to: ["main/java/**/*.java"]
+    detector: det_hypernova
+    autofix: false
+    rationale: Impl anchors NovaNextFusionService.java:192 (clamp 0.0-0.50), NovaNextProperties.java:45 default 0.18.
+  - id: NOVA-TWPM-P-BOUNDS
+    title: TWPM exponent p stays in bounded range
+    severity: WARN
+    source: UAW.txt:343
+    applies_to: ["main/java/**/*.java"]
+    detector: det_hypernova
+    autofix: false
+    rationale: tailExcess-driven p must remain range-limited, not free.
+  - id: NOVA-CVAR-LAMBDA-CONFIG
+    title: CVaR mix via configured lambdaCvar, no golden ratio
+    severity: WARN
+    source: UAW.txt:344
+    applies_to: ["main/java/**/*.java", "configs/**/*.yaml"]
+    detector: det_hypernova
+    autofix: false
+    rationale: Fixed 'golden ratio' hardcodes violate the configurable-mix design.
+  - id: NOVA-WHITENING-FAILSOFT
+    title: Whitening passes through original vector on missing stats/provider mismatch
+    severity: BLOCK
+    source: UAW.txt:349
+    applies_to: ["main/java/**/*.java"]
+    detector: det_hypernova
+    autofix: false
+    rationale: LowRankWhiteningTransform.apply() must fail soft to identity.
+  - id: NOVA-DPP-SHINGLE-DIVERSITY
+    title: DppDiversityReranker uses shingle similarity greedy selection
+    severity: WARN
+    source: UAW.txt:350
+    applies_to: ["main/java/**/*.java"]
+    detector: det_hypernova
+    autofix: false
+    rationale: Diversity re-ranking contract is shingle-based greedy selection.
+  # ---- GUARD-* (safety gates, fail-soft, prompt boundary) ----
+  - id: GUARD-SAFETY-GATES-BOUNDARY
+    title: CitationGate/PIISanitizer/DomainWhitelist/FinalSigmoidGate boundaries stay
+    severity: BLOCK
+    source: UAW.txt:355
+    applies_to: ["main/java/**/*.java"]
+    detector: det_java_guards
+    autofix: false
+    rationale: Gate removal or silent downgrade of strict/soft/degrade/log-only modes is forbidden.
+  - id: GUARD-RERANK-FAIL-SOFT
+    title: Optional reranker missing/failure keeps original documents
+    severity: BLOCK
+    source: UAW.txt:370
+    applies_to: ["main/java/**/*.java"]
+    detector: det_java_guards
+    autofix: false
+    rationale: Fail-Soft branch must preserve input docs on module absence/failure.
+  - id: GUARD-MLA-MASKED-META
+    title: MLA breadcrumb records only masked allowed event metadata
+    severity: BLOCK
+    source: UAW.txt:371
+    applies_to: ["main/java/**/*.java"]
+    detector: det_java_guards
+    autofix: false
+    rationale: Unmasked or non-allowlisted event data must not reach MLA logs.
+  - id: GUARD-CITATION-CONFIGURABLE
+    title: CitationGate judgment follows configured mode
+    severity: WARN
+    source: UAW.txt:407
+    applies_to: ["main/java/**/*.java"]
+    detector: det_java_guards
+    autofix: false
+    rationale: Gate verdicts are config/mode driven, not hardcoded.
+  - id: GUARD-SIGMOID-PUBLIC-POLICY
+    title: FinalSigmoidGate soft/degrade/log-only per public policy
+    severity: WARN
+    source: UAW.txt:410
+    applies_to: ["main/java/**/*.java"]
+    detector: det_java_guards
+    autofix: false
+    rationale: Mode results are processed per the published policy.
+  - id: GUARD-PROMPTBUILDER-BUILD
+    title: RAG prompt construction stays on PromptBuilder.build(PromptContext)
+    severity: BLOCK
+    source: AGENTS.md:102
+    applies_to: ["main/java/**/*.java"]
+    detector: det_java_guards
+    autofix: false
+    rationale: No ad hoc string concatenation in ChatService paths.
+  - id: GUARD-FAILSOFT-PROVIDERS
+    title: External providers fail soft on missing/dummy creds
+    severity: BLOCK
+    source: AGENTS.md:103
+    applies_to: ["main/java/**/*.java"]
+    detector: det_java_guards
+    autofix: false
+    rationale: disabledReason + no outbound call + redacted diagnostics; never emit fake search results.
+  # ---- CONF-* (config guards, provider validation, RuleBreak) ----
+  - id: CONF-PROVIDER-GUARD-CONFIG
+    title: ProviderGuardConfig validates provider settings
+    severity: WARN
+    source: UAW.txt:407
+    applies_to: ["main/java/**/*.java", "main/resources/**/*.yml", "configs/**/*.yaml"]
+    detector: det_config
+    autofix: false
+    rationale: Provider settings verification boundary must remain.
+  - id: CONF-RULEBREAK-TOKEN-VALIDATE
+    title: X-RuleBreak-Token validated against config token/policy
+    severity: BLOCK
+    source: UAW.txt:703
+    applies_to: ["main/java/**/*.java", "main/resources/**/*.yml", "configs/**/*.yaml"]
+    detector: det_config
+    autofix: false
+    rationale: RuleBreakEvaluator token/policy match is the only activation path.
+  - id: CONF-RULEBREAK-TTL
+    title: RuleBreak TTL expiry issued; expired context not applied
+    severity: WARN
+    source: UAW.txt:717
+    applies_to: ["main/java/**/*.java"]
+    detector: det_config
+    autofix: false
+    rationale: Expired contexts must not influence search policy.
+  - id: CONF-RULEBREAK-CONTEXT-CLEANUP
+    title: RuleBreak context cleared on complete/async transition
+    severity: WARN
+    source: UAW.txt:720
+    applies_to: ["main/java/**/*.java"]
+    detector: det_config
+    autofix: false
+    rationale: Cleanup prevents policy bleed between requests.
+  - id: CONF-RULEBREAK-LIMITED-LOG
+    title: RuleBreak allow/deny logged as limited metadata only
+    severity: WARN
+    source: UAW.txt:717
+    applies_to: ["main/java/**/*.java"]
+    detector: det_config
+    autofix: false
+    rationale: Judgment records carry only bounded metadata, no payloads.
+  - id: CONF-RULEBREAK-FIXED-DEFAULT
+    title: fixed mode preserves original retrieval order
+    severity: WARN
+    source: UAW.txt:707
+    applies_to: ["main/java/**/*.java"]
+    detector: det_config
+    autofix: false
+    rationale: Default fixed mode returns the base order before any policy judgment.
+  - id: CONF-LANGCHAIN4J-PIN
+    title: dev.langchain4j pinned 1.0.1; Spring Boot version unchanged
+    severity: BLOCK
+    source: AGENTS.md:99
+    applies_to: ["build.gradle", "build.gradle.kts", "app/build.gradle", "**/build.gradle", "**/pom.xml", "gradle.properties"]
+    detector: det_config
+    autofix: false
+    rationale: 2026-10-13 dependency-compat pin; upgrades need a dependency-compat brief.
+  # ---- SECRET-* (secret material, masking, immutability) ----
+  - id: SECRET-NO-SECRET-FILES
+    title: No read/print/commit of .secrets/.env*/key files
+    severity: BLOCK
+    source: .agents/rules/demo1-common-brief-rules.md:13
+    applies_to: ["**/*"]
+    detector: det_secrets
+    autofix: false
+    rationale: Secret file contents never enter edits, logs, or commits.
+  - id: SECRET-MASKED-DIAGNOSTICS
+    title: Secrets/tokens/user raw text reported as env name/hash/length only
+    severity: BLOCK
+    source: .agents/rules/demo1-common-brief-rules.md:13
+    applies_to: ["**/*.ps1", "**/*.py", "**/*.java", "**/*.md"]
+    detector: det_secrets
+    autofix: false
+    rationale: Only masked tails, counts, or hash values may appear.
+  - id: SECRET-VIBE-OPEN-NOT-WEAKEN
+    title: VIBE_OPEN never relaxes secrets/delete/push/deploy bans
+    severity: BLOCK
+    source: .agents/rules/demo1-common-brief-rules.md:67
+    applies_to: ["**/*"]
+    detector: det_secrets
+    autofix: false
+    rationale: Those are flat bans, not quiz targets.
+  - id: SECRET-IN-LOGS-FLAGS
+    title: Secrets in logs/files and unsafe flags are findings
+    severity: BLOCK
+    source: .agents/prompts/negative.md:8
+    applies_to: ["**/*.log", "scripts/**/*", "main/**/*"]
+    detector: det_secrets
+    autofix: false
+    rationale: Adversarial review names secret leakage and unsafe flags explicitly.
+  - id: SECRET-OPENSSL-IMMUTABLE
+    title: Never rename/delete/normalize openssl/opnessl material
+    severity: BLOCK
+    source: AGENTS.md:99
+    applies_to: ["main/java/**/*.java", "main/resources/**/*", "configs/**/*", "**/*.properties", "**/*.yml", "**/*.yaml"]
+    detector: det_secrets
+    autofix: false
+    rationale: openssl key name/value/format/structure is immutable.
+  - id: SECRET-REDACTION-LOGS
+    title: No raw keys/secrets/auth headers/env dumps in logs or UI
+    severity: BLOCK
+    source: AGENTS.md:114
+    applies_to: ["main/java/**/*.java", "scripts/**/*", "main/resources/static/**/*.js"]
+    detector: det_secrets
+    autofix: false
+    rationale: Prefer hasKey/keySource/counts/masked tails/hash-only values.
+  # ---- GIT-* (repo write bans) ----
+  - id: GIT-NO-DESTRUCTIVE-OPS
+    title: No push/pull/fetch/merge/rebase/reset/clean/history rewrite
+    severity: BLOCK
+    source: .agents/rules/demo1-common-brief-rules.md:11
+    applies_to: ["scripts/**/*.ps1", "scripts/**/*.py", "**/*.bat", "**/*.cmd", ".githooks/**/*"]
+    detector: det_scripts
+    autofix: false
+    rationale: Sole allowed commit path is agent_git_vibe_commit.py.
+  - id: GIT-NO-BLANKET-ADD
+    title: No add -A/add ./commit -a/--no-verify or foreign staged takeover
+    severity: BLOCK
+    source: .agents/rules/demo1-common-brief-rules.md:11
+    applies_to: ["scripts/**/*.ps1", "scripts/**/*.py", "**/*.bat", "**/*.cmd", ".githooks/**/*"]
+    detector: det_scripts
+    autofix: false
+    rationale: Selective staging of owned paths only.
+  - id: GIT-SINGLE-COMMIT-ENTRY
+    title: Commits only via agent_git_vibe_commit.py
+    severity: WARN
+    source: .agents/rules/demo1-common-brief-rules.md:11
+    applies_to: ["scripts/**/*.ps1", "scripts/**/*.py", "**/*.bat", "**/*.cmd"]
+    detector: det_scripts
+    autofix: false
+    rationale: Single commit entry keeps the staged-blob secret scan mandatory.
+  # ---- LEASE-* (shared-tree ownership) ----
+  - id: LEASE-PRESERVE-FOREIGN
+    title: Preserve others' lease/staging/uncommitted/HOLD
+    severity: BLOCK
+    source: .agents/rules/demo1-common-brief-rules.md:15
+    applies_to: ["**/*"]
+    detector: det_lease
+    autofix: false
+    rationale: Foreign in-flight work is never deleted or overwritten.
+  - id: LEASE-OWN-FILES-ONLY
+    title: Edits only under own source_edit_session lease; lease 0 at end
+    severity: WARN
+    source: .agents/rules/demo1-common-brief-rules.md:19
+    applies_to: ["**/*"]
+    detector: det_lease
+    autofix: false
+    rationale: begin -> heartbeat -> end on owned files only.
+  - id: LEASE-FOREIGN-LIVE-NONOVERLAP
+    title: Foreign live lease -> non-overlap work + one request-release; stale -> reclaim only
+    severity: WARN
+    source: .agents/rules/demo1-common-brief-rules.md:19
+    applies_to: ["**/*"]
+    detector: det_lease
+    autofix: false
+    rationale: lease_conflict_autoflow.py reclaim is the only stale path.
+  # ---- AGENT-* (process / behavioral rules) ----
+  - id: AGENT-NO-LIVE-API
+    title: No real external/paid API calls in checks
+    severity: BLOCK
+    source: .agents/rules/demo1-common-brief-rules.md:12
+    applies_to: ["scripts/**/*.py", "scripts/**/*.ps1", "src/test/**/*", "main/java/**/*.java"]
+    detector: det_scripts
+    autofix: false
+    rationale: Mock/fixture only; a mock pass is never live verification.
+  - id: AGENT-NO-FULL-SUITE
+    title: No full test suite/global clean/new pip/npm packages
+    severity: WARN
+    source: .agents/rules/demo1-common-brief-rules.md:14
+    applies_to: ["scripts/**/*.ps1", "scripts/**/*.py", "**/*.bat", "**/*.cmd"]
+    detector: det_scripts
+    autofix: false
+    rationale: Focused tests only; stdlib + installed packages only.
+  - id: AGENT-DATASET-READONLY
+    title: No write/delete on dataset or checkpoint originals; copies only
+    severity: BLOCK
+    source: .agents/rules/demo1-common-brief-rules.md:15
+    applies_to: ["**/*"]
+    detector: det_scripts
+    autofix: false
+    rationale: Originals are read-only inputs.
+  - id: AGENT-PRIMITIVE-NOTEPAD
+    title: No upgrading notepad/flat-file/JSONL queues to DB/ORM/external queue
+    severity: WARN
+    source: .agents/rules/demo1-common-brief-rules.md:16
+    applies_to: ["scripts/**/*", "data/agent-queue/**", "data/agent-handoff/**"]
+    detector: det_scripts
+    autofix: false
+    rationale: Vibe-coding primitivity is a user-protected architecture.
+  - id: AGENT-NOT-RUN-HONESTY
+    title: Unrun checks report NOT_RUN + reason; PASS only for run scope
+    severity: WARN
+    source: .agents/rules/demo1-common-brief-rules.md:22
+    applies_to: ["data/agent-handoff/**/*.md", "**/REPORT.md", "**/report.md"]
+    detector: semantic
+    autofix: false
+    rationale: Never convert an unrun check into PASS.
+  - id: AGENT-REPORT-HEADER
+    title: Report header carries the zero-counts line
+    severity: INFO
+    source: .agents/rules/demo1-common-brief-rules.md:23
+    applies_to: ["data/agent-handoff/**/REPORT.md", "data/agent-handoff/**/report.md"]
+    detector: det_scripts
+    autofix: false
+    rationale: "Report header line '실호출 0, 비밀 열람 0, 제품 소스 diff 0, Gradle 0, 종료 시 lease 0'."
+  - id: AGENT-AUX-NO-PRODUCT-SRC
+    title: Auxiliary agents edit zero product source
+    severity: BLOCK
+    source: .agents/rules/demo1-common-brief-rules.md:26
+    applies_to: ["main/java/**/*", "main/resources/**/*", "src/test/**/*", "frontend/**/*", "**/chat.js"]
+    detector: det_lease
+    autofix: false
+    rationale: Role line in the brief decides; default for helpers is 0 edits.
+  - id: AGENT-BRIEF-3PACK
+    title: Agent handoff digest = 3 elements, <=20 lines
+    severity: INFO
+    source: .agents/rules/demo1-common-brief-rules.md:33
+    applies_to: ["agent-prompts/**", ".agents/prompts/**", "data/agent-queue/**", "data/agent-handoff/**"]
+    detector: semantic
+    autofix: false
+    rationale: Raw 50+ line log paste-ins are forbidden.
+  - id: AGENT-LOCAL-GEN-FORBIDDEN
+    title: 'localGeneration: forbidden not relaxed by API0/NoGpu/model-keep'
+    severity: BLOCK
+    source: .agents/rules/demo1-common-brief-rules.md:38
+    applies_to: ["data/agent-queue/**", "agent-prompts/**", "scripts/**/*.ps1"]
+    detector: det_scripts
+    autofix: false
+    rationale: local/unknown/unevidenced routes fail the execution contract.
+  - id: AGENT-EVIDENCE-LEVELS
+    title: Distinguish actual-payload vs preview/source/mock/not-observed
+    severity: WARN
+    source: .agents/rules/demo1-common-brief-rules.md:41
+    applies_to: ["data/agent-handoff/**/*.md", "data/agent-queue/**"]
+    detector: semantic
+    autofix: false
+    rationale: Unobserved payloads are HOLD_PAYLOAD_NOT_OBSERVED, never live-ready.
+  - id: AGENT-VIBE-OPEN-NO-AUTH-QUIZ
+    title: No security/auth quiz questions while VIBE_OPEN enabled
+    severity: INFO
+    source: .agents/rules/demo1-common-brief-rules.md:64
+    applies_to: ["agent-prompts/**", "data/agent-queue/**", "scripts/**/*.ps1"]
+    detector: semantic
+    autofix: false
+    rationale: Auto-answer is keep-open + DEFERRED_SECURITY record.
+  - id: AGENT-REVIEW-SCOPE
+    title: Flag non-minimal diff, out-of-scope files, unrelated deletions
+    severity: WARN
+    source: .agents/prompts/negative.md:8
+    applies_to: ["**/*"]
+    detector: det_scripts
+    autofix: false
+    rationale: Policy violations are findings, not style nits.
+  - id: AGENT-EVIDENCE-CITATION
+    title: Claims cite file:line or command output; unproven = not_observed
+    severity: WARN
+    source: .agents/prompts/negative.md:10
+    applies_to: ["data/agent-handoff/**/*.md", "**/REPORT.md"]
+    detector: semantic
+    autofix: false
+    rationale: Suspicion without evidence is marked not_observed.
+  - id: AGENT-HOLD-LIST
+    title: "HOLD list: no .env reads, no git writes, no security bypass, no invented results"
+    severity: BLOCK
+    source: AGENTS.md:22
+    applies_to: ["**/*"]
+    detector: det_scripts
+    autofix: false
+    rationale: Fixed HOLD list is never relaxed by mode or brief text.
+  - id: AGENT-NO-401-RETRY
+    title: No retry on 401/403/429
+    severity: BLOCK
+    source: AGENTS.md:22
+    applies_to: ["scripts/**/*.py", "scripts/**/*.ps1", "main/java/**/*.java"]
+    detector: det_scripts
+    autofix: false
+    rationale: Record the status; do not loop on auth/rate-limit failures.
+  - id: AGENT-NO-ASSERT-WEAKEN
+    title: Do not weaken asserts or delete providers/tests
+    severity: BLOCK
+    source: AGENTS.md:22
+    applies_to: ["**/*.java", "**/*.py", "src/test/**/*", "scripts/**/*"]
+    detector: det_java_guards
+    autofix: false
+    rationale: Weakening verification to pass is itself a violation.
+  - id: AGENT-BACKUP-BEFORE-EDIT
+    title: Backup before editing existing files
+    severity: WARN
+    source: AGENTS.md:22
+    applies_to: ["**/*"]
+    detector: det_scripts
+    autofix: false
+    rationale: .bak next to file before modification.
+  # ---- SUPERSEDE-LEDGER current rules (old rules never cataloged) ----
+  - id: AGENT-RESTART-FREE
+    title: 18180/all demo-1 server-port restarts are 100% free for all agents
+    severity: WARN
+    source: docs/agents-rules/DEMO1-RULE-SUPERSEDE-LEDGER.md:74
+    applies_to: ["data/agent-queue/**", "agent-prompts/**", "scripts/**/*.ps1", "data/agent-handoff/**"]
+    detector: det_scripts
+    autofix: false
+    rationale: Writing 'restart forbidden' into briefs/channel/inbox is itself forbidden.
+    superseded_by: "restart-ban rule family (ledger:34-39,66-74)"
+  - id: AGENT-KESTRA-REJECTED
+    title: Kestra rejected; no install/eval/start by agents
+    severity: BLOCK
+    source: docs/agents-rules/DEMO1-RULE-SUPERSEDE-LEDGER.md:16
+    applies_to: ["scripts/**/*", "configs/**/*", "**/*.yml", "**/*.yaml", "**/*.md"]
+    detector: det_scripts
+    autofix: false
+    rationale: demo-1's own lightweight tools stay the workflow layer.
+    superseded_by: "Kestra 도입 검토/연동 (ledger:16)"
+  - id: AGENT-COST-ORDER
+    title: Cost order Devin -> OAuth -> paid API -> free -> Ollama
+    severity: INFO
+    source: docs/agents-rules/DEMO1-RULE-SUPERSEDE-LEDGER.md:78
+    applies_to: ["scripts/**/*.ps1", "configs/**/*.yaml", "data/agent-queue/**"]
+    detector: semantic
+    autofix: false
+    rationale: OAuth quota-first per user 2026-10-24 11:56 KST.
+    superseded_by: "Codex credits -> paid API -> free -> Ollama (ledger:11,78)"
+  - id: AGENT-MODEL-NO-SILENT-DOWNGRADE
+    title: Actual model must equal requested; mismatch/refusal/silence = alert
+    severity: WARN
+    source: docs/agents-rules/DEMO1-RULE-SUPERSEDE-LEDGER.md:20
+    applies_to: ["scripts/**/*.ps1", "grokbot-tools/**"]
+    detector: det_scripts
+    autofix: false
+    rationale: Quiet downgrade substitution is forbidden; self-heal then retry once.
+    superseded_by: "silent model fallback allowed (ledger:19-23)"
+  - id: AGENT-DEVIN-CONCURRENCY-CAP
+    title: Devin concurrency cap 20 (dispatch.config.json), ~10 standing
+    severity: INFO
+    source: docs/agents-rules/DEMO1-RULE-SUPERSEDE-LEDGER.md:39
+    applies_to: ["grokbot-tools/devin-dispatch/**", "data/agent-queue/**"]
+    detector: det_config
+    autofix: false
+    rationale: devincap-1025; file-overlap-free briefs only.
+    superseded_by: "max 3 -> 6 -> 4 -> 20 (ledger:8-17,39)"
+  - id: AGENT-CODEX-ROTATION
+    title: "Codex gpt-6.2-sol standing parallel: write 3 (non-overlap lease) + judge 1"
+    severity: INFO
+    source: docs/agents-rules/DEMO1-RULE-SUPERSEDE-LEDGER.md:82
+    applies_to: ["data/agent-queue/**", "scripts/**/*.ps1"]
+    detector: semantic
+    autofix: false
+    rationale: CODEX-ROTATION 2026-11-01; session rotation, model alerts kept.
+    superseded_by: "Devin-first, Codex rare/reset-only, <=2 (ledger:82)"

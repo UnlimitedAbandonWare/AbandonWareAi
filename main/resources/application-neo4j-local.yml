@@ -1,0 +1,26 @@
+# Opt-in only: include neo4j-local alongside the normal launcher profiles.
+# Credentials come from the caller's process, never from a tracked file.
+spring:
+  neo4j:
+    uri: ${RETRIEVAL_KG_NEO4J_URI:${NEO4J_URI:bolt://127.0.0.1:7687}}
+    authentication:
+      username: ${RETRIEVAL_KG_NEO4J_USER:${NEO4J_USER:neo4j}}
+      password: ${RETRIEVAL_KG_NEO4J_PASSWORD:${NEO4J_PASSWORD:}}
+retrieval:
+  kg:
+    neo4j:
+      enabled: ${RETRIEVAL_KG_NEO4J_ENABLED:true}
+      uri: ${RETRIEVAL_KG_NEO4J_URI:${NEO4J_URI:bolt://127.0.0.1:7687}}
+      user: ${RETRIEVAL_KG_NEO4J_USER:${NEO4J_USER:neo4j}}
+      password: ${RETRIEVAL_KG_NEO4J_PASSWORD:${NEO4J_PASSWORD:}}
+      database: ${RETRIEVAL_KG_NEO4J_DATABASE:${NEO4J_DATABASE:neo4j}}
+management:
+  health:
+    neo4j:
+      enabled: ${MANAGEMENT_HEALTH_NEO4J_ENABLED:true}
+graphdb:
+  manual-learning:
+    enabled: ${GRAPHDB_MANUAL_LEARNING_ENABLED:true}
+    dry-run-default: ${GRAPHDB_MANUAL_LEARNING_DRY_RUN_DEFAULT:true}
+    vector-enabled: ${GRAPHDB_MANUAL_LEARNING_VECTOR_ENABLED:false}
+    neo4j-enabled: ${GRAPHDB_MANUAL_LEARNING_NEO4J_ENABLED:true}

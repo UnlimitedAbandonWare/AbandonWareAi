@@ -1,0 +1,127 @@
+{
+  "taskId": "display-answer-resume-20261015-cf73f264",
+  "checkedAtUtc": "2026-10-15T06:33:53.788855+00:00",
+  "status": "SOURCE_GREEN_SHARED_WIKI_PENDING",
+  "productApplied": true,
+  "changedFiles": [
+    {
+      "path": "main/java/com/example/lms/assist/NovaFocusAnswerService.java",
+      "line": 119,
+      "addedLines": 2
+    },
+    {
+      "path": "src/test/java/com/example/lms/assist/NovaFocusAnswerServiceTest.java",
+      "line": 814,
+      "addedTests": 2
+    }
+  ],
+  "rootCause": "Explicit Display bounded/padding-forbidden prompt still entered generic minimum-word expansion.",
+  "red": {
+    "runId": "618e88c0-05b6-4dde-80fd-c6a8a1086469",
+    "exit": 1,
+    "totals": {
+      "tests": 44,
+      "failures": 1,
+      "errors": 0,
+      "skipped": 0
+    }
+  },
+  "green": {
+    "runId": "01da98e3-6978-40a8-9ba5-02062bbde365",
+    "exit": 0,
+    "totals": {
+      "tests": 44,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    }
+  },
+  "commandArgv": [
+    "cmd.exe",
+    "/d",
+    "/c",
+    "gradlew.bat",
+    "test",
+    "--tests",
+    "com.example.lms.assist.NovaFocusAnswerServiceTest",
+    "--offline",
+    "--console=plain",
+    "--no-daemon"
+  ],
+  "currentTestedSources": [
+    {
+      "path": "main/java/com/example/lms/assist/NovaFocusAnswerService.java",
+      "sha256": "4abe42bcb70d60eeb62e25e72fd2618087b20ae41180b876935b1fe97764e63b"
+    },
+    {
+      "path": "src/test/java/com/example/lms/assist/NovaFocusAnswerServiceTest.java",
+      "sha256": "9152212803e10339e7d56f8a40815a0a9c4e7e0aa3113fe62f654880980a5a30"
+    },
+    {
+      "path": "main/java/com/example/lms/service/ChatWorkflow.java",
+      "sha256": "94bdc1f3a012eaa7b9dd91dd810ee6b4ce5b35c7e54f339b459665268003d03a"
+    },
+    {
+      "path": "main/java/com/example/lms/prompt/StandardPromptBuilder.java",
+      "sha256": "0bc0926050f2464d8c3f59c73570c7e415b36380b5bc6c794d970c2acb7e9b34"
+    },
+    {
+      "path": "main/java/com/example/lms/service/answer/AnswerExpanderService.java",
+      "sha256": "b630fa012ca4e74247ebd54da8084d10b21e7db86bf21f1c7c82bc55d8557097"
+    }
+  ],
+  "syntheticCalls": {
+    "boundedBefore": {
+      "model": 2,
+      "expander": 1
+    },
+    "boundedAfter": {
+      "model": 1,
+      "expander": 0
+    },
+    "legacyUnsetAfter": {
+      "model": 2,
+      "expander": 1
+    }
+  },
+  "measuredLatencyMs": "NOT_RUN",
+  "firstUsefulAnswerMs": "NOT_RUN",
+  "liveProviderCalls": 0,
+  "runtimeApplied": false,
+  "main18180Operations": 0,
+  "device": "NOT_RUN",
+  "deployment": 0,
+  "wiki": {
+    "refresh": "PASS",
+    "lint": "FAIL",
+    "staleIssues": 7,
+    "r4Issues": 3,
+    "r6Issues": 4,
+    "soleWriter": "coordinator",
+    "pages": [
+      "docs/wiki/config-map.md",
+      "docs/wiki/fast-vision.md",
+      "docs/wiki/meta-display-nova-focus.md"
+    ]
+  },
+  "excludedRuns": [
+    {
+      "path": "red-01/red-02",
+      "reason": "Runner argument contract error, command not started"
+    },
+    {
+      "runId": "4ae596fd-bfec-4e39-a65f-8e3343dff6fb",
+      "reason": "Gradle native DLL environment error; tests0"
+    },
+    {
+      "runId": "fd134e43-2834-4a8b-8205-7cd8b520ab2d",
+      "reason": "Fixture omitted current routeMain mock; tests44/new failures2; own test-only addition restored"
+    },
+    {
+      "runId": "ed0e8ef0-1505-4b0e-8975-0e1461aad3e8",
+      "reason": "Candidate shell quoting failed before apply; old source reran same RED, never GREEN evidence; finalized exit1"
+    }
+  ],
+  "guardNotes": "A changed target manifest was rejected. Original own source phase was ended and a fresh normal patch lease acquired; no guard, policy or manifest-hash bypass.",
+  "scope": "Only R4 service/test and mapped independent report files; other lanes untouched."
+}

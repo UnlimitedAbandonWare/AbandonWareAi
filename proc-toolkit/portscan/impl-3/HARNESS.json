@@ -1,0 +1,316 @@
+{
+  "tool": "portscan",
+  "impl": "impl-3",
+  "passed": 5,
+  "total": 5,
+  "elapsed_ms": 971,
+  "peak_mb": 13.809,
+  "cases": [
+    {
+      "tool": "portscan",
+      "impl": "impl-3",
+      "case": "crash",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 190,
+      "peak_mb": 9.699,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "portscan",
+        "impl": "impl-3",
+        "case": "crash",
+        "ok": true,
+        "error_class": "crash",
+        "message": "2 findings, 2 errors",
+        "pid": null,
+        "port": null,
+        "uid": null,
+        "findings": [
+          {
+            "proto": "tcp",
+            "local_addr": "127.0.0.1",
+            "local_port": 7000,
+            "remote_addr": "0.0.0.0",
+            "remote_port": 0,
+            "state": "Listen",
+            "pid": 100,
+            "process_name": "good.exe",
+            "uid": "S-1-5-21-100",
+            "leftover": false
+          },
+          {
+            "proto": "tcp",
+            "local_addr": "127.0.0.1",
+            "local_port": 7001,
+            "remote_addr": "0.0.0.0",
+            "remote_port": 0,
+            "state": "Listen",
+            "pid": null,
+            "process_name": null,
+            "uid": null,
+            "leftover": true
+          }
+        ],
+        "errors": [
+          {
+            "error_class": "crash",
+            "message": "processes[1] pid is null; naive pid index would raise",
+            "pid": null,
+            "port": null,
+            "uid": "S-1-5-21-101"
+          },
+          {
+            "error_class": "crash",
+            "message": "connections[1] pid is null; cannot join owner",
+            "pid": null,
+            "port": 7001,
+            "uid": null
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 0,
+          "strategy": "fixture-join"
+        }
+      },
+      "schema_errors": []
+    },
+    {
+      "tool": "portscan",
+      "impl": "impl-3",
+      "case": "zombie",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 189,
+      "peak_mb": 13.613,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "portscan",
+        "impl": "impl-3",
+        "case": "zombie",
+        "ok": true,
+        "error_class": "zombie",
+        "message": "2 findings, 1 errors",
+        "pid": null,
+        "port": null,
+        "uid": null,
+        "findings": [
+          {
+            "proto": "tcp",
+            "local_addr": "127.0.0.1",
+            "local_port": 8080,
+            "remote_addr": "0.0.0.0",
+            "remote_port": 0,
+            "state": "Listen",
+            "pid": 9999,
+            "process_name": "dead-holder.exe",
+            "uid": "S-1-5-21-9999",
+            "leftover": true
+          },
+          {
+            "proto": "tcp",
+            "local_addr": "127.0.0.1",
+            "local_port": 8081,
+            "remote_addr": "10.0.0.2",
+            "remote_port": 443,
+            "state": "Established",
+            "pid": 200,
+            "process_name": "alive.exe",
+            "uid": "S-1-5-21-200",
+            "leftover": false
+          }
+        ],
+        "errors": [
+          {
+            "error_class": "zombie",
+            "message": "port 8080 bound by dead/orphan pid 9999",
+            "pid": 9999,
+            "port": 8080,
+            "uid": "S-1-5-21-9999"
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 0,
+          "strategy": "fixture-join"
+        }
+      },
+      "schema_errors": []
+    },
+    {
+      "tool": "portscan",
+      "impl": "impl-3",
+      "case": "timeout",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 191,
+      "peak_mb": 13.809,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "portscan",
+        "impl": "impl-3",
+        "case": "timeout",
+        "ok": true,
+        "error_class": "timeout",
+        "message": "1 findings, 1 errors",
+        "pid": null,
+        "port": null,
+        "uid": null,
+        "findings": [
+          {
+            "proto": "tcp",
+            "local_addr": "127.0.0.1",
+            "local_port": 9090,
+            "remote_addr": "0.0.0.0",
+            "remote_port": 0,
+            "state": "Listen",
+            "pid": 300,
+            "process_name": "slow.exe",
+            "uid": "S-1-5-21-300",
+            "leftover": false
+          }
+        ],
+        "errors": [
+          {
+            "error_class": "timeout",
+            "message": "hang_ms 30000 > --timeout-ms 800; wait skipped",
+            "pid": null,
+            "port": null,
+            "uid": null
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 0,
+          "strategy": "fixture-join"
+        }
+      },
+      "schema_errors": []
+    },
+    {
+      "tool": "portscan",
+      "impl": "impl-3",
+      "case": "permission",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 194,
+      "peak_mb": 13.641,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "portscan",
+        "impl": "impl-3",
+        "case": "permission",
+        "ok": true,
+        "error_class": "permission",
+        "message": "2 findings, 1 errors",
+        "pid": null,
+        "port": null,
+        "uid": null,
+        "findings": [
+          {
+            "proto": "tcp",
+            "local_addr": "0.0.0.0",
+            "local_port": 135,
+            "remote_addr": "0.0.0.0",
+            "remote_port": 0,
+            "state": "Listen",
+            "pid": 4,
+            "process_name": "System",
+            "uid": "S-1-5-18",
+            "leftover": false
+          },
+          {
+            "proto": "tcp",
+            "local_addr": "127.0.0.1",
+            "local_port": 18080,
+            "remote_addr": "0.0.0.0",
+            "remote_port": 0,
+            "state": "Listen",
+            "pid": 400,
+            "process_name": "ok.exe",
+            "uid": "S-1-5-21-400",
+            "leftover": false
+          }
+        ],
+        "errors": [
+          {
+            "error_class": "permission",
+            "message": "access denied opening pid 4 (WinError 5)",
+            "pid": 4,
+            "port": null,
+            "uid": null
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 0,
+          "strategy": "fixture-join"
+        }
+      },
+      "schema_errors": []
+    },
+    {
+      "tool": "portscan",
+      "impl": "impl-3",
+      "case": "schema",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 207,
+      "peak_mb": 13.645,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "portscan",
+        "impl": "impl-3",
+        "case": "schema",
+        "ok": true,
+        "error_class": "schema",
+        "message": "0 findings, 4 errors",
+        "pid": null,
+        "port": null,
+        "uid": null,
+        "findings": [],
+        "errors": [
+          {
+            "error_class": "schema",
+            "message": "processes[0] not an object: str",
+            "pid": null,
+            "port": null,
+            "uid": null
+          },
+          {
+            "error_class": "schema",
+            "message": "processes[1].pid not an int: 'abc'",
+            "pid": null,
+            "port": null,
+            "uid": null
+          },
+          {
+            "error_class": "schema",
+            "message": "connections[0].local_port not an int: 'oops'",
+            "pid": null,
+            "port": null,
+            "uid": null
+          },
+          {
+            "error_class": "schema",
+            "message": "connections[0].pid not an int: 'nope'",
+            "pid": null,
+            "port": null,
+            "uid": null
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 0,
+          "strategy": "fixture-join"
+        }
+      },
+      "schema_errors": []
+    }
+  ]
+}

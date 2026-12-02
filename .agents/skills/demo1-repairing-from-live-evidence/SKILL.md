@@ -1,6 +1,6 @@
 ---
 name: demo1-repairing-from-live-evidence
-description: Use when an authorized local demo-1 source repair is blocked solely by a missing
+description: "Use when an authorized local demo-1 source repair is blocked solely by a missing · 라이브 근거"
 ---
 
 # Repairing Demo1 From Live Evidence

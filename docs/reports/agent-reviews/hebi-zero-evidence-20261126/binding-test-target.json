@@ -1,0 +1,8 @@
+{
+  "targets": [
+    {
+      "sha256": "cf74fe4c2925ae5a1a5bab890f75a1a5031ce7a6f726dd4b7ea9fa54e9fcf9c9",
+      "path": "src/test/java/com/example/lms/service/FinalVerifierRuntimeContractTest.java"
+    }
+  ]
+}

@@ -1,0 +1,81 @@
+{
+  "runId": "ca054d16-00d4-4867-92d1-bb3eabb28974",
+  "scope": "verification",
+  "startedAt": "2026-10-15T02:23:11.798947+00:00",
+  "status": "failed",
+  "executable": "node",
+  "argumentCount": 4,
+  "cwd": "C:\\AbandonWare\\demo-1\\demo-1\\src",
+  "commandArgv": [
+    "node",
+    "tools/nova-touchpad-audit-20261015/audit.cjs",
+    "--only",
+    "P1",
+    "--assert-fixed"
+  ],
+  "commandSha256": "e2f6de0135c28f1c59c2a64b08d0343ae52b9faba09ade02695b86edd0b28651",
+  "sourceIdentity": [
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\main\\resources\\static\\assets\\display",
+      "kind": "dir",
+      "fileCount": 36,
+      "bounded": false,
+      "manifestSha256": "37745a0604cf5e7757713f4386da90787032390743499734567031ac5ccfdcb8"
+    },
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\tools\\nova-touchpad-audit-20261015\\audit.cjs",
+      "kind": "file",
+      "sha256": "393dea1d07baa313f99310b6fe237cdf50a4d4fab248524883161e1a7b70cf40",
+      "bytes": 7136
+    }
+  ],
+  "expectedSuites": [],
+  "exitCode": 1,
+  "verificationExitCode": 1,
+  "resultFiles": [],
+  "failures": [],
+  "log": "command.log",
+  "ownerRun": {
+    "runId": "ca054d16-00d4-4867-92d1-bb3eabb28974",
+    "tool": "run_verified_command",
+    "recorderPid": 56632,
+    "parentPid": 54568,
+    "agentHost": null,
+    "cwd": "C:\\AbandonWare\\demo-1\\demo-1\\src",
+    "commandId": null,
+    "contractPath": null,
+    "stageId": null,
+    "phase": null,
+    "startedAt": "2026-10-15T02:23:11.798947+00:00",
+    "declared": {
+      "sources": [
+        "main/resources/static/assets/display",
+        "tools/nova-touchpad-audit-20261015/audit.cjs"
+      ],
+      "suites": [],
+      "expectedArtifacts": [
+        "run.json",
+        "command.log"
+      ]
+    }
+  },
+  "pid": 56236,
+  "endedAt": "2026-10-15T02:23:11.898276+00:00",
+  "elapsedMs": 69,
+  "totals": {
+    "tests": 0,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0
+  },
+  "servedReceipt": {
+    "servedFromRunId": "ca054d16-00d4-4867-92d1-bb3eabb28974",
+    "servedAt": "2026-10-15T02:23:11.898276+00:00",
+    "statusAtServe": "failed",
+    "phaseOutcomeAtServe": null,
+    "artifactSha256": {
+      "command.log": "11b7648153216ada7bf9d87667346b43123dc583078e52385c2e71611cf21c7a"
+    },
+    "servedSha256": "2ac4c67795ea780b1b2c4965cb2db6ef66efdfb59d31483be4842ae4fed7b31d"
+  }
+}

@@ -169,13 +169,28 @@ export async function attachImageJobDebug(card, id, headers = {}) {
   return projection;
 }
 
+const imageConfigRequested = new WeakSet();
+
 export async function attachImageJobConfigDebug(card, headers = {}) {
-  if (!card) return null;
-  const response = await fetch("/api/diagnostics/image/config", {
-    method: "GET",
-    headers
-  });
-  const config = response.ok ? await response.json() : {};
+  if (!card || imageConfigRequested.has(card)) return null;
+  imageConfigRequested.add(card);
+
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), 2000);
+  let config;
+  try {
+    const response = await fetch("/api/diagnostics/image/config", {
+      method: "GET", headers, signal: controller.signal
+    });
+    if (!response.ok) return null;
+    config = await response.json();
+  } catch (_) {
+    return null; // The product endpoint decides admission when diagnostics are unavailable.
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
+  if (!config || typeof config !== "object" || Array.isArray(config)) return null;
+
   let warning = card.querySelector("[data-role='image-job-config']");
   if (!warning) {
     warning = document.createElement("small");

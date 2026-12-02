@@ -143,21 +143,36 @@ public class NeedleProbeEngine {
         }
 
         List<Content> raw = new ArrayList<>();
+        boolean attempted = false;
         for (String nq : plan.needleQueries()) {
             if (nq == null || nq.isBlank()) {
                 continue;
+            }
+            long optionalMs = com.abandonware.ai.addons.budget.TimeBudgetContext
+                    .capOptionalWaitMillis(Long.MAX_VALUE, 5_000L);
+            if (optionalMs <= 0L) {
+                TraceStore.put("needle.skipped", "answer_reserve");
+                if (!attempted) {
+                    return new Result(false, plan, List.of(), Set.of());
+                }
+                break;
+            }
+            long queryBudgetMs = props.getWebBudgetMs();
+            if (optionalMs != Long.MAX_VALUE) {
+                queryBudgetMs = queryBudgetMs > 0L ? Math.min(queryBudgetMs, optionalMs) : optionalMs;
             }
             Map<String, Object> meta = new LinkedHashMap<>();
             if (baseMetaHints != null) {
                 meta.putAll(baseMetaHints);
             }
             meta.put("webTopK", props.getWebTopK());
-            meta.put("webBudgetMs", props.getWebBudgetMs());
+            meta.put("webBudgetMs", queryBudgetMs);
             meta.put("probe.needle", "true");
             meta.put("web.authorityMin", props.getAuthorityMin());
             meta.put("web.authorityMin.strict", "true");
             meta.put("retrieval_stage", "needle_probe");
             try {
+                attempted = true;
                 TraceStore.inc("needle.web.calls");
                 List<Content> out = webSearchRetriever.retrieve(QueryUtils.buildQuery(nq, sessionIdLong, null, meta));
                 if (out != null && !out.isEmpty()) {

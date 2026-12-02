@@ -1,5 +1,7 @@
 import importlib.util
+import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -231,6 +233,64 @@ class RandomProbeCandidateLedgerTest(unittest.TestCase):
                         ledger.build_ledger(root, seed, maximum, "")
                     self.assertEqual(reason, caught.exception.reason_code)
 
+    def test_public_answer_not_run_marks_stale_asset_with_empty_body(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root)
+            write_java(root, "main/java/com/example/Active.java", "class Active {}\n")
+
+            rows, _ = ledger.build_ledger(root, "20260830", 1000, "")
+            row = rows[0]
+
+            self.assertEqual(
+                {"answer": "", "reason": "PUBLIC_ASSET_STALE", "status": "NOT_RUN"},
+                ledger.public_answer_not_run(),
+            )
+            returned = ledger.set_public_answer(
+                row, ledger.public_answer_not_run("PUBLIC_ASSET_STALE")
+            )
+
+            self.assertIs(returned, row)
+            self.assertEqual("NOT_RUN", row["publicAnswer"]["status"])
+            self.assertEqual("PUBLIC_ASSET_STALE", row["publicAnswer"]["reason"])
+            self.assertEqual("", row["publicAnswer"]["answer"])
+            self.assertEqual("UNTRIAGED", row["status"])
+
+    def test_public_answer_fails_closed_on_invented_text_or_unknown_claims(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root)
+            write_java(root, "main/java/com/example/Active.java", "class Active {}\n")
+            rows, _ = ledger.build_ledger(root, "20260830", 1000, "")
+            row = rows[0]
+
+            cases = (
+                (
+                    {"answer": "made-up text", "reason": "PUBLIC_ASSET_STALE", "status": "NOT_RUN"},
+                    "public-answer-body-invalid",
+                ),
+                (
+                    {"answer": "", "reason": "PUBLIC_ASSET_STALE", "status": "ANSWERED"},
+                    "public-answer-status-invalid",
+                ),
+                (
+                    {"answer": "", "reason": "SOME_OTHER_REASON", "status": "NOT_RUN"},
+                    "public-answer-reason-invalid",
+                ),
+                (
+                    {"answer": "", "status": "NOT_RUN"},
+                    "public-answer-invalid",
+                ),
+            )
+            for value, reason_code in cases:
+                with self.subTest(value=value):
+                    with self.assertRaises(ledger.LedgerContractError) as caught:
+                        ledger.set_public_answer(row, value)
+                    self.assertEqual(reason_code, caught.exception.reason_code)
+            self.assertNotIn("publicAnswer", row)
+
+            with self.assertRaises(ledger.LedgerContractError) as caught:
+                ledger.public_answer_not_run("SOME_OTHER_REASON")
+            self.assertEqual("public-answer-reason-invalid", caught.exception.reason_code)
+
     def test_file_publication_refuses_overwrite_and_writes_sidecars(self) -> None:
         with tempfile.TemporaryDirectory() as raw_root:
             root = Path(raw_root)
@@ -251,6 +311,67 @@ class RandomProbeCandidateLedgerTest(unittest.TestCase):
             with self.assertRaises(ledger.LedgerContractError) as caught:
                 ledger.publish_artifacts(output, manifest_output, rows, manifest)
             self.assertEqual("output-exists", caught.exception.reason_code)
+
+
+class StartupAndCliContractTest(unittest.TestCase):
+    def test_module_import_leaves_heavy_stdlib_unloaded(self) -> None:
+        probe = (
+            "import importlib.util,sys;"
+            "spec=importlib.util.spec_from_file_location('probe_ledger', r'%s');"
+            "mod=importlib.util.module_from_spec(spec);"
+            "spec.loader.exec_module(mod);"
+            "print(sorted(m for m in ('subprocess','tempfile','hashlib','datetime','typing') if m in sys.modules))"
+        ) % MODULE_PATH
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", probe],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertEqual("[]", proc.stdout.strip())
+
+    def test_stdout_mode_emits_json_lines_and_json_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_root:
+            root = Path(raw_root)
+            write_java(root, "main/java/com/example/A.java", "class A {}\n")
+            original_git_status = ledger._git_status
+            ledger._git_status = lambda _root: ""
+            out_buffer = io.BytesIO()
+            err_buffer = io.BytesIO()
+            real_stdout, real_stderr = sys.stdout, sys.stderr
+            sys.stdout = io.TextIOWrapper(out_buffer, encoding="utf-8")
+            sys.stderr = io.TextIOWrapper(err_buffer, encoding="utf-8")
+            try:
+                rc = ledger.main(
+                    [
+                        "--root",
+                        str(root),
+                        "--seed",
+                        "pytk-d09",
+                        "--max-records",
+                        "10",
+                        "--stdout",
+                    ]
+                )
+                sys.stdout.flush()
+                sys.stderr.flush()
+                out_bytes = out_buffer.getvalue()
+                err_bytes = err_buffer.getvalue()
+            finally:
+                sys.stdout, sys.stderr = real_stdout, real_stderr
+                ledger._git_status = original_git_status
+            self.assertEqual(0, rc)
+            rows = [
+                json.loads(line)
+                for line in out_bytes.decode("utf-8").splitlines()
+            ]
+            summary = json.loads(err_bytes.decode("utf-8"))
+            self.assertEqual(1, len(rows))
+            self.assertEqual(
+                "awx.random-probe-candidate-ledger.v1",
+                summary["schemaVersion"],
+            )
 
 
 if __name__ == "__main__":

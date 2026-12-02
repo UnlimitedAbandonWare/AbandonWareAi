@@ -1,0 +1,90 @@
+.chat-answer-body [data-answer-visual] {
+  --answer-accent: var(--chat-accent, #465a93);
+  --answer-panel: color-mix(in srgb, currentColor 5%, transparent);
+  --answer-border: color-mix(in srgb, currentColor 19%, transparent);
+}
+
+.chat-answer-body .answer-visual-table-frame {
+  max-inline-size: 100%;
+  overflow-x: auto;
+  margin-block: .7rem 1rem;
+  border: 1px solid color-mix(in srgb, currentColor 19%, transparent);
+  border-radius: 12px;
+}
+
+.chat-answer-body .answer-visual-table-frame > table[data-answer-visual] {
+  display: table;
+  inline-size: 100%;
+  margin: 0;
+  background: var(--answer-panel);
+}
+
+.chat-answer-body table:is([data-answer-visual="profile"], [data-answer-visual="comparison"]) tbody td:first-child {
+  font-weight: 700;
+}
+
+.chat-answer-body [data-answer-visual="relations"] tbody :is(td:first-child, td:nth-child(3)) {
+  font-weight: 700;
+  background: color-mix(in srgb, var(--answer-accent) 12%, transparent);
+}
+
+.chat-answer-body [data-answer-visual="relations"] tbody td:nth-child(2) {
+  border-inline: 1px dashed var(--answer-border);
+  text-align: center;
+}
+
+.chat-answer-body [data-answer-visual="relations"] tbody td:nth-child(2)::after {
+  display: block;
+  content: "" / "";
+  inline-size: .5rem;
+  block-size: .5rem;
+  margin: .35rem auto .1rem;
+  border-block-start: 2px solid currentColor;
+  border-inline-end: 2px solid currentColor;
+  transform: rotate(45deg);
+}
+
+.chat-answer-body [data-answer-visual="chart"] td:nth-child(2) {
+  min-inline-size: 5.5rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.chat-answer-body .answer-chart-bar {
+  display: block;
+  block-size: .375rem;
+  margin-block-start: .35rem;
+  border-radius: 1rem;
+  background: color-mix(in srgb, currentColor 15%, transparent);
+}
+
+.chat-answer-body .answer-chart-bar::before {
+  display: block;
+  inline-size: var(--answer-bar);
+  block-size: 100%;
+  border-radius: inherit;
+  background: currentColor;
+  content: "";
+}
+
+.chat-answer-body ol[data-answer-visual="flow"] {
+  margin-inline-start: .65rem;
+  border-inline-start: 2px solid var(--answer-border);
+  padding-inline-start: 1.45rem;
+}
+
+.chat-answer-body ol[data-answer-visual="flow"] > li {
+  margin-block: .55rem;
+  padding: .55rem .7rem;
+  border-radius: .625rem;
+  background: var(--answer-panel);
+}
+
+.chat-answer-body ol[data-answer-visual="flow"] > li::marker {
+  font-weight: 700;
+}
+
+.chat-answer-body [data-answer-provenance] {
+  margin-block: 0 .55rem;
+  font-size: .82em;
+  font-weight: 650;
+}

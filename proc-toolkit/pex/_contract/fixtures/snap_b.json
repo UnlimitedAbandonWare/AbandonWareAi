@@ -1,0 +1,241 @@
+{
+ "schema": "pex.snapshot/1",
+ "taken_at": "2026-11-09T18:55:00+09:00",
+ "host": "FIXTURE-HOST",
+ "source": "fixture",
+ "procs": [
+  {
+   "pid": 4,
+   "ppid": 0,
+   "uid": "4@1762591800",
+   "name": "System",
+   "exe": "C:\\bin\\System",
+   "cmdline": [],
+   "cmd_hash": "da39a3ee5e6b",
+   "key": "system|da39a3ee5e6b",
+   "create_time": 1762591800.0,
+   "user": null,
+   "status": "running",
+   "cpu_pct": 0.0,
+   "rss_mb": 50.0,
+   "threads": 8,
+   "handles": 200
+  },
+  {
+   "pid": 1000,
+   "ppid": 4,
+   "uid": "1000@1762601800",
+   "name": "explorer.exe",
+   "exe": "C:\\bin\\explorer.exe",
+   "cmdline": [
+    "C:\\Windows\\explorer.exe"
+   ],
+   "cmd_hash": "869c1ea271cb",
+   "key": "explorer.exe|869c1ea271cb",
+   "create_time": 1762601800.0,
+   "user": "DESKTOP-M5NOV6K\\nninn",
+   "status": "running",
+   "cpu_pct": 0.0,
+   "rss_mb": 150,
+   "threads": 8,
+   "handles": 200
+  },
+  {
+   "pid": 2000,
+   "ppid": 1000,
+   "uid": "2000@1762678800",
+   "name": "pwsh.exe",
+   "exe": "C:\\bin\\pwsh.exe",
+   "cmdline": [
+    "pwsh",
+    "-NoLogo"
+   ],
+   "cmd_hash": "bab470506c95",
+   "key": "pwsh.exe|bab470506c95",
+   "create_time": 1762678800.0,
+   "user": "DESKTOP-M5NOV6K\\nninn",
+   "status": "running",
+   "cpu_pct": 0.0,
+   "rss_mb": 90,
+   "threads": 8,
+   "handles": 200
+  },
+  {
+   "pid": 2200,
+   "ppid": 2000,
+   "uid": "2200@1762680900",
+   "name": "node.exe",
+   "exe": "C:\\bin\\node.exe",
+   "cmdline": [
+    "node",
+    "vite.js"
+   ],
+   "cmd_hash": "eb9bb59cf0d8",
+   "key": "node.exe|eb9bb59cf0d8",
+   "create_time": 1762680900.0,
+   "user": "DESKTOP-M5NOV6K\\nninn",
+   "status": "running",
+   "cpu_pct": 5,
+   "rss_mb": 700.0,
+   "threads": 8,
+   "handles": 200
+  },
+  {
+   "pid": 3000,
+   "ppid": 9999,
+   "uid": "3000@1762681300",
+   "name": "devin.exe",
+   "exe": "C:\\bin\\devin.exe",
+   "cmdline": [
+    "devin.exe",
+    "--prompt-file",
+    "C:\\runs\\a\\PROMPT.txt"
+   ],
+   "cmd_hash": "3eafca7b309b",
+   "key": "devin.exe|3eafca7b309b",
+   "create_time": 1762681300.0,
+   "user": "DESKTOP-M5NOV6K\\nninn",
+   "status": "running",
+   "cpu_pct": 0.0,
+   "rss_mb": 120,
+   "threads": 8,
+   "handles": 200
+  },
+  {
+   "pid": 3100,
+   "ppid": 3000,
+   "uid": "3100@1762681400",
+   "name": "cmd.exe",
+   "exe": "C:\\bin\\cmd.exe",
+   "cmdline": [
+    "cmd",
+    "/c",
+    "gradlew.bat",
+    "test"
+   ],
+   "cmd_hash": "1b20fe1f1151",
+   "key": "cmd.exe|1b20fe1f1151",
+   "create_time": 1762681400.0,
+   "user": "DESKTOP-M5NOV6K\\nninn",
+   "status": "running",
+   "cpu_pct": 0.0,
+   "rss_mb": 10,
+   "threads": 8,
+   "handles": 200
+  },
+  {
+   "pid": 2101,
+   "ppid": 2000,
+   "uid": "2101@1762681860",
+   "name": "java.exe",
+   "exe": "C:\\bin\\java.exe",
+   "cmdline": [
+    "java",
+    "-jar",
+    "app.jar",
+    "--server.port=18180",
+    "--api-key=***"
+   ],
+   "cmd_hash": "7bad6fd487e5",
+   "key": "java.exe|7bad6fd487e5",
+   "create_time": 1762681860.0,
+   "user": "DESKTOP-M5NOV6K\\nninn",
+   "status": "running",
+   "cpu_pct": 80.0,
+   "rss_mb": 1400,
+   "threads": 70,
+   "handles": 850
+  },
+  {
+   "pid": 2400,
+   "ppid": 2000,
+   "uid": "2400@1762681890",
+   "name": "node.exe",
+   "exe": "C:\\bin\\node.exe",
+   "cmdline": [
+    "node",
+    "server.js",
+    "--port",
+    "8080"
+   ],
+   "cmd_hash": "c734a353e65c",
+   "key": "node.exe|c734a353e65c",
+   "create_time": 1762681890.0,
+   "user": "DESKTOP-M5NOV6K\\nninn",
+   "status": "running",
+   "cpu_pct": 0.0,
+   "rss_mb": 80,
+   "threads": 8,
+   "handles": 200
+  },
+  {
+   "pid": 2500,
+   "ppid": 2000,
+   "uid": "2500@1762681900",
+   "name": "python.exe",
+   "exe": "C:\\bin\\python.exe",
+   "cmdline": [
+    "python",
+    "-m",
+    "uvicorn",
+    "main:app",
+    "--port",
+    "18180"
+   ],
+   "cmd_hash": "a2607c5d98f3",
+   "key": "python.exe|a2607c5d98f3",
+   "create_time": 1762681900.0,
+   "user": "DESKTOP-M5NOV6K\\nninn",
+   "status": "running",
+   "cpu_pct": 0.0,
+   "rss_mb": 60,
+   "threads": 8,
+   "handles": 200
+  }
+ ],
+ "conns": [
+  {
+   "pid": 2101,
+   "proto": "tcp",
+   "laddr": "0.0.0.0",
+   "lport": 18180,
+   "raddr": null,
+   "rport": null,
+   "state": "LISTEN"
+  },
+  {
+   "pid": 2500,
+   "proto": "tcp",
+   "laddr": "127.0.0.1",
+   "lport": 18180,
+   "raddr": null,
+   "rport": null,
+   "state": "LISTEN"
+  },
+  {
+   "pid": 2200,
+   "proto": "tcp",
+   "laddr": "127.0.0.1",
+   "lport": 5173,
+   "raddr": null,
+   "rport": null,
+   "state": "LISTEN"
+  },
+  {
+   "pid": 2400,
+   "proto": "tcp",
+   "laddr": "0.0.0.0",
+   "lport": 8080,
+   "raddr": null,
+   "rport": null,
+   "state": "LISTEN"
+  }
+ ],
+ "errors": [],
+ "meta": {
+  "elapsed_ms": 12,
+  "collector": "fixture",
+  "count": 9,
+  "scope": "dev"
+ }
+}

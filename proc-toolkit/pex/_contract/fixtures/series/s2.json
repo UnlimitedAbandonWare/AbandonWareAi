@@ -1,0 +1,94 @@
+{
+ "schema": "pex.snapshot/1",
+ "taken_at": "2026-11-09T18:51:30+09:00",
+ "host": "FIXTURE-HOST",
+ "source": "fixture",
+ "procs": [
+  {
+   "pid": 4,
+   "ppid": 0,
+   "uid": "4@1762591800",
+   "name": "System",
+   "exe": "C:\\bin\\System",
+   "cmdline": [],
+   "cmd_hash": "da39a3ee5e6b",
+   "key": "system|da39a3ee5e6b",
+   "create_time": 1762591800.0,
+   "user": null,
+   "status": "running",
+   "cpu_pct": 0.0,
+   "rss_mb": 50.0,
+   "threads": 8,
+   "handles": 200
+  },
+  {
+   "pid": 1000,
+   "ppid": 4,
+   "uid": "1000@1762601800",
+   "name": "explorer.exe",
+   "exe": "C:\\bin\\explorer.exe",
+   "cmdline": [
+    "C:\\Windows\\explorer.exe"
+   ],
+   "cmd_hash": "869c1ea271cb",
+   "key": "explorer.exe|869c1ea271cb",
+   "create_time": 1762601800.0,
+   "user": "DESKTOP-M5NOV6K\\nninn",
+   "status": "running",
+   "cpu_pct": 0.0,
+   "rss_mb": 150,
+   "threads": 8,
+   "handles": 200
+  },
+  {
+   "pid": 2000,
+   "ppid": 1000,
+   "uid": "2000@1762678800",
+   "name": "pwsh.exe",
+   "exe": "C:\\bin\\pwsh.exe",
+   "cmdline": [
+    "pwsh",
+    "-NoLogo"
+   ],
+   "cmd_hash": "bab470506c95",
+   "key": "pwsh.exe|bab470506c95",
+   "create_time": 1762678800.0,
+   "user": "DESKTOP-M5NOV6K\\nninn",
+   "status": "running",
+   "cpu_pct": 0.0,
+   "rss_mb": 90,
+   "threads": 8,
+   "handles": 200
+  },
+  {
+   "pid": 5001,
+   "ppid": 2000,
+   "uid": "5001@1762681861",
+   "name": "python.exe",
+   "exe": "C:\\bin\\python.exe",
+   "cmdline": [
+    "python",
+    "worker.py",
+    "--queue",
+    "jobs"
+   ],
+   "cmd_hash": "0e2874cd3940",
+   "key": "python.exe|0e2874cd3940",
+   "create_time": 1762681861.0,
+   "user": "DESKTOP-M5NOV6K\\nninn",
+   "status": "running",
+   "cpu_pct": 0.0,
+   "rss_mb": 40,
+   "threads": 8,
+   "handles": 200
+  }
+ ],
+ "conns": [],
+ "errors": [],
+ "meta": {
+  "elapsed_ms": 12,
+  "collector": "fixture",
+  "count": 4,
+  "scope": "dev"
+ }
+}

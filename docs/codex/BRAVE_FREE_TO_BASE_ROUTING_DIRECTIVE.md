@@ -4,6 +4,8 @@
 **작성일:** 2026-09-17  
 **목적:** 웹 검색에서 Brave **무료 플랜**을 먼저 쓰고, **월 2,000건**을 넘기면 같은 Brave 엔드포인트의 **베이스(유료) 플랜** 키로만 전환한다. 네이버·Tavily·SerpAPI와 혼동하지 말 것.
 
+> **현재값 주석 (2026-10-18):** 이 지시서의 "월 2,000 / 기본 2000"은 작성 당시 기록이다. 현재 런타임 cap은 `gpt-search.brave.monthly-quota` = **950** (`main/resources/application.yml:392`, 공식 무료 $5 ≈ 1,000회 아래 안전 여유), 정본 `docs/volatile-knobs.md:45`, 설명 `docs/provider-limits/brave-search-limits.md`.
+
 관련 SSOT: `docs/API_ROUTING_SPEC.md`, `configs/api-routing.yaml`, 본 문서의 **명세서** 절.
 
 ---

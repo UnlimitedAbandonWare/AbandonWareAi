@@ -12,7 +12,7 @@ final class ConversateSttRouting {
     private final Map<String,Stats> providers=new LinkedHashMap<>();
     ConversateSttRouting(LongSupplier nanos,Duration cooldown){
         this.nanos=nanos;cooldownNanos=cooldown.toNanos();
-        providers.put("deepgram",new Stats());providers.put("soniox",new Stats());providers.put("groq",new Stats());providers.put("gemini",new Stats());
+        providers.put("deepgram",new Stats());providers.put("soniox",new Stats());providers.put("gemini",new Stats());
     }
     synchronized boolean admitted(String provider){return providers.get(provider).openUntil<=nanos.getAsLong();}
     synchronized String circuit(String provider){var s=providers.get(provider);return !admitted(provider)?"OPEN":s.consecutiveFailures>=2?"HALF_OPEN":"CLOSED";}
@@ -35,7 +35,7 @@ final class ConversateSttRouting {
             row.put("failures",s.failures);row.put("cancelled",s.cancelled);row.put("acceptedAudioMs",s.audioBytes/32);
             row.put("audioBytes",s.audioBytes);row.put("attemptWallMs",s.wallMs);row.put("connectedWallMs",s.connectedWallMs);
             row.put("lastStartedAt",s.lastStartedAt);row.put("lastConnectedAt",s.lastConnectedAt);row.put("lastClosedAt",s.lastClosedAt);row.put("inputKind",s.inputKind);
-            row.put("estimatedMicros",s.estimatedMicros);row.put("estimatedMicrosPerMinute",rates.getOrDefault(p,p.equals("groq")?0L:8000L));
+            row.put("estimatedMicros",s.estimatedMicros);row.put("estimatedMicrosPerMinute",rates.getOrDefault(p,8000L));
             row.put("latencySamples",s.latencies.size());row.put("firstFinalLatencyP95Ms",s.latencies.isEmpty()?-1:p95(s.latencies));
             row.put("failureRate",s.outcomes.isEmpty()?-1:s.outcomes.stream().filter(v->!v).count()/(double)s.outcomes.size());
             row.put("circuit",circuit(p));row.put("reason",s.reason);row.put("scope","process_since_start");

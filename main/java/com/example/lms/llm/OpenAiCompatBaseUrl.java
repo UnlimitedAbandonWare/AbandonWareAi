@@ -14,6 +14,26 @@ public final class OpenAiCompatBaseUrl {
     private OpenAiCompatBaseUrl() {
     }
 
+    public static boolean isRetiredGroq(String route, String provider, String baseUrl) {
+        if ("groq".equalsIgnoreCase(provider == null ? null : provider.strip())) return true;
+        if (route != null) {
+            String key = route.strip().toLowerCase(java.util.Locale.ROOT);
+            if (key.startsWith("llmrouter.")) key = key.substring("llmrouter.".length());
+            if ("api3".equals(key) || "groq-gate".equals(key) || "groq".equals(key)
+                    || key.startsWith("groq:") || key.startsWith("groq/")) return true;
+        }
+        if (baseUrl == null) return false;
+        try {
+            String host = URI.create(baseUrl.strip()).getHost();
+            if (host == null) return false;
+            host = host.toLowerCase(java.util.Locale.ROOT);
+            if (host.endsWith(".")) host = host.substring(0, host.length() - 1);
+            return "groq.com".equals(host) || host.endsWith(".groq.com");
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
+    }
+
     /**
      * @return sanitized baseUrl or empty string if input is null/blank
      */
@@ -25,6 +45,7 @@ public final class OpenAiCompatBaseUrl {
         if (s.isEmpty()) {
             return "";
         }
+        if (isRetiredGroq(null, null, s)) throw new IllegalArgumentException("provider_retired");
 
         try {
             URI uri = URI.create(s);

@@ -1,0 +1,233 @@
+{
+  "schema": "demo1.static-dormancy-review.v1",
+  "taskId": "display-static-dormancy-review-20261017-1251",
+  "reviewedAtUtc": "2026-10-17T04:03:14.386826+00:00",
+  "settingsVerdict": "VERIFIED_SOURCE_AND_DESKTOP_PACKAGED; SUCCESSFUL_TESTS_CLOSED_NOT_RERUN",
+  "httpVerdict": "NOT_RUN_PROFILE_AUTH_BOUNDARY_NOT_PROVEN",
+  "build": {
+    "runId": "443e761c-f051-4f51-8938-6f8607607ed6",
+    "commandArgv": [
+      "cmd.exe",
+      "/d",
+      "/c",
+      "gradlew.bat",
+      "bootJar",
+      "--offline",
+      "--no-daemon",
+      "-Pawx.splitBuildOutputs=true",
+      "-Pawx.buildHostId=desktop",
+      "--console=plain"
+    ],
+    "exitCode": 0,
+    "verificationExitCode": 0,
+    "sourceIdentity": [
+      {
+        "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\main\\resources\\static\\assets\\display\\app.js",
+        "kind": "file",
+        "sha256": "7b859482f183aa58baf0b32d0ccf235fcea21335261e3c2b5009b87b765c0eee",
+        "bytes": 48950
+      },
+      {
+        "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\build.gradle.kts",
+        "kind": "file",
+        "sha256": "88f747d8ea4d633d1e0ea9d6dc94cd23bcd0c7e0e1db177aaf6bb42eee3273ec",
+        "bytes": 48154
+      },
+      {
+        "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\main\\resources\\application-verification.properties",
+        "kind": "file",
+        "sha256": "4388c882a531cd6c982fb54e9993df120bb5679462c6809bd48024f56b20e3ef",
+        "bytes": 5509
+      },
+      {
+        "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\smoke_isolated_jar.py",
+        "kind": "file",
+        "sha256": "7732da1231b48e50d695f970c5cf240ef162d27acdc1294905d2f83c5b9281df",
+        "bytes": 33543
+      }
+    ]
+  },
+  "postBuild": {
+    "inputs": {
+      "main/resources/static/assets/display/app.js": {
+        "sha256": "7b859482f183aa58baf0b32d0ccf235fcea21335261e3c2b5009b87b765c0eee",
+        "bytes": 48950
+      },
+      "build/resources/main/static/assets/display/app.js": {
+        "sha256": "7736c9b32aad0dc2d80f781de928820b2b8595a6117aaf185b0d1eeb1d19936b",
+        "bytes": 48878
+      },
+      "build/desktop/resources/main/static/assets/display/app.js": {
+        "sha256": "7b859482f183aa58baf0b32d0ccf235fcea21335261e3c2b5009b87b765c0eee",
+        "bytes": 48950
+      },
+      "main/resources/static/assets/display/meta/receiver.js": {
+        "sha256": "cfd571208e1a1e5efaf89e9b9c96b9b9f8041676e9f40e10e27f196a74a20a30",
+        "bytes": 44740
+      },
+      "main/resources/static/assets/display/display-focus.js": {
+        "sha256": "7dd5a89589e2eba1c9856aa632c2aabd53e4991068b59e40382e6c8625400173",
+        "bytes": 17996
+      },
+      "src/test/js/display-dormancy-expired-arrival.test.cjs": {
+        "sha256": "da3eec44b9c3ba77c829254057368667859ebc717f400e035dd120f39bcc6dc1",
+        "bytes": 2189
+      },
+      "src/test/js/display-continuity.test.cjs": {
+        "sha256": "d274873f1e9f3cfe842503278d4e89b4a8501437fd615a9a1aad025fe36c7b81",
+        "bytes": 23877
+      },
+      "src/test/js/display-focus-mount.test.cjs": {
+        "sha256": "196bbd0cf8df688f78077b88f39002c903f8ef3c4784b01b54e3a67738e93a6e",
+        "bytes": 15915
+      },
+      "src/test/js/display-lens-hint.test.cjs": {
+        "sha256": "9222e6f722f5df200d09b320a95081d43453ec76070244079bd1c92d19f28389",
+        "bytes": 11111
+      },
+      "scripts/smoke_isolated_jar.py": {
+        "sha256": "7732da1231b48e50d695f970c5cf240ef162d27acdc1294905d2f83c5b9281df",
+        "bytes": 33543
+      },
+      "main/resources/application-verification.properties": {
+        "sha256": "4388c882a531cd6c982fb54e9993df120bb5679462c6809bd48024f56b20e3ef",
+        "bytes": 5509
+      },
+      "main/java/com/example/lms/boot/RuntimeConfigGuard.java": {
+        "sha256": "2a337be119a3f2fdd41dd9f6d7a434053ce952f99ba1fd4ceac56c93bff3cb5b",
+        "bytes": 27909
+      },
+      "main/java/com/example/lms/llm/ChatGptOAuthRegistration.java": {
+        "sha256": "cd0f6ecfed4d798783a302ba52d8f801ef0878efd0bb571e8d41d428f1fb9ecd",
+        "bytes": 19806
+      }
+    },
+    "jarPath": "build\\desktop\\libs\\src111_merge15.jar",
+    "jarSha256": "a8c43fed68ccc14ea26bc0f9aff06cdbc049927130b18234307115875e2318e8",
+    "packagedAppHash": "7b859482f183aa58baf0b32d0ccf235fcea21335261e3c2b5009b87b765c0eee",
+    "appVerifiedAndDesktopAndJarMatch": true,
+    "canonicalBuildMatches": false,
+    "httpServed": "NOT_RUN_PROFILE_AUTH_BOUNDARY_NOT_PROVEN",
+    "launchAttempted": false,
+    "autoReviewRejectedLaunch": false,
+    "startupHoldEvidence": [
+      "smoke_isolated_jar.py:223 passes USERPROFILE/APPDATA/LOCALAPPDATA names through",
+      "smoke_isolated_jar.py:370 has no owned -Duser.home",
+      "application-verification.properties has no explicit OAuth/profile hard-disable",
+      "ChatGptOAuthRegistration.java:183 default enabled false is not a verification profile invariant",
+      "application-meta-display.yml:293 defaults CHATGPT_OAUTH_ENABLED:true if that config is loaded"
+    ],
+    "priorAuxProbeInterpretation": "10035 means unconfirmed, not proof of absent listeners",
+    "mainContacts": 0,
+    "apiCalls": 0,
+    "newServers": 0
+  },
+  "staticProbeRunId": "83281a8b-6b3b-4033-ab6a-9faa8b757773",
+  "staticProbeCorrection": "AUX_STATIC_ADJUDICATION.json supersedes no-listener interpretation; all10035 only unconfirmed, no HTTP responses",
+  "hypotheses": [
+    {
+      "id": "H1",
+      "goal": "Fresh current-generation lens response expires in transit after20min pause",
+      "status": "OFFLINE_RED_CONFIRMED_NOT_FIXED",
+      "source": [
+        "meta/receiver.js:149-152",
+        "meta/receiver.js:164-167",
+        "meta/receiver.js:187"
+      ],
+      "existingCoverageDistinction": [
+        "display-continuity.test.cjs:92-150 covers pause/resume and retired responses, not expired fresh payload",
+        "display-lens-hint.test.cjs:73-78 starts with future server cap, not already expired on arrival"
+      ],
+      "newTest": "src/test/js/display-dormancy-expired-arrival.test.cjs",
+      "newTestSha256": "da3eec44b9c3ba77c829254057368667859ebc717f400e035dd120f39bcc6dc1",
+      "redRunId": "b2643a20-06ab-4e24-b66a-9d099da0819e",
+      "redExit": 1,
+      "cases": 2,
+      "failures": 2,
+      "runtimeAssertionsAttempted": 14,
+      "green": "NOT_RUN_NOT_FIXED",
+      "physicalDevice": "NOT_RUN",
+      "realHttp": 0
+    },
+    {
+      "id": "H2",
+      "goal": "Same completed Focus identity remains hidden or blocks latest caption after return",
+      "status": "NO_NEW_SOURCE_GAP",
+      "source": [
+        "display-focus.js:166-182",
+        "meta/receiver.js:434-437"
+      ],
+      "existingAssertions": [
+        "display-focus-mount.test.cjs:41-52 restores same completed answer after503 without duplicate receipts",
+        "display-focus-mount.test.cjs:34 restores latest caption after inactive Focus",
+        "display-focus-mount.test.cjs:55-84 fences retired snapshots and applies fresh answer"
+      ],
+      "testsRerun": 0
+    }
+  ],
+  "minimumPatchPlan": {
+    "status": "PLAN_ONLY_NO_PRODUCT_MUTATION",
+    "projectRoot": "C:/AbandonWare/demo-1/demo-1/src",
+    "file": "main/resources/static/assets/display/meta/receiver.js",
+    "preimageSha256": "cfd571208e1a1e5efaf89e9b9c96b9b9f8041676e9f40e10e27f196a74a20a30",
+    "anchors": [
+      "applyHint143-152",
+      "applyConversation158-167"
+    ],
+    "change": "Compute finite positive incoming server expiry cap and reject cap<=now before publishing text, changing identity keys, or scheduling a new hold; preserve missing-cap/local TTL and existing valid state. No transport, retry, polling, auth, producer, cancellation, generation or receipt change.",
+    "acceptance": [
+      "Same new offline command reaches both expired-publication assertions and passes2/2; no stale value in onChange before timer",
+      "New test records only2 mocked READs per case, realHttp0/model0, no extra generation route",
+      "Only approved receiver expiry guards plus this new test differ; existing settings and cancellation source hashes unchanged"
+    ],
+    "forbidden": [
+      "Product patch in current review",
+      "Repeat closed settings/cancellation or blanket suites",
+      "Main18180/model/paidAPI/newserver/auth/profile/permissionschanges"
+    ],
+    "hold": "Current work intentionally stops at offline RED and minimal plan; next source writer must acquire normal target lease and verify preimage first"
+  },
+  "grokNotice": {
+    "marker": "CLAIM STATIC_DORMANCY_NORMAL_ROUTE_20261017_1251",
+    "line": 1269,
+    "prefixBytes": 300831,
+    "prefixSHA256": "ca38d456da272577ed5436ea318a32085b4bebee9f3d9f7ae8d619ce65c307fa",
+    "prefixPreserved": true,
+    "readbackMatch": true,
+    "appendCountThisTask": 1,
+    "observedAtUtc": "2026-10-17T04:01:17.263830+00:00"
+  },
+  "guardPlacementNote": {
+    "toolsFixtureCreated": false,
+    "toolsFixtureApply": "refused secret-pattern L10 before write",
+    "standardTestCategory": "Existing checkpoint explicit fixed synthetic browser fixture allowance at scripts/codex_work_checkpoint.py:859-863",
+    "validatorChanged": false,
+    "guardBypass": false,
+    "standardTestNormalLeaseReleased": true,
+    "redArtifactEvidenceCheckRunId": "24e1e559-b2f0-4bf7-8dd2-bc9e3f5aa095",
+    "redArtifactEvidenceCheckExit": 0,
+    "artifactPassIsNotProductGreen": true
+  },
+  "activity": {
+    "productSourceEdits": 0,
+    "newJsTestFiles": 1,
+    "existingTestsRepeated": 0,
+    "offlineBootJarRuns": 1,
+    "newServers": 0,
+    "httpRequests": 0,
+    "tcpAuxConnectProbes": 10,
+    "main18180Contacts": 0,
+    "modelCalls": 0,
+    "paidApiCalls": 0,
+    "dangerousDispatcherReuse": 0,
+    "policyBypass": 0,
+    "newSessions": 0,
+    "newAutomations": 0,
+    "grokAdditionalLines": 1,
+    "sharedWikiEdits": 0,
+    "gitCommands": 0,
+    "device": "NOT_RUN",
+    "measuredSpeedupMs": null
+  },
+  "ownReportLeaseClose": "PENDING_AT_REPORT_PREPARE"
+}

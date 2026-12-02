@@ -77,6 +77,7 @@ public class DeepgramSttService {
                     .queryParam("smart_format", true).queryParam("endpointing", 600)
                     .queryParam("diarize_model", "v1").queryParam("vad_events", true)
                     .queryParam("utterance_end_ms", 1000)
+                    .queryParam("alternatives", 5)
                     .queryParam("mip_opt_out", true).build().encode().toUri();
             var headers = new HttpHeaders();
             headers.set(HttpHeaders.AUTHORIZATION, "Token " + properties.getApiKey());
@@ -117,7 +118,7 @@ public class DeepgramSttService {
                                             : Mono.error(failure("finish_unconfirmed"))));
                     return Mono.when(send, receive);
                 }).onErrorMap(this::sanitize).subscribe(ignored -> { }, sink::error, () -> {
-                    if(apiFailureRecorder!=null)try{apiFailureRecorder.recordSuccess("deepgram","nova-3");}catch(RuntimeException ignored){}
+                    if(apiFailureRecorder!=null)try{apiFailureRecorder.recordSuccess("deepgram","nova-3");}catch(RuntimeException ignored){System.getLogger(DeepgramSttService.class.getName()).log(System.Logger.Level.DEBUG,"deepgram success record failed",ignored);}
                     sink.complete();
                 });
                 sink.onDispose(subscription);
@@ -135,7 +136,14 @@ public class DeepgramSttService {
             if ("SpeechStarted".equals(type) || "UtteranceEnd".equals(type))
                 return new Transcript("", false, false, json.path("last_word_end").asDouble(-1), 0, null, List.of(), type);
             if (!"Results".equals(type)) return null;
-            var alternative=json.path("channel").path("alternatives").path(0);
+            var alternativesNode=json.path("channel").path("alternatives");
+            var alternative=alternativesNode.path(0);
+            var nbest=new ArrayList<Alternative>();
+            for(var alt:alternativesNode){
+                if(nbest.size()>=8)break;
+                String text=alt.path("transcript").asText("");
+                if(!text.isBlank())nbest.add(new Alternative(text,confidence(alt.path("confidence"))));
+            }
             var words=new ArrayList<Word>();
             for(var word:alternative.path("words")) {
                 if(words.size()>=256)throw failure("word_limit");
@@ -145,7 +153,7 @@ public class DeepgramSttService {
             }
             return new Transcript(alternative.path("transcript").asText(""),
                     json.path("is_final").asBoolean(), json.path("speech_final").asBoolean(),
-                    json.path("start").asDouble(-1), json.path("duration").asDouble(-1),confidence(alternative.path("confidence")),words,"Results");
+                    json.path("start").asDouble(-1), json.path("duration").asDouble(-1),confidence(alternative.path("confidence")),words,"Results",nbest);
         } catch (SafeFailure failure) {
             throw failure;
         } catch (Exception invalid) {
@@ -187,9 +195,20 @@ public class DeepgramSttService {
         }
         @Override public String toString(){return "SttWord[redacted]";}
     }
+    public record Alternative(String transcript,Double confidence) {
+        public Alternative {
+            if(transcript==null||transcript.length()>8192||(confidence!=null&&(!Double.isFinite(confidence)||confidence<0||confidence>1)))
+                throw new IllegalArgumentException("invalid_alternative_metadata");
+        }
+        @Override public String toString(){return "SttAlternative[redacted]";}
+    }
     public record Transcript(String transcript, boolean isFinal, boolean speechFinal, double start, double duration,
-                             Double confidence,List<Word> words,String eventType) {
-        public Transcript {words=List.copyOf(words);}
+                             Double confidence,List<Word> words,String eventType,List<Alternative> alternatives) {
+        public Transcript {words=List.copyOf(words);alternatives=alternatives==null?List.of():List.copyOf(alternatives);}
+        public Transcript(String transcript,boolean isFinal,boolean speechFinal,double start,double duration,
+                          Double confidence,List<Word> words,String eventType) {
+            this(transcript,isFinal,speechFinal,start,duration,confidence,words,eventType,List.of());
+        }
         public Transcript(String transcript,boolean isFinal,boolean speechFinal,double start,double duration) {
             this(transcript,isFinal,speechFinal,start,duration,null,List.of(),"Results");
         }

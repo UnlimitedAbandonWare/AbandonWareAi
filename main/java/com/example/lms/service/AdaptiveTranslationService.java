@@ -50,6 +50,8 @@ public class AdaptiveTranslationService {
     private final MemoryRepository         memoryRepo;
     private final SampleRepository         sampleRepo;
     private final GeminiClient             gemini;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.example.lms.llm.ChatGptOAuthRegistration chatGptOAuth;
     private final QualityMetricService qualityMetric;
     private final TextSimilarityUtil       similarityUtil;
 
@@ -103,7 +105,29 @@ public class AdaptiveTranslationService {
 
     /* ═══════════════════ PUBLIC ENTRY ═══════════════════ */
     public Mono<String> translate(String srcText, String srcLang, String tgtLang) {
+        return translate(srcText, srcLang, tgtLang, text -> fallbackTranslate(text, srcLang, tgtLang));
+    }
 
+    public Mono<String> translatePublicChat(String srcText, String srcLang, String tgtLang,
+            String verifiedOwnerHash, String requestedModel) {
+        return translate(srcText, srcLang, tgtLang, text -> Mono.fromCallable(() -> {
+            com.example.lms.llm.RequestedModelSelection.begin(null, verifiedOwnerHash);
+            try {
+                if (chatGptOAuth == null)
+                    throw com.example.lms.llm.ChatGptOAuthRegistration.unavailable("chatgpt_oauth_not_configured");
+                String prompt = "Translate from " + srcLang + " to " + tgtLang
+                        + ". Return only the translation.\n\n" + text;
+                return new TranslationOutcome(
+                        chatGptOAuth.chatText(requestedModel, prompt, 12_000L, "adaptive_translation"),
+                        TranslationRoute.OAUTH, 0.0);
+            } finally {
+                com.example.lms.search.TraceStore.clear();
+            }
+        }).subscribeOn(Schedulers.boundedElastic()));
+    }
+
+    private Mono<String> translate(String srcText, String srcLang, String tgtLang,
+            java.util.function.Function<String, Mono<TranslationOutcome>> inference) {
         /* 1 ─ PRE-RULE */
         String pre = ruleEngine.apply(srcText, srcLang, RulePhase.PRE);
         String hash = HashUtil.sha256(pre);
@@ -114,7 +138,7 @@ public class AdaptiveTranslationService {
                 .flatMap(opt ->
                         opt.filter(bandit::decideWithBoltzmann)
                                 .map(this::useMemory)
-                                .orElseGet(() -> fallbackTranslate(pre, srcLang, tgtLang))
+                                .orElseGet(() -> inference.apply(pre))
                 )
 
                 /* 3 ─ POST-RULE + 보상 기록 + 샘플 저장 */
@@ -131,22 +155,15 @@ public class AdaptiveTranslationService {
     /* ═════════════ PRIVATE HELPERS ═════════════ */
 
     /* 2-A TM 후보 검색 */
+    @SuppressWarnings("deprecation")
     private Optional<TranslationMemory> findMemoryCandidate(String text, String hash) {
 
-        /* ① 정확 일치 먼저 */
+        /* ① 정확 일치 먼저 — 해시 히트는 전수 스캔 없이 즉시 반환 */
         Optional<TranslationMemory> exact = memoryRepo.findBySourceHash(hash);
         if (exact.isPresent()) return exact;
 
-        /* ② 전체 TM → 유사도 계산 */
-        List<TranslationMemory> top = memoryRepo.findAll().stream()
-                .peek(tm -> tm.setCosineSimilarity(
-                        similarityUtil.calculateSimilarity(
-                                text,
-                                Optional.ofNullable(tm.getCorrected()).orElse(""))))
-                .filter(tm -> tm.getCosineSimilarity() >= similarityThreshold)
-                .sorted(Comparator.comparingDouble(TranslationMemory::getCosineSimilarity).reversed())
-                .limit(topK)
-                .toList();
+        /* ② 전체 TM → 유사도 계산 (격리된 레거시 인메모리 레일) */
+        List<TranslationMemory> top = legacyMemoryScanTopK(text);
 
         if (top.isEmpty()) return Optional.empty();
 
@@ -157,6 +174,29 @@ public class AdaptiveTranslationService {
         int idx = softmaxSample(logits);
 
         return Optional.of(top.get(idx));
+    }
+
+    /**
+     * 레거시 전수 메모리 스캔 레일 — 테이블 전체를 JVM 메모리로 퍼올려 코사인
+     * 유사도를 계산한다. DB-side 후보 선별 쿼리로 완전 이관되기 전까지 유지되는
+     * 안전 Fallback이며, 이 경계 밖으로 확장하지 않는다.
+     *
+     * @deprecated legacy in-memory fallback — 쿼리 기반 후보 선별로 대체 예정
+     */
+    @Deprecated /* legacy in-memory fallback */
+    private List<TranslationMemory> legacyMemoryScanTopK(String text) {
+        List<TranslationMemory> all = memoryRepo.findAll();
+        if (all == null || all.isEmpty()) return List.of();
+
+        return all.stream()
+                .peek(tm -> tm.setCosineSimilarity(
+                        similarityUtil.calculateSimilarity(
+                                text,
+                                Optional.ofNullable(tm.getCorrected()).orElse(""))))
+                .filter(tm -> tm.getCosineSimilarity() >= similarityThreshold)
+                .sorted(Comparator.comparingDouble(TranslationMemory::getCosineSimilarity).reversed())
+                .limit(topK)
+                .toList();
     }
 
     /* 2-B TM 사용 경로 */
@@ -181,7 +221,7 @@ public class AdaptiveTranslationService {
     private void recordReward(TranslationRoute route) {
         double reward = switch (route) {
             case MEMORY  -> 1.0;
-            case GEMINI  -> 0.6;
+            case GEMINI, OAUTH -> 0.6;
             default      -> 0.5; // FAILED 등
         };
         metrics.trackReward(reward);

@@ -80,6 +80,29 @@ function Get-TreeStat([string]$path) {
     return @{ bytes = $bytes; files = $files.Count; dirs = ($items.Count - $files.Count) }
 }
 
+function Remove-TreeResilient {
+    # 서버 락 파일 만나도 중단하지 않고 자식을 순회하며 지울 수 있는 것만 삭제.
+    # 잠긴 파일/디렉터리는 locked-retained로 남긴다.
+    param([string]$Path, [int]$Depth = 0)
+    $r = @{ locked = 0; failed = 0; removed = 0 }
+    if ($Depth -gt 12) { $r.failed++; return $r }
+    try {
+        if (Test-Path -LiteralPath $Path -PathType Container) { [IO.Directory]::Delete($Path, $true) }
+        else { [IO.File]::Delete($Path) }
+        $r.removed++
+        return $r
+    } catch { }
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $item) { $r.removed++; return $r }
+    if (-not $item.PSIsContainer) { $r.locked++; return $r }
+    foreach ($child in @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue)) {
+        $sub = Remove-TreeResilient -Path $child.FullName -Depth ($Depth + 1)
+        $r.locked += $sub.locked; $r.failed += $sub.failed; $r.removed += $sub.removed
+    }
+    try { [IO.Directory]::Delete($Path, $true); $r.removed++ } catch { }
+    return $r
+}
+
 # --- 평가 + (Apply 시) 삭제 ---
 $entries = New-Object 'System.Collections.Generic.List[object]'
 foreach ($t in $targets) {
@@ -93,10 +116,22 @@ foreach ($t in $targets) {
     $e.bytes = $st.bytes; $e.files = $st.files
     if ($t.onlyIfEmpty -and $st.files -gt 0) { $e.reason = "not-empty($($st.files) files)"; $entries.Add($e); continue }
     if ($mode -eq 'apply') {
-        try {
-            Remove-Item -LiteralPath $t.path -Recurse -Force -ErrorAction Stop
-            $e.action = 'deleted'; $e.reason = 'ok'
-        } catch { $e.action = 'failed'; $e.reason = $_.Exception.Message }
+        if ($t.kind -eq 'dir') {
+            $res = Remove-TreeResilient -Path $t.path
+            if (-not (Test-Path -LiteralPath $t.path)) {
+                $e.action = 'deleted'; $e.reason = 'ok'
+            } else {
+                $st2 = Get-TreeStat $t.path
+                $e.action = 'partial'
+                $e.bytes = ($st.bytes - $st2.bytes); $e.files = ($st.files - $st2.files)
+                $e.reason = "locked-retained locked=$($res.locked) failed=$($res.failed) remain=$($st2.files)files/$($st2.bytes)B"
+            }
+        } else {
+            try {
+                Remove-Item -LiteralPath $t.path -Recurse -Force -ErrorAction Stop
+                $e.action = 'deleted'; $e.reason = 'ok'
+            } catch { $e.action = 'failed'; $e.reason = $_.Exception.Message }
+        }
     } else { $e.action = 'would-delete'; $e.reason = 'whatif' }
     $entries.Add($e)
 }
@@ -106,11 +141,12 @@ $reportDir = Join-Path $rootPath 'var/debug'
 if (-not (Test-Path -LiteralPath $reportDir)) { New-Item -ItemType Directory -Path $reportDir -Force | Out-Null }
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $reportPath = Join-Path $reportDir "safe-cleanup-$stamp.json"
-$sum = @{ candidates = 0; deleted = 0; wouldDelete = 0; skipped = 0; denied = 0; failed = 0; bytes = 0L }
+$sum = @{ candidates = 0; deleted = 0; partial = 0; wouldDelete = 0; skipped = 0; denied = 0; failed = 0; bytes = 0L }
 foreach ($e in $entries) {
     $sum.candidates++
     switch ($e.action) {
         'deleted'      { $sum.deleted++;  $sum.bytes += $e.bytes }
+        'partial'      { $sum.partial++;  $sum.bytes += $e.bytes }
         'would-delete' { $sum.wouldDelete++; $sum.bytes += $e.bytes }
         'denied'       { $sum.denied++ }
         'failed'       { $sum.failed++ }
@@ -131,7 +167,7 @@ $report = [ordered]@{
 # --- 콘솔 요약 ---
 foreach ($e in $entries) {
     if (-not $e.exists) { continue }
-    $tag = switch ($e.action) { 'deleted' {'DEL'} 'would-delete' {'WHATIF'} 'denied' {'DENY'} 'failed' {'FAIL'} default {'SKIP'} }
+    $tag = switch ($e.action) { 'deleted' {'DEL'} 'partial' {'PART'} 'would-delete' {'WHATIF'} 'denied' {'DENY'} 'failed' {'FAIL'} default {'SKIP'} }
     Write-Host ("[{0}] {1}  {2:N0} bytes {3} files  ({4})" -f $tag, $e.path, $e.bytes, $e.files, $e.reason)
 }
 Write-Host ("mode={0} candidates={1} freed={2:N0} bytes report={3}" -f $mode, $sum.candidates, $sum.bytes, $reportPath)

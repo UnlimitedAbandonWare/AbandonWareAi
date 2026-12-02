@@ -2,6 +2,7 @@ package com.example.lms.llm.gateway;
 
 import ai.abandonware.nova.config.LlmRouterProperties;
 import com.example.lms.config.ConfigValueGuards;
+import com.example.lms.guard.KeyResolver;
 import com.example.lms.llm.ModelRuntimeHealthTracker;
 import com.example.lms.search.TraceStore;
 import com.example.lms.llm.spec.ModelSpecRegistry;
@@ -31,6 +32,12 @@ public class HybridLlmGatewayProbeService {
     private final ModelSpecRegistry specRegistry;
     private final LlmRouteScorer scorer;
     private final Environment environment;
+    @Autowired(required = false)
+    private org.springframework.beans.factory.ObjectProvider<com.example.lms.learning.gemini.GeminiGateway> geminiGateway;
+    // All model names on one Ollama service share capacity. Held by the actual
+    // dispatch worker, so a caller timeout cannot prematurely free the slot.
+    private final java.util.concurrent.ConcurrentHashMap<String, Thread> activeLocalDispatches =
+            new java.util.concurrent.ConcurrentHashMap<>();
     private final org.springframework.web.reactive.function.client.WebClient healthClient =
             org.springframework.web.reactive.function.client.WebClient.builder().build();
     private static final com.fasterxml.jackson.databind.ObjectMapper HEALTH_JSON = new com.fasterxml.jackson.databind.ObjectMapper();
@@ -64,6 +71,30 @@ public class HybridLlmGatewayProbeService {
         meta.put("enforcement", properties == null ? "observe" : properties.getEnforcement().name().toLowerCase(Locale.ROOT));
         meta.put("probeEnabled", properties == null || properties.getProbe().isEnabled());
         meta.put("endpointHost", endpointHost(cfg == null ? null : cfg.getBaseUrl()));
+        if (com.example.lms.llm.OpenAiCompatBaseUrl.isRetiredGroq(
+                routeKey, provider, cfg == null ? null : cfg.getBaseUrl())) {
+            meta.put("disabledReason", "provider_retired");
+            return RoutingEligibility.blocked(routeKey, provider, model, stage, 0,
+                    cfg != null && cfg.isFallbackOnly(), List.of(LlmFailureClass.DISABLED), meta);
+        }
+
+        // These are the builder's mandatory admission gates, including in OBSERVE
+        // and disabled-probe modes. Discovery never creates a client or calls HTTP.
+        if ("gemini".equals(provider) && cfg != null) {
+            var gateway = geminiGateway == null ? null : geminiGateway.getIfAvailable();
+            var reasons = new ArrayList<String>();
+            if (gateway == null) reasons.add("gemini_gateway_disabled");
+            else reasons.addAll(gateway.routerReadiness().reasons());
+            if (!cfg.isEnabled() || !StringUtils.hasText(model) || !StringUtils.hasText(cfg.getBaseUrl()))
+                reasons.add("route_disabled");
+            if (!reasons.isEmpty()) {
+                meta.put("disabledReason", reasons.get(0));
+                meta.put("disabledReasons", List.copyOf(reasons));
+                return RoutingEligibility.blocked(routeKey, provider, model, stage, 0, cfg.isFallbackOnly(),
+                        List.of(reasons.contains("auth_missing") || reasons.contains("credential_alias_conflict")
+                                ? LlmFailureClass.AUTH_MISSING : LlmFailureClass.DISABLED), meta);
+            }
+        }
 
         if (properties == null || !properties.isEnabled() || cfg == null) {
             return RoutingEligibility.eligible(routeKey, provider, model, stage, 100, false, meta);
@@ -80,16 +111,37 @@ public class HybridLlmGatewayProbeService {
         if (cfg.isEnabled()
                 && StringUtils.hasText(cfg.getName())
                 && StringUtils.hasText(cfg.getBaseUrl())
-                && !isLocalProvider(provider)) {
+                && !isLocalProvider(provider) && !"gemini".equals(provider)) {
             String credentialEnv = credentialEnv(provider, cfg);
             String safeCredentialEnv = safeCredentialEnv(credentialEnv);
             if (StringUtils.hasText(safeCredentialEnv)) {
                 meta.put("credentialEnv", safeCredentialEnv);
             }
-            if (!hasUsableCredential(credentialEnv)) {
+            boolean providerAliases = switch (provider) {
+                case "cerebras", "openrouter", "opencode" -> true;
+                default -> false;
+            };
+            String credential = null;
+            String credentialReason = null;
+            if (providerAliases) {
+                // Builders use only these providers' established aliases. A custom
+                // env/account namespace cannot silently select a different key.
+                if (!credentialEnv(provider, null).equals(credentialEnv)) {
+                    credentialReason = "credential_source_mismatch";
+                } else {
+                    try {
+                        credential = resolveProviderApiKey(provider);
+                    } catch (IllegalStateException conflict) {
+                        credentialReason = "credential_alias_conflict";
+                    }
+                }
+            } else if (hasUsableCredential(credentialEnv)) {
+                credential = environment.getProperty(credentialEnv.trim());
+            }
+            if (ConfigValueGuards.isMissing(credential)) {
                 failures.add(LlmFailureClass.AUTH_MISSING);
-                meta.put("disabledReason", isEnvName(credentialEnv)
-                        ? "missing " + credentialEnv.trim()
+                meta.put("disabledReason", credentialReason != null ? credentialReason
+                        : isEnvName(credentialEnv) ? "missing " + credentialEnv.trim()
                         : "missing_provider_api_key");
             }
         }
@@ -185,6 +237,30 @@ public class HybridLlmGatewayProbeService {
         return Map.copyOf(out);
     }
 
+    /** Empty preload shares the generation dispatch slot but never claims GPU recovery. */
+    public boolean preloadIfIdle(String baseUrl, Runnable load) {
+        if (properties == null || healthTracker == null || load == null) return false;
+        String endpoint = healthTracker.resolveServiceEndpoint(baseUrl);
+        String resource = ModelRuntimeHealthTracker.endpointIdentityHash(endpoint);
+        Thread worker = Thread.currentThread();
+        if (activeLocalDispatches.putIfAbsent(resource, worker) != null) return false;
+        ModelRuntimeHealthTracker.EndpointAccess access = null;
+        try {
+            // Leave HALF_OPEN recovery probes to the existing generation path.
+            if (healthTracker.endpointSnapshot("local", endpoint, System.currentTimeMillis())
+                    .map(snapshot -> snapshot.state() != ModelRuntimeHealthTracker.EndpointState.CLOSED)
+                    .orElse(false)) return false;
+            access = healthTracker.acquireEndpointAccess("local", endpoint,
+                    properties.getLocalDeviceFailover().toEndpointQuarantinePolicy(), System.currentTimeMillis());
+            if (!access.allowed() || access.halfOpenPermit()) return false;
+            load.run();
+            return true;
+        } finally {
+            if (access != null) healthTracker.releaseEndpointAccess(access);
+            activeLocalDispatches.remove(resource, worker);
+        }
+    }
+
     /** One guard at the actual local dispatch boundary, shared by native and compatible adapters. */
     public dev.langchain4j.model.chat.ChatModel guardLocalModel(dev.langchain4j.model.chat.ChatModel model,
             String baseUrl, String modelName) {
@@ -196,7 +272,13 @@ public class HybridLlmGatewayProbeService {
         if (model == null || properties == null || healthTracker == null
                 || !properties.getLocalDeviceFailover().isEnabled()) return model;
         var policy = properties.getLocalDeviceFailover().toEndpointQuarantinePolicy();
-        return new dev.langchain4j.model.chat.ChatModel() {
+        return new com.example.lms.llm.NamedChatModel() {
+            @Override public String resolvedModelName() {
+                // 엔드포인트 격리 래퍼는 감싼 로컬 모델명을 대표한다.
+                return modelName != null && !modelName.isBlank()
+                        ? modelName
+                        : com.example.lms.llm.NamedChatModel.resolve(model);
+            }
             @Override public dev.langchain4j.model.chat.response.ChatResponse doChat(
                     dev.langchain4j.model.chat.request.ChatRequest request) {
                 return doGuarded(request.messages(), request);
@@ -206,9 +288,25 @@ public class HybridLlmGatewayProbeService {
                     dev.langchain4j.model.chat.request.ChatRequest request) {
                 com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
                 String endpoint = healthTracker.resolveServiceEndpoint(baseUrl);
-                var access = healthTracker.acquireEndpointAccess("local", endpoint, policy, System.currentTimeMillis());
+                String resource = ModelRuntimeHealthTracker.endpointIdentityHash(endpoint);
+                Thread worker = Thread.currentThread();
+                Thread holder = activeLocalDispatches.putIfAbsent(resource, worker);
+                boolean ownsDispatch = holder == null;
+                if (holder != null && holder != worker) {
+                    TraceStore.put("llm.localEndpoint.selectionDecision", "local_backend_busy");
+                    throw new LlmGatewayException("Local backend busy", LlmFailureClass.RATE_LIMIT_COOLDOWN,
+                            "local_backend_busy");
+                }
+                ModelRuntimeHealthTracker.EndpointAccess access;
+                try {
+                    access = healthTracker.acquireEndpointAccess("local", endpoint, policy, System.currentTimeMillis());
+                } catch (RuntimeException failure) {
+                    if (ownsDispatch) activeLocalDispatches.remove(resource, worker);
+                    throw failure;
+                }
                 TraceStore.put("llm.localEndpoint.selectionDecision", access.decision());
                 if (!access.allowed()) {
+                    if (ownsDispatch) activeLocalDispatches.remove(resource, worker);
                     publishLocalEndpointSnapshot(endpoint);
                     TraceStore.put("llm.localEndpoint.latencyMs", 0L);
                     throw new LlmGatewayException("Local circuit open", LlmFailureClass.GPU_DEVICE_LOST, "local_endpoint_open");
@@ -259,6 +357,7 @@ public class HybridLlmGatewayProbeService {
                     else healthTracker.releaseEndpointAccess(access);
                     throw failure;
                 } finally {
+                    if (ownsDispatch) activeLocalDispatches.remove(resource, worker);
                     healthTracker.releaseEndpointAccess(access);
                     TraceStore.put("llm.localEndpoint.latencyMs", Math.max(0, (System.nanoTime() - started) / 1_000_000));
                     publishLocalEndpointSnapshot(endpoint);
@@ -294,6 +393,11 @@ public class HybridLlmGatewayProbeService {
 
     protected Map<String, Object> gpuHardwareSnapshot() {
         return com.example.lms.health.GpuHardwareDiagnostics.snapshot(environment);
+    }
+
+    /** Optional preparation never cold-loads a model; require the existing read-only resident check. */
+    public boolean contextPreparationReady(String endpoint,String modelName) {
+        return gpuRecoveryVerified(endpoint,modelName);
     }
 
     /** Post-generation, read-only corroboration; an HTTP answer or CPU allocation alone never proves recovery. */
@@ -450,6 +554,17 @@ public class HybridLlmGatewayProbeService {
         return provider == null || provider.isBlank() || "local".equalsIgnoreCase(provider) || "ollama".equalsIgnoreCase(provider);
     }
 
+    private String resolveProviderApiKey(String provider) {
+        if (environment == null) return null;
+        KeyResolver resolver = new KeyResolver(environment);
+        return switch (provider) {
+            case "cerebras" -> resolver.resolveCerebrasApiKeyStrict();
+            case "openrouter" -> resolver.resolveOpenRouterApiKeyStrict();
+            case "opencode" -> resolver.resolveOpenCodeApiKeyStrict();
+            default -> null;
+        };
+    }
+
     private boolean hasUsableCredential(String credentialEnv) {
         if (!isEnvName(credentialEnv) || environment == null) {
             return false;
@@ -463,13 +578,13 @@ public class HybridLlmGatewayProbeService {
         }
         return switch (provider == null ? "" : provider.toLowerCase(Locale.ROOT)) {
             case "openai" -> "OPENAI_API_KEY";
-            case "groq" -> "GROQ_API_KEY";
             case "gemini" -> "GEMINI_API_KEY";
             case "mistral" -> "MISTRAL_API_KEY";
             case "anthropic" -> "ANTHROPIC_API_KEY";
             case "cerebras" -> "CEREBRAS_API_KEY";
             case "openrouter" -> "OPENROUTER_API_KEY";
             case "opencode" -> "OPENCODE_API_KEY";
+            case "vercel-gateway" -> "AI_GATEWAY_API_KEY";
             default -> null;
         };
     }

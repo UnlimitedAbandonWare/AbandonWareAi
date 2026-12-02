@@ -1,0 +1,36 @@
+# PASTE_CODEX_pex-A-contract-review_20261109
+EFFORT: ultra
+owner: grokbot-pex | model: gpt-6.1-sol (ultra) | lane: codex-A (architecture/contract review, deep)
+Project Root: C:\AbandonWare\demo-1\demo-1\src
+Write scope (ONLY): proc-toolkit/pex/_review/REVIEW_A.md, proc-toolkit/pex/_review/REVIEW_A.json, proc-toolkit/pex/_review/CONTRACT.suggested.md
+Read-only: everything else (proc-toolkit/pex/_contract/**, proc-toolkit/re-got/**, proc-toolkit/_shared/**, C:\Users\nninn\Downloads\PASTE_DEVIN_pex-*_20261109.txt).
+
+Rules: no secrets (.env*, auth.json, tokens) — never read/print; no git writes; no process kill/restart; 401/403/429 -> no retry, note it; no package installs.
+[AWX][api-spend] codex-A pex contract review: 1 session, SOL ultra, read-only + 3 files.
+
+## Context
+User wants an agent-friendly process management toolkit modeled on Sysinternals Process Explorer
+(tree, parent/child, handles/DLLs-lite, per-PID ports, CPU/RAM, restart-loop detection, kill-own-only)
+whose process state is snapshotted into git during vibe coding (orphan branch `proc-state` in a separate worktree).
+Grok Bot wrote the contract proc-toolkit/pex/_contract/CONTRACT.md + fixtures, and 10 Devin builder briefs
+(C:\Users\nninn\Downloads\PASTE_DEVIN_pex-<lane>_20261109.txt; lanes collect, tree, ports, loops, diff, gitstate,
+redact, guard, modules, cli). They are QUEUED and may start at any moment, so the contract must not change in a breaking way.
+
+## Task
+1. Review CONTRACT.md + fixtures + the 10 briefs for: interface gaps between lanes, fixture/expected-value errors
+   (recompute the asserted expectations from the fixture JSON, e.g. diff summary '+3 -2 ~1 ports +3 -2', conflicts(snap_b)==[18180],
+   loop restarts 5, orphan devin 3000), Windows pitfalls (psutil AccessDenied on system procs, net_connections needing admin,
+   PID reuse, CIM CreationDate format, cp949 console encoding, long cmdlines), git-state safety (worktree + orphan branch: can it
+   ever touch the caller's branch/index? concurrency of two agents committing state; repo-inside-store; .gitattributes eol),
+   secret leakage paths into git (cmdline, env, cwd, open_files), and kill-own-only holes.
+2. Compare against GitHub prior art (use web search if available; otherwise from knowledge, mark as such): psutil, gopsutil,
+   dalance/procs, ClementTsang/bottom, aristocratos/btop, winsiderss/systeminformer, Sysinternals procexp/handle/listdlls/TCPView,
+   glances. For each: 1 idea we should borrow (column, metric, UX, safety) and whether it fits stdlib+psutil.
+3. Write REVIEW_A.md (<=120 lines): verdict GO/GO-WITH-FIXES/NO-GO, ranked findings (BLOCKER/HIGH/MED/LOW) each with
+   file:line and the minimal fix, "non-breaking clarifications" vs "breaking (defer to integration lane)", and a list of
+   integration-lane checks. REVIEW_A.json = {"verdict":..,"findings":[{"sev","where","issue","fix","breaking":bool}],"prior_art":[...]}.
+   CONTRACT.suggested.md = full contract text with only NON-breaking clarifications applied (Grok Bot decides whether to adopt).
+
+## Acceptance
+- The 3 files exist; every expected value in the briefs is recomputed and marked OK/WRONG with the computation shown.
+- Print final line: STATUS: DONE|PARTIAL <verdict>

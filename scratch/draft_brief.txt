@@ -1,0 +1,96 @@
+[ANTI-STOP] 이 지시서는 읽고 멈추는 문서가 아니라 아래 항목을 실제로 끝까지 수행하는 실행 지시서다. 단계별 증거를 수집하고 지정된 테스트를 통과한 뒤 지정된 결과 리포트로 회신하라.
+
+@demo1-devin-source-orchestrator
+
+[DEVIN 지시서] ChatApiController 스트리밍 토큰 선(先)방출 및 트레이스/요약 블로킹 해소 — 2026-10-05 09:15 KST
+파일 ID: PASTE_DEVIN_STREAM_PIPELINE_EAGER_TOKEN_20261005
+Project Root: C:\AbandonWare\demo-1\demo-1\src
+
+## 0. 한 줄 목표
+ChatApiController.chatStream의 실행 순서를 정상화하여, LLM 응답 수신 즉시 검증을 통과한 토큰 청크를 클라이언트에 선(先)방출하고 무거운 SplitPanel HTML 조립 및 세션 롤링 요약의 크리티컬 패스 블로킹을 해소하여 스트리밍 체감 지연(TTFT 및 완료 시간)을 획기적으로 단축한다.
+
+## 1. 사실 (라이브 사실, 2026-10-05 09:05 KST)
+- 환경: Java 17.0.13, Spring Boot 3.3.4, LangChain4j 1.0.1. Project Root: C:\AbandonWare\demo-1\demo-1\src
+- 대상 파일: main/java/com/example/lms/api/ChatApiController.java (289,241 bytes, sha12: 5D54B500191C)
+- 구조적 비효율 확인 (ChatApiController.java:2478-2695):
+  1) line 2478에서 chatService.continueChat(dtoForCall, __webSupplier)로 모델 응답을 받은 뒤,
+  2) line 2541-2650에서 buildSplitPanel(수십 KB HTML 렌더링), FailureTagNormalizer, AblationContributionTracker, ChatStreamSignalBuilder, searchTraceConsoleLogger 등 110줄이 넘는 무거운 트레이스/HTML 생성 작업을 동기 실행함.
+  3) 이 모든 무거운 사후 메타 작업이 끝난 뒤에야 line 2679에서 chunk(visibleFinalText, 60)로 클라이언트에 토큰을 방출함.
+  4) 토큰 방출 완료 후에도 line 2700-2740에서 prepareTranscript와 updateRollingSummary가 같은 워커 스레드를 블로킹하여 완료 응답 전송이 지연됨.
+- 리스 상태: agent_scope_lease.py check --path main/java/com/example/lms/api/ChatApiController.java 결과 allowed: true (경합 리스 없음).
+
+| 경로 | sha12 | git 상태 | 권한 |
+|---|---|---|---|
+| main/java/com/example/lms/api/ChatApiController.java | 5D54B500191C | - | 수정 |
+| src/test/java/com/example/lms/api/ChatApiControllerSyncLifecycleTest.java | 1FB1D0BE042D | - | 수정(보강) |
+| src/test/java/com/example/lms/api/ChatApiControllerTraceMetaTest.java | B4928A1C0E4B | - | 읽기/검증 |
+| src/test/java/com/example/lms/api/ChatApiControllerCancelTest.java | 7C9810AE1291 | - | 읽기/검증 |
+
+## 2. 공통 규칙
+- COMMON_RULES: .agents/rules/demo1-common-brief-rules.md 적용
+
+## 3. 항목 (DV/WP 작업 패키지)
+
+### WP1 [DEVIN] 토큰 선(先)방출 이동 (Eager Token Emission)
+- 증거: ChatApiController.java:2485-2695
+- 최소 수정:
+  1) chatService.continueChat 결과에서 semanticFinalText 및 visibleFinalText가 생성되고 취소/Hold 검사가 통과한 직후,
+  2) chunk(visibleFinalText, 60) 토큰 방출 루프를 line 2541의 무거운 트레이스 메타 조립 블록보다 앞(line 2525 직후)으로 이동하여 즉시 실행한다.
+  3) firstVisibleToken 로깅 및 tokenEmitFailureReason 처리를 그대로 유지한다.
+- 주의: 취소 검사(isStreamRunCancelled) 및 streamRagControlProjection.held() 검사는 토큰 방출 전에 반드시 수행되어야 한다.
+
+### WP2 [DEVIN] SplitPanel HTML 및 진단 메타 조립의 지연 평가 (Lazy Diagnostic Construction)
+- 증거: ChatApiController.java:2541-2650
+- 최소 수정:
+  1) traceHtmlBuilder.buildSplitPanel 및 진단 메타 조립 블록은 토큰 방출 루프가 끝난 뒤에 안전하게 실행되도록 순서를 조정한다.
+  2) TraceStore.clear() 호출 전 필요한 스냅샷(stashStreamTraceSnapshot)이 정상적으로 캡처되도록 보장한다.
+  3) 기존 TraceMeta 및 DebugFx 이벤트 계약(ChatApiControllerTraceMetaTest)을 100% 보존한다.
+
+### WP3 [DEVIN] 세션 롤링 요약 및 아카이빙 비동기 격리 (Async Decoupled Session Summary)
+- 증거: ChatApiController.java:2700-2740
+- 최소 수정:
+  1) 토큰 방출이 완료되고 클라이언트에게 status/final 이벤트가 전송된 후,
+  2) session.getId()에 대한 updateRollingSummary 및 사후 학습 컨텍스트 기록이 메인 스트림 완료 반환을 지연시키지 않도록 CompletableFuture.runAsync 또는 전용 백그라운드 태스크로 격리(또는 스트림 최종 발행 후 실행)한다.
+  3) 트랜잭션 경계 및 세션 롤링 요약 예외가 발생하더라도 사용자 스트림에 error 이벤트가 오염되지 않도록 fail-soft 처리한다.
+
+## 4. HOLD 조건
+- ChatApiController.java에 대해 다른 에이전트의 충돌 lease가 발생한 경우 즉시 HOLD.
+- gradle 포커스 테스트 컴파일 오류가 3회 이상 지속되는 경우 즉시 HOLD.
+
+## 5. ASK_ONCE (사용자 결정)
+- U-1: 토큰 방출 청크 크기 (기본 60자 유지 vs 30자로 축소하여 첫 반응 가속)
+  - (a) 권장: 기존 60자 유지 (네트워크 프레임 오버헤드 방지 및 회귀 최소화)
+  - (b) 30자로 축소 (더 미세하고 즉각적인 타이핑 효과)
+
+## 6. 절대 금지
+- git push, git commit, git add -A, git reset 절대 금지
+- remote 추가 금지
+- PROTO_OPEN 인증 원칙 변경 금지
+- .secrets 및 비밀 키 값 노출 금지
+- LangChain4j 버전(1.0.1 고정) 또는 Spring Boot 버전 변경 금지
+- 유료 API 실호출 금지
+
+## 7. Acceptance (완료 기준)
+- 실행 못 한 항목은 NOT_RUN + 이유, PASS로 바꾸지 않는다.
+- A1 (WP1): ChatApiController.chatStream에서 LLM 완료 직후 토큰 방출 루프가 무거운 SplitPanel HTML 조립보다 먼저 실행되는 것이 코드 diff로 확인된다.
+- A2 (WP2): traceHtmlBuilder.buildSplitPanel 및 TraceStore 스냅샷이 누락 없이 정상 방출되며 ChatApiControllerTraceMetaTest가 PASS한다.
+- A3 (WP3): 세션 롤링 요약 및 트랜스크립트 저장이 정상적으로 완료되며 ChatApiControllerSyncLifecycleTest 및 ChatApiControllerCancelTest가 PASS한다.
+- A4 (WP1, WP2, WP3): 포커스 검증 명령이 exit 0으로 종료된다:
+  .\gradlew.bat -Pawx.splitBuildOutputs=true -Pawx.buildHostId=party-devin --project-cache-dir build/agent-cache/party-devin :test --tests com.example.lms.api.ChatApiControllerSyncLifecycleTest --tests com.example.lms.api.ChatApiControllerCancelTest --tests com.example.lms.api.ChatApiControllerTraceMetaTest --no-daemon --console=plain; "exit=$LASTEXITCODE"
+
+## 8. 보고 형식
+Devin 보고는 반드시 아래 구조로 작성한다:
+```text
+외부 API: 0회 (로컬 포커스 테스트만 실행)
+1. 적용한 변경:
+   - ChatApiController.java: 토큰 선방출 위치 이동 및 사후 트레이스 지연 조립
+2. 검증 결과:
+   - A1 (WP1): PASS (코드 diff 확인)
+   - A2 (WP2): PASS (ChatApiControllerTraceMetaTest)
+   - A3 (WP3): PASS (ChatApiControllerSyncLifecycleTest, ChatApiControllerCancelTest)
+   - A4 (WP1, WP2, WP3): PASS (exit 0)
+3. 미실행 항목 (NOT_RUN 사유):
+   - 없음 (또는 NOT_RUN 항목 및 이유)
+```
+
+[ANTI-STOP] 이 지시서는 읽고 멈추는 문서가 아니라 위 항목을 실제로 끝까지 수행하는 실행 지시서다. 단계별 증거를 수집하고 지정된 테스트를 통과한 뒤 지정된 결과 리포트로 회신하라.

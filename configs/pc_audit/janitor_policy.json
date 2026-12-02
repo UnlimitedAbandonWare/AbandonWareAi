@@ -1,0 +1,21 @@
+{
+  "schema": "awx.pc-janitor.policy.v1",
+  "archiveRoot": "C:\\AbandonWare\\archive",
+  "archiveRetentionDays": 30,
+  "delete_archives_for_classes": [],
+  "neverExtra": [
+    "*.bak-*", "*.lock", "*.pid"
+  ],
+  "classes": [
+    { "id": "var-debug", "path": "var/debug", "retentionDays": 7, "mode": "files" },
+    { "id": "codex-sandbox-doctor", "path": "var/codex-sandbox-doctor", "retentionDays": 14, "mode": "files" },
+    { "id": "embed-bakeoff-cache", "path": "var/embed-bakeoff-cache", "retentionDays": 14, "mode": "files" },
+    { "id": "gradle-caches", "path": "var", "match": "gradle-*cache", "retentionDays": 30, "mode": "dirs" },
+    { "id": "handoff-inactive-ledgers", "path": "data/agent-handoff", "retentionDays": 30,
+      "mode": "dirs", "guard": "handoff-ledger",
+      "comment": "7일 이내·in_progress journal은 _handoff_guard가 보호. codex-autonomy(journal/preimage)는 코드 NEVER_PREFIXES가 절대 보호" },
+    { "id": "downloads-oneoff", "path": "C:\\Users\\nninn\\Downloads", "retentionDays": 30,
+      "mode": "files-top", "exclude": ["PASTE_*", "*.lnk"],
+      "comment": "최상위 파일만. PASTE_*는 코드 NEVER_DOWNLOADS_PATTERNS가 절대 보호" }
+  ]
+}

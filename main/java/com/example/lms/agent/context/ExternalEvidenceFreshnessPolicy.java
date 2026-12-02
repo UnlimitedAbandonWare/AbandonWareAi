@@ -11,6 +11,7 @@ import java.util.Objects;
 final class ExternalEvidenceFreshnessPolicy {
 
     private static final int DEFAULT_STALE_AFTER_MINUTES = 60;
+    private static final int UNKNOWN_AGE_MINUTES = -1;
 
     private final Clock clock;
 
@@ -23,40 +24,75 @@ final class ExternalEvidenceFreshnessPolicy {
     }
 
     Freshness evaluate(JsonNode evidence) {
-        int ageMinutes = ageMinutes(evidence);
         int staleAfterMinutes = staleAfterMinutes(evidence);
-        boolean stale = evidence != null
-                && (evidence.path("stale").asBoolean(false)
-                || (staleAfterMinutes > 0 && ageMinutes >= staleAfterMinutes));
-        return new Freshness(ageMinutes, staleAfterMinutes, stale);
-    }
-
-    private int ageMinutes(JsonNode evidence) {
         if (evidence == null) {
-            return 0;
+            return unknown(staleAfterMinutes, "evidence_missing");
         }
-        JsonNode ageNode = evidence.path("ageMinutes");
-        if (!ageNode.isMissingNode() && !ageNode.isNull()) {
-            return boundedMinutes(ageNode.asDouble(0.0d));
-        }
-        String generatedAt = evidence.path("generatedAt").asText("");
+        JsonNode generatedAtNode = evidence.get("generatedAt");
+        String generatedAt = generatedAtNode == null || generatedAtNode.isNull()
+                ? ""
+                : generatedAtNode.asText("");
         if (generatedAt == null || generatedAt.isBlank()) {
-            return 0;
+            return unknown(staleAfterMinutes, "missing_generated_at");
         }
+
+        Instant generatedAtInstant;
         try {
-            long minutes = Duration.between(Instant.parse(generatedAt), clock.instant()).toMinutes();
-            return minutes <= 0L ? 0 : (int) Math.min(Integer.MAX_VALUE, minutes);
+            generatedAtInstant = Instant.parse(generatedAt.trim());
         } catch (DateTimeParseException ex) {
             AgentPipelineHealthTrace.traceSuppressed("external_smoke_age", ex);
-            return 0;
+            return unknown(staleAfterMinutes, "invalid_generated_at");
         }
+
+        Duration age = Duration.between(generatedAtInstant, clock.instant());
+        if (age.isNegative()) {
+            return unknown(staleAfterMinutes, "future_generated_at");
+        }
+
+        int ageMinutes = boundedMinutes(age.toMinutes());
+        boolean expired = staleAfterMinutes > 0 && ageMinutes >= staleAfterMinutes;
+        if (expired && isZeroAgeMinutesClaim(evidence.get("ageMinutes"))) {
+            return new Freshness(ageMinutes, staleAfterMinutes, true,
+                    Status.UNKNOWN, "stale_generated_at_zero_age");
+        }
+        if (evidence.path("stale").asBoolean(false)) {
+            return new Freshness(ageMinutes, staleAfterMinutes, true,
+                    Status.STALE, "declared_stale");
+        }
+        if (expired) {
+            return new Freshness(ageMinutes, staleAfterMinutes, true,
+                    Status.STALE, "stale");
+        }
+        return new Freshness(ageMinutes, staleAfterMinutes, false,
+                Status.FRESH, "current");
     }
 
-    private static int boundedMinutes(double age) {
-        if (!Double.isFinite(age) || age <= 0.0d) {
+    private static Freshness unknown(int staleAfterMinutes, String reason) {
+        return new Freshness(UNKNOWN_AGE_MINUTES, staleAfterMinutes, true, Status.UNKNOWN, reason);
+    }
+
+    private static int boundedMinutes(long age) {
+        if (age <= 0L) {
             return 0;
         }
-        return (int) Math.min(Integer.MAX_VALUE, Math.floor(age));
+        return (int) Math.min(Integer.MAX_VALUE, age);
+    }
+
+    private static boolean isZeroAgeMinutesClaim(JsonNode ageNode) {
+        if (ageNode == null || ageNode.isNull() || !ageNode.isValueNode()) {
+            return false;
+        }
+        if (ageNode.isNumber()) {
+            return ageNode.asDouble() == 0.0d;
+        }
+        if (!ageNode.isTextual()) {
+            return false;
+        }
+        try {
+            return Double.parseDouble(ageNode.asText("").trim()) == 0.0d;
+        } catch (NumberFormatException ex) {
+            return false;
+        }
     }
 
     private static int staleAfterMinutes(JsonNode evidence) {
@@ -64,15 +100,18 @@ final class ExternalEvidenceFreshnessPolicy {
             return 0;
         }
         int configured = Math.max(0, evidence.path("staleAfterMinutes").asInt(0));
-        if (configured > 0) {
-            return configured;
-        }
-        String generatedAt = evidence.path("generatedAt").asText("");
-        return generatedAt != null && !generatedAt.isBlank()
-                ? DEFAULT_STALE_AFTER_MINUTES
-                : 0;
+        return configured > 0 ? configured : DEFAULT_STALE_AFTER_MINUTES;
     }
 
-    record Freshness(int ageMinutes, int staleAfterMinutes, boolean stale) {
+    enum Status {
+        FRESH,
+        STALE,
+        UNKNOWN
+    }
+
+    record Freshness(int ageMinutes, int staleAfterMinutes, boolean stale, Status status, String reason) {
+        boolean unknown() {
+            return status == Status.UNKNOWN;
+        }
     }
 }

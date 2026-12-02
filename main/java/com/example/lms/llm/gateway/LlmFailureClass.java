@@ -7,6 +7,7 @@ public enum LlmFailureClass {
     HEALTH_DOWN,
     GPU_DEVICE_LOST,
     MODEL_MISSING,
+    MODEL_STORE_UNAVAILABLE,
     VRAM_OOM,
     TIMEOUT_SOFT,
     SOFT_CIRCUIT_OPEN,
@@ -26,6 +27,7 @@ public enum LlmFailureClass {
                 || this == HEALTH_DOWN
                 || this == GPU_DEVICE_LOST
                 || this == MODEL_MISSING
+                || this == MODEL_STORE_UNAVAILABLE
                 || this == VRAM_OOM
                 || this == CONTEXT_TOO_SMALL
                 || this == EMBEDDING_DIM_MISMATCH

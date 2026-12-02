@@ -1,14 +1,19 @@
 package com.example.lms.security;
 
 import jakarta.servlet.http.Cookie;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -16,7 +21,16 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+// [vibe/proto-open] harden-path 계약: protoOpen=false 경로의 403 기대를 고정하는 테스트다.
+// proto-open=true(바이브 기본)에서는 AdminTokenGuardInterceptor.preHandle 이 즉시 통과하므로
+// anonymous/admin 접근 차단은 적용되지 않는다 — 정책상 N/A이며, 로그아웃 후 차단을 바이브
+// 검증 목표로 승격하지 말 것.
 class AdminTokenGuardInterceptorTest {
+
+    @AfterEach
+    void clearSecurityContext() {
+        SecurityContextHolder.clearContext();
+    }
 
     @Test
     void prodWithoutConfiguredTokenDenies() throws Exception {
@@ -33,6 +47,31 @@ class AdminTokenGuardInterceptorTest {
         AdminTokenGuardInterceptor interceptor = interceptor("admin-secret", "", false, false, "local");
         MockHttpServletRequest request = request("/api/settings/model");
         request.addHeader(AdminTokenGuardInterceptor.HEADER, "wrong-secret");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        assertFalse(interceptor.preHandle(request, response, new Object()));
+        assertEquals(403, response.getStatus());
+    }
+
+    @Test
+    void authenticatedAdminSessionPassesWithoutToken() throws Exception {
+        AdminTokenGuardInterceptor interceptor = interceptor("admin-secret", "", true, false, "prod");
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken("admin", null,
+                        List.of(new SimpleGrantedAuthority("ROLE_ADMIN"))));
+        MockHttpServletRequest request = request("/api/settings/model");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        assertTrue(interceptor.preHandle(request, response, new Object()));
+    }
+
+    @Test
+    void authenticatedNonAdminSessionStillDenied() throws Exception {
+        AdminTokenGuardInterceptor interceptor = interceptor("admin-secret", "", true, false, "prod");
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken("user", null,
+                        List.of(new SimpleGrantedAuthority("ROLE_USER"))));
+        MockHttpServletRequest request = request("/api/settings/model");
         MockHttpServletResponse response = new MockHttpServletResponse();
 
         assertFalse(interceptor.preHandle(request, response, new Object()));

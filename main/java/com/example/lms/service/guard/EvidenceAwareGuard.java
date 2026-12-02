@@ -16,10 +16,13 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import com.example.lms.guard.GuardProfile;
 import com.example.lms.guard.InteractionEvidencePolicy;
+import com.example.lms.nlp.QueryDomainClassifier;
+import com.example.lms.rag.model.QueryDomain;
 import com.example.lms.util.FutureTechDetector;
 import com.example.lms.util.QueryTypeHeuristics;
 import com.example.lms.domain.enums.VisionMode;
 import com.example.lms.guard.GuardProfileProps;
+import com.example.lms.service.rag.auth.DomainProfileLoader;
 
 import ai.abandonware.nova.orch.trace.OrchTrace;
 
@@ -41,6 +44,20 @@ public class EvidenceAwareGuard {
 
     @Autowired(required = false)
     private GuardProfileProps guardProfileProps;
+
+    @Autowired(required = false)
+    private DomainProfileLoader domainProfileLoader = DefaultDomainProfiles.INSTANCE;
+
+    // Standalone guard callers use the same built-in profiles as the injected loader.
+    private static final class DefaultDomainProfiles {
+        private static final DomainProfileLoader INSTANCE = load();
+
+        private static DomainProfileLoader load() {
+            DomainProfileLoader profiles = new DomainProfileLoader(null);
+            profiles.load();
+            return profiles;
+        }
+    }
 
     private static void traceBestEffortFailure(String key, Throwable ex) {
         try {
@@ -99,13 +116,18 @@ public class EvidenceAwareGuard {
         private static final java.util.Set<String> QUESTION_WORDS = java.util.Set.of(
                 "뭐야", "뭐냐", "뭐지", "뭔가", "뭘까",
                 "누구야", "누구냐", "누구지", "누군가",
-                "무엇", "무엇이야", "어떤", "어떤거야", "어디");
+                "무엇", "무엇이야", "어떤", "어떤거야", "어디",
+                "어떻게", "어때", "어떠냐", "달라져", "달라지나",
+                "되나요", "되나", "될까", "있어", "있나", "있나요",
+                "좋을까", "좋은", "필요해");
 
-        // 조사 패턴 (suffix removal)
+        // 조사 패턴 (suffix removal, longest-first; exclude bare "나" to protect names like "베스나")
         private static final java.util.List<String> JOSA_SUFFIXES = java.util.List.of(
+                "에서는", "에서도", "으로는", "으로도", "으로서", "까지도", "부터는",
                 "에서", "에게", "으로", "로서", "라고", "이라고",
+                "까지", "부터", "이나", "하고", "이랑", "처럼", "마다", "보다", "별로",
                 "은", "는", "이", "가", "을", "를",
-                "과", "와", "도", "만", "부터", "까지",
+                "과", "와", "도", "만",
                 "의", "에", "께서");
 
         /**
@@ -117,8 +139,8 @@ public class EvidenceAwareGuard {
                 return java.util.Collections.emptyList();
             }
 
-            // 1) 기본 전처리: 공백 정규화, 문장부호 제거
-            String cleaned = query.replaceAll("[?!.,;:]", " ")
+            // 1) 기본 전처리: 공백 정규화, 구두점/괄호/기호 제거 ("[Spring]", "@Transactional" 등 분리)
+            String cleaned = query.replaceAll("[?!.,;:\\[\\]()\\{\\}<>\"'`~|/\\\\·•—–@#\\*]+", " ")
                     .replaceAll("\\s+", " ")
                     .trim();
             if (cleaned.isEmpty()) {
@@ -169,10 +191,20 @@ public class EvidenceAwareGuard {
     public static class Result {
         public final String answer;
         public final boolean escalated;
+        private final boolean weakDraftDeferred;
 
         public Result(String answer, boolean escalated) {
+            this(answer, escalated, false);
+        }
+
+        private Result(String answer, boolean escalated, boolean weakDraftDeferred) {
             this.answer = answer;
             this.escalated = escalated;
+            this.weakDraftDeferred = weakDraftDeferred;
+        }
+
+        public boolean weakDraftDeferred() {
+            return weakDraftDeferred;
         }
 
         // 👇 [변경] ChatService에서 호출할 접근자 메서드 추가
@@ -225,6 +257,16 @@ public class EvidenceAwareGuard {
             java.util.function.Function<RouteSignal, ChatModel> escalateFn,
             RouteSignal signal,
             int minEntitiesCovered) {
+        return ensureCoverage(draft, topDocs, escalateFn, signal, minEntitiesCovered, false);
+    }
+
+    public Result ensureCoverage(
+            String draft,
+            List<EvidenceDoc> topDocs,
+            java.util.function.Function<RouteSignal, ChatModel> escalateFn,
+            RouteSignal signal,
+            int minEntitiesCovered,
+            boolean deferWeakDraftDegradation) {
 
         List<EvidenceDoc> safeEvidence = (topDocs == null) ? Collections.emptyList() : topDocs;
 
@@ -253,7 +295,13 @@ public class EvidenceAwareGuard {
             log.debug("[guard] fail-soft stage={}", "definitionalProbe.context");
         }
         boolean isDefinitional = definitionalProbe.matches("(?i).*(뭐야|뭐냐|누구야|누구냐|무엇|what\\s+is|who\\s+is).*");
-        int threshold = isDefinitional
+        boolean substantiveGroundedDraft = !infoNone
+                && !looksStructurallyEmpty(draft)
+                && !looksNoEvidenceTemplate(draft)
+                && draft.strip().length() >= 50
+                && hasEvidence
+                && coverage >= 1;
+        int threshold = (isDefinitional || substantiveGroundedDraft)
                 ? Math.max(1, minEntitiesCovered / 2)
                 : minEntitiesCovered;
 
@@ -431,6 +479,10 @@ public class EvidenceAwareGuard {
                 && !forceEscalateOverDegrade
                 && degradeWeakDraftInsteadOfEscalate
                 && evidenceQuality >= Math.max(0.0, Math.min(1.0, degradeWeakDraftMinEvidenceQuality))) {
+            if (deferWeakDraftDegradation) {
+                TraceStore.put("guard.coverage.recoveryReason", "weak_draft_high_evidence");
+                return new Result(draft, false, true);
+            }
             try {
                 TraceStore.put("guard.escalation.suppressed", true);
                 TraceStore.put("guard.escalation.suppressed.reason", "weakDraft_highEvidence");
@@ -1250,7 +1302,7 @@ public class EvidenceAwareGuard {
         return new DegradedEvidenceIntent(official, changelog);
     }
 
-    private static java.util.List<EvidenceDoc> prioritizeDegradedEvidenceDocs(
+    private java.util.List<EvidenceDoc> prioritizeDegradedEvidenceDocs(
             java.util.List<EvidenceDoc> docs,
             DegradedEvidenceIntent intent) {
         if (docs == null || docs.size() < 2 || intent == null || !intent.officialOrChangelog()) {
@@ -1262,7 +1314,7 @@ public class EvidenceAwareGuard {
         return docs;
     }
 
-    private static int countPriorityEvidence(java.util.List<EvidenceDoc> docs, DegradedEvidenceIntent intent) {
+    private int countPriorityEvidence(java.util.List<EvidenceDoc> docs, DegradedEvidenceIntent intent) {
         if (docs == null || docs.isEmpty() || intent == null || !intent.officialOrChangelog()) {
             return 0;
         }
@@ -1275,12 +1327,15 @@ public class EvidenceAwareGuard {
         return count;
     }
 
-    private static int degradedEvidenceIntentScore(EvidenceDoc doc, DegradedEvidenceIntent intent) {
+    private int degradedEvidenceIntentScore(EvidenceDoc doc, DegradedEvidenceIntent intent) {
         if (doc == null || intent == null || !intent.officialOrChangelog()) {
             return 0;
         }
+        if (!hasOfficialDegradedSource(doc)) {
+            return 0;
+        }
         String text = searchableEvidenceText(
-                safeString(doc.id()) + " "
+                safeString(degradedSourceLocator(doc)) + " "
                         + safeString(doc.title()) + " "
                         + safeString(doc.snippet()));
         int score = 0;
@@ -1296,25 +1351,47 @@ public class EvidenceAwareGuard {
             }
         }
         if (intent.official()) {
-            if (degradedContainsAny(text,
-                    "official", "official docs", "official documentation", "documentation",
-                    "api reference", "developer", "developers", "docs.", "/docs",
-                    "platform.openai.com/docs", "developers.openai.com",
-                    "openai.com/changelog", "learn.microsoft.com", "developer.apple.com",
-                    "cloud.google.com", "docs.aws.amazon.com", "docs.github.com")) {
-                score += 6;
-            }
-            if (degradedContainsAny(text, "github.com/") && degradedContainsAny(text, "/releases", "release")) {
-                score += 4;
-            }
-        }
-        boolean communityOrPersonal = degradedContainsAny(text,
-                "reddit", "stackoverflow", "medium.com", "velog", "tistory",
-                "wikipedia", "community", "forum", "personal.", "개인 블로그");
-        if (communityOrPersonal) {
-            score = Math.min(score - 5, 0);
+            score += 6;
         }
         return score;
+    }
+
+    private static String degradedSourceLocator(EvidenceDoc doc) {
+        return doc.url() == null || doc.url().isBlank() ? doc.id() : doc.url();
+    }
+
+    private boolean hasOfficialDegradedSource(EvidenceDoc doc) {
+        String locator = degradedSourceLocator(doc);
+        if (locator == null || locator.isBlank()) {
+            return false;
+        }
+        try {
+            java.net.URI uri = java.net.URI.create(locator.strip());
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (!("https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme))
+                    || host == null || host.isBlank() || uri.getRawUserInfo() != null) {
+                return false;
+            }
+            // Source provenance comes from the actual host, never from a title or snippet.
+            // Keep community/personal origins excluded even under an official vendor suffix.
+            String origin = host.toLowerCase(Locale.ROOT);
+            for (String platform : List.of("reddit.com", "stackoverflow.com", "medium.com", "velog.io",
+                    "tistory.com", "wikipedia.org")) {
+                if (com.example.lms.service.rag.auth.DomainWhitelist.matchesAllowlistHost(origin, platform)) {
+                    return false;
+                }
+            }
+            for (String label : origin.split("\\.")) {
+                if (List.of("community", "forum", "forums", "personal").contains(label)) {
+                    return false;
+                }
+            }
+            return domainProfileLoader.isAllowedByProfile(uri.toASCIIString(), "official");
+        } catch (IllegalArgumentException ex) {
+            log.debug("[guard] invalid degraded evidence locator type={}", errorType(ex));
+            return false;
+        }
     }
 
     private static String searchableEvidenceText(String raw) {
@@ -1647,12 +1724,12 @@ public class EvidenceAwareGuard {
             return false;
         }
 
-        // 3) [SUBCULTURE 도메인 감지] 게임/서브컬처 응답은 Balanced 모드에서 완화
+        // 3) BALANCED에서 게임 답변의 짧은 문체를 허용한다.
         String lower = draft.toLowerCase(java.util.Locale.ROOT);
-        boolean isSubculture = lower.matches(
-                ".*(원신|genshin|마비카|푸리나|게임|애니|만화|캐릭터|hoyo|fandom|나무위키).*");
-        if (isSubculture && "BALANCED".equalsIgnoreCase(ctx.profile())) {
-            // 서브컬처 + Balanced 모드 → 내용이 극단적으로 짧지만 않으면 허용
+        boolean isGameDraft = lower.matches(".*(원신|genshin|마비카|푸리나|게임|hoyo).*")
+                || (lower.matches(".*(캐릭터|fandom|나무위키).*")
+                        && new QueryDomainClassifier().classify(ctx.getUserQuery()) == QueryDomain.GAME);
+        if (isGameDraft && "BALANCED".equalsIgnoreCase(ctx.profile())) {
             return draft.trim().length() < 20;
         }
 
@@ -1676,35 +1753,42 @@ public class EvidenceAwareGuard {
                 continue;
             }
 
-            // [Fix] Use snippet as fallback when title is generic/too short.
-            // Guard coverage should not collapse to 0 just because the title is
-            // "web"/"rag".
-            String basis = d.title();
-            if (basis == null
-                    || basis.isBlank()
-                    || basis.equalsIgnoreCase("web")
-                    || basis.equalsIgnoreCase("rag")
-                    || basis.length() < 6) {
-                basis = d.snippet();
-            }
-            if (basis == null || basis.isBlank()) {
-                continue;
-            }
-
-            // 제목/스니펫을 정규화하여 순수 키워드 추출
-            java.util.List<String> titleKeywords = KoreanQueryNormalizer.normalize(basis);
+            String title = d.title();
+            boolean genericTitle = title == null
+                    || title.isBlank()
+                    || title.equalsIgnoreCase("web")
+                    || title.equalsIgnoreCase("rag")
+                    || title.length() < 6;
 
             boolean matched = false;
-            for (String keyword : titleKeywords) {
-                if (keyword.length() < 2) {
-                    continue;
+            if (!genericTitle) {
+                java.util.List<String> titleKeywords = KoreanQueryNormalizer.normalize(title);
+                for (String keyword : titleKeywords) {
+                    if (keyword.length() < 2) {
+                        continue;
+                    }
+                    if (draftLower.contains(keyword.toLowerCase())) {
+                        matched = true;
+                        break;
+                    }
                 }
+            }
 
-                // 부분 일치 허용 (substring match)
-                // "푸리나는", "푸리나가", "푸리나" 모두 "푸리나" 키워드와 매칭됨
-                if (draftLower.contains(keyword.toLowerCase())) {
-                    matched = true;
-                    break;
+            if (!matched && d.snippet() != null && !d.snippet().isBlank()) {
+                java.util.List<String> snippetKeywords = KoreanQueryNormalizer.normalize(d.snippet());
+                int requiredHits = genericTitle || snippetKeywords.size() <= 2 ? 1 : 2;
+                int hits = 0;
+                for (String keyword : snippetKeywords) {
+                    if (keyword.length() < 2) {
+                        continue;
+                    }
+                    if (draftLower.contains(keyword.toLowerCase())) {
+                        hits++;
+                        if (hits >= requiredHits) {
+                            matched = true;
+                            break;
+                        }
+                    }
                 }
             }
 
@@ -2078,6 +2162,33 @@ public class EvidenceAwareGuard {
             int actual = safeEvidence.size();
             TraceStore.put("guard.minCitations.required", minCitations);
             TraceStore.put("guard.minCitations.actual", actual);
+            TraceStore.put("guard.citationApproval", false);
+            TraceStore.put("guard.partialProseRelease", false);
+
+            // [WP3 dynamic guardrail] 저위험 질의에서 부분 근거(1건 이상)가 있고 초안이
+            // 회피/구조적 빈약 템플릿이 아니면 evidence-list degrade 대신 원문을
+            // unverified_citation 경고와 함께 방출한다. 고위험 질의는 기존 detour 유지.
+            boolean highRiskQuery = ctx != null && ctx.isHighRiskQuery();
+            if (!highRiskQuery && actual >= 1 && !noEvidenceTemplate && !structurallyEmpty) {
+                TraceStore.put("guard.unverifiedCitation", true);
+                TraceStore.put("guard.final.action", "ALLOW_PARTIAL_CITATIONS");
+                TraceStore.put("guard.final.action.reason", "unverified_citation");
+                TraceStore.put("guard.degradedToEvidence", false);
+                TraceStore.put("guard.partialProseRelease", true);
+                return new GuardDecision(
+                        draft,
+                        false,
+                        false,
+                        false,
+                        false,
+                        coverage,
+                        strength,
+                        DraftQuality.OK,
+                        GuardAction.ALLOW_NO_MEMORY,
+                        safeEvidence,
+                        false);
+            }
+
             TraceStore.put("guard.detour", "insufficient_citations");
 
             // [PATCH src111_merge15/merge15] For entity/definitional queries under

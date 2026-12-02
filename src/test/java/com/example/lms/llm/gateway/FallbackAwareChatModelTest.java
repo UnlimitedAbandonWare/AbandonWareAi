@@ -52,7 +52,7 @@ class FallbackAwareChatModelTest {
         ChatModel primary = new ChatModel() {
             @Override
             public ChatResponse chat(List<ChatMessage> messages) {
-                throw new RuntimeException("model not found");
+                throw new LlmGatewayException("Local admission blocked", LlmFailureClass.GPU_DEVICE_LOST, "local_endpoint_open");
             }
         };
         ChatModel fallback = new ChatModel() {
@@ -74,7 +74,7 @@ class FallbackAwareChatModelTest {
         ChatResponse response = model.chat(List.<ChatMessage>of(UserMessage.from("probe")));
 
         assertEquals("fallback ok", response.aiMessage().text());
-        assertEquals("MODEL_MISSING", TraceStore.get("llm.gateway.fallbackAware.primaryFailure"));
+        assertEquals("GPU_DEVICE_LOST", TraceStore.get("llm.gateway.fallbackAware.primaryFailure"));
         assertEquals(true, TraceStore.get("llm.gateway.fallbackAware.sameRequestRetry"));
         assertNull(TraceStore.get("llm.gateway.fallbackAware.routeResolutionFailureReason"));
         assertNull(TraceStore.get("llm.gateway.fallbackAware.routeResolutionFailureCount"));
@@ -125,14 +125,14 @@ class FallbackAwareChatModelTest {
     void budgetExpiryDuringFallbackConstructionSkipsProviderInvocation() {
         TimeBudget requestBudget = mock(TimeBudget.class);
         // Initial dispatch and fallback admission both have time; construction consumes it.
-        when(requestBudget.remainingMillis()).thenReturn(60L, 60L, 0L);
+        when(requestBudget.remainingMillis()).thenReturn(60L, 60L, 60L, 0L);
         TimeBudgetContext.set(requestBudget);
         AtomicInteger fallbackBuilds = new AtomicInteger();
         AtomicInteger fallbackCalls = new AtomicInteger();
         ChatModel primary = new ChatModel() {
             @Override
             public ChatResponse chat(List<ChatMessage> messages) {
-                throw new RuntimeException("model not found");
+                throw new LlmGatewayException("Local admission blocked", LlmFailureClass.GPU_DEVICE_LOST, "local_endpoint_open");
             }
         };
         FallbackAwareChatModel model = new FallbackAwareChatModel(
@@ -170,7 +170,7 @@ class FallbackAwareChatModelTest {
         ChatModel primary = new ChatModel() {
             @Override
             public ChatResponse chat(List<ChatMessage> messages) {
-                throw new RuntimeException("model not found");
+                throw new LlmGatewayException("Local admission blocked", LlmFailureClass.GPU_DEVICE_LOST, "local_endpoint_open");
             }
         };
         FallbackAwareChatModel model = new FallbackAwareChatModel(
@@ -225,7 +225,7 @@ class FallbackAwareChatModelTest {
             @Override
             public ChatResponse chat(List<ChatMessage> messages) {
                 primaryCalls.incrementAndGet();
-                throw new RuntimeException("model not found: raw-upstream-body-private");
+                throw new LlmGatewayException("Local admission blocked: raw-upstream-body-private", LlmFailureClass.GPU_DEVICE_LOST, "local_endpoint_open");
             }
         };
         ChatModel fallback = new ChatModel() {
@@ -298,9 +298,9 @@ class FallbackAwareChatModelTest {
         assertEquals(List.of(1, 2), attempts.stream().map(row -> row.get("sequence")).toList());
         assertEquals(List.of("primary", "fallback"), attempts.stream().map(row -> row.get("role")).toList());
         assertEquals(List.of("failed", "success"), attempts.stream().map(row -> row.get("outcome")).toList());
-        assertEquals(List.of("model_missing", "none"),
+        assertEquals(List.of("gpu_device_lost", "none"),
                 attempts.stream().map(row -> row.get("failureClass")).toList());
-        assertEquals(List.of("model_unavailable", "success"),
+        assertEquals(List.of("error", "success"),
                 attempts.stream().map(row -> row.get("terminalClass")).toList());
         assertEquals(List.of("127.0.0.1:11435", "127.0.0.1:11434"),
                 attempts.stream().map(row -> row.get("endpointLabel")).toList());
@@ -340,7 +340,7 @@ class FallbackAwareChatModelTest {
         ChatModel primary = new ChatModel() {
             @Override
             public ChatResponse chat(List<ChatMessage> messages) {
-                throw new RuntimeException("model not found");
+                throw new LlmGatewayException("Local admission blocked", LlmFailureClass.GPU_DEVICE_LOST, "local_endpoint_open");
             }
         };
         ChatModel fallback = new ChatModel() {
@@ -431,7 +431,7 @@ class FallbackAwareChatModelTest {
         ChatModel primary = new ChatModel() {
             @Override
             public ChatResponse chat(List<ChatMessage> messages) {
-                throw new RuntimeException("model not found");
+                throw new LlmGatewayException("Local admission blocked", LlmFailureClass.GPU_DEVICE_LOST, "local_endpoint_open");
             }
         };
         ChatModel fallback = new ChatModel() {
@@ -535,7 +535,7 @@ class FallbackAwareChatModelTest {
         ChatModel primary = new ChatModel() {
             @Override
             public ChatResponse chat(List<ChatMessage> messages) {
-                throw new RuntimeException("model not found");
+                throw new LlmGatewayException("Local admission blocked", LlmFailureClass.GPU_DEVICE_LOST, "local_endpoint_open");
             }
         };
         ModelRuntimeHealthTracker.RequestAttemptRoute primaryRoute = tracker.redactedRequestAttemptRoute(
@@ -700,6 +700,82 @@ class FallbackAwareChatModelTest {
             allowPrimaryReturn.countDown();
             executor.shutdownNow();
         }
+    }
+
+    @Test
+    void modelMissingSameRequestFallsBackAndTracesReason() {
+        AtomicInteger fallbackCalls = new AtomicInteger();
+        ChatModel primary = new ChatModel() {
+            @Override
+            public ChatResponse chat(List<ChatMessage> messages) {
+                throw new dev.langchain4j.exception.HttpException(404,
+                        "{\"error\":{\"code\":\"model_not_found\","
+                                + "\"message\":\"The model 'qwen3.5:9b' does not exist\"}}");
+            }
+        };
+        ChatModel fallback = new ChatModel() {
+            @Override
+            public ChatResponse chat(List<ChatMessage> messages) {
+                fallbackCalls.incrementAndGet();
+                return ChatResponse.builder().aiMessage(AiMessage.from("fallback ok")).build();
+            }
+        };
+        FallbackAwareChatModel model = new FallbackAwareChatModel(
+                primary,
+                () -> fallback,
+                new LlmGatewayFailureClassifier(),
+                null,
+                "local",
+                "api3");
+
+        ChatResponse response = model.chat(List.<ChatMessage>of(UserMessage.from("probe")));
+
+        assertEquals("fallback ok", response.aiMessage().text());
+        assertEquals(1, fallbackCalls.get());
+        assertEquals("MODEL_MISSING", TraceStore.get("llm.gateway.fallbackAware.primaryFailure"));
+        assertEquals(true, TraceStore.get("llm.gateway.fallbackAware.sameRequestRetry"));
+        assertEquals(true, TraceStore.get("llm.gateway.fallback.started"));
+        assertEquals("model_missing", TraceStore.get("llm.gateway.fallbackReason"));
+    }
+
+    @Test
+    void apiFirstDeprecatedModelFailsOverToResolvedRoute() {
+        AtomicInteger fallbackCalls = new AtomicInteger();
+        ChatModel primary = new ChatModel() {
+            @Override
+            public ChatResponse chat(List<ChatMessage> messages) {
+                throw new dev.langchain4j.exception.HttpException(400,
+                        "{\"error\":{\"code\":\"model_deprecated\","
+                                + "\"message\":\"The model 'gpt-5.6-sol' has been deprecated\"}}");
+            }
+        };
+        ChatModel stable = new ChatModel() {
+            @Override
+            public ChatResponse chat(List<ChatMessage> messages) {
+                fallbackCalls.incrementAndGet();
+                return ChatResponse.builder().aiMessage(AiMessage.from("stable ok")).build();
+            }
+        };
+        FallbackAwareChatModel model = new FallbackAwareChatModel(
+                primary,
+                (failureClass, usedRoutes) -> new FallbackAwareChatModel.ResolvedFallback(
+                        stable, "stable-route", null),
+                new LlmGatewayFailureClassifier(),
+                null,
+                "deprecated-route",
+                null,
+                null,
+                null,
+                2).withApiFirstPolicy();
+
+        ChatResponse response = model.chat(List.<ChatMessage>of(UserMessage.from("probe")));
+
+        assertEquals("stable ok", response.aiMessage().text());
+        assertEquals(1, fallbackCalls.get());
+        assertEquals("MODEL_MISSING", TraceStore.get("llm.gateway.fallbackAware.primaryFailure"));
+        assertEquals(true, TraceStore.get("llm.gateway.fallback.started"));
+        assertEquals(1, TraceStore.get("llm.gateway.fallback.count"));
+        assertEquals("model_missing", TraceStore.get("llm.gateway.fallbackReason"));
     }
 
     private static String activeTimeline(

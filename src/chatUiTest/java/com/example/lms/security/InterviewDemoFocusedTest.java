@@ -74,7 +74,7 @@ class InterviewDemoFocusedTest {
                 var accepted=controller.displayCard(null,first.assistId(),new ConversateController.DisplayCard(first.epoch(),"hint","환불은 미개봉 제품에만 적용됩니다.")).getBody();
                 assertEquals("환불은 미개봉 제품에만 적용됩니다.",accepted.card().text());
                 assertEquals(0,accepted.metrics().generationAttempts());assertEquals(0,accepted.metrics().outputAcks());
-                assertThrows(ResponseStatusException.class,()->controller.displayCard(null,first.assistId(),new ConversateController.DisplayCard(first.epoch(),"answer","가".repeat(121))));
+                assertThrows(ResponseStatusException.class,()->controller.displayCard(null,first.assistId(),new ConversateController.DisplayCard(first.epoch(),"answer","가".repeat(281))));
                 assertThrows(ResponseStatusException.class,()->controller.displayCard(null,first.assistId(),new ConversateController.DisplayCard(first.epoch()+1,"hint","오래된 작업")));
                 var ack=controller.acknowledge(null,first.assistId(),new ConversateController.Receipt(accepted.epoch(),accepted.version())).getBody();
                 assertEquals(1,ack.metrics().outputAcks());assertEquals(accepted.version(),ack.metrics().lastOutputAckVersion());

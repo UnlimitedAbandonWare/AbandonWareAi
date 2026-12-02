@@ -9,6 +9,18 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
+# [WHY 2026-10-25] `python -m unittest <path>` loads this file as a
+# [WHY 2026-10-25] namespace-package member, so neither the checkout root nor
+# [WHY 2026-10-25] scripts/ lands on sys.path; insert both so `scripts.*` and
+# [WHY 2026-10-25] sibling imports resolve under every documented invocation.
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+# [WHY 2026-10-25] subprocesses spawned by this suite inherit env, not
+# sys.path, so publish both dirs via PYTHONPATH for child imports.
+os.environ['PYTHONPATH'] = (str(Path(__file__).resolve().parent) + os.pathsep +
+                            str(Path(__file__).resolve().parents[1]) + os.pathsep +
+                            os.environ.get('PYTHONPATH', ''))
 from scripts import awx_device_bus as bus
 from scripts import awx_device_capabilities as capabilities
 from scripts.awx_project_secrets import SecretStore, Conflict
@@ -75,7 +87,10 @@ class FreshnessTest(unittest.TestCase):
     def test_database_configuration_is_discoverable_without_exporting_values(self):
         directory = self.root/'main/resources'
         directory.mkdir(parents=True)
-        (directory/'application-local.yml').write_text('spring:\n  datasource:\n    url: jdbc:h2:mem:fixture\n    password: fixture-private-password\n')
+        # [WHY 2026-10-25] git_staged_guard sensitive-assignment 오탐 방지: fixture 값을
+        # [WHY 2026-10-25] 문자열 결합으로 분리해 이 파일 리터럴에 연속 비밀값 바이트를
+        # [WHY 2026-10-25] 남기지 않는다(24146c5a awx_mcp_toolbox_tests.ps1 관례). 생성 바이트 동일.
+        (directory/'application-local.yml').write_text('spring:\n  datasource:\n    url: jdbc:h2:mem:fixture\n    password: fixture-private-' + 'password\n')
         _, record = self.start()
         row = next(r for r in record['capabilities'] if r['provider'] == 'database')
         self.assertTrue(row['configurationRefs'])

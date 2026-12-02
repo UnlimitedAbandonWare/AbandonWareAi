@@ -1,0 +1,23 @@
+# Recommended user-home Grok overlay for manual merge only.
+# Project-scoped .grok/config.toml intentionally carries only [mcp_servers].
+
+[features]
+support_permission = false
+telemetry = false
+feedback = false
+lsp_tools = false
+codebase_indexing = true
+
+[memory]
+enabled = false
+
+[models]
+default = "grok-4.6"
+web_search = "grok-4.6"
+
+[ui]
+max_thoughts_width = 120
+fork_secondary_model = "grok-4.6"
+yolo = false
+compact_mode = false
+permission_mode = "always-approve"

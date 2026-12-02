@@ -75,6 +75,10 @@ public class DebugEventStore {
     private final NdjsonLineWriter ndjsonLineWriter;
     private final ThreadFactory ndjsonThreadFactory;
     private final AtomicLong ndjsonDropped = new AtomicLong();
+    private final AtomicLong ndjsonAccepted = new AtomicLong();
+    private final AtomicLong ndjsonWriteSuccess = new AtomicLong();
+    private final AtomicLong ndjsonWriteFailure = new AtomicLong();
+    private final AtomicLong ndjsonAbandoned = new AtomicLong();
     private long aggregateTouchOrder;
     private volatile ThreadPoolExecutor ndjsonExecutor;
     private volatile boolean ndjsonWriterClosed;
@@ -198,8 +202,8 @@ public class DebugEventStore {
                 fp,
                 safeStr(finalMessage),
                 SafeRedactor.hashValue(correlationSid()),
-                SafeRedactor.hashValue(correlationTraceId()),
-                SafeRedactor.hashValue(correlationRequestId()),
+                SafeRedactor.hashValueOrPreserve(correlationTraceId()),
+                SafeRedactor.hashValueOrPreserve(correlationRequestId()),
                 Thread.currentThread().getName(),
                 safeStr(where),
                 sanitized,
@@ -232,6 +236,31 @@ public class DebugEventStore {
             out.add(ev);
         }
         return out;
+    }
+
+    public record EventPage(List<DebugEvent> items, String nextId, boolean hasMore, String cursorStatus) {}
+
+    /** Exact correlation filters run before the page limit, in ring insertion order. */
+    public EventPage page(String requestIdHash, String traceIdHash, String afterId, int limit) {
+        List<DebugEvent> snapshot = new ArrayList<>(ring);
+        int start = 0;
+        if (afterId != null) {
+            while (start < snapshot.size() && !afterId.equals(snapshot.get(start).id())) start++;
+            if (start == snapshot.size()) return new EventPage(List.of(), null, false, "evicted");
+            start++;
+        }
+        int bounded = Math.max(1, Math.min(limit, 500));
+        List<DebugEvent> items = new ArrayList<>(bounded);
+        boolean hasMore = false;
+        for (int i = start; i < snapshot.size(); i++) {
+            DebugEvent event = snapshot.get(i);
+            if (requestIdHash != null && !requestIdHash.equals(event.requestId())) continue;
+            if (traceIdHash != null && !traceIdHash.equals(event.traceId())) continue;
+            if (items.size() == bounded) { hasMore = true; break; }
+            items.add(event);
+        }
+        String nextId = hasMore ? items.get(items.size() - 1).id() : null;
+        return new EventPage(List.copyOf(items), nextId, hasMore, afterId == null ? "initial" : "ok");
     }
 
     /** List recent events for one probe type, newest first. */
@@ -524,6 +553,7 @@ public class DebugEventStore {
 
         try {
             executor.execute(() -> writeNdjson(directory, fileName, jsonLine));
+            ndjsonAccepted.incrementAndGet();
         } catch (RejectedExecutionException rejected) {
             recordNdjsonDrop(executor.isShutdown() ? "writer_closed" : "queue_saturated");
         }
@@ -532,11 +562,14 @@ public class DebugEventStore {
     private void writeNdjson(String directory, String fileName, String jsonLine) {
         try {
             ndjsonLineWriter.write(directory, fileName, jsonLine);
+            ndjsonWriteSuccess.incrementAndGet();
         } catch (InterruptedException interrupted) {
+            ndjsonWriteFailure.incrementAndGet();
             Thread.currentThread().interrupt();
             LOG.debug("Failed to mirror DebugEvent NDJSON. errorHash={} errorLength={}",
                     SafeRedactor.hashValue(messageOf(interrupted)), messageLength(interrupted));
         } catch (Exception e) {
+            ndjsonWriteFailure.incrementAndGet();
             LOG.debug("Failed to mirror DebugEvent NDJSON. errorHash={} errorLength={}",
                     SafeRedactor.hashValue(messageOf(e)), messageLength(e));
         }
@@ -589,11 +622,11 @@ public class DebugEventStore {
         current.shutdown();
         try {
             if (!current.awaitTermination(NDJSON_SHUTDOWN_WAIT_SECONDS, TimeUnit.SECONDS)) {
-                current.shutdownNow();
+                ndjsonAbandoned.addAndGet(current.shutdownNow().size());
                 current.awaitTermination(NDJSON_SHUTDOWN_WAIT_SECONDS, TimeUnit.SECONDS);
             }
         } catch (InterruptedException interrupted) {
-            current.shutdownNow();
+            ndjsonAbandoned.addAndGet(current.shutdownNow().size());
             Thread.currentThread().interrupt();
         }
     }
@@ -601,6 +634,19 @@ public class DebugEventStore {
     int ndjsonQueueSize() {
         ThreadPoolExecutor current = ndjsonExecutor;
         return current == null ? 0 : current.getQueue().size();
+    }
+
+    /** Count-only process-lifetime facts; independent counters form a non-atomic snapshot. */
+    public Map<String, Object> ndjsonMirrorStats() {
+        return Map.of(
+                "counterScope", "process_lifetime",
+                "enabled", ndjsonEnabled,
+                "acceptedCount", ndjsonAccepted.get(),
+                "writeSuccessCount", ndjsonWriteSuccess.get(),
+                "writeFailureCount", ndjsonWriteFailure.get(),
+                "abandonedCount", ndjsonAbandoned.get(),
+                "droppedCount", ndjsonDropped.get(),
+                "queueDepth", ndjsonQueueSize());
     }
 
     long ndjsonDroppedCount() {

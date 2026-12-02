@@ -36,3 +36,34 @@ __pycache__/
 !/var/meta-display-db/
 /var/meta-display-db/*
 !/var/meta-display-db/export/
+
+# --- batch10-08: massive archive/cache dirs (prevent 233s rg freeze) ---
+/run/
+**/run/
+/gradle-user-home/
+**/gradle-user-home/
+*.jar
+*.tar.gz
+*.zip
+
+# --- batch10-08 retry2: ACL-denied dirs (os error 5 spam on every rg call) ---
+/AbandonWaredemo-1demo-1srcvar*/
+**/_tmp_offline/
+**/confirm-live-*/
+
+# --- solopt-20261125: agent scratch/fixture ACL-denied & temp dirs (3,640 os error 5 hits) ---
+/data/agent-handoff/**/scratch/
+**/scratch/case-*/
+**/scratch/temp/
+/data/agent-handoff/codex-autonomy/setup10-*/
+/data/agent-handoff/codex-autonomy/s10-*/
+**/tmp/b03-*/
+**/regression-artifacts/
+**/readset-*-fixtures/
+**/fixture/current-*/
+**/fixtures/current-*/
+**/pytest-red-*/
+**/gsw-test-*/
+**/_offline-*/
+**/.pytest_cache/
+

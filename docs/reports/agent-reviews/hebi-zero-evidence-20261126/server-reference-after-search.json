@@ -1,0 +1,205 @@
+{
+  "requestIdHash": "hash:9701ca53916c",
+  "runtimeBuild": "37de9511-dirty-20261126-122344",
+  "sessionHash": "hash:592fbed6f4ef",
+  "sessionTerminal": {
+    "releaseStatus": "UNVERIFIED",
+    "releaseReasonCode": "verification_unknown_release",
+    "terminalReason": "unknown",
+    "terminalStage": "correction",
+    "verifierMetaStatus": "CONSISTENT",
+    "classifierStatus": "CORRECTED",
+    "claimSourceCoverage": null,
+    "repairSourceCount": 3,
+    "repairEligible": false,
+    "repairHydratedSourceCount": 0,
+    "repairAttempted": false,
+    "repairPriorFallback": false,
+    "repairGuardBlocked": false,
+    "repairAccepted": false,
+    "judgeUnavailable": true
+  },
+  "matchedEventCount": 19,
+  "rows": [
+    {
+      "where": null,
+      "probe": "WEB_SEARCH",
+      "values": {
+        "durationMs": 198,
+        "status": 200
+      }
+    },
+    {
+      "where": "ChatWorkflow.promptContextComposer",
+      "probe": "PROMPT",
+      "values": {
+        "reason": "below_threshold",
+        "inputWebCount": 8,
+        "outputWebCount": 8,
+        "inputRagCount": 0,
+        "outputRagCount": 0
+      }
+    },
+    {
+      "where": null,
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "attachment_parsing",
+        "stageExecution": "not_requested",
+        "durationMs": 0
+      }
+    },
+    {
+      "where": "RagEvidenceAttributionService.promoteForPrompt",
+      "probe": "ORCHESTRATION",
+      "values": {
+        "promotedCount": 3,
+        "candidateCount": 8,
+        "citableLocatorCount": 3,
+        "citationGateMinPassed": true,
+        "disabledReason": "promoted"
+      }
+    },
+    {
+      "where": "ChatWorkflow.promptBuild",
+      "probe": "PROMPT",
+      "values": {
+        "citableEvidenceCount": 3
+      }
+    },
+    {
+      "where": null,
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "preparation",
+        "stageExecution": "executed",
+        "durationMs": 171
+      }
+    },
+    {
+      "where": null,
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "generation",
+        "stageExecution": "executed",
+        "durationMs": 11103
+      }
+    },
+    {
+      "where": null,
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "post_generation",
+        "stageExecution": "executed",
+        "durationMs": 14460
+      }
+    },
+    {
+      "where": "api.failure",
+      "probe": "HTTP",
+      "values": {
+        "provider": "openai",
+        "model": "gpt-5.6-luna",
+        "httpStatus": 400,
+        "failureClass": "request_error"
+      }
+    },
+    {
+      "where": "api.failure",
+      "probe": "HTTP",
+      "values": {
+        "provider": "openai",
+        "model": "gpt-5.6-luna",
+        "failureClass": "provider_error"
+      }
+    },
+    {
+      "where": null,
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "verification",
+        "stageExecution": "executed",
+        "durationMs": 8012
+      }
+    },
+    {
+      "where": null,
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "finalization",
+        "stageExecution": "executed",
+        "durationMs": 5
+      }
+    },
+    {
+      "where": "rag-control-compose",
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "REQUEST",
+        "reasonCode": "rag_requested",
+        "status": "OBSERVED",
+        "failureClass": "NONE"
+      }
+    },
+    {
+      "where": "rag-control-compose",
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "ORCHESTRATION",
+        "reasonCode": "workflow_final_boundary_reached",
+        "status": "OBSERVED",
+        "failureClass": "NONE"
+      }
+    },
+    {
+      "where": "rag-control-compose",
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "RETRIEVAL",
+        "reasonCode": "retrieval_evidence_observed",
+        "status": "OBSERVED",
+        "failureClass": "NONE"
+      }
+    },
+    {
+      "where": "rag-control-compose",
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "PROMPT_EVIDENCE",
+        "reasonCode": "citable_evidence_observed",
+        "status": "OBSERVED",
+        "failureClass": "NONE"
+      }
+    },
+    {
+      "where": "rag-control-compose",
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "LLM",
+        "reasonCode": "runtime_lineage_missing",
+        "status": "OBSERVED",
+        "failureClass": "OBSERVABILITY_GAP"
+      }
+    },
+    {
+      "where": "rag-control-compose",
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "VERIFICATION",
+        "reasonCode": "verification_outcome_missing",
+        "status": "OBSERVED",
+        "failureClass": "OBSERVABILITY_GAP"
+      }
+    },
+    {
+      "where": "rag-control-compose",
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "FINAL",
+        "reasonCode": "final_answer_observed",
+        "status": "OBSERVED",
+        "failureClass": "NONE"
+      }
+    }
+  ]
+}

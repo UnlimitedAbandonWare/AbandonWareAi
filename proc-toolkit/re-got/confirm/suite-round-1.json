@@ -1,0 +1,521 @@
+{
+  "status": "PASS",
+  "started_utc": "2026-11-09T07:47:18.313900+00:00",
+  "artifacts": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt",
+  "contract_sha256": "fbad3574d9627b04116d8c73cc9aac6a509bec017aaa1f5925858cb8dbcdb949",
+  "suites": [
+    {
+      "tests_run": 17,
+      "passed": 17,
+      "failed": 0,
+      "failure_events": 0,
+      "skipped": 0,
+      "expected_failures": 0,
+      "failures": [],
+      "skipped_details": [],
+      "all_passed": true,
+      "folder": "breadcrumb/tests",
+      "process": {
+        "exit": 0,
+        "timed_out": false,
+        "elapsed_ms": 1093
+      },
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt\\suite-00",
+      "status": "PASS"
+    },
+    {
+      "tests_run": 86,
+      "passed": 86,
+      "failed": 0,
+      "failure_events": 0,
+      "skipped": 0,
+      "expected_failures": 0,
+      "failures": [],
+      "skipped_details": [],
+      "all_passed": true,
+      "folder": "errnorm/tests",
+      "process": {
+        "exit": 0,
+        "timed_out": false,
+        "elapsed_ms": 1577
+      },
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt\\suite-01",
+      "status": "PASS"
+    },
+    {
+      "tests_run": 26,
+      "passed": 25,
+      "failed": 0,
+      "failure_events": 0,
+      "skipped": 1,
+      "expected_failures": 0,
+      "failures": [],
+      "skipped_details": [
+        {
+          "test": "test_generated_brief_passes_external_linter (test_enqueue.EnqueueTests.test_generated_brief_passes_external_linter)",
+          "reason": "external brief_lint.py absent; contract lint exercised instead"
+        }
+      ],
+      "all_passed": true,
+      "folder": "fallback/tests",
+      "process": {
+        "exit": 0,
+        "timed_out": false,
+        "elapsed_ms": 781
+      },
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt\\suite-02",
+      "status": "PASS"
+    },
+    {
+      "tests_run": 25,
+      "passed": 25,
+      "failed": 0,
+      "failure_events": 0,
+      "skipped": 0,
+      "expected_failures": 0,
+      "failures": [],
+      "skipped_details": [],
+      "all_passed": true,
+      "folder": "got/breakgate/tests",
+      "process": {
+        "exit": 0,
+        "timed_out": false,
+        "elapsed_ms": 2593
+      },
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt\\suite-03",
+      "status": "PASS"
+    },
+    {
+      "tests_run": 14,
+      "passed": 14,
+      "failed": 0,
+      "failure_events": 0,
+      "skipped": 0,
+      "expected_failures": 0,
+      "failures": [],
+      "skipped_details": [],
+      "all_passed": true,
+      "folder": "got/graph/tests",
+      "process": {
+        "exit": 0,
+        "timed_out": false,
+        "elapsed_ms": 938
+      },
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt\\suite-04",
+      "status": "PASS"
+    },
+    {
+      "tests_run": 23,
+      "passed": 23,
+      "failed": 0,
+      "failure_events": 0,
+      "skipped": 0,
+      "expected_failures": 0,
+      "failures": [],
+      "skipped_details": [],
+      "all_passed": true,
+      "folder": "loop/tests",
+      "process": {
+        "exit": 0,
+        "timed_out": false,
+        "elapsed_ms": 1686
+      },
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt\\suite-05",
+      "status": "PASS"
+    },
+    {
+      "tests_run": 17,
+      "passed": 17,
+      "failed": 0,
+      "failure_events": 0,
+      "skipped": 0,
+      "expected_failures": 0,
+      "failures": [],
+      "skipped_details": [],
+      "all_passed": true,
+      "folder": "probes/deadpid/tests",
+      "process": {
+        "exit": 0,
+        "timed_out": false,
+        "elapsed_ms": 2313
+      },
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt\\suite-06",
+      "status": "PASS"
+    },
+    {
+      "tests_run": 17,
+      "passed": 17,
+      "failed": 0,
+      "failure_events": 0,
+      "skipped": 0,
+      "expected_failures": 0,
+      "failures": [],
+      "skipped_details": [],
+      "all_passed": true,
+      "folder": "probes/load/tests",
+      "process": {
+        "exit": 0,
+        "timed_out": false,
+        "elapsed_ms": 3531
+      },
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt\\suite-07",
+      "status": "PASS"
+    },
+    {
+      "tests_run": 28,
+      "passed": 28,
+      "failed": 0,
+      "failure_events": 0,
+      "skipped": 0,
+      "expected_failures": 0,
+      "failures": [],
+      "skipped_details": [],
+      "all_passed": true,
+      "folder": "probes/logfail/tests",
+      "process": {
+        "exit": 0,
+        "timed_out": false,
+        "elapsed_ms": 2061
+      },
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt\\suite-08",
+      "status": "PASS"
+    },
+    {
+      "tests_run": 16,
+      "passed": 16,
+      "failed": 0,
+      "failure_events": 0,
+      "skipped": 0,
+      "expected_failures": 0,
+      "failures": [],
+      "skipped_details": [],
+      "all_passed": true,
+      "folder": "probes/portscan/tests",
+      "process": {
+        "exit": 0,
+        "timed_out": false,
+        "elapsed_ms": 2547
+      },
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt\\suite-09",
+      "status": "PASS"
+    },
+    {
+      "tests_run": 36,
+      "passed": 36,
+      "failed": 0,
+      "failure_events": 0,
+      "skipped": 0,
+      "expected_failures": 0,
+      "failures": [],
+      "skipped_details": [],
+      "all_passed": true,
+      "folder": "probes/reportstate/tests",
+      "process": {
+        "exit": 0,
+        "timed_out": false,
+        "elapsed_ms": 2140
+      },
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt\\suite-10",
+      "status": "PASS"
+    },
+    {
+      "tests_run": 24,
+      "passed": 24,
+      "failed": 0,
+      "failure_events": 0,
+      "skipped": 0,
+      "expected_failures": 0,
+      "failures": [],
+      "skipped_details": [],
+      "all_passed": true,
+      "folder": "probes/restartloop/tests",
+      "process": {
+        "exit": 0,
+        "timed_out": false,
+        "elapsed_ms": 4780
+      },
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt\\suite-11",
+      "status": "PASS"
+    },
+    {
+      "tests_run": 18,
+      "passed": 18,
+      "failed": 0,
+      "failure_events": 0,
+      "skipped": 0,
+      "expected_failures": 0,
+      "failures": [],
+      "skipped_details": [],
+      "all_passed": true,
+      "folder": "rag/tests",
+      "process": {
+        "exit": 0,
+        "timed_out": false,
+        "elapsed_ms": 1093
+      },
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt\\suite-12",
+      "status": "PASS"
+    },
+    {
+      "tests_run": 25,
+      "passed": 25,
+      "failed": 0,
+      "failure_events": 0,
+      "skipped": 0,
+      "expected_failures": 0,
+      "failures": [],
+      "skipped_details": [],
+      "all_passed": true,
+      "folder": "runners/codex/tests",
+      "process": {
+        "exit": 0,
+        "timed_out": false,
+        "elapsed_ms": 5468
+      },
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt\\suite-13",
+      "status": "PASS"
+    },
+    {
+      "tests_run": 21,
+      "passed": 21,
+      "failed": 0,
+      "failure_events": 0,
+      "skipped": 0,
+      "expected_failures": 0,
+      "failures": [],
+      "skipped_details": [],
+      "all_passed": true,
+      "folder": "runners/devin/tests",
+      "process": {
+        "exit": 0,
+        "timed_out": false,
+        "elapsed_ms": 2671
+      },
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt\\suite-14",
+      "status": "PASS"
+    },
+    {
+      "tests_run": 18,
+      "passed": 18,
+      "failed": 0,
+      "failure_events": 0,
+      "skipped": 0,
+      "expected_failures": 0,
+      "failures": [],
+      "skipped_details": [],
+      "all_passed": true,
+      "folder": "runners/prehook/tests",
+      "process": {
+        "exit": 0,
+        "timed_out": false,
+        "elapsed_ms": 1016
+      },
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt\\suite-15",
+      "status": "PASS"
+    },
+    {
+      "tests_run": 9,
+      "passed": 9,
+      "failed": 0,
+      "failure_events": 0,
+      "skipped": 0,
+      "expected_failures": 0,
+      "failures": [],
+      "skipped_details": [],
+      "all_passed": true,
+      "folder": "skills/tests",
+      "process": {
+        "exit": 0,
+        "timed_out": false,
+        "elapsed_ms": 125
+      },
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt\\suite-16",
+      "status": "PASS"
+    },
+    {
+      "tests_run": 14,
+      "passed": 14,
+      "failed": 0,
+      "failure_events": 0,
+      "skipped": 0,
+      "expected_failures": 0,
+      "failures": [],
+      "skipped_details": [],
+      "all_passed": true,
+      "folder": "tests/tests",
+      "process": {
+        "exit": 0,
+        "timed_out": false,
+        "elapsed_ms": 4047
+      },
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt\\suite-17",
+      "status": "PASS"
+    },
+    {
+      "tests_run": 25,
+      "passed": 25,
+      "failed": 0,
+      "failure_events": 0,
+      "skipped": 0,
+      "expected_failures": 0,
+      "failures": [],
+      "skipped_details": [],
+      "all_passed": true,
+      "folder": "winners/tests",
+      "process": {
+        "exit": 0,
+        "timed_out": false,
+        "elapsed_ms": 6952
+      },
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt\\suite-18",
+      "status": "PASS"
+    }
+  ],
+  "cases": [
+    {
+      "case": "crash",
+      "expected": {
+        "verdict": "PROMOTE",
+        "exit": 3
+      },
+      "exit": 3,
+      "verdict": "PROMOTE",
+      "json_exit": 3,
+      "status": "PASS",
+      "errors": [],
+      "command": [
+        "C:\\Users\\nninn\\AppData\\Local\\hermes\\hermes-agent\\venv\\Scripts\\python.exe",
+        "-B",
+        "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\loop\\re_got.py",
+        "--case",
+        "crash",
+        "--run",
+        "integration-crash",
+        "--out",
+        "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt\\case-crash\\out",
+        "--attempt",
+        "0"
+      ],
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt\\case-crash",
+      "elapsed_ms": 438
+    },
+    {
+      "case": "zombie",
+      "expected": {
+        "verdict": "PROMOTE",
+        "exit": 3
+      },
+      "exit": 3,
+      "verdict": "PROMOTE",
+      "json_exit": 3,
+      "status": "PASS",
+      "errors": [],
+      "command": [
+        "C:\\Users\\nninn\\AppData\\Local\\hermes\\hermes-agent\\venv\\Scripts\\python.exe",
+        "-B",
+        "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\loop\\re_got.py",
+        "--case",
+        "zombie",
+        "--run",
+        "integration-zombie",
+        "--out",
+        "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt\\case-zombie\\out",
+        "--attempt",
+        "0"
+      ],
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt\\case-zombie",
+      "elapsed_ms": 405
+    },
+    {
+      "case": "timeout",
+      "expected": {
+        "verdict": "RETRY",
+        "exit": 2
+      },
+      "exit": 2,
+      "verdict": "RETRY",
+      "json_exit": 2,
+      "status": "PASS",
+      "errors": [],
+      "command": [
+        "C:\\Users\\nninn\\AppData\\Local\\hermes\\hermes-agent\\venv\\Scripts\\python.exe",
+        "-B",
+        "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\loop\\re_got.py",
+        "--case",
+        "timeout",
+        "--run",
+        "integration-timeout",
+        "--out",
+        "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt\\case-timeout\\out",
+        "--attempt",
+        "0"
+      ],
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt\\case-timeout",
+      "elapsed_ms": 405
+    },
+    {
+      "case": "permission",
+      "expected": {
+        "verdict": "ABANDON",
+        "exit": 4
+      },
+      "exit": 4,
+      "verdict": "ABANDON",
+      "json_exit": 4,
+      "status": "PASS",
+      "errors": [],
+      "command": [
+        "C:\\Users\\nninn\\AppData\\Local\\hermes\\hermes-agent\\venv\\Scripts\\python.exe",
+        "-B",
+        "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\loop\\re_got.py",
+        "--case",
+        "permission",
+        "--run",
+        "integration-permission",
+        "--out",
+        "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt\\case-permission\\out",
+        "--attempt",
+        "0"
+      ],
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt\\case-permission",
+      "elapsed_ms": 438
+    },
+    {
+      "case": "schema",
+      "expected": {
+        "verdict": "RETRY",
+        "exit": 2
+      },
+      "exit": 2,
+      "verdict": "RETRY",
+      "json_exit": 2,
+      "status": "PASS",
+      "errors": [],
+      "command": [
+        "C:\\Users\\nninn\\AppData\\Local\\hermes\\hermes-agent\\venv\\Scripts\\python.exe",
+        "-B",
+        "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\loop\\re_got.py",
+        "--case",
+        "schema",
+        "--run",
+        "integration-schema",
+        "--out",
+        "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt\\case-schema\\out",
+        "--attempt",
+        "0"
+      ],
+      "logs": "C:\\AbandonWare\\demo-1\\demo-1\\src\\proc-toolkit\\re-got\\tests\\artifacts\\run-yqlwkovt\\case-schema",
+      "elapsed_ms": 406
+    }
+  ],
+  "fixes": [],
+  "contract_errors": [],
+  "totals": {
+    "tests_run": 459,
+    "passed": 458,
+    "failed": 0,
+    "skipped": 1,
+    "expected_failures": 0,
+    "cases_passed": 5
+  }
+}

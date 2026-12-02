@@ -47,7 +47,7 @@ public class DisambiguationResult {
     /**
      * 이 판별 결과를 신뢰하고 재작성된 쿼리를 사용할지 결정하는 운영 기준 메서드입니다.
      *
-     * @return 신뢰도 점수가 0.65 이상이거나, confidence 필드에 "high" 계열의 텍스트가 포함되면 true를 반환합니다.
+     * @return true for a calibrated score of at least 0.65 or an exact positive confidence label
      */
     public boolean isConfident() {
         if (score != null) {
@@ -57,7 +57,10 @@ public class DisambiguationResult {
             return false;
         }
         String c = confidence.trim().toLowerCase(Locale.ROOT);
-        return c.contains("high") || c.contains("confident") || c.contains("sure");
+        return switch (c) {
+            case "high", "very high", "high confidence", "confident", "very confident", "sure" -> true;
+            default -> false;
+        };
     }
 
 

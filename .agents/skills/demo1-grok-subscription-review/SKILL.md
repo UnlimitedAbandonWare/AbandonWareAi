@@ -1,6 +1,7 @@
 ---
 name: demo1-grok-subscription-review
-description: Use when the user explicitly requests Grok
+description: "Use when the user explicitly requests a Grok review · 그록 리뷰"
+# Use when the user explicitly requests a Grok review.
 ---
 
 # Grok subscription review

@@ -8,6 +8,7 @@
     "소스 수정", "최소 수정", "패치", "수정해", "구현",
     "implement", "source patch", "authorized source", "최소 패치"
   ],
+  "phasesIncludes": ["phases_wear.json", "phases_hold.json"],
   "phases": {
     "preflight": {
       "id": "preflight",
@@ -41,130 +42,6 @@
       "skip": [],
       "write": [],
       "stop": "After-snapshot stored under data/agent-handoff/display-debug/; compare with the previous stamp file; journal refs the path"
-    },
-    "trace-hint-path": {
-      "id": "trace-hint-path",
-      "skill": "demo1-evidence-debugging",
-      "guard": "demo1-conversate-hint-context",
-      "tools": [
-        "python -B scripts/devin_task_orchestrate.py capture --role wear --invoke",
-        "python -B .agents/skills/demo1-adaptive-rule-lab/scripts/catalog.py search --query \"hint context memory\""
-      ],
-      "skip": ["demo1-triad-deliberation", "demo1-source-edit-three-way-preflight"],
-      "write": [],
-      "stop": "For one cue: request id, model, included past, settings version, leftover-on-screen vs newly generated; snapshot file named"
-    },
-    "select-hint-input": {
-      "id": "select-hint-input",
-      "skill": "demo1-conversate-hint-context",
-      "guard": "demo1-meta-display-simple-caption",
-      "tools": [
-        "python -B scripts/work_journal.py note --kind plan",
-        "python -B scripts/codex_work_checkpoint.py begin"
-      ],
-      "skip": ["demo1-triad-deliberation", "demo1-source-edit-three-way-preflight"],
-      "write": [
-        "main/java/com/example/lms/assist/ConversateSessionService.java",
-        "main/java/com/example/lms/assist/ConversateCardPrompt.java",
-        "main/java/com/example/lms/assist/ConversateApiCueService.java",
-        "main/java/com/example/lms/assist/DisplayConversateController.java",
-        "main/resources/static/assets/display/index.html",
-        "main/resources/static/assets/display/app.js"
-      ],
-      "stop": "Fold settings persist; next cue uses one snapshot; hint-target-chars and display TTL untouched"
-    },
-    "stale-response-gate": {
-      "id": "stale-response-gate",
-      "skill": "demo1-conversate-hint-context",
-      "tools": ["python -B scripts/devin_task_orchestrate.py capture --role wear --invoke"],
-      "skip": ["new-versioner"],
-      "write": [
-        "main/java/com/example/lms/assist/ConversateApiCueService.java",
-        "main/java/com/example/lms/assist/ConversateSessionService.java"
-      ],
-      "stop": "Late request A cannot overwrite B; epoch/requestId/hintId checked before shared state and display"
-    },
-    "verify-hint-context": {
-      "id": "verify-hint-context",
-      "skill": "demo1-toolchain-auto-select",
-      "tools": [
-        ".\\gradlew.bat test --tests ConversateApiCueServiceTest --tests ConversateSessionServiceTest --tests DisplayConversateHttpTest",
-        "python -B scripts/devin_task_orchestrate.py capture --role wear --invoke"
-      ],
-      "skip": [],
-      "write": [],
-      "stop": "Focused tests green; diagnostics show applied window/amount/epoch without full dialogue"
-    },
-    "trace-listen": {
-      "id": "trace-listen",
-      "skill": "frontend-display-debug",
-      "guard": "demo1-evidence-debugging",
-      "tools": ["python -B scripts/devin_task_orchestrate.py capture --role wear --invoke"],
-      "skip": ["unused-websocket-guess"],
-      "write": [],
-      "stop": "First stop among mic, ASR, server, session, lens identified from live source; snapshot named"
-    },
-    "patch-listen": {
-      "id": "patch-listen",
-      "skill": "frontend-display-debug",
-      "tools": ["python -B scripts/codex_work_checkpoint.py begin"],
-      "skip": ["android-helper-app"],
-      "write": [
-        "main/resources/static/assets/display/display-voice.js",
-        "main/resources/static/assets/display/display-conversate.js",
-        "main/resources/static/conversate/app.js",
-        "main/java/com/example/lms/assist/DisplayConversateController.java"
-      ],
-      "stop": "Hidden page is not user-stop; display tab does not steal capture; last-audio and last-transcript times visible"
-    },
-    "verify-listen": {
-      "id": "verify-listen",
-      "skill": "frontend-display-debug",
-      "tools": ["python -B scripts/devin_task_orchestrate.py capture --role wear --invoke"],
-      "skip": [],
-      "write": [],
-      "stop": "Foreground audio+transcript continues; other-tab/lock classified; user-stop actually stops capture"
-    },
-    "nova-focus-contract": {
-      "id": "nova-focus-contract",
-      "skill": "demo1-nova-focus",
-      "guard": "demo1-core-request-router",
-      "tools": [
-        "python -B scripts/work_journal.py open",
-        "powershell -NoProfile -File __patch_drop__/source_edit_session.ps1 -Action status -Json"
-      ],
-      "skip": ["demo1-triad-deliberation"],
-      "write": [],
-      "stop": "Canonical seams confirmed on live source; declared-target lease conflicts resolved or deferred; spec read from agent-prompts/nova-focus/ (addendum supersedes paged display + first-render timer); OFF-baseline tests planned first"
-    },
-    "nova-focus-implement": {
-      "id": "nova-focus-implement",
-      "skill": "demo1-nova-focus",
-      "tools": ["python -B scripts/codex_work_checkpoint.py begin"],
-      "skip": ["new-mic-or-asr", "focus-answers-in-hint-field", "page-number-ui-for-focus", "shared-cancelWork-for-focus"],
-      "write": [
-        "main/java/com/example/lms/assist/ConversateSessionService.java",
-        "main/java/com/example/lms/assist/ConversateAsrBridge.java",
-        "main/java/com/example/lms/assist/ConversateQuestionPolicy.java",
-        "main/java/com/example/lms/assist/DisplayConversateController.java",
-        "main/java/com/example/lms/assist/DisplayRelay.java",
-        "main/java/com/example/lms/service/ChatService.java",
-        "main/java/com/example/lms/service/ChatWorkflow.java",
-        "main/resources/static/assets/display/",
-        "src/test/"
-      ],
-      "stop": "Wake routing before hints-OFF early return; focus work lifecycle separate from cancelWork/inflight; one persistent room; bounded context reaches provider messages (fake-model capture); additive focus field on /lens/text; sequential display on real mountLens path"
-    },
-    "nova-focus-verify": {
-      "id": "nova-focus-verify",
-      "skill": "demo1-toolchain-auto-select",
-      "tools": [
-        ".\\gradlew.bat test --tests <NovaFocusTests>",
-        "python -B scripts/devin_task_orchestrate.py capture --role wear --invoke"
-      ],
-      "skip": ["claim-from-http-200-or-dom-only"],
-      "write": [],
-      "stop": "OFF regression green; hints-OFF + Nova-ON works; duplicate interim/final never double-submits; idle timer starts at presentation_done only; unrun device items marked unverified"
     },
     "investigate-then-patch": {
       "id": "investigate-then-patch",
@@ -220,6 +97,13 @@
         "수음이 끊", "background listen", "capture pause"
       ],
       "phases": ["trace-listen", "patch-listen", "verify-listen"]
+    },
+    {
+      "id": "answer-hold-20260924",
+      "order": 12,
+      "signals": ["answer-hold-20260924", "devin_fix_instructions_20260924"],
+      "suppress": ["hint-input-context", "fold-background-listen", "nova-focus", "fold-wear-debug-record"],
+      "phases": ["answer-hold-probe", "answer-hold-release", "answer-hold-ui", "answer-hold-admin", "answer-hold-verify"]
     },
     {
       "id": "investigate-then-patch",

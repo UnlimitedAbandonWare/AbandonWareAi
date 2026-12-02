@@ -1,0 +1,128 @@
+{"id": "g01-cleanup-done", "ask": "완료된 지시서 클린업해서 세션 닫아", "primary": "demo1-completed-directive-cleanup"}
+{"id": "g02-desktop-directive", "ask": "desktop canonical goal source directive intake 처리", "primary": "demo1-desktop-canonical-goal-intake"}
+{"id": "g03-git-autocontinue", "ask": "vibe git 브랜치 작업 이어서 자동 계속 진행해", "primary": "demo1-vibe-git-auto-continue"}
+{"id": "g04-coop-verify", "ask": "공유 워크트리에서 중간 빌드 반복 막는 deferred verification 티켓", "primary": "awx-cooperative-verification"}
+{"id": "g05-spend-guard", "ask": "프로브가 API 크레딧 과금하지 않게 spend guard 걸어", "primary": "demo1-agent-api-spend-guard"}
+{"id": "g06-cond-git-policy", "ask": "커밋 정책 git 허용 범위 어디까지인지", "primary": "demo1-conditional-local-git"}
+{"id": "g07-gpu-fallback", "ask": "로컬 gpu 실패하면 api 폴백 정책", "primary": "demo1-gpu-power-fallback"}
+{"id": "g08-git-commit-flow", "ask": "내가 고친 것만 스캔해서 커밋해줘", "primary": "demo1-git-vibe-workflow"}
+{"id": "g09-blocker-recovery", "ask": "같은 에러 반복 no progress 진행이 막혀", "primary": "scoped-blocker-recovery"}
+{"id": "g10-secret-scan", "ask": "커밋 전에 시크릿 스캔 돌려줘", "primary": "demo1-git-secret-guard"}
+{"id": "g11-3090-watch", "ask": "3090 팬소음 알림 떴는데 원인 가설 보여줘", "primary": "demo1-rtx3090-health-watch"}
+{"id": "g12-toolchain", "ask": "이 작업에 어떤 툴체인 쓰는지 골라줘", "primary": "demo1-toolchain-auto-select"}
+{"id": "g13-maxagency", "ask": "vibe max agency로 4에이전트 자율 운영해줘", "primary": "demo1-vibe-max-agency"}
+{"id": "g14-display-verify", "ask": "meta display verification 싱크 검증 시뮬레이터 증거", "primary": "demo1-meta-display-verification"}
+{"id": "g15-mutable-spec", "ask": "모델명 바뀌면 어디 SSOT 보고 바꾸는지 스펙 정책", "primary": "demo1-mutable-spec-policy"}
+{"id": "g16-threeway", "ask": "소스 쓰기 전에 three-way preflight 확인", "primary": "demo1-source-edit-three-way-preflight"}
+{"id": "g17-chat-trace", "ask": "채팅 세션 트레이스 뽑아서 왜 이 모델로 갔는지 보고", "primary": "demo1-chat-session-debug"}
+{"id": "g18-artifact-curator", "ask": "agent-handoff 정리 — 핸드오프 흔적 큐레이션", "primary": "demo1-artifact-trace-curator"}
+{"id": "g19-watchdog", "ask": "에이전트 세션 좀비 감시 watchdog 진단해줘", "primary": "agent-session-watchdog"}
+{"id": "g20-buildminer", "ask": "빌드 로그 빌드 에러 분류해줘", "primary": "build-error-miner"}
+{"id": "g21-nextjs-bff", "ask": "Next.js App Router BFF 프론트 설계해줘", "primary": "nextjs-rag-bff"}
+{"id": "g22-resilience", "ask": "RAG 장애 학습 resilience observability 작업", "primary": "demo1-rag-resilience-observability"}
+{"id": "g23-spec-drift", "ask": "api spec drift — 스펙 문서가 실제 동작과 다른지 확인", "primary": "demo1-api-spec-drift-guard"}
+{"id": "g24-gitlock", "ask": "git 작업 불가 — index.lock 때문에 막혀", "primary": "demo1-git-vibe-workflow"}
+{"id": "g25-subsystem", "ask": "Overdrive 서브시스템 패치 지시 방식", "primary": "demo1-subsystem-patch-directive"}
+{"id": "g26-project-root", "ask": "데빈 경로가 c:\\users\\nninn 홈으로 잡혀있어 프로젝트 루트 고쳐", "primary": "demo1-project-root"}
+{"id": "g27-nova", "ask": "노바 웨이크워드 집중 대화 구현", "primary": "demo1-nova-focus"}
+{"id": "g28-rag", "ask": "RAG 검색이 이상해 rerank 확인해줘", "primary": "demo1-rag-platform"}
+{"id": "g29-lens-caption", "ask": "렌즈에 띄울 캡션 길이 바꿔줘", "primary": "demo1-meta-display-simple-caption"}
+{"id": "g30-db-export", "ask": "대화 db export 해줘", "primary": "demo1-meta-display-db-export"}
+{"id": "g31-db-lock", "ask": "db 락 걸렸는지 상태 확인", "primary": "demo1-db-agent-cli"}
+{"id": "g32-source-patch", "ask": "소스 패치 전에 journal 열어 작업 기록해", "primary": "demo1-work-ledger"}
+{"id": "g33-trace-dock", "ask": "상시 트레이스 독 always-on trace dock", "primary": "demo1-trace-dock-assist"}
+{"id": "g34-llm-routing", "ask": "ollama 프로바이더 모델 라우팅 바꿔", "primary": "demo1-api-routing-inventory"}
+{"id": "g35-debug", "ask": "로그인이 안 돼 디버깅 도와줘", "primary": "demo1-evidence-debugging"}
+{"id": "g36-uaw", "ask": "uaw 장기 바이브 자율 오토 돌려", "primary": "demo1-uaw-vibe-longrun"}
+{"id": "g37-reload", "ask": "자바 소스 바꿨으니 재기동 리로드해", "primary": "demo1-dev-reload"}
+{"id": "g38-cleanup", "ask": "디스크 잔여물 정리해줘", "primary": "demo1-safe-cleanup"}
+{"id": "g39-triad", "ask": "triad 심의 돌려줘 긍정 부정 중립 교차 검증", "primary": "demo1-triad-deliberation"}
+{"id": "g40-patchdrop", "ask": "patchdrop SMB 핸드오프 패치 적용", "primary": "patchdrop-safe-patch-orchestrator"}
+{"id": "g41-counter-evidence", "ask": "반증 증거 triangulate 해줘 counter-evidence", "primary": "demo1-triangulating-counter-evidence"}
+{"id": "g42-agy-entry", "ask": "agy cli 진입 절차 알려줘", "primary": "demo1-agy-cli-entry"}
+{"id": "g43-agy-directive", "ask": "코덱스한테 지시서 만들어줘 agy 세션", "primary": "demo1-agy-directive-writer"}
+{"id": "g44-generic-directive", "ask": "소스수정 지시서 써줘", "primary": "demo1-devin-directive-loop"}
+{"id": "g45-selfask", "ask": "selfask 자동 판정 승인 퀴즈 줄 처리", "primary": "demo1-vibe-selfask-judge-auto"}
+{"id": "g46-change-plane", "ask": "병렬 세션 changeintent 보드 선언해줘", "primary": "demo1-agent-change-plane"}
+{"id": "g47-machine-ctx", "ask": "머신 컨텍스트 환경변수 설치경로 한번에 뽑아", "primary": "demo1-agent-machine-context"}
+{"id": "g48-goal-intake", "ask": "goal-objective 파일 읽고 목표 intake 처리", "primary": "demo1-codex-goal-intake-continue"}
+{"id": "g49-plugin-roles", "ask": "플러그인 역할 제한 매트릭스 적용", "primary": "demo1-codex-plugin-roles"}
+{"id": "g50-port-lease", "ask": "개발 서버 포트 리스 잡아줘", "primary": "agent-scope-lease"}
+{"id": "g51-scope-lease", "ask": "병렬 에이전트 작업 범위 리스 누가 잡았는지", "primary": "agent-scope-lease"}
+{"id": "g52-nomatch", "ask": "아무 의미 없는 임의 문자열 xyzzy123", "primary": null}
+{"id": "g53-p01", "ask": "재개할 가치 있어? 세션 상태 보고 판단해줘", "primary": "demo-1-agent-live-triage"}
+{"id": "g54-p02", "ask": "코덱스한테 소스 수정 지시서 써줘", "primary": "demo1-devin-directive-loop"}
+{"id": "g55-p03", "ask": "lease 막혀서 멈췄는데 이어서 해", "primary": "demo1-lease-conflict-autoflow"}
+{"id": "g56-p04", "ask": "두 번째 인스턴스 18190 띄워서 검증해", "primary": "demo1-dev-reload"}
+{"id": "g57-p05", "ask": "임베딩 모델 바꿔서 shadow 인덱스로 비교", "primary": "demo1-api-routing-inventory"}
+{"id": "g58-p06", "ask": "BM25랑 dense 하이브리드 RRF 성능 측정", "primary": "demo1-rag-hybrid-eval"}
+{"id": "g59-p07", "ask": "Neo4j 그래프 RAG 1~2홉 확장", "primary": "demo1-rag-platform"}
+{"id": "g60-p08", "ask": "서버 재시작해서 반영해", "primary": "demo1-dev-reload"}
+{"id": "g61-p09", "ask": "회귀 테스트 돌려서 확인", "primary": "regression-check"}
+{"id": "g62-p10", "ask": "프로세스 너무 많아 정리해", "primary": "demo1-safe-cleanup"}
+{"id": "g63-p11", "ask": "3090 GPU 나갔는데 API로 돌려", "primary": "demo1-rtx3090-health-watch"}
+{"id": "g64-p12", "ask": "첨부 HOLD 지연 30초 넘게 걸려", "primary": "demo1-reachability-first-debug"}
+{"id": "g65-p13", "ask": "웹검색 Brave 안 쓰여", "primary": "demo1-search-recovery"}
+{"id": "g66-p14", "ask": "관리자 로그인 필요하대", "primary": "demo1-agent-admin-auto-session"}
+{"id": "g67-s01", "ask": "/goal 첨부 지시서 PASTE_CODEX_caddy-auto-tls-system_20261011.txt 분석해서 소스 수정 진행해줘", "primary": "demo1-codex-goal-intake-continue"}
+{"id": "g68-s02", "ask": "/goal 첨부 지시서 PASTE_CODEX_rag-hybrid-eval-demo_20261011.txt 분석해서 진행", "primary": "demo1-codex-goal-intake-continue"}
+{"id": "g69-s03", "ask": "/goal 첨부 지시서 PASTE_CODEX_embed-model-bakeoff_20261011.txt 분석해서 소스 수정 진행", "primary": "demo1-codex-goal-intake-continue"}
+{"id": "g70-s04", "ask": "/goal 첨부 지시서 PASTE_CODEX_quality-gate-gemini-web_20261011.txt 분석해서 진행해", "primary": "demo1-codex-goal-intake-continue"}
+{"id": "g71-s05", "ask": "/goal 첨부 지시서 PASTE_CODEX_graphrag-rerank-wire_20261011.txt 분석해서 진행", "primary": "demo1-codex-goal-intake-continue"}
+{"id": "g72-s06", "ask": "/goal 첨부 지시서 PASTE_CODEX_git-tools-unify-gh_20261011.txt 분석해서 진행", "primary": "demo1-codex-goal-intake-continue"}
+{"id": "g73-s07", "ask": "/goal 첨부 지시서 PASTE_CODEX_neo4j-local-graphrag-on_20261011.txt 분석해서 진행", "primary": "demo1-codex-goal-intake-continue"}
+{"id": "g74-s08", "ask": "/goal 첨부 지시서 PASTE_CODEX_repo-llm-wiki_20261011.txt 분석해서 진행", "primary": "demo1-codex-goal-intake-continue"}
+{"id": "g75-s09", "ask": "/goal 첨부 지시서 PASTE_CODEX_dev-toolbelt-install_20261011.txt 분석해서 진행", "primary": "demo1-codex-goal-intake-continue"}
+{"id": "g76-s10", "ask": "/goal 첨부 지시서 PASTE_CODEX_session-intent-registry_20261011.txt 분석해서 진행", "primary": "demo1-codex-goal-intake-continue"}
+{"id": "g77-q01", "ask": "첨부 홀드 지연 원인 단계별 시간 측정해줘", "primary": "demo1-reachability-first-debug"}
+{"id": "g78-q02", "ask": "임베딩 경로 가드 걸고 재색인 진행", "primary": "demo1-api-routing-inventory"}
+{"id": "g79-q03", "ask": "그래프 리랭크 배선 Neo4j 쿼리 연결", "primary": "demo1-rag-platform"}
+{"id": "g80-q04", "ask": "네이버 Brave 검색 제공자 상태 확인해줘", "primary": "demo1-search-recovery"}
+{"id": "g81-q06", "ask": "gateway 분기 단위 테스트 추가해줘", "primary": "regression-check"}
+{"id": "g82-q07", "ask": "두 번째 인스턴스에서 braveUsable 값만 확인", "primary": "demo1-dev-reload"}
+{"id": "g83-q08", "ask": "git 도구를 git_ship_easy 하위 명령으로 통합하고 gh 조회 추가", "primary": "demo1-git-vibe-workflow"}
+{"id": "g84-q09", "ask": "Caddy 인증서 자동 발급 갱신 전환", "primary": "demo1-caddy-auto-tls"}
+{"id": "g85-q10", "ask": "Neo4j 200문서 seed 심고 관계 질의 측정", "primary": "demo1-rag-platform"}
+{"id": "g86-q11", "ask": "judge 스키마 재시도 품질 판정 검증", "primary": "demo1-agy-report-review"}
+{"id": "g87-q12", "ask": "공유 워처 suspend 없이 재기동 창 조율", "primary": "demo1-dev-reload"}
+{"id": "g88-q13", "ask": "같은 목표 PARTIAL 3회면 종료하고 티켓 남겨", "primary": "demo1-goal-blocked-loop-breaker"}
+{"id": "g89-q14", "ask": "사용자에게 질문하지 말고 기본값으로 결정해", "primary": "demo1-codex-auto-decide"}
+{"id": "g90-q15", "ask": "3090 죽었을 때 API 폴백 정책이 어떻게 돼", "primary": "demo1-gpu-power-fallback"}
+{"id": "g91-q16", "ask": "누가 리스 잡았는지 확인해줘", "primary": "agent-scope-lease"}
+{"id": "g92-q17", "ask": "스킬 라우터 미색인 스킬 연결하고 중복 계열 병합해", "primary": "demo1-vibe-skill-router"}
+{"id": "g93-q18", "ask": "Devin 세션이 Cloud로 열려 Local로 고정해줘", "primary": "demo1-devin-local-pin"}
+{"id": "g94-q19", "ask": "세션 jsonl fixture 만들고 누수 검사", "primary": "demo1-session-context-prep"}
+{"id": "g95-q20", "ask": "bat 실행 전에 공용 실행 기록 확인", "primary": "demo1-bat-run-ledger"}
+{"id": "g96-q21", "ask": "AGENTS.md 예산 초과로 잘리는지 확인", "primary": "demo1-agents-md-budget"}
+{"id": "g97-q22", "ask": "agy 작업 난이도 L1 L2 L3 판정해줘", "primary": "demo1-agy-depth-router"}
+{"id": "g98-q23", "ask": "지시서가 Devin SWE-2에 맞는지 분류해줘", "primary": "demo1-devin-directive-loop"}
+{"id": "g99-q24", "ask": "DOT-BRIEF 태그 지시서 Downloads에 저장", "primary": "dot-brief-save"}
+{"id": "g100-q25", "ask": "부팅 검증 절차 실행해줘", "primary": "verify-boot"}
+{"id": "g101-q26", "ask": "Superpowers TDD 방식으로 패치해줘", "primary": "demo1-superpowers-repo-evidence-guard"}
+{"id": "g102-q27", "ask": "Supabase MCP 인증 필요한 작업이야", "primary": "demo1-demand-driven-external-proof"}
+{"id": "g103-q28", "ask": "Conversate 힌트가 옛 주제 끌어와", "primary": "demo1-conversate-hint-context"}
+{"id": "g104-q29", "ask": "힌트 근거 없다며 답 지워버려", "primary": "demo1-conversate-hint-evidence"}
+{"id": "g105-q30", "ask": "새 규칙 겹침 의미 검토해줘", "primary": "demo1-adaptive-rule-lab"}
+{"id": "g106-q32", "ask": "검증 증거를 독립 수집하는 게이트 걸어", "primary": "demo1-agent-code-evidence-gate"}
+{"id": "g107-q33", "ask": "숨은 조건 때문에 안 보이는 동작 분류해줘", "primary": "demo1-invisible-eye"}
+{"id": "g108-q34", "ask": "Fold6 라이브 실기기 테스트 선언", "primary": "demo1-live-test-window"}
+{"id": "g109-q35", "ask": "여러 에이전트로 아이디어 팬아웃해줘", "primary": "demo1-orchestra-synergy"}
+{"id": "g110-q36", "ask": "공유 경로 등록 lease var handoff 경로 정리", "primary": "demo1-path-registry"}
+{"id": "g111-q37", "ask": "라이브 근거로 소스 수리하는데 증거 부족", "primary": "demo1-repairing-from-live-evidence"}
+{"id": "g112-q38", "ask": "태스크별 오프라인 인수인계 컨텍스트 만들어", "primary": "demo1-task-context"}
+{"id": "g113-q39", "ask": "코덱스 브라우저 테스트 자동 실행 oauth 모델로", "primary": "demo1-codex-browser-agent"}
+{"id": "g114-q40", "ask": "샌드박스 설정 실패 helper_unknown_error", "primary": "demo1-codex-sandbox-doctor"}
+{"id": "g115-q41", "ask": "점 dot이 지시서 배달하는 역할이야", "primary": "demo1-dot-control-tower"}
+{"id": "g116-q42", "ask": "제미나이 검색으로 외부 스펙 교차 검증해줘", "primary": "demo1-gemini-search-worker"}
+{"id": "g117-q43", "ask": "GitHub Desktop 커밋 중인데 에이전트랑 겹쳐", "primary": "demo1-git-commit-window"}
+{"id": "g118-q44", "ask": "Grok 리뷰 요청", "primary": "demo1-grok-subscription-review"}
+{"id": "g119-q45", "ask": "meta display 동기화 클라이언트 렌즈 힌트 싱크", "primary": "demo1-meta-display-sync-client"}
+{"id": "g120-q46", "ask": "meta display 작업 재개 다음 단계", "primary": "demo1-meta-display-resume"}
+{"id": "g121-q47", "ask": "웹서치 결과 골라 출처 있는 답으로 조립해줘", "primary": "awx-uaw-web-research"}
+{"id": "g122-q48", "ask": "열린 다단계 작업 조사 구현 테스트까지", "primary": "objective-executor"}
+{"id": "g123-q05", "ask": "작업대장 열고 소스 패치 기록해", "primary": "demo1-work-ledger"}
+{"id": "g124-q31a", "ask": "워커가 no_progress로 진행 멈춰", "primary": "scoped-blocker-recovery"}
+{"id": "g125-q31b", "ask": "bounded 워커 에스컬레이션 필요 증거 정체", "primary": "demo1-adaptive-verifier-escalation"}
+{"id": "g126-c01", "ask": "코덱스가 멈췄는데 뭐하는 거야", "primary": "demo1-grokbot-role"}
+{"id": "g127-c02", "ask": "세션 재개 문장 만들어줘", "primary": "demo1-agy-report-review"}
+{"id": "g128-c03", "ask": "그록봇 역할로 끝난거야", "primary": "demo1-grokbot-role"}

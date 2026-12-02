@@ -53,6 +53,11 @@ public class ChatRequestDto {
         @JsonProperty("memoryMode")
         @JsonAlias({ "memory_mode" })
         private String memoryMode;
+        /** Owner-scoped user preferences; never literal system instructions or provider parameters. */
+        private String customInstructions;
+        private String responseTone;
+        private String responseLength;
+        private String responseLanguage;
 
         /* ────────── ② 모델 & 샘플링 ────────── */
 
@@ -62,19 +67,48 @@ public class ChatRequestDto {
          * Prefer logical ids like "llmrouter.auto" if enabled.
          */
         private String model;
+        /** Frozen Display-only provider hint. Public chat JSON cannot set it. */
+        @JsonIgnore
+        private String focusReasoningEffort;
         /** Exact manual selection: fail visibly instead of changing provider/model. */
-        private boolean strictModelSelection;
+        private Boolean strictModelSelection;
+        public boolean isStrictModelSelection() { return Boolean.TRUE.equals(strictModelSelection); }
+        private String modelSelectionMode;
+        /** Null inherits defaults/session; explicit AUTO remains an override. */
+        private com.example.lms.domain.enums.ExecutionMode executionMode;
+        @JsonIgnore @Setter(AccessLevel.NONE)
+        private transient ChatSettingsSnapshot chatSettingsSnapshot;
+        public record ChatSettingsSnapshot(java.util.Map<String, Object> user,
+                java.util.Map<String, Object> admin, java.util.Map<String, Object> request,
+                java.util.Map<String, Object> factory, String ownerMemoryScope) {
+                public ChatSettingsSnapshot(java.util.Map<String, Object> user,
+                        java.util.Map<String, Object> admin, java.util.Map<String, Object> request,
+                        java.util.Map<String, Object> factory) {
+                        this(user, admin, request, factory, null);
+                }
+                public ChatSettingsSnapshot(java.util.Map<String, Object> user,
+                        java.util.Map<String, Object> admin, java.util.Map<String, Object> request) {
+                        this(user, admin, request, null);
+                }
+                public ChatSettingsSnapshot {
+                        factory = factory == null ? null : java.util.Map.copyOf(factory);
+                }
+        }
+        public void bindChatSettingsSnapshot(ChatSettingsSnapshot snapshot) {
+                if (chatSettingsSnapshot != null) throw new IllegalStateException("settings_already_bound");
+                chatSettingsSnapshot = java.util.Objects.requireNonNull(snapshot);
+        }
+        /** Request preference only; server plan, master flag, scope and shared budget must approve. */
+        private boolean contextPreparationRequested;
+        @JsonIgnore
+        private transient Runnable contextSourceCheck;
 
         private Double temperature;
-        @Builder.Default
         @JsonProperty("top_p")
-        private Double topP = 1.0;
-        @Builder.Default
-        private Double frequencyPenalty = 0.0;
-        @Builder.Default
-        private Double presencePenalty = 0.0;
-        @Builder.Default
-        private Integer maxTokens = 2048;
+        private Double topP;
+        private Double frequencyPenalty;
+        private Double presencePenalty;
+        private Integer maxTokens;
 
         /* ────────── ③ 서비스 스위치 ────────── */
         private Long sessionId; // nullable
@@ -151,6 +185,24 @@ public class ChatRequestDto {
         @Builder.Default
         private java.lang.Boolean useWebSearch = null;
 
+        /** Main-only opt-in; null inherits session/user defaults, false is explicit OFF. */
+        @Builder.Default
+        private Boolean googleSearchRescueEnabled = null;
+
+        /** Preserve the existing Workflow's primitive guard without losing nullable wire intent. */
+        public boolean isGoogleSearchRescueEnabled() {
+                return Boolean.TRUE.equals(googleSearchRescueEnabled);
+        }
+
+        /** Main-only opt-in; null inherits session/user defaults, false is explicit OFF. */
+        @Builder.Default
+        private Boolean alwaysSearchNaverBrave = null;
+
+        /** Preserve the existing Workflow's primitive guard without losing nullable wire intent. */
+        public boolean isAlwaysSearchNaverBrave() {
+                return Boolean.TRUE.equals(alwaysSearchNaverBrave);
+        }
+
         /** true → RAG 단독 실행 / false → 컨텍스트 주입 */
         private Boolean ragStandalone;
 
@@ -166,6 +218,16 @@ public class ChatRequestDto {
          */
         @Builder.Default
         private java.lang.Boolean polish = null;
+
+        /**
+         * Optional RAG answer policy: {@code "adaptive"} (default) permits a safe
+         * general answer when retrieval produced no usable evidence;
+         * {@code "evidence_only"} keeps a scoped shortfall/failure notice instead
+         * of substituting a fact answer. A {@code null} value means the client did
+         * not specify a preference and the server default applies.
+         */
+        @Builder.Default
+        private String ragAnswerPolicy = null;
 
         /**
          * When true the chat pipeline will generate a structured summary of the
@@ -187,6 +249,18 @@ public class ChatRequestDto {
         @Builder.Default
         private String inputType = "text";
 
+        /** Optional client declaration only; never ownership, authorization, routing or hardware proof. */
+        public enum ClientSurface {
+                EVEN_G2;
+
+                @com.fasterxml.jackson.annotation.JsonCreator(mode = com.fasterxml.jackson.annotation.JsonCreator.Mode.DELEGATING)
+                public static ClientSurface fromJson(Object value) {
+                        if ("EVEN_G2".equals(value)) return EVEN_G2;
+                        throw new IllegalArgumentException("unsupported_client_surface");
+                }
+        }
+        private ClientSurface clientSurface;
+
         /* ────────── ④ 토큰 한도 ────────── */
         @Builder.Default
         private Integer maxMemoryTokens = 7_500;
@@ -207,15 +281,24 @@ public class ChatRequestDto {
          * com.example.lms.gptsearch.dto.SearchMode} for mode definitions.
          */
         @JsonProperty("searchMode")
-        @Builder.Default
-        private com.example.lms.gptsearch.dto.SearchMode searchMode = com.example.lms.gptsearch.dto.SearchMode.AUTO;
+        @Getter(AccessLevel.NONE)
+        private com.example.lms.gptsearch.dto.SearchMode searchMode;
+
+        public com.example.lms.gptsearch.dto.SearchMode getSearchMode() {
+                return searchMode == null ? com.example.lms.gptsearch.dto.SearchMode.AUTO : searchMode;
+        }
+
+        /** Keep omission distinct from an explicit AUTO without exposing a nullable effective mode. */
+        @JsonIgnore
+        public boolean isSearchModeExplicit() {
+                return searchMode != null;
+        }
 
         /**
          * Optional list of preferred web search providers. When null or empty the
-         * system will choose from its configured provider list (e.g. Bing,
-         * Tavily, GoogleCSE). Clients can specify multiple provider IDs such as
-         * ["BING", "TAVILY"] to query multiple backends in parallel. This
-         * attribute is ignored when searchMode is OFF.
+         * system will choose from the providers configured for the entry point.
+         * Clients can specify provider IDs supported by that entry point.
+         * This attribute is ignored when searchMode is OFF.
          */
         @JsonProperty("webProviders")
         @Builder.Default
@@ -300,7 +383,7 @@ public class ChatRequestDto {
          * a single context for summarization. Defaults to false.
          */
         @Builder.Default
-        private Boolean precisionSearch = false;
+        private Boolean precisionSearch = null;
 
         /**
          * 정밀 검색 시 스캔할 URL 개수. If null, the system will fall back to
@@ -326,6 +409,33 @@ public class ChatRequestDto {
         @JsonAlias("image_media_type")
         private String imageMediaType;
 
+        /**
+         * Optional source identifier for a single-image snapshot request.
+         * When non-null (e.g. "fold_camera", "file_pick"), the server treats this
+         * as an explicit vision request and preserves the image through the
+         * pipeline regardless of the global conversation.harmony.mode setting.
+         */
+        @JsonProperty("snapshotSource")
+        @JsonAlias("snapshot_source")
+        private String snapshotSource;
+
+        /**
+         * source 키로 묶인 추가 스냅샷 이미지 목록(최대 2장). 비어 있으면 단일
+         * {@link #imageBase64} 경로를 그대로 쓴다. 첫 번째 이미지는 하위호환을 위해
+         * imageBase64/imageMediaType에도 그대로 담긴다.
+         */
+        @JsonProperty("images")
+        private List<ImageAttachment> images;
+
+        /** source 키로 묶인 스냅샷 이미지 한 장 — source는 기존 allowlist(watch|phone|glasses)다. */
+        public record ImageAttachment(String source,String imageBase64,String imageMediaType){
+                public String resolvedMediaType(){
+                        return imageMediaType==null||imageMediaType.isBlank()
+                                ?"image/png"
+                                :imageMediaType.trim().toLowerCase(java.util.Locale.ROOT);
+                }
+        }
+
         @JsonIgnore
         public String resolvedImageMediaType() {
                 return imageMediaType == null || imageMediaType.isBlank()
@@ -335,6 +445,17 @@ public class ChatRequestDto {
 
         /** Optional list of attachment IDs associated with this message */
         private java.util.List<String> attachmentIds;
+        /** Explicit consent for this request's used attachments; omitted means no graph collection. */
+        private Boolean attachmentGraphConsent;
+        @JsonIgnore @Getter(AccessLevel.NONE) @Setter(AccessLevel.NONE)
+        private transient java.util.List<com.example.lms.service.rag.graph.KgChunk.SourceRef> usedAttachmentSources;
+        @JsonIgnore
+        public java.util.List<com.example.lms.service.rag.graph.KgChunk.SourceRef> getUsedAttachmentSources(){
+                return usedAttachmentSources==null?java.util.List.of():usedAttachmentSources;
+        }
+        public void bindUsedAttachmentSources(java.util.List<com.example.lms.service.rag.graph.KgChunk.SourceRef> sources){
+                usedAttachmentSources=java.util.List.copyOf(sources);
+        }
 
         /**
          * Server-bound identity used only to authorize attachment document reads.
@@ -345,6 +466,29 @@ public class ChatRequestDto {
         @Setter(AccessLevel.NONE)
         private transient AttachmentOwnerIdentity attachmentOwnerIdentity;
 
+        @JsonIgnore @Getter(AccessLevel.NONE) @Setter(AccessLevel.NONE)
+        private transient String verifiedRequestOwnerHash;
+        @JsonIgnore public String getVerifiedRequestOwnerHash() { return verifiedRequestOwnerHash; }
+        public void bindVerifiedRequestOwner(AttachmentOwnerIdentity identity) {
+                String hash=Objects.requireNonNull(identity).hash();
+                if (verifiedRequestOwnerHash != null && !verifiedRequestOwnerHash.equals(hash))
+                        throw new IllegalStateException("request_owner_already_bound");
+                verifiedRequestOwnerHash=hash;
+                if (attachmentOwnerIdentity == null && attachmentIds != null && !attachmentIds.isEmpty()) {
+                        bindAttachmentOwnerIdentity(identity);
+                }
+        }
+
+        @JsonIgnore @Getter(AccessLevel.NONE) @Setter(AccessLevel.NONE)
+        private transient com.example.lms.llm.gateway.LlmRouteDecision mainRouteDecision;
+        @JsonIgnore
+        public com.example.lms.llm.gateway.LlmRouteDecision getMainRouteDecision() { return mainRouteDecision; }
+        public void bindMainRouteDecision(com.example.lms.llm.gateway.LlmRouteDecision decision) {
+                if (mainRouteDecision != null && !mainRouteDecision.equals(decision))
+                        throw new IllegalStateException("main_route_already_bound");
+                mainRouteDecision = Objects.requireNonNull(decision);
+        }
+
         @JsonIgnore
         public AttachmentOwnerIdentity getAttachmentOwnerIdentity() {
                 return attachmentOwnerIdentity;
@@ -352,6 +496,21 @@ public class ChatRequestDto {
 
         public void bindAttachmentOwnerIdentity(AttachmentOwnerIdentity ownerIdentity) {
                 this.attachmentOwnerIdentity = Objects.requireNonNull(ownerIdentity, "ownerIdentity");
+        }
+
+        /** Server authorization only; public session IDs and metadata cannot grant graph access. */
+        @JsonIgnore
+        @Getter(AccessLevel.NONE)
+        @Setter(AccessLevel.NONE)
+        private transient com.example.lms.service.rag.graph.GeneralGraphScope generalGraphScope;
+
+        @JsonIgnore
+        public com.example.lms.service.rag.graph.GeneralGraphScope getGeneralGraphScope() {
+                return generalGraphScope;
+        }
+
+        public void bindGeneralGraphScope(com.example.lms.service.rag.graph.GeneralGraphScope scope) {
+                this.generalGraphScope = scope;
         }
 
         /* ───── Jackson Setter : 부작용 제거 ───── */

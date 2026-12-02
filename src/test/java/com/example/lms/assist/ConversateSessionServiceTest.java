@@ -6,6 +6,18 @@ import static org.junit.jupiter.api.Assertions.*;
 import org.springframework.web.server.ResponseStatusException;
 
 class ConversateSessionServiceTest {
+    @Test void sameOwnerReclaimPreservesCaptionAndFinalContextWhileFencingOldEpoch() {
+        var clock=new TestClock();try(var service=new ConversateSessionService(clock)){
+            var s=service.startPublicDisplay("owner");
+            service.submit("owner",s.assistId(),s.epoch(),new ConversateQuestionPolicy.Utterance("info","info",1,true,"합성 배경 정보입니다."));
+            var caption=service.displayTest("owner",s.assistId(),s.epoch(),"합성 전사").caption();
+            var reclaimed=service.control("owner",s.assistId(),s.epoch(),"producer_reclaimed");
+            assertEquals(caption,reclaimed.caption());assertEquals(1,reclaimed.metrics().contextTurns());assertTrue(reclaimed.epoch()>s.epoch());
+            assertThrows(ResponseStatusException.class,()->service.control("owner",s.assistId(),s.epoch(),"text_fallback"));
+            var takeover=service.control("owner",s.assistId(),reclaimed.epoch(),"producer_changed");
+            assertNull(takeover.caption());assertEquals(0,takeover.metrics().contextTurns());
+        }
+    }
     @Test void textFallbackKeepsConfirmedContextAndDeduplicationWithoutReplayingWork() {
         var clock=new TestClock();try(var service=new ConversateSessionService(clock)){
             var s=service.start("owner");var info=new ConversateQuestionPolicy.Utterance("info","info",1,true,"주제 정보를 이야기합니다.");
@@ -61,6 +73,19 @@ class ConversateSessionServiceTest {
             assertThrows(ResponseStatusException.class,()->service.acknowledge("e".repeat(64),id,epoch,version));
             assertThrows(ResponseStatusException.class,()->service.acknowledge("d".repeat(64),id,epoch,version+99));
             service.control("d".repeat(64),id,epoch,"pause");assertThrows(ResponseStatusException.class,()->service.acknowledge("d".repeat(64),id,epoch,version));output.dispose();
+        }
+    }
+    @Test void staleCaptionReceiptIsAnIdempotentNoOpAndNeverLoops() {
+        var clock=new TestClock();try(var service=new ConversateSessionService(clock)){
+            var s=service.start("owner");service.pollOutput("owner",s.assistId(),s.epoch(),"a".repeat(32));
+            var first=service.displayTest("owner",s.assistId(),s.epoch(),"첫 캡션");
+            var second=service.displayTest("owner",s.assistId(),s.epoch(),"갱신된 캡션");assertTrue(second.version()>first.version());
+            for(int i=0;i<20;i++)assertEquals(second.version(),service.acknowledge("owner",s.assistId(),s.epoch(),first.version(),"caption_rendered").version(),"stale receipt must never mutate state");
+            assertEquals(second.version(),service.acknowledge("owner",s.assistId(),s.epoch(),second.version(),"caption_rendered").version());
+            assertEquals(second.version(),service.acknowledge("owner",s.assistId(),s.epoch(),first.version(),"caption_rendered").version());
+            assertThrows(ResponseStatusException.class,()->service.acknowledge("owner",s.assistId(),s.epoch(),0,"caption_rendered"));
+            assertThrows(ResponseStatusException.class,()->service.acknowledge("owner",s.assistId(),s.epoch(),second.version()+99,"caption_rendered"));
+            assertThrows(ResponseStatusException.class,()->service.acknowledge("other",s.assistId(),s.epoch(),second.version(),"caption_rendered"));
         }
     }
     @Test void contextIsFinalOnlyBoundedExpiresAndClearsOnPause() throws Exception {

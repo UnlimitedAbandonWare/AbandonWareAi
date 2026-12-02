@@ -1,0 +1,15 @@
+{
+  "schemaVersion": "awx.codex-run-summary.v1",
+  "synthetic": true,
+  "note": "synthetic fixture — var/grokbot-codex-runs/ had no real runs on 2026-10-13",
+  "runDir": "var/grokbot-codex-runs/20261013-demo",
+  "brief": "PASTE_CODEX_demo_20261013.txt",
+  "startedAt": "2026-10-13T01:00:00+00:00",
+  "finishedAt": "2026-10-13T01:10:00+00:00",
+  "durationMs": 600000,
+  "exit": 1,
+  "eventWarnings": ["WARN demo warning"],
+  "eventErrors": ["demo error: quota exceeded"],
+  "turnFailed": "demo turn failed",
+  "lastMessageChars": 120
+}

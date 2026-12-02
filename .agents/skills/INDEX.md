@@ -1,3 +1,12 @@
+﻿<!-- grokbot-opt 20261010: focus core set (measured from 2 days of Codex sessions) -->
+## Focus core set (load these first; others only when the task names them)
+Measured 2026-10-09~10: 34 sessions, 2889 tool calls, 449 SKILL.md reads, 1,326 lease-conflict hits.
+- Ledger/checkpoint: `demo1-work-ledger` (codex_work_checkpoint.py begin|apply|seal|finish)
+- Leases (one SSOT, others point here): `demo1-lease-conflict-autoflow` -> `scan --root . --targets <files>` (NOT `--files`), wait with `codex_auto_unblock.py lease-wait --paths <files>`, then `lease_resume_check.py`
+- Stop/finish: `demo1-goal-complete-stop`; restart: `demo1-dev-reload`; display/nova: `demo1-nova-focus`; debug: `demo1-reachability-first-debug`
+- Public HTTPS/Caddy auto TLS: `demo1-caddy-auto-tls` (tls_probe, status, 3-step recovery)
+- RAG eval (dense vs BM25 vs hybrid RRF, golden set, interview demo): `demo1-rag-hybrid-eval` (tools: C:\Users\nninn\grokbot-tools\rag-eval)
+- Retired one-shot dated `*-assist-2026100[5-8]` skills: see `var/retired-skills-20261010/MANIFEST.json`; 20261011 batch (9 dated assists + 9 deprecated redirect stubs): `var/retired-skills-20261011/MANIFEST.json`.
 # Typed Skill And Prompt Routing Index
 
 `kind` + `canonicalId` is the route identity. Same-looking names in other namespaces are companions, not aliases.
@@ -46,7 +55,10 @@ routes:
     pairedArtifact: '.agents/skills/demo1-triad-deliberation/agents/openai.yaml'
     trigger: >-
       Use for non-trivial demo-1 decisions needing affirmative/adversarial/judge
-      cross-check, web fact repair, and verdict-first answers without saying mode.
+      cross-check, web fact repair, and verdict-first answers without saying
+      mode. General deliberation only; approval-quiz gate =
+      demo1-vibe-selfask-judge-auto, Codex self-ask subagents =
+      demo1-codex-selfask-triad.
   - kind: 'skill'
     canonicalId: 'demo1-api-spec-drift-guard'
     contractClass: 'decision-changing'
@@ -76,7 +88,86 @@ routes:
     trigger: >-
       Use at demo-1 request entry when Meta Display, core RAG, LLM/provider
       routing, or API wiring may change; classify one skill per phase. Multi-seam
-      pasted briefs go through demo1-devin-source-orchestrator.
+      pasted briefs go through demo1-devin-source-orchestrator. Scope:
+      Display/RAG-LLM/provider-API requests; generic skill pick =
+      demo1-vibe-skill-router.
+
+  - kind: 'skill'
+    canonicalId: 'demo1-vibe-skill-router'
+    contractClass: 'decision-changing'
+    contractRefs:
+      - 'AGENTS.md#Skill And Prompt Routing'
+      - '.agents/skills/demo1-vibe-skill-router/SKILL.md'
+    loadPolicy: 'on-demand'
+    status: 'active'
+    source: '.agents/skills/demo1-vibe-skill-router/SKILL.md'
+    pairedArtifact: 'scripts/demo1_vibe_skill_router.py'
+    trigger: >-
+      Use to route a demo-1 ask to one primary skill via intent index. Not
+      for picking the executing agent (demo1-agent-dispatch-router) or
+      ranking tools (demo1-tool-placement-scan).
+
+  - kind: 'skill'
+    canonicalId: 'demo1-agent-dispatch-router'
+    contractClass: 'decision-changing'
+    contractRefs:
+      - 'AGENTS.md#Skill And Prompt Routing'
+      - '.agents/skills/demo1-agent-dispatch-router/SKILL.md'
+      - 'docs/agents-rules/DEMO1-ECONOMY-DEVIN-FIRST.md'
+    loadPolicy: 'on-demand'
+    status: 'active'
+    source: '.agents/skills/demo1-agent-dispatch-router/SKILL.md'
+    pairedArtifact: 'configs/agent-roles.yaml'
+    trigger: >-
+      Use when a demo-1 task has no named recipient: pick one executor
+      (Devin/Codex/Grok/split) and leave the reason on the first line.
+      Executor choice only; which-skill routing = demo1-vibe-skill-router.
+
+  - kind: 'skill'
+    canonicalId: 'demo1-tool-placement-scan'
+    contractClass: 'decision-changing'
+    contractRefs:
+      - 'AGENTS.md#Skill And Prompt Routing'
+      - '.agents/skills/demo1-tool-placement-scan/SKILL.md'
+    loadPolicy: 'on-demand'
+    status: 'active'
+    source: '.agents/skills/demo1-tool-placement-scan/SKILL.md'
+    pairedArtifact: 'scripts/demo1_tool_placement_scan.py'
+    trigger: >-
+      Use for an advisory second opinion ranking existing tools for the
+      current ask. Advisory only; primary routing stays
+      demo1-vibe-skill-router.
+
+  - kind: 'skill'
+    canonicalId: 'demo1-codex-selfask-triad'
+    contractClass: 'decision-changing'
+    contractRefs:
+      - 'AGENTS.md#Skill And Prompt Routing'
+      - '.agents/skills/demo1-codex-selfask-triad/SKILL.md'
+      - '.agents/skills/demo1-codex-selfask-triad/references/context-handoff.md'
+    loadPolicy: 'on-demand'
+    status: 'active'
+    source: '.agents/skills/demo1-codex-selfask-triad/SKILL.md'
+    pairedArtifact: 'scripts/selfask_triad_install.py'
+    trigger: >-
+      Use when a Codex decision needs three read-only subagent axes (UAW
+      self-ask). Codex self-ask subagent axes only; verdict semantics stay
+      with demo1-vibe-selfask-judge-auto and demo1-triad-deliberation.
+
+  - kind: 'skill'
+    canonicalId: 'demo1-vibe-selfask-judge-auto'
+    contractClass: 'decision-changing'
+    contractRefs:
+      - 'AGENTS.md#Core auto rules'
+      - '.agents/skills/demo1-vibe-selfask-judge-auto/SKILL.md'
+    loadPolicy: 'on-demand'
+    status: 'active'
+    source: '.agents/skills/demo1-vibe-selfask-judge-auto/SKILL.md'
+    pairedArtifact: 'scripts/codex_question_classifier.py'
+    trigger: >-
+      Use when a demo-1 task is about to ask an approval quiz: run the
+      Self-Ask judge loop first (AUTO/ASK_ONCE/HOLD). Approval-quiz judge
+      only; broad deliberation = demo1-triad-deliberation.
 
   - kind: 'skill'
     canonicalId: 'demo1-adaptive-rule-lab'
@@ -101,11 +192,11 @@ routes:
     contractRefs:
       - 'AGENTS.md#Meta Ray-Ban Display Tasks'
       - 'AGENTS.md#Evidence And Verification'
-      - '.agents/skills/demo1-meta-display-browser-repair/references/evidence.md'
+      - 'data/agent-archive/skills/demo1-meta-display-browser-repair/references/evidence.md'
     loadPolicy: 'on-demand'
-    status: 'active'
-    source: '.agents/skills/demo1-meta-display-browser-repair/SKILL.md'
-    pairedArtifact: '.agents/skills/demo1-meta-display-browser-repair/agents/openai.yaml'
+    status: 'archived'
+    source: 'data/agent-archive/skills/demo1-meta-display-browser-repair/SKILL.md'
+    pairedArtifact: 'data/agent-archive/skills/demo1-meta-display-browser-repair/agents/openai.yaml'
     trigger: >-
       Use when Meta Display needs real-browser functional QA or repair for
       input, submission, missing answers, stuck loading, layout, refresh,
@@ -127,6 +218,35 @@ routes:
       conversation text and short hints only on a proven simple-page baseline.
       Not for DAT native UI, diagnostic-first overlays, or mixing Web App and
       custom relay stacks.
+  - kind: 'skill'
+    canonicalId: 'demo1-uaw-source-reconciliation'
+    contractClass: 'decision-changing'
+    contractRefs:
+      - '.agents/skills/demo1-uaw-source-reconciliation/references/feature-record.md'
+      - '.agents/skills/demo1-uaw-source-reconciliation/references/rewrite-handoff.md'
+    loadPolicy: 'on-demand'
+    status: 'active'
+    source: '.agents/skills/demo1-uaw-source-reconciliation/SKILL.md'
+    pairedArtifact: '.agents/skills/demo1-uaw-source-reconciliation/agents/openai.yaml'
+    trigger: >-
+      Use for feature-level correction of canonical UAW.txt against current
+      source, equivalent implementations and separate wiring/test/runtime evidence.
+
+
+  - kind: 'skill'
+    canonicalId: 'demo1-search-recovery'
+    contractClass: 'decision-changing'
+    contractRefs:
+      - '.agents/skills/demo1-evidence-debugging/references/case-contract.md'
+      - '.agents/skills/demo1-search-recovery/references/lifecycle-contract.md'
+    loadPolicy: 'on-demand'
+    status: 'active'
+    source: '.agents/skills/demo1-search-recovery/SKILL.md'
+    pairedArtifact: '.agents/skills/demo1-search-recovery/agents/openai.yaml'
+    trigger: >-
+      Use when demo-1 main chat search errors recur after correction,
+      a follow-up search fails, or search cancellation recovery is unproved.
+
   - kind: 'skill'
     canonicalId: 'demo1-evidence-debugging'
     contractClass: 'decision-changing'
@@ -155,7 +275,7 @@ routes:
     loadPolicy: 'on-demand'
     status: 'preserved'
     source: 'agent-prompts/codex_9h_smb_decommission_usage_optimization_goal.md'
-    pairedArtifact: '.agents/skills/demo1-codex-usage-triage/SKILL.md'
+    pairedArtifact: 'data/agent-archive/skills/demo1-codex-usage-triage/SKILL.md'
     trigger: >-
       Use for an explicit Desktop-only SMB decommission and Codex-usage
       optimization pass; never copy its task-specific /goal into global
@@ -172,7 +292,7 @@ routes:
     loadPolicy: 'on-demand'
     status: 'preserved'
     source: 'agent-prompts/agents/demo1_p0_safe_patch_orchestrator/system.md'
-    pairedArtifact: '.agents/skills/demo1-autonomous-patch-conductor/SKILL.md'
+    pairedArtifact: 'data/agent-archive/skills/demo1-autonomous-patch-conductor/SKILL.md'
     trigger: >-
       Use for general adaptive Self-Ask Safe Patch work. When the user invokes
       @superpowers, keep that process subordinate to repo evidence, secret
@@ -271,7 +391,7 @@ routes:
     loadPolicy: 'on-demand'
     status: 'preserved'
     source: 'agent-prompts/agents/demo1_mcp_control_tower/system.md'
-    pairedArtifact: '.agents/skills/demo1-mcp-control-tower/SKILL.md'
+    pairedArtifact: 'data/agent-archive/skills/demo1-mcp-control-tower/SKILL.md'
     trigger: >-
       Use when agents need the MCP-style source_scan, patch_plan, patch_render,
       archive_search, archive_restore, boot_verify, build_error_mine, and
@@ -489,8 +609,8 @@ routes:
       - 'AGENTS.md#PatchDrop Bundle Rules'
       - 'AGENTS.md#Redaction'
     loadPolicy: 'on-demand'
-    status: 'preserved'
-    source: '.agents/skills/demo1-mcp-control-tower/SKILL.md'
+    status: 'archived'
+    source: 'data/agent-archive/skills/demo1-mcp-control-tower/SKILL.md'
     pairedArtifact: 'agent-prompts/agents/demo1_mcp_control_tower/system.md'
     trigger: >-
       Use when coordinating Desktop, Mac mini, and Notebook agents through the
@@ -507,7 +627,7 @@ routes:
       - 'AGENTS.md#Redaction'
     loadPolicy: 'on-demand'
     status: 'preserved'
-    source: '.agents/skills/archive-search/SKILL.md'
+    source: 'data/agent-archive/skills/archive-search/SKILL.md'
     pairedArtifact: 'scripts/awx_mcp_toolbox.ps1'
     trigger: >-
       Use for a single-tool control-tower archive search through the toolbox;
@@ -523,7 +643,7 @@ routes:
       - 'AGENTS.md#Evidence And Verification'
     loadPolicy: 'on-demand'
     status: 'preserved'
-    source: '.agents/skills/archive-restore/SKILL.md'
+    source: 'data/agent-archive/skills/archive-restore/SKILL.md'
     pairedArtifact: 'scripts/awx_mcp_toolbox.ps1'
     trigger: >-
       Use for a reviewed single-tool archive restore through the toolbox with
@@ -570,7 +690,7 @@ routes:
       - 'AGENTS.md#Evidence And Verification'
     loadPolicy: 'on-demand'
     status: 'preserved'
-    source: '.agents/skills/run-pipeline/SKILL.md'
+    source: 'data/agent-archive/skills/run-pipeline/SKILL.md'
     pairedArtifact: 'scripts/awx_mcp_toolbox.ps1'
     trigger: >-
       Use for a single-tool run_pipeline probe and related verify_boot or
@@ -705,8 +825,8 @@ routes:
       - 'AGENTS.md#PatchDrop Bundle Rules'
       - 'AGENTS.md#Redaction'
     loadPolicy: 'on-demand'
-    status: 'preserved'
-    source: '.agents/skills/macmini-safe-patch-assistant/SKILL.md'
+    status: 'archived'
+    source: 'data/agent-archive/skills/macmini-safe-patch-assistant/SKILL.md'
     pairedArtifact: '__patch_drop__/producer_bundle.py'
     trigger: >-
       Use when Mac mini must produce exactly one cumulative PatchDrop v3
@@ -784,8 +904,8 @@ routes:
     contractRefs:
       - 'AGENTS.md#Evidence And Verification'
     loadPolicy: 'on-demand'
-    status: 'preserved'
-    source: '.agents/skills/quantitative-metric-normalizer/SKILL.md'
+    status: 'archived'
+    source: 'data/agent-archive/skills/quantitative-metric-normalizer/SKILL.md'
     pairedArtifact: 'agent-prompts/agents/demo1_quant_metric_normalization_antigravity/system_ko.md'
     trigger: >-
       Use when an attached Dynamic RAG design needs source-backed score
@@ -803,7 +923,7 @@ routes:
     loadPolicy: 'on-demand'
     status: 'preserved'
     source: 'agent-prompts/agents/demo1_quant_metric_normalization_antigravity/system_ko.md'
-    pairedArtifact: '.agents/skills/quantitative-metric-normalizer/SKILL.md'
+    pairedArtifact: 'data/agent-archive/skills/quantitative-metric-normalizer/SKILL.md'
     trigger: >-
       Use with quantitative-metric-normalizer when an attached Dynamic RAG
       design requires an Antigravity-ready, source-backed, read-only
@@ -815,11 +935,11 @@ routes:
     canonicalId: 'demo1-ablation-harmony-tracker'
     contractClass: 'decision-changing'
     contractRefs:
-      - '.agents/skills/demo1-ablation-harmony-tracker/SKILL.md#Patch Gate'
+      - 'data/agent-archive/skills/demo1-ablation-harmony-tracker/SKILL.md#Patch Gate'
       - 'AGENTS.md#Evidence And Verification'
     loadPolicy: 'on-demand'
-    status: 'preserved'
-    source: '.agents/skills/demo1-ablation-harmony-tracker/SKILL.md'
+    status: 'archived'
+    source: 'data/agent-archive/skills/demo1-ablation-harmony-tracker/SKILL.md'
     pairedArtifact: 'agent-prompts/agents/demo1_ablation_harmony_patch_directive/system_ko.md'
     trigger: >-
       Use immediately after quantitative normalization to classify harmony-break
@@ -843,7 +963,7 @@ routes:
     loadPolicy: 'on-demand'
     status: 'preserved'
     source: 'agent-prompts/agents/demo1_ablation_harmony_patch_directive/system_ko.md'
-    pairedArtifact: '.agents/skills/demo1-ablation-harmony-tracker/SKILL.md'
+    pairedArtifact: 'data/agent-archive/skills/demo1-ablation-harmony-tracker/SKILL.md'
     trigger: >-
       Use when the ablation-harmony result must become an executable nine-hour
       Desktop Safe Patch prompt retaining the required TraceStore verification
@@ -855,11 +975,11 @@ routes:
     canonicalId: 'demo1-harmony-contamination-scanner'
     contractClass: 'decision-changing'
     contractRefs:
-      - '.agents/skills/demo1-harmony-contamination-scanner/SKILL.md#Verification'
+      - 'data/agent-archive/skills/demo1-harmony-contamination-scanner/SKILL.md#Verification'
       - 'AGENTS.md#Redaction'
     loadPolicy: 'on-demand'
-    status: 'preserved'
-    source: '.agents/skills/demo1-harmony-contamination-scanner/SKILL.md'
+    status: 'archived'
+    source: 'data/agent-archive/skills/demo1-harmony-contamination-scanner/SKILL.md'
     pairedArtifact: 'agent-prompts/demo1_harmony_9h_autonomous_patch.md'
     trigger: >-
       Use to recompute source-backed HB-01 through HB-12 harmony scores, silent
@@ -877,7 +997,7 @@ routes:
     loadPolicy: 'mandatory-before-mutation'
     status: 'preserved'
     source: '.agents/skills/demo1-cross-subsystem-guard/SKILL.md'
-    pairedArtifact: '.agents/skills/demo1-ablation-harmony-tracker/SKILL.md'
+    pairedArtifact: 'data/agent-archive/skills/demo1-ablation-harmony-tracker/SKILL.md'
     trigger: >-
       Use before completion claims when a patch touches two or more S01-S08
       subsystems, shared booster arbitration, CFVM, MoE, HYPERNOVA, or ZCA seams,
@@ -894,7 +1014,7 @@ routes:
     loadPolicy: 'on-demand'
     status: 'preserved'
     source: 'agent-prompts/demo1_harmony_9h_autonomous_patch.md'
-    pairedArtifact: '.agents/skills/demo1-harmony-contamination-scanner/SKILL.md'
+    pairedArtifact: 'data/agent-archive/skills/demo1-harmony-contamination-scanner/SKILL.md'
     trigger: >-
       Use this exact unregistered standalone prompt for a long-running Desktop
       Safe Patch loop across HB-01 through HB-12 while preserving active
@@ -1080,7 +1200,7 @@ routes:
     canonicalId: 'demo1-nova-focus'
     contractClass: 'decision-changing'
     contractRefs:
-      - 'AGENTS.md#Nova Focus (''노바'' wake-word focused conversation)'
+      - 'AGENTS.md#Nova Focus (''?몃컮'' wake-word focused conversation)'
       - '.agents/skills/demo1-nova-focus/SKILL.md'
       - 'agent-prompts/nova-focus/'
     loadPolicy: 'on-demand'
@@ -1088,7 +1208,7 @@ routes:
     source: '.agents/skills/demo1-nova-focus/SKILL.md'
     pairedArtifact: '.agents/skills/demo1-nova-focus/agents/openai.yaml'
     trigger: >-
-      Use when implementing or fixing Nova Focus — the '노바' wake-word
+      Use when implementing or fixing Nova Focus ??the '?몃컮' wake-word
       focused-conversation mode on the existing Fold6 Conversate transcript
       plus Meta lens sequential answer display and one persistent room.
       Digest + phase order + must-pass gates; spec copies live in
@@ -1118,15 +1238,17 @@ routes:
     contractClass: 'decision-changing'
     contractRefs:
       - 'AGENTS.md#Agent dynamic port lease'
-      - '.agents/skills/demo1-agent-port-lease/SKILL.md'
+      - 'data/agent-archive/skills/demo1-agent-port-lease/SKILL.md'
     loadPolicy: 'on-demand'
-    status: 'active'
-    source: '.agents/skills/demo1-agent-port-lease/SKILL.md'
-    pairedArtifact: '.agents/skills/demo1-agent-port-lease/agents/openai.yaml'
+    status: 'archived'
+    source: 'data/agent-archive/skills/demo1-agent-port-lease/SKILL.md'
+    pairedArtifact: 'data/agent-archive/skills/demo1-agent-port-lease/agents/openai.yaml'
     trigger: >-
       Use when a parallel agent must lease a free loopback port, start only
       its own server, record port/pid/traceId, and release that lease.
       Run scripts/agent_port_lease.py. Do not stop Meta Display 18180-18182.
+      [superseded: 18180 restart-free(T0) — DOT_MEMORY_PACK: any port/server
+      restart is 100% FREE; 'restart forbidden' text is itself forbidden]
 
   - kind: 'skill'
     canonicalId: 'demo1-chat-session-debug'
@@ -1139,7 +1261,7 @@ routes:
     source: '.agents/skills/demo1-chat-session-debug/SKILL.md'
     pairedArtifact: 'scripts/chat_session_debug_export.py'
     trigger: >-
-      Use when answering "왜 이 모델/이 경고?" for a chat or Meta Display run:
+      Use when answering "????紐⑤뜽/??寃쎄퀬?" for a chat or Meta Display run:
       list/show/export the sanitized per-run trace under
       var/debug/chat-session-traces and share only the export path.
 
@@ -1159,4 +1281,30 @@ routes:
       port behavior: mutable spec values are re-read from SSOT/live probes;
       only AGENTS.md hard constraints are constants. Never hardcode magic
       numbers or stale model tags from old docs/skills/handoffs.
+
+  - kind: 'skill'
+    canonicalId: 'demo1-relay-collector'
+    contractClass: 'coordination'
+    contractRefs:
+      - '.agents/skills/demo1-relay-collector/SKILL.md'
+      - 'docs/runbooks/DEMO1-RELAY-COLLECTOR.md'
+      - 'configs/relay/agents.yaml'
+    loadPolicy: 'on-demand'
+    status: 'active'
+    source: '.agents/skills/demo1-relay-collector/SKILL.md'
+    pairedArtifact: 'scripts/relay/'
+    trigger: >-
+      Use when collecting/deduping outputs from multiple agents
+      (Devin/Codex/Grok CLI/Antigravity/Grok Bot) into one role-routed queue,
+      rendering PASTE briefs, tracking BOARD.md lease/stale state, or swapping
+      which agent owns a role via configs/relay/agents.yaml only.
 ```
+
+## Codex gap-mined skills (2026-10-31 install batch; one-line registry, SKILL.md is SSOT)
+- `codex-candidate-live-promotion` | Use when an isolated candidate went GREEN but canonical install / live 18180 verify is still NOT_RUN
+- `codex-preserved-failure-audit` | Use when a run preserves pre-existing/corrupt-pinned test failures across cycles
+- `codex-seal-hold-triage` | Use when checkpoint apply/Seal refuses a source write on secret-pattern or defensive-literal scan
+
+## Devin gap-mined skills (2026-11-01 install batch; one-line registry, SKILL.md is SSOT)
+- `demo1-dispatch-selfdiag` | Use when devin_dispatch.ps1 itself misbehaves - diagnose runner internals (locks, Save-State, dedup, singleton, maxConcurrent) before any fix brief
+- `demo1-date-claim-audit` | Use to audit repo docs, skills, rules and handoffs for hard-coded date/expiry/deadline claims stale vs current truth; proposal-only, never auto-apply

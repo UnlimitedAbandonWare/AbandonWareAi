@@ -20,6 +20,21 @@ import java.util.function.*;
 @Service
 @ConditionalOnProperty(name="conversate.enabled",havingValue="true")
 public final class ConversateCloudStt {
+    /** Immutable start policy. Null retains the configured legacy route. */
+    public record StreamPolicy(String engine,boolean fallbackAllowed,List<String> allowedFallbacks,String language){
+        public StreamPolicy(String engine,boolean fallbackAllowed,List<String> allowedFallbacks){this(engine,fallbackAllowed,allowedFallbacks,null);}
+        public StreamPolicy{
+            engine=engine==null?"auto":engine;
+            if(!Set.of("auto","local","soniox","deepgram").contains(engine))throw new IllegalArgumentException("stt_engine_invalid");
+            allowedFallbacks=allowedFallbacks==null?List.of():List.copyOf(allowedFallbacks);
+            if(allowedFallbacks.size()>2||new LinkedHashSet<>(allowedFallbacks).size()!=allowedFallbacks.size()
+                ||allowedFallbacks.stream().anyMatch(p->!Set.of("soniox","deepgram").contains(p))
+                ||!fallbackAllowed&&!allowedFallbacks.isEmpty())throw new IllegalArgumentException("stt_fallback_invalid");
+            if("local".equals(engine)&&(fallbackAllowed||!allowedFallbacks.isEmpty()))throw new IllegalArgumentException("stt_local_fallback_unsupported");
+            if(language!=null&&!Set.of("ko","en").contains(language))throw new IllegalArgumentException("stt_language_unsupported");
+            if("en".equals(language)&&(!"soniox".equals(engine)||allowedFallbacks.stream().anyMatch(p->!"soniox".equals(p))))throw new IllegalArgumentException("stt_language_unsupported");
+        }
+    }
     private final DeepgramSttService service;private final ConversateSttBudget budget;private final ObjectMapper json;
     private final SonioxSttService soniox;private final String provider;private final boolean localFirst;
     private final LongSupplier nanos;private final Duration deadline,cooldown;
@@ -31,10 +46,7 @@ public final class ConversateCloudStt {
     @Autowired(required=false) private ConversateSttAccounts accounts;
     @Autowired(required=false) private SonioxSidecarManager sidecar;
     @Autowired(required=false) private com.example.lms.debug.ApiFailureRecorder apiFailureRecorder;
-    @Autowired(required=false) private com.example.lms.agent.GroqFreeTierGuard groqGuard;
     @Autowired(required=false) private com.example.lms.learning.gemini.GeminiGateway gemini;
-    @Autowired(required=false) private org.springframework.core.env.Environment environment;
-    @Autowired(required=false) private org.springframework.web.reactive.function.client.WebClient.Builder webClientBuilder;
     @org.springframework.beans.factory.annotation.Value("${conversate.asr.cloud.utterance-provider:legacy}") private String utteranceProvider="legacy";
     @org.springframework.beans.factory.annotation.Value("${soniox.stt.region:${SONIOX_STT_REGION:us}}") private String sonioxRegion="us";
     private volatile String selectedProvider;
@@ -60,47 +72,65 @@ public final class ConversateCloudStt {
     private boolean auto(){return "auto".equals(provider)||"auto".equals(routingMode);}
     private boolean providerConfigured(String name){return name.equals("soniox")?soniox!=null&&soniox.isConfigured():service!=null&&service.isConfigured();}
     boolean configured(){return "economy".equals(provider)||localFirst&&"economy".equals(utteranceProvider)?economyConfigured():(auto()?providerConfigured("soniox")||providerConfigured("deepgram"):providerConfigured(provider))&&budget.configured()&&validRates();}
-    private String groqKey(){return environment==null?"":environment.getProperty("GROQ_API_KEY","");}
-    private boolean economyConfigured(){return groqGuard!=null&&groqGuard.speechVerified(groqKey())||gemini!=null&&gemini.speechConfigured()&&budget.configured();}
+    boolean configured(StreamPolicy policy){
+        if(policy==null)return configured();
+        if("local".equals(policy.engine())||!budget.configured()||!validRates())return false;
+        return ("auto".equals(policy.engine())?(providerConfigured("soniox")||providerConfigured("deepgram")):providerConfigured(policy.engine()))
+            ||policy.fallbackAllowed()&&policy.allowedFallbacks().stream().anyMatch(this::providerConfigured);
+    }
+    private boolean economyConfigured(){return gemini!=null&&gemini.speechConfigured()&&budget.configured();}
     private boolean validRates(){return deepgramRate>0&&deepgramRate<=8000&&sonioxRate>0&&sonioxRate<=8000;}
-    private Map<String,Long> rates(){return Map.of("deepgram",deepgramRate,"soniox",sonioxRate,"groq",0L,"gemini",8000L);}
-    private String model(String name){return switch(name){case "groq"->"whisper-large-v3-turbo";case "gemini"->com.example.lms.learning.gemini.GeminiGateway.SPEECH_MODEL;case "soniox"->soniox==null?"not_observed":Objects.toString(soniox.model(),"not_observed");default->"nova-3";};}
+    private Map<String,Long> rates(){return Map.of("deepgram",deepgramRate,"soniox",sonioxRate,"gemini",8000L);}
+    private String model(String name){return switch(name){case "gemini"->com.example.lms.learning.gemini.GeminiGateway.SPEECH_MODEL;case "soniox"->soniox==null?"not_observed":Objects.toString(soniox.model(),"not_observed");default->"nova-3";};}
     public synchronized Map<String,Object> diagnostics(){
         var view=new LinkedHashMap<String,Object>();String selected=selectedProvider;
         view.put("provider",provider);view.put("selectedProvider",selected);view.put("routing",auto()?"auto":"fixed");
-        view.put("model",model(selected));view.put("language",Set.of("groq","gemini").contains(selected)?"original_audio":selected.equals("soniox")?"ko,en":"ko");
+        view.put("model",model(selected));view.put("language","gemini".equals(selected)?"original_audio":selected.equals("soniox")?"ko,en":"ko");
         view.put("configured",configured());view.put("state",busy?"IN_FLIGHT":routing.circuit(selected));view.put("errors",routing.errors(selected));view.put("reason",routing.reason(selected));
         view.put("health","not_proven_by_configuration");view.put("disabledReason",configured()?"":"configuration_or_budget");
         var providers=new LinkedHashMap<String,Object>();
         routing.view(rates()).forEach((p,value)->{var row=new LinkedHashMap<String,Object>((Map<String,Object>)value);row.put("model",model(p));row.put("region",p.equals("soniox")&&Set.of("us","eu","jp","in").contains(sonioxRegion)?sonioxRegion:"not_observed");providers.put(p,Map.copyOf(row));});
-        view.put("groqFreeOnly",true);view.put("groqQuotaScope","shared_app_reservations_not_organization_balance");
-        view.put("groqDisabledReason",groqGuard==null?"groq_free_guard_unavailable":groqGuard.disabledReason("whisper-large-v3-turbo",groqKey()));
         view.put("providers",Map.copyOf(providers));view.put("accounts",accounts==null?Map.of("enabled",false):accounts.diagnostics());
         return Map.copyOf(view);
     }
     public ConversateSttBudget.View budgetView()throws IOException{return budget.view();}
-    private synchronized Ticket enter(double seconds)throws IOException {
-        if(!configured())throw new IOException("stt_cloud_unavailable");
+    private Ticket enter(double seconds)throws IOException{return enter(seconds,null);}
+    private synchronized Ticket enter(double seconds,StreamPolicy policy)throws IOException {
+        if(!configured(policy))throw new IOException("stt_cloud_unavailable");
         if(busy)throw new IOException("stt_cloud_busy");
         if(accounts!=null)accounts.refreshIfDue();
-        List<String> candidates=(auto()?List.of("soniox","deepgram"):List.of(provider)).stream()
+        List<String> candidates;
+        if(policy==null){
+            candidates=(auto()?List.of("soniox","deepgram"):List.of(provider)).stream()
                 .filter(this::providerConfigured).filter(p->accounts==null||!accounts.exhausted(p)).toList();
-        candidates=routing.order(candidates,seconds,rates());
+            candidates=routing.order(candidates,seconds,rates());
+        }else{
+            var admitted=List.of("soniox","deepgram").stream().filter(this::providerConfigured)
+                .filter(p->accounts==null||!accounts.exhausted(p)).filter(routing::admitted).toList();
+            var ordered=new LinkedHashSet<String>();
+            if("auto".equals(policy.engine()))routing.order(admitted,seconds,rates()).stream().findFirst().ifPresent(ordered::add);
+            else if(admitted.contains(policy.engine()))ordered.add(policy.engine());
+            if(policy.fallbackAllowed())policy.allowedFallbacks().stream().filter(admitted::contains).forEach(ordered::add);
+            candidates=List.copyOf(ordered);
+        }
         if(candidates.isEmpty())throw new IOException("stt_circuit_or_funds_unavailable");
-        busy=true;return new Ticket(candidates);
+        busy=true;return new Ticket(candidates,policy);
     }
     private final class Ticket implements AutoCloseable {
         final List<String> candidates;
+        final StreamPolicy policy;
+        volatile String selected;
         final long deadlineNanos=System.nanoTime()+deadline.toNanos();
         private final AtomicBoolean closed=new AtomicBoolean();
-        Ticket(List<String> candidates){this.candidates=candidates;}
+        Ticket(List<String> candidates,StreamPolicy policy){this.candidates=candidates;this.policy=policy;this.selected=candidates.get(0);}
         synchronized ConversateSttRouting.Attempt attempt(String name,long seconds)throws IOException{
             return attempt(name,seconds,false);
         }
         synchronized ConversateSttRouting.Attempt attempt(String name,long seconds,boolean streaming)throws IOException{
             if(closed.get())throw new IOException("stt_cancelled");
             // Every alternate attempt reserves independently. Unknown charges are never refunded.
-            budget.reserve(seconds);selectedProvider=name;return routing.begin(name,rates().get(name),streaming?"pcm_stream":"complete_utterance");
+            budget.reserve(seconds);selected=name;if(policy==null)selectedProvider=name;
+            return routing.begin(name,rates().get(name),streaming?"pcm_stream":"complete_utterance");
         }
         public synchronized void close(){if(closed.compareAndSet(false,true))synchronized(ConversateCloudStt.this){busy=false;}}
     }
@@ -114,25 +144,40 @@ public final class ConversateCloudStt {
     private static boolean retryable(Throwable error){
         if(error instanceof java.util.concurrent.TimeoutException)return true;
         String value=Objects.toString(error.getMessage(),"");
-        return value.matches("(deepgram|soniox):(http_(401|402|403|408|429|5[0-9]{2})|timeout|transport_error|auth_failed|quota_exceeded|rate_limited|provider_error|unexpected_close)");
+        return value.matches("(deepgram|soniox):(http_(402|408|5[0-9]{2})|timeout|transport_error|quota_exceeded|provider_error|unexpected_close)");
     }
     ConversateAsrBridge.Transport openStream(Consumer<JsonNode> events,Consumer<String> failure)throws IOException {
-        Ticket ticket=enter(streamSeconds());
+        return openStream(events,failure,null);
+    }
+    ConversateAsrBridge.Transport openStream(Consumer<JsonNode> events,Consumer<String> failure,StreamPolicy policy)throws IOException {
+        Ticket ticket=enter(streamSeconds(),policy);
         try {
             String first=ticket.candidates.get(0);
             var initial=ticket.attempt(first,streamSeconds()+1,true); // A denied first reservation must not enter failover.
             Consumer<JsonNode> receive=event->{
-                if(event instanceof com.fasterxml.jackson.databind.node.ObjectNode object&&!ticket.candidates.get(0).equals(selectedProvider)&&"sidecar_failed_legacy".equals(object.path("runtime").path("reason").asText()))object.with("runtime").put("reason","cloud_provider_fallback");
+                if(event instanceof com.fasterxml.jackson.databind.node.ObjectNode object){
+                    var runtime=object.with("runtime");
+                    if(!ticket.candidates.get(0).equals(ticket.selected)&&"sidecar_failed_legacy".equals(runtime.path("reason").asText()))runtime.put("reason","cloud_provider_fallback");
+                    if(policy!=null){
+                        boolean changed=!first.equals(ticket.selected);
+                        boolean unavailable=!"auto".equals(policy.engine())&&!policy.engine().equals(first);
+                        runtime.put("requestedEngine",policy.engine()).put("fallbackAllowed",policy.fallbackAllowed())
+                            .put("fallbackCount",changed||unavailable?1:0)
+                            .put("fallbackReason",changed?"provider_failure":unavailable?"provider_unavailable":
+                                "sidecar_failed_legacy".equals(runtime.path("reason").asText())?"transport_failure":"none");
+                    }
+                }
                 events.accept(event);
             };
             var notified=new AtomicBoolean();
             Consumer<String> failed=why->{ticket.close();if(notified.compareAndSet(false,true))failure.accept(why);};
-            ConversateAsrBridge.Factory primary=(e,f)->openSelectedProvider(ticket,first,initial,e,why->{if(streamRetryable(why))f.accept(why);else failed.accept(why);});
-            ConversateAsrBridge.Transport transport;
-            if(ticket.candidates.size()==2){
-                String second=ticket.candidates.get(1);
-                transport=new FailoverAsrTransport(json,primary,(e,f)->{synchronized(ticket){return openSelectedProvider(ticket,second,ticket.attempt(second,streamSeconds()+1,true),e,f);}},receive,failed);
-            }else transport=primary.launch(receive,failed);
+            // One retryable-failure retry on the same provider, then the configured alternate.
+            // A retryable reason reaches the failover callback; anything else is terminal now.
+            ConversateAsrBridge.Factory primary=(e,f)->openSelectedProvider(ticket,first,initial,e,f);
+            ConversateAsrBridge.Factory retry=(e,f)->{synchronized(ticket){return openSelectedProvider(ticket,first,ticket.attempt(first,streamSeconds()+1,true),e,f);}};
+            ConversateAsrBridge.Factory alternate=ticket.candidates.size()>1?(e,f)->{String name=ticket.candidates.get(1);synchronized(ticket){return openSelectedProvider(ticket,name,ticket.attempt(name,streamSeconds()+1,true),e,f);}}:null;
+            ConversateAsrBridge.Transport transport=new FailoverAsrTransport(json,primary,
+                alternate==null?retry:(e,f)->new FailoverAsrTransport(json,retry,alternate,e,f,ConversateCloudStt::streamRetryable),receive,failed,ConversateCloudStt::streamRetryable);
             var timer=Mono.delay(Duration.ofSeconds(streamSeconds())).subscribe(ignored->{if(!ticket.closed.get()){transport.close().whenComplete((v,e)->ticket.close());failed.accept("ASR_CAPTURE_LIMIT");}});
             return new ConversateAsrBridge.Transport(){
                 public void send(String line)throws IOException{transport.send(line);}
@@ -143,20 +188,21 @@ public final class ConversateCloudStt {
         }catch(Exception failed){ticket.close();if(failed instanceof IOException io)throw io;throw new IOException("stt_cloud_unavailable");}
     }
     private ConversateAsrBridge.Transport openSelectedProvider(Ticket ticket,String name,ConversateSttRouting.Attempt initial,Consumer<JsonNode> events,Consumer<String> failure)throws IOException{
-        if(!name.equals("soniox")||sidecar==null||!sidecar.configured())return openProvider(name,initial,false,events,failure);
+        String language=ticket.policy==null?null:ticket.policy.language();
+        if(!name.equals("soniox")||sidecar==null||!sidecar.configured())return openProvider(name,initial,false,events,failure,language);
         // Node and Java are two transports for the same provider. Both attempts remain under this ticket.
-        return new FailoverAsrTransport(json,(e,f)->openProvider(name,initial,true,e,f),(e,f)->{
+        return new FailoverAsrTransport(json,(e,f)->openProvider(name,initial,true,e,f,language),(e,f)->{
             synchronized(ticket){
                 ConversateSttRouting.Attempt next;
                 try{next=ticket.attempt(name,streamSeconds()+1,true);}catch(IOException denied){ticket.close();String reason=Objects.toString(denied.getMessage(),"");failure.accept(reason.matches("stt_budget_(exhausted|unavailable|invalid|busy|ledger_limit)")?"ASR_"+reason.substring(4).toUpperCase(Locale.ROOT):"ASR_BUDGET_UNAVAILABLE");throw denied;}
-                return openProvider(name,next,false,e,f);
+                return openProvider(name,next,false,e,f,language);
             }
         },events,failure,why->"ASR_SIDECAR_FAILED".equals(why));
     }
     private static boolean streamRetryable(String reason){
-        return reason!=null&&(reason.matches("ASR_(FALLBACK_UNAVAILABLE|STREAM_FAILED|STREAM_ENDED|HTTP_(401|402|403|408|429|5[0-9]{2})|TIMEOUT|TRANSPORT_ERROR|AUTH_FAILED|QUOTA_EXCEEDED|RATE_LIMITED|PROVIDER_ERROR|UNEXPECTED_CLOSE)")||retryable(new IOException(reason)));
+        return reason!=null&&(reason.matches("ASR_(FALLBACK_UNAVAILABLE|STREAM_FAILED|STREAM_ENDED|HTTP_(402|408|5[0-9]{2})|TIMEOUT|TRANSPORT_ERROR|PROVIDER_ERROR|UNEXPECTED_CLOSE)")||retryable(new IOException(reason)));
     }
-    private ConversateAsrBridge.Transport openProvider(String name,ConversateSttRouting.Attempt attempt,boolean nativeSoniox,Consumer<JsonNode> events,Consumer<String> failure)throws IOException{
+    private ConversateAsrBridge.Transport openProvider(String name,ConversateSttRouting.Attempt attempt,boolean nativeSoniox,Consumer<JsonNode> events,Consumer<String> failure,String language)throws IOException{
         try{
             Consumer<JsonNode> receive=event->{
                 if("ready".equals(event.path("type").asText()))attempt.connected();
@@ -164,9 +210,11 @@ public final class ConversateCloudStt {
                     attempt.success();
                     if(apiFailureRecorder!=null)try{
                         apiFailureRecorder.recordSuccess(name,"soniox".equals(name)?(soniox!=null?soniox.model():"unconfirmed"):"nova-3");
-                    }catch(RuntimeException ignored){}
+                    }catch(RuntimeException ignored){System.getLogger(ConversateCloudStt.class.getName()).log(System.Logger.Level.DEBUG,"stt success record write failed",ignored);}
                 }
-                if(event instanceof com.fasterxml.jackson.databind.node.ObjectNode object)object.set("runtime",json.createObjectNode().put("provider",name).put("device","remote").put("reason","primary").put("transport",nativeSoniox?"node_sdk":"java_ws"));events.accept(event);
+                if(event instanceof com.fasterxml.jackson.databind.node.ObjectNode object)object.set("runtime",json.createObjectNode()
+                    .put("provider",name).put("model",model(name)).put("modelEvidence","configured_provider_model")
+                    .put("device","remote").put("reason","primary").put("transport",nativeSoniox?"node_sdk":"java_ws"));events.accept(event);
             };
             Consumer<String> failed=why->{
                 if(apiFailureRecorder!=null&&nativeSoniox){
@@ -176,7 +224,7 @@ public final class ConversateCloudStt {
                 }
                 attempt.failure(reason(new IOException(why)));attempt.close();failure.accept(why);
             };
-            ConversateAsrBridge.Transport transport=nativeSoniox?sidecar.connectAdmittedStream(receive,failed):name.equals("soniox")?new SonioxAsrTransport(json,soniox,receive,failed):new DeepgramAsrTransport(json,service,receive,failed);
+            ConversateAsrBridge.Transport transport=nativeSoniox?(language==null?sidecar.connectAdmittedStream(receive,failed):sidecar.connectAdmittedStream(receive,failed,language)):name.equals("soniox")?new SonioxAsrTransport(json,soniox,receive,failed,language):new DeepgramAsrTransport(json,service,receive,failed);
             return new ConversateAsrBridge.Transport(){
                 public void send(String line)throws IOException{
                     // Validate/count locally without retaining a second PCM buffer.
@@ -202,57 +250,29 @@ public final class ConversateCloudStt {
             return first;
         },Ticket::close,true);
     }
-    /** Complete segments only. Admission fallback happens before the first wire request; no audio retry ladder. */
+    /** Complete segments only. Reserve the existing budget before the Gemini call. */
     private Mono<String> transcribeEconomy(byte[] pcm) {
         if(pcm==null||pcm.length<640||pcm.length>512000||pcm.length%640!=0)return Mono.error(new IOException("stt_audio_limit"));
         if(digitalSilence(pcm))return Mono.just("");
         return Mono.defer(()->{
             synchronized(this){if(busy)return Mono.error(new IOException("stt_cloud_busy"));busy=true;}
-            String name="gemini";com.example.lms.agent.GroqFreeTierGuard.Reservation reservation=null;
-            if(groqGuard!=null&&groqGuard.speechVerified(groqKey())&&webClientBuilder!=null){
-                try{reservation=groqGuard.reserve("whisper-large-v3-turbo",groqKey(),0,(pcm.length+31999)/32000);name="groq";}
-                catch(IOException unavailable){/* No wire attempt occurred; select the existing paid fallback once. */}
-            }
             try{
-                if(name.equals("gemini")){
-                    if(gemini==null||!gemini.speechConfigured())throw new IOException("stt_economy_unavailable");
-                    // Existing budget units are conservative reservation-seconds, not billed audio.
-                    // 30 units reserve $0.004: covers <=16s audio + prompt + 1024 output tokens
-                    // at official 2026-09-17 Flash-Lite $0.30/$2.50 per million token prices.
-                    budget.reserve(30);
-                }
-                selectedProvider=name;byte[] wav=wav(pcm);String selected=name;
-                var attempt=routing.begin(name,name.equals("groq")?0:8000,"complete_utterance");attempt.audio(pcm.length);
-                Mono<String> wire=name.equals("groq")?groqSpeech(wav,reservation):gemini.transcribeAudio(wav);
+                if(gemini==null||!gemini.speechConfigured())throw new IOException("stt_economy_unavailable");
+                // The existing conservative budget is in reservation-seconds.
+                budget.reserve(30);
+                selectedProvider="gemini";
+                byte[] wav=wav(pcm);
+                var attempt=routing.begin("gemini",8000,"complete_utterance");
+                attempt.audio(pcm.length);
+                Mono<String> wire=Mono.defer(()->gemini.transcribeAudio(wav));
                 return wire.doOnSuccess(text->{attempt.connected();attempt.success();
                         if(apiFailureRecorder!=null)try{
-                            apiFailureRecorder.recordSuccess(selected,
-                                    selected.equals("groq")?"whisper-large-v3-turbo":com.example.lms.learning.gemini.GeminiGateway.SPEECH_MODEL);
-                        }catch(RuntimeException ignored){}})
-                    .doOnError(error->{attempt.failure("speech_failed");if(apiFailureRecorder!=null)apiFailureRecorder.recordSignal(selected,
-                        selected.equals("groq")?"whisper-large-v3-turbo":com.example.lms.learning.gemini.GeminiGateway.SPEECH_MODEL,"speech_failed");})
+                            apiFailureRecorder.recordSuccess("gemini",model("gemini"));
+                        }catch(RuntimeException ignored){System.getLogger(ConversateCloudStt.class.getName()).log(System.Logger.Level.DEBUG,"conversate stt success record failed",ignored);}})
+                    .doOnError(error->{attempt.failure("speech_failed");if(apiFailureRecorder!=null)apiFailureRecorder.recordSignal("gemini",model("gemini"),"speech_failed");})
                     .doFinally(signal->{Arrays.fill(wav,(byte)0);attempt.close();synchronized(this){busy=false;}});
             }catch(Exception denied){synchronized(this){busy=false;}return Mono.error(denied);}
         });
-    }
-    private Mono<String> groqSpeech(byte[] wav,com.example.lms.agent.GroqFreeTierGuard.Reservation reservation){
-        var parts=new org.springframework.http.client.MultipartBodyBuilder();
-        parts.part("file",new org.springframework.core.io.ByteArrayResource(wav){@Override public String getFilename(){return "segment.wav";}}).contentType(org.springframework.http.MediaType.parseMediaType("audio/wav"));
-        parts.part("model","whisper-large-v3-turbo");parts.part("response_format","verbose_json");parts.part("temperature","0");
-        var observed=new AtomicBoolean();
-        return webClientBuilder.clone().baseUrl("https://api.groq.com").build().post().uri("/openai/v1/audio/transcriptions")
-            .headers(headers->headers.setBearerAuth(groqKey())).header("User-Agent","AWX-Synthetic-STT/1.0")
-            .contentType(org.springframework.http.MediaType.MULTIPART_FORM_DATA).bodyValue(parts.build())
-            .exchangeToMono(response->{
-                int code=response.statusCode().value();groqGuard.observe(reservation,code,response.headers().asHttpHeaders());observed.set(true);
-                if(code!=200)return response.releaseBody().then(Mono.error(new IOException("groq_speech_http_"+code)));
-                return response.bodyToMono(JsonNode.class).flatMap(payload->{
-                    String text=payload.path("text").asText("").strip();
-                    if(text.length()>2048||!payload.path("text").isTextual())return Mono.error(new IOException("groq_speech_invalid_response"));
-                    return Mono.just(text);
-                }).switchIfEmpty(Mono.error(new IOException("groq_speech_empty_response")));
-            }).timeout(Duration.ofSeconds(4)).onErrorMap(error->error instanceof IOException?error:new IOException("groq_speech_transport_error"))
-            .doFinally(signal->{if(!observed.get())groqGuard.observe(reservation,0,Map.of());});
     }
     static boolean digitalSilence(byte[] pcm){
         // Only suppress an effectively zero PCM signal; this is not a claim of general noise recognition.

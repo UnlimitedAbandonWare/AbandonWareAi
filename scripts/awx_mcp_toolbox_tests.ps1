@@ -582,7 +582,7 @@ function Test-McpNodeSetupRendersProducerLocalConfig {
             Assert-True "mcp node setup records source isolation pass" ($setup.Json.sourceIsolation.guard -eq "PASS" -and $setup.Json.sourceIsolation.sourceRootKind -eq "local-worktree") "json=$($setup.Raw)"
             Assert-True "mcp node setup config uses source root cwd" ([IO.Path]::GetFullPath($server.cwd) -eq [IO.Path]::GetFullPath($sourceRoot)) "cwd=$($server.cwd) sourceRoot=$sourceRoot"
             Assert-True "mcp node setup config points to stdio server" ((@($server.args) -join " ") -match "scripts[/\\]awx_mcp_stdio_server.py") "args=$(@($server.args) -join ' ')"
-            Assert-True "mcp node setup keeps env names only" (@($config.allowedEnvRefs) -contains "NAVER_KEYS" -and @($config.allowedEnvRefs) -contains "NAVER_CLIENT_ID" -and @($config.allowedEnvRefs) -contains "NAVER_CLIENT_SECRET") "allowedEnvRefs=$($config.allowedEnvRefs -join ',')"
+            Assert-True "mcp node setup keeps env names only" (@($config.allowedEnvRefs) -contains "NAVER_APIHUB_CLIENT_ID" -and @($config.allowedEnvRefs) -contains "NAVER_APIHUB_CLIENT_SECRET" -and @($config.allowedEnvRefs) -notcontains "NAVER_CLIENT_ID") "allowedEnvRefs=$($config.allowedEnvRefs -join ',')"
             Assert-True "mcp node setup output has no secret-like values" (-not (Test-HasSecretLikeValue ($setup.Raw + $configText))) "raw=$($setup.Raw)"
             Assert-True "mcp node setup writes audit log" (Test-Path -LiteralPath $audit) "missing $audit"
             if (Test-Path -LiteralPath $audit) {
@@ -5954,7 +5954,7 @@ function Test-ProducerCommandPlanRendersExternalNodeCommands {
             Assert-True "producer_command_plan writes producer handoff proof path" ($plan.Json.handoffProofPath -match "external-node-proof.*macmini-producer-handoff.json") "handoffProofPath=$($plan.Json.handoffProofPath)"
             Assert-True "producer_command_plan writes Desktop evidence handoff path" ($plan.Json.desktopEvidencePath -match "data/agent-handoff/mcp-control-tower/macmini-node-smoke.json") "desktopEvidencePath=$($plan.Json.desktopEvidencePath)"
             Assert-True "producer_command_plan exposes node smoke query hash" ($plan.Json.nodeSmokeQueryHash -match "^[a-f0-9]{64}$") "nodeSmokeQueryHash=$($plan.Json.nodeSmokeQueryHash)"
-            Assert-True "producer_command_plan includes env-name-only hints" (@($plan.Json.allowedEnvRefs) -contains "NAVER_KEYS" -and @($plan.Json.allowedEnvRefs) -contains "NAVER_CLIENT_ID" -and @($plan.Json.allowedEnvRefs) -contains "NAVER_CLIENT_SECRET") "allowedEnvRefs=$($plan.Json.allowedEnvRefs -join ',')"
+            Assert-True "producer_command_plan includes env-name-only hints" (@($plan.Json.allowedEnvRefs) -contains "NAVER_APIHUB_CLIENT_ID" -and @($plan.Json.allowedEnvRefs) -contains "NAVER_APIHUB_CLIENT_SECRET" -and @($plan.Json.allowedEnvRefs) -notcontains "NAVER_CLIENT_ID") "allowedEnvRefs=$($plan.Json.allowedEnvRefs -join ',')"
             Assert-True "producer_command_plan does not emit secret-like values" (-not (Test-HasSecretLikeValue $plan.Raw)) "raw=$($plan.Raw)"
             $commandText = $plan.Json.commands -join "`n"
             $setupIndex = Get-ToolInvocationIndex $commandText "awx_mcp_node_setup.py"
@@ -6042,7 +6042,7 @@ function Test-DesktopDispatchPacketRendersBothProducerPackets {
             Assert-True "desktop_dispatch_packet keeps Desktop proof pending" ($packet.Json.desktopFinalProof -eq "evidence_needed") "desktopFinalProof=$($packet.Json.desktopFinalProof)"
             Assert-True "desktop_dispatch_packet records visible macmini source root" (($packet.Json.packets | Where-Object { $_.nodeRole -eq "macmini" } | Select-Object -First 1).desktopSourceRootExists -eq $true) "packets=$($packet.Raw)"
             Assert-True "desktop_dispatch_packet records visible notebook source root" (($packet.Json.packets | Where-Object { $_.nodeRole -eq "notebook" } | Select-Object -First 1).desktopSourceRootExists -eq $true) "packets=$($packet.Raw)"
-            Assert-True "desktop_dispatch_packet emits env names only" (@($packet.Json.allowedEnvRefs) -contains "NAVER_KEYS" -and @($packet.Json.allowedEnvRefs) -contains "NAVER_CLIENT_ID" -and @($packet.Json.allowedEnvRefs) -contains "NAVER_CLIENT_SECRET") "allowedEnvRefs=$($packet.Json.allowedEnvRefs -join ',')"
+            Assert-True "desktop_dispatch_packet emits env names only" (@($packet.Json.allowedEnvRefs) -contains "NAVER_APIHUB_CLIENT_ID" -and @($packet.Json.allowedEnvRefs) -contains "NAVER_APIHUB_CLIENT_SECRET" -and @($packet.Json.allowedEnvRefs) -notcontains "NAVER_CLIENT_ID") "allowedEnvRefs=$($packet.Json.allowedEnvRefs -join ',')"
             Assert-True "desktop_dispatch_packet does not emit secret-like values" (-not (Test-HasSecretLikeValue $packet.Raw)) "raw=$($packet.Raw)"
         }
     } finally {
@@ -6699,10 +6699,13 @@ function Test-SourceScanRedactsSecretLikeContent {
     try {
         Set-Content -LiteralPath (Join-Path $tmp "main\java\a\App.java") -Encoding UTF8 -Value "package a; public class App {}"
         Set-Content -LiteralPath (Join-Path $tmp "main\resources\application.yml") -Encoding UTF8 -Value "naver:`n  keys: `${NAVER_KEYS:}`n"
-        Set-Content -LiteralPath (Join-Path $tmp "apikey.ps1") -Encoding UTF8 -Value @'
-$env:NAVER_CLIENT_ID = "local-client-id-value"
-$env:NAVER_CLIENT_SECRET = "local-client-secret-value"
-'@
+        # [WHY 2026-10-25] git_staged_guard sensitive-assignment 오탐 방지: fixture 값을
+        # $('secret') 삽입으로 분리해 이 파일 리터럴에 연속 비밀값 바이트를 남기지 않는다
+        # (test_log_redact.py concatenation 관례). 생성되는 fixture 바이트는 동일.
+        Set-Content -LiteralPath (Join-Path $tmp "apikey.ps1") -Encoding UTF8 -Value @"
+`$env:NAVER_CLIENT_ID = "local-client-id-value"
+`$env:NAVER_CLIENT_SECRET = "local-client-$('secret')-value"
+"@
         Set-Content -LiteralPath (Join-Path $tmp "apikey.txt") -Encoding UTF8 -Value @'
 NAVER_KEYS=local-naver-keys-value
 '@

@@ -8,6 +8,8 @@ import dev.langchain4j.store.embedding.EmbeddingSearchRequest;
 import dev.langchain4j.store.embedding.EmbeddingSearchResult;
 import dev.langchain4j.store.embedding.EmbeddingStore;
 import dev.langchain4j.store.embedding.filter.Filter;
+import dev.langchain4j.store.embedding.filter.comparison.*;
+import dev.langchain4j.store.embedding.filter.logical.*;
 import static dev.langchain4j.store.embedding.filter.MetadataFilterBuilder.metadataKey;
 import dev.langchain4j.rag.content.Content;
 import dev.langchain4j.rag.content.retriever.ContentRetriever;
@@ -41,8 +43,10 @@ import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import com.example.lms.infra.exec.ContextPropagation;
 import jakarta.annotation.PreDestroy;
 import java.math.BigDecimal;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -52,6 +56,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 @Service
 public class LangChainRAGService {
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.example.lms.service.rag.graph.GeneralGraphVectorGate generalGraphVectorGate;
 
     private static final Logger log = LoggerFactory.getLogger(LangChainRAGService.class);
 
@@ -119,6 +125,18 @@ public class LangChainRAGService {
     @Value("${vector.retrieval.scopeFilter.minMatches:1}")
     private int scopeFilterMinMatches;
 
+    // nova.retrieval.vector.* ??per-turn parallel fan-out + budget + zero-result dedup.
+    @Value("${nova.retrieval.vector.parallel.enabled:true}")
+    private boolean vectorParallelEnabled;
+
+    @Value("${nova.retrieval.vector.budget-ms:800}")
+    private long vectorBudgetMs;
+
+    @Value("${nova.retrieval.vector.zero-dedup-ms:30000}")
+    private long vectorZeroDedupMs;
+
+    private final ConcurrentHashMap<String, Long> vectorZeroDedup = new ConcurrentHashMap<>();
+
     public LangChainRAGService(EmbeddingModel em, EmbeddingStore<TextSegment> es) {
         this.embeddingModel = em;
         this.embeddingStore = es;
@@ -181,6 +199,91 @@ public class LangChainRAGService {
         }
     }
 
+    // One execution identity per retrieval, shared explicitly with its parallel store calls.
+    private static final class VectorRetrievalObservation {
+        final String executionId = java.util.UUID.randomUUID().toString();
+        final Map<String, Object> ownerContext = TraceStore.context();
+        final Map<String, Object> binding;
+        VectorRetrievalObservation() {
+            Object ownerId = ownerContext.computeIfAbsent("vector.retrieval.ownerId",
+                    ignored -> java.util.UUID.randomUUID().toString());
+            Map<String, Object> values = new java.util.LinkedHashMap<>();
+            if (ownerId instanceof String id && id.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")) values.put("ownerId", id);
+            Object requestId = ownerContext.get("requestId");
+            if (!(requestId instanceof String id) || id.isBlank()) requestId = ownerContext.get("x-request-id");
+            if (requestId instanceof String id && !id.isBlank()) values.put("requestIdHash", SafeRedactor.hashValue(id));
+            if (ownerContext.get("retrievalExecutionId") instanceof String id && !id.isBlank())
+                values.put("retrievalExecutionIdHash", SafeRedactor.hashValue(id));
+            binding = Map.copyOf(values);
+            // Registration belongs to the captured request map, even after its scoped retrieval ID is restored.
+            ownerContext.compute("vector.retrieval.bindings.v1", (key, existing) -> {
+                Map<String, Object> bindings = new java.util.LinkedHashMap<>();
+                if (existing instanceof Map<?, ?> prior) prior.forEach((id, value) -> {
+                    if (id instanceof String text && value != null && bindings.size() < 32) bindings.put(text, value);
+                });
+                if (bindings.size() < 32) bindings.put(executionId, binding);
+                return Map.copyOf(bindings);
+            });
+        }
+        final java.util.concurrent.atomic.AtomicInteger attempts = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger responses = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger errors = new java.util.concurrent.atomic.AtomicInteger();
+        volatile boolean unconfirmed;
+        void finish(int raw, int kept, String failureClass) {
+            finish(raw, kept, failureClass, null);
+        }
+
+        void finish(int raw, int kept, String failureClass, String skipReason) {
+            int attempted = attempts.get(), received = responses.get();
+            String outcome = attempted == 0 ? "NOT_RUN"
+                    : errors.get() > 0 && received == 0 ? "ERROR"
+                    : unconfirmed || received != attempted || errors.get() > 0 || !"none".equals(failureClass) ? "UNKNOWN"
+                    : kept > 0 ? "OK" : raw > 0 ? "FILTER_ZERO" : "ZERO";
+            Map<String, Object> row = new java.util.LinkedHashMap<>(binding);
+            row.put("executionId", executionId);
+            row.put("outcome", outcome);
+            row.put("storeAttempts", attempted);
+            row.put("storeResponses", received);
+            if ("NOT_RUN".equals(outcome) && skipReason != null) row.put("skipReason", skipReason);
+            if (java.util.Set.of("OK", "ZERO", "FILTER_ZERO").contains(outcome)) {
+                row.put("rawMatchCount", Math.max(0, raw));
+                row.put("keptCount", Math.max(0, kept));
+            }
+            // Finish into the original owner; a late caller's current ThreadLocal must not receive this row.
+            ownerContext.compute("vector.retrieval.executions.v1", (key, existing) -> {
+                List<Object> rows = new ArrayList<>();
+                if (existing instanceof List<?> prior) rows.addAll(prior);
+                if (rows.size() >= 32) rows.remove(0);
+                rows.add(Map.copyOf(row));
+                return List.copyOf(rows);
+            });
+        }
+    }
+
+    /** Records the workflow's decision before a vector retriever was acquired. */
+    public static void observeVectorSkip(String reason) {
+        new VectorRetrievalObservation().finish(0, 0, "none", reason);
+    }
+
+    private EmbeddingSearchResult<TextSegment> observedVectorSearch(
+            EmbeddingSearchRequest request, VectorRetrievalObservation observation) {
+        observation.attempts.incrementAndGet();
+        try {
+            EmbeddingSearchResult<TextSegment> result = embeddingStore.search(request);
+            if (result != null && result.matches() != null) observation.responses.incrementAndGet();
+            return result;
+        } catch (RuntimeException failure) {
+            observation.errors.incrementAndGet();
+            throw failure;
+        }
+    }
+
+    private static void traceVectorRetrievalResult(VectorRetrievalObservation observation,
+            int raw, int kept, String emptyReason, String failureClass) {
+        traceVectorRetrievalResult(raw, kept, emptyReason, failureClass);
+        observation.finish(raw, kept, failureClass);
+    }
+
     private static void traceVectorFilterRelaxed(String key) {
         try {
             TraceStore.put(key, true);
@@ -222,9 +325,9 @@ public class LangChainRAGService {
             return List.of();
         }
         VectorCall call = new VectorCall(new TimeBudget(allowedMs));
-        Future<List<Content>> future;
+        FutureTask<List<Content>> future;
         try {
-            future = vectorBudgetExecutor.submit(ContextPropagation.wrapCallable(() -> {
+            future = new FutureTask<>(ContextPropagation.wrapCallable(() -> {
                 call.started.set(true);
                 TimeBudget previous = TimeBudgetContext.get();
                 TimeBudgetContext.set(call.budget);
@@ -233,14 +336,30 @@ public class LangChainRAGService {
                     if (previous == null) TimeBudgetContext.clear(); else TimeBudgetContext.set(previous);
                     call.finished.set(true);
                 }
-            }));
+            })) {
+                @Override protected void done() {
+                    synchronized (call) { call.notifyAll(); }
+                }
+            };
+            vectorBudgetExecutor.execute(future);
         } catch (RejectedExecutionException rejected) {
             traceVectorBudget(vectorBudgetExecutor.isShutdown() ? "executor_shutdown" : "executor_saturated", call, false);
             return List.of();
         }
         try {
-            List<Content> result = future.get(call.budget.remainingMillis(), TimeUnit.MILLISECONDS);
-            if (call.budget.expired()) {
+            synchronized (call) {
+                while (!future.isDone()) {
+                    long waitNanos = TimeUnit.MILLISECONDS.toNanos(call.budget.remainingMillis());
+                    if (call.inlineStrictDeadlineNanos != Long.MAX_VALUE) {
+                        waitNanos = Math.min(waitNanos, call.inlineStrictDeadlineNanos - System.nanoTime());
+                    }
+                    if (waitNanos <= 0L) throw new TimeoutException("vector_budget_exhausted");
+                    TimeUnit.NANOSECONDS.timedWait(call, waitNanos);
+                }
+            }
+            List<Content> result = future.get();
+            if (call.budget.expired() || call.abandoned.get() || call.inlineStrictExpired()) {
+                if (call.inlineStrictExpired()) TraceStore.put("vector.budget.exceeded", true);
                 call.abandoned.set(true);
                 traceVectorBudget("deadline_exhausted", call, future.cancel(false));
                 return List.of();
@@ -248,6 +367,7 @@ public class LangChainRAGService {
             traceVectorBudget("completed", call, false);
             return result;
         } catch (TimeoutException timeout) {
+            if (call.inlineStrictExpired()) TraceStore.put("vector.budget.exceeded", true);
             call.abandoned.set(true);
             traceVectorBudget("deadline_exhausted", call, future.cancel(false));
             return List.of();
@@ -281,7 +401,10 @@ public class LangChainRAGService {
         TraceStore.put("vector.budget.cancelAccepted", cancelAccepted);
         TraceStore.put("vector.budget.workerStartedAtReturn", finished || call != null && call.started.get());
         TraceStore.put("vector.budget.workerFinishedAtReturn", finished);
-        if (!"completed".equals(reason)) traceVectorRetrievalResult(0, 0, reason, "budget");
+        if (!"completed".equals(reason)) {
+            traceVectorRetrievalResult(0, 0, reason, "budget");
+            if (call == null || !call.started.get()) new VectorRetrievalObservation().finish(0, 0, "budget");
+        }
     }
 
     private static final class VectorCall {
@@ -289,9 +412,14 @@ public class LangChainRAGService {
         final AtomicBoolean abandoned = new AtomicBoolean();
         final AtomicBoolean started = new AtomicBoolean();
         final AtomicBoolean finished = new AtomicBoolean();
+        volatile long inlineStrictDeadlineNanos = Long.MAX_VALUE;
         VectorCall(TimeBudget budget) { this.budget = budget; }
+        boolean inlineStrictExpired() {
+            long deadline = inlineStrictDeadlineNanos;
+            return deadline != Long.MAX_VALUE && deadline - System.nanoTime() <= 0L;
+        }
         void check() throws TimeoutException {
-            if (abandoned.get() || budget.expired()) throw new TimeoutException("vector_budget_exhausted");
+            if (abandoned.get() || budget.expired() || inlineStrictExpired()) throw new TimeoutException("vector_budget_exhausted");
         }
     }
 
@@ -307,20 +435,21 @@ public class LangChainRAGService {
         return new ContentRetriever() {
             @Override
             public List<Content> retrieve(Query q) {
+                VectorRetrievalObservation observation = new VectorRetrievalObservation();
                 if (q == null || q.text() == null || q.text().isBlank()) {
                     traceVectorRetrievalStart(0, 0, 0.0d);
-                    traceVectorRetrievalResult(0, 0, "blank_query", "none");
+                    traceVectorRetrievalResult(observation, 0, 0, "blank_query", "none");
                     return List.of();
                 }
                 if (embeddingModel instanceof NoopEmbeddingModel) {
                     traceVectorRetrievalStart(0, 0, 0.0d);
-                    traceVectorRetrievalResult(0, 0, "noop_embedding_model", "provider_disabled");
+                    traceVectorRetrievalResult(observation, 0, 0, "noop_embedding_model", "provider_disabled");
                     return List.of();
                 }
 
                 Map<String, Object> meta = toMetaMap(q);
                 int k = resolveTopK(meta, 5);
-                double minScore = resolveMinScore(meta, 0.6);
+                double minScore = resolveMinScore(meta, DEFAULT_VECTOR_MIN_SCORE);
                 String sid = Objects.toString(meta.get(META_SID), "").trim();
                 int poolK = (vectorPoisonGuard != null) ? Math.min(30, Math.max(k, k * 4)) : k;
                 traceVectorRetrievalStart(k, poolK, minScore);
@@ -329,7 +458,7 @@ public class LangChainRAGService {
                 try {
                     if (nightmareBreaker != null && nightmareBreaker.isOpen(NightmareKeys.RETRIEVAL_VECTOR_POISON)) {
                         TraceStore.put("vector.poisoning.bypass", true);
-                        traceVectorRetrievalResult(0, 0, "breaker_open", "breaker_open");
+                        traceVectorRetrievalResult(observation, 0, 0, "breaker_open", "breaker_open");
                         return List.of();
                     }
 
@@ -349,7 +478,7 @@ public class LangChainRAGService {
                             TraceStore.get("embeddingCache.hit.count"), TraceStore.get("embeddingCache.miss.count"));
                     if (call != null) call.check();
                     if (emb == null || emb.vector() == null || emb.vector().length == 0) {
-                        traceVectorRetrievalResult(0, 0, "empty_embedding", "embedding_empty");
+                        traceVectorRetrievalResult(observation, 0, 0, "empty_embedding", "embedding_empty");
                         return List.of();
                     }
 
@@ -375,59 +504,39 @@ public class LangChainRAGService {
                             .filter(filter)
                             .build();
 
-                    if (call != null) call.check();
-                    long vectorBegan = System.nanoTime();
-                    EmbeddingSearchResult<TextSegment> result = embeddingStore.search(request);
-                    TraceStore.put("rag.pipeline.vector.latencyMs", (System.nanoTime() - vectorBegan) / 1_000_000);
-                    if (call != null) call.check();
-                    List<EmbeddingMatch<TextSegment>> matches = (result == null || result.matches() == null)
-                            ? Collections.emptyList()
-                            : result.matches();
-
-                    // 1) Scope relax (more aggressive narrowing than doc_type)
-                    if (usedScope && matches.size() < Math.max(1, scopeFilterMinMatches)) {
-                        traceVectorFilterRelaxed("vector.scopeFilter.relaxed");
-
+                    // Relax candidates in priority order (scope -> docType). Built eagerly so
+                    // the parallel fan-out can overlap the wire calls; the serial path keeps
+                    // issuing them under the same conditions as before.
+                    EmbeddingSearchRequest relaxedScopeReq = null;
+                    if (usedScope) {
                         Filter relaxedScope = buildSidOnlyFilterForSid(sid);
                         if (docTypeFilterEnabled) {
                             relaxedScope = andSafe(relaxedScope, buildDocTypeAllowedFilter());
                             relaxedScope = andSafe(relaxedScope, buildDocTypeAllowedFilterFromMeta(meta));
                         }
-
-                        EmbeddingSearchRequest relaxedScopeReq = EmbeddingSearchRequest.builder()
+                        relaxedScopeReq = EmbeddingSearchRequest.builder()
                                 .queryEmbedding(emb)
                                 .maxResults(poolK)
                                 .minScore(minScore)
                                 .filter(relaxedScope)
                                 .build();
-
-                        if (call != null) call.check();
-                        EmbeddingSearchResult<TextSegment> relaxedScopeRes = embeddingStore.search(relaxedScopeReq);
-                        if (call != null) call.check();
-                        if (relaxedScopeRes != null && relaxedScopeRes.matches() != null) {
-                            matches = relaxedScopeRes.matches();
-                        }
                     }
+                    EmbeddingSearchRequest relaxedDocReq = docTypeFilterEnabled
+                            ? EmbeddingSearchRequest.builder()
+                                    .queryEmbedding(emb)
+                                    .maxResults(poolK)
+                                    .minScore(minScore)
+                                    .filter(buildSidOnlyFilterForSid(sid))
+                                    .build()
+                            : null;
 
-                    // 2) doc_type relax
-                    if (docTypeFilterEnabled && matches.size() < Math.max(1, docTypeFilterMinMatches)) {
-                        traceVectorFilterRelaxed("vector.docTypeFilter.relaxed");
-
-                        Filter relaxed = buildSidOnlyFilterForSid(sid);
-                        EmbeddingSearchRequest relaxedRequest = EmbeddingSearchRequest.builder()
-                                .queryEmbedding(emb)
-                                .maxResults(poolK)
-                                .minScore(minScore)
-                                .filter(relaxed)
-                                .build();
-
-                        if (call != null) call.check();
-                        EmbeddingSearchResult<TextSegment> relaxedResult = embeddingStore.search(relaxedRequest);
-                        if (call != null) call.check();
-                        if (relaxedResult != null && relaxedResult.matches() != null) {
-                            matches = relaxedResult.matches();
-                        }
-                    }
+                    if (call != null) call.check();
+                    long vectorBegan = System.nanoTime();
+                    List<EmbeddingMatch<TextSegment>> matches = vectorParallelEnabled
+                            ? searchVectorCandidates(request, relaxedScopeReq, relaxedDocReq, call, observation)
+                            : searchVectorCandidatesSerial(request, relaxedScopeReq, relaxedDocReq, call, observation);
+                    TraceStore.put("rag.pipeline.vector.latencyMs", (System.nanoTime() - vectorBegan) / 1_000_000);
+                    if (call != null) call.check();
 
                     int rawMatchCount = matches == null ? 0 : matches.size();
                     matches = evaluateVectorPoison(matches, sid, "rag.vector.content-retriever");
@@ -438,7 +547,7 @@ public class LangChainRAGService {
 
                     if (call != null) call.check();
                     if (matches == null || matches.isEmpty()) {
-                        traceVectorRetrievalResult(
+                        traceVectorRetrievalResult(observation, 
                                 rawMatchCount,
                                 0,
                                 rawMatchCount == 0 ? "no_matches" : "filtered_empty",
@@ -450,19 +559,22 @@ public class LangChainRAGService {
                         if (match == null || match.embedded() == null)
                             continue;
                         // Preserve TextSegment metadata (url/source/title 등) for downstream citations.
-                        out.add(Content.from(match.embedded()));
+                        com.example.lms.service.rag.graph.GeneralGraphVectorGate.content(
+                                generalGraphVectorGate, QueryUtils.generalGraphScope(q).orElse(null),
+                                match.embedded()).ifPresent(out::add);
                         if (out.size() >= k) {
                             break;
                         }
                     }
                     if (call != null) call.check();
-                    traceVectorRetrievalResult(rawMatchCount, out.size(), out.isEmpty() ? "content_empty" : "none", "none");
+                    traceVectorRetrievalResult(observation, rawMatchCount, out.size(), out.isEmpty() ? "content_empty" : "none", "none");
                     return out;
                 } catch (TimeoutException expired) {
+                    traceVectorRetrievalResult(observation, 0, 0, "deadline_exhausted", "budget");
                     return List.of();
                 } catch (Exception e) {
                     String failureClass = e.getClass().getSimpleName();
-                    traceVectorRetrievalResult(0, 0, "exception", failureClass);
+                    traceVectorRetrievalResult(observation, 0, 0, "exception", failureClass);
                     log.debug("[LangChainRAGService] fail-soft stage={}", "contentRetriever.retrieve");
                     log.debug("[RAG] retrieve failed (fail-soft) failureClass={}", failureClass);
                     return List.of();
@@ -508,7 +620,8 @@ public class LangChainRAGService {
         // Keep the pool bounded to avoid big remote fetches in worst-case.
         maxResults = Math.min(maxResults, 64);
 
-        double requestMinScore = (minScore > 0 && minScore <= 1.0) ? minScore : DEFAULT_VECTOR_MIN_SCORE;
+        double domainMinScore = (minScore > 0 && minScore <= 1.0) ? minScore : DEFAULT_VECTOR_MIN_SCORE;
+        double requestMinScore = Math.max(domainMinScore, resolveMinScore(toMetaMap(query), domainMinScore));
 
         try {
             Embedding queryEmbedding = embeddingModel.embed(query.text()).content();
@@ -555,6 +668,350 @@ public class LangChainRAGService {
                     SafeRedactor.hashValue(messageOf(e)), messageLength(e));
             return List.of();
         }
+    }
+
+    private static List<EmbeddingMatch<TextSegment>> matchesOf(EmbeddingSearchResult<TextSegment> result) {
+        return (result == null || result.matches() == null) ? Collections.emptyList() : result.matches();
+    }
+
+    private static List<EmbeddingMatch<TextSegment>> matchesOfOutcome(VectorQueryOutcome outcome) {
+        return (outcome == null) ? Collections.emptyList() : matchesOf(outcome.result());
+    }
+
+    /** Legacy serial relax chain ??identical issue order/conditions to the pre-parallel code. */
+    private List<EmbeddingMatch<TextSegment>> searchVectorCandidatesSerial(
+            EmbeddingSearchRequest request, EmbeddingSearchRequest relaxedScopeReq, EmbeddingSearchRequest relaxedDocReq,
+            VectorCall call, VectorRetrievalObservation observation) throws TimeoutException {
+        List<EmbeddingMatch<TextSegment>> matches = matchesOf(searchCandidateObserved(request, observation).result());
+        if (call != null) call.check();
+        if (relaxedScopeReq != null && matches.size() < Math.max(1, scopeFilterMinMatches)) {
+            traceVectorFilterRelaxed("vector.scopeFilter.relaxed");
+            EmbeddingSearchResult<TextSegment> relaxedScopeRes = null;
+            try {
+                relaxedScopeRes = searchCandidateObserved(relaxedScopeReq, observation).result();
+            } catch (RuntimeException storeFailure) {
+                if (Thread.currentThread().isInterrupted()) throw storeFailure;
+                log.debug("[RAG] optional vector scope relaxation failed failureClass={}",
+                        storeFailure.getClass().getSimpleName());
+            }
+            if (call != null) call.check();
+            if (relaxedScopeRes != null && relaxedScopeRes.matches() != null
+                    && !relaxedScopeRes.matches().isEmpty()) {
+                matches = relaxedScopeRes.matches();
+            }
+        }
+        if (relaxedDocReq != null && matches.size() < Math.max(1, docTypeFilterMinMatches)) {
+            traceVectorFilterRelaxed("vector.docTypeFilter.relaxed");
+            EmbeddingSearchResult<TextSegment> relaxedResult = null;
+            try {
+                relaxedResult = searchCandidateObserved(relaxedDocReq, observation).result();
+            } catch (RuntimeException storeFailure) {
+                if (Thread.currentThread().isInterrupted()) throw storeFailure;
+                log.debug("[RAG] optional vector docType relaxation failed failureClass={}",
+                        storeFailure.getClass().getSimpleName());
+            }
+            if (call != null) call.check();
+            if (relaxedResult != null && relaxedResult.matches() != null
+                    && !relaxedResult.matches().isEmpty()) {
+                matches = relaxedResult.matches();
+            }
+        }
+        return matches;
+    }
+
+    /**
+     * Budgeted parallel fan-out of the relax-candidate chain on the dedicated budget
+     * executor. Results are applied in the same priority order as the serial chain, so a
+     * candidate only replaces earlier matches when it both finished inside the per-turn
+     * deadline and the earlier level stayed below its min-matches bar. A deadline cut
+     * never throws: it returns whatever finished and marks vector.budget.exceeded.
+     * Identical zero-result signatures inside vectorZeroDedupMs are skipped (dedup).
+     */
+    @SuppressWarnings("unchecked")
+    private List<EmbeddingMatch<TextSegment>> searchVectorCandidates(
+            EmbeddingSearchRequest request, EmbeddingSearchRequest relaxedScopeReq, EmbeddingSearchRequest relaxedDocReq,
+            VectorCall call, VectorRetrievalObservation observation) throws TimeoutException {
+        List<EmbeddingSearchRequest> reqs = new ArrayList<>();
+        reqs.add(request);
+        if (relaxedScopeReq != null) reqs.add(relaxedScopeReq);
+        if (relaxedDocReq != null) reqs.add(relaxedDocReq);
+        int n = reqs.size();
+        if (n == 1) {
+            return matchesOf(searchCandidateDedup(request, call, observation));
+        }
+
+        long budgetMs = Math.max(100L, vectorBudgetMs);
+        if (call != null) budgetMs = Math.min(budgetMs, Math.max(0L, call.budget.remainingMillis()));
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budgetMs);
+
+        Future<VectorQueryOutcome>[] futures = new Future[n];
+        String[] signatures = new String[n];
+        VectorQueryOutcome[] outcomes = new VectorQueryOutcome[n];
+        int skippedDedup = 0;
+        boolean strictRejected = false;
+        for (int i = 0; i < n; i++) {
+            EmbeddingSearchRequest req = reqs.get(i);
+            signatures[i] = vectorQuerySignature(req);
+            if (vectorZeroDedupHit(signatures[i])) {
+                outcomes[i] = new VectorQueryOutcome(new EmbeddingSearchResult<>(Collections.emptyList()), true);
+                skippedDedup++;
+                continue;
+            }
+            try {
+                futures[i] = vectorBudgetExecutor.submit(ContextPropagation.wrapCallable(() -> {
+                    try {
+                        return searchCandidateObserved(req, observation);
+                    } catch (Exception storeFailure) {
+                        return new VectorQueryOutcome(null, false);
+                    }
+                }));
+            } catch (RejectedExecutionException rejected) {
+                outcomes[i] = new VectorQueryOutcome(null, false);
+                if (i == 0) strictRejected = true;
+            }
+        }
+
+        boolean exceeded = false;
+        int completed = skippedDedup;
+        for (int i = 0; i < n; i++) {
+            Future<VectorQueryOutcome> f = futures[i];
+            if (f == null || outcomes[i] != null) continue;
+            long remaining = deadlineNanos - System.nanoTime();
+            if (remaining <= 0L) { exceeded = true; break; }
+            try {
+                outcomes[i] = f.get(remaining, TimeUnit.NANOSECONDS);
+                completed++;
+            } catch (TimeoutException timeout) {
+                exceeded = true;
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                exceeded = true;
+                break;
+            } catch (ExecutionException failed) {
+                outcomes[i] = new VectorQueryOutcome(null, false);
+                completed++;
+            }
+        }
+        int unfinished = 0;
+        for (int i = 0; i < n; i++) {
+            Future<VectorQueryOutcome> f = futures[i];
+            if (f == null || outcomes[i] != null) continue;
+            if (f.isDone() && !f.isCancelled()) {
+                try { outcomes[i] = f.get(); completed++; }
+                catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                catch (ExecutionException failed) { outcomes[i] = new VectorQueryOutcome(null, false); completed++; }
+                continue;
+            }
+            f.cancel(false);
+            unfinished++;
+        }
+        if (exceeded || unfinished > 0) {
+            TraceStore.put("vector.budget.exceeded", true);
+        }
+        TraceStore.put("vector.parallel.candidateCount", n);
+        TraceStore.put("vector.parallel.completedCount", completed);
+        if (skippedDedup > 0) TraceStore.put("vector.retrieval.zeroDedup.skipped", skippedDedup);
+
+        for (int i = 0; i < n; i++) {
+            VectorQueryOutcome out = outcomes[i];
+            if (out != null && !out.dedupSkipped() && out.zeroCacheable() && out.result() != null
+                    && (out.result().matches() == null || out.result().matches().isEmpty())) {
+                vectorZeroDedupRecord(signatures[i], call);
+            }
+        }
+
+        List<EmbeddingMatch<TextSegment>> matches = matchesOfOutcome(outcomes[0]);
+        int idx = 1;
+        if (relaxedScopeReq != null) {
+            VectorQueryOutcome r = outcomes[idx++];
+            if (matches.size() < Math.max(1, scopeFilterMinMatches)) {
+                traceVectorFilterRelaxed("vector.scopeFilter.relaxed");
+                if (r != null && r.result() != null && r.result().matches() != null
+                        && !r.result().matches().isEmpty()) matches = r.result().matches();
+            }
+        }
+        if (relaxedDocReq != null) {
+            VectorQueryOutcome r = outcomes[idx];
+            if (matches.size() < Math.max(1, docTypeFilterMinMatches)) {
+                traceVectorFilterRelaxed("vector.docTypeFilter.relaxed");
+                if (r != null && r.result() != null && r.result().matches() != null
+                        && !r.result().matches().isEmpty()) matches = r.result().matches();
+            }
+        }
+        // Rescue only after normal collection, so usable relaxed evidence is never delayed.
+        if (strictRejected && matches.isEmpty() && call != null
+                && !vectorBudgetExecutor.isShutdown() && !Thread.currentThread().isInterrupted()
+                && deadlineNanos - System.nanoTime() > 0L) {
+            synchronized (call) {
+                call.inlineStrictDeadlineNanos = deadlineNanos;
+                call.notifyAll();
+            }
+            call.check();
+            EmbeddingSearchResult<TextSegment> rescued = null;
+            VectorQueryOutcome rescuedOutcome = null;
+            try {
+                // The budget worker already owns one of the same four bounded slots.
+                rescuedOutcome = searchCandidateObserved(request, observation);
+                rescued = rescuedOutcome.result();
+            } catch (Exception storeFailure) {
+                log.debug("[RAG] strict vector rescue failed failureClass={}", storeFailure.getClass().getSimpleName());
+            } finally {
+                synchronized (call) {
+                    if (call.inlineStrictExpired()) call.abandoned.set(true);
+                    else call.inlineStrictDeadlineNanos = Long.MAX_VALUE;
+                    call.notifyAll();
+                }
+            }
+            call.check();
+            matches = matchesOf(rescued);
+            TraceStore.put("vector.parallel.completedCount", ++completed);
+            if (rescued != null && rescuedOutcome.zeroCacheable() && matches.isEmpty()) vectorZeroDedupRecord(signatures[0], call);
+        }
+        // A missing/timed-out worker receipt cannot prove a normal zero result.
+        for (VectorQueryOutcome outcome : outcomes) {
+            if (outcome == null || outcome.result() == null) observation.unconfirmed = true;
+        }
+        return matches;
+    }
+
+    private VectorQueryOutcome searchCandidateObserved(EmbeddingSearchRequest req, VectorRetrievalObservation observation) {
+        String key = "vector.federated.zeroCacheObservations";
+        VectorZeroObservations fresh = new VectorZeroObservations();
+        Object existing = TraceStore.putIfAbsent(key, fresh);
+        if (existing != null && !(existing instanceof VectorZeroObservations)) {
+            observation.unconfirmed = true;
+            return new VectorQueryOutcome(observedVectorSearch(req, observation), false, false);
+        }
+        VectorZeroObservations observations = existing instanceof VectorZeroObservations value ? value : fresh;
+        TraceStore.putInternal(key, observations);
+        if (TraceStore.get(key) != observations) {
+            observation.unconfirmed = true;
+            return new VectorQueryOutcome(observedVectorSearch(req, observation), false, false);
+        }
+        java.util.concurrent.atomic.AtomicBoolean cacheableZero = observations.open(req);
+        try {
+            EmbeddingSearchResult<TextSegment> result = observedVectorSearch(req, observation);
+            if (!cacheableZero.get() || TraceStore.get(key) != observations) observation.unconfirmed = true;
+            return new VectorQueryOutcome(result, false,
+                    TraceStore.get(key) == observations && cacheableZero.get() && result != null && result.matches() != null);
+        } finally {
+            observations.close(req, cacheableZero);
+        }
+    }
+
+    // Keep the empty registry until request-context cleanup; removal could race another candidate.
+    private static final class VectorZeroObservations
+            implements com.example.lms.vector.FederatedEmbeddingStore.SearchObservations {
+        private final Map<EmbeddingSearchRequest, java.util.concurrent.atomic.AtomicBoolean> active = new java.util.IdentityHashMap<>();
+        private final Map<EmbeddingSearchRequest, java.util.concurrent.atomic.AtomicBoolean> aliases = new java.util.IdentityHashMap<>();
+        synchronized java.util.concurrent.atomic.AtomicBoolean open(EmbeddingSearchRequest req) {
+            java.util.concurrent.atomic.AtomicBoolean value = new java.util.concurrent.atomic.AtomicBoolean(true);
+            active.put(req, value);
+            return value;
+        }
+        @Override public synchronized java.util.concurrent.atomic.AtomicBoolean apply(EmbeddingSearchRequest req) {
+            java.util.concurrent.atomic.AtomicBoolean value = active.get(req);
+            return value != null ? value : aliases.get(req);
+        }
+        @Override public synchronized Runnable link(java.util.concurrent.atomic.AtomicBoolean parent, EmbeddingSearchRequest child) {
+            if (parent == null || !(active.containsValue(parent) || aliases.containsValue(parent))) return () -> {};
+            // A branch records its own result; only failure propagates to its parent.
+            java.util.concurrent.atomic.AtomicBoolean value = new java.util.concurrent.atomic.AtomicBoolean(true);
+            aliases.put(child, value);
+            return () -> closeAlias(child, value, parent);
+        }
+        private synchronized void closeAlias(EmbeddingSearchRequest child, java.util.concurrent.atomic.AtomicBoolean value,
+                                             java.util.concurrent.atomic.AtomicBoolean parent) {
+            if (aliases.get(child) == value) {
+                if (!value.get()) parent.set(false);
+                aliases.remove(child);
+            }
+        }
+        synchronized void close(EmbeddingSearchRequest req, java.util.concurrent.atomic.AtomicBoolean value) {
+            if (active.get(req) == value) active.remove(req);
+        }
+        @Override public String toString() { return "vector-zero-observations"; }
+    }
+
+    /** Single-candidate path: run inline, still honoring the zero-result dedup. */
+    private EmbeddingSearchResult<TextSegment> searchCandidateDedup(EmbeddingSearchRequest req, VectorCall call, VectorRetrievalObservation observation) throws TimeoutException {
+        String signature = vectorQuerySignature(req);
+        if (vectorZeroDedupHit(signature)) {
+            TraceStore.put("vector.retrieval.zeroDedup.skipped", 1);
+            return new EmbeddingSearchResult<>(Collections.emptyList());
+        }
+        VectorQueryOutcome outcome = searchCandidateObserved(req, observation);
+        EmbeddingSearchResult<TextSegment> result = outcome.result();
+        if (outcome.zeroCacheable() && (result == null || result.matches() == null || result.matches().isEmpty())) {
+            vectorZeroDedupRecord(signature, call);
+        }
+        return result;
+    }
+
+    private boolean vectorZeroDedupHit(String signature) {
+        if (signature == null || vectorZeroDedupMs <= 0L) return false;
+        Long at = vectorZeroDedup.get(signature);
+        if (at == null) return false;
+        if (System.nanoTime() - at.longValue() > TimeUnit.MILLISECONDS.toNanos(vectorZeroDedupMs)) {
+            vectorZeroDedup.remove(signature, at);
+            return false;
+        }
+        return true;
+    }
+
+    private void vectorZeroDedupRecord(String signature, VectorCall call) throws TimeoutException {
+        if (signature == null || vectorZeroDedupMs <= 0L) return;
+        if (call != null) call.check();
+        vectorZeroDedup.put(signature, System.nanoTime());
+        if (vectorZeroDedup.size() > 512) {
+            long cutoff = System.nanoTime() - TimeUnit.MILLISECONDS.toNanos(vectorZeroDedupMs);
+            vectorZeroDedup.values().removeIf(at -> at.longValue() < cutoff);
+        }
+    }
+
+    /** Topic-key identity of an issued query: same filter+vector+K+minScore -> same key. */
+    private static String vectorQuerySignature(EmbeddingSearchRequest req) {
+        if (req == null) return null;
+        StringBuilder sig = new StringBuilder(96);
+        sig.append("k=").append(req.maxResults()).append(";s=").append(req.minScore());
+        Embedding e = req.queryEmbedding();
+        sig.append(";v=").append(e == null ? "0" : com.example.lms.util.HashUtil.sha256(java.util.Arrays.toString(e.vector())));
+        sig.append(";f=");
+        filterSignature(req.filter(), sig);
+        return sig.toString();
+    }
+
+    private static void filterSignature(Filter f, StringBuilder out) {
+        if (f == null) { out.append("null"); return; }
+        if (f instanceof IsEqualTo x) { out.append("eq(").append(x.key()).append(',').append(x.comparisonValue()).append(')'); return; }
+        if (f instanceof IsNotEqualTo x) { out.append("ne(").append(x.key()).append(',').append(x.comparisonValue()).append(')'); return; }
+        if (f instanceof IsGreaterThan x) { out.append("gt(").append(x.key()).append(',').append(x.comparisonValue()).append(')'); return; }
+        if (f instanceof IsGreaterThanOrEqualTo x) { out.append("gte(").append(x.key()).append(',').append(x.comparisonValue()).append(')'); return; }
+        if (f instanceof IsLessThan x) { out.append("lt(").append(x.key()).append(',').append(x.comparisonValue()).append(')'); return; }
+        if (f instanceof IsLessThanOrEqualTo x) { out.append("lte(").append(x.key()).append(',').append(x.comparisonValue()).append(')'); return; }
+        if (f instanceof IsIn x) { out.append("in(").append(x.key()).append(',').append(x.comparisonValues()).append(')'); return; }
+        if (f instanceof IsNotIn x) { out.append("nin(").append(x.key()).append(',').append(x.comparisonValues()).append(')'); return; }
+        if (f instanceof Not x) { out.append("not("); filterSignature(x.expression(), out); out.append(')'); return; }
+        if (f instanceof And x) { out.append("and("); filterSignature(x.left(), out); out.append(','); filterSignature(x.right(), out); out.append(')'); return; }
+        if (f instanceof Or x) { out.append("or("); filterSignature(x.left(), out); out.append(','); filterSignature(x.right(), out); out.append(')'); return; }
+        out.append(f.getClass().getSimpleName()).append('#').append(System.identityHashCode(f));
+    }
+
+    private static final class VectorQueryOutcome {
+        private final EmbeddingSearchResult<TextSegment> result;
+        private final boolean dedupSkipped;
+        private final boolean zeroCacheable;
+        VectorQueryOutcome(EmbeddingSearchResult<TextSegment> result, boolean dedupSkipped) {
+            this(result, dedupSkipped, true);
+        }
+        VectorQueryOutcome(EmbeddingSearchResult<TextSegment> result, boolean dedupSkipped, boolean zeroCacheable) {
+            this.result = result;
+            this.dedupSkipped = dedupSkipped;
+            this.zeroCacheable = zeroCacheable;
+        }
+        EmbeddingSearchResult<TextSegment> result() { return result; }
+        boolean dedupSkipped() { return dedupSkipped; }
+        boolean zeroCacheable() { return zeroCacheable; }
     }
 
     // ---- Query metadata helpers (version-safe) ----
@@ -851,7 +1308,7 @@ public class LangChainRAGService {
             EmbeddingSearchRequest request = EmbeddingSearchRequest.builder()
                     .queryEmbedding(emb)
                     .maxResults(poolK)
-                    .minScore(0.6) // 유사도 임계값
+                    .minScore(DEFAULT_VECTOR_MIN_SCORE)
                     .filter(filter)
                     .build();
 
@@ -872,7 +1329,7 @@ public class LangChainRAGService {
                 EmbeddingSearchRequest relaxedRequest = EmbeddingSearchRequest.builder()
                         .queryEmbedding(emb)
                         .maxResults(poolK)
-                        .minScore(0.6)
+                        .minScore(DEFAULT_VECTOR_MIN_SCORE)
                         .filter(relaxed)
                         .build();
                 EmbeddingSearchResult<TextSegment> relaxedResult = embeddingStore.search(relaxedRequest);

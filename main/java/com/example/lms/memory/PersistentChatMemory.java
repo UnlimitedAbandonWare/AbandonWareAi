@@ -2,6 +2,7 @@ package com.example.lms.memory;
 
 import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.memory.ChatMemory;
+import dev.langchain4j.data.message.SystemMessage;
 import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.data.message.AiMessage;
 import lombok.RequiredArgsConstructor;
@@ -10,6 +11,8 @@ import com.example.lms.repository.ChatMessageRepository;
 import com.example.lms.repository.ChatSessionRepository;
 import java.util.List;
 import java.util.Arrays;
+import java.util.Locale;
+import java.util.Objects;
 
 
 // TextContent import 제거
@@ -39,10 +42,29 @@ public class PersistentChatMemory implements ChatMemory {
         return msgRepo.findBySessionIdOrderByCreatedAtAsc(Long.valueOf(sessionId))
                 .stream()
                 .filter(m -> !PATH_ROLE.equals(m.getRole()))
-                .map(m -> "user".equals(m.getRole())
-                        ? UserMessage.from(m.getContent())
-                        : AiMessage.from(m.getContent()))
+                .map(PersistentChatMemory::toChatMessage)
+                .filter(Objects::nonNull)
                 .toList();
+    }
+
+    /**
+     * Map a persisted row onto a LangChain4j conversational message.
+     * Rows with a {@code null} role or blank/null content, and rows whose role
+     * is not a recognized conversational role, are skipped ({@code null})
+     * instead of being coerced to {@link AiMessage}.
+     */
+    private static ChatMessage toChatMessage(com.example.lms.domain.ChatMessage m) {
+        String role = m.getRole();
+        String content = m.getContent();
+        if (role == null || content == null || content.isBlank()) {
+            return null;
+        }
+        return switch (role.toLowerCase(Locale.ROOT)) {
+            case "user" -> UserMessage.from(content);
+            case "assistant", "ai", "model" -> AiMessage.from(content);
+            case "system" -> SystemMessage.from(content);
+            default -> null;
+        };
     }
 
 

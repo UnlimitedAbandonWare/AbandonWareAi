@@ -452,3 +452,35 @@ test("readJsonOrText keeps non-JSON upstream responses inspectable", async () =>
     text: "<html>login</html>"
   });
 });
+
+test("buildForwardHeaders preserves exact-run attach and request budget headers", () => {
+  const request = new Request("http://127.0.0.1:3000/api/chat/stream", {
+    headers: {
+      "authorization": "Bearer must-strip",
+      "idempotency-key": "idem-123",
+      "x-chat-run-token": "tok-abc",
+      "x-chat-run-ack-required": "1",
+      "x-budget-ms": "15000",
+      "x-guard-level": "strict",
+      "x-brave-mode": "light",
+      "x-jammini-mode": "auto",
+      "x-awx-chat-surface": "main",
+      "x-awx-rag-inspector": "1",
+      "x-awx-selection-replay": "replay-1"
+    }
+  });
+
+  const headers = buildForwardHeaders(request);
+
+  assert.equal(headers.has("authorization"), false);
+  assert.equal(headers.get("idempotency-key"), "idem-123");
+  assert.equal(headers.get("x-chat-run-token"), "tok-abc");
+  assert.equal(headers.get("x-chat-run-ack-required"), "1");
+  assert.equal(headers.get("x-budget-ms"), "15000");
+  assert.equal(headers.get("x-guard-level"), "strict");
+  assert.equal(headers.get("x-brave-mode"), "light");
+  assert.equal(headers.get("x-jammini-mode"), "auto");
+  assert.equal(headers.get("x-awx-chat-surface"), "main");
+  assert.equal(headers.get("x-awx-rag-inspector"), "1");
+  assert.equal(headers.get("x-awx-selection-replay"), "replay-1");
+});

@@ -17,6 +17,21 @@ import time
 from pathlib import Path
 from typing import Any
 
+try:
+    from awx_paths import resolve as _awx_resolve
+
+    _HAS_REGISTRY = True
+except ImportError:  # producer-kit copy without the registry
+    _HAS_REGISTRY = False
+
+    def _awx_resolve(_key, **kw):
+        return Path(__file__).resolve().parents[1]
+
+try:
+    DESKTOP_CANONICAL = Path(_awx_resolve("repo.root")).resolve()
+except (OSError, KeyError):  # registry unreadable on this node
+    _HAS_REGISTRY = False
+    DESKTOP_CANONICAL = Path(__file__).resolve().parents[1]
 
 SCHEMA_VERSION = "awx.mcp.control_tower_pipeline.v1"
 SECRET_RE = re.compile(
@@ -61,6 +76,7 @@ def main() -> int:
     evidence_needed = [
         f"{rel} / control tower pipeline local dependency missing" for rel in missing_files
     ]
+    canonical_arg = shell_token(str(DESKTOP_CANONICAL).replace("\\", "/"))
     if args.node_role in {"macmini", "notebook", "read-only"} and is_shared_source_root(root):
         evidence_needed.append(
             "producer-local worktree / do not run producer pipeline from Desktop canonical or shared root"
@@ -73,11 +89,11 @@ def main() -> int:
         ),
         "producer_node_smoke": (
             "python scripts/awx_mcp_node_smoke.py --root <producer-worktree> "
-            "--canonical-root C:/AbandonWare/demo-1/demo-1/src --node-role <macmini|notebook>"
+            "--canonical-root " + canonical_arg + " --node-role <macmini|notebook>"
         ),
         "producer_handoff": (
             "python scripts/awx_mcp_producer_handoff.py --source-root <producer-worktree> "
-            "--canonical-root C:/AbandonWare/demo-1/demo-1/src --node-role <macmini|notebook> "
+            "--canonical-root " + canonical_arg + " --node-role <macmini|notebook> "
             "--topic "
             + shell_token(args.topic)
             + " --pathspec <changed-files>"
@@ -172,6 +188,10 @@ def shell_token(value: str) -> str:
 
 def is_shared_source_root(root: Path) -> bool:
     text = str(root).replace("\\", "/").lower()
+    if _HAS_REGISTRY and (
+        root == DESKTOP_CANONICAL or DESKTOP_CANONICAL in root.parents
+    ):
+        return True
     return (
         "abandonware/demo-1/demo-1/src" in text
         or text.startswith("//")

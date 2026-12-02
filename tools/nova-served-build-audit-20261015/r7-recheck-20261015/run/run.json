@@ -1,0 +1,86 @@
+{
+  "runId": "85b499b6-09c6-40da-8c8b-573594794fc9",
+  "scope": "verification",
+  "startedAt": "2026-10-15T02:35:12.027559+00:00",
+  "status": "passed",
+  "executable": "python",
+  "argumentCount": 3,
+  "cwd": "C:\\AbandonWare\\demo-1\\demo-1\\src",
+  "commandArgv": [
+    "python",
+    "-B",
+    "-c",
+    "import hashlib,json,re,urllib.request,urllib.error\nfrom datetime import datetime,timezone\nfrom pathlib import Path\nroot=Path.cwd();out=root/'tools/nova-served-build-audit-20261015/r7-recheck-20261015'\nout.mkdir(parents=True,exist_ok=True)\nr7=json.loads((root/'tools/nova-render-flow-audit-20261015/results.json').read_text(encoding='utf-8-sig'))\nproducts=[r for r in r7['changedProductFiles'] if r['path'].startswith('main/resources/static/')]\nassert len(products)==1 and products[0]['path']=='main/resources/static/assets/display/display-focus-flow.js'\nrel=products[0]['path'];expected=products[0]['sha256']\npaths=[rel,'build/resources/main/static/assets/display/display-focus-flow.js','build/desktop/resources/main/static/assets/display/display-focus-flow.js']\ndef stamp():return datetime.now(timezone.utc).isoformat()\ndef stage(p):\n p=root/p\n if not p.is_file():return {'status':'absent','sha256':None}\n a=p.stat();b=p.read_bytes();z=p.stat()\n return {'status':'measured','sha256':hashlib.sha256(b).hexdigest(),'bytes':len(b),'mtimeNs':z.st_mtime_ns,'stableRead':(a.st_mtime_ns,a.st_size)==(z.st_mtime_ns,z.st_size)}\nbefore={p:stage(p) for p in paths}\nhtml=(root/'main/resources/static/assets/display/index.html').read_text(encoding='utf-8')\nmatch=re.search(r'<script\\s+src=\"(display-focus-flow\\.js[^\"]*)\"',html)\nassert match\nasset=match.group(1);url='http://127.0.0.1:18180/assets/display/'+asset\nassert url.startswith('http://127.0.0.1:18180/assets/display/display-focus-flow.js')\nclass NoRedirect(urllib.request.HTTPRedirectHandler):\n def redirect_request(self,*args,**kwargs):return None\nopener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())\nserved={'url':url,'host':'127.0.0.1','port':18180,'requestedAtUtc':stamp(),'httpGet':1}\ntry:\n req=urllib.request.Request(url,method='GET',headers={'Accept-Encoding':'identity','User-Agent':'demo1-r9-r7-readonly/1'})\n with opener.open(req,timeout=4) as r:\n  data=r.read(2*1024*1024+1);assert len(data)<=2*1024*1024\n  served.update(status='measured',httpStatus=r.status,contentType=r.headers.get_content_type(),sha256=hashlib.sha256(data).hexdigest(),bytes=len(data),receivedAtUtc=stamp())\nexcept Exception as exc:\n served.update(status='UNKNOWN',errorType=type(exc).__name__,receivedAtUtc=stamp())\nafter={p:stage(p) for p in paths}\nstable=all(before[p]==after[p] and after[p].get('stableRead',True) for p in paths)\nsource=after[rel]['sha256'];server=served.get('sha256');canonical=after[paths[1]].get('sha256')\nif not stable:verdict='INVALIDATED_DURING_COLLECTION'\nelif source!=expected:verdict='UNKNOWN_R7_SOURCE_DRIFT'\nelif served.get('httpStatus')!=200 or not server:verdict='UNKNOWN_SERVED'\nelif served.get('contentType') not in ('text/javascript','application/javascript','application/x-javascript'):verdict='UNKNOWN_CONTENT_TYPE'\nelif source!=server:verdict='STALE_SOURCE_NOT_SERVED'\nelif canonical!=source:verdict='SOURCE_SERVED_MATCH_CANONICAL_BUILD_STALE'\nelse:verdict='SOURCE_CANONICAL_BUILD_SERVED_MATCH'\nreceipt={'contractId':'DEMO1-DISPLAY-5H-R9-R7-RECHECK','collectedAtUtc':stamp(),'server':'http://127.0.0.1:18180','source':rel,'r7ExpectedSha256':expected,'r7SourceMatches':source==expected,'before':before,'after':after,'stable':stable,'served':served,'verdict':verdict,'r7ProductFiles':products,'limits':{'httpGet':1,'builds':0,'deployments':0,'main18180StartsRestarts':0,'paidApi':0,'modelCalls':0,'realDevice':'NOT_RUN','performanceMs':None,'classpath':'UNKNOWN'},'notes':['One changed R7 static asset only; test file is not an HTTP asset.','Real index query string used, no redirect/proxy/session/cookie/body persisted.','Different desktop copy is recorded independently; actual classpath unknown.']}\np=out/'receipt.json';assert not p.exists();p.write_text(json.dumps(receipt,ensure_ascii=False,indent=2)+'\\n',encoding='utf-8')\nprint(json.dumps({'verdict':verdict,'collectedAtUtc':receipt['collectedAtUtc'],'url':url,'sourceSha256':source,'canonicalBuildSha256':canonical,'desktopBuildSha256':after[paths[2]].get('sha256'),'servedSha256':server,'r7SourceMatches':source==expected,'stable':stable,'httpGet':1},ensure_ascii=False))"
+  ],
+  "commandSha256": "89aa7476bacf1eb1a3565a646f0bc1f564ce9f83e6b14fc19e70828eece0acdf",
+  "sourceIdentity": [
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\main\\resources\\static\\assets\\display\\display-focus-flow.js",
+      "kind": "file",
+      "sha256": "c86375b09b55a917fc16f07c4197a9929fa83651683c34cfbb8114ede10acdc0",
+      "bytes": 12482
+    },
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\tools\\nova-render-flow-audit-20261015\\results.json",
+      "kind": "file",
+      "sha256": "88b01e88a35c7d02388a6d5381aa8a9c97ea2aef053f90c3aebcdf0464f7e1c3",
+      "bytes": 8826
+    },
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\main\\resources\\static\\assets\\display\\index.html",
+      "kind": "file",
+      "sha256": "7f5879d1088cb983aa70e3a29c3cf34bca5068bc265a4a32ec1217f76a5bcf4b",
+      "bytes": 36970
+    }
+  ],
+  "expectedSuites": [],
+  "exitCode": 0,
+  "verificationExitCode": 0,
+  "resultFiles": [],
+  "failures": [],
+  "log": "command.log",
+  "ownerRun": {
+    "runId": "85b499b6-09c6-40da-8c8b-573594794fc9",
+    "tool": "run_verified_command",
+    "recorderPid": 48500,
+    "parentPid": 52268,
+    "agentHost": null,
+    "cwd": "C:\\AbandonWare\\demo-1\\demo-1\\src",
+    "commandId": null,
+    "contractPath": null,
+    "stageId": null,
+    "phase": null,
+    "startedAt": "2026-10-15T02:35:12.027559+00:00",
+    "declared": {
+      "sources": [
+        "main/resources/static/assets/display/display-focus-flow.js",
+        "tools/nova-render-flow-audit-20261015/results.json",
+        "main/resources/static/assets/display/index.html"
+      ],
+      "suites": [],
+      "expectedArtifacts": [
+        "run.json",
+        "command.log"
+      ]
+    }
+  },
+  "pid": 56724,
+  "endedAt": "2026-10-15T02:35:12.217872+00:00",
+  "elapsedMs": 169,
+  "totals": {
+    "tests": 0,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0
+  },
+  "servedReceipt": {
+    "servedFromRunId": "85b499b6-09c6-40da-8c8b-573594794fc9",
+    "servedAt": "2026-10-15T02:35:12.218873+00:00",
+    "statusAtServe": "passed",
+    "phaseOutcomeAtServe": null,
+    "artifactSha256": {
+      "command.log": "6fb2466183ad29637264a715c66a4b7da1042d71bf06e70f483cfd915a432c6b"
+    },
+    "servedSha256": "b7c758cf240b6f2dbfa3af7621b5e8213e487d7049c9466d61568f866509dd14"
+  }
+}

@@ -105,6 +105,18 @@ public class FallbackBannerAspect {
                 traceSuppressed("answer.mode.trace", ignoreMode);
             }
 
+            // 제작: 로컬 모델 슬롯 경합 우회(reason=local_contended)도 배너/트레이스에서 구분한다.
+            try {
+                boolean localContended = "local_contended".equals(
+                        TraceStore.get("llm.gateway.preselectionReason"))
+                        || Boolean.TRUE.equals(TraceStore.get("llm.localAdmission.contended"));
+                if (localContended) {
+                    TraceStore.putIfAbsent("answer.routeFallback", "local_contended");
+                }
+            } catch (Exception ignoreReason) {
+                traceSuppressed("answer.routeFallback.trace", ignoreReason);
+            }
+
             // Router feedback: if the primary route degraded, mark it as failure (even if we later rescue).
             recordRouterOutcome(!degraded, startedAt);
 

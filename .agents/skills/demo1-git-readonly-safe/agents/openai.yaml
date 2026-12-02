@@ -1,0 +1,6 @@
+interface:
+  display_name: "Demo1 Git Readonly Safe"
+  short_description: "Bounded read-only git inspect; commit only on explicit user request"
+  default_prompt: "Use $demo1-git-readonly-safe to inspect demo-1 repo state via scripts/codex_git_inspect.py (head-rev, diff-names, diff-stat, file-hash, changed-since under --no-optional-locks and a hard timeout) instead of raw git status, and reserve scripts/agent_git_vibe_commit.py strictly for explicit user-requested local commits."
+policy:
+  allow_implicit_invocation: true

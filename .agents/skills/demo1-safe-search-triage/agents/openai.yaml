@@ -1,0 +1,6 @@
+interface:
+  display_name: "Demo1 Safe Search Triage"
+  short_description: "One bounded CLI for search/slice, test sieve, ports, and .bat triage"
+  default_prompt: "Use $demo1-safe-search-triage to run scripts/codex_triage_cli.py subcommands search|slice|sieve|ports|bat with bounded stdout for safe repo triage."
+policy:
+  allow_implicit_invocation: true

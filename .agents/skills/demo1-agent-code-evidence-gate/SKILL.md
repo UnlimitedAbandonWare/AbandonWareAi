@@ -1,6 +1,6 @@
 ---
 name: demo1-agent-code-evidence-gate
-description: Use when demo-1 agent-produced code has independently collected verification
+description: "Use when demo-1 agent-produced code has independently collected verification · 검증 증거"
 ---
 
 # Agent Code Evidence Gate Reference
@@ -14,7 +14,23 @@ contracts still govern a later authorized edit.
 
 - Reuse `scripts/run_verified_command.py` for the execution ID, command hash,
   exit status, selected JUnit XML, result hashes, counts, and freshness checks.
-- Use `demo1-docker-autograder` when isolated execution is required. Its ready-last
+  A descriptive handoff is a map; an execution receipt records a run;
+  independent-acceptance is a separately bound judgment. Reuse
+  `run_verified_command.validate_bound_receipt` and the existing
+  `work_journal.py handoff --acceptance-ref <claim.json>` path. Pin
+  verificationKind/scope, runId/commandId, candidateFiles/testFiles SHA-256 and
+  verifierId against actual inputs; independent acceptance requires a verifier
+  distinct from the writer. Identity remains caller-declared, not authenticated.
+  Reject missing/malformed hashes and boolean/null exits in independent acceptance;
+  actual exits must be integer 0 and process exit confirmed. An ordinary execution receipt
+  keeps its original contract and does not require an independent reviewer.
+- Preserve run/attempt/suite/case/unit and count source: custom assertions and
+  unittest methods are different units. Keep native failure/error, skip, cancel,
+  not-reached and counts missing/unsupported distinct. Merge only identical
+  identity+outcome duplicates; conflicting PASS/FAIL stays CONFLICT. Retain
+  earlier failed attempts alongside later PASS; zero or missing totals do not
+  prove tests ran. These are reporting rules, not a new parser or runner.
+- Use `demo1-docker-autograder` (archived at `data/agent-archive/skills/demo1-docker-autograder`) when isolated execution is required. Its ready-last
   job/result hashes, COMPLETE status, actual isolation evidence, expected signal,
   and nonzero tests must agree. A HOLD result's default isolation fields do not
   prove Docker ran. Missing Docker, a digest-pinned local image, or root authority

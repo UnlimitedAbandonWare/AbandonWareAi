@@ -34,9 +34,16 @@ final class SemanticRequestFingerprint {
         input.put("method", request.getMethod()); input.put("operation", path); input.put("body", bodyHash);
         input.put("query", new TreeMap<>(request.getParameterMap()));
         var headers = new TreeMap<String,String>();
+        if (G2BrowserPreviewScope.requested(request, path)) {
+            headers.put(G2BrowserPreviewScope.HEADER, G2BrowserPreviewScope.VALUE);
+        }
         for (String name : List.of("X-Session-Id", "X-Conversation-Id", "X-Chat-Run-Token", "X-Chat-Run-Ack-Required",
                 "X-Jammini-Mode", "X-Guard-Level", "X-Budget-Ms", "X-AWX-Selection-Replay"))
             if (request.getHeader(name) != null) headers.put(name, request.getHeader(name));
+        if (com.example.lms.api.even.G2OwnerTokenIngress.PATH.equals(path) && NativeSyncChatRepresentation.isDabark(request)
+                && com.example.lms.api.even.G2OwnerTokenIngress.verifiedCredentialId(request) != null) {
+            headers.put(NativeSyncChatRepresentation.AGENT_ID_HEADER, "dabark");
+        }
         input.put("executionHeaders", headers);
         try { return DigestUtils.sha256Hex(JSON.writeValueAsBytes(input)); }
         catch (IOException invalid) { throw new IllegalArgumentException("invalid_request_fingerprint"); }

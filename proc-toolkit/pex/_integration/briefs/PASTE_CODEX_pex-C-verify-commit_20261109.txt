@@ -1,0 +1,37 @@
+# PASTE_CODEX_pex-C-verify-commit_20261109
+EFFORT: ultra
+owner: grokbot-pex | model: gpt-6.1-sol (ultra) | lane: codex-C (verification, security review, git)
+Project Root: C:\AbandonWare\demo-1\demo-1\src
+Write scope: proc-toolkit/pex/_verify/**; small bug fixes anywhere in proc-toolkit/pex/** except _contract (list every edit in VERIFY.md);
+git ONLY in the two worktrees named below.
+Rules: no secrets — never read/print .env*, auth.json, tokens, env VALUES; never kill processes you did not spawn; no installs;
+401/403/429 -> no retry; NEVER force-push, NEVER push at all, never touch main/master, never commit in the main worktree
+C:\AbandonWare\demo-1\demo-1\src (another agent's branch, 600+ dirty files): no add/commit/checkout/stash/reset there.
+[AWX][api-spend] codex-C pex verify+commit: 1 session, SOL ultra.
+
+## Task
+1. Verify: run `python -B proc-toolkit/pex/run_tests.py`; re-run the live commands from proc-toolkit/pex/_integration/RESULT_B.md and
+   compare. Write negative tests where missing: secret in cmdline never reaches git files; kill of unowned/protected pid refused;
+   PID-reuse refused; commit-state never changes the caller branch HEAD/index (`git -C <repo> rev-parse HEAD` and
+   `git -C <repo> status --porcelain | Measure` before/after identical); malformed input -> schema, no traceback; timeout honored.
+2. Security review (STRIDE-lite) of guard/, gitstate/, redact/, modules/, collect/: findings with file:line + fix; fix HIGH ones.
+3. Code commit on a FEATURE BRANCH via a separate worktree:
+   `git -C C:\AbandonWare\demo-1\demo-1\src worktree add -b grokbot/pex-toolkit C:\AbandonWare\worktrees\pex-toolkit HEAD`
+   (if the branch exists, reuse: `worktree add C:\AbandonWare\worktrees\pex-toolkit grokbot/pex-toolkit`). The worktree root is the repo
+   root; locate proc-toolkit in it (`git ls-files | Select-String proc-toolkit/README.md`) and copy ONLY proc-toolkit/pex/** (exclude
+   tmp_*, __pycache__, _integration/live/*.json if they contain anything secret-like; keep README/RESULT files) into the same relative
+   path there, `git add` that folder only, commit `feat(pex): Process Explorer toolkit for agents with git-backed process state`.
+   Record the hash. Do not push.
+4. Process-state demo with the toolkit's own command (store = separate worktree on orphan branch `proc-state`):
+   from C:\AbandonWare\worktrees\pex-toolkit run
+   `python -B <relative>/proc-toolkit/pex/cli/pex.py commit-state --scope dev --repo C:\AbandonWare\worktrees\pex-toolkit --store C:\AbandonWare\worktrees\pex-proc-state -m "pex demo 1"`
+   then again after 30s (`-m "pex demo 2"`), then `pex state-log -n 5`, `pex diff <rev1> <rev2>`.
+   Show `git -C C:\AbandonWare\worktrees\pex-proc-state log --oneline -5` and `git -C ... show --stat HEAD`.
+   Verify grokbot/pex-toolkit HEAD unchanged by commit-state, and no secret patterns in the proc-state tree (`git grep -nE "sk-|ghp_|Bearer [A-Za-z0-9]"` -> none).
+5. Write proc-toolkit/pex/_verify/VERIFY.md (<=100 lines) and VERIFY.json {"status","tests":{...},"security":[...],
+   "feature_branch":"grokbot/pex-toolkit","feature_commit":sha,"state_branch":"proc-state","state_commits":[sha..],"pushed":false}.
+   Copy VERIFY.md/json also into the feature worktree and amend NOTHING — make a second small commit `docs(pex): verification report` instead.
+
+## Acceptance
+- all tests pass (or failures listed with cause); 2 proc-state commits created by `pex commit-state`; feature commit hash recorded;
+  caller HEAD/index unchanged evidence; zero secret hits. Print final line: STATUS: DONE|PARTIAL|BLOCKED

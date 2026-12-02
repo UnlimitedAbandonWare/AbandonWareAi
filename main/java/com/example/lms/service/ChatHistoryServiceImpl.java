@@ -8,6 +8,7 @@ import com.example.lms.repository.AdministratorRepository;
 import com.example.lms.repository.ChatMessageRepository;
 import com.example.lms.repository.ChatSessionRepository;
 import com.example.lms.service.guard.EvidenceAwareGuard;
+import com.example.lms.service.postprocess.OutputSanitizer;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
@@ -67,6 +68,17 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
     private final AdministratorRepository administratorRepository;
 
     private final ObjectMapper objectMapper;
+
+    @jakarta.persistence.PersistenceContext
+    private jakarta.persistence.EntityManager entityManager;
+
+    private ChatSession lockedSession(Long sessionId) {
+        ChatSession session = sessionRepository.findByIdForUpdate(sessionId).orElse(null);
+        if (session != null && entityManager != null) {
+            entityManager.refresh(session, jakarta.persistence.LockModeType.PESSIMISTIC_WRITE);
+        }
+        return session;
+    }
 
     private final com.example.lms.web.ClientOwnerKeyResolver ownerKeyResolver;
     @org.springframework.beans.factory.annotation.Value("${history.skip-weak-assistant:false}")
@@ -136,6 +148,8 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
     private static final String USUM_META_PREFIX = "⎔USUM⎔";
     // Prefix for rolling summary meta.
     private static final String RSUM_META_PREFIX = "⎔RSUM⎔";
+    private static final java.util.regex.Pattern SESSION_ASSIGNMENT_LINE = java.util.regex.Pattern.compile(
+            "(?iu)^User:.*(?:기억\\s*해\\s*(?:줘|주세요)|정정\\s*해\\s*(?:줘|주세요))");
     private static final Set<String> ANCHOR_STOPWORDS = Set.of(
             "user", "assistant", "system", "this", "that", "with", "from", "have", "will",
             "질문", "답변", "내용", "사용자", "이전", "대화", "그리고", "하지만", "대한", "대해",
@@ -218,7 +232,7 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
     public Optional<ChatSession> startNewSession(String firstMessage, String username, String clientIp) {
         // Allow both admin-owned and guest sessions.
         String safe = java.util.Objects.toString(firstMessage, "");
-        String title = safe.length() > 20 ? safe.substring(0, 20) + "/* ... */" : safe;
+        String title = safe.length() > 20 ? safe.substring(0, 20) + "..." : safe;
 
         ChatSession session;
 
@@ -230,7 +244,8 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
                 session.setOwnerKey(ownerKey);
                 session.setOwnerType("ANON");
                 session = saveSessionWithinQuota(session, null, ownerKey);
-                save(new ChatMessage(session, "user", safe));
+                ChatMessage initialMessage = messageRepository.save(new ChatMessage(session, "user", safe));
+                session.setInitialUserMessageId(initialMessage == null ? null : initialMessage.getId());
             }
 
             log.info("익명 게스트 세션 시작 (Hybrid): ownerKeyHash={} titleHash={} titleLength={} sessionHash={}",
@@ -241,7 +256,8 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
                         .orElseThrow(() -> new IllegalArgumentException(
                                 "admin_not_found adminHash=" + hash12(username)));
                 session = saveSessionWithinQuota(new ChatSession(title, admin), username, null);
-                save(new ChatMessage(session, "user", safe));
+                ChatMessage initialMessage = messageRepository.save(new ChatMessage(session, "user", safe));
+                session.setInitialUserMessageId(initialMessage == null ? null : initialMessage.getId());
             }
             log.info("adminHash={} 관리자가 세션을 시작했습니다. titleHash={} titleLength={} sessionHash={}",
                     hash12(username), hash12(title), title.length(), hash12(String.valueOf(session.getId())));
@@ -358,11 +374,30 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
     }
 
     @Override
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
+    public Long appendMessageStrictReturningId(Long sessionId, String role, String content) {
+        if (!TransactionSynchronizationManager.isActualTransactionActive())
+            throw new IllegalStateException("strict_chat_transaction_required");
+        if (sessionId == null || content == null || content.isBlank()
+                || !("assistant".equals(role) || ("system".equals(role) && content.startsWith("⎔USUM⎔"))))
+            throw new IllegalArgumentException("invalid_strict_chat_message");
+        if (skipWeakAssistant && "assistant".equals(role)
+                && EvidenceAwareGuard.looksStructurallyEmpty(content)
+                && EvidenceAwareGuard.looksNoEvidenceTemplate(content))
+            throw new IllegalStateException("strict_chat_message_suppressed");
+        ChatSession session = lockedSession(sessionId);
+        if (session == null) throw new IllegalStateException("strict_chat_session_missing");
+        ChatMessage saved = messageRepository.saveAndFlush(new ChatMessage(session, role, content));
+        if (saved == null || saved.getId() == null) throw new IllegalStateException("strict_chat_insert_unconfirmed");
+        return saved.getId();
+    }
+
+    @Override
     @Transactional
     public void updateSessionAnswerModeAndTrace(Long sessionId, String answerMode, Long traceTurnId) {
         if (sessionId == null) return;
 
-        ChatSession session = sessionRepository.findById(sessionId).orElse(null);
+        ChatSession session = lockedSession(sessionId);
         if (session == null) return;
 
         String mode = (answerMode != null && !answerMode.isBlank()) ? answerMode.trim() : null;
@@ -381,7 +416,7 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
                 if (meta == null) meta = new java.util.LinkedHashMap<>();
             } catch (Exception ignore) {
                 traceSuppressed("history.answerMeta.read", ignore);
-                meta = new java.util.LinkedHashMap<>();
+                return; // Do not erase a policy epoch hidden by malformed metadata.
             }
         }
 
@@ -414,11 +449,15 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
     public void updateSessionMeta(Long sessionId, java.util.Map<String, Object> meta) {
         if (sessionId == null) return;
 
-        ChatSession session = sessionRepository.findById(sessionId).orElse(null);
+        ChatSession session = lockedSession(sessionId);
         if (session == null) return;
 
         try {
-            java.util.Map<String, Object> safeMeta = meta == null ? java.util.Map.of() : meta;
+            java.util.Map<String, Object> current =
+                    com.example.lms.service.rag.graph.GeneralGraphSourceAuthority.readMetadata(
+                            objectMapper, session.getSessionMeta());
+            java.util.Map<String, Object> safeMeta =
+                    com.example.lms.service.rag.graph.GeneralGraphSourceAuthority.preserveEpoch(current, meta);
             session.setSessionMeta(objectMapper.writeValueAsString(safeMeta));
             sessionRepository.save(session);
         } catch (Exception ignore) {
@@ -515,6 +554,12 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
         return sessions.size() <= limit ? sessions : new java.util.ArrayList<>(sessions.subList(0, limit));
     }
 
+    @Override
+    @Transactional(readOnly = true)
+    public ChatSession getSessionForRequest(Long id) {
+        return id == null ? null : sessionRepository.findById(id).orElse(null);
+    }
+
     public ChatSession getSessionWithMessages(Long id) {
         ChatSession session = sessionRepository.findById(id).orElse(null);
         if (session == null) {
@@ -555,7 +600,8 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
     @Override
     @Transactional
     public void deleteSession(Long id) {
-        sessionRepository.deleteById(id);
+        ChatSession session = lockedSession(id);
+        if (session != null) sessionRepository.delete(session);
         log.info("세션 {} 삭제 완료", id);
     }
 
@@ -566,6 +612,16 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
     public List<String> getFormattedRecentHistory(Long sessionId, int limit) {
         if (sessionId == null)
             return List.of();
+        return getRecentHistoryWindow(sessionId, limit).orElseGet(List::of).stream()
+                .map(RecentHistoryTurn::formattedLine)
+                .collect(Collectors.toList());
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public Optional<List<RecentHistoryTurn>> getRecentHistoryWindow(Long sessionId, int limit) {
+        if (sessionId == null)
+            return Optional.of(List.of());
         int requestedLimit = Math.max(1, limit);
         int pageSize = ChatHistoryService.clampSessionDetailLimit(requestedLimit);
         List<ChatMessage> visible = new java.util.ArrayList<>();
@@ -575,7 +631,7 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
             List<ChatMessage> window = messageRepository.findNewestWindowBySessionId(
                     sessionId, org.springframework.data.domain.PageRequest.of(page, pageSize));
             for (ChatMessage message : window) {
-                if (!isMetaMessage(message.getContent())) {
+                if (isConversationMessage(message)) {
                     visible.add(message);
                     if (visible.size() == requestedLimit) {
                         break;
@@ -589,21 +645,29 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
         visible.sort(Comparator
                 .comparing(ChatMessage::getCreatedAt, Comparator.nullsLast(Comparator.naturalOrder()))
                 .thenComparing(ChatMessage::getId, Comparator.nullsLast(Comparator.naturalOrder())));
-        return visible.stream()
-                .map(m -> {
-                    String rawRole = (m.getRole() == null ? "user" : m.getRole());
-                    String r = rawRole.trim().toLowerCase(Locale.ROOT);
-                    String label;
-                    switch (r) {
-                        case "user" -> label = "User";
-                        case "assistant" -> label = "Assistant";
-                        case "system" -> label = "System";
-                        default -> label = rawRole;
-                    }
-                    String content = (m.getContent() == null ? "" : m.getContent());
-                    return label + ": " + content;
-                })
-                .collect(Collectors.toList());
+        List<RecentHistoryTurn> turns = new java.util.ArrayList<>(visible.size());
+        for (int order = 0; order < visible.size(); order++) {
+            ChatMessage message = visible.get(order);
+            turns.add(new RecentHistoryTurn(message.getId(), message.getRole(), message.getContent(), order));
+        }
+        return Optional.of(List.copyOf(turns));
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public Optional<UserHistoryWindow> getUserHistoryBefore(Long sessionId, Long messageId, int limit) {
+        if (sessionId == null || messageId == null || messageId <= 0) return Optional.empty();
+        int take = Math.max(1, Math.min(limit, 64));
+        var rows = messageRepository.findBySession_IdAndRoleAndIdLessThanOrderByIdDesc(sessionId, "user",
+                messageId, org.springframework.data.domain.PageRequest.of(0, take + 1));
+        List<RecentHistoryTurn> turns = new java.util.ArrayList<>(Math.min(rows.size(), take));
+        for (int i = Math.min(rows.size(), take) - 1; i >= 0; i--) {
+            ChatMessage row = rows.get(i);
+            if (isConversationMessage(row)) {
+                turns.add(new RecentHistoryTurn(row.getId(), row.getRole(), row.getContent(), turns.size()));
+            }
+        }
+        return Optional.of(new UserHistoryWindow(List.copyOf(turns), rows.size() <= take));
     }
 
     @Override
@@ -623,9 +687,9 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
         if (sessionId == null) {
             return ConversationMemorySnapshot.empty();
         }
-        return loadRollingSummary(sessionId)
-                .map(RollingSummarySnapshot::toConversationMemorySnapshot)
-                .orElseGet(ConversationMemorySnapshot::empty);
+        return rehydrateSessionAssignments(sessionId,
+                loadRollingSummary(sessionId).orElseGet(RollingSummarySnapshot::empty))
+                .toConversationMemorySnapshot();
     }
 
     @Override
@@ -669,6 +733,9 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
                 .orElseThrow();
         List<String> lines = selectedDelta.stream()
                 .filter(ChatHistoryServiceImpl::isConversationMessage)
+                // The caller supplies an assistant ID only for the current approved answer.
+                .filter(message -> "user".equalsIgnoreCase(message.getRole().trim())
+                        || Objects.equals(message.getId(), lastMessageId))
                 .map(ChatHistoryServiceImpl::formatSummaryLine)
                 .filter(s -> s != null && !s.isBlank())
                 .toList();
@@ -679,7 +746,8 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
         int deltaRawChars = lines.stream().mapToInt(String::length).sum();
         int rawCharCount = Math.max(previous.rawCharCount(), 0) + deltaRawChars;
         String merged = mergeSummary(previous.summary(), lines, rollingSummaryMaxChars);
-        if (merged == null || merged.isBlank()) {
+        // An empty bounded summary invalidates superseded pins; keep its watermark.
+        if (merged == null) {
             return;
         }
         int turns = Math.max(0, previous.turns()) + lines.size();
@@ -695,12 +763,13 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
             rawCharCount = Math.max(compressedCharCount, merged.length());
         }
         double compressionRatio = ratio(compressedCharCount, rawCharCount);
-        boolean promoted = shouldPromoteConversationMemory(turns, sentenceCount, tokenEstimate);
+        boolean promoted = !merged.isBlank() && shouldPromoteConversationMemory(turns, sentenceCount, tokenEstimate);
         String promotionHash = promoted
                 ? hash12(merged + "|" + String.join(",", anchors) + "|" + String.join("\n", importantSentences))
                 : "";
 
         java.util.Map<String, Object> payload = new java.util.LinkedHashMap<>();
+        payload.put("provenanceVersion", 1);
         payload.put("lastMessageId", processedLastId);
         payload.put("anchors", anchors);
         payload.put("importantSentences", importantSentences);
@@ -729,6 +798,70 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
             log.debug("[History] rolling summary update failed sessionHash={} errorHash={} errorLength={}",
                     hash12(String.valueOf(sessionId)),
                     SafeRedactor.hashValue(messageOf(e)), messageLength(e));
+        }
+    }
+
+    private RollingSummarySnapshot rehydrateSessionAssignments(Long sessionId, RollingSummarySnapshot snapshot) {
+        if (snapshot.summary() == null) return snapshot;
+        try {
+            // Read only a bounded part of this session; old snapshots may have
+            // lost assignments that are still present in its stored transcript.
+            int limit = ChatHistoryService.clampSessionDetailLimit(128);
+            List<ChatMessage> window = messageRepository.findNewestWindowBySessionId(
+                    sessionId, org.springframework.data.domain.PageRequest.of(0, limit)).stream()
+                    .limit(limit)
+                    .filter(m -> m != null && m.getId() != null && m.getSession() != null
+                            && sessionId.equals(m.getSession().getId()) && isConversationMessage(m))
+                    .toList();
+            // Durable-memory opt-out can legitimately leave this session without
+            // RSUM. Project its explicit assignments from this read's own window.
+            Long watermark = snapshot.lastMessageId();
+            if (watermark == null) {
+                watermark = window.stream().map(ChatMessage::getId).max(Long::compareTo).orElse(null);
+            }
+            if (watermark == null) return snapshot;
+            long cutoff = watermark;
+            List<String> assignmentLines = window.stream()
+                    .filter(m -> m.getId() <= cutoff
+                            && "user".equalsIgnoreCase(Objects.toString(m.getRole(), "").trim()))
+                    .sorted(Comparator.comparing(ChatMessage::getCreatedAt,
+                            Comparator.nullsLast(Comparator.naturalOrder()))
+                            .thenComparing(ChatMessage::getId))
+                    .map(ChatHistoryServiceImpl::formatSummaryLine)
+                    .filter(line -> SESSION_ASSIGNMENT_LINE.matcher(line).find())
+                    .toList();
+            // A repeated statement can be the latest correction (A → B → A).
+            var latestAssignments = new java.util.LinkedHashSet<String>();
+            for (String line : assignmentLines) {
+                latestAssignments.remove(line);
+                latestAssignments.add(line);
+            }
+            List<String> recovered = List.copyOf(latestAssignments);
+            List<String> existing = java.util.Arrays.stream(snapshot.summary().split("\\R"))
+                    .map(ChatHistoryServiceImpl::normalizeWhitespace).filter(line -> !line.isBlank()).toList();
+            List<String> existingPins = existing.stream()
+                    .filter(line -> SESSION_ASSIGNMENT_LINE.matcher(line).find()).toList();
+            boolean currentOrder = existingPins.size() >= recovered.size()
+                    && existingPins.subList(existingPins.size() - recovered.size(), existingPins.size()).equals(recovered);
+            if (recovered.isEmpty() || currentOrder) return snapshot;
+            List<String> pins = new java.util.ArrayList<>(existingPins.stream()
+                    .filter(line -> !recovered.contains(line)).toList());
+            pins.addAll(recovered);
+            List<String> recent = existing.stream()
+                    .filter(line -> !SESSION_ASSIGNMENT_LINE.matcher(line).find()).toList();
+            String merged = mergeSummary(String.join("\n", pins), recent, rollingSummaryMaxChars);
+            if (merged.equals(snapshot.summary())) return snapshot;
+            List<String> anchors = extractAnchors(merged, rollingSummaryAnchorCount);
+            List<String> important = selectImportantSentences(merged, anchors, rollingSummaryImportantSentenceCount);
+            int rawChars = Math.max(snapshot.rawCharCount(), merged.length());
+            // This read projection is not the previously promoted stored hash.
+            return new RollingSummarySnapshot(watermark, merged, anchors, important,
+                    snapshot.turns(), splitSentences(merged).size(), estimateTokens(merged), rawChars,
+                    merged.length(), ratio(merged.length(), rawChars), false, "");
+        } catch (Exception error) {
+            log.debug("[History] assignment rehydrate failed sessionHash={} errorHash={} errorLength={}",
+                    hash12(String.valueOf(sessionId)), SafeRedactor.hashValue(messageOf(error)), messageLength(error));
+            return snapshot;
         }
     }
 
@@ -768,7 +901,8 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
                     json,
                     new TypeReference<java.util.Map<String, Object>>() {
                     });
-            if (map == null) {
+            if (map == null || readInt(map.get("provenanceVersion")) != 1) {
+                // Old snapshots cannot distinguish approved claims from historical model output.
                 return Optional.empty();
             }
             String summary = !bodySummary.isBlank()
@@ -827,7 +961,9 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
             return false;
         }
         String content = message.getContent();
-        return content != null && !content.isBlank() && !isMetaMessage(content);
+        return content != null && !content.isBlank() && !isMetaMessage(content)
+                && (!"assistant".equals(role) || (!OutputSanitizer.isMissingBodyNotice(content)
+                        && !FollowUpTopicCarryoverHelper.isFinalVerificationNotice(content.stripLeading())));
     }
 
     private static String formatSummaryLine(ChatMessage message) {
@@ -858,7 +994,31 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
                 sb.append(normalized);
             }
         }
-        return tailClamp(sb.toString(), maxChars);
+        String combined = sb.toString();
+        int max = maxChars > 0 ? maxChars : 1200;
+        if (combined.length() <= max) {
+            return combined;
+        }
+        // Explicit user assignments and corrections belong to this session's
+        // summary, even after ordinary replies leave the recent-history window.
+        var assignment = SESSION_ASSIGNMENT_LINE;
+        List<String> allLines = java.util.Arrays.asList(combined.split("\\R"));
+        String pinned = allLines.stream().filter(line -> assignment.matcher(line).find())
+                .collect(Collectors.joining("\n"));
+        if (pinned.isBlank()) {
+            return tailClamp(combined, max);
+        }
+        // The latest correction may need more than half the existing cap. Never
+        // substitute an older assignment when that correction cannot fit.
+        int latestPinLength = pinned.length() - pinned.lastIndexOf('\n') - 1;
+        pinned = latestPinLength > max ? ""
+                : tailClamp(pinned, Math.max(Math.max(1, max / 2), latestPinLength));
+        String recent = allLines.stream().filter(line -> !assignment.matcher(line).find())
+                .collect(Collectors.joining("\n"));
+        if (pinned.isBlank()) return tailClamp(recent, max);
+        int recentBudget = max - pinned.length() - 1;
+        return recentBudget <= 0 || recent.isBlank() ? pinned
+                : pinned + "\n" + tailClamp(recent, recentBudget);
     }
 
     private static String normalizeMultiline(String value) {
@@ -881,7 +1041,21 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
         if (normalized.length() <= max) {
             return normalized;
         }
-        return normalized.substring(normalized.length() - max).strip();
+        // Cutting inside a message can remove its role, negation or uncertainty
+        // qualifier. Keep complete recent lines; an oversized latest line falls
+        // back to earlier complete lines without changing the stored transcript.
+        String[] lines = normalized.split("\\R");
+        StringBuilder retained = new StringBuilder();
+        for (int i = lines.length - 1; i >= 0; i--) {
+            int added = lines[i].length() + (retained.isEmpty() ? 0 : 1);
+            if (retained.length() + added > max) {
+                if (retained.isEmpty()) continue;
+                break;
+            }
+            if (!retained.isEmpty()) retained.insert(0, '\n');
+            retained.insert(0, lines[i]);
+        }
+        return retained.toString();
     }
 
     private static String clip(String value, int maxChars) {
@@ -958,6 +1132,22 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
     }
 
     private static List<String> selectImportantSentences(String text, List<String> anchors, int maxSentences) {
+        // Preserve the complete user statement and its correction order. Splitting
+        // a recall-plus-correction statement can rank its stale first sentence above
+        // the actual correction and echo that stale value after the summary.
+        var latestAssignments = new java.util.LinkedHashSet<String>();
+        for (String line : normalizeMultiline(text).split("\\R")) {
+            if (SESSION_ASSIGNMENT_LINE.matcher(line).find()) {
+                latestAssignments.remove(line);
+                latestAssignments.add(line);
+            }
+        }
+        List<String> assignments = List.copyOf(latestAssignments);
+        if (!assignments.isEmpty()) {
+            int limit = Math.max(1, maxSentences);
+            return assignments.subList(Math.max(0, assignments.size() - limit), assignments.size());
+        }
+
         List<String> sentences = splitSentences(text);
         if (sentences.isEmpty()) {
             return List.of();
@@ -1149,10 +1339,16 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
     public Optional<String> getLastAssistantMessage(Long sessionId) {
         if (sessionId == null)
             return Optional.empty();
-        return messageRepository
+        Optional<ChatMessage> latest = messageRepository
                 .findTopBySessionIdAndRoleOrderByCreatedAtDesc(sessionId, "assistant")
-                .or(() -> messageRepository.findTopBySessionIdAndRoleOrderByIdDesc(sessionId, "assistant"))
-                .map(ChatMessage::getContent);
+                .or(() -> messageRepository.findTopBySessionIdAndRoleOrderByIdDesc(sessionId, "assistant"));
+        if (latest.isEmpty() || isConversationMessage(latest.get())) {
+            return latest.map(ChatMessage::getContent);
+        }
+        return getRecentHistoryWindow(sessionId, 24).orElseGet(List::of).stream()
+                .filter(turn -> "assistant".equalsIgnoreCase(turn.role()))
+                .map(RecentHistoryTurn::content)
+                .reduce((older, newer) -> newer);
     }
 
         @Override
@@ -1171,7 +1367,7 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
                 && !preResolvedOwnerKey.isBlank()) {
 
             String safe = Objects.toString(firstMessage, "");
-            String title = safe.length() > 20 ? safe.substring(0, 20) + "/* ... */" : safe;
+            String title = safe.length() > 20 ? safe.substring(0, 20) + "..." : safe;
             String ownerKey = preResolvedOwnerKey.trim();
             ChatSession session;
             try (SessionQuotaReservation ignored = reserveSessionQuota(null, ownerKey)) {
@@ -1184,7 +1380,8 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
                 session = saveSessionWithinQuota(session, null, ownerKey);
 
                 // 첫 사용자 메시지 즉시 저장
-                save(new ChatMessage(session, "user", safe));
+                ChatMessage initialMessage = messageRepository.save(new ChatMessage(session, "user", safe));
+                session.setInitialUserMessageId(initialMessage == null ? null : initialMessage.getId());
             }
 
             log.info("익명 게스트 세션 시작 (Hybrid): ownerKeyHash={} titleHash={} titleLength={} sessionHash={}",
@@ -1222,7 +1419,9 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
         }
 
         if (dirty) {
+            Long initialUserMessageId = session.getInitialUserMessageId();
             session = sessionRepository.save(session);
+            session.setInitialUserMessageId(initialUserMessageId);
         }
 
         return Optional.of(session);

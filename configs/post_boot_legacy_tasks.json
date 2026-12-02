@@ -1,0 +1,143 @@
+{
+  "schema": "post-boot-legacy-task-cutover/v1",
+  "version": "2026-11-27",
+  "projectRoot": "C:/AbandonWare/demo-1/demo-1/src",
+  "healthPolicy": {
+    "applyRequiresAllRequiredHealthy": true,
+    "postApplyVerify": true,
+    "rollbackHealthGate": "report-only"
+  },
+  "canonicalServices": [
+    {
+      "name": "RAG-Backend-18180",
+      "kind": "http",
+      "url": "http://127.0.0.1:18180/chat",
+      "expectedStatus": 200,
+      "timeoutSeconds": 3,
+      "required": true,
+      "reason": "primary local /chat surface must stay healthy before legacy startup entries are retired"
+    },
+    {
+      "name": "Caddy-HTTPS-443",
+      "kind": "tcp",
+      "host": "127.0.0.1",
+      "port": 443,
+      "timeoutSeconds": 2,
+      "required": true,
+      "reason": "Caddy reverse proxy listener is critical and is never modified by the cutover"
+    },
+    {
+      "name": "Spring-Actuator-18181",
+      "kind": "http",
+      "url": "http://127.0.0.1:18181/actuator/health",
+      "expectedStatus": 200,
+      "timeoutSeconds": 2,
+      "required": false,
+      "reason": "optional actuator corroboration for the main Spring service"
+    }
+  ],
+  "scheduledTasks": [
+    {
+      "name": "AWX_ChatGPT_OAuth_Keepalive",
+      "action": "disable",
+      "condition": "always",
+      "reason": "redundant legacy OAuth keepalive runner replaced by the unified hidden keepalive path"
+    },
+    {
+      "name": "awx-oauth-refresh-aef5b5fde3",
+      "action": "disable",
+      "condition": "always",
+      "reason": "spent limited OAuth refresh task overlapping the unified keepalive path"
+    },
+    {
+      "name": "awx-rag-limited-1f25bd92b1",
+      "action": "disable",
+      "condition": "always",
+      "reason": "spent one-shot limited RAG launcher; canonical startup owns 18180 recovery"
+    },
+    {
+      "name": "awx-rag-limited-cda8156ab2",
+      "action": "disable",
+      "condition": "always",
+      "reason": "spent one-shot limited RAG launcher; canonical startup owns 18180 recovery"
+    },
+    {
+      "name": "TriadAutoResume",
+      "action": "disable",
+      "condition": "always",
+      "reason": "legacy non-demo1 auto-resume popup path retired from boot automation"
+    },
+    {
+      "name": "AWX-Continuation-20261112-194538",
+      "action": "disable",
+      "condition": "always",
+      "reason": "dated one-shot continuity task is legacy boot residue"
+    },
+    {
+      "name": "TwinOllama-11435-3060",
+      "action": "disable",
+      "condition": "always",
+      "reason": "duplicate cmd-wrapped Ollama 11435 launcher superseded by the unified hidden endpoint owner"
+    },
+    {
+      "name": "AgyAutoTriggerTick",
+      "action": "disable",
+      "condition": "always",
+      "reason": "retired Antigravity auto-trigger dependency per post-boot queue migration"
+    },
+    {
+      "name": "AiDealWatcher-TlsGateway",
+      "action": "disable",
+      "condition": "nonDemo1AndBroken",
+      "reason": "disable only when its actions are confirmed outside demo-1 and scheduler evidence shows a broken or spent failed launcher"
+    }
+  ],
+  "startupShortcuts": [
+    {
+      "name": "AWX ChatGPT OAuth keepalive.lnk",
+      "action": "quarantine",
+      "reason": "duplicate visible Startup shortcut for OAuth keepalive"
+    },
+    {
+      "name": "AWX-CodexSandboxDoctor.lnk",
+      "action": "quarantine",
+      "reason": "duplicate Startup shortcut for a helper owned by hidden task automation"
+    },
+    {
+      "name": "GrokTelegramBridge.lnk",
+      "action": "quarantine",
+      "reason": "duplicate Startup shortcut for bridge recovery owned by boot-aware automation"
+    },
+    {
+      "name": "mouse_nudge.lnk",
+      "action": "quarantine",
+      "reason": "visible Tier 4 helper duplicate; hidden single-instance owner is canonical"
+    },
+    {
+      "name": "OpenClaw Gateway.lnk",
+      "action": "quarantine",
+      "reason": "duplicate Startup shortcut for on-demand hidden OpenClaw launch"
+    },
+    {
+      "name": "AWX MCP HTTP.lnk",
+      "action": "quarantine",
+      "reason": "duplicate visible Startup shortcut for an on-demand MCP HTTP helper"
+    }
+  ],
+  "protectedStartupShortcuts": [
+    "OpenAI Codex.lnk",
+    "StickyNotes.lnk"
+  ],
+  "neverTouch": [
+    "Caddy",
+    "OpenAI Codex.lnk",
+    "StickyNotes.lnk"
+  ],
+  "safetyInvariants": [
+    "export Task XML before any Disable-ScheduledTask operation",
+    "copy and hash-verify every Startup .lnk before moving it to quarantine",
+    "never delete a Scheduled Task or Startup shortcut during cutover",
+    "never touch Caddy, OpenAI Codex.lnk, or StickyNotes.lnk",
+    "rollback restores only entries that this script changed, using the manifest preimage state"
+  ]
+}

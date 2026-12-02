@@ -18,6 +18,7 @@ import java.util.regex.Pattern;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import org.springframework.context.annotation.Primary;
 import org.slf4j.LoggerFactory;
@@ -45,10 +46,96 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
     /** Simple wrapper of a named EmbeddingStore. */
     public record NamedStore(String id, EmbeddingStore<TextSegment> store) {}
 
+    /** Internal request-context bridge; child links live only for their owning search worker. */
+    public interface SearchObservations extends java.util.function.Function<EmbeddingSearchRequest, AtomicBoolean> {
+        Runnable link(AtomicBoolean parent, EmbeddingSearchRequest child);
+    }
+
+    /** Record a fail-soft leaf failure without changing its public result contract. */
+    public static void markSearchFailure(EmbeddingSearchRequest request) {
+        try {
+            AtomicBoolean observation = searchObservation(request);
+            if (observation != null) observation.set(false);
+        } catch (RuntimeException incompatibleObservation) {
+            log.debug("[vector] fail-soft observation unavailable");
+        }
+    }
+
+    private static AtomicBoolean searchObservation(EmbeddingSearchRequest request) {
+        Object observations = TraceStore.get("vector.federated.zeroCacheObservations");
+        if (observations instanceof java.util.function.Function<?, ?> lookup) {
+            @SuppressWarnings("unchecked")
+            Object value = ((java.util.function.Function<EmbeddingSearchRequest, ?>) lookup).apply(request);
+            if (value instanceof AtomicBoolean eligible) return eligible;
+        }
+        return null;
+    }
+
+    /** Per-invocation primary write facts; optional mirrors are not receipt targets. */
+    public interface ReceiptWriter {
+        List<WriteTarget> addAllWithReceipt(List<String> ids, List<Embedding> embeddings, List<TextSegment> segments);
+    }
+    public record WriteTarget(String requestedId, String id, String namespace, String writerId) {
+        @Override public String toString() { return "WriteTarget[writer=" + writerId + "]"; }
+    }
+
+    public static List<WriteTarget> primaryTargets(EmbeddingStore<TextSegment> writer,
+            List<String> requestedIds, List<String> actualIds) {
+        while (writer instanceof FingerprintAwareEmbeddingStore fingerprint) writer = fingerprint.primaryWriteDelegate();
+        if (actualIds == null || actualIds.size() != requestedIds.size()
+                || actualIds.stream().anyMatch(id -> id == null || id.isBlank())
+                || new HashSet<>(actualIds).size() != actualIds.size()) {
+            throw new RuntimeException(new TimeoutException("primary_write_identity_unconfirmed"));
+        }
+        String namespace = "not_observed", writerId = "not_observed";
+        if (writer instanceof com.example.lms.service.vector.UpstashVectorStoreAdapter upstash) {
+            namespace = upstash.namespace(); writerId = "upstash";
+        } else if (writer instanceof com.example.lms.service.vector.PineconeVectorStoreAdapter pinecone) {
+            namespace = pinecone.namespace(); writerId = "pinecone";
+        } else if (writer instanceof dev.langchain4j.store.embedding.inmemory.InMemoryEmbeddingStore<?>) {
+            namespace = "not_applicable"; writerId = "memory";
+        }
+        List<WriteTarget> targets = new ArrayList<>();
+        for (int i = 0; i < requestedIds.size(); i++) {
+            targets.add(new WriteTarget(requestedIds.get(i), actualIds.get(i), namespace, writerId));
+        }
+        return List.copyOf(targets);
+    }
+
+    public static List<WriteTarget> writeWithReceipt(EmbeddingStore<TextSegment> store,
+            List<String> ids, List<Embedding> embeddings, List<TextSegment> segments) {
+        if (store instanceof FederatedEmbeddingStore federation) return federation.addAllWithReceipt(ids, embeddings, segments);
+        if (store instanceof ReceiptWriter writer) return writer.addAllWithReceipt(ids, embeddings, segments);
+        store.addAll(ids, embeddings, segments);
+        return primaryTargets(store, ids, ids);
+    }
+
+    public List<WriteTarget> addAllWithReceipt(List<String> ids, List<Embedding> embeddings, List<TextSegment> segments) {
+        Map<String, List<WriteTarget>> targets = new ConcurrentHashMap<>();
+        FederatedWriteResult result = writeAllWithinDeadline(ids, embeddings, segments, searchTimeoutMs, targets);
+        if (result.succeededCount() != stores.size()) {
+            if (result.outcomes().values().stream().anyMatch(s -> s == FederatedStoreWriteStatus.UNKNOWN_COMMIT
+                    || s == FederatedStoreWriteStatus.DEADLINE_EXCEEDED || s == FederatedStoreWriteStatus.WORKER_UNFINISHED)) {
+                throw new RuntimeException(new TimeoutException("federated_write_unconfirmed"));
+            }
+            throw new IllegalStateException("federated_required_write_failed");
+        }
+        return stores.stream().flatMap(s -> targets.getOrDefault(s.id(), List.of()).stream()).toList();
+    }
+
+    private static boolean commitTimeout(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof TimeoutException || cause instanceof java.net.SocketTimeoutException) return true;
+            if (cause.getCause() == cause) break;
+        }
+        return false;
+    }
+
     enum FederatedStoreWriteStatus {
         SUCCEEDED,
         DEADLINE_EXCEEDED,
         WORKER_UNFINISHED,
+        UNKNOWN_COMMIT,
         FAILED
     }
 
@@ -208,6 +295,12 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
             List<dev.langchain4j.data.embedding.Embedding> embeddings,
             List<TextSegment> segments,
             long timeoutMs) {
+        return writeAllWithinDeadline(ids, embeddings, segments, timeoutMs, null);
+    }
+
+    private FederatedWriteResult writeAllWithinDeadline(
+            List<String> ids, List<Embedding> embeddings, List<TextSegment> segments,
+            long timeoutMs, Map<String, List<WriteTarget>> receiptTargets) {
         if (stores == null || stores.isEmpty()) {
             throw new IllegalStateException("FederatedEmbeddingStore has no upstream stores (stores=empty)");
         }
@@ -241,7 +334,7 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
                     }
                     try {
                         FederatedStoreWriteStatus status = writeToStore(
-                                ns, admittedIds, admittedEmbeddings, admittedSegments);
+                                ns, admittedIds, admittedEmbeddings, admittedSegments, receiptTargets);
                         return new WriteWorkerResult(status, System.nanoTime());
                     } finally {
                         lease.finish();
@@ -333,12 +426,16 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
 
     @Override
     public EmbeddingSearchResult<TextSegment> search(EmbeddingSearchRequest req) {
+        Object observations = TraceStore.get("vector.federated.zeroCacheObservations");
+        AtomicBoolean cacheableZero = searchObservation(req);
         Embedding q = (req == null ? null : req.queryEmbedding());
         if (q == null || q.vector() == null || q.vector().length == 0) {
+            if (cacheableZero != null) cacheableZero.set(false);
             log.warn("FederatedEmbeddingStore.search called with empty embedding; skipping all stores");
             return new EmbeddingSearchResult<>(Collections.emptyList());
         }
         if (isAllZeroVector(q.vector())) {
+            if (cacheableZero != null) cacheableZero.set(false);
             log.warn("FederatedEmbeddingStore.search called with all-zero embedding; skipping all stores");
             return new EmbeddingSearchResult<>(Collections.emptyList());
         }
@@ -355,6 +452,8 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
         }
         int k = Math.max(1, req.maxResults());
         Map<String, Integer> split = allocateK(weights, k, routing.minPerStore());
+        long selectedStores = stores.stream().filter(ns -> split.getOrDefault(ns.id(), 0) > 0).count();
+        int successfulStores = 0;
         long deadlineNanos = deadlineAfterMillis(searchTimeoutMs);
         ExecutorCompletionService<SearchWorkerResult> completions = new ExecutorCompletionService<>(pool);
         List<SearchTask> tasks = new ArrayList<>();
@@ -386,22 +485,28 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
             try {
                 Future<SearchWorkerResult> future = completions.submit(() -> {
                     if (!lease.begin()) {
-                        return new SearchWorkerResult(
-                                new EmbeddingSearchResult<>(Collections.emptyList()),
-                                System.nanoTime());
+                        return new SearchWorkerResult(null, System.nanoTime(), false);
                     }
+                    Runnable closeObservation = null;
                     try {
+                        AtomicBoolean childObservation = null;
+                        if (observations instanceof SearchObservations scoped) {
+                            closeObservation = scoped.link(cacheableZero, subReq);
+                            childObservation = scoped.apply(subReq);
+                        }
                         EmbeddingSearchResult<TextSegment> result;
                         try {
                             result = ns.store().search(subReq);
                         } catch (Exception e) {
                             log.warn("Federated search fail-soft on store {}. errorHash={} errorLength={}",
                                     safeStoreId(ns.id()), SafeRedactor.hashValue(messageOf(e)), messageLength(e));
-                            result = new EmbeddingSearchResult<>(Collections.emptyList());
+                            throw e;
                         }
-                        return new SearchWorkerResult(result, System.nanoTime());
+                        return new SearchWorkerResult(result, System.nanoTime(),
+                                childObservation != null && !childObservation.get());
                     } finally {
-                        lease.finish();
+                        try { if (closeObservation != null) closeObservation.run(); }
+                        finally { lease.finish(); }
                     }
                 });
                 SearchTask task = new SearchTask(ns.id(), ki, started, lease, future);
@@ -440,7 +545,7 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
             try {
                 SearchWorkerResult completed = completedFuture.get();
                 if (completed.completedNanos() - deadlineNanos <= 0L) {
-                    appendSearchResult(task, completed.result(), merged, diagnostics);
+                    if (appendSearchResult(task, completed, merged, diagnostics)) successfulStores++;
                 }
             } catch (InterruptedException interrupted) {
                 completionCutoffNanos = System.nanoTime();
@@ -464,7 +569,7 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
                 try {
                     SearchWorkerResult completed = task.future().get();
                     if (completed.completedNanos() - completionCutoffNanos <= 0L) {
-                        appendSearchResult(task, completed.result(), merged, diagnostics);
+                        if (appendSearchResult(task, completed, merged, diagnostics)) successfulStores++;
                         continue;
                     }
                 } catch (InterruptedException interrupted) {
@@ -496,6 +601,7 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
         trace("vector.federated.timeoutMs", searchTimeoutMs);
         trace("vector.federated.search.unfinishedCount", unfinishedCount);
         trace("vector.federated.search.unfinishedReason", unfinishedCount > 0 ? "worker_unfinished" : "none");
+        if (cacheableZero != null && (callerInterrupted || successfulStores != selectedStores)) cacheableZero.set(false);
         if (merged.isEmpty()) {
             // MERGE_HOOK:PROJ_AGENT::FEDERATED_ROUTE_LABEL
             // Normalised log line used by GPU/RAG diagnostics; keep shape stable.
@@ -510,10 +616,10 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
 
         double min = merged.stream().mapToDouble(EmbeddingMatch::score).min().orElse(0.0);
         double max = merged.stream().mapToDouble(EmbeddingMatch::score).max().orElse(1.0);
-        Map<String, EmbeddingMatch<TextSegment>> dedup = new LinkedHashMap<>();
+        Map<SearchKey, EmbeddingMatch<TextSegment>> dedup = new LinkedHashMap<>();
         for (EmbeddingMatch<TextSegment> m : merged) {
             double norm = (max > min) ? (m.score() - min) / (max - min) : m.score();
-            String key = keyOf(m.embedded());
+            SearchKey key = keyOf(m.embedded());
             EmbeddingMatch<TextSegment> prev = dedup.get(key);
             if (prev == null || norm > prev.score()) {
                 dedup.put(key, new EmbeddingMatch<>(norm, m.embeddingId(), m.embedding(), m.embedded()));
@@ -587,26 +693,34 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
         return !cancelledBeforeStart && lease.isRunning();
     }
 
-    private void appendSearchResult(SearchTask task,
-                                    EmbeddingSearchResult<TextSegment> result,
+    private boolean appendSearchResult(SearchTask task,
+                                    SearchWorkerResult completed,
                                     List<EmbeddingMatch<TextSegment>> merged,
                                     List<String> diagnostics) {
+        EmbeddingSearchResult<TextSegment> result = completed.result();
         long tookMs = elapsedMs(task.startedNanos());
         int returned = (result == null || result.matches() == null) ? 0 : result.matches().size();
-        diagnostics.add(safeStoreId(task.storeId()) + ":ok:k=" + task.requestedK()
+        boolean valid = result != null && result.matches() != null;
+        String status = !valid ? ":error:empty_response:k="
+                : completed.failureObserved()
+                    ? (returned > 0 ? ":degraded:observed_failure:k=" : ":error:observed_failure:k=")
+                    : ":ok:k=";
+        diagnostics.add(safeStoreId(task.storeId()) + status + task.requestedK()
                 + ":returned=" + returned + ":tookMs=" + tookMs);
-        if (result != null && result.matches() != null) {
+        if (valid) {
             merged.addAll(result.matches());
         }
+        return valid && !completed.failureObserved();
     }
 
     private FederatedStoreWriteStatus writeToStore(
             NamedStore ns,
             List<String> ids,
             List<dev.langchain4j.data.embedding.Embedding> embeddings,
-            List<TextSegment> segments) {
+            List<TextSegment> segments, Map<String, List<WriteTarget>> receiptTargets) {
         try {
-            ns.store().addAll(ids, embeddings, segments);
+            if (receiptTargets == null) ns.store().addAll(ids, embeddings, segments);
+            else receiptTargets.put(ns.id(), writeWithReceipt(ns.store(), ids, embeddings, segments));
             return FederatedStoreWriteStatus.SUCCEEDED;
         } catch (dev.langchain4j.exception.UnsupportedFeatureException uf) {
             log.debug("Federated addAll unsupported ids path store={}", safeStoreId(ns.id()));
@@ -615,7 +729,8 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
         } catch (Exception e) {
             log.warn("Federated addAll failed on store {}. errorHash={} errorLength={}",
                     safeStoreId(ns.id()), SafeRedactor.hashValue(messageOf(e)), messageLength(e));
-            return FederatedStoreWriteStatus.FAILED;
+            return receiptTargets != null && commitTimeout(e)
+                    ? FederatedStoreWriteStatus.UNKNOWN_COMMIT : FederatedStoreWriteStatus.FAILED;
         }
     }
 
@@ -627,7 +742,7 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
     }
 
     private record SearchWorkerResult(EmbeddingSearchResult<TextSegment> result,
-                                      long completedNanos) {
+                                      long completedNanos, boolean failureObserved) {
     }
 
     private record WriteTask(String storeId,
@@ -715,8 +830,10 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
         Map<String, Integer> out = new LinkedHashMap<>();
         if (weights == null || weights.isEmpty()) {
             int each = Math.max(minPerStore, k / Math.max(1, stores.size()));
+            int remainder = (int) Math.max(0L, (long) k - (long) each * stores.size());
             for (NamedStore ns : stores) {
-                out.put(ns.id(), each);
+                out.put(ns.id(), each + (remainder > 0 ? 1 : 0));
+                if (remainder > 0) remainder--;
             }
         } else {
             double total = weights.values().stream().mapToDouble(Double::doubleValue).sum();
@@ -784,8 +901,10 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
                 .orElse(stores.isEmpty() ? "default" : stores.get(0).id());
     }
 
-    private static String keyOf(TextSegment seg) {
-        if (seg == null) return "";
+    private record SearchKey(String text, String source) {}
+
+    private static SearchKey keyOf(TextSegment seg) {
+        if (seg == null) return null;
         String text = seg.text();
         String source = "";
         try {
@@ -795,7 +914,7 @@ public class FederatedEmbeddingStore implements EmbeddingStore<TextSegment> {
         } catch (Exception ignored) {
             logSuppressed("dedup.metadata", ignored);
         }
-        return Integer.toHexString(Objects.hash(text, source));
+        return new SearchKey(text, source);
     }
     /**
      * Safely extracts the value of a key (e.g., "topic") from a simple ComparisonFilter.

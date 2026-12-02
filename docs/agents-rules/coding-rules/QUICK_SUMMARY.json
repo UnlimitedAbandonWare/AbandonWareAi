@@ -1,0 +1,13 @@
+{
+  "schema": "awx.coding-rules-quick.v1",
+  "ssot": "docs/agents-rules/coding-rules",
+  "rules": [
+    {"id":"common-length","cat":"common","src":"COMMON.md","targets":["*"],"keys":["length","lines","size","split"],"constraint":"source file <=500 lines; method/function <=60 lines; split oversized components into helpers/strategy objects"},
+    {"id":"common-lease","cat":"common","src":"COMMON.md","targets":["*"],"keys":["ownership","lease","concurrent","sha","multi-agent"],"constraint":"edit only your assigned file set; verify SHA-256 preimage and lease state before every write"},
+    {"id":"common-failsoft","cat":"common","src":"COMMON.md","targets":["*"],"keys":["fail-soft","disabledReason","fallback","error"],"constraint":"external integrations (search/LLM/OAuth) fail soft via disabledReason/graceful fallback; never emit fake results; log real error code+reason"},
+    {"id":"common-secrets","cat":"common","src":"COMMON.md","targets":["*"],"keys":["secret","apikey","token","password","masking"],"constraint":"no hardcoded keys/tokens/passwords; load via env vars only; mask all but first 3 chars in logs"},
+    {"id":"java-spring","cat":"java","src":"INDEX.md","targets":["main/java/**"],"keys":["java","spring","encapsulation","langchain4j","string"],"constraint":"respect encapsulation; no ad-hoc string concatenation; keep every dev.langchain4j dep pinned at 1.0.1"},
+    {"id":"python-scripts","cat":"python","src":"INDEX.md","targets":["scripts/**"],"keys":["python","script","utf-8","subprocess","typing"],"constraint":"standalone python -B runnable; type hints recommended; explicit utf-8 on subprocess calls"},
+    {"id":"frontend-display","cat":"frontend","src":"INDEX.md","targets":["main/resources/static/assets/display/**"],"keys":["mrbd","display","lens","viewport","600x600"],"constraint":"MRBD viewport fixed 600x600; never overflow the lens viewport"}
+  ]
+}

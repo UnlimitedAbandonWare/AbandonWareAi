@@ -1,0 +1,353 @@
+{
+  "schema": "demo1.devin-readonly-review.v1",
+  "taskId": "devin-app-settings-review-20261017-1239",
+  "reviewedAtUtc": "2026-10-17T03:47:56.700543+00:00",
+  "overallVerdict": "BLOCKED_EXECUTION_ROUTE_REUSE",
+  "productVerdict": "VERIFIED_CLIENT_LOCAL_STORE_ONLY",
+  "executionRouteVerdict": "BLOCKED_REUSE",
+  "nextMinimumProductPatchRequired": false,
+  "settingsJavaHttpContract": "CLOSED_NOT_RERUN",
+  "documentationNote": "foreign app.js wiki STALE1 only; not an acceptance blocker",
+  "inputs": {
+    "app": {
+      "path": "main/resources/static/assets/display/app.js",
+      "sha256": "7b859482f183aa58baf0b32d0ccf235fcea21335261e3c2b5009b87b765c0eee",
+      "bytes": 48950
+    },
+    "preimage": {
+      "path": "main/resources/static/assets/display/app.js.bak-devin-20261017",
+      "sha256": "7736c9b32aad0dc2d80f781de928820b2b8595a6117aaf185b0d1eeb1d19936b",
+      "bytes": 48878
+    },
+    "test": {
+      "path": "src/test/js/display-app-local-settings.test.cjs",
+      "sha256": "9872611a036408beadab87f31fb9a1aafaade58ed26c898d22112cc69d8ebc7b",
+      "bytes": 9068
+    },
+    "directive": {
+      "path": "C:\\Users\\nninn\\Downloads\\PASTE_DEVIN_settings-persist_20261017.txt",
+      "sha256": "1b970bc99908d1e30a902426e24678f49677acc2ecf130c2ced00b41e2378b84",
+      "bytes": 5662
+    },
+    "prompt": {
+      "path": "C:\\Users\\nninn\\grokbot-tools\\devin-dispatch\\runs\\20261017-122553_PASTE_DEVIN_settings-persist_20261017\\PROMPT.txt",
+      "sha256": "b5f5ac9855c3838365e5d7e686f5f55a277aac7205a33ed72e67840edfa80fe3",
+      "bytes": 6305
+    },
+    "child": {
+      "path": "C:\\Users\\nninn\\grokbot-tools\\devin-dispatch\\runs\\20261017-122553_PASTE_DEVIN_settings-persist_20261017\\child.ps1",
+      "sha256": "cf22b0eaf081d1968d4081e2ed7d17b518ba3e6342c08d2f7c50e275e0f281ec",
+      "bytes": 3256
+    },
+    "dispatcher": {
+      "path": "C:\\Users\\nninn\\grokbot-tools\\devin-dispatch\\devin_dispatch.ps1",
+      "sha256": "6bc0bb20aa758b8382179ac8fff62a3f86c7b22131d8685033253deb7d3dfe29",
+      "bytes": 12322
+    },
+    "cliMan": {
+      "path": "C:\\Users\\nninn\\AppData\\Local\\Programs\\Devin\\resources\\app\\extensions\\windsurf\\devin\\share\\man\\man1\\devin.1",
+      "sha256": "3e330f1aa71507ae81c5db8fd21a306242de7aa8bf8573bea77a9422d3b198e3",
+      "bytes": 4572
+    },
+    "cliSandboxDoc": {
+      "path": "C:\\Users\\nninn\\AppData\\Local\\Programs\\Devin\\resources\\app\\extensions\\windsurf\\devin\\share\\devin\\docs\\sandbox.mdx",
+      "sha256": "74c9b7746c9d9a5d698ec68877efb50ed3d6c242d09be4a55506ab8b5bae32c9",
+      "bytes": 9679
+    },
+    "evidence0": {
+      "path": "data/agent-handoff/codex-autonomy/devin-settings-persist-5a04a667/cycle-01/before/0.bin",
+      "sha256": "7736c9b32aad0dc2d80f781de928820b2b8595a6117aaf185b0d1eeb1d19936b",
+      "bytes": 48878
+    },
+    "evidence1": {
+      "path": "data/agent-handoff/codex-autonomy/devin-settings-persist-5a04a667/cycle-01/checkpoint.json",
+      "sha256": "d2ed11de027facb4f1d341ec9c6346aa3113e2e920e69410118ce607ec473c83",
+      "bytes": 1679
+    },
+    "evidence2": {
+      "path": "data/agent-handoff/codex-autonomy/devin-settings-persist-5a04a667/cycle-01/manifest.json",
+      "sha256": "fdd8f78ac38f9451ed82a6a0b6a150851cd0385e2ff1806435e77afcbb3b7b75",
+      "bytes": 1385
+    },
+    "evidence3": {
+      "path": "data/agent-handoff/codex-autonomy/devin-settings-persist-5a04a667/cycle-01/change.diff",
+      "sha256": "72e3edc51d6cd862d7cadd7208d5a71ce5ccd95aa23f063f06c2a1c8a49dd19e",
+      "bytes": 10165
+    },
+    "evidence4": {
+      "path": "data/agent-handoff/devin-settings-persist-20261017/EVIDENCE.md",
+      "sha256": "e293349134cdec2b16120f6ad5bb54383e220fe0fb2b6827d4ba655eb3df5a56",
+      "bytes": 2038
+    },
+    "evidence5": {
+      "path": "data/agent-handoff/devin-settings-persist-20261017/diff.patch",
+      "sha256": "94a35c924817d54480dc299abe88bdf067e814f205e478926a83eb237d0e8b42",
+      "bytes": 6682
+    },
+    "evidence6": {
+      "path": "data/agent-handoff/devin-settings-persist-20261017/red.log",
+      "sha256": "360f325cddb9a9379d12c0b82c28993e09f8e662767705d0a8cabf90130e3297",
+      "bytes": 1932
+    },
+    "evidence7": {
+      "path": "data/agent-handoff/devin-settings-persist-20261017/green.log",
+      "sha256": "874af2faebfe4d2a427198e26e4cad3ee47fa18871ef41ecb8789bc5bf133be8",
+      "bytes": 8072
+    },
+    "evidence8": {
+      "path": "data/agent-handoff/devin-settings-persist-20261017/verified-new-test/run.json",
+      "sha256": "193ff79d9f8082b03b2c3cd44cf6368e60357eafde3c669cf2a1b3cb15b8d9cc",
+      "bytes": 1747
+    }
+  },
+  "scope": {
+    "preimageMatchesCheckpointBytes": true,
+    "changes": [
+      {
+        "op": "replace",
+        "oldLines": [
+          404,
+          405
+        ],
+        "newLines": [
+          404,
+          405
+        ]
+      }
+    ],
+    "directiveInActualPrompt": true,
+    "currentPostimagesMatch": true,
+    "foreignKeyboardHunksPreserved": true,
+    "protectedFileMutationObservedInCheckpointDiff": false,
+    "nativeLeaseCurrentFileAbsent": true,
+    "leaseReleaseIndependentlyConfirmed": false,
+    "standalonePatchContainsNewTest": false
+  },
+  "runs": {
+    "preimage-red": {
+      "runId": "2f783bab-ffb6-48ec-824e-bf497be0a42c",
+      "commandArgv": [
+        "node",
+        "tools/devin-settings-review-20261017/replay.cjs",
+        "preimage"
+      ],
+      "exitCode": 1,
+      "verificationExitCode": 1,
+      "startedAt": "2026-10-17T03:45:25.115038+00:00",
+      "endedAt": "2026-10-17T03:45:25.213314+00:00",
+      "sourceIdentity": [
+        {
+          "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\main\\resources\\static\\assets\\display\\app.js",
+          "kind": "file",
+          "sha256": "7b859482f183aa58baf0b32d0ccf235fcea21335261e3c2b5009b87b765c0eee",
+          "bytes": 48950
+        },
+        {
+          "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\main\\resources\\static\\assets\\display\\app.js.bak-devin-20261017",
+          "kind": "file",
+          "sha256": "7736c9b32aad0dc2d80f781de928820b2b8595a6117aaf185b0d1eeb1d19936b",
+          "bytes": 48878
+        },
+        {
+          "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\src\\test\\js\\display-app-local-settings.test.cjs",
+          "kind": "file",
+          "sha256": "9872611a036408beadab87f31fb9a1aafaade58ed26c898d22112cc69d8ebc7b",
+          "bytes": 9068
+        },
+        {
+          "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\tools\\devin-settings-review-20261017\\replay.cjs",
+          "kind": "file",
+          "sha256": "1ffeb5a6e7951aad73ebda391d2fa36ed8683415929b70b65238e189b94b2b06",
+          "bytes": 3369
+        }
+      ]
+    },
+    "current-green": {
+      "runId": "497d08a1-fda5-4795-aca8-90a8f61b4e1a",
+      "commandArgv": [
+        "node",
+        "tools/devin-settings-review-20261017/replay.cjs",
+        "current"
+      ],
+      "exitCode": 0,
+      "verificationExitCode": 0,
+      "startedAt": "2026-10-17T03:45:27.526725+00:00",
+      "endedAt": "2026-10-17T03:45:27.620948+00:00",
+      "sourceIdentity": [
+        {
+          "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\main\\resources\\static\\assets\\display\\app.js",
+          "kind": "file",
+          "sha256": "7b859482f183aa58baf0b32d0ccf235fcea21335261e3c2b5009b87b765c0eee",
+          "bytes": 48950
+        },
+        {
+          "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\main\\resources\\static\\assets\\display\\app.js.bak-devin-20261017",
+          "kind": "file",
+          "sha256": "7736c9b32aad0dc2d80f781de928820b2b8595a6117aaf185b0d1eeb1d19936b",
+          "bytes": 48878
+        },
+        {
+          "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\src\\test\\js\\display-app-local-settings.test.cjs",
+          "kind": "file",
+          "sha256": "9872611a036408beadab87f31fb9a1aafaade58ed26c898d22112cc69d8ebc7b",
+          "bytes": 9068
+        },
+        {
+          "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\tools\\devin-settings-review-20261017\\replay.cjs",
+          "kind": "file",
+          "sha256": "1ffeb5a6e7951aad73ebda391d2fa36ed8683415929b70b65238e189b94b2b06",
+          "bytes": 3369
+        }
+      ]
+    },
+    "acceptance-check": {
+      "runId": "6181dec9-33ad-4cea-81af-ef5cc053a85f",
+      "commandArgv": [
+        "python",
+        "-B",
+        "-c",
+        "from pathlib import Path\nimport json,hashlib\nbase=Path('data/agent-handoff/codex-autonomy/devin-app-settings-review-20261017-1239')\nchecks=0\ndef check(condition,label):\n global checks\n assert condition,label\n checks+=1\ninputs=json.loads((base/'SOURCE_READS.json').read_text(encoding='utf-8'))\nsummaries={}\nfor lane,code,passed,failed,count in [('preimage-red',1,1,2,22),('current-green',0,3,0,30)]:\n run=json.loads((base/lane/'run.json').read_text(encoding='utf-8'))\n lines=(base/lane/'command.log').read_text(encoding='utf-8').splitlines()\n rows=[json.loads(x[len('REVIEW_SUMMARY '):]) for x in lines if x.startswith('REVIEW_SUMMARY ')]\n check(len(rows)==1,lane+' summary once'); summary=rows[0];summaries[lane]=summary\n for key,value in [('cases',3),('passed',passed),('failed',failed),('assertions',count),('sourceStable',True)]:check(summary[key]==value,lane+' '+key)\n check(run['exitCode']==code,lane+' observed exit')\n check(run['commandArgv']==['node','tools/devin-settings-review-20261017/replay.cjs','preimage' if lane=='preimage-red' else 'current'],lane+' argv')\n identities={r['sha256'] for r in run['sourceIdentity']}\n for key in ['app','preimage','test']:check(inputs[key]['sha256'] in identities,lane+' bound '+key)\n check(summary['testSha256']==inputs['test']['sha256'],lane+' same test')\ncheck(summaries['preimage-red']['inputSha256']==inputs['preimage']['sha256'],'actual preimage input')\ncheck(summaries['current-green']['inputSha256']==inputs['app']['sha256'],'actual current input')\nfor key,record in inputs.items():check(hashlib.sha256(Path(record['path']).read_bytes()).hexdigest()==record['sha256'],'stable '+key)\nscope=json.loads((base/'SCOPE_REVIEW.json').read_text(encoding='utf-8'))\nfor key in ['preimageMatchesCheckpointBytes','directiveInActualPrompt','currentPostimagesMatch','foreignKeyboardHunksPreserved']:check(scope[key],key)\ncheck(scope['changes']==[{'op':'replace','oldLines':[404,405],'newLines':[404,405]}],'two-line scope')\nchild=Path(inputs['child']['path']).read_text(encoding='utf-8-sig')\ncheck(\"'--permission-mode','dangerous'\" in child,'actual explicit auto-approval flag')\ncheck(\"'--respect-workspace-trust=false'\" in child,'actual explicit trust-skip flag')\ncheck(\"'-ExecutionPolicy','Bypass'\" in Path(inputs['dispatcher']['path']).read_text(encoding='utf-8-sig'),'current dispatcher process policy override')\nprint(json.dumps({'status':'PASS','checks':checks,'productVerdict':'VERIFIED_CLIENT_LOCAL_STORE_ONLY','executionRouteVerdict':'BLOCKED_REUSE','nextMinimumProductPatchRequired':False,'redCases':3,'redFailures':2,'greenCases':3,'greenAssertions':30,'productMutationByReviewer':0},ensure_ascii=False))"
+      ],
+      "exitCode": 0,
+      "verificationExitCode": 0,
+      "startedAt": "2026-10-17T03:46:54.221125+00:00",
+      "endedAt": "2026-10-17T03:46:54.306346+00:00",
+      "sourceIdentity": [
+        {
+          "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\main\\resources\\static\\assets\\display\\app.js",
+          "kind": "file",
+          "sha256": "7b859482f183aa58baf0b32d0ccf235fcea21335261e3c2b5009b87b765c0eee",
+          "bytes": 48950
+        },
+        {
+          "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\src\\test\\js\\display-app-local-settings.test.cjs",
+          "kind": "file",
+          "sha256": "9872611a036408beadab87f31fb9a1aafaade58ed26c898d22112cc69d8ebc7b",
+          "bytes": 9068
+        },
+        {
+          "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\tools\\devin-settings-review-20261017\\replay.cjs",
+          "kind": "file",
+          "sha256": "1ffeb5a6e7951aad73ebda391d2fa36ed8683415929b70b65238e189b94b2b06",
+          "bytes": 3369
+        },
+        {
+          "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\data\\agent-handoff\\codex-autonomy\\devin-app-settings-review-20261017-1239\\SOURCE_READS.json",
+          "kind": "file",
+          "sha256": "02734af48831eee257bed1e7ef84e21298bad23382499ecd8d61d12b3057d916",
+          "bytes": 4012
+        },
+        {
+          "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\data\\agent-handoff\\codex-autonomy\\devin-app-settings-review-20261017-1239\\SCOPE_REVIEW.json",
+          "kind": "file",
+          "sha256": "7626d5046bb546814ad7a83a2a7b33e395893d52110acd873ef9ed31039a8d5f",
+          "bytes": 528
+        }
+      ]
+    }
+  },
+  "nodeSummaries": {
+    "preimage-red": {
+      "mode": "preimage",
+      "inputSha256": "7736c9b32aad0dc2d80f781de928820b2b8595a6117aaf185b0d1eeb1d19936b",
+      "testSha256": "9872611a036408beadab87f31fb9a1aafaade58ed26c898d22112cc69d8ebc7b",
+      "cases": 3,
+      "passed": 1,
+      "failed": 2,
+      "assertions": 22,
+      "sourceStable": true,
+      "results": [
+        {
+          "name": "all client-local settings survive save -> close/reopen -> reload on the same storage",
+          "assertions": 18,
+          "status": "PASS"
+        },
+        {
+          "name": "preset apply without a lens echo must not drop previously stored lensDisplay fields",
+          "assertions": 3,
+          "status": "FAIL"
+        },
+        {
+          "name": "preset apply with a partial lens echo keeps the preset marker and un-echoed fields",
+          "assertions": 1,
+          "status": "FAIL"
+        }
+      ]
+    },
+    "current-green": {
+      "mode": "current",
+      "inputSha256": "7b859482f183aa58baf0b32d0ccf235fcea21335261e3c2b5009b87b765c0eee",
+      "testSha256": "9872611a036408beadab87f31fb9a1aafaade58ed26c898d22112cc69d8ebc7b",
+      "cases": 3,
+      "passed": 3,
+      "failed": 0,
+      "assertions": 30,
+      "sourceStable": true,
+      "results": [
+        {
+          "name": "all client-local settings survive save -> close/reopen -> reload on the same storage",
+          "assertions": 18,
+          "status": "PASS"
+        },
+        {
+          "name": "preset apply without a lens echo must not drop previously stored lensDisplay fields",
+          "assertions": 8,
+          "status": "PASS"
+        },
+        {
+          "name": "preset apply with a partial lens echo keeps the preset marker and un-echoed fields",
+          "assertions": 4,
+          "status": "PASS"
+        }
+      ]
+    }
+  },
+  "metadataChecks": 52,
+  "runEvidenceLimitations": [
+    "No XML supplied: recorder totals.tests=0 is absence of XML, not absence of Node cases. Real cases/assertions are preserved in command.log REVIEW_SUMMARY.",
+    "Original RED and broad 60/14 GREEN text logs are historical claims without bound source identities/runIds; not promoted to fresh reviewed PASS.",
+    "New-test original run cf01d296-d714-4b48-9018-b19024c076af is process PASS with sourceIdentity=[], independently replaced by this source-bound offline pair for the changed save path.",
+    "Initial --phase RED recorder call refused stage-phase-require-contract before test launch; not a RED result."
+  ],
+  "executionFacts": {
+    "actualRun": "20261017-122553_PASTE_DEVIN_settings-persist_20261017",
+    "recordedMode": "dangerous",
+    "actualChildFlags": [
+      "--permission-mode dangerous",
+      "--respect-workspace-trust=false",
+      "--model swe-2-max"
+    ],
+    "dangerousMeaning": "all tool calls auto-approved per currently installed bundled CLI man:23",
+    "trustSkipMeaning": "workspace trust check skipped per bundled CLI man:65",
+    "currentDispatcherHostFlags": "-NoProfile -ExecutionPolicy Bypass -File child.ps1 at dispatcher:183",
+    "modelEntitlementAndActualProvider": "NOT_CONFIRMED",
+    "pid52764Meaning": "wrapper PowerShell host PID based on dispatcher:183/186; not proven worker PID",
+    "effectiveOsSandbox": "NOT_CONFIRMED; permission mode and --sandbox are separate. Current docs describe Windows sandbox unavailable; no effective configuration read.",
+    "binaryVersionAtRunStart": "NOT_BOUND; current documentation semantics, preserved argv and metadata only",
+    "incidentOrSecretExposure": "NOT_ESTABLISHED; raw conversation export, credentials, private config and environment not read"
+  },
+  "nextAction": {
+    "productPatch": "NONE for confirmed preset local-store loss",
+    "executionOwner": "Provide or repair an already authorized executor path that respects workspace trust and normal approval/PowerShell policy; do not reuse flagged route. No dispatcher/install/security edits made by reviewer.",
+    "documentation": "Owner may update app.js source hash/citation in shared meta-display wiki; NOTE only"
+  },
+  "reviewerActivity": {
+    "applicationWrites": 0,
+    "devinExistingArtifactWrites": 0,
+    "gitCommands": 0,
+    "dangerousRouteExecutions": 0,
+    "policyOverrides": 0,
+    "newSessions": 0,
+    "newAutomation": 0,
+    "main18180Contacts": 0,
+    "serverStarts": 0,
+    "realApiCalls": 0,
+    "browserRuns": 0,
+    "sharedGradleRuns": 0,
+    "priorSuccessfulSuitesRerun": 0,
+    "device": "NOT_RUN",
+    "served": "UNKNOWN",
+    "performanceMs": null
+  },
+  "ownLeaseClose": "PENDING_AT_REPORT_PREPARE"
+}

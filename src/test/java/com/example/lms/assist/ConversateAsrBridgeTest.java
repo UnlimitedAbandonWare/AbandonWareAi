@@ -11,6 +11,56 @@ import java.util.function.Consumer;
 import static org.junit.jupiter.api.Assertions.*;
 
 class ConversateAsrBridgeTest {
+    @Test void requestPolicySelectsCloudWithoutLaunchingTheLegacyFactory()throws Exception{
+        var cloud=org.mockito.Mockito.mock(ConversateCloudStt.class);
+        org.mockito.Mockito.when(cloud.diagnostics()).thenReturn(Map.of("provider","auto","model","not_observed","routing","auto","state","CLOSED"));
+        var policy=new ConversateCloudStt.StreamPolicy("soniox",false,List.of());
+        org.mockito.Mockito.when(cloud.configured(policy)).thenReturn(true);
+        var transport=new FakeTransport();var passed=new AtomicReference<ConversateCloudStt.StreamPolicy>();
+        org.mockito.Mockito.when(cloud.openStream(org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.eq(policy))).thenAnswer(call->{
+            Consumer<JsonNode> events=call.getArgument(0);passed.set(call.getArgument(2));transport.events=events;
+            var ready=json.createObjectNode().put("type","ready");
+            ready.set("runtime",json.createObjectNode().put("provider","soniox").put("requestedEngine","soniox")
+                .put("fallbackAllowed",false).put("fallbackCount",0).put("fallbackReason","none")
+                .put("model","fixture-stt-model").put("modelEvidence","configured_provider_model"));
+            events.accept(ready);return transport;
+        });
+        try(var sessions=new ConversateSessionService()){
+            var legacy=new AtomicInteger();ConversateAsrBridge.Factory factory=(e,f)->{legacy.incrementAndGet();throw new AssertionError("legacy must not launch");};
+            var bridge=new ConversateAsrBridge(sessions,json,factory,cloud,null,true);
+            try{
+                var s=sessions.start("owner");assertTrue(bridge.available(policy));
+                bridge.start("owner",s.assistId(),s.epoch(),policy);assertSame(policy,passed.get());assertEquals(0,legacy.get());
+                var evidence=bridge.displayDiagnostics(sessions.status("owner",s.assistId()).audio());
+                assertEquals("soniox",evidence.get("requestedEngine"));assertEquals("soniox",evidence.get("provider"));
+                assertEquals("fixture-stt-model",evidence.get("model"));assertEquals("configured_provider_model",evidence.get("modelEvidence"));
+                assertEquals("none",evidence.get("fallbackReason"));
+            }finally{bridge.close();}
+            assertTrue(transport.closed);
+        }
+    }
+    @Test void explicitLocalIsTerminalOnFallbackAndDisabledAsrRejectsPolicy()throws Exception{
+        var cloud=org.mockito.Mockito.mock(ConversateCloudStt.class);
+        org.mockito.Mockito.when(cloud.diagnostics()).thenReturn(Map.of());
+        var local=new ConversateCloudStt.StreamPolicy("local",false,List.of());
+        try(var sessions=new ConversateSessionService()){
+            var fake=new FakeTransport();
+            ConversateAsrBridge.Factory factory=(events,failure)->{fake.events=events;events.accept(json.createObjectNode().put("type","ready"));return fake;};
+            var bridge=new ConversateAsrBridge(sessions,json,null,cloud,factory,true);
+            try{
+                var s=sessions.start("owner");bridge.start("owner",s.assistId(),s.epoch(),local);
+                fake.events.accept(json.createObjectNode().put("type","fallback"));
+                assertEquals(0,bridge.activeCount());assertTrue(fake.closed);
+                org.mockito.Mockito.verify(cloud,org.mockito.Mockito.never()).transcribe(org.mockito.ArgumentMatchers.any());
+                org.mockito.Mockito.verify(cloud,org.mockito.Mockito.never()).openStream(org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.any());
+            }finally{bridge.close();}
+            var disabled=new ConversateAsrBridge(sessions,json,null,cloud,factory,false);
+            try{
+                var s=sessions.start("other");assertFalse(disabled.available(local));
+                assertEquals(503,assertThrows(ResponseStatusException.class,()->disabled.start("other",s.assistId(),s.epoch(),local)).getStatusCode().value());
+            }finally{disabled.close();}
+        }
+    }
     final ObjectMapper json=new ObjectMapper();
     @Test void configuredPathsMustBeAbsoluteAndHaveExpectedShape(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws Exception {
         var python=java.nio.file.Files.createFile(dir.resolve("python.exe"));var script=java.nio.file.Files.createFile(dir.resolve("stream.py"));
@@ -47,10 +97,15 @@ class ConversateAsrBridgeTest {
     }
     @Test void readyTimeoutReturns503AndCleansOwnedChild() {
         try(var sessions=new ConversateSessionService()){
-            var fake=new FakeTransport();var bridge=new ConversateAsrBridge(sessions,json,(events,failure)->fake);var s=sessions.start("owner");
+            // A synchronous sidecar attempt consumes this same startup budget.
+            var fake=new FakeTransport();var bridge=new ConversateAsrBridge(sessions,json,(events,failure)->{
+                try{Thread.sleep(3000);}catch(InterruptedException interrupted){Thread.currentThread().interrupt();throw new java.io.IOException(interrupted);}
+                return fake;
+            });var s=sessions.start("owner");
             long start=System.nanoTime();try{
                 assertEquals(503,assertThrows(ResponseStatusException.class,()->bridge.start("owner",s.assistId(),s.epoch())).getStatusCode().value());
                 assertTrue(TimeUnit.NANOSECONDS.toSeconds(System.nanoTime()-start)>=29);assertTrue(fake.closed);assertEquals(0,bridge.activeCount());
+                assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-start)<31500,"launch and ready share the 30-second deadline");
             }finally{bridge.close();}
         }
     }

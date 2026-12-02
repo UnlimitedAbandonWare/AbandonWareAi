@@ -32,7 +32,10 @@ public class Neo4jKnowledgeGraphClient {
     private static final String NEO4J_RECOMMEND_FAILED = "neo4j_recommend_failed";
     static final String LOOKUP_RELATION_QUERY = """
             MATCH (e:KgEntity {domain: $domain})-[r:KG_REL|RELATED_TO]->(target:KgEntity {domain: $domain})
-            WHERE toLower(e.name) IN $entities
+            WHERE (toLower(e.name) IN $entities
+              OR ($query <> '' AND size(e.name) >= 3 AND $query CONTAINS toLower(e.name)))
+              AND e.scopeKey = 'PUBLIC' AND target.scopeKey = 'PUBLIC'
+              AND r.source = 'graphdb_manual_learning' AND r.scopeKey = 'PUBLIC'
             RETURN e.name AS entity,
                    coalesce(e.type, '') AS entityType,
                    coalesce(e.confidence, 1.0) AS entityConfidence,
@@ -47,8 +50,204 @@ public class Neo4jKnowledgeGraphClient {
     private final Neo4jKnowledgeGraphProperties properties;
     private volatile Driver driver;
 
+    static final String PRIVATE_SOURCE_QUERY = """
+            CALL {
+                MATCH (recent:KgChunkNode {scopeKey: $scopeKey})
+                WITH recent ORDER BY toInteger(split(recent.sourceId, ':')[1]) DESC LIMIT 4
+                RETURN recent AS selected
+                UNION
+                MATCH (c:KgChunkNode {scopeKey: $scopeKey})-[:CONTAINS_ENTITY]->
+                      (e:KgEntity {scopeKey: $scopeKey})
+                WHERE $query CONTAINS toLower(e.name)
+                WITH c, e LIMIT 16
+                OPTIONAL MATCH (e)-[:RELATED_TO {scopeKey: $scopeKey}]-
+                      (neighbor:KgEntity {scopeKey: $scopeKey})<-[:CONTAINS_ENTITY]-
+                      (related:KgChunkNode {scopeKey: $scopeKey})
+                WITH c, related LIMIT 32
+                WITH collect(DISTINCT c) + collect(DISTINCT related) AS matches
+                UNWIND matches AS selected
+                RETURN selected
+            }
+            WITH collect(DISTINCT selected) AS candidates
+            UNWIND candidates AS candidate
+            RETURN DISTINCT candidate.sourceId AS sourceId, candidate.sourceRevision AS sourceRevision
+            LIMIT $limit
+            """;
+
+    public List<com.example.lms.service.rag.graph.KgChunk.SourceRef> lookupSources(
+            com.example.lms.service.rag.graph.GeneralGraphScope scope, String query, int limit) {
+        if (scope == null || !scope.memoryEnabled() || disabledReason() != null || query == null || query.isBlank())
+            return List.of();
+        try (Session session = openSession()) {
+            return session.executeRead(tx -> tx.run(PRIVATE_SOURCE_QUERY, Values.parameters(
+                    "scopeKey", scope.indexNamespace(), "query", query.toLowerCase(Locale.ROOT),
+                    "limit", Math.max(1, Math.min(limit, 20)))).list(row ->
+                    new com.example.lms.service.rag.graph.KgChunk.SourceRef(
+                            row.get("sourceId").asString(""), row.get("sourceRevision").asLong(0))));
+        } catch (Exception unavailable) {
+            TraceStore.put("retrieval.kg.private.neo4jStatus", "unavailable");
+            return List.of();
+        }
+    }
+
     public Neo4jKnowledgeGraphClient(Neo4jKnowledgeGraphProperties properties) {
         this.properties = properties;
+    }
+
+    public static final String ENTITY_FULLTEXT_INDEX = "kg_entity_seed_names";
+    public record SeedSource(com.example.lms.service.rag.graph.KgChunk.SourceRef source, double score) {}
+    public record GraphHit(com.example.lms.service.rag.graph.KgChunk.SourceRef source, double score,
+                           int hops, String path, List<com.example.lms.service.rag.graph.KgChunk.SourceRef> pathSources) {}
+
+    static final String SEED_ENTITY_QUERY = """
+            UNWIND $seeds AS seed
+            MATCH (c:KgChunkNode {scopeKey:$scopeKey, sourceId:seed.sourceId, sourceRevision:seed.revision})
+                  -[:CONTAINS_ENTITY]->(e:KgEntity {scopeKey:$scopeKey})
+            WITH e, max(seed.score) AS score
+            RETURN elementId(e) AS entityId, score ORDER BY score DESC, entityId LIMIT $limit
+            """;
+    static final String FULLTEXT_ENTITY_QUERY = """
+            CALL db.index.fulltext.queryNodes($index, $query) YIELD node, score
+            WHERE node.scopeKey = $scopeKey AND score >= $minScore
+            RETURN elementId(node) AS entityId, score ORDER BY score DESC, entityId LIMIT $limit
+            """;
+    // Two fixed, bounded steps prune hubs BEFORE expanding the next adjacency list.
+    // A final LIMIT alone on a variable-length path would not bound hub enumeration.
+    static final String SEEDED_HOP_QUERY = """
+            UNWIND $entities AS seed
+            MATCH (e:KgEntity {scopeKey:$scopeKey}) WHERE elementId(e) = seed.entityId
+              AND COUNT { (e)-[:RELATED_TO {scopeKey:$scopeKey}]-() } <= $degree
+            CALL {
+                WITH e, seed
+                MATCH (e)-[r:RELATED_TO {scopeKey:$scopeKey}]-(target:KgEntity {scopeKey:$scopeKey})
+                WHERE target <> e AND COUNT { (target)-[:RELATED_TO {scopeKey:$scopeKey}]-() } <= $degree
+                WITH seed, target, r LIMIT $paths
+                RETURN target, seed.score * $decay * coalesce(r.confidence,1.0) AS score, 1 AS hops,
+                       [startNode(r).name + ' -[' + coalesce(r.kind,'RELATED_TO') + ']-> ' + endNode(r).name] AS path,
+                       [{sourceId:r.sourceId, revision:r.sourceRevision}] AS pathSources
+                UNION ALL
+                WITH e, seed
+                WITH e, seed WHERE $maxHops = 2
+                MATCH (e)-[r1:RELATED_TO {scopeKey:$scopeKey}]-(middle:KgEntity {scopeKey:$scopeKey})
+                WHERE middle <> e AND COUNT { (middle)-[:RELATED_TO {scopeKey:$scopeKey}]-() } <= $degree
+                WITH e, seed, middle, r1 LIMIT $paths
+                MATCH (middle)-[r2:RELATED_TO {scopeKey:$scopeKey}]-(target:KgEntity {scopeKey:$scopeKey})
+                WHERE target <> e AND target <> middle AND r1 <> r2
+                  AND COUNT { (target)-[:RELATED_TO {scopeKey:$scopeKey}]-() } <= $degree
+                WITH seed, target, r1, r2 LIMIT $paths
+                RETURN target, seed.score * $decay * $decay * coalesce(r1.confidence,1.0) * coalesce(r2.confidence,1.0) AS score,
+                       2 AS hops,
+                       [startNode(r1).name + ' -[' + coalesce(r1.kind,'RELATED_TO') + ']-> ' + endNode(r1).name,
+                        startNode(r2).name + ' -[' + coalesce(r2.kind,'RELATED_TO') + ']-> ' + endNode(r2).name] AS path,
+                       [{sourceId:r1.sourceId,revision:r1.sourceRevision},{sourceId:r2.sourceId,revision:r2.sourceRevision}] AS pathSources
+            }
+            CALL {
+                WITH target
+                MATCH (c:KgChunkNode {scopeKey:$scopeKey})-[:CONTAINS_ENTITY]->(target)
+                RETURN c ORDER BY c.sourceRevision DESC, c.sourceId LIMIT $limit
+            }
+            WITH c, score, hops, path, pathSources ORDER BY score DESC, hops, c.sourceId
+            WITH c.sourceId AS sourceId, c.sourceRevision AS sourceRevision,
+                 head(collect({score:score,hops:hops,path:path,pathSources:pathSources})) AS best
+            RETURN sourceId, sourceRevision, best.score AS score, best.hops AS hops,
+                   best.path AS path, best.pathSources AS pathSources
+            ORDER BY score DESC, hops, sourceId LIMIT $limit
+            """;
+
+    public List<GraphHit> lookupSeededSources(com.example.lms.service.rag.graph.GeneralGraphScope scope,
+            String query, List<SeedSource> seeds, SeededGraphProperties settings) {
+        var budget = com.abandonware.ai.addons.budget.TimeBudgetContext.get();
+        return lookupSeededSources(scope,query,seeds,settings,budget == null ? Long.MAX_VALUE : budget.remainingMillis());
+    }
+
+    public List<GraphHit> lookupSeededSources(com.example.lms.service.rag.graph.GeneralGraphScope scope,
+            String query, List<SeedSource> seeds, SeededGraphProperties settings, long remainingMillis) {
+        if (scope == null || !scope.memoryEnabled() || disabledReason() != null || settings == null) return List.of();
+        TraceStore.put("retrieval.kg.seeded.status", "empty");
+        if (remainingMillis <= 0) {
+            TraceStore.put("retrieval.kg.seeded.status","deadline_exhausted"); return List.of();
+        }
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.min(remainingMillis,Math.max(1,properties.getTimeoutMs())));
+        var entities = new LinkedHashMap<String, Double>();
+        try (Session session = openSession()) {
+            var parameters = new LinkedHashMap<String,Object>();
+            parameters.put("scopeKey", scope.indexNamespace());
+            parameters.put("limit", settings.getSeedLimit());
+            parameters.put("seeds", seeds == null ? List.of() : seeds.stream()
+                    .filter(s -> s != null && s.source() != null && Double.isFinite(s.score()) && s.score() > 0)
+                    .limit(settings.getSeedLimit()).map(s -> Map.of("sourceId",s.source().sourceId(),
+                            "revision",s.source().sourceRevision(),"score",s.score())).toList());
+            seededRead(session,deadline,tx -> tx.run(SEED_ENTITY_QUERY, parameters).list(row -> {
+                entities.merge(row.get("entityId").asString(),row.get("score").asDouble(),Math::max); return 0;
+            }));
+            String lexical = fulltextTerms(query);
+            if (!lexical.isEmpty()) {
+                try {
+                    var lexicalParameters = new LinkedHashMap<>(parameters);
+                    lexicalParameters.put("index", ENTITY_FULLTEXT_INDEX); lexicalParameters.put("query", lexical);
+                    lexicalParameters.put("minScore", settings.getMinEntityScore());
+                    var rows = seededRead(session,deadline,tx -> tx.run(FULLTEXT_ENTITY_QUERY, lexicalParameters)
+                            .list(row -> row.get("entityId").asString()));
+                    for (int rank=0; rank<rows.size(); rank++) entities.merge(rows.get(rank),1.0/(61+rank),Math::max);
+                    TraceStore.put("retrieval.kg.seeded.fulltextStatus", "success");
+                } catch (CancellationException cancelled) { throw cancelled; }
+                catch (java.util.concurrent.TimeoutException exhausted) { throw exhausted; }
+                catch (Exception missingIndex) {
+                    TraceStore.put("retrieval.kg.seeded.fulltextStatus", "unavailable");
+                }
+            }
+            if (entities.isEmpty()) return List.of();
+            parameters.put("entities",entities.entrySet().stream().sorted(Map.Entry.<String,Double>comparingByValue().reversed())
+                    .limit(settings.getSeedLimit()).map(e -> Map.of("entityId",e.getKey(),"score",e.getValue())).toList());
+            parameters.put("degree",settings.getMaxDegree()); parameters.put("paths",settings.getPathLimit());
+            parameters.put("limit",settings.getResultLimit()); parameters.put("decay",settings.getHopDecay());
+            parameters.put("maxHops",1);
+            List<GraphHit> hits = readHops(session, parameters, deadline);
+            if (settings.getMaxHops() == 2 && (hits.size() < settings.getMinOneHopResults()
+                    || (query != null && query.toLowerCase(Locale.ROOT).matches(".*(관계|연결|의존|사이|relationship|related|connect|between|depend).*")))) {
+                parameters.put("maxHops",2); hits = readHops(session, parameters, deadline);
+            }
+            TraceStore.put("retrieval.kg.seeded.status",hits.isEmpty()?"empty":"success");
+            TraceStore.put("retrieval.kg.seeded.returnedCount",hits.size());
+            return hits;
+        } catch (CancellationException cancelled) { throw cancelled; }
+        catch (java.util.concurrent.TimeoutException exhausted) {
+            TraceStore.put("retrieval.kg.seeded.status","deadline_exhausted"); return List.of();
+        } catch (Exception unavailable) {
+            TraceStore.put("retrieval.kg.seeded.status","unavailable");
+            TraceStore.put("retrieval.kg.seeded.failureClass",failureClass(unavailable));
+            return List.of();
+        }
+    }
+
+    /** Explicit read transaction: no managed retries may extend this optional stage's deadline. */
+    private static <T> T seededRead(Session session, long deadline,
+            java.util.function.Function<org.neo4j.driver.Transaction,T> read) throws java.util.concurrent.TimeoutException {
+        if (Thread.currentThread().isInterrupted()) throw new CancellationException("seeded_graph_interrupted");
+        long remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+        if (remaining <= 0) throw new java.util.concurrent.TimeoutException("seeded_graph_deadline");
+        var config = org.neo4j.driver.TransactionConfig.builder()
+                .withTimeout(java.time.Duration.ofMillis(remaining)).build();
+        try (var tx = session.beginTransaction(config)) { return read.apply(tx); }
+    }
+
+    private List<GraphHit> readHops(Session session, Map<String,Object> parameters, long deadline) throws java.util.concurrent.TimeoutException {
+        return seededRead(session,deadline,tx -> tx.run(SEEDED_HOP_QUERY,parameters).list(row -> {
+            var refs = row.get("pathSources").asList(v -> new com.example.lms.service.rag.graph.KgChunk.SourceRef(
+                    v.get("sourceId").asString(""), v.get("revision").asLong(0)));
+            String path = String.join("; ",row.get("path").asList(v -> v.asString(""))).replaceAll("[\\r\\n\\p{Cntrl}]"," ");
+            return new GraphHit(new com.example.lms.service.rag.graph.KgChunk.SourceRef(row.get("sourceId").asString(""),
+                    row.get("sourceRevision").asLong(0)),row.get("score").asDouble(0),row.get("hops").asInt(1),
+                    path.substring(0,Math.min(path.length(),400)),refs);
+        }));
+    }
+
+    private static String fulltextTerms(String query) {
+        if (query == null) return "";
+        var tokens = java.util.regex.Pattern.compile("[\\p{L}\\p{Nd}]{2,40}").matcher(query);
+        var terms = new LinkedHashSet<String>();
+        while (tokens.find() && terms.size()<16) terms.add("\""+tokens.group().toLowerCase(Locale.ROOT)+"\"");
+        return String.join(" OR ",terms);
     }
 
     public boolean isConfiguredEnabled() {
@@ -68,20 +267,32 @@ public class Neo4jKnowledgeGraphClient {
     }
 
     public List<Neo4jKgEntry> lookup(String domain, Set<String> entities, int limit) {
+        return lookup(domain, entities, "", limit);
+    }
+
+    /** Discover mentions in the published manual graph when the JPA catalogue has no match. */
+    public List<Neo4jKgEntry> lookupMentioned(String domain, String query, int limit) {
+        String normalized = query == null ? "" : query.trim().toLowerCase(Locale.ROOT);
+        if (normalized.length() > 2048) normalized = normalized.substring(0, 2048);
+        return lookup(domain, Set.of(), normalized, limit);
+    }
+
+    private List<Neo4jKgEntry> lookup(String domain, Set<String> entities, String query, int limit) {
         TraceStore.put("retrieval.kg.neo4j.failed", false);
         TraceStore.put("retrieval.kg.neo4j.failureClass", null);
         TraceStore.put("retrieval.kg.neo4j.fallback", null);
         String disabledReason = disabledReason();
-        if (disabledReason != null || domain == null || domain.isBlank() || entities == null || entities.isEmpty()) {
+        if (disabledReason != null || domain == null || domain.isBlank()
+                || ((entities == null || entities.isEmpty()) && query.isBlank())) {
             return List.of();
         }
         try (Session session = openSession()) {
-            List<String> entityKeys = entities.stream()
+            List<String> entityKeys = (entities == null ? Set.<String>of() : entities).stream()
                     .filter(e -> e != null && !e.isBlank())
                     .map(e -> e.trim().toLowerCase(Locale.ROOT))
                     .distinct()
                     .toList();
-            if (entityKeys.isEmpty()) {
+            if (entityKeys.isEmpty() && query.isBlank()) {
                 return List.of();
             }
             int entityLimit = Math.max(1, Math.min(limit, 100));
@@ -91,6 +302,7 @@ public class Neo4jKnowledgeGraphClient {
                         Values.parameters(
                                 "domain", domain,
                                 "entities", entityKeys,
+                                "query", query,
                                 "limit", rowLimit));
                 Map<String, MutableEntry> grouped = new LinkedHashMap<>();
                 while (result.hasNext()) {

@@ -1,0 +1,22 @@
+{
+  "attempt": 0,
+  "expected_verdict": "PROMOTE",
+  "expected_exit": 3,
+  "agent_sessions": [
+    {
+      "id": "devin-b",
+      "pid": 9999,
+      "started": "2026-11-09T12:40:00+09:00",
+      "report": null,
+      "alive": false
+    }
+  ],
+  "logs": [
+    "2026-11-09 14:58:00 WARN bind 127.0.0.1:8080 failed: address already in use"
+  ],
+  "restarts": [],
+  "load": {
+    "cpu_pct": 12,
+    "ram_free_gb": 33
+  }
+}

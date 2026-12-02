@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "awx.orch.config.v1",
+  "owners": [
+    {"glob": "scripts/selfimprove/**", "owner": "self-improve"},
+    {"glob": "scripts/envboot/**", "owner": "env-bootstrap"},
+    {"glob": "scripts/orch/**", "owner": "parallel-orchestrator"},
+    {"glob": "tools/embed-kit/**", "owner": "embedding"},
+    {"glob": "tools/rag-eval/**", "owner": "rag-eval"}
+  ],
+  "idleSeconds": 900,
+  "observationMaxAge": 60
+}

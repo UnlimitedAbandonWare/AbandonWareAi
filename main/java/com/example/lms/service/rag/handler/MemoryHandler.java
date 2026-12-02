@@ -39,6 +39,8 @@ public class MemoryHandler {
     public String loadForSession(Long sessionId) {
         try {
             if (sessionId == null) {
+                TraceStore.put("memory.load.status", "empty");
+                TraceStore.put("memory.load.reason", "missing_session");
                 traceRehydrate(false, 0, null, "missing_session");
                 traceMemoryCheckpoint("load", "memory_loader_assembled", null, "", null, List.of(),
                         Map.of("reason", "missing_session"));
@@ -47,24 +49,51 @@ public class MemoryHandler {
             ChatHistoryService.ConversationMemorySnapshot snapshot =
                     historyService.getConversationMemorySnapshot(sessionId);
             String summary = snapshot.summary();
-            List<String> hist = historyService.getFormattedRecentHistory(sessionId, Math.max(1, maxTurns));
+            int requestedTurns = Math.max(1, maxTurns);
+            int readLimit = requestedTurns;
+            List<String> hist = historyService.getFormattedRecentHistory(sessionId, readLimit);
+            // Saved model labels are UI metadata, not conversation turns. Backfill
+            // only when they displaced real turns, with a bounded read window.
+            while (hist != null && !hist.isEmpty()) {
+                long modelMetaCount = hist.stream().filter(MemoryHandler::isModelMetadataLine).count();
+                if (modelMetaCount == 0 || hist.size() < readLimit || readLimit >= Math.max(128, requestedTurns)) break;
+                long visibleCount = hist.stream().filter(line -> !isModelMetadataLine(line)
+                        && !isInjectedRollingSummaryLine(line)
+                        && !isFailureSentinelHistoryLine(line)).count();
+                if (visibleCount >= requestedTurns) break;
+                readLimit = Math.min(Math.max(128, requestedTurns),
+                        Math.max(readLimit * 2, readLimit + (int) (requestedTurns - visibleCount)));
+                hist = historyService.getFormattedRecentHistory(sessionId, readLimit);
+            }
             traceMemoryCheckpoint("raw_snapshot", "memory_loader_raw", sessionId,
                     rawMemoryText(snapshot, hist), snapshot, hist, Map.of());
             int rawRecentCount = hist == null ? 0 : hist.size();
+            int droppedRollingSummaryCount = hist == null ? 0 : (int) hist.stream()
+                    .filter(MemoryHandler::isInjectedRollingSummaryLine).count();
+            int droppedModelMetadataCount = hist == null ? 0 : (int) hist.stream()
+                    .filter(MemoryHandler::isModelMetadataLine).count();
             if (hist != null && !hist.isEmpty()) {
                 hist = hist.stream()
-                        .filter(line -> !isInjectedRollingSummaryLine(line))
+                        .filter(line -> !isInjectedRollingSummaryLine(line)
+                                && !isModelMetadataLine(line)
+                                && !isFailureSentinelHistoryLine(line))
                         .toList();
+                hist = hist.subList(Math.max(0, hist.size() - requestedTurns), hist.size());
             }
             int recentCount = hist == null ? 0 : hist.size();
             traceMemoryCheckpoint("first_refinement", "memory_loader_after_recent_filter", sessionId,
                     rawMemoryText(snapshot, hist), snapshot, hist,
-                    Map.of("droppedRollingSummaryCount", Math.max(0, rawRecentCount - recentCount)));
+                    Map.of("droppedRollingSummaryCount", droppedRollingSummaryCount,
+                            "droppedModelMetadataCount", droppedModelMetadataCount,
+                            "droppedRecentCount", Math.max(0, rawRecentCount - recentCount)));
             boolean summaryPresent = summary != null && !summary.isBlank();
             traceRehydrate(summaryPresent, recentCount, sessionId, null, snapshot);
             boolean anchorsPresent = snapshot.anchors() != null && !snapshot.anchors().isEmpty();
             boolean importantPresent = snapshot.importantSentences() != null && !snapshot.importantSentences().isEmpty();
             if (!summaryPresent && !anchorsPresent && !importantPresent && recentCount == 0) {
+                TraceStore.put("memory.load.status", "empty");
+                TraceStore.put("memory.load.reason", "empty_memory");
+                traceRehydrate(false, 0, sessionId, "empty_memory", snapshot);
                 traceMemoryCheckpoint("second_refinement", "memory_loader_after_section_assembly", sessionId,
                         "", snapshot, hist, Map.of("empty", true, "sectionCount", 0));
                 traceMemoryCheckpoint("load", "memory_loader_assembled", sessionId, "", snapshot, hist,
@@ -107,11 +136,18 @@ public class MemoryHandler {
                             "recentSection", recentCount > 0));
             traceMemoryCheckpoint("load", "memory_loader_assembled", sessionId, assembled, snapshot, hist,
                     Map.of("empty", assembled.isBlank()));
+            TraceStore.put("memory.load.status", "loaded");
+            TraceStore.put("memory.load.reason", "ok");
             return assembled;
         } catch (Exception e) {
+            String errorType = SafeRedactor.traceLabelOrFallback(e.getClass().getSimpleName(), "unknown");
+            TraceStore.put("memory.load.status", "error");
+            TraceStore.put("memory.load.reason", "load_error");
+            TraceStore.put("memory.load.errorType", errorType);
+            traceRehydrate(false, 0, sessionId, "load_error");
             log.warn("[AWX][rag][handler] memory loadForSession failed failureReason={} errorType={} sessionHash={}",
                     "memory-load-session-error",
-                    SafeRedactor.traceLabelOrFallback(e.getClass().getSimpleName(), "unknown"),
+                    errorType,
                     SafeRedactor.hash12(String.valueOf(sessionId)));
             return null;
         }
@@ -319,6 +355,17 @@ public class MemoryHandler {
 
     private static boolean isInjectedRollingSummaryLine(String line) {
         return line != null && line.stripLeading().startsWith("System: (Rolling Summary)");
+    }
+
+    private static boolean isModelMetadataLine(String line) {
+        return line != null && line.stripLeading().startsWith("System: ?MODEL?");
+    }
+
+    private static boolean isFailureSentinelHistoryLine(String line) {
+        if (line == null || line.isBlank()) {
+            return false;
+        }
+        return com.example.lms.service.FollowUpTopicCarryoverHelper.isFailureOrBlankSentinel(line);
     }
 
 }

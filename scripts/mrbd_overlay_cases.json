@@ -1,0 +1,959 @@
+[
+ {
+  "id": "nova-answer-1100-f26",
+  "group": "overlay",
+  "desc": "nova PRESENTING 1100-char answer + draft, font 26",
+  "waitStatus": ".*",
+  "settleMs": 6000,
+  "payload": {
+   "conversation": "",
+   "hint": "",
+   "display": {
+    "transcriptFontPx": 26,
+    "hintFontPx": 26,
+    "transcriptMaxLines": 8,
+    "hintPageLines": 13,
+    "transcriptTtlMs": 100000,
+    "hintTtlMs": 100000,
+    "autoPageMs": 0,
+    "hintTargetChars": 1100
+   },
+   "focus": {
+    "active": true,
+    "phase": "PRESENTING",
+    "stateVersion": 1,
+    "serverInstanceId": "srv-overlay-1",
+    "activationId": "act-1",
+    "turnId": "turn-1",
+    "draftText": "질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 질문이 들어오면 먼저 결론",
+    "questionText": "질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 질문이 들어오면 먼저",
+    "answerText": "지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다",
+    "answerVersion": 1,
+    "idleRemainingMs": 60000,
+    "renderTarget": "lens",
+    "presentation": {
+     "sequentialTextEnabled": false,
+     "charIntervalMs": 80,
+     "maxVisibleLines": 8,
+     "autoFadeEnabled": false,
+     "tailHoldMs": 15000,
+     "fadeMs": 400
+    },
+    "gesture": {
+     "enabled": true
+    }
+   }
+  },
+  "expect": {}
+ },
+ {
+  "id": "nova-answer-1100-f36",
+  "group": "overlay",
+  "desc": "same answer at hint font 36 (nova-answer follows --hint-font)",
+  "waitStatus": ".*",
+  "settleMs": 6000,
+  "payload": {
+   "conversation": "",
+   "hint": "",
+   "display": {
+    "transcriptFontPx": 36,
+    "hintFontPx": 36,
+    "transcriptMaxLines": 8,
+    "hintPageLines": 13,
+    "transcriptTtlMs": 100000,
+    "hintTtlMs": 100000,
+    "autoPageMs": 0,
+    "hintTargetChars": 1100
+   },
+   "focus": {
+    "active": true,
+    "phase": "PRESENTING",
+    "stateVersion": 2,
+    "serverInstanceId": "srv-overlay-1",
+    "activationId": "act-1",
+    "turnId": "turn-1",
+    "draftText": "질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 질문이 들어오면 먼저 결론",
+    "questionText": "질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 질문이 들어오면 먼저",
+    "answerText": "지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다",
+    "answerVersion": 1,
+    "idleRemainingMs": 60000,
+    "renderTarget": "lens",
+    "presentation": {
+     "sequentialTextEnabled": false,
+     "charIntervalMs": 80,
+     "maxVisibleLines": 8,
+     "autoFadeEnabled": false,
+     "tailHoldMs": 15000,
+     "fadeMs": 400
+    },
+    "gesture": {
+     "enabled": true
+    }
+   }
+  },
+  "expect": {}
+ },
+ {
+  "id": "nova-answer-2500-f30",
+  "group": "overlay",
+  "desc": "very long 2500-char answer, font 30",
+  "waitStatus": ".*",
+  "settleMs": 9000,
+  "payload": {
+   "conversation": "",
+   "hint": "",
+   "display": {
+    "transcriptFontPx": 30,
+    "hintFontPx": 30,
+    "transcriptMaxLines": 8,
+    "hintPageLines": 13,
+    "transcriptTtlMs": 100000,
+    "hintTtlMs": 100000,
+    "autoPageMs": 0,
+    "hintTargetChars": 1100
+   },
+   "focus": {
+    "active": true,
+    "phase": "PRESENTING",
+    "stateVersion": 3,
+    "serverInstanceId": "srv-overlay-1",
+    "activationId": "act-1",
+    "turnId": "turn-1",
+    "draftText": "",
+    "questionText": "긴 답변을 보여줘.",
+    "answerText": "지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요",
+    "answerVersion": 1,
+    "idleRemainingMs": 60000,
+    "renderTarget": "lens",
+    "presentation": {
+     "sequentialTextEnabled": false,
+     "charIntervalMs": 80,
+     "maxVisibleLines": 8,
+     "autoFadeEnabled": false,
+     "tailHoldMs": 15000,
+     "fadeMs": 400
+    },
+    "gesture": {
+     "enabled": true
+    }
+   }
+  },
+  "expect": {}
+ },
+ {
+  "id": "nova-question-700-f26",
+  "group": "overlay",
+  "desc": "nova-question 700 chars vs max-height 2.5em overflow:auto",
+  "waitStatus": ".*",
+  "settleMs": 5000,
+  "payload": {
+   "conversation": "",
+   "hint": "",
+   "display": {
+    "transcriptFontPx": 26,
+    "hintFontPx": 26,
+    "transcriptMaxLines": 8,
+    "hintPageLines": 13,
+    "transcriptTtlMs": 100000,
+    "hintTtlMs": 100000,
+    "autoPageMs": 0,
+    "hintTargetChars": 1100
+   },
+   "focus": {
+    "active": true,
+    "phase": "ANSWER_READY",
+    "stateVersion": 4,
+    "serverInstanceId": "srv-overlay-1",
+    "activationId": "act-1",
+    "turnId": "turn-1",
+    "draftText": "질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연",
+    "questionText": "다음 주 화요일 회의에서 예산안과 장비 대여 일정 그리고 회의실 배정을 한 번에 확정할 수 있는지, 다음 주 화요일 회의에서 예산안과 장비 대여 일정 그리고 회의실 배정을 한 번에 확정할 수 있는지, 다음 주 화요일 회의에서 예산안과 장비 대여 일정 그리고 회의실 배정을 한 번에 확정할 수 있는지, 다음 주 화요일 회의에서 예산안과 장비 대여 일정 그리고 회의실 배정을 한 번에 확정할 수 있는지, 다음 주 화요일 회의에서 예산안과 장비 대여 일정 그리고 회의실 배정을 한 번에 확정할 수 있는지, 다음 주 화요일 회의에서 예산안과 장비 대여 일정 그리고 회의실 배정을 한 번에 확정할 수 있는지, 다음 주 화요일 회의에서 예산안과 장비 대여 일정 그리고 회의실 배정을 한 번에 확정할 수 있는지, 다음 주 화요일 회의에서 예산안과 장비 대여 일정 그리고 회의실 배정을 한 번에 확정할 수 있는지, 다음 주 화요일 회의에서 예산안과 장비 대여 일정 그리고 회의실 배정을 한 번에 확정할 수 있는지, 다음 주 화요일 회의에서 예산안과 장비 대여 일정 그리고 회의실 배정을 한 번에 확정할 수 있는지, 다음 주 화요일 회의에서 예산안과 장비 대여 일정 그리고 회의실 배정을 한 번에 확정할 수 있는지, 다음 주 화요일 회의에서 예산안과 장비 대여 일정 그리고 회의실 배정을 한 번에 확정할 수 있는지, 다음 주 화요일 회의에서 예산안과 장비 대여 일정",
+    "answerText": "지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받",
+    "answerVersion": 1,
+    "idleRemainingMs": 60000,
+    "renderTarget": "lens",
+    "presentation": {
+     "sequentialTextEnabled": false,
+     "charIntervalMs": 80,
+     "maxVisibleLines": 8,
+     "autoFadeEnabled": false,
+     "tailHoldMs": 15000,
+     "fadeMs": 400
+    },
+    "gesture": {
+     "enabled": true
+    }
+   }
+  },
+  "expect": {}
+ },
+ {
+  "id": "nova-draft-700-f30",
+  "group": "overlay",
+  "desc": "LISTENING with 700-char draft vs max-height 3.75em overflow:auto",
+  "waitStatus": ".*",
+  "settleMs": 3000,
+  "payload": {
+   "conversation": "",
+   "hint": "",
+   "display": {
+    "transcriptFontPx": 30,
+    "hintFontPx": 30,
+    "transcriptMaxLines": 8,
+    "hintPageLines": 13,
+    "transcriptTtlMs": 100000,
+    "hintTtlMs": 100000,
+    "autoPageMs": 0,
+    "hintTargetChars": 1100
+   },
+   "focus": {
+    "active": true,
+    "phase": "LISTENING",
+    "stateVersion": 5,
+    "serverInstanceId": "srv-overlay-1",
+    "activationId": "act-1",
+    "turnId": "turn-1",
+    "draftText": "어 그리고 그 다음에 말이야 회의실이랑 장비랑 예산표까지 같이 어 그리고 그 다음에 말이야 회의실이랑 장비랑 예산표까지 같이 어 그리고 그 다음에 말이야 회의실이랑 장비랑 예산표까지 같이 어 그리고 그 다음에 말이야 회의실이랑 장비랑 예산표까지 같이 어 그리고 그 다음에 말이야 회의실이랑 장비랑 예산표까지 같이 어 그리고 그 다음에 말이야 회의실이랑 장비랑 예산표까지 같이 어 그리고 그 다음에 말이야 회의실이랑 장비랑 예산표까지 같이 어 그리고 그 다음에 말이야 회의실이랑 장비랑 예산표까지 같이 어 그리고 그 다음에 말이야 회의실이랑 장비랑 예산표까지 같이 어 그리고 그 다음에 말이야 회의실이랑 장비랑 예산표까지 같이 어 그리고 그 다음에 말이야 회의실이랑 장비랑 예산표까지 같이 어 그리고 그 다음에 말이야 회의실이랑 장비랑 예산표까지 같이 어 그리고 그 다음에 말이야 회의실이랑 장비랑 예산표까지 같이 어 그리고 그 다음에 말이야 회의실이랑 장비랑 예산표까지 같이 어 그리고 그 다음에 말이야 회의실이랑 장비랑 예산표까지 같이 어 그리고 그 다음에 말이야 회의실이랑 장비랑 예산표까지 같이 어 그리고 그 다음에 말이야 회의실이랑 장비랑 예산표까지 같이 어 그리고 그 다음에 말이야 회의실이랑 장비랑 예산표까지 같이 어 그리고 그 다음에 말이야 회의실이랑 장비랑 예산표까지 같이 어 그리고 그 다음에 말이야 회의실이랑 장비랑 예산표까지 같이",
+    "questionText": "",
+    "answerText": "",
+    "answerVersion": 0,
+    "idleRemainingMs": 60000,
+    "renderTarget": "lens",
+    "presentation": {
+     "sequentialTextEnabled": false,
+     "charIntervalMs": 80,
+     "maxVisibleLines": 8,
+     "autoFadeEnabled": false,
+     "tailHoldMs": 15000,
+     "fadeMs": 400
+    },
+    "gesture": {
+     "enabled": true
+    }
+   }
+  },
+  "expect": {}
+ },
+ {
+  "id": "nova-waiting-idle-f26",
+  "group": "overlay",
+  "desc": "WAITING + reason idle_timeout keeps answer + long status line",
+  "waitStatus": ".*",
+  "settleMs": 5000,
+  "payload": {
+   "conversation": "",
+   "hint": "",
+   "display": {
+    "transcriptFontPx": 26,
+    "hintFontPx": 26,
+    "transcriptMaxLines": 8,
+    "hintPageLines": 13,
+    "transcriptTtlMs": 100000,
+    "hintTtlMs": 100000,
+    "autoPageMs": 0,
+    "hintTargetChars": 1100
+   },
+   "focus": {
+    "active": true,
+    "phase": "WAITING",
+    "stateVersion": 6,
+    "serverInstanceId": "srv-overlay-1",
+    "activationId": "act-1",
+    "turnId": "turn-1",
+    "draftText": "",
+    "questionText": "짧은 질문",
+    "answerText": "지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을",
+    "answerVersion": 1,
+    "idleRemainingMs": 60000,
+    "renderTarget": "lens",
+    "presentation": {
+     "sequentialTextEnabled": false,
+     "charIntervalMs": 80,
+     "maxVisibleLines": 8,
+     "autoFadeEnabled": false,
+     "tailHoldMs": 15000,
+     "fadeMs": 400
+    },
+    "reason": "idle_timeout",
+    "gesture": {
+     "enabled": true
+    }
+   }
+  },
+  "expect": {}
+ },
+ {
+  "id": "luna-body-2500-f26",
+  "group": "overlay",
+  "desc": "luna teleprompter 2500-char script, font 26, 3 scripts",
+  "waitStatus": "Waiting",
+  "settleMs": 3000,
+  "payload": {
+   "conversation": "",
+   "hint": "",
+   "display": {
+    "transcriptFontPx": 26,
+    "hintFontPx": 26,
+    "transcriptMaxLines": 8,
+    "hintPageLines": 13,
+    "transcriptTtlMs": 100000,
+    "hintTtlMs": 100000,
+    "autoPageMs": 0,
+    "hintTargetChars": 1100
+   },
+   "focus": {
+    "active": false,
+    "phase": "OFF",
+    "stateVersion": 1,
+    "serverInstanceId": "srv-overlay-1",
+    "activationId": "act-1",
+    "turnId": "turn-1",
+    "draftText": "",
+    "questionText": "",
+    "answerText": "",
+    "answerVersion": 1,
+    "idleRemainingMs": 60000,
+    "renderTarget": "lens",
+    "presentation": {
+     "sequentialTextEnabled": false,
+     "charIntervalMs": 80,
+     "maxVisibleLines": 8,
+     "autoFadeEnabled": false,
+     "tailHoldMs": 15000,
+     "fadeMs": 400
+    },
+    "gesture": {
+     "enabled": true
+    },
+    "luna": {
+     "active": true,
+     "title": "주간 장비 점검 대본",
+     "text": "지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산\n\n지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산\n\n지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산\n\n지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산\n\n지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산",
+     "scriptIndex": 0,
+     "scriptCount": 3,
+     "version": 1,
+     "titles": [
+      "주간 장비 점검 대본",
+      "분기 실적 보고",
+      "비상 연락망 안내"
+     ]
+    }
+   }
+  },
+  "expect": {}
+ },
+ {
+  "id": "luna-body-2500-f36",
+  "group": "overlay",
+  "desc": "same script at font 36",
+  "waitStatus": "Waiting",
+  "settleMs": 3000,
+  "payload": {
+   "conversation": "",
+   "hint": "",
+   "display": {
+    "transcriptFontPx": 36,
+    "hintFontPx": 36,
+    "transcriptMaxLines": 8,
+    "hintPageLines": 13,
+    "transcriptTtlMs": 100000,
+    "hintTtlMs": 100000,
+    "autoPageMs": 0,
+    "hintTargetChars": 1100
+   },
+   "focus": {
+    "active": false,
+    "phase": "OFF",
+    "stateVersion": 1,
+    "serverInstanceId": "srv-overlay-1",
+    "activationId": "act-1",
+    "turnId": "turn-1",
+    "draftText": "",
+    "questionText": "",
+    "answerText": "",
+    "answerVersion": 1,
+    "idleRemainingMs": 60000,
+    "renderTarget": "lens",
+    "presentation": {
+     "sequentialTextEnabled": false,
+     "charIntervalMs": 80,
+     "maxVisibleLines": 8,
+     "autoFadeEnabled": false,
+     "tailHoldMs": 15000,
+     "fadeMs": 400
+    },
+    "gesture": {
+     "enabled": true
+    },
+    "luna": {
+     "active": true,
+     "title": "주간 장비 점검 대본",
+     "text": "지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산\n\n지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산\n\n지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산\n\n지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산\n\n지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산",
+     "scriptIndex": 0,
+     "scriptCount": 3,
+     "version": 1,
+     "titles": [
+      "주간 장비 점검 대본",
+      "분기 실적 보고",
+      "비상 연락망 안내"
+     ]
+    }
+   }
+  },
+  "expect": {}
+ },
+ {
+  "id": "luna-title-140",
+  "group": "overlay",
+  "desc": "luna title 140 chars wraps and squeezes body",
+  "waitStatus": "Waiting",
+  "settleMs": 3000,
+  "payload": {
+   "conversation": "",
+   "hint": "",
+   "display": {
+    "transcriptFontPx": 26,
+    "hintFontPx": 26,
+    "transcriptMaxLines": 8,
+    "hintPageLines": 13,
+    "transcriptTtlMs": 100000,
+    "hintTtlMs": 100000,
+    "autoPageMs": 0,
+    "hintTargetChars": 1100
+   },
+   "focus": {
+    "active": false,
+    "phase": "OFF",
+    "stateVersion": 1,
+    "serverInstanceId": "srv-overlay-1",
+    "activationId": "act-1",
+    "turnId": "turn-1",
+    "draftText": "",
+    "questionText": "",
+    "answerText": "",
+    "answerVersion": 1,
+    "idleRemainingMs": 60000,
+    "renderTarget": "lens",
+    "presentation": {
+     "sequentialTextEnabled": false,
+     "charIntervalMs": 80,
+     "maxVisibleLines": 8,
+     "autoFadeEnabled": false,
+     "tailHoldMs": 15000,
+     "fadeMs": 400
+    },
+    "gesture": {
+     "enabled": true
+    },
+    "luna": {
+     "active": true,
+     "title": "분기 실적 보고와 장비 도입 계획 그리고 비상 연락망 정리 안건 분기 실적 보고와 장비 도입 계획 그리고 비상 연락망 정리 안건 분기 실적 보고와 장비 도입 계획 그리고 비상 연락망 정리 안건 분기 실적 보고와 장비 도입 계획 그리고 비상 연락망 정리",
+     "text": "지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로",
+     "scriptIndex": 0,
+     "scriptCount": 2,
+     "version": 1,
+     "titles": [
+      "t1",
+      "t2"
+     ]
+    }
+   }
+  },
+  "expect": {}
+ },
+ {
+  "id": "luna-unbroken-token",
+  "group": "overlay",
+  "desc": "luna body with 380-char unbroken token",
+  "waitStatus": "Waiting",
+  "settleMs": 3000,
+  "payload": {
+   "conversation": "",
+   "hint": "",
+   "display": {
+    "transcriptFontPx": 26,
+    "hintFontPx": 26,
+    "transcriptMaxLines": 8,
+    "hintPageLines": 13,
+    "transcriptTtlMs": 100000,
+    "hintTtlMs": 100000,
+    "autoPageMs": 0,
+    "hintTargetChars": 1100
+   },
+   "focus": {
+    "active": false,
+    "phase": "OFF",
+    "stateVersion": 1,
+    "serverInstanceId": "srv-overlay-1",
+    "activationId": "act-1",
+    "turnId": "turn-1",
+    "draftText": "",
+    "questionText": "",
+    "answerText": "",
+    "answerVersion": 1,
+    "idleRemainingMs": 60000,
+    "renderTarget": "lens",
+    "presentation": {
+     "sequentialTextEnabled": false,
+     "charIntervalMs": 80,
+     "maxVisibleLines": 8,
+     "autoFadeEnabled": false,
+     "tailHoldMs": 15000,
+     "fadeMs": 400
+    },
+    "gesture": {
+     "enabled": true
+    },
+    "luna": {
+     "active": true,
+     "title": "토큰 대본",
+     "text": "앞부분은 보통 문장입니다. https://abandonwareai.kro.kr/assist/display/lens/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx 뒷부분도 이어집니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유",
+     "scriptIndex": 0,
+     "scriptCount": 1,
+     "version": 1,
+     "titles": []
+    }
+   }
+  },
+  "expect": {}
+ },
+ {
+  "id": "nova-plus-luna",
+  "group": "overlay",
+  "desc": "focus.active and luna.active together (server mutual-exclusion breach)",
+  "waitStatus": ".*",
+  "settleMs": 6000,
+  "payload": {
+   "conversation": "",
+   "hint": "",
+   "display": {
+    "transcriptFontPx": 26,
+    "hintFontPx": 26,
+    "transcriptMaxLines": 8,
+    "hintPageLines": 13,
+    "transcriptTtlMs": 100000,
+    "hintTtlMs": 100000,
+    "autoPageMs": 0,
+    "hintTargetChars": 1100
+   },
+   "focus": {
+    "active": true,
+    "phase": "PRESENTING",
+    "stateVersion": 7,
+    "serverInstanceId": "srv-overlay-1",
+    "activationId": "act-1",
+    "turnId": "turn-1",
+    "draftText": "",
+    "questionText": "질문",
+    "answerText": "지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀",
+    "answerVersion": 1,
+    "idleRemainingMs": 60000,
+    "renderTarget": "lens",
+    "presentation": {
+     "sequentialTextEnabled": false,
+     "charIntervalMs": 80,
+     "maxVisibleLines": 8,
+     "autoFadeEnabled": false,
+     "tailHoldMs": 15000,
+     "fadeMs": 400
+    },
+    "gesture": {
+     "enabled": true
+    },
+    "luna": {
+     "active": true,
+     "title": "동시 대본",
+     "text": "질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의실 중복 예약입니다. 질문이 들어오면 먼저 결론부터 답하고 세부 일정은 뒤에 붙이세요. 위험 요인은 장비 대여 지연과 회의",
+     "scriptIndex": 0,
+     "scriptCount": 1,
+     "version": 1,
+     "titles": []
+    }
+   }
+  },
+  "expect": {}
+ },
+ {
+  "id": "luna-empty",
+  "group": "overlay",
+  "desc": "luna active with scriptCount 0 (placeholder)",
+  "waitStatus": "Waiting",
+  "settleMs": 2500,
+  "payload": {
+   "conversation": "",
+   "hint": "",
+   "display": {
+    "transcriptFontPx": 26,
+    "hintFontPx": 26,
+    "transcriptMaxLines": 8,
+    "hintPageLines": 13,
+    "transcriptTtlMs": 100000,
+    "hintTtlMs": 100000,
+    "autoPageMs": 0,
+    "hintTargetChars": 1100
+   },
+   "focus": {
+    "active": false,
+    "phase": "OFF",
+    "stateVersion": 1,
+    "serverInstanceId": "srv-overlay-1",
+    "activationId": "act-1",
+    "turnId": "turn-1",
+    "draftText": "",
+    "questionText": "",
+    "answerText": "",
+    "answerVersion": 1,
+    "idleRemainingMs": 60000,
+    "renderTarget": "lens",
+    "presentation": {
+     "sequentialTextEnabled": false,
+     "charIntervalMs": 80,
+     "maxVisibleLines": 8,
+     "autoFadeEnabled": false,
+     "tailHoldMs": 15000,
+     "fadeMs": 400
+    },
+    "gesture": {
+     "enabled": true
+    },
+    "luna": {
+     "active": true,
+     "title": "",
+     "text": "",
+     "scriptIndex": 0,
+     "scriptCount": 0,
+     "version": 1,
+     "titles": []
+    }
+   }
+  },
+  "expect": {}
+ },
+ {
+  "id": "pick-2items",
+  "group": "overlay",
+  "desc": "gesture-pick after Enter: nova/devin only",
+  "waitStatus": "Waiting",
+  "settleMs": 2500,
+  "payload": {
+   "conversation": "",
+   "hint": "",
+   "display": {
+    "transcriptFontPx": 26,
+    "hintFontPx": 26,
+    "transcriptMaxLines": 8,
+    "hintPageLines": 13,
+    "transcriptTtlMs": 100000,
+    "hintTtlMs": 100000,
+    "autoPageMs": 0,
+    "hintTargetChars": 1100
+   },
+   "focus": {
+    "active": false,
+    "phase": "OFF",
+    "stateVersion": 1,
+    "serverInstanceId": "srv-overlay-1",
+    "activationId": "act-1",
+    "turnId": "turn-1",
+    "draftText": "",
+    "questionText": "",
+    "answerText": "",
+    "answerVersion": 1,
+    "idleRemainingMs": 60000,
+    "renderTarget": "lens",
+    "presentation": {
+     "sequentialTextEnabled": false,
+     "charIntervalMs": 80,
+     "maxVisibleLines": 8,
+     "autoFadeEnabled": false,
+     "tailHoldMs": 15000,
+     "fadeMs": 400
+    },
+    "gesture": {
+     "enabled": true
+    }
+   }
+  },
+  "expect": {},
+  "keys": [
+   "Enter"
+  ]
+ },
+ {
+  "id": "pick-3items-luna-avail",
+  "group": "overlay",
+  "desc": "gesture-pick after Enter with luna available (inactive block)",
+  "waitStatus": "Waiting",
+  "settleMs": 2500,
+  "payload": {
+   "conversation": "",
+   "hint": "",
+   "display": {
+    "transcriptFontPx": 26,
+    "hintFontPx": 26,
+    "transcriptMaxLines": 8,
+    "hintPageLines": 13,
+    "transcriptTtlMs": 100000,
+    "hintTtlMs": 100000,
+    "autoPageMs": 0,
+    "hintTargetChars": 1100
+   },
+   "focus": {
+    "active": false,
+    "phase": "OFF",
+    "stateVersion": 1,
+    "serverInstanceId": "srv-overlay-1",
+    "activationId": "act-1",
+    "turnId": "turn-1",
+    "draftText": "",
+    "questionText": "",
+    "answerText": "",
+    "answerVersion": 1,
+    "idleRemainingMs": 60000,
+    "renderTarget": "lens",
+    "presentation": {
+     "sequentialTextEnabled": false,
+     "charIntervalMs": 80,
+     "maxVisibleLines": 8,
+     "autoFadeEnabled": false,
+     "tailHoldMs": 15000,
+     "fadeMs": 400
+    },
+    "gesture": {
+     "enabled": true
+    },
+    "luna": {
+     "active": false,
+     "title": "대본 있음",
+     "text": "지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받",
+     "scriptIndex": 0,
+     "scriptCount": 3,
+     "version": 1,
+     "titles": [
+      "a",
+      "b",
+      "c"
+     ]
+    }
+   }
+  },
+  "expect": {},
+  "keys": [
+   "Enter"
+  ]
+ },
+ {
+  "id": "pick-focus-active",
+  "group": "overlay",
+  "desc": "gesture-pick while nova active: close-only item",
+  "waitStatus": ".*",
+  "settleMs": 5000,
+  "payload": {
+   "conversation": "",
+   "hint": "",
+   "display": {
+    "transcriptFontPx": 26,
+    "hintFontPx": 26,
+    "transcriptMaxLines": 8,
+    "hintPageLines": 13,
+    "transcriptTtlMs": 100000,
+    "hintTtlMs": 100000,
+    "autoPageMs": 0,
+    "hintTargetChars": 1100
+   },
+   "focus": {
+    "active": true,
+    "phase": "PRESENTING",
+    "stateVersion": 8,
+    "serverInstanceId": "srv-overlay-1",
+    "activationId": "act-1",
+    "turnId": "turn-1",
+    "draftText": "",
+    "questionText": "질문",
+    "answerText": "지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받",
+    "answerVersion": 1,
+    "idleRemainingMs": 60000,
+    "renderTarget": "lens",
+    "presentation": {
+     "sequentialTextEnabled": false,
+     "charIntervalMs": 80,
+     "maxVisibleLines": 8,
+     "autoFadeEnabled": false,
+     "tailHoldMs": 15000,
+     "fadeMs": 400
+    },
+    "gesture": {
+     "enabled": true
+    }
+   }
+  },
+  "expect": {},
+  "keys": [
+   "Enter"
+  ]
+ },
+ {
+  "id": "luna-scripts-20",
+  "group": "overlay",
+  "desc": "luna script list open: 20 items, index 15 (max-height 60%, overflow hidden)",
+  "waitStatus": "Waiting",
+  "settleMs": 3000,
+  "payload": {
+   "conversation": "",
+   "hint": "",
+   "display": {
+    "transcriptFontPx": 26,
+    "hintFontPx": 26,
+    "transcriptMaxLines": 8,
+    "hintPageLines": 13,
+    "transcriptTtlMs": 100000,
+    "hintTtlMs": 100000,
+    "autoPageMs": 0,
+    "hintTargetChars": 1100
+   },
+   "focus": {
+    "active": false,
+    "phase": "OFF",
+    "stateVersion": 1,
+    "serverInstanceId": "srv-overlay-1",
+    "activationId": "act-1",
+    "turnId": "turn-1",
+    "draftText": "",
+    "questionText": "",
+    "answerText": "",
+    "answerVersion": 1,
+    "idleRemainingMs": 60000,
+    "renderTarget": "lens",
+    "presentation": {
+     "sequentialTextEnabled": false,
+     "charIntervalMs": 80,
+     "maxVisibleLines": 8,
+     "autoFadeEnabled": false,
+     "tailHoldMs": 15000,
+     "fadeMs": 400
+    },
+    "gesture": {
+     "enabled": true
+    },
+    "luna": {
+     "active": true,
+     "title": "대본 16",
+     "text": "지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다.",
+     "scriptIndex": 15,
+     "scriptCount": 20,
+     "version": 1,
+     "titles": [
+      "01번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "02번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "03번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "04번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "05번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "06번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "07번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "08번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "09번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "10번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "11번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "12번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "13번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "14번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "15번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "16번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "17번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "18번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "19번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "20번 대본 — 분기 실적 보고와 장비 도입 계획 안"
+     ]
+    }
+   }
+  },
+  "expect": {},
+  "keys": [
+   "Enter"
+  ]
+ },
+ {
+  "id": "luna-scripts-20-nav",
+  "group": "overlay",
+  "desc": "same list after 4x ArrowDown (index 19, is-pick near clipped tail)",
+  "waitStatus": "Waiting",
+  "settleMs": 3000,
+  "payload": {
+   "conversation": "",
+   "hint": "",
+   "display": {
+    "transcriptFontPx": 26,
+    "hintFontPx": 26,
+    "transcriptMaxLines": 8,
+    "hintPageLines": 13,
+    "transcriptTtlMs": 100000,
+    "hintTtlMs": 100000,
+    "autoPageMs": 0,
+    "hintTargetChars": 1100
+   },
+   "focus": {
+    "active": false,
+    "phase": "OFF",
+    "stateVersion": 1,
+    "serverInstanceId": "srv-overlay-1",
+    "activationId": "act-1",
+    "turnId": "turn-1",
+    "draftText": "",
+    "questionText": "",
+    "answerText": "",
+    "answerVersion": 1,
+    "idleRemainingMs": 60000,
+    "renderTarget": "lens",
+    "presentation": {
+     "sequentialTextEnabled": false,
+     "charIntervalMs": 80,
+     "maxVisibleLines": 8,
+     "autoFadeEnabled": false,
+     "tailHoldMs": 15000,
+     "fadeMs": 400
+    },
+    "gesture": {
+     "enabled": true
+    },
+    "luna": {
+     "active": true,
+     "title": "대본 16",
+     "text": "지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다. 자료는 월요일까지 공유하고 예산 표는 재무팀 검토를 받은 뒤 최종본으로 올리겠습니다. 지금 말씀하신 일정은 다음 주 화요일 오후 세 시로 확정하고 회의실은 삼층 대회의실을 쓰기로 했습니다.",
+     "scriptIndex": 15,
+     "scriptCount": 20,
+     "version": 1,
+     "titles": [
+      "01번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "02번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "03번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "04번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "05번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "06번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "07번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "08번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "09번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "10번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "11번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "12번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "13번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "14번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "15번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "16번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "17번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "18번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "19번 대본 — 분기 실적 보고와 장비 도입 계획 안",
+      "20번 대본 — 분기 실적 보고와 장비 도입 계획 안"
+     ]
+    }
+   }
+  },
+  "expect": {},
+  "keys": [
+   "Enter",
+   "ArrowDown",
+   "ArrowDown",
+   "ArrowDown",
+   "ArrowDown"
+  ]
+ }
+]

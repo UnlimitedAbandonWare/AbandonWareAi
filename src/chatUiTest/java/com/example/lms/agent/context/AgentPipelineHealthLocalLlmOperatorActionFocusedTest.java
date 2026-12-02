@@ -36,8 +36,12 @@ class AgentPipelineHealthLocalLlmOperatorActionFocusedTest {
         AgentPipelineHealthController controller =
                 new AgentPipelineHealthController(new StaticAgentDbContextProvider());
 
-        Map<String, Object> modelRuntime = map(controller.pipelineHealth().get("modelRuntime"));
+        Map<String, Object> payload = controller.pipelineHealth();
+        Map<String, Object> modelRuntime = map(payload.get("modelRuntime"));
         Map<String, Object> operatorAction = map(modelRuntime.get("localLlmOperatorAction"));
+
+        assertEquals(payload.get("status"), map(((List<?>) payload.get("debugOverview")).get(0)).get("status"));
+        assertFalse(String.valueOf(payload.get("status")).isBlank());
 
         assertEquals(Boolean.TRUE, operatorAction.get("triggered"));
         assertEquals("threshold_exceeded", operatorAction.get("triggerReason"));
@@ -72,8 +76,12 @@ class AgentPipelineHealthLocalLlmOperatorActionFocusedTest {
                 new AgentPipelineHealthController(new StaticAgentDbContextProvider());
         ReflectionTestUtils.setField(controller, "localLlmSmokeHistoryDiagnosticsService", smokeHistory);
 
-        Map<String, Object> modelRuntime = map(controller.pipelineHealth().get("modelRuntime"));
+        Map<String, Object> payload = controller.pipelineHealth();
+        Map<String, Object> modelRuntime = map(payload.get("modelRuntime"));
         Map<String, Object> operatorAction = map(modelRuntime.get("localLlmOperatorAction"));
+
+        assertEquals(payload.get("status"), map(((List<?>) payload.get("debugOverview")).get(0)).get("status"));
+        assertFalse(String.valueOf(payload.get("status")).isBlank());
 
         assertEquals("WARN", modelRuntime.get("status"));
         assertEquals("local_llm_operator_action", modelRuntime.get("reason"));

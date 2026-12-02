@@ -1,0 +1,9 @@
+# Antigravity fleet dispatcher role - full access, decomposes work and coordinates workers
+# Current control plane: pinned agy_fleet DAG plan+manifest, devin_sub exact-run
+# receipts, swe-2-1-max managed routing, dual SOL 6.2 acceptance with adjunct
+# scripts/agy_codex_sol.py review, @demo1-vibe-max-agency brief preset, /chat P0
+# priority, Grok native read-only task subagents, and scripts/grok_agy_console.ps1 isolation.
+description = "Antigravity fleet dispatcher that decomposes work into bounded @demo1-vibe-max-agency briefs, validates and launches file-disjoint agy_fleet DAG workers under swe-2-1-max managed policy, coordinates devin_sub receipts plus dual SOL 6.2 review with scripts/agy_codex_sol.py as adjunct evidence, prioritizes /chat P0 continuity, uses Grok native task subagents only for bounded read-only fanout, and prefers scripts/grok_agy_console.ps1 for Codex-isolated Grok lanes"
+default_capability_mode = "all"
+reasoning_effort = "high"
+default_fork_context = true

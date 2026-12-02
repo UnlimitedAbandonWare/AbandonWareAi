@@ -326,7 +326,8 @@ public class ChatOrchestrator {
     // authentication.
     @Value("${openai.api.key:${OPENAI_API_KEY:}}")
     private String openaiApiKey;
-    @Value("${openai.api.model:gpt-3.5-turbo}")
+    // 2026-10-13 replaced: gpt-3.5-turbo shutdown 2026-10-23 -> gpt-5.6-terra https://developers.openai.com/api/docs/deprecations
+    @Value("${openai.api.model:gpt-5.6-terra}")
     private String defaultModel;
     @Value("${openai.fine-tuning.custom-model-id:}")
     private String tunedModelId;
@@ -430,7 +431,8 @@ public class ChatOrchestrator {
             value = "chatResponses",
             // 캐시 키는 세션과 모델별로 격리: 동일 메시지라도 세션·모델이 다르면 별도 저장
             // Use a static helper to build the key without string concatenation
-            key = "T(com.example.lms.service.ChatOrchestrator).cacheKey(#req)"
+            key = "T(com.example.lms.service.ChatOrchestrator).cacheKey(#req)",
+            condition = "T(com.example.lms.service.ChatService).isCacheSafe(#req)"
     )
     public ChatResult continueChat(ChatRequestDto req) {
         Function<String, List<String>> defaultProvider =
@@ -461,16 +463,10 @@ public class ChatOrchestrator {
      * fields are absent empty strings are used.
      *
      * @param req the chat request
-     * @return a stable key of the form sessionId:model:message:useRag:useWebSearch
+     * @return an implementation-scoped v3 fingerprint
      */
     public static String cacheKey(com.example.lms.dto.ChatRequestDto req) {
-        if (req == null) return "";
-        String sid   = String.valueOf(req.getSessionId());
-        String model = String.valueOf(req.getModel());
-        String msg   = String.valueOf(req.getMessage());
-        String rag   = String.valueOf(req.isUseRag());
-        String web   = String.valueOf(req.isUseWebSearch());
-        return String.format("%s:%s:%s:%s:%s", sid, model, msg, rag, web);
+        return com.example.lms.service.ChatService.cacheKey(req) + ":legacy-orchestrator";
     }
 
     private void reinforce(String sessionKey, String query, String answer) {

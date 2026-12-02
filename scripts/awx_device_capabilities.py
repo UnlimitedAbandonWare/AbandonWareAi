@@ -190,7 +190,6 @@ def probe(root, device, values, references=None, http=http_probe, private_discov
     started = time.monotonic()
     routes = {
         'openai': ('https://api.openai.com/v1/models', 'OPENAI_API_KEY', 'Authorization', 'Bearer '),
-        'groq': ('https://api.groq.com/openai/v1/models', 'GROQ_API_KEY', 'Authorization', 'Bearer '),
         'gemini': ('https://generativelanguage.googleapis.com/v1beta/models', 'GEMINI_API_KEY', 'x-goog-api-key', ''),
         'soniox': ('https://api.soniox.com/v1/models', 'SONIOX_API_KEY', 'Authorization', 'Bearer '),
         'deepgram': ('https://api.deepgram.com/v1/projects', 'DEEPGRAM_API_KEY', 'Authorization', 'Token '),

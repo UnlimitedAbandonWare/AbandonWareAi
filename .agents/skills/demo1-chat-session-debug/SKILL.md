@@ -1,10 +1,7 @@
 ---
 name: demo1-chat-session-debug
 description: >-
-  Use when Grok/Devin/Codex/Cline must answer "왜 이 모델/이 경고?" for a chat or
-  Meta Display session: read the durable per-run trace under
-  var/debug/chat-session-traces via scripts/chat_session_debug_export.py and
-  share only the export path
+  Use to answer '왜 이 모델/이 경고?' for a chat or Meta Display session.
 ---
 
 # demo1-chat-session-debug
@@ -26,7 +23,7 @@ No prompt bodies, response bodies, tokens, or API keys — by construction the
 record stores key *names* only, never trace values.
 
 ## Do
-1. Project root: `C:\AbandonWare\demo-1\demo-1\src`
+1. Project root: `<repo>`
 2. Find the session/run:
 ```powershell
 python -B scripts/chat_session_debug_export.py status            # JSON: counts/days/latest pointer
@@ -38,8 +35,8 @@ python -B scripts/chat_session_debug_export.py show <sessionId|runId>
 3. Hand off a shared bundle:
 ```powershell
 python -B scripts/chat_session_debug_export.py export <id>
-# -> var/debug/chat-session-traces/export/<id>/  (records.json + manifest.json)
-#    + refreshes export/latest.json (same convention as meta_display_db_export)
+# -> var/debug/chat-session-traces/export/export-<16hex>/ (records.json + manifest.json)
+#    + refreshes export/latest.json; v2 metadata uses queryHash/queryForm, never raw query
 ```
 4. Share **only the export path** in the handoff. `manifest.json.related`
    points at the existing Meta Display DB lane
@@ -58,6 +55,24 @@ python -B scripts/chat_session_debug_export.py export <id>
   `false`. Kill switch: `agent.db-context.enabled=false`.
 - Writer kill switch: `abandonware.debug.chat-session-traces.enabled=false`.
 
+## Ownership check
+- Anonymous session ownership = the `ownerKey` cookie only (`ClientOwnerKeyResolver`;
+  IP and `X-Owner-Key` headers are never an ownership basis — a tunnel puts all
+  clients on one IP).
+- "남의 세션/run이 보인다" repro: two curl cookie jars (A/B) — `GET /api/chat/sessions`
+  must list only A's rows for A; `state`/`cancel`/`ack`/`stream`/`sessions/{id}` on
+  B's id must be denied for A (neutral/`session_forbidden`/403, not data).
+- proto-open (`demo.auth.proto-open`) stamps every request ROLE_ADMIN name
+  `proto-open` — ambient-admin is owner-scoped like a regular user for
+  ownership checks, in every mode. Real admin = `isAdmin` && principal ≠
+  `proto-open` (presented admin token → name `admin-token`, or a real admin
+  login); only a real admin, and only in main mode, keeps the cross-owner
+  read exception (`getAllSessionsForAdmin` list, foreign `state`/`cancel`/
+  `sessions/{id}`). Interview mode grants no admin exception at all.
+- Rule SSOT: `.windsurf/rules/demo1-session-ownership.md`; regression tests:
+  `ChatApiControllerMainModeOwnershipTest`,
+  `ChatApiControllerInterviewOwnershipTest`.
+
 ## Related
 - Writer: `main/java/com/example/lms/debug/ChatSessionTraceRecorder.java`
   (wired in `ChatApiController` stream + sync terminal paths, exactly-once).
@@ -65,3 +80,8 @@ python -B scripts/chat_session_debug_export.py export <id>
   `scripts/test_chat_session_debug_export.py`.
 - Meta Display conversation DB: `$demo1-meta-display-db-export`.
 - Agent-session (tool) health, not end-user chat: `$agent-session-watchdog`.
+- Query-flow notepad (chrono viewer joining these traces + DB export +
+  ndjson tails + journals): `python -B scripts/query_flow_notepad_bundle.py`
+  -> `var/debug/query-flow/<stamp>/bundle.json`, open
+  `docs/debug-ui/query-flow-notepad.html`; optional background refresh via
+  `scripts/query_flow_watch.ps1 -Action start` (opt-in).

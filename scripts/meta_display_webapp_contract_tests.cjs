@@ -143,22 +143,28 @@ function mountDisplayApp(initialState = {}) {
   const vm = require('node:vm');
   const nodes = new Map(), calls = [], frames = [], windowListeners = new Map();
   let clientOptions, captureOptions;
+  function makeNode(tag, attributes = '', id = '') {
+    return { id, value: '', textContent: '', tagName: tag.toUpperCase(),
+      hidden: /\bhidden\b/.test(attributes), disabled: /\bdisabled\b/.test(attributes),
+      focusable: /class="[^"]*\bfocusable\b/.test(attributes), attributes: new Map(),
+      style: {}, children: [],
+      append(...children) { this.children.push(...children); },
+      classList: { toggle() {} }, focus() { document.activeElement = this; },
+      setAttribute(name, value) { this.attributes.set(name, value); },
+      getClientRects() { return this.hidden ? [] : [1]; },
+      querySelectorAll: document.querySelectorAll,
+      click() { return this.onclick?.({ preventDefault() {} }); },
+      set innerHTML(value) { throw Error('App content must remain plain text'); } };
+  }
   const document = { body:{hasAttribute:()=>false}, activeElement: null, visibilityState: 'visible', hidden: false, listeners: new Map(),
+    createElement: tag => makeNode(tag),
     getElementById: id => nodes.get(id),
     querySelectorAll: () => [...nodes.values()].filter(node => node.focusable),
     addEventListener(type, handler) { this.listeners.set(type, handler); } };
   const html = fs.readFileSync(path.join(root, 'main/resources/static/assets/display/companion.html'), 'utf8');
   for (const match of html.matchAll(/<([a-z][a-z0-9]*)\b([^>]*\bid="([^"]+)"[^>]*)>/g)) {
     const [, tag, attributes, id] = match;
-    nodes.set(id, { id, value: '', textContent: '', tagName: tag.toUpperCase(),
-      hidden: /\bhidden\b/.test(attributes), disabled: /\bdisabled\b/.test(attributes),
-      focusable: /class="[^"]*\bfocusable\b/.test(attributes), attributes: new Map(),
-      classList: { toggle() {} }, focus() { document.activeElement = this; },
-      setAttribute(name, value) { this.attributes.set(name, value); },
-      getClientRects() { return this.hidden ? [] : [1]; },
-      querySelectorAll: document.querySelectorAll,
-      click() { return this.onclick?.({ preventDefault() {} }); },
-      set innerHTML(value) { throw Error('App content must remain plain text'); } });
+    nodes.set(id, makeNode(tag, attributes, id));
   }
   const state = { connection: 'READY', ready: true, role: 'DISPLAY', linked: false,
     linkPending: false, audioAvailable: true, hintsEnabled: false, epoch: 1,
@@ -310,7 +316,7 @@ test('diagnostics leave missing timing unmeasured and errors omit raw server bod
   assert.match(app.nodes.get('error').textContent, /연결 상태/);
 });
 
-test('page exit stops capture and disposes polling; bfcache restore revives only a frozen capture', async () => {
+test('page exit stops capture and disposes polling; bfcache restore requires an explicit capture start', async () => {
   const app = mountDisplayApp({ role: 'PHONE', linked: true }); await app.click('microphone');
   app.windowEvent('pagehide');
   assert.equal(app.voice.isActive(), false);
@@ -320,6 +326,9 @@ test('page exit stops capture and disposes polling; bfcache restore revives only
   assert.equal(app.called('client.start').length, 1);
   app.windowEvent('pageshow', { persisted: true });
   assert.equal(app.called('client.start').length, 2);
+  assert.equal(app.called('voice.start').length, 1);
+  assert.equal(app.voice.isActive(), false);
+  await app.click('microphone');
   assert.equal(app.called('voice.start').length, 2);
   const idle = mountDisplayApp({ role: 'PHONE', linked: true });
   idle.windowEvent('pagehide'); idle.windowEvent('pageshow', { persisted: true });

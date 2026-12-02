@@ -1,0 +1,60 @@
+{
+  "description": "demo-1 Antigravity (agy) lifecycle on Grok CLI 1.0.88 native hooks: SessionStart banner, observe-only prompt/tool ledger under var/grok-agy-hooks, Devin-batch synthesis nudge on PostToolUse, opt-in Stop gate (GROK_AGY_STOP_GATE=1). Fail-open everywhere; skips grok-telegram cwd and AWX_AGY_WORKER_ORIGIN=devin workers.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -B scripts/grok_agy_hook.py",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -B scripts/grok_agy_hook.py",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -B scripts/grok_agy_hook.py",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -B scripts/grok_agy_hook.py",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -B scripts/grok_agy_hook.py",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

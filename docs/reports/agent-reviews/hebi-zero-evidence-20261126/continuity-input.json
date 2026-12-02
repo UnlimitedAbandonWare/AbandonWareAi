@@ -1,0 +1,616 @@
+{
+  "schemaVersion": "awx.task-continuity.v1",
+  "taskId": "hebi-zero-evidence-20261126",
+  "revision": 6,
+  "instructionRef": "user:20261126-hebi-zero",
+  "observedAt": "2026-11-26T04:37:47.3475560+00:00",
+  "goal": "Explain and repair verified browser-to-retrieval evidence loss for Hebi on public /chat",
+  "nonGoals": [
+    "Fabricate citations or relax verifier eligibility without proof"
+  ],
+  "taskStatus": "active",
+  "supersedes": null,
+  "remaining": [
+    "binding-rollout",
+    "public-verification-final",
+    "devin-terminal-receipts"
+  ],
+  "blockers": [
+    {
+      "independentWorkCompleted": [
+        "public search deployment",
+        "public linked-citation witness",
+        "bounded verifier regression 31/31",
+        "two SOL reviewers"
+      ],
+      "repositoryWideHold": false,
+      "holdScope": "binding-rollout",
+      "blockingEvidence": "binding-rollout-watch.jsonl and queued-central-verification.json",
+      "firstBlockingRule": "central coordinator active-writer"
+    },
+    {
+      "independentWorkCompleted": [
+        "13 exact completed worker receipts"
+      ],
+      "repositoryWideHold": false,
+      "holdScope": "devin-result-recovery",
+      "blockingEvidence": "devin-fleet-observed.json",
+      "firstBlockingRule": "Free admission waiting"
+    }
+  ],
+  "nextAction": "Inspect queued coordinator ticket and existing cycle receipts. When claims clear, recheck exact target postimages and public build, run the managed chat-deploy-cycle if necessary, and link one public Hebi browser replay and server receipt. Recover exact remaining Devin runs. The 50-minute guard wait elapsed without a second cycle start.",
+  "accessFailures": [],
+  "preferenceEvents": [],
+  "deliverables": [
+    {
+      "id": "public-before",
+      "version": "v1",
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\public-before.json",
+      "sha256": "e4d59900535af7264202701d874b5a527ee117809dce1af5cb7a1092787e1d6e",
+      "deliveries": [
+        {
+          "method": "file",
+          "required": true,
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\public-before.json",
+          "environment": "demo1-windows-desktop",
+          "status": "VERIFIED",
+          "evidence": {
+            "observedAt": "2026-11-26T04:37:47.3475560+00:00",
+            "sha256": "e4d59900535af7264202701d874b5a527ee117809dce1af5cb7a1092787e1d6e",
+            "version": "v1",
+            "taskRevision": 6,
+            "environment": "demo1-windows-desktop"
+          }
+        }
+      ]
+    },
+    {
+      "id": "server-before",
+      "version": "v1",
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\server-before.json",
+      "sha256": "c41b7a0876cea04813471f9bf3122db1fe57c62f091379be9d8f20e83fdfeae9",
+      "deliveries": [
+        {
+          "method": "file",
+          "required": true,
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\server-before.json",
+          "environment": "demo1-windows-desktop",
+          "status": "VERIFIED",
+          "evidence": {
+            "observedAt": "2026-11-26T04:37:47.3475560+00:00",
+            "sha256": "c41b7a0876cea04813471f9bf3122db1fe57c62f091379be9d8f20e83fdfeae9",
+            "version": "v1",
+            "taskRevision": 6,
+            "environment": "demo1-windows-desktop"
+          }
+        }
+      ]
+    },
+    {
+      "id": "public-diagnostic",
+      "version": "v1",
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\public-diagnostic.json",
+      "sha256": "bc5b920de671311242eb72670029ff26ed5531111e3d4c968e928f69bed8c00c",
+      "deliveries": [
+        {
+          "method": "file",
+          "required": true,
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\public-diagnostic.json",
+          "environment": "demo1-windows-desktop",
+          "status": "VERIFIED",
+          "evidence": {
+            "observedAt": "2026-11-26T04:37:47.3475560+00:00",
+            "sha256": "bc5b920de671311242eb72670029ff26ed5531111e3d4c968e928f69bed8c00c",
+            "version": "v1",
+            "taskRevision": 6,
+            "environment": "demo1-windows-desktop"
+          }
+        }
+      ]
+    },
+    {
+      "id": "server-diagnostic",
+      "version": "v1",
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\server-diagnostic.json",
+      "sha256": "a5793290d5a70a4f32b330e01c775d3c1cbb021545eea52dc282c1516e53efc3",
+      "deliveries": [
+        {
+          "method": "file",
+          "required": true,
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\server-diagnostic.json",
+          "environment": "demo1-windows-desktop",
+          "status": "VERIFIED",
+          "evidence": {
+            "observedAt": "2026-11-26T04:37:47.3475560+00:00",
+            "sha256": "a5793290d5a70a4f32b330e01c775d3c1cbb021545eea52dc282c1516e53efc3",
+            "version": "v1",
+            "taskRevision": 6,
+            "environment": "demo1-windows-desktop"
+          }
+        }
+      ]
+    },
+    {
+      "id": "confirmed-baseline",
+      "version": "v1",
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\confirmed-baseline.json",
+      "sha256": "be2750b1f97d337e9a825d7681f63d6a8272b2028054d4454601f8901ac7abc6",
+      "deliveries": [
+        {
+          "method": "file",
+          "required": true,
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\confirmed-baseline.json",
+          "environment": "demo1-windows-desktop",
+          "status": "VERIFIED",
+          "evidence": {
+            "observedAt": "2026-11-26T04:37:47.3475560+00:00",
+            "sha256": "be2750b1f97d337e9a825d7681f63d6a8272b2028054d4454601f8901ac7abc6",
+            "version": "v1",
+            "taskRevision": 6,
+            "environment": "demo1-windows-desktop"
+          }
+        }
+      ]
+    },
+    {
+      "id": "focused-red",
+      "version": "v1",
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\focused-red.json",
+      "sha256": "202b3877bceb27c7b69b07b85deebba39598e33dab652105dc6720b4c7a9bcfb",
+      "deliveries": [
+        {
+          "method": "file",
+          "required": true,
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\focused-red.json",
+          "environment": "demo1-windows-desktop",
+          "status": "VERIFIED",
+          "evidence": {
+            "observedAt": "2026-11-26T04:37:47.3475560+00:00",
+            "sha256": "202b3877bceb27c7b69b07b85deebba39598e33dab652105dc6720b4c7a9bcfb",
+            "version": "v1",
+            "taskRevision": 6,
+            "environment": "demo1-windows-desktop"
+          }
+        }
+      ]
+    },
+    {
+      "id": "focused-green",
+      "version": "v1",
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\focused-green.json",
+      "sha256": "41c5d84caac3a324a7df89d15c506b7822a8b36007416379d7dfc23965d8c7d9",
+      "deliveries": [
+        {
+          "method": "file",
+          "required": true,
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\focused-green.json",
+          "environment": "demo1-windows-desktop",
+          "status": "VERIFIED",
+          "evidence": {
+            "observedAt": "2026-11-26T04:37:47.3475560+00:00",
+            "sha256": "41c5d84caac3a324a7df89d15c506b7822a8b36007416379d7dfc23965d8c7d9",
+            "version": "v1",
+            "taskRevision": 6,
+            "environment": "demo1-windows-desktop"
+          }
+        }
+      ]
+    },
+    {
+      "id": "change-digest",
+      "version": "v1",
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\change-digest.json",
+      "sha256": "f93fd9ce66c7bded701ee0edfb49a85dd7178309d797aceaf4e0bcde49832268",
+      "deliveries": [
+        {
+          "method": "file",
+          "required": true,
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\change-digest.json",
+          "environment": "demo1-windows-desktop",
+          "status": "VERIFIED",
+          "evidence": {
+            "observedAt": "2026-11-26T04:37:47.3475560+00:00",
+            "sha256": "f93fd9ce66c7bded701ee0edfb49a85dd7178309d797aceaf4e0bcde49832268",
+            "version": "v1",
+            "taskRevision": 6,
+            "environment": "demo1-windows-desktop"
+          }
+        }
+      ]
+    },
+    {
+      "id": "sol-review",
+      "version": "v1",
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\sol-review.json",
+      "sha256": "195035594462e638691e3c55b1077e5d910ce522a2b031fe2f03ca473cb0cf1c",
+      "deliveries": [
+        {
+          "method": "file",
+          "required": true,
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\sol-review.json",
+          "environment": "demo1-windows-desktop",
+          "status": "VERIFIED",
+          "evidence": {
+            "observedAt": "2026-11-26T04:37:47.3475560+00:00",
+            "sha256": "195035594462e638691e3c55b1077e5d910ce522a2b031fe2f03ca473cb0cf1c",
+            "version": "v1",
+            "taskRevision": 6,
+            "environment": "demo1-windows-desktop"
+          }
+        }
+      ]
+    },
+    {
+      "id": "devin-run-ids",
+      "version": "v1",
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\devin-run-ids.json",
+      "sha256": "f4f77d8832ac61adbc7e09546f06375eaa90af7696f3a54d7724b3ec87de20e9",
+      "deliveries": [
+        {
+          "method": "file",
+          "required": true,
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\devin-run-ids.json",
+          "environment": "demo1-windows-desktop",
+          "status": "VERIFIED",
+          "evidence": {
+            "observedAt": "2026-11-26T04:37:47.3475560+00:00",
+            "sha256": "f4f77d8832ac61adbc7e09546f06375eaa90af7696f3a54d7724b3ec87de20e9",
+            "version": "v1",
+            "taskRevision": 6,
+            "environment": "demo1-windows-desktop"
+          }
+        }
+      ]
+    },
+    {
+      "id": "deployed-public-chat",
+      "version": "v1",
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\deployed-public-chat.json",
+      "sha256": "5ef5d527142e186f105325fa676ac34ad67a60f7414daf2c0f39af4079c4ff02",
+      "deliveries": [
+        {
+          "method": "file",
+          "required": true,
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\deployed-public-chat.json",
+          "environment": "demo1-windows-desktop",
+          "status": "VERIFIED",
+          "evidence": {
+            "observedAt": "2026-11-26T04:37:47.3475560+00:00",
+            "sha256": "5ef5d527142e186f105325fa676ac34ad67a60f7414daf2c0f39af4079c4ff02",
+            "version": "v1",
+            "taskRevision": 6,
+            "environment": "demo1-windows-desktop"
+          }
+        }
+      ]
+    },
+    {
+      "id": "public-after",
+      "version": "v1",
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\public-after.json",
+      "sha256": "949ef3c45e79db3e800d9a0ce429ce1397404384219adc6c495c3f894df8aa24",
+      "deliveries": [
+        {
+          "method": "file",
+          "required": true,
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\public-after.json",
+          "environment": "demo1-windows-desktop",
+          "status": "VERIFIED",
+          "evidence": {
+            "observedAt": "2026-11-26T04:37:47.3475560+00:00",
+            "sha256": "949ef3c45e79db3e800d9a0ce429ce1397404384219adc6c495c3f894df8aa24",
+            "version": "v1",
+            "taskRevision": 6,
+            "environment": "demo1-windows-desktop"
+          }
+        }
+      ]
+    },
+    {
+      "id": "devin-terminal-receipts",
+      "version": "v1",
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\devin-terminal-receipts.json",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "deliveries": [
+        {
+          "method": "file",
+          "required": true,
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\devin-terminal-receipts.json",
+          "environment": "demo1-windows-desktop",
+          "status": "BLOCKED",
+          "evidence": {}
+        }
+      ]
+    },
+    {
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\server-after.json",
+      "sha256": "4565431f489ebf5ad4380331254b03aaf80e55ef4bd4a55f6475ba3a26c5f4e8",
+      "version": "v1",
+      "id": "server-after",
+      "deliveries": [
+        {
+          "status": "VERIFIED",
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\server-after.json",
+          "evidence": {
+            "observedAt": "2026-11-26T04:37:47.3475560+00:00",
+            "sha256": "4565431f489ebf5ad4380331254b03aaf80e55ef4bd4a55f6475ba3a26c5f4e8",
+            "version": "v1",
+            "taskRevision": 6,
+            "environment": "demo1-windows-desktop"
+          },
+          "environment": "demo1-windows-desktop",
+          "required": true,
+          "method": "file"
+        }
+      ]
+    },
+    {
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\binding-green.json",
+      "sha256": "e50863cf39e5cbfe1f8213a9a4a79a53ef55b0e8d8dbfb36f2be804e636fc9f6",
+      "version": "v1",
+      "id": "binding-green",
+      "deliveries": [
+        {
+          "status": "VERIFIED",
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\binding-green.json",
+          "evidence": {
+            "observedAt": "2026-11-26T04:37:47.3475560+00:00",
+            "sha256": "e50863cf39e5cbfe1f8213a9a4a79a53ef55b0e8d8dbfb36f2be804e636fc9f6",
+            "version": "v1",
+            "taskRevision": 6,
+            "environment": "demo1-windows-desktop"
+          },
+          "environment": "demo1-windows-desktop",
+          "required": true,
+          "method": "file"
+        }
+      ]
+    },
+    {
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\binding-deployed-public-chat.json",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "version": "v1",
+      "id": "binding-deployed-public-chat",
+      "deliveries": [
+        {
+          "status": "BLOCKED",
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\binding-deployed-public-chat.json",
+          "evidence": {},
+          "environment": "demo1-windows-desktop",
+          "required": true,
+          "method": "file"
+        }
+      ]
+    },
+    {
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\public-final.json",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "version": "v1",
+      "id": "public-final",
+      "deliveries": [
+        {
+          "status": "BLOCKED",
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\public-final.json",
+          "evidence": {},
+          "environment": "demo1-windows-desktop",
+          "required": true,
+          "method": "file"
+        }
+      ]
+    },
+    {
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\server-final.json",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "version": "v1",
+      "id": "server-final",
+      "deliveries": [
+        {
+          "status": "BLOCKED",
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\server-final.json",
+          "evidence": {},
+          "environment": "demo1-windows-desktop",
+          "required": true,
+          "method": "file"
+        }
+      ]
+    },
+    {
+      "deliveries": [
+        {
+          "status": "VERIFIED",
+          "evidence": {
+            "observedAt": "2026-11-26T04:37:47.3475560+00:00",
+            "sha256": "7da021bc87112a8fa2d399e0ff7fdf9184ad4856fef2d4b8173d3825425f1b1b",
+            "version": "v1",
+            "taskRevision": 6,
+            "environment": "demo1-windows-desktop"
+          },
+          "required": true,
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\binding-red.json",
+          "method": "file",
+          "environment": "demo1-windows-desktop"
+        }
+      ],
+      "sha256": "7da021bc87112a8fa2d399e0ff7fdf9184ad4856fef2d4b8173d3825425f1b1b",
+      "version": "v1",
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\binding-red.json",
+      "id": "binding-red"
+    },
+    {
+      "deliveries": [
+        {
+          "status": "VERIFIED",
+          "evidence": {
+            "observedAt": "2026-11-26T04:37:47.3475560+00:00",
+            "sha256": "827d3576923251672fd46b2f7cd5d2dee442eaf3ceb0014f217bf7e4fc80b0ff",
+            "version": "v1",
+            "taskRevision": 6,
+            "environment": "demo1-windows-desktop"
+          },
+          "required": true,
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\public-reference-after-search.json",
+          "method": "file",
+          "environment": "demo1-windows-desktop"
+        }
+      ],
+      "sha256": "827d3576923251672fd46b2f7cd5d2dee442eaf3ceb0014f217bf7e4fc80b0ff",
+      "version": "v1",
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\public-reference-after-search.json",
+      "id": "public-reference-after-search"
+    },
+    {
+      "deliveries": [
+        {
+          "status": "VERIFIED",
+          "evidence": {
+            "observedAt": "2026-11-26T04:37:47.3475560+00:00",
+            "sha256": "852f79d2909912cf217b5c51b0d480a5342c3b2a90479f60167e2ed73ea88d0c",
+            "version": "v1",
+            "taskRevision": 6,
+            "environment": "demo1-windows-desktop"
+          },
+          "required": true,
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\server-reference-after-search.json",
+          "method": "file",
+          "environment": "demo1-windows-desktop"
+        }
+      ],
+      "sha256": "852f79d2909912cf217b5c51b0d480a5342c3b2a90479f60167e2ed73ea88d0c",
+      "version": "v1",
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\server-reference-after-search.json",
+      "id": "server-reference-after-search"
+    },
+    {
+      "deliveries": [
+        {
+          "status": "VERIFIED",
+          "evidence": {
+            "observedAt": "2026-11-26T04:37:47.3475560+00:00",
+            "sha256": "8ad259d4edf4f8808b1636f29fd011229c3b4344a7bbe06554be41c519430086",
+            "version": "v1",
+            "taskRevision": 6,
+            "environment": "demo1-windows-desktop"
+          },
+          "required": true,
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\final-rulecheck.json",
+          "method": "file",
+          "environment": "demo1-windows-desktop"
+        }
+      ],
+      "sha256": "8ad259d4edf4f8808b1636f29fd011229c3b4344a7bbe06554be41c519430086",
+      "version": "v1",
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\final-rulecheck.json",
+      "id": "final-rulecheck"
+    },
+    {
+      "deliveries": [
+        {
+          "status": "VERIFIED",
+          "evidence": {
+            "observedAt": "2026-11-26T04:37:47.3475560+00:00",
+            "sha256": "0aba24599e53ad34e2391943dcdd3169bc251a3bb752d4d146cff407703a2222",
+            "version": "v1",
+            "taskRevision": 6,
+            "environment": "demo1-windows-desktop"
+          },
+          "required": true,
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\final-change-digest.json",
+          "method": "file",
+          "environment": "demo1-windows-desktop"
+        }
+      ],
+      "sha256": "0aba24599e53ad34e2391943dcdd3169bc251a3bb752d4d146cff407703a2222",
+      "version": "v1",
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\final-change-digest.json",
+      "id": "final-change-digest"
+    },
+    {
+      "deliveries": [
+        {
+          "status": "VERIFIED",
+          "evidence": {
+            "observedAt": "2026-11-26T04:37:47.3475560+00:00",
+            "sha256": "6d648aa78c0a0cf82f8781f27f449978c3573d3478e693568c8debe80aeb1ac8",
+            "version": "v1",
+            "taskRevision": 6,
+            "environment": "demo1-windows-desktop"
+          },
+          "required": true,
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\devin-progress.json",
+          "method": "file",
+          "environment": "demo1-windows-desktop"
+        }
+      ],
+      "sha256": "6d648aa78c0a0cf82f8781f27f449978c3573d3478e693568c8debe80aeb1ac8",
+      "version": "v1",
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\devin-progress.json",
+      "id": "devin-progress"
+    },
+    {
+      "deliveries": [
+        {
+          "required": true,
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\queued-central-verification.json",
+          "environment": "demo1-windows-desktop",
+          "status": "VERIFIED",
+          "method": "file",
+          "evidence": {
+            "observedAt": "2026-11-26T04:37:47.3475560+00:00",
+            "sha256": "de5cd3dbadbe7615a67d6c7eed9c6206e671f36d912a1c79ad48d31b95282c84",
+            "version": "v1",
+            "taskRevision": 6,
+            "environment": "demo1-windows-desktop"
+          }
+        }
+      ],
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\queued-central-verification.json",
+      "id": "queued-central-verification",
+      "version": "v1",
+      "sha256": "de5cd3dbadbe7615a67d6c7eed9c6206e671f36d912a1c79ad48d31b95282c84"
+    },
+    {
+      "deliveries": [
+        {
+          "required": true,
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\devin-fleet-observed.json",
+          "environment": "demo1-windows-desktop",
+          "status": "VERIFIED",
+          "method": "file",
+          "evidence": {
+            "observedAt": "2026-11-26T04:37:47.3475560+00:00",
+            "sha256": "32ec77a9427dcb1671cbe2338d44d89e31ba6a0988b525e325258c875e65890d",
+            "version": "v1",
+            "taskRevision": 6,
+            "environment": "demo1-windows-desktop"
+          }
+        }
+      ],
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\devin-fleet-observed.json",
+      "id": "devin-fleet-observed",
+      "version": "v1",
+      "sha256": "32ec77a9427dcb1671cbe2338d44d89e31ba6a0988b525e325258c875e65890d"
+    },
+    {
+      "deliveries": [
+        {
+          "required": true,
+          "destination": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\acceptance-snapshot.json",
+          "environment": "demo1-windows-desktop",
+          "status": "VERIFIED",
+          "method": "file",
+          "evidence": {
+            "observedAt": "2026-11-26T04:37:47.3475560+00:00",
+            "sha256": "8d379e12d78486e27312fd4006408d195ff264d5303d4c13cde0483ece975a88",
+            "version": "v1",
+            "taskRevision": 6,
+            "environment": "demo1-windows-desktop"
+          }
+        }
+      ],
+      "source": "C:\\AbandonWare\\demo-1\\demo-1\\src\\docs\\reports\\agent-reviews\\hebi-zero-evidence-20261126\\acceptance-snapshot.json",
+      "id": "acceptance-snapshot",
+      "version": "v1",
+      "sha256": "8d379e12d78486e27312fd4006408d195ff264d5303d4c13cde0483ece975a88"
+    }
+  ]
+}

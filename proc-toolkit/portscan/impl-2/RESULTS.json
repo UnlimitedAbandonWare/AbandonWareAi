@@ -1,0 +1,45 @@
+{
+  "tool": "portscan",
+  "impl": "impl-2",
+  "passed": 5,
+  "total": 5,
+  "elapsed_ms": 623,
+  "peak_mb": 14.137,
+  "cases": [
+    {
+      "case": "crash",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 123,
+      "reason": "ok"
+    },
+    {
+      "case": "zombie",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 123,
+      "reason": "ok"
+    },
+    {
+      "case": "timeout",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 124,
+      "reason": "ok"
+    },
+    {
+      "case": "permission",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 129,
+      "reason": "ok"
+    },
+    {
+      "case": "schema",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 124,
+      "reason": "ok"
+    }
+  ]
+}

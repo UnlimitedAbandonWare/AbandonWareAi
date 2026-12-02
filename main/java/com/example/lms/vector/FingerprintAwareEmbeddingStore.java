@@ -15,9 +15,12 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -45,6 +48,7 @@ public class FingerprintAwareEmbeddingStore implements EmbeddingStore<TextSegmen
 
     private static final long FAIL_SOFT_WARN_INTERVAL_MS = 60_000L;
     private final AtomicLong lastFailSoftWarnAtMs = new AtomicLong(0L);
+    private final Set<String> compatLoggedFps = ConcurrentHashMap.newKeySet();
 
 
     public FingerprintAwareEmbeddingStore(EmbeddingStore<TextSegment> delegate, EmbeddingFingerprint fingerprint) {
@@ -68,6 +72,9 @@ public class FingerprintAwareEmbeddingStore implements EmbeddingStore<TextSegmen
     }
 
 
+    /** The existing decorator preserves the delegate's physical write target. */
+    public EmbeddingStore<TextSegment> primaryWriteDelegate() { return delegate; }
+
     @Override
     public String add(Embedding embedding) {
         return delegate.add(embedding);
@@ -80,7 +87,7 @@ public class FingerprintAwareEmbeddingStore implements EmbeddingStore<TextSegmen
 
     @Override
     public String add(Embedding embedding, TextSegment embedded) {
-        return delegate.add(embedding, stamp(embedded));
+        return delegate.add(embedding, stamp(embedding, embedded));
     }
 
     // Note: add(String id, Embedding embedding, TextSegment embedded) is NOT part
@@ -100,8 +107,8 @@ public class FingerprintAwareEmbeddingStore implements EmbeddingStore<TextSegmen
             return delegate.addAll(embeddings, embedded);
         }
         List<TextSegment> stamped = new ArrayList<>(embedded.size());
-        for (TextSegment s : embedded) {
-            stamped.add(stamp(s));
+        for (int i = 0; i < embedded.size(); i++) {
+            stamped.add(stamp(at(embeddings, i), embedded.get(i)));
         }
         return delegate.addAll(embeddings, stamped);
     }
@@ -113,10 +120,14 @@ public class FingerprintAwareEmbeddingStore implements EmbeddingStore<TextSegmen
             return;
         }
         List<TextSegment> stamped = new ArrayList<>(embedded.size());
-        for (TextSegment s : embedded) {
-            stamped.add(stamp(s));
+        for (int i = 0; i < embedded.size(); i++) {
+            stamped.add(stamp(at(embeddings, i), embedded.get(i)));
         }
         delegate.addAll(ids, embeddings, stamped);
+    }
+
+    private static Embedding at(List<Embedding> embeddings, int i) {
+        return (embeddings != null && i < embeddings.size()) ? embeddings.get(i) : null;
     }
 
     @Override
@@ -129,11 +140,14 @@ public class FingerprintAwareEmbeddingStore implements EmbeddingStore<TextSegmen
         // Keep a stable reference to the raw matches list.
         final List<EmbeddingMatch<TextSegment>> rawMatches = raw.matches();
 
-        String want = fingerprint.fingerprint();
-        boolean allowLegacy = fingerprint.allowLegacy();
+        EmbeddingFingerprint queryFingerprint = fingerprintFor(request.queryEmbedding());
+        String want = queryFingerprint.fingerprint();
+        Set<String> acceptedFingerprints = acceptedFingerprintsFor(queryFingerprint);
+        boolean allowLegacy = queryFingerprint.allowLegacy();
 
         List<EmbeddingMatch<TextSegment>> kept = new ArrayList<>();
         int legacy = 0;
+        int compat = 0;
         int dropped = 0;
 
         for (EmbeddingMatch<TextSegment> m : rawMatches) {
@@ -170,16 +184,21 @@ public class FingerprintAwareEmbeddingStore implements EmbeddingStore<TextSegmen
                 continue;
             }
 
-            if (Objects.equals(want, fp.trim())) {
+            String fpTrimmed = fp.trim();
+            if (Objects.equals(want, fpTrimmed)) {
+                kept.add(m);
+            } else if (acceptedFingerprints.contains(fpTrimmed)) {
+                compat++;
+                warnCompatAccepted(fpTrimmed, want);
                 kept.add(m);
             } else {
                 dropped++;
             }
         }
 
-        if (!kept.isEmpty() && (dropped > 0 || legacy > 0)) {
-            log.debug("[VectorFP] filtered matches: kept={}, dropped={}, legacyAllowed={}", kept.size(), dropped,
-                    allowLegacy);
+        if (!kept.isEmpty() && (dropped > 0 || legacy > 0 || compat > 0)) {
+            log.debug("[VectorFP] filtered matches: kept={}, dropped={}, legacyAllowed={}, compatAccepted={}",
+                    kept.size(), dropped, allowLegacy, compat);
         }
 
         TraceStore.put("vector.fp.bypassed", false);
@@ -195,6 +214,13 @@ public class FingerprintAwareEmbeddingStore implements EmbeddingStore<TextSegmen
     }
 
 
+    private void warnCompatAccepted(String storedFp, String want) {
+        if (compatLoggedFps.add(storedFp)) {
+            log.warn("[VectorFP] accepted lane-era legacy emb_fp (provider differs, same vector space). storedFpHash={} wantHash={}",
+                    SafeRedactor.hashValue(storedFp), SafeRedactor.hashValue(want));
+        }
+    }
+
     private void warnIncompatible(String want, int dropped) {
         long now = System.currentTimeMillis();
         long last = lastFailSoftWarnAtMs.get();
@@ -208,7 +234,25 @@ public class FingerprintAwareEmbeddingStore implements EmbeddingStore<TextSegmen
         return value == null ? 0 : value.length();
     }
 
-    private TextSegment stamp(TextSegment seg) {
+    private EmbeddingFingerprint fingerprintFor(Embedding embedding) {
+        EmbeddingFingerprint producer = FingerprintedEmbedding.producerOf(embedding);
+        return producer != null ? producer : snapshotOf(fingerprint);
+    }
+
+    private static EmbeddingFingerprint snapshotOf(EmbeddingFingerprint value) {
+        return value instanceof EffectiveEmbeddingFingerprint effective ? effective.snapshot() : value;
+    }
+
+    private Set<String> acceptedFingerprintsFor(EmbeddingFingerprint queryFingerprint) {
+        Set<String> accepted = new LinkedHashSet<>(queryFingerprint.acceptedFingerprints());
+        EmbeddingFingerprint effective = snapshotOf(fingerprint);
+        if (Objects.equals(effective.fingerprint(), queryFingerprint.fingerprint())) {
+            accepted.addAll(fingerprint.acceptedFingerprints());
+        }
+        return accepted;
+    }
+
+    private TextSegment stamp(Embedding embedding, TextSegment seg) {
         Map<String, Object> base = new LinkedHashMap<>();
         String text = "";
 
@@ -232,11 +276,22 @@ public class FingerprintAwareEmbeddingStore implements EmbeddingStore<TextSegmen
             }
         }
 
-        base.put(EmbeddingFingerprint.META_EMB_FP, fingerprint.fingerprint());
-        base.put(EmbeddingFingerprint.META_EMB_ID, fingerprint.embId());
-        base.put(EmbeddingFingerprint.META_EMB_PROVIDER, fingerprint.provider());
-        base.put(EmbeddingFingerprint.META_EMB_MODEL, fingerprint.model());
-        base.put(EmbeddingFingerprint.META_EMB_DIM, fingerprint.dimensions());
+        // The stamp must name the model that produced the vector, captured at
+        // embed time. A lane trip between embed and add would otherwise write
+        // the post-trip effective fp onto the wrong space's vector.
+        EmbeddingFingerprint producer = FingerprintedEmbedding.producerOf(embedding);
+        EmbeddingFingerprint effective = snapshotOf(fingerprint);
+        EmbeddingFingerprint fp = producer != null ? producer : effective;
+        if (producer != null && !Objects.equals(producer.fingerprint(), effective.fingerprint())) {
+            log.info("[VectorFP] embed-add lane drift: stamping producer fp producedFpHash={} effectiveFpHash={}",
+                    SafeRedactor.hashValue(producer.fingerprint()), SafeRedactor.hashValue(effective.fingerprint()));
+        }
+
+        base.put(EmbeddingFingerprint.META_EMB_FP, fp.fingerprint());
+        base.put(EmbeddingFingerprint.META_EMB_ID, fp.embId());
+        base.put(EmbeddingFingerprint.META_EMB_PROVIDER, fp.provider());
+        base.put(EmbeddingFingerprint.META_EMB_MODEL, fp.model());
+        base.put(EmbeddingFingerprint.META_EMB_DIM, fp.dimensions());
 
         return TextSegment.from(text, Metadata.from(base));
     }

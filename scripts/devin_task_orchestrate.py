@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+from uuid import uuid4
 
 SCHEMA = "awx.devin-task-orchestrate.v1"
 SNAP_SCHEMA = "awx.display-debug-snapshot.v1"
@@ -46,6 +48,8 @@ def repo_root() -> Path:
 
 def load_playbooks(path: Path | None = None) -> dict:
     target = path or default_playbooks_path()
+    if path is not None and not target.is_file():
+        raise FileNotFoundError("playbooks-missing")
     if not target.is_file():
         alt = Path(__file__).resolve().with_name("playbooks.json")
         if alt.is_file():
@@ -53,8 +57,18 @@ def load_playbooks(path: Path | None = None) -> dict:
         else:
             raise FileNotFoundError("playbooks-missing")
     data = json.loads(target.read_text(encoding="utf-8-sig"))
-    if data.get("schemaVersion") != SCHEMA:
+    if not isinstance(data, dict) or data.get("schemaVersion") != SCHEMA:
         raise ValueError("playbooks-schema")
+    includes = data.get("phasesIncludes")
+    if isinstance(includes, list):
+        phases = dict(data.get("phases") or {})
+        for rel in includes:
+            inc = (target.parent / str(rel)).resolve()
+            if inc.is_file():
+                extra = json.loads(inc.read_text(encoding="utf-8-sig"))
+                if isinstance(extra, dict):
+                    phases.update(extra)
+        data["phases"] = phases
     return data
 
 
@@ -116,10 +130,77 @@ def phase_list(book: dict, playbooks: list[dict]) -> list[dict]:
     return phases
 
 
-def plan(brief: str, book: Path | None = None) -> dict:
+def execution_lane(path: Path) -> str:
+    parts = tuple(part.casefold() for part in path.parts)
+    if parts[:3] == ("main", "resources", "static"):
+        return "spring-static"
+    if parts[:1] == ("frontend",):
+        return "next-dev"
+    if parts[:2] == ("scripts", "rationale_hub") and path.suffix.casefold() == ".py":
+        return "python-worker"
+    if parts[:1] == ("scripts",):
+        if path.suffix.casefold() == ".py":
+            return "python-tooling"
+        if path.suffix.casefold() in (".js", ".cjs", ".mjs"):
+            return "node-tooling"
+    if parts[:2] == ("main", "java") or (
+            parts[:2] == ("main", "resources") and len(parts) == 3
+            and path.suffix.casefold() in (".properties", ".yml", ".yaml")):
+        return "spring"
+    return "owner-review"
+
+
+EXECUTION_LANES = {
+    "spring": ("java", "coordinator-only", "scripts/chat_patch_verify_cycle.py",
+               "Run the focused Gradle gates; compare candidate identity, health and browser evidence."),
+    "spring-static": ("browser-js", "dev-static-sync-if-owned", "scripts/dev_reload_watch.ps1",
+                      "Confirm an owned served overlay, asset hash and browser behavior."),
+    "next-dev": ("node", "hmr-if-dev-server", "frontend/package.json",
+                 "Verify the browser on the owned Next dev server; manifests may require a Next restart."),
+    "python-worker": ("python", "owner-check-required", "scripts/rationale_hub/run_hub.ps1",
+                      "Confirm the active worker owner and isolated restart support; verify worker health."),
+    "python-tooling": ("python", "none", "scripts/",
+                       "Use a focused or synthetic test; rerun the command without restarting Spring."),
+    "node-tooling": ("node", "none", "scripts/",
+                     "Run the focused Node fixture and verify the browser if the client contract changed."),
+    "owner-review": ("undetermined", "owner-check-required", None,
+                     "Trace the current caller and runtime owner before selecting a language or restart."),
+}
+
+
+def plan(brief: str, book: Path | None = None, *, root: Path | None = None,
+         paths=()) -> dict:
+    try:
+        import stack_fit_guard
+    except ModuleNotFoundError as exc:
+        if exc.name != "stack_fit_guard":
+            raise
+        from scripts import stack_fit_guard
+
     data = load_playbooks(book)
     hits = matched_playbooks(data, brief)
     phases = phase_list(data, hits)
+    root = (root or repo_root()).resolve()
+    stack_fit = stack_fit_guard.evaluate(root, text=brief)
+    needs_stack_review = stack_fit["verdict"] in ("ADAPT", "DECLINE")
+    if needs_stack_review:
+        phases.insert(1, {
+            "id": "stack-fit", "skill": "demo1-stack-fit-pushback",
+            "tools": [], "write": [], "skip": [],
+            "stop": "Resolve affected proposals with the existing owner or a scoped approval; continue independent work.",
+        })
+    scope_status = "declared" if paths else "undeclared"
+    try:
+        lane_ids = dict.fromkeys(execution_lane(
+            stack_fit_guard.safe_path(root / path, root).relative_to(root)) for path in paths)
+    except (OSError, ValueError, RuntimeError, stack_fit_guard.InputError):
+        lane_ids = {}
+        scope_status = "input-path-blocked"
+    lanes = []
+    for lane_id in lane_ids:
+        language, reload, owner, verify = EXECUTION_LANES[lane_id]
+        lanes.append({"id": lane_id, "language": language, "reload": reload,
+                      "owner": owner, "verify": verify})
     return {
         "schemaVersion": SCHEMA,
         "matchedPlaybooks": [row["id"] for row in hits],
@@ -127,19 +208,29 @@ def plan(brief: str, book: Path | None = None) -> dict:
         "nextPhase": phases[0] if phases else None,
         "forbidden": list(data.get("forbidden", [])),
         "skipUnion": sorted({item for phase in phases for item in phase.get("skip", [])}),
-        "reason": "matched" if hits else "preflight-only",
+        "reason": "matched" if hits else ("stack-fit" if needs_stack_review else "preflight-only"),
+        "stackFit": stack_fit,
+        "executionScopeStatus": scope_status,
+        "executionLanes": lanes,
+        "adoptionChecks": {
+            "reuse": "Compare the existing owner and reusable modules before adding a runtime.",
+            "comparison": "Use matched inputs to compare behavior, latency including any extra hop, and verification effort.",
+            "rollback": "Keep the current path available and prefer it when the candidate fails or regresses.",
+        },
     }
 
 
 def next_phase(plan_doc: dict, done: list[str]) -> dict:
-    remaining = [phase for phase in plan_doc.get("phases", [])
-                 if phase.get("id") not in set(done)]
+    done_ids = set(done)
+    remaining = [phase for phase in plan_doc.get("phases", []) if phase.get("id") not in done_ids]
     return {
         "schemaVersion": SCHEMA,
         "done": list(done),
         "remaining": [phase["id"] for phase in remaining],
         "nextPhase": remaining[0] if remaining else None,
         "complete": not remaining,
+        **{key: plan_doc[key] for key in ("stackFit", "executionScopeStatus", "executionLanes", "adoptionChecks")
+           if key in plan_doc},
     }
 
 
@@ -163,6 +254,10 @@ def self_test() -> dict:
         ("typo", "README typo only", [], ["preflight"]),
         ("generic", "이 버그를 최소 수정으로 패치해줘", ["investigate-then-patch"],
          ["preflight", "investigate-then-patch"]),
+        ("answer-hold", "answer-hold-20260924 지시서대로 진행",
+         ["answer-hold-20260924"],
+         ["preflight", "answer-hold-probe", "answer-hold-release", "answer-hold-ui",
+          "answer-hold-admin", "answer-hold-verify"]),
         ("debug-only", "폴드로 재현했으니 디버깅 내역을 남겨 주세요",
          ["fold-wear-debug-record"], ["preflight"] + cap + after),
     ]
@@ -297,18 +392,58 @@ def latest_status_json(root: Path, role: str) -> Path | None:
     return max(files, key=lambda path: path.stat().st_mtime)
 
 
-def invoke_debug(root: Path, role: str) -> int:
+def invoke_debug(root: Path, role: str) -> dict:
+    """Collect only this child process's status JSON, never a shared latest file."""
     env = os.environ.copy()
     env["AWX_RAG_NO_PAUSE"] = "1"
+    env["AWX_RAG_JSON"] = "1"
     bat = "Debug-Meta-Display.bat" if role == "wear" else "Debug-RAG.bat"
+    receipt = {"invocationId": uuid4().hex, "channel": "stdout",
+               "role": role, "action": "status", "producer": bat}
+    result = {"exitCode": None, "report": None, "receipt": receipt, "reason": None}
     try:
         proc = subprocess.run(
             ["cmd", "/c", bat, "-Action", "status", "-Json"],
             cwd=str(root), env=env, capture_output=True, timeout=90, check=False,
         )
-        return proc.returncode
-    except (OSError, subprocess.TimeoutExpired):
-        return 1
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        result["reason"] = "debug-invoke-timeout" if isinstance(exc, subprocess.TimeoutExpired) else "debug-invoke-failed"
+        return result
+    result["exitCode"] = proc.returncode
+    receipt["exitCode"] = proc.returncode
+    stdout = proc.stdout or b""
+    receipt["stdoutSha256"] = hashlib.sha256(stdout).hexdigest()
+    if not stdout.strip():
+        result["reason"] = "debug-status-json-missing"
+        return result
+    try:
+        raw = json.loads(stdout.decode("utf-8-sig"))
+    except (UnicodeError, ValueError):
+        result["reason"] = "debug-status-json-invalid"
+        return result
+    if (not isinstance(raw, dict) or raw.get("schemaVersion") != "awx.rag_debug.v1"
+            or raw.get("role") != role or raw.get("action") != "status"
+            or type(raw.get("exitCode")) is not int or raw["exitCode"] != proc.returncode
+            or not isinstance(raw.get("status"), str) or type(raw.get("ok")) is not bool):
+        result["reason"] = "debug-status-receipt-mismatch"
+        return result
+    # Status probes use 0=ready, 3=not-running, 4=degraded. A nonzero exit
+    # can still carry an observed diagnosis; it cannot certify readiness.
+    valid = ((proc.returncode == 0 and raw["status"] == "ready" and raw["ok"])
+             or (proc.returncode == 3 and raw["status"] == "not-running" and not raw["ok"])
+             or (proc.returncode == 4 and raw["status"].startswith("degraded") and not raw["ok"]))
+    if not valid:
+        result["reason"] = "debug-status-exit-mismatch"
+        return result
+    if (any(raw.get(key) is not None and not isinstance(raw[key], list)
+            for key in ("pipeline", "runtimes"))
+            or (raw.get("freshness") is not None and not isinstance(raw["freshness"], dict))
+            or ((raw.get("freshness") or {}).get("servedAsset") is not None
+                and not isinstance(raw["freshness"]["servedAsset"], dict))):
+        result["reason"] = "debug-status-shape-invalid"
+        return result
+    result["report"] = raw
+    return result
 
 
 def prune_snaps(folder: Path, keep: int = 20) -> None:
@@ -320,30 +455,53 @@ def prune_snaps(folder: Path, keep: int = 20) -> None:
 
 def capture(root: Path, role: str = "wear", task: str | None = None,
             invoke: bool = False, source: Path | None = None) -> dict:
+    """Persist a redacted observation with current/imported provenance."""
     invoked = None
+    receipt = None
+    raw = None
+    src = None
+    reason = "debug-status-json-missing"
+    observation = "unobserved"
     if invoke and source is None:
-        invoked = invoke_debug(root, role)
-    src = source or latest_status_json(root, role)
-    if src is None:
+        current = invoke_debug(root, role)
+        invoked, raw, receipt = current["exitCode"], current["report"], current["receipt"]
+        reason = current["reason"]
+        if raw is not None:
+            observation = "current"
+    else:
+        src = source or latest_status_json(root, role)
+        if src is not None:
+            try:
+                raw = json.loads(src.read_text(encoding="utf-8-sig"))
+                if not isinstance(raw, dict) or not isinstance(raw.get("status"), str):
+                    raise ValueError("invalid-status-report")
+                observation = "imported"
+                reason = None
+            except (OSError, UnicodeError, ValueError):
+                raw = None
+                reason = "debug-source-json-invalid"
+    if raw is None:
         packet = {
             "schemaVersion": SNAP_SCHEMA,
-            "status": "not-running" if invoked == 3 else "evidence_needed",
-            "reason": "debug-status-json-missing",
+            "status": "not-running" if invoked == 3 and reason == "debug-status-json-missing" else "evidence_needed",
+            "reason": reason,
             "verifyWith": "Debug-Meta-Display.bat -Action status -Json" if role == "wear"
                           else "Debug-RAG.bat -Action status -Json",
             "invokeExit": invoked,
             "patchHints": [{"seam": "runtime-missing",
                             "why": "no Debug BAT JSON; do not invent Fold audio/hint state"}],
         }
-        raw = packet
         redacted = packet
     else:
-        raw = json.loads(src.read_text(encoding="utf-8-sig"))
         redacted = redact_status(raw)
-        redacted["sourceFile"] = str(src.relative_to(root)).replace("\\", "/") if src.is_relative_to(root) else src.name
+        if src is not None:
+            redacted["sourceFile"] = str(src.relative_to(root)).replace("\\", "/") if src.is_relative_to(root) else src.name
         redacted["invokeExit"] = invoked
         redacted["patchHints"] = patch_hints(redacted)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    redacted.update(observationState=observation, captureObserved=raw is not None,
+                    runtimeReady=observation == "current" and raw.get("status") == "ready",
+                    sourceReceipt=receipt)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
     shared = root / "data" / "agent-handoff" / "display-debug"
     shared.mkdir(parents=True, exist_ok=True)
     name = f"{stamp}-{role}-status.json"
@@ -366,6 +524,11 @@ def capture(root: Path, role: str = "wear", task: str | None = None,
         "patchHints": redacted.get("patchHints"),
         "status": redacted.get("status"),
         "invokeExit": invoked,
+        "observationState": observation,
+        "captureObserved": redacted["captureObserved"],
+        "runtimeReady": redacted["runtimeReady"],
+        "sourceReceipt": receipt,
+        "reason": reason,
     }
 
 
@@ -420,6 +583,7 @@ def main(argv=None) -> int:
     parser.add_argument("--before")
     parser.add_argument("--after")
     parser.add_argument("--root")
+    parser.add_argument("--path", action="append", default=[], help="declared target path for plan (repeatable)")
     args = parser.parse_args(argv)
     book = Path(args.playbooks) if args.playbooks else None
     root = Path(args.root).resolve() if args.root else repo_root()
@@ -428,7 +592,7 @@ def main(argv=None) -> int:
         print(json.dumps(result, ensure_ascii=True))
         return 0 if result["ok"] else 1
     if args.action == "plan":
-        print(json.dumps(plan(read_brief(args), book), ensure_ascii=True))
+        print(json.dumps(plan(read_brief(args), book, root=root, paths=args.path), ensure_ascii=True))
         return 0
     if args.action == "capture":
         source = Path(args.source_json) if args.source_json else None

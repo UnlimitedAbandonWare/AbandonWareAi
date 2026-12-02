@@ -11,8 +11,6 @@ public enum ProviderId {
     BING,
     /** Tavily AI search service */
     TAVILY,
-    /** Google Custom Search Engine */
-    GOOGLECSE,
     /** SerpAPI aggregator */
     SERPAPI,
     /** Mock provider for testing or when API keys are missing */

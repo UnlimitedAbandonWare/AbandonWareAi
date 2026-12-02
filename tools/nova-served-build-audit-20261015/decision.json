@@ -1,0 +1,1 @@
+{"goalId":"display-served-r9","reasonCode":"isolated-read-only-audit","risk":{"recovery":0,"blastRadius":0,"regression":0,"uncertainty":1,"cost":0},"gates":{"bulkDelete":false,"unrecoverableOverwrite":false,"credentialChange":false,"externalRealData":false,"paidBulkCalls":false,"productionMutation":false,"permissionChange":false,"irreversibleLoss":false}}

@@ -1,0 +1,6 @@
+<!-- moved-from: AGENTS.md L155-L159 sha256=a75f6d32e0400dfafcc002517879167cd22c7882621d577b9b09f458c8ae1b93 movedAt=2026-10-04T02:47:32.936911+00:00 -->
+<!-- BEGIN DEMO1-CONVERSATE-HINT-EVIDENCE -->
+## Conversate hint evidence (Fold6 / Meta Display)
+- Hints stuck on fixed refusal text, wiped after empty search, or stable questions pushed into retrieval -> `$demo1-conversate-hint-evidence` (FAST for concepts; evidence routing for current/private/high-stakes; never invent citations). Hints **drag old topics** / past-context input window or late-response discard -> `$demo1-conversate-hint-context` (not hint-target-chars / display TTL).
+- After green focused tests, if the user self-verifies live, stop (`$demo1-agent-api-spend-guard`). Any agent may restart 18180 freely.
+<!-- END DEMO1-CONVERSATE-HINT-EVIDENCE -->

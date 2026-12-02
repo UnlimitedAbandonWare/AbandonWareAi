@@ -2,9 +2,9 @@
 <html lang="ko">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="description" content="질문에서 검색, 근거, 답변까지. 곁 RAG Studio에서 AI의 답변 과정을 직접 살펴보세요.">
+  <meta name="description" content="개발자와 기술 리더를 위한 LLM·RAG 서버 면접 시연. 검색 근거, 장애 대응, 비용과 출시 판단을 사례로 살펴봅니다.">
   <meta name="referrer" content="no-referrer"><meta name="theme-color" content="#153e35">
-  <title>곁 — RAG Studio</title>
+  <title>디버깅 서버 · RAG Studio</title>
   <link rel="icon" href="/assets/display/favicon.png"><link rel="stylesheet" href="/assets/interview/studio.css">
   <script src="/assets/display/display-core.js" defer></script>
   <script src="/assets/interview/rag-inspector.js" defer></script>
@@ -15,7 +15,7 @@
   <a class="skip-link" href="#question">질문 입력으로 이동</a>
   <div class="studio-shell">
     <aside class="sidebar" aria-label="워크스페이스">
-      <a class="brand" href="/assets/interview/studio.html">곁<span>RAG STUDIO</span></a>
+      <a class="brand" href="/assets/interview/studio.html">디버깅 서버<span>RAG STUDIO</span></a>
       <button id="new-conversation" class="new-chat" type="button"><span>＋</span> 새 대화</button>
       <div class="nav-label">WORKSPACE</div>
       <a class="nav-item selected" href="#workspace"><span>◈</span> RAG 탐색 <b>01</b></a>
@@ -28,28 +28,46 @@
       <header class="topbar"><div><span class="breadcrumb">워크스페이스</span><span class="slash">/</span><b>RAG 탐색</b></div><span class="access-badge"><i></i> 로그인 없이 체험</span></header>
       <div class="main-grid">
         <section class="conversation" aria-label="질의응답">
-          <div class="conversation-head"><span class="eyebrow">ANSWERS, WITH EVIDENCE</span><span class="edition">PORTFOLIO / LIVE DEMO</span></div>
-          <section id="welcome" class="welcome">
-            <div class="orbit" aria-hidden="true">✳</div><h1>답변 너머의<br><em>근거까지</em> 살펴보세요.</h1>
-            <p>질문을 던지고, 검색된 문서와 답변이 연결되는<br class="desktop-only"> 과정을 확인하세요. 같은 엔진이 안경에서도 함께합니다.</p>
-            <div class="suggestions" aria-label="시작할 질문">
-              <button type="button" data-preset="RAG와 일반 LLM의 차이, 그리고 RAG에서도 환각이 발생할 수 있는 이유를 공개 출처와 함께 설명해 줘."><span>개념부터 깊이 있게</span><strong>RAG는 어떻게 답을 찾나요?</strong><b>↗</b></button>
-              <button type="button" data-preset="하이브리드 검색에서 키워드 검색과 벡터 검색의 차이 및 검색 품질을 평가하는 방법을 공개 출처와 함께 설명해 줘."><span>검색 품질 살펴보기</span><strong>좋은 검색은 어떻게 측정하나요?</strong><b>↗</b></button>
-              <button type="button" data-preset="RAG 서비스에서 검색 실패와 LLM 장애를 구분하고, 각 상황의 대체 처리 방법과 한계를 설명해 줘."><span>장애 대응 이해하기</span><strong>모델이 응답하지 않는다면?</strong><b>↗</b></button>
+          <section id="welcome" class="welcome interview-welcome">
+            <h1>LLM·RAG 서버 면접</h1>
+            <p>질문을 고르면 바로 전송됩니다. 답변 옆에서 첨부 근거와 서버가 보고한 실행 정보를 확인하세요.</p>
+            <div class="case-grid">
+              <section class="case-group" aria-labelledby="developer-cases" data-interview-audience="developer">
+                <h2 id="developer-cases">개발자 면접</h2>
+                <div class="suggestions">
+                  <button type="button" data-interview-case="grounding" data-preset="RAG 서버 설계 면접의 가상 사례입니다. 최신 승인 가이드 A는 업로드 한도가 25MB라고 하고, 폐기된 가이드 B는 50MB라고 합니다. 둘 다 검색됐고 답변은 50MB를 인용했습니다. 사용자에게 제시할 값과 그 근거 문서를 먼저 답하세요. 이어 검색 순위·최종 프롬프트·인용 검사 중 어디를 어떤 요청별 증거로 확인할지, 재발을 포착할 비교 테스트 하나를 설명하세요. 승인 상태를 확인할 수 없는 경우의 응답도 구분하세요.">
+                    <span>검색 · 인용 검증</span><strong>폐기된 문서를 답변이 인용했다면?</strong><b aria-hidden="true">↗</b>
+                  </button>
+                  <button type="button" data-interview-case="generation-failure" data-preset="LLM 서버 설계 면접의 가상 사례입니다. 검색 근거는 확보됐지만 LLM 요청이 첫 토큰 전에 시간 초과되거나 일부 토큰을 전송한 뒤 끊깁니다. 각 상황에서 재시도나 모델 전환을 허용할 조건, 이미 보낸 내용을 어떻게 표시할지, 사용자 취소를 어떻게 전달할지 설명하세요. 요청별 첫 토큰 시각·종료 사유·실제 모델 중 필요한 관측값을 짚고, 완료 대신 실패로 처리할 경계를 제안하세요.">
+                    <span>LLM · 스트리밍</span><strong>첫 토큰 전후의 장애를 어떻게 다룰까요?</strong><b aria-hidden="true">↗</b>
+                  </button>
+                </div>
+              </section>
+              <section class="case-group" aria-labelledby="lead-cases" data-interview-audience="lead">
+                <h2 id="lead-cases">대표·기술 리더 면접</h2>
+                <div class="suggestions">
+                  <button type="button" data-interview-case="provider-cost" data-preset="LLM·RAG 서비스의 운영 면접 가상 사례입니다. 신규 모델은 호출 단가가 30% 낮지만 상위 백분위 응답시간이 늘었고, 인용을 뒷받침하는 답변 비율은 아직 모릅니다. 전환 규모를 어떻게 정하겠습니까? 같은 질문과 문서로 유효 답변당 비용, p95 지연, 근거 일치율을 어떻게 비교할지 설명하세요. 검색과 모델 호출 실패를 구분하고 중단 또는 복귀할 기준과 추가로 수집할 표본과 측정 항목를 제시하세요. 30%는 사례의 가정입니다.">
+                    <span>비용 · 응답시간</span><strong>호출이 저렴한 모델로 전환할까요?</strong><b aria-hidden="true">↗</b>
+                  </button>
+                  <button type="button" data-interview-case="release" data-preset="RAG 서버 출시 면접의 가상 사례입니다. 새 검색 설정은 상위 검색 결과에 정답 문서가 더 자주 나오지만, 오래된 공지를 근거로 답하는 사례도 늘었습니다. 제한 공개와 출시 보류 중 하나를 선택하고 이유를 설명하세요. 최신 원문 인용, 정답 부재 시 유보, 응답 지연을 어떻게 출시 조건에 넣을지와 고객 영향·원복 기준·추가 증거를 구체화하세요. 측정하지 않은 수치는 가정으로 표시하세요.">
+                    <span>품질 · 출시 판단</span><strong>검색은 좋아졌는데 출시를 보류할까요?</strong><b aria-hidden="true">↗</b>
+                  </button>
+                </div>
+              </section>
             </div>
           </section>
           <div id="messages" class="messages" aria-label="대화 메시지"></div>
           <div id="request-notice" class="notice" role="status" hidden></div>
           <form id="question-form" class="composer">
-            <label class="sr-only" for="question">질문 입력</label><textarea id="question" rows="3" maxlength="2000" placeholder="무엇이 궁금한가요? 근거를 함께 찾아볼게요."></textarea>
+            <label class="sr-only" for="question">질문 입력</label><textarea id="question" rows="3" maxlength="2000" placeholder="직접 면접 질문을 입력하세요."></textarea>
             <div class="composer-actions"><div class="input-tools"><button id="voice" type="button" class="voice-button" aria-label="음성으로 질문 입력" aria-pressed="false">♩ <span>음성 입력</span></button><span id="char-count">0 / 2,000</span></div><div><button id="cancel" type="button" class="cancel" hidden>대기 중단</button><button id="ask" type="submit" class="send" disabled aria-label="질문 보내기">질문하기 <span>↑</span></button></div></div>
           </form>
           <p id="voice-status" class="composer-note">Ctrl / ⌘ + Enter로 전송 · 답변의 근거와 한계를 함께 확인하세요.</p>
           <details class="voice-note"><summary>음성 입력 안내</summary>지원 브라우저에서 마이크를 허용하면 음성을 글로 바꿉니다. 브라우저 제공자의 전사 서비스가 사용될 수 있습니다. 전사된 질문을 확인한 뒤 직접 전송하세요.</details>
         </section>
         <aside class="inspector" aria-label="RAG 실행 과정">
-          <div class="inspector-heading"><div><span class="eyebrow">BEHIND THE ANSWER</span><h2>답변이 만들어지는 과정</h2></div><span id="run-status" class="run-status">대기</span></div>
-          <p class="inspector-description">질문에서 근거를 거쳐 답변까지.<br>마지막 응답의 실행 정보를 살펴보세요.</p>
+          <div class="inspector-heading"><h2>답변 근거와 실행 정보</h2><span id="run-status" class="run-status">대기</span></div>
+          <p class="inspector-description">응답에 첨부된 문서, 서버가 보고한 라우팅, 브라우저 왕복 시간을 확인할 수 있습니다.</p>
           <ol class="pipeline" aria-label="RAG 처리 단계">
             <li id="stage-input"><span class="step-number">01</span><div><b>질문</b><small id="detail-input">텍스트 또는 음성으로 시작</small></div><span class="stage-icon">↗</span></li>
             <li id="stage-retrieval"><span class="step-number">02</span><div><b>검색 · Retrieval</b><small id="detail-retrieval">웹 · 벡터 검색 근거 확인</small></div><span class="stage-icon">⌕</span></li>

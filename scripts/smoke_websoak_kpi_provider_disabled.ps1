@@ -155,13 +155,38 @@ $envNames = @(
     "LOCAL_LLM_AUTOSTART",
     "LOCAL_LLM_WARMUP_ENABLED",
     "DOMAIN_ALLOWLIST_ADMIN_TOKEN_REQUIRED",
-    "NAVER_KEYS",
-    "NAVER_CLIENT_ID",
-    "NAVER_CLIENT_SECRET",
+    "NAVER_APIHUB_CLIENT_ID",
+    "NAVER_APIHUB_CLIENT_SECRET",
     "BRAVE_API_KEY",
     "SERPAPI_API_KEY",
     "TAVILY_API_KEY",
-    "OPENAI_API_KEY"
+    "OPENAI_API_KEY",
+    "NAVER_KEYS",
+    "NAVER_CLIENT_ID",
+    "NAVER_CLIENT_SECRET",
+    "NAVER_SEARCH_PROVIDER",
+    "BRAVE_API_KEY_FREE",
+    "GPT_SEARCH_BRAVE_API_KEY",
+    "GPT_SEARCH_BRAVE_API_KEY_FREE",
+    "SEARCH_BRAVE_API_KEY",
+    "GPT_SEARCH_SERPAPI_API_KEY",
+    "SEARCH_SERPAPI_API_KEY",
+    "OPENAI_EMBED_FALLBACK_KEY",
+    "EMBED_API_LANE_KEY",
+    "SPRING_AI_OPENAI_API_KEY",
+    "LLM_API_KEY",
+    "LLM_API_KEY_OPENAI",
+    "LLM_OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "ENV_API_KEY",
+    "GPT_SEARCH_SERPAPI_ENABLED",
+    "GPT_SEARCH_BRAVE_ENABLED",
+    "TAVILY_ENABLED",
+    "SPRING_APPLICATION_JSON",
+    "SPRING_CONFIG_IMPORT",
+    "SPRING_CONFIG_ADDITIONAL_LOCATION",
+    "APP_CONFIG_IMPORT",
+    "APP_CONFIG_LOCATION"
 )
 $previousEnv = @{}
 foreach ($name in $envNames) {
@@ -197,13 +222,44 @@ try {
     $env:LOCAL_LLM_AUTOSTART = "false"
     $env:LOCAL_LLM_WARMUP_ENABLED = "false"
     $env:DOMAIN_ALLOWLIST_ADMIN_TOKEN_REQUIRED = "false"
-    $env:NAVER_KEYS = ""
-    $env:NAVER_CLIENT_ID = ""
-    $env:NAVER_CLIENT_SECRET = ""
+    $env:NAVER_APIHUB_CLIENT_ID = ""
+    $env:NAVER_APIHUB_CLIENT_SECRET = ""
     $env:BRAVE_API_KEY = ""
     $env:SERPAPI_API_KEY = ""
     $env:TAVILY_API_KEY = ""
     $env:OPENAI_API_KEY = ""
+    # ProviderCredentialResolver/PostProcessor alias key names (names only; values never read).
+    $env:NAVER_KEYS = ""
+    $env:NAVER_CLIENT_ID = ""
+    $env:NAVER_CLIENT_SECRET = ""
+    $env:NAVER_SEARCH_PROVIDER = ""
+    $env:BRAVE_API_KEY_FREE = ""
+    $env:GPT_SEARCH_BRAVE_API_KEY = ""
+    $env:GPT_SEARCH_BRAVE_API_KEY_FREE = ""
+    $env:SEARCH_BRAVE_API_KEY = ""
+    $env:GPT_SEARCH_SERPAPI_API_KEY = ""
+    $env:SEARCH_SERPAPI_API_KEY = ""
+    $env:OPENAI_EMBED_FALLBACK_KEY = ""
+    $env:EMBED_API_LANE_KEY = ""
+    $env:SPRING_AI_OPENAI_API_KEY = ""
+    $env:LLM_API_KEY = ""
+    $env:LLM_API_KEY_OPENAI = ""
+    $env:LLM_OPENAI_API_KEY = ""
+    $env:GEMINI_API_KEY = ""
+    $env:ENV_API_KEY = ""
+    # Property sentinels for providers with a real enabled flag.
+    $env:GPT_SEARCH_SERPAPI_ENABLED = "false"
+    $env:GPT_SEARCH_BRAVE_ENABLED = "false"
+    $env:TAVILY_ENABLED = "false"
+    # Config re-injection surfaces: keep the launch deterministic.
+    # SPRING_APPLICATION_JSON ranks above OS env vars and config files, so blank
+    # literals + canonical property names here defeat any downstream re-injection
+    # of provider credentials (names only; values never read).
+    $env:SPRING_APPLICATION_JSON = '{"NAVER_APIHUB_CLIENT_ID":"","NAVER_APIHUB_CLIENT_SECRET":"","NAVER_KEYS":"","NAVER_CLIENT_ID":"","NAVER_CLIENT_SECRET":"","NAVER_SEARCH_PROVIDER":"","BRAVE_API_KEY":"","BRAVE_API_KEY_FREE":"","SERPAPI_API_KEY":"","TAVILY_API_KEY":"","GEMINI_API_KEY":"","GPT_SEARCH_SERPAPI_API_KEY":"","GPT_SEARCH_BRAVE_API_KEY":"","GPT_SEARCH_BRAVE_API_KEY_FREE":"","SEARCH_SERPAPI_API_KEY":"","SEARCH_BRAVE_API_KEY":"","naver.apihub.client-id":"","naver.apihub.client-secret":"","naver.apihub.client.id":"","naver.apihub.client.secret":"","naver.keys":"","naver.client-id":"","naver.client-secret":"","tavily.api.key":"","gemini.api-key":"","gemini.api.key":"","gpt-search.brave.api-key":"","gpt-search.brave.api-key-free":"","search.brave.api-key":"","brave.api.key":"","gpt-search.serpapi.api-key":"","search.serpapi.api-key":"","gpt-search.serpapi.enabled":"false","gpt-search.brave.enabled":"false","tavily.enabled":"false","gpt-search.gemini.enabled":"false"}'
+    $env:SPRING_CONFIG_IMPORT = ""
+    $env:SPRING_CONFIG_ADDITIONAL_LOCATION = ""
+    $env:APP_CONFIG_IMPORT = ""
+    $env:APP_CONFIG_LOCATION = ""
 
     $effectiveBaseUrl = Resolve-SmokeBaseUrl $BaseUrl $Port ([bool]$AssumeRunning)
 
@@ -220,7 +276,7 @@ try {
         }
         $outLog = Join-Path (Split-Path -Parent $ReportPath) "$SmokeName.out.log"
         $errLog = Join-Path (Split-Path -Parent $ReportPath) "$SmokeName.err.log"
-        $gradleArgs = @("bootRun", "--no-daemon", "-x", "test", "--project-cache-dir", $ProjectCacheDir, "--args=--netty.port=$NettyPort")
+        $gradleArgs = @("bootRun", "-PincludeSoakProbes=true", "--no-daemon", "-x", "test", "--project-cache-dir", $ProjectCacheDir, "--args=--netty.port=$NettyPort")
         $proc = Start-Process -FilePath $Gradle `
             -ArgumentList $gradleArgs `
             -WorkingDirectory $Root `

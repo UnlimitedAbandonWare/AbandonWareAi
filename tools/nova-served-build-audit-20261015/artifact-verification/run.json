@@ -1,0 +1,86 @@
+{
+  "runId": "36ad0ad7-7fe5-4a22-ba47-4949ae38fd51",
+  "scope": "verification",
+  "startedAt": "2026-10-15T02:30:31.872564+00:00",
+  "status": "passed",
+  "executable": "python",
+  "argumentCount": 3,
+  "cwd": "C:\\AbandonWare\\demo-1\\demo-1\\src",
+  "commandArgv": [
+    "python",
+    "-B",
+    "-c",
+    "import hashlib,json,re\nfrom pathlib import Path\nfrom datetime import datetime,timezone\nout=Path('tools/nova-served-build-audit-20261015')\nc=json.loads((out/'comparison.json').read_text(encoding='utf-8'))\nf=json.loads((out/'final-state.json').read_text(encoding='utf-8'))\nassert len(c['comparisons'])==10 and len(c['http'])==10\nassert all(r['stable'] and r['verdict']=='SERVED_SOURCE_MATCH' for r in c['comparisons'])\nassert all(r['built'][0]['matchesSource'] and r['built'][0]['matchesServed'] for r in c['comparisons'])\nassert all(r['httpStatus']==200 for r in c['http'])\nassert c['limits']['performanceMs'] is None\nassert all(c['limits'][k]==0 for k in ('runtimeStart','runtimeRestart','paidApi','modelApi','generation'))\nassert f['classPath']=='UNKNOWN' and f['guestState']=='NOT_RUN'\nassert sum(m['listenerPid']==12488 and m['rootHashMatches'] and m['runIdHashMatches'] for m in f['ownerManifests'])==1\nrunids={}\nfor directory in ('live-run','receipt-tests'):\n r=json.loads((out/directory/'run.json').read_text(encoding='utf-8'))\n assert r['status']=='passed' and r['exitCode']==0 and r['verificationExitCode']==0\n runids[directory]=r['runId']\nlog=(out/'receipt-tests/command.log').read_text(encoding='utf-8')\nassert len(re.findall(r'^test_.* \\.\\.\\. ok$',log,re.M))==10\nassert 'Ran 10 tests' in log and log.rstrip().endswith('OK')\nsource=out/'DISPLAY_R9_DIRECTIVE.md'\ndest=Path('C:/Users/nninn/Downloads/DISPLAY_R9_EXECUTION_COMPARISON_20261015_79248ff8.md')\nassert hashlib.sha256(source.read_bytes()).digest()==hashlib.sha256(dest.read_bytes()).digest()\ntext=(out/'REPORT.md').read_text(encoding='utf-8')\nassert all(word in text for word in ('PARTIAL','STALE','UNKNOWN','NOT_RUN','ce95af7b','21d92d76'))\ncurrent=[]\nfor row in c['comparisons']:\n h=hashlib.sha256(Path(row['source']).read_bytes()).hexdigest()\n current.append({'source':row['source'],'currentSha256':h,'capturedSourceSha256':row['sourceSha256'],'changedSinceCapture':h!=row['sourceSha256']})\nsummary={'checkedAtUtc':datetime.now(timezone.utc).isoformat(),'status':'PARTIAL','evidenceChecks':'PASS','staticCaptureMatches':10,'focusedUnitTests':10,'failures':0,'sourceCurrent':current,'runs':runids,'download':str(dest),'additionalHttpCalls':0,'productMutations':0,'notes':'Current drift makes served freshness unproven; initial capture is historical. No new HTTP.'}\np=out/'verification-summary.json'\nassert not p.exists()\np.write_text(json.dumps(summary,ensure_ascii=False,indent=2)+'\\n',encoding='utf-8')\nprint(json.dumps({'artifactChecks':'PASS','focusedTests':10,'sourceDrift':[r['source'] for r in current if r['changedSinceCapture']],'downloadHashMatch':True,'httpAdditionalCalls':0},ensure_ascii=False))"
+  ],
+  "commandSha256": "7b4bbf40c7b9c194fa2aafb7aa54861e9d3397fd2d9a569ac01f28b987ba0144",
+  "sourceIdentity": [
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\tools\\nova-served-build-audit-20261015\\REPORT.md",
+      "kind": "file",
+      "sha256": "2268351a81587d0730f35a7f4406145ff99a893987a19fd3466141109b0fd2c8",
+      "bytes": 6508
+    },
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\tools\\nova-served-build-audit-20261015\\collect.py",
+      "kind": "file",
+      "sha256": "20212da03da4fe370821938383e61d374bea5f7258e444121a19533d456a59ee",
+      "bytes": 6212
+    },
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\tools\\nova-served-build-audit-20261015\\DISPLAY_R9_DIRECTIVE.md",
+      "kind": "file",
+      "sha256": "6253295bfaf3f8af7774c0247e1e7d2f2825032d825eee5a5bde4361ccbe4c6f",
+      "bytes": 2312
+    }
+  ],
+  "expectedSuites": [],
+  "exitCode": 0,
+  "verificationExitCode": 0,
+  "resultFiles": [],
+  "failures": [],
+  "log": "command.log",
+  "ownerRun": {
+    "runId": "36ad0ad7-7fe5-4a22-ba47-4949ae38fd51",
+    "tool": "run_verified_command",
+    "recorderPid": 32092,
+    "parentPid": 15496,
+    "agentHost": null,
+    "cwd": "C:\\AbandonWare\\demo-1\\demo-1\\src",
+    "commandId": null,
+    "contractPath": null,
+    "stageId": null,
+    "phase": null,
+    "startedAt": "2026-10-15T02:30:31.872564+00:00",
+    "declared": {
+      "sources": [
+        "tools/nova-served-build-audit-20261015/REPORT.md",
+        "tools/nova-served-build-audit-20261015/collect.py",
+        "tools/nova-served-build-audit-20261015/DISPLAY_R9_DIRECTIVE.md"
+      ],
+      "suites": [],
+      "expectedArtifacts": [
+        "run.json",
+        "command.log"
+      ]
+    }
+  },
+  "pid": 53408,
+  "endedAt": "2026-10-15T02:30:31.968170+00:00",
+  "elapsedMs": 73,
+  "totals": {
+    "tests": 0,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0
+  },
+  "servedReceipt": {
+    "servedFromRunId": "36ad0ad7-7fe5-4a22-ba47-4949ae38fd51",
+    "servedAt": "2026-10-15T02:30:31.968170+00:00",
+    "statusAtServe": "passed",
+    "phaseOutcomeAtServe": null,
+    "artifactSha256": {
+      "command.log": "c3b0ac96f290a6527ef2c648cd2a9e9705f5dcf4f323ea8f7f4929281fe17f8e"
+    },
+    "servedSha256": "796efce3989b8fd501b53a9e296862a0756d8ec333b63a3d905c6f9266235cb0"
+  }
+}

@@ -1,0 +1,79 @@
+{
+  "schemaVersion": "rulecheck.report.v1",
+  "mode": "files",
+  "createdAtUtc": "2026-11-26T03:22:25.631006+00:00",
+  "status": "PASS",
+  "files": [
+    "main/java/com/example/lms/api/ChatApiController.java",
+    "src/test/java/com/example/lms/api/ChatApiControllerMultiTurnPrefetchTest.java"
+  ],
+  "counts": {
+    "INFO": 6,
+    "WARN": 1
+  },
+  "findings": [
+    {
+      "rule_id": "SECRET-HARDCODED-VALUE",
+      "severity": "INFO",
+      "file": "main/java/com/example/lms/api/ChatApiController.java",
+      "line": 960,
+      "message": "Secret-policy finding; content and values omitted.",
+      "fix": null,
+      "source": "static"
+    },
+    {
+      "rule_id": "SECRET-HARDCODED-VALUE",
+      "severity": "INFO",
+      "file": "main/java/com/example/lms/api/ChatApiController.java",
+      "line": 967,
+      "message": "Secret-policy finding; content and values omitted.",
+      "fix": null,
+      "source": "static"
+    },
+    {
+      "rule_id": "SECRET-HARDCODED-VALUE",
+      "severity": "INFO",
+      "file": "main/java/com/example/lms/api/ChatApiController.java",
+      "line": 973,
+      "message": "Secret-policy finding; content and values omitted.",
+      "fix": null,
+      "source": "static"
+    },
+    {
+      "rule_id": "SECRET-HARDCODED-VALUE",
+      "severity": "INFO",
+      "file": "main/java/com/example/lms/api/ChatApiController.java",
+      "line": 2851,
+      "message": "Secret-policy finding; content and values omitted.",
+      "fix": null,
+      "source": "static"
+    },
+    {
+      "rule_id": "SECRET-HARDCODED-VALUE",
+      "severity": "INFO",
+      "file": "main/java/com/example/lms/api/ChatApiController.java",
+      "line": 2853,
+      "message": "Secret-policy finding; content and values omitted.",
+      "fix": null,
+      "source": "static"
+    },
+    {
+      "rule_id": "GUARD-MODE-DOWNGRADE",
+      "severity": "WARN",
+      "file": "main/java/com/example/lms/api/ChatApiController.java",
+      "line": 4472,
+      "message": "gate mode string hardcoded to off/disabled",
+      "fix": null,
+      "source": "static"
+    },
+    {
+      "rule_id": "SECRET-HARDCODED-VALUE",
+      "severity": "INFO",
+      "file": "main/java/com/example/lms/api/ChatApiController.java",
+      "line": 5104,
+      "message": "Secret-policy finding; content and values omitted.",
+      "fix": null,
+      "source": "static"
+    }
+  ]
+}

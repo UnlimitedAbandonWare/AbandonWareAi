@@ -5,17 +5,27 @@ from pathlib import Path
 import tempfile
 import unittest
 
+# [WHY 2026-10-25] `python -m unittest <path>` loads this file as a
+# [WHY 2026-10-25] namespace-package member, so neither the checkout root nor
+# [WHY 2026-10-25] scripts/ lands on sys.path; insert both so `scripts.*` and
+# [WHY 2026-10-25] sibling imports resolve under every documented invocation.
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import awx_mcp_toolbox as toolbox
 
 
 class HarmonyEvidenceContractTest(unittest.TestCase):
     def test_legacy_subproject_uses_root_plugin_authority(self):
-        build = (Path(__file__).resolve().parents[1] / "demo-1" / "build.gradle.kts").read_text(
+        build = (Path(__file__).resolve().parents[1] / "build.gradle.kts").read_text(
             encoding="utf-8"
         )
 
         self.assertIn('id("org.springframework.boot") version "3.3.4"', build)
-        self.assertIn('id("io.spring.dependency-management")', build)
+        self.assertIn(
+            'platform("org.springframework.boot:spring-boot-dependencies:3.3.4")',
+            build,
+        )
         self.assertNotIn(
             'id("io.spring.dependency-management") version',
             build,

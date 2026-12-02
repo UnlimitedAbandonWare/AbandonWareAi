@@ -1,6 +1,7 @@
 ---
 name: demo1-meta-display-sync-client
-description: Use when implementing or fixing the Meta Ray-Ban Display sync client in demo-1
+description: "Use for the Meta Ray-Ban Display sync client (lens hint sync) · 힌트 싱크"
+# Use for the Meta Ray-Ban Display sync client (lens hint sync).
 ---
 
 # Display sync 클라이언트 구현

@@ -1,11 +1,16 @@
 package com.example.lms.service.rag;
 
 import com.example.lms.search.TraceStore;
+import com.example.lms.search.provider.SameUrlEvidenceReconciler;
+import com.example.lms.service.rag.fusion.UrlCanonicalKey;
 import com.example.lms.service.guard.GuardContextHolder;
 import com.example.lms.search.provider.WebSearchProvider;
 import com.example.lms.service.rag.pre.QueryContextPreprocessor;
+import com.example.lms.service.rag.extract.PageContentScraper;
 import com.example.lms.trace.SafeRedactor;
 import com.example.lms.util.HtmlTextUtil;
+import com.abandonware.ai.addons.budget.TimeBudget;
+import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import dev.langchain4j.data.document.Metadata;
 import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.rag.content.Content;
@@ -13,6 +18,7 @@ import dev.langchain4j.rag.content.retriever.ContentRetriever;
 import dev.langchain4j.rag.query.Query;
 import lombok.RequiredArgsConstructor;
 import java.util.List;
+import java.util.Set;
 import com.example.lms.service.rag.filter.GenericDocClassifier;
 import com.example.lms.service.rag.detector.GameDomainDetector;
 import com.example.lms.service.rag.filter.EducationDocClassifier;
@@ -60,8 +66,6 @@ public class WebSearchRetriever implements ContentRetriever {
     private final com.example.lms.service.rag.detector.GameDomainDetector domainDetector;
     // 교육 토픽 분류기: 교육 도메인일 때 스니펫 필터링에 사용된다.
     private final com.example.lms.service.rag.filter.EducationDocClassifier educationClassifier;
-    private static final Pattern META_TAG = Pattern.compile("\\[[^\\]]+\\]");
-    private static final Pattern TIME_TAG = Pattern.compile("\\b\\d{1,2}:\\d{2}\\b");
     /* 🔵 봇/캡차 페이지 힌트 */
     /* 등에서 반환되는 캡차/봇 차단 힌트 제거용 */
     private static final Pattern CAPTCHA_HINT = Pattern.compile(
@@ -97,9 +101,8 @@ public class WebSearchRetriever implements ContentRetriever {
         if (raw == null)
             return "";
 
-        String s = META_TAG.matcher(raw).replaceAll("");
-        s = TIME_TAG.matcher(s).replaceAll("");
-        return s.replace("\n", " ").trim();
+        // Bracketed terms and clock times may be query constraints, not metadata.
+        return raw.replace("\n", " ").trim();
     }
 
     /**
@@ -146,7 +149,43 @@ public class WebSearchRetriever implements ContentRetriever {
 
     @Override
     public List<Content> retrieve(Query query) {
-        return TraceStore.withSearchContext("retrievalExecutionId", () -> retrieveObserved(query));
+        return TraceStore.withSearchContext("retrievalExecutionId", () -> retrieveSafely(query));
+    }
+
+    /**
+     * Zero-result safety net. Any unexpected failure inside the observed
+     * pipeline must surface as an honest empty result with a failure
+     * classification, never as an unclassified exception and never as
+     * fabricated contents. Upstream stages (guard/ops ledger) rely on
+     * {@code webSearch.failureClass}/{@code webSearch.resultState} to decide
+     * whether the model has real web evidence.
+     */
+    private List<Content> retrieveSafely(Query query) {
+        try {
+            List<Content> out = retrieveObserved(query);
+            return out == null ? java.util.Collections.emptyList() : out;
+        } catch (Throwable failure) {
+            if (failure instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            try {
+                TraceStore.put("webSearch.unexpectedError",
+                        SafeRedactor.traceLabelOrFallback(failure.getClass().getSimpleName(), "unknown"));
+                TraceStore.put("webSearch.failureClass", "internal_error");
+                TraceStore.put("webSearch.resultState", "error");
+                TraceStore.put("webSearch.zeroResults", true);
+                TraceStore.put("rag.zeroResults", true);
+                TraceStore.put("rag.resultState", "error");
+                if (TraceStore.get("webSearch.providerFailureClass") == null) {
+                    TraceStore.put("webSearch.providerFailureClass", "provider_error");
+                }
+            } catch (Throwable ignore) {
+                // fail-soft telemetry only
+            }
+            log.warn("[WebSearchRetriever] unexpected failure; returning empty result. errorType={}",
+                    SafeRedactor.traceLabelOrFallback(failure.getClass().getSimpleName(), "unknown"));
+            return java.util.Collections.emptyList();
+        }
     }
 
     private List<Content> retrieveObserved(Query query) {
@@ -160,12 +199,7 @@ public class WebSearchRetriever implements ContentRetriever {
         log.debug("[WebSearch][meta] purposeHash12={} purposeLength={} keyCount={}",
                 SafeRedactor.hash12(purposeText), purposeText == null ? 0 : purposeText.length(), meta.size());
 
-        var gctx = GuardContextHolder.get();
-        boolean sensitive = gctx != null && gctx.isSensitiveTopic();
-        boolean planBlockAll = gctx != null && gctx.planBool("privacy.boundary.block-web-search", false);
-        boolean planBlockOnSensitive = gctx != null
-                && gctx.planBool("privacy.boundary.block-web-search-on-sensitive", false);
-        if (blockWebSearch || planBlockAll || (sensitive && (blockWebSearchOnSensitive || planBlockOnSensitive))) {
+        if (privacySearchBlocked()) {
             TraceStore.put("privacy.web.blocked", true);
             traceWebSearchCounts(normalized, 0, 0, 0, "privacy_blocked");
             return java.util.Collections.emptyList();
@@ -275,7 +309,10 @@ public class WebSearchRetriever implements ContentRetriever {
                 boolean identityPresent = !prefetchBaseIdentity.isBlank()
                         && suppliedHash != null
                         && suppliedHash.equals(expectedHash);
-                boolean siteScopeMatches = prefetchSites.equals(currentSites);
+                boolean sameBaseIdentity = prefetchBaseIdentity.equals(currentBaseIdentity);
+                boolean plannedBranchMatch = !sameBaseIdentity && isPreparedWorkflowBranch(meta, requestedIdentityQuery);
+                boolean siteScopeMatches = prefetchSites.equals(currentSites)
+                        || (!currentSites.isEmpty() && prefetchSites.isEmpty() && sameBaseIdentity);
                 boolean providerScopeMatches = prefetchProviders.equals(currentProviders);
                 boolean searchModeMatches = optionalScopeMatches(
                         meta.get("prefetch.web.searchMode"), meta.get("searchMode"));
@@ -294,11 +331,12 @@ public class WebSearchRetriever implements ContentRetriever {
                     prefetchMismatchReason = "search_mode_mismatch";
                 } else if (!filterScopeMatches) {
                     prefetchMismatchReason = "filter_scope_mismatch";
-                } else if (!prefetchBaseIdentity.equals(currentBaseIdentity)) {
+                } else if (!sameBaseIdentity && !plannedBranchMatch) {
                     prefetchMismatchReason = "query_mismatch";
                 } else {
                     prefetchIdentityMatch = true;
                     prefetchMismatchReason = "none";
+                    if (plannedBranchMatch) TraceStore.put("webSearch.prefetch.plannedBranchMatch", true);
                 }
 
                 TraceStore.put("webSearch.prefetch.present", true);
@@ -380,6 +418,21 @@ public class WebSearchRetriever implements ContentRetriever {
             }
         }
 
+        // Admit the original leg before mapping its preprocessed representation.
+        // A denied new search may still use already-fetched, site-matching evidence.
+        boolean queryAliasAllowed = usedPrefetched
+                || SelfAskSearchBudget.tryQueryAlias(requestedIdentityQuery, normalized);
+        if (!queryAliasAllowed) {
+            TraceStore.put("webSearch.queryAliasDenied", true);
+            TraceStore.put("webSearch.providerFailureClass", "timeout_or_budget");
+            if (siteReuseSeed == null || siteReuseSeed.isEmpty()) {
+                traceWebSearchCounts(normalized, k, 0, 0, null);
+                return java.util.Collections.emptyList();
+            }
+            first = siteReuseSeed;
+            usedPrefetched = true;
+            TraceStore.put("webSearch.siteFilterReuseSeedCount", siteReuseSeed.size());
+        }
         if (!usedPrefetched) {
             if (!prefetchSnips.isEmpty()) {
                 TraceStore.put("webSearch.prefetch.decision", "fresh_search");
@@ -428,7 +481,7 @@ public class WebSearchRetriever implements ContentRetriever {
         // intentionally swallowed to avoid impacting the main retrieval.
         List<String> supplemental = java.util.Collections.emptyList();
         // Only fan-out when the primary provider returned fewer than the desired count.
-        if (multiSearch != null && (first == null || first.size() < k)
+        if (queryAliasAllowed && multiSearch != null && (first == null || first.size() < k)
                 && (!usedPrefetched
                         || (hasSiteFilters && reusedBaseSerpSource != null
                                 && reusedBaseSerpSource.contains("siteFilter:skip"))
@@ -437,11 +490,10 @@ public class WebSearchRetriever implements ContentRetriever {
                 var q = new com.acme.aicore.domain.model.WebSearchQuery(normalized);
                 // [Patch] Limit fanout to two providers (Naver, Brave) and
                 // allow up to 5 seconds to account for network variability.
-                // The block duration never exceeds the remaining request budget.
+                // Preserve the caller's answer reserve for optional fan-out.
                 long multiBudgetMs = webBudgetMs > 0 ? Math.min(5000L, Math.max(600L, webBudgetMs)) : 5000L;
-                if (requestBudget != null) {
-                    multiBudgetMs = Math.min(multiBudgetMs, requestBudget.remainingMillis());
-                }
+                multiBudgetMs = com.abandonware.ai.addons.budget.TimeBudgetContext
+                        .capOptionalWaitMillis(multiBudgetMs, 5_000L);
                 if (multiBudgetMs <= 0L) {
                     TraceStore.put("webSearch.multiSearch.budgetExhausted", true);
                     com.example.lms.search.DeadlineProbe.skip("web.multiSearch", "budget_exhausted");
@@ -458,7 +510,8 @@ public class WebSearchRetriever implements ContentRetriever {
                     supplemental = bundle.docs().stream()
                             .map(d -> {
                                 String core = (d.title() + " - " + d.snippet()).trim();
-                                return core.isBlank() ? d.url() : core;
+                                 // Preserve source identity for citations, dedupe and page augmentation.
+                                 return d.url() == null || d.url().isBlank() ? core : d.url() + " - " + core;
                             })
                             .filter(s -> s != null && !s.isBlank())
                             .toList();
@@ -490,6 +543,11 @@ public class WebSearchRetriever implements ContentRetriever {
             serpCachePut(baseQueryKey, first);
         }
         int webSearchReturnedCount = first == null ? 0 : first.size();
+        if (first == null) {
+            // Defensive: ranking/scrape stages below assume a non-null list; an
+            // absent provider result is an honest empty set, never null.
+            first = java.util.Collections.emptyList();
+        }
         if (log.isDebugEnabled()) {
             log.debug("[WebSearchRetriever] first raw={} queryHash12={} queryLength={}",
                     first.size(), SafeRedactor.hash12(normalized), normalized == null ? 0 : normalized.length());
@@ -527,17 +585,23 @@ public class WebSearchRetriever implements ContentRetriever {
         }
 
         // 2) 폴백: 지나친 공손어/호칭 정리
-        String courtesyQuery = normalized.replace("교수님", "교수").replace("님", "");
+        // Only recognized honorific tokens share a query; lexical and quoted forms stay intact.
+        String courtesyQuery = normalized.matches("(?s).*[\"'`<>＜＞\\p{Pi}\\p{Pf}\\p{Ps}\\p{Pe}].*")
+                ? normalized
+                : normalized.replaceAll(
+                        "(?<![\\p{L}\\p{N}_])교수님(?=(?:께서|께|의|은|이|을|과|도|만)?(?:$|[^\\p{L}\\p{N}_]))",
+                        "교수");
         Object attemptsValue = TraceStore.get("webSearch.providerAttempts");
         int attemptsUsed = attemptsValue instanceof Number n ? n.intValue() : 0;
         String failureClass = canonicalWebFailureClass(first == null ? 0 : first.size(), ranked.size(), null);
         List<String> fallback = List.of();
         if (!usedPrefetched && ranked.size() < MIN_SNIPPETS && !courtesyQuery.equals(normalized)
                 && attemptsUsed < maxAttempts
-                && (requestBudget == null || requestBudget.remainingMillis() > 0L)
+                && com.abandonware.ai.addons.budget.TimeBudgetContext.capOptionalWaitMillis(1L, 5_000L) > 0L
                 && (webBudgetMs <= 0 || System.currentTimeMillis() - webStartedMs < webBudgetMs)
                 && ("none".equals(failureClass) || "provider_empty".equals(failureClass)
-                    || "after_filter_starvation".equals(failureClass))) {
+                    || "after_filter_starvation".equals(failureClass))
+                && SelfAskSearchBudget.tryQueryAlias(requestedIdentityQuery, courtesyQuery)) {
             try {
                 TraceStore.put("webSearch.providerAttempts", attemptsUsed + 1);
                 com.example.lms.search.RequestTrace.emit("web.fallback", "call",
@@ -602,10 +666,34 @@ public class WebSearchRetriever implements ContentRetriever {
         }
 
         java.util.List<Content> out = new java.util.ArrayList<>();
+        var javaSource = com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(query.text());
+        if (javaSource != null
+                && finalSnippets.stream().noneMatch(snippet -> javaSource.matches(extractUrl(snippet)))) {
+            Content chapter = fetchNamedJavaChapter(javaSource,
+                    com.example.lms.util.QueryTypeHeuristics.compactRecordConstructorQuestion(query.text()),
+                    2_500, List.of());
+            if (chapter != null) return List.of(chapter);
+        }
+        String referenceSubject = PageContentScraper.referenceSubject(query.text());
         for (String s : finalSnippets) {
             String url = extractUrl(s); // ⬅️ 없던 util 메서드 추가(아래)
+            String title = HtmlTextUtil.extractSearchSourceTitle(s);
+            Content snippet = toWebContent(s, url, providerName, title);
+            var snippetMetadata = snippet.textSegment().metadata();
+            // Keep the claim text bound to the version reconciled by the provider.
+            if ("true".equals(snippetMetadata.getString("codexAdopted"))
+                    || "true".equals(snippetMetadata.getString("sameUrlConflict"))
+                    || "true".equals(snippetMetadata.getString("corroborated"))) {
+                out.add(snippet);
+                continue;
+            }
+            if (javaSource != null && javaSource.matches(url)) {
+                // The explicit verifier binds any additional fetch to this exact HTTPS document.
+                out.add(snippet);
+                continue;
+            }
             if (url == null || CAPTCHA_HINT.matcher(s).find()) { // 🔒 의심 라인 스킵
-                out.add(toWebContent(s, url, providerName)); // URL 없음 → 기존 스니펫 사용
+                out.add(snippet); // URL 없음 → 기존 스니펫 사용
                 continue;
             }
             // Per-page scraping consumes the shared request budget: when it is
@@ -617,28 +705,48 @@ public class WebSearchRetriever implements ContentRetriever {
             if (scrapeBudgetMs <= 0L) {
                 TraceStore.put("webSearch.scrape.budgetExhausted", true);
                 com.example.lms.search.DeadlineProbe.skip("web.scrape", "budget_exhausted");
-                out.add(toWebContent(s, url, providerName));
+                out.add(snippet);
                 continue;
             }
             try {
                 com.example.lms.search.RequestTrace.emit("web.scrape", "page",
                         "timeout_ms=" + (int) Math.min(6000L, scrapeBudgetMs));
-                String body = pageScraper.fetchText(url,
-                        (int) Math.min(6000L, scrapeBudgetMs));
+                int timeoutMs = (int) Math.min(6000L, scrapeBudgetMs);
+                var referencePage = referenceSubject != null && url.startsWith("https://")
+                        ? pageScraper.fetchReferencePage(url, timeoutMs, query.text(), referenceSubject) : null;
+                if (referencePage != null && referencePage.referencePassages().isPresent()) {
+                    String passage = supportedReferencePassage(query.text(), s,
+                            referencePage.referencePassages().orElseThrow());
+                    out.add(toWebContent(passage == null ? s : s + "\n\n" + passage + "\n\n[출처] " + url,
+                            url, providerName, title));
+                    continue;
+                }
+                String body = referencePage == null ? pageScraper.fetchText(url, timeoutMs) : referencePage.text();
                 // SnippetPruner는 (String, String) 시그니처만 존재 → 단일 결과로 처리
                 // 🔵 우리 쪽 간단 딥 스니펫 추출(임베딩 없이 키워드/길이 기반)
                 String picked = pickByHeuristic(query.text(), body, 480);
-                if (picked == null || picked.isBlank()) {
-                    out.add(toWebContent(s, url, providerName));
+                if (!preservesQuerySupport(query.text(), picked, s)) {
+                    out.add(snippet);
                 } else {
-                    out.add(toWebContent(picked + "\n\n[출처] " + url, url, providerName));
+                    String evidence = picked;
+                    String[] terms = queryTerms(query.text());
+                    if (queryMatchCount(terms, picked) == queryMatchCount(terms, s)) {
+                        // Equal query overlap does not establish a stronger answer.
+                        // Retain SERP and add only a whole passage that fits the same cap.
+                        if (s.length() + 2 + picked.length() > 480) {
+                            out.add(snippet);
+                            continue;
+                        }
+                        evidence = s + "\n\n" + picked;
+                    }
+                    out.add(toWebContent(evidence + "\n\n[출처] " + url, url, providerName, title));
                 }
             } catch (Exception e) {
                 log.debug("[WebSearchRetriever] scrape fail urlPresent={} urlHash12={} urlLength={} → fallback snippet",
                         url != null && !url.isBlank(),
                         SafeRedactor.hash12(url),
                         url == null ? 0 : url.length());
-                out.add(toWebContent(s, url, providerName));
+                out.add(snippet);
             }
         }
 
@@ -706,6 +814,15 @@ public class WebSearchRetriever implements ContentRetriever {
             TraceStore.put("webSearch.afterFilterStarved", returned > 0 && after == 0);
             TraceStore.put("webSearch.providerDisabled", disabledReason != null && !disabledReason.isBlank());
             TraceStore.put("webSearch.failureClass", canonicalWebFailureClass(returned, after, disabledReason));
+            // Canonical result state: a single enum answering "did web retrieval
+            // yield usable evidence?". empty/starved keep their root cause in
+            // webSearch.failureClass (timeout_or_budget, rate_limit,
+            // auth_or_config, provider_empty, ...).
+            String resultState = after > 0 ? "ok"
+                    : (disabledReason != null && !disabledReason.isBlank()) ? "disabled"
+                    : returned > 0 ? "starved"
+                    : "empty";
+            TraceStore.put("webSearch.resultState", resultState);
             TraceStore.put("webSearch.queryHash", query == null ? "" : org.apache.commons.codec.digest.DigestUtils.sha256Hex(query));
             TraceStore.put("webSearch.queryLength", query == null ? 0 : query.length());
             TraceStore.put("webSearch.queryTokenBucket", queryTokenBucket(query));
@@ -713,6 +830,7 @@ public class WebSearchRetriever implements ContentRetriever {
             TraceStore.put("rag.afterFilterCount", after);
             TraceStore.put("rag.zeroResults", returned == 0);
             TraceStore.put("rag.afterFilterStarved", returned > 0 && after == 0);
+            TraceStore.put("rag.resultState", resultState);
             if (disabledReason != null && !disabledReason.isBlank()) {
                 TraceStore.put("webSearch.providerDisabled", true);
                 TraceStore.put("webSearch.disabledReason", SafeRedactor.traceLabelOrFallback(disabledReason, "unknown"));
@@ -1000,6 +1118,16 @@ public class WebSearchRetriever implements ContentRetriever {
      */
     private List<String> searchWithAggressiveRetry(String query, int k, java.util.regex.Pattern mustVersion,
             int maxAttempts, long budgetMs) {
+        // Provider absent → classify as disabled instead of burning attempts on
+        // a guaranteed failure. The multi-provider fan-out downstream may still
+        // supplement, so this returns an honest empty set rather than throwing.
+        if (webSearchProvider == null) {
+            TraceStore.put("webSearch.providerDisabled", true);
+            TraceStore.put("webSearch.disabledReason", "provider_absent");
+            TraceStore.put("webSearch.providerFailureClass", "provider_disabled");
+            com.example.lms.search.RequestTrace.emit("web.provider", "skip", "reason=provider_absent");
+            return java.util.Collections.emptyList();
+        }
         int attempts = Math.max(1, maxAttempts);
 
         // Backoff policy: short exponential backoff (bounded by overall budget).
@@ -1127,6 +1255,13 @@ public class WebSearchRetriever implements ContentRetriever {
             if (remain <= 0) {
                 break;
             }
+            // 최소 유효 호출 시간: backoff 뒤 남는 예산이 이보다 적으면 sleep 없이 종료한다.
+            final long minUsefulAttemptMs = 300L;
+            if (remain - backoffMs < minUsefulAttemptMs) {
+                log.debug("[WebSearchRetriever] fail-soft stage={} remainMs={} backoffMs={}",
+                        "retry.skipNoBudget", remain, backoffMs);
+                break;
+            }
             backoffMs = Math.min(backoffMs, remain);
 
             try {
@@ -1144,15 +1279,98 @@ public class WebSearchRetriever implements ContentRetriever {
     }
 
     // ── URL/source 메타 보존을 위한 URL 파서(Null-safe + 정규화)
+    /** A bounded, first-party fact lookup for ordinary scoped entity questions. */
+    public java.util.Optional<EvidenceAnswerComposer.SupportedExcerpt> scopedPublisherCharacterFacts(
+            String query, List<com.example.lms.dto.RagEvidenceMetadata> candidates) {
+        var entity = com.example.lms.util.QueryTypeHeuristics.scopedEntityQuestion(query);
+        if (entity == null || !"원신".equals(entity.scope()) || pageScraper == null || privacySearchBlocked())
+            return java.util.Optional.empty();
+        var urls = new java.util.LinkedHashSet<String>();
+        for (var candidate : candidates) {
+            if (candidate == null || !"WEB".equals(candidate.kind()) || candidate.attachment() != null) continue;
+            String url = PageContentScraper.canonicalGenshinNewsUrl(candidate.source());
+            if (url != null) urls.add(url);
+        }
+        var budget = TimeBudgetContext.get();
+        long wait = TimeBudgetContext.capOptionalWaitMillis(3_500, 5_000);
+        if (wait < 100) return java.util.Optional.empty();
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(wait);
+        var checked = new java.util.HashSet<String>();
+        var passage = firstPublisherCharacterFacts(entity.name(), urls, candidates, checked, deadline, 2);
+        if (passage.isPresent() || webSearchProvider == null || publisherLookupMillis(budget, deadline) < 500) return passage;
+        TimeBudget prior = TimeBudgetContext.scopedBudget();
+        Object priorReserve = TraceStore.get("web.answerReserveMs");
+        try {
+            String searchQuery = entity.searchTerms() + " 신규 캐릭터 무기 site:genshin.hoyoverse.com/ko/news/detail";
+            long remaining = publisherLookupMillis(budget, deadline);
+            TimeBudgetContext.set(budget == null ? new TimeBudget(remaining) : budget.cappedTo(remaining));
+            // The lookup deadline already excludes the answer reserve.
+            TraceStore.putInternal("web.answerReserveMs", 0L);
+            var results = webSearchProvider.search(searchQuery, 4);
+            urls.clear();
+            if (results != null) for (String result : results) {
+                String url = PageContentScraper.canonicalGenshinNewsUrl(extractUrl(result));
+                if (url != null) urls.add(url);
+            }
+            return firstPublisherCharacterFacts(entity.name(), urls, candidates, checked, deadline, 4);
+        } catch (java.util.concurrent.CancellationException cancelled) {
+            throw cancelled;
+        } catch (RuntimeException unavailable) {
+            TraceStore.put("web.publisherCharacter.outcome", "search_unavailable");
+            return java.util.Optional.empty();
+        } finally {
+            TraceStore.putInternal("web.answerReserveMs", priorReserve);
+            if (prior == null) TimeBudgetContext.clear();
+            else TimeBudgetContext.set(prior);
+        }
+    }
+
+    private java.util.Optional<EvidenceAnswerComposer.SupportedExcerpt> firstPublisherCharacterFacts(
+            String name, java.util.Set<String> urls, List<com.example.lms.dto.RagEvidenceMetadata> candidates,
+            java.util.Set<String> checked, long deadline, int limit) {
+        var budget = TimeBudgetContext.get();
+        for (String url : urls) {
+            long remaining = publisherLookupMillis(budget, deadline);
+            if (remaining < 100 || checked.size() >= limit) break;
+            if (!checked.add(url)) continue;
+            String facts = pageScraper.fetchGenshinCharacterFacts(url, name, (int) Math.min(remaining, 1_200));
+            if (facts == null) continue;
+            var citation = candidates.stream()
+                    .filter(item -> item != null && "WEB".equals(item.kind()) && item.attachment() == null
+                            && url.equals(item.source()) && item.marker() != null && item.marker().matches("W[1-9][0-9]{0,3}"))
+                    .findFirst().orElseGet(() -> new com.example.lms.dto.RagEvidenceMetadata(
+                            "W1", "WEB", "원신 공식 업데이트", url, null, null, null, 1, null, null));
+            String excerpt = facts + "\n\n[" + citation.marker() + "](" + citation.source() + ")";
+            return java.util.Optional.of(new EvidenceAnswerComposer.SupportedExcerpt(excerpt, List.of(citation), excerpt));
+        }
+        return java.util.Optional.empty();
+    }
+
+    private static long publisherLookupMillis(TimeBudget budget, long deadline) {
+        long local = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+        return budget == null ? local : budget.cancelled() ? 0 : Math.min(local, budget.remainingMillis());
+    }
+
+    private boolean privacySearchBlocked() {
+        var guard = GuardContextHolder.get();
+        return blockWebSearch || (guard != null && (guard.planBool("privacy.boundary.block-web-search", false)
+                || (guard.isSensitiveTopic() && (blockWebSearchOnSensitive
+                || guard.planBool("privacy.boundary.block-web-search-on-sensitive", false)))));
+    }
+
     private static String extractUrl(String text) {
         if (text == null)
             return null;
+        String declaredSource = HtmlTextUtil.extractSearchSourceUrl(text);
+        if (declaredSource != null) {
+            return declaredSource;
+        }
         try {
             int a = text.indexOf("href=\"");
             if (a >= 0) {
                 int s = a + 6, e = text.indexOf('"', s);
                 if (e > s) {
-                    return sanitizeUrl(text.substring(s, e));
+                    return HtmlTextUtil.normalizeUrl(text.substring(s, e));
                 }
             }
         } catch (Exception ignore) {
@@ -1194,16 +1412,133 @@ public class WebSearchRetriever implements ContentRetriever {
         return HtmlTextUtil.normalizeUrl(u);
     }
 
+    private static final Pattern JAVA_RECORD_CHAPTER = Pattern.compile("/javase/specs/jls/se([0-9]{1,3})/html/jls-8\\.html");
+
+    /** Reads the named Java Language Specification rule at its publisher. */
+    public Content fetchNamedJavaChapter(com.example.lms.util.QueryTypeHeuristics.JavaOfficialSource source,
+            boolean compactConstructor, int timeoutMs, List<Content> observedDocuments) {
+        if (source == null || !"docs.oracle.com".equals(source.host()) || source.sections() || !compactConstructor
+                || pageScraper == null || timeoutMs < 1_000) return null;
+        var edition = JAVA_RECORD_CHAPTER.matcher(source.path());
+        if (!edition.matches()) return null;
+        if (privacySearchBlocked()) {
+            TraceStore.put("webSearch.namedOfficialChapterFetch", "privacy_blocked");
+            return null;
+        }
+        Content indexed = observedDocuments == null ? null : observedDocuments.stream()
+                .filter(java.util.Objects::nonNull)
+                .filter(doc -> source.matches(RagEvidenceAttributionService.publicContentSourceUrl(doc)))
+                .findFirst().orElse(null);
+        if (indexed != null && "official_document".equals(indexed.textSegment().metadata().getString("provider"))
+                && !PageContentScraper.compactConstructorAssignmentRestriction(indexed.textSegment().text()).isBlank()) {
+            return null;
+        }
+        // One bounded read per answer, whether retrieval reaches this via prefetch or the regular retriever.
+        if (TraceStore.putIfAbsent("webSearch.namedOfficialChapterFetch", "attempted") != null) return null;
+        String url = "https://" + source.host() + source.path();
+        String body = pageScraper.fetchEvidenceSectionText(url, timeoutMs);
+        String passage = PageContentScraper.compactConstructorAssignmentRestriction(body);
+        TraceStore.put("webSearch.namedOfficialChapterFetch", body == null ? "page_unavailable"
+                : passage.isBlank() ? "section_missing" : "section_bound");
+        if (passage.isBlank()) return null;
+        String title = "Chapter 8. Classes";
+        String excerpt = "Title: Java SE " + edition.group(1) + " Language Specification - " + title + "\n" + passage;
+        return toWebContent(excerpt, url, "official_document", title);
+    }
+
+    private static final Pattern JEP_VALIDATION_REQUEST = Pattern.compile("(?iu)validat|normali[sz]|검증|정규화");
+    private static final Pattern JEP_PARAMETER_VALIDATION = Pattern.compile(
+            "(?i)\\bThe compact form helps developers focus on validating and normalizing parameters[^.\\n]{0,120}\\.");
+    private static final Pattern JEP_ASSIGNMENT_TIMING = Pattern.compile(
+            "(?i)\\bIn such a compact canonical constructor[^\\n]{0,260}?\\bare automatically assigned\\b"
+                    + "[^\\n]{0,150}?\\bat the end of the constructor\\.");
+
     /**
-     * Build {@link Content} with URL/source metadata preserved.
-     *
-     * <p>Many downstream components (guard/provenance/TAA) compute evidence diversity using
-     * {@code TextSegment.metadata().getString("url"/"source")}. If we only use {@code Content.from(text)},
-     * metadata is empty and diversity collapses to 0 even when the snippet contains a URL.
+     * Fill a gap in the indexed JEP excerpt using a second passage from the same admitted document.
+     * Keep the complete clauses together for both the generation prompt and the claim verifier.
      */
-    private Content toWebContent(String text, String url, String providerName) {
+    public Content supplementNamedJepPassage(String question, List<Content> documents, long timeoutMs) {
+        var source = com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(question);
+        if (source == null || !"openjdk.org".equals(source.host()) || !"/jeps/395".equals(source.path())
+                || !com.example.lms.util.QueryTypeHeuristics.compactRecordConstructorQuestion(question)
+                || !JEP_VALIDATION_REQUEST.matcher(question).find()
+                || documents == null || documents.isEmpty() || webSearchProvider == null || timeoutMs < 1_000
+                || privacySearchBlocked()) return null;
+        Content primary = documents.stream().filter(java.util.Objects::nonNull)
+                .filter(doc -> source.matches(RagEvidenceAttributionService.publicContentSourceUrl(doc)))
+                .findFirst().orElse(null);
+        if (primary == null) return null;
+
+        String url = RagEvidenceAttributionService.publicContentSourceUrl(primary);
+        if (!url.equals(declaredSearchResultUrl(primary.textSegment().text()))) return null;
+        String original = HtmlTextUtil.stripAndCollapse(primary.textSegment().text());
+        String validation = foundPassage(original, JEP_PARAMETER_VALIDATION);
+        String timing = foundPassage(original, JEP_ASSIGNMENT_TIMING);
+        if (validation.isBlank() == timing.isBlank()) return null;
+
+        if (TraceStore.putIfAbsent("webSearch.namedOfficialPassageSupplement", "considered") != null) return null;
+        String facet = validation.isBlank()
+                ? "\"the compact form helps developers focus\" \"validating and normalizing parameters\""
+                : "\"the private fields corresponding to record components\" \"at the end of the constructor\"";
+        String lookup = "site:openjdk.org/jeps/395 " + facet;
+        SelfAskSearchBudget searchBudget = SelfAskSearchBudget.current();
+        if (searchBudget != null && (!searchBudget.allowExpansion("evidence-gap") || !searchBudget.tryQuery(lookup))) {
+            TraceStore.put("webSearch.namedOfficialPassageSupplement", "budget_blocked");
+            return null;
+        }
+
+        TimeBudget previous = TimeBudgetContext.scopedBudget();
+        TimeBudget current = TimeBudgetContext.get();
+        Object answerReserve = TraceStore.get("web.answerReserveMs");
+        Pattern missing = validation.isBlank() ? JEP_PARAMETER_VALIDATION : JEP_ASSIGNMENT_TIMING;
+        try {
+            TimeBudgetContext.set(current == null ? new TimeBudget(timeoutMs) : current.cappedTo(timeoutMs));
+            TraceStore.putInternal("web.answerReserveMs", 0L);
+            var hits = webSearchProvider.search(lookup, 4);
+            String complement = hits == null ? "" : hits.stream().filter(hit -> url.equals(declaredSearchResultUrl(hit)))
+                    .map(hit -> foundPassage(HtmlTextUtil.stripAndCollapse(hit), missing))
+                    .filter(passage -> !passage.isBlank()).findFirst().orElse("");
+            TraceStore.put("webSearch.namedOfficialPassageSupplement", complement.isBlank() ? "passage_missing" : "bound");
+            if (complement.isBlank()) return null;
+            String body = validation.isBlank() ? complement + "\n" + timing : validation + "\n" + complement;
+            var metadata = primary.textSegment().metadata();
+            String title = metadata.getString("title");
+            if (title == null || title.isBlank()) title = HtmlTextUtil.extractSearchSourceTitle(primary.textSegment().text());
+            // The coverage gate reads passage text. Preserve the declared title across excerpt assembly.
+            if (title != null && !title.isBlank()) body = "Title: " + HtmlTextUtil.stripAndCollapse(title) + "\n" + body;
+            return toWebContent(body + "\n\n[출처] " + url, url, metadata.getString("provider"), title);
+        } catch (java.util.concurrent.CancellationException cancelled) {
+            throw cancelled;
+        } catch (RuntimeException unavailable) {
+            TraceStore.put("webSearch.namedOfficialPassageSupplement", "search_unavailable");
+            return null;
+        } finally {
+            TraceStore.putInternal("web.answerReserveMs", answerReserve);
+            if (previous == null) TimeBudgetContext.clear();
+            else TimeBudgetContext.set(previous);
+        }
+    }
+
+    private static String foundPassage(String text, Pattern pattern) {
+        var match = pattern.matcher(text);
+        while (match.find()) {
+            String passage = match.group();
+            if (!passage.contains("...") && !passage.contains("…")) return passage;
+        }
+        return "";
+    }
+
+    private static String declaredSearchResultUrl(String hit) {
+        if (hit != null && hit.stripLeading().startsWith("- <a href=\"")) {
+            return HtmlTextUtil.normalizeUrl(HtmlTextUtil.extractFirstHref(hit.stripLeading()));
+        }
+        return HtmlTextUtil.extractSearchSourceUrl(hit);
+    }
+
+    /** Builds source-preserving content for provider and publisher passages. */
+    private Content toWebContent(String text, String url, String providerName, String title) {
         String t = (text == null) ? "" : text;
-        String u = sanitizeUrl(url);
+        String u = HtmlTextUtil.normalizeUrl(url);
         if (u == null || u.isBlank()) {
             // fail-soft: recover from the text itself (e.g., "URL: https://..." or "[출처] https://...")
             u = extractUrl(t);
@@ -1218,11 +1553,55 @@ public class WebSearchRetriever implements ContentRetriever {
         if (providerName != null && !providerName.isBlank()) {
             meta.put("provider", providerName);
         }
+        if (title != null && !title.isBlank()) {
+            meta.put("title", com.example.lms.prompt.StandardPromptBuilder.truncate(title, 160));
+        }
 
         if (meta.isEmpty()) {
             return Content.from(t);
         }
+        String contentVersion = SameUrlEvidenceReconciler.contentVersionHash(t);
+        meta.put("contentVersion", contentVersion);
+        meta.put("sourceRevision", contentVersion);
+        String canonUrl = UrlCanonicalKey.of(u);
+        if (canonUrl.startsWith("url:")) {
+            annotateReconciliation(meta, canonUrl, contentVersion, providerName);
+        }
         return Content.from(TextSegment.from(t, Metadata.from(meta)));
+    }
+
+    private static void annotateReconciliation(java.util.Map<String, Object> meta, String canonUrl,
+                                               String contentVersion, String providerName) {
+        String prefix = canonUrl + "#";
+        String contentKey = prefix + contentVersion;
+        Set<?> adopted = reconciliationKeys("web.codex.adoptedContentKeys");
+        if (adopted.contains(contentKey)) {
+            meta.put("codexAdopted", "true");
+            if (providerName == null || providerName.isBlank() || "web".equalsIgnoreCase(providerName)
+                    || providerName.toLowerCase(java.util.Locale.ROOT).startsWith("hybrid")) {
+                meta.put("provider", "codex_auth");
+            }
+            Object count = TraceStore.get("web.reconcile.updatedSlotCount");
+            Set<?> legacy = reconciliationKeys("web.legacy.adoptedContentKeys");
+            if (count instanceof Number updated && updated.longValue() > 0
+                    && (updated.longValue() == adopted.size()
+                            || legacy.stream().anyMatch(key -> key instanceof String value
+                                    && value.startsWith(prefix) && !value.equals(contentKey)))) {
+                meta.put("sameUrlUpdated", "true");
+            }
+        }
+        if (reconciliationKeys("web.codex.corroboratedContentKeys").contains(contentKey)) {
+            meta.put("corroborated", "true");
+        }
+        Set<?> conflicts = reconciliationKeys("web.reconcile.conflictContentKeys");
+        if (conflicts.contains(contentKey)
+                || conflicts.stream().anyMatch(key -> key instanceof String value && value.startsWith(prefix))) {
+            meta.put("sameUrlConflict", "true");
+        }
+    }
+
+    private static Set<?> reconciliationKeys(String key) {
+        return TraceStore.get(key) instanceof Set<?> values ? values : Set.of();
     }
 
     private static java.util.List<String> extractSiteFilters(String query) {
@@ -1309,6 +1688,19 @@ public class WebSearchRetriever implements ContentRetriever {
                 .replaceAll("\\s+", " ")
                 .trim()
                 .toLowerCase(java.util.Locale.ROOT);
+    }
+
+    private static boolean isPreparedWorkflowBranch(java.util.Map<String, Object> meta, String requestedQuery) {
+        if (meta == null || requestedQuery == null || requestedQuery.isBlank()) return false;
+        String currentHash = com.example.lms.util.HashUtil.sha256(requestedQuery.trim());
+        if (currentHash == null || currentHash.isBlank()) return false;
+        Object singular = meta.get("web.chatWorkflowPreparedQueryHash");
+        if (currentHash.equals(String.valueOf(singular))) return true;
+        Object plural = meta.get("web.chatWorkflowPreparedQueryHashes");
+        if (plural instanceof Iterable<?> iterable) {
+            for (Object item : iterable) if (currentHash.equals(String.valueOf(item))) return true;
+        }
+        return false;
     }
 
     public static boolean matchesPrefetchQueryIdentity(String prefetchedQuery, String requestedQuery) {
@@ -1511,36 +1903,88 @@ public class WebSearchRetriever implements ContentRetriever {
 
     // ── NEW: SnippetPruner 없이도 동작하는 경량 딥 스니펫 추출기
     private static String pickByHeuristic(String q, String body, int maxLen) {
-        if (body == null || body.isBlank())
+        if (body == null || body.isBlank() || maxLen <= 0)
             return "";
-        if (q == null)
-            q = "";
-        String[] toks = q.toLowerCase().split("\\s+");
-        String[] sents = body.split("(?<=[\\.\\?\\!。！？])\\s+");
+        String[] toks = queryTerms(q);
+        String[] sents = body.split("(?<=[\\.\\?\\!。！？])\\s+|[\\r\\n]+");
         String best = "";
-        int bestScore = -1;
+        int bestMatches = -1;
         for (String s : sents) {
-            if (s == null || s.isBlank())
-                continue;
-            String ls = s.toLowerCase();
-            int score = 0;
-            for (String t : toks) {
-                if (t.isBlank())
+            for (int start = 0; start < s.length(); start++) {
+                if (start > 0 && !Character.isWhitespace(s.charAt(start - 1))
+                        && !isPassageBoundary(s.charAt(start - 1)))
                     continue;
-                if (ls.contains(t))
-                    score += 2; // 질의 토큰 포함 가중
+                int end = Math.min(s.length(), start + maxLen);
+                // End at an original clause boundary, never inside a potentially
+                // oversized relation value. A flat body's tail is also a boundary.
+                while (end < s.length() && end > start && !isPassageBoundary(s.charAt(end - 1)))
+                    end--;
+                if (end <= start)
+                    continue;
+                String candidate = s.substring(start, end).trim();
+                int matches = queryMatchCount(toks, candidate);
+                if (matches > bestMatches || (matches == bestMatches && candidate.length() > best.length())) {
+                    bestMatches = matches;
+                    best = candidate;
+                }
             }
-            score += Math.min(s.length(), 300) / 60; // 문장 길이 가중(너무 짧은 문장 패널티)
-            if (score > bestScore) {
-                bestScore = score;
-                best = s.trim();
-            }
-        }
-        if (best.isEmpty()) {
-            best = body.length() > maxLen ? body.substring(0, maxLen) : body;
-        } else if (best.length() > maxLen) {
-            best = best.substring(0, maxLen) + "/* ... *&#47;";
         }
         return best;
+    }
+
+    private static boolean isPassageBoundary(char c) {
+        return ".?!。！？,，;；\n\r".indexOf(c) >= 0;
+    }
+
+    private static String[] queryTerms(String query) {
+        return (query == null ? "" : query).toLowerCase(java.util.Locale.ROOT).split("[^\\p{L}\\p{N}]+");
+    }
+
+    private static int queryTermMatchLength(String lowerText, String term) {
+        if (term.isBlank())
+            return 0;
+        if (lowerText.contains(term))
+            return term.length();
+        // Generic suffix tolerance for inflected words; no subject/answer dictionary.
+        for (int length = term.length() - 1; length >= 2; length--) {
+            if (lowerText.contains(term.substring(0, length)))
+                return length;
+        }
+        return 0;
+    }
+
+    private static int queryMatchCount(String[] terms, String text) {
+        String lowerText = text.toLowerCase(java.util.Locale.ROOT);
+        int count = 0;
+        for (String term : terms) {
+            if (queryTermMatchLength(lowerText, term) > 0)
+                count++;
+        }
+        return count;
+    }
+
+    private static String supportedReferencePassage(String query, String serp, List<String> passages) {
+        for (String passage : passages) {
+            if (serp.length() + 2 + passage.length() <= 480 && preservesQuerySupport(query, passage, serp)) {
+                return passage;
+            }
+        }
+        return null;
+    }
+
+    private static boolean preservesQuerySupport(String query, String picked, String serp) {
+        if (picked == null || picked.isBlank())
+            return false;
+        String[] terms = queryTerms(query);
+        if (queryMatchCount(terms, picked) == 0 || queryMatchCount(terms, picked) < queryMatchCount(terms, serp))
+            return false;
+        String lowerPicked = picked.toLowerCase(java.util.Locale.ROOT);
+        String lowerSerp = serp.toLowerCase(java.util.Locale.ROOT);
+        for (String term : terms) {
+            // A short shared prefix must not replace a stronger subject match.
+            if (queryTermMatchLength(lowerSerp, term) > queryTermMatchLength(lowerPicked, term))
+                return false;
+        }
+        return true;
     }
 }

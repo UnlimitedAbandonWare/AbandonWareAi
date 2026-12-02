@@ -52,6 +52,8 @@ public class LlmRouterBandit {
     public interface RouteEligibilityFilter {
         boolean eligible(String key, ModelConfig cfg);
 
+        default int tier(String key, ModelConfig cfg) { return 0; }
+
         static RouteEligibilityFilter always() {
             return (key, cfg) -> true;
         }
@@ -61,8 +63,11 @@ public class LlmRouterBandit {
         final AtomicLong pulls = new AtomicLong(0L);
         final AtomicLong successes = new AtomicLong(0L);
         final AtomicLong lastFailAt = new AtomicLong(0L);
+        final AtomicLong serverCooldownUntil = new AtomicLong(0L);
+        final AtomicLong authDemotedUntil = new AtomicLong(0L);
 
         boolean inCooldown(long nowMs, long cooldownMs) {
+            if (serverCooldownUntil.get() > nowMs) return true;
             if (cooldownMs <= 0L) {
                 return false;
             }
@@ -124,6 +129,10 @@ public class LlmRouterBandit {
                 traceSkip("direct_model_missing");
                 return null;
             }
+            if (isServerCoolingDown(directKey)) {
+                traceSkip("retry_after_cooldown");
+                return null;
+            }
             return selected(directKey, cfg, "direct", 0.0d, "");
         }
 
@@ -146,18 +155,39 @@ public class LlmRouterBandit {
 
     /** Records success/failure with failure-class aware cooldown handling. */
     public void recordOutcome(String key, boolean success, long latencyMs, LlmFailureClass failureClass) {
+        recordOutcome(key, success, latencyMs, failureClass, 0L);
+    }
+
+    /** Server Retry-After is a hard not-before deadline, independent of soft health recovery. */
+    public void recordOutcome(String key, boolean success, long latencyMs, LlmFailureClass failureClass, long retryAfterMs) {
         if (key == null || key.isBlank()) {
             return;
         }
+        LlmFailureClass safeFailureClass = failureClass == null ? LlmFailureClass.UNKNOWN : failureClass;
+        if (!success && safeFailureClass == LlmFailureClass.CANCELLED_NEUTRAL) {
+            if (log.isDebugEnabled()) {
+                log.debug("[llmrouter] cancelled-neutral key={} latencyMs={}", key, latencyMs);
+            }
+            return;
+        }
         Arm arm = arms.computeIfAbsent(key, k -> new Arm());
+        if (!success && safeFailureClass == LlmFailureClass.RATE_LIMIT_COOLDOWN && retryAfterMs > 0L) {
+            long now = System.currentTimeMillis();
+            long until = retryAfterMs > Long.MAX_VALUE - now ? Long.MAX_VALUE : now + retryAfterMs;
+            arm.serverCooldownUntil.accumulateAndGet(until, Math::max);
+        }
         arm.pulls.incrementAndGet();
         if (success) {
             arm.successes.incrementAndGet();
-        } else if (failureClass != LlmFailureClass.CANCELLED_NEUTRAL
-                && failureClass != LlmFailureClass.RESPONSE_MODEL_UNVERIFIED) {
-            arm.lastFailAt.set(System.currentTimeMillis());
+        } else {
+            if (safeFailureClass != LlmFailureClass.CANCELLED_NEUTRAL
+                    && safeFailureClass != LlmFailureClass.RESPONSE_MODEL_UNVERIFIED) {
+                arm.lastFailAt.set(System.currentTimeMillis());
+            }
+            if (safeFailureClass == LlmFailureClass.AUTH_MISSING) {
+                recordAuthDemote(key, arm);
+            }
         }
-        LlmFailureClass safeFailureClass = failureClass == null ? LlmFailureClass.UNKNOWN : failureClass;
         MlaBreadcrumb.appendLlmReward(
                 key,
                 success,
@@ -170,6 +200,51 @@ public class LlmRouterBandit {
             log.debug("[llmrouter] outcome key={} success={} failureClass={} latencyMs={} pulls={} wins={} lastFailAt={}"
                     , key, success, safeFailureClass, latencyMs, arm.pulls.get(), arm.successes.get(), arm.lastFailAt.get());
         }
+    }
+
+    /** A 401/403 answer parks the route for {@code llmrouter.auth-demote-ms} (default 600s; 0 = off). */
+    private void recordAuthDemote(String key, Arm arm) {
+        long demoteMs = props == null ? 0L : Math.max(0L, props.getAuthDemoteMs());
+        if (demoteMs <= 0L) {
+            return;
+        }
+        long until = System.currentTimeMillis() + demoteMs;
+        arm.authDemotedUntil.accumulateAndGet(until, Math::max);
+        String provider = null;
+        if (props.getModels() != null) {
+            ModelConfig cfg = props.getModels().get(key);
+            provider = cfg == null ? null : cfg.getProvider();
+        }
+        log.info("[AWX][api-spend] purpose=chat provider={} route={} httpStatus={} errorClass={} action=auth_demote windowMs={}",
+                SafeRedactor.traceLabelOrFallback(provider, "unknown"),
+                SafeRedactor.traceLabelOrFallback(key, "unknown"),
+                "401/403",
+                LlmFailureClass.AUTH_MISSING.name().toLowerCase(Locale.ROOT),
+                demoteMs);
+    }
+
+    /** Hard server deadline; success and all-cooled recovery never shorten it. */
+    public boolean isServerCoolingDown(String key) {
+        if (key == null || key.isBlank()) return false;
+        Arm arm = arms.get(key);
+        return arm != null && arm.serverCooldownUntil.get() > System.currentTimeMillis();
+    }
+
+    public long[] armSnapshot(String key) {
+        if (key == null || key.isBlank()) {
+            return new long[]{0L, 0L, 0L};
+        }
+        Arm arm = arms.get(key);
+        if (arm == null) {
+            return new long[]{0L, 0L, 0L};
+        }
+        return new long[]{arm.pulls.get(), arm.successes.get(), arm.lastFailAt.get()};
+    }
+
+    /** True while the route stays inside its 401/403 demote window. */
+    public boolean isAuthDemoted(String key) {
+        Arm arm = arms.get(key);
+        return arm != null && arm.authDemotedUntil.get() > System.currentTimeMillis();
     }
 
     private Selected pickAuto(
@@ -204,11 +279,15 @@ public class LlmRouterBandit {
                 if (arm.inCooldown(now, cooldownMs)) {
                     continue;
                 }
+                if (arm.authDemotedUntil.get() > now) {
+                    continue;
+                }
                 candidates.add(new Candidate(key, cfg, arm));
             }
             candidates.sort(CANDIDATE_ORDER);
 
             // 2) If all are in cooldown, ignore cooldown and use weight>0.
+            //    Server deadlines and auth-demoted arms stay excluded.
             if (candidates.isEmpty()) {
                 for (Map.Entry<String, ModelConfig> e : models.entrySet()) {
                     if (e == null) {
@@ -227,6 +306,9 @@ public class LlmRouterBandit {
                     }
 
                     Arm arm = arms.computeIfAbsent(key, k -> new Arm());
+                    if (arm.serverCooldownUntil.get() > now || arm.authDemotedUntil.get() > now) {
+                        continue;
+                    }
                     candidates.add(new Candidate(key, cfg, arm));
                 }
                 candidates.sort(CANDIDATE_ORDER);
@@ -236,6 +318,13 @@ public class LlmRouterBandit {
                 traceSkip("no_eligible_models");
                 return null;
             }
+
+            // Cost is an admission boundary, not a score: preserve health/cooldown
+            // filtering, then run the existing bandit only within the cheapest tier.
+            int lowestTier = candidates.stream()
+                    .mapToInt(c -> eligibilityFilter.tier(c.key, c.cfg)).min().orElse(Integer.MAX_VALUE);
+            candidates.removeIf(c -> eligibilityFilter.tier(c.key, c.cfg) != lowestTier);
+            TraceStore.put("llm.router.eligibleTier", lowestTier);
 
             // 3) Exploration: the first canonical never-tried arm.
             List<Candidate> untried = candidates.stream()

@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+import json
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_work_guard as g  # noqa: E402
@@ -39,6 +40,25 @@ class PathVerdict(unittest.TestCase):
         v = g.verdict_for_cmd(self.root, "rg -n Foo main/java/Missing.java")
         self.assertEqual("allow", v["decision"])
         self.assertEqual("search", v["intent"])
+
+    def test_rg_type_flag_and_pager_not_misclassified_as_read(self):
+        for cmd in (
+            "rg --type py Foo main/java/Missing.java",
+            "powershell -NoProfile -Command \"rg --type java Bar main/java/Missing.java\"",
+            "rg -n Foo main/java/Missing.java | more",
+        ):
+            v = g.verdict_for_cmd(self.root, cmd)
+            self.assertEqual("allow", v["decision"], (cmd, v))
+            self.assertEqual("search", v["intent"], (cmd, v))
+        v_py = g.verdict_for_cmd(self.root, "python -B -c \"print(type('x'))\" main/java/Missing.java")
+        self.assertEqual("allow", v_py["decision"], v_py)
+        self.assertEqual("other", v_py["intent"], v_py)
+
+    def test_real_type_command_still_blocked_when_missing(self):
+        v = g.verdict_for_cmd(self.root, "type main/java/Missing.java")
+        self.assertEqual("block", v["decision"], v)
+        self.assertEqual("read", v["intent"], v)
+        self.assertEqual("path-does-not-exist", v["reason"], v)
 
     def test_outside_read_allowed(self):
         sibling = self.root.parent / "quarantine.jsonl"
@@ -123,6 +143,14 @@ class Adapters(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_grok_post_reports_through_ledger_without_an_allow_decision(self):
+        for hook_event in ("PostToolUse", "PostToolUseFailure"):
+            with self.subTest(hook_event=hook_event):
+                payload, code = g.hook(self.root, {"hookEventName": hook_event,
+                                                    "toolName": "run_terminal_command",
+                                                    "toolInput": {"command": "python -V"}})
+                self.assertEqual((payload, code), (None, 0))
+
     def test_grok_pre_emits_deny(self):
         event = {"hookEventName": "PreToolUse", "toolName": "run_terminal_command",
                  "toolInput": {"command": "Get-Content main/java/NoSuch.java"},
@@ -150,6 +178,17 @@ class Adapters(unittest.TestCase):
         self.assertEqual(2, code)
         self.assertEqual("block", payload["decision"])
 
+    def test_codex_pre_allow_emits_no_stdout(self):
+        # Codex marks unsupported PreToolUse fields (e.g. decision:"allow") as
+        # hook failures; success is exit 0 with empty stdout.
+        event = {"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                 "tool_input": {"command": "Get-Content main/java/Foo.java"},
+                 "tool_use_id": "tu0", "session_id": "s0"}
+        (self.root / "main" / "java" / "Foo.java").write_text("x\n")
+        payload, code = g.hook(self.root, event, self.ledger)
+        self.assertEqual(0, code)
+        self.assertIsNone(payload)
+
     def test_codex_post_uses_tool_response(self):
         (self.root / "main" / "java" / "Foo.java").write_text("x\n")
         event = {"hook_event_name": "PostToolUse", "tool_name": "Bash",
@@ -158,7 +197,7 @@ class Adapters(unittest.TestCase):
                  "tool_use_id": "tu2"}
         payload, code = g.hook(self.root, event, self.ledger)
         self.assertEqual(0, code)
-        self.assertEqual("fail", payload["result"])
+        self.assertIsNone(payload)
 
     def test_devin_post_uses_success_false(self):
         event = {"hook_event_name": "PostToolUse", "tool_name": "exec",
@@ -168,6 +207,148 @@ class Adapters(unittest.TestCase):
         payload, code = g.hook(self.root, event, self.ledger)
         self.assertEqual(0, code)
         self.assertEqual("fail", payload["result"])
+
+    def test_guard_error_fails_open_not_exit_1(self):
+        # A broken guard path (e.g. ledger object without read access) is
+        # environmental: exit 0 + per-agent allow, never an exit-1 storm.
+        event = {"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                 "tool_input": {"command": "Get-Content main/java/Foo.java"},
+                 "tool_use_id": "tu9"}
+        ledger_dir = str(self.root / "no-such-dir" / "ledger.json")
+        payload, code = g.hook(self.root, event, ledger_dir)
+        self.assertIn(code, (0, 2))
+        if code == 0:
+            self.assertIsNone(payload)  # codex allow = empty stdout
+
+
+class CodexPostRecovery(unittest.TestCase):
+    def hook(self, command, response, **overrides):
+        event = {"hook_event_name": "PostToolUse", "tool_name": "Bash",
+                 "tool_input": {"command": command}, "tool_use_id": "recovery-call",
+                 "tool_response": response, **overrides}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            return g.hook(root, event, str(root / "ledger.json"))
+
+    @staticmethod
+    def receipt(code, output):
+        return {"exit_code": code, "output": output}
+
+    def test_known_failures_add_one_static_next_action(self):
+        cases = (
+            ("rg --bad PRIVATE_CANARY scripts",
+             {"exit_code": 2, "stderr": "rg: unrecognized flag --bad-PRIVATE_CANARY"},
+             "documented options"),
+            ("rg --files scripts", self.receipt(127, "bash: line 1: rg: command not found"),
+             "Get-ChildItem"),
+            ("rg PRIVATE_CANARY scripts",
+             {"exitCode": "1", "error": "rg : The term 'rg' is not recognized as a cmdlet"},
+             "Select-String"),
+            ("cat scripts/PRIVATE_CANARY.md", {"success": False, "stderr": "bash: cat: command not found"},
+             "Get-Content -LiteralPath"),
+            ("Get-Content scripts/PRIVATE_CANARY.md",
+             {"exit_code": 1, "output": "Get-Content: Cannot find path 'PRIVATE_CANARY'"},
+             "Test-Path -LiteralPath"),
+            ("Get-Content 'scripts/PRIVATE_CANARY.md",
+             self.receipt(1, "\x1b[31;1mParserError: The string is missing the terminator: '.\x1b[0m"),
+             "one PowerShell command"),
+            ("Get-Content -Bad scripts/PRIVATE_CANARY.md",
+             self.receipt(1, "Get-Content: A parameter cannot be found that matches parameter name 'Bad'."),
+             "documented options"),
+            ("python --bad-PRIVATE_CANARY",
+             self.receipt(2, "unknown option --bad-PRIVATE_CANARY\n"
+                             "usage: python [option] ... [-c cmd | -m mod | file | -]"),
+             "python -h"),
+        )
+        for command, response, expected in cases:
+            with self.subTest(expected=expected):
+                payload, code = self.hook(command, response)
+                self.assertEqual(0, code)
+                self.assertEqual({"hookSpecificOutput"}, payload.keys())
+                context = payload["hookSpecificOutput"]
+                self.assertEqual({"hookEventName", "additionalContext"}, context.keys())
+                self.assertEqual("PostToolUse", context["hookEventName"])
+                self.assertIn(expected, context["additionalContext"])
+                self.assertLessEqual(len(context["additionalContext"]), 160)
+                self.assertNotIn("PRIVATE_CANARY", json.dumps(payload))
+
+    def test_ambiguous_and_success_receipts_offer_no_advice(self):
+        command = "rg --bad sample scripts"
+        error = "rg: unrecognized flag --bad"
+        cases = (
+            None, {}, {"output": error}, {"exit_code": 2},
+            {"exit_code": 1, "output": ""}, self.receipt(1, ""),
+            {"exit_code": 2, "session_id": 123, "output": error},
+            {"exit_code": 2, "status": "pending", "output": error},
+            {"success": True, "exit_code": 2, "output": error},
+            {"exit_code": 0, "success": False, "output": error},
+            {"exit_code": 2, "exitCode": 0, "output": error},
+            {"exit_code": True, "output": error},
+            {"exit_code": 2, "output": "The command ended before completion"},
+            {"success": False, "stderr": error, "output": "Process still running with session ID 47"},
+            {"exit_code": 2, "output": f"A source line says '{error}'"},
+            {"exit_code": 0, "output": f"'{error}'"},
+            ("Wall time: 0.02 seconds\nProcess running with session ID 47\n"
+             f"Output:\n{error}"),
+            ("Chunk ID: test\nWall time: 0.02 seconds\nProcess exited with code 2\n"
+             f"Original token count: 10\nOutput:\n{error}"),
+        )
+        for index, response in enumerate(cases):
+            with self.subTest(case=index):
+                self.assertEqual((None, 0), self.hook(command, response))
+
+    def test_unified_exec_text_offers_only_conditional_advice(self):
+        cmd = "rg --files scripts"
+        output = "bash: line 1: rg: command not found"
+        payload, code = self.hook(cmd, output)
+        self.assertEqual(0, code)
+        self.assertEqual({"hookSpecificOutput"}, payload.keys())
+        text = payload["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("Only if the original tool receipt confirms failure", text)
+        self.assertIn("Get-ChildItem", text)
+        self.assertIn("same approved local paths", text)
+        apparent_receipt = "Wall time: 0.01 seconds\nProcess exited with code 127\nOutput:\n" + output
+        for raw in (apparent_receipt, "found line: " + output,
+                    output + "\nHTTP 429", "", "Permission denied"):
+            self.assertEqual((None, 0), self.hook(cmd, raw))
+
+    def test_protected_commands_and_failures_offer_no_advice(self):
+        known = "rg: unrecognized flag --bad"
+        for command in ("rg --bad sample .env.shared", "rg --bad sample auth.json",
+                        "rg --bad sample .secrets/key.txt", "rg --bad $API_KEY scripts",
+                        "rg --bad OPENAI_API_KEY scripts",
+                        "rg --bad sample scripts; python scripts/test_example.py",
+                        "rg --bad sample scripts > output.txt", "rg --pre=python sample scripts",
+                        "rg --hidden sample scripts", "rg --bad sample https://example.org",
+                        r"rg --bad sample \\server\share", "echo rg --bad sample scripts"):
+            with self.subTest(command=command):
+                self.assertEqual((None, 0), self.hook(command, self.receipt(2, known)))
+        for diagnostic in ("missing credentials", "HTTP 401 Unauthorized", "HTTP 403", "HTTP 429",
+                           "source lease conflict", "Permission denied", "Access to the path is denied",
+                           "blocked by policy", "UnauthorizedAccessException", "Perm\x1b[31mission denied",
+                           "AssertionError: expected 3", "FAILED tests/test_guard.py",
+                           "Traceback (most recent call last):", "[output truncated]"):
+            with self.subTest(diagnostic=diagnostic):
+                self.assertEqual((None, 0), self.hook("rg --bad sample scripts",
+                                                      {"exit_code": 2, "stderr": known,
+                                                       "output": diagnostic}))
+        self.assertEqual((None, 0), self.hook("python -m unittest tests.test_guard",
+                                             self.receipt(1, "AssertionError: expected 3\nParserError: fixture")))
+        self.assertEqual((None, 0), self.hook("rg sample scripts",
+                                             self.receipt(2, "rg: regex parse error: unclosed group")))
+
+    def test_advice_is_only_for_codex_bash_post_tool_use(self):
+        cmd = "rg --bad sample scripts"
+        res = {"exit_code": 2, "stderr": "rg: unrecognized flag --bad"}
+        self.assertEqual((None, 0), self.hook(cmd, res, hook_event_name="PreToolUse"))
+        self.assertEqual((None, 0), self.hook(cmd, res, hook_event_name="PostToolUseFailure"))
+        hosts = ({"tool_name": "exec"},
+                 {"tool_name": "run_terminal_command", "toolName": "run_terminal_command"})
+        for fields in hosts:
+            with self.subTest(host=fields["tool_name"]):
+                payload, code = self.hook(cmd, res, **fields)
+                self.assertEqual(0, code)
+                self.assertNotIn("hookSpecificOutput", payload or {})
 
 
 class AdviseDoesNotPoison(unittest.TestCase):
@@ -213,12 +394,13 @@ class SameFlowRetryRecovery(unittest.TestCase):
         }
         p1, c1 = g.hook(self.root, post, self.ledger)
         self.assertEqual(0, c1)
-        self.assertEqual("fail", p1["result"])
-        self.assertEqual(1, p1["recorded"][0]["fails"])
+        self.assertIsNone(p1)
+        before = g.load_ledger(Path(self.ledger))
+        self.assertEqual([1], [row["fails"] for row in before["entries"].values()])
         # same toolUseId must not increment
         p1b, _ = g.hook(self.root, post, self.ledger)
-        self.assertEqual(1, p1b["recorded"][0]["fails"])
-        self.assertFalse(p1b["recorded"][0]["recorded"])
+        self.assertIsNone(p1b)
+        self.assertEqual(before, g.load_ledger(Path(self.ledger)))
         create = {"hookEventName": "pre_tool_use", "toolName": "run_terminal_command",
                   "toolInput": {"command": "New-Item -ItemType File main/java/Flow.java"}}
         pc, cc = g.hook(self.root, create, self.ledger)
@@ -235,6 +417,73 @@ class SameFlowRetryRecovery(unittest.TestCase):
         pr, cr = g.hook(self.root, pre, self.ledger)
         self.assertEqual(0, cr)
         self.assertEqual("allow", pr["decision"])
+
+
+class TraceEvidence(unittest.TestCase):
+    def test_selected_shell_calls_are_labeled_without_argv_or_policy_changes(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for tool, command, expected in (
+                ("Bash", "python -c PRIVATE_CANARY", "python"),
+                ("exec", r'& "C:\Program Files\node.exe" PRIVATE_CANARY', "node"),
+                ("Bash", "pwsh -File PRIVATE_CANARY", "powershell"),
+                ("Bash", "echo python PRIVATE_CANARY", None),
+                ("Bash", '"python"', None),
+            ):
+                for event in ("PreToolUse", "PostToolUse"):
+                    self.assertEqual(0, g.hook(root, {"hook_event_name": event,
+                        "tool_name": tool, "tool_use_id": "fixture",
+                        "tool_input": {"command": command}})[1])
+                    last = g.trace_path(root).read_text(encoding="utf-8").splitlines()[-1]
+                    row = json.loads(last)
+                    self.assertEqual(expected, row.get("declaredCommandFamily"))
+                    self.assertEqual(("devin" if tool == "exec" else "codex") if expected else None,
+                                     row.get("agent"))
+                    self.assertNotIn("PRIVATE_CANARY", last)
+                    self.assertNotIn("command", row)
+
+    def test_trace_reason_and_hash_allowlist_without_command_or_secret(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            g.write_trace(root, {"phase": "exit", "event": "PreToolUse", "toolUseId": "c1",
+                                "decision": "block", "exit": 2, "reasonCode": "path-does-not-exist",
+                                "commandHash": "a" * 64, "command": "private command",
+                                "error": "private credential"})
+            row = json.loads(g.trace_path(root).read_text())
+            self.assertEqual("path-does-not-exist", row["reasonCode"])
+            self.assertEqual("a" * 64, row["commandHash"])
+            self.assertEqual("python", row["stage"])
+            self.assertNotIn("command", row)
+            self.assertNotIn("error", row)
+
+    def test_trace_rotation_preserves_previous_bytes_and_reports_failure(self):
+        from unittest.mock import patch
+        from contextlib import redirect_stderr
+        import io
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); p=g.trace_path(root); p.parent.mkdir(parents=True)
+            old=b'x'*262145; p.write_bytes(old)
+            self.assertTrue(g.write_trace(root,{'phase':'exit','event':'PreToolUse'}))
+            archived=list(p.parent.glob('hook-trace.rotated-*.jsonl'))
+            self.assertEqual(1,len(archived)); self.assertEqual(old,archived[0].read_bytes())
+            error=io.StringIO()
+            with patch.object(Path,'open',side_effect=OSError('private failure detail')),redirect_stderr(error):
+                self.assertFalse(g.write_trace(root,{}))
+            self.assertEqual('guard-trace-write-failed\n',error.getvalue())
+
+    def test_trace_pairs_and_stage_dedup_do_not_invent_classification(self):
+        enter = {"stage": "python", "phase": "enter", "toolUseId": "c1", "event": "PreToolUse"}
+        exit_row = {**enter, "phase": "exit", "exit": 2, "elapsedMs": 5, "reasonCode": "path-does-not-exist"}
+        ps = {**exit_row, "stage": "ps1", "elapsedMs": 20}
+        result = g.summarize_trace([enter, exit_row, exit_row, ps,
+                                   {"stage": "python", "phase": "exit", "elapsedMs": 9}])
+        self.assertEqual(1, result["blockedCalls"])
+        self.assertEqual(1, result["unknown"])
+        self.assertEqual(0, result["false_positive"])
+        self.assertEqual(1, result["stages"]["python"]["N"])
+        self.assertEqual(5, result["stages"]["python"]["p95Ms"])
+        self.assertEqual(1, result["unpairedUnidentifiedRows"])
+        self.assertEqual(1, result["stages"]["ps1"]["missingPair"])
 
 
 class Status(unittest.TestCase):

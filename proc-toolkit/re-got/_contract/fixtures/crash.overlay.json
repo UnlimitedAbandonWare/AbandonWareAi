@@ -1,0 +1,40 @@
+{
+  "attempt": 0,
+  "expected_verdict": "PROMOTE",
+  "expected_exit": 3,
+  "agent_sessions": [
+    {
+      "id": "devin-a",
+      "pid": 5100,
+      "started": "2026-11-09T14:00:00+09:00",
+      "report": null,
+      "alive": false,
+      "exit_code": -1073741819
+    }
+  ],
+  "logs": [
+    "2026-11-09 14:55:01 ERROR java.lang.OutOfMemoryError: Java heap space",
+    "2026-11-09 14:55:02 process 5100 exited with code -1073741819",
+    "2026-11-09 14:55:05 supervisor restarting child 5101",
+    "2026-11-09 14:55:09 supervisor restarting child 5102",
+    "2026-11-09 14:55:13 supervisor restarting child 5103"
+  ],
+  "restarts": [
+    {
+      "parent_pid": 5000,
+      "parent_name": "supervisor.exe",
+      "child_name": "worker.exe",
+      "child_pids": [
+        5101,
+        5102,
+        5103,
+        5104
+      ],
+      "window_s": 60
+    }
+  ],
+  "load": {
+    "cpu_pct": 35,
+    "ram_free_gb": 30
+  }
+}

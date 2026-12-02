@@ -13,6 +13,17 @@ function Get-AgentSpendFingerprint {
     return ($Purpose,$Provider,$Model,$Caller,$ProbeId) -join '|'
 }
 
+function Test-AgentPaidKillSwitch {
+    # Kill switch (SSOT configs/agent-api-spend-guard.yaml: paid_default_on: true).
+    # Paid agent calls are ON by default; only an explicit false value blocks.
+    return ($env:AWX_AGENT_ALLOW_PAID_MODELS -match '^(0|false|no|off)$')
+}
+
+function Test-AgentProviderIsLocal {
+    param([string]$Provider)
+    return ([string]$Provider -match '^(ollama|local|lmstudio|llamacpp|llamafile)$')
+}
+
 function Write-AgentSpendLog {
     param(
         [string]$Purpose,[string]$Provider,[string]$Model,[string]$Tier,[string]$Why,
@@ -20,8 +31,20 @@ function Write-AgentSpendLog {
         [string]$PromptTokens='n/a',[string]$CompletionTokens='n/a',[string]$EstCostClass='n/a'
     )
     $session = if ($env:AWX_AGENT_SESSION) { $env:AWX_AGENT_SESSION } elseif ($env:AWX_AGENT_HOST) { "agent-host:$($env:AWX_AGENT_HOST)" } else { 'default' }
-    Write-Host ("[AWX][api-spend] session={0} agentMode={1} purpose={2} provider={3} model={4} tier={5} why={6} caller={7} cache={8} httpStatus={9} errorClass={10} promptTokens={11} completionTokens={12} estCostClass={13}" -f `
-        $session,(Test-AgentSpendMode),$Purpose,$Provider,$Model,$Tier,$Why,$Caller,$Cache,$HttpStatus,$ErrorClass,$PromptTokens,$CompletionTokens,$EstCostClass)
+    $line = "[AWX][api-spend] session={0} agentMode={1} purpose={2} provider={3} model={4} tier={5} why={6} caller={7} cache={8} httpStatus={9} errorClass={10} promptTokens={11} completionTokens={12} estCostClass={13}" -f `
+        $session,(Test-AgentSpendMode),$Purpose,$Provider,$Model,$Tier,$Why,$Caller,$Cache,$HttpStatus,$ErrorClass,$PromptTokens,$CompletionTokens,$EstCostClass
+    # This script is dot-sourced. Limit the encoding change to the log write.
+    $oldEncoding = $null
+    try {
+        $oldEncoding = [Console]::OutputEncoding
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    } catch { }
+    try { Write-Host $line }
+    finally {
+        if ($null -ne $oldEncoding) {
+            try { [Console]::OutputEncoding = $oldEncoding } catch { }
+        }
+    }
 }
 
 function Assert-AgentSpendAllow {
@@ -33,6 +56,10 @@ function Assert-AgentSpendAllow {
     }
     if ($script:AgentSpendSuccess.ContainsKey($fp)) {
         Write-AgentSpendLog -Purpose $Purpose -Provider $Provider -Model $Model -Tier 'n/a' -Why 'verification_replay_blocked' -Caller $Caller -Cache 'hit_skip' -ErrorClass 'skipped' -EstCostClass 'local0'
+        return $false
+    }
+    if ((Test-AgentPaidKillSwitch) -and -not (Test-AgentProviderIsLocal $Provider)) {
+        Write-AgentSpendLog -Purpose $Purpose -Provider $Provider -Model $Model -Tier 'paid_quality' -Why 'paid_blocked_kill_switch' -Caller $Caller -Cache 'forced' -ErrorClass 'blocked' -EstCostClass 'llm_paid'
         return $false
     }
     $m = [string]$Model

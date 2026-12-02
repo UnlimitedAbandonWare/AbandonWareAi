@@ -1,0 +1,15 @@
+{
+ "lane": "ports",
+ "status": "DONE",
+ "tests_run": 21,
+ "tests_failed": 0,
+ "public_api": ["ports", "who_owns", "conflicts", "main"],
+ "notes": [
+  "ports(snap,listen_only) sorted by lport then pid; null/0 pid -> 'System/unknown', pid absent from procs -> 'unknown'",
+  "who_owns matches conns on lport in ANY state (TCPView-style); owners deduped/sorted by pid; state field reports LISTEN when any match listens",
+  "ancestors = ppid-chain names minus the snapshot root (proc whose ppid is absent) -> snap_a java 2100 gives [pwsh.exe, explorer.exe]",
+  "conflicts: same lport LISTEN by >1 distinct pid (null pid counts as 0); same pid on 2 laddrs is not a conflict",
+  "CLI exit 2 on who-owns no owner / conflicts non-empty / schema errors; --from omitted falls back to live collect lane if present",
+  "__init__.py in ports/ and ports/tests/ required for 'unittest discover -s ports/tests -t .' (ImportError otherwise)"
+ ]
+}

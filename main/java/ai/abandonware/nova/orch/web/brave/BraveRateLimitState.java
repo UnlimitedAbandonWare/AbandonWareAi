@@ -15,6 +15,30 @@ import java.util.concurrent.atomic.AtomicLong;
  * once the reset time passes.</p>
  */
 public class BraveRateLimitState {
+    private final java.util.concurrent.ConcurrentHashMap<String, BraveRateLimitState> lanes =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private final AtomicLong cooldownUntilEpochMs = new AtomicLong();
+    private final java.util.concurrent.atomic.AtomicInteger consecutive429 =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private final AtomicLong penaltyEmaMilli = new AtomicLong();
+
+    /** Only fixed lane labels are accepted; credentials never become map keys. */
+    public BraveRateLimitState forLane(String lane) {
+        return "free".equals(lane) || "base".equals(lane)
+                ? lanes.computeIfAbsent(lane, ignored -> new BraveRateLimitState()) : this;
+    }
+
+    public AtomicLong cooldownUntilEpochMs() { return cooldownUntilEpochMs; }
+    public java.util.concurrent.atomic.AtomicInteger consecutive429() { return consecutive429; }
+    public AtomicLong penaltyEmaMilli() { return penaltyEmaMilli; }
+    public boolean isBlocked(long now) {
+        return quotaExhaustedUntilEpochMs.get() > now || cooldownUntilEpochMs.get() > now;
+    }
+    public void clearLaneLimits() {
+        lanes.clear();
+        clearQuotaLatch();
+        cooldownUntilEpochMs.set(0L);
+    }
 
     private final AtomicLong lastUpdatedEpochMs = new AtomicLong(0L);
 
@@ -97,10 +121,9 @@ public class BraveRateLimitState {
         }
         long nowSec = Math.max(0L, nowEpochMs / 1000L);
 
-        // Heuristic:
-        // - If value is far in the future relative to now, treat it as epoch-seconds.
-        // - Else treat it as delta-seconds.
-        boolean looksLikeEpochSeconds = resetValueSeconds > (nowSec + 60L);
+        // Epoch seconds since 2001 exceed the second/month delta windows by orders
+        // of magnitude. A near-term epoch must not become a decades-long cooldown.
+        boolean looksLikeEpochSeconds = resetValueSeconds >= 1_000_000_000L;
 
         long targetSec = looksLikeEpochSeconds ? resetValueSeconds : (nowSec + resetValueSeconds);
         if (targetSec <= 0L) {

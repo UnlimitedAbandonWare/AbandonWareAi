@@ -1,12 +1,7 @@
 ---
 name: demo1-conversate-hint-evidence
-description: >-
-  Use when Fold6/Conversate/Meta Display hints show fixed evidence-refusal text,
-  wipe a useful answer after empty or fragmented search, or route stable
-  definition questions into retrieval. Preserves transcript, FAST for concepts,
-  general hints without fabricated citations, and Fold6 diagnostics vs lens
-  caption separation. Not for ASR mic hardware, Brave key routing, full RAG
-  platform rewrites, or past-context input windows (`$demo1-conversate-hint-context`).
+description: "Use when Fold6/Conversate/Meta Display hints show evidence-refusal text or wipe useful answers · 힌트 근거"
+# Use when Fold6/Conversate/Meta Display hints show evidence-refusal text or wipe useful answers.
 ---
 
 # Demo1 Conversate Hint Evidence

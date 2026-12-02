@@ -1,0 +1,2778 @@
+{
+  "schema": "nova-latency-audit-20261015.v1",
+  "periodMs": [
+    1791819344665,
+    1791869677332
+  ],
+  "stageCounts": {
+    "focus_started": 56,
+    "focus_question_confirmed": 61,
+    "focus_snapshot_accepted": 67,
+    "focus_generation_started": 57,
+    "focus_model_attempt": 77,
+    "focus_terminal": 60,
+    "focus_lifecycle_closed": 11,
+    "focus_first_visible": 2,
+    "focus_presentation_done": 1
+  },
+  "turnCount": 61,
+  "outcomes": {
+    "success": 43,
+    "cancelled": 4,
+    "error": 13,
+    "null": 1
+  },
+  "unjoinedRows": 43,
+  "unjoinedReasons": {
+    "missing_identity_or_epoch": 43
+  },
+  "snapshotRows": 67,
+  "snapshotRowsWithCaptureMetrics": 1,
+  "sample": {
+    "policy": "latest successful turns by server observedAtMs; all outcomes retained separately",
+    "requested": 12,
+    "n": 12,
+    "keys": [
+      "551934c852a3ff31",
+      "f260855c3432b6c2",
+      "6821d743f99223f4",
+      "fda6065dd8499c93",
+      "497557d65b6679ec",
+      "9e1395a08091dfa6",
+      "2d0b215652c6d99e",
+      "840fafd007fb45a4",
+      "9cbd9792b6b32c18",
+      "f64fa7e6575fd49f",
+      "a445d35fa8cac3b6",
+      "0c634a8d589b989f"
+    ],
+    "statsMs": {
+      "confirmedToGenerationMs": {
+        "n": 12,
+        "min": 5,
+        "p50": 272.5,
+        "p95": 539.5,
+        "max": 545
+      },
+      "generationMs": {
+        "n": 12,
+        "min": 1303,
+        "p50": 2286.5,
+        "p95": 10014.999999999998,
+        "max": 10950
+      },
+      "confirmedToTerminalMs": {
+        "n": 12,
+        "min": 1838,
+        "p50": 2564.5,
+        "p95": 10175.099999999999,
+        "max": 10955
+      },
+      "answerReadyToFirstVisibleReceiptMs": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p95": null,
+        "max": null
+      },
+      "answerReadyToPresentationDoneReceiptMs": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p95": null,
+        "max": null
+      },
+      "firstVisibleToDoneMs": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p95": null,
+        "max": null
+      },
+      "captureMs": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p95": null,
+        "max": null
+      },
+      "uploadMs": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p95": null,
+        "max": null
+      }
+    }
+  },
+  "allSuccessfulStatsMs": {
+    "confirmedToGenerationMs": {
+      "n": 43,
+      "min": 5,
+      "p50": 287.0,
+      "p95": 1071.5,
+      "max": 15062
+    },
+    "generationMs": {
+      "n": 43,
+      "min": 1303,
+      "p50": 6819.0,
+      "p95": 15003.699999999999,
+      "max": 46699
+    },
+    "confirmedToTerminalMs": {
+      "n": 43,
+      "min": 1838,
+      "p50": 7132.0,
+      "p95": 17183.1,
+      "max": 47495
+    },
+    "answerReadyToFirstVisibleReceiptMs": {
+      "n": 2,
+      "min": 509,
+      "p50": 714.0,
+      "p95": 898.5,
+      "max": 919
+    },
+    "answerReadyToPresentationDoneReceiptMs": {
+      "n": 1,
+      "min": 12587,
+      "p50": 12587.0,
+      "p95": 12587.0,
+      "max": 12587
+    },
+    "firstVisibleToDoneMs": {
+      "n": 1,
+      "min": 12078,
+      "p50": 12078.0,
+      "p95": 12078.0,
+      "max": 12078
+    },
+    "captureMs": {
+      "n": 0,
+      "min": null,
+      "p50": null,
+      "p95": null,
+      "max": null
+    },
+    "uploadMs": {
+      "n": 0,
+      "min": null,
+      "p50": null,
+      "p95": null,
+      "max": null
+    }
+  },
+  "quantileMethod": "linear interpolation, index=(n-1)*q",
+  "clockPolicy": "no browser/server sum; no wall-clock difference used as elapsed time",
+  "firstProviderDeltaMs": null,
+  "firstUsefulAnswerMs": null,
+  "searchMs": null,
+  "transcriptFinalizationMs": null,
+  "physicalDevice": "NOT_RUN",
+  "turns": [
+    {
+      "key": "9ae1e66b244b59a6",
+      "periodMs": [
+        1791819347092,
+        1791819360411
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:25",
+        "logs/debug-events.2026-10-13.ndjson:27",
+        "logs/debug-events.2026-10-13.ndjson:28",
+        "logs/debug-events.2026-10-13.ndjson:39",
+        "logs/debug-events.2026-10-13.ndjson:40"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 1331,
+      "generationMs": 10883,
+      "confirmedToTerminalMs": 12214,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 10863,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "cbb07e24c01393d1",
+      "periodMs": [
+        1791826751303,
+        1791826752076
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:80",
+        "logs/debug-events.2026-10-13.ndjson:81",
+        "logs/debug-events.2026-10-13.ndjson:82"
+      ],
+      "outcome": "cancelled",
+      "reasonCode": "user_closed",
+      "confirmedToGenerationMs": null,
+      "generationMs": null,
+      "confirmedToTerminalMs": 770,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {},
+      "modelAttemptsObserved": 0,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_generation_started": "not_observed_or_duplicate",
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "90fed88dc22b88a4",
+      "periodMs": [
+        1791826919254,
+        1791826932218
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:84",
+        "logs/debug-events.2026-10-13.ndjson:86",
+        "logs/debug-events.2026-10-13.ndjson:87",
+        "logs/debug-events.2026-10-13.ndjson:98",
+        "logs/debug-events.2026-10-13.ndjson:99"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 1057,
+      "generationMs": 11608,
+      "confirmedToTerminalMs": 12665,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 11570,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "534eb3a7f7dbee6f",
+      "periodMs": [
+        1791826984326,
+        1791826997129
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:101",
+        "logs/debug-events.2026-10-13.ndjson:103",
+        "logs/debug-events.2026-10-13.ndjson:104",
+        "logs/debug-events.2026-10-13.ndjson:115",
+        "logs/debug-events.2026-10-13.ndjson:116"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 792,
+      "generationMs": 10501,
+      "confirmedToTerminalMs": 11293,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 10470,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "e13b251a1b46c790",
+      "periodMs": [
+        1791827049209,
+        1791827066723
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:118",
+        "logs/debug-events.2026-10-13.ndjson:120",
+        "logs/debug-events.2026-10-13.ndjson:121",
+        "logs/debug-events.2026-10-13.ndjson:133",
+        "logs/debug-events.2026-10-13.ndjson:134"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 1058,
+      "generationMs": 15100,
+      "confirmedToTerminalMs": 16158,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 15068,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "b872bc773b8527fc",
+      "periodMs": [
+        1791827114280,
+        1791827127735
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:136",
+        "logs/debug-events.2026-10-13.ndjson:138",
+        "logs/debug-events.2026-10-13.ndjson:139",
+        "logs/debug-events.2026-10-13.ndjson:150",
+        "logs/debug-events.2026-10-13.ndjson:151"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 796,
+      "generationMs": 10284,
+      "confirmedToTerminalMs": 11080,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 10259,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "76389d1fc9112855",
+      "periodMs": [
+        1791827179271,
+        1791827189071
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:153",
+        "logs/debug-events.2026-10-13.ndjson:155",
+        "logs/debug-events.2026-10-13.ndjson:156",
+        "logs/debug-events.2026-10-13.ndjson:168",
+        "logs/debug-events.2026-10-13.ndjson:169"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 794,
+      "generationMs": 8362,
+      "confirmedToTerminalMs": 9156,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 8337,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "d741106c84571738",
+      "periodMs": [
+        1791827244322,
+        1791827255594
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:171",
+        "logs/debug-events.2026-10-13.ndjson:173",
+        "logs/debug-events.2026-10-13.ndjson:174",
+        "logs/debug-events.2026-10-13.ndjson:185",
+        "logs/debug-events.2026-10-13.ndjson:186"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 794,
+      "generationMs": 8983,
+      "confirmedToTerminalMs": 9777,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 8962,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "1031ada99fd7cb11",
+      "periodMs": [
+        1791827309251,
+        1791827356865
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:188",
+        "logs/debug-events.2026-10-13.ndjson:190",
+        "logs/debug-events.2026-10-13.ndjson:191",
+        "logs/debug-events.2026-10-13.ndjson:203",
+        "logs/debug-events.2026-10-13.ndjson:204"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 796,
+      "generationMs": 46699,
+      "confirmedToTerminalMs": 47495,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 46675,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "96ccbdae10c1d6f1",
+      "periodMs": [
+        1791827723730,
+        1791827733615
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:218",
+        "logs/debug-events.2026-10-13.ndjson:220",
+        "logs/debug-events.2026-10-13.ndjson:221",
+        "logs/debug-events.2026-10-13.ndjson:232",
+        "logs/debug-events.2026-10-13.ndjson:233"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 806,
+      "generationMs": 8786,
+      "confirmedToTerminalMs": 9592,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 8766,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "872979811019f687",
+      "periodMs": [
+        1791829734371,
+        1791829738789
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:247",
+        "logs/debug-events.2026-10-13.ndjson:249",
+        "logs/debug-events.2026-10-13.ndjson:250",
+        "logs/debug-events.2026-10-13.ndjson:251",
+        "logs/debug-events.2026-10-13.ndjson:252"
+      ],
+      "outcome": "error",
+      "reasonCode": "protocol_unsupported",
+      "confirmedToGenerationMs": 4227,
+      "generationMs": 188,
+      "confirmedToTerminalMs": 4415,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 29,
+        "focus.request.attemptCount": 0,
+        "focus.selection.fallbackCount": 1
+      },
+      "modelAttemptsObserved": 2,
+      "modelFailures": {
+        "protocol_unsupported": 1
+      },
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "dd3b5b56430ca92e",
+      "periodMs": [
+        1791830235187,
+        1791830239585
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:278",
+        "logs/debug-events.2026-10-13.ndjson:281",
+        "logs/debug-events.2026-10-13.ndjson:282",
+        "logs/debug-events.2026-10-13.ndjson:293"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 537,
+      "generationMs": 3858,
+      "confirmedToTerminalMs": 4395,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 3679,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "b58d9f8af18acaaf",
+      "periodMs": [
+        1791830592901,
+        1791830593712
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:307",
+        "logs/debug-events.2026-10-13.ndjson:309",
+        "logs/debug-events.2026-10-13.ndjson:310"
+      ],
+      "outcome": null,
+      "reasonCode": null,
+      "confirmedToGenerationMs": 801,
+      "generationMs": null,
+      "confirmedToTerminalMs": null,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {},
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_terminal": "not_observed_or_duplicate",
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "bd2256b98074d0f0",
+      "periodMs": [
+        1791830763417,
+        1791830767278
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:329",
+        "logs/debug-events.2026-10-13.ndjson:332",
+        "logs/debug-events.2026-10-13.ndjson:333",
+        "logs/debug-events.2026-10-13.ndjson:344"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 538,
+      "generationMs": 3320,
+      "confirmedToTerminalMs": 3858,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 3156,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "db3f5c8a92ebe9c2",
+      "periodMs": [
+        1791830779506,
+        1791830782613
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:346",
+        "logs/debug-events.2026-10-13.ndjson:349",
+        "logs/debug-events.2026-10-13.ndjson:350",
+        "logs/debug-events.2026-10-13.ndjson:361"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 270,
+      "generationMs": 2835,
+      "confirmedToTerminalMs": 3105,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 2825,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "0e3e6d555be56a1c",
+      "periodMs": [
+        1791830791902,
+        1791830795295
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:363",
+        "logs/debug-events.2026-10-13.ndjson:366",
+        "logs/debug-events.2026-10-13.ndjson:367",
+        "logs/debug-events.2026-10-13.ndjson:378"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 534,
+      "generationMs": 2855,
+      "confirmedToTerminalMs": 3389,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 2845,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "673dbb283e831444",
+      "periodMs": [
+        1791830802457,
+        1791830805911
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:380",
+        "logs/debug-events.2026-10-13.ndjson:383",
+        "logs/debug-events.2026-10-13.ndjson:384",
+        "logs/debug-events.2026-10-13.ndjson:395"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 535,
+      "generationMs": 2917,
+      "confirmedToTerminalMs": 3452,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 2831,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "6014cac8e26c0ecb",
+      "periodMs": [
+        1791831260887,
+        1791831267567
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:409",
+        "logs/debug-events.2026-10-13.ndjson:412",
+        "logs/debug-events.2026-10-13.ndjson:413",
+        "logs/debug-events.2026-10-13.ndjson:424",
+        "logs/debug-events.2026-10-13.ndjson:435"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 278,
+      "generationMs": 6399,
+      "confirmedToTerminalMs": 6677,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 2893,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 2,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "1d69750c09f7e4a8",
+      "periodMs": [
+        1791831524891,
+        1791831528691
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:449",
+        "logs/debug-events.2026-10-13.ndjson:452",
+        "logs/debug-events.2026-10-13.ndjson:453",
+        "logs/debug-events.2026-10-13.ndjson:464"
+      ],
+      "outcome": "error",
+      "reasonCode": "snapshot_unusable",
+      "confirmedToGenerationMs": 538,
+      "generationMs": 3259,
+      "confirmedToTerminalMs": 3797,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 3092,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "e3e3618d4a90c5fc",
+      "periodMs": [
+        1791831538623,
+        1791831542420
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:466",
+        "logs/debug-events.2026-10-13.ndjson:469",
+        "logs/debug-events.2026-10-13.ndjson:470",
+        "logs/debug-events.2026-10-13.ndjson:481"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 534,
+      "generationMs": 3261,
+      "confirmedToTerminalMs": 3795,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 3250,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "b33fa5e1b6ff9b61",
+      "periodMs": [
+        1791831555254,
+        1791831558037
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:483",
+        "logs/debug-events.2026-10-13.ndjson:486",
+        "logs/debug-events.2026-10-13.ndjson:487",
+        "logs/debug-events.2026-10-13.ndjson:498"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 267,
+      "generationMs": 2513,
+      "confirmedToTerminalMs": 2780,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 2504,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "2b7d04a0a943127d",
+      "periodMs": [
+        1791831565542,
+        1791831568927
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:500",
+        "logs/debug-events.2026-10-13.ndjson:503",
+        "logs/debug-events.2026-10-13.ndjson:504",
+        "logs/debug-events.2026-10-13.ndjson:515"
+      ],
+      "outcome": "error",
+      "reasonCode": "snapshot_unusable",
+      "confirmedToGenerationMs": 532,
+      "generationMs": 2850,
+      "confirmedToTerminalMs": 3382,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 2771,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "c9173dec9084fc53",
+      "periodMs": [
+        1791831580286,
+        1791831583724
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:517",
+        "logs/debug-events.2026-10-13.ndjson:520",
+        "logs/debug-events.2026-10-13.ndjson:521",
+        "logs/debug-events.2026-10-13.ndjson:532"
+      ],
+      "outcome": "error",
+      "reasonCode": "snapshot_unusable",
+      "confirmedToGenerationMs": 530,
+      "generationMs": 2907,
+      "confirmedToTerminalMs": 3437,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 2899,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "d4766dd9c2264c9e",
+      "periodMs": [
+        1791831800707,
+        1791831804769
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:546",
+        "logs/debug-events.2026-10-13.ndjson:549",
+        "logs/debug-events.2026-10-13.ndjson:550",
+        "logs/debug-events.2026-10-13.ndjson:561"
+      ],
+      "outcome": "error",
+      "reasonCode": "snapshot_unusable",
+      "confirmedToGenerationMs": 534,
+      "generationMs": 3525,
+      "confirmedToTerminalMs": 4059,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 3357,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "bf214d093b569031",
+      "periodMs": [
+        1791831884708,
+        1791831891387
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:563",
+        "logs/debug-events.2026-10-13.ndjson:566",
+        "logs/debug-events.2026-10-13.ndjson:567",
+        "logs/debug-events.2026-10-13.ndjson:578",
+        "logs/debug-events.2026-10-13.ndjson:589"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 267,
+      "generationMs": 6410,
+      "confirmedToTerminalMs": 6677,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 2938,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 2,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "afb4bf504a24593b",
+      "periodMs": [
+        1791831967090,
+        1791831970722
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:591",
+        "logs/debug-events.2026-10-13.ndjson:594",
+        "logs/debug-events.2026-10-13.ndjson:595",
+        "logs/debug-events.2026-10-13.ndjson:597",
+        "logs/debug-events.2026-10-13.ndjson:608"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 535,
+      "generationMs": 3096,
+      "confirmedToTerminalMs": 3631,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 2995,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 2,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "472288536546ba83",
+      "periodMs": [
+        1791831983967,
+        1791831987507
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:610",
+        "logs/debug-events.2026-10-13.ndjson:613",
+        "logs/debug-events.2026-10-13.ndjson:614",
+        "logs/debug-events.2026-10-13.ndjson:625"
+      ],
+      "outcome": "error",
+      "reasonCode": "snapshot_unusable",
+      "confirmedToGenerationMs": 533,
+      "generationMs": 3005,
+      "confirmedToTerminalMs": 3538,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 2998,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "18989a041f855c03",
+      "periodMs": [
+        1791845355224,
+        1791845371356
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:675",
+        "logs/debug-events.2026-10-13.ndjson:677",
+        "logs/debug-events.2026-10-13.ndjson:678",
+        "logs/debug-events.2026-10-13.ndjson:689",
+        "logs/debug-events.2026-10-13.ndjson:690"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 1073,
+      "generationMs": 14137,
+      "confirmedToTerminalMs": 15210,
+      "answerReadyToFirstVisibleReceiptMs": 919,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 13844,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "938b085584d27cd3",
+      "periodMs": [
+        1791846012210,
+        1791846063243
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:692",
+        "logs/debug-events.2026-10-13.ndjson:694",
+        "logs/debug-events.2026-10-13.ndjson:695",
+        "logs/debug-events.2026-10-13.ndjson:706",
+        "logs/debug-events.2026-10-13.ndjson:707",
+        "logs/debug-events.2026-10-13.ndjson:708",
+        "logs/debug-events.2026-10-13.ndjson:709"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 791,
+      "generationMs": 16604,
+      "confirmedToTerminalMs": 17395,
+      "answerReadyToFirstVisibleReceiptMs": 509,
+      "answerReadyToPresentationDoneReceiptMs": 12587,
+      "firstVisibleToDoneMs": 12078,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 16503,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "1c69a292340ab364",
+      "periodMs": [
+        1791863616150,
+        1791863633449
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1117",
+        "logs/debug-events.2026-10-13.ndjson:1122",
+        "logs/debug-events.2026-10-13.ndjson:1123",
+        "logs/debug-events.2026-10-13.ndjson:1137"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 15062,
+      "generationMs": 2235,
+      "confirmedToTerminalMs": 17297,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 2172,
+        "focus.request.attemptCount": 1,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": true,
+        "focus.search.groundingStatus": "unsupported_display_route",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "5301491ab59aa879",
+      "periodMs": [
+        1791863702157,
+        1791863703188
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1144",
+        "logs/debug-events.2026-10-13.ndjson:1145",
+        "logs/debug-events.2026-10-13.ndjson:1146",
+        "logs/debug-events.2026-10-13.ndjson:1147",
+        "logs/debug-events.2026-10-13.ndjson:1148",
+        "logs/debug-events.2026-10-13.ndjson:1149"
+      ],
+      "outcome": "error",
+      "reasonCode": "protocol_unsupported",
+      "confirmedToGenerationMs": 274,
+      "generationMs": 754,
+      "confirmedToTerminalMs": 1028,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 644,
+        "focus.request.attemptCount": 0,
+        "focus.selection.fallbackCount": 1
+      },
+      "modelAttemptsObserved": 2,
+      "modelFailures": {
+        "protocol_unsupported": 1
+      },
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "fdc6fda2d35a06b0",
+      "periodMs": [
+        1791863805712,
+        1791863816230
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1150",
+        "logs/debug-events.2026-10-13.ndjson:1151"
+      ],
+      "outcome": "cancelled",
+      "reasonCode": "output_lost",
+      "confirmedToGenerationMs": null,
+      "generationMs": null,
+      "confirmedToTerminalMs": 10517,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {},
+      "modelAttemptsObserved": 0,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_generation_started": "not_observed_or_duplicate",
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "3b5d216dd888c052",
+      "periodMs": [
+        1791863914986,
+        1791863916003
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1153",
+        "logs/debug-events.2026-10-13.ndjson:1154",
+        "logs/debug-events.2026-10-13.ndjson:1155",
+        "logs/debug-events.2026-10-13.ndjson:1156",
+        "logs/debug-events.2026-10-13.ndjson:1157",
+        "logs/debug-events.2026-10-13.ndjson:1158"
+      ],
+      "outcome": "error",
+      "reasonCode": "protocol_unsupported",
+      "confirmedToGenerationMs": 282,
+      "generationMs": 730,
+      "confirmedToTerminalMs": 1012,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 615,
+        "focus.request.attemptCount": 0,
+        "focus.selection.fallbackCount": 1
+      },
+      "modelAttemptsObserved": 2,
+      "modelFailures": {
+        "protocol_unsupported": 1
+      },
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "0d382eb7f1d42092",
+      "periodMs": [
+        1791863917892,
+        1791863926045
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1159",
+        "logs/debug-events.2026-10-13.ndjson:1160",
+        "logs/debug-events.2026-10-13.ndjson:1161",
+        "logs/debug-events.2026-10-13.ndjson:1176"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 5,
+      "generationMs": 8145,
+      "confirmedToTerminalMs": 8150,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 8134,
+        "focus.request.attemptCount": 4,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": true,
+        "focus.search.allowed": true,
+        "focus.search.groundingStatus": "search_not_observed",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "5ea332f3719e9d4e",
+      "periodMs": [
+        1791863993755,
+        1791863995922
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1202",
+        "logs/debug-events.2026-10-13.ndjson:1203",
+        "logs/debug-events.2026-10-13.ndjson:1204",
+        "logs/debug-events.2026-10-13.ndjson:1205",
+        "logs/debug-events.2026-10-13.ndjson:1206",
+        "logs/debug-events.2026-10-13.ndjson:1207"
+      ],
+      "outcome": "error",
+      "reasonCode": "protocol_unsupported",
+      "confirmedToGenerationMs": 1333,
+      "generationMs": 830,
+      "confirmedToTerminalMs": 2163,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": 149,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 675,
+        "focus.request.attemptCount": 0,
+        "focus.selection.fallbackCount": 1
+      },
+      "modelAttemptsObserved": 2,
+      "modelFailures": {
+        "protocol_unsupported": 1
+      },
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "da88e16142d78afd",
+      "periodMs": [
+        1791864057552,
+        1791864058334
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1209",
+        "logs/debug-events.2026-10-13.ndjson:1210",
+        "logs/debug-events.2026-10-13.ndjson:1211",
+        "logs/debug-events.2026-10-13.ndjson:1212",
+        "logs/debug-events.2026-10-13.ndjson:1213",
+        "logs/debug-events.2026-10-13.ndjson:1214"
+      ],
+      "outcome": "error",
+      "reasonCode": "protocol_unsupported",
+      "confirmedToGenerationMs": 271,
+      "generationMs": 508,
+      "confirmedToTerminalMs": 779,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 475,
+        "focus.request.attemptCount": 0,
+        "focus.selection.fallbackCount": 1
+      },
+      "modelAttemptsObserved": 2,
+      "modelFailures": {
+        "protocol_unsupported": 1
+      },
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "1691bc8314670593",
+      "periodMs": [
+        1791864060189,
+        1791864067519
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1215",
+        "logs/debug-events.2026-10-13.ndjson:1216",
+        "logs/debug-events.2026-10-13.ndjson:1217",
+        "logs/debug-events.2026-10-13.ndjson:1232"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 7,
+      "generationMs": 7321,
+      "confirmedToTerminalMs": 7328,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 7296,
+        "focus.request.attemptCount": 3,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": true,
+        "focus.search.allowed": true,
+        "focus.search.groundingStatus": "search_not_observed",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "04044be1abe23164",
+      "periodMs": [
+        1791864097391,
+        1791864097716
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1234",
+        "logs/debug-events.2026-10-13.ndjson:1235",
+        "logs/debug-events.2026-10-13.ndjson:1236",
+        "logs/debug-events.2026-10-13.ndjson:1237",
+        "logs/debug-events.2026-10-13.ndjson:1238",
+        "logs/debug-events.2026-10-13.ndjson:1239"
+      ],
+      "outcome": "error",
+      "reasonCode": "protocol_unsupported",
+      "confirmedToGenerationMs": 267,
+      "generationMs": 56,
+      "confirmedToTerminalMs": 323,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 23,
+        "focus.request.attemptCount": 0,
+        "focus.selection.fallbackCount": 1
+      },
+      "modelAttemptsObserved": 2,
+      "modelFailures": {
+        "protocol_unsupported": 1
+      },
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "cfac7da78f1e83e1",
+      "periodMs": [
+        1791864099496,
+        1791864106212
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1240",
+        "logs/debug-events.2026-10-13.ndjson:1241",
+        "logs/debug-events.2026-10-13.ndjson:1242",
+        "logs/debug-events.2026-10-13.ndjson:1257"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 6,
+      "generationMs": 6708,
+      "confirmedToTerminalMs": 6714,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 6699,
+        "focus.request.attemptCount": 3,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": true,
+        "focus.search.allowed": true,
+        "focus.search.groundingStatus": "search_not_observed",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "97a325a739d9e18e",
+      "periodMs": [
+        1791864726571,
+        1791864730730
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1271",
+        "logs/debug-events.2026-10-13.ndjson:1272",
+        "logs/debug-events.2026-10-13.ndjson:1273",
+        "logs/debug-events.2026-10-13.ndjson:1274",
+        "logs/debug-events.2026-10-13.ndjson:1285"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 282,
+      "generationMs": 3874,
+      "confirmedToTerminalMs": 4156,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 3771,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "af9e8ba048ad3116",
+      "periodMs": [
+        1791864753900,
+        1791864760991
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1287",
+        "logs/debug-events.2026-10-13.ndjson:1288",
+        "logs/debug-events.2026-10-13.ndjson:1289",
+        "logs/debug-events.2026-10-13.ndjson:1290",
+        "logs/debug-events.2026-10-13.ndjson:1301",
+        "logs/debug-events.2026-10-13.ndjson:1312"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 270,
+      "generationMs": 6819,
+      "confirmedToTerminalMs": 7089,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 3582,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 2,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "f858c8bf70c00cee",
+      "periodMs": [
+        1791864782047,
+        1791864789237
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1314",
+        "logs/debug-events.2026-10-13.ndjson:1315",
+        "logs/debug-events.2026-10-13.ndjson:1316",
+        "logs/debug-events.2026-10-13.ndjson:1317",
+        "logs/debug-events.2026-10-13.ndjson:1328",
+        "logs/debug-events.2026-10-13.ndjson:1339"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 269,
+      "generationMs": 6919,
+      "confirmedToTerminalMs": 7188,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 3627,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 2,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "7e33de1bf22848a9",
+      "periodMs": [
+        1791864843837,
+        1791864850971
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1341",
+        "logs/debug-events.2026-10-13.ndjson:1342",
+        "logs/debug-events.2026-10-13.ndjson:1343",
+        "logs/debug-events.2026-10-13.ndjson:1344",
+        "logs/debug-events.2026-10-13.ndjson:1355",
+        "logs/debug-events.2026-10-13.ndjson:1366"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 270,
+      "generationMs": 6862,
+      "confirmedToTerminalMs": 7132,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 3496,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 2,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "9a16ad4cf9afa89c",
+      "periodMs": [
+        1791864868778,
+        1791864877721
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1368",
+        "logs/debug-events.2026-10-13.ndjson:1370"
+      ],
+      "outcome": "cancelled",
+      "reasonCode": "output_lost",
+      "confirmedToGenerationMs": null,
+      "generationMs": null,
+      "confirmedToTerminalMs": 8940,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {},
+      "modelAttemptsObserved": 0,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_generation_started": "not_observed_or_duplicate",
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "b292504a1382686a",
+      "periodMs": [
+        1791864878242,
+        1791864886955
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1371",
+        "logs/debug-events.2026-10-13.ndjson:1372"
+      ],
+      "outcome": "cancelled",
+      "reasonCode": "output_lost",
+      "confirmedToGenerationMs": null,
+      "generationMs": null,
+      "confirmedToTerminalMs": 8710,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {},
+      "modelAttemptsObserved": 0,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_generation_started": "not_observed_or_duplicate",
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "f27075f693619cef",
+      "periodMs": [
+        1791865148545,
+        1791865156561
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1386",
+        "logs/debug-events.2026-10-13.ndjson:1387",
+        "logs/debug-events.2026-10-13.ndjson:1388",
+        "logs/debug-events.2026-10-13.ndjson:1389",
+        "logs/debug-events.2026-10-13.ndjson:1400",
+        "logs/debug-events.2026-10-13.ndjson:1411"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 277,
+      "generationMs": 7736,
+      "confirmedToTerminalMs": 8013,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 3826,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 2,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "981faa2378b47ac3",
+      "periodMs": [
+        1791865208504,
+        1791865215393
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1413",
+        "logs/debug-events.2026-10-13.ndjson:1414",
+        "logs/debug-events.2026-10-13.ndjson:1415",
+        "logs/debug-events.2026-10-13.ndjson:1416",
+        "logs/debug-events.2026-10-13.ndjson:1427",
+        "logs/debug-events.2026-10-13.ndjson:1438"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 268,
+      "generationMs": 6619,
+      "confirmedToTerminalMs": 6887,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 2944,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 2,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "551934c852a3ff31",
+      "periodMs": [
+        1791865281903,
+        1791865289926
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1440",
+        "logs/debug-events.2026-10-13.ndjson:1441",
+        "logs/debug-events.2026-10-13.ndjson:1442",
+        "logs/debug-events.2026-10-13.ndjson:1443",
+        "logs/debug-events.2026-10-13.ndjson:1454",
+        "logs/debug-events.2026-10-13.ndjson:1465"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 270,
+      "generationMs": 7750,
+      "confirmedToTerminalMs": 8020,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 3570,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 2,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "f260855c3432b6c2",
+      "periodMs": [
+        1791865301048,
+        1791865308524
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1467",
+        "logs/debug-events.2026-10-13.ndjson:1468",
+        "logs/debug-events.2026-10-13.ndjson:1469",
+        "logs/debug-events.2026-10-13.ndjson:1470",
+        "logs/debug-events.2026-10-13.ndjson:1481",
+        "logs/debug-events.2026-10-13.ndjson:1492"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 264,
+      "generationMs": 7210,
+      "confirmedToTerminalMs": 7474,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 3748,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 2,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "6821d743f99223f4",
+      "periodMs": [
+        1791865327257,
+        1791865335244
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1494",
+        "logs/debug-events.2026-10-13.ndjson:1495",
+        "logs/debug-events.2026-10-13.ndjson:1496",
+        "logs/debug-events.2026-10-13.ndjson:1497",
+        "logs/debug-events.2026-10-13.ndjson:1508",
+        "logs/debug-events.2026-10-13.ndjson:1519"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 272,
+      "generationMs": 7714,
+      "confirmedToTerminalMs": 7986,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 3277,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 2,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "39ebfabea7d454ab",
+      "periodMs": [
+        1791868131372,
+        1791868131750
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1548",
+        "logs/debug-events.2026-10-13.ndjson:1549",
+        "logs/debug-events.2026-10-13.ndjson:1550",
+        "logs/debug-events.2026-10-13.ndjson:1551",
+        "logs/debug-events.2026-10-13.ndjson:1552",
+        "logs/debug-events.2026-10-13.ndjson:1553"
+      ],
+      "outcome": "error",
+      "reasonCode": "focus_fast_backend_unavailable",
+      "confirmedToGenerationMs": 283,
+      "generationMs": 92,
+      "confirmedToTerminalMs": 375,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {},
+      "modelAttemptsObserved": 2,
+      "modelFailures": {
+        "focus_fast_backend_unavailable": 1
+      },
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "ece51170a84bff78",
+      "periodMs": [
+        1791868801969,
+        1791868802342
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1567",
+        "logs/debug-events.2026-10-13.ndjson:1568",
+        "logs/debug-events.2026-10-13.ndjson:1569",
+        "logs/debug-events.2026-10-13.ndjson:1570",
+        "logs/debug-events.2026-10-13.ndjson:1571",
+        "logs/debug-events.2026-10-13.ndjson:1572"
+      ],
+      "outcome": "error",
+      "reasonCode": "focus_fast_backend_unavailable",
+      "confirmedToGenerationMs": 282,
+      "generationMs": 87,
+      "confirmedToTerminalMs": 369,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {},
+      "modelAttemptsObserved": 2,
+      "modelFailures": {
+        "focus_fast_backend_unavailable": 1
+      },
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "fda6065dd8499c93",
+      "periodMs": [
+        1791869006255,
+        1791869008430
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1586",
+        "logs/debug-events.2026-10-13.ndjson:1587",
+        "logs/debug-events.2026-10-13.ndjson:1588",
+        "logs/debug-events.2026-10-13.ndjson:1589",
+        "logs/debug-events.2026-10-13.ndjson:1590"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 545,
+      "generationMs": 1626,
+      "confirmedToTerminalMs": 2171,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {},
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "497557d65b6679ec",
+      "periodMs": [
+        1791869136041,
+        1791869138656
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1604",
+        "logs/debug-events.2026-10-13.ndjson:1605",
+        "logs/debug-events.2026-10-13.ndjson:1606",
+        "logs/debug-events.2026-10-13.ndjson:1607",
+        "logs/debug-events.2026-10-13.ndjson:1608"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 285,
+      "generationMs": 2328,
+      "confirmedToTerminalMs": 2613,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {},
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "9e1395a08091dfa6",
+      "periodMs": [
+        1791869140522,
+        1791869151479
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1609",
+        "logs/debug-events.2026-10-13.ndjson:1610",
+        "logs/debug-events.2026-10-13.ndjson:1611",
+        "logs/debug-events.2026-10-13.ndjson:1626"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 5,
+      "generationMs": 10950,
+      "confirmedToTerminalMs": 10955,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 10910,
+        "focus.request.attemptCount": 4,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": true,
+        "focus.search.allowed": true,
+        "focus.search.groundingStatus": "search_not_observed",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "2d0b215652c6d99e",
+      "periodMs": [
+        1791869186235,
+        1791869188613
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1628",
+        "logs/debug-events.2026-10-13.ndjson:1629",
+        "logs/debug-events.2026-10-13.ndjson:1630",
+        "logs/debug-events.2026-10-13.ndjson:1631",
+        "logs/debug-events.2026-10-13.ndjson:1632"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 269,
+      "generationMs": 2108,
+      "confirmedToTerminalMs": 2377,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {},
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "840fafd007fb45a4",
+      "periodMs": [
+        1791869259342,
+        1791869261423
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1634",
+        "logs/debug-events.2026-10-13.ndjson:1635",
+        "logs/debug-events.2026-10-13.ndjson:1636",
+        "logs/debug-events.2026-10-13.ndjson:1637",
+        "logs/debug-events.2026-10-13.ndjson:1638"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 273,
+      "generationMs": 1806,
+      "confirmedToTerminalMs": 2079,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {},
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "9cbd9792b6b32c18",
+      "periodMs": [
+        1791869318435,
+        1791869320953
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1640",
+        "logs/debug-events.2026-10-13.ndjson:1641",
+        "logs/debug-events.2026-10-13.ndjson:1642",
+        "logs/debug-events.2026-10-13.ndjson:1643",
+        "logs/debug-events.2026-10-13.ndjson:1644"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 271,
+      "generationMs": 2245,
+      "confirmedToTerminalMs": 2516,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {},
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "f64fa7e6575fd49f",
+      "periodMs": [
+        1791869377939,
+        1791869379780
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1646",
+        "logs/debug-events.2026-10-13.ndjson:1647",
+        "logs/debug-events.2026-10-13.ndjson:1648",
+        "logs/debug-events.2026-10-13.ndjson:1649",
+        "logs/debug-events.2026-10-13.ndjson:1650"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 535,
+      "generationMs": 1303,
+      "confirmedToTerminalMs": 1838,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {},
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "a445d35fa8cac3b6",
+      "periodMs": [
+        1791869436810,
+        1791869439094
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1652",
+        "logs/debug-events.2026-10-13.ndjson:1653",
+        "logs/debug-events.2026-10-13.ndjson:1654",
+        "logs/debug-events.2026-10-13.ndjson:1655",
+        "logs/debug-events.2026-10-13.ndjson:1656"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 532,
+      "generationMs": 1750,
+      "confirmedToTerminalMs": 2282,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {},
+      "modelAttemptsObserved": 1,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    },
+    {
+      "key": "0c634a8d589b989f",
+      "periodMs": [
+        1791869667792,
+        1791869677332
+      ],
+      "refs": [
+        "logs/debug-events.2026-10-13.ndjson:1670",
+        "logs/debug-events.2026-10-13.ndjson:1671",
+        "logs/debug-events.2026-10-13.ndjson:1672",
+        "logs/debug-events.2026-10-13.ndjson:1673",
+        "logs/debug-events.2026-10-13.ndjson:1684",
+        "logs/debug-events.2026-10-13.ndjson:1695"
+      ],
+      "outcome": "success",
+      "reasonCode": "none",
+      "confirmedToGenerationMs": 287,
+      "generationMs": 9250,
+      "confirmedToTerminalMs": 9537,
+      "answerReadyToFirstVisibleReceiptMs": null,
+      "answerReadyToPresentationDoneReceiptMs": null,
+      "firstVisibleToDoneMs": null,
+      "captureMs": null,
+      "uploadMs": null,
+      "model": {
+        "focus.request.elapsedMs": 4309,
+        "focus.request.attemptCount": 2,
+        "focus.memory.tookMs": 0,
+        "focus.selection.fallbackCount": 0,
+        "focus.search.webRequested": false,
+        "focus.search.allowed": false,
+        "focus.search.groundingStatus": "off",
+        "focus.unknown.webRetry": false
+      },
+      "modelAttemptsObserved": 2,
+      "modelFailures": {},
+      "physicalDevice": "NOT_RUN",
+      "e2eMs": null,
+      "unavailable": {
+        "focus_first_visible": "not_observed_or_duplicate",
+        "focus_presentation_done": "not_observed_or_duplicate",
+        "captureMs": "incomplete_or_missing_capture",
+        "uploadMs": "not_persisted"
+      },
+      "warnings": []
+    }
+  ],
+  "inputs": [
+    {
+      "path": "logs/debug-events.2026-10-13.ndjson",
+      "sha256": "5dd5d1af98fd090d1561a804ec32cdd0bf5132d40d5425ffe0edde70bbe1c9bf",
+      "rows": 1707,
+      "unchangedDuringRead": true
+    }
+  ],
+  "generatedAtUtc": "2026-10-15T02:20:31.551802+00:00"
+}

@@ -1,0 +1,15 @@
+{
+ "lane": "loops",
+ "status": "DONE",
+ "tests_run": 19,
+ "tests_failed": 0,
+ "public_api": ["detect", "load_series", "main"],
+ "notes": [
+  "detect(snaps,window_s=600,min_restarts=3): >=min_restarts distinct uids per key inside a sliding window of first-seen event times (create_time else taken_at) -> crash finding",
+  "score = min(1, restarts/(min_restarts*2)); x1.5 boost capped at 1.0 when period_s<120; period_s = mean gap of counted uids' event times",
+  "zombie: one finding per uid with status zombie/defunct in any snap (score 0.9); snap errors[] entries pass through as findings (score 0.5, deduped)",
+  "load_series(dir): *.json sorted by taken_at + *.ndjson lines that are full snapshots; malformed input -> pseudo-snap with schema errors[] (schema finding via detect, no traceback)",
+  "CLI loops.py --dir D [--window S] [--min N] [--format json|text]: exit 2 on any finding, 0 clean, 1 unreadable dir / gitstate lane unavailable for --state",
+  "fixtures series -> exactly one crash finding key=python.exe|0e2874cd3940 restarts=5 period_s=60.0 score=1.0 plus one zombie finding node.exe|0d82b57f86b5 uid=6000@1762681800"
+ ]
+}

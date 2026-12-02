@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Spatial Split-Stage and Command Canvas chat prototype for AbandonWare AI.">
+  <title>Spatial Split-Stage Canvas · Chat Lab</title>
+  <link rel="stylesheet" href="./spatial.css">
+  <script defer src="/js/vendor/chat/marked-18.0.14.min.js"></script>
+  <script defer src="/js/vendor/chat/dompurify-3.4.15.min.js"></script>
+  <script defer src="/js/vendor/chat/katex-0.18.7.min.js"></script>
+  <script defer src="./spatial.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#composer">Skip to composer</a>
+  <div class="aurora-field" aria-hidden="true"><span></span><span></span><span></span></div>
+
+  <div class="app-shell">
+    <header class="topbar" aria-label="Spatial prototype controls">
+      <a class="brand" href="/chat" aria-label="Back to AbandonWare chat">
+        <span class="brand-orb" aria-hidden="true">S</span>
+        <span>
+          <span class="brand-name">AbandonWare</span>
+          <span class="brand-subtitle">Spatial Split-Stage Canvas</span>
+        </span>
+      </a>
+      <div class="topbar-actions">
+        <span class="prototype-chip">Prototype C</span>
+        <span id="mode-label" class="mode-label">Live stream</span>
+        <button type="button" id="stage-toggle" aria-pressed="true" aria-controls="artifact-stage">Stage</button>
+        <button type="button" id="palette-open" class="palette-open" aria-haspopup="dialog">
+          Command <kbd>Ctrl K</kbd>
+        </button>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero-panel" aria-labelledby="page-title">
+        <div class="hero-copy">
+          <p class="eyebrow">Spatial computing for answer inspection</p>
+          <h1 id="page-title">Chat in one plane. Proof in the next.</h1>
+          <p class="lede">A command-first split-stage prototype: streamed conversation stays in flow while code, mathematics, diagrams, and confidence-ranked evidence open as inspectable spatial artifacts.</p>
+        </div>
+        <dl class="hero-metrics" aria-label="Prototype principles">
+          <div><dt>Command</dt><dd>Ctrl K palette</dd></div>
+          <div><dt>Stage</dt><dd>Split artifacts</dd></div>
+          <div><dt>Motion</dt><dd>Spring physics</dd></div>
+          <div><dt>Proof</dt><dd>Heat citations</dd></div>
+        </dl>
+      </section>
+
+      <div id="split-workspace" class="split-workspace" data-stage-open="true">
+        <section class="stream-pane" aria-labelledby="stream-title">
+          <header class="pane-heading">
+            <div>
+              <p class="section-kicker">Conversation plane</p>
+              <h2 id="stream-title">Live stream</h2>
+            </div>
+            <p id="stream-status" class="stream-status" role="status">Ready</p>
+          </header>
+
+          <div id="empty-state" class="empty-state">
+            <p>Ask a live same-origin question, or replay the deterministic local fixture. Demo mode performs no network request.</p>
+            <a class="text-link" href="?demo=1">Open demo playback</a>
+          </div>
+
+          <ol id="transcript" class="transcript" aria-live="polite"></ol>
+
+          <form id="composer" class="composer" aria-labelledby="composer-title">
+            <div class="composer-heading">
+              <h2 id="composer-title">Compose</h2>
+              <a id="mode-switch" class="mode-switch" href="?demo=1">Demo playback</a>
+            </div>
+            <label for="prompt">Question</label>
+            <textarea id="prompt" rows="3" maxlength="4000" required placeholder="Ask for a cited answer, code, math, or a diagrammable explanation."></textarea>
+            <div class="composer-actions">
+              <p class="input-hint">Local rendering is sanitized. Citations become heat-ranked artifacts; code and TeX-style math are extracted to the stage.</p>
+              <div class="composer-buttons">
+                <button type="button" id="stop-button" hidden>Stop</button>
+                <button type="submit" id="send-button">Send</button>
+              </div>
+            </div>
+          </form>
+        </section>
+
+        <aside id="artifact-stage" class="artifact-stage" aria-labelledby="artifact-title">
+          <button type="button" id="stage-sheet-toggle" class="stage-sheet-toggle" aria-expanded="true" aria-controls="artifact-stage-body">
+            <span>Artifact stage</span><span class="sheet-chevron" aria-hidden="true"></span>
+          </button>
+
+          <div id="artifact-stage-body" class="artifact-stage-body">
+            <header class="stage-heading">
+              <div>
+                <p class="section-kicker">Inspection plane</p>
+                <h2 id="artifact-title">Artifact stage</h2>
+              </div>
+              <div class="stage-tabs" role="tablist" aria-label="Artifact types">
+                <button type="button" id="tab-code" role="tab" aria-selected="true" aria-controls="panel-code" data-tab="code">Code <span id="code-count" class="tab-count">0</span></button>
+                <button type="button" id="tab-math" role="tab" aria-selected="false" aria-controls="panel-math" data-tab="math">Math <span id="math-count" class="tab-count">0</span></button>
+                <button type="button" id="tab-diagram" role="tab" aria-selected="false" aria-controls="panel-diagram" data-tab="diagram">Diagram</button>
+                <button type="button" id="tab-evidence" role="tab" aria-selected="false" aria-controls="panel-evidence" data-tab="evidence">Evidence <span id="evidence-count" class="tab-count">0</span></button>
+              </div>
+            </header>
+
+            <div class="artifact-panels">
+              <section id="panel-code" class="artifact-panel" role="tabpanel" aria-labelledby="tab-code" tabindex="0">
+                <p id="code-empty" class="panel-empty">Code blocks from the answer will be pinned here with copy controls.</p>
+                <div id="code-artifacts" class="artifact-list"></div>
+              </section>
+
+              <section id="panel-math" class="artifact-panel" role="tabpanel" aria-labelledby="tab-math" tabindex="0" hidden>
+                <p id="math-empty" class="panel-empty">TeX-style expressions will become isolated proof cards here.</p>
+                <div id="math-artifacts" class="artifact-list math-list"></div>
+              </section>
+
+              <section id="panel-diagram" class="artifact-panel diagram-panel" role="tabpanel" aria-labelledby="tab-diagram" tabindex="0" hidden>
+                <p id="diagram-empty" class="panel-empty">A spatial evidence map appears after retrieval or demo playback.</p>
+                <svg id="evidence-diagram" class="evidence-diagram" viewBox="0 0 640 420" role="group" aria-labelledby="diagram-title" hidden>
+                  <title id="diagram-title">Evidence confidence constellation</title>
+                </svg>
+                <div id="diagram-details" class="diagram-details" aria-live="polite"></div>
+              </section>
+
+              <section id="panel-evidence" class="artifact-panel" role="tabpanel" aria-labelledby="tab-evidence" tabindex="0" hidden>
+                <div class="heat-legend" aria-label="Citation confidence legend">
+                  <span>Low</span><i class="heat-low"></i><i class="heat-mid"></i><i class="heat-high"></i><span>High</span>
+                </div>
+                <p id="evidence-empty" class="panel-empty">Evidence cards will be ranked by observed or deterministic confidence.</p>
+                <ol id="evidence-list" class="evidence-list"></ol>
+              </section>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </main>
+
+    <footer class="site-footer">
+      <span>Chat Lab / Spatial Split-Stage Canvas</span>
+      <a href="/chat">Production chat</a>
+    </footer>
+  </div>
+
+  <div id="command-palette" class="command-palette" role="dialog" aria-modal="true" aria-labelledby="palette-title" hidden>
+    <div class="palette-scrim" data-palette-close></div>
+    <section class="palette-card">
+      <div class="palette-heading">
+        <h2 id="palette-title">Command canvas</h2>
+        <button type="button" id="palette-close" aria-label="Close command palette">×</button>
+      </div>
+      <label class="visually-hidden" for="palette-filter">Filter commands</label>
+      <input id="palette-filter" type="search" autocomplete="off" placeholder="Type a command or artifact name">
+      <div id="palette-results" class="palette-results" role="listbox" aria-label="Available commands"></div>
+    </section>
+  </div>
+</body>
+</html>

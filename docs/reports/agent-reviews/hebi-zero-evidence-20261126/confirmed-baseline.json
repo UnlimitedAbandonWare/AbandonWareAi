@@ -1,0 +1,13 @@
+{
+  "requestIdHash": "hash:612be3903975",
+  "build": "37de9511-dirty-20261126-103519",
+  "activePlan": "safe.v1",
+  "fallbackCount": 2,
+  "officialOnlyEffective": true,
+  "vectorSkipReason": "web_evidence_ready",
+  "webPromptCount": 0,
+  "releaseReason": "evidence_unverified_release",
+  "promoted": 0,
+  "finalEvidence": 0,
+  "visibleCitations": 0
+}

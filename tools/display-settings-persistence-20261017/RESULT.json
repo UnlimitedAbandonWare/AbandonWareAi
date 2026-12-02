@@ -1,0 +1,178 @@
+{
+  "taskId": "display-settings-persistence-handoff-20261017-1150",
+  "status": "PARTIAL_NO_NEW_PRODUCT_RED",
+  "boundary": {
+    "schemaVersion": 1,
+    "observedAt": "2026-10-17T03:02:46.193Z",
+    "status": "NO_GAP_REPRODUCED",
+    "harness": "real production controls + createClient; fresh DOM and assist; in-memory CAS/PATCH server",
+    "assertions": 147,
+    "cases": [
+      {
+        "name": "explicit-off",
+        "status": "PASS",
+        "savedVersion": 8,
+        "requestCounts": {
+          "transcription": 3,
+          "poll": 3,
+          "focus/settings/read": 3,
+          "focus/settings": 1
+        },
+        "promptHash": "35e474e078116871d9a532a22566a5ffaa094cc083332d81c7e3ce7d37e3fd91",
+        "scriptHash": "cb3240c71fc1f1a9d12f009a136aa16d68fe6b82f44e54c8c7ba4de2bd44a822"
+      },
+      {
+        "name": "explicit-on",
+        "status": "PASS",
+        "savedVersion": 9,
+        "requestCounts": {
+          "transcription": 3,
+          "poll": 3,
+          "focus/settings/read": 3,
+          "focus/settings": 1
+        },
+        "promptHash": "324dac63626a347cf8f51c312d66ac8e007a181237e0d2149358385780b3c148",
+        "scriptHash": "170491090cc07299a1ce11be2d08fcd539263cbc5d51a6ac34d1eb66809a9ea3"
+      }
+    ],
+    "stages": [
+      {
+        "stage": "explicit-off:edit",
+        "assistId": "10000000-0000-4000-8000-000000000001",
+        "epoch": 1,
+        "settingsVersion": 7
+      },
+      {
+        "stage": "explicit-off:reopen",
+        "assistId": "10000000-0000-4000-8000-000000000002",
+        "epoch": 1,
+        "settingsVersion": 8
+      },
+      {
+        "stage": "explicit-off:refresh",
+        "assistId": "10000000-0000-4000-8000-000000000003",
+        "epoch": 1,
+        "settingsVersion": 8
+      },
+      {
+        "stage": "explicit-on:edit",
+        "assistId": "10000000-0000-4000-8000-000000000004",
+        "epoch": 1,
+        "settingsVersion": 8
+      },
+      {
+        "stage": "explicit-on:reopen",
+        "assistId": "10000000-0000-4000-8000-000000000005",
+        "epoch": 1,
+        "settingsVersion": 9
+      },
+      {
+        "stage": "explicit-on:refresh",
+        "assistId": "10000000-0000-4000-8000-000000000006",
+        "epoch": 1,
+        "settingsVersion": 9
+      }
+    ],
+    "sourceStable": true,
+    "sourceSha256": {
+      "main/resources/static/assets/display/display-focus-controls.js": "1ee6078bed97c1901404eb5bfa6757ea02858fd0aa45eee50adcd17c80dad5ba",
+      "main/resources/static/assets/display/display-conversate.js": "f6389a1553eda7957815be31dd1acdb48ce54f601c7bcaf7710671f5a855b9df",
+      "main/resources/static/assets/display/display-core.js": "63a2ae13f20d6da186803f819506ccb3fa19dde2167c0f7d2df6162dd26de366",
+      "main/resources/static/assets/display/index.html": "7f5879d1088cb983aa70e3a29c3cf34bca5068bc265a4a32ec1217f76a5bcf4b",
+      "main/java/com/example/lms/assist/NovaFocusHistoryService.java": "c97d22582a34fef663597363df2ab8c68c4b78c7bbd34ed308b5bfd2cdb32c56",
+      "src/test/js/display-focus-client.test.cjs": "ac29aad889dbb5f48f91ce5ada0f1327434dc35e4e593505337dadadc9963802"
+    },
+    "finalSourceSha256": {
+      "main/resources/static/assets/display/display-focus-controls.js": "1ee6078bed97c1901404eb5bfa6757ea02858fd0aa45eee50adcd17c80dad5ba",
+      "main/resources/static/assets/display/display-conversate.js": "f6389a1553eda7957815be31dd1acdb48ce54f601c7bcaf7710671f5a855b9df",
+      "main/resources/static/assets/display/display-core.js": "63a2ae13f20d6da186803f819506ccb3fa19dde2167c0f7d2df6162dd26de366",
+      "main/resources/static/assets/display/index.html": "7f5879d1088cb983aa70e3a29c3cf34bca5068bc265a4a32ec1217f76a5bcf4b",
+      "main/java/com/example/lms/assist/NovaFocusHistoryService.java": "c97d22582a34fef663597363df2ab8c68c4b78c7bbd34ed308b5bfd2cdb32c56",
+      "src/test/js/display-focus-client.test.cjs": "ac29aad889dbb5f48f91ce5ada0f1327434dc35e4e593505337dadadc9963802"
+    },
+    "existingSuccessfulTestsRerun": 0,
+    "productChanges": 0,
+    "networkCalls": 0,
+    "providerCalls": 0,
+    "actualBrowser": "NOT_RUN",
+    "actualDatabase": "NOT_RUN",
+    "mainServed": "UNKNOWN",
+    "device": "NOT_RUN",
+    "speedupMs": null,
+    "error": null
+  },
+  "runId": "f5127862-f7ec-4e85-a759-cb1410fc650c",
+  "exitCode": 0,
+  "plainNodeScenarios": 2,
+  "junitTotals": 0,
+  "productRed": false,
+  "productGreen": false,
+  "productDiffFiles": [],
+  "cameraCandidate": {
+    "status": "NO_NEW_SOURCE_GAP",
+    "method": "independent read-only review",
+    "testsRerun": 0,
+    "sourceSha256": {
+      "main/java/com/example/lms/assist/NovaFocusService.java": "9a039a4d47cb0f41cb300f5740ba8814c82a5b53422ebb735281c906b7d2497e",
+      "main/java/com/example/lms/assist/NovaFocusState.java": "bee4bfb4b01900ab27e56d9302778c3d6f3c37dded9b541dcb04e6346475a4c7"
+    }
+  },
+  "causeCandidateCount": 2,
+  "cycle": "2026-10-17T11:50:00+09:00/2026-10-17T12:20:00+09:00",
+  "modelEntitlement": "UNKNOWN",
+  "devinModel": "UNKNOWN; user target SWE-2 Max",
+  "devinDispatches": 0,
+  "grokAcknowledgement": "NOT_CONFIRMED",
+  "metrics": {
+    "persistedReopenRefreshChecksPerScenario": 30,
+    "beforeAfterProductImprovement": null,
+    "speedupMs": null,
+    "actualCpuMemory": null,
+    "networkCalls": 0,
+    "providerCalls": 0
+  },
+  "invalidRuns": [
+    {
+      "runId": "2fcf8eb5-0ae3-4843-8477-2d2174c44095",
+      "exitCode": 1,
+      "classification": "HARNESS_NULL_MERGE_ERROR_NOT_PRODUCT_RED"
+    }
+  ],
+  "hourlyAutomation": {
+    "created": false,
+    "error": "Automations are only supported for local threads.",
+    "approvalRejected": false,
+    "until": "2026-10-20T11:53:00+09:00",
+    "parentConfirmed": true,
+    "confirmationSource": "trusted parent delegation; not independently queried",
+    "start": "2026-10-17T12:53:00+09:00",
+    "occurrences": 72,
+    "registrationRetries": 0,
+    "remainingBlocker": false
+  },
+  "channelRoleNotice": {
+    "marker": "CLAIM SETTINGS_PERSISTENCE_HANDOFF display-settings-persistence-handoff-20261017-1150",
+    "prefixBytes": 284053,
+    "prefixSha256": "475d59e34fd3c84ae71a6aae32ce1c472431ac8b7371c38778348f747dbdf5f5",
+    "prefixPreserved": true,
+    "readbackMatch": true,
+    "line": 1244,
+    "observedAt": "2026-10-17T02:53:28.427306+00:00"
+  },
+  "channelWindowNotice": {
+    "marker": "INFO SETTINGS_IMPROVEMENT_WINDOW_20261020_1153",
+    "prefixBytes": 285350,
+    "prefixSha256": "a9ace0be4dc65ed3e226d6b02075c31997ca124ec987ee472e38de3acbb60507",
+    "prefixPreserved": true,
+    "readbackMatch": true,
+    "line": 1246,
+    "observedAt": "2026-10-17T02:58:47.037191+00:00"
+  },
+  "documentationVerification": {
+    "wikiRefresh": "PASS / 0 pages / 0 writes / 0 LLM calls",
+    "wikiLint": "PASS / 21 pages / 0 issues",
+    "deliveryRunId": "79ea233c-68dd-4c3a-af56-896d4ca35607",
+    "deliveryCheckCount": 18,
+    "meaning": "metadata only"
+  }
+}

@@ -1,6 +1,6 @@
 ---
 name: demo1-goal-asset-preservation
-description: Use when demo-1 Desktop goal-driven work could sell, delete, disable, replace
+description: "Use when demo-1 Desktop goal-driven work could sell, delete, disable, replace · 자산 보존"
 ---
 
 # Goal Asset Preservation

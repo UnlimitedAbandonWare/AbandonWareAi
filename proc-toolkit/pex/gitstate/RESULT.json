@@ -1,0 +1,9 @@
+{"lane":"gitstate","status":"DONE","tests_run":9,"tests_failed":0,
+"public_api":["ensure_store","normalize","commit_state","log","show","GitStateError"],
+"notes":[
+ "orphan worktree add via `git worktree add --orphan -b` (git>=2.42; detached+switch --orphan fallback)",
+ "caller isolation verified: toplevel/branch/common-dir/git-dir checks before every write",
+ "normalized-payload byte compare happens before history append -> identical snap = no commit",
+ "store/.pex.lock O_EXCL 30s stale serializes write+add+commit",
+ "tree/ports lanes imported by path for renderers with local fallbacks",
+ "rulecheck NOT_RUN (scripts/rulecheck/run.py absent)"]}

@@ -108,11 +108,12 @@ public class DefaultRetrievalHandlerChain implements RetrievalHandler {
         String q = (query != null && query.text() != null) ? query.text().trim() : "";
         // 2. Self-Ask: 복잡한 경우만
         boolean needSelf = false;
+        Exception selfGateError = null;
         try {
             needSelf = gate != null && gate.needsSelfAsk(q);
         } catch (Exception e) {
             traceSuppressed("selfask.gate", e);
-            recordRetrievalStage("selfask", false, 0, e, true);
+            selfGateError = e;
         }
         if (needSelf) {
             int beforeSelfAsk = accumulator.size();
@@ -124,15 +125,16 @@ public class DefaultRetrievalHandlerChain implements RetrievalHandler {
                 recordRetrievalStage("selfask", true, accumulator.size() - beforeSelfAsk, e, true);
             }
         } else {
-            recordRetrievalStage("selfask", false, 0, null, false);
+            recordRetrievalStage("selfask", false, 0, selfGateError, selfGateError != null);
         }
         // 3. Analyze: 모호 또는 복잡한 경우만
         boolean needAnalyze = false;
+        Exception analyzeGateError = null;
         try {
             needAnalyze = gate != null && gate.needsAnalyze(q);
         } catch (Exception e) {
             traceSuppressed("analyze.gate", e);
-            recordRetrievalStage("analyze", false, 0, e, true);
+            analyzeGateError = e;
         }
         if (needAnalyze) {
             int beforeAnalyze = accumulator.size();
@@ -144,7 +146,7 @@ public class DefaultRetrievalHandlerChain implements RetrievalHandler {
                 recordRetrievalStage("analyze", true, accumulator.size() - beforeAnalyze, e, true);
             }
         } else {
-            recordRetrievalStage("analyze", false, 0, null, false);
+            recordRetrievalStage("analyze", false, 0, analyzeGateError, analyzeGateError != null);
         }
         // 3-b. Location: detect and short-circuit when the query is location-related
         try {
@@ -275,6 +277,9 @@ public class DefaultRetrievalHandlerChain implements RetrievalHandler {
             ev.put("exceptionType", exceptionType);
             ev.put("failureClass", failureClass);
             ev.put("fallbackUsed", fallbackUsed);
+            String status = attempted ? (outCount > 0 ? "completed" : "empty") : "skipped";
+            if (error != null) status = "cancelled".equals(failureClass) ? "cancelled" : "failed";
+            ev.put("status", status);
             TraceStore.append("retrieval.stage.events", ev);
         } catch (Exception ex) {
             traceSuppressed("stage.trace", ex);

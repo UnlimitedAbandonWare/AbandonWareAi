@@ -1,3 +1,16 @@
+"""Dynamic RAG harmony pressure report over the active Java roots.
+
+Scans ``main/java`` and ``app/src/main/java_clean`` for cross-subsystem
+keyword hits, ``@Aspect`` ordering coverage, catch-block pressure (via
+``harmony_catch_contract``), manual-prompt-build candidates, and secret
+pattern hits. The scan is read-only; the only write is the JSON report.
+
+Usage: python -B scripts/harmony_pressure_report.py --root . [--output <path>]
+
+Output: JSON report (default ``verification/dynamic-rag-harmony-pressure-metrics.json``)
+plus a one-line console summary.
+Exit codes: 0 report written, 2 invalid --output (outside root / hardlink).
+"""
 import argparse
 import datetime as _dt
 import json
@@ -28,6 +41,8 @@ SUBSYSTEMS = {
     "S08_Adapter": ("LangChain4j", "OpenAI", "OpenAi", "VersionPurity", "PromptBuilder"),
 }
 
+# Counts only secret-shaped literals (OpenAI/Google/Groq/Pinecone key
+# prefixes); the report carries the count, never the matched text.
 SECRET_RE = re.compile(
     r"sk-[A-Za-z0-9_-]{20,}|"
     r"AIza[0-9A-Za-z_-]{20,}|"
@@ -133,6 +148,8 @@ def _aspect_risk_score(
     catch_without_trace: int,
     broad_without_trace: int,
 ) -> float:
+    # Weighted heuristic, not a calibrated probability; per-signal caps keep
+    # one dimension from dominating the 0..1 score.
     score = 0.0
     if not explicit_order:
         score += 0.35
@@ -148,6 +165,16 @@ def _is_spring_aspect(text: str) -> bool:
 
 
 def build_report(root: Path) -> dict[str, Any]:
+    """Scan all Java files under the active roots and assemble the metrics dict.
+
+    Args:
+        root: repository root; resolved before use.
+
+    Returns:
+        Report dict: cross-subsystem counts/top lists, catch-pressure
+        totals and ratios, aspect order coverage, manual-prompt
+        candidates, ledgerEvidence subsets, secretPatternHits.
+    """
     root = root.resolve()
     java_files = _java_files(root)
     cross_subsystem: list[dict[str, Any]] = []
@@ -223,6 +250,7 @@ def build_report(root: Path) -> dict[str, Any]:
         key=lambda row: (len(row["subsystems"]), row["lines"], row["hitScore"]),
         reverse=True,
     )
+    # 1000-line floor marks "large" cross-subsystem files (split candidates).
     large_cross = [row for row in cross_subsystem if row["lines"] >= 1000]
     runtime_cross = [row for row in cross_subsystem if not _is_diagnostic_or_tooling_file(row["file"])]
     diagnostic_cross = [row for row in cross_subsystem if _is_diagnostic_or_tooling_file(row["file"])]
@@ -333,6 +361,7 @@ def build_report(root: Path) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Parse ``--root``/``--output``, guard the output path, write the JSON report."""
     parser = argparse.ArgumentParser(description="Generate a Dynamic RAG harmony pressure report")
     parser.add_argument("--root", default=".", help="Repository root")
     parser.add_argument(

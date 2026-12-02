@@ -56,13 +56,13 @@ public class LLMQueryCorrectionService implements QueryCorrectionService {
 
         Set<String> protectedTerms = extractProtectedTerms(originalInput);
         String protectionInstruction = protectedTerms.isEmpty() ? "" :
-                String.format("- ?ㅼ쓬 '蹂댄샇?????먮Ц 洹몃?濡??좎??댁쨾: [%s]%n", String.join(", ", protectedTerms));
+                String.format("- 다음 '보호어'는 원문 그대로 유지해줘: [%s]%n", String.join(", ", protectedTerms));
 
         String systemPrompt = """
-                ?덈뒗 ?쒓뎅??寃?됱뼱瑜?援먯젙?섎뒗 ?묐삊??AI??
-                - 留욎땄踰? ?꾩뼱?곌린, 紐낅갚???ㅽ?留??먯뿰?ㅻ읇寃??섏젙??
-                - ?덈? ?⑥뼱???섎?瑜?諛붽씀嫄곕굹 李쎌쓽?곸쑝濡??댁슜??異붽??섏? 留?
-                %s- 異붽? ?ㅻ챸?대굹 ?곗샂???놁씠, 援먯젙??寃?됱뼱留???以꾨줈 異쒕젰??
+                너는 한국어 검색어를 교정하는 똑똑한 AI야.
+                - 맞춤법, 띄어쓰기, 명백한 오타만 자연스럽게 수정해.
+                - 절대 단어의 의미를 바꾸거나 창의적으로 내용을 추가하지 마.
+                %s- 추가 설명이나 따옴표 없이, 교정된 검색어만 한 줄로 출력해.
                 """.formatted(protectionInstruction);
 
         try {

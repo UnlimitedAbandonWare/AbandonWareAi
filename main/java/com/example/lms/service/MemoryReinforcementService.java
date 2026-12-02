@@ -9,6 +9,8 @@ import com.example.lms.domain.ChatMessage;
 import com.example.lms.entity.TranslationMemory;
 import com.example.lms.repository.ChatMessageRepository;
 import com.example.lms.repository.TranslationMemoryRepository;
+import com.example.lms.nlp.QueryDomainClassifier;
+import com.example.lms.rag.model.QueryDomain;
 import com.example.lms.service.reinforcement.RewardScoringEngine;
 import com.example.lms.service.reinforcement.SnippetPruner;
 import com.github.benmanes.caffeine.cache.Caffeine;
@@ -174,9 +176,9 @@ public class MemoryReinforcementService {
         String session = (sid == null || sid.isBlank()) ? "__TRANSIENT__" : sid.trim();
         Map<String, Object> m = (meta == null) ? new HashMap<>() : new HashMap<>(meta);
         m.putIfAbsent(VectorMetaKeys.META_DOC_TYPE, "MEMORY");
-
-        if (vectorPoisonGuard != null) {
-            try {
+        Runnable enqueue = () -> {
+            if (vectorPoisonGuard != null) {
+                try {
                 VectorPoisonGuard.IngestDecision dec = vectorPoisonGuard.inspectIngest(session, text, m,
                         (stage == null ? "memory.reinforcement" : stage));
                 if (dec == null || !dec.allow()) {
@@ -188,16 +190,28 @@ public class MemoryReinforcementService {
                 Map<String, Object> mm = (dec.meta() == null) ? m : dec.meta();
                 vectorStoreService.enqueue(session, payload, mm);
                 return;
-            } catch (Throwable t) {
+                } catch (Throwable t) {
                 // Fail-safe: do not enqueue on guard error (better drop than poison)
                 log.warn("[MemoryReinforcement] guard error; skip enqueue stage={} sidHash={} : {}", stage,
                         com.example.lms.trace.SafeRedactor.hashValue(String.valueOf(session)),
                         errorSummary(t));
-                return;
+                    return;
+                }
             }
-        }
-
-        vectorStoreService.enqueue(session, text, m);
+            vectorStoreService.enqueue(session, text, m);
+        };
+        if (finalizedBatch.get() != null) {
+            // Preserve the existing best-effort vector queue, after SQL/receipt commit only.
+            org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                    new org.springframework.transaction.support.TransactionSynchronization() {
+                        @Override public void afterCommit() {
+                            try { enqueue.run(); }
+                            catch (Exception failure) {
+                                MemoryReinforcementTraceSuppressions.traceSuppressed("finalizedVector.afterCommit", failure);
+                            }
+                        }
+                    });
+        } else enqueue.run();
     }
 
     // ===== [볼츠만/담금질 상수] =====
@@ -256,6 +270,10 @@ public class MemoryReinforcementService {
     private final com.example.lms.service.config.HyperparameterService hp; // ★ NEW
 
     private LoadingCache<String, Boolean> recentSnippetCache;
+    private final ThreadLocal<FinalizedBatch> finalizedBatch = new ThreadLocal<>();
+    private record FinalizedBatch(
+            com.example.lms.service.understanding.DeferredUnderstandingTask.FinalizedMemoryTask task,
+            java.util.Set<String> remembered) { }
 
     // ▼▼ 신규 DI
     private final com.example.lms.strategy.StrategyPerformanceRepository perfRepo;
@@ -300,7 +318,17 @@ public class MemoryReinforcementService {
             String sourceTag,
             double score,
             String hash) {
-        if (skipReinforceForSensitive()) {
+        upsertPendingCandidate(sid, query, payload, sourceTag, score, hash, false);
+    }
+
+    private void upsertPendingCandidate(
+            String sid,
+            String query,
+            String payload,
+            String sourceTag,
+            double score,
+            String hash, boolean strict) {
+        if (!strict && finalizedBatch.get() == null && skipReinforceForSensitive()) {
             log.debug("[MEMORY_GATE] sensitive/forceOff -> skip reinforcement");
             return;
         }
@@ -312,6 +340,8 @@ public class MemoryReinforcementService {
 
         TranslationMemory tm = memoryRepository.findBySourceHash(hash)
                 .orElseGet(() -> new TranslationMemory(hash));
+
+        if (strict && tm.getId() != null && !java.util.Objects.equals(sid, tm.getSessionId())) return;
 
         // basic fields
         tm.setSourceHash(hash);
@@ -325,6 +355,8 @@ public class MemoryReinforcementService {
         try {
             memoryRepository.save(tm);
         } catch (Exception e) {
+            if (strict || finalizedBatch.get() != null)
+                throw new IllegalStateException("understanding_local_memory_failed", e);
             log.warn("[MEMORY] Failed to save PENDING candidate: {}", errorSummary(e));
         }
     }
@@ -336,7 +368,16 @@ public class MemoryReinforcementService {
             String sourceTag,
             double score,
             String hash) {
-        if (skipReinforceForSensitive()) {
+        upsertViaRepository(sid, query, payload, sourceTag, score, hash, false);
+    }
+
+    private void upsertViaRepository(String sid,
+            String query,
+            String payload,
+            String sourceTag,
+            double score,
+            String hash, boolean strict) {
+        if (!strict && finalizedBatch.get() == null && skipReinforceForSensitive()) {
             log.debug("[MEMORY_GATE] sensitive/forceOff -> skip reinforcement");
             return;
         }
@@ -346,6 +387,9 @@ public class MemoryReinforcementService {
         // no-arg constructor that may not be present if annotation processing fails.
         TranslationMemory tm = memoryRepository.findBySourceHash(hash)
                 .orElseGet(() -> new TranslationMemory(hash));
+
+        if (strict && tm.getId() != null && !java.util.Objects.equals(sid, tm.getSessionId())) return;
+        if (strict) { tm.setQuery(query); tm.setContent(payload); }
 
         if (tm.getId() == null) {
             tm.setSourceHash(hash);
@@ -950,26 +994,91 @@ public class MemoryReinforcementService {
         log.debug("[MEMORY_GATE] AutoLearn validation sample stored as PENDING sidHash={} score={}", com.example.lms.trace.SafeRedactor.hashValue(String.valueOf(sid)), finalScore);
     }
 
+    /** Capture while the original request policy is present; deferred workers never reconstruct it. */
+    public boolean understandingMemoryApproved() {
+        return memoryEnabled && !skipReinforceForSensitive();
+    }
+
+    /** Configuration veto for an already-approved background task, without request ThreadLocals. */
+    public boolean finalizedMemoryEnabled() { return memoryEnabled; }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void withFinalizedBatch(
+            com.example.lms.service.understanding.DeferredUnderstandingTask.FinalizedMemoryTask task, Runnable writes) {
+        if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive())
+            throw new IllegalStateException("finalized_memory_transaction_required");
+        if (!memoryEnabled || !task.memorySaveAllowed() || !task.sensitiveMemoryApproved()
+                || task.memoryMode() != MemoryMode.FULL || task.guardProfile() == GuardProfile.PROFILE_FREE
+                || task.guardProfile() == GuardProfile.WILD) throw new com.example.lms.jobs.JobService.DerivedRejected();
+        if (finalizedBatch.get() != null) throw new IllegalStateException("nested_finalized_memory_batch");
+        finalizedBatch.set(new FinalizedBatch(task, new java.util.HashSet<>()));
+        try { writes.run(); } finally { finalizedBatch.remove(); }
+    }
+
+    /** Keep the existing general-row policy; F01 localOnly and its body initialization are not reused. */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void reinforceFinalizedLocal(
+            com.example.lms.service.understanding.DeferredUnderstandingTask.FinalizedMemoryTask task,
+            String query, String snippet, String sourceTag, double score, MemoryGateProfile gate) {
+        if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()
+                || finalizedBatch.get() == null || finalizedBatch.get().task() != task)
+            throw new IllegalStateException("finalized_memory_batch_required");
+        if (!("ASSISTANT".equals(sourceTag) || "UNDERSTANDING".equals(sourceTag)))
+            throw new com.example.lms.jobs.JobService.DerivedRejected();
+        if (!StringUtils.hasText(snippet)) return;
+        String text = gate == null ? snippet : snippet.trim();
+        if (gate != null) {
+            if ("정보 없음".equals(text)) return;
+            boolean weak = com.example.lms.service.guard.EvidenceAwareGuard.looksWeak(text);
+            boolean template = com.example.lms.service.guard.EvidenceAwareGuard.looksNoEvidenceTemplate(text);
+            switch (gate) {
+                case HARD -> { if (weak || template || missingCitation(text)) return; }
+                case BALANCED -> { if (weak && missingCitation(text)) score *= 0.5; }
+                case RELAXED -> { if (isHighRiskContent(query, text)) return; if (weak) score *= 0.4; }
+            }
+        }
+        reinforceWithSnippetCore("chat-" + task.sessionId(), query, text, sourceTag, score, null, false);
+    }
+
     @Transactional
     public void reinforceWithSnippet(String sessionId,
             String query,
             String snippet,
             String sourceTag,
             double score) {
-        final boolean blockVectorStore = ("ASSISTANT".equalsIgnoreCase(sourceTag) || "LLM".equalsIgnoreCase(sourceTag));
+        reinforceWithSnippetCore(sessionId, query, snippet, sourceTag, score, null, false);
+    }
+
+    /** B already owns a verified source/receipt transaction. No vectors or request ThreadLocal policy. */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void reinforceUnderstandingLocal(com.example.lms.service.understanding.DeferredUnderstandingTask task,
+            String question, String snippet, double score) {
+        if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive())
+            throw new IllegalStateException("understanding_local_transaction_required");
+        java.util.Objects.requireNonNull(task);
+        if (!task.sensitiveMemoryApproved()) throw new com.example.lms.jobs.JobService.DerivedRejected();
+        reinforceWithSnippetCore("chat-" + task.sessionId(), question, snippet, "UNDERSTANDING", score,
+                task.guardProfile(), true);
+    }
+
+    private void reinforceWithSnippetCore(String sessionId, String query, String snippet, String sourceTag,
+            double score, GuardProfile approvedProfile, boolean localOnly) {
+        FinalizedBatch batch = finalizedBatch.get();
+        final boolean blockVectorStore = localOnly || ("ASSISTANT".equalsIgnoreCase(sourceTag) || "LLM".equalsIgnoreCase(sourceTag));
         // [Jammini No-Memory Guard]
         if (!memoryEnabled) {
             log.debug("[Memory] Disabled. Skipping reinforcement for sessionHash={}", com.example.lms.trace.SafeRedactor.hashValue(String.valueOf(sessionId)));
             return;
         }
 
-        if (skipReinforceForSensitive()) {
+        if (!localOnly && batch == null && skipReinforceForSensitive()) {
             log.debug("[MEMORY_GATE] sensitive/forceOff -> skip reinforcement");
             return;
         }
 
         // 신규 GuardProfile 기반 메모리 비활성화 모드
-        GuardProfile profile = guardProfileProps.currentProfile();
+        GuardProfile profile = localOnly ? approvedProfile
+                : batch != null ? batch.task().guardProfile() : guardProfileProps.currentProfile();
         if (profile == GuardProfile.PROFILE_FREE) {
             log.debug("[MEMORY_GATE] FREE profile → reinforcement disabled for sessionHash={}", com.example.lms.trace.SafeRedactor.hashValue(String.valueOf(sessionId)));
             return;
@@ -1015,15 +1124,6 @@ public class MemoryReinforcementService {
             log.debug("[MEMORY_MODE] skip search-summary/evidence-list style snippet");
             return;
         }
-        // [SOFTENED POLICY]
-        // looksWeak() is now advisory only. We log a warning but proceed with storage.
-        // Rationale: In practice, many valid game/subculture answers (e.g., "Furina is
-        // a 5-star...")
-        // were incorrectly classified as weak, causing memory loss and repeated "no
-        // information" loops.
-        //
-        // Future improvement: Add domain-specific weak detection (medical/legal vs. pop
-        // culture).
         boolean weak = com.example.lms.service.guard.EvidenceAwareGuard.looksWeak(trimmedSnippet);
         // [ADD] Force Save: 점수 0.9+ 고신뢰 응답은 weak 여부 상관없이 저장
         boolean isHighConfidence = (score >= 0.90);
@@ -1033,7 +1133,7 @@ public class MemoryReinforcementService {
             }
             String sid = org.springframework.util.StringUtils.hasText(sessionId) ? sessionId : "__TRANSIENT__";
             String hash = sha1(snippet);
-            upsertViaRepository(sid, query, trimmedSnippet, sourceTag, score, hash);
+            upsertViaRepository(sid, query, trimmedSnippet, sourceTag, score, hash, localOnly);
             try {
                 if (!blockVectorStore) {
                     int citationCount = detectCitationCount(snippet);
@@ -1047,15 +1147,17 @@ public class MemoryReinforcementService {
             return; // 이후 로직 스킵
         }
 
-        boolean isSubculture = trimmedSnippet.toLowerCase(java.util.Locale.ROOT)
-                .matches(".*(원신|genshin|마비카|푸리나|게임|애니|만화|캐릭터).*");
-        if (weak && !isSubculture) {
+        boolean isGameSnippet = lowerSnippet.matches(".*(원신|genshin|마비카|푸리나|게임).*")
+                || (lowerSnippet.matches(".*캐릭터.*")
+                        && new QueryDomainClassifier().classify(query) == QueryDomain.GAME);
+        boolean isGameSource = sourceTag != null && sourceTag.toLowerCase(Locale.ROOT).contains("game");
+        if (weak && !isGameSnippet) {
             if (saveWeakAsPending && score >= pendingMinScore) {
                 String sid = org.springframework.util.StringUtils.hasText(sessionId) ? sessionId : "__TRANSIENT__";
                 String safePayload = trimmedSnippet == null ? "" : trimmedSnippet.trim();
                 if (!safePayload.isBlank()) {
                     String hash = sha1(safePayload);
-                    upsertPendingCandidate(sid, query, safePayload, sourceTag, score, hash);
+                    upsertPendingCandidate(sid, query, safePayload, sourceTag, score, hash, localOnly);
                     log.info("[MEMORY] Stored WEAK snippet as PENDING (score={}, sidHash={})", score, com.example.lms.trace.SafeRedactor.hashValue(String.valueOf(sid)));
                 }
             } else {
@@ -1063,9 +1165,8 @@ public class MemoryReinforcementService {
             }
             return;
         }
-        if (weak && isSubculture) {
-            // 서브컬처/게임 도메인은 weak도 허용
-            log.debug("[MEMORY] Subculture domain: storing WEAK snippet (relaxed policy)");
+        if (weak && isGameSnippet) {
+            log.debug("[MEMORY] Game snippet: storing WEAK snippet (relaxed policy)");
         }
         // ═══════════════════════════════════════════════════════════
         // GATE 1: Negative Answer Filter (부정 응답 차단)
@@ -1119,7 +1220,7 @@ public class MemoryReinforcementService {
             String mode = (citationGateMode == null ? "SOFT" : citationGateMode);
 
             // 현재 GuardProfile 확인 (FREE 프로파일은 reinforceWithSnippet 초입에서 이미 차단)
-            GuardProfile profileForCitation = guardProfileProps.currentProfile();
+            GuardProfile profileForCitation = batch != null ? batch.task().guardProfile() : guardProfileProps.currentProfile();
             // 의료/공공/PII 질의 감지 (NaverSearchService 유틸과 동일 패턴)
             boolean strictDomain = query != null &&
                     query.toLowerCase().matches(".*(병원|의료|의사|전문의|교수|대학교|학과|연구실|공공기관|정부|학회).*");
@@ -1134,13 +1235,8 @@ public class MemoryReinforcementService {
                 }
                 log.info("[MEMORY_GATE] citation signal detected (STRICT mode) → allowing reinforcement");
             } else {
-                // 서브컬처/게임 도메인 감지 (sourceTag 또는 snippet 내용 기반)
-                // [FIX] 변수명 충돌 해결: GATE 1의 isSubculture 와 구분하기 위해 로컬 변수 이름 변경
-                boolean isSubcultureInGate = (sourceTag != null && sourceTag.toLowerCase(Locale.ROOT).contains("game"))
-                        || trimmedSnippet.toLowerCase(Locale.ROOT).matches(".*(원신|genshin|마비카|푸리나|캐릭터|게임|애니|만화).*");
-
-                // HARD 모드: 일반 도메인에만 적용, 서브컬처는 완화
-                if (!hasCitationSignal && !isSubcultureInGate) {
+                boolean isGameEvidence = isGameSource || isGameSnippet;
+                if (!hasCitationSignal && !isGameEvidence) {
                     if (progressiveMemoryMode) {
                         // Progressive + PROFILE_MEMORY: citation 없더라도 페널티만 주고 저장
                         log.info(
@@ -1149,9 +1245,9 @@ public class MemoryReinforcementService {
                         log.info("[MEMORY_GATE] HARD mode: missing explicit citation → skip reinforcement");
                         return;
                     }
-                } else if (!hasCitationSignal && isSubcultureInGate) {
+                } else if (!hasCitationSignal && isGameEvidence) {
                     log.info(
-                            "[MEMORY_GATE] Subculture domain: allowing reinforcement without citation (relaxed policy)");
+                            "[MEMORY_GATE] Game evidence: allowing reinforcement without citation (relaxed policy)");
                     // 점수 감쇠 없이 그대로 진행
                 } else {
                     log.info("[MEMORY_GATE] HARD/SOFT mode: citation signal detected → normal scoring");
@@ -1163,43 +1259,40 @@ public class MemoryReinforcementService {
         // GATE 3: Score Threshold (모드 기반 조정)
         // - CONSERVATIVE: 기존 로직 유지
         // - EXPLORE:
-        // * 서브컬처/게임/위키 스타일 질의 → 점수와 citation 부족에 관계없이 대부분 저장
+        // * 게임/위키 스타일 질의 → 점수와 citation 부족에 관계없이 대부분 저장
         // * 일반 도메인 → score >= lowScoreCutoff 일 때만 저장
         // ═══════════════════════════════════════════════════════════
         String modeForReinforce = reinforcementMode == null ? "CONSERVATIVE" : reinforcementMode;
         boolean exploreMode = "EXPLORE".equalsIgnoreCase(modeForReinforce);
 
-        boolean isSubcultureDomain = (sourceTag != null && sourceTag.toLowerCase(Locale.ROOT).contains("game")) ||
-                trimmedSnippet.toLowerCase(Locale.ROOT).matches(
-                        ".*(원신|genshin|마비카|푸리나|캐릭터|게임|애니|만화|위키|나무위키|" +
-                                "hoyo|hoyoverse|스냅드래곤|chipset|리뷰|벤치마크|블로그).*");
+        boolean hasRelaxedScoreCutoff = isGameSource || isGameSnippet || lowerSnippet.matches(
+                ".*(위키|hoyo|스냅드래곤|chipset|리뷰|벤치마크|블로그).*");
         if (!exploreMode) {
-            // 🔥 서브컬처도 낮은 컷오프 적용
-            double effectiveCutoff = isSubcultureDomain
+            double effectiveCutoff = hasRelaxedScoreCutoff
                     ? Math.min(lowScoreCutoff, 0.15) // 🔥 0.3 → 0.15
                     : lowScoreCutoff;
 
-            if (score < effectiveCutoff || !shouldStore(snippet)) {
+            if (score < effectiveCutoff || !shouldStore(snippet, !localOnly)) {
                 log.debug("[Reinforce] skip store (score < cutoff or bad snippet). " +
                         "score={}, cutoff={}", score, effectiveCutoff);
                 return;
             }
         } else {
-            if (!isSubcultureDomain) {
-                if (score < lowScoreCutoff || !shouldStore(snippet)) {
+            if (!hasRelaxedScoreCutoff) {
+                if (score < lowScoreCutoff || !shouldStore(snippet, !localOnly)) {
                     log.debug(
-                            "[Reinforce][EXPLORE] skip store (non-subculture, score < cutoff or bad snippet). score={}, cutoff={}",
+                            "[Reinforce][EXPLORE] skip store (score < cutoff or bad snippet). score={}, cutoff={}",
                             score, lowScoreCutoff);
                     return;
                 }
             } else {
-                // EXPLORE + Subculture: 길이가 너무 짧은 경우만 차단하고 나머지는 저장
+                // 완화된 기준에서도 너무 짧은 답변은 저장하지 않는다.
                 if (trimmedSnippet.length() < Math.max(10, minContentLength / 2)) {
-                    log.debug("[Reinforce][EXPLORE] skip very short subculture snippet. len={}, minLen={}",
+                    log.debug("[Reinforce][EXPLORE] skip very short snippet. len={}, minLen={}",
                             trimmedSnippet.length(), minContentLength);
                     return;
                 }
-                log.info("[Reinforce][EXPLORE] subculture snippet accepted even with low score. score={}, cutoff={}",
+                log.info("[Reinforce][EXPLORE] snippet accepted with relaxed cutoff. score={}, cutoff={}",
                         score, lowScoreCutoff);
             }
         }
@@ -1212,6 +1305,9 @@ public class MemoryReinforcementService {
         // snippet's hash.
         TranslationMemory tm = memoryRepository.findBySourceHash(hash)
                 .orElseGet(() -> new TranslationMemory(hash));
+
+        if (localOnly && tm.getId() != null && !java.util.Objects.equals(sid, tm.getSessionId())) return;
+        if (localOnly) { tm.setQuery(query); tm.setContent(trimmedSnippet); tm.setSourceTag(sourceTag); }
 
         if (tm.getId() == null) {
             tm.setSourceHash(hash);
@@ -1261,13 +1357,22 @@ public class MemoryReinforcementService {
             memoryRepository.save(tm);
         }
         // 저장 후에는 “봤다”로 마킹 → 이후 동일 스니펫은 shouldStore에서 중복으로 필터
-        try {
-            if (recentSnippetCache != null) {
-                recentSnippetCache.put(hash, Boolean.TRUE);
+        Runnable remember = () -> {
+            try {
+                if (recentSnippetCache != null) {
+                    recentSnippetCache.put(hash, Boolean.TRUE);
+                }
+            } catch (Exception ignore) {
+                MemoryReinforcementTraceSuppressions.traceSuppressed("recentSnippetCache.put", ignore);
             }
-        } catch (Exception ignore) {
-            MemoryReinforcementTraceSuppressions.traceSuppressed("recentSnippetCache.put", ignore);
-        }
+        };
+        if (localOnly || batch != null) {
+            if (batch != null) batch.remembered().add(hash);
+            org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                    new org.springframework.transaction.support.TransactionSynchronization() {
+                        @Override public void afterCommit() { remember.run(); }
+                    });
+        } else remember.run();
         // + 벡터 색인 큐에 적재(예외 무시)
         try {
             if (!blockVectorStore) {
@@ -1545,12 +1650,16 @@ public class MemoryReinforcementService {
     }
 
     // 간단한 보관 전 품질 게이트(너무 짧은/중복성 높은 스니펫 차단)
-    private boolean shouldStore(String text) {
+    private boolean shouldStore(String text) { return shouldStore(text, true); }
+
+    private boolean shouldStore(String text, boolean useRecentCache) {
         String s = text.trim();
         if (s.length() < 40)
             return false; // 너무 짧음 → 노이즈
-        if (recentSnippetCache != null) { // 최근 중복 방지(있으면)
+        if (useRecentCache && recentSnippetCache != null) { // 최근 중복 방지(있으면)
             String h = storageHashFromSnippet(s);
+            FinalizedBatch batch = finalizedBatch.get();
+            if (batch != null && batch.remembered().contains(h)) return false;
             // 캐시에 "이미 본" 기록이 있을 때만 중복으로 간주
             if (Boolean.TRUE.equals(recentSnippetCache.getIfPresent(h)))
                 return false;
@@ -1768,22 +1877,5 @@ public class MemoryReinforcementService {
         stats.put("saveWeakAsPending", saveWeakAsPending);
         stats.put("pendingMinScore", pendingMinScore);
         return stats;
-    }
-    /*
-     * =========================================================
-     * 이하, 기존 서비스 내부 유틸/메서드 유지
-     * - normalizeSessionId(...)
-     * - isStableSid(...)
-     * - storageHashFromSnippet(...)
-     * - upsertViaRepository(...)
-     * - reward(...)
-     * - etc.
-     * =========================================================
-     */
-
-    private boolean isSubcultureContent(String query, String content) {
-        String s = ((query == null ? "" : query) + " " + (content == null ? "" : content))
-                .toLowerCase(java.util.Locale.ROOT);
-        return s.matches(".*(원신|genshin|마비카|푸리나|스타레일|붕괴|게임|애니|만화|캐릭터|공략).*");
     }
 }

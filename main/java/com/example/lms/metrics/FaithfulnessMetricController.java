@@ -92,13 +92,9 @@ public class FaithfulnessMetricController {
     }
 
     private void putHarmonyScore(Map<String, Object> out) {
-        double cached = readDouble("harmony.score.lastComputed", -1.0d);
-        if (cached >= 0.0d) {
-            out.put("harmony.score", cached);
-            return;
-        }
         if (harmonyScoreEngine == null) {
-            out.put("harmony.score", "evidence_needed:harmony_engine_unavailable");
+            double cached = readDouble("harmony.score.lastComputed", -1.0d);
+            out.put("harmony.score", cached >= 0.0d ? cached : "evidence_needed:harmony_engine_unavailable");
             return;
         }
         try {

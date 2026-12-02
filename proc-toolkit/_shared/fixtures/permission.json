@@ -1,0 +1,62 @@
+{
+  "case": "permission",
+  "processes": [
+    {
+      "pid": 4,
+      "ppid": 0,
+      "name": "System",
+      "priority": 8,
+      "thread_count": 100,
+      "uid": "S-1-5-18",
+      "alive": true
+    },
+    {
+      "pid": 400,
+      "ppid": 4,
+      "name": "ok.exe",
+      "priority": 8,
+      "thread_count": 2,
+      "uid": "S-1-5-21-400",
+      "alive": true
+    }
+  ],
+  "connections": [
+    {
+      "proto": "tcp",
+      "local_addr": "0.0.0.0",
+      "local_port": 135,
+      "remote_addr": "0.0.0.0",
+      "remote_port": 0,
+      "state": "Listen",
+      "pid": 4
+    },
+    {
+      "proto": "tcp",
+      "local_addr": "127.0.0.1",
+      "local_port": 18080,
+      "remote_addr": "0.0.0.0",
+      "remote_port": 0,
+      "state": "Listen",
+      "pid": 400
+    }
+  ],
+  "access_denied_pids": [
+    4
+  ],
+  "raw_errors": [
+    {
+      "text": "Access is denied when opening process 4 (WinError 5)",
+      "pid": 4,
+      "code": 5
+    }
+  ],
+  "hang_ms": 0,
+  "expected": {
+    "must_error_classes": [
+      "permission"
+    ],
+    "denied_pids": [
+      4
+    ]
+  }
+}

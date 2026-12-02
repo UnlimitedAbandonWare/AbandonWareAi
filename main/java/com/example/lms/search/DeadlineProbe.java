@@ -58,7 +58,7 @@ public final class DeadlineProbe {
             }
         } catch (RuntimeException ignored) {
             // debug telemetry only — never break the request path
-        }
+        System.getLogger(DeadlineProbe.class.getName()).log(System.Logger.Level.DEBUG,"deadline probe record skipped; telemetry only",ignored);}
     }
 
     /** Ordered events recorded so far for this request; empty when none. */

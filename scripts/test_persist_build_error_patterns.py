@@ -617,6 +617,211 @@ class PersistBuildErrorPatternsTest(unittest.TestCase):
         )
         self.assertFalse(orphaned_temps, "temporary top-level JSON was not cleaned")
 
+    def test_main_repeat_runs_are_idempotent_and_update_when_log_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            logs = root / "build-logs"
+            logs.mkdir()
+            compile_log = logs / "compile.log"
+            compile_log.write_text("cannot find symbol\n", encoding="utf-8")
+            previous_cwd = Path.cwd()
+            try:
+                os.chdir(root)
+                for _ in range(3):
+                    stdout = io.StringIO()
+                    with mock.patch.object(sys, "argv", ["persist_build_error_patterns.py"]):
+                        with contextlib.redirect_stdout(stdout):
+                            persist_build_error_patterns.main()
+                first_art = json.loads((root / "BUILD_ERROR_PATTERNS.json").read_text(encoding="utf-8"))
+                self.assertEqual(1, first_art["aggregated_counts"]["java.cannot_find_symbol"])
+                self.assertEqual(1, len(first_art["sources"]))
+
+                compile_log.write_text("cannot find symbol\ncannot find symbol\nincompatible types\n", encoding="utf-8")
+                stdout = io.StringIO()
+                with mock.patch.object(sys, "argv", ["persist_build_error_patterns.py"]):
+                    with contextlib.redirect_stdout(stdout):
+                        persist_build_error_patterns.main()
+                updated_art = json.loads((root / "BUILD_ERROR_PATTERNS.json").read_text(encoding="utf-8"))
+                self.assertEqual(2, updated_art["aggregated_counts"]["java.cannot_find_symbol"])
+                self.assertEqual(1, updated_art["aggregated_counts"]["java.incompatible_types"])
+            finally:
+                os.chdir(previous_cwd)
+
+    def test_main_legacy_v1_db_upgrades_and_reflects_log_growth_before_first_v2_scan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            logs = root / "build-logs"
+            logs.mkdir()
+            compile_log = logs / "compile.log"
+            compile_log.write_text("cannot find symbol\n", encoding="utf-8")
+            source_id = persist_build_error_patterns._safe_source_reference(
+                persist_build_error_patterns._source_reference(root, compile_log)
+            )
+            db_dir = root / ".build"
+            db_dir.mkdir()
+            legacy_db = {
+                "generated_at": "2026-09-01T00:00:00Z",
+                "sources_scanned": [source_id],
+                "aggregated_counts": {"java.cannot_find_symbol": 1},
+                "examples": {"java.cannot_find_symbol": []},
+            }
+            (db_dir / "error_patterns_db.json").write_text(
+                json.dumps(legacy_db), encoding="utf-8"
+            )
+            previous_cwd = Path.cwd()
+            try:
+                os.chdir(root)
+                # Log grows from 1 -> 2 before the first v2 scan runs.
+                compile_log.write_text("cannot find symbol\ncannot find symbol\n", encoding="utf-8")
+                with mock.patch.object(sys, "argv", ["persist_build_error_patterns.py"]):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        persist_build_error_patterns.main()
+                first_art = json.loads((root / "BUILD_ERROR_PATTERNS.json").read_text(encoding="utf-8"))
+                self.assertEqual(2, first_art["aggregated_counts"]["java.cannot_find_symbol"])
+
+                # Repeat run without changes stays idempotent at 2.
+                with mock.patch.object(sys, "argv", ["persist_build_error_patterns.py"]):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        persist_build_error_patterns.main()
+                second_art = json.loads((root / "BUILD_ERROR_PATTERNS.json").read_text(encoding="utf-8"))
+                self.assertEqual(2, second_art["aggregated_counts"]["java.cannot_find_symbol"])
+
+                # Subsequent growth 2 -> 3 updates total cleanly to 3.
+                compile_log.write_text(
+                    "cannot find symbol\ncannot find symbol\ncannot find symbol\n",
+                    encoding="utf-8",
+                )
+                with mock.patch.object(sys, "argv", ["persist_build_error_patterns.py"]):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        persist_build_error_patterns.main()
+                third_art = json.loads((root / "BUILD_ERROR_PATTERNS.json").read_text(encoding="utf-8"))
+                self.assertEqual(3, third_art["aggregated_counts"]["java.cannot_find_symbol"])
+            finally:
+                os.chdir(previous_cwd)
+
+    def test_main_legacy_multi_source_v1_shrink_reconciles_to_zero_when_emptied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            logs = root / "build-logs"
+            logs.mkdir()
+            log_a = logs / "a.log"
+            log_b = logs / "b.log"
+            log_a.write_text("cannot find symbol\n" * 3, encoding="utf-8")
+            log_b.write_text("cannot find symbol\n" * 2, encoding="utf-8")
+            sid_a = persist_build_error_patterns._safe_source_reference(
+                persist_build_error_patterns._source_reference(root, log_a)
+            )
+            sid_b = persist_build_error_patterns._safe_source_reference(
+                persist_build_error_patterns._source_reference(root, log_b)
+            )
+            db_dir = root / ".build"
+            db_dir.mkdir()
+            (db_dir / "error_patterns_db.json").write_text(
+                json.dumps(
+                    {
+                        "generated_at": "2026-09-01T00:00:00Z",
+                        "sources_scanned": [sid_a, sid_b],
+                        "aggregated_counts": {"java.cannot_find_symbol": 5},
+                        "examples": {"java.cannot_find_symbol": []},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            previous_cwd = Path.cwd()
+            try:
+                os.chdir(root)
+                log_a.write_text("cannot find symbol\n" * 2, encoding="utf-8")
+                log_b.write_text("cannot find symbol\n", encoding="utf-8")
+                with mock.patch.object(sys, "argv", ["persist_build_error_patterns.py"]):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        persist_build_error_patterns.main()
+                after_shrink = json.loads((root / "BUILD_ERROR_PATTERNS.json").read_text(encoding="utf-8"))
+                self.assertEqual(3, after_shrink["aggregated_counts"]["java.cannot_find_symbol"])
+
+                log_a.write_text("", encoding="utf-8")
+                log_b.write_text("", encoding="utf-8")
+                for _ in range(2):
+                    with mock.patch.object(sys, "argv", ["persist_build_error_patterns.py"]):
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            persist_build_error_patterns.main()
+                after_empty = json.loads((root / "BUILD_ERROR_PATTERNS.json").read_text(encoding="utf-8"))
+                self.assertEqual(0, after_empty["aggregated_counts"]["java.cannot_find_symbol"])
+            finally:
+                os.chdir(previous_cwd)
+
+    def test_merge_repeat_with_same_source_contributions_is_idempotent(self):
+        zero = {key: 0 for key in persist_build_error_patterns.LOG_PATTERNS}
+        counts_one = dict(zero)
+        counts_one["java.cannot_find_symbol"] = 2
+        counts_two = dict(zero)
+        counts_two["gradle.build_failed"] = 1
+        contribs = {
+            f"source_sha256:{'a' * 64}": {
+                "content_sha256": "a" * 64,
+                "counts": counts_one,
+            },
+            f"source_sha256:{'b' * 64}": {
+                "content_sha256": "b" * 64,
+                "counts": counts_two,
+            },
+        }
+        sources = list(contribs.keys())
+        empty_examples = {key: [] for key in persist_build_error_patterns.LOG_PATTERNS}
+
+        merged = {}
+        for _ in range(3):
+            merged = persist_build_error_patterns.merge_db(
+                merged,
+                dict(zero),
+                empty_examples,
+                sources,
+                source_contributions=contribs,
+            )
+
+        self.assertEqual(2, merged["aggregated_counts"]["java.cannot_find_symbol"])
+        self.assertEqual(1, merged["aggregated_counts"]["gradle.build_failed"])
+        self.assertEqual(2, len(merged["sources_scanned"]))
+        self.assertEqual(2, len(merged["source_contributions"]))
+
+    def test_merge_sanitizes_non_hex_content_sha256_markers(self):
+        marker = "SYNTHETIC_PRIVATE_MARKER"
+        valid_hex = "a" * 64
+        zero_counts = {key: 0 for key in persist_build_error_patterns.LOG_PATTERNS}
+        empty_examples = {key: [] for key in persist_build_error_patterns.LOG_PATTERNS}
+        existing = {
+            "sources_scanned": [f"source_sha256:{valid_hex}"],
+            "aggregated_counts": {},
+            "source_contributions": {
+                f"source_sha256:{valid_hex}": {
+                    "content_sha256": marker,
+                    "counts": {},
+                }
+            },
+            "examples": {},
+        }
+        incoming_contribs = {
+            f"source_sha256:{'b' * 64}": {
+                "content_sha256": f"INVALID_{marker}",
+                "counts": dict(zero_counts),
+            },
+            f"source_sha256:{'c' * 64}": {
+                "content_sha256": valid_hex.upper(),
+                "counts": dict(zero_counts),
+            },
+        }
+        merged = persist_build_error_patterns.merge_db(
+            existing,
+            zero_counts,
+            empty_examples,
+            list(incoming_contribs.keys()),
+            source_contributions=incoming_contribs,
+        )
+        serialized = json.dumps(merged)
+        self.assertNotIn(marker, serialized)
+        self.assertEqual("", merged["source_contributions"][f"source_sha256:{valid_hex}"]["content_sha256"])
+        self.assertEqual("", merged["source_contributions"][f"source_sha256:{'b' * 64}"]["content_sha256"])
+        self.assertEqual(valid_hex, merged["source_contributions"][f"source_sha256:{'c' * 64}"]["content_sha256"])
+
 
 if __name__ == "__main__":
     unittest.main()

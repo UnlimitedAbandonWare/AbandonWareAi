@@ -1,0 +1,72 @@
+{
+  "evidenceSnapshotHash": "a4709cba844ab8993b486823db03417dd5d42d6d9a756e4c41bb89a5be5f7b6b",
+  "canonicalQueryCount": 3,
+  "processMode": "single-agent-logical-roles",
+  "packets": [
+    {
+      "packetType": "POSITIVE_QUERY",
+      "scenarioIds": [
+        "ordinary-unqualified-FORCE_LIGHT",
+        "existing-AUTO",
+        "explicit-or-high-risk",
+        "other-search-modes"
+      ],
+      "decisiveEvidence": [
+        "request-bound-policy-and-prompt",
+        "current-canonical-source",
+        "existing-plan-and-hard-controls",
+        "targeted-red"
+      ],
+      "candidate": "Allow the existing low-risk identity plan predicate to cover FORCE_LIGHT."
+    },
+    {
+      "packetType": "NEGATIVE_QUERY",
+      "scenarioIds": [
+        "ordinary-unqualified-FORCE_LIGHT",
+        "existing-AUTO",
+        "explicit-or-high-risk",
+        "other-search-modes"
+      ],
+      "counterexamples": [
+        "An explicit official-source request or sensitive query must retain the safe plan.",
+        "An unrelated provider timeout can still prevent useful evidence.",
+        "Do not use fallback snippets as citations without the existing gates."
+      ],
+      "disconfirmingProbe": "Run explicit source, evidence-only, strict verification, sensitive, OFF and FORCE_DEEP tests and inspect the same public runtime."
+    },
+    {
+      "packetType": "NEUTRAL_QUERY",
+      "forwardVerdict": "APPLY",
+      "reverseVerdict": "APPLY",
+      "forwardDecisiveEvidenceIds": [
+        "request-bound-policy-and-prompt",
+        "current-canonical-source",
+        "existing-plan-and-hard-controls",
+        "targeted-red"
+      ],
+      "reverseDecisiveEvidenceIds": [
+        "request-bound-policy-and-prompt",
+        "current-canonical-source",
+        "existing-plan-and-hard-controls",
+        "targeted-red"
+      ],
+      "orderStable": true,
+      "verdict": "APPLY",
+      "scoreInputs": {
+        "evidenceStrength": 1,
+        "causalStrength": 0.9,
+        "verificationFeasibility": 1,
+        "userValue": 1,
+        "reversibility": 1,
+        "costEfficiency": 1,
+        "timeFit": 1,
+        "blastRadius": 0,
+        "ambiguity": 0.1,
+        "authorityOrSafetyExpansion": 0
+      },
+      "goalScore": 97,
+      "nextSingleProof": "Run the target AUTO and FORCE_LIGHT scenarios and existing retrieval and release guards; verify public trace and citations."
+    }
+  ],
+  "nextWorkflow": "existing-source-owner-guard"
+}

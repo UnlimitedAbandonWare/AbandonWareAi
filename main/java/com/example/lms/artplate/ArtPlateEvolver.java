@@ -41,7 +41,24 @@ public class ArtPlateEvolver {
             double match,
             double latencyPenalty,
             double errorPenalty,
-            int samples) {
+            int heuristicMass,
+            int samples,
+            double verifiedGain) {
+
+        // The legacy seven-argument form carries request heuristics, never A/B samples.
+        public ScoreCard(double authority, double novelty, double fusionDiversity,
+                         double match, double latencyPenalty, double errorPenalty,
+                         int heuristicMass) {
+            this(authority, novelty, fusionDiversity, match, latencyPenalty, errorPenalty,
+                    Math.max(0, heuristicMass), 0, Double.NaN);
+        }
+
+        public static ScoreCard measured(double authority, double novelty, double fusionDiversity,
+                                         double match, double latencyPenalty, double errorPenalty,
+                                         int samples, double verifiedGain) {
+            return new ScoreCard(authority, novelty, fusionDiversity, match, latencyPenalty,
+                    errorPenalty, 0, Math.max(0, samples), verifiedGain);
+        }
 
         public double composite() {
             double score = 0.30d * clamp01(authority)
@@ -325,7 +342,10 @@ public class ArtPlateEvolver {
         if (candidate != null) {
             TraceStore.put("moe.evolver.candidate.id", safeLabel(candidate.id(), "unknown"));
         }
+        TraceStore.put("artplate.scorecard.heuristicMass", card == null ? 0 : Math.max(0, card.heuristicMass()));
         TraceStore.put("artplate.scorecard.samples", card == null ? 0 : Math.max(0, card.samples()));
+        TraceStore.put("artplate.scorecard.gainVerified", card != null
+                && Double.isFinite(card.verifiedGain()) && card.verifiedGain() > 0.0d);
         TraceStore.put("artplate.scorecard.authority", card == null ? 0.0d : clamp01(card.authority()));
         TraceStore.put("artplate.scorecard.match", card == null ? 0.0d : clamp01(card.match()));
         String guardReason = adoptionGateReason(candidate, card);
@@ -433,6 +453,9 @@ public class ArtPlateEvolver {
         }
         if (clamp01(safeCard.match()) < 0.50d) {
             return "citation_gate_failed";
+        }
+        if (!Double.isFinite(safeCard.verifiedGain()) || safeCard.verifiedGain() <= 0.0d) {
+            return "verified_gain_missing";
         }
         return "";
     }

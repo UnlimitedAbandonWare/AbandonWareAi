@@ -28,6 +28,15 @@ public class AdminTokenGuardFilter extends OncePerRequestFilter {
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
         String path = normalizedPath(request);
+        if (path.equals("/api/chatgpt-oauth/recovery") || path.startsWith("/api/chatgpt-oauth/recovery/")) {
+            // Renewal needs the real signed-in principal, including in prototype mode.
+            return true;
+        }
+        // Prototype-open mode (docs/PROTOTYPE_AUTH.md): cover every path so the
+        // admin authentication below is installed for all requests on this chain.
+        if (interceptor.isProtoOpen()) {
+            return false;
+        }
         return !(path.equals("/api/settings")
                 || path.startsWith("/api/settings/")
                 || path.equals("/admin")
@@ -79,9 +88,9 @@ public class AdminTokenGuardFilter extends OncePerRequestFilter {
         } catch (Exception ex) {
             throw new ServletException(ex);
         }
-        if (interceptor.isPresentedTokenAuthorized(request)) {
+        if (interceptor.isProtoOpen() || interceptor.isPresentedTokenAuthorized(request)) {
             var auth = new UsernamePasswordAuthenticationToken(
-                    "admin-token",
+                    interceptor.isProtoOpen() ? "proto-open" : "admin-token",
                     null,
                     List.of(new SimpleGrantedAuthority("ROLE_ADMIN")));
             SecurityContextHolder.getContext().setAuthentication(auth);

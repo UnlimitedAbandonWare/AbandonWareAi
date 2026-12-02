@@ -11,7 +11,6 @@ const root = path.resolve(__dirname, '..');
 const webMvcConfigPath = path.join(root, 'main', 'java', 'com', 'example', 'lms', 'config', 'WebMvcConfig.java');
 const chatUiViewConfigPath = path.join(root, 'main', 'java', 'com', 'example', 'lms', 'config', 'ChatUiViewConfig.java');
 const staleWebMvcViewTestPath = path.join(root, 'src', 'test', 'java', 'com', 'example', 'lms', 'config', 'WebMvcConfigChatUiViewTest.java');
-const chatUiViewTestPath = path.join(root, 'src', 'test', 'java', 'com', 'example', 'lms', 'config', 'ChatUiViewConfigTest.java');
 const focusedChatUiTestPath = path.join(root, 'src', 'chatUiTest', 'java', 'com', 'example', 'lms', 'config', 'ChatUiViewConfigFocusedTest.java');
 const gradleBuildPath = path.join(root, 'build.gradle.kts');
 
@@ -39,11 +38,6 @@ assert(
 );
 
 assert(!fs.existsSync(staleWebMvcViewTestPath), 'stale WebMvcConfigChatUiViewTest.java should be renamed');
-assert(fs.existsSync(chatUiViewTestPath), 'ChatUiViewConfigTest.java should cover chat-ui rendering ownership');
-assert(
-  fs.readFileSync(chatUiViewTestPath, 'utf8').includes('class ChatUiViewConfigTest'),
-  'ChatUiViewConfigTest.java should declare ChatUiViewConfigTest'
-);
 assert(
   gradleBuild.includes('src/chatUiTest/java') &&
     gradleBuild.includes('tasks.register<Test>("chatUiTest")'),

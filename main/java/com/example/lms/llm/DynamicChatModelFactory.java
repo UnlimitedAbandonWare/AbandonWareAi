@@ -8,6 +8,8 @@ import com.example.lms.llm.gateway.LlmFailureClass;
 import com.example.lms.llm.gateway.LlmGatewayException;
 import com.example.lms.llm.gateway.LlmGatewayFailureClassifier;
 import com.example.lms.llm.gateway.LlmGatewayProperties;
+import com.example.lms.routing.AgentApiSpendGuard;
+import com.example.lms.routing.ApiSpendAttribution;
 import com.example.lms.trace.SafeRedactor;
 import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.model.chat.ChatModel;
@@ -32,13 +34,91 @@ import java.util.WeakHashMap;
 @Component
 public class DynamicChatModelFactory {
     @Autowired(required = false)
+    private ChatGptOAuthRegistration chatGptOAuth;
+    @Autowired(required = false)
     private com.example.lms.llm.gateway.HybridLlmGatewayProbeService localGatewayProbe;
     @Autowired(required = false)
     private ai.abandonware.nova.orch.aop.LlmRouterAspect localFailoverRouter;
 
+    @Autowired(required = false)
+    private com.example.lms.config.LocalLlmProcessManager localLlmProcessManager;
+
+    public java.util.concurrent.CompletableFuture<Boolean> requestModelWarmup(String selectedModel) {
+        if (localLlmProcessManager == null || localGatewayProbe == null || selectedModel == null
+                || selectedModel.startsWith("llmrouter.")) return null;
+        try {
+            if (!isLocalModel(selectedModel)) return null;
+            String endpoint = selectLocalBaseUrl(selectedModel);
+            if (LocalLlmGatewaySecurity.routePolicyFailure(
+                    llmRouterProperties, selectedModel, selectedModel, endpoint) != null) return null;
+            if (modelRuntimeHealthTracker != null && modelRuntimeHealthTracker
+                    .endpointSnapshot("local", endpoint, System.currentTimeMillis())
+                    .map(s -> s.state() != ModelRuntimeHealthTracker.EndpointState.CLOSED).orElse(false)) return null;
+            return localLlmProcessManager.requestModelWarmup(selectedModel, endpoint, work ->
+                    LocalLlmGatewaySecurity.routePolicyFailure(
+                            llmRouterProperties, selectedModel, selectedModel, endpoint) == null
+                    && localGatewayProbe.preloadIfIdle(endpoint, work));
+        } catch (RuntimeException unavailable) { return null; }
+    }
+
     private static final Map<ChatModel, ChatUsageLedger.ConfiguredCap> CONFIGURED_TOKEN_BUDGETS =
             Collections.synchronizedMap(new WeakHashMap<>());
+    /** Construction evidence belongs to the exact returned client, never the last request trace. */
+    public record ConfiguredModelIdentity(String modelId, String provider, String endpointKind,
+                                          String adapterVersion, String endpointHash) { }
+    private static final Map<ChatModel, ConfiguredModelIdentity> CONFIGURED_MODEL_IDS =
+            Collections.synchronizedMap(new WeakHashMap<>());
     private static final LlmGatewayFailureClassifier FAILURE_CLASSIFIER = new LlmGatewayFailureClassifier();
+    private final ThreadLocal<Boolean> preparingContext = new ThreadLocal<>();
+    private final ThreadLocal<Boolean> preparedAnswer = new ThreadLocal<>();
+    public static Integer validatedContextCapacity(com.example.lms.llm.spec.ModelSpecSnapshot spec,
+            String model, String endpoint) {
+        if (spec == null || spec.contextTokens() == null || spec.contextTokens() <= 0
+                || spec.model() == null || !spec.model().equalsIgnoreCase(model)
+                || !("ollama".equalsIgnoreCase(spec.provider()) || "local".equalsIgnoreCase(spec.provider()))
+                || spec.observedAt().isBefore(java.time.Instant.now().minusSeconds(86400))
+                || spec.observedAt().isAfter(java.time.Instant.now())) return null;
+        try {
+            String host = java.net.URI.create(endpoint).getHost();
+            return host != null && host.equalsIgnoreCase(spec.endpointHost()) ? spec.contextTokens() : null;
+        } catch (IllegalArgumentException invalid) { return null; }
+    }
+
+    /** The prepared request already reserved its final slot; do not add hidden route/SDK attempts. */
+    public ChatModel lcForPreparedAnswer(String modelName,Double temperature,Double topP,Double frequencyPenalty,
+            Double presencePenalty,Integer maxTokens,int timeoutSeconds){
+        return lcForPreparedAnswer(modelName,temperature,topP,frequencyPenalty,presencePenalty,
+                maxTokens,timeoutSeconds,null);
+    }
+    public ChatModel lcForPreparedAnswer(String modelName,Double temperature,Double topP,Double frequencyPenalty,
+            Double presencePenalty,Integer maxTokens,int timeoutSeconds,
+            com.example.lms.llm.spec.ModelSpecSnapshot observedContext){
+        preparedAnswer.set(true);
+        try{return lcWithTimeout(modelName,temperature,topP,frequencyPenalty,presencePenalty,maxTokens,timeoutSeconds,0,observedContext);}
+        finally{preparedAnswer.remove();}
+    }
+
+    /** Narrow role mapping to the existing free local fast lane; unknown/paid/logical routes fail closed. */
+    public boolean contextPreparationReady(String modelName) {
+        if(!contextPreparationModelAllowed(modelName)||localGatewayProbe==null)return false;
+        return localGatewayProbe.contextPreparationReady(selectLocalBaseUrl(modelName),modelName);
+    }
+
+    private boolean contextPreparationModelAllowed(String modelName) {
+        if(modelName==null||modelName.isBlank()||modelName.startsWith("llmrouter.")||!isLocalModel(modelName))return false;
+        var policy=new com.example.lms.routing.ApiRoutingPolicySnapshot(env);
+        return policy.routes("llm").stream().anyMatch(route->"ollama_fast".equals(route.id())
+            &&"free_local".equals(route.tier())&&route.models().contains(modelName));
+    }
+
+    /** No SDK retry, route failover or primary-selection mutation for this optional single call. */
+    public ChatModel lcForContextPreparation(String modelName,int timeoutSeconds) {
+        if(!contextPreparationModelAllowed(modelName)||modelRuntimeHealthTracker==null)
+            throw new IllegalArgumentException("context_prepare_route_unavailable");
+        preparingContext.set(true);
+        try{return lcWithTimeout(modelName,0.1,null,null,null,1200,timeoutSeconds,0);}
+        finally{preparingContext.remove();}
+    }
 
     @Value("${llm.chat-model:${llm.fast.model:gemma4:26b}}")
     private String defaultModelName;
@@ -118,6 +198,118 @@ public class DynamicChatModelFactory {
     @Autowired(required = false)
     private ai.abandonware.nova.config.LlmRouterProperties llmRouterProperties;
 
+    @Autowired(required = false)
+    private com.example.lms.llm.spec.ModelSpecRegistry modelSpecRegistry;
+
+    @Autowired(required = false)
+    private com.example.lms.service.ChatModelCatalogService chatModelCatalogService;
+
+    private String normalizeRegisteredModel(String model) {
+        model = trimToNull(model);
+        if (model == null || llmRouterProperties == null) return model;
+        var aliases = llmRouterProperties.getAliases();
+        var seen = new java.util.HashSet<String>();
+        while (seen.add(model)) {
+            String target = aliases.get(model);
+            if (target == null) target = aliases.get(model.toLowerCase(Locale.ROOT));
+            if (target == null) return model;
+            model = trimToNull(target);
+            if (model == null) return null;
+        }
+        return null;
+    }
+
+    private com.example.lms.service.ChatModelCatalogService.Choice registeredLocalInventoryModel(String model) {
+        model = normalizeRegisteredModel(model);
+        if (model == null || chatModelCatalogService == null) return null;
+        for (var choice : chatModelCatalogService.observedServerChoices()) {
+            if (choice.selectable() && model.equals(choice.id())
+                    && "local-default".equals(choice.endpointId())
+                    && "ollama".equalsIgnoreCase(choice.provider())) return choice;
+        }
+        return null;
+    }
+
+    private ai.abandonware.nova.config.LlmRouterProperties.ModelConfig registeredRoute(String model) {
+        if (llmRouterProperties == null || model == null) return null;
+        var configs = llmRouterProperties.getModels();
+        model = normalizeRegisteredModel(model);
+        if (model == null) return null;
+        if (model.startsWith("llmrouter.")) return configs.get(model.substring("llmrouter.".length()));
+        final String id = model;
+        var matches = configs.entrySet().stream().sorted(Map.Entry.comparingByKey())
+                .map(Map.Entry::getValue).filter(c -> id.equals(c.getName())).toList();
+        if (matches.size() > 1 && localBaseUrl != null) {
+            String endpoint = OpenAiCompatBaseUrl.sanitize(localBaseUrl);
+            return matches.stream().filter(c -> endpoint.equals(OpenAiCompatBaseUrl.sanitize(c.getBaseUrl())))
+                    .findFirst().orElse(matches.get(0));
+        }
+        return matches.isEmpty() ? null : matches.get(0);
+    }
+
+    public record TemperatureCapability(ModelCapabilities.Support support, String reasonCode) {}
+
+    /** Configuration-only applicability; never constructs a client or observes a wire call. */
+    public TemperatureCapability temperatureCapability(String model) {
+        model = normalizeRegisteredModel(model);
+        if (ChatGptOAuthRegistration.isRoute(model)
+                && ChatGptOAuthRegistration.model(model).matches("[A-Za-z0-9][A-Za-z0-9._/-]{0,127}"))
+            return new TemperatureCapability(ModelCapabilities.Support.NO, "adapter_omits_sampling");
+        var route = registeredRoute(model);
+        if (route == null || !route.isEnabled() || trimToNull(route.getName()) == null
+                || trimToNull(route.getBaseUrl()) == null)
+            return new TemperatureCapability(ModelCapabilities.Support.UNKNOWN, "route_unobserved");
+        String provider = trimToNull(route.getProvider());
+        if ("ollama".equalsIgnoreCase(provider)
+                && !ModelCapabilities.requiresDefaultTemperature(route.getName()))
+            return new TemperatureCapability(ModelCapabilities.Support.YES, "configured_adapter");
+        if ("openai".equalsIgnoreCase(provider)) {
+            var policy = OpenAiSamplingContract.resolve(route.getBaseUrl(), route.getName(), null);
+            if (policy.temperature() == OpenAiSamplingContract.Action.OMIT)
+                return new TemperatureCapability(ModelCapabilities.Support.NO, "model_omits_sampling");
+            if (policy.temperature() == OpenAiSamplingContract.Action.SEND)
+                return new TemperatureCapability(ModelCapabilities.Support.UNKNOWN, "final_reasoning_unobserved");
+        }
+        return new TemperatureCapability(ModelCapabilities.Support.UNKNOWN, "sampling_not_verified");
+    }
+
+    private String registeredProvider(String model) {
+        model = normalizeRegisteredModel(model);
+        if (ChatGptOAuthRegistration.isRoute(model)) return ChatGptOAuthRegistration.PROVIDER;
+        var route = registeredRoute(model);
+        if (route != null && trimToNull(route.getProvider()) != null)
+            return route.getProvider().trim().toLowerCase(Locale.ROOT);
+        if (modelSpecRegistry != null) {
+            final String registeredModel = model;
+            var providers = modelSpecRegistry.snapshots().stream()
+                    .filter(s -> registeredModel != null && registeredModel.equals(s.model()))
+                    .map(com.example.lms.llm.spec.ModelSpecSnapshot::provider).filter(Objects::nonNull).distinct().toList();
+            if (providers.size() == 1) return providers.get(0).toLowerCase(Locale.ROOT);
+        }
+        var inventory = registeredLocalInventoryModel(model);
+        return inventory == null ? null : inventory.provider().toLowerCase(Locale.ROOT);
+    }
+
+    private String resolveRegisteredApiKey(String provider) {
+        if (provider == null) return null;
+        return switch (provider.toLowerCase(Locale.ROOT)) {
+            case "openai" -> resolveOpenAiApiKey();
+            case "gemini" -> keyResolver.resolveGeminiApiKeyStrict();
+            case "cerebras" -> keyResolver.resolveCerebrasApiKeyStrict();
+            case "openrouter" -> keyResolver.resolveOpenRouterApiKeyStrict();
+            case "opencode" -> keyResolver.resolveOpenCodeApiKeyStrict();
+            case "vercel-gateway" -> {
+                String key = env.getProperty("AI_GATEWAY_API_KEY");
+                yield LocalLlmGatewaySecurity.hasUsableRemoteSecret(key) ? key : null;
+            }
+            case "mistral" -> {
+                String key = firstNonBlank(env.getProperty("llm.mistral.api-key"), env.getProperty("MISTRAL_API_KEY"));
+                yield LocalLlmGatewaySecurity.hasUsableRemoteSecret(key) ? key : null;
+            }
+            default -> null;
+        };
+    }
+
     @Autowired
     public DynamicChatModelFactory(Environment env,
                                    KeyResolver keyResolver,
@@ -181,12 +373,42 @@ public class DynamicChatModelFactory {
      * - OpenAI 계열(gpt-/o*) 요청인데 OpenAI 키가 없으면 false
      */
     public boolean canServe(String modelName) {
+        if (ChatGptOAuthRegistration.isRoute(modelName))
+            return chatGptOAuth != null && chatGptOAuth.available(modelName);
         String model = ModelCapabilities.canonicalModelName(modelName);
-        if (isLocalModel(model)) {
-            return true;
+        var route = registeredRoute(modelName);
+        if (route == null) route = registeredRoute(model);
+        String provider = registeredProvider(modelName);
+        if (provider == null) provider = registeredProvider(model);
+        if (OpenAiCompatBaseUrl.isRetiredGroq(modelName, provider, route == null ? null : route.getBaseUrl()))
+            return false;
+        if (route != null && !route.isEnabled()) return false;
+        boolean local;
+        try { local = isLocalModel(modelName); }
+        catch (LlmGatewayException unknown) { return false; }
+        if (!local) {
+            String key = provider == null ? resolveOpenAiApiKey() : resolveRegisteredApiKey(provider);
+            if (!LocalLlmGatewaySecurity.hasUsableRemoteSecret(key)) return false;
         }
-        String key = resolveOpenAiApiKey();
-        return key != null && !key.trim().isEmpty();
+        if (route != null && localGatewayProbe != null)
+            return localGatewayProbe.evaluate(modelName, route, "chat").eligible();
+        String healthProvider = provider == null ? (local ? "local" : "openai") : provider;
+        return modelRuntimeHealthTracker.snapshot(healthProvider, route == null ? model : route.getName())
+                .map(ModelRuntimeHealthTracker.Snapshot::lastSuccess).orElse(true);
+    }
+
+    public String automaticMainRoute() {
+        return chatGptOAuth == null ? null : chatGptOAuth.automaticMainRoute();
+    }
+
+    public String requiredChatOAuthRoute(String requestedModel) {
+        if (chatGptOAuth == null) throw ChatGptOAuthRegistration.unavailable("chatgpt_oauth_not_configured");
+        String route = chatGptOAuth.requiredChatRoute(requestedModel);
+        if (ChatGptOAuthRegistration.isRoute(requestedModel) && RequestedModelSelection.matches(requestedModel)
+                && !requestedModel.equals(route)) {
+            throw new ModelSelectionException("model_unavailable");
+        }
+        return route;
     }
 
     public boolean canServeQuietly(String modelName) {
@@ -220,6 +442,78 @@ public class DynamicChatModelFactory {
             Integer maxTokens,
             int timeoutSeconds,
             Integer maxRetriesOverride) {
+        return lcWithTimeout(modelName,temperature,topP,frequencyPenalty,presencePenalty,
+                maxTokens,timeoutSeconds,maxRetriesOverride,null);
+    }
+    public ChatModel lcWithTimeout(String modelName, Double temperature, Double topP,
+            Double frequencyPenalty, Double presencePenalty, Integer maxTokens,
+            int timeoutSeconds, Integer maxRetriesOverride,
+            com.example.lms.llm.spec.ModelSpecSnapshot observedContext) {
+        return lcWithTimeout(modelName,temperature,topP,frequencyPenalty,presencePenalty,maxTokens,
+                timeoutSeconds,maxRetriesOverride,observedContext,null);
+    }
+
+    public ChatModel oauthForChat(String modelName, long timeoutMs, String responseLength) {
+        if (chatGptOAuth == null) throw ChatGptOAuthRegistration.unavailable("chatgpt_oauth_not_configured");
+        ChatModel selected = responseLength == null ? chatGptOAuth.modelFor(modelName, timeoutMs)
+                : chatGptOAuth.modelFor(modelName, timeoutMs, responseLength);
+        CONFIGURED_MODEL_IDS.put(selected, new ConfiguredModelIdentity(modelName, null, null, null, null));
+        return selected;
+    }
+
+    public ChatModel lcWithTimeout(String modelName, Double temperature, Double topP,
+            Double frequencyPenalty, Double presencePenalty, Integer maxTokens,
+            int timeoutSeconds, Integer maxRetriesOverride,
+            com.example.lms.llm.spec.ModelSpecSnapshot observedContext,
+            com.example.lms.routing.RoutingInvocation routingInvocation) {
+        return lcWithTimeout(modelName,temperature,topP,frequencyPenalty,presencePenalty,maxTokens,
+                timeoutSeconds,maxRetriesOverride,observedContext,routingInvocation,false);
+    }
+
+    public ChatModel lcWithTimeout(String modelName, Double temperature, Double topP,
+            Double frequencyPenalty, Double presencePenalty, Integer maxTokens,
+            int timeoutSeconds, Integer maxRetriesOverride,
+            com.example.lms.llm.spec.ModelSpecSnapshot observedContext,
+            com.example.lms.routing.RoutingInvocation routingInvocation,boolean focusGoogleSearchAllowed) {
+        return lcWithTimeout(modelName,temperature,topP,frequencyPenalty,presencePenalty,maxTokens,
+                timeoutSeconds,maxRetriesOverride,observedContext,routingInvocation,focusGoogleSearchAllowed,false);
+    }
+
+    /** The router Aspect carries this frozen Focus hint only to capable Gemini serializers. */
+    public ChatModel lcWithTimeout(String modelName, Double temperature, Double topP,
+            Double frequencyPenalty, Double presencePenalty, Integer maxTokens,
+            int timeoutSeconds, Integer maxRetriesOverride,
+            com.example.lms.llm.spec.ModelSpecSnapshot observedContext,
+            com.example.lms.routing.RoutingInvocation routingInvocation,boolean focusGoogleSearchAllowed,boolean requireNativeGoogleSearch,String focusReasoningEffort) {
+        return lcWithTimeout(modelName,temperature,topP,frequencyPenalty,presencePenalty,maxTokens,
+                timeoutSeconds,maxRetriesOverride,observedContext,routingInvocation,focusGoogleSearchAllowed,requireNativeGoogleSearch);
+    }
+
+    public ChatModel lcWithTimeout(String modelName, Double temperature, Double topP,
+            Double frequencyPenalty, Double presencePenalty, Integer maxTokens,
+            int timeoutSeconds, Integer maxRetriesOverride,
+            com.example.lms.llm.spec.ModelSpecSnapshot observedContext,
+            com.example.lms.routing.RoutingInvocation routingInvocation,boolean focusGoogleSearchAllowed,boolean requireNativeGoogleSearch) {
+        // Registered native Gemini construction belongs to the existing router Aspect.
+        if (com.example.lms.service.chat.ChatRunExecutionContext.requiresChatOAuth()) {
+            String requested = ChatGptOAuthRegistration.isRoute(modelName) ? modelName
+                    : com.example.lms.service.chat.ChatRunExecutionContext.chatOAuthRequestedRoute();
+            long timeoutMs = com.example.lms.service.chat.ChatRunExecutionContext.capRequestWait(
+                    java.util.concurrent.TimeUnit.SECONDS.toMillis(Math.max(1, timeoutSeconds)));
+            return oauthForChat(requiredChatOAuthRoute(requested), timeoutMs, null);
+        }
+        if(requireNativeGoogleSearch)throw new ModelSelectionException("protocol_unsupported");
+        if (routingInvocation != null && routingInvocation.candidate(modelName).isEmpty())
+            throw new IllegalArgumentException("routing_candidate_forbidden");
+        if (routingInvocation != null && ChatGptOAuthRegistration.isRoute(modelName))
+            throw new IllegalArgumentException("routing_personal_oauth_forbidden");
+
+        if (ChatGptOAuthRegistration.isRoute(modelName)) {
+            long timeoutMs = java.util.concurrent.TimeUnit.SECONDS.toMillis(Math.max(0, timeoutSeconds));
+            var budget = com.abandonware.ai.addons.budget.TimeBudgetContext.get();
+            if (budget != null) timeoutMs = Math.min(timeoutMs, budget.remainingMillis());
+            return oauthForChat(modelName, timeoutMs, null);
+        }
 
         boolean creativeSamplingClaimed = claimCreativeProviderSampling();
         try {
@@ -236,25 +530,54 @@ public class DynamicChatModelFactory {
         boolean exactSelection = RequestedModelSelection.matches(rawModel);
         if (exactSelection && rawModel.startsWith("llmrouter."))
             throw new ModelSelectionException("provider_not_configured");
-        String effectiveModel = exactSelection ? rawModel : ModelCapabilities.canonicalModelName(rawModel);
-        if (effectiveModel == null || effectiveModel.isBlank()) {
+        String canonicalModel = exactSelection ? rawModel
+                : ModelCapabilities.canonicalModelName(normalizeRegisteredModel(rawModel));
+        if (canonicalModel == null || canonicalModel.isBlank()) {
             throw new IllegalStateException(
                     "model is required (blank modelName after canonicalize). rawModel='"
                             + (rawModel == null ? "<null>" : rawModel) + "'");
         }
 
         // Route selection + credential selection (fail-soft):
-        // - local 모델이면 localBaseUrl + central provider credential resolution
+        // - local 모델이면 configured device endpoint + central provider credential resolution
         // - OpenAI 모델이면 openAiBaseUrl + OpenAI key(없으면 IllegalStateException)
-        boolean local = isLocalModel(effectiveModel);
+        var registered = registeredRoute(rawModel);
+        if (registered == null) registered = registeredRoute(canonicalModel);
+        if (OpenAiCompatBaseUrl.isRetiredGroq(rawModel, registered == null ? null : registered.getProvider(),
+                registered == null ? null : registered.getBaseUrl()))
+            throw new IllegalArgumentException("provider_retired");
+        final String effectiveModel = !exactSelection && registered != null && trimToNull(registered.getName()) != null
+                ? registered.getName().trim() : canonicalModel;
+        boolean local = isLocalModel(registered == null ? effectiveModel : rawModel);
         String baseUrl = OpenAiCompatBaseUrl.sanitize(local
-                ? (exactSelection ? localBaseUrl : selectLocalBaseUrl(effectiveModel)) : openAiBaseUrl);
+                ? selectLocalBaseUrl(registered == null ? effectiveModel : rawModel)
+                : registered != null && trimToNull(registered.getBaseUrl()) != null ? registered.getBaseUrl() : openAiBaseUrl);
         LlmGatewayException routeFailure = LocalLlmGatewaySecurity.routePolicyFailure(
-                llmRouterProperties, rawModel, effectiveModel, baseUrl);
+                llmRouterProperties, normalizeRegisteredModel(rawModel), effectiveModel, baseUrl);
         if (routeFailure != null) {
             throw routeFailure;
         }
-        String apiKeyForCall = local ? resolveLocalApiKey() : resolveOpenAiApiKey();
+        // Agent-mode soft spend gate: 로컬 모델·비-agent 트래픽은 그대로 통과하고,
+        // agent 모드의 stale paid 자동 모델만 자격 증명 해석 전에 why_code로 차단한다.
+        String provider = registeredProvider(registered == null ? effectiveModel : rawModel);
+        if (!local && ApiSpendAttribution.agentModeActive(env)) {
+            AgentApiSpendGuard.Decision spend = AgentApiSpendGuard.beforeCall(
+                    new com.example.lms.routing.ApiRoutingPolicySnapshot(env),
+                    "llm_factory_build", (provider != null && !provider.isBlank()) ? provider : "openai", effectiveModel,
+                    "DynamicChatModelFactory", rawModel, false);
+            if (!spend.allow()) {
+                throw new IllegalStateException("agent spend guard blocked: "
+                        + SafeRedactor.traceLabelOrFallback(spend.why(), "blocked"));
+            }
+        }
+        if (routingInvocation != null && (!routingInvocation.matches(modelName,effectiveModel,local?"local":provider)
+                || !routingInvocation.matchesEndpoint(modelName,ModelRuntimeHealthTracker.endpointIdentityHash(baseUrl))))
+            throw new IllegalStateException("routing_candidate_identity_changed");
+        if ("vercel-gateway".equals(provider))
+            throw new com.example.lms.llm.gateway.LlmGatewayException("Gateway provider restriction is unsupported",
+                    com.example.lms.llm.gateway.LlmFailureClass.DISABLED,"provider_restriction_unsupported");
+        String apiKeyForCall = local ? resolveLocalApiKey()
+                : provider == null ? resolveOpenAiApiKey() : resolveRegisteredApiKey(provider);
 
         // Best-effort trace breadcrumbs (no secrets).
         try {
@@ -285,10 +608,14 @@ public class DynamicChatModelFactory {
             assertOpenAiReady(effectiveModel, baseUrl, apiKeyForCall);
         }
 
+        var sampling = OpenAiSamplingContract.resolve(baseUrl, effectiveModel, null);
         Double safeTemp = null;
         if (temperature != null) {
-            double sanitized = ModelCapabilities.sanitizeTemperature(effectiveModel, temperature);
-            safeTemp = sanitized;
+            safeTemp = switch (sampling.temperature()) {
+                case OMIT -> null;
+                case SEND -> temperature;
+                case LEGACY -> ModelCapabilities.sanitizeTemperature(effectiveModel, temperature);
+            };
             if (!Objects.equals(temperature, safeTemp)) {
                 log.debug("Adjusted temperature {} -> {} for modelHash={} modelLength={}", temperature, safeTemp, SafeRedactor.hashValue(effectiveModel), effectiveModel == null ? 0 : effectiveModel.length());
             }
@@ -296,8 +623,11 @@ public class DynamicChatModelFactory {
 
         Double safeTopP = null;
         if (topP != null) {
-            double sanitized = ModelCapabilities.sanitizeTopP(effectiveModel, topP);
-            safeTopP = sanitized;
+            safeTopP = switch (sampling.topP()) {
+                case OMIT -> null;
+                case SEND -> topP;
+                case LEGACY -> ModelCapabilities.sanitizeTopP(effectiveModel, topP);
+            };
             if (!Objects.equals(topP, safeTopP)) {
                 log.debug("Adjusted top_p {} -> {} for modelHash={} modelLength={}", topP, safeTopP, SafeRedactor.hashValue(effectiveModel), effectiveModel == null ? 0 : effectiveModel.length());
             }
@@ -326,7 +656,7 @@ public class DynamicChatModelFactory {
                     ? localApiKeyForCall(apiKeyForCall)
                     : apiKeyForCall.trim();
             Integer wireMaxTokens = maxTokens != null && maxTokens > 0 ? maxTokens : null;
-            boolean sharedLocalFailover = local && localFailoverRouter != null && localGatewayProbe != null
+            boolean sharedLocalFailover = routingInvocation == null && !Boolean.TRUE.equals(preparingContext.get()) && !Boolean.TRUE.equals(preparedAnswer.get()) && !exactSelection && local && localFailoverRouter != null && localGatewayProbe != null
                     && localGatewayProbe.localFailoverEnabled() && localGatewayProbe.cloudFallbackEnabled();
             Duration primaryTimeout = localPrimaryTimeout(timeoutSeconds, sharedLocalFailover);
             if (local && shouldUseOllamaNativeThinkFalse(effectiveModel, baseUrl)) {
@@ -344,7 +674,8 @@ public class DynamicChatModelFactory {
                         modelRuntimeHealthTracker,
                         !sharedLocalFailover && (maxRetriesOverride == null || maxRetriesOverride > 0),
                         localGatewayProbe == null ? llmGatewayProperties.getLocalDeviceFailover().toEndpointQuarantinePolicy()
-                                : ModelRuntimeHealthTracker.EndpointQuarantinePolicy.disabled());
+                                : ModelRuntimeHealthTracker.EndpointQuarantinePolicy.disabled(),
+                        validatedContextCapacity(observedContext, effectiveModel, baseUrl));
                 recordSelectedRequestEndpoint(effectiveModel, baseUrl);
                 if (sharedLocalFailover) selectedModel = localFailoverRouter.routeLocalInference(selectedModel,
                         baseUrl, effectiveModel, timeoutSeconds * 1000, safeTemp, safeTopP,
@@ -367,11 +698,17 @@ public class DynamicChatModelFactory {
                 }
                 recordCreativeEffectiveSampling(creativeSamplingClaimed, safeTemp, safeTopP);
                 return rememberConfiguredTokenBudget(
-                        selectedModel,
+                        routingInvocation == null ? selectedModel : routingInvocation.wrap(selectedModel,routingInvocation.candidate(modelName).orElseThrow(),false,maxTokens),
+                        effectiveModel,
                         maxTokens,
-                        ChatUsageLedger.ParameterKind.NUM_PREDICT);
+                        ChatUsageLedger.ParameterKind.NUM_PREDICT,
+                        sharedLocalFailover ? null : new ConfiguredModelIdentity(effectiveModel, "ollama", "ollama_native",
+                                null, ModelRuntimeHealthTracker.endpointIdentityHash(baseUrl)));
             }
             String tokenParam = OpenAiTokenParamCompat.tokenParamKey(effectiveModel, baseUrl);
+            if (routingInvocation != null && routingInvocation.binding().role().auxiliary() && !local
+                    && (tokenParam == null || wireMaxTokens == null))
+                throw new IllegalStateException("auxiliary_output_bound_unverified");
             if (tokenParam == null) {
                 wireMaxTokens = null;
             }
@@ -401,7 +738,8 @@ public class DynamicChatModelFactory {
             int effectiveMaxRetries = maxRetriesOverride == null
                     ? dynamicMaxRetries
                     : maxRetriesOverride;
-            builder.maxRetries(Integer.valueOf(sharedLocalFailover ? 0 : Math.max(0, effectiveMaxRetries)));
+            builder.maxRetries(Integer.valueOf(sharedLocalFailover || routingInvocation != null
+                    && routingInvocation.binding().role().auxiliary() ? 0 : Math.max(0, effectiveMaxRetries)));
 
             if (safeTemp != null) {
                 builder.temperature(safeTemp);
@@ -428,14 +766,14 @@ public class DynamicChatModelFactory {
             // Safety: ensure modelName is not dropped by later builder mutations (e.g., maxTokens/maxCompletionTokens)
             builder.modelName(effectiveModel);
 
-            ChatModel selectedModel = builder.build();
+            ChatModel selectedModel = buildOpenAiSdkModel(builder, baseUrl);
             recordSelectedRequestEndpoint(effectiveModel, baseUrl);
             if (sharedLocalFailover) selectedModel = localFailoverRouter.routeLocalInference(selectedModel,
                     baseUrl, effectiveModel, timeoutSeconds * 1000, safeTemp, safeTopP,
                     safeFreqPenalty, safePresencePenalty, wireMaxTokens, "openai_chat_completions");
             else selectedModel = decorateRequestAttempt(
                     selectedModel,
-                    local ? "local_openai_compatible" : "openai",
+                    local ? "local_openai_compatible" : provider == null ? "openai" : provider,
                     effectiveModel,
                     baseUrl,
                     "openai_chat_completions",
@@ -455,7 +793,12 @@ public class DynamicChatModelFactory {
                     : "max_tokens".equals(tokenParam)
                             ? ChatUsageLedger.ParameterKind.MAX_TOKENS
                             : ChatUsageLedger.ParameterKind.MAX_COMPLETION_TOKENS;
-            return rememberConfiguredTokenBudget(selectedModel, maxTokens, parameterKind);
+            return rememberConfiguredTokenBudget(routingInvocation == null ? selectedModel
+                    : routingInvocation.wrap(selectedModel,routingInvocation.candidate(modelName).orElseThrow(),false,maxTokens), effectiveModel, maxTokens, parameterKind,
+                    sharedLocalFailover ? null : new ConfiguredModelIdentity(effectiveModel,
+                            local ? "local_openai_compatible" : provider == null ? "openai" : provider,
+                            "openai_chat_completions", OpenAiChatModel.class.getPackage().getImplementationVersion(),
+                            ModelRuntimeHealthTracker.endpointIdentityHash(baseUrl)));
         } catch (Exception e) {
             throw wrapConnect(e, baseUrl);
         }
@@ -463,6 +806,25 @@ public class DynamicChatModelFactory {
             recordCreativeSamplingFailure(creativeSamplingClaimed);
             throw failure;
         }
+    }
+
+    public static String configuredModelId(ChatModel model) {
+        var identity = configuredModelIdentity(model);
+        return identity == null ? null : identity.modelId();
+    }
+
+    public static ConfiguredModelIdentity configuredModelIdentity(ChatModel model) {
+        return model == null ? null : CONFIGURED_MODEL_IDS.get(model);
+    }
+
+    /** Retain construction evidence on the exact client returned by a route owner. */
+    public static ChatModel rememberConfiguredModelIdentity(
+            ChatModel model, ConfiguredModelIdentity identity) {
+        if (model != null && identity != null
+                && identity.modelId() != null && !identity.modelId().isBlank()) {
+            CONFIGURED_MODEL_IDS.put(model, identity);
+        }
+        return model;
     }
 
     public static ChatUsageLedger.ConfiguredCap configuredTokenBudget(ChatModel model) {
@@ -617,8 +979,10 @@ public class DynamicChatModelFactory {
 
     private static ChatModel rememberConfiguredTokenBudget(
             ChatModel model,
+            String modelId,
             Integer maxTokens,
-            ChatUsageLedger.ParameterKind parameterKind) {
+            ChatUsageLedger.ParameterKind parameterKind,
+            ConfiguredModelIdentity identity) {
         ChatUsageLedger.ConfiguredCap configured;
         if (maxTokens == null
                 || (maxTokens > 0 && parameterKind == ChatUsageLedger.ParameterKind.OMITTED)) {
@@ -643,10 +1007,15 @@ public class DynamicChatModelFactory {
                     ChatUsageLedger.CapSource.NORMALIZED_REQUEST);
         }
         CONFIGURED_TOKEN_BUDGETS.put(model, configured);
+        if (modelId != null && !modelId.isBlank()) {
+            CONFIGURED_MODEL_IDS.put(model, identity == null
+                    ? new ConfiguredModelIdentity(modelId.trim(), null, null, null, null) : identity);
+        }
         return model;
     }
 
     private void recordSelectedRequestEndpoint(String modelId, String baseUrl) {
+        if(Boolean.TRUE.equals(preparingContext.get()))return;
         try {
             Object captureEnabled = com.example.lms.search.TraceStore.get(
                     ModelRuntimeHealthTracker.REQUEST_ENDPOINT_CAPTURE_TRACE_KEY);
@@ -702,7 +1071,7 @@ public class DynamicChatModelFactory {
         ownedOptions.put("maxRetries", maxRetriesOverride == null ? dynamicMaxRetries : maxRetriesOverride);
         return modelRuntimeHealthTracker.decorateRequestAttempt(
                 model,
-                "primary",
+                Boolean.TRUE.equals(preparingContext.get())?"context_prepare":"primary",
                 modelRuntimeHealthTracker.redactedRequestAttemptRoute(
                         "dynamic_factory", modelId, baseUrl, protocol),
                 ModelRuntimeHealthTracker.requestAttemptOptionEnvelope(
@@ -714,7 +1083,7 @@ public class DynamicChatModelFactory {
         if (!sharedFailover) return Duration.ofMillis(configured);
         var budget = com.abandonware.ai.addons.budget.TimeBudgetContext.get();
         long remaining = budget == null ? configured : Math.min(configured, budget.remainingMillis());
-        return Duration.ofMillis(Math.max(1L, remaining / 3));
+        return Duration.ofMillis(Math.max(1L, remaining));
     }
 
     private ChatModel guardLocalOpenAiCompatibleEndpoint(ChatModel model, String baseUrl, String modelName) {
@@ -724,7 +1093,15 @@ public class DynamicChatModelFactory {
         if (model == null || !policy.enabled()) {
             return model;
         }
-        return new ChatModel() {
+        return new NamedChatModel() {
+            @Override
+            public String resolvedModelName() {
+                // 가드 래퍼는 자신이 감싼 로컬 엔드포인트의 모델명을 대표한다.
+                return modelName != null && !modelName.isBlank()
+                        ? modelName
+                        : NamedChatModel.resolve(model);
+            }
+
             @Override
             public ChatResponse doChat(dev.langchain4j.model.chat.request.ChatRequest request) {
                 return doGuarded(request.messages(), request);
@@ -842,6 +1219,33 @@ public class DynamicChatModelFactory {
                 : apiKeyForCall.trim();
     }
 
+    /** Shared SDK creation boundary: clear forbidden keys after 1.0.1 merges defaults and overrides. */
+    public static OpenAiChatModel buildOpenAiSdkModel(OpenAiChatModel.OpenAiChatModelBuilder builder,
+                                                     String baseUrl) {
+        if (!OpenAiSamplingContract.isOfficialEndpoint(baseUrl)) return builder.build();
+        return new OpenAiChatModel(builder) {
+            private dev.langchain4j.model.openai.OpenAiChatRequestParameters samplingParameters(
+                    dev.langchain4j.model.openai.OpenAiChatRequestParameters parameters) {
+                var policy = OpenAiSamplingContract.resolve(baseUrl, parameters.modelName(), parameters.reasoningEffort());
+                if (policy.temperature() != OpenAiSamplingContract.Action.OMIT
+                        && policy.topP() != OpenAiSamplingContract.Action.OMIT) return parameters;
+                var copy = dev.langchain4j.model.openai.OpenAiChatRequestParameters.builder().overrideWith(parameters);
+                if (policy.temperature() == OpenAiSamplingContract.Action.OMIT) copy.temperature(null);
+                if (policy.topP() == OpenAiSamplingContract.Action.OMIT) copy.topP(null);
+                return copy.build();
+            }
+
+            @Override
+            public ChatResponse doChat(dev.langchain4j.model.chat.request.ChatRequest request) {
+                var parameters = samplingParameters(
+                        (dev.langchain4j.model.openai.OpenAiChatRequestParameters) request.parameters());
+                // super.doChat serializes directly, avoiding a second default-parameter merge.
+                return super.doChat(dev.langchain4j.model.chat.request.ChatRequest.builder()
+                        .messages(request.messages()).parameters(parameters).build());
+            }
+        };
+    }
+
     private String resolveOpenAiApiKey() {
         return keyResolver.resolveOpenAiApiKeyStrict();
     }
@@ -875,6 +1279,14 @@ public class DynamicChatModelFactory {
     }
 
     private boolean isLocalModel(String model) {
+        if (ChatGptOAuthRegistration.isRoute(model)) return false;
+        String provider = registeredProvider(model);
+        if (provider != null)
+            return java.util.Set.of("local", "ollama", "local_llm").contains(provider);
+        if (llmRouterProperties != null && llmRouterProperties.isEnabled()) {
+            com.example.lms.search.TraceStore.put("llm.gateway.fallback.skippedReason", "route_unknown");
+            throw new LlmGatewayException("Unregistered chat route", LlmFailureClass.DISABLED, "route_unknown");
+        }
         if (model == null || model.isBlank())
             return true;
 
@@ -899,7 +1311,29 @@ public class DynamicChatModelFactory {
     }
 
     private String selectLocalBaseUrl(String model) {
+        var route = registeredRoute(model);
+        if (route != null) {
+            if (trimToNull(route.getBaseUrl()) != null) return route.getBaseUrl();
+            String role = route.getDeviceRole();
+            if (role != null) {
+                String endpoint = switch (role.toLowerCase(Locale.ROOT)) {
+                    case "rtx3090", "high", "chat" -> firstNonBlank(highLocalBaseUrl, localBaseUrl);
+                    case "rtx3060", "fast", "light" -> firstNonBlank(fastLocalBaseUrl, localBaseUrl);
+                    case "judge" -> firstNonBlank(judgeLocalBaseUrl, highLocalBaseUrl, localBaseUrl);
+                    case "coder" -> firstNonBlank(coderLocalBaseUrl, highLocalBaseUrl, localBaseUrl);
+                    case "vision" -> firstNonBlank(visionLocalBaseUrl, fastLocalBaseUrl, localBaseUrl);
+                    default -> null;
+                };
+                if (endpoint != null) return endpoint;
+            }
+        }
+        if (registeredLocalInventoryModel(model) != null) return localBaseUrl;
         String m = model == null ? "" : model.toLowerCase(Locale.ROOT);
+
+        String configuredCoderModel = trimToNull(env.getProperty("llm.coder.model"));
+        if (configuredCoderModel != null && configuredCoderModel.equalsIgnoreCase(model)) {
+            return firstNonBlank(coderLocalBaseUrl, highLocalBaseUrl, localBaseUrl);
+        }
 
         if (m.contains("qwen3-coder")) {
             return firstNonBlank(coderLocalBaseUrl, highLocalBaseUrl, localBaseUrl);

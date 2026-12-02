@@ -17,17 +17,10 @@
        로 최소 재구성한다(커버리지 동일, 예외만 살아남).
        rg 스택(.gitignore→.ignore→.rgignore)은 .gitignore의 '/var/'·
        '/data/device-resources/'·'logs/' 부모-dir 제외를 되돌리는
-       '!/var/'·'!/data/device-resources/'·'!/var/meta-display-db/'·'!/logs/'
-       재포함 행도 필요 — 자식 '!'는 부모가 제외된 채로는 평가되지 않는다.
-       '!/var/meta-display-db/' 재포함과 동시에 '/var/meta-display-db/*'를 걸어
-       export 외 자식(lmsdb.mv.db 등 라이브 H2)은 계속 차단한다.
-       같은 파일 안에서 예외보다 뒤에 오는 deny가 예외 대상을 shadow하면
-       예외를 파일 끝으로 재배치한다(순서 = 적용 순서).
-       .clineignore에는 'var/meta-display-db/*.db' deny를 추가해 라이브 H2
-       파일을 Cline 읽기에서도 차단한다.
+       '!/var/'·'!/data/device-resources/'·'!/logs/' 재포함 행도 필요 —
+       자식 '!'는 부모가 제외된 채로는 평가되지 않는다.
     2) main/resources/application-local.yml에 agent.db-context.enabled: true 보장
-       (gitignore된 로컬 전용 파일; application.yml 기본값은 손대지 않음.
-        application-meta-display.yml의 enabled:true는 기존 의도적 opt-in).
+       (gitignore된 로컬 전용 파일; application.yml 등 공개 프로필 기본 false 유지).
     3) var/dev-admin-token.txt 존재 보고만(없으면 생성 절차 안내, 값 출력 금지).
   상태 JSON: var/debug/vibe-max-agency-status.json
   AGENTS.md 블록: DEMO1-VIBE-MAX-AGENCY
@@ -51,6 +44,35 @@ if (-not (Test-Path -LiteralPath (Join-Path $rootPath 'AGENTS.md')) -or
 $mode = if ($Apply -and -not $Check) { 'apply' } else { 'check' }
 $script:applied = New-Object 'System.Collections.Generic.List[string]'
 
+# --- ignore 파일 규격 ---
+$exceptionMarker = '# --- vibe-max-agency read exceptions (AGENTS.md DEMO1-VIBE-MAX-AGENCY) ---'
+$ignoreSpecs = [ordered]@{
+    '.clineignore' = [ordered]@{
+        restructure = @(@{ deny = 'data/device-resources/'; star = 'data/device-resources/*' })
+        exceptions  = @('!data/device-resources/events/', '!data/device-resources/registry/',
+                        '!var/debug/', '!var/debug/**',
+                        '!var/meta-display-db/export/', '!var/dev-admin-token.txt')
+    }
+    '.ignore' = [ordered]@{
+        restructure = @(@{ deny = '/data/device-resources/'; star = '/data/device-resources/*' },
+                        @{ deny = '/var/'; star = '/var/*' })
+        exceptions  = @('!/var/', '!/data/device-resources/',
+                        '!/data/device-resources/events/', '!/data/device-resources/registry/',
+                        '!/var/debug/', '!/var/debug/**',
+                        '!/var/meta-display-db/export/', '!/var/dev-admin-token.txt',
+                        '!/logs/')
+    }
+    '.rgignore' = [ordered]@{
+        restructure = @(@{ deny = '/data/device-resources/'; star = '/data/device-resources/*' },
+                        @{ deny = '/var/'; star = '/var/*' })
+        exceptions  = @('!/var/', '!/data/device-resources/',
+                        '!/data/device-resources/events/', '!/data/device-resources/registry/',
+                        '!/var/debug/', '!/var/debug/**',
+                        '!/var/meta-display-db/export/', '!/var/dev-admin-token.txt',
+                        '!/logs/')
+    }
+}
+
 # --- gitignore 의미론 (이 파일들에 필요한 범위만; 패턴은 경로 전체 매칭) ---
 function ConvertTo-GitIgnoreRegex([string]$pat) {
     $rx = [regex]::Escape($pat)
@@ -67,34 +89,6 @@ function Test-IgnoreMatch([string]$pat, [string]$path, [bool]$isDir) {
     if ($anchored) { return ($path -match "^$rx$") }
     return ($path -match "(^|.+/)$rx$")
 }
-
-# --- ignore 파일 규격 (예외 목록은 파일 끝에 이 순서로 append; deny 혼합 허용) ---
-$exceptionMarker = '# --- vibe-max-agency read exceptions (AGENTS.md DEMO1-VIBE-MAX-AGENCY) ---'
-$rgExceptions = @('!/var/', '!/data/device-resources/', '!/var/meta-display-db/',
-                  '/var/meta-display-db/*', '!/var/meta-display-db/export/',
-                  '!/data/device-resources/events/', '!/data/device-resources/registry/',
-                  '!/var/debug/', '!/var/debug/**',
-                  '!/var/dev-admin-token.txt', '!/logs/')
-$ignoreSpecs = [ordered]@{
-    '.clineignore' = [ordered]@{
-        restructure = @(@{ deny = 'data/device-resources/'; star = 'data/device-resources/*' })
-        exceptions  = @('!data/device-resources/events/', '!data/device-resources/registry/',
-                        'var/meta-display-db/*.db',
-                        '!var/debug/', '!var/debug/**',
-                        '!var/meta-display-db/export/', '!var/dev-admin-token.txt')
-    }
-    '.ignore' = [ordered]@{
-        restructure = @(@{ deny = '/data/device-resources/'; star = '/data/device-resources/*' },
-                        @{ deny = '/var/'; star = '/var/*' })
-        exceptions  = $rgExceptions
-    }
-    '.rgignore' = [ordered]@{
-        restructure = @(@{ deny = '/data/device-resources/'; star = '/data/device-resources/*' },
-                        @{ deny = '/var/'; star = '/var/*' })
-        exceptions  = $rgExceptions
-    }
-}
-
 function Get-IgnoreIncluded([string[]]$lines, [string]$path, [bool]$isDir) {
     $included = $true   # 마지막 매칭 패턴이 이긴다 ('!' = 포함)
     foreach ($raw in $lines) {
@@ -129,7 +123,7 @@ function Write-IgnoreLines([string]$name, [string[]]$lines) {
 # --- ignore 파일 적용/평가 ---
 function Update-IgnoreFile([string]$name) {
     $spec = $ignoreSpecs[$name]
-    $result = [ordered]@{ file = $name; exists = $false; restructured = @(); missingDeny = @(); added = @(); alreadyPresent = @(); reordered = @() }
+    $result = [ordered]@{ file = $name; exists = $false; restructured = @(); missingDeny = @(); added = @(); alreadyPresent = @() }
     $lines = Read-IgnoreLines $name
     if ($null -eq $lines) { $result.missingDeny += 'file-absent'; return $result }
     $result.exists = $true
@@ -149,25 +143,9 @@ function Update-IgnoreFile([string]$name) {
     }
     $missing = @()
     foreach ($e in $spec.exceptions) {
-        $ei = -1
-        for ($i = 0; $i -lt $list.Count; $i++) { if ($list[$i].Trim() -eq $e) { $ei = $i; break } }
-        if ($ei -lt 0) { $missing += $e; continue }
-        # 순서 검사: 이 예외보다 뒤에 있는 deny가 예외 대상을 shadow하면 끝으로 이동.
-        $shadowed = $false
-        if (-not $e.Contains('*')) {
-            $target = $e.TrimStart('!').TrimStart('/')
-            $tIsDir = $e.EndsWith('/')
-            $tp = $target.TrimEnd('/')
-            for ($i = $ei + 1; $i -lt $list.Count; $i++) {
-                $l = $list[$i].Trim()
-                if ($l -eq '' -or $l.StartsWith('#') -or $l.StartsWith('!')) { continue }
-                if (Test-IgnoreMatch $l $tp $tIsDir) { $shadowed = $true; break }
-            }
-        }
-        if ($shadowed) {
-            if ($mode -eq 'apply') { $list.RemoveAt($ei); $missing += $e; $result.reordered += $e }
-            else { $result.reordered += "pending: $e" }
-        } else { $result.alreadyPresent += $e }
+        $found = $false
+        foreach ($l in $list) { if ($l.Trim() -eq $e) { $found = $true; break } }
+        if (-not $found) { $missing += $e } else { $result.alreadyPresent += $e }
     }
     if ($missing.Count -gt 0 -and $mode -eq 'apply') {
         $hasMarker = $false
@@ -239,31 +217,21 @@ function Set-AgentDbContextEnabled {
     [IO.File]::WriteAllText($p, (($list -join "`r`n").TrimEnd() + "`r`n"), [Text.UTF8Encoding]::new($false))
     return 'enabled'
 }
-function Get-PublicDbContextState {
-    # 공개/기본 프로필의 db-context 상태 보고(이 스크립트는 공개 프로필을 절대 쓰지 않음)
-    $rep = [ordered]@{ baseDefault = 'absent-or-false'; optedInProfiles = @() }
-    $base = Join-Path $rootPath 'main/resources/application.yml'
-    if (Test-Path -LiteralPath $base) {
-        $lines = @([IO.File]::ReadAllLines($base))
-        $inCtx = $false
-        foreach ($t in $lines) {
-            if ($t -match '^\s*db-context:\s*$') { $inCtx = $true; continue }
-            if ($inCtx -and $t -match '^\s+enabled:\s*true') { $rep.baseDefault = 'ENABLED-IN-BASE'; break }
-            if ($inCtx -and $t -match '^\S' ) { $inCtx = $false }
-        }
-    }
-    foreach ($f in 'application-meta-display.yml', 'application-prod.yml', 'application-proj-override.yml') {
+function Get-PublicDbContextLeak {
+    # 공개 프로필(application.yml 계열)에 db-context.enabled:true가 새었는지 검사
+    $leaks = @()
+    foreach ($f in 'application.yml', 'application-meta-display.yml', 'application-prod.yml', 'application-proj-override.yml') {
         $p = Join-Path $rootPath "main/resources/$f"
         if (-not (Test-Path -LiteralPath $p)) { continue }
         $lines = @([IO.File]::ReadAllLines($p))
         $inCtx = $false
         foreach ($t in $lines) {
             if ($t -match 'db-context:\s*$') { $inCtx = $true; continue }
-            if ($inCtx -and $t -match '^\s+enabled:\s*true') { $rep.optedInProfiles += $f; break }
+            if ($inCtx -and $t -match '^\s+enabled:\s*true') { $leaks += $f; break }
             if ($inCtx -and $t -match '^\s{0,4}\S' -and $t -notmatch 'enabled:') { $inCtx = $false }
         }
     }
-    return $rep
+    return $leaks
 }
 
 # --- 외부 명령 JSON ---
@@ -306,7 +274,6 @@ $hardProbes = [ordered]@{
     '.env'       = '.env'
     'shared.env' = 'shared.env'
     'data/device-resources (raw)' = 'data/device-resources/README.md'
-    'var/meta-display-db/lmsdb.mv.db' = 'var/meta-display-db/lmsdb.mv.db'
 }
 
 function Get-AgentStacks {
@@ -363,13 +330,12 @@ function Get-StatusReport {
         $rep.preflight.projectRoot = $r.projectRoot.result
         $rep.deviceBus = [ordered]@{ status = $r.deviceBus.result.status; registryRef = $r.deviceBus.result.registryRef; exitCode = $r.deviceBus.exitCode }
     } else { $rep.deviceBus = [ordered]@{ status = 'not_observed'; exitCode = $pf.exitCode } }
-    # 2) agent.db-context 로컬 플래그 + 공개 프로필 상태(정보 보고 — 이 스크립트는 공개 프로필을 쓰지 않음)
+    # 2) agent.db-context 로컬 플래그 + 공개 누출 검사
     $db = Get-AgentDbContextState
-    $pub = Get-PublicDbContextState
+    $leaks = @(Get-PublicDbContextLeak)
     $rep.agentDbContext = [ordered]@{
         localFile = $db.file; localExists = $db.exists; localEnabled = $db.enabled
-        baseDefault = $pub.baseDefault; publicOptedInProfiles = @($pub.optedInProfiles)
-        publicOptInNote = 'opted-in entries are pre-existing owner config (e.g. meta-display local profile kill-switch comment), not added by this script'
+        publicLeak = $leaks; publicDefaultFalse = ($leaks.Count -eq 0)
     }
     # 3) meta_display_db status + live status
     $st = Invoke-PyJson @('scripts/meta_display_db_export.py', 'status') 40
@@ -455,7 +421,7 @@ foreach ($a in 'cline', 'devin', 'codex', 'grok') {
     $ag = $report.agents[$a]
     Write-Host ("  {0,-6} open={1} blocked={2}{3}" -f $a, $ag.open.Count, $ag.blockedCount, $(if ($ag.blockedCount) { ' -> ' + ($ag.blocked -join ', ') } else { '' }))
 }
-Write-Host ("  hardBlocks.intact={0}  dbContext.localEnabled={1} base={2} publicOptIn={3}" -f $report.hardBlocks.intact, $report.agentDbContext.localEnabled, $report.agentDbContext.baseDefault, (@($report.agentDbContext.publicOptedInProfiles) -join ','))
+Write-Host ("  hardBlocks.intact={0}  dbContext.localEnabled={1} publicLeak={2}" -f $report.hardBlocks.intact, $report.agentDbContext.localEnabled, (@($report.agentDbContext.publicLeak) -join ','))
 Write-Host ("  metaDisplayDb status.exit={0} live.http={1}  pipelineHealth={2}" -f $report.metaDisplayDb.status.exitCode, $report.metaDisplayDb.live.httpStatus, $report.agentDbContext.http.pipelineHealth.status)
 if ($mode -eq 'check') { Write-Host 'check only: apply relaxations via Vibe-Max-Agency.bat -Apply (사용자 지시 시)' }
 exit 0

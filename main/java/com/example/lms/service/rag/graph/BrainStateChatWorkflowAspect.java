@@ -29,6 +29,8 @@ public class BrainStateChatWorkflowAspect {
     private final BrainStateProperties properties;
     private final GraphRagChunkingService chunkingService;
     private final Executor captureExecutor;
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private GeneralGraphSourceAuthority sourceAuthority;
 
     public BrainStateChatWorkflowAspect(BrainStateProperties properties,
                                         GraphRagChunkingService chunkingService,
@@ -41,42 +43,86 @@ public class BrainStateChatWorkflowAspect {
     @Around("execution(* com.example.lms.service.ChatWorkflow.continueChat(com.example.lms.dto.ChatRequestDto,..))")
     public Object captureConversationTurn(ProceedingJoinPoint pjp) throws Throwable {
         Object result = pjp.proceed();
+        if (result instanceof ChatResult chatResult && "cancelled".equals(chatResult.modelUsed())) {
+            TraceStore.put("retrieval.kg.brainState.capture.skipped", "caller_cancelled");
+        } else {
+            TraceStore.put("retrieval.kg.brainState.capture.skipped", "awaiting_transcript_commit");
+        }
+        return result;
+    }
+
+    /** Called only after an exact-run fenced, approved assistant transcript commit. */
+    public void captureFinalized(GeneralGraphScope scope, Long assistantMessageId) {
+        captureFinalized(scope, null, assistantMessageId);
+    }
+
+    public void captureFinalized(GeneralGraphScope scope, Long userMessageId, Long assistantMessageId) {
+        captureFinalized(scope,userMessageId,assistantMessageId,java.util.List.of());
+    }
+
+    public void captureFinalized(GeneralGraphScope scope,Long userMessageId,Long assistantMessageId,
+                                 java.util.List<KgChunk.SourceRef> consentedAttachments) {
+        if ("caller_cancelled".equals(TraceStore.get("retrieval.kg.brainState.capture.skipped"))) return;
         if (!properties.isEnabled()
                 || !properties.getIndexing().isEnabled()
                 || !properties.getIndexing().isCaptureChatWorkflow()) {
-            return result;
+            return;
         }
         if (!Boolean.TRUE.equals(TraceStore.get("finalAnswer.memorySaveAllowed"))) {
             TraceStore.put("retrieval.kg.brainState.capture.skipped", "memory_decision_denied_or_missing");
-            return result;
+            return;
         }
-        ChatRequestDto request = firstRequest(pjp.getArgs());
-        if (request == null || !(result instanceof ChatResult chatResult)) {
-            return result;
+        if (scope == null || !scope.memoryEnabled() || assistantMessageId == null || assistantMessageId <= 0) {
+            TraceStore.put("retrieval.kg.brainState.capture.skipped", "source_authority_missing");
+            return;
         }
-        String sessionId = request.getSessionId() == null ? "__TRANSIENT__" : String.valueOf(request.getSessionId());
-        String userText = request.getMessage();
-        String assistantText = chatResult.content();
+        String sessionId = Long.toString(scope.sessionId());
         if (Thread.currentThread().isInterrupted()) {
             TraceStore.put("retrieval.kg.brainState.capture.skipped", "caller_cancelled");
             recordTerminal("cancelled", sessionId);
-            return result;
+            return;
         }
         try {
+            var attachments=java.util.List.copyOf(consentedAttachments).stream().distinct().limit(16).toList();
             captureExecutor.execute(ContextPropagation.wrap(
-                    () -> capture(sessionId, userText, assistantText)));
+                    () -> {
+                        capture(scope,userMessageId,assistantMessageId);
+                        var budget=com.abandonware.ai.addons.budget.TimeBudgetContext.get();
+                        for(var reference:attachments){
+                            if(sourceAuthority==null||budget==null||budget.expired()||Thread.currentThread().isInterrupted()){
+                                TraceStore.put("attachment.graph.capture","budget_or_authority_unavailable");break;
+                            }
+                            try {
+                                String id=GeneralGraphSourceAuthority.sourceAttachmentId(reference.sourceId());
+                                if(id!=null&&sourceAuthority.authorizeAttachmentCollection(scope,id,reference.sourceRevision(),true)){
+                                    var report=chunkingService.ingestAttachmentSource(scope,reference);
+                                    TraceStore.put("attachment.graph.capture",report==null?"failed":report.captureOutcome());
+                                }
+                            } catch (CancellationException cancelled) {
+                                TraceStore.put("attachment.graph.capture","cancelled");break;
+                            } catch (RuntimeException unavailable) {
+                                TraceStore.put("attachment.graph.capture","failed");break;
+                            }
+                        }
+                    }));
         } catch (RejectedExecutionException rejected) {
             recordTerminal("rejected", sessionId);
             log.debug("[AWX][brain-state][capture] rejected failureClass={} sessionHash={}",
                     safeFailureClass(rejected), BrainStateText.hash12(sessionId));
         }
-        return result;
     }
 
-    void capture(String sessionId, String userText, String assistantText) {
+    void capture(GeneralGraphScope scope, long assistantMessageId) {
+        capture(scope, null, assistantMessageId);
+    }
+
+    private void capture(GeneralGraphScope scope, Long userMessageId, long assistantMessageId) {
+        String sessionId = Long.toString(scope.sessionId());
         try {
-            chunkingService.ingestConversationTurn(sessionId, userText, assistantText);
-            recordTerminal("succeeded", sessionId);
+            GraphRagChunkingService.IngestReport report =
+                    userMessageId == null ? chunkingService.ingestFinalizedTurn(scope, assistantMessageId)
+                            : chunkingService.ingestFinalizedTurn(scope, userMessageId, assistantMessageId);
+            recordTerminal(report == null ? "failed" : report.captureOutcome(), sessionId);
         } catch (CancellationException cancelled) {
             recordTerminal("cancelled", sessionId);
         } catch (Exception ex) {
@@ -92,7 +138,8 @@ public class BrainStateChatWorkflowAspect {
 
     private static void recordTerminal(String outcome, String sessionId) {
         String safeOutcome = switch (outcome == null ? "" : outcome) {
-            case "succeeded", "failed", "cancelled", "rejected" -> outcome;
+            case "succeeded", "queued", "partial_indexed", "skipped", "disabled",
+                    "failed", "cancelled", "rejected" -> outcome;
             default -> "failed";
         };
         TraceStore.put("retrieval.kg.brainState.capture.outcome", safeOutcome);

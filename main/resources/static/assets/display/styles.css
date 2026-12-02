@@ -60,3 +60,14 @@ body:has([data-fold6-test]),body[data-fold6-test] { overflow-y:auto; }
 .phone #hint-text { max-height:none; }
 .phone input[type=file] { box-sizing:border-box;font-size:14px; }
 @media(max-width:420px){.transcription .actions{gap:6px}.transcription button{font-size:15px}#caption-text{font-size:24px}}
+/* 워치 카메라 모드(?cam=watch): 2.3인치급 화면에 시계·연결·마지막 촬영만 보이는 최소 레이아웃. DOM은 유지되므로 기존 바인딩은 그대로다. */
+html.awx-watch-cam #app { display: none !important; }
+html.awx-watch-cam #awx-watch-status { position: fixed; inset: 0; z-index: 40; display: flex; flex-direction: column; justify-content: center; gap: 10px; padding: 14px; background: #000; }
+html.awx-watch-cam .awx-watch-clock { font-size: 64px; font-weight: 700; letter-spacing: .04em; line-height: 1; margin: 0; }
+html.awx-watch-cam .awx-watch-line { font-size: 18px; line-height: 1.4; color: #dce3e9; margin: 0; overflow-wrap: anywhere; }
+html.awx-watch-cam .awx-watch-guide { color: #ffd27d; }
+html.awx-watch-cam .awx-watch-compat { color: #8fa3b8; font-size: 15px; }
+html.awx-watch-cam #awx-watch-status { overflow-y: auto; }
+/* M99 Mini 490×580, 360px급 원형/소형 화면에서 대기 줄이 잘리지 않게 축소한다. */
+@media (max-width: 500px) { html.awx-watch-cam #awx-watch-status { gap: 8px; padding: 12px; } html.awx-watch-cam .awx-watch-clock { font-size: 52px; } html.awx-watch-cam .awx-watch-line { font-size: 16px; } }
+@media (max-width: 380px) { html.awx-watch-cam #awx-watch-status { gap: 6px; padding: 8px; } html.awx-watch-cam .awx-watch-clock { font-size: 40px; } html.awx-watch-cam .awx-watch-line { font-size: 14px; line-height: 1.3; } }

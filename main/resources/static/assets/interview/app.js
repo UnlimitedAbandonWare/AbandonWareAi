@@ -6,6 +6,7 @@
   let publicUrl='',publicTimer=null,pageClosed=false,monitorClient='';
   let answerMetadata={},cardMetadata={};
   let requestSequence=0,lastStatusKey='';
+  let streamRequestId=null, streamText='';
   const usePolling=location.protocol==='https:';
   const labels = {question:'질문',hint:'힌트',answer:'짧은 답변'};
   function debug(stage, data) {
@@ -19,6 +20,27 @@
   function step(id, state, text) { $('step-' + id).dataset.state = state; if (text) $(id === 'display' ? 'flow-display-state' : id + '-state').textContent = text; }
   function announce(text) { $('announcer').textContent = text; }
   function notice(text) { $('rag-notice').textContent = text; $('rag-notice').hidden = !text; }
+  const stageIds = ['accepted','vector','prompt','stream'];
+  function inspectorStage(stage, state, label) {
+    const item = $('inspector-' + stage);
+    if (item) { item.dataset.state = state; item.textContent = label; }
+  }
+  function inspectProgress(requestId, stage, count, delta) {
+    if (lastPhase !== 'LOADING' || requestId !== streamRequestId) return;
+    if (stage === 'accepted') inspectorStage('accepted','done','서버 접수');
+    if (stage === 'vector_complete') inspectorStage('vector','done','검색 완료');
+    if (stage === 'vector_reused') inspectorStage('vector','done','하이브리드 검색 결과 사용');
+    if (stage === 'vector_skipped') inspectorStage('vector','skipped','검색 생략');
+    if (stage === 'prompt_complete') inspectorStage('prompt','done','프롬프트 구성 완료');
+    if (stage === 'streaming') {
+      streamText += delta;
+      $('answer').textContent = streamText;
+      inspectorStage('stream','active',count.toLocaleString('ko-KR') + '개 응답 청크 수신');
+    }
+    if (stage === 'terminal') inspectorStage('stream','done',count > 0
+      ? count.toLocaleString('ko-KR') + '개 응답 청크 수신 완료' : '최종 응답 수신');
+    if (stage === 'stream_incomplete') inspectorStage('stream','incomplete','최종 이벤트 수신 · 생성 미완료');
+  }
   function renderRag(state) {
     if (!client) return;
     $('ask').disabled = !client.canSubmit(); $('cancel').hidden = state.phase !== 'LOADING';
@@ -26,8 +48,21 @@
     $('question-count').textContent = state.message.length.toLocaleString('ko-KR') + ' / 2,000';
     if (lastPhase === state.phase) return;
     lastPhase = state.phase;
+    if (state.phase !== 'LOADING') {
+      streamRequestId = null;
+      if (state.phase === 'RESULT' || state.phase === 'ERROR') {
+        for (const id of stageIds) {
+          const item = $('inspector-' + id);
+          if (item?.dataset.state === 'active') inspectorStage(id,'unknown','응답 전송 중단');
+          if (item?.dataset.state === 'waiting') inspectorStage(id,'unknown','관측된 이벤트 없음');
+        }
+      }
+    }
     if (state.phase === 'LOADING') {
       requestSequence++;
+      streamRequestId = state.metrics?.requestId ?? null;
+      streamText = '';
+      for (const id of stageIds) inspectorStage(id,'waiting','이벤트 대기');
       answerMetadata={};cardMetadata={};
       answer = ''; $('answer').textContent = '질문을 보냈습니다. RAG의 답변과 근거를 기다리고 있습니다.';
       $('source-list').replaceChildren(); $('sources').hidden = true; $('use-answer').disabled = true;$('use-summary').disabled=true;
@@ -36,14 +71,22 @@
       debug('input.submit',{chars:state.message.length});debug('rag.pending',{});
     } else if (state.phase === 'RESULT') {
       answerMetadata=core.ragCardMetadata(state);
-      answer = state.result.answer; $('answer').textContent = answer; $('use-answer').disabled = false;$('use-summary').disabled=false;
+      const held = state.result.held === true;
+      answer = held ? '' : state.result.answer;
+      $('answer').textContent = held ? '검증된 근거가 부족해 답변을 보류했습니다.' : answer;
+      $('use-answer').disabled = held; $('use-summary').disabled = held;
       $('answer-meta').textContent = `${(state.metrics.roundTripMs / 1000).toFixed(1)}초 왕복 · 출처 ${state.result.sources.length}개`;
       $('source-list').replaceChildren(); $('sources').hidden = false;
       const sources = state.result.sources;
       if (!sources.length) {const li=document.createElement('li');li.textContent='첨부된 출처 없음';$('source-list').append(li);}
       sources.forEach(source => {const li=document.createElement('li');const el=document.createElement(source.url?'a':'span');el.textContent=[source.marker,source.title].filter(Boolean).join(' · ');if(source.url){el.href=source.url;el.target='_blank';el.rel='noopener noreferrer';}li.append(el);$('source-list').append(li);});
       step('rag',sources.length?'done':'',sources.length?`출처 ${sources.length}개`:'검색 상세 미확인');
-      if(state.result.fallback){
+      if(held){
+        step('answer','','답변 보류');step('summary','','가공할 답변 없음');
+        $('answer-meta').textContent+=' · 답변 보류';
+        notice('첨부된 근거를 확인하거나 질문을 구체화해 주세요.');
+        debug('rag.held',state.metrics);announce('근거 검증이 필요해 답변이 보류됐습니다.');
+      }else if(state.result.fallback){
         step('answer','','대체 응답');notice('모델 생성이 확인되지 않아 서버의 안전 대체 응답을 표시합니다. HTTP 200만으로 생성 완료를 판단하지 않습니다.');
         $('answer-meta').textContent+=' · 안전 대체 응답';debug('rag.fallback',state.metrics);announce('모델 생성 미확인. 안전 대체 응답이 도착했습니다.');
       }else{step('answer','done','답변 수신');debug('rag.result',state.metrics);announce('RAG 응답이 도착했습니다.');}
@@ -58,7 +101,11 @@
     }
     shareRequestState(state);
   }
-  client=window.DisplayCore.createClient({onChange:renderRag});
+  client=window.DisplayCore.createClient({
+    projectResponse:window.RagInspector.projectResponse,
+    fetchImpl:window.RagInspector.createStreamFetch(inspectProgress),
+    onChange:renderRag
+  });
   $('question').addEventListener('input',e=>client.setMessage(e.target.value));
   $('question-form').addEventListener('submit',e=>{e.preventDefault();client.submit();});
   $('question').addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)&&!e.isComposing){e.preventDefault();client.submit();}});
@@ -76,7 +123,7 @@
   function shareRequestState(state){
     const requestId=state?.metrics?.requestId;
     if(pageClosed||snapshot?.state!=='RUNNING'||requestSequence<1||!state||!['LOADING','RESULT','ERROR'].includes(state.phase)||typeof requestId!=='string'||!/^[A-Za-z0-9._:-]{1,128}$/.test(requestId))return;
-    const requestState=state.phase==='RESULT'?(state.result.fallback?'FALLBACK':'RESULT'):state.phase==='ERROR'?(['rate-limited','admission-unavailable','outcome-unknown'].includes(state.error.code)?state.error.code:'server-error'):'LOADING';
+    const requestState=state.phase==='RESULT'?(state.result.held?'HELD':state.result.fallback?'FALLBACK':'RESULT'):state.phase==='ERROR'?(['rate-limited','admission-unavailable','outcome-unknown'].includes(state.error.code)?state.error.code:'server-error'):'LOADING';
     const key=JSON.stringify([displayGeneration,requestSequence,requestId,requestState]);if(key===lastStatusKey)return;lastStatusKey=key;
     const generation=displayGeneration,current=snapshot;
     api(`/api/assist/sessions/${current.assistId}/card`,{epoch:current.epoch,kind:'status',requestId,requestState,requestSequence})

@@ -86,7 +86,7 @@ public class RagCompressionAspect {
 
         @SuppressWarnings("unchecked")
         List<Content> docs = (List<Content>) rawList;
-        if (docs == null || docs.size() <= 1) {
+        if (docs.size() <= 1 || docs.stream().allMatch(DynamicContextCompressor::isAlreadyCompressed)) {
             return out;
         }
 
@@ -189,6 +189,10 @@ public class RagCompressionAspect {
     }
 
     private List<Content> maybeApplyOverdriveNarrow(String queryText, List<Content> docs, GuardContext gctx) {
+        // Mixed results can still compress new passages without reprocessing completed ones.
+        if (docs.stream().anyMatch(DynamicContextCompressor::isAlreadyCompressed)) {
+            return docs;
+        }
         boolean planEnabled = gctx != null && gctx.planBool("overdrive.narrow.enabled", false);
         try {
             TraceStore.put("overdrive.narrow.plan.enabled", planEnabled);

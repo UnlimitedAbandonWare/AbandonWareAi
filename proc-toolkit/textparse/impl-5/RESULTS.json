@@ -1,0 +1,283 @@
+{
+  "tool": "textparse",
+  "impl": "impl-5",
+  "passed": 5,
+  "total": 5,
+  "elapsed_ms": 831,
+  "peak_mb": 13.012,
+  "cases": [
+    {
+      "tool": "textparse",
+      "impl": "impl-5",
+      "case": "crash",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 188,
+      "peak_mb": 8.582,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "textparse",
+        "impl": "impl-5",
+        "case": "crash",
+        "ok": true,
+        "error_class": "crash",
+        "message": "connections[1] has null pid",
+        "pid": null,
+        "port": null,
+        "uid": null,
+        "findings": [
+          {
+            "pid": 100,
+            "ppid": 4,
+            "name": "good.exe",
+            "port": 7000,
+            "uid": "S-1-5-21-100",
+            "status": "Listen",
+            "leftover": 0
+          }
+        ],
+        "errors": [
+          {
+            "error_class": "crash",
+            "message": "connections[1] has null pid",
+            "pid": null,
+            "port": null,
+            "uid": null
+          },
+          {
+            "error_class": "crash",
+            "message": "processes[1] has null pid",
+            "pid": null,
+            "port": null,
+            "uid": null
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 1,
+          "strategy": "atomic-write+pid-keyed-diff",
+          "skipped_tsv_lines": 1
+        }
+      },
+      "schema_errors": []
+    },
+    {
+      "tool": "textparse",
+      "impl": "impl-5",
+      "case": "zombie",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 158,
+      "peak_mb": 8.434,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "textparse",
+        "impl": "impl-5",
+        "case": "zombie",
+        "ok": true,
+        "error_class": "zombie",
+        "message": "pid 9999 not alive but still holds port 8080",
+        "pid": 9999,
+        "port": 8080,
+        "uid": "S-1-5-21-9999",
+        "findings": [
+          {
+            "pid": 9999,
+            "ppid": 4,
+            "name": "dead-holder.exe",
+            "port": 8080,
+            "uid": "S-1-5-21-9999",
+            "status": "Listen",
+            "leftover": 1
+          }
+        ],
+        "errors": [
+          {
+            "error_class": "zombie",
+            "message": "pid 9999 not alive but still holds port 8080",
+            "pid": 9999,
+            "port": 8080,
+            "uid": "S-1-5-21-9999"
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 2,
+          "strategy": "atomic-write+pid-keyed-diff",
+          "skipped_tsv_lines": 0,
+          "diff": "diff.txt"
+        }
+      },
+      "schema_errors": []
+    },
+    {
+      "tool": "textparse",
+      "impl": "impl-5",
+      "case": "timeout",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 159,
+      "peak_mb": 8.453,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "textparse",
+        "impl": "impl-5",
+        "case": "timeout",
+        "ok": true,
+        "error_class": "timeout",
+        "message": "hang_ms 30000 exceeds timeout-ms 800; aborted without sleeping",
+        "pid": null,
+        "port": null,
+        "uid": null,
+        "findings": [
+          {
+            "pid": 300,
+            "ppid": 4,
+            "name": "slow.exe",
+            "port": 9090,
+            "uid": "S-1-5-21-300",
+            "status": "Listen",
+            "leftover": 0
+          }
+        ],
+        "errors": [
+          {
+            "error_class": "timeout",
+            "message": "hang_ms 30000 exceeds timeout-ms 800; aborted without sleeping",
+            "pid": null,
+            "port": null,
+            "uid": null
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 1,
+          "strategy": "atomic-write+pid-keyed-diff",
+          "skipped_tsv_lines": 0
+        }
+      },
+      "schema_errors": []
+    },
+    {
+      "tool": "textparse",
+      "impl": "impl-5",
+      "case": "permission",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 172,
+      "peak_mb": 9.727,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "textparse",
+        "impl": "impl-5",
+        "case": "permission",
+        "ok": true,
+        "error_class": "permission",
+        "message": "access denied for pid 4",
+        "pid": 4,
+        "port": null,
+        "uid": "S-1-5-18",
+        "findings": [
+          {
+            "pid": 4,
+            "ppid": 0,
+            "name": "System",
+            "port": 135,
+            "uid": "S-1-5-18",
+            "status": "AccessDenied",
+            "leftover": 0
+          },
+          {
+            "pid": 400,
+            "ppid": 4,
+            "name": "ok.exe",
+            "port": 18080,
+            "uid": "S-1-5-21-400",
+            "status": "Listen",
+            "leftover": 0
+          }
+        ],
+        "errors": [
+          {
+            "error_class": "permission",
+            "message": "access denied for pid 4",
+            "pid": 4,
+            "port": null,
+            "uid": "S-1-5-18"
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 1,
+          "strategy": "atomic-write+pid-keyed-diff",
+          "skipped_tsv_lines": 0
+        }
+      },
+      "schema_errors": []
+    },
+    {
+      "tool": "textparse",
+      "impl": "impl-5",
+      "case": "schema",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 154,
+      "peak_mb": 13.012,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "textparse",
+        "impl": "impl-5",
+        "case": "schema",
+        "ok": true,
+        "error_class": "schema",
+        "message": "connections[0].local_port not an int: 'oops'",
+        "pid": null,
+        "port": null,
+        "uid": null,
+        "findings": [],
+        "errors": [
+          {
+            "error_class": "schema",
+            "message": "connections[0].local_port not an int: 'oops'",
+            "pid": null,
+            "port": null,
+            "uid": null
+          },
+          {
+            "error_class": "schema",
+            "message": "processes[0] is not an object: 'not-an-object'",
+            "pid": null,
+            "port": null,
+            "uid": null
+          },
+          {
+            "error_class": "schema",
+            "message": "processes[1].pid not an int: 'abc'",
+            "pid": null,
+            "port": null,
+            "uid": null
+          },
+          {
+            "error_class": "schema",
+            "message": "raw_errors entry missing text",
+            "pid": null,
+            "port": null,
+            "uid": null
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 1,
+          "strategy": "atomic-write+pid-keyed-diff",
+          "skipped_tsv_lines": 0
+        }
+      },
+      "schema_errors": []
+    }
+  ]
+}

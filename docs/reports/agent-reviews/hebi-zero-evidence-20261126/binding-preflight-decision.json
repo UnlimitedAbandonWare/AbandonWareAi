@@ -1,0 +1,72 @@
+{
+  "evidenceSnapshotHash": "892b565c8474db77c3bfe83fd6458d2b51475188314452dfdac997882b7c5316",
+  "canonicalQueryCount": 3,
+  "processMode": "single-agent-logical-roles",
+  "packets": [
+    {
+      "packetType": "POSITIVE_QUERY",
+      "scenarioIds": [
+        "valid-partial-within-cap",
+        "valid-partial-above-cap",
+        "missing-verdict",
+        "invalid-binding"
+      ],
+      "decisiveEvidence": [
+        "exact-after-request",
+        "canonical-binding-source",
+        "partial-selector-red"
+      ],
+      "candidate": "Extend existing bounded exact-source-span recovery to partial valid selections.",
+      "evidenceSnapshotHash": "892b565c8474db77c3bfe83fd6458d2b51475188314452dfdac997882b7c5316"
+    },
+    {
+      "packetType": "NEGATIVE_QUERY",
+      "counterexamples": [
+        "An unknown selector outcome cannot initiate recovery.",
+        "Drafts above the existing cap still fail coverage.",
+        "Missing or unsupported verdicts cannot become trusted."
+      ],
+      "disconfirmingProbe": "Run partial, above-cap, malformed-verdict, unsupported and existing release contract checks.",
+      "scenarioIds": [
+        "valid-partial-within-cap",
+        "valid-partial-above-cap",
+        "missing-verdict",
+        "invalid-binding"
+      ],
+      "evidenceSnapshotHash": "892b565c8474db77c3bfe83fd6458d2b51475188314452dfdac997882b7c5316"
+    },
+    {
+      "packetType": "NEUTRAL_QUERY",
+      "forwardVerdict": "APPLY",
+      "reverseVerdict": "APPLY",
+      "forwardDecisiveEvidenceIds": [
+        "exact-after-request",
+        "canonical-binding-source",
+        "partial-selector-red"
+      ],
+      "reverseDecisiveEvidenceIds": [
+        "partial-selector-red",
+        "canonical-binding-source",
+        "exact-after-request"
+      ],
+      "orderStable": true,
+      "verdict": "APPLY",
+      "scoreInputs": {
+        "causalStrength": 0.9,
+        "verificationFeasibility": 1,
+        "authorityOrSafetyExpansion": 0,
+        "ambiguity": 0.1,
+        "userValue": 1,
+        "timeFit": 0.8,
+        "blastRadius": 0.1,
+        "reversibility": 1,
+        "costEfficiency": 1,
+        "evidenceStrength": 1
+      },
+      "nextSingleProof": "Run full focused verifier contract, then compare public before/after request receipts.",
+      "goalScore": 93.5,
+      "evidenceSnapshotHash": "892b565c8474db77c3bfe83fd6458d2b51475188314452dfdac997882b7c5316"
+    }
+  ],
+  "nextWorkflow": "existing-source-owner-guard"
+}

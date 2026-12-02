@@ -1,0 +1,13 @@
+{
+  "schema": "awx.selfimprove.config.v1",
+  "days": 7,
+  "max_seconds": 45,
+  "llm_enabled": false,
+  "auto_source_apply": false,
+  "top": 5,
+  "revert_after_sessions": 3,
+  "promotionEnabled": false,
+  "trialExpiryDays": 14,
+  "rollbackOnGuardFail": true,
+  "corruptArtifactPolicy": "archive-before-reset"
+}

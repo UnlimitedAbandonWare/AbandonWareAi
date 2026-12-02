@@ -238,7 +238,8 @@ public class LlmConfig {
                     maxTokens,
                     ModelCapabilities.sanitizeTemperature(model, temperature),
                     ollamaNativeNumGpu(),
-                    modelRuntimeHealthTracker);
+                    modelRuntimeHealthTracker,
+                    maxRetries > 0);
         }
 
         var builder = OpenAiChatModel.builder()

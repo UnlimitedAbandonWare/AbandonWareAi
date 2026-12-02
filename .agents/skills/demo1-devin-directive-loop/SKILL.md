@@ -1,6 +1,6 @@
 ---
 name: demo1-devin-directive-loop
-description: Use when the user pastes an external agent (Devin) report asking how to reply, or asks to draft a demo-1 source-fix directive for handoff; delta-only follow-ups, evidence tiers, anti-regression close-out
+description: "demo-1 Devin 등 외부 에이전트 구현 보고서의 완료 주장·증거를 검토해 판정 또는 후속 답장 지시서를 작성할 때. 보고서 없는 신규 지시서·목표 계약·일반 테스트 로그 판정에는 쓰지 않음."
 ---
 
 # Demo1 Devin Directive Loop
@@ -51,8 +51,11 @@ skill), Meta Display lens content, or PatchDrop bundle ingestion.
 - `degraded_honest`: insufficient-evidence/fallback returned honestly.
 - `provider_direct_only`: direct provider call succeeded; Java adapter/router
   path unproven.
-- `auth_blocked`: owner session or credential required; never resolve by
-  weakening security.
+- `auth_blocked`: owner session or credential required (local/owner lane);
+  never resolve by weakening security. External provider API 401/403 are not
+  this tier — classify per `docs/API_ROUTING_SPEC.md` §External API failure
+  classification (401=`KEY_INVALID_OR_EXPIRED`; 403 body → `PLAN_GATE` vs
+  `FORBIDDEN_REGION_OR_IP`).
 - `not_observed`: cause undetermined; leave as-is instead of guessing.
 - Side labels: `billing_unverified` (billing not proven either way),
   `baseline_missing` (no comparison baseline), `historical` (ran before the
@@ -87,6 +90,10 @@ skill), Meta Display lens content, or PatchDrop bundle ingestion.
    that hide the symptom).
 5. Report format: changed files + hashes, and a table separating mock / build /
    live boot / real API / browser evidence.
+6. Preserve current scope/non-goals and per-artifact required delivery methods,
+   environments, exact destinations, versions and proof in the existing task
+   `state.md` via `demo1-session-state-checkpoint`. DRAFT and final delivery use
+   the same state; attachment never substitutes for a required local save.
 
 ## Anti-regression close-out
 
@@ -97,8 +104,22 @@ skill), Meta Display lens content, or PatchDrop bundle ingestion.
   (DEMO1-STALE-HANDOFF-REFERENCE).
 - Follow `$demo1-goal-complete-stop` for termination. Do not expand work to
   erase a `not_observed` or `auth_blocked` item.
+- Before claiming all deliveries complete, run the task-aware `reject-complete`
+  command documented in `demo1-session-state-checkpoint` with the latest actual
+  user instruction ref/revision and verified environment. Missing proof stays
+  incomplete; report matching pre-existing files without claiming authorship.
+
+## Devin queue intake (ECONOMY §2, 2026-10-11)
+
+Devin 세션은 시작할 때 `data/agent-queue/devin.md` 맨 위 `[ ]` 1건을 꺼내(`python -B scripts/devin_queue.py next --claim --session <이름>`) 처리하고, 끝나면 `done`으로 표시한 뒤 다음 항목으로 넘어간다. Grok Bot이 증폭한 `PASTE_DEVIN_*` 지시서가 이 큐로 들어온다.
 
 ## References
 
 - `references/review-loop-patterns.md` — recurring failure-pattern catalog
   with official-contract notes.
+
+## 병합 노트 (2026-10-11)
+
+`demo1-devin-task-fit`은 이 스킬로 redirect 병합 — 붙여넣은 지시서 분류 잘 맞음/조건부/안 맞음은 `devin_brief_lint.py` GOOD·SPLIT·HANDOFF로 판정.
+
+다음: demo1-agy-directive-writer, demo1-devin-source-orchestrator

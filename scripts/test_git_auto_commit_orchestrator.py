@@ -1,0 +1,205 @@
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import git_auto_commit_orchestrator as orchestrator
+from git_auto_commit_policy import git, git_text, tool_json
+
+PASS = 'python -B -c "raise SystemExit(0)"'
+FAIL = 'python -B -c "raise SystemExit(9)"'
+
+
+def require_git(repo, *args):
+    result = git(repo, *args)
+    if result.returncode:
+        raise AssertionError(f"fixture git {args[0]} failed ({result.returncode})")
+    return result.stdout
+
+
+def make_repo(repo, branch="codex/test-cycle"):
+    repo.mkdir(parents=True, exist_ok=True)
+    require_git(repo, "init", "-b", branch)
+    return configure_fixture(repo)
+
+
+def configure_fixture(repo):
+    for key, value in (("demo1.gittest", "fixture"), ("user.name", "Synthetic fixture"),
+                       ("user.email", "fixture@example.invalid"), ("core.hooksPath", ".githooks")):
+        require_git(repo, "config", "--local", key, value)
+    (repo / ".githooks").mkdir(exist_ok=True)
+    hook = repo / ".githooks/pre-commit"
+    hook.write_text("#!/bin/sh\nprintf 'ran\\n' >> .git/hook-evidence\n", encoding="ascii", newline="\n")
+    hook.chmod(0o755)
+    (repo / "scripts").mkdir(exist_ok=True)
+    return repo
+
+
+def write(repo, name, text):
+    path = repo / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8", newline="\n")
+
+
+def invoke(repo, *paths, verify=PASS, more=(), task="fixture-auto"):
+    argv = ["--repo", str(repo), "--task-id", task, "--agent", "codex-test", "--purpose",
+            "Verify fixture unit", "--json"]
+    for path in paths:
+        argv.extend(("--path", path))
+    if verify:
+        argv.extend(("--verify-cmd", verify.replace("python", f'"{Path(sys.executable).as_posix()}"', 1)))
+    return tool_json(repo, "git_auto_commit_orchestrator.py", [*argv, *more], 100)
+
+
+def seed(repo, paths):
+    msg = repo.parent / f"seed-{repo.name}.txt"
+    msg.write_text("Fixture baseline\n\nReason: Isolated test\nVerify: Fixture setup\nConstraint: Local fixture\n",
+                   encoding="utf-8")
+    args = ["--repo", str(repo), "--message-file", str(msg), "--preserve-foreign-staged"]
+    for path in paths:
+        args.extend(("--path", path))
+    code, result = tool_json(repo, "agent_git_vibe_commit.py", args, 80)
+    if code or result.get("outcome") != "committed":
+        raise AssertionError(f"fixture seed deferred: {result.get('deferred')}")
+    return result["committed"]
+
+
+class OrchestratorTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = make_repo(Path(self.tmp.name) / "repo")
+
+    def test_failed_verification_and_user_window(self):
+        path = "scripts/normal.py"
+        write(self.repo, path, "a = 1\n")
+        code, payload = invoke(self.repo, path, verify=FAIL)
+        self.assertEqual((code, payload["deferred"]), (2, "verification-failed"))
+        self.assertEqual(payload["verification"][0]["exit"], 9)
+        self.assertFalse(git_text(self.repo, "rev-parse", "--verify", "HEAD"))
+        write(self.repo, "var/git-commit-window.flag", json.dumps({
+            "openedAt": datetime.now(timezone.utc).isoformat(), "ttlMinutes": 5}))
+        code, payload = invoke(self.repo, path)
+        self.assertEqual((code, payload["deferred"]), (2, "user-commit-window-open"))
+
+    def test_plan_and_dry_run_keep_head_unchanged(self):
+        path = "scripts/normal.py"
+        write(self.repo, path, "a = 1\n")
+        plan = self.repo / "plan.json"
+        plan.write_text(json.dumps({"paths": [path]}), encoding="utf-8")
+        code, payload = invoke(self.repo, verify=FAIL, more=("--unit-plan", str(plan), "--dry-run"))
+        self.assertEqual((code, payload["outcome"], payload["verification"]), (0, "plan", []))
+        audit = json.loads((self.repo / payload["receipt"]).read_text(encoding="utf-8"))
+        self.assertEqual(audit["postimages"], payload["postimages"])
+        self.assertFalse(git_text(self.repo, "rev-parse", "--verify", "HEAD"))
+
+    def test_staged_selected_and_inactive_hook_defer(self):
+        path = "scripts/normal.py"
+        write(self.repo, path, "a = 1\n")
+        require_git(self.repo, "add", "--", path)
+        code, payload = invoke(self.repo, path)
+        self.assertEqual((code, payload["deferred"]), (2, "selected-staging-conflict"))
+        write(self.repo, "scripts/owned.py", "a = 1\n")
+        (self.repo / ".githooks/pre-commit").unlink()
+        code, payload = invoke(self.repo, "scripts/owned.py")
+        self.assertEqual((code, payload["deferred"]), (2, "commit-hook-inactive"))
+
+    def test_verifier_cannot_change_verified_bytes(self):
+        path = "scripts/normal.py"
+        write(self.repo, path, "a = 1\n")
+        verify = f'python -B -c "from pathlib import Path; Path(\'{path}\').write_text(\'a = 2\')"'
+        code, payload = invoke(self.repo, path, verify=verify)
+        self.assertEqual((code, payload["deferred"]), (2, "candidate-changed-after-verification"))
+        self.assertFalse(git_text(self.repo, "rev-parse", "--verify", "HEAD"))
+
+    def test_reuse_requires_fresh_complete_verification_of_current_bytes(self):
+        path = "scripts/normal.py"
+        write(self.repo, path, "a = 1\n")
+        expected = {"branch": "codex/test-cycle", "headBefore": "", "paths": [path],
+                    "postimages": orchestrator.postimages(self.repo, [path]),
+                    "verificationContext": "fixed", "verificationCount": 1}
+        candidate = {**expected, "schemaVersion": orchestrator.SCHEMA, "dryRun": False,
+                     "verificationCompletedAtUtc": datetime.now(timezone.utc).isoformat(),
+                     "verification": [{"ordinal": 1, "exit": 0}]}
+        variants = (
+            (True, {}),
+            (False, {"postimages": {path: "0" * 64}}),
+            (False, {"postimages": {path: None}}),
+            (False, {"verificationCompletedAtUtc":
+                     (datetime.now(timezone.utc) - timedelta(seconds=1801)).isoformat()}),
+            (False, {"verification": [{"ordinal": 1, "exit": 9}]}),
+            (False, {"verificationContext": "different"}),
+        )
+        for valid, changes in variants:
+            with self.subTest(changes=changes):
+                write(self.repo, "verify.json", json.dumps({**candidate, **changes}))
+                result = dict(expected)
+                self.assertEqual(orchestrator.reuse_verification(self.repo, Path("verify.json"), result), valid)
+                if valid:
+                    self.assertEqual(result["verification"], [{"ordinal": 1, "exit": 0, "elapsedMs": 0,
+                                                               "reused": True}])
+                    self.assertEqual(result["verificationCompletedAtUtc"], candidate["verificationCompletedAtUtc"])
+
+    def test_index_wait_observes_release_and_preserves_held_lock(self):
+        git_dir = self.repo / ".git"
+        lock = git_dir / "index.lock"
+        lock.write_bytes(b"fixture lock")
+        with patch.object(orchestrator.time, "sleep", side_effect=lambda _: lock.unlink()) as sleeper:
+            orchestrator.wait_for_index(git_dir, {})
+        sleeper.assert_called_once()
+        lock.write_bytes(b"fixture lock")
+        with patch.object(orchestrator, "DEFAULT_LOCK_WAIT_MS", 1):
+            with self.assertRaisesRegex(orchestrator.CycleError, "^index-lock$"):
+                orchestrator.wait_for_index(git_dir, {})
+        self.assertEqual(lock.read_bytes(), b"fixture lock")
+
+    def test_noop_with_push_approved_branch_invokes_push_and_propagates_failure(self):
+        path = "scripts/noop_push.py"
+        write(self.repo, path, "a = 1\n")
+        sha = seed(self.repo, [path])
+        with patch.object(orchestrator, "tool_json", return_value=(2, {
+            "outcome": "deferred", "statusClass": "publish_failed", "deferred": "remote-unreachable"
+        })) as tool_mock:
+            receipt = {"paths": [], "outcome": None}
+            args = orchestrator.argparse.Namespace(
+                path=[path], unit_plan=None, task_id="fixture-push", agent="codex-test",
+                purpose="Publish pending", verify_cmd=[PASS], auto_verify=False,
+                reuse_verify_receipt=None, experience_json=None, push_approved_branch=True,
+                allow_clean_projection=True, verify_remote_api=True, dry_run=False, queue_daily=False,
+            )
+            with patch.object(orchestrator, "exact_root", return_value=True):
+                with self.assertRaisesRegex(orchestrator.CycleError, "publish-remote-unreachable"):
+                    orchestrator.run_unit(self.repo, args, receipt)
+            self.assertEqual(receipt["outcome"], "noop")
+            tool_mock.assert_called_once()
+        self.assertEqual(git_text(self.repo, "rev-parse", "HEAD"), sha)
+
+    def test_mixed_path_list_records_unchanged_skipped_paths(self):
+        clean_path = "scripts/clean_file.py"
+        dirty_path = "scripts/dirty_file.py"
+        write(self.repo, clean_path, "a = 1\n")
+        seed(self.repo, [clean_path])
+        write(self.repo, dirty_path, "b = 2\n")
+        code, payload = invoke(self.repo, clean_path, dirty_path)
+        self.assertEqual((code, payload["outcome"]), (0, "committed"), payload)
+        self.assertEqual(payload["paths"], [dirty_path])
+        self.assertEqual(payload["unchangedSkippedPaths"], [clean_path])
+
+    def test_allow_verified_deletions_bypasses_bulk_area_quarantine_for_explicit_unit(self):
+        del_paths = [f"scripts/obsolete_{i}.py" for i in range(16)]
+        for p in del_paths:
+            write(self.repo, p, "old = True\n")
+        seed(self.repo, del_paths)
+        for p in del_paths:
+            (self.repo / p).unlink()
+        code, payload = invoke(self.repo, del_paths[0])
+        self.assertEqual((code, payload["deferred"]), (2, "bulk-deletion-area"))
+        code2, payload2 = invoke(self.repo, del_paths[0], more=("--allow-verified-deletions",))
+        self.assertEqual((code2, payload2["outcome"]), (0, "committed"), payload2)
+
+
+if __name__ == "__main__":
+    unittest.main()

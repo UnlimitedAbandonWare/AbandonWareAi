@@ -21,14 +21,18 @@ public class CfvmRawTileBuilder {
         String patternId = SafeRedactor.traceLabelOrFallback(patternHex, "unknown");
         List<RawMatrixBuffer.Entry> entries = buffer == null ? List.of() : buffer.snapshot();
         int bufferSize = entries.size();
+        JevSignal jev = jevSignal();
         if (entries.isEmpty()) {
             traceDisabled(patternId, bufferSize);
-            return Map.of(
-                    "kind", "cfvm_raw_tile",
-                    "patternId", patternId,
-                    "enabled", false,
-                    "disabledReason", DISABLED_REASON,
-                    "bufferSize", bufferSize);
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("kind", "cfvm_raw_tile");
+            out.put("patternId", patternId);
+            out.put("enabled", false);
+            out.put("disabledReason", DISABLED_REASON);
+            out.put("bufferSize", bufferSize);
+            jev.applyTo(out);
+            out.put("rawPayloadStored", false);
+            return out;
         }
 
         double[] weights = buffer.getWeights();
@@ -51,8 +55,43 @@ public class CfvmRawTileBuilder {
         out.put("slotCount", slots.size());
         out.put("dominantSlot", dominantSlot);
         out.put("slots", slots);
+        jev.applyTo(out);
         out.put("rawPayloadStored", false);
         return out;
+    }
+
+    private static JevSignal jevSignal() {
+        Object reason = TraceStore.get("cfvm.jev.reasonCode");
+        Object choiceCount = TraceStore.get("cfvm.jev.choiceCount");
+        if (reason == null && choiceCount == null) {
+            TraceStore.put("cfvm.rawTile.jevSignalIntegrated", false);
+            return JevSignal.ABSENT;
+        }
+        JevSignal signal = new JevSignal(
+                reason == null ? null : SafeRedactor.traceLabelOrFallback(reason, "unknown"),
+                choiceCount instanceof Number number ? number.intValue() : null);
+        TraceStore.put("cfvm.rawTile.jevSignalIntegrated", true);
+        if (signal.reasonCode != null) {
+            TraceStore.put("cfvm.rawTile.jevReasonCode", signal.reasonCode);
+        }
+        if (signal.choiceCount != null) {
+            TraceStore.put("cfvm.rawTile.jevChoiceCount", signal.choiceCount);
+        }
+        return signal;
+    }
+
+    private record JevSignal(String reasonCode, Integer choiceCount) {
+        static final JevSignal ABSENT = new JevSignal(null, null);
+
+        void applyTo(Map<String, Object> out) {
+            out.put("jevSignalIntegrated", reasonCode != null || choiceCount != null);
+            if (reasonCode != null) {
+                out.put("jevReasonCode", reasonCode);
+            }
+            if (choiceCount != null) {
+                out.put("jevChoiceCount", choiceCount);
+            }
+        }
     }
 
     private static void traceDisabled(String patternId, int bufferSize) {

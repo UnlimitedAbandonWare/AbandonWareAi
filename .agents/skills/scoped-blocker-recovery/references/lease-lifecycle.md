@@ -48,7 +48,7 @@ $fingerprint = (Get-FileHash .\__patch_drop__\source-edit-locks\<returned-leaseN
 powershell -NoProfile -ExecutionPolicy Bypass -File .\__patch_drop__\source_edit_session.ps1 `
   -Action heartbeat -Root . -Topic $task -OwnerId $owner -LeaseFingerprint $fingerprint -TtlMinutes 180
 powershell -NoProfile -ExecutionPolicy Bypass -File .\__patch_drop__\source_edit_session.ps1 `
-  -Action verify -Root . -Topic $task -OwnerId $owner -LeaseFingerprint $fingerprint -TargetManifest .\task-targets.json
+  -Action verify -Root . -Topic $task -OwnerId $owner -LeaseFingerprint $fingerprint -TargetManifest .\task-targets.json -RequireAbsentTargets
 # Apply only verified targets, check postimages and release in the caller's finally.
 powershell -NoProfile -ExecutionPolicy Bypass -File .\__patch_drop__\source_edit_session.ps1 `
   -Action end -Root . -Topic $task -OwnerId $owner -LeaseFingerprint $fingerprint
@@ -73,6 +73,15 @@ durably write a receipt, then move the exact directory into
 receipt; recovery never recursively deletes an unknown directory. Legacy,
 remote, corrupt or uninspectable ownership stays evidence-needed. TTL or folder
 mtime alone is never process-death proof. A live old directory is preserved.
+
+Expiry-only stale reclaim of a foreign unknown owner is forbidden by the
+current [parallel resume SSOT](../../../../docs/agents-rules/DEMO1-LEASE-LIFECYCLE.md).
+Expired TTL plus missing heartbeat/PID is not process-death evidence. Preserve
+that reservation and block only overlapping targets. The older `reclaim` and
+automatic claim-retry paths require current enforcement proof before use on
+unknown owners; they do not replace the proven-dead recovery described above.
+Normal live contention stays WAITING across observation rounds, then requires
+a fresh owned receipt, current comparison/replan and pre-edit verification.
 
 `status -Json` is a read-only inventory. Human status and JSON show normalized
 targets, hashed owner/task, PID/start, role, effective expiry, heartbeat age,

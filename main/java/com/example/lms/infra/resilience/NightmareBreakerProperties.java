@@ -75,7 +75,7 @@ public class NightmareBreakerProperties {
      * - 로컬 LLM 다운/과부하 시 timeout 이전에 오케스트레이션이 계속 지연되는 문제 완화
      */
     private boolean tripOnSlowCall = true;
-    private long slowCallThresholdMs = 2500;
+    private long slowCallThresholdMs = 45000L;
     private int slowCallThreshold = 3;
 
     /** (UAW: FriendShield) 정상처럼 보이는 실패(회피/정보없음)를 silent failure로 누적해서 open */

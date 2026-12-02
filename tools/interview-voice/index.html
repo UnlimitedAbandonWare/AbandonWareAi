@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>한국어 음성 연습</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.mjs"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>한국어 음성 연습</h1>
+      <p>12월 5일 면접 준비 · 개발 · 자전거</p>
+    </header>
+
+    <form id="connect">
+      <label for="token">앱 접속 토큰</label>
+      <div class="row">
+        <input id="token" type="password" required autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="256">
+        <button id="connect-button">접속</button>
+      </div>
+    </form>
+
+    <div class="row status-line">
+      <p id="status" role="status" aria-live="polite">앱 접속 토큰으로 시작하세요.</p>
+      <button id="stop" type="button" hidden>중지</button>
+    </div>
+    <div id="workspace" hidden>
+      <section id="answer" aria-labelledby="answer-title" hidden>
+        <h2 id="answer-title">핵심 답변</h2>
+        <p id="reply" dir="auto"></p>
+        <p id="evidence" class="muted"></p>
+        <details id="feedback" hidden>
+          <summary>면접 피드백</summary>
+          <dl>
+            <dt>관련성</dt><dd id="relevance"></dd>
+            <dt>구체적 근거와 STAR</dt><dd id="star"></dd>
+            <dt>다음 질문</dt><dd id="next"></dd>
+            <dt>짧은 예시 답변</dt><dd id="example"></dd>
+          </dl>
+        </details>
+      </section>
+
+      <section aria-labelledby="profile-title">
+        <h2 id="profile-title">에이전트 설정</h2>
+        <div class="row settings">
+          <label>주제
+            <select id="topic">
+              <option value="interview">면접</option>
+              <option value="development">개발</option>
+              <option value="bicycle">자전거</option>
+            </select>
+          </label>
+          <label><input type="checkbox" id="concise" checked> 짧은 답변</label>
+          <label><input type="checkbox" id="speak" disabled> 답변 낭독</label>
+          <label>낭독 음성
+            <select id="voice">
+              <option>Kore</option><option>Aoede</option><option>Puck</option><option>Charon</option>
+            </select>
+          </label>
+        </div>
+        <p class="muted" id="capabilities"></p>
+        <p class="muted profile-hint">설정 변경은 다음 질문부터 적용됩니다. 낭독을 켜면 선택한 음성을 사용하며 이용 등급은 Google 프로젝트에서 정해집니다.</p>
+        <p class="muted" id="tts-policy" hidden></p>
+        <p class="muted" id="profile-storage" role="status"></p>
+      </section>
+
+      <section id="capture" hidden>
+        <h2>음성 입력</h2>
+        <p class="muted">시작하거나 선택한 녹음을 전사하면 음성이 Deepgram으로 전송됩니다.</p>
+        <div class="row">
+          <button type="button" id="mic">마이크 시작</button>
+          <button type="button" id="finish" disabled>녹음 마치기</button>
+        </div>
+        <p id="transcript" class="transcript" aria-label="실시간 전사"></p>
+        <details>
+          <summary>Fold6에 저장된 녹음 선택</summary>
+          <label>녹음 파일 <input id="file" type="file" accept="audio/*,.m4a,.webm,.opus"></label>
+          <label>녹음 폴더 <input id="folder" type="file" webkitdirectory multiple></label>
+          <div class="row">
+            <select id="recording" aria-label="전사할 녹음"><option value="">파일 선택</option></select>
+            <button type="button" id="transcribe" disabled>선택한 녹음 전사</button>
+          </div>
+        </details>
+      </section>
+
+      <section>
+        <form id="prompt">
+          <label for="input">질문 또는 확인한 전사</label>
+          <textarea id="input" rows="4" maxlength="2000" required></textarea>
+          <div class="row">
+            <button id="send" class="primary" disabled>RAG에 보내기</button>
+            <button id="find-notes" type="button">저장한 발췌 찾기</button>
+          </div>
+        </form>
+        <p class="muted">보내기를 누르면 입력란의 내용이 기존 RAG로 전송됩니다. 낭독을 켜면 답변 일부가 Gemini로 전송됩니다.</p>
+      </section>
+
+      <section id="local-context" hidden>
+        <h2>이 브라우저에서 찾은 발췌</h2>
+        <ul id="retrieved"></ul>
+      </section>
+
+      <section>
+        <h2>주제별 전사 발췌</h2>
+        <div id="review" hidden>
+          <label for="snippet">저장할 전사 부분을 검토하고 편집하세요.</label>
+          <textarea id="snippet" maxlength="600" rows="2"></textarea>
+          <button type="button" id="save-note">검토한 발췌 저장</button>
+        </div>
+        <ul id="notes"></ul>
+        <button type="button" id="reset-notes">이 주제의 발췌 모두 삭제</button>
+      </section>
+
+      <footer><button id="exit" type="button">세션 종료</button></footer>
+    </div>
+  </main>
+</body>
+</html>

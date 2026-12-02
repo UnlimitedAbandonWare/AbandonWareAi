@@ -102,7 +102,9 @@ def scan(root, expected_paths=None, expected_index=None):
     if expected_paths is not None and changed != set(expected_paths):
         raise GuardFailure("staged-scope-mismatch")
     findings = []
+    allowed_count = 0
     scanned = 0
+    allow_entries = None
     for path in sorted(changed):
         rule = path_rule(path)
         entry = entries.get(path)  # A staged deletion has no blob to inspect.
@@ -127,7 +129,16 @@ def scan(root, expected_paths=None, expected_index=None):
                 if b"\0" in blob and not _small_report_image(path, size):
                     rules.append("binary-scan-unavailable")
                 if rules:
-                    rule = ",".join(rules)
+                    rule_key = ",".join(rules)
+                    if allow_entries is None:
+                        import git_guard_fast as guard_fast
+                        allow_entries = guard_fast.load_allow(root)
+                    else:
+                        import git_guard_fast as guard_fast
+                    if guard_fast.is_allowed({"path": path, "rule": rule_key, "oid": oid}, allow_entries):
+                        allowed_count += 1
+                    else:
+                        rule = rule_key
         if rule:
             findings.append({"pathHash": hashlib.sha256(path.encode()).hexdigest(), "rule": rule})
     after, _ = snapshot(root)
@@ -136,6 +147,7 @@ def scan(root, expected_paths=None, expected_index=None):
     return {"schema": "awx.git-staged-scan.v1", "scanner": "builtin-patterns-v1",
             "scope": "changed-staged-full-blobs", "indexIdentity": identity,
             "changedCount": len(changed), "scannedBlobCount": scanned,
+            "allowedCount": allowed_count,
             "findings": findings, "ok": not findings}
 
 

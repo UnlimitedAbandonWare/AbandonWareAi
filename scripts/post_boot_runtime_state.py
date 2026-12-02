@@ -1,0 +1,1255 @@
+#!/usr/bin/env python3
+"""Boot-aware runtime PID, lock, and JSON state self-healer.
+
+The tool audits post-reboot residue in Grok active sessions, the g2 runtime
+state directory, Hermes/Ollama PID files, and var/autostart-sweep JSON files.
+It is deliberately conservative:
+
+* dry-run is the default; --apply is required for every persistent repair;
+* PID state is archived only after death or reuse is proven and the artifact
+  is proven to predate the current OS boot;
+* g2 runtime JSON is mutated only while operation.lock is proven unheld and
+  held by this healer for the mutation window;
+* non-terminal g2 transaction recovery state is never quarantined;
+* run/g2-runtime/manage.py is never read for mutation and never written;
+* receipts contain paths, hashes, PID numbers, timestamps, and reason codes,
+  never command lines or session payload values.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Tuple
+
+try:  # pragma: no cover - exercised on the Windows host, optional in tests
+    import psutil  # type: ignore
+except Exception:  # pragma: no cover
+    psutil = None  # type: ignore
+
+SCHEMA = 'awx.post-boot-runtime-state/v1'
+TERMINAL_TRANSACTION_PHASES = {'complete', 'rolled-back'}
+PID_REUSE_SKEW_S = 120.0
+IDENTITY_TOLERANCE_S = 3.0
+BOOT_EPSILON_S = 1.0
+MAX_JSON_BYTES = 10 * 1024 * 1024
+MAX_SWEEP_FILES = 200
+
+_PID_KEYS = {'pid', 'processid'}
+_CREATED_KEYS = {'created', 'starttime', 'pidstart', 'processcreated'}
+_TIMESTAMP_KEYS = {
+    'created', 'createdat', 'started', 'startedat', 'starttime', 'time',
+    'updatedat', 'lastseen', 'lastactivityat', 'acquiredat', 'pidstart',
+}
+
+
+class RuntimePaths(NamedTuple):
+    root: Path
+    grok_active_sessions: Path
+    g2_runtime: Path
+    hermes_pid: Path
+    ollama_pid: Path
+    sweep_dir: Path
+    archive_root: Path
+    receipt: Path
+
+
+def _norm_key(value: Any) -> str:
+    return re.sub(r'[-_]', '', str(value or '')).lower()
+
+
+def utc_iso(ts: Optional[float] = None) -> str:
+    value = time.time() if ts is None else float(ts)
+    return dt.datetime.fromtimestamp(value, dt.timezone.utc).isoformat()
+
+
+def parse_time_value(value: Any) -> Optional[float]:
+    """Parse epoch seconds/ms, Windows FILETIME ticks, or ISO-8601 to epoch."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+        if number > 1e17:  # Windows FILETIME ticks since 1601.
+            return (number - 116444736000000000.0) / 10000000.0
+        if number > 1e12:  # Milliseconds since epoch.
+            return number / 1000.0
+        if number > 1e8:
+            return number
+        return None
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if re.fullmatch(r'\d{17,19}', text):
+        try:
+            return (float(text) - 116444736000000000.0) / 10000000.0
+        except (OverflowError, ValueError):
+            return None
+    if re.fullmatch(r'\d{13}', text):
+        return float(text) / 1000.0
+    if re.fullmatch(r'\d{10}(?:\.\d+)?', text):
+        return float(text)
+    # Python accepts fractional seconds, but Windows WMI often emits seven
+    # digits.  Truncate extra precision before fromisoformat.
+    text = re.sub(r'(\.\d{6})\d+(?=Z|[+-]\d\d:?\d\d|$)', r'\1', text)
+    if text.endswith('Z'):
+        text = text[:-1] + '+00:00'
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.timestamp()
+
+
+def system_boot_time() -> Optional[float]:
+    """Return OS boot time as epoch seconds, or None when unknown (fail-closed)."""
+    if psutil is not None:
+        try:
+            return float(psutil.boot_time())
+        except Exception:
+            pass
+    if os.name == 'nt':  # pragma: no cover - psutil normally covers Windows
+        try:
+            import ctypes
+            ticks = ctypes.windll.kernel32.GetTickCount64()  # type: ignore[attr-defined]
+            return time.time() - (float(ticks) / 1000.0)
+        except Exception:
+            pass
+    try:  # pragma: no cover - Linux fallback
+        with open('/proc/stat', encoding='utf-8') as handle:
+            for line in handle:
+                if line.startswith('btime '):
+                    return float(line.split()[1])
+    except Exception:
+        pass
+    return None
+
+
+def probe_pid(pid: int) -> Dict[str, Any]:
+    """Inspect a PID with psutil, returning redaction-safe fields plus local cmdline.
+
+    The cmdline value is used only for identity comparisons inside this process;
+    receipt serialization never includes it.
+    """
+    result: Dict[str, Any] = {
+        'pid': int(pid), 'state': 'unknown', 'create_time': None,
+        'name': '', 'exe': '', 'cmdline': '', 'command_hash': None,
+        'error': None,
+    }
+    if pid <= 0:
+        result['error'] = 'invalid-pid'
+        return result
+    if psutil is None:
+        result['error'] = 'psutil-unavailable'
+        return result
+    try:
+        if not psutil.pid_exists(pid):
+            result['state'] = 'exited'
+            return result
+        proc = psutil.Process(pid)
+        result['state'] = 'alive'
+        try:
+            result['create_time'] = float(proc.create_time())
+        except Exception as exc:
+            result['error'] = type(exc).__name__
+        try:
+            result['name'] = proc.name() or ''
+        except Exception:
+            pass
+        try:
+            result['exe'] = proc.exe() or ''
+        except Exception:
+            pass
+        try:
+            cmdline = ' '.join(proc.cmdline() or [])
+            result['cmdline'] = cmdline
+            result['command_hash'] = hashlib.sha256(cmdline.encode('utf-8', 'replace')).hexdigest()
+        except Exception as exc:
+            if not result['error']:
+                result['error'] = type(exc).__name__
+    except Exception as exc:
+        name = type(exc).__name__
+        if name == 'NoSuchProcess':
+            result['state'] = 'exited'
+        else:
+            result['state'] = 'unknown'
+            result['error'] = name
+    return result
+
+
+class ByteLock:
+    """Non-blocking one-byte lock compatible with run/g2-runtime/manage.py."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.handle = None
+
+    def acquire(self) -> bool:
+        if self.handle is not None:
+            return True
+        try:
+            if not self.path.is_file() or self.path.stat().st_size < 1:
+                return False
+            self.handle = open(self.path, 'r+b')
+            if os.name == 'nt':
+                import msvcrt
+                self.handle.seek(0)
+                msvcrt.locking(self.handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:  # pragma: no cover - production host is Windows
+                import fcntl
+                fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except Exception:
+            self.release()
+            return False
+
+    def release(self) -> None:
+        handle, self.handle = self.handle, None
+        if handle is None:
+            return
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:  # pragma: no cover
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        try:
+            handle.close()
+        except Exception:
+            pass
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.release()
+        return False
+
+
+def probe_byte_lock(path: Path) -> Dict[str, Any]:
+    path = Path(path)
+    if not path.exists():
+        return {'state': 'missing', 'path': str(path)}
+    if path.is_symlink():
+        return {'state': 'unsafe-link', 'path': str(path)}
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        return {'state': 'unreadable', 'path': str(path), 'error': type(exc).__name__}
+    if size < 1:
+        return {'state': 'empty-unproven', 'path': str(path), 'size': size}
+    lock = ByteLock(path)
+    if lock.acquire():
+        lock.release()
+        return {'state': 'unheld', 'path': str(path), 'size': size}
+    return {'state': 'held', 'path': str(path), 'size': size}
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, 'rb') as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def sha256_bytes(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _is_forbidden_manage_py(path: Path) -> bool:
+    return path.name.lower() == 'manage.py' and path.parent.name.lower() == 'g2-runtime'
+
+
+def mutation_path_guard(path: Path) -> None:
+    if _is_forbidden_manage_py(path):
+        raise RuntimeError('manage-py-mutation-forbidden')
+    if path.is_symlink():
+        raise RuntimeError('symlink-mutation-forbidden')
+
+
+def _safe_label(value: str, limit: int = 120) -> str:
+    label = re.sub(r'[^A-Za-z0-9_.-]+', '_', value).strip('._') or 'target'
+    return label[-limit:]
+
+
+def _archive_destination(path: Path, archive_root: Path, stamp: str, target_id: str,
+                         digest: str) -> Tuple[Path, Path]:
+    dest_dir = Path(archive_root) / stamp
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    name = _safe_label(target_id + '-' + path.name + '-' + digest[:12] + '.bak')
+    dest = dest_dir / name
+    if dest.exists():
+        dest = dest_dir / (_safe_label(target_id + '-' + path.name, 90) + '-' + uuid.uuid4().hex[:8] + '.bak')
+    tmp = dest.with_name(dest.name + '.tmp.' + uuid.uuid4().hex)
+    return dest, tmp
+
+
+def archive_file(path: Path, archive_root: Path, stamp: str, target_id: str) -> Dict[str, str]:
+    path = Path(path)
+    mutation_path_guard(path)
+    digest = sha256_file(path)
+    dest, tmp = _archive_destination(path, archive_root, stamp, target_id, digest)
+    try:
+        shutil.copyfile(path, tmp)
+        os.replace(tmp, dest)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+    return {'path': str(dest), 'sha256': digest}
+
+
+def archive_bytes(path: Path, payload: bytes, archive_root: Path, stamp: str,
+                  target_id: str) -> Dict[str, str]:
+    """Archive exact bytes already read through an owned locked handle."""
+    path = Path(path)
+    mutation_path_guard(path)
+    digest = sha256_bytes(payload)
+    dest, tmp = _archive_destination(path, archive_root, stamp, target_id, digest)
+    try:
+        with open(tmp, 'wb') as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, dest)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+    return {'path': str(dest), 'sha256': digest}
+
+
+def read_handle_bytes(handle) -> bytes:
+    position = handle.tell()
+    try:
+        handle.seek(0)
+        return handle.read()
+    finally:
+        handle.seek(position)
+
+
+def atomic_write_bytes(path: Path, payload: bytes) -> None:
+    mutation_path_guard(path)
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + '.tmp.' + uuid.uuid4().hex)
+    try:
+        with open(tmp, 'wb') as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
+def atomic_write_json(path: Path, value: Any) -> None:
+    payload = (json.dumps(value, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+    atomic_write_bytes(path, payload)
+
+
+def quarantine_file(path: Path, archive_root: Path, stamp: str, target_id: str,
+                    expected_sha256: Optional[str]) -> Dict[str, str]:
+    path = Path(path)
+    mutation_path_guard(path)
+    if expected_sha256 and sha256_file(path) != expected_sha256:
+        raise RuntimeError('file-changed-during-audit')
+    archived = archive_file(path, archive_root, stamp, target_id)
+    if expected_sha256 and sha256_file(path) != expected_sha256:
+        raise RuntimeError('file-changed-after-archive')
+    path.unlink()
+    return archived
+
+
+def read_json_blob(path: Path) -> Dict[str, Any]:
+    path = Path(path)
+    raw = path.read_bytes()
+    result: Dict[str, Any] = {
+        'ok': False, 'bom': False, 'corrupt': True, 'data': None, 'raw': raw,
+        'sha256': sha256_bytes(raw), 'size': len(raw), 'error': None,
+        'nulBytes': raw.count(b'\x00'),
+    }
+    if len(raw) > MAX_JSON_BYTES:
+        result['error'] = 'json-too-large'
+        return result
+    try:
+        text = raw.decode('utf-8')
+        try:
+            result['data'] = json.loads(text)
+            result['ok'] = True
+            result['corrupt'] = False
+            return result
+        except json.JSONDecodeError as exc:
+            first_error = type(exc).__name__
+    except UnicodeDecodeError as exc:
+        first_error = type(exc).__name__
+    try:
+        text_sig = raw.decode('utf-8-sig')
+        result['data'] = json.loads(text_sig)
+        result['ok'] = True
+        result['corrupt'] = False
+        result['bom'] = raw.startswith(b'\xef\xbb\xbf')
+        return result
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        result['error'] = first_error
+        return result
+
+
+def extract_pid(record: Mapping[str, Any]) -> Optional[int]:
+    for key, value in record.items():
+        if _norm_key(key) not in _PID_KEYS:
+            continue
+        try:
+            pid = int(value)
+        except (TypeError, ValueError):
+            continue
+        if pid > 0:
+            return pid
+    return None
+
+
+def extract_identity_created(record: Mapping[str, Any]) -> Optional[float]:
+    for key, value in record.items():
+        if _norm_key(key) in _CREATED_KEYS:
+            parsed = parse_time_value(value)
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def extract_timestamps(record: Mapping[str, Any]) -> List[float]:
+    out: List[float] = []
+    for key, value in record.items():
+        if _norm_key(key) not in _TIMESTAMP_KEYS:
+            continue
+        parsed = parse_time_value(value)
+        if parsed is not None:
+            out.append(parsed)
+    return out
+
+
+def file_boot_boundary(path: Path, record: Optional[Mapping[str, Any]], boot_time: Optional[float]) -> Tuple[bool, str, Dict[str, Any]]:
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return False, 'mtime-unavailable', {}
+    times = extract_timestamps(record or {})
+    detail: Dict[str, Any] = {'mtime': utc_iso(mtime)}
+    if times:
+        detail['newestRecordedTime'] = utc_iso(max(times))
+    if boot_time is None or boot_time <= 0:
+        return False, 'boot-time-unknown', detail
+    if any(ts >= boot_time - BOOT_EPSILON_S for ts in times):
+        return False, 'postboot-timestamp', detail
+    if mtime < boot_time - BOOT_EPSILON_S:
+        return True, 'mtime-preboot', detail
+    return False, 'mtime-postboot', detail
+
+
+def entry_boot_boundary(entry: Mapping[str, Any], file_mtime: float, boot_time: Optional[float]) -> Tuple[bool, str]:
+    if boot_time is None or boot_time <= 0:
+        return False, 'boot-time-unknown'
+    times = extract_timestamps(entry)
+    if times:
+        if any(ts >= boot_time - BOOT_EPSILON_S for ts in times):
+            return False, 'entry-postboot-timestamp'
+        return True, 'entry-timestamp-preboot'
+    if file_mtime < boot_time - BOOT_EPSILON_S:
+        return True, 'file-mtime-preboot'
+    return False, 'entry-boundary-unproven'
+
+
+def _low(value: Any) -> str:
+    return str(value or '').lower().replace('/', '\\')
+
+
+def service_signature_match(service_hint: Optional[str], name: str, exe: str, cmdline: str) -> Optional[bool]:
+    if not service_hint:
+        return None
+    lname, lexe, lcmd = _low(name), _low(exe), _low(cmdline)
+    if service_hint == 'hermes':
+        if not lcmd:
+            return None
+        return 'hermes_cli' in lcmd and 'gateway' in lcmd
+    if service_hint == 'ollama':
+        if 'ollama' not in lname and 'ollama' not in lexe:
+            return False
+        if not lcmd:
+            return None
+        return 'serve' in lcmd
+    if service_hint == 'g2':
+        if not lcmd:
+            return None
+        java = 'java' in lname or 'java' in lexe
+        return bool(java and ('g2-runtime' in lcmd or 'lmsapplication' in lcmd or 'com.example.lms' in lcmd))
+    return None
+
+
+def evaluate_pid_record(pid: Optional[int], record: Mapping[str, Any], file_mtime: float,
+                        artifact_preboot: bool, service_hint: Optional[str],
+                        probe: Callable[[int], Dict[str, Any]]) -> Dict[str, Any]:
+    evidence: Dict[str, Any] = {
+        'pid': pid, 'status': 'none', 'processState': 'none', 'proof': [],
+        'serviceMatch': None, 'createTime': None,
+    }
+    if not pid or pid <= 0:
+        evidence['proof'].append('pid-missing')
+        return evidence
+    proc = probe(int(pid)) or {}
+    state = str(proc.get('state') or 'unknown')
+    create_time = proc.get('create_time')
+    evidence['processState'] = state
+    if isinstance(create_time, (int, float)):
+        evidence['createTime'] = utc_iso(float(create_time))
+    if state == 'exited':
+        evidence['status'] = 'dead'
+        evidence['proof'].append('pid-exited')
+        return evidence
+    if state != 'alive':
+        evidence['status'] = 'unknown'
+        evidence['proof'].append('pid-state-unproven')
+        return evidence
+
+    if artifact_preboot:
+        evidence['status'] = 'reused'
+        evidence['proof'].append('pid-cannot-survive-boot')
+        return evidence
+
+    strong_matches: List[str] = []
+    strong_mismatches: List[str] = []
+    weak_matches: List[str] = []
+    weak_mismatches: List[str] = []
+    recorded_created = extract_identity_created(record)
+    if recorded_created is not None and isinstance(create_time, (int, float)):
+        delta = abs(float(create_time) - recorded_created)
+        if delta <= IDENTITY_TOLERANCE_S:
+            strong_matches.append('create-time-match')
+        else:
+            strong_mismatches.append('create-time-mismatch')
+    recorded_hash = record.get('commandHash') or record.get('command_hash')
+    current_hash = proc.get('command_hash')
+    if recorded_hash and current_hash:
+        if str(recorded_hash).lower() == str(current_hash).lower():
+            strong_matches.append('command-hash-match')
+        else:
+            weak_mismatches.append('command-hash-mismatch')
+    recorded_exe = record.get('exe') or record.get('executablePath')
+    current_exe = proc.get('exe')
+    if recorded_exe and current_exe:
+        if _low(recorded_exe) == _low(current_exe):
+            weak_matches.append('exe-match')
+        else:
+            weak_mismatches.append('exe-mismatch')
+    signature = service_signature_match(service_hint, str(proc.get('name') or ''),
+                                        str(proc.get('exe') or ''), str(proc.get('cmdline') or ''))
+    evidence['serviceMatch'] = signature
+    if signature is False:
+        weak_mismatches.append('service-signature-mismatch')
+    elif signature is True:
+        weak_matches.append('service-signature-match')
+
+    matches = strong_matches + weak_matches
+    if strong_mismatches:
+        evidence['status'] = 'reused'
+        evidence['proof'].extend(strong_mismatches)
+    elif strong_matches:
+        # PID + process creation time (or an exact command hash) is the
+        # identity proof.  Service signatures are heuristic and must not
+        # convict a process whose identity already matches the record.
+        evidence['status'] = 'live'
+        evidence['proof'].extend(strong_matches)
+    elif weak_mismatches:
+        evidence['status'] = 'reused'
+        evidence['proof'].extend(weak_mismatches)
+    elif isinstance(create_time, (int, float)) and float(create_time) > file_mtime + PID_REUSE_SKEW_S and not matches:
+        evidence['status'] = 'reused'
+        evidence['proof'].append('process-newer-than-pid-file')
+    else:
+        evidence['status'] = 'live'
+        evidence['proof'].extend(matches or ['pid-live'])
+    return evidence
+
+
+def base_row(target_id: str, path: Path, kind: str) -> Dict[str, Any]:
+    return {
+        'id': target_id,
+        'path': str(path),
+        'kind': kind,
+        'exists': False,
+        'status': 'missing',
+        'action': 'keep',
+        'mutated': False,
+        'reason': 'missing',
+        'size': None,
+        'sha256': None,
+        'preboot': None,
+        'bootProof': None,
+        'pid': None,
+        'pidState': None,
+        'pidProof': [],
+    }
+
+
+def _file_row_common(row: Dict[str, Any], path: Path, sha256: Optional[str] = None, size: Optional[int] = None) -> None:
+    row['exists'] = True
+    row['reason'] = ''
+    try:
+        stat = path.stat()
+        row['size'] = stat.st_size if size is None else size
+    except OSError:
+        row['size'] = size
+    row['sha256'] = (sha256 or (sha256_file(path) if path.is_file() else ''))[:16]
+
+
+def _mark_unprebooted(row: Dict[str, Any], boundary_reason: str) -> None:
+    row['action'] = 'keep'
+    row['mutated'] = False
+    row['reason'] = 'boot-boundary-unproven:' + boundary_reason
+
+
+def _mutation_error(row: Dict[str, Any], exc: Exception) -> None:
+    row['status'] = 'mutation-error'
+    row['action'] = 'keep'
+    row['mutated'] = False
+    row['reason'] = type(exc).__name__ + ':' + str(exc)[:120]
+
+
+def audit_active_sessions(paths: RuntimePaths, apply: bool, boot_time: float,
+                          probe: Callable[[int], Dict[str, Any]], stamp: str) -> Dict[str, Any]:
+    path = Path(paths.grok_active_sessions)
+    row = base_row('grok-active-sessions', path, 'active-sessions-json')
+    if not path.exists():
+        return row
+    try:
+        mutation_path_guard(path)
+        blob = read_json_blob(path)
+    except (OSError, RuntimeError) as exc:
+        row.update({'status': 'unreadable', 'reason': type(exc).__name__})
+        return row
+    _file_row_common(row, path, blob['sha256'], blob['size'])
+    try:
+        file_mtime = path.stat().st_mtime
+    except OSError:
+        file_mtime = 0.0
+
+    data_for_boundary = blob['data'] if isinstance(blob['data'], Mapping) else None
+    preboot, boundary_reason, boundary_detail = file_boot_boundary(path, data_for_boundary, boot_time)
+    row['preboot'] = preboot
+    row['bootProof'] = boundary_reason
+    if boundary_detail:
+        row['mtime'] = boundary_detail.get('mtime')
+
+    if not blob['ok']:
+        row['status'] = 'corrupt-json'
+        if not preboot:
+            _mark_unprebooted(row, boundary_reason)
+            return row
+        if not apply:
+            row['action'] = 'would-repair'
+            row['reason'] = 'corrupt-json-preboot'
+            return row
+        try:
+            archived = archive_file(path, paths.archive_root, stamp, row['id'])
+            if sha256_file(path) != blob['sha256']:
+                raise RuntimeError('file-changed-after-archive')
+            atomic_write_json(path, [])
+            row.update({
+                'status': 'corrupt-json-healed', 'action': 'repaired', 'mutated': True,
+                'reason': 'corrupt-json-preboot', 'archivePath': archived['path'],
+            })
+        except Exception as exc:
+            _mutation_error(row, exc)
+        return row
+
+    data = blob['data']
+    entries: Optional[List[Any]] = None
+    container_key: Optional[str] = None
+    if isinstance(data, list):
+        entries = data
+    elif isinstance(data, dict):
+        for key in ('sessions', 'activeSessions', 'active_sessions'):
+            if isinstance(data.get(key), list):
+                entries = data[key]
+                container_key = key
+                break
+    if entries is None:
+        row['status'] = 'unknown-schema'
+        row['reason'] = 'active-sessions-schema-unrecognized'
+        return row
+
+    stale_indexes: List[int] = []
+    entry_proofs: List[Dict[str, Any]] = []
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, Mapping):
+            continue
+        pid = extract_pid(entry)
+        if not pid:
+            continue
+        entry_preboot, entry_boundary = entry_boot_boundary(entry, file_mtime, boot_time)
+        evidence = evaluate_pid_record(pid, entry, file_mtime, entry_preboot, 'grok', probe)
+        if entry_preboot and evidence['status'] in ('dead', 'reused'):
+            stale_indexes.append(index)
+            entry_proofs.append({
+                'index': index, 'pid': pid, 'pidState': evidence['processState'],
+                'proof': evidence['proof'], 'boundary': entry_boundary,
+            })
+
+    encoding_repair = bool(blob['bom'])
+    if not stale_indexes and not encoding_repair:
+        row['status'] = 'ok'
+        row['reason'] = 'no-proven-stale-sessions'
+        return row
+    if encoding_repair and not stale_indexes and not preboot:
+        row['status'] = 'json-bom'
+        _mark_unprebooted(row, boundary_reason)
+        return row
+
+    row['status'] = 'stale-active-sessions' if stale_indexes else 'json-bom'
+    row['staleEntryCount'] = len(stale_indexes)
+    row['staleEntries'] = entry_proofs[:20]
+    if not apply:
+        row['action'] = 'would-rewrite'
+        row['reason'] = 'proven-preboot-stale-entries' if stale_indexes else 'bom-preboot'
+        return row
+
+    try:
+        archived = archive_file(path, paths.archive_root, stamp, row['id'])
+        if sha256_file(path) != blob['sha256']:
+            raise RuntimeError('file-changed-after-archive')
+        stale_set = set(stale_indexes)
+        new_entries = [entry for index, entry in enumerate(entries) if index not in stale_set]
+        if container_key and isinstance(data, dict):
+            new_data = dict(data)
+            new_data[container_key] = new_entries
+        else:
+            new_data = new_entries
+        atomic_write_json(path, new_data)
+        row.update({
+            'action': 'rewritten', 'mutated': True,
+            'reason': 'removed-proven-preboot-stale-entries' if stale_indexes else 'canonicalized-bom-json',
+            'archivePath': archived['path'], 'remainingEntryCount': len(new_entries),
+        })
+    except Exception as exc:
+        _mutation_error(row, exc)
+    return row
+
+
+def audit_json_pid_target(target_id: str, path: Path, service_hint: str,
+                          paths: RuntimePaths, apply: bool, boot_time: float,
+                          probe: Callable[[int], Dict[str, Any]], stamp: str,
+                          require_lock: bool = False, lock_unheld: bool = False,
+                          transaction: bool = False) -> Dict[str, Any]:
+    path = Path(path)
+    row = base_row(target_id, path, 'transaction-json' if transaction else 'pid-json')
+    if not path.exists():
+        return row
+    try:
+        mutation_path_guard(path)
+        blob = read_json_blob(path)
+    except (OSError, RuntimeError) as exc:
+        row.update({'status': 'unreadable', 'reason': type(exc).__name__})
+        return row
+    _file_row_common(row, path, blob['sha256'], blob['size'])
+
+    data = blob['data'] if isinstance(blob['data'], Mapping) else None
+    preboot, boundary_reason, boundary_detail = file_boot_boundary(path, data, boot_time)
+    row['preboot'] = preboot
+    row['bootProof'] = boundary_reason
+    if boundary_detail:
+        row['mtime'] = boundary_detail.get('mtime')
+        if boundary_detail.get('newestRecordedTime'):
+            row['newestRecordedTime'] = boundary_detail['newestRecordedTime']
+
+    if not blob['ok']:
+        row['status'] = 'corrupt-json'
+        if not preboot:
+            _mark_unprebooted(row, boundary_reason)
+        elif require_lock and not lock_unheld:
+            row['reason'] = 'runtime-lock-held-or-unproven'
+        elif not apply:
+            row['action'] = 'would-quarantine'
+            row['reason'] = 'corrupt-json-preboot'
+        else:
+            try:
+                archived = quarantine_file(path, paths.archive_root, stamp, target_id, blob['sha256'])
+                row.update({'action': 'quarantined', 'mutated': True,
+                            'reason': 'corrupt-json-preboot', 'archivePath': archived['path']})
+            except Exception as exc:
+                _mutation_error(row, exc)
+        return row
+
+    if data is None:
+        row['status'] = 'unknown-schema'
+        row['reason'] = 'json-top-level-not-object'
+        return row
+    pid = extract_pid(data)
+    row['pid'] = pid
+    if not pid:
+        row['status'] = 'no-pid'
+        row['reason'] = 'pid-missing'
+        return row
+
+    try:
+        file_mtime = path.stat().st_mtime
+    except OSError:
+        file_mtime = 0.0
+    evidence = evaluate_pid_record(pid, data, file_mtime, preboot, service_hint, probe)
+    row['pidState'] = evidence['processState']
+    row['pidProof'] = evidence['proof']
+    if evidence.get('createTime'):
+        row['processCreateTime'] = evidence['createTime']
+    if evidence.get('serviceMatch') is not None:
+        row['serviceMatch'] = evidence['serviceMatch']
+
+    if evidence['status'] not in ('dead', 'reused'):
+        row['status'] = 'ok' if evidence['status'] == 'live' else 'pid-unknown'
+        row['reason'] = 'pid-live' if evidence['status'] == 'live' else 'pid-state-unproven'
+        return row
+
+    row['status'] = 'stale-pid-dead' if evidence['status'] == 'dead' else 'stale-pid-reused'
+    if not preboot:
+        _mark_unprebooted(row, boundary_reason)
+        return row
+    if transaction:
+        phase = str(data.get('phase') or '')
+        row['phase'] = phase
+        if phase not in TERMINAL_TRANSACTION_PHASES:
+            row['status'] = 'recovery-state-preserved'
+            row['reason'] = 'nonterminal-transaction-recovery-state'
+            return row
+    if require_lock and not lock_unheld:
+        row['reason'] = 'runtime-lock-held-or-unproven'
+        return row
+    if not apply:
+        row['action'] = 'would-archive'
+        row['reason'] = 'proven-' + evidence['status'] + '-preboot'
+        return row
+    try:
+        archived = quarantine_file(path, paths.archive_root, stamp, target_id, blob['sha256'])
+        row.update({'action': 'archived', 'mutated': True,
+                    'reason': 'proven-' + evidence['status'] + '-preboot',
+                    'archivePath': archived['path']})
+    except Exception as exc:
+        _mutation_error(row, exc)
+    return row
+
+
+def audit_plain_pid_file(target_id: str, path: Path, service_hint: str,
+                         paths: RuntimePaths, apply: bool, boot_time: float,
+                         probe: Callable[[int], Dict[str, Any]], stamp: str) -> Dict[str, Any]:
+    path = Path(path)
+    row = base_row(target_id, path, 'pid-file')
+    if not path.exists():
+        return row
+    try:
+        mutation_path_guard(path)
+        raw = path.read_bytes()
+    except (OSError, RuntimeError) as exc:
+        row.update({'status': 'unreadable', 'reason': type(exc).__name__})
+        return row
+    digest = sha256_bytes(raw)
+    _file_row_common(row, path, digest, len(raw))
+    preboot, boundary_reason, _detail = file_boot_boundary(path, None, boot_time)
+    row['preboot'] = preboot
+    row['bootProof'] = boundary_reason
+
+    text = raw.decode('ascii', 'ignore').strip()
+    strict = re.fullmatch(r'(\d{1,7})', text)
+    corrupt = bool(raw.count(b'\x00')) or strict is None
+    if corrupt:
+        row['status'] = 'corrupt-pid-file'
+        if not preboot:
+            _mark_unprebooted(row, boundary_reason)
+        elif not apply:
+            row['action'] = 'would-quarantine'
+            row['reason'] = 'corrupt-pid-file-preboot'
+        else:
+            try:
+                archived = quarantine_file(path, paths.archive_root, stamp, target_id, digest)
+                row.update({'action': 'quarantined', 'mutated': True,
+                            'reason': 'corrupt-pid-file-preboot', 'archivePath': archived['path']})
+            except Exception as exc:
+                _mutation_error(row, exc)
+        return row
+
+    pid = int(strict.group(1))
+    row['pid'] = pid
+    try:
+        file_mtime = path.stat().st_mtime
+    except OSError:
+        file_mtime = 0.0
+    evidence = evaluate_pid_record(pid, {'pid': pid}, file_mtime, preboot, service_hint, probe)
+    row['pidState'] = evidence['processState']
+    row['pidProof'] = evidence['proof']
+    if evidence['status'] not in ('dead', 'reused'):
+        row['status'] = 'ok' if evidence['status'] == 'live' else 'pid-unknown'
+        row['reason'] = 'pid-live' if evidence['status'] == 'live' else 'pid-state-unproven'
+        return row
+    row['status'] = 'stale-pid-dead' if evidence['status'] == 'dead' else 'stale-pid-reused'
+    if not preboot:
+        _mark_unprebooted(row, boundary_reason)
+    elif not apply:
+        row['action'] = 'would-archive'
+        row['reason'] = 'proven-' + evidence['status'] + '-preboot'
+    else:
+        try:
+            archived = quarantine_file(path, paths.archive_root, stamp, target_id, digest)
+            row.update({'action': 'archived', 'mutated': True,
+                        'reason': 'proven-' + evidence['status'] + '-preboot',
+                        'archivePath': archived['path']})
+        except Exception as exc:
+            _mutation_error(row, exc)
+    return row
+
+
+def audit_operation_lock(path: Path, paths: RuntimePaths, apply: bool, boot_time: float,
+                         stamp: str, lock_state: str, held_lock: Optional[ByteLock]) -> Dict[str, Any]:
+    path = Path(path)
+    row = base_row('g2-operation-lock', path, 'byte-lock')
+    if not path.exists():
+        return row
+    try:
+        mutation_path_guard(path)
+        stat = path.stat()
+    except (OSError, RuntimeError) as exc:
+        row.update({'status': 'unreadable', 'reason': type(exc).__name__})
+        return row
+    row['exists'] = True
+    row['size'] = stat.st_size
+    row['lockState'] = lock_state
+    preboot, boundary_reason, _detail = file_boot_boundary(path, None, boot_time)
+    row['preboot'] = preboot
+    row['bootProof'] = boundary_reason
+
+    if lock_state == 'held':
+        row['status'] = 'held'
+        row['reason'] = 'runtime-operation-active-or-unproven'
+        return row
+    if lock_state != 'unheld':
+        row['status'] = 'unproven'
+        row['reason'] = 'lock-state-' + lock_state
+        return row
+
+    try:
+        raw_bytes: Optional[bytes] = None
+        if held_lock is not None and held_lock.handle is not None:
+            raw_bytes = read_handle_bytes(held_lock.handle)
+            raw_sha = sha256_bytes(raw_bytes)
+        else:
+            raw_sha = sha256_file(path)
+    except (OSError, RuntimeError) as exc:
+        row.update({'status': 'unreadable', 'reason': type(exc).__name__})
+        return row
+    row['sha256'] = raw_sha[:16]
+    row['reason'] = ''
+    if not preboot:
+        row['status'] = 'ok'
+        _mark_unprebooted(row, boundary_reason)
+        return row
+
+    row['status'] = 'stale-lock-preboot'
+    if not apply:
+        row['action'] = 'would-repair'
+        row['reason'] = 'preboot-unheld-byte-lock'
+        return row
+    try:
+        if held_lock is None or held_lock.handle is None:
+            raise RuntimeError('runtime-lock-not-held-by-healer')
+        handle = held_lock.handle
+        before = raw_bytes if raw_bytes is not None else read_handle_bytes(handle)
+        archived = archive_bytes(path, before, paths.archive_root, stamp, row['id'])
+        if read_handle_bytes(handle) != before:
+            raise RuntimeError('file-changed-after-archive')
+        handle.seek(0)
+        handle.write(b'0')
+        handle.truncate(1)
+        handle.flush()
+        os.fsync(handle.fileno())
+        row.update({'action': 'repaired', 'mutated': True,
+                    'reason': 'preboot-unheld-byte-lock-normalized',
+                    'archivePath': archived['path']})
+    except Exception as exc:
+        _mutation_error(row, exc)
+    return row
+
+
+def audit_autostart_sweep(paths: RuntimePaths, apply: bool, boot_time: float, stamp: str) -> List[Dict[str, Any]]:
+    root = Path(paths.sweep_dir)
+    if not root.exists():
+        row = base_row('autostart-sweep', root, 'json-directory')
+        return [row]
+    if not root.is_dir():
+        row = base_row('autostart-sweep', root, 'json-directory')
+        row.update({'exists': True, 'status': 'not-directory', 'reason': 'expected-directory'})
+        return [row]
+    try:
+        files = sorted((p for p in root.rglob('*.json') if p.is_file()), key=lambda p: str(p).lower())
+    except OSError as exc:
+        row = base_row('autostart-sweep', root, 'json-directory')
+        row.update({'exists': True, 'status': 'unreadable', 'reason': type(exc).__name__})
+        return [row]
+    truncated = len(files) > MAX_SWEEP_FILES
+    files = files[:MAX_SWEEP_FILES]
+    rows: List[Dict[str, Any]] = []
+    for path in files:
+        try:
+            rel = path.relative_to(root).as_posix()
+        except ValueError:
+            rel = path.name
+        target_id = 'autostart-sweep:' + rel
+        row = base_row(target_id, path, 'sweep-json')
+        try:
+            mutation_path_guard(path)
+            blob = read_json_blob(path)
+        except (OSError, RuntimeError) as exc:
+            row.update({'status': 'unreadable', 'reason': type(exc).__name__})
+            rows.append(row)
+            continue
+        _file_row_common(row, path, blob['sha256'], blob['size'])
+        preboot, boundary_reason, _detail = file_boot_boundary(path, None, boot_time)
+        row['preboot'] = preboot
+        row['bootProof'] = boundary_reason
+        if blob['ok'] and not blob['bom']:
+            row['status'] = 'ok'
+            row['reason'] = 'valid-json'
+        elif blob['ok'] and blob['bom']:
+            row['status'] = 'json-bom'
+            if not preboot:
+                _mark_unprebooted(row, boundary_reason)
+            elif not apply:
+                row['action'] = 'would-repair'
+                row['reason'] = 'bom-json-preboot'
+            else:
+                try:
+                    archived = archive_file(path, paths.archive_root, stamp, target_id)
+                    if sha256_file(path) != blob['sha256']:
+                        raise RuntimeError('file-changed-after-archive')
+                    atomic_write_json(path, blob['data'])
+                    row.update({'action': 'repaired', 'mutated': True,
+                                'reason': 'bom-json-canonicalized', 'archivePath': archived['path']})
+                except Exception as exc:
+                    _mutation_error(row, exc)
+        else:
+            row['status'] = 'corrupt-json'
+            if not preboot:
+                _mark_unprebooted(row, boundary_reason)
+            elif not apply:
+                row['action'] = 'would-quarantine'
+                row['reason'] = 'corrupt-json-preboot'
+            else:
+                try:
+                    archived = quarantine_file(path, paths.archive_root, stamp, target_id, blob['sha256'])
+                    row.update({'action': 'quarantined', 'mutated': True,
+                                'reason': 'corrupt-json-preboot', 'archivePath': archived['path']})
+                except Exception as exc:
+                    _mutation_error(row, exc)
+        rows.append(row)
+    if not rows:
+        row = base_row('autostart-sweep', root, 'json-directory')
+        row.update({'exists': True, 'status': 'ok', 'reason': 'no-json-files'})
+        rows.append(row)
+    if truncated:
+        row = base_row('autostart-sweep:truncated', root, 'json-directory')
+        row.update({'exists': True, 'status': 'truncated', 'reason': 'max-files-' + str(MAX_SWEEP_FILES)})
+        rows.append(row)
+    return rows
+
+
+def write_receipt(path: Path, payload: Mapping[str, Any]) -> None:
+    atomic_write_json(Path(path), dict(payload))
+
+
+def summarize(rows: Iterable[Mapping[str, Any]]) -> Dict[str, int]:
+    rows = list(rows)
+    return {
+        'targets': len(rows),
+        'existing': sum(1 for row in rows if row.get('exists')),
+        'stale': sum(1 for row in rows if str(row.get('status', '')).startswith('stale-')),
+        'corrupt': sum(1 for row in rows if 'corrupt' in str(row.get('status', ''))),
+        'mutated': sum(1 for row in rows if row.get('mutated')),
+        'planned': sum(1 for row in rows if str(row.get('action', '')).startswith('would-')),
+        'errors': sum(1 for row in rows if row.get('status') in ('mutation-error', 'unreadable')),
+    }
+
+
+def run_audit(paths: RuntimePaths, apply: bool = False, boot_time: Optional[float] = None,
+              probe_pid: Optional[Callable[[int], Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """Audit all configured runtime state and optionally apply proven repairs."""
+    paths = RuntimePaths(
+        root=Path(paths.root),
+        grok_active_sessions=Path(paths.grok_active_sessions),
+        g2_runtime=Path(paths.g2_runtime),
+        hermes_pid=Path(paths.hermes_pid),
+        ollama_pid=Path(paths.ollama_pid),
+        sweep_dir=Path(paths.sweep_dir),
+        archive_root=Path(paths.archive_root),
+        receipt=Path(paths.receipt),
+    )
+    probe = probe_pid or globals()['probe_pid']
+    boot = float(boot_time) if boot_time is not None else system_boot_time()
+    stamp = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    rows: List[Dict[str, Any]] = []
+    operation_path = paths.g2_runtime / 'operation.lock'
+    held_lock: Optional[ByteLock] = None
+    lock_state = 'missing'
+    lock_unheld = False
+
+    try:
+        if apply:
+            if operation_path.exists() and not operation_path.is_symlink():
+                try:
+                    if operation_path.stat().st_size >= 1:
+                        held_lock = ByteLock(operation_path)
+                        lock_unheld = held_lock.acquire()
+                        lock_state = 'unheld' if lock_unheld else 'held'
+                    else:
+                        lock_state = 'empty-unproven'
+                except OSError:
+                    lock_state = 'unreadable'
+            lock_probe_state = lock_state
+        else:
+            lock_probe = probe_byte_lock(operation_path)
+            lock_probe_state = str(lock_probe.get('state') or 'unknown')
+            lock_state = lock_probe_state
+            lock_unheld = lock_probe_state == 'unheld'
+
+        rows.append(audit_active_sessions(paths, apply, boot, probe, stamp))
+        rows.append(audit_json_pid_target(
+            'g2-candidate', paths.g2_runtime / 'candidate.json', 'g2', paths, apply,
+            boot, probe, stamp, require_lock=True, lock_unheld=lock_unheld, transaction=False))
+        rows.append(audit_json_pid_target(
+            'g2-transaction', paths.g2_runtime / 'transaction.json', 'g2', paths, apply,
+            boot, probe, stamp, require_lock=True, lock_unheld=lock_unheld, transaction=True))
+        rows.append(audit_operation_lock(operation_path, paths, apply, boot, stamp,
+                                         lock_probe_state, held_lock))
+        rows.append(audit_json_pid_target(
+            'hermes-gateway-pid', paths.hermes_pid, 'hermes', paths, apply,
+            boot, probe, stamp, require_lock=False, lock_unheld=True, transaction=False))
+        rows.append(audit_plain_pid_file(
+            'ollama-pid', paths.ollama_pid, 'ollama', paths, apply,
+            boot, probe, stamp))
+        rows.extend(audit_autostart_sweep(paths, apply, boot, stamp))
+    finally:
+        if held_lock is not None:
+            held_lock.release()
+
+    receipt: Dict[str, Any] = {
+        'schema': SCHEMA,
+        'mode': 'apply' if apply else 'dry-run',
+        'generatedAt': utc_iso(),
+        'bootTime': utc_iso(boot) if boot is not None else None,
+        'root': str(paths.root),
+        'psutilAvailable': psutil is not None,
+        'redaction': 'receipt contains paths, file hashes, pids, timestamps, and reason codes only; command lines and session payload values are omitted',
+        'safety': {
+            'managePyTouched': False,
+            'g2MutationRequiresUnheldOperationLock': True,
+            'nonTerminalTransactionPreserved': True,
+        },
+        'summary': summarize(rows),
+        'targets': rows,
+    }
+    write_receipt(paths.receipt, receipt)
+    return receipt
+
+
+def default_paths(root: Optional[Path] = None) -> RuntimePaths:
+    project_root = Path(root) if root else Path(__file__).resolve().parents[1]
+    local_appdata = Path(os.environ.get('LOCALAPPDATA') or (Path.home() / 'AppData' / 'Local'))
+    grok_home = Path(os.environ.get('GROK_HOME') or (Path.home() / '.grok'))
+    ollama_home = Path(os.environ.get('OLLAMA_HOME') or (local_appdata / 'Ollama'))
+    return RuntimePaths(
+        root=project_root,
+        grok_active_sessions=grok_home / 'active_sessions.json',
+        g2_runtime=project_root / 'run' / 'g2-runtime',
+        hermes_pid=local_appdata / 'hermes' / 'gateway.pid',
+        ollama_pid=ollama_home / 'ollama.pid',
+        sweep_dir=project_root / 'var' / 'autostart-sweep',
+        archive_root=project_root / 'var' / 'post-boot-runtime-state' / 'archive',
+        receipt=project_root / 'var' / 'post-boot-runtime-state' / 'latest.json',
+    )
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--dry-run', dest='apply', action='store_false', help='audit only (default)')
+    mode.add_argument('--apply', dest='apply', action='store_true', help='apply proven repairs')
+    parser.set_defaults(apply=False)
+    parser.add_argument('--root', type=Path, default=None, help='demo-1 project root')
+    parser.add_argument('--grok-active-sessions', type=Path, default=None)
+    parser.add_argument('--g2-runtime', type=Path, default=None)
+    parser.add_argument('--hermes-pid', type=Path, default=None)
+    parser.add_argument('--ollama-pid', type=Path, default=None)
+    parser.add_argument('--sweep-dir', type=Path, default=None)
+    parser.add_argument('--archive-root', type=Path, default=None)
+    parser.add_argument('--receipt', type=Path, default=None)
+    parser.add_argument('--boot-time', default=None, help='ISO/epoch boot boundary override for tests')
+    parser.add_argument('--json', action='store_true', help='print the full redacted receipt')
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    base = default_paths(args.root)
+    paths = RuntimePaths(
+        root=Path(args.root) if args.root else base.root,
+        grok_active_sessions=args.grok_active_sessions or base.grok_active_sessions,
+        g2_runtime=args.g2_runtime or base.g2_runtime,
+        hermes_pid=args.hermes_pid or base.hermes_pid,
+        ollama_pid=args.ollama_pid or base.ollama_pid,
+        sweep_dir=args.sweep_dir or base.sweep_dir,
+        archive_root=args.archive_root or base.archive_root,
+        receipt=args.receipt or base.receipt,
+    )
+    boot_override: Optional[float] = None
+    if args.boot_time:
+        boot_override = parse_time_value(args.boot_time)
+        if boot_override is None:
+            print('invalid --boot-time', file=sys.stderr)
+            return 2
+    try:
+        receipt = run_audit(paths, apply=args.apply, boot_time=boot_override)
+    except Exception as exc:  # noqa: BLE001 - CLI must fail closed with a compact error
+        print('post_boot_runtime_state error: ' + type(exc).__name__ + ': ' + str(exc)[:160], file=sys.stderr)
+        return 2
+    compact = {
+        'status': 'OK',
+        'mode': receipt['mode'],
+        'receipt': str(paths.receipt),
+        'summary': receipt['summary'],
+    }
+    if args.json:
+        print(json.dumps(receipt, ensure_ascii=False, indent=2))
+    else:
+        print(json.dumps(compact, ensure_ascii=False))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

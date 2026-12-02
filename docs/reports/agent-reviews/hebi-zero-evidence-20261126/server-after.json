@@ -1,0 +1,209 @@
+{
+  "requestIdHash": "hash:1e1146f3c7ad",
+  "sessionTerminal": {
+    "releaseStatus": "HOLD",
+    "releaseReasonCode": "claim_source_binding_unresolved",
+    "terminalReason": "unknown",
+    "terminalStage": "claim_verification",
+    "verifierMetaStatus": "CONSISTENT",
+    "classifierStatus": "PASS",
+    "claimSourceCoverage": "incomplete",
+    "repairSourceCount": 3,
+    "repairEligible": false,
+    "repairHydratedSourceCount": 0,
+    "repairAttempted": false,
+    "repairPriorFallback": false,
+    "repairGuardBlocked": false,
+    "repairAccepted": false,
+    "judgeUnavailable": false
+  },
+  "rows": [
+    {
+      "where": null,
+      "probe": "WEB_SEARCH",
+      "values": {
+        "durationMs": 258,
+        "status": 200
+      }
+    },
+    {
+      "where": "ChatApiController.stream.preLlm",
+      "probe": "FAULT_MASK",
+      "values": {
+        "stage": "trace_suppressed",
+        "failureClass": "JedisConnectionException"
+      }
+    },
+    {
+      "where": "ChatApiController.stream.preLlm",
+      "probe": "FAULT_MASK",
+      "values": {
+        "stage": "trace_suppressed",
+        "failureClass": "IllegalArgumentException"
+      }
+    },
+    {
+      "where": "ChatWorkflow.promptContextComposer",
+      "probe": "PROMPT",
+      "values": {
+        "reason": "below_threshold",
+        "inputWebCount": 8,
+        "inputRagCount": 0,
+        "outputWebCount": 8,
+        "outputRagCount": 0
+      }
+    },
+    {
+      "where": null,
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stageExecution": "not_requested",
+        "durationMs": 0,
+        "stage": "attachment_parsing"
+      }
+    },
+    {
+      "where": "RagEvidenceAttributionService.promoteForPrompt",
+      "probe": "ORCHESTRATION",
+      "values": {
+        "candidateCount": 8,
+        "citableLocatorCount": 3,
+        "promotedCount": 3,
+        "citationGateMinPassed": true,
+        "disabledReason": "promoted"
+      }
+    },
+    {
+      "where": "ChatWorkflow.promptBuild",
+      "probe": "PROMPT",
+      "values": {
+        "citableEvidenceCount": 3
+      }
+    },
+    {
+      "where": null,
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stageExecution": "executed",
+        "durationMs": 2385,
+        "stage": "preparation"
+      }
+    },
+    {
+      "where": null,
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stageExecution": "executed",
+        "durationMs": 12625,
+        "stage": "generation"
+      }
+    },
+    {
+      "where": null,
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stageExecution": "executed",
+        "durationMs": 42,
+        "stage": "post_generation"
+      }
+    },
+    {
+      "where": null,
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stageExecution": "executed",
+        "durationMs": 8009,
+        "stage": "verification"
+      }
+    },
+    {
+      "where": null,
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stageExecution": "executed",
+        "durationMs": 2,
+        "stage": "finalization"
+      }
+    },
+    {
+      "where": "DecisionTraceAspect.auditTraceContext",
+      "probe": "ORCHESTRATION",
+      "values": {}
+    },
+    {
+      "where": "rag-control-compose",
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "REQUEST",
+        "status": "OBSERVED",
+        "failureClass": "NONE",
+        "reasonCode": "rag_requested"
+      }
+    },
+    {
+      "where": "rag-control-compose",
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "ORCHESTRATION",
+        "status": "OBSERVED",
+        "failureClass": "NONE",
+        "reasonCode": "workflow_final_boundary_reached"
+      }
+    },
+    {
+      "where": "rag-control-compose",
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "RETRIEVAL",
+        "status": "OBSERVED",
+        "failureClass": "NONE",
+        "reasonCode": "retrieval_evidence_observed"
+      }
+    },
+    {
+      "where": "rag-control-compose",
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "PROMPT_EVIDENCE",
+        "status": "HELD",
+        "failureClass": "POLICY_DENIED",
+        "reasonCode": "existing_release_guard_hold"
+      }
+    },
+    {
+      "where": "rag-control-compose",
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "LLM",
+        "status": "HELD",
+        "failureClass": "OBSERVABILITY_GAP",
+        "reasonCode": "runtime_lineage_missing"
+      }
+    },
+    {
+      "where": "rag-control-compose",
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "VERIFICATION",
+        "status": "HELD",
+        "failureClass": "OBSERVABILITY_GAP",
+        "reasonCode": "verification_outcome_missing"
+      }
+    },
+    {
+      "where": "rag-control-compose",
+      "probe": "ORCHESTRATION",
+      "values": {
+        "stage": "FINAL",
+        "status": "OBSERVED",
+        "failureClass": "NONE",
+        "reasonCode": "final_answer_observed"
+      }
+    },
+    {
+      "where": "DecisionTraceAspect.auditTraceContext",
+      "probe": "ORCHESTRATION",
+      "values": {}
+    }
+  ]
+}

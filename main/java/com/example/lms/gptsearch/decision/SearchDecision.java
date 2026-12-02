@@ -1,6 +1,7 @@
 package com.example.lms.gptsearch.decision;
 
 import com.example.lms.gptsearch.web.ProviderId;
+import com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute;
 import java.util.List;
 
 
@@ -16,15 +17,23 @@ public class SearchDecision {
     private final List<ProviderId> providers;
     private final int topK;
     private final String reason;
+    private final DynamicRagRoute route;
 
     public enum Depth { LIGHT, DEEP }
 
     public SearchDecision(boolean shouldSearch, Depth depth, List<ProviderId> providers, int topK, String reason) {
+        this(shouldSearch, depth, providers, topK, reason, !shouldSearch ? DynamicRagRoute.DIRECT_ANSWER
+                : depth == Depth.DEEP ? DynamicRagRoute.HYBRID_AGENTIC_RAG : DynamicRagRoute.LITE_RAG);
+    }
+
+    public SearchDecision(boolean shouldSearch, Depth depth, List<ProviderId> providers, int topK,
+                          String reason, DynamicRagRoute route) {
         this.shouldSearch = shouldSearch;
         this.depth = depth;
         this.providers = providers;
         this.topK = topK;
         this.reason = reason;
+        this.route = route;
     }
 
     public boolean shouldSearch() {
@@ -41,6 +50,10 @@ public class SearchDecision {
 
     public int topK() {
         return topK;
+    }
+
+    public DynamicRagRoute route() {
+        return route;
     }
 
     public String reason() {

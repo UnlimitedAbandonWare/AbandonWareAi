@@ -1,0 +1,82 @@
+# source-rank.yaml — docopt P4 정보원 랭킹 규칙표 (tools/docopt/source_rank.py 가 읽는 SSOT)
+# 질문 하나 -> "어디서 먼저 찾을지(저장소 안 -> 캐시 -> 무료 웹 -> 유료 grounding)·어떤 쿼리로·몇 회까지"
+version: 1
+defaults:
+  cache_file: data/agent-handoff/devin-docopt-6c7db31a/cache/search-cache.jsonl
+  external_cap_per_run: 3     # 라이브 웹/유료 호출 상한 (cap, not target)
+  per_step_cap: 1
+  year: "2026"
+  summary_max_chars: 500
+
+# api-spec/error-debug web-official 템플릿의 site: 필터 도메인 (첫 매칭 벤더)
+vendors:
+  gemini: ai.google.dev
+  google: ai.google.dev
+  openai: platform.openai.com
+  chatgpt: platform.openai.com
+  anthropic: docs.anthropic.com
+  claude: docs.anthropic.com
+  tavily: docs.tavily.com
+  serpapi: serpapi.com
+  pinecone: docs.pinecone.io
+  upstash: upstash.com
+  groq: console.groq.com
+  ollama: ollama.com
+  spring: docs.spring.io
+  langchain4j: docs.langchain4j.dev
+  gradle: docs.gradle.org
+  naver: developers.naver.com
+  brave: api.search.brave.com
+
+intents:
+  repo-fact:
+    ttl_days: 0               # 저장소는 변하므로 캐시 안 씀
+    file_ref_regex: '[\w./\\-]+\.(java|py|md|yml|yaml|xml|gradle|js|ts|ps1|bat|json|txt|cjs)(:\d+)?'
+    keywords: [파일, 경로, 라인, 어디, 구현, 클래스, 함수]
+    steps:
+      - {source: repo-inventory, query: "{repo_q}", why: "P1 inventory.json + 파일명 매칭 (Find-Fact)", cost_class: repo, cap: 1}
+      - {source: repo-grep, query: "{repo_q}", why: "ripgrep 본문·심볼 검색", cost_class: repo, cap: 1}
+      - {source: wiki-index, query: "{q}", why: "docs/wiki/index.md 먼저 (AGENTS.md:98)", cost_class: repo, cap: 1}
+  error-debug:
+    ttl_days: 3
+    markers: [FAILED, Exception, Error, "error:", "Test >", AssertionError, "exit code", Traceback, failed, WinError]
+    keywords: [에러, 오류, 실패, "안 됨", 안됨, 예외]
+    steps:
+      - {source: repo-inventory, query: "{repo_q}", why: "실패 테스트·클래스 파일 위치", cost_class: repo, cap: 1}
+      - {source: repo-grep, query: "{fp_terms}", why: "오류 지문 핵심 용어 본문 검색 (web_search_probe_optimizer.extract_fingerprint 재사용)", cost_class: repo, cap: 1}
+      - {source: web-official, query: "site:{official_domain} {fp_terms} {year}", requires: no-repo-anchor, why: "공식 문서 site: 필터", cost_class: web-official, cap: 1}
+      - {source: web-general, query: "{fp_terms} {year}", requires: no-repo-anchor, why: "이슈·재현 교차 확인", cost_class: web-general, cap: 1}
+      - {source: paid-grounding, query: "{q}", command: 'python -B scripts/gemini_search_worker.py "{q}"', requires: no-repo-anchor, why: "무료 lane 실패 시만, 거버너 경유", cost_class: paid-grounding, cap: 1}
+  api-spec:
+    ttl_days: 7
+    keywords: [api, 모델, endpoint, 스펙, 파라미터, parameter, sdk, 버전, 문서, reference, 필드]
+    steps:
+      - {source: cache, cost_class: cache, cap: 1, why: "TTL 내 재질문 차단"}
+      - {source: web-official, query: "site:{official_domain} {q} {year}", why: "공식 문서 우선 (site: + 연도)", cost_class: web-official, cap: 1}
+      - {source: web-general, query: "{q} {year} official documentation", why: "공식 미스 보강", cost_class: web-general, cap: 1}
+      - {source: paid-grounding, query: "{q}", command: 'python -B scripts/gemini_search_worker.py "{q}"', why: "유료 grounding — cap 안에서만, 실제 호출은 선택", cost_class: paid-grounding, cap: 1}
+  best-practice:
+    ttl_days: 14
+    keywords: ["best practice", 모범, 패턴, 추천, 권장, 가이드, convention, 표준]
+    steps:
+      - {source: cache, cost_class: cache, cap: 1, why: "TTL 내 재질문 차단"}
+      - {source: wiki-index, query: "{q}", why: "내부 위키·규칙 먼저", cost_class: repo, cap: 1}
+      - {source: web-official, query: "site:{official_domain} {q} {year}", why: "공식 문서 우선", cost_class: web-official, cap: 1}
+      - {source: web-general, query: "{q} best practices {year}", why: "보강 1회", cost_class: web-general, cap: 1}
+      - {source: paid-grounding, query: "{q}", command: 'python -B scripts/gemini_search_worker.py "{q}"', why: "무료 lane 실패 시만", cost_class: paid-grounding, cap: 1}
+  news:
+    ttl_days: 1
+    keywords: [최신, news, 출시, release, 발표, announced, changelog, 릴리스]
+    steps:
+      - {source: cache, cost_class: cache, cap: 1, why: "TTL 1d — 뉴스는 짧게"}
+      - {source: web-official, query: "site:{official_domain} {q} {year}", why: "공식 발표 우선", cost_class: web-official, cap: 1}
+      - {source: web-general, query: "{q} {year}", why: "교차 확인", cost_class: web-general, cap: 1}
+      - {source: paid-grounding, query: "{q}", command: 'python -B scripts/gemini_search_worker.py "{q}"', why: "무료 lane 실패 시만", cost_class: paid-grounding, cap: 1}
+  general:
+    ttl_days: 7
+    keywords: []
+    steps:
+      - {source: cache, cost_class: cache, cap: 1, why: "TTL 내 재질문 차단"}
+      - {source: wiki-index, query: "{q}", why: "내부 문서 우선", cost_class: repo, cap: 1}
+      - {source: web-general, query: "{q} {year}", why: "마지막 수단 1회", cost_class: web-general, cap: 1}
+      - {source: paid-grounding, query: "{q}", command: 'python -B scripts/gemini_search_worker.py "{q}"', why: "무료 lane 실패 시만", cost_class: paid-grounding, cap: 1}

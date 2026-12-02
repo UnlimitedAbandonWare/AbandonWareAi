@@ -78,52 +78,73 @@ public class LangChain4jLlmClient implements LlmClient {
         String safeStage = SafeRedactor.traceLabelOrFallback(stage, "unknown");
         String modelClass = modelClassLabel();
         String prompt = String.valueOf(llmCompletionPrompt);
-        TraceStore.put("llm.client.stage", safeStage);
-        TraceStore.put("llm.client.modelClass", modelClass);
-        TraceStore.put("llm.client.promptHash", SafeRedactor.hashValue(prompt));
-        TraceStore.put("llm.client.promptLength", prompt.length());
+        boolean auxStage = isAuxStage(safeStage);
+        String prefix = auxStage ? "aux.llm." : "llm.client.";
+        TraceStore.put(prefix + "stage", safeStage);
+        TraceStore.put(prefix + "modelClass", modelClass);
+        TraceStore.put(prefix + "promptHash", SafeRedactor.hashValue(prompt));
+        TraceStore.put(prefix + "promptLength", prompt.length());
 
         dev.langchain4j.model.chat.response.ChatResponse res;
         try {
             res = chatModel.chat(List.of(UserMessage.from(llmCompletionPrompt)));
         } catch (RuntimeException e) {
-            traceFailure(safeStage, modelClass, prompt, e);
+            traceFailure(safeStage, modelClass, prompt, e, auxStage);
             throw e;
         }
         if (res == null || res.aiMessage() == null) {
-            traceOutput(safeStage, modelClass, prompt, "");
+            traceOutput(safeStage, modelClass, prompt, "", auxStage);
             return "";
         }
         var ai = res.aiMessage();
         String out = ai.text() == null ? "" : ai.text();
-        traceOutput(safeStage, modelClass, prompt, out);
+        traceOutput(safeStage, modelClass, prompt, out, auxStage);
         return out;
     }
 
-    private void traceOutput(String safeStage, String modelClass, String prompt, String out) {
+    private static boolean isAuxStage(String safeStage) {
+        if (safeStage == null || safeStage.isBlank()) {
+            return true;
+        }
+        String lower = safeStage.toLowerCase(Locale.ROOT);
+        return lower.contains("disambig")
+                || lower.contains("fast")
+                || lower.contains("rerank")
+                || lower.contains("fact")
+                || lower.contains("meta")
+                || lower.contains("corrective")
+                || lower.contains("intent")
+                || lower.contains("plan");
+    }
+
+    private void traceOutput(String safeStage, String modelClass, String prompt, String out, boolean auxStage) {
         int outputLength = out == null ? 0 : out.length();
         boolean blank = out == null || out.isBlank();
-        TraceStore.put("llm.client.outputLength", outputLength);
-        TraceStore.put("llm.client.blank", blank);
+        String prefix = auxStage ? "aux.llm." : "llm.client.";
+        TraceStore.put(prefix + "outputLength", outputLength);
+        TraceStore.put(prefix + "blank", blank);
         if (blank) {
-            log.warn("[AWX][llm-client] blank stage={} modelClass={} promptHash={} promptLength={} outputLength={}",
-                    safeStage, modelClass, SafeRedactor.hashValue(prompt), prompt == null ? 0 : prompt.length(), outputLength);
+            log.warn("[AWX][{}] blank stage={} modelClass={} promptHash={} promptLength={} outputLength={}",
+                    auxStage ? "aux-llm" : "llm-client", safeStage, modelClass,
+                    SafeRedactor.hashValue(prompt), prompt == null ? 0 : prompt.length(), outputLength);
         }
     }
 
-    private void traceFailure(String safeStage, String modelClass, String prompt, RuntimeException e) {
+    private void traceFailure(String safeStage, String modelClass, String prompt, RuntimeException e, boolean auxStage) {
         String errorType = SafeRedactor.traceLabelOrFallback(e == null ? null : e.getClass().getSimpleName(), "unknown");
         String errorMessage = messageOf(e);
         int errorLength = errorMessage == null ? 0 : errorMessage.length();
-        TraceStore.put("llm.client.failed", true);
-        TraceStore.put("llm.client.errorType", errorType);
-        TraceStore.put("llm.client.errorHash", SafeRedactor.hashValue(errorMessage));
-        TraceStore.put("llm.client.errorLength", errorLength);
-        if (e instanceof WebClientResponseException responseException) {
+        String prefix = auxStage ? "aux.llm." : "llm.client.";
+        TraceStore.put(prefix + "failed", true);
+        TraceStore.put(prefix + "errorType", errorType);
+        TraceStore.put(prefix + "errorHash", SafeRedactor.hashValue(errorMessage));
+        TraceStore.put(prefix + "errorLength", errorLength);
+        if (e instanceof WebClientResponseException responseException && !auxStage) {
             traceHttpFailure(modelClass, responseException);
         }
-        log.warn("[AWX][llm-client] failed stage={} modelClass={} errorType={} errorHash={} errorLength={} promptHash={} promptLength={}",
-                safeStage, modelClass, errorType, SafeRedactor.hashValue(errorMessage), errorLength,
+        log.warn("[AWX][{}] failed stage={} modelClass={} errorType={} errorHash={} errorLength={} promptHash={} promptLength={}",
+                auxStage ? "aux-llm" : "llm-client", safeStage, modelClass, errorType,
+                SafeRedactor.hashValue(errorMessage), errorLength,
                 SafeRedactor.hashValue(prompt), prompt == null ? 0 : prompt.length());
     }
 

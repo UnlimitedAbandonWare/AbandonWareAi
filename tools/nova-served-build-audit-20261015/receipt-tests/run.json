@@ -1,0 +1,92 @@
+{
+  "runId": "21d92d76-3aa6-42b5-a360-2e033653fbbe",
+  "scope": "verification",
+  "startedAt": "2026-10-15T02:24:04.047636+00:00",
+  "status": "passed",
+  "executable": "python",
+  "argumentCount": 9,
+  "cwd": "C:\\AbandonWare\\demo-1\\demo-1\\src",
+  "commandArgv": [
+    "python",
+    "-B",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    "scripts",
+    "-p",
+    "test_runtime_source_receipt.py",
+    "-v"
+  ],
+  "commandSha256": "e711516a6413396f2b1a8077e621a2b9f2dbf5ff6d6669f1d5de811d126262fc",
+  "sourceIdentity": [
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\runtime_source_receipt.py",
+      "kind": "file",
+      "sha256": "ec1a6e520671ed0e1419542eb1adb6695c03521b9e2355162f8d52a05978ce38",
+      "bytes": 21258
+    },
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\test_runtime_source_receipt.py",
+      "kind": "file",
+      "sha256": "ed297bc6ed33afa3c6dca3140e8493b722a188e12157fb2353973ccd15660778",
+      "bytes": 8411
+    },
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\scripts\\runtime_launcher_classify.py",
+      "kind": "file",
+      "sha256": "8e3eadbf0894a2eeb9158a6f65a2cd8a26a4282cc907c495471c88456479fc43",
+      "bytes": 9222
+    }
+  ],
+  "expectedSuites": [],
+  "exitCode": 0,
+  "verificationExitCode": 0,
+  "resultFiles": [],
+  "failures": [],
+  "log": "command.log",
+  "ownerRun": {
+    "runId": "21d92d76-3aa6-42b5-a360-2e033653fbbe",
+    "tool": "run_verified_command",
+    "recorderPid": 500,
+    "parentPid": 32440,
+    "agentHost": null,
+    "cwd": "C:\\AbandonWare\\demo-1\\demo-1\\src",
+    "commandId": null,
+    "contractPath": null,
+    "stageId": null,
+    "phase": null,
+    "startedAt": "2026-10-15T02:24:04.047636+00:00",
+    "declared": {
+      "sources": [
+        "scripts/runtime_source_receipt.py",
+        "scripts/test_runtime_source_receipt.py",
+        "scripts/runtime_launcher_classify.py"
+      ],
+      "suites": [],
+      "expectedArtifacts": [
+        "run.json",
+        "command.log"
+      ]
+    }
+  },
+  "pid": 11336,
+  "endedAt": "2026-10-15T02:24:04.446498+00:00",
+  "elapsedMs": 378,
+  "totals": {
+    "tests": 0,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0
+  },
+  "servedReceipt": {
+    "servedFromRunId": "21d92d76-3aa6-42b5-a360-2e033653fbbe",
+    "servedAt": "2026-10-15T02:24:04.447602+00:00",
+    "statusAtServe": "passed",
+    "phaseOutcomeAtServe": null,
+    "artifactSha256": {
+      "command.log": "87864a33aca337dac430e3f8437e97d5f8847d9001d27e13615b3064dc687c46"
+    },
+    "servedSha256": "e9fccbd39f2c6d8c6c1639a571157e844c97f3338809bb73dd20639db1b6a3c0"
+  }
+}

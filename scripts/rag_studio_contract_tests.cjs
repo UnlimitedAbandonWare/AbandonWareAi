@@ -5,6 +5,13 @@ const inspector=require('../main/resources/static/assets/interview/rag-inspector
 const voice=require('../main/resources/static/assets/interview/studio-voice.js');
 const response=(extra={})=>({content:'Synthetic answer.',evidence:[],...extra});
 
+test('a server-held sync response requires no internal projection marker',()=>{
+  const notice='검증 단계가 답변을 기각해 본문을 보류했습니다.';
+  assert.equal(inspector.projectResponse(response({content:notice,answerHeld:true})).held,true);
+  assert.equal(inspector.projectResponse(response({content:notice})).held,false);
+  assert.equal(inspector.projectResponse(response({content:notice,answerHeld:'true'})).held,false);
+});
+
 test('web projection preserves answer/session but excludes private paths and arbitrary metadata',()=>{
   const view=inspector.projectResponse(response({sessionId:7,modelUsed:'gpt-4.1-mini',ragUsed:true,
     learningContext:{prompt:'PRIVATE'},evidence:[{title:'Public reference',source:'https://example.org/paper',rank:1,confidence:.72,confidenceSource:'reranker',filePath:'PRIVATE_PATH',snippet:'PRIVATE'}],

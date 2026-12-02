@@ -168,8 +168,10 @@ class ChatStreamSignalBuilderFocusedTest {
         assertEquals("WARN", signal.labels().get("supabaseStatus"));
         assertEquals("supabase_project_scope_or_auth_unverified", signal.labels().get("supabaseEvidenceNeeded"));
         assertEquals("authenticate_supabase_mcp_or_cli", signal.labels().get("supabaseNextAction"));
-        assertEquals("DISABLED", signal.labels().get("agentDbContextStatus"));
-        assertEquals("agent_db_context_disabled", signal.labels().get("agentDbContextReason"));
+        // 관측된 Agent DB 상태 필드가 없으면 DISABLED로 합성하지 않고 UNOBSERVED를 보고한다.
+        assertEquals("UNOBSERVED", signal.labels().get("agentDbContextStatus"));
+        assertEquals("agent_db_context_not_observed", signal.labels().get("agentDbContextReason"));
+        assertEquals("inspect_agent_db_context_status_mirror", signal.labels().get("agentDbContextNextAction"));
         assertEquals("300", signal.labels().get("debugAiMatrixCount"));
         assertEquals("30", signal.labels().get("debugAiMatrixChunkCount"));
         assertEquals("unavailable", signal.labels().get("debugAiMatrixDecision"));

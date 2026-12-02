@@ -15,7 +15,7 @@ import java.util.*;
 public class ApiFailureRecorder {
     private static final org.slf4j.Logger LOG=org.slf4j.LoggerFactory.getLogger(ApiFailureRecorder.class);
     private static final ObjectMapper JSON=new ObjectMapper();
-    private static final Set<String> PROVIDERS=Set.of("openai","gemini","groq","brave","naver","serpapi","tavily","deepgram","soniox","kakao","pinecone","upstash","supabase","anthropic","zai","vercel","opencode","local","unknown");
+    private static final Set<String> PROVIDERS=Set.of("openai","gemini","groq","brave","naver","serpapi","tavily","exa","deepgram","soniox","kakao","pinecone","upstash","supabase","anthropic","zai","vercel","opencode","local","unknown");
     private static final Set<String> CODES=Set.of("invalid_api_key","authentication_error","UNAUTHENTICATED","insufficient_quota","credit_balance_too_low","insufficient_balance","billing_hard_limit_reached","organization_usage_limit_exceeded","rate_limit_exceeded","rate_limit_error","RATE_LIMITED","QUOTA_LIMITED","SUBSCRIPTION_EXHAUSTED","SUBSCRIPTION_TOKEN_INVALID","SUBSCRIPTION_NOT_FOUND","model_not_found","model_not_allowed","model_permission_denied","permission_error","PERMISSION_DENIED","RESOURCE_EXHAUSTED","unsupported_country_region_territory","024","028","012","010",
             "json_invalid","schema_invalid","text_limit","output_limit","evidence_invalid","evidence_missing","unclassified");
     /** Post-response contract failures reuse the cue outputValidation vocabulary as the incident code. */
@@ -43,6 +43,9 @@ public class ApiFailureRecorder {
         long consecutive;String lastSuccessAt,recoveredAt;
     }
     private final Map<String,ProviderState> states=new HashMap<>();
+    /** Request-local attempt hashes only; bounded and never persisted with incident history. */
+    private final Map<String,SearchTerminal> searchAttempts=new LinkedHashMap<>();
+    public record SearchTerminal(Incident incident,String recoveredAt) {}
     private static final Set<String> SCOPES=Set.of("llm","stt","search","local","other");
     private static final Set<String> EVIDENCE=Set.of("CONFIRMED","SUSPECTED","UNKNOWN");
     private static String scopeOf(String provider) {
@@ -103,6 +106,8 @@ public class ApiFailureRecorder {
             case "GPU_DEVICE_LOST","VRAM_OOM"->new Classification("gpu_unavailable","unconfirmed","CONFIRMED");
             case "HEALTH_DOWN"->new Classification("local_model_unavailable","unconfirmed","CONFIRMED");
             case "LOCAL_PROVIDER_UNAVAILABLE"->new Classification("local_model_unavailable","unconfirmed","CONFIRMED");
+            // 모델 스토어(매니페스트/파일) 손상·부재는 제공자 장애와 구분해 기록한다.
+            case "MODEL_STORE_UNAVAILABLE"->new Classification("local_model_store_unavailable","unconfirmed","CONFIRMED");
             case "PROCESS_EXIT"->new Classification("process_exit","unconfirmed","CONFIRMED");
             case "SOFT_CIRCUIT_OPEN"->new Classification("provider_error","unconfirmed","SUSPECTED");
             case "PROVIDER_ERROR","BAD_REQUEST","CONTEXT_TOO_SMALL","EMBEDDING_DIM_MISMATCH",
@@ -122,11 +127,56 @@ public class ApiFailureRecorder {
             case "AUTH_OR_CONFIG"->new Classification("authentication","unconfirmed","CONFIRMED");
             case "RATE_LIMIT"->new Classification("rate_limit","unconfirmed","CONFIRMED");
             case "TIMEOUT_OR_BUDGET"->new Classification("timeout","unconfirmed","SUSPECTED");
+            case "TRANSPORT_ERROR"->new Classification("connection","unconfirmed","SUSPECTED");
             case "PROVIDER_ERROR"->new Classification("provider_error","unconfirmed","CONFIRMED");
             case "BREAKER_OR_COOLDOWN","PARSE_ERROR"->new Classification("provider_error","unconfirmed","SUSPECTED");
             default->null;
         };
         return classified==null?null:recordClassified(provider,model,0,classified);
+    }
+    /** One subscribed search attempt owns failure accounting and parsed provider recovery. */
+    public synchronized SearchTerminal recordSearchTerminal(String provider,String model,String attemptId,
+            int status,String reason,String errorBody,boolean clientAttempt,boolean providerReceipt) {
+        if(!clientAttempt||attemptId==null||!attemptId.matches("hash:[a-f0-9]{12}")
+                ||!Set.of("naver","brave","serpapi","tavily").contains(Objects.toString(provider,"")))
+            return new SearchTerminal(null,null);
+        String stateKey=provider+"|"+safeModel(model),attemptKey=stateKey+"|"+attemptId;
+        var previous=searchAttempts.get(attemptKey);
+        if(previous!=null)return previous;
+        Incident incident=null;String recoveredAt=null;
+        if(providerReceipt&&status>=200&&status<300&&Set.of("NONE","OK","TRUE_ZERO","FILTER_ZERO").contains(Objects.toString(reason,""))) {
+            var state=states.get(stateKey);boolean recovering=state!=null&&state.consecutive>0;
+            recordSuccess(provider,model);
+            if(recovering)recoveredAt=states.get(stateKey).recoveredAt;
+        } else if(providerReceipt&&status>=400&&status<=599) {
+            incident=record(provider,model,status,errorBody!=null&&errorBody.length()<=16_384?errorBody:null,null);
+        } else {
+            String classified=Set.of("EMPTY_BODY","ITEM_MAPPING_ERROR","TRANSFORM_ERROR").contains(Objects.toString(reason,""))
+                    ?"PARSE_ERROR":!providerReceipt&&"PROVIDER_ERROR".equals(reason)?"TRANSPORT_ERROR":reason;
+            incident=recordSearch(provider,model,classified);
+        }
+        var terminal=new SearchTerminal(incident,recoveredAt);
+        searchAttempts.put(attemptKey,terminal);
+        if(searchAttempts.size()>512)searchAttempts.remove(searchAttempts.keySet().iterator().next());
+        return terminal;
+    }
+    /** A retained, correlated fallback may mask this attempt, never a newer incident or a recovery. */
+    public synchronized boolean markSearchMasked(String provider,String model,String attemptId,String fallbackProvider,String fallbackModel) {
+        if(attemptId==null||!Set.of("naver","brave","serpapi","tavily").contains(Objects.toString(fallbackProvider,"")))return false;
+        var terminal=searchAttempts.get(provider+"|"+safeModel(model)+"|"+attemptId);
+        if(terminal==null||terminal.incident()==null)return false;
+        var observed=terminal.incident();
+        String key=key(observed.provider(),observed.model(),observed.httpStatus(),observed.category(),observed.errorCode());
+        var current=incidents.get(key);var state=states.get(provider+"|"+safeModel(model));
+        if(current==null||state==null||state.consecutive==0||current.count()!=observed.count()
+                ||!current.lastSeen().equals(observed.lastSeen()))return false;
+        String label=fallbackProvider+"/"+safeModel(fallbackModel);
+        if(label.equals(current.maskedBy()))return true;
+        incidents.put(key,new Incident(current.provider(),current.model(),current.httpStatus(),current.category(),current.errorCode(),
+                current.firstSeen(),current.lastSeen(),current.count(),current.scope(),current.evidence(),current.consecutive(),
+                current.lastSuccessAt(),current.recoveredAt(),label,clock.instant().toString()));
+        schedulePersistence();
+        return true;
     }
     /** A later success for provider+model: closes the streak, stamps recovery, keeps prior incidents intact. */
     public synchronized void recordSuccess(String provider,String model) {
@@ -199,16 +249,20 @@ public class ApiFailureRecorder {
             agg.put("consecutive",consecutive);
             if(state!=null&&state.lastSuccessAt!=null)agg.put("lastSuccessAt",state.lastSuccessAt);
             if(state!=null&&state.recoveredAt!=null)agg.put("recoveredAt",state.recoveredAt);
+            Object observedAt=consecutive==0&&state!=null&&state.lastSuccessAt!=null
+                    ?state.lastSuccessAt:agg.get("lastSeen");
             boolean recent=false;
-            try{recent=agg.get("lastSeen")!=null&&nowMs-Instant.parse(String.valueOf(agg.get("lastSeen"))).toEpochMilli()<recentMs;}
-            catch(Exception ignored){}
-            String state2=!recent||consecutive==0?"OK":consecutive>=2?"DEGRADED":"WARNING";
+            try{long age=nowMs-Instant.parse(String.valueOf(observedAt)).toEpochMilli();recent=age>=0&&age<recentMs;}
+            catch(Exception ignored){LOG.debug("observedAt unparsable; provider treated as stale",ignored);}
+            String state2=!recent?"STALE":consecutive==0?"OK":consecutive>=2?"DEGRADED":"WARNING";
+            agg.put("freshness",recent?"recent":"stale");
             agg.put("state",state2);
             if("DEGRADED".equals(state2))overall="DEGRADED";else if("WARNING".equals(state2)&&!"DEGRADED".equals(overall))overall="WARNING";
+            else if("STALE".equals(state2)&&"OK".equals(overall))overall="STALE";
             providers.add(agg);
         }
         providers.sort(Comparator.comparingInt((Map<String,Object> m)->switch(String.valueOf(m.get("state"))){
-                    case "DEGRADED"->0;case "WARNING"->1;default->2;})
+                    case "DEGRADED"->0;case "WARNING"->1;case "STALE"->2;default->3;})
                 .thenComparing(m->String.valueOf(m.getOrDefault("lastSeen","")),Comparator.reverseOrder()));
         return Map.of("overall",overall,"providers",providers);
     }
@@ -285,7 +339,7 @@ public class ApiFailureRecorder {
             for(var node:List.of(json.path("error").path("code"),json.path("error").path("type"),json.path("error").path("status"),json.path("errorCode"),json.path("code"))) {
                 if(CODES.contains(node.asText())){code=node.asText();break;}
             }
-        }catch(Exception ignored){/* Never retain or print the body. */}
+        }catch(Exception ignored){LOG.debug("api failure body not JSON; code kept unconfirmed");/* Never retain or print the body. */}
         String category;
         if(Set.of("insufficient_quota","credit_balance_too_low","insufficient_balance","billing_hard_limit_reached","organization_usage_limit_exceeded").contains(code))category="billing_quota";
         else if(Set.of("QUOTA_LIMITED","SUBSCRIPTION_EXHAUSTED").contains(code))category="quota_exhausted";
@@ -296,7 +350,11 @@ public class ApiFailureRecorder {
         else if(code.equals("unsupported_country_region_territory"))category="region_policy";
         else category=switch(status){case 401->"authentication";case 402->"payment_required";case 403->"permission_or_policy";case 404->"model_or_endpoint";case 408,504->"timeout";case 429->"quota_or_rate_limit";default->status>=500?"provider_server_error":status>=400?"request_error":transportCategory(error);};
         // Explicit provider codes and HTTP statuses are observed facts; transport inference is only suspected.
-        String evidence=!code.equals("unconfirmed")||status>=400?"CONFIRMED":"unconfirmed".equals(category)?"UNKNOWN":"SUSPECTED";
+        // Throwable simple name is a bounded, secret-free diagnostic label for
+        // untyped failures (status==0); it never counts as a confirmed code.
+        if(code.equals("unconfirmed")&&status<=0&&error!=null)
+            code="ex_"+error.getClass().getSimpleName();
+        String evidence=(!code.equals("unconfirmed")&&!code.startsWith("ex_"))||status>=400?"CONFIRMED":"unconfirmed".equals(category)?"UNKNOWN":"SUSPECTED";
         return new Classification(category,code,evidence);
     }
     private static String transportCategory(Throwable error) {
@@ -314,9 +372,9 @@ public class ApiFailureRecorder {
             String host=URI.create(url).getHost();if(host==null)return "unknown";
             return switch(host.toLowerCase(Locale.ROOT)) {
                 case "api.openai.com"->"openai";case "generativelanguage.googleapis.com"->"gemini";
-                case "api.groq.com"->"groq";case "api.search.brave.com"->"brave";case "openapi.naver.com"->"naver";
+                case "api.groq.com"->"groq";case "api.search.brave.com"->"brave";case "openapi.naver.com","naverapihub.apigw.ntruss.com"->"naver";
                 case "serpapi.com"->"serpapi";case "api.tavily.com"->"tavily";case "api.deepgram.com"->"deepgram";
-                case "api.soniox.com","stt-rt.soniox.com"->"soniox";case "dapi.kakao.com"->"kakao";
+                case "api.soniox.com","stt-rt.soniox.com"->"soniox";
                 case "api.anthropic.com"->"anthropic";case "api.z.ai"->"zai";case "ai-gateway.vercel.sh"->"vercel";
                 case "opencode.ai"->"opencode";case "localhost","127.0.0.1","::1"->"local";
                 default->host.endsWith(".pinecone.io")?"pinecone":host.endsWith(".upstash.io")?"upstash":host.endsWith(".supabase.co")?"supabase":"unknown";
@@ -340,7 +398,8 @@ public class ApiFailureRecorder {
             for(var row:JSON.readValue(Files.readString(path),Incident[].class)) {
                 if(!PROVIDERS.contains(row.provider())||!safeModel(row.model()).equals(row.model())||row.count()<1
                         ||row.category()==null||!row.category().matches("[a-z_]{1,40}")
-                        ||!(row.errorCode().equals("unconfirmed")||CODES.contains(row.errorCode())))continue;
+                        ||!(row.errorCode().equals("unconfirmed")||CODES.contains(row.errorCode())
+                                ||row.errorCode().matches("ex_[A-Za-z][A-Za-z0-9_$]{0,60}")))continue;
                 Instant.parse(row.firstSeen());Instant.parse(row.lastSeen());
                 if(row.lastSuccessAt()!=null)Instant.parse(row.lastSuccessAt());
                 if(row.recoveredAt()!=null)Instant.parse(row.recoveredAt());
@@ -387,6 +446,6 @@ public class ApiFailureRecorder {
             catch(AtomicMoveNotSupportedException e){Files.move(temp,path,StandardCopyOption.REPLACE_EXISTING);}
             persistenceHealthy=true;
         }catch(Exception e){persistenceHealthy=false;LOG.warn("[API_FAILURE] persistence_write_failed");}
-        finally {if(temp!=null)try{Files.deleteIfExists(temp);}catch(Exception ignored){}}
+        finally {if(temp!=null)try{Files.deleteIfExists(temp);}catch(Exception ignored){LOG.debug("api failure temp cleanup failed",ignored);}}
     }
 }

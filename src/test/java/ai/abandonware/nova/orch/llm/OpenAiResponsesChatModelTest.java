@@ -5,6 +5,7 @@ import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.example.lms.llm.ModelRuntimeHealthTracker;
+import com.example.lms.llm.OpenAiEndpointCompatibility;
 import com.example.lms.llm.gateway.LlmGatewayException;
 import com.example.lms.llm.gateway.LlmFailureClass;
 import com.example.lms.search.TraceStore;
@@ -36,6 +37,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -44,6 +46,462 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class OpenAiResponsesChatModelTest {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"false,false", "true,false", "true,true"})
+    void mainAnswerContinuesOutputLimitOnceWithoutRepeatingItsPrefix(boolean oauth, boolean withImage) throws Exception {
+        var requests = new java.util.concurrent.CopyOnWriteArrayList<Map<?, ?>>();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/responses", exchange -> {
+            requests.add(new ObjectMapper().readValue(exchange.getRequestBody().readAllBytes(), Map.class));
+            boolean first = requests.size() == 1;
+            String text = first ? "The answer is " : "complete.";
+            String response = "{\"id\":\"fixture-" + requests.size() + "\",\"model\":\"gpt-5.6-sol\","
+                    + "\"status\":\"" + (first ? "incomplete" : "completed") + "\","
+                    + (first ? "\"incomplete_details\":{\"reason\":\"max_output_tokens\"}," : "")
+                    + "\"output_text\":\"" + text + "\",\"usage\":{\"input_tokens\":3,\"output_tokens\":2048,\"total_tokens\":2051}}";
+            String body = oauth ? "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"" + text + "\"}\n\n"
+                    + "event: response." + (first ? "incomplete" : "completed")
+                    + "\ndata: {\"type\":\"response." + (first ? "incomplete" : "completed") + "\",\"response\":" + response + "}\n\n"
+                    : response;
+            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", oauth ? "text/event-stream" : "application/json");
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (var output = exchange.getResponseBody()) { output.write(bytes); }
+        });
+        server.start();
+        try {
+            String base = "http://127.0.0.1:" + server.getAddress().getPort() + "/v1";
+            var model = oauth ? new OpenAiResponsesChatModel(base, "gpt-5.6-sol", 5_000L, () -> "synthetic-oauth-bearer")
+                    : new OpenAiResponsesChatModel(base, "synthetic-api-key-value", "gpt-5.6-sol", 5_000L,
+                            null, "primary", null, null, 2048);
+            byte[] imageBytes = null;
+            UserMessage message = UserMessage.from("synthetic probe");
+            if (withImage) {
+                var image = new java.awt.image.BufferedImage(32, 32, java.awt.image.BufferedImage.TYPE_INT_RGB);
+                for (int y = 0; y < 32; y++) {
+                    for (int x = 0; x < 32; x++) {
+                        image.setRGB(x, y, ((x / 8 + y / 8) % 2 == 0) ? 0x336699 : 0xffcc33);
+                    }
+                }
+                var encoded = new java.io.ByteArrayOutputStream();
+                assertTrue(javax.imageio.ImageIO.write(image, "png", encoded));
+                imageBytes = encoded.toByteArray();
+                message = UserMessage.from(TextContent.from("synthetic probe"),
+                        ImageContent.from(Base64.getEncoder().encodeToString(imageBytes), "image/png"));
+            }
+            var answer = com.example.lms.llm.TimedChatModelCaller.chatResponse(model,
+                    List.of(message), java.time.Duration.ofSeconds(10),
+                    "chat_draft", "gpt-5.6-sol", null, null);
+            assertEquals("The answer is complete.", answer.aiMessage().text());
+            assertEquals(dev.langchain4j.model.output.FinishReason.STOP, answer.finishReason());
+            assertEquals(4096, answer.tokenUsage().outputTokenCount());
+            assertEquals(2, requests.size());
+            if (withImage) {
+                for (var request : requests) {
+                    var wireInput = (List<?>) request.get("input");
+                    var originalUser = (Map<?, ?>) wireInput.get(0);
+                    assertEquals("user", originalUser.get("role"));
+                    var content = (List<?>) originalUser.get("content");
+                    assertEquals(2, content.size());
+                    assertEquals("input_text", ((Map<?, ?>) content.get(0)).get("type"));
+                    assertEquals("synthetic probe", ((Map<?, ?>) content.get(0)).get("text"));
+                    var imagePart = (Map<?, ?>) content.get(1);
+                    assertEquals("input_image", imagePart.get("type"));
+                    String imageUrl = (String) imagePart.get("image_url");
+                    assertTrue(imageUrl.startsWith("data:image/png;base64,"));
+                    byte[] receivedImage = Base64.getDecoder().decode(imageUrl.substring("data:image/png;base64,".length()));
+                    assertArrayEquals(imageBytes, receivedImage, "both HTTP requests keep the original PNG bytes");
+                    var decoded = javax.imageio.ImageIO.read(new java.io.ByteArrayInputStream(receivedImage));
+                    assertNotNull(decoded);
+                    assertEquals(32, decoded.getWidth());
+                    assertEquals(32, decoded.getHeight());
+                    int imageCount = 0;
+                    for (var item : wireInput) {
+                        if (((Map<?, ?>) item).get("content") instanceof List<?> parts) {
+                            for (var part : parts) {
+                                if ("input_image".equals(((Map<?, ?>) part).get("type"))) imageCount++;
+                            }
+                        }
+                    }
+                    assertEquals(1, imageCount, "continuation must not duplicate the photo");
+                }
+            }
+            var input = (List<?>) requests.get(1).get("input");
+            assertEquals("assistant", ((Map<?, ?>) input.get(input.size() - 2)).get("role"));
+            assertTrue(new ObjectMapper().writeValueAsString(input).contains("The answer is "));
+            if (oauth) {
+                assertFalse(requests.get(0).containsKey("max_output_tokens"));
+                assertFalse(requests.get(1).containsKey("max_output_tokens"), "OAuth keeps its allowlisted wire contract");
+            } else {
+                assertEquals(2048, requests.get(0).get("max_output_tokens"));
+                assertEquals(4096, requests.get(1).get("max_output_tokens"));
+            }
+        } finally { server.stop(0); }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"completed","failed"})
+    void oauthFoldReceivesUsefulSentenceBeforeCompletionWithoutReplay(String terminal) throws Exception {
+        var first=new CountDownLatch(1);var release=new CountDownLatch(1);
+        var seen=new java.util.concurrent.CopyOnWriteArrayList<String>();var calls=new java.util.concurrent.atomic.AtomicInteger();
+        String sentence="A useful first sentence. "+"x".repeat(40);
+        var server=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
+        server.createContext("/v1/responses",exchange->{
+            calls.incrementAndGet();exchange.getRequestBody().readAllBytes();
+            exchange.getResponseHeaders().add("Content-Type","text/event-stream");exchange.sendResponseHeaders(200,0);
+            try(var out=exchange.getResponseBody()){
+                String delta=new ObjectMapper().writeValueAsString(Map.of("type","response.output_text.delta","sequence_number",2,"delta",sentence));
+                out.write(("data: {\"type\":\"response.reasoning_text.delta\",\"sequence_number\":1,\"delta\":\"SYNTHETIC_PRIVATE_REASONING\"}\n\ndata: "+delta+"\n\ndata: "+delta+"\n\n").getBytes(StandardCharsets.UTF_8));out.flush();
+                try{release.await(5,TimeUnit.SECONDS);}catch(InterruptedException e){Thread.currentThread().interrupt();}
+                Map<String,Object> response="completed".equals(terminal)?Map.of("status","completed","model","gpt-5.6-luna","output_text",sentence):Map.of("status","failed","error",Map.of("code","server_error"));
+                out.write(("data: "+new ObjectMapper().writeValueAsString(Map.of("type","response."+terminal,"sequence_number",3,"response",response))+"\n\n").getBytes(StandardCharsets.UTF_8));out.flush();
+            }
+        });server.start();
+        var registry=new com.example.lms.service.chat.ChatRunRegistry();
+        org.springframework.test.util.ReflectionTestUtils.setField(registry,"replayCapacity",16);
+        var run=registry.beginOrJoin(9754L).context();var pool=java.util.concurrent.Executors.newSingleThreadExecutor();
+        try{
+            run.installFoldTextConsumer(text->{seen.add(text);first.countDown();});
+            var future=pool.submit(()->{
+                try(var binding=com.example.lms.service.chat.ChatRunExecutionContext.bind(run);var permit=run.permitFoldStreaming(true)){
+                    return com.example.lms.llm.TimedChatModelCaller.chat(oauthFixtureModel(server),List.of(UserMessage.from("synthetic probe")),java.time.Duration.ofSeconds(5),"chat_draft","chatgpt-oauth:gpt-5.6-luna");
+                }
+            });
+            assertTrue(first.await(3,TimeUnit.SECONDS));assertFalse(future.isDone(),"Fold useful text precedes provider completion");
+            release.countDown();
+            if("completed".equals(terminal)){
+                String result=future.get(3,TimeUnit.SECONDS).text();run.requireFoldPrefix(result);
+                assertEquals(sentence,result);
+            }else{
+                var failure=assertThrows(java.util.concurrent.ExecutionException.class,()->future.get(3,TimeUnit.SECONDS));
+                assertNotNull(com.example.lms.llm.gateway.LlmResponseTerminalException.find(failure));
+            }
+            assertEquals(List.of("A useful first sentence."),seen);
+            assertEquals(1,calls.get());
+            assertTrue(run.foldTimings().containsKey("focus.stream.firstUsefulPublishedMs"));
+        }finally{release.countDown();pool.shutdownNow();org.springframework.test.util.ReflectionTestUtils.invokeMethod(registry,"shutdown");server.stop(0);}
+    }
+
+    @Test
+    void oauthPayloadRetainsMemoryBeforeTheCurrentQuestion() throws Exception {
+        List<dev.langchain4j.data.message.ChatMessage> messages = List.of(
+                dev.langchain4j.data.message.SystemMessage.from("SYNTHETIC_SYSTEM_GUIDANCE"),
+                UserMessage.from("기억: 코드워드 바람; 가운데 단계 검토; 제한 2개; 형식 짧은 표."),
+                dev.langchain4j.data.message.AiMessage.from("OLDER_ASSISTANT_MARKER"),
+                UserMessage.from("CURRENT_QUESTION_MARKER"));
+        java.lang.reflect.Method serialize = OpenAiResponsesChatModel.class
+                .getDeclaredMethod("responsesInput", List.class);
+        serialize.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> input = (List<Map<String, Object>>) serialize.invoke(null, messages);
+        Map<String, Object> payload = OpenAiEndpointCompatibility
+                .chatGptResponsesPayload("synthetic-model", input);
+        var wire = new ObjectMapper().readTree(new ObjectMapper().writeValueAsString(payload));
+
+        assertEquals(4, wire.path("input").size());
+        assertEquals(List.of("developer", "user", "assistant", "user"),
+                java.util.stream.IntStream.range(0, 4)
+                        .mapToObj(i -> wire.path("input").get(i).path("role").asText()).toList());
+        assertEquals("SYNTHETIC_SYSTEM_GUIDANCE", wire.path("input").get(0).path("content").asText());
+        String memory = wire.path("input").get(1).path("content").get(0).path("text").asText();
+        assertTrue(memory.contains("코드워드 바람"));
+        assertTrue(memory.contains("가운데 단계 검토"));
+        assertTrue(memory.contains("제한 2개"));
+        assertTrue(memory.contains("형식 짧은 표"));
+        assertEquals("OLDER_ASSISTANT_MARKER", wire.path("input").get(2).path("content").asText());
+        assertEquals("CURRENT_QUESTION_MARKER",
+                wire.path("input").get(3).path("content").get(0).path("text").asText());
+    }
+
+    @Test
+    void oauthInlineImageReachesTheExistingResponsesTransport() throws Exception {
+        var received = new AtomicReference<String>();
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/responses", exchange -> {
+            calls.incrementAndGet();
+            received.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            var body = ("event: response.completed\ndata: {\"type\":\"response.completed\","
+                    + "\"response\":{\"id\":\"synthetic-image\",\"model\":\"synthetic-vision\","
+                    + "\"status\":\"completed\",\"output_text\":\"synthetic image answer\"}}\n\n")
+                    .getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, body.length);
+            try (var output = exchange.getResponseBody()) { output.write(body); }
+        });
+        server.start();
+        try {
+            var model = new OpenAiResponsesChatModel("http://127.0.0.1:" + server.getAddress().getPort() + "/v1",
+                    "synthetic-vision", 5_000L, () -> "synthetic-oauth-bearer");
+            var result = model.chat(List.of(UserMessage.from(TextContent.from("read this image"),
+                    ImageContent.from("QUJD", "image/jpeg"))));
+            assertEquals("synthetic image answer", result.aiMessage().text());
+            assertEquals(1, calls.get());
+            var wire = new ObjectMapper().readTree(received.get());
+            assertEquals("synthetic-vision", wire.path("model").asText());
+            var parts = wire.path("input").get(0).path("content");
+            assertEquals(2, parts.size());
+            assertEquals("input_text", parts.get(0).path("type").asText());
+            assertEquals("read this image", parts.get(0).path("text").asText());
+            assertEquals("input_image", parts.get(1).path("type").asText());
+            assertEquals("data:image/jpeg;base64,QUJD", parts.get(1).path("image_url").asText());
+        } finally { server.stop(0); }
+    }
+
+    @Test
+    void oauthImageUrlsAndUnsupportedMediaRemainRejectedBeforeTransport() throws Exception {
+        var serialize = OpenAiResponsesChatModel.class.getDeclaredMethod("responsesInput", List.class);
+        serialize.setAccessible(true);
+        for (var image : List.of(ImageContent.from("https://synthetic.invalid/image.jpg"),
+                ImageContent.from("QUJD", "application/octet-stream"))) {
+            var failure = assertThrows(java.lang.reflect.InvocationTargetException.class,
+                    () -> serialize.invoke(null, List.of(UserMessage.from(image))));
+            assertTrue(failure.getCause() instanceof LlmGatewayException);
+            assertEquals("responses_content_unsupported", ((LlmGatewayException) failure.getCause()).reasonCode());
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"", ": heartbeat\n\n", ": heartbeat\r\n\r\n"})
+    void sniffedSseConsumesTheOriginalBodyExactlyOnce(String prefix) {
+        var subscriptions = new java.util.concurrent.atomic.AtomicInteger();
+        var originalBody = reactor.core.publisher.Flux.defer(() -> {
+            if (subscriptions.incrementAndGet() != 1)
+                return reactor.core.publisher.Flux.<org.springframework.core.io.buffer.DataBuffer>error(
+                        new IllegalStateException("Rejecting additional inbound receiver"));
+            return reactor.core.publisher.Flux.<org.springframework.core.io.buffer.DataBuffer>just(
+                    org.springframework.core.io.buffer.DefaultDataBufferFactory.sharedInstance.wrap(
+                            (prefix + oauthCompletedSse()).getBytes(StandardCharsets.UTF_8)));
+        });
+        var response = org.springframework.web.reactive.function.client.ClientResponse
+                .create(org.springframework.http.HttpStatus.OK).body(originalBody).build();
+        var model = new OpenAiResponsesChatModel("http://127.0.0.1:1/v1",
+                "gpt-5.6-luna", 5_000L, () -> "synthetic-oauth-bearer");
+        reactor.core.publisher.Flux<org.springframework.http.codec.ServerSentEvent<String>> decoded =
+                org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                        model, "oauthSniffedBody", response, null, null);
+        var events = decoded.collectList().block(java.time.Duration.ofSeconds(2));
+        assertEquals(1, subscriptions.get(), "sniffing must not drain an already subscribed inbound body");
+        assertNotNull(events);
+        var data = events.stream().map(org.springframework.http.codec.ServerSentEvent::data)
+                .filter(java.util.Objects::nonNull).toList();
+        assertEquals(List.of(
+                "{\"type\":\"response.output_text.delta\",\"delta\":\"oauth answer\"}",
+                "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}"), data);
+    }
+
+    @Test
+    void oauthContentTypeSseWithCharsetPreservesStreamingCompletion() throws Exception {
+        assertOAuthContentTypeAnswer("text/event-stream; charset=utf-8", oauthCompletedSse(), "oauth answer");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"application/json", "application/vnd.openai+json"})
+    void oauthContentTypeCompletedJsonUsesResponseMetadata(String contentType) throws Exception {
+        assertOAuthContentTypeAnswer(contentType,
+                "{\"id\":\"resp_fixture\",\"status\":\"completed\",\"model\":\"gpt-5.6-luna\","
+                        + "\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"oauth answer\"}]}],"
+                        + "\"usage\":{\"input_tokens\":4,\"output_tokens\":2,\"total_tokens\":6}}", "oauth answer");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"text/plain", "", "application/octet-stream"})
+    void oauthContentTypeUnlabelledSseIsSniffed(String contentType) throws Exception {
+        assertOAuthContentTypeAnswer(contentType, oauthCompletedSse(), "oauth answer");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"text/plain", "", "application/octet-stream"})
+    void oauthUnlabelledHeartbeatBeforeDataIsAccepted(String contentType) throws Exception {
+        // A comment heartbeat can precede the first data or event field.
+        assertOAuthContentTypeAnswer(contentType, ": heartbeat\n\n" + oauthCompletedSse(), "oauth answer");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"text/plain", "", "application/octet-stream", "application/json"})
+    void oauthContentTypeJsonOutputTextIsAccepted(String contentType) throws Exception {
+        assertOAuthContentTypeAnswer(contentType,
+                "{\"status\":\"completed\",\"output_text\":\"oauth answer\"}", "oauth answer");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"text/html", "text/plain", "", "application/octet-stream"})
+    void oauthContentTypeUnexpectedBodyFailsWithoutReplay(String contentType) throws Exception {
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var server = startOAuthContentTypeServer(contentType, "<html>synthetic-private-body</html>", calls);
+        try {
+            var failure = assertThrows(com.example.lms.llm.gateway.LlmResponseTerminalException.class,
+                    () -> oauthFixtureModel(server).chat(List.of(UserMessage.from("synthetic probe"))));
+            assertEquals("chatgpt_oauth_unexpected_content_type", failure.reasonCode());
+            assertEquals(LlmFailureClass.PROVIDER_ERROR, failure.failureClass());
+            assertEquals(1, calls.get());
+            assertFalse(failure.toString().contains("synthetic-private-body"));
+            assertFalse(failure.toString().contains("synthetic-oauth-bearer"));
+        } finally { server.stop(0); }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"failed,responses_failed", "incomplete,output_limit_reached"})
+    void oauthContentTypeJsonFailureRetainsResponseStateReason(String status, String reason) throws Exception {
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var server = startOAuthContentTypeServer("application/json",
+                "{\"status\":\"" + status + "\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}", calls);
+        try {
+            var failure = assertThrows(com.example.lms.llm.gateway.LlmResponseTerminalException.class,
+                    () -> oauthFixtureModel(server).chat(List.of(UserMessage.from("synthetic probe"))));
+            assertEquals(reason, failure.reasonCode());
+            assertEquals(1, calls.get());
+        } finally { server.stop(0); }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "text/html; boundary=synthetic-private-parameter", "",
+            "application/x-abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"})
+    void oauthContentTypeDiagnosticsAreSanitizedAndBodyFree(String contentType) throws Exception {
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var server = startOAuthContentTypeServer(contentType, "synthetic-private-body", calls);
+        Logger logger = (Logger) LoggerFactory.getLogger(OpenAiResponsesChatModel.class);
+        Level previous = logger.getLevel();
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        logger.setLevel(Level.INFO);
+        try {
+            var failure = assertThrows(com.example.lms.llm.gateway.LlmResponseTerminalException.class,
+                    () -> oauthFixtureModel(server).chat(List.of(UserMessage.from("synthetic probe"))));
+            String logs = appender.list.stream().map(ILoggingEvent::getFormattedMessage).collect(Collectors.joining("\n"));
+            String headers = appender.list.stream().map(ILoggingEvent::getFormattedMessage)
+                    .filter(line -> line.contains("phase=http_headers ")).findFirst().orElseThrow();
+            var matcher = java.util.regex.Pattern.compile(" contentType=([a-z0-9.+/-]{1,64})(?: |$)").matcher(headers);
+            assertTrue(matcher.find(), headers);
+            String expected = contentType.isEmpty() ? "absent" : contentType.split(";", 2)[0];
+            assertEquals(expected.substring(0, Math.min(64, expected.length())), matcher.group(1));
+            String retained = logs + failure + failure.getMessage();
+            assertFalse(retained.contains("synthetic-private-body"));
+            assertFalse(retained.contains("synthetic-private-parameter"));
+            assertFalse(retained.contains("synthetic-oauth-bearer"));
+            assertFalse(retained.contains("Authorization"));
+            assertTrue(logs.contains("action=no_replay"));
+            assertEquals(1, calls.get());
+        } finally {
+            logger.detachAppender(appender);
+            logger.setLevel(previous);
+            appender.stop();
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void oauthUpstreamHttpErrorKeepsStatusInTerminalTrace() throws Exception {
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/responses", exchange -> {
+            calls.incrementAndGet();
+            exchange.getRequestBody().readAllBytes();
+            byte[] bytes = "{\"error\":{\"message\":\"slow down\"}}".getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(503, bytes.length);
+            try (OutputStream output = exchange.getResponseBody()) { output.write(bytes); }
+        });
+        server.start();
+        try {
+            var model = new OpenAiResponsesChatModel("http://127.0.0.1:" + server.getAddress().getPort() + "/v1",
+                    "gpt-5.6-luna", 5_000L, () -> "synthetic-oauth-bearer");
+            var failure = assertThrows(com.example.lms.llm.gateway.LlmResponseTerminalException.class,
+                    () -> model.chat(List.of(UserMessage.from("synthetic probe"))));
+            assertEquals("chatgpt_oauth_http_503", failure.reasonCode());
+            assertEquals(503, ((Number) TraceStore.get("chatgpt.oauth.upstreamHttpStatus")).intValue());
+            assertTrue(String.valueOf(TraceStore.get("chatgpt.oauth.rootCause")).contains("Unavailable"));
+        } finally { server.stop(0); }
+    }
+
+    @Test
+    void oauthWrappedUpstreamHttpErrorPreservesStatusAndRootCause() {
+        var model = new OpenAiResponsesChatModel("http://127.0.0.1:1/v1",
+                "gpt-5.6-luna", 5_000L, () -> "synthetic-oauth-bearer");
+        var wcre = org.springframework.web.reactive.function.client.WebClientResponseException.create(
+                503, "Service Unavailable",
+                org.springframework.http.HttpHeaders.EMPTY, new byte[0], StandardCharsets.UTF_8);
+        var wrapped = new RuntimeException("reactor-wrapped", wcre);
+        var terminal = org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                OpenAiResponsesChatModel.class, "oauthFailure",
+                "chatgpt_oauth_request_failed", LlmFailureClass.PROVIDER_ERROR, (String) null);
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                model, "observeOauthTerminal", terminal, wrapped);
+        assertEquals(503, ((Number) TraceStore.get("chatgpt.oauth.upstreamHttpStatus")).intValue());
+        assertEquals(wcre.getClass().getSimpleName(), String.valueOf(TraceStore.get("chatgpt.oauth.rootCause")));
+    }
+
+    private static String oauthCompletedSse() {
+        return "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"oauth answer\"}\n\n"
+                + "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+    }
+
+    @Test
+    void oauthContentTypeUnsupportedOpenBodyRejectsBeforeEof() throws Exception {
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var release = new CountDownLatch(1);
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/responses", exchange -> {
+            calls.incrementAndGet();
+            exchange.getRequestBody().readAllBytes();
+            exchange.getResponseHeaders().add("Content-Type", "text/html");
+            exchange.sendResponseHeaders(200, 0);
+            try (OutputStream output = exchange.getResponseBody()) {
+                output.write("<html>synthetic-private-body".getBytes(StandardCharsets.UTF_8));
+                output.flush();
+                try { release.await(5, TimeUnit.SECONDS); }
+                catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+            }
+        });
+        server.start();
+        try {
+            var model = new OpenAiResponsesChatModel("http://127.0.0.1:" + server.getAddress().getPort() + "/v1",
+                    "gpt-5.6-luna", 1_000L, () -> "synthetic-oauth-bearer");
+            var failure = assertThrows(com.example.lms.llm.gateway.LlmResponseTerminalException.class,
+                    () -> model.chat(List.of(UserMessage.from("synthetic probe"))));
+            assertEquals("chatgpt_oauth_unexpected_content_type", failure.reasonCode());
+            assertEquals(LlmFailureClass.PROVIDER_ERROR, failure.failureClass());
+            assertEquals(1, calls.get());
+            assertEquals(1, release.getCount(), "failure must not depend on body EOF");
+        } finally { release.countDown(); server.stop(0); }
+    }
+
+    private static OpenAiResponsesChatModel oauthFixtureModel(HttpServer server) {
+        return new OpenAiResponsesChatModel("http://127.0.0.1:" + server.getAddress().getPort() + "/v1",
+                "gpt-5.6-luna", 5_000L, () -> "synthetic-oauth-bearer");
+    }
+
+    private static void assertOAuthContentTypeAnswer(String contentType, String body, String expected) throws Exception {
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var server = startOAuthContentTypeServer(contentType, body, calls);
+        try {
+            var response = oauthFixtureModel(server).chat(List.of(UserMessage.from("synthetic probe")));
+            assertEquals(expected, response.aiMessage().text());
+            if (body.contains("resp_fixture")) {
+                assertEquals("resp_fixture", response.metadata().id());
+                assertEquals("gpt-5.6-luna", response.metadata().modelName());
+                assertEquals(6, response.tokenUsage().totalTokenCount());
+            }
+            assertEquals(1, calls.get());
+        } finally { server.stop(0); }
+    }
+
+    private static HttpServer startOAuthContentTypeServer(String contentType, String responseBody,
+            java.util.concurrent.atomic.AtomicInteger calls) throws IOException {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/responses", exchange -> {
+            calls.incrementAndGet();
+            exchange.getRequestBody().readAllBytes();
+            if (!contentType.isEmpty()) exchange.getResponseHeaders().add("Content-Type", contentType);
+            byte[] bytes = responseBody.getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (OutputStream output = exchange.getResponseBody()) { output.write(bytes); }
+        });
+        server.start();
+        return server;
+    }
 
     @Test
     void responseUsagePreservesCacheReadCountAndServedModel() throws Exception {
@@ -83,8 +541,10 @@ class OpenAiResponsesChatModelTest {
         assertFalse(text.contains("127.0.0.1"), text);
     }
 
-    @Test
-    void placeholderApiKeyReturnsExpectedFailureBeforeNetworkPath() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.NullAndEmptySource
+    @org.junit.jupiter.params.provider.ValueSource(strings={" ", "sk-local", "test", "changeme", "${MISSING_KEY}"})
+    void placeholderApiKeyReturnsExpectedFailureBeforeNetworkPath(String key) {
         ModelRuntimeHealthTracker tracker = new ModelRuntimeHealthTracker();
         String timelineId = tracker.beginRequestTimeline("responses-disabled-request", "responses-disabled-session");
         tracker.recordRequestPhase(timelineId, "dispatch", "gpt-5-mini", null, "none");
@@ -92,7 +552,7 @@ class OpenAiResponsesChatModelTest {
         TraceStore.putInternal(ModelRuntimeHealthTracker.REQUEST_TIMELINE_TRACE_KEY, timelineId);
         OpenAiResponsesChatModel model = new OpenAiResponsesChatModel(
                 "http://127.0.0.1:1/v1",
-                "sk-local",
+                key,
                 "gpt-5-mini",
                 1_000L,
                 tracker);

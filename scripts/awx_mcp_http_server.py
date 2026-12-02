@@ -46,6 +46,9 @@ class Settings:
     allowed_tools: tuple[str, ...] = ("build_error_mine",)
     redirect_uris: tuple[str, ...] = ()
     oauth_state_path: str = ""
+    # Opt-in: run read-only tool calls warm inside the resident bridge process
+    # (short-TTL result cache + single-flight) instead of a worker subprocess.
+    warm_reuse: bool = False
 
     def __post_init__(self):
         url = urlsplit(self.public_url)
@@ -70,10 +73,11 @@ class Settings:
 
 
 class WorkerBridge(stdio.StdioSession):
-    def __init__(self):
+    def __init__(self, warm_reuse=False):
         super().__init__(request_timeout=120, queue_limit=8)
         self.pending = {}
         self.loop = None
+        self.warm_reuse = warm_reuse
 
     def start(self):
         self.loop = asyncio.get_running_loop()
@@ -92,9 +96,12 @@ class WorkerBridge(stdio.StdioSession):
         request_id = uuid.uuid4().hex
         future = self.loop.create_future()
         self.pending[request_id] = future
+        params = {"name": name, "arguments": arguments}
+        if self.warm_reuse:
+            params["_meta"] = {"awx/warmReuse": True}
         try:
             self.receive({"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
-                          "params": {"name": name, "arguments": arguments}})
+                          "params": params})
             response = await asyncio.wait_for(future, timeout=125)
             if "error" in response:
                 return tool_error(response["error"].get("message", "worker_failed"))
@@ -121,6 +128,22 @@ class WorkerBridge(stdio.StdioSession):
 
 def tool_error(reason):
     return types.CallToolResult(isError=True, content=[types.TextContent(type="text", text=reason)])
+
+
+async def reuse_stats_endpoint(request):
+    """Authenticated diagnostic view of resident warm-reuse counters."""
+    if not request.user.is_authenticated:
+        return JSONResponse({"error": "unauthorized"}, status_code=401,
+                            headers={"Cache-Control": "no-store"})
+    if SCOPE not in getattr(request.auth, "scopes", []):
+        return JSONResponse({"error": "insufficient_scope"}, status_code=403,
+                            headers={"Cache-Control": "no-store"})
+    try:
+        body = stdio.reuse_stats()
+    except Exception:
+        return JSONResponse({"error": "reuse_stats_unavailable"}, status_code=500,
+                            headers={"Cache-Control": "no-store"})
+    return JSONResponse(body, headers={"Cache-Control": "no-store"})
 
 
 class RequestBoundary:
@@ -199,7 +222,7 @@ class RequestBoundary:
 
 def create_app(settings):
     provider = OAuthProvider(settings)
-    bridge = WorkerBridge()
+    bridge = WorkerBridge(warm_reuse=settings.warm_reuse)
     server = Server("awx-remote", version="1.0.0")
     cached_registry = None
     cached_access = None
@@ -241,7 +264,8 @@ def create_app(settings):
     issuer = AnyHttpUrl(settings.public_url)
     metadata = AnyHttpUrl(settings.public_url + "/.well-known/oauth-protected-resource/mcp")
     routes = [Route("/mcp", endpoint=RequireAuthMiddleware(manager.handle_request, [SCOPE], metadata),
-                    methods=["GET", "POST", "DELETE"])]
+                    methods=["GET", "POST", "DELETE"]),
+              Route("/reuseStats", endpoint=reuse_stats_endpoint, methods=["GET"])]
     if settings.owner_key:
         routes.extend(create_protected_resource_routes(resource, [issuer], scopes_supported=[SCOPE]))
         routes.extend(create_auth_routes(
@@ -291,7 +315,8 @@ def main():
             allowed_tools=tuple(filter(None, (name.strip() for name in os.environ.get(
                 "AWX_MCP_ALLOWED_TOOLS", "build_error_mine").split(",")))),
             redirect_uris=tuple(filter(None, os.environ.get("AWX_MCP_REDIRECT_URIS", "").split(","))),
-            oauth_state_path=os.environ.get("AWX_MCP_OAUTH_STATE_PATH", ""))
+            oauth_state_path=os.environ.get("AWX_MCP_OAUTH_STATE_PATH", ""),
+            warm_reuse=os.environ.get("AWX_MCP_WARM_REUSE", "").strip().lower() in ("1", "true", "on"))
         app = create_app(settings)
     except ValueError:
         print(json.dumps({"ok": False, "reason": "invalid_remote_configuration"}))

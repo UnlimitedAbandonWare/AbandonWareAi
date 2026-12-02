@@ -7,7 +7,7 @@ import dev.langchain4j.rag.content.Content;
 import java.util.List;
 
 final class HybridRetrieverTraceSuppressions {
-    private static final List<String> WEB_PROVIDER_NAMES = List.of("brave", "naver", "serpapi", "tavily");
+    private static final List<String> WEB_PROVIDER_NAMES = List.of("brave", "naver", "serpapi", "tavily", "exa");
 
     private HybridRetrieverTraceSuppressions() {
     }

@@ -16,6 +16,8 @@
 - Codex: `C:\Users\nninn\.codex\sessions\rollout-*.jsonl`, `archived_sessions\`,
   `memories\`, `memories_1.sqlite`, `state_5.sqlite`, `thread_history_1.sqlite`.
   Memory switches are file settings only; runtime effect needs a new thread/restart.
+- Codex MCP filesystem root = `C:\AbandonWare\demo-1\demo-1\src` only; dead roots
+  (`C:\AbandonWareX`, home-wide `C:\Users\nninn`) stay out of `~\.codex\config.toml`.
 - Cline: `C:\Users\nninn\.cline\data\sessions\`, plus repo bridge
   `.clinerules/00-demo1-cline-bridge.md` and connectors under `.cline/skills/`.
 - Grok: `%USERPROFILE%\.grok\sessions\`, `memory\`, `memory-v2\`,

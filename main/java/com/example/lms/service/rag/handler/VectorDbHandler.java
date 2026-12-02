@@ -1,6 +1,7 @@
 package com.example.lms.service.rag.handler;
 
 import com.example.lms.service.rag.LangChainRAGService;
+import com.example.lms.strategy.RetrievalOrderService.Source;
 import com.example.lms.trace.SafeRedactor;
 import dev.langchain4j.rag.content.Content;
 import dev.langchain4j.rag.content.retriever.ContentRetriever;
@@ -39,6 +40,7 @@ public class VectorDbHandler extends AbstractRetrievalHandler {
                 return true;
             }
 
+            RetrievalOrderExecutionTrace.fixedStart(Source.VECTOR);
             acc.addAll(pine.retrieve(q));
         } catch (Exception e) {
             // fail-soft: log the error but allow the chain to continue

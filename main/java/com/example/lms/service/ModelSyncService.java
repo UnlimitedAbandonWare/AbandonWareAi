@@ -71,6 +71,10 @@ public class ModelSyncService {
         String normalizedApiKey = apiKey.trim();
 
         String url = apiUrl + "/models";
+        if (com.example.lms.llm.OpenAiCompatBaseUrl.isRetiredGroq(null, null, url)) {
+            TraceStore.put("model.sync.disabledReason", "provider_retired");
+            return;
+        }
         HttpHeaders headers = new HttpHeaders();
         headers.setBearerAuth(normalizedApiKey);
         headers.setContentType(MediaType.APPLICATION_JSON);

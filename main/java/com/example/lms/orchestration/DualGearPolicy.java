@@ -28,7 +28,10 @@ public class DualGearPolicy {
     }
 
     public Decision decide(StrategyConflictResolver.Signals signals) {
-        ExecutionPlan plan = resolver.resolve(signals);
+        return decide(signals, resolver.resolve(signals));
+    }
+
+    Decision decide(StrategyConflictResolver.Signals signals, ExecutionPlan plan) {
         double risk = riskScore(signals);
         boolean burst = plan.extremeZEnabled()
                 || plan.hypernovaEnabled()

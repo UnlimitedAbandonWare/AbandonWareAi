@@ -144,6 +144,9 @@ public class NaverSearchService implements WebSearchProvider {
     @Autowired(required = false)
     private DebugEventStore debugEventStore;
 
+    @Autowired(required = false)
+    private com.example.lms.debug.ApiFailureRecorder apiFailureRecorder;
+
     private static final Logger log = LoggerFactory.getLogger(NaverSearchService.class);
 
     // ---------------------------------------------------------------------
@@ -216,6 +219,17 @@ public class NaverSearchService implements WebSearchProvider {
     private List<NaverCredentialBridge.Credential> naverKeys = List.of(); // 초기값은 빈 리스트
     private final AtomicLong keyCursor = new AtomicLong(); // 라운드-로빈 인덱스
 
+    @Value("${naver.search.provider:auto}")
+    private String searchProvider = "auto";
+    @Value("${naver.search.api-base-url:${NAVER_SEARCH_API_BASE_URL:https://openapi.naver.com}}")
+    private String openApiBaseUrl = "https://openapi.naver.com";
+    @Value("${naver.apihub.base-url:${NAVER_APIHUB_BASE_URL:https://naverapihub.apigw.ntruss.com}}")
+    private String apiHubBaseUrl = "https://naverapihub.apigw.ntruss.com";
+    @Value("${naver.apihub.client-id:${NAVER_APIHUB_CLIENT_ID:}}")
+    private String apiHubClientId = "";
+    @Value("${naver.apihub.client-secret:${NAVER_APIHUB_CLIENT_SECRET:}}")
+    private String apiHubClientSecret = "";
+
     /**
      * 검색 단계(시도) 로그
      */
@@ -286,9 +300,13 @@ public class NaverSearchService implements WebSearchProvider {
     private static final class NaverObservation extends java.util.concurrent.ConcurrentHashMap<String, Object> {
         private final Map<String, Object> context;
         private final java.util.concurrent.atomic.AtomicBoolean published = new java.util.concurrent.atomic.AtomicBoolean();
+        private final com.example.lms.debug.ApiFailureRecorder recorder;
+        private String errorBody;
 
-        private NaverObservation(String query, Map<String, Object> context, boolean clientAttempt) {
+        private NaverObservation(String query, Map<String, Object> context, boolean clientAttempt,
+                                 com.example.lms.debug.ApiFailureRecorder recorder) {
             this.context = context;
+            this.recorder = recorder;
             putAll(TraceStore.searchCorrelation(context));
             put("provider", "naver");
             put("queryHash", SafeRedactor.hashValue(query));
@@ -307,6 +325,22 @@ public class NaverSearchService implements WebSearchProvider {
         private void finish() {
             if (!published.compareAndSet(false, true)) return;
             put("finishedAtEpochMs", System.currentTimeMillis());
+            try {
+                if (recorder != null) {
+                    var terminal = recorder.recordSearchTerminal("naver", "unconfirmed",
+                            Objects.toString(get("providerAttemptId"), null),
+                            get("httpStatus") instanceof Number number ? number.intValue() : 0,
+                            Objects.toString(get("failureClass"), null), errorBody,
+                            Boolean.TRUE.equals(get("clientAttemptObserved")),
+                            Boolean.TRUE.equals(get("providerReceiptObserved")));
+                    if (terminal.recoveredAt() != null) put("recoveredAt", terminal.recoveredAt());
+                }
+            } catch (RuntimeException unavailableIncidentSink) {
+                log.warn("[Naver API] terminal incident recording unavailable errorType={}",
+                        unavailableIncidentSink.getClass().getSimpleName());
+            } finally {
+                errorBody = null;
+            }
             Map<String, Object> immutable = Map.copyOf(this);
             try {
                 withTraceContext(context, () -> {
@@ -315,7 +349,7 @@ public class NaverSearchService implements WebSearchProvider {
                 });
             } catch (RuntimeException unavailableTraceSink) {
                 // An immutable/closed observation sink must never replace the provider outcome.
-            }
+            System.getLogger(NaverSearchService.class.getName()).log(System.Logger.Level.DEBUG,"naver filter-runs trace append failed; provider outcome unchanged",unavailableTraceSink);}
         }
     }
 
@@ -436,6 +470,9 @@ public class NaverSearchService implements WebSearchProvider {
      * is unavailable or not configured.
      */
     private final com.example.lms.service.redis.RedisCooldownService cooldownService;
+    private final AtomicLong redisCooldownBackoffUntilMs = new AtomicLong(0L);
+    @Value("${naver.search.redis-cooldown.backoff-ms:30000}")
+    private long redisCooldownBackoffMs = 30_000L;
 
     /* === Configuration properties === */
     // (client-id / client-secret 개별 프로퍼티는 더 이상 사용하지 않는다)
@@ -528,6 +565,55 @@ public class NaverSearchService implements WebSearchProvider {
     private static final int MAX_CONCURRENT_API = 10; // 2 -> 10, 병목 완화
     /** 네이버 API 429 방지를 위한 전역 세마포어 */
     private final Semaphore REQUEST_SEMAPHORE = new Semaphore(MAX_CONCURRENT_API, true);
+    // Local queue ceilings, independent of the provider's credential/RPS/quota entitlement.
+    @Value("${naver.search.admission.queue-capacity:10}")
+    private int admissionQueueCapacity = 10;
+    @Value("${naver.search.admission.queue-wait-ms:200}")
+    private long admissionQueueWaitMs = 200L;
+    private final java.util.concurrent.atomic.AtomicInteger admissionWaiters = new java.util.concurrent.atomic.AtomicInteger();
+
+    /** Cancellation may abandon a consumer while its finite transport still owns this permit. */
+    private final class NaverWirePermit {
+        private final java.util.concurrent.atomic.AtomicInteger state = new java.util.concurrent.atomic.AtomicInteger();
+        boolean start() { return state.compareAndSet(0, 1); }
+        void closeUnlessRunning() { if (state.compareAndSet(0, 2)) REQUEST_SEMAPHORE.release(); }
+        void close() { if (state.getAndSet(2) != 2) REQUEST_SEMAPHORE.release(); }
+    }
+
+    private NaverWirePermit acquireNaverWirePermit(TimeBudget budget, String query, int fetch,
+            NightmareBreaker.CallPermit breakerPermit, Map<String, Object> context) throws InterruptedException {
+        int queued = admissionWaiters.incrementAndGet();
+        try {
+            if (queued > Math.max(1, admissionQueueCapacity)) {
+                throw naverLocalAdmissionFailure("queue_full", query, fetch, breakerPermit, context);
+            }
+            long waitMs = Math.max(0L, admissionQueueWaitMs);
+            if (budget != null) waitMs = budget.capWaitMillis(waitMs);
+            if (budget != null && budget.expired()) {
+                throw naverLocalAdmissionFailure("deadline_exhausted", query, fetch, breakerPermit, context);
+            }
+            // Timed tryAcquire respects the existing fair semaphore. Never run this on Netty.
+            if (!REQUEST_SEMAPHORE.tryAcquire(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                throw naverLocalAdmissionFailure("queue_expired", query, fetch, breakerPermit, context);
+            }
+            return new NaverWirePermit();
+        } finally {
+            admissionWaiters.decrementAndGet();
+        }
+    }
+
+    private NaverClassifiedFailure naverLocalAdmissionFailure(String reason, String query, int fetch,
+            NightmareBreaker.CallPermit breakerPermit, Map<String, Object> context) {
+        if (breakerPermit != null) breakerPermit.completeAbandoned("local-admission", reason);
+        withTraceContext(context, () -> {
+            TraceStore.put("web.naver.admission.reason", reason);
+            TraceStore.put("web.naver.admission.stage", "local_admission");
+            traceNaverCounts(query, fetch, 0, 0, true, reason);
+            traceNaverClassifiedOutcome("LOCAL_ADMISSION", false, true);
+            return null;
+        });
+        return new NaverClassifiedFailure("LOCAL_ADMISSION");
+    }
     /*
      * ★ NEW: 한 검색당 최대 변형 쿼리 수
      * assistantAnswer 기반 딥-서치에서 QueryTransformer가 생성하는
@@ -1227,10 +1313,72 @@ public class NaverSearchService implements WebSearchProvider {
 
     /* ---------- 4. 키 순환 유틸 ---------- */
     private @Nullable NaverCredentialBridge.Credential nextKey() {
+        if (!validSearchProvider())
+            return null;
+        if (useApiHub())
+            return hasApiHubPair()
+                    ? new NaverCredentialBridge.Credential(apiHubClientId.trim(), apiHubClientSecret.trim())
+                    : null;
         if (naverKeys.isEmpty())
             return null;
         long idx = keyCursor.getAndUpdate(i -> (i + 1) % naverKeys.size());
         return naverKeys.get((int) idx);
+    }
+
+    private boolean validSearchProvider() {
+        return Set.of("auto", "openapi", "apihub").contains(
+                searchProvider == null ? "" : searchProvider.trim().toLowerCase(Locale.ROOT));
+    }
+
+    private boolean hasApiHubPair() {
+        return !ConfigValueGuards.isMissing(apiHubClientId)
+                && !ConfigValueGuards.isMissing(apiHubClientSecret);
+    }
+
+    private boolean validSearchEndpoint() {
+        String base = useApiHub() ? apiHubBaseUrl : openApiBaseUrl;
+        if (ConfigValueGuards.isMissing(base)) return false;
+        try {
+            URI uri = URI.create(base);
+            return ("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()))
+                    && uri.getHost() != null && uri.getUserInfo() == null
+                    && uri.getRawQuery() == null && uri.getRawFragment() == null;
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
+    }
+
+    private boolean useApiHub() {
+        return "apihub".equalsIgnoreCase(searchProvider == null ? "" : searchProvider.trim())
+                || ("auto".equalsIgnoreCase(searchProvider == null ? "" : searchProvider.trim())
+                    && hasApiHubPair());
+    }
+
+    private URI buildWebkrUri(String query, int count) {
+        boolean hub = useApiHub();
+        String base = hub ? apiHubBaseUrl : openApiBaseUrl;
+        UriComponentsBuilder builder = UriComponentsBuilder.fromHttpUrl(base)
+                .path(hub ? "/search/v1/webkr" : "/v1/search/webkr.json")
+                .queryParam("query", query)
+                .queryParam("display", count)
+                .queryParam("start", 1);
+        if (hub) builder.queryParam("format", "json");
+        return builder.build().encode(StandardCharsets.UTF_8).toUri();
+    }
+
+    private void applySearchHeaders(org.springframework.http.HttpHeaders headers,
+                                    NaverCredentialBridge.Credential credential) {
+        if (useApiHub()) {
+            headers.remove("X-Naver-Client-Id");
+            headers.remove("X-Naver-Client-Secret");
+            headers.set("X-NCP-APIGW-API-KEY-ID", credential.id());
+            headers.set("X-NCP-APIGW-API-KEY", credential.secret());
+        } else {
+            headers.remove("X-NCP-APIGW-API-KEY-ID");
+            headers.remove("X-NCP-APIGW-API-KEY");
+            headers.set("X-Naver-Client-Id", credential.id());
+            headers.set("X-Naver-Client-Secret", credential.secret());
+        }
     }
 
     /* === Public API === */
@@ -1256,14 +1404,21 @@ public class NaverSearchService implements WebSearchProvider {
         if (override != null) {
             try {
                 long ms = override.toMillis();
-                if (ms > 0L) allowedMs = ms;
+                allowedMs = Math.min(allowedMs, Math.max(0L, ms));
             } catch (Throwable ignore) {
+                allowedMs = 0L;
                 NaverTraceSuppressions.traceSuppressed("syncBlockTimeout.override", ignore);
             }
         }
+        // Recheck the original root and current child; queued overrides may be stale.
+        long reserveMs = Math.max(0L, Math.min(5_000L, TraceStore.getLong("web.answerReserveMs")));
         TimeBudget budget = TimeBudgetContext.get();
         if (budget != null) allowedMs = budget.capWaitMillis(allowedMs);
-        allowedMs = Math.min(allowedMs, com.example.lms.trace.TraceContext.current().remainingMillis());
+        allowedMs = Math.min(allowedMs,
+                com.example.lms.trace.TraceContext.current().remainingMillis());
+        TimeBudget root = com.example.lms.service.chat.ChatRunExecutionContext.requestDeadline();
+        if (root != null) allowedMs = Math.max(0L,
+                Math.min(allowedMs, root.remainingMillis() - reserveMs));
         return Duration.ofMillis(allowedMs);
     }
 
@@ -1605,7 +1760,9 @@ public class NaverSearchService implements WebSearchProvider {
         final int outboundDisplay = outboundDisplayFor(resultLimit);
         GuardContext ctx = GuardContextHolder.get();
         final Map<String, Object> callerTraceContext = TraceStore.context();
-        final boolean boundedRoute = traceBool("web.boundedRoute");
+        final String logicalQuery = query;
+        var executionBudget = com.example.lms.service.rag.SelfAskSearchBudget.current();
+        final boolean boundedRoute = traceBool("web.boundedRoute") || (executionBudget != null && !executionBudget.expansionAllowed());
         // Privacy boundary: allow orchestration to block outbound web search entirely.
         // (Higher-level providers already enforce this, but keep a final fail-safe here
         // in case a call path reaches NaverSearchService directly.)
@@ -1665,6 +1822,7 @@ public class NaverSearchService implements WebSearchProvider {
         // 두 번째 소스의 normalizeQuery + 기존 선언형 정리(normalizeDeclaratives) 결합
         String cleaned = normalizeQuery(query == null ? "" : query.trim());
         String normalized = normalizeDeclaratives(cleaned);
+        if (!com.example.lms.service.rag.SelfAskSearchBudget.tryQueryAlias(logicalQuery, normalized)) return Mono.just(Collections.emptyList());
 
         // 의료/공공/위치 등 엄격한 출처가 요구되는 질의인지 판별
         boolean isMedicalOfficialInfoQuery = isMedicalOfficialInfoQuery(normalized);
@@ -2144,16 +2302,30 @@ public class NaverSearchService implements WebSearchProvider {
                                                        long timeoutMs,
                                                        Map<String, Object> callerTraceContext) {
         final String cacheKey = cacheKeyFor(query, policy, outboundDisplay);
-        return Mono.defer(() -> {
-                    java.util.concurrent.CompletableFuture<List<String>> resultFuture =
-                            withTraceContext(callerTraceContext, () -> cache.get(cacheKey));
+        return Mono.defer(() -> withTraceContext(callerTraceContext, () -> {
+                    // The cache loader sends this canonical form of the same logical query.
+                    com.example.lms.service.rag.SelfAskSearchBudget.tryQueryAlias(query, queryFromCacheKey(cacheKey));
+                    long cacheLookupStarted = System.currentTimeMillis();
+                    var prior = cache.asMap().get(cacheKey);
+                    boolean complete = prior != null && prior.isDone();
+                    var resultFuture = cache.get(cacheKey);
                     resultFuture.whenComplete((snippets, error) -> {
                         if (error == null && (snippets == null || snippets.isEmpty())) {
                             cache.asMap().remove(cacheKey, resultFuture);
                         }
                     });
-                    return awaitCacheFuture(resultFuture);
-                })
+                    if (prior != resultFuture) return awaitCacheFuture(resultFuture);
+                    return awaitCacheFuture(resultFuture).doOnNext(snippets -> {
+                        if (!snippets.isEmpty()) {
+                            try {
+                                recordNaverCacheReuse(query, callerTraceContext, snippets.size(),
+                                        cacheLookupStarted, complete);
+                            } catch (RuntimeException unavailableTrace) {
+                                NaverTraceSuppressions.traceSuppressed("cache.reuse", unavailableTrace);
+                            }
+                        }
+                    });
+                }))
                 .subscribeOn(ioScheduler())
                 .timeout(Duration.ofMillis(timeoutMs))
                 .map(NaverAttemptOutcome::fromSnippets)
@@ -2175,6 +2347,28 @@ public class NaverSearchService implements WebSearchProvider {
                     }
                     return Mono.just(NaverAttemptOutcome.failure(failureClass));
                 });
+    }
+
+    private static void recordNaverCacheReuse(String query, Map<String, Object> context, int count,
+                                             long startedAt, boolean complete) {
+        var ids = TraceStore.searchCorrelation(TraceStore.searchContext(context, "providerAttemptId"));
+        if (!ids.containsKey("searchExecutionId") || !ids.containsKey("retrievalExecutionId")) return;
+        long finishedAt = Math.max(startedAt, System.currentTimeMillis());
+        var row = new java.util.LinkedHashMap<String, Object>(ids);
+        row.put("provider", "naver");
+        row.put("queryHash", SafeRedactor.hashValue(query));
+        row.put("resultCount", count);
+        row.put("cacheHit", true);
+        row.put("outcome", complete ? "CACHE_HIT" : "CACHE_SHARED_IN_FLIGHT");
+        row.put("clientAttemptObserved", false);
+        row.put("providerReceiptObserved", false);
+        row.put("startedAtEpochMs", startedAt);
+        row.put("finishedAtEpochMs", finishedAt);
+        row.put("latencyMs", finishedAt - startedAt);
+        withTraceContext(context, () -> {
+            TraceStore.append("web.naver.filter.runs", Map.copyOf(row));
+            return null;
+        });
     }
 
     private AdaptiveSearchQueryVariants.Plan planNaverVariants(String originalQuery,
@@ -2405,31 +2599,15 @@ public class NaverSearchService implements WebSearchProvider {
         // derived from the query to avoid locking unrelated requests. A TTL
         // of one second prevents thundering herd retries while allowing
         // subsequent calls to proceed quickly after the lock expires.
-        if (cooldownService != null) {
-            try {
-                String lockKey = "naver:api:" + org.apache.commons.codec.digest.DigestUtils.md5Hex(apiQuery);
-                boolean acquired = cooldownService.setNxEx(lockKey, "1", 1);
-                if (!acquired) {
-                    log.debug("[AWX2AF2][search][naver] cooldown active queryHash={} queryLength={} -> skipping API call",
-                            SafeRedactor.hashValue(apiQuery),
-                            apiQuery == null ? 0 : apiQuery.length());
-                    traceNaverClassifiedOutcome("BREAKER_OR_COOLDOWN", false, true);
-                    return Mono.error(new NaverClassifiedFailure("BREAKER_OR_COOLDOWN"));
-                }
-            } catch (Exception ignore) {
-                NaverTraceSuppressions.traceSuppressed("cooldown.lock", ignore);
-            }
+        if (cooldownService != null && !acquireRedisCooldownLock(apiQuery)) {
+            log.debug("[AWX2AF2][search][naver] cooldown active queryHash={} queryLength={} -> skipping API call",
+                    SafeRedactor.hashValue(apiQuery),
+                    apiQuery == null ? 0 : apiQuery.length());
+            traceNaverClassifiedOutcome("BREAKER_OR_COOLDOWN", false, true);
+            return Mono.error(new NaverClassifiedFailure("BREAKER_OR_COOLDOWN"));
         }
 
-        // NOTE: Use absolute URL to remain resilient even if WebClient baseUrl
-        // is misconfigured.
-        URI uri = UriComponentsBuilder.fromHttpUrl("https://openapi.naver.com/v1/search/webkr.json")
-                .queryParam("query", apiQuery)
-                .queryParam("display", fetch)
-                .queryParam("start", 1)
-                .build()
-                .encode(StandardCharsets.UTF_8)
-                .toUri();
+        URI uri = buildWebkrUri(apiQuery, fetch);
         NaverCredentialBridge.Credential first = nextKey();
         if (first == null) {
             traceNaverCounts(query, fetch, 0, 0, true, naverDisabledReason());
@@ -2476,6 +2654,8 @@ public class NaverSearchService implements WebSearchProvider {
 
         Mono<ResponseEntity<String>> wire = web.get()
                 .uri(uri)
+                .attribute(com.example.lms.debug.ApiFailureWebClientConfiguration.SEARCH_TERMINAL_OWNER,
+                        apiFailureRecorder != null)
                 .headers(h -> {
                     if (capturedRid != null && !capturedRid.isBlank()) {
                         h.set("x-request-id", capturedRid);
@@ -2484,33 +2664,56 @@ public class NaverSearchService implements WebSearchProvider {
                         h.set("x-session-id", capturedSid);
                     }
                 })
-                .header("X-Naver-Client-Id", first.id())
-                .header("X-Naver-Client-Secret", first.secret())
+                .headers(h -> applySearchHeaders(h, first))
                 .header("User-Agent", randomAgent)
                 .retrieve()
                 .toEntity(String.class);
-        long subscriptionDelayMs = Math.max(0L, Math.min(200L, ratePolicy.currentDelayMs()));
-        if (requestBudget != null) subscriptionDelayMs = requestBudget.capWaitMillis(subscriptionDelayMs);
+        long subscriptionDelayMs = Math.max(0L, ratePolicy.currentDelayMs());
+        // A provider-directed wait is a minimum, not a delay to shorten to fit a request.
+        // If it cannot fit, leave the HTTP attempt available for the existing fallback.
+        if (subscriptionDelayMs >= Math.max(1L, apiTimeoutMs)
+                || (requestBudget != null
+                    && subscriptionDelayMs > requestBudget.capWaitMillis(subscriptionDelayMs))) {
+            return Mono.error(naverLocalAdmissionFailure("rate_wait_exceeds_budget", query, fetch,
+                    permit, capturedTraceContext));
+        }
         java.util.concurrent.atomic.AtomicReference<NaverObservation> latestObservation = new java.util.concurrent.atomic.AtomicReference<>();
-        Mono<ObservedNaverResponse> primary = Mono.defer(() -> {
+        Mono<ObservedNaverResponse> primary = Mono.using(
+                () -> acquireNaverWirePermit(requestBudget, query, fetch, permit, capturedTraceContext),
+                wirePermit -> Mono.defer(() -> {
+                    if (!wirePermit.start()) {
+                        return Mono.error(new java.util.concurrent.CancellationException("naver admission cancelled"));
+                    }
                     // Re-evaluated on initial subscription and every retry. Never cancel a wire
                     // operation already shared by cache waiters merely because one waiter left.
                     if (requestBudget != null && requestBudget.expired()) {
                         return expiredNaverSubscription(query, fetch, permit, capturedTraceContext);
                     }
+                    if (!com.example.lms.service.rag.SelfAskSearchBudget.tryReserveHttp(capturedTraceContext, query)) {
+                        return expiredNaverSubscription(query, fetch, permit, capturedTraceContext);
+                    }
                     var attemptContext = TraceStore.searchContext(capturedTraceContext, "providerAttemptId");
-                    var observation = new NaverObservation(query, attemptContext, true);
+                    var observation = new NaverObservation(query, attemptContext, true, apiFailureRecorder);
                     latestObservation.set(observation);
-                    return wire.map(entity -> new ObservedNaverResponse(entity, observation))
+                    // Once started this transport may serve several detached cache waiters.
+                    // Their deadlines remain on awaitCacheFuture; one loader cannot expire B's socket.
+                    return wire.timeout(Duration.ofMillis(Math.max(1L, apiTimeoutMs)))
+                            .map(entity -> new ObservedNaverResponse(entity, observation))
                             .doOnCancel(() -> observation.put("clientCancellationDelivered", true))
                             .doOnError(error -> {
                                 int status = naverHttpStatus(error);
-                                if (status > 0) observation.put("httpStatus", status);
+                                if (status > 0) {
+                                    observation.put("httpStatus", status);
+                                    observation.put("providerReceiptObserved", true);
+                                }
                                 observation.put("failureClass", classifyNaverFailureClass(status,
                                         isNaverRateLimited(error), isNaverTimeoutFailure(error), naverFailureReason(error)));
+                                observation.errorBody = naverErrorBody(error);
                                 observation.finish();
                             });
-                })
+                }).doFinally(signal -> wirePermit.close()).cache(),
+                NaverWirePermit::closeUnlessRunning)
+                .subscribeOn(ioScheduler())
                 // 구독 지연(레이트리밋/Retry-After 반영)
                 .delaySubscription(Duration.ofMillis(subscriptionDelayMs))
                 // ECO-FIX v3.0: 일관된 타임아웃만 적용하고 재시도는 상위 WebSearchRetriever에서 수행.
@@ -2552,6 +2755,7 @@ public class NaverSearchService implements WebSearchProvider {
                     ResponseEntity<String> entity = observed.entity();
                     NaverObservation observation = observed.observation();
                     observation.put("httpStatus", entity.getStatusCode().value());
+                    observation.put("providerReceiptObserved", true);
                     try {
                         ratePolicy.updateFromHeaders(entity.getHeaders());
                     } catch (Exception suppressed) { NaverTraceSuppressions.traceSuppressed("ratePolicy.headers.success", suppressed); }
@@ -3065,7 +3269,7 @@ public class NaverSearchService implements WebSearchProvider {
 
     // ─── 신규: 정책 파라미터 버전 ───
     private List<String> parseNaverResponse(String query, String json, SearchPolicy policy) {
-        return parseNaverResponse(query, json, policy, new NaverObservation(query, TraceStore.context(), false));
+        return parseNaverResponse(query, json, policy, new NaverObservation(query, TraceStore.context(), false, apiFailureRecorder));
     }
 
     private List<String> parseNaverResponse(String query, String json, SearchPolicy policy,
@@ -3228,18 +3432,11 @@ public class NaverSearchService implements WebSearchProvider {
                 ? Math.max(1, trace.steps.get(0).afterFilter) // trace 모드면 직전 topK
                 : webTopK;
 
-        // NOTE: Use absolute URL to remain resilient even if WebClient baseUrl
-        // is misconfigured.
-        URI uri = UriComponentsBuilder.fromHttpUrl("https://openapi.naver.com/v1/search/webkr.json")
-                .queryParam("query", apiQuery)
-                .queryParam("display", clampNaverDisplay(Math.max(topK, display)))
-                .queryParam("start", 1)
-                .build()
-                .encode(StandardCharsets.UTF_8)
-                .toUri();
+        URI uri = buildWebkrUri(apiQuery, clampNaverDisplay(Math.max(topK, display)));
 
         boolean acquired = false;
         NightmareBreaker.CallPermit permit = null;
+        NaverObservation observation = null;
         try {
             REQUEST_SEMAPHORE.acquire(); // 동시에 2개까지만 호출
             acquired = true;
@@ -3247,7 +3444,7 @@ public class NaverSearchService implements WebSearchProvider {
             NaverCredentialBridge.Credential key = nextKey();
             if (key == null) {
                 throw new IllegalStateException(
-                        "NAVER API keys are not configured. Set env vars NAVER_CLIENT_ID / NAVER_CLIENT_SECRET (or NAVER_KEYS).");
+                        "NAVER API keys are not configured. Set NAVER_APIHUB_CLIENT_ID / NAVER_APIHUB_CLIENT_SECRET for apihub, or NAVER_CLIENT_ID / NAVER_CLIENT_SECRET (or NAVER_KEYS) for openapi.");
             }
             if (nightmareBreaker != null) {
                 try {
@@ -3260,20 +3457,30 @@ public class NaverSearchService implements WebSearchProvider {
                     return Collections.emptyList();
                 }
             }
-            String id = key.id();
-            String secret = key.secret();
-
             try {
+                observation = new NaverObservation(query,
+                        TraceStore.searchContext(TraceStore.context(), "providerAttemptId"), true, apiFailureRecorder);
                 String randomAgent = USER_AGENTS[new java.util.Random().nextInt(USER_AGENTS.length)];
-                json = web.get()
+                ResponseEntity<String> entity = web.get()
                         .uri(uri)
-                        .header("X-Naver-Client-Id", id)
-                        .header("X-Naver-Client-Secret", secret)
+                        .attribute(com.example.lms.debug.ApiFailureWebClientConfiguration.SEARCH_TERMINAL_OWNER,
+                                apiFailureRecorder != null)
+                        .headers(h -> applySearchHeaders(h, key))
                         .header("User-Agent", randomAgent)
                         .retrieve()
-                        .bodyToMono(String.class)
+                        .toEntity(String.class)
                         .block(Duration.ofMillis(Math.max(1000L, apiTimeoutMs)));
+                if (entity != null) {
+                    observation.put("httpStatus", entity.getStatusCode().value());
+                    observation.put("providerReceiptObserved", true);
+                    json = entity.getBody();
+                }
             } catch (WebClientResponseException e) {
+                observation.put("httpStatus", e.getStatusCode().value());
+                observation.put("providerReceiptObserved", true);
+                observation.put("failureClass", classifyNaverFailureClass(e.getStatusCode().value(),
+                        isNaverRateLimited(e), isNaverTimeoutFailure(e), naverFailureReason(e)));
+                observation.errorBody = e.getResponseBodyAsString();
                 NaverTraceSuppressions.traceSuppressed("api.webClientResponse", e);
                 if (e.getStatusCode().value() == 429) {
                     try {
@@ -3300,6 +3507,7 @@ public class NaverSearchService implements WebSearchProvider {
             }
 
             if (json == null || isBlank(json)) {
+                observation.put("failureClass", "EMPTY_BODY");
                 if (permit != null) {
                     permit.completeBlank("body");
                     permit = null;
@@ -3309,7 +3517,7 @@ public class NaverSearchService implements WebSearchProvider {
 
             // 공통 파서(parseNaverResponse)를 사용해 도메인 필터 및 Fail-Soft를
             // 비동기 경로와 동일하게 적용한다.
-            List<String> lines = parseNaverResponse(query, json);
+            List<String> lines = parseNaverResponse(query, json, defaultPolicy(), observation);
 
             long tookMs = Duration.between(start, Instant.now()).toMillis();
             if (permit != null) {
@@ -3346,6 +3554,16 @@ public class NaverSearchService implements WebSearchProvider {
                     query == null ? 0 : query.length());
             return java.util.Collections.emptyList();
         } catch (Exception ex) {
+            if (observation != null && !observation.published.get()) {
+                int status = naverHttpStatus(ex);
+                if (status > 0) {
+                    observation.put("httpStatus", status);
+                    observation.put("providerReceiptObserved", true);
+                }
+                observation.put("failureClass", classifyNaverFailureClass(status,
+                        isNaverRateLimited(ex), isNaverTimeoutFailure(ex), naverFailureReason(ex)));
+                observation.errorBody = naverErrorBody(ex);
+            }
             NaverTraceSuppressions.traceSuppressed("api.failure", ex);
             if (permit != null) {
                 if (ex instanceof NaverClassifiedFailure classified
@@ -3371,6 +3589,7 @@ public class NaverSearchService implements WebSearchProvider {
                     query == null ? 0 : query.length());
             return java.util.Collections.emptyList();
         } finally {
+            if (observation != null) observation.finish();
             if (permit != null) {
                 permit.completeAbandoned("wire-sync", "non-terminal");
             }
@@ -3695,6 +3914,9 @@ public class NaverSearchService implements WebSearchProvider {
         String safeReason = failureReason == null
                 ? ""
                 : failureReason.toLowerCase(java.util.Locale.ROOT);
+        if ("cancelled".equals(safeReason)) {
+            return "CANCELLED_NEUTRAL";
+        }
         if (safeReason.contains("breaker") || safeReason.contains("cooldown")) {
             return "BREAKER_OR_COOLDOWN";
         }
@@ -3762,16 +3984,23 @@ public class NaverSearchService implements WebSearchProvider {
     }
 
     private boolean hasCreds() {
-        boolean ok = naverKeys != null && !naverKeys.isEmpty()
+        try {
+            TraceStore.put("web.naver.provider", useApiHub() ? "apihub" : "openapi");
+        } catch (RuntimeException unavailableTraceSink) {
+            // Provider admission must not depend on a mutable diagnostic context.
+        System.getLogger(NaverSearchService.class.getName()).log(System.Logger.Level.DEBUG,"naver provider trace write failed; provider admission unchanged",unavailableTraceSink);}
+        boolean ok = validSearchProvider() && validSearchEndpoint() && (useApiHub() ? hasApiHubPair()
+                : naverKeys != null && !naverKeys.isEmpty()
                 && naverKeys.stream().anyMatch(k -> !ConfigValueGuards.isMissing(k.id())
-                && !ConfigValueGuards.isMissing(k.secret()));
+                && !ConfigValueGuards.isMissing(k.secret())));
         if (!ok) {
             String reason = naverDisabledReason();
             TraceStore.put("web.naver.providerDisabled", true);
             TraceStore.put("web.naver.disabledReason", SafeRedactor.traceLabelOrFallback(reason, "unknown"));
             traceNaverCounts(null, 0, 0, 0, true, reason);
             log.warn("[AWX2AF2][search][naver] provider disabled enabled=false sourceName={} keysPresent={} clientPairPresent={} parsedCount={} disabledReason={}",
-                    naverKeysPresent ? "naver.keys/NAVER_KEYS" : "naver.client-id/NAVER_CLIENT_ID",
+                    useApiHub() ? "naver.apihub.client-id/NAVER_APIHUB_CLIENT_ID"
+                            : naverKeysPresent ? "naver.keys/NAVER_KEYS" : "naver.client-id/NAVER_CLIENT_ID",
                     naverKeysPresent,
                     naverClientPairPresent,
                     parsedNaverKeyCount,
@@ -3781,6 +4010,9 @@ public class NaverSearchService implements WebSearchProvider {
     }
 
     private String naverDisabledReason() {
+        if (!validSearchProvider()) return "invalid_naver_search_provider";
+        if (!validSearchEndpoint()) return "invalid_naver_search_endpoint";
+        if (useApiHub()) return "missing_naver_apihub_credentials";
         return naverKeysPresent ? "invalid_naver_keys" : "missing_naver_client_credentials";
     }
 
@@ -4958,6 +5190,36 @@ public class NaverSearchService implements WebSearchProvider {
         } catch (Throwable ignore) {
             NaverTraceSuppressions.traceSuppressed("traceFlag.parse", ignore);
             return false;
+        }
+    }
+
+    boolean acquireRedisCooldownLock(String apiQuery) {
+        if (cooldownService == null) {
+            return true;
+        }
+        long nowMs = System.currentTimeMillis();
+        long skipUntil = redisCooldownBackoffUntilMs.get();
+        if (skipUntil > nowMs) {
+            TraceStore.put("naver.redis.cooldown.backoffActive", true);
+            return true;
+        }
+        String queryText = apiQuery == null ? "" : apiQuery;
+        String lockKey = "naver:api:" + org.apache.commons.codec.digest.DigestUtils.md5Hex(queryText);
+        try {
+            boolean acquired = cooldownService.setNxEx(lockKey, "1", 1);
+            if (skipUntil != 0L) {
+                redisCooldownBackoffUntilMs.compareAndSet(skipUntil, 0L);
+            }
+            TraceStore.put("naver.redis.cooldown.backoffActive", false);
+            return acquired;
+        } catch (Exception ignore) {
+            long backoffMs = Math.max(1_000L, redisCooldownBackoffMs);
+            boolean trippedNow = redisCooldownBackoffUntilMs.compareAndSet(skipUntil, nowMs + backoffMs);
+            TraceStore.put("naver.redis.cooldown.backoffActive", true);
+            if (trippedNow) {
+                NaverTraceSuppressions.traceSuppressed("cooldown.lock", ignore);
+            }
+            return true;
         }
     }
 

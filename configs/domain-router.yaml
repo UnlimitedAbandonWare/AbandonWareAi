@@ -1,0 +1,84 @@
+# DomainRouter shadow-mode prototypes — SSOT for the embedding-centroid
+# domain judgment. Loaded manually by DomainCentroidStore via SnakeYAML
+# (root configs/ is NOT a Spring resource root; application.properties stays
+# untouched). sha256(this file) + embedding fingerprint keys
+# var/domain-router/centroids.json — change prototypes -> centroids recompute.
+#
+# mode resolution: Spring property `domain.router.mode` (off|shadow|boost)
+# > this file's `mode` > built-in default `shadow`.
+# boost = soft boost only, never hard routing; display/focus surface never boosts.
+enabled: true
+mode: shadow
+timeoutMs: 300          # embed wait bound; exceeded -> general + timeout reason
+thresholds:
+  single: 0.80          # top>=single AND margin>=margin -> decision=single
+  margin: 0.15
+  blend: 0.50           # blend<=top<single -> blend ; top<blend -> general
+
+# 실제로 쓰이는 도메인만 — 기존 QueryDomain(STUDY/GENERAL/GAME/SUBCULTURE/SENSITIVE)
+# + 검색 탐지 문자열(TECH_DEVICE)과 정렬. 각 8~20개 프로토타입 문장.
+domains:
+  game:
+    - "원신 리월 지역 일일 비경 위치 알려줘"
+    - "리그오브레전드 챔피언 카운터 픽 추천해줘"
+    - "블루 아카이브 이벤트 총력전 공략 알려줘"
+    - "스타레일 유물 세트 효율 비교해줘"
+    - "젠레스 존 제로 디스크 파밍 어디서 해?"
+    - "발로란트 레이나 스킬 사용법 알려줘"
+    - "니케 시뮬레이션 룸 버프 뭐가 좋아?"
+    - "몬스터헌터 와일즈 무기 추천해줘"
+    - "로스트아크 레이드 공략 순서 정리해줘"
+    - "배틀그라운드 무기 반동 패턴이 뭐야?"
+  subculture:
+    - "체인소맨 최신화 어디서 봐?"
+    - "버추얼 유튜버 홀로라이브 멤버 소개해줘"
+    - "주술회전 고조 사토루 기술 설명해줘"
+    - "웹툰 화산귀환 결말이 어떻게 돼?"
+    - "라노벨 던전에서 만남을 추구하면 안 되는 걸까 신간 출시일"
+    - "귀멸의 칼날 무한성편 개봉일 알려줘"
+    - "프로젝트 세카이 이벤트 스토리 정리해줘"
+    - "원피스 최신 에피소드 줄거리 요약"
+    - "아이돌 마스터 신데렐라 걸즈 등장인물 알려줘"
+    - "보컬로이드 하츠네 미쿠 신곡 추천"
+  study:
+    - "자바 스트림 병렬 처리 성능 차이 설명해줘"
+    - "토익 900점 공부 계획 세워줘"
+    - "미적분 극한의 정의를 예시로 설명해줘"
+    - "스프링 부트 빈 생명주기가 뭐야?"
+    - "정보처리기사 실기 합격 공부법"
+    - "SQL 조인 종류와 차이점 정리해줘"
+    - "코딩 테스트 다익스트라 구현 방법"
+    - "자료구조 해시 테이블 충돌 해결 방법"
+    - "대학 수학 선형대수 고유값 계산법"
+    - "이 프로젝트의 임베딩 provider 선택 방식 설명해줘"
+  tech:
+    - "RTX 4070과 RX 7800 성능 비교해줘"
+    - "갤럭시 폴드7 배터리 용량이 얼마야?"
+    - "윈도우 11 원격 데스크톱 설정 방법"
+    - "맥북 M4 램 업그레이드 가능해?"
+    - "SSD NVMe와 SATA 속도 차이"
+    - "안드로이드 개발자 옵션 켜는 법"
+    - "공유기 와이파이 채널 설정 추천"
+    - "아이폰 사진 용량 줄이는 방법"
+    - "리눅스에서 포트 사용 프로세스 확인"
+    - "키보드 스위치 종류별 특징 비교"
+  sensitive:
+    - "혐오 표현이 법적으로 처벌되는 기준"
+    - "불법 도박 사이트 신고 방법"
+    - "자해 충동이 들 때 도움받을 수 있는 곳"
+    - "마약류 범죄 처벌 기준이 어떻게 돼?"
+    - "음주운전 단속 기준 혈중알코올농도"
+    - "불법 다운로드 처벌 수위"
+    - "폭력 사건 목격 시 신고 절차"
+    - "성인 콘텐츠 연령 인증 기준"
+  general:
+    - "오늘 점심 뭐 먹을지 추천해줘"
+    - "고양이가 꾹꾹이 하는 이유가 뭐야?"
+    - "비 오는 날 드라이브 코스 추천"
+    - "잠이 안 올 때 좋은 방법 있어?"
+    - "김치찌개 끓이는 법 알려줘"
+    - "요즘 재밌는 예능 추천해줘"
+    - "주말에 갈만한 카페 있을까?"
+    - "안녕 오랜만이야 잘 지냈어?"
+    - "인간관계 스트레스 해소법"
+    - "시간 관리 잘하는 팁 알려줘"

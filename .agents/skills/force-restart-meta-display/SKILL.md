@@ -1,6 +1,6 @@
 ---
 name: force-restart-meta-display
-description: "Use ONLY when the user explicitly asks to ForceRestart"
+description: "Use ONLY when the user explicitly asks to ForceRestart · 강제 재시작"
 triggers:
   - user
   - model

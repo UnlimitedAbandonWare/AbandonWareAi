@@ -1,8 +1,7 @@
 ---
 name: demo1-safe-cleanup
-description: >-
-  Use when demo-1 vibe-coding hits disk pressure or stale Gradle/log/pycache
-  residue is suspected; allowlisted WhatIf-first cleanup only
+description: "Use when vibe-coding hits disk pressure or stale Gradle/log residue · 정리해줘"
+# Use when vibe-coding hits disk pressure or stale Gradle/log residue.
 ---
 
 # demo1-safe-cleanup
@@ -13,7 +12,7 @@ description: >-
 사고가 최악이다. allowlist + WhatIf 기본 스크립트로 좁게만 정리한다.
 
 ## Do
-1. Project root: `C:\AbandonWare\demo-1\demo-1\src`
+1. Project root: `<repo>`
 2. 먼저 보고만:
 ```powershell
 Safe-Cleanup.bat                    # = scripts\demo1_safe_cleanup.ps1 (WhatIf 기본)
@@ -42,5 +41,6 @@ Safe-Cleanup.bat -Apply
 
 ## Related
 - 엔진: `scripts/demo1_safe_cleanup.ps1` · 래퍼: `Safe-Cleanup.bat`
+- 지시서·targets 비대(운영 표면): `Ops-Surface-Thin.bat` / `$demo1-ops-surface-thin` (별도 — 삭제 아닌 archive Move)
 - 라이브 DB 컨텍스트: `$demo1-meta-display-db-export`
 - 작업 등록/복구: `$demo1-work-ledger`

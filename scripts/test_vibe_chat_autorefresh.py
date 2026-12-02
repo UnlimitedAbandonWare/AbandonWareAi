@@ -1,0 +1,1160 @@
+import contextlib
+from datetime import datetime, timedelta, timezone
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
+
+import vibe_chat_autorefresh as auto
+
+
+class AutoRefreshTest(unittest.TestCase):
+    SOURCE = 'main/resources/static/js/chat.js'
+    THREAD = 'a' * 64
+
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.state = self.root / 'state.json'
+        self.source = self.root / self.SOURCE
+        self.source.parent.mkdir(parents=True)
+        self.source.write_text('before', encoding='utf-8')
+        self.epoch = int(time.time()) - 100
+        auto.initialize(self.root, self.state, 'main', self.epoch)
+        self.before = auto.refresh.read(self.state)['baseline'][self.SOURCE]
+        self.jar = self.root / 'verified.jar'
+        with ZipFile(self.jar, 'w') as archive:
+            archive.writestr('BOOT-INF/classes/static/js/chat.js', 'verified')
+        self.verified = self.root / 'verified.json'
+        auto.refresh.save(self.verified, {'jar': str(self.jar)})
+        self.writer = self.enterContext(patch.object(auto, 'lease_blocks', return_value=False))
+        self.turns = self.enterContext(patch.object(auto, 'completed_turns', return_value={}))
+        self.leases = self.enterContext(patch.object(auto, 'lease_images', return_value=[]))
+        self.build = self.enterContext(patch.object(auto, 'deploy', side_effect=self.fake_build))
+
+    def fake_build(self, root, target, signature, tickets, attempt_id=None):
+        return {'verdict': 'PASS', 'target': target, 'build': {'tests': 190},
+                'rollout': {'pid': 123}, 'browser': {'verdict': 'PASS'}}
+
+    def change(self, content='after'):
+        self.source.write_text(content, encoding='utf-8')
+        os.utime(self.source, (self.epoch + 15, self.epoch + 15))
+
+    def completion(self):
+        self.turns.return_value = {self.THREAD: [(self.epoch + 10, self.epoch + 20)]}
+        after = auto.digests(auto.source_snapshot(self.root)).get(self.SOURCE)
+        self.leases.return_value = [(self.THREAD, self.epoch + 12, self.epoch + 18,
+                                    {self.SOURCE: self.before}, {self.SOURCE: after})]
+
+    def tick(self):
+        return auto.tick(self.root, self.state, now=self.epoch + 50)
+
+    def test_first_install_and_read_only_turn_never_build(self):
+        self.completion()
+        self.assertEqual(self.tick()['status'], 'NO_CHANGE')
+        self.build.assert_not_called()
+
+    def test_completed_source_edit_automatically_builds_main_once(self):
+        self.change()
+        self.assertEqual(self.tick()['status'], 'WAITING_FOR_CODEX_COMPLETION')
+        self.completion()
+        self.assertEqual(self.tick()['status'], 'PASS')
+        self.assertEqual(self.build.call_args.args[1], 'main')
+        self.assertEqual(self.tick()['status'], 'NO_CHANGE')
+        self.build.assert_called_once()
+
+    def test_blocked_port_resumes_the_same_source_once_it_is_free(self):
+        self.change()
+        self.completion()
+        self.build.side_effect = (
+            {'verdict': 'FAIL', 'classification': 'foreign-pid'},
+            self.fake_build(self.root, 'main', '', []),
+        )
+        self.assertEqual(self.tick()['reason'], 'foreign-pid')
+        with patch.object(auto, 'main_port_available', side_effect=(False, True)):
+            self.assertEqual(self.tick()['status'], 'WAITING_FOR_RUNTIME_OWNER')
+            self.assertEqual(self.tick()['status'], 'PASS')
+        self.assertEqual(self.tick()['status'], 'NO_CHANGE')
+        self.assertEqual(self.build.call_count, 2)
+
+    def test_verified_coordinator_cycle_synchronizes_baseline_without_rebuild(self):
+        self.change()
+        current = auto.digests(auto.source_snapshot(self.root))
+        sig = auto.hashlib.sha256(json.dumps(current, sort_keys=True).encode()).hexdigest()
+        rec_dir = self.root / 'var/chat-vibe-refresh/cycles/cycle-coord-1'
+        rec_dir.mkdir(parents=True)
+        jar_sha = 'a' * 64
+        auto.refresh.save(self.root / 'run/g2-runtime/current.json',
+                          {'id': 'boot-' + jar_sha[:20], 'pid': 42})
+        auto.refresh.save(rec_dir / 'receipt.json', {
+            'verdict': 'PASS', 'mode': 'full', 'target': 'main',
+            'cycleId': 'cycle-coord-1',
+            'build': {'packagedDigestsSha256': sig},
+            'browser': {'verdict': 'PASS', 'buildId': 'fixture-build', 'jarSha256': jar_sha},
+            'rollout': {'pid': 42},
+        })
+        res = self.tick()
+        self.assertEqual(res['status'], 'SYNCHRONIZED_FROM_CYCLE')
+        self.assertEqual(res['cycleId'], 'cycle-coord-1')
+        self.assertEqual(self.tick()['status'], 'NO_CHANGE')
+        self.build.assert_not_called()
+
+    def test_other_thread_completion_cannot_publish_canceled_edit(self):
+        self.change()
+        self.completion()
+        self.turns.return_value = {'b' * 64: self.turns.return_value[self.THREAD]}
+        self.assertEqual(self.tick()['status'], 'WAITING_FOR_CODEX_COMPLETION')
+        self.build.assert_not_called()
+
+    def test_read_only_completion_cannot_publish_unleased_edit(self):
+        self.change()
+        self.completion()
+        self.leases.return_value = []
+        self.assertEqual(self.tick()['status'], 'WAITING_FOR_CODEX_COMPLETION')
+        self.build.assert_not_called()
+
+    def test_wake_waits_for_exact_turn_and_requires_a_changed_source_lease(self):
+        session = '11111111-2222-3333-4444-555555555555'
+        turn = '11111111-2222-3333-4444-666666666666'
+        other = '11111111-2222-3333-4444-777777777777'
+        sessions = self.root / 'sessions'
+        directory = sessions / '2026/11/25'
+        directory.mkdir(parents=True)
+        rollout = directory / f'rollout-fixture-{session}.jsonl'
+        start, end = self.epoch + 10, self.epoch + 20
+
+        def events(turn_id, terminal):
+            meta = {'turn_id': turn_id, 'root_turn_id': turn_id}
+            rows = [TurnEvidenceTest.event('task_started', meta, start),
+                    {'type': 'turn_context', 'payload': {**meta, 'cwd': str(self.root)}}]
+            if terminal:
+                rows.append(TurnEvidenceTest.event(terminal, meta, end))
+            return ''.join(json.dumps(row) + '\n' for row in rows)
+
+        def append_completion(_):
+            schedule.assert_not_called()
+            rollout.write_text(events(other, 'task_complete') + events(turn, 'task_complete'), encoding='utf-8')
+
+        rollout.write_text(events(other, 'task_complete') + events(turn, 'turn_aborted'), encoding='utf-8')
+        with patch.object(auto, 'SESSIONS', sessions), patch.object(auto.subprocess, 'run') as schedule:
+            self.assertEqual(auto.wake_after_turn(self.root, self.state, session, turn, 0)['status'],
+                             'TURN_NOT_COMPLETED')
+            schedule.assert_not_called()
+            rollout.write_text(events(turn, 'task_complete'), encoding='utf-8')
+            self.assertEqual(auto.wake_after_turn(self.root, self.state, session, turn, 0)['status'],
+                             'NO_QUALIFYING_EDIT')
+            schedule.assert_not_called()
+            rollout.write_text(events(other, 'task_complete') + events(turn, None), encoding='utf-8')
+            self.leases.return_value = [(auto.hashlib.sha256(session.encode()).hexdigest(), start + 1, end - 1,
+                                        {self.SOURCE: self.before}, {self.SOURCE: 'after'})]
+            schedule.return_value.returncode = 0
+            with patch.object(auto.time, 'sleep', side_effect=append_completion):
+                self.assertEqual(auto.wake_after_turn(self.root, self.state, session, turn, 1)['status'],
+                                 'SCHEDULED')
+            schedule.assert_called_once()
+            self.assertEqual(schedule.call_args.args[0][-2:], ['/TN', r'\AWX-Chat-Source-Refresh'])
+            self.build.assert_not_called()
+
+    def test_live_bytes_must_match_released_postimage(self):
+        self.change()
+        self.completion()
+        self.change('surprise')
+        self.assertEqual(self.tick()['status'], 'WAITING_FOR_CODEX_COMPLETION')
+        self.build.assert_not_called()
+
+    def test_rejected_archive_keeps_previous_baseline(self):
+        self.change()
+        self.completion()
+        self.build.side_effect = None
+        self.build.return_value = {'verdict': 'FAIL', 'classification': 'protected-archive-entry-present'}
+        result = self.tick()
+        self.assertEqual((result['status'], result['reason']), ('FAIL', 'protected-archive-entry-present'))
+        self.assertEqual(auto.refresh.read(self.state)['baseline'][self.SOURCE], self.before)
+
+    def test_source_deletion_is_detected(self):
+        self.source.unlink()
+        os.utime(self.source.parent, (self.epoch + 15, self.epoch + 15))
+        self.completion()
+        self.assertEqual(self.tick()['status'], 'PASS')
+        self.build.assert_called_once()
+
+    def test_active_writer_defers_build(self):
+        self.change()
+        self.completion()
+        self.writer.return_value = True
+        self.assertEqual(self.tick()['status'], 'WAITING_FOR_SOURCE_LEASE')
+        self.build.assert_not_called()
+
+    def test_new_edit_during_build_stops_before_runtime(self):
+        self.change()
+        self.completion()
+
+        def build(*args):
+            self.change('during build')
+            return {'verdict': 'FAIL', 'classification': 'source-changed-during-build'}
+
+        self.build.side_effect = build
+        self.assertEqual(self.tick()['status'], 'DEPLOYMENT_DEFERRED')
+
+    def test_failed_snapshot_is_attempted_once(self):
+        self.change()
+        self.completion()
+        self.build.side_effect = None
+        self.build.return_value = {'verdict': 'FAIL', 'classification': 'build-failed'}
+        self.assertEqual(self.tick()['status'], 'FAIL')
+        self.assertEqual(self.tick()['status'], 'FAILED_SNAPSHOT')
+        self.build.assert_called_once()
+
+    def test_interruption_waits_for_runtime_then_retries_once(self):
+        self.change()
+        self.completion()
+        self.build.side_effect = [KeyboardInterrupt, KeyboardInterrupt]
+        with patch.object(auto, 'main_port_available', side_effect=[False, True, True]):
+            with self.assertRaises(KeyboardInterrupt):
+                self.tick()
+            before = auto.refresh.read(self.state)['pendingAttempt']['id']
+            self.assertEqual(self.tick()['status'], 'WAITING_FOR_CYCLE_RECOVERY')
+            self.assertEqual(self.build.call_count, 1)
+            with self.assertRaises(KeyboardInterrupt):
+                self.tick()
+            self.assertEqual(self.tick()['status'], 'INTERRUPTED_SNAPSHOT_RETRY_EXHAUSTED')
+        after = auto.refresh.read(self.state)['pendingAttempt']['id']
+        self.assertNotEqual(before, after)
+        self.assertEqual(self.build.call_count, 2)
+
+    def test_interrupted_worker_consumes_matching_terminal_failure_without_replay(self):
+        self.change()
+        self.completion()
+        self.build.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.tick()
+        pending = auto.refresh.read(self.state)['pendingAttempt']
+        path = self.root / 'var/chat-vibe-refresh/cycles' / pending['id'] / 'receipt.json'
+        auto.refresh.save(path, {'schema': auto.cycle.SCHEMA, 'cycleId': pending['id'],
+                                 'target': 'main', 'mode': 'full', 'verdict': 'FAIL',
+                                 'expectedPackagedSha': pending['sourceSha256'],
+                                 'classification': 'build-failed'})
+        self.assertEqual(self.tick()['reason'], 'build-failed')
+        self.assertEqual(self.tick()['status'], 'FAILED_SNAPSHOT')
+        self.build.assert_called_once()
+
+    def test_interrupted_receipt_preserves_embedded_credential_or_rate_failure(self):
+        self.change()
+        self.completion()
+        self.build.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.tick()
+        self.build.side_effect = None
+        self.build.return_value = self.fake_build(self.root, 'main', '', [])
+        pending = auto.refresh.read(self.state)['pendingAttempt']
+        path = self.root / 'var/chat-vibe-refresh/cycles' / pending['id'] / 'receipt.json'
+        auto.refresh.save(path, {'schema': auto.cycle.SCHEMA, 'cycleId': pending['id'],
+                                 'target': 'main', 'mode': 'full', 'verdict': 'FAIL',
+                                 'expectedPackagedSha': pending['sourceSha256'],
+                                 'classification': 'cycle-interrupted',
+                                 'steps': [
+                                     {'name': 'health', 'status': 'FAIL',
+                                      'reason': 'access-boundary', 'evidence': 'http-429'},
+                                     {'name': 'cycle', 'status': 'FAIL', 'reason': 'cycle-interrupted'},
+                                 ]})
+        with patch.object(auto, 'main_port_available', return_value=True):
+            result = self.tick()
+        self.assertEqual((result['status'], result['reason']), ('FAIL', 'access-boundary'))
+        self.assertEqual(self.tick()['status'], 'FAILED_SNAPSHOT')
+        self.build.assert_called_once()
+
+    def test_interrupted_partial_receipt_is_terminal_and_never_replays(self):
+        self.change()
+        self.completion()
+        self.build.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.tick()
+        self.build.side_effect = None
+        self.build.return_value = self.fake_build(self.root, 'main', '', [])
+        pending = auto.refresh.read(self.state)['pendingAttempt']
+        path = self.root / 'var/chat-vibe-refresh/cycles' / pending['id'] / 'receipt.json'
+        auto.refresh.save(path, {'schema': auto.cycle.SCHEMA, 'cycleId': pending['id'],
+                                 'target': 'main', 'mode': 'full', 'verdict': 'PARTIAL',
+                                 'expectedPackagedSha': pending['sourceSha256'],
+                                 'classification': 'script-missing', 'steps': []})
+        with patch.object(auto, 'main_port_available', return_value=True):
+            result = self.tick()
+        self.assertEqual((result['status'], result['reason']), ('FAIL', 'script-missing'))
+        self.assertEqual(self.tick()['status'], 'FAILED_SNAPSHOT')
+        self.build.assert_called_once()
+
+    def test_interrupted_attempt_replays_once_and_success_commits_exact_snapshot(self):
+        self.change()
+        self.completion()
+        self.build.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.tick()
+        first = auto.refresh.read(self.state)['pendingAttempt']['id']
+        self.build.side_effect = None
+        self.build.return_value = self.fake_build(self.root, 'main', '', [])
+        with patch.object(auto, 'main_port_available', return_value=True):
+            self.assertEqual(self.tick()['status'], 'PASS')
+        replay = self.build.call_args.args[4]
+        self.assertNotEqual(replay, first)
+        self.assertEqual(self.build.call_count, 2)
+        self.assertEqual(auto.refresh.read(self.state)['baseline'][self.SOURCE],
+                         auto.digests(auto.source_snapshot(self.root))[self.SOURCE])
+        self.assertEqual(self.tick()['status'], 'NO_CHANGE')
+        self.assertEqual(self.build.call_count, 2)
+
+    def test_recovered_pass_requires_central_authority_and_exact_public_selection(self):
+        self.change()
+        self.completion()
+        self.build.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.tick()
+        pending = auto.refresh.read(self.state)['pendingAttempt']
+        path = self.root / 'var/chat-vibe-refresh/cycles' / pending['id'] / 'receipt.json'
+        jar_sha = 'd' * 64
+        release = 'boot-' + jar_sha[:20]
+        receipt = {'schema': auto.cycle.SCHEMA, 'cycleId': pending['id'],
+                   'target': 'main', 'mode': 'full', 'verdict': 'PASS',
+                   'expectedPackagedSha': pending['sourceSha256'], 'receiptPath': str(path),
+                   'steps': [{'name': step, 'status': 'PASS'}
+                             for step in ('build', 'rollout', 'health', 'browser')],
+                   'build': {'packagedDigestsSha256': pending['sourceSha256'], 'sha256': jar_sha},
+                   'browser': {'verdict': 'PASS', 'jarSha256': jar_sha, 'buildId': 'fixture-build'},
+                   'rollout': {'pid': 42}}
+        auto.refresh.save(path, receipt)
+        auto.refresh.save(self.root / 'run/g2-runtime/current.json',
+                          {'release': str(self.root / release), 'id': release, 'pid': 42})
+        status = {'main': {'alive': True, 'ready': True, 'release': release}}
+        with patch.object(auto, 'runtime_status', return_value=status):
+            self.assertEqual(self.tick()['status'], 'WAITING_FOR_CYCLE_RECOVERY')
+            receipt['authority'] = {'worker': pending['id'], 'held': True, 'released': True}
+            receipt['expectedPackagedSha'] = '0' * 64
+            auto.refresh.save(path, receipt)
+            self.assertEqual(self.tick()['status'], 'WAITING_FOR_CYCLE_RECOVERY')
+            receipt['expectedPackagedSha'] = pending['sourceSha256']
+            auto.refresh.save(path, receipt)
+            auto.refresh.save(self.root / 'run/g2-runtime/current.json',
+                              {'release': str(self.root / release), 'id': release, 'pid': 99})
+            self.assertEqual(self.tick()['status'], 'WAITING_FOR_CYCLE_RECOVERY')
+            auto.refresh.save(self.root / 'run/g2-runtime/current.json',
+                              {'release': str(self.root / release), 'id': release, 'pid': 42})
+            self.assertEqual(self.tick()['status'], 'SYNCHRONIZED_FROM_CYCLE')
+        self.assertEqual(auto.refresh.read(self.state)['baseline'], pending['snapshot'])
+        self.build.assert_called_once()
+
+    def test_authoritative_pass_recovers_the_same_archive_after_jvm_restart(self):
+        self.change()
+        self.completion()
+        self.build.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.tick()
+        pending = auto.refresh.read(self.state)['pendingAttempt']
+        path = self.root / 'var/chat-vibe-refresh/cycles' / pending['id'] / 'receipt.json'
+        jar_sha = 'd' * 64
+        release = 'boot-' + jar_sha[:20]
+        started = '2026-11-29T00:00:00+00:00'
+        browser = {'verdict': 'PASS', 'jarSha256': jar_sha, 'buildId': 'restored-build'}
+        auto.refresh.save(path, {
+            'schema': auto.cycle.SCHEMA, 'cycleId': pending['id'], 'target': 'main',
+            'mode': 'full', 'expectedPackagedSha': pending['sourceSha256'], 'receiptPath': str(path),
+            'verdict': 'PASS', 'authority': {'worker': pending['id'], 'held': True, 'released': True},
+            'steps': [{'name': step, 'status': 'PASS'} for step in ('build', 'rollout', 'health', 'browser')],
+            'build': {'packagedDigestsSha256': pending['sourceSha256'], 'sha256': jar_sha, 'startedAt': started},
+            'browser': browser, 'rollout': {'pid': 42},
+        })
+        runtime = self.root / 'run/g2-runtime'
+        auto.refresh.save(runtime / 'current.json', {
+            'release': str(runtime / release), 'id': release, 'pid': 99, 'vibeBuildStartedAt': started,
+            'promotionProof': {'browserVerify': browser},
+        })
+        status = {'main': {'alive': True, 'ready': True, 'release': release, 'pid': 99}}
+        proof = {'release': release, 'pid': 99, 'jarSha256': jar_sha, 'buildId': browser['buildId']}
+        with patch.object(auto, 'runtime_status', return_value=status), \
+             patch.object(auto.cycle, 'run_proc', side_effect=[
+                 {'exit': 0, 'stdout': json.dumps({**proof, 'jarSha256': '0' * 64})},
+                 {'exit': 0, 'stdout': json.dumps(proof)},
+             ]) as run:
+            self.assertEqual(self.tick()['status'], 'WAITING_FOR_CYCLE_RECOVERY')
+            self.assertEqual(self.tick()['status'], 'SYNCHRONIZED_FROM_CYCLE')
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_args.args[0][-1], 'attest-main')
+        self.assertEqual(auto.refresh.read(self.state)['baseline'], pending['snapshot'])
+        self.build.assert_called_once()
+
+    def test_new_writer_after_interrupt_blocks_replay_before_central_call(self):
+        self.change()
+        self.completion()
+        self.build.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.tick()
+        self.build.side_effect = None
+        self.build.return_value = self.fake_build(self.root, 'main', '', [])
+        self.writer.return_value = True
+        with patch.object(auto, 'main_port_available', return_value=True):
+            self.assertEqual(self.tick()['status'], 'WAITING_FOR_SOURCE_LEASE')
+        self.build.assert_called_once()
+
+    def test_new_completed_edit_is_retained_while_old_attempt_is_reconciled(self):
+        self.assert_edit_retained_during_recovery(self.source.with_name('newer.js'), 'new edit')
+
+    def test_new_version_of_same_file_survives_old_attempt_reconciliation(self):
+        self.assert_edit_retained_during_recovery(self.source, 'new edit')
+
+    def test_verified_revert_survives_old_attempt_reconciliation(self):
+        self.assert_edit_retained_during_recovery(self.source, 'before')
+
+    def assert_edit_retained_during_recovery(self, source, content):
+        self.change()
+        self.completion()
+        self.build.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.tick()
+        source.write_text(content, encoding='utf-8')
+        newer = source.relative_to(self.root).as_posix()
+        with patch.object(auto, 'verified_source_changes', return_value={newer}), \
+             patch.object(auto, 'interrupted_attempt', return_value=('WAITING_FOR_CYCLE_RECOVERY', None)):
+            self.assertEqual(self.tick()['status'], 'WAITING_FOR_CYCLE_RECOVERY')
+        with patch.object(auto, 'interrupted_attempt', return_value=(None, {'verdict': 'PASS'})):
+            self.assertEqual(self.tick()['status'], 'SYNCHRONIZED_FROM_CYCLE')
+        self.assertIn(newer, auto.refresh.read(self.state)['completedImages'])
+        self.leases.return_value = []
+        self.turns.return_value = {}
+        self.build.side_effect = self.fake_build
+        self.assertEqual(auto.tick(self.root, self.state, self.epoch + 4 * 24 * 3600)['status'], 'PASS')
+        self.assertEqual(self.build.call_count, 2)
+
+    def test_missing_completion_after_interrupt_blocks_replay_before_central_call(self):
+        self.change()
+        self.completion()
+        self.build.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.tick()
+        self.build.side_effect = None
+        self.build.return_value = self.fake_build(self.root, 'main', '', [])
+        state = auto.refresh.read(self.state)
+        state['completedImages'] = {}
+        auto.refresh.save(self.state, state)
+        self.turns.return_value = {}
+        self.leases.return_value = []
+        with patch.object(auto, 'main_port_available', return_value=True):
+            self.assertEqual(self.tick()['status'], 'WAITING_FOR_CODEX_COMPLETION')
+        self.build.assert_called_once()
+
+    def test_port_authority_after_interrupt_blocks_replay_before_central_call(self):
+        self.change()
+        self.completion()
+        self.build.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.tick()
+        self.build.side_effect = None
+        self.build.return_value = self.fake_build(self.root, 'main', '', [])
+        control = {'verifyQueue': [], 'counts': {'verifyPending': 0},
+                   'claims': [], 'portAuth': {'worker': 'another-cycle'}}
+        with patch.object(auto, 'main_port_available', return_value=True), \
+             patch.object(auto.coordinator, 'read_status', return_value=control):
+            self.assertEqual(self.tick()['status'], 'WAITING_FOR_PORT_AUTHORITY')
+        self.build.assert_called_once()
+
+    def test_access_boundary_after_interrupt_blocks_replay_before_central_call(self):
+        self.change()
+        self.completion()
+        self.build.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.tick()
+        self.build.side_effect = None
+        self.build.return_value = self.fake_build(self.root, 'main', '', [])
+        boundary = self.root / 'run/g2-runtime/access-boundary.json'
+        boundary.parent.mkdir(parents=True, exist_ok=True)
+        boundary.write_text('{}', encoding='utf-8')
+        with patch.object(auto, 'main_port_available', return_value=True):
+            self.assertEqual(self.tick()['status'], 'ACCESS_BOUNDARY')
+        self.build.assert_called_once()
+
+    def test_runtime_lock_admission_is_retried_once(self):
+        self.change()
+        self.completion()
+        self.build.side_effect = None
+        self.build.return_value = {'verdict': 'FAIL', 'classification': 'operation-busy'}
+        self.assertEqual(self.tick()['status'], 'WAITING_FOR_RUNTIME_LOCK')
+        with patch.object(auto, 'runtime_status', side_effect=[None, None, {}]):
+            self.assertEqual(self.tick()['status'], 'WAITING_FOR_RUNTIME_LOCK')
+            self.assertEqual(self.tick()['status'], 'WAITING_FOR_RUNTIME_LOCK')
+            self.build.assert_called_once()
+            self.assertEqual(self.tick()['status'], 'FAIL')
+        self.assertEqual(self.tick()['status'], 'FAILED_SNAPSHOT')
+        self.assertEqual(self.build.call_count, 2)
+
+    def test_committed_snapshot_is_reconciled_before_checking_reverted_source(self):
+        self.change()
+        self.completion()
+        self.build.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.tick()
+        pending = auto.refresh.read(self.state)['pendingAttempt']
+        path = self.root / 'var/chat-vibe-refresh/cycles' / pending['id'] / 'receipt.json'
+        jar_sha = 'b' * 64
+        release = 'boot-' + jar_sha[:20]
+        auto.refresh.save(path, {'schema': auto.cycle.SCHEMA, 'cycleId': pending['id'],
+                                  'target': 'main', 'mode': 'full', 'verdict': 'PASS',
+                                  'expectedPackagedSha': pending['sourceSha256'], 'receiptPath': str(path),
+                                  'authority': {'worker': pending['id'], 'held': True, 'released': True},
+                                  'steps': [{'name': step, 'status': 'PASS'}
+                                            for step in ('build', 'rollout', 'health', 'browser')],
+                                  'build': {'packagedDigestsSha256': pending['sourceSha256'], 'sha256': jar_sha},
+                                  'browser': {'verdict': 'PASS', 'jarSha256': jar_sha,
+                                              'buildId': 'fixture-build'},
+                                  'rollout': {'pid': 42}})
+        auto.refresh.save(self.root / 'run/g2-runtime/current.json',
+                          {'release': str(self.root / release), 'id': release, 'pid': 42})
+        self.change('before')
+        with patch.object(auto, 'runtime_status', return_value={'main': {
+                'alive': True, 'ready': True, 'release': release}}):
+            self.assertEqual(self.tick()['status'], 'SYNCHRONIZED_FROM_CYCLE')
+        self.assertEqual(auto.refresh.read(self.state)['baseline'], pending['snapshot'])
+        self.assertEqual(self.tick()['status'], 'WAITING_FOR_CODEX_COMPLETION')
+        self.build.assert_called_once()
+
+    def test_dev_interruption_uses_runtime_lock_independently_of_main_ports(self):
+        pending = {'id': 'refresh-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'release': None}
+        with patch.object(auto, 'runtime_status', return_value={}), \
+                patch.object(auto, 'main_port_available', return_value=False) as main_port:
+            self.assertEqual(auto.interrupted_attempt(self.root, 'dev', pending), (None, None))
+        main_port.assert_not_called()
+
+    def test_late_main_commit_is_recovered_without_redeploying(self):
+        self.change()
+        self.completion()
+        self.build.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.tick()
+        pending = auto.refresh.read(self.state)['pendingAttempt']
+        jar_sha = 'c' * 64
+        release = 'boot-' + jar_sha[:20]
+        started = '2026-11-27T00:00:00+00:00'
+        build = self.root / 'var/chat-vibe-refresh/cycles' / pending['id'] / 'build.json'
+        auto.refresh.save(build, {'packagedDigestsSha256': pending['sourceSha256'], 'sha256': jar_sha, 'startedAt': started})
+        runtime = self.root / 'run/g2-runtime'
+        auto.refresh.save(runtime / 'current.json', {'release': str(runtime / release), 'id': release,
+                                                    'pid': 42, 'vibeBuildStartedAt': started,
+                                                    'promotionProof': {'artifactMatch': 'same-jar', 'browserVerify': {
+                                                        'verdict': 'PASS', 'jarSha256': jar_sha}}})
+        auto.refresh.save(runtime / 'last-result.json', {'status': 'PASS', 'action': 'ensure'})
+        with patch.object(auto, 'runtime_status', return_value={'main': {
+                'alive': True, 'ready': True, 'release': release}}):
+            self.assertEqual(self.tick()['status'], 'SYNCHRONIZED_FROM_RUNTIME_COMMIT')
+        self.assertEqual(self.tick()['status'], 'NO_CHANGE')
+        self.build.assert_called_once()
+
+    def test_reinitialization_preserves_pending_changes_and_target(self):
+        self.change()
+        auto.initialize(self.root, self.state, 'main', self.epoch + 20)
+        with self.assertRaisesRegex(RuntimeError, 'auto-refresh-target-already-selected'):
+            auto.initialize(self.root, self.state, 'dev', self.epoch + 20)
+        self.completion()
+        self.assertEqual(self.tick()['status'], 'PASS')
+
+    def test_main_only_tick_invocation_keeps_single_target_receipt_shape(self):
+        stdout = io.StringIO()
+        with patch.object(auto, 'STATE', self.state), \
+             patch.object(auto.refresh, 'ROOT', self.root), \
+             patch.object(sys, 'argv', ['vibe_chat_autorefresh.py', 'tick']), \
+             contextlib.redirect_stdout(stdout):
+            self.assertEqual(auto.main(), 0)
+        combined = json.loads(stdout.getvalue())
+        self.assertEqual((combined['status'], combined['target']), ('NO_CHANGE', 'main'))
+        self.assertNotIn('results', combined)
+        self.assertTrue(self.state.with_name('last-tick.json').is_file())
+        self.assertFalse(self.state.with_name('last-tick-dev.json').exists())
+        self.build.assert_not_called()
+
+    def test_initialize_dev_action_preserves_main_baseline_and_is_idempotent(self):
+        dev_state = auto.dev_state_path(self.state)
+        main_before = self.state.read_bytes()
+
+        def run_initializer():
+            stdout = io.StringIO()
+            with patch.object(auto, 'STATE', self.state), \
+                 patch.object(auto.refresh, 'ROOT', self.root), \
+                 patch.object(sys, 'argv', ['vibe_chat_autorefresh.py', 'initialize-dev']), \
+                 contextlib.redirect_stdout(stdout):
+                self.assertEqual(auto.main(), 0)
+            return json.loads(stdout.getvalue())
+
+        result = run_initializer()
+        self.assertEqual((result['status'], result['target']), ('INITIALIZED', 'dev'))
+        self.assertEqual(self.state.read_bytes(), main_before)
+        self.assertEqual(auto.refresh.read(dev_state)['baseline'][self.SOURCE], self.before)
+        self.change()
+        result = run_initializer()
+        self.assertEqual((result['status'], result['target']), ('ALREADY_INITIALIZED', 'dev'))
+        self.assertEqual(auto.refresh.read(dev_state)['baseline'][self.SOURCE], self.before)
+        self.assertEqual(self.state.read_bytes(), main_before)
+
+    def test_initialize_dev_action_reuses_legacy_primary_dev_baseline(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            source = root / self.SOURCE
+            source.parent.mkdir(parents=True)
+            source.write_text('legacy dev baseline', encoding='utf-8')
+            state = root / 'state.json'
+            auto.initialize(root, state, 'dev', self.epoch)
+            stdout = io.StringIO()
+            with patch.object(auto, 'STATE', state), \
+                 patch.object(auto.refresh, 'ROOT', root), \
+                 patch.object(sys, 'argv', ['vibe_chat_autorefresh.py', 'initialize-dev']), \
+                 contextlib.redirect_stdout(stdout):
+                self.assertEqual(auto.main(), 0)
+            result = json.loads(stdout.getvalue())
+            self.assertEqual((result['status'], result['target']), ('ALREADY_INITIALIZED', 'dev'))
+            self.assertFalse(auto.dev_state_path(state).exists())
+
+    def test_blocked_main_does_not_suppress_independent_dev_refresh_or_steal_tickets(self):
+        dev_state = auto.dev_state_path(self.state)
+        auto.initialize(self.root, dev_state, 'dev', self.epoch)
+        self.change()
+        self.completion()
+        current_hash = auto.cycle.sha256_file(self.source)
+        ticket = {'id': 'main-verify', 'state': 'pending', 'paths': [self.SOURCE],
+                  'postimages': {self.SOURCE: current_hash}}
+        control = {'verifyQueue': [ticket], 'counts': {'verifyPending': 1},
+                   'claims': [], 'portAuth': None}
+        evidence_covered, evidence_tickets = auto.target_ticket_coverage(
+            'dev', [ticket], {self.SOURCE}, auto.digests(auto.source_snapshot(self.root)), False)
+        self.assertEqual(evidence_covered, {self.SOURCE})
+        self.assertEqual(evidence_tickets, [])
+
+        def build(root, target, signature, tickets, attempt_id):
+            if target == 'main':
+                return {'verdict': 'FAIL', 'classification': 'graceful-shutdown-unavailable'}
+            return {'verdict': 'PASS', 'target': target, 'build': {'tests': 190},
+                    'rollout': {'pid': 456}, 'browser': {'verdict': 'PASS'}}
+
+        self.build.side_effect = build
+        with patch.object(auto.coordinator, 'read_status', return_value=control):
+            first = auto.tick_entrypoint(self.root, self.state, now=self.epoch + 50)
+            second = auto.tick_entrypoint(self.root, self.state, now=self.epoch + 60)
+
+        self.assertEqual([row['target'] for row in first], ['main', 'dev'])
+        self.assertEqual((first[0]['status'], first[0]['reason']),
+                         ('FAIL', 'graceful-shutdown-unavailable'))
+        self.assertEqual(first[1]['status'], 'PASS')
+        combined = auto.combined_tick_result(first)
+        self.assertEqual(combined['status'], 'MULTI_TARGET')
+        self.assertEqual(combined['results'][0]['reason'], 'graceful-shutdown-unavailable')
+        self.assertEqual(self.build.call_count, 2)
+        main_call, dev_call = self.build.call_args_list
+        self.assertEqual(main_call.args[1], 'main')
+        self.assertEqual(main_call.args[3], ['main-verify'])
+        self.assertEqual(dev_call.args[1], 'dev')
+        self.assertEqual(dev_call.args[3], [])
+        self.assertEqual(ticket['state'], 'pending')
+        self.assertEqual(second[0]['status'], 'FAILED_SNAPSHOT')
+        self.assertEqual(second[1]['status'], 'NO_CHANGE')
+        self.assertEqual(self.build.call_count, 2)
+        self.assertEqual(auto.refresh.read(self.state)['baseline'][self.SOURCE], self.before)
+        self.assertEqual(auto.refresh.read(dev_state)['baseline'][self.SOURCE], current_hash)
+        self.assertEqual(auto.refresh.read(self.state.with_name('last-completed.json'))['target'], 'main')
+        self.assertEqual(auto.refresh.read(dev_state.with_name('last-completed-dev.json'))['target'], 'dev')
+
+    def devin_lease(self, start, end, release=True, codex=False):
+        events = self.root / '__patch_drop__/source-edit-events'
+        events.mkdir(parents=True)
+        stamp = lambda instant: datetime.fromtimestamp(instant, timezone.utc).isoformat()
+        rows = [{'event': 'acquire', 'leaseId': 'd1' * 16, 'atUtc': stamp(start),
+                 'targetPaths': [self.SOURCE]}]
+        if release:
+            rows.append({'event': 'release', 'leaseId': 'd1' * 16, 'atUtc': stamp(end),
+                         'targetPaths': [self.SOURCE]})
+        if codex:
+            rows[0]['codexRuntime'] = rows[-1]['codexRuntime'] = {'threadHash': 't', 'images': {}}
+        (events / ('d1' * 16 + '.jsonl')).write_text(
+            ''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+
+    def devin_receipts(self, start, end, files=None, done=True):
+        stamp = lambda instant: datetime.fromtimestamp(instant, timezone.utc).isoformat()
+        registry = self.root / 'tools/devin-sub/runs/run-1/sub-run.json'
+        registry.parent.mkdir(parents=True, exist_ok=True)
+        auto.refresh.save(registry, {'state': 'DONE' if done else 'RUNNING',
+                                     'startedAt': stamp(start), 'endedAt': stamp(end)})
+        result = self.root / 'data/agent-handoff/devin-sub/run-1/result.json'
+        result.parent.mkdir(parents=True, exist_ok=True)
+        auto.refresh.save(result, {'status': 'DONE' if done else 'PARTIAL',
+                                   'changedFiles': files or [self.SOURCE]})
+        self.enterContext(patch.object(auto, 'DEVIN_TOOLS', self.root / 'tools'))
+
+    def devin_dispatch(self, start, end, files=None):
+        stamp = lambda instant: datetime.fromtimestamp(instant, timezone.utc).isoformat()
+        verdict = self.root / 'tools/devin-dispatch/runs/d-run/verdict.txt'
+        verdict.parent.mkdir(parents=True, exist_ok=True)
+        verdict.write_text('DONE task', encoding='utf-8')
+        os.utime(verdict, (end, end))
+        auto.refresh.save(verdict.parent / 'meta.json',
+                          {'startedAt': stamp(start), 'admission': {'files': files or [self.SOURCE]}})
+        self.enterContext(patch.object(auto, 'DEVIN_TOOLS', self.root / 'tools'))
+
+    def test_devin_sub_receipt_without_exact_lease_and_bytes_is_ineligible(self):
+        self.change()
+        self.devin_lease(self.epoch + 10, self.epoch + 20)
+        self.devin_receipts(self.epoch + 5, self.epoch + 30)
+        self.assertEqual(self.tick()['status'], 'WAITING_FOR_CODEX_COMPLETION')
+        self.build.assert_not_called()
+
+    def test_dispatch_verdict_without_exact_lease_and_bytes_is_ineligible(self):
+        self.change()
+        self.devin_lease(self.epoch + 10, self.epoch + 20)
+        self.devin_dispatch(self.epoch + 5, self.epoch + 30)
+        self.assertEqual(self.tick()['status'], 'WAITING_FOR_CODEX_COMPLETION')
+        self.build.assert_not_called()
+
+    def test_open_receipt_and_unreleased_lease_stay_uncovered(self):
+        self.change()
+        self.devin_lease(self.epoch + 10, self.epoch + 20)
+        self.devin_receipts(self.epoch + 5, self.epoch + 30, done=False)
+        self.assertEqual(self.tick()['status'], 'WAITING_FOR_CODEX_COMPLETION')
+        events = self.root / '__patch_drop__/source-edit-events/d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1.jsonl'
+        events.write_text(events.read_text(encoding='utf-8').splitlines()[0] + '\n', encoding='utf-8')
+        self.devin_receipts(self.epoch + 5, self.epoch + 30)
+        self.assertEqual(self.tick()['status'], 'WAITING_FOR_CODEX_COMPLETION')
+        self.build.assert_not_called()
+
+    def test_devin_span_needs_run_window_and_scope(self):
+        self.change()
+        self.devin_lease(self.epoch + 10, self.epoch + 20)
+        self.devin_receipts(self.epoch + 21, self.epoch + 30)
+        self.assertEqual(self.tick()['status'], 'WAITING_FOR_CODEX_COMPLETION')
+        self.devin_receipts(self.epoch + 5, self.epoch + 30, files=['scripts/other.py'])
+        self.assertEqual(self.tick()['status'], 'WAITING_FOR_CODEX_COMPLETION')
+        self.build.assert_not_called()
+
+    def test_codex_marked_lease_never_binds_devin_receipt(self):
+        self.change()
+        self.devin_lease(self.epoch + 10, self.epoch + 20, codex=True)
+        self.devin_receipts(self.epoch + 5, self.epoch + 30)
+        self.assertEqual(self.tick()['status'], 'WAITING_FOR_CODEX_COMPLETION')
+        self.build.assert_not_called()
+
+    def test_browser_verify_hook_gates_and_persists(self):
+        self.change()
+        self.completion()
+        result = auto.tick(self.root, self.state, now=self.epoch + 50, browser_verify_flag=True)
+        self.assertEqual(result['status'], 'PASS')
+        self.assertEqual(result['browserVerify']['verdict'], 'PASS')
+        self.assertTrue(auto.refresh.read(self.state)['browserVerify'])
+        self.change('second')
+        self.completion()
+        self.build.side_effect = None
+        self.build.return_value = {'verdict': 'FAIL', 'classification': 'rollout-failed'}
+        result = self.tick()
+        self.assertEqual(result['status'], 'FAIL')
+        self.assertNotEqual(auto.refresh.read(self.state)['baseline'][self.SOURCE],
+                            auto.digests(auto.source_snapshot(self.root))[self.SOURCE])
+
+    def test_two_sessions_hold_then_completed_ticket_deploys_once(self):
+        self.change()
+        source = self.root / 'main/java/App.java'
+        source.parent.mkdir(parents=True)
+        source.write_text('class App {}', encoding='utf-8')
+        key = 'main/java/app.java'
+        ticket = {'id': 'frontend-backend', 'state': 'pending', 'paths': [key, self.SOURCE],
+                  'postimages': {key: auto.cycle.sha256_file(source),
+                                 self.SOURCE: auto.cycle.sha256_file(self.source)}}
+        control = {'verifyQueue': [ticket], 'counts': {'verifyPending': 1},
+                   'claims': [{'worker': 'second'}], 'portAuth': None}
+        with patch.object(auto.coordinator, 'read_status', return_value=control):
+            self.assertEqual(self.tick()['status'], 'WAITING_FOR_SOURCE_LEASE')
+            self.build.assert_not_called()
+            control['claims'] = []
+            self.assertEqual(self.tick()['status'], 'PASS')
+            self.assertEqual(self.build.call_args.args[3], ['frontend-backend'])
+            control['verifyQueue'] = []
+            control['counts']['verifyPending'] = 0
+            self.assertEqual(self.tick()['status'], 'NO_CHANGE')
+            self.build.assert_called_once()
+
+    def test_unbound_ticket_and_tools_only_cannot_deploy(self):
+        (self.root / 'tool.py').write_text('fixture', encoding='utf-8')
+        control = {'verifyQueue': [{'id': 'unbound', 'state': 'pending'}],
+                   'counts': {'verifyPending': 1}}
+        with patch.object(auto.coordinator, 'read_status', return_value=control):
+            self.assertEqual(self.tick()['status'], 'WAITING_FOR_TICKET_COMPLETION_EVIDENCE')
+        self.build.assert_not_called()
+
+    def test_antigravity_journal_requires_verified_closure_and_live_postimage(self):
+        import work_journal
+        self.change()
+        task = 'agy-fixture-00000000'
+        task_hash = auto.hashlib.sha256(task.encode()).hexdigest()
+        path = self.root / 'data/agent-handoff/codex-autonomy' / task / 'journal.json'
+        instant = datetime.fromtimestamp(self.epoch + 25, timezone.utc).isoformat()
+        doc = {'agent': 'agy', 'status': 'closed', 'result': 'partial', 'endedAtUtc': instant}
+        auto.refresh.save(path, doc)
+        acquire = {'taskIdHash': task_hash, 'atUtc': instant}
+        release = {'taskIdHash': task_hash, 'atUtc': instant, 'targetPaths': [self.SOURCE]}
+        file = {'path': self.SOURCE, 'verificationStatus': 'PASS', 'postimageRecorded': True,
+                'startTimeRecorded': True, 'recordedAtUtc': instant,
+                'preimageSha256': self.before, 'postimageSha256': auto.cycle.sha256_file(self.source)}
+        evidence = {'sourceCloseEvidence': {'status': 'PASS', 'files': [file]}}
+        with patch.object(auto, 'released_leases', return_value=[(acquire, release)]), \
+             patch.object(work_journal, 'handoff', return_value=evidence):
+            self.assertEqual(self.tick()['status'], 'WAITING_FOR_CODEX_COMPLETION')
+            doc['result'] = 'verified'
+            auto.refresh.save(path, doc)
+            self.change('different from verified postimage')
+            self.assertEqual(self.tick()['status'], 'WAITING_FOR_CODEX_COMPLETION')
+            self.change()
+            file['recordedAtUtc'] = datetime.fromtimestamp(self.epoch + 26, timezone.utc).isoformat()
+            self.assertEqual(self.tick()['status'], 'WAITING_FOR_CODEX_COMPLETION')
+            file['recordedAtUtc'] = instant
+            self.assertEqual(self.tick()['status'], 'PASS')
+        self.build.assert_called_once()
+
+    def test_accepted_devin_requires_its_own_closed_journal_and_current_bytes(self):
+        import work_journal
+        self.change()
+        task = 'devin-fixture-00000000'
+        task_hash = auto.hashlib.sha256(task.encode()).hexdigest()
+        journal = self.root / 'data/agent-handoff/codex-autonomy' / task / 'journal.json'
+        def stamp(seconds):
+            return datetime.fromtimestamp(self.epoch + seconds, timezone.utc).isoformat()
+        auto.refresh.save(journal, {'agent': 'devin', 'status': 'closed', 'result': 'verified',
+                                    'endedAtUtc': stamp(28)})
+        tools = self.root / 'tools'
+        registry = tools / 'devin-sub' / 'runs' / task / 'sub-run.json'
+        run = {'id': 'another-run', 'access': 'edit', 'state': 'DONE', 'accepted': True,
+               'acceptanceStatus': 'PASS', 'startedAt': stamp(5), 'endedAt': stamp(30),
+               'allowedPaths': [self.SOURCE]}
+        acquire = {'taskIdHash': task_hash, 'atUtc': stamp(10)}
+        release = {'taskIdHash': task_hash, 'atUtc': stamp(25), 'targetPaths': [self.SOURCE]}
+        file = {'path': self.SOURCE, 'verificationStatus': 'PASS', 'postimageRecorded': True,
+                'startTimeRecorded': True, 'recordedAtUtc': stamp(20),
+                'preimageSha256': self.before, 'postimageSha256': auto.cycle.sha256_file(self.source)}
+        evidence = {'sourceCloseEvidence': {'status': 'PASS', 'files': [file]}}
+        with patch.object(auto, 'released_leases', return_value=[(acquire, release)]), \
+             patch.object(auto, 'DEVIN_TOOLS', tools), \
+             patch.object(work_journal, 'handoff', return_value=evidence):
+            auto.refresh.save(registry, run)
+            self.assertEqual(self.tick()['status'], 'WAITING_FOR_CODEX_COMPLETION')
+            auto.refresh.save(registry, {**run, 'id': task, 'allowedPaths': ['scripts/other.py']})
+            self.assertEqual(self.tick()['status'], 'WAITING_FOR_CODEX_COMPLETION')
+            auto.refresh.save(registry, {**run, 'id': task})
+            self.change('different from accepted bytes')
+            self.assertEqual(self.tick()['status'], 'WAITING_FOR_CODEX_COMPLETION')
+            self.change()
+            self.assertEqual(self.tick()['status'], 'PASS')
+        self.build.assert_called_once()
+
+    def test_unbound_ticket_is_not_consumed_with_completed_edit(self):
+        self.change()
+        self.completion()
+        ticket = {'id': 'advisory', 'state': 'pending', 'paths': [self.SOURCE]}
+        control = {'verifyQueue': [ticket], 'counts': {'verifyPending': 1},
+                   'claims': [], 'portAuth': None}
+        with patch.object(auto.coordinator, 'read_status', return_value=control):
+            self.assertEqual(self.tick()['status'], 'PASS')
+        self.assertEqual(self.build.call_args.args[3], [])
+
+    def test_completed_bytes_survive_restart_and_expired_log_window(self):
+        other = self.source.with_name('other.js')
+        other.write_text('unverified', encoding='utf-8')
+        self.change()
+        self.completion()
+        result = self.tick()
+        self.assertEqual((result['status'], result['pendingFiles']), ('WAITING_FOR_CODEX_COMPLETION', 1))
+        self.assertIn(self.SOURCE, auto.refresh.read(self.state)['completedImages'])
+        self.leases.return_value = []
+        self.turns.return_value = {}
+        future = self.epoch + 4 * 24 * 3600
+        self.assertEqual(auto.tick(self.root, self.state, now=future)['pendingFiles'], 1)
+        self.change('new unverified replacement')
+        self.assertEqual(auto.tick(self.root, self.state, now=future)['pendingFiles'], 2)
+        self.assertEqual(auto.refresh.read(self.state)['completedImages'], {})
+        self.build.assert_not_called()
+
+    def test_failed_pin_does_not_starve_verified_edits_after_restart(self):
+        self.change()
+        self.completion()
+        pin = {'phase': 'failed', 'task': 'old-pin', 'sha256': 'a' * 64,
+               'reason': 'audited-candidate-evidence-invalid'}
+        state = auto.refresh.read(self.state)
+        auto.refresh.save(self.state, {**state, 'pinnedRelease': pin})
+
+        self.writer.return_value = True
+        self.assertEqual(self.tick()['status'], 'WAITING_FOR_SOURCE_LEASE')
+        self.assertIn(self.SOURCE, auto.refresh.read(self.state)['completedImages'])
+        self.build.assert_not_called()
+
+        self.writer.return_value = False
+        self.turns.return_value = {}
+        self.leases.return_value = []
+        future = self.epoch + 4 * 24 * 3600
+        self.assertEqual(auto.tick(self.root, self.state, future)['status'], 'PASS')
+        self.assertEqual(auto.tick(self.root, self.state, future + 60)['status'], 'NO_CHANGE')
+        self.assertEqual(auto.refresh.read(self.state)['pinnedRelease'], pin)
+        self.build.assert_called_once()
+
+    def test_waiting_pin_retains_ordinary_completion_without_deploying_it(self):
+        self.change()
+        self.completion()
+        pin = {'phase': 'queued', 'task': 'pinned', 'sha256': 'a' * 64,
+               'notBeforeEpoch': self.epoch + 1000}
+        state = auto.refresh.read(self.state)
+        auto.refresh.save(self.state, {**state, 'pinnedRelease': pin})
+        self.assertEqual(self.tick()['status'], 'PINNED_NOT_BEFORE')
+        state = auto.refresh.read(self.state)
+        self.assertIn(self.SOURCE, state['completedImages'])
+        self.build.assert_not_called()
+
+        state['pinnedRelease'].update(phase='failed', reason='audited-candidate-evidence-invalid')
+        auto.refresh.save(self.state, state)
+        self.leases.return_value = []
+        self.turns.return_value = {}
+        self.assertEqual(auto.tick(self.root, self.state, self.epoch + 4 * 24 * 3600)['status'], 'PASS')
+        self.build.assert_called_once()
+
+
+    def selective_fixture(self):
+        paths = ['main/resources/static/css/chat-alpha.css', 'main/resources/static/css/chat-beta.css']
+        state = auto.refresh.read(self.state)
+        for name in paths:
+            source = self.root / name
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_text('.old {}', encoding='utf-8')
+        state['baseline'] = auto.digests(auto.source_snapshot(self.root))
+        for name in paths:
+            (self.root / name).write_text('.new {}', encoding='utf-8')
+        current = auto.digests(auto.source_snapshot(self.root))
+        state['completedImages'] = {name: [state['baseline'][name], current[name]] for name in paths}
+        auto.refresh.save(self.state, state)
+        self.change('unrelated unverified JavaScript')
+        self.build.side_effect = None
+        self.build.return_value = {'verdict': 'PASS', 'receiptPath': 'exact-receipt'}
+        self.enterContext(patch('chat_static_release.incumbent', return_value=('c' * 64, self.jar)))
+        return paths, current
+
+    def test_selective_promotion_adopts_only_the_verified_path_after_worker_restart(self):
+        paths, current = self.selective_fixture()
+        self.assertEqual(self.tick()['status'], 'SELECTIVE_CYCLE_FINISHED')
+        pending = auto.refresh.read(self.state)['pendingAttempt']
+        self.assertEqual(pending['snapshot'], {paths[0]: current[paths[0]]})
+        self.assertEqual(self.build.call_args.kwargs['static_overlay'], pending['staticOverlay'])
+        with patch.object(auto, 'interrupted_attempt', return_value=(None, {'verdict': 'PASS'})):
+            self.assertEqual(self.tick()['status'], 'SELECTIVE_PASS')
+        saved = auto.refresh.read(self.state)
+        self.assertEqual(saved['baseline'][paths[0]], current[paths[0]])
+        self.assertNotEqual(saved['baseline'][paths[1]], current[paths[1]])
+        self.assertIn(paths[1], saved['completedImages'])
+        self.assertEqual(saved['baseline'][self.SOURCE], self.before)
+
+    def test_failed_selective_intent_does_not_starve_next_verified_path(self):
+        paths, _ = self.selective_fixture()
+        self.assertEqual(self.tick()['status'], 'SELECTIVE_CYCLE_FINISHED')
+        fail = {'verdict': 'FAIL', 'classification': 'static-overlay-incumbent-member-mismatch'}
+        with patch.object(auto, 'interrupted_attempt', return_value=(None, fail)):
+            self.assertEqual(self.tick()['status'], 'SELECTIVE_FAIL')
+        self.assertEqual(self.tick()['status'], 'SELECTIVE_CYCLE_FINISHED')
+        self.assertEqual(self.build.call_args.kwargs['static_overlay']['path'], paths[1])
+
+
+class PinnedReleaseTest(unittest.TestCase):
+    LEASE = 'a' * 32
+    JAR = 'b' * 64
+    INCUMBENT = 'c' * 64
+    MANIFEST = 'd' * 64
+
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.state = self.root / 'state.json'
+        auto.refresh.save(self.state, {'target': 'main', 'pendingAttempt': None})
+        self.pin = auto.queue_audited(
+            self.state, 'fixture-candidate', self.JAR, self.MANIFEST, self.INCUMBENT,
+            '2026-11-29T17:54:00+09:00', 'chatgpt-oauth:gpt-6.2-sol', [self.LEASE])
+        self.ready = self.pin['notBeforeEpoch']
+        self.preflight = self.enterContext(patch.object(auto, 'pinned_preflight', return_value=None))
+        self.reclaim = auto.reclaim_for_rollout
+        self.recover = self.enterContext(patch.object(auto, 'reclaim_for_rollout', return_value=[]))
+        self.run = self.enterContext(patch.object(auto.cycle, 'run_cycle'))
+
+    def test_gate_preserves_candidate_until_clock_and_known_leases_are_clear(self):
+        self.assertEqual(auto.tick(self.root, self.state, self.ready - 1)['status'], 'PINNED_NOT_BEFORE')
+        self.recover.assert_not_called()
+        self.recover.return_value = [self.LEASE]
+        self.assertEqual(auto.tick(self.root, self.state, self.ready)['status'], 'PINNED_WAITING_FOR_LEASES')
+        self.run.assert_not_called()
+
+    def test_interruption_waits_for_exact_result_and_never_replays(self):
+        self.run.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            auto.tick(self.root, self.state, self.ready)
+        cfg = self.run.call_args.args[0]
+        self.assertEqual(cfg['expected_jar_sha256'], self.JAR)
+        self.assertEqual(cfg['expected_incumbent_sha256'], self.INCUMBENT)
+        self.assertEqual(cfg['expected_manifest_sha256'], self.MANIFEST)
+        self.assertEqual(auto.tick(self.root, self.state, self.ready + 60)['status'], 'PINNED_WAITING_FOR_RECEIPT')
+        self.run.assert_called_once()
+
+    def test_retry_only_conclusively_pre_rollout_contention(self):
+        def contention(cfg):
+            auto.refresh.save(cfg['cycle_dir'] / 'receipt.json', {
+                'schema': auto.cycle.SCHEMA, 'cycleId': cfg['cycle_id'], 'target': 'main', 'verdict': 'FAIL',
+                'classification': 'active-writer',
+                'steps': [{'name': 'writer-check', 'status': 'FAIL', 'reason': 'active-writer'}]})
+        self.run.side_effect = contention
+        response = auto.tick(self.root, self.state, self.ready)
+        self.assertEqual(response['status'], 'PINNED_WAITING_FOR_LEASES')
+        self.assertEqual(auto.refresh.read(self.state)['pinnedRelease']['phase'], 'queued')
+
+    def test_bad_preflight_never_reclaims_or_deploys(self):
+        self.preflight.return_value = 'unexpected-incumbent-archive'
+        self.assertEqual(auto.tick(self.root, self.state, self.ready)['status'], 'PINNED_FAILED')
+        self.recover.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_exact_rollout_starts_browser_on_next_tick_only_once(self):
+        def committed(cfg):
+            auto.refresh.save(cfg['cycle_dir'] / 'receipt.json', {
+                'schema': auto.cycle.SCHEMA, 'cycleId': cfg['cycle_id'], 'target': 'main', 'verdict': 'PASS',
+                'browser': {'verdict': 'PASS', 'jarSha256': self.JAR, 'buildId': 'pinned-build'},
+                'build': {'sha256': self.JAR, 'buildId': 'pinned-build', 'handoff': 'fixture-candidate'},
+                'rollout': {'release': 'boot-' + self.JAR[:20], 'artifactMatch': 'same-jar'}})
+        self.run.side_effect = committed
+        self.assertEqual(auto.tick(self.root, self.state, self.ready)['status'], 'PINNED_PROMOTED')
+        with patch.object(auto, 'pinned_regression', side_effect=KeyboardInterrupt) as browser:
+            with self.assertRaises(KeyboardInterrupt):
+                auto.tick(self.root, self.state, self.ready + 60)
+            self.assertEqual(auto.tick(self.root, self.state, self.ready + 120)['status'],
+                             'PINNED_WAITING_FOR_BROWSER_RECEIPT')
+            browser.assert_called_once()
+        self.run.assert_called_once()
+
+    def test_exact_reclaim_excludes_off_list_even_when_stale(self):
+        first = {'leaseId': self.LEASE, 'ownerState': 'unknown'}
+        second = {'leaseId': 'd' * 32, 'ownerState': 'dead'}
+        report = {'sessionStatusObserved': True, 'overlappingLeases': [first, second]}
+        with patch.object(auto.lease_flow, 'scan_report', return_value=report), \
+             patch.object(auto.lease_flow, 'reclaim_leases', return_value=([first], [])) as native:
+            self.assertEqual(self.reclaim(self.root, [self.LEASE]), [])
+            self.assertEqual(native.call_args.args[-1], [first])
+
+
+class TurnEvidenceTest(unittest.TestCase):
+    def test_automatic_recovery_offers_only_proven_old_unbound_expiry_to_native_registry(self):
+        old = datetime.fromtimestamp(time.time() - auto.lease_flow.UNBOUND_STALE_GRACE_FLOOR_SECONDS - 120,
+                                     timezone.utc).isoformat()
+        lease = {'status': 'expired', 'ownerState': 'unknown', 'ownerProcessId': 0,
+                 'targetPaths': ['main/java'], 'leaseId': 'old-unbound', 'expiresAtUtc': old}
+        active = {**lease, 'status': 'active', 'leaseId': 'active-session'}
+        with patch.object(auto, 'source_lease_status', side_effect=[[lease, active], [active]]), \
+             patch.object(auto, 'reclaim_for_rollout') as run:
+            self.assertTrue(auto.lease_blocks(Path.cwd(), set(), recover=True))
+            run.assert_called_once_with(Path.cwd(), ['old-unbound'])
+
+    def test_recovery_rechecks_native_status_and_preserves_live_or_unknown_writer(self):
+        expired = {'status': 'expired', 'ownerState': 'dead', 'targetPaths': ['main/java'], 'leaseId': 'dead-id'}
+        live = {'status': 'expired', 'ownerState': 'alive', 'targetPaths': ['main/java']}
+        unknown = {'status': 'corrupt', 'ownerState': 'unknown', 'targetPaths': []}
+        docs = {'status': 'active', 'ownerState': 'alive', 'targetPaths': ['docs/guide.md']}
+        lease_blocks = auto.lease_blocks
+        with patch.object(auto, 'source_lease_status', side_effect=[[expired, docs], [docs]]), \
+             patch.object(auto, 'reclaim_for_rollout') as run:
+            self.assertFalse(lease_blocks(Path.cwd(), set(), recover=True))
+            run.assert_called_once_with(Path.cwd(), ['dead-id'], require_dead=True)
+        with patch.object(auto, 'source_lease_status', return_value=[live, unknown, docs]), \
+             patch.object(auto, 'reclaim_for_rollout') as run:
+            self.assertTrue(lease_blocks(Path.cwd(), set(), recover=True))
+            run.assert_not_called()
+
+    @staticmethod
+    def event(kind, meta, epoch):
+        return {'type': 'event_msg', 'timestamp': datetime.fromtimestamp(epoch, timezone.utc).isoformat(),
+                'payload': {**meta, 'type': kind}}
+
+    def test_receipt_timestamp_variants_parse(self):
+        expected = datetime(2026, 11, 25, 18, 0, 0, tzinfo=timezone(timedelta(hours=9))).timestamp()
+        self.assertEqual(auto.epoch('2026-11-25 18:00:00 KST'), expected)
+        self.assertIsNone(auto.epoch(''))
+        self.assertIsNone(auto.epoch(None))
+
+    def test_ancestor_lease_can_own_packaged_inputs(self):
+        self.assertTrue(auto.packaged_path('main'))
+        self.assertTrue(auto.packaged_path('gradle'))
+        self.assertFalse(auto.packaged_path('src/test'))
+
+    def test_only_exact_root_completed_turn_is_accepted(self):
+        root = Path.cwd().resolve()
+        with TemporaryDirectory() as temp:
+            epoch = int(time.time())
+            session_file = Path(temp) / 'rollout-test.jsonl'
+            rows = []
+            for index, (cwd, status, child) in enumerate((
+                (root, 'task_complete', False),
+                (root, 'turn_aborted', False),
+                (root / 'other', 'task_complete', False),
+                (root, 'task_complete', True),
+            )):
+                turn = f'{index + 1:08d}-1111-1111-1111-111111111111'
+                meta = {'turn_id': turn, 'root_turn_id': 'unrelated' if child else turn}
+                rows.append(self.event('task_started', meta, epoch - 20 + index))
+                rows.append({'type': 'turn_context', 'payload': {**meta, 'cwd': str(cwd)}})
+                rows.append(self.event(status, meta, epoch - 10 + index))
+            session_file.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+            self.assertEqual(auto.turns_in_file(session_file, root, epoch - 40), [(epoch - 20, epoch - 10)])
+
+    def test_powershell_lease_receipt_binds_exact_session_and_source_bytes(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            patchdrop = root / '__patch_drop__'
+            source = root / AutoRefreshTest.SOURCE
+            source.parent.mkdir(parents=True)
+            source.write_text('old', encoding='utf-8')
+            state = root / 'state.json'
+            start = int(time.time()) - 3
+            auto.initialize(root, state, 'dev', start)
+            script = root / 'fixture.ps1'
+            script.write_text(
+                "param($Contract, $PatchDrop, $Target)\n"
+                "$ErrorActionPreference='Stop'\n"
+                ". $Contract\n"
+                "$lease=[pscustomobject]@{leaseId='0123456789abcdef0123456789abcdef';ownerId='fixture'}\n"
+                "Write-AwxLeaseEvent -PatchDropDir $PatchDrop -Event acquire -Lease $lease -TargetPaths @($Target)\n"
+                "[IO.File]::WriteAllText((Join-Path (Split-Path -Parent $PatchDrop) $Target), 'new')\n"
+                "Write-AwxLeaseEvent -PatchDropDir $PatchDrop -Event release -Lease $lease -TargetPaths @($Target)\n",
+                encoding='utf-8',
+            )
+            thread = '11111111-2222-3333-4444-555555555555'
+            turn = '11111111-2222-3333-4444-666666666666'
+            contract = auto.refresh.ROOT / '__patch_drop__/source_edit_lease_contract.ps1'
+            subprocess.run(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(script),
+                            str(contract), str(patchdrop), AutoRefreshTest.SOURCE],
+                           env={**os.environ, 'CODEX_THREAD_ID': thread}, capture_output=True, check=True)
+            end = time.time()
+            current = auto.digests(auto.source_snapshot(root))
+            targets = {AutoRefreshTest.SOURCE}
+            date_dir = root / 'sessions' / '2024/01/02'
+            date_dir.mkdir(parents=True)
+            logfile = date_dir / ('rollout-fixture-' + thread + '.jsonl')
+            meta = {'turn_id': turn, 'root_turn_id': turn}
+            rows = [
+                self.event('task_started', meta, start),
+                {'type': 'turn_context', 'payload': {**meta, 'cwd': str(root)}},
+                self.event('task_complete', meta, end),
+            ]
+            logfile.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+            with patch.object(auto, 'SESSIONS', root / 'sessions'):
+                self.assertTrue(auto.completed_changes(root, targets, current, start, end + 1))
+                source.write_text('foreign edit', encoding='utf-8')
+                changed = auto.digests(auto.source_snapshot(root))
+                self.assertFalse(auto.completed_changes(root, targets, changed, start, end + 1))
+                lease_path = next((patchdrop / 'source-edit-events').glob('*.jsonl'))
+                lease_rows = [json.loads(row) for row in lease_path.read_text(encoding='utf-8').splitlines()]
+                lease_rows[-1]['reason'] = 'abort'
+                lease_path.write_text(''.join(json.dumps(row) + '\n' for row in lease_rows), encoding='utf-8')
+                self.assertFalse(auto.completed_changes(root, targets, current, start, end + 1))
+
+
+if __name__ == '__main__':
+    unittest.main()

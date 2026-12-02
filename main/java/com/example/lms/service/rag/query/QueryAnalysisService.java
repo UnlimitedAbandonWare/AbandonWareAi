@@ -1,5 +1,6 @@
 package com.example.lms.service.rag.query;
 
+import ai.abandonware.nova.orch.aop.LlmRouterAspect;
 import com.example.lms.service.rag.query.QueryAnalysisResult.QueryIntent;
 import com.example.lms.search.TraceStore;
 import com.example.lms.trace.SafeRedactor;
@@ -61,6 +62,21 @@ public class QueryAnalysisService {
 
     @Value("${query-analysis.fallback-to-exploration:true}")
     private boolean fallbackToExploration;
+
+    @Autowired(required = false)
+    private LlmRouterAspect llmRouterAspect;
+
+    @Value("${query-analysis.api-first.enabled:true}")
+    private boolean apiFirstEnabled;
+
+    @Value("${query-analysis.api-first.route:chatgpt-oauth:auto}")
+    private String apiFirstRoute;
+
+    @Value("${query-analysis.api-first.timeout-ms:1500}")
+    private int apiFirstTimeoutMs;
+
+    @Value("${query-analysis.api-first.max-tokens:512}")
+    private int apiFirstMaxTokens;
 
     private final ObjectMapper objectMapper = new ObjectMapper();
 
@@ -144,9 +160,25 @@ public class QueryAnalysisService {
                     String queryAnalysisPrompt = String.format(ANALYSIS_PROMPT, userQuery);
                     String response = "";
                     try {
-                        var resp = chatModel.chat(java.util.List.of(dev.langchain4j.data.message.UserMessage.from(queryAnalysisPrompt)));
-                        if (resp != null && resp.aiMessage() != null && resp.aiMessage().text() != null) {
-                            response = resp.aiMessage().text();
+                        ChatModel apiLane = apiLaneOrNull();
+                        if (apiLane != null) {
+                            try {
+                                var apiResp = apiLane.chat(java.util.List.of(dev.langchain4j.data.message.UserMessage.from(queryAnalysisPrompt)));
+                                if (apiResp != null && apiResp.aiMessage() != null && apiResp.aiMessage().text() != null
+                                        && !apiResp.aiMessage().text().isBlank()) {
+                                    response = apiResp.aiMessage().text();
+                                    TraceStore.put("queryAnalysis.apiLane.used", apiFirstRoute);
+                                }
+                            } catch (RuntimeException apiEx) {
+                                TraceStore.inc("queryAnalysis.apiLane.failed");
+                                TraceStore.putIfAbsent("queryAnalysis.apiLane.failureType", safeErrorType(apiEx));
+                            }
+                        }
+                        if (response.isEmpty()) {
+                            var resp = chatModel.chat(java.util.List.of(dev.langchain4j.data.message.UserMessage.from(queryAnalysisPrompt)));
+                            if (resp != null && resp.aiMessage() != null && resp.aiMessage().text() != null) {
+                                response = resp.aiMessage().text();
+                            }
                         }
                     } catch (Exception llmEx) {
                         TraceStore.inc("queryAnalysis.llm.failed");
@@ -199,6 +231,24 @@ public class QueryAnalysisService {
     /**
      * 휴리스틱 기반 분석 결과 생성 (LLM 없이)
      */
+    /**
+     * API-first lane: one bounded registered cloud-route attempt; returns null
+     * when disabled or unavailable so the local fastChatModel stays the last
+     * resort.
+     */
+    private ChatModel apiLaneOrNull() {
+        if (!apiFirstEnabled || llmRouterAspect == null) {
+            return null;
+        }
+        try {
+            return llmRouterAspect.apiAttempt(apiFirstRoute, apiFirstTimeoutMs, apiFirstMaxTokens);
+        } catch (RuntimeException unavailable) {
+            TraceStore.inc("queryAnalysis.apiLane.unavailable");
+            TraceStore.putIfAbsent("queryAnalysis.apiLane.unavailableType", safeErrorType(unavailable));
+            return null;
+        }
+    }
+
     private QueryAnalysisResult createHeuristicResult(String query, boolean isExploration, boolean wantsFresh) {
         QueryIntent intent = QueryIntent.GENERAL;
         if (isExploration)

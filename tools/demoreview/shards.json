@@ -1,0 +1,22 @@
+[
+ {"k":1,"id":"briefs-awaiting","title":"지시서 감수: Downloads 의 최근 24h PASTE_* 중 DONE 아닌 것","how":"상태줄·수정 허용·테스트 명령·VERDICT 형식·범위 충돌을 lint_brief.ps1 과 채널 CLAIM 으로 대조, 문제 지시서별 고칠 1줄 제안"},
+ {"k":2,"id":"briefs-done-claims","title":"지시서 감수: 최근 DONE 보고 주장 vs 실제 트리","how":"devin-dispatch runs 의 최근 DONE 5건 REPORT 주장(file:line, 해시, 테스트 수)을 실제 파일로 대조, REVIEWED/CHALLENGE"},
+ {"k":3,"id":"chat-basic","title":"데모 감수: 로컬 채팅 기본 질의(한국어 5문항)","how":"targets.txt 1행 URL 로 [devin-test] 접두 질문 5개, 응답 시간·빈 응답·오류·엉뚱한 답 기록","local":5,"public":1},
+ {"k":4,"id":"chat-rag","title":"데모 감수: RAG 답변 근거/인용","how":"문서 기반 질문 4개, 인용 출처가 실제 문서에 있는지 대조","local":4},
+ {"k":5,"id":"chat-websearch","title":"데모 감수: 웹검색 결합 답변","how":"최신 정보 질문 3개, 출처 표시·환각·지연 기록","local":3},
+ {"k":6,"id":"chat-multiturn","title":"데모 감수: 멀티턴 맥락 유지","how":"3턴 대화 2세트, 앞 턴 참조 유지 여부","local":6},
+ {"k":7,"id":"chat-edge","title":"데모 감수: 이상 입력(빈 문자열·초장문·이모지·코드블록)","how":"입력 5종, 서버 오류·UI 깨짐·무한 대기 기록","local":5},
+ {"k":8,"id":"ui-chat-static","title":"데모 감수: 채팅 페이지 정적 자산(HTML/JS/CSS)","how":"콘솔 오류 후보, 깨진 링크, 접근성(라벨/대비) 정적 점검(코드 읽기)"},
+ {"k":9,"id":"ui-meta-display","title":"데모 감수: Meta Display 설정/수신 화면","how":"python -B scripts\\mrbd_visual_gate.py --quick 1회, contact-sheet 확인, HIGH 항목 기록"},
+ {"k":10,"id":"api-routing","title":"데모 감수: API 라우팅 설정 vs 코드","how":"configs/api-routing.yaml 와 docs/API_ROUTING_SPEC.md 대비 실제 라우팅 코드 file:line 불일치"},
+ {"k":11,"id":"asr-voice","title":"데모 감수: ASR/음성 경로","how":"ASR 설정·폴백 순서·오류 처리 코드 읽기 점검, 최근 asr 보고서 대조"},
+ {"k":12,"id":"regress-patches","title":"데모 감수: 최근 24h 적용 패치 회귀","how":"최근 적용/STAGED 패치 목록에서 근접 테스트 1개씩(별도 build dir), 실패 시 원인 file:line"},
+ {"k":13,"id":"public-smoke","title":"데모 감수: 공개 사이트 스모크","how":"targets.txt 2행 URL, [devin-test] 접두 2회 전송, 응답·지연·TLS 기록","public":2},
+ {"k":14,"id":"logs-errors","title":"데모 감수: 최근 1시간 서버 로그 오류","how":"로그 파일 tail 에서 ERROR/Exception 상위 패턴 10개, 원인 후보 file:line"},
+ {"k":15,"id":"perf","title":"데모 감수: 응답 지연","how":"로컬 질의 4개 소요시간, 스트림 첫 토큰 시간, 지난 시간 MEMORY 대비 악화 여부","local":4},
+ {"k":16,"id":"docs-drift","title":"데모 감수: 문서 vs 코드 드리프트","how":"DOC-PRIORITY-INDEX 상위 10 문서 주장 vs 코드, 모순 목록"},
+ {"k":17,"id":"tests-health","title":"데모 감수: 최근 테스트 결과","how":"최신 test-results XML 실패 목록(전체 스위트 실행 금지), 반복 실패 분류"},
+ {"k":18,"id":"security-ro","title":"데모 감수: 보안 읽기 점검","how":"비밀값 노출 패턴(값 출력 금지, 경로만), 오픈 엔드포인트 목록. PROTO_OPEN/관리자 강화 제안 금지"},
+ {"k":19,"id":"fleet-outputs","title":"지시서 감수: 지난 1시간 Devin run 결과 품질","how":"runs verdict 분포, EXITED_UNVERIFIED·TIMEOUT 원인, 같은 brief 재실행 여부"},
+ {"k":20,"id":"memory-quality","title":"메모리 감수: MEMORY.md/CONTEXT_PACK 품질","how":"지난 시간 MEMORY 항목 중 이미 해결된 것, 중복, 근거 없는 것 표시"}
+]

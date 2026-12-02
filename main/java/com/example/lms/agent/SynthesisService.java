@@ -37,7 +37,7 @@ public class SynthesisService {
     private double maxUnknownAttrRatio;
 
     /** CSV list of values that are treated as UNKNOWN (case-insensitive). */
-    @Value("${agent.knowledge-curation.unknown-value-tokens:unknown,unconfirmed,n/a,na,none,誘몄긽,遺덈챸,?뺣낫?놁쓬}")
+    @Value("${agent.knowledge-curation.unknown-value-tokens:unknown,unconfirmed,n/a,na,none,미상,불명,정보없음}")
     private String unknownValueTokensCsv;
 
     @Value("${agent.knowledge-curation.reject-verification-needed:true}")
@@ -67,22 +67,22 @@ public class SynthesisService {
         String safeDomain = safePromptText(gap.domain());
         String safeDescription = safePromptText(gap.description());
         String synthesisPrompt = """
-                ?뱀떊? ?먮낯 ?곗씠?곕? 援ъ“?뷀븯??遺꾩꽍媛?낅땲??
-                ?꾨옒 '二쇱젣'? '?먮낯'??諛뷀깢?쇰줈 ?듭떖 ?띿꽦(JSON)留??앹꽦?섏꽭??
-                諛섎뱶?????ㅽ궎留덈? ?곕Ⅴ?몄슂:
+                당신은 원본 데이터를 구조화하는 분석가입니다.
+                아래 '주제'와 '원본'을 바탕으로 핵심 속성(JSON)만 생성하세요.
+                반드시 이 스키마를 따르세요:
                 {
-                  "entity": "<?뷀떚?곕챸>",
-                  "domain": "<?꾨찓??",
-                  "attributes": { "<?띿꽦>": "<媛?", /* ... */ },
-                  "sources": ["<異쒖쿂1>", "<異쒖쿂2>", /* ... */]
+                  "entity": "<엔티티명>",
+                  "domain": "<도메인>",
+                  "attributes": { "<속성>": "<값>", /* ... */ },
+                  "sources": ["<출처1>", "<출처2>", /* ... */]
                 }
 
-                [二쇱젣]
+                [주제]
                 entity=%s
                 domain=%s
                 description=%s
 
-                [?먮낯]
+                [원본]
                 %s
                 """.formatted(
                 safeEntity,

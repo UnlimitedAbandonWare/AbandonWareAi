@@ -9,7 +9,9 @@ import java.security.MessageDigest;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.AbstractMap;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -27,6 +29,82 @@ public final class SafeRedactor {
     private static final System.Logger LOG = System.getLogger(SafeRedactor.class.getName());
     private static final int MAX_ITEMS = 80;
     private static final int MAX_DEPTH = 6;
+    // Exact producer keys and types only: a name containing "prompt"/"token"
+    // never grants access to raw content or credentials.
+    private static final Set<String> DIAGNOSTIC_FLAGS = Set.of(
+            "queryTransformer.bypassed",
+            "prompt.historyRendered", "prompt.lastAssistantRendered",
+            "prompt.contextInjected.history", "prompt.contextInjected.lastAssistant",
+            "prompt.contextInjected.memory", "prompt.contextInjected.delivered",
+            "prompt.memoryPresent", "prompt.events.memoryPresent",
+            "prompt.agentDebugEvidence.chatHarmony.applied", "prompt.builder.required.enforced",
+            "prompt.context.refiner.activated", "prompt.context.refiner.failSoft",
+            "prompt.learningDegraded",
+            "llm.gateway.openai.tokenParamRetry");
+    private static final Set<String> DIAGNOSTIC_COUNTS = Set.of(
+            "queryTransformer.bypassed.queryLength",
+            "prompt.webCount", "prompt.ragCount", "prompt.localDocsCount",
+            "prompt.citableEvidenceCount", "prompt.memoryLen",
+            "prompt.contextInjected.historyChars", "prompt.ctx.len", "prompt.instr.len",
+            "prompt.events.seq", "prompt.events.webCount", "prompt.events.ragCount",
+            "prompt.events.vectorCount", "prompt.events.localDocsCount",
+            "prompt.context.composer.input.ragCount", "prompt.localDocsRenderedCount",
+            "llm.call.approxInputTokens", "llm.ollamaNative.maxTokens",
+            "memory.session.tokenEstimate");
+    private static final Set<String> DIAGNOSTIC_NUMBERS = Set.of("prompt.context.refiner.phi");
+    private static final Set<String> QUERY_BYPASS_REASONS = Set.of(
+            "retrieval_off_direct", "infer_intent_failed", "empty_result", "cancelled",
+            "timeout", "breaker_open", "rejected", "transform_exception");
+    private static final Set<String> STANDARD_EVENT_LABEL_KEYS = Set.of(
+            "kind", "phase", "stage", "step", "component", "status",
+            "input.mode", "input.planId", "failure.reasonCode",
+            "failure.failureClass", "failure.exceptionType", "control.action",
+            "control.reasonCode", "control.breadcrumbId");
+
+    public static boolean isTypedDiagnostic(String key, Object value) {
+        if (isLoadoutDiagnostic(key, value)) return true;
+        if (Set.of("taa.version", "taa.outcome", "taa.topContributor.id", "taa.topContributor.group")
+                .contains(key == null ? "" : key)) {
+            return value instanceof String s && s.matches("[A-Za-z0-9_.:-]{1,80}")
+                    && s.equals(traceLabel(s));
+        }
+        if (Set.of("taa.outcome.risk", "ablation.score.final").contains(key == null ? "" : key)) {
+            return (value instanceof Double || value instanceof Float)
+                    && Double.isFinite(((Number) value).doubleValue())
+                    && ((Number) value).doubleValue() >= 0 && ((Number) value).doubleValue() <= 1;
+        }
+        if (DIAGNOSTIC_FLAGS.contains(key == null ? "" : key)) {
+            return value instanceof Boolean;
+        }
+        if (DIAGNOSTIC_NUMBERS.contains(key == null ? "" : key)) {
+            return (value instanceof Double || value instanceof Float)
+                    && Double.isFinite(((Number) value).doubleValue())
+                    && Math.abs(((Number) value).doubleValue()) <= 1_000_000d;
+        }
+        return DIAGNOSTIC_COUNTS.contains(key == null ? "" : key)
+                && (value instanceof Byte || value instanceof Short
+                    || value instanceof Integer || value instanceof Long)
+                && ((Number) value).longValue() >= 0;
+    }
+
+    public static boolean isStandardEventLabelKey(String key) {
+        return STANDARD_EVENT_LABEL_KEYS.contains(key == null ? "" : key);
+    }
+
+    // Only summaries produced here retain their identity on a second pass.
+    // A caller-supplied map with {present,len,hash12} is still untrusted input.
+    private static final class DiagnosticSummary extends AbstractMap<String, Object> {
+        private final Map<String, Object> fields;
+
+        private DiagnosticSummary(Map<String, Object> fields) {
+            this.fields = Collections.unmodifiableMap(new LinkedHashMap<>(fields));
+        }
+
+        @Override
+        public Set<Entry<String, Object>> entrySet() {
+            return fields.entrySet();
+        }
+    }
     private static final Set<String> RETRIEVAL_ORDER_AUTHORITIES = Set.of(
             "DEFAULT", "PLAN_DSL", "CFVM_FAILURE_PATTERN", "CFVM", "MoE");
     private static final Set<String> EXECUTION_PRIMARY_MODES = Set.of(
@@ -54,6 +132,46 @@ public final class SafeRedactor {
     public static String hashValue(String s) {
         String h = hash12(s);
         return h == null ? null : "hash:" + h;
+    }
+
+    /** Exact, bounded producer fields; this never grants access to arbitrary prompt content. */
+    public static boolean isLoadoutDiagnostic(String key, Object value) {
+        if (key == null) return false;
+        return switch (key) {
+            case "prompt.loadout.applied" -> value instanceof Boolean;
+            case "prompt.loadout.inputTokens" -> (value instanceof Byte || value instanceof Short
+                    || value instanceof Integer || value instanceof Long)
+                    && ((Number) value).longValue() >= 0 && ((Number) value).longValue() <= 1_000_000;
+            case "prompt.loadout.role" -> value instanceof String s
+                    && Set.of("MAIN_DEFAULT", "MAIN_FAST", "MAIN_HIGH", "SELFASK_BQ", "SELFASK_ER", "SELFASK_RC", "UNKNOWN").contains(s);
+            case "prompt.loadout.id" -> value instanceof String s && Set.of("safe-default", "compatible").contains(s);
+            case "prompt.loadout.version" -> "1".equals(value);
+            case "prompt.loadout.policy" -> "existing".equals(value);
+            case "prompt.loadout.retrieval" -> value instanceof String s && Set.of("CURRENT", "NONE").contains(s);
+            case "prompt.loadout.countMethod" -> "CL100K_ESTIMATE".equals(value);
+            case "prompt.loadout.observation" -> value instanceof String s && Set.of("OBSERVED", "NO_OBSERVATION").contains(s);
+            case "prompt.loadout.skills" -> value instanceof List<?> refs && refs.size() <= 3
+                    && refs.stream().allMatch(ref -> ref instanceof String
+                    && com.example.lms.prompt.pose.ModelLoadoutResolver.initialSkills().stream().anyMatch(skill -> skill.ref().equals(ref)));
+            case "prompt.loadout.reasons" -> value instanceof List<?> reasons && reasons.size() <= 8
+                    && reasons.stream().allMatch(reason -> reason instanceof String && LOADOUT_REASONS.contains(reason));
+            default -> false;
+        };
+    }
+
+    private static final Set<String> LOADOUT_REASONS = Set.of(
+            "FEATURE_OFF", "INVALID_LOADOUT_CONFIG", "MISSING_LOADOUT_CONTEXT", "TOOL_NOT_APPROVED",
+            "CAPABILITY_UNCONFIRMED", "INVALID_TOKEN_BUDGET", "REQUEST_TOKEN_BUDGET", "NONFACTUAL_DIRECT",
+            "ROLE_UNCONFIRMED", "ENDPOINT_ADAPTER_UNVERIFIED", "TOKEN_LIMIT_UNCONFIRMED", "OUTPUT_LIMIT",
+            "CONTEXT_LIMIT", "CORPUS_NOT_ALLOWED", "SKILL_CONFLICT_TIE", "OPTIONAL_SKILL_TOKEN_BUDGET",
+            "COMPATIBLE_LOADOUT", "FALLBACK_RUNTIME_UNVERIFIED", "MODEL_PROFILE_UNVERIFIED",
+            "RUNTIME_IDENTITY_MISMATCH", "RUNTIME_IDENTITY_UNVERIFIED", "ENDPOINT_FALLBACK_UNVERIFIED");
+
+    /** Keep a normalized correlation hash joinable when a context fallback already stored it. */
+    public static String hashValueOrPreserve(String value) {
+        if (value == null) return null;
+        String normalized = value.trim();
+        return normalized.matches("hash:[0-9a-f]{12}") ? normalized : hashValue(normalized);
     }
 
     public static String hash12(String s) {
@@ -175,8 +293,27 @@ public final class SafeRedactor {
     @SuppressWarnings("unchecked")
     private static Object diagnosticValue(String key, Object value, int maxStringLen, int depth) {
         if (value == null) return null;
+        if ("observedModel".equals(key) && value instanceof String s
+                && s.matches("[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,199}")) return s;
+        if (Set.of("observedProvider", "routeId", "fallbackReason", "observedReason",
+                "attachment.bind.reason", "rag.evidence.promotion.disabledReason", "finalAnswer.releaseReason",
+                "finalAnswer.evidenceReleaseState", "finalAnswer.retrievalExecution").contains(key == null ? "" : key)
+                && value instanceof String s && s.matches("[A-Za-z0-9_.:-]{1,80}")) return s;
         if (depth > MAX_DEPTH) return "(depth-limit)";
+        // ChatWorkflow's legacy producer used fixed boolean strings for this one flag.
+        if ("queryTransformer.bypassed".equals(key) && value instanceof String s
+                && ("true".equals(s) || "false".equals(s))) return Boolean.valueOf(s);
+        if ("queryTransformer.reason".equals(key) && value instanceof String s
+                && QUERY_BYPASS_REASONS.contains(s)) return s;
 
+        if (value instanceof DiagnosticSummary || isTypedDiagnostic(key, value)) {
+            return isLoadoutDiagnostic(key, value) && value instanceof List<?> list ? List.copyOf(list) : value;
+        }
+        if (key != null && key.startsWith("orch.events.v1.")
+                && isStandardEventLabelKey(key.substring("orch.events.v1.".length()))
+                && value instanceof String) {
+            return traceLabelOrFallback(value, "unknown");
+        }
         String normalizedKey = normalizeKey(key);
         if (value instanceof String s) {
             return diagnosticString(normalizedKey, s, maxStringLen);
@@ -308,16 +445,11 @@ public final class SafeRedactor {
         if (!includePreviewSafety && trimmed.isEmpty()) {
             out.put("empty", true);
         }
-        return out;
+        return new DiagnosticSummary(out);
     }
 
     private static Map<String, Object> urlSummary(String raw) {
-        Map<String, Object> out = scalarSummary(raw, true);
-        String host = extractHost(raw);
-        if (host != null && !host.isBlank()) {
-            out.put("host", host);
-        }
-        return out;
+        return scalarSummary(raw, true);
     }
 
     private static String extractHost(String value) {
@@ -474,6 +606,9 @@ public final class SafeRedactor {
 
     private static boolean isSafeScalarKey(String k) {
         return k.contains("provider")
+                || k.contains("fallbackto")
+                || k.contains("purpose")
+                || k.contains("whycode")
                 || k.contains("routekey")
                 || k.equals("model")
                 || k.endsWith(".model")

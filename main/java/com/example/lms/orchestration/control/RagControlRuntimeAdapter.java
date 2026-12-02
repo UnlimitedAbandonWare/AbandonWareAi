@@ -18,6 +18,11 @@ import java.util.Set;
 public final class RagControlRuntimeAdapter {
 
     static final String PRESENTATION_INPUT_TRACE_KEY = "ragControl.presentation.runtimeInput";
+    private static final Set<String> VERIFIER_TERMINAL_STAGES = Set.of(
+            "not_run", "draft_presence", "entity_validation", "context_presence", "claim_verification",
+            "source_credibility", "meta_check", "fact_classification", "evidence_coverage", "correction");
+    private static final Set<String> VERIFIER_TERMINAL_REASONS = Set.of(
+            "pass", "corrected", "partial", "insufficient", "rejected", "unknown");
 
     public static void capturePresentationInput(RuntimeInput input) {
         TraceStore.putInternal(PRESENTATION_INPUT_TRACE_KEY, input);
@@ -26,6 +31,10 @@ public final class RagControlRuntimeAdapter {
     public static RuntimeInput currentPresentationInput() {
         Object value = TraceStore.get(PRESENTATION_INPUT_TRACE_KEY);
         return value instanceof RuntimeInput input ? input : null;
+    }
+
+    static boolean finalBodyMissing(RuntimeInput input) {
+        return input != null && input.hardGuardHeld() && Boolean.TRUE.equals(TraceStore.get("finalAnswer.bodyMissing"));
     }
 
     public List<RagControlFinding> collect(
@@ -56,7 +65,15 @@ public final class RagControlRuntimeAdapter {
         if (!input.finalBoundaryReached()) {
             return unfinishedFindings(input.hardGuardHeld());
         }
-        LineageProof proof = lineageProof(timelineId, timeline, attempts);
+        if (input.hasNonModelRelease()
+                && (!input.nonModelReleaseEligible()
+                || !nonModelMetadataConsistent(input, timelineId, timeline, attempts))) {
+            input = input.withHardGuardHeld();
+        }
+        boolean nonModelRelease = input.hasNonModelRelease();
+        LineageProof proof = nonModelRelease
+                ? missingLineage(timelineId)
+                : lineageProof(timelineId, timeline, attempts);
         ArrayList<RagControlFinding> findings = new ArrayList<>(7);
         findings.add(finding(
                 RagControlFinding.Stage.REQUEST,
@@ -78,10 +95,86 @@ public final class RagControlRuntimeAdapter {
                 Map.of("finalBoundaryReached", true)));
         findings.add(retrievalFinding(input, proof));
         findings.add(promptEvidenceFinding(input, proof));
-        findings.add(llmFinding(input, proof));
-        findings.add(verificationFinding(input, proof));
+        findings.add(nonModelRelease
+                ? nonModelFinding(RagControlFinding.Stage.LLM, input, proof)
+                : llmFinding(input, proof));
+        findings.add(nonModelRelease
+                ? nonModelFinding(RagControlFinding.Stage.VERIFICATION, input, proof)
+                : verificationFinding(input, proof));
         findings.add(finalFinding(input, proof));
         return List.copyOf(findings);
+    }
+
+    private RagControlFinding nonModelFinding(
+            RagControlFinding.Stage stage, RuntimeInput input, LineageProof proof) {
+        return finding(stage, RagControlFinding.FailureClass.OBSERVABILITY_GAP,
+                RagControlFinding.EvidenceStatus.OBSERVED,
+                RagControlFinding.Authority.VERIFICATION, RagActionPlan.Action.DEGRADE,
+                input.nonModelRelease().reasonCode(), proof,
+                Map.of("nonModelReleaseKind", input.nonModelRelease().name(),
+                        "nonModelReleaseBodyHash", input.nonModelBodyHash(),
+                        "nonModelReleaseRequestHash", SafeRedactor.hashValue(input.nonModelTimelineId()),
+                        "nonModelReleaseBound", true));
+    }
+
+    /** Missing observations do not contradict a non-model body; supplied contradictions do. */
+    private boolean nonModelMetadataConsistent(
+            RuntimeInput input, String timelineId,
+            List<Map<String, Object>> timeline, List<Map<String, Object>> attempts) {
+        if (timelineId == null || !timelineId.equals(input.nonModelTimelineId())) {
+            return false;
+        }
+        List<Map<String, Object>> safeTimeline = timeline == null ? List.of() : timeline;
+        List<Map<String, Object>> safeAttempts = attempts == null ? List.of() : attempts;
+        Set<String> requestHashes = new LinkedHashSet<>();
+        int finalCount = 0;
+        for (Map<String, Object> row : safeTimeline) {
+            if (row == null || !isProofHash(row.get("requestHash"))) return false;
+            requestHashes.add(proofHash(row.get("requestHash")));
+            if (!timelineId.equals(row.get("timelineId"))) return false;
+            if (row.containsKey("requestExecutionHash")
+                    && !SafeRedactor.hashValue(timelineId).equals(row.get("requestExecutionHash"))) return false;
+            boolean finalBoundary = "final_boundary".equals(row.get("phase"));
+            if (finalBoundary && ++finalCount > 1) return false;
+            if ((finalBoundary || row.containsKey("finalHash"))
+                    && !input.nonModelBodyHash().equals(proofHash(row.get("finalHash")))) return false;
+        }
+        Set<String> ordinalPairs = new LinkedHashSet<>();
+        for (Map<String, Object> row : safeAttempts) {
+            if (row == null || !isProofHash(row.get("requestHash"))) return false;
+            requestHashes.add(proofHash(row.get("requestHash")));
+            if (!timelineId.equals(row.get("timelineId"))) return false;
+            if (row.containsKey("requestExecutionHash")
+                    && !SafeRedactor.hashValue(timelineId).equals(row.get("requestExecutionHash"))) return false;
+            int logical = positiveInt(row.get("logicalCallOrdinal"));
+            int attempt = positiveInt(row.get("attemptOrdinal"));
+            int dropped = nonNegativeInt(row.get("attemptDropped"));
+            if (logical <= 0 || attempt <= 0
+                    || dropped < 0
+                    || positiveInt(row.get("attemptTotal")) != safeAttempts.size() + dropped
+                    || !ordinalPairs.add(logical + ":" + attempt)) return false;
+            boolean receipt = Boolean.TRUE.equals(row.get("providerReceiptObserved"));
+            boolean provider = Boolean.TRUE.equals(row.get("providerAttemptObserved"));
+            boolean wire = Boolean.TRUE.equals(row.get("wireAttemptObserved"));
+            if ((receipt || provider || wire
+                    || "provider_receive".equals(row.get("evidenceBoundary"))
+                    || "controlled_http_server".equals(row.get("providerReceiptSource")))
+                    && !(receipt && provider && wire
+                    && "controlled_http_server".equals(row.get("providerReceiptSource"))
+                    && "provider_receive".equals(row.get("evidenceBoundary"))
+                    && Boolean.TRUE.equals(row.get("modelAdapterAttemptObserved"))
+                    && Boolean.TRUE.equals(row.get("clientHttpExchangeObserved"))
+                    && Boolean.TRUE.equals(row.get("clientHttpResponseObserved"))
+                    && Boolean.TRUE.equals(row.get("responseObserved"))
+                    && isProofHash(row.get("promptHash"))
+                    && isProofHash(row.get("optionsHash"))
+                    && isProofHash(row.get("responseHash"))
+                    && isExactSha256(row.get("httpRequestBodyHash"))
+                    && positiveInt(row.get("httpRequestBodyUtf8ByteCount")) > 0
+                    && isExactSha256(row.get("httpResponseBodyHash"))
+                    && positiveInt(row.get("httpResponseBodyUtf8ByteCount")) > 0)) return false;
+        }
+        return requestHashes.size() <= 1;
     }
 
     private List<RagControlFinding> unfinishedFindings(boolean hardGuardHeld) {
@@ -97,7 +190,7 @@ public final class RagControlRuntimeAdapter {
                                 "existing_release_guard_hold",
                                 null,
                                 RagControlFinding.LineageStatus.MISSING,
-                                Map.of("releaseGuardHeld", true))
+                                releaseGuardEvidence())
                         : RagControlFinding.observabilityGap(stage))
                 .toList();
     }
@@ -136,6 +229,17 @@ public final class RagControlRuntimeAdapter {
                 Map.of("returnedCount", input.retrievedCount(), "afterFilterCount", input.citableCount()));
     }
 
+    private static Map<String, Object> releaseGuardEvidence() {
+        Object reason = TraceStore.get("finalAnswer.releaseReason");
+        if (reason instanceof String value && java.util.Set.of(
+                "verification_insufficient", "verification_rejected",
+                "verification_state_inconsistent", "verification_outcome_unknown",
+                "claim_source_binding_unresolved", "verification_partial_withheld", "final_answer_blank").contains(value)) {
+            return Map.of("releaseGuardHeld", true, "releaseReason", value);
+        }
+        return Map.of("releaseGuardHeld", true);
+    }
+
     private RagControlFinding promptEvidenceFinding(RuntimeInput input, LineageProof proof) {
         if (input.hardGuardHeld()) {
             return finding(
@@ -146,7 +250,7 @@ public final class RagControlRuntimeAdapter {
                     RagActionPlan.Action.HOLD,
                     "existing_release_guard_hold",
                     proof,
-                    Map.of("releaseGuardHeld", true));
+                    releaseGuardEvidence());
         }
         if (input.citableCount() == 0) {
             return finding(
@@ -183,12 +287,17 @@ public final class RagControlRuntimeAdapter {
                     Map.of("responseObserved", false));
         }
         if (!proof.complete()) {
+            // 검증 필요 응답은 lineage 누락을 보류 사유로 유지하고(UAW 게이트의
+            // shadow 판정도 이 HOLD finding을 근거로 한다), 검증 불필요 응답은
+            // 비종결 관측으로만 남긴다.
             return finding(
                     RagControlFinding.Stage.LLM,
                     RagControlFinding.FailureClass.OBSERVABILITY_GAP,
                     RagControlFinding.EvidenceStatus.EVIDENCE_NEEDED,
                     RagControlFinding.Authority.VERIFICATION,
-                    RagActionPlan.Action.HOLD,
+                    input.verificationRequired()
+                            ? RagActionPlan.Action.HOLD
+                            : RagActionPlan.Action.DEGRADE,
                     "runtime_lineage_missing",
                     proof,
                     Map.of("responseObserved", true, "lineageComplete", false));
@@ -205,6 +314,29 @@ public final class RagControlRuntimeAdapter {
     }
 
     private RagControlFinding verificationFinding(RuntimeInput input, LineageProof proof) {
+        if (!input.verificationRequired()) {
+            return finding(
+                    RagControlFinding.Stage.VERIFICATION,
+                    RagControlFinding.FailureClass.NONE,
+                    RagControlFinding.EvidenceStatus.OBSERVED,
+                    RagControlFinding.Authority.VERIFICATION,
+                    RagActionPlan.Action.CONTINUE,
+                    "verification_not_required",
+                    proof,
+                    Map.of("verificationRequired", false));
+        }
+        if (input.verificationUnknownReleaseAllowed() && !input.verificationAccepted()
+                && !input.hardGuardHeld() && !input.answerBlank() && proof.complete()) {
+            return finding(
+                    RagControlFinding.Stage.VERIFICATION,
+                    RagControlFinding.FailureClass.OBSERVABILITY_GAP,
+                    RagControlFinding.EvidenceStatus.OBSERVED,
+                    RagControlFinding.Authority.VERIFICATION,
+                    RagActionPlan.Action.DEGRADE,
+                    "verification_unknown_release",
+                    proof,
+                    Map.of("verificationRequired", true, "verificationKnown", false));
+        }
         if (!input.verificationKnown()) {
             return finding(
                     RagControlFinding.Stage.VERIFICATION,
@@ -239,14 +371,15 @@ public final class RagControlRuntimeAdapter {
     }
 
     private RagControlFinding finalFinding(RuntimeInput input, LineageProof proof) {
-        if (input.answerBlank()) {
+        boolean bodyMissing = finalBodyMissing(input);
+        if (input.answerBlank() || bodyMissing) {
             return finding(
                     RagControlFinding.Stage.FINAL,
                     RagControlFinding.FailureClass.SILENT_FAILURE,
                     RagControlFinding.EvidenceStatus.VERIFIED,
                     RagControlFinding.Authority.VERIFICATION,
                     RagActionPlan.Action.HOLD,
-                    "silent_failure",
+                    bodyMissing ? "final_answer_blank" : "silent_failure",
                     proof,
                     Map.of("selectedCount", 0));
         }
@@ -267,6 +400,21 @@ public final class RagControlRuntimeAdapter {
                 "final_answer_observed",
                 proof,
                 Map.copyOf(evidence));
+    }
+
+    private static Map<String, Object> verificationEvidence(Map<String, Object> evidence) {
+        Map<String, Object> result = new LinkedHashMap<>(evidence);
+        String terminalStage = diagnosticLabel(TraceStore.get("factVerifier.terminalStage"), VERIFIER_TERMINAL_STAGES);
+        String terminalReason = diagnosticLabel(TraceStore.get("factVerifier.terminalReason"), VERIFIER_TERMINAL_REASONS);
+        if (terminalStage != null) result.put("terminalStage", terminalStage);
+        if (terminalReason != null) result.put("terminalReason", terminalReason);
+        Object judgeUnavailable = TraceStore.get("factVerifier.judgeUnavailable");
+        if (judgeUnavailable instanceof Boolean) result.put("judgeUnavailable", judgeUnavailable);
+        return Map.copyOf(result);
+    }
+
+    private static String diagnosticLabel(Object value, Set<String> allowed) {
+        return value instanceof String label && allowed.contains(label) ? SafeRedactor.traceLabel(label) : null;
     }
 
     private RagControlFinding finding(
@@ -290,7 +438,7 @@ public final class RagControlRuntimeAdapter {
                 proof.complete()
                         ? RagControlFinding.LineageStatus.COMPLETE
                         : RagControlFinding.LineageStatus.MISSING,
-                evidence);
+                stage == RagControlFinding.Stage.VERIFICATION ? verificationEvidence(evidence) : evidence);
     }
 
     private LineageProof lineageProof(
@@ -465,6 +613,45 @@ public final class RagControlRuntimeAdapter {
         return value != null && String.valueOf(value).matches("(?i)hash:[a-f0-9]{12,64}");
     }
 
+    public enum NonModelRelease {
+        NONE(""),
+        SUPPORTED_EXCERPT("verification_unavailable_excerpt"),
+        VERIFICATION_GUIDANCE("verification_unavailable_guidance"),
+        INSUFFICIENT_EXCERPT("verification_insufficient_excerpt"),
+        INSUFFICIENT_GUIDANCE("verification_insufficient_guidance"),
+        PUBLISHED_CHARACTER_EXCERPT("published_character_excerpt"),
+        VERIFIED_SUBSET("verification_supported_subset"),
+        CITED_VERIFIED_SUBSET("verification_cited_supported_subset"),
+        ATTRIBUTED_VERIFIED_SUBSET("verification_attributed_supported_subset"),
+        PROVISIONAL_ANSWER("verification_provisional_answer"),
+        SUBJECT_MISMATCH_GUIDANCE("answer_subject_mismatch"),
+        SUBJECT_EVIDENCE_GUIDANCE("answer_subject_evidence_missing");
+
+        private final String reasonCode;
+        NonModelRelease(String reasonCode) { this.reasonCode = reasonCode; }
+        public String reasonCode() { return reasonCode; }
+
+        static NonModelRelease fromReason(String reason) {
+            for (NonModelRelease release : values()) {
+                if (release != NONE && release.reasonCode.equals(reason)) {
+                    return release;
+                }
+            }
+            return NONE;
+        }
+    }
+
+    private static String boundBodyHash(String body) {
+        if (body == null || body.isBlank()) return null;
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(body.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return "hash:" + java.util.HexFormat.of().formatHex(digest, 0, 6);
+        } catch (java.security.NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("sha256_unavailable", impossible);
+        }
+    }
+
     public record RuntimeInput(
             boolean ragRequested,
             int retrievedCount,
@@ -473,7 +660,114 @@ public final class RagControlRuntimeAdapter {
             boolean verificationKnown,
             boolean verificationAccepted,
             boolean hardGuardHeld,
-            boolean finalBoundaryReached) {
+            boolean finalBoundaryReached,
+            boolean verificationRequired,
+            NonModelRelease nonModelRelease,
+            String nonModelBodyHash,
+            String nonModelTimelineId,
+            boolean verificationUnknownReleaseAllowed) {
+
+        public RuntimeInput(
+                boolean ragRequested, int retrievedCount, int citableCount,
+                boolean answerBlank, boolean verificationKnown, boolean verificationAccepted,
+                boolean hardGuardHeld, boolean finalBoundaryReached, boolean verificationRequired,
+                NonModelRelease nonModelRelease, String nonModelBodyHash, String nonModelTimelineId) {
+            this(ragRequested, retrievedCount, citableCount, answerBlank, verificationKnown,
+                    verificationAccepted, hardGuardHeld, finalBoundaryReached, verificationRequired,
+                    nonModelRelease, nonModelBodyHash, nonModelTimelineId, false);
+        }
+
+        public RuntimeInput(
+                boolean ragRequested, int retrievedCount, int citableCount,
+                boolean answerBlank, boolean verificationKnown, boolean verificationAccepted,
+                boolean hardGuardHeld, boolean finalBoundaryReached, boolean verificationRequired) {
+            this(ragRequested, retrievedCount, citableCount, answerBlank, verificationKnown,
+                    verificationAccepted, hardGuardHeld, finalBoundaryReached, verificationRequired,
+                    NonModelRelease.NONE, null, null);
+        }
+
+        public RuntimeInput withNonModelRelease(String reason, String finalBody) {
+            NonModelRelease kind = NonModelRelease.fromReason(reason);
+            boolean subsetWithMarkdownLink = kind == NonModelRelease.VERIFIED_SUBSET
+                    && finalBody != null && finalBody.contains("](");
+            boolean attributedSubsetWithoutLink = (kind == NonModelRelease.ATTRIBUTED_VERIFIED_SUBSET
+                    || kind == NonModelRelease.CITED_VERIFIED_SUBSET)
+                    && (finalBody == null || !finalBody.contains("](https://"));
+            if (kind == NonModelRelease.NONE || subsetWithMarkdownLink || attributedSubsetWithoutLink) {
+                return new RuntimeInput(ragRequested, retrievedCount, citableCount, answerBlank,
+                        verificationKnown, verificationAccepted, hardGuardHeld,
+                        finalBoundaryReached, verificationRequired);
+            }
+            Object timeline = TraceStore.get(ModelRuntimeHealthTracker.REQUEST_TIMELINE_TRACE_KEY);
+            return new RuntimeInput(ragRequested, retrievedCount, citableCount, answerBlank,
+                    verificationKnown, verificationAccepted, hardGuardHeld, finalBoundaryReached,
+                    verificationRequired, kind, boundBodyHash(finalBody),
+                    timeline == null ? null : String.valueOf(timeline));
+        }
+
+        public RuntimeInput withVerificationUnknownRelease(boolean allowed) {
+            return new RuntimeInput(ragRequested, retrievedCount, citableCount, answerBlank,
+                    verificationKnown, verificationAccepted, hardGuardHeld, finalBoundaryReached,
+                    verificationRequired, nonModelRelease, nonModelBodyHash, nonModelTimelineId,
+                    allowed && verificationRequired && !verificationAccepted && !hardGuardHeld
+                            && finalBoundaryReached && !answerBlank && nonModelRelease == NonModelRelease.NONE);
+        }
+
+        boolean hasNonModelRelease() { return nonModelRelease != NonModelRelease.NONE; }
+
+        boolean nonModelReleaseEligible() {
+            Object status = TraceStore.get("finalAnswer.verificationStatus");
+            boolean verdictEligible = switch (nonModelRelease) {
+                case VERIFIED_SUBSET -> verificationKnown && "partial".equals(status) && citableCount == 0;
+                case ATTRIBUTED_VERIFIED_SUBSET, CITED_VERIFIED_SUBSET ->
+                        verificationKnown && "partial".equals(status) && citableCount > 0
+                        && Boolean.TRUE.equals(TraceStore.get("factVerifier.attributedRepair.accepted"));
+                case INSUFFICIENT_EXCERPT, INSUFFICIENT_GUIDANCE ->
+                        verificationKnown && "insufficient".equals(status);
+                case PROVISIONAL_ANSWER -> provisionalReleaseAuthorized(status);
+                default -> ragRequested && !verificationKnown;
+            };
+            boolean releaseEligible = nonModelRelease == NonModelRelease.PUBLISHED_CHARACTER_EXCERPT
+                    ? ragRequested && citableCount == 1
+                    : verificationRequired && verdictEligible && !verificationAccepted;
+            if (nonModelRelease == NonModelRelease.SUBJECT_MISMATCH_GUIDANCE
+                    || nonModelRelease == NonModelRelease.SUBJECT_EVIDENCE_GUIDANCE) {
+                releaseEligible = ragRequested && citableCount == 0
+                        && "UNVERIFIED".equals(TraceStore.get("finalAnswer.releaseStatus"))
+                        && nonModelRelease.reasonCode().equals(TraceStore.get("finalAnswer.releaseReason"))
+                        && Boolean.FALSE.equals(TraceStore.get("finalAnswer.memorySaveAllowed"));
+            }
+            return releaseEligible
+                    && !hardGuardHeld && finalBoundaryReached && !answerBlank
+                    && nonModelBodyHash != null && nonModelTimelineId != null
+                    && !nonModelTimelineId.isBlank();
+        }
+
+        private boolean provisionalReleaseAuthorized(Object verificationStatus) {
+            Object originalReason = TraceStore.get("finalAnswer.originalReleaseReason");
+            boolean unresolved = switch (String.valueOf(verificationStatus)) {
+                case "unknown", "fail_soft", "insufficient", "partial" -> true;
+                case "not_run" -> !verificationKnown && citableCount == 0
+                        && ("verification_not_required".equals(originalReason)
+                                || "general_background_without_verified_evidence".equals(originalReason));
+                default -> false;
+            };
+            return unresolved
+                    && "UNVERIFIED".equals(TraceStore.get("finalAnswer.releaseStatus"))
+                    && Boolean.TRUE.equals(TraceStore.get("finalAnswer.releaseAllowed"))
+                    && NonModelRelease.PROVISIONAL_ANSWER.reasonCode().equals(TraceStore.get("finalAnswer.releaseReason"))
+                    && Boolean.FALSE.equals(TraceStore.get("finalAnswer.memorySaveAllowed"));
+        }
+
+        boolean matchesNonModelBody(String body) {
+            return nonModelBodyHash != null && nonModelBodyHash.equals(boundBodyHash(body));
+        }
+
+        RuntimeInput withHardGuardHeld() {
+            return new RuntimeInput(ragRequested, retrievedCount, citableCount, answerBlank,
+                    verificationKnown, verificationAccepted, true, finalBoundaryReached,
+                    verificationRequired);
+        }
 
         public RuntimeInput(
                 boolean ragRequested,
@@ -494,7 +788,33 @@ public final class RagControlRuntimeAdapter {
                     true);
         }
 
+        public RuntimeInput(
+                boolean ragRequested,
+                int retrievedCount,
+                int citableCount,
+                boolean answerBlank,
+                boolean verificationKnown,
+                boolean verificationAccepted,
+                boolean hardGuardHeld,
+                boolean finalBoundaryReached) {
+            this(
+                    ragRequested,
+                    retrievedCount,
+                    citableCount,
+                    answerBlank,
+                    verificationKnown,
+                    verificationAccepted,
+                    hardGuardHeld,
+                    finalBoundaryReached,
+                    true);
+        }
+
         public RuntimeInput {
+            nonModelRelease = nonModelRelease == null ? NonModelRelease.NONE : nonModelRelease;
+            if (nonModelRelease == NonModelRelease.NONE) {
+                nonModelBodyHash = null;
+                nonModelTimelineId = null;
+            }
             retrievedCount = Math.max(0, retrievedCount);
             citableCount = Math.max(0, citableCount);
         }
@@ -505,6 +825,21 @@ public final class RagControlRuntimeAdapter {
                     0,
                     0,
                     true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true);
+        }
+
+        /** 입력 자체가 수집되지 않은 제어-계층 갭 — 근거 부족 상태로 위장하지 않는다. */
+        public static RuntimeInput controlGap() {
+            return new RuntimeInput(
+                    true,
+                    0,
+                    0,
+                    false,
+                    false,
                     false,
                     false,
                     false,

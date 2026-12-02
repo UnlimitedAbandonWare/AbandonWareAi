@@ -10,6 +10,8 @@ import com.example.lms.search.provider.WebSearchProvider;
 import com.example.lms.service.rag.pre.QueryContextPreprocessor;
 import com.example.lms.service.routing.plan.RoutingPlanService;
 import com.example.lms.trace.SafeRedactor;
+import dev.langchain4j.data.document.Metadata;
+import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.rag.content.Content;
 import dev.langchain4j.rag.content.retriever.ContentRetriever;
 import dev.langchain4j.rag.query.Query;
@@ -151,7 +153,12 @@ public class AnalyzeWebSearchRetriever implements ContentRetriever {
                         raw.stream()
                                 .filter(Objects::nonNull)
                                 .filter(s -> !s.isBlank())
-                                .map(Content::from)
+                                .map(s -> {
+                                    String sourceUrl = RagEvidenceAttributionService.sanitizePublicUrl(
+                                            RagEvidenceAttributionService.firstUrlFromText(s));
+                                    return sourceUrl == null ? Content.from(s) : Content.from(
+                                            TextSegment.from(s, Metadata.from(Map.of("url", sourceUrl))));
+                                })
                                 .forEach(out::add);
                     }
                 } catch (RuntimeException | AssertionError e) {
@@ -176,7 +183,12 @@ public class AnalyzeWebSearchRetriever implements ContentRetriever {
                     raw.stream()
                             .filter(Objects::nonNull)
                             .filter(s -> !s.isBlank())
-                            .map(Content::from)
+                            .map(s -> {
+                                String sourceUrl = RagEvidenceAttributionService.sanitizePublicUrl(
+                                        RagEvidenceAttributionService.firstUrlFromText(s));
+                                return sourceUrl == null ? Content.from(s) : Content.from(
+                                        TextSegment.from(s, Metadata.from(Map.of("url", sourceUrl))));
+                            })
                             .forEach(out::add);
                 }
             } catch (RuntimeException | AssertionError e) {
@@ -309,7 +321,12 @@ public class AnalyzeWebSearchRetriever implements ContentRetriever {
             raw.stream()
                     .filter(Objects::nonNull)
                     .filter(s -> !s.isBlank())
-                    .map(Content::from)
+                    .map(s -> {
+                        String sourceUrl = RagEvidenceAttributionService.sanitizePublicUrl(
+                                RagEvidenceAttributionService.firstUrlFromText(s));
+                        return sourceUrl == null ? Content.from(s) : Content.from(
+                                TextSegment.from(s, Metadata.from(Map.of("url", sourceUrl))));
+                    })
                     .forEach(contents::add);
         }
 

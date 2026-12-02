@@ -1,0 +1,54 @@
+# hard-negative evaluation config (offline tooling only).
+# Mutable spec: re-read before each run; product settings are never applied from here.
+dataset:
+  dir: data/agent-handoff/codex-autonomy/embed-doc-api4-5f599b1d
+  documents: documents.jsonl
+  chunks: chunks_1000_12.jsonl
+  golden: golden.jsonl
+out:
+  dir: data/eval/hard-negative
+mining:
+  top_k: 10                 # candidates per path considered for traps
+  negatives_per_question: 3 # traps kept per question after false-negative exclusion
+bm25:
+  k1: 1.5
+  b: 0.75
+dense:
+  provider: gateway:cohere/embed-v5.0-pro
+  dimensions: 1536
+  cache_dir: var/embed-bakeoff-cache
+  cache_epoch: "20261011-actual-909feb556f2f-0edbd35b7b9b"
+  ollama_url: http://127.0.0.1:11435
+  openai_base_url: https://api.openai.com/v1
+hybrid:
+  dense_weight: 0.7         # hybrid = w*minmax(dense) + (1-w)*minmax(bm25)
+false_negative:
+  title_jaccard: 0.60             # cand title vs gold title token-jaccard >= -> probable dup
+  text_jaccard: 0.50              # cand text  vs gold text  token-jaccard >= -> probable dup
+  same_source_title_jaccard: 0.40 # same source path + title jaccard >= -> probable dup
+shadow:
+  # mirrors product flag hard_negative.shadow.enabled (default off)
+  enabled: false
+  path: data/eval/hard-negative/mined_shadow.jsonl
+  top_k: 10
+  min_drop: 1
+tuning:
+  # W4 offline rescore candidates - PROPOSAL ONLY, never applied to product config.
+  candidates:
+    - name: baseline
+      dense_weight: 0.7
+      title_boost: 0.0
+      dup_demote: 0.0
+    - name: dense_heavy_09
+      dense_weight: 0.9
+      title_boost: 0.0
+      dup_demote: 0.0
+    - name: keyword_boost_03
+      dense_weight: 0.7
+      title_boost: 0.3
+      dup_demote: 0.0
+    - name: keyword_boost_05_dedup
+      dense_weight: 0.5
+      title_boost: 0.5
+      dup_demote: 0.2
+  objective: margin_mean_desc_then_confusion10_asc

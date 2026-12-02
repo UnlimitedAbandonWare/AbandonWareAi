@@ -1,0 +1,533 @@
+#!/usr/bin/env python3
+"""Baseline failure analysis and 6-KPI quantifier for Devin -> SOL 6.2 fallback."""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import re
+import statistics
+import sys
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+TOOLS_ROOT = Path(os.environ.get("USERPROFILE", str(Path.home()))) / "grokbot-tools"
+DEFAULT_SUB_RUNS = TOOLS_ROOT / "devin-sub" / "runs"
+DEFAULT_FLEET_DIR = REPO_ROOT / "data" / "agent-handoff" / "devin-fleet"
+DEFAULT_TRACE_DIR = REPO_ROOT / "var" / "fleet-traces"
+DEFAULT_CODEX_SESSIONS = Path(os.environ.get("USERPROFILE", str(Path.home()))) / ".codex" / "sessions"
+
+KST = dt.timezone(dt.timedelta(hours=9))
+_FAILURE_TOKEN_RE = re.compile(
+    r"(rate[_-]?limit(?:ed|_no_replay)?|\b401\b|\b403\b|\b429\b|"
+    r"DELIVERY_UNKNOWN|REGISTRATION_HOLD|STOP_NO_RETRY|EXITED_UNVERIFIED|"
+    r"NEEDS_CONFIRM|free_recovery_wait|free_capacity_wait|fallback_exited|"
+    r"work_scope_preimage_changed|sub_registration_owner_exited|live_stall)",
+    re.I,
+)
+
+
+def parse_timestamp(value: Any) -> float | None:
+    """Parse KST strings, ISO timestamps, or epoch seconds to UTC epoch."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value) if value > 1e8 else None
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    if raw.endswith(" KST"):
+        try:
+            parsed = dt.datetime.strptime(raw[:-4].strip(), "%Y-%m-%d %H:%M:%S")
+            return parsed.replace(tzinfo=KST).timestamp()
+        except ValueError:
+            return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(raw)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.timestamp()
+    except ValueError:
+        return None
+
+
+def _percentile(values: list[float], pct: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, int(round((len(ordered) - 1) * pct))))
+    return round(ordered[idx], 3)
+
+
+def _latency_summary(values: list[float]) -> dict[str, Any]:
+    clean = [round(v, 3) for v in values if isinstance(v, (int, float)) and v >= 0]
+    if not clean:
+        return {"count": 0, "meanSec": None, "medianSec": None, "p95Sec": None}
+    return {
+        "count": len(clean),
+        "meanSec": round(sum(clean) / len(clean), 3),
+        "medianSec": round(statistics.median(clean), 3),
+        "p95Sec": _percentile(clean, 0.95),
+    }
+
+
+def _rate(num: int, den: int) -> float | None:
+    if den <= 0:
+        return None
+    return round((num / den) * 100.0, 2)
+
+
+def _load_json(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _is_sol_verified_pass(rec: dict[str, Any]) -> bool:
+    if rec.get("accepted") is True and str(rec.get("acceptanceStatus") or "").upper() == "PASS":
+        return True
+    v2 = rec.get("sol2Verification")
+    if isinstance(v2, dict) and v2.get("ok") is True and str(v2.get("verdict") or "").upper() == "PASS":
+        return True
+    verifies = rec.get("verifies") or []
+    return any(
+        isinstance(v, dict)
+        and v.get("state") == "DONE"
+        and v.get("accepted") is True
+        and str(v.get("acceptanceStatus") or "").upper() == "PASS"
+        for v in verifies
+    )
+
+
+def analyze_sub_runs(sub_runs_dir: Path = DEFAULT_SUB_RUNS, limit: int = 300) -> dict[str, Any]:
+    """Summarize recent devin-sub runs, failure causes, and fallback outcomes."""
+    if not sub_runs_dir.is_dir():
+        return {"total": 0, "states": {}, "failureCauses": {}, "records": []}
+    files = sorted(sub_runs_dir.glob("*/sub-run.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if limit > 0:
+        files = files[:limit]
+    states: Counter[str] = Counter()
+    causes: Counter[str] = Counter()
+    failure_classes: Counter[str] = Counter()
+    fb_providers: Counter[str] = Counter()
+    try:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from scripts.orch.dyn import resilience_governor as _gov
+    except ImportError:
+        _gov = None
+    sol_attempts = 0
+    sol_verified = 0
+    native_launched = 0
+    native_failed = 0
+    failover_latencies: list[float] = []
+    completion_durations: list[float] = []
+    rework_count = 0
+
+    for sf in files:
+        rec = _load_json(sf)
+        if not rec or rec.get("dryRun"):
+            continue
+        st = str(rec.get("state") or "UNKNOWN").upper()
+        reason = str(rec.get("reason") or "")
+        states[st] += 1
+        if st not in ("DONE", "RUNNING") and reason:
+            causes[f"{st}:{reason}"] += 1
+        elif st in ("FAILED", "BLOCKED", "DELIVERY_UNKNOWN", "EXITED_UNVERIFIED"):
+            causes[f"{st}:unspecified"] += 1
+        if _gov is not None and st not in ("DONE", "RUNNING"):
+            fc = _gov.classify_failure(rec).get("failureClass") or "NONE"
+            if fc != "NONE":
+                failure_classes[fc] += 1
+
+        fb = rec.get("fallback") if isinstance(rec.get("fallback"), dict) else None
+        created_ts = parse_timestamp(rec.get("createdAt"))
+        started_ts = parse_timestamp(rec.get("startedAt"))
+        ended_ts = parse_timestamp(rec.get("endedAt"))
+        if started_ts and ended_ts and ended_ts >= started_ts:
+            completion_durations.append(ended_ts - started_ts)
+
+        if fb:
+            prov = str(fb.get("provider") or "unknown")
+            fb_providers[prov] += 1
+            claimed_ts = parse_timestamp(fb.get("claimedAt"))
+            if created_ts and claimed_ts and claimed_ts >= created_ts:
+                failover_latencies.append(claimed_ts - created_ts)
+            if prov == "sol":
+                sol_attempts += 1
+                if _is_sol_verified_pass(rec):
+                    sol_verified += 1
+        else:
+            if started_ts or rec.get("pid") or rec.get("runDir"):
+                native_launched += 1
+                if st in ("FAILED", "BLOCKED", "EXITED_UNVERIFIED") or reason in ("rate_limit_no_replay",):
+                    native_failed += 1
+            elif st in ("BLOCKED", "DELIVERY_UNKNOWN", "FAILED") or reason in (
+                "free_recovery_wait", "free_capacity_wait", "account_cooldown_wait",
+                "model_cooldown_wait", "sub_registration_owner_exited", "native_dedupe_unconfirmed",
+            ):
+                native_failed += 1
+
+        if rec.get("replaces") or rec.get("fallbackHistory"):
+            rework_count += 1
+
+    total = sum(states.values())
+    native_den = native_launched + native_failed if (native_launched + native_failed) else total
+    return {
+        "total": total,
+        "states": dict(states),
+        "failureCauses": dict(causes.most_common(25)),
+        "failureClassBreakdown": dict(failure_classes.most_common(12)),
+        "fallbackProviders": dict(fb_providers),
+        "nativeLaunched": native_launched,
+        "nativeFailedOrBlocked": native_failed,
+        "nativeDenominator": native_den,
+        "solAttempts": sol_attempts,
+        "solVerifiedPass": sol_verified,
+        "reworkCount": rework_count,
+        "failoverLatenciesSec": failover_latencies,
+        "completionDurationsSec": completion_durations,
+    }
+
+
+def analyze_fleet_manifests(fleet_dir: Path = DEFAULT_FLEET_DIR, limit: int = 25) -> dict[str, Any]:
+    """Summarize .fleet-progress.json and legacy manifest states and SOL fallback runs."""
+    if not fleet_dir.is_dir():
+        return {"manifests": 0, "jobs": 0, "stages": {}, "blockers": {}}
+    files = sorted(fleet_dir.glob("*.fleet-progress.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if limit > 0:
+        files = files[:limit]
+
+    stages: Counter[str] = Counter()
+    blockers: Counter[str] = Counter()
+    sol_attempts = 0
+    sol_verified = 0
+    accepted = 0
+    total_jobs = 0
+    duplicate_risk = 0
+    rework = 0
+    failover_latencies: list[float] = []
+    completion_durations: list[float] = []
+
+    for mf in files:
+        doc = _load_json(mf)
+        if not doc:
+            continue
+        jobs = doc.get("jobs") if isinstance(doc.get("jobs"), dict) else {}
+        seen_paths: dict[str, list[str]] = {}
+        for jname, job in jobs.items():
+            if not isinstance(job, dict):
+                continue
+            total_jobs += 1
+            stg = str(job.get("stage") or "UNKNOWN").upper()
+            stages[stg] += 1
+            br = str(job.get("blockerReason") or job.get("reason") or "")
+            if br:
+                blockers[f"{stg}:{br[:60]}"] += 1
+            if stg == "PASS":
+                accepted += 1
+            if job.get("priorAttempt") or job.get("replacementHistory") or int(job.get("replaceCount") or 0) > 0:
+                rework += 1
+            if job.get("executor") == "sol62_fallback" or isinstance(job.get("solFallback"), dict):
+                sol_attempts += 1
+                sf = job.get("solFallback") if isinstance(job.get("solFallback"), dict) else {}
+                v2 = job.get("sol2Verification") if isinstance(job.get("sol2Verification"), dict) else {}
+                if stg == "PASS" and (not v2 or (v2.get("ok") and str(v2.get("verdict") or "").upper() == "PASS")):
+                    sol_verified += 1
+                lat = sf.get("failoverLatencySec")
+                if isinstance(lat, (int, float)) and lat >= 0:
+                    failover_latencies.append(float(lat))
+                dur = sf.get("totalDurationSec") or sf.get("durationSec")
+                if isinstance(dur, (int, float)) and dur >= 0:
+                    completion_durations.append(float(dur))
+            if job.get("access") == "edit" and stg in ("ACTIVE", "SUBMITTING", "UNOBSERVED"):
+                for p in job.get("allowed_paths") or []:
+                    key = str(p).replace("\\", "/").lower()
+                    seen_paths.setdefault(key, []).append(jname)
+        for owners in seen_paths.values():
+            if len(owners) > 1:
+                duplicate_risk += len(owners) - 1
+
+    return {
+        "manifests": len(files),
+        "jobs": total_jobs,
+        "stages": dict(stages),
+        "blockers": dict(blockers.most_common(20)),
+        "accepted": accepted,
+        "solAttempts": sol_attempts,
+        "solVerifiedPass": sol_verified,
+        "duplicateRiskCount": duplicate_risk,
+        "reworkCount": rework,
+        "failoverLatenciesSec": failover_latencies,
+        "completionDurationsSec": completion_durations,
+    }
+
+
+def analyze_codex_sessions(sessions_dir: Path = DEFAULT_CODEX_SESSIONS, limit: int = 30) -> dict[str, Any]:
+    """Scan recent Codex Desktop session JSONLs for redacted failure token counts."""
+    if not sessions_dir.is_dir():
+        return {"scannedSessions": 0, "devinSessions": 0, "tokenCounts": {}}
+    files = sorted(sessions_dir.rglob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if limit > 0:
+        files = files[:limit]
+    counts: Counter[str] = Counter()
+    devin_sessions = 0
+    for sf in files:
+        try:
+            text = sf.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if "devin" not in text.lower():
+            continue
+        devin_sessions += 1
+        for m in _FAILURE_TOKEN_RE.finditer(text):
+            counts[m.group(1).lower()] += 1
+    return {
+        "scannedSessions": len(files),
+        "devinSessions": devin_sessions,
+        "tokenCounts": dict(counts.most_common(20)),
+    }
+
+
+def analyze_traces(trace_dir: Path = DEFAULT_TRACE_DIR, limit: int = 25) -> dict[str, Any]:
+    """Summarize var/fleet-traces/*/trace.json outcomes and durations."""
+    if not trace_dir.is_dir():
+        return {"traceFiles": 0, "records": 0, "outcomes": {}, "roles": {}}
+    files = sorted(trace_dir.glob("*/trace.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if limit > 0:
+        files = files[:limit]
+    outcomes: Counter[str] = Counter()
+    roles: Counter[str] = Counter()
+    durations: list[float] = []
+    for tf in files:
+        try:
+            lines = tf.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            outcomes[str(rec.get("outcome") or "unknown")] += 1
+            roles[str(rec.get("role") or "unknown")] += 1
+            dms = rec.get("duration_ms")
+            if isinstance(dms, (int, float)) and dms > 0:
+                durations.append(float(dms) / 1000.0)
+    return {
+        "traceFiles": len(files),
+        "records": sum(outcomes.values()),
+        "outcomes": dict(outcomes),
+        "roles": dict(roles),
+        "durationSec": _latency_summary(durations),
+    }
+
+
+def compute_kpis(
+    sub_summary: dict[str, Any],
+    fleet_summary: dict[str, Any],
+    trace_summary: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute the 6 canonical KPIs from sub-run and fleet-progress summaries."""
+    devin_den = int(sub_summary.get("nativeDenominator") or 0)
+    devin_ok = int(sub_summary.get("nativeLaunched") or 0)
+    devin_fail = int(sub_summary.get("nativeFailedOrBlocked") or 0)
+    # Use clean ratio over total sub-runs when launched/failed overlap
+    total_sub = int(sub_summary.get("total") or 0)
+    done_sub = int((sub_summary.get("states") or {}).get("DONE") or 0)
+
+    sol_attempts = int(sub_summary.get("solAttempts") or 0) + int(fleet_summary.get("solAttempts") or 0)
+    sol_verified = int(sub_summary.get("solVerifiedPass") or 0) + int(fleet_summary.get("solVerifiedPass") or 0)
+
+    total_jobs = int(fleet_summary.get("jobs") or 0) or total_sub
+    accepted_jobs = int(fleet_summary.get("accepted") or 0) if fleet_summary.get("jobs") else done_sub
+    dup_count = int(fleet_summary.get("duplicateRiskCount") or 0)
+    rework_count = int(fleet_summary.get("reworkCount") or 0) + int(sub_summary.get("reworkCount") or 0)
+    rework_den = total_sub + int(fleet_summary.get("jobs") or 0)
+
+    latencies = list(fleet_summary.get("failoverLatenciesSec") or []) or list(sub_summary.get("failoverLatenciesSec") or [])
+    completions = list(fleet_summary.get("completionDurationsSec") or []) + list(sub_summary.get("completionDurationsSec") or [])
+
+    return {
+        "devinLaunchSuccessRatePct": _rate(devin_ok, devin_den),
+        "devinLaunchFailureRatePct": _rate(devin_fail, devin_den),
+        "devinRunCompletionRatePct": _rate(done_sub, total_sub),
+        "sol62FallbackSuccessRatePct": _rate(sol_verified, sol_attempts),
+        "sol62FallbackCounts": {"attempts": sol_attempts, "verifiedPass": sol_verified},
+        "failoverLatencySec": _latency_summary(latencies),
+        "totalCompletionSec": _latency_summary(completions),
+        "duplicateExecRatePct": _rate(dup_count, max(1, int(fleet_summary.get("jobs") or total_sub))),
+        "reworkRatePct": _rate(rework_count, rework_den),
+        "finalAcceptanceRatePct": _rate(accepted_jobs, total_jobs),
+        "acceptanceCounts": {"accepted": accepted_jobs, "total": total_jobs},
+        "traceSummary": trace_summary or {},
+    }
+
+
+def build_report(
+    *,
+    sub_runs_dir: Path = DEFAULT_SUB_RUNS,
+    fleet_dir: Path = DEFAULT_FLEET_DIR,
+    trace_dir: Path = DEFAULT_TRACE_DIR,
+    sessions_dir: Path = DEFAULT_CODEX_SESSIONS,
+    sub_limit: int = 300,
+    fleet_limit: int = 25,
+    session_limit: int = 30,
+) -> dict[str, Any]:
+    """Collect full baseline or post-improvement snapshot across all data sources."""
+    sub = analyze_sub_runs(sub_runs_dir, limit=sub_limit)
+    fleet = analyze_fleet_manifests(fleet_dir, limit=fleet_limit)
+    traces = analyze_traces(trace_dir, limit=fleet_limit)
+    codex_sess = analyze_codex_sessions(sessions_dir, limit=session_limit)
+    kpis = compute_kpis(sub, fleet, traces)
+    return {
+        "schema": "awx.fleet-fallback-metrics.v1",
+        "generatedAtUtc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "kpis": kpis,
+        "subRuns": {k: v for k, v in sub.items() if k not in ("failoverLatenciesSec", "completionDurationsSec")},
+        "fleetManifests": {k: v for k, v in fleet.items() if k not in ("failoverLatenciesSec", "completionDurationsSec")},
+        "codexSessions": codex_sess,
+    }
+
+
+def compare_metrics(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    """Compute before/after deltas for all 6 KPIs."""
+    bk = before.get("kpis") or before
+    ak = after.get("kpis") or after
+
+    def delta(key: str) -> dict[str, Any]:
+        bv, av = bk.get(key), ak.get(key)
+        diff = round(av - bv, 2) if isinstance(bv, (int, float)) and isinstance(av, (int, float)) else None
+        return {"before": bv, "after": av, "delta": diff}
+
+    def lat_delta(key: str, field: str = "medianSec") -> dict[str, Any]:
+        bv = (bk.get(key) or {}).get(field)
+        av = (ak.get(key) or {}).get(field)
+        diff = round(av - bv, 3) if isinstance(bv, (int, float)) and isinstance(av, (int, float)) else None
+        return {"before": bv, "after": av, "delta": diff}
+
+    return {
+        "schema": "awx.fleet-fallback-comparison.v1",
+        "generatedAtUtc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "kpis": {
+            "devinLaunchSuccessRatePct": delta("devinLaunchSuccessRatePct"),
+            "devinLaunchFailureRatePct": delta("devinLaunchFailureRatePct"),
+            "sol62FallbackSuccessRatePct": delta("sol62FallbackSuccessRatePct"),
+            "failoverLatencyMedianSec": lat_delta("failoverLatencySec", "medianSec"),
+            "totalCompletionMedianSec": lat_delta("totalCompletionSec", "medianSec"),
+            "duplicateExecRatePct": delta("duplicateExecRatePct"),
+            "reworkRatePct": delta("reworkRatePct"),
+            "finalAcceptanceRatePct": delta("finalAcceptanceRatePct"),
+        },
+        "before": bk,
+        "after": ak,
+    }
+
+
+def render_baseline_md(report: dict[str, Any]) -> str:
+    k = report["kpis"]
+    sub = report["subRuns"]
+    fl = report["fleetManifests"]
+    cs = report["codexSessions"]
+    lines = [
+        "# Devin -> SOL 6.2 Fallback Baseline Analysis",
+        f"- Generated: `{report['generatedAtUtc']}`",
+        "",
+        "## 6 Core KPIs (Baseline)",
+        "| Metric | Value | Detail |",
+        "|---|---:|---|",
+        f"| Devin Launch Success / Failure | `{k['devinLaunchSuccessRatePct']}%` / `{k['devinLaunchFailureRatePct']}%` | launched={sub.get('nativeLaunched')}, failedOrBlocked={sub.get('nativeFailedOrBlocked')} / {sub.get('nativeDenominator')} |",
+        f"| SOL 6.2 Fallback Success Rate | `{k['sol62FallbackSuccessRatePct']}%` | verifiedPass={k['sol62FallbackCounts']['verifiedPass']} / attempts={k['sol62FallbackCounts']['attempts']} |",
+        f"| Failover Latency (median / p95) | `{k['failoverLatencySec']['medianSec']}s` / `{k['failoverLatencySec']['p95Sec']}s` | n={k['failoverLatencySec']['count']} |",
+        f"| Total Completion Time (median / p95) | `{k['totalCompletionSec']['medianSec']}s` / `{k['totalCompletionSec']['p95Sec']}s` | n={k['totalCompletionSec']['count']} |",
+        f"| Duplicate Exec / Rework Rate | `{k['duplicateExecRatePct']}%` / `{k['reworkRatePct']}%` | dupRisk={fl.get('duplicateRiskCount')}, rework={sub.get('reworkCount', 0) + fl.get('reworkCount', 0)} |",
+        f"| Final Acceptance Rate | `{k['finalAcceptanceRatePct']}%` | accepted={k['acceptanceCounts']['accepted']} / {k['acceptanceCounts']['total']} |",
+        "",
+        "## Failure Breakdown (devin-sub)",
+    ]
+    for cause, cnt in list((sub.get("failureCauses") or {}).items())[:15]:
+        lines.append(f"- `{cause}`: {cnt}")
+    if sub.get("failureClassBreakdown"):
+        lines.append("")
+        lines.append("## 8-Class Failure Taxonomy")
+        for fc, cnt in list((sub.get("failureClassBreakdown") or {}).items()):
+            lines.append(f"- `{fc}`: {cnt}")
+    lines.append("")
+    lines.append(f"## Codex Desktop Sessions (scanned={cs.get('scannedSessions')}, devin={cs.get('devinSessions')})")
+    for tok, cnt in list((cs.get("tokenCounts") or {}).items())[:12]:
+        lines.append(f"- `{tok}`: {cnt}")
+    return "\n".join(lines) + "\n"
+
+
+def render_comparison_md(comp: dict[str, Any]) -> str:
+    lines = [
+        "# Devin -> SOL 6.2 Fallback Before/After Comparison",
+        f"- Generated: `{comp['generatedAtUtc']}`",
+        "",
+        "| KPI | Before | After | Delta |",
+        "|---|---:|---:|---:|",
+    ]
+    for name, row in comp["kpis"].items():
+        lines.append(f"| `{name}` | `{row['before']}` | `{row['after']}` | `{row['delta']}` |")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Devin -> SOL 6.2 fallback failure analyzer and KPI tool")
+    subp = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("baseline", "evaluate"):
+        p = subp.add_parser(name)
+        p.add_argument("--sub-runs-dir", default=str(DEFAULT_SUB_RUNS))
+        p.add_argument("--fleet-dir", default=str(DEFAULT_FLEET_DIR))
+        p.add_argument("--trace-dir", default=str(DEFAULT_TRACE_DIR))
+        p.add_argument("--sessions-dir", default=str(DEFAULT_CODEX_SESSIONS))
+        p.add_argument("--sub-limit", type=int, default=300)
+        p.add_argument("--fleet-limit", type=int, default=25)
+        p.add_argument("--out-dir")
+    c = subp.add_parser("compare")
+    c.add_argument("--before", required=True)
+    c.add_argument("--after", required=True)
+    c.add_argument("--out-dir")
+    args = ap.parse_args(argv)
+
+    if args.cmd in ("baseline", "evaluate"):
+        rep = build_report(
+            sub_runs_dir=Path(args.sub_runs_dir),
+            fleet_dir=Path(args.fleet_dir),
+            trace_dir=Path(args.trace_dir),
+            sessions_dir=Path(args.sessions_dir),
+            sub_limit=args.sub_limit,
+            fleet_limit=args.fleet_limit,
+        )
+        if args.out_dir:
+            out_dir = Path(args.out_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            stem = "baseline-analysis" if args.cmd == "baseline" else "evaluated-metrics"
+            (out_dir / f"{stem}.json").write_text(json.dumps(rep, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            (out_dir / f"{stem}.md").write_text(render_baseline_md(rep), encoding="utf-8")
+        print(json.dumps(rep, ensure_ascii=False, indent=2))
+        return 0
+
+    before = _load_json(Path(args.before)) or {}
+    after = _load_json(Path(args.after)) or {}
+    comp = compare_metrics(before, after)
+    if args.out_dir:
+        out_dir = Path(args.out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "metrics-comparison.json").write_text(json.dumps(comp, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        (out_dir / "FINAL_VERIFICATION_REPORT.md").write_text(render_comparison_md(comp), encoding="utf-8")
+    print(json.dumps(comp, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

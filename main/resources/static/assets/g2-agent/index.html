@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>G2 에이전트 연결 설정</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="config.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main>
+    <nav aria-label="G2 메뉴"><a href="/assets/g2-connect/index.html">← G2 연결 홈</a><span>Even Realities G2</span></nav>
+    <header><p class="eyebrow">EVEN AI · BRING YOUR OWN AGENT</p><h1>내 G2에 연결할<br>에이전트 주소</h1><p class="intro">Even 앱의 ‘에이전트 추가’에 입력할 이름과 URL을 준비하세요. 수정한 설정은 이 브라우저에서만 보관됩니다.</p></header>
+    <aside class="pending" aria-label="연동 준비 상태"><strong>demo1 OpenAI 호환 중계 준비 중</strong><p>이 페이지의 URL 초안은 Even AI 규격인 /v1/chat/completions로 교정되었습니다. 서버의 OpenAI 호환 어댑터와 토큰 인증 연결은 아직 준비 중이므로, 주소를 저장해도 답변은 전달되지 않습니다.</p></aside>
+    <section class="card" aria-labelledby="profile-title">
+      <h2 id="profile-title">연결 프로필</h2>
+      <form id="agent-form" novalidate>
+        <label for="profile-name">에이전트 이름</label>
+        <input id="profile-name" name="profile-name" value="내 G2 에이전트" maxlength="80" autocomplete="off" spellcheck="false" aria-describedby="name-help">
+        <p class="hint" id="name-help">Even 앱에서도 알아볼 수 있는 이름을 사용하세요.</p>
+        <div class="label-row"><label for="endpoint">전체 연결 URL</label><button type="button" class="text-button" id="generate-draft">현재 사이트로 초안 만들기</button></div>
+        <input id="endpoint" name="endpoint" type="url" maxlength="2048" placeholder="https://내-서버/v1/chat/completions" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="endpoint-help">
+        <p class="hint" id="endpoint-help">준비된 서버의 전체 Endpoint URL을 입력하세요. 로컬 LAN은 HTTP를 사용할 수 있습니다. localhost는 휴대폰에서 다른 기기를 가리킬 수 있습니다.</p>
+        <div class="actions"><button type="submit" class="primary">이 브라우저에 저장</button><button type="button" id="copy-endpoint">주소 복사</button></div>
+      </form>
+      <p id="notice" role="status" aria-live="polite"></p>
+      <div class="card-footer"><span id="profile-state">실제 답변 전달 미확인 · G2 화면 표시 미확인</span><button type="button" class="text-button" id="remove-profile">저장 프로필 삭제</button></div>
+    </section>
+    <section class="guide" aria-labelledby="guide-title"><h2 id="guide-title">Even 앱에서 이어서 설정</h2><ol><li>Even 앱의 <strong>설정 → Even AI → Agent Configuration</strong>을 엽니다. 개발자 계정에 표시되는 메뉴입니다.</li><li>이름과 준비된 서버의 전체 URL을 입력합니다. 이 페이지의 URL 초안은 중계 기능이 준비된 후 사용할 수 있습니다.</li><li>서버에서 발급한 인증 정보는 Even 앱의 토큰란에 입력합니다. 이 페이지에서는 토큰을 입력하거나 보관하지 않습니다.</li></ol><a href="https://support.evenrealities.com/hc/en-us/articles/16280926743695-Tutorial-Bridging-G2-to-OpenClaw-Bring-Your-Own-Agent" target="_blank" rel="noopener noreferrer">Even 공식 연결 안내 ↗</a></section>
+    <footer>이 설정은 Even AI 에이전트 연결용입니다. G2 웹 앱 QR 실행과는 별도로 사용합니다.</footer>
+  </main>
+</body>
+</html>

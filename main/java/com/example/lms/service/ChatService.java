@@ -2,6 +2,7 @@ package com.example.lms.service;
 
 import com.example.lms.dto.ChatRequestDto;
 import com.example.lms.trace.SafeRedactor;
+import dev.langchain4j.rag.content.Content;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
@@ -26,18 +27,147 @@ import java.util.function.Function;
 public class ChatService {
 
     private final ChatWorkflow workflow;
+    private final java.util.concurrent.atomic.AtomicReference<Function<String,
+            java.util.function.Consumer<AcceptedSyncDelivery.Accepted>>> acceptedSyncTarget =
+            new java.util.concurrent.atomic.AtomicReference<>();
+
+    /** Register the existing display component for its lifecycle, with capacity one. */
+    public boolean registerAcceptedSyncTarget(Function<String,
+            java.util.function.Consumer<AcceptedSyncDelivery.Accepted>> target) {
+        return target != null && (acceptedSyncTarget.compareAndSet(null, target) || acceptedSyncTarget.get() == target);
+    }
+
+    /** Retire only this exact component's callback; a replacement cannot be removed. */
+    public void unregisterAcceptedSyncTarget(Function<String,
+            java.util.function.Consumer<AcceptedSyncDelivery.Accepted>> target) {
+        acceptedSyncTarget.compareAndSet(target, null);
+    }
+
+    /** Snapshot an already active same-owner target before the existing generation. */
+    public AcceptedSyncDelivery acceptedSyncDelivery(String owner, boolean syncSurface,
+                                                     reactor.core.scheduler.Scheduler scheduler) {
+        java.util.function.Consumer<AcceptedSyncDelivery.Accepted> target = null;
+        var registration = acceptedSyncTarget.get();
+        try {
+            if (syncSurface && registration != null) target = registration.apply(owner);
+        } catch (RuntimeException unavailable) {
+            org.slf4j.LoggerFactory.getLogger(ChatService.class).debug("accepted sync target unavailable");
+        }
+        return new AcceptedSyncDelivery(target, scheduler);
+    }
 
     public ChatResult continueChat(ChatRequestDto req) {
         return workflow.continueChat(req);
     }
 
     public ChatResult continueChat(ChatRequestDto req, Function<String, List<String>> externalCtxProvider) {
-        return workflow.continueChat(req, externalCtxProvider);
+        return workflow.continueChat(req, failSoftContextProvider(externalCtxProvider));
     }
 
     /** Internal owner-checked context path deliberately bypasses the response cache. */
     public ChatResult continueChat(ChatRequestDto req, Function<String,List<String>> externalCtxProvider,ChatConversationContext context) {
-        return workflow.continueChat(req,externalCtxProvider,context);
+        return workflow.continueChat(req,failSoftContextProvider(externalCtxProvider),context);
+    }
+
+    /**
+     * Fail-soft adapter for external context providers (search plugin bridge).
+     * Empty results, null returns, timeouts and provider errors degrade to an
+     * empty context so a retrieval outage cannot fail the whole request;
+     * cancellation still propagates. A {@link ChatWorkflow.WebEvidenceSupplier}
+     * keeps its typed evidence channel so the workflow's instanceof
+     * discrimination and Content metadata survive the wrap.
+     */
+    private static Function<String, List<String>> failSoftContextProvider(
+            Function<String, List<String>> provider) {
+        if (provider == null) {
+            return null;
+        }
+        if (provider instanceof ChatWorkflow.WebEvidenceSupplier supplier) {
+            return new ChatWorkflow.WebEvidenceSupplier() {
+                @Override
+                public List<Content> evidence(String query) {
+                    try {
+                        List<Content> supplied = supplier.evidence(query);
+                        if (supplied == null) {
+                            return List.of();
+                        }
+                        List<Content> sanitized = new java.util.ArrayList<>(supplied.size());
+                        for (Content item : supplied) {
+                            try {
+                                if (item != null && item.textSegment() != null) {
+                                    sanitized.add(item);
+                                }
+                            } catch (RuntimeException badElement) {
+                            }
+                        }
+                        return java.util.Collections.unmodifiableList(sanitized);
+                    } catch (java.util.concurrent.CancellationException cancelled) {
+                        throw cancelled;
+                    } catch (RuntimeException failure) {
+                        org.slf4j.LoggerFactory.getLogger(ChatService.class).debug(
+                                "web evidence supplier soft-fallback engaged: {}",
+                                failure.getClass().getSimpleName());
+                        return List.of();
+                    }
+                }
+
+                @Override
+                public List<String> apply(String query) {
+                    try {
+                        List<String> texts = new java.util.ArrayList<>();
+                        for (Content item : evidence(query)) {
+                            try {
+                                String text = item.textSegment().text();
+                                if (text != null) {
+                                    texts.add(text);
+                                }
+                            } catch (RuntimeException badElement) {
+                            }
+                        }
+                        return texts;
+                    } catch (java.util.concurrent.CancellationException cancelled) {
+                        throw cancelled;
+                    } catch (RuntimeException failure) {
+                        org.slf4j.LoggerFactory.getLogger(ChatService.class).debug(
+                                "web evidence apply soft-fallback engaged: {}",
+                                failure.getClass().getSimpleName());
+                        return List.of();
+                    }
+                }
+
+                @Override
+                public boolean priorTurnEvidence() {
+                    try {
+                        return supplier.priorTurnEvidence();
+                    } catch (java.util.concurrent.CancellationException cancelled) {
+                        throw cancelled;
+                    } catch (RuntimeException failure) {
+                        org.slf4j.LoggerFactory.getLogger(ChatService.class).debug(
+                                "web evidence prior-turn flag soft-fallback engaged: {}",
+                                failure.getClass().getSimpleName());
+                        return false;
+                    }
+                }
+
+                @Override
+                public Function<String, List<String>> freshSearchFallback() {
+                    return failSoftContextProvider(supplier.freshSearchFallback());
+                }
+            };
+        }
+        return query -> {
+            try {
+                List<String> supplied = provider.apply(query);
+                return supplied == null ? List.of() : supplied;
+            } catch (java.util.concurrent.CancellationException cancelled) {
+                throw cancelled;
+            } catch (RuntimeException failure) {
+                org.slf4j.LoggerFactory.getLogger(ChatService.class).debug(
+                        "external context provider soft-fallback engaged: {}",
+                        failure.getClass().getSimpleName());
+                return List.of();
+            }
+        };
     }
 
     public ChatResult ask(String userMsg) {
@@ -59,13 +189,21 @@ public class ChatService {
             return "";
 
         MessageDigest digest = sha256();
+        appendFingerprint(digest, "verifiedRequestOwnerHash", req.getVerifiedRequestOwnerHash());
         appendFingerprint(digest, "message", req.getMessage());
         appendFingerprint(digest, "systemPrompt", req.getSystemPrompt());
         appendFingerprint(digest, "traits", req.getTraits());
         appendFingerprint(digest, "history", req.getHistory());
         appendFingerprint(digest, "mode", req.getMode());
         appendFingerprint(digest, "memoryMode", req.getMemoryMode());
+        appendFingerprint(digest, "customInstructions", req.getCustomInstructions());
+        appendFingerprint(digest, "responseTone", req.getResponseTone());
+        appendFingerprint(digest, "responseLength", req.getResponseLength());
+        appendFingerprint(digest, "responseLanguage", req.getResponseLanguage());
         appendFingerprint(digest, "model", req.getModel());
+        appendFingerprint(digest, "strictModelSelection", req.getStrictModelSelection());
+        appendFingerprint(digest, "modelSelectionMode", req.getModelSelectionMode());
+        appendFingerprint(digest, "executionMode", req.getExecutionMode());
         appendFingerprint(digest, "temperature", req.getTemperature());
         appendFingerprint(digest, "topP", req.getTopP());
         appendFingerprint(digest, "frequencyPenalty", req.getFrequencyPenalty());
@@ -76,6 +214,7 @@ public class ChatService {
         appendFingerprint(digest, "useWebSearch", req.getUseWebSearch());
         appendFingerprint(digest, "useVerification", req.getUseVerification());
         appendFingerprint(digest, "ragStandalone", req.getRagStandalone());
+        appendFingerprint(digest, "ragAnswerPolicy", req.getRagAnswerPolicy());
         appendFingerprint(digest, "useAdaptive", req.isUseAdaptive());
         appendFingerprint(digest, "autoTranslate", req.isAutoTranslate());
         appendFingerprint(digest, "polish", req.getPolish());
@@ -85,6 +224,7 @@ public class ChatService {
         appendFingerprint(digest, "maxRagTokens", req.getMaxRagTokens());
         appendFingerprint(digest, "searchMode", req.getSearchMode());
         appendFingerprint(digest, "webProviders", req.getWebProviders());
+        appendFingerprint(digest, "alwaysSearchNaverBrave", req.getAlwaysSearchNaverBrave());
         appendFingerprint(digest, "webTopK", req.getWebTopK());
         appendFingerprint(digest, "searchQueries", req.getSearchQueries());
         appendFingerprint(digest, "accumulation", req.getAccumulation());
@@ -105,15 +245,24 @@ public class ChatService {
         appendFingerprint(digest, "memoryProfile", req.getMemoryProfile());
 
         String messageHash = SafeRedactor.hash12(req.getMessage());
-        return "chat:v2:" + (messageHash == null ? "none" : messageHash)
+        return "chat:v3:" + (messageHash == null ? "none" : messageHash)
                 + ":" + HexFormat.of().formatHex(digest.digest());
     }
 
     /**
-     * Only stateless requests with explicit execution choices may reuse a response.
+     * Only server-owned stateless requests with explicit execution choices may reuse a response.
+     * Revision-dependent contexts bypass this cache because the DTO carries no durable source/config revision.
      */
     public static boolean isCacheSafe(ChatRequestDto req) {
         if (req == null
+                || req.getVerifiedRequestOwnerHash() == null
+                || req.getVerifiedRequestOwnerHash().isBlank()
+                || req.getChatSettingsSnapshot() != null
+                || req.getContextSourceCheck() != null
+                || req.getGeneralGraphScope() != null
+                || req.getMainRouteDecision() != null
+                || !req.getUsedAttachmentSources().isEmpty()
+                || req.isContextPreparationRequested()
                 || req.getSessionId() != null
                 || req.getModel() == null
                 || req.getModel().isBlank()

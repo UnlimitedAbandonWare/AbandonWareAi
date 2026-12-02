@@ -1,0 +1,11 @@
+{
+  "demo1-agy-fleet-session-cockpit": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python -B ../../../scripts/agy_fleet_hook.py",
+        "timeout": 8
+      }
+    ]
+  }
+}

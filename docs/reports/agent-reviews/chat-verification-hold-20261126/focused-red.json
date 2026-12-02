@@ -1,0 +1,16 @@
+{
+  "verdict": "PASS",
+  "observedAt": "2026-11-26T01:35:37.5664518+00:00",
+  "totalTests": 4,
+  "exitCodes": [
+    1,
+    1
+  ],
+  "targetedAssertionFailures": 3,
+  "noticeXml": "3be064a6bd5d01040e9905cbffc9c81b3f828e6fdb46216c6fbf64a993286826",
+  "commands": [
+    "gradlew :test --tests com.example.lms.orchestration.control.RagControlHoldNoticeTest",
+    "gradlew :test --tests com.example.lms.orchestration.control.RagControlHoldNoticeTest.explainsProjectionFailureWhenAnExistingHardGuardIsAlreadyHolding"
+  ],
+  "projectionXml": "1b2b3ba3c124d6e599f4f2b26f5c6a3d8145b95a70d4c54e35608044ff42ad3e"
+}

@@ -4,8 +4,9 @@
   let captionKey='',pending='',acked='';
   const allowed=new Set(['ANSWER','SUGGESTION','TERM','PERSON','CONCEPT','BIO','FACT','RAG','CUE','RAG_CUE','API_DIRECT']);
   function render(s){
-    const caption=s.connection==='READY'?s.caption:null;
-    const hint=s.connection==='READY'&&allowed.has(s.hint?.kind)?s.hint:null;
+    const dead=s.connection==='DISCONNECTED';
+    const caption=dead?null:s.caption;
+    const hint=!dead&&allowed.has(s.hint?.kind)?s.hint:null;
     $('caption-text').textContent=caption?.text||'';
     $('hint-text').textContent=hint?.text||'';
     $('evidence-text').textContent=hint?(hint.sourceTitles||[]).slice(0,2).join(' · '):'';

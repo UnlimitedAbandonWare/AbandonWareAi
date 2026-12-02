@@ -81,6 +81,26 @@ class AgentPortLeaseTest(unittest.TestCase):
 
         self.rt.kill_process = tracking
 
+    @unittest.skipUnless(os.name == "nt", "Windows process handles")
+    def test_windows_identity_excludes_exited_process_with_retained_handle(self):
+        for exit_code in (0, 259):
+            with self.subTest(exit_code=exit_code), subprocess.Popen(
+                [sys.executable, "-c", "raise SystemExit(%d)" % exit_code],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            ) as child:
+                self.assertEqual(child.wait(timeout=10), exit_code)
+                # Popen still holds the handle; creation time alone is not liveness.
+                self.assertIsNone(self.rt.process_identity(child.pid))
+
+    @unittest.skipUnless(os.name == "nt", "Windows process handles")
+    def test_windows_identity_accepts_running_process(self):
+        child = self.sleeper()
+        identity = self.rt.process_identity(child.pid)
+        self.assertIsNotNone(identity)
+        self.assertEqual(identity["pid"], child.pid)
+        self.assertGreater(identity["createTime"], 0)
+
     def server(self, code):
         return [sys.executable, "-u", "-c", code]
 
@@ -136,6 +156,23 @@ class AgentPortLeaseTest(unittest.TestCase):
         self.assertEqual(same_owner["cause"], "owner-mismatch")
         self.assertEqual(self.rt.load_lease(lease_id)["state"], "reserved")
         self.assertTrue(self.rt.release("agent-a", "session-a", lease_id)["ok"])
+
+    def test_expired_only_release_rechecks_heartbeat_under_allocation_lock(self):
+        lease_id = self.rt.acquire("agent-a", "session-a", port_range=(49000, 49010))["lease"]["leaseId"]
+        original_expiry = "2000-01-01T00:00:00Z"
+        lease = self.rt.load_lease(lease_id)
+        lease["expiresAt"] = original_expiry
+        self.rt.save_lease(lease)
+        self.assertTrue(self.rt.heartbeat("agent-a", "session-a", lease_id)["ok"])
+        kept = self.rt.release("agent-a", "session-a", lease_id, expired_only=True)
+        self.assertEqual(kept["cause"], "lease-heartbeat-live-or-unverified")
+        self.assertEqual(self.rt.load_lease(lease_id)["state"], "reserved")
+        lease["expiresAt"] = "invalid"
+        self.rt.save_lease(lease)
+        self.assertFalse(self.rt.release("agent-a", "session-a", lease_id, expired_only=True)["ok"])
+        lease["expiresAt"] = original_expiry
+        self.rt.save_lease(lease)
+        self.assertTrue(self.rt.release("agent-a", "session-a", lease_id, expired_only=True)["ok"])
 
     def test_parallel_acquires_get_distinct_ports(self):
         self.rt.port_bindable = lambda port: True

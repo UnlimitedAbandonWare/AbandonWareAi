@@ -1,6 +1,7 @@
 package com.example.lms.service.subject;
 
 import com.example.lms.search.TraceStore;
+import com.example.lms.service.FollowUpTopicCarryoverHelper;
 import com.example.lms.service.knowledge.KnowledgeBaseService;
 import com.example.lms.repository.DomainKnowledgeRepository;
 import com.example.lms.service.disambiguation.DisambiguationResult;
@@ -41,38 +42,100 @@ public class SubjectResolver {
         this.knowledgeRepo = knowledgeRepo;
     }
 
-    private static final Pattern QUOTED_PATTERN   = Pattern.compile("[\"“”'’`](.+?)[\"“”'’`]");
     private static final Pattern COMPOUND_PATTERN = Pattern.compile("(?i)\\b([a-z]{1,4}\\d+[a-z]*|\\d+[a-z]{1,4}|[가-힣A-Za-z]{2,20}학원|아카데미|Academy)(?=\\b|[은는]\\b)");
-    private static final Pattern ACRONYM_PATTERN  = Pattern.compile("\\b[A-Z]{2,5}\\b");
+    private static final int MAX_SUBJECT_CHARS = 60;
+    private static final Pattern UNSPECIFIED_TOPIC_CHANGE = Pattern.compile(
+            "^(?:주제(?:를)?\\s*(?:바꿔(?:서)?|전환|변경)|다른\\s*(?:주제|얘기|이야기))"
+                    + "(?:\\s*(?:설명|말)해(?:줘|주세요))?[.!?。？！]*$");
 
     public Optional<String> resolve(String query, String domain) {
+        return resolve(query, domain, java.util.List.of());
+    }
+
+    public Optional<String> resolve(String query, String domain, java.util.List<String> history) {
         if (query == null || query.isBlank()) return Optional.empty();
+        if (UNSPECIFIED_TOPIC_CHANGE.matcher(query.strip()).matches()) return Optional.empty();
+        if (FollowUpTopicCarryoverHelper.isSessionAliasReference(query)) {
+            return Optional.ofNullable(FollowUpTopicCarryoverHelper.resolveSessionAlias(history, query));
+        }
 
         if (domain != null && !domain.isBlank()) {
-            String lower = query.toLowerCase(Locale.ROOT);
+            String lower = FollowUpTopicCarryoverHelper.stripMarkdownAndCitations(query).toLowerCase(Locale.ROOT);
             for (String name : kb.listEntityNames(domain, "CHARACTER")) {
-                if (lower.contains(name.toLowerCase(Locale.ROOT))) {
+                if (name == null || name.isBlank()) continue;
+                String lowerName = name.toLowerCase(Locale.ROOT);
+                if (lower.contains(lowerName) && !isNegatedEntityMention(lower, lowerName)) {
                     return Optional.of(name);
                 }
             }
         }
-        return heuristicGuess(query);
+        Optional<String> own = heuristicGuess(query);
+        if (own.isPresent()) {
+            return own;
+        }
+        if (history != null && !history.isEmpty()) {
+            String carried = FollowUpTopicCarryoverHelper
+                    .resolveEffectiveCarrySubject(query, null, history, null);
+            if (carried != null && !carried.isBlank()) {
+                return Optional.of(carried);
+            }
+        }
+        return Optional.empty();
+    }
+
+    private static boolean isNegatedEntityMention(String lowerQuery, String lowerEntity) {
+        return Pattern.compile(Pattern.quote(lowerEntity) + "\\s*(?:말고|빼고|제외)").matcher(lowerQuery).find();
     }
 
     private Optional<String> heuristicGuess(String query) {
-        Matcher m1 = QUOTED_PATTERN.matcher(query);
-        if (m1.find()) return Optional.ofNullable(m1.group(1)).map(String::trim).filter(s -> !s.isBlank());
+        if (query == null || query.isBlank()
+                || FollowUpTopicCarryoverHelper.isPureElaboration(query)
+                || FollowUpTopicCarryoverHelper.isFailureOrBlankSentinel(query)) {
+            return Optional.empty();
+        }
+        String cleanedInput = FollowUpTopicCarryoverHelper.stripMarkdownAndCitations(query);
+        if (cleanedInput.isBlank()) {
+            return Optional.empty();
+        }
 
-        Matcher m2 = COMPOUND_PATTERN.matcher(query);
-        if (m2.find()) return Optional.ofNullable(m2.group(0)).map(String::trim).filter(s -> !s.isBlank());
+        String sharedTopic = FollowUpTopicCarryoverHelper.extractTopicFromQuery(query);
+        if (sharedTopic != null && !sharedTopic.isBlank() && !isQuestionStopword(sharedTopic)) {
+            return Optional.of(sharedTopic);
+        }
 
-        Matcher m3 = ACRONYM_PATTERN.matcher(query);
-        if (m3.find()) return Optional.ofNullable(m3.group(0)).map(String::trim).filter(s -> !s.isBlank());
+        Matcher m2 = COMPOUND_PATTERN.matcher(cleanedInput);
+        if (m2.find()) {
+            String hit = m2.group(0) == null ? "" : m2.group(0).trim();
+            if (!hit.isBlank() && !isQuestionStopword(hit)) {
+                return Optional.of(hit);
+            }
+        }
 
-        String cleaned = query.replaceAll("[^\\p{IsHangul}A-Za-z0-9 ]", " ").trim();
+        String cleaned = cleanedInput.replaceAll("[^\\p{IsHangul}A-Za-z0-9_+#.-]", " ").trim();
         if (cleaned.isBlank()) return Optional.empty();
-        String first = cleaned.split("\\s+")[0];
-        return (first.length() >= 2 && first.length() <= 12) ? Optional.of(first) : Optional.empty();
+        for (String raw : cleaned.split("\\s+")) {
+            String stem = FollowUpTopicCarryoverHelper.stripTrailingParticles(raw);
+            if (stem.length() < 2 || stem.length() > MAX_SUBJECT_CHARS) continue;
+            if (FollowUpTopicCarryoverHelper.isNonTopicToken(stem) || isQuestionStopword(stem)) {
+                continue;
+            }
+            return Optional.of(stem);
+        }
+        return Optional.empty();
+    }
+
+    private static boolean isQuestionStopword(String stem) {
+        if (stem == null || stem.isBlank()) return true;
+        if (FollowUpTopicCarryoverHelper.isNonTopicToken(stem)) return true;
+        String lower = stem.toLowerCase(Locale.ROOT);
+        return java.util.Set.of(
+                "누구", "누구냐", "누구야", "누가", "무엇", "뭐", "뭐야", "뭐냐", "어디", "언제",
+                "왜", "어떻게", "어떤", "얼마", "얼마나", "몇", "조화", "좋은", "괜찮은",
+                "어울리는", "캐릭터", "캐릭", "알려줘", "설명해줘", "추천해줘", "비교해줘",
+                "방법", "이유", "차이", "장점", "단점", "장단점", "예시", "원리", "사용법",
+                "전파", "속성", "동작", "정보", "질문", "관련", "why", "tell", "more",
+                "what", "how", "explain"
+        ).contains(lower);
     }
 
     /**
@@ -193,6 +256,10 @@ public class SubjectResolver {
         }
     }
 
+    private static final java.util.Set<String> INTERNAL_DISAMBIG_ATTR_KEYS = java.util.Set.of(
+            "fallback", "coding.hint", "electronics.hint", "org.hint", "game.hint",
+            "unresolvedIdentity", "skipReason");
+
     private java.util.List<String> buildFocusKeywords(DisambiguationResult dr, String fallbackQuery) {
         java.util.List<String> result = new java.util.ArrayList<>();
         if (dr != null) {
@@ -200,7 +267,18 @@ public class SubjectResolver {
                 result.add(dr.getTargetObject());
             }
             if (dr.getAttributes() != null && !dr.getAttributes().isEmpty()) {
-                result.addAll(dr.getAttributes().values());
+                for (var entry : dr.getAttributes().entrySet()) {
+                    String key = entry.getKey();
+                    String val = entry.getValue();
+                    if (key != null && INTERNAL_DISAMBIG_ATTR_KEYS.contains(key)) {
+                        continue;
+                    }
+                    if (val == null || val.isBlank()
+                            || "true".equalsIgnoreCase(val) || "false".equalsIgnoreCase(val)) {
+                        continue;
+                    }
+                    result.add(val);
+                }
             }
         }
         if (result.isEmpty() && fallbackQuery != null && !fallbackQuery.isBlank()) {

@@ -33,19 +33,35 @@ class FaithfulnessPromptTraceContractTest(unittest.TestCase):
         source = ROOT / "main/java/com/example/lms/service/ChatWorkflow.java"
         text = source.read_text(encoding="utf-8")
 
+        # Primary generation executes the retry callback under the run's
+        # publication permit and returns its draft before the PAIRING route.
+        main_route = text.find("modelRouter.routeMain(")
         call = text.find("FaithfulnessPromptTracePublisher.publishBeforeLlm(")
         projection = text.find("RagFailureBlackboxService.projectCurrentTrace(", call)
-        route = text.find("modelRouter.route(", call)
-        primary_call = text.find("draft = callWithRetryReportingSuccess(", route)
-        retry_wrapper = text.find("private String callWithRetryReportingSuccess(", primary_call)
-        timed_chat = text.find("TimedChatModelCaller.chat(", retry_wrapper)
+        generation = text.find("ChatLlmGenerationStep.generate(", call)
+        primary_call = text.find("() -> callWithRetryReportingSuccess(", generation)
+        draft = text.find("draft = generation.draft();", generation)
+        pairing_route = text.find('modelRouter.route("PAIRING",', draft)
+        retry_wrapper = text.find("String out = callWithRetryReportingSuccessCore(", pairing_route)
+        retry_core = text.find("private String callWithRetryReportingSuccessCore(", retry_wrapper)
+        timed_chat = text.find("TimedChatModelCaller.chatResponse(", retry_core)
 
-        self.assertGreater(call, 0, "ChatWorkflow must publish prompt metrics")
+        self.assertGreater(main_route, 0, "ChatWorkflow must freeze the main route via routeMain")
+        self.assertGreater(call, main_route, "main route is frozen before metric publish for budget projection")
         self.assertGreater(projection, call, "scorecard projection should run after metric publish")
-        self.assertGreater(route, projection, "metric publish must happen before model routing")
-        self.assertGreater(primary_call, route, "metric publish must happen before the primary LLM call")
-        self.assertGreater(retry_wrapper, primary_call, "primary call must use the retry wrapper")
-        self.assertGreater(timed_chat, retry_wrapper, "retry wrapper must own the timed model invocation")
+        self.assertGreater(generation, projection, "scorecard projection must precede primary generation")
+        self.assertGreater(primary_call, generation, "primary generation must receive the retry callback")
+        self.assertGreater(draft, primary_call, "primary call must supply the draft")
+        self.assertGreater(pairing_route, draft, "PAIRING guard route must run after the primary draft")
+        self.assertGreater(retry_wrapper, pairing_route, "the retry wrapper must delegate to its core")
+        self.assertGreater(retry_core, retry_wrapper, "the retry core must follow the wrapper")
+        self.assertGreater(timed_chat, retry_core, "the retry core must own the timed primary invocation")
+
+        step = source.with_name("ChatLlmGenerationStep.java").read_text(encoding="utf-8")
+        permit = step.find("run.permitFoldStreaming(allowStreaming)")
+        model_call = step.find("draft = modelCall.get();")
+        self.assertGreater(permit, 0, "primary generation must acquire the publication permit")
+        self.assertGreater(model_call, permit, "the generation step must invoke the model callback in the permit")
 
 
 if __name__ == "__main__":

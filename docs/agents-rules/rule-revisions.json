@@ -1,0 +1,213 @@
+{
+  "schemaVersion": 1,
+  "rules": [
+    {
+      "id": "codex-model-route-61",
+      "key": "codex.model",
+      "scope": "desktop",
+      "value": "Codex 역할의 모델을 SOL 6.1로 안내한 조항.",
+      "state": "historical",
+      "ref": {
+        "source": "docs/agents-rules/DEMO1-CODEX-AUTO-ROUTE.md",
+        "line": 24,
+        "sha256": "4f93338456943fb8f6b14f8a7d430d26953d8f46ee24fb600cfe85040b243e26"
+      },
+      "supersedes": []
+    },
+    {
+      "id": "codex-model-loop-61",
+      "key": "codex.model",
+      "scope": "desktop",
+      "value": "루프 검수에 SOL 6.1을 안내한 조항.",
+      "state": "historical",
+      "ref": {
+        "source": "docs/agents-rules/DEMO1-CODEX-LONG-LOOP.md",
+        "line": 12,
+        "sha256": "53c6d15c1cbc107639d82f3c78af2f8be13966c4404b69e4dc4704e32a79c571"
+      },
+      "supersedes": []
+    },
+    {
+      "id": "codex-model-dispatch",
+      "key": "codex.model",
+      "scope": "desktop",
+      "value": "현행 Codex 역할. 실행 모델은 디스패치 영수증으로 확인.",
+      "state": "current",
+      "ref": {
+        "source": "docs/agents-rules/DEMO1-ROLE-DEVIN-API-LOCAL-HARNESS-SOL61.md",
+        "line": 13,
+        "sha256": "3535ffa585840ec06a1fa49e0dacceaf4059dd79c74136186d8cf290095e9016"
+      },
+      "supersedes": [
+        "codex-model-route-61",
+        "codex-model-loop-61"
+      ]
+    },
+    {
+      "id": "devin-dual-queue",
+      "key": "devin.queue",
+      "scope": "desktop",
+      "value": "Devin 큐를 두 개 안내한 과거 포인터.",
+      "state": "historical",
+      "ref": {
+        "source": "docs/agents-rules/DEMO1-ROLE-OPT-20261018.md",
+        "line": 31,
+        "sha256": "bf77117581c5b615ccbb7cd1707119bb6308ec5636e5a57fed3e29f3199fb7ce"
+      },
+      "supersedes": []
+    },
+    {
+      "id": "devin-managed-queue",
+      "key": "devin.queue",
+      "scope": "desktop",
+      "value": "관리형 대기열 한 곳으로 접수하고 중복 요청을 하나로 관리.",
+      "state": "current",
+      "ref": {
+        "source": "docs/agents-rules/DEMO1-ROLE-DEVIN-API-LOCAL-HARNESS-SOL61.md",
+        "line": 28,
+        "sha256": "f0121ab35f0e7318328c0d6b9a7bdfd09715c12be5b049557fd56fd92a4800b7"
+      },
+      "supersedes": [
+        "devin-dual-queue"
+      ]
+    },
+    {
+      "id": "ledger-missing-note",
+      "key": "rule.ledger",
+      "scope": "desktop",
+      "value": "정본 폐기 원장이 없다고 기록한 과거 스냅샷.",
+      "state": "historical",
+      "ref": {
+        "source": "data/agent-handoff/LIVE_STATE_CONFLICTS.md",
+        "line": 5,
+        "sha256": "6daac2abfc0fbd969697220e77b746bd701918524e8d11b7aac8e62b6dfca582"
+      },
+      "supersedes": []
+    },
+    {
+      "id": "ledger-canonical-pointer",
+      "key": "rule.ledger",
+      "scope": "desktop",
+      "value": "현행 정본 폐기 원장을 참조.",
+      "state": "current",
+      "ref": {
+        "source": "AGENTS.md",
+        "line": 75,
+        "sha256": "178a33196611e860153d0947fba004105121b3e0a4984872992605d36b938afc"
+      },
+      "supersedes": [
+        "ledger-missing-note"
+      ]
+    },
+    {
+      "id": "loop-fixed-180",
+      "key": "loop.budget",
+      "scope": "desktop",
+      "value": "일반 장기 루프의 180분 고정 관행.",
+      "state": "historical",
+      "ref": {
+        "source": "docs/agents-rules/DEMO1-CODEX-LONG-LOOP.md",
+        "line": 11,
+        "sha256": "983a05ce86003069cae31061a6e283fb3421b9d298935562c3263722f1e731c1"
+      },
+      "supersedes": []
+    },
+    {
+      "id": "loop-task-budget",
+      "key": "loop.budget",
+      "scope": "desktop",
+      "value": "완료 기준과 작업별 명시 상한을 사용.",
+      "state": "current",
+      "ref": {
+        "source": "docs/agents-rules/DYNAMIC-RUNTIME-20261113.md",
+        "line": 4,
+        "sha256": "6a6fb38c9441ad87b5d1e7d9f936c5e71c8b584b77db4d9cd29b128ac818097e"
+      },
+      "supersedes": [
+        "loop-fixed-180"
+      ]
+    },
+    {
+      "id": "wait-cancels-route",
+      "key": "route.observation",
+      "scope": "desktop",
+      "value": "관찰 대기 호출에 실행 취소 옵션을 항상 포함하던 문구.",
+      "state": "historical",
+      "ref": {
+        "source": "docs/agents-rules/DEMO1-CODEX-AUTO-ROUTE.md",
+        "line": 16,
+        "sha256": "e9f983b42d281cb60ec5cf07e3745f8f1dd28f333febf6005f8c277961cd5fc5"
+      },
+      "supersedes": []
+    },
+    {
+      "id": "wait-observes-route",
+      "key": "route.observation",
+      "scope": "desktop",
+      "value": "관찰 대기 시 실행 취소 옵션을 기본으로 적용하지 않음.",
+      "state": "current",
+      "ref": {
+        "source": "docs/agents-rules/DYNAMIC-RUNTIME-20261113.md",
+        "line": 5,
+        "sha256": "83d058dc6e4592937fd83010b0159e52d9b961fade02aae622b2e92c26373f2e"
+      },
+      "supersedes": [
+        "wait-cancels-route"
+      ]
+    },
+    {
+      "id": "refresh-readonly-label",
+      "key": "live-state.refresh",
+      "scope": "desktop",
+      "value": "시작 지침의 LIVE_STATE 생성기 실행 경로. 보관한 스냅샷에는 실제 쓰기와 충돌하는 읽기 전용 설명이 있음.",
+      "state": "historical",
+      "ref": {
+        "source": "AGENTS.md",
+        "line": 3,
+        "sha256": "83d57b39b15b702ec22825e1da9c425fb4ceb8161ade27afd573c61b6ce6489b"
+      },
+      "supersedes": []
+    },
+    {
+      "id": "refresh-read-fresh-snapshot",
+      "key": "live-state.refresh",
+      "scope": "desktop",
+      "value": "관찰 단계는 신선도 확인을 거친 기존 스냅샷을 사용. 생성·쓰기 단계는 별도 명시.",
+      "state": "current",
+      "ref": {
+        "source": "docs/agents-rules/DEMO1-RULE-REVISION-REVIEW.md",
+        "line": 51,
+        "sha256": "d7efecd3dd6ef9311db40334a775b0383196bf85ab209a5125c9face6e3a5c13"
+      },
+      "supersedes": [
+        "refresh-readonly-label"
+      ]
+    },
+    {
+      "id": "bat-process-bypass-old-hold",
+      "key": "bat.execution-policy",
+      "scope": "desktop",
+      "value": "BAT 실행에 프로세스 범위 옵션을 쓰기 전 별도 확인을 요구한 초기 문구.",
+      "state": "historical",
+      "ref": {
+        "source": "docs/agents-rules/DEMO1-AWAY-MODE-LOW-GUARDRAIL.md",
+        "line": 24,
+        "sha256": "7a4d0bb1a7cbcf9074bfbf3d448844a428e836536fcfd98f86a53a8edfbe24aa"
+      },
+      "supersedes": []
+    },
+    {
+      "id": "bat-process-policy-approved",
+      "key": "bat.execution-policy",
+      "scope": "desktop",
+      "value": "명시적으로 승인된 BAT 프로세스 범위 실행 옵션. 시스템 영구 설정과 보안 경계는 별도 정책 적용.",
+      "state": "current",
+      "ref": {
+        "source": "docs/agents-rules/DEMO1-AWAY-MODE-LOW-GUARDRAIL.md",
+        "line": 41,
+        "sha256": "10ed31b38bcfb2e9cb5624221b712f5788936ea8cf614a24f3ed0a08b1f4a198"
+      },
+      "supersedes": ["bat-process-bypass-old-hold"]
+    }
+  ]
+}

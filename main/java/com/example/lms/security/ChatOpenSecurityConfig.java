@@ -1,13 +1,18 @@
 package com.example.lms.security;
 
+import com.example.lms.config.AppSecurityConfig;
 import com.example.lms.search.TraceStore;
+import com.example.lms.service.AdminDetailsServiceImpl;
 import com.example.lms.trace.SafeRedactor;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
+import org.springframework.http.HttpMethod;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.csrf.CookieCsrfTokenRepository;
+import org.springframework.security.web.csrf.CsrfTokenRequestAttributeHandler;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.web.savedrequest.NullRequestCache;
 import org.springframework.security.config.http.SessionCreationPolicy;
@@ -29,16 +34,25 @@ import java.util.Locale;
 @Configuration
 @EnableWebSecurity
 public class ChatOpenSecurityConfig {
+    private static final OrRequestMatcher CHAT_ENTRY_READ = new OrRequestMatcher(
+            AntPathRequestMatcher.antMatcher(HttpMethod.GET, "/chat"),
+            AntPathRequestMatcher.antMatcher(HttpMethod.GET, "/chat-ui"),
+            AntPathRequestMatcher.antMatcher(HttpMethod.GET, "/chat-ui.html"));
     private static final List<String> DISPLAY_TEXT = List.of("/api/assist/display/lens/link", "/api/assist/display/lens/text", "/api/assist/display/bootstrap", "/api/assist/display/input", "/api/assist/display/poll",
             "/api/assist/display/transcription", "/api/assist/display/phone-test", "/api/assist/display/context", "/api/assist/display/link/code", "/api/assist/display/link/join",
             "/api/assist/display/focus/settings/read", "/api/assist/display/focus/settings", "/api/assist/display/focus/history",
+            "/api/assist/display/focus/memory/read", "/api/assist/display/focus/memory/save", "/api/assist/display/focus/memory/delete", "/api/assist/display/focus/memory/search",
             "/api/assist/display/focus/open", "/api/assist/display/focus/input", "/api/assist/display/focus/input/status",
             "/api/assist/display/focus/close", "/api/assist/display/focus/rendered",
+            "/api/assist/display/focus/snapshot/claim", "/api/assist/display/focus/snapshot/result",
             "/api/assist/display/link/approve", "/api/assist/display/link/unlink", "/api/assist/display/hints", "/api/assist/display/ack", "/api/assist/display/lens", "/api/assist/display/lens/ack", "/api/assist/display/relay/poll", "/api/assist/display/relay/ack", "/api/assist/display/relay/settings", "/api/assist/display/relay/lens-settings", "/api/assist/display/relay/test", "/api/assist/display/relay/diagnostics");
-    private static final List<String> DISPLAY_AUDIO = List.of("/api/assist/display/audio/start", "/api/assist/display/audio/chunk", "/api/assist/display/audio/stop");
+    private static final List<String> DISPLAY_AUDIO = List.of("/api/assist/display/audio/start", "/api/assist/display/audio/chunk", "/api/assist/display/audio/chunk-batch", "/api/assist/display/audio/stop");
 
     @Value("${demo.interview.enabled:false}")
     private boolean interviewDemo;
+
+    @Value("${debug.studio.enabled:false}")
+    private boolean debugStudio;
 
     @Value("${conversate.display.enabled:false}")
     private boolean publicDisplay;
@@ -46,9 +60,23 @@ public class ChatOpenSecurityConfig {
     @Value("${conversate.display.audio.enabled:${CONVERSATE_DISPLAY_AUDIO_ENABLED:false}}")
     private boolean displayAudio;
 
+    /**
+     * Prototype-open mode (docs/PROTOTYPE_AUTH.md): installs the admin-token
+     * guard filter on this chain so every request carries ROLE_ADMIN.
+     */
+    @Value("${demo.auth.proto-open:${DEMO_AUTH_PROTO_OPEN:false}}")
+    private boolean protoOpen;
+
     private boolean displayRequest(jakarta.servlet.http.HttpServletRequest request) {
         String path = request.getRequestURI().substring(request.getContextPath().length());
         return publicDisplay && "POST".equals(request.getMethod()) && (DISPLAY_TEXT.contains(path) || displayAudio && DISPLAY_AUDIO.contains(path));
+    }
+
+    // debug.studio.enabled + GET + loopback peer only; the controller re-checks loopback host.
+    private boolean debugStudioRequest(jakarta.servlet.http.HttpServletRequest request) {
+        String path = request.getRequestURI().substring(request.getContextPath().length());
+        return debugStudio && "GET".equals(request.getMethod()) && path.startsWith("/debug/")
+                && com.example.lms.web.DebugStudioController.isLoopback(request.getRemoteAddr());
     }
 
     /** Removes unused routes before any legacy authentication/HTTPS chain can run. */
@@ -90,10 +118,16 @@ public class ChatOpenSecurityConfig {
             boolean displayWrite = displayEnabled.getAsBoolean() && (DISPLAY_TEXT.contains(path) || audioEnabled.getAsBoolean() && DISPLAY_AUDIO.contains(path));
             // This one observer route still goes through the existing ADMIN chain.
             boolean displayDiagnostics=displayEnabled.getAsBoolean() && path.equals("/api/diagnostics/display");
-            if (!(read && (page || asset || assistRead || displayDiagnostics)) && !(method.equals("POST") && (path.equals("/api/chat/sync") || assistWrite || displayWrite))) {
+            // Each named route keeps its controller's existing client/session and exact-run guard.
+            boolean ownedChatRead = read && (path.equals("/api/chat/state")
+                    || path.equals("/api/chat/sessions") || path.matches("/api/chat/sessions/[0-9]+"));
+            boolean ownedChatWrite = method.equals("POST") && List.of(
+                    "/api/chat/stream", "/api/chat/cancel", "/api/chat/ack").contains(path);
+            if (!(read && (page || asset || assistRead || displayDiagnostics)) && !ownedChatRead
+                    && !(method.equals("POST") && (path.equals("/api/chat/sync") || assistWrite || displayWrite)) && !ownedChatWrite) {
                 response.setStatus(404); return;
             }
-            if (!read && !sameOrigin(request)) {
+            if ((!read || ownedChatRead) && !sameOrigin(request)) {
                 response.setStatus(403); return;
             }
             chain.doFilter(request, response);
@@ -138,10 +172,13 @@ public class ChatOpenSecurityConfig {
     @Bean
     @Order(1)
     @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
-    SecurityFilterChain chatOpenChain(HttpSecurity http) throws Exception {
+    SecurityFilterChain chatOpenChain(HttpSecurity http,
+                                      org.springframework.beans.factory.ObjectProvider<AdminTokenGuardFilter> protoOpenGuardFilter,
+                                      AppSecurityConfig appSecurity, AdminDetailsServiceImpl adminDetailsService) throws Exception {
         http
             .securityMatcher(new OrRequestMatcher(
                 this::displayRequest,
+                this::debugStudioRequest,
                 request -> interviewDemo && request.getRequestURI().startsWith(request.getContextPath() + "/api/assist/"),
                 AntPathRequestMatcher.antMatcher("/"),
                 AntPathRequestMatcher.antMatcher("/index"),
@@ -164,8 +201,14 @@ public class ChatOpenSecurityConfig {
                 AntPathRequestMatcher.antMatcher("/ws/**"),
                 AntPathRequestMatcher.antMatcher("/api/chat/**")
             ))
+            .headers(headers -> headers.frameOptions(frame -> frame.disable()).addHeaderWriter((request,response) -> {
+                String path=request.getRequestURI().substring(request.getContextPath().length());
+                response.setHeader("X-Frame-Options",path.startsWith("/assets/display/meta/")?"SAMEORIGIN":"DENY");
+            }))
             .cors(cors -> { if (interviewDemo) cors.disable(); else cors.configurationSource(corsConfigurationSource()); })
             .csrf(csrf -> csrf
+                .csrfTokenRepository(CookieCsrfTokenRepository.withHttpOnlyFalse())
+                .csrfTokenRequestHandler(new CsrfTokenRequestAttributeHandler())
                 .ignoringRequestMatchers(
                     this::displayRequest,
                     request -> interviewDemo && request.getRequestURI().startsWith(request.getContextPath() + "/api/assist/"),
@@ -204,7 +247,17 @@ public class ChatOpenSecurityConfig {
                 }))
             .requestCache(cache -> cache.requestCache(new NullRequestCache()))
             .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.ALWAYS))
+            // Rehydrate the browser session on the chat page before its API requests.
+            .rememberMe(rem -> appSecurity.configureFormRememberMe(rem, adminDetailsService, CHAT_ENTRY_READ))
             .anonymous(Customizer.withDefaults());
+
+        if (protoOpen) {
+            AdminTokenGuardFilter guard = protoOpenGuardFilter.getIfAvailable();
+            if (guard != null) {
+                http.addFilterBefore(guard,
+                        org.springframework.security.web.access.intercept.AuthorizationFilter.class);
+            }
+        }
 
         if (forceHttps && !interviewDemo) {
             if (httpPort > 0 && httpsPort > 0 && httpPort != httpsPort) {

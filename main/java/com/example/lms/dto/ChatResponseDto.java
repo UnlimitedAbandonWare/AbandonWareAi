@@ -8,6 +8,30 @@ import java.util.List;
 
 @Getter
 public class ChatResponseDto {
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private AnswerExecutionTrace executionTrace;
+
+    public ChatResponseDto withExecutionTrace(AnswerExecutionTrace trace) {
+        this.executionTrace = trace;
+        return this;
+    }
+
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private com.example.lms.learning.gemini.GeminiGateway.SearchRescueResult googleSearchRescue;
+
+    public ChatResponseDto withGoogleSearchRescue(com.example.lms.learning.gemini.GeminiGateway.SearchRescueResult result) {
+        this.googleSearchRescue = result;
+        return this;
+    }
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private Boolean answerHeld;
+
+    public ChatResponseDto withAnswerHeld(boolean held) {
+        this.answerHeld = held ? Boolean.TRUE : null;
+        return this;
+    }
 
     private final String content;
     private final Long sessionId;
@@ -22,6 +46,10 @@ public class ChatResponseDto {
     private final SelectionEntropyProjection selectionEntropy;
     @JsonInclude(JsonInclude.Include.NON_NULL)
     private final GenerationTermination generationTermination;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private final String evidenceHint;
+    @com.fasterxml.jackson.annotation.JsonUnwrapped
+    private final GenerationObservation observation;
 
     /** Numeric/categorical receipt only. Provider error messages and request bodies stay private. */
     public record GenerationTermination(String status, String reason, String incompleteReason,
@@ -115,13 +143,47 @@ public class ChatResponseDto {
                            ChatStreamEvent.PipelineSnapshot pipelineSnapshot,
                            SelectionEntropyProjection selectionEntropy) {
         this(content, sessionId, modelUsed, ragUsed, answerMode, traceTurnId, learningContext,
-                evidence, pipelineSnapshot, selectionEntropy, null);
+                evidence, pipelineSnapshot, selectionEntropy, (GenerationTermination) null);
+    }
+
+    public ChatResponseDto(String content, Long sessionId, String modelUsed, boolean ragUsed,
+                           String answerMode, Long traceTurnId, LearningContextMetadata learningContext,
+                           List<RagEvidenceMetadata> evidence, ChatStreamEvent.PipelineSnapshot pipelineSnapshot,
+                           SelectionEntropyProjection selectionEntropy, java.util.Map<String, Object> capturedMeta) {
+        this(content, sessionId, modelUsed, ragUsed, answerMode, traceTurnId, learningContext,
+                evidence, pipelineSnapshot, selectionEntropy, null, evidenceHintFrom(capturedMeta), capturedMeta);
+    }
+
+    /** Fixed public status only; never project arbitrary trace values into the response. */
+    public static String evidenceHintFrom(java.util.Map<String, Object> trace) {
+        Object value = trace == null ? null : trace.get("guard.citation.hint");
+        return value instanceof java.util.Map<?, ?> hint && "근거 없음".equals(hint.get("status"))
+                ? "근거 없음" : null;
     }
 
     private ChatResponseDto(String content, Long sessionId, String modelUsed, boolean ragUsed,
                            String answerMode, Long traceTurnId, LearningContextMetadata learningContext,
                            List<RagEvidenceMetadata> evidence, ChatStreamEvent.PipelineSnapshot pipelineSnapshot,
                            SelectionEntropyProjection selectionEntropy, GenerationTermination generationTermination) {
+        this(content, sessionId, modelUsed, ragUsed, answerMode, traceTurnId, learningContext,
+                evidence, pipelineSnapshot, selectionEntropy, generationTermination, null);
+    }
+
+    private ChatResponseDto(String content, Long sessionId, String modelUsed, boolean ragUsed,
+                           String answerMode, Long traceTurnId, LearningContextMetadata learningContext,
+                           List<RagEvidenceMetadata> evidence, ChatStreamEvent.PipelineSnapshot pipelineSnapshot,
+                           SelectionEntropyProjection selectionEntropy, GenerationTermination generationTermination,
+                           String evidenceHint) {
+        this(content, sessionId, modelUsed, ragUsed, answerMode, traceTurnId, learningContext,
+                evidence, pipelineSnapshot, selectionEntropy, generationTermination, evidenceHint,
+                com.example.lms.search.TraceStore.getAll());
+    }
+
+    private ChatResponseDto(String content, Long sessionId, String modelUsed, boolean ragUsed,
+                           String answerMode, Long traceTurnId, LearningContextMetadata learningContext,
+                           List<RagEvidenceMetadata> evidence, ChatStreamEvent.PipelineSnapshot pipelineSnapshot,
+                           SelectionEntropyProjection selectionEntropy, GenerationTermination generationTermination,
+                           String evidenceHint, java.util.Map<String, Object> capturedMeta) {
         this.content = content;
         this.sessionId = sessionId;
         this.modelUsed = modelUsed;
@@ -133,5 +195,7 @@ public class ChatResponseDto {
         this.pipelineSnapshot = pipelineSnapshot;
         this.selectionEntropy = selectionEntropy;
         this.generationTermination = generationTermination;
+        this.evidenceHint = evidenceHint;
+        this.observation = GenerationObservation.from(capturedMeta == null ? java.util.Map.of() : capturedMeta);
     }
 }

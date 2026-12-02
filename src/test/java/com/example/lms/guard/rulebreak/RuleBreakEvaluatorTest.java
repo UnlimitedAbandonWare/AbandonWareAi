@@ -21,6 +21,8 @@ import java.util.stream.Stream;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class RuleBreakEvaluatorTest {
 
@@ -124,5 +126,97 @@ class RuleBreakEvaluatorTest {
                 TraceStore.get("rulebreak.suppressed.ruleBreak.ttl.errorType"));
         assertFalse(String.valueOf(TraceStore.getByPrefix("rulebreak."))
                 .contains("private ttl should not leak"));
+    }
+
+    @Test
+    void sensitiveAndUnauthorizedKeySignalsAutoActivate() {
+        RuleBreakEvaluator evaluator = new RuleBreakEvaluator();
+        ReflectionTestUtils.setField(evaluator, "defaultTtl", 60);
+
+        // Header signal: sensitive marker activates SAFE_EXPLORE without a token.
+        MockHttpServletRequest headerSignal = new MockHttpServletRequest();
+        headerSignal.addHeader("X-RuleBreak-Sensitive", "1");
+        RuleBreakContext headerCtx = evaluator.evaluateAutoActivation(headerSignal);
+        assertTrue(headerCtx.isActive());
+        assertEquals(RuleBreakPolicy.SAFE_EXPLORE, headerCtx.getPolicy());
+        assertEquals("auto_activated", TraceStore.get("rulebreak.decision"));
+        assertEquals("auto_sensitive_key_operation", TraceStore.get("rulebreak.decision.reason"));
+        assertEquals("SAFE_EXPLORE", TraceStore.get("rulebreak.decision.policy"));
+
+        // Attribute signals take the same path through the wired entry point.
+        TraceStore.clear();
+        MockHttpServletRequest attrSignal = new MockHttpServletRequest();
+        attrSignal.setAttribute("security.sensitive_context", Boolean.TRUE);
+        RuleBreakContext attrCtx = evaluator.evaluateFromHeaders(attrSignal);
+        assertTrue(attrCtx.isActive());
+        assertEquals(RuleBreakPolicy.SAFE_EXPLORE, attrCtx.getPolicy());
+        assertEquals("auto_sensitive_key_operation", TraceStore.get("rulebreak.decision.reason"));
+
+        // Remaining declared signals produce the same reason code.
+        MockHttpServletRequest unauthAttr = new MockHttpServletRequest();
+        unauthAttr.setAttribute("rulebreak.unauthorized", Boolean.TRUE);
+        assertEquals("auto_sensitive_key_operation", evaluator.autoActivationReason(unauthAttr));
+        MockHttpServletRequest sensitiveAttr = new MockHttpServletRequest();
+        sensitiveAttr.setAttribute("rulebreak.sensitive", Boolean.TRUE);
+        assertEquals("auto_sensitive_key_operation", evaluator.autoActivationReason(sensitiveAttr));
+        MockHttpServletRequest unauthHeader = new MockHttpServletRequest();
+        unauthHeader.addHeader("X-RuleBreak-Unauthorized", "1");
+        assertEquals("auto_sensitive_key_operation", evaluator.autoActivationReason(unauthHeader));
+        MockHttpServletRequest sensitiveCtxHeader = new MockHttpServletRequest();
+        sensitiveCtxHeader.addHeader("X-Sensitive-Context", "1");
+        assertEquals("auto_sensitive_key_operation", evaluator.autoActivationReason(sensitiveCtxHeader));
+
+        // No signal -> no activation, and the token path stays authoritative.
+        assertNull(evaluator.autoActivationReason(new MockHttpServletRequest()));
+        assertFalse(evaluator.evaluateFromHeaders(new MockHttpServletRequest()).isActive());
+    }
+
+    @Test
+    void unauthorized401And403AutoActivate() {
+        RuleBreakEvaluator evaluator = new RuleBreakEvaluator();
+        ReflectionTestUtils.setField(evaluator, "defaultTtl", 60);
+
+        for (int status : new int[]{401, 403}) {
+            TraceStore.clear();
+            MockHttpServletRequest request = new MockHttpServletRequest();
+            request.setAttribute("jakarta.servlet.error.status_code", Integer.valueOf(status));
+            RuleBreakContext ctx = evaluator.evaluateAutoActivation(request);
+            assertTrue(ctx.isActive(), "status " + status + " must auto-activate");
+            assertEquals(RuleBreakPolicy.SAFE_EXPLORE, ctx.getPolicy());
+            assertEquals("auto_activated", TraceStore.get("rulebreak.decision"));
+            assertEquals("auto_unauthorized_access", TraceStore.get("rulebreak.decision.reason"));
+        }
+
+        // Legacy javax attribute name is honoured.
+        MockHttpServletRequest legacy = new MockHttpServletRequest();
+        legacy.setAttribute("javax.servlet.error.status_code", Integer.valueOf(403));
+        assertEquals("auto_unauthorized_access", evaluator.autoActivationReason(legacy));
+
+        // Non-auth error codes and clean requests stay inactive.
+        MockHttpServletRequest okStatus = new MockHttpServletRequest();
+        okStatus.setAttribute("jakarta.servlet.error.status_code", Integer.valueOf(200));
+        assertNull(evaluator.autoActivationReason(okStatus));
+        MockHttpServletRequest serverError = new MockHttpServletRequest();
+        serverError.setAttribute("jakarta.servlet.error.status_code", Integer.valueOf(500));
+        assertNull(evaluator.autoActivationReason(serverError));
+    }
+
+    @Test
+    void autoActivationNeverRecordsRawSignalOrSecretValues() {
+        RuleBreakEvaluator evaluator = new RuleBreakEvaluator();
+        ReflectionTestUtils.setField(evaluator, "defaultTtl", 60);
+
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.addHeader("X-RuleBreak-Sensitive", "synthetic-secret-value-do-not-log");
+        request.addHeader("X-Session-Id", "synthetic-session-do-not-log");
+
+        RuleBreakContext ctx = evaluator.evaluateAutoActivation(request);
+        assertTrue(ctx.isActive());
+
+        String traceDump = String.valueOf(TraceStore.getByPrefix("rulebreak."));
+        assertFalse(traceDump.contains("synthetic-secret-value-do-not-log"));
+        assertFalse(traceDump.contains("synthetic-session-do-not-log"));
+        assertNull(ctx.getTokenHash(), "auto activation must not mint a token hash");
+        assertFalse(ctx.toString().contains("synthetic-session-do-not-log"));
     }
 }

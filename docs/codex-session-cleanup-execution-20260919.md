@@ -70,7 +70,7 @@ Codex Desktop 실행 중(종료 없이 진행). 세션 파일 최종 쓰기 ~5�
 - `.clinerules/00-demo1-cline-bridge.md`: AGENTS.md SSOT 위임 구조, 충돌 없음.
 - `~/.codex/rules/default.rules`: 명령 allowlist — 지시문 아님.
 - `_rescue`: CODEX_HOME 외부 경로 — 세션 수집·기억 생성·지침 로딩 경로 밖(토폴로지). Cline 전체 import 계속 보류.
-- automations: `demo-1-project-monitor` = `PAUSED`(세션 생성 중단 상태), `zerossl-30` = ACTIVE(연 1회 인증서 알림 — 정상 사용자 선호, 유지).
+- automations (2026-09-19 역사 관측): `demo-1-project-monitor` = `PAUSED`, `zerossl-30` = ACTIVE였음. 2026-10-11 자동 TLS 전환으로 수동 인증서 갱신 안내는 폐기됨. 현재 자동화 상태는 이 문서로 단정하지 않으며 이번 TLS 작업에서는 자동화를 변경하지 않음. 운영: `docs/operations/caddy-auto-tls.md`.
 - 결론: 실제 로딩 지침에 충돌·구식 규칙 없음 → 최소 수정 원칙에 따라 변경 없음.
 
 ## 7. 변경 파일·설정 목록

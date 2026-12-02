@@ -55,6 +55,22 @@ class GrokReviewTest(unittest.TestCase):
         self.assertEqual('cli-capability-missing', result['reason'])
         self.assertFalse(result['generationEnabled'])
 
+    def test_installation_binds_allowlisted_release_version_and_digest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            executable = Path(directory) / 'grok.exe'
+            blob = b'public synthetic cli bytes for a future pinned release'
+            executable.write_bytes(blob)
+            releases = {**grok.PINNED_RELEASES, '9.9.9-test': hashlib.sha256(blob).hexdigest()}
+            adapter = grok.GrokReviewAdapter(executable)
+            with patch.object(grok, 'PINNED_RELEASES', releases):
+                ok, version, _ = adapter.installation()
+            self.assertTrue(ok)
+            self.assertEqual('9.9.9-test', version)
+            self.assertEqual(releases['9.9.9-test'], adapter._cli_digest)
+            executable.write_bytes(b'bytes for a release nobody verified')
+            self.assertEqual((False, None, 'cli-capability-missing'),
+                             adapter.installation())
+
     def test_status_and_review_do_not_upgrade_unknown_evidence(self):
         for payload in ({'mode': 'status', 'requestId': 'status-1'}, review()):
             result = self.run_without_processes(payload)
@@ -173,6 +189,24 @@ class GrokRuntimeBoundaryTest(unittest.TestCase):
             with self.assertRaises(grok.Rejected) as rejected:
                 adapter.readiness()
             self.assertEqual('isolation-unproven', rejected.exception.reason)
+
+    def test_window_cli_hash_must_match_the_live_binary_digest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            profile = Path(directory)
+            blob = b'synthetic pinned release bytes 9.9.8'
+            (profile / 'grok.exe').write_bytes(blob)
+            live = hashlib.sha256(blob).hexdigest()
+            releases = {**grok.PINNED_RELEASES, '9.9.8-test': live}
+            window = self.prepare_profile(profile, ['public-case-1'])
+            adapter = grok.GrokReviewAdapter(profile / 'grok.exe', profile=profile)
+            with patch.object(grok, 'PINNED_RELEASES', releases):
+                adapter.installation()
+                with self.assertRaises(grok.Rejected) as rejected:
+                    adapter.readiness()
+                self.assertEqual('extra-usage-unverified', rejected.exception.reason)
+                window['cliSha256'] = live
+                (profile / 'acceptance-window.json').write_text(json.dumps(window))
+                self.assertEqual(window, adapter.readiness())
 
     def test_expired_mismatched_and_credit_windows_never_start_children(self):
         changes = ({'expiresAt': 0}, {'expiresAt': time.time() + 3600},

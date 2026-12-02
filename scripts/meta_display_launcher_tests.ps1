@@ -9,6 +9,8 @@ $start = $ast.Find({ param($node) $node -is [Management.Automation.Language.Func
 # This is a command-construction fixture: do not load live credentials.
 $keyLoad = ". (Join-Path `$PSScriptRoot 'use_project_keys.ps1') -Root `$root -Runtime | Out-Null"
 if (-not $start.Extent.Text.Contains($keyLoad)) { throw 'launch-key-boundary-changed' }
+# Match the listener bootstrap default when testing its extracted function.
+$script:ListenerNoGpu = $false
 Invoke-Expression ($start.Extent.Text.Replace($keyLoad, '$null = $null'))
 $fixture = Join-Path ([IO.Path]::GetTempPath()) ('awx-display-launch-' + [guid]::NewGuid().ToString('N'))
 function Start-Process {
@@ -171,6 +173,40 @@ try {
     function Find-RagRuntimeManifest { param($ProcessId) if ($ProcessId -eq 91) { [pscustomobject]@{runtimeRole='wear'} } else { $null } }
     Assert-Display ((Get-RagProcessRole -ProcessId 91 -CommandLine 'java app') -eq 'wear') 'ownership manifest corroborates wear role'
     Assert-Display ((Get-RagProcessRole -ProcessId 92 -CommandLine 'java app') -eq 'dev') 'absent role evidence stays dev'
+    # A fixed port and a current PID identity do not prove launcher ownership.
+    $script:candidates = @()
+    $script:owners = @{18180=@{processId=424242;processName='python.exe'}}
+    $script:killed = @()
+    $script:leftoverManifest = $null
+    $script:ownedStops = @()
+    function Find-RagRuntimeManifest { param($ProcessId) $script:leftoverManifest }
+    function Test-AwxOwnedRuntimeIdentity { param($Manifest,$Root)
+        @{ok=($null -ne $Manifest -and $Manifest.identityMatches);reason='fixture-identity'}
+    }
+    function Stop-AwxOwnedRuntime { param($Manifest,$Root,$TimeoutSeconds)
+        $script:ownedStops += [int]$Manifest.listener.processId
+        @{ok=$true}
+    }
+    Stop-RagSpringForRestart -MetaDisplay
+    Assert-Display ($script:killed.Count -eq 0 -and $script:ownedStops.Count -eq 0) 'foreign fixed-port owner without manifest is never stopped'
+    $script:leftoverManifest = @{runtimeRole='dev';identityMatches=$false;listener=@{processId=424242}}
+    Stop-RagSpringForRestart -MetaDisplay
+    Assert-Display ($script:killed.Count -eq 0 -and $script:ownedStops.Count -eq 0) 'stale ownership identity cannot stop the current port owner'
+    $script:leftoverManifest.identityMatches = $true
+    Stop-RagSpringForRestart -MetaDisplay -Wear
+    Assert-Display ($script:ownedStops.Count -eq 0) 'wear restart protects an owned dev leftover'
+    $script:leftoverManifest.runtimeRole = 'wear'
+    Stop-RagSpringForRestart -MetaDisplay
+    Assert-Display ($script:ownedStops.Count -eq 0) 'dev restart protects an owned wear leftover'
+    $script:leftoverManifest.runtimeRole = 'dev'
+    Stop-RagSpringForRestart -MetaDisplay
+    Assert-Display (($script:ownedStops -join ',') -eq '424242' -and $script:killed.Count -eq 0) 'proven owned leftover uses the guarded runtime stop'
+    $script:candidates = @(@{processId=92;port=18176;metaDisplay=$false;role='dev'})
+    $script:owners = @{}
+    $script:leftoverManifest = $null
+    function Get-AwxProcessIdentity { param($ProcessId) $null }
+    Stop-RagSpringForRestart
+    Assert-Display ($script:killed.Count -eq 0) 'candidate without current identity is never stopped'
     $script:candidates = @(); $script:owners = @{}
     Expect-DisplayFailure { Start-RagSpring -Port 18180 -RunDirectory $fixture -TimeoutSeconds 1 -MetaDisplay -Wear } 'captured-launch-boundary'
     Assert-Display ($script:capturedArguments.Contains('-RuntimeRole wear')) 'wear launch forwards runtime role to listener'

@@ -39,6 +39,17 @@ import org.slf4j.LoggerFactory;
 public class DomainProfileLoader {
     private static final Logger log = LoggerFactory.getLogger(DomainProfileLoader.class);
 
+    // Official publication hosts matched exactly, including developer-authored announcements.
+    private static final Set<String> EXACT_OFFICIAL_HOSTS = Set.of(
+            "www.python.org", "peps.python.org", "docs.python.org",
+            "docs.aws.amazon.com", "docs.github.com",
+            "openjdk.org",
+            "genshin.hoyoverse.com", "blog.ko.playstation.com");
+
+    static boolean isReviewedExactOfficialHost(String host) {
+        return host != null && EXACT_OFFICIAL_HOSTS.contains(host.toLowerCase(Locale.ROOT));
+    }
+
     private final DomainWhitelist domainWhitelist;
 
     @Value("${domain.allowlist.default-profile:official}")
@@ -136,6 +147,8 @@ public class DomainProfileLoader {
                 // Spring
                 "spring.io"
         ));
+
+        officialSet.addAll(EXACT_OFFICIAL_HOSTS);
 
         // Prevent accidental promotion of community hosts into "official" via misconfigured allowlists.
         // (These belong in dev_community or community_blog profiles.)
@@ -376,7 +389,9 @@ public class DomainProfileLoader {
         for (String suf : list) {
             String s = normalizeSuffix(suf);
             if (s == null) continue;
-            if (hostMatchesSuffix(lowerHost, s)) {
+            if (isReviewedExactOfficialHost(s)
+                    ? host.equalsIgnoreCase(s)
+                    : hostMatchesSuffix(lowerHost, s)) {
                 return true;
             }
         }
@@ -472,7 +487,13 @@ public class DomainProfileLoader {
     private static String extractHost(String url) {
         String host = null;
         try {
-            host = java.net.URI.create(url).getHost();
+            java.net.URI uri = java.net.URI.create(url);
+            String scheme = uri.getScheme();
+            host = uri.getHost();
+            if (uri.getRawUserInfo() != null
+                    || (host != null && !"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme))) {
+                return null;
+            }
         } catch (Exception e) {
             log.debug("[AWX][rag][auth] domainProfile host parse skipped stage=direct urlHash={} urlLength={} errorType={}",
                     SafeRedactor.hashValue(url),
@@ -481,7 +502,12 @@ public class DomainProfileLoader {
         }
         if (host == null || host.isBlank()) {
             try {
-                host = java.net.URI.create("https://" + url).getHost();
+                // Preserve legacy bare host:port/path input; URI treats its host as a scheme.
+                java.net.URI uri = java.net.URI.create("https://" + url);
+                if (uri.getRawUserInfo() != null) {
+                    return null;
+                }
+                host = uri.getHost();
             } catch (Exception e) {
                 log.debug("[AWX][rag][auth] domainProfile host parse skipped stage=with_scheme urlHash={} urlLength={} errorType={}",
                         SafeRedactor.hashValue(url),

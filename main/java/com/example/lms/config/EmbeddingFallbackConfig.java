@@ -39,7 +39,7 @@ public class EmbeddingFallbackConfig {
 
     @Bean("backupEmbeddingModel")
     @ConditionalOnMissingBean(name = "backupEmbeddingModel")
-    @ConditionalOnProperty(name = "embedding.fallback.enabled", havingValue = "true", matchIfMissing = true)
+    @ConditionalOnProperty(name = "embedding.fallback.enabled", havingValue = "true", matchIfMissing = false)
     @Conditional(EmbeddingFallbackKeyPresentCondition.class)
     public EmbeddingModel backupEmbeddingModel(
             ObjectProvider<DebugEventStore> debugEvents,

@@ -10,11 +10,14 @@ awx:
 llm:
   provider: local
   # Mac mini-safe default; heavier local models should be enabled only by env override.
-  base-url: ${LLM_BASE_URL:${LLM_3090_BASE_URL:http://127.0.0.1:11435/v1}}
+  base-url: ${LLM_BASE_URL:${LLM_3090_BASE_URL:http://127.0.0.1:11434/v1}}
   api-key: ${LLM_API_KEY:ollama}
   owner-token: ${LLM_OWNER_TOKEN:}
   owner-token-header: ${LLM_OWNER_TOKEN_HEADER:X-Owner-Token}
   chat-model: ${LLM_CHAT_MODEL:gemma4:26b}
+  requested-model:
+    # chat-run 단일 상한(chat.run.max-duration-seconds)을 기본으로 따른다.
+    timeout-seconds: ${LLM_REQUESTED_MODEL_TIMEOUT_SECONDS:${chat.run.max-duration-seconds:600}}
   provider-guard:
     allow-private-remote: ${LLM_PROVIDER_GUARD_ALLOW_PRIVATE_REMOTE:false}
     allowed-hosts: ${LLM_PROVIDER_GUARD_ALLOWED_HOSTS:${MACMINI_API_ROUTER_ALLOWED_HOSTS:}}
@@ -39,7 +42,7 @@ llm:
       health-sample-interval-ms: ${LLM_GATEWAY_LOCAL_HEALTH_SAMPLE_INTERVAL_MS:10000}
     cloud:
       enabled: ${LLM_GATEWAY_CLOUD_ENABLED:true}
-      route-key: ${LLM_GATEWAY_CLOUD_ROUTE_KEY:api3}
+      route-key: ${LLM_GATEWAY_CLOUD_ROUTE_KEY:}
     probe:
       enabled: ${LLM_GATEWAY_PROBE_ENABLED:true}
       timeout-ms: ${LLM_GATEWAY_PROBE_TIMEOUT_MS:1500}
@@ -70,13 +73,13 @@ llm:
     max-tokens: 512
   judge:
     base-url: ${LLM_JUDGE_BASE_URL:${llm.high.base-url}}
-    model: ${LLM_JUDGE_MODEL:smtek/Qwen3.8-27B:Q3_K_XL}
+    model: ${LLM_JUDGE_MODEL:smtek/Qwen3.8-27B:IQ2_XXS}
     timeout-seconds: 6
     max-retries: 0
     max-tokens: 512
   coder:
     base-url: ${LLM_CODER_BASE_URL:${llm.high.base-url}}
-    model: ${LLM_CODER_MODEL:smtek/Qwen3.8-27B:Q3_K_XL}
+    model: ${LLM_CODER_MODEL:smtek/Qwen3.8-27B:IQ2_XXS}
     temperature: 0.1
     timeout-seconds: 45
     max-retries: 0
@@ -101,7 +104,6 @@ llm:
   # 以묒슂:
   # - DynamicChatModelFactory媛 api.openai.com ?몄텧 ??llm.api-key-openai ?ъ슜
   # - ??媛믪씠 ?놁쑝硫?llm.api-key(LLM_API_KEY)濡??대갚 ???ㅻⅨ provider ???쇱엯 媛??
-  # - Groq ??gsk_*)媛 OpenAI濡??ㅼ뼱媛硫?invalid_api_key 諛쒖깮
   #
   # OpenAI API key
   # - KeyResolver???꾨옒 3媛?以?"?섎굹留? ?ㅼ젙?섍만 ?붽뎄?⑸땲??
@@ -140,7 +142,7 @@ llm:
     base-url: ${llm.base-url:http://127.0.0.1:11434/v1}
     chat-model: ${llm.chat-model:gemma4:26b}
     embed-model: ${embedding.model:qwen3-embedding:4b}
-    timeout-ms: ${LLM_OLLAMA_TIMEOUT_MS:12000}
+    timeout-ms: ${LLM_OLLAMA_TIMEOUT_MS:60000}
   ollama-native:
     num-gpu: ${LLM_OLLAMA_NATIVE_NUM_GPU:}
 
@@ -150,13 +152,14 @@ llm:
 local-llm:
   enabled: ${LOCAL_LLM_ENABLED:true}
   autostart: ${LOCAL_LLM_AUTOSTART:true}
-  ollama-host: ${OLLAMA_HOST:127.0.0.1:11435}
-  health-check-url: ${LOCAL_LLM_HEALTH_CHECK_URL:http://127.0.0.1:11435/api/version}
+  ollama-host: ${OLLAMA_HOST:127.0.0.1:11434}
+  health-check-url: ${LOCAL_LLM_HEALTH_CHECK_URL:http://127.0.0.1:11434/api/version}
   health-check-timeout: ${LOCAL_LLM_HEALTH_CHECK_TIMEOUT:20s}
   health-check-interval: ${LOCAL_LLM_HEALTH_CHECK_INTERVAL:1s}
   health-check-attempt-timeout: ${LOCAL_LLM_HEALTH_CHECK_ATTEMPT_TIMEOUT:2s}
   fail-fast: ${LOCAL_LLM_FAIL_FAST:true}
   cuda-auto-discover: ${LOCAL_LLM_CUDA_AUTO_DISCOVER:true}
+  cuda-visible-device: ${LOCAL_LLM_CUDA_VISIBLE_DEVICE:}
   log-dir: ${LOCAL_LLM_LOG_DIR:var/codex-runtime}
   warmup:
     enabled: ${LOCAL_LLM_WARMUP_ENABLED:true}
@@ -166,8 +169,8 @@ local-llm:
     model: ${LOCAL_LLM_WARMUP_MODEL:${llm.chat-model:gemma4:26b}}
     embed-model: ${LOCAL_LLM_WARMUP_EMBED_MODEL:${embedding.model:qwen3-embedding:4b}}
     dimensions: ${LOCAL_LLM_WARMUP_DIMENSIONS:${embedding.dimensions:1536}}
-    keep-alive: ${LOCAL_LLM_WARMUP_KEEP_ALIVE:5m}
-    timeout-ms: ${LOCAL_LLM_WARMUP_TIMEOUT_MS:120000}
+    keep-alive: ${LOCAL_LLM_WARMUP_KEEP_ALIVE:30m}
+    timeout-ms: ${LOCAL_LLM_WARMUP_TIMEOUT_MS:300000}
 
 # Web / retrieval timeouts tuned to reduce false timeouts
 tavily.enabled: ${TAVILY_ENABLED:false}
@@ -184,6 +187,16 @@ filters.domain_filter.enabled: false
 selfask.enabled: ${SELFASK_ENABLED:false}
 selfask.use-llm-seeds: false
 selfask.use-llm-followups: false
+# Conditional self-ask aux LLM calls (keyword selection + self-ask seed/followup):
+# Resolve the admitted OAuth model first. The existing local and heuristic fallbacks apply.
+keyword-selection.api-first.enabled: ${KEYWORD_SELECTION_API_FIRST_ENABLED:true}
+keyword-selection.api-first.route: ${KEYWORD_SELECTION_API_ROUTE:chatgpt-oauth:auto}
+keyword-selection.api-first.timeout-ms: ${KEYWORD_SELECTION_API_TIMEOUT_MS:2500}
+keyword-selection.api-first.max-tokens: ${KEYWORD_SELECTION_API_MAX_TOKENS:512}
+selfask.api-first.enabled: ${SELFASK_API_FIRST_ENABLED:true}
+selfask.api-first.route: ${SELFASK_API_ROUTE:chatgpt-oauth:auto}
+selfask.api-first.timeout-ms: ${SELFASK_API_TIMEOUT_MS:2500}
+selfask.api-first.max-tokens: ${SELFASK_API_MAX_TOKENS:256}
 
 # RAG defaults
 retrieval:
@@ -251,6 +264,19 @@ embedding:
   dimension-guard-mode: ${EMBEDDING_DIM_GUARD_MODE:WARN_ONLY}
   log-dimension-mismatch: ${EMBEDDING_LOG_DIM_MISMATCH:true}
   timeout-seconds: ${EMBED_TIMEOUT_SECONDS:30}
+
+  # API-first query-embed lane (default ON; SSOT
+  # docs/agents-rules/DEMO1-EMBEDDING-API-FIRST.md). Rollback:
+  # EMBED_API_LANE_ENABLED=false. Activates only when
+  # api-lane.dimensions == embedding.dimensions (vector index dim); any API
+  # error falls back to the local delegate, no retry on 401/403/429.
+  api-lane:
+    enabled: ${EMBED_API_LANE_ENABLED:true}
+    base-url: ${EMBED_API_LANE_BASE_URL:https://api.openai.com/v1}
+    api-key: ${EMBED_API_LANE_KEY:${OPENAI_API_KEY:}}
+    model: ${EMBED_API_LANE_MODEL:text-embedding-3-small}
+    dimensions: ${EMBED_API_LANE_DIMENSIONS:${EMBED_DIMENSIONS:1536}}
+    timeout-seconds: ${EMBED_API_LANE_TIMEOUT_SECONDS:${EMBED_TIMEOUT_SECONDS:30}}
 
   fallback:
     enabled: ${EMBED_FALLBACK_ENABLED:false}
@@ -321,10 +347,42 @@ openai:
 # ?????????????????????????????????????????????????????????????????????
 nova:
   orch:
+    # The public /chat run policy overrides the provider lanes below with ChatGPT OAuth.
+    # The route settings still govern other callers of the shared verification services.
+
+    # API-first lane for the bounded meta-verify/correction calls inside the
+    # final answer verification chain; the local highModel remains the fallback.
+    fact-verify:
+      chat-oauth:
+        total-timeout-ms: ${NOVA_FACT_VERIFY_CHAT_OAUTH_TOTAL_TIMEOUT_MS:30000}
+      api-first:
+        enabled: ${NOVA_FACT_VERIFY_API_FIRST_ENABLED:true}
+        route: ${NOVA_FACT_VERIFY_API_FIRST_ROUTE:chatgpt-oauth:auto}
+        timeout-ms: ${NOVA_FACT_VERIFY_API_FIRST_TIMEOUT_MS:2500}
+        max-tokens: ${NOVA_FACT_VERIFY_API_FIRST_MAX_TOKENS:512}
+
+    # API-first lane for the bounded status-judge call inside the same chain;
+    # the local judgeChatModel remains the fallback.
+    fact-status:
+      api-first:
+        enabled: ${NOVA_FACT_STATUS_API_FIRST_ENABLED:true}
+        route: ${NOVA_FACT_STATUS_API_FIRST_ROUTE:chatgpt-oauth:auto}
+        timeout-ms: ${NOVA_FACT_STATUS_API_FIRST_TIMEOUT_MS:2500}
+        max-tokens: ${NOVA_FACT_STATUS_API_FIRST_MAX_TOKENS:512}
+
     overdrive:
       enabled: true
       auto-activate-compression: true
       mark-compression-mode: true
+
+    # API-first lane for the bounded claim-judge calls inside the final answer
+    # verification chain; the local judgeChatModel remains the fallback.
+    claim-verify:
+      api-first:
+        enabled: ${NOVA_CLAIM_VERIFY_API_FIRST_ENABLED:true}
+        route: ${NOVA_CLAIM_VERIFY_API_FIRST_ROUTE:chatgpt-oauth:auto}
+        timeout-ms: ${NOVA_CLAIM_VERIFY_API_FIRST_TIMEOUT_MS:2500}
+        max-tokens: ${NOVA_CLAIM_VERIFY_API_FIRST_MAX_TOKENS:512}
 
     # Massive Parallel Query Expansion (disabled by default)
     extremez:
@@ -353,6 +411,19 @@ nova:
     # Thread-interrupt hygiene for pooled web-search threads
     interrupt-hygiene:
       enabled: true
+
+    # Query disambiguation API-first lane: ordered OAuth-first candidates resolved
+    # The admitted OAuth model runs before the local last resort.
+    # A protected-term seed can skip the call for already resolved short queries.
+    disambiguation:
+      api-first:
+        enabled: ${NOVA_DISAMBIG_API_FIRST_ENABLED:true}
+        route: ${NOVA_DISAMBIG_API_ROUTE:chatgpt-oauth:auto}
+        timeout-ms: ${NOVA_DISAMBIG_API_TIMEOUT_MS:2500}
+        max-tokens: ${NOVA_DISAMBIG_API_MAX_TOKENS:256}
+      seed-short-skip:
+        enabled: ${NOVA_DISAMBIG_SEED_SHORT_SKIP_ENABLED:true}
+        max-chars: ${NOVA_DISAMBIG_SEED_SHORT_SKIP_MAX_CHARS:40}
 
     # ?????????????????????????????????????????????????????????????????????
     # OpenAI Chat/Responses endpoint compatibility guard
@@ -465,7 +536,7 @@ nova:
         mode: WEAK_REORDER
         naver-trace-timeout-cooldown-seconds: 30
         circuit-open-cooldown-seconds: 60
-        disambig-fallback-cooldown-seconds: 15
+        disambig-fallback-cooldown-seconds: 120
 
       # Optional: more precise circuit-open counting via Resilience4j events
       resilience4j-events:
@@ -477,6 +548,9 @@ nova:
 # ?????????????????????????????????????????????????????????????????????
 llmrouter:
   enabled: true
+  api-first:
+    enabled: ${LLMROUTER_API_FIRST:true}
+    route-order: ${LLMROUTER_API_FIRST_ROUTE_ORDER:openai-economy,openai-balanced,openai-premium,mistral-medium,gemini-pro}
   fallback-when-openai-missing: ${LLMROUTER_FALLBACK_WHEN_OPENAI_MISSING:true}
   cooldown-ms: 20000
 
@@ -485,9 +559,9 @@ llmrouter:
     gemma4-26b: ${LLM_CHAT_MODEL:gemma4:26b}
     fast: ${LLM_FAST_MODEL:qwen3.5:9b}
     cheap: ${LLM_FAST_MODEL:qwen3.5:9b}
-    judge: ${LLM_JUDGE_MODEL:smtek/Qwen3.8-27B:Q3_K_XL}
-    critic: ${LLM_JUDGE_MODEL:smtek/Qwen3.8-27B:Q3_K_XL}
-    coder: ${LLM_CODER_MODEL:smtek/Qwen3.8-27B:Q3_K_XL}
+    judge: ${LLM_JUDGE_MODEL:smtek/Qwen3.8-27B:IQ2_XXS}
+    critic: ${LLM_JUDGE_MODEL:smtek/Qwen3.8-27B:IQ2_XXS}
+    coder: ${LLM_CODER_MODEL:smtek/Qwen3.8-27B:IQ2_XXS}
     vision: ${LLM_VISION_MODEL:qwen3-vl:8b}
   models:
     light:
@@ -508,15 +582,6 @@ llmrouter:
       device-role: ${LLMROUTER_GEMMA_DEVICE_ROLE:}
       device-fallback-key: ${LLMROUTER_GEMMA_DEVICE_FALLBACK_KEY:}
       weight: 0.55
-    api3:
-      enabled: ${LLMROUTER_API3_ENABLED:true}
-      provider: groq
-      stage: chat
-      fallback-only: ${LLMROUTER_API3_FALLBACK_ONLY:true}
-      response-model-verification-required: true
-      name: ${LLMROUTER_API3_NAME:openai/gpt-oss-120b}
-      base-url: ${LLMROUTER_API3_BASE_URL:https://api.groq.com/openai/v1}
-      weight: 0.0
     openai-premium:
       enabled: ${LLMROUTER_OPENAI_PREMIUM_ENABLED:false}
       provider: openai
@@ -544,7 +609,7 @@ llmrouter:
       stage: chat
       fallback-only: true
       response-model-verification-required: true
-      name: ${LLMROUTER_GEMINI_PRO_NAME:gemini-2.5-pro}
+      name: ${LLMROUTER_GEMINI_PRO_NAME:gemini-3.8-flash}
       base-url: ${LLMROUTER_GEMINI_PRO_BASE_URL:https://generativelanguage.googleapis.com/v1beta/openai}
       credential-env: GEMINI_API_KEY
       min-context-tokens: ${LLMROUTER_GEMINI_PRO_MIN_CONTEXT_TOKENS:1048576}
@@ -581,7 +646,7 @@ llmrouter:
       enabled: ${LLMROUTER_JUDGE_ENABLED:true}
       provider: local
       stage: judge
-      name: ${LLMROUTER_JUDGE_NAME:${LLM_JUDGE_MODEL:smtek/Qwen3.8-27B:Q3_K_XL}}
+      name: ${LLMROUTER_JUDGE_NAME:${LLM_JUDGE_MODEL:smtek/Qwen3.8-27B:IQ2_XXS}}
       base-url: ${LLMROUTER_JUDGE_BASE_URL:${LLM_JUDGE_BASE_URL:${llm.high.base-url:http://127.0.0.1:11434/v1}}}
       device-role: ${LLMROUTER_JUDGE_DEVICE_ROLE:}
       device-fallback-key: ${LLMROUTER_JUDGE_DEVICE_FALLBACK_KEY:}
@@ -590,7 +655,7 @@ llmrouter:
       enabled: ${LLMROUTER_CODER_ENABLED:true}
       provider: local
       stage: coder
-      name: ${LLMROUTER_CODER_NAME:${LLM_CODER_MODEL:smtek/Qwen3.8-27B:Q3_K_XL}}
+      name: ${LLMROUTER_CODER_NAME:${LLM_CODER_MODEL:smtek/Qwen3.8-27B:IQ2_XXS}}
       base-url: ${LLMROUTER_CODER_BASE_URL:${LLM_CODER_BASE_URL:${llm.high.base-url:http://127.0.0.1:11434/v1}}}
       device-role: ${LLMROUTER_CODER_DEVICE_ROLE:}
       device-fallback-key: ${LLMROUTER_CODER_DEVICE_FALLBACK_KEY:}
@@ -640,12 +705,30 @@ prompt-pose:
 # UAW (Autolearn) gate / dataset internal API (Nova Overlay)
 # ?????????????????????????????????????????????????????????????????????
 query-transformer:
+  # Query rewrite API-first lane: one bounded registered cloud route
+  # (LlmRouterAspect.apiAttempt - never enters local/auto fallback) before the
+  # local llm.fast lane; local stays the last resort.
+  api-first:
+    enabled: ${QUERY_TRANSFORMER_API_FIRST_ENABLED:true}
+    route: ${QUERY_TRANSFORMER_API_ROUTE:chatgpt-oauth:auto}
+    timeout-ms: ${QUERY_TRANSFORMER_API_TIMEOUT_MS:1500}
+    max-tokens: ${QUERY_TRANSFORMER_API_MAX_TOKENS:256}
   llm:
     timeout-ms-hint: 2000
     inflight-timeout-ms: ${QUERY_TRANSFORMER_INFLIGHT_TIMEOUT_MS:4000}
     # Coalesce window for qtx soft-cooldown pulses (ms).
     # Helps avoid cooldown accumulation spikes when LLM loading/timeout repeats in a tight loop.
     soft-cooldown-coalesce-window-ms: ${QUERY_TRANSFORMER_SOFT_COOLDOWN_COALESCE_WINDOW_MS:750}
+
+# Query analysis API-first lane: one bounded registered cloud route
+# (LlmRouterAspect.apiAttempt - never enters local/auto fallback) before the
+# local llm.fast lane; local stays the last resort.
+query-analysis:
+  api-first:
+    enabled: ${QUERY_ANALYSIS_API_FIRST_ENABLED:true}
+    route: ${QUERY_ANALYSIS_API_ROUTE:chatgpt-oauth:auto}
+    timeout-ms: ${QUERY_ANALYSIS_API_TIMEOUT_MS:1500}
+    max-tokens: ${QUERY_ANALYSIS_API_MAX_TOKENS:512}
 
 uaw:
   # Autolearn "?ъ슜??遺?? ?먮떒?먯꽌 GET/HEAD ?대쭅???ъ슜???쒕룞?쇰줈 蹂댁? ?딅룄濡?
@@ -810,7 +893,7 @@ ensemble:
       enabled: ${ENSEMBLE_ALTERNATIVE_SUPPORT_ENABLED:false}
     api-triad:
       support-primary-route: ${ENSEMBLE_API_TRIAD_SUPPORT_PRIMARY_ROUTE:llmrouter.openai-premium}
-      support-alternative-route: ${ENSEMBLE_API_TRIAD_SUPPORT_ALTERNATIVE_ROUTE:llmrouter.api3}
+      support-alternative-route: ${ENSEMBLE_API_TRIAD_SUPPORT_ALTERNATIVE_ROUTE:}
       falsify-route: ${ENSEMBLE_API_TRIAD_FALSIFY_ROUTE:llmrouter.gemini-pro}
 
 # (Optional) expose actuator metrics endpoints locally
@@ -838,3 +921,32 @@ privacy:
     block-web-search: false
 
 # Nova Orch Guards block added
+
+# Sole YAML source for bounded ingress/body reception; explicit env still wins.
+# application.yml must not redeclare this key — a same-document declaration after
+# spring.config.import silently overrides the imported value.
+# The value protects incomplete request reception, not accepted chat/task lifetime.
+public:
+  request-budget:
+    max-time-budget-ms: ${PUBLIC_REQUEST_MAX_TIME_BUDGET_MS:600000}
+
+# Personal overrides stay in profile_meta; these retain the existing effective defaults.
+chat:
+  run:
+    # Compatibility key: deprecated for accepted execution; ordinary legacy callers retain it.
+    max-duration-seconds: ${CHAT_RUN_MAX_DURATION_SECONDS:600}
+  defaults:
+    model: ${openai.api.model.default:${llm.chat-model:gemma4:26b}}
+    model-selection-mode: preferred
+    temperature: ${openai.api.temperature.default:${llm.chat.temperature:0.3}}
+    top-p: ${openai.api.top-p.default:1.0}
+    frequency-penalty: ${openai.api.frequency-penalty.default:0.0}
+    presence-penalty: ${openai.api.presence-penalty.default:0.0}
+    max-tokens: 2048
+    use-rag: true
+    use-web-search: true
+    google-search-rescue-enabled: ${CHAT_GOOGLE_SEARCH_RESCUE_ENABLED:true}
+    always-search-naver-brave: ${CHAT_ALWAYS_SEARCH_NAVER_BRAVE:true}
+    search-mode: 'AUTO'
+    rag-answer-policy: ${chat.ragAnswerPolicy:adaptive}
+    defaults-version: '2'

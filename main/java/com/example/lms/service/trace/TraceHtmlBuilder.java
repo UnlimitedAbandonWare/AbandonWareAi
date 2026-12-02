@@ -51,23 +51,59 @@ public class TraceHtmlBuilder {
             List<Content> webTopK,
             List<Content> vectorTopK,
             Map<String, Object> extraMeta) {
-        if (rawTrace == null) {
-            return "";
+        return buildSplitPanel(rawTrace, rawSnippets, webTopK, vectorTopK, extraMeta, null);
+    }
+
+    public String buildSplitPanel(
+            NaverSearchService.SearchTrace rawTrace,
+            List<String> rawSnippets,
+            List<Content> webTopK,
+            List<Content> vectorTopK,
+            Map<String, Object> extraMeta,
+            Boolean webSearchAttempted) {
+        return buildSplitPanelWithMetadata(rawTrace, rawSnippets, webTopK, vectorTopK,
+                extraMeta, webSearchAttempted).html();
+    }
+
+    /** HTML and the captured request metadata, including only this render's typed TAA summary. */
+    public record RenderedPanel(String html, Map<String, Object> metadata) {
+        public RenderedPanel {
+            metadata = Collections.unmodifiableMap(new java.util.LinkedHashMap<>(metadata));
+        }
+    }
+
+    public RenderedPanel buildSplitPanelWithMetadata(
+            NaverSearchService.SearchTrace rawTrace, List<String> rawSnippets,
+            List<Content> webTopK, List<Content> vectorTopK,
+            Map<String, Object> extraMeta, Boolean webSearchAttempted) {
+        Map<String, Object> snapshotMeta = new java.util.LinkedHashMap<>(extraMeta == null ? Map.of() : extraMeta);
+        Map<String, Object> attributionMeta = new java.util.LinkedHashMap<>();
+        if (rawTrace == null && (rawSnippets == null || rawSnippets.isEmpty())
+                && webTopK == null && vectorTopK == null
+                && (extraMeta == null || extraMeta.isEmpty())) {
+            return new RenderedPanel("", snapshotMeta);
         }
 
         int rawCount = (rawSnippets == null) ? 0 : rawSnippets.size();
         boolean webEnabled = webTopK != null;
         boolean vectorEnabled = vectorTopK != null;
+        boolean webTraceUnavailable = Boolean.TRUE.equals(webSearchAttempted) || rawCount > 0
+                || (webTopK != null && !webTopK.isEmpty());
         Map<String, Object> safeExtraMeta = sanitizeMeta(extraMeta);
 
         RiskLevel risk = evaluateRisk(safeExtraMeta);
         String riskClass = cssRiskClass(risk);
         boolean autoOpen = risk != RiskLevel.OK;
 
-        String summaryLine = buildSummaryLine(rawTrace, rawCount, webTopK, vectorTopK, safeExtraMeta, risk);
+        String summaryLine = buildSummaryLine(rawTrace, rawCount, webTopK, vectorTopK,
+                safeExtraMeta, risk, webTraceUnavailable);
 
         StringBuilder sb = new StringBuilder();
-        sb.append("<details data-trace-redacted=\"1\" class=\"search-trace ").append(riskClass).append("\"");
+        sb.append("<details data-trace-redacted=\"1\" class=\"search-trace ").append(riskClass);
+        if (autoOpen) {
+            sb.append(" trace-open-suggested");
+        }
+        sb.append("\"");
         if (autoOpen) {
             sb.append(" open");
         }
@@ -77,16 +113,17 @@ public class TraceHtmlBuilder {
         sb.append("</summary>");
         sb.append("<div class='trace-body'>");
 
-        sb.append(renderRawSearchPanel(rawTrace, rawSnippets, safeExtraMeta));
+        sb.append(renderRawSearchPanel(rawTrace, rawSnippets, safeExtraMeta, webTraceUnavailable));
         sb.append(renderTopKPanel("B) Final Context (LLM Input)",
                 webEnabled ? webTopK : null,
                 vectorEnabled ? vectorTopK : null));
         sb.append(TraceHtmlCitableEvidenceRenderer.render(safeExtraMeta));
-        sb.append(renderOrchestrationPanel(safeExtraMeta, webTopK, vectorTopK, risk));
+        sb.append(renderOrchestrationPanel(safeExtraMeta, webTopK, vectorTopK, risk, true, attributionMeta));
 
         sb.append("</div>");
         sb.append("</details>");
-        return sb.toString();
+        snapshotMeta.putAll(attributionMeta);
+        return new RenderedPanel(sb.toString(), snapshotMeta);
     }
 
     /**
@@ -168,7 +205,8 @@ public class TraceHtmlBuilder {
         sb.append("</div>");
 
         // Reuse the existing orchestration panel to show grouped breadcrumbs.
-        sb.append(renderOrchestrationPanel(extraMeta, null, null, risk));
+        // Snapshots preserve diagnostics, not the live context-list OFF signal.
+        sb.append(renderOrchestrationPanel(extraMeta, null, null, risk, false, null));
 
         // Raw dump for completeness.
         sb.append("<details class='trace-fold'>");
@@ -194,11 +232,17 @@ public class TraceHtmlBuilder {
     }
 
     private String renderRawSearchPanel(NaverSearchService.SearchTrace rawTrace, List<String> rawSnippets,
-            Map<String, Object> extraMeta) {
+            Map<String, Object> extraMeta, boolean webTraceUnavailable) {
         StringBuilder sb = new StringBuilder();
+        String missingWebTrace = webTraceUnavailable ? "Web trace_unavailable" : "Web not_requested";
         sb.append("<div class='trace-section'>");
         sb.append(TraceHtmlLayout.renderPanelHeader("A) Raw Snippets",
-                "Search engine raw results (" + (rawSnippets == null ? 0 : rawSnippets.size()) + " items)"));
+                rawTrace == null ? missingWebTrace
+                        : "Search engine raw results (" + (rawSnippets == null ? 0 : rawSnippets.size()) + " items)"));
+        if (rawTrace == null) {
+            sb.append("<div class='trace-kv'><code>web</code>: ")
+                    .append(escape(missingWebTrace)).append("</div>");
+        }
 
         // Web trace detail/steps are shown only when dbgSearch is enabled (request flag
         // or boost).
@@ -627,11 +671,19 @@ public class TraceHtmlBuilder {
     }
 
     private String buildSummaryLine(NaverSearchService.SearchTrace rawTrace, int rawCount, List<Content> webTopK,
-            List<Content> vectorTopK, Map<String, Object> extraMeta, RiskLevel risk) {
+            List<Content> vectorTopK, Map<String, Object> extraMeta, RiskLevel risk,
+            boolean webTraceUnavailable) {
         boolean webEnabled = webTopK != null;
         boolean vecEnabled = vectorTopK != null;
         int webSz = webEnabled ? webTopK.size() : 0;
         int vecSz = vecEnabled ? vectorTopK.size() : 0;
+        if (rawTrace == null) {
+            String missingWebTrace = webTraceUnavailable ? "Web trace_unavailable" : "Web not_requested";
+            return "Execution Trace - " + missingWebTrace + " - final context (web "
+                    + (webEnabled ? webSz : "disabled") + ", vector "
+                    + (vecEnabled ? vecSz : "disabled") + ") - "
+                    + riskBadgeHtml(risk) + renderPills(extraMeta);
+        }
         String query = (rawTrace.query() == null) ? "" : rawTrace.query().replace("\n", " ").trim();
         if (query.isBlank()) {
             // Fallback: some pipelines store "effective query" in extraMeta
@@ -656,10 +708,11 @@ public class TraceHtmlBuilder {
     }
 
     private String renderOrchestrationPanel(Map<String, Object> extraMeta, List<Content> webTopK,
-            List<Content> vectorTopK, RiskLevel risk) {
+            List<Content> vectorTopK, RiskLevel risk, boolean finalContextObserved,
+            Map<String, Object> attributionMeta) {
         if (extraMeta == null || extraMeta.isEmpty())
             return "";
-        String summary = buildOrchestrationSummary(extraMeta, webTopK, vectorTopK);
+        String summary = buildOrchestrationSummary(extraMeta, webTopK, vectorTopK, finalContextObserved);
         StringBuilder sb = new StringBuilder();
         sb.append("<div class='trace-section'>");
         sb.append(TraceHtmlLayout.renderPanelHeader("C) Orchestration State (aux / guard)", "Problem tracking and diagnostics"));
@@ -669,13 +722,14 @@ public class TraceHtmlBuilder {
                 || truthy(extraMeta.get("orch.compression"))
                 || truthy(extraMeta.get("orch.webRateLimited"))
                 || truthy(extraMeta.get("orch.auxLlmDown"));
-        sb.append("<details class='trace-orch'").append(forceOpen ? " open" : "")
-                .append(">");
+        sb.append(forceOpen ? "<details class='trace-orch trace-open-suggested' open>"
+                : "<details class='trace-orch'>");
         sb.append("<summary>").append(escape(summary)).append("</summary>");
         sb.append(TraceHtmlOrchestrationModeCalloutRenderer.render(extraMeta));
         sb.append(TraceHtmlWebFailSoftRiskCalloutRenderer.render(extraMeta));
         sb.append(TraceHtmlSoakWebKpiCopyCalloutRenderer.render(extraMeta));
-        sb.append(renderTraceAblationAttributionCallout(extraMeta, webTopK, vectorTopK));
+        sb.append(renderTraceAblationAttributionCallout(extraMeta, webTopK, vectorTopK,
+                finalContextObserved, attributionMeta));
         sb.append(TraceHtmlRelationThumbnailCallouts.renderBudget(extraMeta));
         sb.append(TraceHtmlRelationThumbnailCallouts.renderContextLayers(extraMeta));
         sb.append(TraceHtmlRelationThumbnailCallouts.renderSliceMap(extraMeta));
@@ -686,6 +740,7 @@ public class TraceHtmlBuilder {
         appendKvGroup(sb, extraMeta, shown, "Mode",
                 java.util.List.of("orch.mode", "orch.strike", "orch.compression", "orch.bypass", "orch.reason",
                         "orch.webRateLimited", "orch.auxLlmDown", "orch.highRisk", "orch.irregularity",
+                        "orch.auxDegraded", "orch.auxHardDown", "orch.webHardDown.stageOff",
                         "orch.noiseEscape.bypassSilentFailure",
                         "orch.noiseEscape.bypassSilentFailure.escapeP",
                         "orch.noiseEscape.bypassSilentFailure.roll",
@@ -756,6 +811,22 @@ public class TraceHtmlBuilder {
                         "nightmare.breaker.openUntilMs",
                         "nightmare.breaker.openUntilMs.last",
                         "nightmare.mode"));
+        appendKvGroup(sb, extraMeta, shown, "Keyword Selection",
+                java.util.List.of("keywordSelection.mode", "keywordSelection.reason",
+                        "keywordSelection.maxMust", "keywordSelection.cacheSeeded",
+                        "keywordSelection.cacheSeeded.reason", "keywordSelection.noiseEscape",
+                        "keywordSelection.fallback.must.count", "keywordSelection.fallback.should.count",
+                        "keywordSelection.fallback.mustLimit", "keywordSelection.fallback.intent",
+                        "keywordSelection.qtxGate.softAllow.used",
+                        "keywordSelection.qtxGate.softAllow.oneShotAttempted"));
+        // Already-produced query diagnostics only; rendering never invokes transformation.
+        appendKvGroup(sb, extraMeta, shown, "Query Transformation",
+                java.util.List.of("qtx.stagePolicy.enabled", "qtx.stagePolicy.clamped",
+                        "qtx.suppressed.minLiveBudget", "qtx.minLiveBudgetMs",
+                        "qtx.timeoutMs.cappedByMinLiveBudget", "qtx.timeoutMs.before", "qtx.timeoutMs.after",
+                        "qtx.bypass.reason", "qtx.constraints.rejectedCount", "qtx.constraints.reason",
+                        "queryTransformer.bypassed", "queryTransformer.reason",
+                        "queryTransformer.bypassed.queryLength"));
         appendKvGroup(sb, extraMeta, shown, "Guard",
                 java.util.List.of("guard.final.action", "guard.final.coverageScore", "guard.inconsistentTemplate",
                         "guard.escalated",
@@ -784,7 +855,10 @@ public class TraceHtmlBuilder {
         }
         appendPromptEvents(sb, extraMeta, shown);
 
+        appendKvPrefixGroup(sb, extraMeta, shown, "Loadout", "prompt.loadout.", 16);
         appendKvPrefixGroup(sb, extraMeta, shown, "Prompt", "prompt.", 24);
+        appendKvGroup(sb, extraMeta, shown, "Memory",
+                java.util.List.of("memory.session.tokenEstimate"));
 
         // LLM endpoint/model routing + model-guard (OpenAI chat vs responses mismatch)
         // breadcrumbs
@@ -801,6 +875,10 @@ public class TraceHtmlBuilder {
         appendKvPrefixGroup(sb, extraMeta, shown, "MLA Breadcrumb Step", "mla.breadcrumb.step.", 24);
         appendKvPrefixGroup(sb, extraMeta, shown, "ML", "ml.", 24);
         appendKvPrefixGroup(sb, extraMeta, shown, "Embedding", "embed.", 24);
+        appendKvGroup(sb, extraMeta, shown, "Vector",
+                java.util.List.of("vector.fp.bypassed", "vector.fp.dropped", "vector.fp.blockedReason",
+                        "vector.fp.wantHash", "vector.fp.wantLength",
+                        "vector.federated.cancelMode", "vector.federated.timeout"));
 
         // Custom (human-friendly) debug UX for web.* fields
         TraceHtmlWebSelectedTermsRenderer.append(sb, extraMeta, shown);
@@ -808,14 +886,21 @@ public class TraceHtmlBuilder {
         TraceHtmlWebAwaitEventsRenderer.append(sb, extraMeta, shown);
         TraceHtmlWebFailSoftRunsRenderer.append(sb, extraMeta, shown);
 
+        appendKvGroup(sb, extraMeta, shown, "Agent Web Search",
+                java.util.List.of("agent.webSearch.prompt.status", "agent.webSearch.prompt.reasonCode",
+                        "agent.webSearch.prompt.returnedCount", "agent.acmeGateway.result.reason"));
+
         appendKvPrefixGroup(sb, extraMeta, shown, "Web", "web.", 40);
         sb.append("</table></details></div>");
         return sb.toString();
     }
 
     private static String buildOrchestrationSummary(Map<String, Object> extraMeta, List<Content> webTopK,
-            List<Content> vectorTopK) {
+            List<Content> vectorTopK, boolean finalContextObserved) {
         java.util.List<String> parts = new java.util.ArrayList<>();
+
+        String z = TraceHtmlOrchestrationModeCalloutRenderer.extremeZSummary(extraMeta);
+        if (!z.isEmpty()) parts.add(z);
 
         // Bubble up STRIKE/BYPASS/... to the collapsed summary so it's visible without
         // scrolling.
@@ -830,8 +915,9 @@ public class TraceHtmlBuilder {
                 getString(extraMeta, "plan.retrievalOrder"));
         if (isNonBlank(order))
             parts.add("order " + order);
-        parts.add("web " + (webTopK != null ? webTopK.size() : "disabled"));
-        parts.add("vector " + (vectorTopK != null ? vectorTopK.size() : "disabled"));
+        String absentContext = finalContextObserved ? "disabled" : "NOT_OBSERVED";
+        parts.add("web " + (webTopK != null ? webTopK.size() : absentContext));
+        parts.add("vector " + (vectorTopK != null ? vectorTopK.size() : absentContext));
         return parts.isEmpty() ? "diagnostics" : String.join(" / ", parts);
     }
 
@@ -845,10 +931,25 @@ public class TraceHtmlBuilder {
     private String renderTraceAblationAttributionCallout(
             Map<String, Object> extraMeta,
             List<Content> webTopK,
-            List<Content> vectorTopK) {
+            List<Content> vectorTopK, boolean finalContextObserved,
+            Map<String, Object> attributionMeta) {
         try {
+            if (!finalContextObserved) {
+                return TraceHtmlAblationAttributionCalloutRenderer.renderSummary(extraMeta);
+            }
             TraceAblationAttributionResult res = traceAblationAttributionService.analyze(extraMeta, webTopK,
                     vectorTopK);
+            if (attributionMeta != null && res != null && res.contributors() != null && !res.contributors().isEmpty()) {
+                attributionMeta.put("taa.version", res.version());
+                attributionMeta.put("taa.outcome", res.outcome());
+                attributionMeta.put("taa.outcome.risk", res.outcomeRisk());
+                attributionMeta.put("taa.topContributor.id", res.contributors().get(0).id());
+                attributionMeta.put("taa.topContributor.group", res.contributors().get(0).group());
+                if (res.debug() != null) {
+                    attributionMeta.put("taa.candidate.count", res.debug().get("candidateCount"));
+                    attributionMeta.put("taa.beam.count", res.debug().get("beamCount"));
+                }
+            }
             return TraceHtmlAblationAttributionCalloutRenderer.render(res);
         } catch (Exception e) {
             String errorType = errorType(e);
@@ -1073,7 +1174,7 @@ public class TraceHtmlBuilder {
         Object v = meta.get(key);
         if (v == null)
             return;
-        sb.append("<tr><th>").append(escape(key)).append("</th><td><code>").append(escape(safeValue(key.toLowerCase(java.util.Locale.ROOT).contains("reason") ? SafeRedactor.traceLabelOrFallback(v, "reason") : v)))
+        sb.append("<tr><th>").append(escape(key)).append("</th><td><code>").append(escape(safeValue(key.toLowerCase(java.util.Locale.ROOT).contains("reason") && !SafeRedactor.isLoadoutDiagnostic(key, v) ? SafeRedactor.traceLabelOrFallback(v, "reason") : v)))
                 .append("</code></td></tr>");
         shown.add(key);
     }
@@ -1090,6 +1191,12 @@ public class TraceHtmlBuilder {
         return safeValue(safe);
     }
 
+    private static final java.util.Set<String> AGENT_WEB_PROMPT_STATE_KEYS = java.util.Set.of(
+            "agent.webSearch.prompt.status",
+            "agent.webSearch.prompt.reasonCode",
+            "agent.webSearch.prompt.returnedCount",
+            "agent.acmeGateway.result.reason");
+
     private static Map<String, Object> sanitizeMeta(Map<String, Object> meta) {
         if (meta == null || meta.isEmpty()) {
             return java.util.Map.of();
@@ -1099,8 +1206,13 @@ public class TraceHtmlBuilder {
         for (Map.Entry<String, Object> e : meta.entrySet()) {
             if (e == null || e.getKey() == null) continue;
             String key = e.getKey();
-            String displayKey = safeMetaKey(key);
-            if ("rag.evidence.public".equals(key)) {
+            String displayKey = SafeRedactor.isTypedDiagnostic(key, e.getValue())
+                    ? key : safeMetaKey(key);
+            if (AGENT_WEB_PROMPT_STATE_KEYS.contains(key)) {
+                // Machine-generated status/reason/count scalars under the
+                // "prompt" namespace are labels, not user content.
+                out.put(displayKey, SafeRedactor.traceLabelOrFallback(e.getValue(), "unknown"));
+            } else if ("rag.evidence.public".equals(key)) {
                 out.put(displayKey, sanitizePublicEvidence(e.getValue()));
             } else {
                 out.put(displayKey, SafeRedactor.diagnosticValue(key.toLowerCase(java.util.Locale.ROOT).contains("soakkpijson") ? "query" : key, e.getValue(), 800));
@@ -1433,7 +1545,7 @@ public class TraceHtmlBuilder {
         }
         sb.append("</summary>");
 
-        sb.append("<table class='trace-table small'>");
+        sb.append("<table class='trace-table small trace-pipeline-events-table'>");
         sb.append("<thead><tr>")
                 .append("<th>#</th><th>phase</th><th>stage</th><th>step</th><th>status</th><th>counts</th><th>failure</th><th>control</th>")
                 .append("</tr></thead><tbody>");
@@ -1969,7 +2081,13 @@ public class TraceHtmlBuilder {
     }
 
     private String pill(String text, String kind) {
-        String cls = "trace-pill" + (kind == null || kind.isBlank() ? "" : (" " + kind));
+        String cls = "trace-pill" + switch (kind == null ? "" : kind) {
+            case "info" -> " info trace-pill-info";
+            case "ok" -> " ok trace-pill-ok";
+            case "warn" -> " warn trace-pill-warn";
+            case "bad" -> " bad trace-pill-bad";
+            default -> "";
+        };
         return "<span class='" + cls + "'>" + escape(text) + "</span>";
     }
 

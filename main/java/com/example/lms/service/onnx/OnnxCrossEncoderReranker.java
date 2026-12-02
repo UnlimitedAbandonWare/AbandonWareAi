@@ -60,6 +60,21 @@ public class OnnxCrossEncoderReranker implements CrossEncoderReranker {
         this.onnx = onnx;
     }
 
+    /**
+     * Readiness probe for routing layers (e.g. HybridRetriever backend
+     * selection). Mirrors the fail-soft guard inside {@link #rerank}: the
+     * bean can be registered while the runtime is disabled or stubbed, in
+     * which case callers should fall back to another reranker instead of
+     * routing through this no-op path.
+     */
+    public boolean isReady() {
+        try {
+            return enabled && onnx != null && onnx.available();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     @Override
     public List<Content> rerank(String query, List<Content> candidates, int topN) {
         if (candidates == null || candidates.isEmpty()) {

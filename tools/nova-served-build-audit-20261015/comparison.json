@@ -1,0 +1,1179 @@
+{
+  "schema": "demo1.display-r9.v1",
+  "checkedAtUtc": "2026-10-15T02:23:52.767893+00:00",
+  "receipt": {
+    "schema": "awx.runtime-source-receipt.v1",
+    "runId": "132adaa7-2dcf-4fbb-9944-04466fdf4015",
+    "generatedAtUtc": "2026-10-15T02:23:52.756891+00:00",
+    "root": "C:\\AbandonWare\\demo-1\\demo-1\\src",
+    "host": "127.0.0.1",
+    "port": 18180,
+    "listener": null,
+    "files": [
+      {
+        "source": "main/resources/static/assets/display/app.js",
+        "kind": "static",
+        "stages": {
+          "source": {
+            "status": "measured",
+            "sha256": "d342a8f1aa37d65b9e4e798f18562a969c160b340ba9cfad698f2d409ff8da70",
+            "sha12": "D342A8F1AA37",
+            "bytes": 48856,
+            "mtimeNs": 1791863329608176600,
+            "mtimeUtc": "2026-10-13T03:48:49.608177+00:00"
+          },
+          "built": {
+            "status": "measured",
+            "sha256": "d342a8f1aa37d65b9e4e798f18562a969c160b340ba9cfad698f2d409ff8da70",
+            "sha12": "D342A8F1AA37",
+            "bytes": 48856,
+            "mtimeNs": 1791937622757538900,
+            "mtimeUtc": "2026-10-14T00:27:02.757539+00:00",
+            "path": "build/resources/main/static/assets/display/app.js"
+          },
+          "running": {
+            "status": "unknown",
+            "reason": "listener_absent"
+          },
+          "served": {
+            "status": "measured",
+            "url": "http://127.0.0.1:18180/assets/display/app.js",
+            "httpStatus": 200,
+            "bytes": 48856,
+            "sha256": "d342a8f1aa37d65b9e4e798f18562a969c160b340ba9cfad698f2d409ff8da70",
+            "sha12": "D342A8F1AA37"
+          }
+        },
+        "verdict": "UNKNOWN"
+      },
+      {
+        "source": "main/resources/static/assets/display/meta/receiver.js",
+        "kind": "static",
+        "stages": {
+          "source": {
+            "status": "measured",
+            "sha256": "6998550410f3665df46a55a7d7b79d61ca5356589ede433a554e8f3f98b7df85",
+            "sha12": "6998550410F3",
+            "bytes": 44690,
+            "mtimeNs": 1791863354200924100,
+            "mtimeUtc": "2026-10-13T03:49:14.200924+00:00"
+          },
+          "built": {
+            "status": "measured",
+            "sha256": "6998550410f3665df46a55a7d7b79d61ca5356589ede433a554e8f3f98b7df85",
+            "sha12": "6998550410F3",
+            "bytes": 44690,
+            "mtimeNs": 1791937622787545700,
+            "mtimeUtc": "2026-10-14T00:27:02.787546+00:00",
+            "path": "build/resources/main/static/assets/display/meta/receiver.js"
+          },
+          "running": {
+            "status": "unknown",
+            "reason": "listener_absent"
+          },
+          "served": {
+            "status": "measured",
+            "url": "http://127.0.0.1:18180/assets/display/meta/receiver.js",
+            "httpStatus": 200,
+            "bytes": 44690,
+            "sha256": "6998550410f3665df46a55a7d7b79d61ca5356589ede433a554e8f3f98b7df85",
+            "sha12": "6998550410F3"
+          }
+        },
+        "verdict": "UNKNOWN"
+      },
+      {
+        "source": "main/resources/static/assets/display/display-focus-controls.js",
+        "kind": "static",
+        "stages": {
+          "source": {
+            "status": "measured",
+            "sha256": "6b6342857eb9a8303e1006f95b9c708844b21c81de040d4d58b81a4223db4337",
+            "sha12": "6B6342857EB9",
+            "bytes": 72650,
+            "mtimeNs": 1791865763994260700,
+            "mtimeUtc": "2026-10-13T04:29:23.994261+00:00"
+          },
+          "built": {
+            "status": "measured",
+            "sha256": "6b6342857eb9a8303e1006f95b9c708844b21c81de040d4d58b81a4223db4337",
+            "sha12": "6B6342857EB9",
+            "bytes": 72650,
+            "mtimeNs": 1791937622764541500,
+            "mtimeUtc": "2026-10-14T00:27:02.764541+00:00",
+            "path": "build/resources/main/static/assets/display/display-focus-controls.js"
+          },
+          "running": {
+            "status": "unknown",
+            "reason": "listener_absent"
+          },
+          "served": {
+            "status": "measured",
+            "url": "http://127.0.0.1:18180/assets/display/display-focus-controls.js",
+            "httpStatus": 200,
+            "bytes": 72650,
+            "sha256": "6b6342857eb9a8303e1006f95b9c708844b21c81de040d4d58b81a4223db4337",
+            "sha12": "6B6342857EB9"
+          }
+        },
+        "verdict": "UNKNOWN"
+      },
+      {
+        "source": "main/resources/static/assets/display/display-focus-flow.js",
+        "kind": "static",
+        "stages": {
+          "source": {
+            "status": "measured",
+            "sha256": "2f1225251d2fef5f4f5649eed93e4b045fd3433b3990c738598c786ca8ac7e1f",
+            "sha12": "2F1225251D2F",
+            "bytes": 12391,
+            "mtimeNs": 1791614683022460700,
+            "mtimeUtc": "2026-10-10T06:44:43.022461+00:00"
+          },
+          "built": {
+            "status": "measured",
+            "sha256": "2f1225251d2fef5f4f5649eed93e4b045fd3433b3990c738598c786ca8ac7e1f",
+            "sha12": "2F1225251D2F",
+            "bytes": 12391,
+            "mtimeNs": 1791937622767541200,
+            "mtimeUtc": "2026-10-14T00:27:02.767541+00:00",
+            "path": "build/resources/main/static/assets/display/display-focus-flow.js"
+          },
+          "running": {
+            "status": "unknown",
+            "reason": "listener_absent"
+          },
+          "served": {
+            "status": "measured",
+            "url": "http://127.0.0.1:18180/assets/display/display-focus-flow.js",
+            "httpStatus": 200,
+            "bytes": 12391,
+            "sha256": "2f1225251d2fef5f4f5649eed93e4b045fd3433b3990c738598c786ca8ac7e1f",
+            "sha12": "2F1225251D2F"
+          }
+        },
+        "verdict": "UNKNOWN"
+      },
+      {
+        "source": "main/resources/static/assets/display/display-input-arbiter.js",
+        "kind": "static",
+        "stages": {
+          "source": {
+            "status": "measured",
+            "sha256": "a4f3aee991d0c28176df6af64ae4f55cd5d0656ebd97b4d040a72a58bfd39710",
+            "sha12": "A4F3AEE991D0",
+            "bytes": 14926,
+            "mtimeNs": 1791863085830661600,
+            "mtimeUtc": "2026-10-13T03:44:45.830662+00:00"
+          },
+          "built": {
+            "status": "measured",
+            "sha256": "a4f3aee991d0c28176df6af64ae4f55cd5d0656ebd97b4d040a72a58bfd39710",
+            "sha12": "A4F3AEE991D0",
+            "bytes": 14926,
+            "mtimeNs": 1791937622769541800,
+            "mtimeUtc": "2026-10-14T00:27:02.769542+00:00",
+            "path": "build/resources/main/static/assets/display/display-input-arbiter.js"
+          },
+          "running": {
+            "status": "unknown",
+            "reason": "listener_absent"
+          },
+          "served": {
+            "status": "measured",
+            "url": "http://127.0.0.1:18180/assets/display/display-input-arbiter.js",
+            "httpStatus": 200,
+            "bytes": 14926,
+            "sha256": "a4f3aee991d0c28176df6af64ae4f55cd5d0656ebd97b4d040a72a58bfd39710",
+            "sha12": "A4F3AEE991D0"
+          }
+        },
+        "verdict": "UNKNOWN"
+      },
+      {
+        "source": "main/resources/static/assets/display/display-conversate.js",
+        "kind": "static",
+        "stages": {
+          "source": {
+            "status": "measured",
+            "sha256": "f6389a1553eda7957815be31dd1acdb48ce54f601c7bcaf7710671f5a855b9df",
+            "sha12": "F6389A1553ED",
+            "bytes": 31729,
+            "mtimeNs": 1791855324047669400,
+            "mtimeUtc": "2026-10-13T01:35:24.047669+00:00"
+          },
+          "built": {
+            "status": "measured",
+            "sha256": "f6389a1553eda7957815be31dd1acdb48ce54f601c7bcaf7710671f5a855b9df",
+            "sha12": "F6389A1553ED",
+            "bytes": 31729,
+            "mtimeNs": 1791937622762541000,
+            "mtimeUtc": "2026-10-14T00:27:02.762541+00:00",
+            "path": "build/resources/main/static/assets/display/display-conversate.js"
+          },
+          "running": {
+            "status": "unknown",
+            "reason": "listener_absent"
+          },
+          "served": {
+            "status": "measured",
+            "url": "http://127.0.0.1:18180/assets/display/display-conversate.js",
+            "httpStatus": 200,
+            "bytes": 31729,
+            "sha256": "f6389a1553eda7957815be31dd1acdb48ce54f601c7bcaf7710671f5a855b9df",
+            "sha12": "F6389A1553ED"
+          }
+        },
+        "verdict": "UNKNOWN"
+      },
+      {
+        "source": "main/resources/static/assets/display/display-snapshot.js",
+        "kind": "static",
+        "stages": {
+          "source": {
+            "status": "measured",
+            "sha256": "448f75914028044d959f1a3ae75299505a1453f7e8553f2c442b0750e9a7c0d4",
+            "sha12": "448F75914028",
+            "bytes": 15419,
+            "mtimeNs": 1791862653441888700,
+            "mtimeUtc": "2026-10-13T03:37:33.441889+00:00"
+          },
+          "built": {
+            "status": "measured",
+            "sha256": "448f75914028044d959f1a3ae75299505a1453f7e8553f2c442b0750e9a7c0d4",
+            "sha12": "448F75914028",
+            "bytes": 15419,
+            "mtimeNs": 1791937622773542400,
+            "mtimeUtc": "2026-10-14T00:27:02.773542+00:00",
+            "path": "build/resources/main/static/assets/display/display-snapshot.js"
+          },
+          "running": {
+            "status": "unknown",
+            "reason": "listener_absent"
+          },
+          "served": {
+            "status": "measured",
+            "url": "http://127.0.0.1:18180/assets/display/display-snapshot.js",
+            "httpStatus": 200,
+            "bytes": 15419,
+            "sha256": "448f75914028044d959f1a3ae75299505a1453f7e8553f2c442b0750e9a7c0d4",
+            "sha12": "448F75914028"
+          }
+        },
+        "verdict": "UNKNOWN"
+      },
+      {
+        "source": "main/resources/static/assets/display/display-lens.js",
+        "kind": "static",
+        "stages": {
+          "source": {
+            "status": "measured",
+            "sha256": "4d09d25dcef975374fa271391a20f2ad25f2ef38c76b07d55411893e6a007bb2",
+            "sha12": "4D09D25DCEF9",
+            "bytes": 2827,
+            "mtimeNs": 1791815139153734300,
+            "mtimeUtc": "2026-10-12T14:25:39.153734+00:00"
+          },
+          "built": {
+            "status": "measured",
+            "sha256": "4d09d25dcef975374fa271391a20f2ad25f2ef38c76b07d55411893e6a007bb2",
+            "sha12": "4D09D25DCEF9",
+            "bytes": 2827,
+            "mtimeNs": 1791937622770542200,
+            "mtimeUtc": "2026-10-14T00:27:02.770542+00:00",
+            "path": "build/resources/main/static/assets/display/display-lens.js"
+          },
+          "running": {
+            "status": "unknown",
+            "reason": "listener_absent"
+          },
+          "served": {
+            "status": "measured",
+            "url": "http://127.0.0.1:18180/assets/display/display-lens.js",
+            "httpStatus": 200,
+            "bytes": 2827,
+            "sha256": "4d09d25dcef975374fa271391a20f2ad25f2ef38c76b07d55411893e6a007bb2",
+            "sha12": "4D09D25DCEF9"
+          }
+        },
+        "verdict": "UNKNOWN"
+      },
+      {
+        "source": "main/resources/static/assets/display/index.html",
+        "kind": "static",
+        "stages": {
+          "source": {
+            "status": "measured",
+            "sha256": "7f5879d1088cb983aa70e3a29c3cf34bca5068bc265a4a32ec1217f76a5bcf4b",
+            "sha12": "7F5879D1088C",
+            "bytes": 36970,
+            "mtimeNs": 1791863381528536100,
+            "mtimeUtc": "2026-10-13T03:49:41.528536+00:00"
+          },
+          "built": {
+            "status": "measured",
+            "sha256": "7f5879d1088cb983aa70e3a29c3cf34bca5068bc265a4a32ec1217f76a5bcf4b",
+            "sha12": "7F5879D1088C",
+            "bytes": 36970,
+            "mtimeNs": 1791937622777543400,
+            "mtimeUtc": "2026-10-14T00:27:02.777543+00:00",
+            "path": "build/resources/main/static/assets/display/index.html"
+          },
+          "running": {
+            "status": "unknown",
+            "reason": "listener_absent"
+          },
+          "served": {
+            "status": "measured",
+            "url": "http://127.0.0.1:18180/assets/display/index.html",
+            "httpStatus": 200,
+            "bytes": 36970,
+            "sha256": "7f5879d1088cb983aa70e3a29c3cf34bca5068bc265a4a32ec1217f76a5bcf4b",
+            "sha12": "7F5879D1088C"
+          }
+        },
+        "verdict": "UNKNOWN"
+      },
+      {
+        "source": "main/resources/static/assets/display/receiver.html",
+        "kind": "static",
+        "stages": {
+          "source": {
+            "status": "measured",
+            "sha256": "64c64dc2868f0eb5929a366ac28c995f0965f1aa9fcab58f60169753ebe097c1",
+            "sha12": "64C64DC2868F",
+            "bytes": 1826,
+            "mtimeNs": 1791863384714785500,
+            "mtimeUtc": "2026-10-13T03:49:44.714786+00:00"
+          },
+          "built": {
+            "status": "measured",
+            "sha256": "64c64dc2868f0eb5929a366ac28c995f0965f1aa9fcab58f60169753ebe097c1",
+            "sha12": "64C64DC2868F",
+            "bytes": 1826,
+            "mtimeNs": 1791937622788546300,
+            "mtimeUtc": "2026-10-14T00:27:02.788546+00:00",
+            "path": "build/resources/main/static/assets/display/receiver.html"
+          },
+          "running": {
+            "status": "unknown",
+            "reason": "listener_absent"
+          },
+          "served": {
+            "status": "measured",
+            "url": "http://127.0.0.1:18180/assets/display/receiver.html",
+            "httpStatus": 200,
+            "bytes": 1826,
+            "sha256": "64c64dc2868f0eb5929a366ac28c995f0965f1aa9fcab58f60169753ebe097c1",
+            "sha12": "64C64DC2868F"
+          }
+        },
+        "verdict": "UNKNOWN"
+      }
+    ],
+    "summary": {
+      "UNKNOWN": 10
+    },
+    "calls": {
+      "httpGet": 10,
+      "processQuery": 1,
+      "model": 0,
+      "paidApi": 0
+    }
+  },
+  "http": [
+    {
+      "path": "/assets/display/app.js",
+      "atUtc": "2026-10-15T02:23:52.508354+00:00",
+      "httpStatus": 200,
+      "contentType": "text/javascript",
+      "sha256": "d342a8f1aa37d65b9e4e798f18562a969c160b340ba9cfad698f2d409ff8da70",
+      "bytes": 48856
+    },
+    {
+      "path": "/assets/display/meta/receiver.js",
+      "atUtc": "2026-10-15T02:23:52.537942+00:00",
+      "httpStatus": 200,
+      "contentType": "text/javascript",
+      "sha256": "6998550410f3665df46a55a7d7b79d61ca5356589ede433a554e8f3f98b7df85",
+      "bytes": 44690
+    },
+    {
+      "path": "/assets/display/display-focus-controls.js",
+      "atUtc": "2026-10-15T02:23:52.559557+00:00",
+      "httpStatus": 200,
+      "contentType": "text/javascript",
+      "sha256": "6b6342857eb9a8303e1006f95b9c708844b21c81de040d4d58b81a4223db4337",
+      "bytes": 72650
+    },
+    {
+      "path": "/assets/display/display-focus-flow.js",
+      "atUtc": "2026-10-15T02:23:52.603054+00:00",
+      "httpStatus": 200,
+      "contentType": "text/javascript",
+      "sha256": "2f1225251d2fef5f4f5649eed93e4b045fd3433b3990c738598c786ca8ac7e1f",
+      "bytes": 12391
+    },
+    {
+      "path": "/assets/display/display-input-arbiter.js",
+      "atUtc": "2026-10-15T02:23:52.633137+00:00",
+      "httpStatus": 200,
+      "contentType": "text/javascript",
+      "sha256": "a4f3aee991d0c28176df6af64ae4f55cd5d0656ebd97b4d040a72a58bfd39710",
+      "bytes": 14926
+    },
+    {
+      "path": "/assets/display/display-conversate.js",
+      "atUtc": "2026-10-15T02:23:52.663951+00:00",
+      "httpStatus": 200,
+      "contentType": "text/javascript",
+      "sha256": "f6389a1553eda7957815be31dd1acdb48ce54f601c7bcaf7710671f5a855b9df",
+      "bytes": 31729
+    },
+    {
+      "path": "/assets/display/display-snapshot.js",
+      "atUtc": "2026-10-15T02:23:52.710413+00:00",
+      "httpStatus": 200,
+      "contentType": "text/javascript",
+      "sha256": "448f75914028044d959f1a3ae75299505a1453f7e8553f2c442b0750e9a7c0d4",
+      "bytes": 15419
+    },
+    {
+      "path": "/assets/display/display-lens.js",
+      "atUtc": "2026-10-15T02:23:52.726549+00:00",
+      "httpStatus": 200,
+      "contentType": "text/javascript",
+      "sha256": "4d09d25dcef975374fa271391a20f2ad25f2ef38c76b07d55411893e6a007bb2",
+      "bytes": 2827
+    },
+    {
+      "path": "/assets/display/index.html",
+      "atUtc": "2026-10-15T02:23:52.741887+00:00",
+      "httpStatus": 200,
+      "contentType": "text/html",
+      "sha256": "7f5879d1088cb983aa70e3a29c3cf34bca5068bc265a4a32ec1217f76a5bcf4b",
+      "bytes": 36970
+    },
+    {
+      "path": "/assets/display/receiver.html",
+      "atUtc": "2026-10-15T02:23:52.748890+00:00",
+      "httpStatus": 200,
+      "contentType": "text/html",
+      "sha256": "64c64dc2868f0eb5929a366ac28c995f0965f1aa9fcab58f60169753ebe097c1",
+      "bytes": 1826
+    }
+  ],
+  "comparisons": [
+    {
+      "source": "main/resources/static/assets/display/app.js",
+      "verdict": "SERVED_SOURCE_MATCH",
+      "stable": true,
+      "sourceSha256": "d342a8f1aa37d65b9e4e798f18562a969c160b340ba9cfad698f2d409ff8da70",
+      "servedSha256": "d342a8f1aa37d65b9e4e798f18562a969c160b340ba9cfad698f2d409ff8da70",
+      "built": [
+        {
+          "path": "build/resources/main/static/assets/display/app.js",
+          "status": "measured",
+          "sha256": "d342a8f1aa37d65b9e4e798f18562a969c160b340ba9cfad698f2d409ff8da70",
+          "bytes": 48856,
+          "mtimeNs": 1791937622757538900,
+          "stableRead": true,
+          "matchesSource": true,
+          "matchesServed": true
+        },
+        {
+          "path": "build/desktop/resources/main/static/assets/display/app.js",
+          "status": "measured",
+          "sha256": "d00e71b99a727ba4c7878c818d945ab45c1e93f7601714fe0d82f4ed9739db7a",
+          "bytes": 35021,
+          "mtimeNs": 1791293753832487900,
+          "stableRead": true,
+          "matchesSource": false,
+          "matchesServed": false
+        }
+      ]
+    },
+    {
+      "source": "main/resources/static/assets/display/meta/receiver.js",
+      "verdict": "SERVED_SOURCE_MATCH",
+      "stable": true,
+      "sourceSha256": "6998550410f3665df46a55a7d7b79d61ca5356589ede433a554e8f3f98b7df85",
+      "servedSha256": "6998550410f3665df46a55a7d7b79d61ca5356589ede433a554e8f3f98b7df85",
+      "built": [
+        {
+          "path": "build/resources/main/static/assets/display/meta/receiver.js",
+          "status": "measured",
+          "sha256": "6998550410f3665df46a55a7d7b79d61ca5356589ede433a554e8f3f98b7df85",
+          "bytes": 44690,
+          "mtimeNs": 1791937622787545700,
+          "stableRead": true,
+          "matchesSource": true,
+          "matchesServed": true
+        },
+        {
+          "path": "build/desktop/resources/main/static/assets/display/meta/receiver.js",
+          "status": "measured",
+          "sha256": "2abe2275e9be7b0c888b1b88fd6aa6d8d3c5b4b235aa6669dcacd779fb94e6d3",
+          "bytes": 31212,
+          "mtimeNs": 1791293753853826700,
+          "stableRead": true,
+          "matchesSource": false,
+          "matchesServed": false
+        }
+      ]
+    },
+    {
+      "source": "main/resources/static/assets/display/display-focus-controls.js",
+      "verdict": "SERVED_SOURCE_MATCH",
+      "stable": true,
+      "sourceSha256": "6b6342857eb9a8303e1006f95b9c708844b21c81de040d4d58b81a4223db4337",
+      "servedSha256": "6b6342857eb9a8303e1006f95b9c708844b21c81de040d4d58b81a4223db4337",
+      "built": [
+        {
+          "path": "build/resources/main/static/assets/display/display-focus-controls.js",
+          "status": "measured",
+          "sha256": "6b6342857eb9a8303e1006f95b9c708844b21c81de040d4d58b81a4223db4337",
+          "bytes": 72650,
+          "mtimeNs": 1791937622764541500,
+          "stableRead": true,
+          "matchesSource": true,
+          "matchesServed": true
+        },
+        {
+          "path": "build/desktop/resources/main/static/assets/display/display-focus-controls.js",
+          "status": "measured",
+          "sha256": "6df8554b3eedfec7036a1f8f7389b73ab5be1221e36d83c612c7d75ce347a067",
+          "bytes": 42042,
+          "mtimeNs": 1791293753839489500,
+          "stableRead": true,
+          "matchesSource": false,
+          "matchesServed": false
+        }
+      ]
+    },
+    {
+      "source": "main/resources/static/assets/display/display-focus-flow.js",
+      "verdict": "SERVED_SOURCE_MATCH",
+      "stable": true,
+      "sourceSha256": "2f1225251d2fef5f4f5649eed93e4b045fd3433b3990c738598c786ca8ac7e1f",
+      "servedSha256": "2f1225251d2fef5f4f5649eed93e4b045fd3433b3990c738598c786ca8ac7e1f",
+      "built": [
+        {
+          "path": "build/resources/main/static/assets/display/display-focus-flow.js",
+          "status": "measured",
+          "sha256": "2f1225251d2fef5f4f5649eed93e4b045fd3433b3990c738598c786ca8ac7e1f",
+          "bytes": 12391,
+          "mtimeNs": 1791937622767541200,
+          "stableRead": true,
+          "matchesSource": true,
+          "matchesServed": true
+        },
+        {
+          "path": "build/desktop/resources/main/static/assets/display/display-focus-flow.js",
+          "status": "measured",
+          "sha256": "ab00477e45cebecd026d0937c666835880872f6cde991852ef4800b0b9c30224",
+          "bytes": 11457,
+          "mtimeNs": 1791293753840489700,
+          "stableRead": true,
+          "matchesSource": false,
+          "matchesServed": false
+        }
+      ]
+    },
+    {
+      "source": "main/resources/static/assets/display/display-input-arbiter.js",
+      "verdict": "SERVED_SOURCE_MATCH",
+      "stable": true,
+      "sourceSha256": "a4f3aee991d0c28176df6af64ae4f55cd5d0656ebd97b4d040a72a58bfd39710",
+      "servedSha256": "a4f3aee991d0c28176df6af64ae4f55cd5d0656ebd97b4d040a72a58bfd39710",
+      "built": [
+        {
+          "path": "build/resources/main/static/assets/display/display-input-arbiter.js",
+          "status": "measured",
+          "sha256": "a4f3aee991d0c28176df6af64ae4f55cd5d0656ebd97b4d040a72a58bfd39710",
+          "bytes": 14926,
+          "mtimeNs": 1791937622769541800,
+          "stableRead": true,
+          "matchesSource": true,
+          "matchesServed": true
+        },
+        {
+          "path": "build/desktop/resources/main/static/assets/display/display-input-arbiter.js",
+          "status": "absent",
+          "sha256": null,
+          "matchesSource": false,
+          "matchesServed": false
+        }
+      ]
+    },
+    {
+      "source": "main/resources/static/assets/display/display-conversate.js",
+      "verdict": "SERVED_SOURCE_MATCH",
+      "stable": true,
+      "sourceSha256": "f6389a1553eda7957815be31dd1acdb48ce54f601c7bcaf7710671f5a855b9df",
+      "servedSha256": "f6389a1553eda7957815be31dd1acdb48ce54f601c7bcaf7710671f5a855b9df",
+      "built": [
+        {
+          "path": "build/resources/main/static/assets/display/display-conversate.js",
+          "status": "measured",
+          "sha256": "f6389a1553eda7957815be31dd1acdb48ce54f601c7bcaf7710671f5a855b9df",
+          "bytes": 31729,
+          "mtimeNs": 1791937622762541000,
+          "stableRead": true,
+          "matchesSource": true,
+          "matchesServed": true
+        },
+        {
+          "path": "build/desktop/resources/main/static/assets/display/display-conversate.js",
+          "status": "measured",
+          "sha256": "ea6ebbca92d877111c0b9bb15159bfa4041ecabb37f5de5d82d207a3b1bb0aea",
+          "bytes": 25873,
+          "mtimeNs": 1791293753837489400,
+          "stableRead": true,
+          "matchesSource": false,
+          "matchesServed": false
+        }
+      ]
+    },
+    {
+      "source": "main/resources/static/assets/display/display-snapshot.js",
+      "verdict": "SERVED_SOURCE_MATCH",
+      "stable": true,
+      "sourceSha256": "448f75914028044d959f1a3ae75299505a1453f7e8553f2c442b0750e9a7c0d4",
+      "servedSha256": "448f75914028044d959f1a3ae75299505a1453f7e8553f2c442b0750e9a7c0d4",
+      "built": [
+        {
+          "path": "build/resources/main/static/assets/display/display-snapshot.js",
+          "status": "measured",
+          "sha256": "448f75914028044d959f1a3ae75299505a1453f7e8553f2c442b0750e9a7c0d4",
+          "bytes": 15419,
+          "mtimeNs": 1791937622773542400,
+          "stableRead": true,
+          "matchesSource": true,
+          "matchesServed": true
+        },
+        {
+          "path": "build/desktop/resources/main/static/assets/display/display-snapshot.js",
+          "status": "measured",
+          "sha256": "07bf32da25b8f06ca8c0e724ea1ab4615f4f24b86445c3e698a07110dfc6365d",
+          "bytes": 7208,
+          "mtimeNs": 1791293753842491100,
+          "stableRead": true,
+          "matchesSource": false,
+          "matchesServed": false
+        }
+      ]
+    },
+    {
+      "source": "main/resources/static/assets/display/display-lens.js",
+      "verdict": "SERVED_SOURCE_MATCH",
+      "stable": true,
+      "sourceSha256": "4d09d25dcef975374fa271391a20f2ad25f2ef38c76b07d55411893e6a007bb2",
+      "servedSha256": "4d09d25dcef975374fa271391a20f2ad25f2ef38c76b07d55411893e6a007bb2",
+      "built": [
+        {
+          "path": "build/resources/main/static/assets/display/display-lens.js",
+          "status": "measured",
+          "sha256": "4d09d25dcef975374fa271391a20f2ad25f2ef38c76b07d55411893e6a007bb2",
+          "bytes": 2827,
+          "mtimeNs": 1791937622770542200,
+          "stableRead": true,
+          "matchesSource": true,
+          "matchesServed": true
+        },
+        {
+          "path": "build/desktop/resources/main/static/assets/display/display-lens.js",
+          "status": "absent",
+          "sha256": null,
+          "matchesSource": false,
+          "matchesServed": false
+        }
+      ]
+    },
+    {
+      "source": "main/resources/static/assets/display/index.html",
+      "verdict": "SERVED_SOURCE_MATCH",
+      "stable": true,
+      "sourceSha256": "7f5879d1088cb983aa70e3a29c3cf34bca5068bc265a4a32ec1217f76a5bcf4b",
+      "servedSha256": "7f5879d1088cb983aa70e3a29c3cf34bca5068bc265a4a32ec1217f76a5bcf4b",
+      "built": [
+        {
+          "path": "build/resources/main/static/assets/display/index.html",
+          "status": "measured",
+          "sha256": "7f5879d1088cb983aa70e3a29c3cf34bca5068bc265a4a32ec1217f76a5bcf4b",
+          "bytes": 36970,
+          "mtimeNs": 1791937622777543400,
+          "stableRead": true,
+          "matchesSource": true,
+          "matchesServed": true
+        },
+        {
+          "path": "build/desktop/resources/main/static/assets/display/index.html",
+          "status": "measured",
+          "sha256": "147f800d77a131504a501ac90b8c78bf0e7a459c5f47d0160750d6ef43856e3a",
+          "bytes": 28196,
+          "mtimeNs": 1791293753846491100,
+          "stableRead": true,
+          "matchesSource": false,
+          "matchesServed": false
+        }
+      ]
+    },
+    {
+      "source": "main/resources/static/assets/display/receiver.html",
+      "verdict": "SERVED_SOURCE_MATCH",
+      "stable": true,
+      "sourceSha256": "64c64dc2868f0eb5929a366ac28c995f0965f1aa9fcab58f60169753ebe097c1",
+      "servedSha256": "64c64dc2868f0eb5929a366ac28c995f0965f1aa9fcab58f60169753ebe097c1",
+      "built": [
+        {
+          "path": "build/resources/main/static/assets/display/receiver.html",
+          "status": "measured",
+          "sha256": "64c64dc2868f0eb5929a366ac28c995f0965f1aa9fcab58f60169753ebe097c1",
+          "bytes": 1826,
+          "mtimeNs": 1791937622788546300,
+          "stableRead": true,
+          "matchesSource": true,
+          "matchesServed": true
+        },
+        {
+          "path": "build/desktop/resources/main/static/assets/display/receiver.html",
+          "status": "measured",
+          "sha256": "95f9be68288a920feb73a383cf19ee608fdd5c28f799925d91e21cc98ad488ba",
+          "bytes": 1621,
+          "mtimeNs": 1791293753854826100,
+          "stableRead": true,
+          "matchesSource": false,
+          "matchesServed": false
+        }
+      ]
+    }
+  ],
+  "before": {
+    "main/resources/static/assets/display/app.js": {
+      "status": "measured",
+      "sha256": "d342a8f1aa37d65b9e4e798f18562a969c160b340ba9cfad698f2d409ff8da70",
+      "bytes": 48856,
+      "mtimeNs": 1791863329608176600,
+      "stableRead": true
+    },
+    "main/resources/static/assets/display/meta/receiver.js": {
+      "status": "measured",
+      "sha256": "6998550410f3665df46a55a7d7b79d61ca5356589ede433a554e8f3f98b7df85",
+      "bytes": 44690,
+      "mtimeNs": 1791863354200924100,
+      "stableRead": true
+    },
+    "main/resources/static/assets/display/display-focus-controls.js": {
+      "status": "measured",
+      "sha256": "6b6342857eb9a8303e1006f95b9c708844b21c81de040d4d58b81a4223db4337",
+      "bytes": 72650,
+      "mtimeNs": 1791865763994260700,
+      "stableRead": true
+    },
+    "main/resources/static/assets/display/display-focus-flow.js": {
+      "status": "measured",
+      "sha256": "2f1225251d2fef5f4f5649eed93e4b045fd3433b3990c738598c786ca8ac7e1f",
+      "bytes": 12391,
+      "mtimeNs": 1791614683022460700,
+      "stableRead": true
+    },
+    "main/resources/static/assets/display/display-input-arbiter.js": {
+      "status": "measured",
+      "sha256": "a4f3aee991d0c28176df6af64ae4f55cd5d0656ebd97b4d040a72a58bfd39710",
+      "bytes": 14926,
+      "mtimeNs": 1791863085830661600,
+      "stableRead": true
+    },
+    "main/resources/static/assets/display/display-conversate.js": {
+      "status": "measured",
+      "sha256": "f6389a1553eda7957815be31dd1acdb48ce54f601c7bcaf7710671f5a855b9df",
+      "bytes": 31729,
+      "mtimeNs": 1791855324047669400,
+      "stableRead": true
+    },
+    "main/resources/static/assets/display/display-snapshot.js": {
+      "status": "measured",
+      "sha256": "448f75914028044d959f1a3ae75299505a1453f7e8553f2c442b0750e9a7c0d4",
+      "bytes": 15419,
+      "mtimeNs": 1791862653441888700,
+      "stableRead": true
+    },
+    "main/resources/static/assets/display/display-lens.js": {
+      "status": "measured",
+      "sha256": "4d09d25dcef975374fa271391a20f2ad25f2ef38c76b07d55411893e6a007bb2",
+      "bytes": 2827,
+      "mtimeNs": 1791815139153734300,
+      "stableRead": true
+    },
+    "main/resources/static/assets/display/index.html": {
+      "status": "measured",
+      "sha256": "7f5879d1088cb983aa70e3a29c3cf34bca5068bc265a4a32ec1217f76a5bcf4b",
+      "bytes": 36970,
+      "mtimeNs": 1791863381528536100,
+      "stableRead": true
+    },
+    "main/resources/static/assets/display/receiver.html": {
+      "status": "measured",
+      "sha256": "64c64dc2868f0eb5929a366ac28c995f0965f1aa9fcab58f60169753ebe097c1",
+      "bytes": 1826,
+      "mtimeNs": 1791863384714785500,
+      "stableRead": true
+    },
+    "build/resources/main/static/assets/display/app.js": {
+      "status": "measured",
+      "sha256": "d342a8f1aa37d65b9e4e798f18562a969c160b340ba9cfad698f2d409ff8da70",
+      "bytes": 48856,
+      "mtimeNs": 1791937622757538900,
+      "stableRead": true
+    },
+    "build/desktop/resources/main/static/assets/display/app.js": {
+      "status": "measured",
+      "sha256": "d00e71b99a727ba4c7878c818d945ab45c1e93f7601714fe0d82f4ed9739db7a",
+      "bytes": 35021,
+      "mtimeNs": 1791293753832487900,
+      "stableRead": true
+    },
+    "build/resources/main/static/assets/display/meta/receiver.js": {
+      "status": "measured",
+      "sha256": "6998550410f3665df46a55a7d7b79d61ca5356589ede433a554e8f3f98b7df85",
+      "bytes": 44690,
+      "mtimeNs": 1791937622787545700,
+      "stableRead": true
+    },
+    "build/desktop/resources/main/static/assets/display/meta/receiver.js": {
+      "status": "measured",
+      "sha256": "2abe2275e9be7b0c888b1b88fd6aa6d8d3c5b4b235aa6669dcacd779fb94e6d3",
+      "bytes": 31212,
+      "mtimeNs": 1791293753853826700,
+      "stableRead": true
+    },
+    "build/resources/main/static/assets/display/display-focus-controls.js": {
+      "status": "measured",
+      "sha256": "6b6342857eb9a8303e1006f95b9c708844b21c81de040d4d58b81a4223db4337",
+      "bytes": 72650,
+      "mtimeNs": 1791937622764541500,
+      "stableRead": true
+    },
+    "build/desktop/resources/main/static/assets/display/display-focus-controls.js": {
+      "status": "measured",
+      "sha256": "6df8554b3eedfec7036a1f8f7389b73ab5be1221e36d83c612c7d75ce347a067",
+      "bytes": 42042,
+      "mtimeNs": 1791293753839489500,
+      "stableRead": true
+    },
+    "build/resources/main/static/assets/display/display-focus-flow.js": {
+      "status": "measured",
+      "sha256": "2f1225251d2fef5f4f5649eed93e4b045fd3433b3990c738598c786ca8ac7e1f",
+      "bytes": 12391,
+      "mtimeNs": 1791937622767541200,
+      "stableRead": true
+    },
+    "build/desktop/resources/main/static/assets/display/display-focus-flow.js": {
+      "status": "measured",
+      "sha256": "ab00477e45cebecd026d0937c666835880872f6cde991852ef4800b0b9c30224",
+      "bytes": 11457,
+      "mtimeNs": 1791293753840489700,
+      "stableRead": true
+    },
+    "build/resources/main/static/assets/display/display-input-arbiter.js": {
+      "status": "measured",
+      "sha256": "a4f3aee991d0c28176df6af64ae4f55cd5d0656ebd97b4d040a72a58bfd39710",
+      "bytes": 14926,
+      "mtimeNs": 1791937622769541800,
+      "stableRead": true
+    },
+    "build/desktop/resources/main/static/assets/display/display-input-arbiter.js": {
+      "status": "absent",
+      "sha256": null
+    },
+    "build/resources/main/static/assets/display/display-conversate.js": {
+      "status": "measured",
+      "sha256": "f6389a1553eda7957815be31dd1acdb48ce54f601c7bcaf7710671f5a855b9df",
+      "bytes": 31729,
+      "mtimeNs": 1791937622762541000,
+      "stableRead": true
+    },
+    "build/desktop/resources/main/static/assets/display/display-conversate.js": {
+      "status": "measured",
+      "sha256": "ea6ebbca92d877111c0b9bb15159bfa4041ecabb37f5de5d82d207a3b1bb0aea",
+      "bytes": 25873,
+      "mtimeNs": 1791293753837489400,
+      "stableRead": true
+    },
+    "build/resources/main/static/assets/display/display-snapshot.js": {
+      "status": "measured",
+      "sha256": "448f75914028044d959f1a3ae75299505a1453f7e8553f2c442b0750e9a7c0d4",
+      "bytes": 15419,
+      "mtimeNs": 1791937622773542400,
+      "stableRead": true
+    },
+    "build/desktop/resources/main/static/assets/display/display-snapshot.js": {
+      "status": "measured",
+      "sha256": "07bf32da25b8f06ca8c0e724ea1ab4615f4f24b86445c3e698a07110dfc6365d",
+      "bytes": 7208,
+      "mtimeNs": 1791293753842491100,
+      "stableRead": true
+    },
+    "build/resources/main/static/assets/display/display-lens.js": {
+      "status": "measured",
+      "sha256": "4d09d25dcef975374fa271391a20f2ad25f2ef38c76b07d55411893e6a007bb2",
+      "bytes": 2827,
+      "mtimeNs": 1791937622770542200,
+      "stableRead": true
+    },
+    "build/desktop/resources/main/static/assets/display/display-lens.js": {
+      "status": "absent",
+      "sha256": null
+    },
+    "build/resources/main/static/assets/display/index.html": {
+      "status": "measured",
+      "sha256": "7f5879d1088cb983aa70e3a29c3cf34bca5068bc265a4a32ec1217f76a5bcf4b",
+      "bytes": 36970,
+      "mtimeNs": 1791937622777543400,
+      "stableRead": true
+    },
+    "build/desktop/resources/main/static/assets/display/index.html": {
+      "status": "measured",
+      "sha256": "147f800d77a131504a501ac90b8c78bf0e7a459c5f47d0160750d6ef43856e3a",
+      "bytes": 28196,
+      "mtimeNs": 1791293753846491100,
+      "stableRead": true
+    },
+    "build/resources/main/static/assets/display/receiver.html": {
+      "status": "measured",
+      "sha256": "64c64dc2868f0eb5929a366ac28c995f0965f1aa9fcab58f60169753ebe097c1",
+      "bytes": 1826,
+      "mtimeNs": 1791937622788546300,
+      "stableRead": true
+    },
+    "build/desktop/resources/main/static/assets/display/receiver.html": {
+      "status": "measured",
+      "sha256": "95f9be68288a920feb73a383cf19ee608fdd5c28f799925d91e21cc98ad488ba",
+      "bytes": 1621,
+      "mtimeNs": 1791293753854826100,
+      "stableRead": true
+    }
+  },
+  "after": {
+    "main/resources/static/assets/display/app.js": {
+      "status": "measured",
+      "sha256": "d342a8f1aa37d65b9e4e798f18562a969c160b340ba9cfad698f2d409ff8da70",
+      "bytes": 48856,
+      "mtimeNs": 1791863329608176600,
+      "stableRead": true
+    },
+    "main/resources/static/assets/display/meta/receiver.js": {
+      "status": "measured",
+      "sha256": "6998550410f3665df46a55a7d7b79d61ca5356589ede433a554e8f3f98b7df85",
+      "bytes": 44690,
+      "mtimeNs": 1791863354200924100,
+      "stableRead": true
+    },
+    "main/resources/static/assets/display/display-focus-controls.js": {
+      "status": "measured",
+      "sha256": "6b6342857eb9a8303e1006f95b9c708844b21c81de040d4d58b81a4223db4337",
+      "bytes": 72650,
+      "mtimeNs": 1791865763994260700,
+      "stableRead": true
+    },
+    "main/resources/static/assets/display/display-focus-flow.js": {
+      "status": "measured",
+      "sha256": "2f1225251d2fef5f4f5649eed93e4b045fd3433b3990c738598c786ca8ac7e1f",
+      "bytes": 12391,
+      "mtimeNs": 1791614683022460700,
+      "stableRead": true
+    },
+    "main/resources/static/assets/display/display-input-arbiter.js": {
+      "status": "measured",
+      "sha256": "a4f3aee991d0c28176df6af64ae4f55cd5d0656ebd97b4d040a72a58bfd39710",
+      "bytes": 14926,
+      "mtimeNs": 1791863085830661600,
+      "stableRead": true
+    },
+    "main/resources/static/assets/display/display-conversate.js": {
+      "status": "measured",
+      "sha256": "f6389a1553eda7957815be31dd1acdb48ce54f601c7bcaf7710671f5a855b9df",
+      "bytes": 31729,
+      "mtimeNs": 1791855324047669400,
+      "stableRead": true
+    },
+    "main/resources/static/assets/display/display-snapshot.js": {
+      "status": "measured",
+      "sha256": "448f75914028044d959f1a3ae75299505a1453f7e8553f2c442b0750e9a7c0d4",
+      "bytes": 15419,
+      "mtimeNs": 1791862653441888700,
+      "stableRead": true
+    },
+    "main/resources/static/assets/display/display-lens.js": {
+      "status": "measured",
+      "sha256": "4d09d25dcef975374fa271391a20f2ad25f2ef38c76b07d55411893e6a007bb2",
+      "bytes": 2827,
+      "mtimeNs": 1791815139153734300,
+      "stableRead": true
+    },
+    "main/resources/static/assets/display/index.html": {
+      "status": "measured",
+      "sha256": "7f5879d1088cb983aa70e3a29c3cf34bca5068bc265a4a32ec1217f76a5bcf4b",
+      "bytes": 36970,
+      "mtimeNs": 1791863381528536100,
+      "stableRead": true
+    },
+    "main/resources/static/assets/display/receiver.html": {
+      "status": "measured",
+      "sha256": "64c64dc2868f0eb5929a366ac28c995f0965f1aa9fcab58f60169753ebe097c1",
+      "bytes": 1826,
+      "mtimeNs": 1791863384714785500,
+      "stableRead": true
+    },
+    "build/resources/main/static/assets/display/app.js": {
+      "status": "measured",
+      "sha256": "d342a8f1aa37d65b9e4e798f18562a969c160b340ba9cfad698f2d409ff8da70",
+      "bytes": 48856,
+      "mtimeNs": 1791937622757538900,
+      "stableRead": true
+    },
+    "build/desktop/resources/main/static/assets/display/app.js": {
+      "status": "measured",
+      "sha256": "d00e71b99a727ba4c7878c818d945ab45c1e93f7601714fe0d82f4ed9739db7a",
+      "bytes": 35021,
+      "mtimeNs": 1791293753832487900,
+      "stableRead": true
+    },
+    "build/resources/main/static/assets/display/meta/receiver.js": {
+      "status": "measured",
+      "sha256": "6998550410f3665df46a55a7d7b79d61ca5356589ede433a554e8f3f98b7df85",
+      "bytes": 44690,
+      "mtimeNs": 1791937622787545700,
+      "stableRead": true
+    },
+    "build/desktop/resources/main/static/assets/display/meta/receiver.js": {
+      "status": "measured",
+      "sha256": "2abe2275e9be7b0c888b1b88fd6aa6d8d3c5b4b235aa6669dcacd779fb94e6d3",
+      "bytes": 31212,
+      "mtimeNs": 1791293753853826700,
+      "stableRead": true
+    },
+    "build/resources/main/static/assets/display/display-focus-controls.js": {
+      "status": "measured",
+      "sha256": "6b6342857eb9a8303e1006f95b9c708844b21c81de040d4d58b81a4223db4337",
+      "bytes": 72650,
+      "mtimeNs": 1791937622764541500,
+      "stableRead": true
+    },
+    "build/desktop/resources/main/static/assets/display/display-focus-controls.js": {
+      "status": "measured",
+      "sha256": "6df8554b3eedfec7036a1f8f7389b73ab5be1221e36d83c612c7d75ce347a067",
+      "bytes": 42042,
+      "mtimeNs": 1791293753839489500,
+      "stableRead": true
+    },
+    "build/resources/main/static/assets/display/display-focus-flow.js": {
+      "status": "measured",
+      "sha256": "2f1225251d2fef5f4f5649eed93e4b045fd3433b3990c738598c786ca8ac7e1f",
+      "bytes": 12391,
+      "mtimeNs": 1791937622767541200,
+      "stableRead": true
+    },
+    "build/desktop/resources/main/static/assets/display/display-focus-flow.js": {
+      "status": "measured",
+      "sha256": "ab00477e45cebecd026d0937c666835880872f6cde991852ef4800b0b9c30224",
+      "bytes": 11457,
+      "mtimeNs": 1791293753840489700,
+      "stableRead": true
+    },
+    "build/resources/main/static/assets/display/display-input-arbiter.js": {
+      "status": "measured",
+      "sha256": "a4f3aee991d0c28176df6af64ae4f55cd5d0656ebd97b4d040a72a58bfd39710",
+      "bytes": 14926,
+      "mtimeNs": 1791937622769541800,
+      "stableRead": true
+    },
+    "build/desktop/resources/main/static/assets/display/display-input-arbiter.js": {
+      "status": "absent",
+      "sha256": null
+    },
+    "build/resources/main/static/assets/display/display-conversate.js": {
+      "status": "measured",
+      "sha256": "f6389a1553eda7957815be31dd1acdb48ce54f601c7bcaf7710671f5a855b9df",
+      "bytes": 31729,
+      "mtimeNs": 1791937622762541000,
+      "stableRead": true
+    },
+    "build/desktop/resources/main/static/assets/display/display-conversate.js": {
+      "status": "measured",
+      "sha256": "ea6ebbca92d877111c0b9bb15159bfa4041ecabb37f5de5d82d207a3b1bb0aea",
+      "bytes": 25873,
+      "mtimeNs": 1791293753837489400,
+      "stableRead": true
+    },
+    "build/resources/main/static/assets/display/display-snapshot.js": {
+      "status": "measured",
+      "sha256": "448f75914028044d959f1a3ae75299505a1453f7e8553f2c442b0750e9a7c0d4",
+      "bytes": 15419,
+      "mtimeNs": 1791937622773542400,
+      "stableRead": true
+    },
+    "build/desktop/resources/main/static/assets/display/display-snapshot.js": {
+      "status": "measured",
+      "sha256": "07bf32da25b8f06ca8c0e724ea1ab4615f4f24b86445c3e698a07110dfc6365d",
+      "bytes": 7208,
+      "mtimeNs": 1791293753842491100,
+      "stableRead": true
+    },
+    "build/resources/main/static/assets/display/display-lens.js": {
+      "status": "measured",
+      "sha256": "4d09d25dcef975374fa271391a20f2ad25f2ef38c76b07d55411893e6a007bb2",
+      "bytes": 2827,
+      "mtimeNs": 1791937622770542200,
+      "stableRead": true
+    },
+    "build/desktop/resources/main/static/assets/display/display-lens.js": {
+      "status": "absent",
+      "sha256": null
+    },
+    "build/resources/main/static/assets/display/index.html": {
+      "status": "measured",
+      "sha256": "7f5879d1088cb983aa70e3a29c3cf34bca5068bc265a4a32ec1217f76a5bcf4b",
+      "bytes": 36970,
+      "mtimeNs": 1791937622777543400,
+      "stableRead": true
+    },
+    "build/desktop/resources/main/static/assets/display/index.html": {
+      "status": "measured",
+      "sha256": "147f800d77a131504a501ac90b8c78bf0e7a459c5f47d0160750d6ef43856e3a",
+      "bytes": 28196,
+      "mtimeNs": 1791293753846491100,
+      "stableRead": true
+    },
+    "build/resources/main/static/assets/display/receiver.html": {
+      "status": "measured",
+      "sha256": "64c64dc2868f0eb5929a366ac28c995f0965f1aa9fcab58f60169753ebe097c1",
+      "bytes": 1826,
+      "mtimeNs": 1791937622788546300,
+      "stableRead": true
+    },
+    "build/desktop/resources/main/static/assets/display/receiver.html": {
+      "status": "measured",
+      "sha256": "95f9be68288a920feb73a383cf19ee608fdd5c28f799925d91e21cc98ad488ba",
+      "bytes": 1621,
+      "mtimeNs": 1791293753854826100,
+      "stableRead": true
+    }
+  },
+  "limits": {
+    "realDevice": "NOT_RUN",
+    "performanceMs": null,
+    "runtimeStart": 0,
+    "runtimeRestart": 0,
+    "paidApi": 0,
+    "modelApi": 0,
+    "generation": 0,
+    "guestEnabled": false
+  },
+  "notes": [
+    "Exact static bytes only; no primary chat or physical-device verdict.",
+    "Canonical receipt verdict and split-build observations are separate.",
+    "No redirects, proxies, credential files, response bodies or cookies persisted."
+  ]
+}

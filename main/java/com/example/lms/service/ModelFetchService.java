@@ -89,6 +89,11 @@ public class ModelFetchService {
         base = base.replaceAll("/+$", "");
         String modelsUrl = base.endsWith("/models") ? base : (base + "/models");
 
+        if (com.example.lms.llm.OpenAiCompatBaseUrl.isRetiredGroq(null, null, modelsUrl)) {
+            com.example.lms.search.TraceStore.put("model.fetch.disabledReason", "provider_retired");
+            return;
+        }
+
         boolean isLocal = isLocalHost(modelsUrl);
 
         String normalizedApiKey = ConfigValueGuards.isMissing(openaiApiKey) ? null : openaiApiKey.trim();

@@ -1,5 +1,6 @@
 """Client-owned pipe contracts; synchronization uses handler-entered events."""
 import json
+import os
 import queue
 import subprocess
 import sys
@@ -10,6 +11,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+# [WHY 2026-10-25] `python -m unittest <path>` loads this file as a
+# [WHY 2026-10-25] namespace-package member, so neither the checkout root nor
+# [WHY 2026-10-25] scripts/ lands on sys.path; insert both so `scripts.*` and
+# [WHY 2026-10-25] sibling imports resolve under every documented invocation.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import awx_mcp_stdio_server as server
 
 
@@ -374,6 +381,163 @@ raise SystemExit(server.StdioSession(worker_command=[sys.executable, __file__, "
                 ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
                 ctypes.windll.kernel32.CloseHandle(handle)
                 self.assertNotEqual(259, code.value)
+
+
+class WarmReuseTest(unittest.TestCase):
+    """Resident warm tool reuse: CREATE_NO_WINDOW, warm cache, single-flight, traces."""
+
+    def setUp(self):
+        self.trace_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.trace_dir.cleanup)
+        env = patch.dict(os.environ, {"AWX_MCP_TRACE_DIR": self.trace_dir.name})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("AWX_WARM_REUSE", None)
+        for store in (server._RESULT_CACHE, server._INFLIGHT, server._WARM_HANDLERS):
+            store.clear()
+        for key in server._REUSE_STATS:
+            server._REUSE_STATS[key] = 0
+
+    def trace_lines(self):
+        path = Path(self.trace_dir.name) / "calls.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def warm_request(self, request_id=1, meta=True, arguments=None, name="boot_verify"):
+        params = {"name": name, "arguments": arguments or {"nodeRole": "desktop"}}
+        if meta:
+            params["_meta"] = {"awx/warmReuse": True}
+        return dict(jsonrpc="2.0", id=request_id, method="tools/call", params=params)
+
+    def warm_state(self, request, timeout=5.0):
+        return {"request": request, "cancel": threading.Event(), "workerStarted": False,
+                "workerExited": False, "timeout": timeout, "reused": "none",
+                "exitCode": -1, "errorMessage": "", "warmPath": False}
+
+    def test_every_subprocess_spawn_carries_no_window_flag(self):
+        expected = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        self.assertEqual(expected, server._SUBPROCESS_CREATIONFLAGS)
+        with patch.object(server.subprocess, "Popen") as popen:
+            popen.return_value._handle = 0
+            popen.return_value.poll.return_value = 0
+            try:
+                server.OwnedWorker([sys.executable, "-c", "pass"])
+            except Exception:
+                pass  # Fake handle cannot join a job; the spawn flags were already recorded.
+        popen.assert_called_once()
+        self.assertEqual(expected, popen.call_args.kwargs.get("creationflags"))
+
+    def test_warm_call_requires_opt_in_and_read_only_tool(self):
+        self.assertIsNone(server._warm_eligible(self.warm_request(meta=False)["params"]))
+        self.assertIsNone(server._warm_eligible({}))
+        eligible = server._warm_eligible(self.warm_request()["params"])
+        self.assertEqual("boot_verify", eligible[0])
+        self.assertEqual(str(server.ROOT), eligible[1]["root"])
+        fake_tools = {"tools": [{"name": "mut_tool", "readOnly": False,
+                                 "input_schema": {"type": "object", "properties": {}}}]}
+        with patch.object(server, "registry", return_value=fake_tools):
+            params = {"name": "mut_tool", "arguments": {}, "_meta": {"awx/warmReuse": True}}
+            self.assertIsNone(server._warm_eligible(params))
+        self.assertIsNone(server._warm_eligible({"name": "missing_tool", "arguments": {},
+                                                 "_meta": {"awx/warmReuse": True}}))
+
+    def test_warm_call_runs_in_process_then_serves_ttl_cache(self):
+        calls = []
+        with patch.dict(server.HANDLERS, boot_verify=lambda args: (
+                calls.append(args), {"commands": [], "executeSupported": False})[1]):
+            session = server.StdioSession(request_timeout=5)
+            reply1, outcome1 = session.execute(self.warm_state(self.warm_request(1)))
+            reply2, outcome2 = session.execute(self.warm_state(self.warm_request(2)))
+        self.assertEqual(("completed", "completed"), (outcome1, outcome2))
+        self.assertEqual(1, len(calls))
+        self.assertFalse(reply1["result"]["isError"])
+        self.assertEqual(reply1["result"]["structuredContent"], reply2["result"]["structuredContent"])
+        stats = server.reuse_stats()
+        self.assertEqual(1, stats["counts"]["cacheHits"])
+        self.assertEqual(1, stats["counts"]["cacheMisses"])
+        self.assertEqual(1, stats["counts"]["inProcessCalls"])
+        self.assertGreaterEqual(stats["counts"]["warmHandlers"], 1)
+        lines = self.trace_lines()
+        self.assertEqual(2, len(lines))
+        self.assertEqual(("none", "ttl_cache"), (lines[0]["reused"], lines[1]["reused"]))
+        self.assertEqual((0, 0), (lines[0]["exitCode"], lines[1]["exitCode"]))
+        for row in lines:
+            self.assertEqual({"ts", "service", "traceId", "tool", "reused", "durationMs",
+                              "exitCode", "errorMessage", "outcome"}, set(row))
+            self.assertEqual("boot_verify", row["tool"])
+
+    def test_single_flight_deduplicates_concurrent_identical_calls(self):
+        calls = []
+        def slow(arguments):
+            calls.append(arguments)
+            time.sleep(.2)
+            return {"commands": [], "executeSupported": False}
+        with patch.dict(server.HANDLERS, boot_verify=slow):
+            results = {}
+            threads = [threading.Thread(target=lambda i=i: results.setdefault(
+                i, server._warm_run("boot_verify", {"nodeRole": "desktop"}, 5)))
+                for i in range(2)]
+            for thread in threads:
+                thread.start()
+                time.sleep(.03)
+            for thread in threads:
+                thread.join(timeout=5)
+        self.assertEqual(1, len(calls))
+        outcomes = sorted(item[1] for item in results.values())
+        self.assertEqual(["none", "single_flight"], outcomes)
+        self.assertEqual(results[0][0]["structuredContent"], results[1][0]["structuredContent"])
+        self.assertEqual(1, server.reuse_stats()["counts"]["singleFlightShared"])
+        self.assertIn("single_flight", [row["reused"] for row in self.trace_lines()])
+
+    def test_warm_failure_is_traced_and_not_cached(self):
+        marker = "synthetic-never-logged-value"
+        with patch.dict(server.HANDLERS, boot_verify=lambda _:
+                        {"ok": False, "reason": "business_failure"}):
+            session = server.StdioSession(request_timeout=5)
+            reply1, _ = session.execute(self.warm_state(self.warm_request(1)))
+            reply2, _ = session.execute(self.warm_state(self.warm_request(2)))
+        self.assertTrue(reply1["result"]["isError"])
+        self.assertTrue(reply2["result"]["isError"])
+        stats = server.reuse_stats()
+        self.assertEqual(0, stats["counts"]["cacheHits"])
+        self.assertEqual(2, stats["counts"]["inProcessCalls"])
+        lines = self.trace_lines()
+        self.assertEqual(["business_failure", "business_failure"], [r["errorMessage"] for r in lines])
+        self.assertEqual([1, 1], [r["exitCode"] for r in lines])
+        self.assertNotIn(marker, json.dumps(lines))
+
+    def test_reuse_stats_method_and_batch_diagnostics(self):
+        reply = server.handle_request(dict(jsonrpc="2.0", id="stats", method="awx/reuseStats", params={}))
+        self.assertNotIn("error", reply)
+        body = reply["result"]
+        self.assertTrue(body["ok"])
+        self.assertIn("cacheHits", body["counts"])
+        self.assertIn("readOnly", body["tools"])
+        self.assertIn("calls.jsonl", body["traceFile"])
+        calls = []
+        with patch.dict(server.HANDLERS, boot_verify=lambda args: (
+                calls.append(args), {"commands": [], "executeSupported": False})[1]):
+            reply = server.handle_request(dict(jsonrpc="2.0", id="batch", method="awx/warmToolBatch",
+                params={"calls": [
+                    {"name": "boot_verify", "arguments": {"nodeRole": "desktop"}},
+                    {"name": "boot_verify", "arguments": {"nodeRole": "desktop"}},
+                    {"name": "archive_restore", "arguments": {}},
+                    {"name": "missing_tool", "arguments": {}}]}))
+        self.assertNotIn("error", reply)
+        rows = reply["result"]["results"]
+        self.assertEqual(4, len(rows))
+        self.assertEqual("none", rows[0]["reused"])
+        self.assertFalse(rows[0]["isError"])
+        self.assertEqual("ttl_cache", rows[1]["reused"])
+        self.assertTrue(rows[2]["isError"])
+        self.assertTrue(rows[3]["isError"])
+        self.assertEqual("unknown_tool", rows[3]["structuredContent"]["reason"])
+        self.assertEqual(1, len(calls))
+        self.assertEqual(1, server.reuse_stats()["counts"]["inProcessCalls"])
+        for bad in ({"calls": []}, {"calls": "x"}, {"calls": [{}] * 9}, []):
+            reply = server.handle_request(dict(jsonrpc="2.0", id="bad", method="awx/warmToolBatch", params=bad))
+            self.assertEqual(-32602, reply["error"]["code"])
 
 
 if __name__ == "__main__":

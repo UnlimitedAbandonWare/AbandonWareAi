@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en" data-theme="paper">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="A split-horizon AI workspace for reading an answer alongside its execution and evidence.">
+  <title>Observatory · Chat Lab</title>
+  <link rel="stylesheet" href="./observatory.css">
+  <script defer src="/js/vendor/chat/marked-18.0.14.min.js"></script>
+  <script defer src="/js/vendor/chat/dompurify-3.4.15.min.js"></script>
+  <script defer src="/js/vendor/chat/katex-0.18.7.min.js"></script>
+  <script defer src="./observatory.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <a class="return-link" href="/chat"><span aria-hidden="true">↖</span> Back to chat</a>
+    <div class="masthead-actions">
+      <label class="theme-control" for="theme">
+        <span class="visually-hidden">Theme</span>
+        <select id="theme">
+          <option value="paper">Atelier Paper</option>
+          <option value="blueprint">Obsidian Blueprint</option>
+          <option value="ink">High-Contrast Ink</option>
+        </select>
+      </label>
+      <button class="palette-button" id="palette-open" type="button">
+        Commands <kbd id="shortcut">Ctrl K</kbd>
+      </button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="stream-column" aria-labelledby="workspace-title">
+      <header class="intro">
+        <div class="intro-copy">
+          <p class="mode-label" id="mode">Chat Lab / Live</p>
+          <h1 id="workspace-title">Observatory</h1>
+          <p class="subtitle">Follow an answer from first signal to cited evidence.</p>
+        </div>
+        <div class="horizon" aria-hidden="true"><span></span></div>
+      </header>
+
+      <button type="button" class="drawer-tab" id="drawer-tab" aria-controls="observatory-drawer" aria-expanded="true">
+        <span>Telemetry &amp; evidence</span><span class="drawer-chevron" aria-hidden="true">↘</span>
+      </button>
+
+      <section id="transcript" class="transcript" aria-labelledby="stream-title">
+        <div class="section-line">
+          <h2 id="stream-title">Answer stream</h2>
+          <p id="run-status" role="status">Ready</p>
+        </div>
+        <p class="empty-state" id="empty-state">Send a question to observe its run, or replay the Korean architecture study.</p>
+        <div id="current-turn" hidden>
+          <p class="question" id="question"></p>
+          <article class="answer" id="answer" aria-label="Assistant answer"></article>
+        </div>
+      </section>
+
+      <form id="composer" class="composer">
+        <label for="prompt">Question</label>
+        <textarea id="prompt" rows="2" maxlength="4000" required placeholder="What would you like to investigate?"></textarea>
+        <div class="composer-actions">
+          <a href="?demo=1" id="mode-switch">Play demo <span aria-hidden="true">↗</span></a>
+          <button type="button" id="stop" hidden>Stop viewing</button>
+          <button type="submit" id="send">Send <span aria-hidden="true">↑</span></button>
+        </div>
+      </form>
+    </section>
+
+    <aside class="drawer" id="observatory-drawer" aria-label="Observatory telemetry and evidence">
+      <section class="telemetry" aria-labelledby="telemetry-title">
+        <p class="drawer-label">Observatory / Run</p>
+        <h2 id="telemetry-title">Telemetry</h2>
+        <ol id="timeline" class="timeline" aria-label="Execution stages">
+          <li data-stage="route">Route</li>
+          <li data-stage="context">Context</li>
+          <li data-stage="retrieve">Retrieve</li>
+          <li data-stage="evidence">Evidence</li>
+          <li data-stage="answer">Answer</li>
+          <li data-stage="recover">Recover</li>
+        </ol>
+        <dl class="metrics">
+          <div><dt>Model used</dt><dd id="model">—</dd></div>
+          <div><dt>Elapsed</dt><dd id="elapsed">—</dd></div>
+          <div><dt>Events</dt><dd id="event-count">0</dd></div>
+        </dl>
+      </section>
+
+      <section class="constellation" aria-labelledby="evidence-title">
+        <div class="section-line">
+          <h2 id="evidence-title">Evidence constellation</h2>
+          <span id="evidence-count">—</span>
+        </div>
+        <svg id="evidence-graph" viewBox="0 0 320 188" aria-hidden="true" hidden></svg>
+        <p class="evidence-note" id="evidence-note">Waiting for an evidence signal.</p>
+        <ul id="evidence-list" class="evidence-list" aria-label="Evidence sources"></ul>
+        <p class="evidence-detail" id="evidence-detail" role="status" hidden></p>
+      </section>
+    </aside>
+  </main>
+
+  <dialog id="palette" aria-labelledby="palette-title">
+    <div class="section-line">
+      <h2 id="palette-title">Observatory commands</h2>
+      <form method="dialog"><button type="submit" aria-label="Close commands">Close</button></form>
+    </div>
+    <label class="visually-hidden" for="palette-filter">Filter commands</label>
+    <input id="palette-filter" type="search" placeholder="Filter commands" autocomplete="off" autofocus>
+    <ul id="palette-options" class="palette-options"></ul>
+    <p id="palette-empty" hidden>No matching commands.</p>
+  </dialog>
+</body>
+</html>

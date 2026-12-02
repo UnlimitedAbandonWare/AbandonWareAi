@@ -1,0 +1,8 @@
+{
+  "targets": [
+    {
+      "sha256": "a37260c2372f739d363f17cf70b14707a55ff46ff03e0061e99600f271f4b4da",
+      "path": "main/java/com/example/lms/api/ChatApiController.java"
+    }
+  ]
+}

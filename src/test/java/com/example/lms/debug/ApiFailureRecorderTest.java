@@ -127,6 +127,15 @@ class ApiFailureRecorderTest {
         recorder.close();
     }
 
+    @Test void modelStoreUnavailableMapsToStoreCategoryNotGenericUnconfirmed() {
+        var recorder=recorder(dir.resolve("store.json"),Clock.systemUTC());
+        recorder.recordFailureClass("local","qwen3.5:9b","MODEL_STORE_UNAVAILABLE");
+        var row=recorder.snapshot().get(0);
+        assertEquals("local_model_store_unavailable",row.category());
+        assertEquals("CONFIRMED",row.evidence());
+        recorder.close();
+    }
+
     @Test void fallbackMasksButNeverErasesAndRecoveryResetsStreak() throws Exception {
         var first=Instant.parse("2026-09-18T00:00:00Z");
         var path=dir.resolve("mask.json");

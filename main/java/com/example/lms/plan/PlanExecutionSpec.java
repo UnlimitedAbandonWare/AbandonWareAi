@@ -103,12 +103,25 @@ public final class PlanExecutionSpec {
 
     private enum Binding { SELF_ASK, RETRIEVAL, FUSION, BIENCODER, ONNX, DPP, DELEGATED, NONE }
 
+    private enum OutcomeKind { EXECUTED, SKIPPED, FAILED, DECLARED, IGNORE }
+
+    private record TerminalOutcome(OutcomeKind kind, String detail) {
+    }
+
+    private record FusionReceipt(String method, int nonemptyInputs, int outputCount, TerminalOutcome terminal) {
+    }
+
+    private record KeyedFusionReceipt(String key, FusionReceipt receipt) {
+    }
+
     private final boolean whenPresent;
     private final List<Condition> whenAny;
     private final int unsupportedWhenKeys;
     private final List<String> pipeline;
     private final List<String> diagnostics;
     private final String emptyReason;
+    private final boolean contextPreparationAllowed;
+    public boolean contextPreparationAllowed(){return contextPreparationAllowed;}
 
     private PlanExecutionSpec(boolean whenPresent,
                               List<Condition> whenAny,
@@ -116,6 +129,11 @@ public final class PlanExecutionSpec {
                               List<String> pipeline,
                               List<String> diagnostics,
                               String emptyReason) {
+        this(whenPresent,whenAny,unsupportedWhenKeys,pipeline,diagnostics,emptyReason,false);
+    }
+    private PlanExecutionSpec(boolean whenPresent,List<Condition> whenAny,int unsupportedWhenKeys,
+            List<String> pipeline,List<String> diagnostics,String emptyReason,boolean contextPreparationAllowed) {
+        this.contextPreparationAllowed=contextPreparationAllowed;
         this.whenPresent = whenPresent;
         this.whenAny = List.copyOf(whenAny);
         this.unsupportedWhenKeys = unsupportedWhenKeys;
@@ -130,7 +148,7 @@ public final class PlanExecutionSpec {
     }
 
     public boolean isEmpty() {
-        return !whenPresent && pipeline.isEmpty();
+        return !whenPresent && pipeline.isEmpty() && !contextPreparationAllowed;
     }
 
     public boolean whenPresent() {
@@ -209,8 +227,16 @@ public final class PlanExecutionSpec {
             diagnostics.add("unsupported_pipeline_shape");
         }
 
+        boolean preparation=false;
+        Object contextNode=planNode.get("context_prepare");
+        if(contextNode instanceof Map<?,?> p && p.keySet().equals(Set.of("enabled","purpose","max_inference_attempts"))) {
+            preparation=Boolean.TRUE.equals(p.get("enabled"))
+                &&Set.of("attachment_comparison","deep_analysis").contains(p.get("purpose"))
+                &&p.get("max_inference_attempts") instanceof Number n && n.doubleValue()==2.0;
+            if(!preparation)diagnostics.add("context_prepare_not_approved");
+        }else if(contextNode!=null)diagnostics.add("context_prepare_invalid");
         return new PlanExecutionSpec(whenPresent, conditions, unsupportedWhenKeys,
-                stages, diagnostics, null);
+                stages, diagnostics, null, preparation);
     }
 
     private static void parseConditionList(Object value,
@@ -287,7 +313,11 @@ public final class PlanExecutionSpec {
     private static ConditionEval compareObserved(Condition condition, Object observed) {
         String op = condition.op();
         String operand = condition.operand();
-        if ("<".equals(op) || "<=".equals(op) || ">".equals(op) || ">=".equals(op)) {
+        Boolean wantBool = asBoolLiteral(operand);
+        boolean ordering = "<".equals(op) || "<=".equals(op) || ">".equals(op) || ">=".equals(op);
+        boolean numericEquality = observed instanceof Number && wantBool == null
+                && !condition.expression().endsWith("\"");
+        if (ordering || numericEquality) {
             Double left = asDouble(observed);
             Double right = asDouble(operand);
             if (left == null || right == null) {
@@ -297,12 +327,13 @@ public final class PlanExecutionSpec {
                 case "<" -> left < right;
                 case "<=" -> left <= right;
                 case ">" -> left > right;
-                default -> left >= right;
+                case ">=" -> left >= right;
+                case "!=" -> left.doubleValue() != right.doubleValue();
+                default -> left.doubleValue() == right.doubleValue();
             };
             return new ConditionEval(condition.expression(), result ? "true" : "false", "");
         }
         boolean equal;
-        Boolean wantBool = asBoolLiteral(operand);
         if (wantBool != null) {
             Boolean got = asBoolValue(observed);
             if (got == null) {
@@ -381,22 +412,44 @@ public final class PlanExecutionSpec {
                         "", flags.selfAskOn() ? "no_marker" : "selfask_off");
             }
             case RETRIEVAL -> {
+                StageEntry failed = null;
+                StageEntry skipped = null;
+                StageEntry ambiguous = null;
                 for (String k : List.of("stage.web", "stage.vector", "stage.kg", "stage.bm25")) {
-                    Object v = dbg.get(k);
-                    if (v != null && !"disabled".equals(v)) {
+                    TerminalOutcome outcome = terminalOutcome(dbg.get(k));
+                    if (outcome.kind() == OutcomeKind.IGNORE) {
+                        continue;
+                    }
+                    if (outcome.kind() == OutcomeKind.EXECUTED) {
                         yield new StageEntry(stage, StageStatus.EXECUTED, k, "");
                     }
+                    if (outcome.kind() == OutcomeKind.FAILED) {
+                        if (failed == null) {
+                            failed = new StageEntry(stage, StageStatus.FAILED, k, outcome.detail());
+                        }
+                    } else if (outcome.kind() == OutcomeKind.SKIPPED) {
+                        if (skipped == null) {
+                            skipped = new StageEntry(stage, StageStatus.SKIPPED_DEPENDENCY, k, outcome.detail());
+                        }
+                    } else if (ambiguous == null) {
+                        ambiguous = new StageEntry(stage, StageStatus.DECLARED, k, "no_marker");
+                    }
+                }
+                if (failed != null) {
+                    yield failed;
+                }
+                if (skipped != null) {
+                    yield skipped;
+                }
+                if (ambiguous != null) {
+                    yield ambiguous;
                 }
                 yield new StageEntry(stage, StageStatus.DECLARED, "", "no_retrieval_marker");
             }
-            case FUSION -> dbg.get("stage.fuse") != null
-                    ? new StageEntry(stage, StageStatus.EXECUTED, "stage.fuse", "")
-                    : new StageEntry(stage, StageStatus.DECLARED, "", "no_fusion_marker");
+            case FUSION -> fusionEntry(stage, dbg);
             case BIENCODER -> !flags.biEncoderOn()
                     ? new StageEntry(stage, StageStatus.SKIPPED_FLAG_OFF, "", "biencoder_off")
-                    : dbg.get("stage.biencoder") != null
-                        ? new StageEntry(stage, StageStatus.EXECUTED, "stage.biencoder", "")
-                        : new StageEntry(stage, StageStatus.DECLARED, "", "no_marker");
+                    : countedTerminalEntry(stage, dbg.get("stage.biencoder"), "stage.biencoder");
             case ONNX -> onnxEntry(stage, dbg, flags);
             case DPP -> dppEntry(stage, dbg, flags);
             default -> new StageEntry(stage, StageStatus.UNAVAILABLE, "", "no_binding");
@@ -408,18 +461,326 @@ public final class PlanExecutionSpec {
             return new StageEntry(stage, StageStatus.SKIPPED_FLAG_OFF, "", "onnx_off");
         }
         Object marker = dbg.get("stage.onnx");
-        if (marker instanceof Number) {
-            return new StageEntry(stage, StageStatus.EXECUTED, "stage.onnx", "");
-        }
-        if (marker instanceof String text) {
-            if (text.startsWith("skipped:")) {
-                return new StageEntry(stage, StageStatus.SKIPPED_DEPENDENCY, "stage.onnx", text);
+        TerminalOutcome markerOutcome = terminalOutcome(marker);
+        if (onnxMarkerIdentityMatches(marker)) {
+            if (markerOutcome.kind() == OutcomeKind.EXECUTED) {
+                return new StageEntry(stage, StageStatus.EXECUTED, "stage.onnx", "");
             }
-            if (text.startsWith("error:")) {
+            if (markerOutcome.kind() == OutcomeKind.SKIPPED) {
+                return new StageEntry(stage, StageStatus.SKIPPED_DEPENDENCY, "stage.onnx", markerOutcome.detail());
+            }
+            if (markerOutcome.kind() == OutcomeKind.FAILED) {
                 return new StageEntry(stage, StageStatus.FAILED, "stage.onnx", "stage_error");
             }
         }
+
+        String skipReason = firstText(dbg, "rerank.ce.skipReason", "rerank.ce.skip.reason");
+        if (truthy(dbg.get("rerank.ce.skipped"))) {
+            if (isErrorText(skipReason)) {
+                return new StageEntry(stage, StageStatus.FAILED, "rerank.ce.skipReason", "stage_error");
+            }
+            return new StageEntry(stage, StageStatus.SKIPPED_DEPENDENCY,
+                    "rerank.ce.skipped", skipDetail(skipReason));
+        }
+        if (truthy(dbg.get("rerank.ce.executed")) && actualOnnxSelected(dbg)) {
+            return new StageEntry(stage, StageStatus.EXECUTED, "rerank.ce.executed", "");
+        }
         return new StageEntry(stage, StageStatus.DECLARED, "", "no_marker");
+    }
+
+    private static StageEntry fusionEntry(String stage, Map<String, Object> dbg) {
+        KeyedFusionReceipt keyed = findFusionReceipt(dbg);
+        if (keyed == null) {
+            return new StageEntry(stage, StageStatus.DECLARED, "", "no_fusion_marker");
+        }
+        FusionReceipt receipt = keyed.receipt();
+        if (!isWeightedRrfMethod(receipt.method())) {
+            return new StageEntry(stage, StageStatus.DECLARED, keyed.key(), "no_fusion_marker");
+        }
+        TerminalOutcome terminal = receipt.terminal();
+        if (terminal != null) {
+            if (terminal.kind() == OutcomeKind.FAILED) {
+                return new StageEntry(stage, StageStatus.FAILED, keyed.key(), "stage_error");
+            }
+            if (terminal.kind() == OutcomeKind.SKIPPED) {
+                return new StageEntry(stage, StageStatus.SKIPPED_DEPENDENCY, keyed.key(), terminal.detail());
+            }
+            if (terminal.kind() == OutcomeKind.DECLARED) {
+                return new StageEntry(stage, StageStatus.DECLARED, keyed.key(), "no_fusion_marker");
+            }
+        }
+        return new StageEntry(stage, StageStatus.EXECUTED, keyed.key(), "");
+    }
+
+    private static KeyedFusionReceipt findFusionReceipt(Map<String, Object> dbg) {
+        for (String key : List.of(
+                "retrieval.fusion.completed.v1", "stage.fuse", "stage.fuse.receipt", "fusion.receipt")) {
+            Object value = dbg.get(key);
+            if (value instanceof List<?> rows) {
+                FusionReceipt mismatched = null;
+                for (int i = rows.size() - 1; i >= 0; i--) {
+                    FusionReceipt receipt = fusionReceipt(rows.get(i));
+                    if (receipt == null) {
+                        continue;
+                    }
+                    if (isWeightedRrfMethod(receipt.method())) {
+                        return new KeyedFusionReceipt(key, receipt);
+                    }
+                    if (mismatched == null) {
+                        mismatched = receipt;
+                    }
+                }
+                if (mismatched != null) {
+                    return new KeyedFusionReceipt(key, mismatched);
+                }
+                continue;
+            }
+            FusionReceipt receipt = fusionReceipt(value);
+            if (receipt != null) {
+                return new KeyedFusionReceipt(key, receipt);
+            }
+        }
+        return null;
+    }
+
+    private static boolean isWeightedRrfMethod(String method) {
+        return method != null && "weighted_rrf".equals(method.trim().toLowerCase(Locale.ROOT).replace('-', '_'));
+    }
+
+    private static FusionReceipt fusionReceipt(Object value) {
+        if (!(value instanceof Map<?, ?> row) || !operationIdentityMatches(row, "fuse.rrf.weighted")) {
+            return null;
+        }
+        String method = firstText(row, "method", "fusionMethod");
+        Integer inputs = boundedCount(firstValue(row, "nonemptyInputs", "nonemptyInputCount", "inputCount"));
+        Integer outputs = boundedCount(firstValue(row, "outputCount", "outputs", "count"));
+        if (method == null || method.isBlank() || inputs == null || outputs == null
+                || (inputs == 0 && outputs > 0)) {
+            return null;
+        }
+        return new FusionReceipt(method, inputs, outputs, explicitTerminalOutcome(row));
+    }
+
+    private static StageEntry countedTerminalEntry(String stage, Object marker, String evidenceKey) {
+        if (marker instanceof Number) {
+            return new StageEntry(stage, StageStatus.EXECUTED, evidenceKey, "");
+        }
+        TerminalOutcome outcome = terminalOutcome(marker);
+        if (outcome.kind() == OutcomeKind.EXECUTED) {
+            return new StageEntry(stage, StageStatus.EXECUTED, evidenceKey, "");
+        }
+        if (outcome.kind() == OutcomeKind.SKIPPED) {
+            return new StageEntry(stage, StageStatus.SKIPPED_DEPENDENCY, evidenceKey, outcome.detail());
+        }
+        if (outcome.kind() == OutcomeKind.FAILED) {
+            return new StageEntry(stage, StageStatus.FAILED, evidenceKey, "stage_error");
+        }
+        return new StageEntry(stage, StageStatus.DECLARED, "", "no_marker");
+    }
+
+    private static TerminalOutcome terminalOutcome(Object value) {
+        if (value == null) {
+            return new TerminalOutcome(OutcomeKind.IGNORE, "");
+        }
+        if (value instanceof List<?> rows) {
+            TerminalOutcome failed = null;
+            TerminalOutcome skipped = null;
+            TerminalOutcome declared = null;
+            for (Object row : rows) {
+                TerminalOutcome outcome = terminalOutcome(row);
+                if (outcome.kind() == OutcomeKind.EXECUTED) {
+                    return outcome;
+                }
+                if (outcome.kind() == OutcomeKind.FAILED && failed == null) {
+                    failed = outcome;
+                } else if (outcome.kind() == OutcomeKind.SKIPPED && skipped == null) {
+                    skipped = outcome;
+                } else if (outcome.kind() == OutcomeKind.DECLARED && declared == null) {
+                    declared = outcome;
+                }
+            }
+            if (failed != null) {
+                return failed;
+            }
+            if (skipped != null) {
+                return skipped;
+            }
+            if (declared != null) {
+                return declared;
+            }
+            return new TerminalOutcome(OutcomeKind.IGNORE, "");
+        }
+        if (value instanceof Map<?, ?> row) {
+            TerminalOutcome explicit = explicitTerminalOutcome(row);
+            return explicit == null ? new TerminalOutcome(OutcomeKind.DECLARED, "no_marker") : explicit;
+        }
+        if (value instanceof String text) {
+            return terminalOutcomeFromText(text, null);
+        }
+        return new TerminalOutcome(OutcomeKind.DECLARED, "no_marker");
+    }
+
+    private static TerminalOutcome explicitTerminalOutcome(Map<?, ?> row) {
+        String outcome = firstText(row, "outcome", "status", "state", "terminal", "result");
+        String skipReason = firstText(row, "skipReason", "skip", "reason");
+        if (outcome == null || outcome.isBlank()) {
+            if (truthy(firstValue(row, "executed"))) {
+                outcome = "executed";
+            } else if (truthy(firstValue(row, "skipped"))) {
+                outcome = "skipped";
+            } else {
+                String error = firstText(row, "error", "failureClass");
+                if (error != null && !error.isBlank()) {
+                    outcome = "error";
+                }
+            }
+        }
+        if (outcome == null || outcome.isBlank()) {
+            return null;
+        }
+        return terminalOutcomeFromText(outcome, skipReason);
+    }
+
+    private static TerminalOutcome terminalOutcomeFromText(String text, String skipReason) {
+        String outcome = normalizeOutcome(text);
+        String skip = normalizeOutcome(skipReason);
+        if (outcome.isEmpty()) {
+            return new TerminalOutcome(OutcomeKind.DECLARED, "no_marker");
+        }
+        if (isErrorText(outcome) || isErrorText(skip)) {
+            return new TerminalOutcome(OutcomeKind.FAILED, "stage_error");
+        }
+        if (isMissingText(outcome)) {
+            return new TerminalOutcome(OutcomeKind.SKIPPED, safeDiag(text));
+        }
+        if (isSkipText(outcome)) {
+            if ("not_run".equals(outcome) && skip.isEmpty()) {
+                return new TerminalOutcome(OutcomeKind.DECLARED, "no_marker");
+            }
+            String detail = skip.isEmpty() ? text : skipReason;
+            return new TerminalOutcome(OutcomeKind.SKIPPED, skipDetail(detail));
+        }
+        if (isExecutedText(outcome)) {
+            return new TerminalOutcome(OutcomeKind.EXECUTED, "");
+        }
+        return new TerminalOutcome(OutcomeKind.DECLARED, "no_marker");
+    }
+
+    private static String normalizeOutcome(String value) {
+        return value == null ? "" : value.trim().toLowerCase(Locale.ROOT);
+    }
+
+    private static boolean isExecutedText(String value) {
+        return "ok".equals(value) || "success".equals(value) || "executed".equals(value)
+                || "complete".equals(value) || "completed".equals(value) || "zero".equals(value)
+                || "filter_zero".equals(value) || "confirmed_empty".equals(value) || "empty".equals(value)
+                || "zero_result".equals(value) || "evidence_available".equals(value)
+                || value.startsWith("success:") || value.startsWith("ok:")
+                || value.startsWith("executed:") || value.startsWith("zero:");
+    }
+
+    private static boolean isSkipText(String value) {
+        return "skipped".equals(value) || value.startsWith("skipped:")
+                || "skip".equals(value) || value.startsWith("skip:")
+                || "disabled".equals(value) || value.startsWith("disabled:")
+                || "not_run".equals(value) || value.startsWith("not_run:")
+                || "suppressed".equals(value) || "cooldown".equals(value)
+                || "gate".equals(value) || "no_reranker".equals(value);
+    }
+
+    private static boolean isMissingText(String value) {
+        return value.startsWith("missing_") || "missing".equals(value)
+                || "unavailable".equals(value) || "planner_absent".equals(value);
+    }
+
+    private static boolean isErrorText(String value) {
+        return value != null && ("error".equals(value) || value.startsWith("error:")
+                || "failed".equals(value) || value.startsWith("failed")
+                || "failure".equals(value) || value.startsWith("failure")
+                || value.contains("exception"));
+    }
+
+    private static String skipDetail(String reason) {
+        String clean = safeDiag(reason == null || reason.isBlank() ? "dependency" : reason);
+        if (clean.startsWith("skipped:") || clean.startsWith("disabled:")) {
+            return clean;
+        }
+        if ("skipped".equals(clean)) {
+            return "skipped:dependency";
+        }
+        if ("disabled".equals(clean)) {
+            return "disabled:dependency";
+        }
+        return "skipped:" + clean;
+    }
+
+    private static String firstText(Map<?, ?> row, String... keys) {
+        Object value = firstValue(row, keys);
+        return value instanceof String text && !text.isBlank() ? text : null;
+    }
+
+    private static Object firstValue(Map<?, ?> row, String... keys) {
+        if (row == null) {
+            return null;
+        }
+        for (String key : keys) {
+            if (row.containsKey(key)) {
+                return row.get(key);
+            }
+        }
+        return null;
+    }
+
+    private static boolean truthy(Object value) {
+        return value instanceof Boolean bool ? bool : "true".equalsIgnoreCase(String.valueOf(value));
+    }
+
+    private static Integer boundedCount(Object value) {
+        if (!(value instanceof Number number)) {
+            return null;
+        }
+        long count = number.longValue();
+        return count >= 0L && count <= 1_000_000L ? (int) count : null;
+    }
+
+    private static boolean operationIdentityMatches(Map<?, ?> row, String expectedStage) {
+        String identity = firstText(row, "stage", "stageId", "operation", "operationId");
+        if (identity == null || identity.isBlank()) {
+            return true;
+        }
+        String actual = identity.trim().toLowerCase(Locale.ROOT);
+        String expected = expectedStage.toLowerCase(Locale.ROOT);
+        return actual.equals(expected) || expected.startsWith(actual + ".");
+    }
+
+    private static boolean onnxMarkerIdentityMatches(Object marker) {
+        if (!(marker instanceof Map<?, ?> row)) {
+            return true;
+        }
+        if (!operationIdentityMatches(row, "rerank.crossencoder.onnx")
+                || truthy(firstValue(row, "noopSelected", "noop"))) {
+            return false;
+        }
+        String backend = firstText(row, "backend", "selectedBackend", "selected", "rerankBackend");
+        return backend == null || backend.isBlank() || isOnnxBackend(backend);
+    }
+
+    private static boolean actualOnnxSelected(Map<String, Object> dbg) {
+        if (truthy(dbg.get("rerank.backend.noopSelected"))) {
+            return false;
+        }
+        String selected = firstText(dbg,
+                "rerank.backend.selected", "rerank.backend.selectedBackend", "rerank.selectedBackend");
+        return isOnnxBackend(selected);
+    }
+
+    private static boolean isOnnxBackend(String backend) {
+        if (backend == null) {
+            return false;
+        }
+        String normalized = backend.trim().toLowerCase(Locale.ROOT);
+        return "onnx".equals(normalized) || "onnx-runtime".equals(normalized)
+                || "onnxruntime".equals(normalized) || "onnxcrossencoderreranker".equals(normalized);
     }
 
     private static StageEntry dppEntry(String stage, Map<String, Object> dbg, StageFlags flags) {
@@ -442,14 +803,13 @@ public final class PlanExecutionSpec {
     }
 
     private static Double asDouble(Object value) {
-        if (value instanceof Number number) {
-            return number.doubleValue();
-        }
         if (value == null) {
             return null;
         }
         try {
-            return Double.parseDouble(String.valueOf(value).trim());
+            double parsed = value instanceof Number number
+                    ? number.doubleValue() : Double.parseDouble(String.valueOf(value).trim());
+            return Double.isFinite(parsed) ? parsed : null;
         } catch (NumberFormatException e) {
             return null;
         }

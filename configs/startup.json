@@ -1,0 +1,1628 @@
+{
+  "schema": "post-boot-startup-manifest/v1",
+  "version": "2026-11-27",
+  "generatedAt": "2026-11-27T20:00:00+09:00",
+  "projectRoot": "C:/AbandonWare/demo-1/demo-1/src",
+  "dropIns": {
+    "enabled": true,
+    "directory": "configs/startup.d",
+    "pattern": "*.json",
+    "conflictPolicy": "reject-duplicate-id-unless-override-true",
+    "loadOrder": "core-then-dropins-lexicographic"
+  },
+  "boot": {
+    "bootIdSource": "Win32_OperatingSystem.LastBootUpTime UTC ticks",
+    "singleInstanceLock": "var/post-boot-recovery/post_boot_recover.lock",
+    "receipt": "var/post-boot-recovery/latest.json",
+    "attachIfAlive": true,
+    "neverDuplicateRunningProcess": true
+  },
+  "recoveryTask": {
+    "taskName": "AWX-PostBootRecovery",
+    "installer": "scripts/install_post_boot_task.ps1",
+    "action": {
+      "executable": "pythonw.exe",
+      "arguments": [
+        "-B",
+        "scripts/post_boot_recover.py"
+      ],
+      "workingDirectory": "C:/AbandonWare/demo-1/demo-1/src"
+    },
+    "trigger": {
+      "type": "AtLogOn",
+      "user": "current-interactive-user",
+      "startWhenAvailable": true
+    },
+    "settings": {
+      "multipleInstances": "IgnoreNew",
+      "hidden": true,
+      "allowStartIfOnBatteries": true,
+      "dontStopIfGoingOnBatteries": true,
+      "runLevel": "Limited",
+      "executionTimeLimitMinutes": 30,
+      "visibleConsoleWindows": 0
+    }
+  },
+  "phases": [
+    "boot_id",
+    "env",
+    "network_auth",
+    "locks_ports",
+    "services",
+    "bridges",
+    "health",
+    "resume"
+  ],
+  "tiers": {
+    "tier1_critical": {
+      "rank": 1,
+      "bootPolicy": "always-recover",
+      "description": "primary /chat surface, public proxy, critical local model endpoint, and unified OAuth keepalive"
+    },
+    "tier2_high": {
+      "rank": 2,
+      "bootPolicy": "recover-after-tier1",
+      "description": "development surface, primary agent control plane, and high-value bridges"
+    },
+    "tier3_on_demand": {
+      "rank": 3,
+      "bootPolicy": "probe-or-start-on-demand",
+      "description": "optional local gateways and model endpoints that must not block Tier 1 recovery"
+    },
+    "tier4_on_task": {
+      "rank": 4,
+      "bootPolicy": "run-only-when-task-requires",
+      "description": "bounded helpers launched by a task or scheduler tick, never as visible boot popups"
+    },
+    "excluded": {
+      "rank": 99,
+      "bootPolicy": "never-start",
+      "description": "legacy, duplicate, popup, or retired boot entries retained only for cutover evidence"
+    }
+  },
+  "defaults": {
+    "startPolicy": "attach-if-alive-else-start",
+    "retry": {
+      "maxAttempts": 3,
+      "initialDelaySeconds": 5,
+      "maxDelaySeconds": 120,
+      "backoffMultiplier": 2,
+      "jitter": false
+    },
+    "health": {
+      "timeoutSeconds": 3,
+      "coldStartBudgetSeconds": 120
+    },
+    "conditions": {
+      "requiresNetwork": false,
+      "requiresAuth": false,
+      "windowless": true
+    }
+  },
+  "protectedStartupShortcuts": [
+    "OpenAI Codex.lnk",
+    "StickyNotes.lnk"
+  ],
+  "services": [
+    {
+      "id": "spring-main",
+      "name": "RAG-Backend-18180",
+      "tier": "tier1_critical",
+      "phase": "services",
+      "order": 100,
+      "enabled": true,
+      "startPolicy": "attach-if-alive-else-start",
+      "dependsOn": [],
+      "ports": [
+        18180,
+        18181,
+        18182
+      ],
+      "health": {
+        "tcp": [
+          {
+            "host": "127.0.0.1",
+            "port": 18180
+          }
+        ],
+        "http": [
+          {
+            "url": "http://127.0.0.1:18180/chat",
+            "expectedStatus": 200
+          },
+          {
+            "url": "http://127.0.0.1:18181/actuator/health",
+            "expectedStatus": 200
+          }
+        ]
+      },
+      "retry": {
+        "maxAttempts": 3,
+        "initialDelaySeconds": 5,
+        "maxDelaySeconds": 120,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "notes": "primary local /chat surface; 18182 is the display listener lane sharing the main JVM owner",
+      "conditions": {
+        "requiresNetwork": false,
+        "requiresAuth": false,
+        "windowless": true
+      },
+      "command": [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        "scripts/start_rag_stack.ps1",
+        "-ManagedMain",
+        "-Headless"
+      ],
+      "workingDirectory": ".",
+      "launcher": {
+        "type": "powershell-file"
+      },
+      "description": "primary local /chat surface; 18182 is the display listener lane sharing the main JVM owner"
+    },
+    {
+      "id": "caddy-gateway",
+      "name": "Caddy-HTTPS-443",
+      "tier": "tier1_critical",
+      "phase": "services",
+      "order": 110,
+      "enabled": true,
+      "startPolicy": "attach-if-alive-else-start",
+      "dependsOn": [],
+      "ports": [
+        80,
+        443
+      ],
+      "health": {
+        "tcp": [
+          {
+            "host": "127.0.0.1",
+            "port": 80
+          },
+          {
+            "host": "127.0.0.1",
+            "port": 443
+          }
+        ],
+        "http": [
+          {
+            "url": "https://abandonwareai.kro.kr/chat",
+            "expectedStatus": 200,
+            "timeoutSeconds": 5
+          }
+        ]
+      },
+      "retry": {
+        "maxAttempts": 3,
+        "initialDelaySeconds": 5,
+        "maxDelaySeconds": 120,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "notes": "public reverse proxy; never killed or reconfigured by recovery",
+      "conditions": {
+        "requiresNetwork": false,
+        "requiresAuth": false,
+        "windowless": true
+      },
+      "command": [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        "%LOCALAPPDATA%/AbandonWareAI/startup/Start-Demo1ExistingService.ps1"
+      ],
+      "workingDirectory": ".",
+      "launcher": {
+        "type": "powershell-file"
+      },
+      "description": "public reverse proxy; never killed or reconfigured by recovery"
+    },
+    {
+      "id": "ollama-embed-11435",
+      "name": "Ollama-RTX3060-11435",
+      "tier": "tier1_critical",
+      "phase": "services",
+      "order": 120,
+      "enabled": true,
+      "startPolicy": "attach-if-alive-else-start",
+      "dependsOn": [],
+      "ports": [
+        11435
+      ],
+      "health": {
+        "http": [
+          {
+            "url": "http://127.0.0.1:11435/api/tags",
+            "expectedStatus": 200
+          }
+        ]
+      },
+      "retry": {
+        "maxAttempts": 3,
+        "initialDelaySeconds": 5,
+        "maxDelaySeconds": 120,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "notes": "critical GPU embedding/fast endpoint; legacy TwinOllama cmd wrapper is excluded",
+      "conditions": {
+        "requiresNetwork": false,
+        "requiresAuth": false,
+        "windowless": true
+      },
+      "command": [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        "scripts/post_boot_ollama_wrapper.ps1",
+        "-Port",
+        "11435"
+      ],
+      "workingDirectory": ".",
+      "launcher": {
+        "type": "powershell-file"
+      },
+      "description": "critical GPU embedding/fast endpoint; legacy TwinOllama cmd wrapper is excluded"
+    },
+    {
+      "id": "oauth-keepalive",
+      "name": "Unified-ChatGPT-OAuth-Keepalive",
+      "tier": "tier1_critical",
+      "phase": "network_auth",
+      "order": 20,
+      "enabled": true,
+      "startPolicy": "attach-if-alive-else-start",
+      "dependsOn": [],
+      "ports": [],
+      "health": {
+        "file": [
+          {
+            "path": "var/chatgpt-oauth-keepalive.json",
+            "maxAgeMinutes": 30
+          }
+        ]
+      },
+      "retry": {
+        "maxAttempts": 3,
+        "initialDelaySeconds": 5,
+        "maxDelaySeconds": 120,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "notes": "single hidden replacement for AWX_ChatGPT_OAuth_Keepalive, awx-oauth-refresh-aef5b5fde3, and the duplicate Startup shortcut; never reads secret files",
+      "conditions": {
+        "requiresNetwork": true,
+        "requiresAuth": true,
+        "windowless": true
+      },
+      "command": [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        "scripts/post_boot_oauth_keepalive.ps1"
+      ],
+      "workingDirectory": ".",
+      "launcher": {
+        "type": "powershell-file"
+      },
+      "description": "single hidden replacement for AWX_ChatGPT_OAuth_Keepalive, awx-oauth-refresh-aef5b5fde3, and the duplicate Startup shortcut; never reads secret files"
+    },
+    {
+      "id": "spring-dev",
+      "name": "RAG-Dev-18190",
+      "tier": "tier2_high",
+      "phase": "services",
+      "order": 200,
+      "enabled": true,
+      "startPolicy": "attach-if-alive-else-start",
+      "dependsOn": [],
+      "ports": [
+        18190,
+        18191,
+        18192
+      ],
+      "health": {
+        "tcp": [
+          {
+            "host": "127.0.0.1",
+            "port": 18190
+          }
+        ],
+        "http": [
+          {
+            "url": "http://127.0.0.1:18190/chat",
+            "expectedStatus": 200
+          },
+          {
+            "url": "http://127.0.0.1:18191/actuator/health",
+            "expectedStatus": 200
+          }
+        ]
+      },
+      "retry": {
+        "maxAttempts": 2,
+        "initialDelaySeconds": 10,
+        "maxDelaySeconds": 60,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "notes": "isolated development/test surface; optional when resources are constrained but classified high",
+      "conditions": {
+        "requiresNetwork": false,
+        "requiresAuth": false,
+        "windowless": true
+      },
+      "command": [
+        "pythonw.exe",
+        "-B",
+        "scripts/vibe_chat_autorefresh.py",
+        "initialize-dev"
+      ],
+      "workingDirectory": ".",
+      "launcher": {
+        "type": "python-module"
+      },
+      "description": "isolated development/test surface; optional when resources are constrained but classified high"
+    },
+    {
+      "id": "grok-bot",
+      "name": "GrokBot-Control-Plane",
+      "tier": "tier2_high",
+      "phase": "bridges",
+      "order": 210,
+      "enabled": true,
+      "startPolicy": "attach-if-alive-else-start",
+      "dependsOn": [],
+      "ports": [],
+      "health": {
+        "scheduledTask": [
+          {
+            "name": "GrokBotAutoWatch",
+            "states": [
+              "Ready",
+              "Running"
+            ]
+          }
+        ]
+      },
+      "retry": {
+        "maxAttempts": 2,
+        "initialDelaySeconds": 10,
+        "maxDelaySeconds": 60,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "notes": "operational coordination and queue triage lane",
+      "conditions": {
+        "requiresNetwork": true,
+        "requiresAuth": true,
+        "windowless": true
+      },
+      "launcher": {
+        "type": "scheduled-task",
+        "taskName": "GrokBotAutoWatch"
+      },
+      "description": "operational coordination and queue triage lane"
+    },
+    {
+      "id": "codex-desktop",
+      "name": "Codex-Desktop",
+      "tier": "tier2_high",
+      "phase": "bridges",
+      "order": 220,
+      "enabled": true,
+      "startPolicy": "attach-if-alive",
+      "dependsOn": [],
+      "ports": [],
+      "health": {
+        "process": [
+          {
+            "nameContains": "Codex"
+          }
+        ]
+      },
+      "retry": {
+        "maxAttempts": 1,
+        "initialDelaySeconds": 30,
+        "maxDelaySeconds": 30,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "notes": "GUI application; automation must not wrap it in a console window or replace its protected Startup shortcut",
+      "conditions": {
+        "requiresNetwork": true,
+        "requiresAuth": true,
+        "windowless": true
+      },
+      "launcher": {
+        "type": "startup-shortcut",
+        "shortcut": "OpenAI Codex.lnk",
+        "protected": true
+      },
+      "description": "GUI application; automation must not wrap it in a console window or replace its protected Startup shortcut"
+    },
+    {
+      "id": "devin",
+      "name": "Devin CLI/Desktop",
+      "tier": "tier2_high",
+      "phase": "bridges",
+      "order": 225,
+      "enabled": true,
+      "startPolicy": "attach-if-alive",
+      "dependsOn": [],
+      "ports": [],
+      "launcher": {
+        "type": "process-attach",
+        "processNames": [
+          "devin.exe",
+          "devin"
+        ],
+        "notes": "worker creation remains owned by devin_dispatch/devin_sub admission; recovery only preserves existing Devin processes"
+      },
+      "health": {
+        "process": [
+          {
+            "nameContains": "devin"
+          }
+        ]
+      },
+      "retry": {
+        "maxAttempts": 1,
+        "initialDelaySeconds": 30,
+        "maxDelaySeconds": 30,
+        "backoffMultiplier": 1,
+        "jitter": false
+      },
+      "conditions": {
+        "requiresNetwork": true,
+        "requiresAuth": true,
+        "windowless": true
+      },
+      "description": "Devin CLI/Desktop control plane presence; dispatch and sub-tick queue owners are separate services",
+      "notes": "Devin CLI/Desktop control plane presence; dispatch and sub-tick queue owners are separate services"
+    },
+    {
+      "id": "grok-telegram-bridge",
+      "name": "GrokTelegramBridge",
+      "tier": "tier2_high",
+      "phase": "bridges",
+      "order": 230,
+      "enabled": true,
+      "startPolicy": "attach-if-alive-else-start",
+      "dependsOn": [],
+      "ports": [],
+      "health": {
+        "file": [
+          {
+            "path": "C:/Users/nninn/grokbot-tools/grok-telegram/state/recovery-state.json",
+            "maxAgeMinutes": 30
+          }
+        ],
+        "scheduledTask": [
+          {
+            "name": "GrokTelegramBridge-Recovery",
+            "states": [
+              "Ready",
+              "Running"
+            ]
+          }
+        ]
+      },
+      "retry": {
+        "maxAttempts": 3,
+        "initialDelaySeconds": 5,
+        "maxDelaySeconds": 120,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "notes": "boot-aware recovery resets only pre-boot backoff while preserving same-boot fatal holds",
+      "conditions": {
+        "requiresNetwork": true,
+        "requiresAuth": true,
+        "windowless": true
+      },
+      "command": [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "C:/Users/nninn/grokbot-tools/grok-telegram/launch/Invoke-GrokTelegramRecovery.ps1",
+        "-Run"
+      ],
+      "workingDirectory": "C:/Users/nninn/grokbot-tools/grok-telegram",
+      "launcher": {
+        "type": "powershell-file"
+      },
+      "description": "boot-aware recovery resets only pre-boot backoff while preserving same-boot fatal holds"
+    },
+    {
+      "id": "devin-dispatch-watch",
+      "name": "DevinDispatchWatch",
+      "tier": "tier2_high",
+      "phase": "bridges",
+      "order": 240,
+      "enabled": true,
+      "startPolicy": "attach-if-alive-else-start",
+      "dependsOn": [],
+      "ports": [],
+      "health": {
+        "scheduledTask": [
+          {
+            "name": "DevinDispatchWatch",
+            "states": [
+              "Ready",
+              "Running"
+            ]
+          }
+        ]
+      },
+      "retry": {
+        "maxAttempts": 2,
+        "initialDelaySeconds": 10,
+        "maxDelaySeconds": 60,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "notes": "managed Devin queue watch; no fixed worker quota is encoded here",
+      "conditions": {
+        "requiresNetwork": true,
+        "requiresAuth": true,
+        "windowless": true
+      },
+      "command": [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        "C:/Users/nninn/grokbot-tools/devin-dispatch/devin_dispatch.ps1",
+        "-Watch"
+      ],
+      "workingDirectory": "C:/Users/nninn/grokbot-tools/devin-dispatch",
+      "launcher": {
+        "type": "powershell-file"
+      },
+      "description": "managed Devin queue watch; no fixed worker quota is encoded here"
+    },
+    {
+      "id": "devin-sub-tick",
+      "name": "DevinSubTick",
+      "tier": "tier2_high",
+      "phase": "bridges",
+      "order": 250,
+      "enabled": true,
+      "startPolicy": "attach-if-alive-else-start",
+      "dependsOn": [],
+      "ports": [],
+      "health": {
+        "scheduledTask": [
+          {
+            "name": "DevinSubTick",
+            "states": [
+              "Ready",
+              "Running"
+            ]
+          }
+        ]
+      },
+      "retry": {
+        "maxAttempts": 2,
+        "initialDelaySeconds": 10,
+        "maxDelaySeconds": 60,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "notes": "devin-sub ticker; NUL-corrupted state is quarantined rather than crashing recovery",
+      "conditions": {
+        "requiresNetwork": true,
+        "requiresAuth": true,
+        "windowless": true
+      },
+      "command": [
+        "pythonw.exe",
+        "-B",
+        "-c",
+        "import devin_sub as d; d.ticker_alive() or d.ensure_ticker()"
+      ],
+      "workingDirectory": "C:/Users/nninn/grokbot-tools/devin-sub",
+      "launcher": {
+        "type": "pythonw-command"
+      },
+      "description": "devin-sub ticker; NUL-corrupted state is quarantined rather than crashing recovery"
+    },
+    {
+      "id": "hermes-gateway",
+      "name": "Hermes-Gateway",
+      "tier": "tier3_on_demand",
+      "phase": "services",
+      "order": 300,
+      "enabled": true,
+      "startPolicy": "on-demand",
+      "dependsOn": [],
+      "ports": [],
+      "health": {
+        "file": [
+          {
+            "path": "%LOCALAPPDATA%/hermes/hermes-agent/gateway_state.json",
+            "maxAgeMinutes": 60
+          }
+        ]
+      },
+      "retry": {
+        "maxAttempts": 2,
+        "initialDelaySeconds": 10,
+        "maxDelaySeconds": 60,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "notes": "direct pythonw hermes_cli gateway replaces the legacy Hermes_Gateway.cmd wrapper",
+      "conditions": {
+        "requiresNetwork": true,
+        "requiresAuth": true,
+        "windowless": true
+      },
+      "command": [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        "scripts/post_boot_hermes_launch.ps1"
+      ],
+      "workingDirectory": ".",
+      "launcher": {
+        "type": "powershell-file"
+      },
+      "description": "direct pythonw hermes_cli gateway replaces the legacy Hermes_Gateway.cmd wrapper"
+    },
+    {
+      "id": "openclaw-gateway",
+      "name": "OpenClaw-Gateway",
+      "tier": "tier3_on_demand",
+      "phase": "services",
+      "order": 310,
+      "enabled": true,
+      "startPolicy": "on-demand",
+      "dependsOn": [],
+      "ports": [
+        18789,
+        18791
+      ],
+      "health": {
+        "tcp": [
+          {
+            "host": "127.0.0.1",
+            "port": 18789
+          },
+          {
+            "host": "127.0.0.1",
+            "port": 18791
+          }
+        ]
+      },
+      "retry": {
+        "maxAttempts": 2,
+        "initialDelaySeconds": 10,
+        "maxDelaySeconds": 60,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "notes": "18789/18791 listener ownership is probed before any launch; idle HTTP timeout alone is not fatal",
+      "conditions": {
+        "requiresNetwork": true,
+        "requiresAuth": true,
+        "windowless": true
+      },
+      "command": [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "C:/Users/nninn/.openclaw/Start-OpenClawGatewayHidden.ps1"
+      ],
+      "workingDirectory": "C:/Users/nninn/.openclaw",
+      "launcher": {
+        "type": "powershell-file"
+      },
+      "description": "18789/18791 listener ownership is probed before any launch; idle HTTP timeout alone is not fatal"
+    },
+    {
+      "id": "memhub",
+      "name": "MemHub",
+      "tier": "tier3_on_demand",
+      "phase": "services",
+      "order": 320,
+      "enabled": true,
+      "startPolicy": "on-demand",
+      "dependsOn": [],
+      "ports": [
+        18790
+      ],
+      "health": {
+        "http": [
+          {
+            "url": "http://127.0.0.1:18790/health",
+            "expectedStatus": 200
+          }
+        ]
+      },
+      "retry": {
+        "maxAttempts": 2,
+        "initialDelaySeconds": 10,
+        "maxDelaySeconds": 60,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "notes": "RAM hub on dedicated 18790; foreign ownership is a conflict, never a kill target",
+      "conditions": {
+        "requiresNetwork": false,
+        "requiresAuth": false,
+        "windowless": true
+      },
+      "command": [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        "C:/Users/nninn/grokbot-tools/memhub/scripts/supervisor.ps1"
+      ],
+      "workingDirectory": "C:/Users/nninn/grokbot-tools/memhub",
+      "launcher": {
+        "type": "powershell-file"
+      },
+      "description": "RAM hub on dedicated 18790; foreign ownership is a conflict, never a kill target"
+    },
+    {
+      "id": "rationale-hub",
+      "name": "GrokBot-RationaleHub",
+      "tier": "tier3_on_demand",
+      "phase": "services",
+      "order": 330,
+      "enabled": true,
+      "startPolicy": "on-demand",
+      "dependsOn": [],
+      "ports": [
+        18310
+      ],
+      "health": {
+        "http": [
+          {
+            "url": "http://127.0.0.1:18310/healthz",
+            "expectedStatus": 200
+          }
+        ]
+      },
+      "retry": {
+        "maxAttempts": 2,
+        "initialDelaySeconds": 10,
+        "maxDelaySeconds": 60,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "notes": "RationaleHub health endpoint is /healthz on 18310",
+      "conditions": {
+        "requiresNetwork": false,
+        "requiresAuth": false,
+        "windowless": true
+      },
+      "command": [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "scripts/rationale_hub/run_hub.ps1"
+      ],
+      "workingDirectory": ".",
+      "launcher": {
+        "type": "powershell-file"
+      },
+      "description": "RationaleHub health endpoint is /healthz on 18310"
+    },
+    {
+      "id": "ollama-main-11434",
+      "name": "Ollama-11434",
+      "tier": "tier3_on_demand",
+      "phase": "services",
+      "order": 340,
+      "enabled": true,
+      "startPolicy": "on-demand",
+      "dependsOn": [],
+      "ports": [
+        11434
+      ],
+      "health": {
+        "http": [
+          {
+            "url": "http://127.0.0.1:11434/api/tags",
+            "expectedStatus": 200
+          }
+        ]
+      },
+      "retry": {
+        "maxAttempts": 2,
+        "initialDelaySeconds": 10,
+        "maxDelaySeconds": 60,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "notes": "standard local Ollama endpoint; on-demand behind the unified endpoint wrapper",
+      "conditions": {
+        "requiresNetwork": false,
+        "requiresAuth": false,
+        "windowless": true
+      },
+      "command": [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        "scripts/post_boot_ollama_wrapper.ps1",
+        "-Port",
+        "11434"
+      ],
+      "workingDirectory": ".",
+      "launcher": {
+        "type": "powershell-file"
+      },
+      "description": "standard local Ollama endpoint; on-demand behind the unified endpoint wrapper"
+    },
+    {
+      "id": "ollama-gpu-11438",
+      "name": "Ollama-11438",
+      "tier": "tier3_on_demand",
+      "phase": "services",
+      "order": 350,
+      "enabled": true,
+      "startPolicy": "on-demand",
+      "dependsOn": [],
+      "ports": [
+        11438
+      ],
+      "health": {
+        "http": [
+          {
+            "url": "http://127.0.0.1:11438/api/tags",
+            "expectedStatus": 200
+          }
+        ]
+      },
+      "retry": {
+        "maxAttempts": 2,
+        "initialDelaySeconds": 10,
+        "maxDelaySeconds": 60,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "notes": "RTX3090 secondary Ollama endpoint",
+      "conditions": {
+        "requiresNetwork": false,
+        "requiresAuth": false,
+        "windowless": true
+      },
+      "command": [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        "scripts/post_boot_ollama_wrapper.ps1",
+        "-Port",
+        "11438"
+      ],
+      "workingDirectory": ".",
+      "launcher": {
+        "type": "powershell-file"
+      },
+      "description": "RTX3090 secondary Ollama endpoint"
+    },
+    {
+      "id": "awx-mcp-http",
+      "name": "AWX-MCP-HTTP",
+      "tier": "tier3_on_demand",
+      "phase": "services",
+      "order": 360,
+      "enabled": true,
+      "startPolicy": "on-demand",
+      "dependsOn": [],
+      "ports": [
+        8765
+      ],
+      "health": {
+        "tcp": [
+          {
+            "host": "127.0.0.1",
+            "port": 8765
+          }
+        ]
+      },
+      "retry": {
+        "maxAttempts": 2,
+        "initialDelaySeconds": 10,
+        "maxDelaySeconds": 60,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "notes": "dedicated loopback MCP HTTP port; port 80 remains Caddy-owned and is never claimed",
+      "conditions": {
+        "requiresNetwork": false,
+        "requiresAuth": false,
+        "windowless": true
+      },
+      "command": [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        "scripts/start_awx_mcp_http.ps1",
+        "-Port",
+        "8765"
+      ],
+      "workingDirectory": ".",
+      "launcher": {
+        "type": "powershell-file"
+      },
+      "description": "dedicated loopback MCP HTTP port; port 80 remains Caddy-owned and is never claimed"
+    },
+    {
+      "id": "uaw-autolearn",
+      "name": "UAW-AutoLearn",
+      "tier": "tier4_on_task",
+      "phase": "resume",
+      "order": 400,
+      "enabled": true,
+      "startPolicy": "on-task",
+      "dependsOn": [],
+      "ports": [],
+      "health": {
+        "file": [
+          {
+            "path": "data/agent-handoff/autolearn/latest-receipt.json",
+            "maxAgeMinutes": 1440
+          }
+        ]
+      },
+      "retry": {
+        "maxAttempts": 1,
+        "initialDelaySeconds": 60,
+        "maxDelaySeconds": 60,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "notes": "training/learning jobs run only through their bounded scheduler path",
+      "conditions": {
+        "requiresNetwork": true,
+        "requiresAuth": true,
+        "windowless": true
+      },
+      "command": [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "scripts/uaw_autolearn_schedule.ps1",
+        "-Action",
+        "Run"
+      ],
+      "workingDirectory": ".",
+      "launcher": {
+        "type": "powershell-file"
+      },
+      "description": "training/learning jobs run only through their bounded scheduler path"
+    },
+    {
+      "id": "exa-mcp",
+      "name": "Exa-MCP-Research",
+      "tier": "tier4_on_task",
+      "phase": "resume",
+      "order": 410,
+      "enabled": true,
+      "startPolicy": "on-task",
+      "dependsOn": [],
+      "ports": [],
+      "health": {
+        "none": "MCP tool availability is checked by the caller at task time"
+      },
+      "retry": {
+        "maxAttempts": 1,
+        "initialDelaySeconds": 30,
+        "maxDelaySeconds": 30,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "notes": "public web research helper; never a boot-persistent daemon",
+      "conditions": {
+        "requiresNetwork": true,
+        "requiresAuth": true,
+        "windowless": true
+      },
+      "launcher": {
+        "type": "mcp-tool",
+        "tool": "exa-code"
+      },
+      "description": "public web research helper; never a boot-persistent daemon"
+    },
+    {
+      "id": "playwright",
+      "name": "Playwright-Browser",
+      "tier": "tier4_on_task",
+      "phase": "resume",
+      "order": 420,
+      "enabled": true,
+      "startPolicy": "on-task",
+      "dependsOn": [],
+      "ports": [],
+      "health": {
+        "none": "browser harness health is the exit code and artifact set of the invoking test"
+      },
+      "retry": {
+        "maxAttempts": 1,
+        "initialDelaySeconds": 30,
+        "maxDelaySeconds": 30,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "notes": "browser automation is a task-scoped harness, not a logon service",
+      "conditions": {
+        "requiresNetwork": true,
+        "requiresAuth": false,
+        "windowless": true
+      },
+      "launcher": {
+        "type": "test-harness",
+        "selection": "the invoking task selects the approved Playwright runner; no boot-persistent browser command is registered"
+      },
+      "description": "browser automation is a task-scoped harness, not a logon service"
+    },
+    {
+      "id": "memhub-waverunner",
+      "name": "MemHubWaveRunner",
+      "tier": "tier4_on_task",
+      "phase": "bridges",
+      "order": 430,
+      "enabled": true,
+      "startPolicy": "on-task",
+      "dependsOn": [
+        "memhub"
+      ],
+      "ports": [],
+      "health": {
+        "scheduledTask": [
+          {
+            "name": "MemHubWaveRunner",
+            "states": [
+              "Ready",
+              "Running"
+            ]
+          }
+        ]
+      },
+      "retry": {
+        "maxAttempts": 2,
+        "initialDelaySeconds": 10,
+        "maxDelaySeconds": 60,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "notes": "requires MemHub healthy before start; bounded retries prevent 0x800710E0 re-trigger loops",
+      "conditions": {
+        "requiresNetwork": false,
+        "requiresAuth": false,
+        "windowless": true
+      },
+      "command": [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "var/memhub/scripts/wave-runner.ps1"
+      ],
+      "workingDirectory": "var/memhub",
+      "launcher": {
+        "type": "powershell-file"
+      },
+      "description": "requires MemHub healthy before start; bounded retries prevent 0x800710E0 re-trigger loops"
+    },
+    {
+      "id": "hashverify",
+      "name": "GrokBot-HashVerify",
+      "tier": "tier4_on_task",
+      "phase": "resume",
+      "order": 440,
+      "enabled": true,
+      "startPolicy": "on-task",
+      "dependsOn": [],
+      "ports": [],
+      "health": {
+        "file": [
+          {
+            "path": "C:/Users/nninn/grokbot-tools/hashverify/LATEST.json",
+            "maxAgeMinutes": 1440
+          }
+        ]
+      },
+      "retry": {
+        "maxAttempts": 1,
+        "initialDelaySeconds": 60,
+        "maxDelaySeconds": 60,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "notes": "run/g2-runtime, var, and build artifacts are excluded from orphan classification",
+      "conditions": {
+        "requiresNetwork": false,
+        "requiresAuth": false,
+        "windowless": true
+      },
+      "command": [
+        "pythonw.exe",
+        "-B",
+        "C:/Users/nninn/grokbot-tools/hashverify/hv_auto.py",
+        "--quiet"
+      ],
+      "workingDirectory": "C:/Users/nninn/grokbot-tools/hashverify",
+      "launcher": {
+        "type": "pythonw-file"
+      },
+      "description": "run/g2-runtime, var, and build artifacts are excluded from orphan classification"
+    },
+    {
+      "id": "sandboxdoctor",
+      "name": "AWX-CodexSandboxDoctor",
+      "tier": "tier4_on_task",
+      "phase": "resume",
+      "order": 450,
+      "enabled": true,
+      "startPolicy": "on-task",
+      "dependsOn": [],
+      "ports": [],
+      "health": {
+        "scheduledTask": [
+          {
+            "name": "AWX-CodexSandboxDoctor",
+            "states": [
+              "Ready",
+              "Running"
+            ]
+          }
+        ]
+      },
+      "retry": {
+        "maxAttempts": 1,
+        "initialDelaySeconds": 60,
+        "maxDelaySeconds": 60,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "notes": "hidden single-instance doctor; duplicate Startup shortcut is excluded",
+      "conditions": {
+        "requiresNetwork": false,
+        "requiresAuth": false,
+        "windowless": true
+      },
+      "command": [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "scripts/codex_sandbox_doctor.ps1",
+        "-Action",
+        "Heal",
+        "-WithBrief"
+      ],
+      "workingDirectory": ".",
+      "launcher": {
+        "type": "powershell-file"
+      },
+      "description": "hidden single-instance doctor; duplicate Startup shortcut is excluded"
+    },
+    {
+      "id": "mouse-nudge",
+      "name": "GrokBotMouseNudge",
+      "tier": "tier4_on_task",
+      "phase": "resume",
+      "order": 460,
+      "enabled": true,
+      "startPolicy": "on-task",
+      "dependsOn": [],
+      "ports": [],
+      "health": {
+        "process": [
+          {
+            "name": "pythonw.exe",
+            "commandContains": "mouse_nudge.py"
+          }
+        ]
+      },
+      "retry": {
+        "maxAttempts": 1,
+        "initialDelaySeconds": 60,
+        "maxDelaySeconds": 60,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "notes": "pythonw-only helper; visible mouse_nudge.lnk duplicate is excluded",
+      "conditions": {
+        "requiresNetwork": false,
+        "requiresAuth": false,
+        "windowless": true
+      },
+      "command": [
+        "pythonw.exe",
+        "C:/Users/nninn/grokbot-tools/mouse-nudge/mouse_nudge.py",
+        "900"
+      ],
+      "workingDirectory": "C:/Users/nninn/grokbot-tools/mouse-nudge",
+      "launcher": {
+        "type": "pythonw-file"
+      },
+      "description": "pythonw-only helper; visible mouse_nudge.lnk duplicate is excluded"
+    },
+    {
+      "id": "doc-refresh",
+      "name": "AWX-DevinDocumentationRefresh",
+      "tier": "tier4_on_task",
+      "phase": "resume",
+      "order": 470,
+      "enabled": true,
+      "startPolicy": "on-task",
+      "dependsOn": [],
+      "ports": [],
+      "health": {
+        "scheduledTask": [
+          {
+            "name": "AWX-DevinDocumentationRefresh",
+            "states": [
+              "Ready",
+              "Running"
+            ]
+          }
+        ]
+      },
+      "retry": {
+        "maxAttempts": 1,
+        "initialDelaySeconds": 60,
+        "maxDelaySeconds": 60,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "notes": "documentation refresh remains a bounded scheduled task, not an interactive popup",
+      "conditions": {
+        "requiresNetwork": false,
+        "requiresAuth": false,
+        "windowless": true
+      },
+      "command": [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "scripts/doc_maintenance_schedule.ps1",
+        "-Action",
+        "Run"
+      ],
+      "workingDirectory": ".",
+      "launcher": {
+        "type": "powershell-file"
+      },
+      "description": "documentation refresh remains a bounded scheduled task, not an interactive popup"
+    },
+    {
+      "id": "excluded-duplicate-startup-links",
+      "name": "Duplicate-Startup-Shortcuts",
+      "tier": "excluded",
+      "order": 900,
+      "enabled": false,
+      "startPolicy": "never",
+      "dependsOn": [],
+      "ports": [],
+      "health": {
+        "none": "classification only"
+      },
+      "retry": {
+        "maxAttempts": 1,
+        "initialDelaySeconds": 60,
+        "maxDelaySeconds": 60,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "names": [
+        "AWX ChatGPT OAuth keepalive.lnk",
+        "AWX-CodexSandboxDoctor.lnk",
+        "GrokTelegramBridge.lnk",
+        "mouse_nudge.lnk",
+        "OpenClaw Gateway.lnk",
+        "AWX MCP HTTP.lnk"
+      ],
+      "notes": "visible duplicate shortcuts are quarantined by the reversible cutover; OpenAI Codex.lnk and StickyNotes.lnk stay protected",
+      "conditions": {
+        "requiresNetwork": false,
+        "requiresAuth": false,
+        "windowless": true
+      },
+      "launcher": {
+        "type": "none"
+      },
+      "description": "visible duplicate shortcuts are quarantined by the reversible cutover; OpenAI Codex.lnk and StickyNotes.lnk stay protected"
+    },
+    {
+      "id": "excluded-legacy-cmd-wrappers",
+      "name": "Legacy-Cmd-Wrapper-Launchers",
+      "tier": "excluded",
+      "order": 910,
+      "enabled": false,
+      "startPolicy": "never",
+      "dependsOn": [],
+      "ports": [],
+      "health": {
+        "none": "classification only"
+      },
+      "retry": {
+        "maxAttempts": 1,
+        "initialDelaySeconds": 60,
+        "maxDelaySeconds": 60,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "names": [
+        "oauth_keepalive.cmd",
+        "awx-oauth-refresh-limited-task.cmd",
+        "Hermes_Gateway.cmd",
+        "Start-Ollama11435.bat",
+        "TwinOllama-11435-3060",
+        "AWX-Continuation-20261112-194538"
+      ],
+      "notes": "cmd/bat wrappers keep extra console hosts alive and are replaced by direct hidden pythonw/PowerShell owners",
+      "conditions": {
+        "requiresNetwork": false,
+        "requiresAuth": false,
+        "windowless": true
+      },
+      "launcher": {
+        "type": "none"
+      },
+      "description": "cmd/bat wrappers keep extra console hosts alive and are replaced by direct hidden pythonw/PowerShell owners"
+    },
+    {
+      "id": "excluded-triadautoresume",
+      "name": "TriadAutoResume",
+      "tier": "excluded",
+      "order": 920,
+      "enabled": false,
+      "startPolicy": "never",
+      "dependsOn": [],
+      "ports": [],
+      "health": {
+        "none": "classification only"
+      },
+      "retry": {
+        "maxAttempts": 1,
+        "initialDelaySeconds": 60,
+        "maxDelaySeconds": 60,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "notes": "legacy non-demo1 auto-resume popup path retired from boot automation",
+      "conditions": {
+        "requiresNetwork": false,
+        "requiresAuth": false,
+        "windowless": true
+      },
+      "launcher": {
+        "type": "none"
+      },
+      "description": "legacy non-demo1 auto-resume popup path retired from boot automation"
+    },
+    {
+      "id": "excluded-awx-rag-limited",
+      "name": "awx-rag-limited-*",
+      "tier": "excluded",
+      "order": 930,
+      "enabled": false,
+      "startPolicy": "never",
+      "dependsOn": [],
+      "ports": [],
+      "health": {
+        "none": "classification only"
+      },
+      "retry": {
+        "maxAttempts": 1,
+        "initialDelaySeconds": 60,
+        "maxDelaySeconds": 60,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "matchingPattern": "awx-rag-limited-*",
+      "names": [
+        "awx-rag-limited-1f25bd92b1",
+        "awx-rag-limited-cda8156ab2"
+      ],
+      "notes": "spent one-shot limited RAG launchers; the unified recovery owner handles 18180",
+      "conditions": {
+        "requiresNetwork": false,
+        "requiresAuth": false,
+        "windowless": true
+      },
+      "launcher": {
+        "type": "none"
+      },
+      "description": "spent one-shot limited RAG launchers; the unified recovery owner handles 18180"
+    },
+    {
+      "id": "excluded-agyautotriggertick",
+      "name": "AgyAutoTriggerTick",
+      "tier": "excluded",
+      "order": 940,
+      "enabled": false,
+      "startPolicy": "never",
+      "dependsOn": [],
+      "ports": [],
+      "health": {
+        "none": "classification only"
+      },
+      "retry": {
+        "maxAttempts": 1,
+        "initialDelaySeconds": 60,
+        "maxDelaySeconds": 60,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "notes": "retired automation dependency after managed Devin queue cutover",
+      "conditions": {
+        "requiresNetwork": false,
+        "requiresAuth": false,
+        "windowless": true
+      },
+      "launcher": {
+        "type": "none"
+      },
+      "description": "retired automation dependency after managed Devin queue cutover"
+    },
+    {
+      "id": "excluded-aidealwatcher-tlsgateway",
+      "name": "AiDealWatcher-TlsGateway",
+      "tier": "excluded",
+      "order": 950,
+      "enabled": false,
+      "startPolicy": "never",
+      "dependsOn": [],
+      "ports": [],
+      "health": {
+        "none": "classification only"
+      },
+      "retry": {
+        "maxAttempts": 1,
+        "initialDelaySeconds": 60,
+        "maxDelaySeconds": 60,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "notes": "disable only after the cutover proves non-demo1 action paths plus broken/spent scheduler evidence",
+      "conditions": {
+        "requiresNetwork": false,
+        "requiresAuth": false,
+        "windowless": true
+      },
+      "launcher": {
+        "type": "none"
+      },
+      "description": "disable only after the cutover proves non-demo1 action paths plus broken/spent scheduler evidence"
+    }
+  ],
+  "phaseDetails": {
+    "boot_id": {
+      "order": 0,
+      "execute": true,
+      "description": "capture boot identity and single-instance ownership"
+    },
+    "env": {
+      "order": 10,
+      "execute": true,
+      "description": "resolve pythonw, project root, redacted environment, and canonical launcher paths"
+    },
+    "network_auth": {
+      "order": 20,
+      "execute": true,
+      "description": "network and OAuth precondition checks without reading secret files"
+    },
+    "locks_ports": {
+      "order": 30,
+      "execute": true,
+      "description": "boot-aware stale lock reap and PID/port ownership classification"
+    },
+    "services": {
+      "order": 40,
+      "execute": true,
+      "description": "critical and high-priority service attach-or-start"
+    },
+    "bridges": {
+      "order": 50,
+      "execute": true,
+      "description": "agent bridges, queue watchers, and hub dependents"
+    },
+    "health": {
+      "order": 60,
+      "execute": true,
+      "description": "TCP/HTTP/functional readiness verification"
+    },
+    "resume": {
+      "order": 70,
+      "execute": true,
+      "description": "resume bounded automation and write the structured receipt"
+    },
+    "excluded": {
+      "order": 999,
+      "execute": false,
+      "description": "classification-only terminal tier; entries are never started"
+    }
+  }
+}

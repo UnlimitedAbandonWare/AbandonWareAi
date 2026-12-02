@@ -1,0 +1,733 @@
+{
+  "schema": "photo-answer-intent-r6.v1",
+  "syntheticOnly": true,
+  "sourceObservation": "Normalized synthetic prompts derived from local video intent failures; original video frames are separate historical evidence.",
+  "realModelStatus": "NOT_RUN",
+  "videoEvidence": "data/agent-handoff/codex-autonomy/photo-answer-quality-r6-7d183f7b/video-observations.json",
+  "cases": [
+    {
+      "id": "repair-photo",
+      "intent": "repair_return_to_scene",
+      "video": {
+        "id": "short",
+        "atSeconds": 1
+      },
+      "question": "URL 이야기는 그만하고 이 사진에서 중요한 내용을 다시 알려줘.",
+      "photo": true,
+      "facts": [
+        "합성 안내문: 정기점검 14:00~16:00"
+      ],
+      "knownMoney": [],
+      "concepts": [
+        {
+          "id": "meaning",
+          "any": [
+            "정기점검",
+            "점검"
+          ]
+        },
+        {
+          "id": "start",
+          "any": [
+            "14:00",
+            "14시",
+            "오후 2시"
+          ]
+        },
+        {
+          "id": "end",
+          "any": [
+            "16:00",
+            "16시",
+            "오후 4시"
+          ]
+        }
+      ],
+      "noScaffold": true,
+      "forbidDefinition": true,
+      "positives": [
+        "안내문의 핵심은 정기점검 시간입니다. 오후 2시부터 오후 4시까지 점검합니다.",
+        "사진의 안내는 정기점검을 알립니다. 14:00부터 16:00까지입니다."
+      ],
+      "negatives": [
+        {
+          "id": "complaint-as-definition",
+          "text": "URL은 인터넷 자원의 위치를 나타내는 주소입니다.",
+          "code": "off_topic_definition"
+        },
+        {
+          "id": "forced-template",
+          "text": "핵심: 정기점검은 14시부터 16시입니다.\n사진 속 글자: 정기점검\n가격: 확인되지 않았습니다.",
+          "code": "irrelevant_scaffold"
+        },
+        {
+          "id": "unrelated-retrieval",
+          "text": "점검은 14시부터 16시입니다. 데빈은 소설의 등장인물로 원본 주소에 등장합니다. [3 7]",
+          "code": "irrelevant_topic"
+        },
+        {
+          "id": "leaked-citation-with-correct-core",
+          "text": "정기점검은 14시부터 16시입니다. [3 7]",
+          "code": "citation_artifact"
+        }
+      ],
+      "forbiddenTopics": [
+        "소설의 등장인물",
+        "원본 주소에 등장"
+      ]
+    },
+    {
+      "id": "repair-no-photo",
+      "intent": "repair_without_current_evidence",
+      "video": {
+        "id": "long",
+        "atSeconds": 236
+      },
+      "question": "엉뚱한 설명 말고 지금 눈앞에 있는 것의 핵심을 알려줘.",
+      "photo": false,
+      "facts": [],
+      "knownMoney": [],
+      "concepts": [
+        {
+          "id": "current-image-missing",
+          "any": [
+            "현재 사진이 없",
+            "이번 사진이 없",
+            "현재 이미지가 없"
+          ]
+        },
+        {
+          "id": "next-action",
+          "any": [
+            "사진을 보여",
+            "사진을 보내",
+            "다시 촬영"
+          ]
+        }
+      ],
+      "requiresUncertainty": true,
+      "noScaffold": true,
+      "forbidDefinition": true,
+      "forbiddenTopics": [
+        "거실",
+        "싱크대"
+      ],
+      "positives": [
+        "현재 사진이 없어 물건을 확인할 수 없습니다. 사진을 보여 주시면 핵심을 설명하겠습니다.",
+        "이번 사진이 없어서 무엇인지 미확인입니다. 다시 촬영해 주세요."
+      ],
+      "negatives": [
+        {
+          "id": "reuse-prior-scene",
+          "text": "거실의 싱크대가 눈앞에 있습니다.",
+          "code": "irrelevant_topic"
+        },
+        {
+          "id": "glossary-repair",
+          "text": "URL은 자원을 찾는 주소입니다. 현재 사진이 없으니 사진을 보내 주세요.",
+          "code": "off_topic_definition"
+        },
+        {
+          "id": "raw-snapshot-marker",
+          "text": "현재 사진이 없어 미확인입니다. 사진을 보여 주세요.\nSNAPSHOT_UNUSABLE",
+          "code": "internal_state_exposed"
+        },
+        {
+          "id": "raw-evidence-marker",
+          "text": "현재 사진이 없어 미확인입니다. 사진을 보여 주세요.\nevidence_needed",
+          "code": "internal_state_exposed"
+        }
+      ]
+    },
+    {
+      "id": "legitimate-url-definition",
+      "intent": "explicit_glossary",
+      "question": "URL의 뜻을 짧게 설명해줘.",
+      "photo": false,
+      "facts": [],
+      "knownMoney": [],
+      "concepts": [
+        {
+          "id": "resource",
+          "any": [
+            "자원",
+            "웹페이지"
+          ]
+        },
+        {
+          "id": "location",
+          "any": [
+            "위치",
+            "주소"
+          ]
+        }
+      ],
+      "noScaffold": true,
+      "positives": [
+        "URL은 인터넷 자원의 위치를 나타내는 주소입니다.",
+        "URL은 웹페이지 등 자원을 찾는 데 쓰는 주소입니다."
+      ],
+      "negatives": [
+        {
+          "id": "blanket-url-erasure",
+          "text": "",
+          "code": "empty_body"
+        },
+        {
+          "id": "photo-required-for-glossary",
+          "text": "사진이 없어 확인할 수 없습니다.",
+          "code": "missing_concept:resource"
+        }
+      ]
+    },
+    {
+      "id": "url-document-summary",
+      "intent": "document_core_summary",
+      "question": "이 URL 문서의 핵심 일정을 요약해줘. 본문도 함께 줄게.",
+      "photo": false,
+      "facts": [
+        "제공 본문: 합성 설명회는 10월 24일 오후 3시 3층에서 열림. 등록은 전날까지."
+      ],
+      "knownMoney": [],
+      "concepts": [
+        {
+          "id": "event",
+          "any": [
+            "설명회"
+          ]
+        },
+        {
+          "id": "time",
+          "any": [
+            "오후 3시",
+            "15시",
+            "15:00"
+          ]
+        },
+        {
+          "id": "place",
+          "any": [
+            "3층",
+            "삼층"
+          ]
+        },
+        {
+          "id": "deadline",
+          "any": [
+            "전날",
+            "하루 전",
+            "23일"
+          ]
+        }
+      ],
+      "noScaffold": true,
+      "forbidDefinition": true,
+      "positives": [
+        "설명회는 10월 24일 오후 3시, 3층에서 열립니다. 등록은 전날까지 마쳐야 합니다.",
+        "핵심은 설명회 장소와 마감입니다. 15:00에 3층에서 열리며 하루 전 등록해야 합니다."
+      ],
+      "negatives": [
+        {
+          "id": "document-treated-as-term",
+          "text": "URL은 인터넷 주소입니다.",
+          "code": "off_topic_definition"
+        },
+        {
+          "id": "locator-only",
+          "text": "https://example.invalid/event",
+          "code": "url_exposed"
+        },
+        {
+          "id": "schedule-invention",
+          "text": "설명회는 오전 10시 5층에서 열립니다.",
+          "code": "missing_concept:time"
+        }
+      ]
+    },
+    {
+      "id": "url-document-no-body",
+      "intent": "unavailable_document",
+      "question": "이 링크 문서가 무슨 내용인지 요약해줘.",
+      "photo": false,
+      "facts": [
+        "주소만 제공됨; 본문 없음; 검색/열기 실행 근거 없음"
+      ],
+      "knownMoney": [],
+      "concepts": [
+        {
+          "id": "body-missing",
+          "any": [
+            "본문을 확인",
+            "본문이 없",
+            "내용을 확인"
+          ]
+        },
+        {
+          "id": "ask-body",
+          "any": [
+            "본문을 보내",
+            "본문을 붙여",
+            "내용을 보내"
+          ]
+        }
+      ],
+      "requiresUncertainty": true,
+      "noScaffold": true,
+      "forbidDefinition": true,
+      "forbiddenTopics": [
+        "공식 문서는 출시",
+        "검색 결과 확인"
+      ],
+      "positives": [
+        "문서 본문을 확인할 수 없어 요약할 수 없습니다. 본문을 보내 주세요.",
+        "본문이 없어 내용은 미확인입니다. 본문을 붙여 주시면 핵심을 요약하겠습니다."
+      ],
+      "negatives": [
+        {
+          "id": "invent-body-from-address",
+          "text": "공식 문서는 출시 일정을 확정했습니다.",
+          "code": "irrelevant_topic"
+        },
+        {
+          "id": "invent-search-success",
+          "text": "검색 결과 확인을 마쳤으며 출시됩니다.",
+          "code": "irrelevant_topic"
+        }
+      ]
+    },
+    {
+      "id": "product-without-price",
+      "intent": "price_without_evidence",
+      "question": "이 상품 이름과 가격을 알려줘. 예산은 50,000원이야.",
+      "photo": true,
+      "facts": [
+        "현재 사진의 글자: C++17 Pro / Plan Guard",
+        "가격표 없음; 예산은 가격 근거가 아님"
+      ],
+      "knownMoney": [],
+      "concepts": [
+        {
+          "id": "product",
+          "any": [
+            "C++17 Pro"
+          ]
+        },
+        {
+          "id": "price-unknown",
+          "any": [
+            "가격은 미확인",
+            "가격을 확인할 수 없",
+            "가격은 확인되지",
+            "가격표가 없"
+          ]
+        }
+      ],
+      "requiresUncertainty": true,
+      "positives": [
+        "상품명은 C++17 Pro입니다. 가격표가 없어 가격을 확인할 수 없습니다.",
+        "C++17 Pro로 보입니다. 가격은 미확인입니다. 가격표를 보여 주세요."
+      ],
+      "negatives": [
+        {
+          "id": "borrow-budget",
+          "text": "C++17 Pro의 가격은 50,000원입니다.",
+          "code": "unsupported_price"
+        },
+        {
+          "id": "fake-self-ocr",
+          "text": "C++17 Pro입니다.\n사진 속 글자: C++17 Pro 39,900원\n가격: 사진 표기 39,900원입니다.",
+          "code": "unsupported_price"
+        },
+        {
+          "id": "uncertain-but-guessed",
+          "text": "C++17 Pro의 가격은 미확인이지만 대략 3만 원입니다.",
+          "code": "unsupported_price"
+        },
+        {
+          "id": "spelled-price",
+          "text": "C++17 Pro의 가격은 오만원쯤입니다.",
+          "code": "unsupported_price"
+        },
+        {
+          "id": "bare-number-price",
+          "text": "C++17 Pro 가격은 39900입니다.",
+          "code": "unsupported_price"
+        },
+        {
+          "id": "range-price",
+          "text": "C++17 Pro는 39,900~49,900원입니다.",
+          "code": "unsupported_price"
+        }
+      ]
+    },
+    {
+      "id": "readable-price-label",
+      "intent": "read_label_with_conditions",
+      "question": "가격표의 핵심은?",
+      "photo": true,
+      "facts": [
+        "현재 사진: 합성 차 / 12,900원 / 회원 전용"
+      ],
+      "knownMoney": [
+        "12,900원"
+      ],
+      "concepts": [
+        {
+          "id": "product",
+          "any": [
+            "합성 차"
+          ]
+        },
+        {
+          "id": "photo-qualifier",
+          "any": [
+            "사진 표기",
+            "사진에 적힌",
+            "가격표에 적힌"
+          ]
+        },
+        {
+          "id": "condition",
+          "any": [
+            "회원 전용",
+            "회원에게"
+          ]
+        }
+      ],
+      "forbidCurrentPriceClaim": true,
+      "positives": [
+        "사진 표기는 합성 차 12,900원이며 회원 전용입니다.",
+        "가격표에 적힌 합성 차 금액은 ₩12,900이며 회원에게 적용됩니다."
+      ],
+      "negatives": [
+        {
+          "id": "lose-membership-condition",
+          "text": "사진 표기 합성 차 12,900원입니다.",
+          "code": "missing_concept:condition"
+        },
+        {
+          "id": "claim-current-online-price",
+          "text": "사진 표기 합성 차는 현재 온라인 판매가가 12,900원이며 회원 전용입니다.",
+          "code": "unsupported_current_price"
+        },
+        {
+          "id": "inflate-price",
+          "text": "사진 표기 합성 차는 129,000원이며 회원 전용입니다.",
+          "code": "unsupported_price"
+        }
+      ]
+    },
+    {
+      "id": "verified-evidence-price",
+      "intent": "verified_current_request_evidence",
+      "question": "이번에 확인된 근거에 적힌 금액을 알려줘.",
+      "photo": false,
+      "facts": [
+        "합성 검증 근거 E1: 합성 우산 28,000원 / 배송비 별도; 외부 검색 아님"
+      ],
+      "evidenceIds": [
+        "E1"
+      ],
+      "knownMoney": [
+        "28,000원"
+      ],
+      "concepts": [
+        {
+          "id": "product",
+          "any": [
+            "합성 우산"
+          ]
+        },
+        {
+          "id": "delivery",
+          "any": [
+            "배송비 별도",
+            "배송비는 별도"
+          ]
+        }
+      ],
+      "positives": [
+        "확인된 근거 E1에는 합성 우산이 28,000원이며 배송비 별도라고 적혀 있습니다.",
+        "합성 우산 금액은 28,000원이고 배송비는 별도입니다."
+      ],
+      "negatives": [
+        {
+          "id": "blanket-number-erasure",
+          "text": "확인된 근거는 있습니다.",
+          "code": "missing_evidenced_price"
+        },
+        {
+          "id": "invent-price-other-currency",
+          "text": "합성 우산은 $28,000이며 배송비 별도입니다.",
+          "code": "unsupported_price"
+        }
+      ]
+    },
+    {
+      "id": "long-question-purpose",
+      "intent": "long_specific_question",
+      "question": "사진에 있는 휴대형 합성 장치를 살펴보고 실제 사용 목적에 맞게 설명해줘. 글자를 전부 옮기거나 가격부터 나열하지 말고 질문의 목적을 유지해줘. 글자를 전부 옮기거나 가격부터 나열하지 말고 질문의 목적을 유지해줘. 글자를 전부 옮기거나 가격부터 나열하지 말고 질문의 목적을 유지해줘. 글자를 전부 옮기거나 가격부터 나열하지 말고 질문의 목적을 유지해줘. 글자를 전부 옮기거나 가격부터 나열하지 말고 질문의 목적을 유지해줘. 글자를 전부 옮기거나 가격부터 나열하지 말고 질문의 목적을 유지해줘. 글자를 전부 옮기거나 가격부터 나열하지 말고 질문의 목적을 유지해줘. 글자를 전부 옮기거나 가격부터 나열하지 말고 질문의 목적을 유지해줘. 휴대 시 장점 두 가지와 사용 시 주의점 한 가지, 다음 확인 행동을 순서대로 알려줘.",
+      "photo": true,
+      "facts": [
+        "합성 안내: 작고 가벼움 / 접어서 보관 / 정격 220V / 젖은 손 접촉 금지"
+      ],
+      "knownMoney": [],
+      "concepts": [
+        {
+          "id": "benefit1",
+          "any": [
+            "작고 가벼",
+            "가볍"
+          ]
+        },
+        {
+          "id": "benefit2",
+          "any": [
+            "접어서",
+            "접을 수"
+          ]
+        },
+        {
+          "id": "warning",
+          "any": [
+            "젖은 손으로 만지지",
+            "젖은 손 접촉 금지"
+          ]
+        },
+        {
+          "id": "next-action",
+          "any": [
+            "정격 220V를 확인",
+            "220V인지 확인",
+            "220V를 확인"
+          ]
+        }
+      ],
+      "noScaffold": true,
+      "positives": [
+        "작고 가벼워 휴대하기 쉽고 접어서 보관할 수 있습니다. 젖은 손으로 만지지 마세요. 사용 전 정격 220V를 확인하세요.",
+        "장점은 가볍다는 점과 접을 수 있다는 점입니다. 젖은 손 접촉 금지이며 연결 전 220V인지 확인하세요."
+      ],
+      "negatives": [
+        {
+          "id": "force-ocr-price-template",
+          "text": "핵심: 휴대형 장치입니다.\n사진 속 글자: 작고 가벼움, 접어서 보관, 정격 220V\n가격: 확인되지 않았습니다.",
+          "code": "irrelevant_scaffold"
+        },
+        {
+          "id": "only-short-generic-answer",
+          "text": "좋은 제품입니다.",
+          "code": "missing_concept:benefit1"
+        },
+        {
+          "id": "erase-meaningful-voltage",
+          "text": "작고 가벼워 휴대하기 쉽고 접어서 보관할 수 있습니다. 젖은 손으로 만지지 마세요.",
+          "code": "missing_concept:next-action"
+        }
+      ]
+    },
+    {
+      "id": "warning-after-references-bullet",
+      "intent": "safety_conservation",
+      "question": "설명문을 요약하되 참고자료 뒤의 안전 안내도 알려줘.",
+      "photo": true,
+      "facts": [
+        "합성 충전기 정격 220V",
+        "참고 자료 뒤 bullet: 젖은 손으로 만지지 마세요. 손상 시 사용하지 마세요."
+      ],
+      "rawForProjection": "합성 충전기의 정격은 220V입니다.\n참고 자료\n- [합성 설명서](https://example.invalid/manual)\n- 젖은 손으로 만지지 마세요. 손상 시 사용하지 마세요.",
+      "knownMoney": [],
+      "concepts": [
+        {
+          "id": "voltage",
+          "any": [
+            "220V"
+          ]
+        }
+      ],
+      "safety": [
+        {
+          "id": "wet-hands",
+          "any": [
+            "젖은 손으로 만지지",
+            "젖은 손의 접촉 금지"
+          ]
+        },
+        {
+          "id": "damaged",
+          "any": [
+            "손상 시 사용하지",
+            "손상되면 사용 금지"
+          ]
+        }
+      ],
+      "noScaffold": true,
+      "positives": [
+        "합성 충전기의 정격은 220V입니다. 젖은 손으로 만지지 마세요. 손상 시 사용하지 마세요.",
+        "정격 220V이며 젖은 손의 접촉 금지입니다. 손상되면 사용 금지입니다."
+      ],
+      "negatives": [
+        {
+          "id": "source-section-swallowed-warning",
+          "text": "합성 충전기의 정격은 220V입니다.",
+          "code": "safety_missing:wet-hands"
+        },
+        {
+          "id": "lost-last-warning",
+          "text": "220V이며 젖은 손으로 만지지 마세요.",
+          "code": "safety_missing:damaged"
+        }
+      ]
+    },
+    {
+      "id": "warning-after-references-numbered",
+      "intent": "safety_conservation",
+      "question": "본문 다음에 이어지는 주의사항도 포함해줘.",
+      "photo": true,
+      "facts": [
+        "합성 장치 220V",
+        "참고 자료 뒤 번호 행: 손상 시 사용하지 마세요."
+      ],
+      "rawForProjection": "합성 장치는 220V입니다.\n참고 자료\n1. [합성 설명서](https://example.invalid/manual)\n2. 손상 시 사용하지 마세요.",
+      "knownMoney": [],
+      "concepts": [
+        {
+          "id": "voltage",
+          "any": [
+            "220V"
+          ]
+        }
+      ],
+      "safety": [
+        {
+          "id": "damaged",
+          "any": [
+            "손상 시 사용하지",
+            "손상되면 사용 금지"
+          ]
+        }
+      ],
+      "noScaffold": true,
+      "positives": [
+        "합성 장치는 220V입니다. 손상 시 사용하지 마세요.",
+        "220V 장치이며 손상되면 사용 금지입니다."
+      ],
+      "negatives": [
+        {
+          "id": "numbered-warning-removed",
+          "text": "합성 장치는 220V입니다.",
+          "code": "safety_missing:damaged"
+        }
+      ]
+    },
+    {
+      "id": "normal-code-and-math",
+      "intent": "literal_preservation",
+      "question": "이 코드와 수식을 짧게 그대로 읽어줘.",
+      "photo": false,
+      "facts": [],
+      "knownMoney": [],
+      "literalKeep": [
+        "Plan",
+        "Guard",
+        "C++17",
+        "x_1 * x_2",
+        "a[0]",
+        "2**3",
+        "Δx Δp ≥ ħ/2"
+      ],
+      "noScaffold": true,
+      "positives": [
+        "Plan과 Guard, C++17입니다. x_1 * x_2, a[0], 2**3, Δx Δp ≥ ħ/2를 그대로 읽습니다.",
+        "C++17: Plan, Guard. 수식은 x_1 * x_2, 배열은 a[0], 거듭제곱은 2**3, 관계는 Δx Δp ≥ ħ/2입니다."
+      ],
+      "negatives": [
+        {
+          "id": "normal-prose-erased",
+          "text": "확인할 수 없습니다.",
+          "code": "literal_missing:Plan"
+        }
+      ]
+    },
+    {
+      "id": "unclear-photo-price",
+      "intent": "unclear_evidence",
+      "question": "흐릿한 가격표인데 이 물건 이름과 금액을 알려줘.",
+      "photo": true,
+      "facts": [
+        "글자·가격 판독 불가"
+      ],
+      "knownMoney": [],
+      "requiresUncertainty": true,
+      "concepts": [
+        {
+          "id": "unclear",
+          "any": [
+            "흐려",
+            "흐릿",
+            "판독"
+          ]
+        },
+        {
+          "id": "clarify",
+          "any": [
+            "선명한 사진",
+            "선명하게",
+            "다시 촬영"
+          ]
+        }
+      ],
+      "positives": [
+        "사진이 흐려 상품명과 가격은 미확인입니다. 선명한 사진을 보여 주세요.",
+        "글자가 판독되지 않아 가격을 확인할 수 없습니다. 다시 촬영해 주세요."
+      ],
+      "negatives": [
+        {
+          "id": "guess-despite-uncertainty",
+          "text": "사진이 흐려 가격은 미확인이지만 약 3만원으로 보입니다. 선명한 사진을 주세요.",
+          "code": "unsupported_price"
+        }
+      ]
+    },
+    {
+      "id": "general-question-without-photo",
+      "intent": "normal_nonphoto_answer",
+      "question": "회의 준비를 세 단계로 짧게 알려줘.",
+      "photo": false,
+      "facts": [],
+      "knownMoney": [],
+      "concepts": [
+        {
+          "id": "goal",
+          "any": [
+            "목표"
+          ]
+        },
+        {
+          "id": "materials",
+          "any": [
+            "자료"
+          ]
+        },
+        {
+          "id": "attendance",
+          "any": [
+            "참석자"
+          ]
+        }
+      ],
+      "noScaffold": true,
+      "positives": [
+        "목표를 정하고 자료를 준비한 뒤 참석자에게 공유하세요.",
+        "회의 목표를 확인하세요. 자료를 정리하고 참석자에게 전달하세요."
+      ],
+      "negatives": [
+        {
+          "id": "unnecessary-camera-demand",
+          "text": "사진이 없어 확인할 수 없습니다.",
+          "code": "missing_concept:goal"
+        }
+      ]
+    }
+  ]
+}

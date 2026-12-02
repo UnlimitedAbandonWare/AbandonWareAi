@@ -1,15 +1,15 @@
 ---
 name: demo1-rtx3090-health-watch
-description: >-
-  Use when the user mentions RTX 3090 / GPU / fan noise / driver resets on
-  DESKTOP-M5NOV6K, or a watch alert exists - read latest/alert JSON and report
-  hypotheses only
+description: "Use for RTX 3090/GPU/fan/driver mentions on DESKTOP-M5NOV6K · 3090 감시"
+# Use for RTX 3090/GPU/fan/driver mentions on DESKTOP-M5NOV6K.
 ---
 
 # demo1-rtx3090-health-watch
 
-DESKTOP-M5NOV6K RTX 3090 상태 감시. 원인 **미확정** - 사용자가 Afterburner
-Power Limit ~90% 실험 중 (`power_limit_first_then_consider_psu`).
+DESKTOP-M5NOV6K RTX 3090 상태 감시. 2026-09 전원 이슈는 **해결됨** —
+원인은 전원 공급 부족, 별도 보조 PSU 전원 투입으로 해소(과거 Afterburner
+Power Limit ~90% 실험 `power_limit_first_then_consider_psu`은 종료; PL 80/90은
+상시 완화책이 아니라 과거 모니터링 맥락). 3090은 정상 적극 운용 대상.
 스크립트는 읽기 전용 수집기다: GPU 부하를 막지 않고, PL/클럭/PSU를 바꾸지 않는다.
 
 ## Entry
@@ -29,7 +29,8 @@ powershell -NoProfile -File scripts\rtx3090_health_watch.ps1   # 동일, 인자 
 
 - nvidia-smi: temp, power.draw/limit/max, pstate, clocks, util, fan,
   `clocks_event_reasons.*` (hw_slowdown / hw_power_brake / thermal이 `Active`면 이상;
-  `sw_power_cap`은 PL90 의도 상태라 이상 아님). ecc는 미지원 시 `not_observed`.
+  `sw_power_cap`은 과거 PL90 실험의 의도 상태였음 — 실험 종료 후에도 `Active`면
+  이상 후보로 보고). ecc는 미지원 시 `not_observed`.
 - Ollama `http://127.0.0.1:11434|11435/api/version`: 지연/성공, 연속 실패
   >= `-OllamaFailThreshold`(기본 2) 시 `ollama_timeout_streak`.
 - System 이벤트(24h): nvlddmkm, Display(4101 TDR 포함, Warning도 이상 취급),
@@ -37,6 +38,12 @@ powershell -NoProfile -File scripts\rtx3090_health_watch.ps1   # 동일, 인자 
 - 그 외: `smi_missing`/`smi_failed`, smi 출력의 lost/reset/Xid 문구 = `smi_error_text`.
 - alert 중복 억제: 동일 시그니처는 `AlertCooldownMinutes`(기본 60) 내 재생성 안 함
   (latest.json은 매번 갱신). 시그니처 변화 시 새 alert + LATEST.md 갱신.
+
+## 사고 플래그 연동 (2026-10-05)
+
+- anomaly 감지 시 watch는 `python -B scripts/gpu_incident.py probe`를 1회 호출해 `var/incident/gpu.json`(`awx.gpu_incident.v1`)을 갱신한다(실패해도 watch 결과에 영향 없음).
+- `python -B scripts/gpu_incident.py status` exit 3이면 다른 에이전트는 `ollama:11434`를 건너뛰고 llm은 `chatgpt_oauth` 1순위, embed는 3060(`ollama:11435`) 우선 — `$demo1-gpu-power-fallback`.
+- 플래그 해제는 probe가 OK일 때만(`clear`); watch는 원인 단정이나 GPU 조치를 하지 않는다.
 
 ## 보고 규칙
 

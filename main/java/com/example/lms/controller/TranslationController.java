@@ -59,7 +59,7 @@ public class TranslationController {
                 .map(m -> new ChatRequestDto.Message(m.getRole(), m.getContent()))
                 .collect(toList());
         if (CollectionUtils.isEmpty(msgs)) {
-            return ResponseEntity.badRequest().body(Map.of("message", "?숈뒿??????댁슜???놁뒿?덈떎."));
+            return ResponseEntity.badRequest().body(Map.of("message", "학습할 대화 내용이 없습니다."));
         }
 
         int learned = trainingService.learnRuleFromChatHistory(msgs);

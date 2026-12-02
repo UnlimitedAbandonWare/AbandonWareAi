@@ -2,6 +2,7 @@ package com.example.lms.transform;
 
 import static com.example.lms.transform.QueryTransformerFailureSupport.*;
 
+import ai.abandonware.nova.orch.aop.LlmRouterAspect;
 import ai.abandonware.nova.orch.failpattern.FailurePatternOrchestrator;
 
 import com.example.lms.infra.resilience.FriendShieldPatternDetector;
@@ -24,6 +25,7 @@ import java.util.*;
 import java.util.Objects;
 import java.util.regex.Pattern;
 import dev.langchain4j.model.chat.ChatModel;
+import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.data.message.SystemMessage;
 import dev.langchain4j.data.message.UserMessage;
 import org.springframework.lang.Nullable;
@@ -109,8 +111,6 @@ public class QueryTransformer {
     private static final Pattern CLEANUP_META = Pattern.compile("^(틀렸.*?[:：]\\s*|올바른\\s*(표기|표현)[:：]\\s*)");
     private static final Pattern CLEANUP_SPACES = Pattern.compile("[\\p{Z}\\s]{2,}");
     private static final Pattern CLEANUP_QUOTES = Pattern.compile("[\"“”'’`]+");
-    /** 유사도 판정을 위한 정규화(한글/영문/숫자만 유지) */
-    private static final Pattern NON_ALNUM_KO = Pattern.compile("[^\\p{IsHangul}\\p{L}\\p{Nd}]");
     /* (선택) 프로젝트에서 유지할 소규모 오타 사전 - 빈맵이면 사용 안 함 */
     private final Map<String, String> dict;
 
@@ -229,6 +229,24 @@ public class QueryTransformer {
     @org.springframework.beans.factory.annotation.Value("${query-transformer.llm.min-live-budget-ms:0}")
     private long llmMinLiveBudgetMs;
 
+    // API-first lane for the rewrite call: one bounded registered cloud route
+    // via LlmRouterAspect.apiAttempt (never enters local/auto fallback); the
+    // local fastChatModel stays the last resort.
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private LlmRouterAspect llmRouterAspect;
+
+    @org.springframework.beans.factory.annotation.Value("${query-transformer.api-first.enabled:true}")
+    private boolean apiFirstEnabled;
+
+    @org.springframework.beans.factory.annotation.Value("${query-transformer.api-first.route:chatgpt-oauth:auto}")
+    private String apiFirstRoute;
+
+    @org.springframework.beans.factory.annotation.Value("${query-transformer.api-first.timeout-ms:1500}")
+    private int apiFirstTimeoutMs;
+
+    @org.springframework.beans.factory.annotation.Value("${query-transformer.api-first.max-tokens:256}")
+    private int apiFirstMaxTokens;
+
     /**
      * Local soft-cooldown window for transient QTX LLM failures (model loading /
      * timeouts).
@@ -249,6 +267,16 @@ public class QueryTransformer {
 
     // QueryTransformer is a singleton; protect streak/time updates against concurrent bursts.
     private final Object qtxSoftCooldownLock = new Object();
+
+    /** Dedicated aux-route scope for real QTX service/transport backoff. */
+    private static final String QTX_ROUTE_SCOPE = "aux-route:qtx";
+    private static final String QTX_LOCAL_HINT_ACTIVE_KEY = "qtx.localHint.active";
+    private static final String QTX_LOCAL_HINT_UNTIL_KEY = "qtx.localHint.untilMs";
+    private static final String QTX_LOCAL_HINT_REMAINING_KEY = "qtx.localHint.remainingMs";
+    private static final String QTX_LOCAL_HINT_REASON_KEY = "qtx.localHint.reason";
+    private static final String QTX_LOCAL_HINT_SCOPE_KEY = "qtx.localHint.scope";
+    private static final String QTX_LOCAL_HINT_CLASS_KEY = "qtx.localHint.class";
+    private static final String QTX_LOCAL_HINT_EXPIRED_KEY = "qtx.localHint.expired";
 
     /**
      * Optional per-call timeout override.
@@ -338,6 +366,115 @@ public class QueryTransformer {
         return qtxSoftCooldownRemainingMs();
     }
 
+    private static long traceValueAsLong(Object value) {
+        if (value instanceof Number n) {
+            return n.longValue();
+        }
+        if (value != null) {
+            try {
+                return Long.parseLong(String.valueOf(value));
+            } catch (NumberFormatException ignore) {
+                return 0L;
+            }
+        }
+        return 0L;
+    }
+
+    private static boolean traceValueAsBoolean(Object value) {
+        return Boolean.TRUE.equals(value) || "true".equalsIgnoreCase(String.valueOf(value)) || "1".equals(String.valueOf(value));
+    }
+
+    /**
+     * Request-scoped caller/shape degradation window. Unlike the dedicated QTX
+     * route cooldown, this state lives only in the propagated request TraceStore.
+     */
+    private long requestLocalHintRemainingMs() {
+        try {
+            boolean active = traceValueAsBoolean(TraceStore.get(QTX_LOCAL_HINT_ACTIVE_KEY));
+            long until = traceValueAsLong(TraceStore.get(QTX_LOCAL_HINT_UNTIL_KEY));
+            if (!active || until <= 0L) {
+                return 0L;
+            }
+            long now = System.currentTimeMillis();
+            if (until > now) {
+                long remaining = until - now;
+                TraceStore.put(QTX_LOCAL_HINT_REMAINING_KEY, remaining);
+                return remaining;
+            }
+            TraceStore.put(QTX_LOCAL_HINT_ACTIVE_KEY, false);
+            TraceStore.put(QTX_LOCAL_HINT_REMAINING_KEY, 0L);
+            TraceStore.put(QTX_LOCAL_HINT_EXPIRED_KEY, true);
+        } catch (Throwable ignore) {
+            TraceStore.put("qtx.suppressed.localHintRemaining", true);
+        }
+        return 0L;
+    }
+
+    private void startRequestLocalHint(String reason, NightmareBreaker.FailureKind kind, Throwable err,
+            long hintMs, String scope) {
+        long baseMs = Math.max(1L, hintMs);
+        long now = System.currentTimeMillis();
+        long until = now + baseMs;
+        try {
+            long previousUntil = traceValueAsLong(TraceStore.get(QTX_LOCAL_HINT_UNTIL_KEY));
+            if (previousUntil > until) {
+                until = previousUntil;
+            }
+            String safeReason = SafeRedactor.traceLabelOrFallback(reason, "unknown");
+            String safeScope = SafeRedactor.traceLabelOrFallback(scope, "request");
+            TraceStore.put(QTX_LOCAL_HINT_ACTIVE_KEY, true);
+            TraceStore.put(QTX_LOCAL_HINT_UNTIL_KEY, until);
+            TraceStore.put(QTX_LOCAL_HINT_REMAINING_KEY, Math.max(0L, until - now));
+            TraceStore.put(QTX_LOCAL_HINT_REASON_KEY, safeReason);
+            TraceStore.put(QTX_LOCAL_HINT_SCOPE_KEY, safeScope);
+            TraceStore.put(QTX_LOCAL_HINT_CLASS_KEY, kind != null ? kind.name() : "UNKNOWN");
+            TraceStore.put(QTX_LOCAL_HINT_EXPIRED_KEY, false);
+            TraceStore.put("qtx.localHint.ms", baseMs);
+            TraceStore.inc("qtx.localHint.count");
+            if (err != null) {
+                Throwable root = unwrap(err);
+                TraceStore.put("qtx.localHint.rootType",
+                        SafeRedactor.traceLabelOrFallback((root != null ? root : err).getClass().getSimpleName(), "unknown"));
+            }
+        } catch (Throwable ignore) {
+            TraceStore.put("qtx.suppressed.localHintTrace", true);
+        }
+    }
+
+    /** Direct service/transport or quota signals observed on the dedicated QTX aux route. */
+    private static boolean isObservedAuxRouteFailure(NightmareBreaker.FailureKind kind, boolean modelLoading) {
+        return modelLoading
+                || kind == NightmareBreaker.FailureKind.TIMEOUT
+                || kind == NightmareBreaker.FailureKind.RATE_LIMIT
+                || kind == NightmareBreaker.FailureKind.HTTP_5XX;
+    }
+
+    private void startScopedQtxDegradation(String reason, NightmareBreaker.FailureKind kind, boolean modelLoading,
+            Throwable err, long cooldownMs, String localScope) {
+        Throwable root = unwrap(err);
+        boolean observedTransportTimeout = root instanceof HttpTimeoutException
+                || root instanceof TimeoutException
+                || root instanceof java.net.SocketTimeoutException;
+        if (observedTransportTimeout) {
+            startQtxSoftCooldown(reason, NightmareBreaker.FailureKind.TIMEOUT, err, cooldownMs);
+            return;
+        }
+        if (kind == NightmareBreaker.FailureKind.INTERRUPTED) {
+            try {
+                TraceStore.put("qtx.cancellation.terminal", true);
+                TraceStore.put("qtx.cancellation.scope", SafeRedactor.traceLabelOrFallback(localScope, "inflight"));
+            } catch (Throwable ignore) {
+                TraceStore.put("qtx.suppressed.cancellationTrace", true);
+            }
+            return;
+        }
+        if (isObservedAuxRouteFailure(kind, modelLoading)) {
+            startQtxSoftCooldown(reason, kind, err, cooldownMs);
+            return;
+        }
+        startRequestLocalHint(reason, kind, err, cooldownMs, localScope);
+    }
+
     private void startQtxSoftCooldown(String reason, NightmareBreaker.FailureKind kind, Throwable err,
             long cooldownMs) {
         long baseMs = Math.max(0L, cooldownMs);
@@ -412,8 +549,12 @@ public class QueryTransformer {
 
         try {
             TraceStore.put("qtx.softCooldown.reason", SafeRedactor.traceLabelOrFallback(reason, "unknown"));
+            TraceStore.put("qtx.softCooldown.scope", QTX_ROUTE_SCOPE);
             if (kind != null) {
                 TraceStore.put("qtx.softCooldown.kind", kind.name());
+                TraceStore.put("qtx.softCooldown.class", kind.name());
+            } else {
+                TraceStore.put("qtx.softCooldown.class", "UNKNOWN");
             }
             TraceStore.put("qtx.softCooldown.baseMs", baseMs);
             TraceStore.put("qtx.softCooldown.ms", ms);
@@ -439,7 +580,9 @@ public class QueryTransformer {
         try {
             java.util.Map<String, Object> dd = new java.util.LinkedHashMap<>();
             dd.put("reason", SafeRedactor.traceLabelOrFallback(reason, "unknown"));
+            dd.put("scope", QTX_ROUTE_SCOPE);
             dd.put("kind", (kind != null ? kind.name() : null));
+            dd.put("class", (kind != null ? kind.name() : "UNKNOWN"));
             dd.put("baseMs", baseMs);
             dd.put("cooldownMs", ms);
             dd.put("streak", streak);
@@ -560,7 +703,11 @@ public class QueryTransformer {
             return "";
         }
 
-        String cached = llmCache.getIfPresent(prompt);
+        var chatRun = com.example.lms.service.chat.ChatRunExecutionContext.current();
+        boolean authOnly = com.example.lms.service.chat.ChatRunExecutionContext.requiresChatOAuth();
+        String cacheKey = authOnly ? "oauth\u0000" + prompt : prompt;
+        String flightKey = authOnly ? chatRun.redactedRunIdentity() + '\0' + cacheKey : cacheKey;
+        String cached = llmCache.getIfPresent(cacheKey);
         if (cached != null) {
             recordQtxCostZone("qtx.cache_hit", prompt, true, false);
             return cached;
@@ -568,10 +715,21 @@ public class QueryTransformer {
         recordQtxCostZone("qtx.aux_llm", prompt, false, true);
 
         // UAW: Request-scoped aux degradation/strike/compression should block
-        // additional LLM calls.
-        // Cache hits are still allowed (no new external call).
-        BypassDecision bd = computeBypassDecision();
-        if (bd.bypass()) {
+        // additional LLM calls. Cache hits and an already-started in-flight
+        // attempt are still allowed because joining either one makes no new
+        // provider call.
+        CompletableFuture<String> joinedInflight = inflight.get(flightKey);
+        if (joinedInflight != null) {
+            try {
+                TraceStore.put("qtx.inflight.join", true);
+                TraceStore.inc("qtx.inflight.join.count");
+            } catch (Throwable ignore) {
+                traceSuppressed("inflight.joinTrace");
+            }
+        }
+        if (joinedInflight == null) {
+            BypassDecision bd = computeBypassDecision();
+            if (bd.bypass()) {
             AuxBlockedReason reason = bd.reason();
             String reasonCode = (reason != null && reason.code() != null) ? reason.code() : "unknown";
             String safeReasonCode = SafeRedactor.traceLabelOrFallback(reasonCode, "unknown");
@@ -626,6 +784,7 @@ public class QueryTransformer {
                 // fail-soft
             }
             return "";
+            }
         }
 
         long hint = effectiveLlmTimeoutMsHint();
@@ -646,7 +805,7 @@ public class QueryTransformer {
 
         timeoutMs = applyMinLiveBudgetCap(timeoutMs);
 
-        CompletableFuture<String> fut = inflight.computeIfAbsent(prompt, p -> {
+        CompletableFuture<String> fut = joinedInflight != null ? joinedInflight : inflight.computeIfAbsent(flightKey, p -> {
             CompletableFuture<String> created = new CompletableFuture<>();
             ExecutorService ex = (llmFastExecutor != null) ? llmFastExecutor : ForkJoinPool.commonPool();
 
@@ -656,13 +815,13 @@ public class QueryTransformer {
                 // preserves their context propagation around this FutureTask.
                 FutureTask<Void> task = new FutureTask<>(ContextPropagation.wrap(() -> {
                     try {
-                        String out = runLLM(p);
+                        String out = runLLM(prompt);
                         created.complete(out == null ? "" : out);
                     } catch (Throwable t) {
-                        recordCachedLlmWorkerThrowable(p, t);
+                        recordCachedLlmWorkerThrowable(prompt, t);
                         if (faultMaskingLayerMonitor != null) {
                             faultMaskingLayerMonitor.record("query-transformer:runLLM", t,
-                                    "promptSha1=" + com.abandonware.ai.agent.integrations.TextUtils.sha1(p),
+                                    "promptSha1=" + com.abandonware.ai.agent.integrations.TextUtils.sha1(prompt),
                                     "swallowed");
                         }
                         created.complete("");
@@ -711,7 +870,7 @@ public class QueryTransformer {
                 inflight.remove(p, created);
                 inflightTasks.remove(p);
                 if (r != null && !r.isBlank()) {
-                    llmCache.put(p, r);
+                    llmCache.put(cacheKey, r);
                 }
             });
             return created;
@@ -732,11 +891,12 @@ public class QueryTransformer {
                     false,
                     qtxSoftCooldownBaseMs,
                     llmTimeoutOpenHintMs);
-            startQtxSoftCooldown("hint_timeout", NightmareBreaker.FailureKind.TIMEOUT, te, cdMs);
+            startRequestLocalHint("hint_timeout", NightmareBreaker.FailureKind.TIMEOUT, te, cdMs, "request");
             try {
                 TraceStore.put("aux.queryTransformer", "hint-timeout");
                 TraceStore.put("queryTransformer.softTimeout", true);
                 TraceStore.put("queryTransformer.softTimeoutMs", timeoutMs);
+                TraceStore.put("queryTransformer.softTimeoutScope", "request");
                 TraceStore.inc("aux.queryTransformer.hintTimeout.count");
             } catch (Exception ignore) {
                 traceSuppressed("hintTimeout.trace");
@@ -761,7 +921,7 @@ public class QueryTransformer {
             }
             return "";
         } catch (InterruptedException ie) {
-            Future<?> task = inflightTasks.get(prompt);
+            Future<?> task = inflightTasks.get(flightKey);
             if (task != null)
                 task.cancel(true);
             // Preserve upstream request cancellation after terminating this owned aux task.
@@ -799,7 +959,8 @@ public class QueryTransformer {
             NightmareBreaker.FailureKind kind = classifyLlmFailure(root);
             boolean modelLoading = looksLikeModelLoading(root);
             long cdMs = qtxSoftCooldownMsFor(kind, modelLoading, qtxSoftCooldownBaseMs, llmTimeoutOpenHintMs);
-            startQtxSoftCooldown(modelLoading ? "model_loading" : "execution_exception", kind, root, cdMs);
+            startScopedQtxDegradation(modelLoading ? "model_loading" : "execution_exception", kind, modelLoading, root, cdMs,
+                    "inflight");
             AuxDownTracker.markSoft("query-transformer:cachedLlm", "execution-exception");
             TraceStore.put("qtx.softFailure", true); TraceStore.put("qtx.softFailure.kind", kind.name());
             TraceStore.put("qtx.softFailure.modelLoading", modelLoading); TraceStore.put("qtx.softFailure.cooldownMs", cdMs);
@@ -848,7 +1009,8 @@ public class QueryTransformer {
         NightmareBreaker.FailureKind kind = classifyLlmFailure(root);
         boolean modelLoading = looksLikeModelLoading(root);
         long cdMs = qtxSoftCooldownMsFor(kind, modelLoading, qtxSoftCooldownBaseMs, llmTimeoutOpenHintMs);
-        startQtxSoftCooldown(modelLoading ? "model_loading" : "worker_throwable", kind, root, cdMs);
+        startScopedQtxDegradation(modelLoading ? "model_loading" : "worker_throwable", kind, modelLoading, root, cdMs,
+                "inflight");
         AuxDownTracker.markSoft("query-transformer:cachedLlm", "worker-throwable");
         try {
             TraceStore.put("qtx.softFailure", true);
@@ -925,6 +1087,8 @@ public class QueryTransformer {
         boolean stagePolicyClamped = false;
         boolean softCooldown = false;
         long softCooldownRemainingMs = 0L;
+        boolean requestLocalHint = false;
+        long requestLocalHintRemainingMs = 0L;
 
         GuardContext ctx = GuardContextHolder.getOrDefault();
         boolean cheapSearchScope = isCheapSearchModeScopeActive(ctx);
@@ -959,6 +1123,21 @@ public class QueryTransformer {
             } catch (Throwable ignore) {
                 TraceStore.put("qtx.suppressed.softCooldownActiveTrace", true);
                 // fail-soft
+            }
+        }
+
+        // Caller-local hint/degradation: request-scoped only. It must not arm or
+        // extend the singleton QTX route cooldown, but it still prevents a
+        // budget-limited caller from starting more new aux calls in this request.
+        if (!disabled && !breakerOpen) {
+            try {
+                requestLocalHintRemainingMs = requestLocalHintRemainingMs();
+                requestLocalHint = requestLocalHintRemainingMs > 0;
+                if (requestLocalHint) {
+                    TraceStore.put("qtx.localHint.observed", true);
+                }
+            } catch (Throwable ignore) {
+                TraceStore.put("qtx.suppressed.localHintActiveTrace", true);
             }
         }
 
@@ -1008,7 +1187,8 @@ public class QueryTransformer {
                 || ctx.isStrikeMode() || ctx.isCompressionMode() || ctx.isBypassMode());
         ctxBypass = ctxBypass || cheapSearchScope;
 
-        boolean bypass = disabled || breakerOpen || failureCooldown || stagePolicyClamped || ctxBypass || softCooldown;
+        boolean bypass = disabled || breakerOpen || failureCooldown || stagePolicyClamped || ctxBypass || softCooldown
+                || requestLocalHint;
 
         // NoiseGate: in COMPRESSION-mode bypass (false positives), allow a small escape
         // probability
@@ -1017,7 +1197,7 @@ public class QueryTransformer {
         double noiseEscapeP = 0.0;
         double noiseRoll = 1.0;
         if (bypass && !disabled && !breakerOpen && !failureCooldown && !stagePolicyClamped && !softCooldown
-                && ctxBypass && ctxReason == AuxBlockedReason.COMPRESSION) {
+                && !requestLocalHint && ctxBypass && ctxReason == AuxBlockedReason.COMPRESSION) {
             try {
                 boolean stageNoiseEnabled = Boolean
                         .parseBoolean(System.getProperty("orch.noiseGate.qtx.compression.enabled", "true"));
@@ -1066,6 +1246,9 @@ public class QueryTransformer {
         } else if (failureCooldown) {
             reason = AuxBlockedReason.FAILURE_COOLDOWN;
             trigger = "failureCooldown";
+        } else if (requestLocalHint) {
+            reason = AuxBlockedReason.AUX_DEGRADED;
+            trigger = "requestLocalHint";
         } else if (ctxBypass && ctxReason != null && ctxReason != AuxBlockedReason.UNKNOWN) {
             reason = ctxReason;
             trigger = "guardMode";
@@ -1123,10 +1306,15 @@ public class QueryTransformer {
             trigger = "noiseEscape(" + trigger + ")";
         }
 
+        String bypassScope = softCooldown ? QTX_ROUTE_SCOPE
+                : failureCooldown ? "failure-registry:qtx"
+                        : requestLocalHint ? SafeRedactor.traceLabelOrFallback(TraceStore.get(QTX_LOCAL_HINT_SCOPE_KEY), "request")
+                                : "none";
         String vector = "d=" + disabled
                 + " b=" + breakerOpen
                 + " c=" + failureCooldown
                 + " sc=" + softCooldown
+                + " lh=" + requestLocalHint
                 + " p=" + stagePolicyClamped
                 + " ctx=" + (ctxReason == null ? "null" : ctxReason.code());
 
@@ -1135,6 +1323,7 @@ public class QueryTransformer {
             TraceStore.put("qtx.bypass.trigger", trigger);
             TraceStore.put("qtx.bypass.reason", reason.code());
             TraceStore.put("qtx.bypass.modeLabel", modeLabel);
+            TraceStore.put("qtx.bypass.scope", bypassScope);
             TraceStore.put("qtx.bypass.vector", vector);
             if (bypass) {
                 String safeReasonCode = SafeRedactor.traceLabelOrFallback(reason.code(), "unknown");
@@ -1176,6 +1365,25 @@ public class QueryTransformer {
         String prev = ctx.getBypassReason();
         if (prev == null || prev.isBlank()) {
             ctx.setBypassReason(reason);
+        }
+    }
+
+    /**
+     * API-first lane: one bounded registered cloud-route attempt; returns null
+     * when disabled or unavailable so the local fastChatModel stays the last
+     * resort.
+     */
+    private ChatModel apiLaneOrNull() {
+        if ((!apiFirstEnabled && !com.example.lms.service.chat.ChatRunExecutionContext.requiresChatOAuth())
+                || llmRouterAspect == null) {
+            return null;
+        }
+        try {
+            return llmRouterAspect.apiAttempt(apiFirstRoute, apiFirstTimeoutMs, apiFirstMaxTokens);
+        } catch (RuntimeException unavailable) {
+            TraceStore.inc("qtx.apiLane.unavailable");
+            TraceStore.putIfAbsent("qtx.apiLane.unavailableType", unavailable.getClass().getSimpleName());
+            return null;
         }
     }
 
@@ -1259,15 +1467,50 @@ public class QueryTransformer {
         }
         long started = System.nanoTime();
         String queryTransformerPromptForMessage = prompt;
-        try {
-            String text = chatModel.chat(List.of(
+        try (var stage = com.example.lms.service.chat.ChatRunExecutionContext.bindProviderTextStage("query_transform")) {
+            List<ChatMessage> qtxMessages = List.of(
                     SystemMessage.from("""
                             간결하고 한 줄로만 응답하세요.
                             - 고유명사에 대해 확실히 알지 못하는 속성은 절대로 추측하거나 창작하지 마세요.
                             - 모르는 경우 원문의 표현만 약간 정리하거나, 검색에 도움이 되는 일반적인 키워드만 제안하세요.
                             - 존재하지 않는 조직명, 집단, 세계관 설정을 만들어내지 마세요.
                             """),
-                    UserMessage.from(queryTransformerPromptForMessage))).aiMessage().text();
+                    UserMessage.from(queryTransformerPromptForMessage));
+            String text = null;
+            ChatModel apiLane = apiLaneOrNull();
+            if (apiLane != null) {
+                long apiStarted = System.nanoTime();
+                try {
+                    var apiResp = apiLane.chat(qtxMessages);
+                    if (apiResp != null && apiResp.aiMessage() != null
+                            && apiResp.aiMessage().text() != null && !apiResp.aiMessage().text().isBlank()) {
+                        text = apiResp.aiMessage().text();
+                        try {
+                            TraceStore.put("qtx.apiLane.used",
+                                    SafeRedactor.traceLabelOrFallback(apiFirstRoute, "api"));
+                            TraceStore.put("qtx.apiLane.latencyMs",
+                                    Math.max(0L, (System.nanoTime() - apiStarted) / 1_000_000L));
+                            TraceStore.inc("qtx.apiLane.used.count");
+                        } catch (RuntimeException traceFailure) {
+                            traceSuppressed("apiLane.trace");
+                        }
+                    }
+                } catch (RuntimeException apiFailure) {
+                    try {
+                        TraceStore.inc("qtx.apiLane.failed");
+                        TraceStore.putIfAbsent("qtx.apiLane.errorType", apiFailure.getClass().getSimpleName());
+                        TraceStore.put("qtx.apiLane.latencyMs",
+                                Math.max(0L, (System.nanoTime() - apiStarted) / 1_000_000L));
+                    } catch (RuntimeException traceFailure) {
+                        traceSuppressed("apiLane.failTrace");
+                    }
+                    log.debug("[QueryTransformer] api lane unavailable; falling back to local fast lane. errorType={}",
+                            apiFailure.getClass().getSimpleName());
+                }
+            }
+            if ((text == null || text.isBlank()) && !com.example.lms.service.chat.ChatRunExecutionContext.requiresChatOAuth()) {
+                text = chatModel.chat(qtxMessages).aiMessage().text();
+            }
 
             // 빈 응답은 "옵션(QTX) 단계"에서는 soft-failure로 처리:
             // - breaker 과민 트립을 막고
@@ -1277,8 +1520,8 @@ public class QueryTransformer {
                     permit.completeBlank("query-transformer-run-llm");
                 }
                 AuxDownTracker.markSoft("query-transformer:runLLM", "blank");
-                startQtxSoftCooldown("blank", NightmareBreaker.FailureKind.UNKNOWN, null,
-                        Math.max(0L, (qtxSoftCooldownBaseMs > 0L ? qtxSoftCooldownBaseMs : llmTimeoutOpenHintMs)));
+                startRequestLocalHint("blank", NightmareBreaker.FailureKind.EMPTY_RESPONSE, null,
+                        Math.max(0L, (qtxSoftCooldownBaseMs > 0L ? qtxSoftCooldownBaseMs : llmTimeoutOpenHintMs)), "inflight");
                 try {
                     TraceStore.putIfAbsent("qtx.blank", true);
                     TraceStore.inc("qtx.blank.count");
@@ -1311,8 +1554,8 @@ public class QueryTransformer {
                     permit.completeSilentFailure("query-transformer-run-llm", "friendshield");
                 }
                 AuxDownTracker.markSoft("query-transformer:runLLM", "friendshield");
-                startQtxSoftCooldown("friendshield", NightmareBreaker.FailureKind.UNKNOWN, null,
-                        Math.max(0L, (qtxSoftCooldownBaseMs > 0L ? qtxSoftCooldownBaseMs : llmTimeoutOpenHintMs)));
+                startRequestLocalHint("friendshield", NightmareBreaker.FailureKind.EMPTY_RESPONSE, null,
+                        Math.max(0L, (qtxSoftCooldownBaseMs > 0L ? qtxSoftCooldownBaseMs : llmTimeoutOpenHintMs)), "inflight");
                 try {
                     TraceStore.putIfAbsent("qtx.friendshield", true);
                     TraceStore.inc("qtx.friendshield.count");
@@ -1355,6 +1598,15 @@ public class QueryTransformer {
             // (Error_ws.txt에서 관찰된 케이스: InterruptedException → breaker OPEN)
             // 따라서 LLM 실패는 분류/기록만 하고, 호출자는 원문 쿼리로 계속 진행하도록 한다.
             NightmareBreaker.FailureKind kind = classifyLlmFailure(e);
+            Throwable failureRoot = unwrap(e);
+            if (failureRoot instanceof HttpTimeoutException
+                    || failureRoot instanceof TimeoutException
+                    || failureRoot instanceof java.net.SocketTimeoutException) {
+                // SocketTimeoutException extends InterruptedIOException, so the shared
+                // classifier can otherwise misread a real transport timeout as caller
+                // cancellation before the scoped-failure branch is reached.
+                kind = NightmareBreaker.FailureKind.TIMEOUT;
+            }
 
             // UAW: surface "model is required" (schema/config mismatch) explicitly.
             if (kind == NightmareBreaker.FailureKind.CONFIG) {
@@ -1450,15 +1702,15 @@ public class QueryTransformer {
                     permit.completeFailure(kind, e, "query-transformer-run-llm", hintMs);
                 }
                 long cdMs = qtxSoftCooldownMsFor(kind, modelLoading, qtxSoftCooldownBaseMs, llmTimeoutOpenHintMs);
-                startQtxSoftCooldown(
-                        modelLoading ? "model_loading" : ("soft_" + kind.name().toLowerCase(java.util.Locale.ROOT)),
-                        kind, e, cdMs);
+                String failureReason = modelLoading ? "model_loading" : ("soft_" + kind.name().toLowerCase(java.util.Locale.ROOT));
+                startScopedQtxDegradation(failureReason, kind, modelLoading, e, cdMs, "inflight");
                 AuxDownTracker.markSoft("query-transformer:runLLM",
                         "soft-" + kind.name().toLowerCase(java.util.Locale.ROOT));
                 TraceStore.put("qtx.softFailure", true);
                 TraceStore.put("qtx.softFailure.kind", kind.name());
                 TraceStore.put("qtx.softFailure.modelLoading", modelLoading);
                 TraceStore.put("qtx.softFailure.cooldownMs", cdMs);
+                TraceStore.put("qtx.softFailure.scope", isObservedAuxRouteFailure(kind, modelLoading) ? QTX_ROUTE_SCOPE : "inflight");
                 return "";
             }
 
@@ -1559,7 +1811,7 @@ public class QueryTransformer {
                 .distinct()
                 .toList();
         // 유사 문장(구두점/띄어쓰기만 다른 케이스) 제거
-        List<String> dedup = dedupBySimilarity(out, 0.86);
+        List<String> dedup = QueryTransformerVariantSupport.deduplicateBySimilarity(out);
         if (dedup == null || dedup.isEmpty()) {
             // Guarantee at least one variant so downstream retrieval never collapses.
             return List.of(normalizedQuery.trim());
@@ -1727,7 +1979,7 @@ public class QueryTransformer {
         List<String> buffed = raw.stream().map(q -> boostWithIntent(q, intent))
                 .filter(q -> preservesQueryConstraints(baseQuery, q)).toList();
         if (buffed.isEmpty()) return List.of(baseQuery);
-        return dedupBySimilarity(buffed, 0.86);
+        return QueryTransformerVariantSupport.deduplicateBySimilarity(buffed);
     }
 
     /** ✨ subject 앵커 지원 버전 */
@@ -1871,7 +2123,7 @@ public class QueryTransformer {
 
         return merged.isEmpty()
                 ? List.of(p.trim())
-                : dedupBySimilarity(merged, 0.86);
+                : QueryTransformerVariantSupport.deduplicateBySimilarity(merged);
     }
 
     private String cleanUp(String s) {
@@ -1992,31 +2244,6 @@ public class QueryTransformer {
         return (s == null) ? "" : s;
     }
 
-    /*
-     * ────────────────────────────────────────
-     * 유사도 기반 중복 제거(Jaccard on tokens)
-     * ────────────────────────────────────────
-     */
-    private List<String> dedupBySimilarity(List<String> inputs, double threshold) {
-        List<String> kept = new ArrayList<>();
-        List<Set<String>> keptTokens = new ArrayList<>();
-        for (String s : inputs) {
-            Set<String> tok = tokenize(s);
-            boolean similar = false;
-            for (Set<String> kt : keptTokens) {
-                if (jaccard(kt, tok) >= threshold) {
-                    similar = true;
-                    break;
-                }
-            }
-            if (!similar) {
-                kept.add(s);
-                keptTokens.add(tok);
-            }
-        }
-        return kept;
-    }
-
     /** ko/en 주어 미포함 쿼리에 앵커 보정 삽입 */
     public static List<String> sanitizeAnchored(
             List<String> input, int max, double jaccardThreshold,
@@ -2094,30 +2321,6 @@ public class QueryTransformer {
     public record ParsedQuery(String subject,
             String intent,
             List<String> constraints) {
-    }
-
-    private Set<String> tokenize(String s) {
-        if (s == null)
-            return Set.of();
-        String t = NON_ALNUM_KO.matcher(s.toLowerCase(Locale.ROOT)).replaceAll(" ").trim();
-        if (t.isEmpty())
-            return Set.of();
-        return Arrays.stream(t.split("\\s+"))
-                .filter(w -> !w.isBlank())
-                .collect(Collectors.toCollection(LinkedHashSet::new));
-    }
-
-    private double jaccard(Set<String> a, Set<String> b) {
-        if (a.isEmpty() && b.isEmpty())
-            return 1.0;
-        if (a.isEmpty() || b.isEmpty())
-            return 0.0;
-        int inter = 0;
-        for (String x : a)
-            if (b.contains(x))
-                inter++;
-        int union = a.size() + b.size() - inter;
-        return union == 0 ? 0.0 : (double) inter / union;
     }
 
     private static Map<String, Object> recoveredQueryTraceData(String source, String query) {

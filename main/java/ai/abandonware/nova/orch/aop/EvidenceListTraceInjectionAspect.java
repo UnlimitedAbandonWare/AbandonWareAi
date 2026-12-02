@@ -111,7 +111,7 @@ public class EvidenceListTraceInjectionAspect {
         if (!(ret instanceof com.example.lms.service.guard.EvidenceAwareGuard.Result r)) {
             return ret;
         }
-        if (!enabled()) {
+        if (!enabled() || r.weakDraftDeferred()) {
             return ret;
         }
 

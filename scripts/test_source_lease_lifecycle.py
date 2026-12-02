@@ -7,6 +7,15 @@ import sys
 import shutil
 import datetime
 import unittest
+from pathlib import Path
+
+# [WHY 2026-10-25] `python -B -m unittest <path>` from the repo root imports
+# [WHY 2026-10-25] this file as a namespace-package member, so the test's own
+# [WHY 2026-10-25] directory never lands on sys.path; insert it and the repo
+# [WHY 2026-10-25] root from __file__ so the sibling imports below (and their
+# [WHY 2026-10-25] `from scripts...` imports) work under every invocation.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # repo root
+sys.path.insert(0, str(Path(__file__).resolve().parent))      # sibling modules
 
 import test_scoped_blocker_recovery as scoped
 from test_scoped_blocker_recovery import ps_quote, SESSION
@@ -19,6 +28,8 @@ class LeaseLifecycleTests(unittest.TestCase):
     ps = scoped.ScopedBlockerTests.ps
     contract = scoped.ScopedBlockerTests.contract
     session = scoped.ScopedBlockerTests.session
+    _drain_ps = scoped.ScopedBlockerTests._drain_ps
+    _stop_ps_host = scoped.ScopedBlockerTests._stop_ps_host
 
     def lease_path(self, topic='fixture'):
         return self.root / f'__patch_drop__/source-edit-locks/{topic}.lock/lease.json'
@@ -43,6 +54,42 @@ class LeaseLifecycleTests(unittest.TestCase):
         result = self.session(topic='other', extra=f'-TargetManifest {ps_quote(other)}')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(path.exists())
+
+    def test_pre_edit_verify_rejects_externally_created_absent_target(self):
+        self.manifest.write_text(json.dumps({'targets': [{'path': 'new.txt', 'sha256': None}]}))
+        path = self.begin()
+        fingerprint = hashlib.sha256(path.read_bytes()).hexdigest()
+        target = self.root / 'new.txt'
+        target.write_text('foreign current bytes')
+        result = self.session(action='verify', extra=(
+            f'-TargetManifest {ps_quote(self.manifest)} -LeaseFingerprint {fingerprint} '
+            '-RequireAbsentTargets'))
+        self.assertEqual(result.returncode, 6, result.stdout + result.stderr)
+        self.assertIn('preimage-changed', result.stdout)
+        self.assertEqual(target.read_text(), 'foreign current bytes')
+        # Existing post-edit callers retain their explicitly separate behavior.
+        legacy = self.session(action='verify', extra=(
+            f'-TargetManifest {ps_quote(self.manifest)} -LeaseFingerprint {fingerprint}'))
+        self.assertEqual(legacy.returncode, 0, legacy.stdout + legacy.stderr)
+
+    def test_fresh_receipt_pins_root_task_and_generation(self):
+        result = self.session(extra=f'-TargetManifest {ps_quote(self.manifest)} -TaskId generation-test -Json')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        receipt = json.loads(result.stdout)
+        lease = json.loads(self.lease_path().read_text(encoding='utf-8-sig'))
+        self.assertEqual(receipt.get('leaseId'), lease['leaseId'])
+        self.assertEqual(receipt.get('root'), str(self.root))
+        self.assertEqual(receipt.get('taskId'), 'generation-test')
+        fingerprint = receipt['fingerprint']
+        ended = self.session(action='end', extra=f'-LeaseFingerprint {fingerprint}')
+        self.assertEqual(ended.returncode, 0, ended.stdout + ended.stderr)
+        self.begin()
+        replacement = self.lease_path().read_bytes()
+        for action in ('verify', 'heartbeat', 'end'):
+            old = self.session(action=action, extra=(
+                f'-TargetManifest {ps_quote(self.manifest)} -LeaseFingerprint {fingerprint}'))
+            self.assertEqual(old.returncode, 3, old.stdout + old.stderr)
+            self.assertEqual(self.lease_path().read_bytes(), replacement)
 
     def test_live_owner_is_not_recovered_and_heartbeat_preserves_fingerprint(self):
         path = self.begin(f'-OwnerProcessId {os.getpid()} -TaskId lifetime-fixture')
@@ -82,6 +129,17 @@ class LeaseLifecycleTests(unittest.TestCase):
             child.wait(timeout=10)
             child.stdin.close()
             child.stdout.close()
+        other_file = self.root / 'unrelated.txt'
+        other_file.write_text('unrelated', encoding='utf-8')
+        other_manifest = self.root / 'unrelated-targets.json'
+        other_manifest.write_text(json.dumps({'targets': [{
+            'path': 'unrelated.txt',
+            'sha256': hashlib.sha256(other_file.read_bytes()).hexdigest(),
+        }]}), encoding='utf-8')
+        disjoint = self.session(topic='unrelated', extra=f'-TargetManifest {ps_quote(other_manifest)}')
+        self.assertEqual(disjoint.returncode, 0, disjoint.stdout + disjoint.stderr)
+        self.assertTrue(path.is_file(), 'disjoint acquisition must leave the dead lease to its own scope')
+        self.assertEqual(path.read_bytes(), before)
         self.begin()
         self.assertNotEqual(path.read_bytes(), before)
         archives = list((self.root / '__patch_drop__/source-edit-quarantine').glob('*/lease/lease.json'))
@@ -97,6 +155,10 @@ class LeaseLifecycleTests(unittest.TestCase):
             result = self.session(extra=f'-TargetManifest {ps_quote(self.manifest)} -OwnerProcessId {child.pid}')
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(self.lease_path().exists())
+            candidate = self.begin(f'-OwnerProcessCandidateId {child.pid}')
+            record = json.loads(candidate.read_text(encoding='utf-8-sig'))
+            self.assertEqual(record['ownerProcessId'], 0)
+            self.assertEqual(record['ownerProcessStartedAtUtc'], '')
         finally:
             child.terminate()
             child.wait(timeout=10)
@@ -179,6 +241,11 @@ class NotebookLifetimeTests(unittest.TestCase):
         return self.fixture.guard_call(*args, **kwargs)
     git = scoped.ScopedBlockerTests.git
     ps = scoped.ScopedBlockerTests.ps
+    # [WHY 2026-10-26] wave22 e123c3f2 패턴 — ps/git이 self._drain_ps/
+    # [WHY 2026-10-26] self._stop_ps_host를 역참조하므로 borrower가 함께 빌려 둔다
+    # [WHY 2026-10-26] (test_borrow_helper_guard BHG-LATENT 해소).
+    _drain_ps = scoped.ScopedBlockerTests._drain_ps
+    _stop_ps_host = scoped.ScopedBlockerTests._stop_ps_host
     assert_ok = notebook.NotebookConcurrencyTests.assert_ok
 
     @unittest.skipUnless(shutil.which('pwsh'), 'PowerShell 7 is not installed')

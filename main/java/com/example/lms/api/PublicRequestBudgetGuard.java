@@ -62,6 +62,31 @@ import java.util.regex.Pattern;
 @Component
 @Order(Ordered.HIGHEST_PRECEDENCE + 20)
 public class PublicRequestBudgetGuard extends OncePerRequestFilter {
+    @Value("${nova.guest-demo.max-questions:10}") private int maxGuestQuestions = 10;
+    @Autowired(required=false) private com.example.lms.assist.ConversateSttBudget guestMoneyLedger;
+    @Value("${nova.guest-demo.daily-ledger:}") private String guestDailyLedger="";
+    protected record GuestMaximumCost(java.math.BigDecimal krw,long maximumSeconds) { }
+    /** Admission requires a verified whole-wire maximum; a fixed reservation is not a bill ceiling. */
+    protected GuestMaximumCost verifiedGuestMaximumCost() { return null; }
+
+    public void validateGuestMoney(String requestHash) {
+        var maximum=verifiedGuestMaximumCost();
+        if(maximum==null||maximum.krw()==null||guestMoneyLedger==null)
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,"guest_cost_unverified");
+        try{guestMoneyLedger.reserveGuestDaily(java.nio.file.Path.of(guestDailyLedger),requestHash,maximum.krw(),maximum.maximumSeconds());}
+        catch(IOException|RuntimeException denied){
+            String reason=denied.getMessage();
+            boolean exhausted="guest_daily_budget_exhausted".equals(reason);
+            throw new ResponseStatusException(exhausted?HttpStatus.TOO_MANY_REQUESTS:HttpStatus.SERVICE_UNAVAILABLE,
+                    exhausted?reason:"guest_budget_unavailable");
+        }
+    }
+
+    /** Guest identity serializes reservations; this guard owns the server-side count ceiling. */
+    public void validateGuestQuestions(int reserved) {
+        if (reserved < 1 || reserved > Math.min(10, Math.max(1, maxGuestQuestions)))
+            throw new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS, "guest_quota");
+    }
 
     private static final Pattern DEEP_PROBE_PREFIX = Pattern.compile(
             "^\\s*DEEP\\s+검색\\s+점검\\s*:\\s*",
@@ -75,10 +100,12 @@ public class PublicRequestBudgetGuard extends OncePerRequestFilter {
 
     @Value("${public.request-budget.max-json-body-bytes:9437184}")
     private int maxJsonBodyBytes = 9 * 1024 * 1024;
-    @Value("${public.request-budget.max-time-budget-ms:120000}")
-    private long maxTimeBudgetMs = 120_000L;
+    @Value("${public.request-budget.max-time-budget-ms:600000}")
+    private long maxTimeBudgetMs = 600_000L;
     @Value("${addons.budget.default-ms:1500}")
     private long defaultTimeBudgetMs = 1_500L;
+    @Value("${chat.run.max-duration-seconds:600}")
+    private long chatRunMaxDurationSeconds = 600L;
     @Value("${public.request-budget.body-read.workers:4}")
     private int bodyReadWorkers = 4;
     @Value("${public.request-budget.body-read.queue-capacity:32}")
@@ -152,11 +179,15 @@ public class PublicRequestBudgetGuard extends OncePerRequestFilter {
     @Autowired(required = false)
     private SearchPolicyEngine searchPolicyEngine = new SearchPolicyEngine();
 
+    @Autowired(required = false)
+    private ai.abandonware.nova.config.NovaOrchestrationProperties novaOrchestrationProperties;
+
     @PostConstruct
     void validateConfiguration() {
         requireConfigured("max-json-body-bytes", maxJsonBodyBytes, 1, 32 * 1024 * 1024);
         requireConfigured("max-time-budget-ms", maxTimeBudgetMs, 1L, 3_600_000L);
         requireConfigured("addons.budget.default-ms", defaultTimeBudgetMs, 1L, 3_600_000L);
+        requireConfigured("chat.run.max-duration-seconds", chatRunMaxDurationSeconds, 1L, 3_600L);
         requireConfigured("body-read.workers", bodyReadWorkers, 1, 64);
         requireConfigured("body-read.queue-capacity", bodyReadQueueCapacity, 1, 1_024);
         requireConfigured("chat.max-message-chars", maxMessageChars, 1, 1_000_000);
@@ -198,14 +229,20 @@ public class PublicRequestBudgetGuard extends OncePerRequestFilter {
     }
 
     private boolean isAssist(HttpServletRequest request) {
-        return conversateEnabled && publicPath(request).startsWith("/api/assist/");
+        return conversateEnabled && (publicPath(request).startsWith("/api/assist/")
+                || publicPath(request).startsWith("/demo/nova/"));
     }
 
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
         long started = System.nanoTime();
-        int bodyLimit = isAssist(request) ? Math.min(maxJsonBodyBytes, 16384) : maxJsonBodyBytes;
+        int assistLimit = switch (publicPath(request)) {
+            case "/api/assist/display/audio/chunk-batch" -> 96 * 1024;
+            case "/api/assist/display/focus/snapshot/result" -> 768 * 1024;
+            default -> 16384;
+        };
+        int bodyLimit = isAssist(request) ? Math.min(maxJsonBodyBytes, assistLimit) : maxJsonBodyBytes;
         if (publicPath(request).startsWith("/v1/tasks/")) bodyLimit = Math.min(bodyLimit, 1024 * 1024);
         traceStart("public_api", "raw_body");
         Long budgetMs = validateTimeBudgetHeader(request, response, started);
@@ -261,10 +298,7 @@ public class PublicRequestBudgetGuard extends OncePerRequestFilter {
                 return;
             }
             long remainingMs = requestBudget.remainingMillis();
-            if (remainingMs <= 0L) {
-                rejectDeadline(response, started);
-                return;
-            }
+            request.setAttribute("public.request.budget.ingressComplete", true);
             TraceStore.put("public.request.budget.bodyBytes", body.length);
             TraceStore.put("public.request.budget.timeBudgetRemainingMs", remainingMs);
             request.setAttribute("chat.admission.bodySha256",
@@ -350,8 +384,10 @@ public class PublicRequestBudgetGuard extends OncePerRequestFilter {
             HttpServletResponse response,
             long started) throws IOException {
         String header = request.getHeader("X-Budget-Ms");
+        // The body-reception policy is independent of accepted-run lifetime.
+        long endpointLimit = maxTimeBudgetMs;
         if (header == null) {
-            long effectiveDefault = Math.min(defaultTimeBudgetMs, maxTimeBudgetMs);
+            long effectiveDefault = Math.min(defaultTimeBudgetMs, endpointLimit);
             TraceStore.put("public.request.budget.timeBudgetMs", effectiveDefault);
             return effectiveDefault;
         }
@@ -370,8 +406,9 @@ public class PublicRequestBudgetGuard extends OncePerRequestFilter {
             rejectHeader(response, "public_time_budget_invalid", started);
             return null;
         }
-        TraceStore.put("public.request.budget.timeBudgetMs", requested);
-        return requested;
+        long admitted = Math.min(requested, endpointLimit);
+        TraceStore.put("public.request.budget.timeBudgetMs", admitted);
+        return admitted;
     }
 
     public void validateChat(ChatRequestDto request) {
@@ -524,27 +561,30 @@ public class PublicRequestBudgetGuard extends OncePerRequestFilter {
                     searchPolicyEngine.tuneVecTopK(ragTopK, searchPolicy));
         }
 
+        ChatQueryCounts queryCounts = projection == null
+                ? new ChatQueryCounts(Math.max(1, searchQueries + 1L), Math.max(1, searchQueries + 1L))
+                : projectedChatQueryCount(request, plan, searchPolicy, webAxisActive, searchQueries);
+        long queryMultiplier = queryCounts.retrieval();
+        long webQueryMultiplier = queryCounts.web();
+        TraceStore.put("public.request.budget.queryMultiplier", queryMultiplier);
+        TraceStore.put("public.request.budget.webQueryMultiplier", webQueryMultiplier);
         long retrievalWork = 0L;
         long branchCount = 0L;
         if (useRag) {
-            retrievalWork = safeAdd(retrievalWork, ragTopK);
-            branchCount = safeAdd(branchCount, 1L);
+            retrievalWork = safeAdd(retrievalWork, safeMultiply(ragTopK, queryMultiplier));
+            branchCount = safeAdd(branchCount, queryMultiplier);
         }
         boolean liveWebSearch = useWeb
                 && request.getSearchMode() != SearchMode.OFF;
         if (liveWebSearch) {
-            retrievalWork = safeAdd(retrievalWork, webTopK);
-            branchCount = safeAdd(branchCount, 1L);
+            retrievalWork = safeAdd(retrievalWork, safeMultiply(webTopK, webQueryMultiplier));
+            branchCount = safeAdd(branchCount, webQueryMultiplier);
         }
         if (precisionSearch) {
-            retrievalWork = safeAdd(retrievalWork, precisionTopK > 0 ? precisionTopK : webTopK);
-            branchCount = safeAdd(branchCount, 1L);
+            retrievalWork = safeAdd(retrievalWork,
+                    safeMultiply(precisionTopK > 0 ? precisionTopK : webTopK, queryMultiplier));
+            branchCount = safeAdd(branchCount, queryMultiplier);
         }
-        long queryMultiplier = projection == null
-                ? Math.max(1, searchQueries + 1L)
-                : projectedChatQueryCount(request, plan, searchPolicy, webAxisActive, searchQueries);
-        retrievalWork = safeMultiply(retrievalWork, queryMultiplier);
-        branchCount = safeMultiply(branchCount, queryMultiplier);
         long modeMultiplier = 1L;
         if (isDeepMode(request)) modeMultiplier = safeMultiply(modeMultiplier, 2L);
         if (Boolean.TRUE.equals(request.getAccumulation())) modeMultiplier = safeMultiply(modeMultiplier, 2L);
@@ -553,22 +593,46 @@ public class PublicRequestBudgetGuard extends OncePerRequestFilter {
 
         int callsPerPhase = liveWebSearch ? ChatApiController.maxWebSearchCallsPerPhase(request.getMessage()) : 0;
         long providerWork;
+        long providerAttemptMultiplier;
         if (projection == null) {
-            long providerBranches = safeMultiply(2L, 2L, callsPerPhase);
-            providerWork = safeMultiply(providerBranches, webTopK, queryMultiplier, modeMultiplier);
-        } else {
-            int hybridAttemptMultiplier = containsHangul(request.getMessage()) ? 12 : 6;
-            providerWork = safeMultiply(callsPerPhase, hybridAttemptMultiplier,
+            // 비투영 경로: 위상당 2개 제공자 레인 × 2회 시도 상한.
+            providerAttemptMultiplier = 4L;
+            providerWork = safeMultiply(providerAttemptMultiplier, callsPerPhase,
                     webTopK, queryMultiplier, modeMultiplier);
+        } else {
+            // 투영 경로: 하이브리드 팜아웃(Naver/Brave 2개 제공자) × 쿼리당 재시도
+            // 상한(maxAttempts≤3) = 6. 한국어 질의는 이중 변형 질의를 가정한 보수
+            // 상한으로 두 배(12)를 둔다.
+            providerAttemptMultiplier = containsHangul(request.getMessage()) ? 12L : 6L;
+            providerWork = safeMultiply(callsPerPhase, providerAttemptMultiplier,
+                    webTopK, webQueryMultiplier, modeMultiplier);
         }
+        TraceStore.put("public.request.budget.providerAttemptMultiplier", providerAttemptMultiplier);
         traceBudget(totalTokens, retrievalWork, providerWork, branchCount,
                 aggregateChatItems(request), requestedWebTopK,
                 Math.max(Math.max(webTopK, ragTopK), precisionTopK), liveWebSearch ? 2 : 0);
         if (retrievalWork > maxRetrievalWork) {
-            reject(HttpStatus.TOO_MANY_REQUESTS, "chat_retrieval_budget_exceeded", started);
+            reject(HttpStatus.TOO_MANY_REQUESTS, "chat_retrieval_budget_exceeded", started,
+                    java.util.Map.of(
+                            "projectedRetrievalWork", retrievalWork,
+                            "maxRetrievalWork", maxRetrievalWork,
+                            "queryMultiplier", queryMultiplier,
+                            "webQueryMultiplier", webQueryMultiplier,
+                            "modeMultiplier", modeMultiplier,
+                            "dominantTerm", dominantRetrievalTerm(
+                                    useRag ? ragTopK : 0,
+                                    liveWebSearch ? webTopK : 0,
+                                    precisionSearch ? (precisionTopK > 0 ? precisionTopK : webTopK) : 0)));
         }
         if (providerWork > maxProviderWork) {
-            reject(HttpStatus.TOO_MANY_REQUESTS, "chat_provider_budget_exceeded", started);
+            reject(HttpStatus.TOO_MANY_REQUESTS, "chat_provider_budget_exceeded", started,
+                    java.util.Map.of(
+                            "projectedProviderWork", providerWork,
+                            "maxProviderWork", maxProviderWork,
+                            "callsPerPhase", callsPerPhase,
+                            "providerAttemptMultiplier", providerAttemptMultiplier,
+                            "queryMultiplier", webQueryMultiplier,
+                            "modeMultiplier", modeMultiplier));
         }
         accept(started);
     }
@@ -630,43 +694,90 @@ public class PublicRequestBudgetGuard extends OncePerRequestFilter {
         }
     }
 
-    private long projectedChatQueryCount(ChatRequestDto request,
+    private record ChatQueryCounts(long retrieval, long web) {
+    }
+
+    private ChatQueryCounts projectedChatQueryCount(ChatRequestDto request,
                                          PlanHints plan,
                                          SearchPolicyDecision policy,
                                          boolean retrievalActive,
                                          int searchQueries) {
         int clientQueries = Math.max(1, searchQueries + 1);
-        if (!retrievalActive) return clientQueries;
+        if (!retrievalActive) return new ChatQueryCounts(clientQueries, clientQueries);
 
+        // 실행 어댑터와 동일한 경로로 플맜 컨텍스트를 한 번만 투영한다 —
+        // 버스트 knob, aggressive 플래그, extremeZ 중칩 파라미터가 같은 우선순위를 따른다.
+        com.example.lms.service.guard.GuardContext projectedContext = null;
+        if (plan != null) {
+            var applier = planHintApplier != null ? planHintApplier
+                    : new PlanHintApplier(new org.springframework.core.io.DefaultResourceLoader());
+            projectedContext = new com.example.lms.service.guard.GuardContext();
+            applier.applyToGuardContext(plan, projectedContext);
+        }
         int planQueries = 2;
         if (plan != null && plan.queryBurstCount() != null && plan.queryBurstCount() > 0) {
             planQueries = Math.max(2, Math.min(32, plan.queryBurstCount()));
+        } else if (projectedContext != null && projectedContext.isAggressivePlan()) {
+            // 버스트 knob 없는 aggressive 플맜은 BraveQueryBurstAspect 기본 cap(18)까지
+            // 확장될 수 있으므로 그 상한을 admission에 반영한다.
+            planQueries = 18;
         }
         int workflowQueries;
         if (request.getSearchMode() == SearchMode.FORCE_LIGHT) {
+            // force_light: 플래너 생략 후 단일 질의 — PRECISION 정책은 slicing/expansion
+            // 없이 cap만 적용해 실행 상한은 1이다.
             workflowQueries = 1;
-        } else if (policy == null) {
-            workflowQueries = 32;
-        } else if (policy.mode() == SearchPolicyMode.OFF) {
-            SearchPolicyEngine engine = searchPolicyEngine == null ? new SearchPolicyEngine() : searchPolicyEngine;
-            workflowQueries = engine.tunePlannerMaxQueries(planQueries, policy);
+        } else if (policy == null || policy.mode() == SearchPolicyMode.OFF) {
+            // apply() 미적용 경로(엔진 실패 또는 OFF): 실행 상한은 플래너 인자
+            // (expand.queryBurst.count, aggressive이면 aspect cap)이다. 종전 상수 32는
+            // 실행 상한이 아니라 admission 과대계산이었다.
+            workflowQueries = planQueries;
         } else {
-            workflowQueries = policy.maxFinalQueries();
-        }
-        if (request.getSearchMode() == SearchMode.FORCE_LIGHT) {
-            workflowQueries = 1;
-        } else {
-            workflowQueries = Math.max(planQueries, workflowQueries);
+            // apply()가 최종 쿼리 수를 maxFinalQueries로 상한하므로 플래너 인자가
+            // 더 커도 실행은 maxFinalQueries를 넘지 않는다 — max() 팩창은 제거한다.
+            // ChatWorkflow and SelfAskSearchBudget permit at most three logical
+            // queries, including AUTO evidence-gap expansion. Reserve that
+            // conservative envelope instead of unexecutable policy fanout.
+            workflowQueries = Math.min(policy.maxFinalQueries(), 3);
         }
         workflowQueries = Math.max(1, Math.min(32, workflowQueries));
+        TraceStore.put("public.request.budget.policyMaxFinalQueries",
+                policy == null ? null : policy.maxFinalQueries());
+        TraceStore.put("public.request.budget.workflowQueries", workflowQueries);
         long projected = Math.max(clientQueries, workflowQueries);
+        // ExtremeZ vector retrieval has independent fanout. Its web adapters share
+        // the request-owned SelfAskSearchBudget with workflow queries, so adding
+        // ExtremeZ variants again to web/provider work charges unexecutable queries.
+        long webQueries = projected;
+        TraceStore.put("public.request.budget.plannedQueries", projected);
+        TraceStore.put("public.request.budget.extremeZQueries", 0);
         if (plan != null && Boolean.TRUE.equals(plan.extremeZEnabled())) {
-            int extremeQueries = plan.queryBurstCount() != null && plan.queryBurstCount() > 0
-                    ? Math.max(1, Math.min(32, plan.queryBurstCount()))
-                    : 12;
+            // 앞에서 투영한 같은 GuardContext를 재사용해 extremeZ 중칩 파라미터도
+            // 실행 어댑터와 동일한 knob 우선순위를 따른다.
+            int direct = projectedContext.planInt("extremeZ.maxSubQueries", -1);
+            int configured = novaOrchestrationProperties == null
+                    || novaOrchestrationProperties.getExtremeZ() == null
+                    ? 6 : novaOrchestrationProperties.getExtremeZ().getMaxSubQueries();
+            int extremeQueries = direct > 0 ? direct
+                    : plan.queryBurstCount() != null && plan.queryBurstCount() > 0
+                        ? plan.queryBurstCount() : Math.max(0, configured);
+            // Preserve the full additive envelope for vector/precision retrieval.
+            TraceStore.put("public.request.budget.extremeZQueries", extremeQueries);
             projected = safeAdd(projected, extremeQueries);
         }
-        return projected;
+        return new ChatQueryCounts(projected, webQueries);
+    }
+
+    /**
+     * 거절 진단용 — 검색 작업량을 지볰한 축을 라벨로만 반환한다.
+     * 값 자체는 이미 projectedRetrievalWork/maxRetrievalWork로 노출된다.
+     */
+    private static String dominantRetrievalTerm(long ragTerm, long webTerm, long precisionTerm) {
+        long best = Math.max(ragTerm, Math.max(webTerm, precisionTerm));
+        if (best <= 0) return "none";
+        if (best == ragTerm) return "rag_topK";
+        if (best == webTerm) return "web_topK";
+        return "precision_topK";
     }
 
     private static boolean containsHangul(String value) {
@@ -1051,6 +1162,8 @@ public class PublicRequestBudgetGuard extends OncePerRequestFilter {
         TraceStore.put("public.request.budget.retrievalWork", null);
         TraceStore.put("public.request.budget.providerWork", null);
         TraceStore.put("public.request.budget.branchCount", null);
+        TraceStore.put("public.request.budget.queryMultiplier", null);
+        TraceStore.put("public.request.budget.webQueryMultiplier", null);
         TraceStore.put("public.request.budget.requestedTopK", null);
         TraceStore.put("public.request.budget.effectiveTopK", null);
         TraceStore.put("public.request.budget.effectiveProviderCount", null);
@@ -1064,6 +1177,8 @@ public class PublicRequestBudgetGuard extends OncePerRequestFilter {
         TraceStore.put("public.request.budget.imageMediaType", null);
         TraceStore.put("public.request.budget.searchPolicyFallback", null);
         TraceStore.put("public.request.budget.searchPolicyFallback.errorType", null);
+        TraceStore.put("public.request.budget.policyMaxFinalQueries", null);
+        TraceStore.put("public.request.budget.workflowQueries", null);
         if ("raw_body".equals(phase)) {
             TraceStore.put("public.request.budget.bodyBytes", null);
         }
@@ -1093,11 +1208,25 @@ public class PublicRequestBudgetGuard extends OncePerRequestFilter {
     }
 
     private static void reject(HttpStatus status, String reason, long started) {
+        reject(status, reason, started, null);
+    }
+
+    private static void reject(HttpStatus status, String reason, long started,
+                             java.util.Map<String, ?> details) {
         TraceStore.put("public.request.budget.accepted", false);
         TraceStore.put("public.request.budget.rejectReason", reason);
         TraceStore.put("public.request.budget.status", status.value());
         TraceStore.put("public.request.budget.elapsedMs", elapsedMillis(started));
-        throw new Rejection(status, reason);
+        Rejection rejection = new Rejection(status, reason);
+        if (details != null) {
+            // 머신 진단 필드만 부가한다 — reasonCode 외 추가 속성은 호출자가 책임진다.
+            for (java.util.Map.Entry<String, ?> entry : details.entrySet()) {
+                if (entry.getKey() != null && entry.getValue() != null) {
+                    rejection.getBody().setProperty(entry.getKey(), entry.getValue());
+                }
+            }
+        }
+        throw rejection;
     }
 
     private static long elapsedMillis(long started) {

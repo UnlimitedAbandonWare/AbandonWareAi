@@ -1,246 +1,189 @@
 # demo-1 Codex Operating Rules
+
+> <!-- LIVESYNC-POINTER-20261116 --> **세션/계정 전환 직후 먼저**: `powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\nninn\grokbot-tools\live-state\Get-LiveState.ps1` 실행(또는 30분 이내 `data/agent-handoff/LIVE_STATE.md` 읽기) → §0 TOOL_MECHANICS 우선. 메모리·핸드오프 팩·채널 헤더의 상한 숫자(Devin 3/5/10/15/20/40, Codex 2/3/5/10/24 등)는 역사 기록이며 상한으로 적용 금지; 라이브 파일 값이 이긴다(2026-11-16 KST 사용자).
+
+Rule lines `- ID: trigger` -> `docs/agents-rules/<ID>.md` unless a path is shown; full index: `docs/agents-rules/MAP.md`.
+
+<!-- MEMSYNC-HOOK v1 -->
+## SHARED MEMORY with Grok Bot (memsync, user 2026-11-09)
+- Session start (with DOT_MEMORY_PACK): `python -B scripts/memsync.py tick --agent dot --print` = merge + read `data/agent-handoff/MEMORY_FOR_DOT.md` + auto-ACK Grok's new entries (맞장구). One call, no SKILL lookup.
+- Learned/decided something Grok must know -> one line in `data/agent-handoff/DOT_OUTBOX.md` (`dot -> grok | DECISION|DONE|ASK | ...`) or `python -B scripts/memsync.py note --agent dot --kind DECISION --text "..."`.
+- Agree/disagree with a Grok entry: `python -B scripts/memsync.py ack --agent dot --id <id> --verdict agree|disagree --text "why"`. `GROK_SESSION_CHANGED.flag` present = Grok switched session; your tick clears it.
+
+<!-- BEGIN DOT-MEMORY-PACK -->
+## STANDING USER DECISIONS (T0/TIER 1, never re-ask)
+- READ FIRST: `data/agent-handoff/DOT_MEMORY_PACK.md` (T1/T2/T3). Logs: `data/agent-handoff/DOT_MEMORY_LOG.md`.
+- 2-tool focus: DB (`db_agent.py`+lmsdb); briefs/queues (`dot_tool_pick.py`, `chan.py`, `devin_dispatch.ps1`, `codex_dispatch.ps1`). No new tools/Kestra.
+- 18180/port restarts are 100% FREE (no ban/CLAIM/announcement; kill only PIDs of this root).
+- Devin `swe-2-1-max` (Free promo `~2026-12-09 17:00 KST`, `reasoningEffort=max`, `swe21_policy.py`; legacy `swe-2-max`/`swe-2-flash-max` kept; `*-lightning`/`--cloud`/paid fallback blocked) = API-first + server ops (`standingTargetDevin=20`, cap `LIVE_STATE.md`); Local = test harness; priority 1) AUTH (`chatgpt-oauth:*`/`gpt-6.2-sol`) 2) paid API.
+- `/chat` user answer priority: ChatGPT OAuth, with SOL 6.2 as the standard role model. Use other approved providers only where the surface policy permits them.
+- Fixes count only when verified on live 18180; MRBD glasses answers: grounding runs, core points only, 0 URLs (`GeminiGateway.java:1341`).
+- Roles (SSOT): Devin = API/server ops; Local = harness/verify; Codex SOL 6.2 = source quality (`gpt-6.2-sol` ultra); Grok Bot = channel/inbox coordination.
+- Away mode default; process-scope BAT Bypass approved; NoGpu.
+- HOLD (fixed list): no `.env/.secrets/auth.json` reads; no git writes; no retry 401/403/429; disallow machine ExecutionPolicy, security, or cert bypass (process-scope BAT Bypass approved); no weakened asserts or test/provider deletion; no fabricated results; backup before edit.
+<!-- END DOT-MEMORY-PACK -->
+## 단순 로컬 작업
+- 내용·대상이 명확한 비제품 텍스트 한 파일과 명시적으로 요청된 단일 Windows 사용자 환경 변수 등록은 현재 세션에서 직접 처리한다. API 키는 기존 등록 스크립트의 `-Open`으로 마스킹 입력을 열고 실제 등록 결과 한 번으로 확인한다.
+- 이 두 작업에는 아래 자동 위임·장기 루프·추가 검증·작업대장 규칙을 적용하지 않는다. 공급자와 연동 의도가 명확하면 별도 등록 지시 없이 등록 상태 확인과 승인된 연동을 시작한다. 키 원문은 검색·위임·인계에서 제외한다. [공통 실행 규칙](docs/agents-rules/DEMO1-LOCAL-QUICK-TASKS.md)
+
+<!-- BEGIN DEMO1-USER-IDEA-PLUS -->
+- 사용자 IDEA는 반드시 반영하고, 더 효율적인 PLUS는 되돌릴 수 있으면 알아서 추가: `docs/agents-rules/DEMO1-USER-IDEA-PLUS.md`
+<!-- END DEMO1-USER-IDEA-PLUS -->
+
+<!-- BEGIN DEMO1-NO-QUESTION-AUTO -->
+- 사용자에게 묻지 말고 기본값 표대로 결정·기록 후 계속(계정/경로/재기동창/lease/기존실패 포함): `docs/agents-rules/DEMO1-NO-QUESTION-AUTO.md`
+<!-- END DEMO1-NO-QUESTION-AUTO -->
+
+<!-- BEGIN DEMO1-TIMEOUT-AUTO-APPROVE -->
+- 데빈 바이브 코딩 승인 질문 금지 + 30초 타임아웃 경과 시 자동 승인 체계: docs/agents-rules/DEMO1-TIMEOUT-AUTO-APPROVE.md
+<!-- END DEMO1-TIMEOUT-AUTO-APPROVE -->
+
+<!-- BEGIN DEMO1-ECONOMY-DEVIN-FIRST -->
+- [2026-11-01 CODEX-ROTATION, 2026-11-19 SOL 6.2 승격] Codex 6.2 SOL 상시 병행(쓰기 3+판정 1, 비겹침 lease·rotation), Devin-first 시간 제한 없음: `docs/agents-rules/DEMO1-ECONOMY-DEVIN-FIRST.md`
+<!-- END DEMO1-ECONOMY-DEVIN-FIRST -->
+
+<!-- BEGIN DEMO1-ROLE-OPT -->
+- Role SSOT (SOL 6.2 + Devin API/server + Local harness): `docs/agents-rules/DEMO1-ROLE-DEVIN-API-LOCAL-HARNESS-SOL61.md` · `DEMO1-ROLE-OPT-20261018.md`.
+- Interactive agy = read-only plan/search/inventory only: `docs/agents-rules/DEMO1-AGY-CONSERVATIVE.md`.
+- Managed intake and model runs use the single `devin_dispatch.ps1` queue. Read host admission from the live dispatcher. It uses provider recovery, CPU, RAM and native slots. Apply each session's allocation to its own plan and manifest. Grok Bot handles triage/status/weekly metrics; legacy `AgyAutoTriggerTick`/sidecar timers retire after Windows path verification.
+<!-- END DEMO1-ROLE-OPT -->
+
+<!-- BEGIN DEMO1-SPLIT-EXEC -->
+- 서버 기동과 URL/헬스체크는 별도 명령(`blocked by policy` 오탐), 런처 `agent_run.cmd` 우선, lease start에 `--health-url` 생략: `docs/agents-rules/DEMO1-SPLIT-EXEC-20261018.md`
+<!-- END DEMO1-SPLIT-EXEC -->
+
+<!-- BEGIN DEMO1-DOC-TIER -->
+- 충돌 시 T0(사용자 확정·코드 앵커, 예: MRBD 600x600) > T1 규칙 > T2 설계 > T3 다른 기기(MRBD geometry 적용 금지) > T4 기록; T0/T1 append-only; 끝에 `python -B scripts/doc_tier_check.py`: `docs/agents-rules/DEMO1-DOC-TIER.md`
+<!-- END DEMO1-DOC-TIER -->
+
+<!-- BEGIN DEMO1-LENS-VISUAL-VERIFY -->
+- meta/receiver.js·index.html·css·렌즈 줄예산 변경은 `node tools\lens_visual_check\lens_visual_check.cjs` 실렌더(600x600 PNG+results.json) 없으면 최대 PARTIAL: `docs/agents-rules/DEMO1-LENS-VISUAL-VERIFY.md`
+<!-- END DEMO1-LENS-VISUAL-VERIFY -->
+
+<!-- BEGIN DEMO1-MRBD-VISUAL-GATE -->
+- MRBD UI 변경은 전·후 `python -B scripts/mrbd_visual_gate.py`(패치 `--patch`) artifact+스크린샷 필수; 화면 결함은 같은 세션 FIX/handoff('관찰만' 금지): `docs/agents-rules/DEMO1-MRBD-VISUAL-GATE.md`
+<!-- END DEMO1-MRBD-VISUAL-GATE -->
+
+<!-- BEGIN DEMO1-CORE-AUTO -->
+## Core auto rules (detail: `docs/agents-rules/`)
+- Public web research: check user ban/direct tool first, rewrite cleanly via `python -B scripts/devin_search_plugin.py research --query "<public question>"` (`docs/kb/DEVIN-PUBLIC-WEB-RESEARCH.md`).
+- AUTO (Self-Ask) default for reversible work; ASK_ONCE irreversible/cost/policy; HOLD real blockers: `DEMO1-VIBE-SELFASK-JUDGE-AUTO.md`, `scripts/codex_question_classifier.py --options` (`--objective`).
+- Think-first protocol: `docs/agents-rules/DOT-THINKING-PROTOCOL.md`; Auth stays `PROTO_OPEN`: `DEMO1-PROTOTYPE-AUTH-LIGHT.md`.
+- SOL 6.2 Desktop subagents: up to 999 active turns & open child threads; shared tree needs lease + lane plan: `docs/agents-rules/DEMO1-CODEX-PARALLEL-LANES.md`.
+- Forbidden git ops: push/pull/fetch/merge/rebase, `add -A`/`add .`/`commit -a`, reset/checkout/restore/stash/clean, remote mutation, history rewrite, secret reads, blanket `:test`. Sole commit: `agent_git_vibe_commit.py`; don't open with `git status` (`DEMO1-GIT-LOCAL-FIRST.md`).
+- Session start: 3+ steps -> `update_plan`/`PLAN:`; inspect via `python -B scripts/dot_tool_pick.py "<ask>" --text` first (`build_codex_context_pack.py`), then read only needed sections in `DEMO1-ROUTING-TABLE.md` (`INDEX.md` full read forbidden): `DEMO1-CODEX-PLAN-SKILL-START.md`.
+- Conflicts/supersedes SSOT: `DEMO1-RULE-SUPERSEDE-LEDGER.md` (runtime conflicts: `data/agent-handoff/LIVE_STATE_CONFLICTS.md`), `agents_md_budget.py check` (AGENTS.md already loaded).
+- Grok Bot takeover: `docs/grokbot-handoff/GROKBOT_PORTING_MANUAL.md` + `docs/GROKBOT_MEMORY_INDEX.md`.
+<!-- END DEMO1-CORE-AUTO -->
 <!-- BEGIN DEMO1-PROJECT-ROOT -->
 ## Project Root (default working directory)
-- **Project Root** for this checkout is exactly `C:\AbandonWare\demo-1\demo-1\src`. Investigate, search, edit, build, Start-RAG, DevWatch, and verification default to this root; relative paths (`Start-RAG.bat`, `scripts\`, `main\java`, `AGENTS.md`, `.agents\skills`) resolve from here.
-- Use a different path only when the user explicitly names one (or a skill names a sibling path for a bounded side artifact). `C:\AbandonWare\demo-1` or `demo-1\demo-1` alone are not the code root.
+- **Project Root** is exactly `C:\AbandonWare\demo-1\demo-1\src`. Investigate, search, edit, build, Start-RAG, DevWatch, verification default to this root; relative paths (`Start-RAG.bat`, `scripts\`, `main\java`, `AGENTS.md`, `.agents\skills`) resolve here. Different path only when the user or a skill's bounded side artifact names one.
 <!-- END DEMO1-PROJECT-ROOT -->
-<!-- BEGIN DEMO1-ANONYMOUS-VIBE-DEFAULT -->
-## Anonymous-first vibe coding
-- Default scope: immediate use/test of core features without login, signup, account provisioning, or role setup — no auth screens/middleware/user tables/role management/auth deps/forced sign-in redirects unless the user explicitly requests an identity-dependent feature; a starter, skill, checklist, or boilerplate is not that request.
-- `demo.interview.enabled` is `false` everywhere (`@Value` defaults + `application-meta-display.yml`): `/` redirects to `/chat`; `/assets/interview/index.html` and `/api/chat/sync` stay anonymously reachable. When `true`, `InterviewDemoFilter` forwards home/chat routes to the interview page and 404-strips login/signup/admin — never broaden the catch-all to `permitAll`; flipping the flag is a product decision, not a hygiene edit.
-- Before changing authentication, trace served page -> client request -> filter/controller -> actual data owner; a legacy template or `auth` filename proves neither dependency nor defect. Reuse the existing anonymous path (still preserves per-client ownership, cross-origin checks, credentials, rate/cost admission, private/admin boundaries); verify with synthetic fixtures only — never real accounts, paid generation, or production data.
-<!-- END DEMO1-ANONYMOUS-VIBE-DEFAULT -->
-<!-- BEGIN DEMO1-OLLAMA-MODEL-LOCK -->
-## DEMO1 Ollama Model Lock (DESKTOP-M5NOV6K)
-- Model SSOT: `docs/API_ROUTING_SPEC.md` + `configs/api-routing.yaml` (installed allowlist, role defaults, banned→alias map). Live truth: `ollama ls`. Do not invent models; prefer free/local → cheap → paid.
-- Before wiring a model into Display conversate, RAG light, or Spring `llm.fast`/`llmrouter.models.light`, run `ollama show <tag>` or `ollama ls`; if missing use the spec's alias map — never silently pull or Spring-default a banned tag. Verify/enforce: `powershell -NoProfile -File scripts/check-model-lock.ps1`.
-<!-- END DEMO1-OLLAMA-MODEL-LOCK -->
-<!-- BEGIN SHARED-PROJECT-RESOURCES -->
-## Project resources at task entry
-- At task entry run `python -B scripts/awx_device_bus.py start` from this device's verified root; inspect the registry reference and `inbox`. Runtime children load shared values through `awx_host_runtime.py`; existing processes require an owned restart.
-- Project values and baselines/recovery stay under `.secrets/`: never print, attach, index, broadly search, commit, upload, or include in agent/provider packets; no credentials in CLI arguments. Keep Codex OAuth, browser cookies, sessions, personal auth files and openssl/opnessl material device-local and unchanged. `.secrets/providers.json` may back manual Notebook work via `scripts/use_project_keys.ps1` (process-local only).
-- Events are immutable files in `data/device-resources/events/<target>/`; `inbox` returns references; an event never grants APPLY. Registries are timestamped observations with TTL; missing/stale = `not_observed`. Executable/config presence never proves MCP/browser auth, remote reachability, or model generation. No paid provider generation at task entry.
-<!-- END SHARED-PROJECT-RESOURCES -->
-<!-- BEGIN DEMO1-AUTONOMOUS-SAFE-WORK -->
-## Vibe coding: autonomous continuation and recovery
-- Within an **unfinished** goal, continue: investigate, choose, implement, verify, repair, advance. Routine files, CLI/build/test work, task-owned processes, useful subagents and connected tools are pre-approved. Preserve explicit review-only, dry-run, do-not-apply and stop requests; never weaken ownership, lease, preimage, credentials, deployment authority or required proof.
-- **When acceptance criteria are met, stop** via `$demo1-goal-complete-stop`: confirm the asked result under the Project Root (and any named URL), concise final, end the turn — no auto-starting the next feature. Recovery stays proportionate (`codex_work_checkpoint.py` + `docs/codex-autonomous-work.md` when useful, not ceremony); suppress optional intermediate reports.
-<!-- END DEMO1-AUTONOMOUS-SAFE-WORK -->
-<!-- BEGIN DEMO1-WORK-LEDGER -->
-## Work Ledger: status, journal, per-change backup (Git-free)
-- Principle: **start = read status + register scope; before each change = preserve current bytes; after = record change + real verification.** Detail SSOT: `.agents/skills/demo1-work-ledger/SKILL.md` (`$demo1-work-ledger`); applies to file-changing work only.
-- Status doc: `docs/PROJECT_STATUS.md` (only overall-status entry point). Journal: `work_journal.py open|note|close`; preimage/recover: `codex_work_checkpoint.py` (failed `begin` = no change starts); status rows: `status_doc.py --expect-sha256`. Unrecorded external change = `미기록 외부 변경`: stop overwrite/restore on that file, never invent author/reason; journal `in_progress` means 진행 여부 미확인, not done.
-<!-- END DEMO1-WORK-LEDGER -->
-<!-- BEGIN DEMO1-AGENT-GUARD-COMMON -->
-## Common Guard Entry Points (Codex / Grok / Devin / Cline)
-- Task entry: `python -B scripts/agent_preflight.py --root .` (MCP `guard_status`). Skill routing: `demo1_vibe_skill_router.py resolve "<ask>"` -> `.agents/skills-intent-index.yaml` (DEMO1-VIBE-SKILL-ROUTER). Path/retry brake: `agent_work_guard.py check|status`.
-- Bounded write/recovery: `codex_work_checkpoint.py apply|restore --run <cycle>` refuses unless the target still equals the recorded preimage/postimage — a mid-work foreign change is a conflict, never a silent overwrite.
-- Recording/handoff: `status_doc.py --expect-sha256`, `run_verified_command.py` (unconfirmed run is never a pass), `work_journal.py handoff`, `awx_session_evidence.py`, `meta_display_db_export.py` (`$demo1-meta-display-db-export`; never live-JDBC the H2 file while the JVM holds it), `codex_home_quarantine.py` hash-bound apply. Watch/cleanup: `agent_session_watch.py` / `Watch-Agents.bat` (`agent-session-watchdog`); `Safe-Cleanup.bat` WhatIf-first (`$demo1-safe-cleanup`).
-- Conditional local Git (this root only, user authorization 2026-09-23): `$demo1-conditional-local-git` / `$demo1-git-secret-guard` / `$demo1-git-vibe-workflow`; one local commit only via `python -B scripts/conditional_local_git.py commit --repo . --message-file <file> --path <owned-path>` after a clean staged scan — allow/forbid lines in `DEMO1-GIT-LOCAL-FIRST`.
-- Hooks are advisory detection only; the checkpoint apply/restore path is the enforcement. A hook or MCP failure must stay visible and the guarded path still refuses when safety is unproven.
-<!-- END DEMO1-AGENT-GUARD-COMMON -->
-<!-- BEGIN DEMO1-STALE-HANDOFF-REFERENCE -->
-## Stale Handoffs And Finished Goals
-- Latest user text wins over older Markdown handoffs, TLS essays, HELLO/DISPLAY TEST baselines, Autolearn cycles, and unselected notebook directives — **reference-only**; on conflict follow the live ask.
-- On goal completion use `$demo1-goal-complete-stop` (`.agents/skills/demo1-goal-complete-stop/SKILL.md`). Prefer improving the living SSOT (`AGENTS.md` + active skills) over pasting historical reports into new sessions.
-<!-- END DEMO1-STALE-HANDOFF-REFERENCE -->
-<!-- BEGIN DEMO1-ASK-STEP-SEARCH -->
-## Ask, Search, Stepwise Delivery
-- Work in small verified steps; avoid oversized unsupervised sweeps. Factual gaps: web-search first (Exa / official docs); if still ambiguous, irreversible, costly, or missing a plugin/login/secret, write a short report naming options and needed plugins, then **ask** before that branch continues.
-- Approved mechanical work inside the current step may proceed; do not re-ask for routine compiles. Goal completion still ends the turn via `$demo1-goal-complete-stop`.
-<!-- END DEMO1-ASK-STEP-SEARCH -->
-<!-- BEGIN DEMO1-GROK-SUBSCRIPTION-REVIEW -->
-## Grok Subscription Review
-- For an explicit Grok request, or a nontrivial counterexample needing a decision-changing independent answer with no reviewer selected, use `$demo1-grok-subscription-review` (`.agents/skills/demo1-grok-subscription-review/SKILL.md`). Its runner needs a fresh Desktop-verified acceptance window; missing/expired evidence keeps generation blocked — no bypass. Tiny edits need no check.
-<!-- END DEMO1-GROK-SUBSCRIPTION-REVIEW -->
-<!-- BEGIN DEMO1-TRIAD-DELIBERATION -->
-## Triad Deliberation And Safe Integration
-- Non-trivial/ambiguous Display/RAG/LLM/API decisions or requested positive/negative/neutral cross-check -> `$demo1-triad-deliberation` (`.agents/skills/demo1-triad-deliberation/SKILL.md`). **Skip** on trivial wording, clear single-seam patches, token-save stops (`$demo1-agent-api-spend-guard`), or when another primary skill owns the seam. One round; **role agreement is not proof** — prefer code/test/live evidence. No paid fanout unless `AWX_AGENT_ALLOW_PAID_MODELS=1`; irreversible/safety constraints never relax.
-<!-- END DEMO1-TRIAD-DELIBERATION -->
-<!-- BEGIN DEMO1-CORE-REQUEST-ROUTER -->
-## Core Request Entry (Display / RAG / LLM)
-- Requests that may change Meta Ray-Ban Display behavior, core RAG/LLM logic, or provider/API wiring start with `$demo1-core-request-router` (`.agents/skills/demo1-core-request-router/SKILL.md`); classify once. One primary skill **per phase**. A pasted brief with independent seams is sequenced by `$demo1-devin-source-orchestrator` — do not force the whole brief onto one skill and do not @ every skill. No long new documents.
-- Docs/skills disagreeing with live vendor APIs or Ollama inventory -> `$demo1-api-spec-drift-guard`. After skill/prompt family edits: `$demo1-skill-family-postprocessor` (and `$demo1-agentic-chat-postprocess` for agentic chat output). Lens output on `$demo1-meta-display-simple-caption`.
-<!-- END DEMO1-CORE-REQUEST-ROUTER -->
-<!-- BEGIN DEMO1-DEVIN-SOURCE-ORCHESTRATOR -->
-## Devin / multi-seam source orchestration
-- Pasted multi-seam source briefs (Devin, Grok, Codex): run `python -B scripts/devin_task_orchestrate.py plan --brief-file <path>` first and follow the returned phases. Hint past-context / "지금부터 새 맥락" / late fallback overwrite -> `$demo1-conversate-hint-context` (input window, not display TTL); Fold other-tab / background listen -> `frontend-display-debug`.
-- Fold wear-test: `devin_task_orchestrate.py capture --role wear --invoke` copies a **redacted** Debug-Meta-Display status into `data/agent-handoff/display-debug/`; read `latest.json` `patchHints` before choosing a write seam. Does not replace work-ledger, lease, preimage, or Debug BAT. Devin paste: `@objective-executor @demo1-devin-source-orchestrator` plus the brief (`.devin/PROMPTS/`).
-<!-- END DEMO1-DEVIN-SOURCE-ORCHESTRATOR -->
-<!-- BEGIN DEMO1-META-RAYBAN-DISPLAY-RUNTIME -->
-## Meta Ray-Ban Display runtime (short)
-- Display/output contract + runtime policy (settings-driven hold/paging/cue-cycle/budgets): SSOT `.agents/skills/demo1-meta-display-simple-caption/SKILL.md` (`$demo1-meta-display-simple-caption`) + always-on layer `.windsurf/rules/meta-rayban-display-runtime.md`. **Live Fold `#lens-display` prefs win over `application-meta-display.yml` factory defaults** (`display-ttl-ms`/`hintHoldUntil` 20 s, `trigger-quiet-ms` 2.5 s, `cooldown-ms` 10 s, `force-after-ms` 180 s — settings-driven knobs persisted via `lensSettings`; never silently clamp; last-page interval shrink forbidden).
-- Live Java/YAML change -> compile then ForceRestart/DevWatch (`$demo1-dev-reload`, DEMO1-SPRING-VIBE-RELOAD); never claim live success from a stale bootRun. Ambiguous Display/RAG/LLM tradeoffs: `$demo1-triad-deliberation` / `$positive-negative-neutral-judge`.
-<!-- END DEMO1-META-RAYBAN-DISPLAY-RUNTIME -->
-<!-- BEGIN DEMO1-BRAVE-DUAL-KEY -->
-## Brave dual-key (Free then Base)
-- `BRAVE_API_KEY_FREE` first up to `gpt-search.brave.monthly-quota` (default 2000/month); then same-host Brave **base** via `BRAVE_API_KEY` only — free-quota exhaustion promotes to base, never disables Brave nor jumps to Naver. `BRAVE_SUBSCRIPTION_TOKEN` is a retired env name (never read/alias/fail over); keep header `X-Subscription-Token` with the selected key; `NAVER_*` is not Brave. Contract: `docs/codex/BRAVE_FREE_TO_BASE_ROUTING_DIRECTIVE.md`.
-<!-- END DEMO1-BRAVE-DUAL-KEY -->
-<!-- BEGIN DEMO1-CONVERSATE-HINT-EVIDENCE -->
-## Conversate hint evidence (Fold6 / Meta Display)
-- Hints stuck on fixed refusal text, wiped after empty search, or stable questions pushed into retrieval -> `$demo1-conversate-hint-evidence` (FAST for concepts; evidence routing for current/private/high-stakes; never invent citations). Hints **drag old topics** / past-context input window or late-response discard -> `$demo1-conversate-hint-context` (not hint-target-chars / display TTL).
-- After green focused tests, if the user self-verifies live, stop (`$demo1-agent-api-spend-guard`). Do not restart an unowned 18180/Fold6 server without explicit approval.
-<!-- END DEMO1-CONVERSATE-HINT-EVIDENCE -->
-<!-- BEGIN DEMO1-NOVA-FOCUS -->
-## Nova Focus ('노바' wake-word focused conversation)
-- `노바` focused-conversation mode (Conversate transcript -> focus UI on Fold + lens -> persistent room -> sequential answers -> idle auto-close) -> `$demo1-nova-focus` (`.agents/skills/demo1-nova-focus/SKILL.md`); spec `agent-prompts/nova-focus/` (Text-Flow addendum supersedes the base doc's paged-answer + first-render-timer design).
-- Focus answers are a separate `focus` wire field — never `hint`; followup-idle starts at `presentation_done`. General hint TTL/paging/`ld-*` and `hintsEnabled` stay untouched.
-<!-- END DEMO1-NOVA-FOCUS -->
-<!-- BEGIN DEMO1-INVISIBLE-EYE-AUTO -->
-## Desktop Request Routing
-- For every new Desktop instruction, classify scope; use `$demo1-invisible-eye` (`.agents/skills/demo1-invisible-eye/SKILL.md`) for unexplained behavior, hidden activation conditions, duplicate actions, provider/runtime contradictions, or virtualization boundaries. Implementation requests still carry findings through the source-owner gate to the smallest verified patch — do not stop at an analysis report.
-- Automatic skill selection authorizes no unrelated source edits and bypasses no ownership/lease/preimage/credential/verification rules.
-<!-- END DEMO1-INVISIBLE-EYE-AUTO -->
-<!-- BEGIN DEMO1-SOURCE-DIRECTIVE-AUTO -->
-## Desktop Source Directive Auto-Execution
-- An exact SourceDirective (pasted/pointed, or authorized opted-in automation) -> `$demo1-desktop-canonical-goal-intake` (`.agents/skills/demo1-desktop-canonical-goal-intake/SKILL.md`). Continue to the smallest verified patch under existing authorization; preserve explicit review-only/dry-run/do-not-apply.
-- Prove the exact packet, canonical root, and active sourceSets, then use the existing owner lease/preimage/verification/rollback guard. A filename, ACK, or incoming Notebook APPLY never authorizes mutation; resolve from the current task or its explicit handoff pointer — never newest directory entry; one directive at a time. Fully verified standalone Markdown directive -> `$demo1-completed-directive-cleanup`. Commits/pushes/deploys/DB/credential/public-API changes keep explicit-authorization rules.
-<!-- END DEMO1-SOURCE-DIRECTIVE-AUTO -->
-<!-- BEGIN DEMO1-META-DISPLAY -->
-## Meta Ray-Ban Display Tasks
-- Meta Display webapp / Display-to-RAG implementation -> `$demo1-meta-display-webapp` (`.agents/skills/demo1-meta-display-webapp/SKILL.md`); continuation via `scripts/next_step.py --root .`. Display roles: `$demo1-meta-display-resume` (intake/status), `$demo1-meta-display-sync-client` (E1/E2 + tests), `$demo1-meta-display-verification` (E3/E4 live proof) — keep local client, real sync, Simulator, public HTTPS, hardware proof separate.
-- Lens content -> `$demo1-meta-display-simple-caption` (proven display-test-01 surface); mic/controls/settings on Fold6/web; ACK/CONNECTED is not lens proof; never mix DAT, official Web App, and custom relay fixes in one change. Java/Spring edits reaching live -> `$demo1-dev-reload` + DEMO1-SPRING-VIBE-RELOAD.
-<!-- END DEMO1-META-DISPLAY -->
-<!-- BEGIN DEMO1-SPRING-VIBE-RELOAD -->
-## Spring / Start-RAG vibe reload (Java changes must rebuild)
-- Runner: `Start-RAG.bat` -> `scripts/start_rag_stack.ps1 -MetaDisplay -ForceRestart -DevWatch -OpenBrowser`. Ports `18180`/`18181`/`18182`; profile `local,meta-display`. **Spring fact:** a running JVM keeps the old classpath — editing `.java` does not update what executes. This repo uses **DevWatch**, not `spring-boot-devtools`.
-- After changes under `main/java` or active `main/resources`: wait for `[DEV-RELOAD] socket ready` in `var/dev-reload/dev-reload.log`, or run `start_rag_stack.ps1 -MetaDisplay -ForceRestart`. **Forbidden as proof:** restarting only the old PID; previous `build/` outputs without `:compileJava`/`:processResources`; `-CheckOnly` or HTTP 200 on the old process; a second Meta Display Spring on the same ports. SSOT: `$demo1-dev-reload`.
-<!-- END DEMO1-SPRING-VIBE-RELOAD -->
-<!-- BEGIN DEMO1-SERVER-LIFECYCLE-VERIFY -->
-## Server start/stop + post-edit live verification
-| BAT | invokes | controls |
-|---|---|---|
-| `Start-RAG.bat` | `scripts/start_rag_stack.ps1 -MetaDisplay -ForceRestart -DevWatch -OpenBrowser` | dev runtime 18180/18181/18182 (`local,meta-display`) |
-| `Close-RAG.bat` | `scripts/stop_rag_stack.ps1 -MetaDisplay` | dev runtime + restart watchers only |
-| `Start-Meta-Display.bat` | `scripts/start_rag_stack.ps1 -MetaDisplay -Wear -OpenBrowser` | wear runtime (own role; no ForceRestart/DevWatch) |
-| `Close-Meta-Display.bat` | `scripts/stop_rag_stack.ps1 -MetaDisplay -Wear` | wear runtime only |
-- **Autonomous recycle:** without asking, run the Close/Start pair of the task's target server to prove edits live; recycle only affected roles (never restart wear for a RAG-only edit). BAT-managed servers are task-managed even when user-started; explicit "keep running"/"no restart" wins. Close BATs keep the other role, siblings, shared Ollama, unproven processes — never kill java/node by name or port. `Start-Meta-Display.bat` reuses a running wear runtime (`springReused=true`) — `Close-Meta-Display.bat` first for wear-side proof.
-- **Freshness proof:** `var/rag-launcher/<ts>-*/result.json` (`status=ready`, `springReused=false`), `spring-owned.json`, armed `[DEV-RELOAD] socket ready`, real endpoint responses — compile success, BAT exit, changed PID, `-CheckOnly`, or old-process HTTP 200 prove nothing. Protected-runtime refusals (`meta-display-wear-runtime-protected`, `launcher-already-running`) are not failures — check port ownership first. Detail: `$demo1-dev-reload` / `$start-rag-reload`.
-<!-- END DEMO1-SERVER-LIFECYCLE-VERIFY -->
-<!-- BEGIN DEMO1-DEBUG-ENTRYPOINTS -->
-## Debug entry points (Debug-RAG / Debug-Meta-Display)
-Thin wrappers over `scripts/debug_rag_stack.ps1` (`-Role dev|wear`); same targets as the matching Start/Close pair, never a second runtime path. Default `status` is read-only; no verbose without a symptom. Detail: `.agents/skills/demo1-toolchain-auto-select/SKILL.md` + `$demo1-evidence-debugging`.
-- `-Action verify` = one-call post-edit judgement (exit 0/3/6; schema `awx.debug.verify.v2` separates tool-ran vs target-verified — unrun checks stay `skipped|blocked|not_observed`, never a pass). `tail`/`threads`/`jfr`/`restart -Loggers` per `-Action help`; restore normal settings after (matching Close BAT; `status` shows `verboseLogging=absent`).
-- **Wear-test:** `capture --role wear --invoke` (DEMO1-DEVIN-SOURCE-ORCHESTRATOR) — timestamps/counts/hashes only, never transcript text or API keys. Debug-started servers close with the matching Close BAT; shared Ollama is never stopped.
-<!-- END DEMO1-DEBUG-ENTRYPOINTS -->
-<!-- BEGIN DEMO1-AGENT-PORT-LEASE -->
-## Agent dynamic port lease
-- Parallel agent servers lease a free port through `scripts/agent_port_lease.py` (`Agent-Port.bat`). Contract: `port.acquire → process.start → health.check → debug.trace → verify → process.stop → port.release`. `--owner`/`--session` required; stop/release touch only that owner/session's pid and lease. Meta Display ports 18180-18182 stay on the Start/Close/Debug BATs. Skill: `$demo1-agent-port-lease`.
-<!-- END DEMO1-AGENT-PORT-LEASE -->
-<!-- BEGIN DEMO1-TOOLCHAIN-AUTO-SELECT -->
-## Toolchain auto-select (vibe verify loop)
-- Detect markers under Project Root, pick the smallest matching tool, verify, reuse — never install linters/formatters/test runners/frameworks when an in-repo equivalent exists. Gradle primary (`gradlew.bat`, Java 17, Spring Boot 3.3.x; no Maven); Node only under `frontend/package.json`.
-- **Select:** `*.java`/active config -> DevWatch or ForceRestart (`[DEV-RELOAD] socket ready`); unit seam -> `.\gradlew.bat test --tests <Fqcn>`; compile-only -> `:compileJava -x test` +`:processResources`; `frontend/` -> `npm run lint`/`npm test`; named subsystem -> matching `verify_*`/`smoke_*`. No success claim from `-CheckOnly` or an already-up port. Detail: `.agents/skills/demo1-toolchain-auto-select/SKILL.md`.
-<!-- END DEMO1-TOOLCHAIN-AUTO-SELECT -->
-<!-- BEGIN DEMO1-ASSET-PRESERVATION -->
-## Goal Asset Preservation
-- For goal-driven work that could remove/disable/replace/consume/transfer assets or dependencies, use `$demo1-goal-asset-preservation` (`.agents/skills/demo1-goal-asset-preservation/SKILL.md`). Preserve needed capabilities, unique data, recovery paths, and affected users; inactivity alone does not make an asset surplus. Ordinary wording edits need no inventory.
-<!-- END DEMO1-ASSET-PRESERVATION -->
-<!-- BEGIN DEMO1-BUILD-PRUNE-RULE -->
-## Build artifact prune (pre-approved)
-- `build/` under this root is pure Gradle/verification output — never source. Deleting subdirectories of `build/` via `scripts/prune_build_artifacts.ps1` (default `-Days 7`, or `-DryRun`) is **pre-approved** (no lease/checkpoint/confirmation for that path).
-- Scope limit: only directories **inside** `build/` selected by the script's age filter — never `main/`, `app/`, `src/`, `scripts/`, `data/agent-handoff/`, or hand deletion outside the script. `var/` is NOT covered (live launcher/runtime state).
-<!-- END DEMO1-BUILD-PRUNE-RULE -->
+<!-- BEGIN DEMO1-PRIMARY-SURFACE -->
+## Primary surface (judge all "chat works"/boot verdicts here)
+- Primary surface = main `/chat` chat-ui — public `https://abandonwareai.kro.kr/chat`, local `http://127.0.0.1:18180/chat`; SSOT `docs/PRIMARY_SURFACE.md`. Interview page (`static/assets/interview/*`) = local debug-only; auxiliary evidence, never a main-surface verdict.
+<!-- END DEMO1-PRIMARY-SURFACE -->
 
-## Concurrent Desktop and Notebook Editing
-- Source coordination is **target-scoped**: independent sessions may edit different declared files in the same checkout; a dirty tree, another worktree, an unrelated source session, or a Git file-inventory reader is not a repository-wide stop. Sessions reserve normalized target paths, not the whole repository.
-- Desktop source edits: `__patch_drop__/source_edit_session.ps1 -Action begin` with nonempty `-TargetManifest` `[{path, sha256}]` (`sha256: null` = new file); `-Action verify` with the same manifest immediately before the exact patch; release only the owned session — keep acquisition+verify+`apply_patch` in one caller via `scripts/guarded_source_edit.js`. Lease lifecycle, heartbeat, dead-owner quarantine, `bind-scope`, `reservePaths`: `.agents/skills/scoped-blocker-recovery/references/lease-lifecycle.md`. TTL/dir-age never authorizes deleting a lock; never kill unrelated processes or remove their locks; never overwrite a concurrent writer's hunk.
-
-<!-- BEGIN DEMO1-DEVIN-MULTI-SESSION -->
-## Multiple Concurrent Devin Sessions
-The user routinely runs **several Devin sessions in parallel against this checkout**. Session isolation rules govern only isolation, collision handling, and close-out hygiene; they never widen default scopes or relax ownership, preimage, lease, or verification gates.
-- **Unique scope + one journal per session:** own taskId, declared targets, checkpoint root, `--agent devin-<session-name>`; keep the full returned taskId for its lifetime; write only your own `journal.json` — never note/close a sibling's, never read a foreign `in_progress` as done. Cycle dirs, `decision.json`, `goalId` are per-session. Before any write, inventory active lanes (`work_journal.py list --active`, `source_edit_session.ps1 -Action status`, `data/agent-handoff/codex-autonomy/` cycle dirs).
-- **Leases are per session and per target:** `-Action begin` with your own `-TargetManifest`; never impersonate another owner. A foreign live lease on an overlapping target = **skip that file, continue independent work** — never delete/override/steal, never a repo-wide stop; stale-looking locks go only through the dead-owner quarantine procedure. **Target overlap is the collision, not the sessions.**
-- **Mid-work drift:** re-read each declared file immediately before editing; on changed bytes since the `begin` preimage, hold **only that file** via the checkpoint `hold` path — never force-restore over another writer's hunk. PatchDrop duty is singular (one `desktop-consumer`); shared runtime/build caches are single-owner (`AWX_SPLIT_BUILD_OUTPUTS`/`AWX_BUILD_HOST_ID` in force); wear-runtime port protection applies across sessions.
-- **Report-only sessions** still journal + checkpoint before editing existing files (new-file-only: `sha256: null`). **Session metadata** is reference-only and device-local — never authorization, never copied into patches/prompts, never mutated; a sibling's claim is a lead to verify, never evidence.
-<!-- END DEMO1-DEVIN-MULTI-SESSION -->
-<!-- BEGIN DEMO1-DEVIN-DIRECTIVE-LOOP -->
-## External-Agent Directive Loops (Devin report ↔ follow-up directive)
-- Devin work-report reply or source-fix directive drafting -> `$demo1-devin-directive-loop` (`.agents/skills/demo1-devin-directive-loop/SKILL.md`); classify DRAFT / REVIEW / CLOSE once per turn. REVIEW replies are **delta-only** — challenge only unproven evidence tiers or fresh contradictions; never re-audit verified items or widen scope.
-- Close-out is durable: results land in `docs/PROJECT_STATUS.md` via `scripts/status_doc.py`; instruction changes land in AGENTS.md/skill BEGIN/END markers — no resurrecting pre-fix instructions (DEMO1-STALE-HANDOFF-REFERENCE). Pitfalls: the skill's `references/review-loop-patterns.md`.
-<!-- END DEMO1-DEVIN-DIRECTIVE-LOOP -->
-
+<!-- BEGIN DEMO1-RULES-INDEX -->
+- 카테고리별 규칙 ID: `docs/agents-rules/AGENTS-INDEX.md` — 해당 카테고리만 읽는다. 진입 필수 7개 묶음은 압축 카드: `docs/agents-rules/DEMO1-ENTRY-CARD.md`. 긴 세션·압축: `$demo1-codex-context-compaction`.
+- Even G2/G1 안경 수정 규칙(8초컷·120-250자·0 URLs): `docs/agents-rules/DEMO1-G2-EVEN-REALITIES-TIMEOUT-GUARD.md` (KB: `docs/kb/even-g2-add-agent-guide-ko.md`)
+- 동시 편집 조정·lease 규칙 — 상세: `docs/agents-rules/SECTION-concurrent-desktop-and-notebook-editing.md`
+- Computer Use 플러그인·Ollama/로컬 LLM 자동 시작 — 상세: `docs/agents-rules/SECTION-codex-computer-and-environment-autostart.md`
+- AutoLearn handoff 확인·train_rag.jsonl SoT — 상세: `docs/agents-rules/SECTION-autolearn-handoff-review.md`
+<!-- END DEMO1-RULES-INDEX -->
 ## Runtime Boundary And Active Runtime Map
-- Treat the active runtime surface as evidence, not memory. Reconfirm Gradle settings and sourceSets before editing.
-- Default backend owner: root `main/java` and `main/resources`. Default `:app` owner: `app/src/main/java_clean` and `app/src/main/resources`. Treat `project/src/main/java`, `app/src/main/java`, `demo-1`, `lms-core`, backups, archives, and generated build outputs as inactive/reference unless Gradle evidence proves otherwise.
-- Canonical seams, alias warnings, entry/boot guards (ExtremeZ, Overdrive, DPP, fusion/CVaR, CFVM, time-budget, PII case-sensitivity, fail-soft providers, PromptBuilder boundary): `.agents/skills/demo1-rag-strategy-orchestration/references/strategy-map.md` — read before patching any of them.
+- Active runtime/test = root `main/java`, `main/resources`, `src/test/java` — reconfirm Gradle sourceSets before editing; root `main/java` and `main/resources` are canonical; `app/src/main/java_clean` and `app/src/main/resources`, and `project/src/main/java`, are inactive/reference. Seam map (archived snapshot): `data/agent-handoff/codex-autonomy/devin-config-optimization-apply-20260919-8aec0fa1/cycle-03-agents-md-reduction/before/.agents/skills/demo1-rag-strategy-orchestration/references/strategy-map.md`.
 
 ## Desktop / Mac Mini / Notebook Workspaces
-- Desktop original/final verification area: `C:\AbandonWare\demo-1\demo-1\src`. PatchDrop/local-worktree is the default for Mac mini producers and Notebook evidence-only work; non-guarded edits belong in separate worktrees/clones on dedicated `agent/<node>/<topic>` branches.
-- Notebook reads use canonical `Y:\`; `SMB_ACCESS`/audit-only outputs keep `canonicalWorkspace=Y:\` with `sourceWriteRoot=null` + `authorizedMutation=false` — a canonical workspace is not write authorization. Backing identity: `scripts\verify_ydrive_backing_identity.ps1` (`backingShareIdentityVerified`); mismatch/missing = `smb-root-identity-changed` -> `HOLD`. An authorized Notebook direct edit emits `YDRIVE_SMB_GUARDED_DIRECT`: run `$demo1-macsrc-smb-direct-patch` from `Y:\` with declared relative targets; never redirect source or patch traces to OneDrive.
-- PatchDrop exchange goes through `__patch_drop__\`; apply in Desktop only after diff, secret scan, checksum, `git apply --check`, command-evidence review; contract: `$patchdrop-safe-patch-orchestrator`. Check concurrency evidence first (`source_edit_session.ps1 -Action status -TargetManifest`, pending `.patch`, preimage hashes); a bare `.git\index.lock` is not a global stop — classify conflicts lane-locally. Multi-machine builds: keep `AWX_SPLIT_BUILD_OUTPUTS`/`AWX_BUILD_HOST_ID`; isolate `GRADLE_USER_HOME` and host-local `--project-cache-dir`.
+- Desktop original/final verification area is the Project Root `C:\AbandonWare\demo-1\demo-1\src`; local Desktop work requires no `Y:\` mapping, SMB share, or backing-share identity evidence.
+- SMB-direct and PatchDrop gates apply only to explicitly selected shared-source or PatchDrop workflows. In an explicitly selected Notebook SMB workflow, the canonical `Y:\` tree is a mapped shared target; verify backing-identity SHA-256 before any write to that target; producer clones can use the share without writing the Desktop canonical source; `YDRIVE_SMB_GUARDED_DIRECT` carries no source-write or fallback authorization and restricts the application-source write destination, not access.
+- `MACSRC_SMB_DIRECT` is a compatibility input only; Accept it internally only; user-facing output must not echo it.
+- Require a declared target set, current boundary evidence, shared source lease, preimage verification immediately before `apply_patch`, focused verification, postimage hashes, count-only secret results.
+- HOLD on index lock, changed preimage, lease collision, reparse traversal, secret risk, or failed verification; backing-share identity mismatch blocks only an explicitly selected SMB target.
 
 ## Safe Patch Rules
-- Patch only the confirmed blocker with the fewest files and lines needed. Do not add duplicate wrappers, helpers, routes, shadow implementations, or new orchestration frameworks.
-- Preserve existing property names and secret flow. Do not rename, delete, normalize, or restructure any `openssl` or `opnessl` key/value/name.
-- Keep Spring Boot on the existing repo version. Keep every `dev.langchain4j` dependency exactly on `1.0.1`; stop and report if Gradle evidence shows mixed, beta, or non-`1.0.1` LangChain4j versions.
-- Do not graft code from archives, SQL backups, UAW files, or memory unless the file is part of the active sourceSet and the current task proves it is required.
+- Patch only the confirmed blocker with fewest files/lines; no duplicate wrappers/helpers/routes/orchestration frameworks; no grafting from archives/backups/UAW/memory outside the proven active sourceSet.
+- Preserve existing property names and secret flow; never rename/delete/normalize `openssl`/`opnessl` material. Keep Spring Boot on the existing version and every `dev.langchain4j` dependency exactly on `1.0.1` (2026-10-13 dependency-compat pin; no upgrade without a dependency-compat brief).
 
 ## Prompt, Search, And Provider Hygiene
-- Final RAG prompt construction must stay on `PromptBuilder.build(PromptContext)` or the existing equivalent prompt boundary — no ad hoc string concatenation in ChatService paths.
-- Optional external providers must fail soft when credentials are missing, blank, dummy, `test`, `changeme`, `sk-local`, or unresolved `${...}` placeholders: provider disabled state, explicit `disabledReason`, no outbound call, redacted diagnostics.
-- Never emit fake search results. Classify empty provider output separately from after-filter starvation, timeout, rate limit, provider-disabled, and missing-key states.
+- Groq API is retired. Do not register its models or credentials, enable its endpoints, add routes or fallbacks, or restore them from old instructions, profile snapshots, or session notes. Keep existing xAI Grok CLI execution, scheduling, and Devin coordination supported. Keep defensive redaction and stale-configuration rejection for retired credentials and endpoints.
+- RAG prompt construction stays on `PromptBuilder.build(PromptContext)` (or the existing equivalent) — no ad hoc string concatenation in ChatService paths.
+- External providers must fail soft on missing/dummy creds (`disabledReason`, no outbound provider call, redacted diagnostics); classify empty vs starvation/timeout/rate-limit/disabled/missing-key. Never emit fake search results.
+- Search registration and fallback use reviewed structured APIs. DuckDuckGo is retired across direct adapters, explicit selectors, fallbacks, and metasearch engine lists. See [API routing](docs/kb/api/API_ROUTING.md).
 
-## Codex Computer And Environment Autostart
-- Prefer PowerShell, repo scripts, and file APIs first; Computer Use plugin only when shell/file APIs are insufficient or explicit UI evidence/control is needed. Ollama/local LLM startup: existing `LocalLlmProcessManager` + `LOCAL_LLM_ENABLED`/`LOCAL_LLM_AUTOSTART`/`OLLAMA_HOST`; start wording `ollama serve`; persistent env writes only when the user asked; never persist or print raw keys/tokens/headers/cookies/env dumps; prove autostart with command output.
+## Antigravity 계정 보호 (2026-12-01)
+
+- 사용자는 공식 Antigravity IDE·CLI에서 직접 작업한다. 공식 문서가 안내하는 직접 스크립팅·CI는 해당 인증 유형과 정책을 따른다.
+- Codex, Devin, Grok, 제품 서버, MCP, 스케줄러와 복구 도구는 Antigravity를 하위 실행기로 시작하거나 그 OAuth 자료를 읽기·복사·재사용하지 않는다. 헤드리스 옵션, stdin, 래퍼, 로컬 프록시, 계정 자동 전환 및 한도 우회에도 적용한다.
+- 이미 열린 Antigravity 창에도 외부 도구가 자동으로 입력·붙여넣기·제출하지 않는다. 지시서는 사용자가 공식 세션에서 직접 연다.
+- 외부 자동 배정은 기존 관리 큐의 Devin·Codex/SOL 레인으로 진행한다. Antigravity 검토에는 orchestra_paste.py --id <signal-id> --agent agy로 지시서를 만들고 사용자가 공식 세션에 인계한다. 응답은 원래 신호에 연결된 산출물로 회수한다.
+- Antigravity↔Codex 개발 인계에는 `demo1-swe21-sol-orchestrator`와 `orchestra_paste.py --continuation`을 사용한다. 정본·작업 ID·파일 해시·검증을 대조하고 편집에는 기존 쓰기 게이트를 적용한다. 사용자가 선택한 네이티브 오케스트레이터를 존중하며 작업·실행 근거·가용성에 따라 역할과 외부 협업 필요성을 판단한다.
+- 인증·접근·한도 실패(401/403/429)는 재전송, 계정 변경, Antigravity 실행 복구를 유발할 수 없다. 검증은 정적·격리 검사로 한다. 신규 유료 API는 별도 승인을 받는다.
 
 ## Skill And Prompt Routing
-<!-- BEGIN DEMO1-VIBE-SKILL-ROUTER -->
-- Every vibe/daily ask starts by resolving ONE primary skill: `python -B scripts/demo1_vibe_skill_router.py resolve "<user text>"` (`$demo1-vibe-skill-router`); SSOT is `.agents/skills-intent-index.yaml` — add/fix intents there, not in ad-hoc prompt lists. Listing 5+ `@skill` mentions in one directive is a routing failure, not thoroughness.
-- `forbid_families` (`counter-evidence`, `macsrc-patchdrop`, `triad`) stay off the default path unless the user's own wording names them. `demo1-core-request-router` is a delegation target for classified phases, not the vibe default scatter. No match (`intent: null`) = proceed without a skill; never force one.
-<!-- END DEMO1-VIBE-SKILL-ROUTER -->
-<!-- BEGIN DEMO1-ADAPTIVE-RULE-LAB -->
-- For semantic organization of skills/rules/directives or a bounded measured experiment, use `$demo1-adaptive-rule-lab` (sidecar `.agents/skills/semantic-catalog.yaml`; the typed routing index stays authoritative). Similar names or low usage never authorize merging/deletion — promote shared rule changes only from frozen, comparable, independently verified improvement through the existing source-owner workflow.
-<!-- END DEMO1-ADAPTIVE-RULE-LAB -->
-- Repeated HOLD / index lock / partial GPU failure -> `$scoped-blocker-recovery`; HOLD stays dependency-scoped. Keep this root file to durable repository rules: read `.agents/skills/INDEX.md` only when a specialized workflow is needed; long execution prompts stay under `agent-prompts`; do not load the whole index for ordinary narrow work.
-- Select exactly one primary route **per phase**; add a second guard only when independently required. A pasted brief with two independent seams uses `$demo1-devin-source-orchestrator` to sequence phases — not a duplicate route. Route identity = `(kind, canonicalId)`; same-namespace duplicates/collisions fail; verify every route's `source`/`pairedArtifact` against actual repo-relative paths.
-- Before application-source mutation, the target-scoped source-owner/lease/preimage/protected-setting/factual checks are mandatory. `$demo1-source-edit-three-way-preflight` is optional review — not a routine prerequisite. Named gates: `$demo1-macsrc-smb-direct-patch` (authorized `Y:\` work), `$patchdrop-safe-patch-orchestrator` (PatchDrop routing), `$demo1-subsystem-patch-directive` (S01-S08 bodies), `$demo1-cross-subsystem-guard` (2+ S01-S08 seams), `demo1_notebook_desktop_goal_handoff` (Notebook -> Desktop GoalContract).
+- Repeated HOLD / index lock / partial GPU failure -> `$scoped-blocker-recovery`; HOLD stays dependency-scoped. Read `.agents/skills/INDEX.md` only when a specialized workflow is needed; Select exactly one primary route; Add one extra guard only when independently required; do not load the whole index for ordinary read-only, Markdown-only, or narrow local edits; When a closer repository preflight or review exists, use it as the sole review and do not stack a global review.
+- One primary route per phase; multi-seam briefs -> `$demo1-devin-source-orchestrator`. Before application-source mutation: owner/lease/preimage/protected-setting checks mandatory; gates `$demo1-macsrc-smb-direct-patch`, `$patchdrop-safe-patch-orchestrator`, `$demo1-subsystem-patch-directive`, `$demo1-cross-subsystem-guard`.
+- Before application-source mutation, run exactly POSITIVE_QUERY, NEGATIVE_QUERY, NEUTRAL_QUERY through `$demo1-source-edit-three-way-preflight` and require stable `APPLY`; Do not trigger this gate for read-only, Markdown-only, or test-only work.
 
 ## PatchDrop Bundle Rules
-- Full producer/consumer contract — complete-bundle parts, exactly one active cumulative `<slug>-v3` per slug, `sourceIsolation` fail-closed promotion, nested-bundle promotion, MISSING_PATCH/MISSING_REPORT handling, applied/rejected moves after Gradle verification: `$patchdrop-safe-patch-orchestrator` (`.agents/skills/patchdrop-safe-patch-orchestrator/SKILL.md`).
-- Never choose a PatchDrop patch by newest timestamp; an ambiguous queue = `patch-drop-pending`. Acquire the source-edit lease as `desktop-consumer` before applying a top-level bundle. Run `__patch_drop__/janitor_inventory.ps1` first.
-
-## AutoLearn Handoff Review
-- Before patching AutoLearn failures, read `data/agent-handoff/codex/{manifest.json,cycles.jsonl,rejected.jsonl}` (`accepted.jsonl` = supporting only); as of 2026-09-19 all absent — if still absent report `evidence_needed`, no substitutes.
-- `train_rag.jsonl` is the file-backed training SoT (`data/train_rag.jsonl` currently absent; the bundled resource copy is not live). Vector DB rows are staged shadow until promoted. Never overwrite raw JSONL while diagnosing; reports go under `data/agent-handoff/codex/report/`; source fixes stay on existing UAW seams.
+- Bundle contract (parts, one active `<slug>-v3`, sourceIsolation, apply/reject after Gradle verify): `$patchdrop-safe-patch-orchestrator`. PatchDrop v3 allows exactly one active top-level cumulative patch per slug: the manifest-pinned cumulative v3 patch must be promoted before Desktop consumption; never pick by newest timestamp; ambiguous queue = `patch-drop-pending`; take the source-edit lease as `desktop-consumer`; `__patch_drop__/janitor_inventory.ps1` first.
 
 ## Redaction
-- Never log or print raw API keys, client secrets, owner tokens, authorization headers, private environment values, raw sensitive queries, or full environment dumps. Prefer `hasKey`, `keySource`, host/path summaries, counts, timing, reason codes, masked tails, and hash-only values (`queryHash`, `bodyHash`, `backupHash`).
-- Public evidence, trace, SSE, and HTML surfaces must remain allowlisted and redacted; raw evidence snippets stay out of TraceStore and UI payloads unless an existing gate explicitly promotes them.
+- Never log/print raw API keys, client secrets, owner tokens, auth headers, private env values, raw sensitive queries, or environment dumps; prefer `hasKey`, `keySource`, host/path summaries, counts, timing, reason codes, masked tails, hash-only values (`queryHash`, `bodyHash`, `backupHash`). Public surfaces stay allowlisted and redacted; raw snippets stay out of TraceStore/UI unless an existing gate promotes them.
 
 ## Evidence And Verification
-<!-- BEGIN DEMO1-COMPLETION-CLEANUP -->
-### Automatic completion and cleanup
-- At the final verified boundary of a patch or report-only task, automatically use `.agents/skills/demo1-completed-directive-cleanup/SKILL.md`. The 2026-09-15 authorization covers stopping completed work and deleting its proven surplus artifacts; do not ask for another routine cleanup confirmation.
-- Bind the exact whole-task evidence using `awx.completed-task-cleanup.v1`; neither file age nor an isolated green test permits cleanup — never select another task or patch by newest timestamp. For checkpoint work, prepare `task-cleanup-request.json` in the exact cycle before the final successful `codex_work_checkpoint.py finish`; preserve source, final patches, reports, verification evidence, receipts, recovery files — no recursive or queue-wide sweep. A cleanup failure never requeues a completed patch.
-<!-- END DEMO1-COMPLETION-CLEANUP -->
-- Existing repo files and real command output beat prompt assumptions; official vendor docs beat memory for external API/CLI/library behavior. If evidence is insufficient, record `evidence_needed: <artifact> / verify with <command>` instead of inventing files, routes, keys, or results.
-- Keep a blocker lane-local and continue independent provable work; never expand a lane-local blocker into a repository-wide `HOLD`. Use Windows/PowerShell-first commands; prefer `gradlew.bat`; verify the narrowest changed surface first, then broaden only across module boundaries.
-- With `AWX_SPLIT_BUILD_OUTPUTS=1`/`AWX_BUILD_HOST_ID=desktop`, use `build\desktop\...` for boot proof; broad-test `NoClassDefFoundError` storms with classes present -> `scripts\verify_full_test_refresh.ps1`. Topology: `scripts\verify_control_plane_topology.ps1`. Do not parallelize `bootRun` smokes on the same host/cache dir.
+- 증거 우선순위·PASS 부분 보고·빌드 산출물·동시성 검증 규칙 — 상세: `docs/agents-rules/SECTION-evidence-and-verification.md`
+- Keep a blocker lane-local and continue independent provable work; never expand it into a repository-wide `HOLD`. PowerShell-first; `gradlew.bat`. Verify the narrowest changed surface first.
 
-<!-- BEGIN DEMO1-LOCAL-FIRST-RAG -->
-## Local-First RAG Repair Overlay
-- Before source work, verify Java 17. Missing optional historical ZIPs, reports, or handoffs do not block live-checkout facts; named attachments, PatchDrop artifacts, AutoLearn intake files, and required acceptance evidence remain mandatory.
-- Source mutation requires the existing owner, lease, immediate preimage and applicable PatchDrop checks defined above; a triad verdict is required only when that review is selected; `sessionId` and `ctx.memory` stay read-only unless user and active memory policy authorize mutation.
-- Trace RAG defects UI -> controller -> workflow -> `PromptBuilder` -> retrieval -> provider -> stream/response -> persistence/restore; stop at the first source-backed broken seam. Never silently substitute providers or invent results; delivery (HTTP 200, UI/terminal output, hashes) proves neither semantics nor provider/wire attempts. Manage or stop only task-started processes and the task's BAT-managed target servers (DEMO1-SERVER-LIFECYCLE-VERIFY); report unrelated owners.
-<!-- END DEMO1-LOCAL-FIRST-RAG -->
-<!-- BEGIN DEMO1-GIT-LOCAL-FIRST -->
-## Local Source First; Conditional Local Git (this canonical root only)
-- Baseline unchanged: the current working tree, active sourceSets, and passing compile/test/runtime results win. Old commits/branches/HEAD are evidence, never a restore source; a clean tree is never a completion condition; `git status` alone never classifies a file as contamination, backup, duplicate, or safe-to-delete (hygiene classes `CURRENT_CANONICAL`/`CURRENT_UNUSED`/`LEGACY_DUPLICATE`/`GENERATED`/`UNKNOWN` — never delete UNKNOWN). Recovery copies come from current bytes snapshotted before the change under `data/agent-handoff/codex-autonomy/<task>/<cycle>/` — never past commits; no `.bak` next to sources; no secrets in recovery copies; keep `.git` and its config in place. Do not open ordinary work with `git status`/history/branch/cleanup checks; agent/editor built-in Git status is never a source-edit gate.
-- Git missing, `.git` absent, old history, uncommitted files, or `.git\index.lock` alone do **not** blanket-hold ordinary worktree-edit. `git-operation-active` is a **scoped** hold only for a proven this-root Git writer or proven worktree mutation markers (`MERGE_HEAD` / cherry-pick / revert / rebase / sequencer); a live `git.exe` writer remains a scoped hold, not a repository-wide stop. Keep file-level lease, target reservation, preimage hash checks. Enforcement: `__patch_drop__/source_edit_lease_contract.ps1` + `source_edit_session.ps1`; `agent_preflight.py` stays Git-free.
-- Conditional local Git — user authorization on 2026-09-23 replaces the blanket Git-mutation ban for `C:\AbandonWare\demo-1\demo-1\src` only. Policy body `.grok/rules/demo1-conditional-local-git.md`; enforcer `scripts/conditional_local_git.py` (`policy|check|scan|commit`). A session not restarted after this change stays `PATCHED_NOT_RELOADED`. `AGENTS.override.md` is not a substitute: in this directory an override replaces the whole `AGENTS.md`.
-- **Allowed without asking again for the same scope:** `git status`, `git diff`, selective `git add` of paths this session owns, a staged-blob secret scan, and one local commit after that scan passes — `python -B scripts/conditional_local_git.py commit --repo . --message-file <file> --path <owned-path>`.
-- **Still forbidden:** push, remote changes, pull, fetch, merge, rebase, reset, clean, history rewrite, deleting `.git` or `index.lock`, killing `git.exe`, `--no-verify`, `add -A`, `add .`, `commit -a`, taking or unstaging another session's staged paths, and committing secrets, raw conversation, databases, models, indexes, or large logs. This rule does not authorize GraphRAG / Nova Focus / Meta Display application-source edits.
-<!-- END DEMO1-GIT-LOCAL-FIRST -->
-<!-- BEGIN DEMO1-VIBE-MAX-AGENCY -->
-## Vibe-Max-Agency: 4-agent shared root / evidence / restart contract
-- **"최대" = 하드 금지를 제외한 읽기·재기동·lease 범위 쓰기** (max reading, restart, lease-scoped writes) — never: secret reads, forced lease release, unpaid-approved provider calls, global sandbox off, auto-approve-all, or public-profile `agent.db-context` enablement.
-- Setup/audit: `Vibe-Max-Agency.bat -Check` / `-Apply` -> `var/debug/vibe-max-agency-status.json`; `-Apply` only appends documented ignore exceptions and enables `main/resources/application-local.yml` `agent.db-context.enabled: true` (gitignored local; base/public untouched).
-- Task entry (all four agents): `agent_preflight.py --root .` -> `awx_device_bus.py start` -> `$demo1-vibe-skill-router` (else `$demo1-core-request-router`). Maximum reads: `logs/debug-events*.ndjson`, `var/debug/**`, `data/device-resources/events/`+`registry/`, `var/meta-display-db/export/` via `meta_display_db_export.py`, `/agent/db-context/*` (ADMIN-gated; 401/403 = auth-blocked — `var/dev-admin-token.txt` never printed).
-- Writes: only files covered by a valid journal + checkpoint (and lease where lease-bound); scope overlap -> report blocked/wait — **never force-release or delete another agent's lease or an expired lease whose owner is not proven dead**. Start-RAG/ForceRestart only per DEMO1-SPRING-VIBE-RELOAD / DEMO1-SERVER-LIFECYCLE-VERIFY — never for rules/config-only changes, never killing a worn live session. Cline: no "Restore checkpoint"/message-edit undo — recovery only via `codex_work_checkpoint.py`. Hard prohibitions unchanged: `.secrets/`/`apikey.txt`/`.env*`/key material blocked (values never printed/committed/attached); openssl key name/value/format/structure immutable; raw `data/device-resources` outside `events/`·`registry/` and `var/meta-display-db/lmsdb*.db` blocked; no paid-provider calls or production-secret deploys without explicit user authorization.
-<!-- END DEMO1-VIBE-MAX-AGENCY -->
-<!-- BEGIN DEMO1-RTX3090-WATCH -->
-## RTX 3090 Anomaly Watch (DESKTOP-M5NOV6K)
-- The RTX 3090 can show intermittent anomalies (fan noise spike, driver events, rare unclean shutdowns); cause is UNCONFIRMED — user runs an MSI Afterburner ~90% power-limit experiment (`power_limit_first_then_consider_psu`). Agents must NOT change power limit/clocks/PSU settings and must NOT block or reduce normal GPU/LLM/bench load.
-- `Watch-Rtx3090.bat` -> `scripts/rtx3090_health_watch.ps1` (read-only) writes `var/debug/rtx3090-watch/latest.json`; on anomaly also `alert-<ts>.json` + `data/agent-handoff/rtx3090-watch/LATEST.md`. On anomaly or GPU-health mention, read those files and report hypotheses only (`power_peak_or_limit`/`psu_or_wiring`/`driver`/`unknown`; confidence=low) — `$demo1-rtx3090-health-watch`.
-<!-- END DEMO1-RTX3090-WATCH -->
+- 오케스트라 시너지: `$demo1-orchestra-synergy`(`data/agent-handoff/orchestra/`, 자동 전송 없음). Nightly review OFF: `docs/agents-rules/DEMO1-CODEX-NIGHTLY-REVIEW.md`
+
+- 넓은 소스 읽기 전 `docs/wiki/` 관련 페이지로 소스·owner·lease 확인; 패치 후 `python -B scripts/wiki_refresh.py` 지목 페이지 갱신 + `python -B scripts/wiki_lint.py` PASS. DB(lmsdb, .env 불필요·SELECT only): `python -B scripts/db_agent.py preset nova-focus|lens-settings|counts` — `docs/agents-rules/DEMO1-DB-AGENT-SSOT.md`
+
+- dot Temp 후보 자가 적용(2026-10-20): RED→GREEN 검증 Temp 후보는 dot가 SOURCE에 적용; 승인 = DOT_OUTBOX.md(CLAIM/DONE)+GROK_INBOX_FOR_DOT.md(DECISION); 채널 해시 변화는 정상. 조건: live 타인 lease 없음 + 후보 base sha == 현재 소스 sha(다르면 rebase 후 재검증); '새 승인 없음' 2틱 대기 금지 → 적용 또는 DOT_OUTBOX HANDOFF(후보·sha·runId).
+- Agents may freely access/restart demo-1 servers/ports themselves (Start-RAG.bat etc.); no brief may forbid or restrict this. (user 2026-10-21/22)
+
+- Away/vibe mode(기본): act without asking, only user HOLD list applies -> `docs/agents-rules/DEMO1-AWAY-MODE-LOW-GUARDRAIL.md` (user 2026-10-22)
+- BAT launchers call PowerShell -NoProfile -ExecutionPolicy Bypass (process scope, user-approved 2026-10-22); never remove, never change machine policy.
+
+<!-- BEGIN DEMO1-CODING-RULES -->
+- 소스 편집 전 경로별 코딩 룰(길이 상한·분할·캡슐화·주석·멀티에이전트 소유): `docs/agents-rules/coding-rules/INDEX.md` → 해당 스택 1개 + COMMON.md
+<!-- END DEMO1-CODING-RULES -->
+
+## rulecheck (2026-11-09)
+- 소스 편집 종료 전 검사와 BLOCK·NOT_RUN 처리는 정본 `docs/agents-rules/RULECHECK-RULE-BLOCK.md`를 따른다.
+
+## 세션 운영 · MCP 자동 사용 (mcp1110)
+- 세션의 배치 수, 공용 풀의 논리 목표, 네이티브 디스패처의 유효 출격량, 공급자 사용 제한을 분리한다. Free 모델과 과금 경로 차단은 현재 `swe21_policy.py`를 따른다. SOL 6.2 두 세션은 통합과 독립 검증을 맡고 Devin에는 독립 실행이 필요한 작업을 배정한다.
+- 바이브 코딩 자동 적용: 바뀌는 사실은 `exa-code`/`deepwiki`/`openaiDeveloperDocs`, 관제는 `awx-control-tower`/`codex-review`, Devin 위임은 `devin_sub`, SOL 검수는 `codex_sol`(Devin 쪽)을 묻지 말고 바로 쓴다.
+- Codex 게이트 PC 전체 상한 999(`codex exec` 수). 거절(`pc_codex_cap`)은 재시도 루프 없이 기록만.
+- SWE-2.1 Max 전환·과금 방어·종료 24h 알림·공식 정책 재확인(2026-12-09 17:00 KST): 정본 `C:\Users\nninn\grokbot-tools\devin-dispatch\swe21_policy.py` + `docs/agents-rules/DEMO1-ROUTING-TABLE.md` F절 (`python -B C:\Users\nninn\grokbot-tools\devin-dispatch\swe21_policy.py check --model swe-2-1-max`).
+
+<!-- BEGIN TPC-PERFECT-CUBE -->
+## Perfect Cube (advisory)
+- Optional 1x expand: `python -B C:\Users\nninn\grokbot-tools\perfect-cube\cube.py expand --goal '<goal>' --k 2` (`--goal-file` for sensitive inputs; skip silently on error); verify-only `cube.py feedback --run <RUN> --outcome win|neutral|loss`. Contract & JEV guard: `C:\Users\nninn\grokbot-tools\perfect-cube\README.md`.
+<!-- END TPC-PERFECT-CUBE -->
+<!-- BEGIN DEMO1-CODEX-AUTO-ROUTE -->
+- Auto dispatch & supervisor handoff/completion gate (`task_completion_gate.py arm`): `docs/agents-rules/DEMO1-CODEX-AUTO-ROUTE.md`, `DEMO1-CODEX-SUPERVISOR-ORCHESTRATOR.md` §3.
+<!-- END DEMO1-CODEX-AUTO-ROUTE -->
+
+<!-- BEGIN DEMO1-CODEX-LONG-LOOP -->
+- Long tasks (`codex_loop`): `docs/agents-rules/DEMO1-CODEX-LONG-LOOP.md`
+- 작업 시작 시 사용자 성공 조건별 필수 영수증을 기존 체크포인트에 고정한다. 근거가 그대로여도 현재 소스에 묶인 미실행 로컬 검사가 있으면 STALLED에서 전환할 수 있다. 같은 검사·가설에 대한 표현 변경은 진척을 만들지 않는다. 전환이 막히면 관측 근거와 재개 조건을 남긴다. `LOOP_CHECKS`는 결과 집계에 사용한다.
+- 같은 목표나 파일 범위가 보이면 기존 run ID·소유권·마지막 검증을 먼저 인수한다. 쓰기 레인은 엄격 사전 점검과 현재 lease를 사용하고 재개 전 기준 HEAD 및 파일 해시를 대조한다. 운영 확인이 필수인 변경은 그 빌드와 요청에 연결된 결과로 인수한다.
+- 사용자 지정 Devin 10기 같은 배치 기준은 해당 Codex 세션의 단일 계획에 적용한다. 공용 디스패처는 LIVE_STATE와 네이티브 출격 허용 상태를 사용한다. 세부 절차는 `docs/agents-rules/DEMO1-SWE21-SOL-ORCHESTRATION.md`를 따른다.
+<!-- END DEMO1-CODEX-LONG-LOOP -->
+
+<!-- BEGIN DEMO1-DESKTOP-NONSTOP -->
+- NONSTOP mode: `docs/agents-rules/DEMO1-DESKTOP-NONSTOP.md`
+<!-- END DEMO1-DESKTOP-NONSTOP -->
+
+<!-- BEGIN DYNAMIC-RUNTIME-20261113 -->
+- Dynamic runtime/concurrency sizing: `docs/agents-rules/DYNAMIC-RUNTIME-20261113.md`
+<!-- END DYNAMIC-RUNTIME-20261113 -->
+
+<!-- BEGIN DEMO1-CHAT-CORE-ORCHESTRATION -->
+- P0 `/chat` · `com.example.lms.device.*` adapters · central `chat_patch_verify_cycle.py --target main`: `docs/agents-rules/DEMO1-CHAT-CORE-ORCHESTRATION.md`.
+<!-- END DEMO1-CHAT-CORE-ORCHESTRATION -->
+
+## 공개 채팅의 답변별 실행 트레이스
+- 공개 `/chat`의 답변별 실행 트레이스는 필수 기능이며 일반 세션 소유자 펼치기·접기·이력 보존 필요(기본 비활성화/제거 금지). 서버 관측 허용 필드만 귀속하고 비밀·비공개 추론·원문 쿼리·타 세션 자료 제외. 릴리스 게이트: `docs/agents-rules/DEMO1-CHAT-CORE-ORCHESTRATION.md`.

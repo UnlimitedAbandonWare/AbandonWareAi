@@ -64,38 +64,39 @@ public class SmartFallbackService {
         if (!enabled) return null;
 
         boolean insufficient = !StringUtils.hasText(joinedContext);
-        boolean noInfo = StringUtils.hasText(verified) && "?類ｋ궖 ??곸벉".equals(verified.trim());
+        boolean noInfo = StringUtils.hasText(verified) && "정보 없음".equals(verified.trim());
         if (!insufficient && !noInfo) return null;
 
         FallbackHeuristics.Detection det = FallbackHeuristics.detect(userQuery);
-        if (det == null) return null; // ?袁⑥컭???얜챷???? 筌뤿굟???? ??? 野껋럩????λ뮞
+        if (det == null) return null; // 도메인/문제어가 명확하지 않은 경우 패스
 
         List<String> candidates = FallbackHeuristics.suggestAlternatives(det.domain(), det.wrongTerm());
 
         ChatModel llm = chatModelProvider.getIfAvailable();
-        if (llm == null) return templateFallback(det, candidates, userQuery); // ??됱읈 ??쀫탣??
+        if (llm == null) return templateFallback(det, candidates, userQuery); // 안전 템플릿
         String system = """
-                ??덈뮉 ?뚢뫂???쎈뱜揶쎛 ?봔鈺곌퉲釉??怨뱀넺?癒?퐣 ???????롫즲???類ㅼ㉦??獄쏅뗀以??볥뮉 ??볥럢????곷뻻??쎄쉘?紐껊뼄.
-                - ??μ젟??? 筌띾Þ?? 筌ㅼ뮆? 6餓???沅→에????릭??
-                - ??덉쨮???????'??μ젟'??? 筌띾뜄?? ??뽯툧?? "揶쎛?館釉??袁⑤궖"嚥???쀬겱??롮뵬.
-                - ?? 燁살뮇??揶쏄쑨猿???쇱뒠.
-                ?類ㅻ뻼:
-                1) ?얜챷???? ?얜똻毓?紐? 1?얜챷????곗뺘?????) + ????野껊슣?ユ??얜떯???                2) "揶쎛?館釉??袁⑤궖:" 筌뤴뫖以??곗쨮 2~3揶???뽯뻻(筌욁룂? ??곸?)
-                3) 筌띾뜆?筌?餓? "?類μ넇????已??援???롫즲?????젻雅뚯눘?놅쭖???쇰뻻 筌≪뼚釉섋퉪?⑥쓺??"
+                너는 컨텍스트가 부족한 상황에서 사용자 의도를 정중히 바로잡는 한국어 어시스턴트다.
+                - 단정하지 말고, 최대 6줄 이내로 답하라.
+                - 새로운 사실을 '단정'하지 마라. 제안은 "가능한 후보"로 표현하라.
+                - 톤: 친절/간결/실용.
+                형식:
+                1) 문제어가 무엇인지 1문장(일반적 의미) + 해당 게임과 무관함
+                2) "가능한 후보:" 목록으로 2~3개 제시(짧은 이유)
+                3) 마지막 줄: "정확한 이름이나 의도를 알려주시면 다시 찾아볼게요."
                 """;
 
         String user = """
-                [野껊슣???袁⑥컭?? %s
-                [?얜챷??? %s
-                [?癒??筌욌뜆?? %s
-                [?뚢뫂???쎈뱜] %s
-                [?袁⑤궖 ?귐딅뮞????됱몵筌?獄쏆꼷?? ??곸몵筌???몄셽?怨몄몵嚥???쀬겱)] %s
+                [게임/도메인] %s
+                [문제어] %s
+                [원문 질의] %s
+                [컨텍스트] %s
+                [후보 리스트(있으면 반영, 없으면 생략적으로 표현)] %s
                 """.formatted(
                 det.domain(),
                 det.wrongTerm(),
                 userQuery == null ? "" : userQuery,
                 (insufficient ? "context_missing" : "evidence_present"),
-                (candidates == null || candidates.isEmpty() ? "(??곸벉)" : String.join(", ", candidates))
+                (candidates == null || candidates.isEmpty() ? "(없음)" : String.join(", ", candidates))
         );
 
         try {
@@ -133,7 +134,7 @@ public class SmartFallbackService {
                                                String answerDraft) {
         final String safeAnswer = (answerDraft == null) ? "" : answerDraft.trim();
         final boolean ctxEmpty  = !StringUtils.hasText(joinedContext)
-                || "?類ｋ궖 ??곸벉".equalsIgnoreCase(safeAnswer);
+                || "정보 없음".equalsIgnoreCase(safeAnswer);
         final String suggestion = maybeSuggest(query, joinedContext, safeAnswer);
         final boolean isFallback = ctxEmpty || StringUtils.hasText(suggestion);
         // When a fallback has occurred, log the knowledge gap for later autonomous exploration.
@@ -149,7 +150,7 @@ public class SmartFallbackService {
         return new FallbackResult(suggestion, isFallback);
     }
 
-    /** OpenAI ??쑨?????筌ㅼ뮇???뽰벥 ??됱벥獄쏅뗀????덇땀 ??용뮞??*/
+    /** OpenAI 비가용 시 최소한의 예의바른 안내 텍스트 */
     private String templateFallback(FallbackHeuristics.Detection det, List<String> cand, String q) {
         StringBuilder sb = new StringBuilder();
         sb.append(det.wrongTerm())
@@ -157,9 +158,9 @@ public class SmartFallbackService {
                 .append("Check the requested subject and available evidence. queryHash12=")
                 .append(SafeRedactor.hash12(q)).append("\n");
         if (cand != null && !cand.isEmpty()) {
-            sb.append("揶쎛?館釉??袁⑤궖: ").append(String.join(", ", cand)).append("\n");
+            sb.append("가능한 후보: ").append(String.join(", ", cand)).append("\n");
         }
-        sb.append("?類μ넇????已??援???롫즲?????젻雅뚯눘?놅쭖???쇰뻻 筌≪뼚釉섋퉪?⑥쓺??");
+        sb.append("정확한 이름이나 의도를 알려주시면 다시 찾아볼게요.");
         return sb.toString();
     }
 }

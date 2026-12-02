@@ -26,14 +26,14 @@ public class SelfAskProperties {
     public static class ThreeWay {
         private Lane bq = new Lane("llmrouter.gemma", "local", 0L, 0.2d);
         private Lane er = new Lane("llmrouter.light", "local", 0L, 0.2d);
-        private Lane rc = new Lane("llmrouter.api3", "api3", 0L, 0.2d);
+        private Lane rc = new Lane("chatgpt-oauth:auto", "chatgpt-oauth", 0L, 0.2d);
 
         public Lane getBq() { return bq; }
         public void setBq(Lane bq) { this.bq = bq == null ? new Lane("llmrouter.gemma", "local", 0L, 0.2d) : bq; }
         public Lane getEr() { return er; }
         public void setEr(Lane er) { this.er = er == null ? new Lane("llmrouter.light", "local", 0L, 0.2d) : er; }
         public Lane getRc() { return rc; }
-        public void setRc(Lane rc) { this.rc = rc == null ? new Lane("llmrouter.api3", "api3", 0L, 0.2d) : rc; }
+        public void setRc(Lane rc) { this.rc = rc == null ? new Lane("chatgpt-oauth:auto", "chatgpt-oauth", 0L, 0.2d) : rc; }
     }
 
     public static class Lane {

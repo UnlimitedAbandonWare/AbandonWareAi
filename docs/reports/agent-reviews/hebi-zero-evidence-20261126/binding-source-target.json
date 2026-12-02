@@ -1,0 +1,8 @@
+{
+  "targets": [
+    {
+      "path": "main/java/com/example/lms/service/verification/ClaimVerifierService.java",
+      "sha256": "b028733446133515758949d9c8efbcf0101a5317cbe616fc1c53c0a3c0c22906"
+    }
+  ]
+}

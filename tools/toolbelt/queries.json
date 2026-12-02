@@ -1,0 +1,10 @@
+{
+  "stage-latency": "SELECT request_id, stage, max(elapsed_ms) AS elapsed_ms FROM events WHERE elapsed_ms IS NOT NULL GROUP BY request_id, stage ORDER BY elapsed_ms DESC LIMIT 30",
+  "zero-evidence": "SELECT request_id, reason_code, count(*) AS events FROM events WHERE evidence_count = 0 GROUP BY request_id, reason_code",
+  "provider-errors": "SELECT provider, status, count(*) AS events FROM events WHERE status IN (401,403,429) GROUP BY provider,status",
+  "hold-reasons": "SELECT reason_code, count(*) AS events FROM events WHERE reason_code IS NOT NULL GROUP BY reason_code ORDER BY events DESC",
+  "session-events": "SELECT session_id, count(*) AS events FROM events GROUP BY session_id",
+  "request-total": "SELECT request_id, max(elapsed_ms) AS max_stage_ms, count(*) AS events FROM events GROUP BY request_id",
+  "provider-latency": "SELECT provider, count(*) AS events, avg(elapsed_ms) AS average_ms, max(elapsed_ms) AS max_ms FROM events GROUP BY provider",
+  "stage-p95": "SELECT stage, quantile_cont(elapsed_ms, 0.5) AS p50_ms, quantile_cont(elapsed_ms, 0.95) AS p95_ms FROM events WHERE elapsed_ms IS NOT NULL GROUP BY stage"
+}

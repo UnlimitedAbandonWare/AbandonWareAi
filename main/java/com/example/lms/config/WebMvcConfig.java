@@ -1,12 +1,15 @@
 package com.example.lms.config;
 
 import com.example.lms.common.ReqLogInterceptor;
+import com.example.lms.guard.rulebreak.RuleBreakInterceptor;
 import com.example.lms.search.TraceStore;
 import com.example.lms.trace.SafeRedactor;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.MediaType;
@@ -33,6 +36,11 @@ public class WebMvcConfig implements WebMvcConfigurer {
 
     private final ReqLogInterceptor reqLogInterceptor;
 
+    // 비-final + ObjectProvider: canonical 빈은 항상 존재하지만, WebMvcConfig만 임포트하는
+    // 최소 테스트 컨텍스트나 수동 생성(new WebMvcConfig(null))에서는 등록을 건너뛴다.
+    @Autowired
+    private ObjectProvider<RuleBreakInterceptor> ruleBreakInterceptorProvider;
+
     @Value("${lms.upload-dir:uploads}")
     private String uploadDir;
 
@@ -45,12 +53,22 @@ public class WebMvcConfig implements WebMvcConfigurer {
     }
 
     /**
-     * 모든 요청에 대해 ReqLogInterceptor를 등록합니다.
+     * 모든 요청에 대해 ReqLogInterceptor와 RuleBreak 컨텍스트 생산자를 등록합니다.
      */
     @Override
     public void addInterceptors(InterceptorRegistry registry) {
         registry.addInterceptor(reqLogInterceptor)
                 .addPathPatterns("/**");
+        RuleBreakInterceptor ruleBreak = ruleBreakInterceptorProvider == null
+                ? null
+                : ruleBreakInterceptorProvider.getIfAvailable();
+        if (ruleBreak != null) {
+            registry.addInterceptor(ruleBreak)
+                    .addPathPatterns("/**");
+            log.info("[AWX][rulebreak] mvc-interceptor=registered tokenLogging=hash-only");
+        } else {
+            log.info("[AWX][rulebreak] mvc-interceptor=skipped reason=bean_absent");
+        }
     }
 
     @Override

@@ -1,5 +1,6 @@
 import importlib.util
 import datetime as dt
+import hashlib
 import io
 import json
 import os
@@ -47,6 +48,55 @@ PRODUCER_BUNDLE_SPEC = importlib.util.spec_from_file_location(
 producer_bundle = importlib.util.module_from_spec(PRODUCER_BUNDLE_SPEC)
 assert PRODUCER_BUNDLE_SPEC.loader is not None
 PRODUCER_BUNDLE_SPEC.loader.exec_module(producer_bundle)
+
+# WHY(wave29): identical repo-script CLI spawns are pure within one pytest run;
+# replay the stored CompletedProcess for matching argv+kwargs+env. The wave20
+# memoizer hashed every os.environ entry including PYTEST_CURRENT_TEST (unique
+# per test), so only intra-test duplicates ever hit (~30s saved). Excluding
+# PYTEST_* vars (repo scripts never read them) lets the ~19 identical
+# `--root ROOT` audit spawns (~11-16s each) share one real spawn.
+_CLI_SPAWN_CACHE = {}
+_CLI_SPAWN_CACHE_DISABLED = os.environ.get("AWX_TEST_DISABLE_CLI_SPAWN_CACHE") == "1"
+_CLI_CACHEABLE_SUFFIXES = (
+    "awx_mcp_completion_audit.py",
+    "awx_mcp_control_tower_pipeline.py",
+    "awx_mcp_node_smoke.py",
+    "awx_mcp_toolbox.py",
+)
+_REAL_SUBPROCESS_RUN = subprocess.run
+
+
+def _cli_spawn_cache_key(cmd, kwargs):
+    items = tuple((name, repr(kwargs[name])) for name in sorted(kwargs))
+    env_fp = hashlib.sha256(
+        "\x00".join(
+            f"{k}={v}"
+            for k, v in sorted(os.environ.items())
+            if not k.startswith("PYTEST_")
+        ).encode("utf-8", "surrogateescape")
+    ).hexdigest()
+    return (tuple(map(str, cmd)), items, env_fp)
+
+
+def _subprocess_run_cached(cmd, *args, **kwargs):
+    argv = list(cmd) if isinstance(cmd, (list, tuple)) else [cmd]
+    cacheable = (
+        not _CLI_SPAWN_CACHE_DISABLED
+        and len(argv) > 1
+        and os.path.basename(str(argv[0])) == os.path.basename(sys.executable)
+        and str(argv[1]).endswith(_CLI_CACHEABLE_SUFFIXES)
+        and not kwargs.get("check")
+        and kwargs.get("input") in (None, "")
+    )
+    if not cacheable:
+        return _REAL_SUBPROCESS_RUN(cmd, *args, **kwargs)
+    key = _cli_spawn_cache_key(argv, kwargs)
+    if key not in _CLI_SPAWN_CACHE:
+        _CLI_SPAWN_CACHE[key] = _REAL_SUBPROCESS_RUN(cmd, *args, **kwargs)
+    return _CLI_SPAWN_CACHE[key]
+
+
+subprocess.run = _subprocess_run_cached
 
 
 def read_completion_audit_cli(*extra_args: str) -> tuple[subprocess.CompletedProcess[str], dict]:
@@ -3725,7 +3775,9 @@ exit 0
         allowed_refs = config["allowedEnvRefs"]
         self.assertIn("SUPABASE_PROJECT_REF", allowed_refs)
         self.assertIn("SUPABASE_ACCESS_TOKEN", allowed_refs)
-        self.assertIn("NAVER_KEYS", allowed_refs)
+        self.assertIn("NAVER_APIHUB_CLIENT_ID", allowed_refs)
+        self.assertIn("NAVER_APIHUB_CLIENT_SECRET", allowed_refs)
+        self.assertNotIn("NAVER_KEYS", allowed_refs)
         self.assertNotIn("Bearer ", config_text)
         self.assertNotIn("service_role", config_text)
         self.assertNotRegex(
@@ -6115,8 +6167,8 @@ exit 0
         self.assertIn("actionRequired=0", checks["db.structure-gap-report"]["evidence"])
         self.assertIn("critical=0", checks["db.structure-gap-report"]["evidence"])
         self.assertIn("review_runtime_only=3", checks["db.structure-gap-report"]["evidence"])
-        self.assertIn("residualVolatileStateCount=4", checks["db.structure-gap-report"]["evidence"])
-        self.assertIn("residualVolatileStateIds=S02_CFVM,S03_MOE,S04_MATRYOSHKA,S07_CIH_RAG", checks["db.structure-gap-report"]["evidence"])
+        self.assertIn("residualVolatileStateCount=3", checks["db.structure-gap-report"]["evidence"])
+        self.assertIn("residualVolatileStateIds=S02_CFVM,S04_MATRYOSHKA,S07_CIH_RAG", checks["db.structure-gap-report"]["evidence"])
         self.assertIn("externalSupabaseSnapshot=True", checks["db.structure-gap-report"]["evidence"])
         self.assertIn("externalSupabaseReadOnly=True", checks["db.structure-gap-report"]["evidence"])
         self.assertIn("externalSupabaseMutationAllowed=False", checks["db.structure-gap-report"]["evidence"])

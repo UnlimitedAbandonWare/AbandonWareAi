@@ -7,7 +7,6 @@ $ErrorActionPreference = 'Stop'
 $script:MaxInputBytes = 65536
 $script:MaxOutputBytes = 1024
 $script:SourceEditClassifier = Join-Path $PSScriptRoot 'source_edit_triage.py'
-$script:AdditionalContext = 'triggerReason=source-edit-intent; Before any application-source mutation, use $demo1-source-edit-three-way-preflight. Do not mutate source unless NEUTRAL_QUERY returns APPLY and the existing source-owner guard passes. Record the change via $demo1-work-ledger (journal + checkpoint preimage).'
 
 function Read-BoundedUtf8Stream {
     [CmdletBinding()]
@@ -36,17 +35,17 @@ function Read-BoundedUtf8Stream {
     }
 }
 
-function Test-SourceEditIntent {
+function Get-SourceEditContext {
     [CmdletBinding()]
     param([AllowEmptyString()][string]$Prompt)
 
-    if ([string]::IsNullOrWhiteSpace($Prompt)) { return $false }
+    if ([string]::IsNullOrWhiteSpace($Prompt)) { return '' }
     # Python is the sole semantic classifier on Windows and POSIX.
     $process = New-Object Diagnostics.Process
     try {
         $process.StartInfo.FileName = (Get-Command python -ErrorAction Stop).Source
         $classifier = $script:SourceEditClassifier
-        $process.StartInfo.Arguments = '-B "' + $classifier + '" --classify'
+        $process.StartInfo.Arguments = '-B "' + $classifier + '" --context-only'
         $process.StartInfo.UseShellExecute = $false
         $process.StartInfo.CreateNoWindow = $true
         $process.StartInfo.RedirectStandardInput = $true
@@ -60,26 +59,35 @@ function Test-SourceEditIntent {
         $process.StandardInput.Close()
         if (-not $process.WaitForExit(15000)) {
             try { $process.Kill() } catch { }
-            return $false
+            return ''
         }
         $answer = $answerTask.GetAwaiter().GetResult()
-        return ($process.ExitCode -eq 0 -and $answer -ceq 'true')
+        if ($process.ExitCode -ne 0) { return '' }
+        return $answer
     } catch {
-        return $false
+        return ''
     } finally {
         $process.Dispose()
     }
+}
+
+function Test-SourceEditIntent {
+    [CmdletBinding()]
+    param([AllowEmptyString()][string]$Prompt)
+
+    return -not [string]::IsNullOrEmpty((Get-SourceEditContext -Prompt $Prompt))
 }
 
 function New-SourceEditHookOutput {
     [CmdletBinding()]
     param([AllowEmptyString()][string]$Prompt)
 
-    if (-not (Test-SourceEditIntent -Prompt $Prompt)) { return '' }
+    $context = Get-SourceEditContext -Prompt $Prompt
+    if ([string]::IsNullOrEmpty($context)) { return '' }
     $payload = [ordered]@{
         hookSpecificOutput = [ordered]@{
             hookEventName = 'UserPromptSubmit'
-            additionalContext = $script:AdditionalContext
+            additionalContext = $context
         }
     }
     $json = $payload | ConvertTo-Json -Depth 4 -Compress

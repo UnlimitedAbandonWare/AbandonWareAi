@@ -2,6 +2,9 @@
 package com.example.lms.config;
 
 import com.example.lms.api.MessageGatewayProperties;
+import com.example.lms.llm.OpenAiCompatBaseUrl;
+import com.example.lms.llm.gateway.LlmFailureClass;
+import com.example.lms.llm.gateway.LlmGatewayException;
 import com.example.lms.search.TraceStore;
 import com.example.lms.trace.SafeRedactor;
 import io.netty.channel.ChannelOption;
@@ -256,6 +259,14 @@ public class WebClientConfig {
      * WebClient bean remains untouched and continues to enforce shorter
      * timeouts for internal services.
      */
+    static Mono<ClientResponse> denyRetiredProvider(ClientRequest request,
+            org.springframework.web.reactive.function.client.ExchangeFunction next) {
+        if (OpenAiCompatBaseUrl.isRetiredGroq(null, null, request.url().toString())) {
+            return Mono.error(new LlmGatewayException("provider_retired", LlmFailureClass.DISABLED, "provider_retired"));
+        }
+        return next.exchange(request);
+    }
+
     @Bean(name = "openaiWebClient")
     public WebClient openaiWebClient(WebClient.Builder builder) {
         /*
@@ -276,6 +287,7 @@ public class WebClientConfig {
                 .build();
         return builder
                 .baseUrl(openAiBaseUrl)
+                .filter(WebClientConfig::denyRetiredProvider)
                 .defaultHeaders(h -> {
                     if (!ConfigValueGuards.isMissing(openAiApiKey)) {
                         h.setBearerAuth(openAiApiKey.trim());

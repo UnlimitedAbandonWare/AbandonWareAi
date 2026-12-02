@@ -1,0 +1,158 @@
+# AWX ASR entity lexicon (seed 2026-11-12, Grok Bot asrfix). UTF-8, tab-separated. Lines starting with # are comments.
+# domain <TAB> <domain> <TAB> keyword|keyword~ ...      (keyword~ = weak keyword, half weight)
+# entity <TAB> <domain> <TAB> <canonical> <TAB> validAlias|... <TAB> misheardAlias|... <TAB> keyword|... (entity description words)
+# sense  <TAB> <commonWord> <TAB> keyword|...          (ordinary meaning of a near-homophone; any hit rejects the substitution)
+# Spellings are seed data (Korean official names, verify when adding). Phonetic similarity only creates candidates;
+# a substitution also needs domain/entity context (semantic score) and must pass the rejector.
+domain	원신	원신|genshin|젠신|성유물|원석|티바트|나선비경|나선 비경|환상극|레진|기원~|픽업~|돌파~|특성~|별자리~|원소~|원소폭발~|원소전투~|빙결~|증발~|융해~|파티~|딜러~|서포터~|캐릭터~|육성~|조합~|노드크라이|나드크라이
+domain	붕괴 스타레일	스타레일|붕괴 스타레일|붕스|starrail|광추|유물~|개척자~|은하열차~|페나코니|스텔라론|앰포리어스|선주|야릴로
+entity	원신	스커크	Skirk|skirk		얼음|빙결|심연|타르탈리아|사부|스네즈나야
+entity	원신	마비카	Mavuika|mavuika	마키바|마비가	나타|불|화염|아르콘|신
+entity	원신	푸리나	Furina|furina	후리나	폰타인|물|아르콘|신
+entity	원신	느비예트	Neuvillette|neuvillette	느비에트|누비예트	폰타인|물|최고심판관|용
+entity	원신	나히다	Nahida|nahida		수메르|풀|아르콘|신
+entity	원신	라이덴 쇼군	라이덴|Raiden|raiden|쇼군|에이	라이덴쇼군	이나즈마|번개|아르콘|신
+entity	원신	종려	Zhongli|zhongli		리월|바위|아르콘|신
+entity	원신	벤티	Venti|venti		몬드|바람|아르콘|신
+entity	원신	다이루크	Diluc|diluc		몬드|불|와이너리
+entity	원신	클로린드	Clorinde|clorinde		폰타인|번개|결투대리인
+entity	원신	향릉	Xiangling|xiangling	샹링	리월|불|요리
+entity	원신	행추	Xingqiu|xingqiu	싱추	리월|물
+entity	원신	호두	Hu Tao|hutao	후타오	리월|불|왕생당
+entity	원신	감우	Ganyu|ganyu	간유	리월|얼음
+entity	원신	각청	Keqing|keqing	커칭	리월|번개
+entity	원신	소	Xiao|xiao	샤오	리월|바람|야차
+entity	원신	야란	Yelan|yelan		리월|물
+entity	원신	신학	Shenhe|shenhe	선허	리월|얼음
+entity	원신	북두	Beidou|beidou		리월|번개
+entity	원신	응광	Ningguang|ningguang		리월|바위
+entity	원신	중운	Chongyun|chongyun		리월|얼음
+entity	원신	신염	Xinyan|xinyan		리월|불
+entity	원신	연비	Yanfei|yanfei		리월|불
+entity	원신	운근	Yun Jin|yunjin		리월|바위
+entity	원신	요요	Yaoyao|yaoyao		리월|풀
+entity	원신	백출	Baizhu|baizhu		리월|풀
+entity	원신	가명	Gaming|gaming		리월|불
+entity	원신	한운	Xianyun|xianyun		리월|바람
+entity	원신	카미사토 아야카	아야카|Ayaka|ayaka		이나즈마|얼음
+entity	원신	카미사토 아야토	아야토|Ayato|ayato		이나즈마|물
+entity	원신	카에데하라 카즈하	카즈하|Kazuha|kazuha		이나즈마|바람
+entity	원신	요이미야	Yoimiya|yoimiya		이나즈마|불
+entity	원신	산고노미야 코코미	코코미|Kokomi|kokomi		이나즈마|물
+entity	원신	야에 미코	야에|Yae Miko|yaemiko		이나즈마|번개
+entity	원신	아라타키 이토	이토|Itto|itto		이나즈마|바위
+entity	원신	쿠죠 사라	Sara|sara		이나즈마|번개
+entity	원신	치오리	Chiori|chiori		이나즈마|바위
+entity	원신	나비아	Navia|navia		폰타인|바위
+entity	원신	아를레키노	Arlecchino|arlecchino	아를레끼노	폰타인|불|집행관|하우스오브더하스
+entity	원신	라이오슬리	Wriothesley|wriothesley		폰타인|얼음
+entity	원신	리니	Lyney|lyney		폰타인|불
+entity	원신	리넷	Lynette|lynette		폰타인|바람
+entity	원신	슈브르즈	Chevreuse|chevreuse		폰타인|불
+entity	원신	에밀리	Emilie|emilie		폰타인|풀
+entity	원신	에스코피에	Escoffier|escoffier		폰타인|얼음|요리
+entity	원신	알하이탐	Alhaitham|alhaitham		수메르|풀
+entity	원신	사이노	Cyno|cyno		수메르|번개
+entity	원신	닐루	Nilou|nilou		수메르|물
+entity	원신	타이나리	Tighnari|tighnari		수메르|풀
+entity	원신	방랑자	Wanderer|wanderer|스카라무슈		수메르|바람
+entity	원신	카베	Kaveh|kaveh		수메르|풀
+entity	원신	키니치	Kinich|kinich	킨니치	나타|풀
+entity	원신	말라니	Mualani|mualani	무알라니	나타|물
+entity	원신	시틀라리	Citlali|citlali		나타|얼음
+entity	원신	차스카	Chasca|chasca		나타|바람
+entity	원신	실로닌	Xilonen|xilonen		나타|바위
+entity	원신	바레사	Varesa|varesa		나타|번개
+entity	원신	얀사	Iansan|iansan	이안산	나타|번개
+entity	원신	카치나	Kachina|kachina		나타|바위
+entity	원신	올로룬	Ororon|ororon	오로룬	나타|번개
+entity	원신	이네파	Ineffa|ineffa		노드크라이|나드크라이|번개
+entity	원신	라우마	Lauma|lauma		노드크라이|나드크라이|풀
+entity	원신	플린스	Flins|flins		노드크라이|나드크라이|번개
+entity	원신	네페르	Nefer|nefer		노드크라이|나드크라이|풀
+entity	원신	콜롬비나	Columbina|columbina		집행관|노드크라이|나드크라이
+entity	원신	타르탈리아	Tartaglia|tartaglia|공자|Childe		스네즈나야|물|집행관
+entity	원신	유라	Eula|eula		몬드|얼음
+entity	원신	알베도	Albedo|albedo		몬드|바위
+entity	원신	클레	Klee|klee		몬드|불
+entity	원신	베넷	Bennett|bennett	베넷트	몬드|불
+entity	원신	모나	Mona|mona		몬드|물
+entity	원신	진	Jean|jean		몬드|바람
+entity	원신	페이몬	Paimon|paimon	파이몬	여행자|동료
+entity	원신	엠버	Amber|amber		몬드|불|활
+entity	원신	리사	Lisa|lisa		몬드|번개|법구
+entity	원신	케이아	Kaeya|kaeya		몬드|얼음|한손검
+entity	원신	바바라	Barbara|barbara		몬드|물|법구
+entity	원신	노엘	Noelle|noelle		몬드|바위|양손검
+entity	원신	디오나	Diona|diona		몬드|얼음|활
+entity	원신	로자리아	Rosaria|rosaria		몬드|얼음|장병기
+entity	원신	레이저	Razor|razor		몬드|번개|양손검
+entity	원신	피슬	Fischl|fischl		몬드|번개|활|오즈
+entity	원신	미카	Mika|mika		몬드|얼음|장병기
+entity	원신	설탕	Sucrose|sucrose	슈크로스	몬드|바람|법구|연금술
+entity	원신	치치	Qiqi|qiqi		리월|얼음|한손검
+entity	원신	남연	Lan Yan|lanyan		리월|바람|법구
+entity	원신	고로	Gorou|gorou		이나즈마|바위|활
+entity	원신	토마	Thoma|thoma		이나즈마|불|장병기
+entity	원신	사유	Sayu|sayu		이나즈마|바람|양손검
+entity	원신	키라라	Kirara|kirara		이나즈마|풀|한손검
+entity	원신	시카노인 헤이조	헤이조|Heizou|heizou		이나즈마|바람|법구
+entity	원신	쿠키 시노부	시노부|Shinobu|shinobu		이나즈마|번개|한손검
+entity	원신	유메미즈키 미즈키	미즈키|Mizuki|mizuki		이나즈마|바람|법구
+entity	원신	콜레이	Collei|collei		수메르|풀|활
+entity	원신	도리	Dori|dori		수메르|번개|양손검
+entity	원신	레일라	Layla|layla		수메르|얼음|한손검
+entity	원신	캔디스	Candace|candace		수메르|물|장병기
+entity	원신	데히야	Dehya|dehya		수메르|불|양손검
+entity	원신	파루잔	Faruzan|faruzan		수메르|바람|활
+entity	원신	세토스	Sethos|sethos		수메르|번개|활
+entity	원신	샤를로트	Charlotte|charlotte		폰타인|얼음|법구
+entity	원신	프레미네	Freminet|freminet		폰타인|얼음|양손검
+entity	원신	시그윈	Sigewinne|sigewinne		폰타인|물|활
+entity	원신	이파	Ifa|ifa		나타|바람|법구
+entity	원신	아이노	Aino|aino		노드크라이|나드크라이|물|양손검
+entity	원신	루미네	Lumine|lumine		여행자|주인공
+entity	원신	아이테르	Aether|aether		여행자|주인공
+entity	붕괴 스타레일	아케론	Acheron|acheron		번개|공허
+entity	붕괴 스타레일	반디	Firefly|firefly|샘|SAM		화염|파멸|불
+entity	붕괴 스타레일	카프카	Kafka|kafka		번개|공허|스텔라론헌터
+entity	붕괴 스타레일	은랑	Silver Wolf|silverwolf		양자|공허|스텔라론헌터|해커
+entity	붕괴 스타레일	블레이드	Blade|blade		바람|파멸|스텔라론헌터
+entity	붕괴 스타레일	단항	Dan Heng|danheng	단형	바람|수렵|은하열차
+entity	붕괴 스타레일	경류	Jingliu|jingliu		얼음|파멸|선주
+entity	붕괴 스타레일	토파즈	Topaz|topaz|복순이		화염|수렵|스타피스컴퍼니
+entity	붕괴 스타레일	로빈	Robin|robin		물리|화합|페나코니|가수
+entity	붕괴 스타레일	선데이	Sunday|sunday		허수|화합|페나코니
+entity	붕괴 스타레일	스파클	Sparkle|sparkle		양자|화합|페나코니
+entity	붕괴 스타레일	블랙 스완	Black Swan|blackswan|블랙스완		바람|공허|페나코니
+entity	붕괴 스타레일	부트힐	Boothill|boothill		물리|수렵|갤럭시레인저
+entity	붕괴 스타레일	Dr. 레이시오	Dr. Ratio|ratio|레이시오		허수|수렵
+entity	붕괴 스타레일	아젠티	Argenti|argenti		물리|지식
+entity	붕괴 스타레일	제레	Seele|seele		양자|수렵|야릴로
+entity	붕괴 스타레일	브로냐	Bronya|bronya		바람|화합|야릴로
+entity	붕괴 스타레일	클라라	Clara|clara|스바로그		물리|파멸|야릴로
+entity	붕괴 스타레일	히메코	Himeko|himeko		화염|지식|은하열차
+entity	붕괴 스타레일	웰트	Welt|welt		허수|공허|은하열차
+entity	붕괴 스타레일	헤르타	Herta|herta		얼음|지식|우주정거장
+entity	붕괴 스타레일	경원	Jing Yuan|jingyuan		번개|지식|선주
+entity	붕괴 스타레일	부현	Fu Xuan|fuxuan		양자|보존|선주
+entity	붕괴 스타레일	곽향	Huohuo|huohuo		바람|풍요|선주
+entity	붕괴 스타레일	나찰	Luocha|luocha		허수|풍요|선주
+entity	붕괴 스타레일	운리	Yunli|yunli		물리|파멸|선주
+entity	붕괴 스타레일	아글라이아	Aglaea|aglaea		번개|기억|앰포리어스
+entity	붕괴 스타레일	트리비	Tribbie|tribbie		양자|화합|앰포리어스
+entity	붕괴 스타레일	파이논	Phainon|phainon		물리|파멸|앰포리어스
+entity	붕괴 스타레일	마이데이	Mydei|mydei		허수|파멸|앰포리어스
+entity	붕괴 스타레일	어벤츄린	Aventurine|aventurine		허수|보존|스타피스컴퍼니
+entity	붕괴 스타레일	Mar. 7th	Mar. 7th|march7th|삼칠이|삼월칠		얼음|보존|은하열차
+sense	스컹크	냄새|동물|방귀|퇴치|족제비|악취|야생|가스
+sense	향을	피우|피워|향기|냄새|향초
+sense	소	고기|소고기|한우|우유|목장|농장
+sense	진	청바지|데님|술|소주
+sense	모나	리자|모나리자|그림
+sense	요요	장난감|줄|묘기
+sense	스커트	치마|코디|옷|패션|입고|입는|쇼핑|길이
+sense	카페	커피|음료|메뉴|콜라보|디저트|매장
+sense	스카프	목도리|패션|옷|코디
+sense	설탕	각설탕|당|요리|커피|단맛|재료|주방|베이킹
+sense	레이저	빔|광선|포인터|프린터|조준|커터|각인

@@ -1,0 +1,351 @@
+{
+  "tool": "portscan",
+  "impl": "impl-1",
+  "passed": 5,
+  "total": 5,
+  "elapsed_ms": 628,
+  "peak_mb": 13.723,
+  "cases": [
+    {
+      "tool": "portscan",
+      "impl": "impl-1",
+      "case": "crash",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 121,
+      "peak_mb": 13.723,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "portscan",
+        "impl": "impl-1",
+        "case": "crash",
+        "ok": true,
+        "error_class": "crash",
+        "message": "processes[1] has null pid; direct indexing would raise",
+        "pid": null,
+        "port": null,
+        "uid": null,
+        "findings": [
+          {
+            "proto": "tcp",
+            "local_addr": "127.0.0.1",
+            "local_port": 7000,
+            "remote_addr": "0.0.0.0",
+            "remote_port": 0,
+            "state": "Listen",
+            "pid": 100,
+            "process_name": "good.exe",
+            "uid": "S-1-5-21-100",
+            "leftover": false
+          },
+          {
+            "proto": "tcp",
+            "local_addr": "127.0.0.1",
+            "local_port": 7001,
+            "remote_addr": "0.0.0.0",
+            "remote_port": 0,
+            "state": "Listen",
+            "pid": null,
+            "process_name": null,
+            "uid": null,
+            "leftover": false
+          }
+        ],
+        "errors": [
+          {
+            "error_class": "crash",
+            "message": "processes[1] has null pid; direct indexing would raise",
+            "pid": null,
+            "port": null,
+            "uid": null
+          },
+          {
+            "error_class": "crash",
+            "message": "connections[1] has null pid",
+            "pid": null,
+            "port": 7001,
+            "uid": null
+          },
+          {
+            "error_class": "crash",
+            "message": "Unhandled exception while reading process record with null pid",
+            "pid": null,
+            "port": null,
+            "uid": null
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 0,
+          "strategy": "psutil|Get-NetTCPConnection+Win32_Process"
+        }
+      },
+      "schema_errors": []
+    },
+    {
+      "tool": "portscan",
+      "impl": "impl-1",
+      "case": "zombie",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 120,
+      "peak_mb": 13.719,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "portscan",
+        "impl": "impl-1",
+        "case": "zombie",
+        "ok": true,
+        "error_class": "zombie",
+        "message": "port 8080 bound by dead pid 9999 (leftover)",
+        "pid": 9999,
+        "port": 8080,
+        "uid": "S-1-5-21-9999",
+        "findings": [
+          {
+            "proto": "tcp",
+            "local_addr": "127.0.0.1",
+            "local_port": 8080,
+            "remote_addr": "0.0.0.0",
+            "remote_port": 0,
+            "state": "Listen",
+            "pid": 9999,
+            "process_name": "dead-holder.exe",
+            "uid": "S-1-5-21-9999",
+            "leftover": true
+          },
+          {
+            "proto": "tcp",
+            "local_addr": "127.0.0.1",
+            "local_port": 8081,
+            "remote_addr": "10.0.0.2",
+            "remote_port": 443,
+            "state": "Established",
+            "pid": 200,
+            "process_name": "alive.exe",
+            "uid": "S-1-5-21-200",
+            "leftover": false
+          }
+        ],
+        "errors": [
+          {
+            "error_class": "zombie",
+            "message": "port 8080 bound by dead pid 9999 (leftover)",
+            "pid": 9999,
+            "port": 8080,
+            "uid": "S-1-5-21-9999"
+          },
+          {
+            "error_class": "zombie",
+            "message": "port 8080 still bound by pid 9999 which is not running (zombie/orphan)",
+            "pid": 9999,
+            "port": 8080,
+            "uid": null
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 0,
+          "strategy": "psutil|Get-NetTCPConnection+Win32_Process"
+        }
+      },
+      "schema_errors": []
+    },
+    {
+      "tool": "portscan",
+      "impl": "impl-1",
+      "case": "timeout",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 125,
+      "peak_mb": 13.336,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "portscan",
+        "impl": "impl-1",
+        "case": "timeout",
+        "ok": true,
+        "error_class": "timeout",
+        "message": "hang_ms 30000 exceeds --timeout-ms 800; wait skipped",
+        "pid": null,
+        "port": null,
+        "uid": null,
+        "findings": [
+          {
+            "proto": "tcp",
+            "local_addr": "127.0.0.1",
+            "local_port": 9090,
+            "remote_addr": "0.0.0.0",
+            "remote_port": 0,
+            "state": "Listen",
+            "pid": 300,
+            "process_name": "slow.exe",
+            "uid": "S-1-5-21-300",
+            "leftover": false
+          }
+        ],
+        "errors": [
+          {
+            "error_class": "timeout",
+            "message": "hang_ms 30000 exceeds --timeout-ms 800; wait skipped",
+            "pid": null,
+            "port": null,
+            "uid": null
+          },
+          {
+            "error_class": "timeout",
+            "message": "operation exceeded deadline querying pid 300",
+            "pid": 300,
+            "port": null,
+            "uid": null
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 0,
+          "strategy": "psutil|Get-NetTCPConnection+Win32_Process"
+        }
+      },
+      "schema_errors": []
+    },
+    {
+      "tool": "portscan",
+      "impl": "impl-1",
+      "case": "permission",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 120,
+      "peak_mb": 13.438,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "portscan",
+        "impl": "impl-1",
+        "case": "permission",
+        "ok": true,
+        "error_class": "permission",
+        "message": "access denied opening pid 4",
+        "pid": 4,
+        "port": null,
+        "uid": null,
+        "findings": [
+          {
+            "proto": "tcp",
+            "local_addr": "0.0.0.0",
+            "local_port": 135,
+            "remote_addr": "0.0.0.0",
+            "remote_port": 0,
+            "state": "Listen",
+            "pid": 4,
+            "process_name": null,
+            "uid": null,
+            "leftover": false
+          },
+          {
+            "proto": "tcp",
+            "local_addr": "127.0.0.1",
+            "local_port": 18080,
+            "remote_addr": "0.0.0.0",
+            "remote_port": 0,
+            "state": "Listen",
+            "pid": 400,
+            "process_name": "ok.exe",
+            "uid": "S-1-5-21-400",
+            "leftover": false
+          }
+        ],
+        "errors": [
+          {
+            "error_class": "permission",
+            "message": "access denied opening pid 4",
+            "pid": 4,
+            "port": null,
+            "uid": null
+          },
+          {
+            "error_class": "permission",
+            "message": "access denied opening pid 4",
+            "pid": 4,
+            "port": 135,
+            "uid": null
+          },
+          {
+            "error_class": "permission",
+            "message": "Access is denied when opening process 4 (WinError 5)",
+            "pid": 4,
+            "port": null,
+            "uid": null
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 0,
+          "strategy": "psutil|Get-NetTCPConnection+Win32_Process"
+        }
+      },
+      "schema_errors": []
+    },
+    {
+      "tool": "portscan",
+      "impl": "impl-1",
+      "case": "schema",
+      "passed": true,
+      "exit_code": 0,
+      "elapsed_ms": 142,
+      "peak_mb": 8.828,
+      "stdout": "",
+      "stderr": "",
+      "reason": "ok",
+      "result": {
+        "tool": "portscan",
+        "impl": "impl-1",
+        "case": "schema",
+        "ok": true,
+        "error_class": "schema",
+        "message": "processes[0] is str, expected object",
+        "pid": null,
+        "port": null,
+        "uid": null,
+        "findings": [],
+        "errors": [
+          {
+            "error_class": "schema",
+            "message": "processes[0] is str, expected object",
+            "pid": null,
+            "port": null,
+            "uid": null
+          },
+          {
+            "error_class": "schema",
+            "message": "processes[1].pid not an int: 'abc'",
+            "pid": null,
+            "port": null,
+            "uid": null
+          },
+          {
+            "error_class": "schema",
+            "message": "connections[0].local_port not an int: 'oops'",
+            "pid": null,
+            "port": null,
+            "uid": null
+          },
+          {
+            "error_class": "schema",
+            "message": "raw_errors[0] missing text field",
+            "pid": null,
+            "port": null,
+            "uid": null
+          }
+        ],
+        "meta": {
+          "elapsed_ms": 0,
+          "strategy": "psutil|Get-NetTCPConnection+Win32_Process"
+        }
+      },
+      "schema_errors": []
+    }
+  ]
+}

@@ -7,13 +7,18 @@ import com.example.lms.search.policy.SearchPolicyDecision;
 import com.example.lms.search.policy.SearchPolicyEngine;
 import com.example.lms.search.provider.WebSearchProvider;
 import com.example.lms.search.TraceStore;
+import com.example.lms.service.guard.GuardContextHolder;
 import com.example.lms.service.rag.AnalyzeSearchTimeoutTrace;
 import com.example.lms.service.rag.AnalyzeWebSearchRetriever;
+import com.example.lms.service.rag.RagEvidenceAttributionService;
 import com.example.lms.service.rag.pre.QueryContextPreprocessor;
 import com.example.lms.service.routing.plan.RoutingPlanService;
 import com.example.lms.trace.SafeRedactor;
+import com.example.lms.util.HtmlTextUtil;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.langchain4j.data.document.Metadata;
+import dev.langchain4j.data.segment.TextSegment;
 import dev.langchain4j.rag.content.Content;
 import dev.langchain4j.rag.content.retriever.ContentRetriever;
 import dev.langchain4j.rag.query.Query;
@@ -66,6 +71,8 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
     private static final Pattern HREF_DQ = Pattern.compile("href=\\\"(https?://[^\\\"\\s>]+)\\\"", Pattern.CASE_INSENSITIVE);
     private static final Pattern HREF_SQ = Pattern.compile("href='(https?://[^'\\s>]+)'", Pattern.CASE_INSENSITIVE);
     private static final Pattern BARE_URL = Pattern.compile("(https?://\\S+)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern SOURCE_LINE = Pattern.compile("(?im)^\\h*(?:url|source):\\h*(\\S[^\\r\\n]*)");
+    private static final Pattern TITLE_LINE = Pattern.compile("(?im)^\\h*title:\\h*([^\\r\\n]+)");
 
     private final Analyzer analyzer; // signature compatibility
     private final WebSearchProvider webSearchProvider;
@@ -80,7 +87,7 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
     private volatile Semaphore searchAdmissionPermits =
             new Semaphore(DEFAULT_SEARCH_ADMISSION_LIMIT, true);
 
-    private volatile int timeoutMs = 1800;
+    private volatile int timeoutMs = 4500;
     private volatile int webTopK = 10;
 
     public NovaAnalyzeWebSearchRetriever(
@@ -107,6 +114,11 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
         this.timeoutMs = ms;
     }
 
+    @org.springframework.beans.factory.annotation.Value("${search.analyze.timeout-ms:4500}")
+    void configureTimeoutMs(int ms) {
+        setTimeoutMs(ms);
+    }
+
     @Override
     public void setWebTopK(int k) {
         super.setWebTopK(k);
@@ -122,10 +134,20 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
         resetSearchAdmissionLimit(requestedLimit);
     }
 
+    private static boolean matchesPreparedQuery(String query, Object identity) {
+        return !query.isBlank() && identity instanceof String hash
+                && hash.equals(com.example.lms.util.HashUtil.sha256(query));
+    }
+
     @Override
     public List<Content> retrieve(Query query) {
         String originalQuery = (query != null && query.text() != null) ? query.text().trim() : "";
-        {
+        Map<String, Object> qMeta = com.example.lms.service.rag.QueryUtils.metadata(query);
+        Object preparedQueryHash = qMeta.get("web.chatWorkflowPreparedQueryHash");
+        boolean chatWorkflowQueryPrepared = matchesPreparedQuery(originalQuery, preparedQueryHash)
+                || (qMeta.get("web.chatWorkflowPreparedQueryHashes") instanceof List<?> hashes
+                    && !originalQuery.isBlank() && hashes.contains(com.example.lms.util.HashUtil.sha256(originalQuery)));
+        if (!chatWorkflowQueryPrepared) {
             Map<String, Object> meta = new LinkedHashMap<>();
             meta.put("purpose", "WEB_SEARCH");
             originalQuery = preprocessor.enrich(originalQuery, meta);
@@ -140,8 +162,6 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
             return Collections.emptyList();
         }
         final long deadlineNs = deadlineAfterMillis(operationTimeoutMs);
-
-        Map<String, Object> qMeta = com.example.lms.service.rag.QueryUtils.metadata(query);
 
         SearchPolicyDecision spDecision = null;
         try {
@@ -160,71 +180,92 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
         if (!explicitWebTopK && spDecision != null) {
             calculatedTopK = safeTuneTopK(calculatedTopK, spDecision, originalQuery);
         }
-        final int reqTopK = calculatedTopK;
-
-        int plannerMax = 8;
-        if (spDecision != null) {
-            plannerMax = safeTunePlannerMax(plannerMax, spDecision, originalQuery);
+        int minCit = metaInt(qMeta, "minCitations", 0);
+        Integer guardMinCit = GuardContextHolder.getOrDefault().getMinCitations();
+        if (guardMinCit != null) {
+            minCit = Math.max(minCit, guardMinCit);
         }
+        final int reqTopK = Math.max(calculatedTopK, Math.max(1, minCit));
 
-        List<String> basePlan = Collections.emptyList();
+        List<String> basePlan = List.of(originalQuery);
         boolean routingPlanFailed = false;
-        CompletionService<List<String>> planCompletions =
-                new ExecutorCompletionService<>(searchIoExecutor);
-        final int boundedPlannerMax = plannerMax;
-        final String plannedOriginalQuery = originalQuery;
-        SubmittedWork<List<String>> planWork = submitLeased(
-                planCompletions,
-                ContextPropagation.wrapCallable(
-                        () -> routingPlanService.plan(plannedOriginalQuery, null, boundedPlannerMax)),
-                "routing_plan",
-                deadlineNs,
-                operationTimeoutMs,
-                originalQuery);
-        if (planWork == null) {
-            return Collections.emptyList();
-        }
-        try {
-            Future<List<String>> completedPlan = pollUntilDeadline(planCompletions, deadlineNs);
-            if (completedPlan == null) {
-                CancelStats stats = cancelOutstanding(List.of(planWork));
-                recordWorkerOutcome(stats);
-                AnalyzeSearchTimeoutTrace.recordCancelSuppressed(
-                        "NovaAnalyze",
-                        operationTimeoutMs,
-                        stats.attempted(),
-                        stats.succeeded(),
-                        originalQuery);
-                traceDeadlineExceeded(originalQuery, "routing_plan", operationTimeoutMs);
+        boolean routingPlanTimedOut = false;
+        if (chatWorkflowQueryPrepared) {
+            TraceStore.put("chat.search.queryPlanReused", true);
+        } else {
+            int plannerMax = 8;
+            if (spDecision != null) {
+                plannerMax = safeTunePlannerMax(plannerMax, spDecision, originalQuery);
+            }
+
+            CompletionService<List<String>> planCompletions =
+                    new ExecutorCompletionService<>(searchIoExecutor);
+            final int boundedPlannerMax = plannerMax;
+            final String plannedOriginalQuery = originalQuery;
+            long phaseStartedNs = System.nanoTime();
+            long planBudgetMs = Math.min(1500L, remainingMillis(deadlineNs) / 2);
+            long planDeadlineNs = Math.min(deadlineNs, deadlineAfterMillis(planBudgetMs));
+            SubmittedWork<List<String>> planWork = submitLeased(
+                    planCompletions,
+                    ContextPropagation.wrapCallable(
+                            () -> routingPlanService.plan(plannedOriginalQuery, null, boundedPlannerMax)),
+                    "routing_plan",
+                    planDeadlineNs,
+                    planBudgetMs,
+                    originalQuery);
+            try {
+                Future<List<String>> completedPlan = planWork == null ? null
+                        : pollUntilDeadline(planCompletions, planDeadlineNs);
+                if (completedPlan == null) {
+                    if (planWork != null) {
+                        cancelAndTrace(List.of(planWork), "routing_plan", phaseStartedNs,
+                                planBudgetMs, true, originalQuery);
+                        traceDeadlineExceeded(originalQuery, "routing_plan", planBudgetMs);
+                    } else if (Thread.currentThread().isInterrupted() || remainingMillis(planDeadlineNs) > 0L) {
+                        return Collections.emptyList();
+                    }
+                    routingPlanFailed = true;
+                    routingPlanTimedOut = true;
+                } else {
+                    try {
+                        List<String> planned = completedPlan.get();
+                        basePlan = planned == null ? Collections.emptyList() : planned;
+                    } catch (ExecutionException | CancellationException planFailure) {
+                        routingPlanFailed = true;
+                        routingPlanTimedOut = "timeout".equals(analyzeFailureReason(planFailure));
+                        traceRoutingPlanFailure(originalQuery, planFailure);
+                    }
+                }
+            } catch (InterruptedException interrupted) {
+                cancelAndTrace(List.of(planWork), "routing_plan", phaseStartedNs,
+                        planBudgetMs, false, originalQuery);
+                traceInterruptedPoll(originalQuery, interrupted);
+                Thread.currentThread().interrupt();
                 return Collections.emptyList();
             }
-            try {
-                List<String> planned = completedPlan.get();
-                basePlan = planned == null ? Collections.emptyList() : planned;
-            } catch (ExecutionException | CancellationException planFailure) {
-                routingPlanFailed = true;
-                traceRoutingPlanFailure(originalQuery, planFailure);
+        }
+
+        List<String> queries = Collections.emptyList();
+        if (routingPlanTimedOut) {
+            if (Thread.currentThread().isInterrupted() || remainingMillis(deadlineNs) <= 0L) {
+                return Collections.emptyList();
             }
-        } catch (InterruptedException interrupted) {
-            CancelStats stats = cancelOutstanding(List.of(planWork));
-            recordWorkerOutcome(stats);
-            traceInterruptedPoll(originalQuery, interrupted);
-            Thread.currentThread().interrupt();
-            return Collections.emptyList();
-        }
-
-        List<String> queries = routingPlanFailed
-                ? Collections.emptyList()
-                : (spDecision != null)
-                        ? safeApplyPolicy(basePlan, originalQuery, spDecision)
-                        : basePlan;
-
-        if (!routingPlanFailed && (queries == null || queries.isEmpty())) {
+            TraceStore.put("nova.analyze.routingPlanFallback", "original_query");
             queries = List.of(originalQuery);
+        } else if (!routingPlanFailed) {
+            queries = spDecision != null && !chatWorkflowQueryPrepared
+                    ? safeApplyPolicy(basePlan, originalQuery, spDecision) : basePlan;
+            if (queries == null || queries.isEmpty()) {
+                queries = List.of(originalQuery);
+            }
         }
 
+        final String retrievalOriginalQuery = originalQuery;
+        final AtomicBoolean preparedOriginalLegFailed = new AtomicBoolean();
+        boolean observedPreparedOriginalTerminalEmpty = false;
         List<String> merged = new ArrayList<>();
-        if (!routingPlanFailed) {
+        if (!queries.isEmpty()) {
+            long phaseStartedNs = System.nanoTime();
             CompletionService<List<String>> completions =
                     new ExecutorCompletionService<>(searchIoExecutor);
             List<SubmittedWork<List<String>>> submitted = new ArrayList<>();
@@ -238,6 +279,9 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
                             try {
                                 return webSearchProvider.search(q, reqTopK);
                             } catch (Exception e) {
+                                if (chatWorkflowQueryPrepared && retrievalOriginalQuery.equals(q)) {
+                                    preparedOriginalLegFailed.set(true);
+                                }
                                 log.debug("[Analyze][nova] web search failed failureReason={} errorType={} queryHash={} queryLength={}",
                                         analyzeFailureReason(e),
                                         analyzeErrorType(e),
@@ -256,7 +300,7 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
                 }
             }
 
-            if (submitted.isEmpty() && queries != null && !queries.isEmpty()) {
+            if (submitted.isEmpty()) {
                 return Collections.emptyList();
             }
 
@@ -269,10 +313,16 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
                     }
                     remaining--;
                     if (completed.isCancelled()) {
+                        traceSubsystemFailure();
                         continue;
                     }
                     try {
                         List<String> part = completed.get();
+                        if (chatWorkflowQueryPrepared
+                                && (part == null || part.isEmpty())
+                                && !preparedOriginalLegFailed.get()) {
+                            observedPreparedOriginalTerminalEmpty = true;
+                        }
                         if (part != null && !part.isEmpty()) {
                             merged.addAll(part);
                         }
@@ -291,14 +341,9 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
                 }
             }
 
-            CancelStats cancelStats = cancelOutstanding(submitted);
-            recordWorkerOutcome(cancelStats);
-            AnalyzeSearchTimeoutTrace.recordCancelSuppressed(
-                    "NovaAnalyze",
-                    operationTimeoutMs,
-                    cancelStats.attempted(),
-                    cancelStats.succeeded(),
-                    originalQuery);
+            boolean timedOut = remaining > 0 && !Thread.currentThread().isInterrupted();
+            cancelAndTrace(submitted, "planner_search", phaseStartedNs,
+                    operationTimeoutMs, timedOut, originalQuery);
         }
 
         List<String> flattened = new ArrayList<>();
@@ -321,7 +366,12 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
             dedup.putIfAbsent(key, snippet);
         }
 
-        if (dedup.isEmpty()) {
+        boolean suppressDuplicatePreparedFallback =
+                chatWorkflowQueryPrepared && observedPreparedOriginalTerminalEmpty;
+        if (suppressDuplicatePreparedFallback) {
+            TraceStore.put("nova.analyze.preparedLegEmptyRetrySuppressed", true);
+        }
+        if (dedup.isEmpty() && !routingPlanTimedOut && !suppressDuplicatePreparedFallback) {
             List<String> fallback = searchOriginalWithinDeadline(
                     originalQuery,
                     reqTopK,
@@ -343,8 +393,30 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
 
         return dedup.values().stream()
                 .limit(reqTopK)
-                .map(Content::from)
+                .map(this::toAttributedContent)
                 .collect(Collectors.toList());
+    }
+
+    private Content toAttributedContent(String snippet) {
+        String rawUrl = extractUrl(snippet);
+        if (rawUrl == null) {
+            rawUrl = RagEvidenceAttributionService.firstUrlFromText(snippet);
+        }
+        String sourceUrl = RagEvidenceAttributionService.sanitizePublicUrl(rawUrl);
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("retrieval_lane", "nova_analyze");
+        if (sourceUrl != null) {
+            meta.put("url", sourceUrl);
+            meta.put("source", sourceUrl);
+        }
+        Matcher titleLine = TITLE_LINE.matcher(snippet);
+        String title = titleLine.find() ? HtmlTextUtil.stripAndCollapse(titleLine.group(1))
+                : HtmlTextUtil.extractSearchSourceTitle(snippet);
+        title = SafeRedactor.safeMessage(title, 180);
+        if (title != null && !title.isBlank()) {
+            meta.put("title", title);
+        }
+        return Content.from(TextSegment.from(snippet, Metadata.from(meta)));
     }
 
     private long effectiveOperationTimeoutMs() {
@@ -373,8 +445,8 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
     private static <T> Future<T> pollUntilDeadline(
             CompletionService<T> completions,
             long deadlineNs) throws InterruptedException {
-        long remainingMs = remainingMillis(deadlineNs);
-        return remainingMs <= 0L ? null : completions.poll(remainingMs, TimeUnit.MILLISECONDS);
+        long remainingNs = deadlineNs - System.nanoTime();
+        return remainingNs <= 0L ? null : completions.poll(remainingNs, TimeUnit.NANOSECONDS);
     }
 
     private <T> SubmittedWork<T> submitLeased(
@@ -424,6 +496,7 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
             int reqTopK,
             long deadlineNs,
             long operationTimeoutMs) {
+        long phaseStartedNs = System.nanoTime();
         if (remainingMillis(deadlineNs) <= 0L) {
             traceDeadlineExceeded(originalQuery, "original_fallback", operationTimeoutMs);
             return Collections.emptyList();
@@ -443,22 +516,16 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
         try {
             Future<List<String>> completed = pollUntilDeadline(completions, deadlineNs);
             if (completed == null) {
-                CancelStats stats = cancelOutstanding(List.of(work));
-                recordWorkerOutcome(stats);
-                AnalyzeSearchTimeoutTrace.recordCancelSuppressed(
-                        "NovaAnalyze",
-                        operationTimeoutMs,
-                        stats.attempted(),
-                        stats.succeeded(),
-                        originalQuery);
+                cancelAndTrace(List.of(work), "original_fallback", phaseStartedNs,
+                        operationTimeoutMs, true, originalQuery);
                 traceDeadlineExceeded(originalQuery, "original_fallback", operationTimeoutMs);
                 return Collections.emptyList();
             }
             List<String> result = completed.get();
             return result == null ? Collections.emptyList() : result;
         } catch (InterruptedException interrupted) {
-            CancelStats stats = cancelOutstanding(List.of(work));
-            recordWorkerOutcome(stats);
+            cancelAndTrace(List.of(work), "original_fallback", phaseStartedNs,
+                    operationTimeoutMs, false, originalQuery);
             traceInterruptedPoll(originalQuery, interrupted);
             Thread.currentThread().interrupt();
             return Collections.emptyList();
@@ -504,6 +571,20 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
         }
     }
 
+    private static void cancelAndTrace(List<? extends SubmittedWork<?>> submitted, String step,
+            long phaseStartedNs, long timeoutMs, boolean timedOut, String query) {
+        if (timedOut) {
+            traceSubsystemFailure();
+        }
+        long waitedMs = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - phaseStartedNs));
+        CancelStats stats = cancelOutstanding(submitted);
+        recordWorkerOutcome(stats);
+        String cause = timedOut ? "timeout_hard"
+                : stats.succeeded() < stats.attempted() ? "cancel_suppressed" : "cancelled_early";
+        AnalyzeSearchTimeoutTrace.recordCancelSuppressed(
+                "NovaAnalyze", step, cause, timeoutMs, waitedMs, stats.attempted(), stats.succeeded(), query);
+    }
+
     private static CancelStats cancelOutstanding(List<? extends SubmittedWork<?>> submitted) {
         int attempted = 0;
         int succeeded = 0;
@@ -537,6 +618,7 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
     }
 
     private static void traceAdmissionFailure(String query, String stage, Throwable error) {
+        traceSubsystemError();
         TraceStore.put("nova.search.admission.reason", "executor_saturated");
         TraceStore.put("nova.search.admission.stage",
                 SafeRedactor.traceLabelOrFallback(stage, "unknown"));
@@ -548,6 +630,7 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
     }
 
     private static void traceRoutingPlanFailure(String query, Throwable error) {
+        traceSubsystemError();
         TraceStore.put("nova.search.plan.failureReason", "routing_plan_failed");
         TraceStore.put("nova.search.plan.errorType", analyzeErrorType(error));
         TraceStore.put("nova.search.plan.queryHash12", hash12(query));
@@ -555,12 +638,21 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
     }
 
     private static void traceDeadlineExceeded(String query, String stage, long timeoutMs) {
+        traceSubsystemFailure();
         TraceStore.put("nova.search.deadline.reason", "request_deadline_exhausted");
         TraceStore.put("nova.search.deadline.stage",
                 SafeRedactor.traceLabelOrFallback(stage, "unknown"));
         TraceStore.put("nova.search.deadline.timeoutMs", Math.max(0L, timeoutMs));
         TraceStore.put("nova.search.deadline.queryHash12", hash12(query));
         TraceStore.put("nova.search.deadline.queryLength", query == null ? 0 : query.length());
+    }
+
+    private static void traceSubsystemFailure() {
+        TraceStore.put("chat.subsystem.novaAnalyzeTimedOut", true);
+    }
+
+    private static void traceSubsystemError() {
+        TraceStore.put("chat.subsystem.novaAnalyzeFailed", true);
     }
 
     private enum WorkerState {
@@ -739,6 +831,7 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
     }
 
     private static void traceFallbackSearchFailure(String query, Throwable error) {
+        traceSubsystemError();
         TraceStore.put("web.analyze.fallbackSearch.failed", true);
         TraceStore.put("web.analyze.fallbackSearch.failureReason", analyzeFailureReason(error));
         TraceStore.put("web.analyze.fallbackSearch.errorType", analyzeErrorType(error));
@@ -747,6 +840,7 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
     }
 
     private static void tracePlannedSearchFailure(String query, Throwable error) {
+        traceSubsystemError();
         TraceStore.put("web.analyze.plannedSearch.failed", true);
         TraceStore.put("web.analyze.plannedSearch.failureReason", analyzeFailureReason(error));
         TraceStore.put("web.analyze.plannedSearch.errorType", analyzeErrorType(error));
@@ -755,6 +849,7 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
     }
 
     private static void tracePartialSearchFailure(String query, Throwable error) {
+        traceSubsystemFailure();
         TraceStore.put("web.analyze.partialSearch.failed", true);
         TraceStore.put("web.analyze.partialSearch.failureReason", analyzeFailureReason(error));
         TraceStore.put("web.analyze.partialSearch.errorType", analyzeErrorType(error));
@@ -803,9 +898,6 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
     private boolean looksLikeBraveJson(String s) {
         if (s == null) return false;
         String trimmed = s.trim();
-        if (trimmed.length() < 100) {
-            return false;
-        }
         return trimmed.startsWith("{")
                 && trimmed.contains("\"web\"")
                 && trimmed.contains("\"results\"");
@@ -822,7 +914,7 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
                 String url = node.path("url").asText("");
 
                 StringBuilder sb = new StringBuilder();
-                if (!title.isBlank()) sb.append(title.trim()).append("\n");
+                if (!title.isBlank()) sb.append("Title: ").append(title.trim()).append("\n");
                 if (!desc.isBlank()) sb.append(desc.trim()).append("\n");
                 if (!url.isBlank()) sb.append("URL: ").append(url.trim());
 
@@ -889,6 +981,13 @@ public class NovaAnalyzeWebSearchRetriever extends AnalyzeWebSearchRetriever imp
             return null;
         }
         String s = snippet;
+
+        Matcher sourceLine = SOURCE_LINE.matcher(s);
+        if (sourceLine.find()) {
+            String source = HtmlTextUtil.normalizeUrl(sourceLine.group(1).strip());
+            String clean = cleanupUrl(source);
+            return clean != null ? clean : source;
+        }
 
         int idx = s.indexOf("URL:");
         if (idx >= 0) {

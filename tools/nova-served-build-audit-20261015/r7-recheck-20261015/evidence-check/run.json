@@ -1,0 +1,79 @@
+{
+  "runId": "2a357c7b-e932-49b7-bfce-3544a575278c",
+  "scope": "verification",
+  "startedAt": "2026-10-15T02:36:20.181137+00:00",
+  "status": "passed",
+  "executable": "python",
+  "argumentCount": 3,
+  "cwd": "C:\\AbandonWare\\demo-1\\demo-1\\src",
+  "commandArgv": [
+    "python",
+    "-B",
+    "-c",
+    "import json\nfrom pathlib import Path\np=Path('tools/nova-served-build-audit-20261015/r7-recheck-20261015')\nx=json.loads((p/'receipt.json').read_text(encoding='utf-8'))\nr=json.loads((p/'run/run.json').read_text(encoding='utf-8'))\nassert r['exitCode']==0 and r['verificationExitCode']==0\nassert x['verdict']=='STALE_SOURCE_NOT_SERVED'\nassert x['stable'] and x['before']==x['after'] and x['r7SourceMatches']\nassert x['limits']['httpGet']==1 and x['served']['httpStatus']==200\nassert x['after'][x['source']]['sha256']==x['r7ExpectedSha256']\nassert x['served']['sha256']==x['after']['build/resources/main/static/assets/display/display-focus-flow.js']['sha256']\nassert x['served']['sha256']!=x['r7ExpectedSha256']\nassert all(x['limits'][k]==0 for k in ('builds','deployments','main18180StartsRestarts','paidApi','modelCalls'))\nassert x['limits']['performanceMs'] is None and x['limits']['realDevice']=='NOT_RUN'\nt=(p/'REPORT.md').read_text(encoding='utf-8')\nassert all(v in t for v in ('STALE_SOURCE_NOT_SERVED',x['r7ExpectedSha256'],x['served']['sha256'],r['runId'],'11:35:12','127.0.0.1:18180'))\nprint('Evidence consistency PASS; product served state STALE; additionalHTTP=0; tests rerun=0')"
+  ],
+  "commandSha256": "7da0dc450c98316493dedf5b56a21d479831e499453a46c9a1939fb55ec3bf3e",
+  "sourceIdentity": [
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\tools\\nova-served-build-audit-20261015\\r7-recheck-20261015\\REPORT.md",
+      "kind": "file",
+      "sha256": "4a7cd2e7a83a45b594d0741f94ff4a06062a1d65cd8e1217ae849dc22d7c6e8b",
+      "bytes": 2550
+    },
+    {
+      "path": "C:\\AbandonWare\\demo-1\\demo-1\\src\\tools\\nova-served-build-audit-20261015\\r7-recheck-20261015\\receipt.json",
+      "kind": "file",
+      "sha256": "006ad670b37434e0b5c94031e8173ef293f70b2bca1eb00c46c1f37712c032bb",
+      "bytes": 3421
+    }
+  ],
+  "expectedSuites": [],
+  "exitCode": 0,
+  "verificationExitCode": 0,
+  "resultFiles": [],
+  "failures": [],
+  "log": "command.log",
+  "ownerRun": {
+    "runId": "2a357c7b-e932-49b7-bfce-3544a575278c",
+    "tool": "run_verified_command",
+    "recorderPid": 56764,
+    "parentPid": 57320,
+    "agentHost": null,
+    "cwd": "C:\\AbandonWare\\demo-1\\demo-1\\src",
+    "commandId": null,
+    "contractPath": null,
+    "stageId": null,
+    "phase": null,
+    "startedAt": "2026-10-15T02:36:20.181137+00:00",
+    "declared": {
+      "sources": [
+        "tools/nova-served-build-audit-20261015/r7-recheck-20261015/REPORT.md",
+        "tools/nova-served-build-audit-20261015/r7-recheck-20261015/receipt.json"
+      ],
+      "suites": [],
+      "expectedArtifacts": [
+        "run.json",
+        "command.log"
+      ]
+    }
+  },
+  "pid": 54544,
+  "endedAt": "2026-10-15T02:36:20.266958+00:00",
+  "elapsedMs": 62,
+  "totals": {
+    "tests": 0,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0
+  },
+  "servedReceipt": {
+    "servedFromRunId": "2a357c7b-e932-49b7-bfce-3544a575278c",
+    "servedAt": "2026-10-15T02:36:20.266958+00:00",
+    "statusAtServe": "passed",
+    "phaseOutcomeAtServe": null,
+    "artifactSha256": {
+      "command.log": "3be15b255ecebaa5d3fd2392a101ef997c007da90cd168e91f629e7cb1788fe0"
+    },
+    "servedSha256": "c87ee750479bc90e2c2d3ff5202d0a09e991d3cc42a1af4dcec2397adfe9aa7a"
+  }
+}

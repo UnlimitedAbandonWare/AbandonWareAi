@@ -66,7 +66,7 @@ class ChatFrontendSelectionEntropyFocusedTest {
         String source = Files.readString(CHAT_JS, StandardCharsets.UTF_8);
 
         String render = between(source,
-                "function renderChatEvent(payload, assistant, fallbackType = \"message\")",
+                "function renderChatEvent(",
                 "async function requestServerCancel(");
         assertTrue(render.contains("type === \"selection_entropy\""));
         assertTrue(render.contains("renderSelectionEntropyTrace(payload, assistant)"));
@@ -86,10 +86,10 @@ class ChatFrontendSelectionEntropyFocusedTest {
         assertTrue(stopped.contains("clearSelectionEntropyTrace(node)"));
 
         String send = between(source,
-                "async function sendMessageUnlocked(text)",
+                "async function sendMessageUnlocked(",
                 "function isActiveStreamRenderTarget(");
-        assertTrue(send.indexOf("clearSelectionEntropyTrace(dom.chatMessages)")
-                        < send.indexOf("appendMessage(\"user\", text)"),
+        int freshClear = send.indexOf("clearSelectionEntropyTrace(dom.chatMessages)");
+        assertTrue(freshClear >= 0 && freshClear < send.indexOf("appendMessage(\"user\", text)"),
                 "fresh request clearing must happen before new bubbles are created");
         assertTrue(count(send, "clearSelectionEntropyTrace(assistant)") >= 2,
                 "AbortError and terminal error handling must both clear the request card");
@@ -97,14 +97,14 @@ class ChatFrontendSelectionEntropyFocusedTest {
         String newSession = between(source,
                 "function startNewChatSession()",
                 "function restoredSessionSetting(");
-        assertTrue(newSession.indexOf("clearSelectionEntropyTrace(dom.chatMessages)")
-                        < newSession.indexOf("dom.chatMessages.replaceChildren()"));
+        int newSessionClear = newSession.indexOf("clearSelectionEntropyTrace(dom.chatMessages)");
+        assertTrue(newSessionClear >= 0 && newSessionClear < newSession.indexOf("dom.chatMessages.replaceChildren()"));
 
         String selection = between(source,
                 "async function selectSessionCandidate(candidateId)",
                 "function currentControlSettings(");
-        assertTrue(selection.indexOf("clearSelectionEntropyTrace(dom.chatMessages)")
-                        < selection.indexOf("dom.chatMessages.replaceChildren()"));
+        int candidateClear = selection.indexOf("clearSelectionEntropyTrace(dom.chatMessages)");
+        assertTrue(candidateClear >= 0 && candidateClear < selection.indexOf("dom.chatMessages.replaceChildren()"));
 
         String hydration = between(source,
                 "async function hydrateRestoredSessionTranscript()",

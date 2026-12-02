@@ -12,7 +12,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 @ConfigurationProperties(prefix = "image.jobs")
 public class ImageJobProperties {
 
-    private long relayDelayMs = 300_000; // 5분
+    private long relayDelayMs = 15_000; // 15초 — UI 기대 폴링 창(120s, ImageJobService expectedUiPollMs) 안의 워커 픽업 주기
     private int etaSamples = 10;
 
     public long getRelayDelayMs() { return relayDelayMs; }

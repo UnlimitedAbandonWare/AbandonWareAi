@@ -7,6 +7,7 @@ public final class TimeBudget {
     private final LongSupplier nanoClock;
     private final long startNano;
     private final long durationNanos;
+    private final TimeBudget parent;
     /**
      * Cooperative cancellation: the object is shared by reference across the
      * request's async boundary (ContextPropagation), so cancelling here makes
@@ -27,9 +28,20 @@ public final class TimeBudget {
     }
 
     private TimeBudget(LongSupplier nanoClock, long startNano, long durationNanos) {
+        this(nanoClock, startNano, durationNanos, null);
+    }
+
+    private TimeBudget(LongSupplier nanoClock, long startNano, long durationNanos, TimeBudget parent) {
         this.nanoClock = nanoClock;
         this.startNano = startNano;
         this.durationNanos = durationNanos;
+        this.parent = parent;
+    }
+
+    /** A narrower stage shares this clock and still observes parent cancellation/exhaustion. */
+    public TimeBudget cappedTo(long budgetMillis) {
+        return new TimeBudget(nanoClock, nanoClock.getAsLong(),
+                TimeUnit.MILLISECONDS.toNanos(Math.max(0L, budgetMillis)), this);
     }
 
     /** Adapts an existing JVM monotonic deadline without granting a new budget. */
@@ -43,10 +55,11 @@ public final class TimeBudget {
     }
 
     public long remainingMillis() {
-        if (cancelled.get()) {
+        if (cancelled()) {
             return 0L;
         }
-        return TimeUnit.NANOSECONDS.toMillis(Math.max(0L, durationNanos - elapsedNanos()));
+        long remaining = TimeUnit.NANOSECONDS.toMillis(Math.max(0L, durationNanos - elapsedNanos()));
+        return parent == null ? remaining : Math.min(remaining, parent.remainingMillis());
     }
 
     /** Mark this request's budget cancelled; downstream budget checks then stop new work. */
@@ -55,7 +68,7 @@ public final class TimeBudget {
     }
 
     public boolean cancelled() {
-        return cancelled.get();
+        return cancelled.get() || parent != null && parent.cancelled();
     }
 
     /** Zero means do not wait; callers must not pass it as an unlimited I/O timeout. */

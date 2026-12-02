@@ -1,0 +1,53 @@
+[
+  {
+    "file": "main/java/com/example/lms/api/ChatApiController.java",
+    "preimageSha256": "a37260c2372f739d363f17cf70b14707a55ff46ff03e0061e99600f271f4b4da",
+    "postimageSha256": "97e3ee7cbe8e788abc50085c40f3ee2948d28c5f6ebe24eacb48feae27d7c558",
+    "hunks": [
+      "@@ -424,0 +425 @@\n",
+      "@@ -430 +431,2 @@\n"
+    ],
+    "addedLines": 3,
+    "deletedLines": 1
+  },
+  {
+    "file": "src/test/java/com/example/lms/api/ChatApiControllerMultiTurnPrefetchTest.java",
+    "preimageSha256": "52fb0d6a9ef17cfa8e6dea2b33aaa2db75e358cb7a0fb27f0f3423135706b853",
+    "postimageSha256": "9c628d2f950e84c1fa7d713ec309364da7608fb32c100cb497210c319418223c",
+    "hunks": [
+      "@@ -16,0 +17,2 @@\n",
+      "@@ -112,3 +114,4 @@\n",
+      "@@ -149,0 +153,3 @@\n",
+      "@@ -152 +158,3 @@\n"
+    ],
+    "addedLines": 12,
+    "deletedLines": 4
+  },
+  {
+    "file": "main/java/com/example/lms/service/verification/ClaimVerifierService.java",
+    "preimageSha256": "b028733446133515758949d9c8efbcf0101a5317cbe616fc1c53c0a3c0c22906",
+    "postimageSha256": "f1195b65448620f01bdea1a380702b9f32b53cf0e272d2ffa40dbcd5d2089019",
+    "hunks": [
+      "@@ -269 +269,2 @@\n",
+      "@@ -271 +272 @@\n"
+    ],
+    "addedLines": 3,
+    "deletedLines": 2
+  },
+  {
+    "file": "src/test/java/com/example/lms/service/FinalVerifierRuntimeContractTest.java",
+    "preimageSha256": "cf74fe4c2925ae5a1a5bab890f75a1a5031ce7a6f726dd4b7ea9fa54e9fcf9c9",
+    "postimageSha256": "7d729ddba081a82535dde825c9fb809f9ea10132111f806636d3ff33a3426ec2",
+    "hunks": [
+      "@@ -27,0 +28 @@\n",
+      "@@ -178,2 +179,4 @@\n",
+      "@@ -180,0 +184,2 @@\n",
+      "@@ -188 +193,4 @@\n",
+      "@@ -191,3 +199,3 @@\n",
+      "@@ -195 +203 @@\n",
+      "@@ -202,4 +210,5 @@\n"
+    ],
+    "addedLines": 20,
+    "deletedLines": 11
+  }
+]

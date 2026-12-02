@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+# scripts/test_dot_memory_thinking_boost.py
+"""Unit tests for dot_memory_thinking_boost + dot_tool_pick trigger wiring.
+
+Run: python -B -m unittest scripts/test_dot_memory_thinking_boost.py
+"""
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import dot_memory_thinking_boost as boost  # noqa: E402
+import dot_tool_pick  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _cli(argv):
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        code = boost.main(argv)
+    return code, buf.getvalue()
+
+
+class TestSynonymExpansion(unittest.TestCase):
+    def test_korean_memory_expands_to_english(self):
+        terms = dict(boost.expand_terms("기억"))
+        self.assertIn("memory", terms)
+        self.assertEqual(terms["기억"], 1.0)
+        self.assertLess(terms["memory"], 1.0)
+
+    def test_thinking_expansion(self):
+        terms = dict(boost.expand_terms("띵킹"))
+        self.assertIn("thinking", terms)
+        self.assertIn("reasoning", terms)
+
+    def test_restart_g2_devin_groups(self):
+        self.assertIn("18180", dict(boost.expand_terms("재시작")))
+        self.assertIn("576x288", dict(boost.expand_terms("g2")))
+        self.assertIn("swe-2-max", dict(boost.expand_terms("devin")))
+
+
+class TestRecall(unittest.TestCase):
+    def test_recall_returns_ranked_hits(self):
+        hits = boost.recall("memory", limit=5, root=str(ROOT))
+        self.assertTrue(hits, "memory 질의는 PACK/LOG를 반드시 맞춰야 한다")
+        scores = [h["score"] for h in hits]
+        self.assertEqual(scores, sorted(scores, reverse=True))
+        for h in hits:
+            self.assertIn(h["tier"], (1, 2, 3, 4, 5, 6, 7, 8))
+            self.assertTrue(h["line"])
+
+    def test_recall_synonym_hit(self):
+        # 한국어 "기억"은 영어 memory 줄도 매칭해야 한다
+        hits = boost.recall("기억", limit=10, root=str(ROOT))
+        self.assertTrue(hits)
+        self.assertTrue(any("memory" in h["line"].lower()
+                            or "기억" in h["line"] for h in hits))
+
+    def test_recall_empty_and_failsoft(self):
+        self.assertEqual(boost.recall("", root=str(ROOT)), [])
+        self.assertEqual(boost.recall("   ", root=str(ROOT)), [])
+        # 없는 root 도 예외 없이 빈 리스트
+        self.assertEqual(boost.recall("memory", root="Z:/nonexistent"), [])
+        code, _ = _cli(["recall", ""])
+        self.assertEqual(code, 2)
+        code, out = _cli(["recall", "zzzz-no-such-term-qqq"])
+        self.assertEqual(code, 2)
+        self.assertIn("no recall hits", out)
+
+    def test_recall_cli_json_and_budget(self):
+        code, out = _cli(["recall", "memory", "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertEqual(payload["action"], "recall")
+        self.assertTrue(payload["hits"])
+        code, out = _cli(["recall", "devin", "--limit", "10"])
+        self.assertEqual(code, 0)
+        self.assertLessEqual(len(out.encode("utf-8")), 1700)
+
+
+class TestExtendedSources(unittest.TestCase):
+    """cv20-05: CONTEXT_PACK.md / SHARED_MEMORY.md / codex-session-summary.json
+    + 한영 vibe 동의어 — 격리된 임시 코퍼스로 검증한다."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="dmtb-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.base = os.path.join(self.tmp, "data", "agent-handoff")
+        os.makedirs(self.base)
+
+    def _write(self, name, text):
+        path = os.path.join(self.base, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def _seed(self):
+        self._write("CONTEXT_PACK.md",
+                    "# Context Pack\ncodex vibe context pack line for 테스트\n")
+        self._write("SHARED_MEMORY.md",
+                    "# SHARED_MEMORY\n"
+                    "- [11-25 11:12] #a1 dot | DECISION | codex memory sync 완료\n")
+        self._write("codex-session-summary.json", json.dumps({
+            "generatedAtUtc": "2026-11-25T00:00:00Z",
+            "sessions": [{"file": "rollout-x.jsonl", "sessionId": "abc123def",
+                          "lastTsUtc": "2026-11-24T22:00:00Z",
+                          "modelProvider": "openai",
+                          "originator": "codex_exec",
+                          "latestUserRequest": "memory boost 최적화 작업"}]}))
+
+    def test_vibe_synonyms(self):
+        self.assertIn("codex", dict(boost.expand_terms("코덱스")))
+        self.assertIn("optimization", dict(boost.expand_terms("최적화")))
+        self.assertIn("vibe", dict(boost.expand_terms("바이브")))
+        self.assertIn("세션", dict(boost.expand_terms("session")))
+        self.assertIn("sync", dict(boost.expand_terms("동기화")))
+
+    def test_new_tiers_indexed(self):
+        self._seed()
+        hits = boost.recall("코덱스 최적화", limit=10, root=self.tmp)
+        kinds = {h["kind"] for h in hits}
+        self.assertIn("ctx", kinds)
+        self.assertIn("shared", kinds)
+        self.assertIn("codex-session", kinds)
+        self.assertIn(6, {h["tier"] for h in hits})
+        self.assertIn(7, {h["tier"] for h in hits})
+        self.assertIn(8, {h["tier"] for h in hits})
+
+    def test_nested_context_pack_path(self):
+        self._write(os.path.join("toolopt1101-context-pack", "CONTEXT_PACK.md"),
+                    "# pack\nnested codex context pack line\n")
+        hits = boost.recall("codex", limit=10, root=self.tmp)
+        self.assertTrue(any(h["kind"] == "ctx"
+                            and "toolopt1101-context-pack" in h["ref"]
+                            for h in hits))
+
+    def test_optional_sources_missing_is_failsoft(self):
+        # 파일 하나도 없는 임시 root — 예외 없이 빈 리스트
+        self.assertEqual(boost.recall("codex", root=self.tmp), [])
+
+    def test_shared_memory_top3_cap(self):
+        lines = ["# SHARED_MEMORY"]
+        for i in range(10):
+            lines.append("- [11-25 10:%02d] #x%d dot | NOTE | codex item %d"
+                         % (i, i, i))
+        self._write("SHARED_MEMORY.md", "\n".join(lines))
+        hits = boost.recall("codex", limit=20, root=self.tmp)
+        shared = [h for h in hits if h["kind"] == "shared"]
+        self.assertLessEqual(len(shared), 3)
+        for h in shared:
+            self.assertTrue(h["when"].endswith("-11-25"))
+
+    def test_malformed_session_json_failsoft(self):
+        self._write("codex-session-summary.json", "{not json")
+        self.assertEqual(boost.recall("codex", root=self.tmp), [])
+
+
+class TestThink(unittest.TestCase):
+    def test_scaffold_sections_and_injection(self):
+        sc = boost.think("18180 restart 후 /chat 검증", root=str(ROOT))
+        self.assertIsNotNone(sc)
+        for key in ("t0_intent", "t0_delta", "t0_hypothesis",
+                    "t0_alternatives", "model_directive",
+                    "memory_injection"):
+            self.assertIn(key, sc)
+        self.assertIn("gpt-6.2-sol", sc["model_directive"])
+        self.assertIn("ultra", sc["model_directive"])
+        self.assertGreaterEqual(len(sc["t0_alternatives"]), 2)
+        self.assertTrue(sc["memory_injection"])
+
+    def test_cli_text_sections(self):
+        code, out = _cli(["think", "--task", "dot 메모리 회상 엔진 구현"])
+        self.assertEqual(code, 0)
+        for marker in ("[T0 Intent]", "[T0 Delta]",
+                       "[T0 Hypothesis & Falsification]",
+                       "[T0 Alternatives]", "[Model Directive]",
+                       "[Memory Injection]"):
+            self.assertIn(marker, out)
+        self.assertIn("gpt-6.2-sol", out)
+
+    def test_cli_json(self):
+        code, out = _cli(["think", "--task", "memory boost",
+                          "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertEqual(payload["action"], "think")
+        self.assertEqual(payload["executionStatus"], "NOT_RUN")
+
+    def test_empty_task_rejected(self):
+        self.assertIsNone(boost.think("", root=str(ROOT)))
+        self.assertIsNone(boost.think("   ", root=str(ROOT)))
+
+
+class TestToolPickWiring(unittest.TestCase):
+    def test_new_triggers(self):
+        cases = {"메모리": "dot-memory-recall",
+                 "띵킹": "dot-thinking-protocol",
+                 "과거 기록": "dot-memory-recall",
+                 "그록 메모리": "grok-memory-recall"}
+        for ask, want in cases.items():
+            out = dot_tool_pick.pick(ROOT, ask)
+            self.assertEqual(out.get("triggerId"), want,
+                             "ask=%r -> %r (want %r)" % (
+                                 ask, out.get("triggerId"), want))
+            self.assertIn("dot_memory_thinking_boost.py",
+                          out["primaryCommand"])
+
+    def test_recipes(self):
+        rid, entry = dot_tool_pick.recipe_lookup("memory")
+        self.assertEqual(rid, "memory")
+        self.assertIn("recall", entry["command"])
+        rid, entry = dot_tool_pick.recipe_lookup("think")
+        self.assertEqual(rid, "think")
+        self.assertIn("think --task", entry["command"])
+
+
+class TestStartupCost(unittest.TestCase):
+    """pytk-D10: import 시 무거운 모듈(argparse)이 sys.modules 에 없어야 한다."""
+
+    SCRIPT = ROOT / "scripts" / "dot_memory_thinking_boost.py"
+
+    def _run(self, *args):
+        return subprocess.run(
+            [sys.executable, "-B", str(self.SCRIPT), *args],
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", cwd=str(ROOT), timeout=60)
+
+    def test_no_argparse_on_import(self):
+        code = (
+            "import importlib.util, sys;"
+            "spec = importlib.util.spec_from_file_location('m', r'%s');"
+            "m = importlib.util.module_from_spec(spec);"
+            "spec.loader.exec_module(m);"
+            "print('argparse' in sys.modules)"
+        ) % str(self.SCRIPT)
+        r = subprocess.run([sys.executable, "-B", "-c", code],
+                           capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "False")
+
+    def test_help_fast_exit(self):
+        r = self._run("--help")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("usage", r.stdout.lower())
+
+    def test_cli_json_parseable_subprocess(self):
+        r = self._run("recall", "memory", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        payload = json.loads(r.stdout)
+        self.assertEqual(payload["action"], "recall")
+        self.assertIn("hits", payload)
+        r = self._run("think", "--task", "memory boost", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        payload = json.loads(r.stdout)
+        self.assertEqual(payload["action"], "think")
+
+    def test_non_iterable_sessions_and_leap_day_shared_memory_safe(self):
+        from datetime import datetime, timezone
+        with tempfile.TemporaryDirectory() as tmp:
+            handoff = Path(tmp) / "data" / "agent-handoff"
+            handoff.mkdir(parents=True)
+            (handoff / "codex-session-summary.json").write_text(
+                json.dumps({"sessions": 42}), encoding="utf-8")
+            (handoff / "SHARED_MEMORY.md").write_text(
+                "[02-29 12:00] #abc dot | LEARN | leapday memory check\n",
+                encoding="utf-8")
+            now = datetime(2028, 1, 1, tzinfo=timezone.utc)
+            hits = boost.recall("leapday", root=tmp, now=now)
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0]["when"], "2027-02-28")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,25 @@
+{
+  "result": "PASS",
+  "confirm_tests": {
+    "run": 8,
+    "passed": 8,
+    "failed": 0,
+    "exit": 0
+  },
+  "suite": {
+    "tests_run": 467,
+    "passed": 466,
+    "failed": 0,
+    "skipped": 1,
+    "expected_failures": 0,
+    "cases_passed": 5
+  },
+  "suite_exit": 0,
+  "rounds": 2,
+  "cases_passed": 5,
+  "live_verdict": "ABANDON",
+  "live_exit": 4,
+  "implementation_fixes": [],
+  "contract_deviations": [],
+  "goal_tracking": "NOT_RUN: persistent thread unavailable"
+}

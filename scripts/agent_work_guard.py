@@ -19,6 +19,7 @@ failures, keyed by agent+actor+path+cause (not session_id alone).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -26,26 +27,71 @@ import sys
 import time
 from pathlib import Path
 
+from awx_paths import resolve as _awx_resolve
+
 SCHEMA = "awx.agent-work-guard.v2"
-CANONICAL = Path(r"C:\AbandonWare\demo-1\demo-1\src")
+# repo.root is derived from this checkout or AWX_ROOT, not the registry.
+CANONICAL = _awx_resolve("repo.root", registry={})
 RETRY_LIMIT = 3
 LEDGER_TTL_S = 24 * 3600
 LEDGER_MAX = 200
 SNIP = 160
+HOOK_INPUT_LIMIT = 1024 * 1024
 
 FILE_IN_CMD_RE = re.compile(
     r"(?i)(?:^|[\s'\"(=])((?:main|src|scripts|docs|data|agent-prompts|"
     r"__patch_drop__|\.agents|app|frontend)[/\\][^\s\"'`;,)]+\.[A-Za-z0-9]{1,8})"
 )
-READ_RE = re.compile(
-    r"(?i)\b(Get-Content|Get-FileHash|Get-Item|Select-String|"
-    r"type|cat|more|less)\b"
+READ_VERBS = frozenset({
+    "get-content", "gc", "get-filehash", "get-item", "select-string",
+    "type", "cat", "more", "less",
+})
+SEARCH_VERBS = frozenset({
+    "rg", "grep", "findstr", "test-path", "get-childitem", "dir", "ls",
+})
+CREATE_VERBS = frozenset({
+    "new-item", "set-content", "add-content", "out-file", "ni",
+    "mkdir", "md", "copy-item", "move-item",
+})
+PAGER_VERBS = frozenset({"more", "less"})
+REDIRECT_RE = re.compile(r"(?:^|\s)[12]?>>?(?!&)")
+_SEG_SPLIT_RE = re.compile(r"(?:\|\|?|&&|;|\r?\n)+")
+_LEAD_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=\S*\s+")
+_WRAPPER_CMD_RE = re.compile(
+    r"(?i)^(?:powershell(?:\.exe)?|pwsh(?:\.exe)?|bash|sh|cmd(?:\.exe)?)\s+"
+    r"(?:[^;|&\r\n]*?\s)?(?:-(?:c|command)|/[ck])\s+(.+)$"
 )
-SEARCH_RE = re.compile(r"(?i)\b(rg|grep|findstr|Test-Path|Get-ChildItem|dir|ls)\b")
-CREATE_RE = re.compile(
-    r"(?i)\b(New-Item|Set-Content|Add-Content|Out-File|ni|mkdir|md|"
-    r"Copy-Item|Move-Item)\b|[>]{1,2}"
-)
+
+
+def _segment_heads(cmd: str) -> list[tuple[str, str]]:
+    """Extract (normalized_verb, trailing_args) pairs at command position."""
+    text = (cmd or "").strip()
+    m = _WRAPPER_CMD_RE.match(text)
+    if m:
+        inner = m.group(1).strip()
+        if len(inner) >= 2 and inner[0] in "'\"" and inner[-1] == inner[0]:
+            inner = inner[1:-1].strip()
+        text = inner
+    out = []
+    for raw in _SEG_SPLIT_RE.split(text):
+        seg = raw.strip()
+        while seg:
+            nxt = _LEAD_ASSIGN_RE.sub("", seg, count=1)
+            if nxt == seg:
+                break
+            seg = nxt.strip()
+        if not seg:
+            continue
+        if seg.startswith("&"):
+            seg = seg[1:].strip()
+        hm = COMMAND_HEAD.match(seg)
+        if not hm:
+            continue
+        head = next((g for g in hm.groups() if g), "")
+        verb = re.split(r"[/\\]", head)[-1].lower()
+        verb = re.sub(r"\.(?:exe|cmd)$", "", verb)
+        out.append((verb, seg[hm.end():].strip()))
+    return out
 MARKERS = (
     ("gradlew.bat", True),
     ("AGENTS.md", True),
@@ -59,6 +105,24 @@ AGENT_SHELL_TOOL = {
     "codex": "Bash",
     "devin": "exec",
 }
+
+COMMAND_FAMILIES = {
+    "python": "python", "python3": "python", "pythonw": "python", "py": "python",
+    "node": "node", "npm": "node", "npx": "node",
+    "powershell": "powershell", "pwsh": "powershell",
+}
+COMMAND_HEAD = re.compile(r"""^\s*(?:&\s+)?(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s;&|]+))(?=\s|$)""")
+
+
+def declared_command_family(cmd: str) -> str | None:
+    """Classify only the leading executable; never persist tokens or infer child execution."""
+    if cmd.lstrip().startswith(("'", '"')):
+        return None  # A bare quoted PowerShell token can be a string expression.
+    match = COMMAND_HEAD.match(cmd)
+    if not match:
+        return None
+    head = re.split(r"[/\\]", next(p for p in match.groups() if p))[-1].lower()
+    return COMMAND_FAMILIES.get(re.sub(r"\.(?:exe|cmd)$", "", head))
 
 
 def utcnow() -> str:
@@ -156,9 +220,15 @@ def classify_path(root: Path, raw: str) -> dict:
 
 
 def cmd_intent(cmd: str) -> str:
-    create = bool(CREATE_RE.search(cmd or ""))
-    search = bool(SEARCH_RE.search(cmd or ""))
-    read = bool(READ_RE.search(cmd or ""))
+    """Classify command by command-position verbs rather than flag substrings."""
+    heads = _segment_heads(cmd)
+    create = any(v in CREATE_VERBS for v, _ in heads) or bool(REDIRECT_RE.search(cmd or ""))
+    search = any(v in SEARCH_VERBS for v, _ in heads)
+    # Downstream bare pagers (`rg ... | more`) filter stdout and do not read files.
+    read = any(
+        v in READ_VERBS and not (search and v in PAGER_VERBS and not args)
+        for v, args in heads
+    )
     if create and not read:
         return "create"
     if search and not read:
@@ -173,26 +243,49 @@ def cause_from_output(text: str) -> str:
     if "ParserError" in s:
         return "parser"
     if "Cannot find path" in s or "Could not find a part of the path" in s \
-            or "No such file" in s or "ItemNotFoundException" in s:
+            or "No such file" in s or "ItemNotFoundException" in s \
+            or "The system cannot find the path" in s \
+            or "The system cannot find the file" in s:
         return "missing"
-    if "exec_command failed: CreateProcess" in s:
+    if "exec_command failed: CreateProcess" in s \
+            or re.search(r"(?i)CreateProcess[^\n]{0,40}(reject|error|fail)", s):
         return "createprocess"
     if re.search(r"Exit code:\s*[1-9]", s):
         return "nonzero"
     return ""
 
 
+def envelope_claims_success(event: dict) -> bool:
+    """True when the tool envelope reports no failure. A cause found in the
+    output of such a call is a hidden (P11-class) failure: the wrapper said
+    completed while the text carries an error signature."""
+    tr = event_get(event, "toolResult", "tool_result", "tool_response",
+                   "toolResponse")
+    if isinstance(tr, dict):
+        if tr.get("success") is False:
+            return False
+        code = tr.get("exit_code", tr.get("exitCode"))
+        if code not in (None, 0, "0"):
+            return False
+    return True
+
+
 def trace_path(root: Path) -> Path:
     return root / "var" / "agent-work-guard" / "hook-trace.jsonl"
 
 
-def write_trace(root: Path, row: dict) -> None:
+def write_trace(root: Path, row: dict) -> bool:
     """One JSONL line: event, tool name/id, decision, exit, elapsed. No cmd/body."""
     try:
         p = trace_path(root)
         p.parent.mkdir(parents=True, exist_ok=True)
         if p.is_file() and p.stat().st_size > 262144:
-            p.write_text("", encoding="utf-8")
+            # Preserve historical evidence; a size limit must not erase it.
+            archive = p.with_name(f"hook-trace.rotated-{time.time_ns()}-{os.getpid()}.jsonl")
+            try:
+                p.rename(archive)
+            except FileNotFoundError:
+                pass  # Another concurrent writer already rotated this file.
         safe = {
             "at": row.get("at") or utcnow(),
             "phase": row.get("phase") or "",
@@ -202,11 +295,55 @@ def write_trace(root: Path, row: dict) -> None:
             "decision": (row.get("decision") or "")[:24],
             "exit": row.get("exit"),
             "elapsedMs": row.get("elapsedMs"),
+            "stage": "python",
         }
+        if row.get("reasonCode") in ("path-does-not-exist", "doubled-src-prefix",
+                                   "same-target-retry", "worker-port-restart-guard"):
+            safe["reasonCode"] = row["reasonCode"]
+        if re.fullmatch(r"[a-f0-9]{64}", str(row.get("commandHash") or "")):
+            safe["commandHash"] = row["commandHash"]
+        if row.get("agent") in ("codex", "devin") and row.get("declaredCommandFamily") in COMMAND_FAMILIES.values():
+            safe["agent"] = row["agent"]
+            safe["declaredCommandFamily"] = row["declaredCommandFamily"]
         with p.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(safe, ensure_ascii=True) + "\n")
+        return True
     except OSError:
-        return
+        sys.stderr.write("guard-trace-write-failed\n")
+        return False
+
+
+def summarize_trace(rows):
+    """Count paired stages, never add PS and Python elapsed or infer false positives."""
+    unique, unidentified = {}, 0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        call = row.get("toolUseId")
+        if not call:
+            unidentified += row.get("phase") == "exit"
+            continue
+        stage = row.get("stage") or ("ps1" if row.get("wrapper") == "ps1" else "python")
+        if stage not in ("python", "ps1") or row.get("phase") not in ("enter", "exit"):
+            continue
+        event = str(row.get("event") or "").removesuffix(":hidden-fail")
+        key = (call, event, stage, row["phase"])
+        unique.setdefault(key, row)
+    stages, blocked = {}, set()
+    for stage in ("python", "ps1"):
+        exits = [(key, row) for key, row in unique.items() if key[2:] == (stage, "exit")]
+        elapsed = sorted(row["elapsedMs"] for _, row in exits
+                         if type(row.get("elapsedMs")) is int and row["elapsedMs"] >= 0)
+        missing = sum(key[:3] + ("enter",) not in unique for key, _ in exits)
+        missing += sum(key[:3] + ("exit",) not in unique for key in unique if key[2:] == (stage, "enter"))
+        stages[stage] = {"N": len(elapsed), "elapsedSumMs": sum(elapsed),
+                         "p95Ms": elapsed[(95 * len(elapsed) + 99) // 100 - 1] if elapsed else None,
+                         "missingPair": missing}
+        blocked.update(key[:2] for key, row in exits if row.get("exit") == 2)
+    return {"schemaVersion": "awx.guard-trace-summary.v1", "blockedCalls": len(blocked),
+            "true_block": 0, "false_positive": 0, "unknown": len(blocked),
+            "classificationBasis": "contemporaneous-rule-and-same-request-result-required",
+            "stages": stages, "unpairedUnidentifiedRows": unidentified}
 
 
 def ledger_path(root: Path, override=None) -> Path:
@@ -342,6 +479,8 @@ def event_get(event: dict, *names):
 
 
 def detect_agent(event: dict) -> str:
+    if os.environ.get("AWX_WORK_GUARD_HOST") == "grok":
+        return "grok"
     # Event shape wins: this process may inherit GROK_SESSION_ID while
     # simulating Codex/Devin stdin in tests.
     if "toolName" in event or "toolInput" in event or "hookEventName" in event:
@@ -437,6 +576,182 @@ def extract_output(event: dict) -> str:
     return ""
 
 
+LOCAL_SEARCH_TOOLS = {"rg", "grep", "findstr", "select-string"}
+LOCAL_LIST_TOOLS = {"dir", "ls", "get-childitem"}
+LOCAL_READ_TOOLS = {"cat", "type", "get-content", "get-item", "get-filehash", "test-path"}
+RECOVERY_STOP = re.compile(
+    r"(?i)(?:\.env(?:\b|(?=[_]))|\.secrets\b|\bauth\.json\b|"
+    r"(?<![a-z0-9])(?:credentials?|secrets?|tokens?|api[_ -]?keys?|passwords?|authorization|"
+    r"authentication|unauthorized|forbidden|leases?|sandbox)\b|"
+    r"(?<![\w.])(?:401|403|429)(?![\w.])|rate[- ]limit|too many requests|"
+    r"permission|access(?: to [^\r\n]+?)? (?:is )?denied|UnauthorizedAccessException|"
+    r"operation not permitted|requires? elevation|blocked by policy|"
+    r"(?:os error|winerror) 5\b|\bassertion(?:error|failed)?\b|"
+    r"\bassert\b|\bFAILED\b|Traceback \(most recent call last\)|\bFAIL:|"
+    r"\bCreateProcess\b|process (?:running|still running)|timed out|interrupted|truncated)"
+)
+
+
+def codex_failure_diagnostic(response) -> str:
+    """Read terminal status separately from the diagnostic it encloses."""
+    # Unified exec can supply captured output alone, including text that looks like a receipt.
+    if not isinstance(response, dict):
+        return ""
+    if any(response.get(key) is not None for key in ("session_id", "sessionId", "process_id")):
+        return ""
+    if response.get("status") not in (None, "completed", "failed", "error"):
+        return ""
+    codes = [str(response[key]) for key in ("exit_code", "exitCode") if key in response]
+    success = response.get("success")
+    if success is not None and success is not False:
+        return ""
+    if codes:
+        if len(set(codes)) != 1 or not re.fullmatch(r"[1-9]\d{0,9}", codes[0]):
+            return ""
+    elif success is not False:
+        return ""
+    return "\n".join(response[key] for key in ("stderr", "error", "output", "stdout")
+                     if isinstance(response.get(key), str) and response[key].strip())
+
+
+def codex_recovery_context(cmd: str, response) -> str | None:
+    """Offer one static next step for diagnosed failures of simple local commands."""
+    head = COMMAND_HEAD.match(cmd)
+    if not head or not head[3]:
+        return None
+    tool = re.sub(r"\.(?:exe|cmd)$", "", head[3].lower())
+    local_tool = tool in LOCAL_SEARCH_TOOLS or tool in LOCAL_LIST_TOOLS or tool in LOCAL_READ_TOOLS
+    interpreter = COMMAND_FAMILIES.get(tool) == "python"
+    if not (local_tool or interpreter):
+        return None
+    args = cmd[head.end():]
+    if re.search(r"[;|&<>`\r\n$]|\\\\|://|(?:^|\s)(?:--pre(?:=|\s|$)|--hidden\b|"
+                 r"--no-ignore\b|--follow\b|-[uL]\w*\b)", args):
+        return None
+    raw_output = isinstance(response, str)
+    diagnostic = response if raw_output else codex_failure_diagnostic(response)
+    if not diagnostic or len(diagnostic) > 8192:
+        return None
+    diagnostic = re.sub(r"\x1b\[[0-9;]*m", "", diagnostic).strip()
+    if RECOVERY_STOP.search(cmd) or RECOVERY_STOP.search(diagnostic):
+        return None
+    hint = local_recovery_hint(tool, cmd, args, diagnostic)
+    # Unified exec supplies output alone, which can quote a diagnostic even
+    # on success. Require the model to check the host-reported exit first.
+    if hint and raw_output:
+        return "Only if the original tool receipt confirms failure, follow this advice: " + hint
+    return hint
+
+
+def local_recovery_hint(tool: str, cmd: str, args: str, diagnostic: str) -> str | None:
+    tool_prefix = re.escape(tool) + r"(?:\.exe)?\s*:\s*"
+    if COMMAND_FAMILIES.get(tool) == "python":
+        if (re.match(r"\s+-", args)
+                and re.match(r"(?i)(?:unknown option|argument expected for the -*[a-z]+ option)\b", diagnostic)
+                and re.search(r"(?im)^usage: .*\[option\].*\[-c cmd \| -m mod \| file \| -\]", diagnostic)):
+            return "Use python -h to check the interpreter option for the same invocation."
+    elif re.match(r"(?i)(?:ParserError:|(?:bash|sh): (?:line \d+: )?syntax error\b)", diagnostic):
+        return "Express the same local read or search as one PowerShell command with native quoting."
+    elif re.match(r"(?i)" + tool_prefix + r"(?:unrecognized flag|invalid option|unknown option|"
+                  r"a parameter cannot be found)\b", diagnostic):
+        return "Rebuild the same local command using the tool's documented options."
+    elif re.match(r"(?i)" + tool_prefix + r"[^\r\n]*(?:cannot find (?:path|the (?:file|path))|"
+                  r"no such file or directory)\b", diagnostic):
+        return "Check the target relative to the tool's working directory with Test-Path -LiteralPath."
+    elif re.match(r"(?i)(?:(?:bash|sh): (?:line \d+: )?" + tool_prefix + r"command not found\b|"
+                  + tool_prefix + r"the term ['\"]" + re.escape(tool) + r"['\"] is not recognized\b)", diagnostic):
+        if tool in LOCAL_LIST_TOOLS or (tool == "rg" and re.search(r"(?:^|\s)--files(?:\s|$)", cmd)):
+            return "Use Get-ChildItem to list files in the same approved local paths."
+        if tool in {"rg", "grep", "findstr"}:
+            return "Use Select-String for the same approved local paths and matching options."
+        if tool in {"cat", "type"}:
+            return "Use Get-Content -LiteralPath to read the same approved local file."
+    return None
+
+
+# d20-18: a Devin worker session (no AWX_PORT_AUTH_TOKEN) must never restart
+# or kill service ports directly; the coordinator owns port authority.
+GUARDED_SERVICE_PORTS = (
+    "18180", "18181", "18182", "18190", "18191", "18192", "19950")
+PORT_GUARD_REASON = "worker-port-restart-guard"
+PORT_GUARD_NEXT = (
+    "Devin worker sessions cannot restart or kill service ports directly. "
+    "Enqueue the restart through the port authority: python -B "
+    "scripts/central_exec_coordinator.py enqueue-verify — the coordinator "
+    "(AWX_PORT_AUTH_TOKEN) performs the actual restart.")
+PORT_GUARD_BAT_RE = re.compile(
+    r"(?i)\b(?:start-rag|forcerestart-rag|close-rag|close-meta-display"
+    r"|port-aware-reload|start-meta-display|start-g2-display|close-g2-display)"
+    r"(?:\.bat)?\b")
+PORT_GUARD_MANAGE_RE = re.compile(
+    r"(?i)\bmanage\.py\b[^\r\n]*?\b(?:promote|dev|refresh-dev|candidate)(?=[\s;|&'\"]|$)")
+PORT_GUARD_BRIDGE_RE = re.compile(
+    r"(?i)\brag_bat_controller_bridge\.py['\"]?\s+"
+    r"['\"]?(?:start|stop|restart|reflect|manual-stop|clear-manual-stop)['\"]?(?=\s|$)")
+PORT_GUARD_KILL_RE = re.compile(r"(?i)\b(?:stop-process|taskkill)\b")
+PORT_GUARD_PORT_RE = re.compile(
+    r"(?<![\d.])(?:" + "|".join(GUARDED_SERVICE_PORTS) + r")(?![\d.])")
+
+
+def devin_worker_without_port_auth(env) -> bool:
+    """True only for Devin worker sessions lacking the port-authority token."""
+    if (env.get("AWX_PORT_AUTH_TOKEN") or "").strip():
+        return False
+    if (env.get("AWX_EXEC_ROLE") or "").strip().lower() == "worker":
+        return True
+    if (env.get("AWX_AGY_WORKER_ORIGIN") or "").strip().lower() == "devin":
+        return True
+    return bool((env.get("DEVIN_RUN_ID") or "").strip())
+
+
+def port_guard_kind(cmd: str) -> str:
+    """Classify a direct service-port restart/kill command; '' when clean."""
+    cmd = cmd or ""
+    if PORT_GUARD_BAT_RE.search(cmd):
+        return "service-restart-script"
+    if PORT_GUARD_MANAGE_RE.search(cmd):
+        return "manage-promote-dev"
+    for _, args in _segment_heads(cmd):
+        bridge = PORT_GUARD_BRIDGE_RE.search(args)
+        if bridge and "--dry-run" not in args[bridge.end():].split(" -- ", 1)[0].split():
+            return "rag-bridge-lifecycle"
+    if PORT_GUARD_KILL_RE.search(cmd) and PORT_GUARD_PORT_RE.search(cmd):
+        return "service-port-kill"
+    return ""
+
+
+def restart_reflection_guard(root, changed_paths=(), *, target="main", agent="unknown",
+                             reflection=None, build_and_test_passed=False, scanner_fn=None):
+    """Read-only shared restart policy and completion verdict for all callers."""
+    from rag_reflection_verifier import inspect_sources, reflection_decision, server_affecting_paths
+    from rag_restart_policy import STATES, decide, invoke
+    from rag_restart_scanner import scan_restartability
+
+    root = Path(root).resolve()
+    paths = list(changed_paths)
+    affected = server_affecting_paths(paths, include_unknown=True)
+    result = {"schemaVersion": SCHEMA, "agent": agent, "target": target,
+              "reflectionRequired": bool(affected), "ignoredPaths": [path for path in paths if path not in affected]}
+    if not affected:
+        return {**result, "stage": "NO_RESTART_REQUIRED", "blockerCode": None, "policy": None}
+    try:
+        scan = invoke(scanner_fn or scan_restartability, repo_root=root, state_root=root / "var",
+                      target=target, changed_paths=affected)
+    except (OSError, ValueError, RuntimeError):
+        scan = {}
+    states = {name for name, *_ in STATES}
+    if not isinstance(scan, dict) or not (
+            any(scan.get(key) in states for key in ("state", "policyState", "recommendedState")
+                if isinstance(scan.get(key), str))
+            or scan.get("canRestartNow") is True or scan.get("manualStopActive") is True):
+        scan = {"state": "TRANSIENT_CONFLICT", "blockerReasons": ["restart-scan-unverified"]}
+    policy = decide(scan, target=target)
+    images, _, failed = inspect_sources(root, affected)
+    stage, blocker = reflection_decision({} if failed else reflection, postimages=images, target=target,
+                                         built=build_and_test_passed, pending=not policy["autoRestartAllowed"])
+    return {**result, "stage": stage, "blockerCode": blocker, "policy": policy}
+
+
 def next_for(reason: str, rel: str) -> str:
     if reason in ("path-does-not-exist", "missing"):
         return ("create with New-Item/Set-Content under the approved path, "
@@ -453,16 +768,23 @@ def next_for(reason: str, rel: str) -> str:
 
 def verdict_for_cmd(root: Path, cmd: str, ledger=None, agent="unknown",
                     actor="root") -> dict:
+    try:
+        import risk_tier_oracle
+    except ImportError:
+        from scripts import risk_tier_oracle  # type: ignore
     intent = cmd_intent(cmd)
     files = files_in_cmd(cmd)
     hits = [classify_path(root, f) for f in files]
+    risk = risk_tier_oracle.classify_cmd_risk(root, cmd, files)
     retry = []
     block = None
     if intent == "create":
         return {"schemaVersion": SCHEMA, "decision": "allow", "intent": intent,
+                "riskTier": risk["tier"], "fastPath": risk["fastPath"],
                 "reason": "", "next": "", "paths": hits[:8], "retries": []}
     if intent == "search":
         return {"schemaVersion": SCHEMA, "decision": "allow", "intent": intent,
+                "riskTier": risk["tier"], "fastPath": True,
                 "reason": "", "next": "", "paths": hits[:8], "retries": []}
     for h in hits:
         rel = h.get("relative") or h.get("input")
@@ -473,6 +795,9 @@ def verdict_for_cmd(root: Path, cmd: str, ledger=None, agent="unknown",
             block = dict(h)
             block["next"] = next_for("missing", rel)
             break
+        # Dynamic relaxation: LOW-risk existing handoff/docs bypass non-missing parser streak blocks
+        if risk["tier"] == "LOW" and h.get("exists"):
+            continue
         if rel:
             # Reset missing-streaks once the file exists.
             reset_missing_if_exists(root, rel, agent, actor, ledger)
@@ -492,6 +817,8 @@ def verdict_for_cmd(root: Path, cmd: str, ledger=None, agent="unknown",
         "schemaVersion": SCHEMA,
         "decision": "block" if block else "allow",
         "intent": intent,
+        "riskTier": risk["tier"],
+        "fastPath": risk["fastPath"] and not block,
         "reason": (block or {}).get("reason") or "",
         "next": (block or {}).get("next") or "",
         "paths": hits[:8],
@@ -502,24 +829,30 @@ def verdict_for_cmd(root: Path, cmd: str, ledger=None, agent="unknown",
 
 
 def emit_payload(agent: str, blocked: bool, reason: str, nxt: str,
-                 extra=None) -> dict:
+                 extra=None):
+    """Per-host stdout payload. None means: write nothing (exit 0 = allow).
+
+    Codex strict-parses PreToolUse/PostToolUse output: decision "allow"/
+    "approve" is an unsupported field and marks the hook run failed. A Codex
+    success is exit 0 with empty stdout, so the allow path returns None; the
+    verdict detail still lands in the hook trace file.
+    """
     extra = extra or {}
     text = ("work-guard: %s — %s" % (reason, nxt)).strip(" —")
     if agent == "grok":
         payload = {"decision": "deny" if blocked else "allow", "reason": text}
     elif agent == "codex":
-        if blocked:
-            payload = {
-                "decision": "block",
-                "reason": text,
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "deny",
-                    "permissionDecisionReason": text,
-                },
-            }
-        else:
-            payload = {"decision": "allow", "reason": ""}
+        if not blocked:
+            return None
+        payload = {
+            "decision": "block",
+            "reason": text,
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": text,
+            },
+        }
     elif agent == "devin":
         payload = {"decision": "block" if blocked else "approve",
                    "reason": text if blocked else ""}
@@ -538,23 +871,37 @@ def hook(root: Path, event: dict, ledger=None) -> tuple:
     call_id = detect_call_id(event)
     hook_event = str(event_get(event, "hook_event_name", "hookEventName",
                                "event") or "")
+    post = "post" in hook_event.lower()
     write_trace(root, {"phase": "enter", "event": hook_event,
                        "toolName": tool_name, "toolUseId": call_id})
     try:
         agent = detect_agent(event)
         actor = detect_actor(event)
         cmd = extract_cmd(event)
+        declared = {"agent": agent, "declaredCommandFamily": declared_command_family(cmd)} if (
+            agent in ("codex", "devin") and tool_name == AGENT_SHELL_TOOL[agent]
+        ) else {}
+        scoped_pre = agent == "grok" and os.environ.get("AWX_WORK_GUARD_STRICT") == "1"
+        if scoped_pre:
+            from grok_scoped_exec import allowed_hook_call
+            if not allowed_hook_call(root, event, cmd):
+                payload = emit_payload(agent, True, "scoped-command-denied", "Use a named local action.")
+                write_trace(root, {"phase": "exit", "event": hook_event, "toolName": tool_name,
+                                  "toolUseId": call_id, "decision": "deny", "exit": 2,
+                                  "reasonCode": "scoped-command-denied"})
+                return payload, 2
         if not cmd:
-            payload = emit_payload(agent, False, "", "")
+            payload = None if agent == "grok" and post else emit_payload(agent, False, "", "")
             write_trace(root, {"phase": "exit", "event": hook_event,
                                "toolName": tool_name, "toolUseId": call_id,
-                               "decision": payload.get("decision"), "exit": 0,
+                               "decision": (payload or {}).get("decision"), "exit": 0,
                                "elapsedMs": int((time.time() - started) * 1000)})
             return payload, 0
-        if "post" in hook_event.lower():
+        if post:
             out = extract_output(event)
             cause = cause_from_output(out)
             failed = bool(cause)
+            hidden = failed and envelope_claims_success(event)
             recorded = []
             # Count only read-intent failures so create/search/tests do not
             # poison the retry ledger.
@@ -568,36 +915,95 @@ def hook(root: Path, event: dict, ledger=None) -> tuple:
                     else:
                         recorded.append(record(root, rel, "ok", cause or "ok",
                                                ledger, agent, actor, call_id))
-            payload = emit_payload(agent, False, "", "")
-            payload["recorded"] = recorded
-            payload["result"] = "fail" if failed else "ok"
-            write_trace(root, {"phase": "exit", "event": hook_event,
+            elif hidden:
+                # P11 trap: envelope says completed but the output carries an
+                # error signature on a non-read command. No per-path streak is
+                # written (the failed path may be unrelated to later reads);
+                # a marker row lands in the guard record so the signature is
+                # not invisible to the next turn.
+                recorded.append(record(root, "__p11__", "fail",
+                                       "p11-hidden:" + cause, ledger,
+                                       agent, actor, call_id))
+            payload = None if agent == "grok" else emit_payload(agent, False, "", "")
+            if payload is not None:
+                payload["recorded"] = recorded
+                payload["result"] = "fail" if failed else "ok"
+                if hidden:
+                    payload["hiddenFailure"] = {
+                        "cause": cause,
+                        "advisory": "envelope completed but output has an "
+                                    "error signature; verify the target "
+                                    "before retrying (next-turn block "
+                                    "advisory)"}
+            if agent == "codex" and tool_name == "Bash" and hook_event == "PostToolUse":
+                context = codex_recovery_context(cmd, event.get("tool_response"))
+                if context:
+                    payload = {"hookSpecificOutput": {"hookEventName": "PostToolUse",
+                                                      "additionalContext": context}}
+            write_trace(root, {"phase": "exit",
+                               **declared,
+                               "event": hook_event + (":hidden-fail"
+                                                      if hidden else ""),
                                "toolName": tool_name, "toolUseId": call_id,
                                "decision": "allow", "exit": 0,
                                "elapsedMs": int((time.time() - started) * 1000)})
             return payload, 0
+        if devin_worker_without_port_auth(os.environ):
+            port_kind = port_guard_kind(cmd)
+            if port_kind:
+                verdict = {"schemaVersion": SCHEMA, "decision": "block",
+                           "intent": cmd_intent(cmd), "reason": PORT_GUARD_REASON,
+                           "next": PORT_GUARD_NEXT, "portGuard": port_kind,
+                           "paths": [], "retries": [], "agent": agent,
+                           "actor": actor}
+                payload = emit_payload(agent, True, PORT_GUARD_REASON,
+                                       PORT_GUARD_NEXT, verdict)
+                write_trace(root, {"phase": "exit", "event": hook_event,
+                                   **declared,
+                                   "toolName": tool_name, "toolUseId": call_id,
+                                   "decision": (payload or {}).get("decision"),
+                                   "exit": 2,
+                                   "reasonCode": PORT_GUARD_REASON,
+                                   "commandHash": hashlib.sha256(
+                                       cmd.encode("utf-8")).hexdigest(),
+                                   "elapsedMs": int((time.time() - started) * 1000)})
+                return payload, 2
         verdict = verdict_for_cmd(root, cmd, ledger, agent, actor)
         if verdict["decision"] == "block":
             payload = emit_payload(agent, True, verdict["reason"],
                                    verdict["next"], verdict)
             write_trace(root, {"phase": "exit", "event": hook_event,
+                               **declared,
                                "toolName": tool_name, "toolUseId": call_id,
-                               "decision": payload.get("decision"), "exit": 2,
+                               "decision": (payload or {}).get("decision"), "exit": 2,
+                               "reasonCode": verdict["reason"],
+                               "commandHash": hashlib.sha256(cmd.encode("utf-8")).hexdigest(),
                                "elapsedMs": int((time.time() - started) * 1000)})
             return payload, 2
         payload = emit_payload(agent, False, "", "", verdict)
         write_trace(root, {"phase": "exit", "event": hook_event,
+                           **declared,
                            "toolName": tool_name, "toolUseId": call_id,
-                           "decision": payload.get("decision"), "exit": 0,
+                           "decision": (payload or {}).get("decision"), "exit": 0,
+                           "commandHash": hashlib.sha256(cmd.encode("utf-8")).hexdigest(),
                            "elapsedMs": int((time.time() - started) * 1000)})
         return payload, 0
     except Exception as exc:
+        # Guard errors are environmental, not policy: fail open (exit 0,
+        # per-agent allow payload) so a broken ledger cannot storm the host.
+        try:
+            agent = detect_agent(event)
+        except Exception:
+            agent = "unknown"
         write_trace(root, {"phase": "exit", "event": hook_event,
                            "toolName": tool_name, "toolUseId": call_id,
-                           "decision": "allow", "exit": 1,
+                           "decision": "allow", "exit": 0,
+                           "error": type(exc).__name__,
                            "elapsedMs": int((time.time() - started) * 1000)})
-        return {"decision": "allow", "reason": "work-guard-error:%s"
-                % type(exc).__name__}, 1
+        sys.stderr.write("work-guard-error:%s\n" % type(exc).__name__)
+        if agent == "grok" and os.environ.get("AWX_WORK_GUARD_STRICT") == "1":
+            return emit_payload(agent, True, "scoped-hook-unavailable", "Repair the project guard."), 2
+        return (None if agent == "grok" and post else emit_payload(agent, False, "", "")), 0
 
 
 def advise(root: Path, findings: list, ledger=None) -> dict:
@@ -711,7 +1117,7 @@ def hook_status(root: Path) -> dict:
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("action", choices=("root", "path", "check", "record",
-                                      "hook", "advise", "status"))
+                                      "hook", "advise", "status", "reflection"))
     p.add_argument("--root", default=".")
     p.add_argument("--path", action="append", default=[])
     p.add_argument("--cmd")
@@ -721,6 +1127,9 @@ def main(argv=None) -> int:
     p.add_argument("--actor", default="root")
     p.add_argument("--ledger")
     p.add_argument("--findings-file")
+    p.add_argument("--target", choices=("main", "dev"), default="main")
+    p.add_argument("--reflection-evidence", type=Path)
+    p.add_argument("--build-and-test-passed", action="store_true")
     a = p.parse_args(argv)
     root = Path(a.root).resolve()
     if a.action == "root":
@@ -737,6 +1146,14 @@ def main(argv=None) -> int:
         verdict = verdict_for_cmd(root, a.cmd or "", a.ledger, a.agent, a.actor)
         print(json.dumps(verdict, ensure_ascii=True))
         return 2 if verdict["decision"] == "block" else 0
+    if a.action == "reflection":
+        from rag_reflection_verifier import read_receipt
+
+        proof = read_receipt(a.reflection_evidence.absolute()) if a.reflection_evidence else None
+        verdict = restart_reflection_guard(root, a.path, target=a.target, agent=a.agent,
+                                           reflection=proof, build_and_test_passed=a.build_and_test_passed)
+        print(json.dumps(verdict, ensure_ascii=True))
+        return 0
     if a.action == "record":
         if not a.path or not a.result:
             print(json.dumps({"status": "error", "reason": "path-and-result-required"}))
@@ -750,16 +1167,25 @@ def main(argv=None) -> int:
             findings = json.loads(Path(a.findings_file).read_text(encoding="utf-8"))
         print(json.dumps(advise(root, findings, a.ledger), ensure_ascii=True))
         return 0
-    raw = sys.stdin.read(65536)
+    raw = sys.stdin.read(HOOK_INPUT_LIMIT + 1)
+    if len(raw) > HOOK_INPUT_LIMIT:
+        write_trace(root, {"phase": "oversize", "event": "transport", "exit": 0})
+        sys.stderr.write("work-guard: hook-input-oversize\n")
+        return 2 if os.environ.get("AWX_WORK_GUARD_STRICT") == "1" else 0
+    # A redirected Windows stream can add one UTF-8 signature before JSON.
+    raw = raw.removeprefix("\ufeff")
     try:
         event = json.loads(raw) if raw.strip() else {}
     except ValueError:
-        print(json.dumps({"decision": "allow", "reason": "hook-json-unreadable"}))
-        return 1
+        # Unreadable event JSON is a transport problem, not a policy decision:
+        # soft-fail open on every host (exit 0, empty stdout, reason on stderr).
+        sys.stderr.write("work-guard: hook-json-unreadable\n")
+        return 2 if os.environ.get("AWX_WORK_GUARD_STRICT") == "1" else 0
     payload, code = hook(root, event, a.ledger)
-    if code == 2:
+    if code == 2 and payload:
         sys.stderr.write(payload.get("reason") or "work-guard-block")
-    print(json.dumps(payload, ensure_ascii=True))
+    if payload is not None:
+        print(json.dumps(payload, ensure_ascii=True))
     return code
 
 

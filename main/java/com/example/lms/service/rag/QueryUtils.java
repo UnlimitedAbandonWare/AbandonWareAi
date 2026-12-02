@@ -137,6 +137,15 @@ public final class QueryUtils {
         return firstPresent(metadata(query), LangChainRAGService.META_SID, "sid", "sessionId", "chatMemoryId");
     }
 
+    public static java.util.Optional<com.example.lms.service.rag.graph.GeneralGraphScope> generalGraphScope(Query query) {
+        Object scope = metadata(query).get(com.example.lms.service.rag.graph.GeneralGraphScope.METADATA_KEY);
+        if (scope instanceof com.example.lms.service.rag.graph.GeneralGraphScope authorized
+                && authorized.matchesSession(sessionId(query))) {
+            return java.util.Optional.of(authorized);
+        }
+        return java.util.Optional.empty();
+    }
+
     private static void remember(Query query, Map<String, Object> metadata) {
         if (query == null || metadata == null || metadata.isEmpty()) {
             return;

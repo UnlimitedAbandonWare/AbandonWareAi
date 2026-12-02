@@ -18,6 +18,12 @@ from pathlib import Path
 from typing import Any
 
 try:
+    from awx_paths import resolve as _awx_resolve
+except ImportError:  # producer-kit copy without the registry
+    def _awx_resolve(_key, **kw):
+        return Path(__file__).resolve().parents[1]
+
+try:
     from scripts.awx_shared_state import Change, Conflict, apply_changes, merge_config, read_optional, encode_config, parse_config
     from scripts.awx_host_runtime import local_state_root, host_facts
 except ModuleNotFoundError:
@@ -26,11 +32,10 @@ except ModuleNotFoundError:
 
 
 SCHEMA_VERSION = "awx.mcp.node_setup.v1"
-DESKTOP_CANONICAL = Path("C:/AbandonWare/demo-1/demo-1/src")
+DESKTOP_CANONICAL = Path(_awx_resolve("repo.root"))
 ALLOWED_ENV_REFS = (
-    "NAVER_KEYS",
-    "NAVER_CLIENT_ID",
-    "NAVER_CLIENT_SECRET",
+    "NAVER_APIHUB_CLIENT_ID",
+    "NAVER_APIHUB_CLIENT_SECRET",
 )
 SECRET_RE = re.compile(
     r"sk-[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{20,}|gsk_[A-Za-z0-9_-]{20,}|"
@@ -65,7 +70,8 @@ def main() -> int:
         codex_home=local_state_root(source_root,os.environ.get("CODEX_HOME") or Path.home()/".codex")
         output=Path(args.output).absolute() if args.output else (codex_home/"config.toml" if args.register_codex else state/("awx-control-tower.mcp."+kind))
         local_state_root(source_root,output.parent)
-        if args.audit_log:local_state_root(source_root,Path(args.audit_log).absolute().parent)
+        audit_log=args.audit_log or str(state/"awx-control-tower.audit.jsonl")  # [WHY 2026-10-25] wave10 Decision3: empty --audit-log defaults under local_state_root so consumer audit writes continue
+        local_state_root(source_root,Path(audit_log).absolute().parent)
         isolation=source_isolation_evidence(args.source_root,source_root,canonical_root,args.node_role)
         if args.shared_read:
             isolation=shared_read_evidence(source_root,isolation)
@@ -106,7 +112,7 @@ def main() -> int:
                        "sharedSkillCount":registry["sharedCount"],"personalSkillCount":registry["personalCount"],
                        "skillConflictCount":registry["conflictCount"],"skillPriorityApplied":kind=="toml",
                        "decision":"mcp_node_setup","failReason":""})
-        if not args.dry_run:append_audit(args.audit_log,result)
+        if not args.dry_run:append_audit(audit_log,result)
         print(json.dumps(result,ensure_ascii=True));return 0
     except (Conflict,OSError,ValueError) as error:
         print(json.dumps({"ok":False,"outputCount":0,"decision":"mcp_node_setup_failed",

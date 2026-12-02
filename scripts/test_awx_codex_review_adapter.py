@@ -26,7 +26,8 @@ def out(value):
 if 'debug' in sys.argv:
     row={'slug':'gpt-5.5','multi_agent_version':'v2' if scenario=='metadata' else None}
     spark={'slug':'gpt-5.3-codex-spark','multi_agent_version':'v2' if scenario=='metadata' else None}
-    out({'models':[row] if scenario=='missing_spark' else [row,spark]})
+    selfask=[{'slug':name,'multi_agent_version':None} for name in ('gpt-6-luna','gpt-6.2-sol')]
+    out({'models':[row] if scenario=='missing_spark' else [row,spark,*selfask]})
     sys.exit(0)
 settings={}
 for i,arg in enumerate(sys.argv):
@@ -37,6 +38,8 @@ for i,arg in enumerate(sys.argv):
         for part in parts[:-1]: target=target.setdefault(part,{})
         target[parts[-1]]=json.loads(value)
 if scenario=='enabled': settings['features']['plugins']=True
+if scenario.startswith('effort_'):
+    assert settings['model_reasoning_effort']==scenario.removeprefix('effort_')
 for line in sys.stdin:
     row=json.loads(line)
     if 'id' not in row: continue
@@ -165,6 +168,22 @@ class CandidateContract(unittest.TestCase):
                 result = self.invoke(scenario, payload=dict(self.payload, reviewProfile='economy'))
                 self.assertEqual('unsupported-child-isolation', result['reason'])
                 self.assertEqual(0, result['attemptCount'])
+
+    def test_selfask_profiles_bind_model_and_effective_effort(self):
+        for profile, model, effort in (
+            ('selfask-positive', 'gpt-6-luna', 'high'),
+            ('selfask-negative', 'gpt-6.2-sol', 'medium'),
+            ('selfask-counterexample', 'gpt-6.2-sol', 'high'),
+        ):
+            with self.subTest(profile=profile):
+                result = self.invoke('effort_' + effort, payload=dict(self.payload, reviewProfile=profile))
+                self.assertTrue(result['ok'], result['reason'])
+                self.assertEqual(model, result['model'])
+                self.assertEqual(1, result['attemptCount'])
+
+        result = self.invoke('missing_spark', payload=dict(self.payload, reviewProfile='selfask-positive'))
+        self.assertEqual('unsupported-child-isolation', result['reason'])
+        self.assertEqual(0, result['attemptCount'])
 
     def test_review_profiles_are_closed_and_do_not_expand_shared_grok_validation(self):
         for value in (None, True, [], {}, 'other', 'gpt-6-astra'):

@@ -1,0 +1,255 @@
+{
+  "schemaVersion": "awx.stack-role-matrix.v1",
+  "version": 1,
+  "incumbent": {
+    "stack": "java-spring",
+    "preference": "keep-incumbent-on-tie-missing-evidence-or-failed-gate",
+    "reason": "The existing Java Spring service owns the public chat/API core; another stack must prove a measurable advantage before adoption."
+  },
+  "crossStackChecks": {
+    "ipcHop": {
+      "maxAddedHopCount": 1,
+      "latencyBudgetMs": 20.0,
+      "includeHttpHop": true,
+      "measuredFields": ["ipcLatencyMs", "httpHopLatencyMs"]
+    },
+    "opsComplexity": {
+      "maxAdditionalProcesses": 1,
+      "maxComplexityUnits": 3.0,
+      "unitPenaltyMs": 10.0,
+      "measuredField": "operationalComplexityPenaltyMs"
+    },
+    "moduleReuse": {
+      "requiredBeforeNewRuntime": true,
+      "rule": "Reuse an existing owner/module before adding a runtime, service, framework, or always-on process."
+    }
+  },
+  "promotionGate": {
+    "benchmarkComparator": "scripts/stack_experiment_bench.py",
+    "requiredVerdict": "PROMOTE",
+    "minLatencyImprovementPct": 10.0,
+    "latencyIncludes": ["executionLatencyMs", "ipcLatencyMs", "httpHopLatencyMs", "operationalComplexityPenaltyMs"],
+    "zeroRegressionMetrics": ["accuracy", "citationParity"],
+    "holdVerdicts": ["HOLD"],
+    "rollbackVerdicts": ["ROLLBACK_TO_INCUMBENT"],
+    "rollbackPath": "Keep the incumbent path enabled as the default; run the candidate only as an isolated experiment and remove or disable it unless the benchmark gate returns PROMOTE and independent verification passes."
+  },
+  "roleMatrix": [
+    {
+      "id": "spring-core-service",
+      "stack": "java-spring",
+      "role": "core",
+      "label": "Java Spring core service",
+      "default": true,
+      "useFor": [
+        "public chat API",
+        "server-side orchestration",
+        "prompt workflow",
+        "persistence",
+        "security boundary",
+        "core business logic"
+      ],
+      "signals": {
+        "keywords": [
+          "java",
+          "spring",
+          "spring boot",
+          "backend",
+          "core",
+          "api",
+          "orchestration",
+          "service",
+          "repository",
+          "jpa",
+          "server-side",
+          "chat service",
+          "public chat",
+          "백엔드",
+          "핵심",
+          "서버",
+          "오케스트레이션",
+          "채팅 서버"
+        ],
+        "stackAliases": ["java", "spring", "spring boot", "springboot"],
+        "laneIds": ["spring"],
+        "pathPrefixes": ["main/java/", "main/resources/application"]
+      },
+      "adoptionTechAliases": ["java-spring", "spring", "springboot", "spring-boot"],
+      "reuseModules": [
+        {
+          "id": "spring-chat-service",
+          "path": "main/java/com/example/lms/service",
+          "useFor": ["chat orchestration", "prompt workflow", "provider selection"]
+        },
+        {
+          "id": "spring-prompt-builder",
+          "path": "main/java/com/example/lms/prompt",
+          "useFor": ["prompt construction", "citation contract"]
+        },
+        {
+          "id": "spring-public-api",
+          "path": "main/java/com/example/lms/api",
+          "useFor": ["public chat API", "streaming contract"]
+        }
+      ],
+      "ipc": {
+        "sameProcess": true,
+        "addedHopCountWhenNew": 0,
+        "latencyBudgetMs": 0.0
+      },
+      "ops": {
+        "additionalProcessesWhenNew": 0,
+        "complexityUnits": 1.0
+      },
+      "verification": [
+        "focused Gradle tests",
+        "loopback actuator health when the server contract changes",
+        "browser smoke when a served UI contract changes"
+      ]
+    },
+    {
+      "id": "python-eval-data-worker",
+      "stack": "python",
+      "role": "eval/data/worker",
+      "label": "Python evaluation, data and worker lane",
+      "useFor": [
+        "offline evaluation",
+        "benchmark comparison",
+        "data preparation",
+        "batch worker",
+        "automation tooling",
+        "rationale worker"
+      ],
+      "signals": {
+        "keywords": [
+          "python",
+          "eval",
+          "evaluation",
+          "benchmark",
+          "data",
+          "dataset",
+          "worker",
+          "batch",
+          "etl",
+          "embedding",
+          "automation",
+          "offline",
+          "rationale",
+          "평가",
+          "데이터",
+          "워커",
+          "배치",
+          "벤치마크"
+        ],
+        "stackAliases": ["python", "python3", "py"],
+        "laneIds": ["python-worker", "python-tooling"],
+        "pathPrefixes": ["scripts/rationale_hub/", "scripts/"]
+      },
+      "adoptionTechAliases": ["python", "fastapi", "flask", "django", "uvicorn"],
+      "reuseModules": [
+        {
+          "id": "stack-experiment-bench",
+          "path": "scripts/stack_experiment_bench.py",
+          "useFor": ["baseline-vs-candidate benchmark gate", "ipc and complexity adjusted comparison"]
+        },
+        {
+          "id": "rationale-hub-worker",
+          "path": "scripts/rationale_hub/hub_server.py",
+          "useFor": ["existing Python worker owner", "batch rationale processing"]
+        },
+        {
+          "id": "python-test-harness",
+          "path": "scripts/",
+          "useFor": ["focused offline harnesses", "synthetic verification"]
+        }
+      ],
+      "ipc": {
+        "sameProcess": false,
+        "addedHopCountWhenNew": 1,
+        "latencyBudgetMs": 20.0
+      },
+      "ops": {
+        "additionalProcessesWhenNew": 1,
+        "complexityUnits": 2.0
+      },
+      "verification": [
+        "focused unittest or synthetic fixture",
+        "worker health check only after active owner proof",
+        "stack_experiment_bench comparison for cross-stack promotion"
+      ]
+    },
+    {
+      "id": "node-next-ui-stream",
+      "stack": "nodejs",
+      "role": "ui/stream",
+      "label": "Node.js/Next.js UI and stream lane",
+      "useFor": [
+        "browser UI",
+        "Next.js page",
+        "streaming client",
+        "server-sent events",
+        "front-end interaction",
+        "node tooling"
+      ],
+      "signals": {
+        "keywords": [
+          "node",
+          "node.js",
+          "nodejs",
+          "next",
+          "next.js",
+          "nextjs",
+          "ui",
+          "frontend",
+          "front-end",
+          "browser",
+          "react",
+          "stream",
+          "streaming",
+          "sse",
+          "javascript",
+          "typescript",
+          "화면",
+          "프런트",
+          "브라우저",
+          "스트리밍"
+        ],
+        "stackAliases": ["node", "node.js", "nodejs", "next", "next.js", "nextjs", "javascript", "typescript"],
+        "laneIds": ["next-dev", "node-tooling", "spring-static"],
+        "pathPrefixes": ["frontend/", "main/resources/static/"]
+      },
+      "adoptionTechAliases": ["nodejs", "node-server", "nextjs", "nestjs", "express", "fastify", "koa"],
+      "reuseModules": [
+        {
+          "id": "next-app-ui",
+          "path": "frontend/src/app",
+          "useFor": ["Next.js page and app-shell reuse"]
+        },
+        {
+          "id": "browser-static-chat",
+          "path": "main/resources/static/js",
+          "useFor": ["served browser UI", "stream rendering"]
+        },
+        {
+          "id": "frontend-node-tooling",
+          "path": "frontend/scripts/lint.mjs",
+          "useFor": ["existing Node tooling and lint harness"]
+        }
+      ],
+      "ipc": {
+        "sameProcess": false,
+        "addedHopCountWhenNew": 1,
+        "latencyBudgetMs": 20.0
+      },
+      "ops": {
+        "additionalProcessesWhenNew": 1,
+        "complexityUnits": 2.0
+      },
+      "verification": [
+        "focused Node or browser fixture",
+        "owned Next dev-server browser check",
+        "stack_experiment_bench comparison for cross-stack promotion"
+      ]
+    }
+  ]
+}

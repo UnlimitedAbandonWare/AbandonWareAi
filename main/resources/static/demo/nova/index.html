@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="ko">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nova 게스트 체험</title>
+<style>
+*{box-sizing:border-box}body{margin:0;padding:24px;background:#10151b;color:#e9edf4;font:16px/1.6 system-ui,sans-serif}main{max-width:1000px;margin:auto}h1{margin:0}a{color:#98c5ff}button,input,select{font:inherit}button{cursor:pointer;border:1px solid #536b83;border-radius:8px;padding:8px 16px;background:#20334a;color:#fff}button:disabled{opacity:.45;cursor:default}input{width:100%;padding:10px;border-radius:8px;border:1px solid #536b83;background:#111d2b;color:#fff}form{display:flex;gap:8px}section{margin:20px 0}.notice{padding:12px 16px;border-left:3px solid #98c5ff;background:#19232f}.layout{display:grid;grid-template-columns:1fr 1fr;gap:24px}.viewport{width:100%;aspect-ratio:1;background:#000;overflow:hidden;position:relative;border:1px solid #34404e;border-radius:12px}.lens{position:absolute;inset:12px;display:flex;flex-direction:column;gap:12px;overflow:hidden;background:#000;color:#fff}#nova-status{margin:0;color:#8ab4f8;font-size:18px}#nova-draft{margin:0;color:#a8adb3;font-size:26px;line-height:1.25;max-height:3.75em;overflow:auto}#nova-question{margin:0;font-size:16px;line-height:1.25;max-height:2.5em;overflow:auto}#nova-answer{flex:1;min-height:5em;font-size:26px;line-height:1.25;font-weight:700;overflow:hidden}.lens[hidden]{display:none}#note{min-height:1.6em}details{margin:16px 0}footer{display:flex;gap:12px;align-items:center}small{color:#a8b7c8}@media(max-width:700px){body{padding:16px}.layout{grid-template-columns:1fr}form{flex-wrap:wrap}}
+</style>
+<script defer src="/assets/display/display-focus-flow.js?v=nova-guest-20261019c"></script>
+<script defer src="/assets/display/display-focus.js?v=focus-auto-label-20261020"></script>
+<script defer src="/demo/nova/app.js"></script></head>
+<body><main><h1>Nova 게스트 체험</h1><p>Meta Ray-Ban Display용 AI 비서</p>
+<div class="notice">
+  <p>안경 화면: 질문과 답변을 실제 Nova 표시 컴포넌트로 미리 봅니다.</p>
+  <p>음성 → 전사 교정 → 답변: 사용자 Nova의 흐름이며, 이 체험은 텍스트로 질문합니다.</p>
+  <p>GraphRAG·기억 구조: 개인 기억과 검색을 결합하는 구조를 안내합니다.</p>
+  <strong>게스트 모드는 기억·카메라·마이크가 꺼져 있습니다. 실제 안경과 연결하지 않습니다.</strong>
+</div>
+<div class="layout"><section aria-label="게스트 질문"><form id="question-form"><label for="question" class="sr-only">노바에게 질문</label><input id="question" maxlength="2000" autocomplete="off" placeholder="노바에게 질문하세요" required><button id="send" type="submit" disabled>질문 보내기</button></form>
+<p id="note" role="status">체험 세션을 확인하고 있습니다.</p><small id="quota"></small>
+<details><summary>체험 설정</summary><form id="settings-form"><label for="answer-length">답변 길이</label><select id="answer-length"><option value="200">짧게</option><option value="400" selected>기본</option><option value="800">길게</option></select><button id="save-settings" type="submit" disabled>이 체험에 임시 저장</button></form><small>설정은 이 게스트 세션에서만 유지되며, 2시간 뒤 삭제됩니다.</small></details>
+<footer><button id="leave" type="button">체험 종료</button><a href="/chat">메인 채팅</a></footer></section>
+<section aria-label="안경 화면 미리보기"><h2>안경 화면 미리보기</h2><div class="viewport"><div id="nova-focus" class="lens" hidden><p id="nova-status"></p><p id="nova-draft"></p><p id="nova-question"></p><div id="nova-answer"></div></div></div><small>미리보기 표시 확인은 실제 안경에서의 표시 증거와 구분됩니다.</small></section></div>
+</main></body></html>

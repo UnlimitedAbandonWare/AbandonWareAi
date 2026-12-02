@@ -45,6 +45,118 @@ class DynamicContextCompressorTest {
     }
 
     @Test
+    void retainedTailNegationSurvivesFittingAndTheFinalPrompt() {
+        String claim = "오로라 등급은 공식 확정이 아님";
+        String body = "Unrelated background. ".repeat(10) + claim;
+        Map<String, Object> metadata = Map.of("url", "https://docs.example/status", "sourceId", "status-A",
+                "revision", "r2", "bodyHash", "synthetic-status-A");
+        Content original = Content.from(TextSegment.from(body, Metadata.from(metadata)));
+        NovaOrchestrationProperties props = new NovaOrchestrationProperties();
+        props.getRagCompressor().setMaxCharsPerContent(180);
+        props.getRagCompressor().setAnchorWindowChars(0);
+        props.getRagCompressor().setAblationPressureThreshold(0.0d);
+        DynamicContextCompressor bounded = new DynamicContextCompressor(props);
+
+        Content out = bounded.composeForPrompt("현재 상태를 알려줘.", List.of(original), List.of()).web().get(0);
+
+        assertTrue(out.textSegment().text().contains(claim), "retained tail must keep the complete negation");
+        assertTrue(out.textSegment().text().endsWith("아님"));
+        assertTrue(out.textSegment().text().length() <= 180);
+        metadata.forEach((key, value) -> assertEquals(value, out.textSegment().metadata().toMap().get(key)));
+        var context = com.example.lms.prompt.PromptContext.builder().userQuery("현재 상태를 알려줘.")
+                .web(List.of(out)).build();
+        String prompt = new com.example.lms.prompt.StandardPromptBuilder().build(context);
+        assertTrue(prompt.contains(claim), "final model context must preserve the original qualification");
+    }
+
+    @Test
+    void preservesCompleteAnchorClaimWhenItFitsTheDocumentBudget() {
+        String claim = "For version 7, anchor access is supported, but only if quota is below 2 requests per day; this is not guaranteed and remains uncertain.";
+        String text = "Unrelated background. ".repeat(10) + claim + " Unrelated closing.".repeat(10);
+        Content original = content("https://docs.example/policy", text);
+
+        Content out = compressor.compress("anchor", List.of(original), 1, 180, 80).get(0);
+
+        assertTrue(out.textSegment().text().contains(claim), out.textSegment().text());
+        assertTrue(out.textSegment().text().length() <= 180);
+        assertEquals(original.textSegment().metadata().getString("url"),
+                out.textSegment().metadata().getString("url"));
+        assertEquals(text.length(), out.textSegment().metadata().toMap().get("_nova.origLen"));
+    }
+
+    @Test
+    void preservesQualifiedCurrentEntityEvidenceThroughThePromptBoundary() {
+        String claim = "2026-10-07 기준 anchor 전용 무기는 공격력 12.5%가 아니며, 2 kg 미만일 때만 사용 가능하고 효과는 미확인이다.";
+        String header = "Source: https://docs.example/weapon\n";
+        String text = header + "무관한 배경 설명이다. ".repeat(20) + claim + " 추가 배경이다.".repeat(20);
+        Map<String, Object> metadata = Map.of("url", "https://docs.example/weapon", "sourceId", "weapon-B",
+                "revision", "r2", "bodyHash", "synthetic-body-B", "retrievedAt", "2026-10-07T00:00:00Z");
+        Content original = Content.from(TextSegment.from(text, Metadata.from(metadata)));
+        NovaOrchestrationProperties props = new NovaOrchestrationProperties();
+        props.getRagCompressor().setMaxCharsPerContent(180);
+        props.getRagCompressor().setAnchorWindowChars(40);
+        props.getRagCompressor().setAblationPressureThreshold(0.0d);
+        DynamicContextCompressor bounded = new DynamicContextCompressor(props);
+
+        Content out = bounded.composeForPrompt("anchor", List.of(original), List.of()).web().get(0);
+
+        assertTrue(out.textSegment().text().contains(claim), out.textSegment().text());
+        assertTrue(out.textSegment().text().startsWith(header));
+        assertTrue(out.textSegment().text().length() <= 180);
+        metadata.forEach((key, value) -> assertEquals(value, out.textSegment().metadata().toMap().get(key)));
+        String origHash = out.textSegment().metadata().getString("_nova.origHash");
+        assertNotNull(origHash);
+        Content recomposed = bounded.composeForPrompt("anchor", List.of(out), List.of()).web().get(0);
+        assertEquals(origHash, recomposed.textSegment().metadata().getString("_nova.origHash"));
+        assertEquals(text.length(), recomposed.textSegment().metadata().toMap().get("_nova.origLen"));
+        var evidence = new com.example.lms.dto.RagEvidenceMetadata("W1", "WEB", "Weapon B",
+                "https://docs.example/weapon", null, 1, null, 1, 0.9d, "score");
+        var ctx = com.example.lms.prompt.PromptContext.builder().web(List.of(recomposed))
+                .memory("Previous entity A: a different character; no weapon evidence.")
+                .evidence(List.of(evidence)).build();
+        String prompt = new com.example.lms.prompt.StandardPromptBuilder().build(List.of(ctx), "anchor 전용 무기?");
+        assertTrue(prompt.contains(claim), prompt);
+        assertTrue(prompt.contains("[W1] kind=WEB"));
+        assertTrue(prompt.contains("https://docs.example/weapon"));
+    }
+
+    @Test
+    void keepsDifferentConclusionsAfterTheSameLongIntroduction() {
+        String intro = "Shared unrelated introduction. ".repeat(10);
+        Content allowed = content("https://docs.example/policy", intro
+                + "Anchor access is allowed only below 2 requests per day.");
+        Content denied = content("https://docs.example/policy", intro
+                + "Anchor access is not allowed; the limit remains uncertain.");
+
+        List<Content> out = compressor.compress("anchor", List.of(allowed, allowed, denied));
+
+        assertEquals(2, out.size());
+        assertTrue(out.get(0).textSegment().text().contains("allowed only below 2"));
+        assertTrue(out.get(1).textSegment().text().contains("not allowed"));
+    }
+
+    @Test
+    void deduplicatesOnlyTheSameBodyAndProvenance() {
+        String body = "Anchor access is uncertain and allowed only below 2 requests per day.";
+        Content original = Content.from(TextSegment.from(body, Metadata.from(Map.of(
+                "url", "https://docs.example/policy", "doc_id", "doc-A", "revision", "r1",
+                "bodyHash", "body-A", "retrievedAt", "2026-10-06T00:00:00Z"))));
+        Content revised = Content.from(TextSegment.from(body, Metadata.from(Map.of(
+                "url", "https://docs.example/policy", "doc_id", "doc-A", "revision", "r2",
+                "bodyHash", "body-A", "retrievedAt", "2026-10-07T00:00:00Z"))));
+        Content otherSource = content("https://other.example/policy", body);
+        Content unidentified = Content.from(TextSegment.from(body));
+
+        List<Content> out = compressor.compress("anchor", List.of(original, original, revised, otherSource,
+                unidentified, unidentified), 6, 180, 80);
+
+        assertEquals(5, out.size());
+        assertEquals("r1", out.get(0).textSegment().metadata().getString("revision"));
+        assertEquals("r2", out.get(1).textSegment().metadata().getString("revision"));
+        assertEquals("https://other.example/policy", out.get(2).textSegment().metadata().getString("url"));
+    }
+
+    @Test
     void prioritizesAnchorCapsHostDedupesAndKeepsMetadata() {
         List<Content> docs = List.of(
                 content("https://same.example/a", "alpha anchor evidence body " + "x".repeat(260)),
@@ -56,13 +168,15 @@ class DynamicContextCompressorTest {
 
         List<Content> out = compressor.compress("anchor", docs);
 
-        assertEquals(3, out.size(),
+        assertEquals(4, out.size(),
                 () -> "reason=" + TraceStore.get("compress.reason")
                         + ", failSoft=" + TraceStore.get("compress.failSoft")
                         + ", exception=" + TraceStore.get("compress.exception"));
         assertTrue(out.get(0).textSegment().text().contains("anchor"));
         assertEquals("true", out.get(0).textSegment().metadata().getString("_nova.compressed"));
         assertEquals("https://same.example/a", out.get(0).textSegment().metadata().getString("url"));
+        assertTrue(out.stream().anyMatch(c -> "https://dup.example/e".equals(c.textSegment().metadata().getString("url"))));
+        assertFalse(out.stream().anyMatch(c -> "https://same.example/c".equals(c.textSegment().metadata().getString("url"))));
         assertFalse(out.get(0).textSegment().metadata().toMap().containsKey("_nova.anchor"));
         assertNotNull(out.get(0).textSegment().metadata().getString("_nova.anchorHash"));
         assertNotNull(out.get(0).textSegment().metadata().toMap().get("_nova.anchorLen"));
@@ -71,10 +185,10 @@ class DynamicContextCompressorTest {
         assertEquals(docs.get(0).textSegment().text().length(),
                 out.get(0).textSegment().metadata().toMap().get("_nova.origLen"));
         assertEquals(5, TraceStore.get("compress.input.count"));
-        assertEquals(3, TraceStore.get("compress.output.count"));
+        assertEquals(4, TraceStore.get("compress.output.count"));
         assertEquals(false, TraceStore.get("compress.failSoft"));
         assertEquals(1, TraceStore.get("overdrive.stagesApplied"));
-        assertEquals(3, TraceStore.get("overdrive.finalCandidateCount"));
+        assertEquals(4, TraceStore.get("overdrive.finalCandidateCount"));
         assertEquals(Boolean.FALSE, TraceStore.get("overdrive.exactPhraseProbeUsed"));
     }
 
@@ -1086,6 +1200,75 @@ class DynamicContextCompressorTest {
         assertEquals(memory.length(), ((Number) TraceStore.get("prompt.memory.compressor.inputLen")).intValue());
         assertTrue(((Number) TraceStore.get("prompt.memory.compressor.lineDropCount")).intValue() >= 3);
         assertFalse(TraceStore.getAll().toString().contains("keepanchor current question"));
+    }
+
+    @Test
+    void tightCharacterCapKeepsNewestCorrectionBeforeAnOlderRecentAnchor() {
+        NovaOrchestrationProperties props = new NovaOrchestrationProperties();
+        props.getRagCompressor().setMemoryMaxLines(2);
+        props.getRagCompressor().setMemoryMaxChars(200);
+        DynamicContextCompressor local = new DynamicContextCompressor(props);
+        String memory = "User: keepanchor codeword=북극 " + "a".repeat(100) + " SRC-old\n"
+                + "User: correction codeword=바람 limit=2 " + "b".repeat(80) + " SRC-current";
+        String out = local.compressMemoryForPrompt("keepanchor plan", memory);
+        assertTrue(out.contains("codeword=바람"));
+        assertTrue(out.contains("SRC-current"));
+        assertFalse(out.contains("codeword=북극"));
+        assertTrue(out.length() <= 200);
+    }
+
+    @Test
+    void overflowKeepsRecentCorrectionAndSourceBeforeOlderAnchorMatches() {
+        NovaOrchestrationProperties props = new NovaOrchestrationProperties();
+        props.getRagCompressor().setMemoryMaxLines(2);
+        props.getRagCompressor().setMemoryMaxChars(500);
+        DynamicContextCompressor local = new DynamicContextCompressor(props);
+        String memory = String.join("\n", "User: 종이배 코드워드는 북극, 제한 3개 [SRC-old]",
+                "Assistant: 종이배의 기존 계획을 확인했습니다 [SRC-old]",
+                "User: 정정합니다. 이제 코드워드는 바람, 제한 2개 [SRC-current]",
+                "Assistant: 최신 정정을 적용합니다 [SRC-current]");
+        String out = local.compressMemoryForPrompt("종이배 계획", memory);
+        assertTrue(out.contains("코드워드는 바람"));
+        assertTrue(out.contains("[SRC-current]"));
+        assertFalse(out.contains("코드워드는 북극"));
+        assertTrue(out.indexOf("User:") < out.indexOf("Assistant:"));
+        assertTrue(out.split("\n").length <= 2);
+    }
+
+    @Test
+    void configuredMemoryCapRetainsCorrectionAcrossInterveningTurns() {
+        NovaOrchestrationProperties props = new NovaOrchestrationProperties();
+        props.getRagCompressor().setMemoryMaxLines(12);
+        props.getRagCompressor().setMemoryMaxChars(1400);
+        DynamicContextCompressor local = new DynamicContextCompressor(props);
+        String memory = String.join("\n",
+                "Conversation summary:",
+                "User: 종이배 최초 계획은 코드워드 북극, 수집→분류→요약, 최대 3개, 짧은 표였습니다.",
+                "Assistant: 최초 설정을 확인했습니다.",
+                "Anchor keywords:",
+                "종이배, 코드워드, 단계, 답변 형식",
+                "Important session memory:",
+                "- 최초 설정 설명: " + "예전 계획을 설명하는 참고 문장. ".repeat(9),
+                "- 이전 작업 메모: " + "수집 결과와 분류 결과를 비교한 기록. ".repeat(9),
+                "- 이전 확인 메모: " + "작업자는 계획을 확인하고 다음 질문을 기다렸습니다. ".repeat(9),
+                "Recent turns:",
+                "User: 정정합니다. 코드워드는 바람, 중간 단계는 검토, 최대 2개입니다. 짧은 표는 유지하세요. [SRC-current]",
+                "Assistant: 최신 정정을 적용합니다.",
+                "User: 현재 코드워드와 단계, 최대 개수, 형식을 알려주세요.",
+                "Assistant: | 코드워드 | 바람 |\n| 중간 단계 | 검토 |\n| 최대 개수 | 2개 |\n| 형식 | 짧은 표 |",
+                "User: Python 공식 문서에서 두 기능의 관계를 찾아주세요.",
+                "User: 종이배 접는 방법을 80줄로 설명해주세요.",
+                "Assistant: 1. 삼각형 날개를 접습니다.",
+                "User: 지금까지 수정된 코드워드, 중간 단계, 최대 개수, 답변 형식만 알려주세요.");
+
+        String out = local.compressMemoryForPrompt("최신 설정 네 가지를 알려주세요", memory);
+
+        assertTrue(out.contains("코드워드는 바람"), "latest user correction must survive compression");
+        assertTrue(out.contains("중간 단계는 검토"));
+        assertTrue(out.contains("최대 2개"));
+        assertTrue(out.contains("[SRC-current]"));
+        assertTrue(out.length() <= 1400);
+        assertTrue(out.split("\n").length <= 12);
     }
 
     private static Content content(String url, String text) {

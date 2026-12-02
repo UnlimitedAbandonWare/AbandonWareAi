@@ -50,6 +50,10 @@ public class EcosystemBufferPool {
         this.quarantineTag = (quarantineTag == null || quarantineTag.isBlank()) ? "UNVERIFIED" : quarantineTag.trim();
     }
 
+    public EcosystemBufferPool newRequestBuffer() {
+        return new EcosystemBufferPool(maxPoolSize, ttlMs, defaultRecirculateMax, ammoniaThreshold, quarantineTag);
+    }
+
     public synchronized void charge(String rid, List<WebSnippet> snippets) {
         if (snippets == null || snippets.isEmpty()) {
             return;

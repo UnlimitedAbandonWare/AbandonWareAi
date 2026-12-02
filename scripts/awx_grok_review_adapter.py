@@ -21,8 +21,14 @@ import time
 # enters the Codex App Server transport, auth, environment or model policy.
 from awx_codex_review_adapter import Rejected, _WORKER, canonical, validate_input as validate_packet
 
-PINNED_VERSION = '1.0.34'
-PINNED_SHA256 = '021d8f7f6bdf9db48b6c87e799cd99130a76c463e6e6a3161510839aed016d94'
+# Version -> sha256 of every release whose zero-tool isolation profile was
+# loopback-verified. A new CLI release joins only after that same verification.
+PINNED_RELEASES = {
+    '1.0.34': '021d8f7f6bdf9db48b6c87e799cd99130a76c463e6e6a3161510839aed016d94',
+    '1.0.88': '1bbfc010cc38f9578157673381b4f6efb7664c48b9c8031a833b49d078d2b560',
+}
+PINNED_VERSION = '1.0.88'
+PINNED_SHA256 = PINNED_RELEASES[PINNED_VERSION]
 MAX_BINARY_BYTES = 200 * 1024 * 1024
 REVIEW_MODEL = 'grok-4.6'
 PROFILE_POLICY = '''[skills]
@@ -243,6 +249,9 @@ class GrokReviewAdapter:
     def __init__(self, executable, *, profile=None):
         self.executable = Path(executable)
         self.profile = Path(profile) if profile is not None else Path.home() / '.codex/integrations/grok-build/review-profile'
+        # Identity of the live-verified binary, bound by installation().
+        self._cli_digest = None
+        self._cli_version = None
 
     def readiness(self):
         if not (self.profile / 'auth.json').is_file():
@@ -261,7 +270,8 @@ class GrokReviewAdapter:
         if (type(window['verifiedAt']) not in (int, float) or type(window['expiresAt']) not in (int, float)
                 or not window['verifiedAt'] <= now < window['expiresAt'] <= window['verifiedAt'] + 900
                 or type(window['schemaVersion']) is not int or window['schemaVersion'] != 1
-                or window['cliSha256'] != PINNED_SHA256
+                or window['cliSha256'] not in PINNED_RELEASES.values()
+                or (self._cli_digest is not None and window['cliSha256'] != self._cli_digest)
                 or window['policySha256'] != POLICY_HASH
                 or window['billingEvidenceSource'] != 'official-ui'
                 or window['extraCreditsPresent'] is not False or window['autoTopUpEnabled'] is not False
@@ -282,12 +292,17 @@ class GrokReviewAdapter:
                                         cwd, env, min(deadline, time.monotonic() + 20), cancel)
         try:
             value = json.loads(out)
-            if (code or value['grokVersion'] != PINNED_VERSION or value['skills'] or value['hooks']
+            sources = value['configSources']
+            layers = sources.get('layers') if isinstance(sources, dict) else sources
+            if (code or value['grokVersion'] != (self._cli_version or PINNED_VERSION)
+                    or value['skills'] or value['hooks']
                     or value['projectInstructions'] or value['plugins'] or value['lspServers']
+                    or any(row.get('source', {}).get('type') != 'builtin'
+                           for row in value.get('agents') or [])
                     or value['permissions']['loaded'] != 2 or value['permissions']['skipped']
                     or value['loginPolicy']['apiKeyAuthDisabled'] is not True
                     or any(not row.get('disabled', False) for row in value['mcpServers'])
-                    or len(value['configSources']) != 1):
+                    or not isinstance(layers, list) or len(layers) != 1):
                 raise Rejected('isolation-unproven')
         except (KeyError, TypeError, ValueError, AttributeError):
             raise Rejected('isolation-unproven') from None
@@ -358,9 +373,13 @@ class GrokReviewAdapter:
                     if total > MAX_BINARY_BYTES:
                         return False, None, 'cli-capability-missing'
                     digest.update(chunk)
-            if digest.hexdigest() != PINNED_SHA256:
+            hex_digest = digest.hexdigest()
+            version = next((release for release, known in PINNED_RELEASES.items()
+                            if known == hex_digest), None)
+            if version is None:
                 return False, None, 'cli-capability-missing'
-            return True, PINNED_VERSION, 'isolation-unproven'
+            self._cli_digest, self._cli_version = hex_digest, version
+            return True, version, 'isolation-unproven'
         except (OSError, ValueError):
             return False, None, 'cli-unavailable'
 

@@ -1,12 +1,16 @@
 package com.example.lms.service.ner;
 
+import com.abandonware.ai.addons.budget.TimeBudgetContext;
+import com.example.lms.llm.TimedChatModelCaller;
+import com.example.lms.service.chat.ChatRunExecutionContext;
 import com.example.lms.service.correction.DomainTermDictionary;
 import com.example.lms.trace.SafeRedactor;
 import com.example.lms.prompt.PromptBuilder;
 import com.example.lms.prompt.PromptContext;
 import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.data.message.UserMessage;
-import dev.langchain4j.model.chat.response.ChatResponse;
+import dev.langchain4j.data.message.AiMessage;
+import java.time.Duration;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
@@ -81,12 +85,11 @@ public class LLMNamedEntityExtractor implements NamedEntityExtractor {
                         .userQuery(userPrompt)
                         .build();
                 String namedEntityExtractionPrompt = promptBuilder.build(ctx);
-                var res = chatModel.chat(UserMessage.from(namedEntityExtractionPrompt));
-                if (res != null && res.aiMessage() != null && res.aiMessage().text() != null) {
-                    rawLlmOutput = res.aiMessage().text();
-                }
+                AiMessage response = extractWithModel(UserMessage.from(namedEntityExtractionPrompt));
+                if (response != null && response.text() != null) rawLlmOutput = response.text();
             }
         } catch (Exception e) {
+            ChatRunExecutionContext.throwIfCancelled();
             log.debug("[NER] LLM extraction failed. errorHash={} errorLength={}",
                     SafeRedactor.hashValue(messageOf(e)), messageLength(e));
         }
@@ -117,6 +120,18 @@ public class LLMNamedEntityExtractor implements NamedEntityExtractor {
         return extractedEntities.stream()
                 .map(s -> s.length() > 40 ? s.substring(0, 40) : s) // ?덈Т 湲?媛쒖껜紐??먮Ⅴ湲?                .limit(20) // 理쒕? 媛쒖닔 ?쒗븳
                 .collect(Collectors.toList());
+    }
+
+    private AiMessage extractWithModel(UserMessage message) throws Exception {
+        var budget = TimeBudgetContext.get();
+        if (budget == null) {
+            var response = chatModel.chat(message);
+            return response == null ? null : response.aiMessage();
+        }
+        long waitMs = budget.remainingMillis();
+        if (waitMs <= 0) return null;
+        return TimedChatModelCaller.chat(chatModel, List.of(message), Duration.ofMillis(waitMs),
+                "named_entity_extraction", chatModel.getClass().getName());
     }
 
     private static String messageOf(Throwable t) {

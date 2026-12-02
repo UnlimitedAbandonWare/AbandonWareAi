@@ -541,7 +541,7 @@ class RequestTraceTest {
         orchestrator.query(req);
         String status = events().stream()
                 .filter(e -> e.contains("|rag.features|status|")).findFirst().orElse("");
-        assertTrue(status.contains("selfask=requested:exec_not_wired"), status);
+        assertTrue(status.contains("selfask=requested:planner_missing"), status);
         assertTrue(status.contains("shadow=not_wired"), status);
         // fingerprint keys were never written on this path -> not_observed,
         // not a fabricated zero count

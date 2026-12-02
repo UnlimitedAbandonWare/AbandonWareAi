@@ -34,6 +34,8 @@ import dev.langchain4j.model.chat.request.json.JsonSchema;
 import dev.langchain4j.model.chat.request.json.JsonSchemaElement;
 import dev.langchain4j.model.chat.request.json.JsonStringSchema;
 import dev.langchain4j.model.chat.response.ChatResponse;
+import dev.langchain4j.model.chat.response.ChatResponseMetadata;
+import dev.langchain4j.model.output.FinishReason;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -59,7 +61,7 @@ import java.util.function.BooleanSupplier;
  * narrow: it is selected only by {@link DynamicChatModelFactory} for loopback
  * qwen thinking models where blank content has been observed.</p>
  */
-public final class OllamaNativeChatModel implements ChatModel {
+public final class OllamaNativeChatModel implements NamedChatModel {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final LlmGatewayFailureClassifier FAILURE_CLASSIFIER =
@@ -77,6 +79,7 @@ public final class OllamaNativeChatModel implements ChatModel {
     private final String modelName;
     private final Duration timeout;
     private final Integer maxTokens;
+    private final Integer observedContextCapacity;
     private final Double temperature;
     private final Double topP;
     private final Integer numGpu;
@@ -122,6 +125,13 @@ public final class OllamaNativeChatModel implements ChatModel {
             Integer numGpu,
             ModelRuntimeHealthTracker modelRuntimeHealthTracker,
             String requestAttemptRole) {
+        return forRoutedRequest(openAiCompatBaseUrl,modelName,timeout,maxTokens,temperature,topP,numGpu,
+                modelRuntimeHealthTracker,requestAttemptRole,null);
+    }
+
+    public static OllamaNativeChatModel forRoutedRequest(String openAiCompatBaseUrl,String modelName,
+            Duration timeout,Integer maxTokens,Double temperature,Double topP,Integer numGpu,
+            ModelRuntimeHealthTracker modelRuntimeHealthTracker,String requestAttemptRole,Integer observedContextCapacity) {
         return new OllamaNativeChatModel(
                 openAiCompatBaseUrl,
                 modelName,
@@ -134,7 +144,7 @@ public final class OllamaNativeChatModel implements ChatModel {
                 false,
                 ModelRuntimeHealthTracker.EndpointQuarantinePolicy.disabled(),
                 () -> false,
-                requestAttemptRole);
+                requestAttemptRole,observedContextCapacity);
     }
 
     public OllamaNativeChatModel(String openAiCompatBaseUrl,
@@ -236,6 +246,14 @@ public final class OllamaNativeChatModel implements ChatModel {
                 endpointQuarantinePolicy, hardwareMissingSignal, "primary");
     }
 
+    OllamaNativeChatModel(String baseUrl, String modelName, Duration timeout, Integer maxTokens,
+            Double temperature, Double topP, Integer numGpu, ModelRuntimeHealthTracker health,
+            boolean cpuFallbackRetryAllowed, ModelRuntimeHealthTracker.EndpointQuarantinePolicy policy,
+            Integer observedContextCapacity) {
+        this(baseUrl, modelName, timeout, maxTokens, temperature, topP, numGpu, health,
+                cpuFallbackRetryAllowed, policy, () -> false, "primary", observedContextCapacity);
+    }
+
     private OllamaNativeChatModel(String openAiCompatBaseUrl,
                                   String modelName,
                                   Duration timeout,
@@ -248,11 +266,21 @@ public final class OllamaNativeChatModel implements ChatModel {
                                   ModelRuntimeHealthTracker.EndpointQuarantinePolicy endpointQuarantinePolicy,
                                   BooleanSupplier hardwareMissingSignal,
                                   String requestAttemptRole) {
+        this(openAiCompatBaseUrl,modelName,timeout,maxTokens,temperature,topP,numGpu,modelRuntimeHealthTracker,
+                cpuFallbackRetryAllowed,endpointQuarantinePolicy,hardwareMissingSignal,requestAttemptRole,null);
+    }
+
+    private OllamaNativeChatModel(String openAiCompatBaseUrl, String modelName, Duration timeout,
+            Integer maxTokens, Double temperature, Double topP, Integer numGpu,
+            ModelRuntimeHealthTracker modelRuntimeHealthTracker, boolean cpuFallbackRetryAllowed,
+            ModelRuntimeHealthTracker.EndpointQuarantinePolicy endpointQuarantinePolicy,
+            BooleanSupplier hardwareMissingSignal, String requestAttemptRole, Integer observedContextCapacity) {
         this.client = WebClient.builder().build();
         this.chatUrl = nativeChatUrl(openAiCompatBaseUrl);
         this.modelName = modelName == null ? "" : modelName.trim();
         this.timeout = timeout == null ? Duration.ofSeconds(30) : timeout;
         this.maxTokens = maxTokens;
+        this.observedContextCapacity = observedContextCapacity;
         this.temperature = temperature;
         this.topP = topP;
         this.numGpu = numGpu == null || numGpu < 0 ? null : numGpu;
@@ -268,7 +296,14 @@ public final class OllamaNativeChatModel implements ChatModel {
     }
 
     @Override
+    public String resolvedModelName() {
+        // 네이티브 Ollama 어댑터는 자신의 modelName 필드가 곧 식별자다.
+        return modelName;
+    }
+
+    @Override
     public ChatResponse doChat(ChatRequest request) {
+        com.example.lms.service.chat.ChatRunExecutionContext.rejectNonOAuthInference();
         return chatStructured(request.messages(), schemaFromResponseFormat(request.responseFormat()), request);
     }
 
@@ -302,6 +337,16 @@ public final class OllamaNativeChatModel implements ChatModel {
                 : request.topP();
         if (effectiveMaxTokens != null && effectiveMaxTokens > 0) {
             options.put("num_predict", effectiveMaxTokens);
+            if (observedContextCapacity != null
+                    && (request == null || request.toolSpecifications() == null || request.toolSpecifications().isEmpty())
+                    && com.example.lms.util.TokenCounter.estimateTextChatInput(messages) >= 0) {
+                long contextBudget = com.example.lms.service.ChatConversationContext.conservativeInput(messages)
+                        + (long) effectiveMaxTokens;
+                if (contextBudget > observedContextCapacity) throw new IllegalArgumentException("focus_model_context_limit");
+                options.put("num_ctx", (int) contextBudget);
+                TraceStore.put("llm.ollamaNative.contextEstimate", "utf8_bytes_plus_framing");
+                TraceStore.put("llm.ollamaNative.contextCapacity", observedContextCapacity);
+            }
         }
         if (effectiveTemperature != null) {
             options.put("temperature", effectiveTemperature);
@@ -347,13 +392,15 @@ public final class OllamaNativeChatModel implements ChatModel {
                     return chatOnce(payload, "fallback", messages);
                 } catch (WebClientResponseException retryEx) {
                     traceHttpFailure(retryEx);
-                    recordNativeFailure(failureClassForStatus(retryEx.getStatusCode().value()));
+                    recordNativeFailure(FAILURE_CLASSIFIER.classify(retryEx) == LlmFailureClass.MODEL_STORE_UNAVAILABLE
+                            ? "local_model_store_unavailable" : failureClassForStatus(retryEx.getStatusCode().value()));
                     traceSuppressed("llm.ollamaNative.call", retryEx);
                     throw retryEx;
                 }
             }
             traceHttpFailure(ex);
-            recordNativeFailure(failureClassForStatus(ex.getStatusCode().value()));
+            recordNativeFailure(primaryFailureClass == LlmFailureClass.MODEL_STORE_UNAVAILABLE
+                    ? "local_model_store_unavailable" : failureClassForStatus(ex.getStatusCode().value()));
             traceSuppressed("llm.ollamaNative.call", ex);
             throw ex;
         } catch (RuntimeException ex) {
@@ -535,7 +582,8 @@ public final class OllamaNativeChatModel implements ChatModel {
             observedResponseBody = body;
             observedResponseHeaders = response == null ? null : response.getHeaders();
             clientHttpResponseObserved = response != null;
-            AiMessage aiMessage = extractAiMessage(body);
+            ChatResponse nativeResponse = extractResponse(body);
+            AiMessage aiMessage = nativeResponse.aiMessage();
             String text = aiMessage == null ? null : aiMessage.text();
             boolean usable = (text != null && !text.isBlank())
                     || (aiMessage != null && aiMessage.hasToolExecutionRequests());
@@ -564,9 +612,7 @@ public final class OllamaNativeChatModel implements ChatModel {
                         "blank_response");
             }
             recordNativeSuccess();
-            return ChatResponse.builder()
-                    .aiMessage(aiMessage)
-                    .build();
+            return nativeResponse;
         } catch (WebClientResponseException ex) {
             if (clientAttempt != null) clientAttempt.finished(ex);
             String body = ex.getResponseBodyAsString();
@@ -794,7 +840,7 @@ public final class OllamaNativeChatModel implements ChatModel {
         return value == null ? 0 : value.getBytes(StandardCharsets.UTF_8).length;
     }
 
-    private AiMessage extractAiMessage(String body) {
+    private ChatResponse extractResponse(String body) {
         if (body == null || body.isBlank()) {
             TraceStore.put("llm.ollamaNative.emptyBody", true);
             throw new LlmGatewayException(
@@ -848,7 +894,20 @@ public final class OllamaNativeChatModel implements ChatModel {
             if (!toolCalls.isEmpty()) {
                 aiMessage.toolExecutionRequests(toolCalls);
             }
-            return aiMessage.build();
+            JsonNode wireModel = root.path("model");
+            String observedModel = wireModel.isTextual() ? wireModel.textValue() : null;
+            if (observedModel != null && !observedModel.matches("[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,199}")) {
+                observedModel = null;
+            }
+            // [WHY 2026-10-25] Ollama native done_reason을 명시 매핑 — length→LENGTH, stop은 toolCalls 유무로 STOP/TOOL_EXECUTION을 구분해 downstream이 truncation·tool 흐름을 정확히 판정한다.
+            FinishReason finishReason = switch (doneReason) {
+                case "length" -> FinishReason.LENGTH;
+                case "stop" -> toolCalls.isEmpty() ? FinishReason.STOP : FinishReason.TOOL_EXECUTION;
+                default -> null;
+            };
+            return ChatResponse.builder().aiMessage(aiMessage.build())
+                    .metadata(ChatResponseMetadata.builder().modelName(observedModel).finishReason(finishReason).build())
+                    .build();
         } catch (LlmGatewayException classifiedFailure) {
             throw classifiedFailure;
         } catch (Exception ex) {
@@ -927,6 +986,7 @@ public final class OllamaNativeChatModel implements ChatModel {
             case GPU_DEVICE_LOST -> "gpu_device_lost";
             case VRAM_OOM -> "vram_oom";
             case MODEL_MISSING -> "model_missing";
+            case MODEL_STORE_UNAVAILABLE -> "local_model_store_unavailable";
             case AUTH_MISSING -> "auth_failed";
             case BAD_REQUEST -> "bad_request";
             case RATE_LIMIT_COOLDOWN -> "rate_limited";
@@ -1258,8 +1318,9 @@ public final class OllamaNativeChatModel implements ChatModel {
         int status = ex.getStatusCode().value();
         String responseBody = ex.getResponseBodyAsString();
         int bodyLength = responseBody == null ? 0 : responseBody.length();
-        String failureClass = failureClassForStatus(status);
-        String nextAction = nextActionForStatus(status);
+        boolean storeUnreadable = FAILURE_CLASSIFIER.classify(ex) == LlmFailureClass.MODEL_STORE_UNAVAILABLE;
+        String failureClass = storeUnreadable ? "local_model_store_unavailable" : failureClassForStatus(status);
+        String nextAction = storeUnreadable ? "inspect_local_model_store" : nextActionForStatus(status);
         String endpointHost = LocalLlmGatewaySecurity.endpointHost(chatUrl);
 
         TraceStore.put("llm.ollamaNative.httpStatus", status);

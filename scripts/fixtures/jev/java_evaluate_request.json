@@ -1,0 +1,14 @@
+{
+  "url": "https://ai-gateway.vercel.sh/v1/evaluate",
+  "body": {
+    "model": "typesafe-ai/jev",
+    "state": {
+      "query": "합성 질문: java evaluate standard smoke request"
+    },
+    "providerOptions": {
+      "gateway": {
+        "only": ["typesafe-ai"]
+      }
+    }
+  }
+}

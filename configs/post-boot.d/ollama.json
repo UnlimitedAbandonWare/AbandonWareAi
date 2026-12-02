@@ -1,0 +1,160 @@
+{
+  "schema": "post-boot-startup-dropin/v1",
+  "version": "2026-11-27",
+  "name": "ollama-unified-endpoints",
+  "enabled": true,
+  "tier": "mixed",
+  "phase": "services",
+  "order": 120,
+  "description": "Single hidden post-boot owner for the unified Ollama endpoint script. Port 11435 is the Tier 1 RTX 3060 embedding/fast endpoint; ports 11434 and 11438 remain Tier 3 on-demand endpoints behind the same owner contract.",
+  "windowless": true,
+  "requiresNetwork": false,
+  "requiresAuth": false,
+  "dependencies": [],
+  "ports": [
+    11435,
+    11434,
+    11438
+  ],
+  "singleInstance": true,
+  "launcher": {
+    "kind": "powershell-hidden",
+    "script": "scripts/post_boot_ollama_wrapper.ps1",
+    "arguments": [
+      "-NoProfile",
+      "-NonInteractive",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-WindowStyle",
+      "Hidden",
+      "-File",
+      "scripts/post_boot_ollama_wrapper.ps1",
+      "-Port",
+      "11435"
+    ],
+    "workingDirectory": "${projectRoot}",
+    "lock": "var/post-boot-ollama-wrapper.lock",
+    "timeoutSeconds": 150
+  },
+  "target": {
+    "kind": "powershell-file-child",
+    "executable": "powershell.exe",
+    "script": "C:/Users/nninn/AppData/Local/Ollama/Start-OllamaUnifiedEndpoints.ps1",
+    "arguments": [
+      "-NoProfile",
+      "-NonInteractive",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-File",
+      "C:/Users/nninn/AppData/Local/Ollama/Start-OllamaUnifiedEndpoints.ps1",
+      "-Ports"
+    ],
+    "ollamaExecutable": "C:/Users/nninn/AppData/Local/Programs/Ollama/ollama.exe",
+    "modelsRoot": "E:/models",
+    "workingDirectory": "C:/Users/nninn/AppData/Local/Ollama"
+  },
+  "selection": {
+    "defaultPorts": [
+      11435
+    ],
+    "criticalPorts": [
+      11435
+    ],
+    "onDemandPorts": [
+      11434,
+      11438
+    ]
+  },
+  "endpoints": [
+    {
+      "port": 11435,
+      "name": "Ollama-RTX3060-11435",
+      "tier": "tier1_critical",
+      "priority": 10,
+      "role": "embedding-fast",
+      "gpu": "RTX 3060",
+      "startPolicy": "attach-if-alive-else-start",
+      "required": true,
+      "enabled": true,
+      "health": {
+        "url": "http://127.0.0.1:11435/api/tags",
+        "expectedStatus": 200,
+        "timeoutSeconds": 3
+      }
+    },
+    {
+      "port": 11434,
+      "name": "Ollama-11434",
+      "tier": "tier3_on_demand",
+      "priority": 30,
+      "role": "default-local",
+      "gpu": "RTX 3090",
+      "startPolicy": "on-demand",
+      "required": false,
+      "enabled": true,
+      "health": {
+        "url": "http://127.0.0.1:11434/api/tags",
+        "expectedStatus": 200,
+        "timeoutSeconds": 3
+      }
+    },
+    {
+      "port": 11438,
+      "name": "Ollama-11438",
+      "tier": "tier3_on_demand",
+      "priority": 40,
+      "role": "secondary-experimental",
+      "gpu": "RTX 3090",
+      "startPolicy": "on-demand",
+      "required": false,
+      "enabled": true,
+      "health": {
+        "url": "http://127.0.0.1:11438/api/tags",
+        "expectedStatus": 200,
+        "timeoutSeconds": 3
+      }
+    }
+  ],
+  "readiness": {
+    "path": "/api/tags",
+    "expectedStatus": 200,
+    "timeoutSeconds": 45,
+    "pollIntervalMilliseconds": 500,
+    "requireSingleLoopbackListener": true,
+    "requireExpectedProcessOwner": true,
+    "reuseExistingProcessOwner": true,
+    "neverKillOrModifyExistingProcess": true
+  },
+  "retry": {
+    "maxAttempts": 2,
+    "windowMinutes": 30,
+    "backoffSeconds": [
+      10,
+      60
+    ]
+  },
+  "replaces": [
+    {
+      "type": "scheduledTask",
+      "name": "TwinOllama-11435-3060",
+      "legacyLaunch": "Start-Ollama11435.bat",
+      "action": "disable-after-cutover",
+      "reason": "duplicate console-batch-wrapped 11435 launcher superseded by the unified hidden endpoint owner"
+    },
+    {
+      "type": "startupShortcut",
+      "name": "Ollama Unified E.lnk",
+      "legacyLaunch": "Start-OllamaUnifiedEndpoints.ps1",
+      "action": "quarantine-after-cutover",
+      "reason": "startup shortcut becomes a duplicate once the post-boot descriptor owns the same unified endpoint launcher"
+    }
+  ],
+  "safetyInvariants": [
+    "never kill, stop, or rewrite a pre-existing Ollama listener process",
+    "reuse a single loopback listener only when its owning executable is the configured ollama.exe",
+    "hold without launching when a foreign or ambiguous process owns a selected port",
+    "verify readiness through /api/tags HTTP 200 after attach-or-start",
+    "do not use a visible console window or a batch-file launcher hop",
+    "ports 11434 and 11438 are never started by the default Tier 1 boot path"
+  ]
+}

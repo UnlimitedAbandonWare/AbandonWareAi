@@ -1,0 +1,6 @@
+interface:
+  display_name: "Demo1 Session Friction Audit"
+  short_description: "One-shot bounded session telemetry instead of ad-hoc loops"
+  default_prompt: "Use $demo1-session-friction-audit to quantify Codex session friction, efficiency, and doc-read stats via one bounded run of scripts/codex_efficiency_audit.py (plus codex_session_friction.py / codex_session_read_stats.py only when needed), then report aggregate counts with window coverage only."
+policy:
+  allow_implicit_invocation: true

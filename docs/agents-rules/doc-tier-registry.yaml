@@ -1,0 +1,168 @@
+# doc-tier-registry.yaml — DEMO1-DOC-TIER 기계 판독 레지스트리 (SSOT 설명: DEMO1-DOC-TIER.md)
+# 수정: append-only (T1). 항목 추가는 자유, 기존 항목 변경은 근거(file:line)+ledger 1줄.
+# docs: 위에서부터 첫 번째로 맞는 pattern 이 이긴다 (구체적인 것 먼저).
+version: 1
+banner_prefix: "> DOC-TIER: T3"
+facts:
+  - id: MRBD_VIEWPORT_600
+    tier: T0
+    device: mrbd
+    facet: geometry
+    value: "600x600"
+    why: "MRBD 렌즈 웹앱은 정확히 600x600 이어야 표시됨 (사용자 2026-10-17 18:46 KST, channel 1352; Meta Web App toolkit)"
+    anchors:
+      - {path: main/resources/static/assets/display/meta/index.html, regex: 'name="viewport" content="width=600, height=600'}
+      - {path: main/resources/static/assets/display/meta/index.html, regex: 'html, body \{ width: 600px; height: 600px'}
+  - id: MRBD_ONLY_TARGET
+    tier: T0
+    device: mrbd
+    facet: all
+    value: "표시 대상은 Ray-Ban Meta Display 하나. G2 profile/renderer/yaml 없음, G2는 참고만"
+    why: "사용자 정정 2026-10-17 18:46 KST (channel 1352), 2026-09-13 (g2-conversate-output-design.md:3)"
+    anchors: []
+  - id: TRANSCRIPT_KEPT_CUE_AUTOHIDE
+    tier: T0
+    device: mrbd
+    facet: behavior
+    value: "전사는 유지, AI cue/도움 overlay만 idle 뒤 자동 숨김, 다음 발화에 다시 표시"
+    why: "Even Conversate 동작 중 사용자가 채택한 1개 결정 (2026-10-17 18:00 KST, channel 1345)"
+    anchors: []
+  - id: MRBD_FONT_PX
+    tier: T0
+    device: mrbd
+    facet: knobs
+    value: "transcript/hint font 20-36px, default 26 (30px = READ_EASY preset, not default)"
+    why: "코드 앵커 정정: doc-claims ce7ce741 DRIFT(spec:76 '26-30px') 대응, Grok Bot 승인 2026-10-18"
+    anchors:
+      - {path: main/java/com/example/lms/assist/LensDisplayPrefs.java, regex: 'MIN_FONT=20,MAX_FONT=36'}
+      - {path: main/java/com/example/lms/assist/LensDisplayPrefs.java, regex: 'new LensDisplayPrefs\(26,26,4,11'}
+      - {path: main/resources/static/assets/display/meta/receiver.js, regex: 'transcriptFontPx:clamp\(d\.transcriptFontPx,20,36'}
+  - id: MRBD_TRANSCRIPT_LINES
+    tier: T0
+    device: mrbd
+    facet: knobs
+    value: "transcript lines 3-8, default 4 (patch accepts 1-8, ctor floors >=3)"
+    why: "LensDisplayPrefs + receiver clamp 앵커 (doc-claims ce7ce741, 2026-10-18)"
+    anchors:
+      - {path: main/java/com/example/lms/assist/LensDisplayPrefs.java, regex: 'MIN_TRANSCRIPT_LINES=3,MAX_TRANSCRIPT_LINES=8'}
+      - {path: main/java/com/example/lms/assist/LensDisplayPrefs.java, regex: 'transcriptMaxLines>=1&&transcriptMaxLines<3'}
+      - {path: main/resources/static/assets/display/meta/receiver.js, regex: 'transcriptMaxLines:clamp\(d\.transcriptMaxLines,3,8'}
+  - id: MRBD_HINT_PAGE_LINES
+    tier: T0
+    device: mrbd
+    facet: knobs
+    value: "hint page lines 4-13, default 11"
+    why: "코드 앵커 정정: doc-claims ce7ce741 HIGH(spec:9 '~8 per page') 대응, Grok Bot 승인 2026-10-18"
+    anchors:
+      - {path: main/java/com/example/lms/assist/LensDisplayPrefs.java, regex: 'MIN_HINT_PAGE_LINES=4,MAX_HINT_PAGE_LINES=13'}
+      - {path: main/resources/static/assets/display/meta/receiver.js, regex: 'hintPageLines:clamp\(d\.hintPageLines,4,13'}
+      - {path: main/resources/static/assets/display/meta/index.html, regex: 'var\(--hint-lines, 11\)'}
+  - id: MRBD_HINT_TEXT_CAP
+    tier: T0
+    device: mrbd
+    facet: knobs
+    value: "hint hard cap 1180 chars / 24 newline lines; generation target 1000; per-owner 240-1100"
+    why: "ConversateSessionService 공유 상한 + yml target 앵커 (doc-claims ce7ce741, 2026-10-18)"
+    anchors:
+      - {path: main/java/com/example/lms/assist/ConversateSessionService.java, regex: 'HINT_TEXT_MAX=1180,HINT_LINE_MAX=24'}
+      - {path: main/resources/application-meta-display.yml, regex: 'hint-target-chars: \$\{CONVERSATE_CUE_HINT_TARGET_CHARS:1000\}'}
+      - {path: main/resources/static/assets/display/meta/receiver.js, regex: 'LENS_HINT_CHARS_MAX=1180'}
+  - id: MRBD_CUE_CYCLE
+    tier: T0
+    device: mrbd
+    facet: knobs
+    value: "trigger-quiet 500-30000 def 2500 / cue-cooldown 1000-120000 def 10000 / force-after 1000-600000 def 180000 ms"
+    why: "Fold lensSettings 가 이기는 factory defaults — LensDisplayPrefs + yml 앵커 (doc-claims ce7ce741, 2026-10-18)"
+    anchors:
+      - {path: main/java/com/example/lms/assist/LensDisplayPrefs.java, regex: 'MIN_TRIGGER_QUIET_MS=500,MAX_TRIGGER_QUIET_MS=30_000'}
+      - {path: main/java/com/example/lms/assist/LensDisplayPrefs.java, regex: 'MIN_FORCE_AFTER_MS=1_000,MAX_FORCE_AFTER_MS=600_000'}
+      - {path: main/resources/application-meta-display.yml, regex: 'force-after-ms: \$\{CONVERSATE_CUE_FORCE_AFTER_MS:180000\}'}
+  - id: MRBD_HINT_GEN_LINES_FORMULA
+    tier: T0
+    device: mrbd
+    facet: knobs
+    value: "hint generation lines are dynamic: maxLines=max(8,ceil(target/70)), minLines=max(4,maxLines-4) from hint-target-chars — fixed N-M line claims in docs are drift (R4)"
+    why: "ConversateCardPrompt.java:56 공식 (doc_tier_check R2/R4 추가, 2026-10-18 r24)"
+    anchors:
+      - {path: main/java/com/example/lms/assist/ConversateCardPrompt.java, regex: 'maxLines=Math\.max\(8,\(int\)Math\.ceil\(target/70'}
+      - {path: main/java/com/example/lms/assist/ConversateCardPrompt.java, regex: 'minLines=Math\.max\(4,maxLines-4\)'}
+  - id: SETTINGS_UI_BOUND_SOURCES
+    tier: T0
+    device: mrbd
+    facet: knobs
+    value: "설정 UI 입력(ld-*/av-*/nf-*) 경계의 서버 앵커: LensDisplayPrefs MIN_*/MAX_* + AutoVoiceTrigger pick(3-9/200-500) + NovaFocusSettings range(...)"
+    why: "index.html input min/max/value 와 app.js lens*() 재검증이 비교되는 코드 앵커 (doc_tier_check R2, 2026-10-18 r24)"
+    anchors:
+      - {path: main/java/com/example/lms/assist/NovaFocusSettings.java, regex: 'range\(utteranceQuietMs,500,5000\);range\(followupIdleMs,5000,120000\);range\(wakeListenTimeoutMs,3000,30000\)'}
+      - {path: main/java/com/example/lms/assist/NovaFocusSettings.java, regex: 'range\(charIntervalMs,50,160\);range\(maxVisibleLines,4,8\);range\(tailHoldMs,2000,15000\);range\(fadeMs,200,1000\)'}
+      - {path: main/java/com/example/lms/assist/LensDisplayPrefs.java, regex: 'pick\(p\.hintLines\(\),hintLines,3,9,"autoVoiceTrigger\.hintLines"\)'}
+      - {path: main/resources/static/assets/display/index.html, regex: 'id="ld-force"[^>]*min="1" max="600"'}
+code_knobs:
+  java: main/java/com/example/lms/assist/LensDisplayPrefs.java
+  receiver: main/resources/static/assets/display/meta/receiver.js
+  app: main/resources/static/assets/display/app.js
+  knob_doc: docs/volatile-knobs.md
+  meta_index: main/resources/static/assets/display/meta/index.html
+  ui_index: main/resources/static/assets/display/index.html
+  nova_java: main/java/com/example/lms/assist/NovaFocusSettings.java
+  card_prompt: main/java/com/example/lms/assist/ConversateCardPrompt.java
+docs:
+  - {pattern: "*.bak*", tier: T4, device: any, facets: all, protect: append-only, why: "백업"}
+  - {pattern: "docs/agents-rules/DEMO1-DOC-TIER.md", tier: T1, device: any, facets: all, protect: append-only, why: "문서 등급 SSOT"}
+  - {pattern: "docs/agents-rules/doc-tier-registry.yaml", tier: T1, device: any, facets: all, protect: append-only, why: "등급 레지스트리"}
+  - {pattern: "docs/volatile-knobs.md", tier: T1, device: mrbd, facets: [knobs], protect: edit-with-evidence, why: "현재 숫자 SSOT (코드 거울). 코드와 다르면 코드가 이김"}
+  - {pattern: "AGENTS.md", tier: T1, device: any, facets: all, protect: append-only, why: "규칙 진입점 (pointer only)"}
+  - {pattern: "docs/agents-rules/DEMO1-MRBD-VISUAL-GATE.md", tier: T1, device: mrbd, facets: [geometry, behavior], protect: append-only, why: "MRBD UI 변경 = 600x600 실화면 게이트(scripts/mrbd_visual_gate.py) 증거 필수 + 본 결함은 같은 세션 FIX/handoff (2026-10-18)"}
+  - {pattern: "docs/agents-rules/*", tier: T1, device: any, facets: all, protect: append-only, why: "현재 규칙"}
+  - {pattern: ".windsurf/rules/*", tier: T1, device: mrbd, facets: all, protect: append-only, why: "always-on MRBD 런타임 규칙"}
+  - {pattern: "docs/research/TALK-CUE-LANE-RESEARCH-*", tier: T3, device: even-g2, facets: [behavior], protect: free, why: "Even Conversate 참고 조사 (복제 대상 아님). geometry/hardware 는 MRBD 적용 금지"}
+  - {pattern: "docs/kb/even-*", tier: T3, device: even-g1, facets: all, protect: free, why: "Even Realities G1/G2 외부 연동 가이드 및 메커니즘 문서 (T3 다른 기기 조사)"}
+  - {pattern: "docs/superpowers/specs/2026-09-13-g2-conversate-output-design.md", tier: T3, device: even-g2, facets: all, protect: free, why: "채택 안 된 G2 출력 제안 기록 (576x288 은 G2 SDK 값)"}
+  - {pattern: "docs/wiki/even-r1-input-protocol.md", tier: T2, device: even-r1, facets: [input], protect: free, why: "R1 링 입력 프로토콜 — MRBD 조작 입력으로 현재 유효"}
+  - {pattern: "configs/input-devices.yaml", tier: T2, device: any, facets: [input], protect: edit-with-evidence, why: "입력 기기 역할 SSOT (rayban_display input=false, R1 링 입력)"}
+  - {pattern: "docs/research/TALK-CUE-LANE-SPEC-*", tier: T2, device: mrbd, facets: [behavior], protect: free, why: "demo-1 자체 Talk Cue Lane 스펙 (MRBD 표시)"}
+  - {pattern: ".agents/skills/demo1-meta-display-*", tier: T2, device: mrbd, facets: all, protect: free, why: "MRBD 스킬 (숫자는 volatile-knobs 가 이김)"}
+  - {pattern: "docs/meta-display-*", tier: T2, device: mrbd, facets: all, protect: free, why: "MRBD 설계·검증 기록"}
+  - {pattern: "docs/design/*", tier: T2, device: any, facets: all, protect: free, why: "설계 스펙"}
+  - {pattern: "main/resources/static/assets/display/meta/*", tier: T0, device: mrbd, facets: [geometry], protect: edit-with-evidence, why: "렌즈 코드 (600x600 앵커). 다른 기기 값 금지"}
+  - {pattern: "main/resources/static/assets/display/*", tier: T2, device: fold6, facets: all, protect: edit-with-evidence, why: "폰/Fold6 컴패니언 화면 (렌즈 미리보기 포함)"}
+  - {pattern: "docs/PROJECT_STATUS.md", tier: T4, device: any, facets: all, protect: append-only, why: "날짜별 상태 기록. 숫자는 당시 값 — 현재 값은 volatile-knobs"}
+  - {pattern: "docs/agent-archive/*", tier: T4, device: any, facets: all, protect: append-only, why: "아카이브"}
+  - {pattern: "docs/reports/*", tier: T4, device: any, facets: all, protect: append-only, why: "보고서 기록"}
+  - {pattern: "docs/diagnostics/*", tier: T4, device: any, facets: all, protect: append-only, why: "진단 기록"}
+  - {pattern: "data/*", tier: T4, device: any, facets: all, protect: append-only, why: "ledger·handoff·큐 기록"}
+  - {pattern: "agent-prompts/*", tier: T4, device: any, facets: all, protect: append-only, why: "지난 지시서 (당시 기준)"}
+  - {pattern: "tools/display-r1-tester-*", tier: T2, device: mrbd, facets: all, protect: free, why: "MRBD R1 시나리오 테스터 (S18 600x600 guard)"}
+  - {pattern: "docs/superpowers/plans/*", tier: T4, device: any, facets: all, protect: append-only, why: "지난 실행 계획 기록 (당시 기준)"}
+  - {pattern: "docs/superpowers/reports/*", tier: T4, device: any, facets: all, protect: append-only, why: "지난 실행 보고서 기록"}
+  - {pattern: "docs/superpowers/evidence/*", tier: T4, device: any, facets: all, protect: append-only, why: "지난 검증 증거 기록"}
+  - {pattern: "docs/superpowers/progress*", tier: T4, device: any, facets: all, protect: append-only, why: "지난 진행 로그"}
+  - {pattern: "docs/superpowers/specs/*", tier: T2, device: any, facets: all, protect: free, why: "설계 스펙 — 다른 기기 주제는 위 개별 T3 항목이 먼저 매칭"}
+  - {pattern: "docs/wiki/input-device-harmony.md", tier: T2, device: any, facets: [input], protect: free, why: "입력 기기 중재 위키 — R1 링 포함 MRBD 입력으로 현재 유효"}
+  - {pattern: "docs/wiki/*", tier: T2, device: any, facets: all, protect: free, why: "현재 플랫폼 wiki 페이지"}
+  - {pattern: "tools/device-twin/*", tier: T2, device: mrbd, facets: all, protect: free, why: "Fold6+MRBD 렌즈 E2E 트윈 하니스 (600x600 receiver 시나리오)"}
+  - {pattern: ".agents/skills/demo1-nova-focus/*", tier: T2, device: mrbd, facets: all, protect: free, why: "Nova Focus — Meta 렌즈 wake-word 기능 스킬"}
+  - {pattern: ".agents/skills/*", tier: T2, device: any, facets: all, protect: free, why: "현재 스킬 문서"}
+  - {pattern: "*", tier: T2, device: any, facets: all, protect: free, why: "미분류 기본값 — 필요하면 위에 항목 추가"}
+
+# R6 DOC_RANGE_CLAIM_DRIFT (2026-10-18 r6): T1/T2 문서의 MRBD 렌즈 knob 범위 주장(knob 문구 → N~M+단위)이
+# LensDisplayPrefs MIN_/MAX_ 와 다르면 WARN. 초/s 단위는 x1000 ms 환산 비교. zero_ok 는 doc lo==0(=off) 허용.
+range_claim_knobs:
+  - {id: font, min: MIN_FONT, max: MAX_FONT, units: 'px', ms: false, zero_ok: false, phrases: '글자|폰트|글꼴|font|transcriptFontPx|hintFontPx'}
+  - {id: transcriptLines, min: MIN_TRANSCRIPT_LINES, max: MAX_TRANSCRIPT_LINES, units: '줄|lines?', ms: false, zero_ok: false, phrases: '전사|자막|transcriptMaxLines|transcript|caption'}
+  - {id: hintPageLines, min: MIN_HINT_PAGE_LINES, max: MAX_HINT_PAGE_LINES, units: '줄|lines?', ms: false, zero_ok: false, phrases: 'hintPageLines|hint[-\s]?page[-\s]?lines|hint-lines|힌트|hint'}
+  - {id: hintTargetChars, min: MIN_TARGET_CHARS, max: MAX_TARGET_CHARS, units: '자|chars?', ms: false, zero_ok: false, phrases: 'hintTargetChars|hint-target-chars|target\s*chars|목표\s*글자|글자\s*수'}
+  - {id: ttl, min: MIN_TTL_MS, max: MAX_TTL_MS, units: 'ms|s(?:ec(?:ond)?s?)?|초', ms: true, zero_ok: false, phrases: 'TTL|표시\s*시간|유지\s*시간|display[-\s]?hold|hold'}
+  - {id: autoPage, min: MIN_AUTO_PAGE_MS, max: MAX_AUTO_PAGE_MS, units: 'ms|s(?:ec(?:ond)?s?)?|초', ms: true, zero_ok: true, phrases: 'autoPageMs|auto[-\s]?page|페이지\s*간격|자동\s*넘김|page[-\s]?interval'}
+  - {id: triggerQuiet, min: MIN_TRIGGER_QUIET_MS, max: MAX_TRIGGER_QUIET_MS, units: 'ms|s(?:ec(?:ond)?s?)?|초', ms: true, zero_ok: false, phrases: 'triggerQuietMs|trigger[-\s]?quiet|조용\s*시간|quiet'}
+  - {id: cueCooldown, min: MIN_CUE_COOLDOWN_MS, max: MAX_CUE_COOLDOWN_MS, units: 'ms|s(?:ec(?:ond)?s?)?|초', ms: true, zero_ok: false, phrases: 'cueCooldownMs|cue[-\s]?cooldown|쿨다운|cooldown'}
+  - {id: forceAfter, min: MIN_FORCE_AFTER_MS, max: MAX_FORCE_AFTER_MS, units: 'ms|s(?:ec(?:ond)?s?)?|초', ms: true, zero_ok: false, phrases: 'forceAfterMs|force[-\s]?after|force[-\s]?hint|강제\s*힌트|강제\s*표시'}
+
+# R7 PAGE_FLOOR_CLAIM_DRIFT (2026-10-18 r7): T1/T2 MRBD 문서의 'N s/ms + page floor|페이지 하한|최소' 주장이
+#   java_const(기본 MIN_AUTO_PAGE_MS, java 파일에서 읽음 — 하드코딩 아님)와 다르면 WARN. s<->ms 환산, 0=off 면제.
+# R8 NO_SCROLL_ABSOLUTE: t1_proof 가 T1 파일에서 발견될 때 MRBD 코드 주석(.js/.java/.html/.css)·T2 문서의
+#   절대적 'no scroll( input)' 주장을 WARN. allow: absolutize 인용·'rely on scroll'·'without scrolling' 류.
+page_floor:
+  java_const: MIN_AUTO_PAGE_MS
+no_scroll_absolute:
+  t1_proof: 'scroll[^\n]{0,40}exist|스크롤[^\n]{0,12}(존재|있음|있다)'

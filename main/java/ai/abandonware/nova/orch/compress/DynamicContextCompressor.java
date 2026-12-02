@@ -44,7 +44,11 @@ import java.util.UUID;
 public class DynamicContextCompressor {
 
     private static final Logger log = LoggerFactory.getLogger(DynamicContextCompressor.class);
+    private static final java.util.regex.Pattern SESSION_ASSIGNMENT_LINE = java.util.regex.Pattern.compile(
+            "(?iu)^User:.*(?:기억\\s*해\\s*(?:줘|주세요)|정정\\s*해\\s*(?:줘|주세요))");
+
     private static final String COMPOSER_VERSION = "ablation-spread-v2";
+    private static final String COMPRESSED_PASS_DONE = "compressed_pass_done";
     private static final double GOLDEN_RATIO_PHI = 0.618d;
 
     private final NovaOrchestrationProperties props;
@@ -296,6 +300,7 @@ public class DynamicContextCompressor {
                 return promptComposition(webDocs, ragDocs, decision, refinerDecision);
             }
 
+            scored = deduplicatePromptCandidates(scored);
             DynamicGateResult dynamicGate = dynamicGateCandidates(scored, cfg);
             scored = new ArrayList<>(dynamicGate.scored());
             traceDynamicGate(dynamicGate);
@@ -391,6 +396,8 @@ public class DynamicContextCompressor {
             double threshold = clamp01(cfg.getMemoryContaminationThreshold());
             String anchor = anchorFrom(query);
 
+            boolean assignmentMemory = java.util.Arrays.stream(rawLines)
+                    .anyMatch(line -> SESSION_ASSIGNMENT_LINE.matcher(line == null ? "" : line.trim()).find());
             List<MemoryLine> candidates = new ArrayList<>();
             int dropped = 0;
             double contaminationMax = 0.0d;
@@ -406,11 +413,16 @@ public class DynamicContextCompressor {
                     continue;
                 }
                 boolean anchorHit = containsAnchor(line, anchor);
-                double score = (anchorHit ? 2.0d : 0.0d)
-                        + (isMemoryHeaderLine(line) ? 0.65d : 0.0d)
+                boolean assignmentLine = SESSION_ASSIGNMENT_LINE.matcher(line).find();
+                double score = (assignmentLine ? 3.0d : 0.0d)
+                        + (anchorHit ? 2.0d : 0.0d)
+                        + (assignmentMemory && (line.equals("Conversation summary:")
+                            || line.equals("Important session memory:") || line.equals("Recent turns:"))
+                                ? 4.0d : isMemoryHeaderLine(line) ? 0.65d : 0.0d)
                         + Math.min(0.35d, line.length() / 600.0d)
                         - contamination;
-                candidates.add(new MemoryLine(i, clipMemoryLine(line), score, contamination));
+                candidates.add(new MemoryLine(i, assignmentLine ? trimMemoryLine(line, 366) : clipMemoryLine(line),
+                        score, contamination));
             }
 
             boolean overflow = inputLen > maxChars || rawLines.length > maxLines;
@@ -427,9 +439,16 @@ public class DynamicContextCompressor {
                 return "";
             }
 
+            // Keep the latest valid exchange before older keyword matches when space runs out.
+            Set<Integer> recentIndices = candidates.stream()
+                    .filter(line -> line.contaminationScore() == 0.0d)
+                    .sorted(Comparator.comparingInt(MemoryLine::index).reversed())
+                    .limit(Math.min(2, maxLines)).map(MemoryLine::index).collect(java.util.stream.Collectors.toSet());
             candidates.sort(Comparator
-                    .comparingDouble(MemoryLine::score).reversed()
-                    .thenComparingInt(MemoryLine::index));
+                    .comparing((MemoryLine line) -> overflow && recentIndices.contains(line.index())).reversed()
+                    .thenComparing(Comparator.comparingDouble((MemoryLine line) ->
+                            overflow && recentIndices.contains(line.index()) ? 0.0d : line.score()).reversed())
+                    .thenComparing(Comparator.comparingInt(MemoryLine::index).reversed()));
             List<MemoryLine> selected = new ArrayList<>();
             int chars = 0;
             for (MemoryLine line : candidates) {
@@ -468,6 +487,15 @@ public class DynamicContextCompressor {
         return compress(anchor, docs, maxContents, maxCharsPerContent, anchorWindowChars);
     }
 
+    public static boolean isAlreadyCompressed(Content candidate) {
+        if (candidate == null || candidate.textSegment() == null || candidate.textSegment().metadata() == null) {
+            return false;
+        }
+        var metadata = candidate.textSegment().metadata().toMap();
+        return "true".equalsIgnoreCase(String.valueOf(metadata.get(COMPRESSED_PASS_DONE)))
+                || "true".equalsIgnoreCase(String.valueOf(metadata.get("_nova.compressed")));
+    }
+
     public List<Content> compress(
             String anchor,
             List<Content> docs,
@@ -476,6 +504,9 @@ public class DynamicContextCompressor {
             int anchorWindowChars) {
         if (docs == null || docs.isEmpty()) {
             traceCompression(anchor, docs == null ? 0 : docs.size(), 0, false, "empty_input");
+            return docs;
+        }
+        if (docs.stream().allMatch(DynamicContextCompressor::isAlreadyCompressed)) {
             return docs;
         }
         try {
@@ -493,7 +524,7 @@ public class DynamicContextCompressor {
 
             List<Content> out = new ArrayList<>(Math.min(keepN, sorted.size()));
             Map<String, Integer> perHostCount = new HashMap<>();
-            Set<String> seenText = new HashSet<>();
+            Set<DedupKey> seenText = new HashSet<>();
 
             for (Content c : sorted) {
                 if (c == null) {
@@ -515,15 +546,12 @@ public class DynamicContextCompressor {
                 if (text.isBlank()) {
                     continue;
                 }
-                String normKey = normalizeForDedupe(text);
-                if (!seenText.add(normKey)) {
+                DedupKey normKey = dedupKey(c, text);
+                if (normKey != null && !seenText.add(normKey)) {
                     continue;
                 }
 
-                String trimmed = trimText(text, a, perDocChars, windowChars);
-                Content rebuilt = rebuild(c, trimmed, text, a);
-
-                out.add(rebuilt);
+                out.add(isAlreadyCompressed(c) ? c : rebuild(c, trimText(text, a, perDocChars, windowChars), text, a));
                 if (!host.isBlank()) {
                     perHostCount.put(host, perHostCount.getOrDefault(host, 0) + 1);
                 }
@@ -791,6 +819,107 @@ public class DynamicContextCompressor {
         }
     }
 
+    private static List<ScoredContent> deduplicatePromptCandidates(List<ScoredContent> candidates) {
+        var unique = new ArrayList<ScoredContent>(candidates.size());
+        var byLocator = new LinkedHashMap<List<String>, List<PassageFingerprint>>();
+        for (ScoredContent candidate : candidates) {
+            var metadata = promptMetadata(candidate);
+            String citation = strongCitationIdentifier(metadata);
+            String sourceId = value(metadata, "sourceId");
+            if (!citation.isBlank() || !sourceId.isBlank()) {
+                var key = List.of(candidate.bucket(), citation, value(metadata, "source"), sourceId,
+                        value(metadata, "sourceRevision"), value(metadata, "revision"), value(metadata, "locator"),
+                        value(metadata, "graphPath"), value(metadata, "lineStart"), value(metadata, "lineEnd"));
+                var passages = byLocator.computeIfAbsent(key, ignored -> new ArrayList<>());
+                PassageFingerprint passage = passageFingerprint(textOf(candidate.content()));
+                if (passages.stream().anyMatch(existing -> nearDuplicatePassage(existing, passage))) continue;
+                passages.add(passage);
+            }
+            unique.add(candidate);
+        }
+        return unique;
+    }
+
+    private record PassageFingerprint(Set<String> tokens, Set<String> shingles, Set<String> criticalTokens) {
+    }
+
+    private static PassageFingerprint passageFingerprint(String text) {
+        String normalized = java.text.Normalizer.normalize(text == null ? "" : text, java.text.Normalizer.Form.NFKC)
+                .replace('‐', '-').replace('‑', '-').replace('–', '-')
+                .toLowerCase(Locale.ROOT)
+                .replaceAll("https?://\\S+", " ")
+                .replaceAll("[^\\p{L}\\p{N}]+", " ")
+                .trim();
+        var tokens = new LinkedHashSet<String>();
+        if (!normalized.isBlank()) {
+            for (String token : normalized.split("\\s+")) {
+                if (token.length() >= 2 || token.chars().anyMatch(Character::isDigit)) {
+                    tokens.add(token);
+                }
+            }
+        }
+        var tokenList = new ArrayList<>(tokens);
+        var shingles = new LinkedHashSet<String>();
+        if (tokenList.size() <= 3) {
+            shingles.addAll(tokenList);
+        } else {
+            for (int i = 0; i + 2 < tokenList.size(); i++) {
+                shingles.add(tokenList.get(i) + " " + tokenList.get(i + 1) + " " + tokenList.get(i + 2));
+            }
+        }
+        var critical = new LinkedHashSet<String>();
+        for (String token : tokens) {
+            if (token.chars().anyMatch(Character::isDigit) || Set.of(
+                    "not", "no", "never", "without", "cannot", "cant", "못", "없다", "않다", "않는다", "아니다").contains(token)) {
+                critical.add(token);
+            }
+        }
+        return new PassageFingerprint(Set.copyOf(tokens), Set.copyOf(shingles), Set.copyOf(critical));
+    }
+
+    private static boolean nearDuplicatePassage(PassageFingerprint left, PassageFingerprint right) {
+        if (left == null || right == null || left.tokens().isEmpty() || right.tokens().isEmpty()) {
+            return false;
+        }
+        if (left.tokens().equals(right.tokens())) {
+            return true;
+        }
+        if (!left.criticalTokens().equals(right.criticalTokens())) {
+            return false;
+        }
+        double tokenSimilarity = jaccard(left.tokens(), right.tokens());
+        if (tokenSimilarity >= 0.88d) {
+            return true;
+        }
+        return tokenSimilarity >= 0.78d && jaccard(left.shingles(), right.shingles()) >= 0.72d;
+    }
+
+    private static double jaccard(Set<String> left, Set<String> right) {
+        if (left == null || right == null || left.isEmpty() || right.isEmpty()) {
+            return 0.0d;
+        }
+        long intersection = left.stream().filter(right::contains).count();
+        long union = left.size() + right.size() - intersection;
+        return union <= 0 ? 0.0d : intersection / (double) union;
+    }
+
+    private static Map<String, Object> promptMetadata(ScoredContent candidate) {
+        Content content = candidate.content();
+        Map<String, Object> metadata = metadataOf(content);
+        if ("web".equals(candidate.bucket()) && strongCitationIdentifier(metadata).isBlank()
+                && !"attachment".equals(value(metadata, "source"))) {
+            String body = textOf(content);
+            String declaredUrl = body.stripLeading().startsWith("- <a href=\"")
+                    ? com.example.lms.util.HtmlTextUtil.extractFirstHref(body)
+                    : com.example.lms.util.HtmlTextUtil.extractSearchSourceUrl(body);
+            if (com.example.lms.service.rag.RagEvidenceAttributionService.sanitizePublicUrl(declaredUrl) != null) {
+                metadata.put("url", declaredUrl);
+                metadata.putIfAbsent("source", declaredUrl);
+            }
+        }
+        return metadata;
+    }
+
     private static Content prepareForPrompt(
             ScoredContent candidate,
             String anchor,
@@ -801,10 +930,9 @@ public class DynamicContextCompressor {
             String probeMode) {
         Content original = candidate.content();
         String text = textOf(original);
-        Map<String, Object> meta = metadataOf(original);
-        boolean alreadyCompressed = "true".equalsIgnoreCase(String.valueOf(meta.get("_nova.compressed")));
+        Map<String, Object> meta = promptMetadata(candidate);
         String newText = text;
-        if (!alreadyCompressed) {
+        if (!isAlreadyCompressed(original)) {
             int perDocChars = Math.max(80, cfg != null ? cfg.getMaxCharsPerContent() : 800);
             int windowChars = Math.max(0, cfg != null ? cfg.getAnchorWindowChars() : 220);
             newText = trimText(text, anchor, perDocChars, windowChars);
@@ -812,6 +940,7 @@ public class DynamicContextCompressor {
                 putOriginalFingerprint(meta, text);
                 meta.put("_nova.compressed", "true");
             }
+            meta.put(COMPRESSED_PASS_DONE, "true");
         }
         putAnchorFingerprint(meta, anchor);
         meta.put("_nova.compositionScore", round4(candidate.score()));
@@ -830,7 +959,7 @@ public class DynamicContextCompressor {
             meta.put("_nova.kStage", Math.max(1, anchorProbeFinalCap));
             meta.put("_nova.finalEvidence", String.valueOf(finalEvidence));
         }
-        return Content.from(TextSegment.from(newText, Metadata.from(langchainMetadata(meta))));
+        return Content.from(TextSegment.from(newText, new Metadata(langchainMetadata(meta))));
     }
 
     private static void putOriginalFingerprint(Map<String, Object> meta, String originalText) {
@@ -960,7 +1089,7 @@ public class DynamicContextCompressor {
                 "llm.disabledReason",
                 "model.disabledReason");
         String reason = normalizeContextRefinerDisabledReason(raw);
-        return reason.isBlank() ? "model_unavailable" : reason;
+        return reason.isBlank() ? "unknown" : reason;
     }
 
     private static String normalizeContextRefinerDisabledReason(String raw) {
@@ -1749,6 +1878,9 @@ public class DynamicContextCompressor {
     private static double memoryLineContaminationScore(String line) {
         String s = line == null ? "" : line.toLowerCase(Locale.ROOT);
         double score = 0.0d;
+        if (com.example.lms.service.FollowUpTopicCarryoverHelper.isFailureOrBlankSentinel(s)) {
+            return 1.0d;
+        }
         if (s.contains("import ") || s.startsWith("package ") || s.contains(" at com.")
                 || s.contains("exception:") || s.contains("stacktrace") || s.contains("build failed")
                 || s.contains("build_error")) {
@@ -1879,6 +2011,7 @@ public class DynamicContextCompressor {
             traceSkipped("dynamicCompressor.rebuildMetadata", ignore);
         }
         meta.put("_nova.compressed", "true");
+        meta.put(COMPRESSED_PASS_DONE, "true");
         if (anchor != null && !anchor.isBlank()) {
             meta.putIfAbsent("_nova.anchorHash", safeHash(anchor));
             meta.putIfAbsent("_nova.anchorLen", anchor.length());
@@ -2015,6 +2148,20 @@ public class DynamicContextCompressor {
                 int half = anchorWindowChars / 2;
                 int start = Math.max(0, idx - half);
                 int end = Math.min(t.length(), idx + a.length() + half);
+                // Keep the anchor's whole sentence when it fits, including qualifiers
+                // beyond the configured window (negation, limits, and uncertainty).
+                java.text.BreakIterator sentences = java.text.BreakIterator.getSentenceInstance(java.util.Locale.ROOT);
+                sentences.setText(t);
+                int sentenceStart = sentences.preceding(idx + 1);
+                int sentenceEnd = sentences.following(idx + a.length() - 1);
+                if (sentenceStart != java.text.BreakIterator.DONE && sentenceEnd != java.text.BreakIterator.DONE) {
+                    int excerptChars = sentenceEnd - sentenceStart
+                            + (sentenceStart > 0 ? 3 : 0) + (sentenceEnd < t.length() ? 3 : 0);
+                    if (excerptChars <= bodyBudget) {
+                        start = sentenceStart;
+                        end = sentenceEnd;
+                    }
+                }
                 String sub = t.substring(start, end);
                 String prefix = start > 0 ? "..." : "";
                 String suffix = end < t.length() ? "..." : "";
@@ -2023,22 +2170,16 @@ public class DynamicContextCompressor {
         }
 
         if (t.length() > bodyBudget) {
-            if (bodyBudget <= 1) {
-                t = "";
+            if (bodyBudget <= 3) {
+                t = t.substring(0, bodyBudget);
             } else {
-                // [PATCH] Keep a small tail window to preserve sparse evidence near the end of the doc.
+                // Reserve all three separator characters so the final clamp cannot erase tail qualifiers.
                 int tail = Math.min(260, Math.max(120, bodyBudget / 3));
-                if (tail >= bodyBudget) {
-                    tail = Math.max(0, bodyBudget - 1);
-                }
-                int head = bodyBudget - tail - 1;
-                if (head <= 0 || tail <= 0) {
-                    t = t.substring(0, bodyBudget - 1) + "...";
-                } else {
-                    String h = t.substring(0, Math.min(head, t.length()));
-                    String tl = t.substring(Math.max(0, t.length() - tail));
-                    t = h + "..." + tl;
-                }
+                tail = Math.min(tail, bodyBudget - 4);
+                int head = bodyBudget - tail - 3;
+                String h = t.substring(0, head);
+                String tl = tail > 0 ? t.substring(t.length() - tail) : "";
+                t = h + "..." + tl;
             }
         }
 
@@ -2106,19 +2247,28 @@ public class DynamicContextCompressor {
         return text.toLowerCase().indexOf(needle.toLowerCase());
     }
 
-    private static String normalizeForDedupe(String text) {
-        if (text == null) {
-            return "";
+    private record DedupKey(String body, String citation, Map<String, Object> provenance) {
+    }
+
+    private static DedupKey dedupKey(Content content, String text) {
+        Map<String, Object> meta = metadataOf(content);
+        String citation = strongCitationIdentifier(meta);
+        // Missing identity cannot prove that matching text came from the same document.
+        if (citation.isBlank() && value(meta, "sourceId").isBlank()) {
+            return null;
         }
-        String s = text
-                .replaceAll("<[^>]+>", " ")
-                .replaceAll("\\s+", " ")
-                .trim()
-                .toLowerCase();
-        if (s.length() > 240) {
-            s = s.substring(0, 240);
+        Map<String, Object> provenance = new LinkedHashMap<>();
+        for (String key : List.of("url", "source", "locator", "graphPath", "sourceId", "sourceRevision",
+                "officialAnchor", "official_anchor", "doc_id", "docId", "chunk_id", "parent_doc_id",
+                "revision", "bodyHash", "retrievedAt", "_nova.origHash")) {
+            Object item = meta.get(key);
+            if (item != null) {
+                provenance.put(key, item);
+            }
         }
-        return s;
+        // Compare the complete body; case, markup and qualifiers may carry meaning.
+        String body = text.replace("\r\n", "\n").replace('\r', '\n');
+        return new DedupKey(body, citation, Map.copyOf(provenance));
     }
 
     private static void traceCompression(String anchor, int inputCount, int outputCount, boolean failSoft, String reason) {

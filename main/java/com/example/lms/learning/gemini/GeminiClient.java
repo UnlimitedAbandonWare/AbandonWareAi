@@ -34,6 +34,8 @@ public class GeminiClient {
     private static final Logger log = LoggerFactory.getLogger(GeminiClient.class);
 
     private final GeminiGateway gateway;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.example.lms.llm.ChatGptOAuthRegistration chatGptOAuth;
 
     public GeminiClient(GeminiGateway gateway) {
         this.gateway = gateway;
@@ -53,6 +55,9 @@ public class GeminiClient {
     }
 
     public Mono<String> generate(String prompt) {
+        if (com.example.lms.service.chat.ChatRunExecutionContext.requiresChatOAuth()) {
+            return Mono.error(com.example.lms.llm.ChatGptOAuthRegistration.unavailable("chat_oauth_only_gemini_skipped"));
+        }
         return gateway.generate(prompt, GeminiGateway.Purpose.UNDERSTANDING)
                 .flatMap(result -> result.text().isBlank()
                         ? Mono.error(new IllegalStateException(result.status().fallbackReason()))
@@ -162,6 +167,10 @@ public class GeminiClient {
     }
 
     public KnowledgeDelta curate(LearningEvent event, String model, Duration timeout) {
+        return curate(event, model, timeout, null);
+    }
+
+    public KnowledgeDelta curate(LearningEvent event, String model, Duration timeout, String verifiedChatOwner) {
         if (event == null) {
             return emptyKnowledgeDelta();
         }
@@ -183,16 +192,30 @@ public class GeminiClient {
                 """.formatted(eventJson);
         Duration effectiveTimeout = timeout == null ? Duration.ofSeconds(12) : timeout;
         try {
-            GeminiGateway.GenerationResult result = gateway.generate(prompt, GeminiGateway.Purpose.CURATION)
-                    .timeout(effectiveTimeout)
-                    .block();
-            if (result == null || result.text() == null || result.text().isBlank()) {
+            boolean authOnly = verifiedChatOwner != null
+                    || com.example.lms.service.chat.ChatRunExecutionContext.requiresChatOAuth();
+            String result;
+            if (authOnly) {
+                if (chatGptOAuth == null) return emptyKnowledgeDelta();
+                if (verifiedChatOwner != null)
+                    com.example.lms.llm.RequestedModelSelection.begin(null, verifiedChatOwner);
+                result = chatGptOAuth.chatText(
+                        com.example.lms.service.chat.ChatRunExecutionContext.chatOAuthRequestedRoute(),
+                        prompt, effectiveTimeout.toMillis(), "knowledge_curation");
+            } else {
+                var generated = gateway.generate(prompt, GeminiGateway.Purpose.CURATION)
+                        .timeout(effectiveTimeout).block();
+                result = generated == null ? null : generated.text();
+            }
+            if (result == null || result.isBlank()) {
                 return emptyKnowledgeDelta();
             }
-            return mapper.readValue(stripJsonFence(result.text()), KnowledgeDelta.class);
+            return mapper.readValue(stripJsonFence(result), KnowledgeDelta.class);
         } catch (Exception failure) {
             traceSuppressed("curation", failure);
             return emptyKnowledgeDelta();
+        } finally {
+            if (verifiedChatOwner != null) TraceStore.clear();
         }
     }
 

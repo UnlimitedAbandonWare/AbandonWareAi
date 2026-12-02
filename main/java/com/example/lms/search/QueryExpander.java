@@ -116,7 +116,8 @@ public class QueryExpander {
             if (StringUtils.hasText(kw)) out.add(original + " " + kw);
         });
 
-        List<String> result = out.stream().collect(Collectors.toList());
+        List<String> result = SmartQueryPlanner.preserveCriticalQueryTerms(original,
+                out.stream().collect(Collectors.toList()), Integer.MAX_VALUE);
         cache(cacheKey, result, System.currentTimeMillis());
         return result;
     }
@@ -184,7 +185,7 @@ public class QueryExpander {
     private static List<String> splitLines(String raw) {
         if (!StringUtils.hasText(raw)) return List.of();
         return Arrays.stream(raw.split("\\R+"))
-                .map(String::trim)
+                .map(line -> line.replaceFirst("^\\s*(?:[-*•·]|\\d+[.:)])\\s+", "").trim())
                 .filter(StringUtils::hasText)
                 .toList();
     }

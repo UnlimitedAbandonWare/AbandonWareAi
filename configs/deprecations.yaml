@@ -1,0 +1,51 @@
+# configs/deprecations.yaml - Provider model deprecation & retirement registry
+# Consumed by scripts/model_deprecation_check.py
+
+allowlist:
+  - "configs/deprecations.yaml"
+  - "main/resources/product-aliases-full.properties"
+  - "main/resources/product-aliases-substring.properties"
+  - "main/resources/openai-model-param-matrix.yaml"
+  - "main/resources/application.properties.example"
+  - "data/**"
+  - "docs/**"
+
+scanRoots:
+  - "main"
+  - "configs"
+
+deprecations:
+  - id: "gpt-3.5-turbo"
+    status: "shutdown"
+    replacement: "gpt-5.6-terra"
+    eol: "2026-10-23"
+  - id: "gpt-4"
+    status: "shutdown"
+    replacement: "gpt-5.6-sol"
+    eol: "2026-10-23"
+  - id: "o1-mini"
+    status: "shutdown"
+    replacement: "gpt-5.6-terra"
+    eol: "2026-10-23"
+  - id: "o1-preview"
+    status: "shutdown"
+    replacement: "gpt-5.6-sol"
+    eol: "2026-10-23"
+  - id: "gpt-4.1-nano"
+    status: "shutdown"
+    replacement: "gpt-5.6-luna"
+    eol: "2026-10-23"
+
+watch:
+  - id: "gemini-2.5-flash"
+    status: "deprecated"
+    replacement: "gemini-3.5-flash-lite"
+    eol: "2026-12-01"
+  - id: "gemini-2.5-pro"
+    status: "deprecated"
+    replacement: "gemini-3.8-flash"
+    eol: "2026-12-01"
+  - id: "gemini-3.1-flash-lite"
+    status: "deprecated"
+    replacement: "gemini-3.5-flash-lite"
+    eol: "2027-05-07"

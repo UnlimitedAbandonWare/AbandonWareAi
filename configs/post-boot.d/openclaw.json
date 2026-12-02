@@ -1,0 +1,137 @@
+{
+  "schema": "post-boot-startup-dropin/v1",
+  "version": "2026-11-27",
+  "services": [
+    {
+      "id": "openclaw-gateway",
+      "name": "OpenClaw Gateway",
+      "tier": "tier3_on_demand",
+      "phase": "services",
+      "order": 310,
+      "enabled": true,
+      "startPolicy": "on-demand",
+      "description": "Single windowless Task Scheduler-owned OpenClaw Gateway on 18789/18791. Health evidence uses TCP ownership plus a bounded WebSocket Upgrade handshake; a plain idle HTTP GET is never a health probe.",
+      "dependsOn": [],
+      "ports": [
+        {
+          "port": 18789,
+          "protocol": "tcp",
+          "required": true,
+          "role": "gateway-primary"
+        },
+        {
+          "port": 18791,
+          "protocol": "tcp",
+          "required": true,
+          "role": "gateway-secondary"
+        }
+      ],
+      "retry": {
+        "maxAttempts": 2,
+        "initialDelaySeconds": 10,
+        "maxDelaySeconds": 60,
+        "backoffMultiplier": 2,
+        "jitter": false
+      },
+      "conditions": {
+        "requiresNetwork": true,
+        "requiresAuth": true,
+        "windowless": true
+      },
+      "command": [
+        "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "C:/Users/nninn/.openclaw/Start-OpenClawGatewayHidden.ps1"
+      ],
+      "workingDirectory": "C:/Users/nninn/.openclaw",
+      "launcher": {
+        "kind": "powershell-hidden",
+        "script": "C:/Users/nninn/.openclaw/Start-OpenClawGatewayHidden.ps1",
+        "executable": "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+        "arguments": [
+          "-NoProfile",
+          "-NonInteractive",
+          "-WindowStyle",
+          "Hidden",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-File",
+          "C:/Users/nninn/.openclaw/Start-OpenClawGatewayHidden.ps1"
+        ],
+        "workingDirectory": "C:/Users/nninn/.openclaw",
+        "windowStyle": "hidden",
+        "neverReadScriptContents": true,
+        "dryRunSupported": true
+      },
+      "target": {
+        "executable": "node.exe",
+        "commandLineMustInclude": [
+          "openclaw",
+          "gateway"
+        ],
+        "expectedListenerOwner": "same-verified-pid-for-18789-and-18791"
+      },
+      "singleInstance": {
+        "strategy": "one-scheduled-task-ignorenew-plus-verified-port-owner-reuse",
+        "reuseLiveMatchingPid": true,
+        "neverKillOrModifyExistingProcess": true,
+        "commandLineMustInclude": [
+          "openclaw",
+          "gateway"
+        ]
+      },
+      "probe": {
+        "script": "scripts/post_boot_openclaw_probe.py",
+        "tcpConnect": true,
+        "webSocketHandshake": true,
+        "plainIdleHttpGet": false,
+        "timeoutSeconds": 1.5,
+        "authHttpStatusesNoRetry": [
+          401,
+          403,
+          429
+        ],
+        "pidIdentityRequired": true,
+        "commandLineOwnershipRequired": true
+      },
+      "scheduledTask": {
+        "name": "OpenClaw Gateway",
+        "singleInstance": "IgnoreNew",
+        "multipleInstances": "IgnoreNew",
+        "hidden": true,
+        "windowless": true,
+        "trigger": "logon",
+        "action": {
+          "execute": "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+          "arguments": "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"C:\\Users\\nninn\\.openclaw\\Start-OpenClawGatewayHidden.ps1\"",
+          "workingDirectory": "C:/Users/nninn/.openclaw"
+        }
+      },
+      "replaces": [
+        {
+          "type": "startupShortcut",
+          "name": "OpenClaw Gateway.lnk",
+          "legacyWindowStyle": 1,
+          "action": "quarantine-after-cutover",
+          "reason": "duplicate Startup shortcut for on-demand hidden OpenClaw launch"
+        }
+      ],
+      "safetyInvariants": [
+        "never kill, stop, or rewrite a pre-existing OpenClaw gateway process",
+        "reuse a listener owner only when PID, startTime, node.exe executable, and openclaw gateway command-line evidence align",
+        "hold instead of launching when 18789 or 18791 is owned by a foreign or ambiguous process",
+        "perform at most one bounded WebSocket Upgrade handshake per port and never retry HTTP 401, 403, or 429",
+        "do not use a plain idle HTTP GET as an OpenClaw health probe",
+        "do not use cmd.exe, a batch-file hop, or a visible console window",
+        "do not read the contents of Start-OpenClawGatewayHidden.ps1 or any credential file; path and action metadata are sufficient",
+        "OpenClaw Gateway.lnk is a duplicate Startup shortcut after cutover and must not coexist with the canonical scheduled task"
+      ]
+    }
+  ]
+}

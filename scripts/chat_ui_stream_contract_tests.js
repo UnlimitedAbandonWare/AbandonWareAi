@@ -2,6 +2,17 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
+// Public failure-copy contracts. Compare the message body separately from
+// appended recovery actions; real DOM textContent includes both.
+const EXPECTED_STREAM_FAILURE = '응답이 완료되지 않았습니다. 수신한 내용과 질문은 유지됩니다. 대화 기록에서 완료 여부를 확인해 주세요.';
+const EXPECTED_SERVICE_FAILURE = '서버가 일시적으로 응답할 수 없습니다. 질문은 입력창에 유지됩니다.';
+const EXPECTED_BACKEND_FAILURE = '모델 서비스에 연결할 수 없거나 실행이 실패했습니다. 서비스 상태를 확인해 주세요. 질문은 보관됩니다.';
+const EXPECTED_NETWORK_FAILURE = '연결이 끊겼습니다. 수신한 답변은 유지됩니다. 연결 상태를 확인해 주세요.';
+const EXPECTED_TIMEOUT_FAILURE = '응답 대기 시간이 초과되었습니다. 질문과 수신한 내용은 유지됩니다.';
+const EXPECTED_ACCESS_FAILURE = '접근 권한을 확인해 주세요. 모델을 변경해도 해결되지 않는 요청입니다.';
+const EXPECTED_SESSION_FAILURE = '이 대화에 접근할 수 없습니다. 내 대화를 선택하거나 새 대화를 시작해 주세요.';
+const EXPECTED_LOGIN_FAILURE = '로그인이 필요합니다. 작성한 질문은 보관됩니다.';
+
 function assert(condition, message) {
   if (!condition) {
     throw new Error(message);
@@ -36,21 +47,37 @@ let focusedElement = null;
 function fakeElement(id) {
   const listeners = {};
   const attributes = {};
+  let ownText = '';
   return {
     id,
     dataset: {},
-    textContent: '',
+    __textContentAggregates: true,
+    get childNodes() {
+      return ownText ? [{ nodeType: 3, nodeValue: ownText }, ...this.children] : this.children;
+    },
+    get textContent() {
+      return ownText + this.children.map((child) => String(child?.textContent ?? '')).join('');
+    },
+    set textContent(value) {
+      ownText = String(value ?? '');
+      for (const child of this.children || []) child.parentElement = null;
+      this.children = [];
+    },
     title: '',
     value: '',
     checked: false,
     disabled: false,
-    style: {},
+    style: { setProperty(name, value) { this[name] = String(value); } },
     children: [],
     parentElement: null,
     appendChild(child) {
       child.parentElement = this;
       this.children.push(child);
       return child;
+    },
+    prepend(...children) {
+      children.forEach((child) => { child.parentElement = this; });
+      this.children.unshift(...children);
     },
     append(...children) {
       children.forEach((child) => this.appendChild(child));
@@ -61,7 +88,7 @@ function fakeElement(id) {
       });
       this.children = [];
       children.forEach((child) => this.appendChild(child));
-      this.textContent = children.map((child) => child.textContent || '').join('');
+      ownText = '';
     },
     addEventListener(type, handler) {
       listeners[type] = handler;
@@ -90,6 +117,19 @@ function fakeElement(id) {
       const result = listeners.click && listeners.click(event);
       this.lastClickDefaultPrevented = event.defaultPrevented;
       return result;
+    },
+    get isConnected() {
+      for (let node = this; node; node = node.parentElement) {
+        if (node.id === 'chatWindow' || node.id === 'document-body') return true;
+      }
+      return false;
+    },
+    after(node) {
+      if (!this.parentElement?.children) return;
+      const index = this.parentElement.children.indexOf(this);
+      if (index < 0) return;
+      node.parentElement = this.parentElement;
+      this.parentElement.children.splice(index + 1, 0, node);
     },
     before(node) {
       this.previousSibling = node || null;
@@ -130,6 +170,7 @@ function fakeElement(id) {
 }
 
 function nodeText(node) {
+  if (node?.__textContentAggregates) return String(node.textContent || '');
   if (!node) return '';
   const own = node.textContent || '';
   const childText = Array.isArray(node.children) ? node.children.map(nodeText).join('') : '';
@@ -413,7 +454,6 @@ const intervalCallbacks = new Map();
 const sessionStorageBacking = new Map();
 const sessionModeList = fakeElement('sessionModeList');
 const quickPromptButton = fakeElement('quickPromptButton');
-quickPromptButton.dataset.searchMode = 'OFF';
 quickPromptButton.dataset.useRag = 'false';
 quickPromptButton.dataset.q = '운영 안정성 관점에서 Provider Guard, Trace, Fail-soft 구조를 정리해줘';
 const pipelineStatusLink = fakeElement('pipelineStatusLink');
@@ -441,7 +481,9 @@ for (const id of [
   'sendBtn',
   'stopBtn',
   'modelSelect',
-  'searchModeSelect',
+  'modelSelectionMode',
+  'executionModeSelect',
+  'chatAccessNotice',
   'useRagToggle',
   'chatWindow',
   'coreStatusRail',
@@ -470,18 +512,23 @@ const statusPills = {
   quality: statusPill('Quality', elements.get('qualityStatus')),
   health: statusPill('Health', elements.get('healthStatus'))
 };
+elements.get('modelSelect').options = ['local', 'qwen3:30b', 'qwen3:8b', 'gemma3:4b', 'gemma4:26b', 'chatgpt-oauth:gpt-6.2-sol']
+  .map(value => ({ value, defaultSelected: value === 'local' }));
 elements.get('modelSelect').value = 'local';
-elements.get('searchModeSelect').options = [
+elements.get('modelSelectionMode').options = ['strict', 'preferred', 'auto']
+  .map(value => ({ value, defaultSelected: value === 'strict' }));
+elements.get('modelSelectionMode').value = 'strict';
+elements.get('executionModeSelect').options = [
   { value: 'AUTO', defaultSelected: true },
-  { value: 'OFF', defaultSelected: false },
-  { value: 'FORCE_LIGHT', defaultSelected: false },
-  { value: 'FORCE_DEEP', defaultSelected: false }
+  { value: 'STRIKE', defaultSelected: false },
+  { value: 'SELF_ASK', defaultSelected: false }
 ];
-elements.get('searchModeSelect').value = 'AUTO';
+elements.get('executionModeSelect').value = 'AUTO';
 elements.get('useRagToggle').checked = false;
 elements.get('useRagToggle').defaultChecked = false;
 const currentModelBadge = fakeElement('currentModelBadge');
 const fakeDocumentBody = fakeElement('document-body');
+const traceFixtureToggle = fakeElement('trace-fixture-toggle');
 const fakeDocumentElement = fakeElement('document-element');
 focusedElement = fakeDocumentBody;
 
@@ -529,6 +576,10 @@ const context = {
     return { type: name, name, detail: init && init.detail };
   },
   document: {
+    addEventListener(type, handler) {
+      this.listeners = this.listeners || {};
+      this.listeners[type] = handler;
+    },
     get activeElement() {
       return focusedElement;
     },
@@ -538,9 +589,14 @@ const context = {
       const registered = elements.get(id);
       if (registered) return registered;
       const dynamicMatch = findNodesById(elements.get('chatWindow'), id)[0];
-      return dynamicMatch || fakeElement(id);
+      return dynamicMatch || null;
     },
     querySelector(selector) {
+      if (selector === 'meta[name="chat-request-budget-ms"]' && context.__requestBudgetMs) {
+        return { getAttribute: () => String(context.__requestBudgetMs) };
+      }
+      if (selector === '[data-admin-diagnostics]') return fakeDocumentBody;
+      if (selector === '[data-chat-trace-toggle]') return traceFixtureToggle;
       if (selector === 'meta[name="_csrf"]') {
         return { content: 'csrf-token-123' };
       }
@@ -592,7 +648,8 @@ const context = {
       return fakeElement(tag);
     },
     createTextNode(text) {
-      return { nodeType: 3, textContent: String(text ?? '') };
+      const value = String(text ?? '');
+      return { nodeType: 3, nodeValue: value, textContent: value };
     },
     dispatchEvent(event) {
       dispatchedEvents.push(event);
@@ -673,6 +730,11 @@ context.window.fetch = async (url, options = {}) => {
     cache: options.cache
   });
   if (String(url).includes('/api/chat/stream')) {
+    if (options.method === 'POST') {
+      const payload = JSON.parse(options.body);
+      assert(!Object.hasOwn(payload, 'searchMode') && !Object.hasOwn(payload, 'useWebSearch'),
+        'stream submissions must leave retired web-search controls out of the payload');
+    }
     if (context.__w2Scenario) {
       const scenario = context.__w2Scenario;
       const attachRequest = String(url).includes('?attach=true');
@@ -875,6 +937,26 @@ context.window.fetch = async (url, options = {}) => {
             };
           }
         }
+      };
+    }
+    if (context.__streamMode === 'deferred-terminal') {
+      let delivered = false;
+      return { ok: true, status: 200, headers: { get: () => 'text/event-stream' }, body: {
+        getReader: () => ({ read: () => delivered ? Promise.resolve({ done: true }) : new Promise(resolve => {
+          context.__releaseOldTerminal = () => { delivered = true; resolve({ done: false,
+            value: new TextEncoder().encode(`event: ${context.__oldTerminalType}\ndata: ${JSON.stringify({
+              type: context.__oldTerminalType, sessionId: 734, data: 'old terminal'
+            })}\n\n`) }); };
+        }) })
+      } };
+    }
+    if (context.__streamMode === 'keepalive-before-token') {
+      return {
+        ok: true, status: 200, headers: { get: () => 'text/event-stream' },
+        body: { getReader: () => ({ read: () => new Promise(resolve => {
+          context.__releaseKeepalive = () => resolve({ done: false,
+            value: new TextEncoder().encode(': keepalive\n\n') });
+        }) }) }
       };
     }
     if (context.__streamMode === 'deferred-session-token') {
@@ -1110,7 +1192,7 @@ context.window.fetch = async (url, options = {}) => {
                 if (readCount === 1) {
                   return {
                     done: false,
-                    value: new TextEncoder().encode('event: final\ndata: {"type":"final","answerMode":"header_final","evidence":[]}\n\n')
+                    value: new TextEncoder().encode('event: final\ndata: {"type":"final","data":"header-only session answer","answerMode":"header_final","evidence":[]}\n\n')
                   };
                 }
                 return { done: true };
@@ -1224,7 +1306,8 @@ context.window.fetch = async (url, options = {}) => {
                     done: false,
                     value: new TextEncoder().encode(
                       'event: message\n' +
-                      'data: {"type":"message","data":"message fallback chunk"}\n\n'
+                      'data: {"type":"message","data":"message fallback chunk"}\n\n' +
+                      'event: final\ndata: {"type":"final","data":"message fallback chunk","answerMode":"streamed","evidence":[]}\n\n'
                     )
                   };
                 }
@@ -1335,6 +1418,15 @@ context.window.fetch = async (url, options = {}) => {
     }
     return makeResponse();
   }
+  if (String(url) === '/api/chat/sessions') {
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => [],
+      text: async () => '[]'
+    };
+  }
   const w3DetailMatch = String(url).match(/^\/api\/chat\/sessions\/(\d+)$/);
   if (w3DetailMatch && context.__w3DetailScenario) {
     const scenario = context.__w3DetailScenario;
@@ -1374,7 +1466,7 @@ context.window.fetch = async (url, options = {}) => {
         { id: 2, role: 'assistant', content: 'Response stopped' }
       ],
       modelUsed: 'gemma3:4b',
-      settings: { model: 'gemma3:4b', searchMode: 'OFF', useRag: false }
+      settings: { model: 'gemma3:4b', executionMode: 'STRIKE', useRag: false }
     };
     const response = {
       ok: true,
@@ -1442,6 +1534,8 @@ vm.createContext(context);
 
 const script = fs.readFileSync(path.join(__dirname, '..', 'main', 'resources', 'static', 'js', 'chat.js'), 'utf8');
 const imageJobUiSource = fs.readFileSync(path.join(__dirname, '..', 'main', 'resources', 'static', 'js', 'image-jobs-ui.js'), 'utf8');
+vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'main', 'resources', 'static', 'js', 'chat-trace-ui.js'), 'utf8'), context, { filename: 'chat-trace-ui.js' });
+vm.runInContext(script, context, { filename: 'chat.js' });
 const stylesheet = fs.readFileSync(path.join(__dirname, '..', 'main', 'resources', 'static', 'css', 'chat-style.css'), 'utf8');
 const template = fs.readFileSync(path.join(__dirname, '..', 'main', 'resources', 'templates', 'chat-ui.html'), 'utf8');
 const heartbeatProbe = fs.readFileSync(path.join(__dirname, '..', 'main', 'java', 'com', 'example', 'lms', 'web', 'ChatUiCoreHeartbeatProbe.java'), 'utf8');
@@ -1488,20 +1582,22 @@ const compactDiagnosticsSummaryRule = compactDecisionStylesStart >= 0
   ? cssRuleAfter(stylesheet, compactDecisionStylesStart, '#diagnosticsSummary {')
   : '';
 const chatRegionIndex = template.indexOf('<section class="chat-area-wrapper"');
-const projectIntroIndex = template.indexOf('<aside class="project-intro"');
+const historyRegionIndex = template.indexOf('<dialog id="historyPanel"');
 assert(
-  chatRegionIndex >= 0 && projectIntroIndex > chatRegionIndex,
-  `conversation must lead DOM and visual order: chat=${chatRegionIndex} intro=${projectIntroIndex}`
+  historyRegionIndex >= 0 && chatRegionIndex > historyRegionIndex &&
+    /<button id="historyTrigger"[^>]*aria-haspopup="dialog"[^>]*aria-controls="historyPanel"/.test(template) &&
+    /<dialog id="historyPanel"[^>]*aria-labelledby="chatHistoryTitle"/.test(template),
+  `accessible history dialog must precede the chat workspace: history=${historyRegionIndex} chat=${chatRegionIndex}`
 );
 assert(
-  template.includes('<details class="admin-tools"') &&
-    template.includes('<summary>Admin tools</summary>') &&
-    template.includes('<details class="response-settings"') &&
+  /<details class="admin-tools workspace-menu"/.test(template) &&
+    /<summary[^>]+aria-label="더보기"/.test(template) &&
+    /<section class="model-strategy"[^>]+data-testid="chat-response-settings"/.test(template) &&
     template.includes('id="responseSettingsSummary"') &&
     template.includes('<details class="diagnostics-disclosure"') &&
     template.includes('id="diagnosticsSummary"') &&
     template.includes('id="chatEmptyState"'),
-  'chat console must use named native disclosures and a chat-local empty state'
+  'chat console must provide a named menu, response controls, Diagnostics and a local empty state'
 );
 assert(
   /<summary id="diagnosticsSummaryControl" aria-label="Diagnostics: Checking signals"><span>Diagnostics<\/span><span id="diagnosticsSummary"/.test(template),
@@ -1535,7 +1631,8 @@ assert(
   !/id="decisionRibbon"[^>]*(role="status"|aria-live=)/.test(template),
   'Decision ribbon must not duplicate the authoritative Health live region'
 );
-for (const id of ['modelSelect', 'searchModeSelect', 'useRagToggle', 'newChatBtn', 'chatWindow', 'messageInput', 'sendBtn', 'stopBtn']) {
+assert(!/\bid=["']searchModeSelect["']/.test(template), 'retired searchModeSelect must stay absent from chat-ui.html');
+for (const id of ['modelSelect', 'modelSelectionMode', 'executionModeSelect', 'useRagToggle', 'newChatBtn', 'chatWindow', 'messageInput', 'sendBtn', 'stopBtn']) {
   const count = (template.match(new RegExp(`id="${id}"`, 'g')) || []).length;
   assert(count === 1, `chat control id must remain unique: ${id} count=${count}`);
 }
@@ -1638,246 +1735,44 @@ assert(
     narrowDetailRule.includes('white-space: normal;'),
   'Short mobile heartbeat should keep external evidence readable in a bounded scroll area without pushing the composer below the viewport'
 );
+const workspaceStylesStart = stylesheet.lastIndexOf('/* Conversation workspace:');
+const viewportOwnerRule = cssRuleAfter(stylesheet, workspaceStylesStart, 'body.chat-app {');
+const transcriptViewportRule = cssRuleAfter(stylesheet, workspaceStylesStart, '.chat-app .chat-transcript-region {');
+const transcriptScrollRule = cssRuleAfter(stylesheet, workspaceStylesStart, '.chat-app #chatWindow {');
+const composerDockRule = cssRuleAfter(stylesheet, workspaceStylesStart, '.chat-app .composer-dock {');
 assert(
-  stylesheet.includes('chat-composer-viewport-lock') &&
-    /\.chat-area-wrapper\s*{[\s\S]*height:\s*calc\(100vh\s*-\s*var\(--top-bar-min-height\)\s*-\s*20px\)/m.test(stylesheet) &&
-    /\.chat-area-wrapper\s*{[\s\S]*overflow:\s*hidden/m.test(stylesheet) &&
-    stylesheet.includes('.chat-area-wrapper:has(> .response-settings[open])') &&
-    stylesheet.includes('.chat-area-wrapper:has(> .diagnostics-disclosure[open])') &&
-    finalMobileStatusRule.includes('display: grid;') &&
-    finalMobileStatusRule.includes('grid-template-columns: repeat(3, minmax(0, 1fr));') &&
-    finalMobileStatusRule.includes('overflow-x: visible;') &&
-    finalMobileStatusRule.includes('overflow-y: visible;') &&
-    finalMobileHealthRule.includes('grid-column: 1 / -1;') &&
-    /\.composer\s*{[\s\S]*flex:\s*0\s+0\s+auto/m.test(stylesheet) &&
-    /\.composer\s*{[\s\S]*position:\s*static;[\s\S]*bottom:\s*auto;/m.test(stylesheet),
-  'Chat area should own viewport height while the transcript scrolls and the mobile status grid keeps the composer reachable without a nested horizontal scroller'
-);
-assert(
+  workspaceStylesStart >= 0 && viewportOwnerRule.includes('height: 100dvh;') &&
+    viewportOwnerRule.includes('overflow: hidden;') &&
+    transcriptViewportRule.includes('flex: 1 1 0;') && transcriptViewportRule.includes('min-height: 0;') &&
+    transcriptScrollRule.includes('overflow-y: auto;') && transcriptScrollRule.includes('min-width: 0;') &&
+    composerDockRule.includes('flex: 0 0 auto;') &&
+    /class="composer-dock"[\s\S]*class="composer"/.test(template),
+  'one viewport owner must bound the scrolling transcript while the composer dock remains reachable'
+);assert(
   stylesheet.includes('chat-supporting-proof-scroll-lock') &&
     /\.debug-proof-strip\s*{[\s\S]*max-height:\s*58px;[\s\S]*overflow-y:\s*auto/m.test(stylesheet) &&
     /\.debug-flow-rail\s*{[\s\S]*max-height:\s*58px;[\s\S]*overflow-y:\s*auto/m.test(stylesheet) &&
     /\.diagnostics-stack\s*>\s*\.brain-state-panel--compact\s*{[\s\S]*max-height:\s*76px/m.test(stylesheet),
   'Desktop supporting proof rails should scroll internally so optional evidence cannot push the composer below the viewport'
 );
+const currentWorkspaceStart = stylesheet.lastIndexOf('.chat-app .chat-layout {');
+const currentWorkspaceRule = cssRuleAfter(stylesheet, currentWorkspaceStart, '.chat-app .chat-layout {');
+const currentChatRule = cssRuleAfter(stylesheet, currentWorkspaceStart, '.chat-app .chat-area-wrapper {');
 assert(
-  stylesheet.includes('conversation-first-grid') &&
-    /\.chat-layout\s*{[\s\S]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+minmax\(240px,\s*320px\)/m.test(stylesheet) &&
-    /\.chat-area-wrapper\s*{[\s\S]*grid-column:\s*1;/m.test(stylesheet) &&
-    /\.project-intro\s*{[\s\S]*grid-column:\s*2;/m.test(stylesheet),
-  'desktop layout must lead with a wide chat workspace and trail with context'
+  currentWorkspaceStart >= 0 &&
+    /grid-template-columns:\s*252px\s+minmax\(0,\s*1fr\)/.test(currentWorkspaceRule) &&
+    currentChatRule.includes('grid-column: 2;') && currentChatRule.includes('grid-row: 1;'),
+  'desktop sidebar and chat must follow the current DOM and final workspace grid rules'
 );
+const currentMobileWorkspace = stylesheet.slice(stylesheet.lastIndexOf('@media (max-width: 760px)'));
 assert(
-  stylesheet.includes('conversation-first-mobile') &&
-    /@media \(max-width:\s*760px\)[\s\S]*\.chat-area-wrapper\s*{[\s\S]*grid-row:\s*1;/m.test(stylesheet) &&
-    /@media \(max-width:\s*760px\)[\s\S]*\.project-intro\s*{[\s\S]*grid-row:\s*2;/m.test(stylesheet) &&
-    cssRuleAfter(stylesheet, stylesheet.indexOf('/* conversation-first-mobile */'), '.orch-signal-badges')
-      .includes('grid-column: 1 / -1') &&
-    !/@media \(max-width:\s*760px\)[\s\S]*\.chat-area-wrapper\s*{[\s\S]*order:\s*1;/m.test(stylesheet),
-  'mobile layout must use matching DOM/grid order without creating implicit header columns'
+  /grid-template-columns:\s*minmax\(0,\s*1fr\)/.test(currentMobileWorkspace) &&
+    /grid-template-rows:\s*auto\s+minmax\(0,\s*1fr\)/.test(currentMobileWorkspace) &&
+    cssRuleAfter(currentMobileWorkspace, 0, '.chat-app .chat-area-wrapper {').includes('grid-row: 2;') &&
+    cssRuleAfter(currentMobileWorkspace, 0, '.chat-app .conversation-sidebar {').includes('grid-row: 1;') &&
+    cssRuleAfter(currentMobileWorkspace, 0, '.chat-app .conversation-sidebar[open] {').includes('max-height: min(25dvh, 220px);'),
+  'mobile history must stay bounded above a reachable chat workspace in the same DOM order'
 );
-assert(
-  /<header class="conversation-header">\s*<div class="conversation-copy">[\s\S]*?<\/div>\s*<div class="orch-signal-badges"/m.test(template) &&
-    /\.conversation-copy\s*\{[\s\S]*grid-column:\s*1;[\s\S]*\}/m.test(stylesheet) &&
-    /\.orch-signal-badges\s*\{[\s\S]*grid-column:\s*2;/m.test(stylesheet),
-  'conversation header copy and status badges must occupy two explicit grid cells'
-);
-assert(
-  /<div class="chat-transcript-region">\s*<div id="chatEmptyState"[\s\S]*?<div id="chatWindow" role="log"/m.test(template) &&
-    /\.chat-transcript-region\s*\{[\s\S]*display:\s*grid;[\s\S]*overflow:\s*hidden;[\s\S]*\}/m.test(stylesheet) &&
-    conversationTranscriptRule.includes('min-height: 0') &&
-    /\.chat-transcript-region\s*>\s*\.chat-empty-state,\s*\.chat-transcript-region\s*>\s*#chatWindow\s*\{[\s\S]*grid-area:\s*1\s*\/\s*1;[\s\S]*\}/m.test(stylesheet),
-  'empty prompt starters and the chat log must share one bounded transcript region'
-);
-assert(
-  conversationStatusRule.includes('display: flex') &&
-    conversationStatusRule.includes('flex-wrap: wrap') &&
-    conversationStatusRule.includes('overflow-x: visible') &&
-    conversationStatusRule.includes('overflow-y: visible') &&
-    finalMobileStatusRule.includes('display: grid;') &&
-    finalMobileStatusRule.includes('grid-template-columns: repeat(3, minmax(0, 1fr));') &&
-    finalMobileStatusRule.includes('overflow-x: visible;') &&
-    finalMobileStatusRule.includes('overflow-y: visible;') &&
-    finalMobileHealthRule.includes('grid-column: 1 / -1;'),
-  'conversation status evidence may wrap on desktop and must use a bounded three-column mobile grid without a nested scroller'
-);
-assert(
-  /button,\s*\.admin-tools\s*>\s*summary,\s*\.response-settings\s*>\s*summary,\s*\.diagnostics-disclosure\s*>\s*summary\s*{[\s\S]*min-height:\s*44px/m.test(stylesheet),
-  'interactive controls and disclosures must expose 44px targets'
-);
-assert(
-  /@media \(max-width:\s*760px\)[\s\S]*\.composer textarea\s*{[\s\S]*height:\s*44px;[\s\S]*min-height:\s*44px;/m.test(stylesheet),
-  'mobile composer input must preserve a 44px touch target'
-);
-assert(
-  /@media \(max-width:\s*760px\) and \(max-height:\s*760px\)[\s\S]*\.composer textarea\s*\{[\s\S]*height:\s*44px;[\s\S]*min-height:\s*44px;/m.test(stylesheet) &&
-    /@media \(max-width:\s*760px\) and \(max-height:\s*760px\)[\s\S]*button\s*\{[\s\S]*min-height:\s*44px;/m.test(stylesheet),
-  'short mobile composer controls must preserve 44px touch targets'
-);
-assert(
-  stylesheet.includes('.chat-area-wrapper:has(#chatWindow .message) .chat-empty-state') &&
-    stylesheet.includes('.diagnostics-stack') &&
-    stylesheet.includes('max-height: min(40vh, 360px)') &&
-    stylesheet.includes('@media (prefers-reduced-motion: reduce)'),
-  'empty state, bounded diagnostics, and reduced motion must be explicit'
-);
-assert(
-  decisionFirstStylesStart >= 0 && evidenceQualityRule.includes('overflow-wrap: anywhere'),
-  'Evidence badge styling must live in the final decision-first layer'
-);
-assert(
-  decisionRibbonRule.includes('flex: 1 1 100%'),
-  'Decision ribbon styling must refine the final status rail'
-);
-assert(
-  stylesheet.includes('.decision-ribbon [data-state="not-observed"]'),
-  'Decision ribbon must visibly distinguish not-observed'
-);
-assert(
-  stylesheet.includes('@media (prefers-reduced-motion: reduce)'),
-  'Decision-first UI must preserve reduced-motion handling'
-);
-assert(
-  conversationHealthRule.includes('flex-basis: 240px;') &&
-    finalMobileHealthRule.includes('grid-column: 1 / -1;'),
-  'Final base and mobile Health layout must use the semantic data-health-pill hook'
-);
-assert(
-  compactDecisionStylesStart > finalNarrowMobileStart &&
-    compactDecisionStylesStart < finalShortMobileStart &&
-    compactDecisionHeaderRule.includes('padding: 10px;') &&
-    compactDecisionTitleRule.includes('font-size: 20px;') &&
-    compactDecisionTitleRule.includes('line-height: 1.15;') &&
-    compactDecisionActionRule.includes('min-width: 72px;') &&
-    compactDecisionBadgeRule.includes('font-size: 10px;') &&
-    compactDecisionBadgeRule.includes('line-height: 1.1;') &&
-    compactDecisionStageRule.includes('grid-template-columns: repeat(3, minmax(0, 1fr));') &&
-    compactDiagnosticsSummaryRule.includes('min-width: 0;') &&
-    compactDiagnosticsSummaryRule.includes('font-size: 12px;') &&
-    compactDiagnosticsSummaryRule.includes('line-height: 1.2;') &&
-    finalShortMobileDecisionRule.includes('grid-template-columns: repeat(3, minmax(0, 1fr));'),
-  'Compact phones must preserve a contained composer through explicit header, Decision density, and bounded Diagnostics summary copy'
-);
-assert(
-  /\.admin-tools:not\(\[open\]\)\s*>\s*:not\(summary\),\s*\.response-settings:not\(\[open\]\)\s*>\s*:not\(summary\),\s*\.diagnostics-disclosure:not\(\[open\]\)\s*>\s*:not\(summary\)\s*{[\s\S]*display:\s*none/m.test(stylesheet),
-  'closed native disclosures must explicitly hide direct content despite author display rules'
-);
-assert(
-  /\.admin-tools-menu\s+a,\s*\.sign-in-link\s*{[\s\S]*min-height:\s*44px/m.test(stylesheet),
-  'top-level sign-in links must share the 44px admin menu target'
-);
-assert(
-  conversationStylesStart >= 0 &&
-    unqualifiedConversationTranscriptRule > conversationStylesStart &&
-    finalShortMobileStart > unqualifiedConversationTranscriptRule &&
-    finalShortMobileTranscriptRule.includes('flex: 1 1 140px;') &&
-    finalShortMobileTranscriptRule.includes('min-height: 0;') &&
-    finalShortMobileWindowRule.includes('padding: 10px;'),
-  'the final short-height mobile transcript override must remain shrinkable after the unqualified conversation rule'
-);
-assert(
-  stylesheet.includes('chat-mobile-short-transcript-priority') &&
-    /@media \(max-width:\s*760px\) and \(max-height:\s*760px\)[\s\S]*\.chat-transcript-region\s*{[\s\S]*flex:\s*1\s+1\s+140px;[\s\S]*min-height:\s*0/m.test(stylesheet) &&
-    finalMobileStatusRule.includes('display: grid;') &&
-    finalMobileStatusRule.includes('grid-template-columns: repeat(3, minmax(0, 1fr));') &&
-    finalMobileStatusRule.includes('overflow-x: visible;') &&
-    finalMobileStatusRule.includes('overflow-y: visible;') &&
-    finalMobileHealthRule.includes('grid-column: 1 / -1;') &&
-    /@media \(max-width:\s*760px\) and \(max-height:\s*760px\)[\s\S]*\.conversation-copy\s*>\s*p:not\(\.eyebrow\)\s*{[\s\S]*display:\s*none;/m.test(stylesheet) &&
-    /@media \(max-width:\s*760px\) and \(max-height:\s*760px\)[\s\S]*\.quick-prompts\s*{[\s\S]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/m.test(stylesheet) &&
-    stylesheet.includes('chat-status-cards-remain-readable-on-short-phones') &&
-    compactHealthRule.includes('overflow-wrap: anywhere;') &&
-    compactHealthRule.includes('white-space: normal;') &&
-    !compactHealthRule.includes('white-space: nowrap;') &&
-    !compactHealthRule.includes('overflow-wrap: normal;') &&
-    compactHeartbeatRule.includes('max-height: 44px;') &&
-    compactHeartbeatRule.includes('overflow-y: auto;') &&
-    /@media \(max-width:\s*760px\) and \(max-height:\s*760px\)[\s\S]*\.debug-heartbeat-card\[data-debug-heartbeat-field="harmony"\][\s\S]*\.debug-heartbeat-card\[data-debug-heartbeat-field="traceMemory"\][\s\S]*display:\s*none/m.test(stylesheet),
-  'Short mobile chat layout should reserve transcript height while keeping visible status evidence readable'
-);
-const compactHeightRule = stylesheet.slice(stylesheet.indexOf('@media (max-height: 760px)'), stylesheet.indexOf('@media (max-width: 760px) and (max-height: 760px)'));
-assert(
-  !/\.debug-heartbeat-card:nth-of-type/.test(compactHeightRule) &&
-    /\.debug-heartbeat-card\s*{[\s\S]*display:\s*none/m.test(compactHeightRule) &&
-    /\.debug-heartbeat-card\[data-debug-heartbeat-field="supabase"\][\s\S]*\.debug-heartbeat-card\[data-debug-heartbeat-field="browser"\][\s\S]*\.debug-heartbeat-card\[data-debug-heartbeat-field="computer"\][\s\S]*display:\s*grid/m.test(compactHeightRule),
-  'Short-height heartbeat should use explicit external evidence selectors, not nth-of-type order, so Supabase/Browser/Computer remain visible'
-);
-assert(
-  stylesheet.includes('chat-short-desktop-transcript-priority') &&
-    /@media \(max-height:\s*760px\)[\s\S]*\.debug-heartbeat-summary\s*{[\s\S]*grid-column:\s*auto/m.test(stylesheet) &&
-    /@media \(max-height:\s*760px\)[\s\S]*\.debug-heartbeat-card--wide\s*{[\s\S]*grid-column:\s*auto/m.test(stylesheet) &&
-    /@media \(max-height:\s*760px\)[\s\S]*\.debug-heartbeat-bar\s*{[\s\S]*grid-template-columns:\s*repeat\(6,\s*minmax\(0,\s*1fr\)\)/m.test(stylesheet) &&
-    /@media \(max-height:\s*760px\)[\s\S]*#chatWindow\s*{[\s\S]*flex:\s*1\s+1\s+180px;[\s\S]*min-height:\s*clamp\(150px,\s*24vh,\s*220px\)/m.test(stylesheet),
-  'Short-height desktop chat layout should compact debug heartbeat to preserve a usable transcript pane'
-);
-assert(
-  /\.message\.assistant\[data-state="pending"\][\s\S]*?border-left:\s*3px\s+solid\s+#5f7f95/i.test(stylesheet) &&
-    /\.message\.assistant\[data-state="pending"\][\s\S]*?font-style:\s*italic/i.test(stylesheet) &&
-    /\.message\.assistant\[data-state="ready"\][\s\S]*?border-left:\s*0/i.test(stylesheet),
-  'Assistant message visual states should distinguish pending response bubbles and reset ready bubbles'
-);
-assert(
-  /\.message\.assistant\[data-state="pending"\]::before[\s\S]*?content:\s*"Assistant is preparing"/i.test(stylesheet) &&
-    /\.message\.assistant\[data-state="pending"\]::before[\s\S]*?display:\s*inline-block/i.test(stylesheet),
-  'Pending assistant bubbles should show a short visible placeholder without mutating answer text'
-);
-{
-  const imageContext = {
-    document: {
-      createElement: imageDomElement,
-      createTextNode(text) {
-        return { nodeType: 3, textContent: String(text ?? ''), children: [] };
-      }
-    }
-  };
-  vm.createContext(imageContext);
-  vm.runInContext(
-    imageJobUiSource
-      .replace(/export async function (\w+)/g, 'globalThis.$1 = async function $1')
-      .replace(/export function (\w+)/g, 'globalThis.$1 = function $1'),
-    imageContext,
-    { filename: 'image-jobs-ui.js' }
-  );
-  const target = imageDomElement('div');
-  const card = vm.runInContext(
-    "renderImageJobCard(globalThis.__target, { status: 'failed', reason: 'image plugin disabled', content: '[image job unavailable]' })",
-    Object.assign(imageContext, { __target: target })
-  );
-  assert(
-    card.getAttribute('aria-label')?.includes('Image request unavailable') &&
-      card.getAttribute('aria-label')?.includes('status failed') &&
-      card.getAttribute('aria-label')?.includes('reason image plugin disabled'),
-    `image job card aria should preserve the redacted failure reason: ${card.getAttribute('aria-label')}`
-  );
-  const readableCardText = nodeText(card);
-  assert(
-    readableCardText.includes('Image job Image request unavailable status: failed id: - reason: image plugin disabled content: [image job unavailable]') &&
-      !readableCardText.includes('id: pending') &&
-      !readableCardText.includes('Image jobImage request') &&
-      !readableCardText.includes('unavailablestatus') &&
-      !readableCardText.includes('failedid'),
-    `image job card visible text should preserve readable separators: ${readableCardText}`
-  );
-  vm.runInContext(
-    "renderImageJobCard(globalThis.__target, { status: 'failed', reason: 'image_prompt_required', content: '[image job unavailable]' })",
-    Object.assign(imageContext, { __target: target })
-  );
-  assert(
-    target.children.filter((child) => child?.dataset?.imageJobDebug === 'true').length === 2,
-    `image job render should preserve one card per request: cardCount=${target.children.length}`
-  );
-}
-vm.runInContext(script, context, { filename: 'chat.js' });
-assert(vm.runInContext(`
-  dom.diagnosticsSummary.dataset.diagnosticCode = 'current-turn-failure';
-  renderRuntimeToolkit({FULL_LOAD_READY:false, requiredReady:2, requiredTotal:3, optionalTotal:1, services:[{serviceId:'ollama-local', required:true, status:'COOLDOWN', primaryPathStatus:'NOT_READY', functionalStatus:'FALLBACK_ACTIVE', reasonCode:'GPU_UNAVAILABLE'}]});
-  const failedText = document.getElementById('runtimeToolkitServices').textContent;
-  const primaryKept = dom.diagnosticsSummary.dataset.diagnosticCode === 'current-turn-failure';
-  renderRuntimeToolkit({FULL_LOAD_READY:true, requiredReady:3, requiredTotal:3, services:[{serviceId:'ollama-local', status:'READY', functionalStatus:'VERIFIED'}]});
-  const recoveredText = document.getElementById('runtimeToolkitServices').textContent;
-  delete dom.diagnosticsSummary.dataset.diagnosticCode;
-  failedText.includes('FALLBACK_ACTIVE') && failedText.includes('GPU_UNAVAILABLE') && !recoveredText.includes('GPU_UNAVAILABLE') && primaryKept;
-`, context), 'Runtime Diagnostics must distinguish fallback and recovery while preserving the primary diagnostic');
 
 assert(vm.runInContext(`
   renderDebugHeartbeat({localLlmRecovery: {state:'COOLDOWN', fallbackUsed:true}});
@@ -2080,7 +1975,7 @@ const citedQuality = JSON.parse(vm.runInContext(
   context
 ));
 assert(citedQuality.code === 'citation-backed', 'cited evidence must be visibly classified');
-assert(citedQuality.visibleLabel === '인용 확인됨', 'cited evidence must use the approved visible label');
+assert(citedQuality.visibleLabel === '본문 인용 연결', 'matched markers describe linkage only');
 
 const partialQuality = JSON.parse(vm.runInContext(
   "JSON.stringify(presentEvidenceQuality({ citationState: 'partially-cited', evidenceCount: 2 }))",
@@ -2376,14 +2271,22 @@ const selectionEntropyReplayFixture = Object.freeze({
   reasonCode: ''
 });
 const installSelectionEntropyCard = (assistant) => {
+  const priorSearch = context.window.location.search;
+  context.window.location.search = '?codexSmoke=contract&debug=true';
   context.__selectionEntropyAssistant = assistant;
   context.__selectionEntropySignal = selectionEntropyReplayFixture;
-  return vm.runInContext(
-    "renderSelectionEntropyTrace({ selectionEntropySignal: globalThis.__selectionEntropySignal }, globalThis.__selectionEntropyAssistant)",
-    context
-  );
+  try {
+    return vm.runInContext(
+      "renderSelectionEntropyTrace({ selectionEntropySignal: globalThis.__selectionEntropySignal }, globalThis.__selectionEntropyAssistant)",
+      context
+    );
+  } finally {
+    context.window.location.search = priorSearch;
+  }
 };
 {
+  const priorSelectionSearch = context.window.location.search;
+  context.window.location.search = '?codexSmoke=contract&debug=true';
   const chatWindow = elements.get('chatWindow');
   const newAssistant = (id) => {
     const assistant = fakeElement(id);
@@ -2590,6 +2493,7 @@ const installSelectionEntropyCard = (assistant) => {
   );
   delete context.__selectionEntropyAssistant;
   delete context.__selectionEntropySignal;
+  context.window.location.search = priorSelectionSearch;
 }
 
 {
@@ -2975,11 +2879,11 @@ assert(
 );
 assert(
   elements.get('chatWindow').getAttribute('aria-busy') === 'false' &&
-    elements.get('sendBtn').getAttribute('aria-label') === 'Send message' &&
-      elements.get('sendBtn').textContent === 'Send' &&
+    elements.get('sendBtn').getAttribute('aria-label') === '질문 전송' &&
+      elements.get('sendBtn').textContent === '↑' &&
       elements.get('sendBtn').disabled === true &&
-      elements.get('stopBtn').getAttribute('aria-label') === 'Stop response' &&
-      elements.get('stopBtn').textContent === 'Stop' &&
+      elements.get('stopBtn').getAttribute('aria-label') === '답변 중지' &&
+      elements.get('stopBtn').textContent === '■' &&
       elements.get('stopBtn').hidden === true &&
       elements.get('stopBtn').style.display === 'none',
   `initial composer state should hide inactive stop control without enabling blank sends: busy=${elements.get('chatWindow').getAttribute('aria-busy')} send=${elements.get('sendBtn').getAttribute('aria-label')}/${elements.get('sendBtn').textContent}/${elements.get('sendBtn').disabled} stop=${elements.get('stopBtn').getAttribute('aria-label')}/${elements.get('stopBtn').textContent}/${elements.get('stopBtn').hidden}/${elements.get('stopBtn').style.display}`
@@ -2995,14 +2899,14 @@ assert(
   elements.get('coreStatusRail').dataset.coreStatus = 'stopped';
   elements.get('streamStatus').textContent = 'server cancel';
   elements.get('traceStatus').textContent = 'cancelled';
-  elements.get('searchModeSelect').value = 'FORCE_DEEP';
+  elements.get('executionModeSelect').value = 'SELF_ASK';
   elements.get('useRagToggle').checked = true;
   context.window.sessionStorage.setItem('chat.controlSettings', JSON.stringify({
     model: 'qwen3:30b',
-    searchMode: 'FORCE_DEEP',
+    executionMode: 'SELF_ASK',
     useRag: true
   }));
-  elements.get('searchModeSelect').listeners.change();
+  elements.get('executionModeSelect').listeners.change();
   elements.get('useRagToggle').listeners.change();
   quickPromptButton.click();
   assert(
@@ -3017,11 +2921,11 @@ assert(
   `quick prompt should clear stale cancelled rail for the next draft: core=${elements.get('coreStatusRail').dataset.coreStatus} stream=${elements.get('streamStatus').textContent} trace=${elements.get('traceStatus').textContent}`
 );
   assert(
-    elements.get('searchModeSelect').value === 'FORCE_DEEP' &&
+    elements.get('executionModeSelect').value === 'SELF_ASK' &&
       elements.get('useRagToggle').checked === true &&
-      elements.get('searchStatus').textContent === 'DEEP' &&
-    elements.get('ragStatus').textContent === 'ON',
-  `quick prompt must leave explicit response settings unchanged: search=${elements.get('searchModeSelect').value}/${elements.get('searchStatus').textContent} rag=${elements.get('useRagToggle').checked}/${elements.get('ragStatus').textContent}`
+      elements.get('searchStatus').textContent === '자동 판단' &&
+    elements.get('ragStatus').textContent === '요청 ON',
+  `quick prompt must leave explicit response settings unchanged: search=${elements.get('executionModeSelect').value}/${elements.get('searchStatus').textContent} rag=${elements.get('useRagToggle').checked}/${elements.get('ragStatus').textContent}`
 );
 elements.get('messageInput').value = '';
 elements.get('messageInput').listeners.input();
@@ -3056,7 +2960,7 @@ quickPromptButton.click();
   );
   const quickPromptPersistedControlSettings = JSON.parse(context.window.sessionStorage.getItem('chat.controlSettings') || '{}');
   assert(
-    quickPromptPersistedControlSettings.searchMode === 'FORCE_DEEP' &&
+    quickPromptPersistedControlSettings.executionMode === 'SELF_ASK' &&
       quickPromptPersistedControlSettings.useRag === true,
     `quick prompt must preserve persisted explicit response settings: ${JSON.stringify(quickPromptPersistedControlSettings)}`
   );
@@ -3152,7 +3056,7 @@ assert(
   'Chat UI should expose a RAG status rail value connected to the RAG toggle'
 );
 assert(
-  /<script\s+defer\s+src="\/js\/chat\.js\?v=chat-ui-[^"]+"/.test(template),
+  /<script\s+defer\s+src="\/js\/chat\.js\?v=[^"]+"/.test(template),
   'Chat UI should version the chat.js script URL so browser proof reloads the current debug UI asset'
 );
 assert(
@@ -3168,59 +3072,59 @@ assert(
   'Status rail labels and values should keep trace ids separate from quality signals'
 );
 assert(
-  elements.get('modelStatus').textContent === 'local' &&
+  elements.get('modelStatus').textContent === '요청 local' &&
     currentModelBadge.textContent === 'local' &&
-    elements.get('searchStatus').textContent === 'DEEP' &&
-    elements.get('ragStatus').textContent === 'ON',
+    elements.get('searchStatus').textContent === '자동 판단' &&
+    elements.get('ragStatus').textContent === '요청 ON',
   `quick prompt must retain the user-selected control rail: model=${elements.get('modelStatus').textContent} badge=${currentModelBadge.textContent} search=${elements.get('searchStatus').textContent} rag=${elements.get('ragStatus').textContent}`
 );
 assert(
-  elements.get('searchModeSelect').value === 'FORCE_DEEP' &&
-    elements.get('searchModeSelect').dataset.smokeProofDefault === 'local-only' &&
+  elements.get('executionModeSelect').value === 'SELF_ASK' &&
+    !Object.hasOwn(elements.get('executionModeSelect').dataset, 'smokeProofDefault') &&
     context.window.sessionStorage.getItem('chat.controlSettings') === null,
-  `codexSmoke should retain its default marker after a user-selected control override: value=${elements.get('searchModeSelect').value} marker=${elements.get('searchModeSelect').dataset.smokeProofDefault} stored=${context.window.sessionStorage.getItem('chat.controlSettings')}`
+  `codexSmoke must leave execution mode user-controlled without a local-only default marker: value=${elements.get('executionModeSelect').value} marker=${elements.get('executionModeSelect').dataset.smokeProofDefault} stored=${context.window.sessionStorage.getItem('chat.controlSettings')}`
 );
-elements.get('searchModeSelect').value = 'AUTO';
+elements.get('executionModeSelect').value = 'AUTO';
 elements.get('useRagToggle').checked = false;
 vm.runInContext('syncControlStatus({ persist: false });', context);
 assert(
-  elements.get('responseSettingsSummary').textContent === 'local | Search AUTO | RAG OFF',
+  elements.get('responseSettingsSummary').textContent === '이번 요청 우선 · 역할/Focus 설정 별도 | 요청 모델 local | 선택 방식 strict | 전략 자동 | RAG OFF',
   `response settings summary should reflect the fixture controls: ${elements.get('responseSettingsSummary').textContent}`
 );
 elements.get('modelSelect').value = 'qwen3:30b';
-elements.get('searchModeSelect').value = 'FORCE_DEEP';
+elements.get('executionModeSelect').value = 'SELF_ASK';
 elements.get('useRagToggle').checked = true;
 elements.get('modelSelect').listeners.change();
-elements.get('searchModeSelect').listeners.change();
+elements.get('executionModeSelect').listeners.change();
 elements.get('useRagToggle').listeners.change();
 assert(
-  elements.get('modelStatus').textContent === 'qwen3:30b' &&
+  elements.get('modelStatus').textContent === '요청 qwen3:30b' &&
     currentModelBadge.textContent === 'qwen3:30b' &&
     currentModelBadge.getAttribute('aria-label') === 'Current model: qwen3:30b' &&
-    elements.get('searchStatus').textContent === 'DEEP' &&
-    elements.get('ragStatus').textContent === 'ON' &&
-    statusPills.rag.getAttribute('aria-label') === 'RAG: ON',
+    elements.get('searchStatus').textContent === '자동 판단' &&
+    elements.get('ragStatus').textContent === '요청 ON' &&
+    statusPills.rag.getAttribute('aria-label') === 'RAG: 요청 ON',
   `control changes should update status rail and header badge before send: model=${elements.get('modelStatus').textContent} badge=${currentModelBadge.textContent} search=${elements.get('searchStatus').textContent} rag=${elements.get('ragStatus').textContent} aria=${statusPills.rag.getAttribute('aria-label')}`
 );
 const persistedControlSettings = JSON.parse(context.window.sessionStorage.getItem('chat.controlSettings') || '{}');
 assert(
   persistedControlSettings.model === 'qwen3:30b' &&
-    persistedControlSettings.searchMode === 'FORCE_DEEP' &&
+    persistedControlSettings.executionMode === 'SELF_ASK' &&
     persistedControlSettings.useRag === true,
   `control changes should persist before send for reload continuity: ${JSON.stringify(persistedControlSettings)}`
 );
 elements.get('modelSelect').value = 'local';
-elements.get('searchModeSelect').value = 'OFF';
+elements.get('executionModeSelect').value = 'STRIKE';
 elements.get('useRagToggle').checked = false;
 vm.runInContext('restoreStoredControlSettings();', context);
 assert(
   elements.get('modelSelect').value === 'qwen3:30b' &&
     currentModelBadge.textContent === 'qwen3:30b' &&
-    elements.get('searchModeSelect').value === 'FORCE_DEEP' &&
+    elements.get('executionModeSelect').value === 'SELF_ASK' &&
     elements.get('useRagToggle').checked === true &&
-    elements.get('searchStatus').textContent === 'DEEP' &&
-    elements.get('ragStatus').textContent === 'ON',
-  `stored control settings should restore before next send: model=${elements.get('modelSelect').value} badge=${currentModelBadge.textContent} search=${elements.get('searchModeSelect').value} rag=${elements.get('useRagToggle').checked} rail=${elements.get('searchStatus').textContent}/${elements.get('ragStatus').textContent}`
+    elements.get('searchStatus').textContent === '자동 판단' &&
+    elements.get('ragStatus').textContent === '요청 ON',
+  `stored control settings should restore before next send: model=${elements.get('modelSelect').value} badge=${currentModelBadge.textContent} search=${elements.get('executionModeSelect').value} rag=${elements.get('useRagToggle').checked} rail=${elements.get('searchStatus').textContent}/${elements.get('ragStatus').textContent}`
 );
 
 context.__syntheticSensitiveDetail = [
@@ -3255,7 +3159,7 @@ assert(
 );
 assert(
   statusPills.stream.getAttribute('aria-label') === 'Stream: OFF' &&
-    statusPills.model.getAttribute('aria-label') === 'Model: local',
+    statusPills.model.getAttribute('aria-label') === 'Model: 응답 local',
   `status rail should expose label/value separators: ${statusPills.stream.getAttribute('aria-label')} / ${statusPills.model.getAttribute('aria-label')}`
 );
 const transformerHeartbeatAssistant = fakeElement('transformer-heartbeat-assistant');
@@ -3264,7 +3168,7 @@ vm.runInContext("updateOrchestrationSignalBar({ streamStatus: 'connecting', stre
 vm.runInContext("renderChatEvent({ type: 'transformer', status: 'running', transformerBlocks: [] }, globalThis.__transformerHeartbeatAssistant, 'transformer');", context);
 assert(
   elements.get('streamStatus').textContent !== '-' &&
-    elements.get('modelStatus').textContent === 'qwen3:8b',
+    elements.get('modelStatus').textContent === '응답 qwen3:8b',
   `transformer heartbeat without model detail should not overwrite route/model rails with placeholders: route=${elements.get('streamStatus').textContent} model=${elements.get('modelStatus').textContent}`
 );
 elements.get('modelSelect').value = 'qwen3:8b';
@@ -3272,14 +3176,14 @@ vm.runInContext('syncControlStatus({ persist: false });', context);
 vm.runInContext("updateOrchestrationSignalBar({ streamStatus: 'UI-MODE:LOCAL_EVIDENCE', model: 'qwen3:8b', answerMode: 'UI-MODE:LOCAL_EVIDENCE' });", context);
 assert(
   elements.get('streamStatus').textContent === 'ui mode: local evidence' &&
-    elements.get('modelStatus').textContent === 'qwen3:8b' &&
-    statusPills.model.getAttribute('aria-label') === 'Model: qwen3:8b',
+    elements.get('modelStatus').textContent === '응답 qwen3:8b' &&
+    statusPills.model.getAttribute('aria-label') === 'Model: 응답 qwen3:8b',
   `local UI evidence mode should not overwrite the model rail: stream=${elements.get('streamStatus').textContent} model=${elements.get('modelStatus').textContent} aria=${statusPills.model.getAttribute('aria-label')}`
 );
 vm.runInContext("updateOrchestrationSignalBar({ streamStatus: 'UI-MODE:LOCAL_EVIDENCE', model: 'ui-mode:local:evidence', answerMode: 'UI-MODE:LOCAL_EVIDENCE' });", context);
 assert(
-  elements.get('modelStatus').textContent === 'qwen3:8b' &&
-    statusPills.model.getAttribute('aria-label') === 'Model: qwen3:8b',
+  elements.get('modelStatus').textContent === '응답 qwen3:8b' &&
+    statusPills.model.getAttribute('aria-label') === 'Model: 응답 qwen3:8b',
   `local UI evidence payload model marker should fall back to selected model: model=${elements.get('modelStatus').textContent} aria=${statusPills.model.getAttribute('aria-label')}`
 );
 
@@ -3374,7 +3278,7 @@ assert(
 );
 assert(
   matrixCells.get('model-answer').getAttribute('aria-label')?.includes('Model/Answer: OK - model:OK answer:OK live:OK') &&
-    matrixCells.get('external-proof').getAttribute('aria-label')?.includes('External Proof: OK - supporting supabase:WARN browser:OK computer:OK'),
+    matrixCells.get('external-proof').getAttribute('aria-label')?.includes('External Proof: WARN - supabase:WARN browser:OK computer:OK'),
   `debug matrix cells should expose separated label/status/detail aria: ${matrixCells.get('model-answer').getAttribute('aria-label')} / ${matrixCells.get('external-proof').getAttribute('aria-label')}`
 );
 elements.get('streamStatus').textContent = 'idle';
@@ -3966,15 +3870,15 @@ vm.runInContext(`
   });
 `, context);
 assert(
-  heartbeatFields.get('browser').dataset.status === 'OK' &&
-    heartbeatFields.get('browser').getAttribute('aria-label')?.includes('Browser: OK - supporting scope:local-ui-proof') &&
+  heartbeatFields.get('browser').dataset.status === 'WARN' &&
+    heartbeatFields.get('browser').getAttribute('aria-label')?.includes('Browser: WARN - scope:local-ui-proof') &&
     heartbeatFields.get('browser').getAttribute('aria-label')?.includes('stale:true') &&
-    proofCells.get('browser').getAttribute('aria-label')?.includes('Browser: OK - supporting scope:local-ui-proof') &&
-    heartbeatFields.get('computer').dataset.status === 'OK' &&
-    heartbeatFields.get('computer').getAttribute('aria-label')?.includes('Computer: OK - supporting scope:gui-supporting-only') &&
+    proofCells.get('browser').getAttribute('aria-label')?.includes('Browser: WARN - scope:local-ui-proof') &&
+    heartbeatFields.get('computer').dataset.status === 'WARN' &&
+    heartbeatFields.get('computer').getAttribute('aria-label')?.includes('Computer: WARN - supporting scope:gui-supporting-only') &&
     heartbeatFields.get('computer').getAttribute('aria-label')?.includes('stale:true') &&
-    matrixCells.get('external-proof').getAttribute('aria-label')?.includes('External Proof: OK - supporting'),
-  `desktop-only heartbeat should demote stale Browser/Computer to supporting evidence without hiding stale detail: browser=${heartbeatFields.get('browser').getAttribute('aria-label')} computer=${heartbeatFields.get('computer').getAttribute('aria-label')} external=${matrixCells.get('external-proof').getAttribute('aria-label')}`
+    matrixCells.get('external-proof').getAttribute('aria-label')?.includes('External Proof: WARN -'),
+  `stale required Browser proof and supporting Computer proof should remain visible warnings: browser=${heartbeatFields.get('browser').getAttribute('aria-label')} computer=${heartbeatFields.get('computer').getAttribute('aria-label')} external=${matrixCells.get('external-proof').getAttribute('aria-label')}`
 );
 vm.runInContext(`
   renderDebugHeartbeat({
@@ -4209,14 +4113,14 @@ assert(
   `Supabase badge should preserve read-only evidence_needed state: ${orchBadges.get('supabase').title}`
 );
 assert(
-  elements.get('healthStatus').textContent === 'Live OK / external proof supporting' &&
-    elements.get('healthStatus').dataset.status === 'ok' &&
+  elements.get('healthStatus').textContent === 'Live OK / external proof needed' &&
+    elements.get('healthStatus').dataset.status === 'warn' &&
     elements.get('healthStatus').title.includes('live:OK') &&
-    elements.get('healthStatus').title.includes('proof:SUPPORTING external:SUPPORTING') &&
-    statusPills.health.getAttribute('aria-label') === 'Health: Live OK / external proof supporting' &&
+    elements.get('healthStatus').title.includes('proof:WARN external:WARN') &&
+    statusPills.health.getAttribute('aria-label') === 'Health: Live OK / external proof needed' &&
     !statusPills.health.getAttribute('aria-label')?.includes('raw:') &&
     statusPills.health.title.includes('raw: live:OK') &&
-    statusPills.health.title.includes('proof:SUPPORTING external:SUPPORTING'),
+    statusPills.health.title.includes('proof:WARN external:WARN'),
   `Health rail should show a readable summary while preserving raw evidence: ${elements.get('healthStatus').textContent} / ${statusPills.health.getAttribute('aria-label')}`
 );
 vm.runInContext("setStatusRailHealth('WARN', 'live:WARN core:OK ui:OK model:WARN answer:OK proof:SUPPORTING external:SUPPORTING');", context);
@@ -4425,10 +4329,11 @@ vm.runInContext(`
   }, globalThis.__assistantBubble);
 `, context);
 assert(
-  chatWindow.children.length === evidenceChildrenBefore + 1,
-  'stream evidence event did not append an evidence rail'
+  chatWindow.children.length === evidenceChildrenBefore &&
+    assistantBubble.children.filter((child) => child.dataset?.role === 'evidence').length === 1,
+  'the stream must attach exactly one evidence rail to its owning answer'
 );
-const evidenceRail = chatWindow.children[chatWindow.children.length - 1];
+const evidenceRail = assistantBubble.children.find((child) => child.dataset?.role === 'evidence');
 assert(
   evidenceRail.dataset.role === 'evidence' &&
     evidenceRail.dataset.count === '2' &&
@@ -4436,8 +4341,8 @@ assert(
   `stream evidence rail should expose count and aria metadata: ${JSON.stringify(evidenceRail.dataset)} / ${evidenceRail.getAttribute('aria-label')}`
 );
 assert(
-  chatWindow.scrollTop === assistantBubble.offsetTop - 8,
-  `stream evidence rail should keep latest rendered answer visible with padding: scrollTop=${chatWindow.scrollTop} assistantOffset=${assistantBubble.offsetTop}`
+  chatWindow.scrollTop === chatWindow.scrollHeight,
+  `a pinned viewport should follow the stream evidence to the latest content: scrollTop=${chatWindow.scrollTop}`
 );
 const evidenceList = evidenceRail.children.find((child) => child.className === 'evidence-list');
 assert(
@@ -4452,7 +4357,6 @@ assert(
 const metadataOnlyAssistantBubble = fakeElement('assistant-metadata-only-evidence');
 metadataOnlyAssistantBubble.parentElement = chatWindow;
 context.__metadataOnlyAssistantBubble = metadataOnlyAssistantBubble;
-const metadataOnlyChildrenBefore = chatWindow.children.length;
 vm.runInContext(`
   renderChatEvent({
     type: 'evidence',
@@ -4462,13 +4366,12 @@ vm.runInContext(`
     ]
   }, globalThis.__metadataOnlyAssistantBubble);
 `, context);
-const metadataOnlyRail = chatWindow.children
-  .slice(metadataOnlyChildrenBefore)
+const metadataOnlyRail = metadataOnlyAssistantBubble.children
   .find((child) => child.dataset?.role === 'evidence');
 const metadataOnlyRailText = nodeText(metadataOnlyRail);
 assert(
   metadataOnlyRail?.dataset?.count === '0' &&
-    metadataOnlyRailText.includes('No external evidence') &&
+    metadataOnlyRailText.includes('외부 검색 근거 없음') &&
     !metadataOnlyRailText.includes('metadata only') &&
     !metadataOnlyRailText.includes('[url]') &&
     !metadataOnlyRailText.includes('source:[url]'),
@@ -4478,7 +4381,6 @@ assert(
 const markerUrlEvidenceAssistantBubble = fakeElement('assistant-marker-url-evidence');
 markerUrlEvidenceAssistantBubble.parentElement = chatWindow;
 context.__markerUrlEvidenceAssistantBubble = markerUrlEvidenceAssistantBubble;
-const markerUrlEvidenceChildrenBefore = chatWindow.children.length;
 vm.runInContext(`
   renderChatEvent({
     type: 'evidence',
@@ -4492,8 +4394,7 @@ vm.runInContext(`
     ]
   }, globalThis.__markerUrlEvidenceAssistantBubble);
 `, context);
-const markerUrlEvidenceRail = chatWindow.children
-  .slice(markerUrlEvidenceChildrenBefore)
+const markerUrlEvidenceRail = markerUrlEvidenceAssistantBubble.children
   .find((child) => child.dataset?.role === 'evidence');
 const markerUrlEvidenceText = nodeText(markerUrlEvidenceRail);
 const markerUrlEvidenceChip = markerUrlEvidenceRail?.children
@@ -4510,8 +4411,8 @@ assert(
     ) &&
     markerUrlEvidenceChip?.title.includes('W1') &&
     !markerUrlEvidenceRail?.dataset?.context &&
-    !markerUrlEvidenceRail?.getAttribute('aria-label')?.includes('no external evidence') &&
-    !markerUrlEvidenceText.includes('No external evidence'),
+    !markerUrlEvidenceRail?.getAttribute('aria-label')?.includes('외부 검색 근거 없음') &&
+    !markerUrlEvidenceText.includes('외부 검색 근거 없음'),
   `marker + source URL evidence should render as citable external evidence, not collapse to zero or a no-evidence context: count=${markerUrlEvidenceRail?.dataset?.count} context=${markerUrlEvidenceRail?.dataset?.context} aria=${markerUrlEvidenceRail?.getAttribute('aria-label')} text=${markerUrlEvidenceText} title=${markerUrlEvidenceChip?.title}`
 );
 
@@ -4519,10 +4420,10 @@ const citedMarkerEvidenceAssistantBubble = fakeElement('assistant-cited-marker-e
 citedMarkerEvidenceAssistantBubble.textContent = 'tool type: web_search [W5]';
 citedMarkerEvidenceAssistantBubble.parentElement = chatWindow;
 context.__citedMarkerEvidenceAssistantBubble = citedMarkerEvidenceAssistantBubble;
-const citedMarkerEvidenceChildrenBefore = chatWindow.children.length;
 vm.runInContext(`
   renderChatEvent({
     type: 'final',
+    data: globalThis.__citedMarkerEvidenceAssistantBubble.textContent,
     modelUsed: 'qwen3:8b',
     answerMode: 'rag',
     evidence: [
@@ -4534,8 +4435,7 @@ vm.runInContext(`
     ]
   }, globalThis.__citedMarkerEvidenceAssistantBubble);
 `, context);
-const citedMarkerEvidenceRail = chatWindow.children
-  .slice(citedMarkerEvidenceChildrenBefore)
+const citedMarkerEvidenceRail = citedMarkerEvidenceAssistantBubble.children
   .find((child) => child.dataset?.role === 'evidence');
 const citedMarkerEvidenceChip = citedMarkerEvidenceRail?.children
   ?.find((child) => child.className === 'evidence-list')
@@ -4550,7 +4450,6 @@ assert(
 const finalUnavailableAssistantBubble = fakeElement('assistant-final-external-unavailable');
 finalUnavailableAssistantBubble.parentElement = chatWindow;
 context.__finalUnavailableAssistantBubble = finalUnavailableAssistantBubble;
-const finalUnavailableChildrenBefore = chatWindow.children.length;
 vm.runInContext(`
   renderChatEvent({
     type: 'final',
@@ -4561,8 +4460,7 @@ vm.runInContext(`
     evidence: []
   }, globalThis.__finalUnavailableAssistantBubble);
 `, context);
-const finalUnavailableRail = chatWindow.children
-  .slice(finalUnavailableChildrenBefore)
+const finalUnavailableRail = finalUnavailableAssistantBubble.children
   .find((child) => child.dataset?.role === 'evidence');
 const finalUnavailableBadge = finalUnavailableRail?.children
   ?.find((child) => child.dataset?.role === 'evidence-quality');
@@ -4591,7 +4489,6 @@ assert(
 const evidenceEventAuthorityAssistantBubble = fakeElement('assistant-evidence-event-authority');
 evidenceEventAuthorityAssistantBubble.parentElement = chatWindow;
 context.__evidenceEventAuthorityAssistantBubble = evidenceEventAuthorityAssistantBubble;
-const evidenceEventAuthorityChildrenBefore = chatWindow.children.length;
 vm.runInContext(`
   renderChatEvent({
     type: 'evidence',
@@ -4599,8 +4496,7 @@ vm.runInContext(`
     evidence: [{ title: 'Unmarked local memo', source: 'local' }]
   }, globalThis.__evidenceEventAuthorityAssistantBubble);
 `, context);
-const evidenceEventAuthorityRail = chatWindow.children
-  .slice(evidenceEventAuthorityChildrenBefore)
+const evidenceEventAuthorityRail = evidenceEventAuthorityAssistantBubble.children
   .find((child) => child.dataset?.role === 'evidence');
 assert(
   evidenceEventAuthorityRail?.dataset?.evidenceQuality === 'not-observed' &&
@@ -4610,7 +4506,7 @@ assert(
 
 const lateEmptyEvidenceTarget = fakeElement('late-empty-evidence-target');
 context.__lateEmptyEvidenceTarget = lateEmptyEvidenceTarget;
-const lateEmptyPreserved = vm.runInContext(`
+const lateEmptyReplaced = vm.runInContext(`
   (() => {
     const populated = renderEvidenceRail(
       [{ title: 'Persisted evidence', source: 'local' }],
@@ -4619,14 +4515,15 @@ const lateEmptyPreserved = vm.runInContext(`
     );
     populated.matches = (selector) => selector === '.evidence-rail[data-role="evidence"]';
     const afterEmpty = renderEvidenceRail([], globalThis.__lateEmptyEvidenceTarget, {});
-    return populated === afterEmpty;
+    return populated !== afterEmpty;
   })()
 `, context);
 assert(
-  lateEmptyPreserved &&
+  lateEmptyReplaced &&
     lateEmptyEvidenceTarget.children.filter((child) => child.dataset?.role === 'evidence').length === 1 &&
-    lateEmptyEvidenceTarget.children[0]?.dataset?.count === '1',
-  `late empty evidence must preserve the populated mounted rail: preserved=${lateEmptyPreserved} rails=${lateEmptyEvidenceTarget.children.map((child) => JSON.stringify(child.dataset)).join('|')}`
+    lateEmptyEvidenceTarget.children[0]?.dataset?.count === '0' &&
+    lateEmptyEvidenceTarget.children[0]?.dataset?.explicitEmpty === 'true',
+  `explicit empty evidence must revoke the owning rail: replaced=${lateEmptyReplaced} rails=${lateEmptyEvidenceTarget.children.map((child) => JSON.stringify(child.dataset)).join('|')}`
 );
 
 const officialChangelogAnswerOrderAssistantBubble = fakeElement('assistant-official-changelog-answer-order');
@@ -4638,10 +4535,10 @@ officialChangelogAnswerOrderAssistantBubble.textContent = [
 ].join(' ');
 officialChangelogAnswerOrderAssistantBubble.parentElement = chatWindow;
 context.__officialChangelogAnswerOrderAssistantBubble = officialChangelogAnswerOrderAssistantBubble;
-const officialChangelogAnswerOrderChildrenBefore = chatWindow.children.length;
 vm.runInContext(`
   renderChatEvent({
     type: 'final',
+    data: globalThis.__officialChangelogAnswerOrderAssistantBubble.textContent,
     modelUsed: 'qwen3:8b',
     answerMode: 'rag',
     evidence: [
@@ -4653,8 +4550,7 @@ vm.runInContext(`
     ]
   }, globalThis.__officialChangelogAnswerOrderAssistantBubble);
 `, context);
-const officialChangelogAnswerOrderRail = chatWindow.children
-  .slice(officialChangelogAnswerOrderChildrenBefore)
+const officialChangelogAnswerOrderRail = officialChangelogAnswerOrderAssistantBubble.children
   .find((child) => child.dataset?.role === 'evidence');
 const officialChangelogAnswerOrderTitles = officialChangelogAnswerOrderRail?.children
   ?.find((child) => child.className === 'evidence-list')
@@ -4677,7 +4573,6 @@ streamedOfficialChangelogOrderAssistantBubble.textContent = [
 ].join(' ');
 streamedOfficialChangelogOrderAssistantBubble.parentElement = chatWindow;
 context.__streamedOfficialChangelogOrderAssistantBubble = streamedOfficialChangelogOrderAssistantBubble;
-const streamedOfficialChangelogOrderChildrenBefore = chatWindow.children.length;
 vm.runInContext(`
   renderChatEvent({
     type: 'evidence',
@@ -4693,11 +4588,10 @@ vm.runInContext(`
     type: 'final',
     modelUsed: 'qwen3:8b',
     answerMode: 'rag',
-    evidence: []
+    data: globalThis.__streamedOfficialChangelogOrderAssistantBubble.textContent
   }, globalThis.__streamedOfficialChangelogOrderAssistantBubble);
 `, context);
-const streamedOfficialChangelogOrderRail = chatWindow.children
-  .slice(streamedOfficialChangelogOrderChildrenBefore)
+const streamedOfficialChangelogOrderRail = streamedOfficialChangelogOrderAssistantBubble.children
   .filter((child) => child.dataset?.role === 'evidence')
   .at(-1);
 const streamedOfficialChangelogOrderTitles = streamedOfficialChangelogOrderRail?.children
@@ -4709,13 +4603,12 @@ assert(
     streamedOfficialChangelogOrderTitles[1]?.includes('help.openai.com') &&
     streamedOfficialChangelogOrderTitles[2]?.includes('developers.openai.com') &&
     !streamedOfficialChangelogOrderTitles.slice(0, 3).some((title) => title.includes('github.com')),
-  `streamed evidence rail should be reordered from final answer text even when final evidence payload is empty: titles=${streamedOfficialChangelogOrderTitles.join('|')}`
+  `omitted final evidence should preserve and reorder the owning answer evidence: titles=${streamedOfficialChangelogOrderTitles.join('|')}`
 );
 
 const tokenStreamOfficialChangelogOrderAssistantBubble = fakeElement('assistant-token-stream-official-changelog-order');
 tokenStreamOfficialChangelogOrderAssistantBubble.parentElement = chatWindow;
 context.__tokenStreamOfficialChangelogOrderAssistantBubble = tokenStreamOfficialChangelogOrderAssistantBubble;
-const tokenStreamOfficialChangelogOrderChildrenBefore = chatWindow.children.length;
 vm.runInContext(`
   renderChatEvent({
     type: 'evidence',
@@ -4732,8 +4625,7 @@ vm.runInContext(`
     data: 'official changelog evidence summary https://platform.openai.com/docs/changelog https://help.openai.com/en/articles/6825453-chatgpt-release-notes https://developers.openai.com/codex/changelog'
   }, globalThis.__tokenStreamOfficialChangelogOrderAssistantBubble);
 `, context);
-const tokenStreamOfficialChangelogOrderRail = chatWindow.children
-  .slice(tokenStreamOfficialChangelogOrderChildrenBefore)
+const tokenStreamOfficialChangelogOrderRail = tokenStreamOfficialChangelogOrderAssistantBubble.children
   .filter((child) => child.dataset?.role === 'evidence')
   .at(-1);
 const tokenStreamOfficialChangelogOrderTitles = tokenStreamOfficialChangelogOrderRail?.children
@@ -4751,7 +4643,6 @@ assert(
 const evidenceAfterTokenOfficialChangelogOrderAssistantBubble = fakeElement('assistant-evidence-after-token-official-changelog-order');
 evidenceAfterTokenOfficialChangelogOrderAssistantBubble.parentElement = chatWindow;
 context.__evidenceAfterTokenOfficialChangelogOrderAssistantBubble = evidenceAfterTokenOfficialChangelogOrderAssistantBubble;
-const evidenceAfterTokenOfficialChangelogOrderChildrenBefore = chatWindow.children.length;
 vm.runInContext(`
   renderChatEvent({
     type: 'token',
@@ -4768,8 +4659,7 @@ vm.runInContext(`
     ]
   }, globalThis.__evidenceAfterTokenOfficialChangelogOrderAssistantBubble);
 `, context);
-const evidenceAfterTokenOfficialChangelogOrderRail = chatWindow.children
-  .slice(evidenceAfterTokenOfficialChangelogOrderChildrenBefore)
+const evidenceAfterTokenOfficialChangelogOrderRail = evidenceAfterTokenOfficialChangelogOrderAssistantBubble.children
   .filter((child) => child.dataset?.role === 'evidence')
   .at(-1);
 const evidenceAfterTokenOfficialChangelogOrderTitles = evidenceAfterTokenOfficialChangelogOrderRail?.children
@@ -4788,10 +4678,10 @@ const uncitedSearchEvidenceAssistantBubble = fakeElement('assistant-uncited-sear
 uncitedSearchEvidenceAssistantBubble.textContent = '프로젝트-local 근거가 없어 evidence_needed로 분류합니다.';
 uncitedSearchEvidenceAssistantBubble.parentElement = chatWindow;
 context.__uncitedSearchEvidenceAssistantBubble = uncitedSearchEvidenceAssistantBubble;
-const uncitedSearchEvidenceChildrenBefore = chatWindow.children.length;
 vm.runInContext(`
   renderChatEvent({
     type: 'final',
+    data: globalThis.__uncitedSearchEvidenceAssistantBubble.textContent,
     modelUsed: 'qwen3:8b',
     answerMode: 'rag',
     evidence: [
@@ -4800,8 +4690,7 @@ vm.runInContext(`
     ]
   }, globalThis.__uncitedSearchEvidenceAssistantBubble);
 `, context);
-const uncitedSearchEvidenceRail = chatWindow.children
-  .slice(uncitedSearchEvidenceChildrenBefore)
+const uncitedSearchEvidenceRail = uncitedSearchEvidenceAssistantBubble.children
   .find((child) => child.dataset?.role === 'evidence');
 const uncitedSearchEvidenceText = nodeText(uncitedSearchEvidenceRail);
 assert(
@@ -4811,35 +4700,52 @@ assert(
   `uncited searched evidence should be explicitly labeled so rejected web results are not mistaken for answer support: dataset=${JSON.stringify(uncitedSearchEvidenceRail?.dataset)} aria=${uncitedSearchEvidenceRail?.getAttribute('aria-label')} text=${uncitedSearchEvidenceText}`
 );
 
+const lateCitationAssistant = fakeElement('assistant-late-citation');
+lateCitationAssistant.parentElement = chatWindow;
+context.__lateCitationAssistant = lateCitationAssistant;
+vm.runInContext(`
+  renderChatEvent({
+    type: 'final',
+    data: 'A supported comparison with details. '.repeat(8) + 'The reference confirms the final point [W1].',
+    modelUsed: 'qwen3:8b',
+    answerMode: 'rag',
+    evidence: [{ marker: 'W1', source: 'https://docs.example.test/comparison', rank: 1 }]
+  }, globalThis.__lateCitationAssistant);
+`, context);
+const lateCitationRail = lateCitationAssistant.children.find(child => child.dataset?.role === 'evidence');
+assert(
+  lateCitationAssistant.dataset.ariaText.length === 240 && lateCitationRail?.dataset?.citationState === 'cited',
+  'a citation past the accessibility preview must still be marked as cited in the final evidence rail'
+);
+
 const localFallbackAssistantBubble = fakeElement('assistant-local-fallback');
 localFallbackAssistantBubble.textContent = 'local fallback answer';
 localFallbackAssistantBubble.parentElement = chatWindow;
 context.__localFallbackAssistantBubble = localFallbackAssistantBubble;
-const localFallbackChildrenBefore = chatWindow.children.length;
 vm.runInContext(`
   renderChatEvent({
     type: 'final',
+    data: globalThis.__localFallbackAssistantBubble.textContent,
     sessionId: 124,
     modelUsed: 'qwen3:8b:fallback:local-lite',
     answerMode: 'FALLBACK_LOCAL',
     evidence: []
   }, globalThis.__localFallbackAssistantBubble);
 `, context);
-const localFallbackRail = chatWindow.children
-  .slice(localFallbackChildrenBefore)
+const localFallbackRail = localFallbackAssistantBubble.children
   .find((child) => child.dataset?.role === 'evidence' && child.dataset?.count === '0');
 assert(
   localFallbackRail,
   `local fallback final should still expose a count-only evidence rail: ${chatWindow.children
-    .slice(localFallbackChildrenBefore)
+    .filter((child) => child === localFallbackAssistantBubble)
     .map((child) => JSON.stringify(child.dataset))
     .join('|')}`
 );
 const localFallbackRailText = nodeText(localFallbackRail);
 assert(
-  localFallbackRailText.includes('Local fallback - no external evidence') &&
+  localFallbackRailText.includes('로컬 안전 응답 · 외부 검색 근거 없음') &&
     !localFallbackRailText.includes('No evidence metadata') &&
-    localFallbackRail.getAttribute('aria-label')?.includes('local fallback'),
+    localFallbackRail.getAttribute('aria-label')?.includes('로컬 안전 응답'),
   `local fallback empty evidence rail should not look like missing evidence metadata: ${localFallbackRailText} / ${localFallbackRail.getAttribute('aria-label')}`
 );
 
@@ -4847,31 +4753,30 @@ const historyFallbackAssistantBubble = fakeElement('assistant-history-fallback')
 historyFallbackAssistantBubble.textContent = 'recent history answer';
 historyFallbackAssistantBubble.parentElement = chatWindow;
 context.__historyFallbackAssistantBubble = historyFallbackAssistantBubble;
-const historyFallbackChildrenBefore = chatWindow.children.length;
 vm.runInContext(`
   renderChatEvent({
     type: 'final',
+    data: globalThis.__historyFallbackAssistantBubble.textContent,
     sessionId: 125,
     modelUsed: 'history:fallback:recent',
     answerMode: 'FALLBACK',
     evidence: []
   }, globalThis.__historyFallbackAssistantBubble);
 `, context);
-const historyFallbackRail = chatWindow.children
-  .slice(historyFallbackChildrenBefore)
+const historyFallbackRail = historyFallbackAssistantBubble.children
   .find((child) => child.dataset?.role === 'evidence' && child.dataset?.count === '0');
 assert(
   historyFallbackRail,
   `history fallback final should still expose a count-only evidence rail: ${chatWindow.children
-    .slice(historyFallbackChildrenBefore)
+    .filter((child) => child === historyFallbackAssistantBubble)
     .map((child) => JSON.stringify(child.dataset))
     .join('|')}`
 );
 const historyFallbackRailText = nodeText(historyFallbackRail);
 assert(
-  historyFallbackRailText.includes('Recent history - no external evidence') &&
+  historyFallbackRailText.includes('최근 대화 기록 기반 · 외부 검색 근거 없음') &&
     !historyFallbackRailText.includes('No evidence metadata') &&
-    historyFallbackRail.getAttribute('aria-label')?.includes('recent history'),
+    historyFallbackRail.getAttribute('aria-label')?.includes('최근 대화 기록'),
   `history fallback empty evidence rail should not look like missing evidence metadata: ${historyFallbackRailText} / ${historyFallbackRail.getAttribute('aria-label')}`
 );
 
@@ -4879,58 +4784,61 @@ const genericEmptyEvidenceAssistantBubble = fakeElement('assistant-generic-empty
 genericEmptyEvidenceAssistantBubble.textContent = 'model answer without external evidence';
 genericEmptyEvidenceAssistantBubble.parentElement = chatWindow;
 context.__genericEmptyEvidenceAssistantBubble = genericEmptyEvidenceAssistantBubble;
-const genericEmptyEvidenceChildrenBefore = chatWindow.children.length;
 vm.runInContext(`
   renderChatEvent({
     type: 'final',
+    data: globalThis.__genericEmptyEvidenceAssistantBubble.textContent,
     sessionId: 126,
     modelUsed: 'stream-model',
     answerMode: 'chat',
     evidence: []
   }, globalThis.__genericEmptyEvidenceAssistantBubble);
 `, context);
-const genericEmptyEvidenceRail = chatWindow.children
-  .slice(genericEmptyEvidenceChildrenBefore)
+const genericEmptyEvidenceRail = genericEmptyEvidenceAssistantBubble.children
   .find((child) => child.dataset?.role === 'evidence' && child.dataset?.count === '0');
 assert(
   genericEmptyEvidenceRail,
   `generic empty final should still expose a count-only evidence rail: ${chatWindow.children
-    .slice(genericEmptyEvidenceChildrenBefore)
+    .filter((child) => child === genericEmptyEvidenceAssistantBubble)
     .map((child) => JSON.stringify(child.dataset))
     .join('|')}`
 );
 const genericEmptyEvidenceRailText = nodeText(genericEmptyEvidenceRail);
   assert(
-    genericEmptyEvidenceRailText.includes('No external evidence') &&
-      !genericEmptyEvidenceRailText.includes('Evidence 0No external evidence') &&
+    genericEmptyEvidenceRailText.includes('외부 검색 근거 없음') &&
+      !genericEmptyEvidenceRailText.includes('근거 0외부 검색 근거 없음') &&
       !genericEmptyEvidenceRailText.includes('No evidence metadata') &&
       genericEmptyEvidenceRail.dataset.context === 'no-external-evidence' &&
-      genericEmptyEvidenceRail.getAttribute('aria-label')?.includes('no external evidence'),
+      genericEmptyEvidenceRail.getAttribute('aria-label')?.includes('외부 검색 근거 없음'),
     `generic empty evidence rail should describe the user-facing evidence state: ${genericEmptyEvidenceRailText} / ${genericEmptyEvidenceRail.getAttribute('aria-label')}`
   );
 
   const unknownEventAssistantBubble = fakeElement('assistant-unknown-event');
   unknownEventAssistantBubble.textContent = 'normal answer before diagnostic';
-  unknownEventAssistantBubble.parentElement = chatWindow;
+  unknownEventAssistantBubble.dataset.messageRole = 'assistant';
+  chatWindow.appendChild(unknownEventAssistantBubble);
   const unknownEventChildrenBefore = chatWindow.children.length;
   context.__unknownEventAssistantBubble = unknownEventAssistantBubble;
-  vm.runInContext(
-    "renderChatEvent({ type: 'unmapped_lane', data: ['Authorization', ':'].join('') + ' Bearer ' + 'private-token' }, globalThis.__unknownEventAssistantBubble);",
-    context
-  );
-  const unknownDiagnostic = chatWindow.children[chatWindow.children.length - 1];
+  const unknownEventCall = "renderChatEvent({ type: 'unmapped_lane', data: ['Authorization', ':'].join('') + ' Bearer ' + 'private-token' }, globalThis.__unknownEventAssistantBubble);";
+  vm.runInContext(unknownEventCall, context);
+  assert(chatWindow.children.length === unknownEventChildrenBefore &&
+    !chatWindow.querySelector('[data-role="stream-diagnostic"]'), 'default transcript must exclude unknown developer events');
+  traceFixtureToggle.checked = true;
+  vm.runInContext(unknownEventCall, context);
+  const unknownDiagnostic = chatWindow.querySelector('[data-role="stream-diagnostic"]');
   assert(
     chatWindow.children.length === unknownEventChildrenBefore + 1 &&
-      unknownDiagnostic.dataset.role === 'stream-diagnostic' &&
+      unknownDiagnostic?.parentElement?.parentElement?.parentElement?.dataset.role === 'trace' &&
       unknownDiagnostic.textContent.includes('unmapped_lane') &&
       !unknownDiagnostic.textContent.includes('Authorization') &&
       !unknownDiagnostic.textContent.includes('private-token'),
     `unknown SSE events should render compact redacted diagnostics, not disappear or leak data: ${unknownDiagnostic?.textContent}`
   );
 
+  traceFixtureToggle.checked = true;
   const traceAssistantBubble = fakeElement('assistant-trace');
 traceAssistantBubble.textContent = 'normal answer';
-traceAssistantBubble.parentElement = chatWindow;
+chatWindow.appendChild(traceAssistantBubble);
 const traceChildrenBefore = chatWindow.children.length;
 context.__traceAssistantBubble = traceAssistantBubble;
 vm.runInContext("renderChatEvent({ type: 'trace_html', html: '<details>debug trace</details>' }, globalThis.__traceAssistantBubble);", context);
@@ -4940,18 +4848,19 @@ assert(
 );
 assert(
   chatWindow.children.length === traceChildrenBefore + 1 &&
-    chatWindow.children[chatWindow.children.length - 1].dataset.role === 'trace',
+    chatWindow.children[chatWindow.children.length - 1].querySelector('[data-role="trace"]'),
   'trace_html should append a trace block after the answer'
 );
 assert(
-  chatWindow.children[chatWindow.children.length - 1].getAttribute('aria-hidden') === 'true' &&
-    chatWindow.children[chatWindow.children.length - 1].getAttribute('role') === 'presentation',
+  chatWindow.children[chatWindow.children.length - 1].querySelector('[data-role="trace"]').getAttribute('aria-live') === 'off' &&
+    chatWindow.children[chatWindow.children.length - 1].querySelector('[data-role="trace"]').dataset.liveRegion === 'excluded' &&
+    nodeText(chatWindow.children[chatWindow.children.length - 1]).includes('트레이스 표시 불가'),
   'trace_html diagnostic should stay out of the chat live-region announcement stream'
 );
 
 const traceSignalAssistantBubble = fakeElement('assistant-trace-signal');
 traceSignalAssistantBubble.textContent = 'trace signal answer';
-traceSignalAssistantBubble.parentElement = chatWindow;
+chatWindow.appendChild(traceSignalAssistantBubble);
 context.__traceSignalAssistantBubble = traceSignalAssistantBubble;
 const traceSignalChildrenBefore = chatWindow.children.length;
 vm.runInContext(`
@@ -4972,8 +4881,8 @@ vm.runInContext(`
   }, globalThis.__traceSignalAssistantBubble);
 `, context);
 const traceSignalChildren = chatWindow.children.slice(traceSignalChildrenBefore);
-const traceSignalDetail = traceSignalChildren.find((child) => child.dataset?.role === 'trace-signal-detail');
-const scoreDeltaDetail = traceSignalChildren.find((child) => child.dataset?.role === 'score-delta-detail');
+const traceSignalDetail = traceSignalAssistantBubble.parentElement.querySelector('[data-role="trace-signal-detail"]');
+const scoreDeltaDetail = traceSignalAssistantBubble.parentElement.querySelector('[data-role="score-delta-detail"]');
 const traceSignalDetailText = nodeText(traceSignalDetail);
 const scoreDeltaDetailText = nodeText(scoreDeltaDetail);
 assert(
@@ -4994,7 +4903,7 @@ assert(
 
 const canonicalTraceSignalAssistantBubble = fakeElement('assistant-canonical-trace-signal');
 canonicalTraceSignalAssistantBubble.textContent = 'canonical trace signal answer';
-canonicalTraceSignalAssistantBubble.parentElement = chatWindow;
+chatWindow.appendChild(canonicalTraceSignalAssistantBubble);
 context.__canonicalTraceSignalAssistantBubble = canonicalTraceSignalAssistantBubble;
 const canonicalTraceSignalChildrenBefore = chatWindow.children.length;
 vm.runInContext(`
@@ -5005,21 +4914,24 @@ vm.runInContext(`
     }
   }, globalThis.__canonicalTraceSignalAssistantBubble);
 `, context);
-const canonicalTraceSignalDetail = chatWindow.children
-  .slice(canonicalTraceSignalChildrenBefore)
-  .find((child) => child.dataset?.role === 'trace-signal-detail');
+const canonicalTraceSignalDetail = chatWindow.children.slice(canonicalTraceSignalChildrenBefore)
+  .flatMap((child) => child.querySelectorAll('[data-role="trace-signal-detail"]'))[0];
 const canonicalTraceSignalDetailText = nodeText(canonicalTraceSignalDetail);
 assert(
   canonicalTraceSignalDetailText.includes('request: hash:0123456789ab'),
   `canonical traceSignal payload should render its request hash: ${canonicalTraceSignalDetailText}`
 );
 
+const runtimeAssistant = fakeElement('assistant-runtime-diagnostics');
+runtimeAssistant.dataset.messageRole = 'assistant';
+chatWindow.appendChild(runtimeAssistant);
+context.__runtimeAssistant = runtimeAssistant;
 const planModeChildrenBefore = chatWindow.children.length;
 vm.runInContext(
-  "renderPlanModeCard({ route: 'transformer' }, document.getElementById('chatWindow'));",
+  "renderPlanModeCard({ route: 'transformer' }, globalThis.__runtimeAssistant);",
   context
 );
-const planModeCard = chatWindow.children[chatWindow.children.length - 1];
+const planModeCard = chatWindow.querySelector('[data-role="plan-mode"]');
 assert(
   chatWindow.children.length === planModeChildrenBefore + 1 &&
     planModeCard.dataset?.role === 'plan-mode' &&
@@ -5029,10 +4941,8 @@ assert(
   `plan-mode diagnostics should not expose raw route words as standalone chat nodes: class=${planModeCard?.className} text=${planModeCard?.textContent}`
 );
 
-const answerModeBadgeTarget = fakeElement('answer-mode-badge-target');
-context.__answerModeBadgeTarget = answerModeBadgeTarget;
-vm.runInContext("upsertAnswerModeBadge(globalThis.__answerModeBadgeTarget, 'FALLBACK_EVIDENCE');", context);
-const answerModeBadge = answerModeBadgeTarget.children[0];
+vm.runInContext("upsertAnswerModeBadge(globalThis.__runtimeAssistant, 'FALLBACK_EVIDENCE');", context);
+const answerModeBadge = chatWindow.querySelector('[data-answer-mode-badge]');
 assert(
   answerModeBadge?.dataset?.answerModeBadge === 'true' &&
     String(answerModeBadge.className || '').includes('message-debug-fx') &&
@@ -5047,7 +4957,8 @@ assert(
 
 const debugFxAssistantBubble = fakeElement('assistant-debug-fx');
 debugFxAssistantBubble.textContent = 'normal answer remains';
-debugFxAssistantBubble.parentElement = chatWindow;
+debugFxAssistantBubble.dataset.messageRole = 'assistant';
+chatWindow.appendChild(debugFxAssistantBubble);
 const debugFxChildrenBefore = chatWindow.children.length;
 context.__debugFxAssistantBubble = debugFxAssistantBubble;
 vm.runInContext(`
@@ -5088,7 +4999,7 @@ vm.runInContext(`
     }
   }, globalThis.__debugFxAssistantBubble);
 `, context);
-const debugFxTrace = chatWindow.children[chatWindow.children.length - 1];
+const debugFxTrace = chatWindow.querySelector('[data-role="debug-fx"]');
 assert(
   debugFxAssistantBubble.textContent === 'normal answer remains',
   `debug_fx should not overwrite normal answer text: ${debugFxAssistantBubble.textContent}`
@@ -5110,8 +5021,8 @@ assert(
     debugFxTrace.textContent.includes('Next inspect_ollama_runtime_capacity') &&
     !debugFxTrace.textContent.includes('private-token') &&
     !debugFxTrace.textContent.includes('Authorization') &&
-    debugFxTrace.getAttribute('aria-hidden') === 'true' &&
-    debugFxTrace.getAttribute('role') === 'presentation' &&
+    debugFxTrace.getAttribute('aria-hidden') === null &&
+    debugFxTrace.parentElement?.parentElement?.parentElement?.getAttribute('aria-live') === 'off' &&
     debugFxTrace.getAttribute('aria-label')?.includes('Debug FX: Harmony degraded:true fallback_evidence') &&
     debugFxTrace.getAttribute('aria-label')?.includes('Verification fail_soft catch judge_call_failed'),
   `debug_fx should append a redacted agent-visible operator trace: text=${debugFxTrace.textContent} aria=${debugFxTrace.getAttribute('aria-label')}`
@@ -5131,7 +5042,7 @@ vm.runInContext(`
     }
   }, globalThis.__debugFxAssistantBubble);
 `, context);
-const mlaPhaseRows = chatWindow.children.slice(debugFxChildrenBefore).filter(
+const mlaPhaseRows = chatWindow.querySelectorAll('[data-role="debug-fx"]').filter(
   (node) => node.dataset?.role === 'debug-fx' &&
     (node.dataset?.debugFxPhase === 'pre_llm' || node.dataset?.debugFxPhase === 'final')
 );
@@ -5141,6 +5052,7 @@ assert(
     mlaPhaseRows.some((node) => node.textContent.includes('MLA PRE llm timeout model_timeout')),
   `debug_fx should expose exactly one PRE and FINAL MLA row: ${mlaPhaseRows.map((node) => `${node.dataset.debugFxPhase}:${node.textContent}`).join(' | ')}`
 );
+traceFixtureToggle.checked = false;
 
 vm.runInContext(`
   renderChatEvent({
@@ -5402,13 +5314,14 @@ context.__compactProofBubble = compactProofBubble;
 vm.runInContext(`
   renderChatEvent({
     type: 'final',
+    data: globalThis.__compactProofBubble.textContent,
     modelUsed: 'agent-debug:fallback:evidence',
     pipelineSnapshot: { answerMode: 'FALLBACK_EVIDENCE' },
     evidence: []
   }, globalThis.__compactProofBubble);
 `, context);
 assert(
-  elements.get('modelStatus').textContent === 'fallback: evidence' &&
+  elements.get('modelStatus').textContent === '응답 fallback: evidence' &&
     elements.get('streamStatus').textContent === 'fallback: evidence',
   `fallback evidence final should use a readable rail label instead of raw pseudo-models: model=${elements.get('modelStatus').textContent} stream=${elements.get('streamStatus').textContent}`
 );
@@ -5641,42 +5554,31 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     `missing image UI module should still render an actionable image message: ${missingImageUiAssistant.textContent}`
   );
 
-  const eofAssistant = fakeElement('assistant-eof');
-  elements.set('assistant-eof', eofAssistant);
-  context.__streamMode = 'eof-session-only';
-  elements.get('coreStatusRail').dataset.coreStatus = 'streaming';
-  elements.get('streamStatus').textContent = 'connecting';
-  await vm.runInContext("streamChat({ message: 'eof-only' }, 'assistant-eof')", context);
-  assert(
-    elements.get('coreStatusRail').dataset.coreStatus === 'error',
-    `stream EOF without final should not look complete: ${elements.get('coreStatusRail').dataset.coreStatus}`
-  );
-  assert(
-    elements.get('streamStatus').textContent === 'empty_stream_eof' &&
-      eofAssistant.textContent.includes('Stream ended before an answer') &&
-      !eofAssistant.textContent.includes('No response received before the stream ended'),
-    `stream EOF without final should expose an empty-stream diagnostic: status=${elements.get('streamStatus').textContent} text=${eofAssistant.textContent}`
-  );
-  assert(
-    elements.get('healthStatus').dataset.status === 'warn' &&
-      elements.get('healthStatus').textContent === 'Needs attention / external proof supporting' &&
-      elements.get('healthStatus').title.includes('state:attention') &&
-      elements.get('healthStatus').title.includes('stream:empty_stream_eof'),
-    `stream EOF without final must replace responding health with terminal attention: status=${elements.get('healthStatus').dataset.status} text=${elements.get('healthStatus').textContent} raw=${elements.get('healthStatus').title}`
-  );
-
-  const completeNoFinalAssistant = fakeElement('assistant-complete-no-final');
-  elements.set('assistant-complete-no-final', completeNoFinalAssistant);
-  context.__streamMode = 'status-complete-no-final';
-  elements.get('coreStatusRail').dataset.coreStatus = 'streaming';
-  elements.get('streamStatus').textContent = 'connecting';
-  await vm.runInContext("streamChat({ message: 'complete without final' }, 'assistant-complete-no-final')", context);
-  assert(
-    elements.get('coreStatusRail').dataset.coreStatus === 'error' &&
-      elements.get('streamStatus').textContent === 'empty_stream_eof' &&
-      completeNoFinalAssistant.textContent.includes('Stream ended before an answer'),
-    `status-complete EOF without final should not become a fake done state: core=${elements.get('coreStatusRail').dataset.coreStatus} stream=${elements.get('streamStatus').textContent} text=${completeNoFinalAssistant.textContent}`
-  );
+  for (const [mode, draft] of [['eof-session-only', 'eof-only'], ['status-complete-no-final', 'complete without final']]) {
+    context.__streamMode = mode;
+    vm.runInContext('clearActiveRunIdentity(); setComposerBusy(false);', context);
+    elements.get('messageInput').value = draft;
+    const childrenBeforeEof = chatWindow.children.length;
+    const callsBeforeEof = fetchCalls.length;
+    await vm.runInContext('sendMessage()', context);
+    const eofAssistant = chatWindow.children.slice(childrenBeforeEof)
+      .find((child) => child.dataset?.speaker === 'assistant');
+    assert(
+      eofAssistant && elements.get('coreStatusRail').dataset.coreStatus === 'error' &&
+        elements.get('streamStatus').textContent === 'message_failed' &&
+        eofAssistant.dataset.failureCode === 'stream_incomplete' &&
+        eofAssistant.dataset.failureKind === 'stream_failed' &&
+        eofAssistant.dataset.failureRetryable === 'false' &&
+        elements.get('messageInput').value === draft &&
+        !fetchCalls.slice(callsBeforeEof).some((call) => call.url === '/api/chat'),
+      `EOF without a final must produce a typed failure, retain draft and avoid sync fallback: ${mode}/${JSON.stringify(eofAssistant?.dataset)}`
+    );
+    assert(
+      elements.get('healthStatus').dataset.status === 'warn' &&
+        elements.get('healthStatus').title.includes('state:attention'),
+      `EOF without a final must leave terminal attention: ${mode}/${elements.get('healthStatus').title}`
+    );
+  }
 
   const headerSessionAssistant = fakeElement('assistant-header-session');
   elements.set('assistant-header-session', headerSessionAssistant);
@@ -5685,8 +5587,8 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   await vm.runInContext("streamChat({ message: 'header session only' }, 'assistant-header-session')", context);
   assert(
     vm.runInContext('state.currentSessionId', context) === null &&
-      elements.get('modelStatus').textContent === 'header-model' &&
-      elements.get('ragStatus').textContent === 'OFF' &&
+      elements.get('modelStatus').textContent === '응답 header-model' &&
+      elements.get('ragStatus').textContent === '적용 OFF' &&
       elements.get('traceStatus').textContent === 'trace-header-222',
     `stream headers must not replace canonical SSE session identity: session=${vm.runInContext('state.currentSessionId', context)} model=${elements.get('modelStatus').textContent} rag=${elements.get('ragStatus').textContent} trace=${elements.get('traceStatus').textContent}`
   );
@@ -5742,6 +5644,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   context.__streamMode = 'open-no-data';
   context.__nowMs = 0;
   elements.get('coreStatusRail').dataset.coreStatus = 'streaming';
+  vm.runInContext("setServerStatusRailHealth('OK', 'live:OK core:OK ui:OK model:OK answer:OK proof:SUPPORTING external:SUPPORTING');", context);
   const staleStream = vm.runInContext("streamChat({ message: 'slow local model', model: 'gemma4:26b' }, 'assistant-stale')", context);
   await new Promise((resolve) => setImmediate(resolve));
   context.__nowMs = 65000;
@@ -5752,8 +5655,8 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       heartbeatFields.get('liveStream').small.textContent.includes('stream:model_wait') &&
       staleAssistant.dataset.state === 'pending' &&
       staleAssistant.dataset.waitMs === '65000' &&
-      staleAssistant.getAttribute('aria-label')?.includes('client-wait:65000ms') &&
-      staleAssistant.textContent.includes('Response still pending'),
+      staleAssistant.getAttribute('aria-label') === 'Planning' &&
+      nodeText(staleAssistant).includes('Planning'),
     `open SSE without data should expose stale model wait without fake completion or a blank bubble: stream=${elements.get('streamStatus').textContent} state=${staleAssistant.dataset.state} wait=${staleAssistant.dataset.waitMs} label=${staleAssistant.getAttribute('aria-label')} text=${staleAssistant.textContent}`
   );
   assert(
@@ -5839,7 +5742,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   assert(
     !context.__cancelOrder.includes('abort') &&
       deadlineAssistant.dataset.state === 'pending' &&
-      deadlineAssistant.textContent.includes('Response still pending') &&
+      nodeText(deadlineAssistant).includes('Planning') && deadlineAssistant.getAttribute('aria-label') === 'Planning' &&
       elements.get('coreStatusRail').dataset.coreStatus === 'streaming' &&
       elements.get('streamStatus').textContent.includes('client-wait:95000ms') &&
       elements.get('streamStatus').textContent.includes('next:stop_or_wait'),
@@ -5848,14 +5751,20 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   vm.runInContext("clearActiveStreamHeartbeat(); activeStreamAssistant = null; streamController = null; streamCancelRequested = false; streamRenderSuppressed = false;", context);
   chatWindow.children = chatWindow.children.filter((child) => child !== deadlineAssistant);
   const failSoftDeadlineMs = vm.runInContext("streamClientDeadlineMs({ message: 'slow unavailable local model' })", context);
-  const evidenceDeadlineMs = vm.runInContext("streamClientDeadlineMs({ message: 'slow evidence stream', useRag: true, searchMode: 'FORCE_DEEP' })", context);
-  const evidenceServerBudgetMs = vm.runInContext("streamServerBudgetMs({ useRag: true, searchMode: 'FORCE_DEEP' })", context);
+  const evidenceDeadlineMs = vm.runInContext("streamClientDeadlineMs({ message: 'slow evidence stream', useRag: true, executionMode: 'SELF_ASK' })", context);
+  const evidenceServerBudgetMs = vm.runInContext("streamServerBudgetMs({ useRag: true, executionMode: 'SELF_ASK' })", context);
   assert(
-    failSoftDeadlineMs === null &&
-      evidenceServerBudgetMs === 120000 &&
-      evidenceDeadlineMs === null,
-    `client deadline should be disabled for chat streams; stale wait remains visible and user-controlled: failSoft=${failSoftDeadlineMs} server=${evidenceServerBudgetMs} evidence=${evidenceDeadlineMs}`
+    failSoftDeadlineMs === 600000 &&
+      evidenceServerBudgetMs === 600000 &&
+      evidenceDeadlineMs === 600000,
+    `client and server budgets should share the bounded legacy fallback when admission meta is absent: failSoft=${failSoftDeadlineMs} server=${evidenceServerBudgetMs} evidence=${evidenceDeadlineMs}`
   );
+
+  context.__requestBudgetMs = 15321;
+  assert(vm.runInContext('streamClientDeadlineMs({})', context) === 15321 &&
+    vm.runInContext("streamServerBudgetMs({ executionMode: 'SELF_ASK' })", context) === 15321,
+    'admitted page budget must bound both client and server across search modes');
+  delete context.__requestBudgetMs;
 
   context.__streamMode = 'fallback';
   fetchCalls.length = 0;
@@ -5935,7 +5844,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   sessionModeList.children = [];
   sessionModeList.textContent = '';
   elements.get('modelSelect').value = 'gemma4:26b';
-  elements.get('searchModeSelect').value = 'AUTO';
+  elements.get('executionModeSelect').value = 'AUTO';
   elements.get('useRagToggle').checked = true;
   const hydrateChildrenBefore = chatWindow.children.length;
   context.window.location.search = '?codexSmoke=contract&debug=true';
@@ -5965,6 +5874,11 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     delete globalThis.__selectionHydrationClearCount;
   `, context);
   const hydrateCall = fetchCalls.find((call) => String(call.url).startsWith('/api/chat/sessions/321'));
+  const savedEvidenceDetail = vm.runInContext(`validateSessionDetail(321, { id: 321, settings: {},
+    messages: [{ role: 'assistant', turnId: 101, content: 'Saved answer [W1]',
+      evidence: [{ marker: 'W1', title: 'Own saved source', source: 'https://example.test/own' }] }] })`, context);
+  assert(savedEvidenceDetail?.messages[0]?.evidence?.[0]?.source === 'https://example.test/own',
+    'validated history must preserve promoted evidence on its owning assistant');
   const hydratedChildren = chatWindow.children.slice(hydrateChildrenBefore);
   assert(hydrateCall, `reload hydration should fetch restored session detail once: ${JSON.stringify(fetchCalls)}`);
   assert(
@@ -6036,9 +5950,9 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   delete context.__historicalStoppedMessages;
   assert(
     elements.get('modelSelect').value === 'gemma3:4b' &&
-      elements.get('searchModeSelect').value === 'OFF' &&
+      elements.get('executionModeSelect').value === 'STRIKE' &&
       elements.get('useRagToggle').checked === false,
-    `reload hydration should restore saved controls before next turn: model=${elements.get('modelSelect').value} search=${elements.get('searchModeSelect').value} rag=${elements.get('useRagToggle').checked}`
+    `reload hydration should restore saved controls before next turn: model=${elements.get('modelSelect').value} search=${elements.get('executionModeSelect').value} rag=${elements.get('useRagToggle').checked}`
   );
   assert(
     sessionModeList.children.some((child) => child.textContent === 'session:321 streamed -'),
@@ -6047,7 +5961,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
 
   const restoreIdentityPriorControls = {
     model: elements.get('modelSelect').value,
-    searchMode: elements.get('searchModeSelect').value,
+    executionMode: elements.get('executionModeSelect').value,
     useRag: elements.get('useRagToggle').checked,
     stored: context.window.sessionStorage.getItem('chat.controlSettings')
   };
@@ -6056,6 +5970,9 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     { label: 'missing-detail-id', identity: {} }
   ];
   for (const restoreIdentityCase of restoreIdentityCases) {
+    // Prior final events schedule an independent session-list refresh.
+    // Settle it before capturing this detail-hydration isolation baseline.
+    await vm.runInContext('sessionListRefreshInFlight || Promise.resolve()', context);
     fetchCalls.length = 0;
     chatWindow.children = [];
     chatWindow.textContent = '';
@@ -6067,13 +5984,13 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     sessionModeList.children = [];
     sessionModeList.textContent = '';
     elements.get('modelSelect').value = 'gemma4:26b';
-    elements.get('searchModeSelect').value = 'AUTO';
+    elements.get('executionModeSelect').value = 'AUTO';
     elements.get('useRagToggle').checked = true;
     vm.runInContext('syncControlStatus({ persist: false });', context);
     elements.get('traceStatus').textContent = 'restore identity baseline';
     const restoreIdentityControlsBefore = JSON.stringify({
       model: 'gemma4:26b',
-      searchMode: 'AUTO',
+      executionMode: 'AUTO',
       useRag: true,
       source: 'identity-baseline'
     });
@@ -6086,7 +6003,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     const restoreIdentityControlSurfaceBefore = JSON.stringify({
       model: elements.get('modelSelect').value,
       modelStatus: elements.get('modelStatus').textContent,
-      searchMode: elements.get('searchModeSelect').value,
+      executionMode: elements.get('executionModeSelect').value,
       searchStatus: elements.get('searchStatus').textContent,
       useRag: elements.get('useRagToggle').checked,
       ragStatus: elements.get('ragStatus').textContent
@@ -6105,7 +6022,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       modelUsed: 'gemma3:4b',
       answerMode: 'mismatched',
       traceTurnId: 'trace-mismatched',
-      settings: { model: 'gemma3:4b', searchMode: 'OFF', useRag: false }
+      settings: { model: 'gemma3:4b', executionMode: 'STRIKE', useRag: false }
     };
     const mismatchedRestoreResult = await vm.runInContext('hydrateRestoredSessionTranscript()', context);
     await new Promise((resolve) => setImmediate(resolve));
@@ -6115,7 +6032,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     const restoreIdentityControlSurfaceAfter = JSON.stringify({
       model: elements.get('modelSelect').value,
       modelStatus: elements.get('modelStatus').textContent,
-      searchMode: elements.get('searchModeSelect').value,
+      executionMode: elements.get('executionModeSelect').value,
       searchStatus: elements.get('searchStatus').textContent,
       useRag: elements.get('useRagToggle').checked,
       ragStatus: elements.get('ragStatus').textContent
@@ -6157,13 +6074,13 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   sessionModeList.children = [];
   sessionModeList.textContent = '';
   elements.get('modelSelect').value = 'gemma4:26b';
-  elements.get('searchModeSelect').value = 'AUTO';
+  elements.get('executionModeSelect').value = 'AUTO';
   elements.get('useRagToggle').checked = true;
   vm.runInContext('syncControlStatus({ persist: false });', context);
   elements.get('traceStatus').textContent = 'restore identity alias baseline';
   context.window.sessionStorage.setItem('chat.controlSettings', JSON.stringify({
     model: 'gemma4:26b',
-    searchMode: 'AUTO',
+    executionMode: 'AUTO',
     useRag: true,
     source: 'identity-alias-baseline'
   }));
@@ -6181,7 +6098,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     modelUsed: 'gemma3:4b',
     answerMode: 'canonical',
     traceTurnId: 'trace-canonical',
-    settings: { model: 'gemma3:4b', searchMode: 'OFF', useRag: false }
+    settings: { model: 'gemma3:4b', executionMode: 'STRIKE', useRag: false }
   };
   const aliasedRestoreResult = await vm.runInContext('hydrateRestoredSessionTranscript()', context);
   await new Promise((resolve) => setImmediate(resolve));
@@ -6203,13 +6120,13 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   );
   assert(
     elements.get('modelSelect').value === 'gemma3:4b' &&
-      elements.get('searchModeSelect').value === 'OFF' &&
+      elements.get('executionModeSelect').value === 'STRIKE' &&
       elements.get('useRagToggle').checked === false &&
       !aliasedRestoreCalls.some((call) => String(call.url).includes('sessionId=42') || String(call.url).includes('/stream?attach=true')),
-    `matching canonical detail id must never adopt or resume alias 42: controls=${elements.get('modelSelect').value}/${elements.get('searchModeSelect').value}/${elements.get('useRagToggle').checked} calls=${aliasedRestoreCalls.map((call) => call.url).join('|')}`
+    `matching canonical detail id must never adopt or resume alias 42: controls=${elements.get('modelSelect').value}/${elements.get('executionModeSelect').value}/${elements.get('useRagToggle').checked} calls=${aliasedRestoreCalls.map((call) => call.url).join('|')}`
   );
   elements.get('modelSelect').value = restoreIdentityPriorControls.model;
-  elements.get('searchModeSelect').value = restoreIdentityPriorControls.searchMode;
+  elements.get('executionModeSelect').value = restoreIdentityPriorControls.executionMode;
   elements.get('useRagToggle').checked = restoreIdentityPriorControls.useRag;
   if (restoreIdentityPriorControls.stored === null) {
     context.window.sessionStorage.removeItem('chat.controlSettings');
@@ -6248,6 +6165,47 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     context.window.sessionStorage.getItem('chat.activeRun') === null,
     `terminal replay should clear the active-run capability: ${context.window.sessionStorage.getItem('chat.activeRun')}`
   );
+
+  for (const visibleFinal of ['missing', 'hydrated', 'live', 'old-run']) {
+    fetchCalls.length = 0;
+    chatWindow.children = [];
+    chatWindow.textContent = '';
+    context.__sessionHydrationDetail = {
+      id: 321,
+      messages: [
+        { id: 20, role: 'user', content: 'synthetic upload turn' },
+        { id: 21, role: 'assistant', content: 'synthetic committed answer' }
+      ]
+    };
+    context.__runStateResponse = { persisted: true, currentRun: true, lastAssistant: 'synthetic committed answer' };
+    vm.runInContext(`{
+      state.currentSessionId = 321;
+      rememberActiveRunIdentity(321, 'run-persisted-321');
+      appendMessage('user', 'synthetic upload turn').dataset.turnId = '20';
+      const visibleFinal = '${visibleFinal}';
+      if (visibleFinal === 'hydrated') {
+        appendMessage('assistant', 'synthetic committed answer').dataset.turnId = '21';
+      } else if (visibleFinal === 'live' || visibleFinal === 'old-run') {
+        const node = appendMessage('assistant', '');
+        if (visibleFinal === 'old-run') rememberActiveRunIdentity(321, 'older-run-321');
+        renderChatEvent({ type: 'final', sessionId: 321, data: 'synthetic committed answer' },
+          node, 'final', activeRunIdentitySnapshot());
+        if (visibleFinal === 'old-run') rememberActiveRunIdentity(321, 'run-persisted-321');
+      }
+    }`, context);
+    assert(await vm.runInContext('resumeStoredRunIfNeeded(321)', context));
+    assert(chatWindow.children.filter(node => node.dataset.turnId === '21').length === 1,
+      'the durable answer must render exactly once when an exact run is already persisted');
+    assert(chatWindow.children.filter(node => node.dataset.speaker === 'assistant').length
+      === (visibleFinal === 'old-run' ? 2 : 1),
+      'an exact live final must be reconciled, and an older run with the same text must stay separate');
+    const detailIndex = fetchCalls.findIndex(call => call.url.includes('/api/chat/sessions/321'));
+    const ackIndex = fetchCalls.findIndex(call => call.url === '/api/chat/ack');
+    assert(detailIndex >= 0 && ackIndex > detailIndex, 'recovery ACK follows authorized transcript read-back');
+  }
+  delete context.__sessionHydrationDetail;
+  chatWindow.children = [];
+  chatWindow.textContent = '';
 
   fetchCalls.length = 0;
   context.__deferRunStateResponse = true;
@@ -6366,8 +6324,9 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   );
   assert(
     reloadStreamBody.model === 'gemma3:4b' &&
-      reloadStreamBody.searchMode === 'OFF' &&
-      reloadStreamBody.useWebSearch === false &&
+      reloadStreamBody.executionMode === 'STRIKE' &&
+      !Object.hasOwn(reloadStreamBody, 'searchMode') &&
+      !Object.hasOwn(reloadStreamBody, 'useWebSearch') &&
       reloadStreamBody.useRag === false,
     `next-turn stream payload should preserve restored controls after reload: ${reloadStreamCall?.body}`
   );
@@ -6377,24 +6336,24 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   );
 
   elements.get('modelSelect').value = 'qwen3:30b';
-  elements.get('searchModeSelect').value = 'FORCE_DEEP';
+  elements.get('executionModeSelect').value = 'SELF_ASK';
   elements.get('useRagToggle').checked = true;
   elements.get('modelSelect').listeners.change();
-  elements.get('searchModeSelect').listeners.change();
+  elements.get('executionModeSelect').listeners.change();
   elements.get('useRagToggle').listeners.change();
   elements.get('modelSelect').value = 'gemma4:26b';
-  elements.get('searchModeSelect').value = 'AUTO';
+  elements.get('executionModeSelect').value = 'AUTO';
   elements.get('useRagToggle').checked = false;
   context.window.sessionStorage.setItem('chat.currentSessionId', '321');
   vm.runInContext('state.currentSessionId = 321; restoredSessionHydrated = false; restoreStoredControlSettings();', context);
   await vm.runInContext('hydrateRestoredSessionTranscript()', context);
   assert(
     elements.get('modelSelect').value === 'qwen3:30b' &&
-      elements.get('searchModeSelect').value === 'FORCE_DEEP' &&
+      elements.get('executionModeSelect').value === 'SELF_ASK' &&
       elements.get('useRagToggle').checked === true &&
-      elements.get('searchStatus').textContent === 'DEEP' &&
-      elements.get('ragStatus').textContent === 'ON',
-    `user-updated controls should survive reload hydration: model=${elements.get('modelSelect').value} search=${elements.get('searchModeSelect').value} rag=${elements.get('useRagToggle').checked} rail=${elements.get('searchStatus').textContent}/${elements.get('ragStatus').textContent}`
+      elements.get('searchStatus').textContent === '자동 판단' &&
+      elements.get('ragStatus').textContent === '요청 ON',
+    `user-updated controls should survive reload hydration: model=${elements.get('modelSelect').value} search=${elements.get('executionModeSelect').value} rag=${elements.get('useRagToggle').checked} rail=${elements.get('searchStatus').textContent}/${elements.get('ragStatus').textContent}`
   );
 
   chatWindow.children = [];
@@ -6412,7 +6371,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   );
   const newChatStartedDuringHydration = vm.runInContext('startNewChatSession()', context);
   elements.get('modelSelect').value = 'qwen3:30b';
-  elements.get('searchModeSelect').value = 'FORCE_DEEP';
+  elements.get('executionModeSelect').value = 'SELF_ASK';
   elements.get('useRagToggle').checked = true;
   context.__resolveSessionHydration();
   await staleHydration;
@@ -6425,9 +6384,9 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       chatWindow.children.length === 0 &&
       sessionModeList.children.length === 0 &&
       elements.get('modelSelect').value === 'qwen3:30b' &&
-      elements.get('searchModeSelect').value === 'FORCE_DEEP' &&
+      elements.get('executionModeSelect').value === 'SELF_ASK' &&
       elements.get('useRagToggle').checked === true,
-    `late restored-session hydration must not resurrect a discarded chat: session=${vm.runInContext('state.currentSessionId', context)} stored=${context.window.sessionStorage.getItem('chat.currentSessionId')} messages=${chatWindow.children.length} modes=${sessionModeList.children.length} controls=${elements.get('modelSelect').value}/${elements.get('searchModeSelect').value}/${elements.get('useRagToggle').checked}`
+    `late restored-session hydration must not resurrect a discarded chat: session=${vm.runInContext('state.currentSessionId', context)} stored=${context.window.sessionStorage.getItem('chat.currentSessionId')} messages=${chatWindow.children.length} modes=${sessionModeList.children.length} controls=${elements.get('modelSelect').value}/${elements.get('executionModeSelect').value}/${elements.get('useRagToggle').checked}`
   );
 
   chatWindow.children = [];
@@ -6449,7 +6408,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   const newerSessionSelectionCard = installSelectionEntropyCard(newerSessionMessage);
   assert(newerSessionSelectionCard, 'stale hydration precondition must install a newer-session selection card');
   elements.get('modelSelect').value = 'qwen3:30b';
-  elements.get('searchModeSelect').value = 'FORCE_DEEP';
+  elements.get('executionModeSelect').value = 'SELF_ASK';
   elements.get('useRagToggle').checked = true;
   context.__resolveSessionHydration();
   await supersededHydration;
@@ -6457,13 +6416,14 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     vm.runInContext('state.currentSessionId', context) === 654 &&
       context.window.sessionStorage.getItem('chat.currentSessionId') === '654' &&
       chatWindow.children.length === 1 &&
-      chatWindow.children[0].textContent === 'newer session turn' &&
+      chatWindow.children[0] === newerSessionMessage &&
+      newerSessionMessage.textContent === 'newer session turn' + newerSessionSelectionCard.textContent &&
       newerSessionMessage.querySelector('[data-selection-entropy-card]') === newerSessionSelectionCard &&
       !sessionModeList.children.some((child) => child.textContent.startsWith('session:321 ')) &&
       elements.get('modelSelect').value === 'qwen3:30b' &&
-      elements.get('searchModeSelect').value === 'FORCE_DEEP' &&
+      elements.get('executionModeSelect').value === 'SELF_ASK' &&
       elements.get('useRagToggle').checked === true,
-    `late hydration must not replace a newer active session: session=${vm.runInContext('state.currentSessionId', context)} stored=${context.window.sessionStorage.getItem('chat.currentSessionId')} messages=${chatWindow.children.map((child) => child.textContent).join('|')} modes=${sessionModeList.children.map((child) => child.textContent).join('|')} controls=${elements.get('modelSelect').value}/${elements.get('searchModeSelect').value}/${elements.get('useRagToggle').checked}`
+    `late hydration must not replace a newer active session: session=${vm.runInContext('state.currentSessionId', context)} stored=${context.window.sessionStorage.getItem('chat.currentSessionId')} messages=${chatWindow.children.map((child) => child.textContent).join('|')} modes=${sessionModeList.children.map((child) => child.textContent).join('|')} controls=${elements.get('modelSelect').value}/${elements.get('executionModeSelect').value}/${elements.get('useRagToggle').checked}`
   );
 
   chatWindow.children = [];
@@ -6504,7 +6464,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   sameSessionLiveTurn.textContent = 'same session live turn';
   chatWindow.appendChild(sameSessionLiveTurn);
   elements.get('modelSelect').value = 'qwen3:30b';
-  elements.get('searchModeSelect').value = 'FORCE_DEEP';
+  elements.get('executionModeSelect').value = 'SELF_ASK';
   elements.get('useRagToggle').checked = true;
   context.__resolveSessionHydration();
   await sameSessionHydration;
@@ -6515,9 +6475,9 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       chatWindow.children[0].textContent === 'same session live turn' &&
       sessionModeList.children.length === 0 &&
       elements.get('modelSelect').value === 'qwen3:30b' &&
-      elements.get('searchModeSelect').value === 'FORCE_DEEP' &&
+      elements.get('executionModeSelect').value === 'SELF_ASK' &&
       elements.get('useRagToggle').checked === true,
-    `late hydration must not mutate a same-session live turn: messages=${chatWindow.children.map((child) => child.textContent).join('|')} modes=${sessionModeList.children.map((child) => child.textContent).join('|')} controls=${elements.get('modelSelect').value}/${elements.get('searchModeSelect').value}/${elements.get('useRagToggle').checked}`
+    `late hydration must not mutate a same-session live turn: messages=${chatWindow.children.map((child) => child.textContent).join('|')} modes=${sessionModeList.children.map((child) => child.textContent).join('|')} controls=${elements.get('modelSelect').value}/${elements.get('executionModeSelect').value}/${elements.get('useRagToggle').checked}`
   );
 
   chatWindow.children = [];
@@ -6558,7 +6518,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   sameSessionJsonLiveTurn.textContent = 'same session during json';
   chatWindow.appendChild(sameSessionJsonLiveTurn);
   elements.get('modelSelect').value = 'qwen3:30b';
-  elements.get('searchModeSelect').value = 'FORCE_DEEP';
+  elements.get('executionModeSelect').value = 'SELF_ASK';
   elements.get('useRagToggle').checked = true;
   context.__resolveSessionHydrationJson();
   await sameSessionJsonHydration;
@@ -6569,9 +6529,9 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       chatWindow.children[0].textContent === 'same session during json' &&
       sessionModeList.children.length === 0 &&
       elements.get('modelSelect').value === 'qwen3:30b' &&
-      elements.get('searchModeSelect').value === 'FORCE_DEEP' &&
+      elements.get('executionModeSelect').value === 'SELF_ASK' &&
       elements.get('useRagToggle').checked === true,
-    `late hydration JSON must not mutate a same-session live turn: messages=${chatWindow.children.map((child) => child.textContent).join('|')} modes=${sessionModeList.children.map((child) => child.textContent).join('|')} controls=${elements.get('modelSelect').value}/${elements.get('searchModeSelect').value}/${elements.get('useRagToggle').checked}`
+    `late hydration JSON must not mutate a same-session live turn: messages=${chatWindow.children.map((child) => child.textContent).join('|')} modes=${sessionModeList.children.map((child) => child.textContent).join('|')} controls=${elements.get('modelSelect').value}/${elements.get('executionModeSelect').value}/${elements.get('useRagToggle').checked}`
   );
   context.__deferSessionHydrationStatus = null;
   delete context.__resolveSessionHydration;
@@ -6580,9 +6540,10 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   vm.runInContext("state.currentSessionId = 123;", context);
   fetchCalls.length = 0;
   elements.get('modelSelect').value = 'qwen3:8b';
-  elements.get('searchModeSelect').value = 'OFF';
+  elements.get('executionModeSelect').value = 'STRIKE';
   elements.get('useRagToggle').checked = false;
   elements.get('messageInput').value = 'ordinary local model turn';
+  context.__requestBudgetMs = 90000;
   await vm.runInContext("sendMessage({ preventDefault() {} })", context);
   const ordinaryStreamCall = fetchCalls.find((call) => call.url.includes('/api/chat/stream'));
   const ordinaryBudgetMs = Number(fetchHeader(ordinaryStreamCall, 'x-budget-ms') || 0);
@@ -6590,11 +6551,12 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     ordinaryBudgetMs === 90000,
     `ordinary stream call should request the verified bounded server budget for a local model response: ${JSON.stringify(ordinaryStreamCall?.headers)}`
   );
+  delete context.__requestBudgetMs;
 
   context.window.sessionStorage.clear();
   vm.runInContext("state.currentSessionId = 123;", context);
   fetchCalls.length = 0;
-  elements.get('searchModeSelect').value = 'FORCE_DEEP';
+  elements.get('executionModeSelect').value = 'SELF_ASK';
   elements.get('useRagToggle').checked = true;
   elements.get('messageInput').value = 'final only next turn question';
   await vm.runInContext("sendMessage({ preventDefault() {} })", context);
@@ -6704,9 +6666,11 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   assert(streamCall?.headers?.['X-CSRF-TOKEN'] === 'csrf-token-123', `stream POST did not include CSRF header: ${JSON.stringify(streamCall?.headers)}`);
   const failedStreamNodes = chatWindow.children.slice(failedStreamChildrenBefore);
   const failedStreamUser = failedStreamNodes.find((child) => child.textContent === 'stream unavailable question');
-  const failedStreamAssistant = failedStreamNodes.find((child) => child.textContent === 'message_failed');
+  const failedStreamAssistant = failedStreamNodes.find((child) => child.dataset?.speaker === 'assistant' &&
+    child.dataset?.state === 'error');
   assert(
-    failedStreamAssistant && !fetchCalls.some((call) => call.url === '/api/chat'),
+    failedStreamAssistant?.dataset?.ariaText === '서버가 일시적으로 응답할 수 없습니다. 질문은 입력창에 유지됩니다.' &&
+      !fetchCalls.some((call) => call.url === '/api/chat'),
     `ambiguous stream failure must not start sync generation: ${fetchCalls.map((call) => call.url).join('|')}`
   );
   assert(
@@ -6741,7 +6705,8 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     emptyStreamAnswerEventsAfter === emptyStreamAnswerEventsBefore &&
       emptyStreamSyncRequestsAfter === emptyStreamSyncRequestsBefore &&
       emptyStreamAssistant?.dataset?.state === 'error' &&
-      emptyStreamAssistant.textContent.includes('Stream ended before an answer'),
+      emptyStreamAssistant.dataset.failureCode === 'stream_incomplete' &&
+      emptyStreamAssistant.dataset.ariaText === '응답이 완료되지 않았습니다. 수신한 내용과 질문은 유지됩니다. 대화 기록에서 완료 여부를 확인해 주세요.',
     `empty SSE must fail visibly without answer dispatch or duplicate sync generation: children=${emptyStreamChildren.length} answers=${emptyStreamAnswerEventsBefore}->${emptyStreamAnswerEventsAfter} sync=${emptyStreamSyncRequestsBefore}->${emptyStreamSyncRequestsAfter} calls=${fetchCalls.map((call) => call.url).join('|')} state=${emptyStreamAssistant?.dataset?.state} text=${emptyStreamAssistant?.textContent}`
   );
 
@@ -6759,7 +6724,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   const terminalErrorAnswerEventsAfter = dispatchedEvents.filter((event) => event.type === 'brain-state:answer').length;
   const terminalErrorSyncRequestsAfter = fetchCalls.filter((call) => call.url === '/api/chat').length;
   assert(
-    terminalErrorAssistant?.dataset?.state === 'error' && terminalErrorAssistant.textContent === 'message_failed',
+    terminalErrorAssistant?.dataset?.state === 'error' && terminalErrorAssistant.dataset?.ariaText === EXPECTED_STREAM_FAILURE,
     `terminal SSE error should own the assistant bubble: state=${terminalErrorAssistant?.dataset?.state} text=${terminalErrorAssistant?.textContent} id=${terminalErrorAssistant?.id} idMatches=${findNodesById(chatWindow, terminalErrorAssistant?.id).length}`
   );
   assert(
@@ -6783,7 +6748,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   const sameChunkTerminalAssistant = sameChunkTerminalChildren.find((child) => child?.dataset?.speaker === 'assistant');
   assert(
     sameChunkTerminalAssistant?.dataset?.state === 'error' &&
-      sameChunkTerminalAssistant.textContent === 'message_failed' &&
+      sameChunkTerminalAssistant.dataset?.ariaText === EXPECTED_STREAM_FAILURE &&
       !sameChunkTerminalChildren.some((child) => nodeText(child).includes('SAME_CHUNK_FINAL_MUST_NOT_RENDER')),
     `same-chunk terminal SSE error must suppress a later final data line: state=${sameChunkTerminalAssistant?.dataset?.state} text=${sameChunkTerminalAssistant?.textContent} all=${sameChunkTerminalChildren.map(nodeText).join('|')}`
   );
@@ -6800,7 +6765,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   const sameMillisecondChildren = chatWindow.children.slice(sameMillisecondChildrenBefore);
   const sameMillisecondAssistant = sameMillisecondChildren.find((child) => child?.dataset?.speaker === 'assistant');
   assert(
-    sameMillisecondAssistant?.dataset?.state === 'error' && sameMillisecondAssistant.textContent === 'message_failed',
+    sameMillisecondAssistant?.dataset?.state === 'error' && sameMillisecondAssistant.dataset?.ariaText === EXPECTED_STREAM_FAILURE,
     `same-millisecond terminal errors must keep distinct active assistants: state=${sameMillisecondAssistant?.dataset?.state} text=${sameMillisecondAssistant?.textContent} firstId=${terminalErrorAssistant?.id} secondId=${sameMillisecondAssistant?.id}`
   );
   assert(
@@ -6829,7 +6794,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       missingSessionSyncRequestsAfter.length === missingSessionSyncRequestsBefore &&
       missingSessionAssistants.length === 1 &&
       missingSessionAssistants[0]?.dataset?.state === 'error' &&
-      missingSessionAssistants[0]?.textContent === 'message_failed' &&
+      missingSessionAssistants[0]?.dataset?.ariaText === EXPECTED_SERVICE_FAILURE &&
       vm.runInContext('state.currentSessionId', context) === 42,
     `fresh stream failure must issue one stream request without reusing a stale answer or starting sync, and must preserve the seeded session: children=${missingSessionChildren.length} assistants=${missingSessionAssistants.length} answers=${missingSessionAnswerEventsBefore}->${missingSessionAnswerEventsAfter.length} stream=${missingSessionStreamRequestsBefore}->${missingSessionStreamRequestsAfter.length} sync=${missingSessionSyncRequestsBefore}->${missingSessionSyncRequestsAfter.length} session=${vm.runInContext('state.currentSessionId', context)}`
   );
@@ -6873,10 +6838,10 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   );
   assert(
     chatWindow.getAttribute('aria-busy') === 'true' &&
-      elements.get('sendBtn').getAttribute('aria-label') === 'Sending message' &&
-      elements.get('sendBtn').textContent === 'Sending' &&
-      elements.get('stopBtn').getAttribute('aria-label') === 'Stop streaming response' &&
-      elements.get('stopBtn').textContent === 'Stop' &&
+      elements.get('sendBtn').getAttribute('aria-label') === '후속 질문 대기열에 추가' &&
+      elements.get('sendBtn').textContent === '↑' &&
+      elements.get('stopBtn').getAttribute('aria-label') === '답변 생성 중지' &&
+      elements.get('stopBtn').textContent === '■' &&
       elements.get('stopBtn').hidden === false &&
       elements.get('stopBtn').style.display === '',
     `send start should expose composer busy state: busy=${chatWindow.getAttribute('aria-busy')} send=${elements.get('sendBtn').getAttribute('aria-label')}/${elements.get('sendBtn').textContent} stop=${elements.get('stopBtn').getAttribute('aria-label')}/${elements.get('stopBtn').textContent}/${elements.get('stopBtn').hidden}/${elements.get('stopBtn').style.display}`
@@ -6890,17 +6855,17 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     pendingAssistant?.dataset?.speaker === 'assistant' &&
       pendingAssistant?.dataset?.state === 'pending' &&
       pendingAssistant.getAttribute('role') === 'article' &&
-      pendingAssistant.getAttribute('aria-label') === 'Assistant response pending',
+      pendingAssistant.getAttribute('aria-label') === 'Planning',
     `pending assistant bubble should expose speaker and pending state: speaker=${pendingAssistant?.dataset?.speaker} state=${pendingAssistant?.dataset?.state} role=${pendingAssistant?.getAttribute('role')} label=${pendingAssistant?.getAttribute('aria-label')}`
   );
   context.__resolvePendingStream();
   await pendingSend;
   assert(
     chatWindow.getAttribute('aria-busy') === 'false' &&
-      elements.get('sendBtn').getAttribute('aria-label') === 'Send message' &&
-      elements.get('sendBtn').textContent === 'Send' &&
-      elements.get('stopBtn').getAttribute('aria-label') === 'Stop response' &&
-      elements.get('stopBtn').textContent === 'Stop' &&
+      elements.get('sendBtn').getAttribute('aria-label') === '질문 전송' &&
+      elements.get('sendBtn').textContent === '↑' &&
+      elements.get('stopBtn').getAttribute('aria-label') === '답변 중지' &&
+      elements.get('stopBtn').textContent === '■' &&
       elements.get('stopBtn').hidden === true &&
       elements.get('stopBtn').style.display === 'none',
     `send completion should clear composer busy state: busy=${chatWindow.getAttribute('aria-busy')} send=${elements.get('sendBtn').getAttribute('aria-label')}/${elements.get('sendBtn').textContent} stop=${elements.get('stopBtn').getAttribute('aria-label')}/${elements.get('stopBtn').textContent}/${elements.get('stopBtn').hidden}/${elements.get('stopBtn').style.display}`
@@ -6996,21 +6961,140 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     `Stop before token must skip ACK, retain control, then exact-cancel before abort: kept=${keptControlBeforeToken} body=${exactLateCancel?.body} order=${context.__cancelOrder.join('|')} calls=${fetchCalls.map((call) => call.url).join('|')}`
   );
 
-  const originalChatWindowQuerySelector = chatWindow.querySelector;
-  chatWindow.querySelector = (selector) => {
-    if (selector === '[data-role="transformer-core-rail"]') {
-      return chatWindow.children.find((child) => child?.dataset?.role === 'transformer-core-rail') || null;
-    }
-    return originalChatWindowQuerySelector.call(chatWindow, selector);
-  };
+  fetchCalls.length = 0;
+  context.__streamMode = 'deferred-session-token';
+  context.__cancelOrder = [];
+  vm.runInContext('state.currentSessionId = 732; clearActiveRunIdentity();', context);
+  elements.get('messageInput').value = 'search Stop without arriving capability';
+  const neverTokenSend = vm.runInContext('sendMessage()', context);
+  await new Promise((resolve) => setImmediate(resolve));
+  const neverTokenHeartbeat = vm.runInContext('activeStreamHeartbeatTimer', context);
+  elements.get('stopBtn').click();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert(intervalCallbacks.has(neverTokenHeartbeat),
+    'Stop awaiting capability must retain the only bounded transport deadline');
+  context.__nowMs = (context.__nowMs || 0) + 5001;
+  intervalCallbacks.get(neverTokenHeartbeat)?.();
+  let neverTokenSettled = false;
+  neverTokenSend.then(() => { neverTokenSettled = true; });
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert(neverTokenSettled && !elements.get('messageInput').disabled &&
+    !vm.runInContext('sendMessageInFlight', context) &&
+    !fetchCalls.some(call => call.url === '/api/chat/cancel' || call.url === '/api/chat/ack'),
+    'token-never transport deadline must settle without fabricating a server cancellation or ACK');
+  await neverTokenSend;
+  assert(vm.runInContext('pendingStopBeforeToken?.unresolved === true', context) && elements.get('sendBtn').disabled,
+    `an unknown original request must fence a new same-session generation: pending=${vm.runInContext('Boolean(pendingStopBeforeToken)', context)} unresolved=${vm.runInContext('pendingStopBeforeToken?.unresolved', context)} sendDisabled=${elements.get('sendBtn').disabled}`);
+  const unknownDispatchCount = fetchCalls.filter(call => call.url.includes('/api/chat/stream')).length;
+  assert(vm.runInContext('sessionSelectionBusy()', context) &&
+    vm.runInContext('startNewChatSession()', context) === false &&
+    vm.runInContext('state.currentSessionId', context) === 732,
+    'an unresolved original receipt must retain its session until terminal reconciliation');
+  elements.get('messageInput').value = 'must remain fenced';
+  await vm.runInContext('sendMessage()', context);
+  assert(fetchCalls.filter(call => call.url.includes('/api/chat/stream')).length === unknownDispatchCount,
+    'receipt lookup miss must not issue a new key or generation');
+  const originalReceiptKey = fetchHeader(fetchCalls.find(call => call.url.includes('/api/chat/stream')), 'idempotency-key');
+  context.__runStateResponse = { runToken: 'run-732-original', runStatus: 'cancelling', terminal: false, running: false };
+  elements.get('stopBtn').click();
+  for (let tick = 0; tick < 6; tick += 1) await new Promise(resolve => setImmediate(resolve));
+  assert(vm.runInContext('pendingStopBeforeToken?.unresolved === true', context),
+    'accepted cancel with unobserved terminal must retain the fence');
+  context.__cancelResponse = { cancelled: false, reason: 'already_terminal' };
+  context.__runStateResponse = { runToken: 'run-732-original', runStatus: 'cancelled', terminal: true, running: false };
+  elements.get('stopBtn').click();
+  for (let tick = 0; tick < 6; tick += 1) await new Promise(resolve => setImmediate(resolve));
+  const receiptLookup = fetchCalls.find(call => call.url === '/api/chat/state?sessionId=732' && fetchHeader(call, 'idempotency-key'));
+  const receiptCancel = fetchCalls.find(call => call.url === '/api/chat/cancel');
+  assert(receiptLookup && fetchHeader(receiptLookup, 'idempotency-key') === originalReceiptKey &&
+    JSON.parse(receiptCancel?.body || '{}').runToken === 'run-732-original' &&
+    vm.runInContext('pendingStopBeforeToken === null', context),
+    'a late registered request must recover only its original receipt, exact-cancel, and observe terminal');
+  context.__runStateResponse = null;
+  context.__cancelResponse = null;
+  context.__streamMode = 'fallback';
+  const beforeCancelWaitMessages = chatWindow.children.length;
+  elements.get('messageInput').value = 'draft waiting for cancellation';
+  vm.runInContext(`
+    pendingStopBeforeToken = { unresolved: false };
+    streamCancelInFlight = new Promise(resolve => { globalThis.__resolveCancelWait = resolve; });
+  `, context);
+  const cancelWaitSend = vm.runInContext('sendMessage()', context);
+  await new Promise(resolve => setImmediate(resolve));
+  vm.runInContext('pendingStopBeforeToken.unresolved = true; globalThis.__resolveCancelWait(false);', context);
+  await cancelWaitSend;
+  assert(fetchCalls.filter(call => call.url.includes('/api/chat/stream')).length === unknownDispatchCount &&
+    chatWindow.children.length === beforeCancelWaitMessages &&
+    elements.get('messageInput').value === 'draft waiting for cancellation',
+    'Send awaiting cancellation must recheck the original receipt before dispatch or transcript mutation');
+  vm.runInContext('pendingStopBeforeToken = null; streamCancelInFlight = null;', context);
+  elements.get('messageInput').value = 'R2 after confirmed original terminal';
+  await vm.runInContext('sendMessage()', context);
+  assert(fetchCalls.filter(call => call.url.includes('/api/chat/stream')).length === unknownDispatchCount + 1,
+    'confirmed R1 terminal must allow exactly one R2 without reload');
+
+  fetchCalls.length = 0;
+  context.__streamMode = 'keepalive-before-token';
+  vm.runInContext('clearActiveRunIdentity(); state.currentSessionId = 733;', context);
+  elements.get('messageInput').value = 'search keepalive without capability';
+  const keepaliveSend = vm.runInContext('sendMessage()', context);
+  await new Promise(resolve => setImmediate(resolve));
+  elements.get('stopBtn').click();
+  await new Promise(resolve => setImmediate(resolve));
+  const keepaliveHeartbeat = vm.runInContext('activeStreamHeartbeatTimer', context);
+  const elapsedBudget = vm.runInContext('streamClientDeadlineMs({})', context);
+  for (let tick = 0; tick < 4; tick += 1) {
+    context.__nowMs += Math.ceil(elapsedBudget / 4) + 1;
+    context.__releaseKeepalive?.();
+    await new Promise(resolve => setImmediate(resolve));
+    intervalCallbacks.get(keepaliveHeartbeat)?.();
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  let keepaliveSettled = false;
+  keepaliveSend.then(() => { keepaliveSettled = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert(keepaliveSettled, 'keepalive bytes must not extend the elapsed request budget after Stop');
+  await keepaliveSend;
+  assert(vm.runInContext('pendingStopBeforeToken?.unresolved === true', context),
+    'elapsed deadline alone is not backend-terminal proof');
+  // Isolate subsequent existing scenarios; no product path clears an unknown receipt.
+  vm.runInContext('pendingStopBeforeToken = null; clearActiveRunIdentity(); syncSendButtonState();', context);
+
+  for (const oldType of ['error', 'final']) {
+    context.__streamMode = 'deferred-terminal';
+    context.__oldTerminalType = oldType;
+    const oldAssistant = fakeElement(`old-terminal-${oldType}`);
+    const newAssistant = fakeElement(`new-terminal-${oldType}`);
+    elements.set(oldAssistant.id, oldAssistant);
+    elements.set(newAssistant.id, newAssistant);
+    vm.runInContext('activeStreamAssistant = null; streamController = null; clearActiveRunIdentity();', context);
+    const oldStream = vm.runInContext(`streamChat({ message: 'R1' }, '${oldAssistant.id}')`, context)
+      .catch(error => error);
+    await new Promise(resolve => setImmediate(resolve));
+    vm.runInContext(`activeStreamAssistant = document.getElementById('${newAssistant.id}');
+      streamController = new AbortController(); rememberActiveRunIdentity(735, 'run-735-new');`, context);
+    const acknowledgementsBeforeOldEvent = fetchCalls.filter(call => call.url === '/api/chat/ack').length;
+    context.__releaseOldTerminal();
+    await oldStream;
+    assert(vm.runInContext(`activeRunToken === 'run-735-new' && activeSessionId === 735 &&
+      activeStreamAssistant === document.getElementById('${newAssistant.id}') && !streamController.signal.aborted`, context) &&
+      fetchCalls.filter(call => call.url === '/api/chat/ack').length === acknowledgementsBeforeOldEvent &&
+      !nodeText(newAssistant).includes('old terminal'),
+      `late R1 ${oldType} must not clear, ACK, abort or render into R2`);
+  }
+  vm.runInContext('activeStreamAssistant = null; streamController = null; clearActiveRunIdentity();', context);
+
+  traceFixtureToggle.checked = true;
   const priorTransformerRail = vm.runInContext(
-    "renderTransformerCoreRail(document.getElementById('chatWindow'), [{ label: 'Intake', status: 'done' }, { label: 'Stream', status: 'done' }], { status: 'done' })",
+    "renderTransformerCoreRail(appendMessage('assistant', 'previous answer'), [{ label: 'Intake', status: 'done' }, { label: 'Stream', status: 'done' }], { status: 'done' })",
     context
   );
   const priorTransformerRailText = nodeText(priorTransformerRail);
+  traceFixtureToggle.checked = false;
   assert(
-    priorTransformerRail.getAttribute('aria-hidden') === 'true' &&
-      priorTransformerRail.getAttribute('role') === 'presentation',
+    priorTransformerRail.getAttribute('aria-hidden') === null &&
+      priorTransformerRail.parentElement?.parentElement?.parentElement?.getAttribute('aria-live') === 'off',
     `transformer rail should be hidden from live-region announcements: hidden=${priorTransformerRail.getAttribute('aria-hidden')} role=${priorTransformerRail.getAttribute('role')}`
   );
 
@@ -7020,9 +7104,10 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   elements.get('messageInput').value = 'stop state question';
   const stoppedSend = vm.runInContext("sendMessage({ preventDefault() {} })", context);
   await new Promise((resolve) => setImmediate(resolve));
-  const stoppedAssistant = chatWindow.children.at(-1);
+  const stoppedAssistant = chatWindow.children.findLast((child) => child?.dataset?.speaker === 'assistant');
   elements.get('traceStatus').textContent = 'transformer';
   vm.runInContext("activeSessionId = 42; activeRunToken = 'run-42-stop'; state.currentSessionId = 42;", context);
+  traceFixtureToggle.checked = true;
   elements.get('stopBtn').click();
   context.__rejectPendingStream();
   await stoppedSend;
@@ -7046,11 +7131,11 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     elements.get('traceStatus').textContent === 'cancelled',
     `stop should clear active transformer trace rail: trace=${elements.get('traceStatus').textContent}`
   );
-  const stoppedRail = chatWindow.children.filter((child) => child?.dataset?.role === 'transformer-core-rail').at(-1);
+  const stoppedRail = stoppedAssistant?.__transformerCoreRail;
   const stoppedRailText = nodeText(stoppedRail);
-  const stoppedRails = chatWindow.children.filter((child) => child?.dataset?.role === 'transformer-core-rail');
+  const stoppedRails = chatWindow.querySelectorAll('[data-role="transformer-core-rail"]');
   const stoppedAssistantIndex = chatWindow.children.indexOf(stoppedAssistant);
-  const stoppedRailIndex = chatWindow.children.indexOf(stoppedRail);
+  const stoppedRailIndex = chatWindow.children.indexOf(stoppedRail?.parentElement?.parentElement?.parentElement?.parentElement);
   assert(
     stoppedRails.length >= 2 &&
       priorTransformerRail !== stoppedRail &&
@@ -7066,7 +7151,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       !stoppedRailText.includes('Intakestopped'),
     `stopped transformer rail should keep readable label/value separators: ${stoppedRailText}`
   );
-  chatWindow.querySelector = originalChatWindowQuerySelector;
+  traceFixtureToggle.checked = false;
   context.__deferCancelResponse = false;
 
   fetchCalls.length = 0;
@@ -7194,13 +7279,17 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   await stoppedNonAbortSend;
   assert(
     stoppedNonAbortAssistant?.dataset?.state === 'error' &&
-      stoppedNonAbortAssistant.textContent === 'message_failed',
+      stoppedNonAbortAssistant.dataset?.ariaText === EXPECTED_STREAM_FAILURE,
     `an unacknowledged tokenless Stop must report the transport failure, not fabricate cancellation: state=${stoppedNonAbortAssistant?.dataset?.state} text=${stoppedNonAbortAssistant?.textContent}`
   );
   assert(
     !fetchCalls.some((call) => String(call.url).endsWith('/api/chat')),
     `non-Abort stream failure after stop should not start sync fallback: ${fetchCalls.map((call) => call.url).join('|')}`
   );
+  assert(vm.runInContext('pendingStopBeforeToken?.unresolved === true', context),
+    'transport failure after tokenless Stop must retain the original request fence');
+  // The following failure-classification test is an independent fresh scenario.
+  vm.runInContext('pendingStopBeforeToken = null; clearActiveRunIdentity(); syncSendButtonState();', context);
 
   fetchCalls.length = 0;
   context.__streamMode = 'fallback';
@@ -7231,19 +7320,12 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       failedSyncRequestsAfter === failedSyncRequestsBefore &&
       failedAssistants.length === 1 &&
       failedAssistants[0]?.dataset?.state === 'error' &&
-      failedAssistants[0]?.textContent === 'message_failed',
+      failedAssistants[0]?.dataset?.ariaText === EXPECTED_SERVICE_FAILURE,
     `ambiguous stream failure must issue one stream request, no answer/sync, and one failed assistant: answers=${failedAnswerEventsBefore}->${failedAnswerEventsAfter} stream=${failedStreamRequestsBefore}->${failedStreamRequestsAfter} sync=${failedSyncRequestsBefore}->${failedSyncRequestsAfter} assistants=${failedAssistants.length} children=${failedChildren.map((child) => child.textContent).join('|')}`
   );
-  const failedRail = failedChildren
-    .find((child) => child?.dataset?.role === 'transformer-core-rail');
-  const failedRailText = nodeText(failedRail);
   assert(
-    failedRailText.includes('Message failed') &&
-      failedRailText.includes('Stream') &&
-      failedRailText.includes('Sync not_attempted') &&
-      failedRailText.includes('Next retry_or_check_model') &&
-      !/Authorization|Bearer|sk-[A-Za-z0-9_-]{12,}/.test(failedRailText),
-    `failed send should render redacted diagnostic rail: ${failedRailText}`
+    !failedAssistants[0]?.__transformerCoreRail,
+    'the ordinary failed turn should keep its recovery controls without mounting the operator rail'
   );
   assert(
     elements.get('coreStatusRail').dataset.coreStatus === 'error',
@@ -7266,8 +7348,8 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   const messageEventStreamRequestsAfter = fetchCalls.filter((call) => call.url === '/api/chat/stream').length;
   const messageEventSyncRequestsAfter = fetchCalls.filter((call) => call.url === '/api/chat').length;
   const messageEventLiteral = 'message fallback chunk';
-  const messageEventAssistantText = nodeText(messageEventAssistants[0]);
-  const messageEventLiteralCount = messageEventAssistantText.split(messageEventLiteral).length - 1;
+  const messageEventAssistantText = messageEventAssistants[0]?.dataset?.ariaText || '';
+  const messageEventLiteralCount = nodeText(messageEventAssistants[0]).split(messageEventLiteral).length - 1;
 
   assert(
     messageEventStreamRequestsAfter === messageEventStreamRequestsBefore + 1 &&
@@ -7376,10 +7458,15 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     const target = fakeElement('w1-score-target');
     const assistant = fakeElement('w1-score-assistant');
     target.appendChild(assistant);
+    chatWindow.appendChild(target);
     context.__w1ScoreSignal = signal;
     context.__w1ScoreAssistant = assistant;
     context.__w1Console = [];
     const originalConsole = context.console;
+    const originalSearch = context.window.location.search;
+    const originalTraceEnabled = traceFixtureToggle.checked;
+    context.window.location.search = '?debug=true';
+    traceFixtureToggle.checked = true;
     context.console = {
       log: (...args) => context.__w1Console.push(args.map(String).join(' ')),
       warn: (...args) => context.__w1Console.push(args.map(String).join(' ')),
@@ -7392,10 +7479,12 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       );
     } finally {
       context.console = originalConsole;
+      context.window.location.search = originalSearch;
+      traceFixtureToggle.checked = originalTraceEnabled;
     }
     return {
       target,
-      detail: target.children.find((child) => child?.dataset?.role === 'score-delta-detail'),
+      detail: target.querySelector('[data-role="score-delta-detail"]'),
       consoleOutput: context.__w1Console.slice()
     };
   }
@@ -7506,12 +7595,14 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       error: (...args) => context.__w1Console.push(args.map(String).join(' '))
     };
     elements.get('messageInput').value = 'unknown event continuation probe';
+    traceFixtureToggle.checked = true;
     try {
       await vm.runInContext('sendMessage()', context);
     } finally {
+      traceFixtureToggle.checked = false;
       context.console = originalConsole;
     }
-    const diagnostic = chatWindow.children.find((node) => node?.dataset?.role === 'stream-diagnostic');
+    const diagnostic = chatWindow.querySelector('[data-role="stream-diagnostic"]');
     const answerEvents = dispatchedEvents.filter((event) => event.type === 'brain-state:answer');
     const allStatusSurface = [...elements.values()].map(w1NodeSurface).join('|');
     return {
@@ -7668,7 +7759,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   const overflowSurface = `${w1NodeSurface(chatWindow)}|${[...elements.values()].map(w1NodeSurface).join('|')}|${context.__w1Console.join('|')}`;
   assert(
     overflowAssistant?.dataset?.state === 'error' &&
-      overflowAssistant?.textContent === 'message_failed' &&
+      overflowAssistant?.dataset?.ariaText === EXPECTED_STREAM_FAILURE &&
       elements.get('coreStatusRail').dataset.coreStatus === 'error' &&
       context.__w1StreamReadCount === 2 &&
       !overflowSurface.includes(overflowSentinel) &&
@@ -7790,7 +7881,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     const assistants = chatWindow.children.filter((node) => node?.dataset?.speaker === 'assistant');
     return {
       assistants,
-      assistantText: assistants.map(nodeText).join('|'),
+      assistantText: assistants.map((assistant) => assistant.dataset.ariaText).join('|'),
       surface: `${w1NodeSurface(chatWindow)}|${[...elements.values()].map(w1NodeSurface).join('|')}|${context.__w1Console.join('|')}`,
       answerEventCount: dispatchedEvents.filter((event) => event.type === 'brain-state:answer').length,
       syncRequestCount: fetchCalls.filter((call) => call.url === '/api/chat').length,
@@ -7808,7 +7899,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   assert(
     malformedTerminalProbe.assistants.length === 1 &&
       malformedTerminalProbe.assistants[0]?.dataset?.state === 'error' &&
-      malformedTerminalProbe.assistants[0]?.textContent === 'message_failed' &&
+      malformedTerminalProbe.assistants[0]?.dataset?.ariaText === EXPECTED_STREAM_FAILURE &&
       malformedTerminalProbe.coreStatus === 'error' &&
       malformedTerminalProbe.answerEventCount === 0 &&
       malformedTerminalProbe.syncRequestCount === 0 &&
@@ -7819,19 +7910,37 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   );
 
   const effectiveFinalProbe = await runW1TerminalStreamProbe([
-    'event: token\n' +
+    'event: message\n' +
       'data: {"type":"final","data":"EFFECTIVE_FINAL","answerMode":"streamed","evidence":[]}\n\n' +
       'event: token\ndata: {"type":"token","data":"LATE_AFTER_EFFECTIVE_FINAL"}\n\n'
   ]);
   assert(
     effectiveFinalProbe.assistants.length === 1 &&
       effectiveFinalProbe.assistantText === 'EFFECTIVE_FINAL' &&
+      nodeText(effectiveFinalProbe.assistants[0]).split('EFFECTIVE_FINAL').length === 2 &&
       effectiveFinalProbe.coreStatus === 'done' &&
       effectiveFinalProbe.answerEventCount === 1 &&
       effectiveFinalProbe.syncRequestCount === 0 &&
       effectiveFinalProbe.readCount === 1 &&
       !effectiveFinalProbe.surface.includes('LATE_AFTER_EFFECTIVE_FINAL'),
     'sse-payload-effective-type-terminal-ownership'
+  );
+
+  const conflictingFinalProbe = await runW1TerminalStreamProbe([
+    'event: token\n' +
+      'data: {"type":"final","data":"CONFLICTING_FINAL","answerMode":"streamed","evidence":[]}\n\n' +
+      'event: token\ndata: {"type":"token","data":"LATE_AFTER_CONFLICTING_FINAL"}\n\n'
+  ]);
+  assert(
+    conflictingFinalProbe.assistants.length === 1 &&
+      conflictingFinalProbe.assistants[0]?.dataset?.state === 'error' &&
+      conflictingFinalProbe.assistantText === EXPECTED_STREAM_FAILURE &&
+      conflictingFinalProbe.coreStatus === 'error' &&
+      conflictingFinalProbe.answerEventCount === 0 &&
+      conflictingFinalProbe.syncRequestCount === 0 &&
+      conflictingFinalProbe.readCount === 1 &&
+      !conflictingFinalProbe.surface.includes('CONFLICTING_FINAL'),
+    'sse-conflicting-named-terminal-fails-closed'
   );
 
   const lateOversizedSentinel = 'LATE_OVERFLOW_PAYLOAD';
@@ -7844,6 +7953,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   assert(
     finalBeforeOverflowProbe.assistants.length === 1 &&
       finalBeforeOverflowProbe.assistantText === 'FINAL_BEFORE_OVERFLOW' &&
+      nodeText(finalBeforeOverflowProbe.assistants[0]).split('FINAL_BEFORE_OVERFLOW').length === 2 &&
       finalBeforeOverflowProbe.assistants[0]?.dataset?.state !== 'error' &&
       finalBeforeOverflowProbe.coreStatus === 'done' &&
       finalBeforeOverflowProbe.answerEventCount === 1 &&
@@ -7882,7 +7992,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       'clearActiveRunIdentity(); forgetCurrentSessionId(); pendingStopBeforeToken = null; ' +
         'streamCancelRequested = false; streamRenderSuppressed = false; sendMessageInFlight = false; ' +
         'state.latestEvidenceRailItems = []; state.latestVisibleTurnEvidence = null; ' +
-        'lastAssistantModelFallback = null; resetCurrentTurnHealthOverlay();',
+        'lastAssistantModelFallback = null; chatAccessState = "ready"; resetCurrentTurnHealthOverlay();',
       context
     );
     const sessionId = Number(options.sessionId || 321);
@@ -7986,7 +8096,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   const astralBoundaryText = astralBoundaryProbe.result?.text || '';
   const astralBoundaryLastUnit = astralBoundaryText.charCodeAt(astralBoundaryText.length - 1);
   assert(
-    boundedFailureProbe.assistant?.textContent === 'message_failed' &&
+    boundedFailureProbe.assistant?.dataset?.ariaText === EXPECTED_SERVICE_FAILURE &&
       boundedFailureProbe.assistant?.dataset?.state === 'error' &&
       boundedFailureProbe.assistant?.dataset?.failureKind === 'service_unavailable' &&
       boundedFailureProbe.assistant?.dataset?.failureRetryable === 'true' &&
@@ -8030,13 +8140,13 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   const typed503Error = vm.runInContext('chatFailureError(classifyChatFailure(globalThis.__w2ClassifierInput))', context);
   delete context.__w2ClassifierInput;
   assert(
-    typed503Probe.assistant?.textContent === 'message_failed' &&
+    typed503Probe.assistant?.dataset?.ariaText === EXPECTED_BACKEND_FAILURE &&
       typed503Probe.assistant?.dataset?.state === 'error' &&
-      typed503Probe.assistant?.dataset?.failureKind === 'service_unavailable' &&
-      typed503Probe.assistant?.dataset?.failureRetryable === 'true' &&
+      typed503Probe.assistant?.dataset?.failureKind === 'backend_unavailable' &&
+      typed503Probe.assistant?.dataset?.failureRetryable === 'false' &&
       typed503Probe.assistant?.dataset?.failureStatus === '503' &&
       typed503Probe.assistant?.dataset?.failureCode === 'backend_unavailable' &&
-      typed503Probe.assistant?.dataset?.failureNextAction === 'retry' &&
+      typed503Probe.assistant?.dataset?.failureNextAction === 'check_service' &&
       typed503Probe.draftAfter === typed503Probe.draft &&
       typed503Probe.currentSessionId === 321 &&
       typed503Probe.persistedSessionId === '321' &&
@@ -8064,15 +8174,15 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     bodyChunks: [JSON.stringify({ error: 'forbidden', detail: typed403ForbiddenSentinel })]
   });
   assert(
-    typed403ForbiddenProbe.assistant?.textContent === 'message_failed' &&
+    typed403ForbiddenProbe.assistant?.dataset?.ariaText === EXPECTED_ACCESS_FAILURE &&
       typed403ForbiddenProbe.assistant?.dataset?.state === 'error' &&
       typed403ForbiddenProbe.assistant?.dataset?.failureKind === 'access_denied' &&
       typed403ForbiddenProbe.assistant?.dataset?.failureRetryable === 'false' &&
       typed403ForbiddenProbe.assistant?.dataset?.failureStatus === '403' &&
       typed403ForbiddenProbe.assistant?.dataset?.failureCode === 'forbidden' &&
-      typed403ForbiddenProbe.assistant?.dataset?.failureNextAction === 'sign_in_or_change_session' &&
+      typed403ForbiddenProbe.assistant?.dataset?.failureNextAction === 'check_access' &&
       typed403ForbiddenProbe.assistant?.getAttribute('aria-label') ===
-        'Message failed. access_denied. sign_in_or_change_session.' &&
+        EXPECTED_ACCESS_FAILURE &&
       typed403ForbiddenProbe.draftAfter === typed403ForbiddenProbe.draft &&
       typed403ForbiddenProbe.currentSessionId === 321 &&
       typed403ForbiddenProbe.persistedSessionId === '321' &&
@@ -8091,7 +8201,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     bodyChunks: [' \r\n session_forbidden \t ']
   });
   assert(
-    typed403SessionProbe.assistant?.textContent === 'message_failed' &&
+    typed403SessionProbe.assistant?.dataset?.ariaText === EXPECTED_SESSION_FAILURE &&
       typed403SessionProbe.assistant?.dataset?.state === 'error' &&
       typed403SessionProbe.assistant?.dataset?.failureKind === 'access_denied' &&
       typed403SessionProbe.assistant?.dataset?.failureRetryable === 'false' &&
@@ -8099,7 +8209,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       typed403SessionProbe.assistant?.dataset?.failureCode === 'session_forbidden' &&
       typed403SessionProbe.assistant?.dataset?.failureNextAction === 'choose_or_start_session' &&
       typed403SessionProbe.assistant?.getAttribute('aria-label') ===
-        'Message failed. access_denied. choose_or_start_session.' &&
+        EXPECTED_SESSION_FAILURE &&
       typed403SessionProbe.draftAfter === typed403SessionProbe.draft &&
       typed403SessionProbe.currentSessionId === null &&
       typed403SessionProbe.persistedSessionId === null &&
@@ -8129,13 +8239,13 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   delete context.__w2StaleDatasetAssistant;
   delete context.__w2StatusOnlyMeta;
   assert(
-    typed403StatusOnlyProbe.assistant?.textContent === 'message_failed' &&
+    typed403StatusOnlyProbe.assistant?.dataset?.ariaText === EXPECTED_ACCESS_FAILURE &&
       typed403StatusOnlyProbe.assistant?.dataset?.state === 'error' &&
       typed403StatusOnlyProbe.assistant?.dataset?.failureKind === 'access_denied' &&
       typed403StatusOnlyProbe.assistant?.dataset?.failureRetryable === 'false' &&
       typed403StatusOnlyProbe.assistant?.dataset?.failureStatus === '403' &&
       !typed403StatusOnlyProbe.assistant?.dataset?.failureCode &&
-      typed403StatusOnlyProbe.assistant?.dataset?.failureNextAction === 'sign_in_or_change_session' &&
+      typed403StatusOnlyProbe.assistant?.dataset?.failureNextAction === 'check_access' &&
       typed403StatusOnlyProbe.draftAfter === typed403StatusOnlyProbe.draft &&
       typed403StatusOnlyProbe.currentSessionId === 321 &&
       typed403StatusOnlyProbe.persistedSessionId === '321' &&
@@ -8150,8 +8260,8 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
 
   const typed401Failures = [];
   for (const [code, nextAction, preservesSession] of [
-    ['forbidden', 'sign_in_or_change_session', true],
-    ['session_forbidden', 'choose_or_start_session', false]
+    ['forbidden', 'sign_in', true],
+    ['session_forbidden', 'sign_in', false]
   ]) {
     const sentinel = 'PRIVATE_W2_HTTP_401_SENTINEL';
     const probe = await runW2FailureProbe({
@@ -8160,8 +8270,8 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       bodyChunks: [JSON.stringify({ code, detail: sentinel })]
     });
     const d = probe.assistant?.dataset || {};
-    if (!(probe.assistant?.textContent === 'message_failed' && d.state === 'error' &&
-      d.failureKind === 'access_denied' && d.failureRetryable === 'false' &&
+    if (!(probe.assistant?.dataset?.ariaText === EXPECTED_LOGIN_FAILURE && d.state === 'error' &&
+      d.failureKind === 'login_required' && d.failureRetryable === 'false' &&
       d.failureStatus === '401' && d.failureCode === code && d.failureNextAction === nextAction &&
       probe.currentSessionId === (preservesSession ? 321 : null) &&
       probe.persistedSessionId === (preservesSession ? '321' : null) &&
@@ -8178,13 +8288,13 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     bodyChunks: [JSON.stringify({ reason: 'backend_timeout', detail: typed504Sentinel })]
   });
   assert(
-    typed504Probe.assistant?.textContent === 'message_failed' &&
+    typed504Probe.assistant?.dataset?.ariaText === EXPECTED_TIMEOUT_FAILURE &&
       typed504Probe.assistant?.dataset?.state === 'error' &&
       typed504Probe.assistant?.dataset?.failureKind === 'timeout' &&
-      typed504Probe.assistant?.dataset?.failureRetryable === 'true' &&
+      typed504Probe.assistant?.dataset?.failureRetryable === 'false' &&
       typed504Probe.assistant?.dataset?.failureStatus === '504' &&
       typed504Probe.assistant?.dataset?.failureCode === 'backend_timeout' &&
-      typed504Probe.assistant?.dataset?.failureNextAction === 'retry' &&
+      typed504Probe.assistant?.dataset?.failureNextAction === 'check_run' &&
       typed504Probe.draftAfter === typed504Probe.draft &&
       typed504Probe.currentSessionId === 321 &&
       typed504Probe.persistedSessionId === '321' &&
@@ -8203,7 +8313,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     networkMessage: typedNetworkSentinel
   });
   assert(
-    typedNetworkProbe.assistant?.textContent === 'message_failed' &&
+    typedNetworkProbe.assistant?.dataset?.ariaText === EXPECTED_NETWORK_FAILURE &&
       typedNetworkProbe.assistant?.dataset?.state === 'error' &&
       typedNetworkProbe.assistant?.dataset?.failureKind === 'network_error' &&
       typedNetworkProbe.assistant?.dataset?.failureRetryable === 'true' &&
@@ -8211,7 +8321,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       !typedNetworkProbe.assistant?.dataset?.failureCode &&
       typedNetworkProbe.assistant?.dataset?.failureNextAction === 'check_connection' &&
       typedNetworkProbe.assistant?.getAttribute('aria-label') ===
-        'Message failed. network_error. check_connection.' &&
+        EXPECTED_NETWORK_FAILURE &&
       typedNetworkProbe.draftAfter === typedNetworkProbe.draft &&
       typedNetworkProbe.currentSessionId === 321 &&
       typedNetworkProbe.persistedSessionId === '321' &&
@@ -8247,7 +8357,8 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   });
   assert(
     readerTypeErrorRecoveryProbe.assistants.length === 1 &&
-      readerTypeErrorRecoveryProbe.assistantText === 'W2 recovered after reader TypeError' &&
+      readerTypeErrorRecoveryProbe.assistant?.dataset?.ariaText === 'W2 recovered after reader TypeError' &&
+      readerTypeErrorRecoveryProbe.assistantText.split('W2 recovered after reader TypeError').length === 2 &&
       !readerTypeErrorRecoveryProbe.assistant?.dataset?.failureKind &&
       !readerTypeErrorRecoveryProbe.assistant?.dataset?.failureRetryable &&
       !readerTypeErrorRecoveryProbe.assistant?.dataset?.failureStatus &&
@@ -8267,7 +8378,18 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       readerTypeErrorRecoveryProbe.answerEventCount === 1 &&
       !readerTypeErrorRecoveryProbe.surface.includes('message_failed') &&
       !readerTypeErrorRecoveryProbe.surface.includes(readerRecoverySentinel),
-    'typed-network-exact-run-recovery-precedence-missing'
+    `typed-network-exact-run-recovery-precedence-missing ${JSON.stringify({
+      status: readerTypeErrorRecoveryProbe.coreStatus,
+      state: readerTypeErrorRecoveryProbe.assistant?.dataset?.state,
+      failure: readerTypeErrorRecoveryProbe.assistant?.dataset?.failureKind,
+      assistantText: readerTypeErrorRecoveryProbe.assistant?.dataset?.ariaText,
+      streamCount: readerTypeErrorRecoveryProbe.streamRequestCount,
+      stateCount: readerTypeErrorRecoveryProbe.stateRequestCount,
+      attachCount: readerTypeErrorRecoveryProbe.attachRequestCount,
+      initialReads: readerTypeErrorRecoveryProbe.initialReadCount,
+      attachReads: readerTypeErrorRecoveryProbe.attachReadCount,
+      answerEvents: readerTypeErrorRecoveryProbe.answerEventCount
+    })}`
   );
 
   const malformedFailureSentinel = 'PRIVATE_W2_MALFORMED_JSON_SENTINEL';
@@ -8277,7 +8399,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     bodyChunks: [`{"code":"backend_unavailable","detail":"${malformedFailureSentinel}"`]
   });
   assert(
-    malformedFailureProbe.assistant?.textContent === 'message_failed' &&
+    malformedFailureProbe.assistant?.dataset?.ariaText === EXPECTED_SERVICE_FAILURE &&
       malformedFailureProbe.assistant?.dataset?.failureKind === 'service_unavailable' &&
       malformedFailureProbe.assistant?.dataset?.failureRetryable === 'true' &&
       malformedFailureProbe.assistant?.dataset?.failureStatus === '503' &&
@@ -8319,7 +8441,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   );
   delete context.__w2UntrustedBodyCases;
   assert(
-    unknownFailureProbe.assistant?.textContent === 'message_failed' &&
+    unknownFailureProbe.assistant?.dataset?.ariaText === EXPECTED_SERVICE_FAILURE &&
       unknownFailureProbe.assistant?.dataset?.failureKind === 'service_unavailable' &&
       unknownFailureProbe.assistant?.dataset?.failureRetryable === 'true' &&
       unknownFailureProbe.assistant?.dataset?.failureStatus === '503' &&
@@ -8356,13 +8478,13 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   });
   assert(
     sseTimeoutProbe.assistants.length === 1 &&
-      sseTimeoutProbe.assistant?.textContent === 'message_failed' &&
+      sseTimeoutProbe.assistant?.dataset?.ariaText === EXPECTED_TIMEOUT_FAILURE &&
       sseTimeoutProbe.assistant?.dataset?.state === 'error' &&
       sseTimeoutProbe.assistant?.dataset?.failureKind === 'timeout' &&
-      sseTimeoutProbe.assistant?.dataset?.failureRetryable === 'true' &&
+      sseTimeoutProbe.assistant?.dataset?.failureRetryable === 'false' &&
       !sseTimeoutProbe.assistant?.dataset?.failureStatus &&
       sseTimeoutProbe.assistant?.dataset?.failureCode === 'backend_timeout' &&
-      sseTimeoutProbe.assistant?.dataset?.failureNextAction === 'retry' &&
+      sseTimeoutProbe.assistant?.dataset?.failureNextAction === 'check_run' &&
       sseTimeoutProbe.draftAfter === sseTimeoutProbe.draft &&
       sseTimeoutProbe.currentSessionId === 321 &&
       sseTimeoutProbe.persistedSessionId === '321' &&
@@ -8393,7 +8515,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   });
   assert(
     sseSessionProbe.assistants.length === 1 &&
-      sseSessionProbe.assistant?.textContent === 'message_failed' &&
+      sseSessionProbe.assistant?.dataset?.ariaText === EXPECTED_SESSION_FAILURE &&
       sseSessionProbe.assistant?.dataset?.failureKind === 'access_denied' &&
       sseSessionProbe.assistant?.dataset?.failureRetryable === 'false' &&
       !sseSessionProbe.assistant?.dataset?.failureStatus &&
@@ -8435,12 +8557,12 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   });
   assert(
     sseFixedKeyConflictProbe.assistants.length === 1 &&
-      sseFixedKeyConflictProbe.assistant?.textContent === 'message_failed' &&
+      sseFixedKeyConflictProbe.assistant?.dataset?.ariaText === EXPECTED_STREAM_FAILURE &&
       sseFixedKeyConflictProbe.assistant?.dataset?.failureKind === 'stream_failed' &&
-      sseFixedKeyConflictProbe.assistant?.dataset?.failureRetryable === 'true' &&
+      sseFixedKeyConflictProbe.assistant?.dataset?.failureRetryable === 'false' &&
       !sseFixedKeyConflictProbe.assistant?.dataset?.failureStatus &&
       !sseFixedKeyConflictProbe.assistant?.dataset?.failureCode &&
-      sseFixedKeyConflictProbe.assistant?.dataset?.failureNextAction === 'retry_or_check_model' &&
+      sseFixedKeyConflictProbe.assistant?.dataset?.failureNextAction === 'check_run' &&
       sseFixedKeyConflictProbe.draftAfter === sseFixedKeyConflictProbe.draft &&
       sseFixedKeyConflictProbe.currentSessionId === 321 &&
       sseFixedKeyConflictProbe.persistedSessionId === '321' &&
@@ -8489,12 +8611,12 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   });
   assert(
     sseUnknownProbe.assistants.length === 1 &&
-      sseUnknownProbe.assistant?.textContent === 'message_failed' &&
+      sseUnknownProbe.assistant?.dataset?.ariaText === EXPECTED_STREAM_FAILURE &&
       sseUnknownProbe.assistant?.dataset?.failureKind === 'stream_failed' &&
-      sseUnknownProbe.assistant?.dataset?.failureRetryable === 'true' &&
+      sseUnknownProbe.assistant?.dataset?.failureRetryable === 'false' &&
       !sseUnknownProbe.assistant?.dataset?.failureStatus &&
       !sseUnknownProbe.assistant?.dataset?.failureCode &&
-      sseUnknownProbe.assistant?.dataset?.failureNextAction === 'retry_or_check_model' &&
+      sseUnknownProbe.assistant?.dataset?.failureNextAction === 'check_run' &&
       sseUnknownProbe.draftAfter === sseUnknownProbe.draft &&
       sseUnknownProbe.currentSessionId === 321 &&
       sseUnknownProbe.persistedSessionId === '321' &&
@@ -8507,12 +8629,12 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       !sseUnknownProbe.surface.includes(sseUnknownCode) &&
       !sseUnknownProbe.surface.includes(sseUnknownSentinel) &&
       !sseUnknownProbe.surface.includes('LATE_W2_UNKNOWN_TOKEN') &&
-      missingBodyProbe.assistant?.textContent === 'message_failed' &&
+      missingBodyProbe.assistant?.dataset?.ariaText === EXPECTED_STREAM_FAILURE &&
       missingBodyProbe.assistant?.dataset?.failureKind === 'stream_failed' &&
-      missingBodyProbe.assistant?.dataset?.failureRetryable === 'true' &&
+      missingBodyProbe.assistant?.dataset?.failureRetryable === 'false' &&
       !missingBodyProbe.assistant?.dataset?.failureStatus &&
       !missingBodyProbe.assistant?.dataset?.failureCode &&
-      missingBodyProbe.assistant?.dataset?.failureNextAction === 'retry_or_check_model' &&
+      missingBodyProbe.assistant?.dataset?.failureNextAction === 'check_run' &&
       missingBodyProbe.draftAfter === missingBodyProbe.draft &&
       missingBodyProbe.currentSessionId === 321 &&
       missingBodyProbe.persistedSessionId === '321' &&
@@ -8522,13 +8644,13 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     'typed-sse-unknown-error-missing'
   );
 
-  const streamFailedPartialSentinel = 'PRIVATE_W2_STREAM_FAILED_PARTIAL_SENTINEL';
+  const validPartialAnswer = 'VALID_PARTIAL_BEFORE_STREAM_FAILURE';
   const streamFailedProbe = await runW2FailureProbe({
     ok: true,
     status: 200,
     contentType: 'text/event-stream',
     bodyChunks: [
-      `event: token\ndata: ${JSON.stringify({ type: 'token', data: streamFailedPartialSentinel })}\n\n` +
+      `event: token\ndata: ${JSON.stringify({ type: 'token', data: validPartialAnswer })}\n\n` +
         'event: stream_failed\ndata: {"type":"stream_failed","code":"unknown_remote_failure"}\n\n'
     ]
   });
@@ -8547,12 +8669,12 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   });
   assert(
     streamFailedProbe.assistants.length === 1 &&
-      streamFailedProbe.assistant?.textContent === 'message_failed' &&
+      streamFailedProbe.assistant?.dataset?.ariaText === validPartialAnswer &&
       streamFailedProbe.assistant?.dataset?.failureKind === 'stream_failed' &&
-      streamFailedProbe.assistant?.dataset?.failureRetryable === 'true' &&
+      streamFailedProbe.assistant?.dataset?.failureRetryable === 'false' &&
       !streamFailedProbe.assistant?.dataset?.failureStatus &&
       !streamFailedProbe.assistant?.dataset?.failureCode &&
-      streamFailedProbe.assistant?.dataset?.failureNextAction === 'retry_or_check_model' &&
+      streamFailedProbe.assistant?.dataset?.failureNextAction === 'check_run' &&
       streamFailedProbe.draftAfter === streamFailedProbe.draft &&
       streamFailedProbe.currentSessionId === 321 &&
       streamFailedProbe.persistedSessionId === '321' &&
@@ -8562,14 +8684,15 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       streamFailedProbe.readCount === 1 &&
       streamFailedProbe.syncRequestCount === 0 &&
       streamFailedProbe.answerEventCount === 0 &&
-      !streamFailedProbe.surface.includes(streamFailedPartialSentinel) &&
+      streamFailedProbe.assistantText.includes(validPartialAnswer) &&
+      streamFailedProbe.assistantText.includes(EXPECTED_STREAM_FAILURE) &&
       overflowTerminalProbe.assistants.length === 1 &&
-      overflowTerminalProbe.assistant?.textContent === 'message_failed' &&
+      overflowTerminalProbe.assistant?.dataset?.ariaText === EXPECTED_STREAM_FAILURE &&
       overflowTerminalProbe.assistant?.dataset?.failureKind === 'stream_failed' &&
-      overflowTerminalProbe.assistant?.dataset?.failureRetryable === 'true' &&
+      overflowTerminalProbe.assistant?.dataset?.failureRetryable === 'false' &&
       !overflowTerminalProbe.assistant?.dataset?.failureStatus &&
       overflowTerminalProbe.assistant?.dataset?.failureCode === 'sse_event_too_large' &&
-      overflowTerminalProbe.assistant?.dataset?.failureNextAction === 'retry_or_check_model' &&
+      overflowTerminalProbe.assistant?.dataset?.failureNextAction === 'check_run' &&
       overflowTerminalProbe.draftAfter === overflowTerminalProbe.draft &&
       overflowTerminalProbe.currentSessionId === 321 &&
       overflowTerminalProbe.persistedSessionId === '321' &&
@@ -8600,12 +8723,12 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   });
   assert(
     malformedFinalProbe.assistants.length === 1 &&
-      malformedFinalProbe.assistant?.textContent === 'message_failed' &&
+      malformedFinalProbe.assistant?.dataset?.ariaText === 'PARTIAL_BEFORE_MALFORMED_FINAL' &&
       malformedFinalProbe.assistant?.dataset?.failureKind === 'stream_failed' &&
-      malformedFinalProbe.assistant?.dataset?.failureRetryable === 'true' &&
+      malformedFinalProbe.assistant?.dataset?.failureRetryable === 'false' &&
       !malformedFinalProbe.assistant?.dataset?.failureStatus &&
       malformedFinalProbe.assistant?.dataset?.failureCode === 'malformed_terminal_event' &&
-      malformedFinalProbe.assistant?.dataset?.failureNextAction === 'retry_or_check_model' &&
+      malformedFinalProbe.assistant?.dataset?.failureNextAction === 'check_run' &&
       malformedFinalProbe.draftAfter === malformedFinalProbe.draft &&
       malformedFinalProbe.currentSessionId === 321 &&
       malformedFinalProbe.persistedSessionId === '321' &&
@@ -8616,7 +8739,8 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       malformedFinalProbe.syncRequestCount === 0 &&
       malformedFinalProbe.answerEventCount === 0 &&
       !malformedFinalProbe.surface.includes(malformedFinalSentinel) &&
-      !malformedFinalProbe.surface.includes('PARTIAL_BEFORE_MALFORMED_FINAL') &&
+      malformedFinalProbe.assistantText.includes('PARTIAL_BEFORE_MALFORMED_FINAL') &&
+      malformedFinalProbe.assistantText.includes(EXPECTED_STREAM_FAILURE) &&
       !malformedFinalProbe.surface.includes('LATE_W2_MALFORMED_TOKEN'),
     'malformed-final-fail-closed-missing'
   );
@@ -8703,14 +8827,14 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     sessionId: vm.runInContext('state.currentSessionId', context),
     storedSessionId: context.window.sessionStorage.getItem('chat.currentSessionId'),
     model: elements.get('modelSelect').value,
-    searchMode: elements.get('searchModeSelect').value,
+    executionMode: elements.get('executionModeSelect').value,
     useRag: elements.get('useRagToggle').checked,
     transcript: elements.get('chatWindow').children.map((node) => ({
       text: node.textContent,
       role: node.dataset?.messageRole,
       state: node.dataset?.state
     })),
-    list: sessionModeList.children.map((node) => ({
+    list: sessionModeList.children.filter((node) => node.dataset?.sessionSelectionState !== 'true').map((node) => ({
       text: node.textContent,
       dataset: { ...node.dataset },
       selected: node.getAttribute?.('aria-pressed') || null,
@@ -8733,6 +8857,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   };
 
   if (w3FunctionsAvailable) {
+    await vm.runInContext('sessionListRefreshInFlight || Promise.resolve()', context);
     context.console = {
       log: (...args) => w3CapturedConsole.push(args.join(' ')),
       info: (...args) => w3CapturedConsole.push(args.join(' ')),
@@ -8770,6 +8895,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       primaryRows[0].textContent.includes('Primary') &&
       !w3NodeSurface(sessionModeList).includes(listSecret) &&
       !w3NodeSurface(sessionModeList).includes('private.invalid');
+    w3.validRowDetail = JSON.stringify({rows:primaryRows.map(n => ({text:n.textContent,dataset:n.dataset})),surface:w3NodeSurface(sessionModeList)});
     w3.missingIdRejected = vm.runInContext('strictBackendSessionId(undefined) === null', context);
     w3.zeroIdRejected = vm.runInContext('strictBackendSessionId(0) === null', context);
     w3.negativeIdRejected = vm.runInContext('strictBackendSessionId(-1) === null', context);
@@ -8872,7 +8998,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     resetW3List();
     elements.get('chatWindow').replaceChildren();
     elements.get('modelSelect').value = 'local';
-    elements.get('searchModeSelect').value = 'AUTO';
+    elements.get('executionModeSelect').value = 'AUTO';
     elements.get('useRagToggle').checked = true;
     vm.runInContext("rememberCurrentSessionId(42); appendMessage('user', 'before selection');", context);
     const priorSelectionAssistant = fakeElement('selection-prior-session-candidate');
@@ -8893,11 +9019,12 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
         messages: [
           { role: 'user', content: 'restored user' },
           { role: 'system', content: 'must be filtered' },
-          { role: 'assistant', content: 'restored assistant' },
+          { role: 'assistant', turnId: 205, content: 'restored assistant',
+            evidence: [{ marker: 'W1', title: 'Selected own source', source: 'https://example.test/selected' }] },
           { role: 'assistant', content: 7 }
         ],
         modelUsed: 'gemma3:4b',
-        settings: { model: 'gemma3:4b', searchMode: 'OFF', useRag: false }
+        settings: { model: 'gemma3:4b', executionMode: 'STRIKE', useRag: false }
       }
     };
     const detailCallBaseline = w3DetailCalls().length;
@@ -8916,13 +9043,15 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     w3.atomicCommit = selectionCommitted === true && vm.runInContext('state.currentSessionId', context) === 202 &&
       context.window.sessionStorage.getItem('chat.currentSessionId') === '202' &&
       elements.get('modelSelect').value === 'gemma3:4b' &&
-      elements.get('searchModeSelect').value === 'OFF' && elements.get('useRagToggle').checked === false &&
+      elements.get('executionModeSelect').value === 'STRIKE' && elements.get('useRagToggle').checked === false &&
       restoredMessages.length === 2 && restoredMessages[0].dataset.messageRole === 'user' &&
       restoredMessages[1].dataset.messageRole === 'assistant' &&
       !priorSelectionAssistant.querySelector('[data-selection-entropy-card]') &&
       selectedRows.length === 1 && selectedRows[0].getAttribute('aria-pressed') === 'true' &&
       selectedModeRows.length === 1 && selectedModeRows[0].dataset.sessionModeSessionId === '202';
 
+    assert(restoredMessages[1].querySelector('[data-role="evidence"]')?.dataset.count === '1',
+      'saved-session selection must restore its own promoted evidence rail');
     const rejectedSelectionCard = installSelectionEntropyCard(restoredMessages[1]);
     assert(rejectedSelectionCard, 'rejected session-selection precondition must install a selection card');
     const atomicBaseline = w3VisibleSnapshot();
@@ -8932,7 +9061,10 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     };
     const mismatchResult = await vm.runInContext('selectSessionCandidate(203)', context);
     w3.mismatchAtomic = mismatchResult === false && w3VisibleSnapshot() === atomicBaseline &&
-      restoredMessages[1].querySelector('[data-selection-entropy-card]') === rejectedSelectionCard;
+      restoredMessages[1].querySelector('[data-selection-entropy-card]') === rejectedSelectionCard &&
+      w3OwnedRows('[data-session-selection-state]').length === 1 &&
+      w3OwnedRows('[data-session-selection-state]')[0].textContent === '대화 내용을 불러오지 못했습니다. 목록에서 다시 선택해 주세요.' &&
+      w3OwnedRows('[data-session-selection-state]')[0].getAttribute('role') === 'status';
 
     context.__w3DetailScenario = {
       status: 200,
@@ -8949,7 +9081,9 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       context
     );
     w3.invalidAtomic = invalidResult === false && w3VisibleSnapshot() === atomicBaseline && pureValidationShapes &&
-      restoredMessages[1].querySelector('[data-selection-entropy-card]') === rejectedSelectionCard;
+      restoredMessages[1].querySelector('[data-selection-entropy-card]') === rejectedSelectionCard &&
+      w3OwnedRows('[data-session-selection-state]').length === 1 &&
+      w3OwnedRows('[data-session-selection-state]')[0].textContent === '대화 내용을 불러오지 못했습니다. 목록에서 다시 선택해 주세요.';
     delete context.__w3AbsentSettingsDetail;
     delete context.__w3FoundFalseDetail;
     delete context.__w3ArraySettingsDetail;
@@ -8957,7 +9091,10 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     context.__w3DetailScenario = { status: 503, body: { detail: 'PRIVATE_W3_DETAIL_FAILURE_SENTINEL' } };
     const failureResult = await vm.runInContext('selectSessionCandidate(203)', context);
     w3.failureAtomic = failureResult === false && w3VisibleSnapshot() === atomicBaseline &&
-      restoredMessages[1].querySelector('[data-selection-entropy-card]') === rejectedSelectionCard;
+      restoredMessages[1].querySelector('[data-selection-entropy-card]') === rejectedSelectionCard &&
+      w3OwnedRows('[data-session-selection-state]').length === 1 &&
+      w3OwnedRows('[data-session-selection-state]')[0].textContent === '대화를 불러오지 못했습니다. 잠시 후 다시 선택해 주세요.' &&
+      !w3NodeSurface(sessionModeList).includes('PRIVATE_W3_DETAIL_FAILURE_SENTINEL');
 
     resetW3List();
     context.__w3StaleRows = [
@@ -9044,7 +9181,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
       !w3NodeSurface(sessionModeList).includes('PRIVATE_W3_STALE_LIST_SENTINEL');
 
     w3.validRow = w3.validRow &&
-      template.includes('aria-label="Session history and mode diagnostics"') &&
+      template.includes('data-session-mode-list aria-label="내 대화 기록"') &&
       !template.includes('aria-label="Session mode history"');
     const w3PublicSurface = [
       w3NodeSurface(sessionModeList),
@@ -9095,10 +9232,12 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     elements.get('chatWindow').replaceChildren();
     vm.runInContext("appendMessage('user', 'newer tokenless user'); appendMessage('assistant', 'newer tokenless answer');", context);
     const tokenlessAssistant = fakeElement('w3-quality-tokenless-assistant');
+    chatWindow.appendChild(tokenlessAssistant);
     elements.set('w3-quality-tokenless-assistant', tokenlessAssistant);
     context.__streamMode = 'w1-sse-frames';
     context.__w1StreamChunks = [
-      'event: token\ndata: {"type":"token","data":"newer tokenless stream"}\n\n'
+      'event: token\ndata: {"type":"token","data":"newer tokenless stream"}\n\n' +
+      'event: final\ndata: {"type":"final","data":"newer tokenless stream","answerMode":"streamed","evidence":[]}\n\n'
     ];
     elements.get('coreStatusRail').dataset.coreStatus = 'idle';
     await vm.runInContext("streamChat({ message: 'quality tokenless ownership' }, 'w3-quality-tokenless-assistant')", context);
@@ -9164,7 +9303,7 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
   w3Check(w3.listRequestId, 'session-list-request-id-missing');
   w3Check(w3.listCorrelation, 'session-list-current-session-correlation-missing');
   w3Check(w3.noFabricatedSession, 'session-list-session-id-fabricated');
-  w3Check(w3.validRow, 'session-list-valid-row-not-rendered');
+  w3Check(w3.validRow, 'session-list-valid-row-not-rendered', w3.validRowDetail);
   w3Check(w3.missingIdRejected, 'session-list-missing-id-accepted');
   w3Check(w3.zeroIdRejected, 'session-list-zero-id-accepted');
   w3Check(w3.negativeIdRejected, 'session-list-negative-id-accepted');
@@ -9215,6 +9354,125 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
     activeW3QualityFailures.length === 0,
     activeW3QualityFailures.map((row) => row.reason).join('\n')
   );
+  elements.get('modelSelect').value = 'chatgpt-oauth:gpt-6.2-sol';
+  elements.get('modelSelect').listeners.change();
+  vm.runInContext(`
+    renderChatEvent({type:'final', data:'synthetic prior answer',
+      modelUsed:'chatgpt-oauth:gpt-5.6-sol', answerMode:'streamed'},
+      appendMessage('assistant', ''));
+  `, context);
+  assert(currentModelBadge.textContent === 'GPT-6.2 Sol · OAuth'
+      && currentModelBadge.dataset.modelId === 'chatgpt-oauth:gpt-6.2-sol'
+      && vm.runInContext('modelSelectionPayload().model', context) === 'chatgpt-oauth:gpt-6.2-sol'
+      && elements.get('modelStatus').textContent.includes('gpt-5.6-sol'),
+    'a delayed final must preserve the next request model and show its own actual response model');
+
+  // Contract: defensive prose cleanup outside fenced/inline code blocks
+  const proseDirty = [
+    '이 값은 `` 입니다 [V2: 벡터 미검증].',
+    '첫째 `` 둘째 `` 셋째 `   ` 끝.',
+    '정상 인용 [V2]와 링크 [V2: 공식](https://example.com) 및 `code` 및 `` `nested` `` 유지.',
+    '```java',
+    'String note = "[V2: keep inside fence] ``";',
+    '```'
+  ].join('\n');
+  context.__proseDirty = proseDirty;
+  const proseCleaned = vm.runInContext('cleanAssistantProseArtifacts(globalThis.__proseDirty)', context);
+  delete context.__proseDirty;
+  assert(
+    proseCleaned.includes('이 값은 입니다.') &&
+      proseCleaned.includes('첫째 둘째 셋째 끝.') &&
+      proseCleaned.includes('정상 인용 [V2]와 링크 [V2: 공식](https://example.com) 및 `code` 및 `` `nested` `` 유지.') &&
+      proseCleaned.includes('String note = "[V2: keep inside fence] ``";') &&
+      !proseCleaned.includes('[V2: 벡터 미검증]'),
+    `cleanAssistantProseArtifacts must strip empty backticks and leaked [V2: ...] only outside code: ${proseCleaned}`
+  );
+
+  // Contract: #chatJumpLatest stays hidden when reading the bottom of the latest answer and shows when latest answer is below fold
+  const jumpShortcut = fakeElement('chatJumpLatest');
+  elements.set('chatJumpLatest', jumpShortcut);
+  const jumpAnswer = fakeElement('assistant-jump-latest');
+  jumpAnswer.className = 'message assistant';
+  jumpAnswer.dataset.speaker = 'assistant';
+  let jumpAnswerRect = { top: -220, bottom: 480, height: 700 };
+  jumpAnswer.getBoundingClientRect = () => jumpAnswerRect;
+  const originalMatches = chatWindow.querySelectorAll;
+  chatWindow.querySelectorAll = (selector) => {
+    if (selector === '.message.assistant') return [jumpAnswer];
+    return originalMatches.call(chatWindow, selector);
+  };
+  chatWindow.getBoundingClientRect = () => ({ top: 0, bottom: 440, height: 440 });
+  chatWindow.scrollTop = 200;
+  chatWindow.scrollHeight = 800;
+  chatWindow.clientHeight = 440; // distance to bottom = 160 (> 96), yet bottom of answer (480) <= 440 + 96 (536)
+  vm.runInContext('syncLatestAnswerShortcut()', context);
+  assert(
+    jumpShortcut.hidden === true,
+    'jump-to-latest shortcut must stay hidden when the bottom of the latest answer is within the comfortable reading threshold'
+  );
+  jumpAnswerRect = { top: 520, bottom: 900, height: 380 };
+  vm.runInContext('syncLatestAnswerShortcut()', context);
+  assert(
+    jumpShortcut.hidden === false,
+    'jump-to-latest shortcut must appear when the latest answer lies below the viewport'
+  );
+  chatWindow.querySelectorAll = originalMatches;
+
+  // Contract: incremental token streaming avoids replacing an unchanged evidence rail
+  const streamNoThrashBubble = fakeElement('assistant-stream-no-thrash');
+  streamNoThrashBubble.parentElement = chatWindow;
+  context.__streamNoThrashBubble = streamNoThrashBubble;
+  vm.runInContext(`
+    renderChatEvent({
+      type: 'evidence',
+      evidence: [{ marker: 'W1', source: 'https://docs.example.test/stream', rank: 1 }]
+    }, globalThis.__streamNoThrashBubble);
+  `, context);
+  const firstStreamRail = streamNoThrashBubble.children.find((child) => child.dataset?.role === 'evidence');
+  firstStreamRail.matches = (selector) => selector === '.evidence-rail[data-role="evidence"]';
+  vm.runInContext(`
+    renderChatEvent({ type: 'token', data: 'see https://docs.example.test/stream ' }, globalThis.__streamNoThrashBubble);
+    renderChatEvent({ type: 'token', data: 'more text' }, globalThis.__streamNoThrashBubble);
+    renderChatEvent({ type: 'token', data: ' and even more' }, globalThis.__streamNoThrashBubble);
+  `, context);
+  const afterTokenRails = streamNoThrashBubble.children.filter((child) => child.dataset?.role === 'evidence');
+  assert(
+    afterTokenRails.length === 1 && afterTokenRails[0] === firstStreamRail,
+    'incremental tokens must not replace an unchanged evidence rail node'
+  );
+  delete context.__streamNoThrashBubble;
+
+  // Contract: zero-evidence ChatEvidenceGraph panel hides duplicate empty box when evidenceCount === 0
+  const graphModule = require('./../main/resources/static/js/chat-evidence-graph.js');
+  const graphHost = fakeElement('graph-zero-host');
+  const graphAnswer = fakeElement('graph-zero-answer');
+  graphAnswer.dataset.sessionId = '501';
+  graphAnswer.dataset.turnId = '1';
+  graphHost.appendChild(graphAnswer);
+  graphHost.insertBefore = (node, ref) => {
+    node.parentElement = graphHost;
+    const idx = graphHost.children.indexOf(ref);
+    if (idx >= 0) graphHost.children.splice(idx, 0, node);
+    else graphHost.children.push(node);
+  };
+  graphAnswer.parentElement = graphHost;
+  Object.defineProperty(graphAnswer, 'isConnected', { value: true });
+  const graphApi = graphModule.create({
+    document: {
+      createElement: (tag) => {
+        const el = fakeElement(tag);
+        el.tagName = tag.toUpperCase();
+        return el;
+      }
+    }
+  });
+  graphApi.restore(graphAnswer, { sessionId: 501, turnId: 1, evidence: [], answerText: '일반 대화 답변입니다.' });
+  const zeroProvenancePanel = graphHost.children.find((child) => child.dataset?.answerProvenance !== undefined);
+  assert(
+    zeroProvenancePanel && zeroProvenancePanel.hidden === true && zeroProvenancePanel.dataset.emptyProvenance === 'true',
+    `zero-evidence provenance panel must be hidden to avoid duplicate empty boxes: hidden=${zeroProvenancePanel?.hidden} dataset=${JSON.stringify(zeroProvenancePanel?.dataset)}`
+  );
+
   console.log('[AWX][chat-ui] stream heartbeat contract OK');
 })().catch((error) => {
   console.error(error && error.stack ? error.stack : error);

@@ -1,0 +1,10 @@
+{"lane":"cli","status":"DONE","tests_run":14,"tests_failed":0,
+"public_api":["main","build_parser"],
+"notes":[
+ "13 verbs per CONTRACT CLI: snapshot,tree,ports,who-owns,diff,loops,inspect,commit-state,state-log,state-show,own,kill,doctor; one JSON doc each; --format text|md uses lane renderers",
+ "lanes loaded by file path via importlib from pex root; PEX_ROOT env overrides (test seam); missing lane -> {ok:false,error_class:crash,detail:'lane <x> missing'} exit 1, never traceback",
+ "exit codes: 2 findings (loops/conflict/no-owner/kill refused), 3 timeout, 4 permission, 1 internal/missing/schema-input; lane exceptions with error_class propagate",
+ "diff args = file|live|rev (rev via gitstate.show); loops --dir|--state; commit-state = collect->diff vs last->loops on <=20 stored snaps->gitstate.commit_state",
+ "defaults: repo=git rev-parse --show-toplevel; store=PEX_STATE_DIR or <repo>/../../worktrees/pex-proc-state",
+ "verified: 'Ran 14 tests in 4.085s OK' exit 0; --help exit 0; tree --from snap_a exit 0; ports snap_b conflicts exit 2; inspect -> lane modules missing exit 1; doctor ok:true exit 0",
+ "modules lane absent in tree -> inspect documented crash JSON; live commit-state against real store covered by stub dispatch only"]}

@@ -1,13 +1,25 @@
 """demo-1 vibe skill router: resolve one user ask to ONE primary skill (+<=1 optional).
 
 SSOT is .agents/skills-intent-index.yaml (intents, match patterns, forbid families).
+When every precision `match` pattern misses, per-intent `soft` cues (paraphrase/
+typo words) get one fuzzy pass; a total miss falls back to `fallback.primary_skill`
+(default demo1-vibe-max-agency) instead of stopping on null.
 Default forbid families (counter-evidence, macsrc-patchdrop, triad) stay off the
-default path unless the user text itself matches a family's `unlock` pattern.
+default path unless the user text itself matches a family's `unlock` pattern;
+a family declaring `veto: soft` keeps its skills with a `veto_relaxed` warning
+instead of dropping them — `veto: hard` (macsrc-patchdrop) still removes.
+Index `auto_promote` adds difficulty tiering: tier1/2 signals promote the
+result to high-performance skills and unlock their gated families; the default
+tier0_light emits no extra output fields (baseline contract preserved).
 
 Usage:
     python -B scripts/demo1_vibe_skill_router.py resolve "<user text>"
     python -B scripts/demo1_vibe_skill_router.py resolve --root . --index .agents/skills-intent-index.yaml "<user text>"
+    python -B scripts/demo1_vibe_skill_router.py resolve --text-file <utf8 path>   # "-" = stdin
     python -B scripts/demo1_vibe_skill_router.py --list-intents
+
+    --text-file reads the ask as UTF-8 from a file (or stdin for "-"); use it for
+    Korean/non-ASCII asks on PS 5.1 where argv may be codepage-mangled.
 
 Output: one JSON object {intent, primary, optional, forbidden_skipped, ...}.
 Resolved skill names follow `redirect:` frontmatter on deprecated alias SKILL.md
@@ -18,7 +30,9 @@ fallback no-match), 2 on index/usage/missing-skill errors.
 from __future__ import annotations
 
 import argparse
+import copy
 import difflib
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -27,6 +41,361 @@ import sys
 SCHEMA = "awx.vibe-skill-router.v1"
 DEFAULT_INDEX = ".agents/skills-intent-index.yaml"
 SKILLS_DIR = ".agents/skills"
+_PROJECTION_CACHE = {}
+
+_ENV_NAME = re.compile(r"(?<![A-Za-z0-9_])[A-Z][A-Z0-9]*_[A-Z0-9_]+(?![A-Za-z0-9_])", re.I)
+_ENV_SUBJECT = re.compile(r"환경\s*변수|\b(?:environment|env)\s*(?:variable|var)s?\b", re.I)
+_EXPLICIT_ENV_NAME = re.compile(
+    rf"(?:{_ENV_SUBJECT.pattern})(?:\s+(?:named|called))?\s+[\x60\"']?([A-Za-z][A-Za-z0-9_]{{0,80}})(?![A-Za-z0-9_])",
+    re.I,
+)
+_COORDINATED_ENV_NAMES = re.compile(
+    r"(?<![A-Za-z0-9_])[A-Z][A-Z0-9_]*[\x60\"']?\s*(?:와|과|및|,|\band\b|\bor\b)"
+    r"\s*[\x60\"']?[A-Z][A-Z0-9_]*(?![A-Za-z0-9_])"
+)
+_CREDENTIAL_NAME = re.compile(r"_(?:KEY(?:_FREE|_SECONDARY)?|SECRET|TOKEN)$", re.I)
+_PRIVATE_VALUE = re.compile(
+    r"(?i)(?:\bbearer\s+(?!token\b|authentication\b)[A-Za-z0-9._~+/=-]{8,}|"
+    r"\bsk-[a-z0-9_-]{16,}|\bgh[pousr]_[a-z0-9]{20,}|"
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----|"
+    r"(?<![\w-])[\w-]*(?:api[ _-]?key|password|secret|token)[\x60\"']?\s*[:=]\s*\S+|"
+    r"(?-i:\b[A-Z][A-Z0-9_]*_KEY)[\x60\"']?\s*[:=]\s*\S+|"
+    r"\b(?:my|the)\s+(?:api\s*key|access\s*token|client\s*secret)\s+is\s+"
+    r"(?!(?:required|missing|invalid|optional|set|absent|present|configured|stored)\b)\S+|"
+    r"(?:API\s*키|클라이언트\s*시크릿|토큰)\s*(?:값\s*)?(?:은|는|[:=])\s*"
+    r"[\x60\"']?[A-Za-z0-9._~+/=-]{8,})"
+)
+_KEY_VALUE_WORDS = re.compile(
+    r"\b[A-Z][A-Z0-9_]*_(?:KEY(?:_FREE|_SECONDARY)?|SECRET|TOKEN)[\x60\"']?"
+    r"(?:\s+[\x60\"']\S|"
+    r"\s+(?:to|is|with\s+value)\s+"
+    r"(?!(?:the\s+)?(?:Windows|environment|(?:current\s+)?user\s+(?:scope|environment)|"
+    r"local\s+(?:scope|environment)|system\s+(?:scope|environment))\b)\S+)",
+    re.I,
+)
+_KEY_LABEL = r"(?:\bapi[ _-]?key\b|\bkey\b|API\s*키|키)"
+_OPAQUE_KEY_VALUE = r"[`\"']?[A-Za-z0-9][A-Za-z0-9._~+/=-]{15,}(?![A-Za-z0-9._~+/=-])"
+_NATURAL_KEY_VALUE = re.compile(
+    rf"{_KEY_LABEL}(?:\s*값)?\s*(?:은|는|[:=]|\bis\b|\bwith\b)?\s*{_OPAQUE_KEY_VALUE}", re.I,
+)
+_BARE_KEY_PAIR = re.compile(rf"\b[A-Z][A-Z0-9_]*_(?:API_KEY(?:_FREE|_SECONDARY)?|SECRET|TOKEN)[`\"']?"
+                            rf"[ \t]+{_OPAQUE_KEY_VALUE}")
+_ALIASED_KEY_VALUE = re.compile(
+    rf"(?im)(?:^|[;,])[ \t]*([a-z][a-z0-9-]{{0,30}})[ \t]*[:=][ \t]*{_OPAQUE_KEY_VALUE}",
+)
+_KEY_USE = re.compile(
+    r"(?:^|[.!?,]\s+|\bplease\s+)\s*(?:please\s+)?(?:use|connect|integrate|verify|validate|test)\b|"
+    r"(?:연동|검증|사용)\s*(?:해|하세|하라|부탁)|(?:써|붙여)\s*(?:줘|주세요)", re.I,
+)
+_KEY_ROTATION = re.compile(
+    r"(?:^|[.!?,]\s+|\bplease\s+)\s*(?:please\s+)?(?:replace|rotate)\b|"
+    r"(?:교체|갱신)\s*(?:해|하세|하라|부탁)|바꿔\s*(?:줘|주세요)", re.I,
+)
+_KEY_CONTEXT_EXCLUSION = re.compile(
+    r"(?im)^\s*(?:#{1,6}\s|>|```)|\b(?:how (?:to|do|can|should)|examples?|samples?|"
+    r"(?:do not|don't|never)\s+(?:need to\s+)?(?:use|connect|integrate|verify|validate|test|replace|rotate|call|probe|send)|"
+    r"masking|redaction|test (?:fixtures?|cases?))\b|"
+    r"예시|샘플|연동\s*방법|(?:연동|사용|검증|교체)\s*하지\s*(?:마|말|않)"
+)
+_ENV_WRITE = re.compile(
+    r"\b(?:register|add|set|replace|update|change|save)\b|"
+    r"(?:등록|추가|설정|교체|변경|저장)\s*(?:해|해\s*주|부탁|요청|하세|하라)|"
+    r"(?:넣어|바꿔)\s*(?:줘|주세요|달라)", re.I
+)
+_OTHER_SCOPE = re.compile(
+    r"(?im)^\s*#{1,6}\s|\?|(?:^|[\s/\\])\.env\b|"
+    r"\b(?:machine|system-wide|production|deploy|implement|refactor|pipeline|workflow|"
+    r"source code|api call|powershell script|config(?:uration)?|guide|tutorial|how to)\b|"
+    r"\b(?:environment|env)\s*(?:variables|vars)\b|"
+    r"(?:\b(?:and|then)\s+|[.!;]\s+)(?:also\s+|please\s+)?(?:build|fix|test|patch|edit|modify|remove|"
+    r"restart|install|run|deploy|design|improve)\b|"
+    r"\b[\w.-]+\.(?:py|ps1|java|tsx?|js|json|ya?ml|md|toml|properties|bat)\b|"
+    r"시스템\s*(?:전체|전역|환경\s*변수)|머신\s*범위|운영\s*서버|배포|구현|연동|소스|"
+    r"(?:하고|한\s*뒤|그\s*다음)\s*(?:빌드|테스트|수정|패치|재시작|설치|삭제|실행)|"
+    r"가드레일|라우팅|등록\s*(?:방법|절차)|(?:하지|하지는)\s*(?:마|말|않)|"
+    r"\b(?:do not|don't|never)\s+(?:register|add|set|replace|update|change|save)\b"
+)
+
+
+def _provider_credential_name(text: str, labeled_provider: str = "") -> str:
+    """Resolve a single configured API key without returning text from the prompt."""
+    path = Path(__file__).resolve().parents[1] / "config/project-resources.json"
+    try:
+        catalog = json.loads(path.read_text(encoding="utf-8-sig"))
+        if catalog["schemaVersion"] != "awx.project-resources.v1":
+            return ""
+        providers = catalog["providers"]
+        names = {name for entries in providers.values() for name in entries
+                 if re.fullmatch(r"[A-Z][A-Z0-9_]{1,67}_API_KEY(?:_FREE|_SECONDARY)?", name)}
+        explicit = {match.upper() for match in _ENV_NAME.findall(text) if _CREDENTIAL_NAME.search(match)}
+        aliases = [provider for provider in providers
+                   if re.search(rf"(?<![A-Za-z0-9_]){re.escape(provider)}(?![A-Za-z0-9_])", text, re.I)]
+        if len(aliases) > 1 or len(explicit) > 1:
+            return ""
+        if explicit:
+            return next(iter(explicit & names), "") if not aliases or explicit <= set(providers[aliases[0]]) else ""
+        if len(aliases) == 1 and (labeled_provider == aliases[0] or re.search(_KEY_LABEL, text, re.I)):
+            primary = [name for name in providers[aliases[0]] if name in names and name.endswith("_API_KEY")]
+            if len(primary) == 1:
+                return primary[0]
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+        pass
+    return ""
+
+
+def credential_intake(text: str) -> str:
+    """Classify in memory and return only an action and an allowlisted name."""
+    text = text.lstrip("\ufeff")  # Some Windows stdin writers prepend a UTF-8 BOM.
+    labeled = _ALIASED_KEY_VALUE.search(text)
+    labeled_provider = labeled.group(1).lower() if labeled else ""
+    private = bool(_PRIVATE_VALUE.search(text) or _KEY_VALUE_WORDS.search(text)
+                   or _NATURAL_KEY_VALUE.search(text) or _BARE_KEY_PAIR.search(text))
+    if labeled_provider and _provider_credential_name(labeled_provider, labeled_provider):
+        private = True
+    rotation = _KEY_ROTATION.search(text)
+    if (len(text) <= 1000 and not _KEY_CONTEXT_EXCLUSION.search(text)
+            and (rotation or _KEY_USE.search(text))):
+        name = _provider_credential_name(text, labeled_provider)
+        if name:
+            action = "provider-key-rotate" if rotation else "provider-key-use"
+            return f"{action}:{name}"
+    if private:
+        return "private-input"
+    if (not _ENV_WRITE.search(text) or _OTHER_SCOPE.search(text)
+            or _COORDINATED_ENV_NAMES.search(text)):
+        return ""
+    names = {match.upper() for match in _ENV_NAME.findall(text)}
+    if not names:
+        names = {name.upper() for name in _EXPLICIT_ENV_NAME.findall(text)
+                 if name.lower() not in {"in", "is", "as", "to", "and", "with", "for"}}
+    if len(names) != 1 or not (_ENV_SUBJECT.search(text) or _CREDENTIAL_NAME.search(next(iter(names)))):
+        return ""
+    return "local-env-quick"
+
+
+def local_environment_intake(text: str) -> str:
+    """Preserve the three-way intake contract used by the managed adapter."""
+    result = credential_intake(text)
+    return "private-input" if result.startswith("provider-key-") else result
+
+
+def credential_intake_context(text: str) -> str:
+    action, _, name = credential_intake(text).partition(":")
+    if action == "provider-key-use":
+        return (f"PROVIDER_KEY_USE: {name}. Run scripts/use_project_keys.ps1 -Runtime -CheckName {name}. "
+                "If present, resume within the user's conditions and authorized verification. For a new value use local masked input. "
+                "Keep prompt and value out of tools, handoff and delegation. See DEMO1-LOCAL-QUICK-TASKS.md.")
+    if action == "provider-key-rotate":
+        return (f"PROVIDER_KEY_ROTATE: {name}. Use local masked input (-Replace for an existing user entry), "
+                "then resume the authorized integration after the replacement receipt. Keep prompt and value out of "
+                "tools, handoff and delegation. See DEMO1-LOCAL-QUICK-TASKS.md.")
+    if action == "private-input":
+        return ("PRIVATE_INPUT: Keep prompt and value out of tools, files, logs and delegation. "
+                "Resolve provider and authorization before acting. Use the existing local masked input for an authorized write.")
+    if action == "local-env-quick":
+        return ("LOCAL_ENV_QUICK: Handle the Windows User-scope registration in this session. For a credential use "
+                "scripts/set-local-provider-key.ps1 -Name <NAME> -Open (-Replace only if requested). Report actual status.")
+    return ""
+
+
+def projection_json(value):
+    return json.dumps(value, ensure_ascii=True, separators=(",", ":"))
+
+
+def project_routes(root, page=0, max_bytes=8000):
+    """Read-only, paginated view of the typed SSOT; never an authority cache.
+
+    Every call reads current input bytes. Only parsing/rendering is reusable.
+    The complete route body stays at source and is loaded on demand by callers.
+    """
+    root = Path(root).resolve()
+    if type(page) is not int or page < 0 or not 2000 <= max_bytes <= 8000:
+        raise ValueError("invalid-projection-page-or-budget")
+    inputs, snapshots = [], {}
+    def fresh_bytes(path):
+        key = path
+        if key not in snapshots:
+            try:
+                # [WHY 2026-10-25] pairedArtifact may pin a directory
+                # ('scripts/relay/' on demo1-relay-collector); its snapshot is
+                # the immediate (name, kind, size) listing so add/remove/resize
+                # invalidates the cached projection like a file rewrite does.
+                if path.is_dir():
+                    data = projection_json(sorted(
+                        (p.name, "d" if p.is_dir() else "f",
+                         0 if p.is_dir() else p.stat().st_size)
+                        for p in path.iterdir())).encode("utf-8")
+                else:
+                    data = path.read_bytes()
+                stat = path.stat()
+                snapshots[key] = (data, (stat.st_dev, stat.st_ino))
+            except FileNotFoundError:
+                snapshots[key] = (None, None)
+        return snapshots[key]
+    def checked_path(relative):
+        relative = relative.partition("#")[0]
+        # [WHY 2026-10-25] a single trailing '/' marks a directory
+        # pairedArtifact ('scripts/relay/'); normalize it away so the segment
+        # validator does not read it as an empty segment. '//' still fails.
+        if relative.endswith("/"):
+            relative = relative[:-1]
+        path = Path(relative)
+        if (path.is_absolute() or ":" in relative or "\\" in relative
+                or any(part.casefold() in ("", ".", "..", ".secrets") for part in relative.split("/"))
+                or path.name.casefold().startswith(".env") or path.name.casefold() in ("auth.json", "models_cache.json")):
+            raise ValueError("invalid-route-path")
+        path = root / path
+        resolved = path.resolve()
+        if not resolved.is_relative_to(root):
+            raise ValueError("route-path-outside-root")
+        if (any(part.casefold() == '.secrets' for part in resolved.relative_to(root).parts)
+                or resolved.name.casefold().startswith('.env')
+                or resolved.name.casefold() in ('auth.json', 'models_cache.json')):
+            raise ValueError('invalid-route-path')
+        return path
+    def read(relative):
+        path = checked_path(relative)
+        data, stamp = fresh_bytes(path)
+        inputs.append((relative, hashlib.sha256(data).hexdigest() if data is not None else None, stamp))
+        fragment = relative.partition("#")[2]
+        if data is not None and fragment:
+            if path.suffix == ".json":
+                def names(value):
+                    if isinstance(value, dict):
+                        return any(value.get(key) == fragment for key in ("id", "name", "canonicalId")) or any(names(v) for v in value.values())
+                    return isinstance(value, list) and any(names(v) for v in value)
+                present = names(json.loads(data))
+            else:
+                present = bool(re.search(r"(?m)^\s*-?\s*id:\s*['\"]?" + re.escape(fragment) + r"['\"]?\s*$", data.decode("utf-8-sig")))
+            if not present:
+                raise ValueError("route-fragment-missing")
+        return data
+    raw = read(".agents/skills/INDEX.md")
+    if raw is None or len(raw) > 512 * 1024:
+        raise ValueError("typed-index-missing-or-oversize")
+    # Include the applicable instruction hierarchy and actual tool code bytes;
+    # same-size rewrites and recreate operations cannot reuse an old view.
+    for directory in list(reversed(root.parents)) + [root, root / ".agents", root / SKILLS_DIR]:
+        for name in ("AGENTS.md", "AGENTS.override.md"):
+            path = directory / name
+            data, stamp = fresh_bytes(path)
+            inputs.append((str(path), hashlib.sha256(data).hexdigest() if data is not None else None, stamp))
+    inputs.append(("tool", hashlib.sha256(fresh_bytes(Path(__file__))[0]).hexdigest()))
+    missing = []
+    layout_key = ("layout", str(root), root.stat().st_dev, root.stat().st_ino,
+                  projection_json(inputs), max_bytes)
+    if layout_key in _PROJECTION_CACHE:
+        pages = copy.deepcopy(_PROJECTION_CACHE[layout_key])
+        # Parsing can be cached; current path resolution/protection cannot.
+        for cached_page in pages:
+            for row in cached_page["routes"]:
+                for field in ("source", "pairedArtifact"):
+                    if row.get(field):
+                        checked_path(row[field])
+    else:
+        # Only scalar projection fields are read; nested routing contracts stay at
+        # the typed source. This accepts its folded trigger without a new YAML dependency.
+        text = raw.decode("utf-8-sig")
+        starts = list(re.finditer(r"(?m)^  - [A-Za-z_]+:\s*([^\n]+)", text))
+        rows, identities = [], set()
+        for number, match in enumerate(starts):
+            block = text[match.start():starts[number + 1].start() if number + 1 < len(starts) else len(text)]
+            kind = re.search(r"(?m)^\s*-?\s*kind:\s*([^\n]+)", block)
+            if not kind:
+                raise ValueError("route-kind-missing")
+            fields = {"kind": _scalar(kind.group(1))}
+            for key in ("canonicalId", "source", "pairedArtifact", "status"):
+                field = re.search(r"(?m)^\s+" + key + r":\s*([^\n]+)", block)
+                if field:
+                    fields[key] = _scalar(field.group(1))
+            identity = (fields["kind"], fields.get("canonicalId"))
+            if not all(isinstance(value, str) and value for value in identity) or not fields.get("source"):
+                raise ValueError("route-identity-or-source-missing")
+            if identity in identities:
+                raise ValueError("duplicate-route-identity")
+            identities.add(identity)
+            trigger = re.search(r"(?m)^\s+trigger:\s*(.*)$", block)
+            if trigger:
+                value = trigger.group(1).strip()
+                if value in (">-", ">", "|-", "|"):
+                    value = " ".join(line.strip() for line in block[trigger.end():].splitlines()
+                                     if line.strip() and not line.strip().startswith("```"))
+                fields["trigger"] = str(_scalar(value) or "")[:80]
+            for key in ("source", "pairedArtifact"):
+                relative = fields.get(key)
+                if relative:
+                    checked_path(relative)
+                    fields["sha256" if key == "source" else "pairedSha256"] = "0" * 64
+            rows.append(fields)
+        if not rows:
+            raise ValueError("typed-index-no-routes")
+        base = {"schemaVersion": "awx.skill-projection.v1", "totalRoutes": len(rows),
+                "page": 0, "nextPage": None, "cache": "miss", "fingerprint": "0" * 64,
+                "missingPaths": [], "missingPathsScope": "page", "routes": []}
+        pages = [copy.deepcopy(base)]
+        for row in rows:
+            pages[-1]["routes"].append(row)
+            if len(projection_json(pages[-1]).encode("utf-8")) + 32 > max_bytes:
+                pages[-1]["routes"].pop()
+                if not pages[-1]["routes"]:
+                    raise ValueError("projection-row-or-missing-list-oversize")
+                pages[-1]["nextPage"] = len(pages)
+                pages.append({**copy.deepcopy(base), "page": len(pages), "routes": [row]})
+        if len(_PROJECTION_CACHE) >= 16:
+            _PROJECTION_CACHE.clear()
+        _PROJECTION_CACHE[layout_key] = copy.deepcopy(pages)
+    if page >= len(pages):
+        raise ValueError("projection-page-out-of-range")
+    # Read/hash only this page's bodies; pagination does not eagerly load every
+    # skill or script. Missing-path metadata is explicitly page-scoped.
+    for fields in pages[page]["routes"]:
+        for field in ("source", "pairedArtifact"):
+            if fields.get(field):
+                data = read(fields[field])
+                fields["sha256" if field == "source" else "pairedSha256"] = inputs[-1][1]
+                if data is None:
+                    missing.append(fields[field])
+                directory = checked_path(fields[field]).parent
+                while directory != root:
+                    for name in ("AGENTS.md", "AGENTS.override.md"):
+                        read((directory / name).relative_to(root).as_posix())
+                    directory = directory.parent
+        source = fields["source"]
+        if source.startswith(SKILLS_DIR + "/") and source.endswith("/SKILL.md"):
+            current, seen = source.split("/")[2], set()
+            for _ in range(4):
+                if current in seen:
+                    raise ValueError("route-alias-cycle")
+                seen.add(current)
+                content = read(SKILLS_DIR + "/" + current + "/SKILL.md")
+                target = _frontmatter_redirect(root, current, content=content) if content is not None else None
+                if not target:
+                    break
+                if not re.fullmatch(r"[A-Za-z0-9_.-]+", target):
+                    raise ValueError("invalid-route-alias")
+                if read(SKILLS_DIR + "/" + target + "/SKILL.md") is None:
+                    raise ValueError("route-alias-target-missing")
+                directory = root / SKILLS_DIR / target
+                while directory != root:
+                    for name in ('AGENTS.md', 'AGENTS.override.md'):
+                        read((directory / name).relative_to(root).as_posix())
+                    directory = directory.parent
+                current = target
+            else:
+                raise ValueError("route-alias-depth")
+    fingerprint = hashlib.sha256(projection_json(inputs).encode()).hexdigest()
+    pages[page]["fingerprint"] = fingerprint
+    pages[page]["missingPaths"] = sorted(set(missing))
+    if len(projection_json(pages[page]).encode("utf-8")) > max_bytes:
+        raise ValueError("projection-missing-list-oversize")
+    key = (str(root), root.stat().st_dev, root.stat().st_ino, fingerprint, max_bytes, page)
+    hit = key in _PROJECTION_CACHE
+    result = copy.deepcopy(_PROJECTION_CACHE.get(key, pages[page]))
+    result["cache"] = "hit" if hit else "miss"
+    if len(_PROJECTION_CACHE) >= 16:
+        _PROJECTION_CACHE.clear()
+    _PROJECTION_CACHE[key] = copy.deepcopy(result)
+    return result
 
 
 # --- minimal YAML-subset loader (fallback when PyYAML is absent) -------------
@@ -38,11 +407,17 @@ def _scalar(text):
     text = text.strip()
     if text in ("", "null", "~", "Null", "NULL"):
         return None
+    if text in ("true", "True", "TRUE", "false", "False", "FALSE"):
+        return text in ("true", "True", "TRUE")
     if text.startswith("[") and text.endswith("]"):
         inner = text[1:-1].strip()
         if not inner:
             return []
-        return [_scalar(part) for part in inner.split(",")]
+        # [WHY 2026-10-25] inner.split(",") also cut commas inside quoted scalars
+        # ('a,b'), corrupting values. The lookahead splits only on a comma whose
+        # remainder holds balanced '...'/"..." state, so quoted commas stay data.
+        parts = re.split(r""",(?=(?:[^'"]|'[^']*'|"(?:[^"\\]|\\.)*")*$)""", inner)
+        return [_scalar(part) for part in parts]
     if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
         return text[1:-1]
     if re.fullmatch(r"-?\d+", text):
@@ -134,6 +509,53 @@ def _norm(text):
     return re.sub(r"\s+", " ", (text or "").lower()).strip()
 
 
+def _recommendation_text(user_text, index):
+    """Score affirmative clauses only; never rewrite the caller's request.
+
+    This is a conservative recommendation view, not execution/approval logic.
+    Unclear exclusions/alternatives and incidental quotes supply no evidence.
+    """
+    parts = re.split(
+        r"(?<=[.!?])\s+|[;\n]+|\bbut\s+(?:do\s+)?|"
+        r"(?<=말고)\s*|(?<=아니라)\s*|(?<=하고)\s+|"
+        r",\s*(?=(?:use|choose|select|do\s+not|don't|not)\b)|"
+        r"\s+(?=(?:and\s+)?(?:do\s+not|don't|never|without|instead\s+of)\b)",
+        user_text or "", flags=re.I)
+    affirmative = []
+    for part in parts:
+        # A quote is a mention unless an affirmative command explicitly uses it.
+        def quote(match):
+            prefix, suffix = part[:match.start()], part[match.end():]
+            selected = re.search(r"\b(?:use|choose|select|invoke|run|call)\s*$", prefix, re.I)
+            selected = selected or re.match(r"\s*(?:을|를)?\s*(?:사용|선택|실행|호출)", suffix)
+            return match.group() if selected else " "
+        part = re.sub(r'"[^"\n]*"|(?<!\w)\'[^\'\n]*\'|`[^`\n]*`', quote, part)
+        if re.search(
+                r"\b(?:do\s+not|don't|never|avoid|exclude|without)\b|"
+                r"^\s*(?:not\b|instead\s+of)|\b(?:forbidden|prohibited)\b|"
+                r"지\s*(?:마|말)|말고|아니라|금지|제외", part, re.I):
+            # Preserve existing literal behavior requests expressed negatively
+            # by the index itself; excluded tool names do not meet this test.
+            for entry in index.get("intents") or []:
+                if not isinstance(entry, dict):
+                    continue
+                for pattern in entry.get("match") or []:
+                    if (isinstance(pattern, str) and not pattern.startswith("re:") and pattern.lower() in part.lower()
+                            and re.search(r"\b(?:not|never|avoid)\b|지(?:\s*(?:마|말)|$)", pattern, re.I)):
+                        affirmative.append(pattern)
+            continue
+        if (re.search(r"\?.*\bor\b|\bor\b.*\?", part, re.I)
+                or re.search(r"\b(?:maybe|perhaps|not sure|undecided)\b.*\bor\b", part, re.I)
+                or re.search(r"(?:또는|혹은).*(?:모르|미정|결정하지|불명확)", part)
+                or re.search(r"(?:쓸지|할지).*(?:모르|미정)", part)
+                or re.fullmatch(r"\s*[\w.-]+\s*\?\s*", part)
+                or (re.search(r"\bis\s+not\b", part, re.I)
+                    and not re.search(r"\bnot\s+(?:working|configured|available|reachable|responding|running)\b", part, re.I))):
+            continue
+        affirmative.append(part)
+    return " ".join(affirmative)
+
+
 def _match_count(patterns, text):
     count = 0
     for pat in patterns or []:
@@ -152,11 +574,11 @@ def _match_count(patterns, text):
 
 # --- skill folder / alias redirect resolution -------------------------------
 
-def _frontmatter_redirect(root, skill_name):
+def _frontmatter_redirect(root, skill_name, *, content=None):
     """`redirect:` target declared in a skill's SKILL.md frontmatter, or None."""
     path = Path(root) / SKILLS_DIR / skill_name / "SKILL.md"
     try:
-        head = path.read_bytes()[:8192].decode("utf-8-sig", errors="replace")
+        head = (path.read_bytes() if content is None else content)[:8192].decode("utf-8-sig", errors="replace")
     except OSError:
         return None
     lines = head.splitlines()
@@ -206,15 +628,63 @@ def _missing_skill_error(root, result, missing):
     return result
 
 
+# --- difficulty auto-promote (index `auto_promote` block) ---------------------
+# tier0_light = 기본(출력 계약 불변) < tier1_tactical < tier2_strategic.
+# 승격된 티어의 primary/optional_skill과 unlock_families는 인덱스에서 읽는다.
+
+_SUBSYSTEM_BOUNDARY = r"(?<![a-z0-9]){}(?![a-z0-9])"
+
+
+def _subsystem_name_hits(names, text):
+    """Count distinct canonical subsystem names mentioned (extremez/overdrive/
+    cfvm/moe). `extreme-z` and `extremez` canonicalize to one hit."""
+    canon = set()
+    for name in names or []:
+        if not isinstance(name, str) or not name:
+            continue
+        norm = re.sub(r"[^a-z0-9]", "", name.lower())
+        if norm and re.search(_SUBSYSTEM_BOUNDARY.format(re.escape(name.lower())), text):
+            canon.add(norm)
+    return len(canon)
+
+
+def _auto_promote(index, text):
+    """Return (tier, matched_signals, tier_cfg). tier2 is evaluated before
+    tier1 so strategic signals always win; tier0_light means no promotion."""
+    promote = index.get("auto_promote") or {}
+    names = promote.get("subsystem_names") or []
+    multi = _subsystem_name_hits(names, text) >= 2
+    for tier in ("tier2_strategic", "tier1_tactical"):
+        cfg = promote.get(tier) or {}
+        hits = []
+        for pat in cfg.get("signals") or []:
+            if pat == "multi_subsystem":
+                if multi:
+                    hits.append(pat)
+            elif _match_count([pat], text):
+                hits.append(pat)
+        if hits:
+            return tier, hits, cfg
+    return "tier0_light", [], {}
+
+
+def _invariant_guards(index):
+    """승격 시 항상 함께 적용되는 불변 가드 스킬 목록(index `invariant_guards`)."""
+    return list((index.get("auto_promote") or {}).get("invariant_guards") or [])
+
+
 def resolve(index, user_text, root="."):
-    text = _norm(user_text)
+    text = _norm(_recommendation_text(user_text, index))
     families = index.get("families") or {}
     defaults = index.get("default_forbid_families") or []
+    tier, tier_hits, tier_cfg = _auto_promote(index, text)
+    tier_unlocks = set(tier_cfg.get("unlock_families") or [])
 
     unlocked = sorted(
         name for name, fam in families.items()
         if _match_count((fam or {}).get("unlock"), text) > 0
     )
+    unlocked = sorted(set(unlocked) | tier_unlocks)
 
     intents = index.get("intents") or []
     scored = []
@@ -229,33 +699,101 @@ def resolve(index, user_text, root="."):
     # (e.g. "PatchDrop" must not lose to source-write's `patch` substring).
     pool = [pair for pair in scored if pair[1].get("explicit")] or scored
     best = max(pool, key=lambda pair: pair[0])[1] if pool else None
+    score = max((s for s, _ in scored), default=0)
+    soft_score = 0
+
+    if best is None:
+        # Soft/fuzzy pass: low-precision `soft` cues (paraphrase/typo words)
+        # rescue an ask that missed every `match` pattern. Only fires on a
+        # total precision miss — it never reorders a scored result.
+        soft_scored = []
+        for entry in intents:
+            if not isinstance(entry, dict):
+                continue
+            hits = _match_count(entry.get("soft"), text)
+            if hits:
+                soft_scored.append((hits, entry))
+        soft_pool = [pair for pair in soft_scored if pair[1].get("explicit")] or soft_scored
+        if soft_pool:
+            soft_score, best = max(soft_pool, key=lambda pair: pair[0])
 
     if best is None:
         fallback = index.get("fallback") or {}
-        return {
+        signals = fallback.get("development_signals")
+        use_fallback = signals is None or _match_count(signals, text) > 0
+        primary = fallback.get("primary_skill") if use_fallback else None
+        result = {
             "schemaVersion": SCHEMA,
             "intent": None,
-            "primary": fallback.get("primary_skill"),
+            "primary": primary,
             "optional": None,
             "forbidden_skipped": sorted(set(defaults) - set(unlocked)),
             "unlocked_families": unlocked,
             "score": 0,
-            "notes": fallback.get("notes"),
+            "via": "fallback" if use_fallback else "none",
+            "notes": fallback.get("notes") if use_fallback else None,
         }
+        if tier != "tier0_light":
+            result["autoPromotedFrom"] = {
+                "intent": None, "primary": primary, "optional": None}
+            result["primary"] = tier_cfg.get("primary_skill") or primary
+            result["optional"] = tier_cfg.get("optional_skill")
+            result["tier"] = tier
+            result["tierSignals"] = tier_hits
+            guards = _invariant_guards(index)
+            if guards:
+                result["guards"] = guards
+            missing = [name for name in (result["primary"], result["optional"])
+                       if name and not _skill_exists(root, name)]
+            if missing:
+                return _missing_skill_error(root, result, missing)
+        return result
 
     forbidden = (set(defaults) | set(best.get("forbid_families") or [])) - set(unlocked)
-    forbidden_skills = {
-        skill for fam in forbidden
-        for skill in ((families.get(fam) or {}).get("skills") or [])
+    # `veto: hard` (default) drops the family's skills; `veto: soft` keeps them
+    # and only reports `veto_relaxed` — advisory/deliberation skills may stay
+    # routed, destructive pipelines (macsrc-patchdrop) stay hard.
+    hard_fams = {
+        fam for fam in forbidden
+        if (families.get(fam) or {}).get("veto", "hard") != "soft"
     }
+    soft_fams = forbidden - hard_fams
+
+    def _family_skills(fams):
+        return {
+            skill for fam in fams
+            for skill in ((families.get(fam) or {}).get("skills") or [])
+        }
+
+    hard_skills, soft_skills = _family_skills(hard_fams), _family_skills(soft_fams)
     primary, optional = best.get("primary_skill"), best.get("optional_skill")
-    vetoed = []
-    if primary in forbidden_skills:
+    vetoed, veto_relaxed = [], []
+    if primary in hard_skills:
         vetoed.append(primary)
         primary = None
-    if optional in forbidden_skills:
+    elif primary in soft_skills:
+        veto_relaxed.append(primary)
+    if optional in hard_skills:
         vetoed.append(optional)
         optional = None
+    elif optional in soft_skills:
+        veto_relaxed.append(optional)
+
+    # Difficulty promotion: tier2 overrides primary+optional with the tier's
+    # configured high-performance skills (already unlocked above so the veto
+    # pass cannot strip them); tier1 keeps the resolved primary and only fills
+    # an empty optional slot. The pre-promotion routing is preserved for audit.
+    promoted_from = None
+    if tier != "tier0_light":
+        promoted_from = {
+            "intent": best.get("intent"),
+            "primary": primary,
+            "optional": optional,
+        }
+        if tier_cfg.get("primary_skill"):
+            primary = tier_cfg["primary_skill"]
+        if optional is None or tier_cfg.get("optional_skill"):
+            optional = tier_cfg.get("optional_skill") or optional
 
     redirects = {}
     if primary:
@@ -270,11 +808,21 @@ def resolve(index, user_text, root="."):
         "optional": optional,
         "forbidden_skipped": sorted(forbidden),
         "unlocked_families": unlocked,
-        "score": max(s for s, _ in scored),
+        "score": score,
+        "soft": soft_score > 0,
+        "softScore": soft_score,
         "vetoed": vetoed,
+        "veto_relaxed": veto_relaxed,
         "redirects": redirects,
         "notes": best.get("notes"),
     }
+    if tier != "tier0_light":
+        result["tier"] = tier
+        result["tierSignals"] = tier_hits
+        result["autoPromotedFrom"] = promoted_from
+        guards = _invariant_guards(index)
+        if guards:
+            result["guards"] = guards
     missing = [name for name in (primary, optional) if name and not _skill_exists(root, name)]
     if missing:
         return _missing_skill_error(root, result, missing)
@@ -302,19 +850,40 @@ def _list_intents(index):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", nargs="?", default="resolve", choices=("resolve",))
+    parser.add_argument("action", nargs="?", default="resolve", choices=("resolve", "catalog", "local-env-intake"))
     parser.add_argument("text", nargs="?", default="", help="User ask to resolve")
     parser.add_argument("--root", default=".")
     parser.add_argument("--index", default=DEFAULT_INDEX)
+    parser.add_argument("--page", type=int, default=0, help="catalog: zero-based page, at most 8000 UTF-8 bytes")
     parser.add_argument("--list-intents", action="store_true",
                         help="Print the intent table as JSON and exit")
+    parser.add_argument("--intake-context", action="store_true", help="Emit safe guidance for local-env-intake")
+    parser.add_argument("--text-file", default=None,
+                        help="Read the ask from a UTF-8 file ('-' = stdin); "
+                             "takes precedence over positional text")
     args = parser.parse_args()
+    if args.action == "local-env-intake":
+        classify = credential_intake_context if args.intake_context else local_environment_intake
+        text = sys.stdin.read()
+        if args.intake_context and not text:
+            return 2
+        print(classify(text))
+        return 0
     try:
+        if args.action == "catalog":
+            print(projection_json(project_routes(args.root, args.page)))
+            return 0
         index = load_index(args.root, args.index)
         if args.list_intents:
             result = _list_intents(index)
         else:
-            result = resolve(index, args.text, args.root)
+            text = args.text
+            if args.text_file is not None:
+                if args.text_file == "-":
+                    text = sys.stdin.read()
+                else:
+                    text = Path(args.text_file).read_text(encoding="utf-8")
+            result = resolve(index, text, args.root)
     except (OSError, ValueError, KeyError, TypeError) as error:
         result = {"schemaVersion": SCHEMA, "status": "error",
                   "reason": str(error) or "index-load-failed"}
