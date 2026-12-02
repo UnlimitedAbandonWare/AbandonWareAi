@@ -271,6 +271,9 @@
     let initialCatalogBinding = !verifiedCatalogOwner;
     let terminalCatalogStatus = null;
     let catalogCurrent = false;
+    let hydratedOwner = null;
+    let refreshRequested = false;
+    let catalogInFlight = false;
     let windowSize = PAGE;
     let windowKey = "";
     let modelTouched = false;
@@ -606,6 +609,8 @@
     }
     async function refresh(discover = false, options = {}) {
       if (terminalCatalogStatus || terminalRecheckStatus) return { ok: false, status: terminalCatalogStatus || terminalRecheckStatus };
+      refreshRequested = true;
+      catalogInFlight = true;
       const ticket = ++catalogTicket;
       const context = connectionContextEpoch;
       const current = () => ticket === catalogTicket && context === connectionContextEpoch
@@ -643,6 +648,7 @@
           ? { ...row, selectable: false, reason: "catalog_identity_conflict" } : row).slice(0, 1100);
         publicCatalogLoaded = Boolean(discover);
         catalogCurrent = true;
+        hydratedOwner = verifiedCatalogOwner;
         const serverDefault = choices.find(row => row.defaultChoice === true && row.selectable);
         const firstSessionDefault = (select.dataset.firstSessionModel || "").split(",")
           .map(id => id.trim()).map(id => choices.find(row => row.id === id && row.selectable))
@@ -680,6 +686,8 @@
         doc.dispatchEvent(new CustomEvent("chat:model-catalog", { detail: { ready: false } }));
         if (terminalCatalogStatus) render();
         return { ok: false, status: terminalCatalogStatus };
+      } finally {
+        if (ticket === catalogTicket) catalogInFlight = false;
       }
     }
     if (moreButton) moreButton.addEventListener("click", () => { windowSize += PAGE; render(); });
@@ -737,8 +745,8 @@
         modelTouched = true;
         if (automaticDefaultActive && select.value !== select.dataset.awxCatalogDefaultModel) {
           automaticDefaultActive = false;
-          ready();
         }
+        ready();
         render();
         return;
       }
@@ -777,14 +785,43 @@
       // hydration. Only a changed or unverified context invalidates catalog IO.
       if (verified && ((initial && !verifiedCatalogOwner) || verified === verifiedCatalogOwner)) {
         verifiedCatalogOwner = verified;
+        if (catalogCurrent) {
+          hydratedOwner = verified;
+        }
+        if (refreshRequested && !catalogCurrent && !catalogInFlight) {
+          void refresh(["all", "unavailable"].includes(filter.value), { preserveSelection: modelTouched });
+        }
         return;
       }
+      const priorOwner = verifiedCatalogOwner;
+      const ownerChanged = verified !== priorOwner;
+      const hadStaleUnverifiedCatalog = Boolean(verified && catalogCurrent && hydratedOwner !== verified);
       verifiedCatalogOwner = verified;
       connectionContextEpoch++;
       recheckInFlight.clear();
+      if ((priorOwner && ownerChanged) || hadStaleUnverifiedCatalog) {
+        choices = [];
+        catalogCurrent = false;
+        hydratedOwner = null;
+        defaultApplied = false;
+        modelTouched = false;
+        automaticDefaultActive = false;
+        automaticDefaultWasSuccessor = false;
+        renderNativeOptions("");
+        render();
+        ready();
+      }
+      if (verified && (refreshRequested || hadStaleUnverifiedCatalog) && !catalogCurrent) {
+        void refresh(["all", "unavailable"].includes(filter.value), { preserveSelection: modelTouched });
+      }
     });
     const refreshPreservingSelection = () => refresh(["all", "unavailable"].includes(filter.value), { preserveSelection: true });
     doc.addEventListener("awx:successor-catalog-refresh", () => { void refresh(false, { preserveSelection: true }); });
+    doc.addEventListener("awx:settings-retry", () => {
+      if (refreshRequested && !catalogCurrent && !catalogInFlight) {
+        void refresh(["all", "unavailable"].includes(filter.value), { preserveSelection: modelTouched });
+      }
+    });
     const connectionManager = createConnectionManager(doc, { adapter: env.connectionAdapter, fetch: fetchImpl, onCatalogRefresh: refreshPreservingSelection });
     if (env.autostart !== false) void refresh(false);
     return { refresh, refreshPreservingSelection, render, connectionManager };

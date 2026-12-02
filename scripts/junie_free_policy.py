@@ -34,7 +34,7 @@ BLOCKED_FLAGS = frozenset({
     "--config-location", "--model-location", "--agent", "--agent-location",
     "--trust-project", "--model-default-locations", "--agent-default-location",
     "--config-default-locations", "--mcp-default-locations", "--mcp-location",
-    "--extensions-default-location",
+    "--extensions-default-location", "--project", "-p",
 })
 _BYOK_CONFIG_KEYS = frozenset({
     "provider", "byok", "apikey", "api_key", "openai", "anthropic", "google",
@@ -242,12 +242,260 @@ _FAILURE_STATUS = re.compile(
 )
 
 
-def _json_object(text: str) -> Mapping | None:
+class _DuplicateJsonKeyError(ValueError):
+    """Raised when a JSON object repeats a key or canonical billing/status field."""
+
+
+_COST_KEYS_LOWER = frozenset({"cost", "costusd", "totalcost", "totalcostusd"})
+_SENSITIVE_CI_KEYS = frozenset({
+    "cost", "costusd", "totalcost", "totalcostusd", "model", "modelid",
+    "model_name", "paidfallback", "llmusage", "usage", "error", "errors",
+    "status", "statuscode", "httpstatus", "httpstatuscode", "ok", "success", "is_error",
+})
+
+
+def _strict_json_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj: dict[str, object] = {}
+    seen_lower: set[str] = set()
+    for k, v in pairs:
+        kl = str(k).strip().lower()
+        if k in obj or (kl in _SENSITIVE_CI_KEYS and kl in seen_lower):
+            raise _DuplicateJsonKeyError(f"duplicate_json_key:{k}")
+        obj[k] = v
+        seen_lower.add(kl)
+    return obj
+
+
+_RAW_COST_TOKEN_RE = re.compile(
+    r"""(?si)(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|(?<![A-Za-z0-9_\\])(cost|costUsd|totalCost|totalCostUsd))\s*:\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([\{\[]|[^\{\}\[\],"'\s]+))|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'"""
+)
+_RAW_FIELD_KEY_RE = re.compile(
+    r"""(?si)(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|(?:^|[{,]\s*)(paidFallback|model|modelId|model_name|status|statusCode|httpStatus|httpStatusCode|errors|error|is_error|isError|ok|success))\s*:|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'"""
+)
+
+
+def _extract_value_at(text: str, idx: int) -> str:
+    n = len(text)
+    while idx < n and text[idx].isspace():
+        idx += 1
+    if idx >= n:
+        return ""
+    ch = text[idx]
+    if ch in ('"', "'"):
+        i = idx + 1
+        esc = False
+        while i < n:
+            c = text[i]
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == ch:
+                return text[idx + 1 : i].strip()
+            i += 1
+        return text[idx:].strip()
+    if ch in ("{", "["):
+        i = idx
+        depth = 0
+        in_q: str | None = None
+        esc = False
+        while i < n:
+            c = text[i]
+            if in_q is not None:
+                if esc:
+                    esc = False
+                elif c == "\\":
+                    esc = True
+                elif c == in_q:
+                    in_q = None
+            else:
+                if c in ('"', "'"):
+                    in_q = c
+                elif c in ("{", "["):
+                    depth += 1
+                elif c in ("}", "]"):
+                    depth -= 1
+                    if depth == 0:
+                        return text[idx : i + 1].strip()
+            i += 1
+        return text[idx:].strip()
+    end = idx
+    while end < n and text[end] not in (",", "}", "]", "\r", "\n"):
+        end += 1
+    return text[idx:end].strip()
+
+
+_RAW_JSON_TOKEN_RE = re.compile(
+    r"""(?s)"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[{}\[\]:,]|[^\s{}\[\]:,"']+"""
+)
+
+
+def _has_raw_duplicate_keys(segment: str) -> bool:
+    if not segment or not segment.strip():
+        return False
+    tokens = _RAW_JSON_TOKEN_RE.findall(segment)
+    stack: list[dict[str, object]] = []
+    n = len(tokens)
+    for idx, t in enumerate(tokens):
+        if t == "{":
+            stack.append({"kind": "obj", "keys": set(), "expect_key": True})
+        elif t == "[":
+            stack.append({"kind": "arr", "expect_key": False})
+        elif t in ("}", "]"):
+            if stack:
+                stack.pop()
+        elif t == ",":
+            if stack and stack[-1]["kind"] == "obj":
+                stack[-1]["expect_key"] = True
+        elif t == ":":
+            continue
+        elif stack and stack[-1]["kind"] == "obj" and stack[-1]["expect_key"]:
+            if idx + 1 < n and tokens[idx + 1] == ":":
+                raw_k = t
+                if len(raw_k) >= 2 and (
+                    (raw_k[0] == '"' and raw_k[-1] == '"') or (raw_k[0] == "'" and raw_k[-1] == "'")
+                ):
+                    raw_k = raw_k[1:-1]
+                k = re.sub(r"\\u([0-9a-fA-F]{4})", lambda u: chr(int(u.group(1), 16)), raw_k).strip().lower()
+                keys: set[str] = stack[-1]["keys"]  # type: ignore[assignment]
+                if k in keys:
+                    return True
+                keys.add(k)
+                stack[-1]["expect_key"] = False
+    return False
+
+
+def _probe_raw_risk_or_error(segment: str) -> tuple[bool, list[str], bool]:
+    if not segment or not segment.strip():
+        return False, [], False
+    risk = _has_raw_bad_cost(segment) or _has_raw_duplicate_keys(segment)
+    diag: list[str] = []
+    failed = False
+    for m in _RAW_FIELD_KEY_RE.finditer(segment):
+        raw_key = m.group(1) or m.group(2) or m.group(3)
+        if not raw_key:
+            continue
+        k = re.sub(r"\\u([0-9a-fA-F]{4})", lambda u: chr(int(u.group(1), 16)), raw_key).strip().lower()
+        val = _extract_value_at(segment, m.end())
+        if k == "paidfallback" and val.lower() == "true":
+            risk = True
+        elif k in ("model", "modelid", "model_name") and val and not is_allowed_junie_lite_model(val):
+            risk = True
+        elif k in ("status", "statuscode", "httpstatus", "httpstatuscode") and val:
+            diag.append(f"status: {val}")
+            if _FAILURE_STATUS.fullmatch(val.strip()):
+                failed = True
+        elif k in ("errors", "error") and val and val.lower() not in ("null", "[]", "{}", "false"):
+            failed = True
+            hm = re.search(r"\b(401|403|429)\b", val)
+            if hm:
+                diag.append(f"code: {hm.group(1)}")
+            diag.append(val[:200])
+        elif (k in ("is_error", "iserror") and val.lower() == "true") or (k in ("ok", "success") and val.lower() == "false"):
+            failed = True
+            diag.append("junie_output_error")
+    return risk, diag, failed
+
+
+def _has_raw_bad_cost(segment: str) -> bool:
+    for m in _RAW_COST_TOKEN_RE.finditer(segment):
+        raw_key = m.group(1) or m.group(2) or m.group(3)
+        if not raw_key:
+            continue
+        key = re.sub(r"\\u([0-9a-fA-F]{4})", lambda u: chr(int(u.group(1), 16)), raw_key).strip().lower()
+        if key not in _COST_KEYS_LOWER:
+            continue
+        val = (m.group(4) or m.group(5) or m.group(6) or "").strip()
+        if not val or val.lower() == "null":
+            continue
+        if not _parse_exact_zero_cost(val):
+            return True
+    return False
+
+
+def _extract_brace_segments_with_unclosed(text: str, max_restarts: int = 64) -> tuple[list[str], list[str]]:
+    """Extract balanced {...} segments plus any unclosed outer {... tails truncated before EOF."""
+    if not text:
+        return [], []
+    segments: list[str] = []
+    unclosed: list[str] = []
+    n = len(text)
+    i = 0
+    depth = 0
+    start = -1
+    in_quote: str | None = None
+    escaped = False
+    restarts = 0
+    while i < n:
+        ch = text[i]
+        if depth > 0:
+            if in_quote is not None:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == in_quote:
+                    in_quote = None
+            else:
+                if ch in ('"', "'"):
+                    in_quote = ch
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        segments.append(text[start : i + 1])
+                        start = -1
+        else:
+            if ch == "{":
+                start = i
+                depth = 1
+                in_quote = None
+                escaped = False
+        i += 1
+        if i == n and depth > 0 and start >= 0 and restarts < max_restarts:
+            unclosed.append(text[start:])
+            restarts += 1
+            i = start + 1
+            depth = 0
+            start = -1
+            in_quote = None
+            escaped = False
+    return segments, unclosed
+
+
+def _extract_brace_segments(text: str, max_restarts: int = 64) -> list[str]:
+    """Extract balanced {...} segments supporting TUI prefixes (with apostrophes) and pretty-printed JSON."""
+    return _extract_brace_segments_with_unclosed(text, max_restarts=max_restarts)[0]
+
+
+def parse_strict_junie_json(text: str) -> tuple[Mapping | None, bool]:
+    """Parse JSON object with Decimal floats and duplicate-key rejection."""
     try:
-        doc = json.loads(text)
+        doc = json.loads(text, parse_float=Decimal, object_pairs_hook=_strict_json_object_pairs)
+    except _DuplicateJsonKeyError:
+        return None, True
     except (ValueError, RecursionError):
-        return None
-    return doc if isinstance(doc, Mapping) else None
+        return None, False
+    return (doc, False) if isinstance(doc, Mapping) else (None, False)
+
+
+def iter_strict_json_objects(text: str):
+    """Yield (doc_or_None, dup_or_raw_risk) across compact, multi-line, or bare-key brace objects."""
+    if not text or not text.strip():
+        return
+    for seg in _extract_brace_segments(text):
+        doc, dup = parse_strict_junie_json(seg)
+        if dup:
+            yield None, True
+        elif doc is not None:
+            yield doc, False
+        elif _has_raw_bad_cost(seg) or _has_raw_duplicate_keys(seg):
+            yield None, True
+
+
+def _json_object(text: str) -> Mapping | None:
+    return parse_strict_junie_json(text)[0]
 
 
 def _error_lines(value: object):
@@ -270,7 +518,13 @@ def _error_lines(value: object):
 def _document_diagnostics(doc: Mapping) -> tuple[list[str], bool]:
     errors = [doc.get(name) for name in ("error", "errors", "errorCode") if doc.get(name)]
     lines = list(_error_lines(errors))
-    failed = bool(errors) or doc.get("success") is False or doc.get("ok") is False
+    failed = (
+        bool(errors)
+        or doc.get("success") is False
+        or doc.get("ok") is False
+        or doc.get("is_error") is True
+        or doc.get("isError") is True
+    )
     for name in ("status", "statusCode", "httpStatus", "httpStatusCode"):
         value = doc.get(name)
         if isinstance(value, (str, int)):
@@ -283,19 +537,19 @@ def _document_diagnostics(doc: Mapping) -> tuple[list[str], bool]:
 
 
 def _parse_exact_zero_cost(value: object) -> bool:
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+    if isinstance(value, bool) or not isinstance(value, (int, float, str, Decimal)):
         return False
     try:
-        amount = Decimal(str(value).strip())
+        amount = value if isinstance(value, Decimal) else Decimal(str(value).strip())
         return amount.is_finite() and amount == 0
     except InvalidOperation:
         return False
 
 
 def _has_invalid_or_positive_cost(scope: Mapping) -> bool:
-    for name in ("cost", "costUsd", "totalCost", "totalCostUsd"):
-        if name in scope and scope.get(name) is not None:
-            if not _parse_exact_zero_cost(scope.get(name)):
+    for raw_key, val in scope.items():
+        if str(raw_key).strip().lower() in _COST_KEYS_LOWER and val is not None:
+            if not _parse_exact_zero_cost(val):
                 return True
     return False
 
@@ -320,6 +574,8 @@ def _document_billing_risk(doc: Mapping) -> bool:
                 return True
             if "cost" not in entry or not _parse_exact_zero_cost(entry.get("cost")):
                 return True
+    elif llm_usage is not None:
+        return True
     return False
 
 
@@ -421,19 +677,42 @@ def classify_junie_outcome(
     for idx, stream in enumerate((stdout, stderr)):
         if not stream:
             continue
-        parsed = _json_object(stream)
-        if parsed is None:
+        closed_segs, unclosed_tails = _extract_brace_segments_with_unclosed(stream)
+        saw_structured = False
+        for seg in closed_segs:
+            parsed, dup_key = parse_strict_junie_json(seg)
+            if dup_key:
+                saw_structured = True
+                billing_risk = True
+                failed = True
+                lines.append("duplicate_json_key")
+            elif isinstance(parsed, Mapping):
+                saw_structured = True
+                diagnostics, s_failed = _document_diagnostics(parsed)
+                lines.extend(diagnostics)
+                failed |= s_failed
+                billing_risk |= _document_billing_risk(parsed)
+            else:
+                u_risk, u_diag, u_failed = _probe_raw_risk_or_error(seg)
+                if u_risk or u_failed:
+                    saw_structured = True
+                    billing_risk |= u_risk
+                    failed |= u_failed
+                    lines.extend(u_diag)
+        for u_seg in unclosed_tails:
+            u_risk, u_diag, u_failed = _probe_raw_risk_or_error(u_seg)
+            if u_risk or u_failed:
+                saw_structured = True
+                billing_risk |= u_risk
+                failed |= u_failed
+                lines.extend(u_diag)
+        if not saw_structured:
             # When --json-output-file produced a valid error-free JSON document with exit 0,
             # stdout holds the TUI/progress transcript and assistant prose (e.g. "Forbidden operations");
             # do not false-positive prose keywords as HTTP 401/403/429 transport failures.
             if idx == 0 and clean_doc_ok:
                 continue
             lines.append(stream)
-        else:
-            diagnostics, s_failed = _document_diagnostics(parsed)
-            lines.extend(diagnostics)
-            failed |= s_failed
-            billing_risk |= _document_billing_risk(parsed)
     if exit_code in (401, 403, 429):
         lines.append(f"code: {exit_code}")
 

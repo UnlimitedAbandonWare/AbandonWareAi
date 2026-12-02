@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+"""Bidirectional Devin <-> SOL 6.2 continuity handoff ledger and restart reconciliation."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+from typing import Any, Callable
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_SCRIPTS_DIR = _REPO_ROOT / "scripts"
+for _p in (str(_REPO_ROOT), str(_SCRIPTS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import central_exec_coordinator as coord  # noqa: E402
+import devin_context_reset_plan as reset_plan  # noqa: E402
+import fleet_exec_trace as trace_mod  # noqa: E402
+from devin_free_model_policy import MANAGED_MODEL_FAMILIES, managed_model_id  # noqa: E402
+
+HANDOFF_SCHEMA = "awx.orch.bidirectional-handoff.v1"
+LEDGER_SCHEMA = "awx.orch.continuity-ledger.v1"
+_ISOLATION_RE = re.compile(
+    r"(?m)^Worktree isolation: worktreePath=\S+ canonicalRoot=\S+ writableRoot=\S+ canonicalWrites=rejected\s*$"
+)
+_BLOCKED_MODEL_RE = re.compile(r"(?:lightning|ultrafast|\bfast\b|--cloud|\bcloud\b|paid)", re.I)
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _current_head(repo_root: Path) -> str:
+    try:
+        res = subprocess.run(
+            ["git", "--no-optional-locks", "rev-parse", "--verify", "HEAD"],
+            cwd=repo_root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, encoding="utf-8", errors="replace", timeout=5, check=True,
+        )
+        head = res.stdout.strip()
+        return head if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head) else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _scoped_hashes(paths: list[str], repo_root: Path) -> dict[str, str]:
+    root = Path(repo_root).resolve()
+    out: dict[str, str] = {}
+    for rel in paths[:12]:
+        try:
+            cand = (root / rel).resolve()
+            rel_parts = cand.relative_to(root).parts
+            if any(p.lower() in {".git", ".secrets", ".aws", "auth.json"} or p.lower().startswith(".env") for p in rel_parts):
+                continue
+            if cand.is_file():
+                with cand.open("rb") as fh:
+                    out[str(rel)] = hashlib.file_digest(fh, "sha256").hexdigest()
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return out
+
+
+def filter_remaining_acceptance(
+    acceptance: list[str], completed_checks: list[Any] | None = None,
+    *, base_commit: str = "", postimages: dict[str, str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Reuse only independently verified checks bound to the current source snapshot."""
+    done_set: set[str] = set()
+    for item in completed_checks or []:
+        if (isinstance(item, dict) and item.get("result") == "PASS" and item.get("check")
+                and item.get("independentSession") is True and item.get("evidence")
+                and base_commit and item.get("baseCommit") == base_commit
+                and item.get("postimageSha256") == postimages):
+            done_set.add(str(item["check"]).strip())
+    completed: list[str] = []
+    remaining: list[str] = []
+    for chk in acceptance or []:
+        s = str(chk).strip()
+        if not s:
+            continue
+        if s in done_set:
+            completed.append(s)
+        else:
+            remaining.append(s)
+    return completed, remaining
+
+
+def _normalize_changed_files(packet: dict[str, Any] | None, postimages: dict[str, str]) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for cf in (packet or {}).get("changedFiles") or []:
+        if isinstance(cf, dict) and cf.get("path"):
+            p = str(cf["path"]).strip()
+            sha = postimages.get(p) or str(cf.get("sha256") or "")
+            out.append({"path": p, "sha256": sha})
+            seen.add(p)
+        elif isinstance(cf, str) and cf.strip():
+            p = cf.strip()
+            out.append({"path": p, "sha256": postimages.get(p) or ""})
+            seen.add(p)
+    for p, sha in postimages.items():
+        if p not in seen:
+            out.append({"path": p, "sha256": sha})
+    return out[:12]
+
+
+def _extract_completed_steps(worker_entry: dict[str, Any], packet: dict[str, Any] | None) -> list[str]:
+    steps: list[str] = []
+    for src in (worker_entry.get("completedSteps"), (packet or {}).get("completedSteps")):
+        if isinstance(src, list):
+            for s in src:
+                t = str(s).strip()
+                if t and t not in steps:
+                    steps.append(t)
+    summary = str((packet or {}).get("summary") or worker_entry.get("progressSummary") or "").strip()
+    if summary and summary not in steps:
+        steps.append(summary[:200])
+    return steps[:8]
+
+
+def _build_ownership_guard(
+    direction: str, worker_entry: dict[str, Any], plan_worker: dict[str, Any],
+    allowed: list[str], lease_released: bool, status: dict[str, Any],
+) -> dict[str, Any]:
+    claim = worker_entry.get("claim") if isinstance(worker_entry.get("claim"), dict) else {}
+    prior_owner = str(worker_entry.get("executor") or ("sol-6.2" if direction == "sol62_to_devin" else "devin"))
+    current_owner = "devin" if direction == "sol62_to_devin" else "sol-6.2"
+    iso_m = _ISOLATION_RE.search(str(plan_worker.get("context") or worker_entry.get("context") or ""))
+    observed_state = str(status.get("state") or "").upper()
+    run_id = worker_entry.get("run_id") or status.get("run_id")
+    terminal = observed_state in {"DONE", "NEEDS_CONFIRM", "FAILED", "BLOCKED", "STOPPED", "EXITED_UNVERIFIED"}
+    reconciled = not run_id or (terminal and status.get("run_id") == run_id and status.get("terminal") is True)
+    return {
+        "currentOwner": current_owner,
+        "priorOwner": prior_owner,
+        "claimId": claim.get("id") or "",
+        "claimGen": claim.get("generation") if claim.get("generation") is not None else worker_entry.get("claimGen"),
+        "leaseReleased": bool(lease_released or worker_entry.get("released")),
+        "worktreePath": worker_entry.get("worktreePath") or (iso_m.group(0) if iso_m else ""),
+        "conflictGuardPaths": list(allowed),
+        "reconciledDelivery": reconciled and status.get("awaitingLatePublication") is not True,
+    }
+
+
+def _compress_handoff_context(
+    direction: str, fleet_id: str, job_id: str, wid: str, old_run_id: str, goal: str,
+    allowed: list[str], base_commit: str, postimages: dict[str, str], changed_files: list[dict[str, str]],
+    failure_reason: str, failed_approaches: list[str], done_checks: list[str], remaining_checks: list[str],
+    acceptance: list[str], eff_next: str, telemetry: dict[str, Any] | None, retry_len: int,
+) -> tuple[str, str]:
+    evidence = [f"file: {p} (sha256:{d[:12]})" for p, d in list(postimages.items())[:4]]
+    if done_checks:
+        evidence.insert(0, "done_checks=" + "|".join(done_checks[:3]))
+    if telemetry and telemetry.get("recent_tools_tail"):
+        evidence.append("last_tools=" + "|".join(telemetry["recent_tools_tail"][-3:]))
+    compressed = reset_plan.build_compressed_context({
+        "previousRunId": old_run_id or wid, "goal": goal, "baseCommit": base_commit,
+        "target": allowed or [wid], "cause": failure_reason or direction, "evidence": evidence,
+        "hashes": postimages, "verifiedArtifacts": changed_files, "failedApproaches": failed_approaches,
+        "remaining": remaining_checks or acceptance[:3], "nextCheck": eff_next, "acceptance": acceptance[:6],
+    }, limit=reset_plan.COMPRESSED_CONTEXT_LIMIT)
+    seed = json.dumps([direction, fleet_id, job_id, old_run_id, sorted(postimages.items()), retry_len], sort_keys=True)
+    return "ho-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16], compressed
+
+
+def build_handoff_packet(
+    *, direction: str, fleet_id: str, job_id: str, worker_entry: dict[str, Any],
+    status_row: dict[str, Any] | None = None, diagnosis: dict[str, Any] | None = None,
+    plan_worker: dict[str, Any] | None = None, packet: dict[str, Any] | None = None,
+    telemetry: dict[str, Any] | None = None, repo_root: Path = _REPO_ROOT,
+    completed_checks: list[Any] | None = None, next_step: str = "", lease_released: bool = False,
+) -> dict[str, Any]:
+    """Build redacted bidirectional handoff packet covering all 7 continuity dimensions."""
+    pw, s, diag = dict(plan_worker or {}), dict(status_row or {}), dict(diagnosis or {})
+    wid = str(worker_entry.get("worker") or pw.get("worker") or job_id)
+    old_run_id = str(s.get("run_id") or worker_entry.get("run_id") or "")
+    allowed = list(pw.get("allowed_paths") or worker_entry.get("allowed_paths") or [])
+    access = str(pw.get("access") or worker_entry.get("access") or ("edit" if allowed else "read-only"))
+    acceptance = list(pw.get("acceptance") or worker_entry.get("acceptance") or ["Verify target behavior -> exit 0"])
+    goal = str(pw.get("goal") or worker_entry.get("goal") or f"Complete remaining work for {wid}.")
+    base_commit, postimages = _current_head(repo_root), _scoped_hashes(allowed, repo_root)
+    done_checks, remaining_checks = filter_remaining_acceptance(
+        acceptance, completed_checks, base_commit=base_commit, postimages=postimages,
+    )
+    preimages = dict(worker_entry.get("preimageSha256") or postimages)
+    changed_files = _normalize_changed_files(packet, postimages)
+    completed_steps = _extract_completed_steps(worker_entry, packet)
+    failure_class = str(diag.get("failureClass") or worker_entry.get("failureClass") or "NONE")
+    failure_reason = str(diag.get("reason") or s.get("reason") or worker_entry.get("blockerReason") or "")
+    failed_approaches = reset_plan.collect_failed_approaches(s, packet or {}, diag, pw, worker_entry)
+    retry_history = list(worker_entry.get("retryHistory") or [])
+    if failure_reason and not any(isinstance(h, dict) and h.get("reason") == failure_reason for h in retry_history):
+        retry_history.append({"class": failure_class, "reason": failure_reason[:120], "atUtc": _utc_now()})
+    eff_next = next_step or (f"Run check: {remaining_checks[0]}" if remaining_checks else "Run final acceptance check")
+    handoff_id, compressed = _compress_handoff_context(
+        direction, fleet_id, job_id, wid, old_run_id, goal, allowed, base_commit, postimages,
+        changed_files, failure_reason, failed_approaches, done_checks, remaining_checks, acceptance, eff_next, telemetry, len(retry_history),
+    )
+    ownership = _build_ownership_guard(direction, worker_entry, pw, allowed, lease_released, s)
+    valid_verif = (packet or {}).get("verification") or worker_entry.get("sol2Verification") or {"state": s.get("state") or worker_entry.get("state") or "UNKNOWN", "accepted": bool(s.get("accepted") or worker_entry.get("accepted"))}
+    raw_doc = {
+        "schema": HANDOFF_SCHEMA, "handoffId": handoff_id, "fleetId": fleet_id, "createdAtUtc": _utc_now(), "direction": direction,
+        "taskIdentity": {"taskId": job_id, "worker": wid, "originalRunId": old_run_id, "direction": direction, "allowedPaths": allowed, "access": access, "priority": pw.get("priority", worker_entry.get("priority", 2)), "difficulty": pw.get("difficulty", worker_entry.get("difficulty", "medium"))},
+        "progressState": {"goal": goal, "stage": worker_entry.get("stage") or "READY", "state": s.get("state") or worker_entry.get("state") or "READY", "progressSummary": completed_steps[0] if completed_steps else "", "completedSteps": completed_steps, "completedChecks": done_checks},
+        "verifiedWork": {"changedFiles": changed_files, "baseCommit": base_commit, "preimageSha256": preimages, "postimageSha256": postimages, "validVerifications": valid_verif},
+        "failureContext": {"failureClass": failure_class, "failureReason": failure_reason, "failedApproaches": failed_approaches, "retryHistory": retry_history[-10:]},
+        "remainingPlan": {"remainingAcceptance": remaining_checks, "remainingWork": remaining_checks or [eff_next], "nextStep": eff_next},
+        "ownershipGuard": ownership, "acceptanceContract": {"acceptance": acceptance, "requireIndependentVerify": True}, "compressedContext": compressed,
+    }
+    return trace_mod.redact_obj(raw_doc)
+
+
+def build_sol62_to_devin_spec(
+    handoff: dict[str, Any], *, target_model: str = "", repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Convert a SOL 6.2 -> Devin handoff packet into a lease-safe Devin continuation spec."""
+    ti = handoff.get("taskIdentity") or {}
+    ps = handoff.get("progressState") or {}
+    vw = handoff.get("verifiedWork") or {}
+    rp = handoff.get("remainingPlan") or {}
+    og = handoff.get("ownershipGuard") or {}
+    ac = handoff.get("acceptanceContract") or {}
+
+    access = str(ti.get("access") or "read-only")
+    allowed = list(ti.get("allowedPaths") or [])
+    if access == "edit" and not og.get("leaseReleased"):
+        raise ValueError("sol62_lease_not_released_before_devin_handoff")
+    if og.get("reconciledDelivery") is not True:
+        raise ValueError("sol62_delivery_unreconciled")
+    if repo_root is not None and (not vw.get("baseCommit") or vw["baseCommit"] != _current_head(repo_root)
+                                  or vw.get("postimageSha256") != _scoped_hashes(allowed, repo_root)):
+        raise ValueError("handoff_source_snapshot_changed")
+
+    model = str(target_model or managed_model_id()).strip()
+    if _BLOCKED_MODEL_RE.search(model) or model not in MANAGED_MODEL_FAMILIES:
+        model = managed_model_id()
+
+    remaining = list(rp.get("remainingAcceptance") or [])
+    if not remaining:
+        full_acc = list(ac.get("acceptance") or [])
+        remaining = full_acc[-1:] if full_acc else ["Verify target behavior -> exit 0"]
+
+    wid = str(ti.get("worker") or ti.get("taskId") or "worker")
+    hid = str(handoff.get("handoffId") or "ho-unknown")
+    goal = f"[handoff={hid}; from=sol-6.2] {ps.get('goal') or wid}"[:650]
+    ctx_payload = {
+        "previousRunId": ti.get("originalRunId") or hid,
+        "goal": ps.get("goal") or wid,
+        "baseCommit": vw.get("baseCommit") or "",
+        "target": allowed or [wid],
+        "evidence": [
+            *(f"completed={c}" for c in (ps.get("completedChecks") or [])[:3]),
+            *(f"file: {p} (sha256:{str(d)[:12]})" for p, d in list((vw.get("postimageSha256") or {}).items())[:4]),
+        ],
+        "hashes": vw.get("postimageSha256") or {},
+        "verifiedArtifacts": vw.get("changedFiles") or [],
+        "failedApproaches": (handoff.get("failureContext") or {}).get("failedApproaches") or [],
+        "remaining": remaining,
+        "nextCheck": rp.get("nextStep") or "",
+        "acceptance": remaining[:5],
+    }
+    iso_line = str(og.get("worktreePath") or "").strip()
+    suffix = ("\n" + iso_line) if _ISOLATION_RE.match(iso_line) else ""
+    ctx = reset_plan.build_compressed_context(ctx_payload, limit=reset_plan.COMPRESSED_CONTEXT_LIMIT - len(suffix)) + suffix
+    return {
+        "worker": wid, "title": f"{wid}-from-sol62"[:60], "goal": goal,
+        "acceptance": remaining[:6], "allowed_paths": allowed, "access": access,
+        "model": model, "priority": int(ti.get("priority") if ti.get("priority") is not None else 1),
+        "difficulty": str(ti.get("difficulty") or "medium"), "handoffId": hid,
+        "completedChecks": list(ps.get("completedChecks") or []), "context": ctx,
+    }
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+class ContinuityLedger:
+    """Shared atomic handoff ledger & crash-recovery coordinator in store_dir."""
+
+    def __init__(self, store_dir: Path | str) -> None:
+        self.store_dir = Path(store_dir)
+        self.ledger_path = self.store_dir / "continuity-handoffs.json"
+        self._lock_store = coord.Store(self.store_dir / ".continuity-lock")
+
+    def _load_unlocked(self) -> dict[str, Any]:
+        if not self.ledger_path.is_file():
+            return {"schema": LEDGER_SCHEMA, "handoffs": {}, "byJob": {}, "updatedAtUtc": _utc_now()}
+        try:
+            doc = json.loads(self.ledger_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return {"schema": LEDGER_SCHEMA, "handoffs": {}, "byJob": {}, "updatedAtUtc": _utc_now()}
+        if not isinstance(doc, dict) or doc.get("schema") != LEDGER_SCHEMA:
+            return {"schema": LEDGER_SCHEMA, "handoffs": {}, "byJob": {}, "updatedAtUtc": _utc_now()}
+        doc.setdefault("handoffs", {})
+        doc.setdefault("byJob", {})
+        return doc
+
+    def record_handoff(self, packet: dict[str, Any]) -> dict[str, Any]:
+        hid = str(packet.get("handoffId") or "")
+        if not hid:
+            raise ValueError("handoffId_required")
+        key = f"{packet.get('fleetId') or 'default'}:{(packet.get('taskIdentity') or {}).get('taskId') or ''}"
+        with self._lock_store.mutex():
+            doc = self._load_unlocked()
+            doc["handoffs"][hid] = trace_mod.redact_obj(packet)
+            doc["byJob"][key] = hid
+            doc["updatedAtUtc"] = _utc_now()
+            _atomic_write_json(self.ledger_path, doc)
+        return packet
+
+    def get_latest(self, fleet_id: str, job_id: str, *, handoff_id: str | None = None) -> dict[str, Any] | None:
+        key = f"{fleet_id or 'default'}:{job_id}"
+        with self._lock_store.mutex():
+            doc = self._load_unlocked()
+            hid = handoff_id or doc["byJob"].get(key)
+            packet = doc["handoffs"].get(hid)
+            if (isinstance(packet, dict) and packet.get("fleetId") == fleet_id
+                    and (packet.get("taskIdentity") or {}).get("taskId") == job_id):
+                return packet
+            return None
+
+    def mark_resumed(
+        self, handoff_id: str, *, executor: str, run_id: str = "", resumed_at_utc: str = "",
+    ) -> bool:
+        with self._lock_store.mutex():
+            doc = self._load_unlocked()
+            pkt = doc["handoffs"].get(handoff_id)
+            if not isinstance(pkt, dict):
+                return False
+            pkt["resumedBy"] = {"executor": executor, "runId": run_id, "resumedAtUtc": resumed_at_utc or _utc_now()}
+            doc["updatedAtUtc"] = _utc_now()
+            _atomic_write_json(self.ledger_path, doc)
+            return True
+
+    def reconcile_on_restart(
+        self, manifest_doc: dict[str, Any], *, coord_store: coord.Store,
+        pid_alive_fn: Callable[[Any], bool] | None = None,
+    ) -> dict[str, Any]:
+        """Preserve in-flight work and hold SOL jobs with unconfirmed delivery."""
+        alive_fn = pid_alive_fn or (lambda pid: bool(pid) and coord.pid_state(pid)[0] == "alive")
+        with coord_store.mutex():
+            cdoc = coord_store.load()
+            reaped = coord.reap_stale(cdoc)
+            if reaped.get("claimsReaped") or reaped.get("portAuthReaped"):
+                coord_store.save(cdoc)
+        jobs = manifest_doc.get("jobs") if isinstance(manifest_doc.get("jobs"), dict) else {}
+        summary = {"preservedCompleted": [], "preservedLiveSol": [], "recoveredInterruptedSol": [],
+                   "unreconciledSol": [], "preservedInFlightDevin": [], "reapedClaims": reaped.get("claimsReaped", 0)}
+        for jid, job in jobs.items():
+            if not isinstance(job, dict):
+                continue
+            stg = str(job.get("stage") or "").upper()
+            if stg in ("PASS", "SKIPPED"):
+                summary["preservedCompleted"].append(jid)
+                continue
+            if job.get("executor") == "sol62_fallback" and stg in ("ACTIVE", "REVIEW", "SOL_DELIVERY_HOLD"):
+                pid = job.get("solFallbackPid")
+                if stg != "SOL_DELIVERY_HOLD" and (pid is None or alive_fn(pid)):
+                    summary["preservedLiveSol"].append(jid)
+                    continue
+                job.update(stage="SOL_DELIVERY_HOLD", blockerReason="sol_delivery_unreconciled")
+                summary["unreconciledSol"].append(jid)
+            elif stg in ("ACTIVE", "SUBMITTING", "UNOBSERVED") and job.get("run_id"):
+                summary["preservedInFlightDevin"].append(jid)
+        return summary

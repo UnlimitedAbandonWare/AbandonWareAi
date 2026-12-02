@@ -39,8 +39,10 @@
       "fallbackAction": "데빈 자율 레인으로 계속 진행하거나 var/agy-seed/latest.md 캐시 시드를 즉시 활용 — agy 부재를 무한 대기하지 않는다"
     },
     "GROKBOT_AMPLIFY": {
-      "for": "아이디어가 아직 흐릿함 → Grok Bot이 연타로 키움.",
-      "nextAgent": "grokbot"
+      "for": "아이디어가 아직 흐릿함 → Grok Bot이 연타로 키움 (2026-12-13 00:00 KST 이후 자동 비활성, DEVIN/AGY 대체).",
+      "nextAgent": "grokbot",
+      "autoDisableAfterKst": "2026-12-13T00:00:00+09:00",
+      "replacement": "DEVIN"
     },
     "AGY_AS_GROKBOT": {
       "for": "과거 수동 인계 신호의 스키마 호환. Grok 부재는 신규 Devin 읽기 전용 배정으로 처리.",

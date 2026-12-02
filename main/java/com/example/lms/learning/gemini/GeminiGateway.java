@@ -256,7 +256,7 @@ public class GeminiGateway {
         var credential = credentialResolver.resolve(ProviderCredentialResolver.Provider.GEMINI);
         if (!enabled() || !purposeEnabled(Purpose.SEARCH_RESCUE) || !groundingEnabled())
             return Mono.just(SearchRescueResult.skipped("PROVIDER_DISABLED", model));
-        if (!CHAT_SEARCH_MODEL.equals(model))
+        if (!isAllowedSearchRescueModel(model))
             return Mono.just(SearchRescueResult.skipped("SEARCH_MODEL_NOT_ALLOWED", model));
         if (!credential.enabled() || credential.valueOrNull() == null)
             return Mono.just(SearchRescueResult.skipped("MISSING_CREDENTIAL", model));
@@ -767,8 +767,28 @@ public class GeminiGateway {
         return environment.getProperty("gemini.gateway.enabled", Boolean.class, true);
     }
 
+    private boolean isAllowedSearchRescueModel(String model) {
+        if (model == null || model.isBlank()) return false;
+        String configured = environment.getProperty(
+                "gemini.gateway.search-rescue.allowed-models",
+                CHAT_SEARCH_MODEL + ",gemini-2.5-flash,gemini-2.5-flash-lite");
+        String norm = model.trim();
+        for (String candidate : configured.split(",")) {
+            if (norm.equalsIgnoreCase(candidate.trim())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private boolean purposeEnabled(Purpose purpose) {
-        if (purpose == Purpose.SEARCH_EXPANSION) return false;
+        if (purpose == Purpose.SEARCH_EXPANSION) {
+            boolean augOptIn = Boolean.TRUE.equals(environment.getProperty(
+                    "gemini.search.augmentation.expansion-enabled", Boolean.class, false));
+            boolean purposeFlag = Boolean.TRUE.equals(environment.getProperty(
+                    "gemini.gateway.purpose.search-expansion.enabled", Boolean.class, true));
+            return augOptIn && purposeFlag;
+        }
         boolean defaultValue = purpose == Purpose.SEARCH_RESCUE;
         return environment.getProperty(
                 "gemini.gateway.purpose." + purpose.id() + ".enabled",

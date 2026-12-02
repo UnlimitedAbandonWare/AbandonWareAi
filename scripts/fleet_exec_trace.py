@@ -31,6 +31,11 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+try:
+    from .central_exec_coordinator import Store
+except ImportError:
+    from central_exec_coordinator import Store
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TRACE_ROOT = REPO_ROOT / "var" / "fleet-traces"
 
@@ -205,10 +210,10 @@ def append_trace(record: Dict[str, Any], fleet_id: str = "default") -> Dict[str,
     """Normalize, redact and append one trace record. Returns the stored record."""
     rec = normalize_record(record)
     d = trace_dir_for(fleet_id)
-    d.mkdir(parents=True, exist_ok=True)
-    with open(d / "trace.json", "a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    _append_md(d / "trace.md", fleet_id, rec)
+    with Store(d).mutex():
+        with open(d / "trace.json", "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        _append_md(d / "trace.md", fleet_id, rec)
     return rec
 
 

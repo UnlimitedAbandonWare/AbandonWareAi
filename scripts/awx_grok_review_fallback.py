@@ -13,7 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / 'configs' / 'grok-review-fallback.json'
 DEVIN_SUB = Path.home() / 'grokbot-tools' / 'devin-sub' / 'devin_sub.py'
 ELIGIBLE = ('cli-capability-missing', 'cli-unavailable', 'quota-exhausted', 'auth-required',
-            'extra-usage-unverified', 'account-mismatch', 'isolation-unproven')
+            'extra-usage-unverified', 'account-mismatch', 'isolation-unproven',
+            'grok_cli_auto_disabled_20261213', 'grok-cli-auto-disabled-20261213')
 
 
 def settings():

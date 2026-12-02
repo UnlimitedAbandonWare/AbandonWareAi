@@ -1172,8 +1172,9 @@ def _one_click_auth(g, root, remote, auth_check, summary):
         raise git_ship.ShipError(git_ship.EXIT_POLICY, message or "CHECK_FAILED")
 
 
-def _one_click_ownership(root, ownership):
-    own = ownership(root)
+def _one_click_ownership(root, ownership, *, on_wait=None):
+    own = (ownership(root) if on_wait is None else
+           git_ship_concurrency.wait_for_ownership(root, ownership, on_wait=on_wait))
     if not own.get("ok"):
         raise git_ship.ShipError(git_ship.EXIT_POLICY, own.get("state") or "ownership-unavailable")
     return own
@@ -1219,15 +1220,23 @@ def _one_click_scan(g, root, ready, scan, summary):
     while clean:
         result = scan(g, root, clean, max_mb=2.0)
         findings = [row for row in result.get("findings", []) if row["class"] == "real"]
-        if result.get("reason") or (not result.get("ok") and not findings):
+        junk = result.get("junk", [])
+        guard = result.get("guard", [])
+        if result.get("reason") or (not result.get("ok") and not findings and not junk and not guard):
             raise git_ship.ShipError(git_ship.EXIT_SECRET, result.get("reason") or "isolated-scan-failed")
         blocked = {}
-        for rows, prefix in ((findings, "secret-scan"), (result.get("junk", []), "junk-scan")):
+        for rows, prefix in ((findings, "secret-scan"), (junk, "junk-scan")):
             for row in rows:
                 path = row["path"]
                 if path not in clean:
                     raise git_ship.ShipError(git_ship.EXIT_SECRET, "isolated-scan-path-unresolved")
                 blocked.setdefault(path, []).append(f"{prefix}:{row['rule']}")
+        for row in guard:
+            path = row["path"]
+            if path not in clean:
+                raise git_ship.ShipError(git_ship.EXIT_SECRET, "isolated-scan-path-unresolved")
+            if path not in blocked:
+                blocked[path] = [f"pre-commit-guard:{row['rule']}"]
         if not blocked:
             if len(result.get("findings", [])) >= git_ship.MAX_FINDINGS:
                 raise git_ship.ShipError(git_ship.EXIT_SECRET, "isolated-scan-finding-limit")
@@ -1305,22 +1314,89 @@ def _one_click_sync(g, root, remote, max_retries, is_local, sync, summary):
         raise git_ship.ShipError(code, f"{reason}" + (f" | {detail}" if detail else ""))
 
 
-def _one_click_finish(root, summary, out, code):
+def _one_click_finish(root, summary, out, code, *, live_foreign_lock=False):
     summary["excludedCount"] = len(summary["excluded"])
     if summary["holds"]:
         summary["nextActions"].append("보류된 파일의 사유를 확인한 뒤 소유 에이전트와 반영 범위를 조정하세요.")
-    if summary["failedStep"] and not summary["nextActions"]:
+    if summary["failedStep"] and not summary["nextActions"] and not summary.get("lockFailure"):
         summary["nextActions"].append("실패 단계의 사유를 확인한 뒤 다시 실행하세요.")
     if not summary["planOnly"] and root.is_dir():
         try:
-            git_ship_report.write_ship_receipt(root, summary)
+            git_ship_report.write_ship_receipt(root, summary, live_foreign_lock=live_foreign_lock)
         except OSError:
             summary["nextActions"].append("last-ship.json의 쓰기 권한을 확인하세요.")
             if not code:
                 summary.update(failedStep="report", error="receipt-write-failed")
                 code = git_ship.EXIT_ERROR
-    git_ship_report.print_final_summary(summary, out=out)
+    try:
+        out("[8/8] 모든 단계 처리 완료 — 최종 반영 보고서를 출력합니다.")
+        git_ship_report.print_final_summary(summary, out=out)
+    except OSError:
+        pass
     return code
+
+
+def _one_click_wait_for_locks(root, locks, emit, summary):
+    slice_s = float(os.environ.get("AWX_SHIP_LOCK_SLICE_S", "30.0"))
+    max_wait_s = float(os.environ.get("AWX_SHIP_LOCK_MAX_WAIT_S", "180.0"))
+    started = time.monotonic()
+    next_report = started
+    recovered = []
+    elapsed = 0.0
+
+    def on_wait(diag):
+        nonlocal next_report
+        now = time.monotonic()
+        if now < next_report:
+            return
+        next_report = now + 5.0
+        path, pid, stage = (diag.get(key) or "미확인" for key in ("lockPath", "ownerPid", "ownerStage"))
+        if diag.get("category") == "active_owner":
+            emit(f"[대기] 다른 Git 작업({path}, PID {pid}, 단계: {stage})이 진행 중입니다 — "
+                 f"종료 후 자동으로 이어서 실행합니다... (경과 {now - started:.1f}s)")
+        else:
+            emit(f"[대기] 작업 잠금({path}) 해제를 확인하고 있습니다... (경과 {now - started:.1f}s)")
+
+    while True:
+        lock = git_ship_concurrency.ShipLock(root, timeout_s=max(0.0, min(slice_s, max_wait_s - elapsed)))
+        if hasattr(lock, "configure"):
+            lock.configure(on_wait=on_wait, wait_report_interval_s=5.0, stage="lock", mode="one-click")
+        try:
+            locks.enter_context(lock)
+        except git_ship_concurrency.ShipLockTimeout as exc:
+            recovered.extend(getattr(lock, "recovered_orphans", None) or [])
+            diag = getattr(exc, "diagnostics", None) or git_ship_concurrency.inspect_locks(root)
+            if exc.lock_path or exc.category:
+                diag = {**diag, "lockPath": exc.lock_path or diag.get("lockPath"),
+                        "category": exc.category or diag.get("category")}
+            elapsed = time.monotonic() - started
+            if (diag.get("category") == "active_owner" and diag.get("ownerPid") not in (None, os.getpid())
+                    and slice_s > 0 and elapsed < max_wait_s):
+                continue
+            summary["lockFailure"] = {**diag, "waitedSeconds": round(elapsed, 3)}
+            raise
+        recovered.extend(getattr(lock, "recovered_orphans", None) or [])
+        if recovered:
+            summary["recoveredOrphanLocks"] = recovered
+            paths = ", ".join(f"{item['lockPath']}, PID {item['deadPid']}" for item in recovered)
+            emit(f"[복구] 비정상 종료된 이전 잠금 기록({paths})을 안전하게 복구했습니다.")
+        return lock, elapsed + (getattr(lock, "waited_s", 0.0) or 0.0)
+
+
+def _update_ship_stage(lock, stage):
+    if lock is not None and hasattr(lock, "update_stage"):
+        lock.update_stage(stage)
+
+
+def _ls_remote_sha_bounded(g, root, remote, branch, *, retries=2, delay_s=1.0):
+    limit = max(0, int(retries))
+    for attempt in range(limit + 1):
+        try:
+            return git_ship_sync._ls_remote_sha(g, root, remote, branch)
+        except git_ship_sync.SyncFailure as exc:
+            if exc.reason != "remote-unreachable" or attempt >= limit:
+                raise
+            time.sleep(max(0.0, float(delay_s)))
 
 
 def one_click_ship_flow(g, root, *, plan_only=False, out=print, remote="origin",
@@ -1330,6 +1406,7 @@ def one_click_ship_flow(g, root, *, plan_only=False, out=print, remote="origin",
     """Ship scoped core changes using an isolated index and verified remote sync."""
     root = Path(root).resolve()
     summary = {"root": str(root), "planOnly": plan_only, "status": "plan" if plan_only else "error",
+               "scopeInspected": False,
                "holds": {}, "excluded": [], "remainingChanges": [], "nextActions": [],
                "shipped": 0, "domainCounts": {}, "commitSha": None, "pushed": False,
                "verified": None, "failedStep": None, "error": ""}
@@ -1337,29 +1414,89 @@ def one_click_ship_flow(g, root, *, plan_only=False, out=print, remote="origin",
     code = 0
     env_check = env_check_fn or git_ship_env.check_environment
     ownership = ownership_fn or git_ship_concurrency.load_unified_ownership
-    with ExitStack() as locks:
+
+    def _emit(text):
         try:
+            out(git_ship_report.redact_text(text, root=root))
+            if out is print:
+                sys.stdout.flush()
+        except OSError:
+            pass
+
+    def on_fence_wait(own):
+        owner = own["fenceOwner"]
+        _emit(f"[대기] 코디네이터 작업(PID {owner['pid']})이 쓰기 잠금을 보유하고 있습니다 — "
+              "해제 후 자동으로 이어서 실행합니다...")
+
+    with ExitStack() as locks:
+        lock = None
+        lock_acquired = bool(plan_only)
+        try:
+            _emit("[1/8] Git 자동 반영 작업을 시작합니다 — 저장소 및 실행 환경을 확인합니다...")
             urls, is_local = _one_click_env(g, root, remote, allow_local_remote, env_check, summary)
+            summary["localSha"] = git_ship.head_sha(g)
+            _emit(f"[2/8] 저장소 확인 완료(브랜치: {summary['branch']}) — GitHub 인증 및 원격 상태를 확인합니다...")
+            auth_check = auth_check_fn or git_ship_env.check_github_auth
             if not is_local:
                 step = "auth"
-                _one_click_auth(g, root, remote, auth_check_fn or git_ship_env.check_github_auth, summary)
+                _one_click_auth(g, root, remote, auth_check, summary)
+            try:
+                summary["remoteSha"] = git_ship_sync._ls_remote_sha(g, root, remote, summary["branch"])
+            except git_ship_sync.SyncFailure as exc:
+                haystack = " ".join(
+                    str(part or "") for part in (
+                        getattr(exc, "status", None),
+                        getattr(exc, "reason", None),
+                        (getattr(exc, "fields", None) or {}).get("error"),
+                    )
+                ).lower()
+                if re.search(r"auth|401|403|429|rate[-_ ]?limit|too many requests", haystack):
+                    raise
+            except git_ship.ShipError:
+                pass
             step = "lock"
             if not plan_only:
-                locks.enter_context(git_ship_concurrency.ShipLock(root, timeout_s=30.0))
+                _emit("[3/8] 작업 잠금(ship.lock, daily.lock) 상태를 확인합니다...")
+                lock, waited_s = _one_click_wait_for_locks(root, locks, _emit, summary)
+                lock_acquired = True
+                if waited_s > 0:
+                    _emit(f"[3/8] 앞선 작업 종료 확인 및 잠금 획득 완료({waited_s:.1f}s) — "
+                          "저장소·원격 기준선을 재확인합니다.")
+                    step = "env"
+                    previous_urls, was_local = urls, is_local
+                    urls, is_local = _one_click_env(g, root, remote, allow_local_remote, env_check, summary)
+                    if not is_local and (was_local or urls != previous_urls):
+                        step = "auth"
+                        _one_click_auth(g, root, remote, auth_check, summary)
+                else:
+                    _emit("[3/8] 작업 잠금 획득 완료.")
             step = "ownership"
-            own = _one_click_ownership(root, ownership)
+            _emit("[4/8] 다른 에이전트 작업 충돌(리스·코디네이터 클레임) 및 원격 기준선을 확인합니다...")
+            _update_ship_stage(lock, step)
+            own = _one_click_ownership(root, ownership, on_wait=on_fence_wait)
             step = "remote"
+            _update_ship_stage(lock, step)
             local_sha = git_ship.head_sha(g)
-            remote_sha = git_ship_sync._ls_remote_sha(g, root, remote, summary["branch"])
+            remote_sha = _ls_remote_sha_bounded(
+                g, root, remote, summary["branch"], retries=2 if max_retries > 0 else 0)
             relation = "동일" if local_sha == remote_sha else ("SHA 다름" if remote_sha else "원격 브랜치 없음")
             summary.update(localSha=local_sha, remoteSha=remote_sha, remoteComparison=relation)
             step = "scope"
+            _update_ship_stage(lock, step)
+            _emit("[5/8] 반영 가능한 핵심 소스를 탐색하고 제외·보호 규칙을 검사합니다...")
             ready = _one_click_scope(g, root, own, scope_fn or git_ship_scope.collect_and_classify, summary)
+            summary["scopeInspected"] = True
+            counts = summary["scopeCounts"]
+            _emit(f"[5/8] 탐색 완료 — 반영 가능 {counts['ready']}개, 보류 {counts['deferred']}개, "
+                  f"대량삭제 격리 {counts['quarantined']}개, 제외 {counts['excluded']}개.")
             if plan_only:
                 summary["domainCounts"] = dict(Counter(row["domain"] for row in ready.values()))
-                _print_one_click_preview(summary, out)
+                _print_one_click_preview(summary, _emit)
             else:
                 step = "scan"
+                _update_ship_stage(lock, step)
+                if ready:
+                    _emit("[6/8] 격리 인덱스 보안 검사 및 안전한 커밋을 진행합니다...")
                 clean, hashes = _one_click_scan(g, root, ready, scan_fn or git_ship_concurrency.scan_in_isolated_index, summary)
                 if clean:
                     step = "ownership"
@@ -1368,15 +1505,34 @@ def one_click_ship_flow(g, root, *, plan_only=False, out=print, remote="origin",
                     clean = [path for path in clean if path not in holds]
                 if clean:
                     step = "commit"
+                    _update_ship_stage(lock, step)
                     _commit_one_click_paths(g, root, remote, urls, is_local, env_check, ownership,
                                             clean, hashes, ready, commit_fn, summary)
+                else:
+                    _emit("[6/8] 새로 커밋할 핵심 변경이 없습니다...")
                 step = "ownership"
+                _update_ship_stage(lock, step)
+                _emit("[7/8] GitHub 푸시 및 원격 브랜치·트리 정합성을 검증합니다...")
                 _one_click_ownership(root, ownership)
                 step = "push"
+                _update_ship_stage(lock, step)
                 _check_ship_refs(g, root, remote, urls, is_local, env_check, summary)
                 _one_click_sync(g, root, remote, max_retries, is_local, sync_fn or git_ship_sync.sync_and_push, summary)
-        except git_ship_concurrency.ShipLockTimeout:
-            code, summary["error"] = git_ship.EXIT_LOCK, "ship-lock-timeout"
+                step = "report"
+                _update_ship_stage(lock, step)
+        except git_ship_concurrency.ShipLockTimeout as exc:
+            code, step = git_ship.EXIT_LOCK, "lock"
+            summary["error"] = str(exc).partition(":")[0] or "ship-lock-timeout"
+            failure = summary.get("lockFailure") or getattr(exc, "diagnostics", None) or {}
+            summary["lockFailure"] = failure
+            _emit("[3/8] " + git_ship_report.format_lock_failure(failure, root=root))
+        except git_ship_concurrency.GitConcurrencyError as exc:
+            code, summary["error"] = git_ship.EXIT_ERROR, exc.reason
+            if exc.reason == "ship-lock-permission-denied":
+                code, step = git_ship.EXIT_LOCK, "lock"
+                failure = exc.details.get("diagnostics") or exc.details
+                summary["lockFailure"] = failure
+                _emit("[3/8] " + git_ship_report.format_lock_failure(failure, root=root))
         except git_ship.ShipError as exc:
             code = exc.code
             step = "verify" if step == "push" and code == git_ship.EXIT_VERIFY else step
@@ -1389,7 +1545,18 @@ def one_click_ship_flow(g, root, *, plan_only=False, out=print, remote="origin",
             code, summary["error"] = git_ship.EXIT_ERROR, type(exc).__name__
         if code:
             summary["failedStep"] = step
-        return _one_click_finish(root, summary, out, code)
+        if not plan_only and not lock_acquired:
+            if step == "lock":
+                lock_contended = True
+            else:
+                try:
+                    lock_contended = git_ship_concurrency.inspect_locks(root).get("category") in (
+                        "active_owner", "sharing_violation", "lingering_child_handle")
+                except OSError:
+                    lock_contended = True
+        else:
+            lock_contended = False
+        return _one_click_finish(root, summary, _emit, code, live_foreign_lock=lock_contended)
 
 
 def _check_ship_refs(g, root, remote, urls, is_local, env_check, summary):

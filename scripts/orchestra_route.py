@@ -381,12 +381,24 @@ def method_policy_route(root, store, sig):
             "reasons": held.get("reasonCodes", [])[:3], "methodPolicy": held}
 
 
-def decide(root, store, sig, rules, grokbot_absent=False):
+def _grok_cli_auto_disabled(root, now=None):
+    """Check 2026-12-13 KST Grok CLI sunset schedule fail-softly without external calls."""
+    try:
+        import grok_cli_policy as gpol
+        sunset = gpol.evaluate_grok_cli_sunset(now=now, root=Path(root))
+        return bool(sunset.get("autoDisabled")), sunset
+    except Exception:
+        return False, {"autoDisabled": False, "disableReason": ""}
+
+
+def decide(root, store, sig, rules, grokbot_absent=False, now=None):
     if git_memory_only(sig):
         return {"lane": "ASK_USER", "routable": False, "reasons": [GIT_MEMORY_RESTORE_REQUIRED]}
     chain = stem_signals(root, store, sig)
     text = " ".join(str(sig.get(k) or "") for k in ("summary", "notes"))
     reasons = []
+    grok_sunset_disabled, grok_sunset_info = _grok_cli_auto_disabled(root, now=now)
+    grok_unavailable = bool(grokbot_absent or grok_sunset_disabled)
 
     # 1. Error-code guard: never emit a retry signal.
     err = error_code_signal(sig, rules)
@@ -433,10 +445,14 @@ def decide(root, store, sig, rules, grokbot_absent=False):
     # 5. Vague idea -> amplify.
     vague = marker_hits(sig, rules.get("vagueIdeaMarkers", []))
     if kind == "idea" and (vague or len(text.strip()) < 60 or not sig.get("files")):
-        lane = "DEVIN" if grokbot_absent else "GROKBOT_AMPLIFY"
+        lane = "DEVIN" if grok_unavailable else "GROKBOT_AMPLIFY"
         reasons.append("kind=idea 이고 아직 흐릿함(표지·짧은 요약·files 없음)")
-        reasons.append("Grok Bot 부재" if grokbot_absent else "Grok Bot 연타로 키움")
-        return {"lane": lane, "devinReadOnly": grokbot_absent, "reasons": reasons,
+        if grok_sunset_disabled:
+            reasons.append("Grok CLI 자동 비활성화(2026-12-13 KST 이후) → Devin/AGY·Gemini Flash 대체")
+        else:
+            reasons.append("Grok Bot 부재" if grokbot_absent else "Grok Bot 연타로 키움")
+        return {"lane": lane, "devinReadOnly": grok_unavailable, "reasons": reasons,
+                "grokSunsetDisabled": grok_sunset_disabled,
                 "roundtrips": hops, "chain": [s.get("id") for s in chain]}
 
     # 6. High bar -> GPT Pro then Codex.
@@ -465,9 +481,10 @@ def decide(root, store, sig, rules, grokbot_absent=False):
 
     # 9. Default: still-fuzzy non-idea goes back to amplify; else Devin.
     if kind == "idea":
-        lane = "DEVIN" if grokbot_absent else "GROKBOT_AMPLIFY"
-        return {"lane": lane, "devinReadOnly": grokbot_absent,
-                "reasons": ["기본값: 아이디어 → 키우기 먼저"],
+        lane = "DEVIN" if grok_unavailable else "GROKBOT_AMPLIFY"
+        return {"lane": lane, "devinReadOnly": grok_unavailable,
+                "grokSunsetDisabled": grok_sunset_disabled,
+                "reasons": ["Grok CLI 자동 비활성화 → Devin 대체" if grok_sunset_disabled else "기본값: 아이디어 → 키우기 먼저"],
                 "roundtrips": hops, "chain": [s.get("id") for s in chain]}
     return {"lane": "DEVIN", "reasons": ["기본값: 실행/정리 성격 → Devin"],
             "roundtrips": hops, "chain": [s.get("id") for s in chain]}

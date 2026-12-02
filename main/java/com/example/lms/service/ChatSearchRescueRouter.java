@@ -1,7 +1,10 @@
 package com.example.lms.service;
 
+import com.example.lms.agent.search.GrokCliSunsetPolicy;
 import com.example.lms.learning.gemini.GeminiGateway;
 import com.example.lms.learning.gemini.GeminiGateway.SearchRescueResult;
+import com.example.lms.search.TraceStore;
+import org.springframework.core.env.Environment;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -24,7 +27,7 @@ final class ChatSearchRescueRouter {
     }
 
     enum Outcome {
-        ACCEPTED, NOT_ADMITTED, BUSY, AUTH_FAILED, SUBSCRIPTION_EXPIRED, QUOTA_EXCEEDED,
+        ACCEPTED, NOT_ADMITTED, SUNSET_DISABLED, BUSY, AUTH_FAILED, SUBSCRIPTION_EXPIRED, QUOTA_EXCEEDED,
         TIMEOUT, OUTAGE, INVALID_RESPONSE, POLICY_BLOCKED, CANCELLED;
 
         boolean stopsSearch() {
@@ -57,6 +60,7 @@ final class ChatSearchRescueRouter {
     private record GrokAdmission(Outcome skipped, long authorizationRevision) {}
 
     private final Clock clock;
+    private final Environment env;
     private Provider preferred = Provider.GEMINI_FLASH;
     private long turns;
     private long preferredAt;
@@ -66,7 +70,16 @@ final class ChatSearchRescueRouter {
     private boolean grokRunning;
 
     ChatSearchRescueRouter(Clock clock) {
+        this(clock, null);
+    }
+
+    ChatSearchRescueRouter(Clock clock, Environment env) {
         this.clock = Objects.requireNonNull(clock);
+        this.env = env;
+    }
+
+    GrokCliSunsetPolicy.Evaluation grokSunsetEvaluation() {
+        return GrokCliSunsetPolicy.evaluate(env, clock.instant());
     }
 
     SearchRescueResult searchGemini(GeminiGateway gateway, String question, String query,
@@ -83,6 +96,7 @@ final class ChatSearchRescueRouter {
             return geminiOutcome(receipt);
         }, null);
         var receipt = display.get();
+        recordRescueTrace(receipt, decision);
         if (decision.selected() == Provider.GEMINI_FLASH || (receipt != null && receipt.answer() == null)) {
             return receipt;
         }
@@ -171,7 +185,31 @@ final class ChatSearchRescueRouter {
         return reply.usable() && remainingMillis.getAsLong() <= 0 ? Reply.failure(Outcome.TIMEOUT) : reply;
     }
 
+    private void recordRescueTrace(SearchRescueResult receipt, Decision decision) {
+        var sunset = grokSunsetEvaluation();
+        TraceStore.put("search.rescue.grokSunsetState", sunset.reasonCode());
+        if (receipt != null) {
+            if (receipt.requestedModel() != null && !receipt.requestedModel().isBlank()) {
+                TraceStore.put("search.rescue.requestedModel", receipt.requestedModel());
+            }
+            if (receipt.responseModel() != null && !receipt.responseModel().isBlank()) {
+                TraceStore.put("search.rescue.actualModel", receipt.responseModel());
+            }
+            if (receipt.reasonCode() != null && !receipt.reasonCode().isBlank()) {
+                TraceStore.put("search.rescue.fallbackReason", receipt.reasonCode());
+            }
+        }
+        if (decision != null && decision.selected() != null) {
+            TraceStore.put("search.rescue.provider", decision.selected().name().toLowerCase(java.util.Locale.ROOT));
+        } else if (receipt != null && receipt.attempted()) {
+            TraceStore.put("search.rescue.provider", "gemini_flash");
+        }
+    }
+
     private synchronized GrokAdmission admitGrok() {
+        if (grokSunsetEvaluation().autoDisabled()) {
+            return new GrokAdmission(Outcome.SUNSET_DISABLED, grokAuthorizationRevision);
+        }
         if (grokBlockedBy != null && clock.instant().isBefore(grokRetryAt)) {
             return new GrokAdmission(grokBlockedBy, grokAuthorizationRevision);
         }

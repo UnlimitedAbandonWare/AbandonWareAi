@@ -13,6 +13,9 @@ param(
     [switch]$DevWatch,
     [switch]$Preload,
     [switch]$NoGpu,
+    [switch]$SkipBuildCheck,
+    [switch]$ClearManualStop,
+    [string]$Caller = '',
     [switch]$UserRequestedRestart,
     [switch]$NoReapConflicts,
     [switch]$Headless
@@ -75,6 +78,55 @@ function Write-RagStage {
     $line = '{0} [{1}] {2} {3}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Stage, $Status, $Message
     Write-Host $line
     if ($script:RagLog) { Add-Content -LiteralPath $script:RagLog -Value $line -Encoding UTF8 }
+}
+
+function Invoke-RagCoordPreflightStop {
+    param([switch]$CheckOnly, [switch]$DryRun, [switch]$UserRequestedRestart)
+    if ($CheckOnly -or $DryRun -or $UserRequestedRestart) {
+        return [pscustomobject]@{skipped=$true;available=$false;deferred=$false;reason='skipped-by-mode';document=$null}
+    }
+    $coord = Join-Path $script:RagRoot 'scripts\rag_server_coord.py'
+    if (-not (Test-Path -LiteralPath $coord -PathType Leaf)) {
+        return [pscustomobject]@{skipped=$false;available=$false;deferred=$false;reason='coordinator-missing';document=$null}
+    }
+    $pythonCommand = Get-Command python.exe -ErrorAction SilentlyContinue
+    if ($null -eq $pythonCommand) { $pythonCommand = Get-Command python -ErrorAction SilentlyContinue }
+    if ($null -eq $pythonCommand) {
+        return [pscustomobject]@{skipped=$false;available=$false;deferred=$false;reason='python-missing';document=$null}
+    }
+    $coordArgs = @('-B', $coord, 'preflight-stop', '--root', $script:RagRoot, '--json')
+    $coordOutput = $null
+    $coordExit = 1
+    try {
+        $coordOutput = & $pythonCommand.Source @coordArgs 2>$null
+        $coordExit = $LASTEXITCODE
+    } catch {
+        return [pscustomobject]@{skipped=$false;available=$false;deferred=$false;reason='coordinator-invocation-failed';document=$null}
+    }
+    $coordDoc = $null
+    try { $coordDoc = ($coordOutput | Out-String) | ConvertFrom-Json } catch { }
+    $coordStatus = ''
+    if ($null -ne $coordDoc -and $coordDoc.PSObject.Properties['status']) { $coordStatus = [string]$coordDoc.status }
+    if ($coordExit -eq 7) {
+        return [pscustomobject]@{skipped=$false;available=$true;deferred=$true;reason=$(if ($coordStatus) { $coordStatus } else { 'DEFER_ACTIVE_AGENT' });document=$coordDoc}
+    }
+    if ($coordExit -ne 0) {
+        return [pscustomobject]@{skipped=$false;available=$false;deferred=$false;reason=('coordinator-exit-' + $coordExit);document=$coordDoc}
+    }
+    return [pscustomobject]@{skipped=$false;available=$true;deferred=$false;reason=$(if ($coordStatus) { $coordStatus } else { 'CLEAR' });document=$coordDoc}
+}
+
+function Invoke-RagCoordStopGate {
+    param([switch]$CheckOnly, [switch]$DryRun, [switch]$UserRequestedRestart)
+    $preflight = Invoke-RagCoordPreflightStop -CheckOnly:$CheckOnly -DryRun:$DryRun -UserRequestedRestart:$UserRequestedRestart
+    if ($preflight.deferred) {
+        Write-RagStage 'PREFLIGHT' 'DEFER' 'rag_server_coord preflight-stop DEFER_ACTIVE_AGENT'
+        throw 'rag-active-agent-deferred'
+    }
+    if (-not $preflight.skipped -and -not $preflight.available) {
+        Write-RagStage 'PREFLIGHT' 'INFO' ('rag_server_coord preflight-stop fail-soft: ' + $preflight.reason)
+    }
+    return $preflight
 }
 
 function Get-RagHttp {
@@ -1218,62 +1270,271 @@ function Clear-StaleRagLauncher {
     return $stopped
 }
 
-function Invoke-RagManagedMain {
-    param([switch]$CheckOnly, [switch]$OpenBrowser)
+function Resolve-RagManagedCaller {
+    param([string]$ExplicitCaller = '')
 
-    if (-not $CheckOnly -and -not $UserRequestedRestart -and (Test-RagLiveTestWindow)) {
-        Write-RagStage 'MANAGED_MAIN' 'WAIT' 'reason=live-test-window-active'
-        return 2
+    $candidate = [string]$ExplicitCaller
+    if ([string]::IsNullOrWhiteSpace($candidate)) { $candidate = [string]$env:AWX_CALLER }
+    if ([string]::IsNullOrWhiteSpace($candidate)) { $candidate = [string]$env:RAG_LIFECYCLE_CALLER }
+    if ([string]::IsNullOrWhiteSpace($candidate)) {
+        if ($env:AWX_BAT_INTERACTIVE -eq '1') { $candidate = 'user' }
+        elseif ($env:DEVIN -or $env:DEVIN_SESSION -or $env:DEVIN_SESSION_ID -or $env:DEVIN_RUN_ID) { $candidate = 'devin' }
+        elseif ($env:CODEX_CI -or $env:CODEX_SANDBOX -or $env:CODEX_THREAD_ID -or $env:CODEX_HOME -or $env:CODEX_SESSION) { $candidate = 'codex' }
+        elseif ($env:CI -or $env:CONTINUOUS_INTEGRATION) { $candidate = 'ci' }
+        elseif ($env:ANTIGRAVITY -or $env:AGY_SESSION) { $candidate = 'agy' }
+        elseif ($env:AGENT_SESSION -or $env:AWX_AGENT_WORKER) { $candidate = 'agent' }
+        elseif ($script:RagHeadless) { $candidate = 'agent' }
+        else { $candidate = 'user' }
     }
-    $action = if ($CheckOnly) { 'status' } else { 'ensure' }
+    $candidate = $candidate.Trim().ToLowerInvariant()
+    $candidate = [regex]::Replace($candidate, '[^a-z0-9_.-]+', '-')
+    $candidate = $candidate -replace '^[-.:]+|[-.:]+$', ''
+    if ($candidate.Length -gt 80) { $candidate = $candidate.Substring(0, 80) }
+    if ([string]::IsNullOrWhiteSpace($candidate)) { return 'unknown' }
+    return $candidate
+}
+
+function Invoke-RagManagedMain {
+    param(
+        [switch]$CheckOnly,
+        [switch]$OpenBrowser,
+        [switch]$ForceRestart,
+        [switch]$SkipBuildCheck,
+        [switch]$ClearManualStop,
+        [switch]$NoGpu,
+        [switch]$MetaDisplay,
+        [string]$Caller = ''
+    )
+
+    $effectiveForceRestart = if ($PSBoundParameters.ContainsKey('ForceRestart')) { [bool]$ForceRestart } else { [bool]$script:ForceRestart }
+    $effectiveSkipBuildCheck = if ($PSBoundParameters.ContainsKey('SkipBuildCheck')) { [bool]$SkipBuildCheck } else { [bool]$script:SkipBuildCheck }
+    $effectiveClearManualStop = if ($PSBoundParameters.ContainsKey('ClearManualStop')) { [bool]$ClearManualStop } else { [bool]$script:ClearManualStop }
+    $effectiveNoGpu = if ($PSBoundParameters.ContainsKey('NoGpu')) { [bool]$NoGpu } else { [bool]$script:NoGpu }
+    $effectiveMetaDisplay = if ($PSBoundParameters.ContainsKey('MetaDisplay')) { [bool]$MetaDisplay } else { [bool]$script:MetaDisplay }
+    $callerSeed = if ($PSBoundParameters.ContainsKey('Caller') -and -not [string]::IsNullOrWhiteSpace($Caller)) { [string]$Caller } else { [string]$script:Caller }
+    $effectiveCaller = Resolve-RagManagedCaller -ExplicitCaller $callerSeed
+    $lifecycleCommand = if ($CheckOnly) { 'status' } else { 'start' }
+    $runDirectory = Join-Path $script:RagRoot ('var\rag-launcher\' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-managed-' + [guid]::NewGuid().ToString('N').Substring(0,8))
+    $runId = Split-Path -Leaf $runDirectory
+    $script:RagLog = Join-Path $runDirectory 'launcher.log'
+    $latestPath = Join-Path $script:RagRoot 'var\rag-launcher\LATEST.json'
+    $lifecycle = Join-Path $script:RagRoot 'scripts\rag_main_lifecycle.py'
+    $lifecycleArgs = @()
+    $lifecycleResult = [pscustomobject]@{stdout='';stderr='';exitCode=0;invokeError=''}
+    $compatibility = [ordered]@{attempted=$false;reason='';droppedArgs=@();clearManualStopExit=$null;forceRestartStop=$null}
+    $receipt = $null
+    $readiness = $null
+    $attempt = 0
+    $mutex = [Threading.Mutex]::new($false, ('Local\AWX-RAG-' + (Get-AwxCanonicalRootHash -Root $script:RagRoot).Substring(0,20)))
+    $acquired = $false
+    $savedManagedEnv = @{}
+
+    $writeManagedResult = {
+        param([bool]$OkValue, [string]$StatusValue, [string]$ReasonValue, [int]$ReturnCode)
+        $summary = [ordered]@{
+            schemaVersion='awx.rag_managed_main_result.v1';ok=$OkValue;status=$StatusValue;stage='MANAGED_MAIN';
+            caller=$effectiveCaller;runId=$runId;action=$lifecycleCommand;reason=$ReasonValue;exitCode=$ReturnCode;
+            forceRestart=$effectiveForceRestart;skipBuildCheck=$effectiveSkipBuildCheck;clearManualStop=$effectiveClearManualStop;
+            noGpu=$effectiveNoGpu;metaDisplay=$effectiveMetaDisplay;logDirectory=$runDirectory;launcherLog=$script:RagLog;
+            latestPath=$latestPath;lifecycle=[ordered]@{
+                command='python -B scripts/rag_main_lifecycle.py';action=$lifecycleCommand;attempt=$attempt;
+                exitCode=$lifecycleResult.exitCode;arguments=@($lifecycleArgs);compatibility=$compatibility;
+                stdoutPath=(Join-Path $runDirectory ('lifecycle-' + $lifecycleCommand + '.stdout.log'));
+                stderrPath=(Join-Path $runDirectory ('lifecycle-' + $lifecycleCommand + '.stderr.log'))
+            };
+            readiness=$readiness;receipt=$receipt;completedAtUtc=(Get-Date).ToUniversalTime().ToString('o')
+        }
+        Write-RagRunResult -RunDirectory $runDirectory -Summary $summary
+        return $summary
+    }
+
     try {
-        $manager = Join-Path $script:RagRoot 'run\g2-runtime\manage.py'
-        $output = & python -B $manager $action 2>$null
-        $managerExit = $LASTEXITCODE
-        $receipt = $output | Out-String | ConvertFrom-Json
-        if ($managerExit -ne 0) {
-            $reason = if ($receipt.reason -match '^[a-z0-9-]{1,80}$') { $receipt.reason } else { 'manager-failed' }
-            Write-RagStage 'MANAGED_MAIN' 'FAIL' "reason=$reason"
-            return $managerExit
+        New-Item -ItemType Directory -Path $runDirectory -Force | Out-Null
+        try { $acquired = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $acquired = $true }
+        if (-not $acquired) {
+            $null = Clear-StaleRagLauncher
+            try { $acquired = $mutex.WaitOne(5000) } catch [Threading.AbandonedMutexException] { $acquired = $true }
         }
-        if ($CheckOnly) {
-            $main = $receipt.main
-            if (-not $main.alive -or -not $main.ready -or $main.port -ne 18180 -or $main.pid -le 0) {
-                throw 'managed-main-not-ready'
+        if (-not $acquired) { throw 'launcher-already-running' }
+        Write-RagStage 'MANAGED_MAIN' 'START' "Logs: $runDirectory"
+        try {
+            $selfProc = Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction SilentlyContinue
+            Write-AwxJsonAtomic -Path (Join-Path $script:RagRoot 'var\rag-launcher\mutex-owner.json') -Data ([ordered]@{
+                launcherPid=$PID;parentPid=$(if ($selfProc) { [int]$selfProc.ParentProcessId } else { 0 });
+                runDirectory=$runDirectory;startedAtUtc=(Get-Date).ToUniversalTime().ToString('o');caller=$effectiveCaller;
+                managedMain=$true;action=$lifecycleCommand })
+        } catch { }
+
+        if (-not $CheckOnly -and -not $UserRequestedRestart -and (Test-RagLiveTestWindow)) {
+            Write-RagStage 'MANAGED_MAIN' 'WAIT' 'reason=live-test-window-active'
+            $null = & $writeManagedResult -OkValue $false -StatusValue 'deferred' -ReasonValue 'live-test-window-active' -ReturnCode 2
+            return 2
+        }
+        $null = Invoke-RagCoordStopGate -CheckOnly:$CheckOnly -UserRequestedRestart:$UserRequestedRestart
+        if (-not (Test-Path -LiteralPath $lifecycle -PathType Leaf)) { throw 'rag-main-lifecycle-missing' }
+        $pythonCommand = Get-Command python.exe -ErrorAction SilentlyContinue
+        if ($null -eq $pythonCommand) { $pythonCommand = Get-Command python -ErrorAction SilentlyContinue }
+        if ($null -eq $pythonCommand) { throw 'python-executable-missing' }
+        $pythonSource = [string]$pythonCommand.Source
+
+        $managedEnv = @{}
+        if ($effectiveNoGpu) {
+            $managedEnv['LOCAL_LLM_ENABLED'] = 'false'
+            $managedEnv['LOCAL_LLM_AUTOSTART'] = 'false'
+            $managedEnv['CONVERSATE_ASR_DEVICE'] = 'cpu'
+            $managedEnv['CUDA_VISIBLE_DEVICES'] = '-1'
+            $managedEnv['AWX_RAG_NO_GPU'] = '1'
+        }
+        if ($effectiveMetaDisplay) { $managedEnv['AWX_RAG_META_DISPLAY'] = '1' }
+        foreach ($key in @($managedEnv.Keys)) {
+            $savedManagedEnv[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
+            [Environment]::SetEnvironmentVariable($key, $managedEnv[$key], 'Process')
+        }
+
+        $baseLifecycleArgs = @('-B', $lifecycle, $lifecycleCommand, '--root', $script:RagRoot, '--json', '--caller', $effectiveCaller, '--log-dir', $runDirectory)
+        $featureLifecycleArgs = @()
+        if ($effectiveForceRestart) { $featureLifecycleArgs += '--force-restart' }
+        if ($effectiveSkipBuildCheck) { $featureLifecycleArgs += '--skip-build-check' }
+        if ($effectiveClearManualStop) { $featureLifecycleArgs += '--clear-manual-stop' }
+        if ($effectiveNoGpu) { $featureLifecycleArgs += '--no-gpu' }
+        if ($effectiveMetaDisplay) { $featureLifecycleArgs += '--meta-display' }
+        $lifecycleArgs = @($baseLifecycleArgs + $featureLifecycleArgs)
+
+        $invokeNative = {
+            param([string[]]$Arguments, [string]$StdoutPath, [string]$StderrPath)
+            $stdout = ''
+            $stderr = ''
+            $exitCode = 1
+            $invokeError = ''
+            $previousActionPreference = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'Continue'
+                $stdout = [string](& $pythonSource @Arguments 2>$StderrPath | Out-String)
+                if ($null -ne $LASTEXITCODE) { $exitCode = [int]$LASTEXITCODE }
+            } catch {
+                $invokeError = Protect-RagLogLine $_.Exception.Message
+                if ($null -ne $LASTEXITCODE) { $exitCode = [int]$LASTEXITCODE }
+            } finally {
+                $ErrorActionPreference = $previousActionPreference
             }
-            $mainPid = $main.pid
+            try {
+                $utf8NoBom = [Text.UTF8Encoding]::new($false)
+                [IO.File]::WriteAllText($StdoutPath, [string]$stdout, $utf8NoBom)
+                if (-not (Test-Path -LiteralPath $StderrPath -PathType Leaf)) { [IO.File]::WriteAllText($StderrPath, '', $utf8NoBom) }
+                $stderr = [IO.File]::ReadAllText($StderrPath)
+            } catch { }
+            return [pscustomobject]@{stdout=[string]$stdout;stderr=[string]$stderr;exitCode=$exitCode;invokeError=$invokeError}
+        }
+
+        $stdoutPath = Join-Path $runDirectory ('lifecycle-' + $lifecycleCommand + '.stdout.log')
+        $stderrPath = Join-Path $runDirectory ('lifecycle-' + $lifecycleCommand + '.stderr.log')
+        Write-RagStage 'MANAGED_MAIN' 'INVOKE' "python -B scripts/rag_main_lifecycle.py $lifecycleCommand log=$stdoutPath"
+        $attempt = 1
+        $lifecycleResult = & $invokeNative -Arguments $lifecycleArgs -StdoutPath $stdoutPath -StderrPath $stderrPath
+        $combinedLifecycleError = ([string]$lifecycleResult.stderr + "`n" + [string]$lifecycleResult.stdout + "`n" + [string]$lifecycleResult.invokeError)
+        $unsupportedArguments = ($lifecycleResult.exitCode -eq 2 -and $combinedLifecycleError -match 'unrecognized arguments')
+
+        if ($unsupportedArguments) {
+            $compatibility['attempted'] = $true
+            $compatibility['reason'] = 'lifecycle-unrecognized-feature-args'
+            $compatibility['droppedArgs'] = @($featureLifecycleArgs)
+            Write-RagStage 'MANAGED_MAIN' 'WARN' 'lifecycle feature arguments unrecognized; retrying once without them after explicit compatibility steps'
+            if (-not $CheckOnly -and $effectiveClearManualStop) {
+                $clearArgs = @('-B', $lifecycle, 'clear-manual-stop', '--root', $script:RagRoot, '--json', '--caller', $effectiveCaller, '--log-dir', $runDirectory, '--reason', 'start-rag-stack-clear-manual-stop')
+                $clearResult = & $invokeNative -Arguments $clearArgs -StdoutPath (Join-Path $runDirectory 'lifecycle-clear-manual-stop.stdout.log') -StderrPath (Join-Path $runDirectory 'lifecycle-clear-manual-stop.stderr.log')
+                $compatibility['clearManualStopExit'] = [int]$clearResult.exitCode
+                Write-RagStage 'MANAGED_MAIN' 'INFO' "clear-manual-stop compatibility exit=$($clearResult.exitCode)"
+                if ([int]$clearResult.exitCode -ne 0) { throw 'manual-stop-clear-failed' }
+            }
+            if (-not $CheckOnly -and $effectiveForceRestart) {
+                $managePy = Join-Path $script:RagRoot 'run\g2-runtime\manage.py'
+                if (-not (Test-Path -LiteralPath $managePy -PathType Leaf)) { throw 'force-restart-manage-missing' }
+                $stopArgs = @('-B', $managePy, 'stop-main', '--grace-seconds', '20', '--timeout-seconds', '45')
+                $stopResult = & $invokeNative -Arguments $stopArgs -StdoutPath (Join-Path $runDirectory 'manage-stop-main.stdout.log') -StderrPath (Join-Path $runDirectory 'manage-stop-main.stderr.log')
+                $compatibility['forceRestartStop'] = [ordered]@{attempted=$true;exitCode=[int]$stopResult.exitCode;stdoutPath=(Join-Path $runDirectory 'manage-stop-main.stdout.log');stderrPath=(Join-Path $runDirectory 'manage-stop-main.stderr.log')}
+                Write-RagStage 'MANAGED_MAIN' 'INFO' "force-restart compatibility stop-main exit=$($stopResult.exitCode)"
+                if ([int]$stopResult.exitCode -ne 0) { throw 'force-restart-stop-failed' }
+            }
+            $lifecycleArgs = @($baseLifecycleArgs)
+            $attempt = 2
+            $lifecycleResult = & $invokeNative -Arguments $lifecycleArgs -StdoutPath $stdoutPath -StderrPath $stderrPath
+        }
+        Write-RagStage 'MANAGED_MAIN' 'LIFECYCLE' "exit=$($lifecycleResult.exitCode) log=$stdoutPath err=$stderrPath"
+
+        $parseError = ''
+        $stdoutText = [string]$lifecycleResult.stdout
+        $trimmedStdout = $stdoutText.Trim()
+        $firstBrace = $trimmedStdout.IndexOf('{')
+        $lastBrace = $trimmedStdout.LastIndexOf('}')
+        if ($firstBrace -ge 0 -and $lastBrace -gt $firstBrace) {
+            $jsonText = $trimmedStdout.Substring($firstBrace, $lastBrace - $firstBrace + 1)
+            try { $receipt = $jsonText | ConvertFrom-Json } catch { $parseError = 'managed-main-invalid-json' }
         } else {
-            if ($receipt.waitingForShutdown) {
-                Write-RagStage 'MANAGED_MAIN' 'WAIT' 'reason=graceful-shutdown-still-draining'
-                return 2
+            $parseError = 'managed-main-invalid-receipt'
+        }
+        $readiness = Get-AwxObjectProperty -Object $receipt -Name 'readiness'
+        $receiptOk = ($null -ne $receipt -and [bool](Get-AwxObjectProperty -Object $receipt -Name 'ok'))
+        $deepReady = ($null -ne $readiness -and [bool](Get-AwxObjectProperty -Object $readiness -Name 'ready'))
+        $receiptStatus = [string](Get-AwxObjectProperty -Object $receipt -Name 'status')
+        $receiptDecision = [string](Get-AwxObjectProperty -Object $receipt -Name 'decision')
+        $receiptErrorType = [string](Get-AwxObjectProperty -Object $receipt -Name 'errorType')
+        $receiptReason = [string](Get-AwxObjectProperty -Object $receipt -Name 'reason')
+        $readinessReason = [string](Get-AwxObjectProperty -Object $readiness -Name 'reason')
+
+        $failureReason = ''
+        if ($parseError) {
+            $failureReason = $parseError
+        } elseif ([int]$lifecycleResult.exitCode -ne 0 -or -not $receiptOk) {
+            $failureReason = ''
+            foreach ($candidate in @($receiptReason, $receiptDecision, $receiptErrorType, $receiptStatus)) {
+                if (-not [string]::IsNullOrWhiteSpace($candidate)) { $failureReason = $candidate; break }
             }
-            if (-not ($receipt.running -or $receipt.recovered) -or $receipt.pid -le 0) {
-                throw 'managed-main-invalid-receipt'
+            if ([string]::IsNullOrWhiteSpace($failureReason)) { $failureReason = 'managed-main-exit-' + [int]$lifecycleResult.exitCode }
+        } elseif (-not $deepReady) {
+            $failureReason = if (-not [string]::IsNullOrWhiteSpace($readinessReason)) { $readinessReason } else { 'managed-main-not-ready' }
+        }
+
+        if ($failureReason) {
+            $reason = Protect-RagLogLine $failureReason
+            $reason = $reason -replace '\s+', '-'
+            $reason = [regex]::Replace($reason, '[^A-Za-z0-9_.:-]', '-')
+            if ($reason.Length -gt 120) { $reason = $reason.Substring(0, 120) }
+            if ([string]::IsNullOrWhiteSpace($reason)) { $reason = 'managed-main-failed' }
+            $returnCode = if ([int]$lifecycleResult.exitCode -ne 0) { [int]$lifecycleResult.exitCode } else { 2 }
+            Write-RagStage 'MANAGED_MAIN' 'FAIL' "reason=$reason log=$script:RagLog latest=$latestPath"
+            $null = & $writeManagedResult -OkValue $false -StatusValue 'failed' -ReasonValue $reason -ReturnCode $returnCode
+            return $returnCode
+        }
+
+        Write-RagStage 'MANAGED_MAIN' 'READY' "log=$script:RagLog latest=$latestPath"
+        $null = & $writeManagedResult -OkValue $true -StatusValue 'ready' -ReasonValue '' -ReturnCode 0
+        if (-not $CheckOnly -and $OpenBrowser) {
+            if ($script:RagHeadless) {
+                Write-RagStage 'MANAGED_MAIN' 'INFO' 'OpenBrowser suppressed: headless launch.'
+            } else {
+                try { Start-Process 'http://127.0.0.1:18180/chat' } catch { Write-RagStage 'MANAGED_MAIN' 'WARN' 'reason=browser-open-failed' }
             }
-            $mainPid = $receipt.pid
         }
-        foreach ($mainPort in @(18180, 18181, 18182)) {
-            if ((Get-RagPortOwner -Port $mainPort).processId -ne $mainPid) { throw 'managed-main-listener-mismatch' }
-        }
-        $health = Get-RagHttp 'http://127.0.0.1:18181/actuator/health'
-        if ($health.status -ne 200 -or ($health.content | ConvertFrom-Json).status -ne 'UP') {
-            throw 'managed-main-unhealthy'
-        }
-        Write-RagStage 'MANAGED_MAIN' 'READY' "pid=$mainPid"
+        return 0
     } catch {
-        $reason = if ($_.Exception.Message -match '^[a-z0-9-]{1,80}$') { $_.Exception.Message } else { 'manager-status-unavailable' }
-        Write-RagStage 'MANAGED_MAIN' 'FAIL' "reason=$reason"
+        $reason = Protect-RagLogLine $_.Exception.Message
+        $reason = $reason -replace '\s+', '-'
+        $reason = [regex]::Replace($reason, '[^A-Za-z0-9_.:-]', '-')
+        if ($reason.Length -gt 120) { $reason = $reason.Substring(0, 120) }
+        if ([string]::IsNullOrWhiteSpace($reason)) { $reason = 'managed-main-unexpected-error' }
+        Write-RagStage 'MANAGED_MAIN' 'FAIL' "reason=$reason log=$script:RagLog latest=$latestPath"
+        try { $null = & $writeManagedResult -OkValue $false -StatusValue 'failed' -ReasonValue $reason -ReturnCode 2 } catch { }
         return 2
+    } finally {
+        foreach ($key in $savedManagedEnv.Keys) { [Environment]::SetEnvironmentVariable($key, $savedManagedEnv[$key], 'Process') }
+        if ($acquired) { try { $mutex.ReleaseMutex() } catch { } }
+        $mutex.Dispose()
     }
-    if (-not $CheckOnly -and $OpenBrowser -and -not $script:RagHeadless) {
-        try { Start-Process 'http://127.0.0.1:18180/chat' } catch { Write-RagStage 'MANAGED_MAIN' 'WARN' 'reason=browser-open-failed' }
-    }
-    return 0
 }
 
 function Invoke-RagLauncher {
     if ($ManagedMain -and -not $Wear) {
-        if ($Port -notin @(0, 18180) -or $OllamaPort -ne 0 -or $DevWatch -or $Preload -or $ForceRestart) {
+        if ($Port -notin @(0, 18180) -or $OllamaPort -ne 0 -or $DevWatch -or $Preload) {
             Write-RagStage 'MANAGED_MAIN' 'FAIL' 'For source deployment use python -B scripts/chat_patch_verify_cycle.py --target main'
             return 2
         }
@@ -1313,6 +1574,7 @@ function Invoke-RagLauncher {
                 runDirectory = $runDirectory; startedAtUtc = (Get-Date).ToUniversalTime().ToString('o'); caller = $caller })
         } catch { }
         if (-not $CheckOnly -and -not $UserRequestedRestart -and (Test-RagLiveTestWindow)) { throw 'live-test-window-active' }
+        $null = Invoke-RagCoordStopGate -CheckOnly:$CheckOnly -UserRequestedRestart:$UserRequestedRestart
         $java = Get-Command java.exe -ErrorAction SilentlyContinue
         if ($null -eq $java) { throw 'java-executable-missing' }
         # Java writes a successful version query to stderr. Windows PowerShell 5.1

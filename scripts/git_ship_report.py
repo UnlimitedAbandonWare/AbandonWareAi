@@ -4,7 +4,7 @@
 Public API:
   render_final_summary(summary) -> str
   print_final_summary(summary, out=print)
-  write_ship_receipt(root, summary) -> Path
+  write_ship_receipt(root, summary, *, live_foreign_lock=False) -> Path
   redact_text(text, root=None) -> str
 
 The receipt is additive: every legacy last-ship.json key remains present while
@@ -20,11 +20,27 @@ import time
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
+if __package__:
+    from .git_ship_concurrency import replace_metadata
+else:
+    from git_ship_concurrency import replace_metadata
+
 LAST_SHIP_JSON = Path("var") / "git-ship-easy" / "last-ship.json"
+LAST_SUCCESS_JSON = LAST_SHIP_JSON.with_name("last-success.json")
+LAST_FAILED_ATTEMPT_JSON = LAST_SHIP_JSON.with_name("last-failed-attempt.json")
 REDACTED = "[redacted]"
 UNKNOWN = "확인 필요"
+UNINSPECTED = "미확인"
 NONE = "없음"
 NOOP_ACTION = "추가 조치 없음"
+
+_LOCK_FAILURE_LABELS = {
+    "active_owner": "활성 작업 대기 초과",
+    "lingering_child_handle": "비정상 종료 후 파일 핸들 잔류",
+    "permission_denied": "접근 권한 오류",
+    "same_process_duplicate": "동일 프로세스 중복 실행",
+    "sharing_violation": "파일 공유 잠금",
+}
 
 LEGACY_KEYS = (
     "holds", "excludedCount", "excluded", "shipped", "stagedThenHeld",
@@ -54,6 +70,13 @@ _SECRET_ASSIGNMENT_RE = re.compile(
 _SECRET_URL_PARAM_RE = re.compile(
     r"(?i)([?&](?:access_token|token|api[_-]?key|key|signature|sig|password|secret)=)"
     r"[^&#\s]+")
+_COOKIE_HEADER_RE = re.compile(r"(?im)((?:^|[;\s])(?:cookie|set-cookie)\s*[:=]\s*)[^\r\n]+")
+_ANSI_ESCAPE_RE = re.compile(
+    r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"
+    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+    r"|\x1b[@-_]"
+)
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _URL_USERINFO_RE = re.compile(r"([a-z][a-z0-9+.-]*://)[^/@\s]+@", re.IGNORECASE)
 _SENSITIVE_KEY_RE = re.compile(
     r"(?i)(api[_-]?key|access[_-]?key|access[_-]?token|refresh[_-]?token|"
@@ -81,12 +104,22 @@ def redact_text(text, root=None):
     out = str(text)
     for pattern in SECRET_VALUE_PATTERNS:
         out = pattern.sub(REDACTED, out)
+    out = _COOKIE_HEADER_RE.sub(lambda m: m.group(1) + REDACTED, out)
     out = _SECRET_ASSIGNMENT_RE.sub(lambda m: m.group(1) + "=" + REDACTED, out)
     out = _SECRET_URL_PARAM_RE.sub(lambda m: m.group(1) + REDACTED, out)
     out = _URL_USERINFO_RE.sub(lambda m: m.group(1) + REDACTED + "@", out)
     for variant in _root_variants(root):
         out = re.sub(re.escape(variant), "<root>", out, flags=re.IGNORECASE)
     return out
+
+
+def _sanitize_inline(value, root=None):
+    if value is None:
+        return ""
+    cleaned = redact_text(str(value), root=root)
+    cleaned = _ANSI_ESCAPE_RE.sub(" ", cleaned)
+    cleaned = _CONTROL_CHAR_RE.sub(" ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 def _mapping(value):
@@ -370,6 +403,15 @@ def _remaining_items(summary):
 
 
 def _next_actions(summary, remaining=None):
+    lock_failure = summary.get("lockFailure")
+    if isinstance(lock_failure, dict):
+        action = {
+            "active_owner": "앞선 Git 작업의 종료를 확인한 뒤 다시 실행",
+            "lingering_child_handle": "남은 파일 핸들이 닫힌 뒤 다시 실행",
+            "permission_denied": "잠금 경로와 쓰기 권한을 확인한 뒤 다시 실행",
+            "same_process_duplicate": "현재 실행을 완료한 뒤 다시 실행",
+        }.get(lock_failure.get("category"), "잠금 파일을 사용 중인 작업을 확인한 뒤 다시 실행")
+        return [action, *_dedup(_listify(summary.get("nextActions")))]
     for key in ("nextActions", "next_actions", "nextSteps", "next_steps", "actions"):
         if key in summary:
             actions = _dedup(_listify(summary.get(key)))
@@ -396,6 +438,23 @@ def _next_actions(summary, remaining=None):
     return actions or [NOOP_ACTION]
 
 
+def format_lock_failure(failure, root=None):
+    label = _LOCK_FAILURE_LABELS.get(failure.get("category"), "작업 잠금 오류")
+    path = _sanitize_inline(failure.get("lockPath"), root=root) or UNKNOWN
+    details = []
+    for field, name, suffix in (("ownerPid", "PID", ""), ("ownerStage", "단계", ""),
+                                ("ownerAcquiredAtUtc", "잠금 획득 UTC", ""),
+                                ("waitedSeconds", "대기", "초")):
+        value = failure.get(field)
+        if value is not None and value != "":
+            safe_value = _sanitize_inline(value, root=root)
+            if safe_value:
+                details.append(f"{name} {safe_value}{suffix}")
+    if details:
+        label += " (" + ", ".join(details) + ")"
+    return redact_text(f"{path} - {label}", root=root)
+
+
 def _status_line(summary):
     if not summary:
         return UNKNOWN + " - 입력된 최종 상태가 없습니다."
@@ -405,6 +464,8 @@ def _status_line(summary):
     shipped = _int(summary.get("shipped"), 0)
     pushed = summary.get("pushed")
     verified = summary.get("verified")
+    if isinstance(summary.get("lockFailure"), dict):
+        return "실패 - " + format_lock_failure(summary["lockFailure"], root=summary.get("root"))
     if failed or error:
         step = failed or UNKNOWN
         detail = (": " + error) if error else ""
@@ -450,7 +511,10 @@ def render_final_summary(summary):
     remaining = _remaining_items(summary)
     actions = _next_actions(summary, remaining)
 
-    if counts:
+    uninspected = summary.get("scopeInspected") is False
+    if uninspected:
+        domain_text = UNINSPECTED
+    elif counts:
         domain_text = ", ".join(
             str(domain) + " " + str(counts[domain]) + "개" for domain in sorted(counts))
     elif counts_known or ("shipped" in summary and _int(summary.get("shipped"), 0) == 0):
@@ -466,6 +530,22 @@ def render_final_summary(summary):
         "4. 원격 SHA: " + remote_sha,
         "5. 도메인별 파일 수: " + domain_text,
     ]
+    if uninspected:
+        lines.extend(["6. 제외된 파일/변경과 이유: " + UNINSPECTED,
+                      "7. 남은 미반영 변경: " + UNINSPECTED])
+    else:
+        _append_scope_details(lines, summary, excluded, excluded_count, remaining)
+    if len(actions) == 1:
+        lines.append("8. 다음 행동: " + actions[0])
+    else:
+        lines.append("8. 다음 행동: " + str(len(actions)) + "개")
+        lines.extend("  - " + item for item in actions)
+    root = _first(summary, "root", "repoRoot", "repositoryRoot")
+    redacted = redact_text("\n".join(lines), root=root)
+    return redacted.encode("cp949", errors="backslashreplace").decode("cp949")
+
+
+def _append_scope_details(lines, summary, excluded, excluded_count, remaining):
     if excluded:
         lines.append("6. 제외된 파일/변경과 이유: " + str(excluded_count) + "개")
         for path, reason in excluded[:200]:
@@ -481,14 +561,6 @@ def render_final_summary(summary):
                      for item in remaining[:200])
     else:
         lines.append("7. 남은 미반영 변경: " + NONE)
-    if len(actions) == 1:
-        lines.append("8. 다음 행동: " + actions[0])
-    else:
-        lines.append("8. 다음 행동: " + str(len(actions)) + "개")
-        lines.extend("  - " + item for item in actions)
-    root = _first(summary, "root", "repoRoot", "repositoryRoot")
-    redacted = redact_text("\n".join(lines), root=root)
-    return redacted.encode("cp949", errors="backslashreplace").decode("cp949")
 
 
 def print_final_summary(summary, out=print):
@@ -528,13 +600,7 @@ def _receipt_excluded(summary):
     return [{"path": path, "reason": reason} for path, reason in _excluded_items(summary)]
 
 
-def write_ship_receipt(root, summary):
-    """Write var/git-ship-easy/last-ship.json and return its Path.
-
-    Legacy keys are always present. New normalized fields are additive:
-    branch, branchUrl, localSha, remoteSha, domainCounts, remainingChanges,
-    nextActions. Every string is redacted before persistence.
-    """
+def _build_receipt(summary):
     summary = _jsonable(summary or {})
     if not isinstance(summary, dict):
         summary = {}
@@ -570,27 +636,95 @@ def write_ship_receipt(root, summary):
     for key in LEGACY_KEYS:
         if key not in receipt:
             receipt[key] = None
-    redacted = _redact_value(receipt, root=root)
+    return receipt
 
-    target = Path(root) / LAST_SHIP_JSON
+
+def _successful(receipt):
+    return (not receipt.get("failedStep") and not receipt.get("error")
+            and (receipt.get("verified") is True or receipt.get("pushed") is True
+                 or bool(receipt.get("commitSha"))))
+
+
+def _real_push_success(receipt):
+    return (_successful(receipt)
+            and receipt.get("status") != "noop"
+            and receipt.get("pushMode") != "noop"
+            and (receipt.get("pushed") is True or bool(receipt.get("commitSha"))))
+
+
+def _extract_success_snapshot(root):
+    for rel in (LAST_SUCCESS_JSON, LAST_SHIP_JSON):
+        try:
+            prior = json.loads((root / rel).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(prior, dict) or not _successful(prior):
+            continue
+        keys = ("atUtc", "status", "branch", "branchUrl", "commitSha", "localSha", "remoteSha", "pushed", "verified")
+        return {key: prior[key] for key in keys if key in prior}
+    return None
+
+
+def _write_json(target, receipt, *, create_only=False):
     target.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(redacted, ensure_ascii=False, indent=2) + "\n"
+    payload = json.dumps(receipt, ensure_ascii=False, indent=2) + "\n"
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", delete=False,
                                          prefix=target.name + ".", suffix=".tmp", dir=target.parent) as handle:
             temporary = Path(handle.name)
             handle.write(payload)
-        os.replace(temporary, target)
+        if create_only:
+            try:
+                os.link(temporary, target)
+            except FileExistsError:
+                return False
+        else:
+            replace_metadata(temporary, target)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
-    return target
+    return True
+
+
+def write_ship_receipt(root, summary, *, live_foreign_lock: bool = False):
+    """Record the attempt separately from the latest successful ship."""
+    root = Path(root)
+    target = root / LAST_SHIP_JSON
+    receipt = _build_receipt(summary)
+    if _successful(receipt):
+        redacted = _redact_value(receipt, root=root)
+        real_push = _real_push_success(receipt)
+        success_target = root / LAST_SUCCESS_JSON
+        if not real_push and not success_target.exists():
+            prior_success = _extract_success_snapshot(root)
+            if prior_success is not None:
+                _write_json(success_target, _redact_value(prior_success, root=root), create_only=True)
+        _write_json(target, redacted)
+        _write_json(success_target, redacted, create_only=not real_push)
+        return target
+
+    prior_success = _extract_success_snapshot(root)
+    if prior_success is not None:
+        receipt["lastSuccessfulShip"] = prior_success
+    redacted = _redact_value(receipt, root=root)
+    failed_target = root / LAST_FAILED_ATTEMPT_JSON
+    _write_json(failed_target, redacted)
+    if live_foreign_lock and target.exists():
+        return failed_target
+    # Migrate a legacy success before last-ship.json is replaced by a failure.
+    success_target = root / LAST_SUCCESS_JSON
+    if prior_success is not None and not success_target.exists():
+        _write_json(success_target, _redact_value(prior_success, root=root), create_only=True)
+    return target if _write_json(target, redacted, create_only=live_foreign_lock) else failed_target
 
 
 __all__ = [
     "LEGACY_KEYS",
     "LAST_SHIP_JSON",
+    "LAST_SUCCESS_JSON",
+    "LAST_FAILED_ATTEMPT_JSON",
+    "UNINSPECTED",
     "redact_text",
     "render_final_summary",
     "print_final_summary",

@@ -283,6 +283,8 @@ def agy_fleet_launch(
             return {"ok": False, "reason": "continuation-conflicting-options"}
         manifest = _resolve_repo_path(manifest_path)
         auto_handoff = progress.handoff_path(ROOT, manifest.resolve())
+        if auto_sol_fallback and not auto_handoff:
+            return {"ok": False, "reason": "sol-fallback-requires-managed-handoff"}
         if auto_handoff and (manifest != manifest.resolve() or p.parent != manifest.parent
                              or p != p.resolve() or not p.name.endswith(".plan.json")):
             return {"ok": False, "reason": "codex-handoff-plan-scope"}
@@ -297,7 +299,19 @@ def agy_fleet_launch(
             args.extend(["--instruction-ref", instruction_ref])
         if sol_review_task:
             args.extend(["--sol-review", sol_review_task])
-        result = _progress_digest(_run_script("devin_fleet_orchestrate.py", args, timeout=180))
+        kind, saved = _sniff_manifest_kind(manifest)
+        if auto_handoff and kind == "progress" and saved and saved.get("executionOwner") == "codex":
+            try:
+                if (saved.get("plan") != str(p) or saved.get("planSha256") != hashlib.sha256(p.read_bytes()).hexdigest()
+                        or (max_workers != 20 and saved.get("slots") != int(max_workers))
+                        or (instruction_ref and saved.get("instructionRef") != instruction_ref)
+                        or (sol_review_task and saved.get("solReviewTask") != sol_review_task)):
+                    return {"ok": False, "reason": "manifest-plan-or-settings-changed"}
+                result = _progress_digest(progress.report(manifest, saved))
+            except (OSError, ValueError, KeyError, AttributeError, TypeError):
+                return {"ok": False, "reason": "progress-manifest-unreadable"}
+        else:
+            result = _progress_digest(_run_script("devin_fleet_orchestrate.py", args, timeout=180))
         if auto_handoff and result.get("ok") and result.get("status") == "CONTINUE":
             try:
                 result["handoff"] = progress.start_handoff(ROOT, manifest)
@@ -308,7 +322,7 @@ def agy_fleet_launch(
                     result["status"] = "HOLD"
                     result["reason"] = "supervisor-start-unavailable"
         return result
-    if instruction_ref or sol_review_task or handoff_only:
+    if instruction_ref or sol_review_task or handoff_only or auto_sol_fallback:
         return {"ok": False, "reason": "context-recovery-requires-progress-manifest"}
     args = ["launch", "--plan", str(p), "--max-workers", str(int(max_workers))]
     if fleet_id.strip():
@@ -334,7 +348,7 @@ def _progress_digest(response: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(jobs, dict):
         return response
     keep = ("ok", "status", "manifest", "plan", "executionOwner", "slots",
-            "workspaceRoot", "hostBudget",
+            "workspaceRoot", "hostBudget", "circuitBreaker",
             "detailedCounts", "supervisor", "solReview", "reviewReceiptGaps",
             "devinRecoveryState", "solFallbackPolicy")
     return {key: response[key] for key in keep if key in response} | {

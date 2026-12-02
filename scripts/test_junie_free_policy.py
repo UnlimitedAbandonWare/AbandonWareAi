@@ -58,6 +58,7 @@ class FreeTierPolicyTests(unittest.TestCase):
             ("--model-location=fixture-model-directory",), ("--agent=fixture-custom-agent",),
             ("--trust-project",), ("--model-default-locations=true",),
             ("--agent-default-location=true",), ("--config-default-locations=true",),
+            ("--project=C:/other",), ("-p", "C:/other"),
             ("--model", "gpt-luna"), ("--model=junie-lite", "--model=sonnet"),
             ("--model",), ("--model=",), ("--",),
         )
@@ -285,6 +286,67 @@ class LlmUsageTelemetryTests(unittest.TestCase):
         )
         self.assertFalse(expired_pol["ok"])
         self.assertEqual(expired_pol["reason"], "policy_recheck_required")
+
+        # Raw 1e-400 JSON float underflow MUST NOT pass as zero cost!
+        raw_tiny = '{"result":"READY","llmUsage":[{"model":"junie-lite","cost":1e-400}]}'
+        res_tiny = policy.classify_junie_outcome(0, raw_tiny, "")
+        self.assertTrue(res_tiny["billingRisk"])
+        self.assertEqual(res_tiny["outcome"], "EXECUTION_FAILED")
+
+        # Duplicate JSON keys, case-variant cost keys, and conflicting JSON stdout MUST fail closed!
+        dup_cost = '{"result":"READY","llmUsage":[{"model":"junie-lite","cost":1e-400,"cost":0.0}]}'
+        res_dup_cost = policy.classify_junie_outcome(0, dup_cost, "")
+        self.assertTrue(res_dup_cost["billingRisk"])
+        self.assertEqual(res_dup_cost["outcome"], "EXECUTION_FAILED")
+
+        dup_model = '{"result":"READY","llmUsage":[{"model":"gpt-6.1-terra","model":"junie-lite","cost":0.0}]}'
+        res_dup_model = policy.classify_junie_outcome(0, dup_model, "")
+        self.assertTrue(res_dup_model["billingRisk"])
+        self.assertEqual(res_dup_model["outcome"], "EXECUTION_FAILED")
+
+        case_cost = '{"result":"READY","usage":{"totalcost":1e-400},"llmUsage":[{"model":"junie-lite","cost":0.0}]}'
+        res_case_cost = policy.classify_junie_outcome(0, case_cost, "")
+        self.assertTrue(res_case_cost["billingRisk"])
+        self.assertEqual(res_case_cost["outcome"], "EXECUTION_FAILED")
+
+        clean_doc = {"result": "READY", "llmUsage": [{"model": "junie-lite/gpt-6-luna", "cost": 0.0}]}
+        for bad_stdout in (
+            '{"usage":{"totalCost":1e-400}}',
+            'Status line\n{"usage":{"totalCost":1e-400}}\n',
+            "It's ready!\n{\n  \"usage\": {\n    \"totalCost\": 1e-400\n  }\n}\n",
+            "{usage:{totalcost:1e-400}}",
+        ):
+            res_conflict = policy.classify_junie_outcome(0, bad_stdout, "", clean_doc)
+            self.assertTrue(res_conflict["billingRisk"])
+            self.assertEqual(res_conflict["outcome"], "EXECUTION_FAILED")
+
+        res_is_err = policy.classify_junie_outcome(0, '{"is_error":true}', "", clean_doc)
+        self.assertFalse(res_is_err["billingRisk"])
+        self.assertEqual(res_is_err["outcome"], "EXECUTION_FAILED")
+
+        res_unclosed_403 = policy.classify_junie_outcome(0, '{"errors":{"cause":{"code":403}}, BROKEN', "", clean_doc)
+        self.assertFalse(res_unclosed_403["billingRisk"])
+        self.assertEqual(res_unclosed_403["outcome"], "ACCESS_DENIED_403")
+
+        res_unclosed_cost = policy.classify_junie_outcome(0, '{"usage":{"totalCost":{}}, BROKEN', "", clean_doc)
+        self.assertTrue(res_unclosed_cost["billingRisk"])
+        self.assertEqual(res_unclosed_cost["outcome"], "EXECUTION_FAILED")
+
+        for mal_403 in (
+            '{"errors":{"cause":{"code":403}}, BROKEN}',
+            '{errors:{cause:{code:403}}}',
+        ):
+            res_mal_403 = policy.classify_junie_outcome(0, mal_403, "", clean_doc)
+            self.assertFalse(res_mal_403["billingRisk"])
+            self.assertEqual(res_mal_403["outcome"], "ACCESS_DENIED_403")
+
+        for mal_risk in (
+            '{"model":"fixture-paid", BROKEN}',
+            '{"model":"junie-lite","model":"junie-lite", BROKEN',
+        ):
+            res_mal_risk = policy.classify_junie_outcome(0, mal_risk, "", clean_doc)
+            self.assertTrue(res_mal_risk["billingRisk"])
+            self.assertEqual(res_mal_risk["outcome"], "EXECUTION_FAILED")
 
 
 if __name__ == "__main__":

@@ -138,3 +138,48 @@ def select_model(policy: object, catalog: object, now: datetime) -> Selection:
             return result
     result["reason"] = "no_free_model"
     return result
+
+
+def select_model_elastic(
+    policy: object,
+    catalog: object,
+    now: datetime,
+    *,
+    live_catalog_fn=None,
+) -> dict:
+    """Elastic Free-model selection: after window expiry, re-verify live catalog Free tier before blocking.
+
+    Never disables Devin solely by calendar date if a live catalog snapshot still lists
+    an eligible model with cost_tier == 'Free', and never falls back to paid tiers.
+    """
+    base = dict(select_model(policy, catalog, now))
+    base["paidFallbackBlocked"] = True
+    if base.get("model"):
+        base["elasticPostWindow"] = False
+        return base
+    if base.get("reason") not in ("no_free_model",):
+        base["elasticPostWindow"] = False
+        return base
+    if not isinstance(policy, dict) or policy.get("paidFallback") is not False:
+        return base
+    live_cat = live_catalog_fn() if callable(live_catalog_fn) else catalog
+    try:
+        free_models = _free_models(live_cat)
+    except ValueError:
+        base["reason"] = "post_window_probe_unavailable"
+        base["elasticPostWindow"] = True
+        return base
+    candidates = list(policy.get("maxModels") or []) + list(policy.get("flashModels") or []) + list(policy.get("fallbackModels") or [])
+    for uid in candidates:
+        if uid in free_models:
+            return {
+                "model": uid,
+                "phase": "max" if uid in (policy.get("maxModels") or []) else "fallback",
+                "reason": "free_live_reverified_post_window",
+                "valid_until": None,
+                "paidFallbackBlocked": True,
+                "elasticPostWindow": True,
+            }
+    base["reason"] = "post_window_not_free"
+    base["elasticPostWindow"] = True
+    return base

@@ -402,3 +402,398 @@ test('D: restoring an unanswered question shows four honest states and starts no
     `);
   }
 });
+
+test('E: A4 recovery race re-hydrates aborted catalog when preferences retry succeeds with ownerScopeId', async () => {
+  const pickerMod = require('../main/resources/static/js/chat-model-picker.js');
+  const bridgeMod = require('../main/resources/static/js/chat-settings-bridge.js');
+  const dom = observedDom();
+  const ids = new Map();
+  const baseCreate = dom.document.createElement.bind(dom.document);
+  dom.document.createElement = tag => {
+    const node = baseCreate(tag);
+    node.appendChild = child => { node.append(child); return child; };
+    return node;
+  };
+  const makeNode = (tag, id, attrs = {}) => {
+    const node = dom.document.createElement(tag);
+    if (id) {
+      node.id = id;
+      node.setAttribute('id', id);
+      ids.set(id, node);
+    }
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    return node;
+  };
+  dom.document.readyState = 'complete';
+  dom.document.getElementById = id => ids.get(id) || null;
+  const panel = makeNode('dialog', 'modelBrowser');
+  const select = makeNode('select', 'modelSelect');
+  Object.defineProperty(select, 'options', { get: () => select.querySelectorAll('option') });
+  Object.defineProperty(select, 'value', {
+    get() {
+      const opts = select.querySelectorAll('option');
+      const sel = opts.find(o => o.selected) || opts.find(o => !o.disabled);
+      return sel ? sel.value : '';
+    },
+    set(v) {
+      for (const o of select.querySelectorAll('option')) o.selected = o.value === v;
+    }
+  });
+  const mode = makeNode('select', 'modelSelectionMode');
+  Object.defineProperty(mode, 'options', { get: () => [{ value: 'strict' }, { value: 'auto' }] });
+  mode.value = 'strict';
+  makeNode('select', 'executionModeSelect').options = [{ value: 'AUTO' }];
+  makeNode('input', 'useRagToggle');
+  makeNode('input', 'alwaysSearchNaverBraveToggle');
+  makeNode('form', 'chatForm');
+  const rescue = makeNode('input', 'googleSearchRescueToggle');
+  rescue.dataset.ownerScopeOnly = '';
+  const search = makeNode('input', '', { 'data-model-search': '' }); search.value = '';
+  const filter = makeNode('select', '', { 'data-model-filter': '' }); filter.value = 'available';
+  const results = makeNode('div', '', { 'data-model-results': '' });
+  const status = makeNode('p', '', { 'data-model-catalog-status': '' });
+  const count = makeNode('p', '', { 'data-model-count': '' });
+  const more = makeNode('button', '', { 'data-model-more': '' });
+  const close = makeNode('button', '', { 'data-model-close': '' });
+  const refreshBtn = makeNode('button', '', { 'data-model-refresh': '' });
+  panel.append(search, filter, results, status, count, more, close, refreshBtn);
+
+  let prefAttempts = 0;
+  let modelAttempts = 0;
+  let resolveFirstCatalog;
+  const storage = new Map();
+  const session = new Map();
+  const memStore = map => ({ getItem: k => map.get(k) ?? null, setItem: (k, v) => map.set(k, String(v)) });
+  const catalogRows = [{
+    id: 'chatgpt-oauth:gpt-6.2-sol', modelId: 'gpt-6.2-sol', provider: 'chatgpt_oauth',
+    endpointId: 'chatgpt-oauth', selectable: true, configured: true, runtimeVerified: true
+  }];
+  const prefSnapshot = {
+    ownerScopeId: 'a'.repeat(64), revision: 1, hash: null, defaultsVersion: 'test', overrides: {},
+    effective: { model: 'chatgpt-oauth:gpt-6.2-sol', modelSelectionMode: 'strict', executionMode: 'AUTO', useRag: true },
+    factoryDefaults: { model: 'chatgpt-oauth:gpt-6.2-sol', modelSelectionMode: 'strict', executionMode: 'AUTO', useRag: true },
+    sources: { model: 'USER' }
+  };
+  const jsonOk = data => ({
+    ok: true, status: 200, redirected: false,
+    headers: { get: n => String(n).toLowerCase() === 'content-type' ? 'application/json' : null },
+    json: async () => structuredClone(data)
+  });
+  const fetchMock = (url) => {
+    if (String(url).startsWith('/api/settings/preferences')) {
+      prefAttempts++;
+      if (prefAttempts === 1) return Promise.resolve({ ok: false, status: 503, redirected: false, json: async () => ({}) });
+      return Promise.resolve(jsonOk(prefSnapshot));
+    }
+    if (String(url).startsWith('/api/chat/models')) {
+      modelAttempts++;
+      if (modelAttempts === 1) return new Promise(resolve => { resolveFirstCatalog = () => resolve(jsonOk(catalogRows)); });
+      return Promise.resolve(jsonOk(catalogRows));
+    }
+    throw new Error('Unexpected fetch ' + url);
+  };
+  const catalogEvents = [];
+  dom.document.addEventListener('chat:model-catalog', event => { catalogEvents.push(event.detail); });
+  const picker = pickerMod.createPicker(dom.document, {
+    fetch: fetchMock, storage: memStore(storage), sessionStorage: memStore(session), autostart: false
+  });
+  const firstRefresh = picker.refresh(false);
+  bridgeMod.installBridge({
+    document: dom.document, sessionStorage: memStore(session), localStorage: memStore(storage),
+    Event, CustomEvent, AbortController, setTimeout, clearTimeout, addEventListener() {}, fetch: fetchMock
+  });
+  await flush();
+  assert.equal(select.dataset.awxSettingsReady, 'error');
+  resolveFirstCatalog();
+  await firstRefresh;
+  assert.equal(select.dataset.awxModelCatalogHydrated, 'false', 'in-flight catalog before preferences failure is invalidated');
+  catalogEvents.length = 0;
+  dom.document.dispatchEvent(new CustomEvent('awx:settings-retry'));
+  await flush();
+  await flush();
+  await flush();
+  assert.ok(modelAttempts >= 2, 'retry must trigger a fresh catalog fetch');
+  assert.equal(select.dataset.awxModelCatalogHydrated, 'true');
+  assert.equal(select.dataset.awxSettingsReady, 'ready');
+  assert.ok(catalogEvents.some(d => d?.hydrated === true && d?.ready === false), 'retry must hydrate empty selection before defaults replay');
+  assert.equal(catalogEvents.at(-1)?.ready, true, 'settings defaults replay must emit chat:model-catalog ready=true');
+});
+
+test('F: stale sendFailureNotice never hides settings-retry button when settings fail later', async () => {
+  await withChatFixture(`
+    const input = elements.get('messageInput');
+    const select = elements.get('modelSelect');
+    const notice = elements.get('chatAccessNotice');
+    input.value = 'preserved question';
+    await vm.runInContext(\`
+      showSendFailureNotice('질문을 전송하지 못했습니다.');
+      dom.modelSelect.dataset.awxSettingsReady = 'error';
+      dom.modelSelect.dataset.awxSettingsStatus = 'server-unavailable';
+      syncSendButtonState();
+    \`, context);
+    strict.equal(notice.hidden, false);
+    const retryBtn = notice.querySelector('[data-action="settings-retry"]');
+    strict.ok(retryBtn, 'settings-retry button must remain visible ahead of stale sendFailureNotice');
+  `);
+});
+
+test('G: changing or clearing verified owner clears prior owner catalog and re-hydrates for new owner', async () => {
+  const pickerMod = require('../main/resources/static/js/chat-model-picker.js');
+  const dom = observedDom();
+  const ids = new Map();
+  const baseCreate = dom.document.createElement.bind(dom.document);
+  dom.document.createElement = tag => {
+    const node = baseCreate(tag);
+    node.appendChild = child => { node.append(child); return child; };
+    return node;
+  };
+  const makeNode = (tag, id, attrs = {}) => {
+    const node = dom.document.createElement(tag);
+    if (id) { node.id = id; node.setAttribute('id', id); ids.set(id, node); }
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    return node;
+  };
+  dom.document.getElementById = id => ids.get(id) || null;
+  const panel = makeNode('dialog', 'modelBrowser');
+  const select = makeNode('select', 'modelSelect');
+  Object.defineProperty(select, 'options', { get: () => select.querySelectorAll('option') });
+  Object.defineProperty(select, 'value', {
+    get() {
+      const opts = select.querySelectorAll('option');
+      const sel = opts.find(o => o.selected) || opts.find(o => !o.disabled);
+      return sel ? sel.value : '';
+    },
+    set(v) { for (const o of select.querySelectorAll('option')) o.selected = o.value === v; }
+  });
+  const rescue = makeNode('input', 'googleSearchRescueToggle');
+  rescue.dataset.rescueOwnerScopeId = 'a'.repeat(64);
+  const search = makeNode('input', '', { 'data-model-search': '' }); search.value = '';
+  const filter = makeNode('select', '', { 'data-model-filter': '' }); filter.value = 'available';
+  const results = makeNode('div', '', { 'data-model-results': '' });
+  const status = makeNode('p', '', { 'data-model-catalog-status': '' });
+  const count = makeNode('p', '', { 'data-model-count': '' });
+  const more = makeNode('button', '', { 'data-model-more': '' });
+  const close = makeNode('button', '', { 'data-model-close': '' });
+  const refreshBtn = makeNode('button', '', { 'data-model-refresh': '' });
+  panel.append(search, filter, results, status, count, more, close, refreshBtn);
+
+  let currentOwner = 'a';
+  const picker = pickerMod.createPicker(dom.document, {
+    fetch: async () => ({
+      ok: true, status: 200, redirected: false,
+      headers: { get: n => String(n).toLowerCase() === 'content-type' ? 'application/json' : null },
+      json: async () => [{
+        id: `owner-${currentOwner}:model`, modelId: `model-${currentOwner}`,
+        provider: 'chatgpt_oauth', selectable: true, defaultChoice: true
+      }]
+    }),
+    storage: { getItem: () => null, setItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {} },
+    autostart: false
+  });
+  await picker.refresh(false);
+  assert.equal(select.value, 'owner-a:model');
+  assert.equal(select.dataset.awxModelCatalogHydrated, 'true');
+
+  currentOwner = 'b';
+  rescue.dataset.rescueOwnerScopeId = 'b'.repeat(64);
+  dom.document.dispatchEvent(new CustomEvent('awx:rescue-owner-verified'));
+  await flush();
+  await flush();
+  assert.equal(select.value, 'owner-b:model', 'new owner must replace prior owner catalog');
+  assert.equal(results.querySelectorAll('[data-model-id="owner-a:model"]').length, 0);
+  assert.equal(select.querySelectorAll('option').filter(o => o.value === 'owner-a:model').length, 0);
+
+  delete rescue.dataset.rescueOwnerScopeId;
+  dom.document.dispatchEvent(new CustomEvent('awx:rescue-owner-verified'));
+  await flush();
+  assert.equal(select.dataset.awxModelCatalogHydrated, 'false', 'unverified owner transition must clear prior catalog');
+  assert.equal(results.querySelectorAll('.model-choice-select').length, 0);
+  assert.equal(select.value, '');
+  assert.equal(select.querySelectorAll('option').filter(o => o.value === 'owner-b:model').length, 0);
+
+  // Hydrate while unverified (null), then verify owner c: must discard unverified catalog and fetch c.
+  currentOwner = 'unverified';
+  await picker.refresh(false);
+  assert.equal(select.value, 'owner-unverified:model');
+  currentOwner = 'c';
+  rescue.dataset.rescueOwnerScopeId = 'c'.repeat(64);
+  dom.document.dispatchEvent(new CustomEvent('awx:rescue-owner-verified'));
+  await flush();
+  await flush();
+  assert.equal(select.value, 'owner-c:model', 'null->verified must discard catalog hydrated while unverified');
+  assert.equal(select.querySelectorAll('option').filter(o => o.value === 'owner-unverified:model').length, 0);
+});
+
+test('H: unconfirmed send keeps lock on failed lookup/stale bubble/session switch and safely handles retry keys', async () => {
+  await withChatFixture(`
+    const input = elements.get('messageInput');
+    const send = elements.get('sendBtn');
+    const notice = elements.get('chatAccessNotice');
+    const keys = [];
+    let mode = 'http-502';
+    let sessionListStatus = 503;
+    let sessionLookups = 0;
+    context.window.fetch = async (url, options = {}) => {
+      if (String(url) === '/api/chat/stream' && options.method === 'POST') {
+        const body = JSON.parse(options.body || '{}');
+        keys.push({ key: options.headers?.['Idempotency-Key'] || null, sessionId: body.sessionId ?? null });
+        if (mode === 'http-502') return { ok: false, status: 502, redirected: false, headers: { get: () => 'text/html' }, text: async () => '<p>gateway</p>' };
+        if (mode === 'http-500') return { ok: false, status: 500, redirected: false, headers: { get: () => 'text/plain' }, text: async () => 'err' };
+        if (mode === 'http-400') return { ok: false, status: 400, redirected: false, headers: { get: () => 'text/plain' }, text: async () => '' };
+        if (mode === 'eof-after-session') {
+          let step = 0;
+          return {
+            ok: true, status: 200, redirected: false, headers: { get: () => 'text/event-stream' },
+            body: {
+              getReader() {
+                return {
+                  async read() {
+                    if (step++ === 0) return { done: false, value: new TextEncoder().encode('event: session\\ndata: {"type":"session","sessionId":77,"data":"r77"}\\n\\n') };
+                    return { done: true };
+                  },
+                  async cancel() {},
+                  releaseLock() {}
+                };
+              }
+            }
+          };
+        }
+        const okSid = body.sessionId ?? 88;
+        let okStep = 0;
+        return {
+          ok: true, status: 200, redirected: false, headers: { get: () => 'text/event-stream' },
+          body: {
+            getReader() {
+              return {
+                async read() {
+                  if (okStep++ === 0) {
+                    return {
+                      done: false,
+                      value: new TextEncoder().encode('event: session\\ndata: {"type":"session","sessionId":' + okSid + ',"data":"r"}\\n\\nevent: final\\ndata: {"type":"final","sessionId":' + okSid + ',"data":"ok"}\\n\\n')
+                    };
+                  }
+                  return { done: true };
+                },
+                async cancel() {},
+                releaseLock() {}
+              };
+            }
+          }
+        };
+      }
+      if (String(url) === '/api/chat/sessions/77') {
+        sessionLookups++;
+        return { ok: true, status: 200, headers: { get: () => 'application/json' },
+          json: async () => ({ id: 77, title: 'orig', messages: [{ role: 'user', content: 'idempotent draft' }], settings: { model: 'chatgpt-oauth:gpt-6.2-sol' } }) };
+      }
+      if (String(url) === '/api/chat/sessions/321') {
+        sessionLookups++;
+        return { ok: true, status: 200, headers: { get: () => 'application/json' },
+          json: async () => ({ id: 321, title: 'other', messages: [{ role: 'user', content: 'q' }, { role: 'assistant', content: 'a' }], settings: { model: 'gemma3:4b' } }) };
+      }
+      if (String(url).startsWith('/api/chat/sessions')) {
+        sessionLookups++;
+        if (sessionListStatus !== 200) return { ok: false, status: sessionListStatus, headers: { get: () => 'application/json' }, json: async () => ({}) };
+        return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => [] };
+      }
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ acknowledged: true }) };
+    };
+    input.value = 'idempotent draft';
+    await vm.runInContext('sendMessage()', context);
+    strict.equal(keys.length, 1);
+    strict.ok(keys[0].key);
+    strict.equal(send.disabled, true, 'ambiguous 502 must block blind composer resend');
+    const checkBtn = notice.querySelector('[data-action="check-unconfirmed-run"]');
+    strict.ok(checkBtn);
+
+    // Failed history lookup must keep Send locked.
+    await checkBtn.click();
+    await flush();
+    strict.equal(send.disabled, true, 'failed history lookup must not unlock resend');
+
+    // Succeeding lookup unlocks and keeps exact Idempotency-Key for same pre-session payload.
+    sessionListStatus = 200;
+    await checkBtn.click();
+    await flush();
+    strict.equal(send.disabled, false, 'successful history lookup unlocks manual retry');
+
+    mode = 'http-500';
+    await vm.runInContext('sendMessage()', context);
+    strict.equal(keys.length, 2);
+    strict.equal(keys[1].key, keys[0].key, 'manual retry after 502 must reuse the exact Idempotency-Key');
+    strict.equal(send.disabled, false, 'definitive HTTP 500 keeps manual retry enabled');
+
+    // First-turn EOF with SSE session assignment (77) assigns sessionId without reusing pre-session key (avoids 409 mismatch).
+    mode = 'eof-after-session';
+    await vm.runInContext('sendMessage()', context);
+    strict.equal(keys.length, 3);
+    strict.equal(send.disabled, true, 'first-turn EOF must block blind resend');
+    await vm.runInContext('clearUnconfirmedSubmissionReview()', context);
+    strict.equal(send.disabled, true, 'undefined fenceId must never clear active review lock');
+    await notice.querySelector('[data-action="check-unconfirmed-run"]').click();
+    await flush();
+    strict.equal(send.disabled, false);
+
+    // Finding #1 & #2: stale failure card with no fenceId cannot unlock a newer fence, and
+    // sending in another session (321) preserves session 77 fence until explicitly cleared/completed on 77.
+    mode = 'http-400';
+    input.value = 'bad draft before 502';
+    await vm.runInContext('sendMessage()', context);
+    strict.equal(keys.length, 4);
+    strict.notEqual(keys[3].key, keys[0].key, 'retry with assigned sessionId=77 must not reuse null-session pre-session key');
+    strict.equal(keys[3].sessionId, 77);
+    const findBtns = node => [
+      ...((String(node?.tagName || node?.id || '').toUpperCase() === 'BUTTON' && node?.type === 'button'
+        && typeof node?.listeners?.click === 'function' && node?.textContent === '기존 실행 확인') ? [node] : []),
+      ...(node?.children || []).flatMap(findBtns)
+    ];
+    const stale400Btn = findBtns(elements.get('chatWindow')).at(-1);
+    strict.ok(stale400Btn && stale400Btn.type === 'button' && typeof stale400Btn.listeners?.click === 'function', 'must locate the real button on the HTTP 400 failure card');
+
+    mode = 'http-502';
+    input.value = 'idempotent draft';
+    await vm.runInContext('sendMessage()', context);
+    strict.equal(keys.length, 5);
+    strict.equal(send.disabled, true, 'session 77 must be locked after HTTP 502');
+    const activeFenceId = vm.runInContext('currentUnconfirmedFence(77)?.id', context);
+    strict.ok(Number.isInteger(activeFenceId));
+
+    // Clicking the earlier HTTP 400 button (no fenceId) must run lookup and not unlock the newer session 77 fence.
+    const lookupsBeforeStale = sessionLookups;
+    await stale400Btn.click();
+    await flush();
+    strict.ok(sessionLookups > lookupsBeforeStale, 'clicking stale HTTP 400 card button must actually execute its lookup handler');
+    strict.equal(vm.runInContext('currentUnconfirmedFence(77)?.requireCheckFirst', context), true, 'stale no-fence button click must not unlock newer fence');
+    strict.equal(send.disabled, true);
+
+    // Switching to session 321 and completing a successful send must preserve session 77 fence.
+    await vm.runInContext('selectSessionCandidate(321)', context);
+    strict.equal(vm.runInContext('currentUnconfirmedFence(77)?.id', context), activeFenceId);
+    input.value = 'other session draft';
+    mode = 'ok';
+    await vm.runInContext('sendMessage()', context);
+    strict.equal(keys.length, 6);
+
+    // Returning to session 77 and restoring its locked draft must remain blocked until verified on 77.
+    await vm.runInContext('selectSessionCandidate(77)', context);
+    input.value = 'idempotent draft';
+    vm.runInContext('syncSendButtonState()', context);
+    strict.equal(vm.runInContext('currentUnconfirmedFence(77)?.requireCheckFirst', context), true, 'success in session 321 must preserve session 77 fence');
+    strict.equal(send.disabled, true, 'returning to session 77 with unresolved draft must stay locked');
+
+    // Checking session 77 unlocks it, manual retry hits 500 preserving session-77 key, then ok clears 77 fence.
+    await notice.querySelector('[data-action="check-unconfirmed-run"]').click();
+    await flush();
+    strict.equal(send.disabled, false);
+    mode = 'http-500';
+    await vm.runInContext('sendMessage()', context);
+    strict.equal(keys.length, 7);
+    strict.equal(keys[6].key, keys[4].key, 'manual retry within same session=77 reuses session-scoped key');
+    mode = 'ok';
+    await vm.runInContext('sendMessage()', context);
+    strict.equal(keys.length, 8);
+    strict.equal(keys[7].key, keys[4].key, 'successful session=77 retry reuses same key and clears 77 fence');
+    strict.equal(vm.runInContext('currentUnconfirmedFence(77)', context), null);
+  `);
+});

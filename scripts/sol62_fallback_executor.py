@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Callable
 
@@ -33,8 +34,12 @@ try:
     if str(REPO_ROOT) not in sys.path:
         sys.path.insert(0, str(REPO_ROOT))
     from scripts.orch.dyn import adaptive_allocator as _dyn_alloc  # noqa: E402
+    from scripts.orch.dyn import continuity_handoff as _cont_handoff  # noqa: E402
+    from scripts.orch.dyn import resilience_governor as _gov  # noqa: E402
 except ImportError:
     _dyn_alloc = None
+    _cont_handoff = None
+    _gov = None
 
 DEFAULT_STORE = REPO_ROOT / "var" / "central-coord"
 FALLBACK_ARTIFACTS_ROOT = REPO_ROOT / "data" / "agent-handoff" / "devin-fleet" / "sol62-fallback"
@@ -42,6 +47,7 @@ SOL62_MODEL = "gpt-6.2-sol"
 SOL62_EFFORT = "ultra"
 MAX_SOL62_TOTAL = 5
 MIN_FREE_RAM_GB = 4.0
+_LOCAL_VERIFIER_QUEUE = threading.Lock()
 
 _PROVIDER_LIMIT_RE = re.compile(
     r"(?:\b(?:401|403|429)\b|rate[_-]?limit(?:ed|_no_replay)?|usage[_-]?limit|"
@@ -55,18 +61,16 @@ _DISPATCH_FAIL_RE = re.compile(
     r"free_capacity_wait|cap_headroom|free_pacing_wait|dispatch_in_progress)",
     re.I,
 )
-_HARD_DISPATCH_FAIL_RE = re.compile(
-    r"(?:sub_registration_owner_exited|registration_id_unconfirmed|registration_lookup_unavailable|"
-    r"devin_sub_unavailable|work_scope_preimage_changed|campaign_registration_unavailable)",
-    re.I,
-)
 _ABNORMAL_TERMINAL_RE = re.compile(
     r"(?:exited_unverified|live_stall|hot_loop_detected|identical_error_loop|"
     r"max_worker_replacements_reached|context_overflow|context_pollution)",
     re.I,
 )
 _AMBIGUOUS_REASON_RE = re.compile(
-    r"(?:native_start_unobserved|native_dedupe_unconfirmed|awaiting_late_publication)",
+    r"(?:native_start_unobserved|native_dedupe_unconfirmed|awaiting_late_publication|"
+    r"registration_id_unconfirmed|registration_lookup_unavailable|unknown_run_id|"
+    r"continuity_handoff_unavailable|handoff_source_snapshot_changed|sol62_delivery_unreconciled|"
+    r"sol62_lease_not_released)",
     re.I,
 )
 _RESULT_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
@@ -176,13 +180,28 @@ def _downstream_counts(dependencies: dict[str, dict[str, str]] | None) -> dict[s
     return {k: len(reach(k, {k})) for k in deps}
 
 
+def _devin_handoff_blocker(job: dict[str, Any], status: dict[str, Any]) -> str | None:
+    if job.get("requireNativeDevin") is True:
+        return "native_devin_acceptance_required"
+    run_id = job.get("run_id") or status.get("run_id")
+    if run_id and (
+        status.get("run_id") != run_id
+        or status.get("terminal") is not True
+        or status.get("awaitingLatePublication") is True
+        or str(status.get("state") or "").upper() not in {
+            "DONE", "NEEDS_CONFIRM", "FAILED", "BLOCKED", "STOPPED", "EXITED_UNVERIFIED",
+        }
+    ):
+        return "reconcile_exact_devin_run_before_fallback"
+    return None
+
+
 def classify_fallback_eligibility(
     job: dict[str, Any],
     status_row: dict[str, Any] | None = None,
     health: dict[str, Any] | None = None,
     devin_capacity: dict[str, Any] | None = None,
     *,
-    sustain_sec: float = 120.0,
     prefer_devin_compaction: bool = False,
 ) -> dict[str, Any]:
     """Classify failure/hold state cleanly and decide whether SOL 6.2 fallback applies."""
@@ -212,48 +231,68 @@ def classify_fallback_eligibility(
     combined = " ".join(x for x in (s_reason, job_reason, h.get("reason"), verdict, action, *signals) if x)
     fb = s.get("fallback") if isinstance(s.get("fallback"), dict) else (job.get("fallback") if isinstance(job.get("fallback"), dict) else {})
     fb_prov = str(fb.get("provider") or s.get("fallbackProvider") or "").lower()
+    pid_alive = h.get("pidAlive")
+    if pid_alive is None and (s.get("pid") or job.get("pid")):
+        pid_alive = _safe_pid_alive(s.get("pid") or job.get("pid"))
+
+    def _with_diag(res: dict[str, Any]) -> dict[str, Any]:
+        if _gov is not None:
+            merged_row = {**job, **s}
+            if h.get("reason") and not merged_row.get("reason"):
+                merged_row["reason"] = h.get("reason")
+            diag = _gov.classify_failure(merged_row, pid_alive=pid_alive, devin_capacity=cap)
+            res["detailedFailureClass"] = diag["failureClass"]
+            if diag.get("retryAfterSec") is not None:
+                res["retryAfterSec"] = diag["retryAfterSec"]
+            if diag.get("resetAtUtc"):
+                res["resetAtUtc"] = diag["resetAtUtc"]
+        return res
 
     if stage in ("PASS", "SKIPPED") or (state == "DONE" and (s.get("accepted") is True or job.get("accepted") is True)):
-        return {"eligible": False, "decision": "ALREADY_DONE", "failureClass": "NONE", "retryDevin": False, "reason": "already_accepted"}
+        return _with_diag({"eligible": False, "decision": "ALREADY_DONE", "failureClass": "NONE", "retryDevin": False, "reason": "already_accepted"})
 
-    if job.get("executor") == "sol62_fallback" and stage in ("ACTIVE", "REVIEW"):
-        return {"eligible": False, "decision": "KEEP_SOL62_IN_FLIGHT", "failureClass": "NONE", "retryDevin": False, "reason": "sol62_in_flight"}
+    if job.get("executor") == "sol62_fallback" and stage in ("ACTIVE", "REVIEW", "SOL_DELIVERY_HOLD"):
+        return _with_diag({"eligible": False, "decision": "KEEP_SOL62_IN_FLIGHT", "failureClass": "NONE", "retryDevin": False, "reason": "sol62_in_flight"})
+
+    handoff_blocker = _devin_handoff_blocker(job, s)
+    if handoff_blocker:
+        return _with_diag({"eligible": False, "decision": "AMBIGUOUS_HOLD", "failureClass": "AMBIGUOUS_IN_FLIGHT", "retryDevin": False, "reason": handoff_blocker})
 
     if job.get("executor") == "sol62_fallback" and (
         _PROVIDER_LIMIT_RE.search(job_reason)
         or _PROVIDER_LIMIT_RE.search(str(sol_fb.get("reason") or ""))
         or (not s_reason and _PROVIDER_LIMIT_RE.search(combined))
     ):
-        return {
+        return _with_diag({
             "eligible": False,
             "decision": "STOP_NO_RETRY",
             "failureClass": "SOL_PROVIDER_LIMIT",
             "retryDevin": False,
             "reason": job_reason or reason or "sol_provider_limit_no_retry",
-        }
+        })
 
     if state == "NEEDS_CONFIRM" and reason == "fallback_exited" and fb_prov == "sol" and fb.get("exit") in (0, None):
-        return {
+        return _with_diag({
             "eligible": True,
             "decision": "VERIFY_ONLY_SOL2",
             "failureClass": "SOL_FALLBACK_UNVERIFIED",
             "retryDevin": False,
             "reason": "sol_fallback_exited_needs_independent_verify",
-        }
+        })
 
-    pid_alive = h.get("pidAlive")
-    if pid_alive is None and (s.get("pid") or job.get("pid")):
-        pid_alive = _safe_pid_alive(s.get("pid") or job.get("pid"))
+    if state in ("DONE", "NEEDS_CONFIRM") and s.get("returned") is True:
+        return _with_diag({"eligible": False, "decision": "AMBIGUOUS_HOLD", "failureClass": "AMBIGUOUS_IN_FLIGHT",
+                           "retryDevin": False, "reason": "review_returned_devin_result_first"})
+
+    if state == "NEEDS_CONFIRM" and reason == "fallback_exited" and fb_prov not in ("", "sol") and pid_alive is not True:
+        return _with_diag({
+            "eligible": True,
+            "decision": "EXECUTE_SOL62_FALLBACK",
+            "failureClass": "DISPATCH_OR_ASSIGNMENT_FAIL",
+            "retryDevin": False,
+            "reason": f"non_sol_fallback_exited:{fb_prov}",
+        })
     started = bool(s.get("started") if "started" in s else job.get("started"))
-    hold_sec = float(s.get("holdSeconds") or job.get("holdSeconds") or 0.0)
-    queued_in_flight = (
-        state in ("PENDING", "QUEUED")
-        and bool(s.get("run_id") or job.get("run_id"))
-        and int(cap.get("effectiveModelCap") or 0) > 0
-        and not _PROVIDER_LIMIT_RE.search(combined)
-        and not _HARD_DISPATCH_FAIL_RE.search(combined)
-        and hold_sec < max(float(sustain_sec), 180.0)
-    )
     healthy_running = (
         state == "RUNNING"
         and (pid_alive is True or (pid_alive is None and started))
@@ -262,20 +301,19 @@ def classify_fallback_eligibility(
     )
 
     if (
-        state in ("DELIVERY_UNKNOWN", "DISPATCHING")
+        state in ("DELIVERY_UNKNOWN", "DISPATCHING", "UNKNOWN", "PENDING", "QUEUED")
         or stage in ("SUBMITTING", "UNOBSERVED")
         or _AMBIGUOUS_REASON_RE.search(combined)
         or healthy_running
-        or queued_in_flight
         or (pid_alive is True and "live_stall" not in combined and "hot_loop" not in combined)
     ):
-        return {
+        return _with_diag({
             "eligible": False,
             "decision": "AMBIGUOUS_HOLD",
             "failureClass": "AMBIGUOUS_IN_FLIGHT",
             "retryDevin": False,
-            "reason": "queued_devin_wait_in_flight" if queued_in_flight else "reconcile_live_or_delivery_before_fallback",
-        }
+            "reason": "reconcile_live_or_delivery_before_fallback",
+        })
 
     if (
         prefer_devin_compaction
@@ -284,13 +322,13 @@ def classify_fallback_eligibility(
         and int(cap.get("effectiveModelCap") or 0) > 0
         and not _PROVIDER_LIMIT_RE.search(combined)
     ):
-        return {
+        return _with_diag({
             "eligible": False,
             "decision": "COMPACT_TO_FRESH_DEVIN",
             "failureClass": "CONTEXT_POLLUTION",
             "retryDevin": True,
             "reason": "compact_and_respawn_fresh_devin",
-        }
+        })
 
     if (
         stage == "ACCESS_HOLD"
@@ -299,26 +337,25 @@ def classify_fallback_eligibility(
         or str(cap.get("reason") or "") in ("account_cooldown_wait", "model_cooldown_wait", "free_recovery_wait", "auth_hold")
         or (cap and int(cap.get("effectiveModelCap") or 0) == 0 and stage in ("READY", "ACCESS_HOLD", "CLAIM_WAIT", "NO_RESULT"))
     ):
-        return {
+        return _with_diag({
             "eligible": True,
             "decision": "EXECUTE_SOL62_FALLBACK",
             "failureClass": "PROVIDER_LIMIT_OR_COOLDOWN",
             "retryDevin": False,
             "reason": reason or str(cap.get("reason") or "provider_limit"),
-        }
+        })
 
     if (
         stage == "REGISTRATION_HOLD"
         or _DISPATCH_FAIL_RE.search(combined)
-        or (state == "PENDING" and hold_sec >= sustain_sec)
     ):
-        return {
+        return _with_diag({
             "eligible": True,
             "decision": "EXECUTE_SOL62_FALLBACK",
             "failureClass": "DISPATCH_OR_ASSIGNMENT_FAIL",
             "retryDevin": False,
             "reason": reason or "dispatch_or_registration_failed",
-        }
+        })
 
     if (
         stage in ("NO_RESULT", "FAIL")
@@ -327,30 +364,30 @@ def classify_fallback_eligibility(
         or _ABNORMAL_TERMINAL_RE.search(combined)
         or (state == "NEEDS_CONFIRM" and reason not in ("", "fallback_exited"))
     ):
-        return {
+        return _with_diag({
             "eligible": True,
             "decision": "EXECUTE_SOL62_FALLBACK",
             "failureClass": "ABNORMAL_EXIT_OR_STALL",
             "retryDevin": False,
             "reason": reason or state or action or "abnormal_exit",
-        }
+        })
 
     if cap and int(cap.get("effectiveModelCap") or 0) > 0 and stage in ("READY", "CLAIM_WAIT"):
-        return {
+        return _with_diag({
             "eligible": False,
             "decision": "ROUTE_TO_DEVIN",
             "failureClass": "NONE",
             "retryDevin": True,
             "reason": "devin_capacity_healthy",
-        }
+        })
 
-    return {
+    return _with_diag({
         "eligible": False,
         "decision": "WAIT_IN_FLIGHT",
         "failureClass": "NONE",
         "retryDevin": False,
         "reason": reason or state or "in_flight",
-    }
+    })
 
 
 def _kept_sol_pool_slots(pool_path: Path, *, max_age_sec: float = 900.0, bucket: str = "active") -> dict[str, dict[str, Any]]:
@@ -468,8 +505,12 @@ def plan_sol62_fallback_schedule(
 
     pool_budget = None
     if (dynamic_pool or int(max_sol_fallback or 0) <= 0) and _dyn_alloc is not None:
+        pool_demand_rows = (
+            [*enriched, *([{"priority": 2, "downstreamUnblockCount": 0}] * in_flight_sol)]
+            if (enriched and in_flight_sol > 0) else enriched
+        )
         pool_budget = _dyn_alloc.compute_sol62_pool_budget(
-            enriched,
+            pool_demand_rows,
             in_flight_sol_workers=in_flight_sol,
             devin_capacity=devin_capacity,
             free_ram_gb=free_ram,
@@ -560,7 +601,22 @@ def build_sol62_handoff_packet(
         "accepted": bool(s.get("accepted") or worker_entry.get("accepted")),
         "acceptanceStatus": s.get("acceptanceStatus") or worker_entry.get("acceptanceStatus") or "NONE",
     }
-    remaining = list(s.get("remainingAcceptance") or pw.get("remaining") or acceptance[:6])
+    completed_checks = []
+    remaining = list(acceptance)
+    next_step = f"Execute remaining check: {remaining[0]}" if remaining else "Finalize verification"
+    retry_history = list(worker_entry.get("retryHistory") or [])
+    if failure_reason and not any(isinstance(r, dict) and r.get("reason") == failure_reason for r in retry_history):
+        retry_history.append({"class": str(h.get("failureClass") or "DEVIN_UNAVAILABLE"), "reason": failure_reason[:120], "atUtc": _utc_now()})
+    claim_obj = worker_entry.get("claim") if isinstance(worker_entry.get("claim"), dict) else {}
+    ownership = {
+        "currentOwner": "sol-6.2",
+        "priorOwner": str(worker_entry.get("executor") or "devin"),
+        "claimId": claim_obj.get("id") or "",
+        "claimGen": claim_obj.get("generation") if claim_obj.get("generation") is not None else worker_entry.get("claimGen"),
+        "leaseReleased": bool(worker_entry.get("released")),
+        "worktreePath": worker_entry.get("worktreePath") or "",
+        "conflictGuardPaths": list(allowed),
+    }
     evidence = [f"file: {p} (sha256:{d[:12]})" for p, d in list(preimages.items())[:4]]
     if diff_summary:
         evidence.append("diff: " + diff_summary[:180])
@@ -580,6 +636,7 @@ def build_sol62_handoff_packet(
             "verifiedArtifacts": changed_files,
             "failedApproaches": failed_approaches,
             "remaining": remaining,
+            "nextCheck": next_step,
             "acceptance": acceptance[:6],
         },
         limit=reset_plan.COMPRESSED_CONTEXT_LIMIT,
@@ -587,6 +644,7 @@ def build_sol62_handoff_packet(
 
     handoff = {
         "schema": "awx.sol62-fallback-handoff.v1",
+        "direction": "devin_to_sol62",
         "createdAtUtc": _utc_now(),
         "originalRunId": old_run_id,
         "worker": wid,
@@ -599,6 +657,10 @@ def build_sol62_handoff_packet(
         "failureClass": str(h.get("failureClass") or "DEVIN_UNAVAILABLE"),
         "failureReason": failure_reason,
         "failedApproaches": failed_approaches,
+        "retryHistory": retry_history[-10:],
+        "completedChecks": completed_checks,
+        "nextStep": next_step,
+        "ownership": ownership,
         "atifSignals": signals,
         "priorVerification": prior_verif,
         "remainingAcceptance": remaining,
@@ -748,6 +810,7 @@ def _record_trace(
     evidence_ref: str = "",
     claim_gen: int = 0,
     effort: str = SOL62_EFFORT,
+    observed_model: str = "",
     extra: dict[str, Any] | None = None,
 ) -> None:
     rec = {
@@ -755,7 +818,7 @@ def _record_trace(
         "attempt_id": 1,
         "role": role,
         "requested_model": SOL62_MODEL,
-        "actual_model": SOL62_MODEL if outcome == "ok" else "",
+        "actual_model": observed_model,
         "reasoning_effort": effort or SOL62_EFFORT,
         "selected_tools": ["codex.exec", "sol62_fallback"],
         "fallback_chain": ["devin", SOL62_MODEL],
@@ -805,22 +868,24 @@ def verify_sol62_fallback_independently(
     t0 = time.monotonic()
     pool_path = Path(sol_pool_path) if sol_pool_path is not None else (Path(repo_root) / "var" / "sol62-active-pool.json")
     ver_key = f"ver:{fleet_id}:{handoff.get('worker')}:{os.getpid()}:{time.monotonic_ns()}"
-    if not _acquire_verifier_slot_wait(pool_path, ver_key, wait_sec=max(5.0, float(timeout_sec or 30.0))):
-        v_out = {"ok": False, "reason": "sol_verifier_slot_busy", "model": SOL62_MODEL, "effort": resolved_effort}
-    else:
-        try:
-            v_out = vfn(
-                prompt,
-                action="verify-fallback",
-                model=SOL62_MODEL,
-                effort=resolved_effort,
-                timeout_sec=timeout_sec,
-                role="sol-verifier",
-                sandbox="read-only",
-                fleet_id=fleet_id,
-            )
-        finally:
-            _release_sol_pool_slot(pool_path, ver_key, bucket="verifiers")
+    # A sibling in this process should not consume the cross-process admission wait.
+    with _LOCAL_VERIFIER_QUEUE:
+        if not _acquire_verifier_slot_wait(pool_path, ver_key, wait_sec=max(5.0, float(timeout_sec or 30.0))):
+            v_out = {"ok": False, "reason": "sol_verifier_slot_busy", "model": SOL62_MODEL, "effort": resolved_effort}
+        else:
+            try:
+                v_out = vfn(
+                    prompt,
+                    action="verify-fallback",
+                    model=SOL62_MODEL,
+                    effort=resolved_effort,
+                    timeout_sec=timeout_sec,
+                    role="sol-verifier",
+                    sandbox="read-only",
+                    fleet_id=fleet_id,
+                )
+            finally:
+                _release_sol_pool_slot(pool_path, ver_key, bucket="verifiers")
     dur_ms = int((time.monotonic() - t0) * 1000)
     w_sdir = str(worker_out.get("sessionDir") or "")
     v_sdir = str(v_out.get("sessionDir") or "")
@@ -832,6 +897,13 @@ def verify_sol62_fallback_independently(
     verdict = str(parsed.get("verdict") or ("FAIL" if not v_out.get("ok") else "PARTIAL")).upper()
     if not independent:
         verdict = "FAIL"
+    hold_reason = None
+    if v_out.get("timedOut") is True:
+        hold_reason = "sol_verifier_delivery_unreconciled"
+    elif v_out.get("reason") == "sol_verifier_slot_busy":
+        hold_reason = "sol_verifier_slot_busy"
+    if hold_reason:
+        verdict = "UNCONFIRMED"
     checks = worker_result.get("acceptance") if isinstance(worker_result.get("acceptance"), list) else []
     worker_checks_ok = bool(checks) and all(
         isinstance(c, dict) and str(c.get("result") or "").upper() == "PASS" and str(c.get("evidence") or "").strip()
@@ -843,12 +915,14 @@ def verify_sol62_fallback_independently(
     record = {
         "schema": "awx.sol2-independent-verify.v1",
         "ok": ok,
-        "independentSession": independent,
+        "independentSession": independent and not hold_reason,
         "verdict": verdict,
+        **({"holdReason": hold_reason} if hold_reason else {}),
         "summary": trace_mod.redact_text(str(parsed.get("summary") or v_out.get("lastMessage") or ""))[:800],
         "evidence": trace_mod.redact_obj(parsed.get("evidence") or []),
         "defects": trace_mod.redact_obj(parsed.get("defects") or ([] if independent else ["verifier_reused_worker_session"])),
         "model": v_out.get("model") or SOL62_MODEL,
+        "observedModel": v_out.get("observedModel") or "",
         "effort": v_out.get("effort") or resolved_effort,
         "effortReason": effort_reason,
         "role": "sol-verifier",
@@ -863,13 +937,20 @@ def verify_sol62_fallback_independently(
         fleet_id,
         run_id=f"{handoff['worker']}-sol2-verify",
         role="sol-verifier",
-        outcome="ok" if ok else "fail",
+        outcome="hold" if hold_reason else ("ok" if ok else "fail"),
         duration_ms=dur_ms,
-        failure_reason="" if ok else verdict,
+        failure_reason="" if ok else (hold_reason or verdict),
         evidence_ref=v_sdir,
         effort=str(record["effort"]),
+        observed_model=record["observedModel"],
     )
     return record
+
+
+def _verified_stage(verification):
+    if verification.get("holdReason"):
+        return "SOL_DELIVERY_HOLD", "REVIEW_UNCONFIRMED"
+    return ("PASS", "DONE") if verification["ok"] else ("FAIL", "FAILED")
 
 
 def verify_existing_sol_fallback(
@@ -881,6 +962,7 @@ def verify_existing_sol_fallback(
     repo_root: Path = REPO_ROOT,
     verify_fn: Callable[..., dict[str, Any]] | None = None,
     timeout_sec: int = 420,
+    sol_pool_path: Path | None = None,
 ) -> dict[str, Any]:
     """Verify an already-exited SOL 6.2 fallback run (NEEDS_CONFIRM:fallback_exited) without re-executing."""
     handoff = build_sol62_handoff_packet(
@@ -903,14 +985,17 @@ def verify_existing_sol_fallback(
     ver = verify_sol62_fallback_independently(
         handoff, worker_out, worker_result,
         fleet_id=fleet_id, repo_root=repo_root, verify_fn=verify_fn, timeout_sec=timeout_sec,
+        sol_pool_path=sol_pool_path,
     )
     art_dir = _artifact_dir(fleet_id, handoff["worker"], repo_root)
     (art_dir / "verify-sol2.json").write_text(json.dumps(ver, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    stage, state = _verified_stage(ver)
     return {
         "ok": ver["ok"],
         "accepted": ver["ok"],
-        "stage": "PASS" if ver["ok"] else "FAIL",
-        "state": "DONE" if ver["ok"] else "FAILED",
+        "stage": stage,
+        "state": state,
+        **({"reason": ver["holdReason"]} if ver.get("holdReason") else {}),
         "executor": "sol62_fallback",
         "verifyOnly": True,
         "handoff": handoff,
@@ -955,6 +1040,10 @@ def run_sol62_fallback_job(
     overlap_hit = _check_active_overlap(wid, allowed, active_jobs) if access == "edit" else None
     if overlap_hit:
         return {"ok": False, "accepted": False, "stage": "CLAIM_WAIT", "reason": overlap_hit, "worker": wid}
+    blocker = _devin_handoff_blocker({**worker_entry, "requireNativeDevin": pw.get("requireNativeDevin")
+                                      or worker_entry.get("requireNativeDevin")}, status_row or {})
+    if blocker:
+        return {"ok": False, "accepted": False, "stage": "CLAIM_WAIT", "reason": blocker, "worker": wid}
 
     pool_path = Path(sol_pool_path) if sol_pool_path is not None else ((Path(store_dir) / "sol62-active-pool.json") if store_dir else (REPO_ROOT / "var" / "sol62-active-pool.json"))
     pool_cap = max(1, min(4, int(max_sol_workers or 4)))
@@ -967,6 +1056,7 @@ def run_sol62_fallback_job(
     claim_gen = 0
     claimed = False
     pool_released = False
+    delivery_unknown = False
     try:
         handoff = build_sol62_handoff_packet(
             worker_entry, status_row, health,
@@ -1022,6 +1112,7 @@ def run_sol62_fallback_job(
             sandbox=sandbox,
             fleet_id=fleet_id,
         )
+        delivery_unknown = w_out.get("timedOut") is True
         w_dur_ms = int((time.monotonic() - t0) * 1000)
         parsed = _extract_tagged_json(str(w_out.get("lastMessage") or ""), "SOL62_RESULT_JSON")
         live_post = _scoped_hashes(allowed, repo_root)
@@ -1038,12 +1129,13 @@ def run_sol62_fallback_job(
             "worker": wid,
             "originalRunId": handoff["originalRunId"],
             "ok": bool(w_out.get("ok")),
-            "status": str(parsed.get("status") or ("DONE" if w_out.get("ok") else "FAILED")).upper(),
+            "status": "UNCONFIRMED" if delivery_unknown else str(parsed.get("status") or ("DONE" if w_out.get("ok") else "FAILED")).upper(),
             "summary": str(parsed.get("summary") or "")[:1200],
             "changedFiles": parsed.get("changedFiles") or [{"path": p, "sha256": d} for p, d in live_post.items()],
             "livePostimages": live_post,
             "acceptance": parsed.get("acceptance") or [],
             "model": w_out.get("model") or SOL62_MODEL,
+            "observedModel": w_out.get("observedModel") or "",
             "effort": actual_effort,
             "effortReason": effort_reason,
             "role": role,
@@ -1068,6 +1160,7 @@ def run_sol62_fallback_job(
             evidence_ref=str(art_dir / "result.json"),
             claim_gen=claim_gen,
             effort=actual_effort,
+            observed_model=worker_result["observedModel"],
             extra={"failover_latency_ms": int(failover_latency_sec * 1000)},
         )
 
@@ -1075,8 +1168,8 @@ def run_sol62_fallback_job(
             return {
                 "ok": False,
                 "accepted": False,
-                "stage": "FAIL",
-                "state": "FAILED",
+                "stage": "SOL_DELIVERY_HOLD" if delivery_unknown else "FAIL",
+                "state": "DELIVERY_UNKNOWN" if delivery_unknown else "FAILED",
                 "executor": "sol62_fallback",
                 "reason": str(w_out.get("reason") or "sol62_exec_failed"),
                 "handoff": handoff,
@@ -1097,13 +1190,14 @@ def run_sol62_fallback_job(
         )
         (art_dir / "verify-sol2.json").write_text(json.dumps(ver, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         accepted = bool(ver.get("ok"))
+        stage, state = _verified_stage(ver)
         return {
             "ok": accepted,
             "accepted": accepted,
-            "stage": "PASS" if accepted else "FAIL",
-            "state": "DONE" if accepted else "FAILED",
+            "stage": stage,
+            "state": state,
             "executor": "sol62_fallback",
-            "reason": "sol2_verified_pass" if accepted else f"sol2_verify_{ver.get('verdict', 'FAIL')}",
+            "reason": ver.get("holdReason") or ("sol2_verified_pass" if accepted else f"sol2_verify_{ver.get('verdict', 'FAIL')}"),
             "handoff": handoff,
             "workerResult": worker_result,
             "verification": ver,
@@ -1114,11 +1208,156 @@ def run_sol62_fallback_job(
     finally:
         if not pool_released:
             _release_sol_pool_slot(pool_path, pool_slot_key)
-        if claimed:
+        if claimed and not delivery_unknown:
             coord.cmd_release_edit(
                 store,
                 argparse.Namespace(worker=fb_worker_id, path=None, pid=None, run_id=None, claim_gen=claim_gen),
             )
+
+
+def _build_bundle_prompt(bundle: dict[str, Any], handoffs: list[dict[str, Any]]) -> str:
+    sections = []
+    for ho in handoffs:
+        allowed = ", ".join(ho["allowedPaths"]) if ho["allowedPaths"] else "(read-only)"
+        checks = "; ".join(ho["remainingAcceptance"])
+        sections.append(f"- Job `{ho['worker']}` (origRun={ho['originalRunId'] or 'none'}, paths={allowed}): {ho['goal']}\n  Checks: {checks}")
+    return (
+        f"# SOL 6.2 Consolidated Fallback Bundle: {bundle['bundleId']}\n"
+        f"- Access: {bundle['access']} | Allowed Paths: {json.dumps(bundle.get('mergedAllowedPaths') or [])}\n\n"
+        "## Member Tasks\n" + "\n".join(sections) + "\n\n"
+        "Edit ONLY Allowed Paths. Complete all member tasks cleanly and verify each member's checks.\n"
+        "End with `SOL62_BUNDLE_RESULT_JSON`:\n```json\n"
+        '{"status":"DONE|FAILED","summary":"...","members":{"<worker>":{"status":"DONE|FAILED","summary":"...","changedFiles":[{"path":"...","sha256":"..."}],"acceptance":[{"check":"...","result":"PASS|FAIL","evidence":"..."}]}}}\n```\n'
+    )
+
+
+def _bundle_acceptance(members: dict[str, Any], handoffs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    acceptance = []
+    for handoff in handoffs:
+        row = members.get(handoff["worker"])
+        checks = row.get("acceptance") if isinstance(row, dict) and row.get("status") == "DONE" else None
+        if not isinstance(checks, list) or not all(
+            isinstance(c, dict) and c.get("result") == "PASS" and str(c.get("evidence") or "").strip()
+            for c in checks
+        ):
+            return []
+        if sorted(str(c.get("check") or "") for c in checks) != sorted(handoff["acceptance"]):
+            return []
+        acceptance.extend(checks)
+    return acceptance
+
+
+def run_sol62_bundled_fallback(
+    bundle: dict[str, Any], *, active_jobs: dict[str, Any] | None = None,
+    fleet_id: str = "default", store_dir: Path = DEFAULT_STORE, repo_root: Path = REPO_ROOT,
+    exec_fn: Callable[..., dict[str, Any]] | None = None, verify_fn: Callable[..., dict[str, Any]] | None = None,
+    pid_alive_fn: Callable[[Any], bool] = _safe_pid_alive, max_sol_workers: int = 4,
+    sol_pool_path: Path | None = None, timeout_sec: int = 600,
+) -> dict[str, Any]:
+    """Execute multiple compatible fallback tasks in one SOL 6.2 session + independent SOL #2 verify."""
+    bid = str(bundle.get("bundleId") or bundle.get("worker") or "bundle")
+    members = list(bundle.get("members") or [])
+    access = str(bundle.get("access") or "read-only")
+    merged_paths = list(bundle.get("mergedAllowedPaths") or [])
+    for m in members:
+        w, sr = m.get("job") or m.get("w") or {}, m.get("status_row") or m.get("s_row") or {}
+        if blocker := _devin_handoff_blocker(w, sr):
+            return {"ok": False, "accepted": False, "stage": "CLAIM_WAIT", "reason": blocker, "bundleId": bid, "memberResults": {}}
+        if pid_alive_fn(sr.get("pid", w.get("pid"))):
+            return {"ok": False, "accepted": False, "stage": "ACTIVE", "reason": "old_pid_still_alive", "bundleId": bid, "memberResults": {}}
+        if access == "edit":
+            hit = _check_active_overlap(str(w.get("worker") or ""), (m.get("spec") or m.get("pw") or {}).get("allowed_paths") or [], active_jobs)
+            if hit:
+                return {"ok": False, "accepted": False, "stage": "CLAIM_WAIT", "reason": hit, "bundleId": bid, "memberResults": {}}
+
+    pool_path = Path(sol_pool_path) if sol_pool_path is not None else (Path(store_dir) / "sol62-active-pool.json")
+    pool_key = f"{fleet_id}:{bid}:{os.getpid()}:{time.monotonic_ns()}"
+    if not _try_acquire_sol_pool_slot(pool_path, pool_key, max_workers=max(1, min(4, int(max_sol_workers or 4)))):
+        return {"ok": False, "accepted": False, "stage": "CLAIM_WAIT", "state": "DEFERRED", "reason": "sol62_pool_cap_reached", "bundleId": bid, "memberResults": {}}
+
+    store, claimed, claim_gen, pool_released = coord.Store(store_dir), False, 0, False
+    delivery_unknown = False
+    fb_wid = coord.require_id(f"sol62-fb-{bid}"[:80], "worker")
+    try:
+        handoffs = [
+            build_sol62_handoff_packet(m.get("job") or m.get("w") or {}, m.get("status_row") or m.get("s_row"), m.get("eligibility") or {}, plan_worker=m.get("spec") or m.get("pw"), repo_root=repo_root)
+            for m in members
+        ]
+        if access == "edit" and merged_paths:
+            for m in members:
+                if not _release_prior_claim(m.get("job") or m.get("w") or {}, store):
+                    return {"ok": False, "accepted": False, "stage": "CLAIM_WAIT", "reason": "prior_lease_release_failed", "bundleId": bid, "memberResults": {}}
+            c_res, c_rc = coord.cmd_claim_edit(store, argparse.Namespace(worker=fb_wid, path=merged_paths, pid=os.getpid(), ttl_sec=1800, run_id=f"sol62-{bid[:40]}"))
+            if c_rc != 0 or c_res.get("status") != "claimed":
+                return {"ok": False, "accepted": False, "stage": "CLAIM_WAIT", "reason": f"claim_conflict:{c_res.get('reason')}", "bundleId": bid, "memberResults": {}}
+            claimed, claim_gen = True, int((c_res.get("claim") or {}).get("generation") or 0)
+
+        t0 = time.monotonic()
+        role = "sol-architect" if access == "edit" else "general"
+        sandbox = "workspace-write" if access == "edit" else "read-only"
+        eff, _ = _resolve_fallback_effort({"worker": bid, "access": access, "allowed_paths": merged_paths}, role=role)
+        w_out = (exec_fn or codex_sol.execute_codex_sol)(_build_bundle_prompt(bundle, handoffs), action="sol62-bundle-fallback", model=SOL62_MODEL, effort=eff, timeout_sec=timeout_sec, role=role, sandbox=sandbox, fleet_id=fleet_id)
+        delivery_unknown = w_out.get("timedOut") is True
+        if delivery_unknown:
+            return {"ok": False, "accepted": False, "stage": "SOL_DELIVERY_HOLD", "state": "DELIVERY_UNKNOWN",
+                    "reason": w_out.get("reason") or "sol_delivery_unreconciled", "bundleId": bid,
+                    "artifactDir": w_out.get("sessionDir"), "memberResults": {}}
+        parsed = _extract_tagged_json(str(w_out.get("lastMessage") or ""), "SOL62_BUNDLE_RESULT_JSON") or {}
+        _release_sol_pool_slot(pool_path, pool_key)
+        pool_released = True
+
+        bundle_ho = {"worker": bid, "access": access, "allowedPaths": merged_paths, "baseCommit": _current_head(repo_root), "acceptance": bundle.get("mergedAcceptance") or ["Verify bundle -> exit 0"], "priority": bundle.get("priority", 2)}
+        m_map = parsed.get("members") if isinstance(parsed.get("members"), dict) else {}
+        checks = _bundle_acceptance(m_map, handoffs)
+        if w_out.get("ok") and parsed.get("status") == "DONE" and checks:
+            ver = verify_sol62_fallback_independently(
+                bundle_ho, w_out, {"status": "DONE", "acceptance": checks}, fleet_id=fleet_id,
+                repo_root=repo_root, verify_fn=verify_fn, timeout_sec=timeout_sec, sol_pool_path=pool_path,
+            )
+        else:
+            ver = {"ok": False, "verdict": "FAIL", "reason": "bundle_member_acceptance_missing"}
+        ok = bool(ver.get("ok"))
+        stage, state = _verified_stage(ver)
+        member_results = {}
+        for m, ho in zip(members, handoffs):
+            jid = str(m.get("jobId") or ho["worker"])
+            mrow = m_map.get(ho["worker"]) or m_map.get(jid) or {}
+            if not isinstance(mrow, dict):
+                mrow = {}
+            m_ok = ok and mrow.get("status") == "DONE"
+            member_results[jid] = {
+                "ok": m_ok, "accepted": m_ok, "stage": stage, "state": state,
+                "executor": "sol62_fallback", "bundleId": bid, "reason": ver.get("holdReason") or ("sol2_bundle_verified_pass" if m_ok else "sol2_bundle_failed"),
+                "workerResult": {"model": w_out.get("model") or SOL62_MODEL, "observedModel": w_out.get("observedModel") or "", "effort": w_out.get("effort") or eff, "sessionDir": w_out.get("sessionDir") or "", "threadId": w_out.get("threadId") or "", "summary": mrow.get("summary") or parsed.get("summary") or ""},
+                "verification": ver, "totalDurationSec": round(time.monotonic() - t0, 2),
+            }
+        return {"ok": ok, "accepted": ok, "stage": stage, "bundleId": bid, "memberResults": member_results, "verification": ver}
+    finally:
+        if not pool_released:
+            _release_sol_pool_slot(pool_path, pool_key)
+        if claimed and not delivery_unknown:
+            coord.cmd_release_edit(store, argparse.Namespace(worker=fb_wid, path=None, pid=None, run_id=None, claim_gen=claim_gen))
+
+
+def handoff_sol62_to_devin(
+    worker_entry: dict[str, Any], *, fleet_id: str = "default", job_id: str = "",
+    status_row: dict[str, Any] | None = None,
+    plan_worker: dict[str, Any] | None = None, packet: dict[str, Any] | None = None,
+    completed_checks: list[Any] | None = None, next_step: str = "",
+    store_dir: Path = DEFAULT_STORE, repo_root: Path = REPO_ROOT, lease_released: bool = False,
+) -> dict[str, Any]:
+    """Build and persist a SOL 6.2 -> Devin continuation handoff + Devin spec."""
+    if _cont_handoff is None:
+        raise RuntimeError("continuity_handoff_unavailable")
+    jid = job_id or str(worker_entry.get("worker") or "job")
+    handoff = _cont_handoff.build_handoff_packet(
+        direction="sol62_to_devin", fleet_id=fleet_id, job_id=jid, worker_entry=worker_entry,
+        status_row=status_row, plan_worker=plan_worker, packet=packet, repo_root=repo_root,
+        completed_checks=completed_checks, next_step=next_step, lease_released=lease_released,
+    )
+    spec = _cont_handoff.build_sol62_to_devin_spec(handoff)
+    _cont_handoff.ContinuityLedger(store_dir).record_handoff(handoff)
+    return {"handoff": handoff, "devinSpec": spec}
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -489,6 +489,15 @@ gemini:
         enabled: ${GEMINI_GATEWAY_ROUTER_ENABLED:false}
       transcript-correction:
         enabled: ${GEMINI_GATEWAY_TRANSCRIPT_CORRECTION_ENABLED:true}
+    search-rescue:
+      allowed-models: ${GEMINI_GATEWAY_SEARCH_RESCUE_ALLOWED_MODELS:gemini-3.8-flash,gemini-2.5-flash,gemini-2.5-flash-lite}
+  search:
+    augmentation:
+      expansion-enabled: ${GEMINI_SEARCH_AUGMENTATION_EXPANSION_ENABLED:false}
+grok:
+  cli:
+    auto-disable-after-kst: ${GROK_CLI_AUTO_DISABLE_AFTER_KST:2026-12-13T00:00:00+09:00}
+    sunset-override-enabled: ${GROK_CLI_SUNSET_OVERRIDE_ENABLED:false}
 web:
   trace:
     expose: ${WEB_TRACE_EXPOSE:false}

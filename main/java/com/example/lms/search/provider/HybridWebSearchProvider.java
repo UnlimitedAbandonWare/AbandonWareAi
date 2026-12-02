@@ -1398,6 +1398,9 @@ public class HybridWebSearchProvider implements WebSearchProvider {
                 ? searchNaverFirst(originalQuery, topK, initialCycle, adaptivePublic)
                 : searchBraveFirst(originalQuery, topK, initialCycle, searchFallbackChain != null);
         if (initial != null && !initial.isEmpty()) {
+            TraceStore.put("search.augment.freshnessChecked", true);
+            TraceStore.put("search.augment.queryExpanded", false);
+            TraceStore.put("search.augment.reexplored", false);
             return finishBounded(initial, 1, 0, "initial-hit");
         }
         String initialReason = initialCycle.reason();
@@ -1465,6 +1468,9 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         com.example.lms.service.rag.SelfAskSearchBudget.tryQueryAlias(originalQuery, expansion.query());
         SearchCycle researchCycle = new SearchCycle();
         List<String> researched = searchBraveFirst(expansion.query(), topK, researchCycle, false);
+        TraceStore.put("search.augment.queryExpanded", true);
+        TraceStore.put("search.augment.reexplored", true);
+        TraceStore.put("search.augment.freshnessChecked", true);
         return finishBounded(
                 researched == null ? Collections.emptyList() : researched,
                 2,
@@ -1499,6 +1505,9 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         var cycle = new SearchCycle();
         cycle.variant = true;
         var snippets = searchBraveFirst(variant, topK, cycle, searchFallbackChain != null);
+        TraceStore.put("search.augment.queryExpanded", true);
+        TraceStore.put("search.augment.reexplored", true);
+        TraceStore.put("search.augment.freshnessChecked", true);
         return finishBounded(snippets, 2, 0, snippets.isEmpty() ? cycle.reason() : "research-hit");
     }
 

@@ -7,12 +7,18 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { selectTraceModel } from './chat_public_browser_verify.mjs';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
 const STATIC = path.join(ROOT, 'main', 'resources', 'static');
 const MODEL = 'chatgpt-oauth:gpt-6.2-sol';
 const MODEL_ID = 'gpt-6.2-sol';
+const LIVE_MODEL_PRIORITY = [
+  MODEL,
+  'chatgpt-oauth:gpt-5.6-terra',
+  'llmrouter.gemini-pro',
+  'llmrouter.openai-economy',
+  'llmrouter.gemini-cue'
+];
 const QUESTION = '안녕하세요. 테스트 확인용으로 짧게 한 문장으로만 답해 주세요.';
 const ANSWER = '전송 검증용 응답입니다.';
 const SESSION = 1717;
@@ -28,7 +34,7 @@ const TRACE = '#chatWindow details[data-chat-mechanism]:has([data-chat-execution
 const WAIT = 10_000;
 const STOP_HTTP = new Set([401, 403, 429]);
 const ASSETS = ['chat.js', 'chat-mechanism-map.js', 'chat-progress-view.js',
-  'chat-settings-bridge.js', 'chat-mobile-continuity.js'];
+  'chat-settings-bridge.js', 'chat-model-picker.js', 'chat-mobile-continuity.js'];
 const VIEWPORTS = {
   pc: { viewport: { width: 1280, height: 800 } },
   mobile: { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true }
@@ -98,6 +104,7 @@ async function assetParity(origin) {
 
 const modelSetting = { model: MODEL, modelSelectionMode: 'strict' };
 const preferences = {
+  ownerScopeId: 'a'.repeat(64),
   overrides: modelSetting, effective: modelSetting, factoryDefaults: modelSetting,
   sources: { model: 'USER', modelSelectionMode: 'USER' }, revision: 1, hash: null, defaultsVersion: 'fixture'
 };
@@ -262,8 +269,9 @@ async function startFrames(page) {
 async function immediateSendUi(page, question) {
   await page.waitForFunction(text => {
     const bubble = Array.from(document.querySelectorAll('#chatWindow .message.user')).at(-1);
-    return bubble?.dataset.ariaText === text && bubble.getClientRects().length > 0
-      && document.querySelector('#chatEmptyState').hidden;
+    const empty = document.querySelector('#chatEmptyState');
+    const emptyHidden = !empty || empty.hidden || empty.getClientRects().length === 0;
+    return bubble?.dataset.ariaText === text && bubble.getClientRects().length > 0 && emptyHidden;
   }, question, { timeout: 1500 });
 }
 
@@ -365,6 +373,11 @@ const cases = {
     const failure = page.locator(FAILURE);
     await failure.waitFor({ state: 'visible' });
     assert.match(await failure.innerText(), /실행 확인|새로고침|응답|연결/);
+    assert(await page.locator(SEND).isDisabled(), 'Unconfirmed interrupted send left composer resend enabled');
+    const checkBtn = page.locator(`${NOTICE} [data-action="check-unconfirmed-run"]`);
+    await checkBtn.waitFor({ state: 'visible' });
+    await press(page, viewport, `${NOTICE} [data-action="check-unconfirmed-run"]`);
+    await page.locator('#historyPanel[open]').waitFor({ state: 'visible' });
     assert.equal(wire.stream.length, 1, 'Interrupted stream triggered another POST');
   },
   async A6({ page, viewport, fixture, wire }) {
@@ -379,6 +392,9 @@ const cases = {
     await press(page, viewport, SEND);
     await assistantReady(page, ANSWER);
     assert.equal(wire.stream.length, 2, 'Expected one manual retry');
+    const firstKey = wire.stream[0]?.headers()?.['idempotency-key'];
+    const secondKey = wire.stream[1]?.headers()?.['idempotency-key'];
+    assert(firstKey && firstKey === secondKey, 'Manual retry did not reuse the original Idempotency-Key');
   },
   async A7({ page, wire }) {
     const cancelled = page.locator('[data-restored-run-status="cancelled"]');
@@ -422,7 +438,10 @@ const cases = {
     await assistantReady(page, ANSWER);
     result.traceToggled = await toggleTrace(page, true);
     await press(page, viewport, '#chatWindow [data-answer-copy]');
-    await page.waitForFunction(() => document.querySelector('[data-answer-copy]')?.textContent.includes('복사됨'));
+    await page.waitForFunction(() => {
+      const btn = document.querySelector('#chatWindow [data-answer-copy]');
+      return Boolean(btn && (btn.value || btn.textContent || '').includes('복사됨'));
+    });
     assert.equal(await page.evaluate(() => window.__copiedAnswer), ANSWER);
     assert(await page.locator(INPUT).isEnabled(), 'Composer remains locked after final');
     assert.equal(wire.stream.length, 1);
@@ -466,20 +485,47 @@ async function bounded(task, timeout, reason) {
   } finally { abort.abort(); }
 }
 
+async function resolveLiveModel(origin) {
+  const res = await fetch(new URL('/api/chat/models', origin), { cache: 'no-store', signal: AbortSignal.timeout(WAIT) });
+  assert.equal(res.status, 200, 'Live model catalog unavailable');
+  const rows = await res.json();
+  const findSelectable = id => Array.isArray(rows) ? rows.find(row => row?.id === id && row.selectable) : null;
+  for (const id of LIVE_MODEL_PRIORITY) {
+    const candidate = findSelectable(id);
+    if (candidate) return candidate;
+  }
+  throw new Error(`No policy regression model selectable on ${origin}`);
+}
+
 async function liveA1({ page, viewport, wire, result, screenshot, target }) {
+  const chosen = await resolveLiveModel(target.origin);
+  const chosenId = chosen.id;
+  const chosenModelId = chosen.modelId || chosenId;
   let forwarded = false;
   await page.route(url => url.origin === target.origin && url.pathname === STREAM, route => {
     const request = route.request();
     if (request.method() !== 'POST') return route.continue();
     const payload = request.postDataJSON();
-    if (forwarded || payload?.message !== QUESTION || payload?.model !== MODEL || payload?.attach === true) return route.abort();
+    if (forwarded || payload?.message !== QUESTION || payload?.model !== chosenId || payload?.attach === true) return route.abort();
     forwarded = true;
     return route.continue();
   });
   await ready(page);
-  await selectTraceModel(page, MODEL);
-  assert.equal(await page.locator('#modelSelect').inputValue(), MODEL);
-  result.requestedModel = MODEL;
+  await press(page, viewport, '#modelBrowserTrigger');
+  const searchBox = page.locator('#modelBrowser [data-model-search]');
+  await searchBox.waitFor({ state: 'visible' });
+  await searchBox.fill(chosenModelId);
+  const choiceSelector = `#modelBrowser .model-choice-select[data-model-id="${chosenId}"]`;
+  await page.locator(choiceSelector).waitFor({ state: 'visible' });
+  await press(page, viewport, choiceSelector);
+  if (await page.locator('#modelSelectionMode').inputValue() !== 'strict') {
+    await page.locator('#modelSelectionMode').selectOption('strict');
+  }
+  if (await page.locator('#modelBrowser[open]').count()) {
+    await press(page, viewport, '#modelBrowser [data-model-close]');
+  }
+  assert.equal(await page.locator('#modelSelect').inputValue(), chosenId);
+  result.requestedModel = chosenId;
   await page.locator(INPUT).fill(QUESTION);
   await startFrames(page);
   const responseReady = page.waitForResponse(response => new URL(response.url()).pathname === STREAM
@@ -494,11 +540,53 @@ async function liveA1({ page, viewport, wire, result, screenshot, target }) {
     result.streamHttpStatus = response.status();
     assert.equal(response.status(), 200, 'Stream request failed');
     assert.match(response.headers()['content-type'] ?? '', /^text\/event-stream\b/i);
-    const frames = finalFrames(await response.text());
-    assert.equal(frames.length, 1, 'Expected one complete final SSE frame');
-    const [frame] = frames;
-    assert(typeof frame.data === 'string' && frame.data.trim() && !frame.generationTermination, 'Assistant generation did not finish cleanly');
-    return frame;
+    await page.waitForFunction(() => {
+      const assistant = Array.from(document.querySelectorAll('#chatWindow .message.assistant')).at(-1);
+      if (!assistant) return false;
+      return assistant.dataset.state === 'ready' || assistant.dataset.state === 'error'
+        || Boolean(document.querySelector('#chatWindow .message.assistant .chat-failure-notice'));
+    }, { timeout: 90_000 });
+    try {
+      const frames = finalFrames(await response.text());
+      assert.equal(frames.length, 1, 'Expected one complete final SSE frame');
+      const [frame] = frames;
+      assert(typeof frame.data === 'string' && frame.data.trim() && !frame.generationTermination, 'Assistant generation did not finish cleanly');
+      return frame;
+    } catch (error) {
+      if (!/Network\.getResponseBody|Protocol error/i.test(String(error?.message || ''))) throw error;
+      const failureCount = await page.locator(FAILURE).count();
+      const domState = await page.evaluate(() => {
+        const assistant = Array.from(document.querySelectorAll('#chatWindow .message.assistant')).at(-1);
+        const traceText = document.querySelector('#chatWindow [data-chat-execution-trace]')?.textContent || '';
+        return {
+          state: assistant?.dataset?.state || null,
+          ariaText: assistant?.dataset?.ariaText || '',
+          sessionId: Number(assistant?.dataset?.sessionId || sessionStorage.getItem('chat.currentSessionId') || 0),
+          traceText
+        };
+      });
+      if (failureCount > 0 || domState.state === 'error') {
+        throw new Error(`Assistant ended in failure state (${domState.state})`);
+      }
+      assert.equal(domState.state, 'ready', 'Assistant did not reach ready state');
+      assert(typeof domState.ariaText === 'string' && domState.ariaText.trim(), 'Assistant text is empty after stream cancel');
+      assert(Number.isSafeInteger(domState.sessionId) && domState.sessionId > 0, 'Session ID missing after stream cancel');
+      const detail = await page.evaluate(async id => {
+        const r = await fetch(`/api/chat/sessions/${id}`, { credentials: 'same-origin', cache: 'no-store' });
+        return r.ok ? r.json() : null;
+      }, domState.sessionId);
+      assert(detail && Array.isArray(detail.messages)
+        && detail.messages.some(m => m?.role === 'user')
+        && detail.messages.some(m => m?.role === 'assistant' && String(m?.content || '').trim()),
+        'Saved session detail missing user/assistant messages');
+      const traceObserved = detail.turnTraces?.at(-1)?.facts?.observedModel || detail.modelUsed || null;
+      return {
+        sessionId: domState.sessionId,
+        data: domState.ariaText,
+        observedModel: traceObserved,
+        executionTrace: { facts: { observedModel: traceObserved } }
+      };
+    }
   })(), 90_000, 'Assistant stream exceeded 90 seconds');
   const observed = final.executionTrace?.facts?.observedModel ?? final.observedModel;
   result.observedModel = typeof observed === 'string' && /^[\w.:/@+-]{1,100}$/.test(observed) ? observed : null;
@@ -509,9 +597,10 @@ async function liveA1({ page, viewport, wire, result, screenshot, target }) {
   assert.equal(await page.locator(FAILURE).count(), 0, 'Final answer displays a failure notice');
   await Promise.all(wire.ackReads);
   assert(wire.acks.every(ack => ack.status === 200 && ack.acknowledged), 'An observed ACK failed');
+  result.ackObserved = wire.acks.some(ack => ack.status === 200 && ack.acknowledged);
   result.frames = await page.evaluate(() => window.__sendFrameSample);
   assert(result.frames.maxGapMs <= 1500, 'Main thread stalled during send');
-  result.traceToggled = await toggleTrace(page, false);
+  result.traceToggled = await toggleTrace(page, true);
   await screenshot('answered');
   assert.equal(wire.navigations, 1, 'Unexpected reload before explicit reload');
   await page.reload({ waitUntil: 'domcontentloaded' });
@@ -530,7 +619,7 @@ async function liveA1({ page, viewport, wire, result, screenshot, target }) {
   await screenshot('history-reopen');
   assert.equal(wire.stream.length, 1, 'Expected exactly one stream POST across send and restore');
   assert.equal(wire.navigations, 2, 'Expected only the initial load and explicit reload');
-  assert([MODEL, MODEL_ID].includes(result.observedModel), 'Requested model was unobserved or did not match');
+  assert([chosenId, chosenModelId].includes(result.observedModel), `Requested model ${chosenId} was unobserved or mismatched: ${result.observedModel}`);
 }
 
 async function runCase(browser, options, viewport, name, stopLive) {

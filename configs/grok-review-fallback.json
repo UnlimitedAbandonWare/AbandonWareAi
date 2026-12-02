@@ -8,7 +8,9 @@
     "auth-required",
     "extra-usage-unverified",
     "account-mismatch",
-    "isolation-unproven"
+    "isolation-unproven",
+    "grok_cli_auto_disabled_20261213",
+    "grok-cli-auto-disabled-20261213"
   ],
   "note": "grokfallback-20261112 activation (worker2_mcp_review_fallback_ctl 2026-11-17). Grok blocked with an eligible reason -> devin_sub.delegate_to_devin (swe-2-1-max Free promo default, read-only; legacy swe-2-max preserved) -> codex_review_change. Kill switch: enabled=false or env AWX_GROK_REVIEW_FALLBACK=off. Env var also overrides order, e.g. AWX_GROK_REVIEW_FALLBACK=codex."
 }

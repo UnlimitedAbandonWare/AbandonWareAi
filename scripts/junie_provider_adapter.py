@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+from ctypes import wintypes
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from decimal import Decimal
 import hashlib
 import json
 import os
@@ -43,6 +45,36 @@ MAX_CPU_PCT = 87.0
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _INPROC_LOCK = threading.Lock()
 _INPROC_ACTIVE: dict[str, int] = {}
+_INPROC_GATE_LOCKS: dict[str, threading.Lock] = {}
+_KERNEL32_MUTEX_API = None
+
+
+def _win_kernel32():
+    global _KERNEL32_MUTEX_API
+    if _KERNEL32_MUTEX_API is None:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.WaitForSingleObject.restype = wintypes.DWORD
+        k32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+        k32.ReleaseMutex.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        _KERNEL32_MUTEX_API = k32
+    return _KERNEL32_MUTEX_API
+
+
+def _unlink_with_retry(path: Path, attempts: int = 25, delay_sec: float = 0.005) -> bool:
+    for _ in range(max(1, attempts)):
+        try:
+            path.unlink(missing_ok=True)
+            return True
+        except PermissionError:
+            time.sleep(delay_sec)
+        except OSError:
+            return not path.exists()
+    return not path.exists()
 
 
 def _pid_is_alive(pid: int) -> bool:
@@ -67,20 +99,131 @@ def _pid_is_alive(pid: int) -> bool:
         return False
 
 
-def _resolve_slots_dir(store: Path, inproc_key: str) -> Path:
-    cand = store / "junie-slots"
+def _resolve_slots_dir(roles_root: Path, inproc_key: str) -> Path:
+    """Bind all direct-run processes for one repo root to a single deterministic slot directory."""
+    del roles_root
+    key_hash = hashlib.sha256(inproc_key.encode("utf-8")).hexdigest()[:16]
+    slots_dir = Path(tempfile.gettempdir()) / "awx-junie-slots" / key_hash
+    slots_dir.mkdir(parents=True, exist_ok=True)
+    return slots_dir
+
+
+def _probe_stale_meta(target_path: Path, now_epoch: float) -> tuple[str, bool]:
     try:
-        cand.mkdir(parents=True, exist_ok=True)
-        probe = cand / f".probe-{os.getpid()}-{threading.get_ident()}"
-        with probe.open("x", encoding="ascii") as fh:
-            fh.write("ok")
-        probe.unlink(missing_ok=True)
-        return cand
-    except OSError:
-        key_hash = hashlib.sha256(inproc_key.encode("utf-8")).hexdigest()[:12]
-        fb = Path(tempfile.gettempdir()) / "awx-junie-slots" / key_hash
-        fb.mkdir(parents=True, exist_ok=True)
-        return fb
+        meta = json.loads(target_path.read_text(encoding="utf-8", errors="replace"))
+        tok = str(meta.get("token") or "")
+        owner_pid = int(meta.get("pid") or 0)
+        exp_ep = float(meta.get("expiresEpoch") or 0.0)
+        stale = (exp_ep > 0 and now_epoch >= exp_ep) or (
+            owner_pid > 0 and owner_pid != os.getpid() and not _pid_is_alive(owner_pid)
+        )
+        return tok, stale
+    except (OSError, ValueError, TypeError):
+        try:
+            st = target_path.stat()
+            if st.st_size == 0 and (now_epoch - st.st_mtime) > 1.0:
+                return f"empty-{st.st_mtime}", True
+        except OSError:
+            pass
+        return "", False
+
+
+class _SlotGate:
+    """Exclusive OS-kernel mutex + per-directory thread lock (no stale-gate file deletion)."""
+
+    def __init__(self, slots_dir: Path, timeout_sec: float = 5.0) -> None:
+        self.slots_dir = slots_dir
+        self.timeout_sec = timeout_sec
+        self.dir_hash = hashlib.sha256(str(slots_dir.resolve()).lower().encode("utf-8")).hexdigest()[:24]
+        self.mutex_name = f"Local\\AWXJunieSlotGate_{self.dir_hash}"
+        self._inproc_lock: threading.Lock | None = None
+        self._handle: int | None = None
+        self._posix_fh = None
+        self.acquired = False
+
+    def __enter__(self) -> bool:
+        deadline = time.monotonic() + max(0.05, float(self.timeout_sec))
+        with _INPROC_LOCK:
+            gate_lock = _INPROC_GATE_LOCKS.setdefault(self.dir_hash, threading.Lock())
+        if not gate_lock.acquire(timeout=max(0.05, deadline - time.monotonic())):
+            return False
+        self._inproc_lock = gate_lock
+        try:
+            if os.name == "nt":
+                k32 = _win_kernel32()
+                handle = k32.CreateMutexW(None, False, self.mutex_name)
+                if not handle:
+                    gate_lock.release()
+                    self._inproc_lock = None
+                    return False
+                wait_ms = max(0, int((deadline - time.monotonic()) * 1000))
+                rc = k32.WaitForSingleObject(handle, wait_ms)
+                if rc in (0x00000000, 0x00000080):  # WAIT_OBJECT_0 / WAIT_ABANDONED
+                    self._handle = int(handle)
+                    self.acquired = True
+                    return True
+                k32.CloseHandle(handle)
+                gate_lock.release()
+                self._inproc_lock = None
+                return False
+
+            import fcntl
+
+            mutex_path = self.slots_dir / ".gate.mutex"
+            fh = mutex_path.open("a+", encoding="utf-8")
+            while time.monotonic() < deadline:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self._posix_fh = fh
+                    self.acquired = True
+                    return True
+                except BlockingIOError:
+                    time.sleep(0.01)
+            fh.close()
+            gate_lock.release()
+            self._inproc_lock = None
+            return False
+        except OSError:
+            if self._posix_fh is not None:
+                try:
+                    self._posix_fh.close()
+                except OSError:
+                    pass
+                self._posix_fh = None
+            if self._inproc_lock is not None:
+                self._inproc_lock.release()
+                self._inproc_lock = None
+            return False
+
+    def __exit__(self, *args: object) -> None:
+        if not self.acquired:
+            return
+        try:
+            if os.name == "nt" and self._handle is not None:
+                k32 = _win_kernel32()
+                try:
+                    k32.ReleaseMutex(self._handle)
+                finally:
+                    k32.CloseHandle(self._handle)
+                self._handle = None
+            elif self._posix_fh is not None:
+                import fcntl
+
+                try:
+                    fcntl.flock(self._posix_fh.fileno(), fcntl.LOCK_UN)
+                finally:
+                    self._posix_fh.close()
+                self._posix_fh = None
+        finally:
+            self.acquired = False
+            if self._inproc_lock is not None:
+                self._inproc_lock.release()
+                self._inproc_lock = None
+
+
+def _slot_is_stale(slot_path: Path, now_epoch: float) -> bool:
+    _, stale = _probe_stale_meta(slot_path, now_epoch)
+    return stale
 
 
 def _acquire_concurrency_slot(
@@ -92,6 +235,7 @@ def _acquire_concurrency_slot(
     run_id: str,
     ttl_sec: int,
 ) -> dict[str, object] | None:
+    del store  # Enforce a single canonical slot ceiling per roles_root across callers.
     inproc_key = str(roles_root.resolve()).lower()
     with _INPROC_LOCK:
         cur = _INPROC_ACTIVE.get(inproc_key, 0)
@@ -111,33 +255,23 @@ def _acquire_concurrency_slot(
         "expiresEpoch": expires_epoch,
     })
     try:
-        slots_dir = _resolve_slots_dir(store, inproc_key)
-        for idx in range(cap):
-            slot_path = slots_dir / f"slot-{idx}.lock"
-            for attempt in range(2):
-                try:
-                    with slot_path.open("x", encoding="utf-8") as fh:
-                        fh.write(payload)
-                        fh.flush()
-                    return {"inprocKey": inproc_key, "slotPath": slot_path, "token": token}
-                except FileExistsError:
-                    if attempt > 0:
-                        break
+        slots_dir = _resolve_slots_dir(roles_root, inproc_key)
+        with _SlotGate(slots_dir) as entered:
+            if entered:
+                for idx in range(cap):
+                    slot_path = slots_dir / f"slot-{idx}.lock"
+                    if slot_path.exists():
+                        if not _slot_is_stale(slot_path, now_epoch):
+                            continue
+                        if not _unlink_with_retry(slot_path):
+                            continue
                     try:
-                        meta = json.loads(slot_path.read_text(encoding="utf-8", errors="replace"))
-                        owner_pid = int(meta.get("pid") or 0)
-                        exp_ep = float(meta.get("expiresEpoch") or 0.0)
-                        stale = (exp_ep > 0 and now_epoch >= exp_ep) or (
-                            owner_pid > 0 and owner_pid != os.getpid() and not _pid_is_alive(owner_pid)
-                        )
-                    except (OSError, ValueError, TypeError):
-                        stale = False
-                    if not stale:
-                        break
-                    try:
-                        slot_path.unlink(missing_ok=True)
-                    except OSError:
-                        break
+                        with slot_path.open("x", encoding="utf-8") as fh:
+                            fh.write(payload)
+                            fh.flush()
+                        return {"inprocKey": inproc_key, "slotPath": slot_path, "slotsDir": slots_dir, "token": token}
+                    except FileExistsError:
+                        continue
     except OSError:
         pass
 
@@ -154,12 +288,22 @@ def _release_concurrency_slot(slot: dict[str, object] | None) -> None:
     if not slot:
         return
     slot_path = slot.get("slotPath")
+    slots_dir = slot.get("slotsDir")
     token = slot.get("token")
-    if isinstance(slot_path, Path) and slot_path.is_file():
+    if isinstance(slot_path, Path) and isinstance(slots_dir, Path):
         try:
-            meta = json.loads(slot_path.read_text(encoding="utf-8", errors="replace"))
-            if meta.get("token") == token:
-                slot_path.unlink(missing_ok=True)
+            with _SlotGate(slots_dir, timeout_sec=5.0) as entered:
+                if entered and slot_path.is_file():
+                    meta = json.loads(slot_path.read_text(encoding="utf-8", errors="replace"))
+                    if meta.get("token") == token:
+                        removed = _unlink_with_retry(slot_path)
+                        if not removed and slot_path.is_file():
+                            try:
+                                meta["expiresEpoch"] = 1.0
+                                meta["pid"] = 0
+                                slot_path.write_text(json.dumps(meta), encoding="utf-8")
+                            except OSError:
+                                pass
         except (OSError, ValueError):
             pass
     inproc_key = str(slot.get("inprocKey") or "")
@@ -441,25 +585,28 @@ def probe_status(root: Path = REPO_ROOT) -> dict[str, object]:
     }
 
 
-def _parse_junie_json(json_out_path: Path, stdout_text: str) -> dict | None:
+def _load_junie_json_with_meta(json_out_path: Path, stdout_text: str) -> tuple[dict | None, bool]:
     if json_out_path.is_file():
         try:
-            doc = json.loads(json_out_path.read_text(encoding="utf-8-sig", errors="replace"))
-            if isinstance(doc, dict):
-                return doc
-        except (OSError, ValueError):
-            pass
-    for cand in reversed((stdout_text or "").splitlines()):
-        cand = cand.strip()
-        if not cand.startswith("{"):
-            continue
-        try:
-            doc = json.loads(cand)
-            if isinstance(doc, dict):
-                return doc
-        except ValueError:
-            continue
-    return None
+            raw = json_out_path.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            raw = ""
+        if raw.strip():
+            doc, dup_key = policy.parse_strict_junie_json(raw)
+            if dup_key:
+                return None, True
+            return (dict(doc) if isinstance(doc, dict) else None), False
+    last_doc: dict | None = None
+    for doc, dup_key in policy.iter_strict_json_objects(stdout_text):
+        if dup_key:
+            return None, True
+        if isinstance(doc, dict):
+            last_doc = doc
+    return last_doc, False
+
+
+def _parse_junie_json(json_out_path: Path, stdout_text: str) -> dict | None:
+    return _load_junie_json_with_meta(json_out_path, stdout_text)[0]
 
 
 def _write_redacted_receipt(out_dir: Path, payload: dict[str, object]) -> Path:
@@ -692,10 +839,15 @@ def run_task(
     (run_dir / "stdout.txt").write_text(policy.redact_junie_text(stdout_text), encoding="utf-8")
     (run_dir / "stderr.txt").write_text(policy.redact_junie_text(stderr_text), encoding="utf-8")
 
-    json_doc = _parse_junie_json(json_out_file, stdout_text)
+    json_doc, json_dup_key = _load_junie_json_with_meta(json_out_file, stdout_text)
     classification = policy.classify_junie_outcome(exit_code, stdout_text, stderr_text, json_doc)
     telemetry = policy.extract_junie_telemetry(json_doc)
-    if exit_code == 0 and classification["outcome"] == "OK":
+    if json_dup_key:
+        classification["outcome"] = "EXECUTION_FAILED"
+        classification["retrySafe"] = False
+        classification["billingRisk"] = True
+        classification["summaryReason"] = "billing_risk_detected"
+    elif exit_code == 0 and classification["outcome"] == "OK":
         tel_check = policy.validate_junie_execution_telemetry(json_doc)
         if not tel_check["ok"]:
             classification["outcome"] = "EXECUTION_FAILED"

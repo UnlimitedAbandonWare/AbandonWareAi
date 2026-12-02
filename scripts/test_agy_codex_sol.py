@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """test_agy_codex_sol.py — Unit tests for Antigravity Codex SOL 6.2 Ultra CLI Bridge."""
+from datetime import datetime
 import io
 import json
 import os
@@ -138,6 +139,24 @@ class TestAgyCodexSol(unittest.TestCase):
         self.assertIn("creationflags", kwargs)
         if os.name == "nt":
             self.assertTrue(kwargs["creationflags"] & getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+
+    @patch("subprocess.Popen")
+    @patch("scripts.agy_codex_sol.get_active_codex_count")
+    @patch("scripts.agy_codex_sol.resolve_codex_exe")
+    def test_execute_codex_sol_same_second_keeps_receipts_isolated(self, mock_resolve, mock_count, mock_popen):
+        mock_resolve.return_value = Path(r"C:\bin\codex.exe")
+        mock_count.return_value = 0
+        mock_popen.side_effect = lambda *args, **kwargs: _fake_proc(stdout_bytes=b'{"type":"turn.completed"}\n')
+        fixed_time = datetime(2026, 12, 2, 12)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with patch("scripts.agy_codex_sol.HANDOFF_ROOT", Path(tmp_dir)), patch("scripts.agy_codex_sol.dt.datetime") as clock:
+                clock.now.return_value = fixed_time
+                first = execute_codex_sol("First check", action="sol62-fallback")
+                second = execute_codex_sol("Second check", action="sol62-fallback")
+                self.assertTrue(first["ok"] and second["ok"])
+                self.assertNotEqual(first["sessionDir"], second["sessionDir"])
+                self.assertTrue((Path(first["sessionDir"]) / "prompt.txt").read_text(encoding="utf-8").startswith("First check"))
+                self.assertTrue((Path(second["sessionDir"]) / "prompt.txt").read_text(encoding="utf-8").startswith("Second check"))
 
     @patch("subprocess.Popen")
     @patch("scripts.agy_codex_sol.get_active_codex_count")

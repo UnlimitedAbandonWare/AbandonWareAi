@@ -403,6 +403,175 @@ class JunieProviderAdapterTests(unittest.TestCase):
             self.assertEqual(exp_res["providerAttempts"], 0)
             mock_exp.assert_not_called()
 
+            # 4) Stale slot reclamation across 4 concurrent callers with cap=2 MUST admit <= 2.
+            (root / "configs/agent-roles.yaml").write_text(
+                "junie_lite_enabled: true\njunie_lite_max_concurrent: 2\n",
+                encoding="utf-8",
+            )
+            slots_dir = adapter._resolve_slots_dir(root, str(root.resolve()).lower())
+            (slots_dir / "slot-0.lock").write_text(
+                json.dumps({"token": "old-0", "pid": 999999, "expiresEpoch": 1.0}),
+                encoding="utf-8",
+            )
+            (slots_dir / "slot-1.lock").write_text(
+                json.dumps({"token": "old-1", "pid": 999999, "expiresEpoch": 1.0}),
+                encoding="utf-8",
+            )
+            stale_entered = []
+            stale_gate = threading.Event()
+            stale_lock = threading.Lock()
+
+            def blocking_stale(cmd, **kwargs):
+                with stale_lock:
+                    stale_entered.append(len(stale_entered) + 1)
+                stale_gate.wait(timeout=5.0)
+                json_file = Path(cmd[cmd.index("--json-output-file") + 1])
+                doc = {"sessionId": "s-stale", "result": "OK", "llmUsage": [{"model": "junie-lite/gpt-6-luna", "cost": 0.0}]}
+                json_file.write_text(json.dumps(doc), encoding="utf-8")
+                return SimpleNamespace(returncode=0, stdout=json.dumps(doc), stderr="")
+
+            stale_res = []
+            stale_threads = []
+            with patch("junie_provider_adapter.resolve_junie_exe", return_value=Path("C:/fake/junie.exe")), \
+                 patch("junie_provider_adapter.subprocess.run", side_effect=blocking_stale):
+                for idx in range(4):
+                    th = threading.Thread(
+                        target=lambda i=idx: stale_res.append(
+                            adapter.run_task(
+                                task=f"Stale {i}", project=root, access="read-only",
+                                worker=f"sw-{i}", store=root / f"alt-store-{i}",
+                                out_dir=root / f"stale-{i}",
+                            )
+                        )
+                    )
+                    stale_threads.append(th)
+                    th.start()
+                deadline = adapter.time.monotonic() + 3.0
+                while adapter.time.monotonic() < deadline and (len(stale_entered) + sum(1 for r in stale_res if not r.get("ok"))) < 4:
+                    adapter.time.sleep(0.02)
+                stale_gate.set()
+                for th in stale_threads:
+                    th.join(timeout=5.0)
+            self.assertEqual(len(stale_entered), 2)
+            self.assertEqual(sum(1 for r in stale_res if r.get("ok")), 2)
+
+            # 5) Raw 1e-400 JSON cost in junie-output.json MUST fail closed with billingRisk=True.
+            def fake_underflow(cmd, **kwargs):
+                json_file = Path(cmd[cmd.index("--json-output-file") + 1])
+                raw = '{"sessionId":"s-tiny","result":"OK","llmUsage":[{"model":"junie-lite","cost":1e-400}]}'
+                json_file.write_text(raw, encoding="utf-8")
+                return SimpleNamespace(returncode=0, stdout=raw, stderr="")
+
+            with patch("junie_provider_adapter.resolve_junie_exe", return_value=Path("C:/fake/junie.exe")), \
+                 patch("junie_provider_adapter.subprocess.run", side_effect=fake_underflow):
+                tiny_res = adapter.run_task(task="Tiny cost", project=root, access="read-only", store=store, out_dir=root / "out-tiny")
+            self.assertFalse(tiny_res["ok"])
+            self.assertTrue(tiny_res["billingRisk"])
+
+            # 6) Stale slot files are reclaimed cleanly, transient Windows PermissionError clears on retry,
+            #    real child processes obey OS mutex cap=2 with 0 leftover locks, and failed gate preserves foreign slot.
+            (slots_dir / "slot-0.lock").write_text(json.dumps({"token": "old-g0", "pid": 999999, "expiresEpoch": 1.0}), encoding="utf-8")
+            (slots_dir / "slot-1.lock").write_text(json.dumps({"token": "old-g1", "pid": 999999, "expiresEpoch": 1.0}), encoding="utf-8")
+
+            child_code = (
+                "import pathlib, sys; "
+                "sys.path.insert(0, sys.argv[1]); "
+                "import junie_provider_adapter as a; "
+                "r = pathlib.Path(sys.argv[2]); s = r / 'store'; "
+                "sl = a._acquire_concurrency_slot(s, r, cap=2, worker='mp', run_id='mp-run', ttl_sec=60); "
+                "print('ACQ' if sl else 'BUSY', flush=True); "
+                "sys.stdin.readline() if sl else None; "
+                "a._release_concurrency_slot(sl)"
+            )
+            procs = [
+                adapter.subprocess.Popen(
+                    [adapter.sys.executable, "-B", "-c", child_code, str(adapter.SCRIPT_DIR), str(root)],
+                    stdin=adapter.subprocess.PIPE, stdout=adapter.subprocess.PIPE, stderr=adapter.subprocess.PIPE, text=True,
+                )
+                for _ in range(4)
+            ]
+            mp_outs = [p.stdout.readline().strip() for p in procs]
+            for p, status in zip(procs, mp_outs):
+                try:
+                    p.communicate("GO\n" if status == "ACQ" else None, timeout=10)
+                except OSError:
+                    p.wait(timeout=10)
+            self.assertEqual(mp_outs.count("ACQ"), 2)
+            self.assertEqual(mp_outs.count("BUSY"), 2)
+            self.assertEqual(list(slots_dir.glob("*.lock")), [])
+
+            retry_slot = slots_dir / "slot-0.lock"
+            retry_slot.write_text("temp", encoding="utf-8")
+            orig_unlink = Path.unlink
+            calls = {"n": 0}
+
+            def flaky_unlink(self_path, missing_ok=False):
+                if self_path == retry_slot and calls["n"] < 2:
+                    calls["n"] += 1
+                    raise PermissionError("simulated sharing violation")
+                return orig_unlink(self_path, missing_ok=missing_ok)
+
+            with patch.object(Path, "unlink", flaky_unlink):
+                self.assertTrue(adapter._unlink_with_retry(retry_slot, attempts=5, delay_sec=0.001))
+            self.assertFalse(retry_slot.exists())
+
+            # 7) Duplicate cost/model keys, conflicting JSON stdout (bare-key, pretty-printed, is_error) fail closed!
+            def fake_dup_file(cmd, **kwargs):
+                json_file = Path(cmd[cmd.index("--json-output-file") + 1])
+                raw = '{"sessionId":"s-dup","result":"OK","llmUsage":[{"model":"junie-lite","cost":1e-400,"cost":0}]}'
+                json_file.write_text(raw, encoding="utf-8")
+                return SimpleNamespace(returncode=0, stdout='{"sessionId":"s-ok","llmUsage":[{"model":"junie-lite","cost":0.0}]}', stderr="")
+
+            with patch("junie_provider_adapter.resolve_junie_exe", return_value=Path("C:/fake/junie.exe")), \
+                 patch("junie_provider_adapter.subprocess.run", side_effect=fake_dup_file):
+                dup_res = adapter.run_task(task="Dup cost", project=root, access="read-only", store=store, out_dir=root / "out-dup")
+            self.assertFalse(dup_res["ok"])
+            self.assertTrue(dup_res["billingRisk"])
+
+            for idx, conf_out in enumerate((
+                'Authenticated\n{"usage":{"totalCost":1e-400}}',
+                "{usage:{totalcost:1e-400}}",
+                "It's ready!\n{\n  \"usage\": {\n    \"totalCost\": 1e-400\n  }\n}\n",
+            )):
+                def fake_conflict_stdout(cmd, txt=conf_out, **kwargs):
+                    json_file = Path(cmd[cmd.index("--json-output-file") + 1])
+                    ok_doc = {"sessionId": "s-ok", "result": "OK", "llmUsage": [{"model": "junie-lite/gpt-6-luna", "cost": 0.0}]}
+                    json_file.write_text(json.dumps(ok_doc), encoding="utf-8")
+                    return SimpleNamespace(returncode=0, stdout=txt, stderr="")
+
+                with patch("junie_provider_adapter.resolve_junie_exe", return_value=Path("C:/fake/junie.exe")), \
+                     patch("junie_provider_adapter.subprocess.run", side_effect=fake_conflict_stdout):
+                    conf_res = adapter.run_task(task=f"Conflict stdout {idx}", project=root, access="read-only", store=store, out_dir=root / f"out-conf-{idx}")
+                self.assertFalse(conf_res["ok"])
+                self.assertTrue(conf_res["billingRisk"])
+
+            def fake_is_error_stdout(cmd, **kwargs):
+                json_file = Path(cmd[cmd.index("--json-output-file") + 1])
+                ok_doc = {"sessionId": "s-ok", "result": "OK", "llmUsage": [{"model": "junie-lite/gpt-6-luna", "cost": 0.0}]}
+                json_file.write_text(json.dumps(ok_doc), encoding="utf-8")
+                return SimpleNamespace(returncode=0, stdout='{"is_error":true}', stderr="")
+
+            with patch("junie_provider_adapter.resolve_junie_exe", return_value=Path("C:/fake/junie.exe")), \
+                 patch("junie_provider_adapter.subprocess.run", side_effect=fake_is_error_stdout):
+                err_res = adapter.run_task(task="IsError stdout", project=root, access="read-only", store=store, out_dir=root / "out-iserr")
+            self.assertFalse(err_res["ok"])
+            self.assertFalse(err_res["billingRisk"])
+
+            hold_slot = slots_dir / "slot-0.lock"
+            hold_slot.write_text(json.dumps({"token": "keep-tok", "pid": 12345}), encoding="utf-8")
+            with patch("junie_provider_adapter._SlotGate.__enter__", return_value=False), \
+                 patch("junie_provider_adapter._SlotGate.__exit__", return_value=None):
+                adapter._release_concurrency_slot({"slotPath": hold_slot, "slotsDir": slots_dir, "token": "keep-tok"})
+            self.assertTrue(hold_slot.is_file())
+            hold_slot.unlink(missing_ok=True)
+
+            exp_slot = slots_dir / "slot-0.lock"
+            exp_slot.write_text(json.dumps({"token": "exp-tok", "pid": adapter.os.getpid(), "expiresEpoch": adapter.time.time() + 120}), encoding="utf-8")
+            with patch("junie_provider_adapter._unlink_with_retry", return_value=False):
+                adapter._release_concurrency_slot({"slotPath": exp_slot, "slotsDir": slots_dir, "token": "exp-tok"})
+            self.assertTrue(adapter._slot_is_stale(exp_slot, adapter.time.time()))
+            exp_slot.unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()

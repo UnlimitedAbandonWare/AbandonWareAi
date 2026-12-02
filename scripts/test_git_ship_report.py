@@ -52,6 +52,37 @@ def sample_summary():
 
 
 class RenderFinalSummaryTest(unittest.TestCase):
+    def test_uninspected_scope_is_distinct_from_an_inspected_empty_scope(self):
+        summary = {"scopeInspected": False, "shipped": 0, "domainCounts": {}, "excluded": [],
+                   "remainingChanges": [], "error": "ship-lock-timeout", "failedStep": "lock"}
+        fields = ("5. 도메인별 파일 수", "6. 제외된 파일/변경과 이유", "7. 남은 미반영 변경")
+        uninspected = report.render_final_summary(summary)
+        inspected = report.render_final_summary({**summary, "scopeInspected": True})
+        legacy = report.render_final_summary({k: v for k, v in summary.items() if k != "scopeInspected"})
+        for field in fields:
+            self.assertIn(f"{field}: 미확인", uninspected)
+            self.assertIn(f"{field}: 없음", inspected)
+        self.assertEqual(legacy, inspected)
+        self.assertEqual(legacy, report.render_final_summary({**summary, "scopeInspected": 0}))
+
+    def test_lock_failure_renders_category_and_redacts_owner_metadata(self):
+        secret = "ghp_" + "A" * 25
+        failure = {"lockPath": "var/git-autocommit/daily.lock", "ownerPid": 12345,
+                   "ownerStage": "push " + secret, "ownerAcquiredAtUtc": "2026-12-02T00:00:00Z",
+                   "waitedSeconds": 3.5}
+        for category, korean in (("active_owner", "활성 작업 대기 초과"),
+                                 ("lingering_child_handle", "비정상 종료 후 파일 핸들 잔류"),
+                                 ("permission_denied", "접근 권한 오류"),
+                                 ("same_process_duplicate", "동일 프로세스 중복 실행"),
+                                 ("sharing_violation", "파일 공유 잠금")):
+            with self.subTest(category=category):
+                summary = {"failedStep": "lock", "lockFailure": {**failure, "category": category}}
+                rendered = report.render_final_summary(summary)
+                for detail in (failure["lockPath"], korean, "PID 12345", "단계 push [redacted]",
+                               failure["ownerAcquiredAtUtc"], "3.5초", "다시 실행"):
+                    self.assertIn(detail, rendered)
+                self.assertNotIn(secret, rendered)
+
     def test_render_contains_all_eight_required_fields(self):
         text = report.render_final_summary(sample_summary())
         required = (
@@ -174,6 +205,47 @@ class RedactionTest(unittest.TestCase):
 
 
 class WriteShipReceiptTest(unittest.TestCase):
+    def test_preserves_verified_success_and_independently_records_failed_attempts(self):
+        failure = {"failedStep": "lock", "scopeInspected": False, "error": "ship-lock-timeout",
+                   "lockFailure": {"category": "active_owner", "ownerPid": 123}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = report.write_ship_receipt(root, sample_summary())
+            success_file = root / report.LAST_SUCCESS_JSON
+            failed_file = root / report.LAST_FAILED_ATTEMPT_JSON
+            prior = success_file.read_bytes()
+            self.assertEqual(prior, target.read_bytes())
+            self.assertFalse(failed_file.exists())
+
+            self.assertEqual(failed_file, report.write_ship_receipt(root, failure, live_foreign_lock=True))
+            self.assertEqual(prior, target.read_bytes())
+            saved = json.loads(failed_file.read_bytes())
+            self.assertEqual("active_owner", saved["lockFailure"]["category"])
+            snapshot = saved["lastSuccessfulShip"]
+            self.assertEqual((LOCAL_SHA, REMOTE_SHA, True, True),
+                             tuple(snapshot[k] for k in ("commitSha", "remoteSha", "pushed", "verified")))
+
+            self.assertEqual(target, report.write_ship_receipt(root, {**failure, "error": "permission"}))
+            self.assertEqual(failed_file.read_bytes(), target.read_bytes())
+            self.assertEqual(prior, success_file.read_bytes())
+            report.write_ship_receipt(root, {**failure, "error": "next failure"})
+            self.assertEqual(snapshot, json.loads(target.read_bytes())["lastSuccessfulShip"])
+
+    def test_failed_attempt_can_create_missing_last_ship_and_migrate_legacy_success(self):
+        failure = {"failedStep": "lock", "error": "ship-lock-timeout"}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / report.LAST_SHIP_JSON
+            self.assertEqual(target, report.write_ship_receipt(root, failure, live_foreign_lock=True))
+            self.assertNotIn("lastSuccessfulShip", json.loads(target.read_bytes()))
+            self.assertEqual(target.read_bytes(), (root / report.LAST_FAILED_ATTEMPT_JSON).read_bytes())
+            target.write_text(json.dumps(sample_summary()), encoding="utf-8")
+            report.write_ship_receipt(root, failure)
+            first = json.loads(target.read_bytes())["lastSuccessfulShip"]
+            report.write_ship_receipt(root, failure)
+            self.assertEqual(first, json.loads(target.read_bytes())["lastSuccessfulShip"])
+            self.assertEqual(LOCAL_SHA, first["localSha"])
+
     def assert_no_secret_patterns(self, text):
         for pattern in report.SECRET_VALUE_PATTERNS:
             self.assertIsNone(pattern.search(text), text)
@@ -243,6 +315,43 @@ class WriteShipReceiptTest(unittest.TestCase):
             self.assertEqual(receipt["unstaged"], [])
             self.assertEqual(receipt["error"], "")
             self.assertEqual(receipt["nextActions"], ["추가 조치 없음"])
+
+    def test_noop_keeps_real_push_in_last_success_and_cookie_ansi_sanitized(self):
+        failure = {
+            "failedStep": "lock",
+            "scopeInspected": False,
+            "error": "ship-lock-timeout",
+            "lockFailure": {
+                "lockPath": "var/codex-assist-git-ship/ship.lock\n8. fake",
+                "category": "active_owner",
+                "ownerPid": 4321,
+                "ownerStage": "\x1b]0;spoof-title\x07\x9d0;c1-spoof\x9c\x1b[>0c\x1b[38:2::255:0:0m\x9b31mscan\x85\r\nCookie: awx_sid=fixture_cookie_val",
+                "waitedSeconds": 1.5,
+            },
+        }
+        rendered = report.render_final_summary(failure)
+        self.assertEqual(list("12345678"), re.findall(r"^([1-8])\. ", rendered, re.M))
+        self.assertNotIn("fixture_cookie_val", rendered)
+        self.assertNotIn("spoof-title", rendered)
+        self.assertNotIn("c1-spoof", rendered)
+        self.assertNotIn(">0c", rendered)
+        self.assertNotIn("255:0:0m", rendered)
+        self.assertNotIn("31m", rendered)
+        self.assertNotIn("\x1b", rendered)
+        self.assertNotIn("\x85", rendered)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Legacy last-ship.json real push + subsequent noop carrying commitSha must keep real push in last-success.json.
+            (root / report.LAST_SHIP_JSON).parent.mkdir(parents=True, exist_ok=True)
+            (root / report.LAST_SHIP_JSON).write_text(json.dumps(sample_summary()), encoding="utf-8")
+            report.write_ship_receipt(root, {"status": "noop", "shipped": 0, "commitSha": "c" * 40,
+                                             "pushed": False, "verified": True,
+                                             "localSha": "c" * 40, "remoteSha": REMOTE_SHA})
+            report.write_ship_receipt(root, failure, live_foreign_lock=True)
+            failed = json.loads((root / report.LAST_FAILED_ATTEMPT_JSON).read_bytes())
+            snap = failed["lastSuccessfulShip"]
+            self.assertEqual((LOCAL_SHA, True, True), (snap["commitSha"], snap["pushed"], snap["verified"]))
 
 
 if __name__ == "__main__":

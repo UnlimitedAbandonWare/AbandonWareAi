@@ -8,6 +8,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -359,6 +361,22 @@ class OneClickE2E(unittest.TestCase):
         self.assertEqual([{"path": secret_rel, "reason": "secret-scan:openai"}], receipt["excluded"])
         self.assertIn(secret_rel, receipt["holds"])
 
+    def test_precommit_guard_only_finding_excluded_while_clean_work_ships(self):
+        guard_fixture = "sk-" + "secret" + "1234567890abcd"
+        guard_rel = "scripts/guard_only.py"
+        guard_path = self.write(guard_rel, f'TEST_TOKEN = "{guard_fixture}"\n')
+        self.write("docs/clean.md", "clean work\n")
+        guard_script = str(Path(__file__).resolve().parent / "git_staged_guard.py").replace("\\", "/")
+        py_exe = sys.executable.replace("\\", "/")
+        self.hook("pre-commit", f'"{py_exe}" -B "{guard_script}" --root .')
+        rendered = self.run_ship()
+        receipt = self.receipt()
+        self.assertFalse(guard_fixture in rendered or guard_fixture in json.dumps(receipt))
+        self.assertEqual(guard_path.read_bytes(), f'TEST_TOKEN = "{guard_fixture}"\n'.encode())
+        self.assertEqual("docs/clean.md", self.git(self.repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"))
+        self.assertIn({"path": guard_rel, "reason": "pre-commit-guard:provider-key"}, receipt["excluded"])
+        self.assertIn(guard_rel, receipt["holds"])
+
     def test_hook_failure_preserves_exact_index_and_redacts_error(self):
         sentinel = "fixture-hook-value"
         self.hook("pre-commit", f"echo 'token={sentinel}' >&2\nexit 1")
@@ -381,12 +399,173 @@ class OneClickE2E(unittest.TestCase):
         lock_type = concurrency.ShipLock
         with lock_type(self.repo):
             with mock.patch.object(concurrency, "ShipLock", side_effect=lambda root, timeout_s: lock_type(root, 0.05)) as acquire:
-                self.run_ship(easy.git_ship.EXIT_LOCK)
+                rendered = self.run_ship(easy.git_ship.EXIT_LOCK)
             acquire.assert_called_once_with(self.repo, timeout_s=30.0)
-            self.assertEqual("lock", self.receipt()["failedStep"])
+            receipt = self.receipt()
+            self.assertEqual("lock", receipt["failedStep"])
+            self.assertEqual("same_process_duplicate", receipt["lockFailure"]["category"])
+            self.assertEqual((False, self.before, self.before),
+                             tuple(receipt[key] for key in ("scopeInspected", "localSha", "remoteSha")))
+            self.assertIn("5. 도메인별 파일 수: 미확인", rendered)
+            self.assertNotIn("[5/8]", rendered)
         self.assertEqual((self.before, self.before, index), (self.head(), self.remote_head(), self.index()))
         self.run_ship()
         self.assertNotEqual(self.before, self.head())
+
+    def test_permission_denied_reports_uninspected_scope_and_exact_lock_path(self):
+        (self.repo / concurrency.DAILY_LOCK_REL).mkdir(parents=True)
+        rendered = self.run_ship(easy.git_ship.EXIT_LOCK)
+        self.assertIn("접근 권한 오류", rendered)
+        self.assertIn(concurrency.DAILY_LOCK_REL, rendered)
+        failure = self.receipt()["lockFailure"]
+        self.assertEqual(("permission_denied", concurrency.DAILY_LOCK_REL, 0.0),
+                         tuple(failure[key] for key in ("category", "lockPath", "waitedSeconds")))
+        self.assertIsNone(concurrency.inspect_lock_state(self.repo, concurrency.SHIP_LOCK_REL)["category"])
+
+    def test_orphan_recovery_is_reported_and_receipt_written_under_lock(self):
+        rel = concurrency.SHIP_LOCK_REL
+        dead_pid = 999_999
+        acquired_at = "2026-12-01T01:02:03Z"
+        self.write(rel, json.dumps({"pid": dead_pid, "pidStart": 42, "stage": "push",
+                                    "acquiredAtUtc": acquired_at, "releasedAtUtc": None}))
+        pid_state = concurrency._pid_state
+        write_receipt = report.write_ship_receipt
+
+        def inspect_before_write(root, summary, **kwargs):
+            for lock_rel in concurrency.LOCK_PATHS:
+                diag = concurrency.inspect_lock_state(root, lock_rel)
+                self.assertEqual(("same_process_duplicate", "report"), (diag["category"], diag["ownerStage"]))
+            return write_receipt(root, summary, **kwargs)
+
+        with mock.patch.object(concurrency, "_pid_state",
+                               side_effect=lambda pid: ("exited", None) if pid == dead_pid else pid_state(pid)), \
+                mock.patch.object(report, "write_ship_receipt", side_effect=inspect_before_write) as write:
+            rendered = self.run_ship()
+        write.assert_called_once()
+        self.assertIn("[복구] 비정상 종료된 이전 잠금 기록", rendered)
+        self.assertEqual([{"lockPath": rel, "deadPid": dead_pid, "deadPidStart": 42,
+                           "acquiredAtUtc": acquired_at, "previousStage": "push"}],
+                         self.receipt()["recoveredOrphanLocks"])
+        self.assertEqual("released", concurrency.inspect_lock_state(self.repo, rel)["ownerStage"])
+
+    def test_ship_waits_for_a_lock_only_owner_then_pushes_and_next_run_noops(self):
+        self.write("docs/after-wait.md", "ship after another writer releases the lock\n")
+        ready, release = (self.base / name for name in ("lock-ready", "lock-release"))
+        script = (
+            "from pathlib import Path\nimport sys, time\n"
+            f"sys.path.insert(0, {str(SCRIPTS)!r})\n"
+            "from git_ship_concurrency import ShipLock\n"
+            "root, ready, release = map(Path, sys.argv[1:])\n"
+            "with ShipLock(root).configure(stage='fixture-lock-only'):\n"
+            "    ready.touch()\n"
+            "    deadline = time.monotonic() + 25\n"
+            "    while not release.exists() and time.monotonic() < deadline: time.sleep(0.025)\n"
+        )
+        child = subprocess.Popen([sys.executable, "-B", "-c", script, str(self.repo), str(ready), str(release)],
+                                 stdin=subprocess.DEVNULL)
+        timer = None
+
+        def capture(line):
+            nonlocal timer
+            self.out.append(line)
+            if line.startswith("[대기]") and timer is None:
+                timer = threading.Timer(1.15, release.touch)
+                timer.start()
+
+        try:
+            deadline = time.monotonic() + 12
+            while not ready.exists() and time.monotonic() < deadline and child.poll() is None:
+                time.sleep(0.03)
+            self.assertTrue(ready.exists())
+            with mock.patch.dict(os.environ, {"AWX_SHIP_LOCK_SLICE_S": "0.35", "AWX_SHIP_LOCK_MAX_WAIT_S": "15"}):
+                code = easy.one_click_ship_flow(self.g, self.repo, out=capture, allow_local_remote=True)
+            rendered = "\n".join(self.out)
+            self.assertEqual(0, code, rendered)
+            self.assertIn("단계: fixture-lock-only", rendered)
+            self.assertIn("[3/8] 앞선 작업 종료 확인 및 잠금 획득 완료", rendered)
+        finally:
+            if timer is not None:
+                timer.join(timeout=5)
+            release.touch(exist_ok=True)
+            child.wait(timeout=30)
+
+        receipt = self.receipt()
+        sha = self.head()
+        self.assertEqual(("pushed", sha, sha), (receipt["status"], receipt["commitSha"], receipt["remoteSha"]))
+        self.check_published_tree(sha, sha)
+        self.run_ship()
+        self.assertEqual(("noop", sha), (self.receipt()["status"], self.head()))
+
+    def test_parallel_one_click_waits_across_slices_then_noops_without_duplicate_commit(self):
+        self.run_ship()
+        prior = (self.repo / report.LAST_SHIP_JSON).read_bytes()
+        self.write("docs/concurrent.md", "one commit across both runs\n")
+        self.hook("pre-commit", 'touch var/commit-waiting\n'
+                  'for i in $(seq 1 60); do\n'
+                  '  [ ! -f var/release-commit ] || exit 0\n'
+                  '  sleep 0.5\n'
+                  'done\nexit 1')
+        command = [sys.executable, "-B", str(SCRIPTS / "git_ship_easy.py"), "--one-click", "--root", str(self.repo)]
+        env = {**os.environ, "AWX_SHIP_ALLOW_LOCAL_REMOTE": "1", "PYTHONIOENCODING": "utf-8",
+               "AWX_SHIP_LOCK_SLICE_S": "0.35", "AWX_SHIP_LOCK_MAX_WAIT_S": "12"}
+        ready, release = (self.repo / "var" / name for name in ("commit-waiting", "release-commit"))
+        first_log, second_log = (self.base / name for name in ("first.txt", "second.txt"))
+        children = []
+
+        def launch(log):
+            with log.open("wb") as handle:
+                child = subprocess.Popen(command, cwd=self.repo, env=env, stdin=subprocess.DEVNULL,
+                                         stdout=handle, stderr=subprocess.STDOUT)
+            children.append(child)
+            return child
+
+        def read(log):
+            return log.read_text(encoding="utf-8", errors="replace")
+
+        def wait_until(condition, child, log):
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and child.poll() is None:
+                if condition():
+                    return
+                time.sleep(0.04)
+            self.fail(read(log))
+
+        try:
+            first = launch(first_log)
+            wait_until(ready.exists, first, first_log)
+            held = concurrency.inspect_locks(self.repo)
+            self.assertEqual("active_owner", held["category"])
+            timeout_env = {**env, "AWX_SHIP_LOCK_MAX_WAIT_S": "0.25"}
+            blocked = subprocess.run(command, cwd=self.repo, env=timeout_env, stdin=subprocess.DEVNULL,
+                                     capture_output=True, encoding="utf-8", timeout=15)
+            self.assertEqual(easy.git_ship.EXIT_LOCK, blocked.returncode, blocked.stdout)
+            self.assertIn("활성 작업 대기 초과", blocked.stdout)
+            self.assertEqual(prior, (self.repo / report.LAST_SHIP_JSON).read_bytes())
+            failed = json.loads((self.repo / report.LAST_FAILED_ATTEMPT_JSON).read_bytes())
+            self.assertEqual(held["ownerPid"], failed["lockFailure"]["ownerPid"])
+            self.assertEqual("commit", failed["lockFailure"]["ownerStage"])
+            self.assertEqual(self.before, failed["lastSuccessfulShip"]["remoteSha"])
+            self.assertEqual((self.before, self.before), (failed["localSha"], failed["remoteSha"]))
+            self.assertFalse(failed["scopeInspected"])
+
+            second = launch(second_log)
+            wait_until(lambda: "[대기]" in read(second_log), second, second_log)
+            time.sleep(1.15)
+            self.assertIsNone(second.poll(), read(second_log))
+        finally:
+            release.touch(exist_ok=True)
+            for child in children:
+                child.wait(timeout=45)
+
+        first_text, second_text = read(first_log), read(second_log)
+        self.assertEqual((0, 0), (first.returncode, second.returncode), first_text + second_text)
+        self.assertIn("원격 일치를 확인했습니다", first_text)
+        self.assertIn("push했고", first_text)
+        self.assertIn("[3/8] 앞선 작업 종료 확인 및 잠금 획득 완료", second_text)
+        self.assertIn("변경 없음", second_text)
+        self.assertEqual("1", self.git(self.repo, "rev-list", "--count", f"{self.before}..HEAD"))
+        self.check_published_tree(self.head(), self.head())
+        self.assertEqual(("noop", self.head()), (self.receipt()["status"], self.receipt()["localSha"]))
 
     def test_file_url_plan_does_not_write_index_locks_receipt_or_refs(self):
         self.git(self.repo, "remote", "set-url", "origin", self.remote.as_uri())
@@ -465,9 +644,53 @@ class OneClickE2E(unittest.TestCase):
                                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=45)
                 self.assertEqual(expected, proc.returncode, report.redact_text(proc.stdout + proc.stderr, self.base))
                 self.assertEqual(bool(not expected), "최종 반영 보고" in proc.stdout)
+                self.assertEqual(expected == 0, "[Git-Ship-Easy] Starting automatic GitHub sync..." in proc.stdout)
         self.assertNotEqual(self.before, self.head())
         self.assertEqual(self.head(), self.remote_head())
         self.assertEqual("noop", self.receipt()["status"])
+
+    def test_prelock_auth_no_retry_short_wait_rechecks_env_and_broken_pipe_persists(self):
+        self.write("docs/sol2_fixes.md", "sol2 coverage\n")
+        self.run_ship()
+        prior = (self.repo / report.LAST_SHIP_JSON).read_bytes()
+        prior_success = (self.repo / report.LAST_SUCCESS_JSON).read_bytes()
+
+        with mock.patch.object(sync, "_ls_remote_sha",
+                               side_effect=sync.SyncFailure("push-failed", "remote-unreachable", error="rate-limit exceeded")) as ls_remote:
+            self.run_ship(easy.git_ship.EXIT_ERROR)
+        ls_remote.assert_called_once()
+        self.assertEqual(prior_success, (self.repo / report.LAST_SUCCESS_JSON).read_bytes())
+        self.assertEqual(self.head(), self.receipt()["lastSuccessfulShip"]["commitSha"])
+
+        (self.repo / report.LAST_SHIP_JSON).write_bytes(prior)
+        with mock.patch.object(sync, "_ls_remote_sha", side_effect=sync.SyncFailure("auth", "auth-error-403")), \
+                mock.patch.object(concurrency, "inspect_locks",
+                                  side_effect=OSError("simulated lock inspect IO error")):
+            self.run_ship(easy.git_ship.EXIT_ERROR)
+        self.assertEqual(prior, (self.repo / report.LAST_SHIP_JSON).read_bytes())
+
+        self.write("docs/short_wait.md", "short contention\n")
+        env_calls = []
+        orig_env = easy._one_click_env
+        fake_lock = mock.MagicMock()
+        fake_lock.recovered_orphans = []
+        fake_lock.waited_s = 0.1
+        fake_lock.__enter__.return_value = fake_lock
+        fake_lock.__exit__.return_value = False
+
+        def count_env(*args, **kwargs):
+            env_calls.append(True)
+            return orig_env(*args, **kwargs)
+
+        def broken_out(_text):
+            raise BrokenPipeError("console pipe closed")
+
+        with mock.patch.object(concurrency, "ShipLock", return_value=fake_lock), \
+                mock.patch.object(easy, "_one_click_env", side_effect=count_env):
+            rc = easy.one_click_ship_flow(self.g, self.repo, out=broken_out, allow_local_remote=True)
+        self.assertEqual(0, rc)
+        self.assertEqual(2, len(env_calls))
+        self.assertEqual(self.head(), self.receipt()["commitSha"])
 
 
 if __name__ == "__main__":

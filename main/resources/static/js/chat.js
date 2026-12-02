@@ -688,8 +688,12 @@ function renderChatFailureNotice(assistant, meta, recovery = null) {
       } else {
         openChatDrawer(document.getElementById("historyPanel"));
         const current = strictBackendSessionId(state.currentSessionId);
-        if (current !== null && !sendMessageInFlight && !restoredRunResumeInFlight) await selectSessionCandidate(current);
-        else await refreshSessionList("failure-review");
+        const verified = current !== null && !sendMessageInFlight && !restoredRunResumeInFlight
+          ? await selectSessionCandidate(current)
+          : await refreshSessionList("failure-review");
+        if (verified === true && recovery?.fenceId != null && typeof clearUnconfirmedSubmissionReview === "function") {
+          clearUnconfirmedSubmissionReview(recovery.fenceId);
+        }
       }
     });
   }
@@ -1670,6 +1674,7 @@ function startNewChatSession() {
     return false;
   }
   sendFailureNotice = "";
+  clearUnconfirmedSubmissionFence(null);
   beginChatTransitionDebugTurn("turn:not-observed", "new-chat");
   restoredSessionHydrationGeneration += 1;
   forgetCurrentSessionId();
@@ -3314,8 +3319,9 @@ function syncSendButtonState(options = {}) {
   const busy = options.busy ?? dom.messageInput?.disabled === true;
   const hasDraft = Boolean(dom.messageInput?.value?.trim());
   const attachmentBlocked = pendingAttachments.some(item => item.uploading || !item.id);
+  const unconfirmedBlocked = currentUnconfirmedFence()?.requireCheckFirst === true && matchesUnconfirmedSubmission();
   dom.sendBtn.disabled = busy || historyMutationPending || pendingStopBeforeToken?.unresolved === true
-    || !hasDraft || !chatModelCatalogReady || chatSettingsBlockSend() || attachmentBlocked
+    || !hasDraft || !chatModelCatalogReady || chatSettingsBlockSend() || attachmentBlocked || unconfirmedBlocked
     || chatAccessState === "login_required" || chatAccessState === "forbidden";
 }
 
@@ -7792,7 +7798,7 @@ function renderChatEvent(payload, assistant, fallbackType = "message", exactFina
         evidenceCount: Array.isArray(payload.evidence) ? payload.evidence.length : null,
         learningContext: payload.learningContext || payload.learning_context || {}
       });
-      window.AwxChatProgressView?.announce?.("응답이 완료되었습니다.");
+      try { window.AwxChatProgressView?.announce?.("응답이 완료되었습니다."); } catch {}
       setCoreStatus("done", finalMode || "done");
     }
     if (strictBackendSessionId(sid) !== null) void refreshSessionList("final");
@@ -8553,6 +8559,10 @@ async function sendMessage() {
   try {
     if (historyMutationPending || !chatModelCatalogReady || chatSettingsBlockSend()) return;
     if (chatAccessState === "login_required" || chatAccessState === "forbidden") return;
+    if (currentUnconfirmedFence()?.requireCheckFirst === true && matchesUnconfirmedSubmission()) {
+      syncChatAccessNotice();
+      return;
+    }
     const text = dom.messageInput.value.trim();
     if (!text) {
       clearBlankComposerDraft();
@@ -8632,12 +8642,40 @@ async function sendMessageUnlocked(text, payload) {
   let clearDraft = false;
   let currentSessionId, assistant, loaderId;
   let streamStarted = false;
+  let initialRequestSessionId = null;
+  function recordUnconfirmedFence(failureMeta, expectedRun) {
+    const actualKey = chatAdmissionKeys.get(payload) || null;
+    if (!actualKey || [400, 401, 403].includes(failureMeta.status)
+      || failureMeta.serverCode === "chat_rate_limited") {
+      return null;
+    }
+    const catchSessionId = normalizeSessionIdValue(state.currentSessionId);
+    const sameRequestSession = catchSessionId === initialRequestSessionId;
+    const requireCheckFirst = (failureMeta.nextAction === "check_run" && failureMeta.status !== 500)
+      || failureMeta.failureKind === "gateway_unavailable"
+      || failureMeta.failureKind === "network_error"
+      || Boolean(expectedRun);
+    if (initialRequestSessionId === null && catchSessionId !== null
+      && unconfirmedSubmissionFences.get(null)?.draftText === draftText) {
+      unconfirmedSubmissionFences.delete(null);
+    }
+    const fenceId = ++unconfirmedSubmissionSeq;
+    setUnconfirmedSubmissionFence({
+      id: fenceId,
+      draftText,
+      sessionId: catchSessionId,
+      key: sameRequestSession ? actualKey : null,
+      requireCheckFirst
+    });
+    return fenceId;
+  }
   try {
     payload ??= snapshotChatSubmission(text);
     const turnUiStartedAt = nowMs();
     followUpComposerOpen = false;
     currentSessionId = sessionIdFromPayload({ sessionId: state.currentSessionId });
     if (currentSessionId) payload.sessionId = currentSessionId;
+    initialRequestSessionId = normalizeSessionIdValue(payload.sessionId ?? null);
     const attachmentIds = pendingAttachments.map(item => item.id).filter(Boolean).slice(0, MAX_PENDING_ATTACHMENTS);
     if (attachmentIds.length) payload.attachmentIds = attachmentIds;
     payload.attachmentGraphConsent = attachmentIds.length > 0 && $("attachmentGraphConsent")?.checked === true;
@@ -8713,10 +8751,12 @@ async function sendMessageUnlocked(text, payload) {
     if (imageCommand) {
       await submitImageJob(text, assistant);
       clearDraft = true;
+      clearMatchingUnconfirmedSubmissionFence(text, initialRequestSessionId);
       return null;
     }
     const completedSession = await streamChatWithAdmissionRetry(payload, loaderId);
     clearDraft = true;
+    clearMatchingUnconfirmedSubmissionFence(text, initialRequestSessionId, completedSession);
     return completedSession;
   } catch (error) {
     if (!streamStarted) {
@@ -8787,7 +8827,8 @@ async function sendMessageUnlocked(text, payload) {
           forgetCurrentSessionId(currentSessionId);
         }
         try { clearSelectionEntropyTrace(assistant); } catch {}
-        try { renderChatFailureNotice(assistant, failureMeta, { draftText, sessionId: currentSessionId }); }
+        const fenceId = recordUnconfirmedFence(failureMeta, expectedRun);
+        try { renderChatFailureNotice(assistant, failureMeta, { draftText, sessionId: currentSessionId, fenceId }); }
         catch { showSendFailureNotice(chatFailureMessage(failureMeta)); }
         applyChatFailureState(assistant, failureMeta);
         try { renderMessageFailedDiagnostic(assistant, typedError); } catch {}
@@ -8800,7 +8841,12 @@ async function sendMessageUnlocked(text, payload) {
       }
       try { clearSelectionEntropyTrace(assistant); } catch {}
       const failureMeta = classifyChatFailure({ error });
-      try { renderChatFailureNotice(assistant, failureMeta); }
+      const fenceId = recordUnconfirmedFence(failureMeta, expectedRun);
+      try { renderChatFailureNotice(assistant, failureMeta, {
+        draftText,
+        sessionId: normalizeSessionIdValue(state.currentSessionId),
+        fenceId
+      }); }
       catch { showSendFailureNotice(chatFailureMessage(failureMeta)); }
       try { renderMessageFailedDiagnostic(assistant, error); } catch {}
       try { updateOrchestrationSignalBar({
@@ -8857,15 +8903,75 @@ function streamServerBudgetHeaders(payload = {}) {
 }
 
 const chatAdmissionKeys = new WeakMap();
+const unconfirmedSubmissionFences = new Map();
+let unconfirmedSubmissionSeq = 0;
+function currentUnconfirmedFence(sessionId = state.currentSessionId) {
+  return unconfirmedSubmissionFences.get(normalizeSessionIdValue(sessionId)) || null;
+}
+function setUnconfirmedSubmissionFence(fence) {
+  if (!fence) return;
+  const key = normalizeSessionIdValue(fence.sessionId);
+  if (unconfirmedSubmissionFences.has(key)) unconfirmedSubmissionFences.delete(key);
+  while (unconfirmedSubmissionFences.size >= 32) {
+    const oldest = unconfirmedSubmissionFences.keys().next();
+    if (oldest.done) break;
+    unconfirmedSubmissionFences.delete(oldest.value);
+  }
+  unconfirmedSubmissionFences.set(key, { ...fence, sessionId: key });
+}
+function matchesUnconfirmedSubmission(draft = dom.messageInput?.value?.trim() || "", sessionId = state.currentSessionId) {
+  const fence = currentUnconfirmedFence(sessionId);
+  return Boolean(fence && fence.draftText === draft);
+}
+function clearUnconfirmedSubmissionReview(expectedId) {
+  if (expectedId == null) return;
+  for (const [sid, fence] of unconfirmedSubmissionFences.entries()) {
+    if (fence.id !== expectedId) continue;
+    unconfirmedSubmissionFences.set(sid, { ...fence, requireCheckFirst: false });
+    try { syncSendButtonState(); } catch {}
+    return;
+  }
+}
+function clearUnconfirmedSubmissionFence(sessionId = null, all = false) {
+  if (!unconfirmedSubmissionFences.size) return;
+  if (all === true) {
+    unconfirmedSubmissionFences.clear();
+  } else {
+    const sid = normalizeSessionIdValue(sessionId);
+    if (!unconfirmedSubmissionFences.has(sid)) return;
+    unconfirmedSubmissionFences.delete(sid);
+  }
+  try { syncSendButtonState(); } catch {}
+}
+function clearMatchingUnconfirmedSubmissionFence(draft, ...sessionIds) {
+  const normalizedDraft = String(draft || "").trim();
+  if (!normalizedDraft || !unconfirmedSubmissionFences.size) return;
+  let cleared = false;
+  for (const rawSid of sessionIds) {
+    const sid = normalizeSessionIdValue(rawSid);
+    const fence = unconfirmedSubmissionFences.get(sid);
+    if (fence && fence.draftText === normalizedDraft) {
+      unconfirmedSubmissionFences.delete(sid);
+      cleared = true;
+    }
+  }
+  if (cleared) {
+    try { syncSendButtonState(); } catch {}
+  }
+}
 function generationIdempotencyHeaders(payload) {
   if (!payload || payload.attach === true) return {};
   let key = chatAdmissionKeys.get(payload);
+  const fence = currentUnconfirmedFence(payload.sessionId ?? null);
+  if (!key && fence?.key && fence.draftText === String(payload.message || "").trim()) {
+    key = fence.key;
+  }
   if (!key) {
     const bytes = new Uint8Array(16);
     crypto.getRandomValues(bytes);
     key = Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
-    chatAdmissionKeys.set(payload, key);
   }
+  chatAdmissionKeys.set(payload, key);
   return { "Idempotency-Key": key };
 }
 
@@ -9345,30 +9451,43 @@ function syncChatAccessNotice() {
     action.addEventListener("click", preserveComposerDraft);
   } else if (chatAccessState === "forbidden") {
     text = "현재 대화에 접근할 수 없습니다. 대화 기록에서 다른 대화를 선택해 주세요.";
-  } else if (sendFailureNotice) {
-    text = sendFailureNotice;
+  } else if (settingsReady === "error" || settingsStatus === "server-unavailable") {
+    text = "개인 설정을 확인하지 못했습니다. 설정을 다시 확인한 뒤 전송해 주세요.";
+    action = document.createElement("button");
+    action.type = "button";
+    action.dataset.action = "settings-retry";
+    action.textContent = "설정 다시 확인";
+    action.addEventListener("click", () => document.dispatchEvent(new CustomEvent("awx:settings-retry")));
   } else if (!chatModelCatalogReady) {
     text = "모델 상태 확인이 필요합니다. 모델 탐색에서 선택 가능한 모델을 확인해 주세요.";
-  } else if (settingsReady !== "loading") {
-    if (settingsReady === "error" || settingsStatus === "server-unavailable") {
-      text = "개인 설정을 확인하지 못했습니다. 설정을 다시 확인한 뒤 전송해 주세요.";
-      action = document.createElement("button");
-      action.type = "button";
-      action.dataset.action = "settings-retry";
-      action.textContent = "설정 다시 확인";
-      action.addEventListener("click", () => document.dispatchEvent(new CustomEvent("awx:settings-retry")));
-    } else if (settingsReady === "blocked" || ["pending-unavailable", "model-unlisted"].includes(settingsStatus)) {
-      text = "선택한 모델을 사용할 수 없습니다. 모델 탐색에서 사용 가능한 모델을 선택해 주세요.";
-      action = document.createElement("button");
-      action.type = "button";
-      action.dataset.action = "open-model-browser";
-      action.textContent = "모델 선택";
-      action.addEventListener("click", () => {
-        const trigger = document.getElementById("modelBrowserTrigger");
-        if (trigger) trigger.click();
-        else openChatDrawer(modelBrowser);
-      });
-    }
+  } else if (settingsReady !== "loading" && (settingsReady === "blocked" || ["pending-unavailable", "model-unlisted"].includes(settingsStatus))) {
+    text = "선택한 모델을 사용할 수 없습니다. 모델 탐색에서 사용 가능한 모델을 선택해 주세요.";
+    action = document.createElement("button");
+    action.type = "button";
+    action.dataset.action = "open-model-browser";
+    action.textContent = "모델 선택";
+    action.addEventListener("click", () => {
+      const trigger = document.getElementById("modelBrowserTrigger");
+      if (trigger) trigger.click();
+      else openChatDrawer(modelBrowser);
+    });
+  } else if (currentUnconfirmedFence()?.requireCheckFirst === true && matchesUnconfirmedSubmission()) {
+    const fenceId = currentUnconfirmedFence().id;
+    text = "이전 요청의 서버 접수 여부를 먼저 확인해 주세요. 대화 기록에서 기존 실행을 확인하거나 질문을 수정한 뒤 전송할 수 있습니다.";
+    action = document.createElement("button");
+    action.type = "button";
+    action.dataset.action = "check-unconfirmed-run";
+    action.textContent = "기존 실행 확인";
+    action.addEventListener("click", async () => {
+      openChatDrawer(document.getElementById("historyPanel"));
+      const current = strictBackendSessionId(state.currentSessionId);
+      const verified = current !== null && !sendMessageInFlight && !restoredRunResumeInFlight
+        ? await selectSessionCandidate(current)
+        : await refreshSessionList("failure-review");
+      if (verified === true) clearUnconfirmedSubmissionReview(fenceId);
+    });
+  } else if (sendFailureNotice) {
+    text = sendFailureNotice;
   }
   if (text) {
     const label = document.createElement("span");
@@ -9412,7 +9531,12 @@ document.addEventListener("click", (event) => {
   if (workspaceMenu?.open && !workspaceMenu.contains(event.target)) workspaceMenu.open = false;
 });
 document.addEventListener("awx:chat-settings-readiness", () => syncSendButtonState());
-document.addEventListener("awx:settings-bridge-status", () => syncSendButtonState());
+document.addEventListener("awx:settings-bridge-status", (event) => {
+  if (event?.detail?.readyState === "error" || event?.detail?.readyState === "blocked") {
+    sendFailureNotice = "";
+  }
+  syncSendButtonState();
+});
 document.addEventListener("chat:model-catalog", (event) => {
   chatModelCatalogReady = event.detail?.ready === true;
   applyPendingRestoredModelRoute(event.detail || {});

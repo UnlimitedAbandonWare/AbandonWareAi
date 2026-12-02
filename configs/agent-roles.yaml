@@ -27,3 +27,15 @@ junie_lite_billing_guard: free_jetbrains_account_only
 junie_lite_policy_recheck_kst: '2026-12-31T23:59:59+09:00'
 junie_lite_scope: [simple_edit, unit_test, bug_fix, ui_tweak, read_audit, bounded_refactor]
 junie_lite_fallback_on_devin_pressure: true
+
+# Grok CLI 1.0.92 subagent integration (grok.com OAuth subscription pool; Groq API permanently forbidden).
+grok_subagent_enabled: true
+grok_subagent_max_concurrent: 2
+grok_subagent_allow_edit: true
+grok_subagent_allow_xai_api_key: false
+grok_subagent_groq_api_blocked: true
+grok_subagent_default_model: grok-4.7
+grok_subagent_fallback_on_devin_pressure: true
+grok_subagent_auto_disable_after_kst: '2026-12-13T00:00:00+09:00'
+grok_subagent_sunset_override: false
+grok_subagent_replacement_order: [gemini_flash, devin, codex]

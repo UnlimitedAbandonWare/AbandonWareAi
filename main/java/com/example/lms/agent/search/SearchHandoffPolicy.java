@@ -23,4 +23,8 @@ public final class SearchHandoffPolicy {
     public static boolean authOrUnconfigured(String reasonCode) {
         return "provider_unauthorized".equals(reasonCode) || "provider_not_configured".equals(reasonCode);
     }
+
+    public static boolean sunsetDisabled(String reasonCode) {
+        return GrokCliSunsetPolicy.REASON_AUTO_DISABLED.equals(reasonCode);
+    }
 }

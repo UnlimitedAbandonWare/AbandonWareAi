@@ -62,6 +62,7 @@ _TOOL_PRIORS: dict[str, tuple[int, int, int, str, str]] = {
     "swe-2-max": (92, 320000, 2400, "free", "edit"),
     "swe-2-flash-max": (85, 180000, 1200, "free", "edit"),
     "junie-lite": (82, 160000, 900, "free", "edit"),
+    "grok-4.7": (86, 120000, 1100, "subscription", "edit"),
 }
 
 _CAPABILITY_FALLBACKS: dict[str, tuple[str, ...]] = {
@@ -72,8 +73,8 @@ _CAPABILITY_FALLBACKS: dict[str, tuple[str, ...]] = {
     "ui_inspect": ("antigravity_browser", "playwright", "computer_use"),
     "script_exec": ("python", "node", "powershell"),
     "architecture_judge": ("gpt-6.2-sol", "swe-2-1-max", "swe-2-max"),
-    "code_edit": ("swe-2-1-max", "swe-2-max", "swe-2-flash-max"),
-    "read_audit": ("swe-2-1-max", "swe-2-flash-max", "gpt-6.2-sol", "swe-2-max"),
+    "code_edit": ("swe-2-1-max", "swe-2-max", "swe-2-flash-max", "grok-4.7"),
+    "read_audit": ("swe-2-1-max", "swe-2-flash-max", "grok-4.7", "gpt-6.2-sol", "swe-2-max"),
 }
 
 
@@ -1041,17 +1042,19 @@ def recommend_provider_route(
     roles_config: dict | None = None,
     devin_state: dict | None = None,
     junie_state: dict | None = None,
+    grok_state: dict | None = None,
 ) -> dict:
     """Recommend a provider from supplied config and health evidence without dispatching."""
     config = roles_config or {}
     devin = devin_state or {}
     junie = junie_state or {}
+    grok = grok_state or {}
     task_class = str(task.get("task_class") or task.get("taskClass") or "").strip().lower()
     description = " ".join(str(task.get(key) or "") for key in ("role", "title", "goal"))
     task_label = f"{task_class} {description}".replace("_", " ")
     result = {
         "provider": "devin", "model": PRIMARY_MODEL, "reason": "managed_devin_default",
-        "junieEligible": False, "rollbackSafe": True,
+        "junieEligible": False, "grokEligible": False, "rollbackSafe": True,
     }
     if (
         _SOL_PROVIDER_TASK_RE.search(task_label)
@@ -1059,7 +1062,40 @@ def recommend_provider_route(
         or _touches_protected_anchor(task.get("allowed_paths") or [])
     ):
         return {**result, "provider": "sol", "model": "gpt-6.2-sol", "reason": "sol_task_fit"}
+
+    def _grok_fallback_candidate() -> dict | None:
+        if config.get("grok_subagent_enabled") is not True or not grok:
+            return None
+        g_signals = _routing_signals(grok)
+        g_avail = grok.get("available", bool(g_signals & {"available", "healthy", "ok"}))
+        g_blocked = (
+            bool(g_signals & _JUNIE_HEALTH_BLOCKS)
+            or any(_NO_RETRY_SIGNAL_RE.search(s) for s in g_signals)
+            or any(_boolish(grok.get(k)) for k in _JUNIE_HEALTH_BLOCKS)
+            or _boolish(grok.get("authBlocked"))
+            or _boolish(grok.get("inCooldown"))
+        )
+        if g_avail is not True or grok.get("healthy", True) is not True or g_blocked or grok.get("ok") is False:
+            return None
+        need_edit = str(task.get("access") or "read-only").strip().lower() == "edit"
+        if need_edit and config.get("grok_subagent_allow_edit", True) is not True:
+            return None
+        devin_pressured = (
+            devin.get("available") is False
+            or bool(_routing_signals(devin) & (_DEVIN_PRESSURE | {"429"}))
+            or any(_boolish(devin.get(k)) for k in _DEVIN_PRESSURE)
+        )
+        if devin_pressured and config.get("grok_subagent_fallback_on_devin_pressure", True) is True:
+            g_model = str(config.get("grok_subagent_default_model") or "grok-4.7")
+            if "groq" in g_model.lower():
+                return None
+            return {**result, "provider": "grok", "model": g_model, "reason": "grok_devin_pressure", "grokEligible": True}
+        return None
+
     if config.get("junie_lite_enabled") is not True:
+        grok_cand = _grok_fallback_candidate()
+        if grok_cand is not None:
+            return grok_cand
         return {**result, "reason": "junie_disabled"}
 
     signals = _routing_signals(junie)
@@ -1073,6 +1109,9 @@ def recommend_provider_route(
         available is not True or junie.get("healthy", True) is not True or blocked
         or junie.get("ok") is False or _boolish(junie.get("billingRisk"))
     ):
+        grok_cand = _grok_fallback_candidate()
+        if grok_cand is not None:
+            return grok_cand
         return {**result, "reason": "junie_unavailable"}
 
     scope = config.get("junie_lite_scope", _JUNIE_TASK_SCOPE)
@@ -1095,6 +1134,9 @@ def recommend_provider_route(
     if task_fit or devin_pressure:
         reason = "junie_task_fit" if task_fit else "devin_pressure"
         return {**result, "provider": "junie-lite", "model": "junie-lite", "reason": reason, "junieEligible": True}
+    grok_cand = _grok_fallback_candidate()
+    if grok_cand is not None:
+        return grok_cand
     return result
 
 

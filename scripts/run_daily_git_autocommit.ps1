@@ -72,6 +72,41 @@ function Write-DailyReceipt {
     $summary['receipt'] = 'var/git-autocommit/daily/' + [IO.Path]::GetFileName($file)
 }
 
+function Write-LockOwner {
+    param([string]$Path, $Owner)
+    Assert-LocalPath $Path
+    $json = $Owner | ConvertTo-Json -Compress
+    $bytes = $utf8.GetBytes($json)
+    $temp = "$Path.$runId.tmp"
+    $backup = "$Path.$runId.previous.tmp"
+    try {
+        [IO.File]::WriteAllBytes($temp, $bytes)
+        $published = $false
+        for ($attempt = 0; $attempt -lt 8 -and -not $published; $attempt++) {
+            try {
+                if ([IO.File]::Exists($Path)) { [IO.File]::Replace($temp, $Path, $backup) }
+                else { [IO.File]::Move($temp, $Path) }
+                $published = $true
+            } catch [IO.IOException] {
+                Start-Sleep -Milliseconds 25
+            }
+        }
+        if (-not $published) {
+            $stream = [IO.File]::Open($Path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::Write, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+            try {
+                $stream.SetLength(0)
+                $stream.Write($bytes, 0, $bytes.Length)
+                $stream.Flush($true)
+            } finally {
+                $stream.Dispose()
+            }
+        }
+    } finally {
+        if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
+        if ([IO.File]::Exists($backup)) { [IO.File]::Delete($backup) }
+    }
+}
+
 function Get-QueuedUnits {
     param($SafeUnits)
     $queue = Join-Path $working 'daily-queue'
@@ -114,6 +149,7 @@ function Invoke-ApprovedPush {
 }
 
 $lock = $null
+$lockOwner = $null
 $exitCode = 0
 try {
     Assert-LocalPath (Join-Path $Repo 'var')
@@ -126,6 +162,19 @@ try {
     } catch [IO.IOException] {
         throw 'daily-lock-unavailable'
     }
+    $lockOwnerPath = $lockPath + '.owner.json'
+    $acquiredAt = [DateTime]::UtcNow.ToString('o')
+    $lockOwner = [ordered]@{
+        pid = $PID
+        pidStart = (Get-Process -Id $PID).StartTime.ToFileTimeUtc()
+        agent = 'daily-git-autocommit'
+        mode = 'scheduled-daily'
+        stage = 'daily-triage-commit-push'
+        acquiredAtUtc = $acquiredAt
+        heartbeatAtUtc = $acquiredAt
+        releasedAtUtc = $null
+    }
+    Write-LockOwner $lockOwnerPath $lockOwner
     $triageArgs = @('-B', (Join-Path $PSScriptRoot 'git_backlog_triage.py'), '--repo', $Repo, '--json')
     if (-not $DryRun) { $triageArgs += '--write-resume-state' }
     $triage = Invoke-JsonPython $triageArgs
@@ -231,7 +280,16 @@ try {
     if ($null -ne $lock) {
         try { Write-DailyReceipt }
         catch { $summary.outcome = 'deferred'; $summary['deferred'] = 'daily-receipt-write-failed'; $exitCode = 2 }
-        finally { $lock.Dispose() }
+        finally {
+            try {
+                if ($null -ne $lockOwner) {
+                    $lockOwner.releasedAtUtc = [DateTime]::UtcNow.ToString('o')
+                    $lockOwner.heartbeatAtUtc = $lockOwner.releasedAtUtc
+                    $lockOwner.stage = 'released'
+                    Write-LockOwner $lockOwnerPath $lockOwner
+                }
+            } catch {} finally { $lock.Dispose() }
+        }
     }
 }
 $summary | ConvertTo-Json -Compress -Depth 9

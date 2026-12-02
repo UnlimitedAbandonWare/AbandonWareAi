@@ -9,6 +9,8 @@ Open `docs/agents-rules/DEMO1-SWE21-SOL-ORCHESTRATION.md` from the demo-1 projec
 
 Use one plan and manifest, and check host headroom before allocating independent work. Record queued, started, returned and accepted separately. Reconcile the original run ID, delivery evidence, and ownership before transferring work. When using another agent for delayed work, link the evidence to the original ID and preserve its observed native status. Resume from the last source-bound checkpoint after a stall.
 
+Use the [promotion and provider isolation rules](../../../docs/agents-rules/DEMO1-SWE21-SOL-ORCHESTRATION.md#december-2026-promotion-and-command-ownership) for the temporary Antigravity lead, the managed SOL fallback options, and the evidence required to release a Devin assignment. Reuse the same manifest on the Codex supervisor. Read the current provider and host admission before expanding either lane.
+
 ## Resume from GPT Pro or Codex Git memory
 
 Use the [Git memory procedure](../../../docs/agents-rules/DEMO1-SWE21-SOL-ORCHESTRATION.md#git-memory-between-gpt-pro-and-codex-desktop) when an instruction or checkpoint includes a repository, source branch, task ID, publication SHA and Orchestra signal ID. Run the pinned restore and retain its reference in the existing task journal. At a session restart, context compaction or worker transfer, restore that same reference and compare the current source scope before reusing an earlier check. Give a worker one verified evidence reference and one missing check for its scope. Keep the same work and run IDs in the local manifest and use the scoped lease before any edit.

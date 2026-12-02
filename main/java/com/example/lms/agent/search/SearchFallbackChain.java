@@ -16,16 +16,19 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
 import java.net.URI;
+import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 /**
- * Executes one bounded Gemini -> optional quota-only Grok -> Brave -> Hybrid/Naver -> optional CLI chain.
+ * Executes one bounded Gemini -> optional quota-only Grok (auto-disabled >= 2026-12-13 KST)
+ * -> secondary Gemini Flash -> Brave -> Hybrid/Naver -> optional CLI chain.
  * <p>Thread-safe provider adapters retain existing admission/credential ownership.
  * Each run carries its own trace, deadline and durable Gemini reservations.
  */
@@ -36,22 +39,32 @@ public class SearchFallbackChain {
     private final GeminiSearchSpendGovernor governor;
     private final Environment env;
     private final GrokCliSearchBridge grok;
+    private final Clock clock;
+    private final GeminiFlashSearchAugmenter augmenter;
 
     /** Spring entry. Grok stays unwired here so public /chat cannot start it. */
     @Autowired
     public SearchFallbackChain(Backends backends, CliSearchBridge cli,
                                GeminiSearchSpendGovernor governor, Environment env) {
-        this(backends, cli, governor, env, null);
+        this(backends, cli, governor, env, null, Clock.systemUTC());
     }
 
     public SearchFallbackChain(Backends backends, CliSearchBridge cli,
                                GeminiSearchSpendGovernor governor, Environment env,
                                GrokCliSearchBridge grok) {
+        this(backends, cli, governor, env, grok, Clock.systemUTC());
+    }
+
+    public SearchFallbackChain(Backends backends, CliSearchBridge cli,
+                               GeminiSearchSpendGovernor governor, Environment env,
+                               GrokCliSearchBridge grok, Clock clock) {
         this.backends = backends;
         this.cli = cli;
         this.governor = governor;
         this.env = env;
         this.grok = grok;
+        this.clock = Objects.requireNonNull(clock);
+        this.augmenter = new GeminiFlashSearchAugmenter(env);
     }
 
     /** Provider result and accounting evidence, retained only for the current request. */
@@ -71,15 +84,34 @@ public class SearchFallbackChain {
         List<Map<String, Object>> stages = new ArrayList<>();
         String model = env.getProperty("gemini.search.model",
                 env.getProperty("gemini.gateway.models.default", ""));
+        String flashFallbackModel = env.getProperty("gemini.search.flash-model", "").trim();
+        GrokCliSunsetPolicy.Evaluation sunset = grok != null
+                ? grok.sunsetEvaluation()
+                : GrokCliSunsetPolicy.evaluate(env, clock.instant());
+
         Answer gemini = timed(stages, "gemini-grounded",
                 () -> metered(request.message(), model, remaining(deadline), false));
-        if (usable(gemini)) return finish(gemini, stages, start);
+        if (usable(gemini)) return finish(gemini, request.message(), model, "", sunset, false, false, stages, start);
         String firstReason = gemini.result().reasonCode();
         if (SearchHandoffPolicy.quotaOnly(firstReason)) {
-            boolean live = grok != null && grok.enabled() && grok.usableAdapter();
-            Answer handed = timed(stages, "grok",
-                    () -> oneGrok(request.message(), remaining(deadline), live), handoffExtra(live));
-            if (usable(handed)) return finish(handed, stages, start);
+            if (sunset.autoDisabled()) {
+                note(stages, "grok", GrokCliSunsetPolicy.REASON_AUTO_DISABLED, Map.of(
+                        "handoffFrom", "gemini", "handoffTo", "gemini_flash",
+                        "groundingIsolated", false, "provider", "gemini"));
+            } else {
+                boolean live = grok != null && grok.enabled() && grok.usableAdapter();
+                Answer handed = timed(stages, "grok",
+                        () -> oneGrok(request.message(), remaining(deadline), live), handoffExtra(live));
+                if (usable(handed)) return finish(handed, request.message(), model, firstReason, sunset, false, false, stages, start);
+            }
+            if (!flashFallbackModel.isBlank() && !flashFallbackModel.equalsIgnoreCase(model)
+                    && remaining(deadline).toMillis() >= 2_000L) {
+                Answer flashFallback = timed(stages, "gemini-flash-fallback",
+                        () -> metered(request.message(), flashFallbackModel, remaining(deadline), false));
+                if (usable(flashFallback)) {
+                    return finish(flashFallback, request.message(), model, firstReason, sunset, false, false, stages, start);
+                }
+            }
         } else if (SearchHandoffPolicy.groundingRestricted(firstReason)) {
             note(stages, "grounding-isolated", firstReason, Map.of(
                     "handoffFrom", "gemini", "handoffTo", "independent",
@@ -92,19 +124,39 @@ public class SearchFallbackChain {
             return skip == null || skip.isBlank() ? backends.brave(request.message(), remaining(deadline))
                     : Answer.failed(skip, false, false);
         });
-        if (usable(brave)) return finish(brave, stages, start);
+        if (usable(brave)) return finish(brave, request.message(), model, firstReason, sunset, false, false, stages, start);
         Answer hybrid = timed(stages, "hybrid-naver", () -> remaining(deadline).isZero()
                 ? Answer.failed("request_budget", false, false)
                 : backends.hybrid(request.message(), remaining(deadline)));
-        if (usable(hybrid)) return finish(hybrid, stages, start);
+        if (usable(hybrid)) return finish(hybrid, request.message(), model, firstReason, sunset, false, false, stages, start);
+
+        if (augmenter.shouldReexplore(request.message(), List.of(), brave.result().reasonCode(), remaining(deadline))
+                && backends.braveSkipReason().isBlank()) {
+            var expanded = augmenter.expandQuery(request.message(), remaining(deadline), null);
+            if (expanded.expanded() && !expanded.query().equalsIgnoreCase(request.message())) {
+                Answer reexplored = timed(stages, "gemini-flash-reexplore", () -> remaining(deadline).isZero()
+                        ? Answer.failed("request_budget", false, false)
+                        : backends.brave(expanded.query(), remaining(deadline)));
+                if (usable(reexplored)) {
+                    return finish(reexplored, request.message(), model, firstReason, sunset, true, true, stages, start);
+                }
+            }
+        }
+
         Answer cliAnswer = timed(stages, "cli", () -> {
             if (gemini.retryBlocked()) return Answer.failed("gemini_retry_blocked", false, true);
             if (!cli.enabled()) return Answer.failed("cli_disabled", false, false);
             return metered(request.message(), model, remaining(deadline), true);
         });
-        if (usable(cliAnswer)) return finish(cliAnswer, stages, start);
+        if (usable(cliAnswer)) return finish(cliAnswer, request.message(), model, firstReason, sunset, false, false, stages, start);
+        Map<String, Object> failTrace = new LinkedHashMap<>();
+        failTrace.put("stages", List.copyOf(stages));
+        failTrace.put("groundingObserved", false);
+        failTrace.put("requestedModel", model);
+        failTrace.put("fallbackReason", firstReason);
+        failTrace.put("transitionState", sunset.reasonCode());
         return new AgentResult("gemini-search", "FAILED", "", List.of(), null, null, elapsed(start),
-                firstReason, Map.of("stages", List.copyOf(stages), "groundingObserved", false));
+                firstReason, Map.copyOf(failTrace));
     }
 
     private Answer metered(String query, String model, Duration budget, boolean useCli) {
@@ -189,12 +241,46 @@ public class SearchFallbackChain {
                 && answer.result().citations().stream().anyMatch(c -> c != null && safeUrl(c.url()));
     }
 
-    private static AgentResult finish(Answer answer, List<Map<String, Object>> stages, long start) {
+    private AgentResult finish(
+            Answer answer,
+            String query,
+            String requestedModel,
+            String fallbackReason,
+            GrokCliSunsetPolicy.Evaluation sunset,
+            boolean queryExpanded,
+            boolean reexplored,
+            List<Map<String, Object>> stages,
+            long start) {
         var result = answer.result();
+        var checked = augmenter.deduplicateAndCrossCheck(
+                result.citations(), List.of(), List.of(result.text()), query);
+        String actualModel = result.model() == null || result.model().isBlank() ? null : result.model();
+        String effFallbackReason = (fallbackReason == null || fallbackReason.isBlank())
+                ? result.reasonCode() : fallbackReason;
+        var augTrace = new GeminiFlashSearchAugmenter.AugmentationTrace(
+                requestedModel, actualModel, result.provider(), effFallbackReason,
+                sunset.reasonCode(), queryExpanded, checked.dedupedCount(),
+                checked.crossCheckedCount(), checked.conflictDetected(),
+                checked.freshnessChecked(), reexplored);
+        GeminiFlashSearchAugmenter.emitToTraceStore(augTrace);
+
+        Map<String, Object> trace = new LinkedHashMap<>();
+        trace.put("stages", List.copyOf(stages));
+        trace.put("groundingObserved", Boolean.TRUE.equals(result.trace().get("groundingObserved")));
+        if (requestedModel != null && !requestedModel.isBlank()) trace.put("requestedModel", requestedModel);
+        if (actualModel != null) trace.put("observedModel", actualModel);
+        if (effFallbackReason != null && !effFallbackReason.isBlank()) trace.put("fallbackReason", effFallbackReason);
+        trace.put("transitionState", sunset.reasonCode());
+        trace.put("dedupedCount", checked.dedupedCount());
+        trace.put("crossCheckedCount", checked.crossCheckedCount());
+        trace.put("conflictDetected", checked.conflictDetected());
+        trace.put("freshnessChecked", checked.freshnessChecked());
+        trace.put("freshnessState", checked.freshnessState());
+        trace.put("reexplored", reexplored);
+
         return new AgentResult("gemini-search", "gemini".equals(result.provider()) ? "OK" : "PARTIAL",
-                result.text(), result.citations(), result.provider(), result.model(), elapsed(start),
-                result.reasonCode(), Map.of("stages", List.copyOf(stages), "groundingObserved",
-                        Boolean.TRUE.equals(result.trace().get("groundingObserved"))));
+                result.text(), checked.citations(), result.provider(), actualModel, elapsed(start),
+                result.reasonCode(), Map.copyOf(trace));
     }
 
     private static Duration remaining(long deadline) {

@@ -650,7 +650,16 @@ public class ChatWorkflow {
     private org.springframework.beans.factory.ObjectProvider<com.example.lms.agent.context.AgentDbContextProvider> agentDbContextProviderProvider;
     @Autowired(required = false)
     private com.example.lms.learning.gemini.GeminiGateway geminiGateway;
-    private final ChatSearchRescueRouter searchRescueRouter = new ChatSearchRescueRouter(java.time.Clock.systemUTC());
+    private volatile ChatSearchRescueRouter searchRescueRouter;
+
+    private ChatSearchRescueRouter rescueRouter() {
+        ChatSearchRescueRouter current = searchRescueRouter;
+        if (current == null) {
+            current = new ChatSearchRescueRouter(java.time.Clock.systemUTC(), env);
+            searchRescueRouter = current;
+        }
+        return current;
+    }
     /** In-flight cancel flags per session (best-effort) */
     private final ConcurrentHashMap<Long, AtomicBoolean> cancelFlags = new ConcurrentHashMap<>();
 
@@ -3490,7 +3499,9 @@ public class ChatWorkflow {
                     || com.example.lms.service.rag.SelfAskSearchBudget.needsExpansion(finalQuery, rescueEvidence);
             var rescueBudget = TimeBudgetContext.get();
             LongSupplier remaining = rescueBudget == null ? () -> Long.MAX_VALUE : rescueBudget::remainingMillis;
-            googleSearchRescue = searchRescueRouter.searchGemini(geminiGateway, userQuery, finalQuery, needed, remaining);
+            ChatSearchRescueRouter router = rescueRouter();
+            TraceStore.put("search.rescue.grokSunsetState", router.grokSunsetEvaluation().reasonCode());
+            googleSearchRescue = router.searchGemini(geminiGateway, userQuery, finalQuery, needed, remaining);
             throwIfCancelled(sessionIdLong);
         }
         // Freeze the main route before projecting context and output budgets.

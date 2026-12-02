@@ -29,6 +29,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -608,8 +609,8 @@ def execute_codex_sol(
     # Prepare session artifact folder
     ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     safe_action = "".join(c if (c.isalnum() or c in "-_") else "-" for c in action.strip().lower())
-    session_dir = HANDOFF_ROOT / f"{ts}-{safe_action}"
-    session_dir.mkdir(parents=True, exist_ok=True)
+    HANDOFF_ROOT.mkdir(parents=True, exist_ok=True)
+    session_dir = Path(tempfile.mkdtemp(prefix=f"{ts}-{safe_action}-", dir=HANDOFF_ROOT))
 
     output_last_file = session_dir / "last_message.md"
     events_file = session_dir / "events.jsonl"
@@ -698,6 +699,7 @@ def execute_codex_sol(
             return {
                 "ok": False,
                 "reason": f"timeout_after_{timeout_sec}s",
+                "timedOut": True,
                 "model": model,
                 "observedModel": observed_model,
                 "effort": resolved_effort,

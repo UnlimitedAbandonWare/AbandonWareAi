@@ -183,6 +183,12 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             "relationReasoning.supportSearch", "relationReasoning.refuteSearch", "relationReasoning.searchMillis",
             "relationReasoning.connection1", "relationReasoning.connection2",
             "relationReasoning.connection3", "relationReasoning.connection4",
+            "search.augment.requestedModel", "search.augment.actualModel", "search.augment.provider",
+            "search.augment.fallbackReason", "search.augment.transitionState", "search.augment.queryExpanded",
+            "search.augment.dedupedCount", "search.augment.crossCheckedCount", "search.augment.freshnessChecked",
+            "search.augment.reexplored",
+            "search.rescue.requestedModel", "search.rescue.actualModel", "search.rescue.provider",
+            "search.rescue.fallbackReason", "search.rescue.grokSunsetState",
             "inputTokens", "outputTokens", "totalTokens", "serverElapsedMs");
     private static final List<String> RETRIEVAL_PHASE_FACTS = List.of(
             "web.codex.latencyMs", "chat.search.originalQueryLen", "chat.search.transformedQueryLen",
@@ -215,8 +221,10 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             "rag.evidence.promotion.citationGateSoftPassed",
             "chatApi.web.prefetch.identityMatch", "webSearch.prefetch.identityMatch",
             "web.evidenceSupplier.planAllowed", "web.evidenceSupplier.budgetAllowed",
-            "webSearch.queryAliasDenied", "chat.search.light.requested", "chat.search.queryPlanReused");
+            "webSearch.queryAliasDenied", "chat.search.light.requested", "chat.search.queryPlanReused",
+            "search.augment.queryExpanded", "search.augment.freshnessChecked", "search.augment.reexplored");
     private static final Set<String> TYPED_LONG_FACTS = Set.of(
+            "search.augment.dedupedCount", "search.augment.crossCheckedCount",
             "web.reconcile.sameUrlGroups", "web.reconcile.exactDedupedCount", "web.reconcile.paraphraseDedupedCount",
             "web.reconcile.updatedSlotCount", "web.reconcile.complementaryCount", "web.reconcile.conflictCount",
             "web.reconcile.olderRejectedCount", "web.reconcile.corroboratedCount", "web.reconcile.elapsedMs",

@@ -7,6 +7,8 @@ and publishes selected index entries without disturbing foreign staging.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import errno
 import hashlib
 import inspect
 import json
@@ -24,6 +26,7 @@ SCHEMA = "awx.git-ship-concurrency.v1"
 SHIP_LOCK_REL = "var/codex-assist-git-ship/ship.lock"
 DAILY_LOCK_REL = "var/git-autocommit/daily.lock"
 LOCK_PATHS = (SHIP_LOCK_REL, DAILY_LOCK_REL)
+_PROCESS_ACTIVE_LOCKS: dict[tuple[str, str], int] = {}
 LOCK_PREFIX = b"awx-ship-concurrency-lock-v1:"
 SAFE_ENV = {
     "GIT_TERMINAL_PROMPT": "0",
@@ -38,6 +41,12 @@ if str(SCRIPT_DIR) not in sys.path:
 class ShipLockTimeout(TimeoutError):
     """ship.lock/daily.lock could not be acquired inside the timeout."""
 
+    def __init__(self, message="", *, lock_path=None, category=None, diagnostics=None):
+        super().__init__(message)
+        self.lock_path = lock_path
+        self.category = category
+        self.diagnostics = diagnostics
+
 
 class GitConcurrencyError(Exception):
     """Bounded concurrency-helper failure with a public reason code."""
@@ -48,41 +57,67 @@ class GitConcurrencyError(Exception):
         self.details = details
 
 
-def _open_lock_file(path: Path):
-    if os.name == "nt":
-        import ctypes
-        from ctypes import wintypes
-        import msvcrt
+def _lock_root_key(root: Path) -> str:
+    return os.path.normcase(str(root))
 
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        create_file = kernel32.CreateFileW
-        create_file.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
-                                wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
-                                wintypes.HANDLE)
-        create_file.restype = wintypes.HANDLE
-        handle = create_file(str(path), 0x80000000 | 0x40000000, 0, None, 4, 0x80, None)
-        invalid = ctypes.c_void_p(-1).value
-        if handle in (None, 0, invalid):
+
+def _assert_regular_lock_target(path: Path) -> None:
+    if os.path.lexists(path) and (_has_reparse_bit(path) or not path.is_file()):
+        raise PermissionError(f"linked-or-unsafe-lock-path:{path}")
+
+
+def _open_windows_fd(path, access, sharing, disposition, flags, *, follow_reparse=False):
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                            wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    create_file.restype = wintypes.HANDLE
+    set_handle_information = kernel32.SetHandleInformation
+    set_handle_information.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD)
+    set_handle_information.restype = wintypes.BOOL
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = (wintypes.HANDLE,)
+    attrs = 0x80 if follow_reparse else (0x80 | 0x00200000)
+    handle = create_file(str(path), access, sharing, None, disposition, attrs, None)
+    if handle in (None, 0, ctypes.c_void_p(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if not set_handle_information(handle, 1, 0):
             raise ctypes.WinError(ctypes.get_last_error())
-        try:
-            fd = msvcrt.open_osfhandle(handle, os.O_RDWR)
-        except OSError:
-            kernel32.CloseHandle(handle)
-            raise
-        try:
-            return os.fdopen(fd, "r+b")
-        except OSError:
+        return msvcrt.open_osfhandle(handle, flags | getattr(os, "O_NOINHERIT", 0))
+    except (OSError, ValueError):
+        close_handle(handle)
+        raise
+
+
+def _fdopen_noninheritable(fd, mode):
+    try:
+        os.set_inheritable(fd, False)
+        return os.fdopen(fd, mode)
+    except (OSError, ValueError):
+        os.close(fd)
+        raise
+
+
+def _open_lock_file(path: Path):
+    _assert_regular_lock_target(path)
+    if os.name == "nt":
+        # FILE_SHARE_READ keeps the PowerShell FileShare.None writer excluded.
+        fd = _open_windows_fd(path, 0x80000000 | 0x40000000, 0x00000001, 4, os.O_RDWR)
+        if _has_reparse_bit(path):
             os.close(fd)
-            raise
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
-    return os.fdopen(fd, "r+b")
+            raise PermissionError(f"linked-or-unsafe-lock-path:{path}")
+    else:
+        open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(path, open_flags, 0o666)
+    return _fdopen_noninheritable(fd, "r+b")
 
 
 def _lock_one_byte(handle) -> None:
-    handle.seek(0, os.SEEK_END)
-    if handle.tell() < 1:
-        handle.write(b"\0")
-        handle.flush()
     handle.seek(0)
     if os.name == "nt":
         import msvcrt
@@ -105,6 +140,196 @@ def _unlock_one_byte(handle) -> None:
         pass
 
 
+def owner_sidecar_path(lock_path: Path) -> Path:
+    return Path(f"{lock_path}.owner.json")
+
+
+def _utc_now():
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def replace_metadata(temporary: Path, target: Path) -> None:
+    """Publish an atomic snapshot, allowing brief read handles to drain on Windows."""
+    deadline = time.monotonic() + 0.2
+    while True:
+        try:
+            os.replace(temporary, target)
+            return
+        except OSError as exc:
+            if os.name != "nt" or getattr(exc, "winerror", None) not in (5, 32, 33):
+                raise
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+
+
+def _atomic_owner_write(path, owner):
+    sidecar = owner_sidecar_path(path)
+    _assert_regular_lock_target(sidecar)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False,
+                                         prefix=sidecar.name + ".", dir=path.parent) as handle:
+            temporary = Path(handle.name)
+            json.dump(owner, handle, separators=(",", ":"))
+        replace_metadata(temporary, sidecar)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _read_owner(path, handle=None):
+    sidecar = owner_sidecar_path(path)
+    try:
+        if os.path.lexists(sidecar) and (_has_reparse_bit(sidecar) or not sidecar.is_file()):
+            return {}
+        if os.name == "nt":
+            # Permit other readers and the native scheduler's metadata operations.
+            fd = _open_windows_fd(sidecar, 0x80000000, 7, 3, os.O_RDONLY)
+            with _fdopen_noninheritable(fd, "rb") as reader:
+                owner = json.load(reader)
+        else:
+            owner = json.loads(sidecar.read_bytes())
+        return owner if isinstance(owner, dict) else {}
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        return {}
+    try:
+        _assert_regular_lock_target(path)
+        if handle is None:
+            if os.name == "nt":
+                fd = _open_windows_fd(path, 0x80000000, 7, 3, os.O_RDONLY)
+            else:
+                fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with _fdopen_noninheritable(fd, "rb") as reader:
+                owner = json.load(reader)
+        else:
+            handle.seek(0)
+            owner = json.loads(handle.read())
+        return owner if isinstance(owner, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _positive_int(value):
+    try:
+        value = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if value > 0 else None
+
+
+def _owner_state(owner):
+    pid = _positive_int(owner.get("pid"))
+    if (pid is None or owner.get("releasedAtUtc") is not None
+            or (owner.get("hostHash") and owner["hostHash"] != _machine_host_hash())):
+        return "unknown"
+    state, start = _pid_state(pid)
+    recorded = _positive_int(owner.get("pidStart"))
+    if state == "exited" or (state == "alive" and recorded and start and recorded != start):
+        return "dead"
+    if state != "alive":
+        return "unknown"
+    if (recorded and start == recorded) or (os.name != "nt" and recorded is None and start is None):
+        return "alive"
+    try:
+        acquired = datetime.fromisoformat(owner["acquiredAtUtc"].replace("Z", "+00:00"))
+        if 0 <= (datetime.now(timezone.utc) - acquired).total_seconds() <= 2:
+            return "alive"
+    except (KeyError, AttributeError, TypeError, ValueError):
+        pass
+    return "unknown"
+
+
+def _lock_diagnostics(rel, owner, *, contended=False, contended_s=0.0, waited_s=0.0, category=None):
+    pid = _positive_int(owner.get("pid"))
+    if category is None:
+        state = _owner_state(owner)
+        if contended:
+            if state == "alive" and pid != os.getpid():
+                category = "active_owner"
+            elif state == "dead" and contended_s >= 3.0:
+                category = "lingering_child_handle"
+            else:
+                category = "sharing_violation"
+        elif state == "dead" and pid != os.getpid():
+            category = "orphan_lock"
+    return {"lockPath": rel, "category": category, "ownerPid": pid,
+            "ownerStage": owner.get("stage"), "ownerAcquiredAtUtc": owner.get("acquiredAtUtc"),
+            "waitedSeconds": round(waited_s, 3)}
+
+
+def _permission_denied(exc, *, locking=False):
+    winerror = getattr(exc, "winerror", None)
+    if winerror in (32, 33):
+        return False
+    if winerror == 5 or isinstance(exc, IsADirectoryError):
+        return True
+    # msvcrt.locking can report contention as EACCES without a Win32 code.
+    return isinstance(exc, PermissionError) and (os.name != "nt" or not locking)
+
+
+def _try_lock(path):
+    try:
+        handle = _open_lock_file(path)
+    except OSError as exc:
+        if _permission_denied(exc):
+            return None, "permission_denied"
+        if getattr(exc, "winerror", None) in (32, 33):
+            return None, "sharing_violation"
+        raise
+    try:
+        _lock_one_byte(handle)
+    except OSError as exc:
+        handle.close()
+        if _permission_denied(exc, locking=True):
+            return None, "permission_denied"
+        if (getattr(exc, "winerror", None) in (None, 32, 33)
+                and getattr(exc, "errno", None) in (None, errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK)):
+            return None, "sharing_violation"
+        raise
+    return handle, None
+
+
+def inspect_lock_state(root, rel):
+    """Probe the OS lock and report owner metadata without changing it."""
+    root = Path(root).resolve()
+    path = root / rel
+    if _PROCESS_ACTIVE_LOCKS.get((_lock_root_key(root), rel)) == os.getpid():
+        return _lock_diagnostics(rel, {**_read_owner(path), "pid": os.getpid()},
+                                 category="same_process_duplicate")
+    try:
+        exists = path.exists()
+    except OSError as exc:
+        if not _permission_denied(exc):
+            raise
+        return _lock_diagnostics(rel, _read_owner(path), category="permission_denied")
+    if not exists:
+        return _lock_diagnostics(rel, {}, category=None)
+    handle, failure = _try_lock(path)
+    try:
+        return _lock_diagnostics(rel, _read_owner(path, handle),
+                                 contended=failure == "sharing_violation",
+                                 category="permission_denied" if failure == "permission_denied" else None)
+    finally:
+        if handle is not None:
+            _unlock_one_byte(handle)
+            handle.close()
+
+
+def inspect_locks(root):
+    """Return diagnostics for the first lock that currently blocks acquisition."""
+    fallback = {}
+    for rel in LOCK_PATHS:
+        diag = inspect_lock_state(root, rel)
+        if diag["category"] not in (None, "orphan_lock"):
+            return diag
+        if not fallback or (fallback["category"] is None and diag["category"] == "orphan_lock"):
+            fallback = diag
+    return fallback
+
+
 class ShipLock:
     """Cross-process mutex covering both the interactive ship lane and daily lane."""
 
@@ -114,72 +339,151 @@ class ShipLock:
         self.paths = tuple(self.root / rel for rel in LOCK_PATHS)
         self.handles = []
         self.acquired = False
+        self._acquiring = False
+        self._owners = {}
+        self.waited_s = 0.0
+        self.recovered_orphans = []
+        self.stage = "lock"
+        self.wait_report_interval_s = 5.0
+        self.on_wait = None
+        self.mode = "one-click"
+        self.agent = "git-ship-easy"
+        self.command = None
 
-    def _write_owner_metadata(self, handle, rel: str) -> None:
-        payload = json.dumps({
-            "schemaVersion": SCHEMA,
-            "pid": os.getpid(),
-            "path": rel,
-            "acquiredAtUtc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        }, separators=(",", ":")).encode("utf-8")
+    def configure(self, *, on_wait=None, wait_report_interval_s: float = 5.0,
+                  stage: str = "lock", mode: str = "one-click", agent: str = "git-ship-easy",
+                  command: str | None = None):
+        self.on_wait = on_wait
+        self.wait_report_interval_s = max(0.0, float(wait_report_interval_s))
+        self.stage, self.mode, self.agent, self.command = stage, mode, agent, command
+        return self
+
+    def _write_owner_metadata(self, handle, rel, path):
+        previous = _read_owner(path, handle)
+        pid = _positive_int(previous.get("pid"))
+        if pid != os.getpid() and _owner_state(previous) == "dead":
+            self.recovered_orphans.append({"lockPath": rel, "deadPid": pid,
+                                           "deadPidStart": previous.get("pidStart"),
+                                           "acquiredAtUtc": previous.get("acquiredAtUtc"),
+                                           "previousStage": previous.get("stage")})
+        now = _utc_now()
+        owner = {"schemaVersion": SCHEMA, "path": rel, "pid": os.getpid(),
+                 "pidStart": _current_process_start(), "hostHash": _machine_host_hash(),
+                 "agent": self.agent, "mode": self.mode, "command": self.command,
+                 "stage": self.stage, "acquiredAtUtc": now, "heartbeatAtUtc": now,
+                 "releasedAtUtc": None}
+        payload = json.dumps(owner, separators=(",", ":")).encode("utf-8")
+        _atomic_owner_write(path, owner)
+        self._owners[rel] = owner
         handle.seek(0)
         handle.write(payload)
         handle.truncate()
         handle.flush()
         os.fsync(handle.fileno())
 
-    def acquire(self):
-        if self.acquired:
-            return self
-        deadline = time.monotonic() + self.timeout_s
-        acquired = []
-        try:
-            for rel, path in zip(LOCK_PATHS, self.paths):
-                path.parent.mkdir(parents=True, exist_ok=True)
-                while True:
-                    try:
-                        handle = _open_lock_file(path)
-                        break
-                    except OSError:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise ShipLockTimeout(f"ship-lock-timeout:{rel}")
-                        time.sleep(min(0.05, remaining))
-                while True:
-                    try:
-                        _lock_one_byte(handle)
-                        break
-                    except OSError:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            handle.close()
-                            raise ShipLockTimeout(f"ship-lock-timeout:{rel}")
-                        time.sleep(min(0.05, remaining))
-                try:
-                    self._write_owner_metadata(handle, rel)
-                except OSError:
-                    _unlock_one_byte(handle)
-                    handle.close()
-                    raise
-                acquired.append(handle)
-            self.handles = acquired
-            self.acquired = True
-            return self
-        except Exception:
-            for handle in reversed(acquired):
-                _unlock_one_byte(handle)
-                handle.close()
-            self.handles = []
-            self.acquired = False
-            raise
+    def _acquire_path(self, rel, path, started, pending_handles, pending_owners):
+        key = (_lock_root_key(self.root), rel)
+        contention_started = None
+        next_report = started
+        deadline = started + self.timeout_s
+        path.parent.mkdir(parents=True, exist_ok=True)
+        while True:
+            if _PROCESS_ACTIVE_LOCKS.get(key) == os.getpid():
+                diag = _lock_diagnostics(rel, {**_read_owner(path), "pid": os.getpid()}, waited_s=self.waited_s,
+                                         category="same_process_duplicate")
+                raise ShipLockTimeout(f"same-process-duplicate-lock:{rel}", lock_path=rel,
+                                      category=diag["category"], diagnostics=diag)
+            handle, failure = _try_lock(path)
+            if handle is not None:
+                pending_handles.append((rel, key, handle))
+                _PROCESS_ACTIVE_LOCKS[key] = os.getpid()
+                if contention_started is not None:
+                    self.waited_s = time.monotonic() - started
+                self._write_owner_metadata(handle, rel, path)
+                pending_owners[rel] = self._owners[rel]
+                return
+            if failure == "permission_denied":
+                raise PermissionError(path)
+            now = time.monotonic()
+            if contention_started is None:
+                contention_started = now
+            contended_s = now - contention_started
+            self.waited_s = now - started
+            diag = _lock_diagnostics(rel, _read_owner(path), contended=True,
+                                     contended_s=contended_s, waited_s=self.waited_s)
+            category = diag["category"]
+            lingering = category == "lingering_child_handle"
+            stop_at = min(deadline, contention_started + 4.0) if lingering else deadline
+            if self.on_wait is not None and now >= next_report and now < stop_at:
+                self.on_wait(diag)
+                next_report = now + self.wait_report_interval_s
+            if now >= stop_at:
+                reason = "ship-lock-lingering-handle" if lingering else "ship-lock-timeout"
+                raise ShipLockTimeout(f"{reason}:{rel}", lock_path=rel,
+                                      category=category, diagnostics=diag)
+            time.sleep(min(0.05, stop_at - now))
 
-    def release(self) -> None:
-        for handle in reversed(self.handles):
+    def _release_entries(self, entries, owners_map):
+        for rel, key, handle in reversed(entries):
+            owner = owners_map.pop(rel, None)
+            if owner is not None:
+                now = _utc_now()
+                owner.update(stage="released", releasedAtUtc=now, heartbeatAtUtc=now)
+                try:
+                    _atomic_owner_write(self.root / rel, owner)
+                except OSError:
+                    pass
+            _PROCESS_ACTIVE_LOCKS.pop(key, None)
             _unlock_one_byte(handle)
             try:
                 handle.close()
             except OSError:
                 pass
+
+    def acquire(self):
+        if self.acquired or self._acquiring:
+            rel = LOCK_PATHS[0]
+            diag = _lock_diagnostics(rel, {**_read_owner(self.root / rel), "pid": os.getpid()},
+                                     waited_s=self.waited_s, category="same_process_duplicate")
+            raise ShipLockTimeout(f"same-process-duplicate-lock:{rel}", lock_path=rel,
+                                  category="same_process_duplicate", diagnostics=diag)
+        started = time.monotonic()
+        self.waited_s = 0.0
+        self.recovered_orphans = []
+        self._acquiring = True
+        pending_handles = []
+        pending_owners = {}
+        try:
+            for rel, path in zip(LOCK_PATHS, self.paths):
+                try:
+                    self._acquire_path(rel, path, started, pending_handles, pending_owners)
+                except OSError as exc:
+                    if not _permission_denied(exc):
+                        raise
+                    diag = _lock_diagnostics(rel, _read_owner(path), waited_s=self.waited_s,
+                                             category="permission_denied")
+                    raise GitConcurrencyError("ship-lock-permission-denied", lockPath=rel,
+                                              category="permission_denied", diagnostics=diag) from exc
+            self.handles = [handle for _rel, _key, handle in pending_handles]
+            self.acquired = True
+            return self
+        except BaseException:
+            self._release_entries(pending_handles, self._owners)
+            raise
+        finally:
+            self._acquiring = False
+
+    def update_stage(self, stage: str) -> None:
+        self.stage = stage
+        now = _utc_now()
+        for rel, owner in self._owners.items():
+            owner.update(stage=stage, heartbeatAtUtc=now)
+            _atomic_owner_write(self.root / rel, owner)
+
+    def release(self) -> None:
+        entries = [(rel, (_lock_root_key(self.root), rel), handle)
+                   for rel, handle in zip(LOCK_PATHS, self.handles)]
+        self._release_entries(entries, self._owners)
         self.handles = []
         self.acquired = False
 
@@ -282,12 +586,17 @@ def _machine_host_hash() -> str:
 
 
 def _pid_state(pid: int):
+    pid = _positive_int(pid)
+    if pid is None:
+        return "unknown", None
     try:
         import central_exec_coordinator as coord
         return coord.pid_state(pid)
     except Exception:
+        if os.name == "nt":
+            return "unknown", None
         try:
-            os.kill(int(pid), 0)
+            os.kill(pid, 0)
         except ProcessLookupError:
             return "exited", None
         except PermissionError:
@@ -431,6 +740,12 @@ def load_unified_ownership(root, task_id=None, agent=None, timeout=20) -> dict:
         auth = central.get("portAuth") or {}
         fence = bool(auth.get("fenceWriters") and (not task_id or auth.get("worker") != agent))
         if fence:
+            result["writerFence"] = True
+            result["fenceOwner"] = {"worker": auth.get("worker"), "pid": auth.get("pid"),
+                                    "pidStart": auth.get("pidStart"),
+                                    "hostHash": auth.get("hostHash"),
+                                    "acquiredAtUtc": auth.get("acquiredAt"),
+                                    "expiresAtUtc": auth.get("expiresAt")}
             raise GitConcurrencyError("coordinator-writer-fence")
         if time.monotonic() - started > max(0.1, float(timeout)):
             raise GitConcurrencyError("ownership-timeout")
@@ -457,6 +772,35 @@ def load_unified_ownership(root, task_id=None, agent=None, timeout=20) -> dict:
     except Exception as exc:
         result.update(state="ownership-unavailable", error=type(exc).__name__)
     return result
+
+
+def wait_for_ownership(root, ownership_fn, *, timeout_s: float = 120.0, poll_s: float = 2.0,
+                       on_wait=None) -> dict:
+    """Wait only for a writer fence held by an observed live process on this host."""
+    deadline = time.monotonic() + timeout_s
+    own = ownership_fn(root)
+    while not own.get("ok") and own.get("state") == "coordinator-writer-fence":
+        remaining = deadline - time.monotonic()
+        owner = own.get("fenceOwner")
+        if remaining <= 0 or not isinstance(owner, dict):
+            break
+        owner_host = owner.get("hostHash")
+        if not owner_host or owner_host != _machine_host_hash():
+            break
+        pid = _positive_int(owner.get("pid"))
+        if pid is None:
+            break
+        state, ticks = _pid_state(pid)
+        if state != "alive":
+            break
+        recorded_start = _positive_int(owner.get("pidStart"))
+        if recorded_start is None or ticks is None or int(ticks) != recorded_start:
+            break
+        if on_wait is not None:
+            on_wait(own)
+        time.sleep(min(max(0.0, poll_s), remaining))
+        own = ownership_fn(root)
+    return own
 
 
 def _git_exe(g) -> str:
@@ -591,6 +935,80 @@ def _prepare_candidate(g, root, index_file, old_head: str | None, paths: list[st
     return entries
 
 
+def _run_isolated_staged_guard(g, root: Path, index_file: Path, staged_paths: list[str]) -> list[dict]:
+    if not staged_paths:
+        return []
+    by_hash = {}
+    for path in staged_paths:
+        try:
+            raw = path.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise GitConcurrencyError("isolated-guard-path-unencodable") from exc
+        by_hash[hashlib.sha256(raw).hexdigest()] = path
+    import git_ship as ship
+    if not ship.GUARD_SCRIPT.is_file():
+        raise GitConcurrencyError("isolated-guard-missing")
+    env = _git_env(index_file)
+    exe_path = Path(_git_exe(g))
+    if exe_path.is_absolute() and exe_path.is_file():
+        env["PATH"] = str(exe_path.parent) + os.pathsep + env.get("PATH", "")
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-B", str(ship.GUARD_SCRIPT), "--root", str(root)],
+            env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=120, check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise GitConcurrencyError("isolated-guard-timeout") from exc
+    except OSError as exc:
+        raise GitConcurrencyError("isolated-guard-unavailable") from exc
+    if proc.returncode not in (0, 1):
+        raise GitConcurrencyError("isolated-guard-failed")
+    try:
+        lines = [line for line in proc.stdout.splitlines() if line.strip()]
+        verdict = json.loads(lines[-1])
+    except (IndexError, ValueError) as exc:
+        raise GitConcurrencyError("isolated-guard-output-unreadable") from exc
+    if not isinstance(verdict, dict):
+        raise GitConcurrencyError("isolated-guard-output-unreadable")
+    ok_val = verdict.get("ok")
+    if type(ok_val) is not bool:
+        raise GitConcurrencyError("isolated-guard-output-unreadable")
+    if proc.returncode == 0:
+        raw_findings = verdict.get("findings")
+        if (ok_val is not True or verdict.get("schema") != "awx.git-staged-scan.v1"
+                or not isinstance(raw_findings, list) or raw_findings):
+            raise GitConcurrencyError("isolated-guard-output-unreadable")
+        return []
+    if ok_val is True:
+        raise GitConcurrencyError("isolated-guard-failed")
+    if "findings" not in verdict and "schema" not in verdict:
+        reason = verdict.get("reason")
+        clean_reason = reason.strip() if isinstance(reason, str) else ""
+        if clean_reason and re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", clean_reason):
+            raise GitConcurrencyError(clean_reason)
+        raise GitConcurrencyError("isolated-guard-failed")
+    raw_findings = verdict.get("findings")
+    if (verdict.get("schema") != "awx.git-staged-scan.v1"
+            or not isinstance(raw_findings, list) or not raw_findings):
+        raise GitConcurrencyError("isolated-guard-output-unreadable")
+    mapped = []
+    for item in raw_findings:
+        if not isinstance(item, dict):
+            raise GitConcurrencyError("isolated-guard-output-unreadable")
+        path_hash = item.get("pathHash")
+        if not isinstance(path_hash, str) or not HEX64.fullmatch(path_hash):
+            raise GitConcurrencyError("isolated-guard-path-unresolved")
+        path = by_hash.get(path_hash.lower())
+        if path is None:
+            raise GitConcurrencyError("isolated-guard-path-unresolved")
+        raw_rule = item.get("rule")
+        if not isinstance(raw_rule, str) or not raw_rule.strip():
+            raise GitConcurrencyError("isolated-guard-output-unreadable")
+        mapped.append({"path": path, "rule": raw_rule.strip()})
+    return mapped
+
+
 def scan_in_isolated_index(g, root, paths, max_mb: float = 2.0) -> dict:
     """Scan HEAD+selected worktree paths in a temporary index, never .git/index."""
     root = Path(root).resolve()
@@ -598,7 +1016,7 @@ def scan_in_isolated_index(g, root, paths, max_mb: float = 2.0) -> dict:
         selected = normalize_repo_paths(paths)
     except ValueError as exc:
         return {"ok": False, "reason": "invalid-selected-path", "error": str(exc),
-                "counts": {"real": 0, "fake": 0, "word": 0}, "findings": [], "junk": []}
+                "counts": {"real": 0, "fake": 0, "word": 0}, "findings": [], "junk": [], "guard": []}
     try:
         import git_ship as ship
         with tempfile.TemporaryDirectory(prefix="awx-ship-scan-index-") as tmp:
@@ -616,14 +1034,17 @@ def scan_in_isolated_index(g, root, paths, max_mb: float = 2.0) -> dict:
                                          index_file=index_file)
             staged_paths = sorted((item.decode("utf-8", "surrogateescape")
                                    for item in _paths_from_nul(staged_data)), key=str.casefold)
+            guard = _run_isolated_staged_guard(g, root, index_file, staged_paths)
             return {
-                "ok": counts["real"] == 0,
+                "ok": counts["real"] == 0 and not guard,
                 "schemaVersion": SCHEMA,
                 "scope": "isolated-index",
                 "counts": counts,
                 "findings": findings,
                 "junk": junk,
                 "junkCount": len(junk),
+                "guard": guard,
+                "guardCount": len(guard),
                 "stagedPaths": staged_paths,
                 "selectedPaths": selected,
                 "isolatedIndex": True,
@@ -631,10 +1052,10 @@ def scan_in_isolated_index(g, root, paths, max_mb: float = 2.0) -> dict:
             }
     except GitConcurrencyError as exc:
         return {"ok": False, "reason": exc.reason, "error": exc.reason,
-                "counts": {"real": 0, "fake": 0, "word": 0}, "findings": [], "junk": []}
+                "counts": {"real": 0, "fake": 0, "word": 0}, "findings": [], "junk": [], "guard": []}
     except Exception as exc:
         return {"ok": False, "reason": "isolated-scan-failed", "error": type(exc).__name__,
-                "counts": {"real": 0, "fake": 0, "word": 0}, "findings": [], "junk": []}
+                "counts": {"real": 0, "fake": 0, "word": 0}, "findings": [], "junk": [], "guard": []}
 
 
 def _current_process_start():

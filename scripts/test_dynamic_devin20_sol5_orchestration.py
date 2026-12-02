@@ -107,6 +107,31 @@ def test_rate_limit_no_retry_reroutes_to_sol62_and_defers_leaf(env):
     assert rec["executor"] == "sol-6.2" and rec["retryAllowed"] is False
 
 
+@pytest.mark.parametrize(("observed", "eligible"), [
+    ({"state": "PENDING", "terminal": False, "holdSeconds": 900}, False),
+    ({"state": "UNKNOWN"}, False),
+    ({"state": "DELIVERY_UNKNOWN", "terminal": True}, False),
+    ({"state": "FAILED", "terminal": True, "awaitingLatePublication": True}, False),
+    ({"state": "DONE", "terminal": True, "returned": True, "accepted": False}, False),
+    ({"state": "FAILED", "terminal": True, "run_id": "different"}, False),
+    ({"state": "BLOCKED", "terminal": True, "reason": "stale_pending_expired"}, True),
+    ({"state": "FAILED", "terminal": True, "httpStatus": 429}, True),
+])
+def test_registered_devin_requires_exact_terminal_observation(observed, eligible):
+    job = {"run_id": "original", "worker": "critical", "stage": "ACCESS_HOLD"}
+    status = {"run_id": "original", **observed}
+    cap = {"effectiveModelCap": 0, "reason": "account_cooldown_wait"}
+    assert s62.classify_fallback_eligibility(job, status, {}, cap)["eligible"] is eligible
+
+
+def test_native_acceptance_keeps_devin_and_other_ready_work_can_use_sol():
+    cap = {"effectiveModelCap": 0, "reason": "account_cooldown_wait"}
+    native = {"worker": "native", "stage": "READY", "requireNativeDevin": True}
+    independent = {"worker": "independent", "stage": "READY"}
+    assert not s62.classify_fallback_eligibility(native, {}, {}, cap)["eligible"]
+    assert s62.classify_fallback_eligibility(independent, {}, {}, cap)["eligible"]
+
+
 # 4. Context pollution -> fresh Devin respawn first; second fail -> SOL 6.2 + patch/lease continuity
 def test_pollution_compacts_to_devin_first_then_escalates_sol62(env):
     manifest, run_dir = env.tmp / "manifest.json", env.tmp / "dd-run"
@@ -226,6 +251,7 @@ def test_devin_recovery_rebalances_ready_tasks_cleanly(env):
         handoff_only=False, take_handoff=False, handoff_ref=None, instruction_ref=None,
         sol_review=None, sol_on_rate_limit=False, auto_sol_fallback=True, max_sol_fallback=4, dynamic_sol_pool=True,
         _devin_capacity_fn=lambda: {"effectiveModelCap": 8, "reason": "canonical_ramp"},
+        _host_resources_fn=lambda: {"cpuPercent": 20.0, "freeRamGB": 24.0},
     )
     st = progress.tick(manifest, args, FakeFleet)
     assert st["jobs"]["t-sol"]["stage"] == "ACTIVE" and st["jobs"]["t-sol"]["executor"] == "sol62_fallback"

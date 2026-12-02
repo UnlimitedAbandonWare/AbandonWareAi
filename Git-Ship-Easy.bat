@@ -7,7 +7,9 @@ REM  ASCII-only on purpose: the .py prints the Korean text.
 REM ============================================================
 chcp 65001 >nul
 setlocal
+title Git-Ship-Easy
 set "PYTHONUTF8=1"
+set "PYTHONUNBUFFERED=1"
 set "PROJECT_ROOT=%~dp0"
 set "PROJECT_ROOT=%PROJECT_ROOT:~0,-1%"
 cd /d "%PROJECT_ROOT%"
@@ -24,6 +26,7 @@ set "AWX_GIT_EXE=%GITEXE%"
 set "SHIP_MODE="
 if "%~1"=="" if "%AWX_NONINTERACTIVE%"=="" set "SHIP_MODE=--one-click"
 if "%~1"=="" if "%AWX_NONINTERACTIVE%"=="0" set "SHIP_MODE=--one-click"
+if "%SHIP_MODE%"=="--one-click" echo [Git-Ship-Easy] Starting automatic GitHub sync...
 where py >nul 2>nul
 if %ERRORLEVEL%==0 (
   py -3 -B "%PROJECT_ROOT%\scripts\git_ship_easy.py" --git-exe "%GITEXE%" %SHIP_MODE% %*
