@@ -64,3 +64,11 @@ Meta의 키보드 조작을 확인하려면 `node .agents/skills/demo1-browser-q
 합성 검색 검사는 고정 자료를 대상으로 한다. 실제 웹 검색은 최신 공식 출처를 열어 원문을 대조하고, 실제 `/chat` 품질은 지원되는 Golden 브라우저에서 요청에 연결된 모델·근거·완료 증거와 함께 기록한다. `/assets/g2-display/`는 G2 웹 프리뷰다. Native Add Agent 연결, 공식 시뮬레이터, 안경 표시, 다바크의 실제 전화 마이크와 Buds3 소리는 해당 표면에서 관찰된 영수증이 있어야 검증 상태를 갱신한다. 소프트웨어 렌더링과 실제 출력 지연은 각각 기록한다.
 
 회귀 검사 `python -B .agents/skills/demo1-browser-quality/scripts/test_campaign.py`.
+
+## 영속 인증 재사용·비관리자 로컬 검증 연계
+
+일반 개발 홈페이지·대시보드나 로그인 유지가 필요한 브라우저 검증에는 공통 스킬 [demo1-vibe-browser-auth](../demo1-vibe-browser-auth/SKILL.md)를 함께 적용한다.
+
+- 로그인 유지가 필요한 경우 익명 컨텍스트 대신 `scripts/vibe_browser_session.py` 영속 프로필(`var/vibe-browser-profiles/<surface>`) 또는 `node scripts/codex_browser_agent.js --url-smoke <loopback-url> --user-data-dir var/vibe-browser-profiles/<surface> --browser-channel chrome`을 일반 사용자 권한(non-admin)으로 실행한다.
+- 실행 후 `scripts/browser_verify_receipt.py record/validate`로 검증 영수증을 남기며, `REAUTH_REQUIRED`·신규 권한·필수 보안 확인에만 사용자에게 요청한다.
+
