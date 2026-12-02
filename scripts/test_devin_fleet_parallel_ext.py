@@ -398,17 +398,17 @@ class CanonicalAdmissionTests(unittest.TestCase):
                     "finished": 8, "passed": 1, "limited": 4, "totalSec": 99999.0}}}
         with tempfile.TemporaryDirectory() as td:
             root, _bridge = self._host(td, snap, {"freeMaxConcurrent": 99})
-            cap = sup_helper.read_live_dispatcher_capacity(root / "devin-dispatch")
             dispatch = root / "devin-dispatch"
-            (dispatch / "dispatch.config.json").write_text(json.dumps({"freeMaxConcurrent": 20, "managedLocalModel": {
-                "model": "swe-2-1-max", "paidFallback": False, "freeUntilExclusive": "2020-01-01T00:00:00Z",
-            }}), encoding="utf-8")
-            expired = sup_helper.read_live_dispatcher_capacity(dispatch)
-            self.assertEqual((expired["effectiveModelCap"], expired["reason"]), (0, "free_window_expired_recheck_required"))
-        self.assertEqual(cap["ceiling"], 20)
-        self.assertEqual(cap["configuredCap"], 20)
-        self.assertEqual(cap["effectiveModelCap"], 7)
-        self.assertEqual(cap["reason"], "canonical_ramp")
+            cap = sup_helper.read_live_dispatcher_capacity(dispatch)
+            for model in ("swe-2-1-max", "swe-2-flash-max"):
+                policy = {"model": model, "paidFallback": False, "freeUntilExclusive": "2020-01-01T00:00:00Z"}
+                config = {"freeMaxConcurrent": 20, "managedLocalModel": policy}
+                (dispatch / "dispatch.config.json").write_text(json.dumps(config), encoding="utf-8")
+                expired = sup_helper.read_live_dispatcher_capacity(dispatch)
+                self.assertEqual((expired["model"], expired["effectiveModelCap"], expired["reason"]),
+                                 (model, 0, "free_window_expired_recheck_required"))
+        self.assertEqual((cap["ceiling"], cap["configuredCap"]), (20, 20))
+        self.assertEqual((cap["effectiveModelCap"], cap["reason"]), (7, "canonical_ramp"))
         self.assertEqual(sup_helper.canonical_free_ceiling({}), 3)
 
     def test_capacity_holds_for_cooldown_or_probe(self):

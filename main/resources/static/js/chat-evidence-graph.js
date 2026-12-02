@@ -50,7 +50,8 @@
     return filename || (url ? new URL(url).hostname.replace(/^www\./i, '') : '');
   }
   const citationBody = answer => answer.matches?.('.chat-answer-body') ? answer : answer.querySelector?.('.chat-answer-body');
-  const nonCitationContent = 'code,pre,button,.katex,.answer-math-inline,.answer-math-display,[data-tts-ignore]';
+  const nonCitationContent = 'code,pre,button,.katex,.answer-math-inline,.answer-math-display,'
+    + '[data-tts-ignore],[data-chat-citation-literal]';
   const sourceAppendixMarkdown = /\r?\n\r?\n---\r?\n### Sources\r?\n(?:- [^\r\n]+(?:\r?\n|$))+\s*$/;
   function sourceAppendixList(body) {
     const blocks = Array.from(body?.children || []).filter(block =>

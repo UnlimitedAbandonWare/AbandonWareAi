@@ -849,7 +849,7 @@ public class StandardPromptBuilder implements PromptBuilder {
             sb.append("### INSTRUCTIONS: Native Google Search is available for this turn. Use google_search to verify current/source-backed facts before answering. Answer briefly in the user's language. Do not include URLs or internal diagnostic labels in the final answer. If search provides no usable evidence, state uncertainty without claiming successful verification.\n");
         } else if (retrievalOffDirectMode) {
             sb.append("### INSTRUCTIONS: Retrieval is OFF for this turn. Answer direct ordinary chat and commands without requiring citations; use evidence_needed only for current/source-backed facts.\n");
-        } else if (ctx != null && ctx.unresolvedEntityIdentity() && !hasPromptEvidence(ctx)) {
+        } else if (ctx != null && ctx.unresolvedEntityIdentity() && !citableEvidenceAvailable) {
             sb.append(unresolvedEntityIdentityNoEvidenceInstructions(ctx));
         } else if (generalBackgroundAllowed) {
             sb.append("### INSTRUCTIONS: Answer the general question directly in the user's language. "
@@ -1137,9 +1137,12 @@ public class StandardPromptBuilder implements PromptBuilder {
     private static String unresolvedEntityIdentityNoEvidenceInstructions(PromptContext ctx) {
         String rawName = ctx == null ? "" : java.util.Objects.toString(ctx.unresolvedEntityName(), "").replaceAll("[\\r\\n]+", " ").strip();
         String subject = rawName.isBlank() ? "the requested name/term" : rawName;
-        return "### INSTRUCTIONS: External search and RAG returned no verifiable evidence for \"" + subject
-                + "\" in this turn. Do NOT commit to a single homonym, foreign-language dictionary translation, or fictional character/team solely from pretraining knowledge when the user's intended referent is ambiguous or unconfirmed. State concisely that verifiable search evidence could not be confirmed for \""
-                + subject + "\", and ask one brief clarifying question (e.g., whether they mean a specific person/artist, brand/service, work/character, or foreign-language word) without guessing unconfirmed attributes or citing URLs.\n";
+        return "### INSTRUCTIONS: The available sources give no verifiable evidence of the identity of \"" + subject
+                + "\". Do NOT commit to a single homonym, foreign-language dictionary translation, or fictional character/team "
+                + "solely from pretraining knowledge. State what cannot be confirmed in the user's language. "
+                + "An alternative spelling, alias, translation, or transcription may help explain the uncertainty; "
+                + "present these only as possibilities when useful. Ask one brief clarifying question, such as the original spelling "
+                + "or where the name appeared. Do not guess attributes, cite URLs, or claim that a search completed.\n";
     }
 
     private static void appendUnresolvedEntityDisambiguationRule(StringBuilder sb, PromptContext ctx) {

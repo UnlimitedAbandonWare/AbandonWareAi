@@ -199,6 +199,12 @@
             const raw = token.text || token.raw || "";
             return /^<!--[\s\S]*-->$/.test(raw.trim()) ? "" : escapeHtml(raw);
           },
+          text(token) {
+            if (token.type === "escape" && (token.text === "[" || token.text === "]")) {
+              return '<span data-chat-citation-literal>' + token.text + '</span>';
+            }
+            return false;
+          },
           image(token) {
             // A model-produced URL must not cause an automatic remote image request.
             const label = "이미지: " + (token.text || "링크");
@@ -208,7 +214,11 @@
         },
         extensions: [{
           name: "answerBlockMath", level: "block",
-          start(src) { const index = src.search(/\$\$|\\\[/); return index < 0 ? undefined : index; },
+          start(src) {
+            // Keep inline escapes intact. A backslash math delimiter starts a block only on its own line.
+            const index = src.search(/\$\$|\r?\n(?=\\\[)/);
+            return index < 0 ? undefined : index;
+          },
           tokenizer(src) {
             const match = /^(?:\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\])[ \t]*(?:\n|$)/.exec(src);
             return match ? mathToken(match[0], match[1] ?? match[2], true) : undefined;
@@ -261,7 +271,7 @@
         ALLOWED_TAGS: ["p", "br", "h1", "h2", "h3", "h4", "h5", "h6", "strong", "em",
           "del", "blockquote", "ul", "ol", "li", "pre", "code", "a", "hr",
           "table", "thead", "tbody", "tr", "th", "td", "span"],
-        ALLOWED_ATTR: ["href", "title", "start", "align", "data-chat-math"],
+        ALLOWED_ATTR: ["href", "title", "start", "align", "data-chat-math", "data-chat-citation-literal"],
         ALLOW_DATA_ATTR: false
       });
       for (const anchor of fragment.querySelectorAll("a")) {

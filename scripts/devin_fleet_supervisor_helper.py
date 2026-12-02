@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from devin_free_model_policy import managed_model_settings
+from devin_free_model_policy import DEFAULT_MANAGED_MODEL, managed_model_settings
 
 
 TERMINAL_STATES = frozenset({"DONE", "FAILED", "BLOCKED", "CANCELLED", "SKIPPED"})
@@ -479,13 +479,15 @@ def canonical_admission_status(snapshot: dict[str, Any], checked_at: datetime, m
     return account
 
 
-def read_live_dispatcher_capacity(dispatch_dir: Path | None = None, model: str = "swe-2-1-max") -> dict[str, Any]:
+def read_live_dispatcher_capacity(dispatch_dir: Path | None = None, model: str | None = None) -> dict[str, Any]:
     """Read canonical cooldown/ramp admission capacity; the dispatcher owns cap math."""
     base = Path(dispatch_dir) if dispatch_dir else DISPATCH_DIR_DEFAULT
     cd_path = base / "ratelimit-cooldown.json"
     config_path = base / "dispatch.config.json"
     cfg = _json_object_file(config_path)
     managed_model, free_until = managed_model_settings(config_path)
+    if model is None:
+        model = managed_model or DEFAULT_MANAGED_MODEL
     cd = _json_object_file(cd_path)
     ceiling = canonical_free_ceiling(cfg)
     now = datetime.now(timezone.utc)

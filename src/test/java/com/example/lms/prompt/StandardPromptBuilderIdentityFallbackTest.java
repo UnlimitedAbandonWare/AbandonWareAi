@@ -41,6 +41,24 @@ class StandardPromptBuilderIdentityFallbackTest {
     }
 
     @Test
+    void unresolvedIdentityWithOnlyUncitableCandidatesAsksForAClue() {
+        Content candidate = Content.from(TextSegment.from("The candidate contains an unrelated use of the name."));
+        var ctx = PromptContext.builder()
+                .userQuery("마르델이 뭐야?")
+                .unresolvedEntityIdentity(true)
+                .unresolvedEntityName("마르델")
+                .ragEnabled(true)
+                .web(List.of(candidate))
+                .evidence(List.of())
+                .build();
+
+        assertThat(builder.buildInstructions(ctx))
+                .startsWith("### INSTRUCTIONS: The available sources give no verifiable evidence")
+                .contains("alternative spelling", "transcription", "one brief clarifying question")
+                .doesNotContain("answer cautiously from general knowledge");
+    }
+
+    @Test
     void unresolvedEntityWithEvidenceEnforcesHomonymSeparation() {
         Content c1 = Content.from(TextSegment.from("Hebi is a virtual artist vocalist.", Metadata.from(Map.of("url", "https://hebi.co.kr"))));
         var ev1 = new RagEvidenceMetadata("W1", "WEB", "Hebi Official", "https://hebi.co.kr", null, null, null, null, null, null);
@@ -57,7 +75,7 @@ class StandardPromptBuilderIdentityFallbackTest {
 
         assertThat(instructions)
                 .contains("### ENTITY IDENTITY DISAMBIGUATION", "distinct homonymous entities")
-                .doesNotContain("returned no verifiable evidence");
+                .doesNotContain("no verifiable evidence of the identity", "one brief clarifying question");
     }
 
     @Test

@@ -161,6 +161,44 @@ test('T10 Korean emphasis, escapes and code preserve copying and link safety', a
   });
 });
 
+test('Markdown literal citation markers stay plain on finalization and restore', async () => {
+  await fixture({ width: 1024, height: 800 }, async (page, open) => {
+    const check = async restored => page.evaluate(({ alpha, restored }) => {
+      const graph = window.ChatEvidenceGraph;
+      const examples = [
+        ['a', 'Literal \\[W1] and [W1\\].'],
+        ['b', 'Literal \\[W1] and cited \\\\[W1].']
+      ];
+      return examples.map(([id, answerText]) => {
+        const answer = document.getElementById(id);
+        answer.dataset.sessionId = '1';
+        answer.dataset.turnId = id === 'a' ? '5' : '6';
+        const turnId = Number(answer.dataset.turnId);
+        window.ChatAnswerRenderer.render(answer, answerText);
+        const packet = { sessionId: 1, turnId, evidence: [alpha], answerText };
+        if (restored) graph.restore(answer, packet);
+        else graph.finalize(answer, {
+          ...packet, traceTurnId: turnId,
+          identity: { sessionId: 1, generation: turnId, runToken: String(turnId) },
+          isCurrent: () => true
+        });
+        return {
+          markersVisible: answer.querySelector('p').textContent.includes('[W1]'),
+          cited: graph.view(answer).sources[0]?.cited,
+          chips: answer.querySelectorAll('.answer-citation').length
+        };
+      });
+    }, { alpha, restored });
+    const expected = [
+      { markersVisible: true, cited: false, chips: 0 },
+      { markersVisible: true, cited: true, chips: 1 }
+    ];
+    assert.deepEqual(await check(false), expected);
+    await open(true);
+    assert.deepEqual(await check(true), expected);
+  });
+});
+
 for (const width of [390, 1280]) {
   test('T12 reload, keyboard expansion and approved-source click in a ' + width + 'px fixture', async () => {
     await fixture({ width, height: 820 }, async (page, open, navigations) => {
